@@ -2870,3 +2870,84 @@ test "qwen4 offload: single-launch 8-slot splitKAttnSlabBatchedDispatch is bit-e
         }
     }
 }
+
+// Splithunt Round-3 RED test attacking `qwen4_offload.Runtime.snapshotSlotToKvp` (sibling: `dsv41_offload.zig:2058`,
+// contrast fixed `step5_prefix.zig:251`):
+// `snapshotSlotToKvp` creates its temporary delta with `snap_store.createDelta(0, entry_id +% 1, null, 0)` (slot 0!).
+// When `kvp_dir` coincides with the offload store's `<dir>/kvp` directory (the default shared cache dir) and live
+// slot 0 is running at `req_gen == entry_id + 1` (e.g. request #2 on slot 0 has `gen = 2` and commits as `entry_id = 1`),
+// `createDelta` tries `openat(..., "live_r0_g2.kvp", O_CREAT | O_EXCL)` which collides with live slot 0's open delta
+// file and fails with `error.FileExists`, silently dropping the `.kvp` sidecar in `commitKvOffloadSidecar`!
+test "splithunt3: qwen4_offload.snapshotSlotToKvp must not collide with live slot 0 delta file when kvp_dir coincides with offload store" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const prev_eng = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = prev_eng;
+    const eng_scope = mlx.engine.enter(s);
+    defer eng_scope.end();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    var kvp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = try std.fmt.bufPrint(&kvp_buf, "{s}/kvp", .{dir});
+
+    const hkv: c_int = 2;
+    const hd: c_int = 128;
+    const ratio: c_int = 4;
+    const kv_cfg = kv_quant.KVQuantConfig.affine(8);
+    const layout = try SlabLayout.init(@intCast(hkv), @intCast(hd), kv_cfg.bits, @intCast(ratio));
+    const prefix_len: usize = 32;
+
+    const rt = try qwen4_offload.Runtime.create(testing.allocator, .{
+        .hkv = @intCast(hkv),
+        .head_dim = @intCast(hd),
+        .ratio = @intCast(ratio),
+        .trunk_kv = kv_cfg,
+        .offloaded_layers = 1,
+        .geometry = .{
+            .page_bytes = layout.page_bytes,
+            .page_tokens = @intCast(layout.page_tokens),
+            .offloaded_layers = 1,
+            .pinned_tail_slabs_per_layer = 2,
+            .max_unique_pages_per_window = 16,
+            .max_pinned_windows = 1,
+        },
+        .n_slabs = 64,
+        .max_slots = 1,
+        .dir = dir,
+        .lru_headroom_slabs = 4,
+        .keep_unsealed_tails = 2,
+        .entries_per_window = 128,
+        .max_tail_rows_per_window = 16,
+        .prefill_entries = 256,
+        .prefill_max_tiles = 8,
+    });
+    defer rt.destroy();
+
+    // Request #1 uses slot 0 with `gen = 1` and ends without committing (e.g. short or cancelled turn).
+    const slot1 = try rt.bindSlotForKey(0x1001);
+    _ = try rt.endRequest(slot1, null);
+
+    // Request #2 uses slot 0 with `gen = 2` (opening `<dir>/kvp/live_r0_g2.kvp`), appends pages, and
+    // commits its prefix cache sidecar under `entry_id = 1` into the same `<dir>/kvp` directory!
+    const slot2 = try rt.bindSlotForKey(0x1002);
+    defer _ = rt.endRequest(slot2, null) catch {};
+
+    var prng = std.Random.DefaultPrng.init(0x51A8_C011);
+    const k_in = try makeBf16Tensor(prng.random(), &.{ 1, hkv, @intCast(prefix_len), hd });
+    defer _ = mlx.mlx_array_free(k_in);
+    const v_in = try makeBf16Tensor(prng.random(), &.{ 1, hkv, @intCast(prefix_len), hd });
+    defer _ = mlx.mlx_array_free(v_in);
+    const prep = try rt.prepareTailBlocks(slot2, 0, 0, prefix_len, s);
+    const tp = try api.newData(prep.phys[0..prep.n_blks].ptr, &.{@intCast(prep.n_blks)}, .int32);
+    defer api.free(tp);
+    try qwen4_qsa_gather.appendKvSlab(s, layout.metaHeader(0, @intCast(rt.n_slabs)), layout.bits, @intCast(layout.ratio), rt.slab_pool_arr, tp, k_in, v_in, 0, @intCast(prep.first_blk));
+    rt.commitAppend(slot2, 0, 0, prefix_len, 0);
+
+    // Must succeed instead of colliding on `live_r0_g2.kvp` with `error.FileExists`!
+    const wrote = try rt.snapshotSlotToKvp(0x1002, kvp_dir, 1, prefix_len, null, s);
+    try testing.expect(wrote);
+}

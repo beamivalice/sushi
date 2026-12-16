@@ -3396,3 +3396,256 @@ test "splithunt2: #1109 SSD-first lien-declined RAM entry must not shadow health
     try testing.expectEqual(@as(u64, 2), rm.id);
     try testing.expectEqual(@as(u64, 100), rm.tokens);
 }
+
+// Splithunt Round-3 RED tests attacking #1122 (`entryDeclinedByLien` + `deliverableShare` in `prefix_cache_index.zig`):
+// 1. For ringed non-hybrid entries (`!hybrid`), `deliverableShare` ignores `ringRestore(e, shared, prompt_len)` and
+//    returns raw `shared`. A giant ringed entry matching 1,000 raw tokens whose only usable ring checkpoint sits at
+//    `step = 100` delivers only 100 tokens (`100 * 64 < 10_000` -> a lien!), yet BOTH `entryDeclinedByLien` and
+//    `lookupImpl` weigh `1,000` (`1,000 * 64 >= 10_000`) and admit the lien restore, pinning the giant entry in RAM
+//    and shadowing a compact healthy entry!
+test "splithunt3: #1122 SSD-first entryDeclinedByLien and lookup must weigh deliverable ring tokens" {
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const min_bytes: u64 = 64 * 1024 * 1024;
+
+    var giant_toks: [10_000]u32 = undefined;
+    for (&giant_toks, 0..) |*tok, i| tok.* = @intCast(i + 1);
+    var prompt: [1500]u32 = undefined;
+    @memcpy(prompt[0..1000], giant_toks[0..1000]);
+    for (prompt[1000..], 0..) |*tok, i| tok.* = @intCast(900_000 + i);
+
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+    cache.ssd_first = true;
+    cache.restore_pin_min_bytes = min_bytes;
+
+    const makeRingSnap = struct {
+        fn build(alloc: std.mem.Allocator, step: usize, window: usize) !trunk_mod.KVCacheSnapshot {
+            const ents = try alloc.alloc(trunk_mod.KVCacheEntry, 1);
+            var e = @import("kv_cache.zig").newEmptyKVEntry();
+            e.initialized = true;
+            e.ringed = true;
+            e.base = step -| window;
+            e.offset = @min(step, window);
+            ents[0] = e;
+            return .{
+                .entries = ents,
+                .step = step,
+                .allocator = alloc,
+                .config = dense,
+                .swa_ring_window = @intCast(window),
+            };
+        }
+    }.build;
+
+    const giant_cps = try a.alloc(trunk_mod.KVCacheSnapshot, 1);
+    giant_cps[0] = try makeRingSnap(a, 100, 64);
+
+    // Entry 1 (giant ringed lien): 10,000 tokens, window=64, end ring only covers [9936..10000], sole ring_cp@100.
+    // At shared=1,000, `ringRestore` delivers only 100 tokens -> 100 * 64 = 6,400 < 10,000 -> MUST BE DECLINED!
+    try cache.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &giant_toks),
+        .has_tools = false,
+        .snapshot = try makeRingSnap(a, 10_000, 64),
+        .ring_cps = giant_cps,
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = min_bytes,
+    });
+    // Entry 2 (compact healthy ringed): 96 tokens, kv_bytes = 1 MiB < min_bytes, delivers 96 tokens cleanly.
+    try cache.entries.append(a, .{
+        .id = 2,
+        .tokens = try a.dupe(u32, giant_toks[0..96]),
+        .has_tools = false,
+        .snapshot = try makeRingSnap(a, 96, 64),
+        .last_used = 2,
+        .quant_config = dense,
+        .kv_bytes = 1024 * 1024,
+    });
+
+    // Entry 1 only delivers 100 tokens out of 10,000 (lien!), so `findBestRestorableMatch` must pick Entry 2!
+    const m = cache.findBestRestorableMatch(&prompt, false, 0, null, &.{}, dense, false, null) orelse return error.TestExpectedMatch;
+    try testing.expectEqual(@as(u64, 2), cache.entries.items[m.idx].id);
+}
+
+// 2. For hybrid entries (`hybrid == true`), `deliverableShare` calls `highestCheckpointAtOrBelow` instead of
+//    `highestCoveringCheckpoint`. When a giant entry has `cp@100` (QSA-covered) and `cp@1000` (QSA history gap),
+//    only 100 tokens are actually deliverable (`100 * 64 < 10_000` -> a lien!), yet `deliverableShare` returns `1,000`,
+//    bypassing both `entryDeclinedByLien` and `lookupImpl`'s lien guard and pinning the giant entry for 100 tokens!
+test "splithunt3: #1122 SSD-first entryDeclinedByLien and lookup must weigh QSA-covering hybrid tokens" {
+    if (@import("arch/prefix.zig").aux.QSA_RING_ROWS == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const min_bytes: u64 = 64 * 1024 * 1024;
+
+    var giant_toks: [10_000]u32 = undefined;
+    for (&giant_toks, 0..) |*tok, i| tok.* = @intCast(i + 1);
+    var prompt: [1500]u32 = undefined;
+    @memcpy(prompt[0..1000], giant_toks[0..1000]);
+    for (prompt[1000..], 0..) |*tok, i| tok.* = @intCast(900_000 + i);
+
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+    cache.ssd_first = true;
+    cache.restore_pin_min_bytes = min_bytes;
+
+    // Build pooled bank covering ONLY 25 blocks * ratio 4 = 100 tokens (covers cp@100, does NOT cover cp@1000!).
+    const pooled_buf: [25]f32 = @splat(0.0);
+    const pooled_25 = mlx.mlx_array_new_data(&pooled_buf, &[_]c_int{ 1, 25, 1 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(pooled_25);
+
+    const giant_cps = try a.alloc(trunk_mod.SSMCheckpoint, 2);
+    {
+        const l0 = try a.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+        var p0 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&p0, pooled_25));
+        l0[0] = .{
+            .conv_state = .{ .ctx = null },
+            .ssm_state = .{ .ctx = null },
+            .qsa_pooled = p0,
+            .qsa_ratio = 4,
+            .qsa_rows = 100,
+            .initialized = true,
+        };
+        giant_cps[0] = .{ .pos = 100, .layers = l0 };
+
+        // cp@1000 claims qsa_rows = 1000 (needs 250 blocks) while the only bank holds 25 blocks -> QSA gap!
+        const l1 = try a.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+        l1[0] = .{
+            .conv_state = .{ .ctx = null },
+            .ssm_state = .{ .ctx = null },
+            .qsa_ratio = 4,
+            .qsa_rows = 1000,
+            .initialized = true,
+        };
+        giant_cps[1] = .{ .pos = 1000, .layers = l1 };
+    }
+    const compact_cps = try a.alloc(trunk_mod.SSMCheckpoint, 1);
+    {
+        const lc = try a.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+        var pc_arr = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&pc_arr, pooled_25));
+        lc[0] = .{
+            .conv_state = .{ .ctx = null },
+            .ssm_state = .{ .ctx = null },
+            .qsa_pooled = pc_arr,
+            .qsa_ratio = 4,
+            .qsa_rows = 96,
+            .initialized = true,
+        };
+        compact_cps[0] = .{ .pos = 96, .layers = lc };
+    }
+
+    try cache.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &giant_toks),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = min_bytes,
+        .ssm_checkpoints = giant_cps,
+    });
+    try cache.entries.append(a, .{
+        .id = 2,
+        .tokens = try a.dupe(u32, giant_toks[0..96]),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 2,
+        .quant_config = dense,
+        .kv_bytes = 1024 * 1024,
+        .ssm_checkpoints = compact_cps,
+    });
+
+    // Entry 1's highestCoveringCheckpoint is cp@100 (100 * 64 < 10_000 -> lien!), so Entry 2 (cp@96) must win!
+    const m = cache.findBestRestorableMatch(&prompt, false, 0, null, &.{}, dense, true, null) orelse return error.TestExpectedMatch;
+    try testing.expectEqual(@as(u64, 2), cache.entries.items[m.idx].id);
+}
+
+test "splithunt3: #1122 deliverableShare and restoreEntry weigh QSA-covering and ring deliverable tokens" {
+    if (@import("arch/prefix.zig").aux.QSA_RING_ROWS == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const min_bytes: u64 = 64 * 1024 * 1024;
+
+    const pooled_buf: [25]f32 = @splat(0.0);
+    const pooled_25 = mlx.mlx_array_new_data(&pooled_buf, &[_]c_int{ 1, 25, 1 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(pooled_25);
+
+    var l0 = [_]trunk_mod.SSMCacheEntrySnapshot{.{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .qsa_pooled = pooled_25,
+        .qsa_ratio = 4,
+        .qsa_rows = 100,
+        .initialized = true,
+    }};
+    var l1 = [_]trunk_mod.SSMCacheEntrySnapshot{.{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .qsa_ratio = 4,
+        .qsa_rows = 1000,
+        .initialized = true,
+    }};
+    const cps = [_]trunk_mod.SSMCheckpoint{
+        .{ .pos = 100, .layers = &l0 },
+        .{ .pos = 1000, .layers = &l1 },
+    };
+    // Direct `deliverableShare` must ignore the QSA-gap cp@1000 and report cp@100.
+    try testing.expectEqual(@as(usize, 100), HotPrefixCache.deliverableShare(&cps, true, 1000));
+
+    // Sole giant ringed entry whose `ring_cp@100` delivers 100/10_000 tokens must be declined by `restoreEntry` too.
+    var giant_toks: [10_000]u32 = undefined;
+    for (&giant_toks, 0..) |*tok, i| tok.* = @intCast(i + 1);
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+    cache.ssd_first = true;
+    cache.restore_pin_min_bytes = min_bytes;
+
+    const ents = try a.alloc(trunk_mod.KVCacheEntry, 1);
+    var re = @import("kv_cache.zig").newEmptyKVEntry();
+    re.initialized = true;
+    re.ringed = true;
+    re.base = 10_000 - 64;
+    re.offset = 64;
+    ents[0] = re;
+    const ring_cps = try a.alloc(trunk_mod.KVCacheSnapshot, 1);
+    const cp_ents = try a.alloc(trunk_mod.KVCacheEntry, 1);
+    var cpe = @import("kv_cache.zig").newEmptyKVEntry();
+    cpe.initialized = true;
+    cpe.ringed = true;
+    cpe.base = 100 - 64;
+    cpe.offset = 64;
+    cp_ents[0] = cpe;
+    ring_cps[0] = .{ .entries = cp_ents, .step = 100, .allocator = a, .config = dense, .swa_ring_window = 64 };
+
+    try cache.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &giant_toks),
+        .has_tools = false,
+        .snapshot = .{ .entries = ents, .step = 10_000, .allocator = a, .config = dense, .swa_ring_window = 64 },
+        .ring_cps = ring_cps,
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = min_bytes,
+    });
+    var prompt_ext: [10_001]u32 = undefined;
+    @memcpy(prompt_ext[0..10_000], &giant_toks);
+    prompt_ext[10_000] = 999_999;
+    const key: HotPrefixCache.RestoreKey = .{
+        .has_tools = false,
+        .vision_key = 0,
+        .media_start = null,
+        .media_chain = &.{},
+        .quant_config = dense,
+        .require_ssm_checkpoint = false,
+    };
+    // Extending past 10_000 (`clampLen(10_000, 10_001) == 10_000`) is served by end ring [9936..10000] -> admitted!
+    try testing.expectEqual(@as(u64, 1), cache.restoreEntry(&prompt_ext, key).id);
+    // Exact-length `clampLen(10_000, 10_000) == 9_999` cannot be served by end ring (63 < 64), falls back to
+    // `ring_cp@100` (100/10_000 -> lien!), so `restoreEntry` must decline it!
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&giant_toks, key).id);
+    // Diverged 1_000-token prefix likewise falls back to `ring_cp@100` -> declined by lien!
+    try testing.expect(cache.findBestRestorableMatch(giant_toks[0..1000], false, 0, null, &.{}, dense, false, null) == null);
+}

@@ -2459,3 +2459,237 @@ test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must
         try testing.expect(max_bank_pos >= 10000);
     }
 }
+
+// Splithunt Round-3 RED test attacking `qwen4_ssm_group.ssmGroupReleaseCtx` (`n > 1`) & `ssmBindTickState`:
+// Compare `ssmGroupDropMember` (lines 424-437, test M-21) and `ssmGroupReleaseCtx` `n == 1` (lines 452-461)
+// with `ssmGroupReleaseCtx` `n > 1` (line 470) and `ssmBindTickState` (line 492):
+// When `ssmRepackMembers` fails after exporting leaver row 0 (e.g. OOM on `alloc.dupe(kinds)` or MLX concat fault),
+// `ssmGroupReleaseCtx` returns the error with ZERO cleanup:
+//   - `group.live` stays `true` with `group.n == 2` and `group.member_entries[0]` still holding a raw slice
+//     pointing at the already-detached `slots[0].entries` (use-after-free in `group.clear()`/`ssmUnbindAll` if
+//     the caller frees `slots[0]`!);
+//   - `slots[0].ctx.ssm_member_gen` is NOT updated (stale vs `slots[0].entries[0].member_gen`);
+//   - Survivor `slots[1]` is NOT exported (violating `ssmRepackMembers`'s contract: "on a failure every surviving
+//     row is exported so no stream reverts to a stale entry").
+// Likewise, if `ssmExportRow` itself faults on `n == 2`, `slots[0].entries` is left `initialized == true` and
+// bound to the live group (unlike `n == 1`, which invalidates `entries` and clears `group`).
+test "splithunt3: ssmGroupReleaseCtx (n > 1) must tear down group and export/invalidate survivors on repack failure" {
+    try mlx.requireGpu();
+    const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+
+    var kv = try KVCache.init(a, 1);
+    defer kv.deinit();
+
+    const kinds = [_]trunk_mod.SsmMergeKind{
+        .{ .linear = true, .ple = false },
+        .{ .linear = true, .ple = true },
+    };
+
+    const makeSlot = struct {
+        fn build(alloc: std.mem.Allocator, stream: mlx.mlx_stream, seed: f32) ![]trunk_mod.SSMCacheEntry {
+            const entries = try alloc.alloc(trunk_mod.SSMCacheEntry, 2);
+            errdefer alloc.free(entries);
+            const gen = qwen4_ssm_group.nextSsmMemberGen();
+            for (entries, 0..) |*e, l| {
+                const c_vals = [_]f32{ seed + @as(f32, @floatFromInt(l)), seed + 1.0, seed + 2.0, seed + 3.0 };
+                const s_vals = [_]f32{ seed + 10.0, seed + 11.0, seed + 12.0, seed + 13.0, seed + 14.0, seed + 15.0, seed + 16.0, seed + 17.0 };
+                e.* = .{
+                    .conv_state = mlx.mlx_array_new_data(&c_vals, &[_]c_int{ 1, 2, 2 }, 3, .float32),
+                    .ssm_state = mlx.mlx_array_new_data(&s_vals, &[_]c_int{ 1, 2, 2, 2 }, 4, .float32),
+                    .aux_state = if (l == 1) mlx.mlx_array_new_data(&c_vals, &[_]c_int{ 1, 2, 2 }, 3, .float32) else .{ .ctx = null },
+                    .initialized = true,
+                    .member_gen = gen,
+                };
+                try mlx.check(mlx.mlx_array_eval(e.conv_state));
+                try mlx.check(mlx.mlx_array_eval(e.ssm_state));
+                if (e.aux_state.ctx != null) try mlx.check(mlx.mlx_array_eval(e.aux_state));
+            }
+            _ = stream;
+            return entries;
+        }
+        fn free(alloc: std.mem.Allocator, entries: []trunk_mod.SSMCacheEntry) void {
+            for (entries) |*e| {
+                if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+                if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+                qwen4_qsa_state.ssmFreeQsaState(e);
+                trunk_mod.ssmFreeSpecCapture(e);
+            }
+            alloc.free(entries);
+        }
+    };
+
+    const e0 = try makeSlot.build(a, s, 1.0);
+    defer makeSlot.free(a, e0);
+    const e1 = try makeSlot.build(a, s, 20.0);
+    defer makeSlot.free(a, e1);
+
+    var off0: usize = 0;
+    var off1: usize = 0;
+    var ctx0: trunk_mod.ForwardCtx = .{
+        .cache = &kv,
+        .moe_seq_offset = &off0,
+        .ssm_entries = e0,
+        .ssm_member_gen = e0[0].member_gen,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    var ctx1: trunk_mod.ForwardCtx = .{
+        .cache = &kv,
+        .moe_seq_offset = &off1,
+        .ssm_entries = e1,
+        .ssm_member_gen = e1[0].member_gen,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    var ctxs = [_]*trunk_mod.ForwardCtx{ &ctx0, &ctx1 };
+
+    var group: trunk_mod.PersistentSsmGroup = .{ .allocator = a };
+    defer group.deinit();
+
+    const bind = try qwen4_ssm_group.ssmBindTickState(a, s, &group, &ctxs, &kinds, true);
+    try testing.expect(!bind.owned);
+    try testing.expect(group.live);
+    try testing.expectEqual(@as(usize, 2), group.n);
+
+    // Advance merged group state by +5.0 so per-slot entries are now stale relative to group.layers.
+    const five = try mlx.newFloat(5.0);
+    defer _ = mlx.mlx_array_free(five);
+    for (group.layers) |*m| {
+        var next_c = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_add(&next_c, m.conv_state, five, s));
+        _ = mlx.mlx_array_free(m.conv_state);
+        m.conv_state = next_c;
+        var next_s = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_add(&next_s, m.ssm_state, five, s));
+        _ = mlx.mlx_array_free(m.ssm_state);
+        m.ssm_state = next_s;
+    }
+
+    // Fail `alloc.dupe(kinds)` inside `ssmRepackMembers` right AFTER `ssmExportRow(s, &group, 0)` succeeds!
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const saved_alloc = group.allocator;
+    group.allocator = failing.allocator();
+    const res = qwen4_ssm_group.ssmGroupReleaseCtx(&group, s, &ctx0);
+    group.allocator = saved_alloc;
+
+    try testing.expectError(error.OutOfMemory, res);
+    // `e0` was already exported/detached (`e0[0].group == null`); `group` MUST NOT remain live holding
+    // a stale/dangling `group.member_entries[0]` or leave survivor `e1` unexported & bound to a zombie group!
+    try testing.expect(!group.live);
+    try testing.expect(e0[0].group == null);
+    try testing.expectEqual(e0[0].member_gen, ctx0.ssm_member_gen);
+    try testing.expect(e1[0].group == null);
+}
+
+test "splithunt3: ssmGroupReleaseCtx export fault and ssmBindTickState repack failure tear down group cleanly" {
+    try mlx.requireGpu();
+    const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+
+    var kv = try KVCache.init(a, 1);
+    defer kv.deinit();
+
+    const kinds = [_]trunk_mod.SsmMergeKind{
+        .{ .linear = true, .ple = false },
+        .{ .linear = true, .ple = true },
+    };
+
+    const makeSlot = struct {
+        fn build(alloc: std.mem.Allocator, seed: f32) ![]trunk_mod.SSMCacheEntry {
+            const entries = try alloc.alloc(trunk_mod.SSMCacheEntry, 2);
+            errdefer alloc.free(entries);
+            const gen = qwen4_ssm_group.nextSsmMemberGen();
+            for (entries, 0..) |*e, l| {
+                const c_vals = [_]f32{ seed + @as(f32, @floatFromInt(l)), seed + 1.0, seed + 2.0, seed + 3.0 };
+                const s_vals = [_]f32{ seed + 10.0, seed + 11.0, seed + 12.0, seed + 13.0, seed + 14.0, seed + 15.0, seed + 16.0, seed + 17.0 };
+                e.* = .{
+                    .conv_state = mlx.mlx_array_new_data(&c_vals, &[_]c_int{ 1, 2, 2 }, 3, .float32),
+                    .ssm_state = mlx.mlx_array_new_data(&s_vals, &[_]c_int{ 1, 2, 2, 2 }, 4, .float32),
+                    .aux_state = if (l == 1) mlx.mlx_array_new_data(&c_vals, &[_]c_int{ 1, 2, 2 }, 3, .float32) else .{ .ctx = null },
+                    .initialized = true,
+                    .member_gen = gen,
+                };
+                try mlx.check(mlx.mlx_array_eval(e.conv_state));
+                try mlx.check(mlx.mlx_array_eval(e.ssm_state));
+                if (e.aux_state.ctx != null) try mlx.check(mlx.mlx_array_eval(e.aux_state));
+            }
+            return entries;
+        }
+        fn free(alloc: std.mem.Allocator, entries: []trunk_mod.SSMCacheEntry) void {
+            for (entries) |*e| {
+                if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+                if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+                qwen4_qsa_state.ssmFreeQsaState(e);
+                trunk_mod.ssmFreeSpecCapture(e);
+            }
+            alloc.free(entries);
+        }
+    };
+
+    // Case 1: `ssmGroupReleaseCtx` (`n == 2`) when `ssmExportRow` itself faults on leaver row 0.
+    {
+        const e0 = try makeSlot.build(a, 1.0);
+        defer makeSlot.free(a, e0);
+        const e1 = try makeSlot.build(a, 20.0);
+        defer makeSlot.free(a, e1);
+        var off0: usize = 0;
+        var off1: usize = 0;
+        var ctx0: trunk_mod.ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off0, .ssm_entries = e0, .ssm_member_gen = e0[0].member_gen, .capture_hidden = null, .vision_embeddings = null };
+        var ctx1: trunk_mod.ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off1, .ssm_entries = e1, .ssm_member_gen = e1[0].member_gen, .capture_hidden = null, .vision_embeddings = null };
+        var ctxs = [_]*trunk_mod.ForwardCtx{ &ctx0, &ctx1 };
+        var group: trunk_mod.PersistentSsmGroup = .{ .allocator = a };
+        defer group.deinit();
+
+        _ = try qwen4_ssm_group.ssmBindTickState(a, s, &group, &ctxs, &kinds, true);
+        mlx.fault.arm(1);
+        defer mlx.fault.disarm();
+        const res = qwen4_ssm_group.ssmGroupReleaseCtx(&group, s, &ctx0);
+        mlx.fault.disarm();
+        var err_msg: [256]u8 = undefined;
+        _ = mlx.takeError(&err_msg);
+
+        try testing.expect(std.meta.isError(res));
+        try testing.expect(!group.live);
+        // Leaver whose export failed must be invalidated (matching `n == 1`) with `ctx.ssm_member_gen` synced.
+        try testing.expect(!e0[0].initialized);
+        try testing.expect(e0[0].group == null);
+        try testing.expectEqual(e0[0].member_gen, ctx0.ssm_member_gen);
+        // Survivor must be detached/exported out of the torn-down group.
+        try testing.expect(e1[0].group == null);
+        try testing.expect(e1[0].initialized);
+    }
+
+    // Case 2: `ssmBindTickState` when `ssmRepackMembers` OOMs after exporting leaver `e0` (`[e0, e1]` -> `[e1, e2]`).
+    {
+        const e0 = try makeSlot.build(a, 1.0);
+        defer makeSlot.free(a, e0);
+        const e1 = try makeSlot.build(a, 20.0);
+        defer makeSlot.free(a, e1);
+        const e2 = try makeSlot.build(a, 40.0);
+        defer makeSlot.free(a, e2);
+        var off0: usize = 0;
+        var off1: usize = 0;
+        var off2: usize = 0;
+        var ctx0: trunk_mod.ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off0, .ssm_entries = e0, .ssm_member_gen = e0[0].member_gen, .capture_hidden = null, .vision_embeddings = null };
+        var ctx1: trunk_mod.ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off1, .ssm_entries = e1, .ssm_member_gen = e1[0].member_gen, .capture_hidden = null, .vision_embeddings = null };
+        var ctx2: trunk_mod.ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off2, .ssm_entries = e2, .ssm_member_gen = e2[0].member_gen, .capture_hidden = null, .vision_embeddings = null };
+        var ctxs01 = [_]*trunk_mod.ForwardCtx{ &ctx0, &ctx1 };
+        var ctxs12 = [_]*trunk_mod.ForwardCtx{ &ctx1, &ctx2 };
+        var group: trunk_mod.PersistentSsmGroup = .{ .allocator = a };
+        defer group.deinit();
+
+        _ = try qwen4_ssm_group.ssmBindTickState(a, s, &group, &ctxs01, &kinds, true);
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const res = qwen4_ssm_group.ssmBindTickState(failing.allocator(), s, &group, &ctxs12, &kinds, true);
+
+        try testing.expectError(error.OutOfMemory, res);
+        try testing.expect(!group.live);
+        try testing.expect(e0[0].group == null);
+        try testing.expect(e1[0].group == null);
+        try testing.expectEqual(e1[0].member_gen, ctx1.ssm_member_gen);
+        try testing.expect(e2[0].group == null);
+    }
+}
