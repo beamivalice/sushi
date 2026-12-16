@@ -33,11 +33,13 @@ pub fn validRepo(org: []const u8, repo: []const u8) bool {
 }
 
 /// Retired packs still public on Hugging Face that the Available catalog no longer lists or recommends:
-/// legacy affine-EXL3 Qwen3.8 packs (superseded by STQ) and unsupported MiMo packs.
+/// legacy affine-EXL3 Qwen3.8 packs (superseded by STQ), retired DeepSeek-V4.1-Flash-1017 packs (superseded by 1214),
+/// and unsupported MiMo packs.
 /// Explicit `sushi pull beamster/<repo>` checks `validRepo` alone, so full repo ids remain pullable.
 pub fn isRetiredCatalogPack(repo: []const u8) bool {
     const name = if (std.mem.indexOfScalar(u8, repo, '/')) |slash| repo[slash + 1 ..] else repo;
     if (std.ascii.startsWithIgnoreCase(name, "MiMo-")) return true;
+    if (std.ascii.startsWithIgnoreCase(name, "DeepSeek-V4.1-Flash-1017-Sushi-")) return true;
     for ([_][]const u8{
         "Qwen3.8-Flash-Next-Sushi-2bpw",
         "Qwen3.8-Flash-Next-Sushi-2.6bpw",
@@ -278,6 +280,8 @@ test "downloads: retired catalog filter excludes legacy packs while keeping STQ 
         "Beamster/qwen3.8-flash-next-sushi-2.6bpw",
         "beamster/MiMo-V2.6-Flash-Sushi-2.3bpw",
         "beamster/mimo-future-Sushi-4bpw",
+        "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw",
+        "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw",
     }) |retired| {
         try testing.expect(isRetiredCatalogPack(retired));
         // Explicit `sushi pull beamster/<repo>` still accepts retired repos via `validRepo`.
@@ -291,7 +295,8 @@ test "downloads: retired catalog filter excludes legacy packs while keeping STQ 
         "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw",
         "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw",
         "beamster/GLM-5.3-Flash-Sushi-2.4bpw",
-        "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw",
+        "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw",
+        "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
         "beamster/Hy4-Flash-Sushi-STQ-4bpw",
         "beamster/Step-5-Sushi-STQ-3bpw",
     }) |active| {

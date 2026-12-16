@@ -25,7 +25,7 @@ export SUSHI_PREFIX_CACHE_DIR="$WORK/kv"
 export SUSHI_HF_ENDPOINT="http://127.0.0.1:$PORT"
 unset HF_TOKEN HF_TOKEN_PATH HF_HOME
 FAILED=""
-PACK=DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw
+PACK=DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw
 UPDATE_LINE="update available: 2.0 (you have 1.0) — sushi pull deepseek-v4.1-flash"
 
 mkdir -p "$HOME/.sushi/models/beamster/$PACK"
