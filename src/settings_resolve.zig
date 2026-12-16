@@ -449,7 +449,7 @@ test "resolve: the flag outranks the file, which outranks the default" {
     try expectSetting(bool, false, .flag, resolve(bool, false, true, true));
 }
 
-// The precedence invariant (CLAUDE.md, docs/server-lifecycle.md#settings) as a table: for every key, each
+// The precedence invariant (AGENTS.md, docs/server-lifecycle.md#settings) as a table: for every key, each
 // (flag, file) pair resolves to the value and source below.
 
 test "settings precedence: mtp is flag > file > on" {

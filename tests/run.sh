@@ -147,17 +147,17 @@ scan() {
     done < "$WORK/files.txt"
 }
 
-# check_matrix: every runnable script has a row in tests/CLAUDE.md, every row names a file that exists
+# check_matrix: every runnable script has a row in tests/AGENTS.md, every row names a file that exists
 check_matrix() {
-    local matrix="$TESTS_DIR/CLAUDE.md" rel p
-    if [ ! -f "$matrix" ]; then echo "CLAUDE.md: the matrix file is missing" >> "$ERRORS"; return; fi
+    local matrix="$TESTS_DIR/AGENTS.md" rel p
+    if [ ! -f "$matrix" ]; then echo "AGENTS.md: the matrix file is missing" >> "$ERRORS"; return; fi
     grep '^|' "$matrix" | cut -d'|' -f2 | grep -oE 'tests/[A-Za-z0-9_./-]+\.(sh|py|cjs|mjs)' | sed 's#^tests/##' | grep -v '^fixtures/' | sort -u > "$WORK/rows.txt"
     while IFS=$'\t' read -r rel _ tier _; do
         case "$tier" in hermetic | host | pack | live) ;; *) continue ;; esac
-        grep -qxF "$rel" "$WORK/rows.txt" || echo "$rel: no row in tests/CLAUDE.md" >> "$ERRORS"
+        grep -qxF "$rel" "$WORK/rows.txt" || echo "$rel: no row in tests/AGENTS.md" >> "$ERRORS"
     done < "$ENTRIES"
     while IFS= read -r p; do
-        [ -e "$TESTS_DIR/$p" ] || echo "$p: a tests/CLAUDE.md row names a file that is gone" >> "$ERRORS"
+        [ -e "$TESTS_DIR/$p" ] || echo "$p: a tests/AGENTS.md row names a file that is gone" >> "$ERRORS"
     done < "$WORK/rows.txt"
 }
 

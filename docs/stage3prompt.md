@@ -9,7 +9,7 @@ build the arena and the binder's hooks, then move Hy4's narrow phases onto them,
 redesigning what exists.
 
 Read first, in this order:
-1. `CLAUDE.md`. Its rules bind you: test-first, ReleaseFast, commit per step, no push.
+1. `AGENTS.md`. Its rules bind you: test-first, ReleaseFast, commit per step, no push.
 2. [bill_redesign.md](bill_redesign.md), all of it, and closely: part 5 (the plan, packing), part 6 (runtime: the
    arena and the binder), part 8 (persistent state), part 11 (what is written), part 12 (the build, with stage 1's and
    stage 2's as-built notes) and part 14 (decisions D1 to D17).

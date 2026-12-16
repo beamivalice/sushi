@@ -4,7 +4,7 @@ What the KV cache stores, how a quantized cache is read, how it grows, and which
 output. Read this before touching `KVCache` in `src/kv_cache.zig`, `src/kv_quant.zig`, or any attention path that
 reads cached keys.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-prefix-cache](engine-prefix-cache.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engine-prefix-cache.md),
 [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [mimo2-arch](mimo2-arch.md) (sliding-window ring),
 [engine-memory-admission](engine-memory-admission.md), [engine-kernels](engine-kernels.md).
 

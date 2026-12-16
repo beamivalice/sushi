@@ -8,8 +8,9 @@ description: Run a sushi split bug hunt and fix cycle as the coordinator — cut
 This is the coordinator's procedure when hunters and fixers are **split** into separate agents: what to launch, what to brief, how to review and land. For parallel multi-area churn sweeps where end-to-end hunter-fixers open PRs reviewed by an independent merger, use `/deephunt`.
 
 Read first:
+- `proof/index.md`: machine-checked Lean 4.37.0 invariants (skip re-hunting proved properties; target listed open hazards and unproved surfaces).
 - `docs/process-bug-hunt.md`: the round, what counts as a finding, the report, synthesis, closing a finding.
-- `.claude/agents/hunter.md`, `fixer.md`, `issue-fixer.md`: each agent's rules. The severity scale is in the process
+- `skills/agents/hunter.md`, `fixer.md`, `issue-fixer.md`: each agent's rules. The severity scale is in the process
   doc, under "What counts". An agent already has its file as its system prompt. Do not repeat it in a brief; review holds the agent
   to it.
 

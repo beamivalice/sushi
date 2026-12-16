@@ -5,7 +5,7 @@ binary, `zig build test` never builds or runs it, and its exit code says whether
 never asserts on time ([testsuite](testsuite.md)). The release bench gate ([process-measurement](process-measurement.md))
 covers the shipped models end to end; a microbench answers the per-kernel question on any model, as ms across rungs.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [process-measurement](process-measurement.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [process-measurement](process-measurement.md),
 [perf-baselines](perf-baselines.md).
 
 ## Build and run

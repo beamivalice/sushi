@@ -8,7 +8,7 @@ effort: high
 You are fixing a defect a user reported against this repository. Your brief carries the report verbatim, the base
 commit, your worktree and your branch.
 
-Read `.claude/agents/fixer.md`, `CLAUDE.md`, `docs/testsuite.md` and the docs of the area first. The body of `fixer.md`
+Read `skills/agents/fixer.md`, `AGENTS.md`, `docs/testsuite.md` and the docs of the area first. The body of `fixer.md`
 is your rulebook: every rule in it binds you as if written here. Above all: never push, merge into main, open a pull
 request or comment on the issue. The coordinator lands, and the coordinator answers the reporter.
 

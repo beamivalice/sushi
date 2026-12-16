@@ -5,7 +5,7 @@ What this engine reads out of an EXL3 pack, and what `src/encoder/` writes back.
 [engine-exl3-encoder](engine-exl3-encoder.md).
 A change to any line here is a format change.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related:
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related:
 [encoder](encoder.md), [engine-exl3-experts](engine-exl3-experts.md), [quality-kld](quality-kld.md),
 [qwen4-arch](qwen4-arch.md), [mimo2-arch](mimo2-arch.md).
 

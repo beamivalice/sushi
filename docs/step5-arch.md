@@ -1,6 +1,6 @@
 # Step-5 (`step5_vl` / `step5`) Architecture & Sushi Implementation
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [pack-format](pack-format.md#step5-stq), [encoder](encoder.md#step5), [quality-kld](quality-kld.md#step5-kld), [engine-arch-seam](engine-arch-seam.md), [engine-own-forward](engine-own-forward.md), [engine-prefix-cache](engine-prefix-cache.md).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.md#step5-stq), [encoder](encoder.md#step5), [quality-kld](quality-kld.md#step5-kld), [engine-arch-seam](engine-arch-seam.md), [engine-own-forward](engine-own-forward.md), [engine-prefix-cache](engine-prefix-cache.md).
 
 > Constraints: **Sushi Cooler only** (`cooler = .{ .opt_out = null }`, no MLX fallback), **`pair_major` STQ tile order only** (`trellis_pm`, pack-order `.trellis` refused), and **Static Bill only** (`src/static_bill.zig`, `src/ledger.zig`, D97 `ArenaHost` / `NarrowArena` / `SampleArena` / `EncodeMedia`).
 

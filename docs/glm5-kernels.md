@@ -6,7 +6,7 @@ path, and the alternatives that lost. Every path here is always on for its eligi
 the staged MLX chain. Read this before touching `src/glm5/glm5_*.zig`. Architecture, bills and numbers:
 [glm5-arch](glm5-arch.md); routed experts: [engine-exl3-experts](glm5-clamped-experts.md#glm).
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kernels](engine-kernels.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kernels](engine-kernels.md),
 [engine-mlx-gotchas](engine-mlx-gotchas.md).
 
 ## Code map

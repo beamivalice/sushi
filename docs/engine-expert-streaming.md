@@ -4,7 +4,7 @@ How a checkpoint whose routed experts do not fit in memory is served from SSD: t
 the zero-copy slab I/O and the correctness bars. Read this before touching `src/expert_plan.zig`,
 `src/streaming_budget.zig`, `src/expert_stream.zig`, `src/expert_stream/`, `src/expert_io.zig` or `src/glm5/glm5_stream.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md),
 [mimo2-arch](mimo2-arch.md), [glm5-arch](glm5-arch.md), [hy4-flash-arch](hy4-flash-arch.md), [step5-arch](step5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
 

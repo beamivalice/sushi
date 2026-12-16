@@ -5,7 +5,7 @@ and quality, and the lessons the bring-up paid for. Per-kernel contracts and the
 [glm5-kernels](glm5-kernels.md); the clamped EXL3 expert chain is in
 [engine-exl3-experts](glm5-clamped-experts.md#glm).
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-memory-admission](engine-memory-admission.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-memory-admission](engine-memory-admission.md),
 [quality-kld](quality-kld.md), [engine-expert-streaming](engine-expert-streaming.md).
 
 ## Scope

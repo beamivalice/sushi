@@ -19,7 +19,7 @@ The artifacts: `docs/bench/v<ver>/<pack>.md` (the report, with a summary row for
 
 ### Before you run anything
 
-Follow CLAUDE.md's Team process and `docs/process-measurement.md`: take `scripts/gpu-lock.sh` per run, rebuild and stamp the binary, restore QoS (`taskpolicy -a`), and look up the recorded baseline in `docs/perf-baselines.md` first. A recorded old-binary baseline is inherited, not rerun (rerun only in a clean new session); cite its commit and settings beside the new number, and record the new number there in the same landing.
+Follow AGENTS.md's Team process and `docs/process-measurement.md`: take `scripts/gpu-lock.sh` per run, rebuild and stamp the binary, restore QoS (`taskpolicy -a`), and look up the recorded baseline in `docs/perf-baselines.md` first. A recorded old-binary baseline is inherited, not rerun (rerun only in a clean new session); cite its commit and settings beside the new number, and record the new number there in the same landing.
 
 ### Comparison traps (these cost real days)
 

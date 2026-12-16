@@ -1,6 +1,6 @@
 # PR, Build, and Review Workflow
 
-Canonical delivery workflow for coordinators, authors, and independent reviewers working in `sushi` (single-agent or multi-agent swarm). Root engineering rules and the docs index live in [CLAUDE.md](../CLAUDE.md); quick agent bootstrap lives in [AGENTS.md](../AGENTS.md).
+Canonical delivery workflow for coordinators, authors, and independent reviewers working in `sushi` (single-agent or multi-agent swarm). Root engineering rules and the docs index live in [AGENTS.md](../AGENTS.md); quick agent bootstrap lives in [AGENTS.md](../AGENTS.md).
 
 ## End-to-End Lifecycle
 
@@ -54,7 +54,7 @@ branch (isolated worktree)
 - **Quick test-optimization pass (`<= 10 min`, mandatory):** before submitting any PR, run one fast pass over newly added or modified tests to trim avoidable slowness (redundant cold warms/prefills, serial PSO compiles, over-long decode/sweep loops) without weakening coverage, tolerances, or standalone `-Dtest-filter=` behavior.
 - **1 clean human squash commit**, rebased onto current `origin/main`.
 - Author/committer is the responsible human (external PRs keep the contributor's GitHub identity); **zero** AI `Co-Authored-By` trailers.
-- **Zero** `docs/private/` references or local machine paths (`tests/test_no_local_paths.sh`), valid doc/test links (`tests/test_doc_links.sh`), `CLAUDE.md` strictly `< 30 KB`, and matching `docs/` updated in the same PR.
+- **Zero** `docs/private/` references or local machine paths (`tests/test_no_local_paths.sh`), valid doc/test links (`tests/test_doc_links.sh`), `AGENTS.md` strictly `< 30 KB`, and matching `docs/` updated in the same PR.
 - Authors **never self-merge**; keep the worktree intact until the coordinator merges so follow-up fixes are instant.
 
 ---
@@ -73,7 +73,7 @@ Every PR is reviewed by an **independent reviewer** (never the author). The coor
 
 ### DeepReview Protocol (Default — Mandatory for Production PRs)
 
-1. **Hygiene & mergeability:** Verify 1 clean human squash commit, zero AI trailers, zero forbidden/local paths, `lib/mlx-src` untouched, clean `git merge-tree --write-tree origin/main HEAD`, `CLAUDE.md < 30 KB`, and strictly scoped files.
+1. **Hygiene & mergeability:** Verify 1 clean human squash commit, zero AI trailers, zero forbidden/local paths, `lib/mlx-src` untouched, clean `git merge-tree --write-tree origin/main HEAD`, `AGENTS.md < 30 KB`, and strictly scoped files.
 2. **Adversarial diff audit (non-read-only):** Read every changed line looking for real defects — memory/bill/ledger under-billing, f32 precision regressions, error-path resource/CF/Metal leaks, race conditions, silently skipped tests, AST-lint bypasses (empirically probe any new lint rule against the compiled `lint` binary), algorithmic inefficiencies, or weakened test bars. **DeepReviewers are not limited to read-only:** they may write repro/regression tests to expose bugs, apply fixes directly on the PR branch right away, and run noise-free `-OReleaseFast` micro-probes to expose inefficiencies or performance regressions (commit cleanly without AI `Co-Authored-By` trailers and re-run full verification).
 3. **Independent local execution:** Never trust the author's reported test output alone. Independently run guards, lint, host tests (`ReleaseSafe`), `zig build -Doptimize=ReleaseFast` (verifying `sushi.metallib` size), and every diff-relevant GPU/server/late-pipeline suite, asserting `0B/0B` stdout/stderr on every passing Zig step.
 4. **Structured verdict:** Classify findings as `P0` (crash/corruption/security/broken build), `P1` (correctness bug, missed invariant, coverage hole, bypass), `P2` (edge-case defect, resource leak, fragile fallback), or non-blocking nit.

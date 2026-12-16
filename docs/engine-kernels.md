@@ -8,7 +8,7 @@ precompiled at build time into `sushi.metallib`; runtime `mlx_fast_metal_kernel`
 legacy MLX-side paths (`glm5`, `mimo2`, and `1.x` opt-outs/gaps until MLX removal in Sushi 2.0) and `ubench`. Read
 this before adding or changing any Cooler kernel spec, legacy `mlx_fast_metal_kernel` source, or eligibility predicate.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-mlx-gotchas](engine-mlx-gotchas.md), [qwen4-qsa-long-context](qwen4-qsa-long-context.md),
 [engine-kv-cache](engine-kv-cache.md), [perf-baselines](perf-baselines.md).
 
@@ -649,4 +649,4 @@ parameters rather than `.ct_int` / `.ct_bool` build-time sweeps ([sushi.metallib
 - On a box another GPU job holds (`--contended`), a link-chain floor timed per sample adds its own noise to every sample
   (negative times); subtract one per-rung median link, read the min and the per-round paired ratio, and call nothing
   under ~5% ([engine-exl3-experts](engine-exl3-experts.md#nax-rows-walk)).
-- Every timing run takes the GPU lock and restores QoS ([CLAUDE.md, Team process](../CLAUDE.md#team-process)).
+- Every timing run takes the GPU lock and restores QoS ([AGENTS.md, Team process](../AGENTS.md#team-process)).

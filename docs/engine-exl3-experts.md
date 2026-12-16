@@ -4,7 +4,7 @@ How routed experts in turboderp's EXL3 trellis format are decoded and multiplied
 pack names, the prefill GEMM and the four-dispatch decode chain, and the parity bars their tests hold. Read this
 before touching `src/exl3/`, `src/expert_store.zig` or `moeExl3`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [pack-format](pack-format.md) (the on-disk contract),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.md) (the on-disk contract),
 [engine-kernels](engine-kernels.md), [engine-expert-streaming](engine-expert-streaming.md),
 [perf-baselines](qwen4-perf.md#exl3), [quality-kld](quality-kld.md).
 

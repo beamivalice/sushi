@@ -3,7 +3,7 @@
 What the GPU's power ceiling and clock do to tok/s and to energy numbers on this box, measured to learn how to read
 them. **Sushi never limits the GPU's power or clock for a user**: nothing here is a setting, a flag or a default.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [energy per token](process-measurement.md#energy-per-token),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [energy per token](process-measurement.md#energy-per-token),
 [perf-baselines](perf-baselines.md).
 
 ## The GPU is less efficient at every step up in clock
@@ -22,7 +22,7 @@ driver node and times a 4096 x 4096 FP32 matmul at each limit. M5 Max, 40-core G
 
 From 70 to 80 W the work rises 3.4% and the energy per unit of work 10.6%; the last 6.5 W buy 0.6%. So GPU joules per
 token mostly report where on this curve a run sat. A path that keeps the GPU busier runs a higher clock, is faster and
-reads worse per token. That is why GPU joules per token never judge a change (CLAUDE.md, Landing perf).
+reads worse per token. That is why GPU joules per token never judge a change (AGENTS.md, Landing perf).
 
 ## macOS moves the ceiling on its own
 

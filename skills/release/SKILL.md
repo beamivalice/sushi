@@ -90,7 +90,7 @@ workflow signs with a Developer ID and notarizes only when the `APPLE_*` repo se
    triggers `beamivalice/homebrew-tap`'s bump with this machine's `gh` login (no repo-secret token) and fails unless
    `Formula/sushi.rb` names the new tag. The tap's hourly schedule is the fallback.
 4. mlx-serve pins no Sushi release: it vendors a copy of `src/exl3`
-   ([mlx-serve-integration](../../../docs/mlx-serve-integration.md#how-mlx-serve-consumes-the-module)), so a release
+   ([mlx-serve-integration](../../docs/mlx-serve-integration.md#how-mlx-serve-consumes-the-module)), so a release
    needs no step there. A re-vendor is its own task, taken only when the owner asks.
 
 ### CHANGELOG style

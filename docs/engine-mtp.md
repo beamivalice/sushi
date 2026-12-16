@@ -5,7 +5,7 @@ spec-verify invariant, draft re-scoring, the measured round-cost table, head KV 
 `src/mtp.zig`, `src/mtp_*.zig`, `src/mimo2/mimo_mtp.zig`, `src/round_cost.zig` or the MTP orchestration in
 `src/generate.zig`, `src/mtp_policy.zig` and `src/mtp_round.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md),
 [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [engine-prefix-cache](engine-prefix-cache.md#spec-state),
 [perf-baselines](qwen4-perf.md#mtp).
 

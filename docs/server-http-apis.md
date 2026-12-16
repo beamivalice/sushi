@@ -4,7 +4,7 @@ What each HTTP surface promises its clients: the OpenAI chat/completions/Respons
 streaming and usage chunks, seeds and sampling, reasoning budgets and constrained JSON, plus the agent
 launcher. Read this before touching `src/server.zig`, `src/http.zig`, `src/http_conn.zig`, `src/request_fields.zig`, `src/request_parse.zig`, `src/request_arm.zig`, `src/request_policy.zig`, `src/request_media.zig`, `src/request_admission.zig`, `src/web_tools.zig`, `src/chat_completions.zig`, `src/anthropic.zig`, `src/responses_api.zig`, `src/completions.zig`, `src/gemini.zig`, `src/gemini_api.zig`, `src/generation_stream.zig`, `src/responses.zig`, `src/launch.zig` or the sampler.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](server-tool-calling.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](server-tool-calling.md),
 [server-lifecycle](server-lifecycle.md), [engine-mtp](engine-mtp.md).
 
 ## Surfaces

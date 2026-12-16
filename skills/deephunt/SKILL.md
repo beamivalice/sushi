@@ -8,6 +8,7 @@ description: Run a parallel multi-area sushi bug hunt and fix cycle as the coord
 Coordinator procedure for hunting, fixing, reviewing, and landing bugs across broad codebase churn (e.g. `<tag>..origin/main`) with zero context-handoff tax between hunters and fixers, while keeping strict separation of duties at the PR review-and-merge gate. For surgical single-surface hunts with separate read-only hunters and fresh fixers, use `/splithunt`.
 
 Read first:
+- `proof/index.md`: machine-checked Lean 4.37.0 invariants (skip re-hunting proved properties; target listed open hazards and unproved surfaces).
 - `docs/process-bug-hunt.md`: what counts as a finding, severity scale, fault injectors, closing rules.
 - `docs/testsuite.md`: test tiers, domains, fixtures, quiet test rule.
 

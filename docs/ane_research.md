@@ -5,12 +5,12 @@ Cleanroom Zig (`0.17.1`, `-O ReleaseFast`) characterization of the Apple Neural 
 exact algebraic kernel oracles on the **M5 Max** (128 GB, 40-core GPU `applegpu_g17s` + 16-core ANE `h17g`, macOS 27.0
 `26A428`, AC power, `scripts/gpu-lock.sh`, `taskpolicy -a`, 2026-12-02, `main` `23c6a1cdb`).
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [perf-gpu-power](perf-gpu-power.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [perf-gpu-power](perf-gpu-power.md),
 [process-measurement](process-measurement.md#energy-per-token), [engine-own-forward](engine-own-forward.md),
 [engine-kernels](engine-kernels.md).
 
 - **Cleanroom & licensing rule:** Unlicensed third-party ANE wrappers (e.g. `paoloanzn/ane-native`, which carries no
-  `LICENSE`) are never copied or vendored ([CLAUDE.md](../CLAUDE.md#licensing)). Every measurement, selector signature,
+  `LICENSE`) are never copied or vendored ([AGENTS.md](../AGENTS.md#licensing)). Every measurement, selector signature,
   and Zig snippet below comes from direct Objective-C runtime introspection (`class_copyMethodList`,
   `method_getTypeEncoding`) and cleanroom Zig probes against macOS system frameworks.
 - **Verdict up front:** **Sushi Cooler does not offload LLM, MoE, drafter, or dynamic-grid vision compute to ANE.** On
@@ -136,7 +136,7 @@ matrix on M5 Max:
 - **`h17g` `quantize(int8)` tie-breaking:** Rounds half-way `.5` values **away from zero (`32 / 32`)**, diverging on half
   of all ties from Metal/MLX/PyTorch `rint` (**round-to-nearest-even, `32 / 32`**).
 - **`f32` reference rule:** ANE surfaces and compute remain FP16/INT8; Sushi's strict `f32` requirement on routers,
-  indexers, hyper-connection mixes, and `f32` attention scores ([CLAUDE.md](../CLAUDE.md#engine-invariants)) rules out
+  indexers, hyper-connection mixes, and `f32` attention scores ([AGENTS.md](../AGENTS.md#engine-invariants)) rules out
   ANE execution regardless of speed.
 
 ---

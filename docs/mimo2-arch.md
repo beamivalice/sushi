@@ -12,7 +12,7 @@ expert paths, the hybrid global/sliding attention with its ring, the vision towe
 storage. MiMo serves text and image input; the supported product is the MCG EXL3 pack. Read this before touching
 `src/mimo2/mimo_source.zig`, `src/mimo2/mimo_vision.zig`, `src/mimo2/mimo_forward.zig` (forward, attention arms, MoE dispatch), the shared `src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig`, or anything that bills MiMo's KV.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-expert-streaming](engine-expert-streaming.md), [engine-kv-cache](engine-kv-cache.md),
 [engine-memory-admission](engine-memory-admission.md), [quality-kld](quality-kld.md),
 [perf-baselines](perf-baselines.md).
@@ -318,5 +318,5 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 - `tests/mimo2/dump_mimo_v2_fixtures.py` supplies the independent HF oracle; `MIMO_V2_SOURCE` tests the downloaded Flash
   config/template. Native-byte preservation, forward parity, and live serving are separate gates; a header audit
-  proves neither numerical parity nor generation. Test commands: [tests/CLAUDE.md](../tests/CLAUDE.md).
+  proves neither numerical parity nor generation. Test commands: [tests/AGENTS.md](../tests/AGENTS.md).
 - Quality: KLD through EOS on the 16x512 teacher, recorded in [quality-kld](mimo2-kld.md#mimo).

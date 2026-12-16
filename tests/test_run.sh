@@ -44,12 +44,12 @@ mk() {
     esac
 }
 
-# matrix <root>: a tests/CLAUDE.md row for every runnable script
+# matrix <root>: a tests/AGENTS.md row for every runnable script
 matrix() {
     local root="$1" rel
-    printf '# fixture matrix\n\n| Command | Purpose |\n|---|---|\n' > "$root/CLAUDE.md"
+    printf '# fixture matrix\n\n| Command | Purpose |\n|---|---|\n' > "$root/AGENTS.md"
     (cd "$root" && grep -rlE 'sushi-test: tier=(hermetic|host|pack|live)' . | sed 's#^\./##' | sort) | while read -r rel; do
-        printf '| `./tests/%s` | pins something |\n' "$rel" >> "$root/CLAUDE.md"
+        printf '| `./tests/%s` | pins something |\n' "$rel" >> "$root/AGENTS.md"
     done
 }
 
@@ -105,7 +105,7 @@ m_packonapi() { mk "$1" test_x.sh tier=live boot=api pack=Some-Pack-4bpw; }
 m_second() { mk "$1" test_x.sh tier=host; printf '# sushi-test: boots=2\n' >> "$1/test_x.sh"; }
 m_folder() { mk "$1" other/test_x.sh tier=host; }
 m_norow() { mk "$1" test_new.sh tier=host; }
-m_rowgone() { printf '| `./tests/test_gone.sh` | gone |\n' >> "$1/CLAUDE.md"; }
+m_rowgone() { printf '| `./tests/test_gone.sh` | gone |\n' >> "$1/AGENTS.md"; }
 m_attachboots() { mk "$1" test_boots.sh tier=live boot=api; printf '"$SUSHI_BIN" --serve --model x\n' >> "$1/test_boots.sh"; matrix "$1"; }
 m_defaultport() { mk "$1" test_dp.sh tier=host; printf '"$BIN" --serve --model "$MISSING" --some-flag\n' >> "$1/test_dp.sh"; matrix "$1"; }
 refused "a headerless file" "test_noheader.sh: no '# sushi-test: ...' header" m_headerless
@@ -116,8 +116,8 @@ refused "boot= on a bench" "boot= is for tier=live only" m_bootnotlive
 refused "pack= on an api script" "pack= is for boot=own and tier=pack" m_packonapi
 refused "a second line that is not needs=" "a second header line may only hold needs=" m_second
 refused "an unknown folder" "folder 'other' is not" m_folder
-refused "a script with no matrix row" "test_new.sh: no row in tests/CLAUDE.md" m_norow
-refused "a row whose file is gone" "test_gone.sh: a tests/CLAUDE.md row names a file that is gone" m_rowgone
+refused "a script with no matrix row" "test_new.sh: no row in tests/AGENTS.md" m_norow
+refused "a row whose file is gone" "test_gone.sh: a tests/AGENTS.md row names a file that is gone" m_rowgone
 refused "an attach script that launches sushi" "test_boots.sh: boot=api is an attach script but launches sushi" m_attachboots
 refused "a script that serves on the default port" "test_dp.sh: launches --serve with no --port" m_defaultport
 d="$WORK/mut-nomatrix"
