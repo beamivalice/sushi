@@ -63,7 +63,8 @@ const shader_source: [:0]const u8 =
     \\  float values[ITEMS]; float dot=0.0f;
     \\  for(uint j=0;j<ITEMS;++j) {uint d=lane+j*32u;values[j]=d<uint(D)?float(cached?SUSHI_LATENT(cache,uint(token),d,uint(D)):tail[(uint(token)-uint(prefix_length))*uint(D)+d]):0.0f;dot+=query[j]*values[j];}
     \\  dot=simd_sum(dot)*float(scale);
-    \\  float next=max(maximum,dot),old=precise::exp(maximum-next),p=precise::exp(dot-next);
+    \\  if(!metal::isfinite(dot)) continue;
+    \\  float next=max(maximum,dot),old=(denom>0.0f)?precise::exp(maximum-next):0.0f,p=precise::exp(dot-next);
     \\  denom=denom*old+p;
     \\  for(uint j=0;j<ITEMS;++j) acc[j]=acc[j]*old+p*values[j];
     \\  maximum=next;

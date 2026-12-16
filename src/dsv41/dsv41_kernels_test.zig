@@ -5222,3 +5222,74 @@ test "splithunt2: dsv41 attnSoftmax must guard non-finite sink and all-masked ze
     const pw = try hostOf(&sc, try sc.astype(probs.pw, .float32));
     for (pw) |v| try testing.expect(std.math.isFinite(v));
 }
+
+test "splithunt3: dsv41 Cooler dsv41_attn_split*.metal (4 files) must match ATTN_SPLIT_TAIL finite/m_fin/w>0 guards (missed in #1121)" {
+    // #1121 hardened ATTN_SPLIT_TAIL in dsv41_kernels.zig and updated 9 Cooler decode/merge/softmax .metal files,
+    // but missed all 4 Cooler split .metal files embedded by src/dsv41/metallib.zig:1063-1168:
+    //   dsv41_attn_split.metal, dsv41_attn_split_ride.metal, dsv41_attn_split_packed.metal, dsv41_attn_split_packed_ride.metal.
+    // 1. Verify Cooler metallib files have the #1121 finite/m_fin/w>0 guards matching ATTN_SPLIT_TAIL.
+    const split_metals = [_][]const u8{
+        @embedFile("../kernels/dsv41/dsv41_attn_split.metal"),
+        @embedFile("../kernels/dsv41/dsv41_attn_split_ride.metal"),
+        @embedFile("../kernels/dsv41/dsv41_attn_split_packed.metal"),
+        @embedFile("../kernels/dsv41/dsv41_attn_split_packed_ride.metal"),
+    };
+    for (split_metals) |src| {
+        try testing.expect(std.mem.indexOf(u8, src, "metal::isfinite(t_mx[g])") != null);
+        try testing.expect(std.mem.indexOf(u8, src, "const bool m_fin = metal::isfinite(M);") != null);
+        try testing.expect(std.mem.indexOf(u8, src, "if (w[g] > 0.0f) o += t_acc[g * D + d] * w[g];") != null);
+    }
+}
+
+test "splithunt3: dsv41 NAX & fused attention kernels (attnFused/attnNax/attnDecNax/attnDsparkNax) must guard non-finite +Inf sink (parity with #1121)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const pinf = std.math.inf(f32);
+
+    const H: usize = 16;
+    const D: usize = 256;
+    const L: usize = 1;
+    const nw: usize = 16;
+    const q_h: [L * H * D]f32 = @splat(0.5);
+    const k_h: [nw * D]f32 = @splat(0.5);
+    const q = try sc.astype(try sc.floats(&q_h, &.{ ci(L), ci(H), ci(D) }), .bfloat16);
+    const keys = try sc.astype(try sc.floats(&k_h, &.{ ci(nw), ci(D) }), .bfloat16);
+    var sink_h: [H]f32 = @splat(0.0);
+    sink_h[0] = pinf;
+    const sink = try sc.floats(&sink_h, &.{ 1, ci(H), 1 });
+    const sink1d = try sc.floats(&sink_h, &.{ci(H)});
+    const freqs = try sc.zeros(&.{1}, .float32);
+
+    // 1. ATTN_FUSED_SOURCE (nax=false) & ATTN_NAX_SOURCE (nax=true): float m = sink[...] * LOG2E, lsum = 1.0f ->
+    //    sink = +Inf -> m = +Inf, mn = +Inf, corr = exp2(+Inf - +Inf) = NaN -> head 0 output is ALL NaN!
+    for ([_]bool{ false, true }) |use_nax| {
+        if (use_nax and !kernels.attnNaxFits(H, D)) continue;
+        const out = try kernels.attnFused(&sc, sink, q, keys, nw - 1, nw, sc_mod.none, sc_mod.none, 1.0 / 16.0, .float32, null, use_nax);
+        const got = try hostOf(&sc, out);
+        for (got) |v| try testing.expect(std.math.isFinite(v));
+    }
+
+    // 2. ATTN_DEC_NAX_SOURCE (attnDecode with H=16, D=256, bf16): same unguarded +Inf sink -> NaN!
+    if (kernels.attnDecodeNaxFits(H, D, .bfloat16, .bfloat16, false, 0)) {
+        const out_dec = try kernels.attnDecode(&sc, .{
+            .q = q,
+            .ring = keys,
+            .sink = sink,
+            .p0 = nw - 1,
+            .window = nw,
+            .scale = 1.0 / 16.0,
+            .out_dt = .bfloat16,
+        });
+        const got_dec = try hostOf(&sc, try sc.astype(out_dec, .float32));
+        for (got_dec) |v| try testing.expect(std.math.isFinite(v));
+    }
+
+    // 3. ATTN_DSPARK_NAX_SOURCE (attnDsparkNax): same unguarded +Inf sink -> NaN!
+    if (kernels.attnDecodeNaxFits(H, D, .bfloat16, .bfloat16, false, 0)) {
+        const out_ds = try kernels.attnDsparkNax(&sc, q, keys, keys, sink1d, 0, 1.0 / 16.0, freqs, 0, false, 0, null, null);
+        const got_ds = try hostOf(&sc, try sc.astype(out_ds, .float32));
+        for (got_ds) |v| try testing.expect(std.math.isFinite(v));
+    }
+}

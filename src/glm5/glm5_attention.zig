@@ -472,12 +472,20 @@ const MERGE: [:0]const u8 =
     \\if(i>=uint(ROWS)*uint(H)*uint(D)) return;
     \\const uint rowhead=i/uint(D),d=i%uint(D);
     \\float maximum=-INFINITY;
-    \\for(uint p=0;p<uint(SPLITS);++p) maximum=max(maximum,stats[(rowhead*uint(SPLITS)+p)*2u]);
+    \\for(uint p=0;p<uint(SPLITS);++p) {
+    \\ const uint base=rowhead*uint(SPLITS)+p;
+    \\ const float m=stats[base*2u],n=stats[base*2u+1u];
+    \\ if(n>0.0f && metal::isfinite(m)) maximum=max(maximum,m);
+    \\}
+    \\const bool max_fin=metal::isfinite(maximum);
     \\float sum=0.0f,denom=0.0f;
     \\for(uint p=0;p<uint(SPLITS);++p) {
     \\ const uint base=rowhead*uint(SPLITS)+p;
-    \\ const float n=stats[base*2u+1u];
-    \\ if(n>0.0f) {const float w=precise::exp(stats[base*2u]-maximum);sum+=w*partial[base*uint(D)+d];denom+=w*n;}
+    \\ const float m=stats[base*2u],n=stats[base*2u+1u];
+    \\ if(n>0.0f && max_fin && metal::isfinite(m)) {
+    \\  const float w=precise::exp(m-maximum);
+    \\  if(w>0.0f) {sum+=w*partial[base*uint(D)+d];denom+=w*n;}
+    \\ }
     \\}
     \\out[i]=OutT(denom>0.0f?sum/denom:0.0f);
 ;
@@ -2189,4 +2197,42 @@ test "a GLM state grown ahead of its append holds the bytes the append's own gro
         }
     };
     try std.testing.expect(grew > 0);
+}
+
+test "splithunt3: glm5 latent MERGE must guard dead-split +Inf stats and underflowed 0*NaN partial" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var scope = Scope{ .s = s };
+    defer scope.deinit();
+
+    const D: c_int = 64;
+    const S: c_int = 2;
+    const pinf = std.math.inf(f32);
+
+    // Split 0 valid: stats = {max=0.0, denom=1.0}, partial = 2.0.
+    // Split 1 dead: stats = {max=+Inf, denom=0.0}, partial = 0.0.
+    // MERGE:475 computes `maximum = max(maximum, stats[...])` WITHOUT checking `denom > 0.0f && isfinite(m)`:
+    // -> maximum = +Inf -> split 0 gets w = exp(0.0 - +Inf) = 0.0 -> denom = 0.0 -> output silently zeroed (0.0 instead of 2.0)!
+    var partial_h: [@as(usize, S * D)]f32 = @splat(0.0);
+    for (0..@as(usize, D)) |d| partial_h[d] = 2.0;
+    const stats_h = [_]f32{ 0.0, 1.0, pinf, 0.0 };
+
+    const partial = try scope.own(mlx.mlx_array_new_data(&partial_h, &.{ 1, 1, S, D }, 4, .float32));
+    const stats = try scope.own(mlx.mlx_array_new_data(&stats_h, &.{ 1, 1, S, 2 }, 4, .float32));
+    const out_sh = [_]c_int{ 1, 1, D };
+    const mc_acq = try attn_merge_cfgs.acquire(
+        &.{.{ .shape = &out_sh, .dt = .float32 }},
+        .{ @intCast(D), 1, 1 },
+        .{ 64, 1, 1 },
+        &.{ .{ .name = "ROWS", .v = 1 }, .{ .name = "H", .v = 1 }, .{ .name = "D", .v = D }, .{ .name = "SPLITS", .v = S } },
+        &.{.{ .name = "OutT", .dt = .float32 }},
+    );
+    defer mc_acq.release();
+    const mk = try kernel(&merge_kernel, "sushi_glm_latent_merge", &.{ "partial", "stats" }, &.{"out"}, MERGE);
+    const mv = try apply(mk, &.{ partial, stats }, mc_acq.cfg, s);
+    defer _ = mlx.mlx_vector_array_free(mv);
+    const out = try kernelOutput(&scope, mv, 0);
+    try mlx.check(mlx.mlx_array_eval(out));
+    const got = mlx.mlx_array_data_float32(out).?[0..@as(usize, D)];
+    for (got) |v| try std.testing.expectApproxEqAbs(@as(f32, 2.0), v, 1e-4);
 }

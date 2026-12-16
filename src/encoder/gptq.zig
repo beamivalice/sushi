@@ -384,14 +384,32 @@ const Rows = struct {
                     const grp = j / g;
                     if (j % g == 0) {
                         const mm = minMaxSlice(row[j..][0..g]);
-                        var scale = bf16Round((mm.hi - mm.lo) / maxq);
-                        if (scale == 0) scale = 1;
-                        self.r.scales[gi * groups + grp] = bf16Bits(scale);
-                        self.r.biases[gi * groups + grp] = bf16Bits(bf16Round(mm.lo));
+                        const bounds_ok = std.math.isFinite(mm.lo) and std.math.isFinite(mm.hi) and mm.lo <= mm.hi;
+                        var bias_v: f32 = if (bounds_ok) bf16Round(mm.lo) else 0.0;
+                        if (!std.math.isFinite(bias_v)) bias_v = std.math.copysign(bf16Value(0x7F7F), mm.lo);
+                        var scale_bits: u16 = if (bounds_ok) blk: {
+                            const span_f64 = (@as(f64, mm.hi) - @as(f64, mm.lo)) / @as(f64, maxq);
+                            const max_s_f64 = @as(f64, std.math.floatMax(f32)) / @as(f64, maxq);
+                            const clamped: f32 = @floatCast(@min(span_f64, max_s_f64));
+                            var sb = bf16Bits(clamped);
+                            // Step down if BF16 round-to-nearest-even pushed maxq * scale (+ bias) past f32 max.
+                            while (sb > 0 and (!std.math.isFinite(bf16Value(sb)) or !std.math.isFinite(maxq * bf16Value(sb)) or !std.math.isFinite(maxq * bf16Value(sb) + bias_v))) {
+                                sb -= 1;
+                            }
+                            break :blk sb;
+                        } else bf16Bits(1.0);
+                        if (bf16Value(scale_bits) == 0) scale_bits = bf16Bits(1.0);
+                        self.r.scales[gi * groups + grp] = scale_bits;
+                        self.r.biases[gi * groups + grp] = bf16Bits(bias_v);
                     }
                     const scale = bf16Value(self.r.scales[gi * groups + grp]);
                     const bias = bf16Value(self.r.biases[gi * groups + grp]);
-                    const q = std.math.clamp(roundEven((row[j] - bias) / scale), 0, maxq);
+                    const diff = row[j] - bias;
+                    const ratio = if (std.math.isFinite(diff))
+                        diff / scale
+                    else
+                        @as(f32, @floatCast((@as(f64, row[j]) - @as(f64, bias)) / @as(f64, scale)));
+                    const q = if (std.math.isFinite(ratio)) std.math.clamp(roundEven(ratio), 0, maxq) else 0;
                     const deq = q * scale + bias;
                     self.r.codes[gi * n_in + j] = @intFromFloat(q);
                     const e = (row[j] - deq) / u[j * in + j];
@@ -532,6 +550,7 @@ fn bf16Round(x: f32) f32 {
 }
 
 fn bf16Bits(x: f32) u16 {
+    if (std.math.isNan(x)) return 0x7FC0;
     const u: u32 = @bitCast(x);
     return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
 }
@@ -1191,4 +1210,31 @@ test "splithunt2: gptq Factor.init rejects f32-overflowing ridge instead of retu
     } else |err| {
         try t.expectEqual(error.GptqNotPositiveDefinite, err);
     }
+}
+
+test "splithunt3: gptq quantizeRows must not overflow (mm.hi - mm.lo) to +Inf scale and poison row with NaN" {
+    const t = std.testing;
+    // Two groups of 32 columns (in=64), identity Hessian (well-conditioned SPD).
+    const in: usize = 64;
+    const h = try t.allocator.alloc(f32, in * in);
+    defer t.allocator.free(h);
+    @memset(h, 0.0);
+    for (0..in) |i| h[i * in + i] = 1.0;
+
+    var f = try Factor.init(t.allocator, null, h, in);
+    defer f.deinit(t.allocator);
+
+    // Group 0 has finite weights spanning +-2^127 (mm.hi - mm.lo overflows f32 to +Inf -> bf16Round(+Inf) = +Inf ->
+    // q = 0 -> deq = 0 * +Inf + bias = NaN -> e = NaN poisons feedback and group 1!).
+    // Group 1 has ordinary finite weights 1.0.
+    var w: [in]f32 = undefined;
+    const max_ext: f32 = std.math.ldexp(@as(f32, 1.0), 127);
+    for (0..32) |j| w[j] = if (j % 2 == 0) -max_ext else max_ext;
+    for (32..64) |j| w[j] = 1.0;
+
+    var r = try quantizeRows(t.allocator, null, &w, 1, in, &f, .{ .bits = 4, .group = 32 });
+    defer r.deinit(t.allocator);
+    for (r.scales) |sb| try t.expect(std.math.isFinite(bf16Value(sb)) and bf16Value(sb) > 0.0);
+    for (r.biases) |bb| try t.expect(std.math.isFinite(bf16Value(bb)));
+    for (r.deq) |v| try t.expect(std.math.isFinite(v));
 }

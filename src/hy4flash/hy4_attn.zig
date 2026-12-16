@@ -39,7 +39,9 @@ const head: [:0]const u8 =
     \\threadgroup int rsrc[2][KT];
     \\const int hh = int(tid) >> 4, sub = int(tid) & 15;
     \\const bool soft = int(tid) < HB * 16;
-    \\float m = soft ? float(sink[metal::min(h0 + hh, H - 1)]) * LOG2E : 0.0f, lsum = 1.0f;
+    \\const float sink_val = soft ? float(sink[metal::min(h0 + hh, H - 1)]) * LOG2E : -INFINITY;
+    \\const bool sink_fin = soft && metal::isfinite(sink_val);
+    \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     \\bfloat16_t qh[QS][16], qm[QS][16], qo[QS][16];
     \\{
     \\  const size_t qs0 = size_t(ql_strides[0]), qs1 = size_t(ql_strides[1]), qs2 = size_t(ql_strides[2]);
@@ -308,7 +310,9 @@ const simd_head: [:0]const u8 =
     \\threadgroup int rsrc[2][KT];
     \\const int hh = int(tid) >> 4, sub = int(tid) & 15;
     \\const bool soft = int(tid) < HB * KT;
-    \\float m = soft ? float(sink[metal::min(h0 + hh, H - 1)]) * 1.4426950408889634f : 0.0f, lsum = 1.0f;
+    \\const float sink_val = soft ? float(sink[metal::min(h0 + hh, H - 1)]) * 1.4426950408889634f : -INFINITY;
+    \\const bool sink_fin = soft && metal::isfinite(sink_val);
+    \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     \\float2 qf[RT][DT];
     \\float2 qr[RT];
     \\const bool has_rope = work && (int(sg) * 8 < R);
@@ -1215,6 +1219,46 @@ test "hy4 attn: non-NAX SIMD and NAX picks stay finite when sink is -inf and til
                 const off = (hi * 2 + 1) * lu;
                 for (got[off .. off + lu]) |v| try testing.expectEqual(@as(f32, 0.0), v);
             }
+        }
+    }.check;
+    try runCheck(es);
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        const device = @import("sushi_exl3").device;
+        const simd = device.withProfile(device.simdOnly());
+        defer simd.end();
+        try runCheck(es);
+    }
+}
+
+test "splithunt3: hy4 attn NAX and SIMD must guard non-finite +Inf sink instead of returning NaN" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    const runCheck = struct {
+        fn check(s: api.Stream) !void {
+            var prng = std.Random.DefaultPrng.init(0x51ad_0003);
+            const rnd = prng.random();
+            var o: Ops = .{ .s = s };
+            defer o.deinit();
+            const h: c_int = 16;
+            const lat: c_int = 512;
+            const rope_d: c_int = 64;
+            const t: c_int = 1;
+            const n: c_int = 16;
+            const x = try Host.init(rnd, h, lat, rope_d, t, n, 1.0, false);
+            defer x.deinit();
+            // Head 0 has +Inf sink: both NAX (:42,177) and SIMD (:311,485) initialize m = +Inf, lsum = 1.0f,
+            // then corr = (m > -INFINITY) ? exp2(+Inf - +Inf) : 0 = NaN -> head 0 output is ALL NaN!
+            x.sinks[0] = std.math.inf(f32);
+            const arr = try x.arrays(&o, true);
+            const got = try hostF32(&o, try o.own(try range(s, arr.q, arr.keys, arr.sinks, 1.0 / 16.0, 0, 0, 0, t)));
+            for (got) |v| try testing.expect(std.math.isFinite(v));
         }
     }.check;
     try runCheck(es);

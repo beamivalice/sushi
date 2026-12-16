@@ -221,7 +221,7 @@ for(int t0=0;t0<L;t0+=BK) {
     }
   }
 }
-float2 inv=1.0f/sum_score;
+float2 inv=float2((sum_score.x>0.0f)?(1.0f/sum_score.x):0.0f,(sum_score.y>0.0f)?(1.0f/sum_score.y):0.0f);
 O.template row_bin_op<QsaMul>(inv);
 device T* Op=out+(((long)bb*Hq+hk*gqa)*qL+s)*BD+warp*128;
 O.store_rows(Op,qL*BD,short(gqa));
@@ -661,7 +661,7 @@ UNROLL for (short i = 0; i < 2; ++i) {
   if (i == 1 && !r1_ok) {
     continue;
   }
-  const float rr = 1.0f / sum_s[i];
+  const float rr = (sum_s[i] > 0.0f) ? (1.0f / sum_s[i]) : 0.0f;
   device bfloat* o = (device bfloat*)out + ((size_t(bb) * size_t(Hq) + (i == 0 ? h0 : h1)) * qL + (i == 0 ? t0 : t1)) * D + dh * 128 + fcol;
   UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
     vec<bfloat, 8> w;

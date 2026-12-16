@@ -1958,3 +1958,78 @@ test "issue #1053: rollbackQsaAux fallback refuses inside active narrow arena wi
     try mlx.check(mlx.mlx_add(&sum, entry.aux_state, entry.aux_state, s));
     try mlx.check(mlx.mlx_array_eval(sum));
 }
+
+test "splithunt3: qwen4 QSA gather & NAX kernels must guard zero sum_score (1.0f / sum_score -> NaN on finite BF16 overflow)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    // Finite BF16 Q=+1e20, K=-1e20 (both valid normal BF16 < 3.39e38), V=1.0:
+    // dot(Q, K) = -256e40 overflows f32 to -Inf -> max_score stays -3e38/-FLT_MAX -> exp2(-Inf - max_score) = 0 ->
+    // sum_score = 0.0f -> unguarded `1.0f / sum_score = +Inf` -> `O * inv = 0 * +Inf = NaN`!
+    const hq: c_int = 8;
+    const hkv: c_int = 1;
+    const hd: c_int = 256;
+    const qL: c_int = 16;
+    const kL: c_int = 64;
+    const kb: c_int = 4;
+    const ratio: c_int = 4;
+    const scale: f32 = 1.0 / 16.0;
+
+    const q_f32 = try testing.allocator.alloc(f32, @as(usize, hq * qL * hd));
+    defer testing.allocator.free(q_f32);
+    @memset(q_f32, 1.0e20);
+    const k_f32 = try testing.allocator.alloc(f32, @as(usize, hkv * kL * hd));
+    defer testing.allocator.free(k_f32);
+    @memset(k_f32, -1.0e20);
+    const v_f32 = try testing.allocator.alloc(f32, @as(usize, hkv * kL * hd));
+    defer testing.allocator.free(v_f32);
+    @memset(v_f32, 1.0);
+    var blk_i32: [@as(usize, qL * kb)]i32 = undefined;
+    for (0..@as(usize, qL)) |qi| {
+        for (0..@as(usize, kb)) |bi| blk_i32[qi * @as(usize, kb) + bi] = @intCast(bi);
+    }
+
+    const q_shape = [_]c_int{ 1, hq, qL, hd };
+    const kv_shape = [_]c_int{ 1, hkv, kL, hd };
+    const blk_shape = [_]c_int{ 1, qL, kb };
+    const q_raw = mlx.mlx_array_new_data(q_f32.ptr, &q_shape, 4, .float32);
+    defer _ = mlx.mlx_array_free(q_raw);
+    const k_raw = mlx.mlx_array_new_data(k_f32.ptr, &kv_shape, 4, .float32);
+    defer _ = mlx.mlx_array_free(k_raw);
+    const v_raw = mlx.mlx_array_new_data(v_f32.ptr, &kv_shape, 4, .float32);
+    defer _ = mlx.mlx_array_free(v_raw);
+
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_astype(&q, q_raw, .bfloat16, s));
+    try mlx.check(mlx.mlx_astype(&k, k_raw, .bfloat16, s));
+    try mlx.check(mlx.mlx_astype(&v, v_raw, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(q));
+    try mlx.check(mlx.mlx_array_eval(k));
+    try mlx.check(mlx.mlx_array_eval(v));
+    const blocks = mlx.mlx_array_new_data(&blk_i32, &blk_shape, 3, .int32);
+    defer _ = mlx.mlx_array_free(blocks);
+    try mlx.check(mlx.mlx_array_eval(blocks));
+
+    // Exercise both NAX (qsa_nax.metal:664 `1.0f / sum_s[i]`) and SIMD (qwen4_qsa_gather.zig:330/820 `1.0f / sum_score`).
+    for ([_]bool{ true, false }) |want_nax| {
+        qwen4_qsa_gather.qsa_nax_override = want_nax;
+        defer qwen4_qsa_gather.qsa_nax_override = null;
+        qwen4_qsa_gather.qsa_gather_override = true;
+        defer qwen4_qsa_gather.qsa_gather_override = null;
+        qwen4_qsa_gather.qsa_gather_min_kv_override = 1;
+        defer qwen4_qsa_gather.qsa_gather_min_kv_override = null;
+
+        const out = (try qwen4_qsa_gather.gatherQsa256(s, q, k, v, scale, blocks, ratio)) orelse return error.GatherDeclined;
+        defer _ = mlx.mlx_array_free(out);
+        var out_f32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out_f32);
+        try mlx.check(mlx.mlx_astype(&out_f32, out, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(out_f32));
+        const data = mlx.mlx_array_data_float32(out_f32).?[0..mlx.mlx_array_size(out_f32)];
+        for (data) |val| try testing.expect(std.math.isFinite(val));
+    }
+}
