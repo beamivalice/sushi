@@ -563,7 +563,7 @@ pub const ModelBill = struct {
 
     const owners = [_]struct { Line, []const u8 }{
         .{ .weights, "weights" }, .{ .slots, "slots" }, .{ .kv_slab, "kv_slab" }, .{ .static, "static" }, .{ .pipelines, "pipelines" },
-        .{ .arena, "arena" }, .{ .host, "host" },       .{ .margin, "margin" },
+        .{ .arena, "arena" },     .{ .host, "host" },   .{ .margin, "margin" },
     };
 
     pub fn sum(m: ModelBill) u64 {
@@ -629,7 +629,8 @@ pub const Verdict = enum {
 pub fn decide(s: Snapshot, need: u64) Verdict {
     const fits = struct {
         fn without(snap: Snapshot, ask: u64, freed: u64) bool {
-            return (snap.committed -| freed) +| ask <= snap.budget;
+            const after = snap.committed -| freed;
+            return after <= snap.budget and ask <= snap.budget - after;
         }
     }.without;
     if (fits(s, need, 0)) return .admit;

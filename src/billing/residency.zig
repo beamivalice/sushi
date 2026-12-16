@@ -247,7 +247,7 @@ pub fn pickLruVictimPos(
         if (isExcluded(e.index, target_index)) continue;
         if (containsIndex(evicted_indices, e.index)) continue;
         if (skip_ledger and e.is_ledger) continue;
-        if (e.last_used_ns < best_used or (e.last_used_ns == best_used and e.index < best_idx)) {
+        if (best_pos == null or e.last_used_ns < best_used or (e.last_used_ns == best_used and e.index < best_idx)) {
             best_used = e.last_used_ns;
             best_idx = e.index;
             best_pos = pos;
@@ -367,7 +367,9 @@ pub fn planLoad(
             (if (prefer_non_ledger) pickLruVictimPos(entries, incoming.target_index, victims_out[0..n], false) else null) orelse {
             const loads_alone = !policy.mem_cap_binds_alone and
                 (totals.resident_bytes -| freed) == 0 and
-                other_reserved == 0;
+                other_reserved == 0 and
+                unseen == 0 and
+                projected_count == 1;
             if (count_ok and loads_alone) {
                 return .{ .admit = .{ .victims_len = n, .loads_alone = true } };
             }
