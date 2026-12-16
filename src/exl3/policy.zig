@@ -226,8 +226,14 @@ pub const DecodePolicy = struct {
     shared_first: bool,
     /// Whether `9..16`-row (`.ungated_fused`) or `9..64`-row (`.none`) routed decode redirects to the sorted BF16 NAX prefill chain.
     routed_nax_prefill: bool,
-    /// Whether `5..16`-row (`.ungated_fused`) or `5..64`-row (`.none`) routed decode redirects to the sorted `BM=16` INT8 NAX arm when INT8 MoE serves the bank.
+    /// Hardware and occupancy eligibility for sorted INT8 NAX, independent of activation precision.
     routed_nax_i8: bool = false,
+
+    /// Decode keeps floating-point activations even when a dense batch fills an INT8 tile.
+    /// Only a test/bench override can opt into quantization at decode widths.
+    pub fn wantsRoutedI8(self: DecodePolicy, rows: c_int, force: ?bool) bool {
+        return self.routed_nax_i8 and (force orelse (rows > DECODE_ROWS_MAX));
+    }
 };
 
 /// Resolved decode/verify/prefill policy for a uniform-rate EXL3 MoE bank.
@@ -1920,4 +1926,23 @@ test "exl3 policy: PAIR1 Ultra 5120x1536 prepared decode grid" {
             try t.expectEqual(1280, down_x * geo.topk);
         }
     }
+}
+
+test "exl3 policy: dense routed decode preserves floating point through 16 rows" {
+    const t = std.testing;
+    const Case = struct { geo: Geometry, rows: c_int, mode: SharedMode = .none };
+    for ([_]Case{
+        .{ .geo = .{ .hidden = 5120, .inter = 2304, .experts = 3, .topk = 3 }, .rows = 5 },
+        .{ .geo = .{ .hidden = 1536, .inter = 1536, .experts = 24, .topk = 16, .tile_major = true }, .rows = 8 },
+        .{ .geo = .{ .hidden = 5120, .inter = 512, .experts = 12, .topk = 8, .tile_major = true }, .rows = 16, .mode = .ungated_fused },
+    }) |c| {
+        const dp = decodePolicy(c.mode, c.geo, c.rows, c.rows * c.geo.topk, prof_m5_ultra, true, .{});
+        try t.expect(dp.wantsRoutedI8(c.rows, true));
+        try t.expect(!dp.wantsRoutedI8(c.rows, null));
+        try t.expectEqual(c.rows == 16, dp.routed_nax_prefill);
+        if (c.rows == 8) try t.expect(dp.prepared and dp.group == 2);
+    }
+    const wide = decodePolicy(.none, .{ .hidden = 5120, .inter = 512, .experts = 12, .topk = 8 }, 17, 136, prof_m5_ultra, false, .{});
+    try t.expect(wide.wantsRoutedI8(17, null));
+    try t.expect(!wide.wantsRoutedI8(17, false));
 }

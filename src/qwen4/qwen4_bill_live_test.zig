@@ -657,8 +657,10 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     affine_int8.override = false;
     defer affine_int8.override = saved_affine_i8;
     const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
-    // A 32 GB M1 has no NAX, so INT8 NAX prefill is inactive and the FP16 bill holds verbatim (including PR #733's
-    // unconditional 7_281_664 B PLE NgramRowCache host RAM bill for `qwen4-stq-cut`'s 66,816 100-byte rows).
+    // Every arm includes one 7_281_856 B PLE cache for qwen4-stq-cut: 66_816 × (100 B row + 8 B key/age),
+    // a 65_536 B doorkeeper and the 192 B RowCache owner. The M1 has no NAX and uses FP16.
+    const fp16_bill: u64 = 6_678_148_634;
+    const int8_moe_bill: u64 = 6_632_894_834;
     {
         const no_nax = sushi_exl3.device.forceMatrix(false);
         defer no_nax.end();
@@ -666,16 +668,15 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         for ([_]u64{ 17, 18 }) |budget| got.add(plan_at.needAt(budget * gib).?);
         // A 32 GB M1 at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin): about 21 GB free, then free RAM
         // 200 MB over and under the cut's need.
-        for ([_]u64{ 21 * gib, 6_678_148_442 + 200 * mib, 6_678_148_442 - 200 * mib }) |free| {
+        for ([_]u64{ 21 * gib, fp16_bill + 200 * mib, fp16_bill - 200 * mib }) |free| {
             const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 28000 * mib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free };
             const planner = model_load_streaming.LoadPlanner{ .plan = plan_at, .readings = readings };
             for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
             got.add(streaming_budget.streamedBudgetThatFits(512 * gib, 0, planner));
         }
-        try fixtures.pinEq("the 32 GB recipe", &.{ 6678148442, 6678148442, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
+        try fixtures.pinEq("the 32 GB recipe", &.{ fp16_bill, fp16_bill, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
     }
-    // On NAX hardware, routed MoE INT8 (default on) drops the bill to `6_632_894_642`, while opting out (`int8_moe_force = false`)
-    // or disabling INT8 restores the FP16 MoE bill `6_678_148_442`.
+    // On NAX, opting out of routed MoE INT8 or disabling INT8 restores the FP16 bill.
     {
         const nax = sushi_exl3.device.forceMatrix(true);
         defer nax.end();
@@ -685,22 +686,22 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         defer sushi_exl3.kernels.int8_moe_force = was_moe;
         sushi_exl3.kernels.int8_prefill_force = true;
         sushi_exl3.kernels.int8_moe_force = false;
-        try t.expectEqual(@as(u64, 6_678_148_442), plan_at.needAt(17 * gib).?);
-        try t.expectEqual(@as(u64, 6_678_148_442), plan_at.needAt(18 * gib).?);
+        try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
+        try t.expectEqual(fp16_bill, plan_at.needAt(18 * gib).?);
         sushi_exl3.kernels.int8_moe_force = true;
-        try t.expectEqual(@as(u64, 6_632_894_642), plan_at.needAt(17 * gib).?);
-        try t.expectEqual(@as(u64, 6_632_894_642), plan_at.needAt(18 * gib).?);
+        try t.expectEqual(int8_moe_bill, plan_at.needAt(17 * gib).?);
+        try t.expectEqual(int8_moe_bill, plan_at.needAt(18 * gib).?);
         if (nax_gate.verifyQmmNaxAvailable()) {
             affine_int8.override = true;
             // Producer -> int8 fusion reduces dense INT8 scratch on `QWEN4_TEST_MODEL` from 10240-wide
             // (`+10_027_008` B) to residual 2560-wide (`+2_506_752` B), saving `7_520_256` B.
-            try t.expectEqual(@as(u64, 6_635_401_394), plan_at.needAt(17 * gib).?);
-            try t.expectEqual(@as(u64, 6_635_401_394), plan_at.needAt(18 * gib).?);
+            try t.expectEqual(int8_moe_bill + 2_506_752, plan_at.needAt(17 * gib).?);
+            try t.expectEqual(int8_moe_bill + 2_506_752, plan_at.needAt(18 * gib).?);
             affine_int8.override = false;
         }
         sushi_exl3.kernels.int8_prefill_force = false;
-        try t.expectEqual(@as(u64, 6_678_148_442), plan_at.needAt(17 * gib).?);
-        try t.expectEqual(@as(u64, 6_678_148_442), plan_at.needAt(18 * gib).?);
+        try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
+        try t.expectEqual(fp16_bill, plan_at.needAt(18 * gib).?);
     }
 }
 

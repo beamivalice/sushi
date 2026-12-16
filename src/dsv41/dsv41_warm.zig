@@ -673,7 +673,12 @@ fn warmOwnSpPicks(m: *Model) !void {
     for (data, 0..) |*v, i| v.* = @intCast(i % k);
     const gathered = try sc.ints(data, &.{ 2, 2, 2, ci(k) });
     const rows = try sc.reshape(try sc.transpose(gathered, &.{ 1, 0, 2, 3 }), &.{ 8, ci(k) });
-    try evalAll(&.{rows});
+    // A tiled scan can start before every query sees k keys. Later spans skip this
+    // broadcast, and a single-tile top-k can fold it into the selection kernel.
+    const ids = try sc.ints(&.{ 0, 1, 0, 1 }, &.{ 2, 2 });
+    const lens = try sc.ints(&.{ 1, 2 }, &.{ 2, 1 });
+    const masked = try sc.where(try sc.lt(ids, lens), ids, try sc.i(-1));
+    try evalAll(&.{ rows, masked });
 }
 
 /// Warms the opt-in `SUSHI_LOOP_RING_WINDOW > cfg.window` windowed-indexer (`indexStreamWindowed`

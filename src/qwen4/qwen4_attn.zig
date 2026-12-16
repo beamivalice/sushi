@@ -1110,8 +1110,9 @@ fn gatedFullAttnImpl(
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "array", ctx.arch_ctx.qwen4.qsa_mask, .{ .ctx = null }, false, self.s));
             }
         }
-    } else if (if (self.config.head_dim == 256 and seq_len >= 1 and seq_len < FUSED256_MIN_Q_LEN and kv_len >= seq_len and kv_view.has_quant_triple)
-        try qwen4_qsa_attn.qsaDenseQuantAttnWith(self.s, q_rope, &kv_view, attn_scale, qwen4_qsa.qsaAdaptiveNsplit(self, ctx))
+    } else if (if (self.config.head_dim == 256 and seq_len >= 1 and seq_len < FUSED256_MIN_Q_LEN and kv_len >= seq_len and
+        (kv_view.has_quant_triple or layer != cfg.num_hidden_layers or self.cache.config.scheme == .off))
+        try qwen4_qsa_attn.qsaDenseAttnWith(self.s, q_rope, &kv_view, attn_scale, qwen4_qsa.qsaAdaptiveNsplit(self, ctx))
     else
         null) |out|
     {
@@ -1555,7 +1556,7 @@ pub fn qwen4AttnProjectedBatch(
         const result = if (sparse)
             try qwen4_qsa_attn.qsaBatchedSlotsAttn(self.s, stacked_q, kv_views[start..end], blocks[start..end], ratio, attn_scale, adaptive_nsplit)
         else
-            try qwen4_qsa_attn.qsaDenseQuantAttnBatchedWith(self.s, stacked_q, kv_views[start..end], attn_scale, adaptive_nsplit);
+            try qwen4_qsa_attn.qsaDenseAttnBatchedWith(self.s, stacked_q, kv_views[start..end], attn_scale, adaptive_nsplit);
         var batched_out = result orelse break;
         defer _ = mlx.mlx_array_free(batched_out);
         if (sparse) {
@@ -1647,7 +1648,7 @@ pub fn qwen4AttnProjectedBatch(
                     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "array", ctx.arch_ctx.qwen4.qsa_mask, .{ .ctx = null }, false, self.s));
                 }
             }
-        } else if (try qwen4_qsa_attn.qsaDenseQuantAttnWith(self.s, q_ropes[i], kv_view, attn_scale, adaptive_nsplit)) |out| {
+        } else if (try qwen4_qsa_attn.qsaDenseAttnWith(self.s, q_ropes[i], kv_view, attn_scale, adaptive_nsplit)) |out| {
             _ = mlx.mlx_array_free(attn_out);
             attn_out = out;
             if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;

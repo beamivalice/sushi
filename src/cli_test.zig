@@ -289,10 +289,10 @@ test "memory tiers: installed RAM rounds down to whole GB and picks fits or may 
     const glm = aliasForRepo(resolveShortName("glm-5.3-flash").?.repo).?;
     try testing.expectEqual(Verdict.may_stream, verdictFor(glm, 96));
     try testing.expectEqual(Verdict.fits, verdictFor(glm, 128));
-    // The 80 GiB expert-cache launch fits a 96 GB Mac at a 93,000 MB GPU limit; below it the pack may stream.
     const dsv41 = aliasForRepo(resolveShortName("deepseek-v4.1-flash").?.repo).?;
-    try testing.expectEqual(Verdict.may_stream, verdictFor(dsv41, 95));
-    try testing.expectEqual(Verdict.fits, verdictFor(dsv41, 96));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(dsv41, 48));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(dsv41, 63));
+    try testing.expectEqual(Verdict.fits, verdictFor(dsv41, 64));
     const glm2 = aliasForRepo(resolveShortName("glm-5.3-flash:2bpw").?.repo).?;
     try testing.expectEqual(Verdict.may_stream, verdictFor(glm2, 95));
     try testing.expectEqual(Verdict.fits, verdictFor(glm2, 96));
@@ -410,7 +410,7 @@ test "pull: Hugging Face's 401/403/404 mean a missing repo, other failures mean 
 }
 
 test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended per model, Qwen 2.75bpw and Hy4-Flash 2.25bpw" {
-    try test_note.needArchs(&.{"qwen4"});
+    try test_note.needArchs(&.{ "qwen4", "dsv41", "hy4flash" });
     var rows: [aliases.len]CatalogRow = undefined;
     for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = i == 1 };
     var buf: [4096]u8 = undefined;
@@ -422,6 +422,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     var recommended: usize = 0;
     var qwen = false;
     var qwen4_35b = false;
+    var dsv41 = false;
     var hy4 = false;
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
@@ -433,10 +434,12 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
             try testing.expect(std.mem.indexOf(u8, line, "yes") != null);
         } else if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:4bpw")) {
             qwen4_35b = true;
+        } else if (std.mem.startsWith(u8, line, "deepseek-v4.1-flash:1.75bpw")) {
+            dsv41 = true;
         } else if (std.mem.startsWith(u8, line, "hy4-flash:2.25bpw")) hy4 = true;
     }
-    try testing.expect(qwen and qwen4_35b and hy4);
-    try testing.expectEqual(@as(usize, 3), recommended);
+    try testing.expect(qwen and qwen4_35b and dsv41 and hy4);
+    try testing.expectEqual(@as(usize, 4), recommended);
     try testing.expect(std.mem.indexOf(u8, out, "may stream (--memory-budget-gb)") != null);
 }
 

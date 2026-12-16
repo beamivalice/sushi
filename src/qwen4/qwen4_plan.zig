@@ -2951,6 +2951,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     norm.ids_cap = @max(in.ids_cap, 0);
     norm.logits_rows = @max(in.logits_rows, 0);
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, MAX_BATCH_ROWS);
+    if (norm.kv.scheme == .off) d.addInt("dense bf16 solo split-k", 1);
     d.addInt("joined verify max rows", @intCast(qwen4_common.JOIN_LMHEAD_MAX_ROWS));
     d.addInt("mtp max depth", mtp_mod.MAX_DEPTH);
     if (norm.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);

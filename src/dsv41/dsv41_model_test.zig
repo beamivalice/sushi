@@ -4618,6 +4618,8 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
         for ([_]*Request{ &r0, &r1 }, [_]u32{ 1, 2 }) |req, tok| {
             const fscope = try dsv41_model.enterForward(tm, req);
             defer fscope.endForward();
+            // The second token completes the first ratio-two group inside the wide arena.
+            try dsv41_model.reserveFor(tm, 2);
             const seed = try dsv41_model.extend(tm, &.{tok}, .last);
             defer _ = mlx.mlx_array_free(seed);
             try mlx.check(mlx.mlx_array_eval(seed));
