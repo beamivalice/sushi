@@ -1528,8 +1528,17 @@ AFFINE_FC_INLINE void affine_quantize_pack_fc(
   OutType output = 0;
 
   for (int i = 0; i < values_per_reduce; i++) {
-    uint8_t val =
-        static_cast<uint8_t>(min(round((w_thread[i] - bias) / scale), n_bins));
+    uint8_t val = 0u;
+    const float v = w_thread[i];
+    if (metal::isfinite(v)) {
+      const float diff = v - bias;
+      const float ratio =
+          metal::isfinite(diff) ? (diff / scale) : (v / scale - bias / scale);
+      const float qf = metal::isfinite(ratio)
+          ? metal::clamp(round(ratio), 0.0f, n_bins)
+          : 0.0f;
+      val = static_cast<uint8_t>(qf);
+    }
     if (FC_BITS == 8) {
       output = val;
     } else {
@@ -1601,11 +1610,11 @@ template <typename T>
       : offset * size_t(bytes_per_pack) / size_t(max(writes_per_reduce, 1));
 
   float w_thread[4];
-  float w_min = Limits<T>::max;
-  float w_max = 0;
+  float w_min = metal::numeric_limits<float>::infinity();
+  float w_max = 0.0f;
 
   for (int i = 0; i < values_per_reduce; i++) {
-    float val = w[in_index + size_t(i)];
+    float val = float(w[in_index + size_t(i)]);
     w_thread[i] = val;
     w_min = min(w_min, val);
     w_max = max(w_max, val);
@@ -1614,14 +1623,31 @@ template <typename T>
   w_min = simd_min(w_min);
   w_max = simd_max(w_max);
 
-  float scale = max((w_max - w_min) / n_bins, eps);
-  bool side = abs(w_min) > abs(w_max);
-  scale = side ? scale : -scale;
-  float edge = side ? w_min : w_max;
-  float q0 = round(edge / scale);
-  bool at_zero = q0 == 0.0f;
-  scale = at_zero ? scale : edge / q0;
-  float bias = at_zero ? 0 : edge;
+  const bool bounds_finite =
+      metal::isfinite(w_min) && metal::isfinite(w_max) && (w_min <= w_max);
+  float scale = eps;
+  float bias = 0.0f;
+  if (bounds_finite) {
+    const float raw_range = w_max - w_min;
+    const float span = metal::isfinite(raw_range)
+        ? (raw_range / n_bins)
+        : (w_max / n_bins - w_min / n_bins);
+    scale = max(span, eps);
+    bool side = abs(w_min) > abs(w_max);
+    scale = side ? scale : -scale;
+    float edge = side ? w_min : w_max;
+    float q0 = round(edge / scale);
+    bool at_zero = (q0 == 0.0f);
+    if (at_zero) {
+      bias = 0.0f;
+    } else {
+      bias = edge;
+      if (metal::isfinite(q0)) {
+        const float refined = edge / q0;
+        if (metal::isfinite(refined) && refined != 0.0f) scale = refined;
+      }
+    }
+  }
 
   size_t gindex = in_index / size_t(FC_GROUP_SIZE);
   if (in_index % size_t(FC_GROUP_SIZE) == 0) {

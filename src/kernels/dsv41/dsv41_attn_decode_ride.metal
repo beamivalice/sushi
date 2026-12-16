@@ -105,15 +105,21 @@ threadgroup float t_mx[NSG], t_den[NSG];
 #pragma clang loop unroll(full)
 for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; t_acc[sg * D + lane * V + v] = acc[v]; }
 if (lane == 0) { t_mx[sg] = mx; t_den[sg] = den; }
-threadgroup_barrier(metal::mem_flags::mem_threadgroup);float M = sushi_fc_ld(sink, h, ST_DT);
-for (int g = 0; g < NSG; ++g) M = metal::max(M, t_mx[g]);
-float total = metal::precise::exp(sushi_fc_ld(sink, h, ST_DT) - M);
+threadgroup_barrier(metal::mem_flags::mem_threadgroup);const float sk_raw = sushi_fc_ld(sink, h, ST_DT);
+const bool sk_fin = metal::isfinite(sk_raw);
+float M = sk_fin ? sk_raw : -INFINITY;
+for (int g = 0; g < NSG; ++g) if (t_den[g] > 0.0f && metal::isfinite(t_mx[g])) M = metal::max(M, t_mx[g]);
+const bool m_fin = metal::isfinite(M);
+float total = (sk_fin && m_fin) ? metal::precise::exp(sk_raw - M) : 0.0f;
 float w[NSG];
-for (int g = 0; g < NSG; ++g) { w[g] = t_den[g] > 0.0f ? metal::precise::exp(t_mx[g] - M) : 0.0f; total += t_den[g] * w[g]; }
+for (int g = 0; g < NSG; ++g) {
+  w[g] = (t_den[g] > 0.0f && m_fin && metal::isfinite(t_mx[g])) ? metal::precise::exp(t_mx[g] - M) : 0.0f;
+  if (w[g] > 0.0f) total += t_den[g] * w[g];
+}
 for (int d = sg * 32 + lane; d < D; d += NSG * 32) {
   float o = 0.0f;
-  for (int g = 0; g < NSG; ++g) o += t_acc[g * D + d] * w[g];
-  float ov = dsv41_unrope_fc(sushi_fc_round(o / total, OT_DT), d, p0 + i, freqs, RD, D, OT_DT);
+  for (int g = 0; g < NSG; ++g) if (w[g] > 0.0f) o += t_acc[g * D + d] * w[g];
+  float ov = dsv41_unrope_fc(sushi_fc_round((total > 0.0f) ? (o / total) : 0.0f, OT_DT), d, p0 + i, freqs, RD, D, OT_DT);
   if (QAT != 0) ov = dsv41_fp8_store_fc(ov, OT_DT);
   sushi_fc_st(out, dsv41_head_at(i, h, H, meta[1], OG) * D + d, ov, OT_DT);
 }

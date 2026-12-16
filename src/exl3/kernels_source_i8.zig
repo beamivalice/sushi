@@ -115,13 +115,49 @@ pub const GEMM_NAX_I8_SOURCE: [:0]const u8 =
     \\  if (active) {
     \\    const uint col = output_base + uint(origin.x);
     \\    const size_t off = (size_t)(row0 + uint(origin.y)) * (size_t)ODIM + col;
-    \\    if (uint(origin.y) < sg_nlive && col < uint(ODIM) && uint(ODIM) - col >= 4u) {
-    \\      *(device half4 *)(y + off) = half4(acc0 * sw_f32);
-    \\      if (col + 16u < uint(ODIM) && uint(ODIM) - (col + 16u) >= 4u) *(device half4 *)(y + off + 16u) = half4(acc2 * sw_f32);
-    \\    }
-    \\    if (uint(origin.y) + 8u < sg_nlive && col < uint(ODIM) && uint(ODIM) - col >= 4u) {
-    \\      *(device half4 *)(y + off + (size_t)ODIM * 8u) = half4(acc1 * sw_f32);
-    \\      if (col + 16u < uint(ODIM) && uint(ODIM) - (col + 16u) >= 4u) *(device half4 *)(y + off + (size_t)ODIM * 8u + 16u) = half4(acc3 * sw_f32);
+    \\    const bool l0 = uint(origin.y) < sg_nlive;
+    \\    const bool l1 = uint(origin.y) + 8u < sg_nlive;
+    \\    if (col < uint(ODIM)) {
+    \\      if (uint(ODIM) - col >= 4u) {
+    \\        if (l0) *(device half4 *)(y + off) = half4(acc0 * sw_f32);
+    \\        if (l1) *(device half4 *)(y + off + (size_t)ODIM * 8u) = half4(acc1 * sw_f32);
+    \\      } else {
+    \\        const uint tail = uint(ODIM) - col;
+    \\        if (l0) {
+    \\          const half4 h0 = half4(acc0 * sw_f32);
+    \\          y[off] = h0.x;
+    \\          if (tail > 1u) y[off + 1u] = h0.y;
+    \\          if (tail > 2u) y[off + 2u] = h0.z;
+    \\        }
+    \\        if (l1) {
+    \\          const half4 h1 = half4(acc1 * sw_f32);
+    \\          const size_t off1 = off + (size_t)ODIM * 8u;
+    \\          y[off1] = h1.x;
+    \\          if (tail > 1u) y[off1 + 1u] = h1.y;
+    \\          if (tail > 2u) y[off1 + 2u] = h1.z;
+    \\        }
+    \\      }
+    \\      if (col + 16u < uint(ODIM)) {
+    \\        if (uint(ODIM) - (col + 16u) >= 4u) {
+    \\          if (l0) *(device half4 *)(y + off + 16u) = half4(acc2 * sw_f32);
+    \\          if (l1) *(device half4 *)(y + off + (size_t)ODIM * 8u + 16u) = half4(acc3 * sw_f32);
+    \\        } else {
+    \\          const uint tail2 = uint(ODIM) - (col + 16u);
+    \\          if (l0) {
+    \\            const half4 h2 = half4(acc2 * sw_f32);
+    \\            y[off + 16u] = h2.x;
+    \\            if (tail2 > 1u) y[off + 16u + 1u] = h2.y;
+    \\            if (tail2 > 2u) y[off + 16u + 2u] = h2.z;
+    \\          }
+    \\          if (l1) {
+    \\            const half4 h3 = half4(acc3 * sw_f32);
+    \\            const size_t off3 = off + (size_t)ODIM * 8u + 16u;
+    \\            y[off3] = h3.x;
+    \\            if (tail2 > 1u) y[off3 + 1u] = h3.y;
+    \\            if (tail2 > 2u) y[off3 + 2u] = h3.z;
+    \\          }
+    \\        }
+    \\      }
     \\    }
     \\  }
     \\  if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);

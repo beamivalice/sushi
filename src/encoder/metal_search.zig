@@ -7535,3 +7535,84 @@ test "splithunt: warpBeamSource preserves valid tail-biting when pi=0 target is 
         try t.expectEqual(format.f16BitsToF32(dec_bits[i]), gr[i]);
     }
 }
+
+test "splithunt2: PAIR1 sphereScatterScaleSource (n=64) and spherePullScaleSource (n=56) must clamp finite outliers" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const ctx = try metal_ctx.default();
+    const dummy = try dummyBuf(ctx);
+
+    // PAIR1 sphereScatterScaleSource (n=64) & spherePullScaleSource (n=56) sanitize NaN/Inf to 0,
+    // but omit finite outlier clamping -> a single 1e20f at pi=0 overflows half to INF (65504),
+    // leaving my_prev=INF so ALL 127 remaining normal steps become dead (scatter adds 65504 per step -> 8.3e6)!
+    for ([_]u32{ 56, 64 }) |n| {
+        const rate = format.Rate{ .n = n };
+        const pipe = try getPairSphereScaleKernel(t.allocator, ctx, n);
+        const tables = try getSphereTables(t.allocator, ctx, rate);
+        const rows: usize = pair_kernel.sphere_tiles_tg;
+        const in_e = try ctx.acquirePooled(rows * tile_len * @sizeOf(f32));
+        defer ctx.releasePooled(in_e);
+        const sse_e = try ctx.acquirePooled(rows * @sizeOf(f32));
+        defer ctx.releasePooled(sse_e);
+
+        const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_e.buf.bytes()[0 .. rows * tile_len * @sizeOf(f32)]));
+        @memset(in_f32, 0.25);
+        in_f32[1 * tile_len + 0] = 1e20; // single huge finite outlier at step 0
+
+        const pass = ctx.begin();
+        pass.pipeline(pipe);
+        pass.buffer(in_e.buf, 0, 0);
+        pass.buffer(tables.lookup, 0, 1);
+        pass.buffer(sse_e.buf, 0, 2);
+        pass.buffer(dummy, 0, 3);
+        pass.buffer(dummy, 0, 4);
+        pass.buffer(tables.radial_bounds, 0, 5);
+        pass.dispatchGroups(.{ .x = 1 }, .{ .x = pair_kernel.sphere_threads });
+        try pass.commit().wait();
+
+        const sse: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, sse_e.buf.bytes()[0 .. rows * @sizeOf(f32)]));
+        // Must not kill the remaining 127 steps to INF (65504 per step in scatter -> 8.3e6, or 65504 dead tile in pull)!
+        try t.expect(std.math.isFinite(sse[1]) and sse[1] < 65504.0);
+    }
+}
+
+test "splithunt2: SPEC1 pullScaleSource (K=7) must sanitize NaN/Inf and clamp finite outliers" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const ctx = try metal_ctx.default();
+    const dummy = try dummyBuf(ctx);
+
+    // SPEC1 pullScaleSource (K=7, w16) neither sanitizes NaN/Inf nor clamps finite outliers ->
+    // a single NaN / +Inf / 1e20f at step 0 kills every state to INF (65504)!
+    const dec = format.Decode{ .codebook = .spec1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w16") };
+    const rate = format.Rate{ .n = 112 }; // K=7 -> pullScaleSource
+    const hm = (encode.Code.of(dec, rate) orelse return error.CodebookUnsupported).hash_mask;
+    const pipe = try getSpec1PullScaleKernel(t.allocator, ctx, rate, dec.window);
+    const pull_bufs = try getSpec1PullTables(t.allocator, ctx, rate, dec.window, hm);
+    const in_e = try ctx.acquirePooled(4 * tile_len * @sizeOf(f32));
+    defer ctx.releasePooled(in_e);
+    const sse_e = try ctx.acquirePooled(4 * @sizeOf(f32));
+    defer ctx.releasePooled(sse_e);
+
+    const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_e.buf.bytes()[0 .. 4 * tile_len * @sizeOf(f32)]));
+    @memset(in_f32, 0.25);
+    in_f32[1 * tile_len + 0] = std.math.nan(f32);
+    in_f32[2 * tile_len + 0] = std.math.inf(f32);
+    in_f32[3 * tile_len + 0] = 1e20;
+
+    const pass = ctx.begin();
+    pass.pipeline(pipe);
+    pass.buffer(in_e.buf, 0, 0);
+    pass.buffer(pull_bufs.sorted, 0, 1);
+    pass.buffer(sse_e.buf, 0, 2);
+    pass.buffer(dummy, 0, 3);
+    pass.buffer(dummy, 0, 4);
+    pass.buffer(pull_bufs.bin_meta, 0, 5);
+    pass.dispatchGroups(.{ .x = 4 }, .{ .x = spec1_kernel.pullThreads(rate, dec.window) });
+    try pass.commit().wait();
+
+    const sse: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, sse_e.buf.bytes()[0 .. 4 * @sizeOf(f32)]));
+    for (sse) |v| {
+        try t.expect(std.math.isFinite(v) and v >= 0.0 and v < 65504.0);
+    }
+}

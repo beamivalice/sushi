@@ -359,7 +359,8 @@ const ROUTE_BODY =
     \\threadgroup int t_pick[K], t_ci[32 * K];
     \\#endif
     \\float s = 0.0f, v = -INFINITY;
-    \\if (e < E) {
+    \\bool avail = (e < E);
+    \\if (avail) {
     \\  const float z = logits[size_t(l) * E + e];
     \\  const float y = metal::exp(-metal::abs(z)), yp = 1.0f + y;
     \\  const float lp = yp == 1.0f ? y : y * (metal::log(yp) / (yp - 1.0f));
@@ -367,12 +368,21 @@ const ROUTE_BODY =
     \\  v = s + bias[(bias_shape[0] == 1 ? 0 : l) * E + e];
     \\  t_s[e] = s;
     \\}
+    \\if (e < K) t_pick[e] = 0;
     \\// A simdgroup's K best, best first, need no barrier; a candidate's place among them all is its pick.
     \\for (int r = 0; r < K; ++r) {
-    \\  const float bv = metal::simd_max(v);
-    \\  const int bi = metal::simd_min(v == bv && e < E ? e : 0x7fffffff);
-    \\  if (lane == 0) { t_cv[sg * K + r] = bv; t_ci[sg * K + r] = bi; }
-    \\  if (e == bi) v = -INFINITY;
+    \\  const bool has_ord = avail && !metal::isnan(v);
+    \\  float bv = -INFINITY;
+    \\  int bi = 0x7fffffff;
+    \\  if (metal::simd_any(has_ord)) {
+    \\    bv = metal::simd_max(has_ord ? v : -INFINITY);
+    \\    bi = metal::simd_min((has_ord && v == bv) ? e : 0x7fffffff);
+    \\  } else if (metal::simd_any(avail)) {
+    \\    bi = metal::simd_min(avail ? e : 0x7fffffff);
+    \\    bv = NAN;
+    \\  }
+    \\  if (lane == 0u) { t_cv[sg * K + r] = bv; t_ci[sg * K + r] = bi; }
+    \\  if (e == bi) avail = false;
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\const int nc = int((threads_per_threadgroup.x + 31) / 32) * K;
@@ -383,29 +393,52 @@ const ROUTE_BODY =
     \\    #pragma clang loop unroll(full)
     \\    for (int c = 0; c < 4; ++c) {
     \\      const int j = int(lane) + c * 32;
-    \\      lv[c] = j < nc ? t_cv[j] : -INFINITY;
-    \\      li[c] = j < nc ? t_ci[j] : 0x7fffffff;
+    \\      const bool ok = j < nc && t_ci[j] != 0x7fffffff;
+    \\      lv[c] = ok ? t_cv[j] : -INFINITY;
+    \\      li[c] = ok ? t_ci[j] : 0x7fffffff;
     \\    }
     \\    float sum = 0.0f;
     \\    for (int r = 0; r < K; ++r) {
-    \\      float mv = lv[0];
-    \\      int mi = li[0];
+    \\      float mv = -INFINITY;
+    \\      int mi = 0x7fffffff;
+    \\      bool m_ord = false;
     \\      #pragma clang loop unroll(full)
-    \\      for (int c = 1; c < 4; ++c) {
-    \\        if (lv[c] > mv || (lv[c] == mv && li[c] < mi)) { mv = lv[c]; mi = li[c]; }
+    \\      for (int c = 0; c < 4; ++c) {
+    \\        const int ci = li[c];
+    \\        if (ci == 0x7fffffff) continue;
+    \\        const float cv = lv[c];
+    \\        const bool c_ord = !metal::isnan(cv);
+    \\        bool better = false;
+    \\        if (mi == 0x7fffffff) {
+    \\          better = true;
+    \\        } else if (c_ord != m_ord) {
+    \\          better = c_ord;
+    \\        } else if (c_ord) {
+    \\          better = (cv > mv) || (cv == mv && ci < mi);
+    \\        } else {
+    \\          better = (ci < mi);
+    \\        }
+    \\        if (better) { mv = cv; mi = ci; m_ord = c_ord; }
     \\      }
-    \\      const float bv = metal::simd_max(mv);
-    \\      const int bi = metal::simd_min(mv == bv ? mi : 0x7fffffff);
-    \\      if (lane == 0u) { t_pick[r] = bi; sum += t_s[bi]; }
+    \\      int bi = 0x7fffffff;
+    \\      if (metal::simd_any(m_ord)) {
+    \\        const float bv = metal::simd_max(m_ord ? mv : -INFINITY);
+    \\        bi = metal::simd_min((m_ord && mv == bv) ? mi : 0x7fffffff);
+    \\      } else if (metal::simd_any(mi != 0x7fffffff)) {
+    \\        bi = metal::simd_min(mi);
+    \\      }
+    \\      if (lane == 0u) { t_pick[r] = bi; if (bi >= 0 && bi < E) sum += t_s[bi]; }
     \\      #pragma clang loop unroll(full)
     \\      for (int c = 0; c < 4; ++c) { if (li[c] == bi) { lv[c] = -INFINITY; li[c] = 0x7fffffff; } }
     \\    }
     \\    if (lane == 0u) {
     \\      const float div = NORM ? sum + 1e-20f : 1.0f;
     \\      for (int r = 0; r < K; ++r) {
-    \\        idx[l * K + r] = uint(t_pick[r]);
-    \\        ROUTE_SLOT(l * K + r, t_pick[r]);
-    \\        wts[l * K + r] = t_s[t_pick[r]] / div * scal[0];
+    \\        const int p = t_pick[r];
+    \\        const int ps = (p >= 0 && p < E) ? p : 0;
+    \\        idx[l * K + r] = uint(ps);
+    \\        ROUTE_SLOT(l * K + r, ps);
+    \\        wts[l * K + r] = (p >= 0 && p < E ? t_s[p] : 0.0f) / div * scal[0];
     \\      }
     \\    }
     \\  }
@@ -414,23 +447,38 @@ const ROUTE_BODY =
     \\if (e < nc) {
     \\  const float cv = t_cv[e];
     \\  const int ci = t_ci[e];
-    \\  int place = 0;
-    \\  for (int j = 0; j < nc; ++j) {
-    \\    const float u = t_cv[j];
-    \\    const int ui = t_ci[j];
-    \\    place += (u > cv || (u == cv && (ui < ci || (ui == ci && j < e)))) ? 1 : 0;
+    \\  if (ci != 0x7fffffff) {
+    \\    const bool c_ord = !metal::isnan(cv);
+    \\    int place = 0;
+    \\    for (int j = 0; j < nc; ++j) {
+    \\      const int ui = t_ci[j];
+    \\      if (ui == 0x7fffffff) continue;
+    \\      const float u = t_cv[j];
+    \\      const bool u_ord = !metal::isnan(u);
+    \\      bool u_better = false;
+    \\      if (u_ord != c_ord) {
+    \\        u_better = u_ord;
+    \\      } else if (u_ord) {
+    \\        u_better = (u > cv) || (u == cv && (ui < ci || (ui == ci && j < e)));
+    \\      } else {
+    \\        u_better = (ui < ci) || (ui == ci && j < e);
+    \\      }
+    \\      place += u_better ? 1 : 0;
+    \\    }
+    \\    if (place < K) t_pick[place] = ci;
     \\  }
-    \\  if (place < K) t_pick[place] = ci;
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\if (e == 0) {
     \\  float sum = 0.0f;
-    \\  for (int r = 0; r < K; ++r) sum += t_s[t_pick[r]];
+    \\  for (int r = 0; r < K; ++r) { const int p = t_pick[r]; if (p >= 0 && p < E) sum += t_s[p]; }
     \\  const float div = NORM ? sum + 1e-20f : 1.0f;
     \\  for (int r = 0; r < K; ++r) {
-    \\    idx[l * K + r] = uint(t_pick[r]);
-    \\    ROUTE_SLOT(l * K + r, t_pick[r]);
-    \\    wts[l * K + r] = t_s[t_pick[r]] / div * scal[0];
+    \\    const int p = t_pick[r];
+    \\    const int ps = (p >= 0 && p < E) ? p : 0;
+    \\    idx[l * K + r] = uint(ps);
+    \\    ROUTE_SLOT(l * K + r, ps);
+    \\    wts[l * K + r] = (p >= 0 && p < E ? t_s[p] : 0.0f) / div * scal[0];
     \\  }
     \\}
 ;
@@ -1432,15 +1480,21 @@ fn attnDecBody(comptime packed_comp: bool) [:0]const u8 {
 const ATTN_DEC_BODY = attnDecBody(false);
 const ATTN_DEC_PACKED_BODY = attnDecBody(true);
 const ATTN_DEC_TAIL =
-    \\float M = sink[h];
-    \\for (int g = 0; g < NSG; ++g) M = metal::max(M, t_mx[g]);
-    \\float total = metal::precise::exp(sink[h] - M);
+    \\const float sk_raw = float(sink[h]);
+    \\const bool sk_fin = metal::isfinite(sk_raw);
+    \\float M = sk_fin ? sk_raw : -INFINITY;
+    \\for (int g = 0; g < NSG; ++g) if (t_den[g] > 0.0f && metal::isfinite(t_mx[g])) M = metal::max(M, t_mx[g]);
+    \\const bool m_fin = metal::isfinite(M);
+    \\float total = (sk_fin && m_fin) ? metal::precise::exp(sk_raw - M) : 0.0f;
     \\float w[NSG];
-    \\for (int g = 0; g < NSG; ++g) { w[g] = t_den[g] > 0.0f ? metal::precise::exp(t_mx[g] - M) : 0.0f; total += t_den[g] * w[g]; }
+    \\for (int g = 0; g < NSG; ++g) {
+    \\  w[g] = (t_den[g] > 0.0f && m_fin && metal::isfinite(t_mx[g])) ? metal::precise::exp(t_mx[g] - M) : 0.0f;
+    \\  if (w[g] > 0.0f) total += t_den[g] * w[g];
+    \\}
     \\for (int d = sg * 32 + lane; d < D; d += NSG * 32) {
     \\  float o = 0.0f;
-    \\  for (int g = 0; g < NSG; ++g) o += t_acc[g * D + d] * w[g];
-    \\  OT ov = dsv41_unrope<OT>(OT(o / total), d, p0 + i, freqs, RD, D);
+    \\  for (int g = 0; g < NSG; ++g) if (w[g] > 0.0f) o += t_acc[g * D + d] * w[g];
+    \\  OT ov = dsv41_unrope<OT>(OT((total > 0.0f) ? (o / total) : 0.0f), d, p0 + i, freqs, RD, D);
     \\  if (QAT != 0) ov = dsv41_fp8_store<OT>(ov);
     \\  out[dsv41_head_at(i, h, H, meta[1], OG) * D + d] = ov;
     \\}
@@ -1503,12 +1557,16 @@ pub const ATTN_RIDE_PRE =
 /// (`ATTN_MERGE_SOURCE` finishes it).
 const ATTN_SPLIT_TAIL =
     \\float M = -INFINITY, l = 0.0f, w[NSG];
-    \\for (int g = 0; g < NSG; ++g) M = metal::max(M, t_mx[g]);
-    \\for (int g = 0; g < NSG; ++g) { w[g] = t_den[g] > 0.0f ? metal::precise::exp(t_mx[g] - M) : 0.0f; l += t_den[g] * w[g]; }
+    \\for (int g = 0; g < NSG; ++g) if (t_den[g] > 0.0f && metal::isfinite(t_mx[g])) M = metal::max(M, t_mx[g]);
+    \\const bool m_fin = metal::isfinite(M);
+    \\for (int g = 0; g < NSG; ++g) {
+    \\  w[g] = (t_den[g] > 0.0f && m_fin && metal::isfinite(t_mx[g])) ? metal::precise::exp(t_mx[g] - M) : 0.0f;
+    \\  if (w[g] > 0.0f) l += t_den[g] * w[g];
+    \\}
     \\const size_t base = (size_t(i) * H + h) * S + sp;
     \\for (int d = sg * 32 + lane; d < D; d += NSG * 32) {
     \\  float o = 0.0f;
-    \\  for (int g = 0; g < NSG; ++g) o += t_acc[g * D + d] * w[g];
+    \\  for (int g = 0; g < NSG; ++g) if (w[g] > 0.0f) o += t_acc[g * D + d] * w[g];
     \\  pacc[base * D + d] = o;
     \\}
     \\if (sg == 0 && lane == 0) { pm[base] = M; pl[base] = l; }
@@ -1531,20 +1589,25 @@ pub const ATTN_MERGE_SOURCE =
     \\const int H = pm_shape[1], S = pm_shape[2];
     \\const size_t base = (size_t(i) * H + h) * S;
     \\const int c0 = int(tid) * 2;
-    \\const float sk = float(sink[h]);
+    \\const float sk_raw = float(sink[h]);
+    \\const bool sk_fin = metal::isfinite(sk_raw);
+    \\const float sk = sk_fin ? sk_raw : -INFINITY;
     \\float total;
     \\float2 o2 = float2(0.0f);
     \\if (S <= 32) {
-    \\  const float pj = int(lane) < S ? pm[base + lane] : -INFINITY;
     \\  const float lj = int(lane) < S ? pl[base + lane] : 0.0f;
+    \\  const float pmj = int(lane) < S ? pm[base + lane] : -INFINITY;
+    \\  const bool live = int(lane) < S && (lj > 0.0f) && metal::isfinite(pmj);
+    \\  const float pj = live ? pmj : -INFINITY;
     \\  const float M = metal::max(sk, metal::simd_max(pj));
-    \\  const float wj = (int(lane) < S && lj > 0.0f) ? metal::precise::exp(pj - M) : 0.0f;
-    \\  const float ljwj = (int(lane) < S) ? (lj * wj) : 0.0f;
-    \\  total = metal::precise::exp(sk - M);
+    \\  const bool m_fin = metal::isfinite(M);
+    \\  const float wj = (live && m_fin) ? metal::precise::exp(pj - M) : 0.0f;
+    \\  const float ljwj = (wj > 0.0f) ? (lj * wj) : 0.0f;
+    \\  total = (sk_fin && m_fin) ? metal::precise::exp(sk - M) : 0.0f;
     \\  auto add_split = [&](int j) {
     \\    const float w = metal::simd_shuffle(wj, ushort(j));
     \\    total += metal::simd_shuffle(ljwj, ushort(j));
-    \\    if ((D >= 64 && (D & 63) == 0) || c0 < D) o2 += dsv41_ld2(pacc + (base + j) * D + c0) * w;
+    \\    if (w > 0.0f && ((D >= 64 && (D & 63) == 0) || c0 < D)) o2 += dsv41_ld2(pacc + (base + j) * D + c0) * w;
     \\  };
     \\  if (S == 16) {
     \\    #pragma clang loop unroll(full)
@@ -1554,17 +1617,27 @@ pub const ATTN_MERGE_SOURCE =
     \\  }
     \\} else {
     \\  float M = sk;
-    \\  for (int j = 0; j < S; ++j) M = metal::max(M, pm[base + j]);
-    \\  total = metal::precise::exp(sk - M);
     \\  for (int j = 0; j < S; ++j) {
-    \\    const float w = pl[base + j] > 0.0f ? metal::precise::exp(pm[base + j] - M) : 0.0f;
-    \\    total += pl[base + j] * w;
-    \\    if (c0 < D) o2 += dsv41_ld2(pacc + (base + j) * D + c0) * w;
+    \\    const float lj = pl[base + j];
+    \\    const float pmj = pm[base + j];
+    \\    if (lj > 0.0f && metal::isfinite(pmj)) M = metal::max(M, pmj);
+    \\  }
+    \\  const bool m_fin = metal::isfinite(M);
+    \\  total = (sk_fin && m_fin) ? metal::precise::exp(sk - M) : 0.0f;
+    \\  for (int j = 0; j < S; ++j) {
+    \\    const float lj = pl[base + j];
+    \\    const float pmj = pm[base + j];
+    \\    if (!(lj > 0.0f) || !metal::isfinite(pmj)) continue;
+    \\    const float w = m_fin ? metal::precise::exp(pmj - M) : 0.0f;
+    \\    if (w > 0.0f) {
+    \\      total += lj * w;
+    \\      if (c0 < D) o2 += dsv41_ld2(pacc + (base + j) * D + c0) * w;
+    \\    }
     \\  }
     \\}
     \\if (c0 >= D) return;
-    \\float v0 = float(OT(o2.x / total));
-    \\float v1 = float(OT(o2.y / total));
+    \\float v0 = float(OT((total > 0.0f) ? (o2.x / total) : 0.0f));
+    \\float v1 = float(OT((total > 0.0f) ? (o2.y / total) : 0.0f));
     \\if (RD > 0 && c0 >= D - RD) {
     \\  #pragma clang fp contract(off)
     \\  const float theta = float(meta[0] + i) * freqs[(c0 - (D - RD)) / 2];
@@ -1618,13 +1691,21 @@ pub const ATTN_SOFTMAX_SOURCE =
     \\  mx = metal::max(mx, v);
     \\}
     \\mx = metal::simd_max(mx);
-    \\const float sk = sink[h];
+    \\const float sk_raw = float(sink[h]);
+    \\const bool sk_fin = metal::isfinite(sk_raw);
+    \\const float sk = sk_fin ? sk_raw : -INFINITY;
     \\const float M = metal::max(mx, sk);
+    \\const bool m_fin = metal::isfinite(M);
     \\float den = 0.0f;
     \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < NJ_CAP; ++j) { if (j >= NJ) break; const float p = metal::precise::exp(s[j] - M); s[j] = p; den += p; }
-    \\den = metal::simd_sum(den) + metal::precise::exp(sk - M);
-    \\const float inv = 1.0f / den;
+    \\for (int j = 0; j < NJ_CAP; ++j) {
+    \\  if (j >= NJ) break;
+    \\  const float p = (m_fin && metal::isfinite(s[j])) ? metal::precise::exp(s[j] - M) : 0.0f;
+    \\  s[j] = p;
+    \\  den += p;
+    \\}
+    \\den = metal::simd_sum(den) + ((sk_fin && m_fin) ? metal::precise::exp(sk - M) : 0.0f);
+    \\const float inv = (den > 0.0f) ? (1.0f / den) : 0.0f;
     \\#pragma clang loop unroll(full)
     \\for (int j = 0; j < NJ_CAP; ++j) {
     \\  if (j >= NJ) break;
@@ -2892,7 +2973,7 @@ var attn_nax_fp4_kt32_def = Def{ .name = "dsv41_attn_nax_fp4_kt32", .ins = &.{ "
 fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime ride: bool) [:0]const u8 {
     // HC runs in a separate threadgroup and returns before the attention path.
     return
-        \\threadgroup float sp[(NSG - 1) * KT * HB];
+    \\threadgroup float sp[(NSG - 1) * KT * HB];
     ++ "\n" ++ (if (ride)
         \\if (threadgroup_position_in_grid.x == uint(q_shape[1] / HB)) {
         \\#pragma clang fp contract(off)
@@ -2957,8 +3038,8 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\#pragma clang loop unroll(full)
         \\for (int i = 0; i < OF_CAP * 8; ++i) { if (i >= OF * 8) break; o[i] = 0.0f; }
         \\const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
-    // Flatten just the unpacked split tile loop to scalarize the MMA fragments.
-    // MS4 wraps the same loop again, so both nested scopes use run_tiles.
+        // Flatten just the unpacked split tile loop to scalarize the MMA fragments.
+        // MS4 wraps the same loop again, so both nested scopes use run_tiles.
     ++ "\n" ++ (if (split_k and !packed_comp and !ride)
         \\auto run_tiles = [&]() __attribute__((flatten, always_inline)) {
     else
@@ -6156,7 +6237,7 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\    const int rr = i / E, ee = i % E;
     \\    const float b = s + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
     \\    tgm[i] = s;
-    \\    tgm[R * E + i] = b > -3.4e38f ? b : -3.4e38f;
+    \\    tgm[R * E + i] = b;
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  if (sg < R) {
@@ -6164,21 +6245,45 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\    threadgroup float* vt = tgm + R * E + r * E;
     \\    float sum = 0.0f, mine_s = 0.0f;
     \\    int mine_e = 0;
+    \\    ulong picked0 = 0ul, picked1 = 0ul;
     \\    #pragma clang loop unroll(disable)
     \\    for (int t = 0; t < TOPK; ++t) {
     \\      float bv = -INFINITY;
     \\      int be = 0x7fffffff;
-    \\      for (int ex = int(lane); ex < E; ex += 32) {
+    \\      bool b_ord = false;
+    \\      for (int ex = int(lane), slot = 0; ex < E; ex += 32, ++slot) {
+    \\        const bool is_picked = slot < 64 ? (((picked0 >> uint(slot)) & 1ul) != 0ul) : (((picked1 >> uint(slot - 64)) & 1ul) != 0ul);
+    \\        if (is_picked) continue;
     \\        const float xv = vt[ex];
-    \\        if (xv > bv || (xv == bv && ex < be)) { bv = xv; be = ex; }
+    \\        const bool x_ord = !metal::isnan(xv);
+    \\        bool better = false;
+    \\        if (be == 0x7fffffff) {
+    \\          better = true;
+    \\        } else if (x_ord != b_ord) {
+    \\          better = x_ord;
+    \\        } else if (x_ord) {
+    \\          better = (xv > bv) || (xv == bv && ex < be);
+    \\        } else {
+    \\          better = (ex < be);
+    \\        }
+    \\        if (better) { bv = xv; be = ex; b_ord = x_ord; }
     \\      }
-    \\      const float gv = metal::simd_max(bv);
-    \\      const int pick = metal::simd_min(bv == gv ? be : 0x7fffffff);
-    \\      const float s = tgm[r * E + pick];
-    \\      if (int(lane) == t) { mine_s = s; mine_e = pick; }
-    \\      if (lane == 0) vt[pick] = -INFINITY;
+    \\      int pick = 0x7fffffff;
+    \\      if (metal::simd_any(b_ord)) {
+    \\        const float gv = metal::simd_max(b_ord ? bv : -INFINITY);
+    \\        pick = metal::simd_min((b_ord && bv == gv) ? be : 0x7fffffff);
+    \\      } else if (metal::simd_any(be != 0x7fffffff)) {
+    \\        pick = metal::simd_min(be);
+    \\      }
+    \\      const int pick_s = (pick >= 0 && pick < E) ? pick : 0;
+    \\      const float s = (pick >= 0 && pick < E) ? tgm[r * E + pick] : 0.0f;
+    \\      if (int(lane) == t) { mine_s = s; mine_e = pick_s; }
+    \\      if (pick >= 0 && (pick & 31) == int(lane)) {
+    \\        const uint slot = uint(pick >> 5);
+    \\        if (slot < 64u) picked0 |= (1ul << slot);
+    \\        else picked1 |= (1ul << (slot - 64u));
+    \\      }
     \\      sum += s;
-    \\      metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\    }
     \\    if (int(lane) < TOPK) {
     \\      const float div = NORM ? sum + 1e-20f : 1.0f;
@@ -6449,7 +6554,7 @@ const SEG_GATE_ROUTE_SPLIT_BODY: [:0]const u8 =
     \\  const float s = dsv41_seg_read_f32(scores, uint(i));
     \\  const int rr = i / E, ee = i % E;
     \\  const float b = s + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
-    \\  tgm[i] = b > -3.4e38f ? b : -3.4e38f;
+    \\  tgm[i] = b;
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\if (sg < R) {
@@ -6457,21 +6562,45 @@ const SEG_GATE_ROUTE_SPLIT_BODY: [:0]const u8 =
     \\  threadgroup float* vt = tgm + r * E;
     \\  float sum = 0.0f, mine_s = 0.0f;
     \\  int mine_e = 0;
+    \\  ulong picked0 = 0ul, picked1 = 0ul;
     \\  #pragma clang loop unroll(disable)
     \\  for (int t = 0; t < TOPK; ++t) {
     \\    float bv = -INFINITY;
     \\    int be = 0x7fffffff;
-    \\    for (int ex = int(lane); ex < E; ex += 32) {
+    \\    bool b_ord = false;
+    \\    for (int ex = int(lane), slot = 0; ex < E; ex += 32, ++slot) {
+    \\      const bool is_picked = slot < 64 ? (((picked0 >> uint(slot)) & 1ul) != 0ul) : (((picked1 >> uint(slot - 64)) & 1ul) != 0ul);
+    \\      if (is_picked) continue;
     \\      const float xv = vt[ex];
-    \\      if (xv > bv || (xv == bv && ex < be)) { bv = xv; be = ex; }
+    \\      const bool x_ord = !metal::isnan(xv);
+    \\      bool better = false;
+    \\      if (be == 0x7fffffff) {
+    \\        better = true;
+    \\      } else if (x_ord != b_ord) {
+    \\        better = x_ord;
+    \\      } else if (x_ord) {
+    \\        better = (xv > bv) || (xv == bv && ex < be);
+    \\      } else {
+    \\        better = (ex < be);
+    \\      }
+    \\      if (better) { bv = xv; be = ex; b_ord = x_ord; }
     \\    }
-    \\    const float gv = metal::simd_max(bv);
-    \\    const int pick = metal::simd_min(bv == gv ? be : 0x7fffffff);
-    \\    const float s = dsv41_seg_read_f32(scores, uint(r * E + pick));
-    \\    if (int(lane) == t) { mine_s = s; mine_e = pick; }
-    \\    if (lane == 0u) vt[pick] = -INFINITY;
+    \\    int pick = 0x7fffffff;
+    \\    if (metal::simd_any(b_ord)) {
+    \\      const float gv = metal::simd_max(b_ord ? bv : -INFINITY);
+    \\      pick = metal::simd_min((b_ord && bv == gv) ? be : 0x7fffffff);
+    \\    } else if (metal::simd_any(be != 0x7fffffff)) {
+    \\      pick = metal::simd_min(be);
+    \\    }
+    \\    const int pick_s = (pick >= 0 && pick < E) ? pick : 0;
+    \\    const float s = (pick >= 0 && pick < E) ? dsv41_seg_read_f32(scores, uint(r * E + pick)) : 0.0f;
+    \\    if (int(lane) == t) { mine_s = s; mine_e = pick_s; }
+    \\    if (pick >= 0 && (pick & 31) == int(lane)) {
+    \\      const uint slot = uint(pick >> 5);
+    \\      if (slot < 64u) picked0 |= (1ul << slot);
+    \\      else picked1 |= (1ul << (slot - 64u));
+    \\    }
     \\    sum += s;
-    \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  }
     \\  if (int(lane) < TOPK) {
     \\    const float div = NORM ? sum + 1e-20f : 1.0f;

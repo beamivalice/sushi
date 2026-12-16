@@ -927,3 +927,42 @@ test "splithunt: KVCache.preallocateGlobalLayer rejects unsupported group_size t
     cache.bound(16);
     try testing.expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 4, 4, .bfloat16, mlx.gpuStream()));
 }
+
+test "splithunt2: quantizeAffine on engine stream (affine_fc.h) keeps constant 2^110 and +-2^127 groups finite (parity with appendAffineInPlace / KvAffine.lean)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const gs: u32 = 64;
+    const bits: u8 = 8;
+    const dim: c_int = 128; // 2 groups of 64
+    const big_const: f32 = std.math.ldexp(@as(f32, 1.0), 110);
+    const max_ext: f32 = std.math.ldexp(@as(f32, 1.0), 127);
+
+    var vals: [128]f32 = undefined;
+    for (0..64) |i| vals[i] = big_const; // Group 0: constant 2^110 (overflows q0 = edge / -eps)
+    for (64..128) |i| vals[i] = if (i % 2 == 0) -max_ext else max_ext; // Group 1: +-2^127 (overflows w_max - w_min)
+
+    const x = try mlx.newData(&vals, &.{ 1, 1, 1, dim }, .float32);
+    defer _ = mlx.mlx_array_free(x);
+
+    var qkv = try quantizeAffine(s, x, gs, bits);
+    defer qkv.deinit();
+    try mlx.check(mlx.mlx_array_eval(qkv.scales));
+    try mlx.check(mlx.mlx_array_eval(qkv.biases));
+    const sc = mlx.mlx_array_data_float32(qkv.scales) orelse return error.NullData;
+    const bi = mlx.mlx_array_data_float32(qkv.biases) orelse return error.NullData;
+    for (0..2) |g| {
+        try testing.expect(std.math.isFinite(sc[g]) and sc[g] != 0.0);
+        try testing.expect(std.math.isFinite(bi[g]));
+    }
+    const deq = try dequantizeAffine(s, qkv.q, qkv.scales, qkv.biases, gs, bits);
+    defer _ = mlx.mlx_array_free(deq);
+    try mlx.check(mlx.mlx_array_eval(deq));
+    const out = mlx.mlx_array_data_float32(deq) orelse return error.NullData;
+    for (0..128) |i| try testing.expect(std.math.isFinite(out[i]));
+}

@@ -5030,3 +5030,195 @@ test "dsv41 mlx-jit: compressPoolRms, hcPreNax, hcPreExNax, ropeTail v4, engramG
         try testing.expectEqualSlices(f32, want, got);
     }
 }
+
+test "splithunt2: dsv41 ROUTE_BODY E=256 K=8 (nc<=128) NaN in SG0 blinds SG4 top finite expert" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const nan = std.math.nan(f32);
+
+    // E=256, K=8 (nc=64 <= 128, DSv4.1 production shape):
+    // SG 0 (experts 0..31) has NaN bias -> t_cv[0]=NaN -> lane 0 lv[0]=NaN blinds lv[1]=t_cv[32] (SG 4's expert 128, logit=+100)!
+    var lg: [256]f32 = @splat(0.0);
+    var bg: [256]f32 = @splat(0.0);
+    for (0..32) |e| bg[e] = nan;
+    lg[128] = 100.0; // SG 4's #1 expert -> lands at t_cv[32], lane 0 c=1!
+    for (0..7) |j| lg[129 + j] = 50.0 - @as(f32, @floatFromInt(j));
+    const r = try route(&sc, try sc.floats(&lg, &.{ 1, 256 }), try sc.floats(&bg, &.{ 1, 256 }), 8, true, 1.0);
+    const ids = try hostOf(&sc, try sc.astype(r.idx, .float32));
+    // Expert 128 has the highest finite score in the entire row and MUST be rank 0!
+    try testing.expectEqual(@as(f32, 128.0), ids[0]);
+    for (ids) |id| try testing.expect(id >= 0.0 and id < 256.0);
+}
+
+test "splithunt2: dsv41 ROUTE_BODY E=512 K=16 (nc>128) NaN produces place=0 data race with 0x7fffffff OOB ID and duplicate picks" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const nan = std.math.nan(f32);
+
+    // E=512, K=16 (nc=256 > 128 rank loop):
+    // Experts 0..14 finite, 15..511 NaN:
+    // - SG 1..15 (240 candidates) have t_cv=NaN, t_ci=0x7fffffff -> in rank loop (u > NaN || u == NaN) is false
+    //   for ALL j -> ALL 240 threads get place=0 and race to write t_pick[0]=0x7fffffff (OOB t_s[0x7fffffff])!
+    // - SG 0's 16th pick masks already-picked 0..14 to -INFINITY -> re-picks expert 0 -> t_pick[15]=0 (duplicate)!
+    var lg: [512]f32 = @splat(0.0);
+    var bg: [512]f32 = @splat(nan);
+    for (0..15) |e| bg[e] = 20.0 - @as(f32, @floatFromInt(e));
+    const r = try route(&sc, try sc.floats(&lg, &.{ 1, 512 }), try sc.floats(&bg, &.{ 1, 512 }), 16, true, 1.0);
+    const ids = try hostOf(&sc, try sc.astype(r.idx, .float32));
+    var seen: [512]bool = @splat(false);
+    for (ids) |id_f| {
+        try testing.expect(id_f >= 0.0 and id_f < 512.0);
+        const id: usize = @intFromFloat(id_f);
+        try testing.expect(!seen[id]);
+        seen[id] = true;
+    }
+}
+
+test "splithunt2: dsv41 ROUTE_BODY E=64 K=8 -INFINITY bias causes duplicate picks and 0x7fffffff OOB ID" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const ninf = -std.math.inf(f32);
+
+    // E=64, K=8 with -INFINITY bias on experts 4..63:
+    // ROUTE_BODY masks picked experts with v=-INFINITY, so -INFINITY experts re-pick already-picked id 0/32
+    // and merge clears all duplicates leaving bi=0x7fffffff (OOB t_s[0x7fffffff] + invalid expert ID)!
+    var lg: [64]f32 = @splat(0.0);
+    var bg: [64]f32 = @splat(ninf);
+    for (0..4) |e| bg[e] = 10.0 - @as(f32, @floatFromInt(e));
+    const r = try route(&sc, try sc.floats(&lg, &.{ 1, 64 }), try sc.floats(&bg, &.{ 1, 64 }), 8, true, 1.0);
+    const ids = try hostOf(&sc, try sc.astype(r.idx, .float32));
+    var seen: [64]bool = @splat(false);
+    for (ids) |id_f| {
+        try testing.expect(id_f >= 0.0 and id_f < 64.0);
+        const id: usize = @intFromFloat(id_f);
+        try testing.expect(!seen[id]);
+        seen[id] = true;
+    }
+}
+
+test "splithunt2: dsv41 ATTN_MERGE_SOURCE must guard empty splits with NaN pacc/pl (S<=32 and S>32)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const nan = std.math.nan(f32);
+    const ninf = -std.math.inf(f32);
+
+    const ins = [_][*:0]const u8{ "pacc", "pm", "pl", "sink", "meta", "freqs" };
+    const outs = [_][*:0]const u8{"out"};
+    const iv_names = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv_names);
+    const ov_names = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov_names);
+    const k = mlx.mlx_fast_metal_kernel_new("splithunt2_dsv41_attn_merge", iv_names, ov_names, kernels.ATTN_MERGE_SOURCE, kernels.HEADS_HEADER, true, false);
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+
+    const D: usize = 64;
+    const sink = try sc.floats(&[_]f32{0.0}, &.{ 1, 1, 1 });
+    const meta = try sc.ints(&[_]i32{ 0, 1 }, &.{2});
+    const freqs = try sc.zeros(&.{1}, .float32);
+
+    // Case A (S=4 <= 32): split 0 valid (pm=0, pl=1, pacc=2.0), split 1 empty (pm=-inf, pl=0, pacc=NaN).
+    // ATTN_MERGE_SOURCE does `o2 += dsv41_ld2(pacc) * w` with NO `if (w > 0.0f)` guard -> NaN * 0.0f = NaN!
+    // Also split 2 has pl=NaN -> `lj * wj = NaN * 0.0f = NaN` poisons `total`!
+    for ([_]usize{ 4, 40 }) |S| {
+        const pacc_h = try testing.allocator.alloc(f32, S * D);
+        defer testing.allocator.free(pacc_h);
+        @memset(pacc_h, 0.0);
+        for (0..D) |d| pacc_h[d] = 2.0; // split 0 valid
+        for (0..D) |d| pacc_h[D + d] = nan; // split 1 empty (pl=0) with NaN pacc
+
+        const pm_h = try testing.allocator.alloc(f32, S);
+        defer testing.allocator.free(pm_h);
+        @memset(pm_h, ninf);
+        pm_h[0] = 0.0;
+
+        const pl_h = try testing.allocator.alloc(f32, S);
+        defer testing.allocator.free(pl_h);
+        @memset(pl_h, 0.0);
+        pl_h[0] = 1.0;
+
+        const pacc = try sc.floats(pacc_h, &.{ 1, 1, ci(S), ci(D) });
+        const pm = try sc.floats(pm_h, &.{ 1, 1, ci(S) });
+        const pl = try sc.floats(pl_h, &.{ 1, 1, ci(S) });
+
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, 1, ci(D) }, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(D)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "QAT", 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "OG", 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", .float32));
+
+        const in_arr = [_]mlx.mlx_array{ pacc, pm, pl, sink, meta, freqs };
+        const iv = mlx.mlx_vector_array_new_data(&in_arr, in_arr.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
+        var out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+        const got = try hostOf(&sc, out);
+        for (got) |v| {
+            try testing.expect(std.math.isFinite(v));
+        }
+    }
+}
+
+test "splithunt2: dsv41 attnDecodeSplit must guard non-finite sink (parity with attn_pd_nax #1117)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const pinf = std.math.inf(f32);
+
+    // attnDecodeSplit (splits=1 ATTN_DEC_SOURCE & splits=2 ATTN_MERGE_SOURCE) with sink = +Inf:
+    // M = max(+Inf, t_mx) = +Inf -> exp(sink - M) = exp(+Inf - +Inf) = NaN -> total = NaN -> out = NaN!
+    const D: usize = 64;
+    var q_h: [D]f32 = @splat(0.5);
+    var ring_h: [4 * D]f32 = @splat(0.5);
+    const q = try sc.floats(&q_h, &.{ 1, 1, ci(D) });
+    const ring = try sc.floats(&ring_h, &.{ 4, ci(D) });
+    const sink_pinf = try sc.floats(&[_]f32{pinf}, &.{ 1, 1, 1 });
+    for ([_]usize{ 1, 2 }) |splits| {
+        const out = try kernels.attnDecodeSplit(&sc, .{
+            .q = q,
+            .ring = ring,
+            .sink = sink_pinf,
+            .p0 = 3,
+            .window = 4,
+            .scale = 1.0 / 8.0,
+            .out_dt = .float32,
+        }, splits);
+        const got = try hostOf(&sc, out);
+        for (got) |v| try testing.expect(std.math.isFinite(v));
+    }
+}
+
+test "splithunt2: dsv41 attnSoftmax must guard non-finite sink and all-masked zero denominator" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const ninf = -std.math.inf(f32);
+
+    // attnSoftmax (ATTN_SOFTMAX_SOURCE) with sink = -Inf and all window keys masked (window=0):
+    // M = -Inf -> exp(-Inf - (-Inf)) = NaN -> den = NaN -> pw = NaN!
+    const lw = try sc.floats(&[_]f32{ 0.0, 0.0, 0.0, 0.0 }, &.{ 1, 4 });
+    const lc = try sc.zeros(&.{ 1, 1, 1 }, .float32);
+    const topk = try sc.ints(&[_]i32{-1}, &.{ 1, 1 });
+    const sink_ninf = try sc.floats(&[_]f32{ninf}, &.{ 1, 1, 1 });
+    const probs = try kernels.attnSoftmax(&sc, lw, lc, topk, sink_ninf, 0, 0, 1.0, 1, 1, 0);
+    const pw = try hostOf(&sc, try sc.astype(probs.pw, .float32));
+    for (pw) |v| try testing.expect(std.math.isFinite(v));
+}
