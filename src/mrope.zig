@@ -74,6 +74,18 @@ pub fn interleavedSelector(sel: []u8, mrope_section: [3]u32) void {
     }
 }
 
+/// Whether `mrope_section = {t, h, w}` is realized with exact per-axis counts by
+/// `interleavedSelector` over `freq_dim` frequencies: `t + h + w == freq_dim`,
+/// `h <= (freq_dim + 1) / 3` (indices 1,4,7,…), and `w <= freq_dim / 3`
+/// (indices 2,5,8,…). Otherwise H/W clips and T absorbs the remainder
+/// (proof/dsv41-route/MropeBounds.lean: sections_sum, clipped_sections).
+pub fn sectionRealizable(freq_dim: usize, mrope_section: [3]u32) bool {
+    const t: usize = mrope_section[0];
+    const h: usize = mrope_section[1];
+    const w: usize = mrope_section[2];
+    return t + h + w == freq_dim and h <= (freq_dim + 1) / 3 and w <= freq_dim / 3;
+}
+
 /// Lanes per vector row write: 16 i32 ids per store.
 const LANES = 16;
 const lane_offsets: @Vector(LANES, i32) = std.simd.iota(i32, LANES);
@@ -259,8 +271,9 @@ pub fn getRopeIndex(
 }
 
 /// Rotary inverse frequencies: `theta^(-2j/rotary_dim)` for j in 0..rotary_dim/2.
-/// `rotary_dim = round(head_dim * partial_rotary_factor)`.
+/// `rotary_dim = round(head_dim * partial_rotary_factor)` (must be even).
 pub fn computeInvFreq(out: []f64, rotary_dim: usize, theta: f64) void {
+    std.debug.assert(rotary_dim % 2 == 0);
     std.debug.assert(out.len == rotary_dim / 2);
     for (out, 0..) |*o, j| {
         const exp = -@as(f64, @floatFromInt(2 * j)) / @as(f64, @floatFromInt(rotary_dim));
@@ -374,21 +387,45 @@ pub const Yarn = struct {
 /// `mscale²`, exactly the reference's `cos, sin = cos * mscale, sin * mscale`.
 /// Pass 1.0 for an unscaled rope.
 pub fn fillCosSin(cos: []f32, sin: []f32, positions: PositionContext, start: usize, stride: usize, n: usize, inv_freq: []const f64, sel: []const u8, rope_dims: usize, mscale: f64) void {
+    // Even rotary width is required so both NeoX halves cover every offset 0..rope_dims
+    // (proof/dsv41-route/MropeBounds.lean: half_coverage).
+    std.debug.assert(rope_dims % 2 == 0);
     const half = rope_dims / 2;
     std.debug.assert(inv_freq.len == half and sel.len == half);
     std.debug.assert(cos.len == n * rope_dims and sin.len == n * rope_dims);
     for (0..n) |i| {
         const p = start + stride * i;
         const o = i * rope_dims;
-        for (0..half) |d| {
-            const pid: f64 = @floatFromInt(positions.axisPosition(sel[d], p));
-            const angle = pid * inv_freq[d];
-            const c: f32 = @floatCast(@cos(angle) * mscale);
-            const sn: f32 = @floatCast(@sin(angle) * mscale);
-            cos[o + d] = c;
-            cos[o + half + d] = c;
-            sin[o + d] = sn;
-            sin[o + half + d] = sn;
+        const abs = positions.absolutePosition(p);
+        if (abs >= positions.total) {
+            // Pure-text / post-table rows share one scalar position across all axes
+            // without selector lookups (proof/dsv41-route/MropeBounds.lean: decode, collapse_1d).
+            const pid: f64 = @floatFromInt(@as(i32, @intCast(abs)) + positions.delta);
+            for (0..half) |d| {
+                const angle = pid * inv_freq[d];
+                const c: f32 = @floatCast(@cos(angle) * mscale);
+                const sn: f32 = @floatCast(@sin(angle) * mscale);
+                cos[o + d] = c;
+                cos[o + half + d] = c;
+                sin[o + d] = sn;
+                sin[o + half + d] = sn;
+            }
+        } else {
+            std.debug.assert(positions.pos.len >= 3 * positions.total);
+            const row_pos = [3]f64{
+                @floatFromInt(positions.pos[abs]),
+                @floatFromInt(positions.pos[positions.total + abs]),
+                @floatFromInt(positions.pos[2 * positions.total + abs]),
+            };
+            for (0..half) |d| {
+                const angle = row_pos[sel[d]] * inv_freq[d];
+                const c: f32 = @floatCast(@cos(angle) * mscale);
+                const sn: f32 = @floatCast(@sin(angle) * mscale);
+                cos[o + d] = c;
+                cos[o + half + d] = c;
+                sin[o + d] = sn;
+                sin[o + half + d] = sn;
+            }
         }
     }
 }
@@ -984,4 +1021,44 @@ test "mrope get_rope_index vector rows match the scalar fill over edge grids" {
             inline for (0..3) |axis| try std.testing.expectEqualSlices(i32, want[axis].items, ri.pos[axis]);
         }
     }
+}
+
+test "mrope section realizability, reference_mod, and collapse_1d (MropeBounds.lean)" {
+    // Proof-anchored regression test for proof/dsv41-route/MropeBounds.lean:
+    // reference_counts, reference_sum, reference_mod, clipped_sections, collapse_1d.
+    try std.testing.expect(sectionRealizable(32, .{ 11, 11, 10 }));
+    try std.testing.expect(!sectionRealizable(128, .{ 11, 11, 10 }));
+    try std.testing.expect(!sectionRealizable(4, .{ 1, 3, 0 }));
+    try std.testing.expect(sectionRealizable(4, .{ 2, 1, 1 }));
+
+    // reference_mod: [11, 11, 10] over 32 freqs == d % 3.
+    var sel32: [32]u8 = undefined;
+    interleavedSelector(&sel32, .{ 11, 11, 10 });
+    for (0..32) |d| try std.testing.expectEqual(@as(u8, @intCast(d % 3)), sel32[d]);
+
+    // clipped_sections: [1, 3, 0] over 4 freqs clips H to 1 and yields counts [3, 1, 0].
+    var sel4: [4]u8 = undefined;
+    interleavedSelector(&sel4, .{ 1, 3, 0 });
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 0, 0 }, &sel4);
+
+    // collapse_1d: pure text table vs scalar total=0 path produces bit-identical cos/sin regardless of selector.
+    var inv_freq: [32]f64 = undefined;
+    computeInvFreq(&inv_freq, 64, 10_000_000.0);
+    var sel_alt: [32]u8 = undefined;
+    interleavedSelector(&sel_alt, .{ 12, 10, 10 });
+    const total: usize = 16;
+    var text_pos: [3 * total]i32 = undefined;
+    inline for (0..3) |axis| {
+        for (0..total) |i| text_pos[axis * total + i] = @intCast(i);
+    }
+    const ctx_table = PositionContext{ .pos = &text_pos, .total = total, .delta = 0, .base = 3 };
+    const ctx_scalar = PositionContext{ .pos = &.{}, .total = 0, .delta = 0, .base = 3 };
+    var cos_a: [6 * 64]f32 = undefined;
+    var sin_a: [6 * 64]f32 = undefined;
+    var cos_b: [6 * 64]f32 = undefined;
+    var sin_b: [6 * 64]f32 = undefined;
+    fillCosSin(&cos_a, &sin_a, ctx_table, 2, 3, 6, &inv_freq, &sel32, 64, 1.1386);
+    fillCosSin(&cos_b, &sin_b, ctx_scalar, 2, 3, 6, &inv_freq, &sel_alt, 64, 1.1386);
+    try std.testing.expectEqualSlices(f32, &cos_a, &cos_b);
+    try std.testing.expectEqualSlices(f32, &sin_a, &sin_b);
 }

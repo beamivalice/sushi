@@ -95,8 +95,8 @@ pub fn moeRoutingChainOn(router_logits: mlx.mlx_array, select: mlx.mlx_array, k:
 /// `sigmoid_bias_grouped` is `sigmoid_bias` with a GROUP LIMIT spliced
 /// between the bias and the top-k: the experts are split into NG equal groups,
 /// each group is scored by the SUM OF ITS TOP TWO, and every expert outside the
-/// best TOPKG groups is pushed to the composed chain's own finite -1e4 penalty
-/// before selection. The composed chain is ~28 dispatches per MoE layer x 41 layers,
+/// best TOPKG groups is excluded via an eligibility mask before selection. The
+/// composed chain is ~28 dispatches per MoE layer x 41 layers,
 /// and a dispatch prices at 1.76 us on this arch (SUSHI_DISPATCH_PROBE
 /// slope over 1000 injected ops), so that chain alone is ~2 ms of a 19 ms token.
 /// `softmax_gate` is `softmax` plus the shared-expert gate's logit, a dot of each `x` row (1..32 rows)
@@ -133,7 +133,6 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\uint lane = thread_index_in_simdgroup;
             \\
             \\threadgroup float rk[2048];
-            \\threadgroup uint sel[32];
             \\{s}
             \\size_t rbase = (size_t)row * (size_t)NE;
             \\if (NE <= 256) {{
@@ -149,6 +148,15 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\    float v5 = (e1 + 1u < uint(NE)) ? MR_LD(logits, rbase + e1 + 1u, LT_DT) : -INFINITY;
             \\    float v6 = (e1 + 2u < uint(NE)) ? MR_LD(logits, rbase + e1 + 2u, LT_DT) : -INFINITY;
             \\    float v7 = (e1 + 3u < uint(NE)) ? MR_LD(logits, rbase + e1 + 3u, LT_DT) : -INFINITY;
+            \\    uint avail = 0u;
+            \\    if (e0 + 0u < uint(NE)) avail |= 1u;
+            \\    if (e0 + 1u < uint(NE)) avail |= 2u;
+            \\    if (e0 + 2u < uint(NE)) avail |= 4u;
+            \\    if (e0 + 3u < uint(NE)) avail |= 8u;
+            \\    if (e1 + 0u < uint(NE)) avail |= 16u;
+            \\    if (e1 + 1u < uint(NE)) avail |= 32u;
+            \\    if (e1 + 2u < uint(NE)) avail |= 64u;
+            \\    if (e1 + 3u < uint(NE)) avail |= 128u;
             \\    float m0 = metal::max(metal::max(v0, v1), metal::max(v2, v3));
             \\    const float mg0 = simd_max(m0);
             \\    float smax = mg0;
@@ -156,54 +164,63 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\      float m1 = metal::max(metal::max(v4, v5), metal::max(v6, v7));
             \\      smax = metal::max(mg0, simd_max(m1));
             \\    }}
-            \\    float acc0 = 0.0f;
-            \\    if (e0 + 0u < uint(NE)) acc0 += fast::exp(v0 - smax);
-            \\    if (e0 + 1u < uint(NE)) acc0 += fast::exp(v1 - smax);
-            \\    if (e0 + 2u < uint(NE)) acc0 += fast::exp(v2 - smax);
-            \\    if (e0 + 3u < uint(NE)) acc0 += fast::exp(v3 - smax);
-            \\    const float pg0 = simd_sum(acc0);
-            \\    float psum = pg0;
-            \\    if (NE > 128) {{
-            \\      float acc1 = 0.0f;
-            \\      if (e1 + 0u < uint(NE)) acc1 += fast::exp(v4 - smax);
-            \\      if (e1 + 1u < uint(NE)) acc1 += fast::exp(v5 - smax);
-            \\      if (e1 + 2u < uint(NE)) acc1 += fast::exp(v6 - smax);
-            \\      if (e1 + 3u < uint(NE)) acc1 += fast::exp(v7 - smax);
-            \\      psum = pg0 + simd_sum(acc1);
+            \\    const bool all_ninf = (smax == -INFINITY);
+            \\    float snorm = 0.0f;
+            \\    if (!all_ninf) {{
+            \\      float acc0 = 0.0f;
+            \\      if (e0 + 0u < uint(NE)) acc0 += fast::exp(v0 - smax);
+            \\      if (e0 + 1u < uint(NE)) acc0 += fast::exp(v1 - smax);
+            \\      if (e0 + 2u < uint(NE)) acc0 += fast::exp(v2 - smax);
+            \\      if (e0 + 3u < uint(NE)) acc0 += fast::exp(v3 - smax);
+            \\      const float pg0 = simd_sum(acc0);
+            \\      float psum = pg0;
+            \\      if (NE > 128) {{
+            \\        float acc1 = 0.0f;
+            \\        if (e1 + 0u < uint(NE)) acc1 += fast::exp(v4 - smax);
+            \\        if (e1 + 1u < uint(NE)) acc1 += fast::exp(v5 - smax);
+            \\        if (e1 + 2u < uint(NE)) acc1 += fast::exp(v6 - smax);
+            \\        if (e1 + 3u < uint(NE)) acc1 += fast::exp(v7 - smax);
+            \\        psum = pg0 + simd_sum(acc1);
+            \\      }}
+            \\      snorm = 1.0f / psum;
             \\    }}
-            \\    const float snorm = 1.0f / psum;
             \\    uint myidx = 0;
             \\    for (uint r = 0; r < uint(NK); ++r) {{
             \\      float best = -INFINITY;
             \\      uint bidx = 0xFFFFFFFFu;
-            \\      if (v0 > best) {{ best = v0; bidx = e0 + 0u; }}
-            \\      if (v1 > best) {{ best = v1; bidx = e0 + 1u; }}
-            \\      if (v2 > best) {{ best = v2; bidx = e0 + 2u; }}
-            \\      if (v3 > best) {{ best = v3; bidx = e0 + 3u; }}
-            \\      if (v4 > best) {{ best = v4; bidx = e1 + 0u; }}
-            \\      if (v5 > best) {{ best = v5; bidx = e1 + 1u; }}
-            \\      if (v6 > best) {{ best = v6; bidx = e1 + 2u; }}
-            \\      if (v7 > best) {{ best = v7; bidx = e1 + 3u; }}
+            \\      if ((avail & 1u) != 0u && (bidx == 0xFFFFFFFFu || v0 > best)) {{ best = v0; bidx = e0 + 0u; }}
+            \\      if ((avail & 2u) != 0u && (bidx == 0xFFFFFFFFu || v1 > best)) {{ best = v1; bidx = e0 + 1u; }}
+            \\      if ((avail & 4u) != 0u && (bidx == 0xFFFFFFFFu || v2 > best)) {{ best = v2; bidx = e0 + 2u; }}
+            \\      if ((avail & 8u) != 0u && (bidx == 0xFFFFFFFFu || v3 > best)) {{ best = v3; bidx = e0 + 3u; }}
+            \\      if ((avail & 16u) != 0u && (bidx == 0xFFFFFFFFu || v4 > best)) {{ best = v4; bidx = e1 + 0u; }}
+            \\      if ((avail & 32u) != 0u && (bidx == 0xFFFFFFFFu || v5 > best)) {{ best = v5; bidx = e1 + 1u; }}
+            \\      if ((avail & 64u) != 0u && (bidx == 0xFFFFFFFFu || v6 > best)) {{ best = v6; bidx = e1 + 2u; }}
+            \\      if ((avail & 128u) != 0u && (bidx == 0xFFFFFFFFu || v7 > best)) {{ best = v7; bidx = e1 + 3u; }}
             \\      const float gmax = simd_max(best);
-            \\      const uint cand = (best == gmax) ? bidx : 0xFFFFFFFFu;
+            \\      const uint cand = (bidx != 0xFFFFFFFFu && best == gmax) ? bidx : 0xFFFFFFFFu;
             \\      const uint gidx = metal::min(simd_min(cand), uint(NE - 1));
             \\      if (lane == r) myidx = gidx;
-            \\      if (e0 + 0u == gidx) v0 = -INFINITY;
-            \\      if (e0 + 1u == gidx) v1 = -INFINITY;
-            \\      if (e0 + 2u == gidx) v2 = -INFINITY;
-            \\      if (e0 + 3u == gidx) v3 = -INFINITY;
-            \\      if (e1 + 0u == gidx) v4 = -INFINITY;
-            \\      if (e1 + 1u == gidx) v5 = -INFINITY;
-            \\      if (e1 + 2u == gidx) v6 = -INFINITY;
-            \\      if (e1 + 3u == gidx) v7 = -INFINITY;
+            \\      if (e0 + 0u == gidx) avail &= ~1u;
+            \\      if (e0 + 1u == gidx) avail &= ~2u;
+            \\      if (e0 + 2u == gidx) avail &= ~4u;
+            \\      if (e0 + 3u == gidx) avail &= ~8u;
+            \\      if (e1 + 0u == gidx) avail &= ~16u;
+            \\      if (e1 + 1u == gidx) avail &= ~32u;
+            \\      if (e1 + 2u == gidx) avail &= ~64u;
+            \\      if (e1 + 3u == gidx) avail &= ~128u;
             \\    }}
             \\    float w = 0.0f;
-            \\    if (lane < uint(NK)) {{
-            \\      w = MR_RND(fast::exp(MR_LD(logits, rbase + myidx, LT_DT) - smax) * snorm, TOUT_DT);
+            \\    if (all_ninf) {{
+            \\      if (lane < uint(NK)) w = 1.0f / float(NK);
+            \\    }} else {{
+            \\      if (lane < uint(NK)) {{
+            \\        w = MR_RND(fast::exp(MR_LD(logits, rbase + myidx, LT_DT) - smax) * snorm, TOUT_DT);
+            \\      }}
+            \\      float tot = 0.0f;
+            \\      for (int j = 0; j < NK; ++j) tot = MR_RND(simd_shuffle(w, ushort(j)) + tot, TOUT_DT);
+            \\      const float denom = MR_RND(tot, TOUT_DT);
+            \\      w = (denom > 0.0f) ? (w / denom) : ((lane < uint(NK)) ? (1.0f / float(NK)) : 0.0f);
             \\    }}
-            \\    float tot = 0.0f;
-            \\    for (int j = 0; j < NK; ++j) tot = MR_RND(simd_shuffle(w, ushort(j)) + tot, TOUT_DT);
-            \\    w = w / MR_RND(tot, TOUT_DT);
             \\    if (lane < uint(NK)) {{
             \\      inds[(size_t)row * (size_t)NK + lane] = myidx;
             \\      MR_ST(scores, (size_t)row * (size_t)NK + lane, w, TOUT_DT);
@@ -232,41 +249,55 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
             \\    if (int(lane) == g) lane_max = mg;
             \\  }}
             \\  float smax = simd_max(lane_max);
-            \\  float lane_sum = 0.0f;
-            \\  for (int g = 0; g < SIMDS; ++g) {{
-            \\    int vt = g * 32 + int(lane);
-            \\    float acc = 0.0f;
-            \\    for (int i = 0; i < 4; ++i) {{
-            \\      int e = vt * 4 + i;
-            \\      acc += (e < NE) ? fast::exp(rk[e] - smax) : 0.0f;
+            \\  const bool all_ninf = (smax == -INFINITY);
+            \\  float snorm = 0.0f;
+            \\  if (!all_ninf) {{
+            \\    float lane_sum = 0.0f;
+            \\    for (int g = 0; g < SIMDS; ++g) {{
+            \\      int vt = g * 32 + int(lane);
+            \\      float acc = 0.0f;
+            \\      for (int i = 0; i < 4; ++i) {{
+            \\        int e = vt * 4 + i;
+            \\        acc += (e < NE) ? fast::exp(rk[e] - smax) : 0.0f;
+            \\      }}
+            \\      float pg = simd_sum(acc);
+            \\      if (int(lane) == g) lane_sum = pg;
             \\    }}
-            \\    float pg = simd_sum(acc);
-            \\    if (int(lane) == g) lane_sum = pg;
+            \\    snorm = 1.0f / simd_sum(lane_sum);
             \\  }}
-            \\  float snorm = 1.0f / simd_sum(lane_sum);
-            \\  for (uint r = 0; r < NK; ++r) {{
+            \\  uint picked_lo = 0u, picked_hi = 0u;
+            \\  uint myidx = 0;
+            \\  for (uint r = 0; r < uint(NK); ++r) {{
             \\    float best = -INFINITY;
             \\    uint bidx = 0xFFFFFFFFu;
-            \\    for (uint e = lane; e < NE; e += 32) {{
+            \\    for (uint s = 0u, e = lane; e < uint(NE); ++s, e += 32u) {{
+            \\      const bool is_picked = (s < 32u) ? ((picked_lo & (1u << s)) != 0u) : ((picked_hi & (1u << (s - 32u))) != 0u);
+            \\      if (is_picked) continue;
             \\      float v = rk[e];
-            \\      if (v > best) {{ best = v; bidx = e; }}
+            \\      if (bidx == 0xFFFFFFFFu || v > best) {{ best = v; bidx = e; }}
             \\    }}
             \\    float gmax = simd_max(best);
-            \\    uint cand = (best == gmax) ? bidx : 0xFFFFFFFFu;
+            \\    uint cand = (bidx != 0xFFFFFFFFu && best == gmax) ? bidx : 0xFFFFFFFFu;
             \\    uint gidx = metal::min(simd_min(cand), uint(NE - 1));
-            \\    if (lane == 0) {{ sel[r] = gidx; rk[gidx] = -INFINITY; }}
-            \\    simdgroup_barrier(mem_flags::mem_threadgroup);
+            \\    if (lane == r) myidx = gidx;
+            \\    if ((gidx & 31u) == lane) {{
+            \\      const uint slot_idx = gidx >> 5;
+            \\      if (slot_idx < 32u) picked_lo |= (1u << slot_idx); else picked_hi |= (1u << (slot_idx - 32u));
+            \\    }}
             \\  }}
             \\  float w = 0.0f;
-            \\  uint myidx = 0;
-            \\  if (lane < NK) {{
-            \\    myidx = sel[lane];
-            \\    w = MR_RND(fast::exp(MR_LD(logits, rbase + myidx, LT_DT) - smax) * snorm, TOUT_DT);
+            \\  if (all_ninf) {{
+            \\    if (lane < uint(NK)) w = 1.0f / float(NK);
+            \\  }} else {{
+            \\    if (lane < uint(NK)) {{
+            \\      w = MR_RND(fast::exp(MR_LD(logits, rbase + myidx, LT_DT) - smax) * snorm, TOUT_DT);
+            \\    }}
+            \\    float tot = 0.0f;
+            \\    for (int j = 0; j < NK; ++j) tot = MR_RND(simd_shuffle(w, ushort(j)) + tot, TOUT_DT);
+            \\    const float denom = MR_RND(tot, TOUT_DT);
+            \\    w = (denom > 0.0f) ? (w / denom) : ((lane < uint(NK)) ? (1.0f / float(NK)) : 0.0f);
             \\  }}
-            \\  float tot = 0.0f;
-            \\  for (int j = 0; j < NK; ++j) tot = MR_RND(simd_shuffle(w, ushort(j)) + tot, TOUT_DT);
-            \\  w = w / MR_RND(tot, TOUT_DT);
-            \\  if (lane < NK) {{
+            \\  if (lane < uint(NK)) {{
             \\    inds[(size_t)row * (size_t)NK + lane] = myidx;
             \\    MR_ST(scores, (size_t)row * (size_t)NK + lane, w, TOUT_DT);
             \\  }}
@@ -341,7 +372,6 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
         \\
         \\threadgroup float rk[2048];
         \\{s}
-        \\threadgroup uint sel[32];
         \\{s}
         \\size_t rbase = (size_t)row * (size_t)NE;
         \\for (uint e = tid; e < NE; e += TG) {{
@@ -353,26 +383,31 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
         \\// simd_min over the candidate indices makes the tie-break the LOWEST
         \\// expert id, so the pick is a pure function of the keys.
         \\if (tid < 32) {{
+        \\  uint picked_lo = 0u, picked_hi = 0u;
         \\{s}
         \\{s}
-        \\  for (uint r = 0; r < NK; ++r) {{
+        \\  uint myidx = 0;
+        \\  for (uint r = 0; r < uint(NK); ++r) {{
         \\    float best = -INFINITY;
         \\    uint bidx = 0xFFFFFFFFu;
-        \\    for (uint e = lane; e < NE; e += 32) {{
+        \\    for (uint s = 0u, e = lane; e < uint(NE); ++s, e += 32u) {{
+        \\      const bool is_picked = (s < 32u) ? ((picked_lo & (1u << s)) != 0u) : ((picked_hi & (1u << (s - 32u))) != 0u);
+        \\      if (is_picked) continue;
         \\      float v = rk[e];
-        \\      if (v > best) {{ best = v; bidx = e; }}
+        \\      if (bidx == 0xFFFFFFFFu || v > best) {{ best = v; bidx = e; }}
         \\    }}
         \\    float gmax = simd_max(best);
-        \\    uint cand = (best == gmax) ? bidx : 0xFFFFFFFFu;
+        \\    uint cand = (bidx != 0xFFFFFFFFu && best == gmax) ? bidx : 0xFFFFFFFFu;
         \\    uint gidx = metal::min(simd_min(cand), uint(NE - 1));
-        \\    if (lane == 0) {{ sel[r] = gidx; rk[gidx] = -INFINITY; }}
-        \\    simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (lane == r) myidx = gidx;
+        \\    if ((gidx & 31u) == lane) {{
+        \\      const uint slot_idx = gidx >> 5;
+        \\      if (slot_idx < 32u) picked_lo |= (1u << slot_idx); else picked_hi |= (1u << (slot_idx - 32u));
+        \\    }}
         \\  }}
         \\
         \\  float w = 0.0f;
-        \\  uint myidx = 0;
-        \\  if (lane < NK) {{
-        \\    myidx = sel[lane];
+        \\  if (lane < uint(NK)) {{
         \\{s}
         \\  }}
         \\  // MLX's `row_reduce_small` owns an 8-wide row in ONE thread and
@@ -441,43 +476,40 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
         else
             "",
         if (grouped)
-            // The group limit (`group_limited_topk` shape). One lane
-            // per group scores it by the SUM OF ITS TOP TWO biased experts, then
-            // TOPKG rounds of the same max-then-mask/lowest-index selection the
-            // expert top-k uses, then every expert in a losing group is pushed to
-            // -1e4 — the composed chain's own FINITE penalty, not -inf: biased
-            // scores are sigmoid+bias so they live well inside +/-2, and a
-            // non-finite sentinel in a tensor that feeds selection is how the
-            // composed causal-mask arm once shipped an all-NaN path that scored a
-            // perfect parity max_err of 0.
-            \\  for (uint g = lane; g < NG; g += 32) {
+            // The group limit (`group_limited_topk` shape). One lane per group scores
+            // it by the SUM OF ITS TOP TWO biased experts, then TOPKG rounds pick the
+            // surviving groups into `keep_mask`, and experts outside `keep_mask` are
+            // pre-marked ineligible in `picked_lo`/`picked_hi` rather than overwritten
+            // with a finite penalty (proof/dsv41-route/MoeRouterInvariants.lean:
+            // penalty_hazard, route_winner).
+            \\  for (uint g = lane; g < uint(NG); g += 32u) {
             \\    float m1 = -INFINITY, m2 = -INFINITY;
-            \\    for (uint j = 0; j < GSZ; ++j) {
-            \\      float v = rk[g * GSZ + j];
+            \\    for (uint j = 0; j < uint(GSZ); ++j) {
+            \\      float v = rk[g * uint(GSZ) + j];
             \\      if (v > m1) { m2 = m1; m1 = v; } else if (v > m2) { m2 = v; }
             \\    }
             \\    gs[g] = m1 + m2;
             \\  }
             \\  simdgroup_barrier(mem_flags::mem_threadgroup);
             \\  uint keep_mask = 0u;
-            \\  for (uint r = 0; r < TOPKG; ++r) {
+            \\  for (uint r = 0; r < uint(TOPKG); ++r) {
             \\    float best = -INFINITY;
             \\    uint bidx = 0xFFFFFFFFu;
-            \\    for (uint g = lane; g < NG; g += 32) {
+            \\    for (uint g = lane; g < uint(NG); g += 32u) {
+            \\      if ((keep_mask & (1u << g)) != 0u) continue;
             \\      float v = gs[g];
-            \\      if (v > best) { best = v; bidx = g; }
+            \\      if (bidx == 0xFFFFFFFFu || v > best) { best = v; bidx = g; }
             \\    }
             \\    float gmax = simd_max(best);
-            \\    uint cand = (best == gmax) ? bidx : 0xFFFFFFFFu;
+            \\    uint cand = (bidx != 0xFFFFFFFFu && best == gmax) ? bidx : 0xFFFFFFFFu;
             \\    uint gidx = metal::min(simd_min(cand), uint(NG - 1));
             \\    keep_mask |= (1u << gidx);
-            \\    if (lane == 0) gs[gidx] = -INFINITY;
-            \\    simdgroup_barrier(mem_flags::mem_threadgroup);
             \\  }
-            \\  for (uint e = lane; e < NE; e += 32) {
-            \\    if ((keep_mask & (1u << (e / GSZ))) == 0u) rk[e] = -1.0e4f;
+            \\  for (uint s = 0u, e = lane; e < uint(NE); ++s, e += 32u) {
+            \\    if ((keep_mask & (1u << (e / uint(GSZ)))) == 0u) {
+            \\      if (s < 32u) picked_lo |= (1u << s); else picked_hi |= (1u << (s - 32u));
+            \\    }
             \\  }
-            \\  simdgroup_barrier(mem_flags::mem_threadgroup);
         else
             "",
         if (sigmoid)
@@ -704,6 +736,9 @@ pub fn moeRouterTopKGate(
     const num_experts = lsh[lsh.len - 1];
     if (num_experts < k or num_experts > ROUTER_MAX_EXPERTS) return null;
     if (k < 1 or k > 32) return null;
+    // Nonnegative finite scale keeps sigmoid weights in [0, scale] and avoids NaN cache keys
+    // (proof/dsv41-route/MoeRouterInvariants.lean: negative_scale, sigmoid_route_bounds).
+    if (!std.math.isFinite(route_scale) or route_scale < 0.0) return null;
     const ldt = mlx.mlx_array_dtype(logits);
     if (ldt != .bfloat16 and ldt != .float16 and ldt != .float32) return null;
     if (sigmoid_mode and bias.ctx == null) return null;
@@ -714,7 +749,11 @@ pub fn moeRouterTopKGate(
         if (n_group <= 1 or n_group > 32) return null;
         if (topk_group <= 0 or topk_group > n_group) return null;
         if (@rem(num_experts, n_group) != 0) return null;
-        if (@divExact(num_experts, n_group) < 2) return null;
+        const group_size = @divExact(num_experts, n_group);
+        if (group_size < 2) return null;
+        // Strict group exclusion requires surviving groups to hold at least k experts
+        // (proof/dsv41-route/MoeRouterInvariants.lean: capacity_hazard, route_winner).
+        if (k > topk_group * group_size) return null;
     }
 
     var rows: c_int = 1;
@@ -1516,5 +1555,112 @@ test "register-resident softmax and softmax_gate (NE <= 256) match chain and gat
             try testing.expect(try test_support.qsaArraysAllEqual(plain.inds, gated.inds, s));
             try testing.expect(try test_support.qsaArraysAllEqual(plain.norm_scores, gated.norm_scores, s));
         }
+    }
+}
+
+test "fused MoE router guards capacity, losing-group penalty, all -inf softmax, and scale sign (MoeRouterInvariants.lean)" {
+    try mlx.requireGpu();
+    // Proof-anchored regression test for proof/dsv41-route/MoeRouterInvariants.lean:
+    // capacity_hazard, penalty_hazard, negative_scale, sigmoid_route_bounds, and
+    // exhausted finite candidates on both NE <= 256 and NE > 256 softmax paths.
+    const s = mlx.gpuStream();
+    moe_router_fused_override = true;
+    defer moe_router_fused_override = null;
+
+    const zeros4 = [_]f32{ 0, 0, 0, 0 };
+    const l4 = mlx.mlx_array_new_data(&zeros4, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(l4);
+    const b4 = mlx.mlx_array_new_data(&zeros4, &[_]c_int{4}, 1, .float32);
+    defer _ = mlx.mlx_array_free(b4);
+
+    // 1. capacity_hazard: E=4, n_group=2, topk_group=1, k=3 exceeds surviving capacity (2) -> decline.
+    try testing.expect((try moeRouterTopK(s, l4, b4, 3, .sigmoid_bias_grouped, true, 1.0, .float32, 2, 1)) == null);
+
+    // 2. negative_scale / non-finite scale -> decline; scale 0.0 -> accepted with zero weights.
+    for ([_]f32{ -1.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad_scale| {
+        try testing.expect((try moeRouterTopK(s, l4, b4, 1, .sigmoid_bias, true, bad_scale, .float32, 0, 0)) == null);
+    }
+    {
+        const z = (try moeRouterTopK(s, l4, b4, 1, .sigmoid_bias, true, 0.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(z.inds);
+        defer _ = mlx.mlx_array_free(z.norm_scores);
+        var zw: [1]f32 = undefined;
+        try testReadF32(z.norm_scores, &zw, s);
+        try testing.expectEqual(@as(f32, 0.0), zw[0]);
+    }
+
+    // 3. penalty_hazard: E=4, groups=2, kept=1, bias=-10001.5 -> group 0 wins and losing group 1 never promoted.
+    {
+        const deep_bias = [_]f32{ -10001.5, -10001.5, -10001.5, -10001.5 };
+        const bd = mlx.mlx_array_new_data(&deep_bias, &[_]c_int{4}, 1, .float32);
+        defer _ = mlx.mlx_array_free(bd);
+        const r1 = (try moeRouterTopK(s, l4, bd, 1, .sigmoid_bias_grouped, true, 1.0, .float32, 2, 1)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(r1.inds);
+        defer _ = mlx.mlx_array_free(r1.norm_scores);
+        var id1: [1]f32 = undefined;
+        var w1: [1]f32 = undefined;
+        try testReadF32(r1.inds, &id1, s);
+        try testReadF32(r1.norm_scores, &w1, s);
+        try testing.expectEqual(@as(f32, 0.0), id1[0]);
+        try testing.expectEqual(@as(f32, 0.5), w1[0]);
+
+        const r2 = (try moeRouterTopK(s, l4, bd, 2, .sigmoid_bias_grouped, true, 1.0, .float32, 2, 1)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(r2.inds);
+        defer _ = mlx.mlx_array_free(r2.norm_scores);
+        var id2: [2]f32 = undefined;
+        try testReadF32(r2.inds, &id2, s);
+        try testing.expectEqualSlices(f32, &.{ 0.0, 1.0 }, &id2);
+    }
+
+    // 4. Exhausted finite candidates on softmax (both NE <= 256 register path and NE > 256 threadgroup path):
+    //    no NaN from -inf - (-inf) and distinct lowest-index IDs instead of repeated clamped NE-1.
+    const ninf = -std.math.inf(f32);
+    {
+        const l2_data = [_]f32{ ninf, ninf };
+        const l2 = mlx.mlx_array_new_data(&l2_data, &[_]c_int{ 1, 2 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(l2);
+        const res = (try moeRouterTopK(s, l2, .{ .ctx = null }, 2, .softmax, true, 1.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [2]f32 = undefined;
+        var ws: [2]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testReadF32(res.norm_scores, &ws, s);
+        try testing.expectEqualSlices(f32, &.{ 0.0, 1.0 }, &ids);
+        try testing.expectEqualSlices(f32, &.{ 0.5, 0.5 }, &ws);
+    }
+    {
+        const l4_mix = [_]f32{ 1.0, ninf, ninf, ninf };
+        const lm = mlx.mlx_array_new_data(&l4_mix, &[_]c_int{ 1, 4 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(lm);
+        const res = (try moeRouterTopK(s, lm, .{ .ctx = null }, 3, .softmax, true, 1.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [3]f32 = undefined;
+        var ws: [3]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testReadF32(res.norm_scores, &ws, s);
+        try testing.expectEqualSlices(f32, &.{ 0.0, 1.0, 2.0 }, &ids);
+        try testing.expectEqualSlices(f32, &.{ 1.0, 0.0, 0.0 }, &ws);
+    }
+    {
+        var l260_data: [260]f32 = @splat(ninf);
+        const l260 = mlx.mlx_array_new_data(&l260_data, &[_]c_int{ 1, 260 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(l260);
+        const res = (try moeRouterTopK(s, l260, .{ .ctx = null }, 2, .softmax, true, 1.0, .float32, 0, 0)) orelse
+            return error.FusedRouterDeclined;
+        defer _ = mlx.mlx_array_free(res.inds);
+        defer _ = mlx.mlx_array_free(res.norm_scores);
+        var ids: [2]f32 = undefined;
+        var ws: [2]f32 = undefined;
+        try testReadF32(res.inds, &ids, s);
+        try testReadF32(res.norm_scores, &ws, s);
+        try testing.expectEqualSlices(f32, &.{ 0.0, 1.0 }, &ids);
+        try testing.expectEqualSlices(f32, &.{ 0.5, 0.5 }, &ws);
     }
 }

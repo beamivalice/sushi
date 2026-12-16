@@ -726,6 +726,8 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             idx = try w_mod.topkRows(sc, ctx.fused, scores, kk);
         if (ctx.trace) |t| try t.put("index_scores_{d}", .{li}, scores);
     }
+    // proof/dsv41-route/SparseSelectSoundness.lean (skip_mask): omit the upper-bound mask when
+    // visible groups already cover kk (preserving extra candidate-block checks when masked).
     const need_lt = if (below.ctx != null) false else !((p0 + 1) / r >= kk and (!masked or (bs > 0 and c.cand_blocks > 0 and (p0 + 1) / r >= c.cand_blocks * bs and (c.cand_blocks -| 1) * bs + 1 >= kk)));
     const picked = if (!need_lt) (if (below.ctx != null) below else idx) else try sc.where(try sc.lt(idx, lens), idx, try sc.i(-1));
     if (ctx.trace) |t| try t.put("index_idx_{d}", .{li}, picked);
@@ -3124,4 +3126,33 @@ test "dsv41 MLA offload sub-tiles mask the full shared key width" {
         0, 0, 1, 1, 1, 0,
         0, 0, 0, 1, 1, 1,
     }, mask);
+}
+
+test "sparse_select full_scan, padding_example, and skip_mask (SparseSelectSoundness.lean)" {
+    try mlx.requireGpu();
+    // Proof-anchored test for proof/dsv41-route/SparseSelectSoundness.lean:
+    // full_scan (n <= k emits 0..n-1 regardless of scores/NaNs/-inf),
+    // padding_example (keys_end=4, r=2, q=0 -> nb=2, lens=[0] -> [-1, -1]),
+    // and skip_mask (lens >= k matches raw top-k without sentinel slots).
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(std.testing.allocator, s);
+    defer sc.deinit();
+
+    const ninf = -std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    const x_full = try sc.floats(&.{ ninf, 0.0, -0.0, nan, -5.0, 5.0 }, &.{ 1, 6 });
+    const full_ids = try sc_mod.hostI32(try kernels.topkIndices(&sc, x_full, 6));
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2, 3, 4, 5 }, full_ids);
+
+    const x_pad = try sc.floats(&.{ ninf, ninf }, &.{ 1, 2 });
+    const lens_zero = try sc.ints(&.{0}, &.{ 1, 1 });
+    const pad_ids = try sc_mod.hostI32(try kernels.topkIndicesBelow(&sc, x_pad, 1, 2, lens_zero));
+    try std.testing.expectEqualSlices(i32, &.{ -1, -1 }, pad_ids);
+
+    const x_skip = try sc.floats(&.{ 1.0, 4.0, 2.0, 3.0, ninf, ninf }, &.{ 1, 6 });
+    const lens_cov = try sc.ints(&.{4}, &.{ 1, 1 });
+    const raw_k = try sc_mod.hostI32(try kernels.topkIndices(&sc, x_skip, 3));
+    const below_k = try sc_mod.hostI32(try kernels.topkIndicesBelow(&sc, x_skip, 1, 3, lens_cov));
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, raw_k);
+    try std.testing.expectEqualSlices(i32, raw_k, below_k);
 }
