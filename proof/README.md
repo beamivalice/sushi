@@ -1,6 +1,6 @@
 # Formal Verification Proofs (`Lean 4.37.0`)
 
-Machine-checked Lean 4 proofs (`0 sorry`, `0` custom axioms, zero external dependencies beyond Lean 4 core + `Std`) auditing Sushi's codecs, static memory bills, TP collective symmetry, and Bento encoder pruning/LDLQ invariants.
+Machine-checked Lean 4 proofs (`0 sorry`, `0` custom axioms, zero external dependencies beyond Lean 4 core + `Std`) auditing Sushi's codecs, static memory bills, TP collective symmetry, Bento encoder pruning/LDLQ invariants, INT8 NAX / SDPA / KV-quant numerics, speculative commit & SSM/GDN rollback, prefix/cooler/disk caches, continuous-batching scheduler, and DSv4.1 sparse routing/mRoPE.
 
 ## Suites
 
@@ -14,7 +14,14 @@ Machine-checked Lean 4 proofs (`0 sorry`, `0` custom axioms, zero external depen
 | TP `SlicePlan`, collective lockstep, `tpConfigDigest` | [`tp-sym/`](./tp-sym/) | [`tp-sym_report.md`](./tp-sym_report.md) | 45 |
 | Bento PAIR1 WAVA horizon, Polar sphere, `atomic_min` | [`bento-pair1/`](./bento-pair1/) | [`bento-pair1_report.md`](./bento-pair1_report.md) | 75 |
 | Bento SPEC1 WAVA forgetting, quantile pull, LDLQ invariance | [`bento-spec1/`](./bento-spec1/) | [`bento-spec1_report.md`](./bento-spec1_report.md) | 137 |
-| **Total** | **25 `.lean` modules** | **8 reports** | **603** |
+| INT8 NAX folded-FMA, `int32` `G1`/`GS=128` bounds, tile layout | [`nax-i8/`](./nax-i8/) | [`nax-i8_report.md`](./nax-i8_report.md) | 77 |
+| Split-K online softmax merge & `Q4`/`Q8` KV-quant bit layout | [`sdpa-kvq/`](./sdpa-kvq/) | [`sdpa-kvq_report.md`](./sdpa-kvq_report.md) | 80 |
+| Speculative rejection sampling, commit/rollback, depth/cost gate | [`spec-commit/`](./spec-commit/) | [`spec-commit_report.md`](./spec-commit_report.md) | 78 |
+| Recurrent SSM/GDN checkpoint rollback, conv1d window & cache boundary | [`ssm-gdn/`](./ssm-gdn/) | [`ssm-gdn_report.md`](./ssm-gdn_report.md) | 76 |
+| Prefix cache soundness, cooler eviction & KV disk restore ledgers | [`prefix-cooler/`](./prefix-cooler/) | [`prefix-cooler_report.md`](./prefix-cooler_report.md) | 80 |
+| Continuous-batching slot bijection, admission & progress bounds | [`sched-batch/`](./sched-batch/) | [`sched-batch_report.md`](./sched-batch_report.md) | 80 |
+| DSv4.1 sparse top-k indexer, MoE group-topk router & 3D mRoPE | [`dsv41-route/`](./dsv41-route/) | [`dsv41-route_report.md`](./dsv41-route_report.md) | 80 |
+| **Total** | **46 `.lean` modules** | **15 reports** | **1,154** |
 
 ## Verification
 
