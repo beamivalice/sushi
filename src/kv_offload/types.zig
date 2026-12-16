@@ -64,14 +64,14 @@ pub const PageGeometry = struct {
 
     /// Slabs permanently pinned as tails across `c` concurrent requests.
     pub fn activeTailSlabs(g: PageGeometry, c: u32) u64 {
-        return @as(u64, c) * g.offloaded_layers * g.pinned_tail_slabs_per_layer;
+        return @as(u64, c) *| g.offloaded_layers *| g.pinned_tail_slabs_per_layer;
     }
 
     /// Plan §4.1 static admission: `active_tail + c * unique_pages_per_window * pinned_windows + lru_headroom`.
     /// With this many slabs the evictor can never find every slab pinned, so allocation cannot deadlock.
     pub fn requiredSlabs(g: PageGeometry, c: u32, lru_headroom_slabs: u32) u64 {
-        const window = @as(u64, c) * g.max_unique_pages_per_window * g.max_pinned_windows;
-        return g.activeTailSlabs(c) + window + lru_headroom_slabs;
+        const window = @as(u64, c) *| g.max_unique_pages_per_window *| g.max_pinned_windows;
+        return g.activeTailSlabs(c) +| window +| lru_headroom_slabs;
     }
 
     pub fn valid(g: PageGeometry) bool {
@@ -82,7 +82,7 @@ pub const PageGeometry = struct {
     /// shares this uniform geometry (`4096 B` header + `offloaded_layers * ceil(ctx / page_tokens) * page_bytes`).
     pub fn spillBytesPerRequest(g: PageGeometry, ctx_tokens: u64) u64 {
         if (g.offloaded_layers == 0 or g.page_bytes == 0 or g.page_tokens == 0 or ctx_tokens == 0) return 0;
-        const pages = (ctx_tokens +| (g.page_tokens - 1)) / g.page_tokens;
+        const pages = (ctx_tokens - 1) / g.page_tokens + 1;
         return kvp_header_bytes +| (@as(u64, g.offloaded_layers) *| pages *| @as(u64, g.page_bytes));
     }
 };
@@ -149,12 +149,17 @@ pub fn autoSlabPoolBytes(g: PageGeometry, max_conc: u32, avail_room: u64, overri
     const min_bytes: u64 = g.requiredSlabs(conc, auto_lru_headroom_slabs) *| page;
     if (override_bytes != 0) return @max(override_bytes -| (override_bytes % page), min_bytes);
     const window: u64 = @as(u64, conc) *| g.offloaded_layers *| g.max_unique_pages_per_window;
-    const ws_slabs: u64 = (window *| auto_working_set_num +| (auto_working_set_den - 1)) / auto_working_set_den;
+    const ws_num: u64 = window *| auto_working_set_num;
+    const ws_slabs: u64 = if (ws_num == 0) 0 else (ws_num - 1) / auto_working_set_den + 1;
     const wanted: u64 = (ws_slabs +| g.activeTailSlabs(conc) +| auto_lru_headroom_slabs) *| page;
     const seat_cap: u64 = @as(u64, conc) *| auto_seat_cap_bytes;
     const cap_raw: u64 = @min(avail_room / auto_room_divisor, seat_cap);
     const cap: u64 = cap_raw -| (cap_raw % page);
-    const rounded = std.mem.alignForward(u64, wanted, auto_pool_granule_bytes);
+    const max_granule_aligned: u64 = std.math.maxInt(u64) - (auto_pool_granule_bytes - 1);
+    const rounded: u64 = if (wanted > max_granule_aligned)
+        std.math.maxInt(u64)
+    else
+        std.mem.alignForward(u64, wanted, auto_pool_granule_bytes);
     return @max(min_bytes, @min(rounded, cap));
 }
 
@@ -202,10 +207,18 @@ pub const HostPlan = struct {
     pub fn compute(geometry: PageGeometry, ram_bytes: u64, requested_c: u32, lru_headroom_slabs: u32) HostPlan {
         const n_slabs = if (geometry.page_bytes == 0) 0 else ram_bytes / geometry.page_bytes;
         var admitted: u32 = 0;
-        var c: u32 = 1;
-        while (c <= requested_c) : (c += 1) {
-            if (geometry.requiredSlabs(c, lru_headroom_slabs) > n_slabs) break;
-            admitted = c;
+        if (requested_c > 0 and geometry.requiredSlabs(1, lru_headroom_slabs) <= n_slabs) {
+            var lo: u32 = 1;
+            var hi: u32 = requested_c;
+            while (lo < hi) {
+                const mid: u32 = lo + (hi - lo + 1) / 2;
+                if (geometry.requiredSlabs(mid, lru_headroom_slabs) <= n_slabs) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            admitted = lo;
         }
         return .{
             .geometry = geometry,
@@ -281,4 +294,84 @@ test "OffloadStats hit rate" {
     s.pool_hits = 9;
     s.pool_misses = 1;
     try std.testing.expectApproxEqAbs(@as(f64, 0.9), s.hitRate(), 1e-9);
+}
+
+// Regression witnesses for proof/bill-qwen4/KvOffloadSlab.lean counterexamples:
+// `requiredSlabs_u64_overflow_counterexample`, `spillBytesPerRequest_sat_undercount_counterexample`,
+// `autoSlabPoolBytes_alignForward_u64_overflow_counterexample`, `hostPlan_u32_max_wrap_counterexample`.
+test "kv_offload/types: overflow-free requiredSlabs, spillBytesPerRequest, autoSlabPoolBytes, and HostPlan at u32/u64 boundaries" {
+    const t = std.testing;
+
+    // 1. `requiredSlabs` saturates cleanly instead of overflowing u64 (`2^31 * 2^31 * 4 == 2^64`).
+    const g_ovf: PageGeometry = .{
+        .offloaded_layers = 12,
+        .pinned_tail_slabs_per_layer = 3,
+        .max_unique_pages_per_window = @as(u32, 1) << 31,
+        .max_pinned_windows = 4,
+    };
+    try t.expectEqual(std.math.maxInt(u64), g_ovf.requiredSlabs(@as(u32, 1) << 31, 4));
+
+    // 2. `spillBytesPerRequest` has zero saturation undercount at `maxInt(u64)` (`ceil((2^64 - 1) / 8) == 2^61`, not `2^61 - 1`).
+    const g_unit: PageGeometry = .{ .page_bytes = 1, .page_tokens = 8, .offloaded_layers = 1 };
+    const exact_pages: u64 = @as(u64, 1) << 61;
+    try t.expectEqual(kvp_header_bytes + exact_pages, g_unit.spillBytesPerRequest(std.math.maxInt(u64)));
+    const g_tok1: PageGeometry = .{ .page_bytes = 1, .page_tokens = 1, .offloaded_layers = 1 };
+    try t.expectEqual(std.math.maxInt(u64), g_tok1.spillBytesPerRequest(std.math.maxInt(u64)));
+    // Normal page-size spill saturates cleanly at `maxInt(u64)` without panic.
+    const g_16k: PageGeometry = .{ .page_bytes = 16384, .page_tokens = 8, .offloaded_layers = 12 };
+    try t.expectEqual(std.math.maxInt(u64), g_16k.spillBytesPerRequest(std.math.maxInt(u64)));
+
+    // 3. `autoSlabPoolBytes` never panics when `wanted` saturates past `maxInt(u64) - (64 MiB - 1)`.
+    const g_huge: PageGeometry = .{
+        .page_bytes = 16384,
+        .page_tokens = 8,
+        .offloaded_layers = 65535,
+        .pinned_tail_slabs_per_layer = 3,
+        .max_unique_pages_per_window = std.math.maxInt(u32),
+        .max_pinned_windows = 2,
+    };
+    const huge_pool = autoSlabPoolBytes(g_huge, std.math.maxInt(u32), std.math.maxInt(u64), 0);
+    const huge_min = g_huge.requiredSlabs(std.math.maxInt(u32), auto_lru_headroom_slabs) *| g_huge.page_bytes;
+    try t.expect(huge_pool >= huge_min);
+    // Also exercise `wanted` saturating while `min_bytes` stays well below `cap` (so `@min(rounded, cap)` picks `cap`).
+    const g_ws_sat: PageGeometry = .{
+        .page_bytes = 16384,
+        .page_tokens = 8,
+        .offloaded_layers = 65535,
+        .pinned_tail_slabs_per_layer = 1,
+        .max_unique_pages_per_window = 1_000_000_000,
+        .max_pinned_windows = 0,
+    };
+    const cap_room: u64 = 128 << 30;
+    const pool_sat = autoSlabPoolBytes(g_ws_sat, 1_000_000, cap_room, 0);
+    const expected_cap = (cap_room / auto_room_divisor) - ((cap_room / auto_room_divisor) % g_ws_sat.page_bytes);
+    const min_ws = g_ws_sat.requiredSlabs(1_000_000, auto_lru_headroom_slabs) *| g_ws_sat.page_bytes;
+    try t.expectEqual(@max(min_ws, expected_cap), pool_sat);
+    try t.expectEqual(@as(u64, 0), pool_sat % g_ws_sat.page_bytes);
+
+    // 4. `HostPlan.compute` handles `requested_c == maxInt(u32)` without u32 wrap or hang.
+    const g_zero_cost: PageGeometry = .{
+        .page_bytes = 16384,
+        .page_tokens = 8,
+        .offloaded_layers = 0,
+        .max_unique_pages_per_window = 0,
+        .max_pinned_windows = 2,
+    };
+    const plan_max = HostPlan.compute(g_zero_cost, 64 * 16384, std.math.maxInt(u32), 4);
+    try t.expectEqual(std.math.maxInt(u32), plan_max.admitted_c);
+    try t.expect(plan_max.admitsRequested());
+
+    // Exact boundary admission at large `requested_c`.
+    const g_lin: PageGeometry = .{
+        .page_bytes = 16384,
+        .page_tokens = 8,
+        .offloaded_layers = 0,
+        .max_unique_pages_per_window = 1,
+        .max_pinned_windows = 1,
+    };
+    const plan_lin = HostPlan.compute(g_lin, 100 * 16384, std.math.maxInt(u32), 4);
+    try t.expectEqual(@as(u32, 96), plan_lin.admitted_c);
+    try t.expect(!plan_lin.admitsRequested());
+    // `requested_c == 0` stays 0.
+    try t.expectEqual(@as(u32, 0), HostPlan.compute(g_lin, 100 * 16384, 0, 4).admitted_c);
 }
