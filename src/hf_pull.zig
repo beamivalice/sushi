@@ -348,6 +348,60 @@ pub fn removeManifest(io: std.Io, dir_path: []const u8) void {
     dir.deleteFile(io, manifest_name) catch {};
 }
 
+/// Updates an existing `.sushi-pull.json` after `sushi repack <pack> --engram`: drops the rows of unlinked Engram shards,
+/// reseals `model.safetensors.index.json`, and adds a sealed row for `table_name` so `pack_state` keeps stat-sealing
+/// every remaining file and `sushi pull` removes stale `table_name` on a pack upgrade. No-op when unrecorded.
+pub fn resealAfterEngramRepack(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    table_name: []const u8,
+    dropped_shards: []const []const u8,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+    const m = switch (readRecord(a, io, dir)) {
+        .absent => {
+            dir.close(io);
+            return;
+        },
+        .unreadable => {
+            dir.close(io);
+            return error.InvalidManifest;
+        },
+        .present => |manifest| manifest,
+    };
+    var rows: std.ArrayList(RepoFile) = .empty;
+    for (m.files) |f| {
+        if (std.mem.eql(u8, f.path, table_name)) continue;
+        var dropped = false;
+        for (dropped_shards) |ds| dropped = dropped or std.mem.eql(u8, f.path, ds);
+        if (dropped) continue;
+        var next = f;
+        if (std.mem.eql(u8, f.path, weights_index_name)) {
+            if (dir.statFile(io, weights_index_name, .{})) |st| {
+                next.size = st.size;
+                if (next.seal != null) next.seal = Seal.of(st);
+            } else |_| {}
+        }
+        try rows.append(a, next);
+    }
+    const tst = try dir.statFile(io, table_name, .{});
+    dir.close(io);
+    const table_copy = try a.dupe(u8, table_name);
+    const empty_oid = try a.dupe(u8, "");
+    try rows.append(a, .{
+        .path = table_copy,
+        .size = tst.size,
+        .oid = empty_oid,
+        .lfs = true,
+        .seal = Seal.of(tst),
+    });
+    try writeManifest(allocator, io, dir_path, .{ .repo = m.repo, .commit = m.commit, .files = rows.items });
+}
+
 pub const FileEvent = struct { index: usize, path: []const u8, size: u64, skip: bool };
 
 /// What a pull reports beside its lines, for a caller that draws progress (the web page's Available list).

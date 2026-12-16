@@ -5,6 +5,7 @@
 const std = @import("std");
 const hf_pull = @import("hf_pull.zig");
 const ngram_header = @import("ngram_header.zig");
+const engram_header = @import("engram_header.zig");
 
 /// Present for the whole of a pull and removed only after the record is written: a refused request leaves no
 /// `.partial`, so the files alone cannot tell an interrupted pull from a finished one.
@@ -117,7 +118,8 @@ pub fn ofDir(io: std.Io, dir: std.Io.Dir, name: []const u8) State {
             switch (hf_pull.sealCheck(io, dir, f)) {
                 .holds => {},
                 .missing => return State.refuse(.changed, "{s} is missing {s}, which its last pull verified: " ++ redo, .{ name, f.path }),
-                .differs => if (!validSwappedNgramTable(io, arena, dir, f.path))
+                .differs => if (!validSwappedNgramTable(io, arena, dir, f.path) and
+                    !validSwappedEngramTable(io, arena, dir, f.path))
                     return State.refuse(.changed, "{s}/{s} was replaced or edited since its last pull verified it: " ++ redo, .{ name, f.path }),
             }
         }
@@ -135,10 +137,26 @@ fn validSwappedNgramTable(io: std.Io, arena: std.mem.Allocator, dir: std.Io.Dir,
     return true;
 }
 
+fn validSwappedEngramTable(io: std.Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []const u8) bool {
+    if (!std.mem.eql(u8, path, engram_header.file_name)) return false;
+    _ = engram_header.validateFile(io, arena, dir, path) catch return false;
+    return true;
+}
+
 /// The content rule: a config.json, every weights file the index names (else at least one top-level `.safetensors`),
-/// and no `.partial` of a file the folder needs. `record`, from a pull before seals, or the index tells a `.partial`
-/// of a file the repo dropped, which a finished pull leaves behind, from the one a pull is still filling.
+/// a valid `engram_table.bin` whenever one is present, and no `.partial` of a file the folder needs.
 fn unsealed(io: std.Io, arena: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, record: ?hf_pull.Manifest) State {
+    const has_engram = blk: {
+        var it = dir.iterate();
+        while (it.next(io) catch null) |e| {
+            if (std.mem.eql(u8, e.name, engram_header.file_name)) break :blk true;
+        }
+        break :blk false;
+    };
+    if (has_engram) {
+        _ = engram_header.validateFile(io, arena, dir, engram_header.file_name) catch
+            return State.refuse(.unsealed, "{s}/" ++ engram_header.file_name ++ " is incomplete or unreadable: " ++ redo, .{name});
+    }
     const indexed: ?[]const []const u8 = hf_pull.indexedFiles(arena, io, dir) catch |err| switch (err) {
         error.NoIndex => null,
         error.InvalidIndex => return State.refuse(.unsealed, "{s}'s " ++ hf_pull.weights_index_name ++ " is unreadable: " ++ redo, .{name}),
@@ -535,5 +553,107 @@ test "pack state: truncated, corrupt, or missing ngram_table.bin and swapped wei
     try fx.write("sub/ngram_table.bin.tmp", bf16_ok);
     try fx.tmp.dir.rename("sub/ngram_table.bin.tmp", fx.tmp.dir, "sub/ngram_table.bin", testing.io);
     try testing.expectEqual(Kind.changed, fx.state().kind);
+    try testing.expect(!fx.state().loadable());
+}
+
+fn validEngramBytes(a: std.mem.Allocator, rows: u64) ![]u8 {
+    const codec = @import("engram_codec.zig");
+    const m: codec.Meta = .{
+        .rows = rows,
+        .head_dim = 64,
+        .sdim = 2,
+        .w_row = 64,
+        .min_row_bytes = 0,
+        .len_elem_bytes = 1,
+        .mode0 = .const_byte,
+        .mode1 = .const_byte,
+        .scale_uniform_flag = false,
+        .raw_bytes = rows * 66,
+        .payload_bytes = 0,
+        .code_lens_0 = blk: {
+            var arr: [256]u8 = @splat(0);
+            arr[0] = 0x38;
+            break :blk arr;
+        },
+        .code_lens_1 = blk: {
+            var arr: [256]u8 = @splat(0);
+            arr[0] = 127;
+            break :blk arr;
+        },
+    };
+    var meta_raw: [codec.meta_bytes]u8 = undefined;
+    m.encode(&meta_raw);
+    const nblocks = codec.Meta.blockCount(rows) + 1;
+    const b_end = codec.meta_bytes + nblocks * 8;
+    const l_end = b_end + rows;
+    const hdr = try std.fmt.allocPrint(
+        a,
+        "{{\"__metadata__\":{{\"format\":\"sushi-engram-v1\"}}," ++
+            "\"layers.1.engram.embed.weight.meta\":{{\"dtype\":\"U8\",\"shape\":[560],\"data_offsets\":[0,560]}}," ++
+            "\"layers.1.engram.embed.weight.blocks\":{{\"dtype\":\"U64\",\"shape\":[{d}],\"data_offsets\":[560,{d}]}}," ++
+            "\"layers.1.engram.embed.weight.lens\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"layers.1.engram.embed.weight.data\":{{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[{d},{d}]}}}}",
+        .{ nblocks, b_end, rows, b_end, l_end, l_end, l_end },
+    );
+    defer a.free(hdr);
+    const out = try a.alloc(u8, 8 + hdr.len + l_end);
+    @memset(out, 0);
+    std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+    @memcpy(out[8..][0..hdr.len], hdr);
+    @memcpy(out[8 + hdr.len ..][0..codec.meta_bytes], &meta_raw);
+    return out;
+}
+
+test "pack state: resealed engram_table.bin pack preserves sidecar and trunk seals and refuses corrupt tables" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const eg4 = try validEngramBytes(testing.allocator, 4);
+    defer testing.allocator.free(eg4);
+    const eg8 = try validEngramBytes(testing.allocator, 8);
+    defer testing.allocator.free(eg8);
+
+    try fx.write("config.json", "{}");
+    try fx.write("model-trunk.safetensors", "12345");
+    try fx.write("mtp/weights.safetensors", "sidecar");
+    try fx.write("engram-model-00048.safetensors", "67890");
+    try fx.write("model.safetensors.index.json", "{\"weight_map\":{\"a\":\"model-trunk.safetensors\",\"layers.1.engram.embed.weight\":\"engram-model-00048.safetensors\"}}");
+    try fx.writeRecord(&.{ "config.json", "model.safetensors.index.json", "model-trunk.safetensors", "mtp/weights.safetensors", "engram-model-00048.safetensors" }, true);
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+
+    // Reseal after `repack --engram`: stays sealed while keeping trunk and sidecar seals active.
+    try fx.write("engram_table.bin", eg4);
+    try fx.write("model.safetensors.index.json", "{\"weight_map\":{\"a\":\"model-trunk.safetensors\"}}");
+    try fx.tmp.dir.deleteFile(testing.io, "engram-model-00048.safetensors");
+    try hf_pull.resealAfterEngramRepack(testing.allocator, testing.io, fx.path, "engram_table.bin", &.{"engram-model-00048.safetensors"});
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+    try testing.expect(fx.state().loadable());
+
+    // Missing an unindexed sidecar (`mtp/weights.safetensors`) is still refused.
+    try fx.tmp.dir.deleteFile(testing.io, "mtp/weights.safetensors");
+    try testing.expectEqual(Kind.changed, fx.state().kind);
+    try testing.expect(!fx.state().loadable());
+    try fx.write("mtp/weights.safetensors", "sidecar");
+    try fx.writeRecord(&.{ "config.json", "model.safetensors.index.json", "model-trunk.safetensors", "mtp/weights.safetensors", "engram_table.bin" }, true);
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+
+    // Missing an indexed trunk shard is still refused.
+    try fx.tmp.dir.deleteFile(testing.io, "model-trunk.safetensors");
+    try testing.expectEqual(Kind.changed, fx.state().kind);
+    try testing.expect(!fx.state().loadable());
+
+    // Swapping a sealed `engram_table.bin` with another valid `engram_table.bin` stays sealed; corrupt bytes refuse.
+    try fx.write("model-trunk.safetensors", "12345");
+    try fx.writeRecord(&.{ "config.json", "model-trunk.safetensors", "engram_table.bin" }, true);
+    try fx.write("engram_table.bin.tmp", eg8);
+    try fx.tmp.dir.rename("engram_table.bin.tmp", fx.tmp.dir, "engram_table.bin", testing.io);
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+
+    try fx.write("engram_table.bin.tmp", "corrupt");
+    try fx.tmp.dir.rename("engram_table.bin.tmp", fx.tmp.dir, "engram_table.bin", testing.io);
+    try testing.expectEqual(Kind.changed, fx.state().kind);
+
+    // Unsealed packs also refuse a corrupt `engram_table.bin`.
+    hf_pull.removeManifest(testing.io, fx.path);
+    try fx.write("model.safetensors.index.json", "{\"weight_map\":{\"a\":\"model-trunk.safetensors\"}}");
     try testing.expect(!fx.state().loadable());
 }

@@ -36,7 +36,7 @@ pub const Report = struct {
     buf: [320]u8 = undefined,
     len: usize = 0,
 
-    fn say(self: *Report, comptime fmt: []const u8, args: anytype) void {
+    pub fn say(self: *Report, comptime fmt: []const u8, args: anytype) void {
         const out = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..];
         self.len = out.len;
     }
@@ -351,7 +351,7 @@ fn listShards(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]Shard {
     var out: std.ArrayList(Shard) = .empty;
     var it = d.iterate();
     while (try it.next(io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, shard_suffix)) continue;
+        if (!std.mem.endsWith(u8, entry.name, shard_suffix) and !std.mem.eql(u8, entry.name, "engram_table.bin")) continue;
         const path = try repack.pathZ(a, dir, entry.name);
         var st: std.c.Stat = undefined;
         if (repack.lstat(path.ptr, &st) != 0) continue;
@@ -509,6 +509,9 @@ pub const Cli = struct {
     shards: []const []const u8 = &.{},
     unstamped: []const []const u8 = &.{},
     check: bool = false,
+    engram: bool = false,
+    engram_out: ?[]const u8 = null,
+    keep_shards: bool = false,
 
     pub fn stamping(self: Cli) bool {
         return self.id != null;
@@ -537,6 +540,16 @@ pub fn parseArgs(a: std.mem.Allocator, args: []const []const u8) !Cli {
             cli.pack = arg;
         } else if (std.mem.eql(u8, arg, "--check")) {
             cli.check = true;
+        } else if (std.mem.eql(u8, arg, "--engram")) {
+            cli.engram = true;
+        } else if (std.mem.eql(u8, arg, "--keep-shards")) {
+            cli.keep_shards = true;
+        } else if (std.mem.eql(u8, arg, "--out")) {
+            i += 1;
+            if (i >= args.len) return bad(arg);
+            const value = args[i];
+            if (cli.engram_out != null or value.len == 0) return bad(arg);
+            cli.engram_out = value;
         } else if (std.mem.eql(u8, arg, "--pack-revision") or std.mem.eql(u8, arg, "--shards") or std.mem.eql(u8, arg, "--unstamped")) {
             i += 1;
             if (i >= args.len) return bad(arg);
@@ -550,6 +563,9 @@ pub fn parseArgs(a: std.mem.Allocator, args: []const []const u8) !Cli {
     if (!have_pack) return bad("<pack>");
     cli.shards = shards.items;
     cli.unstamped = unstamped.items;
+    if (cli.engram_out != null and !cli.engram) return bad("--out");
+    if (cli.keep_shards and !cli.engram) return bad("--keep-shards");
+    if (cli.check and cli.engram) return bad("--engram");
     if (cli.shards.len > 0 and cli.id == null and !cli.check) return bad("--shards");
     if (cli.unstamped.len > 0 and (cli.id == null or cli.check)) return bad("--unstamped");
     return cli;

@@ -5,6 +5,7 @@ const std = @import("std");
 const log = @import("log.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
+const engram_header = @import("engram_header.zig");
 
 pub const Revision = struct {
     id: []u8,
@@ -60,7 +61,7 @@ pub fn describe(buf: []u8, name: []const u8, have: ?[]const u8, pack_id: []const
     }) catch name;
 }
 
-/// Refuses with `PackRevisionMixed` when any shard in `catalog` is not stamped with `rev.id`.
+/// Refuses with `PackRevisionMixed` when any shard in `catalog` (or `engram_table.bin`, when present) is not stamped with `rev.id`.
 pub fn verifyCatalog(catalog: *const CheckpointCatalog, rev: Revision) !void {
     var mixed = false;
     for ([_][]const catalog_mod.ShardMeta{ catalog.shards, catalog.subdir_shards }) |group| {
@@ -72,6 +73,25 @@ pub fn verifyCatalog(catalog: *const CheckpointCatalog, rev: Revision) !void {
             log.err("PackRevisionMixed: {s}\n", .{describe(&buf, shard.name, stamp, rev.id)});
             mixed = true;
         }
+    }
+    if (!rev.isUnstamped(engram_header.file_name) and std.fs.path.isAbsolute(catalog.dir_path)) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (std.Io.Dir.openDirAbsolute(io, catalog.dir_path, .{})) |d_val| {
+            var dir = d_val;
+            defer dir.close(io);
+            if (engram_header.readPackRevision(io, std.heap.page_allocator, dir, engram_header.file_name)) |stamp_opt| {
+                defer if (stamp_opt) |s| std.heap.page_allocator.free(s);
+                const ok = if (stamp_opt) |s| std.mem.eql(u8, s, rev.id) else false;
+                if (!ok) {
+                    var buf: [768]u8 = undefined;
+                    log.err("PackRevisionMixed: {s}\n", .{describe(&buf, engram_header.file_name, stamp_opt, rev.id)});
+                    mixed = true;
+                }
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        } else |_| {}
     }
     if (mixed) return error.PackRevisionMixed;
 }
