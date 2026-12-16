@@ -1,7 +1,7 @@
 #!/bin/bash
 # sushi-test: tier=hermetic
-# Repo-hygiene gate: every tests/<file> path that docs/, CLAUDE.md, README.md, CONTRIBUTING.md, src/, .github/ or
-# tests/CLAUDE.md names exists. A directory mention (tests/lib/) has no extension and is not a link.
+# Repo-hygiene gate: every tests/<file> path that docs/, AGENTS.md, README.md, CONTRIBUTING.md, src/, .github/ or
+# tests/AGENTS.md names exists. A directory mention (tests/lib/) has no extension and is not a link.
 # And every file the File column of docs/source-map.md names exists under src/: as written, or beside the entry
 # before it in its cell. A name with a placeholder (`<arch>`) or a glob is not a path.
 # Prints file:line and the path; silent when clean.
@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 hits=$(git grep -n -o -I -E 'tests/[A-Za-z0-9_./-]+\.(sh|py|cjs|mjs|json|md|jinja|txt|csv)' -- \
-    docs CLAUDE.md AGENTS.md README.md CONTRIBUTING.md src .github tests/CLAUDE.md || true)
+    docs AGENTS.md README.md CONTRIBUTING.md src .github tests/AGENTS.md || true)
 
 status=0
 while IFS=: read -r file line path; do

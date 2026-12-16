@@ -5,7 +5,7 @@ load and unload on the inference thread, settings precedence, the scheduler's sl
 ownership rules that keep request data alive. Read this before touching `src/scheduler.zig` or its split files below, `src/model_registry.zig`,
 `src/model_settings.zig`, `src/main.zig` or `src/cli.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-http-apis.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-http-apis.md),
 [engine-memory-admission](engine-memory-admission.md), [engine-mlx-gotchas](engine-mlx-gotchas.md).
 
 ## Entry points

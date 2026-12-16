@@ -4,7 +4,7 @@ The fourth served architecture: the release's own checkpoint (FP8 trunk, FP4 rou
 pack of it, served with the experts streamed from SSD. What it loads, how it is billed, what is proven against the reference and
 what is not.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-expert-streaming](engine-expert-streaming.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-expert-streaming](engine-expert-streaming.md),
 [engine-memory-admission](engine-memory-admission.md), [quality-kld](quality-kld.md).
 
 ## Scope

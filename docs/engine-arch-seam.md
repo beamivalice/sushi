@@ -208,11 +208,11 @@ without it. An arch added later joins the list in the landing that adds it.
    `arch.zig`: a test file reaches engine helpers by path, which the arch-slice build refuses. Any cross-cutting
    cooler/prefix-cache tests also add `// arch:<arch>` lines in `src/tests_cooler.zig` / `src/tests_prefix_cache.zig`.
 3. Its packs: the `packs` rows in its `arch.zig`, the tier table and recommended launch in [usage](usage.md), the
-   README pack line (the CLAUDE.md "Adding a pack" rule).
-4. Its docs, prefixed `<arch>-`: at least `<arch>-arch.md`; their rows in CLAUDE.md's docs index and in
+   README pack line (the AGENTS.md "Adding a pack" rule).
+4. Its docs, prefixed `<arch>-`: at least `<arch>-arch.md`; their rows in AGENTS.md's docs index and in
    [source-map](source-map.md); its section in [pack-format](pack-format.md); its flags and env vars in
    [flags](flags.md) and [envvar](envvar.md).
-5. Its live tests in `tests/<arch>/`, their rows in `tests/CLAUDE.md`, its pack-tier env in [testsuite](testsuite.md).
+5. Its live tests in `tests/<arch>/`, their rows in `tests/AGENTS.md`, its pack-tier env in [testsuite](testsuite.md).
 6. `NOTICE` for any kernel it ports.
 7. The arch joins `DROPPABLE` in `tests/test_arch_drop.sh` in the same landing.
 8. `build.zig` names its folder in `test_dirs`, adds a domain entry in `test_domains` (with its `src/tests_<arch>.zig`
@@ -326,8 +326,8 @@ A drop is one commit that removes:
   (plus its `src/tests_<arch>.zig` root and any direct test imports in `src/tests_server.zig` / `src/tests_encoder_host.zig`);
 - its sections of `src/fixtures/model-configs/parsed.pins`: the pins test skips a case whose arch is not built, so they
   stay behind as dead entries;
-- `tests/<arch>/`, its rows in `tests/CLAUDE.md`, its pack-tier env in [testsuite](testsuite.md);
-- `docs/<arch>-*.md` and their rows in CLAUDE.md's docs index and [source-map](source-map.md); its rows in
+- `tests/<arch>/`, its rows in `tests/AGENTS.md`, its pack-tier env in [testsuite](testsuite.md);
+- `docs/<arch>-*.md` and their rows in AGENTS.md's docs index and [source-map](source-map.md); its rows in
   [usage](usage.md), [flags](flags.md), [envvar](envvar.md) and its [pack-format](pack-format.md) section
   (`docs/bench/` stays as history);
 - the README pack lines and tables, and `NOTICE` entries for kernels ported only for it;

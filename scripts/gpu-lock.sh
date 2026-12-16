@@ -1,5 +1,5 @@
 #!/bin/bash
-# gpu-lock.sh — the box-exclusive lock (CLAUDE.md, Team process).
+# gpu-lock.sh — the box-exclusive lock (AGENTS.md, Team process).
 #
 # When to take it is RULE below (`gpu-lock.sh rule` prints it). Acquire right before EACH run and release as soon as
 # it ends; never hold the lock across a queue, or while analysing, editing, building or waiting.

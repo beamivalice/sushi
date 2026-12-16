@@ -1,7 +1,7 @@
 # DeepSeek-V4.1 serving memory
 
 How `deepseek_v41` spends memory under CED prefill: the ledger, the per-layer cache split, the 1M-token state, the
-prefill that borrows decoder pools and the fully resident load. Index: [CLAUDE.md](../CLAUDE.md#docs-index); related:
+prefill that borrows decoder pools and the fully resident load. Index: [AGENTS.md](../AGENTS.md#docs-index); related:
 [dsv41-arch](dsv41-arch.md), [engine-expert-streaming](engine-expert-streaming.md).
 
 ## The ledger (historical pre-Cooler-static-ledger snapshot: STQ pack, `--ssd-budget-gb 96` = 103.08 GB, no vision tower; the [tower](#vision-requant) adds 0.50 GB)

@@ -6,7 +6,7 @@
 You are taking over the static Cooler bill. The design is settled and its pure core is written and tested; the
 engine is not wired to it yet. Your job is to wire it, in the order below, without redesigning what exists.
 
-Read first, in this order: `CLAUDE.md` (the rules of this repo bind you: test-first, ReleaseFast, the GPU lock,
+Read first, in this order: `AGENTS.md` (the rules of this repo bind you: test-first, ReleaseFast, the GPU lock,
 commit per step, no push), then [bill_redesign.md](bill_redesign.md) whole. That file is the blueprint; this one
 only tells you where to start, what is already decided and where the traps are.
 
@@ -24,7 +24,7 @@ missed something refuses by name instead of corrupting memory.
 - Branch `plan/static-bill-next` on `exp`: the Hy4 line (`hy4-next`, on main) with the bill's commits carried onto it.
   Work in your own clone of it, on a branch of it. The older `plan/static-bill` sits on the Hy4 line from before that
   line was rebased onto main: never build on it. The Hy4 coordinator lands on the Hy4 line itself: never commit in the
-  coordinator's clone, never push, and report to the coordinator as `CLAUDE.md` says.
+  coordinator's clone, never push, and report to the coordinator as `AGENTS.md` says.
 - **Written, host tier, green** (`zig build test-host -Doptimize=ReleaseFast`): `src/tensor/plan/` (frame ids,
   recorder, merge, packer and tables, replay binder, the calls a forward makes, the probe driver) and
   `src/ledger.zig`. [Part 11](bill_redesign.md#built) lists each file, and the table there gives every call the

@@ -4,7 +4,7 @@ How the engine serves Qwen3.8-Flash-Next: the three blocks it adds around the qw
 module state is shared, where the oracle lives, and the facts a change to this arch must respect. Read this before
 touching `forwardQwen4With`, `src/qwen4/qwen4_exp.zig` or `src/hc_prefill.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-expert-streaming](engine-expert-streaming.md), [engine-mtp](engine-mtp.md),
 [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [perf-baselines](perf-baselines.md),
 [quality-kld](quality-kld.md).

@@ -4,7 +4,7 @@ How the engine decides what fits on a unified-memory Mac: the GPU ceiling, load-
 prefill chunk width, the admission line for a long prompt, and why under-billing is fatal. Read this before touching
 any `*Bytes` bill, `Scheduler.init`, the preflight, or the admission path.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-kv-cache.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-kv-cache.md),
 [qwen4-qsa-long-context](qwen4-qsa-long-context.md#admission-and-load-time-bills),
 [engine-prefix-cache](engine-prefix-cache.md#budget), [engine-expert-streaming](engine-expert-streaming.md#budget),
 [mimo2-arch](mimo2-arch.md#bills-the-bill-follows-the-storage-in-the-same-commit).

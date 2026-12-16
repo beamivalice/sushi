@@ -2,10 +2,10 @@
 
 The recorded speed numbers for the served packs on this box, the roofline they are
 judged against, and the levers already ruled out. Before any A/B, find the matching baseline here and INHERIT it
-(Team process in CLAUDE.md); every new number lands here, with its commit, binary stamp, QoS and lock, in the same
+(Team process in AGENTS.md); every new number lands here, with its commit, binary stamp, QoS and lock, in the same
 landing.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [quality-kld](quality-kld.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [quality-kld](quality-kld.md),
 [engine-kernels](engine-kernels.md), [engine-exl3-experts](engine-exl3-experts.md),
 `benchmarks.md` (release columns).
 

@@ -5,7 +5,7 @@ format that model's packs serve. Anyone can reproduce a pack with a fixed rate a
 the engine reads is [pack-format](pack-format.md); the numerical core and the shard writer are
 [engine-exl3-encoder](engine-exl3-encoder.md).
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [quality-kld](quality-kld.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [quality-kld](quality-kld.md),
 [engine-expert-streaming](engine-expert-streaming.md), [flags](flags.md).
 
 ## Command

@@ -10,7 +10,7 @@ The ways MLX, mlx-c and Zig have bitten this engine: dtype promotion, lazy evalu
 semantics, error handling, the allocator pool, and a few Zig and tokenizer traps. Read this before writing graph-
 building code or anything that crosses the mlx-c boundary.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kernels](engine-kernels.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kernels](engine-kernels.md),
 [engine-memory-admission](engine-memory-admission.md), [server-lifecycle](server-lifecycle.md).
 
 ## Runtime revision and C wrapper

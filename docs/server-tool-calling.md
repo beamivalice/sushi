@@ -5,8 +5,8 @@ its silent fallback, the tool-call parse chain and its one chokepoint, think-tag
 replay-pinned invariants. Read this before touching `src/reply_tags.zig`, `src/tool_syntax.zig`, `src/tool_reading.zig`, `src/think_tags.zig`, `src/tool_calls.zig`, `src/tool_schema.zig`, `src/chat.zig`, `src/reply.zig`, `src/reply_stream.zig`, `src/stream_pump.zig`, `src/request_arm.zig`, `src/chat_completions.zig`, `src/server.zig`, or
 `src/format_corpus_test.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-http-apis.md),
-[tests/CLAUDE.md](../tests/CLAUDE.md).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-http-apis.md),
+[tests/AGENTS.md](../tests/AGENTS.md).
 
 ## The pipeline
 

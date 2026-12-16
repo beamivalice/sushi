@@ -4,7 +4,7 @@ How prompt-prefix KV reuse works: the hot RAM cache, hybrid (GDN/QSA) restore po
 mode, checkouts and donations, spec state riding the cache, and GLM's native state. Read this before touching `src/prefix_cache.zig`,
 `src/kv_disk_cache.zig`, `src/prefix_policy.zig`, `src/disk_format.zig`, `src/disk_placement.zig` or `src/kv_disk_writer.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-kv-cache.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-kv-cache.md),
 [engine-memory-admission](engine-memory-admission.md), [engine-mtp](engine-mtp.md),
 [mimo2-arch](mimo2-arch.md#sliding-layers-the-ring).
 

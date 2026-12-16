@@ -5,7 +5,7 @@ reads the upstream commits since the cursor, decides per commit whether it speed
 (`qwen4_exp`, `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`), and records the verdict here. The other direction, mlx-serve
 consuming Sushi, is [mlx-serve-integration](mlx-serve-integration.md).
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index).
+Index: [AGENTS.md](../AGENTS.md#docs-index).
 
 ## Cursor
 

@@ -4,7 +4,7 @@ A bug hunt is how a body of new code is closed: hunters attack it with tests the
 what the findings say about the design. It ends when every finding is fixed, or refused with a test that proves it is
 not a defect. The engine is ours to maintain: what a hunt leaves open comes back as debt.
 
-Rules: [CLAUDE.md](../CLAUDE.md#team-process). Tests and tiers: [testsuite](testsuite.md).
+Rules: [AGENTS.md](../AGENTS.md#team-process). Tests and tiers: [testsuite](testsuite.md).
 
 ## When
 
@@ -19,13 +19,13 @@ Rules: [CLAUDE.md](../CLAUDE.md#team-process). Tests and tiers: [testsuite](test
    state and lifecycle (orders of events, failed and repeated loads, models side by side), memory and long-lived
    state (pool, caps, bills against storage, caches, leaks), what is computed (kernels against a reference at edge
    shapes, determinism, rollback, sampling).
-3. **Hunters.** Three unless the owner sets otherwise, launched together. The agents are in `.claude/agents/` (model
+3. **Hunters.** Three unless the owner sets otherwise, launched together. The agents are in `skills/agents/` (model
    and effort in each file's frontmatter); the coordinator's procedure is `/splithunt` (split read-only hunters and fresh fixers) or `/deephunt` (parallel file-disjoint hunter-fixer PRs with an independent review-fixer/merger). Each gets its own git worktree at the head (toolchain and `lib/mlx` linked from the
    main checkout) and its own temp directory. One wave per agent: a hunter that finishes its round, or a fixer its
    batch of findings, retires, and a fresh agent with a self-contained brief takes the next surface or batch. The one
    exception: a fixer chasing LOW or MED findings in one area may take further LOW or MED tickets in that area; the
    coordinator decides which tickets go to it. A HIGH finding, or one in another area, goes to a fresh fixer.
-4. **Known list.** The brief names every defect already fixed or open, so a hunter spends its runs on new ones and
+4. **Proof index & known list.** Every hunter reads [proof/index.md](../proof/index.md) first to skip properties already machine-proved in Lean 4.37.0 and focus on open report hazards and unproved surfaces. The brief also names every defect already fixed or open, so a hunter spends its runs on new ones and
    on deeper siblings.
 5. **Report**, then **synthesis**, then the fixes, then the worktrees go.
 

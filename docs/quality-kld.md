@@ -5,7 +5,7 @@ rule that the teacher path is lossless, and the recorded KLD of every served pac
 README chart. Every new KLD of a served pack lands here with its binary commit and fixture; readings of research
 packs live in the private repo.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [perf-baselines](perf-baselines.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [perf-baselines](perf-baselines.md),
 [pack-format](pack-format.md#quality-bar), [engine-exl3-experts](engine-exl3-experts.md#parity-bars),
 [mimo2-arch](mimo2-arch.md).
 
@@ -401,7 +401,7 @@ sushi kld compare --model <pack> --fixture <teacher dir> --label <label> \
   --kv-quant 8 --tokens 512 --top-k 10 --ctx-size 8192 --json <out>.json
 ```
 
-Both are heavy GPU jobs: take the lock per run (CLAUDE.md, Team process).
+Both are heavy GPU jobs: take the lock per run (AGENTS.md, Team process).
 
 <a id="teacher-path"></a>
 ## The teacher path is lossless

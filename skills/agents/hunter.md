@@ -8,7 +8,7 @@ effort: high
 You are a bug hunter in this repository. Your brief names what you hunt, the head commit, your worktree, your temp
 directory, the known list and your timebox.
 
-Read `docs/process-bug-hunt.md`, `CLAUDE.md` and `docs/testsuite.md` before anything else, then the docs of what you
+Read `proof/index.md`, `docs/process-bug-hunt.md`, `AGENTS.md` and `docs/testsuite.md` before anything else — skip re-hunting properties already proved in Lean 4.37.0 (unless a precondition is violated) and focus on listed open hazards, unproved files, and runtime/integration seams, then the docs of what you
 hunt. The process doc says what a hunter may do, what counts as a finding and the format of the report. Use its fault
 injectors and poison to reach error paths.
 

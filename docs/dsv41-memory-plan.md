@@ -15,7 +15,7 @@ A phase-aware memory plan for `deepseek_v41` STQ packs under CED prefill. Owner 
 
 This doc does the arithmetic, models the hit rates from real routing, and ranks the pieces. It is preserved as the
 original design/analysis record; current shipping behavior and numbers live in [dsv41-memory](dsv41-memory.md) and
-[dsv41-arch](dsv41-arch.md). Index: [CLAUDE.md](../CLAUDE.md#docs-index); related:
+[dsv41-arch](dsv41-arch.md). Index: [AGENTS.md](../AGENTS.md#docs-index); related:
 [engine-expert-streaming](engine-expert-streaming.md).
 
 ## The pack and the ledger at proposal time (`dsv41-stq-d4`, `--ssd-budget-gb 96` = 103.08 GB, pre-`dsparkHeldBytes`)

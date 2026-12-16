@@ -2,6 +2,8 @@
 
 Machine-checked Lean 4 proofs (`0 sorry`, `0` custom axioms, zero external dependencies beyond Lean 4 core + `Std`) auditing Sushi's codecs, static memory bills, TP collective symmetry, Bento encoder pruning/LDLQ invariants, INT8 NAX / SDPA / KV-quant numerics, speculative commit & SSM/GDN rollback, prefix/cooler/disk caches, continuous-batching scheduler, and DSv4.1 sparse routing/mRoPE.
 
+For bug hunters and reviewers looking up proved invariants vs open hazards by source file, see [`index.md`](./index.md).
+
 ## Suites
 
 | Suite | Lean Code | Report | Theorems |

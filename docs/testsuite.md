@@ -4,8 +4,8 @@ A test earns its place by catching a failure nothing else catches, on code a ser
 cut: there is no "might be useful" tier. The supported models are Flash-Next (`qwen4`), GLM (`glm5`), DeepSeek
 (`dsv41`), and Hy4-Flash (`hy4flash`). MiMo (`mimo2`) still loads and keeps its tests, but is unsupported from 1.5.1: no release gate runs its
 pass. The TDD order and the change
-classes are in [CLAUDE.md](../CLAUDE.md#testing--tdd-is-mandatory); the script matrix is in
-[tests/CLAUDE.md](../tests/CLAUDE.md).
+classes are in [AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory); the script matrix is in
+[tests/AGENTS.md](../tests/AGENTS.md).
 
 ## What a test may be
 
@@ -28,7 +28,7 @@ Every test has exactly one of these purposes. A test that fits none is not writt
   timed something keeps its exactness half.
 - A test of code no served path reaches. Dead code goes with its tests in the same commit.
 - An assertion that a model must think, answer or call a tool. Assert the invariant, branch on the model's choice.
-- A verdict that varies run to run on the same tree ([CLAUDE.md](../CLAUDE.md#testing--tdd-is-mandatory)). A verdict on a
+- A verdict that varies run to run on the same tree ([AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory)). A verdict on a
   model's text takes fixed tokens through the stream and whole-reply mirrors (`format_corpus_test.zig`).
 - A second copy of a check another test already makes on the same input with as strong an assertion.
 - A parity test between two engines (Sushi Cooler against MLX, a kernel against its replaced kernel) once the new
@@ -378,7 +378,7 @@ on, and it runs every time, so a new or edited file is always read. A report rea
 
 ## Characterization tapes
 
-`tests/tape.sh record|check <pack> <dir>` ([matrix row](../tests/CLAUDE.md)) is the byte-identity proof for an engine/arch decoupling stage: a logit tape (`sushi kld capture` against itself, `cmp`) and a serving tape (HTTP cases per pack, each kept only if repeated recordings agree). Tapes live under `~/.sushi/runs/tapes/<base-commit>/<pack>/`, never in the repo; it is not a release gate.
+`tests/tape.sh record|check <pack> <dir>` ([matrix row](../tests/AGENTS.md)) is the byte-identity proof for an engine/arch decoupling stage: a logit tape (`sushi kld capture` against itself, `cmp`) and a serving tape (HTTP cases per pack, each kept only if repeated recordings agree). Tapes live under `~/.sushi/runs/tapes/<base-commit>/<pack>/`, never in the repo; it is not a release gate.
 
 ## Microbenches
 
@@ -419,7 +419,7 @@ Timing code still inside a `SUSHI_*_UBENCH` test block moves there.
   to the test's model-settings.json): a box under 96 GB has no RAM-tier default, and its cells would test a refusal.
   A cell that needs a request to stand still (queued, or between two tokens) holds the inference thread in a
   blocker's prefill (`PrefillHold`), never a wall-clock race against the tiny's decode.
-  The harness owns the waits ([CLAUDE.md](../CLAUDE.md#testing--tdd-is-mandatory)): `ready` loads the model before a
+  The harness owns the waits ([AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory)): `ready` loads the model before a
   scenario's requests; a cell whose subject is a load, that serves a second model or that reloads declares it
   (`Needs.cold`, `Needs.tiny2`, `Needs.loads`) and its reads wait for that load, and one that waits out a long decode says
   so (`Needs.decodes`). A read that outlasts its limit fails naming the request, the bytes received and the arch. Reads
@@ -531,7 +531,7 @@ arch domain when it reaches that arch widely. A rebase that touched none of its 
 ## Integration scripts
 
 A live script defaults to a pack under `${SUSHI_MODELS_DIR:-$HOME/.sushi/models}` that the release gate uses, and skips
-loudly when the pack is missing. Every script is in the [tests/CLAUDE.md](../tests/CLAUDE.md) matrix, or it is deleted.
+loudly when the pack is missing. Every script is in the [tests/AGENTS.md](../tests/AGENTS.md) matrix, or it is deleted.
 
 **Header.** The line after the shebang (`#` for sh/py, `//` for cjs/mjs) is `sushi-test: key=value ...`; a second line
 may add only `needs=<commands>`. Scope is the folder (`tests/qwen4|mimo2|glm5|dsv41|hy4/`; the root is shared), never a tag.

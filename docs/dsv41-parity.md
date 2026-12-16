@@ -5,7 +5,7 @@ architectures default to **Sushi Cooler** (`static_bill` + load-fixed `static_pr
 `--ds41-mlx-engine` and `--qwen-mlx-engine` are deprecated and cut in Sushi 2.0). Geometry, bills and the DSpark
 drafter are in [dsv41-arch](dsv41-arch.md); memory is in [dsv41-memory](dsv41-memory.md); this file is the feature ledger.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Status words: **works** (proven by the named test or live log), **gap**
+Index: [AGENTS.md](../AGENTS.md#docs-index). Status words: **works** (proven by the named test or live log), **gap**
 (named, with a design below), **N/A** (by design, said why), **main-wide** (the same defect on every arch; not a DeepSeek
 item).
 

@@ -4,7 +4,7 @@ The numerical core and the writers in `src/encoder/` powering the standalone zer
 [encoder](encoder.md); the format the engine reads is [pack-format](pack-format.md). The module imports `sushi_exl3` for the
 codebooks and decoders and the zero-MLX host root (`bento_host.zig` / `tests_encoder_host.zig`) for Sushi Cooler Metal ops, the tokenizer, the KLD loader and the MoE tap (zero `libmlxc` / `libmlx` / `libc++`).
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md).
 
 ## Search
 

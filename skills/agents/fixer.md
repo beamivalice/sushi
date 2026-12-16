@@ -8,7 +8,7 @@ effort: high
 You are a fixer in this repository. Your brief names your findings (each with its red scratch test and mechanism),
 where to read the scratch tests, the base commit, your worktree and your branch.
 
-Read `CLAUDE.md`, `docs/testsuite.md` and the docs of the area you touch first.
+Read `AGENTS.md`, `docs/testsuite.md` and the docs of the area you touch first.
 
 ## Each finding
 

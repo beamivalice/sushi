@@ -10,7 +10,7 @@
 //!
 //! For TEXT tokens t==h==w, so interleaved M-RoPE collapses to ordinary partial
 //! RoPE; the 3D divergence only happens at image tokens (prefill only). See the
-//! plan and CLAUDE.md "M-RoPE" notes.
+//! plan and AGENTS.md "M-RoPE" notes.
 
 const std = @import("std");
 const yarn_fx = @import("mrope_fixtures_test.zig");

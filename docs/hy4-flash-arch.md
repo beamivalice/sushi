@@ -5,7 +5,7 @@ the formula, the public source that pins it, and the engine piece it reuses or n
 engine must generalize first, the memory bill, what a pack needs, the parity plan, the open questions, and the parts
 the work lands in.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-arch-seam](engine-arch-seam.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-arch-seam](engine-arch-seam.md),
 [engine-own-forward](engine-own-forward.md), [engine-memory-admission](engine-memory-admission.md),
 [dsv41-arch](dsv41-arch.md) (the closest served arch), [qwen4-arch](qwen4-arch.md) (vision tower),
 [glm5-arch](glm5-arch.md) (IndexPool, MLA latent), [engine-prefix-cache](engine-prefix-cache.md),
