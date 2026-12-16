@@ -1207,7 +1207,18 @@ pub const ModelConfig = struct {
     }
 
     /// Test-only override for TP collective-shaping env vars hashed by `tpConfigDigest`.
-    pub var tp_digest_env_for_test: ?struct { mb: ?[]const u8 = null, sp: ?[]const u8 = null, prof: ?[]const u8 = null, ced: ?[]const u8 = null } = null;
+    pub var tp_digest_env_for_test: ?struct {
+        mb: ?[]const u8 = null,
+        sp: ?[]const u8 = null,
+        prof: ?[]const u8 = null,
+        vprof: ?[]const u8 = null,
+        ced: ?[]const u8 = null,
+        logits_dtype: ?[]const u8 = null,
+        composed: ?[]const u8 = null,
+        tp_sum: ?[]const u8 = null,
+        ordered_rs: ?[]const u8 = null,
+        force_ring: ?[]const u8 = null,
+    } = null;
 
     /// 128-bit digest of model architecture, quantization, and TP-relevant serving options exchanged
     /// in the TP startup handshake so mismatched checkpoints or flags fail loudly at connect time.
@@ -1216,6 +1227,22 @@ pub const ModelConfig = struct {
         h.update("sushi-tp-cfg-v1:");
         h.update(self.model_type);
         h.update(&.{0});
+        const ov = if (comptime @import("builtin").is_test) tp_digest_env_for_test else null;
+        const tp_sum_raw = if (ov) |o| o.tp_sum else if (std.c.getenv("SUSHI_TP_SUM")) |p| std.mem.sliceTo(p, 0) else null;
+        const tp_sum_off: u64 = if (tp_sum_raw) |s| @intFromBool(std.ascii.eqlIgnoreCase(s, "off")) else 0;
+        const ordered_rs_raw = if (ov) |o| o.ordered_rs else if (std.c.getenv("JACCL_ORDERED_RS")) |p| std.mem.sliceTo(p, 0) else null;
+        const ordered_rs: u64 = if (ordered_rs_raw) |s|
+            @intFromBool(!(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false")))
+        else
+            1;
+        const force_ring: u64 = if (ov) |o| blk: {
+            const raw = o.force_ring orelse break :blk 0;
+            break :blk @intFromBool(std.mem.eql(u8, raw, "1"));
+        } else blk: {
+            const r1 = if (std.c.getenv("JACCL_RING")) |p| std.mem.eql(u8, std.mem.sliceTo(p, 0), "1") else false;
+            const r2 = if (std.c.getenv("MLX_JACCL_RING")) |p| std.mem.eql(u8, std.mem.sliceTo(p, 0), "1") else false;
+            break :blk @intFromBool(r1 or r2);
+        };
         const fields = [_]u64{
             self.num_hidden_layers,
             self.hidden_size,
@@ -1233,22 +1260,30 @@ pub const ModelConfig = struct {
             @intFromBool(self.keeps_tower),
             @intFromBool(self.drafterOn()),
             self.max_concurrent,
+            @intFromBool(self.adaptive_tp),
+            tp_sum_off,
+            ordered_rs,
+            force_ring,
         };
         for (fields) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
         if (comptime @hasField(arch_config.Tag, "dsv41")) {
             if (self.dsv41) |d| {
-                const ov = if (comptime @import("builtin").is_test) tp_digest_env_for_test else null;
                 const mb_raw = if (ov) |o| o.mb else if (std.c.getenv("SUSHI_DSV41_TP_MICROBATCH")) |p| std.mem.sliceTo(p, 0) else null;
                 const sp_raw = if (ov) |o| o.sp else if (std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER")) |p| std.mem.sliceTo(p, 0) else null;
                 const ced_raw = if (ov) |o| o.ced else if (std.c.getenv("SUSHI_DSV41_CED_CP_STRIDE")) |p| std.mem.sliceTo(p, 0) else null;
-                const prof_on: u64 = if (ov) |o| blk: {
-                    const raw = o.prof orelse break :blk 0;
-                    break :blk @intFromBool(raw.len > 0 and raw[0] != '0');
-                } else blk: {
-                    const p_on = if (std.c.getenv("SUSHI_DSV41_PREFILL_PROFILE")) |p| (p[0] != 0 and p[0] != '0') else false;
-                    const v_on = if (std.c.getenv("SUSHI_DSV41_VERIFY_PROFILE")) |p| (p[0] != 0 and p[0] != '0') else false;
-                    break :blk @intFromBool(p_on or v_on);
-                };
+                const logits_dt_raw = if (ov) |o| o.logits_dtype else if (std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE")) |p| std.mem.sliceTo(p, 0) else null;
+                const composed_raw = if (ov) |o| o.composed else if (std.c.getenv("SUSHI_DSV41_COMPOSED")) |p| std.mem.sliceTo(p, 0) else null;
+                const p_raw = if (ov) |o| o.prof else if (std.c.getenv("SUSHI_DSV41_PREFILL_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
+                const v_raw = if (ov) |o| o.vprof else if (std.c.getenv("SUSHI_DSV41_VERIFY_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
+                const p_on = if (p_raw) |raw| (raw.len > 0 and raw[0] != '0') else false;
+                const v_on = if (v_raw) |raw| (raw.len > 0 and raw[0] != '0') else false;
+                const prof_bits: u64 = @as(u64, @intFromBool(p_on)) | (@as(u64, @intFromBool(v_on)) << 1);
+                const logits_dt_code: u64 = if (logits_dt_raw) |s| blk: {
+                    if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "bfloat16")) break :blk 2;
+                    if (std.mem.eql(u8, s, "f16") or std.mem.eql(u8, s, "float16")) break :blk 3;
+                    break :blk 1;
+                } else 1;
+                const composed_on: u64 = if (composed_raw) |raw| @intFromBool(raw.len > 0 and raw[0] != '0') else 0;
                 const mb_on: u64 = if (mb_raw) |raw| blk: {
                     const s = std.mem.trim(u8, raw, " \t\r\n");
                     break :blk @intFromBool(!(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")));
@@ -1259,6 +1294,7 @@ pub const ModelConfig = struct {
                     if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true")) break :blk 1;
                     break :blk 0;
                 } else 2;
+                const ced_split_enc: u64 = if (d.cedSplit()) |sp| @as(u64, sp) + 1 else 0;
                 const ced_stride: u64 = d.cedCheckpointStrideWith(ced_raw);
                 const df = [_]u64{
                     d.layers,
@@ -1269,14 +1305,19 @@ pub const ModelConfig = struct {
                     d.experts,
                     d.top_k,
                     d.vocab,
+                    d.n_mtp,
+                    d.engram.n,
                     d.dspark.block,
                     d.dspark.n_targets,
                     @intFromBool(self.expert_resident),
                     @intFromBool(self.static_ledger != null),
                     mb_on,
                     sp_mode,
-                    prof_on,
+                    prof_bits,
+                    ced_split_enc,
                     ced_stride,
+                    logits_dt_code,
+                    composed_on,
                 };
                 for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
             }
