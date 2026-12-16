@@ -1860,7 +1860,7 @@ test "DeepSeek ablation bills the unfused Engram and expanded stream" {
 }
 
 test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
-    var config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .expert_resident = true, .static_prefill_chunk = 2048 };
+    var config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .expert_resident = true, .stream_mtp_head = true, .static_prefill_chunk = 2048 };
     config.dsv41 = try dsv41_config.releaseStqForTest();
     config.cooler.for_test = true;
     const c = &config.dsv41.?;
@@ -2240,4 +2240,82 @@ test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 1
         try t.expectEqual(@as(u64, 16), store.joinedSlotsCap());
         try t.expectEqual(@as(u64, 16) * slot_b, dsv41_bill.passFixedUrowsBytesForSlots(&own, 24));
     }
+}
+
+test "DeepSeek CE-2 hoist monotonicity: ablationWorkspace and requestBillWith cover earlier chunks and joined verify at hoist cliff" {
+    // Regression witnesses for `JoinedVerifyAndMonotonicity.repairedHoistRawBytes_mono_and_covers` & `ablationWorkspace_hoist_cliff_counterexample`.
+    const t = std.testing;
+    var config: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .static_prefill_chunk = 512,
+        .max_concurrent = 1,
+    };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.cooler.for_test = true;
+    const c = &config.dsv41.?;
+
+    // Witness B (prefill): chunk=512 at prompt=132096 must cover chunk #256 at seq=131072 (both ablated & plain),
+    // and chunk=256 at prompt=66048 must cover seq=65536.
+    try t.expect(dsv41_bill.ablationWorkspace(&config, 132_096, 64) >= dsv41_bill.forwardCapOnWith(c, true, 512, 131_072, true));
+    try t.expect(dsv41_bill.requestBillWith(&config, 132_096, 64, 16, 512, .{}, false).? >= dsv41_bill.requestBillWith(&config, 131_072, 64, 16, 512, .{}, false).?);
+    try t.expect(dsv41_bill.requestBillWith(&config, 132_096, 64, 16, 512, .{}, true).? >= dsv41_bill.requestBillWith(&config, 131_072, 64, 16, 512, .{}, true).?);
+    config.static_prefill_chunk = 256;
+    try t.expect(dsv41_bill.ablationWorkspace(&config, 66_048, 64) >= dsv41_bill.forwardCapOnWith(c, true, 256, 65_536, true));
+    try t.expect(dsv41_bill.requestBillWith(&config, 66_048, 64, 16, 256, .{}, false).? >= dsv41_bill.requestBillWith(&config, 65_536, 64, 16, 256, .{}, false).?);
+
+    // Witness A (joined-verify): slots=2, eff_block=8 (per_slot=9), served_context=4620 -> must cover [9, 9] at [82, 4608].
+    var l: @import("../billing/ledger.zig").Ledger = .{};
+    l.served_context.store(4620, .release);
+    config.static_ledger = &l;
+    config.max_concurrent = 2;
+    config.static_prefill_chunk = 2048;
+    config.loop.folded_dspark_block_size = 8;
+    const hold = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    try t.expect(hold >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 9, 9 }, &.{ 82, 4608 }, true));
+}
+
+test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block, respects !drafterOn(), and uses tight O(1) spans" {
+    // Anchor witnesses for `JoinedVerifyAndMonotonicity.ablation_loop_upper_bounds_all_splits_at_max_seq` & `PoolClass.spans_overcount_savings_32`.
+    const t = std.testing;
+    const dsv41_flags = @import("dsv41_flags.zig");
+    var config: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .static_prefill_chunk = 2048,
+        .max_concurrent = 4,
+    };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.cooler.for_test = true;
+    const c = &config.dsv41.?;
+    var l: @import("../billing/ledger.zig").Ledger = .{};
+    l.served_context.store(4620, .release);
+    config.static_ledger = &l;
+
+    // CE-5: folded_dspark_block_size > max_block (16) is clamped to 16 in both mtpDepthCap and ablationWorkspace.
+    config.loop.folded_dspark_block_size = 16;
+    const at_16 = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    config.loop.folded_dspark_block_size = 17;
+    try t.expectEqual(@as(u32, dsv41_config.max_block), dsv41_flags.mtpDepthCap(&config).?.max_depth);
+    try t.expectEqual(at_16, dsv41_bill.ablationWorkspace(&config, 1, 64));
+
+    // Opt 5: when drafter is OFF (`!config.drafterOn()`), eff_block drops to 0 (per_slot=1), avoiding spurious 17-row
+    // wide-MoE triggers while still covering 1-row joined ticks.
+    config.loop.folded_dspark_block_size = 0;
+    const with_drafter = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    config.stream_mtp_head = false;
+    const without_drafter = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    const peer_end = 4620 + dsv41_config.verify_rows;
+    const seqs4 = [_]u64{ 1 + 64 + dsv41_config.verify_rows, peer_end, peer_end, peer_end };
+    try t.expect(without_drafter < with_drafter);
+    try t.expect(without_drafter >= dsv41_bill.joinedCapOnWith(c, true, &seqs4, true));
+
+    // Opt 4: O(1) affine spans still upper-bounds unbalanced splits `[16, 14, 1, 1]` and `[13, 1, 1, 1]`.
+    config.stream_mtp_head = true;
+    config.loop.folded_dspark_block_size = 15;
+    const at_15 = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    try t.expect(at_15 >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 16, 14, 1, 1 }, &seqs4, true));
+    try t.expect(at_15 >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 13, 1, 1, 1 }, &seqs4, true));
 }

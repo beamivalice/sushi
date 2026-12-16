@@ -267,6 +267,27 @@ pub fn joinedProjectionBytes(c: *const Config, rows: u64) u64 {
     return t.bytes;
 }
 
+/// Upper bound on `sum_i joinedProjectionBytes(c, w_i)` over EVERY split `(w_1, ..., w_k)` with
+/// `1 <= k <= n`, `1 <= w_i <= max_w`, and `sum_i w_i == total`.
+/// Fits an exact affine envelope `joinedProjectionBytes(c, r) <= base + slope * r` over `1 <= r <= max_w`
+/// (`base = poolBytes(c.dim * 4) + 6 * page_bytes`, `131,072 B` on release `dim = 5120`), so every split
+/// is bounded by `min(n * joinedProjectionBytes(c, max_w), n * base + total * slope)`
+/// (Lean: `PoolClass.sum_joinedProjectionBytes_linear_bound`).
+pub fn joinedProjectionSpanBound(c: *const Config, n: u64, total: u64, max_w: u64) u64 {
+    if (n == 0 or total == 0 or max_w == 0) return 0;
+    const naive = n *| joinedProjectionBytes(c, max_w);
+    const base = pool_class.poolBytes(@intCast(@as(u64, c.dim) * f32b)) +| 6 * pool_class.page_bytes;
+    var slope: u64 = 0;
+    for (1..max_w + 1) |r| {
+        const b = joinedProjectionBytes(c, r);
+        if (b > base) {
+            const s = (b - base - 1) / r + 1;
+            if (s > slope) slope = s;
+        }
+    }
+    return @min(naive, n *| base +| total *| slope);
+}
+
 /// Whether `hcPreNax` / `hcPreExNax` serve wide forwards on this GPU (freeing `z`, `fns`, `col`, `rss` in a child
 /// scope before attention/MoE run).
 fn hcPreNaxActive(c: *const Config) bool {
@@ -409,13 +430,17 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
     // Fused NAX attention hoists FP4 compressed KV dequant (`dequantCompFp4`) whenever `L * K >= 4 * nc` and
     // `nc <= default_hoist_fp4_max_nc` (in `hoist_sc`, released before `attnOut`), and `fullSpanHeads` joins
     // multi-span picks into `[L, K]` i32 alongside `hoisted_comp`.
+    // Clamp `nc` monotonically to `min(default_hoist_fp4_max_nc, L * index_topk / 4)` so request-level upper bounds
+    // (`requestBillWith`, `ablationWorkspace`, `chunkCap`) never drop past the hoist cutoff and cover every earlier
+    // chunk `seq' <= seq` (Lean: `JoinedVerifyAndMonotonicity.repairedHoistRawBytes_mono_and_covers`).
     const hoist_bytes: u64, const full_span_bytes: u64 = blk: {
         const r: u64 = c.ratios[li];
         if (!fusedHeads(c) or r == 0) break :blk .{ 0, 0 };
         const nc = (p0 + L) / r;
         const K_max = @min(@as(u64, c.index_topk), nc);
-        const hb: u64 = if (L > 16 and K_max > 0 and nc > 0 and nc <= cfg_mod.default_hoist_fp4_max_nc and L * K_max >= 4 * nc)
-            pool_class.poolBytes(@intCast(nc * hd * act))
+        const nc_eff = @min(nc, @min(cfg_mod.default_hoist_fp4_max_nc, (L * @as(u64, c.index_topk)) / 4));
+        const hb: u64 = if (L > 16 and c.index_topk > 0 and nc_eff > 0)
+            pool_class.poolBytes(@intCast(nc_eff * hd * act))
         else
             0;
         var fs: Tally = .{};
@@ -1069,8 +1094,44 @@ test "dsv41 wide bytes covers hoisted FP4 dequantCompFp4 (128 MiB) and full-span
     const joined_bytes = pool_class.poolBytes(@intCast(L * c.index_topk * i32b));
     const q_bytes = pool_class.poolBytes(@intCast(L * c.heads * c.head_dim * act));
     const attn_peak = attention(&c, li, L, p0);
-    // Compare against a context just past `default_hoist_fp4_max_nc` (inline FP4 decode, no 128 MiB table):
-    const attn_inline = attention(&c, li, L, seq + 2 - L);
+    // Past `default_hoist_fp4_max_nc`, `hoist_bytes` stays monotonically capped at `nc_eff` so request-level
+    // upper bounds never drop below earlier chunks (Lean: `JoinedVerifyAndMonotonicity.repairedHoistRawBytes_mono_and_covers`).
+    const attn_past = attention(&c, li, L, seq + 2 - L);
     try std.testing.expect(attn_peak >= 2 * q_bytes + hoist_bytes + joined_bytes);
-    try std.testing.expect(attn_peak > attn_inline);
+    try std.testing.expect(attn_past >= attn_peak);
+}
+
+test "dsv41 wide bytes: hoist_bytes stays monotone across L=18, 256, 512, 1024 cutoffs (CE-2)" {
+    // Anchor witnesses for `JoinedVerifyAndMonotonicity.repairedHoistRawBytes_mono_and_covers`.
+    const std = @import("std");
+    const c = try cfg_mod.releaseStqForTest();
+    const cases = [_]struct { rows: u64, cliff_seq: u64, past_seq: u64 }{
+        .{ .rows = 18, .cliff_seq = 4608, .past_seq = 4610 },
+        .{ .rows = 256, .cliff_seq = 65536, .past_seq = 66048 },
+        .{ .rows = 512, .cliff_seq = 131072, .past_seq = 132096 },
+        .{ .rows = 1024, .cliff_seq = 262144, .past_seq = 262146 },
+    };
+    for (cases) |tc| {
+        try std.testing.expect(bytes(&c, tc.rows, tc.past_seq) >= bytes(&c, tc.rows, tc.cliff_seq));
+        try std.testing.expect(ablatedBytes(&c, tc.rows, tc.past_seq) >= ablatedBytes(&c, tc.rows, tc.cliff_seq));
+    }
+}
+
+test "dsv41 wide bytes: joinedProjectionSpanBound covers unbalanced splits and saves >35.875 MiB at 32x16" {
+    // Anchor witnesses for `PoolClass.sum_joinedProjectionBytes_linear_bound` and `spans_overcount_savings_32`.
+    const std = @import("std");
+    const c = try cfg_mod.releaseStqForTest();
+    // Unbalanced witnesses from `PoolClass.joinedProjectionBytes_unbalanced_exceeds_balanced`:
+    try std.testing.expect(joinedProjectionSpanBound(&c, 2, 6, 5) >= joinedProjectionBytes(&c, 5) + joinedProjectionBytes(&c, 1));
+    try std.testing.expect(joinedProjectionSpanBound(&c, 4, 16, 15) >= joinedProjectionBytes(&c, 13) + 3 * joinedProjectionBytes(&c, 1));
+    try std.testing.expect(joinedProjectionSpanBound(&c, 4, 32, 16) >= joinedProjectionBytes(&c, 16) + joinedProjectionBytes(&c, 14) + 2 * joinedProjectionBytes(&c, 1));
+    // Release 32-slot x 32-row savings vs naive `32 * joinedProjectionBytes(c, 16)`:
+    const naive_32 = 32 * joinedProjectionBytes(&c, 16);
+    const tight_32 = joinedProjectionSpanBound(&c, 32, 32, 16);
+    try std.testing.expect(tight_32 <= 32 * 131072 + 32 * 86016);
+    try std.testing.expect(naive_32 - tight_32 >= 37_617_664);
+    // Non-5120 dim fallback (`dim = 256`) still strictly covers `[16, 1]`.
+    var narrow = c;
+    narrow.dim = 256;
+    try std.testing.expect(joinedProjectionSpanBound(&narrow, 2, 17, 16) >= joinedProjectionBytes(&narrow, 16) + joinedProjectionBytes(&narrow, 1));
 }
