@@ -205,16 +205,19 @@ pub fn floorFor(b: Bounds, cap: u32) u32 {
     return @min(b.min, @max(cap, 1));
 }
 
+/// Clamps `width` into `[lo, hi]` with `hi` taking precedence when `lo > hi`.
+/// Certified equivalent to `min(max(width, min(lo, hi)), hi)` (`proof/spec-commit/SpecDepthCost.lean:clamp_simplify`).
 pub fn clampWidth(width: u32, lo: u32, hi: u32) u32 {
-    return @min(@max(width, @min(lo, hi)), hi);
+    return @min(@max(width, lo), hi);
 }
 
 /// The width the grouped planner gives a row of cap `cap`: a pinned depth for every row, else the
 /// planner's own choice held to the range. Width 0 is a plain tick, not a depth, and stays.
+/// Simplified via `proof/spec-commit/SpecDepthCost.lean:clamp_simplify`.
 pub fn plannerWidth(width: u32, cap: u32, b: Bounds) u32 {
     if (b.pinned()) |d| return @min(d, cap);
     if (width == 0) return 0;
-    return clampWidth(width, floorFor(b, cap), cap);
+    return @min(@max(width, b.min), cap);
 }
 
 /// The widest prompt-lookup draft: its own cap, held to an explicit `--mtp-max-depth`.

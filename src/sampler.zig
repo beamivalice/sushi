@@ -715,11 +715,10 @@ fn lazyOneHotRow(id: mlx.mlx_array, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_ar
     return out;
 }
 
-/// Sample from the residual distribution `residual = max(target - draft, 0)`,
-/// renormalized. Used on stochastic-verify reject so the corrected token
-/// preserves the target distribution (per Leviathan et al. speculative
-/// decoding paper).
-pub fn sampleResidual(target_probs: mlx.mlx_array, draft_probs: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !u32 {
+/// Computes `max(target_probs - draft_probs, 0)` along the vocab axis, falling back to
+/// `target_probs` on any row whose residual is identically zero so all-`-inf` log-probs
+/// are never submitted to categorical sampling (`proof/spec-commit/SpecCommitRollback.lean:budget_cut_terminal`).
+pub fn safeResidualProbs(target_probs: mlx.mlx_array, draft_probs: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     var diff = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(diff);
     try mlx.check(mlx.mlx_subtract(&diff, target_probs, draft_probs, s));
@@ -730,6 +729,28 @@ pub fn sampleResidual(target_probs: mlx.mlx_array, draft_probs: mlx.mlx_array, s
     defer _ = mlx.mlx_array_free(residual);
     try mlx.check(mlx.mlx_maximum(&residual, diff, zero, s));
 
+    var row_max = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_max);
+    try mlx.check(mlx.mlx_max_axis(&row_max, residual, -1, true, s));
+
+    var has_mass = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(has_mass);
+    try mlx.check(mlx.mlx_greater(&has_mass, row_max, zero, s));
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_where(&out, has_mass, residual, target_probs, s));
+    return out;
+}
+
+/// Sample from the residual distribution `residual = max(target - draft, 0)`,
+/// renormalized. Used on stochastic-verify reject so the corrected token
+/// preserves the target distribution (per Leviathan et al. speculative
+/// decoding paper). Falls back to `target_probs` on an identically zero
+/// residual row so all-`-inf` log-probs are never submitted to categorical sampling.
+pub fn sampleResidual(target_probs: mlx.mlx_array, draft_probs: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !u32 {
+    const residual = try safeResidualProbs(target_probs, draft_probs, s);
+    defer _ = mlx.mlx_array_free(residual);
     return sampleFromProbs(residual, sampling, s);
 }
 

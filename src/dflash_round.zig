@@ -6,6 +6,7 @@ const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
 const spec_types = @import("spec_types.zig");
 const spec_commit = @import("spec_commit.zig");
+const spec_commit_core = @import("spec/commit.zig");
 const generate = @import("generate.zig");
 const dflash_mod = @import("dflash.zig");
 const dflash_policy = @import("dflash_policy.zig");
@@ -313,17 +314,27 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // and assistant-context commit so every representation of the turn —
     // returned tokens, generated_ids, usage, KV and DFlash context — ends
     // at exactly max_tokens.
+    const accepted_raw = accepted;
     const commit_cut = cutAcceptedForCommit(
         drafts,
         accepted,
         self.completion_tokens,
         self.max_tokens,
         self.eos_token_ids,
+        self.consecutive_pad,
     );
     accepted = commit_cut.accepted;
 
+    // `proof/spec-commit/SpecCommitRollback.lean:budget_cut_terminal`: when remaining
+    // budget alone shortened `accepted` (no stop token), `completion_tokens + 1 + accepted
+    // == max_tokens`, so the request is already full and `next_pending` is never emitted.
+    // Skip the residual categorical draw so an accepted equal-row position (`P == Q` ->
+    // all-zero residual -> all `-inf` log-probs) is never submitted to categorical sampling.
     const next_pending: u32 = blk: {
         if (commit_cut.stop) |stop| break :blk stop;
+        if (spec_commit_core.budgetCutTerminal(accepted_raw, commit_cut, self.completion_tokens, self.max_tokens)) {
+            break :blk drafts[accepted];
+        }
         if (stochastic) {
             const correction_logits = per_pos_logits.?[accepted];
             const probs = try sampler.probsAtLastPos(correction_logits, self.sampling, s);
@@ -499,17 +510,19 @@ fn traceRoundEnd(self: *Generator, accepted: u32) void {
     t.reset();
 }
 
-/// Caps `accepted_in` to the remaining token budget and cuts before any accepted EOS token,
-/// leaving that EOS pending for the next tick's `checkStop`.
+/// Caps `accepted_in` to the remaining token budget and cuts before any accepted serial stop
+/// token (EOS or the 3rd consecutive pad token `0`), leaving that stop pending for the next
+/// tick's `checkStop` without double-incrementing `consecutive_pad`.
 pub fn cutAcceptedForCommit(
     drafts: []const u32,
     accepted_in: u32,
     completion_tokens: u32,
     max_tokens: u32,
     eos_token_ids: []const u32,
+    consecutive_pad: u32,
 ) spec_commit.StopPrefix {
     const budgeted = spec_commit.capAcceptedForBudget(accepted_in, completion_tokens, max_tokens);
-    return spec_commit.stopPrefix(drafts, budgeted, eos_token_ids);
+    return spec_commit_core.stopPrefixWithPad(drafts, budgeted, eos_token_ids, consecutive_pad);
 }
 
 fn commitAcceptedBlock(
@@ -528,6 +541,7 @@ fn commitAcceptedBlock(
     for (accepted_drafts) |d| try self.generated_ids.append(allocator, d);
 
     self.dflash_state.accepted_tokens += @intCast(accepted_drafts.len);
+    self.consecutive_pad = spec_commit_core.advanceConsecutivePad(self.consecutive_pad, accepted_drafts);
     self.next_token_id = next_pending;
     self.advanceStep(@intCast(n_commit));
     if (self.completion_tokens >= self.max_tokens) {
@@ -544,28 +558,28 @@ test "dflash commit cuts accepted drafts before EOS and leaves EOS pending" {
     const drafts = [_]u32{ 11, 2, 12 };
 
     // EOS at draft index 1 cuts accepted from 3 to 1 and keeps EOS pending.
-    const mid = cutAcceptedForCommit(&drafts, 3, 0, 20, &eos);
+    const mid = cutAcceptedForCommit(&drafts, 3, 0, 20, &eos, 0);
     try testing.expectEqual(@as(u32, 1), mid.accepted);
     try testing.expectEqual(@as(?u32, 2), mid.stop);
 
     // EOS at draft index 0 cuts accepted to 0 so only t1 commits.
     const first_eos = [_]u32{ 3, 11, 12 };
-    const at0 = cutAcceptedForCommit(&first_eos, 3, 0, 20, &eos);
+    const at0 = cutAcceptedForCommit(&first_eos, 3, 0, 20, &eos, 0);
     try testing.expectEqual(@as(u32, 0), at0.accepted);
     try testing.expectEqual(@as(?u32, 3), at0.stop);
 
     // Rejected EOS past `accepted_in` is ignored.
-    const rejected = cutAcceptedForCommit(&drafts, 1, 0, 20, &eos);
+    const rejected = cutAcceptedForCommit(&drafts, 1, 0, 20, &eos, 0);
     try testing.expectEqual(@as(u32, 1), rejected.accepted);
     try testing.expectEqual(@as(?u32, null), rejected.stop);
 
     // Budget exhausting before EOS stops by length, not EOS.
-    const budget_before = cutAcceptedForCommit(&drafts, 3, 8, 10, &eos);
+    const budget_before = cutAcceptedForCommit(&drafts, 3, 8, 10, &eos, 0);
     try testing.expectEqual(@as(u32, 1), budget_before.accepted);
     try testing.expectEqual(@as(?u32, null), budget_before.stop);
 
     // Budget reaching EOS still stops on EOS with exact pre-EOS count.
-    const budget_at = cutAcceptedForCommit(&drafts, 3, 7, 10, &eos);
+    const budget_at = cutAcceptedForCommit(&drafts, 3, 7, 10, &eos, 0);
     try testing.expectEqual(@as(u32, 1), budget_at.accepted);
     try testing.expectEqual(@as(?u32, 2), budget_at.stop);
 
@@ -587,7 +601,7 @@ test "dflash commit cuts accepted drafts before EOS and leaves EOS pending" {
     gen.finish_reason = "length";
     gen.stop_token = null;
 
-    const cut = cutAcceptedForCommit(&drafts, 3, gen.completion_tokens, gen.max_tokens, gen.eos_token_ids);
+    const cut = cutAcceptedForCommit(&drafts, 3, gen.completion_tokens, gen.max_tokens, gen.eos_token_ids, gen.consecutive_pad);
     const tokens = try commitAcceptedBlock(&gen, testing.allocator, 10, drafts[0..cut.accepted], cut.stop orelse 99);
     defer testing.allocator.free(tokens);
     try testing.expectEqualSlices(u32, &.{ 10, 11 }, tokens);
@@ -687,4 +701,126 @@ test "epoch-move suppression: dflash_round excludes epoch_moved rounds from dfla
     recordDflashRound(&gen, 15.0, 3, 2, true, true);
     try testing.expectApproxEqAbs(wall_before + 15.0, gen.dflash_state.wall_ms, 1e-3);
     try testing.expect(!gen.spec_disabled_runtime);
+}
+
+test "dflash proof-anchored: third_pad_bypassed, missing_reset, and budget_cut_terminal" {
+    const eos = [_]u32{2};
+
+    // 1. proof/spec-commit/SpecCommitRollback.lean:third_pad_bypassed
+    // Initial consecutive_pad=0, anchor=7, accepted drafts=[0,0,0,9]: must emit [7,0,0] and stop on next checkStop.
+    {
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        gen.eos_token_ids = &eos;
+        gen.completion_tokens = 0;
+        gen.dflash_state = .{};
+        gen.step = 0;
+        gen.last_cache_clear_step = 0;
+        gen.max_tokens = 10;
+        gen.consecutive_pad = 0;
+        gen.next_token_id = 7;
+        gen.timeout_ns = 0;
+        gen.stall = .{};
+        gen.timer = io_util.Stopwatch.init(testing.io);
+        gen.done = false;
+        gen.finish_reason = "length";
+        gen.stop_token = null;
+
+        try testing.expect(!(try gen.checkStop()));
+        try testing.expectEqual(@as(u32, 0), gen.consecutive_pad);
+
+        const drafts = [_]u32{ 0, 0, 0, 9 };
+        const cut = cutAcceptedForCommit(&drafts, 4, gen.completion_tokens, gen.max_tokens, gen.eos_token_ids, gen.consecutive_pad);
+        try testing.expectEqual(@as(u32, 2), cut.accepted);
+        try testing.expectEqual(@as(?u32, 0), cut.stop);
+
+        const tokens = try commitAcceptedBlock(&gen, testing.allocator, gen.next_token_id, drafts[0..cut.accepted], cut.stop.?);
+        defer testing.allocator.free(tokens);
+        try testing.expectEqualSlices(u32, &.{ 7, 0, 0 }, tokens);
+        try testing.expectEqual(@as(u32, 2), gen.consecutive_pad);
+        try testing.expectEqual(@as(u32, 0), gen.next_token_id);
+        try testing.expect(!gen.done);
+
+        try testing.expect(try gen.checkStop());
+        try testing.expect(gen.done);
+        try testing.expectEqualStrings("stop", gen.finish_reason);
+        try testing.expectEqual(@as(?u32, 0), gen.stop_token);
+    }
+
+    // 2. proof/spec-commit/SpecCommitRollback.lean:missing_reset
+    // Initial consecutive_pad=1, anchor=0, draft=[7], pending=0: draft 7 resets consecutive_pad so next 0 passes.
+    {
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        gen.eos_token_ids = &eos;
+        gen.completion_tokens = 0;
+        gen.dflash_state = .{};
+        gen.step = 0;
+        gen.last_cache_clear_step = 0;
+        gen.max_tokens = 10;
+        gen.consecutive_pad = 1;
+        gen.next_token_id = 0;
+        gen.timeout_ns = 0;
+        gen.stall = .{};
+        gen.timer = io_util.Stopwatch.init(testing.io);
+        gen.done = false;
+        gen.finish_reason = "length";
+        gen.stop_token = null;
+
+        try testing.expect(!(try gen.checkStop()));
+        try testing.expectEqual(@as(u32, 2), gen.consecutive_pad);
+
+        const drafts = [_]u32{7};
+        const cut = cutAcceptedForCommit(&drafts, 1, gen.completion_tokens, gen.max_tokens, gen.eos_token_ids, gen.consecutive_pad);
+        try testing.expectEqual(@as(u32, 1), cut.accepted);
+        try testing.expectEqual(@as(?u32, null), cut.stop);
+
+        const tokens = try commitAcceptedBlock(&gen, testing.allocator, gen.next_token_id, drafts[0..cut.accepted], 0);
+        defer testing.allocator.free(tokens);
+        try testing.expectEqualSlices(u32, &.{ 0, 7 }, tokens);
+        try testing.expectEqual(@as(u32, 0), gen.consecutive_pad);
+        try testing.expectEqual(@as(u32, 0), gen.next_token_id);
+
+        try testing.expect(!(try gen.checkStop()));
+        try testing.expectEqual(@as(u32, 1), gen.consecutive_pad);
+        try testing.expect(!gen.done);
+    }
+
+    // 3. proof/spec-commit/SpecCommitRollback.lean:budget_cut_terminal
+    // Completion 9/10, accepted_raw=1, draft=[7]: budget cuts accepted to 0 with no stop; residual draw is skipped
+    // and commitAcceptedBlock finishes on length at exactly max_tokens=10.
+    {
+        var gen: Generator = undefined;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        gen.eos_token_ids = &eos;
+        gen.completion_tokens = 9;
+        gen.dflash_state = .{};
+        gen.step = 9;
+        gen.last_cache_clear_step = 0;
+        gen.max_tokens = 10;
+        gen.consecutive_pad = 0;
+        gen.next_token_id = 5;
+        gen.timeout_ns = 0;
+        gen.stall = .{};
+        gen.timer = io_util.Stopwatch.init(testing.io);
+        gen.done = false;
+        gen.finish_reason = "stop";
+        gen.stop_token = null;
+
+        const drafts = [_]u32{7};
+        const cut = cutAcceptedForCommit(&drafts, 1, gen.completion_tokens, gen.max_tokens, gen.eos_token_ids, gen.consecutive_pad);
+        try testing.expectEqual(@as(u32, 0), cut.accepted);
+        try testing.expectEqual(@as(?u32, null), cut.stop);
+        try testing.expect(spec_commit_core.budgetCutTerminal(1, cut, gen.completion_tokens, gen.max_tokens));
+
+        const tokens = try commitAcceptedBlock(&gen, testing.allocator, gen.next_token_id, drafts[0..cut.accepted], drafts[cut.accepted]);
+        defer testing.allocator.free(tokens);
+        try testing.expectEqualSlices(u32, &.{5}, tokens);
+        try testing.expectEqual(@as(u32, 10), gen.completion_tokens);
+        try testing.expect(gen.done);
+        try testing.expectEqualStrings("length", gen.finish_reason);
+    }
 }
