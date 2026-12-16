@@ -262,14 +262,18 @@ for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
     check(os.path.isfile(f), f"{f} exists at the repo root")
 
 # ── mlx-serve's engine rides the same tarball (its licenses, signing, notarization and dylib hygiene): built without
-# MLX, beside sushi.metallib, its webp reference relocatable, its entry symbol exported.
+# MLX for the shipped Cooler archs (qwen4, dsv41, hy4flash — never step5/glm5/mimo2), beside sushi.metallib, its webp
+# reference relocatable, its entry symbol exported, and zero MLX/libc++ linkage verified.
 build_run = str(sushi_builds[0].get("run", "")) if sushi_builds else ""
-check(re.search(r"zig build engine-dylib\b.*-Denable-mlx=false.*-p zig-out/engine", build_run) is not None,
-      "the release builds the engine dylib without MLX into zig-out/engine")
+check(re.search(r"zig build engine-dylib\b.*-Denable-mlx=false.*-Darchs=qwen4,dsv41,hy4flash\b.*-p zig-out/engine", build_run) is not None,
+      "the release builds the engine dylib without MLX for qwen4,dsv41,hy4flash into zig-out/engine")
 check('cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"' in package_run, "the engine dylib ships in lib/")
 check('@loader_path/libwebp.dylib "$STAGING/lib/libsushi_engine.dylib"' in package_run,
       "the engine dylib's webp reference is rewritten to its sibling")
 check("_mlx_serve_engine_v1" in package_run, "the packaged engine dylib is checked for its entry symbol")
+hygiene_run = str(steps.get("Verify staged dylib hygiene", {}).get("run", ""))
+check('$STAGING/lib/libsushi_engine.dylib' in hygiene_run and '*libmlx*' in hygiene_run,
+      "staged dylib hygiene rejects MLX and libc++ references in libsushi_engine.dylib")
 
 # An attribution must point at a file a reader of this tree can open.
 def expand_braces(p):

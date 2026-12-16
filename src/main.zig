@@ -102,7 +102,7 @@ pub fn initProcess(io: std.Io, uses_gpu: bool) void {
 /// A dispatch that serves or runs a model (`sushi run|serve`, `bench --model`, the engine dylib), from its flags.
 pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_dispatch.DispatchState) !void {
     // ── Launch Flags & Validation ──
-    var launch = switch (cli_flags.parseLaunchArgs(allocator, io, dispatch.args, dispatch.arg_start)) {
+    var launch = switch (cli_flags.tryParseLaunchArgs(allocator, io, dispatch.args, dispatch.arg_start)) {
         .print_version => {
             cli_dispatch.printVersion(io, VERSION);
             return;
@@ -112,6 +112,10 @@ pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_
             return;
         },
         .ok => |parsed| parsed,
+        .refused => |diag| {
+            log.err("{s}\n", .{diag.message()});
+            return error.RefusalLogged;
+        },
     };
     try cli_flags.validateAndFinalize(allocator, io, &launch, .{
         .in_process = dispatch.embedded != null,
@@ -131,6 +135,7 @@ pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_
         dispatch.use_default_models_root,
         dispatch.bench_run,
         dispatch.embedded != null,
+        dispatch.hosted,
         &dispatch.repl_after_serve,
     );
     try cli_serve.initMetalAndLogBoot(io, &launch, VERSION);
@@ -143,7 +148,7 @@ pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_
     }
 
     // ── Primary Model CPU State & Serve / Offline Dispatch ──
-    var cpu = try cli_serve.loadPrimaryCpuState(allocator, io, &launch);
+    var cpu = try cli_serve.loadPrimaryCpuState(allocator, io, &launch, dispatch.hosted);
     defer cpu.deinit(allocator);
 
     if (launch.serve_mode) {

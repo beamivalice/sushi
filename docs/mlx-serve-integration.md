@@ -6,7 +6,7 @@ release tarball and checks it against the tarball's `.sha256`.
 
 ## Build and release
 
-`zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41` builds
+`zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41,hy4flash` builds
 `zig-out/lib/libsushi_engine.dylib` (an MLX build is refused by name). The release ships it in the CLI tarball's `lib/`,
 beside `sushi.metallib` and the webp libraries it reads, under the tarball's licenses, signature and notarization
 (`tests/test_release_workflow_gates.sh`). It links no MLX and exports one symbol, `mlx_serve_engine_v1`: mlx-serve's
@@ -20,9 +20,10 @@ finds `sushi.metallib` beside its own image (`metallib_path.imagePath`), not bes
   links no MLX: a GLM pack, or a Qwen pack in a format Cooler does not run, is refused with the reason.
 - `load_bytes` is 0: Sushi bills its own load at `open` (`[preflight]`) and refuses one that does not fit by name, so
   the host frees no room for it.
-- `open` runs `sushi --serve --model <dir> --no-vision --timeout 0 [--ctx-size <context>]` on its own thread with no
+- `open` runs `sushi --serve --model <dir> --no-vision --timeout 0 [--ctx-size <context>] [--max-concurrent <n>]` on its own thread with no
   listener, its log in `~/.sushi/logs/sushi-engine.log` and the host's SIGINT/SIGTERM left alone
-  (`ServerConfig.hosted`), and returns once the model serves: the pinned context, `max_concurrent` and the EOS ids.
+  (`ServerConfig.hosted`), ignoring `~/.sushi/model-settings.json`, and returns once the model serves: the pinned context,
+  `max_concurrent` and the EOS ids.
   One model per process; a second `open`, concurrent or not, is `busy`. A refusal on the way (a pack it cannot read,
   a wired limit the host's own models already fill) returns `error.RefusalLogged` where the CLI exits: `open` fails,
   naming the log that holds the reason, and the host lives on.

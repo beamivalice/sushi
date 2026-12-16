@@ -129,8 +129,8 @@ jobs:
       - name: Build sushi (Zig)
         run: |
           zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
-          # mlx-serve's engine (docs/mlx-serve-integration.md): the serve path of the archs a host may route, no MLX.
-          zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41 -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
+          # mlx-serve's engine (docs/mlx-serve-integration.md): the serve path of the Cooler archs a host may route, no MLX.
+          zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41,hy4flash -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
 
       - name: Smoke test sushi binary
         run: |
@@ -285,6 +285,19 @@ jobs:
                     ;;
                   *)
                     echo "::error::disallowed non-system dylib reference in $bin: $dep" >&2
+                    FAIL=1
+                    ;;
+                esac
+              elif [ "$bin" = "$STAGING/lib/libsushi_engine.dylib" ]; then
+                case "$dep" in
+                  /usr/lib/libc++*|*libmlx*|*libmlxc*)
+                    echo "::error::disallowed MLX or C++ runtime dylib in $bin: $dep" >&2
+                    FAIL=1
+                    ;;
+                  /System/Library/*|/usr/lib/*|@loader_path/*|@rpath/*)
+                    ;;
+                  *)
+                    echo "::error::disallowed dylib reference in $bin: $dep" >&2
                     FAIL=1
                     ;;
                 esac

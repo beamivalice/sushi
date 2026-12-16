@@ -16,6 +16,7 @@ const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const model = @import("model.zig");
 const model_parse = @import("model_parse.zig");
+const model_settings = @import("model_settings.zig");
 const cooler_side = @import("cooler_side.zig");
 const registry = @import("arch/registry.zig");
 const gpu_mem = @import("gpu_mem.zig");
@@ -52,6 +53,7 @@ const cancel_poll_ms = 50;
 const gpa = std.heap.c_allocator;
 var threaded: std.Io.Threaded = undefined;
 var process_mu: std.c.pthread_mutex_t = .{};
+var io_ready = false;
 var process_ready = false;
 /// Taken by `open`, given back when it fails or `close` ends: one engine per process.
 var claimed: std.atomic.Value(bool) = .init(false);
@@ -100,10 +102,15 @@ const Req = struct {
     }
 };
 
-/// A pack this build serves to a host: its config parses and `refusalOf` finds nothing.
+/// A pack this build serves to a host: its path is absolute, its config parses and `refusalOf` finds nothing.
 fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
-    ensureProcess();
-    var cfg = model_parse.parseConfig(io(), gpa, model_dir.slice()) catch |err| {
+    const dir = model_dir.slice();
+    if (!std.fs.path.isAbsolute(dir)) {
+        out.* = .refuse(.unsupported, "ModelDirNotAbsolute");
+        return false;
+    }
+    ensureIo();
+    var cfg = model_parse.parseConfig(io(), gpa, dir) catch |err| {
         out.* = .{ .code = .unsupported, .why = .of(@errorName(err)) };
         return false;
     };
@@ -132,14 +139,37 @@ fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
 }
 
 fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+    if (o.size != 0 and o.size < @sizeOf(abi.Open)) {
+        out.* = .refuse(.unsupported, "OpenStructTooSmall");
+        return null;
+    }
+    const dir = o.model_dir.slice();
+    if (!std.fs.path.isAbsolute(dir)) {
+        out.* = .refuse(.failed, "ModelDirNotAbsolute");
+        return null;
+    }
     if (claimed.swap(true, .acquire)) {
         out.* = .refuse(.busy, "sushi serves one model per process: close the open one first");
         return null;
     }
     ensureProcess();
+    // Enforce Cooler-only guest eligibility even if the host bypassed `probe`.
+    if (model_parse.parseConfig(io(), gpa, dir)) |parsed_cfg| {
+        var cfg = parsed_cfg;
+        defer cfg.deinit(gpa);
+        if (refusalOf(&cfg)) |why| {
+            claimed.store(false, .release);
+            out.* = .{ .code = .unsupported, .why = .of(why) };
+            return null;
+        }
+    } else |_| {}
     const st = start(o) catch |err| {
         claimed.store(false, .release);
-        out.* = .{ .code = .failed, .why = .of(if (err == error.RefusalLogged) refusal_logged else @errorName(err)) };
+        const why = if (err == error.RefusalLogged)
+            (if (std.c.getenv("HOME") != null) refusal_logged else refusal_logged_no_file)
+        else
+            @errorName(err);
+        out.* = .{ .code = .failed, .why = .of(why) };
         return null;
     };
     describe(st, info) catch |err| {
@@ -152,16 +182,33 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
 
 /// A refusal the serve named in its own log, which the host's does not hold.
 const refusal_logged = "sushi refused the pack: ~/.sushi/logs/sushi-engine.log names why";
+const refusal_logged_no_file = "sushi refused the pack (no log file: HOME is unset)";
+
+/// Initializes the I/O runtime and silences stderr once per process, without touching the GPU (safe for `probe`).
+fn ensureIo() void {
+    _ = std.c.pthread_mutex_lock(&process_mu);
+    defer _ = std.c.pthread_mutex_unlock(&process_mu);
+    if (io_ready) return;
+    io_ready = true;
+    threaded = .init(gpa, .{});
+    log.disableStderr();
+}
 
 /// The process setup `main` does before any command, once per process, and Sushi's log off the host's stderr.
 fn ensureProcess() void {
+    ensureIo();
     _ = std.c.pthread_mutex_lock(&process_mu);
     defer _ = std.c.pthread_mutex_unlock(&process_mu);
     if (process_ready) return;
     process_ready = true;
-    threaded = .init(gpa, .{});
-    log.disableStderr();
     main.initProcess(io(), true);
+}
+
+fn resetLaunchGlobals() void {
+    server_state.shutdown_requested.store(false, .release);
+    server_state.max_concurrent = 0;
+    server_state.max_concurrent_flag = null;
+    model_settings.launch_locks = .{};
 }
 
 fn start(o: *const abi.Open) !*State {
@@ -172,7 +219,7 @@ fn start(o: *const abi.Open) !*State {
         gpa.destroy(st);
     }
     st.args = try serveArgs(st.arena.allocator(), o);
-    server_state.shutdown_requested.store(false, .release);
+    resetLaunchGlobals();
     the = st;
     errdefer the = null;
     // The binary's main thread runs this flow on a 32 MiB stack (`build.zig`).
@@ -186,14 +233,15 @@ fn start(o: *const abi.Open) !*State {
 }
 
 /// The serve's command line: the pack (an absolute folder: no other reading of `--model` serves it here), the host's
-/// context when it names one, no image tower (no `Caps.images`), no request timeout (the host cancels), and a log
-/// file of its own.
+/// context and concurrency when it names them, no image tower (no `Caps.images`), no request timeout (the host cancels),
+/// and a log file of its own.
 fn serveArgs(a: std.mem.Allocator, o: *const abi.Open) ![]const []const u8 {
     const dir = o.model_dir.slice();
     if (!std.fs.path.isAbsolute(dir)) return error.ModelDirNotAbsolute;
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(a, &.{ "sushi", "--serve", "--model", try a.dupe(u8, dir), "--no-vision", "--timeout", "0" });
     if (o.context > 0) try args.appendSlice(a, &.{ "--ctx-size", try std.fmt.allocPrint(a, "{d}", .{o.context}) });
+    if (o.max_concurrent > 0) try args.appendSlice(a, &.{ "--max-concurrent", try std.fmt.allocPrint(a, "{d}", .{o.max_concurrent}) });
     if (std.c.getenv("HOME")) |home| try args.appendSlice(a, &.{ "--log-file", try std.fmt.allocPrint(a, "{s}/.sushi/logs/sushi-engine.log", .{std.mem.span(home)}) });
     return args.items;
 }
@@ -247,6 +295,7 @@ fn close(e: *anyopaque) callconv(.c) void {
     st.mu.unlock(io());
     st.closing.set(io());
     st.serve_thread.join();
+    resetLaunchGlobals();
     st.reqs.deinit(gpa);
     st.arena.deinit();
     gpa.destroy(st);
@@ -255,6 +304,7 @@ fn close(e: *anyopaque) callconv(.c) void {
 }
 
 fn submit(e: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callconv(.c) abi.Verdict {
+    if (r.size != 0 and r.size < @sizeOf(abi.Request)) return .refuse(.unsupported, "RequestStructTooSmall");
     const st: *State = @ptrCast(@alignCast(e));
     if (abi.refusal(caps, abi.needs(r))) |v| return v;
     const req = newReq(id, r, sink) catch return .refuse(.failed, "out of memory");
@@ -335,11 +385,23 @@ fn run(st: *State, req: *Req) void {
 }
 
 fn drive(req: *Req) void {
+    if (req.cancelled.load(.acquire)) {
+        _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
+        return;
+    }
     const sch = server_state.global_scheduler orelse return fail(req, error.NoScheduler, .{ 0, 0 });
     const lm = sch.ensureLoaded("", null) catch |err| return fail(req, err, .{ 0, 0 });
     defer sch.release(lm);
+    if (req.cancelled.load(.acquire)) {
+        _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
+        return;
+    }
     const job = completions.idsJob(lm, req.prompt, req.max_tokens, req.sampling, req.eos, req.no_drafts) catch |err|
         return fail(req, err, .{ req.prompt.len, bills_mlx.getEffectiveContextLength(lm.config.?) });
+    if (req.cancelled.load(.acquire)) {
+        _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
+        return;
+    }
     var sub = stream_pump.submitSurfaceSlot(null, job, "engine") catch |err| return fail(req, err, .{ 0, 0 });
     defer sub.deinit(gpa, sch);
     const ts = &sub.ts;
@@ -353,8 +415,8 @@ fn drive(req: *Req) void {
             return fail(req, err, if (bill) |b| .{ b.needed, b.available } else .{ 0, 0 });
         }) {
             .token => |t| {
-                if (!req.prefilled.load(.monotonic)) prefilled(req, sub.slot, job.prompt_ids.len);
-                stopped = req.emit(.{ .kind = .tokens, .tokens = .of(&.{t}) }) == .stop;
+                if (!req.prefilled.load(.monotonic)) stopped = prefilled(req, sub.slot, job.prompt_ids.len);
+                if (!stopped) stopped = req.emit(.{ .kind = .tokens, .tokens = .of(&.{t}) }) == .stop;
             },
             .done => break,
             .idle => {},
@@ -364,8 +426,15 @@ fn drive(req: *Req) void {
     var perf_buf: [160]u8 = undefined;
     const perf = generation_stream.formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
     log.info("  <- {d}+{d} tokens to the host [{s}] [{s}] req={d}\n", .{ ts.prompt_tokens, ts.completion_tokens, perf, ts.finish_reason, job.request_id });
-    if (!req.prefilled.load(.monotonic) and !ts.cancelled) prefilled(req, sub.slot, job.prompt_ids.len);
-    const stats: abi.Stats = .{ .prefill_ns = ts.prefill_ns, .decode_ns = ts.decode_ns, .spec_mode = .of(@tagName(sub.slot.spec_mode)) };
+    if (!req.prefilled.load(.monotonic) and !ts.cancelled) _ = prefilled(req, sub.slot, job.prompt_ids.len);
+    const stats: abi.Stats = .{
+        .rounds = sub.slot.spec_totals.rounds,
+        .drafted = sub.slot.spec_totals.drafted,
+        .accepted = sub.slot.spec_totals.accepted,
+        .prefill_ns = ts.prefill_ns,
+        .decode_ns = ts.decode_ns,
+        .spec_mode = .of(@tagName(sub.slot.spec_mode)),
+    };
     _ = req.emit(.{
         .kind = .finished,
         .reason = if (stopped) .stop else reasonOf(ts.cancelled, ts.finish_reason),
@@ -374,10 +443,11 @@ fn drive(req: *Req) void {
     });
 }
 
-fn prefilled(req: *Req, slot: *const scheduler_mod.Slot, prompt_len: usize) void {
+fn prefilled(req: *Req, slot: *const scheduler_mod.Slot, prompt_len: usize) bool {
     const n = generation_stream.PrefillNumbers.finalOf(slot, prompt_len);
-    _ = req.emit(.{ .kind = .prefilled, .prompt_tokens = @intCast(n.total), .cached = @intCast(n.cache) });
+    const stop = req.emit(.{ .kind = .prefilled, .prompt_tokens = @intCast(n.total), .cached = @intCast(n.cache) }) == .stop;
     req.prefilled.store(true, .release);
+    return stop;
 }
 
 fn fail(req: *Req, err: anyerror, figures: [2]u64) void {
@@ -415,7 +485,8 @@ test "engine dylib: the table is the one mlx-serve reads, under its entry symbol
 test "engine dylib: a host is routed only a guest model type that loads on Sushi Cooler" {
     const stq: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
     const ds: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
-    for ([_]*const model.ModelConfig{ &stq, &ds }) |c| {
+    const hy4: model.ModelConfig = .{ .model_type = "hy_v4_flash", .cooler = .{ .for_test = true } };
+    for ([_]*const model.ModelConfig{ &stq, &ds, &hy4 }) |c| {
         const guest = for (registry.guest_model_types) |m| {
             if (std.mem.eql(u8, m, c.model_type)) break true;
         } else false;
@@ -423,20 +494,31 @@ test "engine dylib: a host is routed only a guest model type that loads on Sushi
     }
     const affine: model.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8, .cooler = .{ .for_test = true } };
     try testing.expect(refusalOf(&affine) != null);
-    for ([_][]const u8{ "glm5_next", "mimo_v2", "hy_v4_flash", "step5_vl", "llama" }) |t| {
+    for ([_][]const u8{ "glm5_next", "mimo_v2", "step5_vl", "llama" }) |t| {
         const c: model.ModelConfig = .{ .model_type = t };
         try testing.expect(refusalOf(&c) != null);
     }
 }
 
-test "engine dylib: the serve's command line names the host's pack and context, and refuses a relative pack" {
+test "engine dylib: probe refuses empty or relative model_dir without crashing" {
+    for ([_][]const u8{ "", "packs/q", "./relative" }) |dir| {
+        var v: abi.Verdict = .{};
+        try testing.expect(!probe(.of(dir), .{}, &v));
+        try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+        try testing.expectEqualStrings("ModelDirNotAbsolute", v.why.slice());
+    }
+}
+
+test "engine dylib: the serve's command line names the host's pack, context, and max_concurrent, and refuses a relative pack" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var o: abi.Open = .{ .model_dir = .of("/packs/q"), .model_type = .{}, .config_json = .{}, .context = 4096, .max_concurrent = 0, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = undefined };
+    var o: abi.Open = .{ .model_dir = .of("/packs/q"), .model_type = .{}, .config_json = .{}, .context = 4096, .max_concurrent = 4, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = undefined };
     const args = try serveArgs(arena.allocator(), &o);
     try testing.expectEqualStrings("/packs/q", args[3]);
     try testing.expectEqualStrings("--ctx-size", args[7]);
     try testing.expectEqualStrings("4096", args[8]);
+    try testing.expectEqualStrings("--max-concurrent", args[9]);
+    try testing.expectEqualStrings("4", args[10]);
     for ([_][]const u8{ "", "packs/q", "--port" }) |dir| {
         o.model_dir = .of(dir);
         try testing.expectError(error.ModelDirNotAbsolute, serveArgs(arena.allocator(), &o));

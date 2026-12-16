@@ -358,7 +358,7 @@ fn startMcpHttpListener(
 }
 
 /// Prepares the serving/offline runtime environment (subcommand plumbing, effort tables,
-/// prompt client, default models root, log file, model-settings defaults, parent watchdog,
+/// prompt client, default models root, log file, model-settings defaults,
 /// model discovery, port availability check, REPL thread, metrics, and GGUF format refusal).
 pub fn prepareServeEnv(
     allocator: std.mem.Allocator,
@@ -370,6 +370,9 @@ pub fn prepareServeEnv(
     bench_run: ?*bench_mod.InProcess,
     /// No listener: the run's client is in this process (`InProcess`).
     in_process: bool,
+    /// Hosted inside another process (`libsushi_engine.dylib`): skips local `~/.sushi/model-settings.json`,
+    /// model discovery, and background metrics sampling so the host owns policy and process lifecycle.
+    hosted: bool,
     repl_after_serve: *bool,
 ) !void {
     // Subcommand plumbing: `run <model>` supplies the model dir + serve
@@ -417,10 +420,10 @@ pub fn prepareServeEnv(
     try openServeLogFile(launch, bench_run, repl_after_serve.*);
     if (launch.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
     if (launch.loop.isRequested()) log.warnYellow(loop_spec.experimental_warning);
-    const hf_cache_on = applyServerSettings(allocator, io, launch, in_process);
+    const hf_cache_on = if (hosted) false else applyServerSettings(allocator, io, launch, in_process);
     if (server_state.activeKvOffloadMode().value == .on) log.warnYellow("warning: SSD KV offload is an experimental feature");
 
-    discoverServeModels(allocator, io, env, launch, hf_cache_on);
+    if (!hosted) discoverServeModels(allocator, io, env, launch, hf_cache_on);
 
     // In serve mode, check if the port is already in use before loading the model
     // (model loading takes seconds — fail fast instead of wasting time)
@@ -462,7 +465,7 @@ pub fn prepareServeEnv(
 
     // Observability: the process-wide core is on before serving; `--no-metrics` keeps it off
     // until POST /metrics/enable. Every LoadParams builder reads it back as the scheduler's initial sink.
-    if (launch.metrics_enabled) _ = metrics_mod.process.enable();
+    if (launch.metrics_enabled and !hosted) _ = metrics_mod.process.enable();
 
     // An unsupported file format is refused by name before any config.json read.
     if (isGgufPath(io, launch.model_dir)) {
@@ -558,6 +561,7 @@ pub fn loadPrimaryCpuState(
     allocator: std.mem.Allocator,
     io: std.Io,
     launch: *const cli_flags.LaunchArgs,
+    hosted: bool,
 ) !PrimaryCpuState {
     const model_dir = launch.model_dir;
 
@@ -579,7 +583,8 @@ pub fn loadPrimaryCpuState(
         .ibv_devices = launch.ibv_devices_flag,
     };
     server_state.loop_flag = launch.loop;
-    load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
+    const model_override: model_settings_mod.Override = if (hosted) .{} else model_settings_mod.overrideFor(allocator, io, model_dir);
+    load_settings.applyModelSettings(config, model_override);
     load_settings.stampLoopAvailability(io, config, model_dir);
     if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
@@ -591,7 +596,7 @@ pub fn loadPrimaryCpuState(
             defer w.deinit();
             try cli_mod.writeEffortRefusal(&w.writer, @tagName(e), config.model_type, effort_mod.listedWords(served.slice(), &choices));
             log.err("--think: {s}\n", .{w.written()});
-            std.process.exit(1);
+            return error.RefusalLogged;
         }
     };
     if (config.fp8_block128_trunk) {
@@ -770,7 +775,7 @@ pub fn runModelServe(
     serve_cfg.default_force_mtp = launch.mtp_flag == true;
     server_mod.serve(io, allocator, params, cpu.config, launch.host, launch.port, serve_cfg) catch |err| {
         // A connection thread outlived the shutdown and still holds what main's defers would free.
-        if (err == error.ConnectionsOutliveShutdown) std.process.exit(1);
+        if (err == error.ConnectionsOutliveShutdown and !in_process.hosted) std.process.exit(1);
         return err;
     };
     if (env.prompt_state) |ps| if (ps.err) |err| return err;
