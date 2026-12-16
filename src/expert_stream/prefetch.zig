@@ -961,9 +961,78 @@ pub const Prefetcher = struct {
         self.cv.broadcast(io);
     }
 
+    /// Overflow-safe staging placement (`ExpertPlacement.stage_guard_fused`):
+    /// rounds `prev` up to a page boundary and adds `len` using checked `u64` arithmetic,
+    /// rejecting any span whose exclusive end exceeds `maxInt(u32)`.
+    pub fn stageSpanChecked(prev: usize, len: u64) error{InvalidExpertSlab}!struct { off: u32, end: usize } {
+        const off = io_mod.checkedPageRoundUp(prev) catch return error.InvalidExpertSlab;
+        const end = std.math.add(u64, off, len) catch return error.InvalidExpertSlab;
+        if (end > std.math.maxInt(u32)) return error.InvalidExpertSlab;
+        return .{ .off = @intCast(off), .end = @intCast(end) };
+    }
+
+    /// Applies the staging cap (`ExpertPlacement.first_expert_exception`) BEFORE debiting prefetch
+    /// credit (`PrefetchGovernor.trimmed_charge`), so experts dropped by the staging cutoff never
+    /// lose prefetch credit.
+    pub fn debitAdmitted(
+        credit: *PrefetchCredit,
+        stage_ends: []const usize,
+        read_bytes: []const u64,
+        stage_cap: usize,
+    ) usize {
+        std.debug.assert(stage_ends.len == read_bytes.len);
+        var stage_admitted: usize = 0;
+        for (stage_ends) |end_pos| {
+            if (stage_admitted > 0 and end_pos > stage_cap) break;
+            stage_admitted += 1;
+        }
+        var wanted: usize = 0;
+        while (wanted < stage_admitted and credit.take(read_bytes[wanted])) wanted += 1;
+        return wanted;
+    }
+
+    fn planStaging(
+        store: *const ExpertStore,
+        layer: u16,
+        want: []const u16,
+        stage_cap: usize,
+        offsets: *[prefetch_plan.candidates_max][quant.component_count]u32,
+        lens: *[prefetch_plan.candidates_max][quant.component_count]u32,
+        stage_ends: *[prefetch_plan.candidates_max]usize,
+        exp_bytes: *[prefetch_plan.candidates_max]u64,
+    ) error{InvalidExpertSlab}!usize {
+        var total_stage: usize = 0;
+        var admitted: usize = 0;
+        for (want, 0..) |expert, wi| {
+            var next_stage: usize = total_stage;
+            var exp_offs: [quant.component_count]u32 = undefined;
+            var exp_lens: [quant.component_count]u32 = undefined;
+            var bytes: u64 = 0;
+            for (0..quant.component_count) |ci| {
+                const src_span = store.spanAt(layer, expert, ci);
+                if (src_span.strided) |st| {
+                    if (io_mod.checkedStridedFileLen(src_span.len, st) == null) return error.InvalidExpertSlab;
+                }
+                const placed = try stageSpanChecked(next_stage, src_span.len);
+                exp_offs[ci] = placed.off;
+                exp_lens[ci] = @intCast(src_span.len);
+                next_stage = placed.end;
+                bytes += src_span.len;
+            }
+            if (admitted > 0 and next_stage > stage_cap) break;
+            offsets[wi] = exp_offs;
+            lens[wi] = exp_lens;
+            stage_ends[wi] = next_stage;
+            exp_bytes[wi] = bytes;
+            total_stage = next_stage;
+            admitted += 1;
+        }
+        return admitted;
+    }
+
     fn ensureStaging(self: *Prefetcher, need: usize) ![]align(io_mod.align_bytes) u8 {
         if (self.staging.len >= need) return self.staging[0..need];
-        const cap: usize = @intCast(io_mod.pageRoundUp(need));
+        const cap: usize = std.math.cast(usize, try io_mod.checkedPageRoundUp(need)) orelse return error.Overflow;
         const fresh = try self.host.allocator.alignedAlloc(u8, .fromByteUnits(io_mod.align_bytes), cap);
         if (self.staging.len != 0) self.host.allocator.free(self.staging);
         self.staging = fresh;
@@ -1008,10 +1077,39 @@ pub const Prefetcher = struct {
             }
 
             if (job.reserved != 0) self.credit.unreserve(job.reserved);
-            var wanted: usize = 0;
-            while (wanted < job.want_len and self.credit.take(self.host.expertReadBytes(job.layer, job.want[wanted]))) wanted += 1;
+            const layer = &self.host.layers[job.layer];
+            if (!layer.active or layer.borrowed or layer.grouped == null or layer.slabs.len != quant.component_count) {
+                _ = self.experts_skipped.fetchAdd(job.want_len, .monotonic);
+                _ = self.live.fetchSub(1, .release);
+                self.cv.broadcast(io);
+                self.mu.unlock(io);
+                continue;
+            }
+            const stage_cap: usize = @max(self.pool.opts.bounce_cap, staging_job_cap);
+            var offsets: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
+            var lens: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
+            var stage_ends: [prefetch_plan.candidates_max]usize = undefined;
+            var exp_bytes: [prefetch_plan.candidates_max]u64 = undefined;
+            const stage_admitted = planStaging(
+                self.host.store,
+                job.layer,
+                job.want[0..job.want_len],
+                stage_cap,
+                &offsets,
+                &lens,
+                &stage_ends,
+                &exp_bytes,
+            ) catch {
+                _ = self.experts_skipped.fetchAdd(job.want_len, .monotonic);
+                _ = self.live.fetchSub(1, .release);
+                self.cv.broadcast(io);
+                self.mu.unlock(io);
+                continue;
+            };
+            const wanted = debitAdmitted(&self.credit, stage_ends[0..stage_admitted], exp_bytes[0..stage_admitted], stage_cap);
+            const total_stage: usize = if (wanted > 0) stage_ends[wanted - 1] else 0;
             _ = self.experts_skipped.fetchAdd(@as(usize, job.want_len) - wanted, .monotonic);
-            if (wanted == 0) {
+            if (wanted == 0 or total_stage == 0) {
                 _ = self.live.fetchSub(1, .release);
                 self.cv.broadcast(io);
                 self.mu.unlock(io);
@@ -1026,7 +1124,7 @@ pub const Prefetcher = struct {
             self.mu.unlock(io);
 
             var clock = Clock.init();
-            self.fillJobStaged(&job, job.want[0..wanted]) catch {};
+            self.fillJobStaged(&job, job.want[0..wanted], &offsets, &lens, total_stage) catch {};
             _ = self.job_ns.fetchAdd(clock.lap(), .monotonic);
 
             self.mu.lockUncancelable(io);
@@ -1041,49 +1139,22 @@ pub const Prefetcher = struct {
 
     /// Two-phase staged prefetch: Phase 1 reads uncached experts into worker-private `self.staging` without touching
     /// caches or slabs; Phase 2 verifies `job.gen` and copies RAM->slab under `committing_layer` (or parks if held).
-    fn fillJobStaged(self: *Prefetcher, job: *const Job, want: []const u16) !void {
+    fn fillJobStaged(
+        self: *Prefetcher,
+        job: *const Job,
+        active_want: []const u16,
+        offsets: *const [prefetch_plan.candidates_max][quant.component_count]u32,
+        lens: *const [prefetch_plan.candidates_max][quant.component_count]u32,
+        total_stage: usize,
+    ) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const layer = &self.host.layers[job.layer];
         const gl = layer.grouped orelse return;
         const n = quant.component_count;
         if (layer.slabs.len != n) return error.MissingExpertSlab;
-        const allocator = self.host.allocator;
-
-        // Phase 1: lay out page-aligned staging slices (bounded to `stage_cap`, always admitting at least 1 expert)
-        // and execute SSD I/O without touching `gl.caches` or `layer.slabs`.
-        var offsets: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
-        var lens: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
-        var total_stage: usize = 0;
-        const stage_cap: usize = @max(self.pool.opts.bounce_cap, staging_job_cap);
-        var admitted: usize = 0;
         if (!layer.active or layer.borrowed) return;
-        for (want, 0..) |expert, wi| {
-            var next_stage: usize = total_stage;
-            var exp_offs: [quant.component_count]u32 = undefined;
-            var exp_lens: [quant.component_count]u32 = undefined;
-            for (0..n) |ci| {
-                const src_span = self.host.store.spanAt(job.layer, expert, ci);
-                if (src_span.strided) |st| {
-                    if (io_mod.checkedStridedFileLen(src_span.len, st) == null) return error.InvalidExpertSlab;
-                }
-                const sl: usize = @intCast(src_span.len);
-                const off: usize = @intCast(io_mod.pageRoundUp(next_stage));
-                if (off > std.math.maxInt(u32) or sl > std.math.maxInt(u32) or off + sl > std.math.maxInt(u32)) return error.InvalidExpertSlab;
-                exp_offs[ci] = @intCast(off);
-                exp_lens[ci] = @intCast(sl);
-                next_stage = off + sl;
-            }
-            if (admitted > 0 and next_stage > stage_cap) break;
-            offsets[wi] = exp_offs;
-            lens[wi] = exp_lens;
-            total_stage = next_stage;
-            admitted += 1;
-        }
-        if (admitted < want.len) {
-            _ = self.experts_skipped.fetchAdd(want.len - admitted, .monotonic);
-        }
-        const active_want = want[0..admitted];
         if (total_stage == 0 or active_want.len == 0) return;
+        const allocator = self.host.allocator;
         const stage = try self.ensureStaging(total_stage);
 
         var spans: std.ArrayList(io_mod.FillSpan) = .empty;
@@ -1128,7 +1199,7 @@ pub const Prefetcher = struct {
             return;
         }
         if (self.isLayerHeld(job.layer)) {
-            self.parkJob(job, active_want, &offsets, &lens);
+            self.parkJob(job, active_want, offsets, lens);
             self.cv.broadcast(io);
             self.mu.unlock(io);
             return;
@@ -1139,7 +1210,7 @@ pub const Prefetcher = struct {
 
         // Phase 2: microsecond RAM->slab commit of staged experts.
         defer self.trimIdleBuf(&self.staging);
-        try self.commitStaged(job.layer, active_want, &offsets, &lens, stage, &.{});
+        try self.commitStaged(job.layer, active_want, offsets, lens, stage, &.{});
     }
 
     fn parkJob(
@@ -1470,4 +1541,50 @@ test "prefetcher: VisitSchedule and VisitSpecCache keep distinct picks across re
     cache.record(3, 1, &.{ 19, 21 }, &.{ 0.95, 0.6 }, 1, 2);
     try t.expectEqualSlices(u16, &.{ 4, 7 }, cache.get(1).?.candidates());
     try t.expectEqualSlices(u16, &.{ 19, 21 }, cache.get(3).?.candidates());
+}
+
+// Proof anchor: `proof/expert-stream/PrefetchGovernor.lean` (`trimmed_charge`),
+// `proof/expert-stream/ExpertPlacement.lean` (`stage_guard_fused`, `first_expert_exception`).
+test "prefetcher: staging cutoff precedes credit debit and stageSpanChecked guards u32/u64 overflow" {
+    const t = std.testing;
+    const mib: u64 = 1024 * 1024;
+
+    // PrefetchGovernor.trimmed_charge: 32 MiB credit & slice, two 16 MiB experts, 24 MiB staging cap.
+    // Only expert 0 is admitted; expert 1 dropped by staging cap MUST NOT lose 16 MiB of credit.
+    var credit: PrefetchCredit = .{
+        .pct = 100,
+        .max_bps = @floatFromInt(32 * mib),
+        .target_layers = 1,
+        .credit = @floatFromInt(32 * mib),
+        .share = @floatFromInt(32 * mib),
+        .slice = @floatFromInt(32 * mib),
+    };
+    const stage_ends = [_]usize{ 16 * mib, 32 * mib };
+    const read_bytes = [_]u64{ 16 * mib, 16 * mib };
+    const admitted = Prefetcher.debitAdmitted(&credit, &stage_ends, &read_bytes, Prefetcher.staging_job_cap);
+    try t.expectEqual(@as(usize, 1), admitted);
+    try t.expectApproxEqAbs(@as(f64, @floatFromInt(16 * mib)), credit.credit, 1.0);
+    try t.expectApproxEqAbs(@as(f64, @floatFromInt(16 * mib)), credit.slice, 1.0);
+
+    // ExpertPlacement.first_expert_exception: a single 25 MiB expert is still admitted alone.
+    var credit_big: PrefetchCredit = .{
+        .pct = 100,
+        .max_bps = @floatFromInt(32 * mib),
+        .target_layers = 1,
+        .credit = @floatFromInt(32 * mib),
+        .share = @floatFromInt(32 * mib),
+        .slice = @floatFromInt(32 * mib),
+    };
+    const single_big_end = [_]usize{25 * mib};
+    const single_big_bytes = [_]u64{25 * mib};
+    try t.expectEqual(@as(usize, 1), Prefetcher.debitAdmitted(&credit_big, &single_big_end, &single_big_bytes, Prefetcher.staging_job_cap));
+
+    // ExpertPlacement.stage_guard_fused: checked page round-up + checked u64 addition against maxInt(u32).
+    const max32: usize = std.math.maxInt(u32);
+    try t.expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(max32, 1));
+    try t.expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(0, std.math.maxInt(u64)));
+    try t.expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(std.math.maxInt(usize) - 1, 1));
+    const ok_place = try Prefetcher.stageSpanChecked(1, 128);
+    try t.expectEqual(@as(u32, @intCast(io_mod.pageSize())), ok_place.off);
+    try t.expectEqual(io_mod.pageSize() + 128, ok_place.end);
 }

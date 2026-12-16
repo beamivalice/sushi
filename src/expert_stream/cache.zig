@@ -108,8 +108,10 @@ pub const GroupCache = struct {
     slot_to_expert: []u16,
     ages: []u64,
     ready: []bool,
+    prefetch_seq: []u64,
     swap_starved: []u8,
     tick: u64 = 0,
+    next_prefetch_seq: u64 = 0,
 
     pub fn empty(allocator: std.mem.Allocator) GroupCache {
         return .{
@@ -118,6 +120,7 @@ pub const GroupCache = struct {
             .slot_to_expert = &.{},
             .ages = &.{},
             .ready = &.{},
+            .prefetch_seq = &.{},
             .swap_starved = &.{},
         };
     }
@@ -132,18 +135,22 @@ pub const GroupCache = struct {
         errdefer allocator.free(ages);
         const ready = try allocator.alloc(bool, capacity);
         errdefer allocator.free(ready);
+        const prefetch_seq = try allocator.alloc(u64, capacity);
+        errdefer allocator.free(prefetch_seq);
         const swap_starved = try allocator.alloc(u8, expert_count);
         @memset(swap_starved, 0);
         @memset(expert_to_slot, -1);
         @memset(slot_to_expert, std.math.maxInt(u16));
         @memset(ages, 0);
         @memset(ready, false);
+        @memset(prefetch_seq, 0);
         return .{
             .allocator = allocator,
             .expert_to_slot = expert_to_slot,
             .slot_to_expert = slot_to_expert,
             .ages = ages,
             .ready = ready,
+            .prefetch_seq = prefetch_seq,
             .swap_starved = swap_starved,
         };
     }
@@ -153,16 +160,19 @@ pub const GroupCache = struct {
         self.allocator.free(self.slot_to_expert);
         self.allocator.free(self.ages);
         self.allocator.free(self.ready);
+        self.allocator.free(self.prefetch_seq);
         self.allocator.free(self.swap_starved);
         self.* = undefined;
     }
 
     pub fn reset(self: *GroupCache) void {
         self.tick = 0;
+        self.next_prefetch_seq = 0;
         @memset(self.expert_to_slot, -1);
         @memset(self.slot_to_expert, std.math.maxInt(u16));
         @memset(self.ages, 0);
         @memset(self.ready, false);
+        @memset(self.prefetch_seq, 0);
         @memset(self.swap_starved, 0);
     }
 
@@ -200,12 +210,26 @@ pub const GroupCache = struct {
         self.slot_to_expert[slot] = std.math.maxInt(u16);
         self.ready[slot] = false;
         self.ages[slot] = 0;
+        self.prefetch_seq[slot] = 0;
     }
 
     inline fn nextTick(self: *GroupCache) u64 {
         self.tick +%= 1;
         if (self.tick == 0) self.tick = 1;
         return self.tick;
+    }
+
+    inline fn nextPrefetchSeq(self: *GroupCache) u64 {
+        self.next_prefetch_seq +%= 1;
+        if (self.next_prefetch_seq == 0) self.next_prefetch_seq = 1;
+        return self.next_prefetch_seq;
+    }
+
+    /// True while `slot` holds a freshly prefetched entry not yet promoted by a demand hit.
+    /// `touchHit` only mutates `ages[slot]` (advancing it past 1), so `CacheUndo.touched` restores
+    /// unconsumed-prefetch protection automatically with zero extra undo state.
+    inline fn isUnconsumedPrefetch(self: *const GroupCache, slot: usize) bool {
+        return self.prefetch_seq[slot] != 0 and self.ages[slot] == 1;
     }
 
     /// Hot-path hit update: pure LRU recency bump.
@@ -250,6 +274,37 @@ pub const GroupCache = struct {
             }
         }
         return best;
+    }
+
+    /// Picks a victim for speculative prefetch: skips pinned and `!ready` slots, prefers the oldest
+    /// non-prefetch (or already-consumed) resident so back-to-back unpinned prefetch jobs do not
+    /// needlessly evict freshly prefetched entries before consumption when older victims exist, and
+    /// falls back to the oldest unconsumed prefetch (FIFO by `prefetch_seq`) only when all eligible
+    /// slots are unconsumed prefetches.
+    fn pickPrefetchVictim(self: *const GroupCache, pinned_last: []const usize) ?u16 {
+        const n = self.slot_to_expert.len;
+        var best_normal: ?u16 = null;
+        var best_normal_age: u64 = std.math.maxInt(u64);
+        var best_pf: ?u16 = null;
+        var best_pf_seq: u64 = std.math.maxInt(u64);
+        for (0..n) |i| {
+            if (self.isPinned(i, pinned_last)) continue;
+            if (!self.ready[i]) continue;
+            if (self.isUnconsumedPrefetch(i)) {
+                const seq = self.prefetch_seq[i];
+                if (best_pf == null or seq < best_pf_seq) {
+                    best_pf = @intCast(i);
+                    best_pf_seq = seq;
+                }
+            } else {
+                const a = self.ages[i];
+                if (best_normal == null or a < best_normal_age) {
+                    best_normal = @intCast(i);
+                    best_normal_age = a;
+                }
+            }
+        }
+        return best_normal orelse best_pf;
     }
 
     fn victim(self: *const GroupCache, pinned_last: []const usize) u16 {
@@ -311,10 +366,15 @@ pub const GroupCache = struct {
         self.expert_to_slot[expert] = slot;
         self.ready[slot] = false;
         if (lru_tail) {
-            // Speculative prefetches enter at the LRU tail so unused mispredictions are evicted first.
+            // Speculative prefetches enter at the LRU tail so unused mispredictions are evicted first
+            // by demand misses, while `prefetch_seq` protects them against back-to-back unpinned
+            // prefetch cannibalization when older non-prefetch victims exist.
             self.ages[slot] = 1;
+            if (self.tick == 0) self.tick = 1;
+            self.prefetch_seq[slot] = self.nextPrefetchSeq();
         } else {
             self.ages[slot] = self.nextTick();
+            self.prefetch_seq[slot] = 0;
         }
         return slot;
     }
@@ -330,12 +390,13 @@ pub const GroupCache = struct {
     }
 
     /// Speculative prefetch admission: fills empty slots first, skips current-batch pinned slots and
-    /// pre-existing `!ready` slots, and installs at the LRU tail so mispredictions evict before warm demand hits.
+    /// pre-existing `!ready` slots, prefers older non-prefetch victims over freshly prefetched entries,
+    /// and installs at the LRU tail so mispredictions evict before warm demand hits.
     fn admitPrefetch(self: *GroupCache, expert: u16, pinned_last: []const usize) ?u16 {
         if (findEmptySlot(self.slot_to_expert)) |empty_slot| {
             return self.installSlot(empty_slot, expert, true);
         }
-        const slot = self.pickLruVictim(pinned_last, true) orelse return null;
+        const slot = self.pickPrefetchVictim(pinned_last) orelse return null;
         return self.installSlot(slot, expert, true);
     }
 
@@ -581,7 +642,9 @@ pub const CacheSnapshot = struct {
     slot_to_expert: []u16,
     ages: []u64,
     ready: []bool,
+    prefetch_seq: []u64,
     tick: u64,
+    next_prefetch_seq: u64,
 
     pub fn take(allocator: std.mem.Allocator, cache: *const GroupCache) !CacheSnapshot {
         const expert_to_slot = try allocator.dupe(i32, cache.expert_to_slot);
@@ -591,12 +654,16 @@ pub const CacheSnapshot = struct {
         const ages = try allocator.dupe(u64, cache.ages);
         errdefer allocator.free(ages);
         const ready = try allocator.dupe(bool, cache.ready);
+        errdefer allocator.free(ready);
+        const prefetch_seq = try allocator.dupe(u64, cache.prefetch_seq);
         return .{
             .expert_to_slot = expert_to_slot,
             .slot_to_expert = slot_to_expert,
             .ages = ages,
             .ready = ready,
+            .prefetch_seq = prefetch_seq,
             .tick = cache.tick,
+            .next_prefetch_seq = cache.next_prefetch_seq,
         };
     }
 
@@ -605,7 +672,9 @@ pub const CacheSnapshot = struct {
         @memcpy(cache.slot_to_expert, self.slot_to_expert);
         @memcpy(cache.ages, self.ages);
         @memcpy(cache.ready, self.ready);
+        @memcpy(cache.prefetch_seq, self.prefetch_seq);
         cache.tick = self.tick;
+        cache.next_prefetch_seq = self.next_prefetch_seq;
     }
 
     pub fn deinit(self: *CacheSnapshot, allocator: std.mem.Allocator) void {
@@ -613,6 +682,7 @@ pub const CacheSnapshot = struct {
         allocator.free(self.slot_to_expert);
         allocator.free(self.ages);
         allocator.free(self.ready);
+        allocator.free(self.prefetch_seq);
         self.* = undefined;
     }
 };
@@ -2167,4 +2237,62 @@ test "GroupCache resolvePrefetchPinned never evicts pinned experts even when old
     try t.expectEqual(@as(?u16, null), r2.bindings[0].slot);
     try t.expect(cache.expert_to_slot[1] >= 0);
     try t.expect(cache.expert_to_slot[3] >= 0);
+}
+
+// Proof anchor: `proof/expert-stream/ExpertRingSlabs.lean` (`prefetch_can_replace`, `pin_excluded`, `prefetch_excludes_unready`).
+test "GroupCache back-to-back unpinned prefetch protects freshly prefetched entries while older victims exist" {
+    const t = std.testing;
+    var cache = try GroupCache.init(t.allocator, 3, 8);
+    defer cache.deinit();
+
+    // Seed 3 warm demand residents: 0 (oldest), 1 (middle), 2 (newest).
+    var r0 = try cache.resolve(t.allocator, &.{ 0, 1, 2 });
+    defer r0.deinit(t.allocator);
+    for (r0.bindings) |b| cache.markReady(b.slot.?);
+
+    // Back-to-back unpinned prefetch job 1 admits 3 (evicts oldest demand 0) at LRU tail age 1.
+    var pf1 = try cache.resolvePrefetch(t.allocator, &.{3});
+    defer pf1.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), pf1.declined);
+    const s3 = pf1.bindings[0].slot.?;
+    try t.expectEqual(@as(u64, 1), cache.ages[s3]);
+    cache.markReady(s3);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[0]);
+
+    // Unpinned prefetch job 2 arrives before 3 is consumed: MUST evict older demand 1, NOT freshly prefetched 3.
+    var pf2 = try cache.resolvePrefetch(t.allocator, &.{4});
+    defer pf2.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), pf2.declined);
+    const s4 = pf2.bindings[0].slot.?;
+    cache.markReady(s4);
+    try t.expect(cache.expert_to_slot[3] >= 0);
+    try t.expect(cache.expert_to_slot[4] >= 0);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[1]);
+
+    // Prefetch job 3 evicts last demand resident 2, keeping both 3 and 4 resident.
+    var pf3 = try cache.resolvePrefetch(t.allocator, &.{5});
+    defer pf3.deinit(t.allocator);
+    cache.markReady(pf3.bindings[0].slot.?);
+    try t.expect(cache.expert_to_slot[3] >= 0);
+    try t.expect(cache.expert_to_slot[4] >= 0);
+    try t.expect(cache.expert_to_slot[5] >= 0);
+
+    // Prefetch job 4 when all slots hold unconsumed prefetches falls back FIFO to oldest prefetch (3).
+    var pf4 = try cache.resolvePrefetch(t.allocator, &.{6});
+    defer pf4.deinit(t.allocator);
+    cache.markReady(pf4.bindings[0].slot.?);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[3]);
+    try t.expect(cache.expert_to_slot[4] >= 0);
+    try t.expect(cache.expert_to_slot[5] >= 0);
+    try t.expect(cache.expert_to_slot[6] >= 0);
+
+    // CacheUndo.touched on a demand hit on prefetched expert 4 restores its unconsumed-prefetch protection on rollback.
+    var aged: std.ArrayList(AgedSlot) = .empty;
+    defer aged.deinit(t.allocator);
+    var undo = try CacheUndo.begin(t.allocator, &aged, &cache, &.{4});
+    defer undo.deinit(t.allocator);
+    cache.touchHit(@intCast(cache.expert_to_slot[4]));
+    try t.expect(!cache.isUnconsumedPrefetch(@intCast(cache.expert_to_slot[4])));
+    undo.restore(aged.items, &cache);
+    try t.expect(cache.isUnconsumedPrefetch(@intCast(cache.expert_to_slot[4])));
 }

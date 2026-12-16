@@ -59,6 +59,8 @@ pub const Staged = struct {
     misses: u64 = 0,
     /// Stages read so far.
     done: usize = 0,
+    /// Bitmask of completed stages (bit 0 = scales, bit `1 + g` = group `g`).
+    done_mask: usize = 0,
     ended: bool = false,
     /// The ranges each stage is still writing, marked in `fill_marks` (keyed by their start) when the route's caller reads
     /// stage by stage on the engine; empty otherwise, where the slabs are marked whole.
