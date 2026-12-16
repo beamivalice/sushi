@@ -433,13 +433,13 @@ test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
 
     config.expert_quant_window = .w16_18;
     config.expert_quant_rates = exl3.format.RateSet.range(.{ .n = 24 }, .{ .n = 64 });
-    try source.stamps.put("expert.safetensors", .{ .k = "2.625", .codebook = "pair1", .window = "16" });
+    try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "16" });
     try validateShardStamps(&source, &config);
-    try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "18" });
+    try source.stamps.put("expert.safetensors", .{ .k = "3", .codebook = "pair1", .window = "18" });
     try validateShardStamps(&source, &config);
     try source.stamps.put("expert.safetensors", .{ .k = "4", .codebook = "pair1", .window = "16+18" });
     try validateShardStamps(&source, &config);
-    try source.stamps.put("expert.safetensors", .{ .k = "2.625", .codebook = "pair1", .window = "16+18" });
+    try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "16+18" });
     try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
     try source.stamps.put("expert.safetensors", .{ .k = "1.25", .codebook = "pair1", .window = "16" });
     try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));

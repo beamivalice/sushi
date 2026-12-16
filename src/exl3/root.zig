@@ -1043,15 +1043,15 @@ test "pair1 window 16+18 resolves every admitted rate and validates layer stamps
     for (12..33) |i| {
         const rate: format.Rate = .{ .n = @intCast(i * 2) };
         try t.expect(rate.in(spec.rates));
-        const expected: format.Window = if (i <= 21) .w16 else .w18;
+        const expected: format.Window = if (i <= 23) .w16 else .w18;
         try t.expectEqual(expected, spec.window.effectiveForRate(rate));
         var buf: [16]u8 = undefined;
         const k = rate.kText(&buf);
         try shardStampAgrees(spec, k, "pair1", expected.text());
-        try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, k, "pair1", if (i <= 21) "18" else "16"));
+        try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, k, "pair1", if (i <= 23) "18" else "16"));
     }
     try shardStampAgrees(spec, "3", "pair1", "16+18");
     try shardStampAgrees(spec, null, "pair1", "16+18");
-    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.625", "pair1", "16+18"));
+    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.75", "pair1", "16+18"));
     try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "1", "pair1", "16"));
 }

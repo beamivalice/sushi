@@ -82,7 +82,8 @@ pub fn codebookHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:
 }
 
 pub const WINDOW_MACROS =
-    \\#define EXL3_WIN_MASK_N(N) (EXL3_WIN_MASK == 0x40000u ? ((N) >= 44u ? 0x3ffffu : 0xffffu) : EXL3_WIN_MASK)
+    \\// Mixed 16+18 keeps n44 (2.75 bpw) on 2-word W16; W18 needs 35 > 34 bits there and hits a 3rd-word cliff.
+    \\#define EXL3_WIN_MASK_N(N) (EXL3_WIN_MASK == 0x40000u ? ((N) >= 48u ? 0x3ffffu : 0xffffu) : EXL3_WIN_MASK)
     \\#define EXL3_WIDTH_N(N) (EXL3_WIN_MASK_N(N) > 0xffffu ? 18u : 16u)
     \\
 ;
@@ -361,7 +362,7 @@ fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
             "  }\n  return {0u, 0u, 0u, 0u};\n}\n" ++
             "template<uint N> static inline half2 exl3_unscaled_n(uint2 cw) {\n" ++
             "  constexpr exl3_pair_row r = exl3_pair_row_at(N);\n" ++
-            "  static_assert(r.mult != 0u, \"PAIR1 has no pair row at this rate\");\n" ++ (if (win == .w16_18) "  cw &= uint2(N >= 44u ? 0x3ffffu : 0xffffu);\n" else windowMask(win)) ++
+            "  static_assert(r.mult != 0u, \"PAIR1 has no pair row at this rate\");\n" ++ (if (win == .w16_18) "  cw &= uint2(N >= 48u ? 0x3ffffu : 0xffffu);\n" else windowMask(win)) ++
             "  const uint p = cw.y * r.mult;\n" ++
             "  const half4 h = as_type<half4>(uint2(p & r.mask0, rotate(p, r.rot) & r.mask1));\n" ++
             "  return h.xz + h.yw;\n}\n" ++

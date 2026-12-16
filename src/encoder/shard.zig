@@ -767,7 +767,7 @@ test "pair1 window stamps describe the actual banks in each shard" {
     const dec: format.Decode = .{ .codebook = .pair1, .window = .w16_18, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
     var rng = std.Random.DefaultPrng.init(42);
     var groups: [2]Group = undefined;
-    for (&groups, [_]u32{ 42, 44 }) |*g, n| {
+    for (&groups, [_]u32{ 44, 48 }) |*g, n| {
         const rate: format.Rate = .{ .n = n };
         const bank = try fillBank(a, &rng, 1, 128, 128, rate);
         g.* = .{ .banks = @splat(bank), .rates = @splat(rate) };

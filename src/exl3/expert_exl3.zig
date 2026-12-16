@@ -150,7 +150,8 @@ pub const Window = enum(u8) {
 
     pub fn effectiveForRate(self: Window, rate: Rate) Window {
         if (self != .w16_18) return self;
-        return if (rate.n >= 44) .w18 else .w16;
+        // Keep n44 (2.75 bpw) on 2-word W16; W18 needs 35 > 34 bits there and triggers a 3rd-word GEMV cliff.
+        return if (rate.n >= 48) .w18 else .w16;
     }
 
     /// Numeric suffix for kernel names and persistent cache keys.
