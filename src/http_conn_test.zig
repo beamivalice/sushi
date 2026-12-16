@@ -2467,6 +2467,8 @@ test "readChunkedRequest: read error mid-chunked body does not double-free out b
         const rst: Linger = .{ .l_onoff = 1, .l_linger = 0 };
         _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&rst), @sizeOf(Linger));
         _ = std.c.close(pair.client_fd);
+        // The write fails only once the RST is in.
+        try t.expect(waitUntilReadableForTest(pair.server_fd, 2_000));
 
         const prev_shutdown = server_state.shutdown_requested.swap(true, .acq_rel);
         defer server_state.shutdown_requested.store(prev_shutdown, .release);
