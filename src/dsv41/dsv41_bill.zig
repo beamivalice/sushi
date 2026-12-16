@@ -322,10 +322,12 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const peer_end = @as(u64, if (context == 0) c.max_pos else context) + verify;
     var seqs: [@import("dsv41_store.zig").max_joined_slots]u64 = @splat(peer_end);
     seqs[0] = end;
-    const eff_block: u32 = if (config.drafterOn() and config.loop.folded_dspark_block_size > 0)
-        config.loop.folded_dspark_block_size
+    const eff_block: u32 = if (!config.drafterOn())
+        0
+    else if (config.loop.folded_dspark_block_size > 0)
+        @min(config.loop.folded_dspark_block_size, dsv41_config.max_block)
     else
-        c.dspark.block;
+        @min(c.dspark.block, dsv41_config.max_block);
     const per_slot: u64 = @as(u64, eff_block) + 1;
     const max_rows = @min(slots * per_slot, row_cap);
     // Check every reachable width: 17 joined rows already use the wide MoE bill, while scalar verify is narrow.
@@ -334,10 +336,10 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
         var widths: [seqs.len]u64 = undefined;
         @memset(widths[0..n], total / n);
         @memset(widths[0 .. total % n], total / n + 1);
-        // Each slot is narrow, so its plain score term depends only on its position. Bound the independently
-        // rounded projections for any split, including a shorter batch with one long verify span.
+        // Each slot is narrow (`per_slot <= verify_rows`), so its plain score term depends only on its position.
+        // Bound the independently rounded projections across every reachable split via the tight O(1) affine envelope.
         const plain = c.joinedGroupsCapOn(true, widths[0..n], seqs[0..n]);
-        const spans = n * @import("dsv41_wide_bytes.zig").joinedProjectionBytes(c, @min(total - 1, per_slot));
+        const spans = @import("dsv41_wide_bytes.zig").joinedProjectionSpanBound(c, n, total, @min(total - 1, per_slot));
         peak = @max(peak, joinedAblatedCap(c, true, total, seqs[0..n], spans, plain));
     }
     return peak;

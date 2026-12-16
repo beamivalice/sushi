@@ -158,7 +158,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
                 if (dsv41_loop.probeFoldedDspark(gpa, io, dir, model_dir, dsv41_loop.DsparkGeometry.of(c))) |dp| {
                     folded_dspark_rate_n = dp.rate_n;
                     folded_dspark_has_extras = dp.has_extras;
-                    folded_dspark_block_size = dp.block_size;
+                    folded_dspark_block_size = @min(dp.block_size, @import("dsv41_config.zig").max_block);
                 }
             }
             break :blk est.resident_bytes;
@@ -206,6 +206,7 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
 pub fn mtpDepthCap(config: *const model.ModelConfig) ?flags.MtpDepthCap {
     const c = config.dsv41 orelse return null;
     if (c.dspark.block == 0) return null;
-    const eff_block = if (config.loop.folded_dspark_block_size > 0) config.loop.folded_dspark_block_size else c.dspark.block;
+    const raw_block = if (config.loop.folded_dspark_block_size > 0) config.loop.folded_dspark_block_size else c.dspark.block;
+    const eff_block = @min(raw_block, @import("dsv41_config.zig").max_block);
     return .{ .max_depth = eff_block, .label = "deepseek_v41's DSpark block" };
 }
