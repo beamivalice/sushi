@@ -348,7 +348,7 @@ pub fn removeManifest(io: std.Io, dir_path: []const u8) void {
     dir.deleteFile(io, manifest_name) catch {};
 }
 
-/// Updates an existing `.sushi-pull.json` after `sushi repack <pack> --engram`: drops unlinked pure-Engram shards,
+/// Updates an existing `.sushi-pull.json` after `sushi repack <pack> --engram`: drops the rows of unlinked Engram shards,
 /// reseals `model.safetensors.index.json`, and adds a sealed row for `table_name` so `pack_state` keeps stat-sealing
 /// every remaining file and `sushi pull` removes stale `table_name` on a pack upgrade. No-op when unrecorded.
 pub fn resealAfterEngramRepack(

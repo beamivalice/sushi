@@ -341,3 +341,156 @@ test "repack engram: packs MXFP8 and BF16 tables, verifies bit-identity, updates
         try testing.expectEqualSlices(u32, ref_bf, bits[0 .. probe_bf.len * dim_bf]);
     }
 }
+
+test "repack engram: drops an Engram shard whose other tensors the index routes elsewhere or omits, and keeps unrelated shards" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+
+    const a = testing.allocator;
+    var tmp = try Tmp.make();
+    defer tmp.deinit();
+
+    const rows: usize = 256;
+    const dim: u32 = 64;
+    const sdim: u32 = 2;
+    const w = try a.alloc(u8, rows * dim);
+    defer a.free(w);
+    const sc = try a.alloc(u8, rows * sdim);
+    defer a.free(sc);
+    fillMxfp8Pattern(w, sc, rows, dim, sdim, 3);
+
+    var qk: [32]u8 = undefined;
+    for (&qk, 0..) |*b, i| b.* = @truncate(i * 13 + 1);
+    var wkv_src: [64]u8 = undefined;
+    for (&wkv_src, 0..) |*b, i| b.* = @truncate(i * 5 + 2);
+    var trellis: [32]u8 = undefined;
+    for (&trellis, 0..) |*b, i| b.* = @truncate(i * 3 + 9);
+
+    const trunk_name = "model-trunk-01.safetensors";
+    const engram_name = "engram-model-00002-of-00002.safetensors";
+    const stray_name = "extra-unindexed.safetensors";
+    const parked_name = "consolidated.safetensors";
+
+    const trunk_bytes = try buildSafetensors(a, null, &.{
+        .{ .name = "layers.1.engram.q_weight", .dtype = "BF16", .shape = .{ 4, 4 }, .data = &qk },
+        .{ .name = "layers.1.engram.wkv.trellis", .dtype = "U16", .shape = .{ 4, 4 }, .data = &trellis },
+    });
+    defer a.free(trunk_bytes);
+    // DeepSeek-V4.1 Engram shard layout: the table, plus a duplicate `q_weight` the index serves from the trunk shard
+    // and the FP8 `wkv` source the index omits (the STQ `wkv.trellis` replaces it).
+    const engram_bytes = try buildSafetensors(a, null, &.{
+        .{ .name = "layers.1.engram.embed.weight", .dtype = "F8_E4M3", .shape = .{ rows, dim }, .data = w },
+        .{ .name = "layers.1.engram.embed.scale", .dtype = "F8_E8M0", .shape = .{ rows, sdim }, .data = sc },
+        .{ .name = "layers.1.engram.q_weight", .dtype = "BF16", .shape = .{ 4, 4 }, .data = &qk },
+        .{ .name = "layers.1.engram.wkv.weight", .dtype = "F8_E4M3", .shape = .{ 8, 8 }, .data = &wkv_src },
+        .{ .name = "layers.1.engram.wkv.scale", .dtype = "F8_E8M0", .shape = .{ 4, 4 }, .data = wkv_src[0..16] },
+    });
+    defer a.free(engram_bytes);
+    // A file the index never names (a parked full checkpoint) that happens to hold an Engram table must survive.
+    const parked_bytes = try buildSafetensors(a, null, &.{
+        .{ .name = "layers.1.engram.embed.weight", .dtype = "F8_E4M3", .shape = .{ rows, dim }, .data = w },
+        .{ .name = "layers.7.mlp.weight", .dtype = "BF16", .shape = .{ 4, 4 }, .data = &qk },
+    });
+    defer a.free(parked_bytes);
+    const stray_bytes = try buildSafetensors(a, null, &.{
+        .{ .name = "unused.weight", .dtype = "BF16", .shape = .{ 4, 4 }, .data = &qk },
+    });
+    defer a.free(stray_bytes);
+
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = trunk_name, .data = trunk_bytes });
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = engram_name, .data = engram_bytes });
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = stray_name, .data = stray_bytes });
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = parked_name, .data = parked_bytes });
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = "config.json", .data = "{\"model_type\": \"tiny\"}\n" });
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = "model.safetensors.index.json", .data =
+        \\{
+        \\  "metadata": {"total_size": 1},
+        \\  "weight_map": {
+        \\    "layers.1.engram.q_weight": "model-trunk-01.safetensors",
+        \\    "layers.1.engram.wkv.trellis": "model-trunk-01.safetensors",
+        \\    "layers.1.engram.embed.weight": "engram-model-00002-of-00002.safetensors",
+        \\    "layers.1.engram.embed.scale": "engram-model-00002-of-00002.safetensors"
+        \\  }
+        \\}
+        \\
+    });
+
+    var report: stamp.Report = .{};
+    const sum = try repack_engram.packEngram(a, io(), tmp.path, .{}, &report);
+    try testing.expectEqual(repack_engram.Outcome.built, sum.outcome);
+    try testing.expectEqual(@as(usize, 1), sum.tables);
+    try testing.expectEqual(@as(usize, 1), sum.dropped_shards);
+    try testing.expectError(error.FileNotFound, tmp.tmp.dir.statFile(io(), engram_name, .{}));
+    _ = try tmp.tmp.dir.statFile(io(), trunk_name, .{});
+    _ = try tmp.tmp.dir.statFile(io(), stray_name, .{});
+    _ = try tmp.tmp.dir.statFile(io(), parked_name, .{});
+    try testing.expectEqual(@as(usize, 1), try engram_header.validateFile(io(), a, tmp.tmp.dir, engram_header.file_name));
+    {
+        const idx_raw = try tmp.tmp.dir.readFileAlloc(io(), "model.safetensors.index.json", a, .limited(1 << 20));
+        defer a.free(idx_raw);
+        const idx = try std.json.parseFromSlice(std.json.Value, a, idx_raw, .{});
+        defer idx.deinit();
+        const wm = idx.value.object.get("weight_map").?.object;
+        try testing.expectEqualStrings(trunk_name, wm.get("layers.1.engram.q_weight").?.string);
+        try testing.expectEqualStrings(trunk_name, wm.get("layers.1.engram.wkv.trellis").?.string);
+        try testing.expect(wm.get("layers.1.engram.embed.weight") == null);
+        try testing.expect(wm.get("layers.1.engram.embed.scale") == null);
+    }
+
+    // A pack repacked before this rule kept the shard beside its table; a rerun drops it without rebuilding.
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = engram_name, .data = engram_bytes });
+    const again = try repack_engram.packEngram(a, io(), tmp.path, .{}, &report);
+    try testing.expectEqual(repack_engram.Outcome.already_compressed, again.outcome);
+    try testing.expectEqual(@as(usize, 1), again.dropped_shards);
+    try testing.expectError(error.FileNotFound, tmp.tmp.dir.statFile(io(), engram_name, .{}));
+    _ = try tmp.tmp.dir.statFile(io(), trunk_name, .{});
+    _ = try tmp.tmp.dir.statFile(io(), stray_name, .{});
+    _ = try tmp.tmp.dir.statFile(io(), parked_name, .{});
+}
+
+test "repack engram: keeps an Engram shard the index still serves a live tensor from, however the index spells it" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+
+    const a = testing.allocator;
+    var tmp = try Tmp.make();
+    defer tmp.deinit();
+
+    const rows: usize = 128;
+    const dim: u32 = 64;
+    const sdim: u32 = 2;
+    const w = try a.alloc(u8, rows * dim);
+    defer a.free(w);
+    const sc = try a.alloc(u8, rows * sdim);
+    defer a.free(sc);
+    fillMxfp8Pattern(w, sc, rows, dim, sdim, 5);
+    var gate: [32]u8 = undefined;
+    for (&gate, 0..) |*b, i| b.* = @truncate(i * 17 + 4);
+
+    const engram_name = "engram-model-00001-of-00001.safetensors";
+    const engram_bytes = try buildSafetensors(a, null, &.{
+        .{ .name = "layers.1.engram.embed.weight", .dtype = "F8_E4M3", .shape = .{ rows, dim }, .data = w },
+        .{ .name = "layers.1.engram.embed.scale", .dtype = "F8_E8M0", .shape = .{ rows, sdim }, .data = sc },
+        .{ .name = "layers.1.engram.gate", .dtype = "BF16", .shape = .{ 4, 4 }, .data = &gate },
+    });
+    defer a.free(engram_bytes);
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = engram_name, .data = engram_bytes });
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = "config.json", .data = "{\"model_type\": \"tiny\"}\n" });
+    try tmp.tmp.dir.writeFile(io(), .{ .sub_path = "model.safetensors.index.json", .data =
+        \\{
+        \\  "metadata": {"total_size": 1},
+        \\  "weight_map": {
+        \\    "layers.1.engram.gate": "./Engram-Model-00001-of-00001.safetensors",
+        \\    "layers.1.engram.embed.weight": "engram-model-00001-of-00001.safetensors",
+        \\    "layers.1.engram.embed.scale": "engram-model-00001-of-00001.safetensors"
+        \\  }
+        \\}
+        \\
+    });
+
+    var report: stamp.Report = .{};
+    const sum = try repack_engram.packEngram(a, io(), tmp.path, .{}, &report);
+    try testing.expectEqual(repack_engram.Outcome.built, sum.outcome);
+    try testing.expectEqual(@as(usize, 0), sum.dropped_shards);
+    _ = try tmp.tmp.dir.statFile(io(), engram_name, .{});
+}

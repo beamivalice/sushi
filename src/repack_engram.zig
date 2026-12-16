@@ -672,6 +672,25 @@ fn rewriteIndexWithoutPacked(
     return .{ .bytes = out.items, .changed = changed };
 }
 
+/// `weight_map` value `v` names shard `name`, ignoring a leading `./` and ASCII case (APFS is case-insensitive).
+fn sameShard(v: []const u8, name: []const u8) bool {
+    const p = if (std.mem.startsWith(u8, v, "./")) v[2..] else v;
+    return std.ascii.eqlIgnoreCase(p, name);
+}
+
+/// Whether `weight_map` serves `key` from a shard other than `shard`, or serves its STQ replacement
+/// (`<base>.trellis` for `<base>.weight` / `<base>.scale`) from anywhere.
+fn servedElsewhere(a: std.mem.Allocator, wm_opt: ?std.json.ObjectMap, key: []const u8, shard: []const u8) bool {
+    const wm = wm_opt orelse return false;
+    if (wm.get(key)) |v| return v == .string and !sameShard(v.string, shard);
+    for ([_][]const u8{ ".weight", ".scale" }) |suffix| {
+        if (!std.mem.endsWith(u8, key, suffix)) continue;
+        const trellis = std.fmt.allocPrint(a, "{s}.trellis", .{key[0 .. key.len - suffix.len]}) catch return false;
+        if (wm.get(trellis)) |v| return v == .string;
+    }
+    return false;
+}
+
 fn finalizeInPackCleanup(
     a: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -701,24 +720,34 @@ fn finalizeInPackCleanup(
         while (try it.next(io)) |e| {
             if (!std.mem.endsWith(u8, e.name, ".safetensors")) continue;
             const sh = readShardInfo(a, dir, e.name) catch continue;
+            // Once the index stops naming this shard nothing opens it, so a non-packed tensor here is dead when the
+            // index serves that key from another shard or lists its STQ replacement: DeepSeek-V4.1 Engram shards carry
+            // duplicate `q_weight`/`k_weight` and FP8 `wkv.{weight,scale}` sources beside the trunk's `wkv.trellis`.
+            // Any other tensor keeps the shard, so a file the index never described is never deleted.
+            const wm_opt: ?std.json.ObjectMap = if (index_opt) |idx| switch (idx.get("weight_map") orelse .null) {
+                .object => |o| o,
+                else => null,
+            } else null;
+            var holds_packed = false;
             var used_by_other = false;
             for (sh.tensors) |t| {
-                if (!std.mem.startsWith(u8, t.key, "__pad__.") and !isPackedByNames(packed_weights, t.key)) {
+                if (std.mem.startsWith(u8, t.key, "__pad__.")) continue;
+                if (isPackedByNames(packed_weights, t.key)) {
+                    holds_packed = true;
+                } else if (!servedElsewhere(a, wm_opt, t.key, sh.name)) {
                     used_by_other = true;
-                    break;
                 }
             }
-            if (!used_by_other) if (index_opt) |idx| {
-                if (idx.get("weight_map")) |wmv| if (wmv == .object) {
-                    for (wmv.object.keys(), wmv.object.values()) |k, v| {
-                        if (v == .string and std.mem.eql(u8, v.string, sh.name) and
-                            !std.mem.startsWith(u8, k, "__pad__.") and !isPackedByNames(packed_weights, k))
-                        {
-                            used_by_other = true;
-                            break;
-                        }
+            if (!holds_packed) continue;
+            if (!used_by_other) if (wm_opt) |wm| {
+                for (wm.keys(), wm.values()) |k, v| {
+                    if (v == .string and sameShard(v.string, sh.name) and
+                        !std.mem.startsWith(u8, k, "__pad__.") and !isPackedByNames(packed_weights, k))
+                    {
+                        used_by_other = true;
+                        break;
                     }
-                };
+                }
             };
             if (!used_by_other) {
                 const sp = try repack.pathZ(a, dir, sh.name);
