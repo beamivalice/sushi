@@ -4,6 +4,7 @@
 //! stat as they did then (`hf_pull.Seal`) seals the folder: no content is read to load it. Links no MLX.
 const std = @import("std");
 const hf_pull = @import("hf_pull.zig");
+const ngram_header = @import("ngram_header.zig");
 
 /// Present for the whole of a pull and removed only after the record is written: a refused request leaves no
 /// `.partial`, so the files alone cannot tell an interrupted pull from a finished one.
@@ -116,12 +117,22 @@ pub fn ofDir(io: std.Io, dir: std.Io.Dir, name: []const u8) State {
             switch (hf_pull.sealCheck(io, dir, f)) {
                 .holds => {},
                 .missing => return State.refuse(.changed, "{s} is missing {s}, which its last pull verified: " ++ redo, .{ name, f.path }),
-                .differs => return State.refuse(.changed, "{s}/{s} was replaced or edited since its last pull verified it: " ++ redo, .{ name, f.path }),
+                .differs => if (!validSwappedNgramTable(io, arena, dir, f.path))
+                    return State.refuse(.changed, "{s}/{s} was replaced or edited since its last pull verified it: " ++ redo, .{ name, f.path }),
             }
         }
         if (sealed_rows > 0) return .{ .kind = .sealed };
     }
     return unsealed(io, arena, dir, name, record);
+}
+
+/// A sealed `ngram_table.bin` may be replaced (or symlinked) with another valid table of any supported precision
+/// (e.g. swapping a 16-bit BF16 table into a 4-bit STQ pack, or vice versa), provided its header and payload size
+/// are intact. Missing, truncated, or malformed files are still refused.
+fn validSwappedNgramTable(io: std.Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []const u8) bool {
+    if (!std.mem.eql(u8, path, "ngram_table.bin")) return false;
+    _ = ngram_header.validateFile(io, arena, dir, path) catch return false;
+    return true;
 }
 
 /// The content rule: a config.json, every weights file the index names (else at least one top-level `.safetensors`),
@@ -385,4 +396,125 @@ test "pack state: a record that does not parse, or is from a newer sushi, reads 
         try testing.expect(std.mem.indexOf(u8, s.reason(), "unreadable or from a newer sushi") != null);
         try testing.expect(std.mem.indexOf(u8, s.reason(), "sushi pull <repo>") != null);
     }
+}
+
+fn buildNgramTable(allocator: std.mem.Allocator, bf16: bool, rows: usize, dim: usize, truncate_bytes: usize) ![]u8 {
+    var hdr_buf: [512]u8 = undefined;
+    var payload_len: usize = 0;
+    const hdr = if (bf16) blk: {
+        payload_len = rows * dim * 2;
+        break :blk try std.fmt.bufPrint(
+            &hdr_buf,
+            "{{\"__metadata__\":{{\"format\":\"mlx-serve-ngram\",\"bits\":\"16\",\"group_size\":\"0\"}},\"weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+            .{ rows, dim, payload_len },
+        );
+    } else blk: {
+        const gs: usize = 32;
+        const wcols = (dim * 4) / 32;
+        const scols = dim / gs;
+        const w_bytes = rows * wcols * 4;
+        const s_bytes = rows * scols * 2;
+        const b_bytes = rows * scols * 2;
+        payload_len = w_bytes + s_bytes + b_bytes;
+        break :blk try std.fmt.bufPrint(
+            &hdr_buf,
+            "{{\"__metadata__\":{{\"format\":\"mlx-serve-ngram\",\"bits\":\"4\",\"group_size\":\"32\"}},\"weight\":{{\"dtype\":\"U32\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"scales\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}},\"biases\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
+            .{ rows, wcols, w_bytes, rows, scols, w_bytes, w_bytes + s_bytes, rows, scols, w_bytes + s_bytes, payload_len },
+        );
+    };
+    const total = 8 + hdr.len + payload_len - truncate_bytes;
+    const out = try allocator.alloc(u8, total);
+    std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+    @memcpy(out[8..][0..hdr.len], hdr);
+    @memset(out[8 + hdr.len ..], 0);
+    return out;
+}
+
+test "pack state: swapping a sealed ngram_table.bin with a valid BF16 or quantized table (file or symlink) stays loadable" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const q4 = try buildNgramTable(testing.allocator, false, 4, 64, 0);
+    defer testing.allocator.free(q4);
+    const bf16 = try buildNgramTable(testing.allocator, true, 4, 64, 0);
+    defer testing.allocator.free(bf16);
+
+    try fx.write("config.json", "{}");
+    try fx.write("model.safetensors", "12345");
+    try fx.write("ngram_table.bin", q4);
+    try fx.writeRecord(&.{ "config.json", "model.safetensors", "ngram_table.bin" }, true);
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+
+    // Replace sealed 4-bit ngram_table.bin with a valid 16-bit BF16 table (different size + inode).
+    try fx.write("ngram_table.bin.bf16", bf16);
+    try fx.tmp.dir.rename("ngram_table.bin.bf16", fx.tmp.dir, "ngram_table.bin", testing.io);
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+    try testing.expect(fx.state().loadable());
+
+    // Symlink to an external valid BF16 table is also accepted.
+    var ext = testing.tmpDir(.{});
+    defer ext.cleanup();
+    try ext.dir.writeFile(testing.io, .{ .sub_path = "ngram_table.bin", .data = bf16 });
+    const ext_path = try ext.dir.realPathFileAlloc(testing.io, "ngram_table.bin", testing.allocator);
+    defer testing.allocator.free(ext_path);
+    try fx.tmp.dir.deleteFile(testing.io, "ngram_table.bin");
+    try fx.tmp.dir.symLink(testing.io, ext_path, "ngram_table.bin", .{});
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+    try testing.expect(fx.state().loadable());
+
+    // Swapping back from BF16 seal to a valid 4-bit table also stays loadable.
+    try fx.writeRecord(&.{ "config.json", "model.safetensors", "ngram_table.bin" }, true);
+    try fx.tmp.dir.deleteFile(testing.io, "ngram_table.bin");
+    try fx.write("ngram_table.bin", q4);
+    try testing.expectEqual(Kind.sealed, fx.state().kind);
+    try testing.expect(fx.state().loadable());
+}
+
+test "pack state: truncated, corrupt, or missing ngram_table.bin and swapped weights shards are still refused" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const q4 = try buildNgramTable(testing.allocator, false, 4, 64, 0);
+    defer testing.allocator.free(q4);
+    const bf16_ok = try buildNgramTable(testing.allocator, true, 4, 64, 0);
+    defer testing.allocator.free(bf16_ok);
+    const bf16_trunc = try buildNgramTable(testing.allocator, true, 4, 64, 1);
+    defer testing.allocator.free(bf16_trunc);
+    const q4_trunc = try buildNgramTable(testing.allocator, false, 4, 64, 1);
+    defer testing.allocator.free(q4_trunc);
+
+    try fx.write("config.json", "{}");
+    try fx.write("model.safetensors", "12345");
+    try fx.write("ngram_table.bin", q4);
+    try fx.writeRecord(&.{ "config.json", "model.safetensors", "ngram_table.bin" }, true);
+
+    // Truncated BF16 table (1 byte short) must be refused.
+    try fx.write("ngram_table.bin.tmp", bf16_trunc);
+    try fx.tmp.dir.rename("ngram_table.bin.tmp", fx.tmp.dir, "ngram_table.bin", testing.io);
+    try testing.expectEqual(Kind.changed, fx.state().kind);
+    try testing.expect(!fx.state().loadable());
+
+    // Truncated 4-bit table must be refused.
+    try fx.write("ngram_table.bin.tmp", q4_trunc);
+    try fx.tmp.dir.rename("ngram_table.bin.tmp", fx.tmp.dir, "ngram_table.bin", testing.io);
+    try testing.expectEqual(Kind.changed, fx.state().kind);
+
+    // Arbitrary garbage in ngram_table.bin must be refused.
+    try fx.write("ngram_table.bin.tmp", "not a valid ngram table");
+    try fx.tmp.dir.rename("ngram_table.bin.tmp", fx.tmp.dir, "ngram_table.bin", testing.io);
+    try testing.expectEqual(Kind.changed, fx.state().kind);
+
+    // Dangling symlink must be refused as missing.
+    try fx.tmp.dir.deleteFile(testing.io, "ngram_table.bin");
+    try fx.tmp.dir.symLink(testing.io, "/nonexistent/ngram_table.bin", "ngram_table.bin", .{});
+    const dangling = fx.state();
+    try testing.expectEqual(Kind.changed, dangling.kind);
+    try testing.expect(std.mem.indexOf(u8, dangling.reason(), "missing") != null);
+
+    // Restore valid ngram_table.bin, then replace a sealed .safetensors shard with a valid ngram table payload: must still refuse!
+    try fx.tmp.dir.deleteFile(testing.io, "ngram_table.bin");
+    try fx.write("ngram_table.bin", bf16_ok);
+    try testing.expect(fx.state().loadable());
+    try fx.write("model.safetensors.tmp", bf16_ok);
+    try fx.tmp.dir.rename("model.safetensors.tmp", fx.tmp.dir, "model.safetensors", testing.io);
+    try testing.expectEqual(Kind.changed, fx.state().kind);
+    try testing.expect(!fx.state().loadable());
 }
