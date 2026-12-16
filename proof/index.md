@@ -11,7 +11,7 @@ Quick lookup for **bug hunters**, reviewers, and maintainers. Read this **before
    - **Integration & runtime seams** not modeled in Lean: live Metal GPU sync/barriers, allocator/OOM unwinds, concurrent HTTP/WS/SSE cancellation, safetensors/disk I/O faults, and real FP16/BF16 hardware rounding.
 3. Update this table whenever a new proof suite lands or a reported hazard is fixed with a regression test.
 
-## Proved Suites (15 Suites · 46 Modules · 1,154 Public Theorems)
+## Proved Suites (18 Suites · 54 Modules · 1,394 Public Theorems)
 
 | Suite | Source Files Covered | Theorems | Proved (Skip Re-Hunting) | Open Hazards / Unproved Boundaries (Hunt Here) | Report |
 |---|---|---:|---|---|---|
@@ -30,12 +30,12 @@ Quick lookup for **bug hunters**, reviewers, and maintainers. Read this **before
 | `prefix-cooler` | `src/prefix_cache*.zig`, `cooler_side.zig`, `cooler_warm.zig`, `kv_disk_*.zig` | 80 | Conditional prefix/identity digest soundness, RAM/disk budget conservation under non-overflowing transitions | Disk underbilling after alloc failure, hybrid checkpoint ranking losing usable hits, metadata identity aliasing, eviction/clear bypassing pin protection, shrink/deferred cap overrun | [prefix-cooler_report.md](./prefix-cooler_report.md) |
 | `sched-batch` | `src/scheduler.zig`, `src/scheduler/*`, `slot_admission.zig`, `request_admission.zig`, `group_sched.zig`, `prefill_plan.zig`, `prefill_job.zig`, `byte_budget.zig` | 80 | Conditional slot/batch-row disjointness, fixed-cohort progress, capacity bounds under valid incoming states | Two-slot starvation, alloc-failure livelock, exclusive-claim truncation, delayed resource release, step-cap tail-merge overshoot | [sched-batch_report.md](./sched-batch_report.md) |
 | `dsv41-route` | `src/sparse_select.zig`, `moe_router.zig`, `mrope.zig`, `src/dsv41/dsv41_mla.zig` | 80 | Sparse top-k causal bounds & deduplication, MoE group-topk disjointness (under capacity guard), 3D `mRoPE` lane injection & pure-text 1D collapse | Missing grouped-router capacity guard (`top_k <= topk_group * group_size`), finite mask penalty promoting losing experts, `mRoPE` section clipping & odd-width tail | [dsv41-route_report.md](./dsv41-route_report.md) |
+| `sampler-stop` | `src/sampler.zig`, `sampler_draw.zig`, `seen_penalty.zig`, `stop_sequences.zig`, `degenerate.zig` | 80 | Argmax survival under valid filter params, penalty monotonicity, streaming chunk invariance & visible-stream no-leak safety | Structural markers allow unbounded raw holdback, UTF-8 carry can exceed `max_stop_len - 1`, all-`-inf`/`NaN` rows fall back to ID 0, direct `min_p > 1` or `T = 0` caller hazards, interior edit stale tallies | [sampler-stop_report.md](./sampler-stop_report.md) |
+| `expert-stream` | `src/expert_stream.zig`, `src/expert_stream/*`, `expert_plan.zig`, `prefetch_plan.zig`, `ssd_io_governor.zig`, `disk_placement.zig`, `expert_io.zig` | 80 | Conditional slab/ring-slot disjointness, txn conservation, ready-before-compute under staged loop order, `ring_mask` & `effective_fused` simplifications | Premature `stageEnd` publication, `u64` page-rounding overflow, missing end check & unaligned header offsets, unpinned prefetch eviction, soft governor depth, credit charged for skipped reads, intentional pinned retention | [expert-stream_report.md](./expert-stream_report.md) |
+| `bento-ldlq` | `src/encoder/quantize.zig`, `hessians.zig`, `fisher.zig`, `gptq.zig`, `convert.zig` | 80 | Positive-damping SPD preservation, `16`/`128` tiling cover, block-LDLQ error-compensation identity, positive Fisher/Hessian scale invariance of minimizers | Portable Cholesky accepts `+inf` pivot, supplied `given` output scale can yield exact zero divisor, negative diagonals survive repair / `retry_exhaustion`, unchecked low-level `ldlq` non-16 dims | [bento-ldlq_report.md](./bento-ldlq_report.md) |
 
 ## Unproved High-Risk Areas (Prime Hunting Surfaces)
 
-- **Sampling filters & stop-sequence holdback:** `src/sampler.zig`, `seen_penalty.zig`, `stop_sequences.zig`, `degenerate.zig` *(Wave 3 `sampler-stop` proof in progress)*
-- **MoE expert streaming & SSD prefetch ring:** `src/expert_stream.zig`, `src/expert_stream/*`, `expert_plan.zig`, `prefetch_plan.zig`, `ssd_io_governor.zig`, `disk_placement.zig` *(Wave 3 `expert-stream` proof in progress)*
-- **Bento Cholesky damping & block-LDLQ:** `src/encoder/quantize.zig`, `hessians.zig`, `fisher.zig`, `gptq.zig` *(Wave 3 `bento-ldlq` proof in progress)*
 - **HTTP/API/streaming/tool-call parsing & templates:** `src/http*.zig`, `chat_completions.zig`, `responses_api.zig`, `anthropic.zig`, `tool_calls/*`, `template/*`, `reasoning_protocol.zig`, `think_tags.zig`, `webui/*`
 - **Model load, pack parsing & safetensors I/O:** `src/model_load/*`, `safetensors.zig`, `pack_index.zig`, `pack_stamp.zig`, `hf_pull.zig`, `loop_download.zig`
 - **Other architectures:** `src/glm5/*`, `src/hy4flash/*`, `src/step5/*`, `src/vision*.zig`
