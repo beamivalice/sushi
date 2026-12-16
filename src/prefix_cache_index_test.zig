@@ -3228,3 +3228,100 @@ test "HotPrefixCache: protected demotion handles last_used at u64 max" {
     };
     try testing.expectEqual(@as(u64, 300), protected_bytes);
 }
+
+test "proof(PrefixSoundness.hybrid_ranking_loss, one_search): hybrid ranking picks deliverable fallback checkpoint over terminal-only full match" {
+    // proof/prefix-cooler/PrefixSoundness.lean: hybrid_ranking_loss, one_search
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const makeCp = struct {
+        fn build(alloc: std.mem.Allocator, positions: []const usize) ![]trunk_mod.SSMCheckpoint {
+            const cps = try alloc.alloc(trunk_mod.SSMCheckpoint, positions.len);
+            errdefer alloc.free(cps);
+            for (positions, 0..) |pos, i| {
+                const layers = try alloc.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+                layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+                cps[i] = .{ .pos = pos, .layers = layers };
+            }
+            return cps;
+        }
+    }.build;
+    const makeEntry = struct {
+        fn build(alloc: std.mem.Allocator, id: u64, toks: []const u32, cps: []trunk_mod.SSMCheckpoint) !pc.Entry {
+            return .{
+                .id = id,
+                .tokens = try alloc.dupe(u32, toks),
+                .has_tools = false,
+                .snapshot = .{ .entries = try alloc.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = alloc, .config = dense },
+                .last_used = id,
+                .quant_config = dense,
+                .kv_bytes = 0,
+                .ssm_checkpoints = cps,
+                .ssm_bytes = 0,
+            };
+        }
+    }.build;
+
+    var prompt: [1024]u32 = undefined;
+    for (&prompt, 0..) |*tok, i| tok.* = @intCast(100 + i);
+    var fallback_toks: [1024]u32 = prompt;
+    fallback_toks[900] = 999_999; // shares 900 tokens, checkpoint at 768
+
+    // Both insertion orders: A (full 1024 match, sole cp=1024 > clamp 1023) must NOT beat B (shared=900, cp=768).
+    for ([_]bool{ false, true }) |b_first| {
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        if (b_first) {
+            try cache.entries.append(a, try makeEntry(a, 2, &fallback_toks, try makeCp(a, &.{768})));
+            try cache.entries.append(a, try makeEntry(a, 1, &prompt, try makeCp(a, &.{1024})));
+        } else {
+            try cache.entries.append(a, try makeEntry(a, 1, &prompt, try makeCp(a, &.{1024})));
+            try cache.entries.append(a, try makeEntry(a, 2, &fallback_toks, try makeCp(a, &.{768})));
+        }
+
+        const m = cache.findBestRestorableMatch(&prompt, false, 0, null, &.{}, dense, true, null) orelse return error.TestExpectedMatch;
+        try testing.expectEqual(@as(u64, 2), cache.entries.items[m.idx].id);
+        try testing.expectEqual(@as(usize, 900), m.shared);
+
+        // Extending prompt by 1 token makes cp=1024 <= clampLen(1024, 1025) = 1024 deliverable, so A wins.
+        var ext_prompt: [1025]u32 = undefined;
+        @memcpy(ext_prompt[0..1024], &prompt);
+        ext_prompt[1024] = 888_888;
+        const m_ext = cache.findBestRestorableMatch(&ext_prompt, false, 0, null, &.{}, dense, true, null) orelse return error.TestExpectedMatch;
+        try testing.expectEqual(@as(u64, 1), cache.entries.items[m_ext.idx].id);
+        try testing.expectEqual(@as(usize, 1024), m_ext.shared);
+    }
+
+    // Sole terminal-only full-match entry reports null match while probe still records the raw candidate.
+    {
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        try cache.entries.append(a, try makeEntry(a, 1, &prompt, try makeCp(a, &.{1024})));
+        var probe: pc.MatchProbe = .{};
+        try testing.expect(cache.findBestRestorableMatch(&prompt, false, 0, null, &.{}, dense, true, &probe) == null);
+        try testing.expectEqual(@as(usize, 1), probe.candidates);
+        try testing.expectEqual(@as(usize, 1024), probe.best_raw);
+    }
+}
+
+test "proof(CacheEvictionLedger.room_test): retainNewEntry declines cleanly at u64.max without integer overflow" {
+    // proof/prefix-cooler/CacheEvictionLedger.lean: room_test
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.initWithMem(a, 4, 1024);
+    defer cache.deinit();
+    cache.current_kv_bytes = std.math.maxInt(u64);
+
+    const incoming: pc.Entry = .{
+        .id = 42,
+        .tokens = try a.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = 1,
+    };
+    const kept = try cache.retainNewEntry(incoming);
+    try testing.expect(!kept);
+    try testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+    try testing.expectEqual(std.math.maxInt(u64), cache.current_kv_bytes);
+}

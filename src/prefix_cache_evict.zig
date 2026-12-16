@@ -36,6 +36,16 @@ const thinRingCps = types.thinRingCps;
 
 pub const snapshotBytes = types.snapshotBytes;
 
+/// Overflow-free RAM admission excess over `cap` (`CacheEvictionLedger.room_test`):
+/// `base + incoming > cap` iff `base > cap or incoming > cap - base`.
+/// Returns the saturated byte deficit when over `cap`, or `null` when it fits.
+pub fn admissionExcessBytes(base: u64, incoming: u64, cap: u64) ?u64 {
+    if (base > cap) return (base - cap) +| incoming;
+    const room = cap - base;
+    if (incoming > room) return incoming - room;
+    return null;
+}
+
 /// What `snapshotBytes` will bill of `cache` once a commit snapshots it.
 pub fn liveCacheBytes(cache: *const KVCache) u64 {
     return snapshotBytes(&.{ .entries = cache.entries, .step = cache.step, .allocator = cache.allocator, .config = cache.config });
@@ -740,8 +750,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 if (!evictOneLruProgress(self, "count cap", incoming.cache_key)) break;
             }
             if (self.max_kv_bytes > 0) {
-                while (self.current_kv_bytes + incoming.kv_bytes > self.max_kv_bytes and self.entries.items.len > 0) {
-                    const need = self.current_kv_bytes + incoming.kv_bytes - self.max_kv_bytes;
+                while (self.entries.items.len > 0) {
+                    const need = admissionExcessBytes(self.current_kv_bytes, incoming.kv_bytes, self.max_kv_bytes) orelse break;
                     if (!reclaimFromLru(self, "byte budget", incoming.cache_key, need)) break;
                 }
             }
@@ -756,18 +766,21 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     incoming.ssm_checkpoints_cap = 0;
                 }
             }
-            try self.entries.append(self.allocator, incoming);
-            self.current_kv_bytes += incoming.kv_bytes;
             // A trim is priced against the checkpoints that survive the shed, so shed before judging —
-            // but skip destructive shedding when shedding cannot possibly bring the entry under budget,
-            // so `declineIncoming` lazy-spills the intact checkpoints to SSD.
-            if (self.max_kv_bytes > 0 and self.current_kv_bytes > self.max_kv_bytes) {
-                const last_ptr = &self.entries.items[self.entries.items.len - 1];
-                if (self.current_kv_bytes -| sheddableCheckpointBytes(last_ptr) > self.max_kv_bytes) {
-                    var last = self.entries.pop().?;
-                    self.current_kv_bytes -|= last.kv_bytes;
-                    return declineIncoming(self, &last, "byte budget");
+            // but skip destructive shedding (and avoid u64 addition overflow) when shedding `incoming`
+            // cannot possibly bring the cache under budget, so `declineIncoming` lazy-spills intact checkpoints.
+            if (self.max_kv_bytes > 0) {
+                if (admissionExcessBytes(self.current_kv_bytes, incoming.kv_bytes, self.max_kv_bytes)) |excess| {
+                    if (excess > sheddableCheckpointBytes(&incoming)) {
+                        return declineIncoming(self, &incoming, "byte budget");
+                    }
                 }
+            }
+            const next_bytes, const overflow = @addWithOverflow(self.current_kv_bytes, incoming.kv_bytes);
+            if (overflow != 0) return declineIncoming(self, &incoming, "byte budget");
+            try self.entries.append(self.allocator, incoming);
+            self.current_kv_bytes = next_bytes;
+            if (self.max_kv_bytes > 0 and self.current_kv_bytes > self.max_kv_bytes) {
                 shedCheckpointsToFit(self);
                 if (self.current_kv_bytes > self.max_kv_bytes) {
                     var last = self.entries.pop().?;

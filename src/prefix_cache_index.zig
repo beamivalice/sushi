@@ -362,10 +362,14 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
                 // An un-restorable ringed or QSA-gap candidate stays eligible at 0, so any healthy covering
                 // entry strictly outranks it while a lookup with nothing better still surfaces the named miss/gap.
+                // Rank hybrid candidates by their deliverable checkpoint (`<= effective_cap`), where
+                // `effective_cap = clampLen(shared, prompt_ids.len)` applies the final-token clamp before
+                // ranking (`PrefixSoundness.hybrid_ranking_loss`, `PrefixSoundness.one_search`).
                 const effective = if (require_ssm_checkpoint) blk: {
                     const cps = e.ssm_checkpoints orelse continue;
-                    if (highestCoveringCheckpoint(cps, shared)) |cp| break :blk cp.pos;
-                    if (highestCheckpointAtOrBelow(cps, shared) != null) break :blk 0;
+                    const effective_cap = clampLen(shared, prompt_ids.len);
+                    if (highestCoveringCheckpoint(cps, effective_cap)) |cp| break :blk cp.pos;
+                    if (highestCheckpointAtOrBelow(cps, effective_cap) != null) break :blk 0;
                     continue;
                 } else if (ringRestore(e, shared, prompt_ids.len)) |rr| rr.len else 0;
                 best.offer(i, effective, shared);
@@ -551,7 +555,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 if (rec == .arch) {
                     const ram_eff: usize = if (match) |m| blk: {
                         const cps = self.entries.items[m.idx].ssm_checkpoints orelse break :blk 0;
-                        const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
+                        const cp = highestCoveringCheckpoint(cps, clampLen(m.shared, prompt_ids.len)) orelse break :blk 0;
                         break :blk cp.pos;
                     } else 0;
                     if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, s, disk_arm == .stepped)) |res| {
@@ -568,7 +572,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         break :blk rr.len;
                     } else 0;
                     const rm = d.bestRingMatch(prompt_ids, has_tools, target_cache.config, disk_limit, target_cache.swa_ring_window, media_limits) orelse break :disk;
-                    if (@as(usize, rm.at) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
+                    if (@as(usize, rm.at) < ram_eff +| kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
                     const full_match = rm.at == prompt_ids.len;
                     const final_len: u32 = if (full_match and rm.at > 1) rm.at - 1 else rm.at;
                     const sw = io_util.Stopwatch.init(d.io);
@@ -612,12 +616,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     const ram_eff: usize = if (match) |m| blk: {
                         const e = &self.entries.items[m.idx];
                         const cps = e.ssm_checkpoints orelse break :blk 0;
-                        const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
+                        const cp = highestCoveringCheckpoint(cps, clampLen(m.shared, prompt_ids.len)) orelse break :blk 0;
                         break :blk cp.pos;
                     } else 0;
                     const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, disk_limit, media_limits) orelse break :disk;
                     const disk_cp = hm.cp;
-                    if (@as(usize, disk_cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
+                    if (@as(usize, disk_cp) < ram_eff +| kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
                     const sw = io_util.Stopwatch.init(d.io);
                     const refusals = mlx.memoryRefusals();
                     const restored = d.restoreIntoHybrid(target_cache, ssm_entries, hm.idx, disk_cp, s) catch |err| {
@@ -659,8 +663,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
 
                 const ram_len: usize = if (match) |m| m.shared else 0;
-                if (usable <= ram_len) break :disk;
-                if (usable - ram_len < kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
+                // Plain disk advantage threshold (`PrefixSoundness.advantage`).
+                if (@as(usize, usable) < ram_len +| kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
                 // `usable` is `dm.usable` clamped to the entry's kv_len (see
                 // DiskTier.bestMatch) and to the request's media boundary, so it
                 // IS the restorable length — restore
@@ -716,8 +720,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const e = &self.entries.items[m.idx];
             // Decline a restore that is a lien (`restoreWouldPinEntry`), before the bump and before
             // `last_restored_entry_id`; weighed on the DELIVERABLE share (a hybrid is clamped to its
-            // highest checkpoint at or below the match). SSD-first only.
-            const deliverable = deliverableShare(e.ssm_checkpoints, rec.hybrid(), m.shared);
+            // highest checkpoint at or below the post-clamp match). SSD-first only.
+            const restore_cap: usize = if (rec.hybrid()) clampLen(m.shared, prompt_ids.len) else m.shared;
+            const deliverable = deliverableShare(e.ssm_checkpoints, rec.hybrid(), restore_cap);
             if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) {
                 try target_cache.truncate(0, s);
                 rec.reset();
@@ -737,14 +742,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 target_moe_seq_offset.* = 0;
                 return .{ .matched = 0, .full_match = false };
             }
-            const would_full = m.shared == prompt_ids.len and m.shared > 1;
-            const restore_cap: usize = blk: {
-                if (!rec.hybrid() or !would_full) break :blk m.shared;
-                const cps = e.ssm_checkpoints orelse break :blk m.shared;
-                const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk m.shared;
-                if (cp.pos == m.shared) break :blk m.shared - 1;
-                break :blk m.shared;
-            };
             if (e.ssm_checkpoints) |cps| {
                 if (highestCoveringCheckpoint(cps, restore_cap) == null and highestCheckpointAtOrBelow(cps, restore_cap) != null) {
                     // Record the broken entry's identity so `dropQsaGapEntry` can locate and evict it before cold retry.
@@ -943,9 +940,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const e = &self.entries.items[m.idx];
             if (m.shared != e.tokens.len) return .{};
             // Parity with `lookupImpl`: an SSD-first hybrid entry whose deliverable checkpoint is a lien is declined at lookup.
-            const deliverable = deliverableShare(e.ssm_checkpoints, key.require_ssm_checkpoint, m.shared);
-            if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) return .{};
             const cap = clampLen(m.shared, prompt.len);
+            const deliverable = deliverableShare(e.ssm_checkpoints, key.require_ssm_checkpoint, if (key.require_ssm_checkpoint) cap else m.shared);
+            if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) return .{};
             if (key.require_ssm_checkpoint) {
                 const cps = e.ssm_checkpoints orelse return .{};
                 if (highestCoveringCheckpoint(cps, cap) == null) return .{};

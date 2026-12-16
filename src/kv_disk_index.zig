@@ -53,6 +53,9 @@ pub const KvpPins = struct {
     pub const capacity = 64;
     mu: std.Io.Mutex = .init,
     owner: std.atomic.Value(std.Thread.Id) = .init(0),
+    /// Set atomically when a non-owner worker thread drops the last reader of an entry,
+    /// so the owner's next entry retries any deferred budget enforcement (`DiskRestoreLedger.last_owner_retry`).
+    worker_unpinned: std.atomic.Value(bool) = .init(false),
     ids: [capacity]u64 = @splat(0),
     counts: [capacity]u32 = @splat(0),
     used: usize = 0,
@@ -66,6 +69,8 @@ pub const KvpPins = struct {
         defer self.mu.unlock(io());
         for (self.ids[0..self.used], self.counts[0..self.used]) |slot, *n| {
             if (slot == id) {
+                // Guard against u32 reader-count wrap (`DiskRestoreLedger.reader_limit`).
+                if (n.* == std.math.maxInt(u32)) return error.TooManyKvpReaders;
                 n.* += 1;
                 return;
             }
@@ -1585,15 +1590,27 @@ pub fn Ops(comptime DiskTier: type) type {
             return n;
         }
 
-        /// Reclaim the directories of poisoned entries. Runs on the commit path, never on the spill's check.
+        /// Reclaim the directories of poisoned entries that are neither actively restoring nor
+        /// KVP-pinned/base-blocked (`DiskRestoreLedger.poison_bypass`). Runs on the commit path,
+        /// never on the spill's check.
         pub fn dropPoisonedEntries(self: *DiskTier) void {
-            var i: usize = self.entries.items.len;
-            while (i > 0) {
-                i -= 1;
-                if (!self.entries.items[i].poisoned) continue;
-                log.info("  [disk-cache] dropping invalidated entry e{d}\n", .{self.entries.items[i].id});
-                // `removeAt` swap-removes; the element moved into `i` was already checked.
-                removeAt(self, i);
+            var pins: [KvpPins.capacity]u64 = undefined;
+            const pinned = self.kvp_pins.snapshot(&pins);
+            // Remove poisoned leaves first so a poisoned base becomes eligible once its poisoned
+            // children go, while preserving active restores and live pinned/referenced sidecars.
+            while (true) {
+                const before = self.entries.items.len;
+                var i = before;
+                while (i > 0) {
+                    i -= 1;
+                    const e = &self.entries.items[i];
+                    if (!e.poisoned) continue;
+                    if (isRestoringEntry(self, e.id) or kvpBlockedIn(self.entries.items, pinned, i)) continue;
+                    log.info("  [disk-cache] dropping invalidated entry e{d}\n", .{e.id});
+                    // `removeAt` swap-removes; the element moved into `i` was already checked.
+                    removeAt(self, i);
+                }
+                if (self.entries.items.len == before) break;
             }
         }
 
@@ -1730,12 +1747,19 @@ pub fn Ops(comptime DiskTier: type) type {
             try self.kvp_pins.pin(id);
         }
 
-        /// A worker only releases the pin. The owner retains its deferred budget flag
-        /// until its next budget pass, or applies it immediately on an owner close.
+        /// A worker only releases the pin and records `worker_unpinned` atomically so the index
+        /// stays single-owner and deadlock-free. The owner applies any deferred budget enforcement
+        /// immediately on its own final unpin or on its next unpin/commit after a worker final unpin
+        /// (`DiskRestoreLedger.last_owner_retry`).
         pub fn unpinKvpEntry(self: *DiskTier, id: u64) void {
             const owner = self.kvp_pins.owner.load(.acquire) == std.Thread.getCurrentId();
-            if (!self.kvp_pins.unpin(id) or !owner) return;
-            if (self.budget_deferred) enforceBudget(self);
+            const last = self.kvp_pins.unpin(id);
+            if (!owner) {
+                if (last) self.kvp_pins.worker_unpinned.store(true, .release);
+                return;
+            }
+            const worker_released = self.kvp_pins.worker_unpinned.swap(false, .acq_rel);
+            if ((last or worker_released) and self.budget_deferred) enforceBudget(self);
         }
 
         pub fn isKvpPinned(self: *DiskTier, id: u64) bool {
@@ -1903,12 +1927,13 @@ pub fn Ops(comptime DiskTier: type) type {
             const pinned = self.kvp_pins.snapshot(&pins);
             var all_deleted = true;
             // Remove leaves first. A base becomes eligible only after its last child goes.
+            // Also spare any actively restoring entry (`DiskRestoreLedger.clear_during_restore`).
             while (self.entries.items.len != 0) {
                 const before = self.entries.items.len;
                 var i = before;
                 while (i > 0) {
                     i -= 1;
-                    if (kvpBlockedIn(self.entries.items, pinned, i)) continue;
+                    if (isRestoringEntry(self, self.entries.items[i].id) or kvpBlockedIn(self.entries.items, pinned, i)) continue;
                     if (!removeAtChecked(self, i)) all_deleted = false;
                 }
                 if (before == self.entries.items.len) return;
@@ -1933,7 +1958,7 @@ pub fn Ops(comptime DiskTier: type) type {
             var newest_idx: ?usize = null;
             var newest_used: u64 = 0;
             for (self.entries.items, 0..) |*e, i| {
-                if (kvpBlockedIn(self.entries.items, pinned, i)) continue;
+                if (isRestoringEntry(self, e.id) or kvpBlockedIn(self.entries.items, pinned, i)) continue;
                 if (e.last_used >= newest_used) {
                     newest_used = e.last_used;
                     newest_idx = i;
@@ -2049,12 +2074,12 @@ pub fn Ops(comptime DiskTier: type) type {
         /// brief overlap while an in-flight write lands before `inflight_bytes` clears). A deleted file's unpunched pages
         /// are excluded so evictions immediately see room.
         pub fn budgetBytes(self: *const DiskTier) u64 {
-            // The page sidecars (`<root>/kvp/`) are plain files the content-addressed layer never sees: they count on
-            // both sides of the `@min`, or the volume side (`liveBytes`, packs only) would clamp them to nothing and
-            // the cap would never evict for them.
-            const on_volume = self.fs.liveBytes() +| self.kvp_live_bytes;
-            const logical_disk = (self.total_bytes -| heldListedBytesOf(self.entries.items, self.held.items)) +| self.kvp_live_bytes;
-            return @min(logical_disk, on_volume +| if (self.writer) |w| w.pendingBytes() else 0);
+            // The page sidecars (`<root>/kvp/`) are plain files the content-addressed layer never sees;
+            // factoring `kvp_live_bytes` outside the `@min` is bit-identical under u64 saturation
+            // (`DiskRestoreLedger.bill_factor`).
+            const logical_disk = self.total_bytes -| heldListedBytesOf(self.entries.items, self.held.items);
+            const on_volume = self.fs.liveBytes() +| if (self.writer) |w| w.pendingBytes() else 0;
+            return self.kvp_live_bytes +| @min(logical_disk, on_volume);
         }
 
         pub fn evictionVictim(self: *DiskTier, need: u64) ?usize {
@@ -2068,6 +2093,7 @@ pub fn Ops(comptime DiskTier: type) type {
         /// points and if still over is cut to the highest restore point that fits, or dropped whole when none does, so the
         /// tier is never left over its cap.
         pub fn enforceBudget(self: *DiskTier) void {
+            self.kvp_pins.worker_unpinned.store(false, .release);
             self.fs.reclaim();
             if (self.max_bytes == 0) {
                 self.budget_deferred = false;
@@ -2461,17 +2487,13 @@ pub fn Ops(comptime DiskTier: type) type {
                 }
             }.lessThan);
 
-            // Shared chunk files are counted once.
+            // Shared chunk files are counted once. Reserve entry capacity BEFORE mutating
+            // `seen` (`DiskRestoreLedger.scan_link_fault`) so an append OOM never marks an
+            // inode seen and zeroes a surviving sibling's hard-linked byte count.
             var seen = std.AutoHashMap(u64, void).init(self.allocator);
             defer seen.deinit();
             for (pending.items) |*p| {
-                p.e.last_used = bump(self);
-                billChunksOnce(self, &p.e, &seen);
-                self.entries.append(self.allocator, p.e) catch {
-                    freeIndexEntryOwned(self, &p.e);
-                    continue;
-                };
-                self.total_bytes += p.e.bytes;
+                _ = admitScannedEntry(self, &p.e, &seen);
             }
             kvpValidateAndSweep(self);
             if (self.entries.items.len > 0) {
@@ -2481,6 +2503,20 @@ pub fn Ops(comptime DiskTier: type) type {
                     self.root,
                 });
             }
+        }
+
+        /// Admit one scanned entry into `self.entries`: reserves capacity BEFORE calling
+        /// `billChunksOnce` so a failed append never mutates `seen` (`DiskRestoreLedger.scan_link_fault`).
+        pub fn admitScannedEntry(self: *DiskTier, e: *IndexEntry, seen: *std.AutoHashMap(u64, void)) bool {
+            self.entries.ensureUnusedCapacity(self.allocator, 1) catch {
+                freeIndexEntryOwned(self, e);
+                return false;
+            };
+            e.last_used = bump(self);
+            billChunksOnce(self, e, seen);
+            self.entries.appendAssumeCapacity(e.*);
+            self.total_bytes += e.bytes;
+            return true;
         }
 
         pub fn billChunksOnce(self: *DiskTier, e: *IndexEntry, seen: *std.AutoHashMap(u64, void)) void {
@@ -2816,5 +2852,237 @@ test "kvp budget: oversized sole sidecar is evicted before async metadata is sta
         try t.expectEqual(0, tier.entryCount());
         try t.expectEqual(0, tier.kvp_live_bytes);
         try t.expectEqual(0, writer.pendingBytes());
+    }
+}
+
+test "proof(DiskRestoreLedger.scan_link_fault): failed entry append leaves shared inode unbilled for surviving sibling" {
+    // proof/prefix-cooler/DiskRestoreLedger.lean: scan_link_fault
+    const t = std.testing;
+    const util = @import("kv_disk_helpers_test.zig");
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &buf), "scan-link-fault", false, false);
+    defer tier.deinit();
+
+    // Two entry dirs sharing one hard-linked 4096-byte chunk file (nlink == 2).
+    const id_a = try tier.claimEntryId();
+    const id_b = try tier.claimEntryId();
+    var ep_a = try EntryPath.init(tier.root, id_a);
+    var ep_b = try EntryPath.init(tier.root, id_b);
+    const chunk_payload: [4096]u8 = @splat(0x5A);
+    try tier.fs.writeInPlace(try ep_a.chunk(0), &chunk_payload, .kv);
+    try tier.fs.hardLink(try ep_a.chunk(0), try ep_b.chunk(0));
+
+    var e_a: IndexEntry = .{
+        .id = id_a,
+        .tokens = &.{},
+        .kv_len = 128,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+    };
+    var e_b: IndexEntry = .{
+        .id = id_b,
+        .tokens = &.{},
+        .kv_len = 128,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+    };
+
+    var seen = std.AutoHashMap(u64, void).init(t.allocator);
+    defer seen.deinit();
+
+    // Inject immediate OOM on `e_a` so `entries.ensureUnusedCapacity` fails before `seen` is touched.
+    const TierOps = Ops(@TypeOf(tier));
+    var fail_alloc = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    const real_alloc = tier.allocator;
+    tier.allocator = fail_alloc.allocator();
+    const admitted_a = TierOps.admitScannedEntry(&tier, &e_a, &seen);
+    tier.allocator = real_alloc;
+
+    try t.expect(!admitted_a);
+    try t.expectEqual(@as(usize, 0), seen.count());
+    try t.expectEqual(@as(usize, 0), tier.entryCount());
+    try t.expectEqual(@as(u64, 0), tier.total_bytes);
+
+    // Surviving sibling `e_b` must bill the full 4096-byte hard-linked chunk, never 0.
+    try t.expect(TierOps.admitScannedEntry(&tier, &e_b, &seen));
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+    try t.expectEqual(@as(u64, 4096), tier.entries.items[0].bytes);
+    try t.expectEqual(@as(u64, 4096), tier.total_bytes);
+}
+
+test "proof(DiskRestoreLedger.reader_limit): KvpPins.pin rejects u32 reader overflow without wrapping" {
+    // proof/prefix-cooler/DiskRestoreLedger.lean: reader_limit
+    const t = std.testing;
+    var pins: KvpPins = .{};
+    try pins.pin(7);
+    pins.counts[0] = std.math.maxInt(u32);
+    try t.expectError(error.TooManyKvpReaders, pins.pin(7));
+    try t.expectEqual(std.math.maxInt(u32), pins.count(7));
+    try t.expectEqual(@as(usize, 1), pins.used);
+}
+
+test "proof(DiskRestoreLedger.clear_during_restore, poison_bypass): invalidateAll and dropPoisonedEntries spare restoring and pinned entries" {
+    // proof/prefix-cooler/DiskRestoreLedger.lean: clear_during_restore, poison_bypass
+    const t = std.testing;
+    const util = @import("kv_disk_helpers_test.zig");
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &buf), "clear-poison-guard", false, false);
+    defer tier.deinit();
+
+    // Active restore on unpinned e7 + idle e8: invalidateAll must spare e7 and remove e8.
+    try tier.entries.append(t.allocator, .{
+        .id = 7,
+        .tokens = &.{},
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    });
+    try tier.entries.append(t.allocator, .{
+        .id = 8,
+        .tokens = &.{},
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 2,
+    });
+    tier.restoring = .{ .id = 7, .pos = 512 };
+    tier.invalidateAll();
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+    try t.expectEqual(@as(u64, 7), tier.entries.items[0].id);
+
+    // Poisoned e7 (restoring) + poisoned e9 (pinned sidecar): dropPoisonedEntries spares both.
+    var store = try kv_store.Store.open(t.allocator, tier.root, .{ .page_bytes = 4096, .layers = 1, .max_pages = 1 });
+    defer store.close();
+    try tier.entries.append(t.allocator, .{
+        .id = 9,
+        .tokens = &.{},
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 3,
+    });
+    const delta = try store.createDelta(0, 9, null, 0);
+    defer delta.destroy();
+    _ = try delta.seal(9);
+    try tier.adoptSealedKvp(9, null, 0, 0);
+    try tier.pinKvpEntry(9);
+    _ = tier.poisonAll("unattributed-test");
+
+    tier.dropPoisonedEntries();
+    try t.expectEqual(@as(usize, 2), tier.entryCount());
+
+    // Once restore finishes, e7 drops while pinned e9 still survives.
+    tier.restoring = null;
+    tier.dropPoisonedEntries();
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+    try t.expectEqual(@as(u64, 9), tier.entries.items[0].id);
+
+    // Once e9 unpins, dropPoisonedEntries reclaims it.
+    tier.unpinKvpEntry(9);
+    tier.dropPoisonedEntries();
+    try t.expectEqual(@as(usize, 0), tier.entryCount());
+    try t.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+}
+
+test "proof(DiskRestoreLedger.last_owner_retry): worker final unpin triggers deferred budget retry on next owner unpin" {
+    // proof/prefix-cooler/DiskRestoreLedger.lean: last_owner_retry
+    const t = std.testing;
+    const util = @import("kv_disk_helpers_test.zig");
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &buf), "worker-retry", false, false);
+    defer tier.deinit();
+
+    var store = try kv_store.Store.open(t.allocator, tier.root, .{ .page_bytes = 4096, .layers = 1, .max_pages = 2 });
+    defer store.close();
+    for ([_]u64{ 1, 2 }) |id| {
+        try tier.entries.append(t.allocator, .{
+            .id = id,
+            .tokens = &.{},
+            .kv_len = 128,
+            .has_tools = false,
+            .quant = .dense,
+            .bytes = 0,
+            .chunk_bytes = &.{},
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .last_used = id,
+        });
+        const delta = try store.createDelta(0, @intCast(id), null, 0);
+        defer delta.destroy();
+        _ = try delta.seal(id);
+        try tier.adoptSealedKvp(id, null, 0, 0);
+    }
+    const one_kvp = tier.entries.items[0].kvp_bytes;
+    tier.max_bytes = one_kvp;
+    try tier.pinKvpEntry(1);
+    try tier.pinKvpEntry(2);
+    try tier.pinKvpEntry(2);
+    tier.enforceBudget();
+    try t.expect(tier.budget_deferred);
+    try t.expectEqual(@as(usize, 2), tier.entryCount());
+
+    // Worker releases the sole pin on e1: leaves eviction to owner, sets `worker_unpinned`.
+    const worker = try std.Thread.spawn(.{}, @TypeOf(tier).unpinKvpEntry, .{ &tier, @as(u64, 1) });
+    worker.join();
+    try t.expect(tier.budget_deferred);
+    try t.expect(!tier.isKvpPinned(1));
+    try t.expect(tier.kvp_pins.worker_unpinned.load(.acquire));
+    try t.expectEqual(@as(usize, 2), tier.entryCount());
+
+    // Owner releases ONE of e2's two pins (not last for e2): `worker_unpinned` triggers immediate retry and evicts e1.
+    tier.unpinKvpEntry(2);
+    try t.expect(!tier.kvp_pins.worker_unpinned.load(.acquire));
+    try t.expect(!tier.budget_deferred);
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+    try t.expectEqual(@as(u64, 2), tier.entries.items[0].id);
+
+    tier.unpinKvpEntry(2);
+}
+
+test "proof(DiskRestoreLedger.bill_factor): factored budget formula matches unfactored saturating minimum across u64 extremes" {
+    // proof/prefix-cooler/DiskRestoreLedger.lean: bill_factor
+    const t = std.testing;
+    const vals = [_]u64{ 0, 1, 7, 4096, std.math.maxInt(u64) - 4096, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+    for (vals) |total| {
+        for (vals) |held| {
+            for (vals) |live| {
+                for (vals) |kvp| {
+                    for (vals) |pending| {
+                        const unfactored = @min((total -| held) +| kvp, (live +| kvp) +| pending);
+                        const factored = kvp +| @min(total -| held, live +| pending);
+                        try t.expectEqual(unfactored, factored);
+                    }
+                }
+            }
+        }
     }
 }
