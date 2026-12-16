@@ -79,7 +79,7 @@ var stream_state: rpc.StreamState = .{};
 
 const queue_cap: usize = 256;
 const rdma_stage_slots: usize = core.RdmaSync.max_stage_slots;
-const rdma_stage_slot_bytes: usize = 512 * 1024;
+const rdma_stage_slot_bytes: usize = 2 * 1024 * 1024;
 const qos_user_interactive: c_uint = 0x21;
 const default_deinit_drain_ns: u64 = 5 * std.time.ns_per_s;
 /// Maximum hardware 32-bit fence token per epoch before quiescing GPU+RDMA and zeroing the
@@ -997,7 +997,7 @@ fn enqueueWorkerJob(
     const staged_ptr = core.rdmaStagePtr(t_src, seq);
     const host_synced = staged_ptr == null and rdma_stage_buf != null;
     if (host_synced) {
-        // Large (> 512 KiB) or unaligned tensor: wait for Metal CB completion to flush GPU L2
+        // Large (> 2 MiB) or unaligned tensor: wait for Metal CB completion to flush GPU L2
         // to SLC/CPU before handing `t_src` to the RDMA worker, while keeping RDMA async.
         route.submit() catch |e| {
             recordQueueError(&rdma_queue, seq, e);
@@ -3346,4 +3346,11 @@ test "splithunt3-siblings: tpConfigDigest distinguishes expert_quant_window and 
     const d_unlooped_off = base.tpConfigDigest();
     try t.expectEqual(@as(c_int, 0), c_env.setenv("SUSHI_LOOP_RING_WINDOW", "12", 1));
     try t.expectEqualSlices(u8, &d_unlooped_off, &base.tpConfigDigest());
+}
+
+test "tp: coherent RDMA staging slot covers 192-row DSv4.1 BF16 hidden state without host_synced drain" {
+    const t = std.testing;
+    const dsv41_192_bf16_bytes: usize = 192 * 5120 * 2;
+    try t.expect(rdma_stage_slot_bytes >= dsv41_192_bf16_bytes);
+    try t.expectEqual(@as(usize, 0), rdma_stage_slot_bytes & 3);
 }
