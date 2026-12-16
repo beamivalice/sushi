@@ -775,3 +775,17 @@ test "Ledger isolates read-mostly sealed admission terms from mutable seqlock co
         try t.expect(sealed_line != (mut_base + @offsetOf(Ledger.Mutable, mut_field)) / cl);
     }
 }
+
+// Splithunt Round-2 RED test attacking #1094 (`Ledger.decide` vs `Ledger.reserveMany` parity):
+// #1094 fixed `Ledger.decide` so an over-budget snapshot (`committed > budget`) refuses even `need == 0`.
+// `Ledger.reserveMany` still uses `if (it[1] > limit -| have)`, which saturates `limit -| have` to 0
+// when `have > limit` and wrongly ADMITS a 0-byte reserve (`0 > 0 == false`) on an over-budget ledger.
+test "splithunt2: #1094 Ledger.reserveMany must refuse 0-byte reserve when already over budget (parity with decide)" {
+    const t = std.testing;
+    var l: Ledger = .{};
+    l.setBudget(500);
+    // `setLine` can leave `committed > budget` (as explicitly documented on `replace`/`setLine`).
+    _ = l.setLine(.weights, 600);
+    try t.expectEqual(Verdict.refuse, decide(l.snapshot(), 0));
+    try t.expectError(error.OverBudget, l.reserve(.state, 0, null));
+}

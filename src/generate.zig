@@ -1677,6 +1677,7 @@ pub const Generator = struct {
     /// rollback without being counted.
     pub fn rollbackSsmFromCapture(self: *Generator, entries: []trunk.SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
         self.partial_rounds += 1;
+        errdefer trunk.ssmDetachFromGroup(entries);
         for (entries) |*entry| {
             try trunk.ssmRollbackFromCapture(entry, accepted, verify_len, s);
         }

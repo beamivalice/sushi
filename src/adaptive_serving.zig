@@ -350,8 +350,7 @@ fn headroom(ctx: *anyopaque, bytes: u64) !void {
 
 fn unloadedHeadroom(_: *anyopaque, bytes: u64) !void {
     const avail = @import("billing/machine.zig").preflightAvailableNow() orelse return error.NoHeadroom;
-    const held = policy.transfer_bytes.load(.acquire);
-    if (avail <= (2 << 30) +| held or bytes > avail -| (2 << 30) -| held) return error.NoHeadroom;
+    if (avail <= (2 << 30) or bytes > avail -| (2 << 30)) return error.NoHeadroom;
 }
 
 fn exportHeadroom(ctx: *anyopaque, bytes: u64) !void {
@@ -882,4 +881,67 @@ test "policy: kvBytesPerTokenAtBits computes exact quantized bytes without u64 o
         try t.expectEqual(expected, policy.kvBytesPerTokenAtBits(max_u64, bits));
     }
     try t.expectEqual(max_u64, policy.kvBytesPerTokenAtBits(max_u64, 16));
+}
+
+// Splithunt Round-2 RED test attacking #1094 (`proof/bill-dsv41/LedgerSoundness.lean` `repaired_transfer_ledger_safety`):
+// #1094 deducted `policy.transfer_bytes` from `static_bill.othersBytes` (`budgetFor` / `budgetShortfall`) and
+// `adaptive_serving.headroom`, but missed `RawMemoryReadings.nowFor` / `FitReadings.nowFor*` / `preflightAvailableNow`
+// (and `cooler_lifecycle.cedeDonorsToFit`). With 12 GiB reserved in `transfer_bytes`, preflight and donor-cede math
+// still double-lend those 12 GiB: `FitReadings.nowFor(true)` reports 36 GiB instead of 24 GiB, and `cedeShortfall`
+// reports 0 instead of 12 GiB (disagreeing with `static_bill.budgetShortfall` by the full `transfer_bytes`).
+test "splithunt2: #1094 RawMemoryReadings and FitReadings must deduct active transfer_bytes to match static_bill" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const ledger = @import("billing/ledger.zig");
+    const machine = @import("billing/machine.zig");
+    const static_bill = @import("billing/static_bill.zig");
+    const gpu_mem = @import("gpu_mem.zig");
+    const status = @import("status.zig");
+
+    const prev_wired = machine.wired_limit_mb_override.*;
+    const prev_ceil = machine.static_ceiling_override.*;
+    const prev_avail = status.available_mem_override;
+    const prev_active = gpu_mem.active_bytes_override;
+    const prev_cache = gpu_mem.cache_bytes_override;
+    const prev_transfer = policy.transfer_bytes.swap(0, .acq_rel);
+    defer {
+        machine.wired_limit_mb_override.* = prev_wired;
+        machine.static_ceiling_override.* = prev_ceil;
+        status.available_mem_override = prev_avail;
+        gpu_mem.active_bytes_override = prev_active;
+        gpu_mem.cache_bytes_override = prev_cache;
+        policy.transfer_bytes.store(prev_transfer, .release);
+    }
+
+    // 96 GiB ceiling, 40 GiB donor active + 20 GiB donor unseen (60 GiB donor budget), 12 GiB transfer_bytes reserved.
+    machine.wired_limit_mb_override.* = 0;
+    machine.static_ceiling_override.* = 96 * GiB;
+    status.available_mem_override = 128 * GiB;
+    gpu_mem.active_bytes_override = 40 * GiB;
+    gpu_mem.cache_bytes_override = 0;
+
+    var donor: ledger.Ledger = .{};
+    donor.setBudget(60 * GiB);
+    try donor.reserve(.weights, 40 * GiB, null);
+    donor.holdWhole(40 * GiB);
+    defer donor.letGo();
+
+    const before = static_bill.Before.now();
+    const clean_budget = static_bill.budgetFor(before);
+    policy.transfer_bytes.store(12 * GiB, .release);
+
+    // static_bill (#1094) correctly deducts 12 GiB transfer_bytes -> shortfall for `clean_budget` is 12 GiB.
+    try t.expectEqual(clean_budget - 12 * GiB, static_bill.budgetFor(before));
+    try t.expectEqual(12 * GiB, static_bill.budgetShortfall(before, clean_budget));
+
+    // RawMemoryReadings / FitReadings MUST also deduct `transfer_bytes` and never double-lend those 12 GiB!
+    const raw = machine.RawMemoryReadings.nowFor(true);
+    try t.expect(raw.project(0).preflightAvailable().bytes.? <= clean_budget - 12 * GiB);
+    try t.expect(raw.cedeShortfall(clean_budget, 0) >= 12 * GiB);
+
+    // `unloadedHeadroom` must deduct `transfer_bytes` exactly once (via `preflightAvailableNow`),
+    // admitting `avail - 2 GiB` (`24 - 2 = 22 GiB`) and refusing `22 GiB + 1`.
+    var dummy_ctx: u8 = 0;
+    try unloadedHeadroom(&dummy_ctx, 22 * GiB);
+    try t.expectError(error.NoHeadroom, unloadedHeadroom(&dummy_ctx, 22 * GiB + 1));
 }

@@ -2361,3 +2361,101 @@ test "HotPrefixCache: SSD pending flush inherits donor QSA bank when limit < don
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
 }
+
+// Splithunt Round-2 RED test attacking #1118 (`thinUnlimitedByStrideBuckets` & sibling `thinCheckpointList`):
+// `mergeCheckpointListsCapAlloc` runs `thinCheckpointList` BEFORE `keepOnlyLatestQsaHistory`.
+// When `old` still carries its older QSA bank in an earlier bucket (pos=4000) and `new` carries a newer QSA bank
+// (pos=10000) followed by bank-less tail checkpoints (pos=11000, pos=12000) in the newest bucket, the bank scan
+// counts `bank_count == 2` (`4000` and `10000`) with `bank_idx == 1` (`10000 == i`), fails `bank_count == 1`,
+// and DROPS the newest QSA bank (`10000`), regressing QSA coverage all the way back to `4000`!
+test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must not drop newest QSA bank when older bank exists" {
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const pcc = @import("../prefix_cache_commit.zig");
+    const server_state = @import("../server_state.zig");
+
+    const saved_stride = server_state.ssm_checkpoint_stride;
+    const saved_max = server_state.ssm_checkpoint_max;
+    defer {
+        server_state.ssm_checkpoint_stride = saved_stride;
+        server_state.ssm_checkpoint_max = saved_max;
+    }
+
+    const makeCp = struct {
+        fn build(alloc: std.mem.Allocator, pos: usize, with_bank: bool) !SSMCheckpoint {
+            const layers = try alloc.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+            var snap: trunk_mod.SSMCacheEntrySnapshot = .{
+                .conv_state = .{ .ctx = null },
+                .ssm_state = .{ .ctx = null },
+                .initialized = true,
+                .qsa_ratio = 4,
+                .qsa_rows = @intCast(pos),
+            };
+            if (with_bank) {
+                const blocks: c_int = @intCast(pos / 4);
+                const dummy = [_]f32{1.0};
+                var ones = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ones);
+                const s = mlx.mlx_default_cpu_stream_new();
+                defer _ = mlx.mlx_stream_free(s);
+                try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, blocks, 4 }, 3, .float32, s));
+                snap.qsa_pooled = mlx.mlx_array_new();
+                _ = mlx.mlx_array_set(&snap.qsa_pooled, ones);
+                snap.aux_state = mlx.mlx_array_new_data(&dummy, &[_]c_int{ 1, 1, 1 }, 3, .float32);
+            }
+            layers[0] = snap;
+            return .{ .pos = pos, .layers = layers };
+        }
+    }.build;
+
+    // 1. Unlimited mode (`#1118` `thinUnlimitedByStrideBuckets`, bucket_stride = 8192):
+    // old = [4000(bank)], new = [10000(bank), 11000(no bank), 12000(no bank)].
+    server_state.ssm_checkpoint_stride = 4096;
+    server_state.ssm_checkpoint_max = 0;
+    {
+        const old = try a.alloc(SSMCheckpoint, 1);
+        old[0] = try makeCp(a, 4000, true);
+        const new = try a.alloc(SSMCheckpoint, 3);
+        new[0] = try makeCp(a, 10000, true);
+        new[1] = try makeCp(a, 11000, false);
+        new[2] = try makeCp(a, 12000, false);
+
+        const merged = (try pcc.mergeCheckpointListsCapAlloc(a, 0, .min_span, cpu, true, old, 0, new, 0)).?;
+        defer {
+            for (merged) |*cp| cp.deinit(a);
+            a.free(merged);
+        }
+        // The surviving QSA bank MUST cover >= 10000 (not regress to 4000 by dropping pos=10000!).
+        var max_bank_pos: usize = 0;
+        for (merged) |*cp| {
+            if (checkpointHasQsaPooled(cp)) max_bank_pos = @max(max_bank_pos, cp.pos);
+        }
+        try testing.expect(max_bank_pos >= 10000);
+    }
+
+    // 2. Bounded mode (`ssm_checkpoint_max = 3`, sibling `thinCheckpointList`):
+    // old = [4000(bank)], new = [10000(bank), 11000(no bank), 12000(no bank)].
+    server_state.ssm_checkpoint_stride = 4096;
+    server_state.ssm_checkpoint_max = 3;
+    {
+        const old = try a.alloc(SSMCheckpoint, 1);
+        old[0] = try makeCp(a, 4000, true);
+        const new = try a.alloc(SSMCheckpoint, 3);
+        new[0] = try makeCp(a, 10000, true);
+        new[1] = try makeCp(a, 11000, false);
+        new[2] = try makeCp(a, 12000, false);
+
+        const merged = (try pcc.mergeCheckpointListsCapAlloc(a, 3, .min_span, cpu, true, old, 0, new, 0)).?;
+        defer {
+            for (merged) |*cp| cp.deinit(a);
+            a.free(merged);
+        }
+        try testing.expectEqual(@as(usize, 3), merged.len);
+        var max_bank_pos: usize = 0;
+        for (merged) |*cp| {
+            if (checkpointHasQsaPooled(cp)) max_bank_pos = @max(max_bank_pos, cp.pos);
+        }
+        try testing.expect(max_bank_pos >= 10000);
+    }
+}
