@@ -282,29 +282,9 @@ pub fn probsAllPositions(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: 
         current = masked;
     }
 
-    if (sampling.temperature != 1.0) {
-        const t = try mlx.newFloat(sampling.temperature);
-        defer _ = mlx.mlx_array_free(t);
-        var scaled = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(scaled);
-        try mlx.check(mlx.mlx_divide(&scaled, current, t, s));
-        _ = mlx.mlx_array_free(current);
-        current = scaled;
-    }
-    if (filters(sampling)) {
-        var masked = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(masked);
-        try filterRows(&masked, current, sampling, s);
-        _ = mlx.mlx_array_free(current);
-        current = masked;
-    }
-
-    var probs = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(probs);
-    try mlx.check(mlx.mlx_softmax_axis(&probs, current, -1, true, s));
-    _ = mlx.mlx_array_free(current);
+    const owned = current;
     current = .{ .ctx = null };
-    return probs;
+    return filteredProbsRows(owned, sampling, s);
 }
 
 /// The target densities of a whole GROUP of verify rows in one filtered block:
@@ -371,22 +351,33 @@ pub fn probsAtLastPos(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: mlx
 fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     var current = owned_rows;
     errdefer _ = mlx.mlx_array_free(current);
-    // Apply temperature → top-k → top-p → min-p (same order as `sampleTokenLazy`).
-    if (sampling.temperature != 1.0) {
-        const t = try mlx.newFloat(sampling.temperature);
-        defer _ = mlx.mlx_array_free(t);
-        var scaled = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(scaled);
-        try mlx.check(mlx.mlx_divide(&scaled, current, t, s));
+    // Greedy / non-positive / NaN temperature (`proof/sampler-stop/SamplerFilters.lean:zero_draw`):
+    // bypass division so direct calls with `temperature <= 0` never request `0/0` or `1/0`, and
+    // emit the exact rank-0 greedy one-hot distribution.
+    if (isGreedyTemperature(sampling.temperature) or !(sampling.temperature > 0.0)) {
+        var top1 = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(top1);
+        try applyTopK(&top1, current, 1, s);
         _ = mlx.mlx_array_free(current);
-        current = scaled;
-    }
-    if (filters(sampling)) {
-        var masked = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(masked);
-        try filterRows(&masked, current, sampling, s);
-        _ = mlx.mlx_array_free(current);
-        current = masked;
+        current = top1;
+    } else {
+        // Apply temperature → top-k → top-p → min-p (same order as `sampleTokenLazy`).
+        if (sampling.temperature != 1.0) {
+            const t = try mlx.newFloat(sampling.temperature);
+            defer _ = mlx.mlx_array_free(t);
+            var scaled = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(scaled);
+            try mlx.check(mlx.mlx_divide(&scaled, current, t, s));
+            _ = mlx.mlx_array_free(current);
+            current = scaled;
+        }
+        if (filters(sampling)) {
+            var masked = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(masked);
+            try filterRows(&masked, current, sampling, s);
+            _ = mlx.mlx_array_free(current);
+            current = masked;
+        }
     }
 
     // Softmax: tokens at -inf become 0, kept tokens renormalize to sum=1.
@@ -1679,29 +1670,36 @@ pub fn keepByIndex(res: *mlx.mlx_array, logits: mlx.mlx_array, keep_idx: mlx.mlx
 /// the nucleus keeps — one full-vocab selection and one full-row `where` of pure
 /// tax on every filtered row. Byte-identical to the pair either way round.
 pub fn filterTopKTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, top_k: u32, s: mlx.mlx_stream) !void {
-    if (top_p >= 1.0) return applyTopK(res, logits, top_k, s);
+    // `proof/sampler-stop/SamplerFilters.lean:k_one_draw`: top-1 is already singleton, so nucleus is a no-op.
+    if (top_p >= 1.0 or top_k == 1) return applyTopK(res, logits, top_k, s);
     return applyTopP(res, logits, top_p, top_k, s);
 }
 
 /// Whether a filter runs over the scaled logits: top-k, the nucleus or min-p.
 pub fn filters(p: SamplingParams) bool {
-    return p.top_k > 0 or p.top_p < 1.0 or p.min_p > 0;
+    return p.top_k > 0 or p.top_p < 1.0 or sampler_draw.effectiveMinP(p.min_p) > 0;
 }
 
 /// The filters in llama.cpp's order over logits after temperature: top-k and the nucleus (`filterTopKTopP`), then
 /// min-p (`applyMinP`).
 fn filterRows(res: *mlx.mlx_array, logits: mlx.mlx_array, p: SamplingParams, s: mlx.mlx_stream) !void {
-    if (p.min_p <= 0) return filterTopKTopP(res, logits, p.top_p, p.top_k, s);
-    if (p.top_k == 0 and p.top_p >= 1.0) return applyMinP(res, logits, p.min_p, s);
+    // `proof/sampler-stop/SamplerFilters.lean:k_one_draw`: a singleton top-1 shortlist cannot be
+    // shortened by top-p or any valid min-p (`<= 1`), skipping nucleus softmax/cumsum and min-p.
+    if (p.top_k == 1) return applyTopK(res, logits, 1, s);
+    const q = sampler_draw.effectiveMinP(p.min_p);
+    if (q <= 0) return filterTopKTopP(res, logits, p.top_p, p.top_k, s);
+    if (p.top_k == 0 and p.top_p >= 1.0) return applyMinP(res, logits, q, s);
     var cut = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cut);
     try filterTopKTopP(&cut, logits, p.top_p, p.top_k, s);
-    return applyMinP(res, cut, p.min_p, s);
+    return applyMinP(res, cut, q, s);
 }
 
 /// Min-p: an id whose value less the row's top value is under `ln(min_p)` goes to -inf, compared in f32 as
-/// `sampler_draw` compares it.
+/// `sampler_draw` compares it. Clamps `min_p` via `sampler_draw.effectiveMinP` so `q > 1` never empties support.
 fn applyMinP(res: *mlx.mlx_array, logits: mlx.mlx_array, min_p: f32, s: mlx.mlx_stream) !void {
+    const q = sampler_draw.effectiveMinP(min_p);
+    if (q <= 0) return mlx.check(mlx.mlx_array_set(res, logits));
     var vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vals);
     try mlx.check(mlx.mlx_astype(&vals, logits, .float32, s));
@@ -1711,7 +1709,7 @@ fn applyMinP(res: *mlx.mlx_array, logits: mlx.mlx_array, min_p: f32, s: mlx.mlx_
     var below = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(below);
     try mlx.check(mlx.mlx_subtract(&below, vals, top, s));
-    const floor = try mlx.newFloat(@log(min_p));
+    const floor = try mlx.newFloat(@log(q));
     defer _ = mlx.mlx_array_free(floor);
     var keep = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(keep);
@@ -1739,7 +1737,7 @@ const nucleus_width = 256;
 /// Returns whether the unbounded shortlist succeeded. Tests can disable it
 /// to compare the same input with the original full ranking.
 pub fn applyTopPRoute(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bound: u32, allow_shortlist: bool, s: mlx.mlx_stream) !bool {
-    if (top_p >= 1) {
+    if (top_p >= 1 or nucleus_bound == 1) {
         try applyTopK(res, logits, nucleus_bound, s);
         return false;
     }

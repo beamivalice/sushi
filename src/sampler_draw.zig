@@ -10,7 +10,9 @@
 //!   llama.cpp's order (top-k, top-p, min-p) on probabilities after temperature;
 //! - the draw is the kept id with the largest `value + gumbel(key, id)`, the lower id on a tie.
 //! A row's draw is a function of that row, the parameters and its key alone: the same alone and beside other rows.
-//! A row whose every value is -inf or NaN draws id 0.
+//! A row whose every scaled value is -inf or NaN draws the highest raw finite id (lower id on a tie),
+//! else the lowest non-`-inf` id, else id 0 (so an explicitly suppressed id 0 is never chosen while an
+//! unsuppressed id exists).
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
@@ -80,7 +82,7 @@ pub const HEADER = metal_keys.HEADER ++
     \\  return (float(h >> 9) + 0.5f) * 1.1920928955078125e-7f;
     \\}
     \\static inline float sushi_filter_prob(float raw_logit, uint id, float inv_t, float m, float inv_z, uint last_k, uint last_i) {
-    \\  if (!(m > -INFINITY)) return (id == 0u) ? 1.0f : 0.0f;
+    \\  if (!(m > -INFINITY)) return (id == last_i) ? 1.0f : 0.0f;
     \\  const float v = sushi_draw_val(raw_logit * inv_t);
     \\  if (!(v > -INFINITY)) return 0.0f;
     \\  const uint k = sushi_draw_key(v);
@@ -115,6 +117,19 @@ pub const HEADER = metal_keys.HEADER ++
     \\#define SD_BASE(out, expr, with_ink) { uint c_ = 0u; uint ko = 0u; for (uint j = 0u; j < n; ++j) { const uint k = sushi_draw_key(SD_VAL(j)); const bool ink = with_ink && SD_INK; c_ += (expr) ? 1u : 0u; } \
     \\  const uint pre_ = metal::simd_prefix_exclusive_sum(c_); const uint tot_ = metal::simd_sum(c_); if (lane == 0u) pu[sg][32] = tot_; SD_BARRIER; \
     \\  uint b_ = pre_; for (uint g = 0u; g < sg; ++g) b_ += pu[g][32]; out = b_; SD_BARRIER; }
+    \\// Fallback when every scaled value is -inf/NaN: highest raw finite logit (low-id tie),
+    \\// else lowest non-`-inf` id (so suppressed `-inf` id 0 is not chosen over an unsuppressed token), else 0.
+    \\#define SD_FALLBACK(out_id, ptr) do { \
+    \\  float rb_ = -INFINITY; \
+    \\  uint rfi_ = 0xFFFFFFFFu, rni_ = 0xFFFFFFFFu; \
+    \\  for (uint j_ = 0u; j_ < uint(V); ++j_) { \
+    \\    const float raw_ = float((ptr)[j_]); \
+    \\    if (raw_ == raw_) { \
+    \\      if (raw_ > -INFINITY && (rfi_ == 0xFFFFFFFFu || raw_ > rb_)) { rb_ = raw_; rfi_ = j_; } \
+    \\    } else if (rni_ == 0xFFFFFFFFu) { rni_ = j_; } \
+    \\  } \
+    \\  (out_id) = (rfi_ != 0xFFFFFFFFu) ? rfi_ : ((rni_ != 0xFFFFFFFFu) ? rni_ : 0u); \
+    \\} while (false)
 ;
 
 /// A threadgroup of `TG` threads, `TG / 32` simdgroups. One thread owns `STRIPE` consecutive ids, in simdgroup then lane
@@ -407,7 +422,8 @@ pub const SOURCE =
     \\    const uint c = pi[g];
     \\    if (c != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || s > fb || (s == fb && c < fi))) { fb = s; fi = c; }
     \\  }
-    \\  tok[row] = fi == 0xFFFFFFFFu ? 0u : fi;
+    \\  if (fi == 0xFFFFFFFFu) { SD_FALLBACK(fi, row_x); }
+    \\  tok[row] = fi;
     \\  route_of[row] = route;
     \\}
 ;
@@ -771,6 +787,10 @@ pub const REJECT_SOURCE =
     \\        f_last_i = bi_l;
     \\      }
     \\    }
+    \\  } else {
+    \\    if (sg == 0u && lane == 0u) { SD_FALLBACK(su[0], row_x); }
+    \\    SD_BARRIER;
+    \\    f_last_i = su[0];
     \\  }
     \\  if (side == 0u) {
     \\    m_p = f_m; inv_z_p = f_inv_z; last_k_p = f_last_k; last_i_p = f_last_i;
@@ -808,7 +828,7 @@ pub const REJECT_SOURCE =
     \\      const uint c = pi[g];
     \\      if (c != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || s > fb || (s == fb && c < fi))) { fb = s; fi = c; }
     \\    }
-    \\    const uint tok = (fi == 0xFFFFFFFFu) ? 0u : fi;
+    \\    const uint tok = (fi == 0xFFFFFFFFu) ? last_i_p : fi;
     \\    const bool is_pm = (row >= draft_q_rows) && (row + 1u < total_rows);
     \\    out[row * 2u + 0u] = (is_pm && tok == d_id) ? 1u : 0u;
     \\    out[row * 2u + 1u] = tok;
@@ -874,7 +894,7 @@ pub const REJECT_SOURCE =
     \\      if (cp != 0xFFFFFFFFu && (fip == 0xFFFFFFFFu || sp > fbp || (sp == fbp && cp < fip))) { fbp = sp; fip = cp; }
     \\    }
     \\    out[row * 2u + 0u] = 0u;
-    \\    out[row * 2u + 1u] = (fir != 0xFFFFFFFFu) ? fir : ((fip != 0xFFFFFFFFu) ? fip : 0u);
+    \\    out[row * 2u + 1u] = (fir != 0xFFFFFFFFu) ? fir : ((fip != 0xFFFFFFFFu) ? fip : last_i_p);
     \\  }
     \\}
 ;
@@ -884,6 +904,13 @@ const Entry = struct { key: Key, value: mlx.mlx_fast_metal_kernel_config };
 /// One config a (rows, vocab, dtype): a load draws at one vocab and dtype, at up to `max_rows` widths.
 var configs: [12 * max_rows]?Entry = @splat(null);
 var reject_configs: [12 * max_rows]?Entry = @splat(null);
+
+/// Effective `min_p` clamped to `[0, 1]`: `NaN` or `<= 0` disables min-p (`0.0`); `> 1` clamps to `1.0`
+/// so direct callers cannot empty support via `log(min_p) > 0` (`proof/sampler-stop/SamplerFilters.lean:minP_head,bad_min_singleton`).
+pub fn effectiveMinP(min_p: f32) f32 {
+    if (!(min_p > 0.0)) return 0.0;
+    return @min(min_p, 1.0);
+}
 
 /// Whether the kernel serves `rows` rows of `dtype` logits.
 pub fn fits(n_rows: usize, dtype: mlx.mlx_dtype) bool {
@@ -923,7 +950,7 @@ pub fn routed(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32,
 fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32, s: mlx.mlx_stream, tg: u32) !Routed {
     const shape = mlx.getShape(logits);
     const dtype = mlx.mlx_array_dtype(logits);
-    if (shape.len != 2 or shape[0] != @as(c_int, @intCast(keys.len)) or shape[1] < 1 or !fits(keys.len, dtype) or !(temperature > 0)) return error.SamplerDrawUnsupported;
+    if (shape.len != 2 or shape[0] != @as(c_int, @intCast(keys.len)) or shape[1] < 1 or !fits(keys.len, dtype) or !(temperature > 0) or !std.math.isFinite(temperature)) return error.SamplerDrawUnsupported;
     if (tg != 256 and tg != 512 and tg != 1024) return error.SamplerDrawUnsupported;
     if (tg > grant_for_test) return error.SamplerDrawGroupRefused;
     const scope = mlx.engine.enter(s);
@@ -961,8 +988,12 @@ fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key
             break;
         };
     }
-    const fp = [3]f32{ 1.0 / temperature, top_p, if (min_p > 0) @log(min_p) else 0 };
-    const up = [2]u32{ top_k, @intFromBool(min_p > 0) };
+    // `proof/sampler-stop/SamplerFilters.lean:k_one_draw`: a top-1 shortlist is already singleton,
+    // so nucleus and valid min-p (`effectiveMinP`) are support-equivalent no-ops.
+    const q = effectiveMinP(min_p);
+    const k1 = top_k == 1;
+    const fp = [3]f32{ 1.0 / temperature, if (k1) 1.0 else top_p, if (!k1 and q > 0) @log(q) else 0 };
+    const up = [2]u32{ top_k, @intFromBool(!k1 and q > 0) };
     const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
     defer _ = mlx.mlx_array_free(fparams);
     const uparams = try mlx.newData(&up, &[_]c_int{2}, .uint32);
@@ -1069,8 +1100,10 @@ fn launchReject(
             break;
         };
     }
-    const fp = [3]f32{ 1.0 / temperature, top_p, if (min_p > 0) @log(min_p) else 0 };
-    const up = [4]u32{ top_k, @intFromBool(min_p > 0), draft_q_rows, @intCast(keys.len) };
+    const q = effectiveMinP(min_p);
+    const k1 = top_k == 1;
+    const fp = [3]f32{ 1.0 / temperature, if (k1) 1.0 else top_p, if (!k1 and q > 0) @log(q) else 0 };
+    const up = [4]u32{ top_k, @intFromBool(!k1 and q > 0), draft_q_rows, @intCast(keys.len) };
     const ids_arr = try mlx.newData(draft_ids.ptr, &[_]c_int{key.rows}, .uint32);
     defer _ = mlx.mlx_array_free(ids_arr);
     const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
@@ -1214,6 +1247,27 @@ fn hostPrepareExpPrefix(row: []const f32, order: []const u32, temperature: f32, 
     }
 }
 
+/// Fallback when every scaled value in `row` is `-inf` or `NaN` (`SD_FALLBACK` on the host):
+/// highest raw finite logit (low-id tie), else lowest non-`-inf` id so an explicitly suppressed
+/// (`-inf`) id 0 is never chosen while an unsuppressed token exists; returns 0 only if all `-inf`.
+fn hostFallbackId(row: []const f32) u32 {
+    var best_raw: f32 = -std.math.inf(f32);
+    var best_fin: ?u32 = null;
+    var first_nan: ?u32 = null;
+    for (row, 0..) |raw, idx| {
+        const i: u32 = @intCast(idx);
+        if (raw == raw) {
+            if (raw > -std.math.inf(f32) and (best_fin == null or raw > best_raw)) {
+                best_raw = raw;
+                best_fin = i;
+            }
+        } else if (first_nan == null) {
+            first_nan = i;
+        }
+    }
+    return best_fin orelse first_nan orelse 0;
+}
+
 fn hostDrawSortedCached(row: []const f32, order: []const u32, exp_prefix: []const f64, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key: [2]u32) HostDraw {
     const inv_t: f32 = 1.0 / temperature;
     const val = struct {
@@ -1225,7 +1279,7 @@ fn hostDrawSortedCached(row: []const f32, order: []const u32, exp_prefix: []cons
     var kept: usize = if (top_k > 0 and top_k < row.len) top_k else row.len;
     var margin: f64 = std.math.inf(f64);
     const m = val(row, inv_t, order[0]);
-    if (top_p < 1.0 and m > -std.math.inf(f32)) {
+    if (kept > 1 and top_p < 1.0 and m > -std.math.inf(f32)) {
         const z: f64 = exp_prefix[kept];
         const pz = @as(f64, @max(top_p, std.math.floatMin(f32))) * z;
         var above: f64 = 0;
@@ -1238,8 +1292,9 @@ fn hostDrawSortedCached(row: []const f32, order: []const u32, exp_prefix: []cons
         }
         kept = n;
     }
-    if (min_p > 0 and m > -std.math.inf(f32)) {
-        const lmp: f32 = @log(min_p);
+    const q = effectiveMinP(min_p);
+    if (kept > 1 and q > 0 and m > -std.math.inf(f32)) {
+        const lmp: f32 = @log(q);
         var n: usize = 0;
         while (n < kept and val(row, inv_t, order[n]) - m >= lmp) n += 1;
         kept = n;
@@ -1262,7 +1317,7 @@ fn hostDrawSortedCached(row: []const f32, order: []const u32, exp_prefix: []cons
             runner = i;
         }
     }
-    return .{ .id = id orelse 0, .second = runner, .gap = best - second, .nucleus_margin = margin, .kept = kept };
+    return .{ .id = id orelse hostFallbackId(row), .second = runner, .gap = best - second, .nucleus_margin = margin, .kept = kept };
 }
 
 fn hostDrawSorted(row: []const f32, order: []const u32, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key: [2]u32) HostDraw {
@@ -1276,7 +1331,7 @@ fn hostDrawSorted(row: []const f32, order: []const u32, temperature: f32, top_p:
     var kept: usize = if (top_k > 0 and top_k < row.len) top_k else row.len;
     var margin: f64 = std.math.inf(f64);
     const m = val(row, inv_t, order[0]);
-    if (top_p < 1.0 and m > -std.math.inf(f32)) {
+    if (kept > 1 and top_p < 1.0 and m > -std.math.inf(f32)) {
         var z: f64 = 0;
         for (order[0..kept]) |i| z += @exp(@as(f64, val(row, inv_t, i)) - m);
         const pz = @as(f64, @max(top_p, std.math.floatMin(f32))) * z;
@@ -1290,8 +1345,9 @@ fn hostDrawSorted(row: []const f32, order: []const u32, temperature: f32, top_p:
         }
         kept = n;
     }
-    if (min_p > 0 and m > -std.math.inf(f32)) {
-        const lmp: f32 = @log(min_p);
+    const q = effectiveMinP(min_p);
+    if (kept > 1 and q > 0 and m > -std.math.inf(f32)) {
+        const lmp: f32 = @log(q);
         var n: usize = 0;
         while (n < kept and val(row, inv_t, order[n]) - m >= lmp) n += 1;
         kept = n;
@@ -1314,7 +1370,7 @@ fn hostDrawSorted(row: []const f32, order: []const u32, temperature: f32, top_p:
             runner = i;
         }
     }
-    return .{ .id = id orelse 0, .second = runner, .gap = best - second, .nucleus_margin = margin, .kept = kept };
+    return .{ .id = id orelse hostFallbackId(row), .second = runner, .gap = best - second, .nucleus_margin = margin, .kept = kept };
 }
 
 /// The rule on the host: `row` is the logits as f32, `order` is scratch of the row's length.
@@ -2307,5 +2363,163 @@ test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1
         try testing.expectEqual(@as(u32, 1), res[3]);
         try testing.expectEqual(@as(u32, 0), res[4]);
         try testing.expectEqual(@as(u32, 0), res[5]);
+    }
+}
+
+test "proof-anchored SamplerFilters: out-of-range min_p, zero-temp probs, invalid-row fallback, and k_one_draw" {
+    // Anchored to `proof/sampler-stop/SamplerFilters.lean`: `bad_min_singleton`, `minP_head`,
+    // `zero_draw`, `all_invalid`, `k_one_draw`, `tie_one`.
+    const sampler = @import("sampler.zig");
+    const a = testing.allocator;
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    // 1. Host pure checks (<1 ms): min_p > 1 / +inf / NaN, invalid-row fallback, k_one_draw.
+    {
+        const row01 = [_]f32{ 0.0, 1.0 };
+        var order2: [2]u32 = undefined;
+        // `bad_min_singleton` / `minP_head`: q > 1 clamps to 1.0 so max token (id 1) survives.
+        for ([_]f32{ 2.0, inf }) |q| {
+            const d = hostDraw(&row01, &order2, 1.0, 1.0, 0, q, .{ 3, 5 });
+            try testing.expectEqual(@as(u32, 1), d.id);
+            try testing.expectEqual(@as(usize, 1), d.kept);
+        }
+        // NaN min_p disables min_p (keeps all finite entries).
+        const d_nan = hostDraw(&row01, &order2, 1.0, 1.0, 0, nan, .{ 3, 5 });
+        try testing.expectEqual(@as(usize, 2), d_nan.kept);
+
+        // `all_invalid` / fallback: suppressed `-inf` id 0 must not win while an unsuppressed token exists.
+        const sup0_nan1 = [_]f32{ -inf, nan };
+        try testing.expectEqual(@as(u32, 1), hostDraw(&sup0_nan1, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
+        const nan0_sup1 = [_]f32{ nan, -inf };
+        try testing.expectEqual(@as(u32, 0), hostDraw(&nan0_sup1, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
+        const sup0_underflow1 = [_]f32{ -inf, -1e38 };
+        try testing.expectEqual(@as(u32, 1), hostDraw(&sup0_underflow1, &order2, 0.05, 1.0, 0, 0, .{ 1, 2 }).id);
+        const all_sup = [_]f32{ -inf, -inf };
+        try testing.expectEqual(@as(u32, 0), hostDraw(&all_sup, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
+
+        // `k_one_draw` + `tie_one`: top_k = 1 keeps only rank-0 (lowest id on tie) regardless of top_p/min_p.
+        const tied = [_]f32{ 5.0, 5.0 };
+        const d_k1 = hostDraw(&tied, &order2, 1.0, 0.5, 1, 2.0, .{ 7, 9 });
+        try testing.expectEqual(@as(u32, 0), d_k1.id);
+        try testing.expectEqual(@as(usize, 1), d_k1.kept);
+    }
+
+    // 2. GPU / MLX checks on tiny 2-4 element tensors (<1 ms).
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+
+    // `bad_min_singleton` / `minP_head` on MLX probsAtLastPos, probsAllPositions, and GPU sampler_draw.
+    {
+        const row01 = [_]f32{ 0.0, 1.0 };
+        const l3 = try mlx.newData(&row01, &[_]c_int{ 1, 1, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(l3);
+        for ([_]f32{ 2.0, inf, nan }) |q| {
+            const sp = sampler.SamplingParams{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = q };
+            const p_last = try sampler.probsAtLastPos(l3, sp, s);
+            defer _ = mlx.mlx_array_free(p_last);
+            const host_p = try sampler.proposalTestRead(a, p_last, 2, s);
+            defer a.free(host_p);
+            try testing.expect(std.math.isFinite(host_p[0]) and std.math.isFinite(host_p[1]));
+            try testing.expectApproxEqAbs(@as(f32, 1.0), host_p[0] + host_p[1], 1e-5);
+            if (q > 1.0) {
+                try testing.expectEqual(@as(f32, 0.0), host_p[0]);
+                try testing.expectApproxEqAbs(@as(f32, 1.0), host_p[1], 1e-5);
+            }
+        }
+        // Engine GPU draw with min_p = 2.0 keeps id 1 (never falls back to id 0).
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer @import("test_support.zig").restoreEngine(was);
+        const es = mlx.engine.stream();
+        const got_minp = try drawHost(a, es, &row01, 1, 2, .float32, 1.0, 1.0, 0, 2.0, &.{.{ 3, 5 }});
+        defer a.free(got_minp);
+        try testing.expectEqual(@as(u32, 1), got_minp[0]);
+
+        // `all_invalid` fallback on GPU `routed`: suppressed `-inf` id 0 loses to unsuppressed NaN / underflowed id 1.
+        const sup0_nan1 = [_]f32{ -inf, nan };
+        const got_nan = try drawHost(a, es, &sup0_nan1, 1, 2, .float32, 1.0, 1.0, 0, 0, &.{.{ 1, 2 }});
+        defer a.free(got_nan);
+        try testing.expectEqual(@as(u32, 1), got_nan[0]);
+
+        const sup0_uf1 = [_]f32{ -inf, -1e38 };
+        const got_uf = try drawHost(a, es, &sup0_uf1, 1, 2, .float32, 0.05, 1.0, 0, 0, &.{.{ 1, 2 }});
+        defer a.free(got_uf);
+        try testing.expectEqual(@as(u32, 1), got_uf[0]);
+
+        // GPU `routed` rejects +inf temperature cleanly.
+        const l2 = try mlx.newData(&row01, &[_]c_int{ 1, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(l2);
+        try testing.expectError(error.SamplerDrawUnsupported, routed(l2, inf, 1.0, 0, 0, &.{.{ 1, 2 }}, es));
+
+        // `k_one_draw` on GPU `routed`: top_k = 1 with top_p = 0.5 and min_p = 2.0 picks id 1 on [0, 1] and id 0 on [5, 5].
+        const got_k1 = try drawHost(a, es, &row01, 1, 2, .float32, 1.0, 0.5, 1, 2.0, &.{.{ 7, 9 }});
+        defer a.free(got_k1);
+        try testing.expectEqual(@as(u32, 1), got_k1[0]);
+        const tied = [_]f32{ 5.0, 5.0 };
+        const got_tie = try drawHost(a, es, &tied, 1, 2, .float32, 1.0, 0.5, 1, 2.0, &.{.{ 7, 9 }});
+        defer a.free(got_tie);
+        try testing.expectEqual(@as(u32, 0), got_tie[0]);
+
+        // GPU `rejectionVerdict`: suppressed `-inf` id 0 vs unsuppressed NaN id 1 rejects draft 0 and picks 1,
+        // and bonus row with min_p = 2.0 keeps max id 1 (using V=8 to reuse cached PSO).
+        {
+            const scope = mlx.engine.enter(es);
+            defer scope.end();
+            const v_rows = [_]f32{
+                -inf, nan, -inf, -inf, -inf, -inf, -inf, -inf,
+                0.0,  1.0, -inf, -inf, -inf, -inf, -inf, -inf,
+            };
+            const d_rows = [_]f32{ -inf, nan, -inf, -inf, -inf, -inf, -inf, -inf };
+            const v_arr = try mlx.newData(&v_rows, &[_]c_int{ 2, 8 }, .float32);
+            defer _ = mlx.mlx_array_free(v_arr);
+            const d_arr = try mlx.newData(&d_rows, &[_]c_int{ 1, 8 }, .float32);
+            defer _ = mlx.mlx_array_free(d_arr);
+            const rkeys = [_][6]u32{ .{ 1, 2, 3, 4, 5, 6 }, .{ 7, 8, 9, 10, 11, 12 } };
+            const out_arr = try rejectionVerdict(v_arr, d_arr, &.{ 0, 0 }, 1, 1.0, 1.0, 0, 2.0, &rkeys, es);
+            defer _ = mlx.mlx_array_free(out_arr);
+            try mlx.check(mlx.mlx_array_eval(out_arr));
+            const res = try mlx.hostResult(u32, out_arr, null);
+            try testing.expectEqual(@as(u32, 0), res[0]); // draft 0 (suppressed) rejected
+            try testing.expectEqual(@as(u32, 1), res[1]); // fallback selects unsuppressed id 1
+            try testing.expectEqual(@as(u32, 0), res[2]); // bonus row
+            try testing.expectEqual(@as(u32, 1), res[3]); // min_p=2.0 clamped to 1.0 keeps max id 1
+        }
+    }
+
+    // `zero_draw` / `zero_greedy`: direct stochastic prob helpers guard temperature <= 0 / NaN (no 0/0 or 1/0).
+    {
+        const row01 = [_]f32{ 0.0, 1.0 };
+        const l3 = try mlx.newData(&row01, &[_]c_int{ 1, 1, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(l3);
+        for ([_]f32{ 0.0, -1.0, 0.005, nan }) |temp| {
+            const sp = sampler.SamplingParams{ .temperature = temp, .top_p = 0.9, .top_k = 2, .min_p = 0.1 };
+            const p_all = try sampler.probsAllPositions(l3, sp, s);
+            defer _ = mlx.mlx_array_free(p_all);
+            const h_all = try sampler.proposalTestRead(a, p_all, 2, s);
+            defer a.free(h_all);
+            try testing.expectEqual(@as(f32, 0.0), h_all[0]);
+            try testing.expectApproxEqAbs(@as(f32, 1.0), h_all[1], 1e-5);
+
+            const p_last = try sampler.probsAtLastPos(l3, sp, s);
+            defer _ = mlx.mlx_array_free(p_last);
+            const h_last = try sampler.proposalTestRead(a, p_last, 2, s);
+            defer a.free(h_last);
+            try testing.expectEqual(@as(f32, 0.0), h_last[0]);
+            try testing.expectApproxEqAbs(@as(f32, 1.0), h_last[1], 1e-5);
+        }
+
+        // `k_one_draw` on MLX `probsAtLastPos` matches `applyTopK(1)` with top_p < 1 and min_p > 0.
+        const tied = [_]f32{ 5.0, 5.0 };
+        const lt3 = try mlx.newData(&tied, &[_]c_int{ 1, 1, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(lt3);
+        const p_k1 = try sampler.probsAtLastPos(lt3, .{ .temperature = 1.0, .top_k = 1, .top_p = 0.5, .min_p = 2.0 }, s);
+        defer _ = mlx.mlx_array_free(p_k1);
+        const h_k1 = try sampler.proposalTestRead(a, p_k1, 2, s);
+        defer a.free(h_k1);
+        try testing.expectApproxEqAbs(@as(f32, 1.0), h_k1[0], 1e-5);
+        try testing.expectEqual(@as(f32, 0.0), h_k1[1]);
     }
 }
