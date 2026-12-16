@@ -12,6 +12,7 @@ const completions = @import("completions.zig");
 const stream_pump = @import("stream_pump.zig");
 const generation_stream = @import("generation_stream.zig");
 const scheduler_mod = @import("scheduler.zig");
+const slot_outcome = @import("slot_outcome.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const model = @import("model.zig");
@@ -426,7 +427,7 @@ fn drive(req: *Req) void {
     var perf_buf: [160]u8 = undefined;
     const perf = generation_stream.formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
     log.info("  <- {d}+{d} tokens to the host [{s}] [{s}] req={d}\n", .{ ts.prompt_tokens, ts.completion_tokens, perf, ts.finish_reason, job.request_id });
-    if (!req.prefilled.load(.monotonic) and !ts.cancelled) _ = prefilled(req, sub.slot, job.prompt_ids.len);
+    if (!req.prefilled.load(.monotonic) and !ts.cancelled) stopped = prefilled(req, sub.slot, job.prompt_ids.len);
     const stats: abi.Stats = .{
         .rounds = sub.slot.spec_totals.rounds,
         .drafted = sub.slot.spec_totals.drafted,
@@ -444,8 +445,9 @@ fn drive(req: *Req) void {
 }
 
 fn prefilled(req: *Req, slot: *const scheduler_mod.Slot, prompt_len: usize) bool {
-    const n = generation_stream.PrefillNumbers.finalOf(slot, prompt_len);
-    const stop = req.emit(.{ .kind = .prefilled, .prompt_tokens = @intCast(n.total), .cached = @intCast(n.cache) }) == .stop;
+    const total: u32 = if (slot.prompt_tokens > 0) slot.prompt_tokens else @intCast(prompt_len);
+    const cached: u32 = if (slot.prompt_tokens > 0) slot_outcome.settledCachedTokens(slot) else @min(slot.cached_tokens, total);
+    const stop = req.emit(.{ .kind = .prefilled, .prompt_tokens = total, .cached = cached }) == .stop;
     req.prefilled.store(true, .release);
     return stop;
 }
@@ -559,4 +561,36 @@ test "engine dylib: a request that needs logprobs, grammar or an image is refuse
     const prompt = [_]u32{1};
     try testing.expect(abi.refusal(caps, abi.needs(&.{ .prompt = .of(&prompt), .max_tokens = 1, .sampling = .{ .repeat_penalty = 1.1 } })) == null);
     try testing.expectEqualStrings("Caps.logprobs is not declared by this engine for this model", abi.refusal(caps, abi.needs(&.{ .prompt = .of(&prompt), .max_tokens = 1, .logprobs = 1 })).?.why.slice());
+}
+
+test "engine dylib: prefilled reports settled cached tokens even when prefill_progress.cache is zero" {
+    const Capture = struct {
+        prompt_tokens: u32 = 0,
+        cached: u32 = 0,
+        ret: abi.Action = .go,
+        fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.prompt_tokens = ev.prompt_tokens;
+            self.cached = ev.cached;
+            return self.ret;
+        }
+    };
+    var cap: Capture = .{ .ret = .stop };
+    var req: Req = .{
+        .id = 7,
+        .sink = .{ .ctx = &cap, .event = &Capture.onEvent },
+        .prompt = &.{},
+        .eos = &.{},
+        .max_tokens = 4,
+        .sampling = .{},
+        .no_drafts = false,
+    };
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, testing.allocator, scheduler_mod.testSlotModel());
+    slot.prompt_tokens = 128;
+    slot.cached_tokens = 96;
+    slot.prefill_progress = .{}; // metrics/observe off in hosted mode
+    try testing.expect(prefilled(&req, &slot, 128));
+    try testing.expect(req.prefilled.load(.acquire));
+    try testing.expectEqual(@as(u32, 128), cap.prompt_tokens);
+    try testing.expectEqual(@as(u32, 96), cap.cached);
 }

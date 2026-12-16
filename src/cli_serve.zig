@@ -393,7 +393,7 @@ pub fn prepareServeEnv(
     }
     server_state.loop_flag = launch.loop;
     effort_mod.think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
-    model_settings_mod.loadEffortTables(allocator, io);
+    if (!hosted) model_settings_mod.loadEffortTables(allocator, io);
     if (launch.prompt) |text| {
         env.prompt_body = try cli_mod.buildPromptBody(allocator, text, launch.run_opts.think, .{
             .max_tokens = launch.max_tokens,
@@ -410,7 +410,7 @@ pub fn prepareServeEnv(
         prompt_client = &env.prompt_state.?;
     }
 
-    try resolveDefaultModelsRoot(allocator, io, env, launch, use_default_models_root);
+    if (!hosted) try resolveDefaultModelsRoot(allocator, io, env, launch, use_default_models_root);
 
     // `sushi run` on a TTY quiets logs to warn (unless --log-level was
     // given) BEFORE the models-root scan below — discovery's per-directory
@@ -1075,4 +1075,60 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root_flag.?);
     }
+}
+
+test "cli_serve: hosted prepareServeEnv ignores ~/.sushi/model-settings.json prefix-cache budgets" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "home/.sushi");
+    try tmp.dir.createDirPath(io, "pack");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.sushi/model-settings.json",
+        .data = "{\"server\":{\"hf_cache\":true,\"prefix_cache_disk_gb\":42,\"prefix_cache_mem_gb\":7.5,\"max_concurrent\":9}}",
+    });
+
+    const new_home = try std.fmt.allocPrintSentinel(a, "{s}/home", .{base}, 0);
+    defer a.free(new_home);
+    const pack_dir = try std.fmt.allocPrint(a, "{s}/pack", .{base});
+    defer a.free(pack_dir);
+
+    const old_home = if (std.c.getenv("HOME")) |p| try std.fmt.allocPrintSentinel(a, "{s}", .{std.mem.span(p)}, 0) else null;
+    defer {
+        if (old_home) |oh| {
+            _ = setenv("HOME", oh.ptr, 1);
+            a.free(oh);
+        } else _ = unsetenv("HOME");
+    }
+    _ = setenv("HOME", new_home.ptr, 1);
+
+    const prev_disk = server_state.serverDiskCacheGb();
+    const prev_ram = server_state.serverRamCacheTenths();
+    const prev_mc = server_state.maxConcurrentFile();
+    defer {
+        server_state.setServerDiskCacheGb(prev_disk);
+        server_state.setServerRamCacheTenths(prev_ram);
+        server_state.setMaxConcurrentFile(prev_mc);
+    }
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+    server_state.setMaxConcurrentFile(null);
+
+    var env: ServeEnv = .{};
+    defer env.deinit(a);
+    var launch: cli_flags.LaunchArgs = .{};
+    launch.serve_mode = true;
+    launch.model_dir = pack_dir;
+    launch.log_file_arg = "none";
+    var repl_after = false;
+
+    try prepareServeEnv(a, io, &env, &launch, null, false, null, true, true, &repl_after);
+    try std.testing.expectEqual(@as(?u32, null), server_state.serverDiskCacheGb());
+    try std.testing.expectEqual(@as(?u32, null), server_state.serverRamCacheTenths());
+    try std.testing.expectEqual(@as(?u32, null), server_state.maxConcurrentFile());
+    try std.testing.expect(env.discovery_storage == null);
 }
