@@ -1985,7 +1985,8 @@ fn attnInWideShared(sc: *Scope, ly: *const Layer, h: A) !?[2]A {
 /// The attention input's projections: wq_a, wkv and (none past the stacked bank) a ratio-1 compressor's wkv, from one
 /// launch at decode widths.
 fn attnIn(sc: *Scope, ly: *const Layer, h: A, max_rows: usize) ![3]A {
-    if (ly.in_shared) |sh| if (dim(h, 0) <= max_rows) {
+    const shared_max = @min(max_rows, @as(usize, @intCast(exl3.project_rows.rowsMax(sc.rows))));
+    if (ly.in_shared) |sh| if (dim(h, 0) <= shared_max) {
         var outs: [3]A = .{ none, none, none };
         try w_mod.sharedApply(sc, sh, ly.wq_a.stq.?.dec, h, outs[0..sh.count]);
         return outs;
@@ -2001,7 +2002,8 @@ fn attnIn(sc: *Scope, ly: *const Layer, h: A, max_rows: usize) ![3]A {
 /// The attention input's projections in exact `.float32` (for `.trainer` LoRA): stacked `in_shared` in one
 /// BF16-in -> FP32-out launch at decode widths, or individual `applyF32Out` launches past `max_rows` / non-STQ.
 fn attnInF32(sc: *Scope, ly: *const Layer, h: A, max_rows: usize) ![3]A {
-    if (ly.in_shared) |sh| if (dim(h, 0) <= max_rows) {
+    const shared_max = @min(max_rows, @as(usize, @intCast(exl3.project_rows.rowsMax(sc.rows))));
+    if (ly.in_shared) |sh| if (dim(h, 0) <= shared_max) {
         var outs: [3]A = .{ none, none, none };
         try w_mod.sharedApplyF32Out(sc, sh, ly.wq_a.stq.?.dec, h, outs[0..sh.count]);
         return outs;
@@ -2046,6 +2048,7 @@ fn qLoraRms(sc: *Scope, base: A, h: A, p: w_mod.LoraPair, q_norm: A, eps: f32, d
 /// `attnIn` with its first output through `q_norm`: the query's low-rank row, normed. At decode widths the stacked
 /// launch's finish norms it, one dispatch for the two.
 pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usize) ![3]A {
+    const shared_max = @min(max_rows, @as(usize, @intCast(exl3.project_rows.rowsMax(sc.rows))));
     // An adapted wq_a's delta lands before q_norm, so the stacked launch's fused norm is skipped;
     // instead `loraUpAddRmsNorm` fuses wq_a's LoRA up-add and q_norm into 1 Metal dispatch.
     if (ly.lora) |ll| if (ll.attnIn()) {
@@ -2066,7 +2069,7 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
                 in[0] = try sc.keep(try loop_ops.loraUpAddRmsNorm(sc.s, base_in[0], mid_q, pq.b, pq.scale, pq.round, ly.q_norm, ctx.cfg.eps, dt));
                 in[1] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base_in[1], mid_kv, pkv.b, pkv.scale, pkv.round, dt));
                 if (base_in[2].ctx != null) in[2] = try sc.share(base_in[2]);
-            } else if (ly.in_shared != null and dim(h, 0) <= max_rows) {
+            } else if (ly.in_shared != null and dim(h, 0) <= shared_max) {
                 var bsc = sc.child();
                 defer bsc.deinit();
                 const base_in = try attnInF32(&bsc, ly, h, max_rows);
@@ -2102,7 +2105,7 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
         const active_q: ?w_mod.LoraPair = if (ll.q) |p| (if (!p.zero and p.scale != 0.0) p else null) else null;
         const q_tr = if (active_q) |p| p.round == .trainer else false;
         const kv_tr = if (ll.kv) |p| (!p.zero and p.scale != 0.0 and p.round == .trainer) else false;
-        if ((q_tr or kv_tr) and ly.in_shared != null and dim(h, 0) <= max_rows) {
+        if ((q_tr or kv_tr) and ly.in_shared != null and dim(h, 0) <= shared_max) {
             var bsc = sc.child();
             defer bsc.deinit();
             const base_in = try attnInF32(&bsc, ly, h, max_rows);
@@ -2140,7 +2143,7 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
         in[1] = try w_mod.loraSite(sc, &ly.wkv, h, in[1], ll.kv);
         return in;
     };
-    if (ly.in_shared) |sh| if (dim(h, 0) <= max_rows) {
+    if (ly.in_shared) |sh| if (dim(h, 0) <= shared_max) {
         var outs: [3]A = .{ none, none, none };
         const norm: exl3.project_rows.Norm = .{ .w = ly.q_norm, .eps = try kernels.hcEps(sc, ctx.cfg.eps, ctx.cfg.hc_eps), .cols = sh.cols[1] };
         if (try exl3.linear.linearSharedNormed(sc.s, h, sh, ly.wq_a.stq.?.dec, outs[0..sh.count], .{ .rows = sc.rows }, norm)) {

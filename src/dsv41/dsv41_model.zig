@@ -466,11 +466,13 @@ pub const Model = struct {
         };
     }
 
-    /// The most requests one joined forward takes on this GPU: `64` on NAX (`1..16` bit-exact BF16 NAX, `17..64`
-    /// `projectRowsI8` in one or two tiles) and `16` on SIMD (`1..8` bit-exact scalar
-    /// `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime cap field so uninitialized-model unit tests remain valid.
+    /// The most rows one joined forward takes on this GPU: `JOINED_NARROW_ROWS` (192) on NAX (`1..16` BF16 NAX,
+    /// `17..64` `projectRowsI8`, `65..192` dense GEMM + sorted NAX MoE) and `16` on SIMD. Reads no runtime cap field
+    /// so uninitialized-model unit tests remain valid.
     pub fn maxJoinedRows(self: *const Model) usize {
-        return @intCast(exl3.project_rows.rowsMax(self.rowsOf(.rows)));
+        const mode = self.rowsOf(.rows);
+        if (mode.i8_row32 and exl3.kernels.gemmNaxOn()) return w_mod.JOINED_NARROW_ROWS;
+        return @intCast(exl3.project_rows.rowsMax(mode));
     }
 
     /// The live joined-row ceiling for this load: `maxJoinedRows()` on resident loads, or `joined_rows_cap` on streamed

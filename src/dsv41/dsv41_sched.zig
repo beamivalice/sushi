@@ -47,7 +47,7 @@ pub const single_request_streamed_one_row: bool = true;
 
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
     const c = config.dsv41;
-    return sched.joinedCoolerRows(.{
+    var r = sched.joinedCoolerRows(.{
         .expert_resident = config.expert_resident,
         .experts = if (c) |d| d.experts else 0,
         .top_k = if (c) |d| d.top_k else 0,
@@ -60,6 +60,12 @@ pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
         .streamed_why = "its routed experts stream from SSD (the expert cache is one request's working set)",
         .mlx_why = "its decode runs on MLX",
     });
+    const exl3 = @import("sushi_exl3");
+    const w_mod = @import("dsv41_weights.zig");
+    if (config.expert_resident and r.rows > 1 and !w_mod.exact_matmul and exl3.kernels.gemmNaxOn()) {
+        r.rows = w_mod.JOINED_NARROW_ROWS;
+    }
+    return r;
 }
 
 /// The rows the load joins; 1 for a streamed load.
@@ -176,7 +182,7 @@ const cost_policy: group_policy.CostPolicy = .{
     // A short verify can spread fixed overhead over just a few extra rows.
     // Limit its slope sample to 1.5x the larger of the prior and learned slope
     // so repeated slow rounds can still raise the break-even probability.
-    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0, .outlier_cap_mult = 1.5 },
+    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0, .outlier_cap_mult = 1.5, .moe_row_decay = 378.0 / 384.0, .moe_floor_frac = 0.15 },
     .streamed = .{
         .base_ms = 35.0,
         .row_ms = 5.0,
@@ -2430,15 +2436,17 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceili
     const testing = std.testing;
     const store_mod = @import("dsv41_store.zig");
 
-    // On matrix hardware, DSv4.1 joins up to `hwJoinedRowsMax()` total rows across at most that many
-    // concurrent slots (64 on NAX post the 64-slot port, 16 on SIMD); the compile-time capacity is 64.
+    // On matrix hardware, resident DSv4.1 joins up to `JOINED_NARROW_ROWS` (192) verify rows across at most
+    // `hwJoinedRowsMax()` (64) concurrent slots; on SIMD both stay at 16.
     {
         const scope = @import("sushi_exl3").device.forceMatrix(true);
         defer scope.end();
         var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true, .cooler = .{ .for_test = true } };
         cfg.dsv41 = try dsv41_config.releaseStqForTest();
         const hw = sched.hwJoinedRowsMax();
-        try testing.expectEqual(hw, coolerRows(&cfg).rows);
+        const w_mod = @import("dsv41_weights.zig");
+        const want_rows: usize = if (!w_mod.exact_matmul and @import("sushi_exl3").kernels.gemmNaxOn()) w_mod.JOINED_NARROW_ROWS else hw;
+        try testing.expectEqual(want_rows, coolerRows(&cfg).rows);
         try testing.expectEqual(@as(?usize, sched.hwJoinedRowsMax()), rowCap(&cfg));
         try testing.expectEqual(@as(usize, 64), store_mod.max_joined_slots);
         try testing.expectEqual(hw, store_mod.joinedSlotsCap());

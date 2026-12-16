@@ -895,6 +895,17 @@ pub fn recordGroupedVerdicts(
         try recordGroupedVerdictChecked(max_verdict_rows, cfg, Rounds, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, max_slots_cuts[0..n_max], masks, mode);
     }
 
+    // 1b. Max wide verifying slots (`(cap / v_max)` x `v_max` rows): covers full-block wide grouped rounds (e.g. 32 x 6 = 192).
+    if (v_max > 2) {
+        const n_wide = cap / v_max;
+        if (n_wide >= 2) {
+            @memset(max_slots_cuts[0..n_wide], v_max);
+            for ([_]GroupVerdictMode{ .sampled, .greedy, .mixed }) |mode| {
+                try recordGroupedVerdictChecked(max_verdict_rows, cfg, Rounds, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, max_slots_cuts[0..n_wide], masks, mode);
+            }
+        }
+    }
+
     // 2. Strictly ascending cuts `[2, 3, 4, ...]` up to `v_max`: each slot misses earlier scratch gaps.
     var asc_cuts: [max_verdict_rows]usize = undefined;
     const n_asc = fillAscendingCuts(cap, v_max, &asc_cuts);

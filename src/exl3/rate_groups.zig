@@ -2160,7 +2160,6 @@ pub fn sortedNaxArm(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx_ar
 }
 
 pub fn sortedNaxArmFor(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, expand: ?StreamExpand, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, finish_dt: mlx.mlx_dtype, use_i8: bool) policy.RaggedDecodeArm {
-    if (expand) |e| if (e.fp32) return .simd_decode;
     if (!routedNaxPrecheckFor(dp, rows, nslots, topk, limit, shared != null, gate != null, expand != null, use_i8)) return .simd_decode;
     const xdt = mlx.mlx_array_dtype(x);
     const shared_dtypes_ok = if (shared) |sh| blk: {
@@ -2944,7 +2943,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     defer _ = mlx.mlx_array_free(d);
     const finish_dt = out_dtype orelse mlx.mlx_array_dtype(x);
     if (expand) |e| {
-        return sorted_windows.finishSortedInverseSharedExpand(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, finish_dt, shared.?, e.x, e.post, e.comb);
+        return sorted_windows.finishSortedInverseSharedExpandWith(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, finish_dt, shared.?, e.x, e.post, e.comb, e.fp32);
     }
     if (shared) |sh| {
         return sorted_windows.finishSortedInverseShared(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, finish_dt, sh);

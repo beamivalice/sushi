@@ -43,7 +43,7 @@ pub const shape_bench: report.Bench = .{
     .what = "16..32 total rows split as N requests x width rows (16x1 plain decode vs 8x2, 4x4, 2x8, 1x16, 5x4, 8x3, 8x4 grouped verify) with per-round KV rollback, isolating per-request KV/attention setup vs per-row compute",
     .unit = .ms,
     .steps = 100,
-    .axes = &.{.{ .name = "shape", .values = &.{ "16x1", "8x2", "4x4", "2x8", "1x16", "5x4", "8x3", "8x4" }, .numeric = false }},
+    .axes = &.{.{ .name = "shape", .values = &.{ "16x1", "8x2", "4x4", "2x8", "1x16", "5x4", "8x3", "8x4", "32x1", "16x4", "32x2", "16x6", "32x4", "32x6" }, .numeric = false }},
     .arms = &.{"forward"},
     .ref = "forward",
     .opts = &.{
@@ -132,7 +132,7 @@ fn solo(xfm: *Trunk, req: *dsv.Request, ids: []const u32) !mlx.mlx_array {
     return xfm.forwardWith(&ctx, input);
 }
 
-const max_total_rows: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
+const max_total_rows: usize = @intCast(@import("sushi_exl3").policy.NAX_WIDE_JOINED_MAX);
 
 const Sample = struct {
     xfm: *Trunk,
@@ -192,7 +192,7 @@ const Sample = struct {
         if (self.use_solo_at_one and self.n_reqs == 1 and self.width == 1) {
             return solo(self.xfm, &self.reqs[0], ids[0..1]);
         }
-        var segs: [16]dsv_fwd.Seg = undefined;
+        var segs: [store.max_joined_slots]dsv_fwd.Seg = undefined;
         for (self.reqs[0..self.n_reqs], segs[0..self.n_reqs], 0..) |*req, *sg, i| {
             sg.* = .{ .request = req, .ids = ids[i * self.width ..][0..self.width] };
         }
@@ -399,7 +399,7 @@ fn runRung(
     defer a.free(dummy_ids);
     @memset(dummy_ids, 0);
 
-    var reqs: [16]dsv.Request = @splat(.{});
+    var reqs: [store.max_joined_slots]dsv.Request = @splat(.{});
     defer for (reqs[0..n_reqs]) |*req| req.deinit();
     defer {
         for (snap_buf) |*sl| dsv_snap.freeSlot(sl);
@@ -538,7 +538,7 @@ fn parseShape(v: []const u8) !struct { n: usize, w: usize } {
     const x = std.mem.indexOfScalar(u8, v, 'x') orelse return error.BadOpt;
     const n = try std.fmt.parseUnsigned(usize, v[0..x], 10);
     const w = try std.fmt.parseUnsigned(usize, v[x + 1 ..], 10);
-    const max_total: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
+    const max_total: usize = @intCast(@import("sushi_exl3").policy.NAX_WIDE_JOINED_MAX);
     if (n == 0 or w == 0 or n > @import("dsv41_store.zig").max_joined_slots or n * w > max_total) return error.Dsv41RowsWidth;
     return .{ .n = n, .w = w };
 }

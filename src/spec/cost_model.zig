@@ -65,6 +65,11 @@ pub const CostPriors = struct {
     /// transient 1-2 round SSD cold-miss spikes via a 5-sample rolling median and caps single-round upward
     /// slope updates at `max(current_slope, prior_row_ms) * outlier_cap_mult`.
     outlier_cap_mult: f64 = 0.0,
+    /// Optional coupon-collector per-row MoE bandwidth saturation decay (`1 - top_k / n_experts`, e.g. `378/384`).
+    /// `1.0` (default) preserves the exact linear model; `< 1.0` models sublinear expert activation at high `M`.
+    moe_row_decay: f64 = 1.0,
+    /// Non-saturating marginal cost floor fraction (`dense + attn + RDMA`) when `moe_row_decay < 1.0`.
+    moe_floor_frac: f64 = 0.15,
 
     pub fn toSolo(self: CostPriors) SoloCostPriors {
         return SoloCostPriors.fromGroup(self);
@@ -309,6 +314,8 @@ pub const GroupCost = struct {
     plain_row_drift: f64 = CostPolicy.default.plain_row_drift,
     /// Active upward outlier winsorization multiplier (`0` disables median + winsorization + excess-fill stripping).
     outlier_cap_mult: f64 = CostPolicy.default.resident.outlier_cap_mult,
+    moe_row_decay: f64 = CostPolicy.default.resident.moe_row_decay,
+    moe_floor_frac: f64 = CostPolicy.default.resident.moe_floor_frac,
     finish_ms: f64 = 0,
     row_samples: u32 = 0,
     plain_ms: [max_rows + 1]f64 = @splat(0),
@@ -353,6 +360,8 @@ pub const GroupCost = struct {
             .cliff_rows = p.cliff_rows,
             .plain_row_drift = p.plain_row_drift orelse policy.plain_row_drift,
             .outlier_cap_mult = p.outlier_cap_mult,
+            .moe_row_decay = p.moe_row_decay,
+            .moe_floor_frac = p.moe_floor_frac,
             .wide_row_ms = p.row_ms,
         };
     }
@@ -365,12 +374,37 @@ pub const GroupCost = struct {
         return self.row_samples > 0 or self.wide_samples > 0;
     }
 
-    /// Marginal per-row acceptance breakeven `q_min = (n / plainAt(n)) * row_ms`.
+    /// Marginal cost (ms) of adding row `m` (0-indexed) under a coupon-collector MoE saturation curve.
+    pub fn marginalRowCost(slope: f64, row_decay: f64, floor_frac: f64, m: usize) f64 {
+        if (!std.math.isFinite(slope) or slope <= 0.0) return 0.0;
+        if (!std.math.isFinite(row_decay) or row_decay >= 1.0 or row_decay <= 0.0) return slope;
+        const fl = if (std.math.isFinite(floor_frac)) std.math.clamp(floor_frac, 0.0, 1.0) else 0.15;
+        return slope * (fl + (1.0 - fl) * std.math.pow(f64, row_decay, @floatFromInt(m)));
+    }
+
+    pub fn marginalRowMs(self: *const GroupCost, m: usize) f64 {
+        return marginalRowCost(self.row_ms, self.moe_row_decay, self.moe_floor_frac, m);
+    }
+
+    /// Effective saturating extra-row weight between `n` and `total_rows` (`== total_rows - n` when `moe_row_decay == 1.0`).
+    pub fn effExtraRows(self: *const GroupCost, n: usize, total_rows: usize) f64 {
+        if (total_rows <= n) return 0.0;
+        const raw: f64 = @floatFromInt(total_rows - n);
+        if (!std.math.isFinite(self.moe_row_decay) or self.moe_row_decay >= 1.0 or self.moe_row_decay <= 0.0) return raw;
+        const fl = if (std.math.isFinite(self.moe_floor_frac)) std.math.clamp(self.moe_floor_frac, 0.0, 1.0) else 0.15;
+        const d_n = std.math.pow(f64, self.moe_row_decay, @floatFromInt(n));
+        const d_m = std.math.pow(f64, self.moe_row_decay, @floatFromInt(total_rows));
+        const geom = (d_n - d_m) / (1.0 - self.moe_row_decay);
+        return @max(1e-3, fl * raw + (1.0 - fl) * geom);
+    }
+
+    /// Marginal per-row acceptance breakeven `q_min = (n / plainAt(n)) * marginalRowMs(n)`.
     pub fn minRowAcceptProb(self: *const GroupCost, n: usize) f64 {
         if (n == 0 or n > max_rows) return 0.0;
         const base = self.plainAt(n);
-        if (!std.math.isFinite(base) or base <= 0.0 or !std.math.isFinite(self.row_ms) or self.row_ms <= 0.0) return 0.0;
-        return (@as(f64, @floatFromInt(n)) / @max(base, 1e-3)) * self.row_ms;
+        const marg = self.marginalRowMs(n);
+        if (!std.math.isFinite(base) or base <= 0.0 or !std.math.isFinite(marg) or marg <= 0.0) return 0.0;
+        return (@as(f64, @floatFromInt(n)) / @max(base, 1e-3)) * marg;
     }
 
     pub fn pushWindowOrderStat(buf: *[outlier_window]f64, len: *u8, idx: *u8, sample: f64, lower_quartile: bool) f64 {
@@ -530,7 +564,7 @@ pub const GroupCost = struct {
         const extra_rows = total_rows - n;
         const sparse = self.policy.guard_sparse_verify and extra_rows < minDenseExtraRows(n);
         const base_n = self.plainAt(n);
-        const extra: f64 = @floatFromInt(extra_rows);
+        const extra: f64 = self.effExtraRows(n, total_rows);
         if (sparse) {
             if (extra_rows < 2 or self.row_ms <= self.prior_row_ms or (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows)) return;
             const raw_sample = std.math.clamp((verify_only_ms - base_n) / extra, 0.05, 80.0);
@@ -661,7 +695,7 @@ pub const GroupCost = struct {
 
     pub fn expectedMs(self: *const GroupCost, n: usize, total_rows: usize) f64 {
         const base = self.plainAt(n);
-        const extra: f64 = @floatFromInt(total_rows -| n);
+        const extra: f64 = self.effExtraRows(n, total_rows);
         if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
             return base + self.cliff_ms + self.wide_row_ms * extra;
         }

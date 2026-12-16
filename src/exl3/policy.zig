@@ -21,6 +21,8 @@ pub const ROWS_SMAT_MAX: c_int = ROWS_NAX_BF16_MAX;
 /// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16
 /// fallback, `33..64` as 2-4 chunks of the same arms; mlx-serve #1673 64-slot port). Non-NAX keeps `ROWS_SMAT_MAX`.
 pub const NAX_ROWS_MAX: c_int = 64;
+/// Maximum joined verify rows served on NAX hardware via sorted MoE + dense GEMM (`32x6 = 192`).
+pub const NAX_WIDE_JOINED_MAX: c_int = 192;
 /// Minimum rows for redirecting narrow ragged MoE decode onto the sorted BF16 NAX GEMM arm
 /// (strictly above `PROJECT_ROWS_MAX` so `1..8`-row BF16 verify blocks keep SIMD decode exactness).
 pub const ROUTED_NAX_MIN_ROWS: c_int = PROJECT_ROWS_MAX + 1;
@@ -612,7 +614,7 @@ pub fn routedNaxPrefillOn(
     if (mode == .ungated_fused and overrides.shared_nax_off) return false;
     if (geo.prefill_only or !tileMajorAdmitted(geo, overrides.funnel_off)) return false;
     const max_rows: c_int = switch (mode) {
-        .none => NAX_ROWS_MAX,
+        .none => NAX_WIDE_JOINED_MAX,
         .ungated_fused => @intCast(DECODE_ROWS_MAX),
         .gated_rider => unreachable,
     };
@@ -645,7 +647,7 @@ pub fn routedNaxI8PrefillOn(
     if (mode == .ungated_fused and overrides.shared_nax_off) return false;
     if (geo.prefill_only or !tileMajorAdmitted(geo, overrides.funnel_off)) return false;
     const max_rows: c_int = switch (mode) {
-        .none => NAX_ROWS_MAX,
+        .none => NAX_WIDE_JOINED_MAX,
         .ungated_fused => @intCast(DECODE_ROWS_MAX),
         .gated_rider => unreachable,
     };
@@ -1571,10 +1573,10 @@ test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware
     const g_wide8: Geometry = .{ .hidden = 5120, .inter = 1536, .experts = 256, .topk = 8, .tile_major = true };
     const g_wide6: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
 
-    // Row and slot crossover thresholds on matrix-unit GPUs (.none up to NAX_ROWS_MAX=64, .ungated_fused up to 16).
-    for ([_]c_int{ 1, 4, 8, 9, 12, 16, 17, 24, 32, 33, 64, 65 }) |rows| {
-        try t.expectEqual(rows >= 9 and rows <= 64, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
-        try t.expectEqual(rows >= 12 and rows <= 64, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
+    // Row and slot crossover thresholds on matrix-unit GPUs (.none up to NAX_WIDE_JOINED_MAX=192, .ungated_fused up to 16).
+    for ([_]c_int{ 1, 4, 8, 9, 12, 16, 17, 24, 32, 33, 64, 65, 192, 193 }) |rows| {
+        try t.expectEqual(rows >= 9 and rows <= NAX_WIDE_JOINED_MAX, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
+        try t.expectEqual(rows >= 12 and rows <= NAX_WIDE_JOINED_MAX, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
         try t.expectEqual(rows >= 12 and rows <= 16, decodePolicy(.ungated_fused, g_wide8, rows, rows * 8, prof_m5_ultra, true, .{}).routed_nax_prefill);
         try t.expectEqual(rows == 16, decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{}).routed_nax_prefill);
         // On Class.d (64-core Ultra), sparse E=384 topk=6 stays on SIMD decode at rows=16 (96 < 128 slots).
@@ -1765,8 +1767,9 @@ test "exl3 policy: joined verify admits both routed geometries through 64 rows" 
             }
             try t.expect(!routedNaxPrefillOn(.none, geo, rows, slots, prof_m4_max, .{}));
         }
-        try t.expect(!routedNaxPrefillOn(.none, geo, 65, 65 * geo.topk, prof_m5_max, .{}));
-        try t.expect(!routedNaxPrefillOn(.none, geo, 65, 65 * geo.topk, prof_m5_ultra, .{}));
+        try t.expect(routedNaxPrefillOn(.none, geo, NAX_WIDE_JOINED_MAX, NAX_WIDE_JOINED_MAX * geo.topk, prof_m5_ultra, .{}));
+        try t.expect(!routedNaxPrefillOn(.none, geo, NAX_WIDE_JOINED_MAX + 1, (NAX_WIDE_JOINED_MAX + 1) * geo.topk, prof_m5_max, .{}));
+        try t.expect(!routedNaxPrefillOn(.none, geo, NAX_WIDE_JOINED_MAX + 1, (NAX_WIDE_JOINED_MAX + 1) * geo.topk, prof_m5_ultra, .{}));
     }
 }
 

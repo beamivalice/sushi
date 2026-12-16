@@ -802,6 +802,14 @@ const static_simd_specs_base = [_]KernelSpec{
         .fc_filter = common.capTopk,
     },
     .{
+        .name = "sushi_exl3_sorted_inverse_reduce_shared_expand_fp32",
+        .source_fn = srcReduceFc(sorted_windows.SORTED_INVERSE_SHARED_EXPAND_FP32_SOURCE, .shared_expand),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("inverse", common.fix(.uint32)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.fix(.float32)), common.inSlot("shared", common.par("SH")), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SH", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .fc_filter = common.capTopk,
+    },
+    .{
         .name = "sushi_exl3_down_reduce_shared_trellis",
         .header = project_rows.ROWS_HELPERS,
         .source_fn = srcReduceFc(shared_trellis.REDUCE_SOURCE, .shared_trellis),

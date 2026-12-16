@@ -651,7 +651,7 @@ pub fn joinedDecodeMoeRow(rows: usize, top_k: usize, rows_mode: exl3.project_row
     return rows > exl3.kernels.DECODE_ROWS_MAX and
         rows <= JOINED_NARROW_ROWS and
         rows_mode.i8_row32 and
-        rows * top_k <= @as(usize, @intCast(exl3.policy.DECODE_GROUP_MAX_SLOTS));
+        (exl3.kernels.gemmNaxOn() or rows * top_k <= @as(usize, @intCast(exl3.policy.DECODE_GROUP_MAX_SLOTS)));
 }
 
 /// Host-testable resolution of the EXL3 ragged MoE decode policy and arm selected by `stqRouted`

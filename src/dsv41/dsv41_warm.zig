@@ -396,7 +396,9 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
     var widths_buf: [store_mod.max_joined_slots]u32 = undefined;
     var drafts_buf: [store_mod.max_joined_slots]Draft = undefined;
     var warmed_k: [9]bool = @splat(false);
-    for (2..most + 1) |total_b| {
+    const dense_warm_max: usize = @min(most, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)));
+    var total_b: usize = 2;
+    while (total_b <= most) : (total_b = if (total_b < dense_warm_max) total_b + 1 else if (total_b < most) @min(most, total_b + 32) else most + 1) {
         const k: usize = @max(2, (total_b + block_max - 1) / @max(block_max, 1));
         if (k > req_cap) continue;
         if (k < warmed_k.len) warmed_k[k] = true;
@@ -450,7 +452,8 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
     if (most > req_cap and v_max >= 2) {
         var v_ids_full: [cfg_mod.ring_slack]u32 = @splat(t1);
         var accepteds: [store_mod.max_joined_slots]usize = @splat(0);
-        for (req_cap + 1..most + 1) |total_rows| {
+        var total_rows: usize = req_cap + 1;
+        while (total_rows <= most) : (total_rows = if (total_rows < dense_warm_max) total_rows + 1 else if (total_rows < most) @min(most, total_rows + 32) else most + 1) {
             const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
             if (k > req_cap) continue;
             for ([_]bool{ false, true }) |nax| {
