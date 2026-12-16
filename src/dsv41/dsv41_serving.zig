@@ -528,6 +528,20 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     try plan_list.appendSlice(m.gpa, base_plans);
     const moe_cut = sushi_exl3.policy.moeI8CutoverWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
     for (moe_cut) |cw| if (cw > 0) try plan_list.append(m.gpa, .{ cw, 0 });
+    if (expert_exl3_kernels.gemmNaxOn()) {
+        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
+        for (moe_bm32) |bw| {
+            if (bw == 0) continue;
+            var dup = false;
+            for (plan_list.items) |prev| {
+                if (prev[0] == bw and prev[1] == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) try plan_list.append(m.gpa, .{ bw, 0 });
+        }
+    }
     const plans = plan_list.items;
     const plan_api = @import("../tensor/plan/plan_api.zig");
     if (plan_api.dryWarmEligibleNow(m.onEngine(), m.plans != null, tp.on())) {

@@ -12,6 +12,7 @@ const log = @import("../log.zig");
 const load_clock = @import("../load_clock.zig");
 const io_mod = @import("../expert_io.zig");
 const io_util = @import("../io_util.zig");
+const expert_stats = @import("../expert_stats.zig");
 const quant = @import("../expert_quant.zig");
 const plan_mod = @import("../expert_plan.zig");
 const cache_mod = @import("cache.zig");
@@ -430,6 +431,18 @@ pub fn BulkFor(comptime Engine: type) type {
             self.async_task = task;
         }
 
+        /// Accounts SSD bytes read during load-time resident/warm-cache population separately from
+        /// runtime forward/prefetch reads and advances `self.read_reported` so the first forward does
+        /// not attribute load-time reads to `sushi:expert_stream_ssd_read_bytes_total` (#1104).
+        fn reportLoadReads(self: *Engine) void {
+            const total = self.fillStats().bytes_read;
+            const delta = total -| self.read_reported;
+            if (delta > 0) {
+                expert_stats.process.recordLoadRead(delta);
+                self.read_reported = total;
+            }
+        }
+
         fn awaitAsyncWarmCacheUntimed(self: *Engine) !void {
             const task = self.async_task orelse return;
             if (task.kind != .warm_cache) return;
@@ -442,6 +455,7 @@ pub fn BulkFor(comptime Engine: type) type {
             if (handled) {
                 try buildFullLayerResidentMaps(self);
                 self.warm_done_async = true;
+                reportLoadReads(self);
             }
         }
 
@@ -509,6 +523,7 @@ pub fn BulkFor(comptime Engine: type) type {
             if (try bulkFillGrouped(self, .warm_cache)) {
                 try preloadKeptScales(self);
                 try buildFullLayerResidentMaps(self);
+                reportLoadReads(self);
                 return;
             }
 
@@ -541,6 +556,7 @@ pub fn BulkFor(comptime Engine: type) type {
             }
             try preloadKeptScales(self);
             try buildFullLayerResidentMaps(self);
+            reportLoadReads(self);
         }
 
         fn finishResidentMaps(self: *Engine, bytes: u64, elapsed_ns: u64) !void {
@@ -548,6 +564,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 if (layer.grouped == null) continue;
                 try buildResidentMap(self, @intCast(li));
             }
+            reportLoadReads(self);
             const ms: u64 = elapsed_ns / std.time.ns_per_ms;
             log.info("[expert-stream] resident: read {d:.3} GB of routed experts in {d} ms; routes read no SSD\n", .{ @as(f64, @floatFromInt(bytes)) / 1e9, ms });
         }
@@ -579,6 +596,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 prepared.deinitImmediate();
                 try buildResidentMap(self, @intCast(li));
             }
+            reportLoadReads(self);
             const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
             log.info("[expert-stream] resident: read {d:.3} GB of routed experts in {d} ms; routes read no SSD\n", .{ @as(f64, @floatFromInt(self.fill_bytes_total - before)) / 1e9, ms });
         }

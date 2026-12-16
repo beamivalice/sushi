@@ -1218,6 +1218,8 @@ pub const ModelConfig = struct {
         tp_sum: ?[]const u8 = null,
         ordered_rs: ?[]const u8 = null,
         force_ring: ?[]const u8 = null,
+        wired_limit_mb: ?u64 = null,
+        wired_margin_gib: ?u64 = null,
     } = null;
 
     /// 128-bit digest of model architecture, quantization, and TP-relevant serving options exchanged
@@ -1243,6 +1245,17 @@ pub const ModelConfig = struct {
             const r2 = if (std.c.getenv("MLX_JACCL_RING")) |p| std.mem.eql(u8, std.mem.sliceTo(p, 0), "1") else false;
             break :blk @intFromBool(r1 or r2);
         };
+        const bills_machine = @import("billing/machine.zig");
+        const server_state = @import("server_state.zig");
+        const wired_limit_mb: u64 = if (ov) |o|
+            (o.wired_limit_mb orelse (bills_machine.wired_limit_mb_override.* orelse bills_machine.wireLimitsNow().iogpu_mb))
+        else
+            (bills_machine.wired_limit_mb_override.* orelse bills_machine.wireLimitsNow().iogpu_mb);
+        const wired_limit_bytes: u64 = wired_limit_mb *| (1024 * 1024);
+        const wired_margin_bytes: u64 = if (ov) |o|
+            (if (o.wired_margin_gib) |gib| gib *| (1024 * 1024 * 1024) else server_state.staticWiredMarginBytes())
+        else
+            server_state.staticWiredMarginBytes();
         const fields = [_]u64{
             self.num_hidden_layers,
             self.hidden_size,
@@ -1261,6 +1274,9 @@ pub const ModelConfig = struct {
             @intFromBool(self.drafterOn()),
             self.max_concurrent,
             @intFromBool(self.adaptive_tp),
+            @intFromBool(self.kv_offload_active),
+            wired_limit_bytes,
+            wired_margin_bytes,
             tp_sum_off,
             ordered_rs,
             force_ring,

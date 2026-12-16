@@ -63,6 +63,25 @@ pub const Probe = struct {
     accepteds: []const usize = &.{},
 };
 
+/// Both edges `{ lo, hi }` of the non-Ultra `.bm32_bn64` routed MoE INT8 schedule
+/// (`16 * experts < rows * topk <= 24 * experts`) strictly below `max_rows`:
+/// - `lo`: narrowest `.bm32_bn64` width (exercises `grid_yx = true` / `WIN = 65600`).
+/// - `hi`: widest `.bm32_bn64` width `< max_rows` (exercises `grid_yx = false` / `WIN = 64` whenever
+///   `ceil(hi * topk / 64) + experts >= 512`, e.g. DSv4.1-Flash 384 experts / topk=6 at `rows = 1536`,
+///   where `lo = 1025` and `widePlans` `1088`/`1100` stay below the 32,768 padded-row cutoff; #1104).
+/// Returns `{ 0, 0 }` on `Class.d` (skips `.bm32_bn64`) or when `max_rows` never enters `.bm32_bn64`.
+pub fn moeI8Bm32WarmEdges(max_rows: usize, experts: u32, topk: c_int, class: exl3.device.Class) [2]usize {
+    if (class == .d or max_rows <= exl3.policy.DECODE_ROWS_MAX + 1 or experts == 0 or topk <= 0) return .{ 0, 0 };
+    const k: u64 = @intCast(topk);
+    const e: u64 = experts;
+    const lo_u64: u64 = @max(@as(u64, exl3.policy.DECODE_ROWS_MAX + 1), (16 * e) / k + 1);
+    const hi_u64: u64 = (24 * e) / k;
+    if (lo_u64 > hi_u64 or lo_u64 >= max_rows) return .{ 0, 0 };
+    const lo: usize = @intCast(lo_u64);
+    const hi: usize = if (hi_u64 > lo_u64 and hi_u64 < max_rows) @intCast(hi_u64) else 0;
+    return .{ lo, hi };
+}
+
 pub fn joinedRows(config: *const model.ModelConfig) usize {
     return dsv41_sched.coolerRows(config).rows;
 }
@@ -924,14 +943,14 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         try foldWide(p, &most, &passes);
     }
     // Near-chunk tails (final span, chunk - 1, rows = 64 for BM=64 MXFP8 INT8 & Class.d Split-K NAX partials,
-    // and mid-tier BM=32 BN=64 MoE INT8 NAX width whenever `rows` crosses into 8-SG 64x64).
+    // and both edges of mid-tier BM=32 BN=64 MoE INT8 NAX width whenever `rows` enters `.bm32_bn64`).
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
     const bm64_tail: usize = if (rows > 64) 64 else 0;
-    const bm32_tail: usize = if (exl3.kernels.gemmNaxOn())
-        exl3.policy.moeI8Bm32WarmRowsFor(rows, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class)
+    const bm32_edges: [2]usize = if (exl3.kernels.gemmNaxOn())
+        moeI8Bm32WarmEdges(rows, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class)
     else
-        0;
-    const tails = [_]usize{ rows -| 1, span, bm64_tail, bm32_tail };
+        .{ 0, 0 };
+    const tails = [_]usize{ rows -| 1, span, bm64_tail, bm32_edges[0], bm32_edges[1] };
     for (tails, 0..) |extra_rows, ti| {
         if (extra_rows <= 16 or extra_rows >= rows) continue;
         var dup = false;
@@ -2650,9 +2669,14 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         }
     }
 
-    // 2. Wide chunks: unaligned (`99`, `100`, `127`, `128`), Class.d MoE INT8 cutover edges, `beside`, and `wide_chunk` (including CED state-only).
+    // 2. Wide chunks: unaligned (`99`, `100`, `127`, `128`), Class.d MoE INT8 cutover edges,
+    // non-Ultra BM=32 BN=64 edges (`WIN=65600` & `WIN=64`), `beside`, and `wide_chunk` (including CED state-only).
     const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(wide_chunk, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class);
-    const wide_cands = [_]usize{ 64, 99, 100, 127, 128, moe_cut[0], moe_cut[1], beside, wide_chunk };
+    const moe_bm32 = if (exl3.kernels.gemmNaxOn())
+        moeI8Bm32WarmEdges(wide_chunk, m.cfg.experts, @intCast(m.cfg.top_k), exl3.device.current().class)
+    else
+        [2]usize{ 0, 0 };
+    const wide_cands = [_]usize{ 64, 99, 100, 127, 128, moe_cut[0], moe_cut[1], moe_bm32[0], moe_bm32[1], beside, wide_chunk };
     for (wide_cands, 0..) |rw, wi| {
         if (rw <= narrow_max or rw > wide_chunk) continue;
         var dup = false;
@@ -3493,4 +3517,26 @@ test "dsv41 plan widest preserves grouped dispatch and allocation shapes" {
         try t.expectEqual(32 * depths, counts.trims);
         try t.expectEqual(if (reach == 4096) 62 + depths else 63 * depths, counts.drafts);
     }
+}
+
+test "dsv41_plan moeI8Bm32WarmEdges covers both grid_yx arms of bm32_bn64 (#1104)" {
+    const t = std.testing;
+    // DSv4.1-Flash (384 experts, top_k=6, chunk=2048) on M5 Max (Class.c):
+    // lo=1025 stays below 32,768 padded rows (WIN=65600 / grid_yx=true),
+    // hi=1536 crosses 32,768 padded rows (WIN=64 / grid_yx=false).
+    const edges = moeI8Bm32WarmEdges(2048, 384, 6, .c);
+    try t.expectEqual([2]usize{ 1025, 1536 }, edges);
+    for (edges) |rows| {
+        try t.expectEqual(exl3.policy.MoeI8Schedule.bm32_bn64, exl3.policy.moeI8ScheduleFor(@intCast(rows), 384, 6, true, .c));
+    }
+    const per_all_lo: c_int = @intCast((edges[0] * 6 + 63) / 64);
+    const per_all_hi: c_int = @intCast((edges[1] * 6 + 63) / 64);
+    try t.expect(exl3.kernels.gemmGridYx(5120, 1152, per_all_lo + 384, 64));
+    try t.expect(!exl3.kernels.gemmGridYx(5120, 1152, per_all_hi + 384, 64));
+
+    // When max_rows lies inside bm32_bn64 (e.g. 1400), max_rows itself covers the upper end and only lo is added.
+    try t.expectEqual([2]usize{ 1025, 0 }, moeI8Bm32WarmEdges(1400, 384, 6, .c));
+    // Below bm32_bn64 or on Class.d (M5 Ultra skips bm32_bn64): no extra probes.
+    try t.expectEqual([2]usize{ 0, 0 }, moeI8Bm32WarmEdges(1024, 384, 6, .c));
+    try t.expectEqual([2]usize{ 0, 0 }, moeI8Bm32WarmEdges(2048, 384, 6, .d));
 }
