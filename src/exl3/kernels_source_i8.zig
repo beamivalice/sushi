@@ -276,10 +276,10 @@ pub fn i8Load4Block(comptime pre_var: []const u8) []const u8 {
         "      const uint max_ab = simd_max(max(max(a0, a1), max(a2, a3)));\n" ++
         "      " ++ pre_var ++ " = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
         "      if (" ++ pre_var ++ ") {\n" ++
-        "        x0 = (a0 == 0u) ? 0.0f : ((a0 < 0x0080u) ? (((u0 & 0x8000u) ? -1.0f : 1.0f) * float(a0) * 0x1.0p-69f) : as_type<float>(((u0 & 0x8000u) << 16u) | ((a0 + 0x2000u) << 16u)));\n" ++
-        "        x1 = (a1 == 0u) ? 0.0f : ((a1 < 0x0080u) ? (((u1 & 0x8000u) ? -1.0f : 1.0f) * float(a1) * 0x1.0p-69f) : as_type<float>(((u1 & 0x8000u) << 16u) | ((a1 + 0x2000u) << 16u)));\n" ++
-        "        x2 = (a2 == 0u) ? 0.0f : ((a2 < 0x0080u) ? (((u2 & 0x8000u) ? -1.0f : 1.0f) * float(a2) * 0x1.0p-69f) : as_type<float>(((u2 & 0x8000u) << 16u) | ((a2 + 0x2000u) << 16u)));\n" ++
-        "        x3 = (a3 == 0u) ? 0.0f : ((a3 < 0x0080u) ? (((u3 & 0x8000u) ? -1.0f : 1.0f) * float(a3) * 0x1.0p-69f) : as_type<float>(((u3 & 0x8000u) << 16u) | ((a3 + 0x2000u) << 16u)));\n" ++
+        "        x0 = (a0 == 0u) ? 0.0f : ((a0 < 0x0080u) ? (((u0 & 0x8000u) ? -1.0f : 1.0f) * float(a0) * 0x1.0p-69f) : as_type<float>((u0 + 0x2000u) << 16u));\n" ++
+        "        x1 = (a1 == 0u) ? 0.0f : ((a1 < 0x0080u) ? (((u1 & 0x8000u) ? -1.0f : 1.0f) * float(a1) * 0x1.0p-69f) : as_type<float>((u1 + 0x2000u) << 16u));\n" ++
+        "        x2 = (a2 == 0u) ? 0.0f : ((a2 < 0x0080u) ? (((u2 & 0x8000u) ? -1.0f : 1.0f) * float(a2) * 0x1.0p-69f) : as_type<float>((u2 + 0x2000u) << 16u));\n" ++
+        "        x3 = (a3 == 0u) ? 0.0f : ((a3 < 0x0080u) ? (((u3 & 0x8000u) ? -1.0f : 1.0f) * float(a3) * 0x1.0p-69f) : as_type<float>((u3 + 0x2000u) << 16u));\n" ++
         "      } else {\n" ++
         "        x0 = float(x[xb + lane]); x1 = float(x[xb + lane + 32u]); x2 = float(x[xb + lane + 64u]); x3 = float(x[xb + lane + 96u]);\n" ++
         "      }\n" ++
