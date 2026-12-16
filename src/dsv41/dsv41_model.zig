@@ -1103,7 +1103,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         m.vocab_hi = c.vocab;
     }
     var lc = m.loadCtx();
-    lc.engram_headroom_bytes = opts.engram_headroom_bytes;
+    lc.engram_policy = opts.engram_policy;
     m.embed = try w_mod.loadEmbed(&lc, weights);
     m.head = if (try w_mod.loadStq(&lc, weights, "head")) |q|
         .{ .w = none, .stq = q }
@@ -1128,7 +1128,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     // builds all layers, expert banks, and DSpark; joined cleanly in `initEngramWithPreload` or
     // cancelled/cleaned up on any error teardown.
     const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0)
-        try w_mod.EngramPreload.start(gpa, c.engram, dir_path, opts.engram_headroom_bytes)
+        try w_mod.EngramPreload.start(gpa, c.engram, dir_path, lc.engramPolicy())
     else
         null;
     defer if (engram_preload) |ep| ep.deinit();

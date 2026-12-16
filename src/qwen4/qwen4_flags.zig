@@ -8,6 +8,12 @@ const depth_bounds = @import("../mtp_depth_bounds.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 
+pub const cacheGeometry = @import("qwen4_exp.zig").cacheGeometry;
+
+pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
+    return if (config.ple_layer_idx >= 0 and config.ngram_size >= 2) .rows else .none;
+}
+
 /// Flash-Next (`qwen4_exp`) accepts `--loop*` launch flags via the arch-flags capability seam.
 pub const supports_loop = true;
 pub const default_loop_depth: u32 = qwen4_loop.default_depth;

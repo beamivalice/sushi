@@ -170,10 +170,16 @@ function adminUiSpec(spec) {
   return { ...spec, min: Math.round(spec.min * 1000) / 10, max: Math.round(spec.max * 1000) / 10, max_decimals: 1 };
 }
 // A control's text as the JSON value the API takes. Empty means "use the default" (null removes the key).
+function adminRamLabel(name, bytes) {
+  if (bytes == null) return name;
+  const gb = bytes / 1e9;
+  return name + " (" + (bytes === 0 ? "0" : gb < 0.05 ? "<0.1" : gb.toFixed(gb >= 0.5 && gb < 1 ? 2 : 1)) + " GB)";
+}
 function adminControlValue(spec, text, badInput) {
   if (badInput) return { ok: false };
   text = String(text).trim();
   if (text === "") return { ok: true, value: null };
+  if (spec.name === "engram_cache_rows" && text === "0") text = "off";
   if (PCT_KEYS[spec.name]) {
     const ui = adminUiSpec(spec);
     if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
@@ -212,6 +218,7 @@ function adminProblem(spec, text) {
 }
 // A file value as its control shows it. When `key` is a percentage-scaled key, converts stored fraction (0.95..1) to display % (95..100).
 function adminFileText(value, key) {
+  if (key === "engram_cache_rows" && value === "0") return "off";
   if (value == null || (typeof value === "string" && value.trim() === "")) return "";
   if (key && PCT_KEYS[key]) {
     const n = Number(value);
@@ -377,6 +384,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Setting it makes the model run partly from the SSD within this total RAM cap, so it fits in less memory at some cost in speed. Leave it empty if the model fits in memory.", "total memory budget"],
     ssd_budget_gb: ["Memory for SSD streaming (GiB, deprecated)", "Deprecated (removed in Sushi 2.0): weights-only SSD streaming budget. Clear this and use Memory budget (GiB) instead.", "--ssd-budget-gb",
       "Deprecated: budgets weights only (KV and serving sit beside it). Clear this and use Memory budget (GiB) (--memory-budget-gb) instead.", "expert streaming budget (deprecated)"],
+    engram_cache_rows: ["Engram rows per table", "Auto uses 1M rows on DeepSeek (0.57 GB) and Hy4 (0.84 GB, off below 48 GiB). Qwen follows available RAM.", "--engram-cache-rows",
+      "More rows reduce SSD reads. Mapped tables use the OS cache. Reload to apply.", "Engram row cache"],
+    engram_resident_scales: ["Keep Engram scales in RAM", "Auto and Off read scales from SSD. On keeps losslessly compressed scales in RAM.", "--engram-resident-scales",
+      "On adds a separate scale buffer and removes inline scales from cached rows. Reload to apply.", "Engram e8m0 scales"],
     ssd_prefetch: ["SSD read-ahead (%)", "Share of the SSD's speed sushi may use to read model parts before they are needed. 0 turns it off.", "--ssd-prefetch",
       "Reading ahead can speed up a model that runs partly from the SSD. 0 (off) is the default.", "expert prefetch"],
     preserve_thinking: ["Keep earlier thinking", "Keeps the model's earlier thinking in the conversation it rereads each turn.", "--preserve-thinking",
@@ -428,6 +439,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
+    if (spec.name === "engram_cache_rows" || spec.name === "engram_resident_scales") return "Auto";
     if (spec.name === "yarn_factor") return "Model default";
     if (spec.name === "loop") return "Default (Off)";
     if (spec.name === "loop_depth") {
@@ -496,6 +508,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const flagHelp = (key, flag) => { const text = flagText(key, flag); return `Set by ${text ? `${text} at launch` : "a launch flag"}. Start sushi without the flag to change it here.`; };
   const flagShown = (spec, flag) => {
     if (spec.type !== "choice") return PCT_KEYS[spec.name] ? adminFileText(flag, spec.name) : String(flag);
+    if (spec.name === "engram_cache_rows" && flag === "auto") return "Auto";
     const text = adminFileText(flag), hit = spec.choices.includes(text) ? text : spec.choices.find((c) => text.split(/[\s=-]+/).includes(c));
     return hit ? choiceLabel(spec.name, hit) : "Set at launch";
   };
@@ -1039,15 +1052,32 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         def: () => {},
         lock: (on, flag) => { box.disabled = on; box.checked = on ? flag !== undefined && !isOff(flag) : cur !== "false"; } };
     }
-    if (spec.type === "bool") {
-      const names = [["", "Default"], ["true", "On"], ["false", "Off"]];
+    const rows = key === "engram_cache_rows", scales = key === "engram_resident_scales";
+    if (rows || spec.type === "bool") {
+      const names = rows ? [["", "Auto"], ...spec.choices.map(v => [v, v === "off" ? "Off" : v])]
+        : [["", "Auto"], ["true", "On"], ["false", "Off"]];
       let cur = "";
-      const paint = (v = cur) => btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i][0] === v)));
-      const btns = names.map(([v, t]) => h("button", { type: "button", text: t, onclick: () => { cur = v; paint(); onChange(); } }));
-      paint();
-      return { node: h("div", { class: "tri", role: "group", "aria-label": label }, ...btns), get: () => cur, set: (v) => { cur = v; paint(); }, focused: () => false,
-        def: (t) => setText(btns[0], t),
-        lock: (on, flag) => { btns.forEach((b) => { b.disabled = on; }); paint(on && flag !== undefined ? (isOff(flag) ? "false" : "true") : cur); } };
+      const paint = v => btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i][0] === v)));
+      const btns = names.map(([v, text]) => h("button", { type: "button", text, onclick: () => { cur = v; paint(v); onChange(); } }));
+      const node = h("div", { class: rows || scales ? "seg engram" : "tri", role: "group", "aria-label": label }, ...btns);
+      return { node, get: () => cur, set: v => { cur = v; paint(v); }, focused: () => false,
+        def: t => { if (!rows && !scales) setText(btns[0], t); },
+        lock(on, flag) {
+          btns.forEach(b => { b.disabled = on; });
+          paint(!on || flag === undefined ? cur : flag === "auto" ? "" : rows ? adminFileText(flag, key) : isOff(flag) ? "false" : "true");
+        },
+        costs: rows || scales ? (limits, mode, cap) => {
+          const lim = limits?.[key], meta = limits?.engram_resident_scales;
+          const auto = v => limits.engram_cache_rows?.auto_scales?.[v] ?? meta?.auto_on;
+          const costs = rows ? null : { auto: auto(cap) ? meta.on_bytes : 0, true: meta?.on_bytes, false: 0 };
+          btns.forEach((b, i) => {
+            const [v, title] = names[i];
+            setHidden(b, !!(v && lim?.choices && !lim.choices.includes(v)));
+            const resident = mode ? !isOff(mode) : auto(v);
+            const bill = costs || (!resident && lim?.disk_bytes || lim?.bytes);
+            setText(b, adminRamLabel(title, bill?.[v || "auto"]));
+          });
+        } : null };
     }
     if (spec.type === "choice" && SEGMENTED_KEYS.includes(key)) {
       const names = spec.choices.map((c) => [c, choiceLabel(key, c)]);
@@ -1121,6 +1151,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     S.row.classList.toggle("locked", isLocked);
     S.control.lock(isLocked, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
+    if (S.control.costs) {
+      const pick = k => m.settings[k]?.locked ? m.settings[k].flag : P.texts[k] ?? adminFileText(m.settings[k]?.file, k);
+      const mode = pick("engram_resident_scales");
+      S.control.costs(m.limits || {}, mode === "auto" ? "" : mode, pick("engram_cache_rows"));
+    }
     S.control.def(defaultLabel(m, S.spec));
     S.control.saved?.(adminFileText(s.file, key));
     if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file, key); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
@@ -1140,7 +1175,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     UI.patchData(S.row, "dirty", String(isDirtyRow));
     UI.patchData(S.row, "invalid", String(hasErr));
     UI.patchData(S.row, "locked", String(isLocked));
-    const cut = lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
+    const cut = !S.control.costs && lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
     let hint = fixedSaved ? (saved !== String(lim.max) ? `Saved value (${saved}) is capped at ${lim.max} while this model is fixed at ${lim.max}.` : `Saved value (${saved}) matches this model's fixed limit (${lim.max}).`)
       : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));

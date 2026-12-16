@@ -174,6 +174,11 @@ and the page tooltip share them.
   one the server will not open (a macOS privacy block, its permissions, a file) opens on itself with the server's reason.
 - A toast that carries the server's refusal (a load, an update and its result, a Models or Settings action) stays until dismissed
   (`toast(..., "err", { stay: true })`); any other error toast leaves after 8 s, a confirmation after 2.4 s.
+- Models → Advanced → Memory & SSD Streaming shows [Engram controls](usage.md#engram-settings) for eligible tables.
+  Each segment shows the planned decimal GB for this model. Changing the scale setting updates row costs
+  to include or omit inline scales. DeepSeek Auto shows 0.57 GB for 1M rows and 0 GB for separate scales.
+  **On (1.5 GB)** enables resident scales. Hy4 Auto shows 0.84 GB for 1M rows or 0 GB below 48 GiB. Off stores an explicit zero cap. Auto clears the saved value.
+  A pinned launch flag locks only its own control.
 - A model's page shows no GPU memory limit: Settings' GPU memory card is its one place.
 - The Thinking effort card: a `.seg` tab row per family (`Qwen`, `DeepSeek`, `GLM`, `Hy4 Flash`; arrow keys, Home and End move between tabs), then a `.tbl` of
   the six words with Offered (checkbox), Sends (a select of the family's values — Qwen `low|medium|xhigh`, GLM `low|high|max`, Hy4 Flash `high|max`; DeepSeek a 1-100 box with 50/75/100

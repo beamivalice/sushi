@@ -345,6 +345,10 @@ const shared =
     \\                        the MTP head and the routed experts with their
     \\                        stream buffers; the expert cache is what is left.
     \\                        The KV cache and the prefill's memory are beside it.
+    \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
+    \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
+    \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
+    \\                        Hy4 auto uses 1M rows (~0.84 GB), off below 48 GiB.
     \\  --ssd-prefetch <n>  Streamed-expert prefetch read cap (default: 0, off).
     \\                        The share, in percent (0..100), of this Mac's SSD
     \\                        read rate (measured at load) that the expert

@@ -4,6 +4,41 @@ How `deepseek_v41` spends memory under CED prefill: the ledger, the per-layer ca
 prefill that borrows decoder pools and the fully resident load. Index: [AGENTS.md](../AGENTS.md#docs-index); related:
 [dsv41-arch](dsv41-arch.md), [engine-expert-streaming](engine-expert-streaming.md).
 
+## Engram host RAM
+
+Auto uses **1M rows per table with scales on SSD** at every RAM size and memory budget.
+The two release caches together use about **0.57 GB**, including the scales of cached rows.
+The separate scale buffer costs 0 GB. Admission and loading use the same caps.
+
+| Rows per table | Scale storage | Host RAM across both tables |
+|---|---|---:|
+| Off | SSD | 0 GB |
+| 1M (Auto) | SSD (Auto) | 0.57 GB |
+| 1M | RAM | 2.09 GB |
+| 4M | SSD | 2.29 GB |
+| 4M | RAM | 3.76 GB |
+
+Use `--engram-resident-scales on` or **On (1.5 GB)** in Advanced to keep losslessly compressed
+scales in RAM. The separate buffer adds about 1.54 GB and replaces the inline scales in cached rows.
+
+The two tables have 384,006,168 and 384,016,682 rows of eight e8m0 bytes. Each table keeps its four
+most frequent bytes in a lookup table. The loader counts frequencies, then reads the shard again in
+batches of up to 8 MiB, using unwritten output as scratch. Each row takes two bytes. A bit per 64 rows
+flags blocks with exceptions. An exception stores a sorted 32-bit row ID and all eight original bytes.
+The allocation reserves one such record per 4,096 rows. Only a flagged block and an all-ones code
+trigger a search, and only a matching ID overrides the ordinary codes.
+
+For R rows of width D the sidecar storage is R × ceil(D/4) + ceil(R/512) + floor(R/4096) × (4 + D),
+capped at the raw size. The release payload is 1,536,045,700 bytes plus 1,500,046 flag bytes and
+2,250,060 exception bytes, totaling 1,539,795,806 bytes. Admission also counts each heap owner, including
+two 104-byte scale structs (1,539,796,014 bytes with storage) and one struct per allocated row cache. Tables up to 4 KiB stay raw. A 16-value
+nibble representation is an option when it fits the same bill. A table outside the budget keeps scales
+on disk and skips its row cache if inline scales would exceed the released allowance.
+
+Use [Engram settings](usage.md#engram-settings) to pin either choice independently. Only an explicit
+override can increase the cap above 1M, including 8M or 16M rows (about 5.98 or 10.42 GB with resident scales). The `[engram]` load
+line reports allocated cache and scale RAM, including partial scale residency or a mapped table with no row cache.
+
 ## The ledger (historical pre-Cooler-static-ledger snapshot: STQ pack, `--ssd-budget-gb 96` = 103.08 GB, no vision tower; the [tower](#vision-requant) adds 0.50 GB)
 
 > [!NOTE]

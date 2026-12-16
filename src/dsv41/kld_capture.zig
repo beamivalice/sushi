@@ -167,6 +167,7 @@ fn resolveEffectiveBudget(cfg: *const model.ModelConfig, opts: kld.Options) stre
 }
 
 fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) void {
+    cfg.engram_flags = opts.engram;
     model_load_settings.applyModelSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir));
     const asked = resolveEffectiveBudget(cfg, opts);
     if (asked.mode == .total_memory) cfg.expert_memory_budget_tenths = asked.tenths;
@@ -2068,7 +2069,7 @@ test "dsv41 layer-major capture honors model-settings.json and preserves --memor
     // Explicit CLI `--memory-budget-gb` must override `model-settings.json` (240 vs 1920) and stay preserved for `kld.loadModel`.
     var cfg_cli = try model_parse.parseConfig(io, a, dir);
     defer cfg_cli.deinit(a);
-    const cli_opts: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir, .memory_budget_tenths = 240 };
+    const cli_opts: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir, .memory_budget_tenths = 240, .engram = .{ .rows = .@"8M" } };
     applyCaptureSettings(a, io, &cfg_cli, cli_opts);
     const floor_cli = try captureFloor(io, a, &cfg_cli, dir);
     const forwarded_load = loadOptions(cli_opts, floor_cli);
@@ -2082,6 +2083,9 @@ test "dsv41 layer-major capture honors model-settings.json and preserves --memor
     defer cfg_runtime_cli.deinit(a);
     model_load_settings.applyModelSettings(&cfg_runtime_cli, model_settings.overrideFor(a, io, dir));
     cfg_runtime_cli.expert_memory_budget_tenths = cli_opts.memory_budget_tenths;
+    cfg_runtime_cli.engram_flags = forwarded_load.engram;
+    try testing.expectEqual(@as(?u64, 8 << 20), cfg_cli.engramOptions().pins.cache_rows);
+    try testing.expectEqualDeep(cfg_runtime_cli.engramOptions(), cfg_cli.engramOptions());
     const floor_runtime_cli = try captureFloor(io, a, &cfg_runtime_cli, dir);
 
     try testing.expectEqual(floor_runtime, floor_try_run);

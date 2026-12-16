@@ -145,7 +145,7 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
                     return val.toJsonValue();
                 } else if (comptime V == kv_quant_mod.KVQuantConfig) {
                     return .{ .string = val.wireName() };
-                } else if (comptime V == loop_spec.CdRef) {
+                } else if (comptime V == loop_spec.CdRef or V == @import("flag_value.zig").EngramRows) {
                     return .{ .string = @tagName(val) };
                 } else {
                     return .{ .integer = @intCast(val) };
@@ -165,6 +165,8 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .memory_budget_gb = if (config.overrides.memory_budget_tenths > 0) config.overrides.memory_budget_tenths else null,
         .ssd_budget_gb = if (config.overrides.ssd_budget_gb > 0) config.overrides.ssd_budget_gb else null,
         .ssd_prefetch = config.overrides.ssd_prefetch,
+        .engram_cache_rows = config.overrides.engram_cache_rows,
+        .engram_resident_scales = config.overrides.engram_resident_scales,
         .preserve_thinking = config.overrides.preserve_thinking,
         .vision = config.overrides.vision,
         .max_tokens = config.overrides.max_tokens,
@@ -310,15 +312,42 @@ fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit) !void {
             }
         }
         const narrowed = k.choices.len > 0 and n_kept < k.choices.len;
-        if (l.isEmpty() and !narrowed) continue;
+        const rows = fit.has_engram and std.mem.eql(u8, k.name, "engram_cache_rows");
+        const scales = fit.has_engram_scales and std.mem.eql(u8, k.name, "engram_resident_scales");
+        if (l.isEmpty() and !narrowed and !rows and !scales) continue;
         try jw.beginObjectField(k.name);
+        const geo = fit.engram_geometry;
+        if (rows) {
+            if (fit.has_engram_scales) {
+                try jw.beginObjectField("auto_scales");
+                for (kept[0..n_kept]) |choice| {
+                    const cap = @import("flag_value.zig").EngramRows.parse(choice).?.value().?;
+                    try jw.fieldBool(choice, geo.autoScales(cap));
+                }
+                try jw.endObject();
+            }
+            for ([_]bool{ true, false }) |resident| {
+                if (!resident and !fit.has_engram_scales) continue;
+                try jw.beginObjectField(if (resident) "bytes" else "disk_bytes");
+                try jw.fieldInt("auto", geo.bytes(geo.auto_rows, resident));
+                for (kept[0..n_kept]) |choice| {
+                    const cap = @import("flag_value.zig").EngramRows.parse(choice).?.value().?;
+                    try jw.fieldInt(choice, geo.bytes(cap, resident));
+                }
+                try jw.endObject();
+            }
+        }
+        if (scales) {
+            try jw.fieldInt("on_bytes", geo.scale_bytes);
+            try jw.fieldBool("auto_on", geo.autoScales(geo.auto_rows));
+        }
         if (l.disabled) try jw.fieldBool("disabled", true);
         if (narrowed) try jw.fieldValue("choices", kept[0..n_kept]);
         if (l.max > 0) try jw.fieldInt("max", l.max);
         if (l.unset.len > 0) try jw.fieldValue("unset", l.unset);
         var buf: [96]u8 = undefined;
         const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else "This model's cache stores only these widths.";
-        try jw.fieldStr("why", why);
+        if (!rows and !scales) try jw.fieldStr("why", why);
         try jw.endObject();
     }
     try jw.endObject();
@@ -1007,6 +1036,9 @@ fn stubFitFrom(row: *const ModelRow, sm: *const model_discovery.StubMeta, overri
     fit.arch = row.fit.arch;
     fit.streams_experts = geometry and expert_quant.isExpertStreamingArch(arch);
     fit.has_vision = sm.has_vision;
+    fit.engram_geometry = sm.engram_geometry;
+    fit.has_engram = sm.engram_kind != .none;
+    fit.has_engram_scales = sm.engram_kind == .scaled;
     fit.streaming_required = arch_config.fact(&probe, "streams_experts") or models_api.streamingRequiredMarker(arch, sm.quant_bits, sm.quantized_experts, geometry, row.index_complete);
     fit.stq_experts = sm.quantized_experts;
     fit.context_cap = sm.context_cap;
@@ -1588,7 +1620,7 @@ fn savesSsdTier(plan: Plan) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1608,7 +1640,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -5695,4 +5727,52 @@ test "settings api: kv_offload keys render defaults and locks, save to server_st
     const flagged = server_state.activeKvOffloadMode();
     try testing.expectEqual(kv_offload_types.Mode.off, flagged.value);
     try testing.expect(flagged.source == .flag);
+}
+
+test "settings api: Engram edits survive save and reload as a choice and a boolean" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const path = try std.fmt.allocPrint(a, "{s}/model-settings.json", .{dir});
+    defer a.free(path);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const plan = parseRequest(arena.allocator(),
+        \\{"model":"pack","set":{"engram_cache_rows":"8M","engram_resident_scales":false}}
+    ).ok;
+    try model_settings.writeEdits(a, io, path, "/pack", plan.model_edits);
+    var file = model_settings.load(a, io, path);
+    defer file.deinit();
+    const o = file.lookup("/pack");
+    try testing.expectEqualStrings("8M", overrideValue(o, "engram_cache_rows").?.string);
+    try testing.expect(!overrideValue(o, "engram_resident_scales").?.bool);
+}
+
+test "settings api: engram RAM by choice accounts for disk scales and clamped table rows" {
+    var file = try model_settings.parse(testing.allocator, "{}");
+    defer file.deinit();
+    const rows = [_]ModelRow{.{ .id = "table", .path = "/m/a", .state = "unloaded", .bytes = 5, .fit = .{
+        .arch = "a",
+        .streams_experts = false,
+        .has_vision = false,
+        .has_engram = true,
+        .has_engram_scales = true,
+        .engram_geometry = .{ .rows = .{ 64, 0, 0, 0 }, .width = 256, .sdim = 8, .scale_bytes = 512, .auto_rows = 1 << 20 },
+    } }};
+    const body = try render(testing.allocator, "/h/s.json", &file, &rows, &.{}, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 0 });
+    defer testing.allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const limits = parsed.value.object.get("models").?.array.items[0].object.get("limits").?.object;
+    const costs = limits.get("engram_cache_rows").?.object;
+    const auto = costs.get("auto_scales").?.object;
+    try testing.expect(!auto.get("off").?.bool and !auto.get("1M").?.bool);
+    try testing.expect(!limits.get("engram_resident_scales").?.object.get("auto_on").?.bool);
+    const ram = costs.get("bytes").?.object;
+    try testing.expectEqual(@as(i64, 0), ram.get("off").?.integer);
+    try testing.expectEqual(ram.get("1M").?.integer + 512, costs.get("disk_bytes").?.object.get("4M").?.integer);
+    try testing.expectEqual(@as(i64, 512), limits.get("engram_resident_scales").?.object.get("on_bytes").?.integer);
 }

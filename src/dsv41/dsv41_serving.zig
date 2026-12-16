@@ -226,7 +226,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         .on_engine = own_decode,
         .tp_plan = tp_plan,
         .adaptive_tp = adaptive_tp,
-        .engram_headroom_bytes = @import("dsv41_bill.zig").engramHeadroomBytes(&config),
+        .engram_policy = @import("dsv41_bill.zig").engramPolicy(&config),
     });
     const tp_resident_spec = engine.plan.resident and engine.plan.slots_per_layer >= own_cfg.experts;
     if (tp_plan != null and !tp_resident_spec) mdl.route_spec = false;

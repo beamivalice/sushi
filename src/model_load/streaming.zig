@@ -1606,7 +1606,7 @@ test "resolveStreamingBudgetPlan: total-memory budget stamps expert_memory_budge
     defer status_mod.total_mem_override = saved_mem;
     status_mod.total_mem_override = 256 * gib;
 
-    // Case 1: --memory-budget-gb 32 on a 256 GiB Mac with no overrides -> must bill 0 RowCache bytes (not 3,200 MiB).
+    // Case 1: --memory-budget-gb 32 on a 256 GiB Mac with no overrides -> must bill 0 RowCache bytes.
     {
         var cfg = try model_parse.parseConfigFromJson(a, cfg_json);
         defer cfg.deinit(a);
@@ -1626,7 +1626,7 @@ test "resolveStreamingBudgetPlan: total-memory budget stamps expert_memory_budge
     }
 
     // Case 2: model-settings memory_budget_gb=32 overridden by CLI --memory-budget-gb 192 on a 256 GiB Mac ->
-    // packFromGeometry must see 1920 tenths and bill the full 3,208 MiB (4M rows/table + doorkeepers) matching runtime.
+    // packFromGeometry must see 1920 tenths and bill the full 802 MiB (1M rows/table + doorkeepers) matching runtime.
     {
         var cfg = try model_parse.parseConfigFromJson(a, cfg_json);
         defer cfg.deinit(a);
@@ -1642,7 +1642,7 @@ test "resolveStreamingBudgetPlan: total-memory budget stamps expert_memory_budge
             .settle_budget = &settle,
         });
         try testing.expectEqual(@as(u32, 1920), cfg.expert_memory_budget_tenths);
-        const expected_extra: u64 = 3208 * mib;
+        const expected_extra: u64 = 802 * mib + 4 * @sizeOf(@import("../engram_store.zig").RowCache);
         try testing.expectEqual(expected_extra, admission.residentExtra(&cfg));
         try testing.expectEqual(rs.geom.raw_split.trunk + expected_extra, rs.pack.?.split.trunk);
     }

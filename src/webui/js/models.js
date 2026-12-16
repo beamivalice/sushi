@@ -26,7 +26,7 @@
       legacyGroup: null,
       title: "Memory & SSD Streaming",
       quick: ["memory_budget_gb", "expert_cache_bias"],
-      tuning: ["ssd_prefetch", "ssd_budget_gb"],
+      tuning: ["engram_cache_rows", "engram_resident_scales", "ssd_prefetch", "ssd_budget_gb"],
     },
     {
       id: "prompt-cache",

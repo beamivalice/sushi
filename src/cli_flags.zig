@@ -612,6 +612,16 @@ pub fn tryParseLaunchArgs(
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ssd-budget-gb: expected an integer in 1..512; got '{s}'", .{args[i]}) };
                     };
                 },
+                .engram_cache_rows => {
+                    i += 1;
+                    model_mod.engram_flags.rows = flag_value.EngramRows.parse(args[i]) orelse
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--engram-cache-rows: expected auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M or 16M; got '{s}'", .{args[i]}) };
+                },
+                .engram_resident_scales => {
+                    i += 1;
+                    model_mod.engram_flags.scales = flag_value.EngramScales.parse(args[i]) orelse
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--engram-resident-scales: expected auto, on or off; got '{s}'", .{args[i]}) };
+                },
                 .ssd_prefetch => {
                     i += 1;
                     model_mod.ssd_prefetch = model_mod.parseSsdPrefetch(args[i]) orelse {
@@ -892,6 +902,8 @@ pub fn pinLaunchFlags(given: struct {
         locks.modelMut("ssd_budget_gb").pin("{d}", .{given.ssd_budget_bytes >> 30});
         locks.modelMut("memory_budget_gb").pin("--ssd-budget-gb {d}", .{given.ssd_budget_bytes >> 30});
     }
+    if (model_mod.engram_flags.rows) |r| locks.modelMut("engram_cache_rows").pin("{s}", .{@tagName(r)});
+    if (model_mod.engram_flags.scales) |s| locks.modelMut("engram_resident_scales").pin("{s}", .{@tagName(s)});
     if (model_mod.ssd_prefetch) |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p});
     inline for (comptime std.meta.tags(arch_config.Tag)) |t| {
         if (comptime arch_config.coolerOptOut(t)) |o| if (model_mod.cooler_off.contains(t)) locks.modelMut(o.setting).pin("{s}", .{o.flag});
@@ -1837,4 +1849,20 @@ test "launch flags: --kv-offload and --kv-offload-dir parse, reject bad values (
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.kv_offload.set);
     try std.testing.expect(!model_settings_mod.launch_locks.kv_offload_dir.set);
+}
+
+test "launch flags: Engram accepts explicit auto and rejects unsupported choices" {
+    const saved = model_mod.engram_flags;
+    defer model_mod.engram_flags = saved;
+    for ([_][]const u8{ "auto", "off", "0", "256K", "512K", "1M", "2M", "4M", "8M", "16M" }) |rows| {
+        switch (tryParseLaunchArgs(std.testing.allocator, std.testing.io, &.{ "sushi", "--engram-cache-rows", rows, "--engram-resident-scales", "auto" }, 1)) {
+            .ok => {},
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqualStrings(if (std.mem.eql(u8, rows, "0")) "off" else rows, @tagName(model_mod.engram_flags.rows.?));
+        try std.testing.expect(model_mod.engram_flags.scales == .auto);
+    }
+    for ([_][]const u8{ "--engram-cache-rows", "--engram-resident-scales" }) |key| {
+        try std.testing.expect(tryParseLaunchArgs(std.testing.allocator, std.testing.io, &.{ "sushi", key, "bad" }, 1) == .refused);
+    }
 }

@@ -13,6 +13,19 @@ const arch_serve = @import("../arch/handle.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const log = @import("../log.zig");
 
+pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
+    const c = config.dsv41 orelse return .{};
+    const store = @import("../engram_store.zig");
+    const headroom = dsv41_bill.engramHeadroomBytes(config);
+    const plan = store.hostPlanWith(c.engram, headroom, .{});
+    return .{ .rows = c.engram.rows, .width = c.engram.head_dim, .sdim = c.engram.head_dim / 32, .scale_bytes = store.scaleBytes(c.engram), .auto_rows = plan.cache_rows_per_table, .can_keep_scales = plan.resident_scales };
+}
+
+pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
+    const c = config.dsv41 orelse return .none;
+    return if (c.engram.n > 0) .scaled else .none;
+}
+
 /// DeepSeek-V4.1 accepts `--loop*` launch flags via the arch-flags capability seam.
 pub const supports_loop = true;
 /// DeepSeek-V4.1 supports token-level adaptive early exit (`--loop-exit-cos` / `loop_exit_cos`).

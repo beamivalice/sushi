@@ -8,8 +8,7 @@
 //! - Shared exact-count `ReadPool` / `PoolCore` (`part_cv.signal` + `wake_budget`, zero busy-spin, lazy worker
 //!   spawn, quarantine recovery, batched `InFlightDiag`, and uniform `SUSHI_ENGRAM_THREADS` concurrency cap),
 //!   plus `BatchPool` for sorted/deduped narrow & wide small-row gathers.
-//! - Smooth headroom-gated host memory planning (`HostPlan`, `1M -> 4M -> 8M -> 16M` rows/table + resident
-//!   scales + `SUSHI_ENGRAM_CACHE_ROWS` / `SUSHI_ENGRAM_RESIDENT_SCALES` controls) and generic RAM-tiered
+//! - Host planning (1M rows/table by default, opt-in resident scales) and RAM-tiered
 //!   single-table `RowCache` sizing (`CacheTier`, `effectiveRamBytes`, `tieredCacheCapRows`, `singleTableRowCacheBytes`).
 //!
 //! Strictly MLX-free and architecture-agnostic so host billing, table loaders, and every model family
@@ -53,19 +52,143 @@ pub const Geometry = struct {
     }
 };
 
-/// Ref-counted host buffer holding an Engram table's full `[rows, sdim]` e8m0 scales in RAM so
-/// quarantined/detached prefetch workers can safely outlive `Table.close()` without UAF.
+/// Immutable after load. Detached prefetch workers retain the same packed sidecar.
 pub const ScaleBuf = struct {
     gpa: std.mem.Allocator,
     refs: std.atomic.Value(u32) = .init(1),
-    data: []u8,
+    data: []const u8,
+    rows: usize,
+    stride: usize = 0,
+    lut: [16]u8 = @splat(0),
+    bits: enum { raw, two, four } = .raw,
+    flags: []const u8 = &.{},
+    exceptions: []const u8 = &.{},
 
-    pub fn create(gpa: std.mem.Allocator, len: usize) !*ScaleBuf {
-        const self = try gpa.create(ScaleBuf);
-        errdefer gpa.destroy(self);
-        const data = try gpa.alloc(u8, len);
-        self.* = .{ .gpa = gpa, .data = data };
-        return self;
+    const chunk = 8 << 20;
+    const rare_divisor = 4096;
+    fn flagBytes(rows: u64) u64 {
+        return (rows +| 511) / 512;
+    }
+
+    pub fn maxBilledBytes(rows: u64, dim: u64) u64 {
+        if (rows == 0 or dim == 0) return 0;
+        return @sizeOf(ScaleBuf) +| storageBytes(rows, dim);
+    }
+
+    fn storageBytes(rows: u64, dim: u64) u64 {
+        const raw = rows *| dim;
+        if (raw <= 4096) return raw;
+        return @min(raw, rows *| ((dim +| 3) / 4) +| flagBytes(rows) +| (rows / rare_divisor) *| (dim +| 4));
+    }
+
+    pub fn load(gpa: std.mem.Allocator, fd: std.c.fd_t, off: u64, rows: usize, dim: usize) !?*ScaleBuf {
+        if (rows == 0 or dim == 0 or rows > std.math.maxInt(u32) or dim > 16384) return null;
+        const data = try gpa.alloc(u8, storageBytes(rows, dim));
+        var keep = false;
+        defer if (!keep) gpa.free(data);
+        var buf: ScaleBuf = .{ .gpa = gpa, .data = data, .rows = rows };
+        if (data.len == rows * dim) {
+            try io_util.readExact(fd, data, off);
+        } else if (!try buf.pack(fd, off, data, dim)) return null;
+        const result = try gpa.create(ScaleBuf);
+        result.* = buf;
+        keep = true;
+        return result;
+    }
+
+    fn pack(self: *ScaleBuf, fd: std.c.fd_t, off: u64, data: []u8, dim: usize) !bool {
+        var hist: [256]usize = @splat(0);
+        var pos: usize = 0;
+        while (pos < self.rows * dim) {
+            const n = @min(chunk, data.len, self.rows * dim - pos);
+            try io_util.readExact(fd, data[0..n], off + pos);
+            for (data[0..n]) |x| hist[x] += 1;
+            pos += n;
+        }
+        var codes: [256]u8 = @splat(255);
+        var rare = self.rows * dim;
+        for (0..16) |i| {
+            const v = std.mem.findMax(usize, &hist);
+            if (hist[v] == 0) break;
+            self.lut[i] = @intCast(v);
+            codes[v] = @intCast(i);
+            if (i < 4) rare -= hist[v];
+            hist[v] = 0;
+        }
+        const four = rare > self.rows / rare_divisor and self.rows * ((dim + 1) / 2) <= data.len and std.mem.max(usize, &hist) == 0;
+        self.bits = if (four) .four else .two;
+        const per_byte: usize = if (four) 2 else 4;
+        self.stride = (dim + per_byte - 1) / per_byte;
+        const payload = data[0 .. self.rows * self.stride];
+        const flags = data[payload.len..][0..if (four) 0 else flagBytes(self.rows)];
+        @memset(flags, 0);
+        self.flags = flags;
+        const records = data[payload.len + flags.len ..];
+        var used: usize = 0;
+        // Stage reads in the unwritten payload, disjoint from this batch's output.
+        // A bounded stack tail finishes the last rows without another heap allocation.
+        var tail: [16384]u8 = undefined;
+        var row: usize = 0;
+        while (row < self.rows) {
+            const free = payload[row * self.stride ..];
+            const staging = if (free.len >= 2 * tail.len) free[free.len / 2 ..] else tail[0..];
+            const count = @min(self.rows - row, @min(chunk, staging.len) / dim);
+            try io_util.readExact(fd, staging[0 .. count * dim], off + row * dim);
+            for (0..count) |j| {
+                const src = staging[j * dim ..][0..dim];
+                const dst = payload[row * self.stride ..][0..self.stride];
+                var outside = false;
+                for (dst, 0..) |*out, k| {
+                    var byte: u8 = 0;
+                    const start = k * per_byte;
+                    for (src[start..@min(start + per_byte, dim)], 0..) |v, b| {
+                        const c = codes[v];
+                        outside = outside or c >= (if (four) @as(u8, 16) else 4);
+                        byte |= c << @intCast(b * (8 / per_byte));
+                    }
+                    out.* = byte;
+                }
+                if (outside) {
+                    if (four or used + dim + 4 > records.len) return false;
+                    @memset(dst, 0xff);
+                    flags[row / 512] |= @as(u8, 1) << @intCast(row / 64 % 8);
+                    std.mem.writeInt(u32, records[used..][0..4], @intCast(row), .little);
+                    @memcpy(records[used + 4 ..][0..dim], src);
+                    used += dim + 4;
+                }
+                row += 1;
+            }
+        }
+        self.exceptions = records[0..used];
+        return true;
+    }
+
+    pub fn readRow(self: *const ScaleBuf, row: usize, dst: []u8) void {
+        if (self.bits == .raw) {
+            @memcpy(dst, self.data[row * dst.len ..][0..dst.len]);
+            return;
+        }
+        const src = self.data[row * self.stride ..][0..self.stride];
+        // A flagged block may also contain ordinary all-3 codes. Only an exact key overrides the LUT.
+        if (self.bits == .two and self.flags[row / 512] & (@as(u8, 1) << @intCast(row / 64 % 8)) != 0 and std.mem.allEqual(u8, src, 0xff)) {
+            const size = dst.len + 4;
+            var lo: usize = 0;
+            var hi = self.exceptions.len / size;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const rec = self.exceptions[mid * size ..][0..size];
+                const key = std.mem.readInt(u32, rec[0..4], .little);
+                if (key == row) {
+                    @memcpy(dst, rec[4..]);
+                    return;
+                }
+                if (key < row) lo = mid + 1 else hi = mid;
+            }
+        }
+        for (dst, 0..) |*v, i| {
+            const code = if (self.bits == .two) (src[i / 4] >> @intCast(2 * (i % 4))) & 3 else (src[i / 2] >> @intCast(4 * (i % 2))) & 15;
+            v.* = self.lut[code];
+        }
     }
 
     pub fn retain(self: *ScaleBuf) void {
@@ -82,30 +205,74 @@ pub const ScaleBuf = struct {
     }
 };
 
-/// Baseline rows each table's cache holds when RAM headroom is tight.
+/// Auto keeps 1M rows per table with inline scales. Larger caches are opt-in.
 pub const cache_rows: u64 = 1 << 20;
-/// Expanded rows each table's cache holds when RAM headroom is moderate (`4M` rows/table).
 pub const expanded_cache_rows: u64 = 4 << 20;
-/// Large-tier rows each table's cache holds when RAM headroom is 36–47 GiB (`8M` rows/table ≈ `4.4 GB` total without `RowCache.s`).
 pub const large_cache_rows: u64 = 8 << 20;
-/// Max-tier rows each table's cache holds on 256/512 GiB class Macs (`16M` rows/table ≈ `8.9 GB` total without `RowCache.s`).
 pub const max_cache_rows: u64 = 16 << 20;
-/// Conservative full-model resident floor used when billing Engram host memory from machine RAM alone (`200 GiB`),
-/// ensuring 48–192 GiB Macs keep the baseline `1M` RowCache + disk scales while 256/512 GiB Macs enable upgrades.
+/// Reserve the model footprint when checking headroom for whole-table mapping.
 pub const assumed_model_bill_bytes: u64 = 200 << 30;
-/// Minimum RAM headroom above the model bill required to expand `RowCache` from `1M` to `4M` rows/table.
-pub const expanded_cache_min_headroom: u64 = 12 << 30;
-/// Minimum RAM headroom above the model bill required to keep full `e8m0` scale tables resident in RAM.
-pub const resident_scales_min_headroom: u64 = 24 << 30;
-/// Minimum RAM headroom above the model bill required to expand `RowCache` to `8M` rows/table (e.g. `--memory-budget-gb 240`: 40 GiB headroom).
-pub const large_cache_min_headroom: u64 = 36 << 30;
-/// Minimum RAM headroom above the model bill required to expand `RowCache` to `16M` rows/table (256 GiB Macs: 56 GiB headroom; 512 GiB: 312 GiB).
-pub const max_cache_min_headroom: u64 = 48 << 30;
-
-/// Optional A/B environment overrides (`SUSHI_ENGRAM_RESIDENT_SCALES=0|1`, `SUSHI_ENGRAM_CACHE_ROWS=<n>[K|M]`).
+/// Per-field pins shared by admission and loading. Null selects Auto.
 pub const EnvOverrides = struct {
     resident_scales: ?bool = null,
     cache_rows: ?u64 = null,
+};
+
+pub fn cacheLabel(buf: []u8, rows: u64, bytes: u64) []const u8 {
+    if (bytes == 0) return "off (0 MB)";
+    const unit: u64 = if (rows % (1 << 20) == 0) 1 << 20 else if (rows % 1024 == 0) 1024 else 1;
+    return std.fmt.bufPrint(buf, "{d}{s} rows/table ({d:.0} MB)", .{ rows / unit, if (unit == 1) "" else if (unit == 1024) "K" else "M", @as(f64, @floatFromInt(bytes)) / 1e6 }) catch unreachable;
+}
+
+/// Copyable sizing facts for a loaded model or a discovery stub. Keep the
+/// doorkeeper, set rounding and small-table clamp in the same bill as the loader.
+pub const CacheGeometry = struct {
+    rows: [max_modules]u64 = @splat(0),
+    width: u32 = 0,
+    sdim: u32 = 0,
+    scale_bytes: u64 = 0,
+    can_keep_scales: bool = false,
+    auto_rows: u64 = 0,
+    min_rows: u64 = cache_rows,
+    max_rows: u64 = max_cache_rows,
+
+    pub fn autoScales(self: CacheGeometry, cap: u64) bool {
+        return self.can_keep_scales and std.mem.max(u64, &self.rows) > cap;
+    }
+
+    pub fn bytes(self: CacheGeometry, cap: u64, resident: bool) u64 {
+        var total: u64 = 0;
+        for (self.rows) |n| total +|= RowCache.bytesFor(@min(n, cap), self.width, if (resident) 0 else self.sdim);
+        return total;
+    }
+};
+
+pub const Source = enum { default, env, settings, cli };
+
+pub const Options = struct {
+    pins: EnvOverrides = .{},
+    rows_source: Source = .default,
+    scales_source: Source = .default,
+
+    pub fn resolve(cli: @import("flag_value.zig").TableCacheFlags, saved: EnvOverrides, env: EnvOverrides) Options {
+        return .{
+            .pins = .{
+                .cache_rows = if (cli.rows) |v| v.value() else saved.cache_rows orelse env.cache_rows,
+                .resident_scales = if (cli.scales) |v| v.value() else saved.resident_scales orelse env.resident_scales,
+            },
+            .rows_source = if (cli.rows != null) .cli else if (saved.cache_rows != null) .settings else if (env.cache_rows != null) .env else .default,
+            .scales_source = if (cli.scales != null) .cli else if (saved.resident_scales != null) .settings else if (env.resident_scales != null) .env else .default,
+        };
+    }
+};
+
+pub const HostPolicy = struct {
+    headroom: u64,
+    options: Options,
+
+    pub fn forLoad(self: HostPolicy, e: Geometry, available: u64) HostPlan {
+        return hostPlanForLoadWith(e, self.headroom, available, self.options.pins);
+    }
 };
 
 /// Planned host memory for a model's Engram tables (RowCaches + optional RAM-resident e8m0 scale tables).
@@ -130,7 +297,7 @@ pub fn scaleBytes(e: Geometry) u64 {
     const sdim: u64 = e.head_dim / 32;
     if (sdim == 0) return 0;
     var total: u64 = 0;
-    for (e.rows[0..e.n]) |rows| total +|= rows *| sdim;
+    for (e.rows[0..e.n]) |rows| total +|= ScaleBuf.maxBilledBytes(rows, sdim);
     return total;
 }
 
@@ -143,6 +310,7 @@ pub fn parseEnvBool(raw: []const u8) ?bool {
 }
 
 pub fn parseEnvRows(raw: []const u8) ?u64 {
+    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off")) return 0;
     if (raw.len == 0) return null;
     var mult: u64 = 1;
     var digits = raw;
@@ -196,53 +364,22 @@ fn computeRowCacheBytes(e: Geometry, cap_rows: u64, resident_scales: bool) u64 {
     return row_cache_bytes;
 }
 
-/// Pure headroom-gated host memory plan for `e` given `free_above_bill` bytes above the model bill and `env`.
-/// Tables that fit entirely inside `RowCache` (`rows <= cache_rows`) never allocate a separate resident scale
-/// buffer automatically (since `RowCache` already holds every row). When `resident_scales` is enabled,
-/// `RowCache.s` is omitted (`sl = 0`), saving 64–256 MiB of duplicate scale RAM.
-pub fn hostPlanWith(e: Geometry, free_above_bill: u64, env: EnvOverrides) HostPlan {
+/// Headroom governs whole-table mapping separately. A resident scale buffer
+/// replaces the inline scale bytes in each cached row.
+pub fn hostPlanWith(e: Geometry, _: u64, env: EnvOverrides) HostPlan {
     if (e.n == 0) return .{};
-    const sdim: u32 = e.head_dim / 32;
-    const s_bytes = scaleBytes(e);
-    var spills_base_cache = false;
-    for (e.rows[0..e.n]) |rows| {
-        if (rows > cache_rows) {
-            spills_base_cache = true;
-            break;
-        }
-    }
-    const chosen_cache_rows: u64 = env.cache_rows orelse blk: {
-        if (!spills_base_cache) break :blk cache_rows;
-        if (free_above_bill >= max_cache_min_headroom) break :blk max_cache_rows;
-        if (free_above_bill >= large_cache_min_headroom) break :blk large_cache_rows;
-        if (free_above_bill >= expanded_cache_min_headroom) break :blk expanded_cache_rows;
-        break :blk cache_rows;
-    };
-
-    var spills_chosen_cache = false;
-    for (e.rows[0..e.n]) |rows| {
-        if (rows > chosen_cache_rows) {
-            spills_chosen_cache = true;
-            break;
-        }
-    }
-    const resident_scales: bool = if (sdim == 0 or s_bytes == 0)
-        false
-    else if (env.resident_scales) |forced|
-        forced
-    else
-        spills_chosen_cache and free_above_bill >= resident_scales_min_headroom and
-            free_above_bill >= s_bytes +| expanded_cache_min_headroom;
-
+    const chosen_cache_rows = env.cache_rows orelse cache_rows;
+    const s_bytes = if (env.resident_scales orelse false) scaleBytes(e) else 0;
+    const resident_scales = s_bytes != 0;
     return .{
         .cache_rows_per_table = chosen_cache_rows,
         .resident_scales = resident_scales,
         .row_cache_bytes = computeRowCacheBytes(e, chosen_cache_rows, resident_scales),
-        .scale_bytes = if (resident_scales) s_bytes else 0,
+        .scale_bytes = s_bytes,
     };
 }
 
-/// Pure headroom-gated host memory plan for `e` using current environment overrides.
+/// Host memory plan for `e` using current environment overrides.
 pub fn hostPlanForHeadroom(e: Geometry, free_above_bill: u64) HostPlan {
     return hostPlanWith(e, free_above_bill, envOverrides());
 }
@@ -252,46 +389,9 @@ pub fn hostPlan(e: Geometry) HostPlan {
     return hostPlanWith(e, defaultHeadroomBytes(), envOverrides());
 }
 
-fn nextLowerCacheRung(rows: u64) u64 {
-    if (rows > large_cache_rows) return large_cache_rows;
-    if (rows > expanded_cache_rows) return expanded_cache_rows;
-    return cache_rows;
-}
-
-/// Load-time host plan: starts from `hostPlanWith` and smoothly downgrades unforced upgrades if
-/// live free RAM (`live_avail`, 0 = unknown) is too tight, guaranteeing allocated bytes never exceed billed bytes.
-pub fn hostPlanForLoadWith(e: Geometry, free_above_bill: u64, live_avail: u64, env: EnvOverrides) HostPlan {
-    const billed = hostPlanWith(e, free_above_bill, env);
-    var plan = billed;
-    if (live_avail == 0) return plan;
-    if (plan.resident_scales and env.resident_scales == null) {
-        // Under moderate live RAM pressure, step RowCache down first to keep RAM-resident e8m0 scales
-        // alive (scales eliminate 50% of all SSD IOPS / 2048x read amplification).
-        if (env.cache_rows == null) {
-            while (plan.cache_rows_per_table > cache_rows and
-                live_avail < plan.scale_bytes +| plan.row_cache_bytes +| (12 << 30))
-            {
-                plan.cache_rows_per_table = nextLowerCacheRung(plan.cache_rows_per_table);
-                plan.row_cache_bytes = computeRowCacheBytes(e, plan.cache_rows_per_table, true);
-            }
-        }
-        if (live_avail < plan.scale_bytes +| plan.row_cache_bytes +| (12 << 30)) {
-            plan.resident_scales = false;
-            plan.scale_bytes = 0;
-            if (env.cache_rows == null) plan.cache_rows_per_table = billed.cache_rows_per_table;
-            plan.row_cache_bytes = computeRowCacheBytes(e, plan.cache_rows_per_table, false);
-        }
-    }
-    if (plan.cache_rows_per_table > cache_rows and env.cache_rows == null) {
-        while (plan.cache_rows_per_table > cache_rows and
-            (live_avail < plan.scale_bytes +| plan.row_cache_bytes +| (8 << 30) or
-                plan.totalBytes() > billed.totalBytes()))
-        {
-            plan.cache_rows_per_table = nextLowerCacheRung(plan.cache_rows_per_table);
-            plan.row_cache_bytes = computeRowCacheBytes(e, plan.cache_rows_per_table, plan.resident_scales);
-        }
-    }
-    return plan;
+/// Loading uses the same fixed caps as admission, including under memory pressure.
+pub fn hostPlanForLoadWith(e: Geometry, free_above_bill: u64, _: u64, env: EnvOverrides) HostPlan {
+    return hostPlanWith(e, free_above_bill, env);
 }
 
 pub fn hostPlanForLoad(e: Geometry, live_avail: u64) HostPlan {
@@ -453,12 +553,12 @@ pub const RowCache = struct {
         return doorkeeperBitsFor(rows) / 8;
     }
 
-    /// Host bytes a cache of `rows` rows holds for keys, ages, weight payload, optional scale payload,
+    /// Host bytes for the cache owner, keys, ages, weight payload, optional scale payload,
     /// and the compact doorkeeper bitset.
     pub fn bytesFor(rows: u64, wl: u32, sl: u32) u64 {
         const n = rows / WAYS * WAYS;
         if (n == 0) return 0;
-        return n *| (@as(u64, wl) + @as(u64, sl) + 8) +| doorkeeperBytesFor(n);
+        return @sizeOf(RowCache) +| n *| (@as(u64, wl) + @as(u64, sl) + 8) +| doorkeeperBytesFor(n);
     }
 
     // Commit the budgeted payload at load so random cold fills don't fault it in.
@@ -782,11 +882,11 @@ pub const RowCache = struct {
         comptime do_prefetch: bool,
         ids: []const u32,
         slots: []u32,
-        scales_ram: ?[]const u8,
+        scales_ram: ?*const ScaleBuf,
         sdim: u32,
     ) bool {
         if (sdim > 0 and self.sl == 0) {
-            const max_scale_id = scales_ram.?.len / sdim;
+            const max_scale_id = scales_ram.?.rows;
             return self.probeSerialSlotsMode(do_prefetch, true, ids, slots, max_scale_id);
         }
         return self.probeSerialSlotsMode(do_prefetch, false, ids, slots, 0);
@@ -797,7 +897,7 @@ pub const RowCache = struct {
         parts: usize,
         ids: []const u32,
         slots: []u32,
-        scales_ram: ?[]const u8,
+        scales_ram: ?*const ScaleBuf,
         sdim: u32,
     ) bool {
         if (parts <= 1) {
@@ -807,7 +907,7 @@ pub const RowCache = struct {
             return self.probeSerialSlotsLocked(false, ids, slots, scales_ram, sdim);
         }
         const check_ram = sdim > 0 and self.sl == 0;
-        const max_scale_id: usize = if (check_ram) scales_ram.?.len / sdim else 0;
+        const max_scale_id: usize = if (check_ram) scales_ram.?.rows else 0;
         const Probe = struct {
             missed: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
             cache: *const RowCache align(std.atomic.cache_line),
@@ -869,7 +969,7 @@ pub const RowCache = struct {
         slots: []const u32,
         w: []u8,
         s: []u8,
-        ram: []const u8,
+        ram: *const ScaleBuf,
         sdim: u32,
     ) void {
         const wl = self.wl;
@@ -886,7 +986,7 @@ pub const RowCache = struct {
                 io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
                 switch (comptime mode) {
                     .inline_s => io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]),
-                    .ram_s => io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]),
+                    .ram_s => ram.readRow(id, s[i * sdim ..][0..sdim]),
                     .none => {},
                 }
             }
@@ -898,7 +998,7 @@ pub const RowCache = struct {
             if (comptime has_w) io_util.fastCopy(w[i * wl ..][0..wl], self.w[slot * wl ..][0..wl]);
             switch (comptime mode) {
                 .inline_s => io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]),
-                .ram_s => io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]),
+                .ram_s => ram.readRow(id, s[i * sdim ..][0..sdim]),
                 .none => {},
             }
         }
@@ -913,11 +1013,11 @@ pub const RowCache = struct {
         slots: []const u32,
         w: []u8,
         s: []u8,
-        scales_ram: ?[]const u8,
+        scales_ram: ?*const ScaleBuf,
         sdim: u32,
     ) void {
         const mode = self.scaleMode(sdim);
-        const ram: []const u8 = if (mode == .ram_s) scales_ram.? else &.{};
+        const ram: *const ScaleBuf = if (mode == .ram_s) scales_ram.? else undefined;
         if (self.wl > 0) {
             switch (mode) {
                 .none => self.copyFromSlotsSerialMode(do_prefetch, true, .none, ids, slots, w, s, ram, sdim),
@@ -940,7 +1040,7 @@ pub const RowCache = struct {
         slots: []const u32,
         w: []u8,
         s: []u8,
-        scales_ram: ?[]const u8,
+        scales_ram: ?*const ScaleBuf,
         sdim: u32,
     ) void {
         if (parts <= 1) {
@@ -953,14 +1053,14 @@ pub const RowCache = struct {
         }
         const base_tick = self.tick;
         const mode = self.scaleMode(sdim);
-        const ram_slice: []const u8 = if (mode == .ram_s) scales_ram.? else &.{};
+        const ram_slice: *const ScaleBuf = if (mode == .ram_s) scales_ram.? else undefined;
         const Copy = struct {
             cache: *RowCache,
             ids: []const u32,
             slots: []const u32,
             w: []u8,
             s: []u8,
-            ram: []const u8,
+            ram: *const ScaleBuf,
             sdim: u32,
             mode: ScaleMode,
             base_tick: u32,
@@ -984,7 +1084,7 @@ pub const RowCache = struct {
                         io_util.fastCopy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
                         switch (comptime smode) {
                             .inline_s => io_util.fastCopy(c.s[i * sl ..][0..sl], c.cache.s[slot * sl ..][0..sl]),
-                            .ram_s => io_util.fastCopy(c.s[i * c.sdim ..][0..c.sdim], c.ram[@as(usize, id) * c.sdim ..][0..c.sdim]),
+                            .ram_s => c.ram.readRow(id, c.s[i * c.sdim ..][0..c.sdim]),
                             .none => {},
                         }
                     }
@@ -994,7 +1094,7 @@ pub const RowCache = struct {
                     if (comptime has_w) io_util.fastCopy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
                     switch (comptime smode) {
                         .inline_s => io_util.fastCopy(c.s[i * sl ..][0..sl], c.cache.s[slot * sl ..][0..sl]),
-                        .ram_s => io_util.fastCopy(c.s[i * c.sdim ..][0..c.sdim], c.ram[@as(usize, id) * c.sdim ..][0..c.sdim]),
+                        .ram_s => c.ram.readRow(id, c.s[i * c.sdim ..][0..c.sdim]),
                         .none => {},
                     }
                 }
@@ -1040,18 +1140,17 @@ pub const RowCache = struct {
         self.hits += ids.len;
     }
 
-    fn probeAllNoSlotsLocked(self: *const RowCache, ids: []const u32, scales_ram: ?[]const u8, sdim: u32) bool {
+    fn probeAllNoSlotsLocked(self: *const RowCache, ids: []const u32, scales_ram: ?*const ScaleBuf, sdim: u32) bool {
         for (ids) |id| {
             if (self.find(id) == null) return false;
             if (sdim > 0 and self.sl == 0) {
-                const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
-                if (need_end > scales_ram.?.len) return false;
+                if (id >= scales_ram.?.rows) return false;
             }
         }
         return true;
     }
 
-    fn copyNoSlotsLocked(self: *RowCache, ids: []const u32, w: []u8, s: []u8, scales_ram: ?[]const u8, sdim: u32) void {
+    fn copyNoSlotsLocked(self: *RowCache, ids: []const u32, w: []u8, s: []u8, scales_ram: ?*const ScaleBuf, sdim: u32) void {
         const wl = self.wl;
         const sl = self.sl;
         for (ids, 0..) |id, i| {
@@ -1061,7 +1160,7 @@ pub const RowCache = struct {
             if (sl > 0) {
                 io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]);
             } else if (sdim > 0) {
-                io_util.fastCopy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
+                scales_ram.?.readRow(id, s[i * sdim ..][0..sdim]);
             }
         }
         self.hits += ids.len;
@@ -1074,7 +1173,7 @@ pub const RowCache = struct {
     }
 
     /// Like `tryLookupAll`, sourcing scale bytes from `scales_ram` when `self.sl == 0` and `sdim > 0`.
-    pub fn tryLookupAllWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, scales_ram: ?[]const u8, sdim: u32) bool {
+    pub fn tryLookupAllWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, scales_ram: ?*const ScaleBuf, sdim: u32) bool {
         if (sdim > 0 and self.sl == 0 and scales_ram == null) return false;
         self.lock();
         defer self.unlock();
@@ -1108,7 +1207,7 @@ pub const RowCache = struct {
         gpa: std.mem.Allocator,
         ids: []const u32,
         w_row: u32,
-        scales_ram: ?[]const u8,
+        scales_ram: ?*const ScaleBuf,
         sdim: u32,
     ) !?CachedRaw {
         if (sdim > 0 and self.sl == 0 and scales_ram == null) return null;
@@ -1153,7 +1252,7 @@ pub const RowCache = struct {
         w: []u8,
         s: []u8,
         missed: []u32,
-        ram: []const u8,
+        ram: *const ScaleBuf,
         sdim: u32,
         max_scale_id: usize,
     ) usize {
@@ -1176,7 +1275,7 @@ pub const RowCache = struct {
                             k += 1;
                             continue;
                         }
-                        io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]);
+                        ram.readRow(id, s[i * sdim ..][0..sdim]);
                     },
                     .inline_s => io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]),
                     .none => {},
@@ -1198,7 +1297,7 @@ pub const RowCache = struct {
                         k += 1;
                         continue;
                     }
-                    io_util.fastCopy(s[i * sdim ..][0..sdim], ram[@as(usize, id) * sdim ..][0..sdim]);
+                    ram.readRow(id, s[i * sdim ..][0..sdim]);
                 },
                 .inline_s => io_util.fastCopy(s[i * sl ..][0..sl], self.s[slot * sl ..][0..sl]),
                 .none => {},
@@ -1218,7 +1317,7 @@ pub const RowCache = struct {
         w: []u8,
         s: []u8,
         missed: []u32,
-        scales_ram: ?[]const u8,
+        scales_ram: ?*const ScaleBuf,
         sdim: u32,
     ) usize {
         const mode = self.scaleMode(sdim);
@@ -1227,8 +1326,8 @@ pub const RowCache = struct {
             self.misses += ids.len;
             return ids.len;
         }
-        const ram: []const u8 = if (mode == .ram_s) scales_ram.? else &.{};
-        const max_scale_id: usize = if (mode == .ram_s) ram.len / sdim else 0;
+        const ram: *const ScaleBuf = if (mode == .ram_s) scales_ram.? else undefined;
+        const max_scale_id: usize = if (mode == .ram_s) ram.rows else 0;
         if (self.wl > 0) {
             return switch (mode) {
                 .none => self.lookupWithScalesMode(do_prefetch, true, .none, ids, w, s, missed, ram, sdim, max_scale_id),
@@ -1246,14 +1345,14 @@ pub const RowCache = struct {
     // The caller holds the cache lock across the join. Each worker owns a contiguous
     // output range and records slots in the existing miss buffer. Replay hits in
     // order so duplicate rows across workers get exactly the serial LFU and tick.
-    fn lookupWideLocked(self: *RowCache, parts: usize, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?[]const u8, sdim: u32) usize {
+    fn lookupWideLocked(self: *RowCache, parts: usize, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?*const ScaleBuf, sdim: u32) usize {
         const Gather = struct {
             cache: *const RowCache,
             ids: []const u32,
             w: []u8,
             s: []u8,
             slots: []u32,
-            ram: []const u8,
+            ram: *const ScaleBuf,
             dim: usize,
             limit: usize,
 
@@ -1274,15 +1373,15 @@ pub const RowCache = struct {
                             g.slots[i] = EMPTY;
                             continue;
                         }
-                        io_util.fastCopy(g.s[i * g.dim ..][0..g.dim], g.ram[id * g.dim ..][0..g.dim]);
+                        g.ram.readRow(id, g.s[i * g.dim ..][0..g.dim]);
                     }
                     if (c.wl > 0) io_util.fastCopy(g.w[i * c.wl ..][0..c.wl], c.w[slot * c.wl ..][0..c.wl]);
                     g.slots[i] = @intCast(slot);
                 }
             }
         };
-        const ram = scales_ram orelse &.{};
-        const gather: Gather = .{ .cache = self, .ids = ids, .w = w, .s = s, .slots = missed, .ram = ram, .dim = sdim, .limit = if (sdim > 0) ram.len / sdim else 0 };
+        const ram = scales_ram orelse undefined;
+        const gather: Gather = .{ .cache = self, .ids = ids, .w = w, .s = s, .slots = missed, .ram = ram, .dim = sdim, .limit = if (scales_ram) |sb| sb.rows else 0 };
         fanOut(parts, &gather, Gather.run);
         var k: usize = 0;
         for (missed[0..ids.len], 0..) |slot, i| {
@@ -1303,7 +1402,7 @@ pub const RowCache = struct {
     }
 
     /// Like `lookup`, sourcing scale bytes for hits from `scales_ram` when `self.sl == 0` and `sdim > 0`.
-    pub fn lookupWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?[]const u8, sdim: u32) usize {
+    pub fn lookupWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?*const ScaleBuf, sdim: u32) usize {
         self.lock();
         defer self.unlock();
         const parts = hostParts(ids.len);
@@ -3276,6 +3375,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
             const n_resident: usize = 48;
             const ram_rows: usize = 256;
             const scales_ram: ?[]u8 = if (resident_scales) try testing.allocator.alloc(u8, ram_rows * sl) else null;
+            const sidecar: ?*const ScaleBuf = if (scales_ram) |buf| &.{ .data = buf, .rows = ram_rows, .gpa = std.testing.allocator } else null;
             defer if (scales_ram) |buf| testing.allocator.free(buf);
             if (scales_ram) |buf| {
                 for (0..ram_rows) |r| {
@@ -3334,7 +3434,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                 const misses_before = cache.misses;
                 @memset(w_out, 0xCC);
                 @memset(s_out, 0xDD);
-                try testing.expect(cache.tryLookupAllWithScales(ids, w_out, s_out, scales_ram, sl));
+                try testing.expect(cache.tryLookupAllWithScales(ids, w_out, s_out, sidecar, sl));
                 try testing.expectEqual(hits_before + len, cache.hits);
                 try testing.expectEqual(misses_before, cache.misses);
                 const expected_tick = ((RowCache.AGE_TICK_MASK - 2) +% @as(u32, @truncate(len))) & RowCache.AGE_TICK_MASK;
@@ -3388,7 +3488,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                     const saved_tick = cache.tick;
                     const saved_hits = cache.hits;
                     const saved_misses = cache.misses;
-                    try testing.expect(!cache.tryLookupAllWithScales(ids, w_out, s_out, scales_ram, sl));
+                    try testing.expect(!cache.tryLookupAllWithScales(ids, w_out, s_out, sidecar, sl));
                     try testing.expectEqual(saved_tick, cache.tick);
                     try testing.expectEqual(saved_hits, cache.hits);
                     try testing.expectEqual(saved_misses, cache.misses);
@@ -3399,7 +3499,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                     const l_misses_before = cache.misses;
                     @memset(w_out, 0xEE);
                     @memset(s_out, 0xFF);
-                    const got_k = cache.lookupWithScales(ids, w_out, s_out, missed, scales_ram, sl);
+                    const got_k = cache.lookupWithScales(ids, w_out, s_out, missed, sidecar, sl);
                     try testing.expectEqual(exp_k, got_k);
                     try testing.expectEqualSlices(u32, expected_misses[0..exp_k], missed[0..got_k]);
                     try testing.expectEqual(l_hits_before + (len - exp_k), cache.hits);
@@ -3424,7 +3524,7 @@ test "engram_store RowCache guarded prefetch: exact hasAll, tryLookupAllWithScal
                     const saved_tick = cache.tick;
                     const saved_hits = cache.hits;
                     const saved_misses = cache.misses;
-                    try testing.expectEqual(@as(usize, 0), cache.lookupWithScales(ids, w_out, s_out, missed, scales_ram, sl));
+                    try testing.expectEqual(@as(usize, 0), cache.lookupWithScales(ids, w_out, s_out, missed, sidecar, sl));
                     try testing.expectEqual(saved_tick, cache.tick);
                     try testing.expectEqual(saved_hits, cache.hits);
                     try testing.expectEqual(saved_misses, cache.misses);
@@ -4040,6 +4140,7 @@ test "engram_store E4 tryLookupAllWithScales and tryLookupAllAllocWithScales dif
         defer ref_cache.deinit();
 
         const scales_ram: ?[]u8 = if (resident_scales) try a.alloc(u8, ram_rows * sl) else null;
+        const sidecar: ?*const ScaleBuf = if (scales_ram) |buf| &.{ .data = buf, .rows = ram_rows, .gpa = std.testing.allocator } else null;
         defer if (scales_ram) |buf| a.free(buf);
         if (scales_ram) |buf| {
             for (0..ram_rows) |r| {
@@ -4094,7 +4195,7 @@ test "engram_store E4 tryLookupAllWithScales and tryLookupAllAllocWithScales dif
 
             // 1. tryLookupAllWithScales bit-exact parity vs Ref.lookup.
             try testing.expect(Ref.lookup(&ref_cache, ids, ref_w, ref_s, scales_ram, sl));
-            try testing.expect(got_cache.tryLookupAllWithScales(ids, got_w, got_s, scales_ram, sl));
+            try testing.expect(got_cache.tryLookupAllWithScales(ids, got_w, got_s, sidecar, sl));
             try testing.expectEqualSlices(u8, ref_w, got_w);
             try testing.expectEqualSlices(u8, ref_s, got_s);
             try testing.expectEqual(ref_cache.tick, got_cache.tick);
@@ -4109,7 +4210,7 @@ test "engram_store E4 tryLookupAllWithScales and tryLookupAllAllocWithScales dif
             ref_cache.tick = start_tick;
             got_cache.hits = ref_cache.hits;
             try testing.expect(Ref.lookup(&ref_cache, ids, ref_w, ref_s, scales_ram, sl));
-            const alloc_hit = (try got_cache.tryLookupAllAllocWithScales(a, ids, wl, scales_ram, sl)) orelse return error.TestExpectedCacheHit;
+            const alloc_hit = (try got_cache.tryLookupAllAllocWithScales(a, ids, wl, sidecar, sl)) orelse return error.TestExpectedCacheHit;
             defer {
                 a.free(alloc_hit.w);
                 a.free(alloc_hit.s);
@@ -4127,8 +4228,8 @@ test "engram_store E4 tryLookupAllWithScales and tryLookupAllAllocWithScales dif
                 @memset(got_w, 0);
                 @memset(got_s, 0);
                 got_cache.hits = ref_cache.hits - n;
-                try testing.expect(got_cache.probeAllNoSlotsLocked(ids, scales_ram, sl));
-                got_cache.copyNoSlotsLocked(ids, got_w, got_s, scales_ram, sl);
+                try testing.expect(got_cache.probeAllNoSlotsLocked(ids, sidecar, sl));
+                got_cache.copyNoSlotsLocked(ids, got_w, got_s, sidecar, sl);
                 try testing.expectEqualSlices(u8, ref_w, got_w);
                 try testing.expectEqualSlices(u8, ref_s, got_s);
                 try testing.expectEqual(ref_cache.tick, got_cache.tick);
@@ -4142,8 +4243,8 @@ test "engram_store E4 tryLookupAllWithScales and tryLookupAllAllocWithScales dif
                 const saved_hits = got_cache.hits;
                 const saved_misses = got_cache.misses;
                 ids[n / 2] = 999_999;
-                try testing.expect(!got_cache.tryLookupAllWithScales(ids, got_w, got_s, scales_ram, sl));
-                try testing.expect((try got_cache.tryLookupAllAllocWithScales(a, ids, wl, scales_ram, sl)) == null);
+                try testing.expect(!got_cache.tryLookupAllWithScales(ids, got_w, got_s, sidecar, sl));
+                try testing.expect((try got_cache.tryLookupAllAllocWithScales(a, ids, wl, sidecar, sl)) == null);
                 try testing.expectEqual(saved_tick, got_cache.tick);
                 try testing.expectEqual(saved_hits, got_cache.hits);
                 try testing.expectEqual(saved_misses, got_cache.misses);
@@ -4365,7 +4466,7 @@ test "engram_store RowCache division-free invariants: victimScore exactness, Lem
         var s_out: [8]u8 = @splat(0);
         var miss_out: [4]u32 = @splat(0);
         const query = [_]u32{ 0, 2, 5, 3 }; // id=5 exceeds ram.len/sdim=4 -> must miss
-        const nm = cache.lookupWithScales(&query, &w_out, &s_out, &miss_out, &ram, sdim);
+        const nm = cache.lookupWithScales(&query, &w_out, &s_out, &miss_out, &.{ .data = &ram, .rows = 4, .gpa = testing.allocator }, sdim);
         try testing.expectEqual(@as(usize, 1), nm);
         try testing.expectEqual(@as(u32, 2), miss_out[0]);
         try testing.expectEqualSlices(u8, &.{ 10, 11 }, s_out[0..2]);
@@ -4373,9 +4474,9 @@ test "engram_store RowCache division-free invariants: victimScore exactness, Lem
         try testing.expectEqualSlices(u8, &.{ 40, 41 }, s_out[6..8]);
 
         // tryLookupAllWithScales rejects when id=5 is present, succeeds for valid subset.
-        try testing.expect(!cache.tryLookupAllWithScales(&query, &w_out, &s_out, &ram, sdim));
+        try testing.expect(!cache.tryLookupAllWithScales(&query, &w_out, &s_out, &.{ .data = &ram, .rows = 4, .gpa = testing.allocator }, sdim));
         const valid_q = [_]u32{ 0, 2, 3 };
-        try testing.expect(cache.tryLookupAllWithScales(&valid_q, w_out[0..12], s_out[0..6], &ram, sdim));
+        try testing.expect(cache.tryLookupAllWithScales(&valid_q, w_out[0..12], s_out[0..6], &.{ .data = &ram, .rows = 4, .gpa = testing.allocator }, sdim));
         try testing.expectEqualSlices(u8, &.{ 10, 11, 30, 31, 40, 41 }, s_out[0..6]);
     }
 }
@@ -4730,7 +4831,7 @@ test "engram_store wide mixed lookup preserves serial ages, repeated hits and or
     for (0..3) |mode| {
         const sl: u32 = @intFromBool(mode == 1);
         const dim: u32 = @intFromBool(mode != 0);
-        const ram: ?[]const u8 = if (mode == 2) &.{ 9, 8 } else null;
+        const ram: ?*const ScaleBuf = if (mode == 2) &.{ .data = &.{ 9, 8 }, .rows = 2, .gpa = a } else null;
         var cache = try RowCache.init(a, 8, 1, sl);
         defer cache.deinit();
         for (0..3) |i| cache.insertPairLocked(@intCast(i), &.{@intCast(i + 1)}, &.{@intCast(i + 4)});
@@ -4752,4 +4853,89 @@ test "engram_store wide mixed lookup preserves serial ages, repeated hits and or
         try std.testing.expectEqual(n - k, cache.hits);
         try std.testing.expectEqual(k, cache.misses);
     }
+}
+
+test "engram_store Auto uses 1M rows and disk scales at any headroom" {
+    const t = std.testing;
+    var label: [96]u8 = undefined;
+    try t.expectEqualStrings("off (0 MB)", cacheLabel(&label, 0, 0));
+    const e = Geometry{ .n = 2, .rows = .{ 384_006_168, 384_016_682, 0, 0 }, .head_dim = 256 };
+    const gib: u64 = 1 << 30;
+    const headroom = headroomBytesForBudget(256 * gib, 0);
+    const billed = hostPlanWith(e, headroom, .{});
+    try t.expectEqual(@as(u64, 1 << 20), billed.cache_rows_per_table);
+    try t.expect(!billed.resident_scales);
+    try t.expectEqual(@as(u64, 0), billed.scale_bytes);
+    try t.expectEqual(2 * RowCache.bytesFor(1 << 20, 256, 8), billed.totalBytes());
+    const only_scales = hostPlanWith(e, headroom, .{ .cache_rows = 0, .resident_scales = true });
+    try t.expectEqual(@as(u64, 1_539_795_806 + 2 * @sizeOf(ScaleBuf)), only_scales.totalBytes());
+    try t.expectEqual(@as(u64, 0), only_scales.row_cache_bytes);
+    for ([_]u64{ 0, 11, 12, 23, 24, 40, 312 }) |free| {
+        try t.expectEqualDeep(billed, hostPlanWith(e, free * gib, .{}));
+        try t.expectEqualDeep(billed, hostPlanForLoadWith(e, headroom, free * gib, .{}));
+    }
+}
+
+test "engram_store packed scales are lossless across byte codes, rare rows and budget fallback" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 16384;
+    const raw = try t.allocator.alloc(u8, rows * 64);
+    defer t.allocator.free(raw);
+    try t.expect((try ScaleBuf.load(t.allocator, -1, 0, 0, 8)) == null);
+    const Case = struct { values: usize, dim: usize = 9, count: usize = rows, rare: bool = false };
+    for ([_]Case{
+        .{ .values = 1 },            .{ .values = 2 },                          .{ .values = 3 },                            .{ .values = 4 },
+        .{ .values = 5 },            .{ .values = 6 },                          .{ .values = 7 },                            .{ .values = 8, .dim = 8 },
+        .{ .values = 16, .dim = 2 }, .{ .values = 256, .dim = 64, .count = 4 }, .{ .values = 256, .dim = 64, .rare = true }, .{ .values = 256, .dim = 8 },
+    }) |case| {
+        const n = case.values;
+        const dim = case.dim;
+        const count = case.count;
+        const bytes = raw[0 .. count * dim];
+        const hot = if (n <= 8) @min(n, 4) else n;
+        for (bytes, 0..) |*v, i| v.* = @intCast(i % hot);
+        if (case.rare) @memset(bytes[256..], 118);
+        if (n > 4 and n <= 8) {
+            for (4..n) |k| bytes[k - 4] = @intCast(k);
+            bytes[bytes.len - 1] = 4;
+            if (n == 8) @memset(bytes[dim..][0..dim], 3);
+        }
+        try td.dir.writeFile(io, .{ .sub_path = "scales", .data = bytes });
+        const file = try td.dir.openFile(io, "scales", .{});
+        defer file.close(io);
+        const opt = try ScaleBuf.load(t.allocator, file.handle, 0, count, @intCast(dim));
+        if (n == 256 and dim == 8) {
+            try t.expect(opt == null);
+            continue;
+        }
+        const sb = opt orelse return error.MissingScales;
+        defer sb.release();
+        try t.expect(@sizeOf(ScaleBuf) + sb.data.len <= ScaleBuf.maxBilledBytes(count, dim));
+        if (count == 4) try t.expect(sb.bits == .raw) else if (n == 16) try t.expect(sb.bits == .four) else try t.expect(sb.bits == .two);
+        if (case.rare) try t.expectEqual(4 * (4 + dim), sb.exceptions.len);
+        var dst: [64]u8 = undefined;
+        for (0..count) |i| {
+            sb.readRow(i, dst[0..dim]);
+            try t.expectEqualSlices(u8, bytes[i * dim ..][0..dim], dst[0..dim]);
+        }
+    }
+}
+
+test "engram_store cache bills cover heap owners as well as their slices" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(t.io, .{ .sub_path = "s", .data = &@as([8192]u8, @splat(123)) });
+    const file = try dir.dir.openFile(t.io, "s", .{});
+    defer file.close(t.io);
+    try t.expect(try ScaleBuf.load(t.allocator, file.handle, 0, 1024, 0) == null);
+    const sb = (try ScaleBuf.load(t.allocator, file.handle, 0, 1024, 8)).?;
+    defer sb.release();
+    try t.expectEqual(@sizeOf(ScaleBuf) + sb.data.len, ScaleBuf.maxBilledBytes(1024, 8));
+    const rc = try RowCache.create(t.allocator, 8, 256, 0);
+    defer rc.destroy();
+    try t.expectEqual(@sizeOf(RowCache) + rc.keys.len * 8 + rc.w.len + rc.filter.len * 8, RowCache.bytesFor(8, 256, 0));
 }

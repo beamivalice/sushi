@@ -4,9 +4,9 @@ A temporary A/B knob is fine while a kernel, optimization or fix is being develo
 
 **Reading the columns.** *where* is file:line of the read site (served path first; a group lists files). *read* is `once` (cached on first use on the served path), `boot` or `load` (once at startup or model load), `per request`, `per call` / `per forward` / `per round` (an uncached `getenv` on a repeated path), or `test` (never on the served path). Every diagnostic read treats empty and a leading `0` as off. *documented* is a hit in `docs/`, `README.md`, `tests/AGENTS.md` or `--help`.
 
-**Summary.** 215 unique vars (217 entries across the six active tables; `MLX_ENABLE_TF32` appears in both Tradeoff levers and Diagnostics, and `HF_HOME` appears in both Hugging Face rows under Paths and config). By kind: tradeoff levers 14, diagnostics 91, microbenches 20, test-only seams 75, paths and config 14 unique (15 entries), flag twins that are not equivalents 2.
+**Summary.** 217 unique vars (219 entries across the six active tables; `MLX_ENABLE_TF32` appears in both Tradeoff levers and Diagnostics, and `HF_HOME` appears in both Hugging Face rows under Paths and config). By kind: tradeoff levers 16, diagnostics 91, microbenches 20, test-only seams 75, paths and config 14 unique (15 entries), flag twins that are not equivalents 2.
 
-## Tradeoff levers (14)
+## Tradeoff levers (16)
 
 Two arms that trade speed, memory or exactness, or a policy a user may want to move.
 
@@ -15,6 +15,8 @@ Two arms that trade speed, memory or exactness, or a policy a user may want to m
 | `MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER` | read by MLX (`device.cpp`), not sushi; mirrored by `gpu_mem.resolveMlxCadence` (`gpu_mem.zig:181, 185-186`) | MLX's arch default (50 / 50 on Max and Ultra, 40 / 40 on base and Pro). A larger MB per buffer keeps more prefill inputs alive and the bill adds (MB - 50) MiB x 9/8 for it; ops per buffer is not billed (measured no effect) | once, at startup | yes: engine-memory-admission |
 | `MLX_ENABLE_TF32` | `qwen4_qsa_select.zig:169, qwen4_kld.zig:20, dsv41/kld_capture.zig:105, glm5_kld_capture.zig:237, hy4_kld_capture.zig:34, step5_kld_capture.zig:48` | default on: the QSA score GEMM may use TF32 on NAX; `0` keeps f32. Qwen, DeepSeek, GLM, Hy4, and Step-5 teacher captures enforce `0` and stamp `tf32` in `baseline.json` | once | yes: glm5-kernels, glm5-kld, quality-kld, step5-arch, ... |
 | `QWEN4_PLE_PREFETCH_PREFILL` | `qwen4_exp.zig:884` | wide n-gram gather arm: unset or `1` = pooled parallel `pread` via `engram_store.BatchPool` + `RowCache` (default under unconditional `F_NOCACHE=1`), `0` = serial `pread` walk | once | yes: qwen4-arch, qwen4-perf |
+| `SUSHI_ENGRAM_CACHE_ROWS` | `engram_store.envOverrides` | Legacy `<n>[K or M]` row cap. DeepSeek, Hy4 and Qwen PLE prefer the CLI and saved setting. | load | [usage](usage.md#engram-settings) |
+| `SUSHI_ENGRAM_RESIDENT_SCALES` | `engram_store.envOverrides` | Legacy DeepSeek e8m0 scale switch, e.g. `1` or `0`. CLI and saved settings take precedence. | load | [usage](usage.md#engram-settings) |
 | `SUSHI_DECODE_ASYNC_LADDER` | `trunk.zig:849, qwen4_state.zig:380` | unset: batched Qwen4 decode ladders every 4th layer, other paths serial; `0\|off` off, `auto` every 8th, `<n>` every n-th | load | yes: engine-kernels, qwen4-perf |
 | `SUSHI_DFLASH_QUANT_BITS` | `dflash.zig:411` | affine width of the DFlash sidecar requant (default 8; `0\|off` or an unsupported width keeps dense bf16) | load | no |
 | `SUSHI_DSV41_ATTN_FULL_SPAN` | `dsv41_mla.zig:1143` (`attnFullSpanOn`) | A/B kill switch, default on: a wide chunk's attention heads run as one `attnFused` launch over every span (`0`/`off`/`false` launches per span) | per chunk | no |

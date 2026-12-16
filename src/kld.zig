@@ -63,6 +63,7 @@ pub const Options = struct {
     /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
     ngram_bf16_dir: []const u8 = "",
     ssd_prefetch: ?u8 = null,
+    engram: @import("flag_value.zig").TableCacheFlags = .{},
     pick_tolerance: f32 = 0,
     cache_bias: ?model_settings_mod.ExpertCacheBias = null,
     wired_mode: ?wired_pin.Mode = null,
@@ -141,6 +142,8 @@ const ValueFlag = enum {
     memory_budget_gb,
     ssd_budget_gb,
     ssd_prefetch,
+    engram_cache_rows,
+    engram_resident_scales,
     expert_pick_tolerance,
     expert_cache_bias,
     wired,
@@ -167,6 +170,8 @@ const value_flags = [_]struct { []const u8, ValueFlag }{
     .{ "--drop-expert", .drop_expert },
     .{ "--memory-budget-gb", .memory_budget_gb },
     .{ "--ssd-budget-gb", .ssd_budget_gb },
+    .{ "--engram-cache-rows", .engram_cache_rows },
+    .{ "--engram-resident-scales", .engram_resident_scales },
     .{ "--ssd-prefetch", .ssd_prefetch },
     .{ "--expert-pick-tolerance", .expert_pick_tolerance },
     .{ "--expert-cache-bias", .expert_cache_bias },
@@ -252,6 +257,8 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                     o.memory_budget_bytes = streaming_budget.memoryBudgetTenthsToBytes(o.memory_budget_tenths);
                 },
                 .ssd_budget_gb => o.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(v) catch return error.BadFlagValue,
+                .engram_cache_rows => o.engram.rows = @import("flag_value.zig").EngramRows.parse(v) orelse return error.BadFlagValue,
+                .engram_resident_scales => o.engram.scales = @import("flag_value.zig").EngramScales.parse(v) orelse return error.BadFlagValue,
                 .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
                 .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
                 .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
@@ -327,6 +334,10 @@ pub const USAGE =
     \\                        the KLD: without it the load takes model-settings, else serve's RAM default.
     \\  --ssd-budget-gb <n>   [deprecated; removed in Sushi 2.0 — use --memory-budget-gb] weights-only expert streaming
     \\                        budget (GiB). Cannot be combined with --memory-budget-gb.
+    \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
+    \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
+    \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
+    \\                        Hy4 auto uses 1M rows (~0.84 GB), off below 48 GiB.
     \\  --ssd-prefetch <n>    streamed-expert prefetch read cap: percent (0..100, default 0) of the SSD read rate; 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
@@ -490,6 +501,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         self.config.ngram_bf16_dir = try allocator.dupe(u8, opts.ngram_bf16_dir);
     }
     try offline.refuse(&self.config, opts);
+    self.config.engram_flags = opts.engram;
     if (arch_flags.archFlagRefusal(&self.config, .{ .drop_expert = opts.drop_expert != 0, .ssd_prefetch = opts.ssd_prefetch != null, .loop = opts.loop })) |why| {
         log.err("{s}\n", .{why});
         return error.LaunchFlagUnsupported;
@@ -2241,4 +2253,12 @@ test "kld scoringCtx: the forward's enable_thinking matches the rendered prompt'
     // A forward no request carries (a `null` ctx) always takes LoopCD, so an un-stamped trunk default never
     // silently changes what a scored run extrapolates.
     try testing.expect(loop_spec.cdApplies(false, false));
+}
+
+test "kld: Engram flags share launch values" {
+    for ([_][]const u8{ "on", "true", "1", "off", "false", "0" }, 0..) |v, i| {
+        const o = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--engram-cache-rows", "8M", "--engram-resident-scales", v });
+        try testing.expect(o.engram.rows == .@"8M");
+        try testing.expectEqual(i < 3, o.engram.scales.?.value().?);
+    }
 }

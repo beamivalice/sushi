@@ -73,27 +73,14 @@ pub const Engram = struct {
 
 /// Matches `engram_store.RowCache.WAYS` (asserted at comptime in `hy4_weights.zig`).
 pub const engram_cache_ways: u64 = engram_store.RowCache.WAYS;
-/// Per-table Engram `RowCache` row caps by effective RAM headroom.
-/// On release Hy4 (4 BF16 tables × 192 B/row + 8 B metadata = 200 B/row):
-/// - `< 48 GiB`: `0` (disabled when RAM headroom is tight)
-/// - `48..128 GiB` (or unread `0` fallback): `1M` rows/table (~800 MiB across 4 tables)
-/// - `128..192 GiB`: `2M` rows/table (~1.6 GiB across 4 tables)
-/// - `192..384 GiB` (256 GiB Macs): `4M` rows/table (~3.2 GiB across 4 tables)
-/// - `>= 384 GiB` (512 GiB Macs): `8M` rows/table (~6.4 GiB across 4 tables)
+/// Auto reserves about 0.84 GB across the four release BF16 tables.
 pub const engram_cache_rows_min: u64 = 1 << 20;
-pub const engram_cache_rows_mid: u64 = 2 << 20;
-pub const engram_cache_rows_max: u64 = 4 << 20;
-pub const engram_cache_rows_512g: u64 = 8 << 20;
+pub const engram_cache_rows_max: u64 = 8 << 20;
 
 pub fn engramCacheRowsCapWithEnv(ram_bytes: u64, env: engram_store.EnvOverrides) u64 {
-    const gib: u64 = 1 << 30;
     if (env.cache_rows) |forced| return forced;
-    if (ram_bytes == 0) return engram_cache_rows_min;
-    if (ram_bytes < 48 * gib) return 0;
-    if (ram_bytes < 128 * gib) return engram_cache_rows_min;
-    if (ram_bytes < 192 * gib) return engram_cache_rows_mid;
-    if (ram_bytes < 384 * gib) return engram_cache_rows_max;
-    return engram_cache_rows_512g;
+    if (ram_bytes != 0 and ram_bytes < 48 << 30) return 0;
+    return engram_cache_rows_min;
 }
 
 pub fn engramCacheRowsCap(ram_bytes: u64) u64 {
@@ -778,6 +765,7 @@ test "hy4 config: a pack's vision_quant reads as affine 8 at the tower's group, 
 }
 
 test "hy4 config: Engram RowCache row cap and host byte bill gate cleanly on RAM headroom" {
+    const owners = 4 * @sizeOf(@import("../engram_store.zig").RowCache);
     const gib: u64 = 1 << 30;
     const c = try parseText(release_config);
     // Tight RAM (< 48 GiB): disabled (null RowCache, 0 billed bytes).
@@ -785,25 +773,15 @@ test "hy4 config: Engram RowCache row cap and host byte bill gate cleanly on RAM
         try testing.expectEqual(@as(u64, 0), engramCacheRowsCap(ram));
         try testing.expectEqual(@as(u64, 0), engramCacheBytesForRam(c.engram, ram));
     }
-    // Unread RAM (0) and normal Macs (48..128 GiB): 1M rows/table = 4 * (200 MiB + 0.5 MiB doorkeeper) = 802 MiB.
-    for ([_]u64{ 0, 48 * gib, 64 * gib, 96 * gib }) |ram| {
-        try testing.expectEqual(engram_cache_rows_min, engramCacheRowsCap(ram));
-        try testing.expectEqual(@as(u64, 802) << 20, engramCacheBytesForRam(c.engram, ram));
+    // Unknown RAM retains the 1M fallback.
+    for ([_]u64{ 0, 48 * gib, 96 * gib, 128 * gib, 192 * gib, 256 * gib, 384 * gib, 512 * gib }) |ram| {
+        try testing.expectEqual(@as(u64, 1 << 20), engramCacheRowsCap(ram));
+        try testing.expectEqual((@as(u64, 802) << 20) + owners, engramCacheBytesForRam(c.engram, ram));
     }
-    // 128..192 GiB: 2M rows/table = 4 * (400 MiB + 1 MiB doorkeeper) = 1,604 MiB.
-    for ([_]u64{ 128 * gib, 160 * gib }) |ram| {
-        try testing.expectEqual(engram_cache_rows_mid, engramCacheRowsCap(ram));
-        try testing.expectEqual(@as(u64, 1604) << 20, engramCacheBytesForRam(c.engram, ram));
-    }
-    // 192..384 GiB (256 GiB Macs): 4M rows/table = 4 * (800 MiB + 2 MiB doorkeeper) = 3,208 MiB.
-    for ([_]u64{ 192 * gib, 256 * gib }) |ram| {
-        try testing.expectEqual(engram_cache_rows_max, engramCacheRowsCap(ram));
-        try testing.expectEqual(@as(u64, 3208) << 20, engramCacheBytesForRam(c.engram, ram));
-    }
-    // >= 384 GiB (512 GiB Macs): 8M rows/table = 4 * (1,600 MiB + 4 MiB doorkeeper) = 6,416 MiB.
-    for ([_]u64{ 384 * gib, 512 * gib }) |ram| {
-        try testing.expectEqual(engram_cache_rows_512g, engramCacheRowsCap(ram));
-        try testing.expectEqual(@as(u64, 6416) << 20, engramCacheBytesForRam(c.engram, ram));
+    for ([_]u64{ 2, 4, 8 }) |m| {
+        const cap = engramCacheRowsCapWithEnv(32 * gib, .{ .cache_rows = m << 20 });
+        try testing.expectEqual(m << 20, cap);
+        try testing.expectEqual((802 * m << 20) + owners, engramCacheBytesWithCap(c.engram, cap));
     }
     // Tiny table (< 8 rows) rounds down to 0 sets -> 0 bytes; table smaller than cap clamps to table rows (+ doorkeeper).
     var tiny = c.engram;
@@ -812,7 +790,7 @@ test "hy4 config: Engram RowCache row cap and host byte bill gate cleanly on RAM
     try testing.expectEqual(@as(u64, 0), engramCacheBytesWithCap(tiny, engram_cache_rows_min));
     tiny.rows[0] = 29;
     try testing.expectEqual(
-        @as(u64, 24 * (2 * 96 + 8)) + engram_store.RowCache.doorkeeperBytesFor(24),
+        @sizeOf(engram_store.RowCache) + @as(u64, 24 * (2 * 96 + 8)) + engram_store.RowCache.doorkeeperBytesFor(24),
         engramCacheBytesWithCap(tiny, engram_cache_rows_min),
     );
 }

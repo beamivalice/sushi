@@ -21,6 +21,8 @@ const ORIGIN = 'http://sushi.test';
 const GiB = 2 ** 30;
 const KEYS = [
   { name: 'ctx_size', type: 'int', min: 1, max: 4294967295 }, { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] },
+  { name: 'engram_cache_rows', type: 'choice', choices: ['off', '256K', '512K', '1M', '2M', '4M', '8M', '16M'] },
+  { name: 'engram_resident_scales', type: 'bool' },
   { name: 'mtp', type: 'bool' },
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
@@ -388,6 +390,49 @@ async function main() {
       assert.equal(await second.page.isChecked(box), false, 'the flag means MLX');
       assert.match(await second.page.textContent(row('qwen_cooler')), /--qwen-mlx-engine/);
       await second.context.close();
+    }
+
+    for (const [id, choices, perM, expected] of [
+      ['Deep-C', ['1M', '2M', '4M', '8M', '16M'], 529 * 2 ** 20, '8M (4.6 GB)'],
+      ['Hy4', ['1M', '2M', '4M', '8M'], 802 * 2 ** 20, '2M (1.7 GB)'],
+      ['Qwen4-exp', ['256K', '512K', '1M', '2M', '4M'], 328.5 * 2 ** 20, '256K (0.1 GB)'],
+      ['Qwen4-moe', ['256K', '512K', '1M', '2M', '4M'], 264.5 * 2 ** 20, '4M (1.1 GB)'],
+    ]) {
+      const server = makeServer({ limits: true });
+      const m = server.state.models[2];
+      m.id = id;
+      m.keys.push('engram_cache_rows');
+      const bytes = { off: 0, auto: perM };
+      for (const c of choices) bytes[c] = parseInt(c) * perM / (c.endsWith('K') ? 1024 : 1);
+      m.limits.engram_cache_rows = { choices: ['off', ...choices], bytes };
+      if (id === 'Deep-C') {
+        m.keys.push('engram_resident_scales');
+        m.limits.engram_resident_scales = { auto_on: false, on_bytes: 1539796014 };
+        m.limits.engram_cache_rows.disk_bytes = Object.fromEntries(Object.entries(bytes).map(([k, v]) => [k, v * 545 / 529]));
+      }
+      const { page, context } = await open(browser, server, '/models#' + id, { mode: 'advanced' });
+      const rows = '.ui-domain-pane[data-domain="memory"] .ui-tuning-body ' + row('engram_cache_rows');
+      await page.waitForSelector(rows + ' .seg button');
+      const labels = await page.locator(rows + ' .seg button:visible').allTextContents();
+      assert.equal(labels.length, choices.length + 2);
+      if (id === 'Deep-C') assert.equal(labels[0], 'Auto (0.57 GB)');
+      if (id === 'Hy4') assert.equal(labels[0], 'Auto (0.84 GB)');
+      assert.ok(labels.includes(expected), labels.join(', '));
+      assert.ok(labels.every(label => / \(.* GB\)$/.test(label)));
+      await page.click(rows + ' button:text-is("' + expected + '")');
+      if (id === 'Deep-C') {
+        await page.click(row('engram_resident_scales') + ' button:text-is("On (1.5 GB)")');
+        await page.waitForSelector(rows + ' button:text-is("8M (4.4 GB)")');
+        await page.click(row('engram_resident_scales') + ' button:text-is("Off (0 GB)")');
+        await page.waitForSelector(rows + ' button:text-is("8M (4.6 GB)")');
+      } else assert.equal(await page.locator(row('engram_resident_scales') + ' button:visible').count(), 0);
+      await page.click(rows + ' button:text-is("Off (0 GB)")');
+      await page.click('.savebar button:text-is("Save")');
+      await settle(page);
+      const post = server.calls.find((c) => c.path === '/v1/settings' && c.method === 'POST');
+      assert.deepEqual(post.body, { model: id, set: { engram_cache_rows: 'off', ...(id === 'Deep-C' ? { engram_resident_scales: false } : {}) } });
+      assert.equal(await page.getAttribute(rows + ' button:text-is("Off (0 GB)")', 'aria-pressed'), 'true');
+      await context.close();
     }
 
     {
@@ -1419,7 +1464,7 @@ async function main() {
         assert.equal(await page.evaluate(() => document.getElementById('tip').firstChild.textContent), rows[0].label.tip, 'keyboard focus opens the tooltip');
       });
     // A plain-worded setting or badge keeps its engineering name in the tooltip: the model-settings.json key and the launch flag.
-    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
+    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch', engram_cache_rows: '--engram-cache-rows', engram_resident_scales: '--engram-resident-scales',
       preserve_thinking: '--preserve-thinking', vision: '--vision', ds41_cooler: '--ds41-mlx-engine', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
       prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
       update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };

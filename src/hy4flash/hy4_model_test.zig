@@ -571,7 +571,7 @@ test "hy4 engram: initEngram wires headroom-gated BF16 RowCache, tryReadCached h
         );
         try std.testing.expectEqual(
             engram_mod.RowCache.bytesFor(cache.keys.len, d.w_row, d.sdim),
-            cache.keys.len * 4 + cache.ages.len * 4 + cache.w.len + cache.s.len + cache.filter.len * 8,
+            @sizeOf(engram_mod.RowCache) + cache.keys.len * 4 + cache.ages.len * 4 + cache.w.len + cache.s.len + cache.filter.len * 8,
         );
 
         var reads = std.atomic.Value(u64).init(0);

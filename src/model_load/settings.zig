@@ -35,6 +35,13 @@ const KVQuantConfig = kv_quant_mod.KVQuantConfig;
 const KvCacheChoice = kv_quant_mod.KvCacheChoice;
 const testing = std.testing;
 
+pub fn applyTableCacheSettings(config: *ModelConfig, flags: @import("../flag_value.zig").TableCacheFlags, o: model_settings.Override) void {
+    config.engram_flags = flags;
+    const kind = arch_flags.engramKind(config);
+    config.overrides.engram_cache_rows = if (kind != .none) o.engram_cache_rows else null;
+    config.overrides.engram_resident_scales = if (kind == .scaled) o.engram_resident_scales else null;
+}
+
 /// Both load construction sites (here and main.zig's startup load) stamp the
 /// per-model settings onto the config the bills and defaults read.
 pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void {
@@ -49,6 +56,7 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.ssd_budget_gb = o.ssd_budget_gb orelse 0;
     config.overrides.budget_settings_conflict = o.budget_conflict;
     config.overrides.ssd_prefetch = o.ssd_prefetch;
+    applyTableCacheSettings(config, config.engram_flags, o);
     config.overrides.cooler = arch_flags.coolerSettingOf(config, o);
     config.cooler.setting_stray = arch_flags.strayCoolerSetting(config, o);
     config.stampCooler();

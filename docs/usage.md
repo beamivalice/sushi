@@ -276,6 +276,18 @@ authors recommend; `--ctx-size` and `--max-tokens` still override them.
   ([pack-format](pack-format.md#pack-revision-writer)).
 - **`--drop-expert n`** (multiple of 8) skips the `n` least-used experts a layer, freeing 2.1–2.5 GB at 8 and 4.3–5.0 GB
   at 16. It is lossy: check it with `sushi kld compare` ([dsv41-arch](dsv41-arch.md#drop-expert)).
+- <a id="engram-settings"></a>**Engram settings.** In **Models → Advanced → Memory & SSD Streaming**, set **Engram rows per table**
+  (`--engram-cache-rows auto|off|0|256K|512K|1M|2M|4M|8M|16M`) or **Keep Engram scales in RAM**
+  (`--engram-resident-scales auto|on|off`). Save and reload the model. Off or 0 disables row caching independently of scales.
+  The buttons show decimal GB across all tables, with K and M counting 1,024 and 1,048,576 rows.
+  DeepSeek Auto uses [1M rows and disk scales (~0.57 GB)](dsv41-memory.md#engram-host-ram).
+  Only DeepSeek offers **On (1.5 GB)** for losslessly compressed scales in RAM.
+  Hy4 Auto uses 1M rows (~0.84 GB) unless effective RAM is below 48 GiB, when it disables caching.
+  Hy4 offers 2M, 4M and 8M as explicit upgrades. Both Qwen4 families with PLE offer 256K–4M.
+  [Qwen Auto](qwen4-arch.md) uses the OS page cache when mapped and up to 1M rows for direct reads.
+  The launch flags also work with `kld` and `memory-bill`. Each flag wins over its saved value, then
+  the legacy environment, then Auto. An explicit CLI `auto` bypasses both overrides. The scale flag also
+  accepts `true`/`false` and `1`/`0`. Check the `[engram]` startup line for the actual split and sources.
 - **`--ssd-prefetch <n>` (0..100, default 0 = off) turns on the expert prefetch of a streamed DeepSeek load and caps its SSD reads.**
   At load sushi measures how fast this Mac's SSD reads experts, and the reads a route waits for plus the ones the prefetch makes
   ahead of it together stay under `n` percent of that rate; the prefetch uses only what the waiting reads leave. 65 is the tuned

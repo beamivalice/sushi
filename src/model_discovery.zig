@@ -1188,6 +1188,8 @@ pub fn readRopeFacts(io: std.Io, allocator: std.mem.Allocator, abs_path: []const
 pub const StubMeta = struct {
     rope: RopeFacts = .{},
     found: bool = false,
+    engram_geometry: @import("arch/flags.zig").CacheGeometry = .{},
+    engram_kind: @import("arch/flags.zig").EngramKind = .none,
     vocab_size: u32 = 0,
     hidden_size: u32 = 0,
     num_hidden_layers: u32 = 0,
@@ -1443,6 +1445,7 @@ pub const stub_meta_files = [_][]const u8{
     "chat_template.jinja",
     "tokenizer-compat/chat_template.jinja",
     "model.safetensors.index.json",
+    "ngram_table.bin",
 };
 
 /// `(present, size, mtime, inode)` of one file a stub's meta depends on.
@@ -1623,6 +1626,9 @@ fn readStubMetaInDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const
         defer cfg.deinit(allocator);
         meta.context_cap = cfg.contextCap();
         if (cfg.max_position_embeddings > 0) meta.max_position_embeddings = cfg.max_position_embeddings;
+        if (cfg.ple_layer_idx >= 0) @import("arch/config.zig").parseDir(&cfg, allocator, trimmed) catch {};
+        meta.engram_geometry = @import("arch/flags.zig").cacheGeometry(&cfg);
+        meta.engram_kind = @import("arch/flags.zig").engramKind(&cfg);
         meta.has_ple = cfg.ple_layer_idx >= 0;
         if (meta.has_ple and cfg.ngram_size >= 2 and cfg.heads_per_ngram > 0) {
             meta.ple_embed_dim = cfg.ple_embed_dim;

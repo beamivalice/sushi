@@ -16,7 +16,12 @@ const QuantMode = model.QuantMode;
 /// The config.json bytes of `model_dir` parsed under the per-model settings: the YaRN factor saved for it shapes the
 /// parse here, so a load and the discovery stub (the advertised context) cannot read different RoPEs.
 pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, content: []const u8) !ModelConfig {
-    var config = try parseConfigFromJsonFor(allocator, content, model_settings_mod.yarnFactorOf(allocator, io, model_dir));
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var settings = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&buf));
+    defer settings.deinit();
+    const saved = settings.lookup(model_dir);
+    var config = try parseConfigFromJsonFor(allocator, content, saved.yarn_factor);
+    config.overrides.memory_budget_tenths = saved.memory_budget_gb orelse 0;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
     config.config_sha256 = digest;
@@ -37,9 +42,12 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
 
     var config = try parseConfigText(io, allocator, model_dir, content);
     errdefer config.deinit(allocator);
+    config.overrides.memory_budget_tenths = 0;
     config.gdn_state_f32 = model.qwen_gdn_f32;
     config.drop_expert = model.drop_expert;
     config.ssd_prefetch = model.ssd_prefetch;
+    config.engram_flags = model.engram_flags;
+    config.engram_env = @import("engram_store.zig").envOverrides();
     config.cooler.flag = if (arch_config.tagOf(&config)) |t| (if (model.cooler_off.contains(t)) false else null) else null;
     try arch_config.parseDir(&config, allocator, model_dir);
     if (config.supportsExpertStreaming()) {

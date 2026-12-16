@@ -577,6 +577,7 @@ pub const Model = struct {
         quant: hy4_stq.Quant = .{},
         served: bool = false,
         engram_cache_rows: ?u64 = null,
+        engram_source: @import("../engram_store.zig").Source = .default,
     };
 
     pub fn initWith(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: api.Stream, src: Sources) !*Model {
@@ -634,6 +635,7 @@ pub const Model = struct {
             .engram_store = &m.engram_store,
             .engram_pool = &m.engram_pool,
             .engram_cache_rows = src.engram_cache_rows,
+            .engram_source = src.engram_source,
         }, weights, src.dir);
         if (fwd.hc_kernels_on and api.streamIsGpu(s)) {
             try @import("../hc_kernels.zig").probeIdentity(s, config.hc_mult, config.dim);
