@@ -1873,6 +1873,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             // Anything the writer lost since the last commit is attributed before the index is read.
             _ = index.harvestWriteFailures(self);
             index.dropPoisonedEntries(self);
+            // If a worker thread dropped the last pin while enforcement was deferred, retry now on the owner thread
+            // (`DiskRestoreLedger.last_owner_retry`).
+            if (self.budget_deferred and self.kvp_pins.worker_unpinned.swap(false, .acq_rel)) {
+                index.enforceBudget(self);
+            }
 
             // An arch whose points hold its whole state persists them over its tokens with no KV rows (`points_hold_state`).
             const state_only = self.points_hold_state and !anyInitialized(kv_entries) and ssm_checkpoints != null and ssm_checkpoints.?.len > 0;

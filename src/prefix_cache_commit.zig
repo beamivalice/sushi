@@ -2652,3 +2652,15 @@ test "S4 findReplaceTarget: O(1) tail reject + SIMD commonPrefixLen matches scal
         findReplaceTarget(&empty_tok_entry, &.{}, false, 0, dense, null),
     );
 }
+
+test "proof(CacheEvictionLedger.room_test): admissionExcessBytes handles u64.max without overflow" {
+    // proof/prefix-cooler/CacheEvictionLedger.lean: room_test
+    const t = std.testing;
+    const max = std.math.maxInt(u64);
+    try t.expectEqual(@as(?u64, max - 99), prefix_cache_evict.admissionExcessBytes(max, 1, 100));
+    try t.expectEqual(@as(?u64, max), prefix_cache_evict.admissionExcessBytes(max, max, max));
+    try t.expectEqual(@as(?u64, max - 50), prefix_cache_evict.admissionExcessBytes(50, max, 100));
+    try t.expectEqual(@as(?u64, 1), prefix_cache_evict.admissionExcessBytes(101, 0, 100));
+    try t.expectEqual(@as(?u64, null), prefix_cache_evict.admissionExcessBytes(50, 50, 100));
+    try t.expectEqual(@as(?u64, null), prefix_cache_evict.admissionExcessBytes(max, 0, max));
+}
