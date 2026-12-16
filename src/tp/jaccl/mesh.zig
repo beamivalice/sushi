@@ -22,6 +22,7 @@ const WIDE_POOL_SHARD_MIN_BYTES = common.WIDE_POOL_SHARD_MIN_BYTES;
 const SEND_WR = common.SEND_WR;
 const MESH_RS_MIN_BYTES = common.MESH_RS_MIN_BYTES;
 const MESH_MULTI_WIRE_MIN_BYTES = common.MESH_MULTI_WIRE_MIN_BYTES;
+const TWO_RANK_MULTI_WIRE_MIN_BYTES = common.TWO_RANK_MULTI_WIRE_MIN_BYTES;
 const resolvedCollectiveTimeoutNs = common.resolvedCollectiveTimeoutNs;
 const widePipelineDepth = common.widePipelineDepth;
 const DType = common.DType;
@@ -46,6 +47,9 @@ const Connection = transport.Connection;
 
 const WidePeer = wide.WidePeer;
 const WideHost = wide.WideHost;
+const MultiWireTwoRankHost = wide.MultiWireTwoRankHost;
+const twoRankMultiWireSingleChunkWith = wide.twoRankMultiWireSingleChunkWith;
+const wideAllReduceTwoRankMultiWireWith = wide.wideAllReduceTwoRankMultiWireWith;
 const wideAllReduceDirectWith = wide.wideAllReduceDirectWith;
 const wideAllSumMeshWith = wide.wideAllSumMeshWith;
 const wideAllGatherWith = wide.wideAllGatherWith;
@@ -650,6 +654,18 @@ pub const MeshGroup = struct {
         if (self.wide_rdma_enabled and total_bytes >= WIDE_MIN_BYTES) {
             try self.ensureWideBuffers();
         }
+        if (self.size == 2 and self.n_wires > 1 and total_bytes >= TWO_RANK_MULTI_WIRE_MIN_BYTES) {
+            if (total_bytes <= self.n_wires * MAX_BUFFER_SIZE) {
+                try self.allSumTwoRankMultiWire(dt, false, in_ptr, out_ptr, count);
+                if (ready) |r| r.fire();
+                return;
+            }
+            if (self.wide_rdma_enabled and self.wide_ready) {
+                try self.allSumTwoRankMultiWire(dt, true, in_ptr, out_ptr, count);
+                if (ready) |r| r.fire();
+                return;
+            }
+        }
         if (self.n_wires > 1 and total_bytes >= MESH_MULTI_WIRE_MIN_BYTES) {
             try self.allSumMultiWire(dt, in_ptr, out_ptr, count);
             if (ready) |r| r.fire();
@@ -657,6 +673,51 @@ pub const MeshGroup = struct {
         }
         try self.allSumWire(dt, 0, in_ptr, out_ptr, count);
         if (ready) |r| r.fire();
+    }
+
+    const MeshMultiWireTwoRankCtx = struct {
+        grp: *MeshGroup,
+        peer: usize,
+        use_wide: bool,
+
+        fn sendBuf(raw: *anyopaque, wire: usize, slot: usize) [*]u8 {
+            const c0: *MeshMultiWireTwoRankCtx = @ptrCast(@alignCast(raw));
+            if (c0.use_wide) return c0.grp.wide_send_buffers.?[wire][slot].data;
+            return c0.grp.sendBuf(wire, slot).data;
+        }
+
+        fn postSendWire(raw: *anyopaque, wire: usize, slot: usize, byte_len: usize) !void {
+            const c0: *MeshMultiWireTwoRankCtx = @ptrCast(@alignCast(raw));
+            const buf: *const SharedBuffer = if (c0.use_wide)
+                &c0.grp.wide_send_buffers.?[wire][slot]
+            else
+                c0.grp.sendBuf(wire, slot);
+            const wr_id = (SEND_WR << 16) | (@as(u64, slot) << 8) | c0.peer;
+            try c0.grp.conns[wire][c0.peer].postSendBytes(buf, byte_len, wr_id);
+        }
+    };
+
+    fn allSumTwoRankMultiWire(self: *MeshGroup, comptime dt: DType, comptime use_wide: bool, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
+        if (use_wide) {
+            for (0..self.n_wires) |w| try self.drainWireSends(w);
+        } else {
+            try self.drainAllFixedSends();
+        }
+        const peer: usize = 1 - self.rank;
+        var peers_buf: [RING_MAX_CONNS]WidePeer = undefined;
+        for (0..self.n_wires) |w| peers_buf[w] = WidePeer.from(Connection, &self.conns[w][peer], use_wide);
+        var hctx: MeshMultiWireTwoRankCtx = .{ .grp = self, .peer = peer, .use_wide = use_wide };
+        const host: MultiWireTwoRankHost = .{
+            .ctx = @ptrCast(&hctx),
+            .rank = self.rank,
+            .peers = peers_buf[0..self.n_wires],
+            .send_buf_fn = MeshMultiWireTwoRankCtx.sendBuf,
+            .post_send_wire_fn = MeshMultiWireTwoRankCtx.postSendWire,
+        };
+        if (use_wide) {
+            return wideAllReduceTwoRankMultiWireWith(dt, host, in_ptr, out_ptr, count, self.wide_chunk_bytes, self.wide_depth);
+        }
+        return twoRankMultiWireSingleChunkWith(dt, host, &self.two_rank_send_slot, &self.two_rank_slot_busy, in_ptr, out_ptr, count);
     }
 
     fn allSumMultiWire(self: *MeshGroup, comptime dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {

@@ -39,6 +39,7 @@ pub const SEND_WR = common.SEND_WR;
 pub const RECV_WR = common.RECV_WR;
 pub const MESH_RS_MIN_BYTES = common.MESH_RS_MIN_BYTES;
 pub const MESH_MULTI_WIRE_MIN_BYTES = common.MESH_MULTI_WIRE_MIN_BYTES;
+pub const TWO_RANK_MULTI_WIRE_MIN_BYTES = common.TWO_RANK_MULTI_WIRE_MIN_BYTES;
 pub const STALL_CHECK_POLLS = common.STALL_CHECK_POLLS;
 pub const STALL_QUERY_NS = common.STALL_QUERY_NS;
 pub const DEFAULT_COLLECTIVE_TIMEOUT_NS = common.DEFAULT_COLLECTIVE_TIMEOUT_NS;
@@ -110,6 +111,9 @@ pub const Connection = transport.Connection;
 
 pub const WidePeer = wide.WidePeer;
 pub const WideHost = wide.WideHost;
+pub const MultiWireTwoRankHost = wide.MultiWireTwoRankHost;
+pub const twoRankMultiWireSingleChunkWith = wide.twoRankMultiWireSingleChunkWith;
+pub const wideAllReduceTwoRankMultiWireWith = wide.wideAllReduceTwoRankMultiWireWith;
 pub const wideAllReduceDirectWith = wide.wideAllReduceDirectWith;
 pub const wideSumScatterWith = wide.wideSumScatterWith;
 pub const wideAllSumMeshWith = wide.wideAllSumMeshWith;

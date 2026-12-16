@@ -2461,6 +2461,10 @@ test "jaccl: wide adversarial TB5 wire alignment, zero-chunk, and in-place alias
     try @import("jaccl_wide_test.zig").runWideAdversarialEdgeCases();
 }
 
+test "jaccl: zero-spawn multi-wire TP2 single-chunk and wide sliding-window enforce TB5 invariants and bit-exact parity" {
+    try @import("jaccl_wide_test.zig").runTwoRankMultiWireZeroSpawn();
+}
+
 test "jaccl: vectorized f16, f32, u32, and u8 reductions are bit-exact across sizes, edge values, and exact aliasing" {
     const t = std.testing;
     const counts = [_]usize{ 0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 131 };

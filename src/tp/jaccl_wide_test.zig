@@ -1436,3 +1436,225 @@ pub fn runWideAdversarialEdgeCases() !void {
         for (0..lens[1]) |i| try t.expectEqual(@as(u8, @truncate(0x30 +% i)), out0[offs[1] + i]);
     }
 }
+
+/// Host-tier loopback test for zero-thread-spawn 2-rank multi-wire allReduce (both single-chunk
+/// `twoRankMultiWireSingleChunkWith` and sliding-window `wideAllReduceTwoRankMultiWireWith`) across
+/// 2 and 3 parallel TB5 links, odd counts, in-place aliasing, and back-to-back send-slot rotation.
+pub fn runTwoRankMultiWireZeroSpawn() !void {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const MultiWireSim = struct {
+        const Sim = @This();
+        wires: []SimMesh,
+        n_wires: usize,
+        allocator: std.mem.Allocator,
+
+        fn init(alloc: std.mem.Allocator, n_wires: usize, buf_bytes: usize) !Sim {
+            const ws = try alloc.alloc(SimMesh, n_wires);
+            var made: usize = 0;
+            errdefer {
+                for (ws[0..made]) |*m| m.deinit();
+                alloc.free(ws);
+            }
+            for (0..n_wires) |w| {
+                ws[w] = try SimMesh.init(alloc, 2, buf_bytes);
+                made += 1;
+            }
+            return .{ .wires = ws, .n_wires = n_wires, .allocator = alloc };
+        }
+
+        fn deinit(self: *Sim) void {
+            for (self.wires) |*m| m.deinit();
+            self.allocator.free(self.wires);
+        }
+
+        fn assertRestingInvariants(self: *Sim) !void {
+            for (self.wires) |*m| try m.assertRestingInvariants();
+        }
+
+        const HostCtx = struct {
+            sim: *Sim,
+            rank: usize,
+
+            fn sendBuf(raw: *anyopaque, wire: usize, slot: usize) [*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                return self.sim.wires[wire].send_bufs[self.rank * jaccl.WIDE_PIPELINE + slot].ptr;
+            }
+
+            fn postSendWire(raw: *anyopaque, wire: usize, slot: usize, byte_len: usize) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const peer: usize = 1 - self.rank;
+                const ep = &self.sim.wires[wire].endpoints[self.rank * 2 + peer];
+                const buf = sendBuf(raw, wire, slot);
+                ep.pending_sends += 1;
+                try ep.tx.deliverFromPeer(false, buf[0..byte_len]);
+                ep.local_tx_done[slot] += 1;
+            }
+        };
+
+        fn bindHost(self: *Sim, rank: usize, peers: *[jaccl.RING_MAX_CONNS]WidePeer, hctx: *HostCtx) jaccl.MultiWireTwoRankHost {
+            const peer: usize = 1 - rank;
+            for (0..self.n_wires) |w| {
+                peers[w] = self.wires[w].endpoints[rank * 2 + peer].asWidePeer();
+            }
+            hctx.* = .{ .sim = self, .rank = rank };
+            return .{
+                .ctx = @ptrCast(hctx),
+                .rank = rank,
+                .peers = peers[0..self.n_wires],
+                .send_buf_fn = HostCtx.sendBuf,
+                .post_send_wire_fn = HostCtx.postSendWire,
+            };
+        }
+    };
+
+    // 1. Single-chunk zero-spawn multi-wire (2 and 3 wires, odd count + boundary count, in-place & out-of-place, 3 back-to-back calls).
+    for ([_]usize{ 2, 3 }) |n_wires| {
+        for ([_]bool{ false, true }) |in_place| {
+            var sim = try MultiWireSim.init(a, n_wires, jaccl.MAX_BUFFER_SIZE);
+            defer sim.deinit();
+
+            const counts = [_]usize{
+                32771, // ~64 KiB + odd tail (right above TWO_RANK_MULTI_WIRE_MIN_BYTES)
+                200_003, // ~400 KiB odd
+                n_wires * (jaccl.MAX_BUFFER_SIZE / 2), // exact n_wires * MAX_BUFFER_SIZE BF16 ceiling
+            };
+            const max_n = counts[counts.len - 1];
+            var in_bufs: [2][]u16 = undefined;
+            var out_bufs: [2][]u16 = undefined;
+            for (0..2) |r| {
+                in_bufs[r] = try a.alloc(u16, max_n);
+                out_bufs[r] = if (in_place) in_bufs[r] else try a.alloc(u16, max_n);
+            }
+            defer for (0..2) |r| {
+                if (!in_place) a.free(out_bufs[r]);
+                a.free(in_bufs[r]);
+            };
+
+            var send_slots: [2][jaccl.RING_MAX_CONNS]usize = @splat(@splat(0));
+            var slot_busy: [2][jaccl.RING_MAX_CONNS][jaccl.PIPELINE]bool = @splat(@splat(@splat(false)));
+
+            for (counts, 0..) |n, iter| {
+                for (0..2) |r| {
+                    for (0..n) |i| {
+                        in_bufs[r][i] = jaccl.f32ToBf16(@as(f32, @floatFromInt(((i + iter * 7) % 31) + r * 5)) * 0.25);
+                    }
+                }
+                const ref = try a.alloc(u16, n);
+                defer a.free(ref);
+                jaccl.reduceAddTwoSlice(.bf16, std.mem.sliceAsBytes(in_bufs[0][0..n]), std.mem.sliceAsBytes(in_bufs[1][0..n]), std.mem.sliceAsBytes(ref));
+
+                const Runner = struct {
+                    sim: *MultiWireSim,
+                    rank: usize,
+                    slots: *[jaccl.RING_MAX_CONNS]usize,
+                    busy: *[jaccl.RING_MAX_CONNS][jaccl.PIPELINE]bool,
+                    in_b: []const u16,
+                    out_b: []u16,
+                    err: ?anyerror = null,
+                    fn run(self: *@This()) void {
+                        var peers: [jaccl.RING_MAX_CONNS]WidePeer = undefined;
+                        var hctx: MultiWireSim.HostCtx = undefined;
+                        const host = self.sim.bindHost(self.rank, &peers, &hctx);
+                        jaccl.twoRankMultiWireSingleChunkWith(
+                            .bf16,
+                            host,
+                            self.slots,
+                            self.busy,
+                            std.mem.sliceAsBytes(self.in_b).ptr,
+                            std.mem.sliceAsBytes(self.out_b).ptr,
+                            self.in_b.len,
+                        ) catch |e| {
+                            self.err = e;
+                        };
+                    }
+                };
+                var r0: Runner = .{ .sim = &sim, .rank = 0, .slots = &send_slots[0], .busy = &slot_busy[0], .in_b = in_bufs[0][0..n], .out_b = out_bufs[0][0..n] };
+                var r1: Runner = .{ .sim = &sim, .rank = 1, .slots = &send_slots[1], .busy = &slot_busy[1], .in_b = in_bufs[1][0..n], .out_b = out_bufs[1][0..n] };
+                const t1 = try std.Thread.spawn(.{}, Runner.run, .{&r1});
+                r0.run();
+                t1.join();
+                if (r0.err) |e| return e;
+                if (r1.err) |e| return e;
+                try t.expectEqualSlices(u16, ref, out_bufs[0][0..n]);
+                try t.expectEqualSlices(u16, ref, out_bufs[1][0..n]);
+            }
+            // Drain rotated send slots and verify TB5 invariants on every wire.
+            for (0..2) |r| {
+                const peer: usize = 1 - r;
+                for (0..n_wires) |w| {
+                    var done: [jaccl.PIPELINE]usize = @splat(0);
+                    _ = try sim.wires[w].endpoints[r * 2 + peer].asWidePeer().pollEvents(&done);
+                }
+            }
+            try sim.assertRestingInvariants();
+        }
+    }
+
+    // 2. Sliding-window wide zero-spawn multi-wire (2 and 3 wires, depth 2 & 1, in-place & out-of-place).
+    const chunk_b: usize = 128 * 1024;
+    const wide_n: usize = 512 * 1024 + 37; // ~1.05 MiB BF16 -> multiple chunks per wire + odd tail
+    for ([_]usize{ 2, 3 }) |n_wires| {
+        for ([_]usize{ 2, 1 }) |depth| {
+            for ([_]bool{ false, true }) |in_place| {
+                var sim = try MultiWireSim.init(a, n_wires, chunk_b);
+                defer sim.deinit();
+
+                var in_bufs: [2][]u16 = undefined;
+                var out_bufs: [2][]u16 = undefined;
+                for (0..2) |r| {
+                    in_bufs[r] = try a.alloc(u16, wide_n);
+                    out_bufs[r] = if (in_place) in_bufs[r] else try a.alloc(u16, wide_n);
+                    for (in_bufs[r], 0..) |*v, i| {
+                        v.* = jaccl.f32ToBf16(@as(f32, @floatFromInt((i % 37) + r * 4)) * 0.5);
+                    }
+                }
+                defer for (0..2) |r| {
+                    if (!in_place) a.free(out_bufs[r]);
+                    a.free(in_bufs[r]);
+                };
+
+                const ref = try a.alloc(u16, wide_n);
+                defer a.free(ref);
+                jaccl.reduceAddTwoSlice(.bf16, std.mem.sliceAsBytes(in_bufs[0]), std.mem.sliceAsBytes(in_bufs[1]), std.mem.sliceAsBytes(ref));
+
+                const WideRunner = struct {
+                    sim: *MultiWireSim,
+                    rank: usize,
+                    in_b: []const u16,
+                    out_b: []u16,
+                    chunk_b: usize,
+                    depth: usize,
+                    err: ?anyerror = null,
+                    fn run(self: *@This()) void {
+                        var peers: [jaccl.RING_MAX_CONNS]WidePeer = undefined;
+                        var hctx: MultiWireSim.HostCtx = undefined;
+                        const host = self.sim.bindHost(self.rank, &peers, &hctx);
+                        jaccl.wideAllReduceTwoRankMultiWireWith(
+                            .bf16,
+                            host,
+                            std.mem.sliceAsBytes(self.in_b).ptr,
+                            std.mem.sliceAsBytes(self.out_b).ptr,
+                            self.in_b.len,
+                            self.chunk_b,
+                            self.depth,
+                        ) catch |e| {
+                            self.err = e;
+                        };
+                    }
+                };
+                var r0: WideRunner = .{ .sim = &sim, .rank = 0, .in_b = in_bufs[0], .out_b = out_bufs[0], .chunk_b = chunk_b, .depth = depth };
+                var r1: WideRunner = .{ .sim = &sim, .rank = 1, .in_b = in_bufs[1], .out_b = out_bufs[1], .chunk_b = chunk_b, .depth = depth };
+                const t1 = try std.Thread.spawn(.{}, WideRunner.run, .{&r1});
+                r0.run();
+                t1.join();
+                if (r0.err) |e| return e;
+                if (r1.err) |e| return e;
+                try sim.assertRestingInvariants();
+                try t.expectEqualSlices(u16, ref, out_bufs[0]);
+                try t.expectEqualSlices(u16, ref, out_bufs[1]);
+            }
+        }
+    }
+}

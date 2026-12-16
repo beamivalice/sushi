@@ -1,16 +1,21 @@
 //! Sliding-window wide RDMA collective engine (`>= WIDE_MIN_BYTES`) over `WidePeer` / `WideHost`.
 const std = @import("std");
 const common = @import("common.zig");
+const reduce = @import("reduce.zig");
 const wide_pool = @import("wide_pool.zig");
 const MAX_PEERS = common.MAX_PEERS;
+const RING_MAX_CONNS = common.RING_MAX_CONNS;
 const PIPELINE = common.PIPELINE;
+const MAX_BUFFER_SIZE = common.MAX_BUFFER_SIZE;
 const WIDE_PIPELINE = common.WIDE_PIPELINE;
 const DType = common.DType;
 const ArrivedRecv = common.ArrivedRecv;
+const twoRankWireBytes = common.twoRankWireBytes;
 const wideChunkWireCap = common.wideChunkWireCap;
 const widePipelineDepth = common.widePipelineDepth;
 const wideChunkWireBytes = common.wideChunkWireBytes;
 const validateWideArrived = common.validateWideArrived;
+const reduceAddTwoSlice = reduce.reduceAddTwoSlice;
 const WidePool = wide_pool.WidePool;
 
 /// Peer vtable for the sliding-window wide RDMA engine (used over `Connection` in production
@@ -1049,4 +1054,344 @@ pub fn wideAllGatherVarWith(
     }
 
     try drainWideSends(host, &send_inflight);
+}
+
+pub const MultiWireTwoRankHost = struct {
+    ctx: *anyopaque,
+    rank: usize,
+    peers: []const WidePeer,
+    send_buf_fn: *const fn (*anyopaque, usize, usize) [*]u8,
+    post_send_wire_fn: *const fn (*anyopaque, usize, usize, usize) anyerror!void,
+
+    pub fn sendBuf(self: MultiWireTwoRankHost, wire: usize, slot: usize) [*]u8 {
+        return self.send_buf_fn(self.ctx, wire, slot);
+    }
+
+    pub fn postSendWire(self: MultiWireTwoRankHost, wire: usize, slot: usize, byte_len: usize) !void {
+        return self.post_send_wire_fn(self.ctx, wire, slot, byte_len);
+    }
+};
+
+fn stagePadded(dst: [*]u8, src: [*]const u8, data_len: usize, wire_len: usize) void {
+    @memcpy(dst[0..data_len], src[0..data_len]);
+    if (wire_len > data_len) @memset(dst[data_len..wire_len], 0);
+}
+
+fn reduceTwoRankOrdered(comptime dt: DType, rank: usize, own: []const u8, peer: []const u8, dst: []u8) void {
+    if (rank == 0) {
+        reduceAddTwoSlice(dt, own, peer, dst);
+    } else {
+        reduceAddTwoSlice(dt, peer, own, dst);
+    }
+}
+
+fn splitCountAcrossWires(
+    count: usize,
+    n_wires: usize,
+    max_wire_elems: ?usize,
+    offs: *[RING_MAX_CONNS]usize,
+    lens: *[RING_MAX_CONNS]usize,
+) usize {
+    std.debug.assert(n_wires >= 1 and n_wires <= RING_MAX_CONNS);
+    if (count == 0) return 0;
+    const raw_per = (count + n_wires - 1) / n_wires;
+    const aligned = std.mem.alignForward(usize, raw_per, 8);
+    const per_wire = if (max_wire_elems) |cap| @min(cap, aligned) else aligned;
+    var active: usize = 0;
+    var pos: usize = 0;
+    for (0..n_wires) |w| {
+        if (pos >= count) break;
+        const len = @min(per_wire, count - pos);
+        offs[w] = pos;
+        lens[w] = len;
+        pos += len;
+        active += 1;
+    }
+    return active;
+}
+
+/// Zero-thread-spawn single-chunk 2-rank allReduce striped across `host.peers.len` parallel TB5 links.
+/// Safe for in-place (`in_ptr == out_ptr`): copies all wire slices into `sendBuf` before writing `out_ptr`.
+/// Preserves rank-ordered reduction (`rank 0`: `own + peer`, `rank 1`: `peer + own`) identically to single-wire.
+pub fn twoRankMultiWireSingleChunkWith(
+    comptime dt: DType,
+    host: MultiWireTwoRankHost,
+    send_slot: *[RING_MAX_CONNS]usize,
+    slot_busy: *[RING_MAX_CONNS][PIPELINE]bool,
+    in_ptr: [*]const u8,
+    out_ptr: [*]u8,
+    count: usize,
+) !void {
+    if (count == 0) return;
+    const n_wires = host.peers.len;
+    std.debug.assert(n_wires >= 1 and n_wires <= RING_MAX_CONNS);
+    const elem_b = dt.elemBytes();
+    const max_wire_elems = MAX_BUFFER_SIZE / elem_b;
+    if (count > n_wires * max_wire_elems) return error.JacclRecvTooLarge;
+
+    var offs: [RING_MAX_CONNS]usize = @splat(0);
+    var lens: [RING_MAX_CONNS]usize = @splat(0);
+    const active = splitCountAcrossWires(count, n_wires, max_wire_elems, &offs, &lens);
+
+    var slots: [RING_MAX_CONNS]usize = @splat(0);
+    var byte_lens: [RING_MAX_CONNS]usize = @splat(0);
+    var xfer_bytes: [RING_MAX_CONNS]usize = @splat(0);
+    var sbufs: [RING_MAX_CONNS][*]u8 = undefined;
+
+    for (0..active) |w| {
+        slots[w] = send_slot[w];
+        byte_lens[w] = lens[w] * elem_b;
+        xfer_bytes[w] = twoRankWireBytes(byte_lens[w]);
+        if (slot_busy[w][slots[w]]) host.peers[w].resetStall();
+    }
+
+    while (true) {
+        var any_busy = false;
+        for (0..active) |w| {
+            if (!slot_busy[w][slots[w]]) continue;
+            var done: [PIPELINE]usize = @splat(0);
+            _ = try host.peers[w].pollEvents(&done);
+            for (0..PIPELINE) |i| {
+                if (done[i] > 0) slot_busy[w][i] = false;
+            }
+            if (slot_busy[w][slots[w]]) any_busy = true;
+        }
+        if (!any_busy) break;
+    }
+
+    for (0..active) |w| {
+        try host.peers[w].postRecvBytes(0, xfer_bytes[w]);
+        try host.peers[w].announceReady();
+    }
+    for (0..active) |w| {
+        const b = slots[w];
+        sbufs[w] = host.sendBuf(w, b);
+        stagePadded(sbufs[w], in_ptr + offs[w] * elem_b, byte_lens[w], xfer_bytes[w]);
+        host.peers[w].resetStall();
+    }
+
+    var sent: [RING_MAX_CONNS]bool = @splat(false);
+    var arrived: [RING_MAX_CONNS]bool = @splat(false);
+
+    while (true) {
+        var all_done = true;
+        for (0..active) |w| {
+            if (sent[w] and arrived[w]) continue;
+            var done: [PIPELINE]usize = @splat(0);
+            _ = try host.peers[w].pollEvents(&done);
+            for (0..PIPELINE) |i| {
+                if (done[i] > 0) slot_busy[w][i] = false;
+            }
+            if (!sent[w] and host.peers[w].readyReceived() > 0) {
+                host.peers[w].consumeReady();
+                const b = slots[w];
+                try host.postSendWire(w, b, xfer_bytes[w]);
+                slot_busy[w][b] = true;
+                send_slot[w] = (b + 1) % PIPELINE;
+                sent[w] = true;
+            }
+            if (!arrived[w]) {
+                if (host.peers[w].popArrived()) |arr| {
+                    const b_len = byte_lens[w];
+                    const off_b = offs[w] * elem_b;
+                    reduceTwoRankOrdered(dt, host.rank, sbufs[w][0..b_len], host.peers[w].recvData(arr.slot)[0..b_len], out_ptr[off_b..][0..b_len]);
+                    arrived[w] = true;
+                }
+            }
+            if (!sent[w] or !arrived[w]) all_done = false;
+        }
+        if (all_done) break;
+    }
+}
+
+/// Zero-thread-spawn sliding-window wide 2-rank allReduce driving `host.peers.len` parallel TB5 links
+/// concurrently from a single polling loop. Safe for in-place (`in_ptr == out_ptr`) and strictly honors
+/// the macOS TB5 `< 4 MiB` / `<= 7 WR` per-QP receive cap on every wire.
+pub fn wideAllReduceTwoRankMultiWireWith(
+    comptime dt: DType,
+    host: MultiWireTwoRankHost,
+    in_ptr: [*]const u8,
+    out_ptr: [*]u8,
+    count: usize,
+    chunk_bytes_in: usize,
+    depth_in: usize,
+) !void {
+    if (count == 0) return;
+    const n_wires = host.peers.len;
+    std.debug.assert(n_wires >= 1 and n_wires <= RING_MAX_CONNS);
+    const elem_b = dt.elemBytes();
+    if (chunk_bytes_in == 0) return error.JacclRecvTooLarge;
+    const chunk_elems = @max(@as(usize, 1), chunk_bytes_in / elem_b);
+    const chunk_bytes = chunk_elems * elem_b;
+    if (wideChunkWireCap(chunk_bytes) == null) return error.JacclRecvTooLarge;
+    const max_depth = @min(@max(depth_in, 1), widePipelineDepth(chunk_bytes));
+
+    var offs: [RING_MAX_CONNS]usize = @splat(0);
+    var lens: [RING_MAX_CONNS]usize = @splat(0);
+    const active = splitCountAcrossWires(count, n_wires, null, &offs, &lens);
+
+    const WireState = struct {
+        base_b: usize = 0,
+        total_b: usize = 0,
+        total_chunks: usize = 0,
+        active_depth: usize = 1,
+        r: usize = 0,
+        send_inflight: [WIDE_PIPELINE]usize = @splat(0),
+        sent_cur: bool = false,
+        primed_c1: bool = true,
+        got_cur: bool = false,
+        recv_slot: u8 = 0,
+        next_prepared: bool = false,
+        sent_next: bool = false,
+        done: bool = true,
+    };
+
+    var ws: [RING_MAX_CONNS]WireState = @splat(.{});
+    for (0..active) |w| {
+        const w_total_b = lens[w] * elem_b;
+        const w_chunks = (lens[w] + chunk_elems - 1) / chunk_elems;
+        const w_depth = @min(max_depth, w_chunks);
+        ws[w] = .{
+            .base_b = offs[w] * elem_b,
+            .total_b = w_total_b,
+            .total_chunks = w_chunks,
+            .active_depth = w_depth,
+            .r = 0,
+            .sent_cur = false,
+            .primed_c1 = w_depth < 2,
+            .got_cur = false,
+            .next_prepared = !(w_depth == 2 and w_chunks > 1),
+            .sent_next = !(w_depth == 2 and w_chunks > 1),
+            .done = false,
+        };
+        const wire0 = wideChunkWireBytes(0, w_total_b, chunk_bytes);
+        try host.peers[w].postRecvBytes(0, wire0);
+        try host.peers[w].announceReady();
+    }
+
+    for (0..active) |w| {
+        const len0 = @min(chunk_bytes, ws[w].total_b);
+        const wire0 = wideChunkWireBytes(0, ws[w].total_b, chunk_bytes);
+        stagePadded(host.sendBuf(w, 0), in_ptr + ws[w].base_b, len0, wire0);
+        host.peers[w].resetStall();
+    }
+
+    while (true) {
+        var all_done = true;
+        for (0..active) |w| {
+            var st = &ws[w];
+            if (st.done) continue;
+            all_done = false;
+
+            const peer = host.peers[w];
+            var done_ev: [PIPELINE]usize = @splat(0);
+            _ = try peer.pollEvents(&done_ev);
+            for (0..WIDE_PIPELINE) |s| st.send_inflight[s] -|= done_ev[s];
+
+            const r = st.r;
+            const r_slot = r % st.active_depth;
+            const next_c = r + 1;
+            const has_next = next_c < st.total_chunks;
+            const pipeline_next = (st.active_depth == 2) and has_next;
+            const next_slot = next_c % st.active_depth;
+
+            if (!st.sent_cur and peer.readyReceived() > 0) {
+                peer.consumeReady();
+                const wire_r = wideChunkWireBytes(r, st.total_b, chunk_bytes);
+                try host.postSendWire(w, r_slot, wire_r);
+                st.send_inflight[r_slot] += 1;
+                st.sent_cur = true;
+                // Only prime chunk 1 after chunk 0 has been sent (strict TB5 FIFO RQ order).
+                if (!st.primed_c1) {
+                    const wire1 = wideChunkWireBytes(1, st.total_b, chunk_bytes);
+                    try peer.postRecvBytes(1, wire1);
+                    try peer.announceReady();
+                    st.primed_c1 = true;
+                }
+            }
+
+            if (pipeline_next and !st.next_prepared and st.send_inflight[next_slot] == 0) {
+                const next_off = next_c * chunk_bytes;
+                const next_len = @min(chunk_bytes, st.total_b - next_off);
+                const next_wire = wideChunkWireBytes(next_c, st.total_b, chunk_bytes);
+                stagePadded(host.sendBuf(w, next_slot), in_ptr + st.base_b + next_off, next_len, next_wire);
+                st.next_prepared = true;
+            }
+
+            if (pipeline_next and st.sent_cur and !st.sent_next and st.next_prepared and peer.readyReceived() > 0) {
+                peer.consumeReady();
+                const next_wire = wideChunkWireBytes(next_c, st.total_b, chunk_bytes);
+                try host.postSendWire(w, next_slot, next_wire);
+                st.send_inflight[next_slot] += 1;
+                st.sent_next = true;
+            }
+
+            if (!st.got_cur) {
+                if (peer.popArrived()) |arr| {
+                    st.recv_slot = try validateWideArrived(arr, wideChunkWireBytes(r, st.total_b, chunk_bytes));
+                    st.got_cur = true;
+                }
+            }
+
+            if (st.sent_cur and st.got_cur and (!pipeline_next or st.sent_next)) {
+                const r_off = r * chunk_bytes;
+                const r_len = @min(chunk_bytes, st.total_b - r_off);
+                reduceTwoRankOrdered(dt, host.rank, host.sendBuf(w, r_slot)[0..r_len], peer.recvData(st.recv_slot)[0..r_len], out_ptr[st.base_b + r_off ..][0..r_len]);
+
+                if (st.active_depth == 2 and r + 2 < st.total_chunks) {
+                    const wire_fut = wideChunkWireBytes(r + 2, st.total_b, chunk_bytes);
+                    try peer.postRecvBytes(r_slot, wire_fut);
+                    try peer.announceReady();
+                }
+
+                if (!has_next) {
+                    st.done = true;
+                } else {
+                    st.r = next_c;
+                    st.got_cur = false;
+                    if (st.active_depth == 2) {
+                        st.sent_cur = true;
+                        const has_after = (next_c + 1) < st.total_chunks;
+                        st.next_prepared = !has_after;
+                        st.sent_next = !has_after;
+                    } else {
+                        while (st.send_inflight[0] > 0) {
+                            var d: [PIPELINE]usize = @splat(0);
+                            _ = try peer.pollEvents(&d);
+                            for (0..WIDE_PIPELINE) |s| st.send_inflight[s] -|= d[s];
+                        }
+                        const next_off = next_c * chunk_bytes;
+                        const next_len = @min(chunk_bytes, st.total_b - next_off);
+                        const next_wire = wideChunkWireBytes(next_c, st.total_b, chunk_bytes);
+                        try peer.postRecvBytes(0, next_wire);
+                        try peer.announceReady();
+                        stagePadded(host.sendBuf(w, 0), in_ptr + st.base_b + next_off, next_len, next_wire);
+                        st.sent_cur = false;
+                        st.next_prepared = true;
+                        st.sent_next = true;
+                    }
+                    peer.resetStall();
+                }
+            }
+        }
+        if (all_done) break;
+    }
+
+    for (0..active) |w| host.peers[w].resetStall();
+    while (true) {
+        var any = false;
+        for (0..active) |w| {
+            var busy = false;
+            for (0..WIDE_PIPELINE) |s| if (ws[w].send_inflight[s] > 0) {
+                busy = true;
+                break;
+            };
+            if (!busy) continue;
+            any = true;
+            var done_ev: [PIPELINE]usize = @splat(0);
+            _ = try host.peers[w].pollEvents(&done_ev);
+            for (0..WIDE_PIPELINE) |s| ws[w].send_inflight[s] -|= done_ev[s];
+        }
+        if (!any) break;
+    }
 }
