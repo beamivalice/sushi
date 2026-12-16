@@ -45,6 +45,8 @@ pub const SlabLayout = struct {
 
     pub const default_ratio: u32 = 4;
     pub const default_page_bytes: u32 = 16384;
+    /// Largest slab size representable both as a power-of-two `u32` and a positive `i32` in `metaHeader`.
+    pub const max_page_bytes: u32 = 1 << 30;
     pub const group_size: u32 = 64;
     pub const sub_blk_shift: u5 = 4;
     pub const sub_blk_mask: u32 = 0xF;
@@ -55,6 +57,7 @@ pub const SlabLayout = struct {
 
     pub fn init(hkv: u32, head_dim: u32, bits: u8, ratio: u32) Error!SlabLayout {
         if (hkv == 0 or head_dim == 0 or ratio == 0) return error.Qwen4SlabLayoutUnsupported;
+        if (hkv > std.math.maxInt(i32)) return error.Qwen4SlabLayoutUnsupported;
         var out: SlabLayout = .{
             .hkv = hkv,
             .head_dim = head_dim,
@@ -72,34 +75,50 @@ pub const SlabLayout = struct {
             .v_s = 0,
             .v_b = 0,
         };
-        const rows_per_blk: u64 = @as(u64, hkv) * ratio;
+        const rows_per_blk: u128 = @as(u128, hkv) * @as(u128, ratio);
         if (bits == 16) {
-            const plane: u64 = rows_per_blk * head_dim * 2;
-            if (plane > std.math.maxInt(u32) / 2) return error.Qwen4SlabLayoutUnsupported;
+            const plane_128: u128 = rows_per_blk * @as(u128, head_dim) * 2;
+            if (plane_128 > max_page_bytes / 2) return error.Qwen4SlabLayoutUnsupported;
+            const plane: u64 = @intCast(plane_128);
+            const v_q = alignUpU64(plane, plane_align);
+            const blk_bytes = alignUpU64(v_q + plane, plane_align);
+            if (blk_bytes > max_page_bytes) return error.Qwen4SlabLayoutUnsupported;
             out.k_q = 0;
-            out.v_q = alignUp(@intCast(plane), plane_align);
-            out.blk_bytes = alignUp(out.v_q + @as(u32, @intCast(plane)), plane_align);
+            out.v_q = @intCast(v_q);
+            out.blk_bytes = @intCast(blk_bytes);
         } else {
             if (bits != 8 and bits != 6 and bits != 4) return error.Qwen4SlabLayoutUnsupported;
-            if (head_dim % group_size != 0 or (head_dim * bits) % 32 != 0) return error.Qwen4SlabLayoutUnsupported;
-            const q_row_bytes: u64 = (@as(u64, head_dim) * bits / 32) * 4;
-            const s_row_bytes: u64 = (@as(u64, head_dim) / group_size) * 2;
-            const qbytes: u32 = @intCast(rows_per_blk * q_row_bytes);
-            const sbytes: u32 = @intCast(rows_per_blk * s_row_bytes);
-            var at: u32 = 0;
-            out.k_q = at;
-            at = alignUp(at + qbytes, plane_align);
-            out.k_s = at;
-            at = alignUp(at + sbytes, plane_align);
-            out.k_b = at;
-            at = alignUp(at + sbytes, plane_align);
-            out.v_q = at;
-            at = alignUp(at + qbytes, plane_align);
-            out.v_s = at;
-            at = alignUp(at + sbytes, plane_align);
-            out.v_b = at;
-            at = alignUp(at + sbytes, plane_align);
-            out.blk_bytes = at;
+            const hd_bits: u64 = @as(u64, head_dim) * bits;
+            if (head_dim % group_size != 0 or hd_bits % 32 != 0) return error.Qwen4SlabLayoutUnsupported;
+            if (hd_bits > std.math.maxInt(u32)) return error.Qwen4SlabLayoutUnsupported;
+            const q_row_bytes: u128 = (hd_bits / 32) * 4;
+            const s_row_bytes: u128 = (@as(u128, head_dim) / group_size) * 2;
+            const qbytes_128: u128 = rows_per_blk * q_row_bytes;
+            const sbytes_128: u128 = rows_per_blk * s_row_bytes;
+            if (qbytes_128 > max_page_bytes or sbytes_128 > max_page_bytes) return error.Qwen4SlabLayoutUnsupported;
+            const qbytes: u64 = @intCast(qbytes_128);
+            const sbytes: u64 = @intCast(sbytes_128);
+            var at: u64 = 0;
+            const k_q = at;
+            at = alignUpU64(at + qbytes, plane_align);
+            const k_s = at;
+            at = alignUpU64(at + sbytes, plane_align);
+            const k_b = at;
+            at = alignUpU64(at + sbytes, plane_align);
+            const v_q = at;
+            at = alignUpU64(at + qbytes, plane_align);
+            const v_s = at;
+            at = alignUpU64(at + sbytes, plane_align);
+            const v_b = at;
+            at = alignUpU64(at + sbytes, plane_align);
+            if (at > max_page_bytes) return error.Qwen4SlabLayoutUnsupported;
+            out.k_q = @intCast(k_q);
+            out.k_s = @intCast(k_s);
+            out.k_b = @intCast(k_b);
+            out.v_q = @intCast(v_q);
+            out.v_s = @intCast(v_s);
+            out.v_b = @intCast(v_b);
+            out.blk_bytes = @intCast(at);
         }
         // Standard Qwen4 slab is 16 KiB; if an oversized non-standard geometry exceeds 16 KiB for 1 block,
         // round up to the smallest power-of-two page >= blk_bytes.
@@ -108,12 +127,12 @@ pub const SlabLayout = struct {
         out.page_bytes = pb;
         out.blocks_per_slab = @min(pb / out.blk_bytes, max_sub_blocks);
         if (out.blocks_per_slab == 0) return error.Qwen4SlabLayoutUnsupported;
-        out.page_tokens = out.blocks_per_slab * ratio;
+        out.page_tokens = std.math.mul(u32, out.blocks_per_slab, ratio) catch return error.Qwen4SlabLayoutUnsupported;
         out.used_bytes = out.blocks_per_slab * out.blk_bytes;
         return out;
     }
 
-    fn alignUp(x: u32, a: u32) u32 {
+    fn alignUpU64(x: u64, a: u64) u64 {
         return (x + a - 1) / a * a;
     }
 
@@ -262,4 +281,33 @@ test "Qwen4 SlabLayout: planes never overlap, stay 16B-aligned, and reject unsup
     try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 256, 5, 4));
     try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(0, 256, 8, 4));
     try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 100, 8, 4));
+}
+
+// Regression witnesses for proof/bill-qwen4/KvOffloadSlab.lean:
+// `slabLayout_bf16_alignUp_u32_overflow_counterexample` and `release_slab_layouts_valid`.
+test "Qwen4 SlabLayout: rejects oversized BF16 and quantized geometries without u32/u64 overflow or shift trap" {
+    const t = std.testing;
+
+    // BF16 counterexample: `plane = 0x7FFF_FFFE` previously passed `<= maxInt(u32)/2` and overflowed `alignUp`.
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 0x3FFF_FFFF, 16, 1));
+    // BF16 `blk_bytes == 1 << 31` exceeds `max_page_bytes` (`1 << 30`, max positive i32 power of two).
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 0x2000_0000, 16, 1));
+    // BF16 exact `max_page_bytes` boundary (`plane = 512 MiB`, `blk_bytes = 1 GiB`) succeeds with valid i32 `metaHeader`.
+    const max_ok = try SlabLayout.init(1, 0x1000_0000, 16, 1);
+    try t.expectEqual(SlabLayout.max_page_bytes, max_ok.page_bytes);
+    try t.expectEqual(SlabLayout.max_page_bytes, max_ok.blk_bytes);
+    try t.expectEqual(@as(u32, 1), max_ok.blocks_per_slab);
+    const mh = max_ok.metaHeader(4, 1);
+    try t.expectEqual(@as(i32, @intCast(SlabLayout.max_page_bytes)), mh[2]);
+    // BF16 `u64` product overflow in `rows_per_blk * head_dim * 2` is rejected cleanly.
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(std.math.maxInt(u32), std.math.maxInt(u32), 16, 4));
+    // `hkv > maxInt(i32)` is rejected cleanly so `metaHeader` never traps on `@intCast(self.hkv)`.
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(@as(u32, 1) << 31, 1, 16, 1));
+    // Quantized oversized `head_dim * bits`, `qbytes`, and total `at > max_page_bytes` are rejected cleanly.
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 0x4000_0000, 8, 4));
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 8, 4));
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 4, 4));
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 6, 4));
+    // `page_tokens = blocks_per_slab * ratio` overflow is rejected cleanly.
+    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 1, 16, 0x7FFF_FFFF));
 }
