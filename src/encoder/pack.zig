@@ -188,7 +188,8 @@ fn record(trunk: *Trunk, tensor: []const u8, file: []const u8) !void {
 
 pub fn bf16FromF32(v: f32) u16 {
     const bits: u32 = @bitCast(v);
-    // Wrapping: a negative NaN with a low half >= 0x8000 (e.g. 0xFFFF_FFFF) carries past u32.
+    // Preserve NaNs (quiet sNaNs and prevent qNaN carry wraparound into +-0.0).
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return @truncate((bits >> 16) | 0x0040);
     return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
 }
 
@@ -204,11 +205,16 @@ pub fn bf16FromF32Slice(src: []const f32, out: []u16) void {
     const bias: Bf16Words = @splat(0x7fff);
     const one: Bf16Words = @splat(1);
     const shift: Bf16Shift = @splat(16);
+    const abs_mask: Bf16Words = @splat(0x7FFF_FFFF);
+    const inf_bits: Bf16Words = @splat(0x7F80_0000);
+    const qnan_bit: Bf16Words = @splat(0x0040);
     var i: usize = 0;
     while (i + 8 <= src.len) : (i += 8) {
         const bits: Bf16Words = @bitCast(src[i..][0..8].*);
+        const is_nan = (bits & abs_mask) > inf_bits;
+        const nan_out = (bits >> shift) | qnan_bit;
         const rounded = (bits +% bias +% ((bits >> shift) & one)) >> shift;
-        const narrow: Bf16Halves = @truncate(rounded);
+        const narrow: Bf16Halves = @truncate(@select(u32, is_nan, nan_out, rounded));
         out[i..][0..8].* = narrow;
     }
     while (i < src.len) : (i += 1) out[i] = bf16FromF32(src[i]);
@@ -1423,6 +1429,50 @@ test "pack: the eight-lane bf16 narrowing keeps every NaN, Inf, subnormal and ti
     for (ties, 0..) |v, i| tie_want[i] = bf16FromF32(v);
     bf16FromF32Slice(ties, tie_got);
     try t.expectEqualSlices(u16, tie_want, tie_got);
+}
+
+test "pack: bf16FromF32 and bf16FromF32Slice preserve all NaNs, Infs, zeros, and RNE finite values" {
+    // Universal 2^32 correctness proved in proof/pair1/Pair1SWAR.lean (bf16FromF32Safe_correct, bf16FromF32_exact_non_nan).
+    const t = std.testing;
+    // Regression witnesses for qNaN wraparound (-> +-0.0) and sNaN -> +-Inf, plus boundary Infs/zeros/ties.
+    const nan_cases = [_]struct { in_bits: u32, want: u16 }{
+        .{ .in_bits = 0xFFFF_FFFF, .want = 0xFFFF }, // negative qNaN (previously 0x0000 = +0.0)
+        .{ .in_bits = 0x7FFF_FFFF, .want = 0x7FFF }, // positive qNaN (previously 0x8000 = -0.0)
+        .{ .in_bits = 0x7F80_0001, .want = 0x7FC0 }, // positive sNaN (previously 0x7F80 = +Inf)
+        .{ .in_bits = 0xFF80_0001, .want = 0xFFC0 }, // negative sNaN (previously 0xFF80 = -Inf)
+        .{ .in_bits = 0x7F80_7FFF, .want = 0x7FC0 }, // positive sNaN upper boundary
+        .{ .in_bits = 0xFF80_7FFF, .want = 0xFFC0 }, // negative sNaN upper boundary
+    };
+    const non_nan_cases = [_]struct { in_bits: u32, want: u16 }{
+        .{ .in_bits = 0x0000_0000, .want = 0x0000 }, // +0.0
+        .{ .in_bits = 0x8000_0000, .want = 0x8000 }, // -0.0
+        .{ .in_bits = 0x7F80_0000, .want = 0x7F80 }, // +Inf
+        .{ .in_bits = 0xFF80_0000, .want = 0xFF80 }, // -Inf
+        .{ .in_bits = 0x7F7F_FFFF, .want = 0x7F80 }, // max finite f32 rounds to +Inf
+        .{ .in_bits = 0x3F80_8000, .want = 0x3F80 }, // tie-to-even -> even
+        .{ .in_bits = 0x3F81_8000, .want = 0x3F82 }, // tie-to-even -> even
+        .{ .in_bits = 0x0000_8001, .want = 0x0001 }, // subnormal above half
+    };
+
+    var all_in: [nan_cases.len + non_nan_cases.len]f32 = undefined;
+    var all_want: [nan_cases.len + non_nan_cases.len]u16 = undefined;
+    var all_got: [nan_cases.len + non_nan_cases.len]u16 = undefined;
+    for (nan_cases, 0..) |c, i| {
+        const f: f32 = @bitCast(c.in_bits);
+        const got = bf16FromF32(f);
+        try t.expectEqual(c.want, got);
+        try t.expect((got & 0x7FFF) > 0x7F80 and (got & 0x0040) != 0);
+        all_in[i] = f;
+        all_want[i] = c.want;
+    }
+    for (non_nan_cases, 0..) |c, i| {
+        const f: f32 = @bitCast(c.in_bits);
+        try t.expectEqual(c.want, bf16FromF32(f));
+        all_in[nan_cases.len + i] = f;
+        all_want[nan_cases.len + i] = c.want;
+    }
+    bf16FromF32Slice(&all_in, &all_got);
+    try t.expectEqualSlices(u16, &all_want, &all_got);
 }
 
 test "pair1 window 16+18 manifest roundtrips through the engine" {
