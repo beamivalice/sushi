@@ -2000,7 +2000,9 @@ const ATTN_FUSED_HEAD =
     \\threadgroup T ph[HB * KT], pl[HB * KT];
     \\threadgroup float cr[HB], rl[HB];
     \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
-    \\float m = sink[h0 + hh], lsum = 1.0f;
+    \\const float sink_val = float(sink[h0 + hh]);
+    \\const bool sink_fin = metal::isfinite(sink_val);
+    \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     \\const float scale = scal[0];
     \\metal::simdgroup_matrix<T, 8, 8> qf[RT][DT_CAP];
     \\metal::simdgroup_matrix<float, 8, 8> o[RT][DT_CAP];
@@ -2254,7 +2256,9 @@ const ATTN_NAX_HEAD =
     \\threadgroup float cr[HB], rl[HB];
     \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
     \\constexpr float LOG2E = 1.4426950408889634f;
-    \\float m = float(sink[h0 + hh]) * LOG2E, lsum = 1.0f;
+    \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+    \\const bool sink_fin = metal::isfinite(sink_val);
+    \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     \\const float scale = scal[0] * LOG2E;
     \\T qt[HBLK][QS_CAP][16];
     \\float o[HBLK][OF_CAP * 8];
@@ -2655,7 +2659,9 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
     \\threadgroup float cr[HB], rl[HB];
     \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
     \\constexpr float LOG2E = 1.4426950408889634f;
-    \\float m = float(sink[h0 + hh]) * LOG2E, lsum = 1.0f;
+    \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+    \\const bool sink_fin = metal::isfinite(sink_val);
+    \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     \\const float scale = scal[0] * LOG2E;
     \\const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
     \\const short fcol = short(nc0 * 2);
@@ -3024,7 +3030,9 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
     ++ (if (split_k)
         \\float m = -INFINITY, lsum = 0.0f;
     else
-        \\float m = float(sink[h0 + hh]) * LOG2E, lsum = 1.0f;
+        \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+        \\const bool sink_fin = metal::isfinite(sink_val);
+        \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     ) ++ "\n" ++
         \\const float scale = scal[0] * LOG2E;
         \\T qt[QS_CAP][16];
@@ -3254,7 +3262,9 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\threadgroup float cr[HB], rl[HB];
         \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
         \\constexpr float LOG2E = 1.4426950408889634f;
-        \\float m = float(sink[h0 + hh]) * LOG2E, lsum = 1.0f;
+        \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+        \\const bool sink_fin = metal::isfinite(sink_val);
+        \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
         \\const float scale = scal[0] * LOG2E;
         \\T qt[QS_CAP][16];
         \\float o[OF_CAP * 8];

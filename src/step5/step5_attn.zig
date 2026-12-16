@@ -1073,12 +1073,14 @@ pub const merge_source: [:0]const u8 =
     \\if (tid == 0u) {
     \\  float peak = -INFINITY;
     \\  for (uint s = 0u; s < S; ++s) {
-    \\    peak = metal::max(peak, partial_lse[(size_t(s) * size_t(T) + size_t(t)) * size_t(H) + size_t(h)]);
+    \\    const float lv = partial_lse[(size_t(s) * size_t(T) + size_t(t)) * size_t(H) + size_t(h)];
+    \\    if (metal::isfinite(lv)) peak = metal::max(peak, lv);
     \\  }
+    \\  const bool peak_fin = metal::isfinite(peak);
     \\  float tot = 0.0f;
     \\  for (uint s = 0u; s < S; ++s) {
     \\    const float lv = partial_lse[(size_t(s) * size_t(T) + size_t(t)) * size_t(H) + size_t(h)];
-    \\    const float w = (peak > -INFINITY && lv > -INFINITY) ? metal::precise::exp(lv - peak) : 0.0f;
+    \\    const float w = (peak_fin && metal::isfinite(lv)) ? metal::precise::exp(lv - peak) : 0.0f;
     \\    w_s[s] = w;
     \\    tot += w;
     \\  }
@@ -1090,8 +1092,10 @@ pub const merge_source: [:0]const u8 =
     \\for (uint d = tid; d < uint(D); d += TG) {
     \\  float acc = 0.0f;
     \\  for (uint s = 0u; s < S; ++s) {
-    \\    const size_t off = ((size_t(s) * size_t(T) + size_t(t)) * size_t(H) + size_t(h)) * size_t(D) + size_t(d);
-    \\    acc += partial_out[off] * w_s[s];
+    \\    if (w_s[s] > 0.0f) {
+    \\      const size_t off = ((size_t(s) * size_t(T) + size_t(t)) * size_t(H) + size_t(h)) * size_t(D) + size_t(d);
+    \\      acc += partial_out[off] * w_s[s];
+    \\    }
     \\  }
     \\  dst[d] = static_cast<bfloat16_t>(acc * inv);
     \\}
@@ -2376,5 +2380,54 @@ test "step5 attn slab: layout-driven pack + sparse attention over remapped slab 
                 }
             }
         }
+    }
+}
+
+test "splithunt3: step5 attn merge_source must guard empty-split NaN partial_out and +Inf/NaN partial_lse" {
+    try api.requireGpu();
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+    const D: c_int = 64;
+    const S: usize = 2;
+    const nan = std.math.nan(f32);
+    const ninf = -std.math.inf(f32);
+    const pinf = std.math.inf(f32);
+
+    // Case 1: split 0 valid (lse=0.0, out=2.0), split 1 empty (lse=-inf, w_s[1]=0.0, partial_out=NaN).
+    // merge_source:1094 multiplies `partial_out[off] * w_s[s]` with NO `if (w_s[s] > 0.0f)` -> NaN * 0.0f = NaN!
+    var pout1: [S * @as(usize, D)]f32 = undefined;
+    for (0..@as(usize, D)) |d| {
+        pout1[d] = 2.0;
+        pout1[@as(usize, D) + d] = nan;
+    }
+    const lse1 = [_]f32{ 0.0, ninf };
+    const pout1_arr = try api.newData(pout1[0..].ptr, &.{ @intCast(S), 1, 1, D }, .float32);
+    defer api.free(pout1_arr);
+    const lse1_arr = try api.newData(lse1[0..].ptr, &.{ @intCast(S), 1, 1 }, .float32);
+    defer api.free(lse1_arr);
+    const got1 = try runMerge(s, pout1_arr, lse1_arr, 1, 1, D);
+    defer api.free(got1);
+    try api.eval(got1);
+    const d1 = try api.data(u16, got1);
+    for (d1[0..@as(usize, D)]) |bits| {
+        const v: f32 = @bitCast(@as(u32, bits) << 16);
+        try testing.expect(std.math.isFinite(v));
+    }
+
+    // Case 2: split 0 valid (lse=0.0, out=2.0), split 1 has +Inf LSE (peak=+Inf -> exp(+Inf - +Inf) = NaN!).
+    var pout2: [S * @as(usize, D)]f32 = @splat(2.0);
+    const lse2 = [_]f32{ 0.0, pinf };
+    const pout2_arr = try api.newData(pout2[0..].ptr, &.{ @intCast(S), 1, 1, D }, .float32);
+    defer api.free(pout2_arr);
+    const lse2_arr = try api.newData(lse2[0..].ptr, &.{ @intCast(S), 1, 1 }, .float32);
+    defer api.free(lse2_arr);
+    const got2 = try runMerge(s, pout2_arr, lse2_arr, 1, 1, D);
+    defer api.free(got2);
+    try api.eval(got2);
+    const d2 = try api.data(u16, got2);
+    for (d2[0..@as(usize, D)]) |bits| {
+        const v: f32 = @bitCast(@as(u32, bits) << 16);
+        try testing.expect(std.math.isFinite(v));
     }
 }

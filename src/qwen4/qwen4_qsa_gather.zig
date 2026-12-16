@@ -327,7 +327,7 @@ pub const ATTN_QSA256_KERNEL_SOURCE =
     \\}
     \\
     \\if (row_ok) {
-    \\  const float inv = 1.0f / sum_score;
+    \\  const float inv = (sum_score > 0.0f) ? (1.0f / sum_score) : 0.0f;
     \\  device T* Optr = out + (((long)bb * Hq + (hk * gqa + row)) * (long)qL + (long)s) * BD + sn;
     \\  for (int id = 0; id < BD / 8; ++id) {
     \\    Optr[id * 8] = T(Ofrag[id].x * inv);
@@ -817,7 +817,7 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\}
     \\
     \\if (row_ok) {
-    \\  const float inv = 1.0f / sum_score;
+    \\  const float inv = (sum_score > 0.0f) ? (1.0f / sum_score) : 0.0f;
     \\  device T* Optr = out + (((long)bb * Hq + (hk * gqa + local_h)) * (long)qL + (long)(q_base + local_q)) * BD + sn;
     \\  for (int id = 0; id < BD / 8; ++id) {
     \\    Optr[id * 8] = T(Ofrag[id].x * inv);
@@ -2819,7 +2819,6 @@ test "gatherQsa256 NAX: Qwen4's 16 heads pair two tokens a tile, odd counts and 
 }
 
 test "gatherQsa256 NAX: top-512 selection and partial causal tail vs f32 gather-softmax" {
-
     try mlx.requireGpu();
     if (!verifyQmmNaxAvailable() or !qsaNaxOsOk()) return error.SkipZigTest;
     const saved_nax = qsa_nax_override;

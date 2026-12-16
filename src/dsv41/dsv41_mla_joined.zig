@@ -365,78 +365,81 @@ const ATTN_MQ_APPLY_Q =
 fn attnDecNaxSpanMqSource(comptime packed_comp: bool) [:0]const u8 {
     const load_comp = if (packed_comp) kernels.ATTN_NAX_LOAD_FP4 else kernels.ATTN_NAX_LOAD_ROWS;
     return
-        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
-        \\const ushort lane = thread_index_in_simdgroup;
-        \\const int seg_L = q_shape[0];
-        \\const int H = q_shape[1];
-        \\const int q0 = int(threadgroup_position_in_grid.y) * QB;
-        \\const int qb_act = metal::min(QB, seg_L - q0);
-        \\if (qb_act <= 0) return;
-        \\const int h0 = int(threadgroup_position_in_grid.x) * HB;
-        \\const int p0 = meta[0], K = meta[2], window = meta[3], cap = meta[4], nc = meta[5], ratio = meta[6];
-        \\const auto keys = ring;
-        \\constexpr int NT = NSG * 32, SP_STRIDE = HB + 4, PH_STRIDE = KT + 4;
-        \\constexpr int DS = 32, QS = 1, QS_CAP = 1;
-        \\constexpr int MASK_CAP = 4096, MASK_WORDS = MASK_CAP / 16;
-        \\const int d0 = int(sg) * DS;
-        \\threadgroup float sp[NSG * KT * SP_STRIDE];
-        \\threadgroup T t_ph[HB * PH_STRIDE], t_pl[HB * PH_STRIDE];
-        \\threadgroup float cr[HB], rl[QB][HB];
-        \\threadgroup metal::atomic_uint tg_mask[MASK_WORDS];
-        \\threadgroup metal::atomic_uint tg_flags;
-        \\threadgroup metal::atomic_uint tg_max_u;
-        \\const int hh = (NSG == 16) ? int(tid >> 5) : int(tid >> 4);
-        \\const int rhalf = (NSG == 16) ? int((tid >> 4) & 1u) : 0;
-        \\const int sub = int(tid & 15u);
-        \\constexpr float LOG2E = 1.4426950408889634f;
-        \\const float scale = scal[0] * LOG2E;
-        \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
-        \\float m[QB], lsum[QB];
-        \\T qt[QB][16];
-        \\float o[QB][16];
-        \\#pragma clang loop unroll(full)
-        \\for (int qi = 0; qi < QB; ++qi) {
-        \\  m[qi] = sink_val;
-        \\  lsum[qi] = 1.0f;
-        \\  const int ql = metal::min(q0 + qi, seg_L - 1);
-        \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 16; ++i) {
-        \\    qt[qi][i] = q[(size_t(ql) * H + h0 + sushi_nax_c(lane, i % 8)) * D + d0 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)];
-        \\  }
-        \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 16; ++i) o[qi][i] = 0.0f;
-        \\}
-        \\const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
-        \\// Phase 1: shared sliding window across `qb_act` queries with exact causal position masking.
-        \\const int win_lo = metal::max(0, p0 + q0 - window + 1);
-        \\const int win_hi = p0 + q0 + qb_act - 1;
-        \\const int nw_union = (window > 0 && win_hi >= win_lo) ? (win_hi - win_lo + 1) : 0;
-        \\for (int t0 = 0; t0 < nw_union; t0 += KT) {
-        \\  const int t_r0 = t0 + int(nr0), t_r1 = t_r0 + 8;
-        \\  const auto row0 = (t_r0 < nw_union) ? (ring + size_t((win_lo + t_r0) % cap) * D) : nullptr;
-        \\  const auto row1 = (t_r1 < nw_union) ? (ring + size_t((win_lo + t_r1) % cap) * D) : nullptr;
-        \\  T kf[1][16];
-        \\  {
-        \\    const int kd = d0 + int(nc0);
-        \\    const auto zero = metal::vec<T, 4>(T(0));
-        \\    const auto k0 = row0 ? dsv41_ld4(row0 + kd) : zero;
-        \\    const auto k1 = row1 ? dsv41_ld4(row1 + kd) : zero;
-        \\    const auto k2 = row0 ? dsv41_ld4(row0 + kd + 16) : zero;
-        \\    const auto k3 = row1 ? dsv41_ld4(row1 + kd + 16) : zero;
-        \\    kf[0][0] = k0[0]; kf[0][1] = k0[1]; kf[0][2] = k0[2]; kf[0][3] = k0[3];
-        \\    kf[0][4] = k1[0]; kf[0][5] = k1[1]; kf[0][6] = k1[2]; kf[0][7] = k1[3];
-        \\    kf[0][8] = k2[0]; kf[0][9] = k2[1]; kf[0][10] = k2[2]; kf[0][11] = k2[3];
-        \\    kf[0][12] = k3[0]; kf[0][13] = k3[1]; kf[0][14] = k3[2]; kf[0][15] = k3[3];
-        \\  }
-        \\  const int key_pos = win_lo + t0 + sub;
-        \\  const bool in_union = (t0 + sub) < nw_union;
-        \\  #pragma clang loop unroll(full)
-        \\  for (int qi = 0; qi < QB; ++qi) {
-        \\    if (qi >= qb_act) break;
-        \\    const int q_pos = p0 + q0 + qi;
-        \\    const int q_lo = metal::max(0, q_pos - window + 1);
-        \\    const bool valid_key = in_union && (key_pos >= q_lo) && (key_pos <= q_pos);
-        \\    {
+    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const int seg_L = q_shape[0];
+    \\const int H = q_shape[1];
+    \\const int q0 = int(threadgroup_position_in_grid.y) * QB;
+    \\const int qb_act = metal::min(QB, seg_L - q0);
+    \\if (qb_act <= 0) return;
+    \\const int h0 = int(threadgroup_position_in_grid.x) * HB;
+    \\const int p0 = meta[0], K = meta[2], window = meta[3], cap = meta[4], nc = meta[5], ratio = meta[6];
+    \\const auto keys = ring;
+    \\constexpr int NT = NSG * 32, SP_STRIDE = HB + 4, PH_STRIDE = KT + 4;
+    \\constexpr int DS = 32, QS = 1, QS_CAP = 1;
+    \\constexpr int MASK_CAP = 4096, MASK_WORDS = MASK_CAP / 16;
+    \\const int d0 = int(sg) * DS;
+    \\threadgroup float sp[NSG * KT * SP_STRIDE];
+    \\threadgroup T t_ph[HB * PH_STRIDE], t_pl[HB * PH_STRIDE];
+    \\threadgroup float cr[HB], rl[QB][HB];
+    \\threadgroup metal::atomic_uint tg_mask[MASK_WORDS];
+    \\threadgroup metal::atomic_uint tg_flags;
+    \\threadgroup metal::atomic_uint tg_max_u;
+    \\const int hh = (NSG == 16) ? int(tid >> 5) : int(tid >> 4);
+    \\const int rhalf = (NSG == 16) ? int((tid >> 4) & 1u) : 0;
+    \\const int sub = int(tid & 15u);
+    \\constexpr float LOG2E = 1.4426950408889634f;
+    \\const float scale = scal[0] * LOG2E;
+    \\const float sink_raw = float(sink[h0 + hh]) * LOG2E;
+    \\const bool sink_fin = metal::isfinite(sink_raw);
+    \\const float sink_val = sink_fin ? sink_raw : -INFINITY;
+    \\const float sink_l = sink_fin ? 1.0f : 0.0f;
+    \\float m[QB], lsum[QB];
+    \\T qt[QB][16];
+    \\float o[QB][16];
+    \\#pragma clang loop unroll(full)
+    \\for (int qi = 0; qi < QB; ++qi) {
+    \\  m[qi] = sink_val;
+    \\  lsum[qi] = sink_l;
+    \\  const int ql = metal::min(q0 + qi, seg_L - 1);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 16; ++i) {
+    \\    qt[qi][i] = q[(size_t(ql) * H + h0 + sushi_nax_c(lane, i % 8)) * D + d0 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)];
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 16; ++i) o[qi][i] = 0.0f;
+    \\}
+    \\const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
+    \\// Phase 1: shared sliding window across `qb_act` queries with exact causal position masking.
+    \\const int win_lo = metal::max(0, p0 + q0 - window + 1);
+    \\const int win_hi = p0 + q0 + qb_act - 1;
+    \\const int nw_union = (window > 0 && win_hi >= win_lo) ? (win_hi - win_lo + 1) : 0;
+    \\for (int t0 = 0; t0 < nw_union; t0 += KT) {
+    \\  const int t_r0 = t0 + int(nr0), t_r1 = t_r0 + 8;
+    \\  const auto row0 = (t_r0 < nw_union) ? (ring + size_t((win_lo + t_r0) % cap) * D) : nullptr;
+    \\  const auto row1 = (t_r1 < nw_union) ? (ring + size_t((win_lo + t_r1) % cap) * D) : nullptr;
+    \\  T kf[1][16];
+    \\  {
+    \\    const int kd = d0 + int(nc0);
+    \\    const auto zero = metal::vec<T, 4>(T(0));
+    \\    const auto k0 = row0 ? dsv41_ld4(row0 + kd) : zero;
+    \\    const auto k1 = row1 ? dsv41_ld4(row1 + kd) : zero;
+    \\    const auto k2 = row0 ? dsv41_ld4(row0 + kd + 16) : zero;
+    \\    const auto k3 = row1 ? dsv41_ld4(row1 + kd + 16) : zero;
+    \\    kf[0][0] = k0[0]; kf[0][1] = k0[1]; kf[0][2] = k0[2]; kf[0][3] = k0[3];
+    \\    kf[0][4] = k1[0]; kf[0][5] = k1[1]; kf[0][6] = k1[2]; kf[0][7] = k1[3];
+    \\    kf[0][8] = k2[0]; kf[0][9] = k2[1]; kf[0][10] = k2[2]; kf[0][11] = k2[3];
+    \\    kf[0][12] = k3[0]; kf[0][13] = k3[1]; kf[0][14] = k3[2]; kf[0][15] = k3[3];
+    \\  }
+    \\  const int key_pos = win_lo + t0 + sub;
+    \\  const bool in_union = (t0 + sub) < nw_union;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int qi = 0; qi < QB; ++qi) {
+    \\    if (qi >= qb_act) break;
+    \\    const int q_pos = p0 + q0 + qi;
+    \\    const int q_lo = metal::max(0, q_pos - window + 1);
+    \\    const bool valid_key = in_union && (key_pos >= q_lo) && (key_pos <= q_pos);
+    \\    {
     ++ "\n" ++ ATTN_MQ_APPLY_Q ++ "\n" ++
         \\    }
         \\  }

@@ -23,14 +23,17 @@ const int rhalf = (NSG == 16) ? int((tid >> 4) & 1u) : 0;
 const int sub = int(tid & 15u);
 constexpr float LOG2E = 1.4426950408889634f;
 const float scale = scal[0] * LOG2E;
-const float sink_val = sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E;
+const float sink_raw = sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E;
+const bool sink_fin = metal::isfinite(sink_raw);
+const float sink_val = sink_fin ? sink_raw : -INFINITY;
+const float sink_l = sink_fin ? 1.0f : 0.0f;
 float m[QB], lsum[QB];
 T qt[QB][16];
 float o[QB][16];
 #pragma clang loop unroll(full)
 for (int qi = 0; qi < QB; ++qi) {
   m[qi] = sink_val;
-  lsum[qi] = 1.0f;
+  lsum[qi] = sink_l;
   const int ql = metal::min(q0 + qi, seg_L - 1);
   #pragma clang loop unroll(full)
   for (int i = 0; i < 16; ++i) {

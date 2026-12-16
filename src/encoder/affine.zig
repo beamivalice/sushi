@@ -196,25 +196,42 @@ fn quantizeGroupsRange(
 
         const w_min = @reduce(.Min, min_v);
         const w_max = @reduce(.Max, max_v);
-        const mask = @abs(w_min) > @abs(w_max);
-        var scale: f32 = @max((w_max - w_min) / n_bins, eps);
-        if (!mask) scale = -scale;
-
-        const edge: f32 = if (mask) w_min else w_max;
-        const q0 = rintF32(edge / scale);
+        const bounds_finite = std.math.isFinite(w_min) and std.math.isFinite(w_max) and w_min <= w_max;
+        var scale: f32 = eps;
         var bias: f32 = 0.0;
-        if (q0 != 0.0) {
-            scale = edge / q0;
-            bias = edge;
+        if (bounds_finite) {
+            const raw_range = w_max - w_min;
+            const span = if (std.math.isFinite(raw_range)) raw_range / n_bins else (w_max / n_bins - w_min / n_bins);
+            scale = @max(span, eps);
+            const mask = @abs(w_min) > @abs(w_max);
+            if (!mask) scale = -scale;
+
+            const edge: f32 = if (mask) w_min else w_max;
+            const q0 = rintF32(edge / scale);
+            if (q0 != 0.0) {
+                bias = edge;
+                if (std.math.isFinite(q0)) {
+                    const refined = edge / q0;
+                    if (std.math.isFinite(refined) and refined != 0.0) {
+                        scale = refined;
+                    }
+                }
+            }
         }
 
         const scale_v: Vec4 = @splat(scale);
         const bias_v: Vec4 = @splat(bias);
+        const inf_v: Vec4 = @splat(std.math.inf(f32));
         j = 0;
         while (j < group_size) : (j += 4) {
             const v: Vec4 = vals[j..][0..4].*;
+            const diff = v - bias_v;
+            const diff_fin = @abs(diff) < inf_v;
             // Exact vector division preserves 0-ULP parity with MLX's `(w_el - bias) / scale`.
-            const qf = @min(@max(rintF32Vec((v - bias_v) / scale_v), zero_v), bins_v);
+            const ratio = @select(f32, diff_fin, diff / scale_v, v / scale_v - bias_v / scale_v);
+            const ratio_fin = @abs(ratio) < inf_v;
+            const safe_ratio = @select(f32, ratio_fin, ratio, zero_v);
+            const qf = @min(@max(rintF32Vec(safe_ratio), zero_v), bins_v);
             const qi: @Vector(4, u32) = @intFromFloat(qf);
             inline for (0..4) |k| q_buf[j + k] = @truncate(qi[k]);
         }
@@ -593,4 +610,45 @@ test "affine: constant zero and non-zero constant groups stay finite" {
     var out1: [64]f32 = undefined;
     try dequantizeToF32(q1.weight, q1.scales, q1.biases, 1, 64, 8, 64, &out1);
     for (out1) |v| try testing.expectApproxEqAbs(@as(f32, 2.0), v, 1e-2);
+}
+
+test "splithunt3: encoder affine quantizeF32/quantizeBf16 must guard 2^110 zero-scale, +-2^127 range overflow, and NaN (KvAffine.lean parity with #1121)" {
+    const a = testing.allocator;
+    const gs: usize = 64;
+    const cols: usize = 3 * gs;
+    var src_f32: [cols]f32 = undefined;
+    // Group 0: constant 2^110 -> edge / (-eps) overflows to -Inf -> scale = edge / -Inf = -0.0 (violates scale_nonzero, 0/0=NaN)!
+    const huge_const: f32 = std.math.ldexp(@as(f32, 1.0), 110);
+    for (0..gs) |i| src_f32[i] = huge_const;
+    // Group 1: alternating +-2^127 (both exact BF16) -> w_max - w_min overflows to +Inf -> scale = -Inf -> deq NaN/-Inf!
+    const max_ext: f32 = std.math.ldexp(@as(f32, 1.0), 127);
+    for (gs..2 * gs) |i| src_f32[i] = if (i % 2 == 0) -max_ext else max_ext;
+    // Group 2: all NaN -> scales[2] = NaN, biases[2] = -Inf!
+    for (2 * gs..3 * gs) |i| src_f32[i] = std.math.nan(f32);
+
+    var q_f32 = try quantizeF32(a, &src_f32, 1, cols, 4, gs, null);
+    defer q_f32.deinit(a);
+    for (0..3) |g| {
+        const sc = bf16ToF32(q_f32.scales[g]);
+        const bi = bf16ToF32(q_f32.biases[g]);
+        try testing.expect(std.math.isFinite(sc) and sc != 0.0);
+        try testing.expect(std.math.isFinite(bi));
+    }
+    var out_f32: [cols]f32 = undefined;
+    try dequantizeToF32(q_f32.weight, q_f32.scales, q_f32.biases, 1, cols, 4, gs, &out_f32);
+    for (out_f32) |v| try testing.expect(std.math.isFinite(v));
+
+    var src_bf16: [cols]u16 = undefined;
+    for (src_f32, 0..) |v, i| src_bf16[i] = bf16FromF32(v);
+    var q_bf16 = try quantizeBf16(a, &src_bf16, 1, cols, 4, gs, null);
+    defer q_bf16.deinit(a);
+    for (0..3) |g| {
+        const sc = bf16ToF32(q_bf16.scales[g]);
+        const bi = bf16ToF32(q_bf16.biases[g]);
+        try testing.expect(std.math.isFinite(sc) and sc != 0.0);
+        try testing.expect(std.math.isFinite(bi));
+    }
+    var out_bf16: [cols]f32 = undefined;
+    try dequantizeToF32(q_bf16.weight, q_bf16.scales, q_bf16.biases, 1, cols, 4, gs, &out_bf16);
+    for (out_bf16) |v| try testing.expect(std.math.isFinite(v));
 }
