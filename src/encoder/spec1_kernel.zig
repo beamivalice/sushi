@@ -84,11 +84,14 @@ pub fn wavaEligible(rate: format.Rate, dec: format.Decode) bool {
 }
 
 /// Rate-adaptive scalar warmup `W` (multiple of 8) so `FP-WAVA` matches or beats shipped `TB64`.
+/// Certified strictly above `H(15, K)` / `H(16, K)` (`Spec1WavaForgetting.lean`: `all_runnable_rates_horizon_and_warmup`),
+/// with `K=3` kept at `32` (`>= 6.4x H(16,3)`) for heavy-tail DP mixing parity (`<= 0.05%` MSRE vs TB64),
+/// `K=4` tightened `24->16` (`5.3x H`), and `K=6..8` tightened `16->8` (`4x-8x H`).
 pub fn defaultWarmup(rate: format.Rate) u32 {
     if (rate.n <= 30) return 48;
     if (rate.n <= 62) return 32;
-    if (rate.n <= 78) return 24;
-    return 16;
+    if (rate.n <= 94) return 16;
+    return 8;
 }
 
 fn singleRegsOk(w: u32, ks: [8]u8, threads: u32) bool {
@@ -1463,7 +1466,7 @@ pub fn pullHeader(allocator: std.mem.Allocator, rate: format.Rate) ![:0]u8 {
         \\    if (q_bounds[b + 3u]  < tb) b += 4u;
         \\    if (q_bounds[b + 1u]  < tb) b += 2u;
         \\    if (q_bounds[b]       < tb) b += 1u;
-        \\    return min(b, 127u);
+        \\    return b;
         \\}
         \\
     );
@@ -1482,6 +1485,8 @@ fn emitPullLutScan(
     tab_expr: []const u8,
     bin_row_expr: []const u8,
     write_back: bool,
+    track_step_min: bool,
+    two_stage: bool,
 ) !void {
     const sb: u32 = w - kn;
     const edges: u32 = @as(u32, 1) << @intCast(sb);
@@ -1489,14 +1494,97 @@ fn emitPullLutScan(
     const m: u32 = pullWindowM(kn);
     const max_start: u32 = kk - m;
 
+    if (two_stage and m > pull_window_m) {
+        // Lean-certified zero-extra-load 2-stage pull (`Spec1PullQuantile.lean`: `window_viterbi_exact_certificate`):
+        // Stage 1 scans the centered 8-entry core; Stage 2 expands left/right wings only when the in-register
+        // endpoint lower bound `fma(w_end - t, w_end - t, p_min)` does not certify optimality over `[start, start + M)`.
+        const m_fast: u32 = pull_window_m;
+        const pad: u32 = (m - m_fast) / 2;
+        const max_core_off: u32 = m - m_fast;
+        try out.print(allocator,
+            \\            const device uint* tab = {s};
+            \\            const device uchar* bstarts = {s};
+            \\            const uint lo_off = (bin <= 2u) ? 0u : min((bin - 2u) * 2u, {d}u);
+            \\            const uint hi_off = (bin >= 125u) ? {d}u : ({d}u - min((125u - bin) * 2u, {d}u));
+            \\            for (uint e = lane; e < {d}u; e += {d}u) {{
+            \\                const uint start = uint(bstarts[e]);
+            \\                const uint core_off = (start == 0u) ? lo_off : ((start == {d}u) ? hi_off : {d}u);
+            \\                const uint core = start + core_off;
+            \\                float best = INF;
+            \\
+        , .{ tab_expr, bin_row_expr, pad, max_core_off, max_core_off, pad, edges, stride, max_start, pad });
+        if (write_back) try out.appendSlice(allocator, "                uchar bf = 0u;\n");
+        try out.print(allocator,
+            \\                float w_lo = 0.0f;
+            \\                float w_hi = 0.0f;
+            \\                #pragma clang loop unroll(full)
+            \\                for (uint i = 0u; i < {d}u; i++) {{
+            \\                    const uint entry = tab[(core + i) * {d}u + e];
+            \\                    const float wv = float(as_type<half>(ushort(entry)));
+            \\                    if (i == 0u) w_lo = wv;
+            \\                    if (i == {d}u) w_hi = wv;
+            \\                    const uint a = entry >> 16u;
+            \\                    const float pv = (step == 0u) ? 0.0f : float(c_prev[((a << {d}u) | e) >> kc]);
+            \\                    const float d = wv - t;
+            \\                    const float err = fma(d, d, pv);
+            \\
+        , .{ m_fast, edges, m_fast - 1, sb });
+        if (write_back) {
+            try out.appendSlice(allocator, "                    if (err < best) { best = err; bf = uchar(a); }\n                }\n");
+        } else {
+            try out.appendSlice(allocator, "                    if (err < best) best = err;\n                }\n");
+        }
+        // Left wing `[start, core)`: reverse scan with `<=` on finite ties keeps bit-exact left-to-right tie order.
+        try out.print(allocator,
+            \\                const float d_lo = w_lo - t;
+            \\                if (core_off > 0u && !(w_lo <= t && best < fma(d_lo, d_lo, p_min))) {{
+            \\                    for (uint i = core_off; i > 0u; i--) {{
+            \\                        const uint entry = tab[(start + i - 1u) * {d}u + e];
+            \\                        const float wv = float(as_type<half>(ushort(entry)));
+            \\                        const uint a = entry >> 16u;
+            \\                        const float pv = (step == 0u) ? 0.0f : float(c_prev[((a << {d}u) | e) >> kc]);
+            \\                        const float d = wv - t;
+            \\                        const float err = fma(d, d, pv);
+            \\
+        , .{ edges, sb });
+        if (write_back) {
+            try out.appendSlice(allocator, "                        if (err <= best && err < INF) { best = err; bf = uchar(a); }\n                    }\n                }\n");
+        } else {
+            try out.appendSlice(allocator, "                        if (err < best) best = err;\n                    }\n                }\n");
+        }
+        // Right wing `[core + 8, start + M)`: forward scan with strict `<`.
+        try out.print(allocator,
+            \\                const float d_hi = w_hi - t;
+            \\                if (core_off < {d}u && !(t <= w_hi && best <= fma(d_hi, d_hi, p_min))) {{
+            \\                    for (uint i = core_off + {d}u; i < {d}u; i++) {{
+            \\                        const uint entry = tab[(start + i) * {d}u + e];
+            \\                        const float wv = float(as_type<half>(ushort(entry)));
+            \\                        const uint a = entry >> 16u;
+            \\                        const float pv = (step == 0u) ? 0.0f : float(c_prev[((a << {d}u) | e) >> kc]);
+            \\                        const float d = wv - t;
+            \\                        const float err = fma(d, d, pv);
+            \\
+        , .{ max_core_off, m_fast, m, edges, sb });
+        if (write_back) {
+            try out.appendSlice(allocator, "                        if (err < best) { best = err; bf = uchar(a); }\n                    }\n                }\n");
+        } else {
+            try out.appendSlice(allocator, "                        if (err < best) best = err;\n                    }\n                }\n");
+        }
+        try out.appendSlice(allocator, "                const half bh = half(min(best, INF));\n                c_curr[e] = bh;\n");
+        if (track_step_min) try out.appendSlice(allocator, "                step_min = fmin(step_min, float(bh));\n");
+        if (write_back) try out.appendSlice(allocator, "                if (keep) back[ulong(ri) * SM + e] = bf;\n");
+        try out.appendSlice(allocator, "            }\n");
+        return;
+    }
+
     try out.print(allocator,
         \\            const device uint* tab = {s};
         \\            const device uchar* bstarts = {s};
         \\            for (uint e = lane; e < {d}u; e += {d}u) {{
-        \\                const uint start = min(uint(bstarts[e]), {d}u);
+        \\                const uint start = uint(bstarts[e]);
         \\                float best = INF;
         \\
-    , .{ tab_expr, bin_row_expr, edges, stride, max_start });
+    , .{ tab_expr, bin_row_expr, edges, stride });
     if (write_back) try out.appendSlice(allocator, "                uchar bf = 0u;\n");
     try out.print(allocator,
         \\                #pragma clang loop unroll(full)
@@ -1510,39 +1598,36 @@ fn emitPullLutScan(
         \\
     , .{ m, edges, sb });
     if (write_back) {
-        try out.appendSlice(allocator,
-            \\                    if (err < best) { best = err; bf = uchar(a); }
-            \\                }
-            \\                c_curr[e] = half(min(best, INF));
-            \\                if (keep) back[ulong(ri) * SM + e] = bf;
-            \\            }
-            \\
-        );
+        try out.appendSlice(allocator, "                    if (err < best) { best = err; bf = uchar(a); }\n                }\n");
     } else {
-        try out.appendSlice(allocator,
-            \\                    if (err < best) best = err;
-            \\                }
-            \\                c_curr[e] = half(min(best, INF));
-            \\            }
-            \\
-        );
+        try out.appendSlice(allocator, "                    if (err < best) best = err;\n                }\n");
     }
+    try out.appendSlice(allocator, "                const half bh = half(min(best, INF));\n                c_curr[e] = bh;\n");
+    if (track_step_min) try out.appendSlice(allocator, "                step_min = fmin(step_min, float(bh));\n");
+    if (write_back) try out.appendSlice(allocator, "                if (keep) back[ulong(ri) * SM + e] = bf;\n");
+    try out.appendSlice(allocator, "            }\n");
 }
 
-/// 1D Sorted Pull SOA (128-bin quantile LUT, `M=8`, ZERO `atomic_min`, ZERO dead states) + `FP-WAVA` kernel body
+/// 1D Sorted Pull SOA (128-bin quantile LUT, `M=8` / 2-stage `K=7,8`, ZERO `atomic_min`, ZERO dead states) + `FP-WAVA` kernel body
 /// for `SPEC1` `K = 5..8` (`n = 80..128`, `w15`/`w16`).
 /// Uses 1-SG/tile (`0` TG barriers) for `sm <= 512` and 4/8-SG/tile for `sm in {1024, 2048}` to maximize occupancy.
 pub fn pullWavaSource(allocator: std.mem.Allocator, rate: format.Rate, window: format.Window, hm: format.HashMask, warm_steps: u32) ![:0]u8 {
+    return pullWavaSourceMode(allocator, rate, window, hm, warm_steps, true);
+}
+
+fn pullWavaSourceMode(allocator: std.mem.Allocator, rate: format.Rate, window: format.Window, hm: format.HashMask, warm_steps: u32, allow_two_stage: bool) ![:0]u8 {
     if (warm_steps == 0 or warm_steps > 128 or warm_steps % 8 != 0) return error.RateUnsupported;
     const w: u32 = window.bits();
     const ks = ksteps(rate);
     const k_min: u32 = std.mem.min(u8, &ks);
     const k_max: u32 = std.mem.max(u8, &ks);
     const has_k_max = k_max > k_min;
+    const track_min = allow_two_stage and k_max >= 7;
     const sm: u32 = @as(u32, 1) << @intCast(w - k_min);
     const edges_max: u32 = if (has_k_max) @as(u32, 1) << @intCast(w - k_max) else sm;
     const cost_stride: u32 = @max(sm, 512);
     const sgs: u32 = pullSgsPerTile(rate, window);
+    std.debug.assert(sgs <= 8);
     const tiles_tg: u32 = pullTilesPerTg(rate, window);
     const stride: u32 = sgs * 32;
     const s0_len: u32 = @as(u32, 1) << @intCast(w - ks[0]);
@@ -1580,6 +1665,7 @@ pub fn pullWavaSource(allocator: std.mem.Allocator, rate: format.Rate, window: f
             \\    threadgroup uint sh_meta[1];
             \\
         , .{2 * cost_stride});
+        if (track_min) try out.appendSlice(allocator, "    threadgroup float sh_sg_min[2][8];\n");
     }
     try out.print(allocator,
         \\    const device float* in_t = tiles + ulong(tile) * 256u;
@@ -1589,11 +1675,19 @@ pub fn pullWavaSource(allocator: std.mem.Allocator, rate: format.Rate, window: f
         \\    device uchar* back = (device uchar*)temp_edges + ulong(tile) * 256u * SM;
         \\    bool tile_dead = false;
         \\    uint curr = 0u;
+        \\
+    , .{bounds_bytes});
+    if (track_min) try out.appendSlice(allocator, "    float p_min = 0.0f;\n");
+    try out.print(allocator,
         \\    for (uint step = 0u; step < {d}u; step++) {{
+        \\
+    , .{warm_steps + 256});
+    if (track_min and sgs > 1) try out.appendSlice(allocator, "        bool just_recentered = false;\n");
+    try out.print(allocator,
         \\        if (step == {d}u || (step > {d}u && ((step - {d}u) & 63u) == 0u)) {{
         \\            threadgroup half* c_rec = my_costs + curr * CSTRIDE;
         \\
-    , .{ bounds_bytes, warm_steps + 256, warm_steps, warm_steps, warm_steps });
+    , .{ warm_steps, warm_steps, warm_steps });
     if (sgs == 1) {
         try out.print(allocator,
             \\            float lmin = INF;
@@ -1608,6 +1702,7 @@ pub fn pullWavaSource(allocator: std.mem.Allocator, rate: format.Rate, window: f
             \\            simdgroup_barrier(mem_flags::mem_threadgroup);
             \\
         , .{ s0_len, s0_len });
+        if (track_min) try out.appendSlice(allocator, "            p_min = 0.0f;\n");
     } else {
         try out.print(allocator,
             \\            if (tid < 32u) {{
@@ -1627,6 +1722,7 @@ pub fn pullWavaSource(allocator: std.mem.Allocator, rate: format.Rate, window: f
             \\            threadgroup_barrier(mem_flags::mem_threadgroup);
             \\
         , .{ s0_len, s0_len, stride });
+        if (track_min) try out.appendSlice(allocator, "            just_recentered = true;\n            p_min = 0.0f;\n");
     }
     try out.print(allocator,
         \\        }}
@@ -1644,21 +1740,48 @@ pub fn pullWavaSource(allocator: std.mem.Allocator, rate: format.Rate, window: f
         \\        threadgroup half* c_curr = my_costs + curr * CSTRIDE;
         \\
     , .{ roll, warm_steps });
+    if (track_min) {
+        if (sgs > 1) {
+            try out.print(allocator,
+                \\        if (step > 0u && !just_recentered) {{
+                \\            float pm = sh_sg_min[prev_buf][0];
+                \\            #pragma clang loop unroll(full)
+                \\            for (uint sg = 1u; sg < {d}u; sg++) pm = fmin(pm, sh_sg_min[prev_buf][sg]);
+                \\            p_min = pm;
+                \\        }}
+                \\
+            , .{sgs});
+        }
+        try out.appendSlice(allocator, "        float step_min = INF;\n");
+    }
 
     var bmin_buf: [64]u8 = undefined;
     const bmin_expr = std.fmt.bufPrint(&bmin_buf, "bin_starts + ulong(bin) * {d}u", .{sm}) catch unreachable;
     if (!has_k_max) {
-        try emitPullLutScan(&out, allocator, w, k_min, stride, "pull_tab", bmin_expr, true);
+        try emitPullLutScan(&out, allocator, w, k_min, stride, "pull_tab", bmin_expr, true, track_min, allow_two_stage and k_min >= 7);
     } else {
         try out.print(allocator, "        if (kn == {d}u) {{\n", .{k_min});
-        try emitPullLutScan(&out, allocator, w, k_min, stride, "pull_tab", bmin_expr, true);
+        try emitPullLutScan(&out, allocator, w, k_min, stride, "pull_tab", bmin_expr, true, track_min, allow_two_stage and k_min >= 7);
         try out.appendSlice(allocator, "        } else {\n");
         var alt_buf: [64]u8 = undefined;
         const alt_expr = std.fmt.bufPrint(&alt_buf, "pull_tab + {d}ul", .{table_elems}) catch unreachable;
         var bmax_buf: [80]u8 = undefined;
         const bmax_expr = std.fmt.bufPrint(&bmax_buf, "bin_starts + {d}ul + ulong(bin) * {d}u", .{ bin_bytes_min, edges_max }) catch unreachable;
-        try emitPullLutScan(&out, allocator, w, k_max, stride, alt_expr, bmax_expr, true);
+        try emitPullLutScan(&out, allocator, w, k_max, stride, alt_expr, bmax_expr, true, track_min, allow_two_stage and k_max >= 7);
         try out.appendSlice(allocator, "        }\n");
+    }
+    if (track_min) {
+        if (sgs == 1) {
+            try out.appendSlice(allocator, "        p_min = simd_min(step_min);\n");
+        } else {
+            try out.appendSlice(allocator,
+                \\        {
+                \\            const float sg_min = simd_min(step_min);
+                \\            if ((tid & 31u) == 0u) sh_sg_min[curr][tid >> 5u] = sg_min;
+                \\        }
+                \\
+            );
+        }
     }
 
     try out.print(allocator,
@@ -1734,17 +1857,23 @@ pub fn pullWavaSource(allocator: std.mem.Allocator, rate: format.Rate, window: f
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
-/// Zero-traceback, zero-`temp_edges` 1D Sorted Pull (128-bin LUT) `scale256` kernel for `SPEC1` `K = 5..8`.
+/// Zero-traceback, zero-`temp_edges` 1D Sorted Pull (128-bin LUT, 2-stage for `K=7,8`) `scale256` kernel for `SPEC1` `K = 5..8`.
 pub fn pullScaleSource(allocator: std.mem.Allocator, rate: format.Rate, window: format.Window) ![:0]u8 {
+    return pullScaleSourceMode(allocator, rate, window, true);
+}
+
+fn pullScaleSourceMode(allocator: std.mem.Allocator, rate: format.Rate, window: format.Window, allow_two_stage: bool) ![:0]u8 {
     const w: u32 = window.bits();
     const ks = ksteps(rate);
     const k_min: u32 = std.mem.min(u8, &ks);
     const k_max: u32 = std.mem.max(u8, &ks);
     const has_k_max = k_max > k_min;
+    const track_min = allow_two_stage and k_max >= 7;
     const sm: u32 = @as(u32, 1) << @intCast(w - k_min);
     const edges_max: u32 = if (has_k_max) @as(u32, 1) << @intCast(w - k_max) else sm;
     const cost_stride: u32 = @max(sm, 512);
     const sgs: u32 = pullSgsPerTile(rate, window);
+    std.debug.assert(sgs <= 8);
     const tiles_tg: u32 = pullTilesPerTg(rate, window);
     const stride: u32 = sgs * 32;
     const s0_len: u32 = @as(u32, 1) << @intCast(w - ks[0]);
@@ -1780,6 +1909,7 @@ pub fn pullScaleSource(allocator: std.mem.Allocator, rate: format.Rate, window: 
             \\    threadgroup uint sh_meta[1];
             \\
         , .{2 * cost_stride});
+        if (track_min) try out.appendSlice(allocator, "    threadgroup float sh_sg_min[2][8];\n");
     }
     try out.print(allocator,
         \\    const device float* in_t = tiles + ulong(tile) * 256u;
@@ -1788,11 +1918,19 @@ pub fn pullScaleSource(allocator: std.mem.Allocator, rate: format.Rate, window: 
         \\    const device uchar* bin_starts = ((const device uchar*)temp_costs) + {d}ul;
         \\    float shift_acc = 0.0f;
         \\    uint curr = 0u;
-        \\    for (uint step = 0u; step < 256u; step++) {{
-        \\        if (step > 0u && (step & 31u) == 0u) {{
-        \\            threadgroup half* c_rec = my_costs + curr * CSTRIDE;
         \\
     , .{bounds_bytes});
+    if (track_min) try out.appendSlice(allocator, "    float p_min = 0.0f;\n");
+    try out.appendSlice(allocator,
+        \\    for (uint step = 0u; step < 256u; step++) {
+        \\
+    );
+    if (track_min and sgs > 1) try out.appendSlice(allocator, "        bool just_recentered = false;\n");
+    try out.appendSlice(allocator,
+        \\        if (step > 0u && (step & 31u) == 0u) {
+        \\            threadgroup half* c_rec = my_costs + curr * CSTRIDE;
+        \\
+    );
     if (sgs == 1) {
         try out.print(allocator,
             \\            float lmin = INF;
@@ -1807,6 +1945,7 @@ pub fn pullScaleSource(allocator: std.mem.Allocator, rate: format.Rate, window: 
             \\            simdgroup_barrier(mem_flags::mem_threadgroup);
             \\
         , .{ s0_len, s0_len });
+        if (track_min) try out.appendSlice(allocator, "            p_min = 0.0f;\n");
     } else {
         try out.print(allocator,
             \\            if (tid < 32u) {{
@@ -1825,6 +1964,7 @@ pub fn pullScaleSource(allocator: std.mem.Allocator, rate: format.Rate, window: 
             \\            threadgroup_barrier(mem_flags::mem_threadgroup);
             \\
         , .{ s0_len, s0_len, stride });
+        if (track_min) try out.appendSlice(allocator, "            just_recentered = true;\n            p_min = 0.0f;\n");
     }
     try out.appendSlice(allocator,
         \\        }
@@ -1839,21 +1979,48 @@ pub fn pullScaleSource(allocator: std.mem.Allocator, rate: format.Rate, window: 
         \\        threadgroup half* c_curr = my_costs + curr * CSTRIDE;
         \\
     );
+    if (track_min) {
+        if (sgs > 1) {
+            try out.print(allocator,
+                \\        if (step > 0u && !just_recentered) {{
+                \\            float pm = sh_sg_min[prev_buf][0];
+                \\            #pragma clang loop unroll(full)
+                \\            for (uint sg = 1u; sg < {d}u; sg++) pm = fmin(pm, sh_sg_min[prev_buf][sg]);
+                \\            p_min = pm;
+                \\        }}
+                \\
+            , .{sgs});
+        }
+        try out.appendSlice(allocator, "        float step_min = INF;\n");
+    }
 
     var bmin_buf: [64]u8 = undefined;
     const bmin_expr = std.fmt.bufPrint(&bmin_buf, "bin_starts + ulong(bin) * {d}u", .{sm}) catch unreachable;
     if (!has_k_max) {
-        try emitPullLutScan(&out, allocator, w, k_min, stride, "pull_tab", bmin_expr, false);
+        try emitPullLutScan(&out, allocator, w, k_min, stride, "pull_tab", bmin_expr, false, track_min, allow_two_stage and k_min >= 7);
     } else {
         try out.print(allocator, "        if (kn == {d}u) {{\n", .{k_min});
-        try emitPullLutScan(&out, allocator, w, k_min, stride, "pull_tab", bmin_expr, false);
+        try emitPullLutScan(&out, allocator, w, k_min, stride, "pull_tab", bmin_expr, false, track_min, allow_two_stage and k_min >= 7);
         try out.appendSlice(allocator, "        } else {\n");
         var alt_buf: [64]u8 = undefined;
         const alt_expr = std.fmt.bufPrint(&alt_buf, "pull_tab + {d}ul", .{table_elems}) catch unreachable;
         var bmax_buf: [80]u8 = undefined;
         const bmax_expr = std.fmt.bufPrint(&bmax_buf, "bin_starts + {d}ul + ulong(bin) * {d}u", .{ bin_bytes_min, edges_max }) catch unreachable;
-        try emitPullLutScan(&out, allocator, w, k_max, stride, alt_expr, bmax_expr, false);
+        try emitPullLutScan(&out, allocator, w, k_max, stride, alt_expr, bmax_expr, false, track_min, allow_two_stage and k_max >= 7);
         try out.appendSlice(allocator, "        }\n");
+    }
+    if (track_min) {
+        if (sgs == 1) {
+            try out.appendSlice(allocator, "        p_min = simd_min(step_min);\n");
+        } else {
+            try out.appendSlice(allocator,
+                \\        {
+                \\            const float sg_min = simd_min(step_min);
+                \\            if ((tid & 31u) == 0u) sh_sg_min[curr][tid >> 5u] = sg_min;
+                \\        }
+                \\
+            );
+        }
     }
 
     try out.print(allocator,
@@ -1979,6 +2146,246 @@ test "spec1_kernel: 1D Sorted Pull table sorting, 128-bin LUT bounds, and TG SRA
             const src = try pullWavaSource(t.allocator, rate, dec.window, hm, defaultWarmup(rate));
             defer t.allocator.free(src);
             try t.expect(std.mem.indexOf(u8, src, "mem_flags::mem_device") != null);
+        }
+    }
+}
+
+// Anchors `Spec1WavaForgetting.lean` (`all_runnable_rates_horizon_and_warmup`) and
+// `Spec1PullQuantile.lean` (`spec1Bin128_exact`, `pullWindowStart_mono_and_bounded`).
+test "spec1_kernel: tightened defaultWarmup and dead-clamp removal match Lean proofs" {
+    const t = std.testing;
+    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    try t.expectEqual(@as(u32, 48), defaultWarmup(.{ .n = 24 }));
+    try t.expectEqual(@as(u32, 48), defaultWarmup(.{ .n = 30 }));
+    try t.expectEqual(@as(u32, 32), defaultWarmup(.{ .n = 32 }));
+    try t.expectEqual(@as(u32, 32), defaultWarmup(.{ .n = 48 }));
+    try t.expectEqual(@as(u32, 32), defaultWarmup(.{ .n = 62 }));
+    try t.expectEqual(@as(u32, 16), defaultWarmup(.{ .n = 64 }));
+    try t.expectEqual(@as(u32, 16), defaultWarmup(.{ .n = 80 }));
+    try t.expectEqual(@as(u32, 16), defaultWarmup(.{ .n = 94 }));
+    try t.expectEqual(@as(u32, 8), defaultWarmup(.{ .n = 96 }));
+    try t.expectEqual(@as(u32, 8), defaultWarmup(.{ .n = 112 }));
+    try t.expectEqual(@as(u32, 8), defaultWarmup(.{ .n = 128 }));
+
+    const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
+    const rate = format.Rate{ .n = 128 };
+    const hdr = try pullHeader(t.allocator, rate);
+    defer t.allocator.free(hdr);
+    try t.expect(std.mem.indexOf(u8, hdr, "min(b, 127u)") == null);
+    const wava = try pullWavaSource(t.allocator, rate, dec.window, dec.hashMask(rate).?, defaultWarmup(rate));
+    defer t.allocator.free(wava);
+    try t.expect(std.mem.indexOf(u8, wava, "min(uint(bstarts[e])") == null);
+    const scale = try pullScaleSource(t.allocator, rate, dec.window);
+    defer t.allocator.free(scale);
+    try t.expect(std.mem.indexOf(u8, scale, "min(uint(bstarts[e])") == null);
+}
+
+// Verifies `Spec1PullQuantile.lean` (`window_viterbi_exact_certificate`): 2-stage pull at K=7,8 is
+// bit-exact with 1-stage pull across both `pullWavaSource` and `pullScaleSource` on GPU.
+test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for w15 and w16" {
+    const metal_ctx = @import("metal_ctx.zig");
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const ctx = try metal_ctx.default();
+
+    const n_tiles: usize = 64;
+    const tile_len: usize = encode.tile_len;
+    const tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
+    defer t.allocator.free(tiles);
+    var prng = std.Random.DefaultPrng.init(0x5EC1_257A);
+    const rng = prng.random();
+    for (0..n_tiles) |ti| {
+        for (0..tile_len) |i| {
+            var v = rng.floatNorm(f32);
+            if (ti >= 24 and ti < 56 and (i % 7 == 0)) v *= 3.5;
+            tiles[ti * tile_len + i] = v;
+        }
+    }
+    // Boundary/outlier tiles to exercise extreme bins (0, 127), clamping, and dead-tile handling.
+    @memset(tiles[56 * tile_len .. 57 * tile_len], -4.5);
+    @memset(tiles[57 * tile_len .. 58 * tile_len], 4.5);
+    @memset(tiles[58 * tile_len .. 59 * tile_len], 25.0);
+    @memset(tiles[59 * tile_len .. 60 * tile_len], -25.0);
+    @memset(tiles[60 * tile_len .. 61 * tile_len], 195.0);
+    tiles[61 * tile_len + 13] = std.math.nan(f32);
+    tiles[62 * tile_len + 29] = std.math.inf(f32);
+    tiles[63 * tile_len + 41] = -std.math.inf(f32);
+
+    const in_bytes = n_tiles * tile_len * @sizeOf(f32);
+    const in_entry = try ctx.acquirePooled(in_bytes);
+    defer ctx.releasePooled(in_entry);
+    @memcpy(in_entry.buf.bytes()[0..in_bytes], std.mem.sliceAsBytes(tiles));
+
+    const decs = [_]format.Decode{
+        .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
+        .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
+    };
+
+    const wrapKernel = struct {
+        fn compile(alloc: std.mem.Allocator, c: *metal_ctx.Ctx, key: []const u8, hdr: [:0]const u8, body: [:0]const u8) !@import("mlx_host").metal.Pipeline {
+            const full_src = try std.fmt.allocPrintSentinel(alloc,
+                \\#include <metal_stdlib>
+                \\using namespace metal;
+                \\{s}
+                \\kernel void spec1_entry(
+                \\    const device float* tiles [[buffer(0)]],
+                \\    const device uint* dq_tab [[buffer(1)]],
+                \\    device float* q_tiles [[buffer(2)]],
+                \\    device ushort* indices [[buffer(3)]],
+                \\    device uint* temp_edges [[buffer(4)]],
+                \\    device uint* temp_costs [[buffer(5)]],
+                \\    device atomic_uint* fail_meta [[buffer(6)]],
+                \\    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+                \\    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+                \\    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+                \\    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]])
+                \\{{
+                \\    (void)dq_tab;
+                \\    (void)temp_costs;
+                \\    (void)fail_meta;
+                \\    (void)thread_index_in_simdgroup;
+                \\    (void)simdgroup_index_in_threadgroup;
+                \\{s}
+                \\}}
+                \\
+            , .{ hdr, body }, 0);
+            defer alloc.free(full_src);
+            return c.getOrCompile(key, full_src, "spec1_entry", true);
+        }
+    };
+
+    for (decs) |dec| {
+        for ([_]u32{ 104, 112, 120, 128 }) |n| {
+            const rate = format.Rate{ .n = n };
+            const hm = dec.hashMask(rate).?;
+            const warm = defaultWarmup(rate);
+            const ks = ksteps(rate);
+            const k_min: u5 = @intCast(std.mem.min(u8, &ks));
+            const has_k_max = std.mem.max(u8, &ks) > k_min;
+            const sm = pullSm(rate, dec.window);
+            const threads = pullThreads(rate, dec.window);
+
+            var tabs = try buildPullTables(t.allocator, hm, dec.window, k_min, has_k_max);
+            defer tabs.deinit(t.allocator);
+            const sorted_bytes = tabs.sorted.len * @sizeOf(u32);
+            const sorted_entry = try ctx.acquirePooled(sorted_bytes);
+            defer ctx.releasePooled(sorted_entry);
+            @memcpy(sorted_entry.buf.bytes()[0..sorted_bytes], std.mem.sliceAsBytes(tabs.sorted));
+            const meta_entry = try ctx.acquirePooled(tabs.bin_meta.len);
+            defer ctx.releasePooled(meta_entry);
+            @memcpy(meta_entry.buf.bytes()[0..tabs.bin_meta.len], tabs.bin_meta);
+
+            const hdr = try pullHeader(t.allocator, rate);
+            defer t.allocator.free(hdr);
+
+            // 1. WAVA pull: 1-stage vs 2-stage bit-exact parity.
+            const src_1s = try pullWavaSourceMode(t.allocator, rate, dec.window, hm, warm, false);
+            defer t.allocator.free(src_1s);
+            const src_2s = try pullWavaSourceMode(t.allocator, rate, dec.window, hm, warm, true);
+            defer t.allocator.free(src_2s);
+
+            var kbuf1: [96]u8 = undefined;
+            var kbuf2: [96]u8 = undefined;
+            const key1 = std.fmt.bufPrint(&kbuf1, "test_pull1s_wava_n{d}_w{d}_W{d}", .{ n, dec.window.bits(), warm }) catch unreachable;
+            const key2 = std.fmt.bufPrint(&kbuf2, "test_pull2s_wava_n{d}_w{d}_W{d}", .{ n, dec.window.bits(), warm }) catch unreachable;
+            const pipe1 = try wrapKernel.compile(t.allocator, ctx, key1, hdr, src_1s);
+            const pipe2 = try wrapKernel.compile(t.allocator, ctx, key2, hdr, src_2s);
+
+            const q_bytes = n_tiles * tile_len * @sizeOf(f32);
+            const idx_bytes = n_tiles * tile_len * @sizeOf(u16);
+            const back_bytes = n_tiles * 256 * @as(usize, sm);
+            const fail_bytes = (1 + n_tiles * 2) * @sizeOf(u32);
+
+            const q1 = try ctx.acquirePooled(q_bytes);
+            defer ctx.releasePooled(q1);
+            const idx1 = try ctx.acquirePooled(idx_bytes);
+            defer ctx.releasePooled(idx1);
+            const q2 = try ctx.acquirePooled(q_bytes);
+            defer ctx.releasePooled(q2);
+            const idx2 = try ctx.acquirePooled(idx_bytes);
+            defer ctx.releasePooled(idx2);
+            const back = try ctx.acquirePooled(back_bytes);
+            defer ctx.releasePooled(back);
+            const fail1 = try ctx.acquirePooled(fail_bytes);
+            defer ctx.releasePooled(fail1);
+            const fail2 = try ctx.acquirePooled(fail_bytes);
+            defer ctx.releasePooled(fail2);
+
+            @memset(q1.buf.bytes()[0..q_bytes], 0);
+            @memset(idx1.buf.bytes()[0..idx_bytes], 0);
+            @memset(fail1.buf.bytes()[0..fail_bytes], 0);
+            const p1 = ctx.begin();
+            p1.pipeline(pipe1);
+            p1.buffer(in_entry.buf, 0, 0);
+            p1.buffer(sorted_entry.buf, 0, 1);
+            p1.buffer(q1.buf, 0, 2);
+            p1.buffer(idx1.buf, 0, 3);
+            p1.buffer(back.buf, 0, 4);
+            p1.buffer(meta_entry.buf, 0, 5);
+            p1.buffer(fail1.buf, 0, 6);
+            p1.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads });
+            try p1.commit().wait();
+
+            @memset(q2.buf.bytes()[0..q_bytes], 0);
+            @memset(idx2.buf.bytes()[0..idx_bytes], 0);
+            @memset(fail2.buf.bytes()[0..fail_bytes], 0);
+            const p2 = ctx.begin();
+            p2.pipeline(pipe2);
+            p2.buffer(in_entry.buf, 0, 0);
+            p2.buffer(sorted_entry.buf, 0, 1);
+            p2.buffer(q2.buf, 0, 2);
+            p2.buffer(idx2.buf, 0, 3);
+            p2.buffer(back.buf, 0, 4);
+            p2.buffer(meta_entry.buf, 0, 5);
+            p2.buffer(fail2.buf, 0, 6);
+            p2.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads });
+            try p2.commit().wait();
+
+            const f1: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, fail1.buf.bytes()[0..fail_bytes]));
+            const f2: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, fail2.buf.bytes()[0..fail_bytes]));
+            try t.expectEqual(f1[0], f2[0]);
+            try t.expectEqualSlices(u8, idx1.buf.bytes()[0..idx_bytes], idx2.buf.bytes()[0..idx_bytes]);
+            try t.expectEqualSlices(u8, q1.buf.bytes()[0..q_bytes], q2.buf.bytes()[0..q_bytes]);
+
+            // 2. Scale pull: 1-stage vs 2-stage bit-exact parity.
+            const sc_1s = try pullScaleSourceMode(t.allocator, rate, dec.window, false);
+            defer t.allocator.free(sc_1s);
+            const sc_2s = try pullScaleSourceMode(t.allocator, rate, dec.window, true);
+            defer t.allocator.free(sc_2s);
+            const skey1 = std.fmt.bufPrint(&kbuf1, "test_pull1s_scale_n{d}_w{d}", .{ n, dec.window.bits() }) catch unreachable;
+            const skey2 = std.fmt.bufPrint(&kbuf2, "test_pull2s_scale_n{d}_w{d}", .{ n, dec.window.bits() }) catch unreachable;
+            const spipe1 = try wrapKernel.compile(t.allocator, ctx, skey1, hdr, sc_1s);
+            const spipe2 = try wrapKernel.compile(t.allocator, ctx, skey2, hdr, sc_2s);
+
+            const sc_bytes = n_tiles * @sizeOf(f32);
+            @memset(q1.buf.bytes()[0..sc_bytes], 0);
+            @memset(q2.buf.bytes()[0..sc_bytes], 0);
+            const sp1 = ctx.begin();
+            sp1.pipeline(spipe1);
+            sp1.buffer(in_entry.buf, 0, 0);
+            sp1.buffer(sorted_entry.buf, 0, 1);
+            sp1.buffer(q1.buf, 0, 2);
+            sp1.buffer(idx1.buf, 0, 3);
+            sp1.buffer(back.buf, 0, 4);
+            sp1.buffer(meta_entry.buf, 0, 5);
+            sp1.buffer(fail1.buf, 0, 6);
+            sp1.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads });
+            try sp1.commit().wait();
+
+            const sp2 = ctx.begin();
+            sp2.pipeline(spipe2);
+            sp2.buffer(in_entry.buf, 0, 0);
+            sp2.buffer(sorted_entry.buf, 0, 1);
+            sp2.buffer(q2.buf, 0, 2);
+            sp2.buffer(idx2.buf, 0, 3);
+            sp2.buffer(back.buf, 0, 4);
+            sp2.buffer(meta_entry.buf, 0, 5);
+            sp2.buffer(fail2.buf, 0, 6);
+            sp2.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads });
+            try sp2.commit().wait();
+
+            try t.expectEqualSlices(u8, q1.buf.bytes()[0..sc_bytes], q2.buf.bytes()[0..sc_bytes]);
         }
     }
 }
