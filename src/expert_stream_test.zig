@@ -1585,8 +1585,9 @@ test "expert stream stageEnd partial lease OOM releases leases, aborts remaining
     }
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 
-    // Calling stageEnd again is a no-op, and subsequent wide routes work cleanly.
-    try eng.stageEnd(&p);
+    // Calling stageEnd again on an aborted route must keep rejecting instead of silently succeeding,
+    // and subsequent wide routes work cleanly.
+    try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
     var ok = try eng.prepareHostWide(1, &.{ 0, 1, 2, 3 });
     ok.deinit();
     eng.drainPendingReaders();
@@ -1619,8 +1620,8 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
             for (cache.ready) |flag| try t.expect(!flag);
         }
         try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
-        // Second stageEnd is a safe no-op; subsequent stageScales/stageGroup reject ended route.
-        try eng.stageEnd(&p);
+        // Second stageEnd keeps rejecting the aborted route; subsequent stageScales/stageGroup reject ended route.
+        try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
         try t.expectError(error.StagedFillEnded, eng.stageScales(&p));
         try t.expectError(error.StagedFillEnded, eng.stageGroup(&p, 0));
     }
@@ -1659,6 +1660,25 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
     eng.drainPendingReaders();
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}
+
+// Splithunt RED test for #1114 (`proof/expert-stream/ExpertRingSlabs.lean`):
+// After `stageEnd` aborts with `error.StagedFillIncomplete`, it sets `st.ended = true`, so a second
+// `stageEnd(&p)` call hits `if (st.ended) return;` and silently returns `void` (success) on an aborted route!
+test "splithunt #1114: repeated stageEnd after StagedFillIncomplete must not silently succeed" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    const gl = eng.layers[1].grouped.?;
+    gl.resetCaches();
+
+    var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
+    defer p.deinit();
+    try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+    // A second call on the aborted staged route MUST NOT silently return ok!
+    try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
 }
 
 test "expert stream prepareSplit hitting SlabLeased mid-acquisition wedges zero slabs and preserves caches" {

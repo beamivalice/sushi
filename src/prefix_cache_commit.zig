@@ -13,6 +13,7 @@ const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
+const server_state = @import("server_state.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
 
@@ -906,6 +907,70 @@ pub fn mergeCheckpointListsCapAlloc(
     return takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, owned, 0);
 }
 
+/// Minimum stride-bucket width used when thinning under `unlimited_cp` (`ssm_checkpoint_max == 0`),
+/// matching `settings_resolve.chunk_rung_top` so multi-turn tail accumulation stays within the
+/// triangular budget `divCeil(M + 5, 2) * reach` even when `--ssm-checkpoint-stride` is finer than
+/// the MoE walk stride (`8192`).
+pub const unlimited_cp_stride_floor: usize = 8192;
+
+fn unlimitedCheckpointBucketStride(ssm_checkpoint_max: u32) usize {
+    if (ssm_checkpoint_max != 0 or server_state.ssm_checkpoint_max != 0) return 0;
+    const base = server_state.ssm_checkpoint_stride;
+    if (base == 0) return 0;
+    return @max(@as(usize, base), unlimited_cp_stride_floor);
+}
+
+fn needsUnlimitedBucketThin(cps: []const SSMCheckpoint, bucket_stride: usize) bool {
+    if (bucket_stride == 0 or cps.len <= 2) return false;
+    const last_bucket = cps[cps.len - 1].pos / bucket_stride;
+    var i: usize = 0;
+    while (i < cps.len) {
+        const b = cps[i].pos / bucket_stride;
+        var j = i + 1;
+        while (j < cps.len and cps[j].pos / bucket_stride == b) : (j += 1) {}
+        const limit: usize = if (b == last_bucket) 2 else 1;
+        if (j - i > limit) return true;
+        i = j;
+    }
+    return false;
+}
+
+/// Enforces the triangular-bound invariant in `unlimited_cp` mode (`ssm_checkpoint_max == 0`):
+/// at most 1 checkpoint per earlier stride bucket `[b*S, (b+1)*S)` and at most 2 tail checkpoints
+/// in the newest bucket `last_bucket`. Operates in place with zero allocations.
+fn thinUnlimitedByStrideBuckets(
+    allocator: std.mem.Allocator,
+    merged: *std.ArrayList(SSMCheckpoint),
+    bucket_stride: usize,
+) void {
+    if (bucket_stride == 0 or merged.items.len <= 2) return;
+    const last_bucket = merged.items[merged.items.len - 1].pos / bucket_stride;
+    var i: usize = 0;
+    while (i < merged.items.len) {
+        const b = merged.items[i].pos / bucket_stride;
+        var j = i + 1;
+        while (j < merged.items.len and merged.items[j].pos / bucket_stride == b) : (j += 1) {}
+        const limit: usize = if (b == last_bucket) 2 else 1;
+        var run_len = j - i;
+        while (run_len > limit) : (run_len -= 1) {
+            // Preserve a sole QSA-bank carrier inside this bucket; otherwise drop the oldest in the bucket
+            // so the newest `limit` checkpoints survive (maximizing shared prefix reuse).
+            var bank_idx: ?usize = null;
+            var bank_count: usize = 0;
+            for (merged.items, 0..) |*cp, mi| {
+                if (checkpointHasQsaPooled(cp)) {
+                    bank_idx = mi;
+                    bank_count += 1;
+                }
+            }
+            const drop: usize = if (bank_count == 1 and bank_idx.? == i) i + 1 else i;
+            var dropped = merged.orderedRemove(drop);
+            dropped.deinit(allocator);
+        }
+        i += run_len;
+    }
+}
+
 fn thinCheckpointList(
     allocator: std.mem.Allocator,
     merged: *std.ArrayList(SSMCheckpoint),
@@ -913,6 +978,11 @@ fn thinCheckpointList(
     cp_thin: trunk_mod.ThinPolicy,
     arrays_on: ?mlx.mlx_stream,
 ) void {
+    const unlimited_stride = unlimitedCheckpointBucketStride(ssm_checkpoint_max);
+    if (unlimited_stride > 0) {
+        thinUnlimitedByStrideBuckets(allocator, merged, unlimited_stride);
+        return;
+    }
     while (ssm_checkpoint_max > 0 and merged.items.len > ssm_checkpoint_max) {
         // Protect a sole QSA-bank carrier from interior thinning; if it must be dropped, slice its bank below.
         var bank_idx: ?usize = null;
@@ -954,7 +1024,10 @@ pub fn boundCheckpointListCapAlloc(
             break;
         }
     }
-    if (!has_released and (ssm_checkpoint_max == 0 or cps.len <= ssm_checkpoint_max)) {
+    const unlimited_stride = unlimitedCheckpointBucketStride(ssm_checkpoint_max);
+    if (!has_released and (ssm_checkpoint_max == 0 or cps.len <= ssm_checkpoint_max) and
+        (unlimited_stride == 0 or !needsUnlimitedBucketThin(cps, unlimited_stride)))
+    {
         keepOnlyLatestQsaHistory(cps);
         if (takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, cps, cap.*)) |kept| {
             list.* = kept;
