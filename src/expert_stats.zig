@@ -18,8 +18,10 @@ pub const Snapshot = struct {
     /// Bytes the forwards waited on the SSD for, and the time they waited.
     fill_bytes: u64 = 0,
     fill_ns: u64 = 0,
-    /// Every byte the expert engines read from the SSD, the prefetcher's reads ahead of need included.
+    /// Runtime expert bytes the engines read from the SSD during forwards and prefetch (load-time preloads excluded).
     ssd_read_bytes: u64 = 0,
+    /// Load-time expert bytes the engines read from the SSD during resident load or initial cache warm.
+    ssd_load_read_bytes: u64 = 0,
 };
 
 pub const Forward = struct { wall_ns: u64, routes: u64, hits: u64, fill_bytes: u64, fill_ns: u64, ssd_read_bytes: u64 };
@@ -36,6 +38,7 @@ pub const Stats = struct {
     fill_bytes: Counter = .init(0),
     fill_ns: Counter = .init(0),
     ssd_read_bytes: Counter = .init(0),
+    ssd_load_read_bytes: Counter = .init(0),
 
     /// An engine came up holding `cache_bytes` of expert slots, or (`up` false) went away with them.
     pub fn engine(self: *Stats, up: bool, cache_bytes: u64) void {
@@ -58,6 +61,10 @@ pub const Stats = struct {
         _ = self.ssd_read_bytes.fetchAdd(f.ssd_read_bytes, .monotonic);
     }
 
+    pub fn recordLoadRead(self: *Stats, bytes: u64) void {
+        if (bytes > 0) _ = self.ssd_load_read_bytes.fetchAdd(bytes, .monotonic);
+    }
+
     pub fn snapshot(self: *const Stats) Snapshot {
         var s: Snapshot = .{};
         inline for (@typeInfo(Snapshot).@"struct".field_names) |name| @field(s, name) = @field(self, name).load(.monotonic);
@@ -74,7 +81,8 @@ const counters = .{
     .{ "hits", "sushi:expert_stream_hits_total", "Routed experts the forwards found in the expert cache" },
     .{ "fill_bytes", "sushi:expert_stream_fill_bytes_total", "Expert bytes the forwards waited on the SSD for" },
     .{ "fill_ns", "sushi:expert_stream_fill_seconds_total", "Time the forwards waited on those SSD fills" },
-    .{ "ssd_read_bytes", "sushi:expert_stream_ssd_read_bytes_total", "Every byte the expert engines read from the SSD, prefetch included" },
+    .{ "ssd_read_bytes", "sushi:expert_stream_ssd_read_bytes_total", "Runtime expert bytes the engines read from the SSD during forwards and prefetch (load-time preloads excluded)" },
+    .{ "ssd_load_read_bytes", "sushi:expert_stream_ssd_load_read_bytes_total", "Load-time expert bytes the engines read from the SSD during resident load or initial cache warm" },
 };
 
 pub fn writePrometheus(snap: Snapshot, w: *std.Io.Writer) !void {
@@ -112,15 +120,16 @@ test "expert stats: forwards add up and an engine's cache comes and goes with it
 }
 
 test "expert stats: the Prometheus and JSON renderings carry every counter" {
-    const snap: Snapshot = .{ .engines = 1, .cache_bytes = 3, .forwards = 5, .forward_ns = 2_500_000_000, .routes = 11, .hits = 13, .fill_bytes = 17, .fill_ns = 500_000_000, .ssd_read_bytes = 19 };
+    const snap: Snapshot = .{ .engines = 1, .cache_bytes = 3, .forwards = 5, .forward_ns = 2_500_000_000, .routes = 11, .hits = 13, .fill_bytes = 17, .fill_ns = 500_000_000, .ssd_read_bytes = 19, .ssd_load_read_bytes = 23 };
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writePrometheus(snap, &w);
     for ([_][]const u8{
-        "sushi:expert_stream_cache_bytes 3\n",           "sushi:expert_stream_forwards_total 5\n",
-        "sushi:expert_stream_forward_seconds_total 2.5", "sushi:expert_stream_routes_total 11\n",
-        "sushi:expert_stream_hits_total 13\n",           "sushi:expert_stream_fill_bytes_total 17\n",
-        "sushi:expert_stream_fill_seconds_total 0.5",    "sushi:expert_stream_ssd_read_bytes_total 19\n",
+        "sushi:expert_stream_cache_bytes 3\n",                "sushi:expert_stream_forwards_total 5\n",
+        "sushi:expert_stream_forward_seconds_total 2.5",      "sushi:expert_stream_routes_total 11\n",
+        "sushi:expert_stream_hits_total 13\n",                "sushi:expert_stream_fill_bytes_total 17\n",
+        "sushi:expert_stream_fill_seconds_total 0.5",         "sushi:expert_stream_ssd_read_bytes_total 19\n",
+        "sushi:expert_stream_ssd_load_read_bytes_total 23\n",
     }) |line| try testing.expect(std.mem.indexOf(u8, w.buffered(), line) != null);
     var jbuf: [1024]u8 = undefined;
     var jw: std.Io.Writer = .fixed(&jbuf);
@@ -132,5 +141,18 @@ test "expert stats: the Prometheus and JSON renderings carry every counter" {
     const o = parsed.value.object.get("expert_stream").?.object;
     try testing.expectEqual(@as(i64, 13), o.get("hits").?.integer);
     try testing.expectEqual(@as(i64, 19), o.get("ssd_read_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 23), o.get("ssd_load_read_bytes").?.integer);
     try testing.expectEqual(@as(i64, 1), o.get("engines").?.integer);
+}
+
+test "expert stats: load-time reads stay separated from runtime ssd_read_bytes (#1104)" {
+    var s: Stats = .{};
+    s.engine(true, 93_000_000_000);
+    s.recordLoadRead(124_600_000_000);
+    s.recordForward(.{ .wall_ns = 10, .routes = 0, .hits = 0, .fill_bytes = 0, .fill_ns = 0, .ssd_read_bytes = 0 });
+    const snap = s.snapshot();
+    try testing.expectEqual(@as(u64, 0), snap.ssd_read_bytes);
+    try testing.expectEqual(@as(u64, 124_600_000_000), snap.ssd_load_read_bytes);
+    try testing.expectEqual(@as(u64, 1), snap.forwards);
+    try testing.expectEqual(@as(u64, 0), snap.routes);
 }

@@ -322,6 +322,13 @@ announces its posted window. Each queue pair reserves a fixed-size readiness rec
 To check both physical ranks, run `zig build test-host -Doptimize=ReleaseFast -Dtest-filter="two TB5 ranks"` on each,
 with its serving values for `MLX_RANK`, `MLX_WORLD_SIZE=2`, `MLX_IBV_DEVICES` and `MLX_JACCL_COORDINATOR`.
 
+**Thunderbolt Bridge (`bridge0`) and host-sysctl parity:** On macOS, a Thunderbolt 5 link (`en3`, RDMA device `rdma_en3`)
+reports `PORT_ACTIVE` and runs JACCL RDMA cleanly even while `en3` remains a member of macOS's default `bridge0`
+(Thunderbolt Bridge) — you do not need to remove `en3` from `bridge0` or tear down the bridge to run TP over TB5.
+All participating ranks must also agree on `sysctl iogpu.wired_limit_mb` (and `--wired-margin-gib` / KV-offload settings):
+these memory-ceiling inputs are hashed into `tpConfigDigest` so mismatched ranks fail immediately at startup handshake with
+`SushiTpConfigMismatch` rather than planning divergent graphs and timing out during warmup.
+
 On four ranks, a BF16 sum of up to 32 KiB, or a gather that fits one registered buffer, is one padded exchange. Every
 rank posts and announces its receives, sends one payload to each peer, then adds the four buffers in rank order and
 rounds to bf16 after each add. The ARMv8.6 path runs when `FEAT_BF16` is present. The software path gives the same bits for

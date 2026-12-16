@@ -528,7 +528,11 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         var side = SideAdapter{ .g = &grp.? };
         // Still inside the formation: the handshake ends at the same deadline as the exchanges before it.
         rpc.exchangeHandshake(rpc.Channel.from(SideAdapter, &side), hs) catch |err| {
-            log.err("[tp] startup handshake failed (rank {d}/{d}): {s}\n", .{ rs.rank, rs.size, @errorName(err) });
+            if (err == error.SushiTpConfigMismatch) {
+                log.err("[tp] startup handshake failed (rank {d}/{d}): SushiTpConfigMismatch — verify checkpoint, flags, and sysctl iogpu.wired_limit_mb match across all ranks\n", .{ rs.rank, rs.size });
+            } else {
+                log.err("[tp] startup handshake failed (rank {d}/{d}): {s}\n", .{ rs.rank, rs.size, @errorName(err) });
+            }
             return err;
         };
     }
@@ -1708,6 +1712,42 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expect(!std.mem.eql(u8, &d_base, &base.tpConfigDigest()));
         model_mod.ModelConfig.tp_digest_env_for_test = .{ .force_ring = "1" };
         try t.expect(!std.mem.eql(u8, &d_base, &base.tpConfigDigest()));
+
+        // 10. Per-rank memory ceiling inputs (#1104): iogpu.wired_limit_mb (0 vs 122880 MiB),
+        // --wired-margin-gib, and kv_offload_active must match at handshake instead of diverging in warmup.
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 0 };
+        const d_wired_0 = base.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 122_880 };
+        const d_wired_120g = base.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_wired_0, &d_wired_120g));
+        {
+            const h0_w = rpc.Handshake.init(0, 2, d_wired_0);
+            const h1_w_ok = rpc.Handshake.init(1, 2, d_wired_0);
+            try h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_ok.encode()));
+            const h1_w_bad = rpc.Handshake.init(1, 2, d_wired_120g);
+            try t.expectError(error.SushiTpConfigMismatch, h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_bad.encode())));
+        }
+        // Also verify reading live bills_machine.wiredLimitBytes() via wired_limit_mb_override.
+        {
+            const bills_machine = @import("billing/machine.zig");
+            const saved_wired = bills_machine.wired_limit_mb_override.*;
+            defer bills_machine.wired_limit_mb_override.* = saved_wired;
+            model_mod.ModelConfig.tp_digest_env_for_test = .{};
+            bills_machine.wired_limit_mb_override.* = 0;
+            const d_live_0 = base.tpConfigDigest();
+            bills_machine.wired_limit_mb_override.* = 122_880;
+            const d_live_120g = base.tpConfigDigest();
+            try t.expectEqualSlices(u8, &d_wired_0, &d_live_0);
+            try t.expectEqualSlices(u8, &d_wired_120g, &d_live_120g);
+            try t.expect(!std.mem.eql(u8, &d_live_0, &d_live_120g));
+        }
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 122_880, .wired_margin_gib = 4 };
+        const d_margin_4 = base.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_wired_120g, &d_margin_4));
+        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        var cfg_kv_offload = base;
+        cfg_kv_offload.kv_offload_active = true;
+        try t.expect(!std.mem.eql(u8, &d_base, &cfg_kv_offload.tpConfigDigest()));
 
         // Cluster handshake rejects asymmetric ranks on the newly hashed fields.
         const h0_b = rpc.Handshake.init(0, 2, d_base);
