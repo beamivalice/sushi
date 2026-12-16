@@ -801,6 +801,18 @@ pub const KVCache = struct {
         }
         const entry = &self.entries[layer];
         if (entry.ringed) return;
+        // Validate whole-group affine geometry before cold preallocation or `@divExact`
+        // (`proof/sdpa-kvq/KvQuantBitLayout.lean`: `group_fills_words`, `ragged_loss`).
+        if (self.config.scheme != .off) {
+            if (self.config.group_size == 0 or k_dim <= 0 or v_dim <= 0) return error.TensorShape;
+            if (!kv_quant.KVQuantConfig.supportedBits(self.config.bits)) return error.TensorShape;
+            const gs: c_int = @intCast(self.config.group_size);
+            if (@rem(k_dim, gs) != 0 or @rem(v_dim, gs) != 0) return error.TensorShape;
+            if (self.config.bits != 4 and self.config.bits != 8) {
+                if (@rem(@as(i64, k_dim) * @as(i64, self.config.bits), 32) != 0 or
+                    @rem(@as(i64, v_dim) * @as(i64, self.config.bits), 32) != 0) return error.TensorShape;
+            }
+        }
         const asked = self.hold() orelse return error.KvCacheUnbound;
         const target = @max(self.reserve_tokens, @max(asked.end, entry.offset + 1));
         const n: usize = if (self.config.scheme == .off) 2 else 6;
@@ -1921,8 +1933,9 @@ pub const KVCache = struct {
     }
 
     /// One cache row's bytes in a `[B, heads, rows, last]` buffer of `dtype`.
-    fn rowBytes(B: c_int, heads: c_int, last: c_int, dtype: mlx.mlx_dtype) u64 {
-        return @as(u64, @intCast(B * heads * last)) * @import("tensor/core.zig").itemSize(dtype);
+    /// Widens each factor to `u64` before multiplying so `B * heads * last` cannot overflow `c_int`.
+    pub fn rowBytes(B: c_int, heads: c_int, last: c_int, dtype: mlx.mlx_dtype) u64 {
+        return @as(u64, @intCast(B)) * @as(u64, @intCast(heads)) * @as(u64, @intCast(last)) * @import("tensor/core.zig").itemSize(dtype);
     }
 
     /// One cache row's bytes in each of an entry's buffers.

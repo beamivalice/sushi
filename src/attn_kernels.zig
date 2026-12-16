@@ -221,8 +221,11 @@ pub const ATTN_PD_KERNEL_SOURCE =
     \\// joins the max and the sum and carries no value row, so it is exactly a
     \\// running state of (max = sink, sum = 1, O = 0) before the first key.
     \\if (SINK && !has_carry) {
-    \\  max_score = sinks[hq] * 1.44269504088896340736f;
-    \\  sum_score = 1.0f;
+    \\  const float sink_val = sinks[hq] * 1.44269504088896340736f;
+    \\  if (metal::isfinite(sink_val)) {
+    \\    max_score = sink_val;
+    \\    sum_score = 1.0f;
+    \\  }
     \\}
     \\
     \\const int NK = (k_end + BK - 1) / BK;
@@ -364,7 +367,7 @@ pub const ATTN_PD_KERNEL_SOURCE =
     \\const int local_row = tm + sm;
     \\if (local_row < q_rows) {
     \\  if (is_final) {
-    \\    const float inv = 1.0f / sum_score;
+    \\    const float inv = (sum_score > 0.0f) ? (1.0f / sum_score) : 0.0f;
     \\    device T* Optr = Op + (long)local_row * BDV + sn;
     \\    for (int id = 0; id < NWV; ++id) {
     \\      Optr[id * 8] = T(Ofrag[id].x * inv);
@@ -1182,7 +1185,7 @@ pub const QSA_ATTN_BODY =
     \\    *(device float2*)(Aptr + id * 8) = Ofrag[id];
     \\  }
     \\  if (sn == 0) {
-    \\    const bool empty = (t_lo >= t_hi);
+    \\    const bool empty = (t_lo >= t_hi) || !(sum_score > 0.0f);
     \\    pml[pidx * 2] = empty ? -INFINITY : max_score;
     \\    pml[pidx * 2 + 1] = empty ? 0.0f : sum_score;
     \\  }
@@ -1314,7 +1317,7 @@ pub const QSA_ATTN_MERGE_SOURCE =
     \\  const float lj = pml[(pbase + j) * 2 + 1];
     \\  const float w = (lj > 0.0f) ? metal::exp2(pml[(pbase + j) * 2] - M) : 0.0f;
     \\  if (NS <= 64) sw[j] = w;
-    \\  local_z += w * lj;
+    \\  if (lj > 0.0f) local_z += w * lj;
     \\}
     \\local_z = metal::simd_sum(local_z);
     \\if (lane == 0) sz[sg] = local_z;
@@ -1336,7 +1339,7 @@ pub const QSA_ATTN_MERGE_SOURCE =
     \\    acc = metal::fma(w, pacc[(pbase + j) * DV + d], acc);
     \\  }
     \\}
-    \\out[((long)hq * (long)qL + (long)s) * DV + d] = T(acc / Z);
+    \\out[((long)hq * (long)qL + (long)s) * DV + d] = T((Z > 0.0f) ? (acc / Z) : 0.0f);
 ;
 
 var qsa_attn_merge_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
@@ -2468,7 +2471,7 @@ pub const QSA_ATTN_Q_SLAB_SOURCE =
     \\    *(device float2*)(Aptr + id * 8) = Ofrag[id];
     \\  }
     \\  if (sn == 0) {
-    \\    const bool empty = (t_lo >= t_hi);
+    \\    const bool empty = (t_lo >= t_hi) || !(sum_score > 0.0f);
     \\    pml[pidx * 2] = empty ? -INFINITY : max_score;
     \\    pml[pidx * 2 + 1] = empty ? 0.0f : sum_score;
     \\  }
@@ -2646,6 +2649,11 @@ fn splitKAttnSlabDispatchImpl(
     if (qs.len != 4 or qs[0] < 1 or qs[0] > 64) return null;
     if (qs[0] > 1 and meta.len != 11 + @as(usize, @intCast(qs[0]))) return null;
     if (qs[0] == 1 and meta.len < 11) return null;
+    // Reject KB <= 0 (`OnlineSoftmaxSplit.slab_zero_blocks` / `sparse_positive` in
+    // `proof/sdpa-kvq/OnlineSoftmaxSplit.lean`): slab path cannot remap zero blocks to a dense tail.
+    if (phys_blocks.ctx == null) return null;
+    const bs = mlx.getShape(phys_blocks);
+    if (bs.len != 3 or bs[0] != qs[0] or bs[1] != qs[2] or bs[2] <= 0) return null;
     if (qs[3] <= 0 or qs[3] > 256 or @rem(qs[3], 8) != 0 or key.dv <= 0 or key.dv > 256 or @rem(key.dv, 8) != 0) return null;
     if (key.bk != 16 and key.bk != 32) return null;
     if (key.nsg < 1 or key.nsgt < key.nsg or key.nsgt > 32 or key.ratio < 1) return null;
@@ -4418,5 +4426,132 @@ fn checkDenseQuantSlots(s: mlx.mlx_stream, bits: u8, gs: u32) !void {
                 try test_support.qkvExpectBitsEqual(s, want, got);
             }
         }
+    }
+}
+
+test "attn_kernels: all-false mask and -inf sink avoid 0/0 NaN (proof/sdpa-kvq/OnlineSoftmaxSplit.lean: all_empty, sink_output)" {
+    try mlx.requireGpu();
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    const shape = [_]c_int{ 1, 1, 16, 256 };
+    const mshape = [_]c_int{ 1, 1, 16, 16 };
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    var mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mask);
+    try mlx.check(mlx.mlx_zeros(&q, &shape, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&k, &shape, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&v, &shape, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&mask, &mshape, 4, .bool_, s));
+
+    const expectAllEq = struct {
+        fn run(arr: mlx.mlx_array, want: f32, st: mlx.mlx_stream) !void {
+            var f32_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(f32_arr);
+            try mlx.check(mlx.mlx_astype(&f32_arr, arr, .float32, st));
+            try mlx.check(mlx.mlx_array_eval(f32_arr));
+            const n = mlx.mlx_array_size(f32_arr);
+            const data = mlx.mlx_array_data_float32(f32_arr) orelse return error.NullData;
+            for (data[0..n]) |val| {
+                try testing.expect(std.math.isFinite(val));
+                try testing.expectEqual(want, val);
+            }
+        }
+    }.run;
+
+    // 1. All-false bool mask with no sink -> sum_score == 0 -> outputs 0.0f (never 0 * inf = NaN).
+    var dispatches: u32 = 0;
+    const out_empty = (try attnPdDispatch(s, .simd, q, k, v, 1.0 / 16.0, 0, mask, null, .{ .ctx = null }, &dispatches)) orelse return error.AttnPdDeclined;
+    defer _ = mlx.mlx_array_free(out_empty);
+    try expectAllEq(out_empty, 0.0, s);
+
+    // 2. sink == -INFINITY with all-false mask -> finite sentinel preserved, outputs 0.0f (never -inf - (-inf) = NaN).
+    const neg_inf = [_]f32{-std.math.inf(f32)};
+    const sink_arr = try mlx.newData(&neg_inf, &.{1}, .float32);
+    defer _ = mlx.mlx_array_free(sink_arr);
+    const out_sink_empty = (try attnPdDispatch(s, .simd, q, k, v, 1.0 / 16.0, 0, mask, null, sink_arr, &dispatches)) orelse return error.AttnPdDeclined;
+    defer _ = mlx.mlx_array_free(out_sink_empty);
+    try expectAllEq(out_sink_empty, 0.0, s);
+
+    // 3. sink == -INFINITY with live causal keys (V = 1) -> zero sink weight, outputs 1.0f.
+    const out_sink_live = (try attnPdDispatch(s, .simd, q, k, v, 1.0 / 16.0, 0, null, null, sink_arr, &dispatches)) orelse return error.AttnPdDeclined;
+    defer _ = mlx.mlx_array_free(out_sink_live);
+    try expectAllEq(out_sink_live, 1.0, s);
+}
+
+test "attn_kernels: KB=0 slab guard and all-empty qmerge avoid 0/0 NaN (proof/sdpa-kvq/OnlineSoftmaxSplit.lean: slab_zero_blocks, sparse_positive, all_empty)" {
+    try mlx.requireGpu();
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+
+    // 1. splitKAttnSlabDispatch must reject KB == 0 (phys_blocks shape [1, 1, 0]) before launch.
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    var slab = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(slab);
+    var blocks0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blocks0);
+    var tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tail);
+    try mlx.check(mlx.mlx_zeros(&q, &.{ 1, 8, 1, 256 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&slab, &.{16384}, 1, .uint8, s));
+    try mlx.check(mlx.mlx_zeros(&blocks0, &.{ 1, 1, 0 }, 3, .int32, s));
+    try mlx.check(mlx.mlx_zeros(&tail, &.{1}, 1, .int32, s));
+    const key: QsaAttnCfgKey = .{
+        .q_shape = ShapeKey.from(&.{ 1, 8, 1, 256 }),
+        .h_kv = 1,
+        .dv = 256,
+        .bits = 8,
+        .gs = 64,
+        .quant = true,
+        .sparse = true,
+        .nsg = 1,
+        .nsgt = 1,
+        .nsplit = 4,
+        .bk = 16,
+        .ratio = 4,
+        .dtype = .bfloat16,
+    };
+    const meta = [_]i32{ 4, 1, 16384, 8192, 0, 0, 0, 4096, 0, 0, 1 };
+    try testing.expect((try splitKAttnSlabDispatch(s, q, slab, blocks0, tail, meta, 1.0 / 16.0, key)) == null);
+
+    // 2. Direct qmerge with all-empty splits (l = 0, plus one NaN l) emits 0.0f instead of 0/0 = NaN.
+    const merge_kernel = try getQsaAttnMergeKernel();
+    var pacc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pacc);
+    try mlx.check(mlx.mlx_zeros(&pacc, &.{ 1, 1, 4, 64 }, 4, .float32, s));
+    const pml_data = [_]f32{
+        -std.math.inf(f32), 0.0,
+        -std.math.inf(f32), 0.0,
+        -std.math.inf(f32), 0.0,
+        -std.math.inf(f32), std.math.nan(f32),
+    };
+    const pml = try mlx.newData(&pml_data, &.{ 1, 1, 4, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(pml);
+    const mconfig = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
+    const o_shape = [_]c_int{ 1, 1, 1, 64 };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mconfig, &o_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, 64, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, 64, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mconfig, "T", .float32));
+    const ins = [_]mlx.mlx_array{ pacc, pml };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, merge_kernel, iv, mconfig, s));
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    try mlx.check(mlx.mlx_array_eval(out));
+    const data = mlx.mlx_array_data_float32(out) orelse return error.NullData;
+    for (data[0..64]) |val| {
+        try testing.expect(std.math.isFinite(val));
+        try testing.expectEqual(@as(f32, 0.0), val);
     }
 }
