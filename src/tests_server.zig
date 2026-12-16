@@ -21,6 +21,7 @@ test {
     _ = @import("cli_dispatch.zig");
     _ = @import("cli_flags.zig");
     _ = @import("cli_serve.zig");
+    _ = @import("engine_dylib.zig");
     _ = @import("completions.zig");
     _ = @import("downloads.zig");
     _ = @import("gemini_api.zig");

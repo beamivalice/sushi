@@ -117,20 +117,21 @@ pub fn build(b: *std.Build) void {
     const device_mod = addDeviceModule(b, target, optimize, strip);
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
 
+    const serve_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "build_options", .module = build_options_mod },
+        .{ .name = "engine_digest", .module = ship_engine_digest_mod },
+        .{ .name = "version_options", .module = version_options_mod },
+        .{ .name = "webui_generated", .module = webui_mod },
+        .{ .name = "stb", .module = stb_mod },
+        .{ .name = "webp", .module = webp_mod },
+        .{ .name = "sushi_device", .module = device_mod },
+    };
     const mod = b.createModule(.{
         .root_source_file = b.path(if (tool != null) "src/tool_root.zig" else "src/main.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options_mod },
-            .{ .name = "engine_digest", .module = ship_engine_digest_mod },
-            .{ .name = "version_options", .module = version_options_mod },
-            .{ .name = "webui_generated", .module = webui_mod },
-            .{ .name = "stb", .module = stb_mod },
-            .{ .name = "webp", .module = webp_mod },
-            .{ .name = "sushi_device", .module = device_mod },
-        },
+        .imports = serve_imports,
     });
     attachEngineDeps(b, mod, target, optimize, strip, macos_sdk, macos_sdk_frameworks, enable_mlx);
     _ = addExl3Module(b, mod, device_mod, target, optimize, strip);
@@ -152,6 +153,21 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
     b.installArtifact(addSushibar(b, target, optimize, strip, macos_sdk_frameworks));
+
+    // mlx-serve's engine table (`src/engine_dylib.zig`): the serve path of `sushi`, linking no MLX.
+    const engine_step = b.step("engine-dylib", "Compile and install zig-out/lib/libsushi_engine.dylib (mlx-serve's engine; needs -Denable-mlx=false) and zig-out/lib/sushi.metallib");
+    if (enable_mlx) {
+        engine_step.dependOn(&b.addFail("engine-dylib links no MLX: pass -Denable-mlx=false").step);
+    } else {
+        const engine_mod = b.createModule(.{ .root_source_file = b.path("src/engine_dylib.zig"), .target = target, .optimize = optimize, .strip = strip, .imports = serve_imports });
+        attachEngineDeps(b, engine_mod, target, optimize, strip, macos_sdk, macos_sdk_frameworks, false);
+        _ = addExl3Module(b, engine_mod, device_mod, target, optimize, strip);
+        const engine_lib = b.addLibrary(.{ .linkage = .dynamic, .name = "sushi_engine", .root_module = engine_mod });
+        engine_lib.headerpad_max_install_names = true;
+        engine_step.dependOn(&b.addInstallArtifact(engine_lib, .{}).step);
+        engine_step.dependOn(&install_metallib.step);
+        engine_step.dependOn(&install_manifest.step);
+    }
 
     const bento_step = b.step("bento", "Compile and install zig-out/bin/bento (standalone zero-MLX converter) and zig-out/lib/sushi.metallib");
     const bento_has_folders = hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41") and hasFolder(folders, "hy4flash");
@@ -563,9 +579,6 @@ pub fn build(b: *std.Build) void {
     ubench_step.dependOn(&install_ubench_metallib.step);
     ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, &engine_tree, opts_cfg, target, strip_opt, macos_sdk, macos_sdk_frameworks, enable_mlx), .{}).step);
 
-    const host_check_step = b.step("exl3-host-check", "Compile the sushi_exl3 module and its tests against the minimal host root src/exl3/host_min.zig (nothing links or runs)");
-    for (addExl3HostCheck(b, target, strip_opt, build_options, &engine_tree, opts_cfg)) |check| host_check_step.dependOn(&check.step);
-
     addLiteGpuTest(b, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe);
 
     addArchSlice(b, target, optimize, strip, build_options, ship_engine_digest_mod);
@@ -914,57 +927,6 @@ fn addExl3Module(b: *std.Build, host: *std.Build.Module, device: *std.Build.Modu
     });
     host.addImport("sushi_exl3", exl3);
     return exl3;
-}
-
-fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool, build_options: *std.Build.Step.Options, engine_tree: *const engine_digest.TreeHashes, opts_cfg: BuildOptionsConfig) [2]*std.Build.Step.Compile {
-    const check_strip = resolveStrip(strip_opt, .Debug);
-    const opts_mod = build_options.createModule();
-    opts_mod.strip = check_strip;
-    const check_engine_digest_mod = engine_digest.addOptionsModule(b, engine_tree, .{
-        .mlx_c_version = opts_cfg.mlx_c_version,
-        .mlx_sha = opts_cfg.mlx_sha,
-        .host_tier = false,
-        .include_test_kernels = false,
-    }, check_strip);
-    const check_device = addDeviceModule(b, target, .Debug, check_strip);
-    const files = b.createModule(.{
-        .root_source_file = b.path("src/arch_host_stub.zig"),
-        .target = target,
-        .optimize = .Debug,
-        .strip = check_strip,
-        .imports = &.{
-            .{ .name = "build_options", .module = opts_mod },
-            .{ .name = "engine_digest", .module = check_engine_digest_mod },
-            .{ .name = "sushi_device", .module = check_device },
-        },
-    });
-    const host = b.createModule(.{
-        .root_source_file = b.path("src/exl3/host_min.zig"),
-        .target = target,
-        .optimize = .Debug,
-        .strip = check_strip,
-        .imports = &.{
-            .{ .name = "host_files", .module = files },
-            .{ .name = "sushi_device", .module = check_device },
-        },
-    });
-    const exl3 = b.createModule(.{
-        .root_source_file = b.path("src/exl3/root.zig"),
-        .target = target,
-        .optimize = .Debug,
-        .strip = check_strip,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "mlx_host", .module = host },
-            .{ .name = "sushi_device", .module = check_device },
-        },
-    });
-    host.addImport("sushi_exl3", exl3);
-    files.addImport("sushi_exl3", exl3);
-    return .{
-        b.addTest(.{ .name = "exl3-host-check-tests", .root_module = exl3, .emit_object = true }),
-        b.addTest(.{ .name = "exl3-host-check-decls", .root_module = host, .emit_object = true }),
-    };
 }
 
 fn addLint(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool) *std.Build.Step {

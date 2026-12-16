@@ -64,7 +64,7 @@ Read on the Hy4 line at 534527ca. Each one rules a design in or out.
   when served and on the CPU stream against the oracle").
 - **Every ask goes through one function.** `core.freshFor` to `core.poolStore` (`src/tensor/core.zig`); a kernel's
   outputs through one line of `src/tensor/kernel.zig`; a host array through `core.fromHost`. One choke point can serve
-  every arch, every shared module and the vendored EXL3 module without touching them.
+  every arch, every shared module and the EXL3 module without touching them.
 - **Lifetimes are refcounts, not scopes.** Hy4 has about 99 `Ops` scopes and 56 `o.result` hand-offs to an outer
   scope; DeepSeek and Qwen free arrays by hand in hundreds of places (`trunk.zig`, `dsv41_model.zig`). No stack or
   scope discipline fits all three without rewriting them.

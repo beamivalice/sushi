@@ -67,7 +67,6 @@ pub const LaunchFlagSpec = struct {
 /// `cli_flags`'s exhaustive dispatch switch, and `help.zig`'s comptime `--help` coverage check together.
 pub const LaunchFlag = enum {
     version,
-    guest_manifest,
     help,
     model,
     port,
@@ -120,7 +119,6 @@ pub const LaunchFlag = enum {
     max_mtp_ctx,
     log_level,
     log_file,
-    parent_pid,
     no_update_check,
     hf_cache,
     rank,
@@ -162,7 +160,6 @@ pub const LaunchFlag = enum {
 pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
     return switch (flag) {
         .version => .{ .name = "--version", .takes_value = false },
-        .guest_manifest => .{ .name = "--guest-manifest", .takes_value = false },
         .help => .{ .name = "--help", .takes_value = false, .short_alias = "-h" },
         .model => .{ .name = "--model", .takes_value = true },
         .port => .{ .name = "--port", .takes_value = true },
@@ -215,7 +212,6 @@ pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
         .max_mtp_ctx => .{ .name = "--max-mtp-ctx", .takes_value = true },
         .log_level => .{ .name = "--log-level", .takes_value = true },
         .log_file => .{ .name = "--log-file", .takes_value = true },
-        .parent_pid => .{ .name = "--parent-pid", .takes_value = true },
         .no_update_check => .{ .name = "--no-update-check", .takes_value = false },
         .hf_cache => .{ .name = "--hf-cache", .takes_value = false },
         .rank => .{ .name = "--rank", .takes_value = true },

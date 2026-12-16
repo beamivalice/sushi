@@ -14,8 +14,8 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 |---|---|
 | `src/expert_store.zig` | Expert layout detection from PACKED shapes: `.quantized_split` (affine banks) vs `.exl3_k4` (trellis); affine (bits, group_size) solved from geometry. `src/expert_quant.zig` re-exports it |
 | `src/exl3/pack.zig` | EXL3/STQ pack reading, std only: tensor keys, bank completeness, tile order, `LayerGroups`, the span plan of a rate-grouped layer |
-| `src/exl3/root.zig` | The `sushi_exl3` module's public names ([mlx-serve-integration](mlx-serve-integration.md) lists them): `expert_quant` parse (`parseExpertQuant`), `admitTopK`, `trellisAdmitted`, `moe` (the one dispatch), `moeRagged` (a rate-grouped layer), `version` |
-| `src/exl3/host_min.zig`, `src/exl3/host_side.zig` | The minimal host root `zig build exl3-host-check` compiles the module against (`mlx`, `log`, `io_util`) and the module-side host bridge |
+| `src/exl3/root.zig` | The `sushi_exl3` module's public names: `expert_quant` parse (`parseExpertQuant`), `admitTopK`, `trellisAdmitted`, `moe` (the one dispatch), `moeRagged` (a rate-grouped layer) |
+| `src/exl3/host_side.zig` | The module-side host bridge: one side for a host without an engine of its own (`gen-metallib`), two beside MLX |
 | `src/exl3/device.zig` | GPU family/generation detection and compute-unit dispatch policy (`Unit`, `unit_rows`) |
 | `src/exl3/policy.zig` | Pure, MLX-free, host-testable policy core (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `NAX_TUNED` / `NAX_ULTRA_K6`) unifying ragged/uniform decode, shared-expert NAX/splits, grouping, prefill routing, and dense-rows launch selection |
 | `src/exl3/layout.zig` | Rate-group constants (`max_groups = 32`), `pad_prefix = "__pad__."`, `page = 16384`, and `tileMajor` layout helpers |
@@ -38,18 +38,15 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 | `src/exl3/riders_gated.zig`, `src/exl3/fold_gated.zig` | An affine shared expert with a sigmoid gate logit riding the routed launches of a one-bank layer (were `qwen_riders`, `qwen_fold`) |
 | `src/exl3/prefill_grid.zig` | The physical grid transpose of a full routed prefill chunk (was `glm_prefill_grid`) |
 | `src/exl3/geometry_5120x2304_test.zig`, `src/exl3/f32_truth.zig`, `src/exl3/synth.zig` | The synthetic 5120 x 2304 rate-group parity cases, the f32-truth helpers they share with `src/dsv41/dsv41_exl3_real_test.zig` (real shards, `DSV41_RT_PACK`), and the random banks both and the benches build |
-| `src/exl3_ubench/` | The module `sushi_exl3_ubench` (`ubench.zig`, `bench_util.zig`): the kernel microbenches `sushi-ubench` runs. Not part of the vendorable unit; it imports `sushi_exl3` by its public names |
+| `src/exl3_ubench/` | The module `sushi_exl3_ubench` (`ubench.zig`, `bench_util.zig`): the kernel microbenches `sushi-ubench` runs. It imports `sushi_exl3` by its public names |
 | `src/expert_bf16_kernels.zig` | bf16 selected-expert kernels over a slab (`gateUpSwiglu`; `downReduce`) for the unquantized HF checkpoint |
 
-**`src/exl3` is a module** (`sushi_exl3`), so another MLX host (mlx-serve) can serve EXL3 packs through the same code.
-It reaches `mlx`, `log` and `io_util` through an `mlx_host` import whose root file exposes them as `pub const`; here that
-root is `src/main.zig` (and `src/tests.zig` for tests), and it can never import a Sushi file by path. Its tests run as
+**`src/exl3` is a module** (`sushi_exl3`), so each of Sushi's roots serves EXL3 packs through the same code. It
+reaches `mlx`, `log` and `io_util` through an `mlx_host` import whose root file exposes them as `pub const`: `src/main.zig`,
+`src/engine_dylib.zig`, `src/bento_host.zig`, `src/metallib_exl3_host.zig` (and `src/tests.zig` for tests), and it can
+never import a Sushi file by path. Its tests run as
 their own artifacts on `zig build test`, one per area of `exl3_test_bins` in `build.zig`: `test-exl3-experts`,
 `test-exl3-trunk` and `test-exl3-format`. A new file with tests is listed there, or the build refuses it by name.
-`zig build exl3-host-check` compiles the module and walks its public declarations against `host_min.zig`, a host that
-exports exactly those three names, so a fourth `mlx_host` name is a build error. The vendorable unit, its names and its
-hidden state are [mlx-serve-integration](mlx-serve-integration.md); `root.version` is the Sushi version it was cut at
-(a literal, checked against `build.zig.zon` by a test in `src/version.zig`).
 
 The NAX compile-probe regression test checks hardware capability independently
 of the runtime failure latch. It deliberately latches dispatch off before
@@ -60,7 +57,7 @@ kernel on supported hardware.
 
 Every EXL3 MoE, shared-expert, and dense-rows dispatch decision lives in the pure, MLX-free `src/exl3/policy.zig`
 module (re-exported as `sushi_exl3.policy`, exercised on the host tier by both `zig build test-host` and
-`test-exl3-format`, and verified against `src/exl3/host_min.zig` by `zig build exl3-host-check`). Callers in
+`test-exl3-format`). Callers in
 `rate_groups.zig`, `expert_exl3_kernels.zig`, `sorted_windows.zig`, `project_rows.zig`, and `riders_gated.zig`
 resolve their arm purely from tensor `Geometry`, `SharedMode` (`.none`, `.ungated_fused`, `.gated_rider`), row/slot
 counts, `device.Profile`, and explicit `Overrides` — never by architecture name. Unifying `.none`, `.ungated_fused`,

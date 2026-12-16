@@ -368,8 +368,10 @@ pub fn serve(
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    std.posix.sigaction(std.posix.SIG.INT, &sigact, null);
-    std.posix.sigaction(std.posix.SIG.TERM, &sigact, null);
+    if (!cfg.hosted) {
+        std.posix.sigaction(std.posix.SIG.INT, &sigact, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &sigact, null);
+    }
 
     client_thread = if (server_state.server_config.on_ready) |ready| try ready(server_state.listen_port) else null;
 
@@ -1954,7 +1956,6 @@ fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: 
         .origin = single_origin,
         .key_set = update_key != null,
         .key_ok = if (update_key) |k| http_conn.keyMatches(k, headers, raw_path) else true,
-        .host_managed = server_state.host_managed,
         .busy = busyForUpdate(stream.io),
         .install = update_mod.selfInstallRefusal(stream.io, &ebuf, &rbuf),
         .available = latest != null,

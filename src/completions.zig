@@ -263,12 +263,41 @@ const SpecRequest = struct { drafter: bool, mtp: bool, allow_batch_mtp: bool };
 /// The speculative switches a request resolves: its own fields, else what the loaded model defaults to.
 fn requestSpec(config: *const model_mod.ModelConfig, req: request_fields.Checked(.completions), dflash_loaded: bool, mtp_loaded: bool, native_measured: bool) SpecRequest {
     const drafter = req.flag("enable_drafter") orelse dflash_loaded;
-    const mtp = req.flag("enable_mtp") orelse
-        request_admission.defaultEnableMtpForStreaming(mtp_loaded, config.isMoe(), bills_policy.forceMtpFor(config), native_measured, model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
+    const mtp = req.flag("enable_mtp") orelse defaultMtp(config, mtp_loaded, native_measured);
     return .{
         .drafter = drafter and dflash_loaded,
         .mtp = mtp and mtp_loaded,
         .allow_batch_mtp = req.flag("enable_batch_mtp") orelse true,
+    };
+}
+
+/// Whether a request that names no `enable_mtp` runs the loaded model's MTP head.
+fn defaultMtp(config: *const model_mod.ModelConfig, mtp_loaded: bool, native_measured: bool) bool {
+    return request_admission.defaultEnableMtpForStreaming(mtp_loaded, config.isMoe(), bills_policy.forceMtpFor(config), native_measured, model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
+}
+
+/// The streaming job `handleCompletions` resolves for a prompt of token ids that names only its sampling, its EOS ids
+/// and its length, with no connection: the engine dylib's requests. `no_drafts` turns every speculative arm off.
+/// The memory admission is the scheduler's, which refuses the same rule the HTTP precheck does.
+pub fn idsJob(lm: *LoadedModel, ids: []const u32, max_tokens: u32, sampling: sampler.SamplingParams, eos: []const u32, no_drafts: bool) !stream_pump.StreamJobParams {
+    const config = lm.config.?;
+    const effective_ctx = bills_mlx.getEffectiveContextLength(config);
+    if (ids.len == 0) return error.EmptyPrompt;
+    if (ids.len >= effective_ctx) return error.PromptExceedsContext;
+    const mtp_loaded = lm.mtp != null;
+    const mtp = !no_drafts and mtp_loaded and defaultMtp(config, mtp_loaded, request_admission.nativeMeasuredMoeHead(lm));
+    return .{
+        .lm = lm,
+        .tok = lm.tokenizer.?,
+        .prompt_ids = ids,
+        .max_tokens = request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx),
+        .sampling = sampling,
+        .eos_token_ids = eos,
+        .enable_drafter = !no_drafts and lm.dflash != null,
+        .enable_mtp = request_admission.admitMtpForCtx(mtp, ids.len),
+        .allow_batch_mtp = true,
+        .keep_ids = true,
+        .request_id = request_admission.takeRequestId(),
     };
 }
 
@@ -1041,6 +1070,30 @@ test "completions spec: a request's own switches outrank the model's defaults, a
     moe.num_experts = 8;
     try testing.expect(!requestSpec(&moe, try rootOf(a, "{}"), false, true, false).mtp);
     try testing.expect(requestSpec(&moe, try rootOf(a, "{}"), false, true, true).mtp);
+}
+
+test "idsJob: a host's token ids refuse an empty or full prompt, clamp max_tokens to the context, and no_drafts keeps every head off" {
+    var config: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .pinned_context = 64 };
+    var tok: tokenizer_mod.Tokenizer = undefined;
+    var head: @import("dflash.zig").DflashModel = undefined;
+    var lm: LoadedModel = undefined;
+    lm.config = &config;
+    lm.tokenizer = &tok;
+    lm.handle = null;
+    lm.mtp = null;
+    lm.dflash = &head;
+    const ids: [64]u32 = @splat(7);
+    const eos = [_]u32{2};
+    try testing.expectError(error.EmptyPrompt, idsJob(&lm, ids[0..0], 8, .{}, &eos, false));
+    try testing.expectError(error.PromptExceedsContext, idsJob(&lm, &ids, 8, .{}, &eos, false));
+    const job = try idsJob(&lm, ids[0..60], 100, .{ .temperature = 0.5 }, &eos, false);
+    try testing.expectEqual(@as(u32, 4), job.max_tokens);
+    try testing.expectEqual(@as(f32, 0.5), job.sampling.temperature);
+    try testing.expect(job.enable_drafter and job.keep_ids and job.allow_batch_mtp);
+    try testing.expectEqualSlices(u32, &eos, job.eos_token_ids);
+    const plain = try idsJob(&lm, ids[0..60], 2, .{}, &eos, true);
+    try testing.expectEqual(@as(u32, 2), plain.max_tokens);
+    try testing.expect(!plain.enable_drafter and !plain.enable_mtp);
 }
 
 test "completions return_progress keeps cache <= processed <= total and stays monotonic when respelling lengthens full_prompt" {

@@ -25,15 +25,6 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-
   only parses).
 - **An arg loop with no else branch is a silent flag eater** (`cli.classifyUnparsedArg`): every `--flag` any script
   passes must be in main.zig's match list. Removed flags are rejected by name, never eaten.
-- **`--parent-pid <pid>`** is for a host that runs sushi as its engine (`src/parent_watch.zig`): a thread watches the pid
-  via `kqueue` `EVFILT_PROC`/`NOTE_EXIT` on macOS (0 wakeups/s, falling back to a 1 s poll on non-macOS or `EPERM`) and,
-  once it is gone (or has reparented sushi), sends this process SIGTERM. Mid-load that ends the process; in the serve
-  loop it is the ordinary graceful shutdown. Test: `tests/test_parent_pid.sh`.
-- **`sushi --guest-manifest`** prints the JSON such a host checks before routing (`version.writeGuestManifest`):
-  version, commit, `guest_api`, the mlx/mlx-c pins, `min_macos` from the binary's own target, `model_types`
-  (`registry.guest_model_types`: the built archs whose registry line is marked `guest`, so not `mimo2` (unsupported) or `hy4flash` (`guest = false` in `src/arch/registry.zig`)) and the codebooks and window range the decoder
-  accepts: `codebooks` under format `exl3`, `stq_codebooks` under format `stq` (the pairs `parseExpertQuant` admits).
-  The release tarball ships it as `guest.json`, next to a `.sha256` of the tarball.
 
 <a id="self-update"></a>
 ## Self-update
@@ -49,7 +40,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-
 - **Steps**: curl into `<parent>/.<install>.update` (same volume; the tarball resumes), SHA-256 against the `.sha256`
   asset, `tar -x`, `codesign --verify --strict` (a Developer ID install takes only its own TeamIdentifier; an ad-hoc
   one takes either), `renamex_np(RENAME_SWAP)` (three self-undoing renames where the volume lacks it), then
-  `<install>/sushi --version` and `--guest-manifest` must name the tag or the swap is undone; the old install becomes
+  `<install>/sushi --version` must name the tag or the swap is undone; the old install becomes
   the one `<install>.previous`, which `--rollback` swaps back. One line per step to stderr and
   `~/.sushi/logs/update.log`; the `--relaunch` line redacts the `--api-key` value.
 - **Every tool runs through `posix_spawn`**, never `std.process.spawn`: Zig 0.17's forks on macOS, and a fork of a
@@ -128,8 +119,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `ProcessFdQuotaExceeded` or `SystemFdQuotaExceeded` it logs `accept error: <error>: N descriptors open of a soft limit
   of S, K of them files under <dir>` (or sockets, pipes) and `accepts retried every 100 ms`, again only after an accept
   succeeds, and waits `fd_quota_pause_ms` (100 ms) before the next poll: the listener stays readable, so it would spin.
-- The signal handlers stay after the load: until then SIGTERM (and `--parent-pid`) ends the process at once, as a
-  load cannot be cancelled.
+- The signal handlers stay after the load: until then SIGTERM ends the process at once, as a load cannot be cancelled.
+  Hosted (`ServerConfig.hosted`, the engine dylib) it installs none: the host's signals stay the host's.
 - `SUSHI_TEST_LOAD_DELAY_MS` holds the startup load after its refusals (test seam, [envvar](envvar.md)). Guard:
   `tests/test_early_listener.sh`.
 - Headless (`--model-dir`, no `--model`) and the embedded bench client (no listener) take the same path with nothing to

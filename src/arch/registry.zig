@@ -15,10 +15,10 @@ const opts = @import("build_options");
 // `arch_tests.zig` is imported directly by each arch's `src/tests_<arch>.zig` and `src/tests_host.zig` (never here)
 // so Zig's AstGen import scanner does not pull every arch's test files into unrelated domain binaries or `sushi`.
 const archs = struct {
-    pub const glm5 = struct { const name = "glm5"; const guest = true; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"glm5_next"}; const gate_rank = 2; const mod = @import("../glm5/arch.zig"); const chat = @import("../glm5/glm5_chat.zig"); }; // arch:glm5
+    pub const glm5 = struct { const name = "glm5"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"glm5_next"}; const gate_rank = 2; const mod = @import("../glm5/arch.zig"); const chat = @import("../glm5/glm5_chat.zig"); }; // arch:glm5
     pub const dsv41 = struct { const name = "dsv41"; const guest = true; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"deepseek_v41"}; const gate_rank = 3; const mod = @import("../dsv41/arch.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); pub const metallib = @import("../dsv41/metallib.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
     pub const qwen4 = struct { const name = "qwen4"; const guest = true; const seam_terms = [_][]const u8{ "qsa", "gdn", "ple", "compiled_hc" }; const model_types = [_][]const u8{ "qwen4_exp", "qwen4_moe" }; const gate_rank = 0; const mod = @import("../qwen4/arch.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); pub const metallib = @import("../qwen4/metallib.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
-    pub const hy4flash = struct { const name = "hy4flash"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"hy_v4_flash"}; const gate_rank = 4; const mod = @import("../hy4flash/arch.zig"); const chat = @import("../hy4flash/hy4_chat.zig"); pub const metallib = @import("../hy4flash/metallib.zig"); }; // arch:hy4flash
+    pub const hy4flash = struct { const name = "hy4flash"; const guest = true; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"hy_v4_flash"}; const gate_rank = 4; const mod = @import("../hy4flash/arch.zig"); const chat = @import("../hy4flash/hy4_chat.zig"); pub const metallib = @import("../hy4flash/metallib.zig"); }; // arch:hy4flash
     pub const mimo2 = struct { const name = "mimo2"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"mimo_v2"}; const gate_rank = 1; const mod = @import("../mimo2/arch.zig"); const chat = @import("../mimo2/mimo_chat.zig"); }; // arch:mimo2
     pub const step5 = struct { const name = "step5"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"step5_vl"}; const gate_rank = 5; const mod = @import("../step5/arch.zig"); const chat = @import("../step5/step5_chat.zig"); pub const metallib = @import("../step5/metallib.zig"); pub const config = @import("../step5/step5_config.zig"); pub const census = @import("../step5/step5_census.zig"); }; // arch:step5
 };
@@ -155,7 +155,7 @@ pub const served_model_types: []const []const u8 = blk: {
     break :blk out;
 };
 
-/// The model types of the built archs marked `guest`, in `gate_rank` order: what `sushi --guest-manifest` lists.
+/// The model types of the built archs marked `guest`, in `gate_rank` order: what the engine dylib's `probe` accepts.
 pub const guest_model_types: []const []const u8 = blk: {
     var out: []const []const u8 = &.{};
     for (0..all_names.len) |rank| for (std.meta.tags(Tag)) |t| {

@@ -960,7 +960,7 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 - `update.guard`, first refusal wins: a non-loopback bind 403 (update on the server with `sushi update`), a
   non-loopback peer 403, `--api-key` set and not presented 401 FROM LOOPBACK TOO, no Origin or one other than the bind's
   own `http://<host>:<port>` (127.0.0.1 and localhost interchangeable; DNS rebinding carries its own name) 403,
-  `--parent-pid` 403 (the host updates its engine), a request decoding or queued or a model loading 409 `update_busy`
+  a request decoding or queued or a model loading 409 `update_busy`
   (refused, never queued), an install that cannot replace itself (Homebrew, source build, app bundle, unwritable) 409
   by name, no newer release known 409.
 - A running `sushibar` (the menu bar app) never blocks an update: it restarts itself when the `sushi` beside it changes version.

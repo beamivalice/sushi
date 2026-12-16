@@ -25,6 +25,7 @@ test {
     _ = @import("loop_spec.zig");
     _ = @import("loop_bundle.zig");
     _ = @import("cli_error.zig");
+    _ = @import("engine_abi.zig");
     _ = @import("http.zig");
     _ = @import("http_routes.zig");
     _ = @import("mcp/board_test.zig");
@@ -78,7 +79,6 @@ test {
     _ = @import("request_log.zig");
     _ = @import("disk_format.zig");
     _ = @import("opencode_persist.zig");
-    _ = @import("parent_watch.zig");
     _ = @import("boot_gate.zig");
     _ = @import("repl_input.zig");
     _ = @import("repl_tools.zig");

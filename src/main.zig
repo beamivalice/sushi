@@ -32,7 +32,8 @@ fn settleDeviceReads() void {
 
 pub fn main(init: std.process.Init) void {
     runCli(init) catch |err| {
-        log.err("{s}\n", .{cli_error.describe(err)});
+        // A refusal the serve already named exits without a second line.
+        if (err != error.RefusalLogged) log.err("{s}\n", .{cli_error.describe(err)});
         std.process.exit(1);
     };
 }
@@ -40,26 +41,7 @@ pub fn main(init: std.process.Init) void {
 fn runCli(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
-    metrics_history.process.markStarted(io, io_util.nowMs(io));
-    if (std.c.getenv("HOME")) |home| pipeline_manifest.setRootFromHome(std.mem.span(home)) catch |e| log.warn("no pipeline manifest root: {s}\n", .{@errorName(e)});
-
-    // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
-    // above every GPU subcommand branch — a per-serve-path call is how
-    // `runHeadlessServe` (the mode the app always launches) silently ate the
-    // launch flags. See server.mlxCacheLimitBytes for why MLX's own default
-    // (~121 GB on a 128 GB Mac) is no defense.
-    if (cli_dispatch.commandUsesGpu(init.minimal.args)) {
-        gpu_mem.applyMlxCacheLimit();
-        gpu_mem.resolveMlxCadence();
-        // The engine's own reading of the GPU, on the main thread before any other asks.
-        _ = mlx.engine.matrixUnits();
-        settleDeviceReads();
-    }
-    // Resolve lazily-cached env reads on the main thread before other threads exist.
-    @import("arch/config.zig").warmEnvCaches();
-
-    // mlx-c's default handler exits the process; latch MLX failures instead (#353).
-    mlx.installErrorHandler();
+    initProcess(io, cli_dispatch.commandUsesGpu(init.minimal.args));
 
     // Materialize CLI args from the iterator API into a flat slice.
     var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
@@ -90,15 +72,39 @@ fn runCli(init: std.process.Init) !void {
     };
     defer dispatch.deinit(allocator);
     args = dispatch.args;
+    try serveDispatched(allocator, io, &dispatch);
+}
 
+/// What every command's process sets up first, on its main thread before any other thread exists.
+pub fn initProcess(io: std.Io, uses_gpu: bool) void {
+    metrics_history.process.markStarted(io, io_util.nowMs(io));
+    if (std.c.getenv("HOME")) |home| pipeline_manifest.setRootFromHome(std.mem.span(home)) catch |e| log.warn("no pipeline manifest root: {s}\n", .{@errorName(e)});
+
+    // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
+    // above every GPU subcommand branch — a per-serve-path call is how
+    // `runHeadlessServe` (the mode the app always launches) silently ate the
+    // launch flags. See server.mlxCacheLimitBytes for why MLX's own default
+    // (~121 GB on a 128 GB Mac) is no defense.
+    if (uses_gpu) {
+        gpu_mem.applyMlxCacheLimit();
+        gpu_mem.resolveMlxCadence();
+        // The engine's own reading of the GPU, on the main thread before any other asks.
+        _ = mlx.engine.matrixUnits();
+        settleDeviceReads();
+    }
+    // Resolve lazily-cached env reads on the main thread before other threads exist.
+    @import("arch/config.zig").warmEnvCaches();
+
+    // mlx-c's default handler exits the process; latch MLX failures instead (#353).
+    mlx.installErrorHandler();
+}
+
+/// A dispatch that serves or runs a model (`sushi run|serve`, `bench --model`, the engine dylib), from its flags.
+pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_dispatch.DispatchState) !void {
     // ── Launch Flags & Validation ──
-    var launch = switch (cli_flags.parseLaunchArgs(allocator, io, args, dispatch.arg_start)) {
+    var launch = switch (cli_flags.tryParseLaunchArgs(allocator, io, dispatch.args, dispatch.arg_start)) {
         .print_version => {
             cli_dispatch.printVersion(io, VERSION);
-            return;
-        },
-        .print_guest_manifest => {
-            try cli_dispatch.printGuestManifest(allocator, io, VERSION);
             return;
         },
         .print_help => {
@@ -106,9 +112,13 @@ fn runCli(init: std.process.Init) !void {
             return;
         },
         .ok => |parsed| parsed,
+        .refused => |diag| {
+            log.err("{s}\n", .{diag.message()});
+            return error.RefusalLogged;
+        },
     };
     try cli_flags.validateAndFinalize(allocator, io, &launch, .{
-        .has_bench_run = dispatch.bench_run != null,
+        .in_process = dispatch.embedded != null,
         .has_run_model_dir = dispatch.run_model_dir != null,
         .use_default_models_root = dispatch.use_default_models_root,
     });
@@ -124,6 +134,8 @@ fn runCli(init: std.process.Init) !void {
         dispatch.run_model_dir,
         dispatch.use_default_models_root,
         dispatch.bench_run,
+        dispatch.embedded != null,
+        dispatch.hosted,
         &dispatch.repl_after_serve,
     );
     try cli_serve.initMetalAndLogBoot(io, &launch, VERSION);
@@ -136,11 +148,11 @@ fn runCli(init: std.process.Init) !void {
     }
 
     // ── Primary Model CPU State & Serve / Offline Dispatch ──
-    var cpu = try cli_serve.loadPrimaryCpuState(allocator, io, &launch);
+    var cpu = try cli_serve.loadPrimaryCpuState(allocator, io, &launch, dispatch.hosted);
     defer cpu.deinit(allocator);
 
     if (launch.serve_mode) {
-        try cli_serve.runModelServe(io, allocator, &env, &launch, &cpu, dispatch.bench_run);
+        try cli_serve.runModelServe(io, allocator, &env, &launch, &cpu, dispatch.bench_run, .{ .embedded_client = dispatch.embedded, .hosted = dispatch.hosted });
     } else {
         try cli_offline.runOfflinePrompt(allocator, io, &launch, cpu.config, cpu.tok, cpu.chat_config);
     }

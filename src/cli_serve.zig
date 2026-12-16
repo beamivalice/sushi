@@ -36,7 +36,6 @@ const bench_mod = @import("bench.zig");
 const log = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
-const parent_watch = @import("parent_watch.zig");
 const update_mod = @import("update.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
 
@@ -195,7 +194,7 @@ fn applyServerSettings(
     allocator: std.mem.Allocator,
     io: std.Io,
     launch: *const cli_flags.LaunchArgs,
-    bench_run: ?*bench_mod.InProcess,
+    in_process: bool,
 ) bool {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var file = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&path_buf));
@@ -211,7 +210,7 @@ fn applyServerSettings(
     server_state.setContinueAfterThought(model_settings_mod.continueAfterThought(launch.no_continue_after_thought, srv.continue_after_thought).value);
     server_state.applyBoardSettings(io, srv.board);
     const hf_cache_on = model_settings_mod.hfCache(launch.hf_cache, srv.hf_cache).value;
-    const serving = launch.serve_mode and launch.prompt == null and bench_run == null;
+    const serving = launch.serve_mode and launch.prompt == null and !in_process;
     if (serving) update_mod.startDailyCheck(io, launch.no_update_check, srv.update_check);
     cli_mod.configurePackUpdates(io, serving and !launch.no_update_check, model_settings_mod.autoCheck(launch.no_update_check, srv.pack_update_check).value);
     return hf_cache_on;
@@ -359,7 +358,7 @@ fn startMcpHttpListener(
 }
 
 /// Prepares the serving/offline runtime environment (subcommand plumbing, effort tables,
-/// prompt client, default models root, log file, model-settings defaults, parent watchdog,
+/// prompt client, default models root, log file, model-settings defaults,
 /// model discovery, port availability check, REPL thread, metrics, and GGUF format refusal).
 pub fn prepareServeEnv(
     allocator: std.mem.Allocator,
@@ -369,6 +368,11 @@ pub fn prepareServeEnv(
     run_model_dir: ?[]const u8,
     use_default_models_root: bool,
     bench_run: ?*bench_mod.InProcess,
+    /// No listener: the run's client is in this process (`InProcess`).
+    in_process: bool,
+    /// Hosted inside another process (`libsushi_engine.dylib`): skips local `~/.sushi/model-settings.json`,
+    /// model discovery, and background metrics sampling so the host owns policy and process lifecycle.
+    hosted: bool,
     repl_after_serve: *bool,
 ) !void {
     // Subcommand plumbing: `run <model>` supplies the model dir + serve
@@ -389,7 +393,7 @@ pub fn prepareServeEnv(
     }
     server_state.loop_flag = launch.loop;
     effort_mod.think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
-    model_settings_mod.loadEffortTables(allocator, io);
+    if (!hosted) model_settings_mod.loadEffortTables(allocator, io);
     if (launch.prompt) |text| {
         env.prompt_body = try cli_mod.buildPromptBody(allocator, text, launch.run_opts.think, .{
             .max_tokens = launch.max_tokens,
@@ -406,7 +410,7 @@ pub fn prepareServeEnv(
         prompt_client = &env.prompt_state.?;
     }
 
-    try resolveDefaultModelsRoot(allocator, io, env, launch, use_default_models_root);
+    if (!hosted) try resolveDefaultModelsRoot(allocator, io, env, launch, use_default_models_root);
 
     // `sushi run` on a TTY quiets logs to warn (unless --log-level was
     // given) BEFORE the models-root scan below — discovery's per-directory
@@ -416,21 +420,14 @@ pub fn prepareServeEnv(
     try openServeLogFile(launch, bench_run, repl_after_serve.*);
     if (launch.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
     if (launch.loop.isRequested()) log.warnYellow(loop_spec.experimental_warning);
-    const hf_cache_on = applyServerSettings(allocator, io, launch, bench_run);
+    const hf_cache_on = if (hosted) false else applyServerSettings(allocator, io, launch, in_process);
     if (server_state.activeKvOffloadMode().value == .on) log.warnYellow("warning: SSD KV offload is an experimental feature");
 
-    if (launch.parent_pid) |pid| {
-        parent_watch.start(pid) catch |err| {
-            log.err("--parent-pid: cannot start the watchdog: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
-        };
-    }
-
-    discoverServeModels(allocator, io, env, launch, hf_cache_on);
+    if (!hosted) discoverServeModels(allocator, io, env, launch, hf_cache_on);
 
     // In serve mode, check if the port is already in use before loading the model
     // (model loading takes seconds — fail fast instead of wasting time)
-    if (launch.serve_mode and bench_run == null) {
+    if (launch.serve_mode and !in_process) {
         http_conn.ensurePortFree(io, launch.host, launch.port) catch |err| {
             var msg_buf: [512]u8 = undefined;
             if (http.startupRefusal(err, launch.host, launch.port, &msg_buf)) |msg| {
@@ -468,23 +465,24 @@ pub fn prepareServeEnv(
 
     // Observability: the process-wide core is on before serving; `--no-metrics` keeps it off
     // until POST /metrics/enable. Every LoadParams builder reads it back as the scheduler's initial sink.
-    if (launch.metrics_enabled) _ = metrics_mod.process.enable();
+    if (launch.metrics_enabled and !hosted) _ = metrics_mod.process.enable();
 
     // An unsupported file format is refused by name before any config.json read.
     if (isGgufPath(io, launch.model_dir)) {
         log.err("[load] {s}: unsupported model format. Serve an MLX safetensors checkpoint (" ++ arch_packs.served_types_or ++ ").\n", .{launch.model_dir});
-        std.process.exit(1);
+        return error.RefusalLogged;
     }
 }
 
 /// Prints version/launch args, initializes Metal GPU default device and RNG seed, and settles
 /// the MLX allocator and SSD disk-writer permit before loading weights or entering headless serve.
 pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_version: []const u8) !void {
-    // Print MLX version
-    var ver = mlx.mlx_string_new();
-    defer _ = mlx.mlx_string_free(ver);
-    try mlx.check(mlx.mlx_version(&ver));
-    log.info("sushi {s} (MLX {s})\n", .{ app_version, mlx.mlx_string_data(ver) });
+    if (comptime mlx.enable_mlx) {
+        var ver = mlx.mlx_string_new();
+        defer _ = mlx.mlx_string_free(ver);
+        try mlx.check(mlx.mlx_version(&ver));
+        log.info("sushi {s} (MLX {s})\n", .{ app_version, mlx.mlx_string_data(ver) });
+    } else log.info("sushi {s} (no MLX)\n", .{app_version});
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
     // from the log without having to scroll through the whole launch line in
@@ -511,6 +509,11 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
         log.info("[args] kv-quant: model default (resolved at load)\n", .{});
     }
 
+    if (comptime mlx.enable_mlx) try initMlxDevice(io) else log.info("Metal GPU: {}\n", .{!mlx.noGpuBackend()});
+    server_state.disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
+}
+
+fn initMlxDevice(io: std.Io) !void {
     // Set GPU as default
     var metal_avail: bool = false;
     try mlx.check(mlx.mlx_metal_is_available(&metal_avail));
@@ -529,7 +532,6 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     if (metal_avail) {
         mlx.noteAllocator();
     }
-    server_state.disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
 }
 
 /// Heap-allocated primary model CPU state (`ModelConfig`, `Tokenizer`, `ChatConfig`).
@@ -559,6 +561,7 @@ pub fn loadPrimaryCpuState(
     allocator: std.mem.Allocator,
     io: std.Io,
     launch: *const cli_flags.LaunchArgs,
+    hosted: bool,
 ) !PrimaryCpuState {
     const model_dir = launch.model_dir;
 
@@ -570,7 +573,7 @@ pub fn loadPrimaryCpuState(
     }
     config_storage.* = model_parse.parseConfig(io, allocator, model_dir) catch |err| {
         log.err("cannot read the model at {s}: {s}{s}\n", .{ model_dir, cli_error.describe(err), if (err == error.FileNotFound) " (a model is a folder holding config.json)" else "" });
-        std.process.exit(1);
+        return error.RefusalLogged;
     };
     const config = config_storage;
     config.tp = .{
@@ -580,7 +583,8 @@ pub fn loadPrimaryCpuState(
         .ibv_devices = launch.ibv_devices_flag,
     };
     server_state.loop_flag = launch.loop;
-    load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
+    const model_override: model_settings_mod.Override = if (hosted) .{} else model_settings_mod.overrideFor(allocator, io, model_dir);
+    load_settings.applyModelSettings(config, model_override);
     load_settings.stampLoopAvailability(io, config, model_dir);
     if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
@@ -592,7 +596,7 @@ pub fn loadPrimaryCpuState(
             defer w.deinit();
             try cli_mod.writeEffortRefusal(&w.writer, @tagName(e), config.model_type, effort_mod.listedWords(served.slice(), &choices));
             log.err("--think: {s}\n", .{w.written()});
-            std.process.exit(1);
+            return error.RefusalLogged;
         }
     };
     if (config.fp8_block128_trunk) {
@@ -615,7 +619,7 @@ pub fn loadPrimaryCpuState(
     tok.* = tokenizer_mod.loadTokenizer(io, allocator, model_dir) catch |err| {
         allocator.destroy(tok);
         log.err("failed to load tokenizer from {s}: {s} (incomplete download? `sushi pull` the model again to resume, or delete the dir)\n", .{ model_dir, cli_error.describe(err) });
-        std.process.exit(1);
+        return error.RefusalLogged;
     };
     errdefer {
         tok.deinit();
@@ -673,6 +677,12 @@ pub fn loadPrimaryCpuState(
     };
 }
 
+/// A serve whose client is in this process (`server_state.ServerConfig`'s fields of the same names).
+pub const InProcess = struct {
+    embedded_client: ?*const fn () anyerror!std.Thread = null,
+    hosted: bool = false,
+};
+
 /// Primary-model serve mode: builds `ModelRegistry`, registers the launch folder, hands CPU state
 /// to the inference thread, and enters `server.serve`.
 pub fn runModelServe(
@@ -682,6 +692,7 @@ pub fn runModelServe(
     launch: *const cli_flags.LaunchArgs,
     cpu: *PrimaryCpuState,
     bench_run: ?*bench_mod.InProcess,
+    in_process: InProcess,
 ) !void {
     const discovery_for_registry = env.discovery_storage;
     env.discovery_storage = null; // ownership moves to the registry
@@ -759,11 +770,12 @@ pub fn runModelServe(
     const launch_serve = launch.launchServe();
     var serve_cfg = launch_serve.serverConfig();
     serve_cfg.on_ready = if (launch.prompt != null) PromptClient.ready else null;
-    serve_cfg.embedded_client = if (bench_run != null) bench_mod.embeddedClient else null;
+    serve_cfg.embedded_client = in_process.embedded_client;
+    serve_cfg.hosted = in_process.hosted;
     serve_cfg.default_force_mtp = launch.mtp_flag == true;
     server_mod.serve(io, allocator, params, cpu.config, launch.host, launch.port, serve_cfg) catch |err| {
         // A connection thread outlived the shutdown and still holds what main's defers would free.
-        if (err == error.ConnectionsOutliveShutdown) std.process.exit(1);
+        if (err == error.ConnectionsOutliveShutdown and !in_process.hosted) std.process.exit(1);
         return err;
     };
     if (env.prompt_state) |ps| if (ps.err) |err| return err;
@@ -960,7 +972,7 @@ test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root 
     launch_args.hf_cache = false;
     launch_args.no_update_check = true;
 
-    const hf_cache_on = applyServerSettings(a, io, &launch_args, null);
+    const hf_cache_on = applyServerSettings(a, io, &launch_args, false);
     try std.testing.expect(hf_cache_on);
 
     var env: ServeEnv = .{};
@@ -1063,4 +1075,60 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root_flag.?);
     }
+}
+
+test "cli_serve: hosted prepareServeEnv ignores ~/.sushi/model-settings.json prefix-cache budgets" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "home/.sushi");
+    try tmp.dir.createDirPath(io, "pack");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.sushi/model-settings.json",
+        .data = "{\"server\":{\"hf_cache\":true,\"prefix_cache_disk_gb\":42,\"prefix_cache_mem_gb\":7.5,\"max_concurrent\":9}}",
+    });
+
+    const new_home = try std.fmt.allocPrintSentinel(a, "{s}/home", .{base}, 0);
+    defer a.free(new_home);
+    const pack_dir = try std.fmt.allocPrint(a, "{s}/pack", .{base});
+    defer a.free(pack_dir);
+
+    const old_home = if (std.c.getenv("HOME")) |p| try std.fmt.allocPrintSentinel(a, "{s}", .{std.mem.span(p)}, 0) else null;
+    defer {
+        if (old_home) |oh| {
+            _ = setenv("HOME", oh.ptr, 1);
+            a.free(oh);
+        } else _ = unsetenv("HOME");
+    }
+    _ = setenv("HOME", new_home.ptr, 1);
+
+    const prev_disk = server_state.serverDiskCacheGb();
+    const prev_ram = server_state.serverRamCacheTenths();
+    const prev_mc = server_state.maxConcurrentFile();
+    defer {
+        server_state.setServerDiskCacheGb(prev_disk);
+        server_state.setServerRamCacheTenths(prev_ram);
+        server_state.setMaxConcurrentFile(prev_mc);
+    }
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+    server_state.setMaxConcurrentFile(null);
+
+    var env: ServeEnv = .{};
+    defer env.deinit(a);
+    var launch: cli_flags.LaunchArgs = .{};
+    launch.serve_mode = true;
+    launch.model_dir = pack_dir;
+    launch.log_file_arg = "none";
+    var repl_after = false;
+
+    try prepareServeEnv(a, io, &env, &launch, null, false, null, true, true, &repl_after);
+    try std.testing.expectEqual(@as(?u32, null), server_state.serverDiskCacheGb());
+    try std.testing.expectEqual(@as(?u32, null), server_state.serverRamCacheTenths());
+    try std.testing.expectEqual(@as(?u32, null), server_state.maxConcurrentFile());
+    try std.testing.expect(env.discovery_storage == null);
 }

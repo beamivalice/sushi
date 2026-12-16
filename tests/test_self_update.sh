@@ -92,7 +92,6 @@ stage() {
     install_name_tool -add_rpath @loader_path "$dir/lib/libmlx.dylib" 2>/dev/null
     for f in "$dir/lib/"*.dylib "$dir/sushi"; do codesign --force --sign - "$f" 2>/dev/null; done
     [ -f "$dir/bento" ] && codesign --force --sign - "$dir/bento" 2>/dev/null
-    "$dir/sushi" --guest-manifest > "$dir/guest.json" 2>/dev/null
     [ "${3:-}" = nolib ] && rm -rf "$dir/lib"
     if [ "${3:-}" = corrupt_bento ]; then
         printf '#!/bin/sh\nexit 1\n' > "$dir/bento"

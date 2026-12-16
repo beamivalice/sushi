@@ -273,6 +273,11 @@ pub fn enableStderr() void {
     stderr_enabled = true;
 }
 
+/// A host process (the engine dylib) keeps its stderr: lines go to the log file only.
+pub fn disableStderr() void {
+    stderr_enabled = false;
+}
+
 const no_opt: u16 = std.math.maxInt(u16);
 
 const Kind = enum(u8) {

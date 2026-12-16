@@ -23,7 +23,6 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 | `--no-metrics` | off → turns off Prometheus `/metrics` and `/metrics.json`, which are ON by default; `POST /metrics/enable` turns them back on at runtime (main.zig:502) | operator | help, server-http-apis, usage | keep |
 | `--metrics` | accepted and does nothing (metrics are on by default); kept so existing launch lines still start (main.zig:500) | operator | help | keep as a no-op alias; cut at the next major version |
 | `--max-concurrent` | unset → every model's `max_concurrent`: the requests of that model that run at once (the next waits in the queue), and the conversations its RAM prefix cache keeps; unset, the model's key, else the settings file's `server.max_concurrent`, else 1; given, it pins both keys; a value above a model's own batch width (`arch_sched.rowCap`) is held to it with a load line, and a model that owns its decode state serves one at a time whatever the value; outranks the `max_concurrent` settings key (main.zig:629) | user | help, usage, server-lifecycle | keep |
-| `--parent-pid` | none → exit when that pid dies (main.zig:563) | operator | help, server-http-apis; 1 test | keep: for a host that embeds the engine |
 | `--timeout` | `300` → stall timeout in seconds, 0 = none (main.zig:477) | operator | help, server-http-apis; 1 test | keep |
 | `--no-prevent-sleep` | off → allow idle sleep during inference (main.zig:486) | operator | help; 1 test | keep |
 | `--gpu-warm-secs` | `60` → keep the GPU awake this long after a request (main.zig:668) | machine | help, server-lifecycle; 0 tests | keep: a power-against-latency choice |
@@ -124,7 +123,6 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 | `--log-level` | `info` → error, warn, info or debug (main.zig:552) | operator | help; 81 tests | keep |
 | `--log-file` | `~/.sushi/logs/sushi-<port>.log` → path, or `off` (main.zig:560) | operator | help; 16 tests | keep |
 | `--version` | prints app, MLX, mlx-c and NAX status and exits (main.zig:363) | operator | help; 2 tests, 1 script | keep: the app and `update` parse it |
-| `--guest-manifest` | prints the host-check JSON and exits (main.zig:382) | operator | help; 2 tests | keep: `update` and the release gate run it |
 | `--help` / `-h` | prints usage (main.zig:398) | operator | help; 5 tests | keep |
 
 ## Subcommands
@@ -275,6 +273,7 @@ Landed; their rows are gone from the tables above. A removed flag now fails as `
 | `--ssm-checkpoint-stride` | a fixed 256 (`server_state.SSM_CHECKPOINT_STRIDE_DEFAULT`); only tests move it |
 | `--expert-cache-gb` (also `kld`) | `--ssd-budget-gb` |
 | `--embedding-max-length` | the model's window |
+| `--parent-pid`, `--guest-manifest` | the engine dylib ([mlx-serve-integration](mlx-serve-integration.md)): a host loads Sushi into its own process, so its life is the host's, and `probe` names the model types it serves; `--version` reports the build |
 | `--logit-bias-file` | nothing: logit biases and the `logit_bias_file` setting are removed; a `model-settings.json` holding `logit_bias_file` loads with one warning (`model_settings.removed_model_keys`) and a non-empty request `logit_bias` returns 400 |
 | `--think-penalty` | nothing: the think penalty, its `think_penalty` setting and WebUI control are removed; a `model-settings.json` holding `think_penalty` loads with one warning (`model_settings.removed_model_keys`) and a non-zero request `think_penalty` returns 400 |
 | `--mtp-typical`, `--mtp-tokenv3`, `--mtp-greedy-tail` | nothing: once drafts and verify rows draw at the position they predict, MTP has one acceptance rule, the exact one (argmax at temperature 0), and seeded sampled output repeats. The lossy typical and TokenV3 rules, the greedy tail, their settings keys `mtp_acceptance` and `mtp_greedy_tail` and their Settings controls are gone; a `model-settings.json` that still holds either key loads with one warning naming it (`model_settings.removed_model_keys`) |
