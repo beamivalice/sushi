@@ -26,7 +26,9 @@ For bug hunters and reviewers looking up proved invariants vs open hazards by so
 | Sampling filter argmax survival, penalties & stop-sequence holdback | [`sampler-stop/`](./sampler-stop/) | [`sampler-stop_report.md`](./sampler-stop_report.md) | 80 |
 | MoE expert streaming slabs, SSD prefetch ring & disk placement | [`expert-stream/`](./expert-stream/) | [`expert-stream_report.md`](./expert-stream_report.md) | 80 |
 | Bento Cholesky damping, block-LDLQ error feedback & Fisher scaling | [`bento-ldlq/`](./bento-ldlq/) | [`bento-ldlq_report.md`](./bento-ldlq_report.md) | 80 |
-| **Total** | **54 `.lean` modules** | **18 reports** | **1,394** |
+| Bento PAIR1 `n=24..64` exact reductions, `box_pull`, WAVA bounds & scale cut | [`bento-pair1-opt/`](./bento-pair1-opt/) | [`bento-pair1-opt_report.md`](./bento-pair1-opt_report.md) | 70 |
+| Bento zero-bubble indirect `fb128`, 2-lane overlap & parallel pack soundness | [`bento-zerobubble/`](./bento-zerobubble/) | [`bento-zerobubble_report.md`](./bento-zerobubble_report.md) | 68 |
+| **Total** | **58 `.lean` modules** | **20 reports** | **1,532** |
 
 ## Verification
 
