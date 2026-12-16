@@ -127,7 +127,9 @@ pub fn macroScratchBytes(spec: ScratchSpec, k_subs: usize) u64 {
     const engram_pf_bytes: u64 = @as(u64, k_subs) * spec.sub_max * spec.engram_layers * spec.engram_cols * 264;
     // Tail extraction buffers (`tail_x_buf`, `tail_cpre_buf`) allocated before `subs` are reclaimed.
     const tail_bytes: u64 = @as(u64, spec.window) * (spec.hc * spec.dim * act_bytes + spec.hc * 4);
-    return @as(u64, k_subs) * per_sub + sub_x + sub_cpre + moe_y + engram_pf_bytes + tail_bytes;
+    // Image masks (one bool per row) of the sub-batches and of the tail, held only by an image prompt.
+    const img_bytes: u64 = @as(u64, k_subs) * spec.sub_max + spec.window;
+    return @as(u64, k_subs) * per_sub + sub_x + sub_cpre + moe_y + engram_pf_bytes + tail_bytes + img_bytes;
 }
 
 /// Minimum free headroom cushion kept above macro prefill external ring buffers.
@@ -160,6 +162,8 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
     const p = dsv41_plan.forwardPlans(m) orelse return base_step;
     if (p.region_rows == 0 or base_step != p.region_rows or base_step < m.cfg.window) return base_step;
     if (!staticEligible(m, eng)) return base_step;
+    const vision: ?dsv41_model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
+    if (!visionReady(m, vision)) return base_step;
     if (dsv41_state.requestOf(ctx)) |req| {
         if (req.ablation != null) return base_step;
         if (req.state) |*st| {
@@ -221,9 +225,18 @@ pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     return true;
 }
 
+/// Whether every layer can route the image rows of `vision` by its image bias. Without rows left, an image id is a
+/// plain token (`dsv41_model.splicesRows`) and no bias is read.
+fn visionReady(m: *const Model, vision: ?dsv41_model.VisionRows) bool {
+    const vr = vision orelse return true;
+    if (vr.offset * m.cfg.dim >= mlx.mlx_array_size(vr.rows)) return true;
+    for (m.layers[0..m.cfg.layers]) |*ly| if (ly.gate_bias_vl.ctx == null) return false;
+    return true;
+}
+
 /// Whether `forwardDsv41Host` should execute `ids` through `run`.
 pub fn canRun(m: *const Model, n: usize, vision: ?dsv41_model.VisionRows, engine: ?*expert_stream.Engine) bool {
-    if (!enabled() or vision != null) return false;
+    if (!enabled() or !visionReady(m, vision)) return false;
     const eng = engine orelse return false;
     const p = dsv41_plan.forwardPlans(m) orelse return false;
     const sub_max = p.region_rows;
@@ -251,9 +264,14 @@ const MacroSub = struct {
     topk_caps: []c_int = &.{},
     topk_rows: []usize = &.{},
     topk_cols: []usize = &.{},
+    /// The request's image rows this sub-batch splices (`dsv41_model.splicesRows`): its offset is the rows the earlier
+    /// sub-batches consumed. Null: its image ids, if any, are plain tokens.
+    vision: ?dsv41_model.VisionRows = null,
+    /// `[len]` bool image mask of a sub-batch that splices, kept as a fixed buffer because a wide band's arrays end with it.
+    img_buf: ?A = null,
 
     fn freeBufs(self: *MacroSub) void {
-        for ([_]*?A{ &self.x_buf, &self.cpre_buf, &self.h_buf, &self.post_buf, &self.comb_buf, &self.idx_buf, &self.wts_buf }) |slot| {
+        for ([_]*?A{ &self.x_buf, &self.cpre_buf, &self.h_buf, &self.post_buf, &self.comb_buf, &self.idx_buf, &self.wts_buf, &self.img_buf }) |slot| {
             if (slot.*) |a| {
                 _ = mlx.mlx_array_free(a);
                 slot.* = null;
@@ -287,6 +305,12 @@ fn allocRing1D(cap: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !A {
     return (try mlx_pages.ringBuffer(&.{ cap, 1 }, dt, s)).array;
 }
 
+/// Rows `lo..hi` of a sub-batch's image mask: all false when it has none (its image ids are plain tokens).
+fn imgSlice(sc: *sc_mod.Scope, sb: *const MacroSub, lo: usize, hi: usize) !A {
+    const buf = sb.img_buf orelse return sc.zeros(&.{ci(hi - lo)}, .bool_);
+    return sc.slice(try sc.keep(try store_mod.viewFixed(buf, &.{ci(sb.len)}, sc.s)), 0, lo, hi);
+}
+
 fn freeOpt(slot: *?A) void {
     if (slot.*) |a| {
         _ = mlx.mlx_array_free(a);
@@ -296,7 +320,8 @@ fn freeOpt(slot: *?A) void {
 
 /// Executes a macro prompt span `ids` (`N > region_rows`) layer-major across encoder layers `0..ced_split`,
 /// reusing each layer's single streamed split bank across all `K` sub-batches of `<= region_rows` tokens.
-pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.Engine) !A {
+/// `vision`: the request's image rows, spliced into each sub-batch as the chunked pass does.
+pub fn run(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_opt: ?Want, engine: *expert_stream.Engine) !A {
     const gpa = m.gpa;
     const c = &m.cfg;
     const split = m.ced_split orelse return error.Dsv41NoCedSplit;
@@ -376,6 +401,7 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
     defer freeOpt(&moe_y_buf);
 
     // Allocate fixed external macro buffers inside `widePhase` (outside any wide scratch band).
+    var img_before: usize = 0;
     {
         const pool = core.widePhase();
         defer pool.end();
@@ -391,6 +417,14 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
                 .sh = try w_mod.Shared.init(gpa, (len + w_mod.SPAN - 1) / w_mod.SPAN),
             };
             subs_init = k + 1;
+            if (vision) |v| {
+                const sub_vr: dsv41_model.VisionRows = .{ .rows = v.rows, .offset = v.offset + img_before };
+                if (dsv41_model.splicesRows(m, ids[off..][0..len], sub_vr)) {
+                    subs[k].vision = sub_vr;
+                    subs[k].img_buf = try allocRing1D(@intCast(len), .bool_, s);
+                }
+                img_before += dsv41_model.imageRows(m, ids[off..][0..len]);
+            }
             subs[k].x_buf = try allocRing1D(cap_x, m.act, s);
             subs[k].cpre_buf = try allocRing1D(cap_cpre, .float32, s);
             subs[k].h_buf = try allocRing1D(@intCast(len * D), m.act, s);
@@ -450,7 +484,12 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
             defer sc.deinit();
             for (ids[sb.off .. sb.off + sb.len], host_id_scratch[0..sb.len]) |t, *dst| dst.* = @intCast(t);
             const id_arr = try sc.ints(host_id_scratch[0..sb.len], &.{ci(sb.len)});
-            const emb = try m.embed.rows(&sc, id_arr, m.act);
+            var emb = try m.embed.rows(&sc, id_arr, m.act);
+            var img: A = none;
+            defer if (img.ctx != null) {
+                _ = mlx.mlx_array_free(img);
+            };
+            if (sb.vision) |vr| img = try dsv41_model.spliceImage(&sc, m, ids[sb.off..][0..sb.len], id_arr, vr, &emb);
             const x0, const cpre0 = try dsv41_model.startStreams(&sc, m, emb, sb.len, null);
             defer _ = mlx.mlx_array_free(x0);
             defer _ = mlx.mlx_array_free(cpre0);
@@ -458,7 +497,11 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
             defer _ = mlx.mlx_array_free(vx);
             const vc = try store_mod.storeFixed(&sb.cpre_buf, cpre0, cap_cpre, sc.s);
             defer _ = mlx.mlx_array_free(vc);
-            try sc_mod.evalAll(&.{ vx, vc });
+            const vi: A = if (img.ctx != null) try store_mod.storeFixed(&sb.img_buf, img, ci(sb.len), sc.s) else none;
+            defer if (vi.ctx != null) {
+                _ = mlx.mlx_array_free(vi);
+            };
+            try sc_mod.evalAll(if (vi.ctx != null) &.{ vx, vc, vi } else &.{ vx, vc });
         }
         wide_guard.finish() catch |e| {
             log.err("[dsv41-macro] wide_guard.finish failed step=embed off={d}: {s}\n", .{ sb.off, @errorName(e) });
@@ -505,6 +548,7 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
                 }
                 var x_in = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
                 const cpre_in = try sc.keep(try store_mod.viewFixed(sb.cpre_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
+                const img_in: A = if (sb.img_buf) |b| try sc.keep(try store_mod.viewFixed(b, &.{ci(sb.len)}, sc.s)) else none;
                 if (c.engram.layerAt(li)) |ei| {
                     const hs = &m.hash.?;
                     const nc = hs.cols();
@@ -520,7 +564,7 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
                         break :blk try e.table.gatherAs(gpa, mine, m.act, sc.s);
                     };
                     const table_rows = try sc.keep(raw_eng);
-                    x_in = try moe_mod.engramWrite(&sc, mctx, e, x_in, table_rows, none);
+                    x_in = try moe_mod.engramWrite(&sc, mctx, e, x_in, table_rows, img_in);
                 }
                 var pa = try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_in, null, cpre_in, &ly.hc_attn, ly.attn_norm);
                 const x_attn = pa.x1;
@@ -539,7 +583,7 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
                 else
                     try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_attn, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
                 var mix = pf_ffn.mix;
-                const r = try moe_mod.router(&sc, mctx, li, pf_ffn.h, none, &mix, false);
+                const r = try moe_mod.router(&sc, mctx, li, pf_ffn.h, img_in, &mix, false);
                 const sf = try mix.splitOnce(&sc, c);
                 const idx32 = try sc.astype(r.idx, .int32);
                 const wts32 = try sc.astype(r.wts, .float32);
@@ -812,13 +856,20 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
     const cap_tc: c_int = @intCast(t * hc);
     var tail_x_buf: ?A = null;
     var tail_cpre_buf: ?A = null;
+    var tail_img_buf: ?A = null;
     defer freeOpt(&tail_x_buf);
     defer freeOpt(&tail_cpre_buf);
+    defer freeOpt(&tail_img_buf);
+    // A tail row is an image row only inside a sub-batch that splices; elsewhere its image id is a plain token.
+    const tail_img = for (N - t..N) |g| {
+        if (subs[g / sub_max].img_buf != null and ids[g] == c.image_token_id) break true;
+    } else false;
     {
         const pool = core.widePhase();
         defer pool.end();
         tail_x_buf = try allocRing1D(cap_tx, m.act, s);
         tail_cpre_buf = try allocRing1D(cap_tc, .float32, s);
+        if (tail_img) tail_img_buf = try allocRing1D(ci(t), .bool_, s);
     }
     {
         var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
@@ -846,7 +897,20 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
             defer _ = mlx.mlx_array_free(vtx);
             const vtc = try store_mod.storeFixed(&tail_cpre_buf, tc, cap_tc, sc.s);
             defer _ = mlx.mlx_array_free(vtc);
-            try sc_mod.evalAll(&.{ vtx, vtc });
+            const timg: A = if (!tail_img)
+                none
+            else if (last_sb.len >= t)
+                try imgSlice(&sc, last_sb, last_sb.len - t, last_sb.len)
+            else
+                try sc.concat(&.{
+                    try imgSlice(&sc, &subs[K - 2], subs[K - 2].len - (t - last_sb.len), subs[K - 2].len),
+                    try imgSlice(&sc, last_sb, 0, last_sb.len),
+                }, 0);
+            const vti: A = if (timg.ctx != null) try store_mod.storeFixed(&tail_img_buf, timg, ci(t), sc.s) else none;
+            defer if (vti.ctx != null) {
+                _ = mlx.mlx_array_free(vti);
+            };
+            try sc_mod.evalAll(if (vti.ctx != null) &.{ vtx, vtc, vti } else &.{ vtx, vtc });
         }
         try wide_guard.finish();
     }
@@ -870,12 +934,20 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
             var dec_sh_owned = true;
             errdefer if (dec_sh_owned) dec_sh.deinit(gpa);
             dec_sh.floor = p0 + N - t;
-            const dx, const dc = blk: {
+            const dx, const dc, const di = blk: {
                 var sc = m.scope();
                 defer sc.deinit();
                 const xv = try sc.keep(try store_mod.viewFixed(tail_x_buf.?, &.{ ci(t), ci(hc), ci(D) }, sc.s));
                 const cv = try sc.keep(try store_mod.viewFixed(tail_cpre_buf.?, &.{ ci(t), ci(hc) }, sc.s));
-                break :blk .{ sc.out(try sc.contiguous(xv)), sc.out(try sc.contiguous(cv)) };
+                break :blk .{
+                    sc.out(try sc.contiguous(xv)),
+                    sc.out(try sc.contiguous(cv)),
+                    if (tail_img_buf) |b| sc.out(try sc.contiguous(try sc.keep(try store_mod.viewFixed(b, &.{ci(t)}, sc.s)))) else none,
+                };
+            };
+            var dec_img_owned = true;
+            errdefer if (dec_img_owned and di.ctx != null) {
+                _ = mlx.mlx_array_free(di);
             };
             var dec_pass = dsv41_model.Pass{
                 .st = st,
@@ -887,8 +959,10 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
                 .cpre = dc,
                 .sh = dec_sh,
                 .report_rows = N,
+                .img = di,
             };
             dec_sh_owned = false;
+            dec_img_owned = false;
             defer dec_pass.deinit(gpa);
             errdefer moe_mod.pipeDrain(m.pipeCtx()) catch {};
             try dsv41_model.runLayers(m, &dec_pass, split, c.layers);

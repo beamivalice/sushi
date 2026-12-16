@@ -1956,11 +1956,40 @@ pub fn imageRows(m: *const Model, ids: []const u32) usize {
     return if (m.cfg.image_token_id == 0) 0 else std.mem.count(u32, ids, &.{m.cfg.image_token_id});
 }
 
+/// Whether `ids` splices `vision`'s rows. An image id with no row behind it is a plain token, as the release's forward
+/// has no image mask without image spans: one a text prompt holds, or one the model emitted (a request's rows are all
+/// consumed by then).
+pub fn splicesRows(m: *const Model, ids: []const u32, vision: ?VisionRows) bool {
+    const vr = vision orelse return false;
+    return vr.offset * m.cfg.dim < mlx.mlx_array_size(vr.rows) and imageRows(m, ids) > 0;
+}
+
+/// The image positions of `ids` (`id_arr`, its `[L]` int32 ids) take `vision`'s next rows in `emb`. Returns their
+/// `[L]` bool mask, a handle the caller frees. Only for `ids` that `splicesRows`.
+pub fn spliceImage(sc: *Scope, m: *const Model, ids: []const u32, id_arr: A, vr: VisionRows, emb: *A) !A {
+    const c = &m.cfg;
+    const L = ids.len;
+    for (m.layers[0..c.layers]) |*ly| if (ly.gate_bias_vl.ctx == null) return error.Dsv41VisionBiasMissing;
+    const take = try sc.a.alloc(i32, L);
+    defer sc.a.free(take);
+    var k = vr.offset;
+    for (ids, take) |t, *o| {
+        o.* = if (t == c.image_token_id) ci(k) else 0;
+        k += @intFromBool(t == c.image_token_id);
+    }
+    if (k * c.dim > mlx.mlx_array_size(vr.rows)) return error.Dsv41VisionRowsShort;
+    const is_img = try sc.op2(mlx.mlx_equal, id_arr, try sc.i(@intCast(c.image_token_id)));
+    const img = sc.out(is_img);
+    errdefer _ = mlx.mlx_array_free(img);
+    const picked = try sc.astype(try sc.take(try sc.reshape(vr.rows, &.{ -1, ci(c.dim) }), try sc.ints(take, &.{ci(L)}), 0), m.act);
+    emb.* = try sc.where(try sc.expand(is_img, -1), picked, emb.*);
+    return img;
+}
+
 /// `beginPass` with the images of the request: the span positions of `ids` take `vision`'s rows.
 pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: usize, vision: ?VisionRows) !Pass {
     try flushMain(m, st);
     const gpa = m.gpa;
-    const c = &m.cfg;
     const L = ids.len;
 
     const hist0 = st.hist.items.len;
@@ -1987,25 +2016,7 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
     errdefer if (img.ctx != null) {
         _ = mlx.mlx_array_free(img);
     };
-    // An image id with no row behind it is a plain token, as the release's forward has no image mask without image
-    // spans: one a text prompt holds, or one the model emitted (a request's rows are all consumed by then).
-    const rows_left = if (vision) |vr| vr.offset * c.dim < mlx.mlx_array_size(vr.rows) else false;
-    if (rows_left and imageRows(m, ids) > 0) {
-        const vr = vision.?;
-        for (m.layers[0..c.layers]) |*ly| if (ly.gate_bias_vl.ctx == null) return error.Dsv41VisionBiasMissing;
-        const take = try sc.a.alloc(i32, L);
-        defer sc.a.free(take);
-        var k = vr.offset;
-        for (ids, take) |t, *o| {
-            o.* = if (t == c.image_token_id) ci(k) else 0;
-            k += @intFromBool(t == c.image_token_id);
-        }
-        if (k * c.dim > mlx.mlx_array_size(vr.rows)) return error.Dsv41VisionRowsShort;
-        const is_img = try sc.op2(mlx.mlx_equal, id_arr, try sc.i(@intCast(c.image_token_id)));
-        img = sc.out(is_img);
-        const picked = try sc.astype(try sc.take(try sc.reshape(vr.rows, &.{ -1, ci(c.dim) }), try sc.ints(take, &.{ci(L)}), 0), m.act);
-        emb = try sc.where(try sc.expand(is_img, -1), picked, emb);
-    }
+    if (splicesRows(m, ids, vision)) img = try spliceImage(&sc, m, ids, id_arr, vision.?, &emb);
     if (m.loop != null and st.ablation != null) return error.Dsv41AblationUnsupportedLoop;
     const x, const cpre = try startStreams(&sc, m, emb, L, st.ablation);
     errdefer _ = mlx.mlx_array_free(x);

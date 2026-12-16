@@ -1041,11 +1041,14 @@ pub fn forwardDsv41HostIds(self: *Trunk, ctx: *ForwardCtx, ids_i32: []const i32)
     const vision: ?dsv41_model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     if (m.plans) |p| {
         if (p.region_rows > 0 and host.len > p.region_rows and !dsv41_macro.canRun(m, host.len, vision, self.expert_stream)) {
-            if (vision != null) return error.InvalidDsv41Input;
+            // Each piece takes the image rows after those the pieces before it consumed.
+            const splice_base = ctx.vision_splice_offset;
+            defer ctx.vision_splice_offset = splice_base;
             var off: usize = 0;
             while (off + p.region_rows < host.len) {
                 const sub_end = off + p.region_rows;
                 var sub_ctx = ctx.*;
+                sub_ctx.vision_splice_offset = splice_base + dsv41_model.imageRows(m, host[0..off]);
                 sub_ctx.ahead_ids = ids_i32[sub_end..@min(host.len, sub_end + p.region_rows)];
                 sub_ctx.ahead_min_rows = if (ctx.ahead_min_rows > 0) @min(host.len - sub_end, p.region_rows) else 0;
                 sub_ctx.holds_point = false;
@@ -1054,6 +1057,7 @@ pub fn forwardDsv41HostIds(self: *Trunk, ctx: *ForwardCtx, ids_i32: []const i32)
                 ctx.cache.step = sub_ctx.cache.step;
                 off = sub_end;
             }
+            ctx.vision_splice_offset = splice_base + dsv41_model.imageRows(m, host[0..off]);
             return forwardDsv41Host(self, ctx, m, host[off..], off == 0 and is_fresh);
         }
     }
@@ -1107,7 +1111,7 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     const is_state_only = m.ced_split != null and tailUnread(m.cfg.window, n, ctx.ahead_min_rows, ctx.holds_point) and st.verify == null;
     if (dsv41_macro.canRun(m, n, vision, self.expert_stream)) {
         _ = dsv41_model.ownBegin(m);
-        const mac = dsv41_macro.run(m, host, if (is_state_only) null else .last, self.expert_stream.?);
+        const mac = dsv41_macro.run(m, host, vision, if (is_state_only) null else .last, self.expert_stream.?);
         dsv41_model.ownEnd(m, self.s);
         if (is_state_only) {
             _ = try mac;

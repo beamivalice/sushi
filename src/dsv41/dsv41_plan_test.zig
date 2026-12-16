@@ -1662,7 +1662,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     // 2. Macro final mode (want_opt = .last, use_merged_moe = true): matches chunked prefill logits & KV state.
     try dsv41_model.reserveNew(m, reach);
     const mac_final = blk: {
-        const lg = try dsv41_macro.run(m, ids, .last, engine);
+        const lg = try dsv41_macro.run(m, ids, null, .last, engine);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -1699,7 +1699,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     dsv41_model.resetState(m);
 
     try dsv41_model.reserveNew(m, reach);
-    const mac_state_lg = try dsv41_macro.run(m, ids, null, engine);
+    const mac_state_lg = try dsv41_macro.run(m, ids, null, null, engine);
     try testing.expect(mac_state_lg.ctx == null);
     const mac_state_next = blk: {
         const lg = try dsv41_plan.wideAhead(m, follow_wide, .last, null, &.{});
@@ -1745,7 +1745,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
         _ = mlx.mlx_array_free(pre);
     }
     const wmac_final = blk: {
-        const lg = try dsv41_macro.run(m, warm_ids[warm_p0..], .last, engine);
+        const lg = try dsv41_macro.run(m, warm_ids[warm_p0..], null, .last, engine);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -1761,7 +1761,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     for (wref_next, wmac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
 
     // 5. Reject rem <= DECODE_ROWS_MAX directly in run() as well as staticEligible guards.
-    try testing.expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, warm_ids[0 .. 2 * sub_rows + 4], .last, engine));
+    try testing.expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, warm_ids[0 .. 2 * sub_rows + 4], null, .last, engine));
     if (dsv41_macro.staticEligible(m, engine)) {
         {
             const saved_kv = m.kv_offload;
@@ -1864,7 +1864,7 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
         _ = mlx.mlx_array_free(pre);
     }
     const mac_final = blk: {
-        const lg = try dsv41_macro.run(m, ids[warm_p0..], .last, engine);
+        const lg = try dsv41_macro.run(m, ids[warm_p0..], null, .last, engine);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
