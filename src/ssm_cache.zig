@@ -576,7 +576,10 @@ pub fn ssmRestoreWith(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s
     dst.qsa_hist_rows = snap.qsa_rows;
     if (hooks) |h| h.restore_aux(dst, snap);
     if (dst.group) |g| {
-        errdefer clearRestoredEntry(dst, hooks);
+        errdefer {
+            clearRestoredEntry(dst, hooks);
+            ssmDetachFromGroup(dst[0..1]);
+        }
         try ssmPatchGroupRow(
             s,
             g,
@@ -984,6 +987,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
         patch_conv = true;
     }
     if (entry.group) |g| {
+        errdefer ssmDetachFromGroup(entry[0..1]);
         try ssmPatchGroupRow(s, g, entry.group_row, entry.group_layer, entry.conv_state, entry.ssm_state, entry.aux_state, .{
             .conv = patch_conv,
             .ssm = patch_ssm,
@@ -1589,9 +1593,8 @@ pub fn restoreSsmCheckpointWith(
         if (patched_group) ssmDetachFromGroup(ssm_entries);
     }
     for (ssm_entries, cp.layers) |*dst, *src| {
-        const has_group = dst.group != null;
+        if (dst.group != null) patched_group = true;
         try ssmRestoreWith(dst, src, s, hooks);
-        if (has_group) patched_group = true;
         installed += 1;
     }
 }
@@ -2207,4 +2210,71 @@ test "ssmRollbackFromCapture enforces capture bounds and verify_len consistency 
     const got_ssm = (mlx.mlx_array_data_float32(entry.ssm_state) orelse return error.Unreadable)[0..1];
     try testing.expectEqualSlices(f32, &.{ 11.0, 12.0, 13.0 }, got_conv);
     try testing.expectEqualSlices(f32, &.{101.0}, got_ssm);
+}
+
+// Splithunt RED test for #1108 (`proof/ssm-gdn/CacheBoundary.lean` & hazard #5):
+// In `restoreSsmCheckpointWith`, `if (has_group) patched_group = true;` runs AFTER `try ssmRestoreWith(...)`.
+// When Layer 0 fails mid-way inside `ssmPatchGroupRow` (conv_state patched, ssm_state patch fails),
+// `patched_group` stays false, skipping `ssmDetachFromGroup` and leaving `dst` attached to the live group
+// with a corrupted half-patched group row (new conv_state + stale ssm_state).
+test "splithunt #1108: restoreSsmCheckpoint detaches live group when layer 0 fails mid-patch" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const old_conv = [_]f32{ 1.0, 2.0, 10.0, 20.0 }; // [2, 1, 2]
+    const old_ssm = [_]f32{ 3.0, 4.0, 30.0, 40.0 }; // [2, 1, 1, 2]
+    var glayers = [_]SSMCacheEntry{
+        .{
+            .conv_state = mlx.mlx_array_new_data(&old_conv, &[_]c_int{ 2, 1, 2 }, 3, .float32),
+            .ssm_state = mlx.mlx_array_new_data(&old_ssm, &[_]c_int{ 2, 1, 1, 2 }, 4, .float32),
+            .initialized = true,
+        },
+    };
+    defer {
+        _ = mlx.mlx_array_free(glayers[0].conv_state);
+        _ = mlx.mlx_array_free(glayers[0].ssm_state);
+    }
+    var group: PersistentSsmGroup = .{
+        .layers = &glayers,
+        .live = true,
+    };
+
+    const new_conv = [_]f32{ 99.0, 88.0 };
+    const new_ssm = [_]f32{ 77.0, 66.0 };
+    const cp_layers = try testing.allocator.alloc(SSMCacheEntrySnapshot, 1);
+    cp_layers[0] = .{
+        .conv_state = mlx.mlx_array_new_data(&new_conv, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .ssm_state = mlx.mlx_array_new_data(&new_ssm, &[_]c_int{ 1, 1, 1, 2 }, 4, .float32),
+        .initialized = true,
+    };
+    var cp: SSMCheckpoint = .{ .pos = 64, .layers = cp_layers };
+    defer cp.deinit(testing.allocator);
+
+    var dst = [_]SSMCacheEntry{
+        .{
+            .conv_state = mlx.mlx_array_new(),
+            .ssm_state = mlx.mlx_array_new(),
+            .initialized = true,
+            .group = &group,
+            .group_row = 0,
+            .group_layer = 0,
+        },
+    };
+    defer {
+        _ = mlx.mlx_array_free(dst[0].conv_state);
+        _ = mlx.mlx_array_free(dst[0].ssm_state);
+    }
+
+    // Checked MLX calls inside `restoreSsmCheckpoint` on layer 0:
+    // 1 = mlx_array_set(conv), 2 = mlx_array_set(ssm),
+    // 3 = mlx_slice_update(group.conv_state) [SUCCEEDS -> group row 0 conv is now [99, 88]!],
+    // 4 = mlx_slice_update(group.ssm_state)  [FAULTS -> group row 0 ssm stays stale [3, 4]!].
+    mlx.armLatchingFaultForTest(4);
+    defer mlx.armLatchingFaultForTest(0);
+    defer mlx.dropLatchedErrorUnless(false);
+
+    try testing.expectError(error.MlxError, restoreSsmCheckpoint(&dst, &cp, cpu));
+    try testing.expect(mlx.latchingFaultFiredForTest());
+    // Must detach from the live group so the half-patched row (new conv + stale ssm) cannot remain bound!
+    try testing.expect(dst[0].group == null);
 }

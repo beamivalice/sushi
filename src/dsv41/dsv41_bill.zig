@@ -328,7 +328,13 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
         @min(config.loop.folded_dspark_block_size, dsv41_config.max_block)
     else
         @min(c.dspark.block, dsv41_config.max_block);
-    const per_slot: u64 = @as(u64, eff_block) + 1;
+    // When the drafter is on, grouped prompt-lookup copy-draft / copy-extend (`dsv41_sched.slotCopyVerifyMax`)
+    // can verify up to `ring_slack` (16) rows per slot even on stock `dspark.block = 5`.
+    const copy_per_slot: u64 = if (config.drafterOn())
+        @min(@as(u64, dsv41_config.ring_slack), @as(u64, dsv41_config.max_block) + 1)
+    else
+        1;
+    const per_slot: u64 = @max(@as(u64, eff_block) + 1, copy_per_slot);
     const max_rows = @min(slots * per_slot, row_cap);
     // Check every reachable width: 17 joined rows already use the wide MoE bill, while scalar verify is narrow.
     for (2..max_rows + 1) |total| {

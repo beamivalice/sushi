@@ -192,8 +192,12 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
         @as(u64, bills_server_state.ssm_checkpoint_max) +| 1
     else
         2;
-    const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, stride) else 0;
-    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, stride);
+    const unlimited_stride: u64 = if (unlimited_cp)
+        @min(stride, @max(@as(u64, base), @as(u64, @import("../prefix_cache_commit.zig").unlimited_cp_stride_floor)))
+    else
+        stride;
+    const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, unlimited_stride) else 0;
+    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, unlimited_stride);
     // Packed extra-pass QSA K/V in each retained `SSMCheckpoint` holds `[0..cp.pos)` rows (triangular-bounded
     // across stride captures in `unlimited_cp` mode, `cp_max` when bounded), plus stacked extra-pass QSA pooled
     // history on the latest checkpoint (`extra_qsa_hist_rate`).
@@ -620,8 +624,12 @@ pub fn ledgerTermsOffloaded(
         @as(u64, bills_server_state.ssm_checkpoint_max) +| 1
     else
         2;
-    const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, stride) else 0;
-    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, stride);
+    const unlimited_stride: u64 = if (unlimited_cp)
+        @min(stride, @max(@as(u64, base), @as(u64, @import("../prefix_cache_commit.zig").unlimited_cp_stride_floor)))
+    else
+        stride;
+    const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, unlimited_stride) else 0;
+    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, unlimited_stride);
     const extra_qsa_hist_rate: u64 = if (cp_kv_cap > 0 and loop_extra.attn > 0 and base_attn_layers > 0)
         qsaHistoryBytesForLayers(config, loop_extra.attn)
     else

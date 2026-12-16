@@ -62,6 +62,7 @@ pub const Staged = struct {
     /// Bitmask of completed stages (bit 0 = scales, bit `1 + g` = group `g`).
     done_mask: usize = 0,
     ended: bool = false,
+    aborted: bool = false,
     /// The ranges each stage is still writing, marked in `fill_marks` (keyed by their start) when the route's caller reads
     /// stage by stage on the engine; empty otherwise, where the slabs are marked whole.
     marks: [1 + quant.rate_group_limit]std.ArrayList(usize) = @splat(.empty),

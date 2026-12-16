@@ -2319,3 +2319,42 @@ test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block,
     try t.expect(at_15 >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 16, 14, 1, 1 }, &seqs4, true));
     try t.expect(at_15 >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 13, 1, 1, 1 }, &seqs4, true));
 }
+
+// Splithunt RED test for #1095 (`JoinedVerifyAndMonotonicity.ablation_loop_upper_bounds_all_splits_at_max_seq`):
+// On stock release DS4.1 (`dspark.block == 5`, `drafterOn() == true`, `max_concurrent == 2`),
+// `ablationWorkspace` caps `per_slot = eff_block + 1 = 6` -> `max_rows = 12`, never reaching the
+// 17-row wide-MoE cliff or `w_i = 16`. Yet `dsv41_sched.slotCopyVerifyMax` + `probeGroupCopy` /
+// `probeGroupCopyExtend` allow up to `min(ring_slack=16, exactVerifyRows=16) = 16` rows per slot
+// (so 2 slots can run `[16, 1]` (17 rows), `[11, 11]` (22 rows), or `[16, 16]` (32 rows)!).
+test "splithunt #1095: ablationWorkspace covers grouped copy-draft verify batches on stock dspark.block=5" {
+    const t = std.testing;
+    var config: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .static_prefill_chunk = 512,
+        .max_concurrent = 2,
+    };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.cooler.for_test = true;
+    const c = &config.dsv41.?;
+    try t.expectEqual(@as(u32, 5), c.dspark.block);
+
+    var l: @import("../billing/ledger.zig").Ledger = .{};
+    l.served_context.store(4620, .release);
+    config.static_ledger = &l;
+
+    const hold = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    const end: u64 = 1 + 64 + dsv41_config.verify_rows;
+    const peer_end: u64 = 4620 + dsv41_config.verify_rows;
+    const seqs2 = [_]u64{ end, peer_end };
+
+    // Reachable grouped copy-draft batches under stock `dspark.block = 5` at `max_concurrent = 2`:
+    // `[16, 16]` (full copy on both slots, total=32) and `[16, 1]` (one copy slot + one plain slot, total=17).
+    const need_16_16 = dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 16, 16 }, &seqs2, true);
+    const need_16_1 = dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 16, 1 }, &seqs2, true);
+    const need_11_11 = dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 11, 11 }, &seqs2, true);
+    try t.expect(hold >= need_16_1);
+    try t.expect(hold >= need_11_11);
+    try t.expect(hold >= need_16_16);
+}

@@ -4179,3 +4179,90 @@ test "qwen4_bill: ledgerTermsOffloaded drops double-counted active_tail while pr
     const active_tail = @as(u64, cfg.attnCacheLayerCount()) * qb.offload_pinned_tail_slabs * qb.slabLayoutOf(&cfg, 8).?.page_bytes;
     try t.expect(qb.offloadRequiredPoolBytes(&cfg, 8, 1, 4) >= active_tail);
 }
+
+// Splithunt RED test for #1096 (`Qwen4Bill.loop_checkpoint_triangular_overbill`):
+// `unlimitedLoopCpKvCap` assumes at most `floor(reach / stride)` grid checkpoints + 2 tail checkpoints
+// (`divCeilSat(M + 5, 2)`, or `2` when `M == 0`). When `ssm_checkpoint_max == 0`, multi-turn replacement
+// commits (`mergeCheckpointListsCapAlloc` + `boundCheckpointListCapAlloc`) never thin non-stride tail
+// checkpoints, and a subsequent branched fork (`cloneCheckpointsUpTo`) inherits ALL accumulated
+// checkpoints into a new entry whose packed extra-KV token sum strictly exceeds `cp_kv_cap * reach`.
+test "splithunt #1096: unlimited_cp multi-turn merge + fork inheritance exceeds triangular cp_kv_cap" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const pcc = @import("../prefix_cache_commit.zig");
+    const ssm_cache = @import("../ssm_cache.zig");
+    const tiers = TierGuard.pin(true, 0);
+    defer tiers.restore();
+    const saved_ctx = launch_state.server_config.max_context_size;
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    const saved_max = launch_state.ssm_checkpoint_max;
+    defer {
+        launch_state.server_config.max_context_size = saved_ctx;
+        launch_state.ssm_checkpoint_stride = saved_stride;
+        launch_state.ssm_checkpoint_max = saved_max;
+    }
+    launch_state.server_config.max_context_size = 0;
+    launch_state.ssm_checkpoint_stride = 4096;
+    launch_state.ssm_checkpoint_max = 0;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.loop = .{ .active = true, .depth = 3, .trained_passes = 3, .core_start = 16, .core_end = 32 };
+    const stride = bills_ledger.walkStride(&cfg, 4096, 4096);
+    try t.expect(stride >= 4096);
+
+    // 16K window -> M = floor(16384 / stride) <= 4 -> unlimitedLoopCpKvCap = divCeilSat(M + 5, 2) <= 5.
+    const window: u64 = 16384;
+    cfg.max_position_embeddings = @intCast(window);
+    cfg.pinned_context = @intCast(window);
+    const terms = qb.ledgerTerms(&cfg, 8, 4096).?;
+    const extra_kv8 = bills_policy.kvBytesPerTokenAtBits((cfg.kvBytesPerToken() / cfg.attnCacheLayerCount()) * 8, 8);
+
+    // Simulate 25 multi-turn replacement commits ending at 14000, 14040, ..., 14960 (each adds 1 tail cp)
+    // with `ssm_checkpoint_max == 0` (the exact `unlimited_cp` runtime setting).
+    const makeCp = struct {
+        fn make(a: std.mem.Allocator, pos: usize) !ssm_cache.SSMCheckpoint {
+            const layers = try a.alloc(ssm_cache.SSMCacheEntrySnapshot, 1);
+            layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+            return .{ .pos = pos, .layers = layers };
+        }
+    }.make;
+
+    var entry_a: ?[]ssm_cache.SSMCheckpoint = null;
+    var entry_a_cap: usize = 0;
+    defer if (entry_a) |cps| {
+        for (cps) |*cp| cp.deinit(t.allocator);
+        t.allocator.free(cps);
+    };
+
+    for (0..25) |turn| {
+        const pos: usize = 14000 + turn * 40;
+        const turn_cps = try t.allocator.alloc(ssm_cache.SSMCheckpoint, 1);
+        turn_cps[0] = try makeCp(t.allocator, pos);
+        if (entry_a) |old| {
+            entry_a = try pcc.mergeCheckpointListsCapAlloc(t.allocator, 0, .min_span, null, false, old, entry_a_cap, turn_cps, 0);
+            entry_a_cap = 0;
+        } else {
+            entry_a = turn_cps;
+            entry_a_cap = 0;
+        }
+        pcc.boundCheckpointListCapAlloc(t.allocator, 0, .min_span, null, false, &entry_a, &entry_a_cap);
+    }
+
+    // Now a branched Turn 26 (`reach = 15000`) forks from Entry A at `shared = 14960` (`replace_idx == null`),
+    // inheriting ALL retained checkpoints via `cloneCheckpointsUpTo` plus adding its own tail cp at 15000.
+    const inherited = (try pcc.cloneCheckpointsUpTo(t.allocator, entry_a.?, 14960, null)).?;
+    const own = try t.allocator.alloc(ssm_cache.SSMCheckpoint, 1);
+    own[0] = try makeCp(t.allocator, 15000);
+    const entry_b = (try pcc.mergeCheckpointListsCapAlloc(t.allocator, 0, .min_span, null, false, inherited, 0, own, 0)).?;
+    defer {
+        for (entry_b) |*cp| cp.deinit(t.allocator);
+        t.allocator.free(entry_b);
+    }
+
+    var actual_cp_tokens: u64 = 0;
+    for (entry_b) |cp| actual_cp_tokens += cp.pos;
+    // Entry B holds 26 checkpoints summing to 377,000 tokens (> 25.1x reach!),
+    // blowing past both `unlimitedLoopCpKvCap` (5x) AND the ENTIRE `terms.at(15000)` per-request state bill!
+    const actual_extra_kv_bytes = actual_cp_tokens * extra_kv8;
+    try t.expect(terms.at(15000) >= actual_extra_kv_bytes);
+}

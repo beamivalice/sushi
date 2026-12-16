@@ -918,12 +918,16 @@ pub fn PrepareFor(comptime Deps: type) type {
         /// Fails with `error.StagedFillIncomplete` and aborts cleanly if any required scale or group stage has not completed.
         pub fn stageEnd(self: *Engine, p: *Prepared) !void {
             const st = p.staged orelse return;
-            if (st.ended) return;
+            if (st.ended) {
+                if (st.aborted) return error.StagedFillIncomplete;
+                return;
+            }
             const layer = &self.layers[st.layer];
             const required = requiredStagesMask(st);
             if ((st.done_mask & required) != required) {
                 st.abort(layer.slabs, self.grouped_union);
                 st.ended = true;
+                st.aborted = true;
                 return error.StagedFillIncomplete;
             }
             var held: [HELD_MAX]?HeldLease = @splat(null);
@@ -932,6 +936,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 slabs_mod.releaseHeld(held[0..leased]);
                 st.abort(layer.slabs, self.grouped_union);
                 st.ended = true;
+                st.aborted = true;
             }
             const sets: [2][]SlabOperand = .{ layer.slabs, self.grouped_union };
             for (sets[0..st.sets], st.begun[0..st.sets]) |set, begun| for (set[0..begun]) |operand| {
