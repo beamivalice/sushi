@@ -1334,9 +1334,9 @@ pub const QSA_ATTN_MERGE_SOURCE =
     \\} else {
     \\  for (int j = 0; j < NS; ++j) {
     \\    const float lj = pml[(pbase + j) * 2 + 1];
-    \\    if (lj <= 0.0f) continue;
+    \\    if (!(lj > 0.0f)) continue;
     \\    const float w = metal::exp2(pml[(pbase + j) * 2] - M);
-    \\    acc = metal::fma(w, pacc[(pbase + j) * DV + d], acc);
+    \\    if (w > 0.0f) acc = metal::fma(w, pacc[(pbase + j) * DV + d], acc);
     \\  }
     \\}
     \\out[((long)hq * (long)qL + (long)s) * DV + d] = T((Z > 0.0f) ? (acc / Z) : 0.0f);
@@ -4553,5 +4553,112 @@ test "attn_kernels: KB=0 slab guard and all-empty qmerge avoid 0/0 NaN (proof/sd
     for (data[0..64]) |val| {
         try testing.expect(std.math.isFinite(val));
         try testing.expectEqual(@as(f32, 0.0), val);
+    }
+}
+
+test "splithunt: attn_pd_nax guards -inf/+inf/NaN sinks in sliding-window band mode (sibling of attn_pd SIMD)" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    // BDK=192, BDV=128 (NAX MLA shape), qL=kL=64, SW=16:
+    // For warp owning rows 32..47, kb starts at (32 - 16 + 1) / 32 = 0 (c0 = 0..31).
+    // Row 47 has 47 - 31 = 16 >= SW on tile kb=0, so ALL keys in kb=0 are masked to -INF.
+    // With sink == -INFINITY, unguarded mx_s = -INF produces exp2(-INF - (-INF)) = NaN on row 47.
+    const qk_shape = [_]c_int{ 1, 1, 64, 192 };
+    const v_shape = [_]c_int{ 1, 1, 64, 128 };
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_zeros(&q, &qk_shape, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&k, &qk_shape, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&v, &v_shape, 4, .bfloat16, s));
+
+    for ([_]f32{ -std.math.inf(f32), std.math.inf(f32), std.math.nan(f32) }) |bad_sink| {
+        const sink_data = [_]f32{bad_sink};
+        const sink_arr = try mlx.newData(&sink_data, &.{1}, .float32);
+        defer _ = mlx.mlx_array_free(sink_arr);
+
+        var d_simd: u32 = 0;
+        const out_simd = (try attnPdDispatch(s, .simd, q, k, v, 1.0 / 16.0, 16, null, null, sink_arr, &d_simd)) orelse return error.AttnPdDeclined;
+        defer _ = mlx.mlx_array_free(out_simd);
+
+        var d_nax: u32 = 0;
+        const out_nax = (try attnPdDispatch(s, .nax, q, k, v, 1.0 / 16.0, 16, null, null, sink_arr, &d_nax)) orelse return error.AttnPdDeclined;
+        defer _ = mlx.mlx_array_free(out_nax);
+
+        var f_simd = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f_simd);
+        var f_nax = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f_nax);
+        try mlx.check(mlx.mlx_astype(&f_simd, out_simd, .float32, s));
+        try mlx.check(mlx.mlx_astype(&f_nax, out_nax, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(f_simd));
+        try mlx.check(mlx.mlx_array_eval(f_nax));
+        const n = mlx.mlx_array_size(f_simd);
+        const ds = mlx.mlx_array_data_float32(f_simd) orelse return error.NullData;
+        const dn = mlx.mlx_array_data_float32(f_nax) orelse return error.NullData;
+        for (ds[0..n], dn[0..n]) |vs, vn| {
+            try testing.expect(std.math.isFinite(vs));
+            try testing.expectEqual(@as(f32, 1.0), vs);
+            try testing.expect(std.math.isFinite(vn));
+            try testing.expectEqual(@as(f32, 1.0), vn);
+        }
+    }
+}
+
+test "splithunt: qmerge NS > 64 skips NaN lj splits identically to NS <= 64" {
+    try mlx.requireGpu();
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    const merge_kernel = try getQsaAttnMergeKernel();
+
+    const ns: usize = 65; // > 64 hits the recompute loop (`if (lj <= 0.0f) continue;`)
+    var pacc_data = try testing.allocator.alloc(f32, ns * 64);
+    defer testing.allocator.free(pacc_data);
+    @memset(pacc_data, 0.0);
+    for (0..64) |d| pacc_data[d] = 3.0; // split 0 live value = 3.0
+    for (0..64) |d| pacc_data[64 * 64 + d] = std.math.nan(f32); // split 64 poisoned value
+
+    var pml_data = try testing.allocator.alloc(f32, ns * 2);
+    defer testing.allocator.free(pml_data);
+    for (0..ns) |j| {
+        pml_data[j * 2] = -std.math.inf(f32);
+        pml_data[j * 2 + 1] = 0.0;
+    }
+    pml_data[0] = 0.0;
+    pml_data[1] = 1.0; // split 0 live
+    pml_data[64 * 2] = 0.0;
+    pml_data[64 * 2 + 1] = std.math.nan(f32); // split 64 NaN l_j
+
+    const pacc = try mlx.newData(pacc_data.ptr, &.{ 1, 1, @intCast(ns), 64 }, .float32);
+    defer _ = mlx.mlx_array_free(pacc);
+    const pml = try mlx.newData(pml_data.ptr, &.{ 1, 1, @intCast(ns), 2 }, .float32);
+    defer _ = mlx.mlx_array_free(pml);
+
+    const mconfig = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
+    const o_shape = [_]c_int{ 1, 1, 1, 64 };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mconfig, &o_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, 64, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, 64, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mconfig, "T", .float32));
+    const ins = [_]mlx.mlx_array{ pacc, pml };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, merge_kernel, iv, mconfig, s));
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    try mlx.check(mlx.mlx_array_eval(out));
+    const data = mlx.mlx_array_data_float32(out) orelse return error.NullData;
+    for (data[0..64]) |val| {
+        try testing.expect(std.math.isFinite(val));
+        try testing.expectEqual(@as(f32, 3.0), val);
     }
 }

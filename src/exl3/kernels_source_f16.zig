@@ -695,8 +695,22 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\  for (uint ct = 0u; ct < 2u; ct++) {
     \\    const uint col0 = obase + ct * 16u + uint(origin.x);
     \\    if (col0 >= odim) continue;
-    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(exl3_out(float(dst[ct * 8u]))), Y(exl3_out(float(dst[ct * 8u + 1u]))), Y(exl3_out(float(dst[ct * 8u + 2u]))), Y(exl3_out(float(dst[ct * 8u + 3u]))));
-    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(exl3_out(float(dst[ct * 8u + 4u]))), Y(exl3_out(float(dst[ct * 8u + 5u]))), Y(exl3_out(float(dst[ct * 8u + 6u]))), Y(exl3_out(float(dst[ct * 8u + 7u]))));
+    \\    const uint tail = odim - col0;
+    \\    if (tail >= 4u) {
+    \\      if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(exl3_out(float(dst[ct * 8u]))), Y(exl3_out(float(dst[ct * 8u + 1u]))), Y(exl3_out(float(dst[ct * 8u + 2u]))), Y(exl3_out(float(dst[ct * 8u + 3u]))));
+    \\      if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(exl3_out(float(dst[ct * 8u + 4u]))), Y(exl3_out(float(dst[ct * 8u + 5u]))), Y(exl3_out(float(dst[ct * 8u + 6u]))), Y(exl3_out(float(dst[ct * 8u + 7u]))));
+    \\    } else {
+    \\      if (l0) {
+    \\        y[o0 + col0] = Y(exl3_out(float(dst[ct * 8u])));
+    \\        if (tail > 1u) y[o0 + col0 + 1u] = Y(exl3_out(float(dst[ct * 8u + 1u])));
+    \\        if (tail > 2u) y[o0 + col0 + 2u] = Y(exl3_out(float(dst[ct * 8u + 2u])));
+    \\      }
+    \\      if (l1) {
+    \\        y[o1 + col0] = Y(exl3_out(float(dst[ct * 8u + 4u])));
+    \\        if (tail > 1u) y[o1 + col0 + 1u] = Y(exl3_out(float(dst[ct * 8u + 5u])));
+    \\        if (tail > 2u) y[o1 + col0 + 2u] = Y(exl3_out(float(dst[ct * 8u + 6u])));
+    \\      }
+    \\    }
     \\  }
     \\}
     \\__attribute__((always_inline)) static inline float nax_i8_deq(int c, float s, float acc) {
@@ -712,8 +726,22 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\  for (uint ct = 0u; ct < 2u; ct++) {
     \\    const uint col0 = obase + ct * 16u + uint(origin.x);
     \\    if (col0 >= odim) continue;
-    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(acc[ct * 8u] * sw), Y(acc[ct * 8u + 1u] * sw), Y(acc[ct * 8u + 2u] * sw), Y(acc[ct * 8u + 3u] * sw));
-    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(acc[ct * 8u + 4u] * sw), Y(acc[ct * 8u + 5u] * sw), Y(acc[ct * 8u + 6u] * sw), Y(acc[ct * 8u + 7u] * sw));
+    \\    const uint tail = odim - col0;
+    \\    if (tail >= 4u) {
+    \\      if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(acc[ct * 8u] * sw), Y(acc[ct * 8u + 1u] * sw), Y(acc[ct * 8u + 2u] * sw), Y(acc[ct * 8u + 3u] * sw));
+    \\      if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(acc[ct * 8u + 4u] * sw), Y(acc[ct * 8u + 5u] * sw), Y(acc[ct * 8u + 6u] * sw), Y(acc[ct * 8u + 7u] * sw));
+    \\    } else {
+    \\      if (l0) {
+    \\        y[o0 + col0] = Y(acc[ct * 8u] * sw);
+    \\        if (tail > 1u) y[o0 + col0 + 1u] = Y(acc[ct * 8u + 1u] * sw);
+    \\        if (tail > 2u) y[o0 + col0 + 2u] = Y(acc[ct * 8u + 2u] * sw);
+    \\      }
+    \\      if (l1) {
+    \\        y[o1 + col0] = Y(acc[ct * 8u + 4u] * sw);
+    \\        if (tail > 1u) y[o1 + col0 + 1u] = Y(acc[ct * 8u + 5u] * sw);
+    \\        if (tail > 2u) y[o1 + col0 + 2u] = Y(acc[ct * 8u + 6u] * sw);
+    \\      }
+    \\    }
     \\  }
     \\}
     \\template <typename Y>

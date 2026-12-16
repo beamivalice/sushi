@@ -38,109 +38,109 @@ pub const TOPK_BODY =
     \\const uint K = uint(kk[0]);
     \\if (n <= int(K)) {
     \\  for (int i = int(tid); i < n; i += TG) EMIT(uint(i), i);
-    \\  return;
-    \\}
-    \\const uint bank = sg & 7u;
-    \\uint prefix = 0, krem = K;
-    \\bool exact_cut = false;
-    \\for (int pass = 0; pass < 4; ++pass) {
-    \\  const int shift = 24 - 8 * pass;
-    \\  const uint hmask = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
-    \\  for (uint b = tid; b < 8u * 256u; b += uint(TG)) atomic_store_explicit(&hist[b >> 8][b & 255u], 0u, metal::memory_order_relaxed);
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int base = int(sg) * 32; base < n; base += TG) {
-    \\    const int i = base + int(lane);
-    \\    const bool valid = i < n;
-    \\    const uint key = valid ? ELEM(i) : 0u;
-    \\    const bool m = valid && ((key & hmask) == prefix);
-    \\    const uint m_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m)));
-    \\    if (m_mask != 0u) {
-    \\      const uint b = (key >> shift) & 255u;
-    \\      const uint lead0 = metal::ctz(m_mask);
-    \\      const uint b0 = metal::simd_broadcast(b, ushort(lead0));
-    \\      const uint h0 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m && b == b0)));
-    \\      if (lane == lead0) atomic_fetch_add_explicit(&hist[bank][b0], metal::popcount(h0), metal::memory_order_relaxed);
-    \\      const uint rem = m_mask & ~h0;
-    \\      if (rem != 0u) {
-    \\        const uint lead1 = metal::ctz(rem);
-    \\        const uint b1 = metal::simd_broadcast(b, ushort(lead1));
-    \\        const uint h1 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(((rem & (1u << lane)) != 0u) && b == b1)));
-    \\        if (lane == lead1) atomic_fetch_add_explicit(&hist[bank][b1], metal::popcount(h1), metal::memory_order_relaxed);
-    \\        if (((rem & ~h1) & (1u << lane)) != 0u) atomic_fetch_add_explicit(&hist[bank][b], 1u, metal::memory_order_relaxed);
+    \\} else {
+    \\  const uint bank = sg & 7u;
+    \\  uint prefix = 0, krem = K;
+    \\  bool exact_cut = false;
+    \\  for (int pass = 0; pass < 4; ++pass) {
+    \\    const int shift = 24 - 8 * pass;
+    \\    const uint hmask = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
+    \\    for (uint b = tid; b < 8u * 256u; b += uint(TG)) atomic_store_explicit(&hist[b >> 8][b & 255u], 0u, metal::memory_order_relaxed);
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    for (int base = int(sg) * 32; base < n; base += TG) {
+    \\      const int i = base + int(lane);
+    \\      const bool valid = i < n;
+    \\      const uint key = valid ? ELEM(i) : 0u;
+    \\      const bool m = valid && ((key & hmask) == prefix);
+    \\      const uint m_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m)));
+    \\      if (m_mask != 0u) {
+    \\        const uint b = (key >> shift) & 255u;
+    \\        const uint lead0 = metal::ctz(m_mask);
+    \\        const uint b0 = metal::simd_broadcast(b, ushort(lead0));
+    \\        const uint h0 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m && b == b0)));
+    \\        if (lane == lead0) atomic_fetch_add_explicit(&hist[bank][b0], metal::popcount(h0), metal::memory_order_relaxed);
+    \\        const uint rem = m_mask & ~h0;
+    \\        if (rem != 0u) {
+    \\          const uint lead1 = metal::ctz(rem);
+    \\          const uint b1 = metal::simd_broadcast(b, ushort(lead1));
+    \\          const uint h1 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(((rem & (1u << lane)) != 0u) && b == b1)));
+    \\          if (lane == lead1) atomic_fetch_add_explicit(&hist[bank][b1], metal::popcount(h1), metal::memory_order_relaxed);
+    \\          if (((rem & ~h1) & (1u << lane)) != 0u) atomic_fetch_add_explicit(&hist[bank][b], 1u, metal::memory_order_relaxed);
+    \\        }
     \\      }
     \\    }
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (sg == 0u) {
-    \\    uint c[8], tot = 0;
-    \\    for (int j = 0; j < 8; ++j) {
-    \\      const uint idx_b = 255u - (lane * 8u + uint(j));
-    \\      uint sum_b = 0u;
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint bk = 0u; bk < 8u; ++bk) sum_b += atomic_load_explicit(&hist[bk][idx_b], metal::memory_order_relaxed);
-    \\      c[j] = sum_b;
-    \\      tot += sum_b;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (sg == 0u) {
+    \\      uint c[8], tot = 0;
+    \\      for (int j = 0; j < 8; ++j) {
+    \\        const uint idx_b = 255u - (lane * 8u + uint(j));
+    \\        uint sum_b = 0u;
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint bk = 0u; bk < 8u; ++bk) sum_b += atomic_load_explicit(&hist[bk][idx_b], metal::memory_order_relaxed);
+    \\        c[j] = sum_b;
+    \\        tot += sum_b;
+    \\      }
+    \\      const uint before = metal::simd_prefix_exclusive_sum(tot);
+    \\      const bool mine = before < krem && before + tot >= krem;
+    \\      if (mine) {
+    \\        uint acc = before;
+    \\        int j = 0;
+    \\        for (; j < 8; ++j) { if (acc + c[j] >= krem) break; acc += c[j]; }
+    \\        t_sel[0] = prefix | (uint(255u - (lane * 8u + uint(j))) << shift);
+    \\        t_sel[1] = krem - acc;
+    \\        t_sel[2] = (acc + c[j] == krem) ? 1u : 0u;
+    \\      }
     \\    }
-    \\    const uint before = metal::simd_prefix_exclusive_sum(tot);
-    \\    const bool mine = before < krem && before + tot >= krem;
-    \\    if (mine) {
-    \\      uint acc = before;
-    \\      int j = 0;
-    \\      for (; j < 8; ++j) { if (acc + c[j] >= krem) break; acc += c[j]; }
-    \\      t_sel[0] = prefix | (uint(255u - (lane * 8u + uint(j))) << shift);
-    \\      t_sel[1] = krem - acc;
-    \\      t_sel[2] = (acc + c[j] == krem) ? 1u : 0u;
-    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    prefix = t_sel[0];
+    \\    krem = t_sel[1];
+    \\    exact_cut = t_sel[2] != 0u;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (exact_cut) break;
     \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  prefix = t_sel[0];
-    \\  krem = t_sel[1];
-    \\  exact_cut = t_sel[2] != 0u;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (exact_cut) break;
-    \\}
-    \\const int nsg = TG / 32;
-    \\const int sc = (n + nsg - 1) / nsg;
-    \\const int s0 = int(sg) * sc, s1 = metal::min(n, s0 + sc);
-    \\uint sg_gt = 0u, sg_eq = 0u;
-    \\for (int base = s0; base < s1; base += 32) {
-    \\  const int i = base + int(lane);
-    \\  const bool valid = i < s1;
-    \\  const uint key = valid ? ELEM(i) : 0u;
-    \\  const bool is_gt = valid && (exact_cut ? (key >= prefix) : (key > prefix));
-    \\  const bool is_eq = valid && !exact_cut && (key == prefix);
-    \\  sg_gt += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_gt))));
-    \\  sg_eq += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_eq))));
-    \\}
-    \\if (lane == 0u) { t_gt[sg] = sg_gt; t_eq[sg] = sg_eq; }
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\uint eq_before = 0u, pos = 0u;
-    \\for (uint g = 0u; g < sg; ++g) {
-    \\  const uint geq = t_eq[g];
-    \\  const uint gtake = eq_before >= krem ? 0u : metal::min(geq, krem - eq_before);
-    \\  eq_before += geq;
-    \\  pos += t_gt[g] + gtake;
-    \\}
-    \\const uint take_sg = eq_before >= krem ? 0u : metal::min(sg_eq, krem - eq_before);
-    \\if (sg_gt + take_sg > 0u) {
-    \\  uint taken = 0u;
+    \\  const int nsg = TG / 32;
+    \\  const int sc = (n + nsg - 1) / nsg;
+    \\  const int s0 = int(sg) * sc, s1 = metal::min(n, s0 + sc);
+    \\  uint sg_gt = 0u, sg_eq = 0u;
     \\  for (int base = s0; base < s1; base += 32) {
     \\    const int i = base + int(lane);
     \\    const bool valid = i < s1;
     \\    const uint key = valid ? ELEM(i) : 0u;
     \\    const bool is_gt = valid && (exact_cut ? (key >= prefix) : (key > prefix));
     \\    const bool is_eq = valid && !exact_cut && (key == prefix);
-    \\    const uint eq_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_eq)));
-    \\    const uint eq_before_lane = metal::popcount(eq_m & ((1u << lane) - 1u));
-    \\    const bool take_me = is_eq && (taken + eq_before_lane < take_sg);
-    \\    const bool pick = is_gt || take_me;
-    \\    const uint pk_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(pick)));
-    \\    if (pick) {
-    \\      const uint off_lane = metal::popcount(pk_m & ((1u << lane) - 1u));
-    \\      EMIT(pos + off_lane, i);
+    \\    sg_gt += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_gt))));
+    \\    sg_eq += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_eq))));
+    \\  }
+    \\  if (lane == 0u) { t_gt[sg] = sg_gt; t_eq[sg] = sg_eq; }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  uint eq_before = 0u, pos = 0u;
+    \\  for (uint g = 0u; g < sg; ++g) {
+    \\    const uint geq = t_eq[g];
+    \\    const uint gtake = eq_before >= krem ? 0u : metal::min(geq, krem - eq_before);
+    \\    eq_before += geq;
+    \\    pos += t_gt[g] + gtake;
+    \\  }
+    \\  const uint take_sg = eq_before >= krem ? 0u : metal::min(sg_eq, krem - eq_before);
+    \\  if (sg_gt + take_sg > 0u) {
+    \\    uint taken = 0u;
+    \\    for (int base = s0; base < s1; base += 32) {
+    \\      const int i = base + int(lane);
+    \\      const bool valid = i < s1;
+    \\      const uint key = valid ? ELEM(i) : 0u;
+    \\      const bool is_gt = valid && (exact_cut ? (key >= prefix) : (key > prefix));
+    \\      const bool is_eq = valid && !exact_cut && (key == prefix);
+    \\      const uint eq_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_eq)));
+    \\      const uint eq_before_lane = metal::popcount(eq_m & ((1u << lane) - 1u));
+    \\      const bool take_me = is_eq && (taken + eq_before_lane < take_sg);
+    \\      const bool pick = is_gt || take_me;
+    \\      const uint pk_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(pick)));
+    \\      if (pick) {
+    \\        const uint off_lane = metal::popcount(pk_m & ((1u << lane) - 1u));
+    \\        EMIT(pos + off_lane, i);
+    \\      }
+    \\      pos += metal::popcount(pk_m);
+    \\      taken += metal::popcount(eq_m);
     \\    }
-    \\    pos += metal::popcount(pk_m);
-    \\    taken += metal::popcount(eq_m);
     \\  }
     \\}
 ;

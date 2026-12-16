@@ -70,8 +70,11 @@ if (has_carry) {
   }
 }
 if (SINK && !has_carry) {
-  mx_s = float2(sinks[hq] * 1.44269504088896340736f);
-  sm_s = float2(1.0f);
+  const float sink_val = sinks[hq] * 1.44269504088896340736f;
+  if (metal::isfinite(sink_val)) {
+    mx_s = float2(sink_val);
+    sm_s = float2(1.0f);
+  }
 }
 
 const int NK = (k_end + BK - 1) / BK;
@@ -177,7 +180,7 @@ SUSHI_UNROLL for (short r = 0; r < 2; ++r) {
   if (qr < q_rows) {
     const long crow = (((long)bb * Hq + hq) * (long)qL + (long)(row0 + qr));
     if (is_final) {
-      const float inv = 1.0f / sm_s[r];
+      const float inv = (sm_s[r] > 0.0f) ? (1.0f / sm_s[r]) : 0.0f;
       device T* Orow = out + crow * BDV;
       SUSHI_UNROLL for (short d = 0; d < TDV; ++d) SUSHI_UNROLL for (short j = 0; j < 4; ++j)
         Orow[d * 16 + cc.x + j] = T(O[d][r * 4 + j] * inv);

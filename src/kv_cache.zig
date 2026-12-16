@@ -804,7 +804,8 @@ pub const KVCache = struct {
         // Validate whole-group affine geometry before cold preallocation or `@divExact`
         // (`proof/sdpa-kvq/KvQuantBitLayout.lean`: `group_fills_words`, `ragged_loss`).
         if (self.config.scheme != .off) {
-            if (self.config.group_size == 0 or k_dim <= 0 or v_dim <= 0) return error.TensorShape;
+            if (self.config.group_size != 32 and self.config.group_size != 64 and self.config.group_size != 128) return error.TensorShape;
+            if (k_dim <= 0 or v_dim <= 0) return error.TensorShape;
             if (!kv_quant.KVQuantConfig.supportedBits(self.config.bits)) return error.TensorShape;
             const gs: c_int = @intCast(self.config.group_size);
             if (@rem(k_dim, gs) != 0 or @rem(v_dim, gs) != 0) return error.TensorShape;
