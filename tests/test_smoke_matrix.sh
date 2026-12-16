@@ -17,7 +17,7 @@
 # an off/kv4/kv8 cell naming another is one named 400 per surface, never the override line; a cell naming the load's
 # own width runs as everywhere else.
 # Per cell: chat non-stream/stream, thinking on/off, tools, json_schema, logprobs refused, max_tokens cap, ignore_eos
-# (completions: stream == non-stream; chat: 400), 2-way concurrency, /v1/completions (an empty prompt 400s),
+# (completions: stream == non-stream; chat: bool accepted, non-bool 400), 2-way concurrency, /v1/completions (an empty prompt 400s),
 # /v1/messages (both modes), /v1/responses (both modes), /v1/models, /metrics.json. Prefix-cache reuse has its own
 # live tests (test_prefix_cache_ssd_default.sh, test_prefix_cache_mem.sh).
 set -u
@@ -158,7 +158,7 @@ print(json.dumps({"c":c,"rc":rc}))' 2>/dev/null)
     fr=$(echo "$r" | J 'd["choices"][0]["finish_reason"]')
     check "max_tokens 5: <=5 tokens, finish_reason length|stop" "$([[ ( "$fr" == length || "$fr" == stop ) && "$(echo "$r" | J 'd["usage"]["completion_tokens"]')" -le 5 ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
     # ignore_eos: a completion that would stop early runs on to max_tokens, and the stream carries the same bytes;
-    # chat refuses the field by name.
+    # chat accepts boolean ignore_eos (#892) and refuses non-boolean values with 400.
     local ie="{\"model\":\"sushi\",\"prompt\":\"$SUSHI_NONCE Q: What colour is the sky on a clear day? A:\",\"max_tokens\":48,\"temperature\":0,\"ignore_eos\":true"
     r=$(post /v1/completions "$ie}")
     check "ignore_eos: completion runs 48 tokens, finish_reason length" "$([[ "$(echo "$r" | J 'd["choices"][0]["finish_reason"]')" == length && "$(echo "$r" | J 'd["usage"]["completion_tokens"]')" == 48 ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"
@@ -173,8 +173,10 @@ for l in sys.stdin:
         t+=ch.get("text") or ""
 print(repr(t))' 2>/dev/null)
     check "ignore_eos: completion stream == non-stream bytes" "$([[ -n "$c" && "$c" == "$rc" ]] && echo 0 || echo 1)" "ns=${c:0:120} st=${rc:0:120}"
-    r=$(status /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"ignore_eos\":true}")
-    check "ignore_eos: chat refuses it with a 400" "$([[ "$r" == 400 ]] && echo 0 || echo 1)" "status=$r"
+    r=$(post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"temperature\":0,\"ignore_eos\":true}")
+    check "ignore_eos: chat accepts boolean and runs to max_tokens" "$([[ "$(echo "$r" | J 'd["choices"][0]["finish_reason"]')" == length && "$(echo "$r" | J 'd["usage"]["completion_tokens"]')" == 8 ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
+    r=$(status /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"ignore_eos\":\"true\"}")
+    check "ignore_eos: chat refuses non-bool with a 400" "$([[ "$r" == 400 ]] && echo 0 || echo 1)" "status=$r"
     # logprobs are not served: a request that asks is a 400 naming the field.
     r=$(post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"logprobs\":true,\"top_logprobs\":2}")
     check "logprobs: refused with a 400 naming the field" "$([[ "$(echo "$r" | J 'd["error"]["message"]')" == *"'logprobs'"* ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
