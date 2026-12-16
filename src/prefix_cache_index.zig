@@ -323,6 +323,14 @@ fn respellCaps(prompt_len: usize, rule: MediaRule, r_len: usize, r_vkey: u64, r_
 pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () bool) type {
     const evict = prefix_cache_evict.Ops(HotPrefixCache, restoreMoveEnabled);
     return struct {
+        /// True when SSD-first would decline `e` at `shared` tokens as a lien on the whole entry.
+        fn entryDeclinedByLien(self: *const HotPrefixCache, e: *const Entry, hybrid: bool, shared: usize, prompt_len: usize) bool {
+            if (!self.ssd_first) return false;
+            const restore_cap: usize = if (hybrid) clampLen(shared, prompt_len) else shared;
+            const deliverable = deliverableShare(e.ssm_checkpoints, hybrid, restore_cap);
+            return restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable);
+        }
+
         pub fn findBestRestorableMatch(
             self: *const HotPrefixCache,
             prompt_ids: []const u32,
@@ -365,6 +373,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 // Rank hybrid candidates by their deliverable checkpoint (`<= effective_cap`), where
                 // `effective_cap = clampLen(shared, prompt_ids.len)` applies the final-token clamp before
                 // ranking (`PrefixSoundness.hybrid_ranking_loss`, `PrefixSoundness.one_search`).
+                // Under `ssd_first`, entries declined by `restoreWouldPinEntry` deliver 0 tokens and are skipped
+                // so they cannot shadow a healthy compact RAM entry or inflate `ram_eff`/`ram_len` against SSD.
                 const effective = if (require_ssm_checkpoint) blk: {
                     const cps = e.ssm_checkpoints orelse continue;
                     const effective_cap = clampLen(shared, prompt_ids.len);
@@ -372,6 +382,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     if (highestCheckpointAtOrBelow(cps, effective_cap) != null) break :blk 0;
                     continue;
                 } else if (ringRestore(e, shared, prompt_ids.len)) |rr| rr.len else 0;
+                if (entryDeclinedByLien(self, e, require_ssm_checkpoint, shared, prompt_ids.len)) continue;
                 best.offer(i, effective, shared);
             }
             if (best.idx) |idx| return .{ .idx = idx, .shared = best.shared };

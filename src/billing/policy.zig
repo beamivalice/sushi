@@ -1352,7 +1352,7 @@ pub fn headroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, active: 
 }
 
 /// `headroomFrom` over the live readings, the lent decoder pools held off (`promisedActive`).
-pub var transfer_bytes: std.atomic.Value(u64) = .init(0);
+pub const transfer_bytes: *std.atomic.Value(u64) = bills_machine.transfer_bytes;
 
 pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();

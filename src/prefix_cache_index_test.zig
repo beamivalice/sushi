@@ -3325,3 +3325,74 @@ test "proof(CacheEvictionLedger.room_test): retainNewEntry declines cleanly at u
     try testing.expectEqual(@as(usize, 0), cache.entries.items.len);
     try testing.expectEqual(std.math.maxInt(u64), cache.current_kv_bytes);
 }
+
+// Splithunt Round-2 RED test attacking #1109 (`PrefixSoundness.hybrid_ranking_loss` & `restoreWouldPinEntry`):
+// Under `ssd_first == true`, `findBestRestorableMatch` ranks a giant lien entry (`restoreWouldPinEntry == true`,
+// which `lookupAndRestoreWithMedia` unconditionally declines to 0 tokens) by its nominal checkpoint position,
+// allowing it to outrank and shadow a smaller healthy non-lien RAM entry!
+test "splithunt2: #1109 SSD-first lien-declined RAM entry must not shadow healthy non-lien RAM entry" {
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const makeCp = struct {
+        fn build(alloc: std.mem.Allocator, pos: usize) ![]trunk_mod.SSMCheckpoint {
+            const cps = try alloc.alloc(trunk_mod.SSMCheckpoint, 1);
+            errdefer alloc.free(cps);
+            const layers = try alloc.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+            layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+            cps[0] = .{ .pos = pos, .layers = layers };
+            return cps;
+        }
+    }.build;
+
+    const min_bytes: u64 = 64 * 1024 * 1024;
+    var giant_toks: [10_000]u32 = undefined;
+    for (&giant_toks, 0..) |*tok, i| tok.* = @intCast(i + 1);
+    var prompt: [200]u32 = undefined;
+    @memcpy(prompt[0..100], giant_toks[0..100]);
+    for (prompt[100..], 0..) |*tok, i| tok.* = @intCast(900_000 + i);
+
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+    cache.ssd_first = true;
+    cache.restore_pin_min_bytes = min_bytes;
+
+    // Entry 1 (giant lien): 10,000 tokens, kv_bytes == min_bytes, cp@100 -> 100*64=6400 < 10000 -> DECLINED by restoreWouldPinEntry!
+    try cache.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &giant_toks),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = min_bytes,
+        .ssm_checkpoints = try makeCp(a, 100),
+        .ssm_bytes = 0,
+    });
+    // Entry 2 (healthy compact): 100 tokens, kv_bytes == 1 MiB < min_bytes, cp@96 -> fully deliverable!
+    try cache.entries.append(a, .{
+        .id = 2,
+        .tokens = try a.dupe(u32, giant_toks[0..100]),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 2,
+        .quant_config = dense,
+        .kv_bytes = 1024 * 1024,
+        .ssm_checkpoints = try makeCp(a, 96),
+        .ssm_bytes = 0,
+    });
+
+    // `findBestRestorableMatch` must pick deliverable Entry 2 (cp@96), NOT lien-declined Entry 1 (cp@100 -> 0 delivered)!
+    const m = cache.findBestRestorableMatch(&prompt, false, 0, null, &.{}, dense, true, null) orelse return error.TestExpectedMatch;
+    try testing.expectEqual(@as(u64, 2), cache.entries.items[m.idx].id);
+    // And `restoreEntry` must credit healthy Entry 2 instead of returning 0 due to Entry 1 shadowing it!
+    const rm = cache.restoreEntry(&prompt, .{
+        .has_tools = false,
+        .vision_key = 0,
+        .media_start = null,
+        .media_chain = &.{},
+        .quant_config = dense,
+        .require_ssm_checkpoint = true,
+    });
+    try testing.expectEqual(@as(u64, 2), rm.id);
+    try testing.expectEqual(@as(u64, 100), rm.tokens);
+}

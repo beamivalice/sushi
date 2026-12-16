@@ -578,7 +578,7 @@ pub fn ssmRestoreWith(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s
     if (dst.group) |g| {
         errdefer {
             clearRestoredEntry(dst, hooks);
-            ssmDetachFromGroup(dst[0..1]);
+            ssmDetachEntryGroup(dst, g);
         }
         try ssmPatchGroupRow(
             s,
@@ -791,6 +791,9 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
             }
         }
     }
+    // Detach the entire owning group slot if any mutation or group-row patch fails so `entries[0].member_gen`
+    // cannot remain valid while a layer >= 1 row was half-patched or left stale against earlier rolled-back layers.
+    errdefer if (entry.group) |g| ssmDetachEntryGroup(entry, g);
     // Per-request aux state beside the recurrent pair. PLE layer: the conv
     // window + token history slice at 1+accepted (same shape as conv_state
     // below). Attention layer: arch-owned aux history rollback via `hooks`.
@@ -987,7 +990,6 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
         patch_conv = true;
     }
     if (entry.group) |g| {
-        errdefer ssmDetachFromGroup(entry[0..1]);
         try ssmPatchGroupRow(s, g, entry.group_row, entry.group_layer, entry.conv_state, entry.ssm_state, entry.aux_state, .{
             .conv = patch_conv,
             .ssm = patch_ssm,
@@ -1021,6 +1023,17 @@ pub fn ssmDetachFromGroup(entries: []SSMCacheEntry) void {
         e.group_layer = 0;
     }
     ssmBumpMemberGenEntries(entries);
+}
+
+/// Detaches the entire slot owning `entry` from `g` (`g.member_entries[entry.group_row]` when present,
+/// falling back to `entry[0..1]`), ensuring `entries[0].member_gen` is always invalidated on per-layer
+/// rollback/restore failures so `PersistentSsmGroup.matches()` never trusts a half-patched row.
+fn ssmDetachEntryGroup(entry: *SSMCacheEntry, g: *const PersistentSsmGroup) void {
+    const row: usize = entry.group_row;
+    if (row < g.member_entries.len and g.member_entries[row].len > 0) {
+        ssmDetachFromGroup(g.member_entries[row]);
+    }
+    if (entry.group != null) ssmDetachFromGroup(entry[0..1]);
 }
 
 const SsmPatchFields = packed struct {
@@ -2277,4 +2290,98 @@ test "splithunt #1108: restoreSsmCheckpoint detaches live group when layer 0 fai
     try testing.expect(mlx.latchingFaultFiredForTest());
     // Must detach from the live group so the half-patched row (new conv + stale ssm) cannot remain bound!
     try testing.expect(dst[0].group == null);
+}
+
+// Splithunt Round-2 RED test attacking #1118 (`ssmRollbackFromCaptureWith` errdefer + `PersistentSsmGroup.matches`):
+// `PersistentSsmGroup.matches(ctxs)` and `ssmMembersFromCtxs` ONLY inspect `entries[0].member_gen`.
+// When a multi-layer slot (`entries.len >= 2`) runs per-layer `ssmRollbackFromCapture` (as in
+// `Generator.rollbackSsmFromCapture`) and layer 1 faults mid-`ssmPatchGroupRow` (conv patched, ssm patch fails),
+// #1118's `errdefer ssmDetachFromGroup(entry[0..1])` only detaches `entries[1]` — leaving `entries[0].group == &group`
+// and `entries[0].member_gen` untouched, so `group.matches(&ctxs)` STILL returns true and silently reuses the
+// corrupted half-patched layer-1 group row on the next batched decode tick!
+test "splithunt2: #1118 ssmRollbackFromCapture on layer > 0 must detach whole PersistentSsmGroup and invalidate matches()" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const old_conv = [_]f32{ 1.0, 2.0, 10.0, 20.0 }; // [2, 1, 2]
+    const old_ssm = [_]f32{ 3.0, 4.0, 30.0, 40.0 }; // [2, 1, 1, 2]
+    var glayers = [_]SSMCacheEntry{
+        .{
+            .conv_state = mlx.mlx_array_new_data(&old_conv, &[_]c_int{ 2, 1, 2 }, 3, .float32),
+            .ssm_state = mlx.mlx_array_new_data(&old_ssm, &[_]c_int{ 2, 1, 1, 2 }, 4, .float32),
+            .initialized = true,
+        },
+        .{
+            .conv_state = mlx.mlx_array_new_data(&old_conv, &[_]c_int{ 2, 1, 2 }, 3, .float32),
+            .ssm_state = mlx.mlx_array_new_data(&old_ssm, &[_]c_int{ 2, 1, 1, 2 }, 4, .float32),
+            .initialized = true,
+        },
+    };
+    defer for (&glayers) |*gl| {
+        _ = mlx.mlx_array_free(gl.conv_state);
+        _ = mlx.mlx_array_free(gl.ssm_state);
+    };
+
+    // Build 2-layer slot entries with valid capture tensors (`verify_len = 2`, `accepted = 0`, `km1 = 1`).
+    const cap_conv = [_]f32{ 1.0, 2.0, 99.0, 88.0, 77.0, 66.0 }; // [1, km1+T=3, 2]
+    const cap_ssm = [_]f32{ 55.0, 44.0 }; // [T-1=1, 1, 1, 1, 2]
+    var entries = [_]SSMCacheEntry{
+        .{
+            .conv_state = mlx.mlx_array_new_data(&[_]f32{ 1.0, 2.0 }, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+            .ssm_state = mlx.mlx_array_new_data(&[_]f32{ 3.0, 4.0 }, &[_]c_int{ 1, 1, 1, 2 }, 4, .float32),
+            .spec_conv_input = mlx.mlx_array_new_data(&cap_conv, &[_]c_int{ 1, 3, 2 }, 3, .float32),
+            .spec_state_seq = mlx.mlx_array_new_data(&cap_ssm, &[_]c_int{ 1, 1, 1, 1, 2 }, 5, .float32),
+            .initialized = true,
+            .member_gen = 42,
+        },
+        .{
+            .conv_state = mlx.mlx_array_new_data(&[_]f32{ 1.0, 2.0 }, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+            .ssm_state = mlx.mlx_array_new_data(&[_]f32{ 3.0, 4.0 }, &[_]c_int{ 1, 1, 1, 2 }, 4, .float32),
+            .spec_conv_input = mlx.mlx_array_new_data(&cap_conv, &[_]c_int{ 1, 3, 2 }, 3, .float32),
+            .spec_state_seq = mlx.mlx_array_new_data(&cap_ssm, &[_]c_int{ 1, 1, 1, 1, 2 }, 5, .float32),
+            .initialized = true,
+            .member_gen = 42,
+        },
+    };
+    defer for (&entries) |*e| {
+        if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        ssmFreeSpecCapture(e);
+    };
+
+    var keys = [_]usize{@intFromPtr(entries[0..].ptr)};
+    var gens = [_]u64{42};
+    var member_entries = [_][]SSMCacheEntry{entries[0..]};
+    var group: PersistentSsmGroup = .{
+        .n = 1,
+        .keys = &keys,
+        .gens = &gens,
+        .member_entries = &member_entries,
+        .layers = &glayers,
+        .live = true,
+    };
+    for (&entries, 0..) |*e, li| {
+        e.group = &group;
+        e.group_row = 0;
+        e.group_layer = @intCast(li);
+    }
+
+    const StubCtx = struct { ssm_entries: ?[]SSMCacheEntry };
+    const ctxs = [_]StubCtx{.{ .ssm_entries = entries[0..] }};
+    try testing.expect(group.matches(&ctxs));
+
+    // Layer 0 succeeds cleanly (5 checked MLX ops: slice ssm, reshape ssm, slice conv, patch group conv, patch group ssm).
+    try ssmRollbackFromCapture(&entries[0], 0, 2, cpu);
+
+    // Layer 1 faults on its 5th checked MLX call (patch group ssm) AFTER patching group.layers[1].conv_state!
+    mlx.armLatchingFaultForTest(5);
+    defer mlx.armLatchingFaultForTest(0);
+    defer mlx.dropLatchedErrorUnless(false);
+
+    try testing.expectError(error.MlxError, ssmRollbackFromCapture(&entries[1], 0, 2, cpu));
+    try testing.expect(mlx.latchingFaultFiredForTest());
+    // Layer 1 detached itself, but `group.matches(&ctxs)` and `entries[0].group` MUST NOT stay valid/attached!
+    try testing.expect(entries[1].group == null);
+    try testing.expect(!group.matches(&ctxs));
+    try testing.expect(entries[0].group == null);
 }

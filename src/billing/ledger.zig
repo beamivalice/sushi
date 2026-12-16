@@ -176,7 +176,7 @@ pub const Ledger = struct {
         const limit = l.mut.limit.load(.monotonic);
         var have = l.mut.total.load(.monotonic);
         for (items) |it| {
-            if (it[1] > limit -| have) {
+            if (have > limit or it[1] > limit - have) {
                 if (refused) |out| out.* = .{ .line = it[0], .asked = it[1], .committed = have, .budget = limit };
                 return error.OverBudget;
             }

@@ -78,6 +78,13 @@ pub fn parseWiredMarginGib(raw: []const u8) error{InvalidWiredMargin}!u64 {
 var gpu_floor_bytes_storage = std.atomic.Value(u64).init(0);
 pub const gpu_floor_bytes: *std.atomic.Value(u64) = &gpu_floor_bytes_storage;
 
+/// Bytes reserved for active cache-transfer staging outside any model's static ledger.
+/// Hosted here (rank 1) so `RawMemoryReadings`/`FitReadings`/`preflightAvailableNow`,
+/// `policy.transferHeadroomNow`/`admissionAvailableFor`, and `static_bill.othersBytes`
+/// all deduct the exact same reservation counter without double-lending or DAG cycles.
+var transfer_bytes_storage: std.atomic.Value(u64) = .init(0);
+pub const transfer_bytes: *std.atomic.Value(u64) = &transfer_bytes_storage;
+
 /// What the bill may still be wrong by once the floor is planned, including sushi's own non-MLX
 /// Metal objects that arrive after the startup reading.
 pub const GPU_FLOOR_SLACK_BYTES: u64 = 512 << 20;
@@ -511,6 +518,7 @@ pub const RawMemoryReadings = struct {
     cache: u64 = 0,
     unseen: u64 = 0,
     lent: u64 = 0,
+    transfer: u64 = 0,
     os_free: u64 = 0,
     proc_free: u64 = 0,
 
@@ -521,6 +529,7 @@ pub const RawMemoryReadings = struct {
             .cache = gpu_mem.cacheBytes(),
             .unseen = ledger_mod.unseenBeside(null),
             .lent = gpu_mem.lentBytes(),
+            .transfer = transfer_bytes.load(.acquire),
             .os_free = metrics.getAvailableMemBytes(),
             .proc_free = metrics.getProcAvailableMemBytes(),
         };
@@ -528,12 +537,13 @@ pub const RawMemoryReadings = struct {
 
     /// Projects `FitReadings` once ready ledger donors cede `cedable` bytes above their seal floors (D90 amendment).
     /// Idle room (`<= unseen`) reduces `unseen`; excess (`cedable -| unseen`) reclaims flushed donor parked pages.
+    /// Active cache-transfer staging (`transfer`) cannot be ceded by ledger donors, so it stays reserved on top.
     pub fn project(raw: RawMemoryReadings, cedable: u64) FitReadings {
         const parked_reclaim = cedable -| raw.unseen;
-        const held = raw.lent +| (raw.unseen -| cedable);
+        const held = raw.lent +| (raw.unseen -| cedable) +| raw.transfer;
         return .{
             .ceiling = raw.ceiling,
-            .active = raw.promised_active -| cedable,
+            .active = (raw.promised_active -| cedable) +| raw.transfer,
             .cache = raw.cache,
             .free = if (raw.os_free > 0) (raw.os_free +| parked_reclaim) -| held else 0,
             .proc_free = if (raw.proc_free > 0) (raw.proc_free +| parked_reclaim) -| held else 0,
@@ -545,20 +555,21 @@ pub const RawMemoryReadings = struct {
     /// Exact unsigned bytes donors must cede so every active GPU/RAM bound (plus `extra_others` such as
     /// `mlx_cache + engine_before.held.free` for `static_bill.budgetFor`) leaves `>= target`.
     pub fn cedeShortfall(raw: RawMemoryReadings, target: u64, extra_others: u64) u64 {
+        const active_now = raw.promised_active +| raw.transfer;
         var need: u64 = 0;
         if (raw.ceiling.working_set > 0) {
-            need = @max(need, (raw.promised_active +| target) -| raw.ceiling.working_set);
+            need = @max(need, (active_now +| target) -| raw.ceiling.working_set);
         }
         if (raw.ceiling.floor()) |f| {
-            need = @max(need, (raw.promised_active +| target) -| f);
+            need = @max(need, (active_now +| target) -| f);
         }
         if (extra_others > 0) {
             const plan_ceil = raw.ceiling.planning();
             if (plan_ceil > 0) {
-                need = @max(need, (raw.promised_active +| extra_others +| target) -| plan_ceil);
+                need = @max(need, (active_now +| extra_others +| target) -| plan_ceil);
             }
         }
-        const held_now = raw.lent +| raw.unseen;
+        const held_now = raw.lent +| raw.unseen +| raw.transfer;
         if (raw.proc_free > 0) {
             need = @max(need, (held_now +| target) -| raw.proc_free);
         } else if (raw.os_free > 0) {

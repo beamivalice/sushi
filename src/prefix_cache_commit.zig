@@ -953,17 +953,16 @@ fn thinUnlimitedByStrideBuckets(
         const limit: usize = if (b == last_bucket) 2 else 1;
         var run_len = j - i;
         while (run_len > limit) : (run_len -= 1) {
-            // Preserve a sole QSA-bank carrier inside this bucket; otherwise drop the oldest in the bucket
-            // so the newest `limit` checkpoints survive (maximizing shared prefix reuse).
+            // Preserve the newest QSA-bank carrier inside this bucket even when an older superseded
+            // bank still sits in an earlier bucket (prior to `keepOnlyLatestQsaHistory`); otherwise
+            // drop the oldest in the bucket so the newest `limit` checkpoints survive.
             var bank_idx: ?usize = null;
-            var bank_count: usize = 0;
             for (merged.items, 0..) |*cp, mi| {
                 if (checkpointHasQsaPooled(cp)) {
                     bank_idx = mi;
-                    bank_count += 1;
                 }
             }
-            const drop: usize = if (bank_count == 1 and bank_idx.? == i) i + 1 else i;
+            const drop: usize = if (bank_idx != null and bank_idx.? == i) i + 1 else i;
             var dropped = merged.orderedRemove(drop);
             dropped.deinit(allocator);
         }
@@ -984,18 +983,17 @@ fn thinCheckpointList(
         return;
     }
     while (ssm_checkpoint_max > 0 and merged.items.len > ssm_checkpoint_max) {
-        // Protect a sole QSA-bank carrier from interior thinning; if it must be dropped, slice its bank below.
+        // Protect the newest QSA-bank carrier from interior thinning (even when an older superseded
+        // bank sits earlier in `merged`); if it must still be dropped, slice its bank onto `drop - 1`.
         var bank_idx: ?usize = null;
-        var bank_count: usize = 0;
         for (merged.items, 0..) |*cp, mi| {
             if (checkpointHasQsaPooled(cp)) {
                 bank_idx = mi;
-                bank_count += 1;
             }
         }
-        const protect: ?usize = if (bank_count == 1) bank_idx else null;
+        const protect: ?usize = bank_idx;
         const drop = trunk_mod.ssmCheckpointDropIndex(merged.items, cp_thin, protect);
-        if (checkpointHasQsaPooled(&merged.items[drop]) and bank_count == 1 and drop > 0) {
+        if (bank_idx != null and drop == bank_idx.? and drop > 0 and !checkpointHasQsaPooled(&merged.items[drop - 1])) {
             sliceQsaHistoryOntoCheckpoint(&merged.items[drop - 1], &merged.items[drop], merged.items[drop - 1].pos, types.arraysStream(arrays_on)) catch |err| {
                 log.warn("  [hot-cache] checkpoint merge thinning dropped QSA history: {s}\n", .{@errorName(err)});
             };

@@ -972,3 +972,65 @@ test "LoadTransaction: skips ceding from donors past rollback table capacity (16
     }
     try testing.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
 }
+
+test "cedeDonorsToFit deducts active transfer_bytes exactly once" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const GiB: u64 = 1 << 30;
+    const status = @import("../status.zig");
+
+    const prev_wired = bills_machine.wired_limit_mb_override.*;
+    const prev_ceil = bills_machine.static_ceiling_override.*;
+    const prev_avail = status.available_mem_override;
+    const prev_active = gpu_mem.active_bytes_override;
+    const prev_cache = gpu_mem.cache_bytes_override;
+    const prev_transfer = bills_machine.transfer_bytes.swap(0, .acq_rel);
+    defer {
+        bills_machine.wired_limit_mb_override.* = prev_wired;
+        bills_machine.static_ceiling_override.* = prev_ceil;
+        status.available_mem_override = prev_avail;
+        gpu_mem.active_bytes_override = prev_active;
+        gpu_mem.cache_bytes_override = prev_cache;
+        bills_machine.transfer_bytes.store(prev_transfer, .release);
+    }
+
+    bills_machine.wired_limit_mb_override.* = 0;
+    bills_machine.static_ceiling_override.* = 96 * GiB;
+    status.available_mem_override = 128 * GiB;
+    gpu_mem.active_bytes_override = 40 * GiB;
+    gpu_mem.cache_bytes_override = 0;
+
+    const reg = try ModelRegistry.init(a, io, null, 4, 0, null);
+    defer reg.deinit();
+
+    const donor_entry = try reg.registerStub("donor", "/tmp/donor", 40 * GiB);
+    var donor_cfg: ModelConfig = .{};
+    var donor_ledger: ledger_mod.Ledger = .{};
+    defer {
+        donor_entry.config = null;
+        donor_ledger.letGo();
+    }
+    const terms: ledger_mod.RequestTerms = .{ .per_token = 1, .fixed = 1 };
+    donor_ledger.terms = terms;
+    donor_ledger.setBudget(60 * GiB);
+    try donor_ledger.reserve(.weights, 40 * GiB, null);
+    donor_ledger.context.store(ledger_mod.contextFor(20 * GiB, terms, 4), .release);
+    donor_ledger.sealFloor(40 * GiB, 4, 4, 40 * GiB);
+    donor_ledger.holdWhole(40 * GiB);
+    donor_cfg.static_ledger = &donor_ledger;
+    donor_entry.config = &donor_cfg;
+    reg.mutex.lockUncancelable(io);
+    reg.markReadyLocked(donor_entry, 40 * GiB);
+    reg.mutex.unlock(io);
+
+    // 96 GiB ceiling - 60 GiB donor - 12 GiB transfer_bytes = 24 GiB available before cede.
+    // Requesting 36 GiB target must cede exactly 12 GiB (not 0 and not 24 GiB).
+    bills_machine.transfer_bytes.store(12 * GiB, .release);
+    var in_cfg: ModelConfig = .{};
+    var txn = LoadTransaction.init(a, &in_cfg, false);
+    defer txn.rollback();
+
+    const ceded = cedeDonorsToFit(a, reg, "incoming", &txn, &in_cfg, false, 36 * GiB, 36 * GiB, false, null);
+    try testing.expect(ceded);
+    try testing.expectEqual(48 * GiB, donor_ledger.budget());
+}
