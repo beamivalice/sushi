@@ -5293,3 +5293,52 @@ test "splithunt3: dsv41 NAX & fused attention kernels (attnFused/attnNax/attnDec
         for (got_ds) |v| try testing.expect(std.math.isFinite(v));
     }
 }
+
+test "dsv41 attnDecodeSplit: non-finite per-key score does not poison other keys in the same simdgroup" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    const D: usize = 64;
+    const nw: usize = 32;
+    var q_h: [D]f32 = @splat(0.0);
+    q_h[0] = -1.0e20;
+    const sink_h = [_]f32{-50.0};
+
+    // Row 0 overflows dot * scale to -Inf (or +Inf) in sg 0; row 8 (also sg 0 for splits=1 and splits=2)
+    // has finite score 0 and value 1.0 on dims 1..D, while all other rows have score -50 and value 0.
+    for ([_]f32{ 1.0e20, -1.0e20 }) |bad_k0| {
+        var ring_h: [nw * D]f32 = @splat(0.0);
+        for (0..nw) |t| ring_h[t * D] = 5.0e-19;
+        ring_h[0] = bad_k0;
+        ring_h[8 * D] = 0.0;
+        for (1..D) |d| ring_h[8 * D + d] = 1.0;
+
+        for ([_]bool{ false, true }) |own| {
+            mlx.engine.enabled = own;
+            const s = if (own) mlx.engine.stream() else mlx.gpuStream();
+            const scope = mlx.engine.enter(s);
+            defer scope.end();
+            var sc = Scope.plain(testing.allocator, s);
+            defer sc.deinit();
+
+            const q = try sc.floats(&q_h, &.{ 1, 1, ci(D) });
+            const ring = try sc.floats(&ring_h, &.{ ci(nw), ci(D) });
+            const sink = try sc.floats(&sink_h, &.{ 1, 1, 1 });
+            for ([_]usize{ 1, 2 }) |splits| {
+                const out = try kernels.attnDecodeSplit(&sc, .{
+                    .q = q,
+                    .ring = ring,
+                    .sink = sink,
+                    .p0 = nw - 1,
+                    .window = nw,
+                    .scale = 1.0,
+                    .out_dt = .float32,
+                }, splits);
+                const got = try hostOf(&sc, out);
+                for (got) |v| try testing.expect(std.math.isFinite(v));
+                try testing.expectApproxEqAbs(@as(f32, 1.0), got[1], 1e-3);
+            }
+        }
+    }
+}
