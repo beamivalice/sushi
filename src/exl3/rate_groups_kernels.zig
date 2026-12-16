@@ -1356,7 +1356,7 @@ fn i8QuantStore4(
 
 /// One bf16 element of a pre-scaled (`2^64` up) block as `i8Load4Block` builds it, from raw bits `u` and `a = u & 0x7fff`.
 fn bf16PreScaled(comptime u: []const u8, comptime a: []const u8) []const u8 {
-    return "((" ++ a ++ " == 0u) ? 0.0f : ((" ++ a ++ " < 0x0080u) ? (((" ++ u ++ " & 0x8000u) ? -1.0f : 1.0f) * float(" ++ a ++ ") * 0x1.0p-69f) : as_type<float>(((" ++ u ++ " & 0x8000u) << 16u) | ((" ++ a ++ " + 0x2000u) << 16u))))";
+    return "((" ++ a ++ " == 0u) ? 0.0f : ((" ++ a ++ " < 0x0080u) ? (((" ++ u ++ " & 0x8000u) ? -1.0f : 1.0f) * float(" ++ a ++ ") * 0x1.0p-69f) : as_type<float>((" ++ u ++ " + 0x2000u) << 16u)))";
 }
 
 /// `PREFILL_PAIR_PREP_I8_BASE` with a PSO-specialized token-order arm (`TOPK >= 65536`, as `PREFILL_PAIR_PREP_SOURCE`):

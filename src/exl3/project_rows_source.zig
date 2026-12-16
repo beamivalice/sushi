@@ -291,7 +291,7 @@ fn rowsKLoop() []const u8 {
             \\      float2 wd[2][4];
             \\      for (uint o = 0u; o < 2u; o++) {
             \\        for (uint p = 0u; p < 4u; p++) {
-            \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
+            \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u]));
             \\          wd[o][p] = exl3_decode2(cw);
             \\        }
             \\      }
@@ -447,7 +447,7 @@ const ROWS_SMAT_BODY: [:0]const u8 =
     \\        SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
     \\          simdgroup_matrix<half, 8, 8> a[2][2];
     \\          SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
-    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][t], sh[2u * j]), exl3_lane_word(merged[u][t], sh[2u * j + 1u])) & uint2(EXL3_WIN_MASK_N(N));
+    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][t], sh[2u * j]), exl3_lane_word(merged[u][t], sh[2u * j + 1u]));
     \\            const half2 w = exl3_mma_pairh(cw);
     \\            a[j >> 1u][j & 1u].thread_elements()[0] = w.x;
     \\            a[j >> 1u][j & 1u].thread_elements()[1] = w.y;
