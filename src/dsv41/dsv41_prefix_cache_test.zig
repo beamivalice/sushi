@@ -2828,7 +2828,8 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
     sch.registry.default_id = "model-a";
     sch.registry.default_source = .explicit;
     model_a.config = &cfg;
-    model_a.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
+    trunk.arch = .dsv41;
+    model_a.handle = @import("../arch/handle.zig").handleOf(&trunk);
     model_a.prefix_cache = pc.HotPrefixCache.initWithMem(testing.allocator, 0, 0);
     defer {
         if (model_a.prefix_cache) |*hc| hc.deinit();

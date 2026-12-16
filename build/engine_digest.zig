@@ -575,9 +575,9 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 // value (e.g. a parsed tile size) must be hashed until the module is re-audited.
 const embedded_metal = [_]struct { []const u8, []const u8 }{
     .{ "exl3/project_rows_source.zig", "42cf9381a05afe33f14ab6c8b3b7b357bafc6d56fcc8318c2cce460f14b138ca" },
-    .{ "exl3/kernels_source_i8.zig", "5b5f3c3d51a78b45942a85292be055d95ce0d01576409189149a1566df78b24d" },
-    .{ "exl3/rate_groups_kernels.zig", "b9826b1d8dcabe366f20223890a9d0fe427c3145e472882742a965090e548e19" },
-    .{ "tensor/metallib_exl3_rg.zig", "d2e3f50478284d008119d7f24783b50a45d3493fd3b2177116e2613654d997f4" },
+    .{ "exl3/kernels_source_i8.zig", "6d8f4001e4044dc7622ccef2c52d4e983a44fb7c92f3ef09d0848500a0772394" },
+    .{ "exl3/rate_groups_kernels.zig", "e00d99fcdec8558c10eb5dadcad169e10c4cacd82c989e3bce81602cf10fe3c4" },
+    .{ "tensor/metallib_exl3_rg.zig", "9c682d36830a2ec9311479b4a13d7e89fb7099818e3c36829727b6e397d02973" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {

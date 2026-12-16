@@ -281,12 +281,13 @@ test "dsv41 pipelines: a load with no manifest writes one with the wide chunks' 
     try testing.expect(m.state_only_used > state_only);
     mlx.engine.seal(true);
     defer mlx.engine.seal(false);
+    const late_full = mlx.engine.latePipelines();
     const warmed = try served.tokens();
     defer testing.allocator.free(warmed);
 
     var prompt: [97]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = served.ids[(i * 5 + 3) % served.ids.len];
-    const late_full = mlx.engine.latePipelines();
+    try testing.expectEqual(late_full, mlx.engine.latePipelines());
     const streams_full = dsv41_mla.indexStreams();
     // The fixture's context is under one served tile of keys: the smallest tile makes its second chunk span two.
     m.index_stream_tile = dsv41_mla.indexStreamTileMin(&m.cfg, m.act);

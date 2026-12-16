@@ -391,8 +391,8 @@ pub fn qsaSparseAttnWith(
     return splitAttnWith(s, q_rope, kv_view, blocks, ratio, attn_scale, adaptive_nsplit);
 }
 
-pub fn qsaDenseQuantAttnWith(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVView, scale: f32, adaptive_nsplit: bool) !?mlx.mlx_array {
-    if (!view.has_quant_triple or qwen4Standin().attn_sdpa) return null;
+pub fn qsaDenseAttnWith(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVView, scale: f32, adaptive_nsplit: bool) !?mlx.mlx_array {
+    if (qwen4Standin().attn_sdpa) return null;
     return splitAttnWith(s, q, view, .{}, 1, scale, adaptive_nsplit);
 }
 
@@ -438,6 +438,8 @@ fn splitAttnWith(
     const h_kv = ks[1];
     const kv = ks[2];
     if (h_kv <= 0 or kv < seq_len or vs[1] != h_kv or vs[2] != kv or @rem(qs[1], h_kv) != 0) return null;
+    // A slot must reduce the same tiles when it runs alone as when it joins a BF16 batch.
+    if (!quant and !sparse and (qs[1] <= 0 or !bf16SlotsServe(@intCast(qs[1]), @intCast(h_kv), seq_len))) return null;
     const gqa = @divExact(qs[1], h_kv);
     if (gqa <= 0 or gqa > 64) return null;
     if (quant) {
@@ -1361,7 +1363,7 @@ pub fn qsaAlignedSparseAttnWith(s: mlx.mlx_stream, q: mlx.mlx_array, view: *Dens
         }
         const qr = try sliceAttentionSeq(s, q, 0, cut);
         defer _ = mlx.mlx_array_free(qr);
-        if (try qsaDenseQuantAttnWith(s, qr, &prefix.view, scale, adaptive_nsplit)) |out| {
+        if (try qsaDenseAttnWith(s, qr, &prefix.view, scale, adaptive_nsplit)) |out| {
             parts[0] = out;
             count = 1;
         }
@@ -1373,6 +1375,13 @@ pub fn qsaAlignedSparseAttnWith(s: mlx.mlx_stream, q: mlx.mlx_array, view: *Dens
         defer _ = mlx.mlx_array_free(qr);
         var prefix = try KvPrefixView.init(s, view.*, length - width + row + 1);
         defer prefix.deinit();
+        if (!view.has_quant_triple) {
+            if (try qsaDenseAttnWith(s, qr, &prefix.view, scale, adaptive_nsplit)) |out| {
+                parts[count] = out;
+                count += 1;
+                continue;
+            }
+        }
         parts[count] = mlx.mlx_array_new();
         count += 1;
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&parts[count - 1], qr, prefix.view.k, prefix.view.v, scale, "", .{ .ctx = null }, .{ .ctx = null }, false, s));
@@ -1430,7 +1439,7 @@ pub fn qsaBatchedSlotsAttn(
     return splitSlotsWith(s, q_rope, views, blocks, ratio, attn_scale, adaptive_nsplit);
 }
 
-pub fn qsaDenseQuantAttnBatchedWith(s: mlx.mlx_stream, q: mlx.mlx_array, views: []DenseKVView, scale: f32, adaptive_nsplit: bool) !?mlx.mlx_array {
+pub fn qsaDenseAttnBatchedWith(s: mlx.mlx_stream, q: mlx.mlx_array, views: []DenseKVView, scale: f32, adaptive_nsplit: bool) !?mlx.mlx_array {
     if (qwen4Standin().attn_sdpa) return null;
     return splitSlotsWith(s, q, views, &.{}, 1, scale, adaptive_nsplit);
 }
@@ -1640,7 +1649,7 @@ pub fn qsaBatchedGatherAttnWith(
         }
         const q = if (first == 0 and end == n) q_rope else chunk;
         const result = if (all_dense)
-            try qsaDenseQuantAttnBatchedWith(s, q, views[first..end], attn_scale, adaptive_nsplit)
+            try qsaDenseAttnBatchedWith(s, q, views[first..end], attn_scale, adaptive_nsplit)
         else
             try qsaBatchedSlotsAttn(s, q, views[first..end], blocks[first..end], ratio, attn_scale, adaptive_nsplit);
         const out = result orelse break;
@@ -1672,8 +1681,8 @@ pub fn qsaBatchedGatherAttnWith(
             s,
         ));
         var gathered: ?mlx.mlx_array = null;
-        if (blk.ctx == null and slot_mask.ctx == null and seq_len < FUSED256_MIN_Q_LEN) {
-            if (try qsaDenseQuantAttnWith(s, q_slot, kv_view, attn_scale, adaptive_nsplit)) |out| {
+        if (blk.ctx == null and slot_mask.ctx == null and seq_len < FUSED256_MIN_Q_LEN and (kv_view.has_quant_triple or allow_bf16_slots)) {
+            if (try qsaDenseAttnWith(s, q_slot, kv_view, attn_scale, adaptive_nsplit)) |out| {
                 outs[oi] = out;
                 built += 1;
                 if (out_arms.len == n) out_arms[i] = .mask;
@@ -4162,7 +4171,7 @@ test "QSA verify preserves serial arithmetic across the sparse budget boundary" 
     const width: c_int = 8;
     const length: c_int = 71;
     var random = std.Random.DefaultPrng.init(0xb0d9e7);
-    for ([_]KVQuantConfig{ KVQuantConfig.dense, KVQuantConfig.affine(8) }) |config| {
+    for ([_]KVQuantConfig{ KVQuantConfig.dense, KVQuantConfig.affine(8), KVQuantConfig.dense }, [_]c_int{ 24, 24, 8 }) |config, heads| {
         var cache = try KVCache.initWithConfig(a, 1, config);
         defer cache.deinit();
         cache.bound(test_request_end);
@@ -4172,7 +4181,7 @@ test "QSA verify preserves serial arithmetic across the sparse budget boundary" 
         defer _ = mlx.mlx_array_free(vd);
         var view = try qsaAttnCacheFixture(a, s, kd, vd, length, 32, config, &cache);
         defer view.deinit();
-        const q = try qkvIdentityArray(s, 24, width, 256, 0.31, .bfloat16);
+        const q = try qkvIdentityArray(s, heads, width, 256, 0.31, .bfloat16);
         defer _ = mlx.mlx_array_free(q);
         const bh = try qsaVerifyBlocksHost(a, random.random(), width, length, budget / ratio, ratio);
         defer a.free(bh);
@@ -4192,9 +4201,9 @@ test "QSA verify preserves serial arithmetic across the sparse budget boundary" 
             try mlx.check(mlx.mlx_slice(&br, blocks, &[_]c_int{ 0, row, 0 }, 3, &[_]c_int{ 1, row + 1, budget / ratio }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             var serial = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(serial);
-            if (length_r <= budget + ratio - 1 and prefix.view.has_quant_triple) {
+            if (length_r <= budget + ratio - 1 and (prefix.view.has_quant_triple or heads == 24)) {
                 _ = mlx.mlx_array_free(serial);
-                serial = (try qsaDenseQuantAttnWith(s, qr, &prefix.view, 1.0 / 16.0, false)) orelse return error.SplitKDeclined;
+                serial = (try qsaDenseAttnWith(s, qr, &prefix.view, 1.0 / 16.0, false)) orelse return error.SplitKDeclined;
             } else if (length_r <= budget + ratio - 1) {
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&serial, qr, prefix.view.k, prefix.view.v, 1.0 / 16.0, "", .{ .ctx = null }, .{ .ctx = null }, false, s));
             } else {
@@ -4399,10 +4408,10 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
                 defer _ = mlx.mlx_array_free(out);
                 try mlx.check(mlx.mlx_array_eval(out));
                 if (test_widths[i] >= FUSED256_MIN_Q_LEN) continue;
-                const dense = (try qsaDenseQuantAttnWith(s, qws[i], &view4, 1.0 / 16.0, adaptive)) orelse return error.QsaDeclined;
+                const dense = (try qsaDenseAttnWith(s, qws[i], &view4, 1.0 / 16.0, adaptive)) orelse return error.QsaDeclined;
                 defer _ = mlx.mlx_array_free(dense);
                 try mlx.check(mlx.mlx_array_eval(dense));
-                const batch = (try qsaDenseQuantAttnBatchedWith(s, stacked[i], &views4, 1.0 / 16.0, adaptive)) orelse return error.SlotsDeclined;
+                const batch = (try qsaDenseAttnBatchedWith(s, stacked[i], &views4, 1.0 / 16.0, adaptive)) orelse return error.SlotsDeclined;
                 defer _ = mlx.mlx_array_free(batch);
                 try mlx.check(mlx.mlx_array_eval(batch));
             }

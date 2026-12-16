@@ -1556,8 +1556,9 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     // TP-sharded resident banks (`inter_lo != null` / `inter_stride != 0`) keep unsharded
     // `[experts, inter_stride]` scale arrays; `midLoraStageFor` lacks resident scale indexing.
     if (valid_lora != null and (rb.inter_lo != null or rb.inter_stride != 0)) return null;
-    if ((dp.routed_nax_i8 or dp.routed_nax_prefill) and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
-        const use_i8 = dp.routed_nax_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode()) and sharedInt8Serves(se, rb);
+    const want_i8 = dp.wantsRoutedI8(rows, kernels.int8_moe_force);
+    if ((want_i8 or dp.routed_nax_prefill) and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
+        const use_i8 = want_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode()) and sharedInt8Serves(se, rb);
         if (use_i8 or dp.routed_nax_prefill) {
             if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, !use_i8, .float32)) |y| {
                 routed_nax_calls += 1;
@@ -2205,7 +2206,7 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
     const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
     const finish_dt = opts.nax_out_dtype orelse out_dtype;
-    const use_i8 = !opts.force_bf16 and dp.routed_nax_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode());
+    const use_i8 = !opts.force_bf16 and dp.wantsRoutedI8(rows, kernels.int8_moe_force) and rateGroupsInt8Serves(rb, kernels.activeDecode());
     const arm = sortedNaxArmFor(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt, use_i8);
     if (arm != .simd_decode) {
         const force_bf16 = opts.force_bf16 or !use_i8;

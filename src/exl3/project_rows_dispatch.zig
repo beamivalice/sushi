@@ -799,15 +799,10 @@ pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
 
 /// `projectRowsWith` on `g`'s own kernel, through bf16 when `thru` (`Mode.thru_bf16`) or outputting exact f32 when `out_f32`.
 pub fn projectRowsThru(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool) !mlx.mlx_array {
-    const ts = mlx.getShape(trellis);
-    const eff = if (ts.len >= 3)
-        if (kernels.packedRate(ts[ts.len - 1])) |r| kernels.activeDecode().effectiveForRate(r) else |_| kernels.activeDecode()
-    else
-        kernels.activeDecode();
-    return projectRowsKernel(s, x, trellis, suh, svh, g, if (thru) try rowsThruKernelFor(g, eff) else try rowsKernelFor(g, eff), seg_bounds, thru, out_f32, !thru);
+    return projectRowsKernel(s, x, trellis, suh, svh, g, null, seg_bounds, thru, out_f32, !thru);
 }
 
-pub fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool, try_counted: bool) !mlx.mlx_array {
+pub fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: ?mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool, try_counted: bool) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
@@ -837,7 +832,11 @@ pub fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_a
     if (try_counted) {
         if (try tryCountedBf16(s, x, trellis, suh, svh, launch, g, seg_bounds orelse @splat(launch.out_dim))) |y| return y;
     }
-    return launchRows(s, x, trellis, suh, svh, launch, g, kernel, seg_bounds, null);
+    const k = kernel orelse blk: {
+        const eff = kernels.activeDecode().effectiveForRate(rate);
+        break :blk if (thru) try rowsThruKernelFor(g, eff) else try rowsKernelFor(g, eff);
+    };
+    return launchRows(s, x, trellis, suh, svh, launch, g, k, seg_bounds, null);
 }
 
 /// The configs of a launch, kept for good so a call looks neither up: the kernel's and, when its k split needs a

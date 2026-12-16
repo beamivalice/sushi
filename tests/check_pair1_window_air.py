@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+# sushi-test: tier=tool
 """Compare PAIR1 window specialization in an emitted sushi_exl3_rg_simd.metal unit.
 
 Run with the path to the generated Metal file as the only argument. The offline

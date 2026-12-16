@@ -1326,7 +1326,13 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const loop_rt = activeLoopOf(self);
     const tok_seq: c_int = if (mlx.getShape(token_ids).len >= 2) mlx.getShape(token_ids)[1] else 1;
     if (self.arch_state.qwen4.plans != null and ctx.batch_slots == null) {
-        try qwen4_store.reserveFor(self, ctx.cache, entries, @max(ctx.cache.end_tokens, offset + @as(usize, @intCast(tok_seq))), null);
+        const end = offset + @as(usize, @intCast(tok_seq));
+        if (plan_api.arenaActive()) {
+            // A caller hosting this forward must reserve persistent storage before entering its arena.
+            if (end > ctx.cache.end_tokens or end > ctx.cache.reserve_tokens) return error.FixedBlocksHeld;
+        } else {
+            try qwen4_store.reserveFor(self, ctx.cache, entries, @max(ctx.cache.end_tokens, end), null);
+        }
     } else if (loop_rt != null and ctx.batch_slots == null) {
         try qwen4_store.ensureLoopExtra(self, ctx.cache, entries);
     }

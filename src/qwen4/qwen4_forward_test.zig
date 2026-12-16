@@ -3992,7 +3992,12 @@ test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, 
         defer testing.allocator.destroy(rt);
         xfm.arch_state.qwen4.kv_offload = rt;
         defer xfm.arch_state.qwen4.kv_offload = null;
-        try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 1));
+        // Sparse Cooler slots use the slab kernel through width 16. Dense slots keep the ordinary cutoff.
+        try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 1));
+        try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 16));
+        try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 17));
+        try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 1));
+        try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 2));
     }
     try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 0));
     try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 16));
@@ -4024,6 +4029,15 @@ test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, 
     var ctx_bs = ctx_ok;
     ctx_bs.batch_slots = &bslots;
     try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_bs, &fa, 2));
+
+    // Both supported BF16 geometries can batch below budget and through width 8.
+    xfm.config.num_key_value_heads = 2;
+    for ([_]u32{ 16, 24 }) |hq| {
+        xfm.config.num_attention_heads = hq;
+        try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_dense, &no_idx, 2));
+        try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_dense, &fa, 8));
+        try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_dense, &fa, 9));
+    }
 
     // Compatibility: KVQuantConfig mismatch & adaptive nsplit mismatch.
     try testing.expect(qwen4_attn.qwen4AttnSlotsCompatible(xfm, &ctx_ok, &ctx_ok));
@@ -4128,7 +4142,7 @@ fn checkProjectedSlots(indexed: bool) !void {
         var views = [_]trunk_mod.DenseKVView{ view, view };
         const late = mlx.engine.latePipelines();
         core.sealed = true;
-        const verify = (try qwen4_qsa_attn.qsaDenseQuantAttnWith(es, q, &view, 0.0625, false)) orelse return error.SplitKDeclined;
+        const verify = (try qwen4_qsa_attn.qsaDenseAttnWith(es, q, &view, 0.0625, false)) orelse return error.SplitKDeclined;
         defer _ = mlx.mlx_array_free(verify);
         var arms: [2]qwen4_qsa_state.QsaArm = @splat(.verify_gather);
         const before = qwen4_qsa_attn.qsa_batched_slots_dispatches;
@@ -4148,7 +4162,7 @@ fn checkProjectedSlots(indexed: bool) !void {
             defer prefix.deinit();
             const qr = try sliceAttentionSeq(es, q, row, row + 1);
             defer _ = mlx.mlx_array_free(qr);
-            const tick = (try qwen4_qsa_attn.qsaDenseQuantAttnWith(es, qr, &prefix.view, 0.0625, false)) orelse return error.SplitKDeclined;
+            const tick = (try qwen4_qsa_attn.qsaDenseAttnWith(es, qr, &prefix.view, 0.0625, false)) orelse return error.SplitKDeclined;
             defer _ = mlx.mlx_array_free(tick);
             const got = try sliceAttentionSeq(es, verify, row, row + 1);
             defer _ = mlx.mlx_array_free(got);
@@ -4255,11 +4269,13 @@ fn checkProjectedSlots(indexed: bool) !void {
         prefixes: []const usize,
         widths: []const c_int,
         want_slots_dispatches: u64,
+        bf16: bool = false,
         check_sealed: bool,
         steps: usize = 1,
     };
 
     const dense_cases = [_]Case{
+        .{ .n = 2, .prefixes = &.{ 32, 61 }, .widths = &.{ 2, 2 }, .bf16 = true, .want_slots_dispatches = 1, .check_sealed = false },
         .{ .n = 8, .prefixes = &.{ 16, 20, 24, 28, 32, 36, 40, 44 }, .widths = &@as([8]c_int, @splat(4)), .want_slots_dispatches = 2, .check_sealed = false },
         .{ .n = 8, .prefixes = &.{ 20, 24, 28, 32, 36, 40, 44, 48 }, .widths = &@as([8]c_int, @splat(4)), .want_slots_dispatches = 2, .check_sealed = true },
     };
@@ -4290,7 +4306,7 @@ fn checkProjectedSlots(indexed: bool) !void {
         var inited: usize = 0;
         defer for (pairs[0..inited]) |*p| p.deinit();
         for (0..tc.n) |i| {
-            pairs[i] = try SlotPair.init(testing.allocator, kv_cfg);
+            pairs[i] = try SlotPair.init(testing.allocator, if (tc.bf16) KVQuantConfig.dense else kv_cfg);
             inited = i + 1;
             pairs[i].wire();
             const pref_in = try attn256RandBf16(rnd, &.{ 1, @intCast(tc.prefixes[i]), hidden }, es);
