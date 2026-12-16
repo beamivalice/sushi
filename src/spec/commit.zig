@@ -293,6 +293,33 @@ pub const FilteredRow = struct {
         return .{ .kind = .point_mass, .point_id = id };
     }
 
+    /// Fallback token id matching GPU `SD_FALLBACK` / `sampler_draw.hostFallbackId`:
+    /// highest raw unsuppressed finite logit (low-id tie), else lowest unsuppressed non-`-inf` id
+    /// so an explicitly suppressed (`-inf`) id 0 is never chosen while an unsuppressed token exists,
+    /// else 0.
+    fn fallbackId(logits: []const f32, suppress: ?[]const bool) u32 {
+        var best_raw: f32 = -std.math.inf(f32);
+        var best_fin: ?u32 = null;
+        var first_nan: ?u32 = null;
+        for (logits, 0..) |raw_in, idx| {
+            const raw: f32 = if (suppress) |m| (if (idx < m.len and m[idx]) -std.math.inf(f32) else raw_in) else raw_in;
+            const i: u32 = @intCast(idx);
+            if (raw == raw) {
+                if (raw > -std.math.inf(f32) and (best_fin == null or raw > best_raw)) {
+                    best_raw = raw;
+                    best_fin = i;
+                }
+            } else if (first_nan == null) {
+                first_nan = i;
+            }
+        }
+        return best_fin orelse first_nan orelse 0;
+    }
+
+    fn degenerate(logits: []const f32, suppress: ?[]const bool) FilteredRow {
+        return .{ .kind = .degenerate, .point_id = fallbackId(logits, suppress) };
+    }
+
     pub fn deinit(self: *FilteredRow, allocator: std.mem.Allocator) void {
         if (self.heap) |buf| allocator.free(buf);
         self.* = .{};
@@ -530,15 +557,16 @@ pub const FilteredRow = struct {
         sampling: sampler.SamplingParams,
     ) !FilteredRow {
         if (logits.len == 0 or !(sampling.temperature > 0.0) or !std.math.isFinite(sampling.temperature)) {
-            return .{ .kind = .degenerate };
+            return degenerate(logits, suppress);
         }
         const inv_t: f32 = 1.0 / sampling.temperature;
         const max_val = scaledMax(logits, suppress, inv_t);
-        if (!(max_val > -std.math.inf(f32))) return .{ .kind = .degenerate };
+        if (!(max_val > -std.math.inf(f32))) return degenerate(logits, suppress);
 
         const do_k = sampling.top_k > 0 and sampling.top_k < logits.len;
         const do_p = sampling.top_p < 1.0;
-        const do_m = sampling.min_p > 0.0;
+        const q_min_p = sampler.effectiveMinP(sampling.min_p);
+        const do_m = q_min_p > 0.0;
         const masked_len: usize = if (suppress) |m| @min(m.len, logits.len) else 0;
 
         if (!do_k and !do_p and !do_m) {
@@ -550,12 +578,12 @@ pub const FilteredRow = struct {
             if (masked_len < logits.len) {
                 z += denseSumExpSlice(false, logits[masked_len..], &.{}, inv_t, max_val);
             }
-            if (!(z > 0.0)) return .{ .kind = .degenerate };
+            if (!(z > 0.0)) return degenerate(logits, suppress);
             return .{ .kind = .dense, .max_val = max_val, .inv_z = 1.0 / z, .inv_t = inv_t };
         }
 
         if (!do_k and !do_p and do_m) {
-            const lmp: f32 = @log(sampling.min_p);
+            const lmp: f32 = @log(q_min_p);
             var kept_count: usize = 0;
             var z: f64 = 0.0;
             if (masked_len > 0) {
@@ -565,7 +593,7 @@ pub const FilteredRow = struct {
             if (masked_len < logits.len) {
                 minPCountSlice(false, logits[masked_len..], &.{}, inv_t, max_val, lmp, &kept_count, &z);
             }
-            if (kept_count == 0 or !(z > 0.0)) return .{ .kind = .degenerate };
+            if (kept_count == 0 or !(z > 0.0)) return degenerate(logits, suppress);
             var row: FilteredRow = .{ .kind = .sparse, .len = kept_count };
             const dst = try row.allocDst(allocator, kept_count);
             const inv_z = 1.0 / z;
@@ -975,7 +1003,7 @@ pub const FilteredRow = struct {
                 }
             }
         }
-        if (n_cands == 0) return .{ .kind = .degenerate };
+        if (n_cands == 0) return degenerate(logits, suppress);
         std.mem.sort(Cand, cands[0..n_cands], {}, candBefore);
 
         var kept: usize = if (comptime do_k) @min(n_cands, sampling.top_k) else n_cands;
@@ -994,8 +1022,9 @@ pub const FilteredRow = struct {
             }
             kept = @max(@as(usize, 1), n_p);
         }
-        if (do_m) {
-            const lmp: f32 = @log(sampling.min_p);
+        const q_min_p = sampler.effectiveMinP(sampling.min_p);
+        if (do_m and q_min_p > 0.0) {
+            const lmp: f32 = @log(q_min_p);
             var n_m: usize = 0;
             while (n_m < kept and cands[n_m].val - max_val >= lmp) : (n_m += 1) {}
             kept = @max(@as(usize, 1), n_m);
@@ -1003,7 +1032,7 @@ pub const FilteredRow = struct {
 
         var z_kept: f64 = 0.0;
         for (cands[0..kept]) |c| z_kept += c.exp_w;
-        if (!(z_kept > 0.0)) return .{ .kind = .degenerate };
+        if (!(z_kept > 0.0)) return degenerate(logits, suppress);
 
         var row: FilteredRow = .{ .kind = .sparse };
         const dst = try row.allocDst(allocator, kept);
@@ -1120,8 +1149,9 @@ pub const FilteredRow = struct {
             }
             kept = @max(@as(usize, 1), n_p);
         }
-        if (do_m) {
-            const lmp: f32 = @log(sampling.min_p);
+        const q_min_p = sampler.effectiveMinP(sampling.min_p);
+        if (do_m and q_min_p > 0.0) {
+            const lmp: f32 = @log(q_min_p);
             var n_m: usize = 0;
             while (n_m < kept and scaledVal(logits, suppress, sorted[n_m], inv_t) - max_val >= lmp) : (n_m += 1) {}
             kept = @max(@as(usize, 1), n_m);
@@ -1136,7 +1166,7 @@ pub const FilteredRow = struct {
             const diff = @as(f64, max_val) - @as(f64, v);
             if (diff < 89.0) z_kept += @exp(-diff);
         }
-        if (finite_kept == 0 or !(z_kept > 0.0)) return .{ .kind = .degenerate };
+        if (finite_kept == 0 or !(z_kept > 0.0)) return degenerate(logits, suppress);
 
         var row: FilteredRow = .{ .kind = .sparse };
         const dst = try row.allocDst(allocator, finite_kept);
@@ -1153,8 +1183,7 @@ pub const FilteredRow = struct {
 
     pub fn probOf(self: *const FilteredRow, logits: []const f32, suppress: ?[]const bool, id: u32) f64 {
         return switch (self.kind) {
-            .degenerate => if (id == 0) 1.0 else 0.0,
-            .point_mass => if (id == self.point_id) 1.0 else 0.0,
+            .degenerate, .point_mass => if (id == self.point_id) 1.0 else 0.0,
             .dense => blk: {
                 if (id >= logits.len) break :blk 0.0;
                 const v = scaledVal(logits, suppress, id, self.inv_t);
@@ -1257,8 +1286,7 @@ pub const FilteredRow = struct {
 
     pub fn sample(self: *const FilteredRow, logits: []const f32, suppress: ?[]const bool, u: f32) u32 {
         return switch (self.kind) {
-            .degenerate => 0,
-            .point_mass => self.point_id,
+            .degenerate, .point_mass => self.point_id,
             .sparse => blk: {
                 const es = self.entries();
                 if (es.len == 0) break :blk 0;
@@ -1301,8 +1329,7 @@ fn sparseResidualWithQKind(
     if (ps.len == 0) return 0;
     const qs = if (comptime q_kind == .sparse) q_row.entries() else &[_]ProbEntry{};
     const q_point: u32 = switch (comptime q_kind) {
-        .degenerate => 0,
-        .point_mass => q_row.point_id,
+        .degenerate, .point_mass => q_row.point_id,
         else => 0,
     };
 
@@ -1360,8 +1387,7 @@ fn denseResidualSumSlice(
     const D4 = @Vector(4, f64);
     const zero4: D4 = @splat(0.0);
     const q_point: u32 = switch (comptime q_kind) {
-        .degenerate => 0,
-        .point_mass => q_row.point_id,
+        .degenerate, .point_mass => q_row.point_id,
         else => 0,
     };
 
@@ -1442,8 +1468,7 @@ fn denseResidualPickSlice(
     const D4 = @Vector(4, f64);
     const zero4: D4 = @splat(0.0);
     const q_point: u32 = switch (comptime q_kind) {
-        .degenerate => 0,
-        .point_mass => q_row.point_id,
+        .degenerate, .point_mass => q_row.point_id,
         else => 0,
     };
 
@@ -1615,8 +1640,7 @@ pub fn sampleResidualFromRows(
     u: f32,
 ) u32 {
     return switch (p_row.kind) {
-        .degenerate => 0,
-        .point_mass => p_row.point_id,
+        .degenerate, .point_mass => p_row.point_id,
         .sparse => switch (q_row.kind) {
             .degenerate => sparseResidualWithQKind(.degenerate, p_row, p_logits, q_row, q_logits, suppress, u),
             .point_mass => sparseResidualWithQKind(.point_mass, p_row, p_logits, q_row, q_logits, suppress, u),
@@ -1847,8 +1871,7 @@ fn refSampleResidual(
     suppress: ?[]const bool,
     u: f32,
 ) u32 {
-    if (p_row.kind == .degenerate) return 0;
-    if (p_row.kind == .point_mass) return p_row.point_id;
+    if (p_row.kind == .degenerate or p_row.kind == .point_mass) return p_row.point_id;
     var total_res: f64 = 0.0;
     for (0..p_logits.len) |i| {
         const id: u32 = @intCast(i);
@@ -2203,4 +2226,85 @@ test "spec/commit proof-anchored: third_pad_bypassed, missing_reset, budget_cut_
     const pin: spec_types.Bounds = .{ .min = 4, .max = 4 };
     try std.testing.expectEqual(@as(u32, 4), spec_types.plannerWidth(0, 6, pin));
     try std.testing.expectEqual(@as(u32, 2), spec_types.plannerWidth(0, 2, pin));
+}
+
+test "splithunt repro: spec/commit FilteredRow bad_min_singleton empties support to id 0" {
+    // Anchored to `proof/sampler-stop/SamplerFilters.lean:bad_min_singleton,minP_head`.
+    // #1113 fixed GPU `sampler_draw` and `sampler.zig`, but missed CPU `spec/commit.zig:FilteredRow.init`.
+    const a = std.testing.allocator;
+    const row01 = [_]f32{ 0.0, 1.0 };
+    var fr = try FilteredRow.init(a, &row01, null, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 2.0 });
+    defer fr.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), fr.sample(&row01, null, 0.5));
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), fr.probOf(&row01, null, 1), 1e-9);
+}
+
+test "splithunt repro: spec/commit rejectionSampleVerdict emits suppressed id 0 on all_invalid fallback" {
+    // Anchored to `proof/sampler-stop/SamplerFilters.lean:all_invalid` and parity with GPU `sampler_draw.rejectionVerdict`.
+    // Id 0 is explicitly suppressed (`-inf`), id 1 is unsuppressed (`NaN`): CPU must reject draft 0 and select 1.
+    const a = std.testing.allocator;
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    const v_rows = [_]f32{
+        -inf, nan,
+        0.0,  1.0,
+    };
+    const d_rows = [_]f32{ -inf, nan };
+    const rv = try rejectionSampleVerdict(a, &v_rows, &d_rows, &.{0}, 2, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.0 }, null, 1, 0);
+    try std.testing.expectEqual(@as(u32, 0), rv.accepted); // suppressed draft 0 must be rejected
+    try std.testing.expectEqual(@as(u32, 1), rv.pending); // fallback must pick unsuppressed id 1, not suppressed id 0
+}
+
+test "spec/commit: clamped min_p across shortlist/full paths and degenerate fallback with suppress/residual" {
+    const a = std.testing.allocator;
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    // 1. Out-of-range min_p (>1, +inf, NaN, <0) matches effectiveMinP across init, shortlist, and buildFullSorted.
+    const row = [_]f32{ 0.0, 2.0, 1.0, -1.0 };
+    for ([_]f32{ 2.0, inf }) |big_m| {
+        for ([_]sampler.SamplingParams{
+            .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = big_m },
+            .{ .temperature = 1.0, .top_p = 0.9, .top_k = 3, .min_p = big_m },
+        }) |sp| {
+            var fr = try FilteredRow.init(a, &row, null, sp);
+            defer fr.deinit(a);
+            try std.testing.expectEqual(@as(u32, 1), fr.sample(&row, null, 0.5));
+            try std.testing.expectApproxEqAbs(@as(f64, 1.0), fr.probOf(&row, null, 1), 1e-9);
+            var full = try FilteredRow.buildFullSorted(a, &row, null, sp, 1.0, 2.0, sp.top_k > 0, sp.top_p < 1.0, true);
+            defer full.deinit(a);
+            try std.testing.expectEqual(@as(u32, 1), full.sample(&row, null, 0.5));
+        }
+    }
+    for ([_]f32{ nan, -1.0 }) |off_m| {
+        const sp: sampler.SamplingParams = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = off_m };
+        var fr = try FilteredRow.init(a, &row, null, sp);
+        defer fr.deinit(a);
+        try std.testing.expectEqual(FilteredRow.Kind.dense, fr.kind);
+        try std.testing.expect(fr.probOf(&row, null, 0) > 0.0);
+        try std.testing.expect(fr.probOf(&row, null, 1) > fr.probOf(&row, null, 0));
+    }
+
+    // 2. Degenerate fallback honors suppress mask (never chooses suppressed id 0) and propagates through residual.
+    const sup0 = [_]bool{ true, false, false };
+    const sup_nan = [_]f32{ 5.0, nan, -inf };
+    var d_nan = try FilteredRow.init(a, &sup_nan, &sup0, .{ .temperature = 1.0 });
+    defer d_nan.deinit(a);
+    try std.testing.expectEqual(FilteredRow.Kind.degenerate, d_nan.kind);
+    try std.testing.expectEqual(@as(u32, 1), d_nan.sample(&sup_nan, &sup0, 0.5));
+    try std.testing.expectEqual(@as(f64, 0.0), d_nan.probOf(&sup_nan, &sup0, 0));
+    try std.testing.expectEqual(@as(f64, 1.0), d_nan.probOf(&sup_nan, &sup0, 1));
+
+    const sup_fin = [_]f32{ 5.0, 2.0, 3.0 };
+    var d_fin = try FilteredRow.init(a, &sup_fin, &sup0, .{ .temperature = 0.0 });
+    defer d_fin.deinit(a);
+    try std.testing.expectEqual(FilteredRow.Kind.degenerate, d_fin.kind);
+    try std.testing.expectEqual(@as(u32, 2), d_fin.sample(&sup_fin, &sup0, 0.5));
+
+    // Residual with non-zero degenerate q_row subtracts mass at q_row.point_id (2), not id 0.
+    const p_logits = [_]f32{ 0.0, 0.0, 0.0 };
+    var p_dense = try FilteredRow.init(a, &p_logits, &sup0, .{ .temperature = 1.0 });
+    defer p_dense.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), sampleResidualFromRows(&p_dense, &p_logits, &d_fin, &sup_fin, &sup0, 0.5));
+    try std.testing.expectEqual(@as(u32, 2), sampleResidualFromRows(&d_fin, &sup_fin, &p_dense, &p_logits, &sup0, 0.5));
 }

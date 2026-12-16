@@ -19,8 +19,10 @@ pub const Constraint = decode_constraints.Constraint;
 const ThinkBound = decode_constraints.ThinkBound;
 pub const verifyArgmax = spec_types.verifyArgmax;
 
+pub const effectiveMinP = sampler_draw.effectiveMinP;
+
 pub fn isGreedyTemperature(temperature: f32) bool {
-    return temperature < 0.01;
+    return !std.math.isFinite(temperature) or !(temperature >= 0.01);
 }
 
 /// Sampling parameters for token generation.
@@ -351,10 +353,10 @@ pub fn probsAtLastPos(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: mlx
 fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     var current = owned_rows;
     errdefer _ = mlx.mlx_array_free(current);
-    // Greedy / non-positive / NaN temperature (`proof/sampler-stop/SamplerFilters.lean:zero_draw`):
-    // bypass division so direct calls with `temperature <= 0` never request `0/0` or `1/0`, and
+    // Greedy / non-positive / non-finite (`NaN`, `±inf`) temperature (`proof/sampler-stop/SamplerFilters.lean:zero_draw`):
+    // bypass division so direct calls never request `0/0`, `1/0`, or `-inf / +inf = NaN`, and
     // emit the exact rank-0 greedy one-hot distribution.
-    if (isGreedyTemperature(sampling.temperature) or !(sampling.temperature > 0.0)) {
+    if (isGreedyTemperature(sampling.temperature)) {
         var top1 = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(top1);
         try applyTopK(&top1, current, 1, s);
@@ -1671,7 +1673,7 @@ pub fn keepByIndex(res: *mlx.mlx_array, logits: mlx.mlx_array, keep_idx: mlx.mlx
 /// tax on every filtered row. Byte-identical to the pair either way round.
 pub fn filterTopKTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, top_k: u32, s: mlx.mlx_stream) !void {
     // `proof/sampler-stop/SamplerFilters.lean:k_one_draw`: top-1 is already singleton, so nucleus is a no-op.
-    if (top_p >= 1.0 or top_k == 1) return applyTopK(res, logits, top_k, s);
+    if (!(top_p < 1.0) or top_k == 1) return applyTopK(res, logits, top_k, s);
     return applyTopP(res, logits, top_p, top_k, s);
 }
 
@@ -1688,7 +1690,7 @@ fn filterRows(res: *mlx.mlx_array, logits: mlx.mlx_array, p: SamplingParams, s: 
     if (p.top_k == 1) return applyTopK(res, logits, 1, s);
     const q = sampler_draw.effectiveMinP(p.min_p);
     if (q <= 0) return filterTopKTopP(res, logits, p.top_p, p.top_k, s);
-    if (p.top_k == 0 and p.top_p >= 1.0) return applyMinP(res, logits, q, s);
+    if (p.top_k == 0 and !(p.top_p < 1.0)) return applyMinP(res, logits, q, s);
     var cut = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cut);
     try filterTopKTopP(&cut, logits, p.top_p, p.top_k, s);
