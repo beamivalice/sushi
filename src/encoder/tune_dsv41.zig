@@ -12,6 +12,7 @@ const eng = host.dsv41_engram;
 const st = @import("safetensors.zig");
 const format = @import("sushi_exl3").format;
 const tune = @import("tune_ops.zig");
+const tune_nax = @import("tune_nax.zig");
 const Ops = tune.Ops;
 const Pool = @import("pool.zig").Pool;
 const metal = @import("metal_ctx.zig");
@@ -213,6 +214,39 @@ const Bank = struct {
         const bound: ?tune.Bound = if (t.gpu) |buf| .{ .buffer = buf, .offset = off } else null;
         return .{ .words = words, .bank = bank, .codebook = codebook, .bound = bound };
     }
+    fn codesSpecIndexed(b: Bank, m: *Model, a: A, expert_ids: []const u32) !tune.Codes {
+        const t = b.codes.?;
+        const bytes = t.len / b.groups;
+        const n = t.shape[t.shape.len - 1];
+        const bank = tune.Bank{
+            .experts = expert_ids.len,
+            .it = b.input / 16,
+            .ot = b.output / 16,
+            .n = n,
+            .order = if (t.shape.len == 5) .pair_major else .pack,
+            .window = b.dec.window,
+            .table = b.dec.table,
+        };
+        const codebook: tune.Codebook = switch (b.dec.codebook) {
+            .pair1 => .pair1,
+            .spec1 => .spec1,
+            else => return error.UnsupportedCodebook,
+        };
+        if (t.raw) |raw| {
+            const words = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(raw)));
+            const bound: ?tune.Bound = if (t.gpu) |buf| .{ .buffer = buf, .offset = 0 } else null;
+            return .{ .words = words, .bank = bank, .codebook = codebook, .bound = bound, .expert_ids = expert_ids };
+        }
+        // Disk-streaming fallback: read only the active experts sequentially into a compact buffer.
+        const buf = try a.alignedAlloc(u8, .@"4", expert_ids.len * bytes);
+        const start = std.Io.Timestamp.now(m.io, .awake);
+        for (expert_ids, 0..) |le, slot| {
+            try pack.readAllChunked(t.shard.file, m.io, buf[slot * bytes ..][0..bytes], t.offset + @as(u64, le) * bytes, pack.read_chunk);
+        }
+        m.codes_wait_s += elapsed(m.io, start);
+        const words = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(buf)));
+        return .{ .words = words, .bank = bank, .codebook = codebook, .bound = null, .expert_ids = null };
+    }
     fn decode(b: Bank, m: *Model, a: A, g: usize, count: usize) ![]f16 {
         if (b.cached) |inner| return inner;
         const spec = try b.codesSpec(m, a, g, count);
@@ -335,6 +369,9 @@ const Model = struct {
     mask: types.GroupMask,
     ops: Ops,
     ctx: ?*metal.Ctx = null,
+    layer_arena: ?*metal.UnifiedArena = null,
+    batch_arena: ?*metal.UnifiedArena = null,
+    scratch_arena: ?*metal.UnifiedArena = null,
     metal_bufs: std.ArrayList(PinnedMetal) = .empty,
     index: Index = .empty,
     shards: std.ArrayList(*Shard) = .empty,
@@ -592,8 +629,12 @@ const Model = struct {
     fn destroy(m: *Model) void {
         for (m.tables.items) |*t| t.close();
         for (m.shards.items) |s| s.file.close(m.io);
+        m.ops.clearArenas();
         m.ops.deinit();
         if (m.ctx) |ctx| {
+            if (m.scratch_arena) |a_| a_.deinit();
+            if (m.layer_arena) |a_| a_.deinit();
+            if (m.batch_arena) |a_| a_.deinit();
             for (m.metal_bufs.items) |entry| ctx.releaseTracked(entry.buf, entry.cap);
             ctx.deinit();
         }
@@ -637,6 +678,23 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
         m.ops = try Ops.init(a, m.ctx);
     }
     errdefer m.destroy();
+    if (m.ctx) |ctx| {
+        const ws = host.metal.Device.recommendedMaxWorkingSetSize();
+        const slab_bytes: usize = if (c.dim <= 512) 4 << 20 else if (ws >= 48 << 30) 512 << 20 else 64 << 20;
+        const scratch_slab: usize = if (c.dim <= 512) 4 << 20 else if (ws >= 48 << 30) 128 << 20 else 32 << 20;
+        const la = try ma.create(metal.UnifiedArena);
+        la.* = metal.UnifiedArena.init(ctx, slab_bytes);
+        m.layer_arena = la;
+        const ba = try ma.create(metal.UnifiedArena);
+        ba.* = metal.UnifiedArena.init(ctx, slab_bytes);
+        m.batch_arena = ba;
+        const sa = try ma.create(metal.UnifiedArena);
+        sa.* = metal.UnifiedArena.init(ctx, scratch_slab);
+        m.scratch_arena = sa;
+        m.ops.registerArena(la);
+        m.ops.registerArena(ba);
+        m.ops.registerArena(sa);
+    }
     m.index = try indexFiles(m, dir, false);
     if (cfg.mode != .write) {
         var source = try std.Io.Dir.cwd().openDir(io, cfg.source_dir, .{});
@@ -786,15 +844,18 @@ const Tape = struct {
     fn make(t: *Tape, n: usize) !V {
         return V.make(t.a, n, t.grads != null);
     }
-    fn act(t: *Tape, v: V) V {
+    fn makeOut(t: *Tape, n: usize) !V {
+        return .{ .x = try t.a.alloc(f32, n), .g = if (t.grads != null) try zeros(t.a, n) else &.{} };
+    }
+    fn act(t: *Tape, v: V) !V {
         if (t.m.smooth) return v;
         const t0 = t.m.prof.now(t.m.io);
-        for (v.x) |*x| x.* = roundB(x.*);
+        try t.m.ops.roundBf16(v.x);
         t.m.prof.add(t.m.io, t0, &t.m.prof.roundb);
         return v;
     }
     fn read(t: *Tape, w: Weight, start: usize, n: usize) !V {
-        const v = try t.make(n);
+        const v = try t.makeOut(n);
         for (v.x, 0..) |*x, i| x.* = w.value(t.m, t.p, start + i);
         try t.record(Leaf{ .w = w, .start = start, .v = v });
         return v;
@@ -803,12 +864,12 @@ const Tape = struct {
         const t0 = t.m.prof.now(t.m.io);
         const d = w.t.shape[0];
         const weight = try t.read(w, 0, d);
-        const y = try t.make(x.x.len);
+        const y = try t.makeOut(x.x.len);
         const inv = try t.a.alloc(f32, x.x.len / d);
         try t.m.ops.rmsNormFwd(x.x, weight.x, y.x, inv, inv.len, d, t.m.c.eps);
         try t.record(Norm{ .x = x, .w = weight, .y = y, .inv = inv });
         t.m.prof.add(t.m.io, t0, &t.m.prof.norm_fwd);
-        return t.act(y);
+        return try t.act(y);
     }
     fn project(t: *Tape, x: V, b: Bank) !V {
         if (b.codes != null or b.groups == 1) return t.linear(x, b, 0, b.groups);
@@ -828,7 +889,7 @@ const Tape = struct {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.linear_fwd);
         const n = x.x.len / b.input;
-        const y = try t.make(n * b.output);
+        const y = try t.makeOut(n * b.output);
         if (b.codes == null) {
             const w = b.dense[g * b.input * b.output ..][0 .. b.input * b.output];
             try t.m.ops.gemmF32(x.x, w, y.x, n, b.output, b.input, false, true, false);
@@ -863,7 +924,7 @@ const Tape = struct {
         return y;
     }
     fn swiglu(t: *Tape, gate: V, up: V) !V {
-        const y = try t.make(gate.x.len);
+        const y = try t.makeOut(gate.x.len);
         try t.m.ops.clampedSwigluFwd(gate.x, up.x, y.x, t.m.c.swiglu_limit);
         try t.record(Swi{ .gate = gate, .up = up, .y = y });
         return y;
@@ -893,10 +954,16 @@ const Norm = struct {
     fn back(o: Norm, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.norm_bwd);
-        const dx = try t.m.a.alloc(f32, o.x.x.len);
-        defer t.m.a.free(dx);
+        var tmp = Arena.init(t.m.a);
+        defer tmp.deinit();
+        const sa = if (t.m.scratch_arena) |u| blk: {
+            u.reset();
+            break :blk u.allocator();
+        } else tmp.allocator();
+        defer if (t.m.scratch_arena) |u| u.reset();
+        const dx = try sa.alloc(f32, o.x.x.len);
         try t.m.ops.rmsNormBwd(o.x.x, o.w.x, o.inv, o.y.g, dx, o.w.g, o.inv.len, o.w.x.len);
-        axpy(o.x.g, dx, 1);
+        try t.m.ops.axpyF32(o.x.g, dx, 1);
     }
 };
 const Interleave = struct {
@@ -935,8 +1002,14 @@ const Linear = struct {
     fn back(o: Linear, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.linear_bwd);
-        const dx = try t.m.a.alloc(f32, o.x.x.len);
-        defer t.m.a.free(dx);
+        var tmp = Arena.init(t.m.a);
+        defer tmp.deinit();
+        const sa = if (t.m.scratch_arena) |u| blk: {
+            u.reset();
+            break :blk u.allocator();
+        } else tmp.allocator();
+        defer if (t.m.scratch_arena) |u| u.reset();
+        const dx = try sa.alloc(f32, o.x.x.len);
         const rows = dx.len / o.su.x.len;
         const d = o.su.x.len / o.groups;
         const n = o.sv.x.len / o.groups;
@@ -945,7 +1018,7 @@ const Linear = struct {
         } else if (o.groups == 1) {
             try t.m.ops.stqLinearF16Bwd(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, d, n);
         } else try t.m.ops.stqGroupedLinearF16Bwd(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, o.groups, d, n);
-        axpy(o.x.g, dx, 1);
+        try t.m.ops.axpyF32(o.x.g, dx, 1);
     }
 };
 const LinearCodes = struct {
@@ -960,16 +1033,20 @@ const LinearCodes = struct {
     fn back(o: LinearCodes, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.linear_bwd);
-        const dx = try t.m.a.alloc(f32, o.x.x.len);
-        defer t.m.a.free(dx);
         var tmp = Arena.init(t.m.a);
         defer tmp.deinit();
-        const codes = try o.bank.codesSpec(t.m, tmp.allocator(), o.g, o.groups);
+        const sa = if (t.m.scratch_arena) |u| blk: {
+            u.reset();
+            break :blk u.allocator();
+        } else tmp.allocator();
+        defer if (t.m.scratch_arena) |u| u.reset();
+        const dx = try sa.alloc(f32, o.x.x.len);
+        const codes = try o.bank.codesSpec(t.m, sa, o.g, o.groups);
         const rows = dx.len / o.su.x.len;
         const d = o.su.x.len / o.groups;
         const n = o.sv.x.len / o.groups;
         try t.m.ops.stqLinearCodesBwd(o.x.x, o.z, codes, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, o.groups, d, n);
-        axpy(o.x.g, dx, 1);
+        try t.m.ops.axpyF32(o.x.g, dx, 1);
     }
 };
 const Swi = struct {
@@ -988,21 +1065,18 @@ const Collapse = struct {
     fn run(t: *Tape, s: Stream) !V {
         const t0 = t.m.prof.now(t.m.io);
         const d = t.m.c.dim;
-        const y = try t.make(s.x.x.len / 4);
-        for (s.pre.x, 0..) |p, i| axpy(y.row(i / 4, d).x, s.x.row(i, d).x, p);
+        const rows = s.pre.x.len / 4;
+        const y = try t.makeOut(rows * d);
+        try t.m.ops.collapseFwd(s.x.x, s.pre.x, y.x, rows, d, !t.m.smooth);
         try t.record(Collapse{ .s = s, .y = y });
         t.m.prof.add(t.m.io, t0, &t.m.prof.collapse_fwd);
-        return t.act(y);
+        return y;
     }
     fn back(o: Collapse, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.collapse_bwd);
         const d = t.m.c.dim;
-        for (o.s.pre.x, 0..) |p, i| {
-            const dy = o.y.row(i / 4, d).g;
-            o.s.pre.g[i] += dot(dy, o.s.x.row(i, d).x);
-            axpy(o.s.x.row(i, d).g, dy, p);
-        }
+        try t.m.ops.collapseBwd(o.s.x.x, o.s.pre.x, o.y.g, o.s.x.g, o.s.pre.g, o.s.pre.x.len / 4, d);
     }
 };
 const Expand = struct {
@@ -1013,36 +1087,18 @@ const Expand = struct {
     fn run(t: *Tape, x: V, y: V, mix: V) !V {
         const t0 = t.m.prof.now(t.m.io);
         const d = t.m.c.dim;
-        const out = try t.make(x.x.len);
-        for (0..x.x.len / d) |i| {
-            const r = i / 4;
-            const h = i % 4;
-            const m = mix.row(r, 24).x;
-            const z = out.row(i, d).x;
-            axpy(z, y.row(r, d).x, m[4 + h]);
-            for (0..4) |j| axpy(z, x.row(4 * r + j, d).x, m[8 + 4 * j + h]);
-        }
+        const rows = y.x.len / d;
+        const out = try t.makeOut(x.x.len);
+        try t.m.ops.expandFwd(x.x, y.x, mix.x, out.x, rows, d, !t.m.smooth);
         try t.record(Expand{ .x = x, .y = y, .mix = mix, .out = out });
         t.m.prof.add(t.m.io, t0, &t.m.prof.expand_fwd);
-        return t.act(out);
+        return out;
     }
     fn back(o: Expand, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.expand_bwd);
         const d = t.m.c.dim;
-        for (0..o.x.x.len / d) |i| {
-            const r = i / 4;
-            const h = i % 4;
-            const m = o.mix.row(r, 24);
-            const g = o.out.row(i, d).g;
-            axpy(o.y.row(r, d).g, g, m.x[4 + h]);
-            m.g[4 + h] += dot(g, o.y.row(r, d).x);
-            for (0..4) |j| {
-                const x = o.x.row(4 * r + j, d);
-                axpy(x.g, g, m.x[8 + 4 * j + h]);
-                m.g[8 + 4 * j + h] += dot(g, x.x);
-            }
-        }
+        try t.m.ops.expandBwd(o.x.x, o.y.x, o.mix.x, o.out.g, o.x.g, o.y.g, o.mix.g, o.y.x.len / d, d);
     }
 };
 
@@ -1058,79 +1114,19 @@ const Mix = struct {
         const d = 4 * t.m.c.dim;
         const n = x.x.len / d;
         const projected = try t.project(x, .{ .dense = h.matrix, .input = d, .output = 24, .groups = 1 });
-        const o = Mix{ .x = x, .sc = try t.read(h.scale, 0, 3), .base = try t.read(h.base, 0, 24), .projected = projected, .y = try t.make(n * 24), .pre = try t.make(n * 4) };
+        const o = Mix{ .x = x, .sc = try t.read(h.scale, 0, 3), .base = try t.read(h.base, 0, 24), .projected = projected, .y = try t.makeOut(n * 24), .pre = try t.makeOut(n * 4) };
         const t0 = t.m.prof.now(t.m.io);
-        o.apply(t.m.c, false);
+        try t.m.ops.mixFwd(o.x.x, o.projected.x, o.sc.x, o.base.x, o.y.x, o.pre.x, n, d, t.m.c.hc_iters, t.m.c.eps, t.m.c.hc_eps);
         t.m.prof.add(t.m.io, t0, &t.m.prof.mix_fwd);
         try t.record(o);
         return o;
     }
     fn back(o: Mix, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
-        o.apply(t.m.c, true);
-        t.m.prof.add(t.m.io, t0, &t.m.prof.mix_bwd);
-    }
-    fn apply(o: Mix, c: Config, reverse: bool) void {
-        const d: usize = 4 * c.dim;
-        const steps = 2 * c.hc_iters;
-        var hist: [200][16]f32 = undefined;
-        var denom: [200][4]f32 = undefined;
-        for (0..o.pre.x.len / 4) |r| {
-            const x = o.x.row(r, d);
-            const inv = 1 / @sqrt(dot(x.x, x.x) / fl(d) + c.eps);
-            const y = o.y.row(r, 24);
-            var raw: [24]f32 = undefined;
-            for (&raw, 0..) |*v, i| {
-                v.* = o.projected.x[r * 24 + i] * inv;
-                const a = v.* * o.sc.x[@min(i / 4, 2)] + o.base.x[i];
-                if (i < 4) {
-                    o.pre.x[4 * r + i] = sigmoid(a) + c.hc_eps;
-                } else if (i < 8) {
-                    y.x[i] = 2 * sigmoid(a);
-                } else hist[0][i - 8] = a;
-            }
-            for (0..4) |j| softmax(hist[0][4 * j ..][0..4]);
-            for (&hist[0]) |*v| v.* += c.hc_eps;
-            for (1..steps) |s| {
-                denom[s] = @splat(c.hc_eps);
-                for (hist[s - 1], 0..) |v, i| denom[s][if (s % 2 == 1) i % 4 else i / 4] += v;
-                for (&hist[s], 0..) |*v, i| v.* = hist[s - 1][i] / denom[s][if (s % 2 == 1) i % 4 else i / 4];
-            }
-            @memcpy(y.x[8..], &hist[steps - 1]);
-            if (!reverse) continue;
-            var g: [24]f32 = y.g[0..24].*;
-            for (0..4) |j| {
-                const p = o.pre.x[4 * r + j] - c.hc_eps;
-                g[j] = o.pre.g[4 * r + j] * p * (1 - p);
-                g[4 + j] *= y.x[4 + j] * (1 - y.x[4 + j] / 2);
-            }
-            var s = steps - 1;
-            while (s > 0) : (s -= 1) {
-                var sums: [4]f32 = @splat(0);
-                for (hist[s], 0..) |v, i| sums[if (s % 2 == 1) i % 4 else i / 4] += v * g[8 + i];
-                for (g[8..], 0..) |*v, i| {
-                    const j = if (s % 2 == 1) i % 4 else i / 4;
-                    v.* = (v.* - sums[j]) / denom[s][j];
-                }
-            }
-            for (&hist[0]) |*v| v.* -= c.hc_eps;
-            for (0..4) |j| {
-                const p = hist[0][4 * j ..][0..4];
-                const grad = g[8 + 4 * j ..][0..4];
-                const sum = dot(p, grad);
-                for (grad, p) |*v, u| v.* = (v.* - sum) * u;
-            }
-            var dr: f32 = 0;
-            for (g, raw, 0..) |v, u, i| {
-                const j = @min(i / 4, 2);
-                o.base.g[i] += v;
-                o.sc.g[j] += v * u;
-                const ds = v * o.sc.x[j];
-                o.projected.g[r * 24 + i] = ds * inv;
-                dr += ds * u;
-            }
-            axpy(x.g, x.x, -dr * inv * inv / fl(d));
-        }
+        defer t.m.prof.add(t.m.io, t0, &t.m.prof.mix_bwd);
+        const d = 4 * t.m.c.dim;
+        const n = o.pre.x.len / 4;
+        try t.m.ops.mixBwd(o.x.x, o.projected.x, o.sc.x, o.base.x, o.y.x, o.pre.x, o.y.g, o.pre.g, o.x.g, o.projected.g, o.sc.g, o.base.g, n, d, t.m.c.hc_iters, t.m.c.eps, t.m.c.hc_eps);
     }
 };
 
@@ -1141,17 +1137,19 @@ const Gate = struct {
     qk: []const f32,
     fn run(t: *Tape, x: V, l: Layer, rows: []f32) !V {
         const input = V{ .x = rows, .g = if (t.grads != null) try zeros(t.a, rows.len) else &.{} };
-        const o = Gate{ .x = x, .kv = t.act(try t.project(input, l.en.?)), .y = try t.make(x.x.len), .qk = l.qk };
+        const o = Gate{ .x = x, .kv = try t.act(try t.project(input, l.en.?)), .y = try t.makeOut(x.x.len), .qk = l.qk };
         const t0 = t.m.prof.now(t.m.io);
-        o.apply(t.m.c, false);
+        const d = t.m.c.dim;
+        try t.m.ops.gateFwd(o.x.x, o.kv.x, o.qk, o.y.x, o.x.x.len / (4 * d), d, t.m.c.eps, !t.m.smooth);
         t.m.prof.add(t.m.io, t0, &t.m.prof.gate_fwd);
         try t.record(o);
-        return t.act(o.y);
+        return o.y;
     }
     fn back(o: Gate, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
-        o.apply(t.m.c, true);
-        t.m.prof.add(t.m.io, t0, &t.m.prof.gate_bwd);
+        defer t.m.prof.add(t.m.io, t0, &t.m.prof.gate_bwd);
+        const d = t.m.c.dim;
+        try t.m.ops.gateBwd(o.x.x, o.kv.x, o.qk, o.y.g, o.x.g, o.kv.g, o.x.x.len / (4 * d), d, t.m.c.eps);
     }
     fn apply(o: Gate, c: Config, reverse: bool) void {
         const d: usize = c.dim;
@@ -1197,12 +1195,16 @@ const Rope = struct {
     inverse: bool,
     compressed: bool,
     fn run(t: *Tape, x: V, heads: usize, d: usize, len: usize, stride: usize, inverse: bool, compressed: bool) !V {
-        const o = Rope{ .x = x, .y = try t.make(x.x.len), .heads = heads, .d = d, .len = len, .stride = stride, .inverse = inverse, .compressed = compressed };
+        const t0 = t.m.prof.now(t.m.io);
+        const o = Rope{ .x = x, .y = try t.makeOut(x.x.len), .heads = heads, .d = d, .len = len, .stride = stride, .inverse = inverse, .compressed = compressed };
         try o.apply(t, false);
         try t.record(o);
-        return t.act(o.y);
+        t.m.prof.add(t.m.io, t0, &t.m.prof.rope_fwd);
+        return try t.act(o.y);
     }
     fn back(o: Rope, t: *Tape) !void {
+        const t0 = t.m.prof.now(t.m.io);
+        defer t.m.prof.add(t.m.io, t0, &t.m.prof.rope_bwd);
         try o.apply(t, true);
     }
     fn apply(o: Rope, t: *Tape, reverse: bool) !void {
@@ -1211,10 +1213,15 @@ const Rope = struct {
         const rd: f64 = @floatFromInt(c.rope_dim);
         const orig: f64 = @floatFromInt(c.yarn_orig);
         const pairs = c.rope_dim / 2;
-        const cs = try t.m.a.alloc(f32, o.len * pairs);
-        defer t.m.a.free(cs);
-        const sn = try t.m.a.alloc(f32, cs.len);
-        defer t.m.a.free(sn);
+        var tmp = Arena.init(t.m.a);
+        defer tmp.deinit();
+        const sa = if (t.m.scratch_arena) |u| blk: {
+            u.reset();
+            break :blk u.allocator();
+        } else tmp.allocator();
+        defer if (t.m.scratch_arena) |u| u.reset();
+        const cs = try sa.alloc(f32, o.len * pairs);
+        const sn = try sa.alloc(f32, cs.len);
         for (0..c.rope_dim / 2) |j| {
             const jf: f64 = @floatFromInt(j);
             var freq = std.math.pow(f64, base, -2 * jf / rd);
@@ -1234,10 +1241,10 @@ const Rope = struct {
         if (!reverse) {
             @memcpy(dst, o.x.x);
             // Round the attention output in the inverse RoPE destination. Backward needs FP32 y.
-            if (o.inverse) _ = t.act(o.y);
+            if (o.inverse) _ = try t.act(o.y);
         }
         try t.m.ops.ropeRotate(dst, cs, sn, o.heads, o.d, c.rope_dim, o.inverse != reverse);
-        if (reverse) axpy(o.x.g, dst, 1);
+        if (reverse) try t.m.ops.axpyF32(o.x.g, dst, 1);
     }
 };
 const Compress = struct {
@@ -1248,12 +1255,12 @@ const Compress = struct {
     ratio: usize,
     fn run(t: *Tape, x: V, l: Layer, len: usize, ratio: usize) !V {
         const kv = try t.project(x, l.ckv);
-        if (ratio == 1) return t.norm(t.act(kv), l.cn);
+        if (ratio == 1) return t.norm(try t.act(kv), l.cn);
         const d = t.m.c.head_dim;
         const o = Compress{ .kv = kv, .gate = try t.project(x, l.cgate), .y = try t.make(kv.x.len / d / len * (len / ratio) * d), .len = len, .ratio = ratio };
         o.apply(d, false);
         try t.record(o);
-        return t.norm(t.act(o.y), l.cn);
+        return t.norm(try t.act(o.y), l.cn);
     }
     fn back(o: Compress, t: *Tape) !void {
         o.apply(t.m.c.head_dim, true);
@@ -1402,15 +1409,15 @@ fn select(t: *Tape, b: *Batch, l: usize, x: V, qr: V, lat: V) !void {
     const h: usize = c.index_heads;
     const rows = x.x.len / c.dim;
     if (c.isOwner(l)) {
-        const key = try t.norm(t.act(try t.project(lat, layer.ik)), layer.ikn);
+        const key = try t.norm(try t.act(try t.project(lat, layer.ik)), layer.ikn);
         const k = try Rope.run(t, key, 1, d, n, r, false, true);
         try t.m.ops.fp4Round(k.x, 32, false);
         b.keys = try b.a.dupe(f32, k.x);
     }
     if (b.keys.len != rows / b.len * n * d) return error.IndexShapeMismatch;
-    const qi = try Rope.run(t, t.act(try t.project(qr, layer.iq)), h, d, b.len, 1, false, true);
+    const qi = try Rope.run(t, try t.act(try t.project(qr, layer.iq)), h, d, b.len, 1, false, true);
     try t.m.ops.fp4Round(qi.x, 32, false);
-    const w = t.act(try t.project(x, layer.ip));
+    const w = try t.act(try t.project(x, layer.ip));
     const scale_ = 1 / @sqrt(fl(d * h));
     const k = @min(n, c.index_topk);
     const sel = try b.a.alloc(i32, rows * k);
@@ -1426,8 +1433,14 @@ fn select(t: *Tape, b: *Batch, l: usize, x: V, qr: V, lat: V) !void {
     }
     if (use and b.cand.len != rows * blocks) return error.IndexShapeMismatch;
     const cap = @min(rows, @max(1, (128 << 20) / @sizeOf(f32) / n));
-    const scores = try t.m.a.alloc(f32, cap * n);
-    defer t.m.a.free(scores);
+    var scores_tmp = Arena.init(t.m.a);
+    defer scores_tmp.deinit();
+    const sa = if (t.m.scratch_arena) |u| blk: {
+        u.reset();
+        break :blk u.allocator();
+    } else scores_tmp.allocator();
+    defer if (t.m.scratch_arena) |u| u.reset();
+    const scores = try sa.alloc(f32, cap * n);
     const workers = if (rows >= 256) @min(16, std.Thread.getCpuCount() catch 4) else 1;
     const ids = try t.a.alloc(usize, workers * n);
     const maxima = try t.a.alloc(f32, if (source) workers * blocks else 0);
@@ -1495,9 +1508,9 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
     const c = t.m.c;
     const r = c.ratios[l];
     const d = c.head_dim;
-    const qr = try t.norm(t.act(try t.project(x, layer.qa)), layer.qn);
-    const q = try Rope.run(t, t.act(try t.project(qr, layer.qb)), c.heads, d, b.len, 1, false, r != 0);
-    const kv = try Rope.run(t, try t.norm(t.act(try t.project(x, layer.kv)), layer.kn), 1, d, b.len, 1, false, r != 0);
+    const qr = try t.norm(try t.act(try t.project(x, layer.qa)), layer.qn);
+    const q = try Rope.run(t, try t.act(try t.project(qr, layer.qb)), c.heads, d, b.len, 1, false, r != 0);
+    const kv = try Rope.run(t, try t.norm(try t.act(try t.project(x, layer.kv)), layer.kn), 1, d, b.len, 1, false, r != 0);
     if (!t.m.smooth) try t.m.ops.fp8Round(kv.x, 32);
     var ckv: V = .{};
     var sel: []i32 = &.{};
@@ -1510,7 +1523,7 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
             ckv = try Rope.run(t, lat, 1, d, b.len / r, r, false, true);
             if (!t.m.smooth) try t.m.ops.fp4Round(ckv.x, 16, true);
             if (t.grads == null) saved.ckv = try ckv.copy(b.a) else if (saved.ckv.g.len != 0) {
-                axpy(ckv.g, saved.ckv.g, 1);
+                try t.m.ops.axpyF32(ckv.g, saved.ckv.g, 1);
                 saved.ckv.g = &.{};
             }
         } else {
@@ -1524,7 +1537,7 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
     const out = try Attention.run(t, q, kv, ckv, sink, sel, b.len);
     const rotated = try Rope.run(t, out, c.heads, d, b.len, 1, true, r != 0);
     if (!t.m.smooth) try t.m.ops.fp8Round(rotated.x, 32);
-    return t.act(try t.project(t.act(try t.project(rotated, layer.oa)), layer.ob));
+    return try t.act(try t.project(try t.act(try t.project(rotated, layer.oa)), layer.ob));
 }
 
 const ExpertScale = struct {
@@ -1630,7 +1643,7 @@ const Routed = struct {
     x: V,
     y: V,
     w: V,
-    ids: []usize,
+    ids: []u32,
     router: V,
     logits: []f32,
     scores: []f32,
@@ -1641,39 +1654,22 @@ const Routed = struct {
         const n = x.x.len / c.dim;
         const e: usize = c.experts;
         const k: usize = c.top_k;
-        const o = Routed{ .x = x, .y = try t.make(x.x.len), .w = try t.make(n * k), .ids = try t.a.alloc(usize, n * k), .logits = try t.a.alloc(f32, n * e), .router = try t.read(layer.router, 0, e * c.dim), .scores = try t.a.alloc(f32, n * k), .layer = l };
+        const o = Routed{ .x = x, .y = try t.make(x.x.len), .w = try t.makeOut(n * k), .ids = try t.a.alloc(u32, n * k), .logits = try t.a.alloc(f32, n * e), .router = try t.read(layer.router, 0, e * c.dim), .scores = try t.a.alloc(f32, n * k), .layer = l };
         const t_r0 = t.m.prof.now(t.m.io);
         try t.m.ops.gemmF32(x.x, o.router.x, o.logits, n, e, c.dim, false, true, false);
-        const scores = try t.a.alloc(f32, e);
-        const biased = try t.a.alloc(f32, e);
-        const order = try t.a.alloc(usize, e);
-        for (0..n) |i| {
-            for (0..e) |j| {
-                const z = o.logits[i * e + j];
-                scores[j] = @sqrt(@max(z, 0) + std.math.log1p(@exp(-@abs(z))));
-                biased[j] = scores[j] + layer.bias[j];
-            }
-            Rank.top(biased, order, k);
-            var sum: f32 = 1e-20;
-            for (order[0..k], 0..) |j, u| {
-                o.ids[i * k + u] = j;
-                o.scores[i * k + u] = scores[j];
-                sum += scores[j];
-                if (t.grads == null) if (b.counts) |counts| {
-                    counts[l * e + j] += 1;
-                };
-            }
-            for (o.w.row(i, k).x, o.scores[i * k ..][0..k]) |*v, s| v.* = s / sum * c.route_scale;
-        }
+        try t.m.ops.routerFwd(o.logits, layer.bias, o.ids, o.scores, o.w.x, n, e, k, c.route_scale);
+        if (t.grads == null) if (b.counts) |counts| {
+            for (o.ids) |id| counts[l * e + id] += 1;
+        };
         t.m.prof.add(t.m.io, t_r0, &t.m.prof.router_fwd);
         if (t.grads == null) try o.experts(t, false);
         try t.record(o);
         const shared = layer.shared;
-        const mid = t.act(try t.swiglu(try t.project(x, shared[0]), try t.project(x, shared[2])));
-        const y = t.act(try t.project(mid, shared[1]));
+        const mid = try t.act(try t.swiglu(try t.project(x, shared[0]), try t.project(x, shared[2])));
+        const y = try t.act(try t.project(mid, shared[1]));
         if (t.grads == null) {
-            axpy(o.y.x, y.x, 1);
-            _ = t.act(o.y);
+            try t.m.ops.axpyF32(o.y.x, y.x, 1);
+            _ = try t.act(o.y);
             if (b.training) b.saved[l].moe = try b.a.dupe(f32, o.y.x);
         } else {
             @memcpy(o.y.x, b.saved[l].moe);
@@ -1684,8 +1680,8 @@ const Routed = struct {
     const Add = struct {
         src: V,
         dst: V,
-        fn back(o: Add, _: *Tape) !void {
-            axpy(o.src.g, o.dst.g, 1);
+        fn back(o: Add, t: *Tape) !void {
+            try t.m.ops.axpyF32(o.src.g, o.dst.g, 1);
         }
     };
     fn back(o: Routed, t: *Tape) !void {
@@ -1696,66 +1692,60 @@ const Routed = struct {
         const k: usize = c.top_k;
         const n = o.x.x.len / c.dim;
         const e: usize = c.experts;
-        const dz = try zeros(t.a, n * e);
-        for (0..n) |i| {
-            const w = o.w.row(i, k);
-            var sum: f32 = 1e-20;
-            for (o.scores[i * k ..][0..k]) |s| sum += s;
-            const center = dot(w.x, w.g);
-            for (0..k) |u| {
-                const s = o.scores[i * k + u];
-                if (s == 0) continue;
-                const j = i * e + o.ids[i * k + u];
-                dz[j] = (c.route_scale * w.g[u] - center) / sum * sigmoid(o.logits[j]) / (2 * s);
-            }
-        }
+        var tmp = Arena.init(t.m.a);
+        defer tmp.deinit();
+        const sa = if (t.m.scratch_arena) |u| blk: {
+            u.reset();
+            break :blk u.allocator();
+        } else tmp.allocator();
+        defer if (t.m.scratch_arena) |u| u.reset();
+        const dz = try sa.alloc(f32, n * e);
+        try t.m.ops.routerBwd(o.logits, o.ids, o.scores, o.w.x, o.w.g, dz, n, e, k, c.route_scale);
         try t.m.ops.gemmF32(dz, o.router.x, o.x.g, n, c.dim, e, false, false, true);
         try t.m.ops.gemmF32(dz, o.x.x, o.router.g, e, c.dim, n, true, false, true);
     }
-    fn foldExpertScaleHost(m: *Model, p: []const Buf, w: Weight, first: usize, count: usize, out: []f32) !void {
+    fn foldExpertScaleHost(m: *Model, p: []const Buf, w: Weight, expert_ids: []const u32, out: []f32) !void {
         const width = w.width;
-        const offset = first * width;
         const scale_val: f32 = if (w.group) |gp| p[gp].data[w.gi] else 1.0;
-        const delta_opt: ?[]const f32 = if (w.param) |pp| p[pp].data[w.offset + offset ..][0 .. count * width] else null;
-        const keep_slice = m.keep[w.unit * m.c.experts + w.first + first ..][0..count];
-        for (0..count) |e| {
-            const kept = delta_opt != null and keep_slice[e] != 0;
-            const base_off = e * width;
+        const delta_full: ?[]const f32 = if (w.param) |pp| p[pp].data else null;
+        const keep_base = w.unit * m.c.experts + w.first;
+        for (expert_ids, 0..) |le, slot| {
+            const kept = delta_full != null and m.keep[keep_base + le] != 0;
+            const src_off = @as(usize, le) * width;
+            const dst_off = slot * width;
             for (0..width) |j| {
-                const i = base_off + j;
-                const b = w.t.at(offset + i);
-                const u = if (kept) b * (1.0 + delta_opt.?[i]) else b;
+                const b = w.t.at(src_off + j);
+                const u = if (kept) b * (1.0 + delta_full.?[w.offset + src_off + j]) else b;
                 const h: f16 = @floatCast(u * scale_val);
                 if (!std.math.isFinite(b) or !std.math.isFinite(h)) return error.FoldNonFinite;
                 if ((b == 0) != (h == 0) or (b != 0 and (b > 0) != (h > 0))) return error.FoldSignOrZeroCorrupt;
-                out[i] = h;
+                out[dst_off + j] = h;
             }
         }
     }
 
-    fn gradExpertScaleHost(m: *Model, p: []const Buf, grads: []Buf, w: Weight, first: usize, count: usize, grad: []const f32) void {
+    fn gradExpertScaleHost(m: *Model, p: []const Buf, grads: []Buf, w: Weight, expert_ids: []const u32, grad: []const f32) void {
         const width = w.width;
-        const offset = first * width;
         const scale_val: f32 = if (w.group) |gp| p[gp].data[w.gi] else 1.0;
-        const delta_opt: ?[]const f32 = if (w.param) |pp| p[pp].data[w.offset + offset ..][0 .. count * width] else null;
-        const d_param_opt: ?[]f32 = if (w.param) |pp| grads[pp].data[w.offset + offset ..][0 .. count * width] else null;
-        const keep_slice = m.keep[w.unit * m.c.experts + w.first + first ..][0..count];
+        const delta_full: ?[]const f32 = if (w.param) |pp| p[pp].data else null;
+        const d_param_full: ?[]f32 = if (w.param) |pp| grads[pp].data else null;
+        const keep_base = w.unit * m.c.experts + w.first;
         var ds_acc: f32 = 0;
-        for (0..count) |e| {
-            const k_cov = keep_slice[e];
-            const kept = delta_opt != null and k_cov != 0;
-            const base_off = e * width;
+        for (expert_ids, 0..) |le, slot| {
+            const k_cov = m.keep[keep_base + le];
+            const kept = delta_full != null and k_cov != 0;
+            const src_off = @as(usize, le) * width;
+            const dst_off = slot * width;
             var e_sum: f32 = 0;
             for (0..width) |j| {
-                const i = base_off + j;
-                const b = w.t.at(offset + i);
-                const g_val = grad[i];
+                const b = w.t.at(src_off + j);
+                const g_val = grad[dst_off + j];
                 if (w.group != null) {
-                    const u = if (kept) b * (1.0 + delta_opt.?[i]) else b;
+                    const u = if (kept) b * (1.0 + delta_full.?[w.offset + src_off + j]) else b;
                     e_sum += g_val * u;
                 }
-                if (d_param_opt) |dp| {
-                    dp[i] += g_val * scale_val * b * k_cov;
+                if (d_param_full) |dp| {
+                    dp[w.offset + src_off + j] += g_val * scale_val * b * k_cov;
                 }
             }
             ds_acc += e_sum;
@@ -1830,9 +1820,14 @@ const Routed = struct {
             return;
         }
 
-        // Fast fused path: stage layer-level x / y / dy / dx ONCE on GPU (zero per-chunk full-layer copies)
-        // and execute each coalesced <=8-expert chunk in ONE fused Metal Batch (zero host F16 weight copies).
+        // Fast fused path: resolve layer-level x / y / dy / dx ZERO-COPY from UnifiedArena
+        // (falling back to one-time pooled staging only if outside arena), and coalesce active
+        // experts across empty gaps up to 16 active experts per fused Metal Batch!
         const act_bytes = o.x.x.len * @sizeOf(f32);
+        var x_bound: ?tune.Bound = null;
+        var y_bound: ?tune.Bound = null;
+        var dy_bound: ?tune.Bound = null;
+        var dx_bound: ?tune.Bound = null;
         var x_gpu: ?metal.PoolEntry = null;
         var y_gpu: ?metal.PoolEntry = null;
         var dy_gpu: ?metal.PoolEntry = null;
@@ -1846,49 +1841,102 @@ const Routed = struct {
             }
         }
         if (t.m.ctx) |ctx| {
-            x_gpu = try ctx.acquirePooled(act_bytes);
-            @memcpy(x_gpu.?.buf.bytes()[0..act_bytes], std.mem.sliceAsBytes(o.x.x));
-            if (!reverse) {
-                y_gpu = try ctx.acquirePooled(act_bytes);
-                @memcpy(y_gpu.?.buf.bytes()[0..act_bytes], std.mem.sliceAsBytes(o.y.x));
+            if (t.m.ops.lookupBound(std.mem.sliceAsBytes(o.x.x).ptr, act_bytes)) |b_| {
+                x_bound = b_;
             } else {
-                dy_gpu = try ctx.acquirePooled(act_bytes);
-                @memcpy(dy_gpu.?.buf.bytes()[0..act_bytes], std.mem.sliceAsBytes(o.y.g));
-                dx_gpu = try ctx.acquirePooled(act_bytes);
-                @memcpy(dx_gpu.?.buf.bytes()[0..act_bytes], std.mem.sliceAsBytes(o.x.g));
+                x_gpu = try ctx.acquirePooled(act_bytes);
+                @memcpy(x_gpu.?.buf.bytes()[0..act_bytes], std.mem.sliceAsBytes(o.x.x));
+                x_bound = .{ .buffer = x_gpu.?.buf, .offset = 0 };
+            }
+            if (!reverse) {
+                if (t.m.ops.lookupBound(std.mem.sliceAsBytes(o.y.x).ptr, act_bytes)) |b_| {
+                    y_bound = b_;
+                } else {
+                    y_gpu = try ctx.acquirePooled(act_bytes);
+                    @memcpy(y_gpu.?.buf.bytes()[0..act_bytes], std.mem.sliceAsBytes(o.y.x));
+                    y_bound = .{ .buffer = y_gpu.?.buf, .offset = 0 };
+                }
+            } else {
+                if (t.m.ops.lookupBound(std.mem.sliceAsBytes(o.y.g).ptr, act_bytes)) |b_| {
+                    dy_bound = b_;
+                } else {
+                    dy_gpu = try ctx.acquirePooled(act_bytes);
+                    @memcpy(dy_gpu.?.buf.bytes()[0..act_bytes], std.mem.sliceAsBytes(o.y.g));
+                    dy_bound = .{ .buffer = dy_gpu.?.buf, .offset = 0 };
+                }
+                if (t.m.ops.lookupBound(std.mem.sliceAsBytes(o.x.g).ptr, act_bytes)) |b_| {
+                    dx_bound = b_;
+                } else {
+                    dx_gpu = try ctx.acquirePooled(act_bytes);
+                    @memcpy(dx_gpu.?.buf.bytes()[0..act_bytes], std.mem.sliceAsBytes(o.x.g));
+                    dx_bound = .{ .buffer = dx_gpu.?.buf, .offset = 0 };
+                }
             }
         }
 
+        const use_nax = if (t.m.ctx) |ctx| tune_nax.available(ctx) else false;
+        const nax_max_rows: usize = if (metal.metal.Device.recommendedMaxWorkingSetSize() >= 48 << 30) 24576 else 8192;
+        const max_e_cap: usize = if (use_nax) @max(c.experts, 16) else 16;
+        const max_rows_cap: usize = if (use_nax) nax_max_rows else 4096;
         const token_slot = try t.a.alloc(u32, n_tokens);
         @memset(token_slot, std.math.maxInt(u32));
-        const active_buf = try t.a.alloc(u32, @min(n_tokens, 4096));
+        const active_buf = try t.a.alloc(u32, @min(n_tokens, max_rows_cap));
         const csr_starts_buf = try t.a.alloc(u32, active_buf.len + 1);
-        const csr_indices_buf = try t.a.alloc(u32, 4096);
+        const csr_indices_buf = try t.a.alloc(u32, max_rows_cap);
+        const active_experts = try t.a.alloc(u32, c.experts);
+        const seg = try t.a.alloc(u32, max_e_cap + 1);
 
         for (t.m.layers[o.layer].groups) |group| {
-            var first = group.first;
-            while (first < group.first + group.n) {
-                if (offsets[first] == offsets[first + 1]) {
-                    first += 1;
-                    continue;
+            const pinned = group.banks[0].codes != null and group.banks[0].codes.?.gpu != null and
+                group.banks[1].codes != null and group.banks[1].codes.?.gpu != null and
+                group.banks[2].codes != null and group.banks[2].codes.?.gpu != null;
+            const max_chunk_experts: usize = if (use_nax and pinned) group.n else 16;
+            const max_chunk_rows: usize = if (use_nax and pinned) nax_max_rows else 4096;
+            var n_act_e: usize = 0;
+            for (0..group.n) |le| {
+                const ge = group.first + le;
+                if (offsets[ge] < offsets[ge + 1]) {
+                    active_experts[n_act_e] = @intCast(le);
+                    n_act_e += 1;
                 }
-                var end = first + 1;
-                while (end < group.first + group.n and end - first < 8 and offsets[end + 1] > offsets[end] and offsets[end + 1] - offsets[first] <= 4096) end += 1;
-                const count = end - first;
-                var start = offsets[first];
-                while (start < offsets[end]) : (start += 4096) {
-                    const stop = @min(start + 4096, offsets[end]);
+            }
+            var ci: usize = 0;
+            while (ci < n_act_e) {
+                const first_ge = group.first + active_experts[ci];
+                var cj = ci + 1;
+                while (cj < n_act_e and cj - ci < max_chunk_experts) {
+                    const next_ge = group.first + active_experts[cj];
+                    if (offsets[next_ge + 1] - offsets[first_ge] > max_chunk_rows) break;
+                    cj += 1;
+                }
+                const chunk_e = active_experts[ci..cj];
+                const count = chunk_e.len;
+                const last_ge = group.first + chunk_e[count - 1];
+                const chunk_start = offsets[first_ge];
+                const chunk_end = offsets[last_ge + 1];
+
+                var start = chunk_start;
+                while (start < chunk_end) : (start += max_chunk_rows) {
+                    const stop = @min(start + max_chunk_rows, chunk_end);
                     const idx = slots[start..stop];
                     const rows = idx.len;
-                    var seg: [9]u32 = undefined;
                     const starts = seg[0 .. count + 1];
                     starts[0] = 0;
-                    for (starts[1..], first + 1..) |*v, i| v.* = @intCast(@min(stop, offsets[i]) - start);
-                    const e = first - group.first;
+                    if (count == 1) {
+                        starts[1] = @intCast(rows);
+                    } else {
+                        for (chunk_e, 0..) |le, u| {
+                            starts[u + 1] = @intCast(offsets[group.first + le + 1] - start);
+                        }
+                    }
 
                     var tmp = Arena.init(t.m.a);
                     defer tmp.deinit();
-                    const ta = tmp.allocator();
+                    const ta = if (t.m.scratch_arena) |u| blk: {
+                        u.reset();
+                        break :blk u.allocator();
+                    } else tmp.allocator();
+                    defer if (t.m.scratch_arena) |u| u.reset();
 
                     const sel = try ta.alloc(i32, rows);
                     const rw = try ta.alloc(f32, rows);
@@ -1903,17 +1951,17 @@ const Routed = struct {
                     const sv_up = try ta.alloc(f32, count * h);
                     const su_down = try ta.alloc(f32, count * h);
                     const sv_down = try ta.alloc(f32, count * d);
-                    try foldExpertScaleHost(t.m, t.p, group.banks[0].su, e, count, su_gate);
-                    try foldExpertScaleHost(t.m, t.p, group.banks[0].sv, e, count, sv_gate);
-                    try foldExpertScaleHost(t.m, t.p, group.banks[1].su, e, count, su_up);
-                    try foldExpertScaleHost(t.m, t.p, group.banks[1].sv, e, count, sv_up);
-                    try foldExpertScaleHost(t.m, t.p, group.banks[2].su, e, count, su_down);
-                    try foldExpertScaleHost(t.m, t.p, group.banks[2].sv, e, count, sv_down);
+                    try foldExpertScaleHost(t.m, t.p, group.banks[0].su, chunk_e, su_gate);
+                    try foldExpertScaleHost(t.m, t.p, group.banks[0].sv, chunk_e, sv_gate);
+                    try foldExpertScaleHost(t.m, t.p, group.banks[1].su, chunk_e, su_up);
+                    try foldExpertScaleHost(t.m, t.p, group.banks[1].sv, chunk_e, sv_up);
+                    try foldExpertScaleHost(t.m, t.p, group.banks[2].su, chunk_e, su_down);
+                    try foldExpertScaleHost(t.m, t.p, group.banks[2].sv, chunk_e, sv_down);
 
                     const banks = tune.RaggedMlpBanks{
-                        .gate = try group.banks[0].codesSpec(t.m, ta, e, count),
-                        .up = try group.banks[1].codesSpec(t.m, ta, e, count),
-                        .down = try group.banks[2].codesSpec(t.m, ta, e, count),
+                        .gate = try group.banks[0].codesSpecIndexed(t.m, ta, chunk_e),
+                        .up = try group.banks[1].codesSpecIndexed(t.m, ta, chunk_e),
+                        .down = try group.banks[2].codesSpecIndexed(t.m, ta, chunk_e),
                         .su_gate = su_gate,
                         .sv_gate = sv_gate,
                         .su_up = su_up,
@@ -1948,10 +1996,10 @@ const Routed = struct {
                             csr_indices_buf[csr_starts_buf[u]] = @intCast(ri);
                         }
                         gpu_io = .{
-                            .x_full = .{ .buffer = x_gpu.?.buf, .offset = 0 },
-                            .y_full = if (!reverse) .{ .buffer = y_gpu.?.buf, .offset = 0 } else .{ .buffer = x_gpu.?.buf, .offset = 0 },
-                            .dy_full = if (reverse) .{ .buffer = dy_gpu.?.buf, .offset = 0 } else null,
-                            .dx_full = if (reverse) .{ .buffer = dx_gpu.?.buf, .offset = 0 } else null,
+                            .x_full = x_bound.?,
+                            .y_full = if (!reverse) y_bound.? else x_bound.?,
+                            .dy_full = if (reverse) dy_bound else null,
+                            .dx_full = if (reverse) dx_bound else null,
                             .sel = sel,
                             .active_tokens = active_buf[0..n_active],
                             .csr_starts = csr_starts_buf[0 .. n_active + 1],
@@ -1992,8 +2040,8 @@ const Routed = struct {
                         .d_su_down = d_su_down,
                         .d_sv_down = d_sv_down,
                     };
+                    t.m.prof.experts_chunks += 1;
                     if (gpu_io != null) {
-                        t.m.prof.experts_chunks += 1;
                         try t.m.ops.stqRaggedMlpBwd(&.{}, rw, starts, banks, &.{}, &.{}, mlp_grads, gpu_io);
                     } else {
                         const x_rows = try ta.alloc(f32, rows * d);
@@ -2005,21 +2053,21 @@ const Routed = struct {
                         try t.m.ops.scatterAddRows(dx_rows, sel, o.x.g, d);
                     }
                     for (idx, d_rw) |slot, dw| o.w.g[slot] += dw;
-                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[0].su, e, count, d_su_gate);
-                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[0].sv, e, count, d_sv_gate);
-                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[1].su, e, count, d_su_up);
-                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[1].sv, e, count, d_sv_up);
-                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[2].su, e, count, d_su_down);
-                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[2].sv, e, count, d_sv_down);
+                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[0].su, chunk_e, d_su_gate);
+                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[0].sv, chunk_e, d_sv_gate);
+                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[1].su, chunk_e, d_su_up);
+                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[1].sv, chunk_e, d_sv_up);
+                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[2].su, chunk_e, d_su_down);
+                    gradExpertScaleHost(t.m, t.p, t.grads.?, group.banks[2].sv, chunk_e, d_sv_down);
                 }
-                first = end;
+                ci = cj;
             }
         }
         if (t.m.ctx != null) {
             if (!reverse) {
-                @memcpy(std.mem.sliceAsBytes(o.y.x), y_gpu.?.buf.bytes()[0..act_bytes]);
+                if (y_gpu) |yg| @memcpy(std.mem.sliceAsBytes(o.y.x), yg.buf.bytes()[0..act_bytes]);
             } else {
-                @memcpy(std.mem.sliceAsBytes(o.x.g), dx_gpu.?.buf.bytes()[0..act_bytes]);
+                if (dx_gpu) |dxg| @memcpy(std.mem.sliceAsBytes(o.x.g), dxg.buf.bytes()[0..act_bytes]);
             }
         }
     }
@@ -2085,12 +2133,17 @@ fn headLoss(m: *Model, p: []const Buf, s: Stream, batch: types.BatchView, chunk:
     while (start < n) : (start += @min(step, n - start)) {
         var tmp = Arena.init(m.a);
         defer tmp.deinit();
-        var t = Tape{ .m = m, .a = tmp.allocator(), .p = p, .grads = grads };
+        const ta = if (m.layer_arena) |la| blk: {
+            la.reset();
+            break :blk la.allocator();
+        } else tmp.allocator();
+        defer if (m.layer_arena) |la| la.reset();
+        var t = Tape{ .m = m, .a = ta, .p = p, .grads = grads };
         const len = @min(step, n - start);
         const stream = Stream{ .x = s.x.sub(start * 4 * d, len * 4 * d), .pre = s.pre.sub(start * 4, len * 4) };
         const x = try t.norm(try Collapse.run(&t, stream), m.final);
         const top = try t.a.alloc(f32, len * d);
-        for (top, batch.teacher_top_bf16[start * d ..][0 .. len * d]) |*v, u| v.* = bf(u);
+        try m.ops.bf16Unpack(batch.teacher_top_bf16[start * d ..][0 .. len * d], top);
         if (fused_stq_head) {
             const su = try t.read(m.head.su, 0, d);
             const sv = try t.read(m.head.sv, 0, vocab);
@@ -2155,7 +2208,11 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
     }
     var arena = Arena.init(m.a);
     defer arena.deinit();
-    const a = arena.allocator();
+    const a = if (m.batch_arena) |ba| blk: {
+        ba.reset();
+        break :blk ba.allocator();
+    } else arena.allocator();
+    defer if (m.batch_arena) |ba| ba.reset();
     var b = Batch{ .a = a, .saved = try a.alloc(Saved, m.c.layers), .len = batch.seq_len, .counts = counts, .training = grads != null };
     @memset(b.saved, .{});
     m.codes_wait_s = 0;
@@ -2167,12 +2224,17 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
     for (b.saved, 0..) |*checkpoint, l| {
         var tmp = Arena.init(m.a);
         defer tmp.deinit();
-        var t = Tape{ .a = tmp.allocator(), .m = m, .p = p };
+        const ta = if (m.layer_arena) |la| blk: {
+            la.reset();
+            break :blk la.allocator();
+        } else tmp.allocator();
+        defer if (m.layer_arena) |la| la.reset();
+        var t = Tape{ .a = ta, .m = m, .p = p };
         if (b.training) {
             checkpoint.input.pre = try s.pre.copy(a);
             if (m.smooth) checkpoint.input.x = try s.x.copy(a) else {
                 checkpoint.stream_bf16 = try a.alloc(u16, s.x.x.len);
-                pack.bf16FromF32Slice(s.x.x, checkpoint.stream_bf16);
+                try m.ops.bf16Pack(s.x.x, checkpoint.stream_bf16);
             }
         }
         const next = try block(&t, &b, l, s);
@@ -2198,15 +2260,20 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
             l -= 1;
             const ratio = m.ops.rescaledCotangent(s.x.g, target);
             divisor *= @as(f64, ratio);
-            scale(s.pre.g, ratio);
-            for (b.saved[0 .. l + 1]) |saved| scale(saved.ckv.g, ratio);
+            try m.ops.scaleF32(s.pre.g, ratio);
+            for (b.saved[0 .. l + 1]) |saved| try m.ops.scaleF32(saved.ckv.g, ratio);
             var tmp = Arena.init(m.a);
             defer tmp.deinit();
-            var t = Tape{ .a = tmp.allocator(), .m = m, .p = p, .grads = g };
+            const ta = if (m.layer_arena) |la| blk: {
+                la.reset();
+                break :blk la.allocator();
+            } else tmp.allocator();
+            defer if (m.layer_arena) |la| la.reset();
+            var t = Tape{ .a = ta, .m = m, .p = p, .grads = g };
             var input = b.saved[l].input;
             if (!m.smooth) {
                 input.x = .{ .x = s.x.x };
-                for (input.x.x, b.saved[l].stream_bf16) |*v, u| v.* = bf(u);
+                try m.ops.bf16Unpack(b.saved[l].stream_bf16, input.x.x);
             }
             input.x.g = try zeros(t.a, input.x.x.len);
             input.pre.g = try zeros(t.a, input.pre.x.len);

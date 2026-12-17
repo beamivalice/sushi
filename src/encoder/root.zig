@@ -49,6 +49,7 @@ pub const tune_dp = @import("tune_dp.zig");
 pub const tune_optim = @import("tune_optim.zig");
 pub const tune_export = @import("tune_export.zig");
 pub const tune_ops = @import("tune_ops.zig");
+pub const tune_nax = @import("tune_nax.zig");
 pub const tune_dsv41 = @import("tune_dsv41.zig");
 pub const tune_trainer = @import("tune_trainer.zig");
 pub const vision_affine = @import("vision_affine.zig");
@@ -103,6 +104,7 @@ test {
     _ = tune_optim;
     _ = tune_export;
     _ = tune_ops;
+    _ = tune_nax;
     _ = tune_dsv41;
     _ = tune_trainer;
 }

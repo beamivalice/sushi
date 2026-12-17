@@ -82,9 +82,14 @@ pub const BufferPool = struct {
     cached_bytes: usize = 0,
     max_cached_bytes: usize = 512 << 20, // 512 MiB cap for pooled idle buffers
 
+    fn bucketSize(min_bytes: usize) usize {
+        const floored = @max(min_bytes, 4096);
+        return std.math.ceilPowerOfTwo(usize, floored) catch floored;
+    }
+
     pub fn acquire(self: *BufferPool, allocator: std.mem.Allocator, dev: *const metal.Device, min_bytes: usize) metal.Error!PoolEntry {
         _ = allocator;
-        const need = @max(min_bytes, 16);
+        const need = bucketSize(min_bytes);
         _ = std.c.pthread_mutex_lock(&self.mu);
         var best_idx: ?usize = null;
         var best_cap: usize = std.math.maxInt(usize);
@@ -92,6 +97,7 @@ pub const BufferPool = struct {
             if (entry.cap >= need and entry.cap <= need *| 2 and entry.cap < best_cap) {
                 best_idx = i;
                 best_cap = entry.cap;
+                if (entry.cap == need) break;
             }
         }
         if (best_idx) |idx| {
@@ -228,6 +234,141 @@ pub const BufferPool = struct {
     }
 };
 
+/// Persistent Metal-backed bump allocator for zero-copy unified-memory activations.
+/// Slabs live in `.arena` residency sets and are reused across layers via `reset()`
+/// with zero `mmap`/free/page-fault churn; `lookupBound` resolves any aligned slice
+/// inside a slab to a zero-copy `metal.Bound` handle.
+pub const UnifiedArena = struct {
+    pub const Slab = struct {
+        buf: metal.Buffer,
+        ptr: [*]u8,
+        cap: usize,
+        used: usize = 0,
+    };
+
+    ctx: *Ctx,
+    slabs: std.ArrayListUnmanaged(Slab) = .empty,
+    default_slab_bytes: usize = 512 << 20,
+    active_slab: usize = 0,
+
+    pub fn init(ctx: *Ctx, default_slab_bytes: usize) UnifiedArena {
+        return .{ .ctx = ctx, .default_slab_bytes = @max(default_slab_bytes, 1 << 20) };
+    }
+
+    pub fn deinit(self: *UnifiedArena) void {
+        for (self.slabs.items) |s| self.ctx.releaseTracked(s.buf, s.cap);
+        self.slabs.deinit(self.ctx.allocator);
+        self.active_slab = 0;
+    }
+
+    /// Rewinds bump cursors across all slabs (keeps Metal buffers resident; zero syscalls).
+    pub fn reset(self: *UnifiedArena) void {
+        for (self.slabs.items) |*s| s.used = 0;
+        self.active_slab = 0;
+    }
+
+    pub fn allocBytesAligned(self: *UnifiedArena, byte_len: usize, align_n: usize) (metal.Error || error{OutOfMemory})![]u8 {
+        if (byte_len == 0) return &.{};
+        const a = @max(align_n, 16);
+        while (self.active_slab < self.slabs.items.len) {
+            const s = &self.slabs.items[self.active_slab];
+            const off = std.mem.alignForward(usize, s.used, a);
+            if (off <= s.cap and byte_len <= s.cap - off) {
+                s.used = off + byte_len;
+                return s.ptr[off..][0..byte_len];
+            }
+            self.active_slab += 1;
+        }
+        const cap = @max(self.default_slab_bytes, std.mem.alignForward(usize, byte_len, 1 << 20));
+        const buf = try self.ctx.allocArenaTracked(cap);
+        errdefer self.ctx.releaseTracked(buf, cap);
+        const raw = buf.bytes();
+        try self.slabs.append(self.ctx.allocator, .{
+            .buf = buf,
+            .ptr = raw.ptr,
+            .cap = cap,
+            .used = byte_len,
+        });
+        self.active_slab = self.slabs.items.len - 1;
+        return raw[0..byte_len];
+    }
+
+    pub fn allocBytes(self: *UnifiedArena, byte_len: usize) (metal.Error || error{OutOfMemory})![]u8 {
+        return self.allocBytesAligned(byte_len, 256);
+    }
+
+    pub fn alloc(self: *UnifiedArena, comptime T: type, count: usize) (metal.Error || error{OutOfMemory})![]T {
+        if (count == 0) return &.{};
+        const byte_len = std.math.mul(usize, count, @sizeOf(T)) catch return error.OutOfMemory;
+        const raw = try self.allocBytesAligned(byte_len, @max(@alignOf(T), 256));
+        const aligned: []align(@alignOf(T)) u8 = @alignCast(raw);
+        return std.mem.bytesAsSlice(T, aligned);
+    }
+
+    pub fn allocZeroed(self: *UnifiedArena, comptime T: type, count: usize) (metal.Error || error{OutOfMemory})![]T {
+        const slice = try self.alloc(T, count);
+        if (slice.len > 0) @memset(slice, 0);
+        return slice;
+    }
+
+    /// Returns a zero-copy `metal.Bound` if `[ptr, ptr + byte_len)` lies inside any slab of this arena
+    /// with 16-byte-aligned offset.
+    pub fn lookupBound(self: *const UnifiedArena, ptr: [*]const u8, byte_len: usize) ?metal.Bound {
+        if (byte_len == 0) return null;
+        const addr = @intFromPtr(ptr);
+        for (self.slabs.items) |s| {
+            const base = @intFromPtr(s.ptr);
+            if (addr >= base and addr - base <= s.cap and byte_len <= s.cap - (addr - base)) {
+                const off = addr - base;
+                if (off % 16 == 0) return .{ .buffer = s.buf, .offset = off };
+                return null;
+            }
+        }
+        return null;
+    }
+
+    pub fn allocator(self: *UnifiedArena) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = vtAlloc,
+        .resize = vtResize,
+        .remap = vtRemap,
+        .free = vtFree,
+    };
+
+    fn vtAlloc(ctx_ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const self: *UnifiedArena = @ptrCast(@alignCast(ctx_ptr));
+        const min_align: usize = if (len >= 64) 256 else 16;
+        const al = @max(alignment.toByteUnits(), min_align);
+        const bytes = self.allocBytesAligned(len, al) catch return null;
+        return bytes.ptr;
+    }
+
+    fn vtResize(ctx_ptr: *anyopaque, mem: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+        const self: *UnifiedArena = @ptrCast(@alignCast(ctx_ptr));
+        if (self.active_slab >= self.slabs.items.len) return false;
+        const s = &self.slabs.items[self.active_slab];
+        const base = @intFromPtr(s.ptr);
+        const addr = @intFromPtr(mem.ptr);
+        if (addr >= base and addr - base + mem.len == s.used) {
+            const off = addr - base;
+            if (new_len <= s.cap - off) {
+                s.used = off + new_len;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn vtRemap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn vtFree(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+};
+
 pub const Ctx = struct {
     allocator: std.mem.Allocator,
     dev: *const metal.Device,
@@ -241,8 +382,13 @@ pub const Ctx = struct {
         const dev = try metal.device();
         const q = try dev.newQueue();
         var pool: BufferPool = .{};
-        if (metal.Device.recommendedMaxWorkingSetSize() >= 48 << 30) {
-            pool.max_cached_bytes = 1536 << 20; // 1.5 GiB cap on >=64 GiB unified-memory hosts
+        const ws = metal.Device.recommendedMaxWorkingSetSize();
+        if (ws >= 128 << 30) {
+            pool.max_cached_bytes = 8 << 30; // 8 GiB cap on >=192 GiB unified-memory hosts
+        } else if (ws >= 48 << 30) {
+            pool.max_cached_bytes = 4 << 30; // 4 GiB cap on >=64 GiB unified-memory hosts
+        } else if (ws >= 16 << 30) {
+            pool.max_cached_bytes = 1 << 30; // 1 GiB cap on >=24 GiB hosts
         }
         return .{
             .allocator = allocator,

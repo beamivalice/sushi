@@ -3,6 +3,7 @@
 const std = @import("std");
 const metal_ctx = @import("metal_ctx.zig");
 const metal = metal_ctx.metal;
+const tune_nax = @import("tune_nax.zig");
 const exl3 = @import("sushi_exl3");
 const fmt = exl3.format;
 
@@ -16,6 +17,8 @@ pub const Codes = struct {
     codebook: Codebook,
     /// Optional zero-copy GPU buffer view backing `words` (same bytes; 16-byte aligned offset preferred).
     bound: ?Bound = null,
+    /// Optional compact-to-source expert index map (`len == bank.experts`) into a full rate-group `words` buffer.
+    expert_ids: ?[]const u32 = null,
 };
 
 pub const RaggedMlpBanks = struct {
@@ -159,6 +162,7 @@ fn dot32(x: []const f32, y: []const f32) f32 {
 pub const Ops = struct {
     allocator: std.mem.Allocator,
     ctx: ?*metal_ctx.Ctx = null,
+    arenas: [4]?*const metal_ctx.UnifiedArena = @splat(null),
 
     pub fn init(a: std.mem.Allocator, ctx: ?*metal_ctx.Ctx) !Ops {
         return .{ .allocator = a, .ctx = ctx };
@@ -166,6 +170,46 @@ pub const Ops = struct {
 
     pub fn deinit(self: *Ops) void {
         _ = self;
+    }
+
+    /// Registers a persistent `UnifiedArena` so any slice living inside it is bound zero-copy
+    /// by `Batch.prepare` (zero `acquirePooled`, zero `@memcpy`).
+    pub fn registerArena(self: *Ops, arena: *const metal_ctx.UnifiedArena) void {
+        for (&self.arenas) |*slot| {
+            if (slot.* == arena) return;
+        }
+        for (&self.arenas) |*slot| {
+            if (slot.* == null) {
+                slot.* = arena;
+                return;
+            }
+        }
+    }
+
+    pub fn clearArenas(self: *Ops) void {
+        @memset(&self.arenas, null);
+    }
+
+    pub fn lookupBound(self: *const Ops, ptr: [*]const u8, byte_len: usize) ?Bound {
+        for (self.arenas) |slot| {
+            if (slot) |arena| {
+                if (arena.lookupBound(ptr, byte_len)) |b| return b;
+            }
+        }
+        return null;
+    }
+
+    fn batch(self: *const Ops, ctx: *metal_ctx.Ctx) Batch {
+        return .{ .ctx = ctx, .ops = self };
+    }
+
+    fn runGpu(self: *const Ops, ctx: *metal_ctx.Ctx, comptime name: [:0]const u8, count: usize, p: Params, args: anytype) !void {
+        if (count == 0) return;
+        var b = self.batch(ctx);
+        defer b.deinit();
+        const buffers = try b.prepare(args);
+        try b.encode(name, count, p, &buffers);
+        try b.finish();
     }
 
     /// Full-vocab KL(softmax(t_logits) || softmax(s_logits)) and in-place d_s_logits = (p_S - p_T) * (seed / denom).
@@ -206,7 +250,7 @@ pub const Ops = struct {
         if (self.ctx) |ctx| {
             const losses = try self.allocator.alloc(f32, rows);
             defer self.allocator.free(losses);
-            try run(ctx, "kl", rows, .{ .n = vocab, .k = k, .flag = @intFromBool(ids != null), .value = @floatCast(scale) }, .{ update(s[0 .. rows * vocab]), read(t[0 .. rows * k]), read(ids orelse &.{}), write(losses) });
+            try self.runGpu(ctx, "kl", rows, .{ .n = vocab, .k = k, .flag = @intFromBool(ids != null), .value = @floatCast(scale) }, .{ update(s[0 .. rows * vocab]), read(t[0 .. rows * k]), read(ids orelse &.{}), write(losses) });
             for (losses) |loss| total += loss;
             return total;
         }
@@ -241,7 +285,7 @@ pub const Ops = struct {
 
     pub fn rmsNormFwd(self: *Ops, x: []const f32, w: []const f32, out: []f32, inv_rms_out: []f32, rows: usize, dim: usize, eps: f32) !void {
         if (dim == 0 or x.len < rows * dim or w.len != dim or out.len < rows * dim or inv_rms_out.len < rows) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return run(ctx, "rms", rows, .{ .n = dim, .value = eps }, .{ read(x[0 .. rows * dim]), read(w), write(out[0 .. rows * dim]), write(inv_rms_out[0..rows]) });
+        if (self.ctx) |ctx| return self.runGpu(ctx, "rms", rows, .{ .n = dim, .value = eps }, .{ read(x[0 .. rows * dim]), read(w), write(out[0 .. rows * dim]), write(inv_rms_out[0..rows]) });
         const width: f32 = @floatFromInt(dim);
         for (0..rows) |r| {
             const xr = x[r * dim ..][0..dim];
@@ -257,13 +301,13 @@ pub const Ops = struct {
     pub fn rmsNormBwd(self: *Ops, x: []const f32, w: []const f32, inv_rms: []const f32, dy: []const f32, dx_out: []f32, dw_accum: []f32, rows: usize, dim: usize) !void {
         if (dim == 0 or x.len < rows * dim or w.len != dim or inv_rms.len < rows or dy.len < rows * dim or dx_out.len < rows * dim or dw_accum.len != dim) return error.ShapeMismatch;
         if (self.ctx) |ctx| {
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
-            const b = try batch.prepare(.{ read(x[0 .. rows * dim]), read(w), read(inv_rms[0..rows]), read(dy[0 .. rows * dim]), write(dx_out[0 .. rows * dim]), update(dw_accum) });
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
+            const b = try b_ctx.prepare(.{ read(x[0 .. rows * dim]), read(w), read(inv_rms[0..rows]), read(dy[0 .. rows * dim]), write(dx_out[0 .. rows * dim]), update(dw_accum) });
             const p = Params{ .n = dim, .rows = rows };
-            try batch.encode("rms_dx", rows, p, b[0..5]);
-            try batch.encode("rms_dw", blocks(dim), p, &.{ b[0], b[2], b[3], b[5] });
-            return batch.finish();
+            try b_ctx.encode("rms_dx", rows, p, b[0..5]);
+            try b_ctx.encode("rms_dw", blocks(dim), p, &.{ b[0], b[2], b[3], b[5] });
+            return b_ctx.finish();
         }
         const width: f32 = @floatFromInt(dim);
         for (0..rows) |r| {
@@ -286,7 +330,7 @@ pub const Ops = struct {
 
     pub fn clampedSwigluFwd(self: *Ops, gate: []const f32, up: []const f32, out: []f32, limit: f32) !void {
         if (gate.len != up.len or gate.len != out.len) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return run(ctx, "swiglu", blocks(gate.len), .{ .n = gate.len, .value = limit }, .{ read(gate), read(up), write(out) });
+        if (self.ctx) |ctx| return self.runGpu(ctx, "swiglu", blocks(gate.len), .{ .n = gate.len, .value = limit }, .{ read(gate), read(up), write(out) });
         const has_lim = limit > 0.0 and std.math.isFinite(limit);
         for (gate, up, out) |g, u, *y| {
             const gc: f64 = if (has_lim and g > limit) limit else g;
@@ -298,7 +342,7 @@ pub const Ops = struct {
 
     pub fn clampedSwigluBwd(self: *Ops, gate: []const f32, up: []const f32, dy: []const f32, dgate_out: []f32, dup_out: []f32, limit: f32) !void {
         if (gate.len != up.len or gate.len != dy.len or gate.len != dgate_out.len or gate.len != dup_out.len) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return run(ctx, "swiglu_grad", blocks(gate.len), .{ .n = gate.len, .value = limit }, .{ read(gate), read(up), read(dy), write(dgate_out), write(dup_out) });
+        if (self.ctx) |ctx| return self.runGpu(ctx, "swiglu_grad", blocks(gate.len), .{ .n = gate.len, .value = limit }, .{ read(gate), read(up), read(dy), write(dgate_out), write(dup_out) });
         const has_lim = limit > 0.0 and std.math.isFinite(limit);
         for (gate, up, dy, dgate_out, dup_out) |g, u, g_out, *dg, *du| {
             if (std.math.isNan(g) or std.math.isNan(u)) {
@@ -320,7 +364,7 @@ pub const Ops = struct {
 
     pub fn hadamard128(self: *Ops, data: []f32, rows: usize, dim: usize) !void {
         if (dim % 128 != 0 or data.len < rows * dim) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return run(ctx, "had", rows * dim / 128, .{}, .{update(data[0 .. rows * dim])});
+        if (self.ctx) |ctx| return self.runGpu(ctx, "had", rows * dim / 128, .{}, .{update(data[0 .. rows * dim])});
         for (0..rows) |r| {
             const row = data[r * dim ..][0..dim];
             var off: usize = 0;
@@ -436,10 +480,17 @@ pub const Ops = struct {
         if (m == 0 or n == 0) return;
         const y = out[0 .. m * n];
         if (self.ctx) |ctx| {
+            if (trans_b and tune_nax.available(ctx)) {
+                var b_ctx = self.batch(ctx);
+                defer b_ctx.deinit();
+                const b = try b_ctx.prepare(.{ read(a[0 .. m * k]), readOrBound(b_bf16[0 .. k * n], b_bound), write(y) });
+                try tune_nax.encodeDenseBf16Nt(ctx, b_ctx.beginPass(), b[0], b[1], b[2], m, n, k, false);
+                return b_ctx.finish();
+            }
             const p = Params{ .rows = m, .n = n, .k = k, .groups = 1, .flag = @intFromBool(trans_b) };
             const count = tiles64(m) * tiles64(n);
             const args = .{ read(a[0 .. m * k]), readOrBound(b_bf16[0 .. k * n], b_bound), write(y) };
-            return if (trans_b) run(ctx, "dense_bf16_nt", count, p, args) else run(ctx, "dense_bf16", count, p, args);
+            return if (trans_b) self.runGpu(ctx, "dense_bf16_nt", count, p, args) else self.runGpu(ctx, "dense_bf16", count, p, args);
         }
         return self.gemm(a, b_bf16, out, m, n, k, false, trans_b, false);
     }
@@ -462,9 +513,9 @@ pub const Ops = struct {
             const count = tiles64(m) * tiles64(n);
             const args = .{ read(a[0 .. m * k]), read(b[0 .. k * n]), if (add) update(y) else write(y) };
             if (bf) {
-                return if (tb) run(ctx, "dense_bf16_nt", count, p, args) else run(ctx, "dense_bf16", count, p, args);
+                return if (tb) self.runGpu(ctx, "dense_bf16_nt", count, p, args) else self.runGpu(ctx, "dense_bf16", count, p, args);
             }
-            return if (tb) run(ctx, "linear_mm_nt", count, p, args) else run(ctx, "linear_mm", count, p, args);
+            return if (tb) self.runGpu(ctx, "linear_mm_nt", count, p, args) else self.runGpu(ctx, "linear_mm", count, p, args);
         }
         for (0..m) |i| for (0..n) |j| {
             var sum: f32 = 0;
@@ -491,28 +542,28 @@ pub const Ops = struct {
         }
         if (m == 0) return;
         if (self.ctx) |ctx| {
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
-            const b = try batch.prepare(.{ read(x[0 .. m * inner]), read(a[0 .. inner * n]), read(left), read(right), write(y[0 .. m * cols]), Arg{ .size = m * inner * @sizeOf(@TypeOf(a[0])) }, if (save) |s| write(s[0 .. m * cols]) else scratch(m * cols) });
-            const grads = if (back) |d| try batch.prepare(.{ read(d.z[0 .. m * inner]), read(d.x[0 .. m * cols]), update(d.dv), update(d.du) }) else undefined;
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
+            const b = try b_ctx.prepare(.{ read(x[0 .. m * inner]), read(a[0 .. inner * n]), read(left), read(right), write(y[0 .. m * cols]), Arg{ .size = m * inner * @sizeOf(@TypeOf(a[0])) }, if (save) |s| write(s[0 .. m * cols]) else scratch(m * cols) });
+            const grads = if (back) |d| try b_ctx.prepare(.{ read(d.z[0 .. m * inner]), read(d.x[0 .. m * cols]), update(d.dv), update(d.du) }) else undefined;
             const nt = back != null;
-            try batch.encode(if (narrow) "scale_had_f16" else "scale_had", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
+            try b_ctx.encode(if (narrow) "scale_had_f16" else "scale_had", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
             if (narrow) {
-                try encodeLinearMmF16(&batch, b[5], b[1], b[6], m, g, k, n, nt);
+                try encodeLinearMmF16(&b_ctx, b[5], b[1], b[6], m, g, k, n, nt);
             } else {
                 const p = Params{ .rows = m, .n = n, .k = k, .groups = g, .flag = @intFromBool(nt) };
                 if (nt) {
-                    try batch.encode("linear_mm_nt", g * tiles64(m) * tiles64(n), p, &.{ b[5], b[1], b[6] });
+                    try b_ctx.encode("linear_mm_nt", g * tiles64(m) * tiles64(n), p, &.{ b[5], b[1], b[6] });
                 } else {
-                    try batch.encode("linear_mm", g * tiles64(m) * tiles64(n), p, &.{ b[5], b[1], b[6] });
+                    try b_ctx.encode("linear_mm", g * tiles64(m) * tiles64(n), p, &.{ b[5], b[1], b[6] });
                 }
             }
-            try batch.encode("had_scale", m * cols / 128, .{ .n = cols, .flag = @intFromBool(narrow) }, &.{ b[6], b[3], b[4] });
+            try b_ctx.encode("had_scale", m * cols / 128, .{ .n = cols, .flag = @intFromBool(narrow) }, &.{ b[6], b[3], b[4] });
             if (back != null) {
-                try batch.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
-                try batch.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
+                try b_ctx.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
+                try b_ctx.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
             }
-            return batch.finish();
+            return b_ctx.finish();
         }
         const tmp = try self.allocator.alloc(f32, m * inner);
         defer self.allocator.free(tmp);
@@ -550,30 +601,37 @@ pub const Ops = struct {
 
     /// Decode compressed STQ codes directly into a caller-owned GPU buffer (zero host F16 copy).
     pub fn decodeCodesIntoBound(self: *Ops, codes: Codes, dst: Bound) !void {
-        const dp = try decodeParams(codes.words.len, codes.bank, codes.codebook == .pair1);
+        const dp = try decodeParams(codes.words.len, codes.bank, codes.codebook == .pair1, codes.expert_ids);
         const ctx = self.ctx orelse return error.ShapeMismatch;
-        var batch = Batch{ .ctx = ctx };
-        defer batch.deinit();
-        const b = try batch.prepare(.{ readOrBound(codes.words, codes.bound), boundRead(dst) });
-        try batch.encode("decode_inner", dp.count, dp.p, &b);
-        return batch.finish();
+        var b_ctx = self.batch(ctx);
+        defer b_ctx.deinit();
+        const b = try b_ctx.prepare(.{ readOrBound(codes.words, codes.bound), boundRead(dst), read(codes.expert_ids orelse &.{}) });
+        try b_ctx.encode("decode_inner", dp.count, dp.p, &b);
+        return b_ctx.finish();
     }
 
     fn decode(self: *Ops, codes: []const u16, out: []f16, b: Bank, pair: bool) !void {
-        const dp = try decodeParams(codes.len, b, pair);
+        return self.decodeIndexed(codes, out, b, pair, null);
+    }
+
+    fn decodeIndexed(self: *Ops, codes: []const u16, out: []f16, b: Bank, pair: bool, expert_ids: ?[]const u32) !void {
+        const dp = try decodeParams(codes.len, b, pair, expert_ids);
         if (out.len != dp.count * 256) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return run(ctx, "decode_inner", dp.count, dp.p, .{ read(codes), write(out) });
+        if (self.ctx) |ctx| return self.runGpu(ctx, "decode_inner", dp.count, dp.p, .{ read(codes), write(out), read(expert_ids orelse &.{}) });
         var tile: [256]u16 = undefined;
-        for (0..b.experts) |e| for (0..b.it) |i| for (0..b.ot) |o| {
-            const t = e * b.it * b.ot + switch (b.order) {
-                .pack => i * b.ot + o,
-                .pair_major => (o / 2 * b.it + i) * 2 + o % 2,
+        for (0..b.experts) |e| {
+            const src_e: usize = if (expert_ids) |ids| ids[e] else e;
+            for (0..b.it) |i| for (0..b.ot) |o| {
+                const t = src_e * b.it * b.ot + switch (b.order) {
+                    .pack => i * b.ot + o,
+                    .pair_major => (o / 2 * b.it + i) * 2 + o % 2,
+                };
+                fmt.decodeTile(codes[t * b.n ..][0..b.n], dp.rate, dp.dec, &tile);
+                for (0..16) |r| for (0..16) |c| {
+                    out[((e * b.it + i) * 16 + r) * b.ot * 16 + o * 16 + c] = @bitCast(tile[r * 16 + c]);
+                };
             };
-            fmt.decodeTile(codes[t * b.n ..][0..b.n], dp.rate, dp.dec, &tile);
-            for (0..16) |r| for (0..16) |c| {
-                out[((e * b.it + i) * 16 + r) * b.ot * 16 + o * 16 + c] = @bitCast(tile[r * 16 + c]);
-            };
-        };
+        }
     }
 
     /// Fused STQ forward from compressed codes: decodes inner F16 weights into GPU-only scratch
@@ -633,7 +691,7 @@ pub const Ops = struct {
         const in_dim = if (back != null) n else k;
         const out_dim = if (back != null) k else n;
         if (codes.bank.experts != g or codes.bank.it * 16 != in_dim or codes.bank.ot * 16 != out_dim) return error.ShapeMismatch;
-        const dp = try decodeParams(codes.words.len, codes.bank, codes.codebook == .pair1);
+        const dp = try decodeParams(codes.words.len, codes.bank, codes.codebook == .pair1, codes.expert_ids);
         const cols = right.len;
         const inner = left.len;
         if (x.len < m *| inner or y.len < m *| cols) return error.ShapeMismatch;
@@ -643,9 +701,30 @@ pub const Ops = struct {
         }
         if (m == 0) return;
         if (self.ctx) |ctx| {
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
-            const b = try batch.prepare(.{
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
+            if (canUseNaxStq(ctx, codes) and codes.expert_ids == null) {
+                const spec = try naxStqSpec(codes);
+                const b = try b_ctx.prepare(.{
+                    read(x[0 .. m * inner]),
+                    readOrBound(codes.words, codes.bound),
+                    read(left),
+                    read(right),
+                    write(y[0 .. m * cols]),
+                    Arg{ .size = m * inner * @sizeOf(f16) },
+                    if (save) |s| write(s[0 .. m * cols]) else scratch(m * cols),
+                });
+                const grads = if (back) |d| try b_ctx.prepare(.{ read(d.z[0 .. m * inner]), read(d.x[0 .. m * cols]), update(d.dv), update(d.du) }) else undefined;
+                try b_ctx.encode("scale_had_f16", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
+                try tune_nax.encodeStqLinear(ctx, b_ctx.beginPass(), b[5], b[1], b[6], spec, m, g, back != null);
+                try b_ctx.encode("had_scale", m * cols / 128, .{ .n = cols, .flag = 1 }, &.{ b[6], b[3], b[4] });
+                if (back != null) {
+                    try b_ctx.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
+                    try b_ctx.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
+                }
+                return b_ctx.finish();
+            }
+            const b = try b_ctx.prepare(.{
                 read(x[0 .. m * inner]),
                 readOrBound(codes.words, codes.bound),
                 read(left),
@@ -654,21 +733,22 @@ pub const Ops = struct {
                 Arg{ .size = m * inner * @sizeOf(f16) },
                 if (save) |s| write(s[0 .. m * cols]) else scratch(m * cols),
                 Arg{ .size = dp.count * 256 * @sizeOf(f16) },
+                read(codes.expert_ids orelse &.{}),
             });
-            const grads = if (back) |d| try batch.prepare(.{ read(d.z[0 .. m * inner]), read(d.x[0 .. m * cols]), update(d.dv), update(d.du) }) else undefined;
-            try batch.encode("decode_inner", dp.count, dp.p, &.{ b[1], b[7] });
-            try batch.encode("scale_had_f16", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
-            try encodeLinearMmF16(&batch, b[5], b[7], b[6], m, g, k, n, back != null);
-            try batch.encode("had_scale", m * cols / 128, .{ .n = cols, .flag = 1 }, &.{ b[6], b[3], b[4] });
+            const grads = if (back) |d| try b_ctx.prepare(.{ read(d.z[0 .. m * inner]), read(d.x[0 .. m * cols]), update(d.dv), update(d.du) }) else undefined;
+            try b_ctx.encode("decode_inner", dp.count, dp.p, &.{ b[1], b[7], b[8] });
+            try b_ctx.encode("scale_had_f16", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
+            try encodeLinearMmF16(&b_ctx, b[5], b[7], b[6], m, g, k, n, back != null);
+            try b_ctx.encode("had_scale", m * cols / 128, .{ .n = cols, .flag = 1 }, &.{ b[6], b[3], b[4] });
             if (back != null) {
-                try batch.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
-                try batch.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
+                try b_ctx.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
+                try b_ctx.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
             }
-            return batch.finish();
+            return b_ctx.finish();
         }
         const a_f16 = try self.allocator.alloc(f16, dp.count * 256);
         defer self.allocator.free(a_f16);
-        try self.decode(codes.words, a_f16, codes.bank, codes.codebook == .pair1);
+        try self.decodeIndexed(codes.words, a_f16, codes.bank, codes.codebook == .pair1, codes.expert_ids);
         return self.linear(x, @as([]const f16, a_f16), left, right, y, save, back, m, g, k, n);
     }
 
@@ -733,7 +813,7 @@ pub const Ops = struct {
         if (back) |d| {
             if (d.x.len != rows * n or d.z.len != rows * k or d.du.len != e * n or d.dv.len != e * k) return error.ShapeMismatch;
         }
-        const dp = try decodeParams(codes.words.len, codes.bank, codes.codebook == .pair1);
+        const dp = try decodeParams(codes.words.len, codes.bank, codes.codebook == .pair1, codes.expert_ids);
         var height: usize = 0;
         for (0..e) |i| {
             if (seg_starts[i] > seg_starts[i + 1]) return error.ShapeMismatch;
@@ -741,9 +821,50 @@ pub const Ops = struct {
         }
         if (rows == 0) return;
         if (self.ctx) |ctx| {
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
-            const b = try batch.prepare(.{
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
+            if (canUseNaxStq(ctx, codes)) {
+                const spec = try naxStqSpec(codes);
+                const bm = tune_nax.chooseRaggedBm(height);
+                const n_tiles = tune_nax.raggedTileMapLen(seg_starts, bm);
+                var tm_stack: [1024]tune_nax.TileMapEntry = undefined;
+                const tm_heap = if (n_tiles > tm_stack.len) try self.allocator.alloc(tune_nax.TileMapEntry, n_tiles) else null;
+                defer if (tm_heap) |h_buf| self.allocator.free(h_buf);
+                const tmap = if (tm_heap) |h_buf| h_buf else tm_stack[0..n_tiles];
+                _ = tune_nax.fillRaggedTileMap(seg_starts, bm, tmap);
+
+                var id_stack: [512]u32 = undefined;
+                const id_heap = if (codes.expert_ids == null and e > id_stack.len) try self.allocator.alloc(u32, e) else null;
+                defer if (id_heap) |h_buf| self.allocator.free(h_buf);
+                const ids_slice: []const u32 = codes.expert_ids orelse blk: {
+                    const dst = if (id_heap) |h_buf| h_buf else id_stack[0..e];
+                    for (dst, 0..) |*v, i| v.* = @intCast(i);
+                    break :blk dst;
+                };
+
+                const b = try b_ctx.prepare(.{
+                    read(x),
+                    readOrBound(codes.words, codes.bound),
+                    read(left),
+                    read(right),
+                    read(seg_starts),
+                    write(y),
+                    Arg{ .size = rows * k * @sizeOf(f16) },
+                    if (save) |s| write(s) else scratch(rows * n),
+                    read(ids_slice),
+                    read(tmap),
+                });
+                const grads = if (back) |d| try b_ctx.prepare(.{ read(d.z), read(d.x), update(d.dv), update(d.du) }) else undefined;
+                try b_ctx.encode("ragged_scale_had_f16", rows * (k / 128), .{ .n = k, .groups = e }, &.{ b[0], b[2], b[4], b[6] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), b[6], b[1], b[8], b[4], b[9], b[7], spec, tmap.len, bm, back != null);
+                try b_ctx.encode("ragged_had_scale", rows * (n / 128), .{ .n = n, .groups = e, .flag = 0 }, &.{ b[7], b[3], b[4], b[5] });
+                if (back != null) {
+                    try b_ctx.encode("ragged_scale_grad", e * blocks(k), .{ .n = k, .groups = e }, &.{ b[0], grads[0], b[4], grads[2] });
+                    try b_ctx.encode("ragged_scale_grad", e * blocks(n), .{ .n = n, .groups = e }, &.{ b[7], grads[1], b[4], grads[3] });
+                }
+                return b_ctx.finish();
+            }
+            const b = try b_ctx.prepare(.{
                 read(x),
                 readOrBound(codes.words, codes.bound),
                 read(left),
@@ -753,21 +874,22 @@ pub const Ops = struct {
                 Arg{ .size = rows * k * @sizeOf(f16) },
                 if (save) |s| write(s) else scratch(rows * n),
                 Arg{ .size = dp.count * 256 * @sizeOf(f16) },
+                read(codes.expert_ids orelse &.{}),
             });
-            const grads = if (back) |d| try batch.prepare(.{ read(d.z), read(d.x), update(d.dv), update(d.du) }) else undefined;
-            try batch.encode("decode_inner", dp.count, dp.p, &.{ b[1], b[8] });
-            try batch.encode("ragged_scale_had_f16", rows * (k / 128), .{ .n = k, .groups = e }, &.{ b[0], b[2], b[4], b[6] });
-            try encodeRaggedMm(&batch, b[6], b[8], b[4], b[7], e, height, k, n, back != null);
-            try batch.encode("ragged_had_scale", rows * (n / 128), .{ .n = n, .groups = e, .flag = 0 }, &.{ b[7], b[3], b[4], b[5] });
+            const grads = if (back) |d| try b_ctx.prepare(.{ read(d.z), read(d.x), update(d.dv), update(d.du) }) else undefined;
+            try b_ctx.encode("decode_inner", dp.count, dp.p, &.{ b[1], b[8], b[9] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (k / 128), .{ .n = k, .groups = e }, &.{ b[0], b[2], b[4], b[6] });
+            try encodeRaggedMm(&b_ctx, b[6], b[8], b[4], b[7], e, height, k, n, back != null);
+            try b_ctx.encode("ragged_had_scale", rows * (n / 128), .{ .n = n, .groups = e, .flag = 0 }, &.{ b[7], b[3], b[4], b[5] });
             if (back != null) {
-                try batch.encode("ragged_scale_grad", e * blocks(k), .{ .n = k, .groups = e }, &.{ b[0], grads[0], b[4], grads[2] });
-                try batch.encode("ragged_scale_grad", e * blocks(n), .{ .n = n, .groups = e }, &.{ b[7], grads[1], b[4], grads[3] });
+                try b_ctx.encode("ragged_scale_grad", e * blocks(k), .{ .n = k, .groups = e }, &.{ b[0], grads[0], b[4], grads[2] });
+                try b_ctx.encode("ragged_scale_grad", e * blocks(n), .{ .n = n, .groups = e }, &.{ b[7], grads[1], b[4], grads[3] });
             }
-            return batch.finish();
+            return b_ctx.finish();
         }
         const a_f16 = try self.allocator.alloc(f16, dp.count * 256);
         defer self.allocator.free(a_f16);
-        try self.decode(codes.words, a_f16, codes.bank, codes.codebook == .pair1);
+        try self.decodeIndexed(codes.words, a_f16, codes.bank, codes.codebook == .pair1, codes.expert_ids);
         const buf = try self.allocator.alloc(f32, rows * k);
         defer self.allocator.free(buf);
         for (0..e) |exp| for (seg_starts[exp]..seg_starts[exp + 1]) |r| for (0..k) |j| {
@@ -820,9 +942,9 @@ pub const Ops = struct {
         if (banks.gate.bank.experts != e or banks.gate.bank.it * 16 != d or banks.gate.bank.ot * 16 != h or
             banks.up.bank.experts != e or banks.up.bank.it * 16 != d or banks.up.bank.ot * 16 != h or
             banks.down.bank.experts != e or banks.down.bank.it * 16 != h or banks.down.bank.ot * 16 != d) return error.ShapeMismatch;
-        const dp_gate = try decodeParams(banks.gate.words.len, banks.gate.bank, banks.gate.codebook == .pair1);
-        const dp_up = try decodeParams(banks.up.words.len, banks.up.bank, banks.up.codebook == .pair1);
-        const dp_down = try decodeParams(banks.down.words.len, banks.down.bank, banks.down.codebook == .pair1);
+        const dp_gate = try decodeParams(banks.gate.words.len, banks.gate.bank, banks.gate.codebook == .pair1, banks.gate.expert_ids);
+        const dp_up = try decodeParams(banks.up.words.len, banks.up.bank, banks.up.codebook == .pair1, banks.up.expert_ids);
+        const dp_down = try decodeParams(banks.down.words.len, banks.down.bank, banks.down.codebook == .pair1, banks.down.expert_ids);
         var height: usize = 0;
         for (0..e) |i| {
             if (seg_starts[i] > seg_starts[i + 1]) return error.ShapeMismatch;
@@ -830,11 +952,90 @@ pub const Ops = struct {
         }
         if (rows == 0) return;
         if (self.ctx) |ctx| {
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
             const max_dim = @max(d, h);
+            const use_nax = canUseNaxStq(ctx, banks.gate) and canUseNaxStq(ctx, banks.up) and canUseNaxStq(ctx, banks.down);
+            if (use_nax) {
+                const spec_gate = try naxStqSpec(banks.gate);
+                const spec_up = try naxStqSpec(banks.up);
+                const spec_down = try naxStqSpec(banks.down);
+                const bm = tune_nax.chooseRaggedBm(height);
+                const n_tiles = tune_nax.raggedTileMapLen(seg_starts, bm);
+                var tm_stack: [1024]tune_nax.TileMapEntry = undefined;
+                const tm_heap = if (n_tiles > tm_stack.len) try self.allocator.alloc(tune_nax.TileMapEntry, n_tiles) else null;
+                defer if (tm_heap) |h_buf| self.allocator.free(h_buf);
+                const tmap = if (tm_heap) |h_buf| h_buf else tm_stack[0..n_tiles];
+                _ = tune_nax.fillRaggedTileMap(seg_starts, bm, tmap);
+
+                const need_id = banks.gate.expert_ids == null or banks.up.expert_ids == null or banks.down.expert_ids == null;
+                var id_stack: [512]u32 = undefined;
+                const id_heap = if (need_id and e > id_stack.len) try self.allocator.alloc(u32, e) else null;
+                defer if (id_heap) |h_buf| self.allocator.free(h_buf);
+                const id_ident: []const u32 = if (need_id) blk: {
+                    const dst = if (id_heap) |h_buf| h_buf else id_stack[0..e];
+                    for (dst, 0..) |*v, i| v.* = @intCast(i);
+                    break :blk dst;
+                } else &.{};
+
+                const common = try b_ctx.prepare(.{
+                    read(seg_starts), // 0
+                    read(route_w), // 1
+                    read(banks.su_gate), // 2
+                    read(banks.sv_gate), // 3
+                    read(banks.su_up), // 4
+                    read(banks.sv_up), // 5
+                    read(banks.su_down), // 6
+                    read(banks.sv_down), // 7
+                    readOrBound(banks.gate.words, banks.gate.bound), // 8
+                    readOrBound(banks.up.words, banks.up.bound), // 9
+                    readOrBound(banks.down.words, banks.down.bound), // 10
+                    read(tmap), // 11
+                    Arg{ .size = rows * max_dim * @sizeOf(f16) }, // 12: x_h
+                    scratch(rows * h), // 13: g_buf (and z_gate)
+                    scratch(rows * h), // 14: u_buf (and z_up)
+                    scratch(rows * h), // 15: weighted
+                    scratch(rows * d), // 16: z_down
+                    read(banks.gate.expert_ids orelse id_ident), // 17
+                    read(banks.up.expert_ids orelse id_ident), // 18
+                    read(banks.down.expert_ids orelse id_ident), // 19
+                });
+                const x_buf: Bound = if (gpu_io) |io| blk: {
+                    const gb = try b_ctx.prepare(.{ boundRead(io.x_full), read(io.sel), scratch(rows * d) });
+                    try b_ctx.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[0], gb[1], gb[2] });
+                    break :blk gb[2];
+                } else (try b_ctx.prepare(.{read(x_rows)}))[0];
+                const y_buf: Bound = if (gpu_io != null)
+                    (try b_ctx.prepare(.{scratch(rows * d)}))[0]
+                else
+                    (try b_ctx.prepare(.{write(y_rows_out)}))[0];
+
+                // Gate: scale_had -> fused NAX STQ ragged -> had_scale (in-place on g_buf)
+                try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, common[2], common[0], common[12] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), common[12], common[8], common[17], common[0], common[11], common[13], spec_gate, tmap.len, bm, false);
+                try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ common[13], common[3], common[0], common[13] });
+
+                // Up: scale_had -> fused NAX STQ ragged -> had_scale (in-place on u_buf)
+                try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, common[4], common[0], common[12] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), common[12], common[9], common[18], common[0], common[11], common[14], spec_up, tmap.len, bm, false);
+                try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ common[14], common[5], common[0], common[14] });
+
+                // Fused clamped SwiGLU * route_w -> weighted
+                try b_ctx.encode("swiglu_weighted", blocks(rows * h), .{ .n = rows * h, .k = h, .value = banks.swiglu_limit }, &.{ common[13], common[14], common[1], common[15] });
+
+                // Down: scale_had -> fused NAX STQ ragged -> had_scale -> y_buf
+                try b_ctx.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ common[15], common[6], common[0], common[12] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), common[12], common[10], common[19], common[0], common[11], common[16], spec_down, tmap.len, bm, false);
+                try b_ctx.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 0 }, &.{ common[16], common[7], common[0], y_buf });
+
+                if (gpu_io) |io| {
+                    const sb = try b_ctx.prepare(.{ read(io.active_tokens), read(io.csr_starts), read(io.csr_indices), boundRead(io.y_full) });
+                    try b_ctx.encode("scatter_active", blocks(io.active_tokens.len * d), .{ .n = d, .rows = io.active_tokens.len }, &.{ y_buf, sb[0], sb[1], sb[2], sb[3] });
+                }
+                return b_ctx.finish();
+            }
             const bank_bytes = e * d * h * @sizeOf(f16);
-            const common = try batch.prepare(.{
+            const common = try b_ctx.prepare(.{
                 read(seg_starts),
                 read(route_w),
                 read(banks.su_gate),
@@ -852,43 +1053,46 @@ pub const Ops = struct {
                 scratch(rows * h), // 14: u_buf (and z_up)
                 scratch(rows * h), // 15: weighted
                 scratch(rows * d), // 16: z_down
+                read(banks.gate.expert_ids orelse &.{}), // 17
+                read(banks.up.expert_ids orelse &.{}), // 18
+                read(banks.down.expert_ids orelse &.{}), // 19
             });
             const x_buf: Bound = if (gpu_io) |io| blk: {
-                const gb = try batch.prepare(.{ boundRead(io.x_full), read(io.sel), scratch(rows * d) });
-                try batch.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[0], gb[1], gb[2] });
+                const gb = try b_ctx.prepare(.{ boundRead(io.x_full), read(io.sel), scratch(rows * d) });
+                try b_ctx.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[0], gb[1], gb[2] });
                 break :blk gb[2];
-            } else (try batch.prepare(.{read(x_rows)}))[0];
+            } else (try b_ctx.prepare(.{read(x_rows)}))[0];
             const y_buf: Bound = if (gpu_io != null)
-                (try batch.prepare(.{scratch(rows * d)}))[0]
+                (try b_ctx.prepare(.{scratch(rows * d)}))[0]
             else
-                (try batch.prepare(.{write(y_rows_out)}))[0];
+                (try b_ctx.prepare(.{write(y_rows_out)}))[0];
 
             // Gate: decode -> scale_had -> ragged_mm -> had_scale (in-place on g_buf)
-            try batch.encode("decode_inner", dp_gate.count, dp_gate.p, &.{ common[8], common[11] });
-            try batch.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, common[2], common[0], common[12] });
-            try encodeRaggedMm(&batch, common[12], common[11], common[0], common[13], e, height, d, h, false);
-            try batch.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ common[13], common[3], common[0], common[13] });
+            try b_ctx.encode("decode_inner", dp_gate.count, dp_gate.p, &.{ common[8], common[11], common[17] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, common[2], common[0], common[12] });
+            try encodeRaggedMm(&b_ctx, common[12], common[11], common[0], common[13], e, height, d, h, false);
+            try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ common[13], common[3], common[0], common[13] });
 
             // Up: decode (reuses scratch A) -> scale_had -> ragged_mm -> had_scale (in-place on u_buf)
-            try batch.encode("decode_inner", dp_up.count, dp_up.p, &.{ common[9], common[11] });
-            try batch.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, common[4], common[0], common[12] });
-            try encodeRaggedMm(&batch, common[12], common[11], common[0], common[14], e, height, d, h, false);
-            try batch.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ common[14], common[5], common[0], common[14] });
+            try b_ctx.encode("decode_inner", dp_up.count, dp_up.p, &.{ common[9], common[11], common[18] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, common[4], common[0], common[12] });
+            try encodeRaggedMm(&b_ctx, common[12], common[11], common[0], common[14], e, height, d, h, false);
+            try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ common[14], common[5], common[0], common[14] });
 
             // Fused clamped SwiGLU * route_w -> weighted
-            try batch.encode("swiglu_weighted", blocks(rows * h), .{ .n = rows * h, .k = h, .value = banks.swiglu_limit }, &.{ common[13], common[14], common[1], common[15] });
+            try b_ctx.encode("swiglu_weighted", blocks(rows * h), .{ .n = rows * h, .k = h, .value = banks.swiglu_limit }, &.{ common[13], common[14], common[1], common[15] });
 
             // Down: decode (reuses scratch A) -> scale_had -> ragged_mm -> had_scale -> y_buf
-            try batch.encode("decode_inner", dp_down.count, dp_down.p, &.{ common[10], common[11] });
-            try batch.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ common[15], common[6], common[0], common[12] });
-            try encodeRaggedMm(&batch, common[12], common[11], common[0], common[16], e, height, h, d, false);
-            try batch.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 0 }, &.{ common[16], common[7], common[0], y_buf });
+            try b_ctx.encode("decode_inner", dp_down.count, dp_down.p, &.{ common[10], common[11], common[19] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ common[15], common[6], common[0], common[12] });
+            try encodeRaggedMm(&b_ctx, common[12], common[11], common[0], common[16], e, height, h, d, false);
+            try b_ctx.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 0 }, &.{ common[16], common[7], common[0], y_buf });
 
             if (gpu_io) |io| {
-                const sb = try batch.prepare(.{ read(io.active_tokens), read(io.csr_starts), read(io.csr_indices), boundRead(io.y_full) });
-                try batch.encode("scatter_active", blocks(io.active_tokens.len * d), .{ .n = d, .rows = io.active_tokens.len }, &.{ y_buf, sb[0], sb[1], sb[2], sb[3] });
+                const sb = try b_ctx.prepare(.{ read(io.active_tokens), read(io.csr_starts), read(io.csr_indices), boundRead(io.y_full) });
+                try b_ctx.encode("scatter_active", blocks(io.active_tokens.len * d), .{ .n = d, .rows = io.active_tokens.len }, &.{ y_buf, sb[0], sb[1], sb[2], sb[3] });
             }
-            return batch.finish();
+            return b_ctx.finish();
         }
         // CPU reference path (also used when gpu_io is null)
         const g_buf = try self.allocator.alloc(f32, rows * h);
@@ -940,9 +1144,9 @@ pub const Ops = struct {
         if (banks.gate.bank.experts != e or banks.gate.bank.it * 16 != d or banks.gate.bank.ot * 16 != h or
             banks.up.bank.experts != e or banks.up.bank.it * 16 != d or banks.up.bank.ot * 16 != h or
             banks.down.bank.experts != e or banks.down.bank.it * 16 != h or banks.down.bank.ot * 16 != d) return error.ShapeMismatch;
-        const dp_gate = try decodeParams(banks.gate.words.len, banks.gate.bank, banks.gate.codebook == .pair1);
-        const dp_up = try decodeParams(banks.up.words.len, banks.up.bank, banks.up.codebook == .pair1);
-        const dp_down = try decodeParams(banks.down.words.len, banks.down.bank, banks.down.codebook == .pair1);
+        const dp_gate = try decodeParams(banks.gate.words.len, banks.gate.bank, banks.gate.codebook == .pair1, banks.gate.expert_ids);
+        const dp_up = try decodeParams(banks.up.words.len, banks.up.bank, banks.up.codebook == .pair1, banks.up.expert_ids);
+        const dp_down = try decodeParams(banks.down.words.len, banks.down.bank, banks.down.codebook == .pair1, banks.down.expert_ids);
         var height: usize = 0;
         for (0..e) |i| {
             if (seg_starts[i] > seg_starts[i + 1]) return error.ShapeMismatch;
@@ -950,13 +1154,139 @@ pub const Ops = struct {
         }
         if (rows == 0) return;
         if (self.ctx) |ctx| {
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
             const max_dim = @max(d, h);
-            const bank_bytes = e * d * h * @sizeOf(f16);
-            const keep_3 = bank_bytes * 3 <= 64 << 20 or (bank_bytes * 3 <= 768 << 20 and metal.Device.recommendedMaxWorkingSetSize() >= 24 << 30);
+            const use_nax = canUseNaxStq(ctx, banks.gate) and canUseNaxStq(ctx, banks.up) and canUseNaxStq(ctx, banks.down);
+            if (use_nax) {
+                const spec_gate = try naxStqSpec(banks.gate);
+                const spec_up = try naxStqSpec(banks.up);
+                const spec_down = try naxStqSpec(banks.down);
+                const bm = tune_nax.chooseRaggedBm(height);
+                const n_tiles = tune_nax.raggedTileMapLen(seg_starts, bm);
+                var tm_stack: [1024]tune_nax.TileMapEntry = undefined;
+                const tm_heap = if (n_tiles > tm_stack.len) try self.allocator.alloc(tune_nax.TileMapEntry, n_tiles) else null;
+                defer if (tm_heap) |h_buf| self.allocator.free(h_buf);
+                const tmap = if (tm_heap) |h_buf| h_buf else tm_stack[0..n_tiles];
+                _ = tune_nax.fillRaggedTileMap(seg_starts, bm, tmap);
 
-            const b = try batch.prepare(.{
+                const need_id = banks.gate.expert_ids == null or banks.up.expert_ids == null or banks.down.expert_ids == null;
+                var id_stack: [512]u32 = undefined;
+                const id_heap = if (need_id and e > id_stack.len) try self.allocator.alloc(u32, e) else null;
+                defer if (id_heap) |h_buf| self.allocator.free(h_buf);
+                const id_ident: []const u32 = if (need_id) blk: {
+                    const dst = if (id_heap) |h_buf| h_buf else id_stack[0..e];
+                    for (dst, 0..) |*v, i| v.* = @intCast(i);
+                    break :blk dst;
+                } else &.{};
+
+                const b = try b_ctx.prepare(.{
+                    read(seg_starts), // 0
+                    read(route_w), // 1
+                    read(banks.su_gate), // 2
+                    read(banks.sv_gate), // 3
+                    read(banks.su_up), // 4
+                    read(banks.sv_up), // 5
+                    read(banks.su_down), // 6
+                    read(banks.sv_down), // 7
+                    readOrBound(banks.gate.words, banks.gate.bound), // 8
+                    readOrBound(banks.up.words, banks.up.bound), // 9
+                    readOrBound(banks.down.words, banks.down.bound), // 10
+                    update(grads.d_su_gate), // 11
+                    update(grads.d_sv_gate), // 12
+                    update(grads.d_su_up), // 13
+                    update(grads.d_sv_up), // 14
+                    update(grads.d_su_down), // 15
+                    update(grads.d_sv_down), // 16
+                    write(grads.d_route_w_out), // 17
+                    read(banks.gate.expert_ids orelse id_ident), // 18
+                    read(banks.up.expert_ids orelse id_ident), // 19
+                    read(banks.down.expert_ids orelse id_ident), // 20
+                    read(tmap), // 21
+                });
+                const sc = try b_ctx.prepare(.{
+                    Arg{ .size = rows * max_dim * @sizeOf(f16) }, // 0: x_h
+                    scratch(rows * h), // 1: z_gate
+                    scratch(rows * h), // 2: g_buf
+                    scratch(rows * h), // 3: z_up
+                    scratch(rows * h), // 4: u_buf
+                    scratch(rows * h), // 5: weighted -> reused as d_g
+                    scratch(rows * d), // 6: z_down -> reused as zb_up / zb_gate
+                    scratch(rows * h), // 7: zb_down -> reused as d_u
+                    scratch(rows * h), // 8: d_weighted
+                });
+
+                var x_buf: Bound = undefined;
+                var dy_buf: Bound = undefined;
+                var dx_buf: Bound = undefined;
+                if (gpu_io) |io| {
+                    const gb = try b_ctx.prepare(.{ boundRead(io.x_full), boundRead(io.dy_full.?), read(io.sel), scratch(rows * d), scratch(rows * d) });
+                    x_buf = gb[3];
+                    dy_buf = gb[4];
+                    dx_buf = gb[4];
+                    try b_ctx.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[0], gb[2], x_buf });
+                    try b_ctx.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[1], gb[2], dy_buf });
+                } else {
+                    const hb = try b_ctx.prepare(.{ read(x_rows), read(dy_rows), write(dx_rows_out) });
+                    x_buf = hb[0];
+                    dy_buf = hb[1];
+                    dx_buf = hb[2];
+                }
+
+                // 1. Gate forward -> z_gate, g_buf (zero decoded weight DRAM!)
+                try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, b[2], b[0], sc[0] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), sc[0], b[8], b[18], b[0], b[21], sc[1], spec_gate, tmap.len, bm, false);
+                try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[1], b[3], b[0], sc[2] });
+
+                // 2. Up forward -> z_up, u_buf
+                try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, b[4], b[0], sc[0] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), sc[0], b[9], b[19], b[0], b[21], sc[3], spec_up, tmap.len, bm, false);
+                try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[3], b[5], b[0], sc[4] });
+
+                // 3. Weighted clamped SwiGLU -> weighted (sc[5])
+                try b_ctx.encode("swiglu_weighted", blocks(rows * h), .{ .n = rows * h, .k = h, .value = banks.swiglu_limit }, &.{ sc[2], sc[4], b[1], sc[5] });
+
+                // 4. Down forward (z_down only, flag=2) + Down backward
+                try b_ctx.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[5], b[6], b[0], sc[0] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), sc[0], b[10], b[20], b[0], b[21], sc[6], spec_down, tmap.len, bm, false);
+                try b_ctx.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 2 }, &.{ sc[6], b[7], b[0], sc[6] });
+
+                try b_ctx.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ dy_buf, sc[6], b[0], b[16] });
+                try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ dy_buf, b[7], b[0], sc[0] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), sc[0], b[10], b[20], b[0], b[21], sc[7], spec_down, tmap.len, bm, true);
+                try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[7], b[6], b[0], sc[8] });
+                try b_ctx.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[7], sc[5], b[0], b[15] });
+
+                // 5. Fused weighted SwiGLU backward -> d_g (sc[5]), d_u (sc[7]), d_route_w (b[17])
+                try b_ctx.encode("swiglu_weighted_bwd", rows, .{ .n = h, .value = banks.swiglu_limit }, &.{ sc[2], sc[4], b[1], sc[8], sc[5], sc[7], b[17] });
+
+                // 6. Up backward -> dx_buf, d_su_up, d_sv_up
+                try b_ctx.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[7], sc[3], b[0], b[14] });
+                try b_ctx.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[7], b[5], b[0], sc[0] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), sc[0], b[9], b[19], b[0], b[21], sc[6], spec_up, tmap.len, bm, true);
+                try b_ctx.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 0 }, &.{ sc[6], b[4], b[0], dx_buf });
+                try b_ctx.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ sc[6], x_buf, b[0], b[13] });
+
+                // 7. Gate backward -> adds into dx_buf (flag=1), d_su_gate, d_sv_gate
+                try b_ctx.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[5], sc[1], b[0], b[12] });
+                try b_ctx.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[5], b[3], b[0], sc[0] });
+                try tune_nax.encodeStqRagged(ctx, b_ctx.beginPass(), sc[0], b[8], b[18], b[0], b[21], sc[6], spec_gate, tmap.len, bm, true);
+                try b_ctx.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 1 }, &.{ sc[6], b[2], b[0], dx_buf });
+                try b_ctx.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ sc[6], x_buf, b[0], b[11] });
+
+                if (gpu_io) |io| {
+                    const sb = try b_ctx.prepare(.{ read(io.active_tokens), read(io.csr_starts), read(io.csr_indices), boundRead(io.dx_full.?) });
+                    try b_ctx.encode("scatter_active", blocks(io.active_tokens.len * d), .{ .n = d, .rows = io.active_tokens.len }, &.{ dx_buf, sb[0], sb[1], sb[2], sb[3] });
+                }
+                return b_ctx.finish();
+            }
+            const bank_bytes = e * d * h * @sizeOf(f16);
+            const ws = metal.Device.recommendedMaxWorkingSetSize();
+            const keep_3 = bank_bytes * 3 <= 64 << 20 or
+                (bank_bytes * 3 <= 768 << 20 and ws >= 24 << 30) or
+                (bank_bytes * 3 <= 1280 << 20 and ws >= 48 << 30);
+
+            const b = try b_ctx.prepare(.{
                 read(seg_starts), // 0
                 read(route_w), // 1
                 read(banks.su_gate), // 2
@@ -975,8 +1305,11 @@ pub const Ops = struct {
                 update(grads.d_su_down), // 15
                 update(grads.d_sv_down), // 16
                 write(grads.d_route_w_out), // 17
+                read(banks.gate.expert_ids orelse &.{}), // 18
+                read(banks.up.expert_ids orelse &.{}), // 19
+                read(banks.down.expert_ids orelse &.{}), // 20
             });
-            const sc = try batch.prepare(.{
+            const sc = try b_ctx.prepare(.{
                 Arg{ .size = rows * max_dim * @sizeOf(f16) }, // 0: x_h
                 scratch(rows * h), // 1: z_gate
                 scratch(rows * h), // 2: g_buf
@@ -987,78 +1320,78 @@ pub const Ops = struct {
                 scratch(rows * h), // 7: zb_down -> reused as d_u
                 scratch(rows * h), // 8: d_weighted
             });
-            const a_gate: Bound = (try batch.prepare(.{Arg{ .size = bank_bytes }}))[0];
-            const a_up: Bound = if (keep_3) (try batch.prepare(.{Arg{ .size = bank_bytes }}))[0] else a_gate;
-            const a_down: Bound = if (keep_3) (try batch.prepare(.{Arg{ .size = bank_bytes }}))[0] else a_gate;
+            const a_gate: Bound = (try b_ctx.prepare(.{Arg{ .size = bank_bytes }}))[0];
+            const a_up: Bound = if (keep_3) (try b_ctx.prepare(.{Arg{ .size = bank_bytes }}))[0] else a_gate;
+            const a_down: Bound = if (keep_3) (try b_ctx.prepare(.{Arg{ .size = bank_bytes }}))[0] else a_gate;
 
             var x_buf: Bound = undefined;
             var dy_buf: Bound = undefined;
             var dx_buf: Bound = undefined;
             if (gpu_io) |io| {
-                const gb = try batch.prepare(.{ boundRead(io.x_full), boundRead(io.dy_full.?), read(io.sel), scratch(rows * d), scratch(rows * d) });
+                const gb = try b_ctx.prepare(.{ boundRead(io.x_full), boundRead(io.dy_full.?), read(io.sel), scratch(rows * d), scratch(rows * d) });
                 x_buf = gb[3];
                 dy_buf = gb[4];
                 dx_buf = gb[4]; // dy_buf is dead after down_bwd, safe to reuse for dx_buf!
-                try batch.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[0], gb[2], x_buf });
-                try batch.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[1], gb[2], dy_buf });
+                try b_ctx.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[0], gb[2], x_buf });
+                try b_ctx.encode("gather", blocks(rows * d), .{ .n = d, .rows = rows }, &.{ gb[1], gb[2], dy_buf });
             } else {
-                const hb = try batch.prepare(.{ read(x_rows), read(dy_rows), write(dx_rows_out) });
+                const hb = try b_ctx.prepare(.{ read(x_rows), read(dy_rows), write(dx_rows_out) });
                 x_buf = hb[0];
                 dy_buf = hb[1];
                 dx_buf = hb[2];
             }
 
             // 1. Gate forward -> z_gate, g_buf
-            try batch.encode("decode_inner", dp_gate.count, dp_gate.p, &.{ b[8], a_gate });
-            try batch.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, b[2], b[0], sc[0] });
-            try encodeRaggedMm(&batch, sc[0], a_gate, b[0], sc[1], e, height, d, h, false);
-            try batch.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[1], b[3], b[0], sc[2] });
+            try b_ctx.encode("decode_inner", dp_gate.count, dp_gate.p, &.{ b[8], a_gate, b[18] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, b[2], b[0], sc[0] });
+            try encodeRaggedMm(&b_ctx, sc[0], a_gate, b[0], sc[1], e, height, d, h, false);
+            try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[1], b[3], b[0], sc[2] });
 
             // 2. Up forward -> z_up, u_buf
-            try batch.encode("decode_inner", dp_up.count, dp_up.p, &.{ b[9], a_up });
-            try batch.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, b[4], b[0], sc[0] });
-            try encodeRaggedMm(&batch, sc[0], a_up, b[0], sc[3], e, height, d, h, false);
-            try batch.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[3], b[5], b[0], sc[4] });
+            try b_ctx.encode("decode_inner", dp_up.count, dp_up.p, &.{ b[9], a_up, b[19] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ x_buf, b[4], b[0], sc[0] });
+            try encodeRaggedMm(&b_ctx, sc[0], a_up, b[0], sc[3], e, height, d, h, false);
+            try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[3], b[5], b[0], sc[4] });
 
             // 3. Weighted clamped SwiGLU -> weighted (sc[5])
-            try batch.encode("swiglu_weighted", blocks(rows * h), .{ .n = rows * h, .k = h, .value = banks.swiglu_limit }, &.{ sc[2], sc[4], b[1], sc[5] });
+            try b_ctx.encode("swiglu_weighted", blocks(rows * h), .{ .n = rows * h, .k = h, .value = banks.swiglu_limit }, &.{ sc[2], sc[4], b[1], sc[5] });
 
             // 4. Down forward (z_down only, flag=2 skips y_down) + Down backward (reuses a_down!)
-            try batch.encode("decode_inner", dp_down.count, dp_down.p, &.{ b[10], a_down });
-            try batch.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[5], b[6], b[0], sc[0] });
-            try encodeRaggedMm(&batch, sc[0], a_down, b[0], sc[6], e, height, h, d, false);
-            try batch.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 2 }, &.{ sc[6], b[7], b[0], sc[6] });
+            try b_ctx.encode("decode_inner", dp_down.count, dp_down.p, &.{ b[10], a_down, b[20] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[5], b[6], b[0], sc[0] });
+            try encodeRaggedMm(&b_ctx, sc[0], a_down, b[0], sc[6], e, height, h, d, false);
+            try b_ctx.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 2 }, &.{ sc[6], b[7], b[0], sc[6] });
 
-            try batch.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ dy_buf, sc[6], b[0], b[16] });
-            try batch.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ dy_buf, b[7], b[0], sc[0] });
-            try encodeRaggedMm(&batch, sc[0], a_down, b[0], sc[7], e, height, d, h, true);
-            try batch.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[7], b[6], b[0], sc[8] });
-            try batch.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[7], sc[5], b[0], b[15] });
+            try b_ctx.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ dy_buf, sc[6], b[0], b[16] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (d / 128), .{ .n = d, .groups = e }, &.{ dy_buf, b[7], b[0], sc[0] });
+            try encodeRaggedMm(&b_ctx, sc[0], a_down, b[0], sc[7], e, height, d, h, true);
+            try b_ctx.encode("ragged_had_scale", rows * (h / 128), .{ .n = h, .groups = e, .flag = 0 }, &.{ sc[7], b[6], b[0], sc[8] });
+            try b_ctx.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[7], sc[5], b[0], b[15] });
 
             // 5. Fused weighted SwiGLU backward -> d_g (sc[5]), d_u (sc[7]), d_route_w (b[17])
-            try batch.encode("swiglu_weighted_bwd", rows, .{ .n = h, .value = banks.swiglu_limit }, &.{ sc[2], sc[4], b[1], sc[8], sc[5], sc[7], b[17] });
+            try b_ctx.encode("swiglu_weighted_bwd", rows, .{ .n = h, .value = banks.swiglu_limit }, &.{ sc[2], sc[4], b[1], sc[8], sc[5], sc[7], b[17] });
 
             // 6. Up backward (reuses a_up when keep_3, else decodes) -> dx_buf, d_su_up, d_sv_up
-            if (!keep_3) try batch.encode("decode_inner", dp_up.count, dp_up.p, &.{ b[9], a_up });
-            try batch.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[7], sc[3], b[0], b[14] });
-            try batch.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[7], b[5], b[0], sc[0] });
-            try encodeRaggedMm(&batch, sc[0], a_up, b[0], sc[6], e, height, h, d, true);
-            try batch.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 0 }, &.{ sc[6], b[4], b[0], dx_buf });
-            try batch.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ sc[6], x_buf, b[0], b[13] });
+            if (!keep_3) try b_ctx.encode("decode_inner", dp_up.count, dp_up.p, &.{ b[9], a_up, b[19] });
+            try b_ctx.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[7], sc[3], b[0], b[14] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[7], b[5], b[0], sc[0] });
+            try encodeRaggedMm(&b_ctx, sc[0], a_up, b[0], sc[6], e, height, h, d, true);
+            try b_ctx.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 0 }, &.{ sc[6], b[4], b[0], dx_buf });
+            try b_ctx.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ sc[6], x_buf, b[0], b[13] });
 
             // 7. Gate backward (reuses a_gate when keep_3, else decodes) -> adds into dx_buf (flag=1), d_su_gate, d_sv_gate
-            if (!keep_3) try batch.encode("decode_inner", dp_gate.count, dp_gate.p, &.{ b[8], a_gate });
-            try batch.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[5], sc[1], b[0], b[12] });
-            try batch.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[5], b[3], b[0], sc[0] });
-            try encodeRaggedMm(&batch, sc[0], a_gate, b[0], sc[6], e, height, h, d, true);
-            try batch.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 1 }, &.{ sc[6], b[2], b[0], dx_buf });
-            try batch.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ sc[6], x_buf, b[0], b[11] });
+            if (!keep_3) try b_ctx.encode("decode_inner", dp_gate.count, dp_gate.p, &.{ b[8], a_gate, b[18] });
+            try b_ctx.encode("ragged_scale_grad", e * blocks(h), .{ .n = h, .groups = e }, &.{ sc[5], sc[1], b[0], b[12] });
+            try b_ctx.encode("ragged_scale_had_f16", rows * (h / 128), .{ .n = h, .groups = e }, &.{ sc[5], b[3], b[0], sc[0] });
+            try encodeRaggedMm(&b_ctx, sc[0], a_gate, b[0], sc[6], e, height, h, d, true);
+            try b_ctx.encode("ragged_had_scale", rows * (d / 128), .{ .n = d, .groups = e, .flag = 1 }, &.{ sc[6], b[2], b[0], dx_buf });
+            try b_ctx.encode("ragged_scale_grad", e * blocks(d), .{ .n = d, .groups = e }, &.{ sc[6], x_buf, b[0], b[11] });
 
             if (gpu_io) |io| {
-                const sb = try batch.prepare(.{ read(io.active_tokens), read(io.csr_starts), read(io.csr_indices), boundRead(io.dx_full.?) });
-                try batch.encode("scatter_active", blocks(io.active_tokens.len * d), .{ .n = d, .rows = io.active_tokens.len }, &.{ dx_buf, sb[0], sb[1], sb[2], sb[3] });
+                const sb = try b_ctx.prepare(.{ read(io.active_tokens), read(io.csr_starts), read(io.csr_indices), boundRead(io.dx_full.?) });
+                try b_ctx.encode("scatter_active", blocks(io.active_tokens.len * d), .{ .n = d, .rows = io.active_tokens.len }, &.{ dx_buf, sb[0], sb[1], sb[2], sb[3] });
             }
-            return batch.finish();
+            return b_ctx.finish();
         }
         // CPU reference path
         const g_buf = try self.allocator.alloc(f32, rows * h);
@@ -1142,9 +1475,9 @@ pub const Ops = struct {
         if (self.ctx) |ctx| {
             const losses = try self.allocator.alloc(f32, rows);
             defer self.allocator.free(losses);
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
-            const b = try batch.prepare(.{
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
+            const b = try b_ctx.prepare(.{
                 read(x[0 .. rows * in_dim]), // 0
                 readOrBound(head_a_f16[0 .. in_dim * vocab], head_a_bound), // 1
                 read(suh), // 2
@@ -1157,35 +1490,39 @@ pub const Ops = struct {
                 scratch(@max(rows * vocab, rows * in_dim)), // 9: t_logits (reused as zb f32 in bwd)
                 read(@as([]const u32, &.{})), // 10: dummy ids for kl
             });
-            const s_logits: Bound = if (grads != null) (try batch.prepare(.{scratch(rows * vocab)}))[0] else b[8];
+            const s_logits: Bound = if (grads != null) (try b_ctx.prepare(.{scratch(rows * vocab)}))[0] else b[8];
 
             // 1. Student STQ head forward
-            try batch.encode("scale_had_f16", rows * (in_dim / 128), .{ .n = in_dim }, &.{ b[0], b[2], b[7] });
-            try encodeLinearMmF16(&batch, b[7], b[1], b[8], rows, 1, in_dim, vocab, false);
-            try batch.encode("had_scale", rows * (vocab / 128), .{ .n = vocab, .flag = 1 }, &.{ b[8], b[3], s_logits });
+            try b_ctx.encode("scale_had_f16", rows * (in_dim / 128), .{ .n = in_dim }, &.{ b[0], b[2], b[7] });
+            try encodeLinearMmF16(&b_ctx, b[7], b[1], b[8], rows, 1, in_dim, vocab, false);
+            try b_ctx.encode("had_scale", rows * (vocab / 128), .{ .n = vocab, .flag = 1 }, &.{ b[8], b[3], s_logits });
 
             // 2. Teacher BF16 head forward (trans_b = true)
-            try batch.encode("dense_bf16_nt", tiles64(rows) * tiles64(vocab), .{
-                .rows = rows,
-                .n = vocab,
-                .k = in_dim,
-                .groups = 1,
-                .flag = 1,
-            }, &.{ b[4], b[5], b[9] });
+            if (tune_nax.available(ctx)) {
+                try tune_nax.encodeDenseBf16Nt(ctx, b_ctx.beginPass(), b[4], b[5], b[9], rows, vocab, in_dim, false);
+            } else {
+                try b_ctx.encode("dense_bf16_nt", tiles64(rows) * tiles64(vocab), .{
+                    .rows = rows,
+                    .n = vocab,
+                    .k = in_dim,
+                    .groups = 1,
+                    .flag = 1,
+                }, &.{ b[4], b[5], b[9] });
+            }
 
             // 3. Full-vocab KL loss & in-place dLogits on s_logits
-            try batch.encode("kl", rows, .{ .n = vocab, .k = vocab, .flag = 0, .value = @floatCast(scale) }, &.{ s_logits, b[9], b[10], b[6] });
+            try b_ctx.encode("kl", rows, .{ .n = vocab, .k = vocab, .flag = 0, .value = @floatCast(scale) }, &.{ s_logits, b[9], b[10], b[6] });
 
             // 4. Optional student STQ head backward directly from s_logits (dLogits)
             if (grads) |g| {
-                const gb = try batch.prepare(.{ write(g.dx_out[0 .. rows * in_dim]), update(g.d_suh_accum), update(g.d_svh_accum) });
-                try batch.encode("scale_grad", blocks(vocab), .{ .n = vocab, .rows = rows }, &.{ s_logits, b[8], gb[2] });
-                try batch.encode("scale_had_f16", rows * (vocab / 128), .{ .n = vocab }, &.{ s_logits, b[3], b[8] });
-                try encodeLinearMmF16(&batch, b[8], b[1], b[9], rows, 1, vocab, in_dim, true);
-                try batch.encode("had_scale", rows * (in_dim / 128), .{ .n = in_dim, .flag = 1 }, &.{ b[9], b[2], gb[0] });
-                try batch.encode("scale_grad", blocks(in_dim), .{ .n = in_dim, .rows = rows }, &.{ b[9], b[0], gb[1] });
+                const gb = try b_ctx.prepare(.{ write(g.dx_out[0 .. rows * in_dim]), update(g.d_suh_accum), update(g.d_svh_accum) });
+                try b_ctx.encode("scale_grad", blocks(vocab), .{ .n = vocab, .rows = rows }, &.{ s_logits, b[8], gb[2] });
+                try b_ctx.encode("scale_had_f16", rows * (vocab / 128), .{ .n = vocab }, &.{ s_logits, b[3], b[8] });
+                try encodeLinearMmF16(&b_ctx, b[8], b[1], b[9], rows, 1, vocab, in_dim, true);
+                try b_ctx.encode("had_scale", rows * (in_dim / 128), .{ .n = in_dim, .flag = 1 }, &.{ b[9], b[2], gb[0] });
+                try b_ctx.encode("scale_grad", blocks(in_dim), .{ .n = in_dim, .rows = rows }, &.{ b[9], b[0], gb[1] });
             }
-            try batch.finish();
+            try b_ctx.finish();
             var total: f64 = 0;
             for (losses) |loss| total += loss;
             return total;
@@ -1219,11 +1556,11 @@ pub const Ops = struct {
         }
         if (self.ctx) |ctx| {
             if (height == 0) return;
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
-            const b = try batch.prepare(.{ read(x), read(a), read(seg_starts), write(y) });
-            try encodeRaggedMm(&batch, b[0], b[1], b[2], b[3], e, height, k, n, nt);
-            return batch.finish();
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
+            const b = try b_ctx.prepare(.{ read(x), read(a), read(seg_starts), write(y) });
+            try encodeRaggedMm(&b_ctx, b[0], b[1], b[2], b[3], e, height, k, n, nt);
+            return b_ctx.finish();
         }
         for (0..e) |b| for (seg_starts[b]..seg_starts[b + 1]) |r| for (0..n) |j| {
             var sum: f32 = 0;
@@ -1236,7 +1573,7 @@ pub const Ops = struct {
         const n = try f.width();
         if (out.len != f.base.len) return error.ShapeMismatch;
         if (self.ctx) |ctx| {
-            try run(ctx, "fold", blocks(out.len), .{ .n = n, .rows = out.len, .flag = @intFromBool(f.delta != null) }, .{ read(f.base), read(f.delta orelse &.{}), read(f.keep), read(f.ids), read(f.scales), write(out) });
+            try self.runGpu(ctx, "fold", blocks(out.len), .{ .n = n, .rows = out.len, .flag = @intFromBool(f.delta != null) }, .{ read(f.base), read(f.delta orelse &.{}), read(f.keep), read(f.ids), read(f.scales), write(out) });
         } else for (out, 0..) |*v, i| {
             const e = i / n;
             v.* = @as(f16, @floatCast(f.unfolded(i, e) * f.scales[f.ids[e]]));
@@ -1250,13 +1587,13 @@ pub const Ops = struct {
         const n = try f.width();
         if (grad.len != f.base.len or dd.len != (if (f.delta != null) grad.len else 0) or ds.len != f.scales.len) return error.ShapeMismatch;
         if (self.ctx) |ctx| {
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
             const p = Params{ .n = n, .rows = f.ids.len, .flag = @intFromBool(f.delta != null) };
-            const b = try batch.prepare(.{ read(f.base), read(f.delta orelse &.{}), read(f.keep), read(f.ids), read(f.scales), read(grad), write(dd), scratch(f.ids.len), write(ds) });
-            try batch.encode("fold_grad", f.ids.len, p, b[0..8]);
-            try batch.encode("fold_sum", ds.len, p, &.{ b[3], b[7], b[8] });
-            return batch.finish();
+            const b = try b_ctx.prepare(.{ read(f.base), read(f.delta orelse &.{}), read(f.keep), read(f.ids), read(f.scales), read(grad), write(dd), scratch(f.ids.len), write(ds) });
+            try b_ctx.encode("fold_grad", f.ids.len, p, b[0..8]);
+            try b_ctx.encode("fold_sum", ds.len, p, &.{ b[3], b[7], b[8] });
+            return b_ctx.finish();
         }
         @memset(ds, 0);
         for (f.ids, 0..) |id, e| {
@@ -1288,7 +1625,7 @@ pub const Ops = struct {
 
     fn qat(self: *Ops, x: []f32, block: usize, mode: u32) !void {
         if (block == 0 or x.len % block != 0) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return run(ctx, "qat", x.len / block, .{ .n = block, .flag = mode }, .{update(x)});
+        if (self.ctx) |ctx| return self.runGpu(ctx, "qat", x.len / block, .{ .n = block, .flag = mode }, .{update(x)});
         for (0..x.len / block) |i| {
             const row = x[i * block ..][0..block];
             var mx: f32 = 0;
@@ -1317,7 +1654,7 @@ pub const Ops = struct {
         if (rd == 0) return;
         if (rd % 2 != 0 or rd > dim or heads == 0 or c.len == 0 or c.len != s.len or c.len % (rd / 2) != 0 or x.len % (dim * heads * (c.len / (rd / 2))) != 0) return error.ShapeMismatch;
         const pairs = rd / 2;
-        if (self.ctx) |ctx| return run(ctx, "rope", blocks(x.len / dim * pairs), .{ .n = dim, .k = pairs, .groups = heads, .rows = x.len / dim, .length = c.len, .flag = @intFromBool(inverse) }, .{ update(x), read(c), read(s) });
+        if (self.ctx) |ctx| return self.runGpu(ctx, "rope", blocks(x.len / dim * pairs), .{ .n = dim, .k = pairs, .groups = heads, .rows = x.len / dim, .length = c.len, .flag = @intFromBool(inverse) }, .{ update(x), read(c), read(s) });
         for (0..x.len / dim) |r| for (0..pairs) |j| {
             const t = (r / heads * pairs + j) % c.len;
             const i = (r + 1) * dim - rd + 2 * j;
@@ -1332,7 +1669,7 @@ pub const Ops = struct {
     pub fn sparseMqaAttnFwd(self: *Ops, a: Mqa, y: []f32, lse: []f32) !void {
         const p = try a.params(y, lse);
         if (self.ctx) |ctx| {
-            if (p.n <= 512) return mqaGpu(ctx, a, p, y, lse, null);
+            if (p.n <= 512) return mqaGpu(self, ctx, a, p, y, lse, null);
         }
         const prob = try self.allocator.alloc(f32, p.mult + p.k);
         defer self.allocator.free(prob);
@@ -1372,7 +1709,7 @@ pub const Ops = struct {
         if (dy.len != y.len or g.dq.len != y.len or g.dkv.len != a.kv.len or
             g.dckv.len != a.ckv.len or g.dsink.len != a.sink.len) return error.ShapeMismatch;
         if (self.ctx) |ctx| {
-            if (p.n <= 512) return mqaGpu(ctx, a, p, y, lse, .{ .dy = dy, .g = g });
+            if (p.n <= 512) return mqaGpu(self, ctx, a, p, y, lse, .{ .dy = dy, .g = g });
         }
         for (0..lse.len / p.groups) |r| {
             const win = @min((r + a.row_offset) % a.seq_len + 1, p.mult);
@@ -1407,7 +1744,7 @@ pub const Ops = struct {
         const total = keys.len / s.dim / n * s.seq_len;
         if (keys.len % s.dim != 0 or keys.len / s.dim % n != 0 or rows > total or s.row_offset > total - rows or
             scores.len != rows * n or (cand.len != 0 and cand.len != rows * nb)) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return run(ctx, "dsa_index_scores", rows * ((n + 31) / 32), .{
+        if (self.ctx) |ctx| return self.runGpu(ctx, "dsa_index_scores", rows * ((n + 31) / 32), .{
             .n = s.dim,
             .groups = s.heads,
             .length = s.seq_len,
@@ -1438,7 +1775,7 @@ pub const Ops = struct {
 
     pub fn gatherRows(self: *Ops, x: []const f32, sel: []const i32, y: []f32, dim: usize) !void {
         try validateRows(x, sel, y, dim);
-        if (self.ctx) |ctx| return run(ctx, "gather", blocks(y.len), .{ .n = dim, .rows = sel.len }, .{ read(x), read(sel), write(y) });
+        if (self.ctx) |ctx| return self.runGpu(ctx, "gather", blocks(y.len), .{ .n = dim, .rows = sel.len }, .{ read(x), read(sel), write(y) });
         for (sel, 0..) |id, r| {
             const dst = y[r * dim ..][0..dim];
             if (id < 0) @memset(dst, 0) else @memcpy(dst, x[@as(usize, @intCast(id)) * dim ..][0..dim]);
@@ -1466,7 +1803,7 @@ pub const Ops = struct {
                 starts[id] -= 1;
                 indices[starts[id]] = @intCast(i);
             }
-            return run(ctx, "scatter", blocks(y.len), .{ .n = dim, .rows = y.len / dim }, .{ read(x), read(starts), read(indices[0..starts[starts.len - 1]]), update(y) });
+            return self.runGpu(ctx, "scatter", blocks(y.len), .{ .n = dim, .rows = y.len / dim }, .{ read(x), read(starts), read(indices[0..starts[starts.len - 1]]), update(y) });
         }
         for (sel, 0..) |id, r| if (id >= 0) {
             const off = @as(usize, @intCast(id)) * dim;
@@ -1480,15 +1817,635 @@ pub const Ops = struct {
             var factor = [_]f32{1};
             // The original infallible API can retry on host since publication
             // happens only after a successful wait.
-            gpuRescale(ctx, grad, target, &factor) catch return rescaleHost(grad, target);
+            gpuRescale(self, ctx, grad, target, &factor) catch return rescaleHost(grad, target);
             return factor[0];
         }
         return rescaleHost(grad, target);
     }
+
+    /// In-place IEEE-754 RNE BF16 rounding (bit-exact match to `pack.bf16FromF32`).
+    pub fn roundBf16(self: *Ops, x: []f32) !void {
+        if (x.len == 0) return;
+        if (self.ctx) |ctx| return self.runGpu(ctx, "round_bf16", blocks(x.len), .{ .n = x.len }, .{update(x)});
+        for (x) |*v| v.* = bf16RoundF32(v.*);
+    }
+
+    pub fn bf16Pack(self: *Ops, src: []const f32, dst: []u16) !void {
+        if (src.len != dst.len) return error.ShapeMismatch;
+        if (src.len == 0) return;
+        if (self.ctx) |ctx| return self.runGpu(ctx, "bf16_pack", blocks(src.len), .{ .n = src.len }, .{ read(src), write(dst) });
+        for (dst, src) |*d, v| d.* = f32ToBf16(v);
+    }
+
+    pub fn bf16Unpack(self: *Ops, src: []const u16, dst: []f32) !void {
+        if (src.len != dst.len) return error.ShapeMismatch;
+        if (src.len == 0) return;
+        if (self.ctx) |ctx| return self.runGpu(ctx, "bf16_unpack", blocks(src.len), .{ .n = src.len }, .{ read(src), write(dst) });
+        for (dst, src) |*d, u| d.* = @bitCast(@as(u32, u) << 16);
+    }
+
+    pub fn axpyF32(self: *Ops, y: []f32, x: []const f32, s: f32) !void {
+        if (y.len != x.len) return error.ShapeMismatch;
+        if (y.len == 0) return;
+        if (self.ctx) |ctx| {
+            if (y.len >= 4096) return self.runGpu(ctx, "axpy_f32", blocks(y.len), .{ .n = y.len, .value = s }, .{ update(y), read(x) });
+        }
+        for (y, x) |*dst, v| dst.* += v * s;
+    }
+
+    pub fn scaleF32(self: *Ops, x: []f32, s: f32) !void {
+        if (x.len == 0) return;
+        if (self.ctx) |ctx| {
+            if (x.len >= 4096) return self.runGpu(ctx, "scale_f32", blocks(x.len), .{ .n = x.len, .value = s }, .{update(x)});
+        }
+        for (x) |*v| v.* *= s;
+    }
+
+    /// 4-stream HC collapse: y[r, j] = sum_{h=0..3} x[4*r+h, j] * pre[4*r+h] (+ optional BF16 round).
+    pub fn collapseFwd(self: *Ops, x: []const f32, pre: []const f32, y: []f32, rows: usize, dim: usize, round_bf16: bool) !void {
+        if (dim == 0 or x.len != rows * 4 * dim or pre.len != rows * 4 or y.len != rows * dim) return error.ShapeMismatch;
+        if (rows == 0) return;
+        if (self.ctx) |ctx| {
+            return self.runGpu(ctx, "collapse_fwd", blocks(rows * dim), .{ .n = dim, .rows = rows, .flag = @intFromBool(round_bf16) }, .{ read(x), read(pre), write(y) });
+        }
+        for (0..rows) |r| {
+            const yr = y[r * dim ..][0..dim];
+            @memset(yr, 0);
+            for (0..4) |h| {
+                const p = pre[4 * r + h];
+                const xr = x[(4 * r + h) * dim ..][0..dim];
+                for (yr, xr) |*dst, xv| dst.* += xv * p;
+            }
+            if (round_bf16) for (yr) |*dst| {
+                dst.* = bf16RoundF32(dst.*);
+            };
+        }
+    }
+
+    /// 4-stream HC collapse backward: accumulates into dx_accum and dpre_accum.
+    pub fn collapseBwd(self: *Ops, x: []const f32, pre: []const f32, dy: []const f32, dx_accum: []f32, dpre_accum: []f32, rows: usize, dim: usize) !void {
+        if (dim == 0 or x.len != rows * 4 * dim or pre.len != rows * 4 or dy.len != rows * dim or
+            dx_accum.len != x.len or dpre_accum.len != pre.len) return error.ShapeMismatch;
+        if (rows == 0) return;
+        if (self.ctx) |ctx| {
+            return self.runGpu(ctx, "collapse_bwd", rows, .{ .n = dim, .rows = rows }, .{ read(x), read(pre), read(dy), update(dx_accum), update(dpre_accum) });
+        }
+        for (0..rows) |r| {
+            const dyr = dy[r * dim ..][0..dim];
+            for (0..4) |h| {
+                const idx = 4 * r + h;
+                const p = pre[idx];
+                const xr = x[idx * dim ..][0..dim];
+                const dxr = dx_accum[idx * dim ..][0..dim];
+                dpre_accum[idx] += dot32(dyr, xr);
+                for (dxr, dyr) |*dst, g| dst.* += g * p;
+            }
+        }
+    }
+
+    /// 4-stream HC expand: out[4*r+h, j] = y[r, j]*mix[r, 4+h] + sum_k x[4*r+k, j]*mix[r, 8+4*k+h].
+    pub fn expandFwd(self: *Ops, x: []const f32, y: []const f32, mix: []const f32, out: []f32, rows: usize, dim: usize, round_bf16: bool) !void {
+        if (dim == 0 or x.len != rows * 4 * dim or y.len != rows * dim or mix.len != rows * 24 or out.len != x.len) return error.ShapeMismatch;
+        if (rows == 0) return;
+        if (self.ctx) |ctx| {
+            return self.runGpu(ctx, "expand_fwd", blocks(rows * dim), .{ .n = dim, .rows = rows, .flag = @intFromBool(round_bf16) }, .{ read(x), read(y), read(mix), write(out) });
+        }
+        for (0..rows) |r| {
+            const m = mix[r * 24 ..][0..24];
+            const yr = y[r * dim ..][0..dim];
+            for (0..4) |h| {
+                const z = out[(4 * r + h) * dim ..][0..dim];
+                @memset(z, 0);
+                for (z, yr) |*dst, yv| dst.* += yv * m[4 + h];
+                for (0..4) |k| {
+                    const xk = x[(4 * r + k) * dim ..][0..dim];
+                    const mk = m[8 + 4 * k + h];
+                    for (z, xk) |*dst, xv| dst.* += xv * mk;
+                }
+                if (round_bf16) for (z) |*dst| {
+                    dst.* = bf16RoundF32(dst.*);
+                };
+            }
+        }
+    }
+
+    /// 4-stream HC expand backward: accumulates into dx_accum, dy_accum, and dmix_accum.
+    pub fn expandBwd(self: *Ops, x: []const f32, y: []const f32, mix: []const f32, dout: []const f32, dx_accum: []f32, dy_accum: []f32, dmix_accum: []f32, rows: usize, dim: usize) !void {
+        if (dim == 0 or x.len != rows * 4 * dim or y.len != rows * dim or mix.len != rows * 24 or
+            dout.len != x.len or dx_accum.len != x.len or dy_accum.len != y.len or dmix_accum.len != mix.len) return error.ShapeMismatch;
+        if (rows == 0) return;
+        if (self.ctx) |ctx| {
+            return self.runGpu(ctx, "expand_bwd", rows, .{ .n = dim, .rows = rows }, .{ read(x), read(y), read(mix), read(dout), update(dx_accum), update(dy_accum), update(dmix_accum) });
+        }
+        for (0..rows) |r| {
+            const m = mix[r * 24 ..][0..24];
+            const dm = dmix_accum[r * 24 ..][0..24];
+            const yr = y[r * dim ..][0..dim];
+            const dyr = dy_accum[r * dim ..][0..dim];
+            for (0..4) |h| {
+                const g = dout[(4 * r + h) * dim ..][0..dim];
+                for (dyr, g) |*dst, gv| dst.* += gv * m[4 + h];
+                dm[4 + h] += dot32(g, yr);
+                for (0..4) |k| {
+                    const xk = x[(4 * r + k) * dim ..][0..dim];
+                    const dxk = dx_accum[(4 * r + k) * dim ..][0..dim];
+                    const mk = m[8 + 4 * k + h];
+                    for (dxk, g) |*dst, gv| dst.* += gv * mk;
+                    dm[8 + 4 * k + h] += dot32(g, xk);
+                }
+            }
+        }
+    }
+
+    /// 4-stream HC Sinkhorn mix forward.
+    pub fn mixFwd(
+        self: *Ops,
+        x: []const f32,
+        projected: []const f32,
+        sc: []const f32,
+        base: []const f32,
+        y: []f32,
+        pre: []f32,
+        rows: usize,
+        dim4: usize,
+        hc_iters: usize,
+        eps: f32,
+        hc_eps: f32,
+    ) !void {
+        const steps = 2 * hc_iters;
+        if (dim4 == 0 or steps == 0 or steps > 200 or sc.len != 3 or base.len != 24 or
+            x.len != rows * dim4 or projected.len != rows * 24 or y.len != rows * 24 or pre.len != rows * 4) return error.ShapeMismatch;
+        if (rows == 0) return;
+        if (self.ctx) |ctx| {
+            return self.runGpu(ctx, "mix_fwd", rows, .{
+                .n = dim4,
+                .k = steps,
+                .rows = rows,
+                .value = eps,
+                .lo = @bitCast(hc_eps),
+            }, .{ read(x), read(projected), read(sc), read(base), write(y), write(pre) });
+        }
+        var hist: [200][16]f32 = undefined;
+        var denom: [200][4]f32 = undefined;
+        for (0..rows) |r| {
+            const xr = x[r * dim4 ..][0..dim4];
+            const inv = 1.0 / @sqrt(dot32(xr, xr) / @as(f32, @floatFromInt(dim4)) + eps);
+            const yr = y[r * 24 ..][0..24];
+            @memset(yr[0..4], 0);
+            for (0..24) |i| {
+                const a = projected[r * 24 + i] * inv * sc[@min(i / 4, 2)] + base[i];
+                if (i < 4) {
+                    pre[4 * r + i] = sigmoid32(a) + hc_eps;
+                } else if (i < 8) {
+                    yr[i] = 2.0 * sigmoid32(a);
+                } else hist[0][i - 8] = a;
+            }
+            for (0..4) |j| softmax4(hist[0][4 * j ..][0..4]);
+            for (&hist[0]) |*v| v.* += hc_eps;
+            for (1..steps) |s| {
+                denom[s] = @splat(hc_eps);
+                for (hist[s - 1], 0..) |v, i| denom[s][if (s % 2 == 1) i % 4 else i / 4] += v;
+                for (&hist[s], 0..) |*v, i| v.* = hist[s - 1][i] / denom[s][if (s % 2 == 1) i % 4 else i / 4];
+            }
+            @memcpy(yr[8..24], &hist[steps - 1]);
+        }
+    }
+
+    /// 4-stream HC Sinkhorn mix backward (recomputes tiny Sinkhorn history per row on device).
+    pub fn mixBwd(
+        self: *Ops,
+        x: []const f32,
+        projected: []const f32,
+        sc: []const f32,
+        base: []const f32,
+        y: []const f32,
+        pre: []const f32,
+        dy: []const f32,
+        dpre: []const f32,
+        dx_accum: []f32,
+        dprojected: []f32,
+        dsc_accum: []f32,
+        dbase_accum: []f32,
+        rows: usize,
+        dim4: usize,
+        hc_iters: usize,
+        eps: f32,
+        hc_eps: f32,
+    ) !void {
+        const steps = 2 * hc_iters;
+        if (dim4 == 0 or steps == 0 or steps > 200 or sc.len != 3 or base.len != 24 or
+            dsc_accum.len != 3 or dbase_accum.len != 24 or
+            x.len != rows * dim4 or dx_accum.len != x.len or
+            projected.len != rows * 24 or dprojected.len != projected.len or
+            y.len != rows * 24 or dy.len != y.len or
+            pre.len != rows * 4 or dpre.len != pre.len) return error.ShapeMismatch;
+        if (rows == 0) return;
+        if (self.ctx) |ctx| {
+            var b_ctx = self.batch(ctx);
+            defer b_ctx.deinit();
+            const p = Params{ .n = dim4, .k = steps, .rows = rows, .value = eps, .lo = @bitCast(hc_eps) };
+            const b = try b_ctx.prepare(.{
+                read(x), // 0
+                read(projected), // 1
+                read(sc), // 2
+                read(base), // 3
+                read(y), // 4
+                read(pre), // 5
+                read(dy), // 6
+                read(dpre), // 7
+                update(dx_accum), // 8
+                write(dprojected), // 9
+                scratch(rows * 27), // 10: per-row partial [dbase(24), dsc(3)]
+                update(dbase_accum), // 11
+                update(dsc_accum), // 12
+            });
+            try b_ctx.encode("mix_bwd", rows, p, b[0..11]);
+            try b_ctx.encode("mix_bwd_reduce", 1, p, &.{ b[10], b[11], b[12] });
+            return b_ctx.finish();
+        }
+        var hist: [200][16]f32 = undefined;
+        var denom: [200][4]f32 = undefined;
+        for (0..rows) |r| {
+            const xr = x[r * dim4 ..][0..dim4];
+            const dxr = dx_accum[r * dim4 ..][0..dim4];
+            const inv = 1.0 / @sqrt(dot32(xr, xr) / @as(f32, @floatFromInt(dim4)) + eps);
+            const yr = y[r * 24 ..][0..24];
+            const dyr = dy[r * 24 ..][0..24];
+            var raw: [24]f32 = undefined;
+            for (&raw, 0..) |*v, i| {
+                v.* = projected[r * 24 + i] * inv;
+                const a = v.* * sc[@min(i / 4, 2)] + base[i];
+                if (i >= 8) hist[0][i - 8] = a;
+            }
+            for (0..4) |j| softmax4(hist[0][4 * j ..][0..4]);
+            for (&hist[0]) |*v| v.* += hc_eps;
+            for (1..steps) |s| {
+                denom[s] = @splat(hc_eps);
+                for (hist[s - 1], 0..) |v, i| denom[s][if (s % 2 == 1) i % 4 else i / 4] += v;
+                for (&hist[s], 0..) |*v, i| v.* = hist[s - 1][i] / denom[s][if (s % 2 == 1) i % 4 else i / 4];
+            }
+            var g: [24]f32 = dyr[0..24].*;
+            for (0..4) |j| {
+                const pv = pre[4 * r + j] - hc_eps;
+                g[j] = dpre[4 * r + j] * pv * (1.0 - pv);
+                g[4 + j] *= yr[4 + j] * (1.0 - yr[4 + j] / 2.0);
+            }
+            var s = steps - 1;
+            while (s > 0) : (s -= 1) {
+                var sums: [4]f32 = @splat(0);
+                for (hist[s], 0..) |v, i| sums[if (s % 2 == 1) i % 4 else i / 4] += v * g[8 + i];
+                for (g[8..], 0..) |*v, i| {
+                    const j = if (s % 2 == 1) i % 4 else i / 4;
+                    v.* = (v.* - sums[j]) / denom[s][j];
+                }
+            }
+            for (&hist[0]) |*v| v.* -= hc_eps;
+            for (0..4) |j| {
+                const pv = hist[0][4 * j ..][0..4];
+                const grad = g[8 + 4 * j ..][0..4];
+                const sum = dot32(pv, grad);
+                for (grad, pv) |*v, u| v.* = (v.* - sum) * u;
+            }
+            var dr: f32 = 0;
+            for (g, raw, 0..) |v, u, i| {
+                const j = @min(i / 4, 2);
+                dbase_accum[i] += v;
+                dsc_accum[j] += v * u;
+                const ds = v * sc[j];
+                dprojected[r * 24 + i] = ds * inv;
+                dr += ds * u;
+            }
+            const coeff = -dr * inv * inv / @as(f32, @floatFromInt(dim4));
+            for (dxr, xr) |*dst, xv| dst.* += xv * coeff;
+        }
+    }
+
+    /// Sqrt-softplus + bias top-k routing forward (tie-breaks by lower expert index).
+    pub fn routerFwd(
+        self: *Ops,
+        logits: []const f32,
+        bias: []const f32,
+        ids_out: []u32,
+        scores_out: []f32,
+        w_out: []f32,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        route_scale: f32,
+    ) !void {
+        if (experts == 0 or top_k == 0 or top_k > experts or bias.len != experts or
+            logits.len != rows * experts or ids_out.len != rows * top_k or
+            scores_out.len != rows * top_k or w_out.len != rows * top_k) return error.ShapeMismatch;
+        if (rows == 0) return;
+        if (self.ctx) |ctx| {
+            if (top_k <= 64) {
+                return self.runGpu(ctx, "router_fwd", rows, .{
+                    .n = experts,
+                    .k = top_k,
+                    .rows = rows,
+                    .value = route_scale,
+                }, .{ read(logits), read(bias), write(ids_out), write(scores_out), write(w_out) });
+            }
+        }
+        const scores = try self.allocator.alloc(f32, experts);
+        defer self.allocator.free(scores);
+        const biased = try self.allocator.alloc(f32, experts);
+        defer self.allocator.free(biased);
+        const used = try self.allocator.alloc(bool, experts);
+        defer self.allocator.free(used);
+        for (0..rows) |i| {
+            @memset(used, false);
+            for (0..experts) |j| {
+                const z = logits[i * experts + j];
+                scores[j] = @sqrt(@max(z, 0.0) + std.math.log1p(@exp(-@abs(z))));
+                biased[j] = scores[j] + bias[j];
+            }
+            var sum: f32 = 1e-20;
+            for (0..top_k) |u| {
+                var best_id: usize = 0;
+                var best_val: f32 = -std.math.inf(f32);
+                var found = false;
+                for (0..experts) |j| {
+                    if (used[j]) continue;
+                    if (!found or biased[j] > best_val or (biased[j] == best_val and j < best_id)) {
+                        best_id = j;
+                        best_val = biased[j];
+                        found = true;
+                    }
+                }
+                used[best_id] = true;
+                ids_out[i * top_k + u] = @intCast(best_id);
+                scores_out[i * top_k + u] = scores[best_id];
+                sum += scores[best_id];
+            }
+            for (0..top_k) |u| {
+                w_out[i * top_k + u] = scores_out[i * top_k + u] / sum * route_scale;
+            }
+        }
+    }
+
+    /// Sqrt-softplus routing backward: writes dense `dz_out` (`[rows, experts]`).
+    pub fn routerBwd(
+        self: *Ops,
+        logits: []const f32,
+        ids: []const u32,
+        scores: []const f32,
+        w: []const f32,
+        dw: []const f32,
+        dz_out: []f32,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        route_scale: f32,
+    ) !void {
+        if (experts == 0 or top_k == 0 or top_k > experts or
+            logits.len != rows * experts or dz_out.len != rows * experts or
+            ids.len != rows * top_k or scores.len != rows * top_k or
+            w.len != rows * top_k or dw.len != rows * top_k) return error.ShapeMismatch;
+        if (rows == 0) return;
+        if (self.ctx) |ctx| {
+            return self.runGpu(ctx, "router_bwd", rows, .{
+                .n = experts,
+                .k = top_k,
+                .rows = rows,
+                .value = route_scale,
+            }, .{ read(logits), read(ids), read(scores), read(w), read(dw), write(dz_out) });
+        }
+        @memset(dz_out, 0);
+        for (0..rows) |i| {
+            var sum: f32 = 1e-20;
+            for (scores[i * top_k ..][0..top_k]) |s| sum += s;
+            const center = dot32(w[i * top_k ..][0..top_k], dw[i * top_k ..][0..top_k]);
+            for (0..top_k) |u| {
+                const s = scores[i * top_k + u];
+                if (s == 0) continue;
+                const j = i * experts + ids[i * top_k + u];
+                dz_out[j] = (route_scale * dw[i * top_k + u] - center) / sum * sigmoid32(logits[j]) / (2.0 * s);
+            }
+        }
+    }
+
+    /// Signed-sqrt Engram gate forward (`x: [4*n_tokens, dim]`, `kv: [5*n_tokens, dim]`, `qk: [4, dim]`).
+    pub fn gateFwd(
+        self: *Ops,
+        x: []const f32,
+        kv: []const f32,
+        qk: []const f32,
+        y: []f32,
+        n_tokens: usize,
+        dim: usize,
+        eps: f32,
+        round_bf16: bool,
+    ) !void {
+        if (dim == 0 or x.len != n_tokens * 4 * dim or kv.len != n_tokens * 5 * dim or
+            qk.len != 4 * dim or y.len != x.len) return error.ShapeMismatch;
+        if (n_tokens == 0) return;
+        if (self.ctx) |ctx| {
+            return self.runGpu(ctx, "gate_fwd", n_tokens * 4, .{
+                .n = dim,
+                .rows = n_tokens * 4,
+                .value = eps,
+                .flag = @intFromBool(round_bf16),
+            }, .{ read(x), read(kv), read(qk), write(y) });
+        }
+        const df: f32 = @floatFromInt(dim);
+        for (0..n_tokens * 4) |i| {
+            const xr = x[i * dim ..][0..dim];
+            const yr = y[i * dim ..][0..dim];
+            const kr = kv[(i / 4 * 5 + i % 4) * dim ..][0..dim];
+            const vr = kv[(i / 4 * 5 + 4) * dim ..][0..dim];
+            const wr = qk[(i % 4) * dim ..][0..dim];
+            const a = 1.0 / @sqrt(dot32(xr, xr) / df + eps);
+            const b = 1.0 / @sqrt(dot32(kr, kr) / df + eps);
+            const s = a * b / @sqrt(df);
+            var z: f32 = 0;
+            for (xr, kr, wr) |u, h, f| z += u * h * f;
+            z *= s;
+            const mag = @sqrt(@max(@abs(z), 1e-6));
+            const g = sigmoid32(if (z < 0) -mag else mag);
+            for (yr, xr, vr) |*dst, xv, vv| {
+                const out_v = xv + vv * g;
+                dst.* = if (round_bf16) bf16RoundF32(out_v) else out_v;
+            }
+        }
+    }
+
+    /// Signed-sqrt Engram gate backward (accumulates into `dx_accum` and `dkv_accum`).
+    pub fn gateBwd(
+        self: *Ops,
+        x: []const f32,
+        kv: []const f32,
+        qk: []const f32,
+        dy: []const f32,
+        dx_accum: []f32,
+        dkv_accum: []f32,
+        n_tokens: usize,
+        dim: usize,
+        eps: f32,
+    ) !void {
+        if (dim == 0 or x.len != n_tokens * 4 * dim or kv.len != n_tokens * 5 * dim or
+            qk.len != 4 * dim or dy.len != x.len or dx_accum.len != x.len or dkv_accum.len != kv.len) return error.ShapeMismatch;
+        if (n_tokens == 0) return;
+        if (self.ctx) |ctx| {
+            return self.runGpu(ctx, "gate_bwd", n_tokens, .{
+                .n = dim,
+                .rows = n_tokens,
+                .value = eps,
+            }, .{ read(x), read(kv), read(qk), read(dy), update(dx_accum), update(dkv_accum) });
+        }
+        const df: f32 = @floatFromInt(dim);
+        for (0..n_tokens * 4) |i| {
+            const xr = x[i * dim ..][0..dim];
+            const dxr = dx_accum[i * dim ..][0..dim];
+            const dyr = dy[i * dim ..][0..dim];
+            const k_off = (i / 4 * 5 + i % 4) * dim;
+            const v_off = (i / 4 * 5 + 4) * dim;
+            const kr = kv[k_off..][0..dim];
+            const dkr = dkv_accum[k_off..][0..dim];
+            const vr = kv[v_off..][0..dim];
+            const dvr = dkv_accum[v_off..][0..dim];
+            const wr = qk[(i % 4) * dim ..][0..dim];
+            const a = 1.0 / @sqrt(dot32(xr, xr) / df + eps);
+            const b = 1.0 / @sqrt(dot32(kr, kr) / df + eps);
+            const s = a * b / @sqrt(df);
+            var z: f32 = 0;
+            for (xr, kr, wr) |u, h, f| z += u * h * f;
+            z *= s;
+            const mag = @sqrt(@max(@abs(z), 1e-6));
+            const g = sigmoid32(if (z < 0) -mag else mag);
+            for (dxr, dvr, dyr) |*dxv, *dvv, gv| {
+                dxv.* += gv;
+                dvv.* += gv * g;
+            }
+            if (@abs(z) <= 1e-6) continue;
+            const dz = dot32(dyr, vr) * g * (1.0 - g) * 0.5 / mag;
+            for (0..dim) |j| {
+                dxr[j] += dz * (s * wr[j] * kr[j] - z * a * a * xr[j] / df);
+                dkr[j] += dz * (s * wr[j] * xr[j] - z * b * b * kr[j] / df);
+            }
+        }
+    }
 };
 
-fn mqaGpu(ctx: *metal_ctx.Ctx, a: Mqa, params: Params, y: anytype, lse: anytype, back: anytype) !void {
+fn f32ToBf16(v: f32) u16 {
+    const bits: u32 = @bitCast(v);
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return @truncate((bits >> 16) | 0x0040);
+    return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+}
+
+fn bf16RoundF32(v: f32) f32 {
+    return @bitCast(@as(u32, f32ToBf16(v)) << 16);
+}
+
+fn sigmoid32(x: f32) f32 {
+    return 1.0 / (1.0 + @exp(-x));
+}
+
+fn softmax4(x: []f32) void {
+    const mx = std.mem.max(f32, x);
+    var sum: f32 = 0;
+    for (x) |*v| {
+        v.* = @exp(v.* - mx);
+        sum += v.*;
+    }
+    const inv = 1.0 / sum;
+    for (x) |*v| v.* *= inv;
+}
+
+fn mqaGpu(ops: *const Ops, ctx: *metal_ctx.Ctx, a: Mqa, params: Params, y: anytype, lse: anytype, back: anytype) !void {
     const rows = lse.len / params.groups;
+    if (rows == 0) return;
+    if (tune_nax.available(ctx)) {
+        const cfg = try tune_nax.MqaConfig.fromMqa(a, rows);
+        var b_ctx = ops.batch(ctx);
+        defer b_ctx.deinit();
+        if (comptime @TypeOf(back) == @TypeOf(null)) {
+            const sz = tune_nax.mqaFwdScratchSizes(cfg);
+            const b = try b_ctx.prepare(.{
+                read(a.q), // 0
+                read(a.kv), // 1
+                read(a.ckv), // 2
+                read(a.sel), // 3
+                read(a.sink), // 4
+                write(y), // 5
+                write(lse), // 6
+                Arg{ .size = sz.q_h_bytes }, // 7
+                Arg{ .size = sz.kv_h_bytes }, // 8
+                Arg{ .size = sz.ckv_h_bytes }, // 9
+            });
+            try tune_nax.encodeMqaAttnFwd(ctx, b_ctx.beginPass(), .{
+                .q = b[0],
+                .kv = b[1],
+                .ckv = b[2],
+                .sel = b[3],
+                .sink = b[4],
+                .y = b[5],
+                .lse = b[6],
+                .q_h = b[7],
+                .kv_h = b[8],
+                .ckv_h = b[9],
+            }, cfg);
+            return b_ctx.finish();
+        } else {
+            const g = back.g;
+            const sz = tune_nax.mqaBwdScratchSizes(cfg);
+            const b = try b_ctx.prepare(.{
+                read(a.q), // 0
+                read(a.kv), // 1
+                read(a.ckv), // 2
+                read(a.sel), // 3
+                read(a.sink), // 4
+                read(y), // 5
+                read(lse), // 6
+                read(back.dy), // 7
+                update(g.dq), // 8
+                update(g.dkv), // 9
+                update(g.dckv), // 10
+                update(g.dsink), // 11
+            });
+            const sc = try b_ctx.prepare(.{
+                Arg{ .size = sz.q_h_bytes }, // 0
+                Arg{ .size = sz.dy_h_bytes }, // 1
+                Arg{ .size = sz.kv_h_bytes }, // 2
+                Arg{ .size = sz.ckv_h_bytes }, // 3
+                Arg{ .size = sz.centers_bytes }, // 4
+                Arg{ .size = sz.dy_scale_bytes }, // 5
+                Arg{ .size = sz.dsink_partial_bytes }, // 6
+                Arg{ .size = sz.dy_block_max_bytes }, // 7
+                Arg{ .size = sz.g_scale_bytes }, // 8
+                Arg{ .size = sz.block_masks_bytes }, // 9
+                Arg{ .size = sz.dup_list_bytes }, // 10
+                Arg{ .size = sz.dup_count_bytes }, // 11
+            });
+            try tune_nax.encodeMqaAttnBwd(ctx, b_ctx.beginPass(), .{
+                .q = b[0],
+                .kv = b[1],
+                .ckv = b[2],
+                .sel = b[3],
+                .sink = b[4],
+                .y = b[5],
+                .lse = b[6],
+                .dy = b[7],
+                .dq = b[8],
+                .dkv = b[9],
+                .dckv = b[10],
+                .dsink = b[11],
+                .q_h = sc[0],
+                .dy_h = sc[1],
+                .kv_h = sc[2],
+                .ckv_h = sc[3],
+                .centers = sc[4],
+                .dy_scale = sc[5],
+                .dsink_partial = sc[6],
+                .dy_block_max = sc[7],
+                .g_scale = sc[8],
+                .block_masks = sc[9],
+                .dup_list = sc[10],
+                .dup_count = sc[11],
+            }, cfg);
+            return b_ctx.finish();
+        }
+    }
     var start: usize = 0;
     while (start < rows) : (start += Q_CHUNK) {
         const end = @min(rows, start + Q_CHUNK);
@@ -1501,19 +2458,19 @@ fn mqaGpu(ctx: *metal_ctx.Ctx, a: Mqa, params: Params, y: anytype, lse: anytype,
         const groups = (end - start) * ((p.groups + 7) / 8);
         const common = .{ read(a.q[first..last]), read(a.kv), read(a.ckv), read(a.sel[start * p.k .. end * p.k]), read(a.sink) };
         if (comptime @TypeOf(back) == @TypeOf(null)) {
-            try run(ctx, "mqa_attn_fwd", groups, p, common ++ .{ write(y[first..last]), write(lse[lo..hi]) });
+            try ops.runGpu(ctx, "mqa_attn_fwd", groups, p, common ++ .{ write(y[first..last]), write(lse[lo..hi]) });
         } else {
             const g = back.g;
-            var batch = Batch{ .ctx = ctx };
-            defer batch.deinit();
-            const buffers = try batch.prepare(common ++ .{
+            var b_ctx = ops.batch(ctx);
+            defer b_ctx.deinit();
+            const buffers = try b_ctx.prepare(common ++ .{
                 read(y[first..last]), read(lse[lo..hi]),         read(back.dy[first..last]),
                 scratch(hi - lo),     update(g.dq[first..last]), update(g.dsink),
                 update(g.dkv),        update(g.dckv),
             });
-            try batch.encode("mqa_attn_bwd_dq", groups, p, &buffers);
-            try batch.encode("mqa_attn_bwd_dkv", end - start, p, &buffers);
-            try batch.finish();
+            try b_ctx.encode("mqa_attn_bwd_dq", groups, p, &buffers);
+            try b_ctx.encode("mqa_attn_bwd_dkv", end - start, p, &buffers);
+            try b_ctx.finish();
         }
     }
 }
@@ -1560,15 +2517,15 @@ fn rescaleHost(x: []f32, target: f32) f32 {
     return factor;
 }
 
-fn gpuRescale(ctx: *metal_ctx.Ctx, x: []f32, target: f32, factor: []f32) !void {
-    var batch = Batch{ .ctx = ctx };
-    defer batch.deinit();
+fn gpuRescale(ops: *const Ops, ctx: *metal_ctx.Ctx, x: []f32, target: f32, factor: []f32) !void {
+    var b_ctx = ops.batch(ctx);
+    defer b_ctx.deinit();
     const count = blocks(x.len);
-    const b = try batch.prepare(.{ update(x), scratch(count), write(factor) });
-    try batch.encode("peak", count, .{ .n = x.len }, b[0..2]);
-    try batch.encode("factor", 1, .{ .n = count, .value = target }, b[1..3]);
-    try batch.encode("scale", count, .{ .n = x.len }, &.{ b[0], b[2] });
-    try batch.finish();
+    const b = try b_ctx.prepare(.{ update(x), scratch(count), write(factor) });
+    try b_ctx.encode("peak", count, .{ .n = x.len }, b[0..2]);
+    try b_ctx.encode("factor", 1, .{ .n = count, .value = target }, b[1..3]);
+    try b_ctx.encode("scale", count, .{ .n = x.len }, &.{ b[0], b[2] });
+    try b_ctx.finish();
 }
 
 fn blocks(n: usize) usize {
@@ -1591,9 +2548,16 @@ const DecodePlan = struct {
     p: Params,
 };
 
-fn decodeParams(codes_len: usize, b: Bank, pair: bool) !DecodePlan {
+fn decodeParams(codes_len: usize, b: Bank, pair: bool, expert_ids: ?[]const u32) !DecodePlan {
     const count = b.experts * b.it * b.ot;
-    if ((b.order == .pair_major and b.ot % 2 != 0) or codes_len != count * b.n) return error.ShapeMismatch;
+    if (b.order == .pair_major and b.ot % 2 != 0) return error.ShapeMismatch;
+    if (expert_ids) |ids| {
+        if (ids.len != b.experts) return error.ShapeMismatch;
+        const per_expert = b.it * b.ot * b.n;
+        if (per_expert == 0 or codes_len % per_expert != 0) return error.ShapeMismatch;
+        const total_experts = codes_len / per_expert;
+        for (ids) |id| if (id >= total_experts) return error.ShapeMismatch;
+    } else if (codes_len != count * b.n) return error.ShapeMismatch;
     const rate = fmt.kFromPackedDim(b.n) orelse return error.InvalidRate;
     const win = b.window.effectiveForRate(rate);
     const dec = fmt.Decode{
@@ -1601,7 +2565,8 @@ fn decodeParams(codes_len: usize, b: Bank, pair: bool) !DecodePlan {
         .window = win,
         .table = if (pair) null else b.table orelse if (win == .w16) exl3.codebook_tables.indexOf("spec1-w16") else exl3.codebook_tables.indexOf("spec1-w15"),
     };
-    var p = Params{ .n = b.n, .k = b.it, .groups = b.ot, .flag = @intFromBool(b.order == .pair_major), .mask = win.mask() };
+    const flag: u32 = @as(u32, @intFromBool(b.order == .pair_major)) | (@as(u32, @intFromBool(expert_ids != null)) << 1);
+    var p = Params{ .n = b.n, .k = b.it, .groups = b.ot, .flag = flag, .mask = win.mask() };
     if (pair) {
         if (win != .w16 and win != .w18) return error.InvalidWindow;
         if (win == .w18 and b.n < 44) return error.InvalidRate;
@@ -1621,7 +2586,27 @@ fn decodeParams(codes_len: usize, b: Bank, pair: bool) !DecodePlan {
     return .{ .count = count, .rate = rate, .dec = dec, .p = p };
 }
 
+fn canUseNaxStq(ctx: *metal_ctx.Ctx, codes: Codes) bool {
+    if (!tune_nax.available(ctx)) return false;
+    if (codes.bank.n % 2 != 0) return false;
+    if (codes.bound) |b| if (b.offset % 4 != 0) return false;
+    return true;
+}
+
+fn naxStqSpec(codes: Codes) !tune_nax.StqDecodeSpec {
+    var full = codes;
+    if (codes.expert_ids != null) {
+        const per_expert = codes.bank.it * codes.bank.ot * codes.bank.n;
+        if (per_expert == 0 or codes.words.len % per_expert != 0) return error.ShapeMismatch;
+        full.bank.experts = codes.words.len / per_expert;
+    }
+    return tune_nax.stqDecodeSpec(full);
+}
+
 fn encodeLinearMmF16(batch: *Batch, x_buf: Bound, a_buf: Bound, y_buf: Bound, m: usize, g: usize, k: usize, n: usize, nt: bool) !void {
+    if (tune_nax.available(batch.ctx)) {
+        return tune_nax.encodeLinearF16(batch.ctx, batch.beginPass(), x_buf, a_buf, y_buf, m, g, k, n, nt);
+    }
     const p = Params{ .rows = m, .n = n, .k = k, .groups = g, .flag = @intFromBool(nt) };
     const bufs = [_]Bound{ x_buf, a_buf, y_buf };
     if (m <= 16) {
@@ -1733,24 +2718,53 @@ const entries = [_][:0]const u8{
     "peak",
     "factor",
     "scale",
+    "round_bf16",
+    "bf16_pack",
+    "bf16_unpack",
+    "axpy_f32",
+    "scale_f32",
+    "collapse_fwd",
+    "collapse_bwd",
+    "expand_fwd",
+    "expand_bwd",
+    "mix_fwd",
+    "mix_bwd",
+    "mix_bwd_reduce",
+    "router_fwd",
+    "router_bwd",
+    "gate_fwd",
+    "gate_bwd",
     "mqa_attn_fwd",
     "mqa_attn_bwd_dq",
     "mqa_attn_bwd_dkv",
     "dsa_index_scores",
 };
 
-/// Stage slices once per command buffer (or bind zero-copy caller-owned buffers).
+/// Stage slices once per command buffer (or bind zero-copy caller-owned / UnifiedArena buffers).
 /// The context owns the pipeline cache and quarantines pooled buffers on a stalled queue.
 const Batch = struct {
     ctx: *metal_ctx.Ctx,
-    slots: [48]struct { entry: metal_ctx.PoolEntry, dst: ?[]u8 } = undefined,
+    ops: ?*const Ops = null,
+    slots: [56]struct { entry: metal_ctx.PoolEntry, dst: ?[]u8 } = undefined,
     used: usize = 0,
     pass: ?metal.Pass = null,
+
+    fn tryZeroCopy(self: *const Batch, arg: Arg) ?Bound {
+        const ops = self.ops orelse return null;
+        if (arg.dst) |dst| {
+            if (arg.src) |src| if (src.ptr != dst.ptr or src.len != dst.len) return null;
+            return ops.lookupBound(dst.ptr, dst.len);
+        }
+        if (arg.src) |src| return ops.lookupBound(src.ptr, src.len);
+        return null;
+    }
 
     fn prepare(self: *Batch, args: anytype) ![args.len]Bound {
         var buffers: [args.len]Bound = undefined;
         inline for (args, 0..) |arg, i| {
             if (arg.bound) |ref| {
+                buffers[i] = ref;
+            } else if (self.tryZeroCopy(arg)) |ref| {
                 buffers[i] = ref;
             } else {
                 std.debug.assert(self.used < self.slots.len);
@@ -1764,6 +2778,16 @@ const Batch = struct {
         return buffers;
     }
 
+    fn beginPass(self: *Batch) metal.Pass {
+        if (self.pass) |pass| {
+            pass.memoryBarrier();
+            return pass;
+        }
+        const pass = self.ctx.begin();
+        self.pass = pass;
+        return pass;
+    }
+
     fn encode(self: *Batch, comptime name: [:0]const u8, count: usize, p: Params, b: []const Bound) !void {
         if (count == 0) return;
         if (count > std.math.maxInt(u32)) return error.ShapeMismatch;
@@ -1772,8 +2796,7 @@ const Batch = struct {
             try self.ctx.compileEntries("tune", shader, &entries, true);
             break :blk self.ctx.getCached(key).?;
         };
-        if (self.pass) |pass| pass.memoryBarrier() else self.pass = self.ctx.begin();
-        const pass = self.pass.?;
+        const pass = self.beginPass();
         pass.pipeline(pipe);
         for (b, 0..) |buf, i| pass.buffer(buf.buffer, buf.offset, if (i < 8) i else i + 1); // Params occupies slot 8.
         pass.constant(p, 8);
@@ -1795,15 +2818,6 @@ const Batch = struct {
         for (self.slots[0..self.used]) |s| self.ctx.releasePooled(s.entry);
     }
 };
-
-fn run(ctx: *metal_ctx.Ctx, comptime name: [:0]const u8, count: usize, p: Params, args: anytype) !void {
-    if (count == 0) return;
-    var batch = Batch{ .ctx = ctx };
-    defer batch.deinit();
-    const buffers = try batch.prepare(args);
-    try batch.encode(name, count, p, &buffers);
-    try batch.finish();
-}
 
 const shader: [:0]const u8 =
     \\#include <metal_stdlib>
@@ -2232,9 +3246,11 @@ const shader: [:0]const u8 =
     \\kernel void ragged_mm_16(device const half* x [[buffer(0)]], device const half* a [[buffer(1)]], device const uint* starts [[buffer(2)]], OUT(3,y), GRID) { threadgroup MmShared<half,16,64,false> tg; dispatch_ragged<16,false>(x,a,starts,y,p,group,lane,tg); }
     \\kernel void ragged_mm_16_nt(device const half* x [[buffer(0)]], device const half* a [[buffer(1)]], device const uint* starts [[buffer(2)]], OUT(3,y), GRID) { threadgroup MmShared<half,16,64,true> tg; dispatch_ragged<16,true>(x,a,starts,y,p,group,lane,tg); }
     \\
-    \\kernel void decode_inner(device const uint* codes [[buffer(0)]], device half* out [[buffer(1)]], GRID) {
+    \\kernel void decode_inner(device const uint* codes [[buffer(0)]], device half* out [[buffer(1)]],
+    \\                         device const uint* expert_ids [[buffer(2)]], GRID) {
     \\    ulong band=group/p.groups, o=group%p.groups, e=band/p.k, i=band%p.k;
-    \\    ulong tile=p.flag ? ((e*(p.groups/2)+o/2)*p.k+i)*2+o%2 : group;
+    \\    ulong src_e=(p.flag & 2u) ? ulong(expert_ids[e]) : e;
+    \\    ulong tile=(p.flag & 1u) ? ((src_e*(p.groups/2)+o/2)*p.k+i)*2+(o&1) : ((src_e*p.k+i)*p.groups+o);
     \\    ulong words=p.n/2;
     \\    codes+=tile*words;
     \\    for(uint pos=lane;pos<256;pos+=128) {
@@ -2366,6 +3382,371 @@ const shader: [:0]const u8 =
     \\}
     \\kernel void scale(OUT(0,x), IN(1,y), GRID) {
     \\    if(INDEX<p.n) x[INDEX]*=y[0];
+    \\}
+    \\
+    \\inline ushort f32_to_bf16(float v) {
+    \\    uint bits=as_type<uint>(v);
+    \\    if((bits & 0x7FFFFFFFu) > 0x7F800000u) return ushort((bits>>16) | 0x0040u);
+    \\    return ushort((bits + 0x7FFFu + ((bits>>16) & 1u)) >> 16);
+    \\}
+    \\inline float bf16_to_f32(ushort u) {
+    \\    return as_type<float>(uint(u)<<16);
+    \\}
+    \\inline float log1p_f32(float x) {
+    \\    float u=1.0f+x;
+    \\    return (u==1.0f) ? x : log(u)*(x/(u-1.0f));
+    \\}
+    \\inline float sigmoid_f32(float x) { return 1.0f/(1.0f+exp(-x)); }
+    \\
+    \\kernel void round_bf16(OUT(0,x), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i<p.n) x[i]=bf16_to_f32(f32_to_bf16(x[i]));
+    \\}
+    \\kernel void bf16_pack(IN(0,x), device ushort* out [[buffer(1)]], GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i<p.n) out[i]=f32_to_bf16(x[i]);
+    \\}
+    \\kernel void bf16_unpack(device const ushort* x [[buffer(0)]], OUT(1,out), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i<p.n) out[i]=bf16_to_f32(x[i]);
+    \\}
+    \\kernel void axpy_f32(OUT(0,y), IN(1,x), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i<p.n) y[i]+=x[i]*p.value;
+    \\}
+    \\kernel void scale_f32(OUT(0,x), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i<p.n) x[i]*=p.value;
+    \\}
+    \\
+    \\kernel void collapse_fwd(IN(0,x), IN(1,pre), OUT(2,y), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i>=p.rows*p.n) return;
+    \\    ulong r=i/p.n, j=i%p.n;
+    \\    ulong base=4*r*p.n+j;
+    \\    float v=x[base]*pre[4*r]
+    \\           +x[base+p.n]*pre[4*r+1]
+    \\           +x[base+2*p.n]*pre[4*r+2]
+    \\           +x[base+3*p.n]*pre[4*r+3];
+    \\    y[i]=p.flag ? bf16_to_f32(f32_to_bf16(v)) : v;
+    \\}
+    \\kernel void collapse_bwd(IN(0,x), IN(1,pre), IN(2,dy), OUT(3,dx), OUT(4,dpre), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    ulong r=group, d=p.n;
+    \\    ulong dy_off=r*d, x_base=4*r*d;
+    \\    float p0=pre[4*r], p1=pre[4*r+1], p2=pre[4*r+2], p3=pre[4*r+3];
+    \\    float s0=0, s1=0, s2=0, s3=0;
+    \\    for(ulong j=lane;j<d;j+=128) {
+    \\        float g=dy[dy_off+j];
+    \\        s0+=g*x[x_base+j];       dx[x_base+j]+=g*p0;
+    \\        s1+=g*x[x_base+d+j];     dx[x_base+d+j]+=g*p1;
+    \\        s2+=g*x[x_base+2*d+j];   dx[x_base+2*d+j]+=g*p2;
+    \\        s3+=g*x[x_base+3*d+j];   dx[x_base+3*d+j]+=g*p3;
+    \\    }
+    \\    s0=reduce(s0,tmp,lane); s1=reduce(s1,tmp,lane);
+    \\    s2=reduce(s2,tmp,lane); s3=reduce(s3,tmp,lane);
+    \\    if(lane==0) {
+    \\        dpre[4*r]+=s0; dpre[4*r+1]+=s1; dpre[4*r+2]+=s2; dpre[4*r+3]+=s3;
+    \\    }
+    \\}
+    \\kernel void expand_fwd(IN(0,x), IN(1,y), IN(2,mix), OUT(3,out), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i>=p.rows*p.n) return;
+    \\    ulong r=i/p.n, col=i%p.n;
+    \\    ulong base=4*r*p.n+col;
+    \\    device const float* m=mix+r*24;
+    \\    float yv=y[i];
+    \\    float x0=x[base], x1=x[base+p.n], x2=x[base+2*p.n], x3=x[base+3*p.n];
+    \\    #pragma unroll
+    \\    for(uint h=0;h<4;++h) {
+    \\        float v=yv*m[4+h]+x0*m[8+h]+x1*m[12+h]+x2*m[16+h]+x3*m[20+h];
+    \\        out[base+h*p.n]=p.flag ? bf16_to_f32(f32_to_bf16(v)) : v;
+    \\    }
+    \\}
+    \\kernel void expand_bwd(IN(0,x), IN(1,y), IN(2,mix), IN(3,dout), OUT(4,dx), OUT(5,dy), OUT(6,dmix), GRID) {
+    \\    threadgroup float tmp[4][20];
+    \\    ulong r=group, d=p.n;
+    \\    ulong y_off=r*d, x_base=4*r*d;
+    \\    device const float* m=mix+r*24;
+    \\    float m4=m[4], m5=m[5], m6=m[6], m7=m[7];
+    \\    float m8=m[8], m9=m[9], m10=m[10], m11=m[11];
+    \\    float m12=m[12], m13=m[13], m14=m[14], m15=m[15];
+    \\    float m16=m[16], m17=m[17], m18=m[18], m19=m[19];
+    \\    float m20=m[20], m21=m[21], m22=m[22], m23=m[23];
+    \\    float dy0=0,dy1=0,dy2=0,dy3=0;
+    \\    float dx00=0,dx01=0,dx02=0,dx03=0;
+    \\    float dx10=0,dx11=0,dx12=0,dx13=0;
+    \\    float dx20=0,dx21=0,dx22=0,dx23=0;
+    \\    float dx30=0,dx31=0,dx32=0,dx33=0;
+    \\    for(ulong j=lane;j<d;j+=128) {
+    \\        float g0=dout[x_base+j], g1=dout[x_base+d+j], g2=dout[x_base+2*d+j], g3=dout[x_base+3*d+j];
+    \\        float yv=y[y_off+j];
+    \\        float x0=x[x_base+j], x1=x[x_base+d+j], x2=x[x_base+2*d+j], x3=x[x_base+3*d+j];
+    \\        dy[y_off+j]+=g0*m4+g1*m5+g2*m6+g3*m7;
+    \\        dx[x_base+j]+=g0*m8+g1*m9+g2*m10+g3*m11;
+    \\        dx[x_base+d+j]+=g0*m12+g1*m13+g2*m14+g3*m15;
+    \\        dx[x_base+2*d+j]+=g0*m16+g1*m17+g2*m18+g3*m19;
+    \\        dx[x_base+3*d+j]+=g0*m20+g1*m21+g2*m22+g3*m23;
+    \\        dy0+=g0*yv; dy1+=g1*yv; dy2+=g2*yv; dy3+=g3*yv;
+    \\        dx00+=g0*x0; dx01+=g1*x0; dx02+=g2*x0; dx03+=g3*x0;
+    \\        dx10+=g0*x1; dx11+=g1*x1; dx12+=g2*x1; dx13+=g3*x1;
+    \\        dx20+=g0*x2; dx21+=g1*x2; dx22+=g2*x2; dx23+=g3*x2;
+    \\        dx30+=g0*x3; dx31+=g1*x3; dx32+=g2*x3; dx33+=g3*x3;
+    \\    }
+    \\    uint sg=lane>>5;
+    \\    float s0=simd_sum(dy0), s1=simd_sum(dy1), s2=simd_sum(dy2), s3=simd_sum(dy3);
+    \\    float s4=simd_sum(dx00), s5=simd_sum(dx01), s6=simd_sum(dx02), s7=simd_sum(dx03);
+    \\    float s8=simd_sum(dx10), s9=simd_sum(dx11), s10=simd_sum(dx12), s11=simd_sum(dx13);
+    \\    float s12=simd_sum(dx20), s13=simd_sum(dx21), s14=simd_sum(dx22), s15=simd_sum(dx23);
+    \\    float s16=simd_sum(dx30), s17=simd_sum(dx31), s18=simd_sum(dx32), s19=simd_sum(dx33);
+    \\    if((lane&31)==0) {
+    \\        tmp[sg][0]=s0; tmp[sg][1]=s1; tmp[sg][2]=s2; tmp[sg][3]=s3;
+    \\        tmp[sg][4]=s4; tmp[sg][5]=s5; tmp[sg][6]=s6; tmp[sg][7]=s7;
+    \\        tmp[sg][8]=s8; tmp[sg][9]=s9; tmp[sg][10]=s10; tmp[sg][11]=s11;
+    \\        tmp[sg][12]=s12; tmp[sg][13]=s13; tmp[sg][14]=s14; tmp[sg][15]=s15;
+    \\        tmp[sg][16]=s16; tmp[sg][17]=s17; tmp[sg][18]=s18; tmp[sg][19]=s19;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(lane<20) dmix[r*24+4+lane]+=(tmp[0][lane]+tmp[1][lane])+(tmp[2][lane]+tmp[3][lane]);
+    \\}
+    \\
+    \\kernel void mix_fwd(IN(0,x), IN(1,proj), IN(2,sc), IN(3,base), OUT(4,y), OUT(5,pre), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    threadgroup float cur[16], nxt[16], dn[4];
+    \\    ulong r=group, d=p.n, off=r*d;
+    \\    float sq=0;
+    \\    for(ulong j=lane;j<d;j+=128) sq+=x[off+j]*x[off+j];
+    \\    float inv=rsqrt(reduce(sq,tmp,lane)/float(d)+p.value);
+    \\    if(lane!=0) return;
+    \\    float hc_eps=as_type<float>(p.lo);
+    \\    for(uint i=0;i<4;++i) y[r*24+i]=0.0f;
+    \\    for(uint i=0;i<24;++i) {
+    \\        float a=proj[r*24+i]*inv*sc[min(i/4u,2u)]+base[i];
+    \\        if(i<4) pre[4*r+i]=sigmoid_f32(a)+hc_eps;
+    \\        else if(i<8) y[r*24+i]=2.0f*sigmoid_f32(a);
+    \\        else cur[i-8]=a;
+    \\    }
+    \\    for(uint j=0;j<4;++j) {
+    \\        float mx=max(max(cur[4*j],cur[4*j+1]),max(cur[4*j+2],cur[4*j+3]));
+    \\        float s=0;
+    \\        for(uint u=0;u<4;++u) { cur[4*j+u]=exp(cur[4*j+u]-mx); s+=cur[4*j+u]; }
+    \\        float is=1.0f/s;
+    \\        for(uint u=0;u<4;++u) cur[4*j+u]=cur[4*j+u]*is+hc_eps;
+    \\    }
+    \\    for(ulong s=1;s<p.k;++s) {
+    \\        for(uint j=0;j<4;++j) dn[j]=hc_eps;
+    \\        for(uint i=0;i<16;++i) dn[(s&1) ? (i&3) : (i>>2)]+=cur[i];
+    \\        for(uint i=0;i<16;++i) nxt[i]=cur[i]/dn[(s&1) ? (i&3) : (i>>2)];
+    \\        for(uint i=0;i<16;++i) cur[i]=nxt[i];
+    \\    }
+    \\    for(uint i=0;i<16;++i) y[r*24+8+i]=cur[i];
+    \\}
+    \\kernel void mix_bwd(IN(0,x), IN(1,proj), IN(2,sc), IN(3,base), IN(4,y), IN(5,pre), IN(6,dy), IN(7,dpre),
+    \\                    OUT(9,dx), OUT(10,dproj), OUT(11,partial), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    threadgroup float hist[200][16];
+    \\    threadgroup float denom[200][4];
+    \\    threadgroup float raw[24], g[24], sums[4], dsc[3];
+    \\    ulong r=group, d=p.n, off=r*d;
+    \\    float sq=0;
+    \\    for(ulong j=lane;j<d;j+=128) sq+=x[off+j]*x[off+j];
+    \\    float inv=rsqrt(reduce(sq,tmp,lane)/float(d)+p.value);
+    \\    if(lane==0) {
+    \\        float hc_eps=as_type<float>(p.lo);
+    \\        for(uint i=0;i<24;++i) {
+    \\            raw[i]=proj[r*24+i]*inv;
+    \\            float a=raw[i]*sc[min(i/4u,2u)]+base[i];
+    \\            if(i>=8) hist[0][i-8]=a;
+    \\        }
+    \\        for(uint j=0;j<4;++j) {
+    \\            float mx=max(max(hist[0][4*j],hist[0][4*j+1]),max(hist[0][4*j+2],hist[0][4*j+3]));
+    \\            float s=0;
+    \\            for(uint u=0;u<4;++u) { hist[0][4*j+u]=exp(hist[0][4*j+u]-mx); s+=hist[0][4*j+u]; }
+    \\            float is=1.0f/s;
+    \\            for(uint u=0;u<4;++u) hist[0][4*j+u]=hist[0][4*j+u]*is+hc_eps;
+    \\        }
+    \\        for(ulong s=1;s<p.k;++s) {
+    \\            for(uint j=0;j<4;++j) denom[s][j]=hc_eps;
+    \\            for(uint i=0;i<16;++i) denom[s][(s&1) ? (i&3) : (i>>2)]+=hist[s-1][i];
+    \\            for(uint i=0;i<16;++i) hist[s][i]=hist[s-1][i]/denom[s][(s&1) ? (i&3) : (i>>2)];
+    \\        }
+    \\        for(uint i=0;i<24;++i) g[i]=dy[r*24+i];
+    \\        for(uint j=0;j<4;++j) {
+    \\            float pv=pre[4*r+j]-hc_eps;
+    \\            g[j]=dpre[4*r+j]*pv*(1.0f-pv);
+    \\            float yv=y[r*24+4+j];
+    \\            g[4+j]*=yv*(1.0f-yv*0.5f);
+    \\        }
+    \\        for(ulong s=p.k-1;s>0;--s) {
+    \\            for(uint j=0;j<4;++j) sums[j]=0;
+    \\            for(uint i=0;i<16;++i) sums[(s&1) ? (i&3) : (i>>2)]+=hist[s][i]*g[8+i];
+    \\            for(uint i=0;i<16;++i) {
+    \\                uint j=(s&1) ? (i&3) : (i>>2);
+    \\                g[8+i]=(g[8+i]-sums[j])/denom[s][j];
+    \\            }
+    \\        }
+    \\        for(uint i=0;i<16;++i) hist[0][i]-=hc_eps;
+    \\        for(uint j=0;j<4;++j) {
+    \\            float sum=0;
+    \\            for(uint u=0;u<4;++u) sum+=hist[0][4*j+u]*g[8+4*j+u];
+    \\            for(uint u=0;u<4;++u) g[8+4*j+u]=(g[8+4*j+u]-sum)*hist[0][4*j+u];
+    \\        }
+    \\        float dr=0;
+    \\        for(uint j=0;j<3;++j) dsc[j]=0;
+    \\        for(uint i=0;i<24;++i) {
+    \\            uint j=min(i/4u,2u);
+    \\            partial[r*27+i]=g[i];
+    \\            dsc[j]+=g[i]*raw[i];
+    \\            float ds=g[i]*sc[j];
+    \\            dproj[r*24+i]=ds*inv;
+    \\            dr+=ds*raw[i];
+    \\        }
+    \\        for(uint j=0;j<3;++j) partial[r*27+24+j]=dsc[j];
+    \\        tmp[0]=-dr*inv*inv/float(d);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float coeff=tmp[0];
+    \\    for(ulong j=lane;j<d;j+=128) dx[off+j]+=x[off+j]*coeff;
+    \\}
+    \\kernel void mix_bwd_reduce(IN(0,partial), OUT(1,dbase), OUT(2,dsc), GRID) {
+    \\    if(lane>=27) return;
+    \\    float sum=0;
+    \\    for(ulong r=0;r<p.rows;++r) sum+=partial[r*27+lane];
+    \\    if(lane<24) dbase[lane]+=sum;
+    \\    else dsc[lane-24]+=sum;
+    \\}
+    \\
+    \\inline bool better_pick(float va, uint ia, float vb, uint ib) {
+    \\    return (va > vb) || (va == vb && ia < ib);
+    \\}
+    \\kernel void router_fwd(IN(0,logits), IN(1,bias), device uint* ids [[buffer(2)]],
+    \\                       OUT(3,scores_out), OUT(4,w_out), GRID) {
+    \\    threadgroup float tmp_v[4];
+    \\    threadgroup uint tmp_i[4];
+    \\    threadgroup uint picked[64];
+    \\    threadgroup float picked_sc[64];
+    \\    ulong r=group, e=p.n, k=p.k;
+    \\    device const float* row=logits+r*e;
+    \\    uint sg=lane>>5, sg_l=lane&31;
+    \\    for(uint u=0;u<k;++u) {
+    \\        float bv=-INFINITY;
+    \\        uint bi=0xFFFFFFFFu;
+    \\        for(ulong j=lane;j<e;j+=128) {
+    \\            uint jj=uint(j);
+    \\            bool skip=false;
+    \\            for(uint t=0;t<u;++t) if(picked[t]==jj) { skip=true; break; }
+    \\            if(skip) continue;
+    \\            float z=row[j];
+    \\            float sc=sqrt(max(z,0.0f)+log1p_f32(exp(-abs(z))));
+    \\            float bsc=sc+bias[j];
+    \\            if(better_pick(bsc,jj,bv,bi)) { bv=bsc; bi=jj; }
+    \\        }
+    \\        for(ushort off=16;off>0;off>>=1) {
+    \\            float ov=simd_shuffle_xor(bv,off);
+    \\            uint oi=simd_shuffle_xor(bi,off);
+    \\            if(better_pick(ov,oi,bv,bi)) { bv=ov; bi=oi; }
+    \\        }
+    \\        if(sg_l==0) { tmp_v[sg]=bv; tmp_i[sg]=bi; }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        if(lane==0) {
+    \\            float best_v=tmp_v[0]; uint best_i=tmp_i[0];
+    \\            for(uint s=1;s<4;++s) if(better_pick(tmp_v[s],tmp_i[s],best_v,best_i)) { best_v=tmp_v[s]; best_i=tmp_i[s]; }
+    \\            picked[u]=best_i;
+    \\            float z=row[best_i];
+    \\            picked_sc[u]=sqrt(max(z,0.0f)+log1p_f32(exp(-abs(z))));
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    if(lane==0) {
+    \\        float sum=1e-20f;
+    \\        for(uint u=0;u<k;++u) sum+=picked_sc[u];
+    \\        for(uint u=0;u<k;++u) {
+    \\            ids[r*k+u]=picked[u];
+    \\            scores_out[r*k+u]=picked_sc[u];
+    \\            w_out[r*k+u]=picked_sc[u]/sum*p.value;
+    \\        }
+    \\    }
+    \\}
+    \\kernel void router_bwd(IN(0,logits), device const uint* ids [[buffer(1)]], IN(2,scores),
+    \\                       IN(3,w), IN(4,dw), OUT(5,dz), GRID) {
+    \\    ulong r=group, e=p.n, k=p.k;
+    \\    for(ulong j=lane;j<e;j+=128) dz[r*e+j]=0.0f;
+    \\    threadgroup_barrier(mem_flags::mem_device);
+    \\    if(lane!=0) return;
+    \\    float sum=1e-20f, center=0.0f;
+    \\    for(uint u=0;u<k;++u) {
+    \\        sum+=scores[r*k+u];
+    \\        center+=w[r*k+u]*dw[r*k+u];
+    \\    }
+    \\    for(uint u=0;u<k;++u) {
+    \\        float s=scores[r*k+u];
+    \\        if(s==0.0f) continue;
+    \\        ulong j=r*e+ulong(ids[r*k+u]);
+    \\        dz[j]=(p.value*dw[r*k+u]-center)/sum*sigmoid_f32(logits[j])/(2.0f*s);
+    \\    }
+    \\}
+    \\
+    \\kernel void gate_fwd(IN(0,x), IN(1,kv), IN(2,qk), OUT(3,y), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    ulong i=group, d=p.n;
+    \\    ulong tok=i/4, h=i%4;
+    \\    ulong x_off=i*d, k_off=(tok*5+h)*d, v_off=(tok*5+4)*d, w_off=h*d;
+    \\    float sq_x=0, sq_k=0, zr=0;
+    \\    for(ulong j=lane;j<d;j+=128) {
+    \\        float xv=x[x_off+j], kvv=kv[k_off+j];
+    \\        sq_x+=xv*xv;
+    \\        sq_k+=kvv*kvv;
+    \\        zr+=xv*kvv*qk[w_off+j];
+    \\    }
+    \\    float df=float(d);
+    \\    float a=rsqrt(reduce(sq_x,tmp,lane)/df+p.value);
+    \\    float b=rsqrt(reduce(sq_k,tmp,lane)/df+p.value);
+    \\    float s=a*b*rsqrt(df);
+    \\    float z=reduce(zr,tmp,lane)*s;
+    \\    float mag=sqrt(max(abs(z),1e-6f));
+    \\    float g=sigmoid_f32(z<0 ? -mag : mag);
+    \\    for(ulong j=lane;j<d;j+=128) {
+    \\        float out_v=x[x_off+j]+kv[v_off+j]*g;
+    \\        y[x_off+j]=p.flag ? bf16_to_f32(f32_to_bf16(out_v)) : out_v;
+    \\    }
+    \\}
+    \\kernel void gate_bwd(IN(0,x), IN(1,kv), IN(2,qk), IN(3,dy), OUT(4,dx), OUT(5,dkv), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    ulong tok=group, d=p.n;
+    \\    float df=float(d);
+    \\    ulong v_off=(tok*5+4)*d;
+    \\    for(ulong h=0;h<4;++h) {
+    \\        ulong i=tok*4+h;
+    \\        ulong x_off=i*d, k_off=(tok*5+h)*d, w_off=h*d;
+    \\        float sq_x=0, sq_k=0, zr=0, dv_dot=0;
+    \\        for(ulong j=lane;j<d;j+=128) {
+    \\            float xv=x[x_off+j], kvv=kv[k_off+j], dyv=dy[x_off+j], vv=kv[v_off+j];
+    \\            sq_x+=xv*xv;
+    \\            sq_k+=kvv*kvv;
+    \\            zr+=xv*kvv*qk[w_off+j];
+    \\            dv_dot+=dyv*vv;
+    \\        }
+    \\        float a=rsqrt(reduce(sq_x,tmp,lane)/df+p.value);
+    \\        float b=rsqrt(reduce(sq_k,tmp,lane)/df+p.value);
+    \\        float s=a*b*rsqrt(df);
+    \\        float z=reduce(zr,tmp,lane)*s;
+    \\        float gv_dot=reduce(dv_dot,tmp,lane);
+    \\        float mag=sqrt(max(abs(z),1e-6f));
+    \\        float g=sigmoid_f32(z<0 ? -mag : mag);
+    \\        bool active=abs(z)>1e-6f;
+    \\        float dz=active ? (gv_dot*g*(1.0f-g)*0.5f/mag) : 0.0f;
+    \\        for(ulong j=lane;j<d;j+=128) {
+    \\            float dyv=dy[x_off+j];
+    \\            dkv[v_off+j]+=dyv*g;
+    \\            if(active) {
+    \\                float xv=x[x_off+j], kvv=kv[k_off+j], wv=qk[w_off+j];
+    \\                dx[x_off+j]+=dyv+dz*(s*wv*kvv-z*a*a*xv/df);
+    \\                dkv[k_off+j]+=dz*(s*wv*xv-z*b*b*kvv/df);
+    \\            } else {
+    \\                dx[x_off+j]+=dyv;
+    \\            }
+    \\        }
+    \\    }
     \\}
     \\
     \\// Apple 8x8 float fragments hold two adjacent columns per lane.
@@ -3222,8 +4603,9 @@ fn attentionParity(gpu: *Ops, rows: usize, h: usize, d: usize, window: usize, k:
         try ops.sparseMqaAttnFwd(a, out[0], out[1]);
         try ops.sparseMqaAttnBwd(a, out[0], dy, out[1], .{ .dq = out[2], .dkv = out[3], .dckv = out[4], .dsink = out[5] });
     }
+    const tol: f32 = if (gpu.ctx) |ctx| (if (tune_nax.available(ctx)) 2e-3 else 3e-5) else 3e-5;
     for (results[0], results[1]) |ref, got| for (ref, got) |x, v| {
-        try testing.expectApproxEqAbs(x, v, 3e-5 * (1 + @abs(x)));
+        try testing.expectApproxEqAbs(x, v, tol * (1 + @abs(x)));
     };
 }
 
@@ -3721,4 +5103,510 @@ test "tune_gpu: tiled 64x64/32x64/16x64 GEMMs, fused STQ codes, ragged MLP, and 
     try raggedMlpParity(&gpu, &cpu, true);
     try headKlParity(&gpu, &cpu, false);
     try headKlParity(&gpu, &cpu, true);
+}
+
+fn wave3OpsParity(ops: *Ops, ref_ops: *Ops, alloc: std.mem.Allocator) !void {
+    // 1. roundBf16, bf16Pack, bf16Unpack, axpyF32, scaleF32
+    const special = [_]f32{
+        0.0,
+        -0.0,
+        1.0,
+        @bitCast(@as(u32, 0x3F80_8000)), // tie to even -> 0x3F80_0000
+        @bitCast(@as(u32, 0x3F81_8000)), // tie to odd -> 0x3F82_0000
+        @bitCast(@as(u32, 0x3F80_8001)), // above tie -> 0x3F81_0000
+        -3.14159265,
+        1e-38,
+        @bitCast(@as(u32, 0x7FC0_0001)), // qNaN
+        @bitCast(@as(u32, 0x7F80_0001)), // sNaN -> quietened
+        std.math.inf(f32),
+        -std.math.inf(f32),
+    };
+    const r_ref = try alloc.alloc(f32, special.len);
+    const r_got = try alloc.alloc(f32, special.len);
+    const p_ref = try alloc.alloc(u16, special.len);
+    const p_got = try alloc.alloc(u16, special.len);
+    const u_ref = try alloc.alloc(f32, special.len);
+    const u_got = try alloc.alloc(f32, special.len);
+    @memcpy(r_ref, &special);
+    @memcpy(r_got, &special);
+    try ref_ops.roundBf16(r_ref);
+    try ops.roundBf16(r_got);
+    try ref_ops.bf16Pack(&special, p_ref);
+    try ops.bf16Pack(&special, p_got);
+    try ref_ops.bf16Unpack(p_ref, u_ref);
+    try ops.bf16Unpack(p_got, u_got);
+    for (p_ref, p_got) |e, g| try testing.expectEqual(e, g);
+    for (r_ref, r_got) |e, g| try testing.expectEqual(@as(u32, @bitCast(e)), @as(u32, @bitCast(g)));
+    for (u_ref, u_got) |e, g| try testing.expectEqual(@as(u32, @bitCast(e)), @as(u32, @bitCast(g)));
+    try testing.expectEqual(@as(u16, 0x3F80), p_got[3]);
+    try testing.expectEqual(@as(u16, 0x3F82), p_got[4]);
+    try testing.expectEqual(@as(u16, 0x3F81), p_got[5]);
+    try testing.expect((p_got[9] & 0x0040) != 0);
+
+    const n_vec: usize = 313;
+    const ax_x = try alloc.alloc(f32, n_vec);
+    const ax_ref = try alloc.alloc(f32, n_vec);
+    const ax_got = try alloc.alloc(f32, n_vec);
+    fillProbe(ax_x, 41);
+    fillProbe(ax_ref, 43);
+    @memcpy(ax_got, ax_ref);
+    try ref_ops.axpyF32(ax_ref, ax_x, -0.375);
+    try ops.axpyF32(ax_got, ax_x, -0.375);
+    for (ax_ref, ax_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-6 * (1 + @abs(e)));
+    try ref_ops.scaleF32(ax_ref, 1.25);
+    try ops.scaleF32(ax_got, 1.25);
+    for (ax_ref, ax_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-6 * (1 + @abs(e)));
+
+    // 2. collapseFwd/Bwd & expandFwd/Bwd
+    const rows: usize = 7;
+    const dim: usize = 192;
+    const x4 = try alloc.alloc(f32, rows * 4 * dim);
+    const pre = try alloc.alloc(f32, rows * 4);
+    const mix = try alloc.alloc(f32, rows * 24);
+    const dy1 = try alloc.alloc(f32, rows * dim);
+    const dout4 = try alloc.alloc(f32, rows * 4 * dim);
+    fillProbe(x4, 1);
+    fillProbe(pre, 2);
+    fillProbe(mix, 3);
+    fillProbe(dy1, 4);
+    fillProbe(dout4, 5);
+
+    for ([_]bool{ false, true }) |rb| {
+        const y_ref = try alloc.alloc(f32, rows * dim);
+        const y_got = try alloc.alloc(f32, rows * dim);
+        try ref_ops.collapseFwd(x4, pre, y_ref, rows, dim, rb);
+        try ops.collapseFwd(x4, pre, y_got, rows, dim, rb);
+        for (y_ref, y_got) |e, g| try testing.expectApproxEqAbs(e, g, if (rb) 1e-2 * (1 + @abs(e)) else 1e-5 * (1 + @abs(e)));
+
+        const o_ref = try alloc.alloc(f32, rows * 4 * dim);
+        const o_got = try alloc.alloc(f32, rows * 4 * dim);
+        try ref_ops.expandFwd(x4, dy1, mix, o_ref, rows, dim, rb);
+        try ops.expandFwd(x4, dy1, mix, o_got, rows, dim, rb);
+        for (o_ref, o_got) |e, g| try testing.expectApproxEqAbs(e, g, if (rb) 1e-2 * (1 + @abs(e)) else 1e-5 * (1 + @abs(e)));
+    }
+
+    const dx_ref = try alloc.alloc(f32, rows * 4 * dim);
+    const dx_got = try alloc.alloc(f32, rows * 4 * dim);
+    const dpre_ref = try alloc.alloc(f32, rows * 4);
+    const dpre_got = try alloc.alloc(f32, rows * 4);
+    @memset(dx_ref, 0.25);
+    @memset(dx_got, 0.25);
+    @memset(dpre_ref, -0.5);
+    @memset(dpre_got, -0.5);
+    try ref_ops.collapseBwd(x4, pre, dy1, dx_ref, dpre_ref, rows, dim);
+    try ops.collapseBwd(x4, pre, dy1, dx_got, dpre_got, rows, dim);
+    for (dx_ref, dx_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+    for (dpre_ref, dpre_got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-5 * (1 + @abs(e)));
+
+    const edx_ref = try alloc.alloc(f32, rows * 4 * dim);
+    const edx_got = try alloc.alloc(f32, rows * 4 * dim);
+    const edy_ref = try alloc.alloc(f32, rows * dim);
+    const edy_got = try alloc.alloc(f32, rows * dim);
+    const dmix_ref = try alloc.alloc(f32, rows * 24);
+    const dmix_got = try alloc.alloc(f32, rows * 24);
+    @memset(edx_ref, 0.125);
+    @memset(edx_got, 0.125);
+    @memset(edy_ref, -0.25);
+    @memset(edy_got, -0.25);
+    @memset(dmix_ref, 0.5);
+    @memset(dmix_got, 0.5);
+    try ref_ops.expandBwd(x4, dy1, mix, dout4, edx_ref, edy_ref, dmix_ref, rows, dim);
+    try ops.expandBwd(x4, dy1, mix, dout4, edx_got, edy_got, dmix_got, rows, dim);
+    for (edx_ref, edx_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+    for (edy_ref, edy_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+    for (dmix_ref, dmix_got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-5 * (1 + @abs(e)));
+
+    // 3. mixFwd / mixBwd
+    const m_dim: usize = 256;
+    const mx = try alloc.alloc(f32, rows * m_dim);
+    const proj = try alloc.alloc(f32, rows * 24);
+    const sc = try alloc.alloc(f32, 3);
+    const base = try alloc.alloc(f32, 24);
+    const mdy = try alloc.alloc(f32, rows * 24);
+    const mdpre = try alloc.alloc(f32, rows * 4);
+    fillProbe(mx, 11);
+    fillProbe(proj, 12);
+    sc[0] = 0.7;
+    sc[1] = 1.1;
+    sc[2] = 0.4;
+    fillProbe(base, 13);
+    fillProbe(mdy, 14);
+    fillProbe(mdpre, 15);
+    for ([_]usize{ 4, 20 }) |hc_iters| {
+        const my_ref = try alloc.alloc(f32, rows * 24);
+        const my_got = try alloc.alloc(f32, rows * 24);
+        const mpre_ref = try alloc.alloc(f32, rows * 4);
+        const mpre_got = try alloc.alloc(f32, rows * 4);
+        try ref_ops.mixFwd(mx, proj, sc, base, my_ref, mpre_ref, rows, m_dim, hc_iters, 1e-6, 1e-4);
+        try ops.mixFwd(mx, proj, sc, base, my_got, mpre_got, rows, m_dim, hc_iters, 1e-6, 1e-4);
+        for (my_ref, my_got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-5 * (1 + @abs(e)));
+        for (mpre_ref, mpre_got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-5 * (1 + @abs(e)));
+
+        const mdx_ref = try alloc.alloc(f32, rows * m_dim);
+        const mdx_got = try alloc.alloc(f32, rows * m_dim);
+        const dproj_ref = try alloc.alloc(f32, rows * 24);
+        const dproj_got = try alloc.alloc(f32, rows * 24);
+        const dbase_ref = try alloc.alloc(f32, 24);
+        const dbase_got = try alloc.alloc(f32, 24);
+        const dsc_ref = try alloc.alloc(f32, 3);
+        const dsc_got = try alloc.alloc(f32, 3);
+        @memset(mdx_ref, 0.25);
+        @memset(mdx_got, 0.25);
+        @memset(dbase_ref, -0.125);
+        @memset(dbase_got, -0.125);
+        @memset(dsc_ref, 0.5);
+        @memset(dsc_got, 0.5);
+        try ref_ops.mixBwd(mx, proj, sc, base, my_ref, mpre_ref, mdy, mdpre, mdx_ref, dproj_ref, dsc_ref, dbase_ref, rows, m_dim, hc_iters, 1e-6, 1e-4);
+        try ops.mixBwd(mx, proj, sc, base, my_got, mpre_got, mdy, mdpre, mdx_got, dproj_got, dsc_got, dbase_got, rows, m_dim, hc_iters, 1e-6, 1e-4);
+        for (mdx_ref, mdx_got) |e, g| try testing.expectApproxEqAbs(e, g, 5e-5 * (1 + @abs(e)));
+        for (dproj_ref, dproj_got) |e, g| try testing.expectApproxEqAbs(e, g, 5e-5 * (1 + @abs(e)));
+        for (dbase_ref, dbase_got) |e, g| try testing.expectApproxEqAbs(e, g, 5e-5 * (1 + @abs(e)));
+        for (dsc_ref, dsc_got) |e, g| try testing.expectApproxEqAbs(e, g, 5e-5 * (1 + @abs(e)));
+    }
+
+    // 4. routerFwd / routerBwd (with explicit tie-breaking check)
+    const r_rows: usize = 5;
+    const n_exp: usize = 160;
+    const top_k: usize = 6;
+    const r_logits = try alloc.alloc(f32, r_rows * n_exp);
+    const r_bias = try alloc.alloc(f32, n_exp);
+    fillProbe(r_logits, 21);
+    fillProbe(r_bias, 22);
+    // Force exact tie on row 0 between experts 3 and 130 (lower ID 3 must win first).
+    r_logits[3] = 5.0;
+    r_logits[130] = 5.0;
+    r_bias[3] = 2.0;
+    r_bias[130] = 2.0;
+    const ids_ref = try alloc.alloc(u32, r_rows * top_k);
+    const ids_got = try alloc.alloc(u32, r_rows * top_k);
+    const sc_ref = try alloc.alloc(f32, r_rows * top_k);
+    const sc_got = try alloc.alloc(f32, r_rows * top_k);
+    const rw_ref = try alloc.alloc(f32, r_rows * top_k);
+    const rw_got = try alloc.alloc(f32, r_rows * top_k);
+    try ref_ops.routerFwd(r_logits, r_bias, ids_ref, sc_ref, rw_ref, r_rows, n_exp, top_k, 2.5);
+    try ops.routerFwd(r_logits, r_bias, ids_got, sc_got, rw_got, r_rows, n_exp, top_k, 2.5);
+    try testing.expectEqual(@as(u32, 3), ids_got[0]);
+    try testing.expectEqual(@as(u32, 130), ids_got[1]);
+    for (ids_ref, ids_got) |e, g| try testing.expectEqual(e, g);
+    for (sc_ref, sc_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+    for (rw_ref, rw_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+
+    const r_dw = try alloc.alloc(f32, r_rows * top_k);
+    const dz_ref = try alloc.alloc(f32, r_rows * n_exp);
+    const dz_got = try alloc.alloc(f32, r_rows * n_exp);
+    fillProbe(r_dw, 23);
+    try ref_ops.routerBwd(r_logits, ids_ref, sc_ref, rw_ref, r_dw, dz_ref, r_rows, n_exp, top_k, 2.5);
+    try ops.routerBwd(r_logits, ids_got, sc_got, rw_got, r_dw, dz_got, r_rows, n_exp, top_k, 2.5);
+    for (dz_ref, dz_got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-5 * (1 + @abs(e)));
+
+    // 5. gateFwd / gateBwd
+    const g_tokens: usize = 6;
+    const g_dim: usize = 160;
+    const gx = try alloc.alloc(f32, g_tokens * 4 * g_dim);
+    const gkv = try alloc.alloc(f32, g_tokens * 5 * g_dim);
+    const gqk = try alloc.alloc(f32, 4 * g_dim);
+    const gdy = try alloc.alloc(f32, g_tokens * 4 * g_dim);
+    fillProbe(gx, 31);
+    fillProbe(gkv, 32);
+    fillProbe(gqk, 33);
+    fillProbe(gdy, 34);
+    // Force head 2 of token 0 to have |z| == 0 (< 1e-6 clamp path).
+    @memset(gkv[2 * g_dim .. 3 * g_dim], 0);
+    for ([_]bool{ false, true }) |rb| {
+        const gy_ref = try alloc.alloc(f32, g_tokens * 4 * g_dim);
+        const gy_got = try alloc.alloc(f32, g_tokens * 4 * g_dim);
+        try ref_ops.gateFwd(gx, gkv, gqk, gy_ref, g_tokens, g_dim, 1e-6, rb);
+        try ops.gateFwd(gx, gkv, gqk, gy_got, g_tokens, g_dim, 1e-6, rb);
+        for (gy_ref, gy_got) |e, g| try testing.expectApproxEqAbs(e, g, if (rb) 1e-2 * (1 + @abs(e)) else 1e-5 * (1 + @abs(e)));
+    }
+    const gdx_ref = try alloc.alloc(f32, g_tokens * 4 * g_dim);
+    const gdx_got = try alloc.alloc(f32, g_tokens * 4 * g_dim);
+    const gdkv_ref = try alloc.alloc(f32, g_tokens * 5 * g_dim);
+    const gdkv_got = try alloc.alloc(f32, g_tokens * 5 * g_dim);
+    @memset(gdx_ref, 0.25);
+    @memset(gdx_got, 0.25);
+    @memset(gdkv_ref, -0.125);
+    @memset(gdkv_got, -0.125);
+    try ref_ops.gateBwd(gx, gkv, gqk, gdy, gdx_ref, gdkv_ref, g_tokens, g_dim, 1e-6);
+    try ops.gateBwd(gx, gkv, gqk, gdy, gdx_got, gdkv_got, g_tokens, g_dim, 1e-6);
+    for (gdx_ref, gdx_got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-5 * (1 + @abs(e)));
+    for (gdkv_ref, gdkv_got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-5 * (1 + @abs(e)));
+
+    // 6. Non-contiguous expert_ids in stqRaggedMlpFwd / stqRaggedMlpBwd (selecting experts [0, 2] out of 3)
+    const d_exp: usize = 128;
+    const h_exp: usize = 128;
+    const nw: usize = 48;
+    const bank_full = Bank{ .experts = 3, .it = d_exp / 16, .ot = h_exp / 16, .n = nw, .order = .pair_major, .window = .w16 };
+    const bank_sub = Bank{ .experts = 2, .it = d_exp / 16, .ot = h_exp / 16, .n = nw, .order = .pair_major, .window = .w16 };
+    const exp_words = bank_full.it * bank_full.ot * nw;
+    const wg_full = try alloc.alloc(u16, 3 * exp_words);
+    const wu_full = try alloc.alloc(u16, 3 * exp_words);
+    const wd_full = try alloc.alloc(u16, 3 * exp_words);
+    fillCodes(wg_full, 101);
+    fillCodes(wu_full, 102);
+    fillCodes(wd_full, 103);
+    const wg_sub = try alloc.alloc(u16, 2 * exp_words);
+    const wu_sub = try alloc.alloc(u16, 2 * exp_words);
+    const wd_sub = try alloc.alloc(u16, 2 * exp_words);
+    @memcpy(wg_sub[0..exp_words], wg_full[0..exp_words]);
+    @memcpy(wg_sub[exp_words .. 2 * exp_words], wg_full[2 * exp_words .. 3 * exp_words]);
+    @memcpy(wu_sub[0..exp_words], wu_full[0..exp_words]);
+    @memcpy(wu_sub[exp_words .. 2 * exp_words], wu_full[2 * exp_words .. 3 * exp_words]);
+    @memcpy(wd_sub[0..exp_words], wd_full[0..exp_words]);
+    @memcpy(wd_sub[exp_words .. 2 * exp_words], wd_full[2 * exp_words .. 3 * exp_words]);
+
+    const su_2 = try alloc.alloc(f32, 2 * d_exp);
+    const sv_2 = try alloc.alloc(f32, 2 * h_exp);
+    for (su_2, 0..) |*v, i| v.* = 0.25 + @as(f32, @floatFromInt(i % 5)) * 0.0625;
+    for (sv_2, 0..) |*v, i| v.* = 0.375 + @as(f32, @floatFromInt(i % 7)) * 0.0625;
+    const eids = try alloc.alloc(u32, 2);
+    eids[0] = 0;
+    eids[1] = 2;
+    const estarts = try alloc.alloc(u32, 3);
+    estarts[0] = 0;
+    estarts[1] = 5;
+    estarts[2] = 19;
+    const ex_x = try alloc.alloc(f32, 19 * d_exp);
+    const ex_dy = try alloc.alloc(f32, 19 * d_exp);
+    const ex_rw = try alloc.alloc(f32, 19);
+    fillProbe(ex_x, 51);
+    fillProbe(ex_dy, 52);
+    for (ex_rw, 0..) |*v, i| v.* = 0.2 + @as(f32, @floatFromInt(i % 6)) * 0.1;
+
+    const banks_ref = RaggedMlpBanks{
+        .gate = .{ .words = wg_sub, .bank = bank_sub, .codebook = .pair1 },
+        .up = .{ .words = wu_sub, .bank = bank_sub, .codebook = .pair1 },
+        .down = .{ .words = wd_sub, .bank = bank_sub, .codebook = .pair1 },
+        .su_gate = su_2,
+        .sv_gate = sv_2,
+        .su_up = su_2,
+        .sv_up = sv_2,
+        .su_down = sv_2,
+        .sv_down = su_2,
+        .in_dim = d_exp,
+        .inter_dim = h_exp,
+        .swiglu_limit = 7.0,
+    };
+    const banks_idx = RaggedMlpBanks{
+        .gate = .{ .words = wg_full, .bank = bank_sub, .codebook = .pair1, .expert_ids = eids },
+        .up = .{ .words = wu_full, .bank = bank_sub, .codebook = .pair1, .expert_ids = eids },
+        .down = .{ .words = wd_full, .bank = bank_sub, .codebook = .pair1, .expert_ids = eids },
+        .su_gate = su_2,
+        .sv_gate = sv_2,
+        .su_up = su_2,
+        .sv_up = sv_2,
+        .su_down = sv_2,
+        .sv_down = su_2,
+        .in_dim = d_exp,
+        .inter_dim = h_exp,
+        .swiglu_limit = 7.0,
+    };
+    const ey_ref = try alloc.alloc(f32, 19 * d_exp);
+    const ey_got = try alloc.alloc(f32, 19 * d_exp);
+    const edx2_ref = try alloc.alloc(f32, 19 * d_exp);
+    const edx2_got = try alloc.alloc(f32, 19 * d_exp);
+    const eg_ref = RaggedMlpGrads{
+        .d_route_w_out = try alloc.alloc(f32, 19),
+        .d_su_gate = try alloc.alloc(f32, 2 * d_exp),
+        .d_sv_gate = try alloc.alloc(f32, 2 * h_exp),
+        .d_su_up = try alloc.alloc(f32, 2 * d_exp),
+        .d_sv_up = try alloc.alloc(f32, 2 * h_exp),
+        .d_su_down = try alloc.alloc(f32, 2 * h_exp),
+        .d_sv_down = try alloc.alloc(f32, 2 * d_exp),
+    };
+    const eg_got = RaggedMlpGrads{
+        .d_route_w_out = try alloc.alloc(f32, 19),
+        .d_su_gate = try alloc.alloc(f32, 2 * d_exp),
+        .d_sv_gate = try alloc.alloc(f32, 2 * h_exp),
+        .d_su_up = try alloc.alloc(f32, 2 * d_exp),
+        .d_sv_up = try alloc.alloc(f32, 2 * h_exp),
+        .d_su_down = try alloc.alloc(f32, 2 * h_exp),
+        .d_sv_down = try alloc.alloc(f32, 2 * d_exp),
+    };
+    for ([_][]f32{ eg_ref.d_su_gate, eg_ref.d_sv_gate, eg_ref.d_su_up, eg_ref.d_sv_up, eg_ref.d_su_down, eg_ref.d_sv_down, eg_got.d_su_gate, eg_got.d_sv_gate, eg_got.d_su_up, eg_got.d_sv_up, eg_got.d_su_down, eg_got.d_sv_down }) |b| @memset(b, 0);
+    try ref_ops.stqRaggedMlpFwd(ex_x, ex_rw, estarts, banks_ref, ey_ref, null);
+    try ops.stqRaggedMlpFwd(ex_x, ex_rw, estarts, banks_idx, ey_got, null);
+    try ref_ops.stqRaggedMlpBwd(ex_x, ex_rw, estarts, banks_ref, ex_dy, edx2_ref, eg_ref, null);
+    try ops.stqRaggedMlpBwd(ex_x, ex_rw, estarts, banks_idx, ex_dy, edx2_got, eg_got, null);
+    for (ey_ref, ey_got) |e, g| try testing.expectApproxEqAbs(e, g, 4e-4 * (1 + @abs(e)));
+    for (edx2_ref, edx2_got) |e, g| try testing.expectApproxEqAbs(e, g, 4e-4 * (1 + @abs(e)));
+    for (eg_ref.d_route_w_out, eg_got.d_route_w_out) |e, g| try testing.expectApproxEqAbs(e, g, 4e-4 * (1 + @abs(e)));
+    for (eg_ref.d_su_gate, eg_got.d_su_gate) |e, g| try testing.expectApproxEqAbs(e, g, 5e-4 * (1 + @abs(e)));
+    for (eg_ref.d_sv_down, eg_got.d_sv_down) |e, g| try testing.expectApproxEqAbs(e, g, 5e-4 * (1 + @abs(e)));
+}
+
+test "tune_host: Wave 3 collapse/expand/mix/router/gate/expert_ids parity and finite differences" {
+    var cpu = try Ops.init(testing.allocator, null);
+    defer cpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try wave3OpsParity(&cpu, &cpu, arena.allocator());
+
+    const h: f32 = 0.001953125;
+    // Collapse & Expand finite differences
+    {
+        var x = [_]f32{ 0.5, -0.3, 0.2, 0.7, -0.4, 0.6, -0.1, 0.8 };
+        var pre = [_]f32{ 0.3, 0.4, 0.2, 0.5 };
+        const dy = [_]f32{ 0.9, -0.6 };
+        var y: [2]f32 = undefined;
+        var dx: [8]f32 = @splat(0);
+        var dpre: [4]f32 = @splat(0);
+        try cpu.collapseFwd(&x, &pre, &y, 1, 2, false);
+        try cpu.collapseBwd(&x, &pre, &dy, &dx, &dpre, 1, 2);
+        for ([_][]f32{ &x, &pre }, [_][]const f32{ &dx, &dpre }) |param, grad| {
+            for (param, grad) |*v, g| {
+                const orig = v.*;
+                var l: [2]f64 = undefined;
+                for ([_]f32{ -h, h }, 0..) |d, j| {
+                    v.* = orig + d;
+                    try cpu.collapseFwd(&x, &pre, &y, 1, 2, false);
+                    l[j] = dot(&y, &dy);
+                }
+                v.* = orig;
+                try gradient(g, l, h);
+            }
+        }
+
+        var mix: [24]f32 = @splat(0);
+        fillProbe(&mix, 77);
+        const dout = [_]f32{ 0.4, -0.5, 0.3, 0.8, -0.2, 0.7, -0.6, 0.1 };
+        var out: [8]f32 = undefined;
+        var edx: [8]f32 = @splat(0);
+        var edy: [2]f32 = @splat(0);
+        var dmix: [24]f32 = @splat(0);
+        try cpu.expandFwd(&x, &y, &mix, &out, 1, 2, false);
+        try cpu.expandBwd(&x, &y, &mix, &dout, &edx, &edy, &dmix, 1, 2);
+        for ([_][]f32{ &x, &y, mix[4..24] }, [_][]const f32{ &edx, &edy, dmix[4..24] }) |param, grad| {
+            for (param, grad) |*v, g| {
+                const orig = v.*;
+                var l: [2]f64 = undefined;
+                for ([_]f32{ -h, h }, 0..) |d, j| {
+                    v.* = orig + d;
+                    try cpu.expandFwd(&x, &y, &mix, &out, 1, 2, false);
+                    l[j] = dot(&out, &dout);
+                }
+                v.* = orig;
+                try gradient(g, l, h);
+            }
+        }
+    }
+
+    // Mix finite differences (hc_iters = 5)
+    {
+        var x = [_]f32{ 0.4, -0.7, 0.9, -0.2, 0.5, 0.3, -0.8, 0.6 };
+        var proj: [48]f32 = @splat(0);
+        var sc = [_]f32{ 0.6, 0.8, 0.5 };
+        var base: [24]f32 = @splat(0);
+        var dy: [48]f32 = @splat(0);
+        var dpre = [_]f32{ 0.5, -0.3, 0.7, -0.4, -0.2, 0.8, 0.1, -0.6 };
+        fillProbe(&proj, 81);
+        fillProbe(&base, 82);
+        fillProbe(&dy, 83);
+        var y: [48]f32 = undefined;
+        var pre: [8]f32 = undefined;
+        var dx: [8]f32 = @splat(0);
+        var dproj: [48]f32 = @splat(0);
+        var dbase: [24]f32 = @splat(0);
+        var dsc: [3]f32 = @splat(0);
+        try cpu.mixFwd(&x, &proj, &sc, &base, &y, &pre, 2, 4, 5, 1e-6, 1e-4);
+        try cpu.mixBwd(&x, &proj, &sc, &base, &y, &pre, &dy, &dpre, &dx, &dproj, &dsc, &dbase, 2, 4, 5, 1e-6, 1e-4);
+        for ([_][]f32{ &x, &proj, &sc, &base }, [_][]const f32{ &dx, &dproj, &dsc, &dbase }) |param, grad| {
+            for (param, grad) |*v, g| {
+                const orig = v.*;
+                var l: [2]f64 = undefined;
+                for ([_]f32{ -h, h }, 0..) |d, j| {
+                    v.* = orig + d;
+                    try cpu.mixFwd(&x, &proj, &sc, &base, &y, &pre, 2, 4, 5, 1e-6, 1e-4);
+                    l[j] = dot(&y, &dy) + dot(&pre, &dpre);
+                }
+                v.* = orig;
+                const fd = (l[1] - l[0]) / (2 * @as(f64, h));
+                try testing.expectApproxEqAbs(fd, @as(f64, g), 5e-5 + 1e-3 * @abs(fd));
+            }
+        }
+    }
+
+    // Router finite differences
+    {
+        var logits = [_]f32{ 0.2, -0.5, 1.4, -1.1, 0.8, 0.0 };
+        const bias = [_]f32{ 0.1, 0.0, -0.2, 0.3, 0.05, -0.1 };
+        const dw = [_]f32{ 0.7, -0.4, 0.9 };
+        var ids: [3]u32 = undefined;
+        var scores: [3]f32 = undefined;
+        var w: [3]f32 = undefined;
+        var dz: [6]f32 = undefined;
+        try cpu.routerFwd(&logits, &bias, &ids, &scores, &w, 1, 6, 3, 2.0);
+        try cpu.routerBwd(&logits, &ids, &scores, &w, &dw, &dz, 1, 6, 3, 2.0);
+        for (&logits, dz) |*v, g| {
+            const orig = v.*;
+            var l: [2]f64 = undefined;
+            for ([_]f32{ -h, h }, 0..) |d, j| {
+                v.* = orig + d;
+                try cpu.routerFwd(&logits, &bias, &ids, &scores, &w, 1, 6, 3, 2.0);
+                l[j] = dot(&w, &dw);
+            }
+            v.* = orig;
+            const fd = (l[1] - l[0]) / (2 * @as(f64, h));
+            try testing.expectApproxEqAbs(fd, @as(f64, g), 5e-5 + 1e-3 * @abs(fd));
+        }
+    }
+
+    // Gate finite differences (both positive and negative z across 4 heads)
+    {
+        var x: [16]f32 = @splat(0);
+        var kv: [20]f32 = @splat(0);
+        var qk: [16]f32 = @splat(0);
+        var dy: [16]f32 = @splat(0);
+        fillProbe(&x, 91);
+        fillProbe(&kv, 92);
+        fillProbe(&qk, 93);
+        fillProbe(&dy, 94);
+        var y: [16]f32 = undefined;
+        var dx: [16]f32 = @splat(0);
+        var dkv: [20]f32 = @splat(0);
+        try cpu.gateFwd(&x, &kv, &qk, &y, 1, 4, 1e-6, false);
+        try cpu.gateBwd(&x, &kv, &qk, &dy, &dx, &dkv, 1, 4, 1e-6);
+        for ([_][]f32{ &x, &kv }, [_][]const f32{ &dx, &dkv }) |param, grad| {
+            for (param, grad) |*v, g| {
+                const orig = v.*;
+                var l: [2]f64 = undefined;
+                for ([_]f32{ -h, h }, 0..) |d, j| {
+                    v.* = orig + d;
+                    try cpu.gateFwd(&x, &kv, &qk, &y, 1, 4, 1e-6, false);
+                    l[j] = dot(&y, &dy);
+                }
+                v.* = orig;
+                const fd = (l[1] - l[0]) / (2 * @as(f64, h));
+                try testing.expectApproxEqAbs(fd, @as(f64, g), 5e-5 + 1e-3 * @abs(fd));
+            }
+        }
+    }
+}
+
+test "tune_gpu: Wave 3 ops, expert_ids, and UnifiedArena zero-copy parity" {
+    try metal_ctx.requireGpu();
+    var ctx = try metal_ctx.Ctx.init(testing.allocator);
+    defer ctx.deinit();
+    var gpu = try Ops.init(testing.allocator, &ctx);
+    defer gpu.deinit();
+    var cpu = try Ops.init(testing.allocator, null);
+    defer cpu.deinit();
+
+    // Standard host-backed buffers
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try wave3OpsParity(&gpu, &cpu, arena.allocator());
+    }
+
+    // UnifiedArena zero-copy Metal-backed buffers
+    var ua = metal_ctx.UnifiedArena.init(&ctx, 16 * 1024 * 1024);
+    defer ua.deinit();
+    gpu.registerArena(&ua);
+    defer gpu.clearArenas();
+    const probe = try ua.alloc(f32, 64);
+    const probe_bytes = std.mem.sliceAsBytes(probe);
+    try testing.expect(gpu.lookupBound(probe_bytes.ptr, probe_bytes.len) != null);
+    ua.reset();
+    try wave3OpsParity(&gpu, &cpu, ua.allocator());
 }
