@@ -67,8 +67,12 @@ pub const RingGroup = struct {
 
         for (0..n_conns) |w| {
             left[w] = try Connection.openReady(matrix.at(rank, left_rank)[w]);
+            left[w].peer_rank = @intCast(left_rank);
+            left[w].wire_idx = @intCast(w);
             l_made += 1;
             right[w] = try Connection.openReady(matrix.at(rank, right_rank)[w]);
+            right[w].peer_rank = @intCast(right_rank);
+            right[w].wire_idx = @intCast(w);
             r_made += 1;
         }
 

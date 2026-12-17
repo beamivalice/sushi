@@ -1,6 +1,7 @@
 //! Device-matrix JSON topology loader, TCP coordinator side-channel, and formation options.
 const std = @import("std");
 const builtin = @import("builtin");
+const log = @import("../../log.zig");
 const common = @import("common.zig");
 const c = common.c;
 const MAX_PEERS = common.MAX_PEERS;
@@ -236,7 +237,7 @@ pub fn setNonBlocking(sock: c_int) !void {
     if (flags < 0 or std.c.fcntl(sock, std.c.F.SETFL, flags | nonblock) < 0) return error.JacclTcpError;
 }
 
-fn pollFd(sock: c_int, events: c_short, deadline_ms: i64, cap_ms: ?i64, cancel: ?*const std.atomic.Value(bool)) !void {
+fn pollFd(sock: c_int, events: c_short, deadline_ms: i64, cap_ms: ?i64, cancel: ?*const std.atomic.Value(bool), out_errno: ?*c_int) !void {
     const cap_deadline_ms: i64 = if (cap_ms) |cm| monotonicMs() + cm else 0;
     while (true) {
         if (cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;
@@ -259,7 +260,9 @@ fn pollFd(sock: c_int, events: c_short, deadline_ms: i64, cap_ms: ?i64, cancel: 
         var pfd = [_]c.struct_pollfd{.{ .fd = sock, .events = events, .revents = 0 }};
         const rc = c.poll(&pfd, 1, timeout);
         if (rc < 0) {
-            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            const err_no = std.c._errno().*;
+            if (err_no == @backingInt(std.c.E.INTR)) continue;
+            if (out_errno) |ep| ep.* = err_no;
             return error.JacclTcpError;
         }
         if (rc == 0) {
@@ -274,7 +277,7 @@ fn pollFd(sock: c_int, events: c_short, deadline_ms: i64, cap_ms: ?i64, cancel: 
 }
 
 pub fn finishConnect(sock: c_int, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
-    try pollFd(sock, c.POLLOUT, deadline_ms, 10_000, cancel);
+    try pollFd(sock, c.POLLOUT, deadline_ms, 10_000, cancel, null);
     var err_code: c_int = 0;
     var err_len: c.socklen_t = @sizeOf(c_int);
     if (c.getsockopt(sock, c.SOL_SOCKET, c.SO_ERROR, &err_code, &err_len) != 0) {
@@ -304,7 +307,7 @@ fn connectOnce(dst: *const c.struct_sockaddr_in, deadline_ms: i64, cancel: ?*con
 /// The next connection on a non-blocking listener; one that went away between the poll and the accept is skipped.
 fn acceptPeer(listen_sock: c_int, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !c_int {
     while (true) {
-        try pollFd(listen_sock, c.POLLIN, deadline_ms, null, cancel);
+        try pollFd(listen_sock, c.POLLIN, deadline_ms, null, cancel, null);
         const peer_sock = c.accept(listen_sock, null, null);
         if (peer_sock >= 0) return peer_sock;
         const e = std.c._errno().*;
@@ -320,15 +323,16 @@ fn setNoSigpipe(sock: c_int) void {
     }
 }
 
-fn tcpSendAll(sock: c_int, buf: []const u8, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
+fn tcpSendAll(sock: c_int, buf: []const u8, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool), out_errno: ?*c_int) !void {
     const send_flags: c_int = if (comptime !builtin.os.tag.isDarwin() and @hasDecl(c, "MSG_NOSIGNAL")) c.MSG_NOSIGNAL else 0;
     var sent: usize = 0;
     while (sent < buf.len) {
-        try pollFd(sock, c.POLLOUT, deadline_ms, null, cancel);
+        try pollFd(sock, c.POLLOUT, deadline_ms, null, cancel, out_errno);
         const n = c.send(sock, buf[sent..].ptr, buf.len - sent, send_flags);
         if (n < 0) {
             const e = std.c._errno().*;
             if (e == @backingInt(std.c.E.INTR) or e == @backingInt(std.c.E.AGAIN)) continue;
+            if (out_errno) |ep| ep.* = e;
             return error.JacclTcpError;
         }
         if (n == 0) return error.JacclTcpClosed;
@@ -336,14 +340,15 @@ fn tcpSendAll(sock: c_int, buf: []const u8, deadline_ms: i64, cancel: ?*const st
     }
 }
 
-fn tcpRecvAll(sock: c_int, buf: []u8, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
+fn tcpRecvAll(sock: c_int, buf: []u8, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool), out_errno: ?*c_int) !void {
     var got: usize = 0;
     while (got < buf.len) {
-        try pollFd(sock, c.POLLIN, deadline_ms, null, cancel);
+        try pollFd(sock, c.POLLIN, deadline_ms, null, cancel, out_errno);
         const n = c.recv(sock, buf[got..].ptr, buf.len - got, 0);
         if (n < 0) {
             const e = std.c._errno().*;
             if (e == @backingInt(std.c.E.INTR) or e == @backingInt(std.c.E.AGAIN)) continue;
+            if (out_errno) |ep| ep.* = e;
             return error.JacclTcpError;
         }
         if (n == 0) return error.JacclTcpClosed;
@@ -399,6 +404,8 @@ pub const TcpSideChannel = struct {
     /// Monotonic instant every exchange ends at while a formation is in flight; 0 once the group is formed.
     form_deadline_ms: i64 = 0,
     cancel: ?*const std.atomic.Value(bool) = null,
+    failure: ?*FailureState = null,
+    error_logged: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, rank: usize, size: usize, coord_addr: []const u8, timeout_ms: i64) !TcpSideChannel {
         return initWithOptions(allocator, rank, size, coord_addr, timeout_ms, .{});
@@ -466,7 +473,7 @@ pub const TcpSideChannel = struct {
                 _ = c.setsockopt(peer_sock, c.SOL_SOCKET, c.SO_KEEPALIVE, &one, @sizeOf(c_int));
                 setNoSigpipe(peer_sock);
                 var peer_rank_i32: i32 = -1;
-                try tcpRecvAll(peer_sock, std.mem.asBytes(&peer_rank_i32), deadline_ms, opts.cancel);
+                try tcpRecvAll(peer_sock, std.mem.asBytes(&peer_rank_i32), deadline_ms, opts.cancel, null);
                 if (peer_rank_i32 <= 0 or peer_rank_i32 >= @as(i32, @intCast(size))) return error.JacclInvalidRank;
                 const idx: usize = @intCast(peer_rank_i32 - 1);
                 if (sockets[idx] >= 0) return error.JacclDuplicateRank;
@@ -499,7 +506,7 @@ pub const TcpSideChannel = struct {
             setNoSigpipe(connected_sock);
             sockets[0] = connected_sock;
             const my_rank: i32 = @intCast(rank);
-            try tcpSendAll(connected_sock, std.mem.asBytes(&my_rank), deadline_ms, opts.cancel);
+            try tcpSendAll(connected_sock, std.mem.asBytes(&my_rank), deadline_ms, opts.cancel, null);
         }
 
         return .{
@@ -546,6 +553,22 @@ pub const TcpSideChannel = struct {
         return false;
     }
 
+    fn logIoError(self: *TcpSideChannel, op: []const u8, peer_rank: usize, err: anyerror, err_no: c_int) void {
+        if (err == error.JacclCancelled) return;
+        const should_log = if (self.failure) |f| f.claimFirstLog() else !self.error_logged;
+        self.error_logged = true;
+        if (!should_log) return;
+        if (err == error.JacclTcpError) {
+            log.err("[jaccl] side-channel {s} failed (rank {d}/{d}, peer={d}): {s} errno={d}\n", .{
+                op, self.rank, self.size, peer_rank, @errorName(err), err_no,
+            });
+        } else {
+            log.err("[jaccl] side-channel {s} failed (rank {d}/{d}, peer={d}): {s}\n", .{
+                op, self.rank, self.size, peer_rank, @errorName(err),
+            });
+        }
+    }
+
     /// Gathers `src[0..n_bytes]` from every rank into `dst[0 .. size * n_bytes]`.
     pub fn allGather(self: *TcpSideChannel, src: []const u8, dst: []u8) !void {
         const n = src.len;
@@ -554,17 +577,30 @@ pub const TcpSideChannel = struct {
         const own_ms: i64 = if (eff_timeout > 0) monotonicMs() + eff_timeout else 0;
         const forming = self.form_deadline_ms > 0 and (own_ms == 0 or self.form_deadline_ms < own_ms);
         const deadline_ms = if (forming) self.form_deadline_ms else own_ms;
+        var err_no: c_int = 0;
         if (self.rank == 0) {
             @memcpy(dst[0..n], src);
             for (1..self.size) |r| {
-                try tcpRecvAll(self.sockets[r - 1], dst[r * n ..][0..n], deadline_ms, self.cancel);
+                tcpRecvAll(self.sockets[r - 1], dst[r * n ..][0..n], deadline_ms, self.cancel, &err_no) catch |e| {
+                    self.logIoError("recv", r, e, err_no);
+                    return e;
+                };
             }
             for (1..self.size) |r| {
-                try tcpSendAll(self.sockets[r - 1], dst[0 .. self.size * n], deadline_ms, self.cancel);
+                tcpSendAll(self.sockets[r - 1], dst[0 .. self.size * n], deadline_ms, self.cancel, &err_no) catch |e| {
+                    self.logIoError("send", r, e, err_no);
+                    return e;
+                };
             }
         } else {
-            try tcpSendAll(self.sockets[0], src, deadline_ms, self.cancel);
-            try tcpRecvAll(self.sockets[0], dst[0 .. self.size * n], deadline_ms, self.cancel);
+            tcpSendAll(self.sockets[0], src, deadline_ms, self.cancel, &err_no) catch |e| {
+                self.logIoError("send", 0, e, err_no);
+                return e;
+            };
+            tcpRecvAll(self.sockets[0], dst[0 .. self.size * n], deadline_ms, self.cancel, &err_no) catch |e| {
+                self.logIoError("recv", 0, e, err_no);
+                return e;
+            };
         }
     }
 
@@ -633,6 +669,7 @@ pub const Formation = struct {
     pub fn sideChannel(self: Formation, allocator: std.mem.Allocator, rank: usize, size: usize, coord_addr: []const u8) !TcpSideChannel {
         var sc = try TcpSideChannel.initWithOptions(allocator, rank, size, coord_addr, 0, self.connect);
         sc.form_deadline_ms = self.deadline_ms;
+        sc.failure = self.failure;
         return sc;
     }
 };

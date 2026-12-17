@@ -45,12 +45,20 @@ pub const Gate = struct {
         self.opened.waitUncancelable(io);
     }
 
-    pub fn healthWithGpuFault(self: *const Gate, gpu_stalled: bool) Health {
+    pub fn healthWithFaults(self: *const Gate, gpu_stalled: bool, tp_lost: bool) Health {
         if (gpu_stalled) return .{
             .status = "503 Service Unavailable",
             .body = "{\"status\":\"error\",\"reason\":\"metal_queue_stalled\"}",
         };
+        if (tp_lost) return .{
+            .status = "503 Service Unavailable",
+            .body = "{\"status\":\"error\",\"reason\":\"tp_lost\"}",
+        };
         return self.health();
+    }
+
+    pub fn healthWithGpuFault(self: *const Gate, gpu_stalled: bool) Health {
+        return self.healthWithFaults(gpu_stalled, false);
     }
 
     pub fn health(self: *const Gate) Health {
@@ -122,4 +130,31 @@ test "health rejects a stalled Metal queue after boot" {
         \\{"status":"error","reason":"metal_queue_stalled"}
     , fault.body);
     try std.testing.expectEqualStrings("200 OK", gate.healthWithGpuFault(false).status);
+}
+
+test "health rejects TpLost with 503 even when boot gate is ready and restores 200 when cleared" {
+    var gate: Gate = .{};
+    const lost = gate.healthWithFaults(false, true);
+    try std.testing.expectEqualStrings("503 Service Unavailable", lost.status);
+    try std.testing.expectEqualStrings(
+        \\{"status":"error","reason":"tp_lost"}
+    , lost.body);
+
+    const both = gate.healthWithFaults(true, true);
+    try std.testing.expectEqualStrings("503 Service Unavailable", both.status);
+    try std.testing.expectEqualStrings(
+        \\{"status":"error","reason":"metal_queue_stalled"}
+    , both.body);
+
+    gate.begin();
+    const loading_lost = gate.healthWithFaults(false, true);
+    try std.testing.expectEqualStrings("503 Service Unavailable", loading_lost.status);
+    try std.testing.expectEqualStrings(
+        \\{"status":"error","reason":"tp_lost"}
+    , loading_lost.body);
+
+    gate.open(testing.io);
+    const ok = gate.healthWithFaults(false, false);
+    try std.testing.expectEqualStrings("200 OK", ok.status);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", ok.body);
 }

@@ -105,6 +105,8 @@ pub const Connection = struct {
     arrived_head: usize = 0,
     arrived_len: usize = 0,
     pending_sends: usize = 0,
+    peer_rank: u32 = std.math.maxInt(u32),
+    wire_idx: u16 = 0,
 
     pub fn openDeviceByName(name: []const u8) !Connection {
         if (c.ibv_shim_init() != 0) return error.JacclRdmaUnavailable;
@@ -209,6 +211,15 @@ pub const Connection = struct {
         self.idle_sleep_ns = 0;
     }
 
+    fn peerLabel(self: *const Connection) i64 {
+        return if (self.peer_rank == std.math.maxInt(u32)) -1 else @intCast(self.peer_rank);
+    }
+
+    fn claimFirstLog(self: *const Connection) bool {
+        if (self.failure) |f| return f.claimFirstLog();
+        return true;
+    }
+
     fn checkFailureState(self: *const Connection) !void {
         if (self.failure) |f| {
             if (f.isCancelled()) return error.JacclCancelled;
@@ -222,7 +233,14 @@ pub const Connection = struct {
         const buf = &self.recv_pool[slot];
         if (byte_len > buf.num_bytes) return error.JacclRecvTooLarge;
         const lkey = buf.lkeyFor(self.pd.?);
-        if (c.ibv_shim_post_recv(self.qp.?, (RECV_WR << 16) | slot, @intFromPtr(buf.data), @intCast(byte_len), lkey) != 0) {
+        const rc = c.ibv_shim_post_recv(self.qp.?, (RECV_WR << 16) | slot, @intFromPtr(buf.data), @intCast(byte_len), lkey);
+        if (rc != 0) {
+            const err_no = std.c._errno().*;
+            if (self.claimFirstLog()) {
+                log.err("[jaccl] post_recv failed: peer={d} wire={d} slot={d} bytes={d} rc={d} errno={d}\n", .{
+                    self.peerLabel(), self.wire_idx, slot, byte_len, rc, err_no,
+                });
+            }
             if (self.failure) |f| f.markFailed();
             return error.JacclPostRecvFailed;
         }
@@ -235,7 +253,14 @@ pub const Connection = struct {
         const buf = &self.wide_recv_pool[slot];
         if (byte_len > buf.num_bytes) return error.JacclRecvTooLarge;
         const lkey = buf.lkeyFor(self.pd.?);
-        if (c.ibv_shim_post_recv(self.qp.?, (RECV_WR << 16) | slot, @intFromPtr(buf.data), @intCast(byte_len), lkey) != 0) {
+        const rc = c.ibv_shim_post_recv(self.qp.?, (RECV_WR << 16) | slot, @intFromPtr(buf.data), @intCast(byte_len), lkey);
+        if (rc != 0) {
+            const err_no = std.c._errno().*;
+            if (self.claimFirstLog()) {
+                log.err("[jaccl] post_wide_recv failed: peer={d} wire={d} slot={d} bytes={d} rc={d} errno={d}\n", .{
+                    self.peerLabel(), self.wire_idx, slot, byte_len, rc, err_no,
+                });
+            }
             if (self.failure) |f| f.markFailed();
             return error.JacclPostRecvFailed;
         }
@@ -268,7 +293,14 @@ pub const Connection = struct {
         try self.checkFailureState();
         self.resetStall();
         const buf = &self.recv_pool[RECV_POOL - 1];
-        if (c.ibv_shim_post_recv(self.qp.?, ready_recv_wr << 16, @intFromPtr(buf.data + self.next_ready_offset), ready_bytes, buf.lkeyFor(self.pd.?)) != 0) {
+        const rc = c.ibv_shim_post_recv(self.qp.?, ready_recv_wr << 16, @intFromPtr(buf.data + self.next_ready_offset), ready_bytes, buf.lkeyFor(self.pd.?));
+        if (rc != 0) {
+            const err_no = std.c._errno().*;
+            if (self.claimFirstLog()) {
+                log.err("[jaccl] post_ready_recv failed: peer={d} wire={d} rc={d} errno={d}\n", .{
+                    self.peerLabel(), self.wire_idx, rc, err_no,
+                });
+            }
             if (self.failure) |f| f.markFailed();
             return error.JacclPostRecvFailed;
         }
@@ -280,7 +312,14 @@ pub const Connection = struct {
         try self.postReadyRecv();
         try self.checkFailureState();
         const buf = &self.recv_pool[RECV_POOL - 1];
-        if (c.ibv_shim_post_send(self.qp.?, ready_send_wr << 16, @intFromPtr(buf.data + 2 * ready_bytes), ready_bytes, buf.lkeyFor(self.pd.?)) != 0) {
+        const rc = c.ibv_shim_post_send(self.qp.?, ready_send_wr << 16, @intFromPtr(buf.data + 2 * ready_bytes), ready_bytes, buf.lkeyFor(self.pd.?));
+        if (rc != 0) {
+            const err_no = std.c._errno().*;
+            if (self.claimFirstLog()) {
+                log.err("[jaccl] announce_ready post_send failed: peer={d} wire={d} rc={d} errno={d}\n", .{
+                    self.peerLabel(), self.wire_idx, rc, err_no,
+                });
+            }
             if (self.failure) |f| f.markFailed();
             return error.JacclPostSendFailed;
         }
@@ -314,7 +353,14 @@ pub const Connection = struct {
         self.resetStall();
         if (byte_len > buf.num_bytes) return error.JacclSendTooLarge;
         const lkey = buf.lkeyFor(self.pd.?);
-        if (c.ibv_shim_post_send(self.qp.?, wr_id, @intFromPtr(buf.data), @intCast(byte_len), lkey) != 0) {
+        const rc = c.ibv_shim_post_send(self.qp.?, wr_id, @intFromPtr(buf.data), @intCast(byte_len), lkey);
+        if (rc != 0) {
+            const err_no = std.c._errno().*;
+            if (self.claimFirstLog()) {
+                log.err("[jaccl] post_send failed: peer={d} wire={d} bytes={d} wr_id=0x{x} rc={d} errno={d}\n", .{
+                    self.peerLabel(), self.wire_idx, byte_len, wr_id, rc, err_no,
+                });
+            }
             if (self.failure) |f| f.markFailed();
             return error.JacclPostSendFailed;
         }
@@ -333,10 +379,12 @@ pub const Connection = struct {
 
     pub fn applyWc(self: *Connection, wc: c.ibv_shim_wc, send_buf_done: ?*[PIPELINE]usize) !void {
         if (wc.status != 0) {
-            log.warn("[jaccl] wc error status={d} opcode={d} wr_id=0x{x} byte_len={d} qp_num={d} pending_sends={d} arrived_len={d}\n", .{
-                wc.status, wc.opcode, wc.wr_id, wc.byte_len, wc.qp_num, self.pending_sends, self.arrived_len,
-            });
-            if (self.failure) |f| f.failed.store(true, .release);
+            if (self.claimFirstLog()) {
+                log.err("[jaccl] wc error: peer={d} wire={d} status={d} opcode={d} wr_id=0x{x} byte_len={d} qp_num={d} pending_sends={d} arrived_len={d}\n", .{
+                    self.peerLabel(), self.wire_idx, wc.status, wc.opcode, wc.wr_id, wc.byte_len, wc.qp_num, self.pending_sends, self.arrived_len,
+                });
+            }
+            if (self.failure) |f| f.markFailed();
             return error.JacclWcError;
         }
         const work_type = wc.wr_id >> 16;
@@ -374,6 +422,12 @@ pub const Connection = struct {
                 self.resetStall();
                 return n;
             } else if (n_raw < 0) {
+                const err_no = std.c._errno().*;
+                if (self.claimFirstLog()) {
+                    log.err("[jaccl] poll_cq failed: peer={d} wire={d} rc={d} errno={d}\n", .{
+                        self.peerLabel(), self.wire_idx, n_raw, err_no,
+                    });
+                }
                 if (self.failure) |f| f.markFailed();
                 return error.JacclPollFailed;
             }
@@ -402,6 +456,13 @@ pub const Connection = struct {
                 self.last_query_ns = now;
             } else {
                 if (!self.allow_idle_wait and self.timeout_ns > 0 and now - self.stall_start_ns >= self.timeout_ns) {
+                    const elapsed_ms = @divTrunc(now - self.stall_start_ns, std.time.ns_per_ms);
+                    const timeout_ms = @divTrunc(self.timeout_ns, std.time.ns_per_ms);
+                    if (self.claimFirstLog()) {
+                        log.err("[jaccl] collective timeout: peer={d} wire={d} elapsed_ms={d} timeout_ms={d} pending_sends={d} arrived_len={d} ready_received={d}\n", .{
+                            self.peerLabel(), self.wire_idx, elapsed_ms, timeout_ms, self.pending_sends, self.arrived_len, self.ready_received,
+                        });
+                    }
                     if (self.failure) |f| f.markTimedOut();
                     return error.JacclCollectiveTimeout;
                 }
@@ -409,12 +470,24 @@ pub const Connection = struct {
                     self.last_query_ns = now;
                     if (self.qp) |qp| {
                         if (c.ibv_shim_qp_in_error(qp) == 1) {
+                            const elapsed_ms = @divTrunc(now - self.stall_start_ns, std.time.ns_per_ms);
+                            if (self.claimFirstLog()) {
+                                log.err("[jaccl] QP entered error state: peer={d} wire={d} qpn={d} elapsed_ms={d} idle_wait={} pending_sends={d} arrived_len={d}\n", .{
+                                    self.peerLabel(), self.wire_idx, self.src.qpn, elapsed_ms, self.allow_idle_wait, self.pending_sends, self.arrived_len,
+                                });
+                            }
                             if (self.failure) |f| f.markFailed();
                             return error.JacclQpErrorState;
                         }
                     }
                     if (self.peer_closed_fn) |closed_fn| {
                         if (closed_fn(self.peer_closed_ctx.?)) {
+                            const elapsed_ms = @divTrunc(now - self.stall_start_ns, std.time.ns_per_ms);
+                            if (self.claimFirstLog()) {
+                                log.err("[jaccl] TCP side-channel closed by peer: peer={d} wire={d} elapsed_ms={d} idle_wait={}\n", .{
+                                    self.peerLabel(), self.wire_idx, elapsed_ms, self.allow_idle_wait,
+                                });
+                            }
                             if (self.failure) |f| f.markFailed();
                             return error.JacclTcpClosed;
                         }
