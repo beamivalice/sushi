@@ -3896,6 +3896,7 @@ test "exl3 grouped decode rows are bit-identical to their one-row ticks at the s
 
 test "exl3 grouped decode rows are bit-identical to their one-row ticks under PAIR1 and SPEC1" {
     try groupedCodecSweep(PAIR1_W16, 36, 11300, &.{8}, &.{.half});
+    try groupedCodecSweep(PAIR1_W16, 46, 11350, &.{8}, &.{.half});
     try groupedCodecSweep(kernels.SPEC1_W15, 42, 11400, &.{8}, &.{.half});
 }
 

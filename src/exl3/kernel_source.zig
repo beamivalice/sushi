@@ -219,6 +219,40 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  return sh <= 64u - EXL3_WIDTH_N(N) ? uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh) : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
     \\}
     \\#define exl3_lane_word(bits, sh) exl3_lane_word_impl(N, bits, sh)
+    \\static inline constexpr bool exl3_use_p2(uint N) {
+    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 48u;
+    \\}
+    \\template<uint N>
+    \\__attribute__((always_inline)) static inline uint2 exl3_p2_load(const device uint *words, uint lane) {
+    \\  constexpr uint W = N / 2u;
+    \\  const uint end = W * lane + W;
+    \\  const uint last = (end - 1u) >> 5u;
+    \\  return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));
+    \\}
+    \\template<uint N>
+    \\__attribute__((always_inline)) static inline exl3_lane_bits<N> exl3_p2_finish(uint2 ab, uint lane) {
+    \\  constexpr uint W = N / 2u;
+    \\  constexpr uint pk = exl3_pair_kind(N);
+    \\  const uint end = W * lane + W;
+    \\  const uint last = (end - 1u) >> 5u;
+    \\  const uint s = (0u - end) & 31u;
+    \\  const uint wrap = simd_broadcast(ab.y, 31u);
+    \\  const uint a = (last == 0u) ? ab.x : ab.y;
+    \\  const uint b = (last == 0u) ? wrap : ab.x;
+    \\  const uint w0 = uint((((ulong)b << 32u) | (ulong)a) >> s);
+    \\  if constexpr (pk == 1u) {
+    \\    return w0;
+    \\  } else {
+    \\    constexpr uint low = W & (0u - W);
+    \\    constexpr bool full = (exl3_lane_sh(N, EXL3_LANE_FIRST) + EXL3_WIDTH_N(N) > 32u + low);
+    \\    if constexpr (full) {
+    \\      const uint prior = simd_shuffle_rotate_up(w0, 1u);
+    \\      return uint2(w0, prior >> (32u - W));
+    \\    } else {
+    \\      return uint2(w0, b >> s);
+    \\    }
+    \\  }
+    \\}
     \\template<uint N>
     \\__attribute__((always_inline)) static inline exl3_lane_bits<N> exl3_lane(const device uint *words, uint lane) {
     \\  constexpr uint W = N / 2u;

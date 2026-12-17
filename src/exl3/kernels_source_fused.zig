@@ -611,13 +611,34 @@ fn groupLadder(comptime g: u32, comptime body: fn (comptime u32, comptime []cons
 /// points at member j's inputs for this iteration's first k-tile.
 fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_ptr: []const u8) []const u8 {
     const loads = "exl3_lane_bits<N> merged[2][OTPT_CAP];\n" ++
-        \\#pragma clang loop unroll(full)
-        \\for (uint u = 0u; u < 2u; u++) {
+        \\if constexpr (exl3_use_p2(N)) {
+        \\  uint2 p2raw[2][OTPT_CAP];
         \\  #pragma clang loop unroll(full)
-        \\  for (uint o = 0u; o < OTPT_CAP; o++) {
-        \\    if (o >= uint(OTPT)) break;
-        \\    const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-        \\    merged[u][o] = exl3_lane<N>(words, lane);
+        \\  for (uint u = 0u; u < 2u; u++) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\      if (o >= uint(OTPT)) break;
+        \\      const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
+        \\      p2raw[u][o] = exl3_p2_load<N>(words, lane);
+        \\    }
+        \\  }
+        \\  #pragma clang loop unroll(full)
+        \\  for (uint u = 0u; u < 2u; u++) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\      if (o >= uint(OTPT)) break;
+        \\      merged[u][o] = exl3_p2_finish<N>(p2raw[u][o], lane);
+        \\    }
+        \\  }
+        \\} else {
+        \\  #pragma clang loop unroll(full)
+        \\  for (uint u = 0u; u < 2u; u++) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\      if (o >= uint(OTPT)) break;
+        \\      const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
+        \\      merged[u][o] = exl3_lane<N>(words, lane);
+        \\    }
         \\  }
         \\}
         \\

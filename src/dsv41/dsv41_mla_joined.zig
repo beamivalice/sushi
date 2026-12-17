@@ -679,7 +679,7 @@ pub const LONG_KV_SPLIT_MIN_LEN: usize = 16_384;
 /// Concurrency-aware effective split-K count for a joined MLA decode row attending `k_len` keys
 /// within a joined batch of `total_rows` active rows and `heads` query heads.
 /// - At `total_rows <= 6` (`1x` single-stream / small batches): 100% identical to solo
-///   `kernels.attnDecode` (`eff_splits = 8..16` on NAX `H=64`, `attnSplits` on SIMD).
+///   `kernels.attnDecode` (`eff_splits = 1` at `k_len <= 160`, `4..16` on NAX `H=64`, `attnSplits` on SIMD).
 /// - At higher concurrency (`total_rows > 6`): caps split-K to `ceil(64 / (total_rows * tgs_per_row))`
 ///   with a floor of `2` only at very long KV (`k_len >= 16384`), eliminating `pacc` partial
 ///   write+read traffic and `attn_merge_span` dispatches when active rows already saturate the GPU.
@@ -689,7 +689,7 @@ pub fn effectiveSplits(k_len: usize, total_rows: usize, heads: usize, use_nax: b
     const tgs_per_row: usize = if (use_nax) @max(@as(usize, 1), heads / 16) else @max(@as(usize, 1), heads);
     if (total_rows <= SOLO_SPLIT_ROWS_MAX) {
         return if (use_nax)
-            @max(raw, @min(@as(usize, 16), (@as(usize, 32) + tgs_per_row - 1) / tgs_per_row))
+            @max(raw, @min(@as(usize, 16), (@as(usize, 16) + tgs_per_row - 1) / tgs_per_row))
         else
             raw;
     }
@@ -1478,13 +1478,13 @@ test "dsv41_mla_joined: effectiveSplits pins concurrency cap across total_rows x
     const klen_grid = [_]usize{ 512, 4096, 32768, 131072 };
 
     // NAX (H = 64 -> head_blocks = 4):
-    // - total_rows <= 6: 100% unchanged vs solo (8 at k_len=512, 16 at k_len>=4096).
-    // - total_rows = 8: capped to 2 splits (64 TGs across 64 cores, 4x less pacc traffic).
+    // - total_rows <= 6: 100% unchanged vs solo (4 at k_len=512, 16 at k_len>=4096).
+    // - total_rows = 8: capped to 2 splits (64 TGs across 64 cores, 2x less pacc traffic).
     // - total_rows >= 16: capped to 1 split for k_len < 16k (0 pacc, 0 merge) and 2 for k_len >= 16k.
     const want_nax = [rows_grid.len][klen_grid.len]usize{
-        .{ 8, 16, 16, 16 }, // total_rows = 1
-        .{ 8, 16, 16, 16 }, // total_rows = 4
-        .{ 8, 16, 16, 16 }, // total_rows = 6
+        .{ 4, 16, 16, 16 }, // total_rows = 1
+        .{ 4, 16, 16, 16 }, // total_rows = 4
+        .{ 4, 16, 16, 16 }, // total_rows = 6
         .{ 2, 2, 2, 2 }, // total_rows = 8
         .{ 1, 1, 2, 2 }, // total_rows = 16
         .{ 1, 1, 2, 2 }, // total_rows = 24
@@ -1513,9 +1513,9 @@ test "dsv41_mla_joined: effectiveSplits pins concurrency cap across total_rows x
     // DSv4.1 live window-only (128) & sparse (128 + 512 = 640) layers, tiny context (64), and 16k boundary.
     try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 1, H, true));
     try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 32, H, true));
-    try testing.expectEqual(@as(usize, 8), effectiveSplits(128, 1, H, true));
-    try testing.expectEqual(@as(usize, 8), effectiveSplits(640, 6, H, true));
-    try testing.expectEqual(@as(usize, 2), effectiveSplits(128, 8, H, true));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 1, H, true));
+    try testing.expectEqual(@as(usize, 4), effectiveSplits(640, 6, H, true));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 8, H, true));
     try testing.expectEqual(@as(usize, 2), effectiveSplits(640, 8, H, true));
     try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 16, H, true));
     try testing.expectEqual(@as(usize, 1), effectiveSplits(640, 32, H, true));
@@ -1530,7 +1530,7 @@ test "dsv41_mla_joined: effectiveSplits preserves exact 1x solo guardrail and TP
         for ([_]usize{ 1, 2, 4, 6 }) |tr| {
             for ([_]usize{ 64, 128, 512, 640, 4096, 32768, 131072 }) |kl| {
                 const raw_nax = kernels.attnNaxSplits(kl);
-                const solo_nax = if (raw_nax > 1) @max(raw_nax, @min(@as(usize, 16), (@as(usize, 32) + hb - 1) / hb)) else raw_nax;
+                const solo_nax = if (raw_nax > 1) @max(raw_nax, @min(@as(usize, 16), (@as(usize, 16) + hb - 1) / hb)) else raw_nax;
                 try testing.expectEqual(solo_nax, effectiveSplits(kl, tr, heads, true));
                 try testing.expectEqual(kernels.attnSplits(kl), effectiveSplits(kl, tr, heads, false));
             }
@@ -1844,9 +1844,9 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
 
     if (nax_gate.verifyQmmNaxAvailable()) {
         // Reverse the bindings independently of the output rows. Four-slot MS4
-        // caps splits to `batchSplits(16, 4, 6, 32) == 6`, so compare bit-identically
-        // against the matching 6-split span and numerically against the 16-split span.
-        const ms4_splits = batchSplits(16, 4, total_rows, H);
+        // caps splits to `batchSplits(8, 4, 6, 32) == 6`, so compare bit-identically
+        // against the matching 6-split span and numerically against the 8-split span.
+        const ms4_splits = batchSplits(8, 4, total_rows, H);
         try testing.expectEqual(@as(usize, 6), ms4_splits);
         var slots: [4]SpanSlot = undefined;
         var solo_exact = sc_mod.none;
@@ -2741,8 +2741,8 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
     };
     const slot_rows = [_]usize{ 1, 2, 1, 1 };
     const slot_p0 = [_]usize{ 200, 180, 160, 210 };
-    const slot_win = [_]usize{ 128, 96, 80, 112 };
-    const slot_cap = [_]usize{ 140, 110, 96, 128 };
+    const slot_win = [_]usize{ 164, 96, 128, 112 };
+    const slot_cap = [_]usize{ 176, 110, 144, 128 };
     const slot_ratio = [_]usize{ 0, 2, 4, 1 };
     const slot_k = [_]usize{ 0, 140, 120, 96 };
     const slot_nc = [_]usize{ 0, 160, 140, 150 };
@@ -2804,7 +2804,7 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
         for (slots[0..cc.n]) |sl| {
             const k_cnt = if (sl.args.topk.ctx != null) dim(sl.args.topk, 1) else 0;
             for (0..dim(sl.args.q, 0)) |rr| {
-                try testing.expectEqual(@as(usize, 8), rowSplits(sl.args, k_cnt, rr, total_rows, H, true));
+                try testing.expectEqual(@as(usize, 4), rowSplits(sl.args, k_cnt, rr, total_rows, H, true));
             }
         }
         const got_arr = try decodeBatch(&sc, q_all, slots[0..cc.n]);
@@ -2864,21 +2864,21 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
         a1.q = try sc.slice(q2, 0, 1, 2);
         try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = a0, .first = 0 }, .{ .args = a1, .first = 1 } });
 
-        // 3b. Mixed splits across slots (row 0 splits=1 vs row 1 splits=8).
+        // 3b. Mixed splits across slots (row 0 splits=1 vs row 1 splits=4).
         // Match the partition exactly: a single-pass sink and a split merge round differently.
         const mixed = [_]SpanSlot{ .{ .args = base0, .first = 0 }, .{ .args = base1, .first = 1 } };
-        const first = try attnDecodeSpanSplit(&sc, base0, 8, .{ .into = sc_mod.none, .first = 0, .rows = 2 });
+        const first = try attnDecodeSpanSplit(&sc, base0, 4, .{ .into = sc_mod.none, .first = 0, .rows = 2 });
         const ref = try attnDecodeSpan(&sc, base1, .{ .into = first, .first = 1, .rows = 2 });
         const got = try decodeBatch(&sc, q2, &mixed);
         const expected = try sc_mod.hostF32(try sc.astype(ref, .float32));
         const actual = try sc_mod.hostF32(try sc.astype(got, .float32));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
 
-        // Single live key (p0=0 -> nw=1, K=0) paired with an 8-split peer leaves
-        // 7 empty splits in MS4; verify bit-identical merge with zero NaNs.
+        // Single live key (p0=0 -> nw=1, K=0) paired with a 4-split peer leaves
+        // 3 empty splits in MS4; verify bit-identical merge with zero NaNs.
         var single_key = base0;
         single_key.p0 = 0;
-        const single_first = try attnDecodeSpanSplit(&sc, single_key, 8, .{ .into = sc_mod.none, .first = 0, .rows = 2 });
+        const single_first = try attnDecodeSpanSplit(&sc, single_key, 4, .{ .into = sc_mod.none, .first = 0, .rows = 2 });
         const single_ref = try attnDecodeSpan(&sc, base1, .{ .into = single_first, .first = 1, .rows = 2 });
         const single_got = try decodeBatch(&sc, q2, &.{ .{ .args = single_key, .first = 0 }, .{ .args = base1, .first = 1 } });
         const single_exp = try sc_mod.hostF32(try sc.astype(single_ref, .float32));
@@ -2939,19 +2939,19 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
             try testing.expect(v_max_diff / v_peak <= 0.0625);
         }
 
-        // Native 8 vs 9 splits: 56 live keys give chunk=7 in both, so the
+        // Native 4 vs 5 splits: 16 live keys give chunk=4 in both, so the
         // extra empty partition must preserve even the original span bits.
-        var eight = base0;
-        eight.p0 = 55;
-        eight.window = 96;
-        eight.ring = r1;
-        var nine = base1;
-        nine.window = 521;
-        nine.ring = try makeBf16(&sc, rnd, &.{ 521, D }, 0.5);
-        nine.p0 = 520;
-        try testing.expectEqual(@as(usize, 8), rowSplits(eight, 0, 0, 2, H, true));
-        try testing.expectEqual(@as(usize, 9), rowSplits(nine, 120, 0, 2, H, true));
-        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = eight, .first = 0 }, .{ .args = nine, .first = 1 } });
+        var four = base0;
+        four.p0 = 15;
+        four.window = 161;
+        four.ring = try makeBf16(&sc, rnd, &.{ 161, D }, 0.5);
+        var five = base1;
+        five.window = 521;
+        five.ring = try makeBf16(&sc, rnd, &.{ 521, D }, 0.5);
+        five.p0 = 520;
+        try testing.expectEqual(@as(usize, 4), rowSplits(four, 0, 0, 2, H, true));
+        try testing.expectEqual(@as(usize, 5), rowSplits(five, 120, 0, 2, H, true));
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = four, .first = 0 }, .{ .args = five, .first = 1 } });
 
         // 3c. Packed FP4 comp_scales != null.
         var pk0 = base1;
@@ -3019,10 +3019,10 @@ test "dsv41_mla_joined: MS4 4x8 and 8x8 QAT FP8 match two-split spans byte-for-b
         const short = i % 4 == 0;
         var args: kernels.DecodeArgs = .{
             .q = try sc.slice(q, 0, first, first + 8),
-            .ring = try makeBf16(&sc, rnd, &.{ 136, D }, 0.5),
+            .ring = try makeBf16(&sc, rnd, &.{ 168, D }, 0.5),
             .sink = sink,
-            .p0 = if (short) 0 else 150 + i * 7,
-            .window = if (short) 1 else 128,
+            .p0 = if (short) 0 else 180 + i * 7,
+            .window = if (short) 1 else 160,
             .scale = 1.0 / @sqrt(@as(f32, D)),
             .freqs = freqs,
             .rd = 64,
@@ -3037,7 +3037,7 @@ test "dsv41_mla_joined: MS4 4x8 and 8x8 QAT FP8 match two-split spans byte-for-b
             for (&ids, 0..) |*id, j| id.* = @intCast((j * 3 + i) % 32);
             args.topk = try sc.ints(&ids, &.{ 8, 16 });
         }
-        try testing.expectEqual(@as(usize, if (short) 1 else 16), rowSplits(args, if (short) 0 else 16, 0, 1, H, true));
+        try testing.expectEqual(@as(usize, if (short) 1 else 8), rowSplits(args, if (short) 0 else 16, 0, 1, H, true));
         slots[7 - i] = .{ .first = first, .args = args };
     }
     var invalid = slots;

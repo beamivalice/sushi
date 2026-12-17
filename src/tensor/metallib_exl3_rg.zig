@@ -121,9 +121,7 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
     }
     // Unified scalar/PAIR1 mixed-rate header makes `EXL3_LANE_FIRST` a function constant (`FC_B11`),
     // so route lane reads through `exl3_lane_fc`/`exl3_lane_word_fc` (constant-folded per `constexpr uint N`).
-    base = try common.replaceOptAlloc(a, base, "exl3_lane_bits<N>", "uint3");
-    base = try common.replaceOptAlloc(a, base, "exl3_lane<N>(", "exl3_lane_fc(N, ");
-    base = try common.replaceOptAlloc(a, base, "exl3_lane_word(", "exl3_lane_word_fc(N, ");
+    base = try common.fcLaneRewrites(a, base);
     if (kind == .down) {
         base = try common.addFcClamp(a, base);
     }

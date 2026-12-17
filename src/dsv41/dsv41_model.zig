@@ -455,12 +455,13 @@ pub const Model = struct {
     pub fn rowsOf(self: *const Model, kind: Forward) exl3.project_rows.Mode {
         return switch (kind) {
             .prefill => .{},
-            .step => .{ .exact = (self.dspark != null and self.dspark_exact) or self.serves_rows },
-            .verify => .{ .exact = self.dspark_exact, .wide = true },
+            .step => .{ .exact = (self.dspark != null and self.dspark_exact) or self.serves_rows, .lm_head_nax_all = self.dspark != null },
+            .verify => .{ .exact = self.dspark_exact, .wide = true, .lm_head_nax_all = self.dspark != null },
             .rows => .{
                 .exact = true,
                 .wide = true,
                 .lm_head_nax = self.rows_lm_head_nax orelse !self.dspark_exact,
+                .lm_head_nax_all = self.dspark != null,
                 .i8_row32 = !w_mod.exact_matmul,
             },
         };
@@ -712,7 +713,7 @@ pub const Model = struct {
             .arm = if (r == 0 or nb == 0) .none else if (nb <= c.index_topk) .dense else if (p0 / r < c.index_topk) .straddle else .selected,
             .cand_active = cand_active,
             .cand_pad = cs >= 0 and li == @as(usize, @intCast(cs)) and cand_active and c.cand_block_size > 1 and (nb % c.cand_block_size) != 0,
-            .index_nax = has_idx and nb > 0 and self.index_nax and self.qat_on and (L > 1 or nb >= self.index_nax_keys),
+            .index_nax = has_idx and nb > 0 and self.index_nax and self.qat_on and (L >= 5 or nb >= self.index_nax_keys),
             .topk_split = has_idx and nb > 0 and kernels.topkSplits(@intCast(L), @intCast(topk_cols), @intCast(kk)) > 1,
             .packed_scan = has_idx and nb > 0 and self.layers[li].comp == null and nb <= self.index_stream_tile,
             .attn_split = s0 > 1,
@@ -1300,7 +1301,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const rows = dim(x_attn, 0);
     const K = ly.top_k;
     const mctx = m.moeCtx();
-    const seg_max_rows: usize = if (expanded) 4 else 6;
+    const seg_max_rows: usize = 8;
     const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
     const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
         c.dim >= 512 and c.dim % 512 == 0 and

@@ -3271,7 +3271,7 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
     const ITERS: usize = 4;
     const route_scale: f32 = 1.75;
 
-    for ([_]usize{ 1, 2, 6 }) |R| {
+    for ([_]usize{ 1, 2, 6, 8 }) |R| {
         for ([_]bool{ false, true }) |with_expand| {
             var sc = Scope.plain(testing.allocator, s);
             defer sc.deinit();
