@@ -39,6 +39,8 @@ pub const SEND_WR: u64 = 1;
 pub const RECV_WR: u64 = 2;
 pub const MESH_RS_MIN_BYTES: usize = 256 * 1024;
 pub const MESH_MULTI_WIRE_MIN_BYTES: usize = 512 * 1024;
+/// Minimum payload for zero-spawn 2-rank multi-wire striping (strictly above 60 KiB fixed_sum bucket).
+pub const TWO_RANK_MULTI_WIRE_MIN_BYTES: usize = 64 * 1024;
 pub const STALL_CHECK_POLLS: u64 = 1024;
 pub const STALL_QUERY_NS: i64 = 100 * std.time.ns_per_ms;
 pub const DEFAULT_COLLECTIVE_TIMEOUT_NS: i64 = 30 * std.time.ns_per_s;
