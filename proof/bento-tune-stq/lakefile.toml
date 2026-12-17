@@ -1,0 +1,5 @@
+name = "bento-tune-stq"
+defaultTargets = ["BentoTuneStq"]
+
+[[lean_lib]]
+name = "BentoTuneStq"

@@ -1,0 +1,5 @@
+name = "bento-tune-sinkhorn-dp"
+defaultTargets = ["BentoTuneSinkhornDp"]
+
+[[lean_lib]]
+name = "BentoTuneSinkhornDp"
