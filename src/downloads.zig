@@ -12,6 +12,7 @@ const dp = @import("download_progress.zig");
 const pack_update = @import("pack_update.zig");
 const pack_state = @import("pack_state.zig");
 const hf_pull = @import("hf_pull.zig");
+const pull_chunks = @import("pull_chunks.zig");
 const disk_placement = @import("disk_placement.zig");
 const model_settings = @import("model_settings.zig");
 const status = @import("status.zig");
@@ -38,9 +39,11 @@ const Job = struct {
     cancel: std.atomic.Value(bool) = .init(false),
     /// The pull succeeded and the pack is being registered: a Stop is too late, since the job then ends `done`.
     registering: bool = false,
-    /// The curl of the file in flight, unreaped while set (`cli.waitExitedUnreaped`), so a SIGTERM never hits another
-    /// process.
-    pid: ?std.posix.pid_t = null,
+    /// The curl children in flight (single-stream or up to 16 parallel range workers), unreaped while set
+    /// (`cli.waitExitedUnreaped`), so a SIGTERM never hits a recycled process id.
+    pids: dp.PidSet = .{},
+    /// Live aggregate bytes downloaded for the file in flight during parallel ranged transfers.
+    live_file_bytes: ?u64 = null,
     meter: dp.Meter = .{},
 
     fn create(allocator: Allocator, repo: []const u8, dest: []const u8, update: bool) !*Job {
@@ -67,18 +70,23 @@ const Job = struct {
         self.message = copy;
     }
 
-    /// Bytes of the file in flight on disk now, from its partial.
+    /// Bytes of the file in flight on disk now, from live parallel progress or its partial.
     fn partialNow(self: *const Job, io: std.Io) u64 {
         if (self.progress.file.len == 0) return 0;
         if (self.phase == .verifying) return self.progress.file_size;
-        return partialSize(io, self.dest, self.progress.file);
+        if (self.live_file_bytes) |live| return @min(live, self.progress.file_size);
+        return partialSize(io, self.dest, self.progress.file, self.progress.file_size);
     }
 };
 
-fn partialSize(io: std.Io, dir: []const u8, file: []const u8) u64 {
+fn partialSize(io: std.Io, dir: []const u8, file: []const u8, expected_size: u64) u64 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrint(&buf, "{s}/{s}.partial", .{ dir, file }) catch return 0;
-    return (std.Io.Dir.cwd().statFile(io, path, .{}) catch return 0).size;
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
+    if (pull_chunks.completedBytesInDir(io, std.Io.Dir.cwd(), path, "", expected_size, st.size)) |done| {
+        return done;
+    }
+    return st.size;
 }
 
 const gpa = std.heap.smp_allocator;
@@ -236,12 +244,21 @@ fn catalogRepoLocked(repo: []const u8) ?[]const u8 {
 
 const Dest = struct { path: []const u8, source: []const u8, locked: bool };
 
+fn settingsPath(buf: []u8, registry: ?*ModelRegistry) []const u8 {
+    return if (registry) |r| r.settings_path orelse model_settings.defaultPath(buf) else model_settings.defaultPath(buf);
+}
+
+fn currentConnections(io: std.Io, registry: ?*ModelRegistry) u8 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return model_settings.downloadConnectionsAt(gpa, io, settingsPath(&path_buf, registry));
+}
+
 /// The models folder the Settings tab edits: the `--model-dir` flag, else `server.models_dir`, else the default.
 fn destRoot(buf: []u8, io: std.Io, registry: ?*ModelRegistry) Dest {
     const locks = &model_settings.launch_locks;
     if (locks.models_dir.set) return .{ .path = locks.models_dir.text(), .source = "flag", .locked = true };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const settings_path = if (registry) |r| r.settings_path orelse model_settings.defaultPath(&path_buf) else model_settings.defaultPath(&path_buf);
+    const settings_path = settingsPath(&path_buf, registry);
     var file = model_settings.load(gpa, io, settings_path);
     defer file.deinit();
     if (model_settings.server(&file).models_dir) |d| if (d.len <= buf.len) {
@@ -298,7 +315,7 @@ fn dirBytesIn(io: std.Io, dir: std.Io.Dir, depth: u8) u64 {
     var total: u64 = 0;
     var it = dir.iterate();
     while (it.next(io) catch null) |e| switch (e.kind) {
-        .file => total += (dir.statFile(io, e.name, .{}) catch continue).size,
+        .file => total += pull_chunks.packDirEntryBytes(io, dir, e.name),
         .directory => if (depth > 1) {
             var sub = dir.openDir(io, e.name, .{ .iterate = true }) catch continue;
             defer sub.close(io);
@@ -374,7 +391,7 @@ var volume_space_override: ?disk_placement.VolumeSpace = null;
 fn onEvent(impl: *anyopaque, ev: cli.PullEvent) bool {
     const job: *Job = @ptrCast(@alignCast(impl));
     const space = if (ev == .listed) (volume_space_override orelse disk_placement.volumeSpaceNear(job.dest)) else null;
-    const partial = if (ev == .file and !ev.file.skip) partialSize(worker_io, job.dest, ev.file.path) else 0;
+    const partial = if (ev == .file and !ev.file.skip) partialSize(worker_io, job.dest, ev.file.path, ev.file.size) else 0;
     lock();
     defer unlock();
     switch (ev) {
@@ -390,11 +407,28 @@ fn onEvent(impl: *anyopaque, ev: cli.PullEvent) bool {
         },
         .checking => job.phase = .checking,
         .file => |f| {
+            job.live_file_bytes = null;
             job.progress.startFile(job.allocator, f, partial) catch {};
             if (!f.skip) job.phase = .downloading;
         },
-        .child => |pid| job.pid = pid,
-        .verifying => job.phase = .verifying,
+        .child_add => |pid| {
+            if (job.cancel.load(.monotonic)) return false;
+            _ = job.pids.add(pid);
+        },
+        .child_remove => |pid| job.pids.remove(pid),
+        .file_progress => |maybe_bytes| {
+            if (maybe_bytes) |bytes| {
+                job.live_file_bytes = @min(bytes, job.progress.file_size);
+            } else {
+                job.live_file_bytes = null;
+                job.progress.resume_from = 0;
+                job.meter = .{};
+            }
+        },
+        .verifying => {
+            job.live_file_bytes = null;
+            job.phase = .verifying;
+        },
     }
     return !job.cancel.load(.monotonic);
 }
@@ -417,8 +451,12 @@ fn workerLoop(io: std.Io) void {
         job.meter = .{};
         unlock();
 
+        const conns: u8 = if (RegistryUse.begin()) |use| blk: {
+            defer use.end();
+            break :blk currentConnections(io, use.registry);
+        } else dp.default_connections;
         const reporter: cli.Reporter = .{ .impl = job, .reportFn = &onLine, .eventFn = &onEvent, .stop = &job.cancel };
-        const ok = if (cli.pullRepo(gpa, io, .{ .repo = job.repo }, job.dest, reporter, false)) |_| true else |_| false;
+        const ok = if (cli.pullRepo(gpa, io, .{ .repo = job.repo }, job.dest, reporter, false, conns)) |_| true else |_| false;
 
         finishJob(io, job, ok);
     }
@@ -430,7 +468,8 @@ fn workerLoop(io: std.Io) void {
 fn finishJob(io: std.Io, job: *Job, ok: bool) void {
     lock();
     job.progress.endFile(job.allocator, ok);
-    job.pid = null;
+    job.pids.clear();
+    job.live_file_bytes = null;
     if (!ok) {
         job.phase = if (job.cancel.load(.monotonic)) .cancelled else .failed;
         if (job.phase == .failed and job.message.len == 0) job.setMessage("the download failed");
@@ -516,7 +555,7 @@ fn cancel(repo: []const u8) CancelAnswer {
             j.phase = .cancelled;
         } else {
             j.cancel.store(true, .monotonic);
-            if (j.pid) |pid| _ = std.c.kill(pid, .TERM);
+            for (j.pids.slice()) |pid| _ = std.c.kill(pid, .TERM);
         }
         return .stopped;
     }
@@ -532,7 +571,7 @@ pub fn stop() void {
     for (jobs.items) |j| {
         if (j.phase == .queued) j.phase = .cancelled;
         j.cancel.store(true, .monotonic);
-        if (j.pid) |pid| _ = std.c.kill(pid, .TERM);
+        for (j.pids.slice()) |pid| _ = std.c.kill(pid, .TERM);
     }
 }
 
@@ -659,11 +698,19 @@ fn render(allocator: Allocator, io: std.Io) ![]u8 {
     defer volume.deinit(allocator);
     const ram = status.getTotalMemBytes();
     const ram_gb = cli.installedGb(ram);
+    const conns = currentConnections(io, server_state.global_registry);
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
-    try w.print("{{\"ram_bytes\":{d},\"ram_gb\":{d},\"update_check\":{},\"dest\":", .{ ram, ram_gb, pack_update.autoChecksOn() });
+    try w.print("{{\"ram_bytes\":{d},\"ram_gb\":{d},\"update_check\":{},\"connections\":{d},\"connections_min\":{d},\"connections_max\":{d},\"dest\":", .{
+        ram,
+        ram_gb,
+        pack_update.autoChecksOn(),
+        conns,
+        dp.min_connections,
+        dp.max_connections,
+    });
     try std.json.Stringify.value(.{
         .path = dest.path,
         .source = dest.source,
@@ -809,6 +856,39 @@ pub fn handleCancel(allocator: Allocator, stream: *http_conn.Conn, body: []const
     }
 }
 
+/// `POST /v1/downloads/settings {"connections": N}`: validates `1..16` and persists atomically to
+/// `model-settings.json` (`server.download_connections`) so restarts preserve it and new/queued downloads use it.
+pub fn handleSettings(allocator: Allocator, stream: *http_conn.Conn, body: []const u8) !void {
+    const n = dp.parseConnectionsBody(allocator, body) orelse
+        return http_conn.sendErrorResponse(
+            allocator,
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "Send {\"connections\": N} with an integer N in 1..16",
+            400,
+        );
+    const use = RegistryUse.begin() orelse
+        return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
+    defer use.end();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = settingsPath(&path_buf, use.registry);
+    model_settings.writeEdits(allocator, stream.io, path, model_settings.server_section, &.{
+        .{ .key = "download_connections", .value = .{ .integer = n } },
+    }) catch |err| switch (err) {
+        error.HomeNotSet => return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "HOME is not set; cannot save download settings", 400),
+        error.MalformedSettingsFile => return http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "settings_file_malformed", "The settings file is not a JSON object; fix or remove it before saving", 409),
+        else => return http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "settings_write_failed", "Could not save download settings", 500),
+    };
+    var out_buf: [128]u8 = undefined;
+    const resp = std.fmt.bufPrint(&out_buf, "{{\"ok\":true,\"connections\":{d},\"connections_min\":{d},\"connections_max\":{d}}}", .{
+        n,
+        dp.min_connections,
+        dp.max_connections,
+    }) catch unreachable;
+    try http_conn.sendResponse(stream, "200 OK", "application/json", resp);
+}
+
 const testing = std.testing;
 
 test "downloads: a pack row carries the tier verdict, the recommended pack and its recommended launch" {
@@ -913,7 +993,75 @@ test "downloads: progress follows the pull's events, and a stop is answered at t
     try testing.expectEqual(@as(u64, 20), job.progress.done);
     try testing.expectEqual(@as(u64, 6), job.progress.fetched);
     job.cancel.store(true, .monotonic);
-    try testing.expect(!onEvent(job, .{ .child = 42 }));
+    try testing.expect(!onEvent(job, .{ .child_add = 42 }));
+    try testing.expectEqual(@as(usize, 0), job.pids.slice().len);
+}
+
+test "downloads: multi-pid tracking and live parallel progress update cleanly" {
+    worker_io = testing.io;
+    volume_space_override = .{ .free = 300 << 30, .total = 1000 << 30 };
+    defer volume_space_override = null;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &p);
+    const job = try Job.create(testing.allocator, "beamster/Parallel", p[0..n], false);
+    defer job.destroy();
+
+    try testing.expect(onEvent(job, .{ .listed = .{ .files = 1, .bytes = 100, .present = 0 } }));
+    try testing.expect(onEvent(job, .{ .file = .{ .index = 1, .path = "big.safetensors", .size = 100, .skip = false } }));
+    try testing.expect(onEvent(job, .{ .child_add = 1001 }));
+    try testing.expect(onEvent(job, .{ .child_add = 1002 }));
+    try testing.expectEqual(@as(usize, 2), job.pids.slice().len);
+
+    // Live parallel progress overrides sparse stat size on disk.
+    try testing.expect(onEvent(job, .{ .file_progress = 42 }));
+    try testing.expectEqual(@as(u64, 42), job.partialNow(testing.io));
+    // Clamped to file_size.
+    try testing.expect(onEvent(job, .{ .file_progress = 999 }));
+    try testing.expectEqual(@as(u64, 100), job.partialNow(testing.io));
+
+    // Range fallback deletes `.partial` and emits `.file_progress = null`: live override clears,
+    // resume_from resets to 0, meter resets, and partialNow follows single-stream disk growth.
+    job.progress.resume_from = 20;
+    job.meter.add(1000, 10);
+    job.meter.add(2000, 30);
+    try testing.expect(onEvent(job, .{ .file_progress = null }));
+    try testing.expect(job.live_file_bytes == null);
+    try testing.expectEqual(@as(u64, 0), job.progress.resume_from);
+    try testing.expectEqual(@as(usize, 0), job.meter.n);
+    try testing.expectEqual(@as(u64, 0), job.partialNow(testing.io));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "big.safetensors.partial", .data = "01234567890123456789012345678901234" });
+    try testing.expectEqual(@as(u64, 35), job.partialNow(testing.io));
+    const after = job.progress.now(job.partialNow(testing.io));
+    try testing.expectEqual(@as(u64, 35), after.done);
+    try testing.expectEqual(@as(u64, 35), after.fetched);
+
+    try testing.expect(onEvent(job, .{ .child_remove = 1001 }));
+    try testing.expectEqual(@as(usize, 1), job.pids.slice().len);
+    try testing.expectEqual(@as(std.posix.pid_t, 1002), job.pids.slice()[0]);
+    try testing.expect(onEvent(job, .{ .child_remove = 1002 }));
+    try testing.expectEqual(@as(usize, 0), job.pids.slice().len);
+}
+
+test "downloads: download_connections persists through model-settings.json and defaults to 2" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = p[0..try tmp.dir.realPath(io, &p)];
+    const settings_path = try std.fmt.allocPrint(testing.allocator, "{s}/model-settings.json", .{dir});
+    defer testing.allocator.free(settings_path);
+
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    reg.settings_path = settings_path;
+
+    try testing.expectEqual(@as(u8, 2), currentConnections(io, reg));
+    try model_settings.writeEdits(testing.allocator, io, settings_path, model_settings.server_section, &.{
+        .{ .key = "download_connections", .value = .{ .integer = 6 } },
+    });
+    try testing.expectEqual(@as(u8, 6), currentConnections(io, reg));
 }
 
 test "downloads: a pack whose shards are links needs nothing, so the 507 pre-check must bill it as 0" {

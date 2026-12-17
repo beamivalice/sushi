@@ -613,3 +613,20 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.ok(kv4NoMtp.liveSpillBytes < 25 * GiB);
   assert.equal(kv4NoMtp.fits, true);
 }
+
+// Download parallel connections helper: exact integers in 1..16, default fallback 2.
+{
+  assert.equal(page.downloadConnectionsValue(2), 2);
+  assert.equal(page.downloadConnectionsValue(1), 1);
+  assert.equal(page.downloadConnectionsValue(16), 16);
+  assert.equal(page.downloadConnectionsValue('4'), 4);
+  assert.equal(page.downloadConnectionsValue(' 8 '), 8);
+  assert.equal(page.downloadConnectionsValue(0), 2);
+  assert.equal(page.downloadConnectionsValue(17), 2);
+  assert.equal(page.downloadConnectionsValue(-1), 2);
+  assert.equal(page.downloadConnectionsValue(2.5), 2);
+  assert.equal(page.downloadConnectionsValue('abc'), 2);
+  assert.equal(page.downloadConnectionsValue(null), 2);
+  assert.equal(page.downloadConnectionsValue(undefined), 2);
+  assert.ok(Number.isNaN(page.downloadConnectionsValue('0', 1, 16, NaN)));
+}

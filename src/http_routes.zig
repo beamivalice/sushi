@@ -35,6 +35,7 @@ pub const RouteId = enum {
     prefix_cache_clear,
     downloads,
     downloads_cancel,
+    downloads_settings,
     slots_cancel,
     board_messages,
     board_wait,
@@ -150,6 +151,7 @@ pub const table = [_]Spec{
     .{ .id = .prefix_cache_clear, .pattern = "/v1/prefix-cache/clear", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .downloads, .pattern = "/v1/downloads", .allow = "GET, HEAD, POST", .admin = true, .cross_origin = .always },
     .{ .id = .downloads_cancel, .pattern = "/v1/downloads/cancel", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .downloads_settings, .pattern = "/v1/downloads/settings", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .slots_cancel, .pattern = "/v1/slots/cancel", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .board_messages, .pattern = "/api/board/messages", .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
     .{ .id = .board_wait, .pattern = "/api/board/wait", .allow = "GET", .admin = true, .cross_origin = .always },
@@ -530,6 +532,7 @@ test "http_routes: isAdminRoute separates admin/mutating/download/board routes f
         "/v1/prefix-cache/clear",
         "/v1/downloads",
         "/v1/downloads/cancel",
+        "/v1/downloads/settings",
         "/v1/slots/cancel",
         "/api/board/messages",
         "/api/board/wait",
@@ -637,4 +640,16 @@ test "hunt repro: external worker id 'log' is shadowed by board_worker_log prefi
     try testing.expect(find("/api/board/workers/external/ext-1/log") == null);
     try testing.expect(find("/api/board/workers/external/") == null);
     try testing.expect(find("/api/board/workers/external") == null);
+}
+
+test "http_routes: /v1/downloads/settings is POST-only, admin-gated, and cross-origin protected" {
+    const spec = find("/v1/downloads/settings") orelse return error.RouteNotFound;
+    try testing.expectEqual(RouteId.downloads_settings, spec.id);
+    try testing.expectEqualStrings("POST", spec.allow);
+    try testing.expect(methodAllowed(spec.allow, "POST"));
+    try testing.expect(!methodAllowed(spec.allow, "GET"));
+    try testing.expect(spec.admin);
+    try testing.expect(isAdminRoute("/v1/downloads/settings"));
+    try testing.expectEqual(CrossOriginGuard.always, spec.cross_origin);
+    try testing.expect(restrictsCorsPath("/v1/downloads/settings"));
 }

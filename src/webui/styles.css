@@ -498,7 +498,9 @@ dialog[open]::backdrop { animation: fade-in var(--dur-2) var(--ease-out); }
 #modelsTabPct { color: var(--accent); font-variant-numeric: tabular-nums; }
 #modelsTabPct:empty { display: none; }
 #modelsPanel[data-sub="available"] :is(#modelsBody, #modelsDirLine, #modelsRescan, #modelsBack),
-#modelsPanel:not([data-sub="available"]) :is(#downloadsPanel, #dlSub, #dlRefresh) { display: none; }
+#modelsPanel:not([data-sub="available"]) :is(#downloadsPanel, #dlSub, #dlRefresh, #dlConnWrap) { display: none; }
+.dl-conn { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; }
+.dl-conn select { width: auto; min-width: 58px; height: 28px; padding: 0 26px 0 9px; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 /* Wide: the switch sits beside the title and the subtitle wraps below, so a longer subtitle never moves it. */
 @media (min-width: 641px) {
   #modelsPanel .page-head .in { row-gap: 0; padding-top: var(--s2); padding-bottom: var(--s2); }

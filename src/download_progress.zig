@@ -2,6 +2,57 @@
 //! the free-space verdict, a download's byte accounting from the pull's events, and its speed.
 const std = @import("std");
 const hf_pull = @import("hf_pull.zig");
+const settings_schema = @import("settings_schema.zig");
+
+pub const default_connections: u8 = settings_schema.default_download_connections;
+pub const min_connections: u8 = settings_schema.min_download_connections;
+pub const max_connections: u8 = settings_schema.max_download_connections;
+
+/// Bounded set of in-flight, unreaped child curl PIDs for one download job (held under `downloads.mu`).
+/// Removing a PID before `child.wait` reaps it ensures SIGTERM can never hit a recycled PID.
+pub const PidSet = struct {
+    items: [max_connections]std.posix.pid_t = undefined,
+    len: usize = 0,
+
+    pub fn add(self: *PidSet, pid: std.posix.pid_t) bool {
+        for (self.items[0..self.len]) |p| if (p == pid) return true;
+        if (self.len >= self.items.len) return false;
+        self.items[self.len] = pid;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn remove(self: *PidSet, pid: std.posix.pid_t) void {
+        for (self.items[0..self.len], 0..) |p, i| {
+            if (p == pid) {
+                self.len -= 1;
+                self.items[i] = self.items[self.len];
+                return;
+            }
+        }
+    }
+
+    pub fn clear(self: *PidSet) void {
+        self.len = 0;
+    }
+
+    pub fn slice(self: *const PidSet) []const std.posix.pid_t {
+        return self.items[0..self.len];
+    }
+};
+
+/// Parses `{"connections": N}` for `POST /v1/downloads/settings`, enforcing an exact integer in `1..16`
+/// and rejecting unknown or duplicate keys.
+pub fn parseConnectionsBody(allocator: std.mem.Allocator, body: []const u8) ?u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .duplicate_field_behavior = .@"error" }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.count() != 1) return null;
+    const v = parsed.value.object.get("connections") orelse return null;
+    if (v != .integer) return null;
+    if (v.integer < min_connections or v.integer > max_connections) return null;
+    return @intCast(v.integer);
+}
 
 pub const Phase = enum {
     queued,
@@ -367,4 +418,45 @@ test "downloads: a pull that fails or is stopped mid-file does not count that fi
     p.endFile(testing.allocator, true);
     try testing.expectEqual(@as(u64, 20), p.done);
     try testing.expectEqual(@as(u64, 16), p.fetched);
+}
+
+test "downloads: PidSet tracks up to 16 concurrent child pids without duplicates and removes cleanly" {
+    var set: PidSet = .{};
+    try testing.expectEqual(@as(usize, 0), set.slice().len);
+    for (1..max_connections + 1) |i| {
+        try testing.expect(set.add(@intCast(100 + i)));
+    }
+    try testing.expectEqual(@as(usize, max_connections), set.slice().len);
+    // Duplicate add succeeds without consuming another slot; 17th distinct pid is refused.
+    try testing.expect(set.add(101));
+    try testing.expect(!set.add(999));
+    set.remove(105);
+    try testing.expectEqual(@as(usize, max_connections - 1), set.slice().len);
+    for (set.slice()) |p| try testing.expect(p != 105);
+    try testing.expect(set.add(999));
+    set.clear();
+    try testing.expectEqual(@as(usize, 0), set.slice().len);
+}
+
+test "downloads: parseConnectionsBody strictly validates exact integers in 1..16" {
+    try testing.expectEqual(@as(?u8, 1), parseConnectionsBody(testing.allocator, "{\"connections\":1}"));
+    try testing.expectEqual(@as(?u8, 2), parseConnectionsBody(testing.allocator, "{\"connections\":2}"));
+    try testing.expectEqual(@as(?u8, 16), parseConnectionsBody(testing.allocator, "{\"connections\":16}"));
+    for ([_][]const u8{
+        "{}",
+        "[]",
+        "not-json",
+        "{\"connections\":0}",
+        "{\"connections\":17}",
+        "{\"connections\":-1}",
+        "{\"connections\":2.5}",
+        "{\"connections\":\"2\"}",
+        "{\"connections\":true}",
+        "{\"connections\":null}",
+        "{\"connections\":4,\"extra\":true}",
+        "{\"connections\":2,\"foo\":1}",
+        "{\"connections\":2,\"connections\":2}",
+    }) |bad| {
+        try testing.expectEqual(@as(?u8, null), parseConnectionsBody(testing.allocator, bad));
+    }
 }

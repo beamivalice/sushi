@@ -29,6 +29,7 @@ const repl_tools = @import("repl_tools.zig");
 const repl_input = @import("repl_input.zig");
 const update = @import("update.zig");
 const hf_pull = @import("hf_pull.zig");
+const pull_chunks = @import("pull_chunks.zig");
 const pack_state = @import("pack_state.zig");
 const pack_update = @import("pack_update.zig");
 const download_progress = @import("download_progress.zig");
@@ -221,12 +222,82 @@ pub fn checkPullable(name: []const u8) error{ UnknownModel, NotBeamster }!Resolv
     return resolved;
 }
 
-/// `sushi pull <model>`: exactly one model and nothing else. A flag-shaped token is never a model name.
-pub fn parsePullArgs(rest: []const []const u8) error{ MissingModel, UnexpectedArgument }![]const u8 {
-    if (rest.len == 0) return error.MissingModel;
-    if (rest.len > 1) return error.UnexpectedArgument;
-    if (std.mem.startsWith(u8, rest[0], "-")) return error.UnexpectedArgument;
-    return rest[0];
+pub const PullArgs = struct {
+    model: []const u8,
+    /// Explicit `--connections N` override (`1..16`); null = use persisted setting (default `2`).
+    connections: ?u8 = null,
+};
+
+pub const PullArgError = error{
+    MissingModel,
+    UnexpectedArgument,
+    MissingConnectionsValue,
+    InvalidConnections,
+};
+
+/// Parses `sushi pull <model> [--connections <n>]` (flag allowed before or after `<model>`).
+/// Rejects unknown flags, `--connections=N` equals form, out-of-range values, and extra positionals.
+pub fn parsePullArgs(rest: []const []const u8) PullArgError!PullArgs {
+    var model: ?[]const u8 = null;
+    var connections: ?u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const arg = rest[i];
+        if (std.mem.eql(u8, arg, "--connections")) {
+            if (!flag_value.follows(rest, i)) return error.MissingConnectionsValue;
+            i += 1;
+            const n = flag_value.parseDigits(u8, rest[i]) orelse return error.InvalidConnections;
+            if (n < model_settings.min_download_connections or n > model_settings.max_download_connections) {
+                return error.InvalidConnections;
+            }
+            connections = n;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.UnexpectedArgument;
+        } else if (model == null) {
+            model = arg;
+        } else {
+            return error.UnexpectedArgument;
+        }
+    }
+    return .{
+        .model = model orelse return error.MissingModel,
+        .connections = connections,
+    };
+}
+
+/// First unrecognized or extra token in `sushi pull` argv (for error reporting).
+pub fn pullOffendingArg(rest: []const []const u8) []const u8 {
+    var seen_model = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const arg = rest[i];
+        if (std.mem.eql(u8, arg, "--connections")) {
+            if (flag_value.follows(rest, i)) i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return arg;
+        if (!seen_model) {
+            seen_model = true;
+            continue;
+        }
+        return arg;
+    }
+    return if (rest.len > 0) rest[0] else "";
+}
+
+/// The bad value passed to `--connections` (for error reporting).
+pub fn pullBadConnectionsValue(rest: []const []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (std.mem.eql(u8, rest[i], "--connections") and flag_value.follows(rest, i)) {
+            i += 1;
+            const n = flag_value.parseDigits(u8, rest[i]);
+            if (n == null or n.? < model_settings.min_download_connections or n.? > model_settings.max_download_connections) {
+                return rest[i];
+            }
+        }
+    }
+    return "";
 }
 
 pub const ListOptions = struct {
@@ -401,13 +472,13 @@ fn waitExitedUnreaped(pid: std.posix.pid_t, stop: ?*const std.atomic.Value(bool)
 /// Stop ends the curl even when nothing else signals it; the pid stays unreaped until the wait below, so the signal
 /// can never reach another process. `PullCancelled` when the stop asked for the end.
 fn runCurlChild(io: std.Io, child: *std.process.Child, reporter: Reporter) !std.process.Child.Term {
-    if (!reporter.event(.{ .child = child.id })) {
+    const pid = child.id.?;
+    if (!reporter.event(.{ .child_add = pid })) {
         child.kill(io);
-        _ = reporter.event(.{ .child = null });
         return error.PullCancelled;
     }
-    waitExitedUnreaped(child.id.?, reporter.stop);
-    _ = reporter.event(.{ .child = null });
+    waitExitedUnreaped(pid, reporter.stop);
+    _ = reporter.event(.{ .child_remove = pid });
     const term = try child.wait(io);
     switch (term) {
         .exited => |code| if (code == 0) return term,
@@ -637,46 +708,596 @@ fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8, reporter
     };
 }
 
-/// Download one file to `<dest_dir>/<file>` via curl (`-C -` resume onto a
-/// .partial, atomic rename on success). `show_progress` inherits stderr so
-/// the terminal gets curl's progress bar; the server-side pull passes false.
+fn pwriteAll(fd: std.posix.fd_t, src: []const u8, offset: u64) bool {
+    var done: usize = 0;
+    while (done < src.len) {
+        const off: std.c.off_t = std.math.cast(std.c.off_t, offset + done) orelse return false;
+        const n = std.c.pwrite(fd, src[done..].ptr, src.len - done, off);
+        if (n < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += @intCast(n);
+    }
+    return true;
+}
+
+const ParallelStatus = enum { done, fallback_single };
+
+const ParallelCtx = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    partial: []const u8,
+    auth: HfAuth,
+    reporter: Reporter,
+    fd: std.posix.fd_t,
+    file_size: u64,
+    has_oid: bool,
+    state: *pull_chunks.ChunkState,
+    state_mu: std.c.pthread_mutex_t = .{},
+    next_idx: usize = 0,
+    live_bytes: std.atomic.Value(u64),
+    last_report_ms: std.atomic.Value(i64) = .init(0),
+    range_fallback: std.atomic.Value(bool) = .init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+    show_progress: bool,
+    is_tty: bool,
+    start_ms: i64,
+    initial_bytes: u64,
+    worker_count: usize,
+
+    fn shouldAbort(self: *const ParallelCtx) bool {
+        if (self.cancelled.load(.acquire) or self.range_fallback.load(.acquire) or self.failed.load(.acquire)) return true;
+        if (self.reporter.stop) |st| if (st.load(.monotonic)) return true;
+        return false;
+    }
+
+    fn claimNextChunk(self: *ParallelCtx) ?usize {
+        _ = std.c.pthread_mutex_lock(&self.state_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.state_mu);
+        while (self.next_idx < self.state.num_chunks) {
+            const idx = self.next_idx;
+            self.next_idx += 1;
+            if (!self.state.isDone(idx)) return idx;
+        }
+        return null;
+    }
+
+    fn markChunkDone(self: *ParallelCtx, idx: usize) void {
+        _ = std.c.pthread_mutex_lock(&self.state_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.state_mu);
+        self.state.setDone(idx);
+        if (self.has_oid) {
+            self.state.saveAtomic(self.allocator, self.io, self.partial) catch {};
+        }
+    }
+
+    fn emitProgress(self: *ParallelCtx, force: bool) void {
+        const now = io_util.nowMsMonotonic(self.io);
+        if (!force) {
+            const prev = self.last_report_ms.load(.monotonic);
+            if (now - prev < 150) return;
+            if (self.last_report_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
+        } else {
+            self.last_report_ms.store(now, .monotonic);
+        }
+        const bytes = @min(self.live_bytes.load(.monotonic), self.file_size);
+        if (!self.reporter.event(.{ .file_progress = bytes })) {
+            self.cancelled.store(true, .release);
+        }
+        if (self.show_progress and self.is_tty) {
+            _ = std.c.pthread_mutex_lock(&self.state_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.state_mu);
+            self.writeTtyLineLocked(now, bytes);
+        }
+    }
+
+    fn writeTtyLineLocked(self: *const ParallelCtx, now: i64, bytes: u64) void {
+        const pct: f64 = if (self.file_size > 0)
+            @min(100.0, @as(f64, @floatFromInt(bytes)) * 100.0 / @as(f64, @floatFromInt(self.file_size)))
+        else
+            100.0;
+        const elapsed_ms = now - self.start_ms;
+        const fetched = bytes -| self.initial_bytes;
+        const bps: u64 = if (elapsed_ms >= 200)
+            @intFromFloat(@as(f64, @floatFromInt(fetched)) * 1000.0 / @as(f64, @floatFromInt(elapsed_ms)))
+        else
+            0;
+        var done_buf: [32]u8 = undefined;
+        var total_buf: [32]u8 = undefined;
+        var rate_buf: [32]u8 = undefined;
+        var line_buf: [160]u8 = undefined;
+        const line = std.fmt.bufPrint(&line_buf, "\r  {d:5.1}%  {s} / {s}  {s}/s  ({d} conn)   ", .{
+            pct,
+            formatSize(&done_buf, bytes),
+            formatSize(&total_buf, self.file_size),
+            formatSize(&rate_buf, bps),
+            self.worker_count,
+        }) catch return;
+        _ = std.c.write(std.posix.STDERR_FILENO, line.ptr, line.len);
+    }
+
+    fn sleepBackoff(self: *const ParallelCtx, total_ms: u32) void {
+        var slept: u32 = 0;
+        var ts = std.c.timespec{ .sec = 0, .nsec = 50_000_000 };
+        while (slept < total_ms) : (slept += 50) {
+            if (self.shouldAbort()) return;
+            _ = std.c.nanosleep(&ts, null);
+        }
+    }
+
+    fn fetchChunkOnce(self: *ParallelCtx, range: pull_chunks.ChunkRange) pull_chunks.RangeOutcome {
+        const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
+        var hdr_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const hdr_path = std.fmt.bufPrint(&hdr_buf, "{s}/sushi-rng-{d}-{d}.hdr", .{
+            tmp_dir,
+            std.c.getpid(),
+            curl_out_seq.fetchAdd(1, .monotonic),
+        }) catch return .retryable;
+        var hdr_file = std.Io.Dir.cwd().createFile(self.io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return .retryable;
+        hdr_file.close(self.io);
+        defer std.Io.Dir.cwd().deleteFile(self.io, hdr_path) catch {};
+
+        var range_buf: [64]u8 = undefined;
+        const range_str = std.fmt.bufPrint(&range_buf, "{d}-{d}", .{ range.start, range.end_inclusive }) catch return .fatal;
+
+        var argv = std.ArrayList([]const u8).empty;
+        defer argv.deinit(self.allocator);
+        // No `--retry` on piped range curls: retries are owned here so a partial retry never duplicates stdout bytes.
+        argv.appendSlice(self.allocator, &.{ "curl", "-fL", "-sS" }) catch return .retryable;
+        argv.appendSlice(self.allocator, &curl_stall_bounds) catch return .retryable;
+        self.auth.appendArgs(&argv, self.allocator) catch return .retryable;
+        argv.appendSlice(self.allocator, &.{ "-r", range_str, "-D", hdr_path, self.url }) catch return .retryable;
+
+        var child = std.process.spawn(self.io, .{
+            .argv = argv.items,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch return .retryable;
+
+        const pid = child.id orelse {
+            child.kill(self.io);
+            return .retryable;
+        };
+        const out_f = child.stdout orelse {
+            child.kill(self.io);
+            return .retryable;
+        };
+        child.stdout = null;
+
+        if (!self.reporter.event(.{ .child_add = pid })) {
+            out_f.close(self.io);
+            child.kill(self.io);
+            self.cancelled.store(true, .release);
+            return .fatal;
+        }
+
+        var chunk_written: u64 = 0;
+        var overflowed = false;
+        var io_error = false;
+        var term_sent = false;
+        var read_buf: [64 * 1024]u8 = undefined;
+
+        while (true) {
+            if (!term_sent and self.shouldAbort()) {
+                _ = std.c.kill(pid, .TERM);
+                term_sent = true;
+                break;
+            }
+            var pfd = [_]std.c.pollfd{.{ .fd = out_f.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            const prc = std.c.poll(&pfd, 1, 50);
+            if (prc < 0) {
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                _ = std.c.kill(pid, .TERM);
+                term_sent = true;
+                break;
+            }
+            if (prc == 0) continue;
+            if ((pfd[0].revents & std.posix.POLL.NVAL) != 0) {
+                _ = std.c.kill(pid, .TERM);
+                term_sent = true;
+                break;
+            }
+            if ((pfd[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) == 0) continue;
+
+            const n = std.c.read(out_f.handle, &read_buf, read_buf.len);
+            if (n < 0) {
+                const err = std.c._errno().*;
+                if (err == @backingInt(std.c.E.INTR) or err == @backingInt(std.c.E.AGAIN)) continue;
+                io_error = true;
+                _ = std.c.kill(pid, .TERM);
+                term_sent = true;
+                break;
+            }
+            if (n == 0) break;
+
+            const got: usize = @intCast(n);
+            if (chunk_written + got > range.len) {
+                // Server ignored Range and sent more bytes than requested (e.g. 200 OK full body).
+                overflowed = true;
+                _ = std.c.kill(pid, .TERM);
+                term_sent = true;
+                break;
+            }
+            if (!pwriteAll(self.fd, read_buf[0..got], range.start + chunk_written)) {
+                io_error = true;
+                _ = std.c.kill(pid, .TERM);
+                term_sent = true;
+                break;
+            }
+            chunk_written += got;
+            _ = self.live_bytes.fetchAdd(got, .monotonic);
+            self.emitProgress(false);
+        }
+
+        out_f.close(self.io);
+        if (!term_sent and self.shouldAbort()) {
+            _ = std.c.kill(pid, .TERM);
+            term_sent = true;
+        }
+        // Wait unreaped while honoring abort/cancel, then remove PID BEFORE wait() reaps it.
+        var abort_stop = std.atomic.Value(bool).init(term_sent or self.shouldAbort());
+        if (!abort_stop.load(.monotonic)) {
+            waitExitedUnreaped(pid, self.reporter.stop);
+        } else {
+            waitExitedUnreaped(pid, &abort_stop);
+        }
+        _ = self.reporter.event(.{ .child_remove = pid });
+        const term = child.wait(self.io) catch std.process.Child.Term{ .unknown = 1 };
+        const curl_ok = switch (term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+
+        if (self.reporter.stop) |st| if (st.load(.monotonic)) {
+            self.cancelled.store(true, .release);
+        };
+        if (self.cancelled.load(.acquire) or self.range_fallback.load(.acquire)) {
+            if (chunk_written > 0) _ = self.live_bytes.fetchSub(chunk_written, .monotonic);
+            return .fatal;
+        }
+        if (io_error) {
+            if (chunk_written > 0) _ = self.live_bytes.fetchSub(chunk_written, .monotonic);
+            return .fatal;
+        }
+
+        const hdr_bytes = std.Io.Dir.cwd().readFileAlloc(self.io, hdr_path, self.allocator, .limited(256 * 1024)) catch null;
+        defer if (hdr_bytes) |b| self.allocator.free(b);
+        const http_status: ?u16 = if (hdr_bytes) |b| pull_chunks.parseFinalHttpStatus(b) else null;
+        const outcome = pull_chunks.classifyRangeOutcome(http_status, curl_ok, overflowed, chunk_written == range.len);
+        if (outcome != .partial_ok and chunk_written > 0) {
+            _ = self.live_bytes.fetchSub(chunk_written, .monotonic);
+        }
+        return outcome;
+    }
+
+    fn worker(self: *ParallelCtx) void {
+        while (!self.shouldAbort()) {
+            const idx = self.claimNextChunk() orelse return;
+            const range = self.state.plan().range(idx);
+            var attempt: usize = 0;
+            const max_attempts: usize = 3;
+            var chunk_ok = false;
+            while (attempt < max_attempts) : (attempt += 1) {
+                if (self.shouldAbort()) return;
+                switch (self.fetchChunkOnce(range)) {
+                    .partial_ok => {
+                        chunk_ok = true;
+                        break;
+                    },
+                    .fallback_single => {
+                        self.range_fallback.store(true, .release);
+                        return;
+                    },
+                    .fatal => {
+                        if (!self.cancelled.load(.acquire) and !self.range_fallback.load(.acquire)) {
+                            self.failed.store(true, .release);
+                        }
+                        return;
+                    },
+                    .retryable => {
+                        if (attempt + 1 < max_attempts) {
+                            const delay_ms: u32 = if (attempt == 0) 500 else 1500;
+                            self.sleepBackoff(delay_ms);
+                        }
+                    },
+                }
+            }
+            if (!chunk_ok) {
+                if (!self.cancelled.load(.acquire) and !self.range_fallback.load(.acquire)) {
+                    self.failed.store(true, .release);
+                }
+                return;
+            }
+            self.markChunkDone(idx);
+            self.emitProgress(true);
+        }
+    }
+};
+
+/// Parallel ranged download for one large file: up to `min(connections, remaining_chunks)` curl workers
+/// streaming via `pwrite` directly into `partial`, checkpointing completed chunks atomically in `partial.state`.
+/// Returns `.fallback_single` if the server ignores or rejects Range (200/416/501/overflow).
+fn curlDownloadParallel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    partial: []const u8,
+    show_progress: bool,
+    expect: hf_pull.RepoFile,
+    connections: u8,
+    initial_plan: pull_chunks.Plan,
+    reporter: Reporter,
+) !ParallelStatus {
+    const cwd = std.Io.Dir.cwd();
+    var disk_size: ?u64 = if (cwd.statFile(io, partial, .{})) |st| (if (st.kind == .file) st.size else null) else |_| null;
+
+    var state: pull_chunks.ChunkState = blk: {
+        if (expect.oid.len > 0) {
+            switch (pull_chunks.ChunkState.loadResult(allocator, io, partial)) {
+                .present => |loaded_val| {
+                    var loaded = loaded_val;
+                    if (loaded.matches(expect.oid, expect.size) and disk_size != null and disk_size.? <= expect.size) {
+                        loaded.clampToPartialSize(disk_size.?);
+                        break :blk loaded;
+                    }
+                    // Mismatched oid/size or invalid partial size: discard BOTH `.partial` and `.partial.state`.
+                    loaded.deinit(allocator);
+                    cwd.deleteFile(io, partial) catch {};
+                    pull_chunks.removeState(io, partial);
+                    disk_size = null;
+                },
+                .corrupt => {
+                    // Corrupt/unreadable `.partial.state`: never treat a possibly sparse `.partial` as sequential.
+                    cwd.deleteFile(io, partial) catch {};
+                    pull_chunks.removeState(io, partial);
+                    disk_size = null;
+                },
+                .absent => {},
+            }
+        } else {
+            cwd.deleteFile(io, partial) catch {};
+            pull_chunks.removeState(io, partial);
+            disk_size = null;
+        }
+        var fresh = pull_chunks.ChunkState.init(allocator, expect.oid, expect.size, initial_plan.chunk_size) catch return error.DownloadFailed;
+        if (disk_size) |sz| {
+            if (sz > expect.size) {
+                cwd.deleteFile(io, partial) catch {};
+                disk_size = null;
+            } else if (sz > 0 and expect.oid.len > 0) {
+                // Resuming a keyed single-stream `.partial` (absent `.partial.state`) under parallel mode:
+                // preserve all complete prefix chunks.
+                fresh.seedSequentialPrefix(sz);
+            }
+        }
+        if (expect.oid.len > 0) {
+            // Never perform sparse pwrite()s without a persisted `.partial.state` on disk.
+            fresh.saveAtomic(allocator, io, partial) catch {
+                fresh.deinit(allocator);
+                if (disk_size == null) {
+                    if (!reporter.event(.{ .file_progress = null })) return error.PullCancelled;
+                }
+                return .fallback_single;
+            };
+        }
+        break :blk fresh;
+    };
+    defer state.deinit(allocator);
+
+    if (state.allDone()) {
+        if (disk_size != null and disk_size.? == expect.size) {
+            _ = reporter.event(.{ .file_progress = expect.size });
+            return .done;
+        }
+        // Disk file does not match completed state; restart cleanly.
+        @memset(state.bitmap, 0);
+        cwd.deleteFile(io, partial) catch {};
+        disk_size = null;
+        if (expect.oid.len > 0) {
+            state.saveAtomic(allocator, io, partial) catch {
+                pull_chunks.removeState(io, partial);
+                if (!reporter.event(.{ .file_progress = null })) return error.PullCancelled;
+                return .fallback_single;
+            };
+        }
+    }
+
+    var partial_file = cwd.createFile(io, partial, .{ .read = true, .truncate = false }) catch return error.DownloadFailed;
+    var file_closed = false;
+    defer if (!file_closed) partial_file.close(io);
+
+    var auth = HfAuth.initProcess(allocator, io) catch return error.DownloadFailed;
+    defer auth.deinit(allocator, io);
+
+    const remaining = state.remainingCount();
+    const worker_count = @min(@as(usize, connections), remaining);
+    const initial_bytes = state.completedBytes();
+    const is_tty = show_progress and (std.Io.File.stderr().isTty(io) catch false);
+
+    var ctx = ParallelCtx{
+        .allocator = allocator,
+        .io = io,
+        .url = url,
+        .partial = partial,
+        .auth = auth,
+        .reporter = reporter,
+        .fd = partial_file.handle,
+        .file_size = expect.size,
+        .has_oid = expect.oid.len > 0,
+        .state = &state,
+        .live_bytes = .init(initial_bytes),
+        .show_progress = show_progress,
+        .is_tty = is_tty,
+        .start_ms = io_util.nowMsMonotonic(io),
+        .initial_bytes = initial_bytes,
+        .worker_count = worker_count,
+    };
+
+    if (!reporter.event(.{ .file_progress = initial_bytes })) return error.PullCancelled;
+
+    var threads: [model_settings.max_download_connections - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    const helpers = worker_count -| 1;
+    while (spawned < helpers) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, ParallelCtx.worker, .{&ctx}) catch break;
+    }
+    ctx.worker();
+    for (threads[0..spawned]) |t| t.join();
+
+    if (show_progress and is_tty) {
+        const nl = "\n";
+        _ = std.c.write(std.posix.STDERR_FILENO, nl.ptr, nl.len);
+    }
+
+    if (ctx.cancelled.load(.acquire) or (reporter.stop != null and reporter.stop.?.load(.monotonic))) {
+        return error.PullCancelled;
+    }
+    if (ctx.range_fallback.load(.acquire)) {
+        partial_file.close(io);
+        file_closed = true;
+        // Clear any partial chunks and state so single-stream fallback does a clean non-ranged GET,
+        // and reset live parallel progress so WebUI tracks single-stream disk growth from zero.
+        cwd.deleteFile(io, partial) catch {};
+        pull_chunks.removeState(io, partial);
+        if (!reporter.event(.{ .file_progress = null })) return error.PullCancelled;
+        return .fallback_single;
+    }
+    if (ctx.failed.load(.acquire) or !state.allDone()) {
+        return error.DownloadFailed;
+    }
+    const final_st = partial_file.stat(io) catch return error.DownloadFailed;
+    if (final_st.size != expect.size) return error.DownloadFailed;
+    return .done;
+}
+
+/// Reconciles an existing parallel `.partial.state` before running single-stream `curl -C -`:
+/// keeps the contiguous completed prefix from offset 0 (truncating sparse higher chunks) and drops `.state`,
+/// so single-stream `-C -` never resumes past a sparse hole. Corrupt or mismatched `.state` deletes BOTH
+/// `.partial` and `.partial.state`.
+fn reconcileParallelPartialForSingle(allocator: std.mem.Allocator, io: std.Io, partial: []const u8, expect: ?hf_pull.RepoFile, reporter: Reporter) void {
+    const cwd = std.Io.Dir.cwd();
+    var st = switch (pull_chunks.ChunkState.loadResult(allocator, io, partial)) {
+        .absent => return,
+        .corrupt => {
+            cwd.deleteFile(io, partial) catch {};
+            pull_chunks.removeState(io, partial);
+            _ = reporter.event(.{ .file_progress = null });
+            return;
+        },
+        .present => |loaded| loaded,
+    };
+    defer st.deinit(allocator);
+    const e = expect orelse {
+        cwd.deleteFile(io, partial) catch {};
+        pull_chunks.removeState(io, partial);
+        _ = reporter.event(.{ .file_progress = null });
+        return;
+    };
+    if (!st.matches(e.oid, e.size)) {
+        cwd.deleteFile(io, partial) catch {};
+        pull_chunks.removeState(io, partial);
+        _ = reporter.event(.{ .file_progress = null });
+        return;
+    }
+    const disk_st = cwd.statFile(io, partial, .{}) catch {
+        pull_chunks.removeState(io, partial);
+        _ = reporter.event(.{ .file_progress = null });
+        return;
+    };
+    if (disk_st.kind != .file or disk_st.size > e.size) {
+        cwd.deleteFile(io, partial) catch {};
+        pull_chunks.removeState(io, partial);
+        _ = reporter.event(.{ .file_progress = null });
+        return;
+    }
+    st.clampToPartialSize(disk_st.size);
+    const contig = st.contiguousPrefixBytes();
+    if (contig == 0) {
+        cwd.deleteFile(io, partial) catch {};
+        _ = reporter.event(.{ .file_progress = null });
+    } else if (disk_st.size != contig) {
+        if (cwd.openFile(io, partial, .{ .mode = .read_write })) |f| {
+            defer f.close(io);
+            if (std.c.ftruncate(f.handle, @intCast(contig)) != 0) {
+                cwd.deleteFile(io, partial) catch {};
+                _ = reporter.event(.{ .file_progress = null });
+            }
+        } else |_| {
+            cwd.deleteFile(io, partial) catch {};
+            _ = reporter.event(.{ .file_progress = null });
+        }
+    }
+    pull_chunks.removeState(io, partial);
+}
+
+/// Download one file to `<dest_dir>/<file>` via parallel ranged curls (for large files when `connections > 1`)
+/// or single-stream curl (`-C -` resume onto a .partial, atomic rename on success). `show_progress` renders
+/// progress to stderr; the server-side pull passes false.
 /// With `expect`, the partial's content id must match before it is renamed into place, else it is deleted
 /// and the error is `DownloadCorrupt`.
-fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, show_progress: bool, expect: ?hf_pull.RepoFile, reporter: Reporter) !void {
+fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, show_progress: bool, expect: ?hf_pull.RepoFile, reporter: Reporter, connections: u8) !void {
     const partial = try std.fmt.allocPrint(allocator, "{s}.partial", .{dest_path});
     defer allocator.free(partial);
 
-    var argv = std.ArrayList([]const u8).empty;
-    defer argv.deinit(allocator);
-    var auth = HfAuth.initProcess(allocator, io) catch return error.DownloadFailed;
-    defer auth.deinit(allocator, io);
-    try curlBaseArgs(&argv, allocator, auth);
+    if (std.fs.path.dirname(dest_path)) |dir_name| {
+        io_util.makeDirPath(io, dir_name) catch return error.DownloadFailed;
+    }
+
     if (expect) |e| {
         const discarded = hf_pull.claimPartial(io, partial, e) catch false;
         if (discarded) reporter.say("restarted {s} from zero: its partial was for another revision", .{e.path});
     }
-    try argv.appendSlice(allocator, &.{ "--create-dirs", "-C", "-", "-o", partial });
-    if (show_progress) {
-        try argv.append(allocator, "--progress-bar");
-    } else {
-        try argv.append(allocator, "-sS");
-    }
-    try argv.append(allocator, url);
 
-    var child = std.process.spawn(io, .{
-        .argv = argv.items,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = if (show_progress) .inherit else .ignore,
-    }) catch return error.DownloadFailed;
-    const term = runCurlChild(io, &child, reporter) catch |err| switch (err) {
-        error.PullCancelled => return error.PullCancelled,
-        else => return error.DownloadFailed,
-    };
-    switch (term) {
-        .exited => |code| if (code != 0) return error.DownloadFailed,
-        else => return error.DownloadFailed,
+    const effective_conns = std.math.clamp(connections, model_settings.min_download_connections, model_settings.max_download_connections);
+    const maybe_plan: ?pull_chunks.Plan = if (expect) |e|
+        pull_chunks.Plan.compute(e.size, effective_conns, pull_chunks.parallelMinBytes(), pull_chunks.targetChunkBytes())
+    else
+        null;
+
+    var use_single = true;
+    if (maybe_plan) |plan| {
+        switch (try curlDownloadParallel(allocator, io, url, partial, show_progress, expect.?, effective_conns, plan, reporter)) {
+            .done => use_single = false,
+            .fallback_single => use_single = true,
+        }
     }
+
+    if (use_single) {
+        reconcileParallelPartialForSingle(allocator, io, partial, expect, reporter);
+        var argv = std.ArrayList([]const u8).empty;
+        defer argv.deinit(allocator);
+        var auth = HfAuth.initProcess(allocator, io) catch return error.DownloadFailed;
+        defer auth.deinit(allocator, io);
+        try curlBaseArgs(&argv, allocator, auth);
+        try argv.appendSlice(allocator, &.{ "--create-dirs", "-C", "-", "-o", partial });
+        if (show_progress) {
+            try argv.append(allocator, "--progress-bar");
+        } else {
+            try argv.append(allocator, "-sS");
+        }
+        try argv.append(allocator, url);
+
+        var child = std.process.spawn(io, .{
+            .argv = argv.items,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = if (show_progress) .inherit else .ignore,
+        }) catch return error.DownloadFailed;
+        const term = runCurlChild(io, &child, reporter) catch |err| switch (err) {
+            error.PullCancelled => return error.PullCancelled,
+            else => return error.DownloadFailed,
+        };
+        switch (term) {
+            .exited => |code| if (code != 0) return error.DownloadFailed,
+            else => return error.DownloadFailed,
+        }
+    }
+
     // A stop asked for now waits for the verify: a complete partial is checked and kept, never left unverified.
     _ = reporter.event(.verifying);
     if (expect) |e| if (e.oid.len > 0 and !hf_pull.digestMatches(io, partial, e)) {
@@ -707,10 +1328,11 @@ fn setPullMarker(io: std.Io, dest_dir: []const u8, repo: ?[]const u8) !void {
     }
 }
 
-/// Download `resolved.repo` into `dest_dir`. A file already on disk is kept only when its content id matches the
-/// listing (the manifest of the last pull, or a one-time hash of a folder without one); partials resume, and every
-/// download is verified before it is renamed into place. Reports per-file progress.
-pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, dest_dir: []const u8, reporter: Reporter, show_progress: bool) !void {
+/// Download `resolved.repo` into `dest_dir` with up to `connections` (`1..16`) parallel ranged streams per large file.
+/// A file already on disk is kept only when its content id matches the listing (the manifest of the last pull, or a
+/// one-time hash of a folder without one); partials resume, and every download is verified before it is renamed into
+/// place. Reports per-file progress.
+pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, dest_dir: []const u8, reporter: Reporter, show_progress: bool, connections: u8) !void {
     reporter.say("pulling manifest for {s}", .{resolved.repo});
     const base = hf_pull.endpoint();
     const files = fetchTreeFiles(allocator, io, base, resolved.repo, reporter) catch |err| {
@@ -791,7 +1413,7 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
         reporter.say("[{d}/{d}] pulling {s} ({d} MB)", .{ idx, wanted, f.path, f.size / (1024 * 1024) });
         const url = try hf_pull.hfUrl(allocator, base, "/{s}/resolve/main/{s}", .{ resolved.repo, f.path });
         defer allocator.free(url);
-        curlDownload(allocator, io, url, dest_path, show_progress, f.*, reporter) catch |err| {
+        curlDownload(allocator, io, url, dest_path, show_progress, f.*, reporter, connections) catch |err| {
             if (err == error.PullCancelled) return err;
             if (err == error.DownloadCorrupt) {
                 reporter.say("error: {s} does not match its Hugging Face checksum (partial deleted — rerun to download it again)", .{f.path});
@@ -929,7 +1551,8 @@ pub fn ensureModelAvailableWithOptions(allocator: std.mem.Allocator, io: std.Io,
     const dest = try pullFolder(io, allocator, root, resolved.repo);
     errdefer allocator.free(dest);
     warnBelowTier(resolved.repo);
-    try pullRepo(allocator, io, resolved, dest, stderr_reporter, true);
+    const conns = model_settings.defaultDownloadConnections(allocator, io);
+    try pullRepo(allocator, io, resolved, dest, stderr_reporter, true, conns);
     return dest;
 }
 
@@ -944,7 +1567,8 @@ fn warnBelowTier(repo: []const u8) void {
     if (tierWarning(&buf, repo, installedGb(status.getTotalMemBytes()))) |line| log.warn("{s}\n", .{line});
 }
 
-pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
+pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, args: PullArgs) !void {
+    const name = args.model;
     const resolved = checkPullable(name) catch |err| switch (err) {
         error.UnknownModel => {
             log.err("unknown model '{s}'\n", .{name});
@@ -958,7 +1582,8 @@ pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void
     const dir = try pullFolder(io, allocator, root, resolved.repo);
     defer allocator.free(dir);
     if (!pack_state.of(io, dir).loadable()) warnBelowTier(resolved.repo);
-    try pullRepo(allocator, io, resolved, dir, stderr_reporter, true);
+    const conns = args.connections orelse model_settings.defaultDownloadConnections(allocator, io);
+    try pullRepo(allocator, io, resolved, dir, stderr_reporter, true, conns);
     log.info("model at {s}\n", .{dir});
     log.info("run it: sushi run {s}\n", .{name});
 }

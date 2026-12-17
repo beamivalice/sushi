@@ -331,6 +331,11 @@ function nextPrefillRun(run, prev, row, stepPre, gapMs, idx = { t: 0, pre: 2, pr
 }
 // Compact (the default) shows the essentials; Advanced adds detail. The choice is remembered.
 function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact"; }
+// Download parallel connections (1..16, default 2): exact integer or plain-digit string within bounds.
+function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v.trim()) : NaN;
+  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+}
 (() => {
   const q = (id) => document.getElementById(id);
   const UI = window.SushiUI;
@@ -3031,7 +3036,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   window.addEventListener("focus", () => refresh());
 
   // Downloads: the packs on Hugging Face, this Mac's fit and the server's download queue (/v1/downloads).
-  const D = { store: new Store(), get data() { return this.store.value; }, get error() { return this.store.error && adminErrorText(this.store.error); }, timer: null, rows: new Map(), order: "", filter: "all", seen: null, pick: null, scrolled: false };
+  const D = { store: new Store(), get data() { return this.store.value; }, get error() { return this.store.error && adminErrorText(this.store.error); }, timer: null, rows: new Map(), order: "", filter: "all", seen: null, pick: null, scrolled: false, savingConn: false };
   const dlFilterSeg = UI?.SegmentedControl?.create({
     label: "Filter catalog packs", size: "xs", value: "all",
     options: [
@@ -3157,6 +3162,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const space = d.dest.free_bytes != null ? `${adminBytes(d.dest.free_bytes)} free${d.dest.volume ? ` on ${d.dest.volume}` : ""}` : "unknown";
     const kv = [["This Mac", `${d.ram_gb} GB of memory`], ["Saves to", `${d.dest.path} (${where})`], ["Free space", space]];
     fill(q("dlMac"), JSON.stringify(kv), () => kvRows(kv, ["Saves to"]));
+    const connEl = q("dlConnections");
+    if (connEl && !D.savingConn) {
+      const cur = String(downloadConnectionsValue(d.connections, d.connections_min ?? 1, d.connections_max ?? 16, 2));
+      if (connEl.value !== cur) connEl.value = cur;
+    }
     const note = d.catalog === "offline" ? "Hugging Face can't be reached, so this list shows only the packs this sushi version knows, without sizes. Check the internet connection, then Check again." : d.catalog === "loading" ? "Checking Hugging Face…" : "";
     setText(q("dlNote"), note);
     setHidden(q("dlNote"), !note);
@@ -3216,6 +3226,29 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     D.timer = setTimeout(refreshDownloads, viewing ? (loading || D.data?.jobs.some(isActive) ? 1000 : 5000) : near() ? 2000 : loading ? 5000 : 30 * 60 * 1000);
   }
   q("dlRefresh").addEventListener("click", () => withBusy(q("dlRefresh"), "Checking…", () => refreshDownloads(true)));
+  {
+    const sel = q("dlConnections");
+    if (sel) {
+      for (let i = 1; i <= 16; i++) sel.append(h("option", { value: i, text: i }));
+      sel.value = "2";
+      sel.addEventListener("change", async () => {
+        const min = D.data?.connections_min ?? 1, max = D.data?.connections_max ?? 16;
+        const prev = downloadConnectionsValue(D.data?.connections, min, max, 2);
+        const next = downloadConnectionsValue(sel.value, min, max, NaN);
+        if (!Number.isInteger(next)) { sel.value = String(prev); return; }
+        D.savingConn = true; sel.disabled = true;
+        try {
+          const r = await postJson("/v1/downloads/settings", { connections: next });
+          const saved = downloadConnectionsValue(r?.connections ?? next, min, max, next);
+          if (D.data) D.data.connections = saved;
+          sel.value = String(saved);
+          toast(`Download connections set to ${saved}.`);
+        } catch (e) { sel.value = String(prev); failToast("Download settings", e); }
+        finally { D.savingConn = false; sel.disabled = false; }
+        refreshDownloads();
+      });
+    }
+  }
   setTimeout(() => { if (A.view !== "downloads") refreshDownloads(); }, 3000);
 
   window.sushiAdmin = {

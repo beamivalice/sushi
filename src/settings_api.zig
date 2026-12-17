@@ -568,6 +568,16 @@ pub fn render(
             try jw.fieldStr("applies", "applies at once to new requests; uploads already in progress keep their limit");
             try jw.endObject();
 
+            try jw.beginObjectField("download_connections");
+            try jw.fieldOptInt("file", srv.download_connections);
+            try jw.fieldInt("default", model_settings.default_download_connections);
+            try jw.fieldInt("min", model_settings.min_download_connections);
+            try jw.fieldInt("max", model_settings.max_download_connections);
+            try jw.fieldStr("source", if (srv.download_connections != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies to new and queued downloads");
+            try jw.endObject();
+
             try jw.beginObjectField("wired_margin_gib");
             try jw.fieldOptInt("file", srv.wired_margin_gib);
             if (locks_arg.wired_margin_gib.set) try jw.fieldStr("flag", locks_arg.wired_margin_gib.text()) else try jw.fieldNull("flag");
@@ -1475,6 +1485,7 @@ fn serverKeyMoves(locks: *const model_settings.LaunchLocks, was: model_settings.
     }
     if (eql(u8, e.key, "skip_mem_preflight")) return !locks.skip_mem_preflight.set and differs(bool, was.skip_mem_preflight, if (e.value) |v| v.bool else null, false);
     if (eql(u8, e.key, "max_request_mb")) return differs(u32, was.max_request_mb, now_int, model_settings.default_max_request_mb);
+    if (eql(u8, e.key, "download_connections")) return differs(u8, was.download_connections, if (now_int) |n| std.math.cast(u8, n) else null, model_settings.default_download_connections);
     if (eql(u8, e.key, "wired_margin_gib")) return !locks.wired_margin_gib.set and differs(u32, was.wired_margin_gib, now_int, model_settings.default_wired_margin_gib);
     if (eql(u8, e.key, "max_concurrent")) return !locks.max_concurrent.set and differs(u32, was.max_concurrent, now_int, default_max_concurrent);
     if (eql(u8, e.key, "ban_script")) {
@@ -1521,6 +1532,7 @@ fn applyServerEdit(host: anytype, io: std.Io, arena: std.mem.Allocator, locks: *
     if (eql(u8, e.key, "kv_offload")) return applyKvOffloadMode(locks, e.value);
     if (eql(u8, e.key, "kv_offload_dir")) return applyKvOffloadDir(locks, io, e.value);
     if (eql(u8, e.key, "hf_cache")) return host.hfCache(arena);
+    if (eql(u8, e.key, "download_connections")) return "applies to new and queued downloads";
     return host.modelsDir(arena);
 }
 
@@ -1623,7 +1635,7 @@ test "settings api: every saved key is classified, and the ones a load reads cle
     for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
-    for ([_][]const u8{ "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
+    for ([_][]const u8{ "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache", "download_connections" }) |key| {
         try std.testing.expect(!reachesLoad(key));
     }
     // A new key must be classified above before it ships.
@@ -1640,7 +1652,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }

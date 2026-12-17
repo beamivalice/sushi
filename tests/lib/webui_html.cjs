@@ -257,16 +257,22 @@ function trimJs(src) {
     const nl = src.indexOf('\n', pos);
     const lineEnd = nl >= 0 ? nl + 1 : src.length;
 
+    let emitPos = pos;
     if (!inBlock && !inTmpl && !quote) {
       let s = pos;
       while (s < lineEnd && (src[s] === ' ' || src[s] === '\t')) s += 1;
+      if (s === lineEnd || src[s] === '\n' || (src[s] === '\r' && s + 1 < lineEnd && src[s + 1] === '\n')) {
+        pos = lineEnd;
+        continue;
+      }
       if (s + 1 < lineEnd && src[s] === '/' && src[s + 1] === '/') {
         pos = lineEnd;
         continue;
       }
+      emitPos = s;
     }
 
-    out.push(src.slice(pos, lineEnd));
+    out.push(src.slice(emitPos, lineEnd));
 
     let i = pos;
     while (i < lineEnd) {

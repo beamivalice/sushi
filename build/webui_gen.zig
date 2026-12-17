@@ -1108,10 +1108,10 @@ fn isRegexPrefixKeyword(word: []const u8) bool {
     return false;
 }
 
-/// Losslessly trim JS: strip ONLY full-line `//` comments (lines whose first non-whitespace
-/// characters are `//`) outside multi-line `/* ... */` block comments, template literals
+/// Losslessly trim JS: strip full-line `//` comments, blank lines, and leading horizontal
+/// indentation outside multi-line `/* ... */` block comments, template literals
 /// `` `...` `` (with `${...}` interpolation nesting), strings, and regex literals.
-/// Preserves all indentation, blank lines, inline comments, and `function <name>(` anchors.
+/// Preserves template/block indentation, inline comments, and `function <name>(` anchors.
 /// Must match `trimJs` in `tests/lib/webui_html.cjs` byte-for-byte.
 pub fn trimJs(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -1130,16 +1130,22 @@ pub fn trimJs(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     while (pos < src.len) {
         const line_end = if (std.mem.indexOfScalarPos(u8, src, pos, '\n')) |nl| nl + 1 else src.len;
 
+        var emit_pos = pos;
         if (!in_block and !in_tmpl and quote == 0) {
             var s = pos;
             while (s < line_end and (src[s] == ' ' or src[s] == '\t')) : (s += 1) {}
+            if (s == line_end or src[s] == '\n' or (src[s] == '\r' and s + 1 < line_end and src[s + 1] == '\n')) {
+                pos = line_end;
+                continue;
+            }
             if (s + 1 < line_end and src[s] == '/' and src[s + 1] == '/') {
                 pos = line_end;
                 continue;
             }
+            emit_pos = s;
         }
 
-        try out.appendSlice(allocator, src[pos..line_end]);
+        try out.appendSlice(allocator, src[emit_pos..line_end]);
 
         var i = pos;
         while (i < line_end) {
@@ -1630,11 +1636,12 @@ test "webui_gen: trimHtml strips comments/indent outside raw tags while preservi
     try t.expect(trimmed.len < raw.len);
 }
 
-test "webui_gen: trimJs strips only full-line // comments while preserving templates, blocks, regexes, and indentation" {
+test "webui_gen: trimJs strips full-line // comments, blank lines, and outer indentation while preserving templates, blocks, and regexes" {
     const t = std.testing;
     const raw =
         \\// top-level comment to strip
         \\  // indented comment to strip
+        \\
         \\const re = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
         \\  // stripped even after regex with odd backticks
         \\const tmpl = `line 1
@@ -1646,7 +1653,7 @@ test "webui_gen: trimJs strips only full-line // comments while preserving templ
         \\// keep after interpolation
         \\`;
         \\/* block start
-        \\// keep inside block comment
+        \\  // keep inside block comment
         \\*/
         \\  function keepIndent(x) { // keep inline comment with 'apostrophe and `tick
         \\    // strip nested comment
@@ -1661,30 +1668,30 @@ test "webui_gen: trimJs strips only full-line // comments while preserving templ
         \\const tmpl = `line 1
         \\  // keep inside template literal
         \\${
-        \\  1 + 2
+        \\1 + 2
         \\}
         \\// keep after interpolation
         \\`;
         \\/* block start
-        \\// keep inside block comment
+        \\  // keep inside block comment
         \\*/
-        \\  function keepIndent(x) { // keep inline comment with 'apostrophe and `tick
-        \\    return "https://example.test";
-        \\  }
+        \\function keepIndent(x) { // keep inline comment with 'apostrophe and `tick
+        \\return "https://example.test";
+        \\}
         \\
     ;
     try t.expectEqualStrings(expected, trimmed);
     try t.expect(trimmed.len < raw.len);
 }
 
-test "webui_gen: generate trims css/html/js parts while preserving indentation, templates, and raw line numbers" {
+test "webui_gen: generate trims css/html/js parts while preserving templates and raw line numbers" {
     const t = std.testing;
     var fx = try TestFixture.init(t.allocator);
     defer fx.deinit(t.allocator);
 
     const raw_css = "/* css comment */\n  body { content: \"/* keep */\"; }\n\n";
     const raw_body = "<body>\n  <!-- strip me -->\n  <span data-ui=\"status-pill\">ok</span>\n";
-    const raw_core = "  // strip full-line js comment\n  const core = `a\n// keep\n`;\n";
+    const raw_core = "  // strip full-line js comment\n  const core = `a\n  // keep\n`;\n";
     try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/styles.css", .data = raw_css });
     try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/body.html", .data = raw_body });
     try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "src/js/core.js", .data = raw_core });
@@ -1700,5 +1707,5 @@ test "webui_gen: generate trims css/html/js parts while preserving indentation, 
     try t.expect(std.mem.indexOf(u8, emitted, "<!-- strip me -->") == null);
     try t.expect(std.mem.indexOf(u8, emitted, "\n<span data-ui=\"status-pill\">ok</span>\n") != null);
     try t.expect(std.mem.indexOf(u8, emitted, "// strip full-line js comment") == null);
-    try t.expect(std.mem.indexOf(u8, emitted, "  const core = `a\n// keep\n`;\n") != null);
+    try t.expect(std.mem.indexOf(u8, emitted, "const core = `a\n  // keep\n`;\n") != null);
 }

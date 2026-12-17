@@ -8,8 +8,10 @@ const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
 const source = assembleWebuiHtml();
 const start = source.indexOf('function expertStream(');
 assert.ok(start > 0, 'the page has expertStream');
+const end = source.indexOf('function computeBandwidth(', start);
+assert.ok(end > start, 'expertStream ends before computeBandwidth');
 const page = vm.createContext({});
-vm.runInContext(source.slice(start, source.indexOf('\n  }\n', start) + 4) + '\nthis.expertStream = expertStream;', page);
+vm.runInContext(source.slice(start, end) + '\nthis.expertStream = expertStream;', page);
 
 const GiB = 1024 ** 3;
 const counters = (routes, hits, more = {}) => ({ engines: 1, cache_bytes: 12 * GiB, forwards: 10, forward_ns: 2e9, routes, hits, fill_bytes: 3 * GiB, fill_ns: 5e8, ssd_read_bytes: 4 * GiB, ...more });
