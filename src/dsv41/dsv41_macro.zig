@@ -305,6 +305,14 @@ fn allocRing1D(cap: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !A {
     return (try mlx_pages.ringBuffer(&.{ cap, 1 }, dt, s)).array;
 }
 
+/// Vision slice for one sub-batch (`null` when it splices none), advancing `consumed` by its image tokens.
+fn subBatchVision(m: *const Model, sub_ids: []const u32, vision: ?dsv41_model.VisionRows, consumed: *usize) ?dsv41_model.VisionRows {
+    const v = vision orelse return null;
+    const sub_vr: dsv41_model.VisionRows = .{ .rows = v.rows, .offset = v.offset + consumed.* };
+    consumed.* += dsv41_model.imageRows(m, sub_ids);
+    return if (dsv41_model.splicesRows(m, sub_ids, sub_vr)) sub_vr else null;
+}
+
 /// Rows `lo..hi` of a sub-batch's image mask: all false when it has none (its image ids are plain tokens).
 fn imgSlice(sc: *sc_mod.Scope, sb: *const MacroSub, lo: usize, hi: usize) !A {
     const buf = sb.img_buf orelse return sc.zeros(&.{ci(hi - lo)}, .bool_);
@@ -417,13 +425,9 @@ pub fn run(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_op
                 .sh = try w_mod.Shared.init(gpa, (len + w_mod.SPAN - 1) / w_mod.SPAN),
             };
             subs_init = k + 1;
-            if (vision) |v| {
-                const sub_vr: dsv41_model.VisionRows = .{ .rows = v.rows, .offset = v.offset + img_before };
-                if (dsv41_model.splicesRows(m, ids[off..][0..len], sub_vr)) {
-                    subs[k].vision = sub_vr;
-                    subs[k].img_buf = try allocRing1D(@intCast(len), .bool_, s);
-                }
-                img_before += dsv41_model.imageRows(m, ids[off..][0..len]);
+            if (subBatchVision(m, ids[off..][0..len], vision, &img_before)) |sub_vr| {
+                subs[k].vision = sub_vr;
+                subs[k].img_buf = try allocRing1D(@intCast(len), .bool_, s);
             }
             subs[k].x_buf = try allocRing1D(cap_x, m.act, s);
             subs[k].cpre_buf = try allocRing1D(cap_cpre, .float32, s);
@@ -939,10 +943,16 @@ pub fn run(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_op
                 defer sc.deinit();
                 const xv = try sc.keep(try store_mod.viewFixed(tail_x_buf.?, &.{ ci(t), ci(hc), ci(D) }, sc.s));
                 const cv = try sc.keep(try store_mod.viewFixed(tail_cpre_buf.?, &.{ ci(t), ci(hc) }, sc.s));
+                const xc = try sc.contiguous(xv);
+                const cc = try sc.contiguous(cv);
+                const ic: ?A = if (tail_img_buf) |b|
+                    try sc.contiguous(try sc.keep(try store_mod.viewFixed(b, &.{ci(t)}, sc.s)))
+                else
+                    null;
                 break :blk .{
-                    sc.out(try sc.contiguous(xv)),
-                    sc.out(try sc.contiguous(cv)),
-                    if (tail_img_buf) |b| sc.out(try sc.contiguous(try sc.keep(try store_mod.viewFixed(b, &.{ci(t)}, sc.s)))) else none,
+                    sc.out(xc),
+                    sc.out(cc),
+                    if (ic) |v| sc.out(v) else none,
                 };
             };
             var dec_img_owned = true;
@@ -1049,4 +1059,69 @@ test "dsv41 macro: capSubBatchesForHeadroom disables macro when ceiling > 0 and 
     // Tight headroom (1.05 GiB) scales down below K=8 while still fitting K=2..3 safely with 512 MiB cushion.
     const mid = capSubBatchesForHeadroom(8, spec, ceiling, 1050 * 1024 * 1024);
     try t.expect(mid >= 2 and mid < 8);
+}
+
+test "dsv41 macro: visionReady, splicesRows, and sub-batch vision offset progression" {
+    const t = std.testing;
+    const dim: usize = 4;
+    const total_rows: usize = 5;
+    const img_id: u32 = 99;
+
+    const row_data: [total_rows * dim]f32 = @splat(0);
+    const rows = mlx.mlx_array_new_data(&row_data, &[_]c_int{ @intCast(total_rows), @intCast(dim) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(rows);
+    const bias = mlx.mlx_array_new_float(0);
+    defer _ = mlx.mlx_array_free(bias);
+
+    var layers: [3]w_mod.Layer = undefined;
+    for (&layers) |*ly| ly.gate_bias_vl = none;
+    var m: Model = undefined;
+    m.cfg = std.mem.zeroes(@TypeOf(m.cfg));
+    m.cfg.dim = dim;
+    m.cfg.layers = layers.len;
+    m.cfg.image_token_id = img_id;
+    m.layers = &layers;
+
+    // Without vision or once all rows are consumed, missing gate_bias_vl never blocks macro.
+    try t.expect(visionReady(&m, null));
+    try t.expect(visionReady(&m, .{ .rows = rows, .offset = total_rows }));
+    try t.expect(visionReady(&m, .{ .rows = rows, .offset = total_rows + 2 }));
+
+    // With rows left, every layer must carry gate_bias_vl.
+    try t.expect(!visionReady(&m, .{ .rows = rows, .offset = 0 }));
+    for (&layers) |*ly| ly.gate_bias_vl = bias;
+    try t.expect(visionReady(&m, .{ .rows = rows, .offset = 0 }));
+    try t.expect(visionReady(&m, .{ .rows = rows, .offset = total_rows - 1 }));
+    layers[1].gate_bias_vl = none;
+    try t.expect(!visionReady(&m, .{ .rows = rows, .offset = 0 }));
+    layers[1].gate_bias_vl = bias;
+    layers[2].gate_bias_vl = none;
+    try t.expect(!visionReady(&m, .{ .rows = rows, .offset = total_rows - 1 }));
+
+    // splicesRows and subBatchVision offset progression across text, boundary-crossing image, and exhausted literal.
+    try t.expect(!dsv41_model.splicesRows(&m, &.{ 1, img_id }, null));
+    try t.expect(!dsv41_model.splicesRows(&m, &.{ 1, 2 }, .{ .rows = rows, .offset = 0 }));
+    try t.expect(dsv41_model.splicesRows(&m, &.{ 1, img_id }, .{ .rows = rows, .offset = total_rows - 1 }));
+    try t.expect(!dsv41_model.splicesRows(&m, &.{ 1, img_id }, .{ .rows = rows, .offset = total_rows }));
+
+    const base_v: dsv41_model.VisionRows = .{ .rows = rows, .offset = 1 };
+    var consumed: usize = 0;
+    try t.expect(subBatchVision(&m, &.{ 1, 2, 3 }, null, &consumed) == null);
+    try t.expectEqual(@as(usize, 0), consumed);
+    try t.expect(subBatchVision(&m, &.{ 1, 2, 3 }, base_v, &consumed) == null);
+    try t.expectEqual(@as(usize, 0), consumed);
+    const sb1 = subBatchVision(&m, &.{ 1, img_id, img_id }, base_v, &consumed) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 1), sb1.offset);
+    try t.expectEqual(@as(usize, 2), consumed);
+    const sb2 = subBatchVision(&m, &.{ img_id, 4, img_id }, base_v, &consumed) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 3), sb2.offset);
+    try t.expectEqual(@as(usize, 4), consumed);
+    try t.expect(subBatchVision(&m, &.{ 5, img_id, 6 }, base_v, &consumed) == null);
+    try t.expectEqual(@as(usize, 5), consumed);
+
+    m.cfg.image_token_id = 0;
+    consumed = 0;
+    try t.expect(!dsv41_model.splicesRows(&m, &.{ 0, img_id }, base_v));
+    try t.expect(subBatchVision(&m, &.{ 0, img_id }, base_v, &consumed) == null);
+    try t.expectEqual(@as(usize, 0), consumed);
 }

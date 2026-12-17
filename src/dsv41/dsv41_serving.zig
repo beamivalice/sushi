@@ -1045,19 +1045,21 @@ pub fn forwardDsv41HostIds(self: *Trunk, ctx: *ForwardCtx, ids_i32: []const i32)
             const splice_base = ctx.vision_splice_offset;
             defer ctx.vision_splice_offset = splice_base;
             var off: usize = 0;
+            var consumed: usize = 0;
             while (off + p.region_rows < host.len) {
                 const sub_end = off + p.region_rows;
                 var sub_ctx = ctx.*;
-                sub_ctx.vision_splice_offset = splice_base + dsv41_model.imageRows(m, host[0..off]);
+                sub_ctx.vision_splice_offset = splice_base + consumed;
                 sub_ctx.ahead_ids = ids_i32[sub_end..@min(host.len, sub_end + p.region_rows)];
                 sub_ctx.ahead_min_rows = if (ctx.ahead_min_rows > 0) @min(host.len - sub_end, p.region_rows) else 0;
                 sub_ctx.holds_point = false;
                 const part = try forwardDsv41Host(self, &sub_ctx, m, host[off..sub_end], off == 0 and is_fresh);
                 if (part.ctx != null) _ = mlx.mlx_array_free(part);
                 ctx.cache.step = sub_ctx.cache.step;
+                consumed += dsv41_model.imageRows(m, host[off..sub_end]);
                 off = sub_end;
             }
-            ctx.vision_splice_offset = splice_base + dsv41_model.imageRows(m, host[0..off]);
+            ctx.vision_splice_offset = splice_base + consumed;
             return forwardDsv41Host(self, ctx, m, host[off..], off == 0 and is_fresh);
         }
     }
