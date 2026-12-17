@@ -100,6 +100,7 @@ pub const ScratchSpec = struct {
     top_k: usize,
     index_topk: usize,
     window: usize = 0,
+    bos_guard: bool = false,
     act: mlx.mlx_dtype = .bfloat16,
     engram_layers: usize = 0,
     engram_cols: usize = 0,
@@ -127,9 +128,10 @@ pub fn macroScratchBytes(spec: ScratchSpec, k_subs: usize) u64 {
     const engram_pf_bytes: u64 = @as(u64, k_subs) * spec.sub_max * spec.engram_layers * spec.engram_cols * 264;
     // Tail extraction buffers (`tail_x_buf`, `tail_cpre_buf`) allocated before `subs` are reclaimed.
     const tail_bytes: u64 = @as(u64, spec.window) * (spec.hc * spec.dim * act_bytes + spec.hc * 4);
-    // Image masks (one bool per row) of the sub-batches and of the tail, held only by an image prompt.
-    const img_bytes: u64 = @as(u64, k_subs) * spec.sub_max + spec.window;
-    return @as(u64, k_subs) * per_sub + sub_x + sub_cpre + moe_y + engram_pf_bytes + tail_bytes + img_bytes;
+    // Image and mixed BOS masks can coexist on every sub-batch and the tail.
+    const mask_rows = @as(u64, k_subs) * spec.sub_max + spec.window;
+    const mask_bytes = mask_rows + if (spec.bos_guard) mask_rows else 0;
+    return @as(u64, k_subs) * per_sub + sub_x + sub_cpre + moe_y + engram_pf_bytes + tail_bytes + mask_bytes;
 }
 
 /// Minimum free headroom cushion kept above macro prefill external ring buffers.
@@ -210,6 +212,7 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
         .top_k = m.layers[0].top_k,
         .index_topk = m.cfg.index_topk,
         .window = m.cfg.window,
+        .bos_guard = m.cfg.non_bos_mask.has_any,
         .act = m.act,
         .engram_layers = if (m.hash != null) m.engrams.len else 0,
         .engram_cols = if (m.hash) |*hs| hs.cols() else 0,
@@ -498,6 +501,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                 .sh = try w_mod.Shared.init(gpa, (len + w_mod.SPAN - 1) / w_mod.SPAN),
             };
             subs_init = k + 1;
+            try subs[k].sh.setBos(gpa, s, c, ids[off..][0..len]);
             if (subBatchVision(m, ids[off..][0..len], vision, &img_before)) |sub_vr| {
                 subs[k].vision = sub_vr;
                 subs[k].img_buf = try allocRing1D(@intCast(len), .bool_, s);
@@ -663,7 +667,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                 else
                     try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_attn, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
                 var mix = pf_ffn.mix;
-                const r = try moe_mod.router(&sc, mctx, li, pf_ffn.h, img_in, &mix, false);
+                const r = try moe_mod.router(&sc, mctx, li, pf_ffn.h, img_in, sb.sh.bos, &mix, false);
                 const sf = try mix.splitOnce(&sc, c);
                 const idx32 = try sc.astype(r.idx, .int32);
                 const wts32 = try sc.astype(r.wts, .float32);
@@ -1013,6 +1017,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
             var dec_sh = try w_mod.Shared.init(gpa, (t + w_mod.SPAN - 1) / w_mod.SPAN);
             var dec_sh_owned = true;
             errdefer if (dec_sh_owned) dec_sh.deinit(gpa);
+            try dec_sh.setBos(gpa, s, c, ids[N - t ..]);
             dec_sh.floor = p0 + N - t;
             const dx, const dc, const di = blk: {
                 var sc = m.scope();

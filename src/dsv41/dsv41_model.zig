@@ -1077,6 +1077,11 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         .drop = opts.drop,
     };
     errdefer m.deinit();
+    const guard_raw = if (std.c.getenv("SUSHI_DSV41_NON_BOS_GUARD")) |p| std.mem.sliceTo(p, 0) else null;
+    const guard_on = cfg_mod.guardEnabledWith(guard_raw);
+    if (cfg.non_bos_mask.has_any and !guard_on) {
+        m.cfg.non_bos_mask = .{ .explicit = cfg.non_bos_mask.explicit };
+    }
     if (optInSwitchOn("SUSHI_DSV41_ROUTE_STATS")) {
         const counts = try gpa.alloc(u32, cfg.experts);
         errdefer gpa.free(counts);
@@ -1138,7 +1143,44 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
 
     m.layers = try gpa.alloc(Layer, c.layers);
     @memset(m.layers, std.mem.zeroes(Layer));
-    for (0..c.layers) |li| m.layers[li] = try w_mod.loadLayer(&lc, weights, "layers", li, li);
+    var auto_1214_fingerprint = false;
+    var auto_1214_experts: usize = 0;
+    var auto_1214_layers: usize = 0;
+    for (0..c.layers) |li| {
+        m.layers[li] = try w_mod.loadLayer(&lc, weights, "layers", li, li);
+        // When `config.json` did not explicitly declare `non_bos_expert_mask`, probe layer 0's
+        // already-loaded `hc_attn_fn` head SHA-256 (0 extra I/O) and match each of the 22 BOS-spine
+        // `gate.weight` rows by their permutation-invariant BF16 row hash on layers 15..37.
+        if (li == 0 and guard_on and !c.non_bos_mask.explicit and !c.non_bos_mask.has_any and
+            c.layers == 40 and c.experts == 384 and (c.bos_token_id orelse c.vocab) < c.vocab)
+        {
+            const head_f32 = try sc_mod.hostF32(m.layers[0].hc_attn.fn_w);
+            if (cfg_mod.NonBosMask.matches1214Head(std.mem.sliceAsBytes(head_f32))) {
+                auto_1214_fingerprint = true;
+            }
+        }
+        if (auto_1214_fingerprint and cfg_mod.NonBosMask.has1214Targets(li)) {
+            const gw = m.layers[li].gate_w;
+            if (mlx.mlx_array_dtype(gw) == .bfloat16 and mlx.mlx_array_ndim(gw) == 2 and
+                dim(gw, 0) == c.experts and dim(gw, 1) * @sizeOf(u16) >= cfg_mod.NonBosMask.dsv41_1214_gate_row_head_bytes)
+            {
+                try mlx.check(mlx.mlx_array_eval(gw));
+                if (mlx.mlx_array_data_bfloat16(gw)) |ptr| {
+                    const row_bytes = dim(gw, 1) * @sizeOf(u16);
+                    const raw_bytes = std.mem.sliceAsBytes(ptr[0 .. dim(gw, 0) * dim(gw, 1)]);
+                    const matched = m.cfg.non_bos_mask.resolve1214Layer(li, raw_bytes, c.experts, row_bytes);
+                    if (matched != 0) {
+                        try w_mod.applyNonBosLayer(&lc, &m.layers[li], m.cfg.non_bos_mask.layerSlice(li));
+                        auto_1214_experts += matched;
+                        auto_1214_layers += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (auto_1214_experts != 0) {
+        log.info("deepseek_v41: enabled {d}-expert non-BOS guard across {d} layers (1214 fingerprint)\n", .{ auto_1214_experts, auto_1214_layers });
+    }
     m.drop = null;
     lc.drop = null;
     if (opts.experts) {
@@ -1303,13 +1345,13 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const mctx = m.moeCtx();
     const seg_max_rows: usize = 8;
     const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
-    const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
+    const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and !moe_mod.needsRowBias(ly, sh.bos.kind) and rows <= seg_max_rows and
         c.dim >= 512 and c.dim % 512 == 0 and
         m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
         pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li) or tp1_stream_seg) and
         kernels.segFfnInServes(sc.s, rows, c.dim, dim(ly.gate_w, 0), K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
     const ffn_in: moe_mod.SegFfnIn = if (seg_ok)
-        try moe_mod.segFfnIn(sc, mctx, li, x_attn, a, expanded, pa.mix.sp.?, sh.spec_on)
+        try moe_mod.segFfnIn(sc, mctx, li, x_attn, a, expanded, pa.mix.sp.?, sh.bos, sh.spec_on)
     else blk: {
         const pf = if (expanded)
             try w_mod.hcPre(sc, c, m.fused, m.hc_mix_nax, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm)
@@ -1325,8 +1367,8 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         try tapInput(m, li, .ffn_in, h2_p);
         if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
         if (w_mod.width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
-        if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
-        const r_p = try moe_mod.router(sc, mctx, li, h2_p, sh.img, &mix, sh.spec_on);
+        if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, sh.bos, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
+        const r_p = try moe_mod.router(sc, mctx, li, h2_p, sh.img, sh.bos, &mix, sh.spec_on);
         const sf_p = try mix.splitOnce(sc, c);
         break :blk .{ .x1 = x1_p, .h2 = h2_p, .r = r_p, .sf = sf_p };
     };
@@ -2007,6 +2049,10 @@ pub fn spliceImage(sc: *Scope, m: *const Model, ids: []const u32, id_arr: A, vr:
 
 /// `beginPass` with the images of the request: the span positions of `ids` take `vision`'s rows.
 pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: usize, vision: ?VisionRows) !Pass {
+    return beginSegment(m, st, ids, p0, span, vision, false);
+}
+
+pub fn beginSegment(m: *Model, st: *State, ids: []const u32, p0: usize, span: usize, vision: ?VisionRows, joined: bool) !Pass {
     try flushMain(m, st);
     const gpa = m.gpa;
     const L = ids.len;
@@ -2045,6 +2091,9 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
         const made: []const A = if (img.ctx != null) &.{ x, cpre, img } else &.{ x, cpre };
         try if (moe_mod.pipeOn(m.moeCtx(), L)) w_mod.submitAll(made) else evalAll(made);
     }
+    var sh = try Shared.init(gpa, (L + span - 1) / span);
+    errdefer sh.deinit(gpa);
+    if (!joined) try sh.setBos(gpa, m.s, &m.cfg, ids);
     return .{
         .st = st,
         .ids = ids,
@@ -2053,7 +2102,7 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
         .rows = rows,
         .x = x,
         .cpre = cpre,
-        .sh = try Shared.init(gpa, (L + span - 1) / span),
+        .sh = sh,
         .img = img,
         .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
     };
@@ -3707,6 +3756,7 @@ const Micro = struct {
     fn init(m: *const Model, p: *const Pass, off: usize, len: usize) !Micro {
         var mb: Micro = .{ .off = off, .len = len, .sh = try Shared.init(m.gpa, (len + p.span - 1) / p.span) };
         errdefer mb.deinit(m.gpa);
+        try mb.sh.setBos(m.gpa, m.s, &m.cfg, p.ids[off..][0..len]);
         mb.sh.floor = p.sh.floor;
         var sc = m.scope();
         defer sc.deinit();
@@ -3793,7 +3843,7 @@ fn microFfn(m: *const Model, mb: *Micro, li: usize, f: *Flight, active: ?@import
     const a = if (active) |act| try projection.project(&fsc, a_raw, act) else a_raw;
     const prev: HcPrev = .{ .y = a, .prev = .{ .sp = .{ .pre = mb.pre, .post = mb.post, .comb = mb.comb } } };
     var pf = try w_mod.hcPre(&fsc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_ffn, ly.ffn_norm);
-    const routes = try moe_mod.router(&fsc, mctx, li, pf.h, none, &pf.mix, false);
+    const routes = try moe_mod.router(&fsc, mctx, li, pf.h, none, mb.sh.bos, &pf.mix, false);
     const sf = try pf.mix.splitOnce(&fsc, c);
     replaceHandle(&mb.x1, fsc.out(pf.x1));
     replaceHandle(&mb.pre, fsc.out(sf.pre));
@@ -4975,6 +5025,8 @@ fn cedReplay(m: *Model, p: *Pass, li: usize, t: usize) !void {
     try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
     try evalAll(ev.items);
     var sh = try Shared.init(gpa, (t + p.span - 1) / p.span);
+    errdefer sh.deinit(gpa);
+    try sh.setBos(gpa, m.s, &m.cfg, p.ids[L - t ..]);
     sh.floor = p.p0 + L - t;
     p.sh.deinit(gpa);
     p.sh = sh;

@@ -96,6 +96,16 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
     var wide: [256]u32 = undefined;
     for (&wide, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % m.cfg.vocab);
     const n = @min(wide.len, m.cfg.max_pos / 4);
+    if (m.cfg.non_bos_mask.has_any and n > 1) {
+        const bos = m.cfg.bos_token_id.?;
+        const non_bos: u32 = @intFromBool(bos == 0);
+        wide[0] = bos;
+        wide[1] = non_bos;
+        if (n > 2) {
+            wide[n - 2] = non_bos;
+            wide[n - 1] = bos;
+        }
+    }
     // Where prefill is the engine's, MLX runs no forward at all: with the engine's pipelines read from a manifest there
     // is nothing left to warm, and without one these chunks run on the engine and leave the state its other warms
     // start from.
@@ -214,6 +224,16 @@ fn warmEngineDry(m: *Model, t1: u32) !void {
     var wide: [256]u32 = undefined;
     for (&wide, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % m.cfg.vocab);
     const n = @min(wide.len, m.cfg.max_pos / 4);
+    if (m.cfg.non_bos_mask.has_any and n > 1) {
+        const bos = m.cfg.bos_token_id.?;
+        const non_bos: u32 = @intFromBool(bos == 0);
+        wide[0] = bos;
+        wide[1] = non_bos;
+        if (n > 2) {
+            wide[n - 2] = non_bos;
+            wide[n - 1] = bos;
+        }
+    }
     const bm64: usize = if (m.cfg.trunk_dec == null and n >= 64) 64 else 0;
     const wide_ws = [_]usize{ n, bm64, n / 6, @import("../prefill_plan.zig").SSM_SNAPSHOT_BACKOFF + 1 };
 
@@ -870,7 +890,7 @@ pub fn warmOwnImages(m: *Model) !void {
         try warmRun(try dsv41_model.extendVision(m, ids[0..w], .last, SPAN, .{ .rows = rows, .offset = 0 }));
     }
     // A chunk whose first rows are text: the splice picks between the two.
-    ids[0] = 0;
+    ids[0] = if (c.non_bos_mask.has_any) c.bos_token_id.? else 0;
     try warmBudget(m, wide);
     try warmRun(try dsv41_model.extendVision(m, ids[0..wide], .last, SPAN, .{ .rows = rows, .offset = 0 }));
 }

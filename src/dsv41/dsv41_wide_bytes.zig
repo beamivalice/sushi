@@ -129,7 +129,10 @@ fn layerPeak(c: *const Config, li: usize, rows: u64, p0: u64, pools: u64, ablate
     last.t(1, L * c.hc_mult * c.dim * act);
     if (ablated) projectWrite(&last, c, L, false);
     expandChain(&last, c, L);
-    return base.bytes + @max(attn, ffn.bytes + @max(routed(c, L, pools), last.bytes));
+    // Row-dependent bias dies with the router scope, before the expert chain.
+    var bias: Tally = .{};
+    if (L > 1 and c.non_bos_mask.layerSlice(li).len != 0) bias.t(1, L * c.experts * f32b);
+    return base.bytes + @max(attn, ffn.bytes + @max(bias.bytes, routed(c, L, pools), last.bytes));
 }
 
 /// The split layer's compressor over every row of a CED chunk, before the decoder keeps its last rows.
@@ -146,6 +149,7 @@ fn cedCompressPeak(c: *const Config, split: usize, rows: u64, p0: u64) u64 {
 /// appended, and the trellis GEMM's row tables.
 fn passHeld(t: *Tally, c: *const Config, li: usize, rows: u64, p0: u64) void {
     const hc: u64 = c.hc_mult;
+    if (rows > 1 and c.non_bos_mask.has_any) t.t(1, rows);
     t.t(@max(1, @min(li, cfg_mod.prefill_pipe_depth)), rows * hc * c.dim * act);
     t.t(1, rows * hc * f32b);
     var engram_read: u64 = 0;

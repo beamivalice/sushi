@@ -630,6 +630,28 @@ The tight bar runs on the CPU stream (`dsv41_weights.exact_matmul`, dequantize p
 keeps about 11 bits (3e-3 absolute on values of 4) and its `quantized_matmul` with an f32 input is only ~5e-4 relative.
 Serving is bf16, where neither matters.
 
+## Non-BOS expert guard
+
+A pack can reserve BOS-spine experts by setting `non_bos_expert_mask` in `config.json`, for example
+`{"15":[355],"29":[18,243],"35":[282,316,364]}`. The root key takes precedence over the one in `text_config`.
+Keys are decimal backbone layer indices. Each list can name up to 16 distinct in-range experts. A nonempty
+mask requires a valid `bos_token_id`. An explicit empty mask `{}` leaves routing unchanged and suppresses
+built-in auto-detection.
+
+When `non_bos_expert_mask` is absent from `config.json`, `dsv41_model.init` hashes the first 4,096 bytes of
+layer 0's already-loaded `hc_attn_fn` (`f32`) with SHA-256 (zero extra disk reads, no folder-name heuristics).
+If it matches the `DeepSeek-V4.1-Flash-1214` checkpoint (`5204b5e0...`, 40 layers, 384 experts), it resolves
+each of the 22 BOS-spine experts across `19` layers (`L15..L37`) by matching the SHA-256 (low 64 bits LE) of
+the first 128 BF16 bytes of each `layers.<L>.ffn.gate.weight` row. Because mixed-rate STQ packs permute expert
+indices per layer by rate group while keeping unquantized `gate.weight` rows intact, row-hash matching
+automatically resolves the exact permuted expert IDs across raw FP4/FP8 and every STQ pack.
+
+At load, each listed layer gets a copy of its f32 pick bias for text and, when available, vision. Listed slots
+become `-10000` while dropped experts stay at negative infinity. Non-BOS chunks use these vectors directly.
+BOS is identified by token ID at any position. Mixed chunks share one boolean mask and select the original
+text bias for BOS rows, bypassing fused FFN entry only on listed layers. DSpark stages keep their original biases.
+Set `SUSHI_DSV41_NON_BOS_GUARD` to `0`, `false` or `off` before loading to disable the guard.
+
 <a id="fused"></a>
 ## Fused kernels
 

@@ -96,7 +96,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     prefetchJoinedEngramEarly(m, segs, &rows, total_rows);
     for (segs, passes, 0..) |sg, *p, i| {
         const st = &sg.request.state.?;
-        p.* = try dsv41_model.beginPassWith(m, st, sg.ids, st.n, SPAN, null);
+        p.* = try dsv41_model.beginSegment(m, st, sg.ids, st.n, SPAN, null, true);
         p.sh.slot = @intCast(i);
         p.targets_fixed = false;
         begun += 1;
@@ -650,6 +650,7 @@ pub fn applyLoopCdRows(
 /// Runs all backbone layers for a joined multi-request pass, executing the Cooler-native loop core
 /// (`entryApply`, per-pass `swapPassRings`, core/coda LoRAs, and per-row masked `loopCdHidden`) when `m.loop != null`.
 pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize, first_layer: usize) !void {
+    try joined.setBosSegments(m.gpa, m.s, &m.cfg, segs);
     const lp_active = if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp else null) else null;
     const lp = lp_active orelse {
         for (first_layer..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
@@ -1160,7 +1161,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
 /// Whether a decode forward can queue its layer 0 before the host has read its token: that layer reads no Engram rows
 /// and sits in the prelude when `--loop` is active.
 pub fn lazyStartOk(m: *const Model) bool {
-    return m.lazy_start and m.lazy_head and m.cfg.engram.layerAt(0) == null and (m.loop == null or m.loop.?.meta.core_start > 0) and m.trace == null and m.profile == null and m.tap == null and !m.sync_layers;
+    return m.cfg.non_bos_mask.layerSlice(0).len == 0 and m.lazy_start and m.lazy_head and m.cfg.engram.layerAt(0) == null and (m.loop == null or m.loop.?.meta.core_start > 0) and m.trace == null and m.profile == null and m.tap == null and !m.sync_layers;
 }
 
 /// `extendAhead` of one token that is still being computed on the GPU: `id` (`[1, 1]` u32, queued by the caller) feeds
@@ -1204,6 +1205,7 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
         try mlx.check(mlx.mlx_array_eval(id));
     }
     host[0] = (mlx.mlx_array_data_uint32(id) orelse return error.InvalidDsv41Input)[0];
+    try pass.sh.setBos(m.gpa, m.s, &m.cfg, host);
     if (m.hash) |*hs| {
         const comp = m.compressedId(host[0]);
         pass.rows = try m.gpa.alloc(u32, hs.n_layers * hs.cols());
@@ -2232,6 +2234,7 @@ pub fn cedFork(m: *const Model, p: *const Pass, want: Want) !?Pass {
     try evalAll(if (img.ctx != null) &.{ x, pre, img } else &.{ x, pre });
     var sh = try Shared.init(gpa, (t + p.span - 1) / p.span);
     errdefer sh.deinit(gpa);
+    try sh.setBos(gpa, m.s, &m.cfg, p.ids[L - t ..]);
     sh.floor = p.p0 + L - t;
     return .{ .st = p.st, .ids = p.ids[L - t ..], .p0 = p.p0 + L - t, .span = p.span, .rows = try gpa.alloc(u32, 0), .x = x, .cpre = pre, .sh = sh, .img = img };
 }

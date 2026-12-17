@@ -233,10 +233,25 @@ pub const PipeCtx = struct {
     drain_fault: if (builtin.is_test) *?anyerror else void,
 };
 
+pub const BosKind = w_mod.BosKind;
+pub const BosBias = w_mod.BosBias;
+
+pub fn needsRowBias(ly: *const Layer, kind: BosKind) bool {
+    return kind == .mixed and ly.gate_bias_non_bos.ctx != null;
+}
+
+fn pickBias(ly: *const Layer, kind: BosKind, vision: bool) A {
+    if (kind != .all and ly.gate_bias_non_bos.ctx != null) {
+        if (vision) return if (ly.gate_bias_vl_non_bos.ctx != null) ly.gate_bias_vl_non_bos else ly.gate_bias_vl;
+        return ly.gate_bias_non_bos;
+    }
+    return if (vision) ly.gate_bias_vl else ly.gate_bias;
+}
+
 /// The router's picks `idx` (`[L, k]` ids) and their weights `wts` (`[L, k]` f32): sqrt-softplus scores, the f32
 /// bias picks only, normalized, times the routed scale.
 /// `queued`: the layer's routed chain is queued from the cache map (`Hook.Spec.queue`), whose slots the router then gives.
-pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, mix: ?*HcMix, queued: bool) !kernels.Routes {
+pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mix: ?*HcMix, queued: bool) !kernels.Routes {
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const K = ly.top_k;
@@ -246,7 +261,12 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, mix: ?*HcMix, qu
     // Scoped to the router so the `[L, E]` bias does not stay pinned in the layer scope through `moe`.
     var bsc = sc.child();
     defer bsc.deinit();
-    var bias = if (img.ctx != null and ly.gate_bias_vl.ctx != null) try bsc.where(try bsc.expand(img, -1), ly.gate_bias_vl, ly.gate_bias) else ly.gate_bias;
+    var bias = pickBias(ly, bos.kind, false);
+    if (img.ctx != null) {
+        const vl = pickBias(ly, bos.kind, true);
+        if (vl.ctx != null) bias = try bsc.where(try bsc.expand(img, -1), vl, bias);
+    }
+    if (needsRowBias(ly, bos.kind)) bias = try bsc.where(try bsc.expand(bos.mask, -1), ly.gate_bias, bias);
     // An expert the layer's cache lacks scores lower in a decode-width text pick; the weights stay unbiased.
     if (img.ctx == null and li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
         .hook => |hk| if (mlx.engine.isStream(sc.s)) {
@@ -386,12 +406,12 @@ fn sharedQuant(ly: *const Layer) ?kernels.SharedLins {
 pub const SegFfnIn = struct { x1: A, h2: A, r: kernels.Routes, sf: qat_mod.Split };
 
 /// Fused segment FFN-in (HC-expand + FFN norm + routing with optional expert-stream penalty/slot_map).
-pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: bool, sa: qat_mod.Split, spec_on: bool) !SegFfnIn {
+pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: bool, sa: qat_mod.Split, bos: BosBias, spec_on: bool) !SegFfnIn {
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const rows = dim(x_attn, 0);
     const K = ly.top_k;
-    var bias = ly.gate_bias;
+    var bias = pickBias(ly, bos.kind, false);
     if (li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
         .hook => |hk| if (hk.penalty_host) |pen_host| {
             const want = if (plan_api.session.mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
@@ -442,11 +462,11 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
 
 /// One token's FFN as two kernels (routed and shared gate-up, then routed and shared down summed and expanded
 /// into `x1` by `sf`): the new stream, or null where they do not apply.
-pub fn ffnDecode(sc: *Scope, ctx: MoeCtx, li: usize, h: A, x1: A, mix: *HcMix) !?A {
+pub fn ffnDecode(sc: *Scope, ctx: MoeCtx, li: usize, h: A, x1: A, bos: BosBias, mix: *HcMix) !?A {
     const c = ctx.cfg;
     if (tp.on() or c.expert_dec != null or ctx.tap != null or !ctx.fusedOn(sc) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter) or w_mod.sharedLora(&ctx.layers[li])) return null;
     const sh = sharedQuant(&ctx.layers[li]) orelse return null;
-    const r = try router(sc, ctx, li, h, none, mix, false);
+    const r = try router(sc, ctx, li, h, none, bos, mix, false);
     const sf = try mix.splitOnce(sc, c);
     const lease = try leaseBanks(sc, ctx, li, r.idx);
     defer releaseBanks(ctx, li);
@@ -860,6 +880,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
                 const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
+                sh.spec.?.pred_bos = sh.bos.kind;
                 sh.spec.?.pred_visit = sh.visit + (prefetchLeadOverrideFor(dim(h, 0), true, tight) orelse ctx.prefetch_lead_rows);
             }
             return out;
@@ -1329,6 +1350,8 @@ pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?u
         const target_bias_on = if (hk.has_penalty) |hp| hp(hk.ctx, target) else false;
         if (!prefetchRow1OnFor(target_bias_on, tight)) return null;
     }
+    // The host predictor consumes one bias vector for the entire batch.
+    if (needsRowBias(&ctx.layers[target], sh.bos.kind)) return null;
     if (hk.can_prefetch) |can| if (!can(hk.ctx, target)) return null;
     return target;
 }
@@ -1354,7 +1377,7 @@ fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
     const hk = ctx.experts.hook;
     const prefetch = hk.prefetch orelse return;
     const logits = try sc_mod.hostResultF32Async(u.pred);
-    const bias = try sc_mod.hostResultF32Async(ctx.layers[u.pred_layer].gate_bias);
+    const bias = try sc_mod.hostResultF32Async(pickBias(&ctx.layers[u.pred_layer], u.pred_bos, false));
     const rows = dim(u.pred, 0);
     const E = bias.len;
     var pen_stack: [512]f32 = undefined;
@@ -2551,5 +2574,66 @@ test "dsv41 engram abl: threadgroup width caps at 512 on M1/M2 and keeps 1024 on
         try t.expectEqual(@as(usize, 1024), kernels.engramAblReduceThreads(5120));
         try t.expectEqual(@as(usize, 1024), kernels.engramAblReduceThreads(4096));
         try t.expectEqual(@as(usize, 320), kernels.engramAblReduceThreads(1280));
+    }
+}
+
+test "dsv41 non-BOS classification, bias selection and override" {
+    const t = std.testing;
+    try t.expectEqual(.all, BosKind.classify(&.{}, 7));
+    try t.expectEqual(.none, BosKind.classify(&.{ 0, 8 }, 7));
+    try t.expectEqual(.all, BosKind.classify(&.{ 7, 7 }, 7));
+    try t.expectEqual(.mixed, BosKind.classify(&.{ 0, 7, 8 }, 7));
+    var ly: Layer = undefined;
+    ly.gate_bias = .{ .ctx = @ptrFromInt(16) };
+    ly.gate_bias_vl = .{ .ctx = @ptrFromInt(32) };
+    ly.gate_bias_non_bos = .{ .ctx = @ptrFromInt(48) };
+    ly.gate_bias_vl_non_bos = .{ .ctx = @ptrFromInt(64) };
+    try t.expectEqual(ly.gate_bias.ctx, pickBias(&ly, .all, false).ctx);
+    try t.expectEqual(ly.gate_bias_vl.ctx, pickBias(&ly, .all, true).ctx);
+    try t.expectEqual(ly.gate_bias_non_bos.ctx, pickBias(&ly, .none, false).ctx);
+    try t.expectEqual(ly.gate_bias_vl_non_bos.ctx, pickBias(&ly, .mixed, true).ctx);
+    ly.gate_bias_vl_non_bos = none;
+    try t.expectEqual(ly.gate_bias_vl.ctx, pickBias(&ly, .none, true).ctx);
+    try t.expect(needsRowBias(&ly, .mixed));
+    try t.expect(!needsRowBias(&ly, .none));
+    ly.gate_bias_non_bos = none;
+    try t.expect(!needsRowBias(&ly, .mixed));
+    try t.expectEqual(ly.gate_bias.ctx, pickBias(&ly, .none, false).ctx);
+    var vals = [_]f32{ 1, 2, -std.math.inf(f32), 4 };
+    w_mod.applyNonBos(&vals, &.{ 1, 2 });
+    try t.expectEqualSlices(f32, &.{ 1, -10000, -std.math.inf(f32), 4 }, &vals);
+    try t.expect(cfg_mod.guardEnabledWith(null));
+    try t.expect(cfg_mod.guardEnabledWith("1"));
+    for ([_][]const u8{ "0", "false", "OFF" }) |s| try t.expect(!cfg_mod.guardEnabledWith(s));
+}
+
+test "dsv41 non-BOS mask precedence, deduplication and bounds" {
+    const testing = std.testing;
+    const release_config = cfg_mod.release_config;
+    const base = try cfg_mod.parseText(release_config);
+    try testing.expect(!base.non_bos_mask.has_any);
+    try testing.expectEqual(0, base.non_bos_mask.layerSlice(cfg_mod.max_layers).len);
+    const limit = try cfg_mod.parseText("{\"non_bos_expert_mask\":{\"0\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,15]}," ++ release_config[1..]);
+    try testing.expectEqual(cfg_mod.max_non_bos_per_layer, limit.non_bos_mask.layerSlice(0).len);
+    const nested = try std.mem.replaceOwned(u8, testing.allocator, release_config, "\"text_config\": {", "\"text_config\": {\"non_bos_expert_mask\":{\"15\":[355,355],\"29\":[18,243]},");
+    defer testing.allocator.free(nested);
+    const c = try cfg_mod.parseText(nested);
+    try testing.expect(c.non_bos_mask.has_any);
+    try testing.expectEqualSlices(u16, &.{355}, c.non_bos_mask.layerSlice(15));
+    try testing.expectEqualSlices(u16, &.{ 18, 243 }, c.non_bos_mask.layerSlice(29));
+    try testing.expectEqual(0, c.non_bos_mask.layerSlice(40).len);
+    const top = try std.mem.replaceOwned(u8, testing.allocator, nested, "\"bos_token_id\": 0", "\"bos_token_id\": 42,\"non_bos_expert_mask\":{\"39\":[0,383]}");
+    defer testing.allocator.free(top);
+    const invalid_bos = try std.mem.replaceOwned(u8, testing.allocator, nested, "\"bos_token_id\": 0", "\"bos_token_id\": null");
+    defer testing.allocator.free(invalid_bos);
+    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(invalid_bos));
+    const over = try cfg_mod.parseText(top);
+    try testing.expectEqual(42, over.bos_token_id);
+    try testing.expectEqual(0, over.non_bos_mask.layerSlice(15).len);
+    try testing.expectEqualSlices(u16, &.{ 0, 383 }, over.non_bos_mask.layerSlice(39));
+    for ([_][]const u8{ "null", "[]", "{\"40\":[1]}", "{\"-1\":[]}", "{\"1_2\":[]}", "{\"1\":1}", "{\"1\":[-1]}", "{\"1\":[384]}", "{\"1\":[1.5]}", "{\"1\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}" }) |bad| {
+        const json = try std.fmt.allocPrint(testing.allocator, "{{\"non_bos_expert_mask\":{s},{s}", .{ bad, release_config[1..] });
+        defer testing.allocator.free(json);
+        try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(json));
     }
 }

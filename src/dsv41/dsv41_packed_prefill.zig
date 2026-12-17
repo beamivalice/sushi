@@ -241,6 +241,7 @@ fn run(m: *model.Model, segs: []forward.Seg, ids: []const u32, layout: *const La
     }
     var first: usize = 0;
     if (layout.kept < layout.total) {
+        try joined.setBos(m.gpa, m.s, &m.cfg, ids);
         first = m.ced_split.?;
         if (m.loop) |lp| model.restoreLoopStock(m, lp);
         for (0..first) |li| {
@@ -309,7 +310,7 @@ fn wideBlock(sc: *Scope, m: *const model.Model, li: usize, x: A, pre: A, sh: *we
     const ff = try weights.hcPre(sc, c, m.fused, m.hc_mix_nax, pa.x1, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
     var mix = ff.mix;
     const ctx = m.moeCtx();
-    const routes = try moe.router(sc, ctx, li, ff.h, none, &mix, false);
+    const routes = try moe.router(sc, ctx, li, ff.h, none, sh.bos, &mix, false);
     const sf = try mix.splitOnce(sc, c);
     const expand: ?weights.Expand = if (moe.foldsExpand(ctx, sh, li, ff.x1)) .{ .x = ff.x1, .post = sf.post, .comb = sf.comb } else null;
     const y = blk: {

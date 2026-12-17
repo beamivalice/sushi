@@ -1761,7 +1761,7 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
             .z = post,
             .sp = .{ .pre = post, .post = post, .comb = comb },
         };
-        const r = try dsv41_moe.router(&sc, mctx, li, h, dsv41_scope.none, &mix, false);
+        const r = try dsv41_moe.router(&sc, mctx, li, h, dsv41_scope.none, .{}, &mix, false);
 
         // 2. Folded expand path under core.sealed: 0 extra CB submits, 0 late PSOs.
         const expand: ?dsv41_weights.Expand = if (expect_fold) .{ .x = x1, .post = post, .comb = comb } else null;
@@ -1892,7 +1892,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
                 .z = post,
                 .sp = .{ .pre = post, .post = post, .comb = comb },
             };
-            const r = try dsv41_moe.router(&sc, mctx, li, h, dsv41_scope.none, &mix, false);
+            const r = try dsv41_moe.router(&sc, mctx, li, h, dsv41_scope.none, .{}, &mix, false);
             const expand: ?dsv41_weights.Expand = if (expect_fold) .{ .x = x1, .post = post, .comb = comb } else null;
 
             // 1. Shared-folded LoRA path under core.sealed -> increments shared_rides and compiles 0 late PSOs.
