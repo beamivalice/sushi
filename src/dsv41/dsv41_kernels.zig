@@ -10,6 +10,7 @@ const sc_mod = @import("dsv41_scope.zig");
 const w_mod = @import("dsv41_weights.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const nax_gate = @import("../nax_gate.zig");
+const device = @import("sushi_device");
 const metal_def = @import("../metal_def.zig");
 pub const hck = @import("../hc_kernels.zig");
 pub const sel = @import("../sparse_select.zig");
@@ -7606,6 +7607,14 @@ fn mlxRowReduceThreads(n: usize) usize {
     return @min(1024, ((n + 3) / 4 + 31) / 32 * 32);
 }
 
+/// Threadgroup width for ablated Engram kernels: caps at 512 on M1/M2 (generation <= 14) where
+/// `dsv41_engram_abl`'s pipeline limit is 640; M3+ keeps MLX's full row-reduce width.
+pub fn engramAblReduceThreads(n: usize) usize {
+    const tg = mlxRowReduceThreads(n);
+    const gen = device.current().generation;
+    return if (gen > 0 and gen <= 14) @min(tg, 512) else tg;
+}
+
 /// `engramGateOps` for one (row l, copy j) of the stream `x` [L, hc, D], `kv` the `wkv` rows [L, (hc + 1) * D]: the
 /// three row sums in MLX's order (`mlxRowReduceThreads`: each thread its 4-wide blocks then its tail, simd sums, then
 /// the simdgroup partials), then every op of the chain in its order, uncontracted, so the bits are the chain's.
@@ -7822,7 +7831,7 @@ pub fn engramGate(sc: *Scope, x: A, kv: A, qk: A, eps: f32) !A {
 /// Fused ablated Engram gate on `x` `[L, hc, D]` with projection direction `dir` `[D]` (f32) and scalar `strength`.
 pub fn engramGateAbl(sc: *Scope, x: A, kv: A, qk: A, eps: f32, dir: A, strength: f32) !A {
     const D = dim(x, 2);
-    const tg = mlxRowReduceThreads(D);
+    const tg = engramAblReduceThreads(D);
     const dt = mlx.mlx_array_dtype(x);
     const cst = try f32Const(sc, &.{ @floatCast(1.0 / @as(f64, @floatFromInt(D))), eps, 1.0 / @sqrt(@as(f32, @floatFromInt(D))), strength });
     var o: [1]A = undefined;

@@ -1741,7 +1741,7 @@ fn engramPackKv(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) !A 
     const ablated = ctx.ablation != null;
     const p_cols = engramPackedCols(d, hc, kv_dt, ablated);
     if (engramPackKernelOk(sc, ctx, x_dt, kv_dt)) {
-        const tg = engramRowReduceThreads(d);
+        const tg = if (ablated) kernels.engramAblReduceThreads(d) else engramRowReduceThreads(d);
         var o: [1]A = undefined;
         const dts = [_]metal_def.TDtype{ .{ .name = "OT", .dt = x_dt }, .{ .name = "KT", .dt = kv_dt } };
         if (ctx.ablation) |a| {
@@ -2522,5 +2522,34 @@ test "dsv41 shared INT8 gate and up tiles cover each joined row once" {
             next = tile.hi;
         }
         try t.expectEqual(rows, next);
+    }
+}
+
+test "dsv41 engram abl: threadgroup width caps at 512 on M1/M2 and keeps 1024 on M3+" {
+    const t = std.testing;
+    const os: exl3.device.Os = .{ .major = 26, .minor = 4 };
+    for ([_][]const u8{
+        "applegpu_g13g", "applegpu_g13s", "applegpu_g13c", "applegpu_g13d",
+        "applegpu_g14g", "applegpu_g14s", "applegpu_g14c", "applegpu_g14d",
+    }) |arch| {
+        const sc = exl3.device.withProfile(exl3.device.Profile.from(arch, os, false));
+        defer sc.end();
+        try t.expectEqual(@as(usize, 512), kernels.engramAblReduceThreads(5120));
+        try t.expectEqual(@as(usize, 512), kernels.engramAblReduceThreads(4096));
+        try t.expectEqual(@as(usize, 320), kernels.engramAblReduceThreads(1280));
+        try t.expectEqual(@as(usize, 128), kernels.engramAblReduceThreads(1000));
+        try t.expectEqual(@as(usize, 32), kernels.engramAblReduceThreads(128));
+        try t.expectEqual(@as(usize, 1), kernels.engramAblReduceThreads(40));
+    }
+    for ([_][]const u8{
+        "applegpu_g15g", "applegpu_g15c", "applegpu_g15d",
+        "applegpu_g16s", "applegpu_g17s", "applegpu_g17d",
+        "",
+    }) |arch| {
+        const sc = exl3.device.withProfile(exl3.device.Profile.from(arch, os, false));
+        defer sc.end();
+        try t.expectEqual(@as(usize, 1024), kernels.engramAblReduceThreads(5120));
+        try t.expectEqual(@as(usize, 1024), kernels.engramAblReduceThreads(4096));
+        try t.expectEqual(@as(usize, 320), kernels.engramAblReduceThreads(1280));
     }
 }

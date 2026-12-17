@@ -4489,19 +4489,32 @@ test "dsv41 engram abl: fused ablated kernel matches gate(..., active) within 1e
             const want = try moe_mod.engramGateAblOps(&sc, &cfg, qk, x, kv, active);
             const got = try kernels.engramGateAbl(&sc, x, kv, qk, 1e-6, dir_a, active.strength);
             const wh = try hostOf(&sc, want);
-            const gh = try hostOf(&sc, got);
-            if (dt == .float32) {
-                try expectLe("engramGateAbl f32", maxRelDiff(gh, wh), 1e-5);
-            } else {
-                // For bf16, verify f32 pre-rounding agreement (every element within 1 bf16 ULP of reference).
-                var max_ulp: u32 = 0;
-                for (gh, wh) |g, w| {
-                    const gb: u32 = @as(u32, @bitCast(g)) >> 16;
-                    const wb: u32 = @as(u32, @bitCast(w)) >> 16;
-                    const diff: u32 = if (gb >= wb) gb - wb else wb - gb;
-                    if (diff > max_ulp) max_ulp = diff;
+            const check = struct {
+                fn verify(label: []const u8, dt_: mlx.mlx_dtype, gh_: []const f32, wh_: []const f32) !void {
+                    if (dt_ == .float32) {
+                        try expectLe(label, maxRelDiff(gh_, wh_), 1e-5);
+                    } else {
+                        // For bf16, verify f32 pre-rounding agreement (every element within 1 bf16 ULP of reference).
+                        var max_ulp: u32 = 0;
+                        for (gh_, wh_) |g, w| {
+                            const gb: u32 = @as(u32, @bitCast(g)) >> 16;
+                            const wb: u32 = @as(u32, @bitCast(w)) >> 16;
+                            const diff: u32 = if (gb >= wb) gb - wb else wb - gb;
+                            if (diff > max_ulp) max_ulp = diff;
+                        }
+                        try testing.expect(max_ulp <= 1);
+                    }
                 }
-                try testing.expect(max_ulp <= 1);
+            }.verify;
+            try check("engramGateAbl f32", dt, try hostOf(&sc, got), wh);
+            // On M3+, also exercise the M1/M2 tg=512 uncached path at D=5120.
+            if (tc.d == 5120 and tc.L == 1 and kernels.engramAblReduceThreads(tc.d) > 512) {
+                const device = @import("sushi_device");
+                const m2 = device.withProfile(device.Profile.from("applegpu_g14c", .{ .major = 26, .minor = 4 }, false));
+                defer m2.end();
+                try testing.expectEqual(@as(usize, 512), kernels.engramAblReduceThreads(tc.d));
+                const got_m2 = try kernels.engramGateAbl(&sc, x, kv, qk, 1e-6, dir_a, active.strength);
+                try check("engramGateAbl f32 (tg=512)", dt, try hostOf(&sc, got_m2), wh);
             }
         }
     }
