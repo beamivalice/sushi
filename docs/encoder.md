@@ -43,6 +43,11 @@ Each architecture implements `ArchAdapter` in one `src/encoder/tune_<arch>.zig` 
 `tune_trainer.zig` and include the file in the encoder root and build list. The source config's `model_type`
 selects the adapter. Shared training code handles batching, synchronization and checkpoint selection.
 
+Sparse multi-query attention processes up to 512 query rows per Metal dispatch. Backward uses the saved
+FP32 output and log-sum-exp, accumulating shared key and sink gradients across chunks. The indexer
+scores at most 128 MiB of rows at a time. CPU workers select keys by descending score, breaking ties
+by lower key index, then emit them in key order. With GPU execution disabled, both ops use CPU references.
+
 ## Command
 
 ```

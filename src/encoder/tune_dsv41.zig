@@ -13,6 +13,7 @@ const st = @import("safetensors.zig");
 const format = @import("sushi_exl3").format;
 const tune = @import("tune_ops.zig");
 const Ops = tune.Ops;
+const Pool = @import("pool.zig").Pool;
 const metal = @import("metal_ctx.zig");
 const Bytes = []const u8;
 const Buf = types.ParamBuf;
@@ -1038,7 +1039,11 @@ const Rope = struct {
             }
         }
         const dst = if (reverse) o.y.g else o.y.x;
-        if (!reverse) @memcpy(dst, o.x.x);
+        if (!reverse) {
+            @memcpy(dst, o.x.x);
+            // Round the attention output in the inverse RoPE destination. Backward needs FP32 y.
+            if (o.inverse) _ = t.act(o.y);
+        }
         try t.m.ops.ropeRotate(dst, cs, sn, o.heads, o.d, c.rope_dim, o.inverse != reverse);
         if (reverse) axpy(o.x.g, dst, 1);
     }
@@ -1106,10 +1111,89 @@ const Rank = struct {
     fn less(r: Rank, a: usize, b: usize) bool {
         return r.scores[a] > r.scores[b] or (r.scores[a] == r.scores[b] and a < b);
     }
-    fn top(scores: []const f32, ids: []usize, k: usize) void {
+    // Partition around the kth id. Bound adversarial partitions by falling back to pdqsort.
+    fn partition(r: Rank, ids: []usize, k: usize) void {
         for (ids, 0..) |*v, i| v.* = i;
-        if (k == 0) return;
-        std.mem.sortUnstable(usize, ids, Rank{ .scores = scores }, less);
+        if (k == 0 or k >= ids.len) return;
+        var lo: usize = 0;
+        var hi = ids.len;
+        var budget = ids.len * 4;
+        while (hi - lo > 16 and hi - lo <= budget) {
+            budget -= hi - lo;
+            const mid = lo + (hi - lo) / 2;
+            const pivot = ids[mid];
+            std.mem.swap(usize, &ids[mid], &ids[hi - 1]);
+            var split = lo;
+            for (lo..hi - 1) |j| {
+                if (r.less(ids[j], pivot)) {
+                    std.mem.swap(usize, &ids[split], &ids[j]);
+                    split += 1;
+                }
+            }
+            std.mem.swap(usize, &ids[split], &ids[hi - 1]);
+            if (split == k - 1) return;
+            if (split < k) lo = split + 1 else hi = split;
+        }
+        std.mem.sortUnstable(usize, ids[lo..hi], r, less);
+    }
+    fn top(scores: []const f32, ids: []usize, k: usize) void {
+        const rank = Rank{ .scores = scores };
+        rank.partition(ids, k);
+        std.mem.sortUnstable(usize, ids[0..@min(k, ids.len)], rank, less);
+    }
+};
+
+const Selection = struct {
+    scores: []const f32,
+    sel: []i32,
+    source: []bool,
+    ids: []usize,
+    maxima: []f32,
+    workers: usize,
+    start: usize,
+    len: usize,
+    ratio: usize,
+    width: usize,
+    keep: usize,
+
+    fn run(job: *Selection, worker: usize) void {
+        const n = job.len / job.ratio;
+        const rows = job.scores.len / n;
+        const k = job.sel.len / rows;
+        const blocks = (n - 1) / job.width + 1;
+        const ids = job.ids[worker * n ..][0..n];
+        var i = worker;
+        while (i < rows) : (i += job.workers) {
+            const limit = ((job.start + i) % job.len + 1) / job.ratio;
+            if (limit == 0) continue;
+            const scores = job.scores[i * n ..][0..limit];
+            if (job.source.len != 0) {
+                const nb = (limit - 1) / job.width + 1;
+                const bs = job.maxima[worker * blocks ..][0..nb];
+                @memset(bs, -std.math.inf(f32));
+                for (scores, 0..) |s, j| bs[j / job.width] = @max(bs[j / job.width], s);
+                bs[nb - 1] = std.math.inf(f32);
+                const rank = Rank{ .scores = bs };
+                rank.partition(ids[0..nb], job.keep);
+                for (ids[0..@min(nb, job.keep)]) |j| job.source[(job.start + i) * blocks + j] = true;
+            }
+            const rank = Rank{ .scores = scores };
+            const count = @min(k, limit);
+            if (count == 0) continue;
+            // Scan in key order, including masked slots in the rank before padding.
+            var last: usize = undefined;
+            if (count < limit) {
+                rank.partition(ids[0..limit], count);
+                last = ids[count - 1];
+            }
+            var u: usize = 0;
+            for (scores, 0..) |s, j| {
+                if (count < limit and rank.less(last, j)) continue;
+                if (std.math.isFinite(s)) job.sel[i * k + u] = @intCast(j);
+                u += 1;
+                if (u == count) break;
+            }
+        }
     }
 };
 
@@ -1147,111 +1231,65 @@ fn select(t: *Tape, b: *Batch, l: usize, x: V, qr: V, lat: V) !void {
         @memset(b.cand, false);
     }
     if (use and b.cand.len != rows * blocks) return error.IndexShapeMismatch;
-    const scores = try t.a.alloc(f32, n);
-    const ids = try t.a.alloc(usize, n);
-    const bs = try t.a.alloc(f32, blocks);
-    for (0..rows) |i| {
-        const limit = (i % b.len + 1) / r;
-        if (limit == 0) continue;
-        @memset(bs, -std.math.inf(f32));
-        for (0..limit) |j| {
-            const key = b.keys[(i / b.len * n + j) * d ..][0..d];
-            var s: f32 = 0;
-            for (0..h) |u| s += @max(0, dot(qi.row(i * h + u, d).x, key)) * w.x[i * h + u] * scale_;
-            scores[j] = if (use and !b.cand[i * blocks + j / width]) -std.math.inf(f32) else s;
-            bs[j / width] = @max(bs[j / width], s);
-        }
-        if (source) {
-            bs[(limit - 1) / width] = std.math.inf(f32);
-            const nb = (limit + width - 1) / width;
-            Rank.top(bs, ids[0..nb], c.cand_blocks);
-            for (ids[0..@min(nb, c.cand_blocks)]) |j| b.cand[i * blocks + j] = true;
-        }
-        Rank.top(scores, ids[0..limit], k);
-        const best = ids[0..@min(limit, k)];
-        std.mem.sortUnstable(usize, best, {}, std.sort.asc(usize));
-        for (best, 0..) |j, u| if (std.math.isFinite(scores[j])) {
-            sel[i * k + u] = @intCast(j);
+    const cap = @min(rows, @max(1, (128 << 20) / @sizeOf(f32) / n));
+    const scores = try t.m.a.alloc(f32, cap * n);
+    defer t.m.a.free(scores);
+    const workers = if (rows >= 256) @min(16, std.Thread.getCpuCount() catch 4) else 1;
+    const ids = try t.a.alloc(usize, workers * n);
+    const maxima = try t.a.alloc(f32, if (source) workers * blocks else 0);
+    const pool = if (workers > 1) try Pool.init(t.m.a, workers - 1) else null;
+    defer if (pool) |p| p.deinit();
+    var start: usize = 0;
+    while (start < rows) : (start += cap) {
+        const end = @min(rows, start + cap);
+        const chunk = scores[0 .. (end - start) * n];
+        const mask = if (use) b.cand[start * blocks .. end * blocks] else &.{};
+        try t.m.ops.dsaIndexScores(.{
+            .seq_len = b.len,
+            .heads = h,
+            .dim = d,
+            .ratio = r,
+            .block_width = width,
+            .scale = scale_,
+            .row_offset = start,
+        }, qi.x[start * h * d .. end * h * d], b.keys, w.x[start * h .. end * h], mask, chunk);
+        var job = Selection{
+            .scores = chunk,
+            .sel = sel[start * k .. end * k],
+            .source = if (source) b.cand else &.{},
+            .ids = ids,
+            .maxima = maxima,
+            .workers = workers,
+            .start = start,
+            .len = b.len,
+            .ratio = r,
+            .width = width,
+            .keep = c.cand_blocks,
         };
+        if (pool) |p| p.run(workers, &job, Selection.run) else job.run(0);
     }
 }
-const Q_CHUNK = 256;
+
 const Attention = struct {
-    q: V,
-    kv: V,
-    ckv: V,
-    sink: V,
-    sel: []const i32,
-    len: usize,
+    input: tune.Mqa,
+    grad: tune.MqaGrad,
     y: V,
+    lse: []f32,
+
     fn run(t: *Tape, q: V, kv: V, ckv: V, sink: V, sel: []const i32, len: usize) !V {
-        const o = Attention{ .q = q, .kv = kv, .ckv = ckv, .sink = sink, .sel = sel, .len = len, .y = try t.make(q.x.len) };
-        try o.apply(t, false);
+        const c = t.m.c;
+        const o = Attention{
+            .input = .{ .q = q.x, .kv = kv.x, .ckv = ckv.x, .sink = sink.x, .sel = sel, .dim = c.head_dim, .seq_len = len, .window = c.window },
+            .grad = .{ .dq = q.g, .dkv = kv.g, .dckv = ckv.g, .dsink = sink.g },
+            .y = try t.make(q.x.len),
+            .lse = try t.a.alloc(f32, q.x.len / c.head_dim),
+        };
+        try t.m.ops.sparseMqaAttnFwd(o.input, o.y.x, o.lse);
         try t.record(o);
-        return t.act(o.y);
+        return o.y;
     }
     fn back(o: Attention, t: *Tape) !void {
-        try o.apply(t, true);
-    }
-    fn apply(o: Attention, t: *Tape, reverse: bool) !void {
-        const c = t.m.c;
-        const d: usize = c.head_dim;
-        const rows = o.kv.x.len / d;
-        const k = o.sel.len / rows;
-        const n = o.ckv.x.len / d / (rows / o.len);
-        const factor = 1 / @sqrt(fl(d));
-        const keys = try t.a.alloc(V, @min(o.len, c.window) + k);
-        const probs = try t.a.alloc(f32, keys.len + 1);
-        const indices = try t.m.a.alloc(i32, @min(rows, Q_CHUNK) * k);
-        defer t.m.a.free(indices);
-        var scratch = Arena.init(t.m.a);
-        defer scratch.deinit();
-        const sparse = try V.make(scratch.allocator(), indices.len * d, reverse);
-        var start: usize = 0;
-        while (start < rows) : (start += Q_CHUNK) {
-            const end = @min(rows, start + Q_CHUNK);
-            const ids = indices[0 .. (end - start) * k];
-            const chunk = sparse.sub(0, ids.len * d);
-            if (k != 0) {
-                for (ids, o.sel[start * k .. end * k], 0..) |*dst, id, j| {
-                    if (id >= 0 and id >= n) return error.IndexShapeMismatch;
-                    dst.* = if (id < 0) -1 else @intCast((start + j / k) / o.len * n + @as(usize, @intCast(id)));
-                }
-                try t.m.ops.gatherRows(o.ckv.x, ids, chunk.x, d);
-                @memset(chunk.g, 0);
-            }
-            for (start..end) |i| {
-                var count = @min(i % o.len + 1, c.window);
-                for (0..count) |j| keys[j] = o.kv.row(i + 1 - count + j, d);
-                for (o.sel[i * k ..][0..k], 0..) |id, j| {
-                    if (id < 0) continue;
-                    keys[count] = chunk.row((i - start) * k + j, d);
-                    count += 1;
-                }
-                for (0..c.heads) |h| {
-                    const q = o.q.row(i * c.heads + h, d);
-                    const out = o.y.row(i * c.heads + h, d);
-                    const p = probs[0 .. count + 1];
-                    for (keys[0..count], 0..) |v, j| p[j] = dot(q.x, v.x) * factor;
-                    p[count] = o.sink.x[h];
-                    softmax(p);
-                    if (!reverse) {
-                        for (keys[0..count], 0..) |v, j| axpy(out.x, v.x, p[j]);
-                        continue;
-                    }
-                    var sum: f32 = 0;
-                    for (keys[0..count], 0..) |v, j| sum += p[j] * dot(out.g, v.x);
-                    o.sink.g[h] -= p[count] * sum;
-                    for (keys[0..count], 0..) |v, j| {
-                        const ds = p[j] * (dot(out.g, v.x) - sum) * factor;
-                        axpy(q.g, v.x, ds);
-                        axpy(v.g, q.x, ds);
-                        axpy(v.g, out.g, p[j]);
-                    }
-                }
-            }
-            if (reverse and k != 0) try t.m.ops.scatterAddRows(chunk.g, ids, o.ckv.g, d);
-        }
+        try t.m.ops.sparseMqaAttnBwd(o.input, o.y.x, o.y.g, o.lse, o.grad);
     }
 };
 fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
@@ -2218,4 +2256,57 @@ test "tune_host: DSv4.1 write without source and preflight without residency" {
     const patches = try writer.buildStoredPatches(a, params);
     defer types.freeOwnedPatches(a, patches);
     try testing.expectEqual(1, patches.len);
+}
+
+test "tune_host: partial rank preserves score order and lower index ties" {
+    var scores: [257]f32 = undefined;
+    var ids: [scores.len]usize = undefined;
+    var ref: [scores.len]usize = undefined;
+    for (&scores, &ref, 0..) |*s, *id, i| {
+        s.* = if (i % 5 == 0) -std.math.inf(f32) else fl(i * 17 % 13);
+        id.* = i;
+    }
+    std.mem.sortUnstable(usize, &ref, Rank{ .scores = &scores }, Rank.less);
+    for ([_]usize{ 1, 3, 64, 201, 256, 257 }) |k| {
+        Rank.top(&scores, &ids, k);
+        try std.testing.expectEqualSlices(usize, ref[0..k], ids[0..k]);
+    }
+}
+
+test "tune_host: parallel selection across a batch boundary with partial blocks" {
+    const pool = try Pool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    const n = 37;
+    const start = n - 2;
+    const rows = 5;
+    var scores: [rows * n]f32 = undefined;
+    for (&scores, 0..) |*v, i| v.* = fl(i % n % 5);
+    var sel: [rows * 3]i32 = @splat(-1);
+    var cand: [2 * n * 5]bool = @splat(false);
+    var ids: [2 * n]usize = undefined;
+    var maxima: [10]f32 = undefined;
+    var job = Selection{
+        .scores = &scores,
+        .sel = &sel,
+        .source = &cand,
+        .ids = &ids,
+        .maxima = &maxima,
+        .workers = 2,
+        .start = start,
+        .len = n,
+        .ratio = 1,
+        .width = 8,
+        .keep = 2,
+    };
+    pool.run(2, &job, Selection.run);
+    try std.testing.expectEqualSlices(i32, &.{ 4, 9, 14, 4, 9, 14, 0, -1, -1, 0, 1, -1, 0, 1, 2 }, &sel);
+    try std.testing.expectEqualSlices(bool, &.{ true, false, false, false, true }, cand[start * 5 ..][0..5]);
+    try std.testing.expectEqualSlices(bool, &.{ true, false, false, false, false }, cand[n * 5 ..][0..5]);
+    job.source = &.{};
+    @memset(&sel, -1);
+    for (scores[0..n], 0..) |*s, j| if (j != 9 and j != 14) {
+        s.* = -std.math.inf(f32);
+    };
+    pool.run(2, &job, Selection.run);
+    try std.testing.expectEqualSlices(i32, &.{ -1, 9, 14 }, sel[0..3]);
 }

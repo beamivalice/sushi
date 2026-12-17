@@ -36,6 +36,71 @@ pub const Fold = struct {
     }
 };
 
+const Q_CHUNK = 512;
+
+/// q and sel cover local rows. kv and ckv cover all sequences, with sequence-local sel indices.
+pub const Mqa = struct {
+    q: []const f32,
+    kv: []const f32,
+    ckv: []const f32,
+    sel: []const i32,
+    sink: []const f32,
+    dim: usize,
+    seq_len: usize,
+    window: usize,
+    row_offset: usize = 0,
+
+    fn params(a: Mqa, y: []const f32, lse: []const f32) !Params {
+        const d = a.dim;
+        const h = a.sink.len;
+        if (d == 0 or h == 0 or a.seq_len == 0 or a.kv.len == 0 or a.kv.len % d != 0 or
+            a.q.len == 0 or a.q.len % d != 0 or a.q.len / d % h != 0 or
+            y.len != a.q.len or lse.len != a.q.len / d) return error.ShapeMismatch;
+        const total = a.kv.len / d;
+        const rows = lse.len / h;
+        if (total % a.seq_len != 0 or rows > total or a.row_offset > total - rows or
+            a.sel.len % rows != 0 or a.ckv.len % d != 0 or a.ckv.len / d % (total / a.seq_len) != 0) return error.ShapeMismatch;
+        const n = a.ckv.len / d / (total / a.seq_len);
+        for (a.sel) |id| if (id >= 0 and id >= n) return error.IndexShapeMismatch;
+        return .{
+            .n = d,
+            .groups = h,
+            .k = a.sel.len / rows,
+            .length = a.seq_len,
+            .rows = a.row_offset,
+            .mask = @intCast(n),
+            .mult = @intCast(@min(a.window, a.seq_len)),
+            .value = 1 / @sqrt(@as(f32, @floatFromInt(d))),
+        };
+    }
+
+    fn key(a: Mqa, p: Params, r: usize, j: usize, win: usize) ?Key {
+        const i = a.row_offset + r;
+        if (j < win) return .{ .x = a.kv, .offset = (i + 1 - win + j) * a.dim, .compressed = false };
+        const id = a.sel[r * p.k + j - win];
+        if (id < 0) return null;
+        return .{ .x = a.ckv, .offset = (i / a.seq_len * p.mask + @as(usize, @intCast(id))) * a.dim, .compressed = true };
+    }
+    const Key = struct { x: []const f32, offset: usize, compressed: bool };
+};
+
+pub const MqaGrad = struct { dq: []f32, dkv: []f32, dckv: []f32, dsink: []f32 };
+pub const IndexShape = struct {
+    seq_len: usize,
+    heads: usize,
+    dim: usize,
+    ratio: usize,
+    block_width: usize,
+    scale: f32,
+    row_offset: usize = 0,
+};
+
+fn dot32(x: []const f32, y: []const f32) f32 {
+    var s: f32 = 0;
+    for (x, y) |a, b| s += a * b;
+    return s;
+}
+
 pub const Ops = struct {
     allocator: std.mem.Allocator,
     ctx: ?*metal_ctx.Ctx = null,
@@ -551,6 +616,113 @@ pub const Ops = struct {
         };
     }
 
+    pub fn sparseMqaAttnFwd(self: *Ops, a: Mqa, y: []f32, lse: []f32) !void {
+        const p = try a.params(y, lse);
+        if (self.ctx) |ctx| {
+            if (p.n <= 512) return mqaGpu(ctx, a, p, y, lse, null);
+        }
+        const prob = try self.allocator.alloc(f32, p.mult + p.k);
+        defer self.allocator.free(prob);
+        @memset(y, 0);
+        for (0..lse.len / p.groups) |r| {
+            const win = @min((r + a.row_offset) % a.seq_len + 1, p.mult);
+            for (a.sink, 0..) |sink, h| {
+                const row = r * p.groups + h;
+                const q = a.q[row * p.n ..][0..p.n];
+                const out = y[row * p.n ..][0..p.n];
+                var m = sink;
+                for (0..win + p.k) |j| {
+                    const key = a.key(p, r, j, win) orelse continue;
+                    prob[j] = dot32(q, key.x[key.offset..][0..p.n]) * p.value;
+                    m = @max(m, prob[j]);
+                }
+                var sum: f32 = 0;
+                for (0..win + p.k) |j| {
+                    if (a.key(p, r, j, win) == null) continue;
+                    prob[j] = @exp(prob[j] - m);
+                    sum += prob[j];
+                }
+                sum += @exp(sink - m);
+                lse[row] = m + @log(sum);
+                const inv = 1 / sum;
+                for (0..win + p.k) |j| {
+                    const key = a.key(p, r, j, win) orelse continue;
+                    for (out, key.x[key.offset..][0..p.n]) |*v, x| v.* += x * (prob[j] * inv);
+                }
+            }
+        }
+    }
+
+    /// Accumulate every gradient, including shared keys from previous chunks or layers.
+    pub fn sparseMqaAttnBwd(self: *Ops, a: Mqa, y: []const f32, dy: []const f32, lse: []const f32, g: MqaGrad) !void {
+        const p = try a.params(y, lse);
+        if (dy.len != y.len or g.dq.len != y.len or g.dkv.len != a.kv.len or
+            g.dckv.len != a.ckv.len or g.dsink.len != a.sink.len) return error.ShapeMismatch;
+        if (self.ctx) |ctx| {
+            if (p.n <= 512) return mqaGpu(ctx, a, p, y, lse, .{ .dy = dy, .g = g });
+        }
+        for (0..lse.len / p.groups) |r| {
+            const win = @min((r + a.row_offset) % a.seq_len + 1, p.mult);
+            for (a.sink, 0..) |sink, h| {
+                const row = r * p.groups + h;
+                const start = row * p.n;
+                const q = a.q[start..][0..p.n];
+                const dout = dy[start..][0..p.n];
+                const center = dot32(dout, y[start..][0..p.n]);
+                g.dsink[h] -= @exp(sink - lse[row]) * center;
+                for (0..win + p.k) |j| {
+                    const key = a.key(p, r, j, win) orelse continue;
+                    const x = key.x[key.offset..][0..p.n];
+                    const dk = (if (key.compressed) g.dckv else g.dkv)[key.offset..][0..p.n];
+                    const prob = @exp(dot32(q, x) * p.value - lse[row]);
+                    const ds = prob * (dot32(dout, x) - center) * p.value;
+                    for (g.dq[start..][0..p.n], dk, q, x, dout) |*u, *v, z, k, b| {
+                        u.* += ds * k;
+                        v.* += ds * z + prob * b;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn dsaIndexScores(self: *Ops, s: IndexShape, qi: []const f32, keys: []const f32, w: []const f32, cand: []const bool, scores: []f32) !void {
+        if (s.heads == 0 or s.dim == 0 or s.ratio == 0 or s.seq_len < s.ratio or s.block_width == 0 or
+            w.len % s.heads != 0 or qi.len != w.len * s.dim) return error.ShapeMismatch;
+        const rows = w.len / s.heads;
+        const n = s.seq_len / s.ratio;
+        const nb = (n - 1) / s.block_width + 1;
+        const total = keys.len / s.dim / n * s.seq_len;
+        if (keys.len % s.dim != 0 or keys.len / s.dim % n != 0 or rows > total or s.row_offset > total - rows or
+            scores.len != rows * n or (cand.len != 0 and cand.len != rows * nb)) return error.ShapeMismatch;
+        if (self.ctx) |ctx| return run(ctx, "dsa_index_scores", rows * ((n + 31) / 32), .{
+            .n = s.dim,
+            .groups = s.heads,
+            .length = s.seq_len,
+            .rows = s.row_offset,
+            .k = n,
+            .value = s.scale,
+            .mask = @intCast(nb),
+            .mult = @intCast(s.block_width),
+            .rot = @intCast(s.ratio),
+            .flag = @intFromBool(cand.len != 0),
+        }, .{ read(qi), read(keys), read(w), read(cand), write(scores) });
+        for (0..rows) |r| {
+            const i = r + s.row_offset;
+            const limit = (i % s.seq_len + 1) / s.ratio;
+            for (0..n) |j| {
+                const dst = &scores[r * n + j];
+                if (j >= limit or (cand.len != 0 and !cand[r * nb + j / s.block_width])) {
+                    dst.* = -std.math.inf(f32);
+                    continue;
+                }
+                const key = keys[(i / s.seq_len * n + j) * s.dim ..][0..s.dim];
+                var sum: f32 = 0;
+                for (r * s.heads..(r + 1) * s.heads) |u| sum += @max(0, dot32(qi[u * s.dim ..][0..s.dim], key)) * w[u] * s.scale;
+                dst.* = sum;
+            }
+        }
+    }
+
     pub fn gatherRows(self: *Ops, x: []const f32, sel: []const i32, y: []f32, dim: usize) !void {
         try validateRows(x, sel, y, dim);
         if (self.ctx) |ctx| return run(ctx, "gather", blocks(y.len), .{ .n = dim, .rows = sel.len }, .{ read(x), read(sel), write(y) });
@@ -601,6 +773,37 @@ pub const Ops = struct {
         return rescaleHost(grad, target);
     }
 };
+
+fn mqaGpu(ctx: *metal_ctx.Ctx, a: Mqa, params: Params, y: anytype, lse: anytype, back: anytype) !void {
+    const rows = lse.len / params.groups;
+    var start: usize = 0;
+    while (start < rows) : (start += Q_CHUNK) {
+        const end = @min(rows, start + Q_CHUNK);
+        var p = params;
+        p.rows += start;
+        const lo = start * p.groups;
+        const hi = end * p.groups;
+        const first = lo * p.n;
+        const last = hi * p.n;
+        const groups = (end - start) * ((p.groups + 7) / 8);
+        const common = .{ read(a.q[first..last]), read(a.kv), read(a.ckv), read(a.sel[start * p.k .. end * p.k]), read(a.sink) };
+        if (comptime @TypeOf(back) == @TypeOf(null)) {
+            try run(ctx, "mqa_attn_fwd", groups, p, common ++ .{ write(y[first..last]), write(lse[lo..hi]) });
+        } else {
+            const g = back.g;
+            var batch = Batch{ .ctx = ctx };
+            defer batch.deinit();
+            const buffers = try batch.prepare(common ++ .{
+                read(y[first..last]), read(lse[lo..hi]),         read(back.dy[first..last]),
+                scratch(hi - lo),     update(g.dq[first..last]), update(g.dsink),
+                update(g.dkv),        update(g.dckv),
+            });
+            try batch.encode("mqa_attn_bwd_dq", groups, p, &buffers);
+            try batch.encode("mqa_attn_bwd_dkv", end - start, p, &buffers);
+            try batch.finish();
+        }
+    }
+}
 
 fn validateRows(full: []const f32, sel: []const i32, selected: []const f32, dim: usize) !void {
     if (dim == 0 or full.len % dim != 0 or selected.len != dim * sel.len or sel.len > std.math.maxInt(u32)) return error.ShapeMismatch;
@@ -694,13 +897,13 @@ fn scratch(count: usize) Arg {
     return .{ .size = count * @sizeOf(f32) };
 }
 
-const entries = [_][:0]const u8{ "kl", "rms", "rms_dx", "rms_dw", "swiglu", "swiglu_grad", "had", "scale_had", "had_scale", "scale_grad", "linear_mm", "linear_mm_f16", "dense_bf16", "scale_had_f16", "ragged_mm", "decode_inner", "fold", "fold_grad", "fold_sum", "qat", "rope", "gather", "scatter", "peak", "factor", "scale" };
+const entries = [_][:0]const u8{ "kl", "rms", "rms_dx", "rms_dw", "swiglu", "swiglu_grad", "had", "scale_had", "had_scale", "scale_grad", "linear_mm", "linear_mm_f16", "dense_bf16", "scale_had_f16", "ragged_mm", "decode_inner", "fold", "fold_grad", "fold_sum", "qat", "rope", "gather", "scatter", "peak", "factor", "scale", "mqa_attn_fwd", "mqa_attn_bwd_dq", "mqa_attn_bwd_dkv", "dsa_index_scores" };
 
 /// Stage slices once per command buffer. The context owns the pipeline cache
 /// and quarantines pooled buffers on a stalled queue.
 const Batch = struct {
     ctx: *metal_ctx.Ctx,
-    slots: [11]struct { entry: metal_ctx.PoolEntry, dst: ?[]u8 } = undefined,
+    slots: [13]struct { entry: metal_ctx.PoolEntry, dst: ?[]u8 } = undefined,
     used: usize = 0,
     pass: ?metal.Pass = null,
 
@@ -727,7 +930,7 @@ const Batch = struct {
         if (self.pass) |pass| pass.memoryBarrier() else self.pass = self.ctx.begin();
         const pass = self.pass.?;
         pass.pipeline(pipe);
-        for (b, 0..) |buf, i| pass.buffer(buf, 0, i);
+        for (b, 0..) |buf, i| pass.buffer(buf, 0, if (i < 8) i else i + 1); // Params occupies slot 8.
         pass.constant(p, 8);
         pass.dispatchGroups(.{ .x = count }, .{ .x = 128 });
     }
@@ -1094,6 +1297,249 @@ const shader: [:0]const u8 =
     \\}
     \\kernel void scale(OUT(0,x), IN(1,y), GRID) {
     \\    if(INDEX<p.n) x[INDEX]*=y[0];
+    \\}
+    \\
+    \\// Apple 8x8 float fragments hold two adjacent columns per lane.
+    \\using Tile = simdgroup_float8x8;
+    \\inline uint tile_row(uint tid) { return ((tid>>2)&4) + ((tid>>1)&3); }
+    \\inline uint tile_col(uint tid) { return ((tid>>1)&4) + (tid&1)*2; }
+    \\inline Tile zero_tile() { return make_filled_simdgroup_matrix<float,8,8>(0); }
+    \\
+    \\inline Tile heads_tile(device const float* x, ulong base, uint h, uint d,
+    \\                       constant Params& p, uint tid) {
+    \\    Tile a;
+    \\    if (h+8<=p.groups && d+8<=p.n) {
+    \\        simdgroup_load(a,x+(base+h)*p.n+d,p.n);
+    \\    } else {
+    \\        uint u=h+tile_row(tid), col=d+tile_col(tid);
+    \\        for (uint i=0;i<2;i++)
+    \\            a.thread_elements()[i]=(u<p.groups && col+i<p.n) ? x[(base+u)*p.n+col+i] : 0.f;
+    \\    }
+    \\    return a;
+    \\}
+    \\
+    \\// A group spans 32 keys. Each SIMD group sums the head dimension for eight keys.
+    \\kernel void dsa_index_scores(IN(0,q), IN(1,keys), IN(2,w), device const uchar* cand [[buffer(3)]],
+    \\                             OUT(4,scores), GRID) {
+    \\    uint tiles=(p.k+31)/32, r=group/tiles, j0=(group%tiles)*32;
+    \\    ulong i=p.rows+r, limit=(i%p.length+1)/p.rot;
+    \\    scores+=r*p.k;
+    \\    if (j0>=limit) {
+    \\        if (lane<32 && j0+lane<p.k) scores[j0+lane]=-INFINITY;
+    \\        return;
+    \\    }
+    \\    uint sg=lane/32, t=lane%32, j=j0+8*sg;
+    \\    threadgroup float tmp[4][64];
+    \\    float sum=0;
+    \\    for (uint h=0;h<p.groups;h+=8) {
+    \\        Tile s=zero_tile();
+    \\        for (uint d=0;d<p.n;d+=8) {
+    \\            Tile a=heads_tile(q,r*p.groups,h,d,p,lane), b;
+    \\            ulong batch=i/p.length*p.k;
+    \\            if (j+8<=p.k && d+8<=p.n) {
+    \\                simdgroup_load(b,keys+(batch+j)*p.n+d,p.n,ulong2(0),true);
+    \\            } else {
+    \\                uint col=d+tile_row(lane), key=j+tile_col(lane);
+    \\                for (uint z=0;z<2;z++)
+    \\                    b.thread_elements()[z]=(col<p.n && key+z<p.k) ? keys[(batch+key+z)*p.n+col] : 0.f;
+    \\            }
+    \\            simdgroup_multiply_accumulate(s,a,b,s);
+    \\        }
+    \\        simdgroup_store(s,tmp[sg],8);
+    \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\        if (t<8) for (uint u=0;u<8 && h+u<p.groups;u++)
+    \\            sum+=max(0.f,tmp[sg][u*8+t])*w[r*p.groups+h+u]*p.value;
+    \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    if (t<8 && j+t<p.k)
+    \\        scores[j+t]=(j+t<limit && (!p.flag || cand[ulong(r)*p.mask+(j+t)/p.mult])) ? sum : -INFINITY;
+    \\}
+    \\
+    \\struct MqaShared {
+    \\    float keys[8][512];
+    \\    float score[4][64], dp[4][64], prob[64], ds[64];
+    \\    float m[8], l[8], alpha[8], center[8];
+    \\    bool valid[8];
+    \\};
+    \\
+    \\struct KeyRef {
+    \\    ulong offset;
+    \\    bool sparse, valid;
+    \\};
+    \\
+    \\inline KeyRef key_ref(constant Params& p, device const int* sel, uint r, uint win, uint j) {
+    \\    ulong i=p.rows+r;
+    \\    if (j<win) return {(i+1-win+j)*p.n,false,true};
+    \\    int id=j-win<p.k ? sel[r*p.k+j-win] : -1;
+    \\    return {(i/p.length*p.mask+ulong(max(0,id)))*p.n,true,id>=0};
+    \\}
+    \\
+    \\inline float sum4(threadgroup float a[4][64], uint i) {
+    \\    return (a[0][i]+a[1][i])+(a[2][i]+a[3][i]);
+    \\}
+    \\
+    \\enum PassKind { Forward, QueryGrad, KeyGrad };
+    \\
+    \\// Four SIMD groups own interleaved 8-column slices. Only KeyGrad traverses all heads.
+    \\template<PassKind mode>
+    \\inline void mqa(constant Params& p, uint group, uint tid, threadgroup MqaShared& tg,
+    \\                device const float* q, device const float* kv, device const float* ck,
+    \\                device const int* sel, device const float* sink, device float* y, device float* lse,
+    \\                device const float* dy, device float* centers, device float* dq,
+    \\                device atomic<float>* dsink, device atomic<float>* dk, device atomic<float>* dc) {
+    \\    constexpr bool back=mode!=Forward, keys=mode==KeyGrad;
+    \\    uint blocks=(p.groups+7)/8, r=keys ? group : group/blocks, h0=keys ? 0 : 8*(group%blocks);
+    \\    uint sg=tid/32, lane=tid%32, row=tile_row(tid), col=tile_col(tid);
+    \\    ulong base=r*p.groups;
+    \\    uint win=min(uint((p.rows+r)%p.length+1),p.mult);
+    \\    Tile out[16], kt[16];
+    \\    if (!keys) {
+    \\        #pragma unroll
+    \\        for (uint b=0;b<16;b++) out[b]=zero_tile();
+    \\        if (!back && tid<8) {
+    \\            tg.m[tid]=h0+tid<p.groups ? sink[h0+tid] : 0.f;
+    \\            tg.l[tid]=1;
+    \\        }
+    \\        if (back) for (uint u=sg;u<8;u+=4) {
+    \\            uint h=h0+u;
+    \\            float x=0;
+    \\            if (h<p.groups) for (uint d=lane;d<p.n;d+=32) {
+    \\                ulong idx=(base+h)*p.n+d;
+    \\                x+=dy[idx]*y[idx];
+    \\            }
+    \\            x=simd_sum(x);
+    \\            if (!lane && h<p.groups) {
+    \\                centers[base+h]=x;
+    \\                tg.center[u]=x;
+    \\                atomic_fetch_add_explicit(dsink+h,-exp(sink[h]-lse[base+h])*x,memory_order_relaxed);
+    \\            }
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint j=0;j<win+p.k;j+=8) {
+    \\        if (j>=win && !simd_any(lane<8 && key_ref(p,sel,r,win,j+lane).valid)) continue;
+    \\        // Padding is zero for MMA and masked separately in softmax.
+    \\        for (uint u=sg;u<8;u+=4) {
+    \\            KeyRef key=key_ref(p,sel,r,win,j+u);
+    \\            if (!lane) tg.valid[u]=key.valid;
+    \\            for (uint d=lane;d<((p.n+7)&~7ul);d+=32)
+    \\                tg.keys[u][d]=(key.valid && d<p.n) ? (key.sparse ? ck : kv)[key.offset+d] : 0.f;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        if (keys) {
+    \\            #pragma unroll
+    \\            for (uint b=0;b<16;b++) {
+    \\                uint d=sg*8+b*32;
+    \\                out[b]=zero_tile();
+    \\                if (d<p.n) simdgroup_load(kt[b],&tg.keys[0][d],512,ulong2(0),true);
+    \\            }
+    \\        }
+    \\        for (uint h=h0;h<(keys ? p.groups : h0+8);h+=8) {
+    \\            Tile s=zero_tile(), dp=zero_tile();
+    \\            #pragma unroll
+    \\            for (uint b=0;b<16;b++) {
+    \\                uint d=sg*8+b*32;
+    \\                if (d>=p.n) continue;
+    \\                Tile k;
+    \\                if (keys) k=kt[b];
+    \\                else simdgroup_load(k,&tg.keys[0][d],512,ulong2(0),true);
+    \\                Tile a=heads_tile(q,base,h,d,p,tid);
+    \\                simdgroup_multiply_accumulate(s,a,k,s);
+    \\                if (back) {
+    \\                    Tile g=heads_tile(dy,base,h,d,p,tid);
+    \\                    simdgroup_multiply_accumulate(dp,g,k,dp);
+    \\                }
+    \\            }
+    \\            simdgroup_store(s,tg.score[sg],8);
+    \\            if (back) simdgroup_store(dp,tg.dp[sg],8);
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\            if (!back && tid<8) {
+    \\                float mx=tg.m[tid], v[8];
+    \\                for (uint u=0;u<8;u++) {
+    \\                    v[u]=tg.valid[u] ? sum4(tg.score,8*tid+u)*p.value : -INFINITY;
+    \\                    mx=max(mx,v[u]);
+    \\                }
+    \\                float scale=exp(tg.m[tid]-mx), l=tg.l[tid]*scale;
+    \\                for (uint u=0;u<8;u++) {
+    \\                    float e=exp(v[u]-mx);
+    \\                    tg.prob[8*tid+u]=e;
+    \\                    l+=e;
+    \\                }
+    \\                tg.m[tid]=mx;
+    \\                tg.l[tid]=l;
+    \\                tg.alpha[tid]=scale;
+    \\            }
+    \\            if (back && tid<64) {
+    \\                uint u=tid/8;
+    \\                float prob=0, ds=0;
+    \\                if (h+u<p.groups && tg.valid[tid%8]) {
+    \\                    ulong idx=base+h+u;
+    \\                    prob=exp(sum4(tg.score,tid)*p.value-lse[idx]);
+    \\                    ds=prob*(sum4(tg.dp,tid)-(keys ? centers[idx] : tg.center[u]))*p.value;
+    \\                }
+    \\                tg.prob[tid]=prob;
+    \\                tg.ds[tid]=ds;
+    \\            }
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\            Tile weights, pt;
+    \\            simdgroup_load(weights,back ? tg.ds : tg.prob,8,ulong2(0),keys);
+    \\            if (keys) simdgroup_load(pt,tg.prob,8,ulong2(0),true);
+    \\            #pragma unroll
+    \\            for (uint b=0;b<16;b++) {
+    \\                uint d=sg*8+b*32;
+    \\                if (d>=p.n) continue;
+    \\                Tile a;
+    \\                if (keys) a=heads_tile(q,base,h,d,p,tid);
+    \\                else simdgroup_load(a,&tg.keys[0][d],512);
+    \\                if (!back) out[b].thread_elements()*=tg.alpha[row];
+    \\                simdgroup_multiply_accumulate(out[b],weights,a,out[b]);
+    \\                if (keys) {
+    \\                    Tile g=heads_tile(dy,base,h,d,p,tid);
+    \\                    simdgroup_multiply_accumulate(out[b],pt,g,out[b]);
+    \\                }
+    \\            }
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        }
+    \\        if (keys) {
+    \\            KeyRef key=key_ref(p,sel,r,win,j+row);
+    \\
+    \\            #pragma unroll
+    \\            for (uint b=0;b<16;b++) {
+    \\                uint d=sg*8+b*32+col;
+    \\                for (uint z=0;key.valid && z<2 && d+z<p.n;z++)
+    \\                    atomic_fetch_add_explicit((key.sparse ? dc : dk)+key.offset+d+z,
+    \\                                              out[b].thread_elements()[z],memory_order_relaxed);
+    \\            }
+    \\        }
+    \\    }
+    \\    if (!keys && h0+row<p.groups) {
+    \\        ulong idx=base+h0+row;
+    \\        if (!back && sg==0 && !col) lse[idx]=tg.m[row]+log(tg.l[row]);
+    \\        #pragma unroll
+    \\        for (uint b=0;b<16;b++) {
+    \\            uint d=sg*8+b*32+col;
+    \\            for (uint z=0;z<2 && d+z<p.n;z++) {
+    \\                float v=out[b].thread_elements()[z];
+    \\                if (back) dq[idx*p.n+d+z]+=v;
+    \\                else y[idx*p.n+d+z]=v/tg.l[row];
+    \\            }
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\#define MQA_INPUT IN(0,q), IN(1,kv), IN(2,ck), device const int* sel [[buffer(3)]], IN(4,sink), OUT(5,y), OUT(6,lse)
+    \\#define MQA_GRADS IN(7,dy), OUT(9,centers), OUT(10,dq), device atomic<float>* dsink [[buffer(11)]], device atomic<float>* dk [[buffer(12)]], device atomic<float>* dc [[buffer(13)]]
+    \\kernel void mqa_attn_fwd(MQA_INPUT, GRID) {
+    \\    threadgroup MqaShared tg;
+    \\    mqa<Forward>(p,group,lane,tg,q,kv,ck,sel,sink,y,lse,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr);
+    \\}
+    \\kernel void mqa_attn_bwd_dq(MQA_INPUT, MQA_GRADS, GRID) {
+    \\    threadgroup MqaShared tg;
+    \\    mqa<QueryGrad>(p,group,lane,tg,q,kv,ck,sel,sink,y,lse,dy,centers,dq,dsink,dk,dc);
+    \\}
+    \\kernel void mqa_attn_bwd_dkv(MQA_INPUT, MQA_GRADS, GRID) {
+    \\    threadgroup MqaShared tg;
+    \\    mqa<KeyGrad>(p,group,lane,tg,q,kv,ck,sel,sink,y,lse,dy,centers,dq,dsink,dk,dc);
     \\}
 ;
 
@@ -1572,4 +2018,177 @@ test "tune_host: GEMM NT and TN gradients match BF16 and FP32 forward difference
         v.* = orig;
         try gradient(d, losses, 0.125);
     }
+}
+
+fn fillProbe(x: []f32, seed: usize) void {
+    for (x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 37 + i / 11 + seed) % 97)) - 48) / 128;
+}
+
+test "tune_host: sparseMqaAttnFwd/Bwd finite differences across batches" {
+    var cpu = try Ops.init(testing.allocator, null);
+    defer cpu.deinit();
+    var q: [4 * 2 * 3]f32 = undefined;
+    var kv: [6 * 3]f32 = undefined;
+    var ckv: [4 * 3]f32 = undefined;
+    var sink = [_]f32{ 0.1, -0.2 };
+    var dy: [q.len]f32 = undefined;
+    fillProbe(&q, 1);
+    fillProbe(&kv, 17);
+    fillProbe(&ckv, 31);
+    fillProbe(&dy, 43);
+    var sel = [_]i32{ 0, -1, 1, 1, -1, -1, 0, 1 };
+    var y: [q.len]f32 = undefined;
+    var lse: [8]f32 = undefined;
+    for ([_]bool{ false, true }) |sparse| {
+        const a = Mqa{ .q = &q, .kv = &kv, .ckv = if (sparse) &ckv else &.{}, .sink = &sink, .sel = if (sparse) &sel else &.{}, .dim = 3, .seq_len = 3, .row_offset = 1, .window = 2 };
+        var dq = @as([q.len]f32, @splat(0.125));
+        var dk = @as([kv.len]f32, @splat(0.125));
+        var dc = @as([ckv.len]f32, @splat(0.125));
+        var ds = @as([sink.len]f32, @splat(0.125));
+        try cpu.sparseMqaAttnFwd(a, &y, &lse);
+        try cpu.sparseMqaAttnBwd(a, &y, &dy, &lse, .{ .dq = &dq, .dkv = &dk, .dckv = if (sparse) &dc else &.{}, .dsink = &ds });
+        for ([_][]f32{ &q, &kv, &ckv, &sink }, [_][]f32{ &dq, &dk, &dc, &ds }) |x, g| {
+            for (x, g) |*v, grad| {
+                const orig = v.*;
+                const step = 0.004;
+                v.* = orig - step;
+                try cpu.sparseMqaAttnFwd(a, &y, &lse);
+                const lo = dot(&y, &dy);
+                v.* = orig + step;
+                try cpu.sparseMqaAttnFwd(a, &y, &lse);
+                try testing.expectApproxEqAbs((dot(&y, &dy) - lo) / (2 * step), @as(f64, grad - 0.125), 2e-5);
+                v.* = orig;
+            }
+        }
+        if (sparse) {
+            sel[0] = 2;
+            try testing.expectError(error.IndexShapeMismatch, cpu.sparseMqaAttnFwd(a, &y, &lse));
+        }
+    }
+}
+
+fn indexProbe(ops: *Ops, comptime h: usize, comptime d: usize) !void {
+    const len = 35;
+    const rows = 2 * len;
+    const qi = try testing.allocator.alloc(f32, rows * h * d);
+    defer testing.allocator.free(qi);
+    var keys: [rows * d]f32 = undefined;
+    var w: [rows * h]f32 = undefined;
+    fillProbe(qi, 7);
+    fillProbe(&keys, 13);
+    fillProbe(&w, 29);
+    var cand: [rows * 9]bool = undefined;
+    for (&cand, 0..) |*v, i| v.* = i % 3 != 1;
+    var scores: [rows * len]f32 = undefined;
+    for ([_]usize{ 1, 2 }) |ratio| {
+        const n = len / ratio;
+        const nb = (n + 3) / 4;
+        for ([_]bool{ false, true }) |masked| {
+            const start: usize = if (masked) 3 else 0;
+            try ops.dsaIndexScores(.{
+                .seq_len = len,
+                .heads = h,
+                .dim = d,
+                .ratio = ratio,
+                .block_width = 4,
+                .scale = 0.03125,
+                .row_offset = start,
+            }, qi[start * h * d ..], keys[0 .. 2 * n * d], w[start * h ..], if (masked) cand[start * nb .. rows * nb] else &.{}, scores[start * n .. rows * n]);
+            for (start..rows) |i| for (0..n) |j| {
+                const s = scores[i * n + j];
+                if (j >= (i % len + 1) / ratio or (masked and !cand[i * nb + j / 4])) {
+                    try testing.expectEqual(-std.math.inf(f32), s);
+                    continue;
+                }
+                var expected: f64 = 0;
+                for (0..h) |u| expected += @max(0, dot(qi[(i * h + u) * d ..][0..d], keys[(i / len * n + j) * d ..][0..d])) * w[i * h + u] / 32;
+                try testing.expectApproxEqAbs(expected, @as(f64, s), 2e-6);
+            };
+        }
+    }
+}
+
+test "tune_host: dsaIndexScores causal and candidate masks" {
+    var cpu = try Ops.init(testing.allocator, null);
+    defer cpu.deinit();
+    try indexProbe(&cpu, 3, 5);
+}
+
+test "tune_gpu: dsaIndexScores parity" {
+    try metal_ctx.requireGpu();
+    var ctx = try metal_ctx.Ctx.init(testing.allocator);
+    defer ctx.deinit();
+    var gpu = try Ops.init(testing.allocator, &ctx);
+    defer gpu.deinit();
+    try indexProbe(&gpu, 32, 128);
+    try indexProbe(&gpu, 3, 5);
+}
+
+fn attentionParity(gpu: *Ops, rows: usize, h: usize, d: usize, window: usize, k: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const q = try alloc.alloc(f32, rows * h * d);
+    const kv = try alloc.alloc(f32, rows * d);
+    const ck = try alloc.alloc(f32, if (k > 0) 2 * rows * d else 0);
+    const sink = try alloc.alloc(f32, h);
+    const dy = try alloc.alloc(f32, q.len);
+    const sel = try alloc.alloc(i32, rows * k);
+    for (sel, 0..) |*id, i| id.* = if (i % 5 == 0) -1 else @intCast((i / k + i % k / 2) % rows);
+    fillProbe(q, 9);
+    fillProbe(kv, 23);
+    fillProbe(ck, 31);
+    fillProbe(sink, 55);
+    fillProbe(dy, 67);
+    for (dy) |*v| v.* /= 8;
+    const a = Mqa{ .q = q, .kv = kv, .ckv = ck, .sink = sink, .sel = sel, .seq_len = rows / 2, .window = window, .dim = d };
+    var cpu = try Ops.init(alloc, null);
+    defer cpu.deinit();
+    var results: [2][6][]f32 = undefined;
+    for ([_]*Ops{ &cpu, gpu }, &results) |ops, *out| {
+        for (out, [_]usize{ q.len, rows * h, q.len, kv.len, ck.len, h }) |*buf, n| {
+            buf.* = try alloc.alloc(f32, n);
+            @memset(buf.*, 0.0625);
+        }
+        try ops.sparseMqaAttnFwd(a, out[0], out[1]);
+        try ops.sparseMqaAttnBwd(a, out[0], dy, out[1], .{ .dq = out[2], .dkv = out[3], .dckv = out[4], .dsink = out[5] });
+    }
+    for (results[0], results[1]) |ref, got| for (ref, got) |x, v| {
+        try testing.expectApproxEqAbs(x, v, 3e-5 * (1 + @abs(x)));
+    };
+}
+
+test "tune_gpu: sparseMqaAttnFwd/Bwd parity" {
+    try metal_ctx.requireGpu();
+    var ctx = try metal_ctx.Ctx.init(testing.allocator);
+    defer ctx.deinit();
+    var gpu = try Ops.init(testing.allocator, &ctx);
+    defer gpu.deinit();
+    try attentionParity(&gpu, 20, 2, 8, 9, 0);
+    try attentionParity(&gpu, 22, 3, 16, 7, 6);
+    try attentionParity(&gpu, 16, 9, 13, 4, 7);
+    try attentionParity(&gpu, 514, 64, 512, 7, 2);
+}
+
+test "tune_host: sparseMqaAttnFwd counts duplicate keys and resets the window at sequence boundaries" {
+    var cpu = try Ops.init(testing.allocator, null);
+    defer cpu.deinit();
+    const a = Mqa{
+        .q = &.{ 0, 0 },
+        .kv = &.{ 1, 3, 7, 9 },
+        .ckv = &.{ 4, 20 },
+        .sel = &.{ 0, 0, -1, 0 },
+        .sink = &.{0},
+        .seq_len = 2,
+        .window = 2,
+        .row_offset = 1,
+        .dim = 1,
+    };
+    var y: [2]f32 = undefined;
+    var lse: [2]f32 = undefined;
+    try cpu.sparseMqaAttnFwd(a, &y, &lse);
+    try testing.expectApproxEqAbs(@as(f32, 12.0 / 5.0), y[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 9), y[1], 1e-6);
+    try testing.expectApproxEqAbs(@log(@as(f32, 5)), lse[0], 1e-6);
+    try testing.expectApproxEqAbs(@log(@as(f32, 3)), lse[1], 1e-6);
 }
