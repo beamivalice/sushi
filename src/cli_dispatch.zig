@@ -53,6 +53,15 @@ pub fn printVersion(io: std.Io, app_version: []const u8) void {
     ver_w.interface.flush() catch {};
 }
 
+/// Hidden compatibility output for `--guest-manifest`: 1.1-1.9.3 `sushi update`
+/// runs it as its post-swap smoke test and parses `.version`.
+pub fn printGuestManifestCompat(io: std.Io, app_version: []const u8) void {
+    var out_buf: [256]u8 = undefined;
+    var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    version_mod.writeGuestManifestCompat(&out_w.interface, app_version) catch {};
+    out_w.interface.flush() catch {};
+}
+
 /// Crisp one-line redirect printed when someone runs the removed `sushi convert` command.
 pub const convert_moved_msg = "sushi convert has moved to the standalone `bento` binary — run `bento --help` (e.g. `bento pack ...` or `bento quant ...`)";
 
@@ -65,6 +74,12 @@ pub fn firstCommandSkipsGpu(cmd: []const u8) bool {
         arch_flags.commandSkipsGpu(cmd);
 }
 
+/// True for standalone info flags that exit before touching MLX/Metal.
+pub fn flagSkipsGpu(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "--guest-manifest") or
+        std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
+}
+
 /// False for the commands and flags that never touch MLX, so they do not wake Metal.
 pub fn commandUsesGpu(proc_args: std.process.Args) bool {
     var it = std.process.Args.Iterator.init(proc_args);
@@ -73,7 +88,7 @@ pub fn commandUsesGpu(proc_args: std.process.Args) bool {
     while (it.next()) |a| {
         if (first and firstCommandSkipsGpu(a)) return false;
         first = false;
-        if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return false;
+        if (flagSkipsGpu(a)) return false;
     }
     return true;
 }
@@ -158,6 +173,9 @@ test "cli dispatch: removed convert subcommand skips GPU init and points to bent
     try t.expect(!firstCommandSkipsGpu("serve"));
     try t.expect(!firstCommandSkipsGpu("run"));
     try t.expect(!firstCommandSkipsGpu("kld"));
+    try t.expect(flagSkipsGpu("--version"));
+    try t.expect(flagSkipsGpu("--guest-manifest"));
+    try t.expect(!flagSkipsGpu("--serve"));
     try t.expect(std.mem.indexOf(u8, convert_moved_msg, "bento") != null);
 }
 

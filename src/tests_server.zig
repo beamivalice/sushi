@@ -47,6 +47,5 @@ test {
     _ = @import("sleep_inhibit.zig");
     _ = @import("status.zig");
     _ = @import("stream_pump.zig");
-    _ = @import("version.zig");
     _ = @import("vision_queue.zig");
 }

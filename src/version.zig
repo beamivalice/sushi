@@ -45,6 +45,13 @@ pub fn writeReport(w: *std.Io.Writer, info: Info) !void {
     try w.print("nax {s}\n", .{val(info.nax)});
 }
 
+/// Minimal JSON payload for the hidden `--guest-manifest` compatibility shim:
+/// sushi 1.1-1.9.3 `sushi update` runs `--guest-manifest` after swapping and checks `.version`.
+pub fn writeGuestManifestCompat(w: *std.Io.Writer, app_version: []const u8) !void {
+    try std.json.Stringify.value(.{ .version = val(app_version) }, .{}, w);
+    try w.writeByte('\n');
+}
+
 /// Allocate the report as a string (test/caller convenience).
 pub fn report(allocator: std.mem.Allocator, info: Info) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
@@ -95,4 +102,21 @@ test "version: blank pins read as unknown" {
         \\nax unknown
         \\
     , s);
+}
+
+test "version: --guest-manifest compat output satisfies 1.x sushi update version check" {
+    const t = std.testing;
+    const UpdaterManifest = struct { version: []const u8 = "" };
+    for ([_][2][]const u8{
+        .{ "1.10.1", "1.10.1" },
+        .{ "1.10.1-dev1", "1.10.1-dev1" },
+        .{ "", "unknown" },
+    }) |case| {
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        try writeGuestManifestCompat(&out.writer, case[0]);
+        const parsed = try std.json.parseFromSlice(UpdaterManifest, t.allocator, out.written(), .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try t.expectEqualStrings(case[1], parsed.value.version);
+    }
 }
