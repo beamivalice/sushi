@@ -5311,3 +5311,117 @@ test "splithunt3: dsv41 NAX & fused attention kernels (attnFused/attnNax/attnDec
         for (got_ds) |v| try testing.expect(std.math.isFinite(v));
     }
 }
+
+test "dsv41 attnDecodeSplit: non-finite score does not poison its simdgroup" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    const D: usize = 64;
+    const nw: usize = 32;
+    var q_h: [D]f32 = @splat(0.0);
+    q_h[0] = -1.0e20;
+    const sink_h = [_]f32{-50.0};
+
+    // q is one-hot on dim 0 so only ring dim 0 scores; row 0 yields ±Inf/NaN in sg 0 while row 8
+    // (same sg for splits 1 and 2) scores 0 with value 1 on dims 1..D, so got[1] ~= 1 unless sg 0 is poisoned.
+    for ([_]f32{ 1.0e20, -1.0e20, std.math.nan(f32) }) |bad_k0| {
+        var ring_h: [nw * D]f32 = @splat(0.0);
+        for (0..nw) |t| ring_h[t * D] = 5.0e-19;
+        ring_h[0] = bad_k0;
+        ring_h[8 * D] = 0.0;
+        for (1..D) |d| ring_h[8 * D + d] = 1.0;
+
+        for ([_]bool{ false, true }) |own| {
+            mlx.engine.enabled = own;
+            const s = if (own) mlx.engine.stream() else mlx.gpuStream();
+            const scope = mlx.engine.enter(s);
+            defer scope.end();
+            var sc = Scope.plain(testing.allocator, s);
+            defer sc.deinit();
+
+            const q = try sc.floats(&q_h, &.{ 1, 1, ci(D) });
+            const ring = try sc.floats(&ring_h, &.{ ci(nw), ci(D) });
+            const sink = try sc.floats(&sink_h, &.{ 1, 1, 1 });
+            for ([_]usize{ 1, 2 }) |splits| {
+                const out = try kernels.attnDecodeSplit(&sc, .{
+                    .q = q,
+                    .ring = ring,
+                    .sink = sink,
+                    .p0 = nw - 1,
+                    .window = nw,
+                    .scale = 1.0,
+                    .out_dt = .float32,
+                }, splits);
+                const got = try hostOf(&sc, out);
+                for (got) |v| try testing.expect(std.math.isFinite(v));
+                try testing.expectApproxEqAbs(@as(f32, 1.0), got[1], 1e-3);
+            }
+        }
+    }
+}
+
+test "dsv41 attnDecodeSplit NAX: non-finite score does not poison tile or split" {
+    try mlx.requireGpu();
+    const H: usize = 16;
+    const D: usize = 256;
+    const nw: usize = 32;
+    if (!kernels.attnDecodeNaxFits(H, D, .bfloat16, .bfloat16, false, 0)) return error.SkipZigTest;
+
+    const was = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was);
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    // Channels 0 (sg 0) and 32 (sg 1) produce -Inf, +Inf, and +Inf+(-Inf)=NaN scores for row 0
+    // from finite bf16 keys; row 1 in the same tile and split 0 scores 0 with value 1 on dim 1.
+    var q_h: [H * D]f32 = @splat(0.0);
+    for (0..H) |h| {
+        q_h[h * D] = -1.0e20;
+        q_h[h * D + 32] = 1.0e20;
+    }
+    var blk_h: [D]f32 = @splat(0.0);
+    blk_h[0] = 5.0e-19;
+    const sink_h: [H]f32 = @splat(-50.0);
+
+    for ([_][2]f32{ .{ 1.0e20, 0.0 }, .{ -1.0e20, 0.0 }, .{ -1.0e20, -1.0e20 } }) |bad| {
+        var ring_h: [nw * D]f32 = @splat(0.0);
+        for (0..nw) |t| ring_h[t * D] = 5.0e-19;
+        ring_h[0] = bad[0];
+        ring_h[32] = bad[1];
+        ring_h[D] = 0.0;
+        ring_h[D + 1] = 1.0;
+
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        const q = try sc.astype(try sc.floats(&q_h, &.{ 1, ci(H), ci(D) }), .bfloat16);
+        const ring = try sc.astype(try sc.floats(&ring_h, &.{ ci(nw), ci(D) }), .bfloat16);
+        const blk = try sc.astype(try sc.floats(&blk_h, &.{ 1, ci(D) }), .bfloat16);
+        const sink = try sc.floats(&sink_h, &.{ 1, ci(H), 1 });
+        const sink1d = try sc.floats(&sink_h, &.{ci(H)});
+        const freqs = try sc.zeros(&.{1}, .float32);
+
+        for ([_]usize{ 1, 2 }) |splits| {
+            const out = try kernels.attnDecodeSplit(&sc, .{
+                .q = q,
+                .ring = ring,
+                .sink = sink,
+                .p0 = nw - 1,
+                .window = nw,
+                .scale = 1.0,
+                .out_dt = .float32,
+                .nax = true,
+            }, splits);
+            const got = try hostOf(&sc, out);
+            for (got) |v| try testing.expect(std.math.isFinite(v));
+            for (0..H) |h| try testing.expectApproxEqAbs(@as(f32, 1.0), got[h * D + 1], 1e-3);
+        }
+
+        const out_ds = try kernels.attnDsparkNax(&sc, q, ring, blk, sink1d, 0, 1.0, freqs, 0, false, 0, null, null);
+        const got_ds = try hostOf(&sc, try sc.astype(out_ds, .float32));
+        for (got_ds) |v| try testing.expect(std.math.isFinite(v));
+        for (0..H) |h| try testing.expectApproxEqAbs(@as(f32, 1.0), got_ds[h * D + 1], 1e-2);
+    }
+}

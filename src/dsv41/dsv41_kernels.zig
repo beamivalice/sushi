@@ -1461,6 +1461,7 @@ fn attnDecBody(comptime packed_comp: bool) [:0]const u8 {
         \\  for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; dot += qv[v] * kv[v]; }
     ) ++ "\n" ++
         \\  const float s = metal::simd_sum(dot) * scale;
+        \\  if (!metal::isfinite(s)) continue;
         \\  const float nm = metal::max(mx, s);
         \\  const float corr = metal::precise::exp(mx - nm), p = metal::precise::exp(s - nm);
         \\  den = den * corr + p;
@@ -2088,6 +2089,7 @@ const ATTN_FUSED_TAIL =
     \\      float a = 0.0f;
     \\      for (int g = 0; g < NSG; ++g) a += sp[(g * HB + hh) * KT + j];
     \\      v = a * scale;
+    \\      if (!metal::isfinite(v)) v = -INFINITY;
     \\    }
     \\    sv[jj] = v;
     \\    tmax = metal::max(tmax, v);
@@ -2425,6 +2427,7 @@ const ATTN_NAX_TAIL =
     \\      #pragma clang loop unroll(full)
     \\      for (int g = 0; g < NSG; ++g) a += sp[(g * KT + j) * SP_STRIDE + hh];
     \\      v = a * scale;
+    \\      if (!metal::isfinite(v)) v = -INFINITY;
     \\    }
     \\    sv[jj] = v;
     \\    tmax = metal::max(tmax, v);
@@ -2739,6 +2742,7 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
     \\      #pragma clang loop unroll(full)
     \\      for (int g = 0; g < NSG; ++g) a += sp[(g * HB + hh) * KT + (j ^ sw(hh))];
     \\      v = a * scale;
+    \\      if (!metal::isfinite(v)) v = -INFINITY;
     \\    }
     \\    sv[jj] = v;
     \\    tmax = metal::max(tmax, v);
@@ -3098,6 +3102,7 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\      a += slot == 0 ? own : sp[(slot - 1) * NT + idx];
         \\    }
         \\    v = a * scale;
+        \\    if (!metal::isfinite(v)) v = -INFINITY;
         \\  }
         \\  float tmax = v;
         \\  for (int off = TPH / 2; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
@@ -3298,6 +3303,7 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\    #pragma clang loop unroll(full)
         \\    for (int g = 0; g < NSG; ++g) a += sp[(g * KT + sub) * SP_STRIDE + hh];
         \\    v = a * scale;
+        \\    if (!metal::isfinite(v)) v = -INFINITY;
         \\  }
         \\  float tmax = v;
         \\  for (int off = TPH / 2; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));

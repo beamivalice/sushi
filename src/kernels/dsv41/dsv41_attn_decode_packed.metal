@@ -73,6 +73,7 @@ for (int t = t_lo + sg; t < t_hi; t += NSG) {
     for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; dot += qv[v] * kv[v]; }
   }
   const float s = metal::simd_sum(dot) * scale;
+  if (!metal::isfinite(s)) continue;
   const float nm = metal::max(mx, s);
   const float corr = metal::precise::exp(mx - nm), p = metal::precise::exp(s - nm);
   den = den * corr + p;

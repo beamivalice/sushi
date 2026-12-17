@@ -91,6 +91,7 @@ for (int t0 = 0; t0 < total; t0 += KT) {
       #pragma clang loop unroll(full)
       for (int g = 0; g < NSG; ++g) a += sp[(g * KT + j) * SP_STRIDE + hh];
       v = a * scale;
+      if (!metal::isfinite(v)) v = -INFINITY;
     }
     sv[jj] = v;
     tmax = metal::max(tmax, v);

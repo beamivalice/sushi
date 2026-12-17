@@ -81,6 +81,7 @@ for (int t0 = 0; t0 < total; t0 += KT) {
       float a = 0.0f;
       for (int g = 0; g < NSG; ++g) a += sp[(g * HB + hh) * KT + j];
       v = a * scale;
+      if (!metal::isfinite(v)) v = -INFINITY;
     }
     sv[jj] = v;
     tmax = metal::max(tmax, v);
