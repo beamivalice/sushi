@@ -70,6 +70,7 @@ pub const LaunchFlag = enum {
     guest_manifest,
     help,
     model,
+    alias,
     port,
     mcp_port,
     mcp_root,
@@ -165,6 +166,7 @@ pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
         .guest_manifest => .{ .name = "--guest-manifest", .takes_value = false, .in_help = false },
         .help => .{ .name = "--help", .takes_value = false, .short_alias = "-h" },
         .model => .{ .name = "--model", .takes_value = true },
+        .alias => .{ .name = "--alias", .takes_value = true },
         .port => .{ .name = "--port", .takes_value = true },
         .mcp_port => .{ .name = "--mcp-port", .takes_value = true },
         .mcp_root => .{ .name = "--mcp-root", .takes_value = true },
@@ -358,6 +360,64 @@ pub fn parseTopK(text: []const u8) ?u32 {
 /// Maximum byte length of a `--fast-model` / `server.board.fast_model` model identifier.
 pub const MAX_FAST_MODEL_BYTES: usize = 256;
 
+/// Maximum byte length of an `--alias` served model identifier (matches `metrics.Session.model_buf`).
+pub const MAX_ALIAS_BYTES: usize = 256;
+
+pub const AliasError = error{
+    Empty,
+    TooLong,
+    InvalidChar,
+    InvalidPath,
+    Reserved,
+};
+
+/// Human-readable diagnostic phrase for an invalid `--alias <name>` value.
+pub fn aliasErrorReason(err: AliasError) []const u8 {
+    return switch (err) {
+        error.Empty => "expected a non-empty model alias",
+        error.TooLong => "model alias must be at most 256 bytes",
+        error.InvalidChar => "model alias must use printable ASCII without whitespace, '\\', '?', '#', or '%'",
+        error.InvalidPath => "model alias must not start with '/' or '~/', end with '/', or contain empty, '.', or '..' path segments",
+        error.Reserved => "model alias collides with a reserved model name or /v1/models sub-route",
+    };
+}
+
+/// Validates `--alias <name>` for safe routing across `/v1/models/{id}`, `/props`,
+/// `/v1beta/models/{model}:{action}`, JSON `"model"` fields, and `X-Sushi-Model` headers.
+/// Accepts plain names (`gpt-4o`, `claude-sonnet-4-5`), tag-colon names (`qwen3:32b`), and
+/// org/repo names (`openai/gpt-4o`), while rejecting empty/whitespace-only values, spaces,
+/// non-ASCII/control/DEL bytes (preventing RFC 9110 `X-Sushi-Model` obs-text and U+FFFD JSON
+/// drift), URL/path pitfalls, and reserved `/v1/models/*` sub-routes or `"sushi"`.
+pub fn parseModelAlias(text: []const u8) AliasError![]const u8 {
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return error.Empty;
+    if (text.len > MAX_ALIAS_BYTES) return error.TooLong;
+    for (text) |c| {
+        if (c <= 0x20 or c >= 0x7f or c == '\\' or c == '?' or c == '#' or c == '%') {
+            return error.InvalidChar;
+        }
+    }
+    if (text[0] == '/' or text[text.len - 1] == '/' or std.mem.startsWith(u8, text, "~/")) {
+        return error.InvalidPath;
+    }
+    var segs = std.mem.splitScalar(u8, text, '/');
+    while (segs.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.InvalidPath;
+        }
+    }
+    const reserved = [_][]const u8{
+        "sushi",
+        "load-preview",
+        "rescan",
+        "loop/download",
+        "loop/check",
+    };
+    for (reserved) |r| {
+        if (std.mem.eql(u8, text, r)) return error.Reserved;
+    }
+    return text;
+}
+
 /// A model ID for `--fast-model`: non-empty, <= 256 bytes, no leading/trailing spaces, no ASCII control bytes.
 pub fn parseFastModel(text: []const u8) ?[]const u8 {
     if (text.len == 0 or text.len > MAX_FAST_MODEL_BYTES) return null;
@@ -435,6 +495,7 @@ test "flag value: LaunchFlag single source covers value flags, aliases, and key-
     try t.expect(isLaunchValueFlag("--admin-key"));
     try t.expect(isLaunchValueFlag("--admin-key-env"));
     try t.expect(isLaunchValueFlag("--fast-model"));
+    try t.expect(isLaunchValueFlag("--alias"));
     try t.expect(isLaunchValueFlag("--mcp-port"));
     try t.expect(isLaunchValueFlag("--mcp-root"));
     try t.expect(isLaunchValueFlag("--internal-key-file"));
@@ -473,6 +534,75 @@ test "flag value: parseFastModel accepts valid model IDs and rejects empty, blan
     try t.expectEqual(@as(?[]const u8, null), parseFastModel("bad\x00id"));
     var overlong: [MAX_FAST_MODEL_BYTES + 1]u8 = @splat('a');
     try t.expectEqual(@as(?[]const u8, null), parseFastModel(&overlong));
+}
+
+test "flag value: parseModelAlias accepts harness model IDs and rejects invalid/pitfall/reserved values" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "gpt-4o",
+        "claude-sonnet-4-5-20250929",
+        "gemini-2.5-pro",
+        "openai/gpt-4o",
+        "anthropic/claude-opus-4-6",
+        "accounts/fireworks/models/deepseek-v3",
+        "qwen3:32b",
+        "my_model.v2",
+    }) |ok| {
+        try t.expectEqualStrings(ok, try parseModelAlias(ok));
+    }
+
+    var exact_max: [MAX_ALIAS_BYTES]u8 = @splat('a');
+    try t.expectEqualStrings(&exact_max, try parseModelAlias(&exact_max));
+    var overlong: [MAX_ALIAS_BYTES + 1]u8 = @splat('a');
+    try t.expectError(error.TooLong, parseModelAlias(&overlong));
+
+    for ([_][]const u8{ "", "   ", "\t\n" }) |empty| {
+        try t.expectError(error.Empty, parseModelAlias(empty));
+    }
+    for ([_][]const u8{
+        " gpt-4o",
+        "gpt-4o ",
+        "gpt 4o",
+        "bad\nid",
+        "bad\rid",
+        "bad\x00id",
+        "bad\x7fid",
+        "bad\\id",
+        "bad?id",
+        "bad#id",
+        "bad%2Fid",
+        "caf\xc3\xa9",
+        "bad\xff\xfeid",
+    }) |bad_char| {
+        try t.expectError(error.InvalidChar, parseModelAlias(bad_char));
+    }
+    for ([_][]const u8{
+        "/gpt-4o",
+        "gpt-4o/",
+        "~/gpt-4o",
+        "openai//gpt-4o",
+        ".",
+        "..",
+        "./gpt-4o",
+        "../gpt-4o",
+        "openai/./gpt-4o",
+        "openai/../gpt-4o",
+        "openai/..",
+    }) |bad_path| {
+        try t.expectError(error.InvalidPath, parseModelAlias(bad_path));
+    }
+    for ([_][]const u8{
+        "sushi",
+        "load-preview",
+        "rescan",
+        "loop/download",
+        "loop/check",
+    }) |res| {
+        try t.expectError(error.Reserved, parseModelAlias(res));
+    }
+    for ([_]AliasError{ error.Empty, error.TooLong, error.InvalidChar, error.InvalidPath, error.Reserved }) |e| {
+        try t.expect(aliasErrorReason(e).len > 0);
+    }
 }
 
 test "Engram launch value flags distinguish auto, explicit pins and invalid values" {

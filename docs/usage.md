@@ -99,6 +99,24 @@ not listed before; under `--no-update-check` the page asks Hugging Face only whi
 machine a download needs the server's `--api-key`. Downloads use `sushi pull`'s checks; a pack is never deleted from the
 page.
 
+## Custom model IDs (`--alias`)
+
+Some harnesses and IDE clients validate or restrict the model ID sent to `/v1/chat/completions`, `/v1/messages`,
+`/v1/responses`, or `/v1beta/models/{model}:generateContent` (for example requiring `claude-sonnet-4-5`, `gpt-4o`, or
+`openai/gpt-4o`). Pass `--alias <name>` alongside `--model <dir>` (or `sushi run <model>`) to replace the launch
+model's default folder/discovery ID with `<name>`:
+
+```bash
+sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw --alias claude-sonnet-4-5
+```
+
+`<name>` replaces the launch model's default ID in `/v1/models`, `/v1/models/{id}`, `/props`, `X-Sushi-Model`, and
+response `"model"` (or Gemini `"modelVersion"`) fields. Incoming requests targeting `<name>`, omitting `model`,
+sending `"sushi"`, or passing the model's absolute path all route to it; the replaced folder/discovery ID returns 404,
+while any other discovered models keep their own IDs. `--alias` rejects empty/whitespace values, non-ASCII/control
+characters, leading/trailing slashes or `..` segments, reserved names (`sushi`, `/v1/models/*` sub-routes), headless
+launches without `--model`, and collisions with another discovered model ID.
+
 ## Recommended launch
 
 Every GPU limit below is set together with the two user-wire limits, always, at the same value in bytes (N MB becomes

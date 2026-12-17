@@ -81,6 +81,31 @@ test "routeRequestModel: exact id or registered path routes to entry, unknown na
     try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "", home));
 }
 
+test "issue #1155: routeRequestModel routes alias, sushi, empty, and path to aliased launch model and 404s replaced folder id" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const model_dir = try std.fmt.allocPrint(t.allocator, "{s}/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .{root});
+    defer t.allocator.free(model_dir);
+
+    const reg = try ModelRegistry.init(t.allocator, io, null, 4, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerLaunchFolderWithAlias(model_dir, "anthropic/claude-sonnet-4-5");
+    try reg.setDefault(entry.id);
+
+    try t.expectEqualDeep(ModelRoute{ .entry = "anthropic/claude-sonnet-4-5" }, routeRequestModel(reg, "anthropic/claude-sonnet-4-5", root));
+    try t.expectEqualDeep(ModelRoute{ .entry = "anthropic/claude-sonnet-4-5" }, routeRequestModel(reg, model_dir, root));
+    try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "sushi", root));
+    try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "", root));
+    // Replaced folder/discovery IDs do not match once aliased.
+    try t.expectEqualDeep(ModelRoute.not_found_id, routeRequestModel(reg, "Qwen3.8-Flash-Next-Sushi-STQ-4bpw", root));
+    try t.expectEqualDeep(ModelRoute.not_found_id, routeRequestModel(reg, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", root));
+}
+
 test "allowedMethods names each route's methods, and HEAD rides GET" {
     const t = std.testing;
     try t.expectEqualStrings("GET, HEAD", allowedMethods("/health").?);

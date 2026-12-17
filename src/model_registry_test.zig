@@ -3143,3 +3143,117 @@ test "kv offload configuration failures allow a retry" {
     try std.testing.expect(sut.LoadAttempt.isRefusal(error.KvOffloadDirInvalid));
     try std.testing.expect(sut.LoadAttempt.isRefusal(error.KvOffloadSlabTooSmall));
 }
+
+test "issue #1155: registerLaunchFolderWithAlias registers, renames discovered entries, survives rescan, and refuses multi-model conflicts" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const served_type = @import("arch/registry.zig").served_model_types[0];
+    const cfg_json = try std.fmt.allocPrint(a, "{{\"model_type\":\"{s}\",\"quantization\":{{\"bits\":4,\"group_size\":64}}}}", .{served_type});
+    defer a.free(cfg_json);
+
+    try tmp.dir.createDirPath(io, "root/beamster/ModelA");
+    try tmp.dir.createDirPath(io, "root/beamster/ModelB");
+    try tmp.dir.createDirPath(io, "external/SoloPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/beamster/ModelA/config.json", .data = cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/beamster/ModelA/model.safetensors", .data = "0123" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/beamster/ModelB/config.json", .data = cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/beamster/ModelB/model.safetensors", .data = "4567" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "external/SoloPack/config.json", .data = cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "external/SoloPack/model.safetensors", .data = "89ab" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const models_root = try std.fmt.allocPrint(a, "{s}/root", .{base});
+    defer a.free(models_root);
+    const model_a_path = try std.fmt.allocPrint(a, "{s}/root/beamster/ModelA", .{base});
+    defer a.free(model_a_path);
+    const solo_path = try std.fmt.allocPrint(a, "{s}/external/SoloPack", .{base});
+    defer a.free(solo_path);
+
+    // 1. Standalone --model folder outside discovery gets registered directly under alias.
+    {
+        var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerLaunchFolderWithAlias(solo_path, "claude-sonnet-4-5");
+        try reg.setDefault(entry.id);
+        try testing.expectEqualStrings("claude-sonnet-4-5", entry.id);
+        try testing.expectEqualStrings("claude-sonnet-4-5", reg.default_id);
+        try testing.expectEqual(entry, reg.peek("claude-sonnet-4-5").?);
+        try testing.expect(reg.peek("SoloPack") == null);
+        try testing.expectEqual(entry, reg.peekByPath(solo_path).?);
+        try testing.expectEqual(entry, try reg.resolveEntry(""));
+        try testing.expectEqual(entry, try reg.resolveEntry("sushi"));
+        try testing.expectEqual(entry, try reg.resolveEntry("claude-sonnet-4-5"));
+        try testing.expectError(error.UnknownModelId, reg.resolveEntry("SoloPack"));
+    }
+
+    // 2. Discovered folder gets renamed in-place to alias, survives rescan without duplication,
+    //    and another discovered model's ID refuses alias conflicts.
+    {
+        const disc = try model_discovery.discoverModels(io, a, models_root);
+        var reg = try ModelRegistry.init(a, io, disc, 3, 0, null);
+        defer reg.deinit();
+
+        // Conflict with another discovered model refuses cleanly without mutating registry.
+        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(model_a_path, "beamster/ModelB"));
+        try testing.expect(reg.peek("beamster/ModelA") != null);
+        try testing.expect(reg.peek("beamster/ModelB") != null);
+        try testing.expectEqual(@as(usize, 2), reg.entries.count());
+
+        // Passing the entry's own existing ID is an idempotent no-op.
+        const same = try reg.registerLaunchFolderWithAlias(model_a_path, "beamster/ModelA");
+        try testing.expectEqualStrings("beamster/ModelA", same.id);
+
+        // Renaming to a non-conflicting alias replaces the old discovery key and preserves other entries.
+        const aliased = try reg.registerLaunchFolderWithAlias(model_a_path, "openai/gpt-4o");
+        try reg.setDefault(aliased.id);
+        try testing.expectEqualStrings("openai/gpt-4o", aliased.id);
+        try testing.expectEqualStrings("openai/gpt-4o", reg.default_id);
+        try testing.expectEqual(@as(usize, 2), reg.entries.count());
+        try testing.expect(reg.peek("beamster/ModelA") == null);
+        try testing.expectEqual(aliased, reg.peek("openai/gpt-4o").?);
+        try testing.expect(reg.peek("beamster/ModelB") != null);
+
+        // Rescanning the root reconciles by FolderId, preserving the alias with no duplicate ModelA row.
+        const res = try reg.rescanWithSettings("/nonexistent/settings.json");
+        try testing.expectEqual(@as(u32, 0), res.added);
+        try testing.expectEqual(@as(u32, 0), res.removed);
+        try testing.expectEqual(@as(usize, 2), reg.entries.count());
+        try testing.expectEqual(aliased, reg.peek("openai/gpt-4o").?);
+        try testing.expect(reg.peek("beamster/ModelA") == null);
+
+        // External folder colliding with an existing registered ID also refuses with AliasConflict.
+        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "beamster/ModelB"));
+        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "openai/gpt-4o"));
+        // Empty alias is refused defensively so no unreachable empty key enters the map.
+        try testing.expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(model_a_path, ""));
+        try testing.expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(solo_path, ""));
+    }
+}
+
+test "issue #1155: registerLaunchFolderWithAlias rename is leak-free and rolls back cleanly on OOM" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pack");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const pack_path = try std.fmt.allocPrint(testing.allocator, "{s}/pack", .{base});
+    defer testing.allocator.free(pack_path);
+
+    const check = struct {
+        fn run(allocator: std.mem.Allocator, p: []const u8) !void {
+            var reg = try ModelRegistry.init(allocator, testing.io, null, 2, 0, null);
+            defer reg.deinit();
+            const entry = try reg.registerLaunchFolder(p);
+            try reg.setDefault(entry.id);
+            const renamed = try reg.registerLaunchFolderWithAlias(p, "gpt-4o");
+            try testing.expectEqualStrings("gpt-4o", renamed.id);
+            try testing.expectEqualStrings("gpt-4o", reg.default_id);
+        }
+    }.run;
+    try testing.checkAllAllocationFailures(testing.allocator, check, .{pack_path});
+}

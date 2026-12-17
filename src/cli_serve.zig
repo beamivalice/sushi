@@ -488,6 +488,9 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     // from the log without having to scroll through the whole launch line in
     // the parent's process listing.
     log.info("[args] model: {s}\n", .{launch.model_dir});
+    if (launch.alias_flag) |alias| {
+        log.info("[args] alias: {s}\n", .{alias});
+    }
     if (launch.drafter_dir) |dir| {
         log.info("[args] drafter: {s}\n", .{dir});
     } else {
@@ -727,8 +730,15 @@ pub fn runModelServe(
 
     // Register the loaded model. Use the pre-registered discovery entry
     // when available (so id/path/bytes_on_disk are consistent across
-    // /v1/models listings); otherwise create a fresh stub.
-    const entry = try registry.registerLaunchFolder(launch.model_dir);
+    // /v1/models listings); otherwise create a fresh stub. When `--alias`
+    // is given, override the launch entry's served model ID.
+    const entry = registry.registerLaunchFolderWithAlias(launch.model_dir, launch.alias_flag) catch |err| switch (err) {
+        error.AliasConflict => {
+            log.err("--alias '{s}': conflicts with another discovered model of the same id\n", .{launch.alias_flag.?});
+            return error.RefusalLogged;
+        },
+        else => return err,
+    };
     try registry.setDefault(entry.id);
 
     // Ownership-transfer defer: registry takes ownership of

@@ -2682,3 +2682,18 @@ test "hunt repro: explicit JSON null parametersJsonSchema and responseJsonSchema
         "mimeType",
     );
 }
+
+test "issue #1155: Gemini parseModelAction accepts plain, slash, percent-encoded, and colon-tag --alias IDs" {
+    const Case = struct { path: []const u8, model: []const u8, action: Action };
+    for ([_]Case{
+        .{ .path = "/v1beta/models/gemini-2.5-pro:generateContent", .model = "gemini-2.5-pro", .action = .generate },
+        .{ .path = "/v1beta/models/openai/gpt-4o:streamGenerateContent?alt=sse", .model = "openai/gpt-4o", .action = .stream },
+        .{ .path = "/v1beta/models/openai%2Fgpt-4o:countTokens", .model = "openai/gpt-4o", .action = .count_tokens },
+        .{ .path = "/v1beta/models/qwen3:32b:generateContent", .model = "qwen3:32b", .action = .generate },
+    }) |c| {
+        var buf: [512]u8 = undefined;
+        const parsed = parseModelAction(c.path, &buf) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(c.model, parsed.model);
+        try testing.expectEqual(c.action, parsed.action);
+    }
+}
