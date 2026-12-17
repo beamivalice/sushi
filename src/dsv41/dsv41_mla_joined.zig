@@ -320,7 +320,8 @@ const ATTN_MQ_APPLY_Q =
     \\        #pragma clang loop unroll(full)
     \\        for (int g = 0; g < NSG; ++g) a += sp[(g * KT + sub) * SP_STRIDE + hh];
     \\      }
-    \\      const float v = valid_key ? (a * scale) : -INFINITY;
+    \\      const float v_raw = a * scale;
+    \\      const float v = (valid_key && metal::isfinite(v_raw)) ? v_raw : -INFINITY;
     \\      float tmax = v;
     \\      for (int off = 8; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
     \\      const float mn = metal::max(m[qi], tmax);

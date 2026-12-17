@@ -192,6 +192,7 @@ for (int t0 = t_lo; t0 < t_hi; t0 += KT) {
     #pragma clang loop unroll(full)
     for (int g = 0; g < NSG; ++g) a += sp[(g * KT + sub) * SP_STRIDE + hh];
     v = a * scale;
+    if (!metal::isfinite(v)) v = -INFINITY;
   }
   float tmax = v;
   for (int off = TPH / 2; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
