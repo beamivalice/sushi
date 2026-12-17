@@ -850,3 +850,61 @@ test "drafter planner: probe clamp is relative to the smoothed baseline" {
         try testing.expectEqual(null, p.cost.streamed_backoff_ms);
     }
 }
+
+test "drafter planner: streamed cold start defers fast-backoff and step fit until probe and avoids winning-round backoff" {
+    var p = Policy.init(.{}, 5);
+    const conf = [_]f32{ logit(0.65), logit(0.55), logit(0.45), logit(0.35), logit(0.30) };
+
+    // 1. Before the first serial probe on a high-latency streamed load (plain ~70 ms, 3-row round ~97 ms),
+    //    neither a clamped 1-row dismissed round nor 3-row rounds may mark plain_measured, trigger backoff,
+    //    or inflate step_ms.
+    try testing.expectEqual(spec_cost_gate.Action.round, p.next());
+    p.observeRound(&conf, 1, 0, 5.0, 70.0);
+    try testing.expect(!p.cost.plain_measured);
+    try testing.expectEqual(@as(u32, 0), p.gate.owed);
+    try testing.expect(p.cost.step_ms <= p.cost.prior);
+    for (1..8) |i| {
+        try testing.expectEqual(spec_cost_gate.Action.round, p.next());
+        const acc: u32 = if (i % 2 == 1) 1 else 0;
+        p.observeRound(&conf, 3, acc, 5.0, 92.0);
+        try testing.expect(!p.cost.plain_measured);
+        try testing.expectEqual(@as(u32, 0), p.gate.owed);
+        try testing.expect(p.cost.step_ms <= p.cost.prior);
+    }
+
+    // 2. The serial probe measures 70 ms, syncing plain_ms + streamed_backoff_ms and scaling edge to plain_ms.
+    for (0..p.gate.cfg.probe_ticks) |_| {
+        try testing.expectEqual(spec_cost_gate.Action.plain, p.next());
+        p.observePlain(70.0);
+    }
+    try testing.expectEqual(@TypeOf(p.gate.mode).rounds, p.gate.mode);
+    try testing.expect(p.cost.plain_measured);
+    try testing.expectApproxEqAbs(@as(f32, 70.0), p.cost.plain_ms, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 70.0), p.cost.streamed_backoff_ms.?, 0.01);
+    try testing.expect(p.cost.step_ms <= p.cost.prior);
+    try testing.expect(p.gate.edge >= 35.0);
+    try testing.expectEqual(@as(u32, 0), p.gate.owed);
+
+    // 3. While edge is recovering from negative, a winning round (2 * 70 - 97 = +43 ms) does not schedule new backoff.
+    p.gate.edge = -20.0;
+    p.gate.period = 4;
+    p.gate.owed = 0;
+    p.observeRound(&conf, 3, 1, 5.0, 92.0);
+    try testing.expect(p.gate.edge < 0);
+    try testing.expectEqual(@as(u32, 0), p.gate.owed);
+
+    // 4. An upward re-probe clears stale negative edge and backoff period.
+    p.gate.mode = .probe;
+    p.gate.probe_seen = 0;
+    p.gate.probe_sum = 0;
+    p.gate.owed = 8;
+    for (0..p.gate.cfg.probe_ticks) |_| p.observePlain(95.0);
+    try testing.expect(p.gate.edge >= 47.5);
+    try testing.expectEqual(@as(u32, 0), p.gate.owed);
+    try testing.expectEqual(@as(u32, 1), p.gate.period);
+
+    // 5. Genuinely losing streamed rounds after the probe (0 accepted) still trigger fast-backoff promptly.
+    for (0..5) |_| p.observeRound(&conf, 3, 0, 5.0, 120.0);
+    try testing.expect(p.gate.edge < 0);
+    try testing.expect(p.gate.owed > 0);
+}

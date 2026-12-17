@@ -2016,14 +2016,22 @@ test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and 
 
         var gen = initGen(&xfm, &cache, &moe_off);
         defer gen.generated_ids.deinit(testing.allocator);
-        for (0..240) |_| {
+        var steps: usize = 0;
+        while (gen.drafter_policy.gate.mode != .plain and steps < 240) : (steps += 1) {
+            if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+        }
+        try testing.expectEqual(@TypeOf(gen.drafter_policy.gate.mode).plain, gen.drafter_policy.gate.mode);
+        const drafts_at_plain = A.draft_calls;
+        const verify_plain_at_plain = A.verify_plain_calls;
+        for (0..16) |_| {
             if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
         }
         try testing.expectEqual(@as(?u32, 2), A.last_limit);
-        try testing.expect(A.draft_calls > 0 and A.draft_calls < 240);
+        try testing.expect(A.draft_calls > 0 and A.draft_calls < steps);
+        try testing.expectEqual(drafts_at_plain, A.draft_calls);
         try testing.expect(A.verify_rows_seen[3] > 0);
         try testing.expect(gen.drafter_stats.plain > 0);
-        try testing.expect(A.verify_plain_calls > 0);
+        try testing.expect(A.verify_plain_calls > verify_plain_at_plain);
         try testing.expectEqual(@TypeOf(gen.drafter_policy.gate.mode).plain, gen.drafter_policy.gate.mode);
     }
 }
