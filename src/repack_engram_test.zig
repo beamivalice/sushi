@@ -78,7 +78,7 @@ fn buildSafetensors(a: std.mem.Allocator, rev_stamp: ?[]const u8, specs: []const
 fn fillMxfp8Pattern(w: []u8, s: []u8, rows: usize, dim: usize, sdim: usize, salt: u8) void {
     for (0..rows) |r| {
         if (r == 73) {
-            var prng = std.Random.DefaultPrng.init(@as(u64, salt) * 0x9e3779b97f4a7c15 + 17);
+            var prng = std.Random.DefaultPrng.init(@as(u64, salt) *% 0x9e3779b97f4a7c15 +% 17);
             prng.random().bytes(w[r * dim ..][0..dim]);
             for (0..sdim) |c| s[r * sdim + c] = @intCast(120 + ((r + c + salt) % 9));
         } else {

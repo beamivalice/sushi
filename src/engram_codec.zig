@@ -3,9 +3,16 @@
 //! and raw-row escape when compressed output is not strictly shorter than `w_row + sdim`. Links no MLX.
 const std = @import("std");
 
-pub const magic = "SUSHIEG1";
+pub const magic = "SUSHIEG2";
 pub const meta_bytes: usize = 560;
 pub const block_rows: u32 = 64;
+/// Rows behind one set of length bytes; one read of a row reads its whole group.
+pub const group_rows: u32 = 16;
+pub const groups_per_block: u32 = block_rows / group_rows;
+/// `.blocks` record: `u64` block start in `.data`, then the offsets of groups 1..3 within the block,
+/// `group_off_bits` bits each, packed into one `u64`.
+pub const block_record_bytes: usize = 16;
+pub const group_off_bits: u6 = 21;
 pub const max_code_bits: u5 = 12;
 pub const lut_size: usize = 1 << max_code_bits;
 pub const lut_mask: usize = lut_size - 1;
@@ -24,7 +31,7 @@ pub const Meta = struct {
     /// Weight bytes per row (`head_dim` for MXFP8; `2 * head_dim` for `BF16`).
     w_row: u32,
     min_row_bytes: u16,
-    /// Bytes per entry in `<name>.lens`: `1` (`U8`) or `2` (`U16`).
+    /// Bytes per row length in a group's header: `1` (`U8`) or `2` (`U16`).
     len_elem_bytes: u8,
     mode0: StreamMode,
     mode1: StreamMode,
@@ -73,6 +80,8 @@ pub const Meta = struct {
         }
         const raw_row = std.math.add(u32, self.w_row, self.sdim) catch return error.EngramTableGeometry;
         if (raw_row > std.math.maxInt(u16)) return error.EngramTableGeometry;
+        // A group offset covers up to three groups of raw rows and their length bytes.
+        if (@as(u64, block_rows - group_rows) * (@as(u64, raw_row) + 2) >= (1 << group_off_bits)) return error.EngramTableGeometry;
         if (self.min_row_bytes > raw_row) return error.EngramTableHeader;
         if (self.len_elem_bytes != 1 and self.len_elem_bytes != 2) return error.EngramTableHeader;
         const expected_raw = std.math.mul(u64, self.rows, raw_row) catch return error.EngramTableSize;
@@ -471,6 +480,8 @@ pub const RowEncoder = struct {
     ) !RowEncoder {
         const raw_row = std.math.add(u32, w_row, sdim) catch return error.EngramTableGeometry;
         if (raw_row > std.math.maxInt(u16)) return error.EngramTableGeometry;
+        // A group offset covers up to three groups of raw rows and their length bytes.
+        if (@as(u64, block_rows - group_rows) * (@as(u64, raw_row) + 2) >= (1 << group_off_bits)) return error.EngramTableGeometry;
         const raw_bytes = std.math.mul(u64, rows, raw_row) catch return error.EngramTableSize;
         const tr0 = trainStreamCode(freq0);
         const tr1 = trainStreamCode(freq1);
@@ -745,55 +756,143 @@ pub const RowDecoder = struct {
     }
 };
 
-pub const RowSpan = struct {
+/// One 16-row group of `<name>.data`: `n` length bytes (`len_elem_bytes` each, the row's length minus
+/// `min_row_bytes`) then the group's `n` encoded rows; row `r` is the group's `k`-th.
+pub const GroupSpan = struct {
     off: u64,
     len: u32,
+    k: u32,
+    n: u32,
 };
 
-/// Resolves row `r`'s exact `[off, len)` inside `<name>.data` from memory-mapped (or pre-read)
-/// `blocks_bytes` (`[block_count + 1]u64` LE) and `lens_bytes` (`[rows]u8` or `[rows]u16` LE).
-pub fn locateRowMapped(
-    meta: *const Meta,
-    blocks_bytes: []const u8,
-    lens_bytes: []const u8,
-    r: u64,
-) ?RowSpan {
+pub fn readRecord(rec: *const [block_record_bytes]u8) struct { start: u64, offs: [3]u32 } {
+    const start = std.mem.readInt(u64, rec[0..8], .little);
+    const packed_offs = std.mem.readInt(u64, rec[8..16], .little);
+    const m: u64 = (1 << group_off_bits) - 1;
+    return .{ .start = start, .offs = .{
+        @intCast(packed_offs & m),
+        @intCast((packed_offs >> group_off_bits) & m),
+        @intCast((packed_offs >> (2 * group_off_bits)) & m),
+    } };
+}
+
+pub fn writeRecord(out: *[block_record_bytes]u8, start: u64, offs: [3]u32) void {
+    std.mem.writeInt(u64, out[0..8], start, .little);
+    const packed_offs: u64 = @as(u64, offs[0]) | (@as(u64, offs[1]) << group_off_bits) | (@as(u64, offs[2]) << (2 * group_off_bits));
+    std.mem.writeInt(u64, out[8..16], packed_offs, .little);
+}
+
+/// Rows in the group holding row `r` of a `rows`-row table.
+fn groupLen(rows: u64, r: u64) u32 {
+    const g0 = r - (r % group_rows);
+    return @intCast(@min(@as(u64, group_rows), rows - g0));
+}
+
+/// Resolves row `r`'s group inside `<name>.data` from `blocks_bytes` (`.blocks`: `[block_count + 1]`
+/// 16-byte records, the last a sentinel whose start is `payload_bytes`).
+pub fn locateGroup(meta: *const Meta, blocks_bytes: []const u8, r: u64) ?GroupSpan {
     if (r >= meta.rows) return null;
-    const g: u64 = r / block_rows;
-    const k: usize = @intCast(r % block_rows);
-    const base_r: u64 = g * block_rows;
-    const b_byte_off = std.math.mul(u64, g, 8) catch return null;
-    if (b_byte_off + 16 > blocks_bytes.len) return null;
-    const b_idx: usize = @intCast(b_byte_off);
-    const block_start = std.mem.readInt(u64, blocks_bytes[b_idx..][0..8], .little);
-    const block_end = std.mem.readInt(u64, blocks_bytes[b_idx + 8 ..][0..8], .little);
-    if (block_end < block_start or block_end > meta.payload_bytes) return null;
+    const b: u64 = r / block_rows;
+    const at = std.math.mul(u64, b, block_record_bytes) catch return null;
+    if (at + 2 * block_record_bytes > blocks_bytes.len) return null;
+    const i: usize = @intCast(at);
+    return groupFromRecords(meta, blocks_bytes[i..][0 .. 2 * block_record_bytes], r);
+}
 
-    var delta_sum: u64 = 0;
-    var row_delta: u32 = 0;
-    if (meta.len_elem_bytes == 1) {
-        const l_start: usize = @intCast(base_r);
-        if (l_start + k >= lens_bytes.len) return null;
-        for (lens_bytes[l_start .. l_start + k]) |d| delta_sum += d;
-        row_delta = lens_bytes[l_start + k];
-    } else {
-        const l_start_u64 = std.math.mul(u64, base_r, 2) catch return null;
-        const l_end_u64 = l_start_u64 + @as(u64, k + 1) * 2;
-        if (l_end_u64 > lens_bytes.len) return null;
-        const l_start: usize = @intCast(l_start_u64);
-        for (0..k) |j| {
-            delta_sum += std.mem.readInt(u16, lens_bytes[l_start + j * 2 ..][0..2], .little);
+/// `recs`: row `r`'s block record followed by the next one.
+pub fn groupFromRecords(meta: *const Meta, recs: *const [2 * block_record_bytes]u8, r: u64) ?GroupSpan {
+    if (r >= meta.rows) return null;
+    const cur = readRecord(recs[0..block_record_bytes]);
+    const next = readRecord(recs[block_record_bytes..]);
+    if (next.start < cur.start or next.start > meta.payload_bytes) return null;
+    const block_len = next.start - cur.start;
+    const g: usize = @intCast((r % block_rows) / group_rows);
+    const lo: u64 = if (g == 0) 0 else cur.offs[g - 1];
+    const hi: u64 = if (g + 1 < groups_per_block) cur.offs[g] else block_len;
+    if (lo > hi or hi > block_len) return null;
+    const len = hi - lo;
+    if (len > maxGroupBytes(meta)) return null;
+    return .{ .off = cur.start + lo, .len = @intCast(len), .k = @intCast(r % group_rows), .n = groupLen(meta.rows, r) };
+}
+
+/// The most bytes one group takes: `group_rows` raw rows behind their length bytes.
+pub fn maxGroupBytes(meta: *const Meta) usize {
+    return group_rows * (@as(usize, meta.len_elem_bytes) + meta.rawRowBytes());
+}
+
+/// The most bytes one block takes.
+pub fn maxBlockBytes(meta: *const Meta) usize {
+    return groups_per_block * maxGroupBytes(meta);
+}
+
+fn lenDelta(meta: *const Meta, hdr: []const u8, j: usize) u32 {
+    return if (meta.len_elem_bytes == 1) hdr[j] else std.mem.readInt(u16, hdr[j * 2 ..][0..2], .little);
+}
+
+/// Row `k` of a group's bytes (`n` rows), or null when the bytes do not hold it.
+pub fn rowInGroup(meta: *const Meta, group: []const u8, k: u32, n: u32) ?[]const u8 {
+    if (k >= n or n > group_rows) return null;
+    const hdr_len = @as(usize, n) * meta.len_elem_bytes;
+    if (group.len < hdr_len) return null;
+    const hdr = group[0..hdr_len];
+    var off: usize = hdr_len;
+    for (0..k) |j| off += @as(usize, meta.min_row_bytes) + lenDelta(meta, hdr, j);
+    const len: usize = @as(usize, meta.min_row_bytes) + lenDelta(meta, hdr, k);
+    if (len > meta.rawRowBytes() or off + len > group.len) return null;
+    return group[off..][0..len];
+}
+
+/// Lays one block's encoded rows (`rows.len <= block_rows`) out as groups in `out` (at least
+/// `maxBlockBytes`) and returns its length and the record's group offsets. Every row is at least
+/// `min_row_bytes` and at most `rawRowBytes`.
+pub fn packBlock(meta: *const Meta, rows: []const []const u8, out: []u8) struct { len: usize, offs: [3]u32 } {
+    std.debug.assert(rows.len > 0 and rows.len <= block_rows);
+    const le: usize = meta.len_elem_bytes;
+    var offs: [3]u32 = undefined;
+    var at: usize = 0;
+    var g: usize = 0;
+    while (g < groups_per_block) : (g += 1) {
+        if (g > 0) offs[g - 1] = @intCast(at);
+        const lo = g * group_rows;
+        if (lo >= rows.len) continue;
+        const grp = rows[lo..@min(rows.len, lo + group_rows)];
+        for (grp, 0..) |row, j| {
+            const d: u16 = @intCast(row.len - meta.min_row_bytes);
+            if (le == 1) out[at + j] = @intCast(d) else std.mem.writeInt(u16, out[at + j * 2 ..][0..2], d, .little);
         }
-        row_delta = std.mem.readInt(u16, lens_bytes[l_start + k * 2 ..][0..2], .little);
+        at += grp.len * le;
+        for (grp) |row| {
+            @memcpy(out[at..][0..row.len], row);
+            at += row.len;
+        }
     }
+    return .{ .len = at, .offs = offs };
+}
 
-    const row_len: u32 = @as(u32, meta.min_row_bytes) + row_delta;
-    if (row_len > meta.rawRowBytes()) return null;
-    const rel_off = @as(u64, k) * meta.min_row_bytes + delta_sum;
-    const row_off = std.math.add(u64, block_start, rel_off) catch return null;
-    const row_end = std.math.add(u64, row_off, row_len) catch return null;
-    if (row_end > block_end) return null;
-    return .{ .off = row_off, .len = row_len };
+/// Splits one block's bytes (as `packBlock` laid them out for `n_rows` rows) back into its rows,
+/// accepting only an exact tiling of `block`.
+pub fn unpackBlock(meta: *const Meta, block: []const u8, offs: [3]u32, n_rows: usize, out: [][]const u8) bool {
+    if (n_rows == 0 or n_rows > block_rows or out.len < n_rows) return false;
+    var at: usize = 0;
+    var g: usize = 0;
+    while (g < groups_per_block) : (g += 1) {
+        if (g > 0 and offs[g - 1] != at) return false;
+        const lo = g * group_rows;
+        if (lo >= n_rows) continue;
+        const n: u32 = @intCast(@min(n_rows - lo, group_rows));
+        const hi: usize = if (g + 1 < groups_per_block and lo + group_rows < n_rows) offs[g] else block.len;
+        if (hi < at or hi > block.len) return false;
+        const grp = block[at..hi];
+        var used: usize = @as(usize, n) * meta.len_elem_bytes;
+        for (0..n) |j| {
+            const row = rowInGroup(meta, grp, @intCast(j), n) orelse return false;
+            out[lo + j] = row;
+            used += row.len;
+        }
+        if (used != grp.len) return false;
+        at = hi;
+    }
+    return at == block.len;
 }
 
 const testing = std.testing;
@@ -885,32 +984,43 @@ test "engram codec: skewed MXFP8 rows compress losslessly and round-trip bit-exa
     const dec = try RowDecoder.init(decoded_meta);
 
     const n_blocks: usize = @intCast(Meta.blockCount(rows));
-    var blocks_bytes = try testing.allocator.alloc(u8, (n_blocks + 1) * 8);
+    const blocks_bytes = try testing.allocator.alloc(u8, (n_blocks + 1) * block_record_bytes);
     defer testing.allocator.free(blocks_bytes);
-    var lens_bytes = try testing.allocator.alloc(u8, rows * decoded_meta.len_elem_bytes);
-    defer testing.allocator.free(lens_bytes);
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    const block_buf = try testing.allocator.alloc(u8, maxBlockBytes(&decoded_meta));
+    defer testing.allocator.free(block_buf);
+    var row_slices: [block_rows][]const u8 = undefined;
+    var p_off: usize = 0;
+    for (0..n_blocks) |bi| {
+        const lo = bi * block_rows;
+        const hi = @min(rows, lo + block_rows);
+        for (lo..hi) |r| {
+            row_slices[r - lo] = payload.items[p_off..][0..row_lens[r]];
+            p_off += row_lens[r];
+        }
+        const pk = packBlock(&decoded_meta, row_slices[0 .. hi - lo], block_buf);
+        writeRecord(blocks_bytes[bi * block_record_bytes ..][0..block_record_bytes], data.items.len, pk.offs);
+        try data.appendSlice(testing.allocator, block_buf[0..pk.len]);
 
-    var cur_off: u64 = 0;
-    for (0..rows) |r| {
-        if (r % block_rows == 0) {
-            std.mem.writeInt(u64, blocks_bytes[(r / block_rows) * 8 ..][0..8], cur_off, .little);
-        }
-        const delta: u16 = row_lens[r] - min_len;
-        if (decoded_meta.len_elem_bytes == 1) {
-            lens_bytes[r] = @intCast(delta);
-        } else {
-            std.mem.writeInt(u16, lens_bytes[r * 2 ..][0..2], delta, .little);
-        }
-        cur_off += row_lens[r];
+        var back: [block_rows][]const u8 = undefined;
+        try testing.expect(unpackBlock(&decoded_meta, block_buf[0..pk.len], pk.offs, hi - lo, &back));
+        for (lo..hi) |r| try testing.expectEqualSlices(u8, row_slices[r - lo], back[r - lo]);
+        try testing.expect(!unpackBlock(&decoded_meta, block_buf[0 .. pk.len - 1], pk.offs, hi - lo, &back));
     }
-    std.mem.writeInt(u64, blocks_bytes[n_blocks * 8 ..][0..8], cur_off, .little);
+    var dm = decoded_meta;
+    dm.payload_bytes = data.items.len;
+    writeRecord(blocks_bytes[n_blocks * block_record_bytes ..][0..block_record_bytes], data.items.len, .{ 0, 0, 0 });
+    // One length byte per row is the whole index overhead the data carries.
+    try testing.expectEqual(payload.items.len + rows * dm.len_elem_bytes, data.items.len);
 
     var got_w: [head_dim]u8 = undefined;
     var got_s: [sdim]u8 = undefined;
     var got_s_only: [sdim]u8 = undefined;
     for (0..rows) |r| {
-        const span = locateRowMapped(&decoded_meta, blocks_bytes, lens_bytes, r).?;
-        const slice = payload.items[@intCast(span.off)..][0..span.len];
+        const gs = locateGroup(&dm, blocks_bytes, r).?;
+        try testing.expect(gs.len <= maxGroupBytes(&dm));
+        const slice = rowInGroup(&dm, data.items[@intCast(gs.off)..][0..gs.len], gs.k, gs.n).?;
         try testing.expect(dec.decodeRow(slice, &got_w, &got_s));
         try testing.expectEqualSlices(u8, raw_w[r * head_dim ..][0..head_dim], &got_w);
         try testing.expectEqualSlices(u8, raw_s[r * sdim ..][0..sdim], &got_s);
@@ -922,7 +1032,10 @@ test "engram codec: skewed MXFP8 rows compress losslessly and round-trip bit-exa
         try testing.expect(dec.decodeRow(slice, &got_w, null));
         try testing.expectEqualSlices(u8, raw_w[r * head_dim ..][0..head_dim], &got_w);
     }
-    try testing.expect(locateRowMapped(&decoded_meta, blocks_bytes, lens_bytes, rows) == null);
+    try testing.expect(locateGroup(&dm, blocks_bytes, rows) == null);
+    // A sentinel past the payload is refused.
+    writeRecord(blocks_bytes[n_blocks * block_record_bytes ..][0..block_record_bytes], data.items.len + 1, .{ 0, 0, 0 });
+    try testing.expect(locateGroup(&dm, blocks_bytes, rows - 1) == null);
 }
 
 test "engram codec: BF16 plane-split and adversarial uniform noise round-trip bit-exactly with raw escape" {

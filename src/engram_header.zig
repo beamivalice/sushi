@@ -1,14 +1,14 @@
 //! Pure header parser and file validator for lossless compressed `engram_table.bin` files
-//! (safetensors container with `__metadata__.format == "sushi-engram-v1"` holding one or more
-//! per-row compressed `<weight_name>.{meta,blocks,lens,data}` table quartets). Links no MLX.
+//! (safetensors container with `__metadata__.format == "sushi-engram-v2"` holding one or more
+//! per-row compressed `<weight_name>.{meta,blocks,data}` table triples). Links no MLX.
 const std = @import("std");
 const posix = std.posix;
 const io_util = @import("io_util.zig");
 const codec = @import("engram_codec.zig");
 
 pub const file_name = "engram_table.bin";
-pub const format_name = "sushi-engram-v1";
-pub const codec_name = "huff12-row-v1";
+pub const format_name = "sushi-engram-v2";
+pub const codec_name = "huff12-group16-v2";
 
 /// Caps header allocation during `pack_state` scans while comfortably covering multi-table headers.
 pub const MAX_HEADER_BYTES: u64 = 256 << 10;
@@ -32,8 +32,6 @@ pub const TableEntry = struct {
     meta_off: u64,
     blocks_off: u64,
     blocks_len: u64,
-    lens_off: u64,
-    lens_len: u64,
     data_off: u64,
     data_len: u64,
 };
@@ -84,7 +82,7 @@ fn validateMetadata(obj: std.json.ObjectMap) !void {
     }
 }
 
-fn resolveQuartet(
+fn resolveTriple(
     a: std.mem.Allocator,
     obj: std.json.ObjectMap,
     weight_name: []const u8,
@@ -94,28 +92,23 @@ fn resolveQuartet(
 ) !TableEntry {
     const meta_key = try std.fmt.allocPrint(a, "{s}.meta", .{weight_name});
     const blocks_key = try std.fmt.allocPrint(a, "{s}.blocks", .{weight_name});
-    const lens_key = try std.fmt.allocPrint(a, "{s}.lens", .{weight_name});
     const data_key = try std.fmt.allocPrint(a, "{s}.data", .{weight_name});
 
     const r_meta = try headerRegion1D(obj, meta_key, "U8", 1, file_size, data_off);
     if (r_meta.rows != codec.meta_bytes) return error.EngramTableHeader;
     const meta = try codec.Meta.decode(meta_bytes_slice);
 
-    const want_blocks = (codec.Meta.blockCount(meta.rows) + 1);
+    // `.blocks`: one 16-byte record (two `u64`s) per block plus a sentinel.
+    const want_words = 2 * (codec.Meta.blockCount(meta.rows) + 1);
     const r_blocks = headerRegion1D(obj, blocks_key, "U64", 8, file_size, data_off) catch |err|
         return if (err == error.EngramTableMissing) error.EngramTableHeader else err;
-    if (r_blocks.rows != want_blocks) return error.EngramTableHeader;
-
-    const lens_dtype = if (meta.len_elem_bytes == 1) "U8" else "U16";
-    const r_lens = headerRegion1D(obj, lens_key, lens_dtype, meta.len_elem_bytes, file_size, data_off) catch |err|
-        return if (err == error.EngramTableMissing) error.EngramTableHeader else err;
-    if (r_lens.rows != meta.rows) return error.EngramTableHeader;
+    if (r_blocks.rows != want_words) return error.EngramTableHeader;
 
     const r_data = headerRegion1D(obj, data_key, "U8", 1, file_size, data_off) catch |err|
         return if (err == error.EngramTableMissing) error.EngramTableHeader else err;
     if (r_data.rows != meta.payload_bytes) return error.EngramTableHeader;
 
-    const regs = [_]Region{ r_meta, r_blocks, r_lens, r_data };
+    const regs = [_]Region{ r_meta, r_blocks, r_data };
     for (0..regs.len) |i| {
         for (i + 1..regs.len) |j| {
             if (regs[i].overlaps(regs[j])) return error.EngramTableHeader;
@@ -127,8 +120,6 @@ fn resolveQuartet(
         .meta_off = data_off + r_meta.start,
         .blocks_off = data_off + r_blocks.start,
         .blocks_len = r_blocks.len(),
-        .lens_off = data_off + r_lens.start,
-        .lens_len = r_lens.len(),
         .data_off = data_off + r_data.start,
         .data_len = r_data.len(),
     };
@@ -141,7 +132,7 @@ fn readExactFd(fd: c_int, dst: []u8, off: u64) !void {
     };
 }
 
-/// Resolves and validates `<weight_name>.{meta,blocks,lens,data}` inside an open `engram_table.bin` descriptor.
+/// Resolves and validates `<weight_name>.{meta,blocks,data}` inside an open `engram_table.bin` descriptor.
 pub fn locateTableFd(
     allocator: std.mem.Allocator,
     fd: c_int,
@@ -172,7 +163,7 @@ pub fn locateTableFd(
     if (r_meta.rows != codec.meta_bytes) return error.EngramTableHeader;
     var meta_raw: [codec.meta_bytes]u8 = undefined;
     try readExactFd(fd, &meta_raw, data_off + r_meta.start);
-    return resolveQuartet(a, obj, weight_name, &meta_raw, file_size, data_off);
+    return resolveTriple(a, obj, weight_name, &meta_raw, file_size, data_off);
 }
 
 const table_open_flags: posix.O = .{
@@ -217,8 +208,8 @@ pub fn readPackRevision(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Di
 }
 
 /// Validates an `engram_table.bin` file (following symlinks without blocking on FIFOs/devices):
-/// checks the safetensors header, `__metadata__`, every `<weight_name>.{meta,blocks,lens,data}`
-/// quartet, non-overlap across the entire file, and each `.meta` descriptor + Huffman Kraft sums.
+/// checks the safetensors header, `__metadata__`, every `<weight_name>.{meta,blocks,data}`
+/// triple, non-overlap across the entire file, and each `.meta` descriptor + Huffman Kraft sums.
 pub fn validateFile(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, sub_path: []const u8) !usize {
     const fd = try posix.openat(dir.handle, sub_path, table_open_flags, 0);
     var file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
@@ -272,17 +263,16 @@ pub fn validateFile(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, s
         var meta_raw: [codec.meta_bytes]u8 = undefined;
         if (try file.readPositionalAll(io, &meta_raw, data_off + r_meta.start) != meta_raw.len)
             return error.EngramTableTruncated;
-        const entry = try resolveQuartet(a, obj, base, &meta_raw, size, data_off);
+        const entry = try resolveTriple(a, obj, base, &meta_raw, size, data_off);
         _ = try codec.RowDecoder.init(entry.meta);
         try all_regions.appendSlice(a, &.{
             .{ .rows = codec.meta_bytes, .start = entry.meta_off - data_off, .end = entry.meta_off - data_off + codec.meta_bytes },
             .{ .rows = 0, .start = entry.blocks_off - data_off, .end = entry.blocks_off - data_off + entry.blocks_len },
-            .{ .rows = 0, .start = entry.lens_off - data_off, .end = entry.lens_off - data_off + entry.lens_len },
             .{ .rows = 0, .start = entry.data_off - data_off, .end = entry.data_off - data_off + entry.data_len },
         });
         tables += 1;
     }
-    if (tables == 0 or non_meta_keys != tables * 4 or pad_keys > tables) return error.EngramTableHeader;
+    if (tables == 0 or non_meta_keys != tables * 3 or pad_keys > tables) return error.EngramTableHeader;
 
     std.mem.sort(Region, all_regions.items, {}, struct {
         fn lt(_: void, x: Region, y: Region) bool {
@@ -310,7 +300,7 @@ fn writeSyntheticFile(dir: std.Io.Dir, sub_path: []const u8, truncate_by: usize)
         .mode1 = .const_byte,
         .scale_uniform_flag = false,
         .raw_bytes = 4 * 66,
-        .payload_bytes = 8,
+        .payload_bytes = 12,
         .code_lens_0 = blk: {
             var a: [256]u8 = @splat(0);
             a[0] = 0x38;
@@ -327,19 +317,18 @@ fn writeSyntheticFile(dir: std.Io.Dir, sub_path: []const u8, truncate_by: usize)
 
     const hdr =
         "{\"__metadata\":{\"format\":\"nope\"}}"[0..0] ++
-        "{\"__metadata__\":{\"format\":\"sushi-engram-v1\",\"codec\":\"huff12-row-v1\"}," ++
+        "{\"__metadata__\":{\"format\":\"sushi-engram-v2\",\"codec\":\"huff12-group16-v2\"}," ++
         "\"layers.1.engram.embed.weight.meta\":{\"dtype\":\"U8\",\"shape\":[560],\"data_offsets\":[0,560]}," ++
-        "\"layers.1.engram.embed.weight.blocks\":{\"dtype\":\"U64\",\"shape\":[2],\"data_offsets\":[560,576]}," ++
-        "\"layers.1.engram.embed.weight.lens\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[576,580]}," ++
-        "\"layers.1.engram.embed.weight.data\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[580,588]}}";
+        "\"layers.1.engram.embed.weight.blocks\":{\"dtype\":\"U64\",\"shape\":[4],\"data_offsets\":[560,592]}," ++
+        "\"layers.1.engram.embed.weight.data\":{\"dtype\":\"U8\",\"shape\":[12],\"data_offsets\":[592,604]}}";
 
-    var buf: [8 + hdr.len + 588]u8 = @splat(0);
+    var buf: [8 + hdr.len + 604]u8 = @splat(0);
     std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
     @memcpy(buf[8..][0..hdr.len], hdr);
     const data = buf[8 + hdr.len ..];
     @memcpy(data[0..560], &meta_raw);
-    std.mem.writeInt(u64, data[560..568], 0, .little);
-    std.mem.writeInt(u64, data[568..576], 8, .little);
+    codec.writeRecord(data[560..576], 0, .{ 12, 12, 12 });
+    codec.writeRecord(data[576..592], 12, .{ 0, 0, 0 });
     try dir.writeFile(testing.io, .{ .sub_path = sub_path, .data = buf[0 .. buf.len - truncate_by] });
 }
 

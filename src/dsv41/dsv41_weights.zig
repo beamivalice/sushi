@@ -2678,13 +2678,18 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
         }
     }
     const rows = if (mapped_tables == e.n) 0 else plan.cache_rows_per_table;
+    // A compressed table's row index lives in RAM (16 bytes per 64 rows).
+    var index_bytes: u64 = 0;
+    for (engrams[0..opened]) |*eg| if (eg.table.compressed) |ct| {
+        index_bytes +|= ct.indexBytes();
+    };
     var label: [96]u8 = undefined;
     const opts = policy.options;
     var source_buf: [48]u8 = undefined;
     const config_source = if (opts.rows_source == opts.scales_source) @tagName(opts.rows_source) else std.fmt.bufPrint(&source_buf, "rows:{s},scales:{s}", .{ @tagName(opts.rows_source), @tagName(opts.scales_source) }) catch unreachable;
     log.info("[engram] {d} table(s): total={d:.2} GB RAM (row_cache={s}, scan-resist=2hit; e8m0 scales={s}, {d:.2} GB; io={s}, threads={d}; config={s}, tune via --engram-cache-rows / --engram-resident-scales or WebUI Advanced)\n", .{
         e.n,
-        @as(f64, @floatFromInt(row_cache_bytes +| scales_resident_bytes)) / 1e9,
+        @as(f64, @floatFromInt(row_cache_bytes +| scales_resident_bytes +| index_bytes)) / 1e9,
         engram_store.cacheLabel(&label, rows, row_cache_bytes),
         if (tables_with_resident_scales == e.n and e.n > 0) "packed RAM" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
         @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,

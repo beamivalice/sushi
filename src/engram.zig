@@ -383,28 +383,25 @@ pub const CompressedTable = struct {
     refs: std.atomic.Value(u32) = .init(1),
     entry: engram_header.TableEntry,
     decoder: engram_codec.RowDecoder,
-    /// Read-only `MAP_SHARED` mapping of `[blocks_off .. lens_end]` (0 wired/dirty RAM; falls back to `pread`).
-    index_map: ?engram_store.MappedSlice = null,
-    map_file_base: u64 = 0,
+    /// `.blocks` read into RAM at open (16 bytes per 64 rows), so locating a row costs no I/O;
+    /// null when it could not be read, and rows then read their two records from the file.
+    index: ?[]u8 = null,
 
     fn create(gpa: std.mem.Allocator, fd: c_int, entry: engram_header.TableEntry) !*CompressedTable {
         const dec = try engram_codec.RowDecoder.init(entry.meta);
         const self = try gpa.create(CompressedTable);
         self.* = .{ .gpa = gpa, .entry = entry, .decoder = dec };
-        if (engram_store.mmap_supported and fd >= 0) {
-            const lo = @min(entry.blocks_off, entry.lens_off);
-            const hi = @max(entry.blocks_off + entry.blocks_len, entry.lens_off + entry.lens_len);
-            const page_sz: u64 = std.heap.pageSize();
-            const base = lo - (lo % page_sz);
-            if (std.math.cast(usize, hi - base)) |ml| if (ml > 0) {
-                if (std.posix.mmap(null, ml, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, @intCast(base))) |m| {
-                    engram_store.adviseRandomMapped(m);
-                    self.index_map = m;
-                    self.map_file_base = base;
-                } else |_| {}
-            };
-        }
+        if (fd >= 0) if (std.math.cast(usize, entry.blocks_len)) |n| if (n > 0) {
+            if (gpa.alloc(u8, n)) |buf| {
+                if (preadAll(fd, buf, entry.blocks_off)) self.index = buf else gpa.free(buf);
+            } else |_| {}
+        };
         return self;
+    }
+
+    /// Bytes the in-RAM index holds.
+    pub fn indexBytes(self: *const CompressedTable) u64 {
+        return if (self.index) |ix| ix.len else 0;
     }
 
     pub fn retain(self: *CompressedTable) void {
@@ -416,58 +413,30 @@ pub const CompressedTable = struct {
         const prev = self.refs.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
         if (prev == 1) {
-            if (self.index_map) |m| std.posix.munmap(m);
             const gpa = self.gpa;
+            if (self.index) |ix| gpa.free(ix);
             gpa.destroy(self);
         }
     }
 
-    fn locateRow(self: *const CompressedTable, fd: c_int, whole_map: ?engram_store.MappedSlice, r: u64) ?engram_codec.RowSpan {
+    /// Row `r`'s group in `.data`: from the in-RAM index, else `whole_map`, else two records read from `fd`.
+    fn locateGroup(self: *const CompressedTable, fd: c_int, whole_map: ?engram_store.MappedSlice, r: u64) ?engram_codec.GroupSpan {
         const e = &self.entry;
+        const hook_on = if (comptime builtin.is_test) engram_store.test_hooks.pread_fn != null else false;
+        if (!hook_on) if (self.index) |ix| return engram_codec.locateGroup(&e.meta, ix, r);
         if (whole_map) |m| {
             const b = engram_store.mappedSlice(m, e.blocks_off, 0, @intCast(e.blocks_len)) orelse return null;
-            const l = engram_store.mappedSlice(m, e.lens_off, 0, @intCast(e.lens_len)) orelse return null;
-            return engram_codec.locateRowMapped(&e.meta, b, l, r);
+            return engram_codec.locateGroup(&e.meta, b, r);
         }
-        const hook_on = if (comptime builtin.is_test) engram_store.test_hooks.pread_fn != null else false;
-        if (!hook_on) if (self.index_map) |im| {
-            const b_rel: usize = @intCast(e.blocks_off - self.map_file_base);
-            const l_rel: usize = @intCast(e.lens_off - self.map_file_base);
-            const b_len: usize = @intCast(e.blocks_len);
-            const l_len: usize = @intCast(e.lens_len);
-            if (b_rel + b_len <= im.len and l_rel + l_len <= im.len) {
-                return engram_codec.locateRowMapped(&e.meta, im[b_rel..][0..b_len], im[l_rel..][0..l_len], r);
-            }
-        };
         if (r >= e.meta.rows) return null;
-        const g: u64 = r / engram_codec.block_rows;
-        const k: usize = @intCast(r % engram_codec.block_rows);
-        const base_r: u64 = g * engram_codec.block_rows;
-        var bpair: [16]u8 = undefined;
-        if (!preadAll(fd, &bpair, e.blocks_off + g * 8)) return null;
-        const block_start = std.mem.readInt(u64, bpair[0..8], .little);
-        const block_end = std.mem.readInt(u64, bpair[8..16], .little);
-        if (block_end < block_start or block_end > e.meta.payload_bytes) return null;
-        const le: usize = e.meta.len_elem_bytes;
-        var lbuf: [engram_codec.block_rows * 2]u8 = undefined;
-        const need_l = (k + 1) * le;
-        if (!preadAll(fd, lbuf[0..need_l], e.lens_off + base_r * le)) return null;
-        var delta_sum: u64 = 0;
-        var row_delta: u32 = 0;
-        if (le == 1) {
-            for (lbuf[0..k]) |d| delta_sum += d;
-            row_delta = lbuf[k];
-        } else {
-            for (0..k) |j| delta_sum += std.mem.readInt(u16, lbuf[j * 2 ..][0..2], .little);
-            row_delta = std.mem.readInt(u16, lbuf[k * 2 ..][0..2], .little);
-        }
-        const row_len: u32 = @as(u32, e.meta.min_row_bytes) + row_delta;
-        if (row_len > e.meta.rawRowBytes()) return null;
-        const row_off = std.math.add(u64, block_start, @as(u64, k) * e.meta.min_row_bytes + delta_sum) catch return null;
-        if ((std.math.add(u64, row_off, row_len) catch return null) > block_end) return null;
-        return .{ .off = row_off, .len = row_len };
+        const at = std.math.mul(u64, r / engram_codec.block_rows, engram_codec.block_record_bytes) catch return null;
+        if (at + 2 * engram_codec.block_record_bytes > e.blocks_len) return null;
+        var recs: [2 * engram_codec.block_record_bytes]u8 = undefined;
+        if (!preadAll(fd, &recs, e.blocks_off + at)) return null;
+        return engram_codec.groupFromRecords(&e.meta, &recs, r);
     }
 };
+
 pub const RowCache = engram_store.RowCache;
 pub const ReadPool = engram_store.ReadPool;
 pub const PoolCore = engram_store.PoolCore;
@@ -773,7 +742,8 @@ pub const Table = struct {
         if (self.compressed) |ct| {
             const raw_row: usize = @intCast(ct.entry.meta.rawRowBytes());
             const batch_cap: usize = 512;
-            const scratch = try gpa.alloc(u8, batch_cap * @max(raw_row, 1));
+            // A span of `batch_cap` rows also covers the rest of its first and last groups and their length bytes.
+            const scratch = try gpa.alloc(u8, (batch_cap + 2 * engram_codec.group_rows) * (@max(raw_row, 1) + 2));
             defer gpa.free(scratch);
             const Ctx = struct {
                 fd: c_int,
@@ -790,33 +760,22 @@ pub const Table = struct {
                         const sub = @min(count - done, c.batch_cap);
                         const r0: u64 = @intCast(start_row + done);
                         const r_last: u64 = r0 + sub - 1;
-                        const sp0 = c.ct.locateRow(c.fd, c.whole_map, r0) orelse return error.InvalidScaleRead;
-                        const sp_last = c.ct.locateRow(c.fd, c.whole_map, r_last) orelse return error.InvalidScaleRead;
-                        const span_end = std.math.add(u64, sp_last.off, sp_last.len) catch return error.InvalidScaleRead;
-                        if (span_end >= sp0.off and span_end - sp0.off <= c.scratch.len) {
-                            const span_len: usize = @intCast(span_end - sp0.off);
-                            const abs_off = std.math.add(u64, c.ct.entry.data_off, sp0.off) catch return error.InvalidScaleRead;
-                            if (span_len > 0 and !preadAll(c.fd, c.scratch[0..span_len], abs_off))
+                        const g0 = c.ct.locateGroup(c.fd, c.whole_map, r0) orelse return error.InvalidScaleRead;
+                        const g_last = c.ct.locateGroup(c.fd, c.whole_map, r_last) orelse return error.InvalidScaleRead;
+                        const span_end = std.math.add(u64, g_last.off, g_last.len) catch return error.InvalidScaleRead;
+                        if (span_end < g0.off or span_end - g0.off > c.scratch.len) return error.InvalidScaleRead;
+                        const span_len: usize = @intCast(span_end - g0.off);
+                        const abs_off = std.math.add(u64, c.ct.entry.data_off, g0.off) catch return error.InvalidScaleRead;
+                        if (span_len > 0 and !preadAll(c.fd, c.scratch[0..span_len], abs_off))
+                            return error.InvalidScaleRead;
+                        const meta = &c.ct.entry.meta;
+                        for (0..sub) |j| {
+                            const gs = c.ct.locateGroup(c.fd, c.whole_map, r0 + j) orelse return error.InvalidScaleRead;
+                            if (gs.off < g0.off or gs.off - g0.off + gs.len > span_len) return error.InvalidScaleRead;
+                            const grp = c.scratch[@intCast(gs.off - g0.off)..][0..gs.len];
+                            const comp = engram_codec.rowInGroup(meta, grp, gs.k, gs.n) orelse return error.InvalidScaleRead;
+                            if (!c.ct.decoder.decodeScalesOnly(comp, dst[(done + j) * c.sdim ..][0..c.sdim]))
                                 return error.InvalidScaleRead;
-                            for (0..sub) |j| {
-                                const sp = if (j == 0) sp0 else if (j + 1 == sub) sp_last else (c.ct.locateRow(c.fd, c.whole_map, r0 + j) orelse return error.InvalidScaleRead);
-                                if (sp.off < sp0.off) return error.InvalidScaleRead;
-                                const rel = sp.off - sp0.off;
-                                if (rel + sp.len > span_len) return error.InvalidScaleRead;
-                                const comp = c.scratch[@intCast(rel)..][0..sp.len];
-                                if (!c.ct.decoder.decodeScalesOnly(comp, dst[(done + j) * c.sdim ..][0..c.sdim]))
-                                    return error.InvalidScaleRead;
-                            }
-                        } else {
-                            for (0..sub) |j| {
-                                const sp = c.ct.locateRow(c.fd, c.whole_map, r0 + j) orelse return error.InvalidScaleRead;
-                                if (sp.len > c.scratch.len) return error.InvalidScaleRead;
-                                const abs_off = std.math.add(u64, c.ct.entry.data_off, sp.off) catch return error.InvalidScaleRead;
-                                if (sp.len > 0 and !preadAll(c.fd, c.scratch[0..sp.len], abs_off))
-                                    return error.InvalidScaleRead;
-                                if (!c.ct.decoder.decodeScalesOnly(c.scratch[0..sp.len], dst[(done + j) * c.sdim ..][0..c.sdim]))
-                                    return error.InvalidScaleRead;
-                            }
                         }
                         done += sub;
                     }
@@ -846,7 +805,7 @@ pub const Table = struct {
     /// Bytes the warm / page-cache eligibility must cover: every weight row plus every scale row.
     pub fn tableBytes(self: *const Table) u64 {
         if (self.compressed) |ct| {
-            return ct.entry.blocks_len +| ct.entry.lens_len +| ct.entry.data_len;
+            return ct.entry.blocks_len +| ct.entry.data_len;
         }
         return self.rows *| @as(u64, self.w_row) +| self.rows *| @as(u64, self.sdim);
     }
@@ -956,8 +915,7 @@ pub const Table = struct {
         if (self.compressed) |ct| {
             return switch (i) {
                 0 => .{ .off = ct.entry.blocks_off, .len = ct.entry.blocks_len },
-                1 => .{ .off = ct.entry.lens_off, .len = ct.entry.lens_len },
-                2 => .{ .off = ct.entry.data_off, .len = ct.entry.data_len },
+                1 => .{ .off = ct.entry.data_off, .len = ct.entry.data_len },
                 else => null,
             };
         }
@@ -1888,15 +1846,19 @@ pub const Table = struct {
                         self.bad.store(true, .release);
                         return false;
                     }
-                    const sp = ct.locateRow(self.fd, map, r) orelse {
+                    const gs = ct.locateGroup(self.fd, map, r) orelse {
                         self.bad.store(true, .release);
                         return false;
                     };
-                    const abs_off = std.math.add(u64, ct.entry.data_off, sp.off) catch {
+                    const abs_off = std.math.add(u64, ct.entry.data_off, gs.off) catch {
                         self.bad.store(true, .release);
                         return false;
                     };
-                    const comp = engram_store.mappedSlice(map, abs_off, 0, sp.len) orelse {
+                    const grp = engram_store.mappedSlice(map, abs_off, 0, gs.len) orelse {
+                        self.bad.store(true, .release);
+                        return false;
+                    };
+                    const comp = engram_codec.rowInGroup(&ct.entry.meta, grp, gs.k, gs.n) orelse {
                         self.bad.store(true, .release);
                         return false;
                     };
@@ -1953,14 +1915,16 @@ pub const Table = struct {
             var op_idx: usize = 0;
             var j = lo;
             if (self.compressed) |ct| {
-                const raw_row: usize = @intCast(ct.entry.meta.rawRowBytes());
-                var stack_comp: [4096]u8 = undefined;
-                const heap_comp: ?[]u8 = if (raw_row > stack_comp.len) (std.heap.page_allocator.alloc(u8, raw_row) catch {
+                // One read takes a row's whole group; rows of the group just read (ids arrive sorted) reuse it.
+                const group_max = engram_codec.maxGroupBytes(&ct.entry.meta);
+                var stack_comp: [8192]u8 = undefined;
+                const heap_comp: ?[]u8 = if (group_max > stack_comp.len) (std.heap.page_allocator.alloc(u8, group_max) catch {
                     self.bad.store(true, .release);
                     return false;
                 }) else null;
                 defer if (heap_comp) |hc| std.heap.page_allocator.free(hc);
-                const comp_buf = if (heap_comp) |hc| hc else stack_comp[0..raw_row];
+                const comp_buf = if (heap_comp) |hc| hc else stack_comp[0..group_max];
+                var held: ?u64 = null;
 
                 while (j < hi) : (j += 1) {
                     if (self.isStopped()) return false;
@@ -1970,25 +1934,32 @@ pub const Table = struct {
                         self.bad.store(true, .release);
                         return false;
                     }
-                    const sp = ct.locateRow(self.fd, null, r) orelse {
+                    const gs = ct.locateGroup(self.fd, null, r) orelse {
                         self.bad.store(true, .release);
                         return false;
                     };
-                    if (sp.len > comp_buf.len) {
+                    if (gs.len > comp_buf.len) {
                         self.bad.store(true, .release);
                         return false;
                     }
-                    const abs_off = std.math.add(u64, ct.entry.data_off, sp.off) catch {
+                    if (held != gs.off) {
+                        const abs_off = std.math.add(u64, ct.entry.data_off, gs.off) catch {
+                            self.bad.store(true, .release);
+                            return false;
+                        };
+                        if (!self.preadTracked(comp_buf[0..gs.len], abs_off, slot_idx, op_idx) or self.isStopped()) {
+                            self.bad.store(true, .release);
+                            return false;
+                        }
+                        op_idx += 1;
+                        held = gs.off;
+                    }
+                    const comp = engram_codec.rowInGroup(&ct.entry.meta, comp_buf[0..gs.len], gs.k, gs.n) orelse {
                         self.bad.store(true, .release);
                         return false;
                     };
-                    if (!self.preadTracked(comp_buf[0..sp.len], abs_off, slot_idx, op_idx) or self.isStopped()) {
-                        self.bad.store(true, .release);
-                        return false;
-                    }
-                    op_idx += 1;
                     const s_dst: ?[]u8 = if (sl > 0 and scales_ram == null) self.s[i * sl ..][0..sl] else null;
-                    if (!ct.decoder.decodeRow(comp_buf[0..sp.len], self.w[i * wl ..][0..wl], s_dst)) {
+                    if (!ct.decoder.decodeRow(comp, self.w[i * wl ..][0..wl], s_dst)) {
                         self.bad.store(true, .release);
                         return false;
                     }
@@ -5795,7 +5766,7 @@ fn buildCompressedContainerForTest(
     defer body.deinit(a);
     var hdr_json: std.ArrayList(u8) = .empty;
     defer hdr_json.deinit(a);
-    try hdr_json.appendSlice(a, "{\"__metadata__\":{\"format\":\"sushi-engram-v1\",\"codec\":\"huff12-row-v1\"}");
+    try hdr_json.appendSlice(a, "{\"__metadata__\":{\"format\":\"sushi-engram-v2\",\"codec\":\"huff12-group16-v2\"}");
 
     for (specs) |sp| {
         var hist0: [256]u64 = @splat(0);
@@ -5817,8 +5788,6 @@ fn buildCompressedContainerForTest(
         }
         var enc = try engram_codec.RowEncoder.fromHistograms(&hist0, &hist1, sp.rows, sp.head_dim, sp.sdim, sp.w_row, uni);
         const n_blocks: usize = @intCast(engram_codec.Meta.blockCount(sp.rows));
-        const blocks = try a.alloc(u64, n_blocks + 1);
-        defer a.free(blocks);
         const row_lens = try a.alloc(u16, sp.rows);
         defer a.free(row_lens);
         var payload: std.ArrayList(u8) = .empty;
@@ -5829,7 +5798,6 @@ fn buildCompressedContainerForTest(
         var min_len: u16 = @intCast(sp.w_row + sp.sdim);
         var max_len: u16 = 0;
         for (0..sp.rows) |r| {
-            if (r % engram_codec.block_rows == 0) blocks[r / engram_codec.block_rows] = payload.items.len;
             const wr = sp.w[r * sp.w_row ..][0..sp.w_row];
             const sr = if (sp.sdim > 0) sp.s[r * sp.sdim ..][0..sp.sdim] else &.{};
             const clen = enc.encodeRow(wr, sr, rbuf).len;
@@ -5838,10 +5806,30 @@ fn buildCompressedContainerForTest(
             max_len = @max(max_len, @as(u16, @intCast(clen)));
             try payload.appendSlice(a, rbuf[0..clen]);
         }
-        blocks[n_blocks] = payload.items.len;
         enc.meta.min_row_bytes = min_len;
         enc.meta.len_elem_bytes = if (max_len - min_len <= 255) 1 else 2;
-        enc.meta.payload_bytes = payload.items.len;
+
+        const recs = try a.alloc(u8, (n_blocks + 1) * engram_codec.block_record_bytes);
+        defer a.free(recs);
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(a);
+        const block_buf = try a.alloc(u8, engram_codec.maxBlockBytes(&enc.meta));
+        defer a.free(block_buf);
+        var slices: [engram_codec.block_rows][]const u8 = undefined;
+        var p_off: usize = 0;
+        for (0..n_blocks) |bi| {
+            const lo = bi * engram_codec.block_rows;
+            const hi = @min(sp.rows, lo + engram_codec.block_rows);
+            for (lo..hi) |r| {
+                slices[r - lo] = payload.items[p_off..][0..row_lens[r]];
+                p_off += row_lens[r];
+            }
+            const pk = engram_codec.packBlock(&enc.meta, slices[0 .. hi - lo], block_buf);
+            engram_codec.writeRecord(recs[bi * engram_codec.block_record_bytes ..][0..engram_codec.block_record_bytes], data.items.len, pk.offs);
+            try data.appendSlice(a, block_buf[0..pk.len]);
+        }
+        engram_codec.writeRecord(recs[n_blocks * engram_codec.block_record_bytes ..][0..engram_codec.block_record_bytes], data.items.len, .{ 0, 0, 0 });
+        enc.meta.payload_bytes = data.items.len;
 
         var meta_raw: [engram_codec.meta_bytes]u8 = undefined;
         enc.meta.encode(&meta_raw);
@@ -5850,43 +5838,22 @@ fn buildCompressedContainerForTest(
         const m_end = body.items.len;
 
         const b_start = body.items.len;
-        for (blocks) |bv| {
-            var tmp: [8]u8 = undefined;
-            std.mem.writeInt(u64, &tmp, bv, .little);
-            try body.appendSlice(a, &tmp);
-        }
+        try body.appendSlice(a, recs);
         const b_end = body.items.len;
 
-        const l_start = body.items.len;
-        for (row_lens) |rl| {
-            const d = rl - min_len;
-            if (enc.meta.len_elem_bytes == 1) {
-                try body.append(a, @intCast(d));
-            } else {
-                var tmp: [2]u8 = undefined;
-                std.mem.writeInt(u16, &tmp, d, .little);
-                try body.appendSlice(a, &tmp);
-            }
-        }
-        const l_end = body.items.len;
-
         const d_start = body.items.len;
-        try body.appendSlice(a, payload.items);
+        try body.appendSlice(a, data.items);
         const d_end = body.items.len;
 
-        const l_dt = if (enc.meta.len_elem_bytes == 1) "U8" else "U16";
         const piece = try std.fmt.allocPrint(
             a,
             ",\"{s}.meta\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}" ++
                 ",\"{s}.blocks\":{{\"dtype\":\"U64\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}" ++
-                ",\"{s}.lens\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}" ++
                 ",\"{s}.data\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}",
             .{
-                sp.name, engram_codec.meta_bytes, m_start,   m_end,
-                sp.name, blocks.len,              b_start,   b_end,
-                sp.name, l_dt,                    sp.rows,   l_start,
-                l_end,   sp.name,                 d_end - d_start, d_start,
-                d_end,
+                sp.name, engram_codec.meta_bytes, m_start,         m_end,
+                sp.name, recs.len / 8,            b_start,         b_end,
+                sp.name, d_end - d_start,         d_start,         d_end,
             },
         );
         defer a.free(piece);
@@ -6053,7 +6020,7 @@ test "engram: compressed engram_table.bin serves MXFP8 and BF16 bit-identically 
         try testing.expectEqualSlices(u32, want_bf_bits[0 .. 16 * bf16_dim], got_bf_bits[0 .. 16 * bf16_dim]);
     }
 
-    // 2. Stack-only pread locateRow path (`pread_fn` hook bypasses `index_map`).
+    // 2. Record-pread locateGroup path (`pread_fn` hook bypasses the in-RAM index).
     {
         const Passthrough = struct {
             fn pread(fd: c_int, dst: []u8, off: u64) bool {

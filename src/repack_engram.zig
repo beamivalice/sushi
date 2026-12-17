@@ -414,7 +414,7 @@ const VerifyCtx = struct {
         const meta = &self.entry.meta;
         const wl: usize = meta.w_row;
         const sl: usize = meta.sdim;
-        const le: usize = meta.len_elem_bytes;
+        const rec_bytes = codec.block_record_bytes;
 
         const w_out = std.heap.page_allocator.alloc(u8, batch_rows * wl) catch {
             self.latch(error.OutOfMemory);
@@ -427,17 +427,12 @@ const VerifyCtx = struct {
             return;
         }) else empty_so[0..];
         defer if (sl > 0) std.heap.page_allocator.free(s_out);
-        const lens_buf = std.heap.page_allocator.alloc(u8, batch_rows * le) catch {
-            self.latch(error.OutOfMemory);
-            return;
-        };
-        defer std.heap.page_allocator.free(lens_buf);
-        const blocks_buf = std.heap.page_allocator.alloc(u8, (batch_blocks + 1) * 8) catch {
+        const blocks_buf = std.heap.page_allocator.alloc(u8, (batch_blocks + 1) * rec_bytes) catch {
             self.latch(error.OutOfMemory);
             return;
         };
         defer std.heap.page_allocator.free(blocks_buf);
-        const comp_buf = std.heap.page_allocator.alloc(u8, batch_rows * (wl + sl)) catch {
+        const comp_buf = std.heap.page_allocator.alloc(u8, batch_blocks * codec.maxBlockBytes(meta)) catch {
             self.latch(error.OutOfMemory);
             return;
         };
@@ -456,19 +451,14 @@ const VerifyCtx = struct {
             const b0: u64 = r0 / codec.block_rows;
             const nblocks: usize = (nrows + codec.block_rows - 1) / codec.block_rows;
 
-            const b_slice = blocks_buf[0 .. (nblocks + 1) * 8];
-            uncached_read.read(self.fd, b_slice, self.entry.blocks_off + b0 * 8, scratch) catch |e| {
-                self.latch(e);
-                return;
-            };
-            const l_slice = lens_buf[0 .. nrows * le];
-            uncached_read.read(self.fd, l_slice, self.entry.lens_off + r0 * le, scratch) catch |e| {
+            const b_slice = blocks_buf[0 .. (nblocks + 1) * rec_bytes];
+            uncached_read.read(self.fd, b_slice, self.entry.blocks_off + b0 * rec_bytes, scratch) catch |e| {
                 self.latch(e);
                 return;
             };
 
-            const data_lo = std.mem.readInt(u64, b_slice[0..8], .little);
-            const data_hi = std.mem.readInt(u64, b_slice[nblocks * 8 ..][0..8], .little);
+            const data_lo = codec.readRecord(b_slice[0..rec_bytes]).start;
+            const data_hi = codec.readRecord(b_slice[nblocks * rec_bytes ..][0..rec_bytes]).start;
             if (data_hi < data_lo or data_hi > meta.payload_bytes or data_hi - data_lo > comp_buf.len) {
                 self.latch(error.RepackVerifyFailed);
                 return;
@@ -482,33 +472,31 @@ const VerifyCtx = struct {
                 };
             }
 
-            var cursor: u64 = data_lo;
-            for (0..nrows) |ri| {
-                if ((ri % codec.block_rows) == 0) {
-                    const blk_off = std.mem.readInt(u64, b_slice[(ri / codec.block_rows) * 8 ..][0..8], .little);
-                    if (blk_off != cursor) {
+            // Every block must tile its bytes exactly (`unpackBlock`) and every row must decode.
+            var rows_buf: [codec.block_rows][]const u8 = undefined;
+            for (0..nblocks) |k| {
+                const cur = codec.readRecord(b_slice[k * rec_bytes ..][0..rec_bytes]);
+                const nxt = codec.readRecord(b_slice[(k + 1) * rec_bytes ..][0..rec_bytes]);
+                if (nxt.start < cur.start) {
+                    self.latch(error.RepackVerifyFailed);
+                    return;
+                }
+                const blk = c_slice[@intCast(cur.start - data_lo)..@intCast(nxt.start - data_lo)];
+                const lo = k * codec.block_rows;
+                const n = @min(nrows - lo, codec.block_rows);
+                if (!codec.unpackBlock(meta, blk, cur.offs, n, &rows_buf)) {
+                    self.latch(error.RepackVerifyFailed);
+                    return;
+                }
+                for (0..n) |j| {
+                    const ri = lo + j;
+                    const w_dst = w_out[ri * wl ..][0..wl];
+                    const s_dst: ?[]u8 = if (sl > 0) s_out[ri * sl ..][0..sl] else null;
+                    if (!self.decoder.decodeRow(rows_buf[j], w_dst, s_dst)) {
                         self.latch(error.RepackVerifyFailed);
                         return;
                     }
                 }
-                const delta: u32 = if (le == 1) l_slice[ri] else std.mem.readInt(u16, l_slice[ri * 2 ..][0..2], .little);
-                const rlen: usize = @as(usize, meta.min_row_bytes) + delta;
-                const rel: usize = @intCast(cursor - data_lo);
-                if (rel + rlen > c_slice.len) {
-                    self.latch(error.RepackVerifyFailed);
-                    return;
-                }
-                const w_dst = w_out[ri * wl ..][0..wl];
-                const s_dst: ?[]u8 = if (sl > 0) s_out[ri * sl ..][0..sl] else null;
-                if (!self.decoder.decodeRow(c_slice[rel..][0..rlen], w_dst, s_dst)) {
-                    self.latch(error.RepackVerifyFailed);
-                    return;
-                }
-                cursor += rlen;
-            }
-            if (cursor != data_hi) {
-                self.latch(error.RepackVerifyFailed);
-                return;
             }
 
             var got_w: [Sha.digest_length]u8 = undefined;
@@ -539,8 +527,6 @@ const BuiltTablePlan = struct {
     meta_rel: u64,
     blocks_rel: u64,
     blocks_bytes: u64,
-    lens_rel: u64,
-    lens_bytes: u64,
     data_rel: u64,
     data_bytes: u64,
     pad_rel: u64 = 0,
@@ -568,12 +554,9 @@ fn buildHeaderBytes(
     try json.append(a, '}');
 
     for (plans, 0..) |p, pi| {
-        const lens_dtype = if (p.meta.len_elem_bytes == 1) "U8" else "U16";
-        const nblocks = codec.Meta.blockCount(p.meta.rows) + 1;
         const entries = [_]struct { suf: []const u8, dt: []const u8, len: u64, lo: u64, hi: u64 }{
             .{ .suf = ".meta", .dt = "U8", .len = codec.meta_bytes, .lo = p.meta_rel, .hi = p.meta_rel + codec.meta_bytes },
-            .{ .suf = ".blocks", .dt = "U64", .len = nblocks, .lo = p.blocks_rel, .hi = p.blocks_rel + p.blocks_bytes },
-            .{ .suf = ".lens", .dt = lens_dtype, .len = p.meta.rows, .lo = p.lens_rel, .hi = p.lens_rel + p.lens_bytes },
+            .{ .suf = ".blocks", .dt = "U64", .len = p.blocks_bytes / 8, .lo = p.blocks_rel, .hi = p.blocks_rel + p.blocks_bytes },
             .{ .suf = ".data", .dt = "U8", .len = p.data_bytes, .lo = p.data_rel, .hi = p.data_rel + p.data_bytes },
         };
         for (entries) |e| {
@@ -993,10 +976,8 @@ pub fn packEngram(
             const nblocks_total = codec.Meta.blockCount(t.rows);
             const meta_rel = cursor;
             const blocks_rel = meta_rel + codec.meta_bytes;
-            const blocks_bytes = (nblocks_total + 1) * 8;
-            const lens_rel = blocks_rel + blocks_bytes;
-            const lens_bytes = t.rows * meta.len_elem_bytes;
-            const data_rel = lens_rel + lens_bytes;
+            const blocks_bytes = (nblocks_total + 1) * codec.block_record_bytes;
+            const data_rel = blocks_rel + blocks_bytes;
 
             // Pass 2: Streaming batch-parallel row encoding directly to `dst_fd`.
             const raw_row: usize = meta.rawRowBytes();
@@ -1009,11 +990,9 @@ pub fn packEngram(
             defer gpa.free(batch_comp);
             const batch_row_lens = try gpa.alloc(u16, batch_rows);
             defer gpa.free(batch_row_lens);
-            const batch_lens_wire = try gpa.alloc(u8, batch_rows * meta.len_elem_bytes);
-            defer gpa.free(batch_lens_wire);
-            const batch_blocks_wire = try gpa.alloc(u8, (batch_blocks + 1) * 8);
+            const batch_blocks_wire = try gpa.alloc(u8, (batch_blocks + 1) * codec.block_record_bytes);
             defer gpa.free(batch_blocks_wire);
-            const compact_buf = try gpa.alloc(u8, batch_rows * raw_row);
+            const compact_buf = try gpa.alloc(u8, batch_blocks * codec.maxBlockBytes(&meta));
             defer gpa.free(compact_buf);
 
             var payload_cursor: u64 = 0;
@@ -1076,25 +1055,18 @@ pub fn packEngram(
 
                 const nblocks_in_batch = (nrows + codec.block_rows - 1) / codec.block_rows;
                 var compact_len: usize = 0;
-                for (0..nrows) |ri| {
-                    if ((ri % codec.block_rows) == 0) {
-                        const blk_idx = ri / codec.block_rows;
-                        std.mem.writeInt(u64, batch_blocks_wire[blk_idx * 8 ..][0..8], payload_cursor + compact_len, .little);
-                    }
-                    const rlen = batch_row_lens[ri];
-                    const delta: u16 = rlen - meta.min_row_bytes;
-                    if (meta.len_elem_bytes == 1) {
-                        batch_lens_wire[ri] = @intCast(delta);
-                    } else {
-                        std.mem.writeInt(u16, batch_lens_wire[ri * 2 ..][0..2], delta, .little);
-                    }
-                    @memcpy(compact_buf[compact_len..][0..rlen], batch_comp[ri * raw_row ..][0..rlen]);
-                    compact_len += rlen;
+                var slices: [codec.block_rows][]const u8 = undefined;
+                for (0..nblocks_in_batch) |blk_idx| {
+                    const lo = blk_idx * codec.block_rows;
+                    const hi = @min(nrows, lo + codec.block_rows);
+                    for (lo..hi) |ri| slices[ri - lo] = batch_comp[ri * raw_row ..][0..batch_row_lens[ri]];
+                    const pk = codec.packBlock(&meta, slices[0 .. hi - lo], compact_buf[compact_len..]);
+                    codec.writeRecord(batch_blocks_wire[blk_idx * codec.block_record_bytes ..][0..codec.block_record_bytes], payload_cursor + compact_len, pk.offs);
+                    compact_len += pk.len;
                 }
 
                 const b0: u64 = r0 / codec.block_rows;
-                try repack.writeExact(dst_fd, batch_blocks_wire[0 .. nblocks_in_batch * 8], data_start + blocks_rel + b0 * 8);
-                try repack.writeExact(dst_fd, batch_lens_wire[0 .. nrows * meta.len_elem_bytes], data_start + lens_rel + r0 * meta.len_elem_bytes);
+                try repack.writeExact(dst_fd, batch_blocks_wire[0 .. nblocks_in_batch * codec.block_record_bytes], data_start + blocks_rel + b0 * codec.block_record_bytes);
                 if (compact_len > 0) {
                     try repack.writeExact(dst_fd, compact_buf[0..compact_len], data_start + data_rel + payload_cursor);
                 }
@@ -1102,9 +1074,9 @@ pub fn packEngram(
             }
 
             // Sentinel final block offset (`blocks[nblocks_total] = payload_cursor`).
-            var sentinel_buf: [8]u8 = undefined;
-            std.mem.writeInt(u64, &sentinel_buf, payload_cursor, .little);
-            try repack.writeExact(dst_fd, &sentinel_buf, data_start + blocks_rel + nblocks_total * 8);
+            var sentinel_buf: [codec.block_record_bytes]u8 = undefined;
+            codec.writeRecord(&sentinel_buf, payload_cursor, .{ 0, 0, 0 });
+            try repack.writeExact(dst_fd, &sentinel_buf, data_start + blocks_rel + nblocks_total * codec.block_record_bytes);
 
             meta.payload_bytes = payload_cursor;
             var meta_wire: [codec.meta_bytes]u8 = undefined;
@@ -1125,8 +1097,6 @@ pub fn packEngram(
                 .meta_rel = meta_rel,
                 .blocks_rel = blocks_rel,
                 .blocks_bytes = blocks_bytes,
-                .lens_rel = lens_rel,
-                .lens_bytes = lens_bytes,
                 .data_rel = data_rel,
                 .data_bytes = payload_cursor,
                 .pad_rel = end_rel,
@@ -1138,7 +1108,7 @@ pub fn packEngram(
             cursor = aligned_end;
 
             const secs = @as(f64, @floatFromInt(t_start.untilNow(io, .awake).nanoseconds)) / std.time.ns_per_s;
-            const table_disk = codec.meta_bytes + blocks_bytes + lens_bytes + payload_cursor;
+            const table_disk = codec.meta_bytes + blocks_bytes + payload_cursor;
             log.info("[repack] engram {s}: {d:.2} GB -> {d:.2} GB ({d:.1}% saved) in {d:.1} s\n", .{
                 t.weight_name,
                 @as(f64, @floatFromInt(meta.raw_bytes)) / 1e9,

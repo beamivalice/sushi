@@ -569,7 +569,7 @@ fn validEngramBytes(a: std.mem.Allocator, rows: u64) ![]u8 {
         .mode1 = .const_byte,
         .scale_uniform_flag = false,
         .raw_bytes = rows * 66,
-        .payload_bytes = 0,
+        .payload_bytes = rows,
         .code_lens_0 = blk: {
             var arr: [256]u8 = @splat(0);
             arr[0] = 0x38;
@@ -583,20 +583,20 @@ fn validEngramBytes(a: std.mem.Allocator, rows: u64) ![]u8 {
     };
     var meta_raw: [codec.meta_bytes]u8 = undefined;
     m.encode(&meta_raw);
-    const nblocks = codec.Meta.blockCount(rows) + 1;
-    const b_end = codec.meta_bytes + nblocks * 8;
-    const l_end = b_end + rows;
+    // Every row is 0 bytes (both streams `const_byte`), so each group holds only its length bytes.
+    const nblocks = codec.Meta.blockCount(rows);
+    const b_end = codec.meta_bytes + (nblocks + 1) * codec.block_record_bytes;
+    const d_end = b_end + rows;
     const hdr = try std.fmt.allocPrint(
         a,
-        "{{\"__metadata__\":{{\"format\":\"sushi-engram-v1\"}}," ++
+        "{{\"__metadata__\":{{\"format\":\"sushi-engram-v2\"}}," ++
             "\"layers.1.engram.embed.weight.meta\":{{\"dtype\":\"U8\",\"shape\":[560],\"data_offsets\":[0,560]}}," ++
             "\"layers.1.engram.embed.weight.blocks\":{{\"dtype\":\"U64\",\"shape\":[{d}],\"data_offsets\":[560,{d}]}}," ++
-            "\"layers.1.engram.embed.weight.lens\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
-            "\"layers.1.engram.embed.weight.data\":{{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[{d},{d}]}}}}",
-        .{ nblocks, b_end, rows, b_end, l_end, l_end, l_end },
+            "\"layers.1.engram.embed.weight.data\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}}}",
+        .{ 2 * (nblocks + 1), b_end, rows, b_end, d_end },
     );
     defer a.free(hdr);
-    const out = try a.alloc(u8, 8 + hdr.len + l_end);
+    const out = try a.alloc(u8, 8 + hdr.len + d_end);
     @memset(out, 0);
     std.mem.writeInt(u64, out[0..8], hdr.len, .little);
     @memcpy(out[8..][0..hdr.len], hdr);
