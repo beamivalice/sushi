@@ -57,8 +57,8 @@ pub const Options = struct {
     pin_pass: u32 = encode.default_pin_pass,
     /// Minimum captured activation rows before using the calibrated Gram instead of identity fallback (matches `dsv41.Options.min_rows`).
     min_rows: u64 = 64,
-    /// Expert cache budget for the calibration forward.
-    expert_cache_bytes: u64 = 2 << 30,
+    /// Expert cache budget for the calibration forward (16 GiB fits mixed-rate >=2.7bpw packs).
+    expert_cache_bytes: u64 = 16 << 30,
     version: []const u8 = "sushi-encoder-1",
 };
 
@@ -640,13 +640,20 @@ pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Su
         const mdl: *dsv_model.Model = (if (comptime @hasField(@TypeOf(xfm.arch_state), "dsv41")) xfm.arch_state.dsv41.model else null) orelse return error.ArchitectureNotConvertible;
         // Disable CED splitting so all calibration tokens flow through core & coda layers.
         mdl.ced_split = null;
-        // Attach live LoRA explicitly (never folded_trunk) so calibration observes true live-LoRA activations.
-        try dsv_model.attachLoop(mdl, &ex, depth);
-
         const own = dsv_model.ownBegin(mdl);
         defer dsv_model.ownEnd(mdl, own);
         const lent = dsv_model.lendOwn(mdl);
         defer lent.end();
+
+        // Attach live LoRA explicitly (never folded_trunk) so calibration observes true live-LoRA activations.
+        // Trunk.init's LoadScope already reset `own_weights = false`; re-enable it for `bindLoopAdapter`'s
+        // `owned_weights` wraps when running inside pure-Cooler `bento` (`enable_mlx = false`).
+        {
+            const prev_own_weights = cooler_ops.eng.own_weights;
+            cooler_ops.eng.own_weights = true;
+            defer cooler_ops.eng.own_weights = prev_own_weights;
+            try dsv_model.attachLoop(mdl, &ex, depth);
+        }
 
         const mctx = try metal_ctx.default();
         defer mctx.drainPool();
