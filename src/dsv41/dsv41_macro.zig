@@ -153,6 +153,24 @@ pub fn capSubBatchesForHeadroom(
     return 1;
 }
 
+/// Live Engram host RAM (`RowCache` + packed resident `ScaleBuf`) omitted from `static_ledger`.
+pub fn engramHostBytes(m: *const Model) u64 {
+    var total: u64 = 0;
+    for (m.engrams) |*e| {
+        if (e.table.cache) |cache| {
+            total +|= engram.RowCache.bytesFor(cache.keys.len, cache.wl, cache.sl);
+        }
+        total +|= e.table.residentScaleBytes();
+    }
+    return total;
+}
+
+/// Deducts unbilled Engram host RAM from `static_ledger` headroom only; `headroomNow` already
+/// reflects faulted `RowCache` and `ScaleBuf` pages via `os_free`.
+pub fn macroAvailFor(live_avail: u64, ledger_room: ?u64, engram_host_bytes: u64) u64 {
+    return if (ledger_room) |r| @min(live_avail, r -| engram_host_bytes) else live_avail;
+}
+
 /// Returns the widened macro prefill chunk size for `xfm` when layer-major macro-streamed prefill is eligible,
 /// else returns `base_step` unchanged.
 pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
@@ -175,14 +193,16 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
     const cap = macroMaxRows();
     if (cap <= base_step) return base_step;
     var ceiling = bills_machine.ceilingNow().working_set;
-    var avail = bills_policy.headroomNow(&xfm.config, 0).bound();
+    const live_avail = bills_policy.headroomNow(&xfm.config, 0).bound();
+    var ledger_room: ?u64 = null;
     if (xfm.config.static_ledger) |l| {
         const snap = l.snapshot();
         if (snap.budget > 0) {
-            avail = @min(avail, snap.budget -| snap.committed);
+            ledger_room = snap.budget -| snap.committed;
             if (ceiling == 0) ceiling = snap.budget;
         }
     }
+    const avail = macroAvailFor(live_avail, ledger_room, engramHostBytes(m));
     const spec: ScratchSpec = .{
         .dim = m.cfg.dim,
         .hc = m.cfg.hc_mult,
@@ -326,10 +346,40 @@ fn freeOpt(slot: *?A) void {
     }
 }
 
+fn startAheadMacroEngram(m: *Model, st: *const store_mod.State, ahead: []const u32, sub_max: usize) !void {
+    if (ahead.len == 0 or m.engrams.len == 0) return;
+    const hs = &(m.hash orelse return);
+    const gpa = m.gpa;
+    const comp = try gpa.alloc(u32, ahead.len);
+    defer gpa.free(comp);
+    for (ahead, comp) |t, *o| o.* = m.compressedId(t);
+    const rows = try gpa.alloc(u32, comp.len * hs.n_layers * hs.cols());
+    defer gpa.free(rows);
+    hs.rows(st.hist.items, comp, rows);
+    var tables: [dsv41_model.cfg_mod_max_engram]*const engram.Table = undefined;
+    for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
+    m.dropAhead();
+    m.engram_ahead = try engram.Prefetch.startLayerMajor(
+        m.engram_pool,
+        gpa,
+        tables[0..m.engrams.len],
+        &.{.{ .at = st.hist.items.len, .len = comp.len, .ids = rows }},
+        hs.cols(),
+        @min(comp.len, sub_max),
+        false,
+    );
+}
+
 /// Executes a macro prompt span `ids` (`N > region_rows`) layer-major across encoder layers `0..ced_split`,
 /// reusing each layer's single streamed split bank across all `K` sub-batches of `<= region_rows` tokens.
 /// `vision`: the request's image rows, spliced into each sub-batch as the chunked pass does.
 pub fn run(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_opt: ?Want, engine: *expert_stream.Engine) !A {
+    return runWithAhead(m, ids, vision, want_opt, engine, &.{});
+}
+
+/// Like `run`, adopting any matching cross-chunk `m.engram_ahead` prefetch and scheduling layer-major
+/// Engram lookahead for `ahead` once the final Engram layer finishes consuming this macro chunk.
+pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_opt: ?Want, engine: *expert_stream.Engine, ahead: []const u32) !A {
     const gpa = m.gpa;
     const c = &m.cfg;
     const split = m.ced_split orelse return error.Dsv41NoCedSplit;
@@ -348,8 +398,11 @@ pub fn run(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_op
     var moe_ns: u64 = 0;
     var dec_ns: u64 = 0;
 
-    m.dropAhead();
-    errdefer m.dropAhead();
+    const carried = m.engram_ahead;
+    m.engram_ahead = null;
+    var carried_handled = false;
+    defer if (carried) |pf| if (!carried_handled) pf.finish();
+    m.dropDraftEngramWarm();
     defer m.dropDraftEngramWarm();
 
     transient_peak.begin();
@@ -363,9 +416,10 @@ pub fn run(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_op
     try dsv41_model.flushMain(m, st);
     const p0 = st.n;
 
-    // Hash all N tokens for Engram and launch background multi-span prefetch (span = sub_max).
+    // Hash all N tokens for Engram and adopt or launch a layer-major multi-span prefetch (span = sub_max).
     const hist0 = st.hist.items.len;
     errdefer st.hist.shrinkRetainingCapacity(hist0);
+    errdefer m.dropAhead();
     var all_engram_rows: []u32 = &.{};
     defer if (all_engram_rows.len > 0) gpa.free(all_engram_rows);
     var engram_pf: ?*engram.Prefetch = null;
@@ -378,9 +432,28 @@ pub fn run(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_op
         hs.rows(st.hist.items, comp, all_engram_rows);
         try st.hist.appendSlice(gpa, comp);
         if (m.engrams.len > 0) {
-            var tables: [dsv41_model.cfg_mod_max_engram]*const engram.Table = undefined;
-            for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
-            engram_pf = try engram.Prefetch.startWithPool(m.engram_pool, gpa, tables[0..m.engrams.len], &.{.{ .at = p0, .len = N, .ids = all_engram_rows }}, hs.cols(), sub_max);
+            if (carried) |pf| {
+                carried_handled = true;
+                if (pf.shard_exchange == null and pf.matchesSpan(p0, all_engram_rows, sub_max)) {
+                    engram_pf = pf;
+                    m.engram_ahead_used += 1;
+                } else {
+                    pf.finish();
+                }
+            }
+            if (engram_pf == null) {
+                var tables: [dsv41_model.cfg_mod_max_engram]*const engram.Table = undefined;
+                for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
+                engram_pf = try engram.Prefetch.startLayerMajor(
+                    m.engram_pool,
+                    gpa,
+                    tables[0..m.engrams.len],
+                    &.{.{ .at = p0, .len = N, .ids = all_engram_rows }},
+                    hs.cols(),
+                    sub_max,
+                    true,
+                );
+            }
         }
     }
 
@@ -569,6 +642,9 @@ pub fn run(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, want_op
                     };
                     const table_rows = try sc.keep(raw_eng);
                     x_in = try moe_mod.engramWrite(&sc, mctx, e, x_in, table_rows, img_in);
+                    if (ei + 1 == m.engrams.len and k + 1 == K and ahead.len > 0) {
+                        startAheadMacroEngram(m, st, ahead, sub_max) catch {};
+                    }
                 }
                 var pa = try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_in, null, cpre_in, &ly.hc_attn, ly.attn_norm);
                 const x_attn = pa.x1;
@@ -1124,4 +1200,34 @@ test "dsv41 macro: visionReady, splicesRows, and sub-batch vision offset progres
     try t.expect(!dsv41_model.splicesRows(&m, &.{ 0, img_id }, base_v));
     try t.expect(subBatchVision(&m, &.{ 0, img_id }, base_v, &consumed) == null);
     try t.expectEqual(@as(usize, 0), consumed);
+}
+
+test "dsv41 macro: macroAvailFor deducts Engram host RAM only from static_ledger headroom" {
+    const t = std.testing;
+    const mib: u64 = 1024 * 1024;
+    const ceiling: u64 = 42 * 1024 * mib;
+    const spec: ScratchSpec = .{
+        .dim = 5120,
+        .hc = 4,
+        .moe_inter = 2304,
+        .top_k = 6,
+        .index_topk = 512,
+        .window = 128,
+        .act = .bfloat16,
+        .engram_layers = 2,
+        .engram_cols = 24,
+        .sub_max = 2048,
+        .wide_scratch_bytes = 900 * mib,
+        .wide_host_bytes = 4 * mib,
+    };
+    try t.expectEqual(@as(u64, 2560 * mib), macroAvailFor(2560 * mib, null, 1995 * mib));
+    for ([_]u64{ 545 * mib, 1090 * mib, 1995 * mib }) |engram_bytes| {
+        const avail = macroAvailFor(4096 * mib, 128 * mib + engram_bytes, engram_bytes);
+        try t.expectEqual(@as(u64, 128 * mib), avail);
+        try t.expectEqual(@as(usize, 1), capSubBatchesForHeadroom(8, spec, ceiling, avail));
+    }
+    const live_bound = macroAvailFor(2560 * mib, 5120 * mib, 1995 * mib);
+    try t.expectEqual(@as(u64, 2560 * mib), live_bound);
+    try t.expect(capSubBatchesForHeadroom(8, spec, ceiling, live_bound) >= 4);
+    try t.expectEqual(@as(u64, 0), macroAvailFor(4096 * mib, 256 * mib, 545 * mib));
 }
