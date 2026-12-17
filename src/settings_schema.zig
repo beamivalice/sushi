@@ -23,6 +23,10 @@ pub const default_mtp = true;
 pub const default_preserve_thinking = true;
 pub const default_max_request_mb: u32 = 128;
 pub const max_request_mb_limit: u32 = 1024;
+/// Parallel connections per large file for `sushi pull` and WebUI Downloads (`server.download_connections`).
+pub const default_download_connections: u8 = 2;
+pub const min_download_connections: u8 = 1;
+pub const max_download_connections: u8 = 16;
 /// The safety margin under the GPU memory limit, in GiB: `--wired-margin-gib` and `server.wired_margin_gib` share it.
 /// Defaults to `0` (auto: leave other apps' measured GPU floor + 512 MiB slack unplanned under a declared wired limit).
 pub const default_wired_margin_gib: u32 = 0;
@@ -475,6 +479,7 @@ pub const server_keys = [_]KeySpec{
     .{ .name = "ban_script", .kind = .choice, .choices = &script_ban.Script.choices, .reaches_load = true, .cli_flag = "--ban-script" },
     .{ .name = "kv_offload", .kind = .choice, .choices = &kv_offload_mode_choices, .reaches_load = true, .cli_flag = "--kv-offload" },
     .{ .name = "kv_offload_dir", .kind = .choice, .reaches_load = true, .cli_flag = "--kv-offload-dir" },
+    .{ .name = "download_connections", .kind = .int, .min = min_download_connections, .max = max_download_connections, .reaches_load = false },
 };
 
 /// MCP Board keys, nested under the file's `"server"."board"` object.

@@ -90,27 +90,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if os.path.isfile(corrupt) and rel in open(corrupt).read().split():
                 data = bytes([data[0] ^ 0xFF]) + data[1:]
             start = 0
+            end = len(data) - 1 if len(data) > 0 else 0
+            is_ranged = False
+            no_range_file = os.path.join(ROOT, ".no_range")
+            no_range_mode = open(no_range_file).read().strip() if os.path.isfile(no_range_file) else ""
             rng = self.headers.get("Range")
             if rng and rng.startswith("bytes="):
-                start = int(rng[6:].split("-")[0])
-                with open(os.path.join(ROOT, ".ranges"), "a") as f:
-                    f.write("%s %d\n" % (rel, start))
-            if start >= len(data) > 0:
-                return self.send_bytes(416, b"")
-            body = data[start:]
-            self.send_response(206 if start else 200)
+                if os.path.isfile(no_range_file):
+                    if no_range_mode in ("416", "501"):
+                        return self.send_bytes(int(no_range_mode), b"")
+                    # Otherwise ignore Range and serve 200 OK full body.
+                else:
+                    spec = rng[6:].split(",")[0].strip()
+                    s_part, _, e_part = spec.partition("-")
+                    start = int(s_part) if s_part else 0
+                    if start >= len(data) > 0:
+                        return self.send_bytes(416, b"")
+                    if e_part:
+                        end = min(int(e_part), len(data) - 1) if len(data) > 0 else 0
+                        if end < start:
+                            return self.send_bytes(416, b"")
+                        is_ranged = True
+                        with open(os.path.join(ROOT, ".ranges"), "a") as f:
+                            f.write("%s %d-%d\n" % (rel, start, end))
+                    else:
+                        is_ranged = start > 0
+                        with open(os.path.join(ROOT, ".ranges"), "a") as f:
+                            f.write("%s %d\n" % (rel, start))
+            body = data[start:end + 1] if len(data) > 0 else b""
+            self.send_response(206 if is_ranged else 200)
             self.send_header("Content-Length", str(len(body)))
-            if start:
-                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
+            if is_ranged:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, len(data)))
             self.end_headers()
             rate_file = os.path.join(ROOT, ".rate")
             rate = int(open(rate_file).read()) if os.path.isfile(rate_file) else 0
             step = max(1, rate // 10) if rate else len(body) or 1
-            for i in range(0, len(body), step):
-                self.wfile.write(body[i:i + step])
-                if rate:
-                    self.wfile.flush()
-                    time.sleep(0.1)
+            try:
+                for i in range(0, len(body), step):
+                    self.wfile.write(body[i:i + step])
+                    if rate:
+                        self.wfile.flush()
+                        time.sleep(0.1)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         self.send_bytes(404, b"")
 

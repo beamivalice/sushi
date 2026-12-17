@@ -27,6 +27,9 @@ pub const default_mtp = settings_schema.default_mtp;
 pub const default_preserve_thinking = settings_schema.default_preserve_thinking;
 pub const default_max_request_mb = settings_schema.default_max_request_mb;
 pub const max_request_mb_limit = settings_schema.max_request_mb_limit;
+pub const default_download_connections = settings_schema.default_download_connections;
+pub const min_download_connections = settings_schema.min_download_connections;
+pub const max_download_connections = settings_schema.max_download_connections;
 pub const default_wired_margin_gib = settings_schema.default_wired_margin_gib;
 pub const default_static_wired_margin_gib = settings_schema.default_static_wired_margin_gib;
 pub const wired_margin_gib_min = settings_schema.wired_margin_gib_min;
@@ -562,6 +565,19 @@ pub fn defaultPort(alloc: std.mem.Allocator, io: std.Io) u16 {
     var file = load(alloc, io, defaultPath(&buf));
     defer file.deinit();
     return server(&file).port orelse default_port.port;
+}
+
+/// Parallel connections for downloads from `settings_path`: `server.download_connections` (`1..16`), else default (`2`).
+pub fn downloadConnectionsAt(alloc: std.mem.Allocator, io: std.Io, settings_path: []const u8) u8 {
+    var file = load(alloc, io, settings_path);
+    defer file.deinit();
+    return server(&file).download_connections orelse default_download_connections;
+}
+
+/// Parallel connections for `sushi pull` / `sushi run` when `--connections` is omitted: persisted `server.download_connections`, else `2`.
+pub fn defaultDownloadConnections(alloc: std.mem.Allocator, io: std.Io) u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    return downloadConnectionsAt(alloc, io, defaultPath(&buf));
 }
 
 pub fn defaultPath(buf: []u8) []const u8 {
@@ -1374,6 +1390,8 @@ pub const Server = struct {
     kv_offload: ?kv_offload_types.Mode = null,
     /// Absolute directory that holds the KV-offload `kvp/` sidecars; null = under the prefix-cache disk dir.
     kv_offload_dir: ?[]const u8 = null,
+    /// Parallel multi-connection download count (`1..16`; default `2`).
+    download_connections: ?u8 = null,
     /// MCP Board settings (`server.board.*`).
     board: Board = .{},
 };

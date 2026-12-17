@@ -3,6 +3,7 @@
 //! its content id matches, never by size alone. Links no MLX.
 const std = @import("std");
 const json_text = @import("text/json_text.zig");
+const pull_chunks = @import("pull_chunks.zig");
 
 pub const default_endpoint = "https://huggingface.co";
 
@@ -359,8 +360,13 @@ pub const PullEvent = union(enum) {
     checking,
     /// File `index` (from 1) starts; `skip` when it is already complete.
     file: FileEvent,
-    /// The curl process of the file in flight, still unreaped; null once it exited.
-    child: ?std.posix.pid_t,
+    /// A curl child process started, still unreaped (tracks up to 16 concurrent range workers safely).
+    child_add: std.posix.pid_t,
+    /// That curl child exited (still unreaped) and is about to be reaped by `wait`.
+    child_remove: std.posix.pid_t,
+    /// Live aggregate downloaded bytes for the file currently in flight (parallel ranged mode),
+    /// or `null` to clear the live override and reset file resume offset after fallback deletes `.partial`.
+    file_progress: ?u64,
     /// The file is down; its checksum is being checked.
     verifying,
 };
@@ -381,7 +387,10 @@ pub fn bytesPresent(io: std.Io, dir_path: []const u8, files: []const RepoFile) u
         const partial = std.fmt.bufPrint(&buf, "{s}.partial", .{f.path}) catch continue;
         const st = dir.statFile(io, partial, .{}) catch continue;
         if (st.kind != .file) continue;
-        if (partialKeyed(dir, io, partial, f)) total +|= @min(st.size, f.size);
+        if (partialKeyed(dir, io, partial, f)) {
+            const done = pull_chunks.completedBytesInDir(io, dir, partial, f.oid, f.size, st.size) orelse @min(st.size, f.size);
+            total +|= @min(done, f.size);
+        }
     }
     return total;
 }
@@ -414,7 +423,10 @@ pub fn claimPartial(io: std.Io, partial: []const u8, f: RepoFile) !bool {
     }
     const kept = partialKeyed(cwd, io, partial, f);
     const discarded = if (kept) false else if (cwd.access(io, partial, .{})) |_| true else |_| false;
-    if (!kept) cwd.deleteFile(io, partial) catch {};
+    if (!kept) {
+        cwd.deleteFile(io, partial) catch {};
+        pull_chunks.removeState(io, partial);
+    }
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const key_path = try std.fmt.bufPrint(&path_buf, "{s}.oid", .{partial});
     var buf: [128]u8 = undefined;
@@ -422,10 +434,11 @@ pub fn claimPartial(io: std.Io, partial: []const u8, f: RepoFile) !bool {
     return discarded;
 }
 
-/// Removes `partial` and its key.
+/// Removes `partial`, its `.oid` key, and any parallel chunk `.state` sidecar.
 pub fn dropPartial(io: std.Io, partial: []const u8) void {
     const cwd = std.Io.Dir.cwd();
     cwd.deleteFile(io, partial) catch {};
+    pull_chunks.removeState(io, partial);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const key_path = std.fmt.bufPrint(&path_buf, "{s}.oid", .{partial}) catch return;
     cwd.deleteFile(io, key_path) catch {};
@@ -769,6 +782,36 @@ test "hf pull: claiming a partial discards an unkeyed or foreign one and keeps i
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
     dropPartial(testing.io, partial);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial.oid", .{}));
+}
+
+test "hf pull: revision change discards both .partial and .partial.state, and bytesPresent reads chunk state" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &p);
+    const partial = try std.fmt.allocPrint(testing.allocator, "{s}/m.partial", .{p[0..n]});
+    defer testing.allocator.free(partial);
+
+    // Sparse .partial of size 10 (only chunk 3 of len 1 at offset 9..10 completed, not 10 bytes!)
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial", .data = "0123456789" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial.oid", .data = "rev1 10\n" });
+    var st = try pull_chunks.ChunkState.init(testing.allocator, "rev1", 10, 3);
+    defer st.deinit(testing.allocator);
+    st.setDone(3); // only last 1-byte chunk completed
+    try st.saveAtomic(testing.allocator, testing.io, partial);
+
+    const f_rev1 = [_]RepoFile{.{ .path = @constCast("m"), .size = 10, .oid = @constCast("rev1") }};
+    try testing.expectEqual(@as(u64, 1), bytesPresent(testing.io, p[0..n], &f_rev1));
+
+    // Corrupt .partial.state must report 0 present bytes (never sparse stat.size = 10).
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial.state", .data = "{corrupt" });
+    try testing.expectEqual(@as(u64, 0), bytesPresent(testing.io, p[0..n], &f_rev1));
+
+    // Revision change (oid changes) must discard both .partial and .partial.state
+    const f_rev2: RepoFile = .{ .path = @constCast("m"), .size = 10, .oid = @constCast("rev2") };
+    try testing.expect(try claimPartial(testing.io, partial, f_rev2));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial.state", .{}));
 }
 
 test "hf pull: a stale partial is not resumed for a listing entry with no content id" {

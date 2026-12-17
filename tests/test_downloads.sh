@@ -74,6 +74,21 @@ check "with Hugging Face unreachable the catalog says offline" "$(t "d['catalog'
 check "the known packs are listed with their tiers, no size" "$(t "len(d['packs']) > 0 and all(p['size_bytes'] is None and p['tier_gb'] for p in d['packs'])")"
 check "Qwen4-35B-A3B 3bpw (24 GB) and 4bpw (32 GB) are in the known catalog" "$(t "set((p['repo'], p['name'], p['tag'], p['tier_gb']) for p in d['packs']) >= set([('beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw', 'qwen4-35b-a3b', '3bpw', 24), ('beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw', 'qwen4-35b-a3b', '4bpw', 32)])")"
 check "this Mac's RAM and the destination are reported" "$(t "d['ram_bytes'] > 0 and d['dest']['path'] == '$MODELS' and d['dest']['locked'] and d['dest']['free_bytes'] > 0")"
+check "GET /v1/downloads reports default connections=2 with 1..16 bounds" "$(t "d['connections'] == 2 and d['connections_min'] == 1 and d['connections_max'] == 16")"
+
+echo "[1b/7] POST /v1/downloads/settings validation and persistence"
+check "a foreign page cannot change download settings" "$(ok test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/v1/downloads/settings" -H 'Origin: http://evil.test' -d '{"connections":4}')" = 403)"
+for bad in '{"connections":0}' '{"connections":17}' '{"connections":-1}' '{"connections":2.5}' '{"connections":"4"}' '{}'; do
+    check "POST /v1/downloads/settings rejects $bad with 400" "$(ok test "$(post /settings "$bad")" = 400)"
+done
+check "POST /v1/downloads/settings accepts 4" "$(ok test "$(post /settings '{"connections":4}')" = 200)"
+get ""
+check "GET /v1/downloads immediately reflects connections=4" "$(t "d['connections'] == 4")"
+stop_server
+boot || exit 1
+until_d "d['catalog'] != 'loading'" 30
+check "connections=4 persists across server restart" "$(t "d['connections'] == 4")"
+check "reset connections back to default 2 for remaining steps" "$(ok test "$(post /settings '{"connections":2}')" = 200)"
 
 echo "[2/7] the stub: the org's public pack with its size, nothing private or unpublished"
 python3 -I "$HERE/hf_stub.py" "$HF" "$STUB_PORT" > "$WORK/stub.log" 2>&1 &
@@ -176,6 +191,31 @@ post "" "{\"repo\":\"$REPO_ID\"}" > /dev/null
 until_d "$(job)['phase'] in ('done', 'failed')" 30
 check "resumed, the update finishes" "$(t "$(job)['phase'] == 'done'")"
 check "and the pack loads again (no 409)" "$(ok test "$(load)" != 409)"
+
+echo "[8/8] parallel multi-connection WebUI download, stop, and resume"
+stop_server
+rm -rf "$DEST"
+SIZE8=$(cat "$REPO"/* | wc -c | tr -d ' ')
+SUSHI_PULL_PARALLEL_MIN_BYTES=500000 SUSHI_PULL_CHUNK_BYTES=500000 boot || exit 1
+until_d "d['catalog'] == 'ready' and not d['refreshing']" 30
+check "set connections=4 via /v1/downloads/settings" "$(ok test "$(post /settings '{"connections":4}')" = 200)"
+check "POST /v1/downloads/settings rejects extra unknown JSON keys with 400" "$(ok test "$(post /settings '{"connections":4,"extra":true}')" = 400)"
+echo 400000 > "$HF/.rate"
+: > "$HF/.ranges"
+check "POST /v1/downloads queues parallel download" "$(ok test "$(post "" "{\"repo\":\"$REPO_ID\"}")" = 202)"
+until_d "$(job)['phase'] == 'downloading' and $(job)['file'] and $(job)['file']['done'] > 0" 20
+check "parallel WebUI download reports live bytes and bounded chunk ranges" "$(t "$(job)['file']['done'] > 0 and $(job)['done_bytes'] > 0")"
+check "Stop cleanly terminates all parallel curl workers" "$(ok test "$(post /cancel "{\"repo\":\"$REPO_ID\"}")" = 200)"
+until_d "$(job)['phase'] == 'cancelled'" 15
+check "no parallel curl outlives the stop" "$(ok test "$(ps -axo command | grep -c "^curl .*127.0.0.1:$STUB_PORT")" = 0)"
+rm -f "$HF/.rate"
+post "" "{\"repo\":\"$REPO_ID\"}" > /dev/null
+until_d "$(job)['phase'] in ('done', 'failed')" 30
+check "resumed parallel WebUI download completes with exact bytes" "$(t "$(job)['phase'] == 'done' and $(job)['done_bytes'] == $SIZE8")"
+check "parallel WebUI download issued bounded chunk ranges" "$(ok grep -E 'model-0000[12]\.safetensors [0-9]+-[0-9]+' "$HF/.ranges")"
+check "parallel WebUI download bytes match repo" "$(ok cmp "$REPO/model-00001.safetensors" "$DEST/model-00001.safetensors")"
+check "parallel WebUI download second shard matches repo" "$(ok cmp "$REPO/model-00002.safetensors" "$DEST/model-00002.safetensors")"
+check "parallel WebUI download cleaned up all .state files" "$(ok test -z "$(ls "$DEST"/*.state 2>/dev/null)")"
 
 stop_server
 echo ""

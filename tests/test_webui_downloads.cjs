@@ -36,7 +36,7 @@ const PACKS = [
 
 function makeServer({ ramGb = 64 } = {}) {
   const calls = [];
-  const state = { packs: PACKS.map((p) => ({ ...p })), jobs: [], models: [], catalog: 'ready', updateCheck: true, stopping: false };
+  const state = { packs: PACKS.map((p) => ({ ...p })), jobs: [], models: [], catalog: 'ready', updateCheck: true, stopping: false, connections: 2, failSettings: false };
   const json = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
   async function handle(route) {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
@@ -53,8 +53,16 @@ function makeServer({ ramGb = 64 } = {}) {
           state.jobs = [{ repo, dest: `/m/${repo}`, phase: 'queued', files: 0, file_index: 0, total_bytes: 0, done_bytes: 0, file: null, speed_bps: null, eta_s: null, message: null }];
           return route.fulfill(json({ ok: true, queued: true, dest: `/m/${repo}`, warning: null }, 202));
         }
-        return route.fulfill(json({ ram_bytes: ramGb * GiB, ram_gb: ramGb, dest: { path: '/Users/me/.sushi/models', source: state.destSource ?? 'default', locked: false, volume: 'Macintosh HD', free_bytes: 500 * GiB, total_bytes: 2000 * GiB }, catalog: state.catalog, refreshing: false, update_check: state.updateCheck, packs: state.packs, jobs: state.jobs }));
+        return route.fulfill(json({ ram_bytes: ramGb * GiB, ram_gb: ramGb, connections: state.connections, connections_min: 1, connections_max: 16, dest: { path: '/Users/me/.sushi/models', source: state.destSource ?? 'default', locked: false, volume: 'Macintosh HD', free_bytes: 500 * GiB, total_bytes: 2000 * GiB }, catalog: state.catalog, refreshing: false, update_check: state.updateCheck, packs: state.packs, jobs: state.jobs }));
       case '/v1/downloads/cancel': state.jobs = state.jobs.map((j) => (state.stopping ? { ...j, stopping: true } : { ...j, phase: 'cancelled' })); return route.fulfill(json({ ok: true }));
+      case '/v1/downloads/settings': {
+        if (state.failSettings) return route.fulfill(json({ error: { message: 'Send {"connections": N} with an integer N in 1..16', type: 'invalid_request_error' } }, 400));
+        const body = JSON.parse(request.postData() || '{}');
+        const n = body.connections;
+        if (!Number.isInteger(n) || n < 1 || n > 16) return route.fulfill(json({ error: { message: 'Send {"connections": N} with an integer N in 1..16', type: 'invalid_request_error' } }, 400));
+        state.connections = n;
+        return route.fulfill(json({ ok: true, connections: n, connections_min: 1, connections_max: 16 }));
+      }
       default: return route.fulfill(json({}, 404));
     }
   }
@@ -97,6 +105,8 @@ async function main() {
       assert.equal(await page.getAttribute('#navModels', 'aria-current'), 'page', 'the deep link lands on the Models tab');
       assert.equal(await page.getAttribute('#modelsTabAvailable', 'aria-current'), 'page');
       assert.equal(await page.getAttribute('#modelsTabInstalled', 'aria-current'), null);
+      assert.equal(await page.isVisible('#dlConnWrap'), true, 'Connections control is shown on Available');
+      assert.equal(await page.inputValue('#dlConnections'), '2', 'Connections defaults to 2');
       assert.equal(await page.isVisible('#modelsList'), false, 'the installed list makes room for the available one');
       assert.equal(await page.$('#navDownloads'), null, 'Downloads is no tab of its own');
       assert.match(await page.textContent('#dlMac'), /64 GB of memory/);
@@ -139,8 +149,31 @@ async function main() {
       await page.waitForSelector('#downloadsPanel .dl-row');
       await page.click('#modelsTabInstalled');
       await page.waitForFunction(() => location.pathname === '/models');
+      assert.equal(await page.isVisible('#dlConnWrap'), false, 'Connections control hides on Installed');
       await page.goBack();
       await page.waitForSelector('#downloadsPanel:visible');
+      await context.close();
+    }
+
+    {
+      // Connections selector defaults to 2, posts /v1/downloads/settings on change, reverts on 400, and hides on Installed.
+      const server = makeServer();
+      const { page, context, errors } = await open(browser, server, '/downloads');
+      await page.waitForSelector('.dl-row');
+      assert.equal(await page.isVisible('#dlConnWrap'), true);
+      assert.equal(await page.inputValue('#dlConnections'), '2');
+      await page.selectOption('#dlConnections', '4');
+      await page.waitForFunction(() => document.getElementById('dlConnections').value === '4' && !document.getElementById('dlConnections').disabled);
+      assert.equal(server.state.connections, 4);
+      assert.deepEqual(
+        server.calls.filter((c) => c.path === '/v1/downloads/settings').map((c) => [c.method, JSON.parse(c.body)]),
+        [['POST', { connections: 4 }]],
+      );
+      server.state.failSettings = true;
+      await page.selectOption('#dlConnections', '8');
+      await page.waitForFunction(() => document.getElementById('dlConnections').value === '4' && !document.getElementById('dlConnections').disabled);
+      server.state.failSettings = false;
+      assert.deepEqual(errors, []);
       await context.close();
     }
 

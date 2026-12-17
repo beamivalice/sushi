@@ -120,9 +120,9 @@ pub const DispatchResult = union(enum) {
     proceed: DispatchState,
 };
 
-/// The argument `sushi pull` names when it refuses one: the extra one, or a flag where the model goes.
+/// The argument `sushi pull` names when it refuses one: the extra one, or an unknown flag.
 fn pullOffender(rest: []const []const u8) []const u8 {
-    return if (rest.len > 1) rest[1] else rest[0];
+    return cli_mod.pullOffendingArg(rest);
 }
 
 /// Why `sushi run <model> [options]` (`rest` = everything after `run`) refuses before resolving anything: a
@@ -206,14 +206,16 @@ pub fn dispatchSubcommand(
         printUsage(io);
         return .done;
     } else if (std.mem.eql(u8, cmd, "pull")) {
-        const pull_model = cli_mod.parsePullArgs(initial_args[2..]) catch |err| {
+        const pull_args = cli_mod.parsePullArgs(initial_args[2..]) catch |err| {
             switch (err) {
-                error.MissingModel => log.err("usage: sushi pull <model>\n", .{}),
-                error.UnexpectedArgument => log.err("sushi pull: unexpected argument '{s}' (usage: sushi pull <model>)\n", .{pullOffender(initial_args[2..])}),
+                error.MissingModel => log.err("usage: sushi pull <model> [--connections <n>]\n", .{}),
+                error.UnexpectedArgument => log.err("sushi pull: unexpected argument '{s}' (usage: sushi pull <model> [--connections <n>])\n", .{pullOffender(initial_args[2..])}),
+                error.MissingConnectionsValue => log.err("sushi pull: --connections expects an integer in 1..16 (usage: sushi pull <model> [--connections <n>])\n", .{}),
+                error.InvalidConnections => log.err("sushi pull: --connections expects an integer in 1..16; got '{s}'\n", .{cli_mod.pullBadConnectionsValue(initial_args[2..])}),
             }
             std.process.exit(1);
         };
-        try cli_mod.cmdPull(allocator, io, pull_model);
+        try cli_mod.cmdPull(allocator, io, pull_args);
         return .done;
     } else if (std.mem.eql(u8, cmd, "list")) {
         const list_opts = cli_mod.parseListArgs(initial_args[2..]) catch {

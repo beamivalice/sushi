@@ -30,7 +30,8 @@ Commands:
                       glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag],
                       hy4-flash[:tag]) or beamster/<repo>. Warns when
                       this Mac has less memory than the pack's
-                      documented tier, then pulls anyway.
+                      documented tier, then pulls anyway. `sushi pull
+                      --help` for options
   list                Show the Sushi packs with their size, whether they
                       are downloaded and whether this Mac meets their
                       memory tier (the recommended one marked), then

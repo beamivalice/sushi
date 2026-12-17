@@ -230,12 +230,37 @@ test "pull: only the beamster org, an alias or beamster/<repo>, before anything 
     }
 }
 
-test "pull and list reject stray arguments" {
-    try testing.expectEqualStrings("m", try parsePullArgs(&.{"m"}));
+test "pull and list reject stray arguments and validate --connections" {
+    const bare = try parsePullArgs(&.{"m"});
+    try testing.expectEqualStrings("m", bare.model);
+    try testing.expectEqual(@as(?u8, null), bare.connections);
+
+    const after = try parsePullArgs(&.{ "m", "--connections", "4" });
+    try testing.expectEqualStrings("m", after.model);
+    try testing.expectEqual(@as(?u8, 4), after.connections);
+
+    const before = try parsePullArgs(&.{ "--connections", "16", "m" });
+    try testing.expectEqualStrings("m", before.model);
+    try testing.expectEqual(@as(?u8, 16), before.connections);
+
+    const single = try parsePullArgs(&.{ "m", "--connections", "1" });
+    try testing.expectEqual(@as(?u8, 1), single.connections);
+
     try testing.expectError(error.MissingModel, parsePullArgs(&.{}));
+    try testing.expectError(error.MissingModel, parsePullArgs(&.{ "--connections", "2" }));
+    try testing.expectError(error.MissingConnectionsValue, parsePullArgs(&.{ "m", "--connections" }));
+    try testing.expectError(error.MissingConnectionsValue, parsePullArgs(&.{ "--connections", "--other", "m" }));
+    try testing.expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "0" }));
+    try testing.expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "17" }));
+    try testing.expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "-1" }));
+    try testing.expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "abc" }));
+    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--connections=4" }));
     try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--anything" }));
+    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "extra" }));
     // A flag where the model goes is refused as an argument, never looked up as a model name.
     try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{"--hf-cache"}));
+    try testing.expectEqualStrings("extra", cli.pullOffendingArg(&.{ "m", "--connections", "4", "extra" }));
+    try testing.expectEqualStrings("0", cli.pullBadConnectionsValue(&.{ "m", "--connections", "0" }));
     try testing.expectEqual(ListOptions{ .hf_cache = false, .include_fixtures = false }, try parseListArgs(&.{}));
     try testing.expectEqual(ListOptions{ .hf_cache = true, .include_fixtures = false }, try parseListArgs(&.{"--hf-cache"}));
     try testing.expectEqual(ListOptions{ .hf_cache = false, .include_fixtures = true }, try parseListArgs(&.{"--include-fixtures"}));
@@ -1547,7 +1572,7 @@ const StopHarness = struct {
     fn event(impl: *anyopaque, ev: PullEvent) bool {
         const self: *StopHarness = @ptrCast(@alignCast(impl));
         switch (ev) {
-            .child => |pid| if (pid != null) self.curl_started.store(true, .release),
+            .child_add => self.curl_started.store(true, .release),
             else => {},
         }
         return !self.stop.load(.monotonic);
@@ -1588,7 +1613,7 @@ test "cli: a stop ends a pull held in its listing, not only one downloading file
     const T = struct {
         fn run(hh: *StopHarness, alloc: std.mem.Allocator, ioo: std.Io, dest_dir: []const u8) void {
             const reporter: Reporter = .{ .impl = hh, .reportFn = &StopHarness.report, .eventFn = &StopHarness.event, .stop = hh.stop };
-            _ = pullRepo(alloc, ioo, .{ .repo = "beamster/Stalled" }, dest_dir, reporter, false) catch {};
+            _ = pullRepo(alloc, ioo, .{ .repo = "beamster/Stalled" }, dest_dir, reporter, false, 2) catch {};
             hh.done.store(true, .release);
         }
     }.run;
@@ -2235,7 +2260,7 @@ test "M-62: pullRepo follows Link: rel=\"next\" tree pagination until exhausted 
     const reporter: Reporter = .{ .impl = &dummy, .reportFn = &Noop.report, .eventFn = &Noop.event };
 
     // First pull downloads files from BOTH page 1 and page 2.
-    try pullRepo(a, io, .{ .repo = "beamster/Paged" }, dest, reporter, false);
+    try pullRepo(a, io, .{ .repo = "beamster/Paged" }, dest, reporter, false, 2);
     try testing.expect(stub.page2_hits.load(.monotonic) >= 1);
     const cfg_got = try tmp.dir.readFileAlloc(io, "config.json", a, .limited(64));
     defer a.free(cfg_got);
@@ -2245,7 +2270,7 @@ test "M-62: pullRepo follows Link: rel=\"next\" tree pagination until exhausted 
     try testing.expectEqualStrings("12345", w_got);
 
     // Second pull against existing manifest MUST still keep page-2's model.safetensors (not prune it).
-    try pullRepo(a, io, .{ .repo = "beamster/Paged" }, dest, reporter, false);
+    try pullRepo(a, io, .{ .repo = "beamster/Paged" }, dest, reporter, false, 2);
     try testing.expect(stub.page2_hits.load(.monotonic) >= 2);
     _ = try tmp.dir.statFile(io, "model.safetensors", .{});
 }

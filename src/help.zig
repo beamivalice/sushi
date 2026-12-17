@@ -551,17 +551,18 @@ fn wrapParagraph(comptime paragraph: []const u8, comptime indent: []const u8, co
 const pull_placeholder = "@@pull@@";
 const pull_short_clause = if (packs.pull_short_names.len > 0) "a short name (" ++ packs.pull_short_names ++ ") or " else "";
 const pull_help = wrapParagraph(
-    "Download a Sushi pack from the Hugging Face org beamster into ~/.sushi/models: " ++ pull_short_clause ++ "beamster/<repo>. Warns when this Mac has less memory than the pack's documented tier, then pulls anyway.",
+    "Download a Sushi pack from the Hugging Face org beamster into ~/.sushi/models: " ++ pull_short_clause ++ "beamster/<repo>. Warns when this Mac has less memory than the pack's documented tier, then pulls anyway. `sushi pull --help` for options",
     think_indent,
     50,
 );
 
 /// What `sushi pull --help` and `sushi list --help` print; the rest of the text is `text`.
-pub const pull_usage = "usage: sushi pull <model>\n  " ++ wrapParagraph(
+pub const pull_usage = "usage: sushi pull <model> [--connections <n>]\n  " ++ wrapParagraph(
     "<model> is " ++ pull_short_clause ++ "beamster/<repo>; it downloads into the models folder. `sushi --help` lists the packs.",
     "  ",
     74,
-) ++ "\n";
+) ++ "\n  --connections <n>  Parallel connections per large file, 1..16 (default: 2, or\n" ++
+    "                     `server.download_connections` in ~/.sushi/model-settings.json).\n";
 pub const list_usage =
     \\usage: sushi list [--hf-cache] [--include-fixtures]
     \\  Show the Sushi packs and the other models on disk.

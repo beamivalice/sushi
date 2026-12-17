@@ -1274,6 +1274,14 @@ pub fn handleConnection(
             try downloads.handleCancel(allocator, stream, request_body);
             return;
         },
+        .downloads_settings => {
+            if (@import("download_progress.zig").startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+                try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Changing download settings from another machine needs the server started with --api-key or --admin-key", 403);
+                return;
+            }
+            try downloads.handleSettings(allocator, stream, request_body);
+            return;
+        },
         .slots_cancel => {
             try handleSlotCancel(allocator, stream, request_body);
             return;
