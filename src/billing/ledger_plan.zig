@@ -237,6 +237,17 @@ pub fn ledgerContext(config: *const model_mod.ModelConfig, fits: u32) LedgerCont
 /// auto-context static-bill load preserves across all `max_concurrent` slots before widening its prefill arena.
 pub const AUTO_CONC_FLOOR_TOKENS: u64 = 65_536;
 
+/// Widest prefill chunk rung a streamed static-bill load prefers over marginal expert cache slots (or over
+/// auto-context above `AUTO_CONC_FLOOR_TOKENS`) when `--prefill-chunk-min` does not ask higher (#1156).
+/// Wider rungs above this still win automatically whenever full context headroom fits.
+pub const STREAMED_PREFERRED_CHUNK_MAX: u32 = 4096;
+
+/// Minimum ratio of kept expert cache bytes to extra arena bytes (`arena(c) - arena(b.min)`) required before
+/// a streamed static-bill load reserves chunk rung `c` ahead of marginal expert slots.
+/// Because this compares `cache_bytes` directly against a fixed constant per rung (independent of `s(b.min)`),
+/// both the reserved chunk and `total_need(s)` stay strictly monotonic as weights shrink or budget grows (#1156).
+pub const STREAMED_ARENA_CACHE_RATIO: u64 = 8;
+
 /// `choice.room` less the SSD KV-offload slab pool the load will hold (`choice.kv_slab`; absent = 0). One constant
 /// deduction shared by the `b.max`-first probe and every `b.min` / rung probe, so the pick stays monotonic in `room`:
 /// `choose(room, slab)` is exactly `choose(room - slab, 0)`.
@@ -247,16 +258,51 @@ fn choiceRoom(choice: anytype) u64 {
     return choice.room -| slab;
 }
 
+/// True when `config` streams routed experts from SSD (not resident).
+pub fn isStreamedExperts(config: *const model_mod.ModelConfig) bool {
+    return config.expert_streaming and !config.expert_resident;
+}
+
+/// Widest preferred prefill chunk rung for a streamed static-bill load inside `b`.
+pub fn streamedPreferredChunkCap(b: ChunkBounds) u32 {
+    return @min(b.max, @max(b.min, STREAMED_PREFERRED_CHUNK_MAX));
+}
+
+/// Request byte commitment priced beside candidate chunk `c` for an auto-context ledger load.
+/// - Resident loads preserve `auto_window` (and `conc * auto_conc_floor` when `conc > 1`).
+/// - Streamed loads (`isStreamedExperts`) preserve `conc * auto_conc_floor` for preferred rungs
+///   `b.min < c <= streamedPreferredChunkCap(b)` so a wider chunk that eliminates extra SSD prefill forwards
+///   is never dropped to `b.min` just to keep auto-context above `AUTO_CONC_FLOOR_TOKENS` (#1156).
+fn autoChunkReqNeed(
+    streamed: bool,
+    b: ChunkBounds,
+    c: u32,
+    t: ledger_mod.RequestTerms,
+    conc: u64,
+    auto_window: u32,
+    auto_conc_floor: u64,
+    fallback_tokens: u64,
+) u64 {
+    if (streamed and !b.min_given and c > b.min and c <= streamedPreferredChunkCap(b) and auto_conc_floor > 0) {
+        return conc *| t.at(auto_conc_floor);
+    }
+    if (conc > 1) return @max(t.at(auto_window), conc *| t.at(auto_conc_floor));
+    return conc *| t.at(fallback_tokens);
+}
+
 /// The chunk a load on the ledger fixes (D4, docs/bill_redesign.md part 9): the context first, at the narrowest
 /// candidate's terms (`ledgerContext` over the room its arena leaves), then the widest candidate whose arena fits
 /// `room`, the load's budget less what it holds now and its margin:
 /// - for an explicit/setting/pinned context (`ctx.source != .auto`), beside `max(1, max_concurrent)` requests at
 ///   that context (staying at `b.min` when `room` holds a single request but fewer than `max_concurrent`);
-/// - for an auto context (`ctx.source == .auto`) with `conc == 1`, beside one request at `ctx.tokens`;
-/// - for an auto context (`ctx.source == .auto`) with `conc > 1`, beside both one full auto-window request and
+/// - for a resident auto context (`ctx.source == .auto`) with `conc == 1`, beside one request at `ctx.tokens`;
+/// - for a resident auto context (`ctx.source == .auto`) with `conc > 1`, beside both one full auto-window request and
 ///   `conc` concurrent requests at `min(auto_window, AUTO_CONC_FLOOR_TOKENS)` (keeping the choice unconditionally
 ///   monotonic in `room`, protecting concurrent KV room on tight boxes, and letting roomy hosts widen to `b.max`
-///   rather than demanding `conc` simultaneous full-window requests that exceed physical RAM).
+///   rather than demanding `conc` simultaneous full-window requests that exceed physical RAM);
+/// - for a streamed auto context (`isStreamedExperts`), rungs up to `streamedPreferredChunkCap(b)` price beside
+///   `conc * min(auto_window, AUTO_CONC_FLOOR_TOKENS)` so prefill chunks do not collapse to `b.min` below full
+///   `auto_window` when `solveMemoryBudgetForPack` reserved the wider arena (#1156).
 /// An auto context of no token refuses as a min that does not fit.
 pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBounds, choice: anytype) anyerror!StaticChunkChoice {
     const kv = bills_policy.defaultKvBits(config);
@@ -266,6 +312,7 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
     const auto_window = ledgerAutoWindow(config);
     const fixed_ctx = ledgerContext(config, 0);
     const auto_conc_floor: u64 = @min(@as(u64, auto_window), AUTO_CONC_FLOOR_TOKENS);
+    const streamed = isStreamedExperts(config);
     var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     const cands = staticChunkCandidates(b, &buf);
 
@@ -289,10 +336,7 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
             const tokens: u64 = @max(fixed_ctx.tokens, 1);
             if (top_arena +| (conc *| t_top.at(tokens)) <= room) return .{ .chunk = c_top };
         } else if (auto_window > 0) {
-            const req_need_top = if (conc > 1)
-                @max(t_top.at(auto_window), conc *| t_top.at(auto_conc_floor))
-            else
-                t_top.at(auto_window);
+            const req_need_top = autoChunkReqNeed(streamed, b, c_top, t_top, conc, auto_window, auto_conc_floor, auto_window);
             if (top_arena +| req_need_top <= room and
                 ledger_mod.contextFor(room -| top_arena, narrow, auto_window) > 0)
             {
@@ -321,7 +365,6 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
     const narrow_arena = try choice.arena.of(b.min);
     const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, auto_window));
     const tokens: u64 = @max(ctx.tokens, 1);
-    const auto_conc = conc > 1;
     if (ctx.tokens > 0) {
         for (cands) |c| {
             const a = if (c == b.min)
@@ -331,15 +374,65 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
             else
                 try choice.arena.of(c);
             const t = if (c == b.min) narrow else ledgerTermsAt(config, kv, c).?;
-            const req_need = if (auto_conc)
-                @max(t.at(auto_window), conc *| t.at(auto_conc_floor))
-            else
-                conc *| t.at(tokens);
+            const req_need = autoChunkReqNeed(streamed, b, c, t, conc, auto_window, auto_conc_floor, tokens);
             if (a +| req_need <= room) return .{ .chunk = c };
         }
         if (conc > 1 and cands.len > 0 and narrow_arena +| narrow.at(tokens) <= room) return .{ .chunk = b.min };
     }
     return .{ .refused = .{ .min = b.min, .needed = narrow_arena +| narrow.at(tokens), .free = room, .context = ctx.source } };
+}
+
+/// Diagnostic hint for a streamed static-bill load that landed on a chunk narrower than `b.max`:
+/// names the next wider chunk rung and the reduced expert slots/layer that would make it fit (#1156).
+pub const StreamedWiderHint = struct {
+    wider_chunk: u32,
+    fits_slots: u16,
+};
+
+/// PURE: when a streamed static-bill load chose `chosen < b.max`, computes how many expert slots/layer
+/// would fit the next wider rung in `b`. Returns null for resident loads, pinned loads (`chosen >= b.max`),
+/// or when no valid slot count (`>= 2`) would make the next wider rung fit.
+pub fn streamedWiderChunkHint(
+    config: *const model_mod.ModelConfig,
+    b: ChunkBounds,
+    chosen: u32,
+    choice: anytype,
+) anyerror!?StreamedWiderHint {
+    if (!isStreamedExperts(config)) return null;
+    if (config.expert_cache_slots <= 2 or config.expert_cache_bytes == 0) return null;
+    var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
+    const cands = staticChunkCandidates(b, &buf);
+    var next_wider: ?u32 = null;
+    for (cands) |c| {
+        if (c > chosen) next_wider = c else break;
+    }
+    const wider = next_wider orelse return null;
+    const kv = bills_policy.defaultKvBits(config);
+    const room = choiceRoom(choice);
+    const conc: u64 = @max(1, config.max_concurrent);
+    const auto_window = ledgerAutoWindow(config);
+    const fixed_ctx = ledgerContext(config, 0);
+    const auto_conc_floor: u64 = @min(@as(u64, auto_window), AUTO_CONC_FLOOR_TOKENS);
+    const t = ledgerTermsAt(config, kv, wider) orelse return null;
+    const a = try choice.arena.of(wider);
+    const req_need: u64 = if (fixed_ctx.source != .auto)
+        conc *| t.at(@max(fixed_ctx.tokens, 1))
+    else
+        autoChunkReqNeed(true, b, wider, t, conc, auto_window, auto_conc_floor, auto_window);
+    const needed = a +| req_need;
+    if (needed <= room) return null;
+    const shortfall = needed - room;
+    const per_slot = config.expert_cache_bytes / config.expert_cache_slots;
+    if (per_slot == 0) return null;
+    const drop = std.math.divCeil(u64, shortfall, per_slot) catch return null;
+    if (drop == 0 or drop >= config.expert_cache_slots) return null;
+    const fits_slots: u64 = config.expert_cache_slots - drop;
+    if (fits_slots < 2) return null;
+    if (config.expert_shape.layer_floor_bytes > 0) {
+        const layers: u64 = @intCast(config.expertLayerCount());
+        if (fits_slots *| per_slot < layers *| config.expert_shape.layer_floor_bytes) return null;
+    }
+    return .{ .wider_chunk = wider, .fits_slots = @intCast(fits_slots) };
 }
 
 /// The refusal a load on the ledger gives before it records its plans: its choice's with no arena at any chunk, a lower

@@ -615,6 +615,8 @@ pub fn resolveStreamingBudgetPlan(
                 log.info("{s}\n", .{streaming_budget_mod.budgetOriginLine(&origin_buf, budget, if (ev.plan.resolved.ledger) |led| led.resident else false)});
                 var bd_buf: [512]u8 = undefined;
                 log.info("{s}\n", .{streaming_budget_mod.memoryBudgetBreakdownLine(&bd_buf, budget.tenths, ev.plan, ev.breakdown)});
+                var ct_buf: [256]u8 = undefined;
+                if (streaming_budget_mod.streamedChunkTradeLine(&ct_buf, ev)) |ct| log.info("{s}\n", .{ct});
                 var td_buf: [256]u8 = undefined;
                 if (streaming_budget_mod.residentContextTradeDownLine(&td_buf, budget.tenths, budget.bytes, ev)) |td| log.info("{s}\n", .{td});
                 break :blk .{ .plan = ev.plan, .weights_budget = ev.breakdown.weights_budget_bytes };

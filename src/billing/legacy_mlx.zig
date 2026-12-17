@@ -61,13 +61,58 @@ pub fn expertStreamingServingBytes(config: *const model_mod.ModelConfig) u64 {
     return one_prefill +| extra_slots;
 }
 
+/// Preferred prefill chunk rung reserved by a static-bill ledger load before filling marginal
+/// expert cache slots (#1156):
+/// - Resident loads (`!expert_streaming or expert_resident`), off-ledger loads, explicit chunk pins
+///   (`b.min >= b.max`), and minimum-floor slot counts (`<= 2` or at `layer_floor_bytes`) stay at `b.min`.
+/// - Streamed static-bill loads reserve the widest rung up to `STREAMED_PREFERRED_CHUNK_MAX` (clamped
+///   to `[b.min, b.max]`) whose extra arena above `b.min` is either at most `1 / STREAMED_ARENA_CACHE_RATIO`
+///   of `config.expert_cache_bytes` or at most one expert slot/layer (`delta <= per_slot`, closing tight-budget
+///   sawtooth cliffs where the `[0, per_slot)` slot remainder itself straddles a rung step). Because each rung's
+///   threshold is a fixed constant independent of `s(b.min)`, the reserved chunk is monotonically non-decreasing
+///   in `expert_cache_bytes` and shrinking resident weights can never drop a chunk rung to buy 1 marginal slot.
+pub fn streamedLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
+    var bbuf: [256]u8 = undefined;
+    const b: bills_ledger.ChunkBounds = switch (bills_ledger.prefillChunkBounds(&bbuf, config)) {
+        .bounds => |bounds| bounds,
+        .refused => return bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+    };
+    if (!bills_ledger.ledgerArch(config) or !bills_ledger.isStreamedExperts(config)) return b.min;
+    if (b.min_given or b.min >= b.max or config.expert_cache_bytes == 0 or config.expert_cache_slots <= 2) return b.min;
+    const per_slot = config.expert_cache_bytes / config.expert_cache_slots;
+    // Preserve the exact minimum viable budget (`min_tenths`) at the rate-group slot floor (`s == min_slots`).
+    if (config.expert_shape.layer_floor_bytes > 0) {
+        const layers: u64 = @intCast(config.expertLayerCount());
+        if (config.expert_cache_bytes -| per_slot < layers *| config.expert_shape.layer_floor_bytes) return b.min;
+    }
+    const kv = bills_policy.defaultKvBits(config);
+    const floor_arena = warmChunkPeakBytes(config, kv, b.min);
+    const cap = bills_ledger.streamedPreferredChunkCap(b);
+    var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
+    for (bills_ledger.staticChunkCandidates(b, &cands_buf)) |c| {
+        if (c <= b.min) break;
+        if (c > cap) continue;
+        const delta = warmChunkPeakBytes(config, kv, c) -| floor_arena;
+        if (config.expert_cache_bytes >= bills_ledger.STREAMED_ARENA_CACHE_RATIO *| delta or delta <= per_slot) return c;
+    }
+    return b.min;
+}
+
+/// Arena bytes reserved beside a static-bill ledger load before load-time plan recording:
+/// `warmFloorChunkBytes` (`b.min`) on resident/pinned/floor loads, or `streamedLedgerArenaChunk(config)`
+/// on streamed static-bill loads so marginal expert slots do not displace a wider prefill chunk rung (#1156).
+pub fn ledgerArenaFloorBytes(config: *const model_mod.ModelConfig) u64 {
+    return warmChunkPeakBytes(config, bills_policy.defaultKvBits(config), streamedLedgerArenaChunk(config));
+}
+
 /// What a load on the ledger commits beside its weights and slots that is known before it loads: the bill's margin,
-/// its fixed held-restore-points host line (`heldPointsBill`), and the lower bound of its arena, the forward of the
-/// narrowest chunk it may fix (`warmFloorChunkBytes`, respecting `--prefill-chunk-min` since an arena only grows with
-/// the chunk). The pool's kept buffers and the pipelines are known only once the load made them: the ledger, held to
-/// the same budget (`static_bill.budgetWithin`), refuses a load whose measured bill is past it. 0 for a load off the ledger.
+/// its fixed held-restore-points host line (`heldPointsBill`), and its pre-load arena commitment
+/// (`ledgerArenaFloorBytes`: `b.min` on resident/pinned/floor loads, or the streamed preferred chunk rung on
+/// streamed static-bill loads so marginal expert slots never steal a chunk rung). The pool's kept buffers and the
+/// pipelines are known only once the load made them: the ledger, held to the same budget (`static_bill.budgetWithin`),
+/// refuses a load whose measured bill is past it. 0 for a load off the ledger.
 pub fn ledgerBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
-    return bills_ledger.ledgerBesideLoadBytesFor(config, warmFloorChunkBytes(config));
+    return bills_ledger.ledgerBesideLoadBytesFor(config, ledgerArenaFloorBytes(config));
 }
 
 /// The prefill working set that is NOT the KV cache: score scratch, the
@@ -457,10 +502,10 @@ pub fn sizerPrefillChunkNow(config: *const model_mod.ModelConfig) u32 {
 }
 
 /// Budget an unbudgeted ledger load desires when opening beside ready ledger donors:
-/// held bytes + ledger margin/heldPointsBill/arena floor (`ledgerBesideLoadBytes`) + `max(1, max_concurrent)`
+/// held bytes + ledger margin/heldPointsBill/arena (`ledgerBesideLoadBytes`) + `max(1, max_concurrent)`
 /// requests at its window (or pinned context when fixed).
 pub fn ledgerDesiredBudget(config: *const model_mod.ModelConfig, held_bytes: u64) u64 {
-    return bills_ledger.ledgerDesiredBudgetFor(config, held_bytes, warmFloorChunkBytes(config));
+    return bills_ledger.ledgerDesiredBudgetFor(config, held_bytes, ledgerArenaFloorBytes(config));
 }
 
 /// Freeze this model's prefill chunk at load, from live memory. Idempotent.

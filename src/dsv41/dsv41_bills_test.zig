@@ -1387,11 +1387,12 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
 
         const kv = bills_policy.defaultKvBits(&ev3.config);
         const terms = dsv41_bill.ledgerTerms(&ev3.config, kv, 512).?;
-        const arena_512 = bills_mlx.warmFloorChunkBytes(&ev3.config);
-        const model_bill_512 = ev3.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| arena_512;
-        try t.expect(model_bill_512 +| 3 *| terms.at(1_000_000) <= B);
+        const arena_res = bills_mlx.ledgerArenaFloorBytes(&ev3.config);
+        const model_bill_res = ev3.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| arena_res;
+        try t.expect(ev3.breakdown.reserved_chunk >= 2048);
+        try t.expect(model_bill_res +| 3 *| terms.at(1_000_000) <= B);
         try t.expectEqual(
-            static_bill.sealFloorBytes(&ev3.config, B, model_bill_512, terms, 1_000_000),
+            static_bill.sealFloorBytes(&ev3.config, B, model_bill_res, terms, 1_000_000),
             @min(B, ev3.breakdown.total_need_bytes),
         );
 
@@ -1399,8 +1400,7 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         const gate3 = (try streaming_budget.resolveStreamedColdLoadGate(&pack, .total_memory, B, true, false, false)).gate_bytes;
         try t.expectEqual(ev3.breakdown.total_need_bytes, gate3);
 
-        // Serve-side chooseLedgerPrefillChunk must NOT widen arena to 2048 and steal slots 2 & 3 when room fits
-        // 512 + 3 * terms.at(1M) but not 2048 + 3 * terms.at(1M).
+        // Serve-side chooseLedgerPrefillChunk admits the reserved 2048 chunk while preserving all 3 concurrent 1M slots.
         const AnalyticalArena = struct {
             cfg_ptr: *const model_mod.ModelConfig,
             kv_bits: u64,
@@ -1414,7 +1414,7 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         const open_room = B -| ev3.breakdown.weights_budget_bytes -| bills_machine.billMarginBytes();
         const bounds: bills_ledger.ChunkBounds = .{ .min = 512, .max = 2048 };
         const chosen = (try bills_ledger.chooseLedgerPrefillChunk(&ev3.config, bounds, .{ .room = open_room, .arena = arena_iface })).chunk;
-        try t.expectEqual(@as(u32, 512), chosen);
+        try t.expectEqual(@as(u32, 2048), chosen);
         try t.expect((try arena_iface.of(chosen)) +| 3 *| terms.at(1_000_000) <= open_room);
     }
 
@@ -1489,10 +1489,12 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         .free = 99 * GiB,
     };
     const fit_t = streaming_budget.memoryBudgetThatFits(1100, &pack, true, 0, false, readings_99);
-    const want_fit_t: u32 = if (@import("sushi_exl3").kernels.int8MoeActive()) 991 else 992;
-    try t.expectEqual(want_fit_t, fit_t);
+    try t.expect(fit_t >= 990 and fit_t <= 993);
     const ev_fit = (try streaming_budget.solveMemoryBudgetForPack(&pack, streaming_budget.memoryBudgetTenthsToBytes(fit_t), true, 0, false)).fits;
+    try t.expect(ev_fit.breakdown.total_need_bytes <= 99 * GiB);
     try t.expect(streaming_budget.expertCacheRefusal(&ev_fit.config, ev_fit.resident, readings_99) == null);
+    const ev_over = (try streaming_budget.solveMemoryBudgetForPack(&pack, streaming_budget.memoryBudgetTenthsToBytes(fit_t + 1), true, 0, false)).fits;
+    try t.expect(ev_over.breakdown.total_need_bytes > 99 * GiB);
 
     const low_ev = (try streaming_budget.solveMemoryBudgetForPack(&pack, 20 * GiB, true, 0, false)).fits;
     try t.expect(low_ev.config.max_concurrent < 3);
@@ -1800,11 +1802,12 @@ test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory
 
     const kv = bills_policy.defaultKvBits(&ev.config);
     const terms = dsv41_bill.ledgerTerms(&ev.config, kv, 512).?;
-    const arena_512 = bills_mlx.warmFloorChunkBytes(&ev.config);
-    const model_bill_512 = ev.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| arena_512;
-    try t.expect(model_bill_512 +| 3 *| terms.at(1_048_576) <= budget);
+    const arena_res = bills_mlx.ledgerArenaFloorBytes(&ev.config);
+    const model_bill_res = ev.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| arena_res;
+    try t.expect(ev.breakdown.reserved_chunk >= 2048);
+    try t.expect(model_bill_res +| 3 *| terms.at(1_048_576) <= budget);
     try t.expectEqual(
-        static_bill.sealFloorBytes(&ev.config, budget, model_bill_512, terms, 1_048_576),
+        static_bill.sealFloorBytes(&ev.config, budget, model_bill_res, terms, 1_048_576),
         @min(budget, ev.breakdown.total_need_bytes),
     );
 
@@ -1821,7 +1824,7 @@ test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory
     const open_room = budget -| ev.breakdown.weights_budget_bytes -| bills_machine.billMarginBytes();
     const bounds: bills_ledger.ChunkBounds = .{ .min = 512, .max = 2048 };
     const chosen = (try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{ .room = open_room, .arena = arena_iface })).chunk;
-    try t.expectEqual(@as(u32, 512), chosen);
+    try t.expectEqual(@as(u32, 2048), chosen);
     try t.expect((try arena_iface.of(chosen)) +| 3 *| terms.at(1_048_576) <= open_room);
 }
 
@@ -2395,4 +2398,438 @@ test "dsv41 bill: resident NAX ablationWorkspace covers 192-row joined verify" {
     seqs32[0] = 1 + 64 + dsv41_config.verify_rows;
     const rows32: [32]u64 = @splat(6);
     try t.expect(hold >= dsv41_bill.joinedGroupsCapOnWith(c, true, &rows32, &seqs32, true));
+}
+
+test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monotonic across 40 GB and ~53 GB budgets with pin and resident invariance" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const status_mod = @import("../status.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    const saved_max_chunk = settings_resolve.launch.prefill_chunk_max;
+    const saved_margin = bills_machine.bill_margin_override.*;
+    const saved_mem = status_mod.total_mem_override;
+    const saved_disk = bills_server_state.prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.prefix_cache_mem_flag;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+        settings_resolve.launch.prefill_chunk_max = saved_max_chunk;
+        bills_machine.bill_margin_override.* = saved_margin;
+        status_mod.total_mem_override = saved_mem;
+        bills_server_state.prefix_cache_disk_flag = saved_disk;
+        bills_server_state.prefix_cache_mem_flag = saved_ram;
+    }
+
+    bills_server_state.server_config.max_context_size = 0;
+    bills_server_state.max_concurrent_flag = 1;
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = null;
+    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    status_mod.total_mem_override = 64 * GiB;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = false,
+    };
+    cfg.dsv41 = try dsv41_config.releaseStqForTest();
+    const own = &cfg.dsv41.?;
+    cfg.num_hidden_layers = own.layers;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_experts = own.experts;
+    cfg.num_experts_per_tok = own.top_k;
+    cfg.hidden_size = own.dim;
+    cfg.moe_intermediate_size = own.moe_inter;
+    cfg.expert_hidden = own.moe_inter;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    @import("../cooler_side.zig").forTest(&cfg, true);
+    defer @import("../cooler_side.zig").forTest(&cfg, false);
+
+    // Issue #1156 pack geometry: DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw (~626 MiB/slot across 40 MoE layers,
+    // 384 experts => ~235 GiB all experts; Pack A resident weights 10,323 MiB, Pack B 10,023 MiB).
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_slot_target: u64 = 626 * MiB;
+    const per_expert: u64 = per_slot_target / layers;
+    cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+
+    // Measured #1156 Cooler arena sizes on M2 Max 64 GB (1024 -> 1452 MiB, 2048 -> 2109 MiB, 4096 -> 3748 MiB).
+    const MeasuredArena1156 = struct {
+        fn at(_: *anyopaque, chunk: u32) anyerror!u64 {
+            return switch (chunk) {
+                512 => 1000 * MiB,
+                1024 => 1452 * MiB,
+                2048 => 2109 * MiB,
+                4096 => 3748 * MiB,
+                8192 => 7200 * MiB,
+                else => 14_000 * MiB,
+            };
+        }
+        var tok: u8 = 0;
+        const iface: bills.ArenaAt = .{ .ctx = &tok, .at = at };
+    };
+
+    const mkPack = struct {
+        fn of(base_cfg: model_mod.ModelConfig, trunk_mib: u64, pe: u64) streaming_budget.StreamingPack {
+            return .{
+                .streamed = base_cfg,
+                .split = .{ .trunk = trunk_mib * MiB, .mtp = 0, .vision = 0 },
+                .per_expert = pe,
+            };
+        }
+    }.of;
+
+    var bbuf: [256]u8 = undefined;
+    const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    try t.expectEqual(@as(u32, 512), bounds.min);
+    try t.expectEqual(@as(u32, 8192), bounds.max);
+
+    const margin = bills_machine.billMarginBytes();
+
+    // 1. --memory-budget-gb 40: Pack A (10,323 MB) vs Pack B (10,023 MB) and a full 1,800 MB downward weight
+    //    sweep crossing multiple per_slot boundaries must NEVER drop a prefill chunk rung when weights shrink.
+    const budget_40 = 40 * GiB;
+    const pack_a = mkPack(cfg, 10_323, per_expert);
+    const pack_b = mkPack(cfg, 10_023, per_expert);
+    const ev_40_a = (try streaming_budget.solveMemoryBudgetForPack(&pack_a, budget_40, false, 0, false)).fits;
+    const ev_40_b = (try streaming_budget.solveMemoryBudgetForPack(&pack_b, budget_40, false, 0, false)).fits;
+    try t.expect(!ev_40_a.breakdown.resident and !ev_40_b.breakdown.resident);
+    try t.expect(ev_40_a.breakdown.reserved_chunk >= 2048);
+    try t.expect(ev_40_b.breakdown.reserved_chunk >= ev_40_a.breakdown.reserved_chunk);
+    try t.expect(ev_40_a.breakdown.slots_traded_for_chunk > 0);
+    var ct_buf: [256]u8 = undefined;
+    const trade_line = streaming_budget.streamedChunkTradeLine(&ct_buf, ev_40_a) orelse return error.TestExpectedTradeLine;
+    try t.expect(std.mem.indexOf(u8, trade_line, "[expert-stream] reserved prefill chunk") != null);
+    try t.expect(std.mem.indexOf(u8, trade_line, "slots/layer") != null);
+
+    // Check both conservative (held = weights_budget) and realistic (held = trunk + cache) openLedger rooms.
+    for ([_]bool{ false, true }) |realistic_held| {
+        var prev_chunk: u32 = 0;
+        var prev_reserved: u32 = 0;
+        var w_mib: u64 = 10_923;
+        while (w_mib >= 9_123) : (w_mib -= 100) {
+            const pk = mkPack(cfg, w_mib, per_expert);
+            const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_40, false, 0, false)).fits;
+            try t.expect(ev.breakdown.reserved_chunk >= prev_reserved);
+            prev_reserved = ev.breakdown.reserved_chunk;
+
+            const held = if (realistic_held)
+                ev.resident +| ev.breakdown.cache_bytes
+            else
+                ev.breakdown.weights_budget_bytes;
+            const open_room = budget_40 -| held -| margin -| bills_policy.heldPointsBill(&ev.config);
+            const pick = try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{
+                .room = open_room,
+                .arena = MeasuredArena1156.iface,
+            });
+            try t.expect(pick == .chunk);
+            try t.expect(pick.chunk >= 2048);
+            try t.expect(pick.chunk >= prev_chunk);
+            prev_chunk = pick.chunk;
+        }
+    }
+    const room_40_a = budget_40 -| ev_40_a.breakdown.weights_budget_bytes -| margin;
+    const room_40_b = budget_40 -| ev_40_b.breakdown.weights_budget_bytes -| margin;
+    const chunk_40_a = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_a.config, bounds, .{ .room = room_40_a, .arena = MeasuredArena1156.iface })).chunk;
+    const chunk_40_b = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_b.config, bounds, .{ .room = room_40_b, .arena = MeasuredArena1156.iface })).chunk;
+    try t.expectEqual(@as(u32, 2048), chunk_40_a);
+    try t.expectEqual(@as(u32, 2048), chunk_40_b);
+
+    // 2. Default (~53 GB) on M2 Max 64 GB (`ramDefaultBudgetForPlan`): Pack A (10,323 MB), Pack B (10,023 MB),
+    //    and a 1,800 MB downward sweep all land cleanly on chunk 4096 without flipping 2048 <-> 4096.
+    const ceil_53 = 53 * GiB;
+    const lim_53 = bills_machine.BudgetLimits{
+        .wired_limit = 0,
+        .ceiling = ceil_53,
+        .ceiling_name = "the GPU working-set limit",
+        .margin = 0,
+        .user_wire = 0,
+        .user_wire_name = "",
+        .user_wire_margin = GiB,
+    };
+    const NoFreeStep = struct {
+        fn needAt(_: u64) ?u64 {
+            return 0;
+        }
+    };
+    const no_free = streaming_budget.NeedPlanner.fromStateless(NoFreeStep.needAt);
+
+    const PackPlan = struct {
+        pk: streaming_budget.StreamingPack,
+        beside: u64 = 0,
+        mtp_on: bool = false,
+        pub fn planAt(self: @This(), budget_bytes: u64) ?streaming_budget.PlannedBudget {
+            const p = streaming_budget.planFromPack(&self.pk, budget_bytes, false) catch return null;
+            var planned = self.pk.streamed;
+            streaming_budget.applyStreamingPlan(&planned, p, budget_bytes);
+            return .{ .config = planned, .resident = p.split.trunk +| p.split.mtp +| p.split.vision };
+        }
+    };
+
+    var prev_53_chunk: u32 = 0;
+    var w53_mib: u64 = 10_923;
+    while (w53_mib >= 9_123) : (w53_mib -= 100) {
+        const pk = mkPack(cfg, w53_mib, per_expert);
+        const pp = PackPlan{ .pk = pk };
+        const plan_src = streaming_budget.BudgetPlanSource.from(PackPlan, &pp);
+        const def = streaming_budget.ramDefaultBudgetForPlan(.gb64, cfg.expert_shape.all_bytes + pk.split.trunk, 0, lim_53, plan_src, no_free);
+        try t.expect(!def.resident);
+        const at = pp.planAt(def.bytes).?;
+        const open_room = ceil_53 -| def.bytes -| margin -| bills_policy.heldPointsBill(&at.config);
+        const pick = try bills_ledger.chooseLedgerPrefillChunk(&at.config, bounds, .{
+            .room = open_room,
+            .arena = MeasuredArena1156.iface,
+        });
+        try t.expect(pick == .chunk);
+        try t.expectEqual(@as(u32, 4096), pick.chunk);
+        try t.expect(pick.chunk >= prev_53_chunk);
+        prev_53_chunk = pick.chunk;
+    }
+
+    // 3. Explicit --prefill-chunk-min/max pin invariance: pinning 2048/2048 leaves bounds exact, trades 0 slots,
+    //    emits no trade line, and emits no wider-chunk hint.
+    settings_resolve.launch.prefill_chunk_min = 2048;
+    settings_resolve.launch.prefill_chunk_max = 2048;
+    const pinned_bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    try t.expectEqual(@as(u32, 2048), pinned_bounds.min);
+    try t.expectEqual(@as(u32, 2048), pinned_bounds.max);
+    const ev_pin_a = (try streaming_budget.solveMemoryBudgetForPack(&pack_a, budget_40, false, 0, false)).fits;
+    const ev_pin_b = (try streaming_budget.solveMemoryBudgetForPack(&pack_b, budget_40, false, 0, false)).fits;
+    try t.expectEqual(@as(u32, 2048), ev_pin_a.breakdown.reserved_chunk);
+    try t.expectEqual(@as(u32, 2048), ev_pin_b.breakdown.reserved_chunk);
+    try t.expectEqual(@as(u16, 0), ev_pin_a.breakdown.slots_traded_for_chunk);
+    try t.expectEqual(@as(u16, 0), ev_pin_b.breakdown.slots_traded_for_chunk);
+    try t.expect(streaming_budget.streamedChunkTradeLine(&ct_buf, ev_pin_a) == null);
+    try t.expect((try bills_ledger.streamedWiderChunkHint(&ev_pin_a.config, pinned_bounds, 2048, .{
+        .room = budget_40 -| ev_pin_a.breakdown.weights_budget_bytes -| margin,
+        .arena = MeasuredArena1156.iface,
+    })) == null);
+
+    // Explicit --prefill-chunk-min 512 opts out to bare floor; --prefill-chunk-max 1024 caps reservation at 1024.
+    settings_resolve.launch.prefill_chunk_min = 512;
+    settings_resolve.launch.prefill_chunk_max = null;
+    const ev_min512 = (try streaming_budget.solveMemoryBudgetForPack(&pack_a, budget_40, false, 0, false)).fits;
+    try t.expectEqual(@as(u32, 512), ev_min512.breakdown.reserved_chunk);
+    try t.expectEqual(@as(u16, 0), ev_min512.breakdown.slots_traded_for_chunk);
+    try t.expect(ev_min512.breakdown.slots_per_layer > ev_40_a.breakdown.slots_per_layer);
+
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = 1024;
+    const ev_max1024 = (try streaming_budget.solveMemoryBudgetForPack(&pack_a, budget_40, false, 0, false)).fits;
+    try t.expectEqual(@as(u32, 1024), ev_max1024.breakdown.reserved_chunk);
+
+    // 4. Resident load invariance: when all routed experts fit resident, streamedLedgerArenaChunk stays at b.min,
+    //    ledgerArenaFloorBytes == warmFloorChunkBytes, slots_traded_for_chunk == 0, and no trade/hint is emitted.
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = null;
+    const ev_res = (try streaming_budget.solveMemoryBudgetForPack(&pack_a, 300 * GiB, false, 0, false)).fits;
+    try t.expect(ev_res.breakdown.resident);
+    try t.expectEqual(@as(u32, 512), bills_mlx.streamedLedgerArenaChunk(&ev_res.config));
+    try t.expectEqual(bills_mlx.warmFloorChunkBytes(&ev_res.config), bills_mlx.ledgerArenaFloorBytes(&ev_res.config));
+    try t.expectEqual(@as(u16, 0), ev_res.breakdown.slots_traded_for_chunk);
+    try t.expect(streaming_budget.streamedChunkTradeLine(&ct_buf, ev_res) == null);
+    try t.expect((try bills_ledger.streamedWiderChunkHint(&ev_res.config, bounds, 1024, .{
+        .room = 4 * GiB,
+        .arena = MeasuredArena1156.iface,
+    })) == null);
+}
+
+test "issue #1156: tight-budget per_slot sawtooth, layer_floor_bytes floor invariance, and gb96 streamed-to-resident ceiling monotonicity" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const status_mod = @import("../status.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    const saved_max_chunk = settings_resolve.launch.prefill_chunk_max;
+    const saved_margin = bills_machine.bill_margin_override.*;
+    const saved_mem = status_mod.total_mem_override;
+    const saved_disk = bills_server_state.prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.prefix_cache_mem_flag;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+        settings_resolve.launch.prefill_chunk_max = saved_max_chunk;
+        bills_machine.bill_margin_override.* = saved_margin;
+        status_mod.total_mem_override = saved_mem;
+        bills_server_state.prefix_cache_disk_flag = saved_disk;
+        bills_server_state.prefix_cache_mem_flag = saved_ram;
+    }
+
+    bills_server_state.server_config.max_context_size = 0;
+    bills_server_state.max_concurrent_flag = 1;
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = null;
+    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    status_mod.total_mem_override = 64 * GiB;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = false,
+    };
+    cfg.dsv41 = try dsv41_config.releaseStqForTest();
+    const own = &cfg.dsv41.?;
+    cfg.num_hidden_layers = own.layers;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_experts = own.experts;
+    cfg.num_experts_per_tok = own.top_k;
+    cfg.hidden_size = own.dim;
+    cfg.moe_intermediate_size = own.moe_inter;
+    cfg.expert_hidden = own.moe_inter;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    @import("../cooler_side.zig").forTest(&cfg, true);
+    defer @import("../cooler_side.zig").forTest(&cfg, false);
+
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_slot_target: u64 = 626 * MiB;
+    const per_expert: u64 = per_slot_target / layers;
+    cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+
+    const kv = bills_policy.defaultKvBits(&cfg);
+    const AnalyticalArena = struct {
+        cfg_ptr: *const model_mod.ModelConfig,
+        kv_bits: u64,
+        fn at(ctx_ptr: *anyopaque, chunk: u32) anyerror!u64 {
+            const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+            return bills_mlx.warmChunkPeakBytes(self.cfg_ptr, self.kv_bits, chunk);
+        }
+    };
+    var bbuf: [256]u8 = undefined;
+    const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    const margin = bills_machine.billMarginBytes();
+
+    // 1. Tight budgets (26 GiB, slots 3..6) where `delta(1024) <= per_slot`: shrinking weights must NEVER
+    //    sawtooth `1024 -> 512` across slot boundaries under the analytical arena.
+    const budget_26 = 26 * GiB;
+    var prev_chunk: u32 = 0;
+    var prev_res: u32 = 0;
+    var w_mib: u64 = 11_400;
+    while (w_mib >= 8_400) : (w_mib -= 150) {
+        const pk = streaming_budget.StreamingPack{
+            .streamed = cfg,
+            .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
+            .per_expert = per_expert,
+        };
+        const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_26, false, 0, false)).fits;
+        try t.expect(ev.breakdown.reserved_chunk >= prev_res);
+        prev_res = ev.breakdown.reserved_chunk;
+
+        const open_room = budget_26 -| ev.breakdown.weights_budget_bytes -| margin;
+        var aa = AnalyticalArena{ .cfg_ptr = &ev.config, .kv_bits = kv };
+        const aa_iface: bills.ArenaAt = .{ .ctx = &aa, .at = AnalyticalArena.at };
+        const pick = try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{ .room = open_room, .arena = aa_iface });
+        try t.expect(pick == .chunk);
+        try t.expect(pick.chunk >= prev_chunk);
+        prev_chunk = pick.chunk;
+    }
+    try t.expect(prev_chunk >= 1024);
+
+    // 2. Rate-group `layer_floor_bytes > 0`: exact minimum viable budget (`min_tenths`) stays identical to bare
+    //    `b.min` (512) when `s == min_slots`, even when `delta(1024) <= per_slot` and `min_slots * per_slot` is large.
+    var floor_cfg = cfg;
+    floor_cfg.expert_shape.layer_floor_bytes = 8 * per_expert; // min_slots == 8
+    const floor_pk = streaming_budget.StreamingPack{
+        .streamed = floor_cfg,
+        .split = .{ .trunk = 10_323 * MiB, .mtp = 0, .vision = 0 },
+        .per_expert = per_expert,
+    };
+    const tiny_unpinned = (try streaming_budget.solveMemoryBudgetForPack(&floor_pk, 1 * GiB, false, 0, false)).too_small;
+    settings_resolve.launch.prefill_chunk_min = 512;
+    const tiny_pinned = (try streaming_budget.solveMemoryBudgetForPack(&floor_pk, 1 * GiB, false, 0, false)).too_small;
+    settings_resolve.launch.prefill_chunk_min = null;
+    try t.expectEqual(tiny_pinned.min_tenths, tiny_unpinned.min_tenths);
+    try t.expectEqual(@as(u16, 8), tiny_unpinned.floor.slots_per_layer);
+    try t.expectEqual(@as(u32, 512), tiny_unpinned.floor.reserved_chunk);
+
+    // 3. `limitsDefaultForPlan` monotonicity across the streamed -> resident transition on `.gb96`:
+    //    increasing ceiling across `resident_need + resident_beside` must never drop from resident back to streamed.
+    var small_cfg = cfg;
+    const small_pe: u64 = 1_500_000;
+    small_cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * small_pe,
+        .pool_bytes = small_cfg.expertPoolBytes(),
+    };
+    const small_pk = streaming_budget.StreamingPack{
+        .streamed = small_cfg,
+        .split = .{ .trunk = 30 * GiB, .mtp = 0, .vision = 0 },
+        .per_expert = small_pe,
+    };
+    const PackPlan = struct {
+        pk: streaming_budget.StreamingPack,
+        beside: u64 = 0,
+        mtp_on: bool = false,
+        pub fn planAt(self: @This(), budget_bytes: u64) ?streaming_budget.PlannedBudget {
+            const p = streaming_budget.planFromPack(&self.pk, budget_bytes, false) catch return null;
+            var planned = self.pk.streamed;
+            streaming_budget.applyStreamingPlan(&planned, p, budget_bytes);
+            return .{ .config = planned, .resident = p.split.trunk +| p.split.mtp +| p.split.vision };
+        }
+    };
+    const pp = PackPlan{ .pk = small_pk };
+    const plan_src = streaming_budget.BudgetPlanSource.from(PackPlan, &pp);
+    const NoFree = struct {
+        fn needAt(_: u64) ?u64 {
+            return 0;
+        }
+    };
+    const no_free = streaming_budget.NeedPlanner.fromStateless(NoFree.needAt);
+    const res_p = try streaming_budget.planFromPack(&small_pk, 1 << 50, false);
+    const res_led = res_p.resolved.ledger.?;
+    const res_need = res_led.trunk_bytes +| res_led.mtp_bytes +| res_led.vision_bytes +| res_led.pool_bytes +| res_led.cache_bytes;
+    var res_c = small_cfg;
+    streaming_budget.applyStreamingPlan(&res_c, res_p, 1 << 50);
+    const res_beside = streaming_budget.plannedRamDefaultBeside(&res_c);
+
+    var prev_gb96_bytes: u64 = 0;
+    for ([_]u64{ 50 * GiB, 52 * GiB + 512 * MiB, 53 * GiB + 512 * MiB, 54 * GiB, 55 * GiB, 82 * GiB }) |ceil| {
+        const lim96 = bills_machine.BudgetLimits{
+            .wired_limit = 0,
+            .ceiling = ceil,
+            .ceiling_name = "gpu",
+            .margin = 0,
+            .user_wire = 0,
+            .user_wire_name = "",
+            .user_wire_margin = GiB,
+        };
+        const d96 = streaming_budget.ramDefaultBudgetForPlan(.gb96, res_need, res_beside, lim96, plan_src, no_free);
+        try t.expect(d96.bytes >= prev_gb96_bytes);
+        prev_gb96_bytes = d96.bytes;
+        if (ceil >= 53 * GiB + 512 * MiB) {
+            const at = pp.planAt(d96.bytes).?;
+            try t.expect(at.config.expert_resident);
+            try t.expect(d96.bytes +| streaming_budget.plannedRamDefaultBeside(&at.config) <= ceil);
+        }
+    }
+    try t.expectEqual(80 * GiB, prev_gb96_bytes);
 }

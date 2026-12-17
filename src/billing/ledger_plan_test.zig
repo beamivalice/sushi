@@ -482,3 +482,119 @@ test "bills_ledger: chooseLedgerPrefillChunk deducts the kv_offload slab once an
     try testing.expectEqual(ledger_plan.ContextSource.auto, all.refused.context);
     try testing.expectEqual(@as(u64, 0), all.refused.free);
 }
+
+test "issue #1156: chooseLedgerPrefillChunk streamed auto-ctx prefers preferred chunk rungs over >64k auto-ctx, stays monotonic, preserves resident behavior, and formats wider-chunk slot hint" {
+    if (comptime !@hasField(arch_config.Tag, "dsv41")) return;
+    const bills_root = @import("root.zig");
+    const bills_policy = @import("policy.zig");
+    const saved_ctx = launch_state.server_config.max_context_size;
+    defer launch_state.server_config.max_context_size = saved_ctx;
+    launch_state.server_config.max_context_size = 0;
+
+    const MiB: u64 = 1 << 20;
+    var base_cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .max_position_embeddings = 1_048_576,
+        .serve_defaults = .{ .context = 1_000_000 },
+        .max_concurrent = 1,
+        .dsv41 = .{
+            .layers = 32,
+            .heads = 16,
+            .head_dim = 128,
+            .rope_dim = 64,
+            .window = 4096,
+            .kv_sources = (@as(u64, 1) << 32) - 1,
+        },
+    };
+    cooler_side.forTest(&base_cfg, true);
+    defer cooler_side.forTest(&base_cfg, false);
+
+    const kv = bills_policy.defaultKvBits(&base_cfg);
+    const bounds: ChunkBounds = .{ .min = 512, .max = 8192 };
+    const t512 = ledger_plan.ledgerTermsAt(&base_cfg, kv, 512).?;
+    const auto_win = ledger_plan.ledgerAutoWindow(&base_cfg);
+    const floor_tok = @min(@as(u64, auto_win), ledger_plan.AUTO_CONC_FLOOR_TOKENS);
+
+    const LadderArena = struct {
+        fn arenaBytes(chunk: u32) u64 {
+            return switch (chunk) {
+                512 => 1000 * MiB,
+                1024 => 1452 * MiB,
+                2048 => 2109 * MiB,
+                4096 => 3748 * MiB,
+                else => 7200 * MiB,
+            };
+        }
+        pub fn of(_: @This(), chunk: u32) anyerror!u64 {
+            return arenaBytes(chunk);
+        }
+    };
+    const arena = LadderArena{};
+
+    // Room that holds 2048 + 64k auto floor, but falls below 512 + full 1M auto_window.
+    const mid_room = LadderArena.arenaBytes(2048) + t512.at(floor_tok);
+    try testing.expect(mid_room < LadderArena.arenaBytes(512) + t512.at(auto_win));
+
+    // 1. Resident load: keeps b.min (512) so auto-context tokens are not traded away.
+    var resident_cfg = base_cfg;
+    resident_cfg.expert_streaming = false;
+    resident_cfg.expert_resident = true;
+    try testing.expectEqual(@as(u32, 512), (try ledger_plan.chooseLedgerPrefillChunk(&resident_cfg, bounds, .{ .room = mid_room, .arena = arena })).chunk);
+
+    // 2. Streamed load: prefers 2048 (within STREAMED_PREFERRED_CHUNK_MAX) once 64k auto floor fits,
+    //    stays unconditionally monotonic across every rung boundary, and honors explicit min_given.
+    var streamed_cfg = base_cfg;
+    streamed_cfg.expert_streaming = true;
+    streamed_cfg.expert_resident = false;
+    streamed_cfg.expert_cache_slots = 42;
+    streamed_cfg.expert_cache_bytes = 42 * 626 * MiB;
+    try testing.expectEqual(@as(u32, 2048), (try ledger_plan.chooseLedgerPrefillChunk(&streamed_cfg, bounds, .{ .room = mid_room, .arena = arena })).chunk);
+
+    var min_given_bounds = bounds;
+    min_given_bounds.min_given = true;
+    try testing.expectEqual(@as(u32, 512), (try ledger_plan.chooseLedgerPrefillChunk(&streamed_cfg, min_given_bounds, .{ .room = mid_room, .arena = arena })).chunk);
+
+    const probes = [_]u64{
+        LadderArena.arenaBytes(512) + t512.at(1),
+        LadderArena.arenaBytes(1024) + t512.at(floor_tok) - 1,
+        LadderArena.arenaBytes(1024) + t512.at(floor_tok),
+        LadderArena.arenaBytes(2048) + t512.at(floor_tok) - 1,
+        LadderArena.arenaBytes(2048) + t512.at(floor_tok),
+        LadderArena.arenaBytes(4096) + t512.at(floor_tok) - 1,
+        LadderArena.arenaBytes(4096) + t512.at(floor_tok),
+        LadderArena.arenaBytes(4096) + t512.at(auto_win),
+        LadderArena.arenaBytes(8192) + t512.at(auto_win) - 1,
+        LadderArena.arenaBytes(8192) + t512.at(auto_win),
+    };
+    var prev: u32 = 0;
+    for (probes) |r| {
+        const pick = try ledger_plan.chooseLedgerPrefillChunk(&streamed_cfg, bounds, .{ .room = r, .arena = arena });
+        try testing.expect(pick == .chunk);
+        try testing.expect(pick.chunk >= prev);
+        prev = pick.chunk;
+    }
+    try testing.expectEqual(@as(u32, 8192), prev);
+
+    // 3. streamedWiderChunkHint & staticPrefillChunkLoadLine: when a 42-slot streamed load lands on 1024
+    //    short of 2048 by 300 MiB (< 1 slot of 626 MiB), it reports "2048 would fit with 41 slots/layer".
+    const short_room = LadderArena.arenaBytes(2048) + t512.at(floor_tok) - 300 * MiB;
+    try testing.expectEqual(@as(u32, 1024), (try ledger_plan.chooseLedgerPrefillChunk(&streamed_cfg, bounds, .{ .room = short_room, .arena = arena })).chunk);
+    const hint = (try ledger_plan.streamedWiderChunkHint(&streamed_cfg, bounds, 1024, .{ .room = short_room, .arena = arena })).?;
+    try testing.expectEqual(@as(u32, 2048), hint.wider_chunk);
+    try testing.expectEqual(@as(u16, 41), hint.fits_slots);
+    var line_buf: [320]u8 = undefined;
+    const line = bills_root.staticPrefillChunkLoadLine(&line_buf, 1024, bounds, 0, hint);
+    try testing.expectEqualStrings(
+        "[prefill] chunk 1024 fixed at load (min 512, max 8192, the default; --prefill-chunk-max sets it; 2048 would fit with 41 slots/layer)",
+        line,
+    );
+    // Resident load never emits a streamed slot hint.
+    try testing.expect((try ledger_plan.streamedWiderChunkHint(&resident_cfg, bounds, 1024, .{ .room = short_room, .arena = arena })) == null);
+    // At b.max (8192) no wider rung exists -> null hint.
+    try testing.expect((try ledger_plan.streamedWiderChunkHint(&streamed_cfg, bounds, 8192, .{ .room = short_room, .arena = arena })) == null);
+    // Rate-group `layer_floor_bytes` floor: never suggest a slot count below the pack's legal slot floor.
+    var floor_streamed_cfg = streamed_cfg;
+    floor_streamed_cfg.num_hidden_layers = 32;
+    floor_streamed_cfg.expert_shape.layer_floor_bytes = (42 * 626 * MiB) / 32; // requires >= 42 slots/layer
+    try testing.expect((try ledger_plan.streamedWiderChunkHint(&floor_streamed_cfg, bounds, 1024, .{ .room = short_room, .arena = arena })) == null);
+}

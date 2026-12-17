@@ -1102,7 +1102,10 @@ fn sizeLedgerAdmission(
     report.max_fitting_context_tokens = max_fits_conc;
 
     const auto_window = bills_ledger.ledgerAutoWindow(config);
-    const target_ctx: u32 = if (opts.ctx_size > 0) opts.ctx_size else @min(max_fits_conc, auto_window);
+    const auto_conc_floor: u64 = @min(@as(u64, auto_window), bills_ledger.AUTO_CONC_FLOOR_TOKENS);
+    const streamed_auto_pref = opts.ctx_size == 0 and bills_ledger.isStreamedExperts(config) and !chunk_bounds.min_given and auto_conc_floor > 0;
+    const pref_cap = bills_ledger.streamedPreferredChunkCap(chunk_bounds);
+    var target_ctx: u32 = if (opts.ctx_size > 0) opts.ctx_size else @min(max_fits_conc, auto_window);
 
     var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     const cands = bills_ledger.staticChunkCandidates(chunk_bounds, &cands_buf);
@@ -1117,13 +1120,21 @@ fn sizeLedgerAdmission(
         for (cands) |rows| {
             const a = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, rows);
             const t = bills_ledger.ledgerTermsAt(config, kv_bits, rows).?;
-            const need_beside = a.narrow +| a.wide +| conc *| t.at(target_ctx);
+            const use_streamed_floor = streamed_auto_pref and rows > chunk_bounds.min and rows <= pref_cap;
+            const req_need: u64 = if (use_streamed_floor) conc *| t.at(auto_conc_floor) else conc *| t.at(target_ctx);
+            const need_beside = a.narrow +| a.wide +| req_need;
             if (need_beside <= room_before_arena and fixed_before_arena <= effective_budget) {
                 chosen_chunk = rows;
                 chosen_narrow = a.narrow;
                 chosen_wide = a.wide;
                 chosen_cached = a.cached;
                 chosen_terms = t;
+                if (use_streamed_floor) {
+                    const room_at_chosen = room_before_arena -| (a.narrow +| a.wide);
+                    const max_fits_chosen = ledger.contextFor(room_at_chosen / conc, t, report.window_tokens);
+                    report.max_fitting_context_tokens = max_fits_chosen;
+                    target_ctx = @min(max_fits_chosen, auto_window);
+                }
                 break;
             }
         }

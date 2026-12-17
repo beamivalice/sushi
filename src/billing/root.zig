@@ -208,6 +208,27 @@ pub fn refuseStaticChunkBeforePlans(config: *const model_mod.ModelConfig, room: 
     return error.PrefillChunkDoesNotFit;
 }
 
+/// Formats the `[prefill]` load line for `fixStaticPrefillChunk`, appending the interleave width and (on a
+/// streamed load that landed below `b.max`) the reduced slot count that would fit the next wider rung (#1156).
+pub fn staticPrefillChunkLoadLine(
+    buf: []u8,
+    chunk: u32,
+    b: bills_ledger.ChunkBounds,
+    beside: u32,
+    hint: ?bills_ledger.StreamedWiderHint,
+) []const u8 {
+    const max_note = if (!b.max_given) ", the default; --prefill-chunk-max sets it" else "";
+    var hint_buf: [64]u8 = undefined;
+    const hint_note: []const u8 = if (hint) |h|
+        std.fmt.bufPrint(&hint_buf, "; {d} would fit with {d} slots/layer", .{ h.wider_chunk, h.fits_slots }) catch ""
+    else
+        "";
+    if (beside != 0 and beside < chunk)
+        return std.fmt.bufPrint(buf, "[prefill] chunk {d} fixed at load (min {d}, max {d}{s}{s}), {d} beside a decoding request", .{ chunk, b.min, b.max, max_note, hint_note, beside }) catch "[prefill] chunk fixed at load"
+    else
+        return std.fmt.bufPrint(buf, "[prefill] chunk {d} fixed at load (min {d}, max {d}{s}{s})", .{ chunk, b.min, b.max, max_note, hint_note }) catch "[prefill] chunk fixed at load";
+}
+
 /// Fixes a static-bill load's prefill chunk once, before its warm (D4): every prefill then runs chunks of it, and
 /// nothing re-sizes it. `ledger` is the load's (`static_bill.open`): the chunk is chosen on it, and a static-bill load
 /// with none (it does not warm) is refused by name. 0 for a load off the static bill.
@@ -232,11 +253,9 @@ pub fn fixStaticPrefillChunk(config: *model_mod.ModelConfig, ledger: ?LedgerChoi
             config.static_prefill_chunk = c;
             config.pinned_prefill_chunk = c;
             const beside = bills_ledger.fixInterleaveChunk(config, c);
-            const max_note = if (!b.max_given) ", the default; --prefill-chunk-max sets it" else "";
-            if (beside != 0 and beside < c)
-                log.info("[prefill] chunk {d} fixed at load (min {d}, max {d}{s}), {d} beside a decoding request\n", .{ c, b.min, b.max, max_note, beside })
-            else
-                log.info("[prefill] chunk {d} fixed at load (min {d}, max {d}{s})\n", .{ c, b.min, b.max, max_note });
+            const hint = bills_ledger.streamedWiderChunkHint(config, b, c, l) catch null;
+            var line_buf: [320]u8 = undefined;
+            log.info("{s}\n", .{staticPrefillChunkLoadLine(&line_buf, c, b, beside, hint)});
             return c;
         },
         .refused => |r| {
