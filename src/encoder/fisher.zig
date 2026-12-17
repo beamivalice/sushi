@@ -212,6 +212,100 @@ pub fn swigluLocalFisher(z: []const f32, u: []const f32, down: []const f32, weig
     }
 }
 
+/// Carry the running f64 sums across row tiles without regrouping additions.
+/// Nonfinite projections exclude a row from just the affected channels.
+pub const SwigluAccum = struct {
+    gate: Lanes = @splat(0),
+    up: Lanes = @splat(0),
+    valid: Lanes = @splat(0),
+    down_norm2: [lanes]f64 = @splat(0),
+
+    pub fn blocksFor(inter: usize) usize {
+        return (inter + lanes - 1) / lanes;
+    }
+};
+
+pub fn swigluLocalFisherInit(sums: []SwigluAccum, down: []const f32, inter: usize) void {
+    std.debug.assert(sums.len == SwigluAccum.blocksFor(inter));
+    @memset(sums, .{});
+    if (inter == 0) return;
+    const hidden = down.len / inter;
+    std.debug.assert(down.len == inter * hidden);
+    for (0..inter) |j| {
+        const col = down[j * hidden ..][0..hidden];
+        var acc: Lanes = @splat(0);
+        var k: usize = 0;
+        while (k + lanes <= hidden) : (k += lanes) {
+            const x: Lanes = @floatCast(@as(@Vector(lanes, f32), col[k..][0..lanes].*));
+            acc += x * x;
+        }
+        var norm: f64 = @reduce(.Add, acc);
+        for (col[k..]) |v| norm += @as(f64, v) * v;
+        sums[j / lanes].down_norm2[j % lanes] = norm;
+    }
+}
+
+pub fn swigluLocalFisherAccum(sums: []SwigluAccum, inter: usize, z: []const f32, u: []const f32, weights: ?[]const f32, limit: f32) void {
+    std.debug.assert(sums.len == SwigluAccum.blocksFor(inter));
+    if (inter == 0) return;
+    const rows = z.len / inter;
+    std.debug.assert(z.len == rows * inter and u.len == z.len);
+    if (weights) |w| std.debug.assert(w.len == rows);
+    const tile = 256;
+    const zero: Lanes = @splat(0);
+    const one: Lanes = @splat(1);
+    const cap: Lanes = @splat(limit);
+    const max: Lanes = @splat(std.math.floatMax(f32));
+    var start: usize = 0;
+    while (start < inter) : (start += tile) {
+        const width = @min(tile, inter - start);
+        const blocks = SwigluAccum.blocksFor(width);
+        for (0..rows) |r| {
+            const wi = if (weights) |ws| ws[r] else 1;
+            if (!std.math.isFinite(wi)) continue;
+            const w: Lanes = @splat(wi);
+            const base = r * inter + start;
+            for (0..blocks) |b| {
+                const block = &sums[start / lanes + b];
+                const i = base + b * lanes;
+                const zi = loadLanes(z[i .. base + width]);
+                const ui = loadLanes(u[i .. base + width]);
+                const finite = @select(bool, @abs(zi) <= max, @abs(ui) <= max, @as(@Vector(lanes, bool), @splat(false)));
+                block.valid += @select(f64, finite, one, zero);
+                const g = if (limit > 0) @min(zi, cap) else zi;
+                const up = if (limit > 0) @max(-cap, @min(ui, cap)) else ui;
+                const sigmoid = one / (one + @exp(-g));
+                const silu = g * sigmoid;
+                const dg = w * up * (sigmoid + silu * (one - sigmoid));
+                const du = w * silu;
+                const gate_sq = @select(f64, finite, dg * dg, zero);
+                const up_sq = @select(f64, finite, du * du, zero);
+                block.gate += if (limit <= 0) gate_sq else @select(f64, zi < cap, gate_sq, zero);
+                block.up += if (limit <= 0) up_sq else @select(f64, @abs(ui) < cap, up_sq, zero);
+            }
+        }
+    }
+}
+
+pub fn swigluLocalFisherFinish(sums: []const SwigluAccum, gate_f: []f32, up_f: []f32) void {
+    std.debug.assert(sums.len == SwigluAccum.blocksFor(gate_f.len) and up_f.len == gate_f.len);
+    const max_f32: f64 = std.math.floatMax(f32);
+    for (0..gate_f.len) |j| {
+        const block = &sums[j / lanes];
+        const lane = j % lanes;
+        const norm = block.down_norm2[lane];
+        const valid = @as([lanes]f64, block.valid)[lane];
+        gate_f[j] = 0;
+        up_f[j] = 0;
+        if (valid == 0 or !std.math.isFinite(norm) or norm <= 0) continue;
+        const factor = norm / valid;
+        const gv = factor * @as([lanes]f64, block.gate)[lane];
+        const uv = factor * @as([lanes]f64, block.up)[lane];
+        gate_f[j] = if (std.math.isNan(gv) or gv <= 0) 0 else if (gv > max_f32) std.math.floatMax(f32) else @floatCast(gv);
+        up_f[j] = if (std.math.isNan(uv) or uv <= 0) 0 else if (uv > max_f32) std.math.floatMax(f32) else @floatCast(uv);
+    }
+}
+
 /// The output scales of weight `w` [in, out] (row-major) under output Fisher `f`, geometric mean 1. A tensor no
 /// calibration row reached (`f` all zero) keeps the RMS scales t_j ~ c_j^(1/2).
 pub fn scales(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32) void {
@@ -697,6 +791,17 @@ test "fisher: tiled SwiGLU agrees with scalar on partial vectors and clipped wei
             swigluLocalFisher(&z, &u, &down, ws, limit, &gate, &up);
             try std.testing.expectEqualSlices(f32, &ref_gate, &gate);
             try std.testing.expectEqualSlices(f32, &ref_up, &up);
+
+            var sums: [SwigluAccum.blocksFor(width)]SwigluAccum = undefined;
+            swigluLocalFisherInit(&sums, &down, width);
+            var first: usize = 0;
+            while (first < rows) : (first += 5) {
+                const end: usize = @min(rows, first + 5);
+                swigluLocalFisherAccum(&sums, width, z[first * width .. end * width], u[first * width .. end * width], if (ws) |w| w[first..end] else null, limit);
+            }
+            swigluLocalFisherFinish(&sums, &ref_gate, &ref_up);
+            try std.testing.expectEqualSlices(f32, &gate, &ref_gate);
+            try std.testing.expectEqualSlices(f32, &up, &ref_up);
         }
     }
 }

@@ -71,9 +71,14 @@ pub const Error = error{
 
 fn widen(dst: []f32, src: []align(1) const u16) void {
     var i: usize = 0;
-    while (i + 8 <= dst.len) : (i += 8) {
+    while (i + 16 <= dst.len) : (i += 16) {
+        const bits: @Vector(16, u16) = src[i..][0..16].*;
+        dst[i..][0..16].* = @as(@Vector(16, f32), @bitCast(@as(@Vector(16, u32), bits) << @splat(16)));
+    }
+    if (i + 8 <= dst.len) {
         const bits: @Vector(8, u16) = src[i..][0..8].*;
         dst[i..][0..8].* = @as(@Vector(8, f32), @bitCast(@as(@Vector(8, u32), bits) << @splat(16)));
+        i += 8;
     }
     while (i < dst.len) : (i += 1) dst[i] = @bitCast(@as(u32, src[i]) << 16);
 }
@@ -110,6 +115,52 @@ fn swiglu(act: []f32, up: []const f32, limit: f32, post: bool) void {
     }
 }
 
+fn ScratchSlot(comptime T: type) type {
+    return struct {
+        busy: std.atomic.Value(bool) = .init(false),
+        buf: []T = &.{},
+
+        // Overlapping calls beyond the pool capacity use a worker-local slot.
+        fn claim(pool: []@This(), local: *@This()) *@This() {
+            for (pool) |*slot| {
+                if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return slot;
+            }
+            return local;
+        }
+
+        fn release(slot: *@This(), local: *@This(), a: std.mem.Allocator) void {
+            if (slot == local) a.free(slot.buf) else slot.busy.store(false, .release);
+        }
+    };
+}
+
+const CpuSlot = ScratchSlot(f32);
+const ReaderSlot = ScratchSlot(u8);
+
+fn mirror(out: []f32, n: usize) void {
+    const end = n - n % 4;
+    var base: usize = 0;
+    while (base < end) : (base += 32) {
+        const stop = @min(base + 32, end);
+        var c: usize = 0;
+        while (c < stop) : (c += 4) {
+            var r = @max(base, c + 4);
+            while (r < stop) : (r += 4) {
+                const src = out[r * n + c ..];
+                if (c % 32 == 0 and c + 32 < r) {
+                    inline for (0..4) |i| @prefetch(src.ptr + i * n + 32, .{ .locality = 1 });
+                }
+                const cols = source.transpose4x4F32(src[0..4].*, src[n..][0..4].*, src[2 * n ..][0..4].*, src[3 * n ..][0..4].*);
+                inline for (0..4) |i| out[(c + i) * n + r ..][0..4].* = cols[i];
+            }
+        }
+    }
+    for (0..n) |r| {
+        const first = if (r < end) r - r % 4 else 0;
+        for (first..r) |c| out[c * n + r] = out[r * n + c];
+    }
+}
+
 pub const RowsHessians = struct {
     allocator: std.mem.Allocator,
     ctx: *metal_ctx.Ctx,
@@ -134,6 +185,25 @@ pub const RowsHessians = struct {
     max_rows: usize = 0,
     allow_bf16_down: bool = false,
     gram: GramPolicy = .{},
+    cpu_slots: [8]CpuSlot = @splat(.{}),
+    reader_slots: [16]ReaderSlot = @splat(.{}),
+
+    fn routeRows(starts: []usize, order: []i32, ids: []const i32, topk: usize) !void {
+        @memset(starts, 0);
+        for (ids) |id| {
+            if (id < 0 or @as(usize, @intCast(id)) >= (starts.len - 1)) return error.HessianExpertOutOfRange;
+            starts[@as(usize, @intCast(id)) + 1] += 1;
+        }
+        for (1..starts.len) |e| starts[e] += starts[e - 1];
+        // Scatter in input order, then shift the bucket ends back to starts.
+        for (ids, 0..) |id, i| {
+            const e: usize = @intCast(id);
+            order[starts[e]] = @intCast(i / topk);
+            starts[e] += 1;
+        }
+        @memmove(starts[1..], starts[0..(starts.len - 1)]);
+        starts[0] = 0;
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -159,21 +229,9 @@ pub const RowsHessians = struct {
         } else 0;
         const starts = try allocator.alloc(usize, geom.experts + 1);
         errdefer allocator.free(starts);
-        @memset(starts, 0);
-        for (ids) |id| {
-            if (id < 0 or @as(usize, @intCast(id)) >= geom.experts) return error.HessianExpertOutOfRange;
-            starts[@as(usize, @intCast(id)) + 1] += 1;
-        }
-        for (1..starts.len) |e| starts[e] += starts[e - 1];
         const order = try allocator.alloc(i32, ids.len);
         errdefer allocator.free(order);
-        const cursor = try allocator.dupe(usize, starts[0..geom.experts]);
-        defer allocator.free(cursor);
-        for (ids, 0..) |id, i| {
-            const e: usize = @intCast(id);
-            order[cursor[e]] = @intCast(i / topk);
-            cursor[e] += 1;
-        }
+        try routeRows(starts, order, ids, topk);
         return .{
             .allocator = allocator,
             .ctx = ctx,
@@ -192,8 +250,14 @@ pub const RowsHessians = struct {
     }
 
     pub fn deinit(self: *RowsHessians) void {
+        self.freeScratch();
         self.allocator.free(self.starts);
         self.allocator.free(self.order);
+    }
+
+    fn freeScratch(self: *RowsHessians) void {
+        for (&self.cpu_slots) |*slot| self.allocator.free(slot.buf);
+        for (&self.reader_slots) |*slot| self.allocator.free(slot.buf);
     }
 
     pub fn hessianSource(self: *RowsHessians) convert.HessianSource {
@@ -225,12 +289,13 @@ pub const RowsHessians = struct {
 
     const tile_rows = 2048;
 
-    fn gramCpu(self: *const RowsHessians, expert: usize, out: []f32, is_down: bool) !u64 {
-        var scratch: []f32 = &.{};
-        defer self.allocator.free(scratch);
+    fn gramCpu(self: *RowsHessians, expert: usize, out: []f32, is_down: bool) !u64 {
+        var local = CpuSlot{};
+        const slot = CpuSlot.claim(&self.cpu_slots, &local);
+        defer slot.release(&local, self.allocator);
         const scope = blas.BlasSingleThreadScope.enter(true);
         defer scope.exit();
-        return self.gramTiled(expert, out, is_down, &scratch, tile_rows);
+        return self.gramTiled(expert, out, is_down, &slot.buf, tile_rows);
     }
 
     fn routedRow(ids: []const i32, eff: usize, r: usize) usize {
@@ -255,7 +320,8 @@ pub const RowsHessians = struct {
         const width = hid + (if (is_down) 2 * inter else 0);
         // Reuse the activation space for the source reader's temporary BF16 or MXFP4 bytes.
         const work_len = @max(tile * width, (weight_len + 1) / 2);
-        if (scratch.len == 0) scratch.* = try a.alloc(f32, work_len + 2 * weight_len);
+        const needed = work_len + 2 * weight_len;
+        if (scratch.len < needed) scratch.* = try a.realloc(scratch.*, needed);
         const work = scratch.*[0..work_len];
         const weights = scratch.*[work_len..];
         if (is_down) {
@@ -293,13 +359,7 @@ pub const RowsHessians = struct {
             }
             cblas_ssyrk(row_major, lower, trans, dim, @intCast(m), scale, act.ptr, dim, if (first == 0) 0 else 1, out.ptr, dim);
         }
-        // Block the transpose so strided reads stay cache-local on wide hidden layers.
-        var base: usize = 0;
-        while (base < n) : (base += 32) {
-            for (0..@min(n, base + 32)) |r| {
-                for (@max(base, r + 1)..@min(n, base + 32)) |c| out[r * n + c] = out[c * n + r];
-            }
-        }
+        mirror(out, n);
         return eff;
     }
 
@@ -312,7 +372,7 @@ pub const RowsHessians = struct {
         try downOf(ctx).batchCpu(experts, outs, rows_out, true);
     }
 
-    fn batchCpu(self: *const RowsHessians, experts: []const u32, outs: []f32, rows_out: []u64, is_down: bool) !void {
+    fn batchCpu(self: *RowsHessians, experts: []const u32, outs: []f32, rows_out: []u64, is_down: bool) !void {
         const n = if (is_down) self.geom.inter else self.geom.hidden;
         const stride = n * n;
         if (rows_out.len != experts.len or stride == 0 or outs.len % stride != 0 or outs.len / stride != experts.len) return error.HessianBadShape;
@@ -330,7 +390,7 @@ pub const RowsHessians = struct {
             return;
         }
         const Work = struct {
-            rh: *const RowsHessians,
+            rh: *RowsHessians,
             ids: []const u32,
             grams: []f32,
             rows: []u64,
@@ -342,12 +402,13 @@ pub const RowsHessians = struct {
             fn run(job: *@This(), err: *?anyerror) void {
                 const scope = blas.BlasSingleThreadScope.enter(true);
                 defer scope.exit();
-                var scratch: []f32 = &.{};
-                defer job.rh.allocator.free(scratch);
+                var local = CpuSlot{};
+                const slot = CpuSlot.claim(&job.rh.cpu_slots, &local);
+                defer slot.release(&local, job.rh.allocator);
                 while (true) {
                     const b = job.next.fetchAdd(1, .monotonic);
                     if (b >= job.ids.len) return;
-                    job.rows[b] = job.rh.gramTiled(job.ids[b], job.grams[b * job.width ..][0..job.width], job.down_proj, &scratch, job.tile) catch |e| {
+                    job.rows[b] = job.rh.gramTiled(job.ids[b], job.grams[b * job.width ..][0..job.width], job.down_proj, &slot.buf, job.tile) catch |e| {
                         err.* = e;
                         return;
                     };
@@ -682,32 +743,62 @@ pub const RowsHessians = struct {
         for (threads[0..spawned]) |th| th.join();
     }
 
+    const BatchMeta = struct {
+        storage: []usize,
+        valid: []usize,
+        effs: []usize,
+        totals: []usize,
+        total_idx: usize = 0,
+        max_eff: usize = 0,
+
+        const capacity = 512;
+        const Buffer = [capacity * 3]usize;
+
+        fn deinit(meta: BatchMeta, a: std.mem.Allocator) void {
+            if (meta.storage.len > capacity * 3) a.free(meta.storage);
+        }
+    };
+
+    fn batchMeta(self: *const RowsHessians, experts: []const u32, rows: []u64, buf: *BatchMeta.Buffer) !BatchMeta {
+        for (experts) |e| if (e >= self.geom.experts) return error.HessianExpertOutOfRange;
+        const n = experts.len;
+        const storage = if (n <= BatchMeta.capacity) buf[0 .. 3 * n] else try self.allocator.alloc(usize, 3 * n);
+        var meta = BatchMeta{
+            .storage = storage,
+            .valid = storage[0..n],
+            .effs = storage[n..][0..n],
+            .totals = storage[2 * n ..],
+        };
+        var nv: usize = 0;
+        for (experts, 0..) |e, b| {
+            const total = self.starts[e + 1] - self.starts[e];
+            const eff: usize = @intCast(self.effectiveRows(total));
+            rows[b] = eff;
+            if (total == 0) continue;
+            meta.valid[nv] = b;
+            meta.effs[nv] = eff;
+            meta.totals[nv] = total;
+            meta.total_idx += eff;
+            meta.max_eff = @max(meta.max_eff, eff);
+            nv += 1;
+        }
+        meta.valid = meta.valid[0..nv];
+        return meta;
+    }
+
     fn batchGateUp(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
         const self: *RowsHessians = @ptrCast(@alignCast(ctx));
         const n = self.geom.hidden;
         const stride = n * n;
         if (rows_out.len != experts.len or outs.len != experts.len * stride) return error.HessianBadShape;
-        for (experts) |e| if (e >= self.geom.experts) return error.HessianExpertOutOfRange;
-
-        const valid = try self.allocator.alloc(usize, experts.len);
-        defer self.allocator.free(valid);
-        const effs = try self.allocator.alloc(usize, experts.len);
-        defer self.allocator.free(effs);
-        const totals = try self.allocator.alloc(usize, experts.len);
-        defer self.allocator.free(totals);
-        var nv: usize = 0;
-        var total_idx: usize = 0;
-        for (experts, 0..) |e, b| {
-            const m_total = self.starts[e + 1] - self.starts[e];
-            const eff: usize = @intCast(self.effectiveRows(m_total));
-            rows_out[b] = eff;
-            if (m_total == 0) continue;
-            valid[nv] = b;
-            effs[nv] = eff;
-            totals[nv] = m_total;
-            total_idx += eff;
-            nv += 1;
-        }
+        var buf: BatchMeta.Buffer = undefined;
+        const meta = try self.batchMeta(experts, rows_out, &buf);
+        defer meta.deinit(self.allocator);
+        const valid = meta.valid;
+        const nv = valid.len;
+        const effs = meta.effs;
+        const totals = meta.totals;
+        const total_idx = meta.total_idx;
         if (nv == 0) return;
 
         const pipes = try metal_ops.pipelines(self.ctx);
@@ -742,7 +833,68 @@ pub const RowsHessians = struct {
         try waitPass(pass);
 
         const src_all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out_entry.buf.bytes()[0 .. nv * stride * @sizeOf(f32)]));
-        copyGramsParallel(src_all, valid[0..nv], outs, stride);
+        copyGramsParallel(src_all, valid, outs, stride);
+    }
+
+    fn readWeight(self: *RowsHessians, a: std.mem.Allocator, role: source.ProjRole, expert: usize, dst: anytype) !void {
+        const h = self.geom.hidden;
+        const i = self.geom.inter;
+        if (@TypeOf(dst) == []u16)
+            return self.src.readExpertPublicBf16(a, self.layer, self.mtp, role, expert, h, i, dst);
+        return self.src.readExpertPublic(a, self.arch, self.layer, self.mtp, role, expert, h, i, dst);
+    }
+
+    fn loadWeights(self: *RowsHessians, experts: []const u32, valid: []const usize, weights: anytype, errs: []?anyerror) !void {
+        const Work = struct {
+            rh: *RowsHessians,
+            ids: []const u32,
+            indices: []const usize,
+            out: @TypeOf(weights),
+            errors: []?anyerror,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(bool) = .init(false),
+
+            fn run(job: *@This()) void {
+                const rh = job.rh;
+                const a = rh.allocator;
+                const len = rh.geom.hidden * rh.geom.inter;
+                const bytes = switch (rh.arch) {
+                    .deepseek_v41, .mimo_v2 => len / 2 + len / 32,
+                    else => len * @sizeOf(u16),
+                };
+                var local = ReaderSlot{};
+                const slot = ReaderSlot.claim(&rh.reader_slots, &local);
+                defer slot.release(&local, a);
+                if (slot.buf.len < bytes) slot.buf = a.realloc(slot.buf, bytes) catch slot.buf;
+
+                while (true) {
+                    const k = job.next.fetchAdd(1, .monotonic);
+                    if (k >= job.indices.len or job.failed.load(.monotonic)) return;
+                    const expert = job.ids[job.indices[k]];
+                    for ([_]source.ProjRole{ .gate, .up }, 0..) |role, side| {
+                        const dst = job.out[(2 * k + side) * len ..][0..len];
+                        var reader = std.heap.FixedBufferAllocator.init(slot.buf);
+                        rh.readWeight(reader.allocator(), role, expert, dst) catch |err| {
+                            if (err == error.OutOfMemory) {
+                                if (rh.readWeight(a, role, expert, dst)) |_| continue else |fallback_err| job.errors[k] = fallback_err;
+                            } else job.errors[k] = err;
+                            job.failed.store(true, .monotonic);
+                            return;
+                        };
+                    }
+                }
+            }
+        };
+        @memset(errs, null);
+        var job = Work{ .rh = self, .ids = experts, .indices = valid, .out = weights, .errors = errs };
+        var threads: [15]std.Thread = undefined;
+        var spawned: usize = 0;
+        while (spawned + 1 < @min(valid.len, 16)) : (spawned += 1) {
+            threads[spawned] = std.Thread.spawn(.{}, Work.run, .{&job}) catch break;
+        }
+        job.run();
+        for (threads[0..spawned]) |th| th.join();
+        for (errs) |maybe_err| if (maybe_err) |err| return err;
     }
 
     fn batchDown(ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void {
@@ -752,34 +904,20 @@ pub const RowsHessians = struct {
         const stride = i_dim * i_dim;
         const n_exp = experts.len;
         if (rows_out.len != n_exp or outs.len != n_exp * stride) return error.HessianBadShape;
-        for (experts) |e| if (e >= self.geom.experts) return error.HessianExpertOutOfRange;
-
-        const valid = try self.allocator.alloc(usize, n_exp);
-        defer self.allocator.free(valid);
-        const effs = try self.allocator.alloc(usize, n_exp);
-        defer self.allocator.free(effs);
-        const totals = try self.allocator.alloc(usize, n_exp);
-        defer self.allocator.free(totals);
-        var nv: usize = 0;
-        var total_idx: usize = 0;
-        var max_eff: usize = 0;
-        for (experts, 0..) |e, b| {
-            const m_total = self.starts[e + 1] - self.starts[e];
-            const eff: usize = @intCast(self.effectiveRows(m_total));
-            rows_out[b] = eff;
-            if (m_total == 0) continue;
-            valid[nv] = b;
-            effs[nv] = eff;
-            totals[nv] = m_total;
-            total_idx += eff;
-            if (eff > max_eff) max_eff = eff;
-            nv += 1;
-        }
+        var buf: BatchMeta.Buffer = undefined;
+        const meta = try self.batchMeta(experts, rows_out, &buf);
+        defer meta.deinit(self.allocator);
+        const valid = meta.valid;
+        const nv = valid.len;
+        const effs = meta.effs;
+        const totals = meta.totals;
+        const total_idx = meta.total_idx;
+        const max_eff = meta.max_eff;
         if (nv == 0) return;
 
-        const errs = try self.allocator.alloc(?anyerror, nv);
-        defer self.allocator.free(errs);
-        @memset(errs, null);
+        var local_errors: [BatchMeta.capacity]?anyerror = undefined;
+        const errs = if (nv <= local_errors.len) local_errors[0..nv] else try self.allocator.alloc(?anyerror, nv);
+        defer if (nv > local_errors.len) self.allocator.free(errs);
 
         const pipes = try metal_ops.downPipelines(self.ctx, self.preferNax());
         const idx_entry = try self.ctx.acquirePooled(total_idx * @sizeOf(i32));
@@ -833,43 +971,7 @@ pub const RowsHessians = struct {
             defer self.ctx.releasePooled(w_entry);
             const w_bf16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, w_entry.buf.bytes()[0..w_bytes]));
 
-            const Bf16Ctx = struct {
-                self: *RowsHessians,
-                experts: []const u32,
-                valid: []const usize,
-                w_bf16: []u16,
-                errs: []?anyerror,
-                next: std.atomic.Value(usize) = .init(0),
-                failed: std.atomic.Value(bool) = .init(false),
-                fn run(c: *@This()) void {
-                    const hd = c.self.geom.hidden;
-                    const id = c.self.geom.inter;
-                    while (true) {
-                        const k = c.next.fetchAdd(1, .monotonic);
-                        if (k >= c.valid.len or c.failed.load(.monotonic)) return;
-                        const e = c.experts[c.valid[k]];
-                        const base = k * 2 * hd * id;
-                        for ([_]source.ProjRole{ .gate, .up }, 0..) |role, side| {
-                            const dst = c.w_bf16[base + side * hd * id ..][0 .. hd * id];
-                            c.self.src.readExpertPublicBf16(c.self.allocator, c.self.layer, c.self.mtp, role, e, hd, id, dst) catch |err| {
-                                c.errs[k] = err;
-                                c.failed.store(true, .monotonic);
-                                return;
-                            };
-                        }
-                    }
-                }
-            };
-            var bctx = Bf16Ctx{ .self = self, .experts = experts, .valid = valid[0..nv], .w_bf16 = w_bf16, .errs = errs };
-            const n_workers = @min(nv, 16);
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            while (spawned + 1 < n_workers) : (spawned += 1) {
-                threads[spawned] = std.Thread.spawn(.{}, Bf16Ctx.run, .{&bctx}) catch break;
-            }
-            bctx.run();
-            for (threads[0..spawned]) |th| th.join();
-            for (errs) |maybe_e| if (maybe_e) |e| return e;
+            try self.loadWeights(experts, valid, w_bf16, errs);
 
             const rows_entry = try self.ctx.acquirePooled(max_chunk_rows * h_dim * @sizeOf(u16));
             defer self.ctx.releasePooled(rows_entry);
@@ -911,45 +1013,7 @@ pub const RowsHessians = struct {
             defer self.ctx.releasePooled(w_entry);
             const w_all: []f32 = @alignCast(std.mem.bytesAsSlice(f32, w_entry.buf.bytes()[0..w_bytes]));
 
-            const DeqCtx = struct {
-                self: *RowsHessians,
-                experts: []const u32,
-                valid: []const usize,
-                w_all: []f32,
-                errs: []?anyerror,
-                next: std.atomic.Value(usize) = .init(0),
-                failed: std.atomic.Value(bool) = .init(false),
-                fn run(c: *@This()) void {
-                    const hd = c.self.geom.hidden;
-                    const id = c.self.geom.inter;
-                    while (true) {
-                        const k = c.next.fetchAdd(1, .monotonic);
-                        if (k >= c.valid.len or c.failed.load(.monotonic)) return;
-                        const e = c.experts[c.valid[k]];
-                        const base = k * 2 * hd * id;
-                        c.self.src.readExpertPublic(c.self.allocator, c.self.arch, c.self.layer, c.self.mtp, .gate, e, hd, id, c.w_all[base .. base + hd * id]) catch |err| {
-                            c.errs[k] = err;
-                            c.failed.store(true, .monotonic);
-                            return;
-                        };
-                        c.self.src.readExpertPublic(c.self.allocator, c.self.arch, c.self.layer, c.self.mtp, .up, e, hd, id, c.w_all[base + hd * id .. base + 2 * hd * id]) catch |err| {
-                            c.errs[k] = err;
-                            c.failed.store(true, .monotonic);
-                            return;
-                        };
-                    }
-                }
-            };
-            var dctx = DeqCtx{ .self = self, .experts = experts, .valid = valid[0..nv], .w_all = w_all, .errs = errs };
-            const n_workers = @min(nv, 16);
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            while (spawned + 1 < n_workers) : (spawned += 1) {
-                threads[spawned] = std.Thread.spawn(.{}, DeqCtx.run, .{&dctx}) catch break;
-            }
-            dctx.run();
-            for (threads[0..spawned]) |th| th.join();
-            for (errs) |maybe_e| if (maybe_e) |e| return e;
+            try self.loadWeights(experts, valid, w_all, errs);
 
             const rows_entry = try self.ctx.acquirePooled(max_chunk_rows * h_dim * @sizeOf(f32));
             defer self.ctx.releasePooled(rows_entry);
@@ -986,7 +1050,7 @@ pub const RowsHessians = struct {
         }
 
         const src_all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out_entry.buf.bytes()[0 .. nv * stride * @sizeOf(f32)]));
-        copyGramsParallel(src_all, valid[0..nv], outs, stride);
+        copyGramsParallel(src_all, valid, outs, stride);
     }
 };
 
@@ -1436,6 +1500,13 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
         .order = &order,
         .max_rows = 3,
     };
+    defer rh.freeScratch();
+    var loaded: [2 * H * I]f32 = undefined;
+    var errors: [1]?anyerror = undefined;
+    try rh.loadWeights(&.{0}, &.{0}, @as([]f32, &loaded), &errors);
+    const slab = rh.reader_slots[0].buf.ptr;
+    try rh.loadWeights(&.{0}, &.{0}, @as([]f32, &loaded), &errors);
+    try t.expectEqual(slab, rh.reader_slots[0].buf.ptr);
     const ids = [_]u32{ 1, 2, 0 };
     var gu: [3 * H * H]f32 = undefined;
     var dn: [3 * I * I]f32 = undefined;
@@ -1482,6 +1553,10 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
             var wu: [H * I]f32 = undefined;
             try src.readExpertPublic(t.allocator, .qwen4_exp, 0, false, .gate, e, H, I, &wg);
             try src.readExpertPublic(t.allocator, .qwen4_exp, 0, false, .up, e, H, I, &wu);
+            if (e == 0) {
+                try t.expectEqualSlices(f32, &wg, loaded[0 .. H * I]);
+                try t.expectEqualSlices(f32, &wu, loaded[H * I ..]);
+            }
             var gx: [H * H]f64 = @splat(0);
             var ga: [I * I]f64 = @splat(0);
             const selected: []const usize = switch (e) {
@@ -1580,4 +1655,102 @@ test "hessians_cpu: Gram policy preserves resume keys and isolates hybrid tuning
     try t.expectEqualStrings("|gram=hybrid", GramPolicy.parse("hybrid", null, true, false).tag());
     try t.expectEqualStrings("|gram=hybrid_d100", GramPolicy.parse("hybrid", "100", false, false).tag());
     for ([_][*:0]const u8{ "-1", "101", "bad" }) |raw| try t.expectEqualStrings(hybrid.tag(), GramPolicy.parse("hybrid", raw, false, false).tag());
+}
+
+test "hessians_cpu: mirror preserves lower triangle bits across tile boundaries" {
+    var matrix: [67 * 67]f32 = undefined;
+    for ([_]usize{ 1, 3, 4, 8, 17, 32, 67 }) |n| {
+        const out = matrix[0 .. n * n];
+        for (out, 0..) |*v, i| v.* = @bitCast(@as(u32, @intCast(i)) *% 0x9e3779b9);
+        const original = matrix;
+        mirror(out, n);
+        for (0..n) |r| for (0..n) |c| {
+            const expected = original[@max(r, c) * n + @min(r, c)];
+            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(out[r * n + c])));
+        };
+    }
+}
+
+test "hessians_cpu: widen preserves BF16 bits at byte offsets and vector tails" {
+    var bytes: [81]u8 align(16) = undefined;
+    var dst: [40]f32 = undefined;
+    for (0..2) |offset| {
+        const src = std.mem.bytesAsSlice(u16, bytes[offset..][0..80]);
+        for (src, 0..) |*v, i| v.* = @as(u16, @intCast(i)) *% 0x7fc1;
+        for (0..dst.len + 1) |n| {
+            @memset(&dst, -1);
+            widen(dst[0..n], src[0..n]);
+            for (dst[0..n], src[0..n]) |v, bits|
+                try std.testing.expectEqual(@as(u32, bits) << 16, @as(u32, @bitCast(v)));
+            if (n < dst.len) try std.testing.expectEqual(-1, dst[n]);
+        }
+    }
+}
+
+test "hessians_cpu: batch and single Gram reuse scratch after growth" {
+    const t = std.testing;
+    var alloc = t.FailingAllocator.init(t.allocator, .{});
+    const a = alloc.allocator();
+    const x = [_]f32{ 1, 2, -3, 4, 5, 6, 7, -8, 9 };
+    var rh = RowsHessians{
+        .allocator = a,
+        .ctx = undefined,
+        .src = undefined,
+        .layer = 0,
+        .mtp = false,
+        .geom = .{ .experts = 2, .hidden = 3, .inter = 2 },
+        .x = .{ .buf = undefined, .rows = 3, .cols = 3, .dtype = .f32 },
+        .host_bytes = std.mem.sliceAsBytes(&x),
+        .starts = try a.dupe(usize, &.{ 0, 1, 3 }),
+        .order = try a.dupe(i32, &.{ 0, 1, 2 }),
+    };
+    defer rh.deinit();
+    var expected: [9]f32 = undefined;
+    var got: [9]f32 = undefined;
+    var rows: [1]u64 = undefined;
+    try rh.batchCpu(&.{0}, &got, &rows, false);
+    try rh.batchCpu(&.{1}, &got, &rows, false);
+    try t.expectEqual(2, try rh.gramCpu(1, &expected, false));
+    alloc.fail_index = alloc.alloc_index;
+    @memset(&got, -1);
+    try rh.batchCpu(&.{1}, &got, &rows, false);
+    try t.expectEqual(2, rows[0]);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&got));
+}
+
+test "hessians_cpu: stable routing and batch metadata with empty and capped buckets" {
+    const t = std.testing;
+    var starts: [5]usize = undefined;
+    var order: [6]i32 = undefined;
+    try RowsHessians.routeRows(&starts, &order, &.{ 3, 1, 0, 3, 1, 3 }, 2);
+    try t.expectEqualSlices(usize, &.{ 0, 1, 3, 3, 6 }, &starts);
+    try t.expectEqualSlices(i32, &.{ 1, 0, 2, 0, 1, 2 }, &order);
+    const rh = RowsHessians{
+        .allocator = t.allocator,
+        .ctx = undefined,
+        .src = undefined,
+        .layer = 0,
+        .mtp = false,
+        .geom = .{ .experts = 4, .hidden = 3, .inter = 2 },
+        .x = undefined,
+        .host_bytes = &.{},
+        .starts = &starts,
+        .order = &order,
+        .max_rows = 2,
+    };
+    var buf: RowsHessians.BatchMeta.Buffer = undefined;
+    var ids: [RowsHessians.BatchMeta.capacity + 1]u32 = @splat(2);
+    ids[1] = 3;
+    ids[2] = 0;
+    var rows: [ids.len]u64 = undefined;
+    for ([_]usize{ 3, ids.len }) |len| {
+        const meta = try rh.batchMeta(ids[0..len], rows[0..len], &buf);
+        defer meta.deinit(t.allocator);
+        try t.expectEqualSlices(u64, &.{ 0, 2, 1 }, rows[0..3]);
+        try t.expectEqualSlices(usize, &.{ 1, 2 }, meta.valid);
+        try t.expectEqualSlices(usize, &.{ 3, 1 }, meta.totals[0..2]);
+        try t.expectEqualSlices(usize, &.{ 2, 1 }, meta.effs[0..2]);
+        try t.expectEqual(3, meta.total_idx);
+        try t.expectEqual(2, meta.max_eff);
+    }
 }
