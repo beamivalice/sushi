@@ -11,7 +11,7 @@ Quick lookup for **bug hunters**, reviewers, and maintainers. Read this **before
    - **Integration & runtime seams** not modeled in Lean: live Metal GPU sync/barriers, allocator/OOM unwinds, concurrent HTTP/WS/SSE cancellation, safetensors/disk I/O faults, and real FP16/BF16 hardware rounding.
 3. Update this table whenever a new proof suite lands or a reported hazard is fixed with a regression test.
 
-## Proved Suites (18 Suites · 54 Modules · 1,394 Public Theorems)
+## Proved Suites (21 Suites · 58 Modules · 1,431 Public Theorems)
 
 | Suite | Source Files Covered | Theorems | Proved (Skip Re-Hunting) | Open Hazards / Unproved Boundaries (Hunt Here) | Report |
 |---|---|---:|---|---|---|
@@ -35,6 +35,7 @@ Quick lookup for **bug hunters**, reviewers, and maintainers. Read this **before
 | `bento-ldlq` | `src/encoder/quantize.zig`, `hessians.zig`, `fisher.zig`, `gptq.zig`, `convert.zig` | 80 | Positive-damping SPD preservation, `16`/`128` tiling cover, block-LDLQ error-compensation identity, positive Fisher/Hessian scale invariance of minimizers | Portable Cholesky accepts `+inf` pivot, supplied `given` output scale can yield exact zero divisor, negative diagonals survive repair / `retry_exhaustion`, unchecked low-level `ldlq` non-16 dims | [bento-ldlq_report.md](./bento-ldlq_report.md) |
 | `bento-pair1-opt` | `src/encoder/pair_kernel.zig`, `metal_search.zig`, `pair_search.zig`, `src/exl3/expert_exl3.zig` | 70 | Certified `L_∞` `box_pull`, 1-row in-place TG staging, 1-byte parent scratch roundtrip, exact `prev ≥ best` skip, final golden-section probe elimination (`10 → 9`), exact WAVA reachability diameters `H = ceil(8W/n)` & non-optimality counterexamples | `pair1_fb128` pre-recenter `bar_min` missing `mem_device` fence, `n=64` scatter `INF` saturation (`65504 - 32`), no free codebook symmetry / 2-step fusion / `||x||^2` drop under `fp16` | [bento-pair1-opt_report.md](./bento-pair1-opt_report.md) |
 | `bento-zerobubble` | `src/metal.zig`, `src/encoder/metal_search.zig`, `pair_kernel.zig`, `hessians.zig`, `convert.zig`, `gptq.zig` | 68 | Atomic fallback ticket disjointness & full indirect+host overflow coverage (`executedRecord`/`waitEval`), 2-lane CPU/GPU disjoint partitions & barrier order, thread-local BLAS restore, parallel `collect()` byte conservation | Missing `mem_device` in `pair1_fb128` pre-recenter `bar_min`, `tile * 256` `uint32` wrap at `≥ 2^24` rows, retry after failed `waitEval` releasing handles, `#1098` rebase `W16+FP16` bypass trap | [bento-zerobubble_report.md](./bento-zerobubble_report.md) |
+| `bento-v3-math` | `src/encoder/target.zig`, `src/encoder/fisher.zig`, `sashimi:dsv41_fisher.py`, `sashimi:dsv41_e2e_tune.py` | 37 | Prior-centered ridge identity & unit-blend optimality (`α=1`), Cauchy-Schwarz fourth-root Fisher scaling & exact Kantorovich unweighted-MSE inflation bounds (`(R+1/R)²/4`), multi-draw Hutchinson `1/K` variance reduction, Bayes-optimal soft expert coverage `w* = n/(n+τ)` + `√(n/τ)` counterexample | Real quantized `down_proj` noise amplification (`--target down` dropped empirically), unequal-channel weighted inflation (`221/144 > 169/144`), FP32/FP16 rounding & runtime convergence | [bento-v3-math_report.md](./bento-v3-math_report.md) |
 
 ## Unproved High-Risk Areas (Prime Hunting Surfaces)
 
