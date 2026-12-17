@@ -148,11 +148,12 @@ through layer 0, then layer 1, and so on, through `hy4_model`'s layer entry (`em
   `shared_act` (layer 0: the dense activation), `engram_in`, and `head_in` on every position's final row (the head's
   input when it serves), not only the row read out: a window's earlier chunks give theirs through `readoutStreams(.none)`
   with the tap on. The read row's logits are computed on that row alone, as without a tap, so the bytes do not move.
-- `head-in.f32` (opt-in, `SUSHI_HY4_HEAD_ROWS=1`): the head's input for every token, `[tokens, 3072]` f32 little-endian in
-  window order (12 KB a token). The forward makes it in f32, so the file holds it whole where DeepSeek's `head-in.bf16`
-  holds a bf16 activation (a bf16 file would round the teacher); the run's manifest carries `mode: head-rows`, so a resume
-  without the switch, or with it on a run begun without, is refused. `layout.json` names it under `head_rows`.
-  With `SUSHI_HY4_CAPTURE_LEAN=1` as well (lean without head rows is refused, `Hy4CaptureLeanNeedsHeadRows`) the run
+- `head-in.f32` (on by default; opt out via `SUSHI_HY4_HEAD_ROWS=0|false|off` or `--no-head-rows`): the head's input for
+  every token, `[tokens, 3072]` f32 little-endian in window order (12 KB a token, ~12 GB per 1M tokens). The forward
+  makes it in f32, so the file holds it whole where DeepSeek's `head-in.bf16` holds a bf16 activation (a bf16 file would
+  round the teacher); the run's manifest carries `mode: head-rows` (omitted when opted out), so a resume in another mode
+  is refused. `layout.json` names it under `head_rows` (`null` when opted out).
+  With `SUSHI_HY4_CAPTURE_LEAN=1` (lean with head rows disabled is refused, `Hy4CaptureLeanNeedsHeadRows`) the run
   writes only `tokens.bin`, `windows.jsonl`, the fixture, `layout.json` and `head-in.f32` (12 KB a token), and none of the
   rows, routes or sums or their GPU work; the manifest says `mode: head-rows-lean`, a rerun in another mode is refused, and
   `layout.json` leaves out what it did not write. The head rows and logits equal the full run's byte for byte.
@@ -191,7 +192,7 @@ Refused by name: a quantized latent,
 `--layer-major --tokens 1 --no-template` on a `step5_vl` BF16 checkpoint (`src/step5/step5_layer_major.zig`) runs W windows (up to `batch_cap = 128`, sized to the remaining RAM budget above `captureFloor` using the real longest prompt window) layer by layer over the single FP32 residual stream, disabling `expert_union_within_cache` so each MoE layer (`3..90`) pins its full 352-expert `bf16_split` union once per batch:
 - `mlp-in-LL.{bf16,f32}`, `route-LL.u16`, `route-w-LL.f32`: MoE layer inputs, top-8 picks, and weights.
 - `trunk-LL.safetensors` / `trunk-head.safetensors`: folded `x x^T` Grams for all tapped trunk, shared-expert, dense-MLP, and head projections.
-- `head-in.f32` (opt-in `SUSHI_STEP5_HEAD_ROWS=1`, plus `SUSHI_STEP5_CAPTURE_LEAN=1` to write only tokens, windows, fixture, layout, and `head-in.f32` while skipping per-layer MLP rows, routes, and Grams; mode is bound into the manifest).
+- `head-in.f32` (on by default, 16 KB a token / ~16 GB per 1M tokens at `hidden=4096`; opt out via `SUSHI_STEP5_HEAD_ROWS=0|false|off` or `--no-head-rows`, or set `SUSHI_STEP5_CAPTURE_LEAN=1` to write only tokens, windows, fixture, layout, and `head-in.f32` while skipping per-layer MLP rows, routes, and Grams; mode is bound into the manifest).
 - Refused by name (`step5_kld_capture.accepts`): quantized KV (`Step5LayerMajorNeedsBf16Kv`), `--tokens` other than 1 (`Step5LayerMajorNeedsOneRow`), `--hidden-out`, `--imatrix-windows`, `SUSHI_IMATRIX_OUT`, and template / `--mtp` / non-zero wired margin (`Step5CaptureNeedsLosslessStreaming`).
 
 <a id="dsv41-capture"></a>
@@ -211,7 +212,7 @@ is the model's own (`dsv41_model.passLayer`, the same code `extendSpan` loops), 
 | `trunk-LL.safetensors`, `trunk-head.safetensors` | `layers.LL.<input>`: X^T X of the input of each trunk linear, summed over every token in f32, with `<name>.rows` (I64) |
 | `imatrix.safetensors` | the experts' gate/up and down second moments (`SUSHI_IMATRIX_OUT` names another file) |
 | `dspark-in-LL.bf16` | the mean of the hc copies entering each DSpark target layer (config `dspark_target_layer_ids`), `[tokens, dim]` bf16: what the draft stages' main projection reads |
-| `head-in.bf16` | opt-in (`SUSHI_DSV41_HEAD_ROWS=1`): the array the head multiplies for every row (final RMSNorm output after the last hyper-connection collapse), `[tokens, dim]` bf16, windows in order; `head @ row` in f32 is the teacher's logits |
+| `head-in.bf16` | on by default (`SUSHI_DSV41_HEAD_ROWS=0|false|off` or `--no-head-rows` disables it): the array the head multiplies for every row (final RMSNorm output after the last hyper-connection collapse), `[tokens, dim]` bf16 (~10 GB per 1M tokens at dim=5120), windows in order; `head @ row` in f32 is the teacher's logits |
 | `tokens.bin`, `layout.json` | the window ids (u32; `../windows.jsonl` has the lengths) and this table |
 
 The trunk inputs: `attn_in` (wq_a, wkv, the compressor projections, the indexer's weights projection), `q_lora` (wq_b and
@@ -232,16 +233,18 @@ no `act_quant` on the way ([dsv41-arch](dsv41-arch.md#gaps-against-the-reference
 - Measured (32 real 2048-token windows, `taskpolicy -a`, GPU lock, fans auto):
   309.5 s a batch = 212 tok/s; the forward alone 306 tok/s (213.8 s), the one-per-batch read of all 288.8 GB 27.5 s
   (0.69 s a layer), the capture's extras 68.2 s (22%: the X^T X sums, row and route writes, imatrix). 496 windows in 16
-  batches take about 1.3 h. Disk at 1M tokens: rows 416 GB, DSpark rows 31 GB, sums 41 GB.
+  batches take about 1.3 h. Disk at 1M tokens: rows 416 GB, DSpark rows 31 GB, sums 41 GB, head rows 10 GB.
 - Resume as above: `layer-major.json` binds the run, `windows.jsonl` commits a window after every file of its batch is synced,
   a rerun truncates the row, route and token files to the committed tokens and re-adds the in-flight batch; the previous
-  sums version stays until the batch commits. The disk check counts rows, routes, two versions of the sums and the logits plus 16 GiB.
-- Teacher rows: `SUSHI_DSV41_HEAD_ROWS=1` adds `head-in.bf16` (the forward's activation dtype is bf16 and the head casts it to f32,
-  so the file loses nothing); with `SUSHI_DSV41_CAPTURE_LEAN=1` as well the run writes only `tokens.bin`, `windows.jsonl`, the
-  fixture, `layout.json` and `head-in.bf16`: no rows, routes, sums, imatrix or DSpark rows, and none of their GPU work. Lean
-  without head rows is refused (`Dsv41CaptureLeanNeedsHeadRows`); `layer-major.json` binds the mode, so a rerun in another mode
-  is refused. The tiny pack proves the rows equal the forward's head input, the last row of each window through the head
-  reproduces the fixture logits, a lean run's rows and logits equal the full run's, and both modes resume.
+  sums version stays until the batch commits. The disk check counts rows, routes, head rows (when enabled), two versions of the sums and the logits plus 16 GiB.
+- Teacher rows: `head-in.bf16` is written by default (`mode: head-rows`; the forward's activation dtype is bf16 and the head
+  casts it to f32, so the file loses nothing). For disk-constrained runs, `SUSHI_DSV41_HEAD_ROWS=0|false|off` or `--no-head-rows`
+  omits it (`mode` omitted in manifest, `head_rows: null` in `layout.json`). With `SUSHI_DSV41_CAPTURE_LEAN=1` the run writes
+  only `tokens.bin`, `windows.jsonl`, the fixture, `layout.json` and `head-in.bf16` (`mode: head-rows-lean`): no rows, routes,
+  sums, imatrix or DSpark rows, and none of their GPU work. Lean with head rows disabled is refused
+  (`Dsv41CaptureLeanNeedsHeadRows`); `layer-major.json` binds the mode, so a rerun in another mode is refused. The tiny pack
+  proves the rows equal the forward's head input, the last row of each window through the head reproduces the fixture logits,
+  a lean run's rows and logits equal the full run's, and both modes resume.
 - `SUSHI_DSV41_COMPOSED=1` (the op chains) captures too: the composed routed sum feeds the imatrix's down moments through the same tap as the fused arm.
 - Refused by name: `--hidden-out` / `SUSHI_HIDDEN_OUT`, `--imatrix-windows`, a quantized KV (`Dsv41KvQuantUnsupported`),
   `--qwen-gdn 16`, `--tokens` other than 1, a missing budget.

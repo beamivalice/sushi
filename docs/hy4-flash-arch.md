@@ -507,7 +507,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
     `readoutStreams`, so a layer-major capture runs windows a layer at a time (`releaseLayer` drops a window's layer
     state) and gets window-major's bytes. `pin(layer)` holds a layer's experts in the stream's slots, its picks one
     group. `Model.tap` (`fwd.Tap`) reads each linear's input, the routes and the experts' down inputs, called only
-    when set. The layer-major capture's opt-in `calib/head-in.f32` (`SUSHI_HY4_HEAD_ROWS=1`) is `[tokens, 3072]` f32
+    when set. The layer-major capture writes `calib/head-in.f32` by default (opt out via `SUSHI_HY4_HEAD_ROWS=0|false|off` or `--no-head-rows`), `[tokens, 3072]` f32
     little-endian, one row per captured token in window order: the head's own input, rounded never ([quality-kld](quality-kld.md#hy4-capture)).
   - The trunk's BF16 linears multiply as stored (rows rounded to BF16, f32 sums; transformers' BF16 forward and
     llama.cpp's BF16 kernels). The router, the indexer, the head and Engram widen their weights to f32 (`linearF32`):

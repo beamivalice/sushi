@@ -80,7 +80,7 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
         defer cfg.deinit(a);
         if (!try accepts(&cfg, opts)) return false;
         const c = cfg.step5 orelse return error.Step5ConfigMissing;
-        const mode = try layer_major.modeFromEnv();
+        const mode = try layer_major.modeFromOpts(opts);
         layerMajorLoad(&cfg);
         const floor = try captureFloor(io, a, &cfg, opts.model_dir);
         const chunk = kld.promptChunk(&cfg);

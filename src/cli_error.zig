@@ -30,7 +30,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.MissingOut => "--out <folder> is required",
         error.MissingFixture => "--fixture <teacher fixture folder> is required",
         error.TeacherMustBeLossless => "a teacher capture is lossless: drop --expert-pick-tolerance, --expert-cache-bias and --drop-expert",
-        error.LayerMajorFlagWithoutLayerMajor => "--batch-windows, --imatrix-windows and --pause-file need --layer-major",
+        error.LayerMajorFlagWithoutLayerMajor => "--batch-windows, --imatrix-windows, --pause-file and --no-head-rows need --layer-major",
         error.LayerMajorNeedsNativeGlmTeacher => "--layer-major needs the native GLM BF16 teacher as --model",
         error.BadLoopValue => "a --loop, --no-loop, --loop-depth, --loopcd-omega, --loopcd-ref or --loop-exit-cos flag has a value it cannot take (see --help)",
         error.EmptySweep => "--loop-sweep has no arms",

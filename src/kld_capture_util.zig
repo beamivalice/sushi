@@ -179,6 +179,71 @@ pub fn jsonNumber(value: std.json.Value) !f64 {
     };
 }
 
+pub fn envIsExplicitFalse(s: []const u8) bool {
+    return std.mem.eql(u8, s, "0") or
+        std.ascii.eqlIgnoreCase(s, "false") or
+        std.ascii.eqlIgnoreCase(s, "off") or
+        std.ascii.eqlIgnoreCase(s, "no");
+}
+
+/// Parses an on-by-default boolean env switch (e.g., `SUSHI_*_HEAD_ROWS`).
+/// Unset or empty defaults to `true`; `"0"`, `"false"`, `"off"`, or `"no"` (case-insensitive) disables it.
+pub fn envDefaultOnValue(raw: ?[*:0]const u8) bool {
+    const ptr = raw orelse return true;
+    const s = std.mem.span(ptr);
+    if (s.len == 0) return true;
+    return !envIsExplicitFalse(s);
+}
+
+pub fn envDefaultOn(name: [*:0]const u8) bool {
+    return envDefaultOnValue(std.c.getenv(name));
+}
+
+/// Parses an off-by-default boolean env switch (e.g., `SUSHI_*_CAPTURE_LEAN`).
+/// Unset, empty, `"0"`, `"false"`, `"off"`, or `"no"` (case-insensitive) is `false`; any other value is `true`.
+pub fn envOptInValue(raw: ?[*:0]const u8) bool {
+    const ptr = raw orelse return false;
+    const s = std.mem.span(ptr);
+    if (s.len == 0) return false;
+    return !envIsExplicitFalse(s);
+}
+
+pub fn envOptIn(name: [*:0]const u8) bool {
+    return envOptInValue(std.c.getenv(name));
+}
+
+/// Layer-major capture outputs beyond standard fixture + calib, parameterized by the arch's lean-without-head-rows error.
+/// `head_rows` is ON by default so teacher head rows (`head-in.{bf16,f32}`) are captured in one pass for E2E KL tuning;
+/// callers can opt out explicitly via `SUSHI_*_HEAD_ROWS=0|false|off` or `--no-head-rows`.
+pub fn ModeWith(comptime lean_err: anyerror) type {
+    return struct {
+        head_rows: bool = true,
+        lean: bool = false,
+
+        /// Manifest mode tag that resume must match:
+        /// - `"head-rows"` (default: full calib + `head-in.*`)
+        /// - `"head-rows-lean"` (lean: tokens, layout, fixture, and `head-in.*` only)
+        /// - `null` (explicit head-rows opt-out, matching legacy pre-default manifests)
+        pub fn tag(self: @This()) ?[]const u8 {
+            if (!self.head_rows) return null;
+            return if (self.lean) "head-rows-lean" else "head-rows";
+        }
+
+        /// A lean run writes only head rows, so lean without head rows is refused by name.
+        pub fn check(self: @This()) !@This() {
+            if (self.lean and !self.head_rows) return lean_err;
+            return self;
+        }
+
+        /// Resolves capture mode from env vars (`head_rows_env` default-on, `lean_env` default-off) and CLI `--no-head-rows`.
+        pub fn fromEnvAndOpts(head_rows_env: [*:0]const u8, lean_env: [*:0]const u8, opts: kld.Options) !@This() {
+            const head_rows = if (opts.no_head_rows) false else envDefaultOn(head_rows_env);
+            const lean = envOptIn(lean_env);
+            return (@This(){ .head_rows = head_rows, .lean = lean }).check();
+        }
+    };
+}
+
 /// The scalar `greedy` the fused scan must reproduce.
 fn greedyScalar(row: []const f32) u32 {
     var best: usize = 0;
@@ -253,4 +318,173 @@ test "rowScan: the fused 8-lane pass matches the three scalar passes over edge l
     try t.expectEqual(@as(u32, 4), rowScan(&inf_block).chosen);
     try t.expect(!rowScan(&inf_block).finite);
     try t.expect(rowScan(&inf_block).nonzero);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "kld capture mode: head_rows is on by default, explicit opt-outs disable it, and lean requires head_rows" {
+    const t = std.testing;
+    const Mode = ModeWith(error.TestLeanNeedsHeadRows);
+
+    // Default Mode has head_rows = true and tag = "head-rows".
+    const def: Mode = .{};
+    try t.expect(def.head_rows);
+    try t.expect(!def.lean);
+    try t.expectEqual(def, try def.check());
+    try t.expectEqualStrings("head-rows", def.tag().?);
+
+    // Explicit opt-out has head_rows = false and tag = null (compatible with legacy manifests).
+    const off: Mode = .{ .head_rows = false };
+    try t.expectEqual(off, try off.check());
+    try t.expectEqual(@as(?[]const u8, null), off.tag());
+
+    // Lean inherits default head_rows = true -> "head-rows-lean"; lean with head_rows = false is refused.
+    const lean_def: Mode = .{ .lean = true };
+    try t.expect(lean_def.head_rows);
+    try t.expectEqual(Mode{ .head_rows = true, .lean = true }, try lean_def.check());
+    try t.expectEqualStrings("head-rows-lean", lean_def.tag().?);
+    try t.expectError(error.TestLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
+
+    // Pure env-value parser cases.
+    try t.expect(envDefaultOnValue(null));
+    try t.expect(envDefaultOnValue(""));
+    for ([_][*:0]const u8{ "1", "true", "TRUE", "on", "ON", "yes" }) |v| {
+        try t.expect(envDefaultOnValue(v));
+        try t.expect(envOptInValue(v));
+    }
+    try t.expect(!envOptInValue(null));
+    try t.expect(!envOptInValue(""));
+    for ([_][*:0]const u8{ "0", "false", "FALSE", "False", "off", "OFF", "no", "NO" }) |v| {
+        try t.expect(!envDefaultOnValue(v));
+        try t.expect(!envOptInValue(v));
+    }
+
+    // Test fromEnvAndOpts across all three arch env-var pairs.
+    const pairs = [_]struct { head: [*:0]const u8, lean: [*:0]const u8 }{
+        .{ .head = "SUSHI_DSV41_HEAD_ROWS", .lean = "SUSHI_DSV41_CAPTURE_LEAN" },
+        .{ .head = "SUSHI_HY4_HEAD_ROWS", .lean = "SUSHI_HY4_CAPTURE_LEAN" },
+        .{ .head = "SUSHI_STEP5_HEAD_ROWS", .lean = "SUSHI_STEP5_CAPTURE_LEAN" },
+    };
+    const a = t.allocator;
+    for (pairs) |pair| {
+        const saved_head = if (std.c.getenv(pair.head)) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved_head) |v| {
+            _ = setenv(pair.head, v, 1);
+            a.free(v);
+        } else {
+            _ = unsetenv(pair.head);
+        };
+        const saved_lean = if (std.c.getenv(pair.lean)) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved_lean) |v| {
+            _ = setenv(pair.lean, v, 1);
+            a.free(v);
+        } else {
+            _ = unsetenv(pair.lean);
+        };
+
+        // Unset -> default head_rows = true, lean = false.
+        _ = unsetenv(pair.head);
+        _ = unsetenv(pair.lean);
+        try t.expectEqual(Mode{ .head_rows = true, .lean = false }, try Mode.fromEnvAndOpts(pair.head, pair.lean, .{}));
+
+        // Explicit env opt-outs -> head_rows = false, tag = null.
+        for ([_][*:0]const u8{ "0", "false", "FALSE", "off", "OFF", "no" }) |v| {
+            _ = setenv(pair.head, v, 1);
+            const m = try Mode.fromEnvAndOpts(pair.head, pair.lean, .{});
+            try t.expectEqual(Mode{ .head_rows = false, .lean = false }, m);
+            try t.expectEqual(@as(?[]const u8, null), m.tag());
+        }
+
+        // Explicit CLI --no-head-rows disables head_rows even if env is unset or "1".
+        _ = setenv(pair.head, "1", 1);
+        try t.expectEqual(Mode{ .head_rows = false, .lean = false }, try Mode.fromEnvAndOpts(pair.head, pair.lean, .{ .no_head_rows = true }));
+        _ = unsetenv(pair.head);
+        try t.expectEqual(Mode{ .head_rows = false, .lean = false }, try Mode.fromEnvAndOpts(pair.head, pair.lean, .{ .no_head_rows = true }));
+
+        // Lean works cleanly with default head_rows (unset env), and refuses explicit env or CLI opt-out.
+        _ = setenv(pair.lean, "1", 1);
+        try t.expectEqual(Mode{ .head_rows = true, .lean = true }, try Mode.fromEnvAndOpts(pair.head, pair.lean, .{}));
+        try t.expectError(error.TestLeanNeedsHeadRows, Mode.fromEnvAndOpts(pair.head, pair.lean, .{ .no_head_rows = true }));
+        for ([_][*:0]const u8{ "0", "false", "off" }) |v| {
+            _ = setenv(pair.head, v, 1);
+            try t.expectError(error.TestLeanNeedsHeadRows, Mode.fromEnvAndOpts(pair.head, pair.lean, .{}));
+        }
+
+        // Lean=false / Lean=off disables lean.
+        _ = unsetenv(pair.head);
+        _ = setenv(pair.lean, "false", 1);
+        try t.expectEqual(Mode{ .head_rows = true, .lean = false }, try Mode.fromEnvAndOpts(pair.head, pair.lean, .{}));
+        _ = setenv(pair.lean, "off", 1);
+        try t.expectEqual(Mode{ .head_rows = true, .lean = false }, try Mode.fromEnvAndOpts(pair.head, pair.lean, .{}));
+    }
+
+    // CLI --no-head-rows parsing and refusal rules.
+    const cli_error = @import("cli_error.zig");
+    const cap_default = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--layer-major", "--tokens", "1" });
+    try t.expect(!cap_default.no_head_rows);
+    const cap_opt_out = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--layer-major", "--tokens", "1", "--no-head-rows" });
+    try t.expect(cap_opt_out.no_head_rows);
+    try t.expectError(error.LayerMajorFlagWithoutLayerMajor, kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--no-head-rows" }));
+    try t.expectError(error.ConflictingFlags, kld.parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--layer-major", "--no-head-rows" }));
+    try t.expect(std.mem.indexOf(u8, kld.USAGE, "--no-head-rows") != null);
+    try t.expect(std.mem.indexOf(u8, cli_error.describe(error.LayerMajorFlagWithoutLayerMajor), "--no-head-rows") != null);
+}
+
+test "kld layer-major CalibFiles: default opens head-in.f32, opt-out omits it, lean opens only head-in.f32" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const lm = @import("kld_layer_major.zig");
+    const Mode = ModeWith(error.TestLeanNeedsHeadRows);
+    const Ctx = struct {
+        fn isMoe(_: @This(), layer: usize) bool {
+            return layer == 1;
+        }
+    };
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    // 1. Default mode (`head_rows = true, lean = false`): opens MoE files AND head-in.f32.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        const m: Mode = .{};
+        var files = try lm.CalibFiles.open(a, dir, 2, Ctx{}, Ctx.isMoe, true, m.head_rows, m.lean);
+        defer files.close();
+        try t.expect(files.head_fd >= 0);
+        try t.expectEqual(@as(u64, 64 * 4), files.headRowBytes(64));
+        try tmp.dir.access(io, lm.head_rows_file, .{});
+        try tmp.dir.access(io, "mlp-in-01.bf16", .{});
+        try tmp.dir.access(io, "route-01.u16", .{});
+        try tmp.dir.access(io, "route-w-01.f32", .{});
+    }
+
+    // 2. Opt-out mode (`head_rows = false, lean = false`): omits head-in.f32, keeps MoE files.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        const m: Mode = .{ .head_rows = false };
+        var files = try lm.CalibFiles.open(a, dir, 2, Ctx{}, Ctx.isMoe, true, m.head_rows, m.lean);
+        defer files.close();
+        try t.expect(files.head_fd < 0);
+        try t.expectEqual(@as(u64, 0), files.headRowBytes(64));
+        try t.expectError(error.FileNotFound, tmp.dir.access(io, lm.head_rows_file, .{}));
+        try tmp.dir.access(io, "mlp-in-01.bf16", .{});
+    }
+
+    // 3. Lean mode (`head_rows = true, lean = true`): opens ONLY head-in.f32.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        const m: Mode = .{ .lean = true };
+        var files = try lm.CalibFiles.open(a, dir, 2, Ctx{}, Ctx.isMoe, true, m.head_rows, m.lean);
+        defer files.close();
+        try t.expect(files.head_fd >= 0);
+        try tmp.dir.access(io, lm.head_rows_file, .{});
+        try t.expectError(error.FileNotFound, tmp.dir.access(io, "mlp-in-01.bf16", .{}));
+    }
 }
