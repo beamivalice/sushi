@@ -509,9 +509,9 @@ pub fn warmOwnCapture(m: *Model) !void {
     try dsv41_snapshot.captureState(m, slots);
 }
 
-/// The engine's kernels of a step over 131072 keys or more, a context the load cannot build: the one-row index scan
-/// on the matrix units, by lowering the key count it starts at for one step, and the split top-k, launched on scores
-/// of its own (its pipelines take no row or key count).
+/// The engine's kernels of a step over 131072 keys or more, a context the load cannot build: the one- and two-row
+/// index scans on the matrix units (`RB=1,SPR=6` and `RB=2,SPR=3`), by lowering the key count they start at, and the
+/// split top-k, launched on scores of its own (its pipelines take no row or key count).
 fn warmOwnLong(m: *Model, t1: u32) !void {
     const was = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, was);
@@ -520,6 +520,8 @@ fn warmOwnLong(m: *Model, t1: u32) !void {
     defer m.index_nax_keys = keys;
     try warmBudget(m, 1);
     try warmRun(try dsv41_model.extend(m, &.{t1}, .last));
+    try warmBudget(m, 2);
+    try warmRun(try dsv41_model.extend(m, &.{ t1, t1 }, .last));
     var sc = m.scope();
     defer sc.deinit();
     const k: usize = m.cfg.index_topk;

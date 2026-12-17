@@ -1273,7 +1273,7 @@ fn sweepRange(
             try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, 2 * kb * bs);
         }
         const last_span = ((sp.L_eff - 1) % dsv41_weights.SPAN) + 1;
-        if (last_span == 1 and m.index_nax_keys > 0) {
+        if (last_span <= 4 and m.index_nax_keys > 0) {
             try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, m.index_nax_keys);
         }
         if (last_span <= dsv41_weights.NARROW_ROWS) {
@@ -1426,7 +1426,7 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
         steady_floor = @max(steady_floor, 2 *| T *| idx_r_max);
         for (specs) |sp| {
             const last_span = ((sp.L_eff - 1) % dsv41_weights.SPAN) + 1;
-            if (last_span == 1 and m.index_nax_keys > 0) {
+            if (last_span <= 4 and m.index_nax_keys > 0) {
                 const thr = m.index_nax_keys *| sp.r;
                 if (thr <= p.reach) steady_floor = @max(steady_floor, thr);
             }

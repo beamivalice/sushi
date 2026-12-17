@@ -543,6 +543,34 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\__attribute__((always_inline)) static inline uint exl3_fc_funnel(uint late, uint early, uint s) {
     \\  return uint(((ulong(early) << 32u) | ulong(late)) >> s);
     \\}
+    \\__attribute__((always_inline)) static inline bool exl3_use_p2(uint N) {
+    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 48u;
+    \\}
+    \\__attribute__((always_inline)) static inline uint2 exl3_p2_load_fc(uint N, const device uint *words, uint lane) {
+    \\  const uint W = N / 2u;
+    \\  const uint end = W * lane + W;
+    \\  const uint last = (end - 1u) >> 5u;
+    \\  return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));
+    \\}
+    \\__attribute__((always_inline)) static inline uint3 exl3_p2_finish_fc(uint N, uint2 ab, uint lane) {
+    \\  const uint W = N / 2u;
+    \\  const uint low = W & (0u - W);
+    \\  const uint end = W * lane + W;
+    \\  const uint last = (end - 1u) >> 5u;
+    \\  const uint s = (0u - end) & 31u;
+    \\  const uint wrap = simd_broadcast(ab.y, 31u);
+    \\  const uint a = (last == 0u) ? ab.x : ab.y;
+    \\  const uint b = (last == 0u) ? wrap : ab.x;
+    \\  const uint w0 = exl3_fc_funnel(a, b, s);
+    \\  const uint shf = exl3_lane_sh(N, EXL3_LANE_FIRST);
+    \\  if (shf + EXL3_WIDTH_N(N) <= 32u) return uint3(w0, 0u, 0u);
+    \\  const bool full = (shf + EXL3_WIDTH_N(N) > 32u + low);
+    \\  if (full) {
+    \\    const uint prior = simd_shuffle_rotate_up(w0, 1u);
+    \\    return uint3(w0, prior >> (32u - W), 0u);
+    \\  }
+    \\  return uint3(w0, b >> s, 0u);
+    \\}
     \\__attribute__((always_inline)) static inline uint3 exl3_lane_fc(uint N, const device uint *words, uint lane) {
     \\  const uint W = N / 2u;
     \\  const uint low = W & (0u - W);
@@ -1132,6 +1160,18 @@ fn ensureUnrollP4(a: std.mem.Allocator, src: []const u8) ![]u8 {
     return s;
 }
 
+/// Rewrites template-parameterized lane readers to their function-constant (`_fc`) equivalents.
+pub fn fcLaneRewrites(a: std.mem.Allocator, base: []u8) ![]u8 {
+    var s = base;
+    s = try replaceOptAlloc(a, s, "exl3_lane_bits<N>", "uint3");
+    s = try replaceOptAlloc(a, s, "exl3_lane<N>(", "exl3_lane_fc(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p2_load<N>(", "exl3_p2_load_fc(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p2_finish<N>(", "exl3_p2_finish_fc(N, ");
+    s = try replaceOptAlloc(a, s, "if constexpr (exl3_use_p2(N))", "if (exl3_use_p2(N))");
+    s = try replaceOptAlloc(a, s, "exl3_lane_word(", "exl3_lane_word_fc(N, ");
+    return s;
+}
+
 /// Converts a single-rate kernel body whose `NHW` is a `[[function_constant]]` so its fragment/lane readers
 /// dispatch via small structural leaf arms specialized at PSO creation, with zero whole-body rate duplication.
 pub fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
@@ -1140,9 +1180,7 @@ pub fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "constexpr uint PACKED_HW = N;", "const uint PACKED_HW = N;");
     s = try replaceOptAlloc(a, s, "constexpr uint PACKED_W = N / 2u;", "const uint PACKED_W = N / 2u;");
     s = try replaceOptAlloc(a, s, "constexpr uint sh[8] = ", "const uint sh[8] = ");
-    s = try replaceOptAlloc(a, s, "exl3_lane_bits<N>", "uint3");
-    s = try replaceOptAlloc(a, s, "exl3_lane<N>(", "exl3_lane_fc(N, ");
-    s = try replaceOptAlloc(a, s, "exl3_lane_word(", "exl3_lane_word_fc(N, ");
+    s = try fcLaneRewrites(a, s);
     s = try replaceOptAlloc(a, s, "smat_group<N>(", "smat_group_fc<false>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N, true>(", "nax_wfrag_fc<true>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N>(", "nax_wfrag_fc<false>(N, ");

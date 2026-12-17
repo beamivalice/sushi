@@ -1043,7 +1043,7 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
     try t.expect(warmed_markov);
 
     // Re-running under `seal(true)` for sharded TP4 (`heads=16, o_groups=2`) must produce 0 late PSOs,
-    // including explicit `segFfnIn` calls for DSpark (`HAS_MAP=0`, rows 1..5) and main layers (`HAS_MAP=1`, rows 1..6).
+    // including explicit `segFfnIn` calls for DSpark (`HAS_MAP=0`, rows 1..8) and main layers (`HAS_MAP=1`, rows 1..8).
     const late0 = mlx_api.engine.latePipelines();
     mlx_api.engine.seal(true);
     defer mlx_api.engine.seal(false);
@@ -1057,7 +1057,7 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
     const kernels = @import("dsv41_kernels.zig");
     const eps = try kernels.hcEps(&sc, m.cfg.eps, m.cfg.hc_eps);
     const main_map = try sc.zeros(&.{@intCast(main_experts)}, .int32);
-    for (1..7) |rows| {
+    for (1..9) |rows| {
         const x = try sc.zeros(&.{ @intCast(rows), @intCast(hc), @intCast(dim) }, .bfloat16);
         const y = try sc.zeros(&.{ @intCast(rows), @intCast(dim) }, .bfloat16);
         const sa = kernels.HcSplit{
@@ -1065,7 +1065,7 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
             .post = try sc.zeros(&.{ @intCast(rows), @intCast(hc) }, .float32),
             .comb = try sc.zeros(&.{ @intCast(rows), @intCast(hc), @intCast(hc) }, .float32),
         };
-        if (rows <= m.cfg.dspark.block) {
+        {
             const ds_sfi = try kernels.segFfnIn(&sc, x, y, sa, .{ .fn_w = ds_ly.hc_ffn.fn_w, .scale = ds_ly.hc_ffn.scale, .base = ds_ly.hc_ffn.base }, ds_ly.ffn_norm, ds_ly.gate_w, ds_ly.gate_bias, m.cfg.dspark.top_k, false, m.cfg.route_scale, m.cfg.hc_iters, eps, mlx_api.mlx_array_new());
             const ev = mlx_api.mlx_vector_array_new();
             defer _ = mlx_api.mlx_vector_array_free(ev);

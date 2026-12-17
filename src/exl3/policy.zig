@@ -272,6 +272,8 @@ pub const RowsMode = struct {
     out_f32: bool = false,
     /// When `exact` is set and `rows > PROJECT_ROWS_MAX`, allows vocab-head shapes onto one NAX launch (`<= 16` rows) or row-32 INT8 NAX (`17..32` rows).
     lm_head_nax: bool = false,
+    /// When `exact` is set, routes vocab-head shapes onto the bit-identical BF16 NAX launch across all `1..16` rows.
+    lm_head_nax_all: bool = false,
     /// Routes `17..32`-row dense projections through precompiled INT8 NAX (`sushi_exl3_dense_row32_i8`) when eligible instead of `2x16` BF16 chunks.
     i8_row32: bool = false,
 };
@@ -1041,7 +1043,7 @@ pub fn rowsGeometry(
     geom_force: ?NaxSplit,
     overrides: Overrides,
 ) RowsGeom {
-    const nax_want = nax_force orelse if (mode.exact) (!isVocabHeadGeometry(in_dim, out_dim, groups) or (mode.lm_head_nax and rows > PROJECT_ROWS_MAX)) else rows >= 2;
+    const nax_want = nax_force orelse if (mode.exact) (!isVocabHeadGeometry(in_dim, out_dim, groups) or mode.lm_head_nax_all or (mode.lm_head_nax and rows > PROJECT_ROWS_MAX)) else rows >= 2;
     const nax = nax_want and naxAvailable(profile, overrides);
     // Off-NAX: keep scalar `ROWS_SOURCE` at `1..8` rows on trunk/head (1.2-1.7x faster than `simdgroup_matrix`
     // at `rows=1..4` and bit-identical across `1..8`), switching to `ROWS_SMAT` at `9..16` (1.8-9.2x faster than
@@ -1458,6 +1460,13 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const lm_nax = rowsGeometry(5120, 129280, 9, 1, 96, lm_mode, p, null, null, .{});
         try t.expect(lm_nax.nax and lm_nax.kph == 1 and lm_nax.nsplit == 2);
         try t.expect(rowsGeometry(3072, 120832, 9, 1, 96, lm_mode, p, null, null, .{}).nax);
+
+        // `lm_head_nax_all` keeps vocab heads on one bit-identical NAX launch across all 1..16 rows.
+        const lm_all: RowsMode = .{ .exact = true, .wide = true, .lm_head_nax_all = true };
+        for ([_]c_int{ 1, 2, 4, 8, 16 }) |rows| {
+            const g_all = rowsGeometry(5120, 129280, rows, 1, 96, lm_all, p, null, null, .{});
+            try t.expect(g_all.nax and g_all.kph == 1 and g_all.nsplit == 2);
+        }
     }
 
     // M5 Ultra (g17d): ultra_k5, ultra_k6, skip_ultra, and NAX_ULTRA_K6 apply.
@@ -1465,6 +1474,10 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const scope = device.withProfile(prof_m5_ultra);
         defer scope.end();
         const p = device.current();
+        for ([_]c_int{ 1, 4, 8, 16 }) |rows| {
+            const lm_u_all = rowsGeometry(5120, 129280, rows, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax_all = true }, p, null, null, .{});
+            try t.expect(lm_u_all.nax and lm_u_all.kph == 2 and lm_u_all.nsplit == 1 and rowsFolds(lm_u_all));
+        }
         const k5 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(k5.nax and k5.kph == 1 and k5.nsplit == 20);
         const engram_u = rowsGeometry(6144, 25600, 4, 1, 80, exact_wide, p, null, null, .{});

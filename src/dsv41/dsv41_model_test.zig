@@ -382,6 +382,7 @@ test "dsv41 rows: a load that joins requests as rows steps one row on the exact 
     try testing.expect(m.rowsOf(.step).exact);
     try testing.expect(m.rowsOf(.rows).exact and m.rowsOf(.rows).wide);
     try testing.expect(!m.rowsOf(.rows).lm_head_nax and !m.rowsOf(.verify).lm_head_nax);
+    try testing.expect(!m.rowsOf(.step).lm_head_nax_all and !m.rowsOf(.verify).lm_head_nax_all and !m.rowsOf(.rows).lm_head_nax_all);
     {
         const push = m.pushRowsLmHeadNax(true);
         defer push.end();
@@ -391,6 +392,9 @@ test "dsv41 rows: a load that joins requests as rows steps one row on the exact 
     m.dspark_exact = false;
     try testing.expect(m.rowsOf(.rows).exact and m.rowsOf(.step).exact);
     try testing.expect(m.rowsOf(.rows).lm_head_nax and !m.rowsOf(.verify).lm_head_nax);
+    m.dspark_exact = true;
+    m.dspark = std.mem.zeroes(w_mod.DsparkW);
+    try testing.expect(m.rowsOf(.step).lm_head_nax_all and m.rowsOf(.verify).lm_head_nax_all and m.rowsOf(.rows).lm_head_nax_all);
     const want_joined: usize = if (exl3.kernels.gemmNaxOn())
         w_mod.JOINED_NARROW_ROWS
     else

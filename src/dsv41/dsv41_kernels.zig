@@ -1735,10 +1735,10 @@ pub fn attnSplits(rows: usize) usize {
     return @max(1, @min(8, rows / 160));
 }
 
-/// Threadgroups a (row, 16-head NAX block) splits its `rows` into: 5 full 16-row tiles per split at 640 rows
-/// (8 splits → 32 TGs at L=1, 192 TGs at L=6) and 2 splits on 128-row window-only layers.
+/// Threadgroups a (row, 16-head NAX block) splits its `rows` into: 10 full 16-row tiles per split at 640 rows
+/// (4 splits → 16 TGs at L=1, 64 TGs at L=4, 128 TGs at L=8) and 1 split on 128-row window-only layers.
 pub fn attnNaxSplits(rows: usize) usize {
-    return @max(1, @min(16, (rows + 79) / 80));
+    return @max(1, @min(16, (rows + 159) / 160));
 }
 
 pub const DecodeArgs = struct {
@@ -3477,8 +3477,8 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
     if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
     if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
     const head_blocks = H / hb;
-    // Keep at least ~32 active NAX threadgroups when splitting narrow-head TP slices (`splits > 1`).
-    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 32) + head_blocks - 1) / head_blocks)) else splits;
+    // Keep at least 16 active NAX threadgroups when splitting narrow-head TP slices (`splits > 1`).
+    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 16) + head_blocks - 1) / head_blocks)) else splits;
     const grid: Grid = .{ (head_blocks + @intFromBool(ride != null)) * nsg * 32, L, eff_splits };
     const tg: Grid = .{ nsg * 32, 1, 1 };
     const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };

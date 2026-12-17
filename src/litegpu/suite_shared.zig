@@ -760,7 +760,8 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
     const slots = snax_slots;
     const nslots = slots.len;
     const S_ROWS: usize = slots.len / 2;
-    const rate_a: exl3_fmt.Rate = .{ .n = 32 };
+    // Rate n=46 (PAIR1 w16, W=23, full=true) exercises the packed_uint2 + simd_shuffle_rotate_up branch in `exl3_p2_finish_fc`.
+    const rate_a: exl3_fmt.Rate = .{ .n = 46 };
     const rate_b: exl3_fmt.Rate = .{ .n = 64 };
     const dec: exl3_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
     const IT = IDIM / 16;
@@ -835,11 +836,11 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
 
     for ([_]i32{ 2, 2, 4 }, [_]bool{ false, true, true }) |group, tile_major| {
         const kname = if (group == 4)
-            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g4_snax_tm"
+            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_46x0_g4_snax_tm"
         else if (tile_major)
-            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g2_snax_tm"
+            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_46x0_g2_snax_tm"
         else
-            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g2_snax";
+            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_46x0_g2_snax";
         const res = try ctx.resolveCatalog(
             kname,
             &.{

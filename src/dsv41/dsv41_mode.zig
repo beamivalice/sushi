@@ -411,13 +411,13 @@ fn warmSegFfnInLayer(m: *model.Model, ly: *const weights.Layer, top_k: usize, ma
 pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
     if (!dsparkSharded(m) or !m.fused or !mlx.engine.isStream(m.s)) return;
     const c = &m.cfg;
-    // DSpark layers run with `map = none` (`HAS_MAP = 0`) across `1..min(block, 6)`.
+    // DSpark layers run with `map = none` (`HAS_MAP = 0`) across `1..8` (`seg_max_rows = 8`, covering grouped `draftBatch` even when `block < 8`).
     if (c.dspark.top_k > 0 and c.dspark.block > 0 and m.layers.len > c.layers) {
-        try warmSegFfnInLayer(m, &m.layers[c.layers], c.dspark.top_k, @min(@as(usize, c.dspark.block), 6), false);
+        try warmSegFfnInLayer(m, &m.layers[c.layers], c.dspark.top_k, 8, false);
     }
-    // Main resident layers run with `slot_map` (`HAS_MAP = 1`) across `1..6` (`seg_max_rows = 6`).
+    // Main resident layers run with `slot_map` (`HAS_MAP = 1`) across `1..8` (`seg_max_rows = 8`).
     if (c.top_k > 0 and c.layers > 0 and m.layers.len > 0) {
-        try warmSegFfnInLayer(m, &m.layers[0], c.top_k, 6, true);
+        try warmSegFfnInLayer(m, &m.layers[0], c.top_k, 8, true);
     }
 }
 
