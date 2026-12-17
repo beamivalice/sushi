@@ -240,10 +240,15 @@ pub const Ctx = struct {
     pub fn init(allocator: std.mem.Allocator) metal.Error!Ctx {
         const dev = try metal.device();
         const q = try dev.newQueue();
+        var pool: BufferPool = .{};
+        if (metal.Device.recommendedMaxWorkingSetSize() >= 48 << 30) {
+            pool.max_cached_bytes = 1536 << 20; // 1.5 GiB cap on >=64 GiB unified-memory hosts
+        }
         return .{
             .allocator = allocator,
             .dev = dev,
             .queue = q,
+            .pool = pool,
         };
     }
 
@@ -357,6 +362,12 @@ pub const Ctx = struct {
 
     pub fn allocTracked(self: *Ctx, min_bytes: usize) metal.Error!metal.Buffer {
         const b = try self.dev.alloc(min_bytes);
+        self.pool.noteAlloc(min_bytes);
+        return b;
+    }
+
+    pub fn allocArenaTracked(self: *Ctx, min_bytes: usize) metal.Error!metal.Buffer {
+        const b = try self.dev.allocArena(min_bytes);
         self.pool.noteAlloc(min_bytes);
         return b;
     }
