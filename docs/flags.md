@@ -8,7 +8,7 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 
 **Reading the columns.** *default → effect* ends with the parse site. *who* is `user` (a tradeoff), `machine` (fits a Mac), `operator` (port, auth, paths, logging), `dev` (A/B, debug, bench), `test` (only a test needs it), `dead` (no effect left). *documented* names `help` (`sushi --help` or the subcommand's), `usage` (`docs/usage.md`), `README`, the topic docs, and how many `tests/` scripts pass it (`scripts/` counted apart); *hidden* means parsed but absent from `--help`. *recommendation* starts with `keep`, `cut`, `merge` (names the target) or `owner call` (the evidence that decides it is under [Owner calls](#owner-calls)).
 
-**Summary.** 155 rows: 63 shared by `run`, `serve` and the bare form, 92 in `list`, `run`, `launch`, `update`, `repack`, `kld`, `bench`, and the standalone `bento` converter. By who: user 35, operator 42, machine 23, dev 55, dead 0. By recommendation: keep 147, cut 3, deprecated 2, owner call 3. Among the 63 shared rows: keep 57, cut 3, deprecated 1, owner call 2.
+**Summary.** 157 rows: 63 shared by `run`, `serve` and the bare form, 94 in `list`, `run`, `launch`, `update`, `repack`, `kld`, `bench`, and the standalone `bento` converter. By who: user 35, operator 42, machine 23, dev 57, dead 0. By recommendation: keep 149, cut 3, deprecated 2, owner call 3. Among the 63 shared rows: keep 57, cut 3, deprecated 1, owner call 2.
 
 ## Serving, network and auth
 
@@ -216,7 +216,9 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 | `bento pack`: `--capture` | none → the `calib/` directory of a layer-major calibration capture; required for DeepSeek-V4.1, one of three with `--identity-hessian` and `--synthetic-codes` for Hy4-Flash and Step-5, refused on any other arch (encoder/cli.zig) | dev | help, encoder | keep |
 | `bento pack`: `--calib-windows` | none → JSON list of the window lengths `--calib-ids` is cut into; each of the two needs the other (encoder/cli.zig) | dev | help, encoder | keep |
 | `bento pack`: `--rate-plan` | none → per-expert gate/up and down rates per layer, written as rate groups (encoder/cli.zig) | user | help, encoder | keep |
-| `bento pack`: `--fisher-swiglu` | off → DeepSeek-V4.1 local gate/up Fisher from captured routes and source weights. Excludes `--fisher-dir` | dev | help, encoder | keep |
+| `bento pack`: `--embed-bits` | 4 → DeepSeek-V4.1 affine embedding width, 4 or 8 bits per weight (encoder/cli.zig) | dev | help, encoder | keep |
+| `bento pack`: `--fisher-swiglu` | off → DeepSeek-V4.1 local gate/up Fisher from captured routes and source weights. Combines with `--fisher-dir` only under `--fisher-down-only` | dev | help, encoder | keep |
+| `bento pack`: `--fisher-power`, `--fisher-max-ratio`, `--fisher-down-only` | 0.25, unclamped, off → temper or bound the Fisher factor, or restrict directory scaling to down projections (encoder/cli.zig) | dev | help, encoder | keep |
 | `bento pack`: `--fisher-dir` | none → per-layer output Fishers (`fisher-LL.npz`, including DeepSeek-V4.1 backbone); routed experts take Fisher-weighted output scales (encoder/cli.zig) | dev | help, encoder | keep |
 | `bento pack`: `--trunk-from` | none → take every non-expert tensor from another pack of the same model; refuses `--trunk-bits`, `--trunk-group` and a rate-grouped pack (encoder/cli.zig) | user | help, encoder | keep |
 | `bento pack`: `--pair1-i8-aware` | `blend` → PAIR1 search objective: `blend` (FP16/INT8 midpoint), `pure` (INT8 alone), or `off` (legacy FP16); changes the pack bytes and resume key (encoder/cli.zig) | user | help, encoder | keep |

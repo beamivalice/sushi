@@ -24,17 +24,91 @@ pub fn allowTf32() bool {
 
 // Different FP32 reduction orders can change the rounded pack. Preserve the legacy Metal key.
 pub fn gramTag() []const u8 {
-    return if (useCpuGrams()) "|gram=accelerate" else "";
+    return GramPolicy.read().tag();
 }
 
-fn useCpuGrams() bool {
-    return metal_search.defaultOn(std.c.getenv("SUSHI_ENCODER_CPU_HESSIAN"));
-}
+const GramPolicy = struct {
+    mode: enum { cpu, gpu, hybrid } = .cpu,
+    pct: u8 = 0,
+    bf16: bool = false,
+    no_nax: bool = false,
+
+    fn read() GramPolicy {
+        return parse(std.c.getenv("SUSHI_ENCODER_CPU_HESSIAN"), std.c.getenv("SUSHI_ENCODER_CPU_DOWN_PCT"), metal_search.envEnabled("SUSHI_ENCODER_EXACT_FP32_DOWN"), metal_search.envEnabled("SUSHI_ENCODER_NO_NAX"));
+    }
+
+    fn parse(raw: ?[*:0]const u8, percent: ?[*:0]const u8, exact: bool, no_nax: bool) GramPolicy {
+        if (raw == null or !std.ascii.eqlIgnoreCase(std.mem.span(raw.?), "hybrid"))
+            return .{ .mode = if (metal_search.defaultOn(raw)) .cpu else .gpu };
+        const parsed = if (percent) |p| std.fmt.parseInt(u8, std.mem.span(p), 10) catch 0 else 0;
+        const pct = if (parsed <= 100) parsed else 0;
+        return .{ .mode = .hybrid, .pct = pct, .bf16 = !exact and pct < 100, .no_nax = no_nax };
+    }
+
+    const tags = blk: {
+        @setEvalBranchQuota(100000);
+        var table: [101][3][]const u8 = undefined;
+        for (&table, 0..) |*row, pct| {
+            const base = "|gram=hybrid" ++ (if (pct == 0) "" else std.fmt.comptimePrint("_d{d}", .{pct}));
+            row.* = .{ base, base ++ "_bf16", base ++ "_bf16_simd" };
+        }
+        break :blk table;
+    };
+
+    fn tag(self: GramPolicy) []const u8 {
+        return switch (self.mode) {
+            .cpu => "|gram=accelerate",
+            .gpu => "",
+            .hybrid => tags[self.pct][if (!self.bf16) @as(usize, 0) else if (self.no_nax) @as(usize, 2) else 1],
+        };
+    }
+};
 
 pub const Error = error{
     HessianBadShape,
     HessianExpertOutOfRange,
 } || metal_ops.Error || std.mem.Allocator.Error;
+
+fn widen(dst: []f32, src: []align(1) const u16) void {
+    var i: usize = 0;
+    while (i + 8 <= dst.len) : (i += 8) {
+        const bits: @Vector(8, u16) = src[i..][0..8].*;
+        dst[i..][0..8].* = @as(@Vector(8, f32), @bitCast(@as(@Vector(8, u32), bits) << @splat(16)));
+    }
+    while (i < dst.len) : (i += 1) dst[i] = @bitCast(@as(u32, src[i]) << 16);
+}
+
+const Vec = @Vector(8, f32);
+
+inline fn splat(x: f32) Vec {
+    return @splat(x);
+}
+
+fn swiglu(act: []f32, up: []const f32, limit: f32, post: bool) void {
+    var i: usize = 0;
+    while (i + 8 <= act.len) : (i += 8) {
+        var g: Vec = act[i..][0..8].*;
+        var u: Vec = up[i..][0..8].*;
+        if (limit > 0) {
+            if (!post) g = @select(f32, g > splat(limit), splat(limit), g);
+            u = @select(f32, u > splat(limit), splat(limit), u);
+            u = @select(f32, u < splat(-limit), splat(-limit), u);
+        }
+        // Keep the scalar exp rounding. Even a one-ulp change can survive
+        // cancellation in an off-diagonal Gram entry.
+        const inactive = g <= splat(-88);
+        const gc = @select(f32, inactive, splat(0), g);
+        var s = gc / (splat(1) + @exp(-gc));
+        if (limit > 0 and post) s = @select(f32, s > splat(limit), splat(limit), s);
+        act[i..][0..8].* = s * u;
+    }
+    for (act[i..], up[i..]) |*g, u| {
+        const gc = if (limit > 0 and !post and g.* > limit) limit else g.*;
+        const s = if (gc <= -88) 0 else gc / (1 + @exp(-gc));
+        const sc = if (limit > 0 and post and s > limit) limit else s;
+        g.* = sc * (if (limit > 0) std.math.clamp(u, -limit, limit) else u);
+    }
+}
 
 pub const RowsHessians = struct {
     allocator: std.mem.Allocator,
@@ -59,6 +133,7 @@ pub const RowsHessians = struct {
     post_silu_clamp: bool = false,
     max_rows: usize = 0,
     allow_bf16_down: bool = false,
+    gram: GramPolicy = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -76,6 +151,7 @@ pub const RowsHessians = struct {
         const bytes = x.buf.bytes();
         if (x.byte_offset > bytes.len or x.rows > (bytes.len - x.byte_offset) / x.dtype.itemsize() / @max(1, x.cols)) return error.HessianBadShape;
         const ctx = try metal_ctx.default();
+        const gram = GramPolicy.read();
         const allow_bf16 = !builtin.is_test and allowTf32();
         const max_rows: usize = if (!builtin.is_test) blk: {
             const raw = std.c.getenv("SUSHI_ENCODER_HESSIAN_MAX_ROWS") orelse break :blk 0;
@@ -111,6 +187,7 @@ pub const RowsHessians = struct {
             .order = order,
             .max_rows = max_rows,
             .allow_bf16_down = allow_bf16,
+            .gram = gram,
         };
     }
 
@@ -121,10 +198,16 @@ pub const RowsHessians = struct {
 
     pub fn hessianSource(self: *RowsHessians) convert.HessianSource {
         if (self.xf != null) return .{ .ctx = self, .gate_up = gateUp, .down = down, .gate_up_target = gateUpTarget, .down_target = downTarget };
-        if (useCpuGrams()) {
+        if (self.gram.mode == .cpu) {
             return .{ .ctx = self, .gate_up = gateUpCpu, .down = downCpu, .batch_gate_up = batchGateUpCpu, .batch_down = batchDownCpu, .cpu_background = true };
         }
-        return self.metalSource();
+        var hs = self.metalSource();
+        if (self.gram.mode == .hybrid) {
+            hs.cpu_batch_gate_up = batchGateUpCpu;
+            hs.cpu_batch_down = batchDownCpu;
+            hs.cpu_down_pct = self.gram.pct;
+        }
+        return hs;
     }
 
     fn metalSource(self: *RowsHessians) convert.HessianSource {
@@ -140,63 +223,76 @@ pub const RowsHessians = struct {
         return downOf(ctx).gramCpu(expert, out, true);
     }
 
+    const tile_rows = 2048;
+
     fn gramCpu(self: *const RowsHessians, expert: usize, out: []f32, is_down: bool) !u64 {
+        var scratch: []f32 = &.{};
+        defer self.allocator.free(scratch);
+        const scope = blas.BlasSingleThreadScope.enter(true);
+        defer scope.exit();
+        return self.gramTiled(expert, out, is_down, &scratch, tile_rows);
+    }
+
+    fn routedRow(ids: []const i32, eff: usize, r: usize) usize {
+        return @intCast(ids[if (eff == ids.len) r else r * ids.len / eff]);
+    }
+
+    fn gramTiled(self: *const RowsHessians, expert: usize, out: []f32, is_down: bool, scratch: *[]f32, tile: usize) !u64 {
         const hid = self.geom.hidden;
         const inter = self.geom.inter;
         const n = if (is_down) inter else hid;
         if (expert >= self.geom.experts) return error.HessianExpertOutOfRange;
         if (out.len != n * n) return error.HessianBadShape;
-        const total = self.starts[expert + 1] - self.starts[expert];
-        if (total == 0) {
+        const ids = self.order[self.starts[expert]..self.starts[expert + 1]];
+        if (ids.len == 0) {
             @memset(out, 0);
             return 0;
         }
-        const eff: usize = @intCast(self.effectiveRows(total));
+        const eff: usize = @intCast(self.effectiveRows(ids.len));
         if (eff > std.math.maxInt(c_int)) return error.HessianBadShape;
         const a = self.allocator;
-        const idx = try a.alloc(i32, eff);
-        defer a.free(idx);
-        _ = self.fillRoutedIndices(expert, idx);
-        const x = try a.alloc(f32, eff * hid);
-        defer a.free(x);
-        const row_bytes = hid * self.x.dtype.itemsize();
-        for (idx, 0..) |id, r| {
-            const bytes = self.host_bytes[@as(usize, @intCast(id)) * row_bytes ..][0..row_bytes];
-            const dst = x[r * hid ..][0..hid];
-            switch (self.x.dtype) {
-                .f32 => @memcpy(std.mem.sliceAsBytes(dst), bytes),
-                .bf16 => for (dst, std.mem.bytesAsSlice(u16, bytes)) |*v, bits| {
-                    v.* = @bitCast(@as(u32, bits) << 16);
-                },
+        const weight_len = if (is_down) hid * inter else 0;
+        const width = hid + (if (is_down) 2 * inter else 0);
+        // Reuse the activation space for the source reader's temporary BF16 or MXFP4 bytes.
+        const work_len = @max(tile * width, (weight_len + 1) / 2);
+        if (scratch.len == 0) scratch.* = try a.alloc(f32, work_len + 2 * weight_len);
+        const work = scratch.*[0..work_len];
+        const weights = scratch.*[work_len..];
+        if (is_down) {
+            for ([_]source.ProjRole{ .gate, .up }, 0..) |role, p| {
+                var reader = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(work));
+                try self.src.readExpertPublic(reader.allocator(), self.arch, self.layer, self.mtp, role, expert, hid, inter, weights[p * weight_len ..][0..weight_len]);
             }
         }
 
-        const scope = blas.BlasSingleThreadScope.enter(true);
-        defer scope.exit();
-        const act = if (is_down) try a.alloc(f32, eff * inter) else x;
-        defer if (is_down) a.free(act);
-        if (is_down) {
-            // Public weights are [hidden, inter]. Reuse one weight buffer and overwrite G with SwiGLU.
-            const w = try a.alloc(f32, hid * inter);
-            defer a.free(w);
-            const up = try a.alloc(f32, act.len);
-            defer a.free(up);
-            const k: c_int = @intCast(hid);
-            const j: c_int = @intCast(inter);
-            for ([_]source.ProjRole{ .gate, .up }, [_][]f32{ act, up }) |role, dst| {
-                try self.src.readExpertPublic(a, self.arch, self.layer, self.mtp, role, expert, hid, inter, w);
-                blas.cblas_sgemm(row_major, no_trans, no_trans, @intCast(eff), j, k, 1, x.ptr, k, w.ptr, j, 0, dst.ptr, j);
-            }
-            const limit = self.limit;
-            for (act, up) |*g, u| {
-                const gc = if (limit > 0 and !self.post_silu_clamp and g.* > limit) limit else g.*;
-                const s = if (gc <= -88) 0 else gc / (1 + @exp(-gc));
-                const sc = if (limit > 0 and self.post_silu_clamp and s > limit) limit else s;
-                g.* = sc * (if (limit > 0) std.math.clamp(u, -limit, limit) else u);
-            }
-        }
         const dim: c_int = @intCast(n);
-        cblas_ssyrk(row_major, lower, trans, dim, @intCast(eff), self.gramScale(total), act.ptr, dim, 0, out.ptr, dim);
+        const row_bytes = hid * self.x.dtype.itemsize();
+        const scale = self.gramScale(ids.len);
+        var first: usize = 0;
+        while (first < eff) : (first += tile) {
+            const m = @min(tile, eff - first);
+            const x = work[0 .. m * hid];
+            for (0..m) |r| {
+                if (r + 4 < m) @prefetch(self.host_bytes.ptr + routedRow(ids, eff, first + r + 4) * row_bytes, .{ .locality = 1 });
+                const row = routedRow(ids, eff, first + r);
+                const bytes = self.host_bytes[row * row_bytes ..][0..row_bytes];
+                const dst = x[r * hid ..][0..hid];
+                switch (self.x.dtype) {
+                    .f32 => @memcpy(std.mem.sliceAsBytes(dst), bytes),
+                    .bf16 => widen(dst, std.mem.bytesAsSlice(u16, bytes)),
+                }
+            }
+            const act = if (is_down) work[x.len..][0 .. m * inter] else x;
+            if (is_down) {
+                const up = work[x.len + act.len ..][0..act.len];
+                const k: c_int = @intCast(hid);
+                for ([_][]f32{ act, up }, 0..) |dst, p| {
+                    blas.cblas_sgemm(row_major, no_trans, no_trans, @intCast(m), dim, k, 1, x.ptr, k, weights.ptr + p * weight_len, dim, 0, dst.ptr, dim);
+                }
+                swiglu(act, up, self.limit, self.post_silu_clamp);
+            }
+            cblas_ssyrk(row_major, lower, trans, dim, @intCast(m), scale, act.ptr, dim, if (first == 0) 0 else 1, out.ptr, dim);
+        }
         // Block the transpose so strided reads stay cache-local on wide hidden layers.
         var base: usize = 0;
         while (base < n) : (base += 32) {
@@ -221,9 +317,12 @@ pub const RowsHessians = struct {
         const stride = n * n;
         if (rows_out.len != experts.len or stride == 0 or outs.len % stride != 0 or outs.len / stride != experts.len) return error.HessianBadShape;
         var active: usize = 0;
+        var longest: usize = 0;
         for (experts) |e| {
             if (e >= self.geom.experts) return error.HessianExpertOutOfRange;
-            if (self.starts[e + 1] != self.starts[e]) active += 1;
+            const rows = self.starts[e + 1] - self.starts[e];
+            if (rows != 0) active += 1;
+            longest = @max(longest, self.effectiveRows(rows));
         }
         if (active == 0) {
             @memset(rows_out, 0);
@@ -237,20 +336,33 @@ pub const RowsHessians = struct {
             rows: []u64,
             width: usize,
             down_proj: bool,
+            tile: usize,
             next: std.atomic.Value(usize) = .init(0),
 
             fn run(job: *@This(), err: *?anyerror) void {
+                const scope = blas.BlasSingleThreadScope.enter(true);
+                defer scope.exit();
+                var scratch: []f32 = &.{};
+                defer job.rh.allocator.free(scratch);
                 while (true) {
                     const b = job.next.fetchAdd(1, .monotonic);
                     if (b >= job.ids.len) return;
-                    job.rows[b] = job.rh.gramCpu(job.ids[b], job.grams[b * job.width ..][0..job.width], job.down_proj) catch |e| {
+                    job.rows[b] = job.rh.gramTiled(job.ids[b], job.grams[b * job.width ..][0..job.width], job.down_proj, &scratch, job.tile) catch |e| {
                         err.* = e;
                         return;
                     };
                 }
             }
         };
-        var job = Work{ .rh = self, .ids = experts, .grams = outs, .rows = rows_out, .width = stride, .down_proj = is_down };
+        var job = Work{
+            .rh = self,
+            .ids = experts,
+            .grams = outs,
+            .rows = rows_out,
+            .width = stride,
+            .down_proj = is_down,
+            .tile = @min(tile_rows, longest),
+        };
         const workers = @min(active, 8, @import("pool.zig").cpuCount());
         var threads: [7]std.Thread = undefined;
         var errors: [8]?anyerror = @splat(null);
@@ -273,7 +385,12 @@ pub const RowsHessians = struct {
     }
 
     fn useBf16Down(self: *const RowsHessians) bool {
-        return self.allow_bf16_down and self.arch == .deepseek_v41 and self.x.dtype == .bf16;
+        const enabled = if (self.gram.mode == .hybrid) self.gram.bf16 else self.allow_bf16_down;
+        return enabled and self.arch == .deepseek_v41 and self.x.dtype == .bf16;
+    }
+
+    fn preferNax(self: *const RowsHessians) bool {
+        return self.gram.mode == .hybrid and !self.gram.no_nax and self.useBf16Down();
     }
 
     /// Writes the (possibly uniformly subsampled) routed row indices for `expert` into `dst` and returns the slice length.
@@ -471,7 +588,7 @@ pub const RowsHessians = struct {
         const m_total = self.starts[expert + 1] - self.starts[expert];
         if (m_total == 0) return 0;
         const eff: usize = @intCast(self.effectiveRows(m_total));
-        const pipes = try metal_ops.pipelines(self.ctx);
+        const pipes = try metal_ops.downPipelines(self.ctx, self.preferNax());
 
         const idx_entry = try self.ctx.acquirePooled(eff * @sizeOf(i32));
         defer self.ctx.releasePooled(idx_entry);
@@ -664,7 +781,7 @@ pub const RowsHessians = struct {
         defer self.allocator.free(errs);
         @memset(errs, null);
 
-        const pipes = try metal_ops.pipelines(self.ctx);
+        const pipes = try metal_ops.downPipelines(self.ctx, self.preferNax());
         const idx_entry = try self.ctx.acquirePooled(total_idx * @sizeOf(i32));
         defer self.ctx.releasePooled(idx_entry);
         const idx_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, idx_entry.buf.bytes()[0 .. total_idx * @sizeOf(i32)]));
@@ -1289,8 +1406,8 @@ test "hessians: batchGateUp/batchDown validate bounds, skip alloc on zero-routed
 
 test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp orders" {
     const t = std.testing;
-    const H = 5;
-    const I = 3;
+    const H = 11;
+    const I = 9;
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
     var rng = std.Random.DefaultPrng.init(91);
@@ -1301,7 +1418,7 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
     var x: [6 * H]f32 = undefined;
     var bf: [x.len]u16 = undefined;
     for (&x, &bf, 0..) |*v, *bits, k| {
-        v.* = @as(f32, @floatFromInt((k * 7) % 19)) - 8;
+        v.* = @as(f32, @floatFromInt((k * 7) % 19)) - 7.75;
         bits.* = @truncate(@as(u32, @bitCast(v.*)) >> 16);
     }
     var starts = [_]usize{ 0, 5, 6, 6 };
@@ -1317,7 +1434,7 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
         .host_bytes = std.mem.sliceAsBytes(&x),
         .starts = &starts,
         .order = &order,
-        .max_rows = 2,
+        .max_rows = 3,
     };
     const ids = [_]u32{ 1, 2, 0 };
     var gu: [3 * H * H]f32 = undefined;
@@ -1341,11 +1458,26 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
         @memset(&gu, -1);
         @memset(&dn, -1);
         try RowsHessians.batchGateUpCpu(&rh, &ids, &gu, &counts);
-        try t.expectEqualSlices(u64, &.{ 1, 0, 2 }, &counts);
+        try t.expectEqualSlices(u64, &.{ 1, 0, 3 }, &counts);
         try RowsHessians.batchDownCpu(&rh, &ids, &dn, &counts);
         try t.expectEqual(original, Blas.BLASGetThreading());
-        try t.expectEqualSlices(u64, &.{ 1, 0, 2 }, &counts);
+        try t.expectEqualSlices(u64, &.{ 1, 0, 3 }, &counts);
         for (ids, 0..) |e, b| {
+            var one: [H * H]f32 = undefined;
+            for ([_]bool{ false, true }) |down_proj| {
+                const n: usize = if (down_proj) I else H;
+                const batch: []f32 = if (down_proj) &dn else &gu;
+                const gram = batch[b * n * n ..][0 .. n * n];
+                try t.expectEqual(counts[b], try rh.gramCpu(e, one[0..gram.len], down_proj));
+                try t.expectEqualSlices(f32, gram, one[0..gram.len]);
+                if (e == 0) {
+                    // Two rows followed by a short final tile, with the same global sampling stride.
+                    var scratch: []f32 = &.{};
+                    defer t.allocator.free(scratch);
+                    _ = try rh.gramTiled(e, gram, down_proj, &scratch, 2);
+                    for (one[0..gram.len], gram) |ref, got| try t.expectApproxEqRel(ref, got, 1e-5);
+                }
+            }
             var wg: [H * I]f32 = undefined;
             var wu: [H * I]f32 = undefined;
             try src.readExpertPublic(t.allocator, .qwen4_exp, 0, false, .gate, e, H, I, &wg);
@@ -1353,11 +1485,11 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
             var gx: [H * H]f64 = @splat(0);
             var ga: [I * I]f64 = @splat(0);
             const selected: []const usize = switch (e) {
-                0 => &.{ 0, 3 },
+                0 => &.{ 0, 1, 4 },
                 1 => &.{2},
                 else => &.{},
             };
-            const scale: f64 = if (e == 0) 2.5 else 1;
+            const scale: f64 = if (e == 0) 5.0 / 3.0 else 1;
             for (selected) |row| {
                 const xr = x[row * H ..][0..H];
                 for (0..H) |i| for (0..H) |j| {
@@ -1379,8 +1511,73 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
                     ga[i * I + j] += scale * act[i] * act[j];
                 };
             }
-            for (gx, gu[b * H * H ..][0 .. H * H]) |want, got| try t.expectApproxEqRel(want, @as(f64, got), 9e-5);
-            for (ga, dn[b * I * I ..][0 .. I * I]) |want, got| try t.expectApproxEqRel(want, @as(f64, got), 9e-5);
+            try expectGramClose(&gx, gu[b * H * H ..][0 .. H * H], H);
+            try expectGramClose(&ga, dn[b * I * I ..][0 .. I * I], I);
+            for (gx, gu[b * H * H ..][0 .. H * H]) |want, got| try t.expectApproxEqRel(want, @as(f64, got), 1e-5);
+            for (ga, dn[b * I * I ..][0 .. I * I]) |want, got| try t.expectApproxEqRel(want, @as(f64, got), 1e-5);
         }
     }
+}
+
+test "hessians_cpu: SIMD SwiGLU handles exponent boundaries, clamp order and tail" {
+    const t = std.testing;
+    const values = [_]f32{ -100, -88, -87.99, -40, -12, -1, -0.35, -0.01, 0, 0.3, 0.5, 1, 3, 20, 88, 1000, -0.7 };
+    const up: [values.len]f32 = @splat(2.5);
+    for ([_]f32{ 0, 0.5, 0.5 }, 0..) |limit, mode| {
+        var act = values;
+        swiglu(&act, &up, limit, mode == 2);
+        for (values, act) |v, got| {
+            const g: f64 = if (mode == 1) @min(v, limit) else v;
+            const s = if (g <= -88) 0 else g / (1 + @exp(-g));
+            const want = (if (mode == 2) @min(s, limit) else s) * (if (mode == 0) @as(f64, 2.5) else limit);
+            try t.expectApproxEqRel(want, @as(f64, got), 1e-6);
+            var scalar = [_]f32{v};
+            swiglu(&scalar, up[0..1], limit, mode == 2);
+            try t.expectEqual(scalar[0], got);
+        }
+    }
+}
+
+test "hessians_cpu: Gram policy preserves resume keys and isolates hybrid tuning" {
+    const t = std.testing;
+    for ([_]?[*:0]const u8{ null, "1", "true" }) |raw| try t.expectEqualStrings("|gram=accelerate", GramPolicy.parse(raw, "35", false, false).tag());
+    for ([_][*:0]const u8{ "0", "false" }) |raw| try t.expectEqualStrings("", GramPolicy.parse(raw, "35", false, false).tag());
+    const hybrid = GramPolicy.parse("hybrid", null, false, false);
+    try t.expectEqualStrings("|gram=hybrid_bf16", hybrid.tag());
+    var rh = RowsHessians{
+        .allocator = t.allocator,
+        .ctx = undefined,
+        .src = undefined,
+        .layer = 0,
+        .mtp = false,
+        .geom = .{ .experts = 1, .hidden = 128, .inter = 128 },
+        .x = .{ .buf = undefined, .rows = 0, .cols = 128, .dtype = .bf16 },
+        .host_bytes = &.{},
+        .starts = &.{},
+        .order = &.{},
+        .arch = .deepseek_v41,
+        .gram = hybrid,
+    };
+    try t.expect(rh.useBf16Down() and rh.preferNax());
+    const hs = rh.hessianSource();
+    try t.expect(hs.cpu_batch_gate_up != null and hs.cpu_batch_down != null and hs.batch_down != null and !hs.cpu_background);
+    rh.arch = .qwen4_exp;
+    try t.expect(!rh.useBf16Down());
+    rh.arch = .deepseek_v41;
+    rh.x.dtype = .f32;
+    try t.expect(!rh.useBf16Down());
+    rh.x.dtype = .bf16;
+    rh.gram = GramPolicy.parse("0", null, false, false);
+    try t.expect(!rh.useBf16Down());
+    rh.allow_bf16_down = true;
+    try t.expect(rh.useBf16Down() and !rh.preferNax());
+    rh.gram = GramPolicy.parse("hybrid", null, true, false);
+    try t.expect(!rh.useBf16Down());
+    rh.gram = GramPolicy.parse("hybrid", "35", false, true);
+    try t.expect(rh.useBf16Down() and !rh.preferNax());
+    try t.expectEqualStrings("|gram=hybrid_d35_bf16", GramPolicy.parse("hybrid", "35", false, false).tag());
+    try t.expectEqualStrings("|gram=hybrid_d35_bf16_simd", GramPolicy.parse("hybrid", "35", false, true).tag());
+    try t.expectEqualStrings("|gram=hybrid", GramPolicy.parse("hybrid", null, true, false).tag());
+    try t.expectEqualStrings("|gram=hybrid_d100", GramPolicy.parse("hybrid", "100", false, false).tag());
+    for ([_][*:0]const u8{ "-1", "101", "bad" }) |raw| try t.expectEqualStrings(hybrid.tag(), GramPolicy.parse("hybrid", raw, false, false).tag());
 }

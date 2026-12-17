@@ -38,7 +38,10 @@ Log, trace or dump output, off by default, and the knobs a correctness test need
 
 | var | where | default → effect | read | documented |
 |---|---|---|---|---|
-| `SUSHI_ENCODER_CPU_HESSIAN` | `encoder/hessians.zig` | default on, `0` selects Metal for ordinary routed Grams and preserves the legacy resume key | per source and resume key | yes: encoder |
+| `SUSHI_ENCODER_CPU_HESSIAN` | `encoder/hessians.zig` | `1` (default) uses Accelerate, `0` preserves the original Metal path, `hybrid` splits gate/up and down | per source and resume key | yes: encoder |
+| `SUSHI_ENCODER_CPU_DOWN_PCT` | `encoder/hessians.zig` | hybrid CPU percentage of down banks, 0–100, defaults to 0 for missing or invalid values | per source and resume key | yes: encoder |
+| `SUSHI_ENCODER_NO_NAX` | `encoder/hessians.zig` | `1` skips hybrid Metal 4 MPP for BF16 down inputs | per source and resume key | yes: encoder |
+| `SUSHI_ENCODER_EXACT_FP32_DOWN` | `encoder/hessians.zig` | `1` forces hybrid down products to use FP32 inputs | per source and resume key | yes: encoder |
 | `SUSHI_ENCODER_PAIR1_INDIRECT_FB` | `encoder/metal_search.zig` | default on, `0` forces host submission of all pinned fallback work | per search | yes: engine-exl3-encoder |
 | `SUSHI_ENCODER_PAIR1_LANES` | `encoder/metal_search.zig` | automatic, `1` forces one PAIR1 WAVA lane | per batch | yes: engine-exl3-encoder |
 | `SUSHI_ENCODER_HY4_LAYERS` | `encoder/cli.zig:841` (`convertHy4`) | `<L,L,...>` writes only those layers' expert and trunk shards of a Hy4-Flash convert, each timed (a one-layer encode timing), no config or index | once | yes: encoder |

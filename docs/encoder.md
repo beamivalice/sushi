@@ -35,8 +35,12 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--synthetic-codes` | off | Hy4-Flash and Step-5 only (refused by name elsewhere), a dev pack: random trellis codes and scales matched to each source tensor's RMS, no calibration or search; see [Hy4-Flash](#hy4-flash) and [Step-5](#step5) |
 | `--identity-hessian` | off | Hy4-Flash and Step-5 only (refused by name elsewhere): every bank rounded by LDLQ and the Metal trellis search against an identity Hessian, no capture; a correctness fixture |
 | `--calib-ids <file>`, `--calib-windows <file>` | none | calibration as token ids (little-endian u32) cut into the windows a JSON `lengths` list gives, end to end; replaces `--calib` |
+| `--embed-bits 4\|8` | 4 | DeepSeek-V4.1 only. Affine embedding width with groups of 64 |
 | `--fisher-dir <dir>` | none | per-layer output Fishers (`fisher-LL.npz`): routed experts take [Fisher-weighted output scales](#fisher-and-target) |
-| `--fisher-swiglu` | off | DeepSeek-V4.1 backbone only. Estimate gate and up sensitivity from the capture, mutually exclusive with `--fisher-dir` |
+| `--fisher-swiglu` | off | DeepSeek-V4.1 backbone only. Estimate gate and up sensitivity from the capture. Combining with `--fisher-dir` requires `--fisher-down-only` |
+| `--fisher-down-only` | off | Use only the down projection from `--fisher-dir` |
+| `--fisher-power p` | 0.25 | Set the Fisher exponent to −p, with 0 < p ≤ 0.5 |
+| `--fisher-max-ratio R` | unclamped | Clamp the centered Fisher factor to [1/R, R], with R ≥ 1 |
 | `--target none\|compensated` | none | `compensated`: routed experts round the [compensated target](#fisher-and-target), its BF16 path carried in the run |
 | `--target-boundaries <dir>` | none | the compensated target with the BF16 model's stored layer inputs over the same calibration (`boundary-LL.u16`) instead of the run's own; it implies the target, and `--target none` beside it is refused |
 | `--trunk gptq\|stored\|rtn\|stq` | gptq | how the trunk's linears are rounded: [re-rounded by GPTQ](#gptq-trunk) along the quantized path (the default), taken as stored from `--trunk-from`, rounded to nearest at `--trunk-bits`/`--trunk-group`, or (`stq`) the `--trunk-from` pack's trunk [rounded onto the trellis](#stq-trunk) with its experts kept |
@@ -125,11 +129,19 @@ Fisher weighting and target compensation are off by default. Use the same calibr
 - DeepSeek-V4.1 reads gate and up arrays of shape `[384, 2304]` and down arrays of shape `[384, 5120]` for the standard
   backbone. With double buffering the next layer loads in the background. The converter computes scales in parallel
   during bank preparation. Keep the Fisher directory and its contents fixed across resumes.
-- DeepSeek-V4.1 can instead use `--fisher-swiglu` without a reverse sweep. For each routed row the encoder projects
+- DeepSeek-V4.1 can use `--fisher-swiglu` without a reverse sweep. For each routed row the encoder projects
   `mlp-in-LL.bf16` through the source gate and up matrices and differentiates the clamped SwiGLU with isotropic
   output gradients. It averages squared derivatives weighted by squared down-column norms and squared routing
-  weights (`route-w-LL.f32` in the same order as `route-LL.u16`, uniform if missing). Down and unreached experts
-  use the zero-Fisher RMS fallback. Both Fisher modes exclude DSpark and the trunk. Changing modes requires a new pack.
+  weights (`route-w-LL.f32` in the same order as `route-LL.u16`, uniform if missing). With local Fisher alone, down and
+  unreached experts use the zero-Fisher RMS fallback. Both Fisher modes exclude DSpark and the trunk. Changing modes requires a new pack.
+- With either Fisher source, `--fisher-power p` sets the exponent of the damped Fisher to −p (0 < p ≤ 0.5,
+  default 0.25). The weight term stays c_j^(1/4). `--fisher-max-ratio R` divides the Fisher factor by its geometric
+  mean and clips it to [1/R, R] before combining it with the weight term and normalizing t. For example, R = 1.5
+  limits the spread of the Fisher factor to 2.25×. Omit the flag for no clipping. R = 1 restores native output
+  scaling. Non-default settings change the resume key.
+- `--fisher-dir <dir> --fisher-down-only` keeps native gate and up scaling. Add `--fisher-swiglu` on DeepSeek-V4.1
+  to compute gate and up locally and keep the directory's down values. The same power and clamp apply to all three
+  projections. Combining sources requires `--fisher-down-only` and has its own resume key.
 - `--target compensated` carries the BF16 path in the run: `.capture/boundary-LL.u16`, in the stored layout, one at a
   time. Layer 0's is each token's source embedding row once per stream. At each layer boundary the layer is staged once
   more as the BF16 model's (`stage-bf16`: the source trunk linears and the source's BF16 routed experts as dense
@@ -288,6 +300,17 @@ BLAS. The compensated target keeps its foreground Metal path. Reduction order ca
 capture-based packs include the Gram backend in their resume key. To resume an older Metal run, set
 `SUSHI_ENCODER_CPU_HESSIAN=0`. Compare quality on separately generated packs.
 
+With `SUSHI_ENCODER_CPU_HESSIAN=hybrid`, gate/up banks run on Accelerate while down banks run on Metal.
+`SUSHI_ENCODER_CPU_DOWN_PCT` (0–100, default 0) moves a fraction of down banks to Accelerate, rounding the
+cumulative count to the nearest bank. Only CPU Grams wait for the preceding CPU Gram. Factor preparation stays in
+bank order. The compensated target keeps its original schedule.
+
+For DeepSeek-V4.1 BF16 captures, hybrid uses BF16 inputs and FP32 accumulation for the gate and up products
+that feed the down Gram. MXFP4 weights fit in BF16. The Apple10 path tries Metal 4 MPP first, then BF16 SIMD
+groups, then the standard Metal fallback. `SUSHI_ENCODER_NO_NAX=1` skips MPP. `SUSHI_ENCODER_EXACT_FP32_DOWN=1`
+selects the FP32 input path in hybrid mode. Hybrid resume keys record the requested share and precision policy.
+Automatic hardware fallback can change reduction order, so keep the same device and toolchain across a resume.
+
 Large W16 PAIR1 banks can search one lane while the CPU feeds back the other. Each lane owns its failure list and scratch
 through [pinned recovery](engine-exl3-encoder.md#pair1-pair-search). The feed pool copies finished tensors into disjoint
 bank slices and joins before decode or slot reuse. Stage times overlap. In particular, `hessian`, `read` and `prep`
@@ -445,7 +468,8 @@ Hessians come from the source path and any layer can be converted on its own (`m
 unit). Per layer the routed experts become rate groups (`model.layers.L.mlp.switch_mlp.{gate,up,down}_proj.gN`, a uniform run is one
 group, written pair-major: every routed trellis is `trellis_pm` on a 16 KiB page, the DSpark stages' too, with the pads, the stamps and the index exactly as `sushi repack` writes them from a pack-order pack ([tile order](pack-format.md#tile-order); the pack order is written for no DeepSeek pack), `--resume` unchanged), PAIR1 by default at `--experts-k` or the `--rate-plan`; the trunk linears are SPEC1 `spec1-w15` banks (K4, or `--trunk-k` 4, 5 or 6) searched against the
 capture's `trunk-LL` input sums (`wo_a` as 8 groups), the router rows follow the group order, the head is SPEC1 K6, the embedding
-affine 4-bit g64. DSpark's stages are calibrated in the run from `dspark-in-37..39` (trunk at `--drafter-k`, default the trunk's rate;
+affine with groups of 64 (`--embed-bits 4` by default or `--embed-bits 8`). Changing the width requires a new pack.
+DSpark's stages are calibrated in the run from `dspark-in-37..39` (trunk at `--drafter-k`, default the trunk's rate;
 experts PAIR1 at `--drafter-experts-k`, default K2, one group). `trunk_quant.k` in the config is the widest trunk rate written (the head's K6 at
 most `--trunk-k` and `--drafter-k`); every rate is read from the bank's own shape, and each shard stamps `k` at the rate its banks hold
 (`model-globals` the head's K6, trunk shards `--trunk-k`, DSpark trunk shards `--drafter-k`). The Engram

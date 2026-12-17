@@ -3,7 +3,7 @@
 //! routed rows of `mlp-in-LL` (`route-LL`), their down Hessians from the source expert's clamped SwiGLU over the same
 //! rows, then the LDLQ and the PAIR1 search at the planned rates, written as rate groups with the router in group
 //! order. The trunk linears take their Hessians from the stored X^T X sums (`trunk-LL`) and round to SPEC1 K4, the
-//! head to K6, the embedding to affine 4-bit. The DSpark stages are calibrated in process: their forward runs over
+//! head to K6, the embedding to affine 4 or 8 bits. The DSpark stages are calibrated in process: their forward runs over
 //! the stored main rows (`dspark-in-LL`), and their experts round to PAIR1 K2, their trunk to the trunk's rate.
 const std = @import("std");
 const io_util = @import("mlx_host").io_util;
@@ -39,7 +39,7 @@ const A = cooler_ops.Arr;
 pub const default_trunk_rate = format.Rate{ .n = 64 };
 pub const head_rate = format.Rate{ .n = 96 };
 pub const default_stage_rate = format.Rate{ .n = 32 };
-pub const embed_bits: u32 = 4;
+pub const default_embed_bits: u32 = 4;
 pub const embed_group: u32 = 64;
 pub const trunk_dec = drv.trunk_dec;
 pub const expert_dec = drv.default_expert_dec;
@@ -55,7 +55,9 @@ pub const Options = struct {
     rate: format.Rate,
     plan: ?*const rate_plan.Plan = null,
     fisher_dir: ?[]const u8 = null,
+    fisher_config: fisher.ScaleConfig = .{},
     fisher_swiglu: bool = false,
+    embed_bits: u32 = default_embed_bits,
     pin_pass: u32 = encode.default_pin_pass,
     factor_precision: gpu_factor.Precision = .f64,
     pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
@@ -836,7 +838,17 @@ const LocalFisher = struct {
         fisher.swigluLocalFisher(z, u, w, weights, self.limit, self.result.gate[e * inter ..][0..inter], self.result.up[e * inter ..][0..inter]);
     }
 
-    fn prepare(pw: *NextLayerPrewarm, ids: []const i32, bytes: []const u8) !fisher.LayerFisher {
+    fn initLayer(a: std.mem.Allocator, count: usize, h: usize, inter: usize) !fisher.LayerFisher {
+        const gate = try a.alloc(f32, count * inter);
+        errdefer a.free(gate);
+        const up = try a.alloc(f32, count * inter);
+        errdefer a.free(up);
+        const down = try a.alloc(f32, count * h);
+        @memset(down, 0);
+        return .{ .allocator = a, .experts = count, .hidden = h, .inter = inter, .gate = gate, .up = up, .down = down };
+    }
+
+    fn prepare(pw: *NextLayerPrewarm, ids: []const i32, bytes: []const u8) !void {
         const a = pw.a;
         const count: usize = pw.cfg.experts;
         const h: usize = pw.cfg.dim;
@@ -864,15 +876,12 @@ const LocalFisher = struct {
             starts[e] -= 1;
             order[starts[e]] = pos;
         }
-        const gate = try a.alloc(f32, count * inter);
-        errdefer a.free(gate);
-        const up = try a.alloc(f32, count * inter);
-        errdefer a.free(up);
-        const down = try a.alloc(f32, count * h);
-        errdefer a.free(down);
-        @memset(gate, 0);
-        @memset(up, 0);
-        @memset(down, 0);
+        // Reuse the directory buffers, clearing even unrouted experts before the local pass.
+        if (pw.lf == null) pw.lf = try initLayer(a, count, h, inter);
+        const result = &pw.lf.?;
+        result.local_gate_up = true;
+        @memset(result.gate, 0);
+        @memset(result.up, 0);
         const errors = try a.alloc(?anyerror, count);
         defer a.free(errors);
         @memset(errors, null);
@@ -886,14 +895,13 @@ const LocalFisher = struct {
             .starts = starts,
             .order = order,
             .errors = errors,
-            .result = .{ .allocator = a, .experts = count, .hidden = h, .inter = inter, .gate = gate, .up = up, .down = down },
+            .result = result.*,
         };
         // The caller also works. Bound simultaneous decoded matrices and never share a busy session pool.
         const prep_pool = try pool_mod.Pool.init(a, @min(count, pool_mod.cpuCount(), 8) -| 1);
         defer prep_pool.deinit();
         prep_pool.run(count, &job, LocalFisher.run);
         for (errors) |err| if (err) |e| return e;
-        return job.result;
     }
 };
 
@@ -1046,9 +1054,8 @@ const NextLayerPrewarm = struct {
         errdefer pf.deinit();
         if (self.opts.fisher_dir) |dir| {
             self.lf = try fisher.loadLayer(self.a, self.io, dir, self.layer, self.cfg.experts, hidden, self.cfg.moe_inter);
-        } else if (self.opts.fisher_swiglu) {
-            self.lf = try LocalFisher.prepare(self, ids, pf.rawBytes());
         }
+        if (self.opts.fisher_swiglu) try LocalFisher.prepare(self, ids, pf.rawBytes());
         self.prefetched_ids = ids;
         self.prefetched_rows = pf;
         self.tokens = tokens;
@@ -1096,6 +1103,7 @@ const NextLayerPrewarm = struct {
             .pin_pass = self.opts.pin_pass,
             .provenance = &self.provenance,
             .classes = self.classes,
+            .fisher_config = self.opts.fisher_config,
             .fisher = if (self.lf) |*lf| lf else null,
             .arch = .deepseek_v41,
             .naming = .{ .nest = self.nest, .file = self.file, .pair_major = true },
@@ -1466,7 +1474,7 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
         opts.trunk_rate.n,
         head_rate.n,
         opts.drafter_experts_rate.n,
-        embed_bits,
+        opts.embed_bits,
         embed_group,
         tokens,
         opts.anchor_stride,
@@ -1477,10 +1485,13 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
     var i8_buf: [24]u8 = undefined;
     const i8_tag: []const u8 = if (i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
-    const fisher_tag = if (opts.fisher_dir != null) "|fisher=dir:" else if (opts.fisher_swiglu) "|fisher=swiglu" else "";
+    const fisher_tag = if (opts.fisher_dir != null)
+        (if (opts.fisher_swiglu) "|fisher=swiglu+dir:" else "|fisher=dir:")
+    else if (opts.fisher_swiglu) "|fisher=swiglu" else "";
     var drafter_buf: [32]u8 = undefined;
     const drafter_tag = if (opts.drafterTrunkRate().n == opts.trunk_rate.n) "" else try std.fmt.bufPrint(&drafter_buf, "|drafter trunk n{d}", .{opts.drafterTrunkRate().n});
-    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}|pair_major", .{ base, drafter_tag, f_tag, i8_tag, hessians.gramTag(), fisher_tag, opts.fisher_dir orelse "" });
+    var scale_buf: [128]u8 = undefined;
+    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}{s}|pair_major", .{ base, drafter_tag, f_tag, i8_tag, hessians.gramTag(), try opts.fisher_config.resumeTag(&scale_buf), fisher_tag, opts.fisher_dir orelse "" });
 }
 
 /// The source's `config.json` plus `expert_quant` (the routed experts) and `trunk_quant` (the trunk banks), each stamped
@@ -1572,7 +1583,9 @@ fn seconds(since: std.Io.Timestamp, io: std.Io) f64 {
 }
 
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
-    if (opts.fisher_swiglu and opts.fisher_dir != null) return error.FisherSourceConflict;
+    if (opts.embed_bits != 4 and opts.embed_bits != 8) return error.BadFlagValue;
+    if (opts.fisher_swiglu and opts.fisher_dir != null and !opts.fisher_config.down_only) return error.FisherSourceConflict;
+    if (opts.fisher_config.down_only and opts.fisher_dir == null) return error.FisherDirectoryRequired;
     const prev_i8 = pair_search.i8_aware;
     if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
     defer pair_search.i8_aware = prev_i8;
@@ -1818,7 +1831,7 @@ fn writeEmbed(tw: *TrunkWriter) !void {
     const raw = try tw.a.alloc(u16, elems);
     defer tw.a.free(raw);
     try tw.src.readRange(loc, 0, std.mem.sliceAsBytes(raw));
-    var q = try source.quantizeAffineBf16(tw.a, raw, rows, cols, embed_bits, embed_group);
+    var q = try source.quantizeAffineBf16(tw.a, raw, rows, cols, tw.opts.embed_bits, embed_group);
     defer q.deinit(tw.a);
     try tw.builder.add("embed.weight", "U32", &.{ rows, q.w_cols }, std.mem.sliceAsBytes(q.weight));
     try tw.builder.add("embed.scales", "BF16", &.{ rows, q.s_cols }, std.mem.sliceAsBytes(q.scales));
@@ -3051,6 +3064,14 @@ test "dsv41 fisher resume key preserves legacy and separates local and directory
     opts.fisher_dir = "swiglu";
     const offline = try policyKey(a, &opts, 1024);
     defer a.free(offline);
+    try testing.expectEqualStrings("v1|dsv41|experts 2.5 pair1-w16-v1|plan none|pin 64|rows 64|trunk spec1-w15 n64 head n96 stage n32 embed 4/64|calib 1024 stride 8|fisher=dir:swiglu|pair_major", offline);
+    for ([_]fisher.ScaleConfig{ .{ .power = 0.15 }, .{ .max_ratio = 1.5 }, .{ .down_only = true } }) |cfg| {
+        opts.fisher_config = cfg;
+        const changed = try policyKey(a, &opts, 1024);
+        defer a.free(changed);
+        try testing.expect(!std.mem.eql(u8, offline, changed));
+    }
+    opts.fisher_config = .{};
     opts.fisher_dir = null;
     opts.fisher_swiglu = true;
     const local = try policyKey(a, &opts, 1024);
@@ -3115,4 +3136,68 @@ test "dsv41 fisher prewarm loads routes by source id, handles missing weights an
     const corrupt = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
     defer corrupt.deinit();
     try testing.expectError(error.FisherFileInvalid, corrupt.finish(null));
+}
+
+test "dsv41 fisher combo preserves directory down and replaces gate and up by source id" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st.dsv41_expert });
+    var src = try source.SafetensorsSource.open(a, io, tmp.dir);
+    defer src.deinit();
+    var cfg = std.mem.zeroes(dsv_cfg.Config);
+    cfg.experts = 6;
+    cfg.top_k = 1;
+    cfg.dim = 64;
+    cfg.moe_inter = 32;
+    var opts = Options{ .model_dir = dir, .out_dir = dir, .capture_dir = dir, .rate = .{ .n = 32 }, .version = "test", .fisher_swiglu = true };
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-03.u16", .data = &.{ 5, 0 } });
+    var row: [64]u16 = @splat(0);
+    row[0] = 0x3f80;
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlp-in-03.bf16", .data = std.mem.asBytes(&row) });
+    const local = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer local.deinit();
+    try local.prefetchBody();
+    try fisher.writeTestLayer(tmp.dir, "fisher-03.npz", 6, 64, 32);
+    opts.fisher_dir = dir;
+    opts.fisher_config = .{ .down_only = true, .max_ratio = 1.5 };
+    const combo = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer combo.deinit();
+    try combo.prefetchBody();
+    try testing.expect(combo.lf.?.local_gate_up);
+    try testing.expectEqualSlices(f32, local.lf.?.gate, combo.lf.?.gate);
+    try testing.expectEqualSlices(f32, local.lf.?.up, combo.lf.?.up);
+    try testing.expectEqual(3, combo.lf.?.row(.down, 5)[63]);
+    const key = try policyKey(a, &opts, 1024);
+    defer a.free(key);
+    opts.fisher_swiglu = false;
+    const offline = try policyKey(a, &opts, 1024);
+    defer a.free(offline);
+    try testing.expect(!std.mem.eql(u8, key, offline));
+    try testing.expect(std.mem.indexOf(u8, key, "|fisher=swiglu+dir:") != null);
+}
+
+test "dsv41 embed-bits 8 round trips affine groups and distinguishes the default resume key" {
+    const a = testing.allocator;
+    const affine = @import("affine.zig");
+    var opts = Options{ .model_dir = "m", .out_dir = "o", .capture_dir = "c", .rate = .{ .n = 40 }, .version = "v1" };
+    const legacy = try policyKey(a, &opts, 1024);
+    defer a.free(legacy);
+    try testing.expect(std.mem.indexOf(u8, legacy, " embed 4/64|") != null);
+    opts.embed_bits = 8;
+    const wide = try policyKey(a, &opts, 1024);
+    defer a.free(wide);
+    try testing.expect(std.mem.indexOf(u8, wide, " embed 8/64|") != null);
+    var raw: [128]u16 = undefined;
+    for (&raw, 0..) |*v, i| v.* = affine.bf16FromF32(@as(f32, @floatFromInt(i)) - 64);
+    var q = try source.quantizeAffineBf16(a, &raw, 1, 128, opts.embed_bits, embed_group);
+    defer q.deinit(a);
+    try testing.expectEqual(32, q.w_cols);
+    try testing.expectEqual(2, q.s_cols);
+    var decoded: [128]f32 = undefined;
+    try affine.dequantizeToF32(q.weight, q.scales, q.biases, 1, 128, 8, 64, &decoded);
+    for (decoded, raw) |got, v| try testing.expectApproxEqAbs(affine.bf16ToF32(v), got, 0.25);
 }

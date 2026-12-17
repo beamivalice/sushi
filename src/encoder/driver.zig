@@ -112,6 +112,7 @@ pub const Options = struct {
     /// A directory of per-layer output Fishers (`fisher-LL.npz`); routed experts then take Fisher-weighted output
     /// scales.
     fisher_dir: ?[]const u8 = null,
+    fisher_config: fisher.ScaleConfig = .{},
     /// See `Info.target_boundaries` and `Info.target_in_run`; at most one is set.
     target_boundaries: ?[]const u8 = null,
     target_in_run: bool = false,
@@ -198,7 +199,8 @@ fn policyKey(allocator: std.mem.Allocator, opts: Options, bits: u32, group: u32)
     defer allocator.free(base);
     const table = if (opts.dec.table) |i| api.codebook_tables.tables[i].name else "";
     const plan: []const u8 = if (opts.plan) |p| &p.sha256 else "";
-    return std.fmt.allocPrint(allocator, "{s}|table={s}|plan={s}|trunk_from={s}|fisher={s}|target={s}", .{ base, table, plan, opts.trunk_from orelse "", opts.fisher_dir orelse "", if (opts.target_in_run) "in-run" else opts.target_boundaries orelse "" });
+    var scale_buf: [128]u8 = undefined;
+    return std.fmt.allocPrint(allocator, "{s}{s}|table={s}|plan={s}|trunk_from={s}|fisher={s}|target={s}", .{ base, try opts.fisher_config.resumeTag(&scale_buf), table, plan, opts.trunk_from orelse "", opts.fisher_dir orelse "", if (opts.target_in_run) "in-run" else opts.target_boundaries orelse "" });
 }
 
 pub const Geometry = struct { layers: u32, experts: usize, hidden: usize, inter: usize, mtp: bool, ple_layer: u32 = 0 };
@@ -719,6 +721,7 @@ pub fn run(
         if (opts.fisher_dir) |dir| {
             lf = try fisher.loadLayer(allocator, io, dir, layer, geom.experts, geom.hidden, geom.inter);
             layer_policy.fisher = &lf.?;
+            layer_policy.fisher_config = opts.fisher_config;
         }
         const stats = try convert.convertQwenLayer(allocator, io, out, &src, layer, false, geometry, layer_policy, hs);
         const convert_done = stages_mod.nowNs();
@@ -2080,4 +2083,24 @@ test "pair1 window policies have distinct resume keys" {
         defer t.allocator.free(fixed);
         try t.expect(!std.mem.eql(u8, fixed, mixed));
     }
+}
+
+test "driver fisher resume key retains the directory spelling and binds scale options" {
+    const t = std.testing;
+    var opts = Options{
+        .model_dir = "m",
+        .out_dir = "o",
+        .version = "v1",
+        .rate = .{ .n = 40 },
+        .dec = .{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("spec1-w15") },
+        .pin_pass = encode.full_pin_pass,
+        .fisher_dir = "fish",
+    };
+    const legacy = try policyKey(t.allocator, opts, 8, 64);
+    defer t.allocator.free(legacy);
+    try t.expectEqualStrings("v1|n=40|spec1|w=15|trunk=8/64|calib=none:0|min_rows=64|trunk_mode=gptq|table=spec1-w15|plan=|trunk_from=|fisher=fish|target=", legacy);
+    opts.fisher_config.max_ratio = 1.5;
+    const clamped = try policyKey(t.allocator, opts, 8, 64);
+    defer t.allocator.free(clamped);
+    try t.expect(!std.mem.eql(u8, legacy, clamped));
 }

@@ -39,6 +39,7 @@ pub const Policy = struct {
     classes: ?[]const Class = null,
     /// The layer's output Fisher; each tensor's output scales then come from it (`fisher.scales`).
     fisher: ?*const fisher_mod.LayerFisher = null,
+    fisher_config: fisher_mod.ScaleConfig = .{},
     /// Round the compensated target (`target.zig`) instead of W; the Hessian source must give the cross terms.
     target: bool = false,
     /// The checkpoint the experts are read from.
@@ -287,6 +288,12 @@ pub const AsyncWriter = struct {
 };
 
 pub const HessianSource = struct {
+    const Batch = *const fn (ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void;
+
+    cpu_batch_gate_up: ?Batch = null,
+    cpu_batch_down: ?Batch = null,
+    cpu_down_pct: u8 = 0,
+
     /// Both batch callbacks are CPU-only and their capture lives through session teardown.
     cpu_background: bool = false,
     ctx: *anyopaque,
@@ -297,8 +304,19 @@ pub const HessianSource = struct {
     /// quantized gate/up.
     gate_up_target: ?*const fn (ctx: *anyopaque, expert: usize, h: []f32, cw: []f32) anyerror!u64 = null,
     down_target: ?*const fn (ctx: *anyopaque, expert: usize, gate_q: []const f32, up_q: []const f32, h: []f32, cw: []f32) anyerror!u64 = null,
-    batch_gate_up: ?*const fn (ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void = null,
-    batch_down: ?*const fn (ctx: *anyopaque, experts: []const u32, outs: []f32, rows_out: []u64) anyerror!void = null,
+    batch_gate_up: ?Batch = null,
+    batch_down: ?Batch = null,
+
+    fn cpuBatch(self: HessianSource, v: usize, down_unit: bool) ?Batch {
+        if (self.cpu_background) {
+            if (self.batch_gate_up == null or self.batch_down == null) return null;
+            return if (down_unit) self.batch_down else self.batch_gate_up;
+        }
+        if (!down_unit) return self.cpu_batch_gate_up;
+        // Non-target banks alternate. Round the cumulative CPU share to the nearest bank.
+        const phase = ((v / 2 % 100) * self.cpu_down_pct + 50) % 100;
+        return if (phase + self.cpu_down_pct >= 100) self.cpu_batch_down else null;
+    }
 };
 
 pub const LayerStats = struct {
@@ -370,6 +388,8 @@ const Unit = struct {
     group: usize,
     rate: format.Rate,
     down: bool,
+    cpu_batch: ?HessianSource.Batch = null,
+    prev_cpu_v: ?usize = null,
 };
 
 const Slot = struct {
@@ -477,15 +497,9 @@ const Layer = struct {
         return slot.unit.ids[localOf(slot, t)];
     }
 
-    fn backgroundSource(self: *const Layer, hs: ?HessianSource) ?HessianSource {
-        const src = hs orelse return null;
-        if (self.policy.target or !src.cpu_background or src.batch_gate_up == null or src.batch_down == null) return null;
-        return src;
-    }
-
     fn hessians(self: *const Layer, slot: *Slot, hs: ?HessianSource, first: usize, end: usize) !void {
         if (!self.policy.target) if (hs) |src| {
-            const batch_fn = if (slot.unit.down) src.batch_down else src.batch_gate_up;
+            const batch_fn = slot.unit.cpu_batch orelse (if (slot.unit.down) src.batch_down else src.batch_gate_up);
             if (batch_fn) |bf| {
                 const in = self.dims(slot.unit.down)[0];
                 const n = end - first;
@@ -499,7 +513,7 @@ const Layer = struct {
                     const hb = dest[b * in * in ..][0 .. in * in];
                     if (rows_buf[b] == 0 or rows_buf[b] < self.policy.min_rows or hasNonFiniteDiag(hb, in)) {
                         identityHessian(hb, in);
-                        if (slot.unit.down) self.stats.down_identity += 1 else self.stats.gate_up_identity += 1;
+                        _ = @atomicRmw(usize, if (slot.unit.down) &self.stats.down_identity else &self.stats.gate_up_identity, .Add, 1, .monotonic);
                     }
                 }
                 return;
@@ -520,7 +534,7 @@ const Layer = struct {
         if (hs == null or rows == 0 or rows < self.policy.min_rows or hasNonFiniteDiag(h, in)) {
             identityHessian(h, in);
             if (self.policy.target) slot.rows[b] = 0;
-            if (slot.unit.down) self.stats.down_identity += 1 else self.stats.gate_up_identity += 1;
+            _ = @atomicRmw(usize, if (slot.unit.down) &self.stats.down_identity else &self.stats.gate_up_identity, .Add, 1, .monotonic);
         }
     }
 
@@ -666,7 +680,11 @@ const Layer = struct {
         fn run(self: *Scaler, t: usize) void {
             const d = self.layer.dims(self.slot.unit.down);
             const sc = self.slot.scales[t * d[1] ..][0..d[1]];
-            fisher_mod.scales(self.slot.weights[t * d[0] * d[1] ..][0 .. d[0] * d[1]], d[0], d[1], self.f.row(role(self.slot, t), expertOf(self.slot, t)), sc);
+            var cfg = self.layer.policy.fisher_config;
+            if (self.f.local_gate_up) cfg.down_only = false;
+            const r = role(self.slot, t);
+            if (!cfg.applies(r)) return;
+            fisher_mod.scalesWithConfig(self.slot.weights[t * d[0] * d[1] ..][0 .. d[0] * d[1]], d[0], d[1], self.f.row(r, expertOf(self.slot, t)), sc, cfg);
             self.slot.jobs[t].out_scales = sc;
         }
     };
@@ -708,12 +726,15 @@ const Layer = struct {
     fn prep(self: *const Layer, slot: *Slot, chain: *const Chain, v: usize, background: ?HessianSource) void {
         const layer_scope = stages_mod.LayerScope.enter(if (self.mtp) -1 else @intCast(self.layer));
         defer layer_scope.exit();
+        // Foreground banks never signal this chain. Only CPU Grams share its worker budget.
+        if (background) |src| {
+            if (slot.unit.prev_cpu_v) |prev| chain.hessians_done[prev].wait();
+            self.hessians(slot, src, 0, slot.unit.ids.len) catch |e| {
+                slot.err = e;
+            };
+            chain.hessians_done[v].signal();
+        }
         if (v > 0) (if (self.target_pool != null) &chain.targeted[v - 1] else &chain.prepared[v - 1]).wait();
-        // Non-target banks wait for the previous factor before using CPU workers or
-        // updating identity counts. The main thread joins this slot before consuming it.
-        if (background) |src| self.hessians(slot, src, 0, slot.unit.ids.len) catch |e| {
-            slot.err = e;
-        };
         if (slot.err == null) self.prepTarget(slot) catch |e| {
             slot.err = e;
         };
@@ -753,6 +774,7 @@ const Layer = struct {
 
 /// Per bank, when each stage of its host work is done.
 const Chain = struct {
+    hessians_done: []pool_mod.Event,
     targeted: []pool_mod.Event,
     prepared: []pool_mod.Event,
 };
@@ -840,7 +862,7 @@ const Ahead = struct {
 
     fn step(raw: *anyopaque) anyerror!bool {
         const self: *Ahead = @ptrCast(@alignCast(raw));
-        const background = self.ly.backgroundSource(self.hs);
+        const background = if (self.slot.unit.cpu_batch != null) self.hs else null;
         if (background != null) self.next = self.slot.unit.ids.len;
         if (self.next < self.slot.unit.ids.len) {
             const has_batch = !self.ly.policy.target and if (self.hs) |src|
@@ -895,7 +917,7 @@ pub const LayerSession = struct {
     target_pool: ?*metal_search.Pool = null,
     ly: Layer = undefined,
     events: []pool_mod.Event = &.{},
-    chain: Chain = .{ .targeted = &.{}, .prepared = &.{} },
+    chain: Chain = .{ .hessians_done = &.{}, .targeted = &.{}, .prepared = &.{} },
     active_slots: usize = 0,
     slots_buf: [4]Slot = undefined,
     slots_made: usize = 0,
@@ -1007,10 +1029,22 @@ pub const LayerSession = struct {
             .early = if (self.early) |*ed| ed else null,
         };
 
+        if (!policy.target) if (hessians) |hs| {
+            var prev: ?usize = null;
+            for (self.units.items, 0..) |*unit, v| {
+                unit.cpu_batch = hs.cpuBatch(v, unit.down) orelse continue;
+                unit.prev_cpu_v = prev;
+                prev = v;
+            }
+        };
         const n_units = self.units.items.len;
-        self.events = try allocator.alloc(pool_mod.Event, 2 * n_units);
+        self.events = try allocator.alloc(pool_mod.Event, 3 * n_units);
         @memset(self.events, .{});
-        self.chain = .{ .targeted = self.events[0..n_units], .prepared = self.events[n_units..] };
+        self.chain = .{
+            .hessians_done = self.events[0..n_units],
+            .targeted = self.events[n_units..][0..n_units],
+            .prepared = self.events[2 * n_units ..],
+        };
 
         // Host work runs three banks ahead in double-buffer mode (two ahead in target/single-buffer mode).
         self.active_slots = if (policy.double_buffer and !policy.target) 4 else 3;
@@ -1060,11 +1094,25 @@ pub const LayerSession = struct {
         defer layer_scope.exit();
         const k = self.primed;
         self.slots_buf[k].unit = self.units.items[k];
-        const background = self.ly.backgroundSource(self.hessians);
+        const background = if (self.units.items[k].cpu_batch != null) self.hessians else null;
         if (background == null) try self.ly.hessians(&self.slots_buf[k], self.hessians, 0, self.units.items[k].ids.len);
         self.slots_buf[k].thread = try std.Thread.spawn(.{}, Layer.prep, .{ &self.ly, &self.slots_buf[k], &self.chain, k, background });
         self.primed += 1;
         return self.primed < self.prime_target;
+    }
+
+    fn primeLeading(self: *LayerSession, pipeline: bool) !void {
+        // At cold start the first foreground bank can overlap the leading CPU Gram.
+        // Once a foreground bank is in flight, leave further Metal work to search callbacks.
+        var foreground = false;
+        for (self.units.items[0..self.primed]) |unit| foreground = foreground or unit.cpu_batch == null;
+        while (self.primed < self.prime_target) {
+            if (self.units.items[self.primed].cpu_batch == null) {
+                if (pipeline and foreground) break;
+                foreground = true;
+            }
+            _ = try self.primeOne();
+        }
     }
 
     const Lookahead = struct {
@@ -1159,9 +1207,7 @@ pub const LayerSession = struct {
         const layer_scope = stages_mod.LayerScope.enter(if (self.ly.mtp) -1 else @intCast(self.layer));
         defer layer_scope.exit();
         const pipeline = self.policy.double_buffer and !self.policy.target;
-        if (pipeline) {
-            if (self.primed == 0) _ = try self.primeOne();
-        } else while (try self.primeOne()) {}
+        try self.primeLeading(pipeline);
         const a = self.allocator;
         const slots = self.slots_buf[0..self.active_slots];
         const n_units = self.units.items.len;
@@ -1189,7 +1235,9 @@ pub const LayerSession = struct {
             if (prior) |flight| try self.collect(flight);
 
             var look = Lookahead{ .session = self, .queued = queued, .limit = @min(n_units, u + slots.len) };
-            const side = if (queued < look.limit) metal_search.Side{ .ctx = &look, .step = Lookahead.step } else trailing_side;
+            // A CPU lookahead just starts a thread. Launch it as soon as the slot retires.
+            while (look.queued < look.limit and self.units.items[look.queued].cpu_batch != null) _ = try Lookahead.step(&look);
+            const side = if (look.queued < look.limit) metal_search.Side{ .ctx = &look, .step = Lookahead.step } else trailing_side;
             const next = if (pipeline and u + 1 < n_units) &self.chain.prepared[u + 1] else null;
             try batch.run(side, next);
             while (try Lookahead.step(&look)) {}
@@ -2108,6 +2156,25 @@ test "convert: Fisher Scaler indexes LayerFisher by source expert id under permu
             }
         }
     }
+
+    sess.ly.policy.fisher_config = .{ .down_only = true, .max_ratio = 1.5 };
+    for ([_]bool{ false, true }) |local| {
+        lf.local_gate_up = local;
+        for (sess.slots_buf[0..2]) |*slot| {
+            var scaler = Layer.Scaler{ .layer = &sess.ly, .slot = slot, .f = &lf };
+            const d = sess.ly.dims(slot.unit.down);
+            for (0..slot.tensors()) |ti| {
+                slot.jobs[ti].out_scales = null;
+                scaler.run(ti);
+                if (!local and !slot.unit.down) {
+                    try t.expect(slot.jobs[ti].out_scales == null);
+                    continue;
+                }
+                fisher_mod.scalesWithConfig(slot.jobs[ti].w, d[0], d[1], lf.row(Layer.role(slot, ti), 2), want_sc[0..d[1]], .{ .max_ratio = 1.5 });
+                try t.expectEqualSlices(f32, want_sc[0..d[1]], slot.jobs[ti].out_scales.?);
+            }
+        }
+    }
 }
 
 test "convert: double_buffer pipelining matches serial across slot reuse, rate changes, and cleans up mid-flight errors" {
@@ -2384,5 +2451,145 @@ test "hessians_cpu: feed pool packs interleaved gate and up and separate down at
             try t.expectEqualSlices(u16, q.suh, banks.suh[p][in * e ..][0..in]);
             try t.expectEqualSlices(u16, q.svh, banks.svh[p][out * e ..][0..out]);
         }
+    }
+}
+
+test "hessians_cpu: convert: next Gram runs while the preceding factor is pending" {
+    const t = std.testing;
+    const Probe = struct {
+        fn batch(_: *anyopaque, _: []const u32, out: []f32, rows: []u64) anyerror!void {
+            @memset(out, 0);
+            @memset(rows, 0);
+        }
+    };
+    var fixed = FixedHessians{ .rows = 0, .scale = 0 };
+    var hs = fixed.source();
+    hs.cpu_background = true;
+    hs.batch_gate_up = Probe.batch;
+    hs.batch_down = Probe.batch;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var rng = std.Random.DefaultPrng.init(31);
+    try tiny.writeSource(t.allocator, t.io, dir.dir, &rng, "model.language_model.layers");
+    var src = try source.SafetensorsSource.open(t.allocator, t.io, dir.dir);
+    defer src.deinit();
+    const session = try LayerSession.init(t.allocator, t.io, dir.dir, &src, 0, false, .{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter }, .{
+        .rate = .{ .n = 32 },
+        .dec = .{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") },
+        .batch = 1,
+        .double_buffer = true,
+    }, hs);
+    defer session.deinit();
+    // Hold bank 0 at the factor barrier until bank 1 has written its Gram.
+    session.chain.targeted[0].signal();
+    session.chain.hessians_done[0].signal();
+    defer session.chain.prepared[0].signal();
+    var look = LayerSession.Lookahead{ .session = session, .queued = 1, .limit = 2 };
+    try t.expect(!try LayerSession.Lookahead.step(&look));
+    const deadline = stages_mod.nowNs() + std.time.ns_per_s;
+    while (!session.chain.hessians_done[1].isSet()) {
+        if (stages_mod.nowNs() >= deadline) return error.HessianBlockedByFactor;
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000 }, null);
+    }
+    try t.expect(!session.chain.targeted[1].isSet());
+    const slot = &session.slots_buf[1];
+    session.chain.prepared[0].signal();
+    slot.thread.?.join();
+    slot.thread = null;
+    if (slot.err) |e| return e;
+    const n = session.ly.dims(slot.unit.down)[0];
+    const want = try t.allocator.alloc(f32, n * n);
+    defer t.allocator.free(want);
+    identityHessian(want, n);
+    try t.expectEqualSlices(f32, want, slot.hessians[0..want.len]);
+    try t.expectEqual(1, session.stats.gate_up_identity + session.stats.down_identity);
+}
+
+test "hessians_cpu: convert: hybrid overlaps foreground and chains only CPU banks" {
+    const t = std.testing;
+    const Probe = struct {
+        caller: std.Thread.Id,
+        started: pool_mod.Event = .{},
+        release: pool_mod.Event = .{},
+
+        fn fill(id: u32, out: []f32, rows: []u64) void {
+            @memset(out, 0);
+            rows[0] = if (id == 0) 0 else 128;
+            if (id != 0) for (0..tiny.hidden) |i| {
+                out[i * tiny.hidden + i] = 2;
+            };
+        }
+
+        fn single(_: *anyopaque, _: usize, _: []f32) anyerror!u64 {
+            return error.UnexpectedSingle;
+        }
+        fn cpu(raw: *anyopaque, ids: []const u32, out: []f32, rows: []u64) anyerror!void {
+            const p: *@This() = @ptrCast(@alignCast(raw));
+            if (std.Thread.getCurrentId() == p.caller) return error.ExpectedWorker;
+            if (ids[0] == 0) {
+                p.started.signal();
+                p.release.wait();
+            }
+            fill(ids[0], out, rows);
+        }
+        fn foreground(raw: *anyopaque, ids: []const u32, out: []f32, rows: []u64) anyerror!void {
+            const p: *@This() = @ptrCast(@alignCast(raw));
+            if (std.Thread.getCurrentId() != p.caller) return error.ExpectedCaller;
+            const deadline = stages_mod.nowNs() + std.time.ns_per_s;
+            while (!p.started.isSet()) {
+                if (stages_mod.nowNs() >= deadline) return error.NoOverlap;
+                _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000 }, null);
+            }
+            fill(ids[0], out, rows);
+        }
+    };
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var rng = std.Random.DefaultPrng.init(31);
+    try tiny.writeSource(t.allocator, t.io, dir.dir, &rng, "model.language_model.layers");
+    var src = try source.SafetensorsSource.open(t.allocator, t.io, dir.dir);
+    defer src.deinit();
+    var factor: [tiny.inter * tiny.inter]f32 = undefined;
+    for ([_]u8{ 0, 35 }) |pct| {
+        var probe = Probe{ .caller = std.Thread.getCurrentId() };
+        const hs = HessianSource{ .ctx = &probe, .gate_up = Probe.single, .down = Probe.single, .batch_down = Probe.foreground, .cpu_batch_gate_up = Probe.cpu, .cpu_batch_down = Probe.cpu, .cpu_down_pct = pct };
+        const s = try LayerSession.init(t.allocator, t.io, dir.dir, &src, 0, false, .{ .experts = tiny.experts, .hidden = tiny.hidden, .inter = tiny.inter }, .{
+            .rate = .{ .n = 32 },
+            .dec = .{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") },
+            .batch = 1,
+            .double_buffer = true,
+        }, hs);
+        defer s.deinit();
+        defer probe.release.signal();
+        for (s.units.items, 0..) |unit, v| try t.expectEqual(!unit.down or (pct == 35 and v == 3), unit.cpu_batch != null);
+        try t.expectEqual(@as(?usize, 0), s.units.items[2].prev_cpu_v);
+        try t.expectEqual(@as(?usize, if (pct == 35) 3 else 2), s.units.items[4].prev_cpu_v);
+        try s.primeLeading(true);
+        try t.expectEqual(3, s.primed);
+        var look = LayerSession.Lookahead{ .session = s, .queued = 3, .limit = 4 };
+        try t.expect(!try LayerSession.Lookahead.step(&look));
+        try t.expect(!s.chain.hessians_done[2].isSet());
+        probe.release.signal();
+        for (s.slots_buf[0..4], 0..) |*slot, v| {
+            slot.thread.?.join();
+            slot.thread = null;
+            if (slot.err) |e| return e;
+            try t.expect(s.chain.prepared[v].isSet());
+            try t.expectEqual(slot.unit.cpu_batch != null, s.chain.hessians_done[v].isSet());
+            const n = s.ly.dims(slot.unit.down)[0];
+            const want = try t.allocator.alloc(f32, n * n);
+            defer t.allocator.free(want);
+            identityHessian(want, n);
+            if (v >= 2) for (0..n) |i| {
+                want[i * n + i] = 2;
+            };
+            if (v == 3) {
+                const l = slot.prepared.?.l[0];
+                if (pct == 0) @memcpy(&factor, l) else try t.expectEqualSlices(f32, &factor, l);
+            }
+            try t.expectEqualSlices(f32, want, slot.hessians[0..want.len]);
+        }
+        try t.expectEqual(1, s.stats.gate_up_identity);
+        try t.expectEqual(1, s.stats.down_identity);
     }
 }

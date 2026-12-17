@@ -304,6 +304,17 @@ pub const Ctx = struct {
         entries: []const [:0]const u8,
         safe_math: bool,
     ) (metal.Error || error{OutOfMemory})!void {
+        return self.compileEntriesVersion(prefix, source, entries, safe_math, false);
+    }
+
+    pub fn compileEntriesVersion(
+        self: *Ctx,
+        prefix: []const u8,
+        source: [:0]const u8,
+        entries: []const [:0]const u8,
+        safe_math: bool,
+        metal4: bool,
+    ) (metal.Error || error{OutOfMemory})!void {
         var all_cached = true;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
@@ -319,7 +330,7 @@ pub const Ctx = struct {
         }
         if (all_cached) return;
 
-        const lib = try self.dev.compileSource(source, safe_math);
+        const lib = try self.dev.compileSourceVersion(source, safe_math, metal4);
         defer lib.release();
         for (entries) |entry| {
             var kbuf: [256]u8 = undefined;
