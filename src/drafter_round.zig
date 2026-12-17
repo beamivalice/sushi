@@ -623,15 +623,14 @@ pub fn Rounds(comptime A: type) type {
                     ms(verify_ns);
                 if (epoch_moved) {
                     if (!copy_round and block != null) {
-                        const stage_verified: usize = @min(rows - 1, stage_conf_len);
-                        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(stage_verified)));
-                        policy.observeGroupedRound(conf_buf[0..stage_verified], @intCast(1 + stage_verified), stage_accepted);
+                        policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted);
                     }
                 } else if (copy_round) {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
                     self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
                 } else {
-                    self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
+                    const pld_extended = rows > 1 + stage_conf_len;
+                    if (!pld_extended) self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
                     if (block == null) policy.observePlain(verify_ms) else policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, verify_ms);
                 }
             }
@@ -727,17 +726,11 @@ pub fn Rounds(comptime A: type) type {
                         self.drafter_copy_backoff.observeCopy(rows - 1, accepted, slot_ms, copy_narrow);
                     }
                 } else {
-                    if (!epoch_moved) {
+                    const copy_extended = conf.len > 0 and rows > 1 + conf.len;
+                    if (!epoch_moved and !copy_extended) {
                         self.drafter_copy_backoff.observeStage(n_commit, slot_ms);
                     }
-                    if (conf.len > 0 and conf.len < rows -| 1) {
-                        // Copy-extended stage block: calibrate stage policy only on the stage-drafted prefix.
-                        const dspark_verified = conf.len;
-                        const dspark_accepted: u32 = @min(accepted, @as(u32, @intCast(dspark_verified)));
-                        self.drafter_policy.observeGroupedRound(conf[0..dspark_verified], @intCast(1 + dspark_verified), dspark_accepted);
-                    } else {
-                        self.drafter_policy.observeGroupedRound(conf, @intCast(rows), accepted);
-                    }
+                    self.drafter_policy.observeGroupedRound(conf, @intCast(rows), accepted);
                 }
             }
             if (diag != .off) log.info("  [drafter-round] grouped{s} rows={d} accepted={d} draft_ms={d:.1} verify_ms={d:.1} t1={d} conf={any}\n", .{
@@ -1249,6 +1242,7 @@ test "epoch-move suppression: drafter_round skips timing updates on epoch_moved 
     const cost_plain_after_clean = gen.drafter_policy.cost.plain_ms;
     const cost_draft_after_clean = gen.drafter_policy.cost.draft_ms;
     const stage_ms_after_clean = gen.drafter_copy_backoff.stage_ms_per_token;
+    try testing.expect(stage_ms_after_clean != 10.0);
 
     // 2. Inflated 500 ms round immediately after an epoch move must NOT poison gate, cost, or copy backoff.
     var expected_cost = gen.drafter_policy.cost;
@@ -1626,6 +1620,7 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
     const seen0_before = gen.drafter_policy.calib.seen[0];
     const hit0_before = gen.drafter_policy.calib.hit[0];
     const hit_hi_before = gen.drafter_policy.calib.hit[10];
+    const stage_ms_before = gen.drafter_copy_backoff.stage_ms_per_token;
 
     const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
     defer testing.allocator.free(res.tokens);
@@ -1641,6 +1636,8 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
     try testing.expect(gen.drafter_policy.calib.hit[10] != hit_hi_before);
     // Ladder must NOT advance 8 -> 12 from context-copied drafts (stage_accepted clamped to 5 < 7).
     try testing.expectEqual(@as(u8, 2), gen.drafter_policy.draft_rung);
+    // PLD-extended rounds must not contaminate CopyBackoff.stage_ms_per_token.
+    try testing.expectEqual(stage_ms_before, gen.drafter_copy_backoff.stage_ms_per_token);
 }
 
 test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-depth while leaving .rows/.sweep unclamped" {
@@ -2108,9 +2105,11 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
     try testing.expectEqual(@as(u2, 0), gen.drafter_policy.low_stages);
 
     // 2. Copy-extended stage round (6 rows = 3 DSpark drafts + 2 copy-extended drafts, 4 accepted):
-    //    does NOT increment copy_rounds, calibrates drafter_policy ONLY on the 3 DSpark drafts (3/3 accepted).
+    //    does NOT increment copy_rounds, calibrates drafter_policy ONLY on the 3 DSpark drafts (3/3 accepted),
+    //    and leaves CopyBackoff.stage_ms_per_token untouched.
     var ref_policy: drafter_rows.Policy = .{};
     ref_policy.observeGroupedRound(&.{ 2.0, 2.0, 2.0 }, 4, 3);
+    const stage_ms_before_ext = gen.drafter_copy_backoff.stage_ms_per_token;
     const ext_res = try R.commitGroupedVerdict(
         &gen,
         testing.allocator,
@@ -2131,6 +2130,41 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
     try testing.expectEqual(@as(u64, 3), gen.drafter_stats.copy_accepted);
     try testing.expectEqual(ref_policy.calib.seen, gen.drafter_policy.calib.seen);
     try testing.expectEqual(ref_policy.calib.hit, gen.drafter_policy.calib.hit);
+    try testing.expectEqual(stage_ms_before_ext, gen.drafter_copy_backoff.stage_ms_per_token);
+
+    // 3. Two grouped copy-extended rounds at rung 2 (B=8) with 2 DSpark drafts and 10 verified rows (9 accepted)
+    //    must NOT demote draft_ladder 8 -> 5 and must leave stage_ms_per_token untouched.
+    gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 15, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 2.1 });
+    gen.drafter_policy.draft_rung = 2;
+    for (0..2) |_| {
+        const g_res = try R.commitGroupedVerdict(
+            &gen,
+            testing.allocator,
+            &.{ 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 },
+            &.{ 2.0, 2.0 },
+            .{ .accepted = 9, .pending = 30 },
+            2_500_000,
+            36_000_000,
+            .{ .is_copy = false, .group_slots = 4 },
+        );
+        defer testing.allocator.free(g_res.tokens);
+    }
+    try testing.expectEqual(@as(u8, 2), gen.drafter_policy.draft_rung);
+    try testing.expectEqual(stage_ms_before_ext, gen.drafter_copy_backoff.stage_ms_per_token);
+
+    // 4. Non-extended grouped stage round (4 rows, 3 DSpark drafts) MUST update CopyBackoff.stage_ms_per_token.
+    const plain_stage_res = try R.commitGroupedVerdict(
+        &gen,
+        testing.allocator,
+        &.{ 30, 31, 32, 33 },
+        &.{ 2.0, 2.0, 2.0 },
+        .{ .accepted = 3, .pending = 34 },
+        2_000_000,
+        22_000_000,
+        .{ .is_copy = false, .group_slots = 4 },
+    );
+    defer testing.allocator.free(plain_stage_res.tokens);
+    try testing.expect(gen.drafter_copy_backoff.stage_ms_per_token != stage_ms_before_ext);
 }
 
 test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read validation and measuredRound argmax_only gates" {
@@ -2943,6 +2977,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
         const seen0_before = gen.drafter_policy.calib.seen[0];
         const hit0_before = gen.drafter_policy.calib.hit[0];
         const hit10_before = gen.drafter_policy.calib.hit[10];
+        const stage_ms_before = gen.drafter_copy_backoff.stage_ms_per_token;
         const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
         defer testing.allocator.free(res.tokens);
 
@@ -2953,6 +2988,37 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
         try testing.expect(gen.drafter_policy.calib.hit[10] != hit10_before);
         try testing.expectEqual(@as(u8, 1), gen.drafter_policy.draft_rung);
         try testing.expectEqual(@as(u64, 0), gen.drafter_stats.copy_rounds);
+        try testing.expectEqual(stage_ms_before, gen.drafter_copy_backoff.stage_ms_per_token);
+    }
+
+    // 1b. Epoch-moved blind-zone assist at rung 2 (B=8, 2 agreed neural drafts, 10 verified rows, 9 accepted)
+    //     passes real rows/accepted into observeGroupedRound: calibrates d1/d2 and does not demote rung 2 -> 1.
+    {
+        BlindRoundAdapter.ids_storage = .{ 14, 15, 16, 29, 29, 29 };
+        BlindRoundAdapter.conf_storage = .{ 6.0, 6.0, -6.0, -6.0, -6.0 };
+        BlindRoundAdapter.accept_all = true;
+        BlindRoundAdapter.last_verify_rows = 0;
+        var gen = try initGen(&xfm, &cache, &moe_off, &empty_tok, prompt.items);
+        defer gen.generated_ids.deinit(testing.allocator);
+        defer gen.drafter_masks.deinit(testing.allocator);
+        defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+        gen.drafter_policy.draft_rung = 2;
+
+        const hit10_before = gen.drafter_policy.calib.hit[10];
+        const stage_ms_before = gen.drafter_copy_backoff.stage_ms_per_token;
+        for (0..2) |k| {
+            gen.generated_ids.clearRetainingCapacity();
+            try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11, 12, 13 });
+            gen.next_token_id = 14;
+            gen.enterEpoch(@intCast(k + 2));
+            const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+            defer testing.allocator.free(res.tokens);
+            try testing.expectEqual(@as(usize, 10), BlindRoundAdapter.last_verify_rows);
+            try testing.expectEqual(@as(u32, 9), res.accepted_tokens);
+        }
+        try testing.expectEqual(@as(u8, 2), gen.drafter_policy.draft_rung);
+        try testing.expect(gen.drafter_policy.calib.hit[10] != hit10_before);
+        try testing.expectEqual(stage_ms_before, gen.drafter_copy_backoff.stage_ms_per_token);
     }
 
     // 2. Uncertain d1 replace verifies 9 rows (1 + 8), leaves calib untouched, tracks copy stats, and backs off on miss.

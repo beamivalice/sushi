@@ -201,6 +201,14 @@ pub const SoloPolicy = struct {
         .fast_backoff = .{ .only_on_loss = true },
     };
 
+    /// Resident loads (`prior < 5 ms`) skip twitchy 5-round `fast_backoff` so bimodal prose miss streaks
+    /// do not spiral into `owed = 1, 2, 4, 8, 16` plain rounds while `EpisodeGate`'s 8-round verdict still
+    /// gates genuinely unprofitable speculation off cleanly.
+    pub const resident_gate_cfg: cost_model.EpisodeConfig = .{
+        .episode_reprice = true,
+        .fast_backoff = null,
+    };
+
     low_stages: u2 = 0,
     draft_rung: u8 = ladder_start_rung,
     rung_low_streak: u8 = 0,
@@ -226,6 +234,7 @@ pub const SoloPolicy = struct {
         var p: SoloPolicy = .{ .range = Range.of(bounds, block_drafts) };
         if (priors) |pr| {
             p.cost = cost_model.SoloCost.fromPriors(pr);
+            if (!p.isStreamedCost()) p.gate = cost_model.EpisodeGate.init(resident_gate_cfg);
         }
         return p;
     }
@@ -237,7 +246,7 @@ pub const SoloPolicy = struct {
         return @intCast(draft_ladder.len - 1);
     }
 
-    fn updateDraftLadder(self: *SoloPolicy, accepted: u32) void {
+    fn updateDraftLadder(self: *SoloPolicy, accepted: u32, allow_demote: bool) void {
         const max_d: u32 = self.range.max_rows -| 1;
         if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
         const top = ladderTopRung(max_d);
@@ -247,6 +256,7 @@ pub const SoloPolicy = struct {
             self.draft_rung = r + 1;
             self.rung_low_streak = 0;
         } else if (r > 0 and accepted < ladder_down_thresh[r]) {
+            if (!allow_demote) return;
             self.rung_low_streak +|= 1;
             if (self.rung_low_streak >= ladder_down_streak) {
                 self.draft_rung = r - 1;
@@ -321,14 +331,7 @@ pub const SoloPolicy = struct {
     }
 
     pub fn observeRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
-        var p: [MAX_DRAFTS]f32 = undefined;
-        const n = @min(conf.len, p.len);
-        for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
-        const low_hit = if (self.isStreamedCost()) accepted < short_drafts else accepted == 0;
-        self.low_stages = if (low_hit) self.low_stages +| 1 else 0;
-        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
-        self.updateDraftLadder(stage_accepted);
-        self.observeCalib(p[0..n], verified -| 1, accepted);
+        self.observeGroupedRound(conf, verified, accepted);
         if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured and verified >= 2) {
             // Avoid fitting marginal row cost against the unmeasured streamed default plain prior.
             self.cost.observeDraftOnly(draft_ms);
@@ -346,12 +349,13 @@ pub const SoloPolicy = struct {
 
     pub fn observeGroupedRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
         var p: [MAX_DRAFTS]f32 = undefined;
-        const n = @min(conf.len, p.len);
+        const n: usize = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
         const low_hit = if (self.isStreamedCost()) accepted < short_drafts else accepted == 0;
         self.low_stages = if (low_hit) self.low_stages +| 1 else 0;
+        const pld_extended_full = n > 0 and verified > 1 + n and accepted >= n;
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
-        self.updateDraftLadder(stage_accepted);
+        self.updateDraftLadder(stage_accepted, !pld_extended_full);
         if (verified > 1) self.observeCalib(p[0..n], verified - 1, accepted);
     }
 
@@ -417,7 +421,7 @@ pub const SoloPolicy = struct {
     }
 
     pub fn resetGate(self: *SoloPolicy) void {
-        self.gate = cost_model.EpisodeGate.init(gate_cfg);
+        self.gate = cost_model.EpisodeGate.init(if (self.isStreamedCost()) gate_cfg else resident_gate_cfg);
     }
 };
 
