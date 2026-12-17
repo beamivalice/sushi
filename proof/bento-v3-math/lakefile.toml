@@ -1,0 +1,5 @@
+name = "bento-v3-math"
+defaultTargets = ["BentoV3"]
+
+[[lean_lib]]
+name = "BentoV3"
