@@ -8,10 +8,11 @@
 //!   route-LL.u16        the router's top-k global expert ids, route-w-LL.f32 the weights the layer applied
 //!   trunk-LL.safetensors  sum x x^T over every row of each trunk linear's input (f32), trunk-head.safetensors the head's
 //!   tokens.bin, layout.json
-//!   head-in.f32         opt-in (`SUSHI_HY4_HEAD_ROWS=1`): the head's input for every row, the final norm's output,
-//!                       [tokens, hidden] f32, tokens in window order; f32 is the forward's own dtype, so nothing is rounded
-//! `SUSHI_HY4_CAPTURE_LEAN=1` (only with HEAD_ROWS) writes nothing but tokens.bin, layout.json and head-in.f32 beside the
-//! fixture: no mlp-in, route or trunk sums, and none of their GPU work.
+//!   head-in.f32         on by default (`SUSHI_HY4_HEAD_ROWS=0|false|off` or `--no-head-rows` disables it): the head's
+//!                       input for every row, the final norm's output, [tokens, hidden] f32, tokens in window order;
+//!                       f32 is the forward's own dtype, so nothing is rounded
+//! `SUSHI_HY4_CAPTURE_LEAN=1` (requires head rows enabled) writes nothing but tokens.bin, layout.json and head-in.f32
+//! beside the fixture: no mlp-in, route or trunk sums, and none of their GPU work.
 //! The forward's per-layer entry, pinned union and taps are `hy4_model`'s and `hy4_forward`'s.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
@@ -209,12 +210,15 @@ pub fn diskBytes(c: *const hy4_config.Config, tokens: u64, windows: u64, mlp_in_
 /// The head's input rows, in `calib/`.
 const head_rows_file = lm.head_rows_file;
 
-/// What a run writes beyond the standard outputs.
+/// Capture output mode (`head_rows` is on by default; opt out via `SUSHI_HY4_HEAD_ROWS=0|false|off` or `--no-head-rows`).
 pub const Mode = lm.ModeWith(error.Hy4CaptureLeanNeedsHeadRows);
 
 pub fn modeFromEnv() !Mode {
-    const diagEnvOn = @import("../trunk.zig").diagEnvOn;
-    return (Mode{ .head_rows = diagEnvOn("SUSHI_HY4_HEAD_ROWS"), .lean = diagEnvOn("SUSHI_HY4_CAPTURE_LEAN") }).check();
+    return modeFromOpts(.{});
+}
+
+pub fn modeFromOpts(opts: kld.Options) !Mode {
+    return Mode.fromEnvAndOpts("SUSHI_HY4_HEAD_ROWS", "SUSHI_HY4_CAPTURE_LEAN", opts);
 }
 
 // ── the calib writer ─────────────────────────────────────────────────────────────────────────────
@@ -1256,14 +1260,19 @@ fn headRowsCell() !void {
         const plain_dir = try std.fmt.allocPrint(arena, "{s}/plain-{d}-{d}", .{ tiny.root, cell.chunk, cell.batch });
         var run = tiny.opts;
         run.out_dir = rows_dir;
-        try runLoaded(a, io, tiny.loaded, run, cell.batch, cell.chunk, &quiet, .{ .head_rows = true });
-        run.out_dir = plain_dir;
         try runLoaded(a, io, tiny.loaded, run, cell.batch, cell.chunk, &quiet, .{});
+        run.out_dir = plain_dir;
+        try runLoaded(a, io, tiny.loaded, run, cell.batch, cell.chunk, &quiet, .{ .head_rows = false });
 
         const got = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ rows_dir, head_rows_file }), arena, .limited(1 << 26));
         try testing.expectEqualSlices(u8, sink.bytes.items, got);
-        // A run without the switch writes no head rows, and the tap changes no other byte: sums, rows, routes, logits.
+        // An opt-out run writes no head rows, and the tap changes no other byte: sums, rows, routes, logits.
         try testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ plain_dir, head_rows_file }), .{}));
+        const Held = struct { head_rows: ?[]const u8 = null };
+        const rows_layout = (try std.json.parseFromSlice(Held, arena, try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/layout.json", .{rows_dir}), arena, .limited(1 << 20)), .{ .ignore_unknown_fields = true })).value;
+        const plain_layout = (try std.json.parseFromSlice(Held, arena, try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/layout.json", .{plain_dir}), arena, .limited(1 << 20)), .{ .ignore_unknown_fields = true })).value;
+        try testing.expect(rows_layout.head_rows != null and std.mem.startsWith(u8, rows_layout.head_rows.?, head_rows_file));
+        try testing.expect(plain_layout.head_rows == null);
         const skip = [_][]const u8{ head_rows_file, "layout.json", "layer-major.json" };
         try expectSameTreeBut(arena, io, plain_dir, rows_dir, "", &skip);
         try expectSameTreeBut(arena, io, rows_dir, plain_dir, "", &skip);
@@ -1277,10 +1286,10 @@ fn headRowsCell() !void {
     for (tiny_lengths[0..3]) |n| first_pieces += (n + 3) / 4;
     interrupt_layers_for_test = first_pieces * cfg.layers + 10;
     defer interrupt_layers_for_test = null;
-    try testing.expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = true }));
-    try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{}));
+    try testing.expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{}));
+    try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false }));
     interrupt_layers_for_test = null;
-    try runLoaded(a, io, tiny.loaded, run, 2, 4, &quiet, .{ .head_rows = true });
+    try runLoaded(a, io, tiny.loaded, run, 2, 4, &quiet, .{});
     const whole = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/rows-4-3/calib/{s}", .{ tiny.root, head_rows_file }), arena, .limited(1 << 26));
     const again = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ resumed, head_rows_file }), arena, .limited(1 << 26));
     try testing.expectEqualSlices(u8, whole, again);
@@ -1307,12 +1316,23 @@ fn expectNames(arena: std.mem.Allocator, io: std.Io, path: []const u8, want: []c
     for (want, got) |w, g| try testing.expectEqualStrings(w, g);
 }
 
-test "hy4 layer-major lean: a lean run without head rows is refused, and each mode has its manifest tag" {
-    try testing.expectError(error.Hy4CaptureLeanNeedsHeadRows, (Mode{ .lean = true }).check());
-    try testing.expectEqual(Mode{ .head_rows = true, .lean = true }, try (Mode{ .head_rows = true, .lean = true }).check());
-    try testing.expectEqualStrings("head-rows-lean", (Mode{ .head_rows = true, .lean = true }).tag().?);
-    try testing.expectEqualStrings("head-rows", (Mode{ .head_rows = true }).tag().?);
-    try testing.expectEqual(@as(?[]const u8, null), (Mode{}).tag());
+test "hy4 layer-major lean: head_rows is on by default, lean without head rows is refused, and each mode has its manifest tag and layout" {
+    try testing.expectError(error.Hy4CaptureLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
+    try testing.expectEqual(Mode{ .head_rows = true, .lean = true }, try (Mode{ .lean = true }).check());
+    try testing.expectEqualStrings("head-rows-lean", (Mode{ .lean = true }).tag().?);
+    try testing.expectEqualStrings("head-rows", (Mode{}).tag().?);
+    try testing.expectEqual(@as(?[]const u8, null), (Mode{ .head_rows = false }).tag());
+
+    const c: hy4_config.Config = .{};
+    const l_def = layoutOf(&c, true, .{});
+    try testing.expect(l_def.head_rows != null and std.mem.startsWith(u8, l_def.head_rows.?, head_rows_file));
+    try testing.expect(l_def.mlp_in != null and l_def.trunk_sums != null);
+    const l_off = layoutOf(&c, true, .{ .head_rows = false });
+    try testing.expect(l_off.head_rows == null);
+    try testing.expect(l_off.mlp_in != null and l_off.trunk_sums != null);
+    const l_lean = layoutOf(&c, true, .{ .lean = true });
+    try testing.expect(l_lean.head_rows != null and std.mem.startsWith(u8, l_lean.head_rows.?, head_rows_file));
+    try testing.expect(l_lean.mlp_in == null and l_lean.route_ids == null and l_lean.route_weights == null and l_lean.trunk_sums == null);
 }
 
 test "hy4 layer-major lean writer: only the head rows are written, and no sum is built for any other input" {
@@ -1474,7 +1494,7 @@ fn leanResumeCell() !void {
     interrupt_layers_for_test = first_pieces * cfg.layers + 10;
     try testing.expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, lean_mode));
     try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, rows_mode));
-    try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{}));
+    try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false }));
     interrupt_layers_for_test = null;
     try runLoaded(a, io, tiny.loaded, run, 2, 4, &quiet, lean_mode);
     for ([_][]const u8{ "calib/head-in.f32", "calib/tokens.bin", "windows.jsonl" }) |leaf| {
@@ -1509,7 +1529,7 @@ fn leanResumeCell() !void {
     // Lean without head rows is refused before the run creates anything.
     const refused = try std.fmt.allocPrint(arena, "{s}/refused", .{tiny.root});
     run.out_dir = refused;
-    try testing.expectError(error.Hy4CaptureLeanNeedsHeadRows, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .lean = true }));
+    try testing.expectError(error.Hy4CaptureLeanNeedsHeadRows, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false, .lean = true }));
     try testing.expectError(error.FileNotFound, cwd.access(io, refused, .{}));
     try testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}.partial", .{refused}), .{}));
 }

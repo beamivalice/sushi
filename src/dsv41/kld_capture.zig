@@ -9,11 +9,12 @@
 //!   imatrix.safetensors   the per-expert second moments (`SUSHI_IMATRIX_OUT` names another file)
 //!   dspark-in-LL.bf16  the mean of the hc copies entering each DSpark target layer, [tokens, dim] bf16
 //!   tokens.bin         the window token ids (u32), whose lengths `windows.jsonl` records
-//!   head-in.bf16       opt-in (`SUSHI_DSV41_HEAD_ROWS=1`): the array the head multiplies for every row, the final RMSNorm
-//!                      output after the last hyper-connection collapse, [tokens, dim] bf16 (the engine's own activation
-//!                      dtype, so the rounding is the forward's, not the file's); head(row) is the teacher's logits
-//! `SUSHI_DSV41_CAPTURE_LEAN=1` (only with HEAD_ROWS) writes nothing but tokens.bin, windows.jsonl, the one-row fixture,
-//! layout.json and head-in.bf16: no mlp-in, route, trunk sums, imatrix or dspark-in, and none of their GPU work.
+//!   head-in.bf16       on by default (`SUSHI_DSV41_HEAD_ROWS=0|false|off` or `--no-head-rows` disables it): the array
+//!                      the head multiplies for every row, the final RMSNorm output after the last hyper-connection
+//!                      collapse, [tokens, dim] bf16 (the engine's own activation dtype, so the rounding is the
+//!                      forward's, not the file's); head(row) is the teacher's logits
+//! `SUSHI_DSV41_CAPTURE_LEAN=1` (requires head rows enabled) writes nothing but tokens.bin, windows.jsonl, the one-row
+//! fixture, layout.json and head-in.bf16: no mlp-in, route, trunk sums, imatrix or dspark-in, and none of their GPU work.
 //! Rows are appended in window order; a window commits (windows.jsonl) only after every file of its batch is synced,
 //! and a rerun of the same command truncates to the committed windows and continues.
 const std = @import("std");
@@ -61,12 +62,15 @@ const batch_cap: u32 = 32;
 const kinds = std.enums.values(dsv.TapKind).len;
 const head_layer = std.math.maxInt(usize);
 
-/// What a run writes beyond the standard outputs.
+/// Capture output mode (`head_rows` is on by default; opt out via `SUSHI_DSV41_HEAD_ROWS=0|false|off` or `--no-head-rows`).
 pub const Mode = kld_lm.ModeWith(error.Dsv41CaptureLeanNeedsHeadRows);
 
 fn modeFromEnv() !Mode {
-    const diagEnvOn = @import("../trunk.zig").diagEnvOn;
-    return checkedMode(diagEnvOn("SUSHI_DSV41_HEAD_ROWS"), diagEnvOn("SUSHI_DSV41_CAPTURE_LEAN"));
+    return modeFromOpts(.{});
+}
+
+fn modeFromOpts(opts: kld.Options) !Mode {
+    return Mode.fromEnvAndOpts("SUSHI_DSV41_HEAD_ROWS", "SUSHI_DSV41_CAPTURE_LEAN", opts);
 }
 
 /// A lean run keeps only the head rows, so without them it would write nothing a quantizer can use.
@@ -178,7 +182,7 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     var cfg = try model_parse.parseConfig(io, a, opts.model_dir);
     defer cfg.deinit(a);
     if (!try accepts(&cfg, opts)) return false;
-    _ = try modeFromEnv();
+    _ = try modeFromOpts(opts);
     applyCaptureSettings(a, io, &cfg, opts);
     // The batch pins one layer's whole union at a time, so the cache itself stays at its two-slot floor.
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
@@ -781,10 +785,11 @@ var interrupt_layers_for_test: ?usize = null;
 
 /// The layer-major capture of `l`'s prompts into `opts.out_dir`, `batch` windows at a time.
 pub fn runLoaded(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Options, batch: u32, chunk: usize, out: *kld.Out) !void {
-    return runLoadedMode(a, io, l, opts, batch, chunk, out, try modeFromEnv());
+    return runLoadedMode(a, io, l, opts, batch, chunk, out, try modeFromOpts(opts));
 }
 
 pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Options, batch: u32, chunk: usize, out: *kld.Out, mode: Mode) !void {
+    _ = try mode.check();
     const m = dsv41_state.modelOf(&l.xfm) orelse return error.Dsv41ModelMissing;
     const stream = dsv41_state.expertsOf(&l.xfm) orelse return error.Dsv41ModelMissing;
     const dc = &m.cfg;
@@ -1303,6 +1308,7 @@ fn expectSameCapture(a: std.mem.Allocator, io: std.Io, root: []const u8, left: [
     }
     try expectSameFile(a, io, root, left, right, "calib/imatrix.safetensors");
     try expectSameFile(a, io, root, left, right, "calib/tokens.bin");
+    try expectSameFile(a, io, root, left, right, "calib/head-in.bf16");
     for (0..windows) |w| {
         const x = try readFile(a, io, root, "{s}/prompts/{d:0>2}_w{d}/logits.f32", .{ left, w, w });
         defer a.free(x);
@@ -1381,8 +1387,11 @@ test "deepseek_v41 layer-major capture equals the window-major forward byte for 
             const name = try std.fmt.allocPrint(a, "t1618-lm-c{d}-b{d}", .{ chunk, batch });
             defer if (base != null) a.free(name);
             try runTiny(a, io, root, tiny, name, batch, chunk);
-            // Head rows are off by default.
-            try expectMissing(a, io, root, "{s}/calib/head-in.bf16", .{name});
+            // Head rows are on by default.
+            const head_got = try readFile(a, io, root, "{s}/calib/head-in.bf16", .{name});
+            defer a.free(head_got);
+            try testing.expect(head_got.len > 0);
+            try testing.expectEqualSlices(u8, rec.head.items, head_got);
             for (windows, 0..) |_, w| {
                 const got = try readFile(a, io, root, "{s}/prompts/{d:0>2}_w{d}/logits.f32", .{ name, w, w });
                 defer a.free(got);
@@ -1688,7 +1697,7 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
     }
     try testing.expectEqual(tokens * m.cfg.dim * 2, rec.head.items.len);
 
-    try runTinyMode(a, io, root, tiny, "full", 3, 4, .{ .head_rows = true });
+    try runTinyMode(a, io, root, tiny, "full", 3, 4, .{});
     const full = try readFile(a, io, root, "full/calib/head-in.bf16", .{});
     defer a.free(full);
     try testing.expectEqualSlices(u8, rec.head.items, full);
@@ -1696,6 +1705,13 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
     const layout_json = try readFile(a, io, root, "full/calib/../layout.json", .{});
     defer a.free(layout_json);
     try testing.expect(std.mem.indexOf(u8, layout_json, "\"head_rows\": \"head-in.bf16") != null);
+
+    // Explicit opt-out: no head-in.bf16 written, and layout.json records head_rows as null.
+    try runTinyMode(a, io, root, tiny, "no-head", 3, 4, .{ .head_rows = false });
+    try expectMissing(a, io, root, "no-head/calib/head-in.bf16", .{});
+    const no_head_layout = try readFile(a, io, root, "no-head/calib/../layout.json", .{});
+    defer a.free(no_head_layout);
+    try testing.expect(std.mem.indexOf(u8, no_head_layout, "\"head_rows\": null") != null);
     for (0..windows.len) |w| {
         const got = try readFile(a, io, root, "full/prompts/{d:0>2}_w{d}/logits.f32", .{ w, w });
         defer a.free(got);
@@ -1735,8 +1751,9 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
         defer interrupt_layers_for_test = null;
         try testing.expectError(error.TestInterrupted, runTinyMode(a, io, root, tiny, c.name, 3, 4, c.mode));
         interrupt_layers_for_test = null;
-        const other: Mode = if (c.mode.lean) .{ .head_rows = true } else .{};
+        const other: Mode = if (c.mode.lean) .{ .head_rows = true } else .{ .head_rows = false };
         try testing.expectError(error.Dsv41LayerMajorResumeMismatch, runTinyMode(a, io, root, tiny, c.name, 3, 4, other));
+        try testing.expectError(error.Dsv41LayerMajorResumeMismatch, runTinyMode(a, io, root, tiny, c.name, 3, 4, .{ .head_rows = false }));
         try runTinyMode(a, io, root, tiny, c.name, 3, 4, c.mode);
         const got = try readFile(a, io, root, "{s}/calib/head-in.bf16", .{c.name});
         defer a.free(got);
@@ -1744,8 +1761,27 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
     }
 }
 
-test "deepseek_v41 capture: lean needs head rows" {
+test "deepseek_v41 capture: head_rows default on, opt-out, layout, diskBytes, and lean refusal" {
     try testing.expectError(error.Dsv41CaptureLeanNeedsHeadRows, checkedMode(false, true));
+    try testing.expectEqual(Mode{ .head_rows = true, .lean = false }, try (Mode{}).check());
+    try testing.expectEqualStrings("head-rows", (Mode{}).tag().?);
+    try testing.expectEqual(Mode{ .head_rows = true, .lean = true }, try (Mode{ .lean = true }).check());
+    try testing.expectEqualStrings("head-rows-lean", (Mode{ .lean = true }).tag().?);
+    try testing.expectEqual(@as(?[]const u8, null), (Mode{ .head_rows = false }).tag());
+
+    const dc: dsv_cfg.Config = .{ .layers = 4, .dim = 64, .experts = 8, .top_k = 2 };
+    const l_def = layout(&dc, .{});
+    try testing.expect(l_def.head_rows != null and std.mem.startsWith(u8, l_def.head_rows.?, "head-in.bf16"));
+    try testing.expect(l_def.mlp_in != null and l_def.trunk_sums != null and l_def.imatrix != null);
+    const l_off = layout(&dc, .{ .head_rows = false });
+    try testing.expect(l_off.head_rows == null);
+    try testing.expect(l_off.mlp_in != null and l_off.trunk_sums != null and l_off.imatrix != null);
+    const l_lean = layout(&dc, .{ .lean = true });
+    try testing.expect(l_lean.head_rows != null and std.mem.startsWith(u8, l_lean.head_rows.?, "head-in.bf16"));
+    try testing.expect(l_lean.mlp_in == null and l_lean.route_ids == null and l_lean.route_weights == null and l_lean.trunk_sums == null and l_lean.imatrix == null);
+
+    // Default diskBytes accounts for head-in.bf16 (`dim * 2` bytes/token); opt-out omits it.
+    try testing.expectEqual(@as(u64, 100 * dc.dim * 2), diskBytes(&dc, 100, 2, 32, .{}) - diskBytes(&dc, 100, 2, 32, .{ .head_rows = false }));
 }
 
 test "deepseek_v41 layer-major capture on the composed op chains writes the imatrix too (DSV41_TINY)" {

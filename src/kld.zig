@@ -82,6 +82,8 @@ pub const Options = struct {
     batch_windows: u32 = 0,
     /// Layer-major: while this file exists the capture idles after its current batch.
     pause_file: []const u8 = "",
+    /// `--no-head-rows` (layer-major capture only): omit `calib/head-in.{bf16,f32}` (default: enabled).
+    no_head_rows: bool = false,
     /// Offline encoder capture opts out of Sushi Cooler when MLX linear taps (`trunk.Grams`) are armed.
     disable_cooler: bool = false,
     /// Force Sushi Cooler on supported architectures even in `builtin.is_test` builds (e.g. encoder capture).
@@ -218,6 +220,8 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
             o.mtp = true;
         } else if (std.mem.eql(u8, a, "--layer-major")) {
             o.layer_major = true;
+        } else if (std.mem.eql(u8, a, "--no-head-rows")) {
+            o.no_head_rows = true;
         } else if (std.mem.eql(u8, a, "--think")) {
             // A plain switch: `--no-think` is the way back off, matching `--mtp` / `--no-mtp` below.
             o.think = true;
@@ -279,7 +283,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
     }
     if (o.memory_budget_tenths > 0 and o.ssd_budget_bytes > 0) return error.ConflictingBudgetFlags;
     if (o.tokens == 0) return error.BadFlagValue;
-    if (!o.layer_major and (o.batch_windows != 0 or o.imatrix_windows != 0 or o.pause_file.len != 0)) return error.LayerMajorFlagWithoutLayerMajor;
+    if (!o.layer_major and (o.batch_windows != 0 or o.imatrix_windows != 0 or o.pause_file.len != 0 or o.no_head_rows)) return error.LayerMajorFlagWithoutLayerMajor;
     if (o.model_dir.len == 0) return error.MissingModel;
     switch (o.command) {
         .capture => {
@@ -289,7 +293,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
         },
         .compare => {
             if (o.fixture.len == 0) return error.MissingFixture;
-            if (o.no_logits) return error.ConflictingFlags;
+            if (o.no_logits or o.no_head_rows) return error.ConflictingFlags;
         },
     }
     return o;
@@ -353,6 +357,7 @@ pub const USAGE =
     \\  --imatrix-windows <n> layer-major: SUSHI_IMATRIX_OUT counts only the first n windows (0 = all)
     \\  --batch-windows <n>   windows per layer-major batch (default: from the budget, at most 32)
     \\  --pause-file <path>   layer-major: idle after the current batch while <path> exists (<path>.ack)
+    \\  --no-head-rows        layer-major capture: omit calib/head-in.{bf16,f32} (default: written for E2E KL tuning)
     \\  --loop [<dir|off>]    load the hidden loop adapter: <dir>, or the baked <model-dir>/loop/ when bare;
     \\                        'off' forces it off (default: off, or model-settings.json `loop`)
     \\  --no-loop             force the loop adapter off, outranking model-settings.json `loop: true`
@@ -1616,7 +1621,7 @@ test "kld: a capture ignores the lossy pick a model's settings carry and says so
 
 test "kld: --help lists every flag the parser accepts" {
     for (value_flags) |row| try testing.expect(std.mem.indexOf(u8, USAGE, row[0]) != null);
-    for ([_][]const u8{ "--no-template", "--mtp", "--no-mtp", "--layer-major", "--loop", "--no-loop", "--loop-depth", "--loopcd-omega", "--loopcd-ref", "--loop-exit-cos", "--loop-sweep", "--no-logits", "--think", "--no-think" }) |name|
+    for ([_][]const u8{ "--no-template", "--mtp", "--no-mtp", "--layer-major", "--no-head-rows", "--loop", "--no-loop", "--loop-depth", "--loopcd-omega", "--loopcd-ref", "--loop-exit-cos", "--loop-sweep", "--no-logits", "--think", "--no-think" }) |name|
         try testing.expect(std.mem.indexOf(u8, USAGE, name) != null);
 }
 

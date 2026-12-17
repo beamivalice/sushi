@@ -21,25 +21,12 @@ const Arr = mlx.mlx_array;
 
 pub const head_rows_file = "head-in.f32";
 
-/// Extra outputs beyond standard fixture + calib, parameterized by the architecture's lean-without-head-rows error.
-pub fn ModeWith(comptime lean_err: anyerror) type {
-    return struct {
-        head_rows: bool = false,
-        lean: bool = false,
-
-        /// Manifest mode tag that resume must match; null for default capture.
-        pub fn tag(self: @This()) ?[]const u8 {
-            if (!self.head_rows) return null;
-            return if (self.lean) "head-rows-lean" else "head-rows";
-        }
-
-        /// A lean run writes only head rows, so lean without head rows is refused by name.
-        pub fn check(self: @This()) !@This() {
-            if (self.lean and !self.head_rows) return lean_err;
-            return self;
-        }
-    };
-}
+/// Env helpers and capture mode tags shared with host-tier tests (`kld_capture_util.zig`).
+pub const envDefaultOnValue = util.envDefaultOnValue;
+pub const envDefaultOn = util.envDefaultOn;
+pub const envOptInValue = util.envOptInValue;
+pub const envOptIn = util.envOptIn;
+pub const ModeWith = util.ModeWith;
 
 pub const Manifest = struct {
     schema: []const u8,
@@ -55,7 +42,8 @@ pub const Manifest = struct {
     top_k: u32,
     label: []const u8,
     engine_sha256: []const u8,
-    /// Absent for default capture so earlier runs' manifests still match; a resume in another mode is refused.
+    /// Absent when head rows are disabled so earlier no-head-rows manifests still match; `"head-rows"` (default)
+    /// or `"head-rows-lean"` otherwise. A resume in another mode is refused.
     mode: ?[]const u8 = null,
 };
 

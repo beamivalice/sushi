@@ -14,10 +14,11 @@
 //!                         `shared_act`) beside `<name>.rows` (I64); all decoder layers 0..num_hidden_layers-1
 //!   trunk-head.safetensors  `head_in` f32 `sum x x^T` beside `head_in.rows` (I64) for `lm_head`
 //!   tokens.bin, layout.json
-//!   head-in.f32           opt-in (`SUSHI_STEP5_HEAD_ROWS=1`, `mode: "head-rows"`): final-norm output for every token
-//!                         in window order, [tokens, hidden] f32 little-endian (losslessly widened from BF16)
-//! `SUSHI_STEP5_CAPTURE_LEAN=1` (only with HEAD_ROWS, `mode: "head-rows-lean"`) writes only `tokens.bin`, `layout.json`,
-//! and `head-in.f32` beside the fixture: no mlp-in, route, or trunk sums, and none of their GPU work.
+//!   head-in.f32           on by default (`SUSHI_STEP5_HEAD_ROWS=0|false|off` or `--no-head-rows` disables it,
+//!                         `mode: "head-rows"`): final-norm output for every token in window order,
+//!                         [tokens, hidden] f32 little-endian (losslessly widened from BF16)
+//! `SUSHI_STEP5_CAPTURE_LEAN=1` (requires head rows enabled, `mode: "head-rows-lean"`) writes only `tokens.bin`,
+//! `layout.json`, and `head-in.f32` beside the fixture: no mlp-in, route, or trunk sums, and none of their GPU work.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -181,15 +182,15 @@ pub fn diskBytes(c: *const step5_config.Config, tokens: u64, windows: u64, mlp_i
 /// Head input rows file in `calib/`.
 pub const head_rows_file = lm.head_rows_file;
 
-/// Extra outputs beyond standard fixture + calib.
+/// Capture output mode (`head_rows` is on by default; opt out via `SUSHI_STEP5_HEAD_ROWS=0|false|off` or `--no-head-rows`).
 pub const Mode = lm.ModeWith(error.Step5CaptureLeanNeedsHeadRows);
 
 pub fn modeFromEnv() !Mode {
-    const diagEnvOn = @import("../trunk.zig").diagEnvOn;
-    return (Mode{
-        .head_rows = diagEnvOn("SUSHI_STEP5_HEAD_ROWS"),
-        .lean = diagEnvOn("SUSHI_STEP5_CAPTURE_LEAN"),
-    }).check();
+    return modeFromOpts(.{});
+}
+
+pub fn modeFromOpts(opts: kld.Options) !Mode {
+    return Mode.fromEnvAndOpts("SUSHI_STEP5_HEAD_ROWS", "SUSHI_STEP5_CAPTURE_LEAN", opts);
 }
 
 fn useBf16MlpIn() bool {
@@ -858,12 +859,22 @@ test "step5 layer-major bill: single FP32 stream (16 KiB/tok), 88-layer MoE floo
     try testing.expectEqual(@as(u64, 1000 * 4096 * 4), diskBytes(&c, 1000, 3, 2, 4096 * 4, false) - diskBytes(&c, 1000, 3, 2, 0, false));
     try testing.expectEqual(@as(u64, 1000 * (4096 * 4 + 4) + 3 * @as(u64, c.vocab_size) * 4), diskBytes(&c, 1000, 3, 2, 4096 * 4, true));
 
-    // Modes & manifest tags.
-    try testing.expectError(error.Step5CaptureLeanNeedsHeadRows, (Mode{ .lean = true }).check());
-    try testing.expectEqual(Mode{ .head_rows = true, .lean = true }, try (Mode{ .head_rows = true, .lean = true }).check());
-    try testing.expectEqualStrings("head-rows-lean", (Mode{ .head_rows = true, .lean = true }).tag().?);
-    try testing.expectEqualStrings("head-rows", (Mode{ .head_rows = true }).tag().?);
-    try testing.expectEqual(@as(?[]const u8, null), (Mode{}).tag());
+    // Modes, manifest tags, and layout.json fields.
+    try testing.expectError(error.Step5CaptureLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
+    try testing.expectEqual(Mode{ .head_rows = true, .lean = true }, try (Mode{ .lean = true }).check());
+    try testing.expectEqualStrings("head-rows-lean", (Mode{ .lean = true }).tag().?);
+    try testing.expectEqualStrings("head-rows", (Mode{}).tag().?);
+    try testing.expectEqual(@as(?[]const u8, null), (Mode{ .head_rows = false }).tag());
+
+    const l_def = layoutOf(&c, true, .{});
+    try testing.expect(l_def.head_rows != null and std.mem.startsWith(u8, l_def.head_rows.?, head_rows_file));
+    try testing.expect(l_def.mlp_in != null and l_def.trunk_sums != null);
+    const l_off = layoutOf(&c, true, .{ .head_rows = false });
+    try testing.expect(l_off.head_rows == null);
+    try testing.expect(l_off.mlp_in != null and l_off.trunk_sums != null);
+    const l_lean = layoutOf(&c, true, .{ .lean = true });
+    try testing.expect(l_lean.head_rows != null and std.mem.startsWith(u8, l_lean.head_rows.?, head_rows_file));
+    try testing.expect(l_lean.mlp_in == null and l_lean.route_ids == null and l_lean.route_weights == null and l_lean.trunk_sums == null);
 }
 
 /// Synthetic 4-layer config with dense prefix 0, MoE layers 1..2, and trailing dense layer 3.
@@ -1393,15 +1404,18 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
         }
     }
 
-    // Head-rows & lean modes: exact match to window-major HeadSink, lean keeps only 3 files in calib/, cross-mode resume refused.
+    // Head-rows (default on), explicit opt-out, & lean modes: exact match to window-major HeadSink, lean keeps only 3 files in calib/, cross-mode resume refused.
     {
         try testing.expectEqual(@as(usize, @intCast(tokens)) * c.hidden_size * 4, sink.bytes.items.len);
 
         const rows_dir = try std.fmt.allocPrint(arena, "{s}/head-rows", .{root});
+        const no_head_dir = try std.fmt.allocPrint(arena, "{s}/no-head-rows", .{root});
         const lean_dir = try std.fmt.allocPrint(arena, "{s}/head-rows-lean", .{root});
         var run = base_opts;
         run.out_dir = rows_dir;
-        try runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = true }, null);
+        try runModel(a, io, m, run, 3, 4, &quiet, .{}, null);
+        run.out_dir = no_head_dir;
+        try runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = false }, null);
         run.out_dir = lean_dir;
         try runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = true, .lean = true }, null);
 
@@ -1409,10 +1423,15 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
         const got_lean = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ lean_dir, head_rows_file }), arena, .limited(1 << 26));
         try testing.expectEqualSlices(u8, sink.bytes.items, got_rows);
         try testing.expectEqualSlices(u8, sink.bytes.items, got_lean);
+        try testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ no_head_dir, head_rows_file }), .{}));
         try expectNames(arena, io, try std.fmt.allocPrint(arena, "{s}/calib", .{lean_dir}), &.{ head_rows_file, "layout.json", "tokens.bin" });
 
-        // layout.json carries `head_rows` starting with "head-in.f32" and omits sums/mlp-in/routes when lean.
+        // layout.json carries `head_rows` by default, sets it null on opt-out, and omits sums/mlp-in/routes when lean.
         const Held = struct { hidden: u32, head_rows: ?[]const u8 = null, mlp_in: ?[]const u8 = null, route_ids: ?[]const u8 = null, route_weights: ?[]const u8 = null, trunk_sums: ?[]const u8 = null };
+        const rows_layout = (try std.json.parseFromSlice(Held, arena, try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/layout.json", .{rows_dir}), arena, .limited(1 << 20)), .{ .ignore_unknown_fields = true })).value;
+        try testing.expect(rows_layout.head_rows != null and std.mem.startsWith(u8, rows_layout.head_rows.?, head_rows_file));
+        const no_head_layout = (try std.json.parseFromSlice(Held, arena, try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/layout.json", .{no_head_dir}), arena, .limited(1 << 20)), .{ .ignore_unknown_fields = true })).value;
+        try testing.expect(no_head_layout.head_rows == null);
         const lean_layout = (try std.json.parseFromSlice(Held, arena, try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/layout.json", .{lean_dir}), arena, .limited(1 << 20)), .{ .ignore_unknown_fields = true })).value;
         try testing.expectEqual(c.hidden_size, lean_layout.hidden);
         try testing.expect(std.mem.startsWith(u8, lean_layout.head_rows.?, head_rows_file));
@@ -1425,7 +1444,7 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
         defer interrupt_layers_for_test = null;
         try testing.expectError(error.TestInterrupted, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = true, .lean = true }, null));
         try testing.expectError(error.CalibResumeMismatch, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = true }, null));
-        try testing.expectError(error.CalibResumeMismatch, runModel(a, io, m, run, 3, 4, &quiet, .{}, null));
+        try testing.expectError(error.CalibResumeMismatch, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = false }, null));
         interrupt_layers_for_test = null;
         try runModel(a, io, m, run, 2, 4, &quiet, .{ .head_rows = true, .lean = true }, null);
         const resumed_head = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ cross, head_rows_file }), arena, .limited(1 << 26));
