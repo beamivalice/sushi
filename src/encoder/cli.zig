@@ -422,6 +422,7 @@ pub const USAGE_FOLD_LOOP =
     \\  --rate <n>            SPEC1 rate n = 16*K (default 80, i.e. K5)
     \\  --max-tokens <N>      calibration token budget for Gram capture
     \\  --pin-pass <16..128>  trellis search pin-pass width (default 64)
+    \\  --expert-cache-gb <G> expert cache budget in GiB for Gram capture (default 16)
     \\  -h, --help            print this text
     \\
 ;
@@ -693,6 +694,17 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             }
             o.fold_loop.pin_pass = pp;
             o.qwen4_fold_loop.pin_pass = pp;
+        } else if (std.mem.eql(u8, a, "--expert-cache-gb")) {
+            const v = try nextValue(args, &i, a, diag);
+            const gb = std.fmt.parseInt(u64, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            if (gb == 0 or gb > 256) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.fold_loop.expert_cache_bytes = gb << 30;
         } else {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
