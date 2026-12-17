@@ -1361,6 +1361,54 @@ async function main() {
     assert.match(wsRow.querySelector('.help').textContent, /--mcp-root \/cli\/workspace/);
   }
 
+  // 7b. Hero capability pill gates Looped-ready / Looped · T=N on an installed or active adapter (not arch support alone)
+  {
+    const baseLoop = {
+      supported: true, exit_supported: true, baked_available: false, active: false,
+      depth: 1, trained_passes: 1, default_depth: 3, cd_omega: 0, default_cd_omega: 0.15,
+      cd_ref: 'prev', exit_cos: 1, source: 'default', download_repo: null, download_bytes: 0,
+      download_blocked_reason: null, download_state: 'idle', download_bytes_done: 0,
+      download_error: null, latest_version: null, update_available: false,
+    };
+    const h = bootModelsHarness({
+      models: [
+        { id: 'DS41-1214', state: 'ready', bytes_on_disk: 180 * GiB, bytes_resident: 185 * GiB, streaming: true, streaming_required: true },
+        { id: 'DS41-1017-NoLoop', state: 'unloaded', bytes_on_disk: 180 * GiB, streaming: true, streaming_required: true },
+        { id: 'DS41-1017-Baked', state: 'ready', bytes_on_disk: 180 * GiB, bytes_resident: 185 * GiB, streaming: true, streaming_required: true },
+        { id: 'QFN-Active', state: 'ready', bytes_on_disk: 40 * GiB, bytes_resident: 42 * GiB },
+      ],
+      settingsModels: [
+        { id: 'DS41-1214', path: '/m/1214', keys: ['ctx_size', 'ds41_cooler'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop } },
+        { id: 'DS41-1017-NoLoop', path: '/m/1017-no', keys: ['ctx_size', 'ds41_cooler'], settings: allSettings(), loop: { ...baseLoop, download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, latest_version: 'v41-000060' } },
+        { id: 'DS41-1017-Baked', path: '/m/1017-baked', keys: ['ctx_size', 'ds41_cooler', 'loop', 'loop_depth'], settings: allSettings(), loop: { ...baseLoop, baked_available: true, trained_passes: 3, installed_version: 'v41-000060', latest_version: 'v41-000060', download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash' } },
+        { id: 'QFN-Active', path: '/m/qfn', keys: ['ctx_size', 'qwen_cooler', 'loop', 'loop_depth'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop, exit_supported: false, baked_available: true, active: true, depth: 2, trained_passes: 3, default_depth: 2, cd_omega: 0.25, default_cd_omega: 0.25, source: 'model', download_repo: 'sliderforthewin/Looped-Qwen3.8-Flash-Next' } },
+      ],
+    });
+    const pillsOf = () => [...(h.document.querySelector('.model-hero-caps')?.querySelectorAll('.ui-pill') ?? [])]
+      .map((p) => ({ text: p.textContent.trim(), tone: p.dataset.tone }));
+    const openModel = async (id) => {
+      h.win.location.hash = `#${id}`;
+      h.win.dispatchEvent(new h.win.PopStateEvent('popstate'));
+      for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    };
+
+    h.win.location.hash = '#DS41-1214';
+    h.win.sushiAdmin.show('models');
+    for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+    assert.equal(pillsOf().some((p) => /Looped/i.test(p.text)), false, 'DS4.1 1214 without /loop must not show a Looped-ready pill even with stale loop setting');
+    assert.equal(h.document.querySelector('.grp[data-group="loop"]'), null);
+
+    await openModel('DS41-1017-NoLoop');
+    assert.equal(pillsOf().some((p) => /Looped/i.test(p.text)), false, 'cataloged checkpoint without /loop installed must not show Looped-ready pill');
+    assert.ok(h.document.querySelector('.grp[data-group="loop"] .loop-dl'), 'cataloged checkpoint without /loop still shows download panel');
+
+    await openModel('DS41-1017-Baked');
+    assert.ok(pillsOf().some((p) => p.text === 'Looped-ready' && p.tone === 'neutral'), 'baked /loop off shows neutral Looped-ready pill');
+
+    await openModel('QFN-Active');
+    assert.ok(pillsOf().some((p) => p.text === 'Looped · T=2' && p.tone === 'accent'), 'active loop shows accent Looped · T=2 pill');
+  }
+
   // 8. Security & CSS Hygiene
   {
     const modelsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/js/models.js'), 'utf8');

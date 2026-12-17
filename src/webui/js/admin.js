@@ -1614,13 +1614,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const hasVision = (m.input_modalities ?? []).includes("image");
     const coolerKey = (m.keys ?? []).includes("ds41_cooler") ? "ds41_cooler" : (m.keys ?? []).includes("qwen_cooler") ? "qwen_cooler" : null;
     const coolerOn = coolerKey ? SM.effectiveBool(m, coolerKey, P.texts, true) : false;
-    const loopOn = Boolean(lMeta?.supported && SM.effectiveBool(m, "loop", P.texts, Boolean(lMeta.active)));
+    const loopReady = Boolean(lMeta?.supported && (lMeta.baked_available || lMeta.active));
+    const loopOn = Boolean(loopReady && SM.effectiveBool(m, "loop", P.texts, Boolean(lMeta.active)));
     const loopDepthLabel = SM.effectiveRaw(m, "loop_depth", P.texts) || lMeta?.default_depth || lMeta?.trained_passes || lMeta?.depth || "";
     const capsSpec = [
       [words, stateTone, dotOf(m)],
       hasVision ? ["Vision", "info", null] : null,
       streamsExperts(m) ? ["SSD Streaming", "warn", null] : m.streaming ? ["Streaming-capable", "neutral", null] : null,
-      lMeta?.supported ? [loopOn && (lMeta.baked_available || lMeta.active) ? `Looped${loopDepthLabel ? ` · T=${loopDepthLabel}` : ""}` : "Looped-ready", loopOn ? "accent" : "neutral", null] : null,
+      loopReady ? [loopOn ? `Looped${loopDepthLabel ? ` · T=${loopDepthLabel}` : ""}` : "Looped-ready", loopOn ? "accent" : "neutral", null] : null,
       coolerKey ? [coolerOn ? "Sushi Cooler" : "MLX fallback", coolerOn ? "ok" : "warn", null] : null,
     ].filter(Boolean);
     fill(F.caps, JSON.stringify(capsSpec), () => capsSpec.map(([lbl, tone, dot]) => UI.StatusPill.create({ label: lbl, tone, dot }).el));

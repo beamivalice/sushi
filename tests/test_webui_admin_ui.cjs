@@ -2561,15 +2561,18 @@ async function main() {
       await page.waitForSelector(`${row('ctx_size')} input`);
       assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on unsupported arch even in advanced mode');
       assert.equal(await page.locator(row('loop')).count(), 0);
+      assert.doesNotMatch(await page.textContent('.model-hero-caps'), /Looped/i);
       await page.goto(`${ORIGIN}/models#Deep-C`);
       await page.waitForSelector('.grp[data-group="loop"] .loop-dl');
       assert.equal(await page.locator(row('loop')).count(), 0, 'loop controls stay hidden until /loop is installed or active');
+      assert.doesNotMatch(await page.textContent('.model-hero-caps'), /Looped/i, 'hero pill stays hidden until /loop is installed or active');
       const dlText = await page.textContent('.grp[data-group="loop"] .loop-dl');
       assert.match(dlText, /Looped-DeepSeek-V4\.1-Flash/);
       assert.doesNotMatch(dlText, /null/i, 'null children must never stringify into the loop panel');
       assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').count(), 1);
     });
     await scenario('Looped reasoning section stays hidden when supported checkpoint has no /loop and no cataloged official adapter (e.g. DS4.1 1214)', { path: '/models#Deep-C', mode: 'advanced', setup: (s) => {
+      s.state.models[2].settings.loop = keyState({ file: true, source: 'file' });
       s.state.models[2].loop = {
         supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
         download_repo: null, download_bytes: 0, download_blocked_reason: null,
@@ -2579,6 +2582,7 @@ async function main() {
       await page.waitForSelector(`${row('ctx_size')} input`);
       assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'uncataloged checkpoint without /loop must not show loop adapter panel');
       assert.equal(await page.locator(row('loop')).count(), 0);
+      assert.doesNotMatch(await page.textContent('.model-hero-caps'), /Looped/i, 'DS4.1 1214 without /loop must not show Looped-ready pill');
     });
     await scenario('Looped reasoning section appears when supported + baked/active, shows trained passes hint, and round-trips save and clear', { path: '/models#Qwen-A', setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
@@ -2586,6 +2590,7 @@ async function main() {
       s.state.models[0].loaded_with = { ctx_size: 65536, loop: null, loop_depth: null, loop_cd_omega: null, loop_cd_ref: null };
     } }, async ({ page, server }) => {
       await page.waitForSelector('.grp[data-group="loop"]');
+      assert.match(await page.textContent('.model-hero-caps'), /Looped-ready/);
       const grp = await page.evaluate(() => {
         const d = document.querySelector('.grp[data-group="loop"]');
         return { heading: d?.querySelector('.ui-domain-title')?.textContent ?? null, domain: d?.dataset.domain ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
@@ -2604,6 +2609,7 @@ async function main() {
       // Save round-trip.
       await page.click(`${row('loop')} button:text-is("On")`);
       await page.fill(`${row('loop_depth')} input`, '3');
+      assert.match(await page.textContent('.model-hero-caps'), /Looped · T=3/);
       await page.fill(`${row('loop_cd_omega')} input`, '0.25');
       await page.selectOption(`${row('loop_cd_ref')} select`, 'first');
       await page.click('.savebar button:text-is("Save")');
