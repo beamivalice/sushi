@@ -1,6 +1,7 @@
 //! `head_capture` plan reader, train/val split, deterministic same-length batching.
 //! Owned exclusively by Slice 1 (`tune-core-io-dp-optim`).
 const std = @import("std");
+const pack = @import("pack.zig");
 const types = @import("tune_types.zig");
 
 pub const WindowMeta = struct {
@@ -16,40 +17,151 @@ pub const Plan = struct {
     hidden_dim: usize,
     digest: [32]u8,
 
+    io: std.Io,
+    tokens_file: std.Io.File,
+    head: std.Io.File,
+
     pub fn open(a: std.mem.Allocator, io: std.Io, plan_dir: []const u8) !Plan {
-        _ = a;
-        _ = io;
-        _ = plan_dir;
-        return error.NotImplemented;
+        const dir = try std.Io.Dir.cwd().openDir(io, plan_dir, .{});
+        defer dir.close(io);
+        const raw = try dir.readFileAlloc(io, "windows.jsonl", a, .limited(256 << 20));
+        defer a.free(raw);
+        var windows: std.ArrayList(WindowMeta) = .empty;
+        errdefer {
+            for (windows.items) |w| a.free(w.id);
+            windows.deinit(a);
+        }
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        var total: usize = 0;
+
+        while (lines.next()) |line| {
+            if (std.mem.trim(u8, line, " \r\t").len == 0) continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidWindow;
+            defer parsed.deinit();
+            const row = parsed.value;
+            if (row != .object) return error.InvalidWindow;
+            const id = row.object.get("id") orelse return error.InvalidWindow;
+            const count = row.object.get("tokens") orelse return error.InvalidWindow;
+            const offset = row.object.get("token_offset") orelse return error.InvalidWindow;
+            if (id != .string or count != .integer or offset != .integer) return error.InvalidWindow;
+            if (id.string.len == 0 or count.integer <= 0 or offset.integer != total) return error.InvalidWindow;
+            const length: usize = @intCast(count.integer);
+            try windows.ensureUnusedCapacity(a, 1);
+            windows.appendAssumeCapacity(.{ .id = try a.dupe(u8, id.string), .tokens = length, .token_offset = total });
+            total = try std.math.add(usize, total, length);
+        }
+        if (total == 0) return error.InvalidWindow;
+        const tokens = try dir.openFile(io, "calib/tokens.bin", .{});
+        errdefer tokens.close(io);
+        const head = try dir.openFile(io, "calib/head-in.bf16", .{});
+        errdefer head.close(io);
+        const nbytes = try std.math.mul(usize, total, 4);
+        if ((try tokens.stat(io)).size < nbytes) return error.FileTooShort;
+        const size = (try head.stat(io)).size;
+        const hidden = try layoutDim(a, io, dir) orelse blk: {
+            if (size % (total * 2) != 0) return error.InvalidLayout;
+            break :blk size / (total * 2);
+        };
+        if (hidden == 0 or hidden > size / (total * 2)) return error.InvalidLayout;
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        var buf: [65536]u8 = undefined;
+        var pos: usize = 0;
+        while (pos < nbytes) {
+            const part = buf[0..@min(buf.len, nbytes - pos)];
+            try pack.readAllChunked(tokens, io, part, pos, buf.len);
+            sha.update(part);
+            pos += part.len;
+        }
+        // Capture identity covers only committed rows, followed by little-endian int64 lengths.
+        for (windows.items) |w| sha.update(std.mem.asBytes(&w.tokens));
+        const path = try a.dupe(u8, plan_dir);
+        errdefer a.free(path);
+        return .{ .allocator = a, .io = io, .tokens_file = tokens, .head = head, .windows = try windows.toOwnedSlice(a), .plan_dir = path, .hidden_dim = hidden, .digest = sha.finalResult() };
+    }
+
+    fn layoutDim(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?usize {
+        const Layout = struct { hidden: ?usize = null, hidden_dim: ?usize = null, hidden_size: ?usize = null };
+        for ([_][]const u8{ "calib/layout.json", "layout.json" }) |name| {
+            const raw = dir.readFileAlloc(io, name, a, .limited(16 << 20)) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            defer a.free(raw);
+            const parsed = try std.json.parseFromSlice(Layout, a, raw, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const l = parsed.value;
+            if (l.hidden orelse l.hidden_dim orelse l.hidden_size) |d| return d;
+        }
+        return null;
     }
 
     pub fn deinit(self: *Plan) void {
+        self.head.close(self.io);
+        self.tokens_file.close(self.io);
         for (self.windows) |w| self.allocator.free(w.id);
         self.allocator.free(self.windows);
         self.allocator.free(self.plan_dir);
     }
 
     pub fn split(self: *const Plan, a: std.mem.Allocator, val_windows: usize) !struct { train: []usize, val: []usize } {
-        _ = self;
-        _ = a;
-        _ = val_windows;
-        return error.NotImplemented;
+        if (val_windows == 0 or val_windows >= self.windows.len) return error.InvalidSplit;
+        const train = try a.alloc(usize, self.windows.len - val_windows);
+        errdefer a.free(train);
+        const val = try a.alloc(usize, val_windows);
+        for (train, 0..) |*x, i| x.* = i;
+        for (val, train.len..) |*x, i| x.* = i;
+        return .{ .train = train, .val = val };
+    }
+
+    fn shorter(self: *const Plan, x: usize, y: usize) bool {
+        return self.windows[x].tokens < self.windows[y].tokens;
     }
 
     pub fn batches(self: *const Plan, a: std.mem.Allocator, indices: []const usize, batch_tokens: usize, seed: u64) ![][]usize {
-        _ = self;
-        _ = a;
-        _ = indices;
-        _ = batch_tokens;
-        _ = seed;
-        return error.NotImplemented;
+        for (indices) |i| if (i >= self.windows.len) return error.InvalidBatch;
+        const order = try a.dupe(usize, indices);
+        defer a.free(order);
+        std.mem.sort(usize, order, self, shorter);
+        var rng = std.Random.DefaultPrng.init(seed);
+        var out: std.ArrayList([]usize) = .empty;
+        errdefer {
+            for (out.items) |b| a.free(b);
+            out.deinit(a);
+        }
+        var start: usize = 0;
+        while (start < order.len) {
+            const len = self.windows[order[start]].tokens;
+            var end = start + 1;
+            while (end < order.len and self.windows[order[end]].tokens == len) end += 1;
+            rng.random().shuffle(usize, order[start..end]);
+            const per = @max(1, batch_tokens / len);
+            while (start < end) {
+                const next = start + @min(end - start, per);
+                try out.ensureUnusedCapacity(a, 1);
+                out.appendAssumeCapacity(try a.dupe(usize, order[start..next]));
+                start = next;
+            }
+        }
+        rng.random().shuffle([]usize, out.items);
+        return out.toOwnedSlice(a);
     }
 
     pub fn loadBatch(self: *const Plan, a: std.mem.Allocator, window_indices: []const usize) !types.OwnedBatch {
-        _ = self;
-        _ = a;
-        _ = window_indices;
-        return error.NotImplemented;
+        if (window_indices.len == 0 or window_indices[0] >= self.windows.len) return error.InvalidBatch;
+        const len = self.windows[window_indices[0]].tokens;
+        for (window_indices) |i| if (i >= self.windows.len or self.windows[i].tokens != len) return error.InvalidBatch;
+        const count = try std.math.mul(usize, len, window_indices.len);
+        const ids = try a.alloc(u32, count);
+        errdefer a.free(ids);
+        const rows = try a.alloc(u16, try std.math.mul(usize, count, self.hidden_dim));
+        errdefer a.free(rows);
+        for (window_indices, 0..) |i, j| {
+            const off = self.windows[i].token_offset;
+            try pack.readAllChunked(self.tokens_file, self.io, std.mem.sliceAsBytes(ids[j * len ..][0..len]), off * 4, pack.read_chunk);
+            const width = len * self.hidden_dim;
+            try pack.readAllChunked(self.head, self.io, std.mem.sliceAsBytes(rows[j * width ..][0..width]), off * self.hidden_dim * 2, pack.read_chunk);
+        }
+        return .{ .tokens_owned = ids, .top_owned = rows, .view = .{ .tokens = ids, .teacher_top_bf16 = rows, .seq_len = len, .batch_size = window_indices.len, .hidden_dim = self.hidden_dim } };
     }
 
     pub fn planRef(self: *const Plan) types.PlanRef {
@@ -76,3 +188,50 @@ pub const Plan = struct {
         return self.windows[idx].tokens;
     }
 };
+
+test "tune_host: plan committed digest, held-out tail, seeded length buckets and positional reads" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(path);
+    try tmp.dir.createDir(t.io, "calib", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "windows.jsonl", .data =
+        \\{"id":"a","tokens":2,"token_offset":0}
+        \\{"id":"b","tokens":1,"token_offset":2}
+        \\{"id":"c","tokens":2,"token_offset":3}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/tokens.bin", .data = std.mem.sliceAsBytes(&[_]u32{ 1, 2, 3, 4, 5, 6 }) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/head-in.bf16", .data = std.mem.sliceAsBytes(&[_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) });
+    var p = try Plan.open(a, t.io, path);
+    defer p.deinit();
+    try t.expectEqualStrings("7b275239562a2cef74746a8ba3dfa3ec0ffc8c623a57716cbf98a905e9ce27d4", &std.fmt.bytesToHex(p.digest, .lower));
+    const s = try p.split(a, 1);
+    defer a.free(s.train);
+    defer a.free(s.val);
+    try t.expectEqualSlices(usize, &.{ 0, 1 }, s.train);
+    try t.expectEqualSlices(usize, &.{2}, s.val);
+    try t.expectError(error.InvalidSplit, p.split(a, 0));
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const b = try p.batches(arena.allocator(), &.{ 0, 1, 2 }, 4, 42);
+    const again = try p.batches(arena.allocator(), &.{ 0, 1, 2 }, 4, 42);
+    try t.expectEqual(2, b.len);
+    for (b, again) |x, y| {
+        try t.expectEqualSlices(usize, x, y);
+        for (x) |i| try t.expectEqual(p.windows[x[0]].tokens, p.windows[i].tokens);
+    }
+    const ref = p.planRef();
+    var batch = try ref.loadBatch(ref.ptr, a, &.{ 2, 0 });
+    defer batch.deinit(a);
+    try t.expectEqualSlices(u32, &.{ 4, 5, 1, 2 }, batch.view.tokens);
+    try t.expectEqualSlices(u16, &.{ 7, 8, 9, 10, 1, 2, 3, 4 }, batch.view.teacher_top_bf16);
+    try t.expectError(error.InvalidBatch, p.loadBatch(a, &.{ 0, 1 }));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/layout.json", .data = "{\"hidden\":3}" });
+    try t.expectError(error.InvalidLayout, Plan.open(a, t.io, path));
+    for ([_][]const u8{ "[]", "{\"id\":\"a\",\"tokens\":\"2\",\"token_offset\":0}", "{\"id\":\"a\",\"tokens\":2,\"token_offset\":false}", "{\"id\":0,\"tokens\":2,\"token_offset\":0}", "{\"id\":\"a\",\"tokens\":2,\"token_offset\":1}" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "windows.jsonl", .data = bad });
+        try t.expectError(error.InvalidWindow, Plan.open(a, t.io, path));
+    }
+}

@@ -1,4 +1,6 @@
 const std = @import("std");
+const tune_types = @import("tune_types.zig");
+const tune_trainer = @import("tune_trainer.zig");
 const host = @import("mlx_host");
 const pair_search = @import("pair_search.zig");
 const format = @import("sushi_exl3").format;
@@ -31,6 +33,9 @@ pub const ArgError = error{
     UnknownFlag,
     MissingFlagValue,
     BadFlagValue,
+    MissingTuneSource,
+    MissingTunePlan,
+    MissingTuneWork,
     MissingModel,
     MissingAdapter,
     MissingOut,
@@ -70,9 +75,11 @@ pub const Subcommand = enum {
     pack_mistral5,
     pack_mistral5_stq,
     vision_mistral5,
+    tune,
 };
 
 pub const Options = struct {
+    tune: tune_types.TuneConfig = .{},
     help: bool = false,
     subcommand: Subcommand = .pack,
     m5: mistral5.Options = .{},
@@ -206,6 +213,7 @@ pub const USAGE =
     \\  dequant      Reconstruct STQ .safetensors back to BF16, F16, or F32
     \\  verify       Measure per-tensor and weighted NMSE of STQ tensors against a source
     \\  fold         Fold a LoRA loop or DSpark adapter into STQ weights (loop, dspark)
+    \\  tune         Tune a pack against a captured teacher plan
     \\  vision       Quantize a Hy4-Flash or Step-5 pack's vision tower to affine 8
     \\  pack-mistral5-stq  Pack Mistral 5 PAIR1 experts (default 2.00 bpw)
     \\  pack-mistral5    Convert a Mistral 5 checkpoint
@@ -214,6 +222,22 @@ pub const USAGE =
     \\options:
     \\  -h, --help      Print this text (or `bento <command> --help` for command flags)
     \\  -V, --version   Print version information
+    \\
+;
+
+pub const USAGE_TUNE =
+    \\usage: bento tune --pack DIR --source DIR --plan DIR [--work DIR] [--out DIR]
+    \\  --mode run|preflight|probe|write   Default run requires --work. Write needs only --pack, --work and --out.
+    \\  --which auto|best|final|best-scored   Auto chooses an improvement, otherwise final.
+    \\  --groups ebnhgr   e experts, b banks, n norms/sinks, h mixes, g group scales, r router (default ebn)
+    \\  --epochs N --max-steps N (per epoch, 0 unlimited) --evals-per-epoch N --seed N
+    \\  --lr F --trunk-lr F --norm-lr F --group-scale-lr F --router-lr F
+    \\  --weight-decay F --lr-schedule cosine|constant --cotangent-target F
+    \\  --min-expert-tokens N --soft-coverage-tau F --coverage-stride N
+    \\  --batch-tokens N --eval-batch-tokens N --val-windows N --head-chunk N
+    \\  --checkpoint-every N --min-free-gb F (0 disables) --resident-codes-gb F (0 streams)
+    \\  --dp-world N --dp-rank N --dp-master HOST:PORT --dp-timeout SECONDS
+    \\  --probe-window N --json-out FILE --help
     \\
 ;
 
@@ -485,6 +509,7 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         .fold => USAGE_FOLD,
         .fold_loop => USAGE_FOLD_LOOP,
         .fold_dspark => USAGE_FOLD_DSPARK,
+        .tune => USAGE_TUNE,
         .vision => USAGE_VISION,
         .pack_mistral5_stq =>
         \\bento pack-mistral5-stq --model <source> --out <dir> --capture <calib-dir>
@@ -521,6 +546,7 @@ fn subcommandLabel(sub: Subcommand) []const u8 {
         .fold => "fold",
         .fold_loop => "fold loop",
         .fold_dspark => "fold dspark",
+        .tune => "tune",
         .vision => "vision",
         .pack_mistral5 => "pack-mistral5",
         .pack_mistral5_stq => "pack-mistral5-stq",
@@ -597,6 +623,103 @@ fn parseFactorPrecision(text: []const u8) ?gpu_factor.Precision {
     if (std.mem.eql(u8, text, "64")) return .f64;
     if (std.mem.eql(u8, text, "32")) return .f32;
     return null;
+}
+
+fn tuneValue(comptime T: type, value: []const u8) ArgError!T {
+    if (T == []const u8) return value;
+    if (T == tune_types.GroupMask) return T.parse(value) catch error.BadFlagValue;
+    if (T == tune_types.ExportWhich) {
+        if (std.mem.eql(u8, value, "best-scored")) return .best_scored;
+        if (std.mem.eql(u8, value, "best_scored")) return error.BadFlagValue;
+    }
+    if (T == ?f64) return try tuneValue(f64, value);
+    return switch (@typeInfo(T)) {
+        .@"enum" => std.meta.stringToEnum(T, value) orelse error.BadFlagValue,
+        .int => std.fmt.parseInt(T, value, 10) catch error.BadFlagValue,
+        .float => blk: {
+            const f = std.fmt.parseFloat(T, value) catch return error.BadFlagValue;
+            if (!std.math.isFinite(f) or f < 0) return error.BadFlagValue;
+            break :blk f;
+        },
+        else => unreachable,
+    };
+}
+
+fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+    if (diag) |d| d.subcommand = .tune;
+    var opts = Options{ .subcommand = .tune };
+    const cfg = &opts.tune;
+    var i: usize = 0;
+    flags: while (i < args.len) : (i += 1) {
+        const flag = args[i];
+        if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) {
+            opts.help = true;
+            return opts;
+        }
+        if (diag) |d| d.flag = flag;
+        // Each entry names the flag, destination field and whether zero is forbidden.
+        inline for (.{
+            .{ "--pack", "pack_dir", false },
+            .{ "--source", "source_dir", false },
+            .{ "--plan", "plan_dir", false },
+            .{ "--work", "work_dir", false },
+            .{ "--out", "out_dir", false },
+            .{ "--json-out", "json_out", false },
+            .{ "--dp-master", "dp_master", false },
+            .{ "--mode", "mode", false },
+            .{ "--which", "export_which", false },
+            .{ "--groups", "groups", false },
+            .{ "--lr-schedule", "lr_schedule", false },
+            .{ "--dp-world", "dp_world", true },
+            .{ "--dp-rank", "dp_rank", false },
+            .{ "--dp-timeout", "dp_timeout_s", true },
+            .{ "--epochs", "epochs", true },
+            .{ "--max-steps", "max_steps", false },
+            .{ "--evals-per-epoch", "evals_per_epoch", true },
+            .{ "--lr", "lr", true },
+            .{ "--trunk-lr", "trunk_lr", true },
+            .{ "--norm-lr", "norm_lr", true },
+            .{ "--group-scale-lr", "group_scale_lr", true },
+            .{ "--router-lr", "router_lr", true },
+            .{ "--weight-decay", "weight_decay", false },
+            .{ "--soft-coverage-tau", "soft_coverage_tau", false },
+            .{ "--min-expert-tokens", "min_expert_tokens", false },
+            .{ "--coverage-stride", "coverage_stride", true },
+            .{ "--cotangent-target", "cotangent_target", true },
+            .{ "--batch-tokens", "batch_tokens", true },
+            .{ "--eval-batch-tokens", "eval_batch_tokens", true },
+            .{ "--val-windows", "val_windows", true },
+            .{ "--head-chunk", "head_chunk", true },
+            .{ "--checkpoint-every", "checkpoint_every", false },
+            .{ "--seed", "seed", false },
+            .{ "--min-free-gb", "min_free_gb", false },
+            .{ "--resident-codes-gb", "resident_codes_gb", false },
+            .{ "--probe-window", "probe_window", false },
+        }) |spec| {
+            if (std.mem.eql(u8, flag, spec[0])) {
+                const dst = &@field(cfg, spec[1]);
+                dst.* = try tuneValue(@TypeOf(dst.*), try nextValue(args, &i, flag, diag));
+                if (spec[2] and dst.* == 0) return error.BadFlagValue;
+                continue :flags;
+            }
+        }
+        return error.UnknownFlag;
+    }
+    if (cfg.dp_rank >= cfg.dp_world) {
+        if (diag) |d| d.flag = "--dp-rank";
+        return error.BadFlagValue;
+    }
+    if (cfg.dp_world > 1 and cfg.dp_master.len == 0) {
+        if (diag) |d| d.flag = "--dp-master";
+        return error.BadFlagValue;
+    }
+    if (diag) |d| d.flag = "";
+    if (cfg.pack_dir.len == 0) return error.MissingModel;
+    if (cfg.mode == .write and cfg.out_dir.len == 0) return error.MissingOut;
+    if (cfg.mode != .write and cfg.source_dir.len == 0) return error.MissingTuneSource;
+    if (cfg.mode != .write and cfg.plan_dir.len == 0) return error.MissingTunePlan;
+    if ((cfg.mode == .write or cfg.mode == .run) and cfg.work_dir.len == 0) return error.MissingTuneWork;
+    return opts;
 }
 
 /// `vision`: `--pack <dir>` (alias `--model`) and `--out <dir>` only.
@@ -1130,6 +1253,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (diag) |d| d.subcommand = .top;
     if (args.len == 0) return error.MissingSubcommand;
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .{ .help = true, .subcommand = .top };
+    if (std.mem.eql(u8, args[0], "tune")) return parseTuneArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "quant")) return parseQuantArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "dequant")) return parseDequantArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "verify")) return parseVerifyArgs(args[1..], diag);
@@ -1403,11 +1527,14 @@ fn missingFile(io: std.Io, cwd: std.Io.Dir, opts: Options) ?MissingFile {
 /// The sentence for an argument error. This module cannot import `src/cli_error.zig`, so it keeps its own.
 fn argMessage(err: ArgError) []const u8 {
     return switch (err) {
-        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `vision`, `pack-mistral5`, `pack-mistral5-stq`, or `vision-mistral5` (see `bento --help`)",
+        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `tune`, `vision`, `pack-mistral5`, `pack-mistral5-stq`, or `vision-mistral5` (see `bento --help`)",
         error.UnknownSubcommand => "unknown command (see `bento --help`)",
         error.UnknownFlag => "unrecognized flag",
         error.MissingFlagValue => "the flag is missing its value",
         error.BadFlagValue => "the flag has a value it cannot take",
+        error.MissingTuneSource => "--source is required",
+        error.MissingTunePlan => "--plan is required",
+        error.MissingTuneWork => "--work is required",
         error.MissingModel => "--model / --pack <directory> is required",
         error.MissingAdapter => "--adapter <adapter directory> is required",
         error.MissingM5Capture => "--capture <calib-dir> is required",
@@ -1444,11 +1571,12 @@ fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
     return argMessage(err);
 }
 
-/// Returns true when `args` request CPU-only conversion, ask for help or fail parsing, so `bento`
-/// can exit cleanly without initializing Metal.
+/// Returns true when `args` request CPU-only conversion, host-only tune modes, help or fail parsing,
+/// so `bento` can exit cleanly without initializing Metal.
 pub fn skipsMetalBoot(args: []const []const u8) bool {
     const opts = parseArgs(args, null) catch return true;
-    return opts.help or opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5;
+    return opts.help or opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5 or
+        (opts.subcommand == .tune and (opts.tune.mode == .preflight or opts.tune.mode == .write));
 }
 
 pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -1496,6 +1624,16 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
             break :blk try @import("mistral5_stq_pack.zig").pack(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates);
         } else try mistral5.convert(allocator, io, model, out, opts.m5);
         printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
+        return;
+    }
+    if (opts.subcommand == .tune) {
+        tune_trainer.run(allocator, io, &opts.tune) catch |err| {
+            if (err == error.TunePaused) {
+                host.log.info("[tune] paused with state saved. Remove PAUSE or free memory and rerun to resume.\n", .{});
+                std.process.exit(75);
+            }
+            return err;
+        };
         return;
     }
     if (opts.subcommand == .vision) return convertVisionAffine(allocator, io, opts);
@@ -2935,4 +3073,87 @@ test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
     for ([_][]const u8{ "nan", "inf", "1.5", "4.1" }) |bad|
         try std.testing.expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", bad }), null));
     try std.testing.expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--w1-bonus", "-0.5" }), null));
+}
+
+const tune_base = [_][]const u8{ "tune", "--pack", "p", "--source", "s", "--plan", "c", "--work", "w" };
+
+test "tune_cli: modes, help and Metal boot" {
+    const t = std.testing;
+    try t.expect(skipsMetalBoot(&.{ "tune", "--help" }));
+    try t.expect((try expectParse(&.{ "tune", "--help" })).help);
+    try t.expect(!skipsMetalBoot(&tune_base));
+    try t.expect(!skipsMetalBoot(&.{ "tune", "--pack", "p", "--source", "s", "--plan", "c", "--mode", "probe" }));
+    try t.expect(skipsMetalBoot(&(tune_base ++ .{ "--mode", "preflight" })));
+    const write = [_][]const u8{ "tune", "--mode", "write", "--pack", "p", "--work", "w", "--out", "o" };
+    try t.expect(skipsMetalBoot(&write));
+    try t.expectEqual(.write, (try expectParse(&write)).tune.mode);
+    try t.expectError(error.MissingOut, expectParse(write[0..7]));
+    try t.expectError(error.MissingFlagValue, expectParse(tune_base[0..8]));
+    try t.expectError(error.MissingTuneWork, expectParse(tune_base[0..7]));
+    try t.expectError(error.UnknownFlag, expectParse(&(tune_base ++ .{"--bogus"})));
+}
+
+test "tune_cli: all training and distributed options" {
+    const t = std.testing;
+    const o = try expectParse(&(tune_base ++ .{
+        "--mode",            "run", "--which",            "best-scored", "--groups",       "ebnhgr",   "--epochs",            "2",         "--max-steps",         "3",
+        "--evals-per-epoch", "5",   "--lr",               "0.1",         "--trunk-lr",     "0.2",      "--norm-lr",           "0.3",       "--group-scale-lr",    "0.4",
+        "--router-lr",       "0.5", "--weight-decay",     "0.6",         "--lr-schedule",  "constant", "--soft-coverage-tau", "2.5",       "--min-expert-tokens", "7",
+        "--coverage-stride", "8",   "--cotangent-target", "16",          "--batch-tokens", "42",       "--eval-batch-tokens", "84",        "--val-windows",       "1",
+        "--head-chunk",      "32",  "--checkpoint-every", "9",           "--seed",         "123",      "--min-free-gb",       "0",         "--resident-codes-gb", "0",
+        "--probe-window",    "4",   "--dp-world",         "2",           "--dp-rank",      "1",        "--dp-master",         "host:1234", "--dp-timeout",        "90",
+        "--json-out",        "j",   "--out",              "o",
+    }));
+    try t.expectEqual(.tune, o.subcommand);
+    try t.expectEqualDeep(tune_types.TuneConfig{
+        .pack_dir = "p",
+        .source_dir = "s",
+        .plan_dir = "c",
+        .work_dir = "w",
+        .out_dir = "o",
+        .json_out = "j",
+        .export_which = .best_scored,
+        .groups = try tune_types.GroupMask.parse("ebnhgr"),
+        .epochs = 2,
+        .max_steps = 3,
+        .evals_per_epoch = 5,
+        .lr = 0.1,
+        .trunk_lr = 0.2,
+        .norm_lr = 0.3,
+        .group_scale_lr = 0.4,
+        .router_lr = 0.5,
+        .weight_decay = 0.6,
+        .lr_schedule = .constant,
+        .soft_coverage_tau = 2.5,
+        .min_expert_tokens = 7,
+        .coverage_stride = 8,
+        .cotangent_target = 16,
+        .batch_tokens = 42,
+        .eval_batch_tokens = 84,
+        .val_windows = 1,
+        .head_chunk = 32,
+        .checkpoint_every = 9,
+        .seed = 123,
+        .min_free_gb = 0,
+        .resident_codes_gb = 0,
+        .probe_window = 4,
+        .dp_world = 2,
+        .dp_rank = 1,
+        .dp_master = "host:1234",
+        .dp_timeout_s = 90,
+    }, o.tune);
+}
+
+test "tune_cli: refuse invalid policy and rank before boot" {
+    for ([_][2][]const u8{
+        .{ "--mode", "train" },           .{ "--which", "bad" },            .{ "--groups", "ex" },         .{ "--lr-schedule", "linear" },
+        .{ "--dp-world", "0" },           .{ "--dp-rank", "1" },            .{ "--dp-world", "2" },        .{ "--dp-timeout", "0" },
+        .{ "--soft-coverage-tau", "-1" }, .{ "--lr", "nan" },               .{ "--lr", "0" },              .{ "--lr", "-1" },
+        .{ "--batch-tokens", "0" },       .{ "--eval-batch-tokens", "-1" }, .{ "--coverage-stride", "0" }, .{ "--epochs", "0" },
+        .{ "--min-free-gb", "inf" },      .{ "--resident-codes-gb", "-1" },
+    }) |pair| {
+        var diag = Diag{};
+        try std.testing.expectError(error.BadFlagValue, parseArgs(&(tune_base ++ pair), &diag));
+        try std.testing.expectEqual(.tune, diag.subcommand);
+    }
 }

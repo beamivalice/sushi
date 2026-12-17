@@ -1,12 +1,40 @@
-//! 100% model-agnostic forward/backward primitives for `bento tune`.
-//!
-//! Owned exclusively by Slice 2 (`tune-ops-metal`).
-//! Ships with working pure-Zig CPU reference implementations in `feat/bento-tune-base` so
-//! Slice 3 (`tune_dsv41.zig`) can execute CPU finite-difference tests independently before
-//! Slice 2 adds the Direct Metal 3.2/4.0 MSL kernels.
+//! Model-independent tune primitives. Null context selects the host reference.
+//! Each Metal call is synchronous. Intermediate STQ activations stay on device.
 const std = @import("std");
 const metal_ctx = @import("metal_ctx.zig");
+const metal = metal_ctx.metal;
 const exl3 = @import("sushi_exl3");
+const fmt = exl3.format;
+
+pub const Bank = struct {
+    experts: usize,
+    it: usize,
+    ot: usize,
+    n: usize,
+    order: fmt.TileOrder = .pack,
+    window: fmt.Window = .w16,
+    /// Explicit SPEC1 table index when the pack selects a table independently of the window.
+    table: ?u8 = null,
+};
+
+pub const Fold = struct {
+    base: []const f32,
+    delta: ?[]const f32 = null,
+    scales: []const f32,
+    keep: []const f32,
+    ids: []const u32,
+
+    fn width(f: Fold) !usize {
+        if (f.ids.len == 0 or f.keep.len != f.ids.len or f.base.len % f.ids.len != 0 or
+            (f.delta != null and f.delta.?.len != f.base.len)) return error.ShapeMismatch;
+        for (f.ids) |id| if (id >= f.scales.len) return error.ShapeMismatch;
+        return f.base.len / f.ids.len;
+    }
+
+    fn unfolded(f: Fold, i: usize, e: usize) f32 {
+        return if (f.delta != null and f.keep[e] != 0) f.base[i] * (1 + f.delta.?[i]) else f.base[i];
+    }
+};
 
 pub const Ops = struct {
     allocator: std.mem.Allocator,
@@ -30,76 +58,114 @@ pub const Ops = struct {
         seed: f32,
         denom: f64,
     ) !f64 {
-        _ = self;
-        if (rows == 0 or vocab == 0) return 0.0;
-        const scale: f64 = @as(f64, seed) / denom;
-        var kl_sum: f64 = 0.0;
+        return self.klTopKLossAndDLogits(s_logits_inout, t_logits, null, rows, vocab, vocab, seed, denom);
+    }
+
+    /// Sparse teacher logits are normalized over k distinct column IDs per row.
+    /// The student always normalizes over the full vocabulary.
+    pub fn klTopKLossAndDLogits(self: *Ops, s: []f32, t: []const f32, ids: ?[]const u32, rows: usize, vocab: usize, k: usize, seed: f32, denom: f64) !f64 {
+        if (rows == 0 or vocab == 0) return 0;
+        if (k == 0 or k > vocab or s.len < rows * vocab or t.len < rows * k or denom <= 0) return error.ShapeMismatch;
+        if (ids) |idx| {
+            if (idx.len != rows * k) return error.ShapeMismatch;
+            const seen = try self.allocator.alloc(bool, vocab);
+            defer self.allocator.free(seen);
+            @memset(seen, false);
+            for (0..rows) |r| {
+                const columns = idx[r * k ..][0..k];
+                for (columns) |c| {
+                    if (c >= vocab or seen[c]) return error.ShapeMismatch;
+                    seen[c] = true;
+                }
+                for (columns) |c| seen[c] = false;
+            }
+        } else if (k != vocab) return error.ShapeMismatch;
+        const scale = @as(f64, seed) / denom;
+        var total: f64 = 0;
+        if (self.ctx) |ctx| {
+            const losses = try self.allocator.alloc(f32, rows);
+            defer self.allocator.free(losses);
+            try run(ctx, "kl", rows, .{ .n = vocab, .k = k, .flag = @intFromBool(ids != null), .value = @floatCast(scale) }, .{ update(s), read(t), read(ids orelse &.{}), write(losses) });
+            for (losses) |loss| total += loss;
+            return total;
+        }
         for (0..rows) |r| {
-            const s = s_logits_inout[r * vocab ..][0..vocab];
-            const t = t_logits[r * vocab ..][0..vocab];
-            var smax: f64 = -std.math.inf(f64);
-            var tmax: f64 = -std.math.inf(f64);
-            for (s, t) |sv, tv| {
-                smax = @max(smax, @as(f64, sv));
-                tmax = @max(tmax, @as(f64, tv));
-            }
-            var ssum: f64 = 0.0;
-            var tsum: f64 = 0.0;
-            for (s, t) |sv, tv| {
-                ssum += @exp(@as(f64, sv) - smax);
-                tsum += @exp(@as(f64, tv) - tmax);
-            }
-            const slogz = smax + @log(ssum);
-            const tlogz = tmax + @log(tsum);
-            for (s, t) |*sv, tv| {
-                const lps = @as(f64, sv.*) - slogz;
-                const lpt = @as(f64, tv) - tlogz;
-                const ps = @exp(lps);
-                const pt = @exp(lpt);
-                kl_sum += pt * (lpt - lps);
-                sv.* = @floatCast((ps - pt) * scale);
+            const a = s[r * vocab ..][0..vocab];
+            const b = t[r * k ..][0..k];
+            const ma: f64 = std.mem.max(f32, a);
+            const mb: f64 = std.mem.max(f32, b);
+            var za: f64 = 0;
+            var zb: f64 = 0;
+            for (a) |v| za += @exp(@as(f64, v) - ma);
+            for (b) |v| zb += @exp(@as(f64, v) - mb);
+            const la = @log(za);
+            const lb = @log(zb);
+            if (ids) |idx| {
+                for (b, idx[r * k ..][0..k]) |v, c| {
+                    const lp = @as(f64, v) - mb - lb;
+                    total += @exp(lp) * (lp - (@as(f64, a[c]) - ma - la));
+                }
+                for (a) |*v| v.* = @floatCast(@exp(@as(f64, v.*) - ma - la) * scale);
+                for (b, idx[r * k ..][0..k]) |v, c| a[c] -= @floatCast(@exp(@as(f64, v) - mb - lb) * scale);
+            } else for (a, b) |*v, w| {
+                const ls = @as(f64, v.*) - ma - la;
+                const lt = @as(f64, w) - mb - lb;
+                const pt = @exp(lt);
+                total += pt * (lt - ls);
+                v.* = @floatCast((@exp(ls) - pt) * scale);
             }
         }
-        return kl_sum;
+        return total;
     }
 
     pub fn rmsNormFwd(self: *Ops, x: []const f32, w: []const f32, out: []f32, inv_rms_out: []f32, rows: usize, dim: usize, eps: f32) !void {
-        _ = self;
-        const inv_d: f64 = 1.0 / @as(f64, @floatFromInt(dim));
+        if (dim == 0 or x.len < rows * dim or w.len != dim or out.len < rows * dim or inv_rms_out.len < rows) return error.ShapeMismatch;
+        if (self.ctx) |ctx| return run(ctx, "rms", rows, .{ .n = dim, .value = eps }, .{ read(x), read(w), write(out[0 .. rows * dim]), write(inv_rms_out[0..rows]) });
+        const width: f32 = @floatFromInt(dim);
         for (0..rows) |r| {
             const xr = x[r * dim ..][0..dim];
             const yr = out[r * dim ..][0..dim];
-            var sq: f64 = 0.0;
-            for (xr) |v| sq += @as(f64, v) * @as(f64, v);
-            const inv: f32 = @floatCast(1.0 / @sqrt(sq * inv_d + @as(f64, eps)));
+            var sq: f32 = 0.0;
+            for (xr) |v| sq += v * v;
+            const inv: f32 = 1.0 / @sqrt(sq / width + eps);
             inv_rms_out[r] = inv;
             for (xr, w, yr) |xv, wv, *yv| yv.* = xv * inv * wv;
         }
     }
 
     pub fn rmsNormBwd(self: *Ops, x: []const f32, w: []const f32, inv_rms: []const f32, dy: []const f32, dx_out: []f32, dw_accum: []f32, rows: usize, dim: usize) !void {
-        _ = self;
-        const inv_d: f64 = 1.0 / @as(f64, @floatFromInt(dim));
+        if (dim == 0 or x.len < rows * dim or w.len != dim or inv_rms.len < rows or dy.len < rows * dim or dx_out.len < rows * dim or dw_accum.len != dim) return error.ShapeMismatch;
+        if (self.ctx) |ctx| {
+            var batch = Batch{ .ctx = ctx };
+            defer batch.deinit();
+            const b = try batch.prepare(.{ read(x), read(w), read(inv_rms), read(dy), write(dx_out[0 .. rows * dim]), update(dw_accum) });
+            const p = Params{ .n = dim, .rows = rows };
+            try batch.encode("rms_dx", rows, p, b[0..5]);
+            try batch.encode("rms_dw", blocks(dim), p, &.{ b[0], b[2], b[3], b[5] });
+            return batch.finish();
+        }
+        const width: f32 = @floatFromInt(dim);
         for (0..rows) |r| {
             const xr = x[r * dim ..][0..dim];
             const dyr = dy[r * dim ..][0..dim];
             const dxr = dx_out[r * dim ..][0..dim];
-            const inv: f64 = inv_rms[r];
-            var dot: f64 = 0.0;
+            const inv: f32 = inv_rms[r];
+            var projection: f32 = 0.0;
             for (xr, w, dyr, dw_accum) |xv, wv, dyv, *dwv| {
-                const x_norm = @as(f64, xv) * inv;
-                dwv.* += @floatCast(@as(f64, dyv) * x_norm);
-                dot += @as(f64, dyv) * @as(f64, wv) * @as(f64, xv);
+                const x_norm = xv * inv;
+                dwv.* += dyv * x_norm;
+                projection += dyv * wv * xv;
             }
-            const coeff = dot * inv * inv * inv * inv_d;
+            const coeff = projection * inv * inv * inv / width;
             for (xr, w, dyr, dxr) |xv, wv, dyv, *dxv| {
-                dxv.* = @floatCast(@as(f64, dyv) * @as(f64, wv) * inv - @as(f64, xv) * coeff);
+                dxv.* = dyv * wv * inv - xv * coeff;
             }
         }
     }
 
     pub fn clampedSwigluFwd(self: *Ops, gate: []const f32, up: []const f32, out: []f32, limit: f32) !void {
-        _ = self;
+        if (gate.len != up.len or gate.len != out.len) return error.ShapeMismatch;
+        if (self.ctx) |ctx| return run(ctx, "swiglu", blocks(gate.len), .{ .n = gate.len, .value = limit }, .{ read(gate), read(up), write(out) });
         const has_lim = limit > 0.0 and std.math.isFinite(limit);
         for (gate, up, out) |g, u, *y| {
             const gc: f64 = if (has_lim and g > limit) limit else g;
@@ -110,7 +176,8 @@ pub const Ops = struct {
     }
 
     pub fn clampedSwigluBwd(self: *Ops, gate: []const f32, up: []const f32, dy: []const f32, dgate_out: []f32, dup_out: []f32, limit: f32) !void {
-        _ = self;
+        if (gate.len != up.len or gate.len != dy.len or gate.len != dgate_out.len or gate.len != dup_out.len) return error.ShapeMismatch;
+        if (self.ctx) |ctx| return run(ctx, "swiglu_grad", blocks(gate.len), .{ .n = gate.len, .value = limit }, .{ read(gate), read(up), read(dy), write(dgate_out), write(dup_out) });
         const has_lim = limit > 0.0 and std.math.isFinite(limit);
         for (gate, up, dy, dgate_out, dup_out) |g, u, g_out, *dg, *du| {
             const g_sat = has_lim and g > limit;
@@ -126,8 +193,8 @@ pub const Ops = struct {
     }
 
     pub fn hadamard128(self: *Ops, data: []f32, rows: usize, dim: usize) !void {
-        _ = self;
-        if (dim % 128 != 0) return error.ShapeMismatch;
+        if (dim % 128 != 0 or data.len < rows * dim) return error.ShapeMismatch;
+        if (self.ctx) |ctx| return run(ctx, "had", rows * dim / 128, .{}, .{update(data[0 .. rows * dim])});
         for (0..rows) |r| {
             const row = data[r * dim ..][0..dim];
             var off: usize = 0;
@@ -150,24 +217,7 @@ pub const Ops = struct {
         in_dim: usize,
         out_dim: usize,
     ) !void {
-        const buf = try self.allocator.alloc(f32, rows * in_dim);
-        defer self.allocator.free(buf);
-        for (0..rows) |r| {
-            for (0..in_dim) |i| buf[r * in_dim + i] = x[r * in_dim + i] * suh[i];
-        }
-        try self.hadamard128(buf, rows, in_dim);
-        const z = z_out orelse y_out;
-        for (0..rows) |r| {
-            for (0..out_dim) |o| {
-                var acc: f64 = 0.0;
-                for (0..in_dim) |i| acc += @as(f64, buf[r * in_dim + i]) * @as(f64, a_inner[i * out_dim + o]);
-                z[r * out_dim + o] = @floatCast(acc);
-            }
-        }
-        try self.hadamard128(z, rows, out_dim);
-        for (0..rows) |r| {
-            for (0..out_dim) |o| y_out[r * out_dim + o] = z[r * out_dim + o] * svh[o];
-        }
+        return self.stqGroupedLinearFwd(x, a_inner, suh, svh, y_out, z_out, rows, 1, in_dim, out_dim);
     }
 
     /// Zero-transpose backward: given dy and saved z, computes dx, accumulates d_suh and d_svh.
@@ -186,69 +236,1061 @@ pub const Ops = struct {
         in_dim: usize,
         out_dim: usize,
     ) !void {
-        const g_rot = try self.allocator.alloc(f32, rows * out_dim);
-        defer self.allocator.free(g_rot);
-        for (0..rows) |r| {
-            for (0..out_dim) |o| {
-                const g = dy[r * out_dim + o];
-                d_svh_accum[o] += g * z[r * out_dim + o];
-                g_rot[r * out_dim + o] = g * svh[o];
+        return self.stqGroupedLinearBwd(x, z, a_inner, suh, svh, dy, dx_out, d_suh_accum, d_svh_accum, rows, 1, in_dim, out_dim);
+    }
+
+    /// Interleaved [rows, groups, in] activations, [groups, in, out] weights.
+    pub fn stqGroupedLinearFwd(self: *Ops, x: []const f32, a: []const f32, u: []const f32, v: []const f32, y: []f32, z: ?[]f32, rows: usize, groups: usize, in_dim: usize, out_dim: usize) !void {
+        if (z != null and z.?.len < rows * groups * out_dim) return error.ShapeMismatch;
+        return self.linear(x, a, u, v, y, z, null, rows, groups, in_dim, out_dim);
+    }
+
+    pub fn stqGroupedLinearBwd(self: *Ops, x: []const f32, z: []const f32, a: []const f32, u: []const f32, v: []const f32, dy: []const f32, dx: []f32, du: []f32, dv: []f32, rows: usize, groups: usize, in_dim: usize, out_dim: usize) !void {
+        if (x.len < rows * groups * in_dim or z.len < rows * groups * out_dim or du.len != u.len or dv.len != v.len) return error.ShapeMismatch;
+        return self.linear(dy, a, v, u, dx, null, .{ .x = x, .z = z, .du = du, .dv = dv }, rows, groups, out_dim, in_dim);
+    }
+
+    const Back = struct { x: []const f32, z: []const f32, du: []f32, dv: []f32 };
+
+    fn linear(self: *Ops, x: []const f32, a: []const f32, left: []const f32, right: []const f32, y: []f32, save: ?[]f32, back: ?Back, m: usize, g: usize, k: usize, n: usize) !void {
+        if (g == 0 or k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0 or left.len != g * k or right.len != g * n or x.len < m * g * k or a.len < g * k * n or y.len < m * g * n) return error.ShapeMismatch;
+        if (m == 0) return;
+        const cols = g * n;
+        const inner = g * k;
+        if (self.ctx) |ctx| {
+            var batch = Batch{ .ctx = ctx };
+            defer batch.deinit();
+            const b = try batch.prepare(.{ read(x), read(a), read(left), read(right), write(y[0 .. m * cols]), scratch(m * inner), if (save) |s| write(s[0 .. m * cols]) else scratch(m * cols) });
+            const grads = if (back) |d| try batch.prepare(.{ read(d.z), read(d.x), update(d.dv), update(d.du) }) else undefined;
+            const p = Params{ .rows = m, .n = n, .k = k, .groups = g, .flag = @intFromBool(back != null) };
+            try batch.encode("scale_had", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
+            try batch.encode("linear_mm", g * tiles(m) * tiles(n), p, &.{ b[5], b[1], b[6] });
+            try batch.encode("had_scale", m * cols / 128, .{ .n = cols }, &.{ b[6], b[3], b[4] });
+            if (back != null) {
+                try batch.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
+                try batch.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
+            }
+            return batch.finish();
+        }
+        const tmp = try self.allocator.alloc(f32, m * inner);
+        defer self.allocator.free(tmp);
+        for (0..tmp.len) |i| {
+            tmp[i] = x[i] * left[i % inner];
+            if (back) |d| d.dv[i % inner] += x[i] * d.z[i];
+        }
+        try self.hadamard128(tmp, m, inner);
+        const z = save orelse y;
+        for (0..m * g) |r| {
+            const bank = a[r % g * k * n ..];
+            for (0..n) |j| {
+                var acc: f64 = 0;
+                for (0..k) |i| acc += @as(f64, tmp[r * k + i]) * bank[if (back != null) j * k + i else i * n + j];
+                z[r * n + j] = @floatCast(acc);
             }
         }
-        try self.hadamard128(g_rot, rows, out_dim);
-        for (0..rows) |r| {
-            for (0..in_dim) |i| {
-                var acc: f64 = 0.0;
-                for (0..out_dim) |o| acc += @as(f64, g_rot[r * out_dim + o]) * @as(f64, a_inner[i * out_dim + o]);
-                dx_out[r * in_dim + i] = @floatCast(acc);
-            }
-        }
-        try self.hadamard128(dx_out, rows, in_dim);
-        for (0..rows) |r| {
-            for (0..in_dim) |i| {
-                const du = dx_out[r * in_dim + i];
-                d_suh_accum[i] += du * x[r * in_dim + i];
-                dx_out[r * in_dim + i] = du * suh[i];
-            }
+        try self.hadamard128(z, m, cols);
+        for (0..m * cols) |i| {
+            if (back) |d| d.du[i % cols] += z[i] * d.x[i];
+            y[i] = z[i] * right[i % cols];
         }
     }
 
-    pub fn rescaledCotangent(self: *Ops, grad: []f32, target: f32) f32 {
-        _ = self;
-        var mx: f32 = 0.0;
-        for (grad) |v| {
-            const av = @abs(v);
-            if (av > mx) mx = av;
+    pub fn decodePair1Inner(self: *Ops, codes: []const u16, out: []f16, b: Bank) !void {
+        return self.decode(codes, out, b, true);
+    }
+    pub fn decodeSpec1Inner(self: *Ops, codes: []const u16, out: []f16, b: Bank) !void {
+        return self.decode(codes, out, b, false);
+    }
+
+    fn decode(self: *Ops, codes: []const u16, out: []f16, b: Bank, pair: bool) !void {
+        const count = b.experts * b.it * b.ot;
+        if ((b.order == .pair_major and b.ot % 2 != 0) or codes.len != count * b.n or out.len != count * 256) return error.ShapeMismatch;
+        const rate = fmt.kFromPackedDim(b.n) orelse return error.InvalidRate;
+        const win = b.window.effectiveForRate(rate);
+        const dec = fmt.Decode{ .codebook = if (pair) .pair1 else .spec1, .window = win, .table = if (pair) null else b.table orelse if (win == .w16) exl3.codebook_tables.indexOf("spec1-w16") else exl3.codebook_tables.indexOf("spec1-w15") };
+        var p = Params{ .n = b.n, .k = b.it, .groups = b.ot, .flag = @intFromBool(b.order == .pair_major), .mask = win.mask() };
+        if (pair) {
+            if (win != .w16 and win != .w18) return error.InvalidWindow;
+            if (win == .w18 and b.n < 44) return error.InvalidRate;
+            const row = fmt.pair1Pair(rate) orelse return error.InvalidRate;
+            p.mult = row.mult;
+            p.rot = row.rot;
+            p.lo = row.mask0;
+            p.hi = row.mask1;
+            p.value = @floatFromInt(row.scale);
+        } else {
+            if (win == .w18 or b.window == .w16_18) return error.InvalidWindow;
+            const row = dec.hashMask(rate) orelse return error.InvalidRate;
+            p.mult = row.mult;
+            p.lo = row.mask;
+            p.value = @floatFromInt(row.scale);
         }
-        if (mx == 0.0 or !std.math.isFinite(mx) or target <= 0.0) return 1.0;
-        const ratio = target / mx;
-        const exp_f = @floor(@log2(ratio));
-        const r: f32 = std.math.pow(f32, 2.0, exp_f);
-        if (r == 1.0 or !std.math.isFinite(r) or r <= 0.0) return 1.0;
-        for (grad) |*v| v.* *= r;
-        return r;
+        if (self.ctx) |ctx| return run(ctx, "decode_inner", count, p, .{ read(codes), write(out) });
+        var tile: [256]u16 = undefined;
+        for (0..b.experts) |e| for (0..b.it) |i| for (0..b.ot) |o| {
+            const t = e * b.it * b.ot + switch (b.order) {
+                .pack => i * b.ot + o,
+                .pair_major => (o / 2 * b.it + i) * 2 + o % 2,
+            };
+            fmt.decodeTile(codes[t * b.n ..][0..b.n], rate, dec, &tile);
+            for (0..16) |r| for (0..16) |c| {
+                out[((e * b.it + i) * 16 + r) * b.ot * 16 + o * 16 + c] = @bitCast(tile[r * 16 + c]);
+            };
+        };
+    }
+
+    /// [rows,k] times [experts,k,n] (NT stores [experts,n,k]), FP32 result.
+    pub fn groupedGemmF16(self: *Ops, x: []const f16, a: []const f16, seg_starts: []const u32, y: []f32, k: usize, n: usize, nt: bool) !void {
+        if (seg_starts.len == 0 or seg_starts[0] != 0 or k == 0 or n == 0) return error.ShapeMismatch;
+        const e = seg_starts.len - 1;
+        const m: usize = seg_starts[e];
+        if (x.len != m * k or a.len != e * k * n or y.len != m * n) return error.ShapeMismatch;
+        var height: usize = 0;
+        for (0..e) |i| {
+            if (seg_starts[i] > seg_starts[i + 1]) return error.ShapeMismatch;
+            height = @max(height, seg_starts[i + 1] - seg_starts[i]);
+        }
+        if (self.ctx) |ctx| return run(ctx, "ragged_mm", e * tiles(height) * tiles(n), .{ .rows = height, .n = n, .k = k, .flag = @intFromBool(nt) }, .{ read(x), read(a), read(seg_starts), write(y) });
+        for (0..e) |b| for (seg_starts[b]..seg_starts[b + 1]) |r| for (0..n) |j| {
+            var sum: f32 = 0;
+            for (0..k) |i| sum += @as(f32, x[r * k + i]) * @as(f32, a[b * k * n + if (nt) j * k + i else i * n + j]);
+            y[r * n + j] = sum;
+        };
+    }
+
+    pub fn foldGroupScales(self: *Ops, f: Fold, out: []f32) !void {
+        const n = try f.width();
+        if (out.len != f.base.len) return error.ShapeMismatch;
+        if (self.ctx) |ctx| {
+            try run(ctx, "fold", blocks(out.len), .{ .n = n, .rows = out.len, .flag = @intFromBool(f.delta != null) }, .{ read(f.base), read(f.delta orelse &.{}), read(f.keep), read(f.ids), read(f.scales), write(out) });
+        } else for (out, 0..) |*v, i| {
+            const e = i / n;
+            v.* = @as(f16, @floatCast(f.unfolded(i, e) * f.scales[f.ids[e]]));
+        }
+        try checkFold(f.base, out);
+    }
+
+    /// Straight-through derivative of the single half rounding. Coverage only
+    /// weights the individual relative deltas, never the group multiplier.
+    pub fn expertGradFold(self: *Ops, f: Fold, grad: []const f32, dd: []f32, ds: []f32) !void {
+        const n = try f.width();
+        if (grad.len != f.base.len or dd.len != (if (f.delta != null) grad.len else 0) or ds.len != f.scales.len) return error.ShapeMismatch;
+        if (self.ctx) |ctx| {
+            var batch = Batch{ .ctx = ctx };
+            defer batch.deinit();
+            const p = Params{ .n = n, .rows = f.ids.len, .flag = @intFromBool(f.delta != null) };
+            const b = try batch.prepare(.{ read(f.base), read(f.delta orelse &.{}), read(f.keep), read(f.ids), read(f.scales), read(grad), write(dd), scratch(f.ids.len), write(ds) });
+            try batch.encode("fold_grad", f.ids.len, p, b[0..8]);
+            try batch.encode("fold_sum", ds.len, p, &.{ b[3], b[7], b[8] });
+            return batch.finish();
+        }
+        @memset(ds, 0);
+        for (f.ids, 0..) |id, e| {
+            var sum: f32 = 0;
+            for (e * n..(e + 1) * n) |i| {
+                sum += grad[i] * f.unfolded(i, e);
+                if (f.delta != null) dd[i] = grad[i] * f.scales[id] * f.base[i] * f.keep[e];
+            }
+            ds[id] += sum;
+        }
     }
 
     pub fn checkFold(base_svh: []const f32, eff_svh: []const f32) !void {
         if (base_svh.len != eff_svh.len) return error.ShapeMismatch;
         for (base_svh, eff_svh) |b, e| {
-            if (!std.math.isFinite(e)) return error.FoldNonFinite;
-            if (b != 0.0) {
-                const f16_e: f16 = @floatCast(e);
-                const rounded: f32 = @floatCast(f16_e);
-                if (rounded == 0.0 or (b > 0.0) != (rounded > 0.0)) return error.FoldSignOrZeroCorrupt;
+            const h: f16 = @floatCast(e);
+            if (!std.math.isFinite(b) or !std.math.isFinite(h)) return error.FoldNonFinite;
+            if ((b == 0) != (h == 0) or (b != 0 and (b > 0) != (h > 0))) return error.FoldSignOrZeroCorrupt;
+        }
+    }
+
+    pub fn fp8Round(self: *Ops, x: []f32, block: usize) !void {
+        return self.qat(x, block, 0);
+    }
+
+    pub fn fp4Round(self: *Ops, x: []f32, block: usize, e4m3_scale: bool) !void {
+        return self.qat(x, block, if (e4m3_scale) 2 else 1);
+    }
+
+    fn qat(self: *Ops, x: []f32, block: usize, mode: u32) !void {
+        if (block == 0 or x.len % block != 0) return error.ShapeMismatch;
+        if (self.ctx) |ctx| return run(ctx, "qat", x.len / block, .{ .n = block, .flag = mode }, .{update(x)});
+        for (0..x.len / block) |i| {
+            const row = x[i * block ..][0..block];
+            var mx: f32 = 0;
+            for (row) |v| mx = @max(mx, @abs(v));
+            const scale = switch (mode) {
+                0 => ceilPow2(@max(mx, 1e-4) * (1.0 / 448.0)),
+                1 => ceilPow2(@max(mx, 6 * 0x1p-126) * (1.0 / 6.0)),
+                else => e4(@max(mx, 6 * 0x1p-9) / 6),
+            };
+            for (row) |*v| {
+                const q = v.* / scale;
+                v.* = scale * if (mode == 0) e4(q) else e2(q);
             }
         }
     }
+
+    /// Adjacent pairs in the last rd channels. Tables [positions,rd/2]
+    /// broadcast over heads and repeat for each batch.
+    pub fn ropeRotate(self: *Ops, x: []f32, c: []const f32, s: []const f32, heads: usize, dim: usize, rd: usize, inverse: bool) !void {
+        if (rd == 0) return;
+        if (rd % 2 != 0 or rd > dim or heads == 0 or c.len == 0 or c.len != s.len or c.len % (rd / 2) != 0 or x.len % (dim * heads * (c.len / (rd / 2))) != 0) return error.ShapeMismatch;
+        const pairs = rd / 2;
+        if (self.ctx) |ctx| return run(ctx, "rope", blocks(x.len / dim * pairs), .{ .n = dim, .k = pairs, .groups = heads, .rows = x.len / dim, .length = c.len, .flag = @intFromBool(inverse) }, .{ update(x), read(c), read(s) });
+        for (0..x.len / dim) |r| for (0..pairs) |j| {
+            const t = (r / heads * pairs + j) % c.len;
+            const i = (r + 1) * dim - rd + 2 * j;
+            const a = x[i];
+            const b = x[i + 1];
+            const sn = if (inverse) -s[t] else s[t];
+            x[i] = a * c[t] - b * sn;
+            x[i + 1] = a * sn + b * c[t];
+        };
+    }
+
+    pub fn gatherRows(self: *Ops, x: []const f32, sel: []const i32, y: []f32, dim: usize) !void {
+        try validateRows(x, sel, y, dim);
+        if (self.ctx) |ctx| return run(ctx, "gather", blocks(y.len), .{ .n = dim, .rows = sel.len }, .{ read(x), read(sel), write(y) });
+        for (sel, 0..) |id, r| {
+            const dst = y[r * dim ..][0..dim];
+            if (id < 0) @memset(dst, 0) else @memcpy(dst, x[@as(usize, @intCast(id)) * dim ..][0..dim]);
+        }
+    }
+
+    pub fn scatterAddRows(self: *Ops, x: []const f32, sel: []const i32, y: []f32, dim: usize) !void {
+        try validateRows(y, sel, x, dim);
+        if (self.ctx) |ctx| {
+            // Stable CSR avoids racing atomics and keeps repeated additions in input order.
+            const starts = try self.allocator.alloc(u32, y.len / dim + 1);
+            defer self.allocator.free(starts);
+            const indices = try self.allocator.alloc(u32, sel.len);
+            defer self.allocator.free(indices);
+            @memset(starts, 0);
+            for (sel) |id| if (id >= 0) {
+                starts[@intCast(id)] += 1;
+            };
+            for (1..starts.len) |i| starts[i] += starts[i - 1];
+            var i = sel.len;
+            while (i > 0) {
+                i -= 1;
+                if (sel[i] < 0) continue;
+                const id: usize = @intCast(sel[i]);
+                starts[id] -= 1;
+                indices[starts[id]] = @intCast(i);
+            }
+            return run(ctx, "scatter", blocks(y.len), .{ .n = dim, .rows = y.len / dim }, .{ read(x), read(starts), read(indices[0..starts[starts.len - 1]]), update(y) });
+        }
+        for (sel, 0..) |id, r| if (id >= 0) {
+            const off = @as(usize, @intCast(id)) * dim;
+            for (y[off..][0..dim], x[r * dim ..][0..dim]) |*v, a| v.* += a;
+        };
+    }
+
+    pub fn rescaledCotangent(self: *Ops, grad: []f32, target: f32) f32 {
+        if (grad.len == 0 or target <= 0 or !std.math.isFinite(target)) return 1;
+        if (self.ctx) |ctx| {
+            var factor = [_]f32{1};
+            // The original infallible API can retry on host since publication
+            // happens only after a successful wait.
+            gpuRescale(ctx, grad, target, &factor) catch return rescaleHost(grad, target);
+            return factor[0];
+        }
+        return rescaleHost(grad, target);
+    }
 };
 
-test "tune_host: tune_ops baseline KL and SwiGLU sanity" {
-    const testing = std.testing;
+fn validateRows(full: []const f32, sel: []const i32, selected: []const f32, dim: usize) !void {
+    if (dim == 0 or full.len % dim != 0 or selected.len != dim * sel.len or sel.len > std.math.maxInt(u32)) return error.ShapeMismatch;
+    for (sel) |id| if (id >= 0 and @as(usize, @intCast(id)) >= full.len / dim) return error.ShapeMismatch;
+}
+
+fn ceilPow2(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    return @bitCast((bits + 0x7fffff) & 0x7f800000);
+}
+
+fn e4(x: f32) f32 {
+    const a = @min(@abs(x), 448);
+    const exp = @as(u32, @bitCast(a)) & 0x7f800000;
+    const step = @as(f32, @bitCast(@max(exp, 121 << 23))) * 0.125;
+    const v = a / step;
+    const lo = @floor(v);
+    const tie = v - lo == 0.5 and @as(u32, @intFromFloat(lo)) % 2 == 1;
+    const q = if (v - lo > 0.5 or tie) lo + 1 else lo;
+    return std.math.copysign(q * step, x);
+}
+
+fn e2(x: f32) f32 {
+    const a = @abs(x);
+    const q: f32 = if (a <= 0.25) 0 else if (a < 0.75) 0.5 else if (a <= 1.25) 1 else if (a < 1.75) 1.5 else if (a <= 2.5) 2 else if (a < 3.5) 3 else if (a <= 5) 4 else 6;
+    return if (x < 0) -q else q;
+}
+
+fn rescaleHost(x: []f32, target: f32) f32 {
+    var mx: f32 = 0;
+    for (x) |v| mx = @max(mx, @abs(v));
+    if (mx == 0 or !std.math.isFinite(mx)) return 1;
+    const e = std.math.clamp(@floor(@log2(target / mx)), -126, 127);
+    const factor: f32 = @bitCast(@as(u32, @intFromFloat(e + 127)) << 23);
+    for (x) |*v| v.* *= factor;
+    return factor;
+}
+
+fn gpuRescale(ctx: *metal_ctx.Ctx, x: []f32, target: f32, factor: []f32) !void {
+    var batch = Batch{ .ctx = ctx };
+    defer batch.deinit();
+    const count = blocks(x.len);
+    const b = try batch.prepare(.{ update(x), scratch(count), write(factor) });
+    try batch.encode("peak", count, .{ .n = x.len }, b[0..2]);
+    try batch.encode("factor", 1, .{ .n = count, .value = target }, b[1..3]);
+    try batch.encode("scale", count, .{ .n = x.len }, &.{ b[0], b[2] });
+    try batch.finish();
+}
+
+fn blocks(n: usize) usize {
+    return (n + 127) / 128;
+}
+fn tiles(n: usize) usize {
+    return (n + 15) / 16;
+}
+
+const Params = extern struct {
+    n: u64 = 0,
+    k: u64 = 0,
+    rows: u64 = 0,
+    groups: u64 = 0,
+    length: u64 = 0,
+    flag: u32 = 0,
+    value: f32 = 0,
+    mask: u32 = 0,
+    mult: u32 = 0,
+    rot: u32 = 0,
+    lo: u32 = 0,
+    hi: u32 = 0,
+};
+const Arg = struct { size: usize, src: ?[]const u8 = null, dst: ?[]u8 = null };
+fn read(x: anytype) Arg {
+    const bytes = std.mem.sliceAsBytes(x);
+    return .{ .size = bytes.len, .src = bytes };
+}
+fn write(x: anytype) Arg {
+    const bytes = std.mem.sliceAsBytes(x);
+    return .{ .size = bytes.len, .dst = bytes };
+}
+fn update(x: []f32) Arg {
+    var a = write(x);
+    a.src = a.dst;
+    return a;
+}
+fn scratch(count: usize) Arg {
+    return .{ .size = count * @sizeOf(f32) };
+}
+
+const entries = [_][:0]const u8{ "kl", "rms", "rms_dx", "rms_dw", "swiglu", "swiglu_grad", "had", "scale_had", "had_scale", "scale_grad", "linear_mm", "ragged_mm", "decode_inner", "fold", "fold_grad", "fold_sum", "qat", "rope", "gather", "scatter", "peak", "factor", "scale" };
+
+/// Stage slices once per command buffer. The context owns the pipeline cache
+/// and quarantines pooled buffers on a stalled queue.
+const Batch = struct {
+    ctx: *metal_ctx.Ctx,
+    slots: [11]struct { entry: metal_ctx.PoolEntry, dst: ?[]u8 } = undefined,
+    used: usize = 0,
+    pass: ?metal.Pass = null,
+
+    fn prepare(self: *Batch, args: anytype) ![args.len]metal.Buffer {
+        var buffers: [args.len]metal.Buffer = undefined;
+        inline for (args, 0..) |arg, i| {
+            const entry = try self.ctx.acquirePooled(arg.size);
+            self.slots[self.used] = .{ .entry = entry, .dst = arg.dst };
+            self.used += 1;
+            buffers[i] = entry.buf;
+            if (arg.src) |src| @memcpy(entry.buf.bytes()[0..src.len], src);
+        }
+        return buffers;
+    }
+
+    fn encode(self: *Batch, comptime name: [:0]const u8, count: usize, p: Params, b: []const metal.Buffer) !void {
+        if (count == 0) return;
+        const key = "tune:" ++ name;
+        const pipe = self.ctx.getCached(key) orelse blk: {
+            try self.ctx.compileEntries("tune", shader, &entries, true);
+            break :blk self.ctx.getCached(key).?;
+        };
+        if (self.pass) |pass| pass.memoryBarrier() else self.pass = self.ctx.begin();
+        const pass = self.pass.?;
+        pass.pipeline(pipe);
+        for (b, 0..) |buf, i| pass.buffer(buf, 0, i);
+        pass.constant(p, 8);
+        pass.dispatchGroups(.{ .x = count }, .{ .x = 128 });
+    }
+
+    fn finish(self: *Batch) !void {
+        if (self.pass) |pass| {
+            self.pass = null;
+            try pass.commit().wait();
+            for (self.slots[0..self.used]) |s| if (s.dst) |dst| {
+                @memcpy(dst, s.entry.buf.bytes()[0..dst.len]);
+            };
+        }
+    }
+
+    fn deinit(self: *Batch) void {
+        if (self.pass) |pass| pass.commit().wait() catch {};
+        for (self.slots[0..self.used]) |s| self.ctx.releasePooled(s.entry);
+    }
+};
+
+fn run(ctx: *metal_ctx.Ctx, comptime name: [:0]const u8, count: usize, p: Params, args: anytype) !void {
+    if (count == 0) return;
+    var batch = Batch{ .ctx = ctx };
+    defer batch.deinit();
+    const buffers = try batch.prepare(args);
+    try batch.encode(name, count, p, &buffers);
+    try batch.finish();
+}
+
+const shader: [:0]const u8 =
+    \\#include <metal_stdlib>
+    \\#include <metal_simdgroup_matrix>
+    \\using namespace metal;
+    \\
+    \\struct Params {
+    \\    ulong n, k, rows, groups, length;
+    \\    uint flag;
+    \\    float value;
+    \\    uint mask, mult, rot, lo, hi;
+    \\};
+    \\#define GRID constant Params& p [[buffer(8)]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
+    \\#define INDEX (ulong(group)*128 + lane)
+    \\#define IN(i,name) device const float* name [[buffer(i)]]
+    \\#define OUT(i,name) device float* name [[buffer(i)]]
+    \\
+    \\template<bool Max = false>
+    \\inline float reduce(float x, threadgroup float* tmp, uint tid) {
+    \\    x = Max ? simd_max(x) : simd_sum(x);
+    \\    if ((tid&31)==0) tmp[tid>>5]=x;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float v = Max ? max(max(tmp[0],tmp[1]),max(tmp[2],tmp[3])) : (tmp[0]+tmp[1])+(tmp[2]+tmp[3]);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    return v;
+    \\}
+    \\
+    \\kernel void kl(OUT(0,s), IN(1,t), device const uint* ids [[buffer(2)]], OUT(3,loss), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    s += ulong(group)*p.n;
+    \\    t += ulong(group)*p.k;
+    \\    if (p.flag) ids += ulong(group)*p.k;
+    \\    float a=-INFINITY,b=-INFINITY;
+    \\    for(ulong j=lane;j<p.n;j+=128) a=max(a,s[j]);
+    \\    for(ulong j=lane;j<p.k;j+=128) b=max(b,t[j]);
+    \\    a=reduce<true>(a,tmp,lane);
+    \\    b=reduce<true>(b,tmp,lane);
+    \\    float u=0,v=0;
+    \\    for(ulong j=lane;j<p.n;j+=128) u+=exp(s[j]-a);
+    \\    for(ulong j=lane;j<p.k;j+=128) v+=exp(t[j]-b);
+    \\    u=log(reduce(u,tmp,lane));
+    \\    v=log(reduce(v,tmp,lane));
+    \\    float sum=0;
+    \\    for(ulong j=lane;j<p.k;j+=128) {
+    \\        ulong col=p.flag ? ids[j] : j;
+    \\        float ls=(s[col]-a)-u, lt=(t[j]-b)-v;
+    \\        float pt=exp(lt);
+    \\        sum+=pt*(lt-ls);
+    \\        if(!p.flag) s[col]=(exp(ls)-pt)*p.value;
+    \\    }
+    \\    if(p.flag) {
+    \\        threadgroup_barrier(mem_flags::mem_device);
+    \\        for(ulong j=lane;j<p.n;j+=128) s[j]=exp((s[j]-a)-u)*p.value;
+    \\        threadgroup_barrier(mem_flags::mem_device);
+    \\        for(ulong j=lane;j<p.k;j+=128) s[ids[j]]-=exp((t[j]-b)-v)*p.value;
+    \\    }
+    \\    sum=reduce(sum,tmp,lane);
+    \\    if(lane==0) loss[group]=sum;
+    \\}
+    \\
+    \\kernel void rms(IN(0,x), IN(1,w), OUT(2,y), OUT(3,inv), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    ulong off=ulong(group)*p.n;
+    \\    float sq=0;
+    \\    for(ulong j=lane;j<p.n;j+=128) sq+=x[off+j]*x[off+j];
+    \\    float r=rsqrt(reduce(sq,tmp,lane)/float(p.n)+p.value);
+    \\    if(!lane) inv[group]=r;
+    \\    for(ulong j=lane;j<p.n;j+=128) y[off+j]=x[off+j]*r*w[j];
+    \\}
+    \\kernel void rms_dx(IN(0,x), IN(1,w), IN(2,inv), IN(3,dy), OUT(4,dx), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    ulong off=ulong(group)*p.n;
+    \\    float d=0,r=inv[group];
+    \\    for(ulong j=lane;j<p.n;j+=128) d+=dy[off+j]*w[j]*x[off+j];
+    \\    float coeff=reduce(d,tmp,lane)*r*r*r/float(p.n);
+    \\    for(ulong j=lane;j<p.n;j+=128) dx[off+j]=dy[off+j]*w[j]*r-x[off+j]*coeff;
+    \\}
+    \\kernel void rms_dw(IN(0,x), IN(1,inv), IN(2,dy), OUT(3,dw), GRID) {
+    \\    ulong j=INDEX;
+    \\    if(j>=p.n) return;
+    \\    float d=dw[j];
+    \\    for(ulong r=0;r<p.rows;r++) d+=dy[r*p.n+j]*(x[r*p.n+j]*inv[r]);
+    \\    dw[j]=d;
+    \\}
+    \\
+    \\inline float limit_of(float l) { return l>0 && isfinite(l) ? l : INFINITY; }
+    \\kernel void swiglu(IN(0,g), IN(1,u), OUT(2,y), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i>=p.n) return;
+    \\    float l=limit_of(p.value), a=min(g[i],l);
+    \\    y[i]=a/(1+exp(-a))*clamp(u[i],-l,l);
+    \\}
+    \\kernel void swiglu_grad(IN(0,g), IN(1,u), IN(2,dy), OUT(3,dg), OUT(4,du), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i>=p.n) return;
+    \\    float l=limit_of(p.value), a=min(g[i],l), sig=1/(1+exp(-a));
+    \\    dg[i]=g[i]>l ? 0 : dy[i]*clamp(u[i],-l,l)*sig*(1+a*(1-sig));
+    \\    du[i]=abs(u[i])>l ? 0 : dy[i]*a*sig;
+    \\}
+    \\
+    \\inline float walsh(float a, threadgroup float* tmp, uint i) {
+    \\    for(ushort h=1;h<32;h*=2) {
+    \\        float other=simd_shuffle_xor(a,h);
+    \\        a=(i&h) ? other-a : a+other;
+    \\    }
+    \\    for(uint h=32;h<=64;h*=2) {
+    \\        tmp[i]=a;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        float other=tmp[i^h];
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        a=(i&h) ? other-a : a+other;
+    \\    }
+    \\    return a*0.08838834764831845f;
+    \\}
+    \\kernel void had(OUT(0,x), GRID) {
+    \\    threadgroup float tmp[128];
+    \\    x[INDEX]=walsh(x[INDEX],tmp,lane);
+    \\}
+    \\kernel void scale_had(IN(0,x), IN(1,w), OUT(2,y), GRID) {
+    \\    threadgroup float tmp[128];
+    \\    y[INDEX]=walsh(x[INDEX]*w[INDEX%p.n],tmp,lane);
+    \\}
+    \\kernel void had_scale(OUT(0,z), IN(1,w), OUT(2,y), GRID) {
+    \\    threadgroup float tmp[128];
+    \\    float v=walsh(z[INDEX],tmp,lane);
+    \\    z[INDEX]=v;
+    \\    y[INDEX]=v*w[INDEX%p.n];
+    \\}
+    \\kernel void scale_grad(IN(0,x), IN(1,z), OUT(2,dw), GRID) {
+    \\    ulong j=INDEX;
+    \\    if(j>=p.n) return;
+    \\    float d=dw[j];
+    \\    for(ulong i=j;i<p.rows*p.n;i+=p.n) d+=x[i]*z[i];
+    \\    dw[j]=d;
+    \\}
+    \\
+    \\// Four SIMD groups cover a 16x16 output tile. Only the edge tiles need
+    \\// padding. NT changes the load orientation, never the weight allocation.
+    \\template<typename T>
+    \\inline void mm(device const T* x, device const T* a, device float* y,
+    \\               ulong m, ulong k, ulong n, ulong stride, ulong row, ulong col,
+    \\               bool nt, uint tid, threadgroup float* tmp) {
+    \\    uint r=(tid/64)*8, c=((tid/32)&1)*8;
+    \\    simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8,8>(0);
+    \\    bool full=row+16<=m && col+16<=n;
+    \\    for(ulong t=0;t<k;t+=8) {
+    \\        simdgroup_matrix<T,8,8> lhs,rhs;
+    \\        if(full && t+8<=k) {
+    \\            simdgroup_load(lhs,x+(row+r)*stride*k+t,stride*k);
+    \\            if(nt) simdgroup_load(rhs,a+(col+c)*k+t,k,ulong2(0),true);
+    \\            else simdgroup_load(rhs,a+t*n+col+c,n);
+    \\        } else {
+    \\            threadgroup T* pad=(threadgroup T*)tmp;
+    \\            ulong i=row+tid/8, j=col+tid/8, h=t+tid%8;
+    \\            pad[tid]=i<m && h<k ? x[i*stride*k+h] : T(0);
+    \\            pad[128+tid]=j<n && h<k ? a[nt ? j*k+h : h*n+j] : T(0);
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\            simdgroup_load(lhs,pad+r*8,8);
+    \\            simdgroup_load(rhs,pad+128+c*8,8,ulong2(0),true);
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        }
+    \\        simdgroup_multiply_accumulate(sum,lhs,rhs,sum);
+    \\    }
+    \\    if(full) simdgroup_store(sum,y+(row+r)*stride*n+col+c,stride*n);
+    \\    else {
+    \\        simdgroup_store(sum,tmp+r*16+c,16);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        for(uint i=tid;i<256;i+=128)
+    \\            if(row+i/16<m && col+i%16<n)
+    \\                y[(row+i/16)*stride*n+col+i%16]=tmp[i];
+    \\    }
+    \\}
+    \\kernel void linear_mm(IN(0,x), IN(1,a), OUT(2,y), GRID) {
+    \\    threadgroup float tmp[256];
+    \\    ulong width=(p.n+15)/16, height=(p.rows+15)/16;
+    \\    ulong bank=group/width/height;
+    \\    mm(x+bank*p.k,a+bank*p.k*p.n,y+bank*p.n,p.rows,p.k,p.n,p.groups,
+    \\       group/width%height*16,group%width*16,p.flag,lane,tmp);
+    \\}
+    \\kernel void ragged_mm(device const half* x [[buffer(0)]], device const half* a [[buffer(1)]],
+    \\                      device const uint* starts [[buffer(2)]], OUT(3,y), GRID) {
+    \\    threadgroup float tmp[256];
+    \\    ulong width=(p.n+15)/16, height=(p.rows+15)/16;
+    \\    ulong bank=group/width/height, row=group/width%height*16;
+    \\    ulong start=starts[bank], cnt=starts[bank+1]-start;
+    \\    if(row>=cnt) return;
+    \\    mm(x+start*p.k,a+bank*p.k*p.n,y+start*p.n,cnt,p.k,p.n,1,
+    \\       row,group%width*16,p.flag,lane,tmp);
+    \\}
+    \\
+    \\kernel void decode_inner(device const uint* codes [[buffer(0)]], device half* out [[buffer(1)]], GRID) {
+    \\    ulong band=group/p.groups, o=group%p.groups, e=band/p.k, i=band%p.k;
+    \\    ulong tile=p.flag ? ((e*(p.groups/2)+o/2)*p.k+i)*2+o%2 : group;
+    \\    ulong words=p.n/2;
+    \\    codes+=tile*words;
+    \\    for(uint pos=lane;pos<256;pos+=128) {
+    \\        uint r=pos/16,c=pos%16;
+    \\        uint t=(c%8)*32+((r%8)/2)*8+(c/8)*4+(r/8)*2+r%2;
+    \\        uint end=((t+(p.rot ? 2-t%2 : 1))*uint(p.n))>>4;
+    \\        uint last=(end-1)/32;
+    \\        ulong bits=(ulong(codes[last ? last-1 : words-1])<<32)|codes[last];
+    \\        uint hash=(uint(bits>>(32*(last+1)-end))&p.mask)*p.mult;
+    \\        uint v=(p.rot && (t&1)) ? rotate(hash,p.rot)&p.hi : hash&p.lo;
+    \\        half2 h=as_type<half2>(v);
+    \\        out[((band*16+r)*p.groups+o)*16+c]=(h.x+h.y)*half(p.value);
+    \\    }
+    \\}
+    \\
+    \\#define FOLD_ARGS IN(0,base), IN(1,delta), IN(2,keep), device const uint* ids [[buffer(3)]], IN(4,scales)
+    \\kernel void fold(FOLD_ARGS, OUT(5,y), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i>=p.rows) return;
+    \\    ulong e=i/p.n;
+    \\    float v=base[i]*(p.flag && keep[e]!=0 ? 1+delta[i] : 1);
+    \\    y[i]=float(half(v*scales[ids[e]]));
+    \\}
+    \\kernel void fold_grad(FOLD_ARGS, IN(5,grad), OUT(6,dd), OUT(7,partial), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    float sum=0;
+    \\    ulong e=group;
+    \\    for(ulong j=lane;j<p.n;j+=128) {
+    \\        ulong i=e*p.n+j;
+    \\        float v=base[i]*(p.flag && keep[e]!=0 ? 1+delta[i] : 1);
+    \\        sum+=grad[i]*v;
+    \\        if(p.flag) dd[i]=grad[i]*scales[ids[e]]*base[i]*keep[e];
+    \\    }
+    \\    sum=reduce(sum,tmp,lane);
+    \\    if(!lane) partial[e]=sum;
+    \\}
+    \\kernel void fold_sum(device const uint* ids [[buffer(0)]], IN(1,partial), OUT(2,ds), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    float sum=0;
+    \\    for(ulong e=lane;e<p.rows;e+=128) if(ids[e]==group) sum+=partial[e];
+    \\    sum=reduce(sum,tmp,lane);
+    \\    if(!lane) ds[group]=sum;
+    \\}
+    \\
+    \\inline float ceil_pow2(float v) {
+    \\    return as_type<float>((as_type<uint>(v)+0x7fffffu)&0x7f800000u);
+    \\}
+    \\inline float e4(float x) {
+    \\    float a=min(abs(x),448.f);
+    \\    float step=as_type<float>(max(as_type<uint>(a)&0x7f800000u,121u<<23))*0.125f;
+    \\    return copysign(rint(a/step)*step,x);
+    \\}
+    \\inline float e2(float v) {
+    \\    float a=abs(v);
+    \\    float q=a<=0.25f ? 0.f : a<0.75f ? 0.5f : a<=1.25f ? 1.f :
+    \\            a<1.75f ? 1.5f : a<=2.5f ? 2.f : a<3.5f ? 3.f : a<=5.f ? 4.f : 6.f;
+    \\    return v<0 ? -q : q;
+    \\}
+    \\kernel void qat(OUT(0,x), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    x+=ulong(group)*p.n;
+    \\    float mx=0;
+    \\    for(ulong i=lane;i<p.n;i+=128) mx=max(mx,abs(x[i]));
+    \\    mx=reduce<true>(mx,tmp,lane);
+    \\    float s=p.flag==0 ? ceil_pow2(max(mx,1e-4f)*(1.f/448.f)) :
+    \\            p.flag==1 ? ceil_pow2(max(mx,6.f*0x1p-126f)*(1.f/6.f)) :
+    \\            e4(max(mx,6.f*0x1p-9f)/6.f);
+    \\    for(ulong i=lane;i<p.n;i+=128) x[i]=s*(p.flag ? e2(x[i]/s) : e4(x[i]/s));
+    \\}
+    \\kernel void rope(OUT(0,x), IN(1,c), IN(2,s), GRID) {
+    \\    ulong r=INDEX/p.k, j=INDEX%p.k;
+    \\    if(r>=p.rows) return;
+    \\    ulong t=(r/p.groups*p.k+j)%p.length;
+    \\    ulong i=(r+1)*p.n-2*p.k+2*j;
+    \\    float a=x[i], b=x[i+1], sn=p.flag ? -s[t] : s[t];
+    \\    x[i]=a*c[t]-b*sn;
+    \\    x[i+1]=a*sn+b*c[t];
+    \\}
+    \\kernel void gather(IN(0,x), device const int* sel [[buffer(1)]], OUT(2,y), GRID) {
+    \\    ulong i=INDEX;
+    \\    if(i>=p.rows*p.n) return;
+    \\    int id=sel[i/p.n];
+    \\    y[i]=id<0 ? 0 : x[ulong(id)*p.n+i%p.n];
+    \\}
+    \\kernel void scatter(IN(0,x), device const uint* starts [[buffer(1)]],
+    \\                    device const uint* indices [[buffer(2)]], OUT(3,y), GRID) {
+    \\    ulong i=INDEX,r=i/p.n;
+    \\    if(r>=p.rows) return;
+    \\    float sum=y[i];
+    \\    for(ulong j=starts[r];j<starts[r+1];j++) sum+=x[ulong(indices[j])*p.n+i%p.n];
+    \\    y[i]=sum;
+    \\}
+    \\kernel void peak(IN(0,x), OUT(1,y), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    float v=reduce<true>(INDEX<p.n ? abs(x[INDEX]) : 0.f,tmp,lane);
+    \\    if(!lane) y[group]=v;
+    \\}
+    \\kernel void factor(IN(0,x), OUT(1,y), GRID) {
+    \\    threadgroup float tmp[4];
+    \\    float mx=0;
+    \\    for(ulong i=lane;i<p.n;i+=128) mx=max(mx,x[i]);
+    \\    mx=reduce<true>(mx,tmp,lane);
+    \\    if(!lane) {
+    \\        float e=clamp(floor(log2(p.value/mx)),-126.f,127.f);
+    \\        y[0]=mx>0 && isfinite(mx) ? as_type<float>(uint(e+127)<<23) : 1.f;
+    \\    }
+    \\}
+    \\kernel void scale(OUT(0,x), IN(1,y), GRID) {
+    \\    if(INDEX<p.n) x[INDEX]*=y[0];
+    \\}
+;
+
+test "tune_host: fold guards the stored half, including overflow and original zeros" {
+    try Ops.checkFold(&.{ -1, 0, 1 }, &.{ -0x1p-24, -0.0, 65504 });
+    try std.testing.expectError(error.FoldNonFinite, Ops.checkFold(&.{1}, &.{65520}));
+    try std.testing.expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{1}, &.{0x1p-25}));
+    try std.testing.expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{0}, &.{1}));
+    try std.testing.expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{1}, &.{-1}));
+}
+
+const testing = std.testing;
+
+fn dot(a: []const f32, b: []const f32) f64 {
+    var sum: f64 = 0;
+    for (a, b) |x, y| sum += @as(f64, x) * y;
+    return sum;
+}
+
+fn gradient(actual: f32, losses: [2]f64, step: f32) !void {
+    const expected = (losses[1] - losses[0]) / (2 * @as(f64, step));
+    try testing.expectApproxEqRel(expected, @as(f64, actual), 0.000999);
+}
+
+test "tune_host: full and sparse teacher KL gradients with nonunit seed and denominator" {
     var ops = try Ops.init(testing.allocator, null);
     defer ops.deinit();
-    var s = [_]f32{ 1.0, 2.0, 0.5, -1.0 };
-    const t = [_]f32{ 1.0, 2.0, 0.5, -1.0 };
-    const kl = try ops.klLossAndDLogits(&s, &t, 1, 4, 1.0, 1.0);
-    try testing.expectApproxEqAbs(@as(f64, 0.0), kl, 1e-12);
-    for (s) |g| try testing.expectApproxEqAbs(@as(f32, 0.0), g, 1e-6);
+    const x = [_]f32{ 1000, 999, 1002 };
+    for ([_]bool{ false, true }) |sparse| {
+        var dx = x;
+        const loss = try klProbe(&ops, &dx, sparse);
+        try testing.expect(loss > 0);
+        for (dx, 0..) |g, i| {
+            var l: [2]f64 = undefined;
+            for (0..2) |j| {
+                var y = x;
+                y[i] += if (j == 0) @as(f32, -0.0078125) else 0.0078125;
+                l[j] = try klProbe(&ops, &y, sparse);
+            }
+            try gradient(g, l, 0.0078125);
+        }
+    }
+}
+
+fn klProbe(ops: *Ops, x: []f32, sparse: bool) !f64 {
+    return 0.5 * (if (sparse) try ops.klTopKLossAndDLogits(x, &.{ -1, 1 }, &.{ 2, 0 }, 1, 3, 2, 2, 4) else try ops.klLossAndDLogits(x, &.{ 1, 2, -1 }, 1, 3, 2, 4));
+}
+
+test "tune_host: RMSNorm, saturation masks and inverse RoPE gradients" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    var x = [_]f32{ 0.5, -0.75, 2, -2 };
+    var w = [_]f32{ 1.25, -0.5 };
+    var up = [_]f32{ 2, 0.5, -0.5, -2 };
+    const dy = [_]f32{ 1, -2, 1, 0.5 };
+    var y: [4]f32 = undefined;
+    var inv: [2]f32 = undefined;
+    var dx: [4]f32 = undefined;
+    var dw = [_]f32{ 0, 0 };
+    var dg: [4]f32 = undefined;
+    var du: [4]f32 = undefined;
+    const c = [_]f32{ 0.6, 0.8 };
+    const s = [_]f32{ 0.8, -0.6 };
+    try ops.rmsNormFwd(&x, &w, &y, &inv, 2, 2, 0.125);
+    try ops.rmsNormBwd(&x, &w, &inv, &dy, &dx, &dw, 2, 2);
+    try ops.clampedSwigluBwd(&x, &up, &dy, &dg, &du, 1);
+    try testing.expect(dg[2] == 0 and du[0] == 0 and du[3] == 0 and dg[3] != 0);
+    var dr = dy;
+    try ops.ropeRotate(&dr, &c, &s, 1, 2, 2, true);
+    const h = 0.00390625;
+    for ([_][]f32{ &x, &w, &x, &up, &x }, [_][]const f32{ &dx, &dw, &dg, &du, &dr }, 0..) |param, grad, kind| {
+        for (param, grad) |*v, g| {
+            const orig = v.*;
+            var l: [2]f64 = undefined;
+            for (0..2) |j| {
+                v.* = orig + if (j == 0) @as(f32, -h) else h;
+                switch (kind) {
+                    0, 1 => try ops.rmsNormFwd(&x, &w, &y, &inv, 2, 2, 0.125),
+                    2, 3 => try ops.clampedSwigluFwd(&x, &up, &y, 1),
+                    else => {
+                        y = x;
+                        try ops.ropeRotate(&y, &c, &s, 1, 2, 2, false);
+                    },
+                }
+                l[j] = dot(&y, &dy);
+            }
+            v.* = orig;
+            try gradient(g, l, h);
+        }
+    }
+    try ops.clampedSwigluBwd(&.{1}, &.{-1}, &.{1}, dg[0..1], du[0..1], 1);
+    try testing.expect(dg[0] != 0 and du[0] != 0);
+}
+
+test "tune_host: group fold rounds once and differentiates kept and frozen experts" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    const base = [_]f32{ 1, -2, 4, -1 };
+    var delta = [_]f32{ 0.25, 0, 1, 1 };
+    var scales = [_]f32{1.5};
+    const grad = [_]f32{ 1, 2, -1, 1 };
+    var dd: [4]f32 = undefined;
+    var ds: [1]f32 = undefined;
+    var out: [4]f32 = undefined;
+    const f = Fold{ .base = &base, .delta = &delta, .scales = &scales, .keep = &.{ 1, 0 }, .ids = &.{ 0, 0 } };
+    try ops.expertGradFold(f, &grad, &dd, &ds);
+    const h = 0.015625;
+    for ([_]*f32{ &delta[0], &delta[1], &delta[2], &scales[0] }, [_]f32{ dd[0], dd[1], dd[2], ds[0] }) |p, g| {
+        const orig = p.*;
+        var l: [2]f64 = undefined;
+        for (0..2) |j| {
+            p.* = orig + if (j == 0) @as(f32, -h) else h;
+            try ops.foldGroupScales(f, &out);
+            l[j] = dot(&out, &grad);
+        }
+        p.* = orig;
+        try gradient(g, l, h);
+    }
+    delta[0] = 0.0004;
+    try ops.foldGroupScales(f, &out);
+    try testing.expectEqual(@as(f32, 1.5009765625), out[0]);
+}
+
+test "tune_host: STQ single and interleaved grouped NT gradients" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    for (1..3) |groups| {
+        const n = groups * 128;
+        const a = try testing.allocator.alloc(f32, n * 128);
+        defer testing.allocator.free(a);
+        @memset(a, 0);
+        for (0..n) |i| a[i * 128 + (i + 1) % 128] = if (i < 128) 1 else -2;
+        var x = @as([512]f32, @splat(0));
+        var dy = x;
+        var dx = x;
+        var y = x;
+        var z = x;
+        var u = @as([256]f32, @splat(1));
+        var v = @as([256]f32, @splat(0.75));
+        var du = @as([256]f32, @splat(0));
+        var dv = du;
+        for (0..2 * n) |i| {
+            x[i] = if (i % 2 == 0) 0.5 else 1;
+            dy[i] = if (i >= n) 0.5 else 1;
+        }
+        if (groups == 1) {
+            try ops.stqLinearFwd(x[0..256], a, u[0..128], v[0..128], y[0..256], z[0..256], 2, 128, 128);
+            try ops.stqLinearBwd(x[0..256], z[0..256], a, u[0..128], v[0..128], dy[0..256], dx[0..256], du[0..128], dv[0..128], 2, 128, 128);
+        } else {
+            try ops.stqGroupedLinearFwd(&x, a, &u, &v, &y, &z, 2, groups, 128, 128);
+            try ops.stqGroupedLinearBwd(&x, &z, a, &u, &v, &dy, &dx, &du, &dv, 2, groups, 128, 128);
+        }
+        const h = 0.125;
+        for ([_]*f32{ &x[2 * n - 1], &u[n - 1], &v[n - 1] }, [_]f32{ dx[2 * n - 1], du[n - 1], dv[n - 1] }) |p, g| {
+            const orig = p.*;
+            var l: [2]f64 = undefined;
+            for (0..2) |j| {
+                p.* = orig + if (j == 0) @as(f32, -h) else h;
+                try ops.stqGroupedLinearFwd(x[0 .. 2 * n], a, u[0..n], v[0..n], y[0 .. 2 * n], null, 2, groups, 128, 128);
+                l[j] = dot(y[0 .. 2 * n], dy[0 .. 2 * n]);
+            }
+            p.* = orig;
+            try gradient(g, l, h);
+        }
+    }
+}
+
+fn exactCases(ops: *Ops) !void {
+    var x = [_]f32{ 448, 1.0625, 1.1875, -1.1875, 0x1p-10, 0x1.8p-9 };
+    try ops.fp8Round(&x, 6);
+    try testing.expectEqualSlices(f32, &.{ 448, 1, 1.25, -1.25, 0, 0x1p-8 }, &x);
+    for ([_]bool{ true, false }) |use_e4| {
+        var y = [_]f32{ 6, 0.25, 0.75, 1.25, 1.75, -2.5, 3.5, 5 };
+        try ops.fp4Round(&y, 8, use_e4);
+        try testing.expectEqualSlices(f32, &.{ 6, 0, 1, 1, 2, -2, 4, 4 }, &y);
+    }
+    var scaled = [_]f32{ 512, 0x1p-9, 448, 0x1p-9 };
+    try ops.fp8Round(&scaled, 2);
+    try testing.expectEqualSlices(f32, &.{ 512, 0, 448, 0x1p-9 }, &scaled);
+    var power = [_]f32{ 4.5, 1.125 };
+    var fraction = power;
+    try ops.fp4Round(&power, 2, false);
+    try ops.fp4Round(&fraction, 2, true);
+    try testing.expectEqualSlices(f32, &.{ 4, 1 }, &power);
+    try testing.expectEqualSlices(f32, &.{ 4.5, 1.125 }, &fraction);
+    var out = [_]f32{ 3, 4, 5, 6 };
+    var rows: [6]f32 = undefined;
+    try ops.gatherRows(&out, &.{ 1, -1, 1 }, &rows, 2);
+    try testing.expectEqualSlices(f32, &.{ 5, 6, 0, 0, 5, 6 }, &rows);
+    rows[2] = 100;
+    try ops.scatterAddRows(&rows, &.{ 1, -1, 1 }, &out, 2);
+    try testing.expectEqualSlices(f32, &.{ 3, 4, 15, 18 }, &out);
+    try testing.expectEqual(@as(f32, 4), ops.rescaledCotangent(&out, 100));
+    try testing.expectEqualSlices(f32, &.{ 12, 16, 60, 72 }, &out);
+    const lhs: [16 * 16]f16 = @splat(1);
+    var rhs: [16 * 16]f16 = @splat(0);
+    // Cancellation exposes any intermediate rounding of the accumulator to half.
+    rhs[0] = 4096;
+    rhs[16] = 1;
+    rhs[32] = -4096;
+    var product: [16 * 16]f32 = undefined;
+    try ops.groupedGemmF16(&lhs, &rhs, &.{ 0, 16 }, &product, 16, 16, false);
+    for (0..16) |r| try testing.expectEqual(@as(f32, 1), product[16 * r]);
+    for ([_]bool{ false, true }) |nt| {
+        var y: [4]f32 = undefined;
+        try ops.groupedGemmF16(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 4, 0, 0, 0, 0, 2, 3, 4, 5 }, &.{ 0, 1, 1, 2 }, &y, 2, 2, nt);
+        try testing.expectEqualSlices(f32, if (nt) &.{ 5, 11, 18, 32 } else &.{ 7, 10, 22, 29 }, &y);
+    }
+}
+
+test "tune_host: half-even QAT, ragged GEMM, selection and cotangent" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    try exactCases(&ops);
+}
+
+test "tune_host: Metal 3.2 safe math offline compilation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tune.metal", .data = shader });
+    const result = try std.process.run(testing.allocator, testing.io, .{
+        .cwd = .{ .dir = tmp.dir },
+        .argv = &.{ "xcrun", "metal", "-std=metal3.2", "-Werror", "-fno-fast-math", "-c", "tune.metal", "-o", "tune.air" },
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("{s}", .{result.stderr});
+        return error.MetalCompile;
+    }
+}
+
+fn decodeCases(ops: *Ops) !void {
+    var packed_codes: [2 * 2 * 4 * 48]u16 = undefined;
+    var pm: [2 * 2 * 4 * 48]u16 = undefined;
+    for (&packed_codes, 0..) |*v, i| v.* = @truncate(i * 7919 + 157);
+    for (0..2) |e| for (0..2) |i| for (0..4) |o| {
+        const src = ((e * 2 + i) * 4 + o) * 48;
+        const dst = (((e * 2 + o / 2) * 2 + i) * 2 + o % 2) * 48;
+        @memcpy(pm[dst..][0..48], packed_codes[src..][0..48]);
+    };
+    var cpu = try Ops.init(testing.allocator, null);
+    defer cpu.deinit();
+    try testing.expectError(error.InvalidRate, ops.decodePair1Inner(&.{}, &.{}, .{ .experts = 0, .it = 1, .ot = 2, .n = 32, .window = .w18 }));
+    var expected: [16 * 256]f16 = undefined;
+    var actual: [16 * 256]f16 = undefined;
+    for ([_]fmt.Window{ .w16, .w18, .w15, .w16 }, 0..) |window, j| {
+        const method = if (j < 2) &Ops.decodePair1Inner else &Ops.decodeSpec1Inner;
+        var b = Bank{ .experts = 2, .it = 2, .ot = 4, .n = 48, .window = window };
+        try method(&cpu, &packed_codes, &expected, b);
+        b.order = .pair_major;
+        try method(ops, &pm, &actual, b);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+        if (ops.ctx != null) {
+            b.order = .pack;
+            try method(ops, &packed_codes, &actual, b);
+            try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+        }
+    }
+}
+
+test "tune_host: PAIR1 and SPEC1 pack and pair-major agree across banks" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    try decodeCases(&ops);
+}
+
+test "tune_host: identical logits, H128 self-adjoint and clamped cotangent" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    const logits = [_]f32{ 1, 2, 0.5, -1 };
+    var s = logits;
+    try testing.expectEqual(@as(f64, 0), try ops.klLossAndDLogits(&s, &logits, 1, 4, 1, 1));
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0 }, &s);
+    var x: [256]f32 = @splat(0);
+    x[5] = 1;
+    x[150] = -2;
+    const orig = x;
+    try ops.hadamard128(&x, 1, 256);
+    try ops.hadamard128(&x, 1, 256);
+    for (x, orig) |a, b| try testing.expectApproxEqAbs(b, a, 1e-6);
+    var tiny = [_]f32{0x1p-126};
+    try testing.expectEqual(@as(f32, 0x1p127), ops.rescaledCotangent(&tiny, 16));
+    try testing.expectEqual(@as(f32, 2), tiny[0]);
+}
+
+fn parity(ops: *Ops, values: []f32) !void {
+    const x = [_]f32{ 0.25, -2, 1.25, 3, -0.5, 1 };
+    const dy = [_]f32{ 1, 2, 3, 1, -1, 0.5 };
+    const w = [_]f32{ 1.25, 1, 0.5 };
+    @memset(values, 0.25);
+    for ([_]bool{ true, false }, 0..) |sparse, i| {
+        const off = i * 4;
+        @memcpy(values[off..][0..3], x[0..3]);
+        values[off + 3] = @floatCast(try klProbe(ops, values[off..][0..3], sparse));
+    }
+    try ops.rmsNormFwd(&x, &w, values[8..14], values[14..16], 2, 3, 0.01);
+    try ops.rmsNormBwd(&x, &w, values[14..16], &dy, values[16..22], values[22..25], 2, 3);
+    try ops.clampedSwigluFwd(&x, &dy, values[25..31], 1);
+    try ops.clampedSwigluBwd(&x, &dy, &x, values[31..37], values[37..43], 1);
+    @memcpy(values[43..49], &x);
+    try ops.ropeRotate(values[43..49], &.{ 0.8, 0.6 }, &.{ 0.6, -0.8 }, 1, 3, 2, false);
+    const f = Fold{ .base = &x, .delta = &dy, .scales = &.{ 0.75, 1.5 }, .ids = &.{ 1, 0 }, .keep = &.{ 1, 0 } };
+    try ops.foldGroupScales(f, values[49..55]);
+    try ops.expertGradFold(f, &dy, values[55..61], values[61..63]);
+    values[63 + 29] = 2;
+    try ops.hadamard128(values[63..191], 1, 128);
+}
+
+fn linearParity(ops: *Ops, values: []f32) !void {
+    const a = try testing.allocator.alloc(f32, 2 * 128 * 256);
+    defer testing.allocator.free(a);
+    @memset(a, 0);
+    for (0..256) |i| a[i * 256 + (i * 3) % 256] = if (i < 128) 0.5 else -0.25;
+    var x: [256]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) / 16;
+    const u: [256]f32 = @splat(0.75);
+    const v: [512]f32 = @splat(1.25);
+    const y = values[0..512];
+    const z = values[512..1024];
+    @memset(values, 0.125);
+    try ops.stqGroupedLinearFwd(&x, a, &u, &v, y, z, 1, 2, 128, 256);
+    try ops.stqGroupedLinearBwd(&x, z, a, &u, &v, y, values[1024..1280], values[1280..1536], values[1536..2048], 1, 2, 128, 256);
+}
+
+test "tune_gpu: direct Metal primitive and grouped NT parity" {
+    try metal_ctx.requireGpu();
+    var ctx = try metal_ctx.Ctx.init(testing.allocator);
+    defer ctx.deinit();
+    var gpu = try Ops.init(testing.allocator, &ctx);
+    defer gpu.deinit();
+    var cpu = try Ops.init(testing.allocator, null);
+    defer cpu.deinit();
+    try exactCases(&gpu);
+    try decodeCases(&gpu);
+    var a: [2048]f32 = undefined;
+    var b: [2048]f32 = undefined;
+    try parity(&cpu, &a);
+    try parity(&gpu, &b);
+    for (a[0..191], b[0..191]) |expected, actual| try testing.expectApproxEqAbs(expected, actual, 1e-5);
+    try linearParity(&cpu, &a);
+    try linearParity(&gpu, &b);
+    for (a, b) |expected, actual| try testing.expectApproxEqAbs(expected, actual, 1e-5);
 }

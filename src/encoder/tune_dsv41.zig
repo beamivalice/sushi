@@ -6,9 +6,2021 @@
 const std = @import("std");
 const types = @import("tune_types.zig");
 
-pub fn open(a: std.mem.Allocator, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
-    _ = a;
-    _ = io;
-    _ = cfg;
-    return error.NotImplemented;
+const host = @import("mlx_host");
+const Config = host.dsv41_config.Config;
+const eng = host.dsv41_engram;
+const st = @import("safetensors.zig");
+const format = @import("sushi_exl3").format;
+const Ops = @import("tune_ops.zig").Ops;
+const metal = @import("metal_ctx.zig");
+const Bytes = []const u8;
+const Buf = types.ParamBuf;
+const Arena = std.heap.ArenaAllocator;
+const GiB = 1 << 30;
+
+fn eq(x: Bytes, y: Bytes) bool {
+    return std.mem.eql(u8, x, y);
+}
+fn fl(i: usize) f32 {
+    return @floatFromInt(i);
+}
+fn zeros(a: A, n: usize) ![]f32 {
+    const v = try a.alloc(f32, n);
+    @memset(v, 0);
+    return v;
+}
+fn bf(v: u16) f32 {
+    return @bitCast(@as(u32, v) << 16);
+}
+fn roundB(v: f32) f32 {
+    return bf(pack.bf16FromF32(v));
+}
+fn half(v: f32) f32 {
+    return @floatCast(@as(f16, @floatCast(v)));
+}
+fn fp8(v: u8) f32 {
+    const e = (v >> 3) & 15;
+    const mag = fl((v & 7) + @as(usize, if (e == 0) 0 else 8)) * @exp2(fl(@max(e, 1)) - 10);
+    return if (v >= 128) -mag else mag;
+}
+fn size(shape: []const usize) !usize {
+    var n: usize = 1;
+    for (shape) |d| {
+        if (d == 0) return error.ShapeMismatch;
+        n = try std.math.mul(usize, n, d);
+    }
+    return n;
+}
+const Shard = struct { file: std.Io.File, len: usize, tuned: bool = false };
+const Tensor = struct {
+    name: Bytes,
+    dt: Bytes,
+    shape: []const usize,
+    shard: *Shard,
+    offset: u64,
+    len: usize,
+    raw: ?Bytes = null,
+    fn check(t: *Tensor, dt: Bytes, shape: []const usize) !void {
+        if (!eq(t.dt, dt)) return error.DtypeMismatch;
+        if (!std.mem.eql(usize, t.shape, shape)) return error.ShapeMismatch;
+        const width: usize = if (eq(dt, "F32") or eq(dt, "U32")) 4 else if (eq(dt, "BF16") or eq(dt, "F16") or eq(dt, "U16")) 2 else 1;
+        if (try std.math.mul(usize, try size(shape), width) != t.len) return error.ShapeMismatch;
+    }
+    fn read(t: *Tensor, a: A, io: std.Io, offset: usize, len: usize) !Bytes {
+        if (t.raw) |raw| return raw[offset..][0..len];
+        const buf = try a.alignedAlloc(u8, .@"4", len);
+        errdefer a.free(buf);
+        try pack.readAllChunked(t.shard.file, io, buf, t.offset + offset, pack.read_chunk);
+        return buf;
+    }
+    fn pin(t: *Tensor, m: *Model) !Bytes {
+        t.raw = try t.read(m.alloc(), m.io, 0, t.len);
+        return t.raw.?;
+    }
+    fn at(t: *const Tensor, i: usize) f32 {
+        const raw = t.raw.?;
+        if (eq(t.dt, "F32")) return @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+        const v = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+        return if (eq(t.dt, "F16")) format.f16BitsToF32(v) else bf(v);
+    }
+};
+const Index = std.StringHashMapUnmanaged(*Tensor);
+fn indexFiles(m: *Model, dir: std.Io.Dir, teacher: bool) !Index {
+    const a = m.alloc();
+    var tmp = Arena.init(m.a);
+    defer tmp.deinit();
+    const ta = tmp.allocator();
+    const bytes = try dir.readFileAlloc(m.io, "model.safetensors.index.json", ta, .limited(128 << 20));
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, ta, bytes, .{});
+    if (json != .object) return error.InvalidIndex;
+    const map = json.object.get("weight_map") orelse return error.InvalidIndex;
+    if (map != .object) return error.InvalidIndex;
+    var index: Index = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var it = map.object.iterator();
+    while (it.next()) |item| {
+        if (teacher and !eq(item.key_ptr.*, "head.weight")) continue;
+        if (item.value_ptr.* != .string) return error.InvalidIndex;
+        const name = item.value_ptr.string;
+        if (!eq(std.fs.path.basename(name), name) or !std.mem.endsWith(u8, name, ".safetensors")) return error.InvalidIndex;
+        if ((try seen.getOrPut(ta, name)).found_existing) continue;
+        const shard = try a.create(Shard);
+        try m.shards.ensureUnusedCapacity(a, 1);
+        shard.* = .{ .file = try dir.openFile(m.io, name, .{}), .len = 0 };
+        m.shards.appendAssumeCapacity(shard);
+        shard.len = try shard.file.length(m.io);
+        if (shard.len < 8) return error.TruncatedSafetensors;
+        // Only the header is touched. Keep offsets, never slices into this mapping.
+        const view = try std.posix.mmap(null, shard.len, .{ .READ = true }, .{ .TYPE = .SHARED }, shard.file.handle, 0);
+        defer std.posix.munmap(view);
+        if (std.mem.readInt(u64, view[0..8], .little) > 128 << 20) return error.InvalidIndex;
+        var file = try st.parse(m.a, view);
+        defer file.deinit(m.a);
+        var ti = file.tensors.iterator();
+        while (ti.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (teacher and !eq(k, "head.weight")) continue;
+            const owner = map.object.get(k) orelse continue;
+            if (owner != .string or !eq(owner.string, name)) continue;
+            const v = entry.value_ptr.*;
+            const t = try a.create(Tensor);
+            t.* = .{ .name = try a.dupe(u8, k), .dt = try a.dupe(u8, v.dtype), .shape = try a.dupe(usize, v.shape), .shard = shard, .offset = @intFromPtr(v.bytes.ptr) - @intFromPtr(view.ptr), .len = v.bytes.len };
+            try index.put(a, t.name, t);
+        }
+    }
+    return index;
+}
+
+const Weight = struct {
+    t: *Tensor,
+    param: ?usize = null,
+    offset: usize = 0,
+    group: ?usize = null,
+    gi: usize = 0,
+    first: usize = 0,
+    width: usize = 0,
+    unit: usize,
+    fn coverage(w: Weight, m: *Model, i: usize) f32 {
+        return if (w.width == 0) 1 else m.keep[w.unit * m.c.experts + w.first + i / w.width];
+    }
+    fn unfolded(w: Weight, m: *Model, p: []const Buf, i: usize) f32 {
+        const b = w.t.at(i);
+        const idx = w.param orelse return b;
+        if (w.coverage(m, i) == 0) return b;
+        const delta = p[idx].data[w.offset + i];
+        return if (m.specs.items[idx].group == .router) b + delta else b * (1 + delta);
+    }
+    fn value(w: Weight, m: *Model, p: []const Buf, i: usize) f32 {
+        var v = w.unfolded(m, p, i);
+        if (w.group) |idx| v *= p[idx].data[w.gi];
+        if (m.smooth) return v;
+        if (eq(w.t.dt, "F16")) return half(v);
+        if (eq(w.t.dt, "BF16")) return roundB(v);
+        return v;
+    }
+};
+const Bank = struct {
+    input: usize,
+    output: usize,
+    groups: usize,
+    dense: []const f32 = &.{},
+    codes: ?*Tensor = null,
+    full_precision: bool = false,
+    cached: ?[]f32 = null,
+    dec: format.Decode = undefined,
+    su: Weight = undefined,
+    sv: Weight = undefined,
+    fn decode(b: Bank, m: *Model, a: A, g: usize) ![]f32 {
+        if (b.cached) |inner| return inner;
+        const t = b.codes.?;
+        const bytes = t.len / b.groups;
+        const start = if (t.raw == null) std.Io.Timestamp.now(m.io, .awake) else null;
+        const raw = try t.read(a, m.io, g * bytes, bytes);
+        if (start) |then| m.codes_wait_s += elapsed(m.io, then);
+        const words = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(raw)));
+        const n = t.shape[t.shape.len - 1];
+        const rate = format.kFromPackedDim(n).?;
+        const y = try a.alloc(f32, b.input * b.output);
+        const ot = b.output / 16;
+        const it = b.input / 16;
+        for (0..it) |i| for (0..ot) |j| {
+            const tile = if (t.shape.len == 5) (j / 2 * it + i) * 2 + j % 2 else i * ot + j;
+            var decoded: [256]u16 = undefined;
+            format.decodeTile(words[tile * n ..][0..n], rate, b.dec, &decoded);
+            for (0..16) |r| format.f16BitsSliceToF32(decoded[16 * r ..][0..16], y[(16 * i + r) * b.output + 16 * j ..][0..16]);
+        };
+        return y;
+    }
+};
+const HC = struct { matrix: []const f32, scale: Weight, base: Weight };
+const Group = struct { first: usize, n: usize, banks: [3]Bank };
+const Layer = struct {
+    norms: [2]Weight,
+    hc: [2]HC,
+    sink: Weight,
+    qn: Weight,
+    kn: Weight,
+    qa: Bank,
+    qb: Bank,
+    kv: Bank,
+    oa: Bank,
+    ob: Bank,
+    cn: Weight = undefined,
+    ckv: Bank = undefined,
+    cgate: Bank = undefined,
+    iq: Bank = undefined,
+    ik: Bank = undefined,
+    ip: Bank = undefined,
+    ikn: Weight = undefined,
+    router: Weight,
+    bias: []const f32,
+    shared: [3]Bank,
+    groups: []Group,
+    en: ?Bank = null,
+    qk: []f32 = &.{},
+};
+const Model = struct {
+    a: A,
+    io: std.Io,
+    arena: Arena,
+    c: Config,
+    // Test the continuous function differentiated by straight-through rounding.
+    smooth: bool = false,
+    mask: types.GroupMask,
+    ops: Ops,
+    ctx: ?*metal.Ctx = null,
+    index: Index = .empty,
+    shards: std.ArrayList(*Shard) = .empty,
+    specs: std.ArrayList(types.ParamSpec) = .empty,
+    weights: std.ArrayList(Weight) = .empty,
+    layers: []Layer = undefined,
+    keep: []f32 = undefined,
+    embed: *Tensor = undefined,
+    scales: ?*Tensor = null,
+    biases: *Tensor = undefined,
+    bits: usize = 0,
+    teacher: []f32 = undefined,
+    sha: [32]u8 = undefined,
+    final: Weight = undefined,
+    head: Bank = undefined,
+    tables: std.ArrayList(eng.Table) = .empty,
+    hash: eng.Hash = undefined,
+    token_map: []u32 = &.{},
+    codes_wait_s: f64 = 0,
+    fn alloc(m: *Model) A {
+        return m.arena.allocator();
+    }
+    fn tensor(m: *Model, key: Bytes) !*Tensor {
+        return m.index.get(key) orelse error.MissingTensor;
+    }
+    fn name(m: *Model, l: usize, s: Bytes) !Bytes {
+        return if (l == m.c.layers) s else fmt(m.alloc(), "layers.{d}.{s}", .{ l, s });
+    }
+    fn spec(m: *Model, l: usize, key: Bytes, name_: Bytes, group: types.ParamGroup, kind: types.ParamKind, shape: []const usize) !?usize {
+        if (!m.mask.includes(group)) return null;
+        var spec_: types.ParamSpec = .{ .unit_idx = @intCast(l), .key = key, .tensor_name = name_, .group = group, .kind = kind, .ndim = @intCast(shape.len), .numel = try size(shape) };
+        @memcpy(spec_.shape[0..shape.len], shape);
+        try m.specs.append(m.alloc(), spec_);
+        return m.specs.items.len - 1;
+    }
+    fn track(m: *Model, w: Weight) !Weight {
+        if (w.param != null or w.group != null) {
+            w.t.shard.tuned = true;
+            try m.weights.append(m.alloc(), w);
+        }
+        return w;
+    }
+    fn weight(m: *Model, l: usize, key: Bytes, name_: Bytes, shape: []const usize) !Weight {
+        const t = try m.tensor(name_);
+        if (key[0] == '_') {
+            try t.check(if (eq(key, "_")) "BF16" else "F16", shape);
+            _ = try t.pin(m);
+            return .{ .unit = l, .t = t };
+        }
+        const kind: types.ParamKind = switch (key[0]) {
+            'b' => .rel_f16_scale,
+            'n' => .rel_bf16_norm,
+            'r' => if (eq(t.dt, "F32")) .add_f32_router else .add_bf16_router,
+            else => .rel_f32,
+        };
+        try t.check(switch (kind) {
+            .rel_f16_scale => "F16",
+            .rel_bf16_norm, .add_bf16_router => "BF16",
+            else => "F32",
+        }, shape);
+        _ = try t.pin(m);
+        const group: types.ParamGroup = switch (key[0]) {
+            'b' => .banks,
+            'h' => .hc,
+            'r' => .router,
+            else => .norms,
+        };
+        return m.track(.{ .unit = l, .t = t, .param = try m.spec(l, key, t.name, group, kind, shape) });
+    }
+    fn dense(m: *Model, name_: Bytes, shape: []const usize) ![]f32 {
+        const t = try m.tensor(name_);
+        try t.check(t.dt, shape);
+        const y = try m.alloc().alloc(f32, try size(shape));
+        const raw = try t.read(m.a, m.io, 0, t.len);
+        defer if (t.raw == null) m.a.free(@as([]align(4) const u8, @alignCast(raw)));
+        if (eq(t.dt, "F8_E4M3") or eq(t.dt, "F8_E4M3FN")) {
+            if (shape.len != 2 or !std.mem.endsWith(u8, name_, ".weight")) return error.DtypeMismatch;
+            const scales = try m.tensor(try fmt(m.alloc(), "{s}.scale", .{name_[0 .. name_.len - 7]}));
+            const cols = (shape[1] + 31) / 32;
+            try scales.check("F8_E8M0", &.{ (shape[0] + 31) / 32, cols });
+            const s = try scales.pin(m);
+            for (y, raw, 0..) |*v, x, i| v.* = fp8(x) * @exp2(fl(s[i / shape[1] / 32 * cols + i % shape[1] / 32]) - 127);
+        } else {
+            if (!eq(t.dt, "BF16") and !eq(t.dt, "F16") and !eq(t.dt, "F32")) return error.DtypeMismatch;
+            var tmp = t.*;
+            tmp.raw = raw;
+            for (y, 0..) |*v, i| v.* = tmp.at(i);
+        }
+        return y;
+    }
+    fn bank(m: *Model, l: usize, key: Bytes, s: Bytes, input: usize, output: usize, groups: usize) !Bank {
+        const a = m.alloc();
+        const base = try m.name(l, s);
+        var b = Bank{ .input = input, .output = output, .groups = groups };
+        if (m.index.get(try fmt(a, "{s}.trellis", .{base}))) |t| {
+            b.codes = t;
+            b.dec = m.c.trunk_dec orelse return error.MissingTrunkQuant;
+            try validateCodes(b, groups != 1);
+            _ = try t.pin(m);
+            inline for (.{ "suh", "svh" }, 0..) |suffix, i| {
+                const d = if (i == 0) input else output;
+                const w = try m.weight(l, try fmt(a, "{s}.{s}", .{ key, suffix }), try fmt(a, "{s}.{s}", .{ base, suffix }), if (groups == 1) &.{d} else &.{ groups, d });
+                if (i == 0) b.su = w else b.sv = w;
+            }
+        } else b.dense = try m.dense(try fmt(a, "{s}.weight", .{base}), &.{ groups * output, input });
+        return b;
+    }
+    fn validateCodes(b: Bank, grouped: bool) !void {
+        const t = b.codes.?;
+        if (t.shape.len == 0 or b.input % 128 != 0 or b.output % 128 != 0) return error.ShapeMismatch;
+        const n = t.shape[t.shape.len - 1];
+        const rate = format.kFromPackedDim(n) orelse return error.InvalidRate;
+        if (b.dec.codebook.pair(rate) == null and b.dec.hashMask(rate) == null) return error.InvalidRate;
+        const it = b.input / 16;
+        const ot = b.output / 16;
+        if (std.mem.endsWith(u8, t.name, ".trellis_pm")) try t.check("U16", &.{ b.groups, ot / 2, it, 2, n }) else try t.check("U16", if (grouped) &.{ b.groups, it, ot, n } else &.{ it, ot, n });
+    }
+
+    fn code(m: *Model, base: Bytes) !?*Tensor {
+        for ([_][]const u8{ ".trellis_pm", ".trellis" }) |s| if (m.index.get(try fmt(m.alloc(), "{s}{s}", .{ base, s }))) |t| return t;
+        return null;
+    }
+    fn experts(m: *Model, l: usize, budget: *usize) ![]Group {
+        const a = m.alloc();
+        const c = m.c;
+        const dec = c.expert_dec orelse return error.MissingExpertQuant;
+        if (dec.codebook != .pair1) return error.UnsupportedCodebook;
+        var gs: std.ArrayList(Group) = .empty;
+        var total: usize = 0;
+        var bytes: usize = 0;
+        var bases: [3]Bytes = undefined;
+        for (projections, 0..) |p, i| bases[i] = try fmt(a, "model.layers.{d}.mlp.switch_mlp.{s}_proj", .{ l, p });
+        const plain = try m.code(bases[0]) != null;
+        while (total < c.experts) {
+            const gi = gs.items.len;
+            var group = Group{ .n = 0, .first = total, .banks = undefined };
+            for (bases, 0..) |base, i| {
+                const prefix = if (plain) base else try fmt(a, "{s}.g{d}", .{ base, gi });
+                const t = (try m.code(prefix)) orelse return error.MissingCodes;
+                if (t.shape.len < 4 or t.shape[0] == 0 or t.shape[0] > c.experts - total) return error.ShapeMismatch;
+                if (i == 0) group.n = t.shape[0];
+                var b = Bank{ .input = if (i == 2) c.moe_inter else c.dim, .output = if (i == 2) c.dim else c.moe_inter, .groups = group.n, .codes = t, .dec = dec };
+                try validateCodes(b, true);
+                bytes = try std.math.add(usize, bytes, t.len);
+                inline for (.{ "suh", "svh" }, 0..) |s, j| {
+                    const d = if (j == 0) b.input else b.output;
+                    const stored = try m.tensor(try fmt(a, "{s}.{s}", .{ prefix, s }));
+                    try stored.check("F16", &.{ group.n, d });
+                    _ = try stored.pin(m);
+                    const w = Weight{ .t = stored, .unit = l, .offset = total * d, .first = total, .width = d, .gi = gi };
+                    if (j == 0) b.su = w else b.sv = w;
+                }
+                group.banks[i] = b;
+            }
+            total += group.n;
+            try gs.append(a, group);
+            if (plain and total != c.experts) return error.ShapeMismatch;
+        }
+        for (bases) |base| {
+            const extra = try fmt(a, "{s}.g{d}", .{ base, if (plain) 0 else gs.items.len });
+            if (try m.code(extra) != null) return error.InconsistentExpertGroups;
+        }
+        for (bases, projections, 0..) |base, p, i| {
+            const idx = try m.spec(l, try fmt(a, "g.{s}", .{p}), try fmt(a, "{s}.svh", .{base}), .group_scales, .abs_f32_group_scale, &.{gs.items.len});
+            for (gs.items) |*g| g.banks[i].sv.group = idx;
+        }
+        for (bases, projections, 0..) |base, p, i| {
+            inline for (.{ "suh", "svh" }, 0..) |s, j| {
+                const d = if (j == 0) gs.items[0].banks[i].input else gs.items[0].banks[i].output;
+                const idx = try m.spec(l, try fmt(a, "e.{s}.{s}", .{ p, s }), try fmt(a, "{s}.{s}", .{ base, s }), .experts, .rel_f16_scale, &.{ c.experts, d });
+                for (gs.items) |*g| {
+                    const w = if (j == 0) &g.banks[i].su else &g.banks[i].sv;
+                    w.param = idx;
+                    _ = try m.track(w.*);
+                }
+            }
+        }
+        if (bytes <= budget.*) {
+            for (gs.items) |g| for (g.banks) |b| {
+                _ = try b.codes.?.pin(m);
+            };
+            budget.* -= bytes;
+        } else budget.* = 0;
+        return gs.items;
+    }
+    fn loadLayer(m: *Model, l: usize, budget: *usize) !Layer {
+        const c = m.c;
+        const d: usize = c.dim;
+        const hd: usize = c.head_dim;
+        const q = hd * c.heads;
+        var x: Layer = undefined;
+        x.en = null;
+        x.qk = &.{};
+        inline for (.{ "attn", "ffn" }, 0..) |part, i| x.norms[i] = try m.weight(l, "n." ++ part ++ "_norm", try m.name(l, part ++ "_norm.weight"), &.{d});
+        inline for (.{ "attn", "ffn" }, 0..) |part, i| {
+            const prefix = "hc_" ++ part ++ "_";
+            x.hc[i] = .{ .matrix = try m.dense(try m.name(l, prefix ++ "fn"), &.{ 24, 4 * d }), .scale = try m.weight(l, "h." ++ part ++ ".scale", try m.name(l, prefix ++ "scale"), &.{3}), .base = try m.weight(l, "h." ++ part ++ ".base", try m.name(l, prefix ++ "base"), &.{24}) };
+        }
+        x.sink = try m.weight(l, "s.sink", try m.name(l, "attn.attn_sink"), &.{c.heads});
+        x.qn = try m.weight(l, "n.q_norm", try m.name(l, "attn.q_norm.weight"), &.{c.q_lora});
+        x.kn = try m.weight(l, "n.kv_norm", try m.name(l, "attn.kv_norm.weight"), &.{hd});
+        x.qa = try m.bank(l, "b.wq_a", "attn.wq_a", d, c.q_lora, 1);
+        x.qb = try m.bank(l, "b.wq_b", "attn.wq_b", c.q_lora, q, 1);
+        x.kv = try m.bank(l, "b.wkv", "attn.wkv", d, hd, 1);
+        x.oa = try m.bank(l, "b.wo_a", "attn.wo_a", q / c.o_groups, c.o_lora, c.o_groups);
+        x.ob = try m.bank(l, "b.wo_b", "attn.wo_b", @as(usize, c.o_lora) * c.o_groups, d, 1);
+        if (c.isKvSource(l)) {
+            x.cn = try m.weight(l, "n.c_norm", try m.name(l, "attn.compressor.norm.weight"), &.{hd});
+            x.ckv = try m.bank(l, "b.c_wkv", "attn.compressor.wkv", d, hd, 1);
+            if (c.ratios[l] > 1) {
+                x.cgate = try m.bank(l, "b.c_wgate", "attn.compressor.wgate", d, hd, 1);
+                x.ckv.full_precision = true;
+                x.cgate.full_precision = true;
+            }
+        }
+        if (c.isIndexSource(l)) {
+            if (c.index_head_dim < c.rope_dim) return error.ShapeMismatch;
+            x.iq = try m.bank(l, "_", "attn.indexer.wq_b", c.q_lora, @as(usize, c.index_heads) * c.index_head_dim, 1);
+            x.ip = try m.bank(l, "_", "attn.indexer.weights_proj", d, c.index_heads, 1);
+            if (c.isOwner(l)) {
+                x.ik = try m.bank(l, "_", "attn.indexer.wk", hd, c.index_head_dim, 1);
+                x.ikn = try m.weight(l, "_", try m.name(l, "attn.indexer.k_norm.weight"), &.{c.index_head_dim});
+            }
+        }
+        inline for (.{ "w1", "w2", "w3" }, 0..) |k, i| x.shared[i] = try m.bank(l, "b.shared_" ++ k, "ffn.shared_experts." ++ k, if (i == 1) c.moe_inter else d, if (i == 1) d else c.moe_inter, 1);
+        for (c.engram.layers[0..c.engram.n]) |id| if (l == id) {
+            x.en = try m.bank(l, "b.eng_wkv", "engram.wkv", @as(usize, m.hash.cols()) * c.engram.head_dim, 5 * d, 1);
+            x.qk = try m.dense(try m.name(l, "engram.q_weight"), &.{ 4, d });
+            const k = try m.dense(try m.name(l, "engram.k_weight"), &.{ 4, d });
+            for (x.qk, k) |*v, u| v.* *= u;
+        };
+        x.router = try m.weight(l, "r.weight", try m.name(l, "ffn.gate.weight"), &.{ c.experts, d });
+        x.bias = try m.dense(try m.name(l, "ffn.gate.bias"), &.{c.experts});
+        x.groups = try m.experts(l, budget);
+        return x;
+    }
+    fn destroy(m: *Model) void {
+        for (m.tables.items) |*t| t.close();
+        for (m.shards.items) |s| s.file.close(m.io);
+        m.ops.deinit();
+        if (m.ctx) |ctx| ctx.deinit();
+        m.arena.deinit();
+        m.a.destroy(m);
+    }
+};
+
+pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
+    var dir = try std.Io.Dir.cwd().openDir(io, cfg.pack_dir, .{});
+    defer dir.close(io);
+    const raw = try dir.readFileAlloc(io, "config.json", a, .limited(4 << 20));
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidConfig;
+    const root = parsed.value.object;
+    const text = root.get("text_config") orelse return error.InvalidConfig;
+    if (text != .object) return error.InvalidConfig;
+    if (root.get("model_type")) |ty| if (ty != .string or !eq(ty.string, "deepseek_v41")) return error.InvalidConfig;
+    // parseText is a fixture helper backed by std.testing.allocator.
+    const c = if (@import("builtin").is_test) try host.dsv41_config.parseText(raw) else try host.dsv41_config.parse(text.object, root);
+    for (0..c.layers) |l| {
+        if (c.ratios[l] == 0) continue;
+        if (c.ratios[l] != c.ratios[c.latest(l, Config.isKvSource)] or c.ratios[l] != c.ratios[c.latest(l, Config.isIndexSource)] or c.ratios[l] != c.ratios[c.latest(l, Config.isOwner)]) return error.IndexShapeMismatch;
+    }
+    const m = try a.create(Model);
+    m.* = .{ .a = a, .arena = Arena.init(a), .io = io, .c = c, .mask = cfg.groups, .ops = undefined };
+    const ma = m.alloc();
+    {
+        errdefer {
+            m.arena.deinit();
+            a.destroy(m);
+        }
+        if (!cfg.force_cpu and cfg.mode != .preflight and cfg.mode != .write) {
+            const ctx = try ma.create(metal.Ctx);
+            ctx.* = try metal.Ctx.init(a);
+            m.ctx = ctx;
+        }
+        errdefer if (m.ctx) |ctx| ctx.deinit();
+        m.ops = try Ops.init(a, m.ctx);
+    }
+    errdefer m.destroy();
+    m.index = try indexFiles(m, dir, false);
+    var source = try std.Io.Dir.cwd().openDir(io, cfg.source_dir, .{});
+    defer source.close(io);
+    const teacher = try indexFiles(m, source, true);
+    const head = teacher.get("head.weight") orelse return error.MissingTeacherHead;
+    try head.check("BF16", &.{ c.vocab, c.dim });
+    {
+        const bytes = try head.read(a, io, 0, head.len);
+        defer a.free(@as([]align(4) const u8, @alignCast(bytes)));
+        std.crypto.hash.sha2.Sha256.hash(bytes, &m.sha, .{});
+        m.teacher = try ma.alloc(f32, bytes.len / 2);
+        for (m.teacher, std.mem.bytesAsSlice(u16, bytes)) |*v, u| v.* = bf(u);
+    }
+    m.embed = try m.tensor("embed.weight");
+    if (m.index.contains("embed.scales") or m.index.contains("embed.biases")) {
+        const s = try m.tensor("embed.scales");
+        const b = try m.tensor("embed.biases");
+        if (s.shape.len != 2 or m.embed.shape.len != 2 or s.shape[1] == 0 or c.dim % s.shape[1] != 0) return error.ShapeMismatch;
+        switch (c.dim / s.shape[1]) {
+            32, 64, 128 => {},
+            else => return error.ShapeMismatch,
+        }
+        m.bits = (try std.math.mul(usize, m.embed.shape[1], 32)) / c.dim;
+        if (m.bits != 4 and m.bits != 8) return error.ShapeMismatch;
+        try m.embed.check("U32", &.{ c.vocab, c.dim * m.bits / 32 });
+        try s.check("BF16", &.{ c.vocab, s.shape[1] });
+        try b.check("BF16", s.shape);
+        _ = try s.pin(m);
+        _ = try b.pin(m);
+        m.scales = s;
+        m.biases = b;
+    } else try m.embed.check("BF16", &.{ c.vocab, c.dim });
+    _ = try m.embed.pin(m);
+    const e = c.engram;
+    if (e.n != 0) {
+        if (e.pad_id >= c.vocab) return error.InvalidConfig;
+        m.token_map = try eng.loadTokenMap(ma, cfg.pack_dir, c.vocab, e.compressed_vocab);
+        m.hash = try eng.Hash.init(e, m.token_map[e.pad_id]);
+        try m.tables.ensureTotalCapacity(ma, e.n);
+        for (0..e.n) |i| m.tables.appendAssumeCapacity(try eng.openTable(a, cfg.pack_dir, e.layers[i], e.rows[i], e.head_dim));
+    }
+    var budget: usize = if (cfg.resident_codes_gb) |gb| blk: {
+        if (!(gb >= 0 and gb < 0x1p34)) return error.InvalidBudget;
+        break :blk @intFromFloat(gb * GiB);
+    } else if (m.ctx != null) host.metal.Device.recommendedMaxWorkingSetSize() -| 60 * GiB else 0;
+    m.keep = try ma.alloc(f32, @as(usize, c.layers) * c.experts);
+    @memset(m.keep, 1);
+    m.layers = try ma.alloc(Layer, c.layers);
+    for (m.layers, 0..) |*layer, l| layer.* = try m.loadLayer(l, &budget);
+    m.final = try m.weight(c.layers, "n.final", "norm.weight", &.{c.dim});
+    m.head = try m.bank(c.layers, "b.head", "head", c.dim, c.vocab, 1);
+    if (m.head.codes != null and cfg.mode != .preflight and cfg.mode != .write) m.head.cached = try m.head.decode(m, ma, 0);
+    return .{ .ptr = m, .vtable = &vtable };
+}
+
+const V = struct {
+    x: []f32 = &.{},
+    g: []f32 = &.{},
+    fn sub(v: V, start: usize, n: usize) V {
+        return .{ .x = v.x[start..][0..n], .g = if (v.g.len == 0) &.{} else v.g[start..][0..n] };
+    }
+    fn row(v: V, i: usize, d: usize) V {
+        return v.sub(i * d, d);
+    }
+    fn make(a: A, n: usize, grad: bool) !V {
+        return .{ .x = try zeros(a, n), .g = if (grad) try zeros(a, n) else &.{} };
+    }
+    fn copy(v: V, a: A) !V {
+        return .{ .x = try a.dupe(f32, v.x) };
+    }
+};
+fn axpy(y: []f32, x: []const f32, s: f32) void {
+    for (y, x) |*v, u| v.* += u * s;
+}
+fn dot(x: []const f32, y: []const f32) f32 {
+    var sum: f32 = 0;
+    for (x, y) |v, u| sum += v * u;
+    return sum;
+}
+fn scale(x: []f32, s: f32) void {
+    for (x) |*v| v.* *= s;
+}
+fn sigmoid(x: f32) f32 {
+    return 1 / (1 + @exp(-x));
+}
+fn softmax(x: []f32) void {
+    const max = std.mem.max(f32, x);
+    var sum: f32 = 0;
+    for (x) |*v| {
+        v.* = @exp(v.* - max);
+        sum += v.*;
+    }
+    scale(x, 1 / sum);
+}
+
+// Each replay owns one short-lived tape. Expert sub-tapes are consumed one at a time.
+const Pull = struct { ctx: *anyopaque, run: *const fn (*anyopaque, *Tape) anyerror!void };
+const Tape = struct {
+    a: A,
+    m: *Model,
+    p: []const Buf,
+    grads: ?[]Buf = null,
+    pulls: std.ArrayList(Pull) = .empty,
+    fn record(t: *Tape, op: anytype) !void {
+        if (t.grads == null) return;
+        const T = @TypeOf(op);
+        const ctx = try t.a.create(T);
+        ctx.* = op;
+        try t.pulls.append(t.a, .{ .ctx = ctx, .run = struct {
+            fn run(ptr: *anyopaque, tape: *Tape) !void {
+                const data: *T = @ptrCast(@alignCast(ptr));
+                try data.back(tape);
+            }
+        }.run });
+    }
+    fn reverse(t: *Tape) !void {
+        while (t.pulls.pop()) |p| try p.run(p.ctx, t);
+    }
+    fn make(t: *Tape, n: usize) !V {
+        return V.make(t.a, n, t.grads != null);
+    }
+    fn act(t: *Tape, v: V) V {
+        if (t.m.smooth) return v;
+        for (v.x) |*x| x.* = roundB(x.*);
+        return v;
+    }
+    fn read(t: *Tape, w: Weight, start: usize, n: usize) !V {
+        const v = try t.make(n);
+        for (v.x, 0..) |*x, i| x.* = w.value(t.m, t.p, start + i);
+        try t.record(Leaf{ .w = w, .start = start, .v = v });
+        return v;
+    }
+    fn norm(t: *Tape, x: V, w: Weight) !V {
+        const d = w.t.shape[0];
+        const weight = try t.read(w, 0, d);
+        const y = try t.make(x.x.len);
+        const inv = try t.a.alloc(f32, x.x.len / d);
+        try t.m.ops.rmsNormFwd(x.x, weight.x, y.x, inv, inv.len, d, t.m.c.eps);
+        try t.record(Norm{ .x = x, .w = weight, .y = y, .inv = inv });
+        return t.act(y);
+    }
+    fn project(t: *Tape, x: V, b: Bank) !V {
+        if (b.groups == 1) return t.linear(x, b, 0);
+        const n = x.x.len / (b.groups * b.input);
+        const y = try t.make(n * b.groups * b.output);
+        for (0..b.groups) |g| {
+            const part = try t.make(n * b.input);
+            for (0..n) |r| @memcpy(part.row(r, b.input).x, x.row(r * b.groups + g, b.input).x);
+            try t.record(Interleave{ .full = x, .part = part, .d = b.input, .groups = b.groups, .g = g, .gather = true });
+            const out = try t.linear(part, b, g);
+            for (0..n) |r| @memcpy(y.row(r * b.groups + g, b.output).x, out.row(r, b.output).x);
+            try t.record(Interleave{ .full = y, .part = out, .d = b.output, .groups = b.groups, .g = g, .gather = false });
+        }
+        return y;
+    }
+    fn linear(t: *Tape, x: V, b: Bank, g: usize) !V {
+        const n = x.x.len / b.input;
+        const y = try t.make(n * b.output);
+        if (b.codes == null) {
+            const w = b.dense[g * b.input * b.output ..][0 .. b.input * b.output];
+            try matmul(x.x, w, y.x, n, b.input, b.output, true);
+            try t.record(Dense{ .x = x, .y = y, .w = w, .d = b.input });
+        } else {
+            const su = try t.read(b.su, g * b.input, b.input);
+            const sv = try t.read(b.sv, g * b.output, b.output);
+            const z = if (t.grads != null) try t.a.alloc(f32, y.x.len) else null;
+            var tmp = Arena.init(t.m.a);
+            defer tmp.deinit();
+            const inner = try b.decode(t.m, if (z != null) t.a else tmp.allocator(), g);
+            const narrow = !b.full_precision and !t.m.smooth;
+            if (narrow) {
+                const out = z orelse y.x;
+                try Linear.rounded(t, x.x, inner, su.x, out, b.output, false);
+                for (y.x, out, 0..) |*v, u, i| v.* = u * sv.x[i % b.output];
+            } else try t.m.ops.stqLinearFwd(x.x, inner, su.x, sv.x, y.x, z, n, b.input, b.output);
+            if (z) |saved| try t.record(Linear{ .x = x, .su = su, .sv = sv, .y = y, .z = saved, .inner = inner, .narrow = narrow });
+        }
+        return y;
+    }
+    fn swiglu(t: *Tape, gate: V, up: V) !V {
+        const y = try t.make(gate.x.len);
+        try t.m.ops.clampedSwigluFwd(gate.x, up.x, y.x, t.m.c.swiglu_limit);
+        try t.record(Swi{ .gate = gate, .up = up, .y = y });
+        return y;
+    }
+};
+const Leaf = struct {
+    w: Weight,
+    start: usize,
+    v: V,
+    fn back(op: Leaf, t: *Tape) !void {
+        const w = op.w;
+        for (op.v.g, op.start..) |g, i| {
+            if (w.group) |idx| t.grads.?[idx].data[w.gi] += g * w.unfolded(t.m, t.p, i);
+            if (w.param) |idx| {
+                const b = if (t.m.specs.items[idx].group == .router) 1 else w.t.at(i);
+                const k = if (w.group) |j| t.p[j].data[w.gi] else 1;
+                t.grads.?[idx].data[w.offset + i] += g * b * k * w.coverage(t.m, i);
+            }
+        }
+    }
+};
+const Norm = struct {
+    x: V,
+    w: V,
+    y: V,
+    inv: []f32,
+    fn back(o: Norm, t: *Tape) !void {
+        const dx = try t.m.a.alloc(f32, o.x.x.len);
+        defer t.m.a.free(dx);
+        try t.m.ops.rmsNormBwd(o.x.x, o.w.x, o.inv, o.y.g, dx, o.w.g, o.inv.len, o.w.x.len);
+        axpy(o.x.g, dx, 1);
+    }
+};
+const Interleave = struct {
+    full: V,
+    part: V,
+    d: usize,
+    groups: usize,
+    g: usize,
+    gather: bool,
+    fn back(o: Interleave, _: *Tape) !void {
+        for (0..o.part.x.len / o.d) |r| {
+            const f = o.full.row(r * o.groups + o.g, o.d).g;
+            const p = o.part.row(r, o.d).g;
+            if (o.gather) axpy(f, p, 1) else axpy(p, f, 1);
+        }
+    }
+};
+const Dense = struct {
+    x: V,
+    y: V,
+    w: []const f32,
+    d: usize,
+    fn back(o: Dense, _: *Tape) !void {
+        const width = o.w.len / o.d;
+        for (o.y.g, 0..) |g, i| axpy(o.x.row(i / width, o.d).g, o.w[i % width * o.d ..][0..o.d], g);
+    }
+};
+const Linear = struct {
+    x: V,
+    su: V,
+    sv: V,
+    y: V,
+    z: []f32,
+    inner: []f32,
+    narrow: bool,
+    // The base STQ op is full precision. The other banks round both sides of
+    // the inner product only, keeping Hadamards and scale reductions in f32.
+    fn rounded(t: *Tape, x: []const f32, inner: []const f32, s: []const f32, y: []f32, out: usize, transpose: bool) !void {
+        const n = x.len / s.len;
+        const buf = try t.m.a.alloc(f32, x.len);
+        defer t.m.a.free(buf);
+        for (buf, x, 0..) |*v, u, i| v.* = u * s[i % s.len];
+        try t.m.ops.hadamard128(buf, n, s.len);
+        for (buf) |*v| v.* = half(v.*);
+        try matmul(buf, inner, y, n, s.len, out, transpose);
+        for (y) |*v| v.* = half(v.*);
+        try t.m.ops.hadamard128(y, n, out);
+    }
+    fn back(o: Linear, t: *Tape) !void {
+        const dx = try t.m.a.alloc(f32, o.x.x.len);
+        defer t.m.a.free(dx);
+        if (o.narrow) {
+            for (o.y.g, o.z, 0..) |g, z, i| o.sv.g[i % o.sv.x.len] += g * z;
+            try rounded(t, o.y.g, o.inner, o.sv.x, dx, o.su.x.len, true);
+            for (dx, o.x.x, 0..) |*g, x, i| {
+                const j = i % o.su.x.len;
+                o.su.g[j] += g.* * x;
+                g.* *= o.su.x[j];
+            }
+        } else try t.m.ops.stqLinearBwd(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, o.x.x.len / o.su.x.len, o.su.x.len, o.sv.x.len);
+        axpy(o.x.g, dx, 1);
+    }
+};
+const Swi = struct {
+    gate: V,
+    up: V,
+    y: V,
+    fn back(o: Swi, t: *Tape) !void {
+        try t.m.ops.clampedSwigluBwd(o.gate.x, o.up.x, o.y.g, o.gate.g, o.up.g, t.m.c.swiglu_limit);
+    }
+};
+
+const Stream = struct { x: V, pre: V };
+const Collapse = struct {
+    s: Stream,
+    y: V,
+    fn run(t: *Tape, s: Stream) !V {
+        const d = t.m.c.dim;
+        const y = try t.make(s.x.x.len / 4);
+        for (s.pre.x, 0..) |p, i| axpy(y.row(i / 4, d).x, s.x.row(i, d).x, p);
+        try t.record(Collapse{ .s = s, .y = y });
+        return t.act(y);
+    }
+    fn back(o: Collapse, t: *Tape) !void {
+        const d = t.m.c.dim;
+        for (o.s.pre.x, 0..) |p, i| {
+            const dy = o.y.row(i / 4, d).g;
+            o.s.pre.g[i] += dot(dy, o.s.x.row(i, d).x);
+            axpy(o.s.x.row(i, d).g, dy, p);
+        }
+    }
+};
+const Expand = struct {
+    x: V,
+    y: V,
+    mix: V,
+    out: V,
+    fn run(t: *Tape, x: V, y: V, mix: V) !V {
+        const d = t.m.c.dim;
+        const out = try t.make(x.x.len);
+        for (0..x.x.len / d) |i| {
+            const r = i / 4;
+            const h = i % 4;
+            const m = mix.row(r, 24).x;
+            const z = out.row(i, d).x;
+            axpy(z, y.row(r, d).x, m[4 + h]);
+            for (0..4) |j| axpy(z, x.row(4 * r + j, d).x, m[8 + 4 * j + h]);
+        }
+        try t.record(Expand{ .x = x, .y = y, .mix = mix, .out = out });
+        return t.act(out);
+    }
+    fn back(o: Expand, t: *Tape) !void {
+        const d = t.m.c.dim;
+        for (0..o.x.x.len / d) |i| {
+            const r = i / 4;
+            const h = i % 4;
+            const m = o.mix.row(r, 24);
+            const g = o.out.row(i, d).g;
+            axpy(o.y.row(r, d).g, g, m.x[4 + h]);
+            m.g[4 + h] += dot(g, o.y.row(r, d).x);
+            for (0..4) |j| {
+                const x = o.x.row(4 * r + j, d);
+                axpy(x.g, g, m.x[8 + 4 * j + h]);
+                m.g[8 + 4 * j + h] += dot(g, x.x);
+            }
+        }
+    }
+};
+
+// Four streams are guaranteed by Config.parse. Recompute the small Sinkhorn history per row.
+const Mix = struct {
+    x: V,
+    sc: V,
+    base: V,
+    matrix: []const f32,
+    y: V,
+    pre: V,
+    fn run(t: *Tape, x: V, h: HC) !Mix {
+        const n = x.x.len / (4 * t.m.c.dim);
+        const o = Mix{ .x = x, .sc = try t.read(h.scale, 0, 3), .base = try t.read(h.base, 0, 24), .matrix = h.matrix, .y = try t.make(n * 24), .pre = try t.make(n * 4) };
+        o.apply(t.m.c, false);
+        try t.record(o);
+        return o;
+    }
+    fn back(o: Mix, t: *Tape) !void {
+        o.apply(t.m.c, true);
+    }
+    fn apply(o: Mix, c: Config, reverse: bool) void {
+        const d: usize = 4 * c.dim;
+        const steps = 2 * c.hc_iters;
+        var hist: [200][16]f32 = undefined;
+        var denom: [200][4]f32 = undefined;
+        for (0..o.pre.x.len / 4) |r| {
+            const x = o.x.row(r, d);
+            const inv = 1 / @sqrt(dot(x.x, x.x) / fl(d) + c.eps);
+            const y = o.y.row(r, 24);
+            var raw: [24]f32 = undefined;
+            for (&raw, 0..) |*v, i| {
+                v.* = dot(x.x, o.matrix[i * d ..][0..d]) * inv;
+                const a = v.* * o.sc.x[@min(i / 4, 2)] + o.base.x[i];
+                if (i < 4) {
+                    o.pre.x[4 * r + i] = sigmoid(a) + c.hc_eps;
+                } else if (i < 8) {
+                    y.x[i] = 2 * sigmoid(a);
+                } else hist[0][i - 8] = a;
+            }
+            for (0..4) |j| softmax(hist[0][4 * j ..][0..4]);
+            for (&hist[0]) |*v| v.* += c.hc_eps;
+            for (1..steps) |s| {
+                denom[s] = @splat(c.hc_eps);
+                for (hist[s - 1], 0..) |v, i| denom[s][if (s % 2 == 1) i % 4 else i / 4] += v;
+                for (&hist[s], 0..) |*v, i| v.* = hist[s - 1][i] / denom[s][if (s % 2 == 1) i % 4 else i / 4];
+            }
+            @memcpy(y.x[8..], &hist[steps - 1]);
+            if (!reverse) continue;
+            var g: [24]f32 = y.g[0..24].*;
+            for (0..4) |j| {
+                const p = o.pre.x[4 * r + j] - c.hc_eps;
+                g[j] = o.pre.g[4 * r + j] * p * (1 - p);
+                g[4 + j] *= y.x[4 + j] * (1 - y.x[4 + j] / 2);
+            }
+            var s = steps - 1;
+            while (s > 0) : (s -= 1) {
+                var sums: [4]f32 = @splat(0);
+                for (hist[s], 0..) |v, i| sums[if (s % 2 == 1) i % 4 else i / 4] += v * g[8 + i];
+                for (g[8..], 0..) |*v, i| {
+                    const j = if (s % 2 == 1) i % 4 else i / 4;
+                    v.* = (v.* - sums[j]) / denom[s][j];
+                }
+            }
+            for (&hist[0]) |*v| v.* -= c.hc_eps;
+            for (0..4) |j| {
+                const p = hist[0][4 * j ..][0..4];
+                const grad = g[8 + 4 * j ..][0..4];
+                const sum = dot(p, grad);
+                for (grad, p) |*v, u| v.* = (v.* - sum) * u;
+            }
+            var dr: f32 = 0;
+            for (g, raw, 0..) |v, u, i| {
+                const j = @min(i / 4, 2);
+                o.base.g[i] += v;
+                o.sc.g[j] += v * u;
+                const ds = v * o.sc.x[j];
+                axpy(x.g, o.matrix[i * d ..][0..d], ds * inv);
+                dr += ds * u;
+            }
+            axpy(x.g, x.x, -dr * inv * inv / fl(d));
+        }
+    }
+};
+
+const Gate = struct {
+    x: V,
+    kv: V,
+    y: V,
+    qk: []const f32,
+    fn run(t: *Tape, x: V, l: Layer, rows: []f32) !V {
+        const input = V{ .x = rows, .g = if (t.grads != null) try zeros(t.a, rows.len) else &.{} };
+        const o = Gate{ .x = x, .kv = t.act(try t.project(input, l.en.?)), .y = try t.make(x.x.len), .qk = l.qk };
+        o.apply(t.m.c, false);
+        try t.record(o);
+        return t.act(o.y);
+    }
+    fn back(o: Gate, t: *Tape) !void {
+        o.apply(t.m.c, true);
+    }
+    fn apply(o: Gate, c: Config, reverse: bool) void {
+        const d: usize = c.dim;
+        for (0..o.x.x.len / d) |i| {
+            const x = o.x.row(i, d);
+            const y = o.y.row(i, d);
+            const k = o.kv.row(i / 4 * 5 + i % 4, d);
+            const v = o.kv.row(i / 4 * 5 + 4, d);
+            const w = o.qk[i % 4 * d ..][0..d];
+            const a = 1 / @sqrt(dot(x.x, x.x) / fl(d) + c.eps);
+            const b = 1 / @sqrt(dot(k.x, k.x) / fl(d) + c.eps);
+            const s = a * b / @sqrt(fl(d));
+            var z: f32 = 0;
+            for (x.x, k.x, w) |u, h, f| z += u * h * f;
+            z *= s;
+            const mag = @sqrt(@max(@abs(z), 1e-6));
+            const gate = sigmoid(if (z < 0) -mag else mag);
+            if (!reverse) {
+                @memcpy(y.x, x.x);
+                axpy(y.x, v.x, gate);
+                continue;
+            }
+            axpy(x.g, y.g, 1);
+            axpy(v.g, y.g, gate);
+            if (@abs(z) <= 1e-6) continue;
+            // The signed square root is increasing on both sides of zero.
+            const dz = dot(y.g, v.x) * gate * (1 - gate) * 0.5 / mag;
+            for (0..d) |j| {
+                x.g[j] += dz * (s * w[j] * k.x[j] - z * a * a * x.x[j] / fl(d));
+                k.g[j] += dz * (s * w[j] * x.x[j] - z * b * b * k.x[j] / fl(d));
+            }
+        }
+    }
+};
+
+const Quant = enum { kv, index, compressed };
+fn e4m3(x: f32) f32 {
+    const mag = @min(@abs(x), 448);
+    const step = @exp2(@max(-9, @floor(@log2(mag)) - 3));
+    const q = mag / step;
+    const lo = @floor(q);
+    const r = if (q - lo == 0.5 and @mod(lo, 2) == 0) lo else @round(q);
+    return if (x < 0) -r * step else r * step;
+}
+fn qat(x: []f32, kind: Quant) void {
+    const width: usize = if (kind == .compressed) 16 else 32;
+    var start: usize = 0;
+    while (start < x.len) : (start += width) {
+        const row = x[start..][0..width];
+        var mx: f32 = 0;
+        for (row) |v| mx = @max(mx, @abs(v));
+        const s = switch (kind) {
+            .kv => @exp2(@ceil(@log2(@max(mx, 1e-4) / 448))),
+            .index => @exp2(@ceil(@log2(@max(mx, 6 * 0x1p-126) / 6))),
+            .compressed => e4m3(@max(mx, 6 * 0x1p-9) / 6),
+        };
+        for (row) |*v| {
+            const u = v.* / s;
+            if (kind == .kv) {
+                v.* = e4m3(u) * s;
+                continue;
+            }
+            const grid = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
+            var i: usize = 0;
+            for ([_]f32{ 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5 }, 0..) |mid, j| if (@abs(u) > mid or (@abs(u) == mid and j % 2 == 1)) {
+                i += 1;
+            };
+            v.* = if (u < 0) -grid[i] * s else grid[i] * s;
+        }
+    }
+}
+const Rope = struct {
+    x: V,
+    y: V,
+    heads: usize,
+    d: usize,
+    len: usize,
+    stride: usize,
+    inverse: bool,
+    compressed: bool,
+    fn run(t: *Tape, x: V, heads: usize, d: usize, len: usize, stride: usize, inverse: bool, compressed: bool) !V {
+        const o = Rope{ .x = x, .y = try t.make(x.x.len), .heads = heads, .d = d, .len = len, .stride = stride, .inverse = inverse, .compressed = compressed };
+        o.apply(t.m.c, false);
+        try t.record(o);
+        return t.act(o.y);
+    }
+    fn back(o: Rope, t: *Tape) !void {
+        o.apply(t.m.c, true);
+    }
+    fn apply(o: Rope, c: Config, reverse: bool) void {
+        const base = if (o.compressed) c.compress_rope_theta else c.rope_theta;
+        const rd: f64 = @floatFromInt(c.rope_dim);
+        const orig: f64 = @floatFromInt(c.yarn_orig);
+        const start = o.d - c.rope_dim;
+        const rows = o.x.x.len / o.d;
+        for (0..rows) |r| {
+            const x = o.x.row(r, o.d);
+            const y = o.y.row(r, o.d);
+            if (reverse) axpy(x.g[0..start], y.g[0..start], 1) else @memcpy(y.x[0..start], x.x[0..start]);
+        }
+        for (0..c.rope_dim / 2) |j| {
+            const jf: f64 = @floatFromInt(j);
+            var freq = std.math.pow(f64, base, -2 * jf / rd);
+            if (o.compressed and orig > 0) {
+                const lo = @max(0, @floor(rd * @log(orig / (c.beta_fast * 2 * std.math.pi)) / (2 * @log(base))));
+                const hi = @min(rd - 1, @ceil(rd * @log(orig / (c.beta_slow * 2 * std.math.pi)) / (2 * @log(base))));
+                const ramp = std.math.clamp((jf - lo) / @max(hi - lo, 1e-3), 0, 1);
+                freq *= 1 - ramp + ramp / c.yarn_factor;
+            }
+            for (0..rows / o.heads) |r| {
+                const angle: f32 = @floatCast(freq * @as(f64, @floatFromInt(r % o.len * o.stride)));
+                const cs = @cos(angle);
+                const sn = if (o.inverse != reverse) -@sin(angle) else @sin(angle);
+                for (0..o.heads) |h| {
+                    const i = (r * o.heads + h) * o.d + start + 2 * j;
+                    const src = if (reverse) o.y.g else o.x.x;
+                    const u = src[i] * cs - src[i + 1] * sn;
+                    const v = src[i] * sn + src[i + 1] * cs;
+                    if (reverse) {
+                        o.x.g[i] += u;
+                        o.x.g[i + 1] += v;
+                    } else {
+                        o.y.x[i] = u;
+                        o.y.x[i + 1] = v;
+                    }
+                }
+            }
+        }
+    }
+};
+const Compress = struct {
+    kv: V,
+    gate: V,
+    y: V,
+    len: usize,
+    ratio: usize,
+    fn run(t: *Tape, x: V, l: Layer, len: usize, ratio: usize) !V {
+        const kv = try t.project(x, l.ckv);
+        if (ratio == 1) return t.norm(t.act(kv), l.cn);
+        const d = t.m.c.head_dim;
+        const o = Compress{ .kv = kv, .gate = try t.project(x, l.cgate), .y = try t.make(kv.x.len / d / len * (len / ratio) * d), .len = len, .ratio = ratio };
+        o.apply(d, false);
+        try t.record(o);
+        return t.norm(t.act(o.y), l.cn);
+    }
+    fn back(o: Compress, t: *Tape) !void {
+        o.apply(t.m.c.head_dim, true);
+    }
+    fn apply(o: Compress, d: usize, reverse: bool) void {
+        const n = o.len / o.ratio;
+        var buf: [128]f32 = undefined;
+        const p = buf[0..o.ratio];
+        for (0..o.y.x.len / d) |r| for (0..d) |j| {
+            const idx = (r / n * o.len + r % n * o.ratio) * d + j;
+            for (p, 0..) |*v, i| v.* = o.gate.x[idx + i * d];
+            softmax(p);
+            var sum: f32 = 0;
+            for (p, 0..) |v, i| sum += v * o.kv.x[idx + i * d];
+            if (!reverse) {
+                o.y.x[r * d + j] = sum;
+                continue;
+            }
+            for (p, 0..) |v, i| {
+                const k = idx + i * d;
+                const g = o.y.g[r * d + j] * v;
+                o.kv.g[k] += g;
+                o.gate.g[k] += g * (o.kv.x[k] - sum);
+            }
+        };
+    }
+};
+const Saved = struct {
+    input: Stream = .{ .x = .{}, .pre = .{} },
+    stream_bf16: []u16 = &.{},
+    moe: []f32 = &.{},
+    rows: []f32 = &.{},
+    ckv: V = .{},
+    sel: []i32 = &.{},
+};
+const Batch = struct {
+    a: A,
+    len: usize,
+    saved: []Saved,
+    keys: []f32 = &.{},
+    cand: []bool = &.{},
+    counts: ?[]u64 = null,
+    training: bool = false,
+};
+const Rank = struct {
+    scores: []const f32,
+    fn less(r: Rank, a: usize, b: usize) bool {
+        return r.scores[a] > r.scores[b] or (r.scores[a] == r.scores[b] and a < b);
+    }
+    fn top(scores: []const f32, ids: []usize, k: usize) void {
+        for (ids, 0..) |*v, i| v.* = i;
+        if (k == 0) return;
+        std.mem.sortUnstable(usize, ids, Rank{ .scores = scores }, less);
+    }
+};
+
+// Index keys, block masks and final selections are detached from the training graph.
+fn select(t: *Tape, b: *Batch, l: usize, x: V, qr: V, lat: V) !void {
+    const c = t.m.c;
+    const layer = t.m.layers[l];
+    const r: usize = c.ratios[l];
+    const n = b.len / r;
+    if (n == 0) return;
+    const d: usize = c.index_head_dim;
+    const h: usize = c.index_heads;
+    const rows = x.x.len / c.dim;
+    if (c.isOwner(l)) {
+        const key = try t.norm(t.act(try t.project(lat, layer.ik)), layer.ikn);
+        const k = try Rope.run(t, key, 1, d, n, r, false, true);
+        qat(k.x, .index);
+        b.keys = try b.a.dupe(f32, k.x);
+    }
+    if (b.keys.len != rows / b.len * n * d) return error.IndexShapeMismatch;
+    const qi = try Rope.run(t, t.act(try t.project(qr, layer.iq)), h, d, b.len, 1, false, true);
+    qat(qi.x, .index);
+    const w = t.act(try t.project(x, layer.ip));
+    const scale_ = 1 / @sqrt(fl(d * h));
+    const k = @min(n, c.index_topk);
+    const sel = try b.a.alloc(i32, rows * k);
+    @memset(sel, -1);
+    b.saved[l].sel = sel;
+    const source = c.cand_source >= 0 and l == c.cand_source;
+    const use = c.cand_source >= 0 and l > c.cand_source;
+    const width: usize = @max(1, c.cand_block_size);
+    const blocks = (n + width - 1) / width;
+    if (source) {
+        b.cand = try b.a.alloc(bool, rows * blocks);
+        @memset(b.cand, false);
+    }
+    if (use and b.cand.len != rows * blocks) return error.IndexShapeMismatch;
+    const scores = try t.a.alloc(f32, n);
+    const ids = try t.a.alloc(usize, n);
+    const bs = try t.a.alloc(f32, blocks);
+    for (0..rows) |i| {
+        const limit = (i % b.len + 1) / r;
+        if (limit == 0) continue;
+        @memset(bs, -std.math.inf(f32));
+        for (0..limit) |j| {
+            const key = b.keys[(i / b.len * n + j) * d ..][0..d];
+            var s: f32 = 0;
+            for (0..h) |u| s += @max(0, dot(qi.row(i * h + u, d).x, key)) * w.x[i * h + u] * scale_;
+            scores[j] = if (use and !b.cand[i * blocks + j / width]) -std.math.inf(f32) else s;
+            bs[j / width] = @max(bs[j / width], s);
+        }
+        if (source) {
+            bs[(limit - 1) / width] = std.math.inf(f32);
+            const nb = (limit + width - 1) / width;
+            Rank.top(bs, ids[0..nb], c.cand_blocks);
+            for (ids[0..@min(nb, c.cand_blocks)]) |j| b.cand[i * blocks + j] = true;
+        }
+        Rank.top(scores, ids[0..limit], k);
+        const best = ids[0..@min(limit, k)];
+        std.mem.sortUnstable(usize, best, {}, std.sort.asc(usize));
+        for (best, 0..) |j, u| if (std.math.isFinite(scores[j])) {
+            sel[i * k + u] = @intCast(j);
+        };
+    }
+}
+const Q_CHUNK = 256;
+const Attention = struct {
+    q: V,
+    kv: V,
+    ckv: V,
+    sink: V,
+    sel: []const i32,
+    len: usize,
+    y: V,
+    fn run(t: *Tape, q: V, kv: V, ckv: V, sink: V, sel: []const i32, len: usize) !V {
+        const o = Attention{ .q = q, .kv = kv, .ckv = ckv, .sink = sink, .sel = sel, .len = len, .y = try t.make(q.x.len) };
+        try o.apply(t, false);
+        try t.record(o);
+        return t.act(o.y);
+    }
+    fn back(o: Attention, t: *Tape) !void {
+        try o.apply(t, true);
+    }
+    fn apply(o: Attention, t: *Tape, reverse: bool) !void {
+        const c = t.m.c;
+        const d: usize = c.head_dim;
+        const rows = o.kv.x.len / d;
+        const k = o.sel.len / rows;
+        const n = o.ckv.x.len / d / (rows / o.len);
+        const factor = 1 / @sqrt(fl(d));
+        const keys = try t.a.alloc(V, @min(o.len, c.window) + k);
+        const probs = try t.a.alloc(f32, keys.len + 1);
+        var start: usize = 0;
+        while (start < rows) : (start += Q_CHUNK) {
+            for (start..@min(rows, start + Q_CHUNK)) |i| {
+                var count = @min(i % o.len + 1, c.window);
+                for (0..count) |j| keys[j] = o.kv.row(i + 1 - count + j, d);
+                for (o.sel[i * k ..][0..k]) |id| {
+                    if (id < 0) continue;
+                    const j: usize = @intCast(id);
+                    if (j >= n) return error.IndexShapeMismatch;
+                    keys[count] = o.ckv.row(i / o.len * n + j, d);
+                    count += 1;
+                }
+                for (0..c.heads) |h| {
+                    const q = o.q.row(i * c.heads + h, d);
+                    const out = o.y.row(i * c.heads + h, d);
+                    const p = probs[0 .. count + 1];
+                    for (keys[0..count], 0..) |v, j| p[j] = dot(q.x, v.x) * factor;
+                    p[count] = o.sink.x[h];
+                    softmax(p);
+                    if (!reverse) {
+                        for (keys[0..count], 0..) |v, j| axpy(out.x, v.x, p[j]);
+                        continue;
+                    }
+                    var sum: f32 = 0;
+                    for (keys[0..count], 0..) |v, j| sum += p[j] * dot(out.g, v.x);
+                    o.sink.g[h] -= p[count] * sum;
+                    for (keys[0..count], 0..) |v, j| {
+                        const ds = p[j] * (dot(out.g, v.x) - sum) * factor;
+                        axpy(q.g, v.x, ds);
+                        axpy(v.g, q.x, ds);
+                        axpy(v.g, out.g, p[j]);
+                    }
+                }
+            }
+        }
+    }
+};
+fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
+    const layer = t.m.layers[l];
+    const c = t.m.c;
+    const r = c.ratios[l];
+    const d = c.head_dim;
+    const qr = try t.norm(t.act(try t.project(x, layer.qa)), layer.qn);
+    const q = try Rope.run(t, t.act(try t.project(qr, layer.qb)), c.heads, d, b.len, 1, false, r != 0);
+    const kv = try Rope.run(t, try t.norm(t.act(try t.project(x, layer.kv)), layer.kn), 1, d, b.len, 1, false, r != 0);
+    if (!t.m.smooth) qat(kv.x, .kv);
+    var ckv: V = .{};
+    var sel: []i32 = &.{};
+    if (r != 0 and b.len >= r) {
+        const src = c.latest(l, Config.isKvSource);
+        const saved = &b.saved[src];
+        var lat: V = .{};
+        if (src == l) {
+            lat = try Compress.run(t, x, layer, b.len, r);
+            ckv = try Rope.run(t, lat, 1, d, b.len / r, r, false, true);
+            if (!t.m.smooth) qat(ckv.x, .compressed);
+            if (t.grads == null) saved.ckv = try ckv.copy(b.a) else if (saved.ckv.g.len != 0) {
+                axpy(ckv.g, saved.ckv.g, 1);
+                saved.ckv.g = &.{};
+            }
+        } else {
+            if (t.grads != null and saved.ckv.g.len == 0) saved.ckv.g = try zeros(b.a, saved.ckv.x.len);
+            ckv = saved.ckv;
+        }
+        if (t.grads == null and c.isIndexSource(l)) try select(t, b, l, x, qr, lat);
+        sel = b.saved[c.latest(l, Config.isIndexSource)].sel;
+    }
+    const sink = try t.read(layer.sink, 0, c.heads);
+    const out = try Attention.run(t, q, kv, ckv, sink, sel, b.len);
+    const rotated = try Rope.run(t, out, c.heads, d, b.len, 1, true, r != 0);
+    if (!t.m.smooth) qat(rotated.x, .kv);
+    return t.act(try t.project(t.act(try t.project(rotated, layer.oa)), layer.ob));
+}
+
+const Routed = struct {
+    x: V,
+    y: V,
+    w: V,
+    ids: []usize,
+    router: V,
+    scores: []f32,
+    layer: usize,
+    fn run(t: *Tape, b: *Batch, l: usize, x: V) !V {
+        const layer = t.m.layers[l];
+        const c = t.m.c;
+        const n = x.x.len / c.dim;
+        const e: usize = c.experts;
+        const k: usize = c.top_k;
+        const o = Routed{ .x = x, .y = try t.make(x.x.len), .w = try t.make(n * k), .ids = try t.a.alloc(usize, n * k), .router = try t.read(layer.router, 0, e * c.dim), .scores = try t.a.alloc(f32, n * k), .layer = l };
+        const scores = try t.a.alloc(f32, e);
+        const biased = try t.a.alloc(f32, e);
+        const order = try t.a.alloc(usize, e);
+        for (0..n) |i| {
+            for (0..e) |j| {
+                const z = dot(x.row(i, c.dim).x, o.router.row(j, c.dim).x);
+                scores[j] = @sqrt(@max(z, 0) + std.math.log1p(@exp(-@abs(z))));
+                biased[j] = scores[j] + layer.bias[j];
+            }
+            Rank.top(biased, order, k);
+            var sum: f32 = 1e-20;
+            for (order[0..k], 0..) |j, u| {
+                o.ids[i * k + u] = j;
+                o.scores[i * k + u] = scores[j];
+                sum += scores[j];
+                if (t.grads == null) if (b.counts) |counts| {
+                    counts[l * e + j] += 1;
+                };
+            }
+            for (o.w.row(i, k).x, o.scores[i * k ..][0..k]) |*v, s| v.* = s / sum * c.route_scale;
+        }
+        if (t.grads == null) try o.experts(t, false);
+        try t.record(o);
+        const shared = layer.shared;
+        const mid = t.act(try t.swiglu(try t.project(x, shared[0]), try t.project(x, shared[2])));
+        const y = t.act(try t.project(mid, shared[1]));
+        if (t.grads == null) {
+            axpy(o.y.x, y.x, 1);
+            _ = t.act(o.y);
+            if (b.training) b.saved[l].moe = try b.a.dupe(f32, o.y.x);
+        } else {
+            @memcpy(o.y.x, b.saved[l].moe);
+            try t.record(Add{ .src = y, .dst = o.y });
+        }
+        return o.y;
+    }
+    const Add = struct {
+        src: V,
+        dst: V,
+        fn back(o: Add, _: *Tape) !void {
+            axpy(o.src.g, o.dst.g, 1);
+        }
+    };
+    fn back(o: Routed, t: *Tape) !void {
+        try o.experts(t, true);
+        const c = t.m.c;
+        const k: usize = c.top_k;
+        for (0..o.x.x.len / c.dim) |i| {
+            const x = o.x.row(i, c.dim);
+            const w = o.w.row(i, k);
+            var sum: f32 = 1e-20;
+            for (o.scores[i * k ..][0..k]) |s| sum += s;
+            const center = dot(w.x, w.g);
+            for (0..k) |u| {
+                const s = o.scores[i * k + u];
+                if (s == 0) continue;
+                const r = o.router.row(o.ids[i * k + u], c.dim);
+                const dz = (c.route_scale * w.g[u] - center) / sum * sigmoid(dot(x.x, r.x)) / (2 * s);
+                axpy(x.g, r.x, dz);
+                axpy(r.g, x.x, dz);
+            }
+        }
+    }
+    fn experts(o: Routed, t: *Tape, reverse: bool) !void {
+        const c = t.m.c;
+        const d = c.dim;
+        const k = c.top_k;
+        const slots = try t.a.alloc(usize, o.ids.len);
+        for (t.m.layers[o.layer].groups) |group| for (0..group.n) |e| {
+            var n: usize = 0;
+            for (o.ids, 0..) |id, i| if (id == group.first + e) {
+                slots[n] = i;
+                n += 1;
+            };
+            var start: usize = 0;
+            while (start < n) : (start += 4096) {
+                var tmp = Arena.init(t.m.a);
+                defer tmp.deinit();
+                var sub = Tape{ .a = tmp.allocator(), .m = t.m, .p = t.p, .grads = if (reverse) t.grads else null };
+                const idx = slots[start..@min(start + 4096, n)];
+                const x = try sub.make(idx.len * d);
+                for (idx, 0..) |slot, i| @memcpy(x.row(i, d).x, o.x.row(slot / k, d).x);
+                const mid = try sub.swiglu(try sub.linear(x, group.banks[0], e), try sub.linear(x, group.banks[1], e));
+                const weighted = try sub.make(mid.x.len);
+                for (idx, 0..) |slot, i| axpy(weighted.row(i, c.moe_inter).x, mid.row(i, c.moe_inter).x, o.w.x[slot]);
+                const boundary = sub.pulls.items.len;
+                const y = try sub.linear(weighted, group.banks[2], e);
+                if (!reverse) {
+                    for (idx, 0..) |slot, i| axpy(o.y.row(slot / k, d).x, y.row(i, d).x, 1);
+                    continue;
+                }
+                for (idx, 0..) |slot, i| @memcpy(y.row(i, d).g, o.y.row(slot / k, d).g);
+                while (sub.pulls.items.len > boundary) {
+                    const p = sub.pulls.pop().?;
+                    try p.run(p.ctx, &sub);
+                }
+                for (idx, 0..) |slot, i| {
+                    const v = mid.row(i, c.moe_inter);
+                    const g = weighted.row(i, c.moe_inter).g;
+                    o.w.g[slot] += dot(g, v.x);
+                    axpy(v.g, g, o.w.x[slot]);
+                }
+                try sub.reverse();
+                for (idx, 0..) |slot, i| axpy(o.x.row(slot / k, d).g, x.row(i, d).g, 1);
+            }
+        };
+    }
+};
+fn block(t: *Tape, b: *Batch, l: usize, s: Stream) !Stream {
+    const layer = t.m.layers[l];
+    const x = if (layer.en != null) try Gate.run(t, s.x, layer, b.saved[l].rows) else s.x;
+    const a = try Mix.run(t, x, layer.hc[0]);
+    const input = try t.norm(try Collapse.run(t, .{ .x = x, .pre = s.pre }), layer.norms[0]);
+    const h = try Expand.run(t, x, try attention(t, b, l, input), a.y);
+    const f = try Mix.run(t, h, layer.hc[1]);
+    const n = try t.norm(try Collapse.run(t, .{ .x = h, .pre = a.pre }), layer.norms[1]);
+    return .{ .x = try Expand.run(t, h, try Routed.run(t, b, l, n), f.y), .pre = f.pre };
+}
+fn embed(m: *Model, b: *Batch, ids: []const u32) !Stream {
+    const d: usize = m.c.dim;
+    const s = Stream{ .x = try V.make(b.a, ids.len * 4 * d, false), .pre = try V.make(b.a, ids.len * 4, false) };
+    for (ids, 0..) |id, i| {
+        if (id >= m.c.vocab) return error.InvalidToken;
+        const row = s.x.row(i * 4, d).x;
+        for (row, 0..) |*v, j| {
+            const k = id * d + j;
+            if (m.scales) |sc| {
+                const byte = m.embed.raw.?[k * m.bits / 8];
+                const code = if (m.bits == 8) byte else if (k % 2 == 0) byte & 15 else byte >> 4;
+                const gi = k / (d / sc.shape[1]);
+                v.* = roundB(fl(code) * sc.at(gi) + m.biases.at(gi));
+            } else v.* = m.embed.at(k);
+        }
+        for (1..4) |j| @memcpy(s.x.row(i * 4 + j, d).x, row);
+        s.pre.x[4 * i] = 1;
+    }
+    const e = m.c.engram;
+    if (e.n != 0) {
+        const cols: usize = m.hash.cols();
+        const stride = cols * e.n;
+        const hashes = try b.a.alloc(u32, ids.len * stride);
+        const tokens = try b.a.alloc(u32, ids.len);
+        for (tokens, ids) |*v, id| v.* = m.token_map[id];
+        for (0..ids.len / b.len) |i| m.hash.rows(&.{}, tokens[i * b.len ..][0..b.len], hashes[i * b.len * stride ..][0 .. b.len * stride]);
+        const indices = try b.a.alloc(u32, ids.len * cols);
+        for (m.tables.items, 0..) |*table, i| {
+            for (0..ids.len) |j| @memcpy(indices[j * cols ..][0..cols], hashes[j * stride + i * cols ..][0..cols]);
+            const raw = try table.read(m.a, indices);
+            defer raw.deinit(m.a);
+            const rows = try b.a.alloc(f32, indices.len * e.head_dim);
+            if (raw.w.len != rows.len or raw.s.len != rows.len / 32) return error.ShapeMismatch;
+            for (rows, raw.w, 0..) |*v, w, j| v.* = roundB(fp8(w) * @exp2(fl(raw.s[j / 32]) - 127));
+            b.saved[e.layers[i]].rows = rows;
+        }
+    }
+    return s;
+}
+
+fn matmul(x: []const f32, w: []const f32, y: []f32, rows: usize, input: usize, output: usize, transpose: bool) !void {
+    const n = std.math.cast(c_int, rows) orelse return error.ShapeMismatch;
+    const d = std.math.cast(c_int, input) orelse return error.ShapeMismatch;
+    const k = std.math.cast(c_int, output) orelse return error.ShapeMismatch;
+    @import("gptq.zig").cblas_sgemm(101, 111, if (transpose) 112 else 111, n, k, d, 1, x.ptr, d, w.ptr, if (transpose) d else k, 0, y.ptr, k);
+}
+fn headLoss(m: *Model, p: []const Buf, s: Stream, batch: types.BatchView, chunk: usize, grads: ?[]Buf) !f64 {
+    const d: usize = m.c.dim;
+    const vocab: usize = m.c.vocab;
+    const n = batch.tokens.len;
+    var sum: f64 = 0;
+    var start: usize = 0;
+    while (start < n) : (start += @min(chunk, n - start)) {
+        var tmp = Arena.init(m.a);
+        defer tmp.deinit();
+        var t = Tape{ .m = m, .a = tmp.allocator(), .p = p, .grads = grads };
+        const len = @min(chunk, n - start);
+        const stream = Stream{ .x = s.x.sub(start * 4 * d, len * 4 * d), .pre = s.pre.sub(start * 4, len * 4) };
+        const x = try t.norm(try Collapse.run(&t, stream), m.final);
+        const y = try t.project(x, m.head);
+        const target = try t.a.alloc(f32, len * vocab);
+        const top = try t.a.alloc(f32, len * d);
+        for (top, batch.teacher_top_bf16[start * d ..][0 .. len * d]) |*v, u| v.* = bf(u);
+        try matmul(top, m.teacher, target, len, d, vocab, true);
+        sum += try m.ops.klLossAndDLogits(y.x, target, len, vocab, fl(n), @floatFromInt(n));
+        if (grads != null) {
+            @memcpy(y.g, y.x);
+            try t.reverse();
+        }
+    }
+    return sum;
+}
+fn validate(m: *Model, p: []const Buf) !void {
+    if (p.len != m.specs.items.len) return error.ShapeMismatch;
+    for (p, m.specs.items) |v, s| if (v.data.len != s.numel) return error.ShapeMismatch;
+}
+fn unscale(m: *Model, grads: []Buf, unit: usize, denom: f32) !void {
+    for (m.specs.items, grads) |s, g| if (s.unit_idx == unit) {
+        scale(g.data, 1 / denom);
+        for (g.data) |v| if (!std.math.isFinite(v)) return error.NonFiniteGradient;
+    };
+}
+fn elapsed(io: std.Io, then: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(then.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) * 1e-9;
+}
+fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, target: f32, grads: ?[]Buf, counts: ?[]u64) !types.GradStepResult {
+    const n = batch.tokens.len;
+    const d: usize = m.c.dim;
+    if (chunk == 0 or n == 0 or batch.seq_len == 0 or batch.hidden_dim != d or try std.math.mul(usize, batch.batch_size, batch.seq_len) != n or try std.math.mul(usize, n, d) != batch.teacher_top_bf16.len) return error.InvalidBatch;
+    try validate(m, p);
+    if (grads) |g| {
+        try validate(m, g);
+        for (g) |v| @memset(v.data, 0);
+    }
+    var arena = Arena.init(m.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = Batch{ .a = a, .saved = try a.alloc(Saved, m.c.layers), .len = batch.seq_len, .counts = counts, .training = grads != null };
+    @memset(b.saved, .{});
+    m.codes_wait_s = 0;
+    var stage: types.StageTimes = .{};
+    var then = std.Io.Timestamp.now(m.io, .awake);
+    var s = try embed(m, &b, batch.tokens);
+    for (b.saved, 0..) |*checkpoint, l| {
+        var tmp = Arena.init(m.a);
+        defer tmp.deinit();
+        var t = Tape{ .a = tmp.allocator(), .m = m, .p = p };
+        if (b.training) {
+            checkpoint.input.pre = try s.pre.copy(a);
+            if (m.smooth) checkpoint.input.x = try s.x.copy(a) else {
+                checkpoint.stream_bf16 = try a.alloc(u16, s.x.x.len);
+                pack.bf16FromF32Slice(s.x.x, checkpoint.stream_bf16);
+            }
+        }
+        const next = try block(&t, &b, l, s);
+        @memcpy(s.x.x, next.x.x);
+        @memcpy(s.pre.x, next.pre.x);
+    }
+    stage.forward_s = elapsed(m.io, then);
+    then = std.Io.Timestamp.now(m.io, .awake);
+    if (grads != null) {
+        s.x.g = try zeros(a, s.x.x.len);
+        s.pre.g = try zeros(a, s.pre.x.len);
+    }
+    const loss = try headLoss(m, p, s, batch, chunk, grads);
+    if (!std.math.isFinite(loss)) return error.NonFiniteLoss;
+    stage.head_s = elapsed(m.io, then);
+    then = std.Io.Timestamp.now(m.io, .awake);
+    if (grads) |g| {
+        var divisor = fl(n);
+        try unscale(m, g, m.c.layers, divisor);
+        var l: usize = m.c.layers;
+        while (l > 0) {
+            l -= 1;
+            const ratio = m.ops.rescaledCotangent(s.x.g, target);
+            divisor *= ratio;
+            scale(s.pre.g, ratio);
+            for (b.saved[0 .. l + 1]) |saved| scale(saved.ckv.g, ratio);
+            var tmp = Arena.init(m.a);
+            defer tmp.deinit();
+            var t = Tape{ .a = tmp.allocator(), .m = m, .p = p, .grads = g };
+            var input = b.saved[l].input;
+            if (!m.smooth) {
+                input.x = .{ .x = s.x.x };
+                for (input.x.x, b.saved[l].stream_bf16) |*v, u| v.* = bf(u);
+            }
+            input.x.g = try zeros(t.a, input.x.x.len);
+            input.pre.g = try zeros(t.a, input.pre.x.len);
+            const out = try block(&t, &b, l, input);
+            @memcpy(out.x.g, s.x.g);
+            @memcpy(out.pre.g, s.pre.g);
+            try t.reverse();
+            try unscale(m, g, l, divisor);
+            @memcpy(s.x.g, input.x.g);
+            @memcpy(s.pre.g, input.pre.g);
+        }
+        stage.backward_s = elapsed(m.io, then);
+    }
+    stage.codes_wait_s = m.codes_wait_s;
+    return .{ .mean_kl = loss / @as(f64, @floatFromInt(n)), .n_tokens = n, .stage = stage };
+}
+
+fn model(ptr: *anyopaque) *Model {
+    return @ptrCast(@alignCast(ptr));
+}
+fn deinit(ptr: *anyopaque) void {
+    model(ptr).destroy();
+}
+fn hiddenDim(ptr: *anyopaque) usize {
+    return model(ptr).c.dim;
+}
+fn numLayers(ptr: *anyopaque) usize {
+    return model(ptr).c.layers;
+}
+fn numExperts(ptr: *anyopaque) usize {
+    return model(ptr).c.experts;
+}
+fn numUnits(ptr: *anyopaque) usize {
+    return numLayers(ptr) + 1;
+}
+fn paramSpecs(ptr: *anyopaque) []const types.ParamSpec {
+    return model(ptr).specs.items;
+}
+fn teacherHeadSha256(ptr: *anyopaque) [32]u8 {
+    return model(ptr).sha;
+}
+fn initParams(ptr: *anyopaque, a: A) ![]Buf {
+    const specs = paramSpecs(ptr);
+    const p = try a.alloc(Buf, specs.len);
+    var n: usize = 0;
+    errdefer {
+        for (p[0..n]) |v| a.free(v.data);
+        a.free(p);
+    }
+    for (p, specs) |*v, s| {
+        v.data = try a.alloc(f32, s.numel);
+        @memset(v.data, if (s.kind == .abs_f32_group_scale) 1 else 0);
+        n += 1;
+    }
+    return p;
+}
+fn setCoverageWeights(ptr: *anyopaque, weights: []const f32) !void {
+    const m = model(ptr);
+    if (weights.len != m.keep.len) return error.ShapeMismatch;
+    for (weights) |v| if (!(v >= 0 and v <= 1)) return error.InvalidCoverage;
+    @memcpy(m.keep, weights);
+}
+fn evaluate(m: *Model, p: []const Buf, plan: types.PlanRef, idx: []const usize, chunk: usize, counts: ?[]u64, result: *types.EvalResult) !void {
+    var batch = try plan.loadBatch(plan.ptr, m.a, idx);
+    defer batch.deinit(m.a);
+    const step = try runBatch(m, p, batch.view, chunk, 0, null, counts);
+    result.kl_sum += step.mean_kl * @as(f64, @floatFromInt(step.n_tokens));
+    result.n_tokens += step.n_tokens;
+}
+fn coveragePass(ptr: *anyopaque, plan: types.PlanRef, idx: []const usize, limit: usize, chunk: usize) !types.CoverageResult {
+    const m = model(ptr);
+    const p = try initParams(ptr, m.a);
+    defer types.freeParamBufs(m.a, p);
+    const counts = try m.a.alloc(u64, m.keep.len);
+    errdefer m.a.free(counts);
+    @memset(counts, 0);
+    var result = types.EvalResult{ .kl_sum = 0, .n_tokens = 0 };
+    var i: usize = 0;
+    while (i < idx.len) {
+        if (idx[i] >= plan.windowCount(plan.ptr)) return error.InvalidWindow;
+        const n = plan.windowTokens(plan.ptr, idx[i]);
+        if (n == 0) return error.InvalidWindow;
+        var end = i + 1;
+        while (end < idx.len and end - i < limit / n and idx[end] < plan.windowCount(plan.ptr) and plan.windowTokens(plan.ptr, idx[end]) == n) end += 1;
+        try evaluate(m, p, plan, idx[i..end], chunk, counts, &result);
+        i = end;
+    }
+    return .{ .counts = counts, .n_layers = m.c.layers, .n_experts = m.c.experts, .train_kl = result.mean(), .tokens_evaluated = result.n_tokens };
+}
+fn evalLoss(ptr: *anyopaque, p: []const Buf, plan: types.PlanRef, batches: []const []const usize, chunk: usize) !types.EvalResult {
+    var result = types.EvalResult{ .kl_sum = 0, .n_tokens = 0 };
+    for (batches) |idx| try evaluate(model(ptr), p, plan, idx, chunk, null, &result);
+    return result;
+}
+fn forwardLossAndGrads(ptr: *anyopaque, p: []const Buf, batch: types.BatchView, chunk: usize, target: f32, g: []Buf) !types.GradStepResult {
+    return runBatch(model(ptr), p, batch, chunk, target, g, null);
+}
+fn buildStoredPatches(ptr: *anyopaque, a: A, p: []const Buf) ![]types.OwnedPatch {
+    const m = model(ptr);
+    try validate(m, p);
+    for (p) |v| for (v.data) |x| {
+        if (!std.math.isFinite(x)) return error.NonFiniteParameter;
+    };
+    var patches: std.ArrayList(types.OwnedPatch) = .empty;
+    errdefer {
+        for (patches.items) |*patch| patch.deinit(a);
+        patches.deinit(a);
+    }
+    for (m.weights.items) |w| {
+        const t = w.t;
+        const dt: Bytes = if (eq(t.dt, "F16")) "F16" else if (eq(t.dt, "BF16")) "BF16" else if (eq(t.dt, "F32")) "F32" else return error.DtypeMismatch;
+        const n = try size(t.shape);
+        if (t.shape.len > 4 or t.len != n * @as(usize, if (eq(dt, "F32")) 4 else 2)) return error.ShapeMismatch;
+        const bytes = try a.alloc(u8, t.len);
+        errdefer a.free(bytes);
+        for (0..n) |i| {
+            const v = w.value(m, p, i);
+            if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+            if (w.group != null) try Ops.checkFold(&.{t.at(i)}, &.{v});
+            if (eq(dt, "F32")) std.mem.writeInt(u32, bytes[i * 4 ..][0..4], @bitCast(v), .little) else std.mem.writeInt(u16, bytes[i * 2 ..][0..2], if (eq(dt, "F16")) format.f32ToF16Bits(v) else pack.bf16FromF32(v), .little);
+        }
+        if (eq(bytes, t.raw.?)) {
+            a.free(bytes);
+            continue;
+        }
+        var shape: [4]usize = @splat(0);
+        @memcpy(shape[0..t.shape.len], t.shape);
+        try patches.ensureUnusedCapacity(a, 1);
+        patches.appendAssumeCapacity(.{ .tensor_name = try a.dupe(u8, t.name), .dtype = dt, .shape = shape, .ndim = @intCast(t.shape.len), .bytes = bytes });
+    }
+    return patches.toOwnedSlice(a);
+}
+fn preflight(ptr: *anyopaque, _: A, plan: types.PlanRef, val: usize) !types.PreflightInfo {
+    const m = model(ptr);
+    const n = plan.windowCount(plan.ptr);
+    if (n <= val) return error.InvalidSplit;
+    for (0..n) |i| if (plan.windowTokens(plan.ptr, i) == 0) return error.InvalidWindow;
+    var bytes: u64 = 0;
+    for (m.shards.items) |s| if (s.tuned) {
+        bytes += s.len;
+    };
+    return .{ .n_layers = m.c.layers, .hidden_dim = m.c.dim, .tuned_tensors_in_pack = m.weights.items.len, .shards_rewritten_bytes = bytes };
+}
+const vtable = types.ArchVTable{
+    .deinit = deinit,
+    .hiddenDim = hiddenDim,
+    .numLayers = numLayers,
+    .numExperts = numExperts,
+    .numUnits = numUnits,
+    .paramSpecs = paramSpecs,
+    .initParams = initParams,
+    .setCoverageWeights = setCoverageWeights,
+    .coveragePass = coveragePass,
+    .evalLoss = evalLoss,
+    .forwardLossAndGrads = forwardLossAndGrads,
+    .buildStoredPatches = buildStoredPatches,
+    .preflight = preflight,
+    .teacherHeadSha256 = teacherHeadSha256,
+};
+const pack = @import("pack.zig");
+const A = std.mem.Allocator;
+const fmt = std.fmt.allocPrint;
+const testing = std.testing;
+const projections = [_][]const u8{ "gate", "up", "down" };
+
+const Tiny = struct {
+    a: A,
+    sb: pack.ShardBuilder,
+    shared: bool = false,
+    entries: std.ArrayList(pack.IndexEntry) = .empty,
+    rng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(42),
+    fn add(t: *Tiny, name: []const u8, dt: []const u8, shape: []const usize, base: f32, spread: f32) !void {
+        var n: usize = 1;
+        for (shape) |d| n *= d;
+        const data = try t.a.alloc(f32, n);
+        for (data) |*v| v.* = base + spread * (2 * t.rng.random().float(f32) - 1);
+        if (std.mem.endsWith(u8, name, "gate.bias")) @memcpy(data, &[_]f32{ 3, 3, -3, -3 });
+        const short = try t.a.alloc(u16, n);
+        for (short, data) |*s, v| s.* = if (std.mem.eql(u8, dt, "F16")) @bitCast(@as(f16, @floatCast(v))) else pack.bf16FromF32(v);
+        if (std.mem.eql(u8, dt, "U16")) t.rng.random().bytes(std.mem.sliceAsBytes(short));
+        try t.sb.add(name, dt, shape, if (eq(dt, "F32") or eq(dt, "U32")) std.mem.sliceAsBytes(data) else std.mem.sliceAsBytes(short));
+        try t.entries.ensureUnusedCapacity(t.a, 1);
+        t.entries.appendAssumeCapacity(.{ .tensor = try t.a.dupe(u8, name), .file = try t.a.dupe(u8, "tiny.safetensors") });
+    }
+    fn bank(t: *Tiny, name: []const u8, expert: bool) !void {
+        try t.add(try fmt(t.a, "{s}.{s}", .{ name, if (expert) "trellis_pm" else "trellis" }), "U16", if (expert) &.{ 2, 4, 8, 2, 64 } else &.{ 8, 8, 64 }, 0, 0);
+        for ([_][]const u8{ "suh", "svh" }) |s| try t.add(try fmt(t.a, "{s}.{s}", .{ name, s }), "F16", if (expert) &.{ 2, 128 } else &.{128}, 0.25, 0.04);
+    }
+    fn write(t: *Tiny, dir: std.Io.Dir) !void {
+        const a = t.a;
+        const io = testing.io;
+        const quant =
+            \\{"format":"stq","k":4,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb"}
+        ;
+        const json =
+            \\{"text_config":{"vocab_size":64,"hidden_size":128,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":32,
+            \\"qk_rope_head_dim":16,"q_lora_rank":128,"o_lora_rank":64,"o_groups":2,"sliding_window":2,"rms_norm_eps":0.00001,
+            \\"max_position_embeddings":128,"n_routed_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":128,
+            \\"swiglu_limit":10,"routed_scaling_factor":1.4,"rope_theta":10000,"compress_rope_theta":10000,
+            \\"rope_scaling":{"rope_type":"yarn","factor":2,"beta_fast":32,"beta_slow":1,"original_max_position_embeddings":64},
+            \\"scoring_func":"sqrtsoftplus","topk_method":"noaux_tc","hidden_act":"silu","n_shared_experts":1,"num_key_value_heads":1,
+            \\"compress_ratios":[0,2],"kv_source_layer_ids":[1],"index_source_layer_ids":[1],"index_n_heads":2,"index_head_dim":32,
+            \\"index_topk":2,"hc_mult":4,"hc_sinkhorn_iters":4,"hc_eps":0.000001},
+        ;
+        const config = json ++ "\"expert_quant\":" ++ quant ++ ",\"trunk_quant\":" ++ quant ++ "}";
+        const shared_config =
+            \\"compress_ratios":[1,1],"kv_source_layer_ids":[0],"index_source_layer_ids":[0,1],"candidate_source_layer_id":0,"candidate_topk_blocks":1,"candidate_block_size":2
+        ;
+        try dir.writeFile(io, .{ .sub_path = "config.json", .data = if (t.shared) try std.mem.replaceOwned(u8, a, config,
+            \\"compress_ratios":[0,2],"kv_source_layer_ids":[1],"index_source_layer_ids":[1]
+        , shared_config) else config });
+        if (t.shared) {
+            try t.add("embed.weight", "U32", &.{ 64, 16 }, 0, 1);
+            try t.add("embed.scales", "BF16", &.{ 64, 4 }, 0.08, 0.01);
+            try t.add("embed.biases", "BF16", &.{ 64, 4 }, -0.6, 0.02);
+        } else try t.add("embed.weight", "BF16", &.{ 64, 128 }, 0, 0.6);
+        try t.add("head.weight", "BF16", &.{ 64, 128 }, 0, 0.12);
+        try t.add("norm.weight", "BF16", &.{128}, 1, 0.1);
+        for (0..2) |l| {
+            const p = try fmt(a, "layers.{d}.", .{l});
+            for ([_][]const u8{ "attn", "ffn" }) |k| {
+                try t.add(try fmt(a, "{s}{s}_norm.weight", .{ p, k }), "BF16", &.{128}, 1, 0.1);
+                const hc = try fmt(a, "{s}hc_{s}_", .{ p, k });
+                try t.add(try fmt(a, "{s}fn", .{hc}), "F32", &.{ 24, 512 }, 0, 0.04);
+                try t.add(try fmt(a, "{s}scale", .{hc}), "F32", &.{3}, 0.5, 0.1);
+                try t.add(try fmt(a, "{s}base", .{hc}), "F32", &.{24}, 0, 0.5);
+            }
+            try t.add(try fmt(a, "{s}attn.attn_sink", .{p}), "F32", &.{4}, 0.5, 0.1);
+            try t.add(try fmt(a, "{s}ffn.gate.weight", .{p}), "F32", &.{ 4, 128 }, 0, 0.08);
+            try t.add(try fmt(a, "{s}ffn.gate.bias", .{p}), "F32", &.{4}, 0, 0);
+            for ([_][]const u8{ "q_norm", "kv_norm", "compressor.norm", "indexer.k_norm" }, 0..) |k, i| {
+                if (i >= 2 and l == 0 and !t.shared) continue;
+                try t.add(try fmt(a, "{s}attn.{s}.weight", .{ p, k }), "BF16", &.{if (i == 0) 128 else 32}, 1, 0.1);
+            }
+            for ([_][]const u8{ "wq_a", "wq_b", "wo_b" }) |k| try t.bank(try fmt(a, "{s}attn.{s}", .{ p, k }), false);
+            for ([_][]const u8{ "wkv", "wo_a", "compressor.wkv", "compressor.wgate", "indexer.wk", "indexer.wq_b", "indexer.weights_proj" }, 0..) |k, i| {
+                if (i >= 2 and l == 0 and !t.shared) continue;
+                try t.add(try fmt(a, "{s}attn.{s}.weight", .{ p, k }), "BF16", &.{ switch (i) {
+                    1 => 128,
+                    5 => 64,
+                    6 => 2,
+                    else => 32,
+                }, switch (i) {
+                    1 => 64,
+                    4 => 32,
+                    else => 128,
+                } }, 0, 0.11);
+            }
+            for (1..4) |i| try t.bank(try fmt(a, "{s}ffn.shared_experts.w{d}", .{ p, i }), false);
+            for (projections) |k| for (0..2) |i| try t.bank(try fmt(a, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}", .{ l, k, i }), true);
+        }
+        try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = try pack.buildIndex(a, t.entries.items, t.sb.size()) });
+        try t.sb.flush(io, dir, "tiny.safetensors", &.{});
+    }
+    fn count(_: *const anyopaque) usize {
+        return 2;
+    }
+    fn length(_: *const anyopaque, _: usize) usize {
+        return 5;
+    }
+    fn load(_: *const anyopaque, a: A, idx: []const usize) !types.OwnedBatch {
+        const ids = try a.alloc(u32, idx.len * 5);
+        errdefer a.free(ids);
+        for (ids, 0..) |*id, i| id.* = @intCast(i % 5 + 2);
+        const top = try a.alloc(u16, ids.len * 128);
+        for (top, 0..) |*v, i| v.* = pack.bf16FromF32(@sin(@as(f32, @floatFromInt(i))));
+        return .{ .view = .{ .tokens = ids, .teacher_top_bf16 = top, .hidden_dim = 128, .seq_len = 5, .batch_size = idx.len }, .tokens_owned = ids, .top_owned = top };
+    }
+};
+
+test "tune_host: DSv4.1 checkpointed KL, routing, finite differences and stored folds" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+        try t.write(td.dir);
+    }
+    var buf: [1024]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
+    const adapter = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .resident_codes_gb = 0.0001, .groups = try types.GroupMask.parse("ebnhgr") });
+    defer adapter.deinit();
+    const m = model(adapter.ptr);
+    try testing.expect(m.layers[0].groups[0].banks[0].codes.?.raw != null);
+    try testing.expect(m.layers[1].groups[0].banks[0].codes.?.raw == null);
+    const plan = types.PlanRef{ .ptr = &td, .loadBatch = Tiny.load, .windowCount = Tiny.count, .windowTokens = Tiny.length };
+    var batch = try Tiny.load(&td, a, &.{0});
+    defer batch.deinit(a);
+    var cov = try adapter.coveragePass(plan, &.{0}, 5, 3);
+    defer cov.deinit(a);
+    try testing.expectEqualSlices(u64, &.{ 5, 5, 0, 0, 5, 5, 0, 0 }, cov.counts);
+    const params = try adapter.initParams(a);
+    defer types.freeParamBufs(a, params);
+    const grads = try adapter.initParams(a);
+    defer types.freeParamBufs(a, grads);
+    const result = try adapter.forwardLossAndGrads(params, batch.view, 3, 64, grads);
+    try testing.expectApproxEqAbs(cov.train_kl, result.mean_kl, 1e-6);
+    try testing.expect(result.mean_kl > 0);
+    const whole = try adapter.evalLoss(params, plan, &.{&.{0}}, 5);
+    try testing.expectApproxEqAbs(result.mean_kl, whole.mean(), 1e-6);
+    const unchanged = try adapter.buildStoredPatches(a, params);
+    defer types.freeOwnedPatches(a, unchanged);
+    try testing.expectEqual(0, unchanged.len);
+    m.smooth = true;
+    const continuous = try adapter.initParams(a);
+    defer types.freeParamBufs(a, continuous);
+    _ = try adapter.forwardLossAndGrads(params, batch.view, 3, 64, continuous);
+    var failed = false;
+    for ([_][]const u8{ "e.down.svh", "b.shared_w2.svh", "n.final", "h.ffn.base", "g.down", "r.weight", "s.sink", "n.c_norm", "h.attn.scale", "b.wq_a.suh" }) |key| {
+        for (adapter.paramSpecs(), params, continuous) |spec, param, grad| {
+            if (spec.unit_idx == 0 or !std.mem.eql(u8, spec.key, key)) continue;
+
+            // Check a unit direction spanning all active entries of the tensor.
+            const g = @sqrt(dot(grad.data, grad.data));
+            try testing.expect(g > 1e-7);
+            const old: f32 = if (spec.group == .group_scales) 1 else 0;
+            const step: f32 = switch (spec.group) {
+                .router => 0.01,
+                else => 0.04,
+            };
+            axpy(param.data, grad.data, step / g);
+            const plus = try adapter.evalLoss(params, plan, &.{&.{0}}, 3);
+            @memset(param.data, old);
+            axpy(param.data, grad.data, -step / g);
+            const minus = try adapter.evalLoss(params, plan, &.{&.{0}}, 3);
+            @memset(param.data, old);
+            testing.expectApproxEqRel(@as(f64, g), (plus.mean() - minus.mean()) / (2 * step), 0.015) catch {
+                std.debug.print("gradient mismatch in {s}\n", .{key});
+                failed = true;
+            };
+            break;
+        } else return error.MissingParameter;
+    }
+    try testing.expect(!failed);
+    m.smooth = false;
+    const info = try adapter.preflight(a, plan, 1);
+    try testing.expect(info.shards_rewritten_bytes > 0);
+    try adapter.setCoverageWeights(&.{ 1, 1, 1, 1, 0.5, 0, 1, 1 });
+    const soft = try adapter.initParams(a);
+    defer types.freeParamBufs(a, soft);
+    _ = try adapter.forwardLossAndGrads(params, batch.view, 3, 64, soft);
+    for (adapter.paramSpecs(), grads, soft) |spec, baseline, weighted| {
+        for (baseline.data, weighted.data, 0..) |u, v, i| {
+            const factor: f32 = if (spec.group == .experts and spec.unit_idx == 1) m.keep[4 + i / spec.shape[1]] else 1;
+            try testing.expectApproxEqAbs(u * factor, v, 1e-6);
+        }
+    }
+    for (adapter.paramSpecs(), params) |s, p| if (s.group == .group_scales) {
+        p.data[0] = 1.125;
+    };
+    const patches = try adapter.buildStoredPatches(a, params);
+    defer types.freeOwnedPatches(a, patches);
+    try testing.expectEqual(6, patches.len);
+    for (patches) |p| {
+        try testing.expect(std.mem.endsWith(u8, p.tensor_name, ".g0.svh"));
+        try testing.expectEqualStrings("F16", p.dtype);
+        try testing.expectEqual(512, p.bytes.len);
+    }
+
+    for (adapter.paramSpecs(), params) |spec, param| if (spec.group == .group_scales) {
+        param.data[0] = 0;
+        try testing.expectError(error.FoldSignOrZeroCorrupt, adapter.buildStoredPatches(a, params));
+        param.data[0] = std.math.nan(f32);
+        try testing.expectError(error.NonFiniteParameter, adapter.buildStoredPatches(a, params));
+        break;
+    };
+}
+
+test "tune_host: ratio-one shared KV cotangents survive rescaling and candidate selection" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var arena = Arena.init(a);
+    defer arena.deinit();
+    var tiny = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()), .shared = true };
+    try tiny.write(td.dir);
+    var buf: [1024]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
+    const adapter = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .groups = try types.GroupMask.parse("n") });
+    defer adapter.deinit();
+    const plan = types.PlanRef{ .ptr = &td, .loadBatch = Tiny.load, .windowCount = Tiny.count, .windowTokens = Tiny.length };
+    var batch = try Tiny.load(&td, a, &.{ 0, 1 });
+    defer batch.deinit(a);
+    const p = try adapter.initParams(a);
+    defer types.freeParamBufs(a, p);
+    const g = try adapter.initParams(a);
+    defer types.freeParamBufs(a, g);
+    const ref = try adapter.initParams(a);
+    defer types.freeParamBufs(a, ref);
+    model(adapter.ptr).smooth = true;
+    _ = try adapter.forwardLossAndGrads(p, batch.view, 5, 64, g);
+    _ = try adapter.forwardLossAndGrads(p, batch.view, 5, 0, ref);
+    for (adapter.paramSpecs(), p, g, ref) |spec, param, grad, baseline| {
+        if (!eq(spec.key, "n.c_norm")) continue;
+        try testing.expectEqual(0, spec.unit_idx);
+        try testing.expectEqualSlices(f32, baseline.data, grad.data);
+        const norm = @sqrt(dot(grad.data, grad.data));
+        try testing.expect(norm > 1e-6);
+        const step: f32 = 0.01;
+        axpy(param.data, grad.data, step / norm);
+        const plus = try adapter.evalLoss(p, plan, &.{&.{ 0, 1 }}, 5);
+        axpy(param.data, grad.data, -2 * step / norm);
+        const minus = try adapter.evalLoss(p, plan, &.{&.{ 0, 1 }}, 5);
+        try testing.expectApproxEqRel(@as(f64, norm), (plus.mean() - minus.mean()) / (2 * step), 0.01);
+        break;
+    } else return error.MissingParameter;
+}
+
+test "tune_host: signed Engram gate derivative on both sides of zero" {
+    var arena = Arena.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = Config{ .dim = 2, .eps = 1e-5 };
+    const gate = Gate{ .x = try V.make(a, 8, true), .kv = try V.make(a, 10, true), .y = try V.make(a, 8, true), .qk = &.{ 1, 1, 1, 1, 1, 1, 1, 1 } };
+    for (0..4) |i| {
+        @memcpy(gate.x.row(i, 2).x, &[_]f32{ 1, 0 });
+        @memcpy(gate.kv.row(i, 2).x, &[_]f32{ if (i % 2 == 0) -1 else 1, 1 });
+    }
+    @memcpy(gate.kv.row(4, 2).x, &[_]f32{ 1, 0 });
+    @memset(gate.y.g, 1);
+    gate.apply(c, true);
+    for (0..2) |i| {
+        const k = &gate.kv.x[2 * i];
+        const old = k.*;
+        k.* = old + 0.002;
+        gate.apply(c, false);
+        const plus = gate.y.x[2 * i];
+        k.* = old - 0.002;
+        gate.apply(c, false);
+        const minus = gate.y.x[2 * i];
+        k.* = old;
+        try testing.expect(gate.kv.g[2 * i] > 0);
+        try testing.expectApproxEqAbs(gate.kv.g[2 * i], (plus - minus) / 0.004, 0.0001);
+    }
 }
