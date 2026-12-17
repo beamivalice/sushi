@@ -160,6 +160,7 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
         c.wide_arms = loaded.dsv41.?.wide_arms;
         c.spill_pools = loaded.dsv41.?.spill_pools;
         c.dspark.block = loaded.dsv41.?.dspark.block;
+        c.non_bos_mask = loaded.dsv41.?.non_bos_mask;
     }
 }
 pub const parseConfig = config_file.parseFamily;
@@ -308,6 +309,7 @@ pub fn archWarmMarker(
         }
     }
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
+    if (m.cfg.non_bos_mask.has_any) d.addInt("non bos guard", 1);
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
     if (m.fused) d.add("hc expand", @tagName(@import("dsv41_kernels.zig").hcExpandMode()));
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
@@ -577,6 +579,9 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     var m_act = m;
     m_act.act = .float16;
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_act, null, null, 2048)));
+    var m_guard = m;
+    m_guard.cfg.non_bos_mask = config_file.NonBosMask.builtin1214();
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_guard, null, null, 2048)));
 }
 
 test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memory-budget-gb on 256/512 GiB Macs" {

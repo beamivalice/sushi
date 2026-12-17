@@ -676,6 +676,8 @@ pub const Layer = struct {
     gate_bias: A, // f32 [1, E]
     /// The bias an image span's rows pick experts by (`noaux_tc_for_vl`); none on a pack without a tower.
     gate_bias_vl: A = none,
+    gate_bias_non_bos: A = none,
+    gate_bias_vl_non_bos: A = none,
     shared: [3]Lin, // w1 (gate), w3 (up), w2 (down)
     /// The trellis shared bank's lane shapes, read once at load.
     shared_lane: ?exl3.rate_groups.SharedLane = null,
@@ -1214,6 +1216,7 @@ pub const Unresolved = struct {
     /// The router logits of layer `pred_layer` over this layer's router input, for the expert prefetch.
     pred: A = none,
     pred_layer: usize = 0,
+    pred_bos: BosKind = .all,
     pred_visit: usize = 0,
     /// True when `queueOpaque` already submitted `idx` (and `ride`/`pred`) in a committed CB before MoE.
     early_submitted: bool = false,
@@ -1580,8 +1583,26 @@ pub fn adoptFixedUnresolved(pass_fixed: ?*store_mod.PassFixed, turn: *u1, u: *Un
     }
 }
 
+pub const BosKind = enum {
+    none,
+    all,
+    mixed,
+
+    pub fn classify(ids: []const u32, bos: u32) BosKind {
+        var count: usize = 0;
+        for (ids) |id| count += @intFromBool(id == bos);
+        return if (count == ids.len) .all else if (count == 0) .none else .mixed;
+    }
+};
+
+pub const BosBias = struct {
+    kind: BosKind = .all,
+    mask: A = none,
+};
+
 /// What a chunk's layers hand down, per span: the selected compressed groups and the candidate blocks.
 pub const Shared = struct {
+    bos: BosBias = .{},
     topk: []A,
     /// The compression ratio of the indexer that made each `topk`.
     topk_ratio: []u8,
@@ -1613,6 +1634,41 @@ pub const Shared = struct {
     loop_window: u32 = 0,
     /// Per-span flag: true once `topk[si]` for the current `q >= 1` pass has already been restricted to `loop_window`.
     topk_windowed: []bool = &.{},
+
+    /// Shared owns the one mixed-row mask across all visits to the chunk.
+    pub fn setBos(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, ids: []const u32) !void {
+        try self.setBosSegments(gpa, s, c, &[_]struct { ids: []const u32 }{.{ .ids = ids }});
+    }
+
+    pub fn setBosSegments(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, segments: anytype) !void {
+        if (!c.non_bos_mask.has_any) return;
+        const token = c.bos_token_id.?;
+        var kind: BosKind = .all;
+        var len: usize = 0;
+        for (segments) |sg| {
+            if (sg.ids.len == 0) continue;
+            const next = BosKind.classify(sg.ids, token);
+            kind = if (len == 0 or kind == next) next else .mixed;
+            len += sg.ids.len;
+        }
+        var mask = none;
+        if (kind == .mixed) {
+            const flags = try gpa.alloc(bool, len);
+            defer gpa.free(flags);
+            var off: usize = 0;
+            for (segments) |sg| {
+                for (sg.ids) |id| {
+                    flags[off] = id == token;
+                    off += 1;
+                }
+            }
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            mask = try mlx.newData(flags.ptr, &.{ci(len)}, .bool_);
+        }
+        freeHandle(&self.bos.mask);
+        self.bos = .{ .kind = kind, .mask = mask };
+    }
 
     pub fn clearTopkWindowed(self: *Shared) void {
         @memset(self.topk_windowed, false);
@@ -1694,6 +1750,7 @@ pub const Shared = struct {
     }
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
+        freeHandle(&self.bos.mask);
         if (self.spec) |*u| u.deinit();
         for (self.index_arrays[0..self.index_len]) |a| _ = mlx.mlx_array_free(a);
         for (self.topk) |a| if (a.ctx != null) {
@@ -2182,6 +2239,31 @@ pub fn maskDropped(lc: *LoadCtx, bias: A, drop: *const expert_usage.Drop, layer:
     return o;
 }
 
+pub fn applyNonBos(values: []f32, ids: []const u16) void {
+    // A permanently dropped expert must stay unreachable.
+    for (ids) |id| if (values[id] != -std.math.inf(f32)) {
+        values[id] = -10000;
+    };
+}
+
+pub fn applyNonBosLayer(lc: *LoadCtx, ly: *Layer, ids: []const u16) !void {
+    if (ids.len == 0) return;
+    ly.gate_bias_non_bos = try maskNonBos(lc, ly.gate_bias, ids);
+    if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl_non_bos = try maskNonBos(lc, ly.gate_bias_vl, ids);
+}
+
+fn maskNonBos(lc: *LoadCtx, bias: A, ids: []const u16) !A {
+    const values = try lc.gpa.dupe(f32, try sc_mod.hostF32(bias));
+    defer lc.gpa.free(values);
+    if (values.len != lc.cfg.experts) return error.Dsv41WeightLayout;
+    applyNonBos(values, ids);
+    const host = mlx.engine.enter(lc.s);
+    defer host.end();
+    const out = try lc.own(try mlx.newData(values.ptr, &.{ 1, ci(values.len) }, .float32));
+    try lc.stageEval(out);
+    return out;
+}
+
 /// Layer `li` of `m.layers` from `<pfx>.<id>.*`: backbone layer `id == li` under `layers`, or DSpark stage `id`.
 pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: usize, li: usize) !Layer {
     const c = lc.cfg;
@@ -2246,6 +2328,13 @@ pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: u
         if (!stage) {
             ly.gate_bias = try maskDropped(lc, ly.gate_bias, d, li, experts);
             if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl = try maskDropped(lc, ly.gate_bias_vl, d, li, experts);
+        }
+    }
+    if (!stage and c.non_bos_mask.has_any) {
+        const ids = c.non_bos_mask.layerSlice(li);
+        if (ids.len != 0) {
+            ly.gate_bias_non_bos = try maskNonBos(lc, ly.gate_bias, ids);
+            if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl_non_bos = try maskNonBos(lc, ly.gate_bias_vl, ids);
         }
     }
     if (c.isKvSource(li)) {

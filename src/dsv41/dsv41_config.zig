@@ -8,6 +8,189 @@ const engram = @import("../engram.zig");
 const bills_policy = @import("../billing/policy.zig");
 
 pub const max_layers = 64;
+pub const max_non_bos_per_layer = 16;
+
+pub const NonBosMask = struct {
+    counts: [max_layers]u8 = @splat(0),
+    experts: [max_layers][max_non_bos_per_layer]u16 = @splat(@splat(0)),
+    has_any: bool = false,
+    /// True whenever `config.json` explicitly declares `non_bos_expert_mask` (including `{}` to opt out).
+    explicit: bool = false,
+
+    /// SHA-256 of the first 4096 bytes of unquantized `layers.0.hc_attn_fn` (F32) for `DeepSeek-V4.1-Flash-1214`.
+    /// Distinct from `1017` (`7c5f65a3...`) and byte-identical across raw FP4/FP8 and STQ/tuned `1214` packs.
+    pub const dsv41_1214_hc_attn_fn_head_bytes: usize = 4096;
+    pub const dsv41_1214_hc_attn_fn_sha256: [32]u8 = .{
+        0x52, 0x04, 0xb5, 0xe0, 0x6d, 0xb2, 0xeb, 0xa8,
+        0x52, 0x0c, 0x56, 0xba, 0xf8, 0x30, 0x45, 0xe5,
+        0xa5, 0xe1, 0x29, 0x6f, 0xb0, 0x93, 0xf8, 0x36,
+        0xf8, 0x75, 0x04, 0x6b, 0xe5, 0xea, 0x95, 0xdd,
+    };
+
+    pub fn matches1214Head(head_bytes: []const u8) bool {
+        if (head_bytes.len < dsv41_1214_hc_attn_fn_head_bytes) return false;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(head_bytes[0..dsv41_1214_hc_attn_fn_head_bytes], &digest, .{});
+        return std.mem.eql(u8, &digest, &dsv41_1214_hc_attn_fn_sha256);
+    }
+
+    pub const dsv41_1214_gate_row_head_bytes: usize = 128;
+
+    pub const GateRowHash = struct { layer: u8, hash64: u64 };
+
+    /// Permutation-invariant SHA-256 (low 64 bits LE) of the first 128 BF16 bytes of each of the
+    /// 22 BOS-spine rows in `layers.<L>.ffn.gate.weight` for `DeepSeek-V4.1-Flash-1214`. Because
+    /// mixed-rate STQ packs permute expert indices per layer by rate group while keeping unquantized
+    /// `gate.weight` rows intact, matching row hashes resolves the exact permuted expert IDs across
+    /// raw FP4/FP8 and every STQ pack.
+    pub const dsv41_1214_gate_row_hashes = [_]GateRowHash{
+        .{ .layer = 15, .hash64 = 0x536e554e23750f14 }, // raw E355
+        .{ .layer = 16, .hash64 = 0x31363d90bf397c8f }, // raw E3
+        .{ .layer = 18, .hash64 = 0x0d7e78d0d47ff032 }, // raw E147
+        .{ .layer = 20, .hash64 = 0xbdf6d6bb2e9bdd46 }, // raw E180
+        .{ .layer = 21, .hash64 = 0xff195ce287e1c5ea }, // raw E320
+        .{ .layer = 22, .hash64 = 0x86a02090b73a4aeb }, // raw E121
+        .{ .layer = 23, .hash64 = 0x30f2ba5e001981f4 }, // raw E268
+        .{ .layer = 24, .hash64 = 0x312de3609f33a9b5 }, // raw E339
+        .{ .layer = 25, .hash64 = 0x1a46cc88457c24d5 }, // raw E244
+        .{ .layer = 26, .hash64 = 0xa26da9c3a1d2e07f }, // raw E170
+        .{ .layer = 27, .hash64 = 0xfa66c762940dd816 }, // raw E223
+        .{ .layer = 28, .hash64 = 0x633fb9e1f0ae523e }, // raw E7
+        .{ .layer = 29, .hash64 = 0x5d6e866de9f96c7d }, // raw E18
+        .{ .layer = 29, .hash64 = 0xbbd9f8ab69864f88 }, // raw E243
+        .{ .layer = 30, .hash64 = 0xcb388e25e243e3b3 }, // raw E50
+        .{ .layer = 31, .hash64 = 0x2113c92be8a1e2a3 }, // raw E370
+        .{ .layer = 33, .hash64 = 0xb608bcb304560993 }, // raw E332
+        .{ .layer = 34, .hash64 = 0x378433945e87e0d4 }, // raw E344
+        .{ .layer = 35, .hash64 = 0xdc79ee7bb5d18546 }, // raw E282
+        .{ .layer = 35, .hash64 = 0x62b4e4b96a84d728 }, // raw E316
+        .{ .layer = 35, .hash64 = 0x322eb1eae3633690 }, // raw E364
+        .{ .layer = 37, .hash64 = 0xac77864ded296890 }, // raw E290
+    };
+
+    pub fn gateRowHash64(row_head: []const u8) u64 {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(row_head[0..dsv41_1214_gate_row_head_bytes], &digest, .{});
+        return std.mem.readInt(u64, digest[0..8], .little);
+    }
+
+    pub fn has1214Targets(li: usize) bool {
+        for (dsv41_1214_gate_row_hashes) |entry| if (entry.layer == li) return true;
+        return false;
+    }
+
+    /// Scans `[experts, row_bytes]` raw BF16 bytes of `layers.<li >.ffn.gate.weight` and records
+    /// every expert row whose first 128 bytes match a `1214` BOS-spine target for layer `li`.
+    pub fn resolve1214Layer(self: *NonBosMask, li: usize, gate_bf16_bytes: []const u8, experts_n: usize, row_bytes: usize) usize {
+        if (li >= max_layers) return 0;
+        var targets: [max_non_bos_per_layer]u64 = undefined;
+        var n_targets: usize = 0;
+        for (dsv41_1214_gate_row_hashes) |entry| {
+            if (entry.layer == li) {
+                targets[n_targets] = entry.hash64;
+                n_targets += 1;
+            }
+        }
+        return self.resolveLayerHashes(li, targets[0..n_targets], gate_bf16_bytes, experts_n, row_bytes);
+    }
+
+    fn resolveLayerHashes(self: *NonBosMask, li: usize, targets: []const u64, gate_bf16_bytes: []const u8, experts_n: usize, row_bytes: usize) usize {
+        if (li >= max_layers or targets.len == 0 or targets.len > max_non_bos_per_layer) return 0;
+        if (row_bytes < dsv41_1214_gate_row_head_bytes or experts_n > std.math.maxInt(u16) + 1) return 0;
+        const need = std.math.mul(usize, experts_n, row_bytes) catch return 0;
+        if (gate_bf16_bytes.len < need) return 0;
+        var found: [max_non_bos_per_layer]bool = @splat(false);
+        var distinct_found: usize = 0;
+        var matched: usize = 0;
+        for (0..experts_n) |e| {
+            const h = gateRowHash64(gate_bf16_bytes[e * row_bytes ..][0..dsv41_1214_gate_row_head_bytes]);
+            for (targets, 0..) |want, ti| {
+                if (h == want) {
+                    const id: u16 = @intCast(e);
+                    if (std.mem.indexOfScalar(u16, self.layerSlice(li), id) == null and self.counts[li] < max_non_bos_per_layer) {
+                        self.experts[li][self.counts[li]] = id;
+                        self.counts[li] += 1;
+                        self.has_any = true;
+                        matched += 1;
+                    }
+                    if (!found[ti]) {
+                        found[ti] = true;
+                        distinct_found += 1;
+                    }
+                    break;
+                }
+            }
+            if (distinct_found == targets.len) break;
+        }
+        return matched;
+    }
+
+    /// Built-in 22 BOS-spine experts across 19 layers (`L15..L37`) for unpermuted `DeepSeek-V4.1-Flash-1214`.
+    pub fn builtin1214() NonBosMask {
+        const Entry = struct { layer: usize, ids: []const u16 };
+        const table = [_]Entry{
+            .{ .layer = 15, .ids = &.{355} },
+            .{ .layer = 16, .ids = &.{3} },
+            .{ .layer = 18, .ids = &.{147} },
+            .{ .layer = 20, .ids = &.{180} },
+            .{ .layer = 21, .ids = &.{320} },
+            .{ .layer = 22, .ids = &.{121} },
+            .{ .layer = 23, .ids = &.{268} },
+            .{ .layer = 24, .ids = &.{339} },
+            .{ .layer = 25, .ids = &.{244} },
+            .{ .layer = 26, .ids = &.{170} },
+            .{ .layer = 27, .ids = &.{223} },
+            .{ .layer = 28, .ids = &.{7} },
+            .{ .layer = 29, .ids = &.{ 18, 243 } },
+            .{ .layer = 30, .ids = &.{50} },
+            .{ .layer = 31, .ids = &.{370} },
+            .{ .layer = 33, .ids = &.{332} },
+            .{ .layer = 34, .ids = &.{344} },
+            .{ .layer = 35, .ids = &.{ 282, 316, 364 } },
+            .{ .layer = 37, .ids = &.{290} },
+        };
+        var out: NonBosMask = .{ .has_any = true };
+        for (table) |e| {
+            for (e.ids, 0..) |id, i| out.experts[e.layer][i] = id;
+            out.counts[e.layer] = @intCast(e.ids.len);
+        }
+        return out;
+    }
+
+    pub fn layerSlice(self: *const NonBosMask, li: usize) []const u16 {
+        if (li >= max_layers) return &.{};
+        return self.experts[li][0..self.counts[li]];
+    }
+
+    fn read(self: *NonBosMask, value: std.json.Value, layers: u32, experts_n: u32) !void {
+        if (value != .object) return refuse("non_bos_expert_mask must be an object", .{});
+        self.explicit = true;
+        var it = value.object.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            for (key) |ch| if (!std.ascii.isDigit(ch)) return refuse("invalid non_bos_expert_mask layer '{s}'", .{key});
+            const li = std.fmt.parseInt(usize, key, 10) catch return refuse("invalid non_bos_expert_mask layer '{s}'", .{key});
+            if (li >= layers or li >= max_layers) return refuse("non_bos_expert_mask layer {d} outside backbone", .{li});
+            if (entry.value_ptr.* != .array) return refuse("non_bos_expert_mask[{d}] must be an array", .{li});
+            for (entry.value_ptr.array.items) |v| {
+                if (v != .integer or v.integer < 0 or v.integer >= experts_n or v.integer > std.math.maxInt(u16))
+                    return refuse("non_bos_expert_mask[{d}] requires integer expert ids below {d} fitting u16", .{ li, experts_n });
+                const id: u16 = @intCast(v.integer);
+                if (std.mem.indexOfScalar(u16, self.layerSlice(li), id) != null) continue;
+                if (self.counts[li] == max_non_bos_per_layer) return refuse("non_bos_expert_mask[{d}] exceeds {d} distinct experts", .{ li, max_non_bos_per_layer });
+                self.experts[li][self.counts[li]] = id;
+                self.counts[li] += 1;
+                self.has_any = true;
+            }
+        }
+    }
+};
+
+pub fn guardEnabledWith(raw: ?[]const u8) bool {
+    const s = std.mem.trim(u8, raw orelse return true, " \t\r\n");
+    return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "off") and !std.ascii.eqlIgnoreCase(s, "false");
+}
+
 pub const max_engram = engram.max_modules;
 pub const max_ngram = engram.max_ngram;
 pub const max_heads = engram.max_heads;
@@ -94,6 +277,8 @@ pub const Config = struct {
         return .{ .context = 1_000_000, .max_tokens = 256_000, .ram_budget = true };
     }
 
+    bos_token_id: ?u32 = null,
+    non_bos_mask: NonBosMask = .{},
     vocab: u32 = 0,
     dim: u32 = 0,
     layers: u32 = 0,
@@ -652,6 +837,14 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     c.eps = @floatCast(try num(text, "rms_norm_eps"));
     c.max_pos = try uint(u32, text, "max_position_embeddings");
     c.experts = try uint(u32, text, "n_routed_experts");
+    if (field(text, "bos_token_id") orelse field(root, "bos_token_id")) |v| {
+        if (v == .integer) c.bos_token_id = std.math.cast(u32, v.integer);
+    }
+    if (root.get("non_bos_expert_mask") orelse text.get("non_bos_expert_mask")) |v| {
+        try c.non_bos_mask.read(v, c.layers, c.experts);
+        if (c.non_bos_mask.has_any and (c.bos_token_id orelse c.vocab) >= c.vocab)
+            return refuse("non_bos_expert_mask requires a valid bos_token_id", .{});
+    }
     c.top_k = try uint(u32, text, "num_experts_per_tok");
     c.moe_inter = try uint(u32, text, "moe_intermediate_size");
     c.swiglu_limit = @floatCast(try num(text, "swiglu_limit"));
@@ -1291,4 +1484,126 @@ test "dsv41_config: cedCheckpointStrideWith defaults to 32768, parses env overri
     try testing.expect(no_ced.cedSplit() == null);
     try testing.expectEqual(@as(usize, 0), cedCheckpointStrideWith(&no_ced, null));
     try testing.expectEqual(@as(usize, 0), cedCheckpointStrideWith(&no_ced, "65536"));
+}
+
+test "dsv41_config: NonBosMask builtin1214 invariants, explicit empty opt-out, and fingerprint guard" {
+    const m = NonBosMask.builtin1214();
+    try testing.expect(m.has_any);
+    try testing.expect(!m.explicit);
+    var layers_masked: usize = 0;
+    var total_experts: usize = 0;
+    for (0..40) |li| {
+        const s = m.layerSlice(li);
+        if (s.len != 0) {
+            layers_masked += 1;
+            total_experts += s.len;
+            for (s) |id| try testing.expect(id < 384);
+        }
+    }
+    try testing.expectEqual(@as(usize, 19), layers_masked);
+    try testing.expectEqual(@as(usize, 22), total_experts);
+    try testing.expectEqualSlices(u16, &.{355}, m.layerSlice(15));
+    try testing.expectEqualSlices(u16, &.{ 18, 243 }, m.layerSlice(29));
+    try testing.expectEqualSlices(u16, &.{ 282, 316, 364 }, m.layerSlice(35));
+    try testing.expectEqual(@as(usize, 0), m.layerSlice(36).len);
+
+    // Explicit `{}` in config.json sets `explicit = true, has_any = false` so the 1214 fingerprint
+    // fallback does not override an intentional opt-out.
+    const empty_json = try std.mem.replaceOwned(
+        u8,
+        testing.allocator,
+        release_config,
+        "\"bos_token_id\": 0,",
+        "\"bos_token_id\": 0, \"non_bos_expert_mask\": {},",
+    );
+    defer testing.allocator.free(empty_json);
+    const parsed_empty = try parseText(empty_json);
+    try testing.expect(parsed_empty.non_bos_mask.explicit);
+    try testing.expect(!parsed_empty.non_bos_mask.has_any);
+
+    const parsed_default = try parseText(release_config);
+    try testing.expect(!parsed_default.non_bos_mask.explicit);
+    try testing.expect(!parsed_default.non_bos_mask.has_any);
+
+    // Fingerprint helper refuses short buffers and non-1214 bytes.
+    var zeros: [NonBosMask.dsv41_1214_hc_attn_fn_head_bytes]u8 = @splat(0);
+    try testing.expect(!NonBosMask.matches1214Head(zeros[0..1024]));
+    try testing.expect(!NonBosMask.matches1214Head(&zeros));
+}
+
+test "dsv41_config: NonBosMask resolve1214Layer permutation invariance, bounds, and hash table invariants" {
+    // 1. Table invariants: 22 distinct row hashes across the exact same 19 layers as builtin1214().
+    const ref = NonBosMask.builtin1214();
+    try testing.expectEqual(@as(usize, 22), NonBosMask.dsv41_1214_gate_row_hashes.len);
+    var per_layer: [max_layers]usize = @splat(0);
+    for (NonBosMask.dsv41_1214_gate_row_hashes, 0..) |entry, i| {
+        try testing.expect(entry.layer < 40);
+        per_layer[entry.layer] += 1;
+        for (NonBosMask.dsv41_1214_gate_row_hashes[0..i]) |prev| {
+            try testing.expect(entry.hash64 != prev.hash64);
+        }
+    }
+    for (0..40) |li| {
+        try testing.expectEqual(ref.layerSlice(li).len, per_layer[li]);
+        try testing.expectEqual(per_layer[li] != 0, NonBosMask.has1214Targets(li));
+    }
+
+    // 2. gateRowHash64 reads the low 64 bits of SHA-256 in little-endian order.
+    var row_zeros: [NonBosMask.dsv41_1214_gate_row_head_bytes]u8 = @splat(0);
+    var expected_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&row_zeros, &expected_digest, .{});
+    try testing.expectEqual(
+        std.mem.readInt(u64, expected_digest[0..8], .little),
+        NonBosMask.gateRowHash64(&row_zeros),
+    );
+
+    // 3. Bounds, overflow, non-target layer, and non-matching rows in resolve1214Layer.
+    var guard_bounds: NonBosMask = .{};
+    var buf: [8 * 256]u8 = @splat(0);
+    try testing.expectEqual(@as(usize, 0), guard_bounds.resolve1214Layer(max_layers, &buf, 8, 256));
+    try testing.expectEqual(@as(usize, 0), guard_bounds.resolve1214Layer(15, &buf, 8, 64));
+    try testing.expectEqual(@as(usize, 0), guard_bounds.resolve1214Layer(15, buf[0..1024], 8, 256));
+    try testing.expectEqual(@as(usize, 0), guard_bounds.resolve1214Layer(15, &buf, std.math.maxInt(usize), 256));
+    try testing.expectEqual(@as(usize, 0), guard_bounds.resolve1214Layer(15, &buf, std.math.maxInt(u16) + 2, 128));
+    try testing.expectEqual(@as(usize, 0), guard_bounds.resolve1214Layer(0, &buf, 8, 256));
+    try testing.expectEqual(@as(usize, 0), guard_bounds.resolve1214Layer(15, &buf, 8, 256));
+    try testing.expect(!guard_bounds.has_any);
+    try testing.expect(!guard_bounds.explicit);
+
+    // 4. Permutation-invariant row matching (including row_bytes > 128 stride, duplicate rows, and idempotency).
+    const row_bytes: usize = 256;
+    const experts_n: usize = 8;
+    var unpermuted: [experts_n * row_bytes]u8 = undefined;
+    for (0..experts_n) |e| {
+        const dst = unpermuted[e * row_bytes ..][0..row_bytes];
+        for (dst, 0..) |*b, j| b.* = @truncate((e * 37 + j * 13 + 5) & 0xff);
+    }
+    const want_hashes = [_]u64{
+        NonBosMask.gateRowHash64(unpermuted[1 * row_bytes ..][0..NonBosMask.dsv41_1214_gate_row_head_bytes]),
+        NonBosMask.gateRowHash64(unpermuted[4 * row_bytes ..][0..NonBosMask.dsv41_1214_gate_row_head_bytes]),
+        NonBosMask.gateRowHash64(unpermuted[6 * row_bytes ..][0..NonBosMask.dsv41_1214_gate_row_head_bytes]),
+    };
+    // Permute rows (e.g. mixed-rate STQ rate-group permutation): raw 1 -> 5, raw 4 -> 2, raw 6 -> 7;
+    // also verify tail bytes >= 128 do not perturb the 128-byte head hash.
+    const perm = [_]usize{ 3, 0, 4, 2, 5, 1, 7, 6 };
+    var permuted: [experts_n * row_bytes]u8 = undefined;
+    for (perm, 0..) |src_e, dst_e| {
+        @memcpy(permuted[dst_e * row_bytes ..][0..row_bytes], unpermuted[src_e * row_bytes ..][0..row_bytes]);
+        permuted[dst_e * row_bytes + row_bytes - 1] ^= 0xa5;
+    }
+    var resolved: NonBosMask = .{};
+    try testing.expectEqual(@as(usize, 3), resolved.resolveLayerHashes(35, &want_hashes, &permuted, experts_n, row_bytes));
+    try testing.expect(resolved.has_any);
+    try testing.expect(!resolved.explicit);
+    try testing.expectEqualSlices(u16, &.{ 2, 5, 7 }, resolved.layerSlice(35));
+    // Re-running on the same layer deduplicates cleanly without double-recording.
+    try testing.expectEqual(@as(usize, 0), resolved.resolveLayerHashes(35, &want_hashes, &permuted, experts_n, row_bytes));
+    try testing.expectEqualSlices(u16, &.{ 2, 5, 7 }, resolved.layerSlice(35));
+
+    // Duplicate matching rows before a second target do not prematurely short-circuit scanning.
+    var dup_rows = permuted;
+    @memcpy(dup_rows[0 * row_bytes ..][0..row_bytes], permuted[2 * row_bytes ..][0..row_bytes]);
+    var dup_resolved: NonBosMask = .{};
+    try testing.expectEqual(@as(usize, 4), dup_resolved.resolveLayerHashes(29, &want_hashes, &dup_rows, experts_n, row_bytes));
+    try testing.expectEqualSlices(u16, &.{ 0, 2, 5, 7 }, dup_resolved.layerSlice(29));
 }

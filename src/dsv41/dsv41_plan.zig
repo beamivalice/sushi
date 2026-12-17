@@ -50,6 +50,7 @@ pub const Probe = struct {
     want: Want = .last,
     verify: bool = false,
     has_img: bool = false,
+    uniform_bos: bool = false,
     ced_skip: bool = false,
     route_spec: bool = true,
     lazy_head: bool = false,
@@ -141,11 +142,30 @@ pub const Passes = plan.probe.Passes;
 
 fn spreadIds(c: *const cfg_mod.Config, ids: []u32, kind: Ids, has_img: bool) void {
     if (has_img and c.image_token_id != 0 and ids.len > 1) {
-        ids[0] = 0;
+        const bos = if (c.non_bos_mask.has_any) c.bos_token_id.? else 0;
+        ids[0] = bos;
         for (ids[1..]) |*t| t.* = c.image_token_id;
+        if (c.non_bos_mask.has_any and ids.len > 2) ids[ids.len - 1] = bos;
         return;
     }
     plan.probe.fillSpreadIds(ids, kind, c.vocab, c.image_token_id, 7);
+    // Both dry fills must exercise the same mixed-row scratch across both TP microbatch halves and the CED tail.
+    if (c.non_bos_mask.has_any and ids.len > 1) {
+        const bos = c.bos_token_id.?;
+        const non_bos: u32 = @intFromBool(bos == 0);
+        ids[0] = bos;
+        ids[1] = non_bos;
+        ids[ids.len - 2] = non_bos;
+        ids[ids.len - 1] = bos;
+    }
+}
+
+fn joinedIds(c: *const cfg_mod.Config, ids: []u32, kind: Ids, slot: usize) void {
+    spreadIds(c, ids, kind, false);
+    if (c.non_bos_mask.has_any and ids.len == 1) {
+        const bos = c.bos_token_id.?;
+        ids[0] = if (slot == 0) bos else @intFromBool(bos == 0);
+    }
 }
 
 fn dryPend(m: *const Model, st: *store_mod.State, n: usize) !void {
@@ -346,6 +366,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
     const ids_buf = try gpa.alloc(u32, @max(probe.rows, 1));
     defer gpa.free(ids_buf);
     spreadIds(&m.cfg, ids_buf[0..probe.rows], ids_kind, probe.has_img);
+    if (probe.uniform_bos) @memset(ids_buf[0..probe.rows], m.cfg.bos_token_id.?);
 
     var probe_suppress: ?mlx.mlx_array = null;
     defer if (probe_suppress) |a| {
@@ -399,7 +420,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
                     }
                     rptrs[i] = &reqs[i];
                     const w: usize = probe.groups[i];
-                    spreadIds(&m.cfg, seg_ids[i][0..w], ids_kind, false);
+                    joinedIds(&m.cfg, seg_ids[i][0..w], ids_kind, i);
                     segs[i] = .{ .request = &reqs[i], .ids = seg_ids[i][0..w] };
                     t1s[i] = seg_ids[i][0];
                     if ((probe.phase == .joined and w > 1) or probe.phase == .finish_verify_joined) {
@@ -2009,6 +2030,7 @@ pub const DrySession = struct {
             self.ids_buf = next_buf;
         }
         spreadIds(&m.cfg, self.ids_buf[0..probe.rows], ids_kind, probe.has_img);
+        if (probe.uniform_bos) @memset(self.ids_buf[0..probe.rows], m.cfg.bos_token_id.?);
 
         m.route_spec = probe.route_spec;
         m.serves_rows = self.serves_was or (probe.phase == .joined or probe.phase == .draft_batch or probe.phase == .finish_verify_joined);
@@ -2104,7 +2126,7 @@ pub const DrySession = struct {
                                 }
                                 st_in.rptrs[i] = &sess.reqs[i];
                                 const w: usize = pr.groups[i];
-                                spreadIds(&mdl.cfg, st_in.seg_ids[i][0..w], st_in.ids_kind, false);
+                                joinedIds(&mdl.cfg, st_in.seg_ids[i][0..w], st_in.ids_kind, i);
                                 st_in.segs[i] = .{ .request = &sess.reqs[i], .ids = st_in.seg_ids[i][0..w] };
                                 st_in.t1s[i] = st_in.seg_ids[i][0];
                                 if ((pr.phase == .joined and w > 1) or pr.phase == .finish_verify_joined) {
@@ -2651,6 +2673,11 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         const lazy = m.lazy_head and r == 1;
         try session.runProbe(.{ .phase = ph, .rows = r, .n = 0, .want = .last, .lazy_head = lazy, .route_spec = m.route_spec }, .spread);
         probes += 1;
+        // Mixed rows bypass segFfnIn on masked layers. Discover the fused arm too.
+        if (m.cfg.non_bos_mask.has_any and r >= 2 and r <= 6) {
+            try session.runProbe(.{ .phase = ph, .rows = r, .uniform_bos = true, .route_spec = m.route_spec }, .zeros);
+            probes += 1;
+        }
         const n_deep = p.reach -| r;
         if (n_deep > 0) {
             try session.runProbe(.{ .phase = ph, .rows = r, .n = n_deep, .want = .last, .lazy_head = lazy, .route_spec = m.route_spec }, .spread);
@@ -2843,6 +2870,7 @@ pub const EnvelopeKeyInput = struct {
     dspark_block: ?u32 = null,
     stochastic_draft: bool = false,
     has_vision: bool = false,
+    guarded_layers: u64 = 0,
     encode: ?VisionEncodeKey = null,
     has_suppress: bool = false,
     alignment: u64 = plan.region.default_alignment,
@@ -2978,6 +3006,13 @@ pub fn envelopeKeyFor(
         .dspark_block = if (m.dspark != null) m.cfg.dspark.block else null,
         .stochastic_draft = m.dspark != null and dsv41_serving.stochasticDraftEnabled(),
         .has_vision = has_vision,
+        .guarded_layers = blk: {
+            var bits: u64 = 0;
+            for (m.cfg.non_bos_mask.counts, 0..) |count, li| {
+                if (count != 0) bits |= @as(u64, 1) << @intCast(li);
+            }
+            break :blk bits;
+        },
         .encode = if (has_encode) .{
             .quantized = vision_quantized,
             .max_patches = max_patches,

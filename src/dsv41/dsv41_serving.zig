@@ -316,6 +316,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     // The trunk's bills price the arms this load serves; `arch_config.adoptLoaded` hands them to the caller's config.
     shell.config.dsv41.?.wide_arms = mdl.cfg.wide_arms;
     shell.config.dsv41.?.spill_pools = mdl.cfg.spill_pools;
+    shell.config.dsv41.?.non_bos_mask = mdl.cfg.non_bos_mask;
     // Join any background expert SSD read strictly before setting visit schedule, `borrow_from`, probing/starting prefetch, or routing.
     try engine.awaitAsyncResidentLoad();
     try engine.awaitAsyncWarmCache();

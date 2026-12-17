@@ -2372,7 +2372,7 @@ fn expectMaskedRoute(sc: *Scope, full: *Model, cut: *Model, d: *const expert_usa
     const c = &full.cfg;
     const k = c.top_k;
     const rows: usize = @intCast(dim(h, 0));
-    const r = try router(sc, cut.moeCtx(), li, h, none, null, false);
+    const r = try router(sc, cut.moeCtx(), li, h, none, .{}, null, false);
     const idx = try sc_mod.hostI32(try sc.astype(r.idx, .int32));
     const wts = try sc_mod.hostF32(r.wts);
 
@@ -2604,12 +2604,12 @@ test "dsv41 vision: an image row picks its experts by the image bias, a text row
     for (0..m.cfg.layers) |li| {
         const ly = &m.layers[li];
         const k = ly.top_k;
-        const text = try router(&sc, m.moeCtx(), li, h, none, null, false);
-        const mixed = try router(&sc, m.moeCtx(), li, h, img, null, false);
+        const text = try router(&sc, m.moeCtx(), li, h, none, .{}, null, false);
+        const mixed = try router(&sc, m.moeCtx(), li, h, img, .{}, null, false);
         const saved = ly.gate_bias;
         defer ly.gate_bias = saved;
         ly.gate_bias = ly.gate_bias_vl;
-        const vl = try router(&sc, m.moeCtx(), li, h, none, null, false);
+        const vl = try router(&sc, m.moeCtx(), li, h, none, .{}, null, false);
         ly.gate_bias = saved;
         const mixed_idx = try sc_mod.hostI32(try sc.astype(mixed.idx, .int32));
         const text_idx = try sc_mod.hostI32(try sc.astype(text.idx, .int32));
