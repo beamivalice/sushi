@@ -157,6 +157,7 @@ pub const SoloCost = struct {
     pub const default_draft_ms: f32 = 6;
 
     plain_ms: f32 = default_plain_ms,
+    plain_measured: bool = false,
     verify_overhead_ms: ?f32 = null,
     pipelined_plain: bool = false,
     // A warm serial probe can underprice cold SSD rounds. Keep fast backoff
@@ -184,7 +185,9 @@ pub const SoloCost = struct {
     }
 
     fn updatePlain(self: *SoloCost, ms: f32) void {
-        self.plain_ms = bounded(self.plain_ms, ms);
+        const old = self.plain_ms;
+        self.plain_ms = bounded(old, ms);
+        if (ms >= old * 0.7 and ms <= old * 1.5) self.plain_measured = true;
         if (self.streamed_backoff_ms) |ref| self.streamed_backoff_ms = bounded(ref, ms);
     }
 
@@ -232,6 +235,11 @@ pub const SoloCost = struct {
         const step = (verify_ms - self.verifyBase()) / @as(f32, @floatFromInt(rows - 1));
         const min_step: f32 = if (self.prior >= 5.0) 1.0 else 0.3;
         self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, min_step)), min_step, 40);
+    }
+
+    /// Updates only `draft_ms` without fitting `step_ms` against an unmeasured `plain_ms` prior.
+    pub fn observeDraftOnly(self: *SoloCost, draft_ms: f32) void {
+        if (std.math.isFinite(draft_ms) and draft_ms > 0) self.draft_ms = bounded(self.draft_ms, draft_ms);
     }
 
     /// Any tick: the step moves back toward its prior.
@@ -823,6 +831,8 @@ pub const FastBackoffConfig = struct {
     edge_keep: f32 = 0.8,
     edge_gain: f32 = 0.2,
     max_period: u32 = 16,
+    /// When true, a winning round (`saved >= 0`) does not trigger new backoff debt while `edge` recovers.
+    only_on_loss: bool = false,
 };
 
 pub const EpisodeConfig = struct {
@@ -941,8 +951,10 @@ pub const EpisodeGate = struct {
                 self.edge = fb.edge_keep * self.edge + fb.edge_gain * saved;
             }
             if (self.edge < 0) {
-                self.owed = self.period;
-                self.period = @min(self.period * 2, fb.max_period);
+                if (!fb.only_on_loss or saved < 0) {
+                    self.owed = self.period;
+                    self.period = @min(self.period * 2, fb.max_period);
+                }
             } else {
                 self.period = 1;
             }

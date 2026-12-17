@@ -198,7 +198,7 @@ pub const SoloPolicy = struct {
 
     pub const gate_cfg: cost_model.EpisodeConfig = .{
         .episode_reprice = true,
-        .fast_backoff = .{},
+        .fast_backoff = .{ .only_on_loss = true },
     };
 
     low_stages: u2 = 0,
@@ -329,9 +329,19 @@ pub const SoloPolicy = struct {
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
         self.updateDraftLadder(stage_accepted);
         self.observeCalib(p[0..n], verified -| 1, accepted);
-        self.cost.observeRound(verified, verify_ms, draft_ms);
+        if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured and verified >= 2) {
+            // Avoid fitting marginal row cost against the unmeasured streamed default plain prior.
+            self.cost.observeDraftOnly(draft_ms);
+        } else {
+            self.cost.observeRound(verified, verify_ms, draft_ms);
+        }
         const round_ms: f32 = draft_ms + verify_ms;
-        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.streamed_backoff_ms orelse self.cost.plain_ms);
+        // Defer streamed fast-backoff until the first serial probe or an un-clamped plain sample.
+        const backoff_ref: ?f32 = if (self.isStreamedCost() and self.gate.serial_ms == null and (verified >= 2 or !self.cost.plain_measured))
+            null
+        else
+            self.cost.streamed_backoff_ms orelse self.cost.plain_ms;
+        self.gate.observeRoundWithRef(round_ms, 1 + accepted, backoff_ref);
     }
 
     pub fn observeGroupedRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
@@ -382,8 +392,16 @@ pub const SoloPolicy = struct {
             self.cost.streamed_backoff_ms = std.math.clamp(@as(f32, @floatCast(serial_f64)), ref, ref * 8.0);
         }
         self.cost.plain_ms = serial;
+        self.cost.plain_measured = true;
         if (serial > old * 1.10) {
             self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+            if (self.gate.cfg.fast_backoff) |fb| {
+                // Clear stale fast-backoff debt from the lower baseline and scale edge to the measured plain step.
+                const floor_edge: f32 = @max(fb.edge_start, if (self.isStreamedCost()) serial * 0.5 else fb.edge_start);
+                self.gate.edge = @max(self.gate.edge, floor_edge);
+                self.gate.owed = 0;
+                self.gate.period = 1;
+            }
         } else if (serial < old * 0.90) {
             self.cost.step_ms = @max(self.cost.step_ms, self.cost.prior);
         }
