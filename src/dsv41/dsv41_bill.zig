@@ -509,7 +509,12 @@ fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
     const c = config.dsv41 orelse return 1;
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return 1;
     const hw_max = sched.hwJoinedRowsMax();
-    if (config.expert_resident) return hw_max;
+    if (config.expert_resident) {
+        const exl3 = @import("sushi_exl3");
+        const w_mod = @import("dsv41_weights.zig");
+        if (hw_max > 1 and !w_mod.exact_matmul and exl3.kernels.gemmNaxOn()) return w_mod.JOINED_NARROW_ROWS;
+        return hw_max;
+    }
     return sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, hw_max);
 }
 

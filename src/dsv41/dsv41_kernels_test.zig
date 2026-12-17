@@ -3949,24 +3949,42 @@ test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallba
     }
 }
 
-test "dsv41 moe: joinedDecodeMoeRow gates 17..64 joined .rows cleanly without touching solo prefill" {
-    const prefill_mode: @import("sushi_exl3").project_rows.Mode = .{};
-    const rows_mode: @import("sushi_exl3").project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
-    // <= 16 and > JOINED_NARROW_ROWS (64) stay off joinedDecodeMoeRow.
+test "dsv41 moe: joinedDecodeMoeRow gates 17..192 joined .rows cleanly without touching solo prefill" {
+    const exl3 = @import("sushi_exl3");
+    const prefill_mode: exl3.project_rows.Mode = .{};
+    const rows_mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    // <= 16 and > JOINED_NARROW_ROWS (192) stay off joinedDecodeMoeRow.
     try testing.expect(!moe_mod.joinedDecodeMoeRow(1, 6, rows_mode));
     try testing.expect(!moe_mod.joinedDecodeMoeRow(16, 6, rows_mode));
-    try testing.expect(!moe_mod.joinedDecodeMoeRow(65, 6, rows_mode));
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(193, 6, rows_mode));
     // Solo prefill (i8_row32 == false) never enters joinedDecodeMoeRow.
     for ([_]usize{ 17, 20, 24, 32, 48, 64 }) |r| {
         try testing.expect(!moe_mod.joinedDecodeMoeRow(r, 6, prefill_mode));
         try testing.expect(moe_mod.joinedDecodeMoeRow(r, 6, rows_mode));
     }
-    // Slot ceiling guard (`DECODE_GROUP_MAX_SLOTS = 512`): 32 * 16 = 512 ok, 32 * 17 = 544 rejected;
-    // 64 * 8 = 512 ok, 64 * 9 = 576 rejected.
-    try testing.expect(moe_mod.joinedDecodeMoeRow(32, 16, rows_mode));
-    try testing.expect(!moe_mod.joinedDecodeMoeRow(32, 17, rows_mode));
-    try testing.expect(moe_mod.joinedDecodeMoeRow(64, 8, rows_mode));
-    try testing.expect(!moe_mod.joinedDecodeMoeRow(64, 9, rows_mode));
+    // NAX bypasses the SIMD 512-slot cap through JOINED_NARROW_ROWS (192).
+    {
+        const nax = exl3.device.forceMatrix(true);
+        defer nax.end();
+        for ([_]usize{ 65, 96, 128, 192 }) |r| {
+            try testing.expect(!moe_mod.joinedDecodeMoeRow(r, 6, prefill_mode));
+            try testing.expect(moe_mod.joinedDecodeMoeRow(r, 6, rows_mode));
+        }
+        try testing.expect(moe_mod.joinedDecodeMoeRow(32, 17, rows_mode));
+        try testing.expect(moe_mod.joinedDecodeMoeRow(64, 9, rows_mode));
+        try testing.expect(!moe_mod.joinedDecodeMoeRow(193, 6, rows_mode));
+    }
+    // Non-NAX enforces `DECODE_GROUP_MAX_SLOTS = 512`: 32 * 16 = 512 ok, 32 * 17 = 544 rejected;
+    // 64 * 8 = 512 ok, 64 * 9 = 576 rejected; 86 * 6 = 516 rejected.
+    {
+        const simd = exl3.device.forceMatrix(false);
+        defer simd.end();
+        try testing.expect(moe_mod.joinedDecodeMoeRow(32, 16, rows_mode));
+        try testing.expect(!moe_mod.joinedDecodeMoeRow(32, 17, rows_mode));
+        try testing.expect(moe_mod.joinedDecodeMoeRow(64, 8, rows_mode));
+        try testing.expect(!moe_mod.joinedDecodeMoeRow(64, 9, rows_mode));
+        try testing.expect(!moe_mod.joinedDecodeMoeRow(86, 6, rows_mode));
+    }
 }
 
 test "dsv41 moe: joinedDecodeMoeDispatch selects sorted NAX + shared-expand on M5 and group=4 SIMD fallback off-NAX for rows=17,24,32" {

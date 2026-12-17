@@ -3,7 +3,7 @@
 const testing = @import("std").testing;
 pub const TARGET_CONCURRENT_TGS: usize = 64;
 pub const max_batch_rows: usize = 4 * 8;
-pub const max_joined_rows: usize = 64;
+pub const max_joined_rows: usize = 192;
 
 // Index by starting row so callers may supply bindings in any order. Walking
 // from zero must visit every slot exactly once, excluding gaps and overlaps.

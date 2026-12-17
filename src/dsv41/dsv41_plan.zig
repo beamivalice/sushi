@@ -585,7 +585,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, store_mod.joinedSlotsCap()) else 0,
+        .joined = if (joined > 1) @min(joined, store_mod.narrowCap()) else 0,
     };
     errdefer p.deinit();
 
@@ -2376,6 +2376,15 @@ pub const GroupTicks = struct {
         }
     }
 
+    /// Next total-row probe point for `covering` and off-plan warm: every integer through `NAX_ROWS_MAX` (64),
+    /// then `65` (entry into dynamic-M `Arm.gemm`), 32-row tile steps, and `limit`.
+    pub fn nextCoveringTotal(cur: usize, limit: usize) usize {
+        const dense_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+        if (cur <= dense_max) return cur + 1;
+        if (cur >= limit) return limit + 1;
+        return @min(((cur / 32) + 1) * 32, limit);
+    }
+
     /// The ticks whose kernels a served tick takes, for the pipelines. Specialized kernels vary along 1D
     /// orthogonal axes (`total` joined rows, `lm_head_nax`, per-segment `w` past `rowsMax`, `plain` count for
     /// `commitMainJoined`, `n > 8` ring-batch chunking, `total_kept` in finish, `total_b` and Markov `M ∈ 2..8`
@@ -2393,7 +2402,7 @@ pub const GroupTicks = struct {
         var seen_plain2 = false;
         {
             var total: usize = 3;
-            while (total <= self.joined) : (total += 1) {
+            while (total <= self.joined) : (total = nextCoveringTotal(total, self.joined)) {
                 const n = @max(@as(usize, 2), (total + v - 1) / v);
                 if (n > store_mod.max_joined_slots or n >= total) continue;
                 var groups: [store_mod.max_joined_slots]u32 = undefined;
@@ -2475,7 +2484,7 @@ pub const GroupTicks = struct {
             }
             if (self.joined >= 4) {
                 var total_kept: usize = 2;
-                while (total_kept <= self.joined) : (total_kept += 1) {
+                while (total_kept <= self.joined) : (total_kept = nextCoveringTotal(total_kept, self.joined)) {
                     const k = @max(@as(usize, 2), (total_kept + v - 1) / v);
                     if (k * 2 > self.joined or k > store_mod.max_joined_slots) continue;
                     var blocks: [store_mod.max_joined_slots]u32 = undefined;
@@ -2520,7 +2529,7 @@ pub const GroupTicks = struct {
             var hit_k: [10]bool = @splat(false);
             var hit_uneven = false;
             var total_b: usize = 2;
-            while (total_b <= self.joined) : (total_b += 1) {
+            while (total_b <= self.joined) : (total_b = nextCoveringTotal(total_b, self.joined)) {
                 var chosen_k: usize = 0;
                 const k_lim = @min(self.joined - 1, store_mod.max_joined_slots);
                 // Prefer an unhit `k ∈ 2..9` that can realize `total_b` so Markov `M ∈ 2..8` and `k == 9` ride the sweep.
@@ -2905,7 +2914,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
 const tp_prefill_rev: u32 = 8;
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    const joined_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+    const joined_max: usize = @intCast(exl3.policy.NAX_WIDE_JOINED_MAX);
     var norm = in;
     norm.joined = if (in.joined > 1) @min(in.joined, joined_max) else 0;
     norm.logits_rows = @max(in.logits_rows, 0);
@@ -3051,7 +3060,7 @@ pub fn restoreFromEnvelope(
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, store_mod.joinedSlotsCap()) else 0,
+        .joined = if (joined > 1) @min(joined, store_mod.narrowCap()) else 0,
         .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
         .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
         .envelope_key = env.key,
@@ -3091,7 +3100,7 @@ test "dsv41_plan joined undo skips only writes disjoint from replay history" {
 
 test "dsv41 plan: envelopeKey normalizes joined, logits_rows, and degenerate TP1 sharded mode" {
     const t = std.testing;
-    const joined_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+    const joined_max: usize = @intCast(exl3.policy.NAX_WIDE_JOINED_MAX);
     const base: EnvelopeKeyInput = .{
         .manifest_key = .{ .scope = @splat('d'), .build = @splat('1') },
         .reach = 32768,

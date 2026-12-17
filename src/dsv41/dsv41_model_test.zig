@@ -391,7 +391,11 @@ test "dsv41 rows: a load that joins requests as rows steps one row on the exact 
     m.dspark_exact = false;
     try testing.expect(m.rowsOf(.rows).exact and m.rowsOf(.step).exact);
     try testing.expect(m.rowsOf(.rows).lm_head_nax and !m.rowsOf(.verify).lm_head_nax);
-    try testing.expectEqual(@as(usize, @intCast(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }))), m.maxJoinedRows());
+    const want_joined: usize = if (exl3.kernels.gemmNaxOn())
+        w_mod.JOINED_NARROW_ROWS
+    else
+        @intCast(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    try testing.expectEqual(want_joined, m.maxJoinedRows());
 }
 
 test "dsv41 fixture: prefill matches DeepSeek's reference in f32 with the QAT round trips off, whole and in chunks (DSV41_TINY)" {

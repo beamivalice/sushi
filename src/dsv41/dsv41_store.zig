@@ -35,10 +35,8 @@ pub const point_slots: usize = 12;
 pub const max_joined_slots: usize = 64;
 
 /// Compile-time ceiling of one narrow/joined forward pass's fixed owners (`x`, `cpre`, `targets`,
-/// `engram_rows`): sized from `exl3.project_rows.NAX_ROWS_MAX` (64 since the Qwen4/Dsv4.1 64-slot port,
-/// 32 before), covering every hardware the binary may run on; the live per-pass sizes come from
-/// `narrowCap()`.
-pub const narrow_cap: usize = @max(cfg_mod.verify_rows, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)));
+/// `engram_rows`): sized from `exl3.policy.NAX_WIDE_JOINED_MAX` (192); live per-pass sizes come from `narrowCap()`.
+pub const narrow_cap: usize = @max(cfg_mod.verify_rows, @as(usize, @intCast(exl3.policy.NAX_WIDE_JOINED_MAX)));
 
 /// SIMD-ceiling slots (16) on hardware without matrix units, where the joined tick stays narrow.
 pub const simd_joined_slots: usize = 16;
@@ -54,7 +52,8 @@ pub fn joinedSlotsCap() usize {
 /// Rows of one narrow/joined pass the fixed owners are actually sized for on this GPU: the live joined
 /// ceiling, floored at one slot's verify width so solo verify never needs the wide owners.
 pub fn narrowCap() usize {
-    return @max(@as(usize, @intCast(cfg_mod.verify_rows)), joinedSlotsCap());
+    const wide: usize = if (exl3.kernels.gemmNaxOn()) @intCast(exl3.policy.NAX_WIDE_JOINED_MAX) else joinedSlotsCap();
+    return @max(@as(usize, @intCast(cfg_mod.verify_rows)), wide);
 }
 
 /// Maximum rows of one speculative-routed pass (`specOn` / `specOnRows` disable route-spec past `DECODE_ROWS_MAX`).
@@ -2047,7 +2046,7 @@ test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpar
 test "dsv41 store: PassFixed decouples 64 joined slots from the live narrow ceiling" {
     try testing.expectEqual(@as(usize, 64), max_joined_slots);
     try testing.expectEqual(@as(usize, 16), simd_joined_slots);
-    try testing.expectEqual(@max(@as(usize, 17), @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))), narrow_cap);
+    try testing.expectEqual(@max(@as(usize, 17), @as(usize, @intCast(exl3.policy.NAX_WIDE_JOINED_MAX))), narrow_cap);
     try testing.expectEqual(@as(usize, 17), spec_cap);
     try testing.expectEqual(@as(usize, 17), slot_row_cap);
     try testing.expectEqual(slot_row_cap, PassFixed.urowsSlotRows());
@@ -2062,7 +2061,8 @@ test "dsv41 store: PassFixed decouples 64 joined slots from the live narrow ceil
     // Live gate: NAX serves the full 64-slot capacity, SIMD stays at the 16-slot ceiling.
     try testing.expect(joinedSlotsCap() == @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)) or
         joinedSlotsCap() == simd_joined_slots);
-    try testing.expectEqual(@max(@as(usize, 17), joinedSlotsCap()), narrowCap());
+    const want_narrow: usize = if (exl3.kernels.gemmNaxOn()) @intCast(exl3.policy.NAX_WIDE_JOINED_MAX) else joinedSlotsCap();
+    try testing.expectEqual(@max(@as(usize, 17), want_narrow), narrowCap());
     try testing.expect(pf.canCacheUnpacked(&.{
         .index_topk = 512,
         .head_dim = 512,

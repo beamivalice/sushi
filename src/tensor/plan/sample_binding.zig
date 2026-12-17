@@ -42,7 +42,10 @@ pub fn Bind(comptime Spec: type) type {
     return struct {
         pub const token_slots = sample_arena.token_slots;
         pub const max_verdict_rows: usize = Spec.max_verdict_rows;
-        pub const max_group_verdict_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+        pub const max_group_verdict_rows: usize = if (@hasDecl(Spec, "max_group_verdict_rows"))
+            Spec.max_group_verdict_rows
+        else
+            @intCast(exl3.project_rows.NAX_ROWS_MAX);
         pub const State = sample_arena.State;
         pub const Masks = sample_arena.Masks;
         pub const Probe = sample_arena.Probe;

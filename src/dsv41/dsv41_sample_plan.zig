@@ -21,6 +21,7 @@ const Spec = struct {
     pub const Plans = dsv41_plan.Plans;
     pub const Rounds = dsv41_dspark;
     pub const max_verdict_rows: usize = cfg_mod.ring_slack;
+    pub const max_group_verdict_rows: usize = @intCast(@import("sushi_exl3").policy.NAX_WIDE_JOINED_MAX);
     pub const probe_mix_err = error.Dsv41SampleProbeMix;
     pub const token_cfg: sample_arena.TokenConfig = .{
         .probe_grammar_off = false,

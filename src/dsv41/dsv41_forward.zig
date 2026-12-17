@@ -1639,8 +1639,8 @@ fn draftPass(
 /// Active requests stay in slot order. Each surviving lane advances one
 /// row in its original request-major logit span at each Markov depth.
 pub const MarkovBatch = struct {
-    slots: [8]usize = undefined,
-    indices: [8]i32 = undefined,
+    slots: [store_mod.max_joined_slots]usize = undefined,
+    indices: [store_mod.max_joined_slots]i32 = undefined,
     len: usize,
     depth: usize = 0,
 
@@ -1788,31 +1788,43 @@ pub fn draftBatch(
     var rows_all: [JOINED_NARROW_ROWS]A = undefined;
     var confs_all: [JOINED_NARROW_ROWS]A = undefined;
     var r0: usize = 0;
-    const can_batch_markov = !use_packed and fused and n_reqs >= 2 and n_reqs <= 8 and dim(mhead, 1) >= 1 and dim(mhead, 1) <= 256;
+    const can_batch_markov = !use_packed and fused and n_reqs >= 2 and n_reqs <= store_mod.max_joined_slots and dim(mhead, 1) >= 1 and dim(mhead, 1) <= 256;
     if (can_batch_markov) {
         var batch = MarkovBatch.init(widths);
-        var first: [8]i32 = undefined;
+        var first: [store_mod.max_joined_slots]i32 = undefined;
         for (t1s, 0..) |t1, i| first[i] = @intCast(t1);
         var prevs = try sc.ints(first[0..n_reqs], &.{ci(n_reqs)});
         while (batch.len > 0) {
             const count = batch.len;
-            const step = if (count == 1)
-                try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, prevs, hout, ds.conf, @intCast(batch.indices[0]), with_heads)
-            else
-                try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, prevs, hout, ds.conf, batch.rows(), with_heads);
-            for (batch.rows(), 0..) |row, a| {
-                const pos: usize = @intCast(row);
-                picks_all[pos] = if (count == 1) step.pick else try sc.slice(step.pick, 0, a, a + 1);
-                if (with_heads) rows_all[pos] = if (count == 1) step.row else try sc.slice(step.row, 0, a, a + 1);
-                if (with_conf) confs_all[pos] = if (count == 1) step.conf else try sc.slice(step.conf, 0, a, a + 1);
+            const active_rows = batch.rows();
+            var single_pick: A = none;
+            var chunk_off: usize = 0;
+            while (chunk_off < count) {
+                const chunk = @min(@as(usize, 8), count - chunk_off);
+                const chunk_rows = active_rows[chunk_off .. chunk_off + chunk];
+                const chunk_prevs = if (chunk_off == 0 and chunk == count) prevs else try sc.slice(prevs, 0, chunk_off, chunk_off + chunk);
+                const step = if (chunk == 1)
+                    try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, chunk_prevs, hout, ds.conf, @intCast(chunk_rows[0]), with_heads)
+                else
+                    try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, chunk_prevs, hout, ds.conf, chunk_rows, with_heads);
+                if (chunk_off == 0 and chunk == count) single_pick = step.pick;
+                for (chunk_rows, 0..) |row, a| {
+                    const pos: usize = @intCast(row);
+                    picks_all[pos] = if (chunk == 1) step.pick else try sc.slice(step.pick, 0, a, a + 1);
+                    if (with_heads) rows_all[pos] = if (chunk == 1) step.row else try sc.slice(step.row, 0, a, a + 1);
+                    if (with_conf) confs_all[pos] = if (chunk == 1) step.conf else try sc.slice(step.conf, 0, a, a + 1);
+                }
+                chunk_off += chunk;
             }
             batch.advance(widths);
-            // The whole pick vector is already the next input until a lane retires.
-            prevs = step.pick;
-            if (batch.len != 0 and batch.len < count) {
-                var active: [8]A = undefined;
-                for (batch.rows(), 0..) |row, a| active[a] = picks_all[@intCast(row - 1)];
-                prevs = try sc.concat(active[0..batch.len], 0);
+            if (batch.len != 0) {
+                if (batch.len == count and single_pick.ctx != null) {
+                    prevs = single_pick;
+                } else {
+                    var active: [store_mod.max_joined_slots]A = undefined;
+                    for (batch.rows(), 0..) |row, a| active[a] = picks_all[@intCast(row - 1)];
+                    prevs = try sc.concat(active[0..batch.len], 0);
+                }
             }
         }
     } else for (t1s, widths) |t1, b| {

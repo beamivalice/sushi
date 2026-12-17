@@ -5031,23 +5031,30 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
         const ca = try host_side.made(mlx.mlx_array_new_data(comb_f.ptr, &[_]c_int{ @intCast(rows), 4, 4 }, 3, .float32));
         defer _ = mlx.mlx_array_free(ca);
         const epi: rg.StreamExpand = .{ .x = xa, .post = pa, .comb = ca };
+        const epi_fp32: rg.StreamExpand = .{ .x = xa, .post = pa, .comb = ca, .fp32 = true };
 
-        // 1. SIMD group=4 reference (routed_nax_off = true) for both shared-only and shared+expand.
+        // 1. SIMD group=4 reference (routed_nax_off = true) for both shared-only and shared+expand (tf32 + fp32).
         kernels.setDecodeParams(dec);
         const calls_ref0 = rg.routed_nax_calls;
         const ref_sh = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{ .routed_nax_off = true });
         defer _ = mlx.mlx_array_free(ref_sh);
         const ref_exp = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{ .routed_nax_off = true, .expand = epi });
         defer _ = mlx.mlx_array_free(ref_exp);
+        const ref_exp_fp32 = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{ .routed_nax_off = true, .expand = epi_fp32 });
+        defer _ = mlx.mlx_array_free(ref_exp_fp32);
         try mlx.check(mlx.mlx_array_eval(ref_sh));
         try mlx.check(mlx.mlx_array_eval(ref_exp));
+        try mlx.check(mlx.mlx_array_eval(ref_exp_fp32));
         try t.expectEqual(calls_ref0, rg.routed_nax_calls);
         var cr_sh = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cr_sh);
         var cr_exp = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cr_exp);
+        var cr_exp_fp32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cr_exp_fp32);
         const ref_sh_f = try toF32(e, ref_sh, &cr_sh);
         const ref_exp_f = try toF32(e, ref_exp, &cr_exp);
+        const ref_exp_fp32_f = try toF32(e, ref_exp_fp32, &cr_exp_fp32);
 
         // 2. Default Sorted BF16 NAX path (shared-only and shared+expand); rows 24 and 32 reuse
         //    the exact pipelines compiled at rows=17 with 0 late PSOs under seal.
@@ -5062,16 +5069,22 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
         defer _ = mlx.mlx_array_free(got_sh);
         const got_exp = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{ .expand = epi });
         defer _ = mlx.mlx_array_free(got_exp);
+        const got_exp_fp32 = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{ .expand = epi_fp32 });
+        defer _ = mlx.mlx_array_free(got_exp_fp32);
         try mlx.check(mlx.mlx_array_eval(got_sh));
         try mlx.check(mlx.mlx_array_eval(got_exp));
-        try t.expectEqual(calls0 + 2, rg.routed_nax_calls);
+        try mlx.check(mlx.mlx_array_eval(got_exp_fp32));
+        try t.expectEqual(calls0 + 3, rg.routed_nax_calls);
         if (seal_nax) try t.expectEqual(pipes_before_nax, mlx.engine.pipelinesMade().count);
         var cg_sh = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cg_sh);
         var cg_exp = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cg_exp);
+        var cg_exp_fp32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg_exp_fp32);
         try t.expect(relRms(try toF32(e, got_sh, &cg_sh), ref_sh_f) < 0.005);
         try t.expect(relRms(try toF32(e, got_exp, &cg_exp), ref_exp_f) < 0.005);
+        try t.expect(relRms(try toF32(e, got_exp_fp32, &cg_exp_fp32), ref_exp_fp32_f) < 0.005);
 
         // 3. Sorted INT8 NAX path when int8MoE serves this codec/rates (shared-only & shared+expand, 0 late PSOs).
         kernels.int8_moe_force = true;
@@ -5082,21 +5095,28 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
             defer _ = mlx.mlx_array_free(i8_sh);
             const i8_exp = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{ .expand = epi });
             defer _ = mlx.mlx_array_free(i8_exp);
+            const i8_exp_fp32 = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{ .expand = epi_fp32 });
+            defer _ = mlx.mlx_array_free(i8_exp_fp32);
             try mlx.check(mlx.mlx_array_eval(i8_sh));
             try mlx.check(mlx.mlx_array_eval(i8_exp));
-            try t.expectEqual(calls_i8 + 2, rg.routed_nax_calls);
+            try mlx.check(mlx.mlx_array_eval(i8_exp_fp32));
+            try t.expectEqual(calls_i8 + 3, rg.routed_nax_calls);
             if (seal_nax) try t.expectEqual(pipes_before_i8, mlx.engine.pipelinesMade().count);
             var ci_sh = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(ci_sh);
             var ci_exp = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(ci_exp);
+            var ci_exp_fp32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ci_exp_fp32);
             const err_i8_sh = relRms(try toF32(e, i8_sh, &ci_sh), ref_sh_f);
             const err_i8_exp = relRms(try toF32(e, i8_exp, &ci_exp), ref_exp_f);
-            errdefer std.debug.print("int8 rows={d}: relRms sh={d} exp={d}\n", .{ rows, err_i8_sh, err_i8_exp });
+            const err_i8_exp_fp32 = relRms(try toF32(e, i8_exp_fp32, &ci_exp_fp32), ref_exp_fp32_f);
+            errdefer std.debug.print("int8 rows={d}: relRms sh={d} exp={d} fp32={d}\n", .{ rows, err_i8_sh, err_i8_exp, err_i8_exp_fp32 });
             // 2-stage int8 quantization (gate/up + SwiGLU + down) has ~6-7% synthetic relRms vs f16/bf16 SIMD,
             // while matching `moePrefillClamped + sh` tightly on the routed plane.
             try t.expect(err_i8_sh < 0.10);
             try t.expect(err_i8_exp < 0.10);
+            try t.expect(err_i8_exp_fp32 < 0.10);
             if (!seal_nax) {
                 const i8_pref = try rg.moePrefillEarlyTo(e, xb, &tm, f.slots, f.scores, f.topk(), limit, null, .float32);
                 defer _ = mlx.mlx_array_free(i8_pref);

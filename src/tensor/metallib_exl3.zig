@@ -2126,6 +2126,7 @@ test "sorted inverse shared and shared-expand reduce kernels resolve cleanly in 
         };
         var res: Resolved = .{};
         try t.expect(resolve("sushi_exl3_sorted_inverse_reduce_shared_expand", &ins, &.{cs.x_dt}, &targs, &res));
+        try t.expect(resolve("sushi_exl3_sorted_inverse_reduce_shared_expand_fp32", &ins, &.{cs.x_dt}, &targs, &res));
     }
 }
 

@@ -2370,3 +2370,29 @@ test "splithunt #1095: ablationWorkspace covers grouped copy-draft verify batche
     try t.expect(hold >= need_11_11);
     try t.expect(hold >= need_16_16);
 }
+
+test "dsv41 bill: resident NAX ablationWorkspace covers 192-row joined verify" {
+    const profile = @import("sushi_exl3").device.forceMatrix(true);
+    defer profile.end();
+    const t = std.testing;
+    var config: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .static_prefill_chunk = 256,
+        .max_concurrent = 32,
+    };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.cooler.for_test = true;
+    const c = &config.dsv41.?;
+    var l: @import("../billing/ledger.zig").Ledger = .{};
+    l.served_context.store(4620, .release);
+    config.static_ledger = &l;
+
+    const hold = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    const peer_end: u64 = 4620 + dsv41_config.verify_rows;
+    var seqs32: [32]u64 = @splat(peer_end);
+    seqs32[0] = 1 + 64 + dsv41_config.verify_rows;
+    const rows32: [32]u64 = @splat(6);
+    try t.expect(hold >= dsv41_bill.joinedGroupsCapOnWith(c, true, &rows32, &seqs32, true));
+}

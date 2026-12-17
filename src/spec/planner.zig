@@ -643,7 +643,7 @@ pub fn allocateGroupWidths(
     probs: []const []const f32,
     out_rows: []usize,
 ) void {
-    allocateGroupWidthsWithCensus(n, cap, base_ms, row_ms, min_rows, max_rows_slot, probs, out_rows, null);
+    allocateGroupWidthsCurve(n, cap, base_ms, row_ms, 1.0, 0.15, min_rows, max_rows_slot, probs, out_rows, null);
 }
 
 pub fn allocateGroupWidthsWithCensus(
@@ -651,6 +651,22 @@ pub fn allocateGroupWidthsWithCensus(
     cap: usize,
     base_ms: f64,
     row_ms: f64,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    out_rows: []usize,
+    census: ?*spec_types.AllocCensus,
+) void {
+    allocateGroupWidthsCurve(n, cap, base_ms, row_ms, 1.0, 0.15, min_rows, max_rows_slot, probs, out_rows, census);
+}
+
+pub fn allocateGroupWidthsCurve(
+    n: usize,
+    cap: usize,
+    base_ms: f64,
+    row_ms: f64,
+    moe_row_decay: f64,
+    moe_floor_frac: f64,
     min_rows: []const usize,
     max_rows_slot: []const usize,
     probs: []const []const f32,
@@ -677,7 +693,8 @@ pub fn allocateGroupWidthsWithCensus(
     }
     if (!std.math.isFinite(row_ms) or row_ms <= 0) return;
     const safe_base = if (std.math.isFinite(base_ms) and base_ms > 0) base_ms else 1e-3;
-    var exp_ms: f64 = safe_base + row_ms * @as(f64, @floatFromInt(total_rows -| n));
+    var exp_ms: f64 = safe_base;
+    for (n..total_rows) |m_idx| exp_ms += cost_model.GroupCost.marginalRowCost(row_ms, moe_row_decay, moe_floor_frac, m_idx);
     var pass_caps: [2]usize = undefined;
     var n_passes: usize = 0;
     if (cap > 2 * n) {
@@ -702,12 +719,13 @@ pub fn allocateGroupWidthsWithCensus(
                 }
             }
             const bi = best_i orelse break;
-            if (best_q * exp_ms <= exp_tok * row_ms) break;
+            const step_ms = cost_model.GroupCost.marginalRowCost(row_ms, moe_row_decay, moe_floor_frac, total_rows);
+            if (best_q * exp_ms <= exp_tok * step_ms) break;
             surv[bi] = best_q;
             out_rows[bi] += 1;
             total_rows += 1;
             exp_tok += best_q;
-            exp_ms += row_ms;
+            exp_ms += step_ms;
         }
     }
     if (census) |c| if (total_rows >= cap) {
@@ -727,7 +745,8 @@ pub fn allocateGroupWidthsWithCensus(
                 }
             }
             const bi = best_i orelse break;
-            if (best_q * exp_ms <= exp_tok * row_ms) break;
+            const step_ms = cost_model.GroupCost.marginalRowCost(row_ms, moe_row_decay, moe_floor_frac, total_rows);
+            if (best_q * exp_ms <= exp_tok * step_ms) break;
             if (out_rows[bi] == 1 and sim_rows[bi] == 1) {
                 c.cap_blocked_first_draft[bi] = true;
             }
@@ -735,8 +754,9 @@ pub fn allocateGroupWidthsWithCensus(
             c.refused_exp_tok[bi] += best_q;
             surv[bi] = best_q;
             sim_rows[bi] += 1;
+            total_rows += 1;
             exp_tok += best_q;
-            exp_ms += row_ms;
+            exp_ms += step_ms;
         }
     };
 }
@@ -807,7 +827,6 @@ pub fn predraftBatchProfitable(
     const base_ms = cost.plainAt(n);
     if (!std.math.isFinite(base_ms) or base_ms <= 0.0 or !std.math.isFinite(cost.row_ms) or cost.row_ms <= 0.0) return true;
     const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
-    const q_min = plain_rate * cost.row_ms;
     const draft_ms = if (std.math.isFinite(cost.draft_ms) and cost.draft_ms > 0.0) cost.draft_ms else 0.0;
     const m = if (std.math.isFinite(draft_margin)) std.math.clamp(draft_margin, 0.0, 1.0) else 1.0;
     const q_draft = plain_rate * draft_ms * m;
@@ -824,6 +843,7 @@ pub fn predraftBatchProfitable(
     var extra_used: usize = 0;
     var surplus: f64 = 0.0;
     while (extra_used < extra_cap) {
+        const q_min = plain_rate * cost.marginalRowMs(n + extra_used);
         var best_k: ?usize = null;
         var best_q: f64 = q_min;
         for (0..m_cand) |k| {
@@ -856,7 +876,7 @@ pub fn allocateGroupWidthsPiecewise(
     if (n == 0 or n > max_rows) return;
     const cliff = cost.cliff_rows;
     if (cliff == 0 or n > cliff or cap <= cliff) {
-        allocateGroupWidths(n, cap, cost.plainAt(n), cost.row_ms, min_rows, max_rows_slot, probs, out_rows);
+        allocateGroupWidthsCurve(n, cap, cost.plainAt(n), cost.row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, out_rows, null);
         return;
     }
 
@@ -867,14 +887,14 @@ pub fn allocateGroupWidthsPiecewise(
 
     const base_ms = cost.plainAt(n);
     var wide_rows: [max_rows]usize = @splat(1);
-    allocateGroupWidths(n, cap, base_ms + cost.cliff_ms, cost.wide_row_ms, min_rows, max_rows_slot, probs, wide_rows[0..n]);
+    allocateGroupWidthsCurve(n, cap, base_ms + cost.cliff_ms, cost.wide_row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, wide_rows[0..n], null);
     if (min_sum > cliff) {
         @memcpy(out_rows[0..n], wide_rows[0..n]);
         return;
     }
 
     var narrow_rows: [max_rows]usize = @splat(1);
-    allocateGroupWidths(n, cliff, base_ms, cost.row_ms, min_rows, max_rows_slot, probs, narrow_rows[0..n]);
+    allocateGroupWidthsCurve(n, cliff, base_ms, cost.row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, narrow_rows[0..n], null);
 
     var wide_total: usize = 0;
     for (wide_rows[0..n]) |w| wide_total += w;

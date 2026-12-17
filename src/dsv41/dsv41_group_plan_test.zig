@@ -197,3 +197,60 @@ test "dsv41 resident loop high priors keep every lane drafting at c4 through c8"
         }
     }
 }
+
+test "dsv41 grouped Markov batch tracks 32 concurrent slots with staggered retirement" {
+    const forward = @import("dsv41_forward.zig");
+    var widths: [32]u32 = undefined;
+    for (&widths, 0..) |*w, i| w.* = @intCast((i % 5) + 1);
+    var step = forward.MarkovBatch.init(&widths);
+    try testing.expectEqual(@as(usize, 32), step.len);
+    var offset: i32 = 0;
+    for (widths, 0..) |w, i| {
+        try testing.expectEqual(offset, step.rows()[i]);
+        offset += @intCast(w);
+    }
+    var rounds: usize = 0;
+    while (step.len > 0) : (rounds += 1) {
+        step.advance(&widths);
+    }
+    try testing.expectEqual(@as(usize, 5), rounds);
+}
+
+test "dsv41 saturating MoE cost curve widens c32 cap=192 beyond linear cutoff" {
+    var gs_sat: group_policy.GroupSchedState = .{};
+    gs_sat.ensure(sched.groupCostPolicy(40, 0), true);
+    gs_sat.cost.observePlain(32, 90.0);
+    try testing.expect(gs_sat.cost.marginalRowMs(160) < gs_sat.cost.marginalRowMs(32));
+    try testing.expect(gs_sat.cost.effExtraRows(32, 192) < 160.0);
+
+    var gs_lin = gs_sat;
+    gs_lin.cost.moe_row_decay = 1.0;
+    try testing.expectEqual(@as(f64, 160.0), gs_lin.cost.effExtraRows(32, 192));
+
+    const mins: [32]usize = @splat(1);
+    const limits: [32]usize = @splat(6);
+    const conf = [_]f32{ 0.82, 0.82, 0.82, 0.82, 0.82 };
+    const probs: [32][]const f32 = @splat(&conf);
+    var rows_sat: [32]usize = undefined;
+    var rows_lin: [32]usize = undefined;
+    group_policy.allocateGroupWidthsPiecewise(&gs_sat.cost, 32, 192, &mins, &limits, &probs, &rows_sat);
+    group_policy.allocateGroupWidthsPiecewise(&gs_lin.cost, 32, 192, &mins, &limits, &probs, &rows_lin);
+    var sum_sat: usize = 0;
+    var sum_lin: usize = 0;
+    for (rows_sat, rows_lin) |s, l| {
+        sum_sat += s;
+        sum_lin += l;
+    }
+    try testing.expect(sum_sat > sum_lin);
+    try testing.expect(sum_sat >= 32 * 4);
+}
+
+test "dsv41 covering stride hits 65 then 32-row steps through 192" {
+    var got: [6]usize = undefined;
+    var cur: usize = 64;
+    for (&got) |*slot| {
+        cur = dsv41_plan.GroupTicks.nextCoveringTotal(cur, 192);
+        slot.* = cur;
+    }
+    try testing.expectEqualSlices(usize, &.{ 65, 96, 128, 160, 192, 193 }, &got);
+}
