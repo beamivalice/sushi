@@ -684,6 +684,7 @@ pub const CopyBackoff = struct {
 
     /// A copy round that verified `drafted` copies, kept `kept` of them and took `ms`; `narrow` as `width` takes it.
     pub fn observeCopy(self: *CopyBackoff, drafted: usize, kept: usize, ms: f32, narrow: usize) void {
+        if (drafted == 0) return;
         self.kept = emaStep(self.kept, @intCast(kept));
         const landed = kept == drafted;
         self.whole = if (landed) self.whole +| 1 else 0;
@@ -906,6 +907,11 @@ test "drafter copy backoff: a wide round that misses doubles the whole rounds th
     try testing.expectEqual(@as(usize, 15), b.width(15, 7));
     for (0..8) |_| b.observeCopy(15, 0, 120, 7);
     try testing.expectEqual(CopyBackoff.max_wide_after, b.wide_after);
+    var zero = CopyBackoff{ .stage_ms_per_token = 10.0, .kept = 4.0, .whole = 0 };
+    zero.observeCopy(0, 0, 24.0, 7);
+    try testing.expectEqual(@as(u32, 0), zero.whole);
+    try testing.expectEqual(@as(f32, 4.0), zero.kept);
+    try testing.expectEqual(@as(u32, 0), zero.owed);
 }
 
 test "lookup tail: a proposed block keeps the longest preceding context and leaves the index at the committed token" {

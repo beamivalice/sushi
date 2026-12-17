@@ -599,7 +599,7 @@ pub fn Rounds(comptime A: type) type {
             st.rows_hist[rows] += 1;
             st.drafted += rows - 1;
             st.accepted += accepted;
-            const copy_round = copied > 0 or (blind_replaced and rows > 1);
+            const copy_round = rows > 1 and (copied > 0 or blind_replaced);
             st.copy_rounds += @intFromBool(copy_round);
             st.copy_drafted += if (copy_round) rows - 1 else 0;
             st.copy_accepted += if (copy_round) accepted else 0;
@@ -2988,6 +2988,33 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
         const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
         defer testing.allocator.free(res.tokens);
         try testing.expectEqual(@as(usize, 3), BlindRoundAdapter.last_verify_rows);
+    }
+
+    // 4. Copy round clamped to rows == 1 by round_ends_at counts as plain and leaves CopyBackoff untouched.
+    {
+        var copy_prompt: [42]u32 = undefined;
+        for (0..32) |i| copy_prompt[i] = @intCast(i);
+        for (0..10) |i| copy_prompt[32 + i] = @intCast(1 + i);
+        BlindRoundAdapter.accept_all = false;
+        BlindRoundAdapter.last_verify_rows = 0;
+        var gen = try initGen(&xfm, &cache, &moe_off, &empty_tok, &copy_prompt);
+        defer gen.generated_ids.deinit(testing.allocator);
+        defer gen.drafter_masks.deinit(testing.allocator);
+        defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+        gen.generated_ids.clearRetainingCapacity();
+        try gen.generated_ids.appendSlice(testing.allocator, copy_prompt[0..31]);
+        gen.next_token_id = 31;
+        gen.drafter_round_ends_at = 31;
+        gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0, .kept = 4.0, .whole = 0 };
+
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expectEqual(@as(usize, 1), BlindRoundAdapter.last_verify_rows);
+        try testing.expectEqual(@as(u64, 1), gen.drafter_stats.plain);
+        try testing.expectEqual(@as(u64, 0), gen.drafter_stats.copy_rounds);
+        try testing.expectEqual(@as(u32, 0), gen.drafter_copy_backoff.whole);
+        try testing.expectEqual(@as(f32, 4.0), gen.drafter_copy_backoff.kept);
+        try testing.expectEqual(@as(u32, 0), gen.drafter_copy_backoff.owed);
     }
 }
 
