@@ -882,7 +882,9 @@ pub const PrefillJob = struct {
         // A packed prompt's chunk loop is its one joint span: the arrival already computed it, so the end is the
         // loop end regardless of the width this step would have taken solo.
         const pack_end: ?usize = if (self.packed_row != null and self.ctx.prefilled != null) self.loop_end else null;
-        const step_chunk = if (pack_end == null and cap == 0 and !self.has_vision and !self.mtp_active and !self.dflash_active)
+        // The macro chunk reads the splice offset the chunk starts at, and only a chunked vision prefill tracks it.
+        if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
+        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and !self.mtp_active and !self.dflash_active)
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
@@ -898,7 +900,6 @@ pub const PrefillJob = struct {
             }
         }
         const use_macro_host = step_chunk > base_step and (end - self.pos) > base_step;
-        if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
             const ahead_step = if (use_macro_host) step_chunk else base_step;

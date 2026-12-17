@@ -1662,7 +1662,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     // 2. Macro final mode (want_opt = .last, use_merged_moe = true): matches chunked prefill logits & KV state.
     try dsv41_model.reserveNew(m, reach);
     const mac_final = blk: {
-        const lg = try dsv41_macro.run(m, ids, .last, engine);
+        const lg = try dsv41_macro.run(m, ids, null, .last, engine);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -1699,7 +1699,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     dsv41_model.resetState(m);
 
     try dsv41_model.reserveNew(m, reach);
-    const mac_state_lg = try dsv41_macro.run(m, ids, null, engine);
+    const mac_state_lg = try dsv41_macro.run(m, ids, null, null, engine);
     try testing.expect(mac_state_lg.ctx == null);
     const mac_state_next = blk: {
         const lg = try dsv41_plan.wideAhead(m, follow_wide, .last, null, &.{});
@@ -1745,7 +1745,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
         _ = mlx.mlx_array_free(pre);
     }
     const wmac_final = blk: {
-        const lg = try dsv41_macro.run(m, warm_ids[warm_p0..], .last, engine);
+        const lg = try dsv41_macro.run(m, warm_ids[warm_p0..], null, .last, engine);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -1761,7 +1761,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     for (wref_next, wmac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
 
     // 5. Reject rem <= DECODE_ROWS_MAX directly in run() as well as staticEligible guards.
-    try testing.expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, warm_ids[0 .. 2 * sub_rows + 4], .last, engine));
+    try testing.expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, warm_ids[0 .. 2 * sub_rows + 4], null, .last, engine));
     if (dsv41_macro.staticEligible(m, engine)) {
         {
             const saved_kv = m.kv_offload;
@@ -1864,7 +1864,7 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
         _ = mlx.mlx_array_free(pre);
     }
     const mac_final = blk: {
-        const lg = try dsv41_macro.run(m, ids[warm_p0..], .last, engine);
+        const lg = try dsv41_macro.run(m, ids[warm_p0..], null, .last, engine);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -1878,4 +1878,242 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
     try testing.expectEqual(ref_final.len, mac_final.len);
     for (ref_final, mac_final) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
     for (ref_next, mac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+}
+
+test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across boundary span, warm offset, mixed tail concat, exhausted literal, and state-only (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
+    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+    const engine = stq.engine;
+    try testing.expect(!engine.plan.resident);
+    const split = m.ced_split orelse return error.SkipZigTest;
+    try testing.expect(split > 0 and split < m.cfg.layers);
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const img_id: u32 = m.cfg.vocab - 1;
+    const saved_img_id = m.cfg.image_token_id;
+    const saved_window = m.cfg.window;
+    m.cfg.image_token_id = img_id;
+    // window=20 (> DECODE_ROWS_MAX=16, < sub_rows=24) so last_sb.len=18 exercises cross-sub-batch tail concat.
+    m.cfg.window = 20;
+    defer {
+        m.cfg.image_token_id = saved_img_id;
+        m.cfg.window = saved_window;
+    }
+
+    const saved_vl = try testing.allocator.alloc(mlx.mlx_array, m.cfg.layers);
+    defer testing.allocator.free(saved_vl);
+    var vl_init: usize = 0;
+    defer for (m.layers[0..vl_init], saved_vl[0..vl_init]) |*ly, prev| {
+        if (ly.gate_bias_vl.ctx != null) _ = mlx.mlx_array_free(ly.gate_bias_vl);
+        ly.gate_bias_vl = prev;
+    };
+    for (m.layers[0..m.cfg.layers], 0..) |*ly, li| {
+        saved_vl[li] = ly.gate_bias_vl;
+        try mlx.check(mlx.mlx_array_eval(ly.gate_bias));
+        const bias = (mlx.mlx_array_data_float32(ly.gate_bias) orelse return error.InvalidTestOutput)[0..mlx.mlx_array_size(ly.gate_bias)];
+        const shifted = try testing.allocator.alloc(f32, bias.len);
+        defer testing.allocator.free(shifted);
+        for (bias, shifted, 0..) |b, *o, e| o.* = b + (if (e % 2 == 0) @as(f32, 6) else -6);
+        ly.gate_bias_vl = mlx.mlx_array_new_data(shifted.ptr, &[_]c_int{ 1, @intCast(bias.len) }, 2, .float32);
+        vl_init = li + 1;
+    }
+
+    const n_vis: usize = 8;
+    var vis_rows = mlx.mlx_array_new();
+    defer if (vis_rows.ctx != null) {
+        _ = mlx.mlx_array_free(vis_rows);
+    };
+    {
+        const span = try testing.allocator.alloc(f32, n_vis * m.cfg.dim);
+        defer testing.allocator.free(span);
+        var rng: u32 = 0x1a6e;
+        for (span) |*v| {
+            rng = rng *% 1664525 +% 1013904223;
+            v.* = @as(f32, @floatFromInt(rng >> 8)) / 16777216.0 - 0.5;
+        }
+        const wide = mlx.mlx_array_new_data(span.ptr, &[_]c_int{ @intCast(n_vis), @intCast(m.cfg.dim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(wide);
+        try mlx.check(mlx.mlx_astype(&vis_rows, wide, m.act, m.s));
+        try mlx.check(mlx.mlx_array_eval(vis_rows));
+    }
+
+    const sub_rows: usize = 24;
+    const warm_p0: usize = 5;
+    const tail_len: usize = 18;
+    const n_macro: usize = 2 * sub_rows + tail_len; // 66 = 24 + 24 + 18 = 23 + 22 + 21
+    const follow_wide_len: usize = 22; // > window=20, <= sub_rows=24
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), warm_p0 + n_macro + follow_wide_len + 4);
+    try testing.expect(reach >= warm_p0 + n_macro + follow_wide_len);
+
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, sub_rows, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+    try testing.expect(dsv41_macro.macroMoeMaxRows(sub_rows, m.cfg.dim, m.cfg.moe_inter, m.layers[0].top_k, m.act, plans.layout().g, plans.layout().h) > sub_rows);
+
+    const Check = struct {
+        fn finalParity(
+            mdl: *dsv41_model.Model,
+            eng: @TypeOf(engine),
+            r: usize,
+            vis: mlx.mlx_array,
+            ids: []const u32,
+            follow_tok: u32,
+        ) ![]f32 {
+            const off0 = dsv41_model.imageRows(mdl, ids[0..warm_p0]);
+            const c0 = ids[warm_p0 .. warm_p0 + 23];
+            const c1 = ids[warm_p0 + 23 .. warm_p0 + 45];
+            const c2 = ids[warm_p0 + 45 ..];
+            const off1 = off0 + dsv41_model.imageRows(mdl, c0);
+            const off2 = off1 + dsv41_model.imageRows(mdl, c1);
+            const off3 = off2 + dsv41_model.imageRows(mdl, c2);
+
+            try dsv41_model.reserveNew(mdl, r);
+            {
+                const pre = try dsv41_plan.run(mdl, ids[0..warm_p0], .last, .{ .rows = vis, .offset = 0 });
+                _ = mlx.mlx_array_free(pre);
+            }
+            try dsv41_plan.wideState(mdl, c0, .{ .rows = vis, .offset = off0 }, &.{});
+            try dsv41_plan.wideState(mdl, c1, .{ .rows = vis, .offset = off1 }, &.{});
+            const ref_final = blk: {
+                const lg = try dsv41_plan.wideAhead(mdl, c2, .last, .{ .rows = vis, .offset = off2 }, &.{});
+                defer _ = mlx.mlx_array_free(lg);
+                break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+            };
+            defer testing.allocator.free(ref_final);
+            const ref_next = blk: {
+                const lg = try dsv41_plan.run(mdl, &.{follow_tok}, .last, .{ .rows = vis, .offset = off3 });
+                defer _ = mlx.mlx_array_free(lg);
+                break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+            };
+            defer testing.allocator.free(ref_next);
+            dsv41_model.resetState(mdl);
+
+            try dsv41_model.reserveNew(mdl, r);
+            defer dsv41_model.resetState(mdl);
+            {
+                const pre = try dsv41_plan.run(mdl, ids[0..warm_p0], .last, .{ .rows = vis, .offset = 0 });
+                _ = mlx.mlx_array_free(pre);
+            }
+            const mac_final = blk: {
+                const armed = mdl.arm(.prefill);
+                defer armed.end();
+                const lg = try dsv41_macro.run(mdl, ids[warm_p0..], .{ .rows = vis, .offset = off0 }, .last, eng);
+                defer _ = mlx.mlx_array_free(lg);
+                break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+            };
+            errdefer testing.allocator.free(mac_final);
+            const mac_next = blk: {
+                const lg = try dsv41_plan.run(mdl, &.{follow_tok}, .last, .{ .rows = vis, .offset = off3 });
+                defer _ = mlx.mlx_array_free(lg);
+                break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+            };
+            defer testing.allocator.free(mac_next);
+
+            try testing.expectEqual(ref_final.len, mac_final.len);
+            for (ref_final, mac_final) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+            for (ref_next, mac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+            return mac_final;
+        }
+    };
+
+    var ids: [warm_p0 + n_macro]u32 = undefined;
+    const text_mod = m.cfg.vocab - 1;
+
+    // Case 1: warm p0=5 (offset=2), image span 21..27 crossing sb0/sb1 boundary (exhausting all 8 rows),
+    // and trailing literal image_token_id at 50 and 65 in sb2.
+    for (&ids, 0..) |*tok, i| tok.* = @intCast((i * 13 + 7) % text_mod);
+    ids[1] = img_id;
+    ids[3] = img_id;
+    for (21..27) |k| ids[warm_p0 + k] = img_id;
+    ids[warm_p0 + 50] = img_id;
+    ids[warm_p0 + 65] = img_id;
+    const follow_tok1: u32 = @intCast(((warm_p0 + n_macro) * 13 + 7) % text_mod);
+    const mac_vis1 = try Check.finalParity(m, engine, reach, vis_rows, &ids, follow_tok1);
+    defer testing.allocator.free(mac_vis1);
+
+    // Non-vacuous check: splicing vision rows + gate_bias_vl changes the output vs vision == null.
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const pre = try dsv41_plan.run(m, ids[0..warm_p0], .last, null);
+        _ = mlx.mlx_array_free(pre);
+    }
+    const mac_novis = blk: {
+        const armed = m.arm(.prefill);
+        defer armed.end();
+        const lg = try dsv41_macro.run(m, ids[warm_p0..], null, .last, engine);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(mac_novis);
+    dsv41_model.resetState(m);
+    var max_vis_diff: f32 = 0;
+    for (mac_vis1, mac_novis) |a, b| max_vis_diff = @max(max_vis_diff, @abs(a - b));
+    try testing.expect(max_vis_diff > 1e-2);
+
+    // State-only (want_opt = null) parity on Case 1 followed by a >window chunk.
+    var follow_wide: [follow_wide_len]u32 = undefined;
+    for (&follow_wide, 0..) |*tok, i| tok.* = @intCast(((warm_p0 + n_macro + i) * 13 + 7) % text_mod);
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const pre = try dsv41_plan.run(m, ids[0..warm_p0], .last, .{ .rows = vis_rows, .offset = 0 });
+        _ = mlx.mlx_array_free(pre);
+    }
+    try dsv41_plan.wideState(m, ids[warm_p0 .. warm_p0 + 23], .{ .rows = vis_rows, .offset = 2 }, &.{});
+    try dsv41_plan.wideState(m, ids[warm_p0 + 23 .. warm_p0 + 45], .{ .rows = vis_rows, .offset = 4 }, &.{});
+    try dsv41_plan.wideState(m, ids[warm_p0 + 45 ..], .{ .rows = vis_rows, .offset = 8 }, &.{});
+    const ref_state_next = blk: {
+        const lg = try dsv41_plan.wideAhead(m, &follow_wide, .last, .{ .rows = vis_rows, .offset = 8 }, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(ref_state_next);
+    dsv41_model.resetState(m);
+
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const pre = try dsv41_plan.run(m, ids[0..warm_p0], .last, .{ .rows = vis_rows, .offset = 0 });
+        _ = mlx.mlx_array_free(pre);
+    }
+    {
+        const armed = m.arm(.prefill);
+        defer armed.end();
+        const st_lg = try dsv41_macro.run(m, ids[warm_p0..], .{ .rows = vis_rows, .offset = 2 }, null, engine);
+        try testing.expect(st_lg.ctx == null);
+    }
+    const mac_state_next = blk: {
+        const lg = try dsv41_plan.wideAhead(m, &follow_wide, .last, .{ .rows = vis_rows, .offset = 8 }, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(mac_state_next);
+    dsv41_model.resetState(m);
+    for (ref_state_next, mac_state_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+
+    // Case 2: cross-sub-batch decoder tail concat with splicing prev_sb (46, 47) and non-splicing last_sb.
+    for (&ids, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % text_mod);
+    ids[2] = img_id;
+    ids[warm_p0 + 46] = img_id;
+    ids[warm_p0 + 47] = img_id;
+    const mac_vis2 = try Check.finalParity(m, engine, reach, vis_rows, &ids, @intCast(((warm_p0 + n_macro) * 17 + 3) % text_mod));
+    testing.allocator.free(mac_vis2);
+
+    // Case 3: cross-sub-batch decoder tail concat with non-splicing prev_sb (sb1) and splicing last_sb (sb2),
+    // plus splicing sb0 so sb1 is a text-only gap between two splicing sub-batches.
+    for (&ids, 0..) |*tok, i| tok.* = @intCast((i * 19 + 11) % text_mod);
+    ids[2] = img_id;
+    ids[warm_p0 + 4] = img_id;
+    ids[warm_p0 + 5] = img_id;
+    ids[warm_p0 + 48] = img_id;
+    ids[warm_p0 + 49] = img_id;
+    ids[warm_p0 + 64] = img_id;
+    const mac_vis3 = try Check.finalParity(m, engine, reach, vis_rows, &ids, @intCast(((warm_p0 + n_macro) * 19 + 11) % text_mod));
+    testing.allocator.free(mac_vis3);
 }
