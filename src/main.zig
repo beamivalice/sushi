@@ -107,6 +107,10 @@ pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_
             cli_dispatch.printVersion(io, VERSION);
             return;
         },
+        .print_guest_manifest => {
+            cli_dispatch.printGuestManifestCompat(io, VERSION);
+            return;
+        },
         .print_help => {
             cli_dispatch.printUsage(io);
             return;

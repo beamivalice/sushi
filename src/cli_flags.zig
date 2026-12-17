@@ -175,6 +175,7 @@ pub const ParseDiagnostic = struct {
 
 pub const ParseOutcome = union(enum) {
     print_version,
+    print_guest_manifest,
     print_help,
     ok: LaunchArgs,
     refused: ParseDiagnostic,
@@ -182,6 +183,7 @@ pub const ParseOutcome = union(enum) {
 
 pub const ParseResult = union(enum) {
     print_version,
+    print_guest_manifest,
     print_help,
     ok: LaunchArgs,
 };
@@ -207,6 +209,7 @@ pub fn parseLaunchArgs(
 ) ParseResult {
     return switch (tryParseLaunchArgs(allocator, io, args, arg_start)) {
         .print_version => .print_version,
+        .print_guest_manifest => .print_guest_manifest,
         .print_help => .print_help,
         .ok => |parsed| .{ .ok = parsed },
         .refused => |diag| {
@@ -237,6 +240,7 @@ pub fn tryParseLaunchArgs(
             }
             switch (flag) {
                 .version => return .print_version,
+                .guest_manifest => return .print_guest_manifest,
                 .help => return .print_help,
                 .model => {
                     i += 1;
@@ -1854,4 +1858,8 @@ test "launch flags: Engram accepts explicit auto and rejects unsupported choices
     for ([_][]const u8{ "--engram-cache-rows", "--engram-resident-scales" }) |key| {
         try std.testing.expect(tryParseLaunchArgs(std.testing.allocator, std.testing.io, &.{ "sushi", key, "bad" }, 1) == .refused);
     }
+}
+
+test "launch flags: --guest-manifest routes to compat print without refusal" {
+    try std.testing.expect(tryParseLaunchArgs(std.testing.allocator, std.testing.io, &.{ "sushi", "--guest-manifest" }, 1) == .print_guest_manifest);
 }

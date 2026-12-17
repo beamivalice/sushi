@@ -67,6 +67,7 @@ pub const LaunchFlagSpec = struct {
 /// `cli_flags`'s exhaustive dispatch switch, and `help.zig`'s comptime `--help` coverage check together.
 pub const LaunchFlag = enum {
     version,
+    guest_manifest,
     help,
     model,
     port,
@@ -160,6 +161,8 @@ pub const LaunchFlag = enum {
 pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
     return switch (flag) {
         .version => .{ .name = "--version", .takes_value = false },
+        // Hidden compat shim so 1.1-1.9.3 `sushi update` smoke tests pass against newer binaries.
+        .guest_manifest => .{ .name = "--guest-manifest", .takes_value = false, .in_help = false },
         .help => .{ .name = "--help", .takes_value = false, .short_alias = "-h" },
         .model => .{ .name = "--model", .takes_value = true },
         .port => .{ .name = "--port", .takes_value = true },
@@ -446,6 +449,16 @@ test "flag value: LaunchFlag single source covers value flags, aliases, and key-
     try t.expect(isHelp("--help"));
     try t.expect(isHelp("-h"));
     try t.expect(!isHelp("--host"));
+}
+
+test "flag value: --guest-manifest is accepted as a hidden no-value compat flag" {
+    const t = std.testing;
+    const flag = parseLaunchFlag("--guest-manifest") orelse return error.TestUnexpectedResult;
+    const spec = launchFlagSpec(flag);
+    try t.expectEqualStrings("--guest-manifest", spec.name);
+    try t.expect(!spec.takes_value);
+    try t.expect(!spec.in_help);
+    try t.expect(!isLaunchValueFlag("--guest-manifest"));
 }
 
 test "flag value: parseFastModel accepts valid model IDs and rejects empty, blank, overlong, or control bytes" {
