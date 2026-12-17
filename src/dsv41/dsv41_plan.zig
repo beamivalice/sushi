@@ -91,6 +91,15 @@ pub const SampleState = @import("dsv41_sample_plan.zig").State;
 const arena_host = plan.arena_host;
 pub const ArenaHost = arena_host.ArenaHost;
 
+const max_unaliased_cache_entries: usize = 128;
+
+const UnaliasedKey = struct {
+    rows: usize,
+    p0: usize,
+    ced_skip: bool,
+    bos_kind: dsv41_weights.BosKind,
+};
+
 pub const Plans = struct {
     gpa: std.mem.Allocator,
     alignment: u64 = plan.region.default_alignment,
@@ -102,6 +111,8 @@ pub const Plans = struct {
     region: plan.region.Need = .{},
     region_rows: usize = 0,
     wide_cache: plan.probe.WideCache = .empty,
+    unaliased_cache: std.AutoHashMapUnmanaged(UnaliasedKey, plan.region.Need) = .empty,
+    unaliased_logged: bool = false,
     follower_media: ?mlx.mlx_array = null,
     sample: SampleState = .{},
     host: ArenaHost = .{},
@@ -112,6 +123,7 @@ pub const Plans = struct {
         if (p.follower_media) |a| _ = mlx.mlx_array_free(a);
         p.host.deinit();
         p.sample.deinit();
+        p.unaliased_cache.deinit(p.gpa);
         p.wide_cache.deinit(p.gpa);
     }
 
@@ -308,8 +320,17 @@ const DryRequests = struct {
     }
 };
 
+const RecordOpts = struct {
+    prepare_spec: bool = true,
+    bos_override: ?dsv41_weights.BosKind = null,
+};
+
 fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver, shared: ?*DryRequests) !plan_trace.Trace {
-    try ensureSpecFixed(m);
+    return recordOnePassWith(m, gpa, probe, reach, fill, ids_kind, driver, shared, .{});
+}
+
+fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver, shared: ?*DryRequests, opts: RecordOpts) !plan_trace.Trace {
+    if (opts.prepare_spec) try ensureSpecFixed(m);
     if (probe.phase == .draft and probe.draft_sampled and m.onEngine()) {
         try sampler_draw.settle(m.cfg.vocab, .float32, dsv41_model.stateStream(m));
     }
@@ -366,7 +387,19 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
     const ids_buf = try gpa.alloc(u32, @max(probe.rows, 1));
     defer gpa.free(ids_buf);
     spreadIds(&m.cfg, ids_buf[0..probe.rows], ids_kind, probe.has_img);
-    if (probe.uniform_bos) @memset(ids_buf[0..probe.rows], m.cfg.bos_token_id.?);
+    if (opts.bos_override) |bk| {
+        if (m.cfg.non_bos_mask.has_any) {
+            const bos = m.cfg.bos_token_id.?;
+            const non_bos: u32 = @intFromBool(bos == 0);
+            switch (bk) {
+                .all => @memset(ids_buf[0..probe.rows], bos),
+                .none => @memset(ids_buf[0..probe.rows], non_bos),
+                .mixed => {},
+            }
+        }
+    } else if (probe.uniform_bos) {
+        @memset(ids_buf[0..probe.rows], m.cfg.bos_token_id.?);
+    }
 
     var probe_suppress: ?mlx.mlx_array = null;
     defer if (probe_suppress) |a| {
@@ -1677,6 +1710,139 @@ pub fn wide(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.Vision
     return wideAhead(m, ids, want, vision, &.{});
 }
 
+/// Dry-measures the exact `Split` scratch high-water mark (`low + band`, folded across all `plan.choose` branches)
+/// for one `(rows, p0, ced_skip, bos_kind)` execution without mutating live request state, compiling pipelines,
+/// or touching the pool/tail alias.
+fn probeWideNeedAt(m: *Model, p: *const Plans, key: UnaliasedKey, alignment: u64, guard: u64) !plan.region.Need {
+    const saved_dry_makes = core.dry_makes;
+    core.dry_makes = false;
+    defer core.dry_makes = saved_dry_makes;
+
+    const held_dec = m.dec_state;
+    const held_ahead = m.engram_ahead;
+    const held_draft_warm = m.draft_engram_warm;
+    const held_spec_hist = m.spec_history;
+    const held_rows = m.rows;
+    const held_state_only = m.state_only_used;
+    const held_heads_deferred = m.heads_deferred;
+    const held_defer_head = m.defer_head;
+    const held_engram_wait = m.engram_wait_ns;
+    const held_engram_fwds = m.engram_forwards;
+    m.dec_state = null;
+    m.engram_ahead = null;
+    m.draft_engram_warm = null;
+    defer {
+        m.dec_state = held_dec;
+        m.engram_ahead = held_ahead;
+        m.draft_engram_warm = held_draft_warm;
+        m.spec_history = held_spec_hist;
+        m.rows = held_rows;
+        m.state_only_used = held_state_only;
+        m.heads_deferred = held_heads_deferred;
+        m.defer_head = held_defer_head;
+        m.engram_wait_ns = held_engram_wait;
+        m.engram_forwards = held_engram_fwds;
+    }
+
+    const Ctx = struct { m: *Model, probe: Probe, reach: usize, bos: dsv41_weights.BosKind };
+    const runOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
+            return recordOnePassWith(c.m, alloc, c.probe, c.reach, .ramp, .spread, driver, null, .{
+                .prepare_spec = false,
+                .bos_override = c.bos,
+            });
+        }
+    }.f;
+    var passes = try plan.probe.recordPasses(p.gpa, Ctx{
+        .m = m,
+        .probe = .{
+            .phase = .wide,
+            .rows = key.rows,
+            .n = key.p0,
+            .want = .last,
+            .ced_skip = key.ced_skip,
+            .route_spec = false,
+        },
+        .reach = p.reach,
+        .bos = key.bos_kind,
+    }, runOne);
+    defer passes.deinit();
+
+    var most: plan.region.Need = .{};
+    try plan.probe.foldNeedSplit(p.gpa, &most, &passes, alignment, guard, plan.region.wide_band_limit);
+    return most.withBranchHalves();
+}
+
+/// Selects `.unaliased` only when all non-standard modes are gated off and an exact dry-measured `Split`
+/// scratch bound (plus `withWideHeadroom`) fits inside the aligned `Layout.keep` prefix.
+pub fn wideLeaseFor(m: *Model, p: *Plans, ids: []const u32, want: ?Want, has_vision: bool) arena_host.WideLease {
+    const l = core.arenaLayout() orelse return .lease;
+    const raw_keep = l.keep orelse return .lease;
+    const keep = std.mem.alignBackward(u64, raw_keep, l.alignment);
+    if (keep == 0 or !p.host.aliased() or p.host.leaseHeld()) return .lease;
+    if (ids.len == 0) return .lease;
+    if (p.region_rows > 0 and ids.len > p.region_rows) return .lease;
+    if (p.region_rows == 0 and ids.len > exl3.kernels.DECODE_ROWS_MAX) return .lease;
+    if (want == .all or has_vision) return .lease;
+    if (m.tap != null or m.trace != null or m.profile != null or m.loop != null or m.kv_offload != null) return .lease;
+    if (m.pass_fixed != null or m.vocabSharded() or tp.effSize() != 1) return .lease;
+    if (plan.session.mode != .off or core.isSuspended() or m.pipe.n != 0) return .lease;
+    const ced_skip = want == null;
+    if (ced_skip and (m.ced_split == null or ids.len <= m.cfg.window)) return .lease;
+    const st_opt = dsv41_model.currentState(m) catch return .lease;
+    const p0: usize = if (st_opt) |st| st.n else 0;
+    if (p0 +| ids.len > p.reach) return .lease;
+    const has_verify = if (st_opt) |st| st.verify != null else false;
+    const has_ablation = m.lookup_ablation != null or
+        (if (m.bound) |req| requestAblated(req) else false) or
+        (if (st_opt) |st| (if (st.ablation) |a| a.strength != 0 else false) else false);
+    if (has_verify or has_ablation) return .lease;
+
+    const layout_matches = l.alignment == p.alignment and l.guard == p.guard;
+    const need: plan.region.Need = blk: {
+        if (layout_matches) {
+            if (p.wide_cache.get(ids.len)) |cached| {
+                if (cached.scratch > 0) break :blk cached;
+            }
+        }
+        if (ids.len > dsv41_weights.SPAN) return .lease;
+        const key: UnaliasedKey = .{
+            .rows = ids.len,
+            .p0 = p0,
+            .ced_skip = ced_skip,
+            .bos_kind = if (m.cfg.non_bos_mask.has_any)
+                dsv41_weights.BosKind.classify(ids, m.cfg.bos_token_id.?)
+            else
+                .none,
+        };
+        if (layout_matches) {
+            if (p.unaliased_cache.get(key)) |cached| break :blk cached;
+        }
+        const measured = probeWideNeedAt(m, p, key, l.alignment, l.guard) catch return .lease;
+        if (layout_matches) {
+            if (p.unaliased_cache.count() >= max_unaliased_cache_entries) {
+                p.unaliased_cache.clearRetainingCapacity();
+            }
+            p.unaliased_cache.put(p.gpa, key, measured) catch {};
+        }
+        break :blk measured;
+    };
+    const req = plan.region.withWideHeadroom(need, l.alignment);
+    if (req.scratch <= keep and req.host <= l.h) {
+        if (!p.unaliased_logged) {
+            p.unaliased_logged = true;
+            log.info("[dsv41] unaliased wide forward engaged (rows={d}, pos={d}, need={d} KB <= keep={d} KB)\n", .{
+                ids.len,
+                p0,
+                req.scratch >> 10,
+                keep >> 10,
+            });
+        }
+        return .unaliased;
+    }
+    return .lease;
+}
+
 /// Executes a wide prefill chunk inside the measured wide region on the shared arena, chaining `ahead` rows.
 pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionRows, ahead: []const u32) !mlx.mlx_array {
     const armed = m.arm(.prefill);
@@ -1687,7 +1853,8 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     const region = try ForwardRegion.begin(m, forwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
-    var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
+    const lease = wideLeaseFor(m, p, ids, want, vision != null);
+    var wide_guard = try p.host.beginWideBandWith(plan.region.wide_band_limit, lease);
     defer wide_guard.deinit();
     const logits = blk: {
         const scope = try GemmScope.begin();
@@ -1732,7 +1899,8 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
     const region = try ForwardRegion.begin(m, forwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead);
-    var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
+    const lease = wideLeaseFor(m, p, ids, null, vision != null);
+    var wide_guard = try p.host.beginWideBandWith(plan.region.wide_band_limit, lease);
     defer wide_guard.deinit();
     {
         const scope = try GemmScope.begin();
