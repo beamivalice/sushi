@@ -29,8 +29,8 @@ fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, compt
                 tr = try common.replaceOnceAlloc(a, tr, "constexpr uint TGT = 8u;", "constexpr uint TGT = 2u * COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "const uint col0 = sg & 3u;", "const uint col0 = sg % COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "const uint kslice = sg >> 2u;", "const uint kslice = sg / COL_GROUPS;");
-                tr = try common.replaceOnceAlloc(a, tr, "alignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("alignas(16) threadgroup float tgm[ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F)];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
-                tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if constexpr (ROW_CAP != 1) threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h");
+                tr = try common.replaceOnceAlloc(a, tr, "const uint NBUF = ((PREP_F > PART_F ? PREP_F : PART_F) >= uint(ROWS) * uint(CHUNK)) ? 2u : 1u;\nalignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("constexpr uint TGM_F_ = ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F);\nconst uint NBUF = (TGM_F_ >= uint(ROWS) * uint(CHUNK)) ? 2u : 1u;\nalignas(16) threadgroup float tgm[TGM_F_];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
+                tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if constexpr (ROW_CAP != 1) { if (FOLD != 0 || KPARTS > 1u) threadgroup_barrier(mem_flags::mem_threadgroup); }\nfor (uint h");
             }
             if (std.mem.eql(u8, raw, project_rows.ROWS_NAX_DYN_SOURCE)) {
                 // Only the fold and local K reduction reuse the preparation buffer.
@@ -885,10 +885,8 @@ fn rowsNaxFilter(vals: []const CtVal) bool {
     const kph = vals[n - 2].int;
     const unr = vals[n - 1].int;
     if (cap == 1) return kph == 1 and unr == 2;
-    if (kph == 1 and cap != 16) return false;
-    if (kph == 2 and cap != 16) return false;
-    if (kph == 4 and cap != 8 and cap != 16) return false;
-    return true;
+    if (kph == 1) return cap == 16;
+    return cap == 8 or cap == 16;
 }
 
 fn rowsNaxDynFilter(vals: []const CtVal) bool {
@@ -898,7 +896,7 @@ fn rowsNaxDynFilter(vals: []const CtVal) bool {
     const kph = vals[n - 2].int;
     const unr = vals[n - 1].int;
     if (unr != 2) return false;
-    if (kph < 4) return cap == 16;
+    if (kph == 1) return cap == 16;
     return cap == 8 or cap == 16;
 }
 
@@ -910,7 +908,7 @@ fn rowsNaxPendFilter(vals: []const CtVal) bool {
     const unr = vals[n - 1].int;
     if (unr != 2) return false;
     if (cap == 1) return kph == 1;
-    if (kph < 4) return cap == 16;
+    if (kph == 1) return cap == 16;
     return cap == 8 or cap == 16;
 }
 
@@ -921,7 +919,7 @@ fn rowsNaxThruFilter(vals: []const CtVal) bool {
     const kph = vals[n - 2].int;
     const unr = vals[n - 1].int;
     if (unr == 1 and kph != 1) return false;
-    if (kph < 4) return cap == 16;
+    if (kph == 1) return cap == 16;
     return cap == 8 or cap == 16;
 }
 

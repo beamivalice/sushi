@@ -553,16 +553,17 @@ pub const ROWS_NAX_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_BOD
 const ROWS_NAX_BODY: [:0]const u8 =
     \\static_assert(UNR == 1 || UNR == 2, "unrolled walk is 1 or 2 k-tiles");
     \\constexpr uint SGS = 4u * uint(KPH);
-    \\constexpr uint KPARTS = uint(KPH);
     \\constexpr uint TGT = 8u;
+    \\constexpr bool NAX_K32 = (uint(KPH) >= 2u) && (TGT == 8u);
+    \\constexpr uint KPARTS = NAX_K32 ? (uint(KPH) / 2u) : uint(KPH);
     \\constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;
     \\
 ++ ROWS_HEAD ++
-    \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    \\constexpr auto desc = matmul2d_descriptor(16, NAX_K32 ? 16 : 32, NAX_K32 ? 32 : 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc, execution_simdgroup> op;
-    \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
-    \\auto right = op.get_right_input_cooperative_tensor<half, half, float>();
-    \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    \\auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
+    \\auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+    \\auto destination = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\nax_zero(destination);
     \\const short2 origin = nax_origin(lane);
     \\const uint xrow = min(uint(origin.y), uint(ROWS) - 1u);
@@ -572,27 +573,61 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\const uint lid = uint(thread_index_in_threadgroup);
     \\const uint col0 = sg & 3u;
     \\const uint kslice = sg >> 2u;
-    \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + 2u * col0) * PACKED_W;
+    \\const uint col_k32 = sg & 7u;
+    \\const uint kslice_k32 = sg >> 3u;
+    \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + (NAX_K32 ? col_k32 : 2u * col0)) * PACKED_W;
     \\
 ++ ROWS_NAX_CHUNK_OPEN ++
     \\  const threadgroup half *pl = prep + (buf * uint(ROWS) + xrow) * uint(CHUNK);
     \\  const threadgroup half *pl8 = prep + (buf * uint(ROWS) + xrow8) * uint(CHUNK);
-    \\  for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += uint(UNR) * uint(KPH)) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint u = 0u; u < uint(UNR); u++) {
-    \\      const device uint *wp = wcol + (size_t)(tk + u * uint(KPH) - tk0) * OT * PACKED_W;
-    \\      const nfrag wf0 = rows_wfrag<N, R32, SW>(wp, lane);
-    \\      for (short s = 0; s < 8; s++) right[s] = wf0[s];
-    \\      const nfrag wf1 = rows_wfrag<N, R32, SW>(wp + PACKED_W, lane);
-    \\      for (short s = 0; s < 8; s++) right[8 + s] = wf1[s];
-    \\      const uint koff = (tk + u * uint(KPH) - c0) * TILE + uint(origin.x);
-    \\      const half4 v = *((const threadgroup half4 *)(pl + (koff ^ swz)));
-    \\      const half4 v8 = ROWS > 8 ? *((const threadgroup half4 *)(pl8 + (koff ^ swz8))) : half4(0.0h);
-    \\      for (uint c = 0u; c < 4u; c++) {
-    \\        left[c] = v[c];
-    \\        left[4 + c] = v8[c];
+    \\  if constexpr (NAX_K32) {
+    \\    for (uint sub = (c0 >> 1u) + kslice_k32; sub < (c1 >> 1u); sub += uint(UNR) * KPARTS) {
+    \\      nfrag wfk[UNR][2];
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint u = 0u; u < uint(UNR); u++) {
+    \\        const device uint *wp = wcol + (size_t)((sub + u * KPARTS) * 2u - tk0) * OT * PACKED_W;
+    \\        const device uint *wp1 = wp + (size_t)OT * PACKED_W;
+    \\        wfk[u][0] = rows_wfrag<N, R32, SW>(wp, lane);
+    \\        wfk[u][1] = rows_wfrag<N, R32, SW>(wp1, lane);
     \\      }
-    \\      op.run(left, right, destination);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint u = 0u; u < uint(UNR); u++) {
+    \\        for (short s = 0; s < 8; s++) {
+    \\          right[s] = wfk[u][0][s];
+    \\          right[8 + s] = wfk[u][1][s];
+    \\        }
+    \\        const uint koff = ((sub + u * KPARTS) * 2u - c0) * TILE + uint(origin.x);
+    \\        const half4 a0 = *((const threadgroup half4 *)(pl + (koff ^ swz)));
+    \\        const half4 a1 = ROWS > 8 ? *((const threadgroup half4 *)(pl8 + (koff ^ swz8))) : half4(0.0h);
+    \\        const half4 b0 = *((const threadgroup half4 *)(pl + ((koff + 16u) ^ swz)));
+    \\        const half4 b1 = ROWS > 8 ? *((const threadgroup half4 *)(pl8 + ((koff + 16u) ^ swz8))) : half4(0.0h);
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          left[c] = a0[c];
+    \\          left[4 + c] = a1[c];
+    \\          left[8 + c] = b0[c];
+    \\          left[12 + c] = b1[c];
+    \\        }
+    \\        op.run(left, right, destination);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += uint(UNR) * uint(KPH)) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint u = 0u; u < uint(UNR); u++) {
+    \\        const device uint *wp = wcol + (size_t)(tk + u * uint(KPH) - tk0) * OT * PACKED_W;
+    \\        const nfrag wf0 = rows_wfrag<N, R32, SW>(wp, lane);
+    \\        for (short s = 0; s < 8; s++) right[s] = wf0[s];
+    \\        const nfrag wf1 = rows_wfrag<N, R32, SW>(wp + PACKED_W, lane);
+    \\        for (short s = 0; s < 8; s++) right[8 + s] = wf1[s];
+    \\        const uint koff = (tk + u * uint(KPH) - c0) * TILE + uint(origin.x);
+    \\        const half4 v = *((const threadgroup half4 *)(pl + (koff ^ swz)));
+    \\        const half4 v8 = ROWS > 8 ? *((const threadgroup half4 *)(pl8 + (koff ^ swz8))) : half4(0.0h);
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          left[c] = v[c];
+    \\          left[4 + c] = v8[c];
+    \\        }
+    \\        op.run(left, right, destination);
+    \\      }
     \\    }
     \\  }
     \\}
@@ -603,7 +638,18 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\  }
     \\  const uint row = uint(origin.y) + 8u * h;
     \\  if (row < uint(ROWS)) {
-    \\    if constexpr (FOLD || KPARTS > 1u) {
+    \\    if constexpr (NAX_K32) {
+    \\      if constexpr (FOLD || KPARTS > 1u) {
+    \\        const uint col_s = (col_k32 * 16u + uint(origin.x)) ^ ((uint(origin.y) & 3u) << 3u);
+    \\        *(threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice_k32) * 128u + col_s) =
+    \\          float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
+    \\      } else {
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          const uint col = col_k32 * 16u + uint(origin.x) + c;
+    \\          exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[4u * h + c])));
+    \\        }
+    \\      }
+    \\    } else if constexpr (FOLD || KPARTS > 1u) {
     \\      // Spread each eight-lane store across 32 banks. XOR within each 32-column
     \\      // block keeps the fold reads contiguous as a set and preserves float4 alignment.
     \\      const uint slot = (uint(origin.x) >> 2u) ^ ((uint(origin.y) & 3u) << 1u);

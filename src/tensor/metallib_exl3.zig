@@ -983,6 +983,7 @@ pub fn resolveSingleRateTyped(
             }
             if (rows < 1 or rows > 16) return false;
             if (kph == 4 and rows <= 8) break :blk 8;
+            if (kph == 2 and rows <= 8 and @as(i64, rows) * @as(i64, chunk) <= @divExact(common.tg_caps.rows_prep_halves, 2)) break :blk 8;
             break :blk 16;
         } else if (is_rows_smat) blk: {
             if (common.findIntTarg(targs, "TGRP") != 4) return false;
@@ -1331,6 +1332,45 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     try testing.expect(!std.mem.eql(u8, r8.fnName(), r16.fnName()));
     smat_args[0].value.int = 2;
     try testing.expect(!resolve("sushi_exl3_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r16));
+
+    // 1b. NAX KPH=2 selects 4KB ROW_CAP=8 iff rows <= 8 and rows * chunk <= 2048; wider chunks stay on ROW_CAP=16.
+    var k2_args = [_]RuntimeTarg{
+        .{ .name = "TGRP", .value = .{ .int = 4 } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "KPH", .value = .{ .int = 2 } },
+        .{ .name = "UNR", .value = .{ .int = 2 } },
+        .{ .name = "R32", .value = .{ .int = 1 } },
+        .{ .name = "SW", .value = .{ .int = 1 } },
+        .{ .name = "NHW", .value = .{ .int = 80 } },
+        .{ .name = "IDIM", .value = .{ .int = 2560 } },
+        .{ .name = "ODIM", .value = .{ .int = 16384 } },
+        .{ .name = "ROWS", .value = .{ .int = 16 } },
+        .{ .name = "GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "CHUNK", .value = .{ .int = 256 } },
+        .{ .name = "FOLD", .value = .{ .int = 1 } },
+        .{ .name = "SB1", .value = .{ .int = 16384 } },
+        .{ .name = "SB2", .value = .{ .int = 16384 } },
+        .{ .name = "SB3", .value = .{ .int = 16384 } },
+    };
+    var k2_cap16: Resolved = .{};
+    var k2_fit8: Resolved = .{};
+    var k2_over384: Resolved = .{};
+    var k2_over512: Resolved = .{};
+    try testing.expect(resolve("sushi_exl3_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_cap16));
+    k2_args[9].value.int = 8; // rows=8, chunk=256 -> 2048 <= 2048 -> ROW_CAP=8
+    try testing.expect(resolve("sushi_exl3_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_fit8));
+    try testing.expect(!std.mem.eql(u8, k2_fit8.fnName(), k2_cap16.fnName()));
+    k2_args[12].value.int = 384; // rows=8, chunk=384 -> 3072 > 2048 -> ROW_CAP=16
+    try testing.expect(resolve("sushi_exl3_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_over384));
+    try testing.expectEqualStrings(k2_cap16.fnName(), k2_over384.fnName());
+    k2_args[8].value.int = 248320; // 2560->248320, rows=8, chunk=512 -> 4096 > 2048 -> ROW_CAP=16
+    k2_args[12].value.int = 512;
+    k2_args[14].value.int = 248320;
+    k2_args[15].value.int = 248320;
+    k2_args[16].value.int = 248320;
+    try testing.expect(resolve("sushi_exl3_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_over512));
+    try testing.expectEqualStrings(k2_cap16.fnName(), k2_over512.fnName());
 
     // 2. BF16 counted (stored) resolves across all 3 arms (scalar SIMD, smat, NAX), rejects BF16 x -> F32 fin.
     const cnt_outs_bf = [_]Dtype{ .float32, .bfloat16, .uint32 };

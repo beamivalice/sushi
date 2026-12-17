@@ -3213,3 +3213,78 @@ pub fn testCase26() !void {
         }
     }
 }
+
+pub fn testCase27() !void {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream()) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    const prev_dec = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev_dec);
+    kernels.setDecodeParams(dec);
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const es = mlx.engine.stream();
+    const eng = mlx.engine.enter(es);
+    defer eng.end();
+
+    // Multi-chunk ROW_CAP=1 wide NAX (`TGRP=8`, `tgm[256]` = 512 halves):
+    // CHUNK=256 fits 2 buffers (512 halves); CHUNK=384 and CHUNK=512 exceed 512 halves and MUST keep NBUF=1
+    // (regression test for OOB threadgroup staging on chunk 1 in rows_nax and rows_nax_pend).
+    const Case = struct { in_dim: c_int, chunk: c_int };
+    for ([_]Case{
+        .{ .in_dim = 2048, .chunk = 256 },
+        .{ .in_dim = 1536, .chunk = 384 },
+        .{ .in_dim = 2048, .chunk = 512 },
+    }, 0..) |c, ci| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rig = try RowsRig.init(a, 0x7610 + ci, @intCast(c.in_dim), 256, 1, 80);
+        const up = try RowsRig.Uploaded.init(rig);
+        defer up.deinit();
+
+        const x16 = try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &.{ 1, c.in_dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(x16);
+        var xbf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xbf);
+        try mlx.check(mlx.mlx_astype(&xbf, x16, .bfloat16, es));
+        try mlx.check(mlx.mlx_array_eval(xbf));
+
+        const l: RowsLaunch = .{ .in_dim = c.in_dim, .out_dim = 256, .rows = 1, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+        const g_ref: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 2, .chunk = c.chunk, .nax = true, .unr = 2, .r32 = true, .sw = true };
+        const g_wide: RowsGeom = .{ .tgrp = 8, .kph = 1, .nsplit = 2, .chunk = c.chunk, .nax = true, .unr = 2, .r32 = true, .sw = true };
+
+        const y_ref = try launchRows(es, xbf, up.tr, up.suh, up.svh, l, g_ref, try rowsKernel(g_ref), null, null);
+        defer _ = mlx.mlx_array_free(y_ref);
+        const y_wide = try launchRows(es, xbf, up.tr, up.suh, up.svh, l, g_wide, try rowsKernel(g_wide), null, null);
+        defer _ = mlx.mlx_array_free(y_wide);
+
+        // Also test `rows_nax_pend` (`launchRowsFrom`) with `TGRP=8, CHUNK=c.chunk`.
+        const rig_a = try RowsRig.init(a, 0x7710 + ci, 256, @intCast(c.in_dim), 1, 80);
+        const up_a = try RowsRig.Uploaded.init(rig_a);
+        defer up_a.deinit();
+        const xa16 = try host_side.made(mlx.mlx_array_new_data(rig_a.xh.ptr, &.{ 1, 256 }, 2, .float16));
+        defer _ = mlx.mlx_array_free(xa16);
+        var xabf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xabf);
+        try mlx.check(mlx.mlx_astype(&xabf, xa16, .bfloat16, es));
+        const la: RowsLaunch = .{ .in_dim = 256, .out_dim = c.in_dim, .rows = 1, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+        const ga: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 2, .chunk = 128, .nax = true, .unr = 2, .r32 = true, .sw = true };
+        const part = try launchRowsParts(es, xabf, up_a.tr, up_a.suh, up_a.svh, la, ga);
+        defer _ = mlx.mlx_array_free(part);
+        const pend: Pending = .{ .xsplit = ga.nsplit, .xodim = c.in_dim, .xdt = .bfloat16 };
+        const p_ref = try launchRowsFrom(es, part, up_a.svh, pend, up.tr, up.suh, up.svh, l, g_ref, null);
+        defer _ = mlx.mlx_array_free(p_ref);
+        const p_wide = try launchRowsFrom(es, part, up_a.svh, pend, up.tr, up.suh, up.svh, l, g_wide, null);
+        defer _ = mlx.mlx_array_free(p_wide);
+
+        const ev = mlx.mlx_vector_array_new_data(&.{ y_ref, y_wide, p_ref, p_wide }, 4);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+        try t.expectEqualSlices(u16, (mlx.mlx_array_data_bfloat16(y_ref) orelse return error.Unreadable)[0..256], (mlx.mlx_array_data_bfloat16(y_wide) orelse return error.Unreadable)[0..256]);
+        try t.expectEqualSlices(u16, (mlx.mlx_array_data_bfloat16(p_ref) orelse return error.Unreadable)[0..256], (mlx.mlx_array_data_bfloat16(p_wide) orelse return error.Unreadable)[0..256]);
+    }
+}

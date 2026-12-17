@@ -360,8 +360,8 @@ pub const NaxTuned = struct {
 /// always receives `kph == 1` and `nsplit >= 2`.
 pub const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_k5 = .{ .kph = 1, .nsplit = 20 } },
-    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 4, .nsplit = 1, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
-    .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 4, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 2 } },
+    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 2, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 2 } },
     .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_all = .{ .kph = 1, .nsplit = 8 } },
     .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 4 } },
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 2, .nsplit = 1 } },
@@ -1025,6 +1025,7 @@ pub fn rowsGeometryArm(
         g.r32 = true;
         g.sw = true;
         const k_slice = @divExact(in_dim, g.nsplit);
+        if (g.kph == 2 and rows <= PROJECT_ROWS_MAX and k_slice <= 2048) g.chunk = @min(k_slice, 128);
         if (@rem(k_slice, g.kph * 32) == 0 and @rem(g.chunk, g.kph * 32) == 0) g.unr = 2;
     }
     return g;
@@ -1961,4 +1962,24 @@ test "exl3 policy: dense routed decode preserves floating point through 16 rows"
     const wide = decodePolicy(.none, .{ .hidden = 5120, .inter = 512, .experts = 12, .topk = 8 }, 17, 136, prof_m5_ultra, false, .{});
     try t.expect(wide.wantsRoutedI8(17, null));
     try t.expect(!wide.wantsRoutedI8(17, false));
+}
+
+test "exl3 policy: NAX_K32 KPH=2 trunk shapes pin 4KB CHUNK=128 on k_slice<=2048 and keep Ultra wo_a at 4:2" {
+    const t = std.testing;
+    const mode: RowsMode = .{ .exact = true, .wide = true };
+    // Non-Ultra M5 Max: wq_b (1280->32768) and wo_a (4096->1024 x 8) use KPH=2 with CHUNK=128 at rows 1..8.
+    const wqb_max = rowsGeometry(1280, 32768, 8, 1, 80, mode, prof_m5_max, null, null, .{});
+    try t.expect(wqb_max.nax and wqb_max.kph == 2 and wqb_max.nsplit == 1 and wqb_max.chunk == 128 and wqb_max.unr == 2);
+    const woa_max = rowsGeometry(4096, 1024, 8, 8, 80, mode, prof_m5_max, null, null, .{});
+    try t.expect(woa_max.nax and woa_max.kph == 2 and woa_max.nsplit == 8 and woa_max.chunk == 128 and woa_max.unr == 2);
+    // M5 Ultra: wq_b_k5 (1280->32768) uses 2:1 with CHUNK=128, while wo_a_k5 stays 4:2 (not 2:4) with CHUNK=256.
+    const wqb_ult = rowsGeometry(1280, 32768, 8, 1, 80, mode, prof_m5_ultra, null, null, .{});
+    try t.expect(wqb_ult.nax and wqb_ult.kph == 2 and wqb_ult.nsplit == 1 and wqb_ult.chunk == 128);
+    const woa_ult = rowsGeometry(4096, 1024, 8, 8, 80, mode, prof_m5_ultra, null, null, .{});
+    try t.expect(woa_ult.nax and woa_ult.kph == 4 and woa_ult.nsplit == 2 and woa_ult.chunk == 512);
+    // Above 8 rows (ROW_CAP=16) or when k_slice > 2048 (lm_head 5120->129280), CHUNK stays at rowsChunk (> 128).
+    const wqb_r9 = rowsGeometry(1280, 32768, 9, 1, 80, mode, prof_m5_max, null, null, .{});
+    try t.expect(wqb_r9.nax and wqb_r9.kph == 2 and wqb_r9.chunk == 384);
+    const head_k2 = rowsGeometry(5120, 129280, 8, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax_all = true }, prof_m5_max, null, .{ .kph = 2, .nsplit = 1 }, .{});
+    try t.expect(head_k2.nax and head_k2.kph == 2 and head_k2.chunk == 512);
 }

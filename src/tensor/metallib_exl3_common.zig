@@ -1420,7 +1420,11 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
     s = try replaceOnceAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
     s = try replaceOnceAlloc(a, s, "constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;", "const uint KT = uint(IDIM) / uint(NSPLIT) / TILE;");
     s = try replaceOnceAlloc(a, s, "constexpr uint CT = uint(CHUNK) / TILE;", "const uint CT = uint(CHUNK) / TILE;");
-    s = try replaceOnceAlloc(a, s, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;", std.fmt.comptimePrint("constexpr uint PREP_F = {d}u;", .{@divExact(tg_caps.rows_prep_halves, 2)}));
+    if (kind == .nax and !is_counted) {
+        s = try replaceOnceAlloc(a, s, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;", std.fmt.comptimePrint("constexpr uint PREP_F = (NAX_K32 && KPH == 2 && RC_ == 8u) ? {d}u : {d}u;", .{ @divExact(tg_caps.rows_prep_halves, 4), @divExact(tg_caps.rows_prep_halves, 2) }));
+    } else {
+        s = try replaceOnceAlloc(a, s, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;", std.fmt.comptimePrint("constexpr uint PREP_F = {d}u;", .{@divExact(tg_caps.rows_prep_halves, 2)}));
+    }
     s = try replaceAllAlloc(a, s, "if constexpr (GROUPS > 1) {", "if (GROUPS > 1) {");
     s = try replaceOnceAlloc(a, s, "if constexpr (uint(SB1) < uint(ODIM)) {", "if (uint(SB1) < uint(ODIM)) {");
     s = try replaceOptAlloc(a, s, "static_assert(GROUPS == 1, \"a launch that reads partials has one bank\");", "");
@@ -1428,7 +1432,10 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
     switch (kind) {
         .nax => {
             s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;", "constexpr uint RC_ = uint(ROW_CAP); constexpr uint PART_F = ((RC_ <= 8u ? RC_ : 8u) * KPARTS > RC_ ? (RC_ <= 8u ? RC_ : 8u) * KPARTS : RC_) * 128u;");
-            s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
+            s = try replaceOnceAlloc(a, s, "constexpr uint NBUF = PART_F >= 2u * PREP_F ? 2u : 1u;", "const uint NBUF = ((PREP_F > PART_F ? PREP_F : PART_F) >= uint(ROWS) * uint(CHUNK)) ? 2u : 1u;");
+            s = try replaceOnceAlloc(a, s, "if constexpr (NBUF == 1u) {", "if (NBUF == 1u) {");
+            s = try replaceAllAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
+            s = try replaceOptAlloc(a, s, "rows_wfrag<N, R32, SW>(wp1, lane)", "rows_wfrag<N>(wp1, lane, uint(R32), uint(SW))");
             s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp + PACKED_W, lane)", "rows_wfrag<N>(wp + PACKED_W, lane, uint(R32), uint(SW))");
             s = try replaceAllAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u)", "if (FOLD != 0 || KPARTS > 1u)");
             s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");

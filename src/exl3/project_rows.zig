@@ -296,3 +296,6 @@ test "exl3 project_rows: joined INT8 routes and fallback gates through 64 rows" 
 test "exl3 project_rows: sealed Cooler joined INT8 dense and stacked parity through 64 rows" {
     try @import("project_rows_test.zig").testCase26();
 }
+test "exl3 project_rows: ROW_CAP=1 multi-chunk wide NAX (TGRP=8, CHUNK=384,512) matches TGRP=4 bit-for-bit on rows_nax and rows_nax_pend" {
+    try @import("project_rows_test.zig").testCase27();
+}
