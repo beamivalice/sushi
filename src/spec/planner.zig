@@ -827,7 +827,6 @@ pub fn predraftBatchProfitable(
     const base_ms = cost.plainAt(n);
     if (!std.math.isFinite(base_ms) or base_ms <= 0.0 or !std.math.isFinite(cost.row_ms) or cost.row_ms <= 0.0) return true;
     const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
-    const q_min = plain_rate * cost.row_ms;
     const draft_ms = if (std.math.isFinite(cost.draft_ms) and cost.draft_ms > 0.0) cost.draft_ms else 0.0;
     const m = if (std.math.isFinite(draft_margin)) std.math.clamp(draft_margin, 0.0, 1.0) else 1.0;
     const q_draft = plain_rate * draft_ms * m;
@@ -844,6 +843,7 @@ pub fn predraftBatchProfitable(
     var extra_used: usize = 0;
     var surplus: f64 = 0.0;
     while (extra_used < extra_cap) {
+        const q_min = plain_rate * cost.marginalRowMs(n + extra_used);
         var best_k: ?usize = null;
         var best_q: f64 = q_min;
         for (0..m_cand) |k| {

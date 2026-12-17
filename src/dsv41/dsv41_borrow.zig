@@ -251,6 +251,16 @@ pub fn enterWarmRowsMlx(seqs: []const u64, c: *const Config) void {
     mlx_ops.set_own(ownBudget(c.joinedCap(seqs)));
 }
 
+/// A joined multi-row verify/decode forward of the load's warm, under the cap the served one installs (`enterGroupRows`).
+pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const Config, ops: PoolOps) void {
+    if (!warm_budget) return;
+    ops.set_own(ownBudget(c.joinedGroupsCapOn(true, rows, seqs)));
+}
+
+pub fn enterWarmGroupRowsMlx(rows: []const u64, seqs: []const u64, c: *const Config) void {
+    enterWarmGroupRows(rows, seqs, c, mlx_ops);
+}
+
 /// The warm is over: the engine runs under no budget until a request's forward installs its own.
 pub fn endWarm(ops: PoolOps) void {
     warm_budget = false;
@@ -936,6 +946,11 @@ test "dsv41 borrow: the load's warm gives each engine forward, of any width, the
                 enterWarm(rows, 4096 + rows, c, true, PoolProbe.ops);
                 try testing.expectEqual(ownCap(c, true, 4096 + rows), PoolProbe.own);
             }
+            const grp_rows: [32]u64 = @splat(6);
+            const grp_seqs: [32]u64 = @splat(8);
+            enterWarmGroupRows(&grp_rows, &grp_seqs, c, PoolProbe.ops);
+            try testing.expectEqual(c.joinedGroupsCapOn(true, &grp_rows, &grp_seqs), PoolProbe.own);
+            try testing.expect(PoolProbe.own > c.joinedCap(&grp_seqs));
             try testing.expectEqual(@as(usize, 0), PoolProbe.n);
             try testing.expectEqual(@as(usize, 0), PoolProbe.transient_sets);
             // The warm's end lifts what it set, once, and leaves another load's cap alone.

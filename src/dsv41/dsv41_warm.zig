@@ -348,6 +348,7 @@ fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
     }
     var segs: [store_mod.max_joined_slots]Seg = undefined;
     var seqs: [store_mod.max_joined_slots]u64 = undefined;
+    const ones: [store_mod.max_joined_slots]u64 = @splat(1);
     for (2..req_cap + 1) |n| {
         for ([_]bool{ false, true }) |nax| {
             if (nax and (n <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !m.dspark_exact or !exl3.kernels.gemmNaxOn())) continue;
@@ -359,7 +360,7 @@ fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
             defer push.end();
             const armed = m.arm(.rows);
             defer armed.end();
-            dsv41_borrow.enterWarmRowsMlx(seqs[0..n], &m.cfg);
+            dsv41_borrow.enterWarmGroupRowsMlx(ones[0..n], seqs[0..n], &m.cfg);
             try warmRun(try dsv41_forward.extendRows(m, segs[0..n]));
         }
     }
@@ -394,11 +395,11 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
     var rptrs_buf: [store_mod.max_joined_slots]*Request = undefined;
     var t1s_buf: [store_mod.max_joined_slots]u32 = undefined;
     var widths_buf: [store_mod.max_joined_slots]u32 = undefined;
+    var row_counts: [store_mod.max_joined_slots]u64 = undefined;
     var drafts_buf: [store_mod.max_joined_slots]Draft = undefined;
     var warmed_k: [9]bool = @splat(false);
-    const dense_warm_max: usize = @min(most, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)));
     var total_b: usize = 2;
-    while (total_b <= most) : (total_b = if (total_b < dense_warm_max) total_b + 1 else if (total_b < most) @min(most, total_b + 32) else most + 1) {
+    while (total_b <= most) : (total_b = dsv41_plan.GroupTicks.nextCoveringTotal(total_b, most)) {
         const k: usize = @max(2, (total_b + block_max - 1) / @max(block_max, 1));
         if (k > req_cap) continue;
         if (k < warmed_k.len) warmed_k[k] = true;
@@ -409,11 +410,12 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
             rptrs_buf[i] = &reqs[i];
             t1s_buf[i] = t1;
             widths_buf[i] = @intCast(w);
+            row_counts[i] = w;
             rem -= w;
         }
         const armed = m.arm(.rows);
         defer armed.end();
-        dsv41_borrow.enterWarmRowsMlx(seqs[0..k], &m.cfg);
+        dsv41_borrow.enterWarmGroupRowsMlx(row_counts[0..k], seqs[0..k], &m.cfg);
         try dsv41_forward.draftBatch(m, rptrs_buf[0..k], t1s_buf[0..k], widths_buf[0..k], .conf, drafts_buf[0..k]);
         for (drafts_buf[0..k]) |*d| d.deinit();
     }
@@ -439,21 +441,22 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
         try dsv41_forward.beginVerifyReq(m, &reqs[1], 2);
         errdefer dsv41_forward.dropVerifyReq(&reqs[1]);
         const v_segs = [2]Seg{ .{ .request = &reqs[0], .ids = &v_ids }, .{ .request = &reqs[1], .ids = &v_ids } };
+        const v_rows = [2]u64{ 2, 2 };
         const v_seqs = [2]u64{ reqs[0].position() + 2, reqs[1].position() + 2 };
         const armed = m.arm(.rows);
         defer armed.end();
-        dsv41_borrow.enterWarmRowsMlx(&v_seqs, &m.cfg);
+        dsv41_borrow.enterWarmGroupRowsMlx(&v_rows, &v_seqs, &m.cfg);
         try warmRun(try dsv41_forward.extendRows(m, &v_segs));
         try dsv41_forward.finishVerifyJoined(m, &rptrs, &.{ 0, 1 });
     }
-    // Warm off-plan multi-row joined forwards above `req_cap` (17..32 rows) so row-32 INT8/prefill-MoE
+    // Warm off-plan multi-row joined forwards above `req_cap` so wide row-32/GEMM/sorted-MoE
     // pipelines compile during warm even on loads without cached narrow plans.
     const v_max = @min(block_max + 1, cfg_mod.ring_slack);
     if (most > req_cap and v_max >= 2) {
         var v_ids_full: [cfg_mod.ring_slack]u32 = @splat(t1);
         var accepteds: [store_mod.max_joined_slots]usize = @splat(0);
         var total_rows: usize = req_cap + 1;
-        while (total_rows <= most) : (total_rows = if (total_rows < dense_warm_max) total_rows + 1 else if (total_rows < most) @min(most, total_rows + 32) else most + 1) {
+        while (total_rows <= most) : (total_rows = dsv41_plan.GroupTicks.nextCoveringTotal(total_rows, most)) {
             const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
             if (k > req_cap) continue;
             for ([_]bool{ false, true }) |nax| {
@@ -468,6 +471,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
                     opened = i + 1;
                     rptrs_buf[i] = &reqs[i];
                     segs[i] = .{ .request = &reqs[i], .ids = v_ids_full[0..w] };
+                    row_counts[i] = w;
                     seqs[i] = reqs[i].position() + w;
                     accepteds[i] = if (!nax and reqs[i].position() + w <= m.cfg.max_pos) w - 1 else 0;
                     rem -= w;
@@ -476,7 +480,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
                 defer push.end();
                 const armed = m.arm(.rows);
                 defer armed.end();
-                dsv41_borrow.enterWarmRowsMlx(seqs[0..k], &m.cfg);
+                dsv41_borrow.enterWarmGroupRowsMlx(row_counts[0..k], seqs[0..k], &m.cfg);
                 try warmRun(try dsv41_forward.extendRows(m, segs[0..k]));
                 try dsv41_forward.finishVerifyJoined(m, rptrs_buf[0..k], accepteds[0..k]);
                 opened = 0;

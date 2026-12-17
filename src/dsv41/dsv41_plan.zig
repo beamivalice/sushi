@@ -2376,9 +2376,9 @@ pub const GroupTicks = struct {
         }
     }
 
-    /// Next total-row probe point for `covering`: every integer through `NAX_ROWS_MAX` (64),
+    /// Next total-row probe point for `covering` and off-plan warm: every integer through `NAX_ROWS_MAX` (64),
     /// then `65` (entry into dynamic-M `Arm.gemm`), 32-row tile steps, and `limit`.
-    fn nextCoveringTotal(cur: usize, limit: usize) usize {
+    pub fn nextCoveringTotal(cur: usize, limit: usize) usize {
         const dense_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
         if (cur <= dense_max) return cur + 1;
         if (cur >= limit) return limit + 1;

@@ -230,26 +230,36 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
         cuts: [max_slots]usize,
         n: usize,
     };
-    var cases: [2]Case = undefined;
+    var cases: [3]Case = undefined;
     var n_cases: usize = 0;
 
-    // Case 0: max verifying slots (joined / 2 slots x 2 rows = 32 slots on 64-row NAX GPU, 8 on 16-row SIMD).
-    const n_max = joined / 2;
+    // Case 0: max verifying slots (`min(joined / 2, max_slots)` x 2 rows).
+    const n_max = @min(joined / 2, max_slots);
     @memset(cases[0].cuts[0..n_max], 2);
     cases[0].n = n_max;
     n_cases = 1;
 
-    // Case 1: strictly ascending widths [2, 3, 4, ...] up to v_max.
+    // Case 1: full-block wide verifying slots (`min(joined / v_max, max_slots)` x `v_max`, e.g. 32 x 6 = 192).
     const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, @min(joined, @as(usize, @intCast(@max(m.logits_rows, 0)))));
-    const n_asc = plan.sample_arena.fillAscendingCuts(joined, v_max, &cases[1].cuts);
+    if (v_max > 2) {
+        const n_wide = @min(joined / v_max, max_slots);
+        if (n_wide >= 2) {
+            @memset(cases[n_cases].cuts[0..n_wide], v_max);
+            cases[n_cases].n = n_wide;
+            n_cases += 1;
+        }
+    }
+
+    // Case 2: strictly ascending widths [2, 3, 4, ...] up to v_max.
+    const n_asc = plan.sample_arena.fillAscendingCuts(joined, v_max, &cases[n_cases].cuts);
     if (n_asc >= 2) {
-        cases[1].n = n_asc;
-        n_cases = 2;
+        cases[n_cases].n = n_asc;
+        n_cases += 1;
     } else if (v_max > 2 and 2 + v_max <= joined) {
-        cases[1].cuts[0] = 2;
-        cases[1].cuts[1] = v_max;
-        cases[1].n = 2;
-        n_cases = 2;
+        cases[n_cases].cuts[0] = 2;
+        cases[n_cases].cuts[1] = v_max;
+        cases[n_cases].n = 2;
+        n_cases += 1;
     }
 
     var ids_buf: [cfg_mod.ring_slack]u32 = undefined;

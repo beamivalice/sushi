@@ -641,7 +641,7 @@ pub fn adaptiveWarmProbe(index: usize, cap: usize) struct { rows: usize, joined:
 }
 
 /// Whether a `17..JOINED_NARROW_ROWS` joined `.rows` pass stays on the decode MoE entry
-/// (`moeDecodeClampedWith`, which redirects `17..64` NAX rows to sorted INT8/BF16 NAX MoE with
+/// (`moeDecodeClampedWith`, which redirects `17..JOINED_NARROW_ROWS` NAX rows to sorted INT8/BF16 NAX MoE with
 /// `finishSortedInverseSharedExpand` / `finishSortedInverseShared`, and widens non-NAX SIMD fallback to
 /// `group = 4` + `downFinishReduceSharedExpand`) paired with INT8 NAX row-32 `sharedExpert`, instead of
 /// falling off the 16-row cliff into `moePrefillSharedFusedEarly`.
@@ -655,7 +655,7 @@ pub fn joinedDecodeMoeRow(rows: usize, top_k: usize, rows_mode: exl3.project_row
 }
 
 /// Host-testable resolution of the EXL3 ragged MoE decode policy and arm selected by `stqRouted`
-/// for a joined `17..64`-row pass (`joinedDecodeMoeRow == true`) given bank geometry, expand state,
+/// for a joined `17..JOINED_NARROW_ROWS`-row pass (`joinedDecodeMoeRow == true`) given bank geometry, expand state,
 /// active device profile, and policy overrides.
 pub fn joinedDecodeMoeDispatch(
     rows: usize,

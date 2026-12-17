@@ -671,9 +671,9 @@ pub fn routedNaxI8PrefillOn(
 pub const RaggedDecodeArm = enum {
     /// Sorted NAX prefill chain (`finishSortedInverse`, `shared == null, expand == null`).
     sorted_nax,
-    /// Sorted NAX prefill chain with fused shared add (`finishSortedInverseShared`, `17..64` rows).
+    /// Sorted NAX prefill chain with fused shared add (`finishSortedInverseShared`, `rows > DECODE_ROWS_MAX`).
     sorted_nax_shared,
-    /// Sorted NAX prefill chain with fused shared add + 4-copy HC stream expand (`finishSortedInverseSharedExpand`, `17..64` rows).
+    /// Sorted NAX prefill chain with fused shared add + 4-copy HC stream expand (`finishSortedInverseSharedExpand`, `rows > DECODE_ROWS_MAX`).
     sorted_nax_shared_expand,
     /// SIMD decode chain (prepared grouped/ungrouped or fused) + `downFinishReduce*`.
     simd_decode,
@@ -683,7 +683,7 @@ pub const RaggedDecodeArm = enum {
 /// (and which inverse-indexed epilogue it launches) vs staying on the SIMD decode chain.
 ///
 /// `9..16` rows keep the original `shared == null, expand == null` guard (zero `1..16` regression);
-/// `17..64` rows (`rows > DECODE_ROWS_MAX`) unlock sorted NAX for standalone, `shared != null`, and `shared + expand`.
+/// `17..NAX_WIDE_JOINED_MAX` rows (`rows > DECODE_ROWS_MAX`) unlock sorted NAX for standalone, `shared != null`, and `shared + expand`.
 pub fn raggedDecodeArm(
     dp: DecodePolicy,
     rows: c_int,

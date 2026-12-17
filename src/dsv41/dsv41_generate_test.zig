@@ -4030,7 +4030,7 @@ test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projec
     const fx = try heldStqWarmed();
     const m = fx.model();
     try testing.expect(m.dspark != null);
-    try testing.expectEqual(@as(usize, 64), m.maxJoinedRows());
+    try testing.expectEqual(@as(usize, dsv41_weights.JOINED_NARROW_ROWS), m.maxJoinedRows());
     fx.xfm.config.expert_resident = true;
     defer fx.xfm.config.expert_resident = false;
     m.serves_rows = true;
@@ -4116,7 +4116,7 @@ test "dsv41 engine: planned 24-row and 32-row runDraftBatch, runJoined, and runF
     defer fx.deinit();
     const m = fx.model();
     try testing.expect(m.dspark != null);
-    try testing.expectEqual(@as(usize, 64), m.maxJoinedRows());
+    try testing.expectEqual(@as(usize, dsv41_weights.JOINED_NARROW_ROWS), m.maxJoinedRows());
     m.serves_rows = true;
     defer m.serves_rows = false;
 
@@ -7845,7 +7845,7 @@ test "dsv41 serving: 64-slot joined decode executes B=20, B=32, B=64 via forward
 
     const m = fx.model();
     try testing.expect(m.dspark != null);
-    try testing.expectEqual(@as(usize, 64), m.maxJoinedRows());
+    try testing.expectEqual(@as(usize, dsv41_weights.JOINED_NARROW_ROWS), m.maxJoinedRows());
     m.serves_rows = true;
     m.joined_rows_cap = 0;
     defer m.serves_rows = false;
@@ -7929,7 +7929,7 @@ test "dsv41 serving: 64-slot joined decode executes B=20, B=32, B=64 via forward
         m.plans = p;
         try dsv41_sample_plan.record(m, p, .{});
         try dsv41_plan.makeArena(m, p);
-        try testing.expectEqual(@as(usize, 64), p.joined);
+        try testing.expectEqual(@as(usize, dsv41_weights.JOINED_NARROW_ROWS), p.joined);
         for (0..n_max) |i| try m.makeRequestLogits(&reqs[i]);
     }
     for ([_]usize{ 20, 32, 64 }) |B| {

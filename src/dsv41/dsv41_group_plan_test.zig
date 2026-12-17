@@ -244,3 +244,13 @@ test "dsv41 saturating MoE cost curve widens c32 cap=192 beyond linear cutoff" {
     try testing.expect(sum_sat > sum_lin);
     try testing.expect(sum_sat >= 32 * 4);
 }
+
+test "dsv41 covering stride hits 65 then 32-row steps through 192" {
+    var got: [6]usize = undefined;
+    var cur: usize = 64;
+    for (&got) |*slot| {
+        cur = dsv41_plan.GroupTicks.nextCoveringTotal(cur, 192);
+        slot.* = cur;
+    }
+    try testing.expectEqualSlices(usize, &.{ 65, 96, 128, 160, 192, 193 }, &got);
+}
