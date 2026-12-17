@@ -133,12 +133,15 @@ Fisher weighting and target compensation are off by default. Use the same calibr
   `mlp-in-LL.bf16` through the source gate and up matrices and differentiates the clamped SwiGLU with isotropic
   output gradients. It averages squared derivatives weighted by squared down-column norms and squared routing
   weights (`route-w-LL.f32` in the same order as `route-LL.u16`, uniform if missing). With local Fisher alone, down and
-  unreached experts use the zero-Fisher RMS fallback. Both Fisher modes exclude DSpark and the trunk. Changing modes requires a new pack.
+  unreached experts use the zero-Fisher RMS fallback. Nonfinite routing weights stop the conversion.
+  Local Fisher rejects dimensions outside the BLAS integer range and worker buffers too large to address.
+  Both Fisher modes exclude DSpark and the trunk. Changing modes requires a new pack.
 - With either Fisher source, `--fisher-power p` sets the exponent of the damped Fisher to −p (0 < p ≤ 0.5,
   default 0.25). The weight term stays c_j^(1/4). `--fisher-max-ratio R` divides the Fisher factor by its geometric
   mean and clips it to [1/R, R] before combining it with the weight term and normalizing t. For example, R = 1.5
   limits the spread of the Fisher factor to 2.25×. Omit the flag for no clipping. R = 1 restores native output
-  scaling. Non-default settings change the resume key.
+  scaling. For very small Fishers the encoder cancels a common factor before storing scales in float32 to
+  avoid overflow during normalization. Non-default settings change the resume key.
 - `--fisher-dir <dir> --fisher-down-only` keeps native gate and up scaling. Add `--fisher-swiglu` on DeepSeek-V4.1
   to compute gate and up locally and keep the directory's down values. The same power and clamp apply to all three
   projections. Combining sources requires `--fisher-down-only` and has its own resume key.

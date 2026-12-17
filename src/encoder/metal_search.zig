@@ -3561,6 +3561,10 @@ const Ldlq = struct {
     defer_i: usize = 0,
 
     fn init(allocator: std.mem.Allocator, inner: []const f32, l: []const f32, rows: usize, cols: usize) !Ldlq {
+        if (rows == 0 or cols == 0) return error.EmptyTensor;
+        if (rows % 16 != 0 or cols % 16 != 0) return error.GeometryUnsupported;
+        if (inner.len != (std.math.mul(usize, rows, cols) catch return error.ShapeMismatch) or
+            l.len != (std.math.mul(usize, rows, rows) catch return error.ShapeMismatch)) return error.ShapeMismatch;
         // Unpack overwrites each row before use. Only errors survive the chunk boundary.
         const block = ldlq_chunk * cols;
         const len = rows * cols + 3 * block + 16 * cols + rows * ldlq_chunk;
@@ -4166,7 +4170,7 @@ pub fn startBatch(
             uniq_n += 1;
         };
         if (uniq_n == count) {
-            try gpu_factor.factorBatch(allocator, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
+            try gpu_factor.factorBatch(prepared.allocator, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
         } else {
             const u_idx = try allocator.alloc(usize, uniq_n);
             defer allocator.free(u_idx);
@@ -4186,11 +4190,11 @@ pub fn startBatch(
                     ui += 1;
                 }
             }
-            try gpu_factor.factorBatch(allocator, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
+            try gpu_factor.factorBatch(prepared.allocator, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
             for (u_idx, u_l) |b, lf| prepared.l[b] = lf;
         }
         for (prepared.damped) |*d| {
-            allocator.free(d.*);
+            prepared.allocator.free(d.*);
             d.* = &.{};
         }
         lap.mark(.factor);
@@ -8046,4 +8050,74 @@ test "metal_search_cpu: ldlq slab leases are exclusive and reuse larger buffers"
     try std.testing.expectEqual(first.ptr, small.ptr);
     const other = try pool.take(a, 128);
     pool.put(a, other);
+}
+
+test "metal_search_cpu: ldlq rejects partial feedback tiles before leasing scratch" {
+    const t = std.testing;
+    for ([_][2]usize{ .{ 15, 16 }, .{ 16, 17 } }) |shape| {
+        try t.expectError(error.GeometryUnsupported, Ldlq.init(t.allocator, &.{}, &.{}, shape[0], shape[1]));
+    }
+}
+
+test "metal_search_cpu: ldlq slabs isolate allocators across shrink, growth and eviction" {
+    const t = std.testing;
+    var pool: SlabPool(f64, 1, 4096) = .{};
+    defer pool.deinit();
+    const c = std.heap.c_allocator;
+    const first = try pool.take(c, 256);
+    pool.put(c, first);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]std.mem.Allocator{ t.allocator, arena.allocator(), std.heap.page_allocator }) |a| {
+        const other = try pool.take(a, 128);
+        defer pool.put(a, other);
+        try t.expect(other.ptr != first.ptr);
+        try t.expectEqual(128, other.len);
+    }
+    const small = try pool.take(c, 81);
+    try t.expectEqual(first.ptr, small.ptr);
+    pool.put(c, small);
+    const large = try pool.take(c, 400);
+    pool.put(c, large);
+    const oversize = try pool.take(c, 513);
+    pool.put(c, oversize);
+    const reused = try pool.take(c, 256);
+    defer pool.put(c, reused);
+    try t.expectEqual(large.ptr, reused.ptr);
+    try t.expectEqual(400, reused.len);
+}
+
+test "metal_search_cpu: quantize large input diagonal falls back to heap scratch" {
+    const a = std.testing.allocator;
+    const rows = 8192 + 128;
+    const cols = 128;
+    // Only touch the diagonal of this virtual mapping.
+    const h = try std.heap.page_allocator.alloc(f32, rows * rows);
+    defer std.heap.page_allocator.free(h);
+    for (0..rows) |i| h[i * rows + i] = 1;
+    const w = try a.alloc(f32, rows * cols);
+    defer a.free(w);
+    @memset(w, 1);
+    const signs: [rows]f32 = @splat(1);
+    var reg: [1]quantize.Regularized = undefined;
+    var failed: [1]?Error = .{null};
+    var prep = Prep{
+        .allocator = a,
+        .in = rows,
+        .out = cols,
+        .mode = .auto,
+        .precision = .f64,
+        .jobs = &.{.{ .w = w, .h = h, .sign_in = &signs, .sign_out = signs[0..cols] }},
+        .reg = &reg,
+        .failed = &failed,
+        .factor_owner = &.{0},
+        .l = &.{},
+        .damped = &.{},
+        .means = &.{},
+    };
+    prep.runReg(0);
+    if (failed[0]) |err| return err;
+    defer reg[0].deinit(a);
+    try std.testing.expectEqual(reg[0].suh[0], reg[0].suh[rows - 1]);
+    try std.testing.expect(std.math.isFinite(reg[0].inner[(rows - 128) * cols]));
 }

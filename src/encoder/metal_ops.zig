@@ -324,12 +324,13 @@ pub fn downPipelines(ctx: *metal_ctx.Ctx, prefer_nax: bool) (metal.Error || erro
     var bf16_pipe = bf16_fallback;
     var bf16_batched_pipe = bf16_batched_fallback;
     var nax = false;
-    if (prefer_nax and !bf16_nax_unavailable.load(.acquire) and ctx.dev.supportsApple10()) {
+    if (prefer_nax and !bf16_nax_unavailable.load(.acquire) and ctx.dev.supportsNax()) {
         if (ctx.compileEntriesVersion(bf16_nax_prefix, bf16_nax_msl, &bf16_nax_entries, true, true)) |_| {
             bf16_pipe = ctx.getCached(bf16_nax_prefix ++ ":gemm_bf16_to_f32_nn_nax").?;
             bf16_batched_pipe = ctx.getCached(bf16_nax_prefix ++ ":gemm_bf16_to_f32_nn_batched_gu_nax").?;
             nax = true;
-        } else |_| {
+        } else |err| {
+            if (err != error.MetalCompile) return err;
             bf16_nax_unavailable.store(true, .release);
         }
     }
@@ -337,7 +338,8 @@ pub fn downPipelines(ctx: *metal_ctx.Ctx, prefer_nax: bool) (metal.Error || erro
         if (ctx.compileEntries(bf16_fast_prefix, bf16_fast_msl, &bf16_fast_entries, true)) |_| {
             bf16_pipe = ctx.getCached(bf16_fast_prefix ++ ":gemm_bf16_to_f32_nn_fast").?;
             bf16_batched_pipe = ctx.getCached(bf16_fast_prefix ++ ":gemm_bf16_to_f32_nn_batched_gu_fast").?;
-        } else |_| {
+        } else |err| {
+            if (err != error.MetalCompile) return err;
             bf16_fast_unavailable.store(true, .release);
         }
     }
@@ -1950,7 +1952,7 @@ const ops_msl: [:0]const u8 =
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
     \\    const device float* Ae = A + ulong(me.row_off) * k_ul;
-    \\    const device float* Be = W + ulong(me.w_idx * 2u + side) * k_ul * n_ul;
+    \\    const device float* Be = W + (ulong(me.w_idx) * 2u + side) * k_ul * n_ul;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
     \\    const bool full_c_store = (row0 + 64u <= me.m) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(Ce) & 15ul) == 0ul);
     \\
@@ -2402,7 +2404,7 @@ const ops_msl: [:0]const u8 =
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
     \\    const device bfloat* Ae = A + ulong(me.row_off) * k_ul;
-    \\    const device bfloat* Be = W + ulong(me.w_idx * 2u + side) * k_ul * n_ul;
+    \\    const device bfloat* Be = W + (ulong(me.w_idx) * 2u + side) * k_ul * n_ul;
     \\    const device ushort* Au = (const device ushort*)Ae;
     \\    const device ushort* Bu = (const device ushort*)Be;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
@@ -2796,7 +2798,7 @@ const bf16_fast_msl: [:0]const u8 =
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
     \\    const device bfloat* Ae = A + ulong(me.row_off) * k_ul;
-    \\    const device bfloat* Be = W + ulong(me.w_idx * 2u + side) * k_ul * n_ul;
+    \\    const device bfloat* Be = W + (ulong(me.w_idx) * 2u + side) * k_ul * n_ul;
     \\    const device ushort* Au = (const device ushort*)Ae;
     \\    const device ushort* Bu = (const device ushort*)Be;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
@@ -3419,5 +3421,35 @@ test "metal_ops: relErr SYRK (out>=in) and GEMM (out<in) paths plus batched Hess
             }
             try testing.expectApproxEqAbs(@as(f32, @floatCast(@as(f64, syrk_meta[e].scale) * dot)), got_dn[e * N * N + i * N + j], 5e-4);
         };
+    }
+}
+
+test "metal_search_cpu: BF16 GEMM records ragged grids and wide byte offsets without a device" {
+    const a = std.heap.c_allocator;
+    var rec: metal.Recorder = .{};
+    defer rec.cmds.deinit(a);
+    defer rec.binds.deinit(a);
+    defer rec.byte_recs.deinit(a);
+    defer rec.arena.deinit(a);
+    var queue: metal.Queue = undefined;
+    const pass: metal.Pass = .{ .pool = null, .cmd = null, .encoder = null, .rec = &rec, .queue = &queue };
+    var pipes: Pipelines = undefined;
+    pipes.gemm_bf16_to_f32_nn = .{ .raw = null, .max_threads = 128, .pso_id = 1 };
+    pipes.gemm_bf16_to_f32_nn_batched_gu = .{ .raw = null, .max_threads = 128, .pso_id = 2 };
+    const buf: metal.Buffer = .{ .raw = null };
+    const off = (1 << 32) + 16;
+    for ([_]usize{ 1, 7, 15, 31, 63, 64, 65 }) |m| {
+        rec.clear();
+        encodeGemmBf16ToF32(pass, pipes, buf, off, buf, off, buf, off, m, 65, 33);
+        encodeGemmBf16ToF32BatchedGu(pass, pipes, buf, off, buf, off, buf, off, buf, off, buf, off, m, 128, 64, 3);
+        try testing.expectEqual(2, rec.cmds.items.len);
+        for (rec.cmds.items, 0..) |cmd, i| {
+            try testing.expect(cmd.groups and cmd.group.x == 128);
+            try testing.expectEqual(i + 1, cmd.pso_id);
+            try testing.expectEqual(2 + 2 * i, cmd.grid.x);
+            try testing.expectEqual(1 + @as(usize, @intFromBool(m > 64)), cmd.grid.y);
+            try testing.expectEqual(1 + 2 * i, cmd.grid.z);
+        }
+        for (rec.binds.items) |bind| try testing.expectEqual(off, bind.offset);
     }
 }

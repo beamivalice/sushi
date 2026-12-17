@@ -296,8 +296,10 @@ fn chooseApplyOutScales(diag: []f32, mode: OutScales, hdiag: ?[]const f32) bool 
     return top / all < out_scale_skew_cutoff;
 }
 
-/// Public weight [in, out] row-major to the inner matrix the trellis quantizes, with the scale
-/// vectors the decoder multiplies back in: public = diag(suh) H_L inner H_R diag(svh).
+fn squareLen(n: usize) error{ShapeMismatch}!usize {
+    return std.math.mul(usize, n, n) catch error.ShapeMismatch;
+}
+
 fn admitGeometry(in: usize, out: usize) !void {
     comptime std.debug.assert(had_dim % ldl_block == 0);
     if (in == 0 or out == 0) return error.EmptyTensor;
@@ -312,6 +314,8 @@ fn admitRate(rate: format.Rate, dec: format.Decode) !void {
     if (window.bits() < 12 or window.bits() > 16) return error.WindowUnsupported;
 }
 
+/// Public weight [in, out] row-major to the inner matrix the trellis quantizes, with the scale
+/// vectors the decoder multiplies back in: public = diag(suh) H_L inner H_R diag(svh).
 pub fn regularize(allocator: std.mem.Allocator, w: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, mode: OutScales, hdiag: ?[]const f32) !Regularized {
     return regularizeScaled(allocator, w, in, out, sign_in, sign_out, mode, hdiag, null);
 }
@@ -408,7 +412,7 @@ pub fn regularizeScaledWithSuh(allocator: std.mem.Allocator, w: []const f32, in:
 pub fn rotatedHessianF32(allocator: std.mem.Allocator, h: []const f32, suh: []const f32) ![]f32 {
     const n = suh.len;
     try admitGeometry(n, n);
-    if (h.len != n * n) return error.ShapeMismatch;
+    if (h.len != try squareLen(n)) return error.ShapeMismatch;
     const out = try allocator.alloc(f32, n * n);
     errdefer allocator.free(out);
     for (0..n) |i| {
@@ -432,7 +436,7 @@ pub fn rotatedHessianF32(allocator: std.mem.Allocator, h: []const f32, suh: []co
 pub fn rotatedHessian(allocator: std.mem.Allocator, h: []const f32, suh: []const f32) ![]f32 {
     const n = suh.len;
     try admitGeometry(n, n);
-    if (h.len != n * n) return error.ShapeMismatch;
+    if (h.len != try squareLen(n)) return error.ShapeMismatch;
     const m = try allocator.alloc(f64, n * n);
     defer allocator.free(m);
     try rotatedHessianInto(m, h, suh);
@@ -445,7 +449,7 @@ pub fn rotatedHessian(allocator: std.mem.Allocator, h: []const f32, suh: []const
 pub fn rotatedHessianInto(m: []f64, h: []const f32, suh: []const f32) !void {
     const n = suh.len;
     try admitGeometry(n, n);
-    if (h.len != n * n or m.len != h.len) return error.ShapeMismatch;
+    if (h.len != try squareLen(n) or m.len != h.len) return error.ShapeMismatch;
     rotateHessian(h, suh, n, m);
     hadamardRows(f64, m, n, n);
     hadamardCols(f64, m, n, n);
@@ -722,7 +726,7 @@ pub fn ldlFactor(allocator: std.mem.Allocator, h_inner: []const f32, n: usize) !
 pub fn ldlFactorOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h_inner: []const f32, n: usize) ![]f32 {
     if (n == 0) return error.EmptyTensor;
     if (n % 16 != 0) return error.GeometryUnsupported;
-    if (h_inner.len != n * n) return error.ShapeMismatch;
+    if (h_inner.len != try squareLen(n)) return error.ShapeMismatch;
     const h = try allocator.dupe(f32, h_inner);
     defer allocator.free(h);
     const damped_mean = dampDiagonal(h, n);
@@ -737,7 +741,7 @@ pub fn ldlFactorDamped(allocator: std.mem.Allocator, h: []f32, n: usize, damped_
 pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h: []f32, n: usize, damped_mean: f64) ![]f32 {
     if (n == 0) return error.EmptyTensor;
     if (n % ldl_block != 0) return error.GeometryUnsupported;
-    if (h.len != n * n) return error.ShapeMismatch;
+    if (h.len != try squareLen(n)) return error.ShapeMismatch;
     const chol64 = try allocator.alloc(f64, n * n);
     defer allocator.free(chol64);
     const l = try allocator.alloc(f32, h.len);
@@ -751,7 +755,7 @@ pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h:
 pub fn ldlFactorInto(l: []f32, rotated: []f64, n: usize) !void {
     if (n == 0) return error.EmptyTensor;
     if (n % ldl_block != 0) return error.GeometryUnsupported;
-    if (l.len != n * n or rotated.len != l.len) return error.ShapeMismatch;
+    if (l.len != try squareLen(n) or rotated.len != l.len) return error.ShapeMismatch;
     narrowF64ToF32(l, rotated);
     try factorDampedInto(null, l, rotated, l, n, dampDiagonal(l, n));
 }
@@ -2417,4 +2421,22 @@ test "quantize: ldlFactorInto preserves f32 damping and retries on reused rotati
     const expected = try ldlFactor(t.allocator, &h, n);
     defer t.allocator.free(expected);
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.asBytes(&l));
+}
+
+test "quantize: ldlFactorInto rejects an overflowing square before touching scratch" {
+    try std.testing.expectError(error.ShapeMismatch, ldlFactorInto(&.{}, &.{}, 1 << 32));
+}
+
+test "quantize: heap output scales agree with repeated 128-column blocks" {
+    const a = std.testing.allocator;
+    const n = 128;
+    const out = 8192 + n;
+    const w = try a.alloc(f32, n * out);
+    defer a.free(w);
+    for (w, 0..) |*v, i| v.* = if (i % 2 == 0) 1 else 3;
+    const signs_in: [n]f32 = @splat(1);
+    const signs_out: [out]f32 = @splat(1);
+    var reg = try regularize(a, w, n, out, &signs_in, &signs_out, .always, null);
+    defer reg.deinit(a);
+    for (reg.svh, 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i % 2 == 0) 0.5 else 1.5), v);
 }

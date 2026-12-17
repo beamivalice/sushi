@@ -1732,8 +1732,9 @@ pub const Device = struct {
         return dev.compileSourceVersion(source, safe_math, false);
     }
 
-    pub fn supportsApple10(dev: *const Device) bool {
-        return send(u8, dev.raw, "supportsFamily:", .{@as(isize, 1010)}) != 0;
+    pub fn supportsNax(dev: *const Device) bool {
+        return send(u8, dev.raw, "supportsFamily:", .{@as(isize, 1010)}) != 0 and
+            send(u8, dev.raw, "supportsFamily:", .{mtl_gpu_family_metal4}) != 0;
     }
 
     pub fn compileSourceVersion(dev: *const Device, source: [:0]const u8, safe_math: bool, metal4: bool) Error!Library {

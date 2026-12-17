@@ -809,16 +809,25 @@ const LocalFisher = struct {
         };
     }
 
+    fn scratchSize(h: usize, inter: usize, tile: usize) !struct { bytes: usize, rows: usize } {
+        if (h == 0 or inter == 0 or @max(h, inter) > std.math.maxInt(c_int) or tile == 0 or tile > tile_rows)
+            return error.GeometryUnsupported;
+        // DeepSeek routed weights are MXFP4. Codes and scales die before the first gather.
+        const elems = h * inter;
+        const decode_bytes = elems / 2 + elems / 32;
+        const rows = @max(tile * (h + 2 * inter + 1), (decode_bytes + 3) / 4);
+        const sums = fisher.SwigluAccum.blocksFor(inter) * @sizeOf(fisher.SwigluAccum);
+        const bytes = sums + (2 * @as(u128, elems) + rows) * @sizeOf(f32);
+        return .{ .bytes = std.math.cast(usize, bytes) orelse return error.GeometryUnsupported, .rows = rows };
+    }
+
     fn work(self: *LocalFisher) !void {
         const a = self.result.allocator;
         const h = self.result.hidden;
         const inter = self.result.inter;
+        const size = try scratchSize(h, inter, self.tile);
         const blocks = fisher.SwigluAccum.blocksFor(inter);
-        // MXFP4 codes and scales are dead before the first gather, so share their storage with the tile.
-        const decode_bytes = h * inter / 2 + h * inter / 32;
-        const row_floats = @max(self.tile * (h + 2 * inter + 1), std.math.divCeil(usize, decode_bytes, 4) catch unreachable);
-        const size = blocks * @sizeOf(fisher.SwigluAccum) + (2 * h * inter + row_floats) * @sizeOf(f32);
-        const slab = try a.alignedAlloc(u8, .of(fisher.SwigluAccum), size);
+        const slab = try a.alignedAlloc(u8, .of(fisher.SwigluAccum), size.bytes);
         defer a.free(slab);
         var fixed = std.heap.FixedBufferAllocator.init(slab);
         const alloc = fixed.allocator();
@@ -826,7 +835,7 @@ const LocalFisher = struct {
             .sums = try alloc.alloc(fisher.SwigluAccum, blocks),
             .gate = try alloc.alloc(f32, h * inter),
             .up = try alloc.alloc(f32, h * inter),
-            .rows = try alloc.alloc(f32, row_floats),
+            .rows = try alloc.alloc(f32, size.rows),
         };
         const scope = @import("gptq.zig").BlasSingleThreadScope.enter(true);
         defer scope.exit();
@@ -3223,6 +3232,20 @@ test "dsv41 fisher combo preserves directory down and replaces gate and up by so
     defer a.free(offline);
     try testing.expect(!std.mem.eql(u8, key, offline));
     try testing.expect(std.mem.indexOf(u8, key, "|fisher=swiglu+dir:") != null);
+
+    opts.fisher_swiglu = true;
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-w-03.f32", .data = std.mem.asBytes(&std.math.inf(f32)) });
+    const Blas = struct {
+        extern "c" fn BLASGetThreading() c_uint;
+    };
+    const original = Blas.BLASGetThreading();
+    const failed = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer failed.deinit();
+    try testing.expectError(error.NonFiniteRouteWeight, failed.prefetchBody());
+    try testing.expectEqual(original, Blas.BLASGetThreading());
+    const cancelled = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer cancelled.deinit();
+    try testing.expect(try NextLayerPrewarm.step(cancelled));
 }
 
 test "dsv41 embed-bits 8 round trips affine groups and distinguishes the default resume key" {
@@ -3299,4 +3322,11 @@ test "dsv41 fisher combo: streamed projections match untiled weighted SGEMMs acr
     fisher.swigluLocalFisher(z, u, &w, &weights, cfg.swiglu_limit, &gate, &up);
     try testing.expectEqualSlices(f32, &gate, pw.lf.?.row(.gate, 5));
     try testing.expectEqualSlices(f32, &up, pw.lf.?.row(.up, 5));
+}
+
+test "dsv41 fisher combo rejects overflowing worker slab before allocation" {
+    const max = std.math.maxInt(c_int);
+    try testing.expectError(error.GeometryUnsupported, LocalFisher.scratchSize(max, max, LocalFisher.tile_rows));
+    try testing.expectError(error.GeometryUnsupported, LocalFisher.scratchSize(max + 1, 32, 1));
+    try testing.expectEqual(272, (try LocalFisher.scratchSize(64, 32, 1)).rows);
 }

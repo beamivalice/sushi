@@ -260,7 +260,7 @@ pub fn build(b: *std.Build) void {
     const count_guard = addCountGuard(b, target);
 
     // Keep GPU tests out of the host binary even when the runtime filter is broad.
-    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key" };
+    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key" };
     const encoder_host_name = "test-host-encoder";
     runs.registerKnown(encoder_host_name, .{ "test-host", null, null });
     const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(

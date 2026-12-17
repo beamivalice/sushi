@@ -1503,6 +1503,13 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
     defer rh.freeScratch();
     var loaded: [2 * H * I]f32 = undefined;
     var errors: [1]?anyerror = undefined;
+    {
+        var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+        rh.allocator = failing.allocator();
+        defer rh.allocator = t.allocator;
+        try t.expectError(error.OutOfMemory, rh.loadWeights(&.{0}, &.{0}, @as([]f32, &loaded), &errors));
+        try t.expect(!rh.reader_slots[0].busy.load(.acquire));
+    }
     try rh.loadWeights(&.{0}, &.{0}, @as([]f32, &loaded), &errors);
     const slab = rh.reader_slots[0].buf.ptr;
     try rh.loadWeights(&.{0}, &.{0}, @as([]f32, &loaded), &errors);
@@ -1654,12 +1661,12 @@ test "hessians_cpu: Gram policy preserves resume keys and isolates hybrid tuning
     try t.expectEqualStrings("|gram=hybrid_d35_bf16_simd", GramPolicy.parse("hybrid", "35", false, true).tag());
     try t.expectEqualStrings("|gram=hybrid", GramPolicy.parse("hybrid", null, true, false).tag());
     try t.expectEqualStrings("|gram=hybrid_d100", GramPolicy.parse("hybrid", "100", false, false).tag());
-    for ([_][*:0]const u8{ "-1", "101", "bad" }) |raw| try t.expectEqualStrings(hybrid.tag(), GramPolicy.parse("hybrid", raw, false, false).tag());
+    for ([_][*:0]const u8{ "0", "-1", "101", "256", "bad" }) |raw| try t.expectEqualStrings(hybrid.tag(), GramPolicy.parse("hybrid", raw, false, false).tag());
 }
 
 test "hessians_cpu: mirror preserves lower triangle bits across tile boundaries" {
     var matrix: [67 * 67]f32 = undefined;
-    for ([_]usize{ 1, 3, 4, 8, 17, 32, 67 }) |n| {
+    for ([_]usize{ 1, 3, 4, 5, 7, 8, 17, 32, 33, 67 }) |n| {
         const out = matrix[0 .. n * n];
         for (out, 0..) |*v, i| v.* = @bitCast(@as(u32, @intCast(i)) *% 0x9e3779b9);
         const original = matrix;

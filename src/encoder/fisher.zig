@@ -329,8 +329,8 @@ const Scaling = struct {
     fn value(self: Scaling, c: f64, f: f32) f64 {
         if (!self.active) return @sqrt(c);
         const ratio = self.cfg.max_ratio;
-        const g = self.factor(f);
-        const adjustment = if (ratio > 1) std.math.clamp(g / self.geo, 1 / ratio, ratio) else g;
+        const g = self.factor(f) / self.geo;
+        const adjustment = if (ratio > 1) std.math.clamp(g, 1 / ratio, ratio) else g;
         return std.math.pow(f64, c, 0.25) * adjustment;
     }
 };
@@ -347,6 +347,10 @@ pub fn scalesWithConfig(w: []const f32, in: usize, out: usize, f: []const f32, t
         var logs: f64 = 0;
         for (f) |v| logs += @log(scaling.factor(v));
         scaling.geo = @exp(logs / n_out);
+    } else if (scaling.active and scaling.floor < 1.0 / std.math.floatMax(f32)) {
+        // c^(1/4) can reach sqrt(max_f32). Cancel a larger common factor before the f32 store.
+        const largest = scaling.factor(0);
+        if (largest > @sqrt(@as(f64, std.math.floatMax(f32)))) scaling.geo = largest;
     }
     var log_sum: f64 = 0;
     var j: usize = 0;
@@ -804,4 +808,12 @@ test "fisher: tiled SwiGLU agrees with scalar on partial vectors and clipped wei
             try std.testing.expectEqualSlices(f32, &up, &ref_up);
         }
     }
+}
+
+test "fisher: normalization survives a common factor beyond f32 range" {
+    const w: [9]f32 = @splat(1e36);
+    const f: [9]f32 = @splat(1e-42);
+    var got: [9]f32 = undefined;
+    scalesWithConfig(&w, 1, w.len, &f, &got, .{ .power = 0.5 });
+    for (got) |v| try std.testing.expectApproxEqAbs(@as(f32, 1), v, 1e-6);
 }
