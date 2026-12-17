@@ -1695,6 +1695,8 @@ pub const Prefetch = struct {
     shard_exchange: ?ShardExchange = null,
     span: usize,
     nc: usize,
+    /// When true, `runBody` drains every span of table 0 before starting table 1 (layer-major macro prefill).
+    layer_major: bool = false,
     /// Reference count: 1 for caller (`finish`), +1 for worker while scheduled/running.
     refs: std.atomic.Value(u32) = .init(1),
     stop: std.atomic.Value(bool) = .init(false),
@@ -1814,22 +1816,28 @@ pub const Prefetch = struct {
 
     /// Reads `specs` in order on `pool`'s persistent workers when non-null, else spawns a dedicated thread.
     pub fn startWithPool(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
-        return startImpl(pool, gpa, tables, specs, nc, span, null, false);
+        return startImpl(pool, gpa, tables, specs, nc, span, null, false, false);
     }
 
     /// Like `startWithPool`, but the job jumps ahead of queued normal (warm/ahead) jobs on the
     /// shared pool: for a forward whose first Engram span is imminent (joined L1 after layer 0),
     /// so it never waits behind a warm-up it does not need (bit-identical rows either way).
     pub fn startPriority(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
-        return startImpl(pool, gpa, tables, specs, nc, span, null, true);
+        return startImpl(pool, gpa, tables, specs, nc, span, null, true, false);
+    }
+
+    /// Reads every span of table 0 before starting table 1, matching layer-major macro prefill where
+    /// all sub-batches consume the first Engram layer long before later Engram layers run.
+    pub fn startLayerMajor(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, priority: bool) !*Prefetch {
+        return startImpl(pool, gpa, tables, specs, nc, span, null, priority, true);
     }
 
     pub fn startSharded(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ShardExchange) !*Prefetch {
         try ex.validate();
-        return startImpl(pool, gpa, tables, specs, nc, span, ex, false);
+        return startImpl(pool, gpa, tables, specs, nc, span, ex, false, false);
     }
 
-    fn startImpl(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ?ShardExchange, priority: bool) !*Prefetch {
+    fn startImpl(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ?ShardExchange, priority: bool, layer_major: bool) !*Prefetch {
         std.debug.assert(!mlx.engine.dryOn());
         if (tables.len == 0 or span == 0) return error.EngramRead;
         for (specs) |sp| {
@@ -1866,6 +1874,7 @@ pub const Prefetch = struct {
             .grids = grids,
             .span = span,
             .nc = nc,
+            .layer_major = layer_major,
             .refs = .init(1),
             .heartbeat_ns = if (pool) |p| p.heartbeat_ns else default_heartbeat_ns,
             .timeout_ns = if (pool) |p| p.timeout_ns else default_timeout_ns,
@@ -1930,28 +1939,38 @@ pub const Prefetch = struct {
         self.runBody(null);
     }
 
+    fn runItem(self: *Prefetch, io: std.Io, core: ?*PoolCore, g: *Grid, table: *const Table, layer: usize, n_spans: usize, k: usize) bool {
+        if (self.stop.load(.acquire)) return false;
+        const item = &g.items[layer * n_spans + k];
+        const raw = self.readSpan(core, g, table, layer, k) catch null;
+        self.item_mu.lockUncancelable(io);
+        if (self.stop.load(.acquire)) {
+            self.item_mu.unlock(io);
+            if (raw) |r| r.deinit(self.gpa);
+            return false;
+        }
+        item.result = raw;
+        item.state.store(if (raw != null) done else failed, .release);
+        self.item_cv.broadcast(io);
+        self.item_mu.unlock(io);
+        return true;
+    }
+
     fn runBody(self: *Prefetch, core: ?*PoolCore) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         for (self.grids) |*g| {
             const n_spans = g.items.len / self.tables.len;
-            // Span-major (every table's span 0, then span 1, ...): the forward consumes span k
-            // of each table before span k+1, so the imminent rows finish first; results are
-            // stored per-item, so this reordering is bit-identical to layer-major.
-            for (0..n_spans) |k| for (self.tables, 0..) |table, layer| {
-                if (self.stop.load(.acquire)) return;
-                const item = &g.items[layer * n_spans + k];
-                const raw = self.readSpan(core, g, table, layer, k) catch null;
-                self.item_mu.lockUncancelable(io);
-                if (self.stop.load(.acquire)) {
-                    self.item_mu.unlock(io);
-                    if (raw) |r| r.deinit(self.gpa);
-                    return;
-                }
-                item.result = raw;
-                item.state.store(if (raw != null) done else failed, .release);
-                self.item_cv.broadcast(io);
-                self.item_mu.unlock(io);
-            };
+            if (self.layer_major) {
+                for (self.tables, 0..) |table, layer| for (0..n_spans) |k| {
+                    if (!self.runItem(io, core, g, table, layer, n_spans, k)) return;
+                };
+            } else {
+                // Span-major (every table's span 0, then span 1, ...): single-span forwards consume
+                // span k of each table before span k+1, so imminent rows finish first.
+                for (0..n_spans) |k| for (self.tables, 0..) |table, layer| {
+                    if (!self.runItem(io, core, g, table, layer, n_spans, k)) return;
+                };
+            }
         }
     }
 
@@ -1966,7 +1985,7 @@ pub const Prefetch = struct {
             .table_mu = &self.table_mu,
             .diag = &self.diag,
             .layer = layer,
-            .imminent = core != null and self.pf_node.priority and layer == 0 and k == 0,
+            .imminent = core != null and self.pf_node.priority and layer == 0 and (self.layer_major or k == 0),
         };
         if (self.shard_exchange) |ex| if (ex.size > 1) return .{ .shard = try Shard.initOwned(table, self.gpa, mine, ex, ctx) };
         defer self.gpa.free(mine);
@@ -1989,6 +2008,12 @@ pub const Prefetch = struct {
             if (std.mem.eql(u32, g.ids[0..ids.len], ids)) return true;
         }
         return false;
+    }
+
+    /// Like `matches`, additionally requiring the prefetch's span width to equal `span` so multi-span
+    /// callers only adopt grids partitioned on the same sub-batch boundary.
+    pub fn matchesSpan(self: *const Prefetch, at: usize, ids: []const u32, span: usize) bool {
+        return self.span == span and self.matches(at, ids);
     }
 
     /// Has the thread read everything it was given?
@@ -5420,4 +5445,91 @@ test "engram: packed exception rows survive cold reads and cache hits without in
     defer warm.deinit(a);
     for (ids, 0..) |id, i| try testing.expectEqualSlices(u8, scales[id * 8 ..][0..8], cold.s[i * 8 ..][0..8]);
     try testing.expectEqualSlices(u8, cold.s, warm.s);
+}
+
+test "engram: startLayerMajor drains all spans of table 0 before table 1 and matches Table.read" {
+    const a = testing.allocator;
+    const saved_par = engram_store.par_threads_override;
+    const saved_hook = engram_store.test_hooks.pread_fn;
+    defer {
+        engram_store.par_threads_override = saved_par;
+        engram_store.test_hooks.pread_fn = saved_hook;
+    }
+    engram_store.par_threads_override = 1;
+
+    const Recorder = struct {
+        var mu: std.Io.Mutex = .init;
+        var fds: [64]c_int = @splat(0);
+        var count: usize = 0;
+
+        fn reset() void {
+            count = 0;
+            @memset(&fds, 0);
+        }
+
+        fn pread(fd: c_int, dst: []u8, off: u64) bool {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            mu.lockUncancelable(io);
+            if (count < fds.len) {
+                fds[count] = fd;
+                count += 1;
+            }
+            mu.unlock(io);
+            for (dst, 0..) |*b, i| b.* = @truncate(@as(u64, @intCast(fd)) * 31 + off + i);
+            return true;
+        }
+    };
+    Recorder.reset();
+    engram_store.test_hooks.pread_fn = Recorder.pread;
+
+    const t0: Table = .{ .fd = 10, .rows = 16, .head_dim = 32, .w_off = 0, .s_off = 512, .w_row = 32, .sdim = 1 };
+    const t1: Table = .{ .fd = 20, .rows = 16, .head_dim = 32, .w_off = 0, .s_off = 512, .w_row = 32, .sdim = 1 };
+    const tables = [_]*const Table{ &t0, &t1 };
+    // 6 tokens x 2 layers x 1 col across 3 spans of 2 tokens each.
+    const ids = [_]u32{ 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13 };
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+
+    const pf = try Prefetch.startLayerMajor(pool, a, &tables, &.{.{ .at = 4, .len = 6, .ids = &ids }}, 1, 2, true);
+    defer pf.finish();
+    try testing.expect(pf.matchesSpan(4, &ids, 2));
+    try testing.expect(!pf.matchesSpan(4, &ids, 3));
+
+    var got: [2][3]Table.Raw = undefined;
+    var taken_l: usize = 0;
+    var taken_k: usize = 0;
+    defer {
+        for (0..2) |l| {
+            const k_end = if (l < taken_l) 3 else if (l == taken_l) taken_k else 0;
+            for (0..k_end) |k| got[l][k].deinit(a);
+        }
+    }
+    for (0..2) |l| {
+        for (0..3) |k| {
+            got[l][k] = try pf.take(4, l, k);
+            taken_l = l;
+            taken_k = k + 1;
+        }
+        taken_l = l + 1;
+        taken_k = 0;
+    }
+
+    // All 6 rows of table 0 (fd=10, 2 preads/row = 12 preads) must complete before table 1 (fd=20) starts.
+    try testing.expectEqual(@as(usize, 24), Recorder.count);
+    for (Recorder.fds[0..12]) |fd| try testing.expectEqual(@as(c_int, 10), fd);
+    for (Recorder.fds[12..24]) |fd| try testing.expectEqual(@as(c_int, 20), fd);
+
+    for (0..3) |k| {
+        const span_ids0 = [_]u32{ ids[(k * 2) * 2], ids[(k * 2 + 1) * 2] };
+        const ref0 = try t0.read(a, &span_ids0);
+        defer ref0.deinit(a);
+        try testing.expectEqualSlices(u8, ref0.w, got[0][k].w);
+        try testing.expectEqualSlices(u8, ref0.s, got[0][k].s);
+
+        const span_ids1 = [_]u32{ ids[(k * 2) * 2 + 1], ids[(k * 2 + 1) * 2 + 1] };
+        const ref1 = try t1.read(a, &span_ids1);
+        defer ref1.deinit(a);
+        try testing.expectEqualSlices(u8, ref1.w, got[1][k].w);
+        try testing.expectEqualSlices(u8, ref1.s, got[1][k].s);
+    }
 }

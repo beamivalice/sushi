@@ -4810,7 +4810,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
     const want_rows = if (slices) |sl| try engram.Prefetch.sliceIds(m.gpa, p.rows, hs.n_layers * hs.cols(), sl) else p.rows;
     defer if (slices != null) m.gpa.free(want_rows);
     const read_tokens = if (slices != null) p.engram_local_tokens else p.ids.len;
-    if (carried) |pf| if (pf.matches(p.p0, want_rows) and ((pf.shard_exchange != null) == (sharded_ex != null))) {
+    if (carried) |pf| if (pf.matches(p.p0, want_rows) and pf.span >= read_tokens and ((pf.shard_exchange != null) == (sharded_ex != null))) {
         adopted = true;
         p.engram_pf = pf;
         m.engram_ahead_used += 1;
