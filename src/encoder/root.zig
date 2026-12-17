@@ -43,6 +43,14 @@ pub const ubench = @import("ubench.zig");
 pub const trunk_stq = @import("trunk_stq.zig");
 pub const stq_driver = @import("stq_driver.zig");
 pub const stq_tensor = @import("stq_tensor.zig");
+pub const tune_types = @import("tune_types.zig");
+pub const tune_plan = @import("tune_plan.zig");
+pub const tune_dp = @import("tune_dp.zig");
+pub const tune_optim = @import("tune_optim.zig");
+pub const tune_export = @import("tune_export.zig");
+pub const tune_ops = @import("tune_ops.zig");
+pub const tune_dsv41 = @import("tune_dsv41.zig");
+pub const tune_trainer = @import("tune_trainer.zig");
 pub const vision_affine = @import("vision_affine.zig");
 
 test {
@@ -89,4 +97,12 @@ test {
     _ = trunk_stq;
     _ = stq_driver;
     _ = stq_tensor;
+    _ = tune_types;
+    _ = tune_plan;
+    _ = tune_dp;
+    _ = tune_optim;
+    _ = tune_export;
+    _ = tune_ops;
+    _ = tune_dsv41;
+    _ = tune_trainer;
 }
