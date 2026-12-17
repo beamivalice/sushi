@@ -3489,8 +3489,61 @@ fn ldlqSteps(allocator: std.mem.Allocator, rows: usize) ![]LdlqStep {
     return list.toOwnedSlice(allocator);
 }
 
+// ReleaseFast bento uses the process C allocator. Never retain a caller's
+// arena or diagnostic allocator across batches. Only idle slabs occupy slots.
+fn SlabPool(comptime T: type, comptime capacity: usize, comptime max_bytes: usize) type {
+    return struct {
+        allocator: std.mem.Allocator = std.heap.c_allocator,
+        mutex: std.c.pthread_mutex_t = .{},
+        slots: [capacity][]T = @splat(&.{}),
+
+        fn accepts(self: *@This(), a: std.mem.Allocator) bool {
+            return a.vtable == self.allocator.vtable and (a.vtable == std.heap.c_allocator.vtable or a.ptr == self.allocator.ptr);
+        }
+
+        fn take(self: *@This(), a: std.mem.Allocator, len: usize) ![]T {
+            if (self.accepts(a)) {
+                _ = std.c.pthread_mutex_lock(&self.mutex);
+                defer _ = std.c.pthread_mutex_unlock(&self.mutex);
+                for (&self.slots) |*slot| {
+                    if (slot.len >= len) {
+                        const buf = slot.*;
+                        slot.* = &.{};
+                        return buf;
+                    }
+                }
+            }
+            return a.alloc(T, len);
+        }
+
+        fn put(self: *@This(), a: std.mem.Allocator, buf: []T) void {
+            var discard = buf;
+            if (self.accepts(a) and buf.len <= max_bytes / @sizeOf(T)) {
+                _ = std.c.pthread_mutex_lock(&self.mutex);
+                defer _ = std.c.pthread_mutex_unlock(&self.mutex);
+                var smallest = &self.slots[0];
+                for (&self.slots) |*slot| {
+                    if (slot.len < smallest.len) smallest = slot;
+                }
+                if (smallest.len < buf.len) std.mem.swap([]T, smallest, &discard);
+            }
+            a.free(discard);
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.slots) |buf| self.allocator.free(buf);
+        }
+    };
+}
+
+// A 16-expert gate/up batch can have 32 distinct factors. Rotation leases
+// peak at the concurrent worker count, feedback leases at the tensor count.
+var rotation_slabs: SlabPool(f64, 32, 128 << 20) = .{};
+var feedback_slabs: SlabPool(f32, 32, 64 << 20) = .{};
+
 const Ldlq = struct {
     allocator: std.mem.Allocator,
+    slab: []f32,
     rows: usize,
     cols: usize,
     inner: []const f32,
@@ -3508,28 +3561,39 @@ const Ldlq = struct {
     defer_i: usize = 0,
 
     fn init(allocator: std.mem.Allocator, inner: []const f32, l: []const f32, rows: usize, cols: usize) !Ldlq {
+        if (rows == 0 or cols == 0) return error.EmptyTensor;
+        if (rows % 16 != 0 or cols % 16 != 0) return error.GeometryUnsupported;
+        if (inner.len != (std.math.mul(usize, rows, cols) catch return error.ShapeMismatch) or
+            l.len != (std.math.mul(usize, rows, rows) catch return error.ShapeMismatch)) return error.ShapeMismatch;
         // Unpack overwrites each row before use. Only errors survive the chunk boundary.
-        const rec = try allocator.alloc(f32, ldlq_chunk * cols);
-        errdefer allocator.free(rec);
-        const prod = try allocator.alloc(f32, rows * cols);
-        errdefer allocator.free(prod);
-        const comp = try allocator.alloc(f32, 16 * cols);
-        errdefer allocator.free(comp);
-        const err_blk = try allocator.alloc(f32, ldlq_chunk * cols);
-        errdefer allocator.free(err_blk);
-        const defer_err_blk = try allocator.alloc(f32, ldlq_chunk * cols);
-        errdefer allocator.free(defer_err_blk);
-        const l_blk = try allocator.alloc(f32, rows * ldlq_chunk);
-        return .{ .allocator = allocator, .rows = rows, .cols = cols, .inner = inner, .l = l, .rec = rec, .prod = prod, .comp = comp, .err_blk = err_blk, .defer_err_blk = defer_err_blk, .l_blk = l_blk };
+        const block = ldlq_chunk * cols;
+        const len = rows * cols + 3 * block + 16 * cols + rows * ldlq_chunk;
+        const slab = try feedback_slabs.take(allocator, len);
+        var rest = slab[0..len];
+        return .{
+            .allocator = allocator,
+            .slab = slab,
+            .rows = rows,
+            .cols = cols,
+            .inner = inner,
+            .l = l,
+            .prod = cut(&rest, rows * cols),
+            .rec = cut(&rest, block),
+            .comp = cut(&rest, 16 * cols),
+            .err_blk = cut(&rest, block),
+            .defer_err_blk = cut(&rest, block),
+            .l_blk = rest,
+        };
+    }
+
+    fn cut(rest: *[]f32, len: usize) []f32 {
+        const prefix = rest.*[0..len];
+        rest.* = rest.*[len..];
+        return prefix;
     }
 
     fn deinit(self: *Ldlq) void {
-        self.allocator.free(self.rec);
-        self.allocator.free(self.prod);
-        self.allocator.free(self.comp);
-        self.allocator.free(self.err_blk);
-        self.allocator.free(self.defer_err_blk);
-        self.allocator.free(self.l_blk);
+        feedback_slabs.put(self.allocator, self.slab);
     }
 
     // The bottom chunk has no predecessors. First-touch the remaining product
@@ -3555,7 +3619,7 @@ const Ldlq = struct {
         std.mem.swap([]f32, &self.err_blk, &self.defer_err_blk);
     }
 
-    fn prepare(self: *Ldlq, step: LdlqStep, tiles_out: []f32, perm: *const [tile_len]usize) void {
+    fn prepare(self: *Ldlq, step: LdlqStep, tiles_out: []f32) void {
         const cols = self.cols;
         const rows = self.rows;
         const i = step.i;
@@ -3571,15 +3635,10 @@ const Ldlq = struct {
             feedbackUpdate(comp, cols, err, lt[0 .. height * width], width);
         }
         for (0..height) |r| addRowVec(comp[r * cols ..][0..cols], self.inner[(i + step.bi + r) * cols ..][0..cols]);
-        const out_tiles = cols / 16;
-        for (0..out_tiles) |tn| {
-            const dst = tiles_out[tn * tile_len ..][0..tile_len];
-            const col_base = tn * 16;
-            for (dst, perm) |*v, p| v.* = comp[(p >> 4) * cols + col_base + (p & 15)];
-        }
+        gatherFeedback(tiles_out, comp, cols);
     }
 
-    fn prepareBlas(self: *Ldlq, step: LdlqStep, tiles_out: []f32, perm: *const [tile_len]usize) void {
+    fn prepareBlas(self: *Ldlq, step: LdlqStep, tiles_out: []f32) void {
         const cols = self.cols;
         const rows = self.rows;
         const i = step.i;
@@ -3616,23 +3675,8 @@ const Ldlq = struct {
                 }
             }
         }
-        for (0..height) |r| {
-            const cr = comp[r * cols ..][0..cols];
-            const wr = self.inner[(i + step.bi + r) * cols ..][0..cols];
-            var c: usize = 0;
-            while (c + 16 <= cols) : (c += 16) {
-                const a: FeedLanes = cr[c..][0..16].*;
-                const b: FeedLanes = wr[c..][0..16].*;
-                cr[c..][0..16].* = b + a;
-            }
-            while (c < cols) : (c += 1) cr[c] = wr[c] + cr[c];
-        }
-        const out_tiles = cols / 16;
-        for (0..out_tiles) |tn| {
-            const dst = tiles_out[tn * tile_len ..][0..tile_len];
-            const col_base = tn * 16;
-            for (dst, perm) |*v, p| v.* = comp[(p >> 4) * cols + col_base + (p & 15)];
-        }
+        for (0..height) |r| addRowVec(comp[r * cols ..][0..cols], self.inner[(i + step.bi + r) * cols ..][0..cols]);
+        gatherFeedback(tiles_out, comp, cols);
     }
 
     fn feedRowsBlas(self: *Ldlq, lo: usize, hi: usize, chunk: usize, src_i: usize, err_src: []const f32) void {
@@ -3727,16 +3771,60 @@ const Ldlq = struct {
 
 const ldlq_feedback_rows = 16;
 
+const Quad = @Vector(4, f32);
+
+inline fn transpose4(x: [4]Quad) [4]Quad {
+    const a = @shuffle(f32, x[0], x[1], [4]i32{ 0, -1, 1, -2 });
+    const b = @shuffle(f32, x[2], x[3], [4]i32{ 0, -1, 1, -2 });
+    const c = @shuffle(f32, x[0], x[1], [4]i32{ 2, -3, 3, -4 });
+    const d = @shuffle(f32, x[2], x[3], [4]i32{ 2, -3, 3, -4 });
+    return .{
+        @shuffle(f32, a, b, [4]i32{ 0, 1, -1, -2 }),
+        @shuffle(f32, a, b, [4]i32{ 2, 3, -3, -4 }),
+        @shuffle(f32, c, d, [4]i32{ 0, 1, -1, -2 }),
+        @shuffle(f32, c, d, [4]i32{ 2, 3, -3, -4 }),
+    };
+}
+
+/// tensorCorePerm pairs rows (2g, 2g+1) with the same pair eight rows below.
+fn gatherFeedback(dst: []f32, src: []const f32, cols: usize) void {
+    for (0..cols / 16) |tn| {
+        const tile = dst[tn * tile_len ..][0..tile_len];
+        for (0..4) |g| {
+            inline for (0..4) |q| {
+                var x: [4]Quad = undefined;
+                inline for (0..4) |k| {
+                    const row = 2 * g + (k / 2) * 8 + k % 2;
+                    x[k] = src[row * cols + tn * 16 + q * 4 ..][0..4].*;
+                }
+                const y = transpose4(x);
+                inline for (0..4) |k| tile[((q % 2 * 4 + k) * 4 + g) * 8 + q / 2 * 4 ..][0..4].* = y[k];
+            }
+        }
+    }
+}
+
 /// dst[r * chunk + m] = src[m * stride + r] for r < rows, m < chunk, in 32x32 tiles so both sides stay in cache.
 fn transposeBlock(dst: []f32, src: []const f32, stride: usize, rows: usize, chunk: usize) void {
+    std.debug.assert(chunk % 4 == 0);
     const t = 32;
     var m0: usize = 0;
     while (m0 < chunk) : (m0 += t) {
         var r0: usize = 0;
         while (r0 < rows) : (r0 += t) {
-            for (m0..@min(m0 + t, chunk)) |m| {
-                const from = src[m * stride ..];
-                for (r0..@min(r0 + t, rows)) |r| dst[r * chunk + m] = from[r];
+            const end = @min(r0 + t, rows);
+            var m = m0;
+            while (m < @min(m0 + t, chunk)) : (m += 4) {
+                var r = r0;
+                while (r + 4 <= end) : (r += 4) {
+                    var x: [4]Quad = undefined;
+                    inline for (0..4) |k| x[k] = src[(m + k) * stride + r ..][0..4].*;
+                    const y = transpose4(x);
+                    inline for (0..4) |k| dst[(r + k) * chunk + m ..][0..4].* = y[k];
+                }
+                while (r < end) : (r += 1) {
+                    inline for (0..4) |k| dst[r * chunk + m + k] = src[(m + k) * stride + r];
+                }
             }
         }
     }
@@ -3894,22 +3982,22 @@ const Prep = struct {
 
     fn runReg(self: *Prep, b: usize) void {
         if (self.factor_owner[b] != b) return;
-        const job = self.jobs[b];
-        const hdiag = self.allocator.alloc(f32, self.in) catch |e| return self.fail(b, e);
-        defer self.allocator.free(hdiag);
-        for (hdiag, 0..) |*d, i| d.* = job.h[i * self.in + i];
-        self.reg[b] = quantize.regularizeScaled(self.allocator, job.w, self.in, self.out, job.sign_in, job.sign_out, self.mode, hdiag, job.out_scales) catch |e| return self.fail(b, e);
+        self.regularize(b, null);
     }
 
     fn runRegFollower(self: *Prep, b: usize) void {
         const ow = self.factor_owner[b];
         if (ow == b or self.failed[ow] != null) return;
+        self.regularize(b, self.reg[ow].suh);
+    }
+
+    fn regularize(self: *Prep, b: usize, fixed: ?[]const f32) void {
         const job = self.jobs[b];
-        const hdiag = self.allocator.alloc(f32, self.in) catch |e| return self.fail(b, e);
-        defer self.allocator.free(hdiag);
+        var stack: [8192]f32 = undefined;
+        const hdiag = if (self.in <= stack.len) stack[0..self.in] else self.allocator.alloc(f32, self.in) catch |e| return self.fail(b, e);
+        defer if (self.in > stack.len) self.allocator.free(hdiag);
         for (hdiag, 0..) |*d, i| d.* = job.h[i * self.in + i];
-        // Share the owner's exact suh preconditioner so W_inner^T H_rot W_inner == W^T H W holds identically while reusing one Cholesky factor.
-        self.reg[b] = quantize.regularizeScaledWithSuh(self.allocator, job.w, self.in, self.out, job.sign_in, job.sign_out, self.mode, hdiag, job.out_scales, self.reg[ow].suh) catch |e| return self.fail(b, e);
+        self.reg[b] = quantize.regularizeScaledWithSuh(self.allocator, job.w, self.in, self.out, job.sign_in, job.sign_out, self.mode, hdiag, job.out_scales, fixed) catch |e| return self.fail(b, e);
     }
 
     fn runRot(self: *Prep, b: usize) void {
@@ -3921,11 +4009,14 @@ const Prep = struct {
             self.damped[b] = rotated;
             return;
         }
-        const rotated = quantize.rotatedHessian(self.allocator, job.h, self.reg[b].suh) catch |e| return self.fail(b, e);
-        defer self.allocator.free(rotated);
+        const slab = rotation_slabs.take(self.allocator, job.h.len) catch |e| return self.fail(b, e);
+        defer rotation_slabs.put(self.allocator, slab);
+        const rotated = slab[0..job.h.len];
+        quantize.rotatedHessianInto(rotated, job.h, self.reg[b].suh) catch |e| return self.fail(b, e);
+        self.l[b] = self.allocator.alloc(f32, rotated.len) catch |e| return self.fail(b, e);
         const blas_scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
         defer blas_scope.exit();
-        self.l[b] = quantize.ldlFactor(self.allocator, rotated, self.in) catch |e| return self.fail(b, e);
+        quantize.ldlFactorInto(self.l[b], rotated, self.in) catch |e| return self.fail(b, e);
     }
 
     fn fail(self: *Prep, b: usize, e: Error) void {
@@ -4079,7 +4170,7 @@ pub fn startBatch(
             uniq_n += 1;
         };
         if (uniq_n == count) {
-            try gpu_factor.factorBatch(allocator, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
+            try gpu_factor.factorBatch(prepared.allocator, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
         } else {
             const u_idx = try allocator.alloc(usize, uniq_n);
             defer allocator.free(u_idx);
@@ -4099,11 +4190,11 @@ pub fn startBatch(
                     ui += 1;
                 }
             }
-            try gpu_factor.factorBatch(allocator, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
+            try gpu_factor.factorBatch(prepared.allocator, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
             for (u_idx, u_l) |b, lf| prepared.l[b] = lf;
         }
         for (prepared.damped) |*d| {
-            allocator.free(d.*);
+            prepared.allocator.free(d.*);
             d.* = &.{};
         }
         lap.mark(.factor);
@@ -4195,20 +4286,19 @@ const Lane = struct {
     packed_out: []const []u16,
     tiles: []f32,
     ring: *RingSlot,
-    perm: *const [tile_len]usize,
     stride: usize,
     single_threaded_blas: bool = false,
     step: LdlqStep = undefined,
     search: ?Search = null,
 
     fn prepare(self: *Lane, b: usize) void {
-        self.states[b].prepare(self.step, self.tiles[b * self.stride ..][0..self.stride], self.perm);
+        self.states[b].prepare(self.step, self.tiles[b * self.stride ..][0..self.stride]);
     }
 
     fn prepareBlas(self: *Lane, b: usize) void {
         const scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
         defer scope.exit();
-        self.states[b].prepareBlas(self.step, self.tiles[b * self.stride ..][0..self.stride], self.perm);
+        self.states[b].prepareBlas(self.step, self.tiles[b * self.stride ..][0..self.stride]);
     }
 
     fn commitChunk(self: *Lane, b: usize) void {
@@ -4446,7 +4536,6 @@ fn startSearch(
             .packed_out = packed_out[range[0]..range[1]],
             .tiles = rings[n_lanes].in_tiles.slice(f32, padded_tiles * tile_len)[0 .. ln_tiles * tile_len],
             .ring = &rings[n_lanes],
-            .perm = &batch.perm,
             .stride = stride,
             .single_threaded_blas = single_threaded_blas,
         };
@@ -5892,6 +5981,8 @@ test "metal_search: convert Accelerate BLAS LDLQ prepare and commitChunk match r
     defer ref_st.deinit();
     var blas_st = try Ldlq.init(t.allocator, inner, l, rows, cols);
     defer blas_st.deinit();
+    @memset(ref_st.slab, std.math.nan(f32));
+    @memset(blas_st.slab, std.math.nan(f32));
     const steps = try ldlqSteps(t.allocator, rows);
     defer t.allocator.free(steps);
     var perm: [tile_len]usize = undefined;
@@ -5903,8 +5994,8 @@ test "metal_search: convert Accelerate BLAS LDLQ prepare and commitChunk match r
     defer t.allocator.free(blas_tiles);
 
     for (steps) |step| {
-        ref_st.prepare(step, ref_tiles, &perm);
-        blas_st.prepareBlas(step, blas_tiles, &perm);
+        ref_st.prepare(step, ref_tiles);
+        blas_st.prepareBlas(step, blas_tiles);
         for (ref_tiles, blas_tiles) |a, b| try t.expectApproxEqAbs(a, b, 1e-4);
         // Simulate quantization by rounding the prepared tiles into rec.
         const row_base = step.bi;
@@ -7227,7 +7318,7 @@ test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chu
         quantize.scaleInto(&raw[b], &raw[b], 0.731);
         states[b] = try Ldlq.init(a, &raw[b], &l, rows, cols);
         made += 1;
-        ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .perm = &batch.perm, .stride = stride };
+        ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .stride = stride };
         try batch.launch(ln, steps[0]);
     }
     var ready: @import("pool.zig").Event = .{};
@@ -7326,7 +7417,7 @@ test "convert: Batch.run drains async feedDeferred pool on side error and matche
         for (&batch.lanes, 0..) |*ln, b| {
             states[b] = try Ldlq.init(a, &raw[b], &l, rows, cols);
             made += 1;
-            ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .perm = &batch.perm, .stride = stride };
+            ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .stride = stride };
             try batch.launch(ln, steps[0]);
         }
         const FailAfterCommit = struct {
@@ -7388,7 +7479,7 @@ test "convert: Batch.run drains async feedDeferred pool on side error and matche
         for (&batch.lanes, 0..) |*ln, b| {
             states[b] = try Ldlq.init(a, &raw[b], &l, rows, cols);
             made += 1;
-            ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .perm = &batch.perm, .stride = stride, .single_threaded_blas = true };
+            ln.* = .{ .states = states[b..][0..1], .packed_out = packed_out[b..][0..1], .tiles = &tiles[b], .ring = undefined, .stride = stride, .single_threaded_blas = true };
             try batch.launch(ln, steps[0]);
         }
         if (stagger) {
@@ -7930,4 +8021,103 @@ test "metal_search: PAIR1 indirect fallback matches host recovery across ragged 
             for (decoded, recon[tile * tile_len ..][0..tile_len]) |bits, got| try t.expectEqual(format.f16BitsToF32(bits), got);
         }
     }
+}
+
+test "metal_search_cpu: ldlq SIMD tiles follow tensorCorePerm bit for bit" {
+    const cols = 48;
+    var src: [16 * cols]f32 = undefined;
+    for (&src, 0..) |*v, i| v.* = @floatFromInt(i);
+    var dst: [src.len]f32 = undefined;
+    var perm: [tile_len]usize = undefined;
+    format.tensorCorePerm(&perm);
+    gatherFeedback(&dst, &src, cols);
+    for (0..cols / 16) |tn| {
+        for (perm, 0..) |p, k| try std.testing.expectEqual(src[(p >> 4) * cols + tn * 16 + (p & 15)], dst[tn * tile_len + k]);
+    }
+}
+
+test "metal_search_cpu: ldlq slab leases are exclusive and reuse larger buffers" {
+    const a = std.testing.allocator;
+    var pool = SlabPool(f32, 2, 4096){ .allocator = a };
+    defer pool.deinit();
+    const first = try pool.take(a, 64);
+    const second = try pool.take(a, 64);
+    defer pool.put(a, second);
+    try std.testing.expect(first.ptr != second.ptr);
+    pool.put(a, first);
+    const small = try pool.take(a, 32);
+    defer pool.put(a, small);
+    try std.testing.expectEqual(first.ptr, small.ptr);
+    const other = try pool.take(a, 128);
+    pool.put(a, other);
+}
+
+test "metal_search_cpu: ldlq rejects partial feedback tiles before leasing scratch" {
+    const t = std.testing;
+    for ([_][2]usize{ .{ 15, 16 }, .{ 16, 17 } }) |shape| {
+        try t.expectError(error.GeometryUnsupported, Ldlq.init(t.allocator, &.{}, &.{}, shape[0], shape[1]));
+    }
+}
+
+test "metal_search_cpu: ldlq slabs isolate allocators across shrink, growth and eviction" {
+    const t = std.testing;
+    var pool: SlabPool(f64, 1, 4096) = .{};
+    defer pool.deinit();
+    const c = std.heap.c_allocator;
+    const first = try pool.take(c, 256);
+    pool.put(c, first);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]std.mem.Allocator{ t.allocator, arena.allocator(), std.heap.page_allocator }) |a| {
+        const other = try pool.take(a, 128);
+        defer pool.put(a, other);
+        try t.expect(other.ptr != first.ptr);
+        try t.expectEqual(128, other.len);
+    }
+    const small = try pool.take(c, 81);
+    try t.expectEqual(first.ptr, small.ptr);
+    pool.put(c, small);
+    const large = try pool.take(c, 400);
+    pool.put(c, large);
+    const oversize = try pool.take(c, 513);
+    pool.put(c, oversize);
+    const reused = try pool.take(c, 256);
+    defer pool.put(c, reused);
+    try t.expectEqual(large.ptr, reused.ptr);
+    try t.expectEqual(400, reused.len);
+}
+
+test "metal_search_cpu: quantize large input diagonal falls back to heap scratch" {
+    const a = std.testing.allocator;
+    const rows = 8192 + 128;
+    const cols = 128;
+    // Only touch the diagonal of this virtual mapping.
+    const h = try std.heap.page_allocator.alloc(f32, rows * rows);
+    defer std.heap.page_allocator.free(h);
+    for (0..rows) |i| h[i * rows + i] = 1;
+    const w = try a.alloc(f32, rows * cols);
+    defer a.free(w);
+    @memset(w, 1);
+    const signs: [rows]f32 = @splat(1);
+    var reg: [1]quantize.Regularized = undefined;
+    var failed: [1]?Error = .{null};
+    var prep = Prep{
+        .allocator = a,
+        .in = rows,
+        .out = cols,
+        .mode = .auto,
+        .precision = .f64,
+        .jobs = &.{.{ .w = w, .h = h, .sign_in = &signs, .sign_out = signs[0..cols] }},
+        .reg = &reg,
+        .failed = &failed,
+        .factor_owner = &.{0},
+        .l = &.{},
+        .damped = &.{},
+        .means = &.{},
+    };
+    prep.runReg(0);
+    if (failed[0]) |err| return err;
+    defer reg[0].deinit(a);
+    try std.testing.expectEqual(reg[0].suh[0], reg[0].suh[rows - 1]);
+    try std.testing.expect(std.math.isFinite(reg[0].inner[(rows - 128) * cols]));
 }

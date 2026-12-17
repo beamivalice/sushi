@@ -3,7 +3,7 @@
 //! routed rows of `mlp-in-LL` (`route-LL`), their down Hessians from the source expert's clamped SwiGLU over the same
 //! rows, then the LDLQ and the PAIR1 search at the planned rates, written as rate groups with the router in group
 //! order. The trunk linears take their Hessians from the stored X^T X sums (`trunk-LL`) and round to SPEC1 K4, the
-//! head to K6, the embedding to affine 4-bit. The DSpark stages are calibrated in process: their forward runs over
+//! head to K6, the embedding to affine 4 or 8 bits. The DSpark stages are calibrated in process: their forward runs over
 //! the stored main rows (`dspark-in-LL`), and their experts round to PAIR1 K2, their trunk to the trunk's rate.
 const std = @import("std");
 const io_util = @import("mlx_host").io_util;
@@ -39,7 +39,7 @@ const A = cooler_ops.Arr;
 pub const default_trunk_rate = format.Rate{ .n = 64 };
 pub const head_rate = format.Rate{ .n = 96 };
 pub const default_stage_rate = format.Rate{ .n = 32 };
-pub const embed_bits: u32 = 4;
+pub const default_embed_bits: u32 = 4;
 pub const embed_group: u32 = 64;
 pub const trunk_dec = drv.trunk_dec;
 pub const expert_dec = drv.default_expert_dec;
@@ -55,7 +55,9 @@ pub const Options = struct {
     rate: format.Rate,
     plan: ?*const rate_plan.Plan = null,
     fisher_dir: ?[]const u8 = null,
+    fisher_config: fisher.ScaleConfig = .{},
     fisher_swiglu: bool = false,
+    embed_bits: u32 = default_embed_bits,
     pin_pass: u32 = encode.default_pin_pass,
     factor_precision: gpu_factor.Precision = .f64,
     pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
@@ -775,8 +777,6 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, src: *const
     return sess.finish(trailing_side);
 }
 
-extern "c" fn BLASSetThreading(threading: c_uint) c_int;
-extern "c" fn BLASGetThreading() c_uint;
 extern "c" fn cblas_sgemm(order: c_int, trans_a: c_int, trans_b: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
 
 /// Group flattened route positions once, retaining both token and top-k slot for route-w.
@@ -792,51 +792,107 @@ const LocalFisher = struct {
     result: fisher.LayerFisher,
     errors: []?anyerror,
 
-    fn run(self: *LocalFisher, e: usize) void {
-        self.expert(e) catch |err| {
-            self.errors[e] = err;
+    next_expert: std.atomic.Value(usize) = .init(0),
+    tile: usize,
+
+    const tile_rows = 2048;
+    const Scratch = struct {
+        sums: []fisher.SwigluAccum,
+        gate: []f32,
+        up: []f32,
+        rows: []f32,
+    };
+
+    fn run(self: *LocalFisher, worker: usize) void {
+        self.work() catch |err| {
+            self.errors[worker] = err;
         };
     }
 
-    fn expert(self: *LocalFisher, e: usize) !void {
-        const routes = self.order[self.starts[e]..self.starts[e + 1]];
-        const rows = routes.len;
-        if (rows == 0) return;
+    fn scratchSize(h: usize, inter: usize, tile: usize) !struct { bytes: usize, rows: usize } {
+        if (h == 0 or inter == 0 or @max(h, inter) > std.math.maxInt(c_int) or tile == 0 or tile > tile_rows)
+            return error.GeometryUnsupported;
+        // DeepSeek routed weights are MXFP4. Codes and scales die before the first gather.
+        const elems = h * inter;
+        const decode_bytes = elems / 2 + elems / 32;
+        const rows = @max(tile * (h + 2 * inter + 1), (decode_bytes + 3) / 4);
+        const sums = fisher.SwigluAccum.blocksFor(inter) * @sizeOf(fisher.SwigluAccum);
+        const bytes = sums + (2 * @as(u128, elems) + rows) * @sizeOf(f32);
+        return .{ .bytes = std.math.cast(usize, bytes) orelse return error.GeometryUnsupported, .rows = rows };
+    }
+
+    fn work(self: *LocalFisher) !void {
         const a = self.result.allocator;
         const h = self.result.hidden;
         const inter = self.result.inter;
-        const x = try a.alloc(f32, rows * h);
-        defer a.free(x);
-        const weights = try a.alloc(f32, rows);
-        defer a.free(weights);
-        for (routes, 0..) |p, r| {
-            const token = p / self.top_k;
-            try source.decodeBf16ToF32(@alignCast(self.x[token * h ..][0..h]), x[r * h ..][0..h]);
-            weights[r] = if (self.weights) |ws| ws[p] else 1;
-            if (!std.math.isFinite(weights[r])) return error.NonFiniteRouteWeight;
+        const size = try scratchSize(h, inter, self.tile);
+        const blocks = fisher.SwigluAccum.blocksFor(inter);
+        const slab = try a.alignedAlloc(u8, .of(fisher.SwigluAccum), size.bytes);
+        defer a.free(slab);
+        var fixed = std.heap.FixedBufferAllocator.init(slab);
+        const alloc = fixed.allocator();
+        const scratch = Scratch{
+            .sums = try alloc.alloc(fisher.SwigluAccum, blocks),
+            .gate = try alloc.alloc(f32, h * inter),
+            .up = try alloc.alloc(f32, h * inter),
+            .rows = try alloc.alloc(f32, size.rows),
+        };
+        const scope = @import("gptq.zig").BlasSingleThreadScope.enter(true);
+        defer scope.exit();
+        while (true) {
+            const e = self.next_expert.fetchAdd(1, .monotonic);
+            if (e >= self.result.experts) return;
+            if (self.starts[e] != self.starts[e + 1]) try self.expert(e, scratch);
         }
-        // Reuse one public weight matrix across all three reads. Accelerate threading is per worker.
-        const w = try a.alloc(f32, h * inter);
-        defer a.free(w);
-        const z = try a.alloc(f32, rows * inter);
-        defer a.free(z);
-        const u = try a.alloc(f32, rows * inter);
-        defer a.free(u);
-        const prev = BLASGetThreading();
-        _ = BLASSetThreading(1);
-        defer _ = BLASSetThreading(prev);
-        const n: c_int = @intCast(inter);
-        const k: c_int = @intCast(h);
-        for ([_]source.ProjRole{ .gate, .up }, [_][]f32{ z, u }) |role, dst| {
-            try self.src.readExpertPublic(a, .deepseek_v41, self.layer, false, role, e, h, inter, w);
-            // Row-major, no transposes: X_e [rows, hidden] times public W [hidden, inter].
-            cblas_sgemm(101, 111, 111, @intCast(rows), n, k, 1, x.ptr, k, w.ptr, n, 0, dst.ptr, n);
-        }
-        try self.src.readExpertPublic(a, .deepseek_v41, self.layer, false, .down, e, inter, h, w);
-        fisher.swigluLocalFisher(z, u, w, weights, self.limit, self.result.gate[e * inter ..][0..inter], self.result.up[e * inter ..][0..inter]);
     }
 
-    fn prepare(pw: *NextLayerPrewarm, ids: []const i32, bytes: []const u8) !fisher.LayerFisher {
+    fn expert(self: *LocalFisher, e: usize, scratch: Scratch) !void {
+        const routes = self.order[self.starts[e]..self.starts[e + 1]];
+        const h = self.result.hidden;
+        const inter = self.result.inter;
+        var decode = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(scratch.rows));
+        try self.src.readExpertPublic(decode.allocator(), .deepseek_v41, self.layer, false, .down, e, inter, h, scratch.gate);
+        fisher.swigluLocalFisherInit(scratch.sums, scratch.gate, inter);
+        for ([_]source.ProjRole{ .gate, .up }, [_][]f32{ scratch.gate, scratch.up }) |role, w| {
+            decode.reset();
+            try self.src.readExpertPublic(decode.allocator(), .deepseek_v41, self.layer, false, role, e, h, inter, w);
+        }
+
+        const n: c_int = @intCast(inter);
+        const k: c_int = @intCast(h);
+        var first: usize = 0;
+        while (first < routes.len) : (first += self.tile) {
+            const m = @min(self.tile, routes.len - first);
+            const x = scratch.rows[0 .. m * h];
+            const z = scratch.rows[x.len..][0 .. m * inter];
+            const u = scratch.rows[x.len + z.len ..][0 .. m * inter];
+            const weights = scratch.rows[x.len + z.len + u.len ..][0..m];
+            for (routes[first..][0..m], 0..) |p, r| {
+                if (r + 4 < m) @prefetch(self.x.ptr + (routes[first + r + 4] / self.top_k) * h, .{ .locality = 1 });
+                const token = p / self.top_k;
+                try source.decodeBf16ToF32(@alignCast(self.x[token * h ..][0..h]), x[r * h ..][0..h]);
+                weights[r] = if (self.weights) |ws| ws[p] else 1;
+                if (!std.math.isFinite(weights[r])) return error.NonFiniteRouteWeight;
+            }
+            for ([_][]f32{ scratch.gate, scratch.up }, [_][]f32{ z, u }) |w, dst| {
+                cblas_sgemm(101, 111, 111, @intCast(m), n, k, 1, x.ptr, k, w.ptr, n, 0, dst.ptr, n);
+            }
+            fisher.swigluLocalFisherAccum(scratch.sums, inter, z, u, weights, self.limit);
+        }
+        fisher.swigluLocalFisherFinish(scratch.sums, self.result.gate[e * inter ..][0..inter], self.result.up[e * inter ..][0..inter]);
+    }
+
+    fn initLayer(a: std.mem.Allocator, count: usize, h: usize, inter: usize) !fisher.LayerFisher {
+        const gate = try a.alloc(f32, count * inter);
+        errdefer a.free(gate);
+        const up = try a.alloc(f32, count * inter);
+        errdefer a.free(up);
+        const down = try a.alloc(f32, count * h);
+        @memset(down, 0);
+        return .{ .allocator = a, .experts = count, .hidden = h, .inter = inter, .gate = gate, .up = up, .down = down };
+    }
+
+    fn prepare(pw: *NextLayerPrewarm, ids: []const i32, bytes: []const u8) !void {
         const a = pw.a;
         const count: usize = pw.cfg.experts;
         const h: usize = pw.cfg.dim;
@@ -864,19 +920,26 @@ const LocalFisher = struct {
             starts[e] -= 1;
             order[starts[e]] = pos;
         }
-        const gate = try a.alloc(f32, count * inter);
-        errdefer a.free(gate);
-        const up = try a.alloc(f32, count * inter);
-        errdefer a.free(up);
-        const down = try a.alloc(f32, count * h);
-        errdefer a.free(down);
-        @memset(gate, 0);
-        @memset(up, 0);
-        @memset(down, 0);
-        const errors = try a.alloc(?anyerror, count);
+        // Reuse the directory buffers, clearing even unrouted experts before the local pass.
+        if (pw.lf == null) pw.lf = try initLayer(a, count, h, inter);
+        const result = &pw.lf.?;
+        result.local_gate_up = true;
+        @memset(result.gate, 0);
+        @memset(result.up, 0);
+        var active: usize = 0;
+        var longest: usize = 0;
+        for (0..count) |e| {
+            const rows = starts[e + 1] - starts[e];
+            if (rows != 0) active += 1;
+            longest = @max(longest, rows);
+        }
+        if (active == 0) return;
+        const workers = @min(active, pool_mod.cpuCount(), 8);
+        const errors = try a.alloc(?anyerror, workers);
         defer a.free(errors);
         @memset(errors, null);
         var job = LocalFisher{
+            .tile = @min(tile_rows, longest),
             .src = pw.src,
             .layer = pw.layer,
             .top_k = pw.cfg.top_k,
@@ -886,14 +949,13 @@ const LocalFisher = struct {
             .starts = starts,
             .order = order,
             .errors = errors,
-            .result = .{ .allocator = a, .experts = count, .hidden = h, .inter = inter, .gate = gate, .up = up, .down = down },
+            .result = result.*,
         };
         // The caller also works. Bound simultaneous decoded matrices and never share a busy session pool.
-        const prep_pool = try pool_mod.Pool.init(a, @min(count, pool_mod.cpuCount(), 8) -| 1);
+        const prep_pool = try pool_mod.Pool.init(a, workers - 1);
         defer prep_pool.deinit();
-        prep_pool.run(count, &job, LocalFisher.run);
+        prep_pool.run(workers, &job, LocalFisher.run);
         for (errors) |err| if (err) |e| return e;
-        return job.result;
     }
 };
 
@@ -1046,9 +1108,8 @@ const NextLayerPrewarm = struct {
         errdefer pf.deinit();
         if (self.opts.fisher_dir) |dir| {
             self.lf = try fisher.loadLayer(self.a, self.io, dir, self.layer, self.cfg.experts, hidden, self.cfg.moe_inter);
-        } else if (self.opts.fisher_swiglu) {
-            self.lf = try LocalFisher.prepare(self, ids, pf.rawBytes());
         }
+        if (self.opts.fisher_swiglu) try LocalFisher.prepare(self, ids, pf.rawBytes());
         self.prefetched_ids = ids;
         self.prefetched_rows = pf;
         self.tokens = tokens;
@@ -1096,6 +1157,7 @@ const NextLayerPrewarm = struct {
             .pin_pass = self.opts.pin_pass,
             .provenance = &self.provenance,
             .classes = self.classes,
+            .fisher_config = self.opts.fisher_config,
             .fisher = if (self.lf) |*lf| lf else null,
             .arch = .deepseek_v41,
             .naming = .{ .nest = self.nest, .file = self.file, .pair_major = true },
@@ -1466,7 +1528,7 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
         opts.trunk_rate.n,
         head_rate.n,
         opts.drafter_experts_rate.n,
-        embed_bits,
+        opts.embed_bits,
         embed_group,
         tokens,
         opts.anchor_stride,
@@ -1477,10 +1539,13 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
     var i8_buf: [24]u8 = undefined;
     const i8_tag: []const u8 = if (i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
-    const fisher_tag = if (opts.fisher_dir != null) "|fisher=dir:" else if (opts.fisher_swiglu) "|fisher=swiglu" else "";
+    const fisher_tag = if (opts.fisher_dir != null)
+        (if (opts.fisher_swiglu) "|fisher=swiglu+dir:" else "|fisher=dir:")
+    else if (opts.fisher_swiglu) "|fisher=swiglu" else "";
     var drafter_buf: [32]u8 = undefined;
     const drafter_tag = if (opts.drafterTrunkRate().n == opts.trunk_rate.n) "" else try std.fmt.bufPrint(&drafter_buf, "|drafter trunk n{d}", .{opts.drafterTrunkRate().n});
-    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}|pair_major", .{ base, drafter_tag, f_tag, i8_tag, hessians.gramTag(), fisher_tag, opts.fisher_dir orelse "" });
+    var scale_buf: [128]u8 = undefined;
+    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}{s}|pair_major", .{ base, drafter_tag, f_tag, i8_tag, hessians.gramTag(), try opts.fisher_config.resumeTag(&scale_buf), fisher_tag, opts.fisher_dir orelse "" });
 }
 
 /// The source's `config.json` plus `expert_quant` (the routed experts) and `trunk_quant` (the trunk banks), each stamped
@@ -1572,7 +1637,9 @@ fn seconds(since: std.Io.Timestamp, io: std.Io) f64 {
 }
 
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
-    if (opts.fisher_swiglu and opts.fisher_dir != null) return error.FisherSourceConflict;
+    if (opts.embed_bits != 4 and opts.embed_bits != 8) return error.BadFlagValue;
+    if (opts.fisher_swiglu and opts.fisher_dir != null and !opts.fisher_config.down_only) return error.FisherSourceConflict;
+    if (opts.fisher_config.down_only and opts.fisher_dir == null) return error.FisherDirectoryRequired;
     const prev_i8 = pair_search.i8_aware;
     if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
     defer pair_search.i8_aware = prev_i8;
@@ -1818,7 +1885,7 @@ fn writeEmbed(tw: *TrunkWriter) !void {
     const raw = try tw.a.alloc(u16, elems);
     defer tw.a.free(raw);
     try tw.src.readRange(loc, 0, std.mem.sliceAsBytes(raw));
-    var q = try source.quantizeAffineBf16(tw.a, raw, rows, cols, embed_bits, embed_group);
+    var q = try source.quantizeAffineBf16(tw.a, raw, rows, cols, tw.opts.embed_bits, embed_group);
     defer q.deinit(tw.a);
     try tw.builder.add("embed.weight", "U32", &.{ rows, q.w_cols }, std.mem.sliceAsBytes(q.weight));
     try tw.builder.add("embed.scales", "BF16", &.{ rows, q.s_cols }, std.mem.sliceAsBytes(q.scales));
@@ -3051,6 +3118,14 @@ test "dsv41 fisher resume key preserves legacy and separates local and directory
     opts.fisher_dir = "swiglu";
     const offline = try policyKey(a, &opts, 1024);
     defer a.free(offline);
+    try testing.expectEqualStrings("v1|dsv41|experts 2.5 pair1-w16-v1|plan none|pin 64|rows 64|trunk spec1-w15 n64 head n96 stage n32 embed 4/64|calib 1024 stride 8|fisher=dir:swiglu|pair_major", offline);
+    for ([_]fisher.ScaleConfig{ .{ .power = 0.15 }, .{ .max_ratio = 1.5 }, .{ .down_only = true } }) |cfg| {
+        opts.fisher_config = cfg;
+        const changed = try policyKey(a, &opts, 1024);
+        defer a.free(changed);
+        try testing.expect(!std.mem.eql(u8, offline, changed));
+    }
+    opts.fisher_config = .{};
     opts.fisher_dir = null;
     opts.fisher_swiglu = true;
     const local = try policyKey(a, &opts, 1024);
@@ -3115,4 +3190,143 @@ test "dsv41 fisher prewarm loads routes by source id, handles missing weights an
     const corrupt = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
     defer corrupt.deinit();
     try testing.expectError(error.FisherFileInvalid, corrupt.finish(null));
+}
+
+test "dsv41 fisher combo preserves directory down and replaces gate and up by source id" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st.dsv41_expert });
+    var src = try source.SafetensorsSource.open(a, io, tmp.dir);
+    defer src.deinit();
+    var cfg = std.mem.zeroes(dsv_cfg.Config);
+    cfg.experts = 6;
+    cfg.top_k = 1;
+    cfg.dim = 64;
+    cfg.moe_inter = 32;
+    var opts = Options{ .model_dir = dir, .out_dir = dir, .capture_dir = dir, .rate = .{ .n = 32 }, .version = "test", .fisher_swiglu = true };
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-03.u16", .data = &.{ 5, 0 } });
+    var row: [64]u16 = @splat(0);
+    row[0] = 0x3f80;
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlp-in-03.bf16", .data = std.mem.asBytes(&row) });
+    const local = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer local.deinit();
+    try local.prefetchBody();
+    try fisher.writeTestLayer(tmp.dir, "fisher-03.npz", 6, 64, 32);
+    opts.fisher_dir = dir;
+    opts.fisher_config = .{ .down_only = true, .max_ratio = 1.5 };
+    const combo = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer combo.deinit();
+    try combo.prefetchBody();
+    try testing.expect(combo.lf.?.local_gate_up);
+    try testing.expectEqualSlices(f32, local.lf.?.gate, combo.lf.?.gate);
+    try testing.expectEqualSlices(f32, local.lf.?.up, combo.lf.?.up);
+    try testing.expectEqual(3, combo.lf.?.row(.down, 5)[63]);
+    const key = try policyKey(a, &opts, 1024);
+    defer a.free(key);
+    opts.fisher_swiglu = false;
+    const offline = try policyKey(a, &opts, 1024);
+    defer a.free(offline);
+    try testing.expect(!std.mem.eql(u8, key, offline));
+    try testing.expect(std.mem.indexOf(u8, key, "|fisher=swiglu+dir:") != null);
+
+    opts.fisher_swiglu = true;
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-w-03.f32", .data = std.mem.asBytes(&std.math.inf(f32)) });
+    const Blas = struct {
+        extern "c" fn BLASGetThreading() c_uint;
+    };
+    const original = Blas.BLASGetThreading();
+    const failed = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer failed.deinit();
+    try testing.expectError(error.NonFiniteRouteWeight, failed.prefetchBody());
+    try testing.expectEqual(original, Blas.BLASGetThreading());
+    const cancelled = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer cancelled.deinit();
+    try testing.expect(try NextLayerPrewarm.step(cancelled));
+}
+
+test "dsv41 embed-bits 8 round trips affine groups and distinguishes the default resume key" {
+    const a = testing.allocator;
+    const affine = @import("affine.zig");
+    var opts = Options{ .model_dir = "m", .out_dir = "o", .capture_dir = "c", .rate = .{ .n = 40 }, .version = "v1" };
+    const legacy = try policyKey(a, &opts, 1024);
+    defer a.free(legacy);
+    try testing.expect(std.mem.indexOf(u8, legacy, " embed 4/64|") != null);
+    opts.embed_bits = 8;
+    const wide = try policyKey(a, &opts, 1024);
+    defer a.free(wide);
+    try testing.expect(std.mem.indexOf(u8, wide, " embed 8/64|") != null);
+    var raw: [128]u16 = undefined;
+    for (&raw, 0..) |*v, i| v.* = affine.bf16FromF32(@as(f32, @floatFromInt(i)) - 64);
+    var q = try source.quantizeAffineBf16(a, &raw, 1, 128, opts.embed_bits, embed_group);
+    defer q.deinit(a);
+    try testing.expectEqual(32, q.w_cols);
+    try testing.expectEqual(2, q.s_cols);
+    var decoded: [128]f32 = undefined;
+    try affine.dequantizeToF32(q.weight, q.scales, q.biases, 1, 128, 8, 64, &decoded);
+    for (decoded, raw) |got, v| try testing.expectApproxEqAbs(affine.bf16ToF32(v), got, 0.25);
+}
+
+test "dsv41 fisher combo: streamed projections match untiled weighted SGEMMs across a short final tile" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st.dsv41_expert });
+    var src = try source.SafetensorsSource.open(a, io, tmp.dir);
+    defer src.deinit();
+    const h = 64;
+    const inter = 32;
+    const rows = LocalFisher.tile_rows + 3;
+    var cfg = std.mem.zeroes(dsv_cfg.Config);
+    cfg.experts = 6;
+    cfg.top_k = 1;
+    cfg.dim = h;
+    cfg.moe_inter = inter;
+    cfg.swiglu_limit = 2;
+    const opts = Options{ .model_dir = dir, .out_dir = dir, .capture_dir = dir, .rate = .{ .n = 32 }, .version = "test", .fisher_swiglu = true };
+    const pw = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
+    defer pw.deinit();
+    const raw = try a.alloc(u16, rows * h);
+    defer a.free(raw);
+    var weights: [rows]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(137);
+    for (raw) |*v| v.* = @truncate(@as(u32, @bitCast(rng.random().floatNorm(f32))) >> 16);
+    for (&weights) |*v| v.* = rng.random().float(f32);
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-w-03.f32", .data = std.mem.asBytes(&weights) });
+    const ids: [rows]i32 = @splat(5);
+    try LocalFisher.prepare(pw, &ids, std.mem.sliceAsBytes(raw));
+
+    const x = try a.alloc(f32, rows * h);
+    defer a.free(x);
+    try source.decodeBf16ToF32(raw, x);
+    const z = try a.alloc(f32, rows * inter);
+    defer a.free(z);
+    const u = try a.alloc(f32, rows * inter);
+    defer a.free(u);
+    var w: [h * inter]f32 = undefined;
+    const scope = @import("gptq.zig").BlasSingleThreadScope.enter(true);
+    defer scope.exit();
+    for ([_]source.ProjRole{ .gate, .up }, [_][]f32{ z, u }) |role, dst| {
+        try src.readExpertPublic(a, .deepseek_v41, 3, false, role, 5, h, inter, &w);
+        cblas_sgemm(101, 111, 111, rows, inter, h, 1, x.ptr, h, &w, inter, 0, dst.ptr, inter);
+    }
+    try src.readExpertPublic(a, .deepseek_v41, 3, false, .down, 5, inter, h, &w);
+    var gate: [inter]f32 = undefined;
+    var up: [inter]f32 = undefined;
+    fisher.swigluLocalFisher(z, u, &w, &weights, cfg.swiglu_limit, &gate, &up);
+    try testing.expectEqualSlices(f32, &gate, pw.lf.?.row(.gate, 5));
+    try testing.expectEqualSlices(f32, &up, pw.lf.?.row(.up, 5));
+}
+
+test "dsv41 fisher combo rejects overflowing worker slab before allocation" {
+    const max = std.math.maxInt(c_int);
+    try testing.expectError(error.GeometryUnsupported, LocalFisher.scratchSize(max, max, LocalFisher.tile_rows));
+    try testing.expectError(error.GeometryUnsupported, LocalFisher.scratchSize(max + 1, 32, 1));
+    try testing.expectEqual(272, (try LocalFisher.scratchSize(64, 32, 1)).rows);
 }

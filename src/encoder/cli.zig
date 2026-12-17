@@ -48,6 +48,8 @@ pub const ArgError = error{
     CalibWindowsMissing,
     CalibSourceConflict,
     FisherSourceConflict,
+    FisherSourceRequired,
+    FisherDirectoryRequired,
     MissingIn,
     MissingStq,
 };
@@ -98,6 +100,7 @@ pub const Options = struct {
     trunk_given: bool = false,
     fisher_dir: []const u8 = "",
     fisher_swiglu: bool = false,
+    fisher_config: @import("fisher.zig").ScaleConfig = .{},
     target_boundaries: []const u8 = "",
     /// null when the command line does not say: `--target-boundaries` then implies the compensated target.
     target: ?Target = null,
@@ -108,6 +111,7 @@ pub const Options = struct {
     synthetic_codes: bool = false,
     /// Hy4-Flash and Step-5 only: every bank rounded against an identity Hessian (no calibration capture).
     identity_hessian: bool = false,
+    embed_bits: ?u32 = null,
     trunk_bits: ?u32 = null,
     trunk_group: ?u32 = null,
     batch: u32 = 16,
@@ -138,7 +142,7 @@ pub const Target = enum { none, compensated };
 
 pub const Diag = struct { flag: []const u8 = "", subcommand: Subcommand = .top };
 
-const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, target, target_boundaries, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
+const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
 
 pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--model", .model },
@@ -162,8 +166,11 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--trunk", .trunk },
     .{ "--trunk-from", .trunk_from },
     .{ "--fisher-dir", .fisher_dir },
+    .{ "--fisher-power", .fisher_power },
+    .{ "--fisher-max-ratio", .fisher_max_ratio },
     .{ "--target", .target },
     .{ "--target-boundaries", .target_boundaries },
+    .{ "--embed-bits", .embed_bits },
     .{ "--trunk-bits", .trunk_bits },
     .{ "--trunk-group", .trunk_group },
     .{ "--batch", .batch },
@@ -174,7 +181,7 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--cpu-threads", .cpu_threads },
 };
 
-pub const switch_flags = [_][]const u8{ "--resume", "--fisher-swiglu", "--single-buffer", "--synthetic-codes", "--identity-hessian", "--help", "-h" };
+pub const switch_flags = [_][]const u8{ "--resume", "--fisher-swiglu", "--fisher-down-only", "--single-buffer", "--synthetic-codes", "--identity-hessian", "--help", "-h" };
 
 pub const min_calib_tokens: u32 = 2048;
 pub const max_batch: u32 = 64;
@@ -270,7 +277,11 @@ pub const USAGE_PACK =
     \\  --fisher-dir <dir>    per-layer output Fishers (fisher-LL.npz): routed
     \\                        experts take Fisher-weighted output scales
     \\  --fisher-swiglu       DeepSeek-V4.1 local gate/up Fisher from capture
-    \\                        (backbone only, excludes --fisher-dir)
+    \\                        (with --fisher-dir, requires --fisher-down-only)
+    \\  --fisher-power <f>    Fisher exponent in (0, 0.5] (default 0.25)
+    \\  --fisher-max-ratio <f> clamp centered factor to [1/f, f] for f >= 1
+    \\                        (default unclamped, 1 restores native scales)
+    \\  --fisher-down-only    apply --fisher-dir only to down projections
     \\  --target <t>          none (default) or compensated: routed experts round
     \\                        toward the BF16 model's layer, its inputs computed
     \\                        in the run one boundary at a time
@@ -279,6 +290,7 @@ pub const USAGE_PACK =
     \\                        layer inputs over the same calibration
     \\                        (boundary-LL.u16) instead; refused beside
     \\                        --target none
+    \\  --embed-bits <4|8>    DeepSeek-V4.1 affine embedding bits (default 4)
     \\  --trunk-bits <n>      trunk affine bits: 2, 3, 4, 5, 6 or 8 (default: the
     \\                        width the model's packs serve); --trunk gptq rounds
     \\                        2, 4 and 8 only
@@ -1026,6 +1038,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (diag) |d| d.subcommand = .pack;
     var o = Options{ .subcommand = .pack };
     var pair_flag = false;
+    var fisher_tuning = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -1033,6 +1046,10 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .pack };
         if (std.mem.eql(u8, a, "--resume")) {
             o.resuming = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--fisher-down-only")) {
+            o.fisher_config.down_only = true;
             continue;
         }
         if (std.mem.eql(u8, a, "--fisher-swiglu")) {
@@ -1127,6 +1144,19 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 o.trunk_given = true;
                 break :blk false;
             },
+            .fisher_power, .fisher_max_ratio => blk: {
+                const x = std.fmt.parseFloat(f64, v) catch break :blk true;
+                if (!std.math.isFinite(x)) break :blk true;
+                if (f == .fisher_power) {
+                    if (x <= 0 or x > 0.5) break :blk true;
+                    o.fisher_config.power = x;
+                } else {
+                    if (x < 1) break :blk true;
+                    o.fisher_config.max_ratio = x;
+                }
+                fisher_tuning = true;
+                break :blk false;
+            },
             .fisher_dir => blk: {
                 o.fisher_dir = v;
                 break :blk false;
@@ -1152,6 +1182,11 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             .calib_tokens => blk: {
                 o.calib_tokens = std.fmt.parseInt(u32, v, 10) catch break :blk true;
                 if (o.calib_tokens < min_calib_tokens) break :blk true;
+                break :blk false;
+            },
+            .embed_bits => blk: {
+                if (v.len != 1 or (v[0] != '4' and v[0] != '8')) break :blk true;
+                o.embed_bits = v[0] - '0';
                 break :blk false;
             },
             .trunk_bits => blk: {
@@ -1218,7 +1253,9 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     } else if (encode.needsTable(o.expert_codebook)) return error.CodebookTableMismatch;
     o.trunk_decode = try trunkDecode(o);
     if (o.trunk_k_given and o.trunk != .stq) return error.TrunkKNeedsStq;
-    if (o.fisher_swiglu and o.fisher_dir.len != 0) return error.FisherSourceConflict;
+    if (o.fisher_swiglu and o.fisher_dir.len != 0 and !o.fisher_config.down_only) return error.FisherSourceConflict;
+    if (fisher_tuning and !o.fisher_swiglu and o.fisher_dir.len == 0) return error.FisherSourceRequired;
+    if (o.fisher_config.down_only and o.fisher_dir.len == 0) return error.FisherDirectoryRequired;
     if (o.target == .none and o.target_boundaries.len != 0) return error.TargetNoneWithBoundaries;
     if ((o.calib_ids.len == 0) != (o.calib_windows.len == 0)) return error.CalibWindowsMissing;
     if (o.calib_ids.len != 0 and o.calib.len != 0) return error.CalibSourceConflict;
@@ -1284,7 +1321,9 @@ fn argMessage(err: ArgError) []const u8 {
         error.Pair1RateUnsupported => "PAIR1 has no table row at this rate (valid range: 1.5..4 in 0.125 steps)",
         error.Pair1DrafterRateUnsupported => "PAIR1 has no table row at this --drafter-experts-k (valid range: 1.5..4 in 0.125 steps)",
         error.CalibWindowsMissing => "--calib-ids and --calib-windows go together",
-        error.FisherSourceConflict => "--fisher-swiglu and --fisher-dir are mutually exclusive",
+        error.FisherSourceRequired => "--fisher-power and --fisher-max-ratio require --fisher-dir or --fisher-swiglu",
+        error.FisherDirectoryRequired => "--fisher-down-only requires --fisher-dir",
+        error.FisherSourceConflict => "combining --fisher-swiglu and --fisher-dir requires --fisher-down-only",
         error.CalibSourceConflict => "--calib-ids and --calib are two calibration sources: give one",
     };
 }
@@ -1424,6 +1463,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         .dec = .{ .codebook = opts.expert_codebook, .window = opts.window, .table = if (opts.expert_codebook_table) |t| codebook_tables.index(t) else null },
         .plan = if (plan) |*p| p else null,
         .trunk_from = trunk_abs,
+        .fisher_config = opts.fisher_config,
         .fisher_dir = if (opts.fisher_dir.len != 0) opts.fisher_dir else null,
         .target_boundaries = if (opts.target_boundaries.len != 0) opts.target_boundaries else null,
         .target_in_run = opts.target == .compensated and opts.target_boundaries.len == 0,
@@ -1474,6 +1514,8 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of Hy4-Flash and DeepSeek-V4.1)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
         return "DrafterExpertsKDsv41Only (--drafter-experts-k sets the DeepSeek-V4.1 DSpark experts' rate)";
+    if (opts.embed_bits != null and arch != .deepseek_v41)
+        return "EmbedBitsDsv41Only (--embed-bits requires DeepSeek-V4.1)";
     if (opts.fisher_swiglu and arch != .deepseek_v41)
         return "FisherSwigluDsv41Only (--fisher-swiglu requires DeepSeek-V4.1)";
     if (!opts.double_buffer and arch != .deepseek_v41)
@@ -1851,8 +1893,10 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         .batch = opts.batch,
         .resuming = opts.resuming,
         .double_buffer = opts.double_buffer,
+        .fisher_config = opts.fisher_config,
         .fisher_dir = if (opts.fisher_dir.len != 0) opts.fisher_dir else null,
         .fisher_swiglu = opts.fisher_swiglu,
+        .embed_bits = opts.embed_bits orelse dsv41.default_embed_bits,
         .version = version,
         .only_layers = if (only.items.len > 0) only.items else null,
         .trunk_rate = rates.trunk,
@@ -2680,7 +2724,7 @@ test "pair1 window auto and 16+18 on either side of K3" {
     }
 }
 
-test "cli dsv41 fisher modes are exclusive and local SwiGLU is DeepSeek only" {
+test "cli dsv41 fisher sources cannot overlap and local SwiGLU is DeepSeek only" {
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
     const offline = try expectParse(&(base ++ [_][]const u8{ "--fisher-dir", "fish" }));
     try std.testing.expectEqualStrings("fish", offline.fisher_dir);
@@ -2698,4 +2742,41 @@ test "cli dsv41 fisher modes are exclusive and local SwiGLU is DeepSeek only" {
     try std.testing.expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish" }), null));
     try std.testing.expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-dir", "fish", "--fisher-swiglu" }), null));
     try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-dir", "" }), null));
+}
+
+test "cli dsv41 fisher scale options validate sources and numeric boundaries" {
+    const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
+    const offline = try expectParse(&(base ++ [_][]const u8{ "--fisher-dir", "f", "--fisher-power", "0.5", "--fisher-max-ratio", "1.5", "--fisher-down-only" }));
+    try std.testing.expectEqual(@as(f64, 0.5), offline.fisher_config.power);
+    try std.testing.expectEqual(@as(f64, 1.5), offline.fisher_config.max_ratio);
+    try std.testing.expect(offline.fisher_config.down_only);
+    const local = try expectParse(&(base ++ [_][]const u8{ "--fisher-max-ratio", "1", "--fisher-swiglu" }));
+    try std.testing.expectEqual(@as(f64, 1), local.fisher_config.max_ratio);
+    for ([_][]const u8{ "0", "-1", "0.501", "nan", "inf" }) |bad|
+        try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-power", bad }), null));
+    for ([_][]const u8{ "0", "0.99", "nan", "inf" }) |bad|
+        try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-max-ratio", bad }), null));
+    try std.testing.expectError(error.FisherSourceRequired, parseArgs(&(base ++ [_][]const u8{ "--fisher-power", "0.25" }), null));
+    try std.testing.expectError(error.FisherDirectoryRequired, parseArgs(&(base ++ [_][]const u8{ "--fisher-down-only", "--fisher-swiglu" }), null));
+}
+
+test "cli dsv41 fisher combo accepts disjoint sources" {
+    const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
+    const opts = try expectParse(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish", "--fisher-down-only", "--fisher-max-ratio", "1.5" }));
+    try std.testing.expect(opts.fisher_swiglu and opts.fisher_config.down_only);
+    try std.testing.expectEqualStrings("fish", opts.fisher_dir);
+    try std.testing.expectEqual(1.5, opts.fisher_config.max_ratio);
+    try std.testing.expect(archRefusal(opts, .deepseek_v41) == null);
+}
+
+test "cli dsv41 embed-bits accepts only 4 or 8 on DeepSeek" {
+    const base = [_][]const u8{ "pack", "--model", "m", "--out", "o", "--embed-bits" };
+    for ([_][]const u8{ "4", "8" }) |v| {
+        const opts = try expectParse(&(base ++ [_][]const u8{v}));
+        try std.testing.expectEqual(@as(u32, v[0] - '0'), opts.embed_bits.?);
+        try std.testing.expect(archRefusal(opts, .deepseek_v41) == null);
+        try std.testing.expect(archRefusal(opts, .qwen4_exp) != null);
+    }
+    for ([_][]const u8{ "0", "6", "16", "x" }) |v|
+        try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{v}), null));
 }

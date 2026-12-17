@@ -25,7 +25,7 @@ bento dequant --in weights.stq.safetensors --out recon.bf16.safetensors --dtype 
 ## DeepSeek-V4.1 expert scales
 
 For a model pack with a layer-major capture, choose one [Fisher mode](encoder.md#fisher-and-target) on `bento pack`.
-Omit both flags for the default scales. These options apply only to backbone experts and require separate output directories.
+Omit the Fisher flags for the default scales. These options apply only to backbone experts and require separate output directories.
 
 ```bash
 # Offline gate, up and down Fishers by source expert
@@ -33,7 +33,13 @@ bento pack --model model/ --capture calib/ --out pack-offline/ --fisher-dir fish
 
 # Local gate and up Fishers from routed inputs
 bento pack --model model/ --capture calib/ --out pack-local/ --fisher-swiglu
+
+# Local gate and up with offline down, using a shared clamp
+bento pack --model model/ --capture calib/ --out pack-combo/ \
+  --fisher-swiglu --fisher-dir fishers/ --fisher-down-only --fisher-max-ratio 1.5
 ```
+
+For an 8-bit affine embedding, add `--embed-bits 8` to any of these commands. The default is 4 bits. Both use groups of 64.
 
 ## Choosing a Codebook
 

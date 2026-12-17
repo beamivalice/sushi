@@ -281,6 +281,13 @@ const ops_entries = [_][:0]const u8{
     "dot_partial_f32",
 };
 
+const bf16_nax_prefix = ops_prefix ++ "_bf16_nax";
+const bf16_nax_entries = [_][:0]const u8{
+    "gemm_bf16_to_f32_nn_nax",
+    "gemm_bf16_to_f32_nn_batched_gu_nax",
+};
+var bf16_nax_unavailable: std.atomic.Value(bool) = .init(false);
+
 const bf16_fast_prefix = ops_prefix ++ "_bf16_fast";
 const bf16_fast_entries = [_][:0]const u8{
     "gemm_bf16_to_f32_nn_fast",
@@ -307,16 +314,32 @@ pub const Pipelines = struct {
 };
 
 pub fn pipelines(ctx: *metal_ctx.Ctx) (metal.Error || error{OutOfMemory})!Pipelines {
+    return downPipelines(ctx, false);
+}
+
+pub fn downPipelines(ctx: *metal_ctx.Ctx, prefer_nax: bool) (metal.Error || error{OutOfMemory})!Pipelines {
     try ctx.compileEntries(ops_prefix, ops_msl, &ops_entries, true);
     const bf16_fallback = ctx.getCached(ops_prefix ++ ":gemm_bf16_to_f32_nn_fallback").?;
     const bf16_batched_fallback = ctx.getCached(ops_prefix ++ ":gemm_bf16_to_f32_nn_batched_gu_fallback").?;
     var bf16_pipe = bf16_fallback;
     var bf16_batched_pipe = bf16_batched_fallback;
-    if (!bf16_fast_unavailable.load(.acquire)) {
+    var nax = false;
+    if (prefer_nax and !bf16_nax_unavailable.load(.acquire) and ctx.dev.supportsNax()) {
+        if (ctx.compileEntriesVersion(bf16_nax_prefix, bf16_nax_msl, &bf16_nax_entries, true, true)) |_| {
+            bf16_pipe = ctx.getCached(bf16_nax_prefix ++ ":gemm_bf16_to_f32_nn_nax").?;
+            bf16_batched_pipe = ctx.getCached(bf16_nax_prefix ++ ":gemm_bf16_to_f32_nn_batched_gu_nax").?;
+            nax = true;
+        } else |err| {
+            if (err != error.MetalCompile) return err;
+            bf16_nax_unavailable.store(true, .release);
+        }
+    }
+    if (!nax and !bf16_fast_unavailable.load(.acquire)) {
         if (ctx.compileEntries(bf16_fast_prefix, bf16_fast_msl, &bf16_fast_entries, true)) |_| {
             bf16_pipe = ctx.getCached(bf16_fast_prefix ++ ":gemm_bf16_to_f32_nn_fast").?;
             bf16_batched_pipe = ctx.getCached(bf16_fast_prefix ++ ":gemm_bf16_to_f32_nn_batched_gu_fast").?;
-        } else |_| {
+        } else |err| {
+            if (err != error.MetalCompile) return err;
             bf16_fast_unavailable.store(true, .release);
         }
     }
@@ -1929,7 +1952,7 @@ const ops_msl: [:0]const u8 =
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
     \\    const device float* Ae = A + ulong(me.row_off) * k_ul;
-    \\    const device float* Be = W + ulong(me.w_idx * 2u + side) * k_ul * n_ul;
+    \\    const device float* Be = W + (ulong(me.w_idx) * 2u + side) * k_ul * n_ul;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
     \\    const bool full_c_store = (row0 + 64u <= me.m) && (col0 + 64u <= p.n) && ((p.n & 3u) == 0u) && ((reinterpret_cast<ulong>(Ce) & 15ul) == 0ul);
     \\
@@ -2381,7 +2404,7 @@ const ops_msl: [:0]const u8 =
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
     \\    const device bfloat* Ae = A + ulong(me.row_off) * k_ul;
-    \\    const device bfloat* Be = W + ulong(me.w_idx * 2u + side) * k_ul * n_ul;
+    \\    const device bfloat* Be = W + (ulong(me.w_idx) * 2u + side) * k_ul * n_ul;
     \\    const device ushort* Au = (const device ushort*)Ae;
     \\    const device ushort* Bu = (const device ushort*)Be;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
@@ -2534,15 +2557,7 @@ const ops_msl: [:0]const u8 =
     \\}
 ;
 
-// Hardware BF16 simdgroup_bfloat8x8 MMA fast path (compiled independently so Apple7/Apple8 GPUs
-// cleanly fall back to `gemm_bf16_to_f32_nn_fallback` without failing `ops_msl` compilation).
-const bf16_fast_msl: [:0]const u8 =
-    \\#include <metal_stdlib>
-    \\#include <metal_simdgroup_matrix>
-    \\using namespace metal;
-    \\#if !defined(__HAVE_BFLOAT__)
-    \\#error "simdgroup_bfloat8x8 requires __HAVE_BFLOAT__"
-    \\#endif
+const bf16_params =
     \\struct GemmParams {
     \\    uint m;
     \\    uint n;
@@ -2563,6 +2578,75 @@ const bf16_fast_msl: [:0]const u8 =
     \\    uint nb_n;
     \\    uint nv;
     \\};
+;
+
+// MPP requires unqualified bfloat tensor elements even for read-only inputs.
+// Packed inline tensors use the contiguous dimension first and retain the expert's bounds.
+const bf16_nax_msl =
+    \\#include <metal_stdlib>
+    \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+    \\using namespace metal;
+++ "\n" ++ bf16_params ++ "\n" ++
+    \\inline void bf16_tile(const device bfloat* a, const device bfloat* b, device float* c,
+    \\                      uint m, uint n, uint k, uint row, uint col) {
+    \\    if (row >= m || col >= n) return;
+    \\    using shape = dextents<int, 2>;
+    \\    tensor<device bfloat, shape, tensor_inline> A(const_cast<device bfloat*>(a), shape(k, m));
+    \\    tensor<device bfloat, shape, tensor_inline> B(const_cast<device bfloat*>(b), shape(n, k));
+    \\    tensor<device float, shape, tensor_inline> C(c, shape(n, m));
+    \\    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    \\        64, 64, int(dynamic_extent), false, false, false,
+    \\        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    \\    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    \\    if (m - row >= 64 && n - col >= 64) {
+    \\        auto left = A.slice<dynamic_extent, 64>(0, row);
+    \\        auto right = B.slice<64, dynamic_extent>(col, 0);
+    \\        auto dest = C.slice<64, 64>(col, row);
+    \\        op.run(left, right, dest);
+    \\    } else {
+    \\        auto left = A.slice(0, row);
+    \\        auto right = B.slice(col, 0);
+    \\        auto dest = C.slice(col, row);
+    \\        op.run(left, right, dest);
+    \\    }
+    \\}
+    \\kernel void gemm_bf16_to_f32_nn_nax(
+    \\    const device bfloat* A [[buffer(0)]],
+    \\    const device bfloat* B [[buffer(1)]],
+    \\    device float* C [[buffer(2)]],
+    \\    constant GemmParams& p [[buffer(3)]],
+    \\    uint2 tg [[threadgroup_position_in_grid]]) {
+    \\    bf16_tile(A, B, C, p.m, p.n, p.k, tg.y * 64u, tg.x * 64u);
+    \\}
+    \\kernel void gemm_bf16_to_f32_nn_batched_gu_nax(
+    \\    const device bfloat* A [[buffer(0)]],
+    \\    const device bfloat* W [[buffer(1)]],
+    \\    device float* G [[buffer(2)]],
+    \\    device float* U [[buffer(3)]],
+    \\    const device ExpertGemmMeta* meta [[buffer(4)]],
+    \\    constant GemmBatchedGuParams& p [[buffer(5)]],
+    \\    uint3 tg [[threadgroup_position_in_grid]]) {
+    \\    if (tg.z >= p.nv) return;
+    \\    const ExpertGemmMeta me = meta[tg.z];
+    \\    const uint side = tg.x >= p.nb_n;
+    \\    const uint col = (tg.x - side * p.nb_n) * 64u;
+    \\    bf16_tile(A + ulong(me.row_off) * p.k,
+    \\              W + (ulong(me.w_idx) * 2 + side) * p.k * p.n,
+    \\              (side ? U : G) + ulong(me.row_off) * p.n,
+    \\              me.m, p.n, p.k, tg.y * 64u, col);
+    \\}
+;
+
+// Hardware BF16 simdgroup_bfloat8x8 MMA fast path (compiled independently so Apple7/Apple8 GPUs
+// cleanly fall back to `gemm_bf16_to_f32_nn_fallback` without failing `ops_msl` compilation).
+const bf16_fast_msl: [:0]const u8 =
+    \\#include <metal_stdlib>
+    \\#include <metal_simdgroup_matrix>
+    \\using namespace metal;
+    \\#if !defined(__HAVE_BFLOAT__)
+    \\#error "simdgroup_bfloat8x8 requires __HAVE_BFLOAT__"
+    \\#endif
+++ "\n" ++ bf16_params ++ "\n" ++
     \\kernel void gemm_bf16_to_f32_nn_fast(
     \\    const device bfloat* A [[buffer(0)]],
     \\    const device bfloat* B [[buffer(1)]],
@@ -2714,7 +2798,7 @@ const bf16_fast_msl: [:0]const u8 =
     \\    const ulong k_ul = ulong(p.k);
     \\    const ulong n_ul = ulong(p.n);
     \\    const device bfloat* Ae = A + ulong(me.row_off) * k_ul;
-    \\    const device bfloat* Be = W + ulong(me.w_idx * 2u + side) * k_ul * n_ul;
+    \\    const device bfloat* Be = W + (ulong(me.w_idx) * 2u + side) * k_ul * n_ul;
     \\    const device ushort* Au = (const device ushort*)Ae;
     \\    const device ushort* Bu = (const device ushort*)Be;
     \\    device float* Ce = ((side == 0u) ? G : U) + ulong(me.row_off) * n_ul;
@@ -3337,5 +3421,35 @@ test "metal_ops: relErr SYRK (out>=in) and GEMM (out<in) paths plus batched Hess
             }
             try testing.expectApproxEqAbs(@as(f32, @floatCast(@as(f64, syrk_meta[e].scale) * dot)), got_dn[e * N * N + i * N + j], 5e-4);
         };
+    }
+}
+
+test "metal_search_cpu: BF16 GEMM records ragged grids and wide byte offsets without a device" {
+    const a = std.heap.c_allocator;
+    var rec: metal.Recorder = .{};
+    defer rec.cmds.deinit(a);
+    defer rec.binds.deinit(a);
+    defer rec.byte_recs.deinit(a);
+    defer rec.arena.deinit(a);
+    var queue: metal.Queue = undefined;
+    const pass: metal.Pass = .{ .pool = null, .cmd = null, .encoder = null, .rec = &rec, .queue = &queue };
+    var pipes: Pipelines = undefined;
+    pipes.gemm_bf16_to_f32_nn = .{ .raw = null, .max_threads = 128, .pso_id = 1 };
+    pipes.gemm_bf16_to_f32_nn_batched_gu = .{ .raw = null, .max_threads = 128, .pso_id = 2 };
+    const buf: metal.Buffer = .{ .raw = null };
+    const off = (1 << 32) + 16;
+    for ([_]usize{ 1, 7, 15, 31, 63, 64, 65 }) |m| {
+        rec.clear();
+        encodeGemmBf16ToF32(pass, pipes, buf, off, buf, off, buf, off, m, 65, 33);
+        encodeGemmBf16ToF32BatchedGu(pass, pipes, buf, off, buf, off, buf, off, buf, off, buf, off, m, 128, 64, 3);
+        try testing.expectEqual(2, rec.cmds.items.len);
+        for (rec.cmds.items, 0..) |cmd, i| {
+            try testing.expect(cmd.groups and cmd.group.x == 128);
+            try testing.expectEqual(i + 1, cmd.pso_id);
+            try testing.expectEqual(2 + 2 * i, cmd.grid.x);
+            try testing.expectEqual(1 + @as(usize, @intFromBool(m > 64)), cmd.grid.y);
+            try testing.expectEqual(1 + 2 * i, cmd.grid.z);
+        }
+        for (rec.binds.items) |bind| try testing.expectEqual(off, bind.offset);
     }
 }

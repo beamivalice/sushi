@@ -1729,6 +1729,15 @@ pub const Device = struct {
     /// `MTLMathFloatingPointFunctionsPrecise` (`1`) on macOS 15+, falling back to
     /// `fastMathEnabled = NO` on older SDKs.
     pub fn compileSource(dev: *const Device, source: [:0]const u8, safe_math: bool) Error!Library {
+        return dev.compileSourceVersion(source, safe_math, false);
+    }
+
+    pub fn supportsNax(dev: *const Device) bool {
+        return send(u8, dev.raw, "supportsFamily:", .{@as(isize, 1010)}) != 0 and
+            send(u8, dev.raw, "supportsFamily:", .{mtl_gpu_family_metal4}) != 0;
+    }
+
+    pub fn compileSourceVersion(dev: *const Device, source: [:0]const u8, safe_math: bool, metal4: bool) Error!Library {
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -1741,6 +1750,7 @@ pub const Device = struct {
             return error.MetalCompile;
         };
         defer send(void, opts, "release", .{});
+        if (metal4) send(void, opts, "setLanguageVersion:", .{@as(usize, 4 << 16)});
         if (verifyObjcMethod(opts, sel("setMathMode:"), "v@:q", false)) {
             // MTLMathModeSafe = 0, MTLMathModeFast = 2
             const mode: isize = if (safe_math) 0 else 2;

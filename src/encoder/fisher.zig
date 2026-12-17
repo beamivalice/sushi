@@ -12,6 +12,26 @@ const source = @import("source.zig");
 /// The share of the mean Fisher added to every channel, so a channel the calibration never moved keeps a scale.
 pub const damp: f64 = 0.01;
 
+pub const ScaleConfig = struct {
+    power: f64 = 0.25,
+    max_ratio: f64 = 0,
+    down_only: bool = false,
+    damp: f64 = damp,
+
+    fn enabled(self: ScaleConfig) bool {
+        return self.power != 0 and self.max_ratio != 1;
+    }
+
+    pub fn applies(self: ScaleConfig, role: source.ProjRole) bool {
+        return self.enabled() and (!self.down_only or role == .down);
+    }
+
+    pub fn resumeTag(self: ScaleConfig, buf: []u8) ![]const u8 {
+        if (std.meta.eql(self, ScaleConfig{})) return "";
+        return std.fmt.bufPrint(buf, "|fisher_scale={e},{e},{},{e}", .{ self.power, self.max_ratio, self.down_only, self.damp });
+    }
+};
+
 const lanes = 8;
 const Lanes = @Vector(lanes, f64);
 
@@ -25,6 +45,7 @@ pub const LayerFisher = struct {
     gate: []f32,
     up: []f32,
     down: []f32,
+    local_gate_up: bool = false,
 
     pub fn deinit(self: *LayerFisher) void {
         self.allocator.free(self.gate);
@@ -104,6 +125,13 @@ pub fn loadLayer(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, laye
     return .{ .allocator = allocator, .experts = experts, .hidden = hidden, .inter = inter, .gate = gate, .up = up, .down = down };
 }
 
+fn loadLanes(row: []const f32) Lanes {
+    if (row.len >= lanes) return @floatCast(@as(@Vector(lanes, f32), row[0..lanes].*));
+    var tail: [lanes]f32 = @splat(0);
+    @memcpy(tail[0..row.len], row);
+    return @floatCast(@as(@Vector(lanes, f32), tail));
+}
+
 /// Squared Jacobian norms under isotropic output gradients. z and u are [rows, inter],
 /// public down is [inter, hidden]. A saturated DeepSeek clamp has zero derivative.
 pub fn swigluLocalFisher(z: []const f32, u: []const f32, down: []const f32, weights: ?[]const f32, limit: f32, gate_f: []f32, up_f: []f32) void {
@@ -121,6 +149,88 @@ pub fn swigluLocalFisher(z: []const f32, u: []const f32, down: []const f32, weig
     if (weights) |w| std.debug.assert(w.len == rows);
     if (rows == 0) return;
     const max_f32: f64 = std.math.floatMax(f32);
+    // Keep a tile of per-channel sums on the stack and accumulate contiguous lanes in row order.
+    const tile = 256;
+    const zero: Lanes = @splat(0);
+    const one: Lanes = @splat(1);
+    const cap: Lanes = @splat(limit);
+    const max: Lanes = @splat(max_f32);
+    var start: usize = 0;
+    while (start < inter) : (start += tile) {
+        const width = @min(tile, inter - start);
+        const blocks = (width + lanes - 1) / lanes;
+        var fg: [tile / lanes]Lanes = undefined;
+        var fu: [tile / lanes]Lanes = undefined;
+        var valid: [tile / lanes]Lanes = undefined;
+        @memset(fg[0..blocks], zero);
+        @memset(fu[0..blocks], zero);
+        @memset(valid[0..blocks], zero);
+        for (0..rows) |r| {
+            const wi = if (weights) |ws| ws[r] else 1;
+            if (!std.math.isFinite(wi)) continue;
+            const w: Lanes = @splat(wi);
+            const base = r * inter + start;
+            for (0..blocks) |b| {
+                const i = base + b * lanes;
+                const zi = loadLanes(z[i .. base + width]);
+                const ui = loadLanes(u[i .. base + width]);
+                const finite = @select(bool, @abs(zi) <= max, @abs(ui) <= max, @as(@Vector(lanes, bool), @splat(false)));
+                valid[b] += @select(f64, finite, one, zero);
+                const g = if (limit > 0) @min(zi, cap) else zi;
+                const up = if (limit > 0) @max(-cap, @min(ui, cap)) else ui;
+                const sigmoid = one / (one + @exp(-g));
+                const silu = g * sigmoid;
+                const dg = w * up * (sigmoid + silu * (one - sigmoid));
+                const du = w * silu;
+                const gate_sq = @select(f64, finite, dg * dg, zero);
+                const up_sq = @select(f64, finite, du * du, zero);
+                fg[b] += if (limit <= 0) gate_sq else @select(f64, zi < cap, gate_sq, zero);
+                fu[b] += if (limit <= 0) up_sq else @select(f64, @abs(ui) < cap, up_sq, zero);
+            }
+        }
+        for (0..width) |off| {
+            const j = start + off;
+            const b = off / lanes;
+            const lane = off % lanes;
+            if (@as([lanes]f64, valid[b])[lane] == 0) continue;
+            const col = down[j * hidden ..][0..hidden];
+            var acc: Lanes = @splat(0);
+            var k: usize = 0;
+            while (k + lanes <= hidden) : (k += lanes) {
+                const x: Lanes = @floatCast(@as(@Vector(lanes, f32), col[k..][0..lanes].*));
+                acc += x * x;
+            }
+            var norm: f64 = @reduce(.Add, acc);
+            for (col[k..]) |v| norm += @as(f64, v) * v;
+            if (!std.math.isFinite(norm) or norm <= 0) continue;
+            const factor = norm / @as([lanes]f64, valid[b])[lane];
+            const gv = factor * @as([lanes]f64, fg[b])[lane];
+            const uv = factor * @as([lanes]f64, fu[b])[lane];
+            gate_f[j] = if (std.math.isNan(gv) or gv <= 0) 0 else if (gv > max_f32) std.math.floatMax(f32) else @floatCast(gv);
+            up_f[j] = if (std.math.isNan(uv) or uv <= 0) 0 else if (uv > max_f32) std.math.floatMax(f32) else @floatCast(uv);
+        }
+    }
+}
+
+/// Carry the running f64 sums across row tiles without regrouping additions.
+/// Nonfinite projections exclude a row from just the affected channels.
+pub const SwigluAccum = struct {
+    gate: Lanes = @splat(0),
+    up: Lanes = @splat(0),
+    valid: Lanes = @splat(0),
+    down_norm2: [lanes]f64 = @splat(0),
+
+    pub fn blocksFor(inter: usize) usize {
+        return (inter + lanes - 1) / lanes;
+    }
+};
+
+pub fn swigluLocalFisherInit(sums: []SwigluAccum, down: []const f32, inter: usize) void {
+    std.debug.assert(sums.len == SwigluAccum.blocksFor(inter));
+    @memset(sums, .{});
+    if (inter == 0) return;
+    const hidden = down.len / inter;
+    std.debug.assert(down.len == inter * hidden);
     for (0..inter) |j| {
         const col = down[j * hidden ..][0..hidden];
         var acc: Lanes = @splat(0);
@@ -131,31 +241,66 @@ pub fn swigluLocalFisher(z: []const f32, u: []const f32, down: []const f32, weig
         }
         var norm: f64 = @reduce(.Add, acc);
         for (col[k..]) |v| norm += @as(f64, v) * v;
-        if (!std.math.isFinite(norm) or norm <= 0) continue;
-        var fg: f64 = 0;
-        var fu: f64 = 0;
-        var valid: usize = 0;
+        sums[j / lanes].down_norm2[j % lanes] = norm;
+    }
+}
+
+pub fn swigluLocalFisherAccum(sums: []SwigluAccum, inter: usize, z: []const f32, u: []const f32, weights: ?[]const f32, limit: f32) void {
+    std.debug.assert(sums.len == SwigluAccum.blocksFor(inter));
+    if (inter == 0) return;
+    const rows = z.len / inter;
+    std.debug.assert(z.len == rows * inter and u.len == z.len);
+    if (weights) |w| std.debug.assert(w.len == rows);
+    const tile = 256;
+    const zero: Lanes = @splat(0);
+    const one: Lanes = @splat(1);
+    const cap: Lanes = @splat(limit);
+    const max: Lanes = @splat(std.math.floatMax(f32));
+    var start: usize = 0;
+    while (start < inter) : (start += tile) {
+        const width = @min(tile, inter - start);
+        const blocks = SwigluAccum.blocksFor(width);
         for (0..rows) |r| {
-            const i = r * inter + j;
-            const zi = z[i];
-            const ui = u[i];
-            const wi: f32 = if (weights) |ws| ws[r] else 1;
-            if (!std.math.isFinite(zi) or !std.math.isFinite(ui) or !std.math.isFinite(wi)) continue;
-            valid += 1;
-            const w: f64 = wi;
-            const g: f64 = if (limit > 0) @min(zi, limit) else zi;
-            const up: f64 = if (limit > 0) std.math.clamp(ui, -limit, limit) else ui;
-            const sigmoid = 1 / (1 + @exp(-g));
-            const silu = g * sigmoid;
-            const dg = w * up * (sigmoid + silu * (1 - sigmoid));
-            const du = w * silu;
-            if (limit <= 0 or zi < limit) fg += dg * dg;
-            if (limit <= 0 or @abs(ui) < limit) fu += du * du;
+            const wi = if (weights) |ws| ws[r] else 1;
+            if (!std.math.isFinite(wi)) continue;
+            const w: Lanes = @splat(wi);
+            const base = r * inter + start;
+            for (0..blocks) |b| {
+                const block = &sums[start / lanes + b];
+                const i = base + b * lanes;
+                const zi = loadLanes(z[i .. base + width]);
+                const ui = loadLanes(u[i .. base + width]);
+                const finite = @select(bool, @abs(zi) <= max, @abs(ui) <= max, @as(@Vector(lanes, bool), @splat(false)));
+                block.valid += @select(f64, finite, one, zero);
+                const g = if (limit > 0) @min(zi, cap) else zi;
+                const up = if (limit > 0) @max(-cap, @min(ui, cap)) else ui;
+                const sigmoid = one / (one + @exp(-g));
+                const silu = g * sigmoid;
+                const dg = w * up * (sigmoid + silu * (one - sigmoid));
+                const du = w * silu;
+                const gate_sq = @select(f64, finite, dg * dg, zero);
+                const up_sq = @select(f64, finite, du * du, zero);
+                block.gate += if (limit <= 0) gate_sq else @select(f64, zi < cap, gate_sq, zero);
+                block.up += if (limit <= 0) up_sq else @select(f64, @abs(ui) < cap, up_sq, zero);
+            }
         }
-        if (valid == 0) continue;
-        const factor = norm / @as(f64, @floatFromInt(valid));
-        const gv = factor * fg;
-        const uv = factor * fu;
+    }
+}
+
+pub fn swigluLocalFisherFinish(sums: []const SwigluAccum, gate_f: []f32, up_f: []f32) void {
+    std.debug.assert(sums.len == SwigluAccum.blocksFor(gate_f.len) and up_f.len == gate_f.len);
+    const max_f32: f64 = std.math.floatMax(f32);
+    for (0..gate_f.len) |j| {
+        const block = &sums[j / lanes];
+        const lane = j % lanes;
+        const norm = block.down_norm2[lane];
+        const valid = @as([lanes]f64, block.valid)[lane];
+        gate_f[j] = 0;
+        up_f[j] = 0;
+        if (valid == 0 or !std.math.isFinite(norm) or norm <= 0) continue;
+        const factor = norm / valid;
+        const gv = factor * @as([lanes]f64, block.gate)[lane];
+        const uv = factor * @as([lanes]f64, block.up)[lane];
         gate_f[j] = if (std.math.isNan(gv) or gv <= 0) 0 else if (gv > max_f32) std.math.floatMax(f32) else @floatCast(gv);
         up_f[j] = if (std.math.isNan(uv) or uv <= 0) 0 else if (uv > max_f32) std.math.floatMax(f32) else @floatCast(uv);
     }
@@ -164,12 +309,49 @@ pub fn swigluLocalFisher(z: []const f32, u: []const f32, down: []const f32, weig
 /// The output scales of weight `w` [in, out] (row-major) under output Fisher `f`, geometric mean 1. A tensor no
 /// calibration row reached (`f` all zero) keeps the RMS scales t_j ~ c_j^(1/2).
 pub fn scales(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32) void {
-    std.debug.assert(w.len == in * out and f.len == out and t.len == out);
-    var f_sum: f64 = 0;
-    for (f) |v| {
-        if (std.math.isFinite(v) and v > 0) f_sum += v;
+    scalesWithConfig(w, in, out, f, t, .{});
+}
+
+fn positive(v: f32) f64 {
+    return if (std.math.isFinite(v) and v > 0) v else 0;
+}
+
+const Scaling = struct {
+    cfg: ScaleConfig,
+    floor: f64,
+    geo: f64 = 1,
+    active: bool,
+
+    fn factor(self: Scaling, f: f32) f64 {
+        return std.math.pow(f64, positive(f) + self.floor, -self.cfg.power);
     }
-    const f_floor = damp * f_sum / @as(f64, @floatFromInt(out));
+
+    fn value(self: Scaling, c: f64, f: f32) f64 {
+        if (!self.active) return @sqrt(c);
+        const ratio = self.cfg.max_ratio;
+        const g = self.factor(f) / self.geo;
+        const adjustment = if (ratio > 1) std.math.clamp(g, 1 / ratio, ratio) else g;
+        return std.math.pow(f64, c, 0.25) * adjustment;
+    }
+};
+
+pub fn scalesWithConfig(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32, cfg: ScaleConfig) void {
+    std.debug.assert(w.len == in * out and f.len == out and t.len == out);
+    if (out == 0) return;
+    var f_sum: f64 = 0;
+    for (f) |v| f_sum += positive(v);
+    const n_out: f64 = @floatFromInt(out);
+    var scaling = Scaling{ .cfg = cfg, .floor = cfg.damp * f_sum / n_out, .active = f_sum > 0 and cfg.enabled() };
+    // Without clipping the common factor cancels in the final normalization. Keep legacy rounding.
+    if (scaling.active and cfg.max_ratio > 1) {
+        var logs: f64 = 0;
+        for (f) |v| logs += @log(scaling.factor(v));
+        scaling.geo = @exp(logs / n_out);
+    } else if (scaling.active and scaling.floor < 1.0 / std.math.floatMax(f32)) {
+        // c^(1/4) can reach sqrt(max_f32). Cancel a larger common factor before the f32 store.
+        const largest = scaling.factor(0);
+        if (largest > @sqrt(@as(f64, std.math.floatMax(f32)))) scaling.geo = largest;
+    }
     var log_sum: f64 = 0;
     var j: usize = 0;
     // Stream adjacent vectors per row to amortize cache-line and TLB misses on wide experts.
@@ -190,8 +372,7 @@ pub fn scales(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32) v
         for (sums[0..count]) |acc| {
             const c = @max(acc / n, @as(Lanes, @splat(1e-30)));
             inline for (0..lanes) |lane| {
-                const fj: f64 = if (std.math.isFinite(f[j + lane]) and f[j + lane] > 0) f[j + lane] else 0;
-                const v = if (f_sum > 0) std.math.pow(f64, c[lane], 0.25) * std.math.pow(f64, fj + f_floor, -0.25) else @sqrt(c[lane]);
+                const v = scaling.value(c[lane], f[j + lane]);
                 t[j + lane] = @floatCast(v);
                 log_sum += @log(v);
             }
@@ -205,8 +386,7 @@ pub fn scales(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32) v
             c += v * v;
         }
         c = @max(c / @as(f64, @floatFromInt(in)), 1e-30);
-        const fj: f64 = if (std.math.isFinite(f[j]) and f[j] > 0) f[j] else 0;
-        const v = if (f_sum > 0) std.math.pow(f64, c, 0.25) * std.math.pow(f64, fj + f_floor, -0.25) else @sqrt(c);
+        const v = scaling.value(c, f[j]);
         t[j] = @floatCast(v);
         log_sum += @log(v);
     }
@@ -367,19 +547,16 @@ test "fisher: SwiGLU Jacobian squared agrees with central differences for weight
     }
 }
 
-test "fisher: dsv41 NPZ source expert 383 supplies gate, up and down output scales" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const a = t.allocator;
+pub fn writeTestLayer(dir: std.Io.Dir, name_out: []const u8, experts: usize, hidden: usize, inter: usize) !void {
+    const a = std.testing.allocator;
     var zip = std.ArrayList(u8).empty;
     defer zip.deinit(a);
-    try zip.ensureTotalCapacity(a, 384 * (5120 + 2 * 2304) * 4 + 1024);
+    try zip.ensureTotalCapacity(a, experts * (hidden + 2 * inter) * 4 + 1024);
     var central: [3]std.zip.CentralDirectoryFileHeader = undefined;
     const names = [_][]const u8{ "fisher_gate.npy", "fisher_up.npy", "fisher_down.npy" };
     for (names, &central, 0..) |name, *entry, i| {
-        const width: usize = if (i == 2) 5120 else 2304;
-        const size = 128 + 384 * width * 4;
+        const width: usize = if (i == 2) hidden else inter;
+        const size = 128 + experts * width * 4;
         var local = std.mem.zeroes(std.zip.LocalFileHeader);
         local.signature = std.zip.local_file_header_sig;
         local.version_needed_to_extract = 20;
@@ -397,7 +574,7 @@ test "fisher: dsv41 NPZ source expert 383 supplies gate, up and down output scal
         zip.appendSliceAssumeCapacity(name);
         const data = zip.addManyAsSliceAssumeCapacity(size);
         @memset(data, 0);
-        const header = try std.fmt.bufPrint(data[0..128], "\x93NUMPY\x01\x00\x76\x00{{'descr': '<f4', 'fortran_order': False, 'shape': (384, {d}), }}", .{width});
+        const header = try std.fmt.bufPrint(data[0..128], "\x93NUMPY\x01\x00\x76\x00{{'descr': '<f4', 'fortran_order': False, 'shape': ({d}, {d}), }}", .{ experts, width });
         @memset(data[header.len..127], ' ');
         data[127] = '\n';
         std.mem.writeInt(u32, data[size - 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(i + 1))), .little);
@@ -416,7 +593,15 @@ test "fisher: dsv41 NPZ source expert 383 supplies gate, up and down output scal
     }
     end.central_directory_size = @intCast(zip.items.len - end.central_directory_offset);
     zip.appendSliceAssumeCapacity(std.mem.asBytes(&end));
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "fisher-07.npz", .data = zip.items });
+    try dir.writeFile(std.testing.io, .{ .sub_path = name_out, .data = zip.items });
+}
+
+test "fisher: dsv41 NPZ source expert 383 supplies gate, up and down output scales" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = t.allocator;
+    try writeTestLayer(tmp.dir, "fisher-07.npz", 384, 5120, 2304);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
     var layer = try loadLayer(a, t.io, dir, 7, 384, 5120, 2304);
@@ -517,4 +702,118 @@ test "fisher: swigluLocalFisher and scales guard zero-rows, zero-inter, non-fini
         log_sum += @log(@as(f64, v));
     }
     try t.expectApproxEqAbs(@as(f64, 0), log_sum, 1e-5);
+}
+
+test "fisher: clamping bounds the centered factor and tempering preserves the weight exponent" {
+    const w = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 4 };
+    const f = [_]f32{ 1, 1e6, 1, 1e6, 1, 1e6, 1, 1e6, 1 };
+    var got: [9]f32 = undefined;
+    var want: [9]f32 = undefined;
+    scales(&w, 1, 9, &f, &want);
+    scalesWithConfig(&w, 1, 9, &f, &got, .{});
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
+    scalesWithConfig(&w, 1, 9, &f, &got, .{ .max_ratio = 1.5 });
+    var sum: f64 = 0;
+    for (got) |v| sum += @log(@as(f64, v));
+    try std.testing.expectApproxEqAbs(@as(f64, 0), sum / 9, 1e-7);
+    try std.testing.expectApproxEqRel(@as(f32, 2.25), got[0] / got[1], 2e-7);
+    try std.testing.expectApproxEqRel(@as(f32, 2), got[8] / got[0], 2e-7);
+    scalesWithConfig(w[0..8], 1, 8, f[0..8], got[0..8], .{ .max_ratio = 1.5 });
+    for (got[0..8]) |v| try std.testing.expect(v >= 1.0 / 1.5 and v <= 1.5);
+    try std.testing.expect(got[0] / got[1] <= 2.25);
+    scalesWithConfig(&w, 1, 9, &f, &got, .{ .power = 0.1 });
+    const floor = damp * (4e6 + 5) / 9;
+    try std.testing.expectApproxEqRel(std.math.pow(f64, (1e6 + floor) / (1 + floor), 0.1), @as(f64, got[0] / got[1]), 2e-7);
+    try std.testing.expectApproxEqRel(@as(f32, 2), got[8] / got[0], 2e-7);
+}
+
+test "fisher: down only and disabled scales preserve the native quantizer path" {
+    const cfg = ScaleConfig{ .down_only = true };
+    try std.testing.expect(!cfg.applies(.gate) and !cfg.applies(.up) and cfg.applies(.down));
+    for ([_]ScaleConfig{ .{ .max_ratio = 1 }, .{ .power = 0 } }) |off| {
+        try std.testing.expect(!off.applies(.down) and !off.applies(.gate) and !off.applies(.up));
+        var got: [2]f32 = undefined;
+        scalesWithConfig(&.{ 1, 4 }, 1, 2, &.{ 1, 1e6 }, &got, off);
+        try std.testing.expectEqualSlices(f32, &.{ 0.5, 2 }, &got);
+    }
+}
+
+fn scalarSwiglu(z: []const f32, u: []const f32, down: []const f32, weights: ?[]const f32, limit: f32, gate_f: []f32, up_f: []f32) void {
+    const inter = gate_f.len;
+    const rows = z.len / inter;
+    const hidden = down.len / inter;
+    for (0..inter) |j| {
+        var norm: f64 = 0;
+        for (down[j * hidden ..][0..hidden]) |v| norm += @as(f64, v) * v;
+        var fg: f64 = 0;
+        var fu: f64 = 0;
+        var valid: usize = 0;
+        for (0..rows) |r| {
+            const i = r * inter + j;
+            const zi = z[i];
+            const ui = u[i];
+            const wi: f32 = if (weights) |ws| ws[r] else 1;
+            if (!std.math.isFinite(zi) or !std.math.isFinite(ui) or !std.math.isFinite(wi)) continue;
+            valid += 1;
+            const w: f64 = wi;
+            const g: f64 = if (limit > 0) @min(zi, limit) else zi;
+            const up: f64 = if (limit > 0) std.math.clamp(ui, -limit, limit) else ui;
+            const sigmoid = 1 / (1 + @exp(-g));
+            const silu = g * sigmoid;
+            const dg = w * up * (sigmoid + silu * (1 - sigmoid));
+            const du = w * silu;
+            if (limit <= 0 or zi < limit) fg += dg * dg;
+            if (limit <= 0 or @abs(ui) < limit) fu += du * du;
+        }
+        const factor = norm / @as(f64, @floatFromInt(valid));
+        gate_f[j] = @floatCast(factor * fg);
+        up_f[j] = @floatCast(factor * fu);
+    }
+}
+
+test "fisher: tiled SwiGLU agrees with scalar on partial vectors and clipped weighted rows" {
+    const width = 259;
+    const rows = 13;
+    var z: [width * rows]f32 = undefined;
+    var u: [width * rows]f32 = undefined;
+    var down: [width * 11]f32 = undefined;
+    var weights: [rows]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(47);
+    for ([_][]f32{ &z, &u, &down, &weights }) |arr| {
+        for (arr) |*x| x.* = rng.random().floatNorm(f32);
+    }
+    z[2] = std.math.nan(f32);
+    u[width - 1] = std.math.inf(f32);
+    weights[4] = std.math.nan(f32);
+    for ([_]?[]const f32{ null, &weights }) |ws| {
+        for ([_]f32{ 0, 0.75 }) |limit| {
+            var gate: [width]f32 = undefined;
+            var up: [width]f32 = undefined;
+            var ref_gate: [width]f32 = undefined;
+            var ref_up: [width]f32 = undefined;
+            scalarSwiglu(&z, &u, &down, ws, limit, &ref_gate, &ref_up);
+            swigluLocalFisher(&z, &u, &down, ws, limit, &gate, &up);
+            try std.testing.expectEqualSlices(f32, &ref_gate, &gate);
+            try std.testing.expectEqualSlices(f32, &ref_up, &up);
+
+            var sums: [SwigluAccum.blocksFor(width)]SwigluAccum = undefined;
+            swigluLocalFisherInit(&sums, &down, width);
+            var first: usize = 0;
+            while (first < rows) : (first += 5) {
+                const end: usize = @min(rows, first + 5);
+                swigluLocalFisherAccum(&sums, width, z[first * width .. end * width], u[first * width .. end * width], if (ws) |w| w[first..end] else null, limit);
+            }
+            swigluLocalFisherFinish(&sums, &ref_gate, &ref_up);
+            try std.testing.expectEqualSlices(f32, &gate, &ref_gate);
+            try std.testing.expectEqualSlices(f32, &up, &ref_up);
+        }
+    }
+}
+
+test "fisher: normalization survives a common factor beyond f32 range" {
+    const w: [9]f32 = @splat(1e36);
+    const f: [9]f32 = @splat(1e-42);
+    var got: [9]f32 = undefined;
+    scalesWithConfig(&w, 1, w.len, &f, &got, .{ .power = 0.5 });
+    for (got) |v| try std.testing.expectApproxEqAbs(@as(f32, 1), v, 1e-6);
 }
