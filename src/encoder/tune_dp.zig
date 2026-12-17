@@ -89,6 +89,36 @@ fn header(rank: u32, seq: u64, op: u8, size: u64, schema: []const u8) [57]u8 {
     return h;
 }
 
+pub fn masterSeparator(master: []const u8) !usize {
+    const sep = std.mem.indexOfScalar(u8, master, ':') orelse return error.InvalidDpArgs;
+    if (sep == 0 or std.mem.indexOfScalar(u8, master, 0) != null) return error.InvalidDpArgs;
+    const port = master[sep + 1 ..];
+    for (port) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidDpArgs;
+    if ((std.fmt.parseInt(u16, port, 10) catch return error.InvalidDpArgs) == 0) return error.InvalidDpArgs;
+    return sep;
+}
+
+const Listener = struct {
+    fn wait(_: Listener, fd: Fd, deadline: f64) !void {
+        try waitFd(fd, std.posix.POLL.IN, deadline);
+    }
+    fn accept(_: Listener, fd: Fd) !Fd {
+        const peer = c.accept(fd, null, null);
+        if (peer < 0) return if (std.posix.errno(peer) == .INTR) error.Interrupted else error.AcceptFailed;
+        return peer;
+    }
+};
+
+fn acceptPeer(listener: anytype, fd: Fd, deadline: f64) !Fd {
+    while (true) {
+        try listener.wait(fd, deadline);
+        return listener.accept(fd) catch |err| switch (err) {
+            error.Interrupted => continue,
+            else => return err,
+        };
+    }
+}
+
 pub const DpGroup = struct {
     allocator: std.mem.Allocator,
     world: u32,
@@ -100,11 +130,8 @@ pub const DpGroup = struct {
         if (world < 1 or rank >= world or !(timeout_s > 0 and timeout_s <= 9e12)) return error.InvalidDpArgs;
         var group = DpGroup{ .allocator = a, .world = world, .rank = rank };
         if (world == 1) return group;
-        const sep = std.mem.lastIndexOfScalar(u8, master, ':') orelse return error.InvalidDpArgs;
-        if (sep == 0 or std.mem.indexOfScalar(u8, master, 0) != null) return error.InvalidDpArgs;
+        const sep = try masterSeparator(master);
         const port = master[sep + 1 ..];
-        for (port) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidDpArgs;
-        if ((std.fmt.parseInt(u16, port, 10) catch return error.InvalidDpArgs) == 0) return error.InvalidDpArgs;
         const host = try a.dupeSentinel(u8, master[0..sep], 0);
         defer a.free(host);
         const service = try a.dupeSentinel(u8, port, 0);
@@ -156,9 +183,7 @@ pub const DpGroup = struct {
         errdefer group.deinit();
         const deadline = now() + seconds;
         for (1..world) |_| {
-            try waitFd(listener, std.posix.POLL.IN, deadline);
-            const fd = c.accept(listener, null, null);
-            if (fd < 0) return error.AcceptFailed;
+            const fd = try acceptPeer(Listener{}, listener, deadline);
             errdefer _ = c.close(fd);
             try configure(fd);
             try timeout(fd, try remaining(deadline));
@@ -465,4 +490,21 @@ test "tune_host: interrupted duplex closes the group and joins its sender" {
     @memset(data, 1);
     try t.expectError(error.ReceiveFailed, group.allSumF32Slices(&.{"grad"}, &.{data}));
     try t.expectError(error.GroupClosed, group.barrier());
+}
+
+test "tune_host: interrupted accept rechecks readiness at the original deadline" {
+    const Fake = struct {
+        waits: usize = 0,
+        fn wait(self: *@This(), _: Fd, deadline: f64) !void {
+            try std.testing.expectEqual(123, deadline);
+            self.waits += 1;
+        }
+        fn accept(self: *@This(), _: Fd) error{ Interrupted, AcceptFailed }!Fd {
+            if (self.waits == 1) return error.Interrupted;
+            return 7;
+        }
+    };
+    var fake = Fake{};
+    try std.testing.expectEqual(7, try acceptPeer(&fake, 0, 123));
+    try std.testing.expectEqual(2, fake.waits);
 }

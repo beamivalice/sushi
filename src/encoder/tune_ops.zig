@@ -64,8 +64,9 @@ pub const Ops = struct {
     /// Sparse teacher logits are normalized over k distinct column IDs per row.
     /// The student always normalizes over the full vocabulary.
     pub fn klTopKLossAndDLogits(self: *Ops, s: []f32, t: []const f32, ids: ?[]const u32, rows: usize, vocab: usize, k: usize, seed: f32, denom: f64) !f64 {
+        if (!(denom > 0) or !std.math.isFinite(denom) or !std.math.isFinite(seed)) return error.ShapeMismatch;
         if (rows == 0 or vocab == 0) return 0;
-        if (k == 0 or k > vocab or s.len < rows * vocab or t.len < rows * k or denom <= 0) return error.ShapeMismatch;
+        if (k == 0 or k > vocab or s.len < rows * vocab or t.len < rows * k) return error.ShapeMismatch;
         if (ids) |idx| {
             if (idx.len != rows * k) return error.ShapeMismatch;
             const seen = try self.allocator.alloc(bool, vocab);
@@ -85,7 +86,7 @@ pub const Ops = struct {
         if (self.ctx) |ctx| {
             const losses = try self.allocator.alloc(f32, rows);
             defer self.allocator.free(losses);
-            try run(ctx, "kl", rows, .{ .n = vocab, .k = k, .flag = @intFromBool(ids != null), .value = @floatCast(scale) }, .{ update(s), read(t), read(ids orelse &.{}), write(losses) });
+            try run(ctx, "kl", rows, .{ .n = vocab, .k = k, .flag = @intFromBool(ids != null), .value = @floatCast(scale) }, .{ update(s[0 .. rows * vocab]), read(t[0 .. rows * k]), read(ids orelse &.{}), write(losses) });
             for (losses) |loss| total += loss;
             return total;
         }
@@ -120,7 +121,7 @@ pub const Ops = struct {
 
     pub fn rmsNormFwd(self: *Ops, x: []const f32, w: []const f32, out: []f32, inv_rms_out: []f32, rows: usize, dim: usize, eps: f32) !void {
         if (dim == 0 or x.len < rows * dim or w.len != dim or out.len < rows * dim or inv_rms_out.len < rows) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return run(ctx, "rms", rows, .{ .n = dim, .value = eps }, .{ read(x), read(w), write(out[0 .. rows * dim]), write(inv_rms_out[0..rows]) });
+        if (self.ctx) |ctx| return run(ctx, "rms", rows, .{ .n = dim, .value = eps }, .{ read(x[0 .. rows * dim]), read(w), write(out[0 .. rows * dim]), write(inv_rms_out[0..rows]) });
         const width: f32 = @floatFromInt(dim);
         for (0..rows) |r| {
             const xr = x[r * dim ..][0..dim];
@@ -138,7 +139,7 @@ pub const Ops = struct {
         if (self.ctx) |ctx| {
             var batch = Batch{ .ctx = ctx };
             defer batch.deinit();
-            const b = try batch.prepare(.{ read(x), read(w), read(inv_rms), read(dy), write(dx_out[0 .. rows * dim]), update(dw_accum) });
+            const b = try batch.prepare(.{ read(x[0 .. rows * dim]), read(w), read(inv_rms[0..rows]), read(dy[0 .. rows * dim]), write(dx_out[0 .. rows * dim]), update(dw_accum) });
             const p = Params{ .n = dim, .rows = rows };
             try batch.encode("rms_dx", rows, p, b[0..5]);
             try batch.encode("rms_dw", blocks(dim), p, &.{ b[0], b[2], b[3], b[5] });
@@ -169,7 +170,7 @@ pub const Ops = struct {
         const has_lim = limit > 0.0 and std.math.isFinite(limit);
         for (gate, up, out) |g, u, *y| {
             const gc: f64 = if (has_lim and g > limit) limit else g;
-            const uc: f64 = if (has_lim) std.math.clamp(@as(f64, u), -@as(f64, limit), @as(f64, limit)) else u;
+            const uc: f64 = if (has_lim and u > limit) limit else if (has_lim and u < -limit) -limit else u;
             const sig = 1.0 / (1.0 + @exp(-gc));
             y.* = @floatCast(gc * sig * uc);
         }
@@ -180,10 +181,15 @@ pub const Ops = struct {
         if (self.ctx) |ctx| return run(ctx, "swiglu_grad", blocks(gate.len), .{ .n = gate.len, .value = limit }, .{ read(gate), read(up), read(dy), write(dgate_out), write(dup_out) });
         const has_lim = limit > 0.0 and std.math.isFinite(limit);
         for (gate, up, dy, dgate_out, dup_out) |g, u, g_out, *dg, *du| {
+            if (std.math.isNan(g) or std.math.isNan(u)) {
+                dg.* = std.math.nan(f32);
+                du.* = dg.*;
+                continue;
+            }
             const g_sat = has_lim and g > limit;
             const u_sat = has_lim and (u > limit or u < -limit);
             const gc: f64 = if (g_sat) limit else g;
-            const uc: f64 = if (has_lim) std.math.clamp(@as(f64, u), -@as(f64, limit), @as(f64, limit)) else u;
+            const uc: f64 = if (has_lim and u > limit) limit else if (has_lim and u < -limit) -limit else u;
             const sig = 1.0 / (1.0 + @exp(-gc));
             const silu = gc * sig;
             const dsilu = sig * (1.0 + gc * (1.0 - sig));
@@ -241,31 +247,117 @@ pub const Ops = struct {
 
     /// Interleaved [rows, groups, in] activations, [groups, in, out] weights.
     pub fn stqGroupedLinearFwd(self: *Ops, x: []const f32, a: []const f32, u: []const f32, v: []const f32, y: []f32, z: ?[]f32, rows: usize, groups: usize, in_dim: usize, out_dim: usize) !void {
-        if (z != null and z.?.len < rows * groups * out_dim) return error.ShapeMismatch;
         return self.linear(x, a, u, v, y, z, null, rows, groups, in_dim, out_dim);
     }
 
     pub fn stqGroupedLinearBwd(self: *Ops, x: []const f32, z: []const f32, a: []const f32, u: []const f32, v: []const f32, dy: []const f32, dx: []f32, du: []f32, dv: []f32, rows: usize, groups: usize, in_dim: usize, out_dim: usize) !void {
-        if (x.len < rows * groups * in_dim or z.len < rows * groups * out_dim or du.len != u.len or dv.len != v.len) return error.ShapeMismatch;
         return self.linear(dy, a, v, u, dx, null, .{ .x = x, .z = z, .du = du, .dv = dv }, rows, groups, out_dim, in_dim);
+    }
+
+    /// Narrow STQ rounds scales and both GEMM boundaries to half. The
+    /// Hadamards and straight-through scale gradients remain in FP32.
+    pub fn stqLinearF16Fwd(
+        self: *Ops,
+        x: []const f32,
+        a_f16: []const f16,
+        suh: []const f32,
+        svh: []const f32,
+        y_out: []f32,
+        z_out: ?[]f32,
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+    ) !void {
+        return self.stqGroupedLinearF16Fwd(x, a_f16, suh, svh, y_out, z_out, rows, 1, in_dim, out_dim);
+    }
+
+    /// Zero-transpose backward: given dy and saved z, computes dx, accumulates d_suh and d_svh.
+    pub fn stqLinearF16Bwd(
+        self: *Ops,
+        x: []const f32,
+        z: []const f32,
+        a_f16: []const f16,
+        suh: []const f32,
+        svh: []const f32,
+        dy: []const f32,
+        dx_out: []f32,
+        d_suh_accum: []f32,
+        d_svh_accum: []f32,
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+    ) !void {
+        return self.stqGroupedLinearF16Bwd(x, z, a_f16, suh, svh, dy, dx_out, d_suh_accum, d_svh_accum, rows, 1, in_dim, out_dim);
+    }
+
+    /// Interleaved [rows, groups, in] activations, [groups, in, out] weights.
+    pub fn stqGroupedLinearF16Fwd(self: *Ops, x: []const f32, a: []const f16, u: []const f32, v: []const f32, y: []f32, z: ?[]f32, rows: usize, groups: usize, in_dim: usize, out_dim: usize) !void {
+        return self.linear(x, a, u, v, y, z, null, rows, groups, in_dim, out_dim);
+    }
+
+    pub fn stqGroupedLinearF16Bwd(self: *Ops, x: []const f32, z: []const f32, a: []const f16, u: []const f32, v: []const f32, dy: []const f32, dx: []f32, du: []f32, dv: []f32, rows: usize, groups: usize, in_dim: usize, out_dim: usize) !void {
+        return self.linear(dy, a, v, u, dx, null, .{ .x = x, .z = z, .du = du, .dv = dv }, rows, groups, out_dim, in_dim);
+    }
+
+    fn operand(comptime narrow: bool, v: f32) f32 {
+        return if (narrow) @as(f16, @floatCast(v)) else v;
+    }
+
+    pub fn gemmF32(self: *Ops, a: []const f32, b: []const f32, out: []f32, m: usize, n: usize, k: usize, trans_a: bool, trans_b: bool, accumulate: bool) !void {
+        return self.gemm(a, b, out, m, n, k, trans_a, trans_b, accumulate);
+    }
+
+    pub fn gemmBf16ToF32(self: *Ops, a: []const f32, b_bf16: []const u16, out: []f32, m: usize, n: usize, k: usize, trans_b: bool) !void {
+        return self.gemm(a, b_bf16, out, m, n, k, false, trans_b, false);
+    }
+
+    fn gemm(self: *Ops, a: []const f32, b: anytype, out: []f32, m: usize, n: usize, k: usize, ta: bool, tb: bool, add: bool) !void {
+        const bf = @TypeOf(b) == []const u16;
+        if (k == 0 or m > a.len / k or n > b.len / k or (n != 0 and m > out.len / n)) return error.ShapeMismatch;
+        if (m == 0 or n == 0) return;
+        const y = out[0 .. m * n];
+        if (self.ctx) |ctx| return run(ctx, if (bf) "dense_bf16" else "linear_mm", tiles(m) * tiles(n), .{
+            .rows = m,
+            .n = n,
+            .k = k,
+            .groups = 1,
+            .flag = @intFromBool(tb),
+            .mask = @intFromBool(ta),
+            .mult = @intFromBool(add),
+        }, .{ read(a[0 .. m * k]), read(b[0 .. k * n]), if (add) update(y) else write(y) });
+        for (0..m) |i| for (0..n) |j| {
+            var sum: f32 = 0;
+            for (0..k) |h| {
+                const w = b[if (tb) j * k + h else h * n + j];
+                const value: f32 = if (bf) @bitCast(@as(u32, w) << 16) else w;
+                sum += a[if (ta) h * m + i else i * k + h] * value;
+            }
+            y[i * n + j] = if (add) y[i * n + j] + sum else sum;
+        };
     }
 
     const Back = struct { x: []const f32, z: []const f32, du: []f32, dv: []f32 };
 
-    fn linear(self: *Ops, x: []const f32, a: []const f32, left: []const f32, right: []const f32, y: []f32, save: ?[]f32, back: ?Back, m: usize, g: usize, k: usize, n: usize) !void {
-        if (g == 0 or k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0 or left.len != g * k or right.len != g * n or x.len < m * g * k or a.len < g * k * n or y.len < m * g * n) return error.ShapeMismatch;
+    fn linear(self: *Ops, x: []const f32, a: anytype, left: []const f32, right: []const f32, y: []f32, save: ?[]f32, back: ?Back, m: usize, g: usize, k: usize, n: usize) !void {
+        if (g == 0 or k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0 or left.len != g *| k or right.len != g *| n) return error.ShapeMismatch;
+        const narrow = @TypeOf(a) == []const f16;
+        const cols = right.len;
+        const inner = left.len;
+        if (x.len < m *| inner or a.len < inner *| n or y.len < m *| cols) return error.ShapeMismatch;
+        if (save) |z| if (z.len < m * cols) return error.ShapeMismatch;
+        if (back) |d| {
+            if (d.x.len < m * cols or d.z.len < m * inner or d.du.len != cols or d.dv.len != inner) return error.ShapeMismatch;
+        }
         if (m == 0) return;
-        const cols = g * n;
-        const inner = g * k;
         if (self.ctx) |ctx| {
             var batch = Batch{ .ctx = ctx };
             defer batch.deinit();
-            const b = try batch.prepare(.{ read(x), read(a), read(left), read(right), write(y[0 .. m * cols]), scratch(m * inner), if (save) |s| write(s[0 .. m * cols]) else scratch(m * cols) });
-            const grads = if (back) |d| try batch.prepare(.{ read(d.z), read(d.x), update(d.dv), update(d.du) }) else undefined;
+            const b = try batch.prepare(.{ read(x[0 .. m * inner]), read(a[0 .. inner * n]), read(left), read(right), write(y[0 .. m * cols]), Arg{ .size = m * inner * @sizeOf(@TypeOf(a[0])) }, if (save) |s| write(s[0 .. m * cols]) else scratch(m * cols) });
+            const grads = if (back) |d| try batch.prepare(.{ read(d.z[0 .. m * inner]), read(d.x[0 .. m * cols]), update(d.dv), update(d.du) }) else undefined;
             const p = Params{ .rows = m, .n = n, .k = k, .groups = g, .flag = @intFromBool(back != null) };
-            try batch.encode("scale_had", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
-            try batch.encode("linear_mm", g * tiles(m) * tiles(n), p, &.{ b[5], b[1], b[6] });
-            try batch.encode("had_scale", m * cols / 128, .{ .n = cols }, &.{ b[6], b[3], b[4] });
+            try batch.encode(if (narrow) "scale_had_f16" else "scale_had", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
+            try batch.encode(if (narrow) "linear_mm_f16" else "linear_mm", g * tiles(m) * tiles(n), p, &.{ b[5], b[1], b[6] });
+            try batch.encode("had_scale", m * cols / 128, .{ .n = cols, .flag = @intFromBool(narrow) }, &.{ b[6], b[3], b[4] });
             if (back != null) {
                 try batch.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
                 try batch.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
@@ -275,23 +367,27 @@ pub const Ops = struct {
         const tmp = try self.allocator.alloc(f32, m * inner);
         defer self.allocator.free(tmp);
         for (0..tmp.len) |i| {
-            tmp[i] = x[i] * left[i % inner];
+            tmp[i] = x[i] * operand(narrow, left[i % inner]);
             if (back) |d| d.dv[i % inner] += x[i] * d.z[i];
         }
         try self.hadamard128(tmp, m, inner);
+        if (narrow) for (tmp) |*v| {
+            v.* = operand(true, v.*);
+        };
         const z = save orelse y;
         for (0..m * g) |r| {
             const bank = a[r % g * k * n ..];
             for (0..n) |j| {
-                var acc: f64 = 0;
-                for (0..k) |i| acc += @as(f64, tmp[r * k + i]) * bank[if (back != null) j * k + i else i * n + j];
-                z[r * n + j] = @floatCast(acc);
+                const Acc = if (narrow) f32 else f64;
+                var acc: Acc = 0;
+                for (0..k) |i| acc += @as(Acc, tmp[r * k + i]) * bank[if (back != null) j * k + i else i * n + j];
+                z[r * n + j] = operand(narrow, @floatCast(acc));
             }
         }
         try self.hadamard128(z, m, cols);
         for (0..m * cols) |i| {
             if (back) |d| d.du[i % cols] += z[i] * d.x[i];
-            y[i] = z[i] * right[i % cols];
+            y[i] = z[i] * operand(narrow, right[i % cols]);
         }
     }
 
@@ -418,8 +514,14 @@ pub const Ops = struct {
         for (0..x.len / block) |i| {
             const row = x[i * block ..][0..block];
             var mx: f32 = 0;
-            for (row) |v| mx = @max(mx, @abs(v));
-            const scale = switch (mode) {
+            for (row) |v| {
+                if (std.math.isNan(v)) {
+                    mx = v;
+                    break;
+                }
+                mx = @max(mx, @abs(v));
+            }
+            const scale = if (std.math.isNan(mx)) mx else switch (mode) {
                 0 => ceilPow2(@max(mx, 1e-4) * (1.0 / 448.0)),
                 1 => ceilPow2(@max(mx, 6 * 0x1p-126) * (1.0 / 6.0)),
                 else => e4(@max(mx, 6 * 0x1p-9) / 6),
@@ -511,6 +613,7 @@ fn ceilPow2(x: f32) f32 {
 }
 
 fn e4(x: f32) f32 {
+    if (std.math.isNan(x)) return x;
     const a = @min(@abs(x), 448);
     const exp = @as(u32, @bitCast(a)) & 0x7f800000;
     const step = @as(f32, @bitCast(@max(exp, 121 << 23))) * 0.125;
@@ -522,6 +625,7 @@ fn e4(x: f32) f32 {
 }
 
 fn e2(x: f32) f32 {
+    if (std.math.isNan(x)) return x;
     const a = @abs(x);
     const q: f32 = if (a <= 0.25) 0 else if (a < 0.75) 0.5 else if (a <= 1.25) 1 else if (a < 1.75) 1.5 else if (a <= 2.5) 2 else if (a < 3.5) 3 else if (a <= 5) 4 else 6;
     return if (x < 0) -q else q;
@@ -529,7 +633,10 @@ fn e2(x: f32) f32 {
 
 fn rescaleHost(x: []f32, target: f32) f32 {
     var mx: f32 = 0;
-    for (x) |v| mx = @max(mx, @abs(v));
+    for (x) |v| {
+        if (!std.math.isFinite(v)) return 1;
+        mx = @max(mx, @abs(v));
+    }
     if (mx == 0 or !std.math.isFinite(mx)) return 1;
     const e = std.math.clamp(@floor(@log2(target / mx)), -126, 127);
     const factor: f32 = @bitCast(@as(u32, @intFromFloat(e + 127)) << 23);
@@ -587,7 +694,7 @@ fn scratch(count: usize) Arg {
     return .{ .size = count * @sizeOf(f32) };
 }
 
-const entries = [_][:0]const u8{ "kl", "rms", "rms_dx", "rms_dw", "swiglu", "swiglu_grad", "had", "scale_had", "had_scale", "scale_grad", "linear_mm", "ragged_mm", "decode_inner", "fold", "fold_grad", "fold_sum", "qat", "rope", "gather", "scatter", "peak", "factor", "scale" };
+const entries = [_][:0]const u8{ "kl", "rms", "rms_dx", "rms_dw", "swiglu", "swiglu_grad", "had", "scale_had", "had_scale", "scale_grad", "linear_mm", "linear_mm_f16", "dense_bf16", "scale_had_f16", "ragged_mm", "decode_inner", "fold", "fold_grad", "fold_sum", "qat", "rope", "gather", "scatter", "peak", "factor", "scale" };
 
 /// Stage slices once per command buffer. The context owns the pipeline cache
 /// and quarantines pooled buffers on a stalled queue.
@@ -611,6 +718,7 @@ const Batch = struct {
 
     fn encode(self: *Batch, comptime name: [:0]const u8, count: usize, p: Params, b: []const metal.Buffer) !void {
         if (count == 0) return;
+        if (count > std.math.maxInt(u32)) return error.ShapeMismatch;
         const key = "tune:" ++ name;
         const pipe = self.ctx.getCached(key) orelse blk: {
             try self.ctx.compileEntries("tune", shader, &entries, true);
@@ -737,14 +845,15 @@ const shader: [:0]const u8 =
     \\kernel void swiglu(IN(0,g), IN(1,u), OUT(2,y), GRID) {
     \\    ulong i=INDEX;
     \\    if(i>=p.n) return;
-    \\    float l=limit_of(p.value), a=min(g[i],l);
-    \\    y[i]=a/(1+exp(-a))*clamp(u[i],-l,l);
+    \\    float l=limit_of(p.value), a=g[i]>l ? l : g[i];
+    \\    y[i]=a/(1+exp(-a))*(u[i]>l ? l : (u[i]<-l ? -l : u[i]));
     \\}
     \\kernel void swiglu_grad(IN(0,g), IN(1,u), IN(2,dy), OUT(3,dg), OUT(4,du), GRID) {
     \\    ulong i=INDEX;
     \\    if(i>=p.n) return;
-    \\    float l=limit_of(p.value), a=min(g[i],l), sig=1/(1+exp(-a));
-    \\    dg[i]=g[i]>l ? 0 : dy[i]*clamp(u[i],-l,l)*sig*(1+a*(1-sig));
+    \\    float l=limit_of(p.value), a=g[i]>l ? l : g[i], sig=1/(1+exp(-a));
+    \\    if(isnan(g[i]) || isnan(u[i])) { dg[i]=du[i]=NAN; return; }
+    \\    dg[i]=g[i]>l ? 0 : dy[i]*(u[i]>l ? l : (u[i]<-l ? -l : u[i]))*sig*(1+a*(1-sig));
     \\    du[i]=abs(u[i])>l ? 0 : dy[i]*a*sig;
     \\}
     \\
@@ -770,11 +879,16 @@ const shader: [:0]const u8 =
     \\    threadgroup float tmp[128];
     \\    y[INDEX]=walsh(x[INDEX]*w[INDEX%p.n],tmp,lane);
     \\}
+    \\kernel void scale_had_f16(IN(0,x), IN(1,w), device half* y [[buffer(2)]], GRID) {
+    \\    threadgroup float tmp[128];
+    \\    y[INDEX]=half(walsh(x[INDEX]*float(half(w[INDEX%p.n])),tmp,lane));
+    \\}
     \\kernel void had_scale(OUT(0,z), IN(1,w), OUT(2,y), GRID) {
     \\    threadgroup float tmp[128];
-    \\    float v=walsh(z[INDEX],tmp,lane);
+    \\    float v=walsh(p.flag ? float(half(z[INDEX])) : z[INDEX],tmp,lane);
     \\    z[INDEX]=v;
-    \\    y[INDEX]=v*w[INDEX%p.n];
+    \\    float scale=w[INDEX%p.n];
+    \\    y[INDEX]=v*(p.flag ? float(half(scale)) : scale);
     \\}
     \\kernel void scale_grad(IN(0,x), IN(1,z), OUT(2,dw), GRID) {
     \\    ulong j=INDEX;
@@ -786,24 +900,29 @@ const shader: [:0]const u8 =
     \\
     \\// Four SIMD groups cover a 16x16 output tile. Only the edge tiles need
     \\// padding. NT changes the load orientation, never the weight allocation.
-    \\template<typename T>
-    \\inline void mm(device const T* x, device const T* a, device float* y,
+    \\template<typename T, typename W>
+    \\inline void mm(device const T* x, device const W* a, device float* y,
     \\               ulong m, ulong k, ulong n, ulong stride, ulong row, ulong col,
-    \\               bool nt, uint tid, threadgroup float* tmp) {
+    \\               bool nt, uint tid, threadgroup float* tmp, bool ta=false, bool add=false) {
     \\    uint r=(tid/64)*8, c=((tid/32)&1)*8;
     \\    simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8,8>(0);
     \\    bool full=row+16<=m && col+16<=n;
     \\    for(ulong t=0;t<k;t+=8) {
     \\        simdgroup_matrix<T,8,8> lhs,rhs;
-    \\        if(full && t+8<=k) {
-    \\            simdgroup_load(lhs,x+(row+r)*stride*k+t,stride*k);
-    \\            if(nt) simdgroup_load(rhs,a+(col+c)*k+t,k,ulong2(0),true);
-    \\            else simdgroup_load(rhs,a+t*n+col+c,n);
+    \\        if (is_same_v<T,W> && full && t+8<=k) {
+    \\            device const T* weights=(device const T*)a;
+    \\            if(ta) simdgroup_load(lhs,x+t*m+row+r,m,ulong2(0),true);
+    \\            else simdgroup_load(lhs,x+(row+r)*stride*k+t,stride*k);
+    \\            if(nt) simdgroup_load(rhs,weights+(col+c)*k+t,k,ulong2(0),true);
+    \\            else simdgroup_load(rhs,weights+t*n+col+c,n);
     \\        } else {
     \\            threadgroup T* pad=(threadgroup T*)tmp;
     \\            ulong i=row+tid/8, j=col+tid/8, h=t+tid%8;
-    \\            pad[tid]=i<m && h<k ? x[i*stride*k+h] : T(0);
-    \\            pad[128+tid]=j<n && h<k ? a[nt ? j*k+h : h*n+j] : T(0);
+    \\            pad[tid]=i<m && h<k ? x[ta ? h*m+i : i*stride*k+h] : T(0);
+    \\            W w=j<n && h<k ? a[nt ? j*k+h : h*n+j] : W(0);
+    \\            // Expand only this BF16 tile, never a full FP32 weight buffer.
+    \\            if (is_same_v<W,ushort>) pad[128+tid]=as_type<float>(uint(w)<<16);
+    \\            else pad[128+tid]=w;
     \\            threadgroup_barrier(mem_flags::mem_threadgroup);
     \\            simdgroup_load(lhs,pad+r*8,8);
     \\            simdgroup_load(rhs,pad+128+c*8,8,ulong2(0),true);
@@ -811,13 +930,15 @@ const shader: [:0]const u8 =
     \\        }
     \\        simdgroup_multiply_accumulate(sum,lhs,rhs,sum);
     \\    }
-    \\    if(full) simdgroup_store(sum,y+(row+r)*stride*n+col+c,stride*n);
+    \\    if(full && !add) simdgroup_store(sum,y+(row+r)*stride*n+col+c,stride*n);
     \\    else {
     \\        simdgroup_store(sum,tmp+r*16+c,16);
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        for(uint i=tid;i<256;i+=128)
-    \\            if(row+i/16<m && col+i%16<n)
-    \\                y[(row+i/16)*stride*n+col+i%16]=tmp[i];
+    \\            if(row+i/16<m && col+i%16<n) {
+    \\                ulong idx=(row+i/16)*stride*n+col+i%16;
+    \\                y[idx]=add ? y[idx]+tmp[i] : tmp[i];
+    \\            }
     \\    }
     \\}
     \\kernel void linear_mm(IN(0,x), IN(1,a), OUT(2,y), GRID) {
@@ -825,7 +946,19 @@ const shader: [:0]const u8 =
     \\    ulong width=(p.n+15)/16, height=(p.rows+15)/16;
     \\    ulong bank=group/width/height;
     \\    mm(x+bank*p.k,a+bank*p.k*p.n,y+bank*p.n,p.rows,p.k,p.n,p.groups,
+    \\       group/width%height*16,group%width*16,p.flag,lane,tmp,p.mask,p.mult);
+    \\}
+    \\kernel void linear_mm_f16(device const half* x [[buffer(0)]], device const half* a [[buffer(1)]], OUT(2,y), GRID) {
+    \\    threadgroup float tmp[256];
+    \\    ulong width=(p.n+15)/16, height=(p.rows+15)/16;
+    \\    ulong bank=group/width/height;
+    \\    mm(x+bank*p.k,a+bank*p.k*p.n,y+bank*p.n,p.rows,p.k,p.n,p.groups,
     \\       group/width%height*16,group%width*16,p.flag,lane,tmp);
+    \\}
+    \\kernel void dense_bf16(IN(0,x), device const ushort* a [[buffer(1)]], OUT(2,y), GRID) {
+    \\    threadgroup float tmp[256];
+    \\    ulong width=(p.n+15)/16;
+    \\    mm(x,a,y,p.rows,p.k,p.n,1,group/width*16,group%width*16,p.flag,lane,tmp);
     \\}
     \\kernel void ragged_mm(device const half* x [[buffer(0)]], device const half* a [[buffer(1)]],
     \\                      device const uint* starts [[buffer(2)]], OUT(3,y), GRID) {
@@ -889,11 +1022,13 @@ const shader: [:0]const u8 =
     \\    return as_type<float>((as_type<uint>(v)+0x7fffffu)&0x7f800000u);
     \\}
     \\inline float e4(float x) {
+    \\    if(isnan(x)) return x;
     \\    float a=min(abs(x),448.f);
     \\    float step=as_type<float>(max(as_type<uint>(a)&0x7f800000u,121u<<23))*0.125f;
     \\    return copysign(rint(a/step)*step,x);
     \\}
     \\inline float e2(float v) {
+    \\    if(isnan(v)) return v;
     \\    float a=abs(v);
     \\    float q=a<=0.25f ? 0.f : a<0.75f ? 0.5f : a<=1.25f ? 1.f :
     \\            a<1.75f ? 1.5f : a<=2.5f ? 2.f : a<3.5f ? 3.f : a<=5.f ? 4.f : 6.f;
@@ -903,9 +1038,15 @@ const shader: [:0]const u8 =
     \\    threadgroup float tmp[4];
     \\    x+=ulong(group)*p.n;
     \\    float mx=0;
-    \\    for(ulong i=lane;i<p.n;i+=128) mx=max(mx,abs(x[i]));
+    \\    for(ulong i=lane;i<p.n;i+=128) {
+    \\        float v=abs(x[i]);
+    \\        if(isnan(v)) { mx=v; break; }
+    \\        mx=max(mx,v);
+    \\    }
+    \\    // simd_max can discard NaNs, so reduce the invalid flag separately.
+    \\    bool invalid=reduce(isnan(mx) ? 1.f : 0.f,tmp,lane)>0;
     \\    mx=reduce<true>(mx,tmp,lane);
-    \\    float s=p.flag==0 ? ceil_pow2(max(mx,1e-4f)*(1.f/448.f)) :
+    \\    float s=invalid ? NAN : p.flag==0 ? ceil_pow2(max(mx,1e-4f)*(1.f/448.f)) :
     \\            p.flag==1 ? ceil_pow2(max(mx,6.f*0x1p-126f)*(1.f/6.f)) :
     \\            e4(max(mx,6.f*0x1p-9f)/6.f);
     \\    for(ulong i=lane;i<p.n;i+=128) x[i]=s*(p.flag ? e2(x[i]/s) : e4(x[i]/s));
@@ -935,7 +1076,8 @@ const shader: [:0]const u8 =
     \\}
     \\kernel void peak(IN(0,x), OUT(1,y), GRID) {
     \\    threadgroup float tmp[4];
-    \\    float v=reduce<true>(INDEX<p.n ? abs(x[INDEX]) : 0.f,tmp,lane);
+    \\    float v=INDEX<p.n ? abs(x[INDEX]) : 0.f;
+    \\    v=reduce<true>(isfinite(v) ? v : INFINITY,tmp,lane);
     \\    if(!lane) y[group]=v;
     \\}
     \\kernel void factor(IN(0,x), OUT(1,y), GRID) {
@@ -944,8 +1086,10 @@ const shader: [:0]const u8 =
     \\    for(ulong i=lane;i<p.n;i+=128) mx=max(mx,x[i]);
     \\    mx=reduce<true>(mx,tmp,lane);
     \\    if(!lane) {
-    \\        float e=clamp(floor(log2(p.value/mx)),-126.f,127.f);
-    \\        y[0]=mx>0 && isfinite(mx) ? as_type<float>(uint(e+127)<<23) : 1.f;
+    \\        if(mx>0 && isfinite(mx)) {
+    \\            float e=clamp(floor(log2(p.value/mx)),-126.f,127.f);
+    \\            y[0]=as_type<float>(uint(e+127)<<23);
+    \\        } else y[0]=1.f;
     \\    }
     \\}
     \\kernel void scale(OUT(0,x), IN(1,y), GRID) {
@@ -1293,4 +1437,139 @@ test "tune_gpu: direct Metal primitive and grouped NT parity" {
     try linearParity(&cpu, &a);
     try linearParity(&gpu, &b);
     for (a, b) |expected, actual| try testing.expectApproxEqAbs(expected, actual, 1e-5);
+}
+
+test "tune_host: nonfinite cotangents and QAT blocks stay visible" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    const nan = std.math.nan(f32);
+    for ([_]f32{ nan, std.math.inf(f32) }) |bad| {
+        var grad = [_]f32{ 2, bad, 1 };
+        try testing.expectEqual(@as(f32, 1), ops.rescaledCotangent(&grad, 16));
+        try testing.expect(grad[0] == 2 and !std.math.isFinite(grad[1]));
+    }
+    for (0..3) |mode| {
+        var x = [_]f32{ nan, 1, 2, 3 };
+        if (mode == 0) try ops.fp8Round(&x, 2) else try ops.fp4Round(&x, 2, mode == 2);
+        try testing.expect(std.math.isNan(x[0]) and std.math.isNan(x[1]) and std.math.isFinite(x[2]));
+    }
+}
+
+test "tune_host: clamped SwiGLU retains NaN inputs" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    const nan = std.math.nan(f32);
+    const g = [_]f32{ nan, 1 };
+    const u = [_]f32{ 1, nan };
+    var y: [2]f32 = undefined;
+    var dg: [2]f32 = undefined;
+    var du: [2]f32 = undefined;
+    try ops.clampedSwigluFwd(&g, &u, &y, 2);
+    try ops.clampedSwigluBwd(&g, &u, &.{ 1, 1 }, &dg, &du, 2);
+    for (y ++ dg ++ du) |v| try testing.expect(std.math.isNan(v));
+}
+
+test "tune_host: KL rejects nonfinite scaling before touching logits" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    var s = [_]f32{1};
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        try testing.expectError(error.ShapeMismatch, ops.klTopKLossAndDLogits(&s, &.{0}, null, 1, 1, 1, 1, bad));
+        try testing.expectError(error.ShapeMismatch, ops.klTopKLossAndDLogits(&s, &.{0}, null, 1, 1, 1, bad, 1));
+    }
+    try testing.expectEqual(@as(f32, 1), s[0]);
+}
+
+test "tune_host: narrow STQ single and grouped NT adjoints and scale gradients" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    var a = @as([2 * 128 * 128]f16, @splat(0));
+    // Rotate the seven Walsh index bits so channel 1 maps to 2, not 64.
+    for (0..256) |i| a[i * 128 + (i % 128 * 2) % 128 + (i % 128) / 64] = if (i < 128) 1 else -2;
+    for (1..3) |groups| {
+        const n = groups * 128;
+        const i = n - 127;
+        const j = n - 126;
+        var x = @as([512]f32, @splat(0));
+        var dy = x;
+        var dx = x;
+        var y = x;
+        var z = x;
+        var u = @as([256]f32, @splat(1.0001));
+        var v = @as([256]f32, @splat(0.5001));
+        var du = @as([256]f32, @splat(1));
+        var dv = du;
+        x[n + i] = 1;
+        dy[n + j] = 2;
+        if (groups == 1) {
+            try ops.stqLinearF16Fwd(&x, &a, u[0..n], v[0..n], &y, &z, 2, 128, 128);
+            try ops.stqLinearF16Bwd(&x, &z, &a, u[0..n], v[0..n], &dy, &dx, du[0..n], dv[0..n], 2, 128, 128);
+        } else {
+            try ops.stqGroupedLinearF16Fwd(&x, &a, &u, &v, &y, &z, 2, groups, 128, 128);
+            try ops.stqGroupedLinearF16Bwd(&x, &z, &a, &u, &v, &dy, &dx, &du, &dv, 2, groups, 128, 128);
+        }
+        const expected: f32 = if (groups == 1) 0.9998932 else -1.9997864;
+        try testing.expectApproxEqAbs(expected, z[n + j], 1e-6);
+        try testing.expectEqual(z[n + j] * 0.5, y[n + j]);
+        try testing.expectApproxEqAbs(expected, dx[n + i], 1e-6);
+        try testing.expectEqual(@as(f32, 0), dx[i]);
+        for ([_]*f32{ &x[n + i], &u[i], &v[j] }, [_]f32{ dx[n + i], du[i] - 1, dv[j] - 1 }) |p, d| {
+            const orig = p.*;
+            var losses: [2]f64 = undefined;
+            for ([_]f32{ -0.5, 0.5 }, 0..) |delta, t| {
+                p.* = orig + delta;
+                try ops.stqGroupedLinearF16Fwd(&x, &a, u[0..n], v[0..n], &y, null, 2, groups, 128, 128);
+                losses[t] = dot(&y, &dy);
+            }
+            p.* = orig;
+            try gradient(d, losses, 0.5);
+        }
+    }
+}
+
+test "tune_host: dense GEMM orientations, accumulation and BF16 parity" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    const a = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const b = [_]f32{ 1, -2, 3, 4, 5, 6 };
+    const bt = [_]f32{ 1, 3, 5, -2, 4, 6 };
+    var out = [_]f32{ 0, 0, 0, 0, 99 };
+    for ([_]bool{ false, true }) |nt| {
+        const w = if (nt) bt else b;
+        try ops.gemmF32(&a, &w, &out, 2, 2, 3, false, nt, false);
+        try testing.expectEqualSlices(f32, &.{ 22, 24, 49, 48, 99 }, &out);
+        var bits: [6]u16 = undefined;
+        for (&bits, w) |*u, v| u.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+        @memset(out[0..4], 0);
+        try ops.gemmBf16ToF32(&a, &bits, &out, 2, 2, 3, nt);
+        try testing.expectEqualSlices(f32, &.{ 22, 24, 49, 48, 99 }, &out);
+    }
+    try ops.gemmF32(&.{ 1, 4, 2, 5, 3, 6 }, &b, &out, 2, 2, 3, true, false, true);
+    try testing.expectEqualSlices(f32, &.{ 44, 48, 98, 96, 99 }, &out);
+}
+
+test "tune_host: GEMM NT and TN gradients match BF16 and FP32 forward differences" {
+    var ops = try Ops.init(testing.allocator, null);
+    defer ops.deinit();
+    const dy = [_]f32{ 1, -2, 3, 4 };
+    var a = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var b = [_]f32{ 1, -2, 3, 4, 5, 6 };
+    var da: [6]f32 = undefined;
+    var db: [6]f32 = undefined;
+    try ops.gemmF32(&dy, &b, &da, 2, 3, 2, false, true, false);
+    try ops.gemmF32(&a, &dy, &db, 3, 2, 2, true, false, false);
+    for ([_]*f32{ &a[4], &b[3] }, [_]f32{ da[4], db[3] }, 0..) |v, d, i| {
+        const orig = v.*;
+        var losses: [2]f64 = undefined;
+        for ([_]f32{ -0.125, 0.125 }, 0..) |delta, j| {
+            v.* = orig + delta;
+            var y: [4]f32 = undefined;
+            if (i == 0) {
+                try ops.gemmBf16ToF32(&a, &.{ 0x3f80, 0xc000, 0x4040, 0x4080, 0x40a0, 0x40c0 }, &y, 2, 2, 3, false);
+            } else try ops.gemmF32(&a, &b, &y, 2, 2, 3, false, false, false);
+            losses[j] = dot(&y, &dy);
+        }
+        v.* = orig;
+        try gradient(d, losses, 0.125);
+    }
 }

@@ -22,6 +22,10 @@ pub const Plan = struct {
     head: std.Io.File,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, plan_dir: []const u8) !Plan {
+        return openWithDim(a, io, plan_dir, null);
+    }
+
+    pub fn openWithDim(a: std.mem.Allocator, io: std.Io, plan_dir: []const u8, expected_hidden_dim: ?usize) !Plan {
         const dir = try std.Io.Dir.cwd().openDir(io, plan_dir, .{});
         defer dir.close(io);
         const raw = try dir.readFileAlloc(io, "windows.jsonl", a, .limited(256 << 20));
@@ -58,7 +62,9 @@ pub const Plan = struct {
         const nbytes = try std.math.mul(usize, total, 4);
         if ((try tokens.stat(io)).size < nbytes) return error.FileTooShort;
         const size = (try head.stat(io)).size;
-        const hidden = try layoutDim(a, io, dir) orelse blk: {
+        const layout = try layoutDim(a, io, dir);
+        if (layout != null and expected_hidden_dim != null and layout != expected_hidden_dim) return error.TuneHiddenDimMismatch;
+        const hidden = layout orelse expected_hidden_dim orelse blk: {
             if (size % (total * 2) != 0) return error.InvalidLayout;
             break :blk size / (total * 2);
         };
@@ -228,6 +234,13 @@ test "tune_host: plan committed digest, held-out tail, seeded length buckets and
     try t.expectEqualSlices(u32, &.{ 4, 5, 1, 2 }, batch.view.tokens);
     try t.expectEqualSlices(u16, &.{ 7, 8, 9, 10, 1, 2, 3, 4 }, batch.view.teacher_top_bf16);
     try t.expectError(error.InvalidBatch, p.loadBatch(a, &.{ 0, 1 }));
+    const extra = try tmp.dir.openFile(t.io, "calib/head-in.bf16", .{ .mode = .read_write });
+    defer extra.close(t.io);
+    try extra.writePositionalAll(t.io, "tail", 20);
+    var committed = try Plan.openWithDim(a, t.io, path, 2);
+    defer committed.deinit();
+    try t.expectEqual(2, committed.hidden_dim);
+    try t.expectError(error.InvalidLayout, Plan.openWithDim(a, t.io, path, 3));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/layout.json", .data = "{\"hidden\":3}" });
     try t.expectError(error.InvalidLayout, Plan.open(a, t.io, path));
     for ([_][]const u8{ "[]", "{\"id\":\"a\",\"tokens\":\"2\",\"token_offset\":0}", "{\"id\":\"a\",\"tokens\":2,\"token_offset\":false}", "{\"id\":0,\"tokens\":2,\"token_offset\":0}", "{\"id\":\"a\",\"tokens\":2,\"token_offset\":1}" }) |bad| {

@@ -700,6 +700,8 @@ fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 const dst = &@field(cfg, spec[1]);
                 dst.* = try tuneValue(@TypeOf(dst.*), try nextValue(args, &i, flag, diag));
                 if (spec[2] and dst.* == 0) return error.BadFlagValue;
+                if (comptime std.mem.eql(u8, spec[1], "dp_master")) _ = @import("tune_dp.zig").masterSeparator(cfg.dp_master) catch return error.BadFlagValue;
+                if (cfg.dp_timeout_s > 9e12 or (cfg.resident_codes_gb orelse 0) >= 0x1p34) return error.BadFlagValue;
                 continue :flags;
             }
         }
@@ -3145,12 +3147,15 @@ test "tune_cli: all training and distributed options" {
 }
 
 test "tune_cli: refuse invalid policy and rank before boot" {
+    _ = try expectParse(&(tune_base ++ .{ "--dp-master", "host:65535", "--dp-timeout", "9000000000000", "--resident-codes-gb", "17179869183" }));
     for ([_][2][]const u8{
-        .{ "--mode", "train" },           .{ "--which", "bad" },            .{ "--groups", "ex" },         .{ "--lr-schedule", "linear" },
-        .{ "--dp-world", "0" },           .{ "--dp-rank", "1" },            .{ "--dp-world", "2" },        .{ "--dp-timeout", "0" },
-        .{ "--soft-coverage-tau", "-1" }, .{ "--lr", "nan" },               .{ "--lr", "0" },              .{ "--lr", "-1" },
-        .{ "--batch-tokens", "0" },       .{ "--eval-batch-tokens", "-1" }, .{ "--coverage-stride", "0" }, .{ "--epochs", "0" },
-        .{ "--min-free-gb", "inf" },      .{ "--resident-codes-gb", "-1" },
+        .{ "--mode", "train" },               .{ "--which", "bad" },                     .{ "--groups", "ex" },         .{ "--lr-schedule", "linear" },
+        .{ "--dp-world", "0" },               .{ "--dp-rank", "1" },                     .{ "--dp-world", "2" },        .{ "--dp-timeout", "0" },
+        .{ "--soft-coverage-tau", "-1" },     .{ "--lr", "nan" },                        .{ "--lr", "0" },              .{ "--lr", "-1" },
+        .{ "--batch-tokens", "0" },           .{ "--eval-batch-tokens", "-1" },          .{ "--coverage-stride", "0" }, .{ "--epochs", "0" },
+        .{ "--dp-master", "host" },           .{ "--dp-master", ":123" },                .{ "--dp-master", "a:0" },     .{ "--dp-master", "a:65536" },
+        .{ "--dp-master", "h\x00:1" },        .{ "--dp-master", "h:x" },                 .{ "--dp-master", "a:b:1" },   .{ "--dp-master", "" },
+        .{ "--dp-timeout", "9000000000001" }, .{ "--resident-codes-gb", "17179869184" }, .{ "--min-free-gb", "inf" },   .{ "--resident-codes-gb", "-1" },
     }) |pair| {
         var diag = Diag{};
         try std.testing.expectError(error.BadFlagValue, parseArgs(&(tune_base ++ pair), &diag));

@@ -27,6 +27,34 @@ pub fn coverageWeights(a: std.mem.Allocator, counts: []const u64, min_tokens: u6
     return out;
 }
 
+pub const Progress = struct {
+    epoch: u32 = 0,
+    step: u32 = 0,
+    updates: u32 = 0,
+    target: f32,
+    best: f64 = 0,
+    scored: ?f64 = null,
+    accepted: bool = false,
+
+    pub fn flush(p: Progress, io: std.Io, path: []const u8, b: *pack.ShardBuilder, run_hash: ?[]const u8) !void {
+        const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+        defer dir.close(io);
+        var e: [16]u8 = undefined;
+        var s: [16]u8 = undefined;
+        var k: [48]u8 = undefined;
+        const progress = try std.json.Stringify.valueAlloc(b.allocator, p, .{});
+        defer b.allocator.free(progress);
+        const metadata = [_][2][]const u8{
+            .{ "progress", progress },
+            .{ "epoch", try std.fmt.bufPrint(&e, "{d}", .{p.epoch}) },
+            .{ "step", try std.fmt.bufPrint(&s, "{d}", .{p.step}) },
+            .{ "best_kl", try std.fmt.bufPrint(&k, "{e}", .{p.best}) },
+            .{ "tune_patches", run_hash orelse "" },
+        };
+        try b.flush(io, dir, std.fs.path.basename(path), metadata[0 .. metadata.len - @as(usize, @intFromBool(run_hash == null))]);
+    }
+};
+
 pub const StepOutcome = struct {
     applied: bool,
     nonfinite_units: usize,
@@ -71,6 +99,14 @@ pub const Optimizer = struct {
         types.freeParamBufs(self.allocator, self.v);
     }
 
+    const Update = struct { x: f32, m: f32, v: f32 };
+
+    fn update(self: *const Optimizer, x: f32, g: f32, m: f32, v: f32, lr: f32) Update {
+        const first = self.beta1 * m + (1 - self.beta1) * g;
+        const second = self.beta2 * v + (1 - self.beta2) * g * g;
+        return .{ .m = first, .v = second, .x = x * (1 - lr * self.weight_decay) - lr * first / (@sqrt(second) + self.eps) };
+    }
+
     pub fn applyStep(
         self: *Optimizer,
         params: []types.ParamBuf,
@@ -83,8 +119,12 @@ pub const Optimizer = struct {
         // Mark every member, even if the adapter interleaves units.
         for (self.specs, grads, 0..) |spec, grad, i| {
             if (self.skipped[i]) continue;
-            for (grad.data) |g| {
-                if (std.math.isFinite(g)) continue;
+            const lr = cfg.lrForGroup(spec.group) * lr_mult;
+            for (params[i].data, grad.data, self.m[i].data, self.v[i].data) |x, g, m, v| {
+                if (std.math.isFinite(g) and std.math.isFinite(g * g)) {
+                    const next = self.update(x, g, m, v, lr);
+                    if (std.math.isFinite(next.m) and std.math.isFinite(next.v) and std.math.isFinite(next.x)) continue;
+                }
                 for (self.specs, self.skipped) |other, *skip| {
                     if (other.unit_idx == spec.unit_idx) skip.* = true;
                 }
@@ -96,13 +136,14 @@ pub const Optimizer = struct {
             if (skip) continue;
             const lr = cfg.lrForGroup(spec.group) * lr_mult;
             for (p.data, g.data, m.data, v.data) |*x, d, *first, *second| {
-                first.* = self.beta1 * first.* + (1 - self.beta1) * d;
-                second.* = self.beta2 * second.* + (1 - self.beta2) * d * d;
-                x.* = x.* * (1 - lr * self.weight_decay) - lr * first.* / (@sqrt(second.*) + self.eps);
+                const next = self.update(x.*, d, first.*, second.*, lr);
+                first.* = next.m;
+                second.* = next.v;
+                x.* = next.x;
             }
             result.applied = true;
         }
-        self.steps += 1;
+        if (result.applied) self.steps += 1;
         return result;
     }
 
@@ -120,6 +161,10 @@ pub const Optimizer = struct {
     }
 
     pub fn saveState(self: *const Optimizer, io: std.Io, path: []const u8, params: []const types.ParamBuf, epoch: u32, step: u32, best_kl: f64) !void {
+        return self.saveCheckpoint(io, path, params, .{ .epoch = epoch, .step = step, .updates = step, .best = best_kl, .target = 1 });
+    }
+
+    pub fn saveCheckpoint(self: *const Optimizer, io: std.Io, path: []const u8, params: []const types.ParamBuf, persisted: Progress) !void {
         const a = self.allocator;
         var b = pack.ShardBuilder.init(a);
         defer b.deinit();
@@ -132,19 +177,10 @@ pub const Optimizer = struct {
                 try b.add(name, "F32", try stateShape(spec), std.mem.sliceAsBytes(buf.data));
             }
         }
-        const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
-        defer dir.close(io);
-        var e: [16]u8 = undefined;
-        var s: [16]u8 = undefined;
-        var k: [48]u8 = undefined;
-        try b.flush(io, dir, std.fs.path.basename(path), &.{
-            .{ "epoch", try std.fmt.bufPrint(&e, "{d}", .{epoch}) },
-            .{ "step", try std.fmt.bufPrint(&s, "{d}", .{step}) },
-            .{ "best_kl", try std.fmt.bufPrint(&k, "{e}", .{best_kl}) },
-        });
+        try persisted.flush(io, path, &b, null);
     }
 
-    pub fn loadState(self: *Optimizer, io: std.Io, path: []const u8, params: []types.ParamBuf) !struct { epoch: u32, step: u32, best_kl: f64 } {
+    pub fn loadState(self: *Optimizer, io: std.Io, path: []const u8, params: []types.ParamBuf) !struct { epoch: u32, step: u32, best_kl: f64, progress: ?Progress } {
         const a = self.allocator;
         const f = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer f.close(io);
@@ -156,6 +192,8 @@ pub const Optimizer = struct {
         const epoch = try std.fmt.parseInt(u32, parsed.metadata.get("epoch") orelse return error.InvalidState, 10);
         const step = try std.fmt.parseInt(u32, parsed.metadata.get("step") orelse return error.InvalidState, 10);
         const best = try std.fmt.parseFloat(f64, parsed.metadata.get("best_kl") orelse return error.InvalidState);
+        const progress = if (parsed.metadata.get("progress")) |raw_progress| try std.json.parseFromSliceLeaky(Progress, a, raw_progress, .{}) else null;
+        if (progress) |p| if (p.epoch != epoch or p.step != step or p.best != best) return error.InvalidTuneCheckpoint;
         if (params.len != self.specs.len or parsed.tensors.count() != params.len * 3) return error.InvalidState;
         // Validate the complete checkpoint before changing live state.
         const copies = try a.alloc(struct { dst: []u8, src: []const u8 }, params.len * 3);
@@ -174,8 +212,8 @@ pub const Optimizer = struct {
             }
         }
         for (copies) |c| @memcpy(c.dst, c.src);
-        self.steps = step;
-        return .{ .epoch = epoch, .step = step, .best_kl = best };
+        self.steps = if (progress) |p| p.updates else step;
+        return .{ .epoch = epoch, .step = step, .best_kl = best, .progress = progress };
     }
 };
 
@@ -197,6 +235,11 @@ test "tune_host: AdamW group rates, noncontiguous unit rollback and safetensors 
         grads[i] = .{ .data = g[i..][0..1] };
     }
     const cfg = types.TuneConfig{ .lr = 0.1, .trunk_lr = 0.02 };
+    g[1] = 1e20;
+    const rejected = opt.applyStep(&params, &grads, &cfg, 1);
+    try t.expect(!rejected.applied);
+    try t.expectEqual(0, opt.steps);
+    g[1] = 1;
     const result = opt.applyStep(&params, &grads, &cfg, 0.5);
     try t.expect(result.applied);
     try t.expectEqual(1, result.nonfinite_units);
@@ -206,6 +249,20 @@ test "tune_host: AdamW group rates, noncontiguous unit rollback and safetensors 
         try t.expectEqual(0, opt.v[i].data[0]);
     }
     try t.expectApproxEqAbs(@as(f32, 0.9673772), vals[1], 1e-6);
+    const stable = vals;
+    g[2] = 2;
+    opt.weight_decay = std.math.floatMax(f32);
+    try t.expect(!opt.applyStep(&params, &grads, &cfg, 100).applied);
+    try t.expectEqualSlices(f32, &stable, &vals);
+    try t.expectEqual(1, opt.steps);
+    opt.weight_decay = 0.1;
+    opt.v[2].data[0] = std.math.inf(f32);
+    g[1] = std.math.inf(f32);
+    try t.expect(!opt.applyStep(&params, &grads, &cfg, 1).applied);
+    try t.expectEqual(0, opt.m[0].data[0]);
+    try t.expectEqual(0, opt.v[0].data[0]);
+    opt.v[2].data[0] = 0;
+    g[1] = 1;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);

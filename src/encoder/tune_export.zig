@@ -26,8 +26,15 @@ const eql = std.mem.eql;
 const PatchMap = std.StringHashMap(?*const types.OwnedPatch);
 
 fn isCode(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".trellis") or std.mem.endsWith(u8, name, ".trellis_pm");
+    return std.ascii.endsWithIgnoreCase(name, ".trellis") or std.ascii.endsWithIgnoreCase(name, ".trellis_pm");
 }
+fn isCodeDtype(dt: []const u8) bool {
+    for ([_][]const u8{ "U8", "U16", "U32", "F8_E4M3", "F8_E4M3FN", "F8_E8M0" }) |code| {
+        if (std.ascii.eqlIgnoreCase(dt, code)) return true;
+    }
+    return false;
+}
+
 fn isShard(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".safetensors");
 }
@@ -106,10 +113,20 @@ fn patchShard(a: std.mem.Allocator, io: std.Io, entry: Dir.Walker.Entry, out: Di
     const tmp = try std.fmt.allocPrintSentinel(mem, "{s}.tune.tmp", .{entry.path}, 0);
     const cloned = try privateCopy(io, src, entry, out, tmp);
     errdefer out.deleteFile(io, tmp) catch {};
-    const dst = try out.openFile(io, tmp, .{ .mode = if (count == 0) .read_only else .read_write, .follow_symlinks = false });
-    defer dst.close(io);
-    const stat = try dst.stat(io);
+    const copy = try out.openFile(io, tmp, .{ .follow_symlinks = false });
+    defer copy.close(io);
+    const stat = try copy.stat(io);
     if (stat.inode == before.inode or stat.nlink != 1 or stat.size != before.size) return error.UnsafeClone;
+    const dst = if (count == 0) copy else blk: {
+        const mode = stat.permissions.toMode();
+        if (mode & 0o200 == 0) try copy.setPermissions(io, .fromMode(mode | 0o200));
+        const writable = try out.openFile(io, tmp, .{ .mode = .read_write, .follow_symlinks = false });
+        errdefer writable.close(io);
+        const reopened = try writable.stat(io);
+        if (reopened.inode != stat.inode or reopened.nlink != 1 or reopened.size != stat.size) return error.UnsafeClone;
+        break :blk writable;
+    };
+    defer if (count != 0) dst.close(io);
     for (list) |t| {
         const p = (patches.get(t.name) orelse continue) orelse return error.InvalidPatch;
         var at: usize = 0;
@@ -132,23 +149,21 @@ pub fn writeTunedPack(a: std.mem.Allocator, io: std.Io, src_pack_dir: []const u8
     var map = PatchMap.init(a);
     defer map.deinit();
     for (patches) |*p| {
-        if (isCode(p.tensor_name)) return error.CodePatchRefused;
+        if (isCode(p.tensor_name) or isCodeDtype(p.dtype)) return error.CodePatchRefused;
         if (try map.fetchPut(p.tensor_name, p) != null) return error.DuplicatePatch;
     }
     const src = try Dir.cwd().openDir(io, src_pack_dir, .{ .iterate = true });
     defer src.close(io);
     const root = try src.realPathFileAlloc(io, ".", a);
     defer a.free(root);
-    const cwd = try Dir.cwd().realPathFileAlloc(io, ".", a);
-    defer a.free(cwd);
-    const resolved = try std.fs.path.resolve(a, &.{ cwd, out_dir });
+    const resolved = try canonicalPath(a, io, out_dir);
     defer a.free(resolved);
-    if (inside(root, resolved)) return error.OverlappingPacks;
-    const out = try pack.openOutputDir(io, out_dir, false);
+    if (overlaps(root, resolved)) return error.OverlappingPacks;
+    const out = try pack.openOutputDir(io, resolved, false);
     defer out.close(io);
     const dest = try out.realPathFileAlloc(io, ".", a);
     defer a.free(dest);
-    if (inside(root, dest)) return error.OverlappingPacks;
+    if (overlaps(root, dest)) return error.OverlappingPacks;
     var walker = try src.walk(a);
     defer walker.deinit();
     var summary = ExportSummary{};
@@ -165,14 +180,46 @@ pub fn writeTunedPack(a: std.mem.Allocator, io: std.Io, src_pack_dir: []const u8
         }
     }
     if (summary.tuned_tensors != patches.len) return error.MissingTensor;
-    const verified = try verify(a, io, src_pack_dir, out_dir, &map);
+    const verified = try verify(a, io, src_pack_dir, resolved, &map);
     summary.code_tensors_verified = verified.code_tensors_identical;
     try shard.writeAtomicSynced(io, out, manifest, manifest_json);
     return summary;
 }
 
+pub fn canonicalPath(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const cwd = try Dir.cwd().realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+    const absolute = if (std.fs.path.isAbsolute(path)) try a.dupe(u8, path) else try std.fs.path.join(a, &.{ cwd, path });
+    defer a.free(absolute);
+    const resolved = try resolveAncestor(a, io, absolute);
+    // Cancelling a missing component can expose another existing symlink.
+    if (std.mem.indexOf(u8, absolute, "/../") == null) return resolved;
+    defer a.free(resolved);
+    return resolveAncestor(a, io, resolved);
+}
+
+fn resolveAncestor(a: std.mem.Allocator, io: std.Io, absolute: []const u8) ![]u8 {
+    var ancestor: []const u8 = absolute;
+    while (true) {
+        const real = Dir.cwd().realPathFileAlloc(io, ancestor, a) catch |err| switch (err) {
+            error.FileNotFound => {
+                ancestor = std.fs.path.dirname(ancestor) orelse return err;
+                continue;
+            },
+            else => return err,
+        };
+        defer a.free(real);
+        const tail = std.mem.trimStart(u8, absolute[ancestor.len..], "/");
+        return std.fs.path.resolve(a, &.{ real, tail });
+    }
+}
+
+pub fn overlaps(left: []const u8, right: []const u8) bool {
+    return inside(left, right) or inside(right, left);
+}
+
 fn inside(root: []const u8, path: []const u8) bool {
-    return std.mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/');
+    return std.mem.startsWith(u8, path, root) and (eql(u8, root, "/") or path.len == root.len or path[root.len] == '/');
 }
 
 pub fn verifyTunedPack(a: std.mem.Allocator, io: std.Io, src_pack_dir: []const u8, tuned_pack_dir: []const u8, tuned_names: []const []const u8) !VerifySummary {
@@ -229,6 +276,7 @@ fn verify(a: std.mem.Allocator, io: std.Io, src_dir: []const u8, out_dir: []cons
         for (try tensors(arena.allocator(), io, left, size)) |t| {
             result.tensors_checked += 1;
             if (names.fetchRemove(t.name)) |match| {
+                if (isCode(t.name) or isCodeDtype(t.dtype)) return error.CodePatchRefused;
                 try compare(io, left, right, buf, pos, t.start, null);
                 if (match.value) |patch| {
                     const bytes = patch.bytes;
@@ -237,7 +285,7 @@ fn verify(a: std.mem.Allocator, io: std.Io, src_dir: []const u8, out_dir: []cons
                 }
                 pos = t.end;
                 result.tuned_tensors += 1;
-            } else if (isCode(t.name) or eql(u8, t.dtype, "U16") or eql(u8, t.dtype, "U32") or eql(u8, t.dtype, "U8") or eql(u8, t.dtype, "F8_E4M3")) {
+            } else if (isCode(t.name) or isCodeDtype(t.dtype)) {
                 result.code_tensors_identical += 1;
             }
         }
@@ -268,6 +316,8 @@ test "tune_host: private clone patch, immutable source, code refusal and single-
     defer dir.close(t.io);
     var builder = @import("pack.zig").ShardBuilder.init(a);
     defer builder.deinit();
+    const codes = [_][]const u8{ "U8", "U16", "U32", "F8_E4M3", "F8_E4M3FN", "F8_E8M0" };
+    for (codes, [_]usize{ 1, 2, 4, 1, 1, 1 }) |dt, width| try builder.add(dt, dt, &.{1}, "1234"[0..width]);
     try builder.add("e.trellis_pm", "U8", &.{8}, "12345678");
     try builder.add("scale", "F16", &.{1}, "ab");
     try builder.flush(t.io, dir, file, &.{});
@@ -275,15 +325,26 @@ test "tune_host: private clone patch, immutable source, code refusal and single-
     var bytes = "xy".*;
     var name = "scale".*;
     var patch = types.OwnedPatch{ .tensor_name = &name, .dtype = "F16", .shape = .{ 1, 0, 0, 0 }, .ndim = 1, .bytes = &bytes };
-    for ([_][]const u8{ "e.trellis", "e.trellis_pm" }) |code| {
+    for ([_][]const u8{ "e.trellis", "e.trellis_pm", "e.TreLLis_PM" }) |code| {
         patch.tensor_name = @constCast(code);
         try t.expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{patch}, "{}"));
     }
     patch.tensor_name = &name;
+    for (codes) |dt| {
+        patch.dtype = dt;
+        try t.expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{patch}, "{}"));
+    }
+    patch.dtype = "F16";
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "src-out", .{}));
+    const original = try dir.openFile(t.io, file, .{});
+    defer original.close(t.io);
+    try original.setPermissions(t.io, .fromMode(0o444));
     const summary = try writeTunedPack(a, t.io, src, out, &.{patch}, "{}");
     try t.expectEqual(1, summary.patched_shards);
     try t.expectEqual(1, summary.cloned_shards);
-    try t.expectEqual(1, summary.code_tensors_verified);
+    try t.expectEqual(1 + codes.len, summary.code_tensors_verified);
+    try t.expectEqual(0o444, (try original.stat(t.io)).permissions.toMode() & 0o777);
+    for (codes) |dt| try t.expectError(error.CodePatchRefused, verifyTunedPack(a, t.io, src, out, &.{ "scale", dt }));
     const before = try dir.readFileAlloc(t.io, file, a, .limited(4096));
     defer a.free(before);
     try t.expect(std.mem.endsWith(u8, before, "12345678ab"));
@@ -295,8 +356,28 @@ test "tune_host: private clone patch, immutable source, code refusal and single-
     try t.expectEqualStrings("{}", provenance);
     try t.expectError(error.MissingTensor, verifyTunedPack(a, t.io, src, out, &.{ "scale", "missing" }));
     const check = try verifyTunedPack(a, t.io, src, out, &.{"scale"});
-    try t.expectEqual(2, check.tensors_checked);
+    try t.expectEqual(2 + codes.len, check.tensors_checked);
     after[after.len - 10] ^= 1;
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src-out/" ++ file, .data = after });
     try t.expectError(error.TensorMismatch, verifyTunedPack(a, t.io, src, out, &.{"scale"}));
+}
+
+test "tune_host: reject aliased output before creating any source subdirectory" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDir(t.io, "src", .default_dir);
+    try tmp.dir.symLink(t.io, "src", "alias", .{});
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try std.fs.path.join(a, &.{ root, "src" });
+    const out = try std.fs.path.join(a, &.{ root, "alias/new/sub" });
+    try t.expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, out, &.{}, "{}"));
+    const indirect = try std.fs.path.join(a, &.{ root, "absent/../alias/new/sub" });
+    try t.expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, indirect, &.{}, "{}"));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "src/new", .{}));
+    try t.expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, root, &.{}, "{}"));
+    try t.expect(inside("/", src));
 }

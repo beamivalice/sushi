@@ -11,7 +11,8 @@ const Config = host.dsv41_config.Config;
 const eng = host.dsv41_engram;
 const st = @import("safetensors.zig");
 const format = @import("sushi_exl3").format;
-const Ops = @import("tune_ops.zig").Ops;
+const tune = @import("tune_ops.zig");
+const Ops = tune.Ops;
 const metal = @import("metal_ctx.zig");
 const Bytes = []const u8;
 const Buf = types.ParamBuf;
@@ -166,29 +167,26 @@ const Bank = struct {
     dense: []const f32 = &.{},
     codes: ?*Tensor = null,
     full_precision: bool = false,
-    cached: ?[]f32 = null,
+    cached: ?[]f16 = null,
     dec: format.Decode = undefined,
     su: Weight = undefined,
     sv: Weight = undefined,
-    fn decode(b: Bank, m: *Model, a: A, g: usize) ![]f32 {
+    fn decode(b: Bank, m: *Model, a: A, g: usize, count: usize) ![]f16 {
         if (b.cached) |inner| return inner;
         const t = b.codes.?;
         const bytes = t.len / b.groups;
         const start = if (t.raw == null) std.Io.Timestamp.now(m.io, .awake) else null;
-        const raw = try t.read(a, m.io, g * bytes, bytes);
+        const raw = try t.read(a, m.io, g * bytes, count * bytes);
         if (start) |then| m.codes_wait_s += elapsed(m.io, then);
         const words = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(raw)));
         const n = t.shape[t.shape.len - 1];
-        const rate = format.kFromPackedDim(n).?;
-        const y = try a.alloc(f32, b.input * b.output);
-        const ot = b.output / 16;
-        const it = b.input / 16;
-        for (0..it) |i| for (0..ot) |j| {
-            const tile = if (t.shape.len == 5) (j / 2 * it + i) * 2 + j % 2 else i * ot + j;
-            var decoded: [256]u16 = undefined;
-            format.decodeTile(words[tile * n ..][0..n], rate, b.dec, &decoded);
-            for (0..16) |r| format.f16BitsSliceToF32(decoded[16 * r ..][0..16], y[(16 * i + r) * b.output + 16 * j ..][0..16]);
-        };
+        const y = try a.alloc(f16, count * b.input * b.output);
+        const bank = tune.Bank{ .experts = count, .it = b.input / 16, .ot = b.output / 16, .n = n, .order = if (t.shape.len == 5) .pair_major else .pack, .window = b.dec.window, .table = b.dec.table };
+        switch (b.dec.codebook) {
+            .pair1 => try m.ops.decodePair1Inner(words, y, bank),
+            .spec1 => try m.ops.decodeSpec1Inner(words, y, bank),
+            else => return error.UnsupportedCodebook,
+        }
         return y;
     }
 };
@@ -239,14 +237,18 @@ const Model = struct {
     scales: ?*Tensor = null,
     biases: *Tensor = undefined,
     bits: usize = 0,
-    teacher: []f32 = undefined,
-    sha: [32]u8 = undefined,
+    teacher: []u16 = &.{},
+    sha: [32]u8 = @splat(0),
+    mode: types.TuneMode = .run,
     final: Weight = undefined,
     head: Bank = undefined,
     tables: std.ArrayList(eng.Table) = .empty,
     hash: eng.Hash = undefined,
     token_map: []u32 = &.{},
     codes_wait_s: f64 = 0,
+    fn executing(m: *const Model) bool {
+        return m.mode == .run or m.mode == .probe;
+    }
     fn alloc(m: *Model) A {
         return m.arena.allocator();
     }
@@ -265,6 +267,7 @@ const Model = struct {
     }
     fn track(m: *Model, w: Weight) !Weight {
         if (w.param != null or w.group != null) {
+            if (m.mode == .write) _ = try w.t.pin(m);
             w.t.shard.tuned = true;
             try m.weights.append(m.alloc(), w);
         }
@@ -274,7 +277,7 @@ const Model = struct {
         const t = try m.tensor(name_);
         if (key[0] == '_') {
             try t.check(if (eq(key, "_")) "BF16" else "F16", shape);
-            _ = try t.pin(m);
+            if (m.executing()) _ = try t.pin(m);
             return .{ .unit = l, .t = t };
         }
         const kind: types.ParamKind = switch (key[0]) {
@@ -288,7 +291,7 @@ const Model = struct {
             .rel_bf16_norm, .add_bf16_router => "BF16",
             else => "F32",
         }, shape);
-        _ = try t.pin(m);
+        if (m.executing()) _ = try t.pin(m);
         const group: types.ParamGroup = switch (key[0]) {
             'b' => .banks,
             'h' => .hc,
@@ -300,18 +303,23 @@ const Model = struct {
     fn dense(m: *Model, name_: Bytes, shape: []const usize) ![]f32 {
         const t = try m.tensor(name_);
         try t.check(t.dt, shape);
-        const y = try m.alloc().alloc(f32, try size(shape));
-        const raw = try t.read(m.a, m.io, 0, t.len);
-        defer if (t.raw == null) m.a.free(@as([]align(4) const u8, @alignCast(raw)));
+        var scale_tensor: ?*Tensor = null;
         if (eq(t.dt, "F8_E4M3") or eq(t.dt, "F8_E4M3FN")) {
             if (shape.len != 2 or !std.mem.endsWith(u8, name_, ".weight")) return error.DtypeMismatch;
             const scales = try m.tensor(try fmt(m.alloc(), "{s}.scale", .{name_[0 .. name_.len - 7]}));
             const cols = (shape[1] + 31) / 32;
             try scales.check("F8_E8M0", &.{ (shape[0] + 31) / 32, cols });
+            scale_tensor = scales;
+        } else if (!eq(t.dt, "BF16") and !eq(t.dt, "F16") and !eq(t.dt, "F32")) return error.DtypeMismatch;
+        if (!m.executing()) return &.{};
+        const y = try m.alloc().alloc(f32, try size(shape));
+        const raw = try t.read(m.a, m.io, 0, t.len);
+        defer if (t.raw == null) m.a.free(@as([]align(4) const u8, @alignCast(raw)));
+        if (scale_tensor) |scales| {
+            const cols = scales.shape[1];
             const s = try scales.pin(m);
             for (y, raw, 0..) |*v, x, i| v.* = fp8(x) * @exp2(fl(s[i / shape[1] / 32 * cols + i % shape[1] / 32]) - 127);
         } else {
-            if (!eq(t.dt, "BF16") and !eq(t.dt, "F16") and !eq(t.dt, "F32")) return error.DtypeMismatch;
             var tmp = t.*;
             tmp.raw = raw;
             for (y, 0..) |*v, i| v.* = tmp.at(i);
@@ -326,7 +334,7 @@ const Model = struct {
             b.codes = t;
             b.dec = m.c.trunk_dec orelse return error.MissingTrunkQuant;
             try validateCodes(b, groups != 1);
-            _ = try t.pin(m);
+            if (m.executing()) _ = try t.pin(m);
             inline for (.{ "suh", "svh" }, 0..) |suffix, i| {
                 const d = if (i == 0) input else output;
                 const w = try m.weight(l, try fmt(a, "{s}.{s}", .{ key, suffix }), try fmt(a, "{s}.{s}", .{ base, suffix }), if (groups == 1) &.{d} else &.{ groups, d });
@@ -376,7 +384,7 @@ const Model = struct {
                     const d = if (j == 0) b.input else b.output;
                     const stored = try m.tensor(try fmt(a, "{s}.{s}", .{ prefix, s }));
                     try stored.check("F16", &.{ group.n, d });
-                    _ = try stored.pin(m);
+                    if (m.executing()) _ = try stored.pin(m);
                     const w = Weight{ .t = stored, .unit = l, .offset = total * d, .first = total, .width = d, .gi = gi };
                     if (j == 0) b.su = w else b.sv = w;
                 }
@@ -410,7 +418,7 @@ const Model = struct {
                 _ = try b.codes.?.pin(m);
             };
             budget.* -= bytes;
-        } else budget.* = 0;
+        }
         return gs.items;
     }
     fn loadLayer(m: *Model, l: usize, budget: *usize) !Layer {
@@ -454,7 +462,7 @@ const Model = struct {
         }
         inline for (.{ "w1", "w2", "w3" }, 0..) |k, i| x.shared[i] = try m.bank(l, "b.shared_" ++ k, "ffn.shared_experts." ++ k, if (i == 1) c.moe_inter else d, if (i == 1) d else c.moe_inter, 1);
         for (c.engram.layers[0..c.engram.n]) |id| if (l == id) {
-            x.en = try m.bank(l, "b.eng_wkv", "engram.wkv", @as(usize, m.hash.cols()) * c.engram.head_dim, 5 * d, 1);
+            x.en = try m.bank(l, "b.eng_wkv", "engram.wkv", @as(usize, c.engram.cols()) * c.engram.head_dim, 5 * d, 1);
             x.qk = try m.dense(try m.name(l, "engram.q_weight"), &.{ 4, d });
             const k = try m.dense(try m.name(l, "engram.k_weight"), &.{ 4, d });
             for (x.qk, k) |*v, u| v.* *= u;
@@ -493,14 +501,14 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
         if (c.ratios[l] != c.ratios[c.latest(l, Config.isKvSource)] or c.ratios[l] != c.ratios[c.latest(l, Config.isIndexSource)] or c.ratios[l] != c.ratios[c.latest(l, Config.isOwner)]) return error.IndexShapeMismatch;
     }
     const m = try a.create(Model);
-    m.* = .{ .a = a, .arena = Arena.init(a), .io = io, .c = c, .mask = cfg.groups, .ops = undefined };
+    m.* = .{ .a = a, .arena = Arena.init(a), .io = io, .c = c, .mode = cfg.mode, .mask = cfg.groups, .ops = undefined };
     const ma = m.alloc();
     {
         errdefer {
             m.arena.deinit();
             a.destroy(m);
         }
-        if (!cfg.force_cpu and cfg.mode != .preflight and cfg.mode != .write) {
+        if (!cfg.force_cpu and m.executing() and !metal.noGpuBackend()) {
             const ctx = try ma.create(metal.Ctx);
             ctx.* = try metal.Ctx.init(a);
             m.ctx = ctx;
@@ -510,17 +518,30 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     }
     errdefer m.destroy();
     m.index = try indexFiles(m, dir, false);
-    var source = try std.Io.Dir.cwd().openDir(io, cfg.source_dir, .{});
-    defer source.close(io);
-    const teacher = try indexFiles(m, source, true);
-    const head = teacher.get("head.weight") orelse return error.MissingTeacherHead;
-    try head.check("BF16", &.{ c.vocab, c.dim });
-    {
-        const bytes = try head.read(a, io, 0, head.len);
-        defer a.free(@as([]align(4) const u8, @alignCast(bytes)));
-        std.crypto.hash.sha2.Sha256.hash(bytes, &m.sha, .{});
-        m.teacher = try ma.alloc(f32, bytes.len / 2);
-        for (m.teacher, std.mem.bytesAsSlice(u16, bytes)) |*v, u| v.* = bf(u);
+    if (cfg.mode != .write) {
+        var source = try std.Io.Dir.cwd().openDir(io, cfg.source_dir, .{});
+        defer source.close(io);
+        const teacher = try indexFiles(m, source, true);
+        const head = teacher.get("head.weight") orelse return error.MissingTeacherHead;
+        try head.check("BF16", &.{ c.vocab, c.dim });
+        const Sha = std.crypto.hash.sha2.Sha256;
+        if (m.executing()) {
+            m.teacher = try ma.alloc(u16, head.len / 2);
+            const bytes = std.mem.sliceAsBytes(m.teacher);
+            try pack.readAllChunked(head.shard.file, io, bytes, head.offset, pack.read_chunk);
+            Sha.hash(bytes, &m.sha, .{});
+        } else {
+            var hash = Sha.init(.{});
+            const buf = try a.alloc(u8, @min(head.len, 1 << 20));
+            defer a.free(buf);
+            var off: usize = 0;
+            while (off < head.len) : (off += buf.len) {
+                const chunk = buf[0..@min(buf.len, head.len - off)];
+                try pack.readAllChunked(head.shard.file, io, chunk, head.offset + off, pack.read_chunk);
+                hash.update(chunk);
+            }
+            hash.final(&m.sha);
+        }
     }
     m.embed = try m.tensor("embed.weight");
     if (m.index.contains("embed.scales") or m.index.contains("embed.biases")) {
@@ -536,21 +557,21 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
         try m.embed.check("U32", &.{ c.vocab, c.dim * m.bits / 32 });
         try s.check("BF16", &.{ c.vocab, s.shape[1] });
         try b.check("BF16", s.shape);
-        _ = try s.pin(m);
-        _ = try b.pin(m);
+        if (m.executing()) _ = try s.pin(m);
+        if (m.executing()) _ = try b.pin(m);
         m.scales = s;
         m.biases = b;
     } else try m.embed.check("BF16", &.{ c.vocab, c.dim });
-    _ = try m.embed.pin(m);
+    if (m.executing()) _ = try m.embed.pin(m);
     const e = c.engram;
-    if (e.n != 0) {
+    if (e.n != 0 and m.executing()) {
         if (e.pad_id >= c.vocab) return error.InvalidConfig;
         m.token_map = try eng.loadTokenMap(ma, cfg.pack_dir, c.vocab, e.compressed_vocab);
         m.hash = try eng.Hash.init(e, m.token_map[e.pad_id]);
         try m.tables.ensureTotalCapacity(ma, e.n);
         for (0..e.n) |i| m.tables.appendAssumeCapacity(try eng.openTable(a, cfg.pack_dir, e.layers[i], e.rows[i], e.head_dim));
     }
-    var budget: usize = if (cfg.resident_codes_gb) |gb| blk: {
+    var budget: usize = if (!m.executing()) 0 else if (cfg.resident_codes_gb) |gb| blk: {
         if (!(gb >= 0 and gb < 0x1p34)) return error.InvalidBudget;
         break :blk @intFromFloat(gb * GiB);
     } else if (m.ctx != null) host.metal.Device.recommendedMaxWorkingSetSize() -| 60 * GiB else 0;
@@ -560,7 +581,7 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     for (m.layers, 0..) |*layer, l| layer.* = try m.loadLayer(l, &budget);
     m.final = try m.weight(c.layers, "n.final", "norm.weight", &.{c.dim});
     m.head = try m.bank(c.layers, "b.head", "head", c.dim, c.vocab, 1);
-    if (m.head.codes != null and cfg.mode != .preflight and cfg.mode != .write) m.head.cached = try m.head.decode(m, ma, 0);
+    if (m.head.codes != null and m.executing()) m.head.cached = try m.head.decode(m, ma, 0, 1);
     return .{ .ptr = m, .vtable = &vtable };
 }
 
@@ -651,40 +672,44 @@ const Tape = struct {
         return t.act(y);
     }
     fn project(t: *Tape, x: V, b: Bank) !V {
-        if (b.groups == 1) return t.linear(x, b, 0);
+        if (b.codes != null or b.groups == 1) return t.linear(x, b, 0, b.groups);
         const n = x.x.len / (b.groups * b.input);
         const y = try t.make(n * b.groups * b.output);
         for (0..b.groups) |g| {
             const part = try t.make(n * b.input);
             for (0..n) |r| @memcpy(part.row(r, b.input).x, x.row(r * b.groups + g, b.input).x);
             try t.record(Interleave{ .full = x, .part = part, .d = b.input, .groups = b.groups, .g = g, .gather = true });
-            const out = try t.linear(part, b, g);
+            const out = try t.linear(part, b, g, 1);
             for (0..n) |r| @memcpy(y.row(r * b.groups + g, b.output).x, out.row(r, b.output).x);
             try t.record(Interleave{ .full = y, .part = out, .d = b.output, .groups = b.groups, .g = g, .gather = false });
         }
         return y;
     }
-    fn linear(t: *Tape, x: V, b: Bank, g: usize) !V {
+    fn linear(t: *Tape, x: V, b: Bank, g: usize, groups: usize) !V {
         const n = x.x.len / b.input;
         const y = try t.make(n * b.output);
         if (b.codes == null) {
             const w = b.dense[g * b.input * b.output ..][0 .. b.input * b.output];
-            try matmul(x.x, w, y.x, n, b.input, b.output, true);
+            try t.m.ops.gemmF32(x.x, w, y.x, n, b.output, b.input, false, true, false);
             try t.record(Dense{ .x = x, .y = y, .w = w, .d = b.input });
         } else {
-            const su = try t.read(b.su, g * b.input, b.input);
-            const sv = try t.read(b.sv, g * b.output, b.output);
+            const su = try t.read(b.su, g * b.input, groups * b.input);
+            const sv = try t.read(b.sv, g * b.output, groups * b.output);
             const z = if (t.grads != null) try t.a.alloc(f32, y.x.len) else null;
             var tmp = Arena.init(t.m.a);
             defer tmp.deinit();
-            const inner = try b.decode(t.m, if (z != null) t.a else tmp.allocator(), g);
-            const narrow = !b.full_precision and !t.m.smooth;
-            if (narrow) {
-                const out = z orelse y.x;
-                try Linear.rounded(t, x.x, inner, su.x, out, b.output, false);
-                for (y.x, out, 0..) |*v, u, i| v.* = u * sv.x[i % b.output];
-            } else try t.m.ops.stqLinearFwd(x.x, inner, su.x, sv.x, y.x, z, n, b.input, b.output);
-            if (z) |saved| try t.record(Linear{ .x = x, .su = su, .sv = sv, .y = y, .z = saved, .inner = inner, .narrow = narrow });
+            const a = if (z != null) t.a else tmp.allocator();
+            const inner = try b.decode(t.m, a, g, groups);
+            const rows = n / groups;
+            var wide: ?[]f32 = null;
+            if (b.full_precision or t.m.smooth) {
+                wide = try a.alloc(f32, inner.len);
+                for (wide.?, inner) |*v, u| v.* = u;
+                try t.m.ops.stqGroupedLinearFwd(x.x, wide.?, su.x, sv.x, y.x, z, rows, groups, b.input, b.output);
+            } else if (groups == 1) {
+                try t.m.ops.stqLinearF16Fwd(x.x, inner, su.x, sv.x, y.x, z, rows, b.input, b.output);
+            } else try t.m.ops.stqGroupedLinearF16Fwd(x.x, inner, su.x, sv.x, y.x, z, rows, groups, b.input, b.output);
+            if (z) |saved| try t.record(Linear{ .x = x, .su = su, .sv = sv, .y = y, .z = saved, .inner = inner, .wide = wide, .groups = groups });
         }
         return y;
     }
@@ -743,9 +768,8 @@ const Dense = struct {
     y: V,
     w: []const f32,
     d: usize,
-    fn back(o: Dense, _: *Tape) !void {
-        const width = o.w.len / o.d;
-        for (o.y.g, 0..) |g, i| axpy(o.x.row(i / width, o.d).g, o.w[i % width * o.d ..][0..o.d], g);
+    fn back(o: Dense, t: *Tape) !void {
+        try t.m.ops.gemmF32(o.y.g, o.w, o.x.g, o.x.x.len / o.d, o.d, o.w.len / o.d, false, false, true);
     }
 };
 const Linear = struct {
@@ -754,33 +778,20 @@ const Linear = struct {
     sv: V,
     y: V,
     z: []f32,
-    inner: []f32,
-    narrow: bool,
-    // The base STQ op is full precision. The other banks round both sides of
-    // the inner product only, keeping Hadamards and scale reductions in f32.
-    fn rounded(t: *Tape, x: []const f32, inner: []const f32, s: []const f32, y: []f32, out: usize, transpose: bool) !void {
-        const n = x.len / s.len;
-        const buf = try t.m.a.alloc(f32, x.len);
-        defer t.m.a.free(buf);
-        for (buf, x, 0..) |*v, u, i| v.* = u * s[i % s.len];
-        try t.m.ops.hadamard128(buf, n, s.len);
-        for (buf) |*v| v.* = half(v.*);
-        try matmul(buf, inner, y, n, s.len, out, transpose);
-        for (y) |*v| v.* = half(v.*);
-        try t.m.ops.hadamard128(y, n, out);
-    }
+    inner: []f16,
+    wide: ?[]f32,
+    groups: usize,
     fn back(o: Linear, t: *Tape) !void {
         const dx = try t.m.a.alloc(f32, o.x.x.len);
         defer t.m.a.free(dx);
-        if (o.narrow) {
-            for (o.y.g, o.z, 0..) |g, z, i| o.sv.g[i % o.sv.x.len] += g * z;
-            try rounded(t, o.y.g, o.inner, o.sv.x, dx, o.su.x.len, true);
-            for (dx, o.x.x, 0..) |*g, x, i| {
-                const j = i % o.su.x.len;
-                o.su.g[j] += g.* * x;
-                g.* *= o.su.x[j];
-            }
-        } else try t.m.ops.stqLinearBwd(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, o.x.x.len / o.su.x.len, o.su.x.len, o.sv.x.len);
+        const rows = dx.len / o.su.x.len;
+        const d = o.su.x.len / o.groups;
+        const n = o.sv.x.len / o.groups;
+        if (o.wide) |wide| {
+            try t.m.ops.stqGroupedLinearBwd(o.x.x, o.z, wide, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, o.groups, d, n);
+        } else if (o.groups == 1) {
+            try t.m.ops.stqLinearF16Bwd(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, d, n);
+        } else try t.m.ops.stqGroupedLinearF16Bwd(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, o.groups, d, n);
         axpy(o.x.g, dx, 1);
     }
 };
@@ -855,12 +866,14 @@ const Mix = struct {
     x: V,
     sc: V,
     base: V,
-    matrix: []const f32,
+    projected: V,
     y: V,
     pre: V,
     fn run(t: *Tape, x: V, h: HC) !Mix {
-        const n = x.x.len / (4 * t.m.c.dim);
-        const o = Mix{ .x = x, .sc = try t.read(h.scale, 0, 3), .base = try t.read(h.base, 0, 24), .matrix = h.matrix, .y = try t.make(n * 24), .pre = try t.make(n * 4) };
+        const d = 4 * t.m.c.dim;
+        const n = x.x.len / d;
+        const projected = try t.project(x, .{ .dense = h.matrix, .input = d, .output = 24, .groups = 1 });
+        const o = Mix{ .x = x, .sc = try t.read(h.scale, 0, 3), .base = try t.read(h.base, 0, 24), .projected = projected, .y = try t.make(n * 24), .pre = try t.make(n * 4) };
         o.apply(t.m.c, false);
         try t.record(o);
         return o;
@@ -879,7 +892,7 @@ const Mix = struct {
             const y = o.y.row(r, 24);
             var raw: [24]f32 = undefined;
             for (&raw, 0..) |*v, i| {
-                v.* = dot(x.x, o.matrix[i * d ..][0..d]) * inv;
+                v.* = o.projected.x[r * 24 + i] * inv;
                 const a = v.* * o.sc.x[@min(i / 4, 2)] + o.base.x[i];
                 if (i < 4) {
                     o.pre.x[4 * r + i] = sigmoid(a) + c.hc_eps;
@@ -924,7 +937,7 @@ const Mix = struct {
                 o.base.g[i] += v;
                 o.sc.g[j] += v * u;
                 const ds = v * o.sc.x[j];
-                axpy(x.g, o.matrix[i * d ..][0..d], ds * inv);
+                o.projected.g[r * 24 + i] = ds * inv;
                 dr += ds * u;
             }
             axpy(x.g, x.x, -dr * inv * inv / fl(d));
@@ -981,42 +994,6 @@ const Gate = struct {
     }
 };
 
-const Quant = enum { kv, index, compressed };
-fn e4m3(x: f32) f32 {
-    const mag = @min(@abs(x), 448);
-    const step = @exp2(@max(-9, @floor(@log2(mag)) - 3));
-    const q = mag / step;
-    const lo = @floor(q);
-    const r = if (q - lo == 0.5 and @mod(lo, 2) == 0) lo else @round(q);
-    return if (x < 0) -r * step else r * step;
-}
-fn qat(x: []f32, kind: Quant) void {
-    const width: usize = if (kind == .compressed) 16 else 32;
-    var start: usize = 0;
-    while (start < x.len) : (start += width) {
-        const row = x[start..][0..width];
-        var mx: f32 = 0;
-        for (row) |v| mx = @max(mx, @abs(v));
-        const s = switch (kind) {
-            .kv => @exp2(@ceil(@log2(@max(mx, 1e-4) / 448))),
-            .index => @exp2(@ceil(@log2(@max(mx, 6 * 0x1p-126) / 6))),
-            .compressed => e4m3(@max(mx, 6 * 0x1p-9) / 6),
-        };
-        for (row) |*v| {
-            const u = v.* / s;
-            if (kind == .kv) {
-                v.* = e4m3(u) * s;
-                continue;
-            }
-            const grid = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
-            var i: usize = 0;
-            for ([_]f32{ 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5 }, 0..) |mid, j| if (@abs(u) > mid or (@abs(u) == mid and j % 2 == 1)) {
-                i += 1;
-            };
-            v.* = if (u < 0) -grid[i] * s else grid[i] * s;
-        }
-    }
-}
 const Rope = struct {
     x: V,
     y: V,
@@ -1028,24 +1005,23 @@ const Rope = struct {
     compressed: bool,
     fn run(t: *Tape, x: V, heads: usize, d: usize, len: usize, stride: usize, inverse: bool, compressed: bool) !V {
         const o = Rope{ .x = x, .y = try t.make(x.x.len), .heads = heads, .d = d, .len = len, .stride = stride, .inverse = inverse, .compressed = compressed };
-        o.apply(t.m.c, false);
+        try o.apply(t, false);
         try t.record(o);
         return t.act(o.y);
     }
     fn back(o: Rope, t: *Tape) !void {
-        o.apply(t.m.c, true);
+        try o.apply(t, true);
     }
-    fn apply(o: Rope, c: Config, reverse: bool) void {
+    fn apply(o: Rope, t: *Tape, reverse: bool) !void {
+        const c = t.m.c;
         const base = if (o.compressed) c.compress_rope_theta else c.rope_theta;
         const rd: f64 = @floatFromInt(c.rope_dim);
         const orig: f64 = @floatFromInt(c.yarn_orig);
-        const start = o.d - c.rope_dim;
-        const rows = o.x.x.len / o.d;
-        for (0..rows) |r| {
-            const x = o.x.row(r, o.d);
-            const y = o.y.row(r, o.d);
-            if (reverse) axpy(x.g[0..start], y.g[0..start], 1) else @memcpy(y.x[0..start], x.x[0..start]);
-        }
+        const pairs = c.rope_dim / 2;
+        const cs = try t.m.a.alloc(f32, o.len * pairs);
+        defer t.m.a.free(cs);
+        const sn = try t.m.a.alloc(f32, cs.len);
+        defer t.m.a.free(sn);
         for (0..c.rope_dim / 2) |j| {
             const jf: f64 = @floatFromInt(j);
             var freq = std.math.pow(f64, base, -2 * jf / rd);
@@ -1055,25 +1031,16 @@ const Rope = struct {
                 const ramp = std.math.clamp((jf - lo) / @max(hi - lo, 1e-3), 0, 1);
                 freq *= 1 - ramp + ramp / c.yarn_factor;
             }
-            for (0..rows / o.heads) |r| {
-                const angle: f32 = @floatCast(freq * @as(f64, @floatFromInt(r % o.len * o.stride)));
-                const cs = @cos(angle);
-                const sn = if (o.inverse != reverse) -@sin(angle) else @sin(angle);
-                for (0..o.heads) |h| {
-                    const i = (r * o.heads + h) * o.d + start + 2 * j;
-                    const src = if (reverse) o.y.g else o.x.x;
-                    const u = src[i] * cs - src[i + 1] * sn;
-                    const v = src[i] * sn + src[i + 1] * cs;
-                    if (reverse) {
-                        o.x.g[i] += u;
-                        o.x.g[i + 1] += v;
-                    } else {
-                        o.y.x[i] = u;
-                        o.y.x[i + 1] = v;
-                    }
-                }
+            for (0..o.len) |r| {
+                const angle: f32 = @floatCast(freq * @as(f64, @floatFromInt(r * o.stride)));
+                cs[r * pairs + j] = @cos(angle);
+                sn[r * pairs + j] = @sin(angle);
             }
         }
+        const dst = if (reverse) o.y.g else o.y.x;
+        if (!reverse) @memcpy(dst, o.x.x);
+        try t.m.ops.ropeRotate(dst, cs, sn, o.heads, o.d, c.rope_dim, o.inverse != reverse);
+        if (reverse) axpy(o.x.g, dst, 1);
     }
 };
 const Compress = struct {
@@ -1159,12 +1126,12 @@ fn select(t: *Tape, b: *Batch, l: usize, x: V, qr: V, lat: V) !void {
     if (c.isOwner(l)) {
         const key = try t.norm(t.act(try t.project(lat, layer.ik)), layer.ikn);
         const k = try Rope.run(t, key, 1, d, n, r, false, true);
-        qat(k.x, .index);
+        try t.m.ops.fp4Round(k.x, 32, false);
         b.keys = try b.a.dupe(f32, k.x);
     }
     if (b.keys.len != rows / b.len * n * d) return error.IndexShapeMismatch;
     const qi = try Rope.run(t, t.act(try t.project(qr, layer.iq)), h, d, b.len, 1, false, true);
-    qat(qi.x, .index);
+    try t.m.ops.fp4Round(qi.x, 32, false);
     const w = t.act(try t.project(x, layer.ip));
     const scale_ = 1 / @sqrt(fl(d * h));
     const k = @min(n, c.index_topk);
@@ -1235,16 +1202,30 @@ const Attention = struct {
         const factor = 1 / @sqrt(fl(d));
         const keys = try t.a.alloc(V, @min(o.len, c.window) + k);
         const probs = try t.a.alloc(f32, keys.len + 1);
+        const indices = try t.m.a.alloc(i32, @min(rows, Q_CHUNK) * k);
+        defer t.m.a.free(indices);
+        var scratch = Arena.init(t.m.a);
+        defer scratch.deinit();
+        const sparse = try V.make(scratch.allocator(), indices.len * d, reverse);
         var start: usize = 0;
         while (start < rows) : (start += Q_CHUNK) {
-            for (start..@min(rows, start + Q_CHUNK)) |i| {
+            const end = @min(rows, start + Q_CHUNK);
+            const ids = indices[0 .. (end - start) * k];
+            const chunk = sparse.sub(0, ids.len * d);
+            if (k != 0) {
+                for (ids, o.sel[start * k .. end * k], 0..) |*dst, id, j| {
+                    if (id >= 0 and id >= n) return error.IndexShapeMismatch;
+                    dst.* = if (id < 0) -1 else @intCast((start + j / k) / o.len * n + @as(usize, @intCast(id)));
+                }
+                try t.m.ops.gatherRows(o.ckv.x, ids, chunk.x, d);
+                @memset(chunk.g, 0);
+            }
+            for (start..end) |i| {
                 var count = @min(i % o.len + 1, c.window);
                 for (0..count) |j| keys[j] = o.kv.row(i + 1 - count + j, d);
-                for (o.sel[i * k ..][0..k]) |id| {
+                for (o.sel[i * k ..][0..k], 0..) |id, j| {
                     if (id < 0) continue;
-                    const j: usize = @intCast(id);
-                    if (j >= n) return error.IndexShapeMismatch;
-                    keys[count] = o.ckv.row(i / o.len * n + j, d);
+                    keys[count] = chunk.row((i - start) * k + j, d);
                     count += 1;
                 }
                 for (0..c.heads) |h| {
@@ -1269,6 +1250,7 @@ const Attention = struct {
                     }
                 }
             }
+            if (reverse and k != 0) try t.m.ops.scatterAddRows(chunk.g, ids, o.ckv.g, d);
         }
     }
 };
@@ -1280,7 +1262,7 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
     const qr = try t.norm(t.act(try t.project(x, layer.qa)), layer.qn);
     const q = try Rope.run(t, t.act(try t.project(qr, layer.qb)), c.heads, d, b.len, 1, false, r != 0);
     const kv = try Rope.run(t, try t.norm(t.act(try t.project(x, layer.kv)), layer.kn), 1, d, b.len, 1, false, r != 0);
-    if (!t.m.smooth) qat(kv.x, .kv);
+    if (!t.m.smooth) try t.m.ops.fp8Round(kv.x, 32);
     var ckv: V = .{};
     var sel: []i32 = &.{};
     if (r != 0 and b.len >= r) {
@@ -1290,7 +1272,7 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
         if (src == l) {
             lat = try Compress.run(t, x, layer, b.len, r);
             ckv = try Rope.run(t, lat, 1, d, b.len / r, r, false, true);
-            if (!t.m.smooth) qat(ckv.x, .compressed);
+            if (!t.m.smooth) try t.m.ops.fp4Round(ckv.x, 16, true);
             if (t.grads == null) saved.ckv = try ckv.copy(b.a) else if (saved.ckv.g.len != 0) {
                 axpy(ckv.g, saved.ckv.g, 1);
                 saved.ckv.g = &.{};
@@ -1305,9 +1287,108 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
     const sink = try t.read(layer.sink, 0, c.heads);
     const out = try Attention.run(t, q, kv, ckv, sink, sel, b.len);
     const rotated = try Rope.run(t, out, c.heads, d, b.len, 1, true, r != 0);
-    if (!t.m.smooth) qat(rotated.x, .kv);
+    if (!t.m.smooth) try t.m.ops.fp8Round(rotated.x, 32);
     return t.act(try t.project(t.act(try t.project(rotated, layer.oa)), layer.ob));
 }
+
+const ExpertScale = struct {
+    w: Weight,
+    offset: usize,
+    fold: tune.Fold,
+    v: V,
+
+    fn read(t: *Tape, w: Weight, first: usize, count: usize) !V {
+        const offset = first * w.width;
+        const base = try t.a.alloc(f32, count * w.width);
+        for (base, offset..) |*v, i| v.* = w.t.at(i);
+        const ids = try t.a.alloc(u32, count);
+        @memset(ids, if (w.group != null) @intCast(w.gi) else 0);
+        const start = w.unit * t.m.c.experts + w.first + first;
+        const fold = tune.Fold{
+            .base = base,
+            .delta = if (w.param) |p| t.p[p].data[w.offset + offset ..][0..base.len] else null,
+            .scales = if (w.group) |p| t.p[p].data else &.{1},
+            .keep = t.m.keep[start..][0..count],
+            .ids = ids,
+        };
+        const v = try t.make(base.len);
+        try t.m.ops.foldGroupScales(fold, v.x);
+        if (w.param != null or w.group != null) try t.record(ExpertScale{ .w = w, .offset = w.offset + offset, .fold = fold, .v = v });
+        return v;
+    }
+
+    fn back(o: ExpertScale, t: *Tape) !void {
+        const dd = try t.a.alloc(f32, if (o.w.param != null) o.v.g.len else 0);
+        const ds = try t.a.alloc(f32, o.fold.scales.len);
+        try t.m.ops.expertGradFold(o.fold, o.v.g, dd, ds);
+        if (o.w.param) |p| axpy(t.grads.?[p].data[o.offset..][0..dd.len], dd, 1);
+        if (o.w.group) |p| axpy(t.grads.?[p].data, ds, 1);
+    }
+};
+
+const ExpertLinear = struct {
+    starts: []const u32,
+    inner: []f16,
+    x: V,
+    y: V,
+    su: V,
+    sv: V,
+    z: []f32,
+
+    fn run(t: *Tape, x: V, b: Bank, first: usize, starts: []const u32) !V {
+        const count = starts.len - 1;
+        if (count == 1) return t.linear(x, b, first, 1);
+        const su = try ExpertScale.read(t, b.su, first, count);
+        const sv = try ExpertScale.read(t, b.sv, first, count);
+        const y = try t.make(@as(usize, starts[count]) * b.output);
+        const o = ExpertLinear{ .starts = starts, .inner = try b.decode(t.m, t.a, first, count), .su = su, .sv = sv, .x = x, .y = y, .z = if (t.grads != null) try t.a.alloc(f32, y.x.len) else y.x };
+        try o.multiply(t, false);
+        try t.record(o);
+        return y;
+    }
+
+    fn back(o: ExpertLinear, t: *Tape) !void {
+        try o.multiply(t, true);
+    }
+
+    fn multiply(o: ExpertLinear, t: *Tape, reverse: bool) !void {
+        const left = if (reverse) o.sv else o.su;
+        const right = if (reverse) o.su else o.sv;
+        const src = if (reverse) o.y.g else o.x.x;
+        const count = o.starts.len - 1;
+        const k = left.x.len / count;
+        const n = right.x.len / count;
+        const rows = src.len / k;
+        var tmp = Arena.init(t.m.a);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        const buf = try a.alloc(f32, src.len);
+        for (0..count) |e| for (o.starts[e]..o.starts[e + 1]) |r| {
+            for (0..k) |j| {
+                const i = r * k + j;
+                buf[i] = src[i] * left.x[e * k + j];
+                if (reverse) left.g[e * k + j] += src[i] * o.z[i];
+            }
+        };
+        try t.m.ops.hadamard128(buf, rows, k);
+        const narrow = try a.alloc(f16, src.len);
+        for (narrow, buf) |*v, x| v.* = @floatCast(x);
+        const z = if (reverse) try a.alloc(f32, rows * n) else o.z;
+        try t.m.ops.groupedGemmF16(narrow, o.inner, o.starts, z, k, n, reverse);
+        for (z) |*v| v.* = half(v.*);
+        try t.m.ops.hadamard128(z, rows, n);
+        for (0..count) |e| for (o.starts[e]..o.starts[e + 1]) |r| {
+            for (0..n) |j| {
+                const i = r * n + j;
+                const v = z[i] * right.x[e * n + j];
+                if (reverse) {
+                    right.g[e * n + j] += z[i] * o.x.x[i];
+                    o.x.g[i] += v;
+                } else o.y.x[i] = v;
+            }
+        };
+    }
+};
 
 const Routed = struct {
     x: V,
@@ -1315,6 +1396,7 @@ const Routed = struct {
     w: V,
     ids: []usize,
     router: V,
+    logits: []f32,
     scores: []f32,
     layer: usize,
     fn run(t: *Tape, b: *Batch, l: usize, x: V) !V {
@@ -1323,13 +1405,14 @@ const Routed = struct {
         const n = x.x.len / c.dim;
         const e: usize = c.experts;
         const k: usize = c.top_k;
-        const o = Routed{ .x = x, .y = try t.make(x.x.len), .w = try t.make(n * k), .ids = try t.a.alloc(usize, n * k), .router = try t.read(layer.router, 0, e * c.dim), .scores = try t.a.alloc(f32, n * k), .layer = l };
+        const o = Routed{ .x = x, .y = try t.make(x.x.len), .w = try t.make(n * k), .ids = try t.a.alloc(usize, n * k), .logits = try t.a.alloc(f32, n * e), .router = try t.read(layer.router, 0, e * c.dim), .scores = try t.a.alloc(f32, n * k), .layer = l };
+        try t.m.ops.gemmF32(x.x, o.router.x, o.logits, n, e, c.dim, false, true, false);
         const scores = try t.a.alloc(f32, e);
         const biased = try t.a.alloc(f32, e);
         const order = try t.a.alloc(usize, e);
         for (0..n) |i| {
             for (0..e) |j| {
-                const z = dot(x.row(i, c.dim).x, o.router.row(j, c.dim).x);
+                const z = o.logits[i * e + j];
                 scores[j] = @sqrt(@max(z, 0) + std.math.log1p(@exp(-@abs(z))));
                 biased[j] = scores[j] + layer.bias[j];
             }
@@ -1371,8 +1454,10 @@ const Routed = struct {
         try o.experts(t, true);
         const c = t.m.c;
         const k: usize = c.top_k;
-        for (0..o.x.x.len / c.dim) |i| {
-            const x = o.x.row(i, c.dim);
+        const n = o.x.x.len / c.dim;
+        const e: usize = c.experts;
+        const dz = try zeros(t.a, n * e);
+        for (0..n) |i| {
             const w = o.w.row(i, k);
             var sum: f32 = 1e-20;
             for (o.scores[i * k ..][0..k]) |s| sum += s;
@@ -1380,56 +1465,82 @@ const Routed = struct {
             for (0..k) |u| {
                 const s = o.scores[i * k + u];
                 if (s == 0) continue;
-                const r = o.router.row(o.ids[i * k + u], c.dim);
-                const dz = (c.route_scale * w.g[u] - center) / sum * sigmoid(dot(x.x, r.x)) / (2 * s);
-                axpy(x.g, r.x, dz);
-                axpy(r.g, x.x, dz);
+                const j = i * e + o.ids[i * k + u];
+                dz[j] = (c.route_scale * w.g[u] - center) / sum * sigmoid(o.logits[j]) / (2 * s);
             }
         }
+        try t.m.ops.gemmF32(dz, o.router.x, o.x.g, n, c.dim, e, false, false, true);
+        try t.m.ops.gemmF32(dz, o.x.x, o.router.g, e, c.dim, n, true, false, true);
     }
     fn experts(o: Routed, t: *Tape, reverse: bool) !void {
         const c = t.m.c;
         const d = c.dim;
         const k = c.top_k;
         const slots = try t.a.alloc(usize, o.ids.len);
-        for (t.m.layers[o.layer].groups) |group| for (0..group.n) |e| {
-            var n: usize = 0;
-            for (o.ids, 0..) |id, i| if (id == group.first + e) {
-                slots[n] = i;
-                n += 1;
-            };
-            var start: usize = 0;
-            while (start < n) : (start += 4096) {
-                var tmp = Arena.init(t.m.a);
-                defer tmp.deinit();
-                var sub = Tape{ .a = tmp.allocator(), .m = t.m, .p = t.p, .grads = if (reverse) t.grads else null };
-                const idx = slots[start..@min(start + 4096, n)];
-                const x = try sub.make(idx.len * d);
-                for (idx, 0..) |slot, i| @memcpy(x.row(i, d).x, o.x.row(slot / k, d).x);
-                const mid = try sub.swiglu(try sub.linear(x, group.banks[0], e), try sub.linear(x, group.banks[1], e));
-                const weighted = try sub.make(mid.x.len);
-                for (idx, 0..) |slot, i| axpy(weighted.row(i, c.moe_inter).x, mid.row(i, c.moe_inter).x, o.w.x[slot]);
-                const boundary = sub.pulls.items.len;
-                const y = try sub.linear(weighted, group.banks[2], e);
-                if (!reverse) {
-                    for (idx, 0..) |slot, i| axpy(o.y.row(slot / k, d).x, y.row(i, d).x, 1);
+        const offsets = try t.a.alloc(usize, @as(usize, c.experts) + 1);
+        @memset(offsets, 0);
+        for (o.ids) |id| offsets[id] += 1;
+        for (1..offsets.len) |i| offsets[i] += offsets[i - 1];
+        var pos = o.ids.len;
+        while (pos != 0) {
+            pos -= 1;
+            const id = o.ids[pos];
+            offsets[id] -= 1;
+            slots[offsets[id]] = pos;
+        }
+        // Bound decoded weights separately from activations. Only coalesce
+        // consecutive active experts within the same rate group.
+        for (t.m.layers[o.layer].groups) |group| {
+            var first = group.first;
+            while (first < group.first + group.n) {
+                if (offsets[first] == offsets[first + 1]) {
+                    first += 1;
                     continue;
                 }
-                for (idx, 0..) |slot, i| @memcpy(y.row(i, d).g, o.y.row(slot / k, d).g);
-                while (sub.pulls.items.len > boundary) {
-                    const p = sub.pulls.pop().?;
-                    try p.run(p.ctx, &sub);
+                var end = first + 1;
+                while (!t.m.smooth and end < group.first + group.n and end - first < 8 and offsets[end + 1] > offsets[end] and offsets[end + 1] - offsets[first] <= 4096) end += 1;
+                var start = offsets[first];
+                while (start < offsets[end]) : (start += 4096) {
+                    const stop = @min(start + 4096, offsets[end]);
+                    const idx = slots[start..stop];
+                    var seg: [9]u32 = undefined;
+                    const starts = seg[0 .. end - first + 1];
+                    starts[0] = 0;
+                    for (starts[1..], first + 1..) |*v, i| v.* = @intCast(@min(stop, offsets[i]) - start);
+                    const e = first - group.first;
+                    var tmp = Arena.init(t.m.a);
+                    defer tmp.deinit();
+                    var sub = Tape{ .a = tmp.allocator(), .m = t.m, .p = t.p, .grads = if (reverse) t.grads else null };
+                    const sel = try sub.a.alloc(i32, idx.len);
+                    for (sel, idx) |*v, slot| v.* = @intCast(slot / k);
+                    const x = try sub.make(idx.len * d);
+                    try t.m.ops.gatherRows(o.x.x, sel, x.x, d);
+                    const mid = try sub.swiglu(try ExpertLinear.run(&sub, x, group.banks[0], e, starts), try ExpertLinear.run(&sub, x, group.banks[1], e, starts));
+                    const weighted = try sub.make(mid.x.len);
+                    for (idx, 0..) |slot, i| axpy(weighted.row(i, c.moe_inter).x, mid.row(i, c.moe_inter).x, o.w.x[slot]);
+                    const boundary = sub.pulls.items.len;
+                    const y = try ExpertLinear.run(&sub, weighted, group.banks[2], e, starts);
+                    if (!reverse) {
+                        try t.m.ops.scatterAddRows(y.x, sel, o.y.x, d);
+                        continue;
+                    }
+                    try t.m.ops.gatherRows(o.y.g, sel, y.g, d);
+                    while (sub.pulls.items.len > boundary) {
+                        const p = sub.pulls.pop().?;
+                        try p.run(p.ctx, &sub);
+                    }
+                    for (idx, 0..) |slot, i| {
+                        const v = mid.row(i, c.moe_inter);
+                        const g = weighted.row(i, c.moe_inter).g;
+                        o.w.g[slot] += dot(g, v.x);
+                        axpy(v.g, g, o.w.x[slot]);
+                    }
+                    try sub.reverse();
+                    try t.m.ops.scatterAddRows(x.g, sel, o.x.g, d);
                 }
-                for (idx, 0..) |slot, i| {
-                    const v = mid.row(i, c.moe_inter);
-                    const g = weighted.row(i, c.moe_inter).g;
-                    o.w.g[slot] += dot(g, v.x);
-                    axpy(v.g, g, o.w.x[slot]);
-                }
-                try sub.reverse();
-                for (idx, 0..) |slot, i| axpy(o.x.row(slot / k, d).g, x.row(i, d).g, 1);
+                first = end;
             }
-        };
+        }
     }
 };
 fn block(t: *Tape, b: *Batch, l: usize, s: Stream) !Stream {
@@ -1461,7 +1572,7 @@ fn embed(m: *Model, b: *Batch, ids: []const u32) !Stream {
         s.pre.x[4 * i] = 1;
     }
     const e = m.c.engram;
-    if (e.n != 0) {
+    if (e.n != 0 and m.executing()) {
         const cols: usize = m.hash.cols();
         const stride = cols * e.n;
         const hashes = try b.a.alloc(u32, ids.len * stride);
@@ -1482,12 +1593,6 @@ fn embed(m: *Model, b: *Batch, ids: []const u32) !Stream {
     return s;
 }
 
-fn matmul(x: []const f32, w: []const f32, y: []f32, rows: usize, input: usize, output: usize, transpose: bool) !void {
-    const n = std.math.cast(c_int, rows) orelse return error.ShapeMismatch;
-    const d = std.math.cast(c_int, input) orelse return error.ShapeMismatch;
-    const k = std.math.cast(c_int, output) orelse return error.ShapeMismatch;
-    @import("gptq.zig").cblas_sgemm(101, 111, if (transpose) 112 else 111, n, k, d, 1, x.ptr, d, w.ptr, if (transpose) d else k, 0, y.ptr, k);
-}
 fn headLoss(m: *Model, p: []const Buf, s: Stream, batch: types.BatchView, chunk: usize, grads: ?[]Buf) !f64 {
     const d: usize = m.c.dim;
     const vocab: usize = m.c.vocab;
@@ -1505,7 +1610,7 @@ fn headLoss(m: *Model, p: []const Buf, s: Stream, batch: types.BatchView, chunk:
         const target = try t.a.alloc(f32, len * vocab);
         const top = try t.a.alloc(f32, len * d);
         for (top, batch.teacher_top_bf16[start * d ..][0 .. len * d]) |*v, u| v.* = bf(u);
-        try matmul(top, m.teacher, target, len, d, vocab, true);
+        try m.ops.gemmBf16ToF32(top, m.teacher, target, len, vocab, d, true);
         sum += try m.ops.klLossAndDLogits(y.x, target, len, vocab, fl(n), @floatFromInt(n));
         if (grads != null) {
             @memcpy(y.g, y.x);
@@ -1518,16 +1623,18 @@ fn validate(m: *Model, p: []const Buf) !void {
     if (p.len != m.specs.items.len) return error.ShapeMismatch;
     for (p, m.specs.items) |v, s| if (v.data.len != s.numel) return error.ShapeMismatch;
 }
-fn unscale(m: *Model, grads: []Buf, unit: usize, denom: f32) !void {
+fn unscale(m: *Model, grads: []Buf, unit: usize, denom: f64) void {
     for (m.specs.items, grads) |s, g| if (s.unit_idx == unit) {
-        scale(g.data, 1 / denom);
-        for (g.data) |v| if (!std.math.isFinite(v)) return error.NonFiniteGradient;
+        if (!std.math.isFinite(denom) or denom == 0) {
+            @memset(g.data, std.math.nan(f32));
+        } else for (g.data) |*v| v.* = @floatCast(@as(f64, v.*) / denom);
     };
 }
 fn elapsed(io: std.Io, then: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(then.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) * 1e-9;
 }
 fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, target: f32, grads: ?[]Buf, counts: ?[]u64) !types.GradStepResult {
+    if (!m.executing()) return error.InvalidMode;
     const n = batch.tokens.len;
     const d: usize = m.c.dim;
     if (chunk == 0 or n == 0 or batch.seq_len == 0 or batch.hidden_dim != d or try std.math.mul(usize, batch.batch_size, batch.seq_len) != n or try std.math.mul(usize, n, d) != batch.teacher_top_bf16.len) return error.InvalidBatch;
@@ -1571,13 +1678,13 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
     stage.head_s = elapsed(m.io, then);
     then = std.Io.Timestamp.now(m.io, .awake);
     if (grads) |g| {
-        var divisor = fl(n);
-        try unscale(m, g, m.c.layers, divisor);
+        var divisor: f64 = @floatFromInt(n);
+        unscale(m, g, m.c.layers, divisor);
         var l: usize = m.c.layers;
         while (l > 0) {
             l -= 1;
             const ratio = m.ops.rescaledCotangent(s.x.g, target);
-            divisor *= ratio;
+            divisor *= @as(f64, ratio);
             scale(s.pre.g, ratio);
             for (b.saved[0 .. l + 1]) |saved| scale(saved.ckv.g, ratio);
             var tmp = Arena.init(m.a);
@@ -1594,7 +1701,7 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
             @memcpy(out.x.g, s.x.g);
             @memcpy(out.pre.g, s.pre.g);
             try t.reverse();
-            try unscale(m, g, l, divisor);
+            unscale(m, g, l, divisor);
             @memcpy(s.x.g, input.x.g);
             @memcpy(s.pre.g, input.pre.g);
         }
@@ -1695,6 +1802,7 @@ fn buildStoredPatches(ptr: *anyopaque, a: A, p: []const Buf) ![]types.OwnedPatch
         for (patches.items) |*patch| patch.deinit(a);
         patches.deinit(a);
     }
+    if (m.mode == .preflight) return error.InvalidMode;
     for (m.weights.items) |w| {
         const t = w.t;
         const dt: Bytes = if (eq(t.dt, "F16")) "F16" else if (eq(t.dt, "BF16")) "BF16" else if (eq(t.dt, "F32")) "F32" else return error.DtypeMismatch;
@@ -1756,6 +1864,7 @@ const Tiny = struct {
     a: A,
     sb: pack.ShardBuilder,
     shared: bool = false,
+    smaller_second: bool = false,
     entries: std.ArrayList(pack.IndexEntry) = .empty,
     rng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(42),
     fn add(t: *Tiny, name: []const u8, dt: []const u8, shape: []const usize, base: f32, spread: f32) !void {
@@ -1772,7 +1881,8 @@ const Tiny = struct {
         t.entries.appendAssumeCapacity(.{ .tensor = try t.a.dupe(u8, name), .file = try t.a.dupe(u8, "tiny.safetensors") });
     }
     fn bank(t: *Tiny, name: []const u8, expert: bool) !void {
-        try t.add(try fmt(t.a, "{s}.{s}", .{ name, if (expert) "trellis_pm" else "trellis" }), "U16", if (expert) &.{ 2, 4, 8, 2, 64 } else &.{ 8, 8, 64 }, 0, 0);
+        const words: usize = if (t.smaller_second and std.mem.startsWith(u8, name, "model.layers.1.")) 48 else 64;
+        try t.add(try fmt(t.a, "{s}.{s}", .{ name, if (expert) "trellis_pm" else "trellis" }), "U16", if (expert) &.{ 2, 4, 8, 2, words } else &.{ 8, 8, 64 }, 0, 0);
         for ([_][]const u8{ "suh", "svh" }) |s| try t.add(try fmt(t.a, "{s}.{s}", .{ name, s }), "F16", if (expert) &.{ 2, 128 } else &.{128}, 0.25, 0.04);
     }
     fn write(t: *Tiny, dir: std.Io.Dir) !void {
@@ -1857,6 +1967,31 @@ const Tiny = struct {
     }
 };
 
+// A one-row grouped projection and two one-token expert segments have the same layout.
+fn checkGrouped(m: *Model, params: []Buf, grads: []Buf) !void {
+    var arena = Arena.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bank = m.layers[0].groups[1].banks[2];
+    const reference = try initParams(m, a);
+    var grouped = Tape{ .a = a, .m = m, .p = params, .grads = reference };
+    var routed = Tape{ .a = a, .m = m, .p = params, .grads = grads };
+    const x = try grouped.make(2 * bank.input);
+    for (x.x, 0..) |*v, i| v.* = @sin(fl(i));
+    const other = V{ .x = x.x, .g = try zeros(a, x.x.len) };
+    const y = try grouped.project(x, bank);
+    const z = try ExpertLinear.run(&routed, other, bank, 0, &.{ 0, 1, 2 });
+    try testing.expectEqualSlices(f32, y.x, z.x);
+    @memset(y.g, 1);
+    @memset(z.g, 1);
+    try grouped.reverse();
+    try routed.reverse();
+    try testing.expectEqualSlices(f32, x.g, other.g);
+    for ([_]usize{ bank.su.param.?, bank.sv.param.?, bank.sv.group.? }) |i| {
+        for (reference[i].data, grads[i].data) |u, v| try testing.expectApproxEqAbs(u, v, 1e-5);
+    }
+}
+
 test "tune_host: DSv4.1 checkpointed KL, routing, finite differences and stored folds" {
     const a = testing.allocator;
     var td = testing.tmpDir(.{});
@@ -1884,6 +2019,7 @@ test "tune_host: DSv4.1 checkpointed KL, routing, finite differences and stored 
     defer types.freeParamBufs(a, params);
     const grads = try adapter.initParams(a);
     defer types.freeParamBufs(a, grads);
+    try checkGrouped(m, params, grads);
     const result = try adapter.forwardLossAndGrads(params, batch.view, 3, 64, grads);
     try testing.expectApproxEqAbs(cov.train_kl, result.mean_kl, 1e-6);
     try testing.expect(result.mean_kl > 0);
@@ -2023,4 +2159,63 @@ test "tune_host: signed Engram gate derivative on both sides of zero" {
         try testing.expect(gate.kv.g[2 * i] > 0);
         try testing.expectApproxEqAbs(gate.kv.g[2 * i], (plus - minus) / 0.004, 0.0001);
     }
+}
+
+test "tune_host: DSv4.1 unscale preserves wide divisors and isolates invalid units" {
+    var m: Model = undefined;
+    var specs: [2]types.ParamSpec = undefined;
+    specs[0].unit_idx = 0;
+    specs[1].unit_idx = 1;
+    m.specs = .empty;
+    m.specs.items = &specs;
+    var values = [_]f32{ 0x1p100, 7 };
+    var grads = [_]Buf{ .{ .data = values[0..1] }, .{ .data = values[1..] } };
+    for ([_]f64{ 0x1p140, std.math.inf(f64), 0 }, 0..) |denom, i| {
+        values[0] = 0x1p100;
+        unscale(&m, &grads, 0, denom);
+        if (i == 0) try testing.expectEqual(@as(f32, 0x1p-40), values[0]) else try testing.expect(std.math.isNan(values[0]));
+        try testing.expectEqual(@as(f32, 7), values[1]);
+    }
+}
+
+test "tune_host: DSv4.1 write without source and preflight without residency" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var arena = Arena.init(a);
+    defer arena.deinit();
+    var tiny = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()), .smaller_second = true };
+    try tiny.write(td.dir);
+    var buf: [1024]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
+    const pre = try open(a, testing.io, &.{ .mode = .preflight, .pack_dir = dir, .source_dir = dir, .resident_codes_gb = 140 });
+    defer pre.deinit();
+    const run = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .resident_codes_gb = 0.00008 });
+    defer run.deinit();
+    try testing.expect(model(run.ptr).layers[0].groups[0].banks[0].codes.?.raw == null);
+    try testing.expect(model(run.ptr).layers[1].groups[0].banks[0].codes.?.raw != null);
+    try testing.expectEqual(run.teacherHeadSha256(), pre.teacherHeadSha256());
+    try testing.expectEqual(64 * 128 * 2, std.mem.sliceAsBytes(model(run.ptr).teacher).len);
+    const writer = try open(a, testing.io, &.{ .mode = .write, .pack_dir = dir, .source_dir = "", .resident_codes_gb = 140 });
+    defer writer.deinit();
+    for ([_]types.ArchAdapter{ pre, writer }) |adapter| {
+        const m = model(adapter.ptr);
+        try testing.expect(m.ctx == null and m.teacher.len == 0 and m.layers[0].bias.len == 0);
+        var pinned: usize = 0;
+        var tensors = m.index.valueIterator();
+        while (tensors.next()) |t| if (t.*.raw) |bytes| {
+            pinned += bytes.len;
+        };
+        var expected: usize = 0;
+        if (adapter.ptr == writer.ptr) for (m.weights.items) |w| {
+            expected += w.t.len;
+        };
+        try testing.expectEqual(expected, pinned);
+    }
+    const params = try writer.initParams(a);
+    defer types.freeParamBufs(a, params);
+    params[0].data[0] = 0.5;
+    const patches = try writer.buildStoredPatches(a, params);
+    defer types.freeOwnedPatches(a, patches);
+    try testing.expectEqual(1, patches.len);
 }
