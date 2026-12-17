@@ -65,6 +65,13 @@ pub fn wakeShutdown() void {
     _ = std.posix.system.write(wfd, &b, 1);
 }
 
+/// Marks shutdown requested and wakes the accept loop and connection waits via the self-pipe.
+/// Safe to call from any thread or from a POSIX signal handler.
+pub fn requestShutdown() void {
+    shutdown_requested.store(true, .release);
+    wakeShutdown();
+}
+
 pub fn drainShutdownWakeIfNotRequested() void {
     const rfd = shutdown_wake_read.load(.acquire);
     if (rfd < 0) return;
@@ -1157,4 +1164,32 @@ test "board settings: validate and apply the live thinking watchdog" {
     try t.expectEqual(@as(usize, 0), boardThinkingWatchdogChars());
     applyBoardSettings(t.io, .{});
     try t.expectEqual(@as(usize, 64_000), boardThinkingWatchdogChars());
+}
+
+test "requestShutdown sets shutdown_requested and leaves the wake pipe readable across drain checks" {
+    const t = std.testing;
+    const prev = shutdown_requested.swap(false, .acq_rel);
+    defer {
+        shutdown_requested.store(prev, .release);
+        drainShutdownWakeIfNotRequested();
+    }
+
+    const rfd = ensureShutdownWake();
+    try t.expect(rfd >= 0);
+    drainShutdownWakeIfNotRequested();
+
+    // wakeShutdown() alone is drained when shutdown_requested is false (the bug that kept TP followers alive).
+    wakeShutdown();
+    drainShutdownWakeIfNotRequested();
+    var pfd = [_]std.posix.pollfd{.{ .fd = rfd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try t.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 0));
+    try t.expect(!shutdown_requested.load(.acquire));
+
+    // requestShutdown() sets shutdown_requested = true AND wakes the pipe so drainShutdownWakeIfNotRequested preserves it.
+    requestShutdown();
+    try t.expect(shutdown_requested.load(.acquire));
+    drainShutdownWakeIfNotRequested();
+    pfd[0].revents = 0;
+    try t.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 0));
+    try t.expect((pfd[0].revents & std.posix.POLL.IN) != 0);
 }

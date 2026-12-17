@@ -161,6 +161,8 @@ pub const MeshGroup = struct {
             for (0..size) |p| {
                 if (p == rank) continue;
                 wire[p] = try Connection.openReady(matrix.at(rank, p)[w]);
+                wire[p].peer_rank = @intCast(p);
+                wire[p].wire_idx = @intCast(w);
             }
 
             send_buffers[w] = blk: {
@@ -286,7 +288,7 @@ pub const MeshGroup = struct {
         for (peers, self.conns[0], 0..) |*conn, *base, peer| {
             if (peer == self.rank) continue;
             // Each extra QP borrows the original PD. Its tentative setup must not mark the live mesh failed.
-            conn.* = .{ .ctx = base.ctx, .pd = base.pd };
+            conn.* = .{ .ctx = base.ctx, .pd = base.pd, .peer_rank = @intCast(peer), .wire_idx = 0 };
             try conn.allocCqQp();
             for (0..2) |slot| {
                 conn.recv_pool[slot] = try SharedBuffer.init(wire_bytes);

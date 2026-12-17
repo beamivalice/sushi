@@ -3156,3 +3156,31 @@ test "jaccl: broadcastVia uses identical collective wire schedule regardless of 
         }
     }
 }
+
+test "jaccl: FailureState.claimFirstLog fires once per failure epoch and resets on clearFailure/reset" {
+    const t = std.testing;
+    var f: FailureState = .{};
+    try t.expect(f.claimFirstLog());
+    try t.expect(!f.claimFirstLog());
+    try t.expect(!f.claimFirstLog());
+
+    f.clearFailure();
+    try t.expect(f.claimFirstLog());
+    try t.expect(!f.claimFirstLog());
+
+    f.reset();
+    try t.expect(f.claimFirstLog());
+    try t.expect(!f.claimFirstLog());
+
+    // Timeout on Connection latches FailureState.logged once (no repeat log on subsequent checks).
+    var fail: FailureState = .{};
+    var cn: Connection = .{
+        .failure = &fail,
+        .timeout_ns = 1 * std.time.ns_per_ms,
+        .peer_rank = 1,
+        .wire_idx = 0,
+    };
+    try t.expectError(error.JacclCollectiveTimeout, cn.awaitReady(null));
+    try t.expect(fail.isFailed());
+    try t.expect(!fail.claimFirstLog());
+}

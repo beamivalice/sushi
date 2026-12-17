@@ -43,6 +43,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.PromptSourceUnreadable => "cannot read the prompt source",
         error.BadPromptJsonl => "a line of the prompt file is not a prompt",
         error.CalibFileMissing => "the --calib file does not exist",
+        error.TpLost => "tensor-parallel peer link lost",
         else => @errorName(err),
     };
 }
@@ -53,6 +54,7 @@ test "cli error: a raw error name becomes a sentence" {
     try t.expect(std.mem.indexOf(u8, describe(error.BaselineUnreadable), "baseline.json") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.MissingModel), "--model") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.AliasConflict), "--alias") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.TpLost), "tensor-parallel") != null);
     try t.expectEqualStrings("OutOfMemory", describe(error.OutOfMemory));
 }
 

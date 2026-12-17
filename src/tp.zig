@@ -59,6 +59,11 @@ pub var suppress_lead: bool = false;
 pub var sums: std.atomic.Value(u64) = .init(0);
 pub var sum_bytes: std.atomic.Value(u64) = .init(0);
 var lost_flag: std.atomic.Value(bool) = .init(false);
+var lost_err_code: std.atomic.Value(QueueErrorInt) = .init(0);
+var lost_logged: std.atomic.Value(bool) = .init(false);
+var lost_log_count: std.atomic.Value(u32) = .init(0);
+pub const OnLostFn = *const fn () void;
+var on_lost_hook: std.atomic.Value(?OnLostFn) = .init(null);
 var tp_sum_off: bool = false;
 var shutting_down: std.atomic.Value(bool) = .init(false);
 var lead_tid: ?std.Thread.Id = null;
@@ -131,6 +136,25 @@ const RdmaQueue = struct {
         const raw = self.err_code.load(.acquire);
         return if (raw == 0) null else @errorFromInt(raw);
     }
+
+    /// Resets all atomic and config fields safely without a non-atomic struct overwrite while
+    /// concurrent HTTP threads may poll `tp.isLost()` -> `rdma_queue.err_seq.load(.acquire)`.
+    fn reset(self: *RdmaQueue, timeout_ns: u64) void {
+        self.head.store(0, .release);
+        self.tail.store(0, .release);
+        self.fence_epoch_base.store(0, .release);
+        self.parked.store(0, .release);
+        self.err_code.store(0, .release);
+        self.err_seq.store(0, .release);
+        self.stop.store(false, .release);
+        self.wait_timeout_ns.store(timeout_ns, .release);
+        self.deinit_drain_ns = default_deinit_drain_ns;
+        self.fence_epoch_limit = default_fence_epoch_limit;
+        self.cancel_state = null;
+        self.rdma_done_override = null;
+        self.exec_fn = null;
+        self.exec_ctx = null;
+    }
 };
 
 /// `SUSHI_TP_OVERLAP_STATS=1`: the RDMA worker times each job's wait for its GPU signal and its wire time, and the
@@ -172,9 +196,22 @@ var cfg_coord: ?[]u8 = null;
 var cfg_ibv: ?[]u8 = null;
 var cfg_digest: [16]u8 = @splat(0);
 
+fn latchLostError(err: anyerror) void {
+    const code = @intFromError(err);
+    if (code != 0) _ = lost_err_code.cmpxchgStrong(0, code, .acq_rel, .acquire);
+}
+
+fn resetLostState() void {
+    lost_flag.store(false, .release);
+    lost_err_code.store(0, .release);
+    lost_logged.store(false, .release);
+    lost_log_count.store(0, .release);
+}
+
 fn recordQueueError(q: *RdmaQueue, seq: u64, err: anyerror) void {
     _ = q.err_code.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
     _ = q.err_seq.cmpxchgStrong(0, @max(seq, 1), .acq_rel, .acquire);
+    if (q == &rdma_queue) latchLostError(err);
 }
 
 fn cancelAndWakeQueue(q: *RdmaQueue) void {
@@ -324,13 +361,52 @@ pub fn configured() bool {
     return size > 1 and grp != null;
 }
 
+/// Registers an optional callback invoked when a live TP rank latches link loss (`size > 1`).
+/// Owned by the HTTP server across `serve()` so unit tests calling `markLost()` stay isolated.
+pub fn setOnLostHook(hook: ?OnLostFn) void {
+    on_lost_hook.store(hook, .release);
+}
+
+/// Atomically replaces the on-lost callback and returns the previous one (for scoped overrides in tests/serve).
+pub fn swapOnLostHook(hook: ?OnLostFn) ?OnLostFn {
+    return on_lost_hook.swap(hook, .acq_rel);
+}
+
+/// First underlying transport/queue error recorded when this rank lost its TP link, or null.
+pub fn firstLostError() ?anyerror {
+    const raw = lost_err_code.load(.acquire);
+    if (raw != 0) return @errorFromInt(raw);
+    return rdma_queue.firstError();
+}
+
+/// Name of `firstLostError()`, or null when no root error has been recorded.
+pub fn firstLostErrorName() ?[]const u8 {
+    return if (firstLostError()) |e| @errorName(e) else null;
+}
+
 /// True when a configured TP rank has lost its peer link or hit a fatal RDMA error/timeout.
 pub fn isLost() bool {
     return size > 1 and (lost_flag.load(.acquire) or rdma_queue.err_seq.load(.acquire) != 0);
 }
 
-pub fn markLost() void {
+pub fn markLostWith(err: ?anyerror, context: []const u8) void {
+    if (size <= 1) return;
+    if (err) |e| latchLostError(e) else if (rdma_queue.firstError()) |qe| latchLostError(qe);
     lost_flag.store(true, .release);
+    if (lost_logged.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+        _ = lost_log_count.fetchAdd(1, .monotonic);
+        const cause = firstLostErrorName() orelse "unknown";
+        if (leaving()) {
+            log.info("[tp] transport closed while leaving (rank {d}/{d}, {s}): {s}\n", .{ rank, size, context, cause });
+        } else {
+            log.err("[tp] transport lost (rank {d}/{d}, {s}): {s}\n", .{ rank, size, context, cause });
+        }
+    }
+    if (on_lost_hook.load(.acquire)) |hook| hook();
+}
+
+pub fn markLost() void {
+    markLostWith(null, "mark_lost");
 }
 
 /// True when TP collectives should execute on a healthy live link (or during dry-plan recording).
@@ -467,7 +543,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         rank = 0;
         size = 1;
         planned_size = 1;
-        lost_flag.store(false, .release);
+        resetLostState();
         return .formed;
     }
     const cur_coord = resolvedCoord();
@@ -568,15 +644,13 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     const fence_update_pipe = try stock.kernel("sushi_rdma_fence_update");
     const stage_copy_pipe = try stock.kernel("sushi_rdma_stage_copy");
     rdma_seq = 0;
-    rdma_queue = .{
-        .wait_timeout_ns = .init(@intCast(@max(jaccl.resolvedCollectiveTimeoutNs(), 1))),
-    };
+    rdma_queue.reset(@intCast(@max(jaccl.resolvedCollectiveTimeoutNs(), 1)));
     overlap_stats_on = @import("io_util.zig").diagEnvOn("SUSHI_TP_OVERLAP_STATS");
     overlap = .{};
     worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
     errdefer {
         stopWorker();
-        rdma_queue = .{};
+        rdma_queue.reset(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS));
     }
     // Nothing after this can fail: a group that got here cancelled or past its deadline is never published.
     try grp.?.commit();
@@ -610,6 +684,8 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     } else {
         core.use_input_coherent = false;
     }
+    resetLostState();
+    shutting_down.store(false, .seq_cst);
     grp_alloc = allocator;
     live_coord = coord_copy;
     live_ibv = ibv_copy;
@@ -617,8 +693,6 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     rank = rs.rank;
     size = rs.size;
     planned_size = rs.size;
-    lost_flag.store(false, .release);
-    shutting_down.store(false, .seq_cst);
     lead_tid = std.Thread.getCurrentId();
     log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, stage={d}x{d}KB, input_coherent={})\n", .{ rank, size, ordered_rs, core.rdma_cb_stride, rdma_stage_slots, rdma_stage_slot_bytes / 1024, core.use_input_coherent });
     return .formed;
@@ -681,7 +755,7 @@ fn takeDown() void {
         while (rdma_queue.tail.load(.acquire) < rdma_seq) {
             if (rdma_queue.err_seq.load(.acquire) != 0 or rdma_queue.stop.load(.acquire)) break;
             if (core.nowNs() -| t0 >= deadline_ns) {
-                markLost();
+                markLostWith(error.JacclCollectiveTimeout, "deinit_drain");
                 break;
             }
             var req: std.c.timespec = .{ .sec = 0, .nsec = 1_000 };
@@ -724,7 +798,7 @@ fn takeDown() void {
     }
     if (released_buf) metal.commitResident();
     rdma_seq = 0;
-    rdma_queue = .{};
+    rdma_queue.reset(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS));
     if (grp) |*g| {
         g.cancel();
         g.deinit();
@@ -745,7 +819,7 @@ fn takeDown() void {
     rank = 0;
     size = 1;
     planned_size = 1;
-    lost_flag.store(false, .release);
+    resetLostState();
     tp_sum_off = false;
     shutting_down.store(false, .seq_cst);
     lead_tid = null;
@@ -753,6 +827,10 @@ fn takeDown() void {
 
 pub fn markShutdown() void {
     shutting_down.store(true, .seq_cst);
+}
+
+pub fn isShuttingDown() bool {
+    return shutting_down.load(.acquire);
 }
 
 pub fn canLeadLive() bool {
@@ -814,7 +892,7 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
                 const wait_ns = q.wait_timeout_ns.load(.acquire);
                 if (wait_ns > 0 and (gspins & 1023) == 1023 and core.nowNs() -| t0 >= wait_ns) {
                     recordQueueError(q, job.seq, error.JacclCollectiveTimeout);
-                    markLost();
+                    markLostWith(error.JacclCollectiveTimeout, "worker_gpu_wait");
                     gpu_ready = false;
                     break;
                 }
@@ -844,7 +922,7 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
             } else error.TpNotInitialized;
             res catch |e| {
                 recordQueueError(q, job.seq, e);
-                markLost();
+                markLostWith(e, if (job.op == .sum) "worker_all_sum" else "worker_all_gather");
             };
         }
         if (gpu_ready or q.err_seq.load(.acquire) != 0 or q.stop.load(.acquire)) {
@@ -859,7 +937,7 @@ fn discardRdmaPass(ctx: *anyopaque, up_to_seq: u64) void {
     const q: *RdmaQueue = @ptrCast(@alignCast(ctx));
     recordQueueError(q, up_to_seq, error.MetalCommand);
     cancelAndWakeQueue(q);
-    markLost();
+    markLostWith(error.MetalCommand, "discard_rdma_pass");
 }
 
 fn waitRdmaSeq(ctx: *anyopaque, target_seq: u64) core.Error!void {
@@ -869,17 +947,17 @@ fn waitRdmaSeq(ctx: *anyopaque, target_seq: u64) core.Error!void {
     var spins: usize = 0;
     while (q.tail.load(.acquire) < target_seq) {
         if (q.err_seq.load(.acquire) != 0) {
-            markLost();
+            markLostWith(q.firstError(), "wait_rdma_seq");
             return error.MetalCommand;
         }
         if (q.stop.load(.acquire)) {
-            markLost();
+            markLostWith(q.firstError() orelse error.JacclCancelled, "wait_rdma_seq_stopped");
             return error.MetalCommand;
         }
         if (timeout_ns > 0 and core.nowNs() -| t0 >= timeout_ns) {
             recordQueueError(q, target_seq, error.JacclCollectiveTimeout);
             cancelAndWakeQueue(q);
-            markLost();
+            markLostWith(error.JacclCollectiveTimeout, "wait_rdma_seq_timeout");
             return error.MetalCommand;
         }
         spins += 1;
@@ -891,7 +969,7 @@ fn waitRdmaSeq(ctx: *anyopaque, target_seq: u64) core.Error!void {
         }
     }
     if (q.err_seq.load(.acquire) != 0) {
-        markLost();
+        markLostWith(q.firstError(), "wait_rdma_seq");
         return error.MetalCommand;
     }
 }
@@ -939,12 +1017,16 @@ fn isTransportError(err: anyerror) bool {
     };
 }
 
-fn failTransport(err: anyerror) anyerror {
+fn failTransportAt(err: anyerror, context: []const u8) anyerror {
     if (isTransportError(err)) {
-        markLost();
+        markLostWith(err, context);
         return error.TpLost;
     }
     return err;
+}
+
+fn failTransport(err: anyerror) anyerror {
+    return failTransportAt(err, "transport");
 }
 
 fn toJacclDtype(dt: mlx.mlx_dtype) !jaccl.DType {
@@ -972,13 +1054,13 @@ fn enqueueWorkerJob(
     var spins: usize = 0;
     while (h - rdma_queue.tail.load(.acquire) >= queue_cap) {
         if (isLost() or rdma_queue.stop.load(.acquire)) {
-            markLost();
+            markLostWith(rdma_queue.firstError(), "enqueue_stopped");
             return error.TpLost;
         }
         if (wait_ns > 0 and core.nowNs() -| t0 >= wait_ns) {
             recordQueueError(&rdma_queue, rdma_seq + 1, error.JacclCollectiveTimeout);
             cancelAndWakeQueue(&rdma_queue);
-            markLost();
+            markLostWith(error.JacclCollectiveTimeout, "enqueue_timeout");
             return error.TpLost;
         }
         spins += 1;
@@ -1002,13 +1084,13 @@ fn enqueueWorkerJob(
         route.submit() catch |e| {
             recordQueueError(&rdma_queue, seq, e);
             cancelAndWakeQueue(&rdma_queue);
-            markLost();
+            markLostWith(e, "enqueue_submit");
             return error.TpLost;
         };
         _ = core.hostRead(t_src) catch |e| {
             recordQueueError(&rdma_queue, seq, e);
             cancelAndWakeQueue(&rdma_queue);
-            markLost();
+            markLostWith(e, "enqueue_host_read");
             return error.TpLost;
         };
         route.recordHostSyncedRdma(t_src, t_dst, seq);
@@ -1016,7 +1098,7 @@ fn enqueueWorkerJob(
         route.submitForRdma(t_src, t_dst, seq) catch |e| {
             recordQueueError(&rdma_queue, seq, e);
             cancelAndWakeQueue(&rdma_queue);
-            markLost();
+            markLostWith(e, "enqueue_submit_rdma");
             return error.TpLost;
         };
         // Commit BEFORE publishing `head` so a failed forced submit never lets the worker send unwritten
@@ -1025,7 +1107,7 @@ fn enqueueWorkerJob(
             core.submit() catch |e| {
                 recordQueueError(&rdma_queue, seq, e);
                 cancelAndWakeQueue(&rdma_queue);
-                markLost();
+                markLostWith(e, "enqueue_force_commit");
                 return error.TpLost;
             };
         }
@@ -1187,7 +1269,7 @@ fn execCollective(
                 .sum => g.allSum(jd, src_bytes.ptr, dst_bytes.ptr, count),
                 .all_gather => g.allGather(src_bytes.ptr, dst_bytes.ptr, count),
             };
-            res catch |e| return failTransport(e);
+            res catch |e| return failTransportAt(e, if (op == .sum) "all_sum" else "all_gather");
         } else {
             seq = try enqueueWorkerJob(op, jd, t_src, t_dst, count, force_commit);
         }
@@ -1249,10 +1331,10 @@ fn allGatherBytesDisposition(err: anyerror, failed_or_cancelled: bool, voted_abo
         // Retire the group coherently on every rank: a follower forward returning any error exits
         // its RPC loop (fixed TP shutdown / adaptive TP quarantine), so marking every rank lost
         // guarantees both symmetric link health and zero lead RPCs targeting a departed follower.
-        markLost();
+        markLostWith(err, if (voted_abort) "all_gather_bytes_abort" else "all_gather_bytes");
         return error.TpLost;
     }
-    return failTransport(err);
+    return failTransportAt(err, "all_gather_bytes");
 }
 
 /// Variable-length byte `allGather` across all ranks (`[0 .. size - 1]`), rejecting any rank payload above
@@ -1279,7 +1361,7 @@ pub fn bcastBytes(buf: []u8) !void {
     if (!configured() or buf.len == 0) return;
     try waitWorkerIdle();
     const g = &(grp orelse return error.TpNotInitialized);
-    g.broadcast(buf.ptr, buf.len, 0) catch |e| return failTransport(e);
+    g.broadcast(buf.ptr, buf.len, 0) catch |e| return failTransportAt(e, "bcast_bytes");
 }
 
 pub fn barrier() !void {
@@ -1297,7 +1379,7 @@ pub fn minU32(val: u32) !u32 {
     var g = &(grp orelse return val);
     var out_vals: [jaccl.MAX_PEERS]u32 = undefined;
     const n_ranks = @min(@as(usize, size), jaccl.MAX_PEERS);
-    g.sideAllGather(std.mem.asBytes(&val), std.mem.sliceAsBytes(out_vals[0..n_ranks])) catch |e| return failTransport(e);
+    g.sideAllGather(std.mem.asBytes(&val), std.mem.sliceAsBytes(out_vals[0..n_ranks])) catch |e| return failTransportAt(e, "min_u32");
     var best = out_vals[0];
     for (out_vals[1..n_ranks]) |v| best = @min(best, v);
     return best;
@@ -1312,7 +1394,7 @@ pub fn minUsize(val: usize) !usize {
     var v64: u64 = @intCast(val);
     var out_vals: [jaccl.MAX_PEERS]u64 = undefined;
     const n_ranks = @min(@as(usize, size), jaccl.MAX_PEERS);
-    g.sideAllGather(std.mem.asBytes(&v64), std.mem.sliceAsBytes(out_vals[0..n_ranks])) catch |e| return failTransport(e);
+    g.sideAllGather(std.mem.asBytes(&v64), std.mem.sliceAsBytes(out_vals[0..n_ranks])) catch |e| return failTransportAt(e, "min_usize");
     var best = out_vals[0];
     for (out_vals[1..n_ranks]) |v| best = @min(best, v);
     return @intCast(best);
@@ -1360,7 +1442,7 @@ pub fn lead(op: Op, hdr_in: Header, payload: []const u32) !void {
     try waitWorkerIdle();
     var hdr = hdr_in;
     hdr.op = @backingInt(op);
-    stream_state.leadWith(hdr, payload, sendWords) catch |e| return failTransport(e);
+    stream_state.leadWith(hdr, payload, sendWords) catch |e| return failTransportAt(e, "lead");
 }
 
 /// Symmetric fail-fast exit when any rank errors during `warmLoadWith` before `.warm`
@@ -1372,13 +1454,13 @@ pub fn abortWarm() void {
     if (configured() and isLead()) {
         lead(.warm, .{ .arg = 0 }, &.{}) catch {};
     }
-    markLost();
+    markLostWith(error.TpLost, "abort_warm");
     if (grp) |*g| g.cancel();
 }
 
 fn validateFollowHeader(h: Header) !Header {
     if (h.op == @backingInt(Op.warm) and h.arg == 0) {
-        markLost();
+        markLostWith(error.TpLost, "warm_abort_header");
         return error.TpLost;
     }
     return h;
@@ -1388,7 +1470,7 @@ pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Head
     if (isLost()) return error.TpLost;
     if (!configured()) return error.TpNotInitialized;
     try waitWorkerIdle();
-    const call = stream_state.followWithSplit(recvHeadWords, recvWords) catch |e| return failTransport(e);
+    const call = stream_state.followWithSplit(recvHeadWords, recvWords) catch |e| return failTransportAt(e, "follow");
     defer std.heap.c_allocator.free(call.body);
     out_body.clearRetainingCapacity();
     try out_body.appendSlice(allocator, call.body);
@@ -3353,4 +3435,80 @@ test "tp: coherent RDMA staging slot covers 192-row DSv4.1 BF16 hidden state wit
     const dsv41_192_bf16_bytes: usize = 192 * 5120 * 2;
     try t.expect(rdma_stage_slot_bytes >= dsv41_192_bf16_bytes);
     try t.expectEqual(@as(usize, 0), rdma_stage_slot_bytes & 3);
+}
+
+test "tp: failTransport and recordQueueError latch first underlying error and log once without spam" {
+    const t = std.testing;
+    const prev_hook = swapOnLostHook(null);
+    defer setOnLostHook(prev_hook);
+    defer deinit();
+
+    // Non-transport errors pass through untouched without latching loss or logging.
+    size = 2;
+    rank = 0;
+    try t.expectEqual(error.OutOfMemory, failTransport(error.OutOfMemory));
+    try t.expect(!isLost());
+    try t.expectEqual(@as(?anyerror, null), firstLostError());
+    try t.expectEqual(@as(u32, 0), lost_log_count.load(.acquire));
+
+    // First transport error wins and logs exactly once across subsequent transport/queue failures.
+    try t.expectEqual(error.TpLost, failTransportAt(error.JacclQpErrorState, "lead"));
+    try t.expect(isLost());
+    try t.expectEqual(@as(?anyerror, error.JacclQpErrorState), firstLostError());
+    try t.expectEqualStrings("JacclQpErrorState", firstLostErrorName().?);
+    try t.expectEqual(@as(u32, 1), lost_log_count.load(.acquire));
+
+    try t.expectEqual(error.TpLost, failTransport(error.JacclCollectiveTimeout));
+    recordQueueError(&rdma_queue, 1, error.JacclTcpClosed);
+    markLost();
+    try t.expectEqual(@as(?anyerror, error.JacclQpErrorState), firstLostError());
+    try t.expectEqual(@as(u32, 1), lost_log_count.load(.acquire));
+
+    // deinit() clears latched root error and log guard cleanly.
+    deinit();
+    try t.expect(!isLost());
+    try t.expectEqual(@as(?anyerror, null), firstLostError());
+    try t.expectEqual(@as(?[]const u8, null), firstLostErrorName());
+    try t.expectEqual(@as(u32, 0), lost_log_count.load(.acquire));
+
+    // Queue-recorded error surfaces through firstLostError() and logs once on markLost().
+    size = 2;
+    rank = 1;
+    recordQueueError(&rdma_queue, 7, error.JacclPostSendFailed);
+    try t.expect(isLost());
+    try t.expectEqual(@as(?anyerror, error.JacclPostSendFailed), firstLostError());
+    markLost();
+    markLostWith(error.JacclPollFailed, "worker_all_sum");
+    try t.expectEqual(@as(?anyerror, error.JacclPostSendFailed), firstLostError());
+    try t.expectEqual(@as(u32, 1), lost_log_count.load(.acquire));
+}
+
+test "tp: on_lost_hook invokes on live TP loss only and resets cleanly" {
+    const t = std.testing;
+    const Counter = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn hit() void {
+            _ = calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    Counter.calls.store(0, .release);
+    const prev_hook = swapOnLostHook(&Counter.hit);
+    defer setOnLostHook(prev_hook);
+    defer deinit();
+
+    // TP1 (size == 1): markLostWith does not latch lost_flag/firstLostError or invoke on_lost_hook.
+    size = 1;
+    rank = 0;
+    markLostWith(error.JacclTcpClosed, "tp1_noop");
+    try t.expectEqual(@as(u32, 0), Counter.calls.load(.acquire));
+    try t.expect(!lost_flag.load(.acquire));
+    try t.expectEqual(@as(?anyerror, null), firstLostError());
+
+    // Transitioning to size = 2 must not inherit stale lost state from a TP1 markLost call.
+    size = 2;
+    rank = 0;
+    try t.expect(!isLost());
+    try t.expectEqual(error.TpLost, failTransportAt(error.JacclTcpClosed, "follow"));
+    try t.expectEqual(@as(u32, 1), Counter.calls.load(.acquire));
+    try t.expectEqual(@as(?anyerror, error.JacclTcpClosed), firstLostError());
 }

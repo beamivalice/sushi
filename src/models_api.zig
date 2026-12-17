@@ -463,7 +463,9 @@ const ModelRowSnapshot = union(enum) {
     /// Captures everything needed to render `entry` using memory only (`arena` owns every copy).
     /// Caller holds `registry.mutex`.
     fn capture(arena: std.mem.Allocator, entry: *LoadedModel) !ModelRowSnapshot {
-        if (entry.state == .ready and entry.config != null and entry.chat_config != null) {
+        const tp = @import("tp.zig");
+        const tp_lost = tp.isLost() and !tp.leaving();
+        if (!tp_lost and entry.state == .ready and entry.config != null and entry.chat_config != null) {
             const config = entry.config.?;
             const chat_config = entry.chat_config.?;
             const quantization = try modelQuantizationLabel(arena, config);
@@ -558,12 +560,20 @@ const ModelRowSnapshot = union(enum) {
                 .loop_props = loopPropsFor(config),
             } };
         }
+        const degraded_ready = tp_lost and entry.state == .ready;
+        const stub_id = if (entry.id.len > 0) entry.id else if (entry.config) |c| c.model_type else "";
+        const stub_arch = if (entry.archHint().len > 0) entry.archHint() else if (entry.config) |c| c.model_type else "";
         return .{ .stub = .{
-            .id = try arena.dupe(u8, entry.id),
+            .id = try arena.dupe(u8, stub_id),
             .path = try arena.dupe(u8, entry.path),
-            .arch_hint = try arena.dupe(u8, entry.archHint()),
-            .error_name = if (entry.error_name) |n| try arena.dupe(u8, n) else null,
-            .state = entry.state,
+            .arch_hint = try arena.dupe(u8, stub_arch),
+            .error_name = if (degraded_ready)
+                try arena.dupe(u8, "TpLost")
+            else if (entry.error_name) |n|
+                try arena.dupe(u8, n)
+            else
+                null,
+            .state = if (degraded_ready) .error_state else entry.state,
             .bytes_on_disk = entry.bytes_on_disk,
             .bytes_total = entry.bytes_total,
             .bytes_linked = entry.bytes_linked,
@@ -3650,4 +3660,73 @@ test "issue #1155: /v1/models, /v1/models/{id}, and /props expose the aliased se
         defer parsed.deinit();
         try testing.expectEqualStrings(&max_alias, parsed.value.object.get("id").?.string);
     }
+}
+
+test "renderModelEntry reports state error TpLost instead of ready when tp.isLost() is true" {
+    const t = std.testing;
+    const tp = @import("tp.zig");
+    const prev_hook = tp.swapOnLostHook(null);
+    defer tp.setOnLostHook(prev_hook);
+    defer tp.deinit();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = t.allocator,
+    };
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = t.allocator,
+        .id = "tp-model",
+        .path = path,
+        .bytes_on_disk = 100,
+        .arch_hint = .static("qwen4_exp"),
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = &chat_cfg,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+
+    const ok_row = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(ok_row);
+    try t.expect(std.mem.indexOf(u8, ok_row, "\"loaded\":true,\"state\":\"ready\"") != null);
+
+    tp.size = 2;
+    tp.rank = 0;
+    tp.markLost();
+    const lost_row = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(lost_row);
+    try t.expect(std.mem.indexOf(u8, lost_row, "\"loaded\":false,\"state\":\"error\"") != null);
+    try t.expect(std.mem.indexOf(u8, lost_row, "\"error\":\"TpLost\"") != null);
+    try t.expect(std.mem.indexOf(u8, lost_row, "\"state\":\"ready\"") == null);
+
+    // Planned adaptive leave (`tp.leaving() == true`) keeps model ready during TP1 teardown.
+    tp.cancelLink();
+    const leaving_row = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(leaving_row);
+    try t.expect(std.mem.indexOf(u8, leaving_row, "\"loaded\":true,\"state\":\"ready\"") != null);
+    try t.expect(std.mem.indexOf(u8, leaving_row, "\"error\":\"TpLost\"") == null);
+
+    tp.deinit();
+    const recovered_row = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(recovered_row);
+    try t.expect(std.mem.indexOf(u8, recovered_row, "\"loaded\":true,\"state\":\"ready\"") != null);
 }

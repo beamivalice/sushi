@@ -199,6 +199,7 @@ pub const FailureState = struct {
     failed: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
     timed_out: std.atomic.Value(bool) = .init(false),
+    logged: std.atomic.Value(bool) = .init(false),
 
     pub fn isFailed(self: *const FailureState) bool {
         return self.failed.load(.acquire);
@@ -221,10 +222,16 @@ pub const FailureState = struct {
         self.failed.store(true, .release);
     }
 
+    /// Claims the one-shot first-failure diagnostic log slot for this failure epoch.
+    pub fn claimFirstLog(self: *FailureState) bool {
+        return self.logged.cmpxchgStrong(false, true, .acq_rel, .acquire) == null;
+    }
+
     /// Drops a failure latched by an earlier group and keeps a pending cancel.
     pub fn clearFailure(self: *FailureState) void {
         self.failed.store(false, .release);
         self.timed_out.store(false, .release);
+        self.logged.store(false, .release);
     }
 
     /// For a caller-owned state between groups: also drops the cancel latch.

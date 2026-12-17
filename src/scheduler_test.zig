@@ -6806,3 +6806,80 @@ test "packed prefill keeps a joint failure until the lead unwinds" {
     try testing.expect(sch.packed_group == null);
     try testing.expect(group.failed == null);
 }
+
+test "runTpFollowerIfNeeded sets shutdown_requested and wakes shutdown pipe on follower exit" {
+    const server_state = @import("server_state.zig");
+    const tp = @import("tp.zig");
+    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev_hook = tp.swapOnLostHook(null);
+    defer {
+        tp.setOnLostHook(prev_hook);
+        tp.deinit();
+        server_state.shutdown_requested.store(prev_shutdown, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+
+    const rfd = server_state.ensureShutdownWake();
+    try testing.expect(rfd >= 0);
+    server_state.drainShutdownWakeIfNotRequested();
+
+    // Non-follower (TP1): returns false and leaves shutdown_requested untouched.
+    tp.size = 1;
+    tp.rank = 0;
+    try testing.expect(!scheduler.runTpFollowerIfNeeded(null));
+    try testing.expect(!server_state.shutdown_requested.load(.acquire));
+
+    // Follower (size > 1, rank > 0): exit sets shutdown_requested = true AND wakes pipe (not drained/ignored).
+    tp.size = 2;
+    tp.rank = 1;
+    try testing.expect(scheduler.runTpFollowerIfNeeded(null));
+    try testing.expect(server_state.shutdown_requested.load(.acquire));
+    server_state.drainShutdownWakeIfNotRequested();
+    var pfd = [_]std.posix.pollfd{.{ .fd = rfd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 0));
+    try testing.expect((pfd[0].revents & std.posix.POLL.IN) != 0);
+
+    // Follower race regression (P1 #1): even when `workerLoop` already set `tp.isLost() == true`
+    // before `on_lost_hook` ran, `finishTpFollower(error.TpLost)` still invokes `on_lost_hook`
+    // BEFORE `requestShutdown()` so `onTpLost()` observes `shutdown_requested == false`.
+    tp.deinit();
+    server_state.shutdown_requested.store(false, .release);
+    server_state.drainShutdownWakeIfNotRequested();
+    const Hook = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        var saw_shutdown_false: std.atomic.Value(bool) = .init(false);
+        fn run() void {
+            _ = calls.fetchAdd(1, .acq_rel);
+            if (!server_state.shutdown_requested.load(.acquire)) {
+                saw_shutdown_false.store(true, .release);
+            }
+        }
+    };
+    Hook.calls.store(0, .release);
+    Hook.saw_shutdown_false.store(false, .release);
+    tp.size = 2;
+    tp.rank = 1;
+    // Simulate workerLoop having latched isLost() prior to hook invocation.
+    tp.markLostWith(error.JacclQpErrorState, "worker_all_sum");
+    try testing.expect(tp.isLost());
+    tp.setOnLostHook(&Hook.run);
+    scheduler.finishTpFollower(error.TpLost);
+    try testing.expectEqual(@as(u32, 1), Hook.calls.load(.acquire));
+    try testing.expect(Hook.saw_shutdown_false.load(.acquire));
+    try testing.expect(server_state.shutdown_requested.load(.acquire));
+    try testing.expectEqual(@as(?anyerror, error.JacclQpErrorState), tp.firstLostError());
+
+    // Planned leave (`tp.cancelLink()`): `finishTpFollower(error.TpLost)` skips `markLostWith` hook
+    // and still requests clean shutdown.
+    tp.deinit();
+    server_state.shutdown_requested.store(false, .release);
+    server_state.drainShutdownWakeIfNotRequested();
+    Hook.calls.store(0, .release);
+    tp.size = 2;
+    tp.rank = 1;
+    tp.cancelLink();
+    tp.setOnLostHook(&Hook.run);
+    scheduler.finishTpFollower(error.TpLost);
+    try testing.expectEqual(@as(u32, 0), Hook.calls.load(.acquire));
+    try testing.expect(server_state.shutdown_requested.load(.acquire));
+}

@@ -620,13 +620,21 @@ const inference_loop_ops = inference_loop_mod;
 const decode_tick_ops = decode_tick_mod;
 const test_harness_ops = if (builtin.is_test) test_harness_mod else struct {};
 
+pub fn finishTpFollower(follow_res: anyerror!void) void {
+    const tp = @import("tp.zig");
+    follow_res catch |err| {
+        log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
+        // Unconditionally invoke `markLostWith` when not leaving (even if `workerLoop` already
+        // set `isLost()`) so `on_lost_hook` runs BEFORE `requestShutdown()` and attributes the exit.
+        if (!tp.leaving()) tp.markLostWith(err, "follower_loop");
+    };
+    @import("server_state.zig").requestShutdown();
+}
+
 pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
     const tp = @import("tp.zig");
     if (!tp.isFollower()) return false;
-    @import("arch/handle.zig").followLoop(handle) catch |err| {
-        log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
-    };
-    @import("server_state.zig").wakeShutdown();
+    finishTpFollower(@import("arch/handle.zig").followLoop(handle));
     return true;
 }
 
