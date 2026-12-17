@@ -485,8 +485,12 @@ pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: 
 ///   plus vision encode, floored at `expertStreamingBesideBudgetBytes`.
 /// Reads `config.max_concurrent` after `applyStreamingPlan` so streamed candidates honor `streamedRowsCap`.
 pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
+    const streamed_cooler: u64 = if (bills_ledger.ledgerArch(config) and bills_ledger.isStreamedExperts(config) and config.expert_cache_bytes > 0)
+        bills_mlx.ledgerBesideLoadBytes(config)
+    else
+        0;
     const budget_beside = expertStreamingBesideBudgetBytes(config);
-    if (bills_policy.manualContext(config) > 0) return budget_beside;
+    if (bills_policy.manualContext(config) > 0) return budget_beside +| streamed_cooler;
     const def_ctx = config.defaultContext();
     const conc: u64 = @max(1, config.max_concurrent);
     const auto_conc_floor: u64 = @min(@as(u64, def_ctx), bills_ledger.AUTO_CONC_FLOOR_TOKENS);
@@ -524,7 +528,7 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
             0;
         break :blk @max(one, conc_floor);
     };
-    return @max(reqs +| config.expert_vision_encode_bytes, budget_beside);
+    return @max(reqs +| config.expert_vision_encode_bytes, budget_beside) +| streamed_cooler;
 }
 
 /// Plan-aware `ramDefaultBudget`: evaluates `plannedRamDefaultBeside` at each candidate weights budget so
@@ -613,8 +617,41 @@ fn limitsDefaultForPlan(
     const search_cap = if (wanted > 0 and !tier.wantsResident()) @min(wanted, hard_cap) else hard_cap;
     const max_gib: u64 = (std.math.maxInt(u64) / GiB) - 1;
     const top_gib = @min(search_cap / GiB, max_gib);
-    const fits_gib = if (top_gib > 0)
-        streamedBudgetThatFitsNeed((top_gib + 1) * GiB, hard_cap, NeedPlanner.from(LimitsNeed, &ln))
+    // `plannedRamDefaultBeside` includes `ledgerBesideLoadBytes` only while streamed (`isStreamedExperts`),
+    // so `LimitsNeed.needAt` drops across the streamed -> resident transition at `resident_need`. Split the
+    // binary search at `res_gib` so each sub-interval is strictly monotonic (#1156).
+    var stream_top: u64 = top_gib;
+    const res_gib: u64 = if (resident_need > 0)
+        @min(std.math.divCeil(u64, resident_need, GiB) catch max_gib, max_gib)
+    else
+        0;
+    if (res_gib > 0 and res_gib <= top_gib) {
+        if (plan.planAt(res_gib * GiB)) |at_res| {
+            if (at_res.config.expert_resident) {
+                if (!tier.wantsResident()) {
+                    const res_need_at = res_gib * GiB +| plannedRamDefaultBeside(&at_res.config);
+                    if (res_need_at <= hard_cap) {
+                        var lo: u64 = res_gib;
+                        var hi: u64 = top_gib + 1;
+                        while (hi - lo > 1) {
+                            const mid = lo + (hi - lo) / 2;
+                            const need = ln.needAt(mid * GiB);
+                            if (need != null and need.? <= hard_cap) lo = mid else hi = mid;
+                        }
+                        return .{
+                            .bytes = lo * GiB,
+                            .resident = false,
+                            .wanted_bytes = wanted,
+                            .bound_by = bound_name,
+                        };
+                    }
+                }
+                stream_top = res_gib - 1;
+            }
+        }
+    }
+    const fits_gib = if (stream_top > 0)
+        streamedBudgetThatFitsNeed((stream_top + 1) * GiB, hard_cap, NeedPlanner.from(LimitsNeed, &ln))
     else
         0;
     return .{
@@ -806,6 +843,10 @@ pub const TotalMemoryBreakdown = struct {
     preflight_need_bytes: u64,
     slots_per_layer: u16,
     resident: bool,
+    /// Prefill chunk rung reserved in `cooler_bytes` (`bills_mlx.streamedLedgerArenaChunk`); 0 off the ledger.
+    reserved_chunk: u32 = 0,
+    /// Marginal expert slots/layer traded relative to a bare `b.min` arena floor to preserve `reserved_chunk` (#1156).
+    slots_traded_for_chunk: u16 = 0,
 };
 
 pub const TotalMemoryEval = struct {
@@ -844,6 +885,7 @@ pub fn evaluateWeightsBudget(
     const fit_need = expertStreamingFitNeed(&planned, 0, resident);
     const preflight_need = bills_mlx.loadRequirementBytes(&planned, weights, mtp_on, 0);
     const cooler = bills_mlx.ledgerBesideLoadBytes(&planned);
+    const reserved_chunk: u32 = if (bills_ledger.ledgerArch(&planned)) bills_mlx.streamedLedgerArenaChunk(&planned) else 0;
     const total_need = @max(budget_need, @max(fit_need, preflight_need)) +| cooler;
     const scratch = led.workspace_bytes +| led.selected_bytes +| led.bounce_bytes +| led.pool_bytes +| led.kept_bytes;
     return .{
@@ -863,6 +905,7 @@ pub fn evaluateWeightsBudget(
             .preflight_need_bytes = preflight_need,
             .slots_per_layer = plan.cache.slots_per_layer,
             .resident = led.resident,
+            .reserved_chunk = reserved_chunk,
         },
     };
 }
@@ -948,6 +991,22 @@ pub fn solveMemoryBudgetForPack(
                         }
                     }
                     hi = mid;
+                }
+            }
+            if (!best.breakdown.resident and bills_ledger.ledgerArch(&best.config)) {
+                const floor_min: u32 = switch (settings_resolve.chunkBounds(&best.config)) {
+                    .bounds => |b| b.min,
+                    .refused => bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+                };
+                if (best.breakdown.reserved_chunk > floor_min) {
+                    var s_floor: u64 = best.breakdown.slots_per_layer;
+                    while (s_floor < max_slots) : (s_floor += 1) {
+                        const probe_ev = evaluateWeightsBudget(pack, fixed +| (s_floor + 1) *| per_slot, vision, beside_drafter, mtp_on) orelse break;
+                        const floor_cooler = bills_ledger.ledgerBesideLoadBytesFor(&probe_ev.config, bills_mlx.warmFloorChunkBytes(&probe_ev.config));
+                        const bare_dearest = @max(probe_ev.breakdown.budget_need_bytes, @max(probe_ev.breakdown.fit_need_bytes, probe_ev.breakdown.preflight_need_bytes));
+                        if (bare_dearest +| floor_cooler > total_budget_bytes) break;
+                    }
+                    best.breakdown.slots_traded_for_chunk = @intCast(s_floor -| best.breakdown.slots_per_layer);
                 }
             }
             return .{ .fits = best };
@@ -1091,6 +1150,20 @@ pub fn memoryBudgetBreakdownLine(buf: []u8, asked_tenths: u32, plan: StreamingPl
         @as(f64, @floatFromInt(b.serving_bytes)) / 1e9,
         @as(f64, @floatFromInt(b.total_need_bytes)) / 1e9,
     }) catch "[expert-stream] memory budget";
+}
+
+/// Boot notice emitted when a streamed static-bill load traded marginal expert slots to reserve a wider
+/// prefill chunk arena (#1156). Null for resident loads, explicit chunk pins, or when no slots were traded.
+pub fn streamedChunkTradeLine(buf: []u8, ev: TotalMemoryEval) ?[]const u8 {
+    if (ev.breakdown.resident or ev.breakdown.slots_traded_for_chunk == 0 or ev.breakdown.reserved_chunk == 0) return null;
+    const arena_mb = bills_mlx.ledgerArenaFloorBytes(&ev.config) >> 20;
+    const bare_slots: u32 = @as(u32, ev.breakdown.slots_per_layer) + @as(u32, ev.breakdown.slots_traded_for_chunk);
+    return std.fmt.bufPrint(buf, "[expert-stream] reserved prefill chunk {d} arena ({d} MB; {d} -> {d} slots/layer) to avoid extra SSD prefill forwards", .{
+        ev.breakdown.reserved_chunk,
+        arena_mb,
+        bare_slots,
+        ev.breakdown.slots_per_layer,
+    }) catch null;
 }
 
 /// Boot notice emitted when resident mode inside `--memory-budget-gb` trades down unpinned auto context

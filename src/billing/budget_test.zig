@@ -1080,9 +1080,10 @@ test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill
     try testing.expect(warm_vis >= 2_792 * (1 << 20));
     try testing.expect(warm_vis < 3_100 * (1 << 20));
     try testing.expectEqual(
-        bills_machine.billMarginBytes() +| bills_policy.heldPointsBill(&ev.config) +| warm_vis,
+        bills_machine.billMarginBytes() +| bills_policy.heldPointsBill(&ev.config) +| bills_mlx.ledgerArenaFloorBytes(&ev.config),
         ev.breakdown.cooler_bytes,
     );
+    try testing.expect(ev.breakdown.reserved_chunk >= 2048);
     try testing.expect(ev.breakdown.slots_per_layer >= 380);
 
     const solved_48_novis = try solveMemoryBudgetForPack(&pack, 48 * GiB, false, 0, true);
@@ -1097,7 +1098,7 @@ test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill
     const warm_novis = bills_mlx.warmFloorChunkBytes(&ev_novis.config);
     try testing.expectEqual(bills_mlx.warmFloorChunkBytes(&res_novis), warm_novis);
     try testing.expect(warm_novis < 1_700 * (1 << 20));
-    try testing.expect(ev.breakdown.cooler_bytes >= ev_novis.breakdown.cooler_bytes + GiB);
+    try testing.expect(warm_vis >= warm_novis + GiB);
     try testing.expect(ev_novis.breakdown.slots_per_layer > ev.breakdown.slots_per_layer);
 
     // 3. Offline layer-major capture disables union_within_cache: loadStagingBytes honestly bills the full union workspace.

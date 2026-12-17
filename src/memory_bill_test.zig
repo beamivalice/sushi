@@ -1350,7 +1350,9 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
     try testing.expect(r3.admitted_chunk_rows >= 512);
     try testing.expectEqual(@as(u32, 262_144), r3.effective_context_tokens);
 
-    // 2. Auto context (--ctx-size omitted) with --memory-budget-gb 108 --max-concurrent 3: also FITS with >= 65536 ctx.
+    // 2. Auto context (--ctx-size omitted) with --memory-budget-gb 108 --max-concurrent 3: also FITS with >= 65536 ctx
+    //    and admits the reserved wide prefill chunk (>= 2048), matching live `chooseLedgerPrefillChunk` (#1156);
+    //    explicit --prefill-chunk-min 512 opts out to bare floor.
     var r3_auto = try compute(a, io, dir_path, .{
         .pack = dir_path,
         .memory_budget_tenths = 1080,
@@ -1362,10 +1364,40 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
     defer r3_auto.deinit(a);
     try testing.expect(r3_auto.fits);
     try testing.expectEqual(@as(u32, 3), r3_auto.max_concurrent);
+    try testing.expect(r3_auto.admitted_chunk_rows >= 2048);
     try testing.expect(r3_auto.effective_context_tokens >= 65_536);
+    try testing.expect(r3_auto.effective_context_tokens <= r3_auto.max_fitting_context_tokens);
     try testing.expect(r3_auto.total_need_bytes <= 108 * GiB);
 
-    // 3. Explicit --prefill-chunk-min 2048 with --memory-budget-gb 108 --max-concurrent 3 admits 2048-row chunks.
+    var r3_auto_512 = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 1080,
+        .ctx_size = 0,
+        .max_concurrent = 3,
+        .prefill_chunk_min = 512,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_128);
+    defer r3_auto_512.deinit(a);
+    try testing.expect(r3_auto_512.fits);
+    try testing.expectEqual(@as(u32, 512), r3_auto_512.admitted_chunk_rows);
+    try testing.expect(r3_auto_512.expert_slots_per_layer > r3_auto.expert_slots_per_layer);
+
+    // 3. Explicit --prefill-chunk-min 2048 vs 512 with --memory-budget-gb 108 --max-concurrent 3:
+    //    explicit --prefill-chunk-min pins the exact pre-load arena floor (2048 trims slots vs explicit 512),
+    //    while unpinned `r3` already reserves a wide streamed chunk (>= 2048) instead of starving to 512 (#1156).
+    try testing.expect(r3.admitted_chunk_rows >= 2048);
+    var r3_512 = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 1080,
+        .ctx_size = 262_144,
+        .max_concurrent = 3,
+        .prefill_chunk_min = 512,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_128);
+    defer r3_512.deinit(a);
+    try testing.expect(r3_512.fits);
     var r3_2048 = try compute(a, io, dir_path, .{
         .pack = dir_path,
         .memory_budget_tenths = 1080,
@@ -1379,7 +1411,7 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
     try testing.expect(r3_2048.fits);
     try testing.expectEqual(@as(u32, 3), r3_2048.max_concurrent);
     try testing.expectEqual(@as(u32, 2048), r3_2048.admitted_chunk_rows);
-    try testing.expect(r3_2048.expert_slots_per_layer < r3.expert_slots_per_layer);
+    try testing.expect(r3_2048.expert_slots_per_layer < r3_512.expert_slots_per_layer);
     try testing.expect(r3_2048.total_need_bytes <= 108 * GiB);
 
     // 4. Legacy --ssd-budget-gb compatibility: weights stay fixed while 3 concurrent slots fit under machine ceiling.
