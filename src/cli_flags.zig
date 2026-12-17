@@ -61,6 +61,7 @@ pub const LaunchServe = struct {
 /// All parsed CLI launch flags for serve, run, bench, and offline single-prompt modes.
 pub const LaunchArgs = struct {
     model_dir: []const u8 = DEFAULT_MODEL_DIR,
+    alias_flag: ?[]const u8 = null,
     models_root: ?[]const u8 = null, // --model-dir for plan 05 discovery
     // Additional `--model-dir` folders, scanned after the first. Fixed-size:
     // a handful of library folders is the shape this serves, and a bound the
@@ -245,6 +246,12 @@ pub fn tryParseLaunchArgs(
                 .model => {
                     i += 1;
                     out.model_dir = cli_mod.resolveRelativeDir(allocator, io, args[i]) orelse args[i];
+                },
+                .alias => {
+                    i += 1;
+                    out.alias_flag = flag_value.parseModelAlias(args[i]) catch |err| {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--alias: {s}; got '{s}'", .{ flag_value.aliasErrorReason(err), args[i] }) };
+                    };
                 },
                 .port => {
                     i += 1;
@@ -750,6 +757,20 @@ pub fn tryValidateAndFinalize(
 
     if (parsed.prompt != null and (parsed.serve_explicit or (ctx.use_default_models_root and !ctx.has_run_model_dir) or parsed.host_flag != null or parsed.port_flag != null or parsed.run_opts.tools)) {
         return .{ .prompt_mode_conflict = ParseDiagnostic.fmt(.conflict, "--prompt/-p cannot be combined with serve, --serve, --host, --port, or --tool on; it uses a private local listener and exits after one reply.", .{}) };
+    }
+    if (parsed.alias_flag != null) {
+        if (ctx.in_process) {
+            return .{ .refused = ParseDiagnostic.fmt(.conflict, "sushi bench --model: --alias does not apply, it starts no server", .{}) };
+        }
+        if (!ctx.has_run_model_dir and parsed.model_dir.len == 0) {
+            return .{ .refused = ParseDiagnostic.fmt(.conflict, "--alias requires --model <dir> or `sushi run <model>` (headless serve has no single launch model to alias)", .{}) };
+        }
+        if (parsed.prompt != null) {
+            return .{ .prompt_mode_conflict = ParseDiagnostic.fmt(.conflict, "--prompt/-p cannot be combined with --alias; it uses a private local listener and exits after one reply.", .{}) };
+        }
+        if (!(parsed.serve_mode or ctx.use_default_models_root or ctx.has_run_model_dir)) {
+            return .{ .refused = ParseDiagnostic.fmt(.conflict, "--alias requires serve mode (`sushi serve --model <dir>`, `sushi --model <dir> --serve`, or `sushi run <model>`)", .{}) };
+        }
     }
     const bind = if (parsed.prompt != null or ctx.in_process)
         http.resolveBind(parsed.host_flag, 0, server_state.default_port)
@@ -1862,4 +1883,80 @@ test "launch flags: Engram accepts explicit auto and rejects unsupported choices
 
 test "launch flags: --guest-manifest routes to compat print without refusal" {
     try std.testing.expect(tryParseLaunchArgs(std.testing.allocator, std.testing.io, &.{ "sushi", "--guest-manifest" }, 1) == .print_guest_manifest);
+}
+
+test "launch flags: --alias parses valid IDs, rejects bad/missing/equals values, and validates serve/model requirements" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const saved_locks = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved_locks;
+
+    // 1. Valid serve modes: `--model --serve`, `sushi serve --model`, `sushi run <model>`.
+    {
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/models/pack", "--serve", "--alias", "gpt-4o" }, 1).ok;
+        try std.testing.expectEqualStrings("gpt-4o", p.alias_flag.?);
+        model_settings_mod.launch_locks = .{};
+        try std.testing.expect(tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false }) == .ok);
+    }
+    {
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "serve", "--model", "/models/pack", "--alias", "anthropic/claude-sonnet-4-5" }, 2).ok;
+        try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-5", p.alias_flag.?);
+        model_settings_mod.launch_locks = .{};
+        try std.testing.expect(tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = true }) == .ok);
+    }
+    {
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "run", "qwen3.8-flash-next", "--alias", "claude-opus-4-6" }, 3).ok;
+        try std.testing.expectEqualStrings("claude-opus-4-6", p.alias_flag.?);
+        model_settings_mod.launch_locks = .{};
+        try std.testing.expect(tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = true, .use_default_models_root = true }) == .ok);
+    }
+    // Last --alias wins.
+    {
+        const p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--alias", "first", "--alias", "second" }, 1).ok;
+        try std.testing.expectEqualStrings("second", p.alias_flag.?);
+    }
+
+    // 2. Missing value, equals form, and invalid values refused at parse time.
+    {
+        const r = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--alias" }, 1);
+        try std.testing.expect(r == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.missing_value, r.refused.kind);
+    }
+    {
+        const r = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--alias=gpt-4o" }, 1);
+        try std.testing.expect(r == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.unknown_flag, r.refused.kind);
+    }
+    for ([_][]const u8{ "", "   ", "bad\nid", "/abs/path", "foo/", "~/home", "a/../b", "sushi", "rescan", "load-preview", "foo?bar" }) |bad| {
+        const r = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--alias", bad }, 1);
+        try std.testing.expect(r == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.bad_value, r.refused.kind);
+        try std.testing.expect(std.mem.indexOf(u8, r.refused.message(), "--alias") != null);
+    }
+
+    // 3. Cross-flag conflicts: headless serve, offline mode, --prompt, and in-process bench.
+    {
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "serve", "--alias", "gpt-4o" }, 2).ok;
+        const v = tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = true });
+        try std.testing.expect(v == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.conflict, v.refused.kind);
+        try std.testing.expect(std.mem.indexOf(u8, v.refused.message(), "--alias") != null);
+    }
+    {
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--alias", "gpt-4o" }, 1).ok;
+        const v = tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false });
+        try std.testing.expect(v == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.conflict, v.refused.kind);
+    }
+    {
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "-p", "hi", "--alias", "gpt-4o" }, 1).ok;
+        const v = tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false });
+        try std.testing.expect(v == .prompt_mode_conflict);
+    }
+    {
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--alias", "gpt-4o" }, 1).ok;
+        const v = tryValidateAndFinalize(a, io, &p, .{ .in_process = true, .has_run_model_dir = false, .use_default_models_root = false });
+        try std.testing.expect(v == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.conflict, v.refused.kind);
+    }
 }

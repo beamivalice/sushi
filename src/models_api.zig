@@ -876,7 +876,7 @@ pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []con
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
-    var id_buf: [512]u8 = undefined;
+    var id_buf: [3 * flag_value.MAX_ALIAS_BYTES]u8 = undefined;
     const id = if (raw_id.len <= id_buf.len) blk: {
         @memcpy(id_buf[0..raw_id.len], raw_id);
         break :blk std.Uri.percentDecodeInPlace(id_buf[0..raw_id.len]);
@@ -1344,6 +1344,7 @@ const ProcessMemory = struct {
 fn renderPropsBody(
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
+    model_id: []const u8,
     ctx_str: []const u8,
     active_mem: usize,
     peak_mem: usize,
@@ -1361,16 +1362,17 @@ fn renderPropsBody(
 ) ![]u8 {
     const memory = try renderMemoryObject(allocator, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, kv_cache_mem, process, memory_json);
     defer allocator.free(memory);
+    const displayed_model = if (model_id.len > 0) model_id else config.model_type;
     return std.fmt.allocPrint(allocator,
         \\{{"default_generation_settings":{{"model":{f},"n_ctx":{s}}},"total_slots":{d},"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{s}{s}}}
     , .{
-        json_text.Str{ .s = config.model_type }, ctx_str,
-        resolvedTotalSlots(config),              config.vocab_size,
-        config.hidden_size,                      config.num_hidden_layers,
-        config.num_attention_heads,              config.num_key_value_heads,
-        config.head_dim,                         config.quant_bits,
-        config.quant_group_size,                 config.max_position_embeddings,
-        memory,                                  extra_json,
+        json_text.Str{ .s = displayed_model }, ctx_str,
+        resolvedTotalSlots(config),            config.vocab_size,
+        config.hidden_size,                    config.num_hidden_layers,
+        config.num_attention_heads,            config.num_key_value_heads,
+        config.head_dim,                       config.quant_bits,
+        config.quant_group_size,               config.max_position_embeddings,
+        memory,                                extra_json,
     });
 }
 
@@ -1830,7 +1832,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ transfer_json, ngram_json, batching_json, settings_json, update_json, fallbacks_json, fast_model_json, revision_json });
     defer allocator.free(extra_json);
 
-    const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
+    const body = try renderPropsBody(allocator, config, request_policy.servedModelId(lm, config), ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -1868,7 +1870,7 @@ test "a load on the ledger's /props shows each line, the budget and what is comm
     defer testing.allocator.free(after.json);
     try testing.expectEqual(@as(?u64, 8156), after.active);
     try testing.expectEqual(@as(?u64, 9656), after.peak);
-    const body = try renderPropsBody(testing.allocator, &config, "4096", memory.active.?, after.peak.?, 0, 0, 0, 0, .{ .active = 99_000, .peak = 120_000, .metal = 105_000 }, memory.json, "");
+    const body = try renderPropsBody(testing.allocator, &config, "", "4096", memory.active.?, after.peak.?, 0, 0, 0, 0, .{ .active = 99_000, .peak = 120_000, .metal = 105_000 }, memory.json, "");
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -1899,7 +1901,7 @@ test "/props total_slots is the rows the load serves at once" {
     var config = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
     for ([_]u32{ 1, 4 }) |rows| {
         config.max_concurrent = rows;
-        const body = try renderPropsBody(testing.allocator, &config, "4096", 0, 0, 0, 0, 0, 0, .{}, "", "");
+        const body = try renderPropsBody(testing.allocator, &config, "", "4096", 0, 0, 0, 0, 0, 0, .{}, "", "");
         defer testing.allocator.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
         defer parsed.deinit();
@@ -2007,7 +2009,7 @@ test "renderPropsBody omits chat_template" {
     config.max_position_embeddings = 8192;
     config.model_type = "not_a_served_arch";
 
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 0, .{}, "", "");
+    const body = try renderPropsBody(testing.allocator, &config, "", "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 0, .{}, "", "");
     defer testing.allocator.free(body);
 
     try testing.expect(std.mem.indexOf(u8, body, "\"chat_template\"") == null);
@@ -2030,7 +2032,7 @@ test "settingsPropsJson: /props names the vision choice and a streamed tower's b
     const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 2048, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .vision = .{ .loaded = true, .source = "--vision", .tower_bytes = 493_389_824, .encode_bytes = 5_000_000_000 } });
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
+    const body = try renderPropsBody(testing.allocator, &config, "", "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -2106,7 +2108,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
     config.model_type = "not_a_served_arch";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
+    const body = try renderPropsBody(testing.allocator, &config, "", "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -2152,7 +2154,7 @@ test "templateFallbacksPropsJson: /props counts renders that fell back to the ge
     const frag = try templateFallbacksPropsJson(testing.allocator, 3);
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
+    const body = try renderPropsBody(testing.allocator, &config, "", "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -2170,7 +2172,7 @@ test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
 
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen4_exp";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
+    const body = try renderPropsBody(testing.allocator, &config, "", "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -2193,7 +2195,7 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     config.max_position_embeddings = 8192;
 
     const proc: ProcessMemory = .{ .active = 77_000, .peak = 88_000, .metal = 99_000 };
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
+    const body = try renderPropsBody(testing.allocator, &config, "", "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
     defer testing.allocator.free(body);
 
     // Hit every field a known consumer reads.
@@ -2229,12 +2231,12 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
 
     // total_slots reflects resolved config.max_concurrent (clamped >= 1), and no-model falls back to server max_concurrent/1.
     config.max_concurrent = 4;
-    const body4 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
+    const body4 = try renderPropsBody(testing.allocator, &config, "", "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
     defer testing.allocator.free(body4);
     try testing.expect(std.mem.indexOf(u8, body4, "\"total_slots\":4") != null);
 
     config.max_concurrent = 0;
-    const body0 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
+    const body0 = try renderPropsBody(testing.allocator, &config, "", "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
     defer testing.allocator.free(body0);
     try testing.expect(std.mem.indexOf(u8, body0, "\"total_slots\":1") != null);
 
@@ -3460,7 +3462,7 @@ test "/props fast_model object reflects configured/active/mode and launch-flag p
     {
         const frag = try fast_model.fastModelPropsJson(a, resolvePropsFastModel(io, primary.id, &fast_buf));
         defer a.free(frag);
-        const body = try renderPropsBody(a, &cfg, "4096", 0, 0, 0, 0, 0, 0, .{}, "", frag);
+        const body = try renderPropsBody(a, &cfg, primary.id, "4096", 0, 0, 0, 0, 0, 0, .{}, "", frag);
         defer a.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
@@ -3484,7 +3486,7 @@ test "/props fast_model object reflects configured/active/mode and launch-flag p
     {
         const frag = try fast_model.fastModelPropsJson(a, resolvePropsFastModel(io, primary.id, &fast_buf));
         defer a.free(frag);
-        const body = try renderPropsBody(a, &cfg, "4096", 0, 0, 0, 0, 0, 0, .{}, "", frag);
+        const body = try renderPropsBody(a, &cfg, primary.id, "4096", 0, 0, 0, 0, 0, 0, .{}, "", frag);
         defer a.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
@@ -3507,4 +3509,145 @@ test "/props fast_model object reflects configured/active/mode and launch-flag p
         try testing.expectEqualStrings("small-m", res.active.?);
     }
     _ = huge;
+}
+
+test "issue #1155: /v1/models, /v1/models/{id}, and /props expose the aliased served model ID" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw/config.json",
+        .data = "{\"model_type\":\"qwen4_exp\",\"max_position_embeddings\":32768}",
+    });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const model_dir = try std.fmt.allocPrint(a, "{s}/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .{root_path});
+    defer a.free(model_dir);
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerLaunchFolderWithAlias(model_dir, "openai/gpt-4o");
+    try reg.setDefault(entry.id);
+
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 32768 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "{{ messages }}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+    entry.config = &cfg;
+    entry.chat_config = &chat_cfg;
+    entry.state = .ready;
+    defer {
+        entry.config = null;
+        entry.chat_config = null;
+        entry.state = .unloaded;
+    }
+
+    const prev_reg = server_state.global_registry;
+    server_state.global_registry = reg;
+    defer server_state.global_registry = prev_reg;
+
+    // 1. GET /v1/models lists the alias as id (and not the original folder basename).
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        try handleModels(a, &wire.conn);
+        var buf: [8192]u8 = undefined;
+        const raw = wire.read(&buf);
+        const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingBody;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw[split + 4 ..], .{});
+        defer parsed.deinit();
+        const data = parsed.value.object.get("data").?.array.items;
+        try testing.expectEqual(@as(usize, 1), data.len);
+        try testing.expectEqualStrings("openai/gpt-4o", data[0].object.get("id").?.string);
+    }
+
+    // 2. GET /v1/models/{alias} (both verbatim and %2F-encoded) retrieves the aliased model; original name 404s.
+    for ([_][]const u8{ "openai/gpt-4o", "openai%2Fgpt-4o" }) |req_id| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        try handleModelGet(a, &wire.conn, req_id);
+        var buf: [8192]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingBody;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw[split + 4 ..], .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("openai/gpt-4o", parsed.value.object.get("id").?.string);
+    }
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        try handleModelGet(a, &wire.conn, "Qwen3.8-Flash-Next-Sushi-STQ-4bpw");
+        var buf: [2048]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404 "));
+    }
+
+    // 3. /props exposes the alias in default_generation_settings.model (falling back to model_type only when empty).
+    {
+        const body = try renderPropsBody(a, &cfg, request_policy.servedModelId(entry, &cfg), "32768", 0, 0, 0, 0, 0, 0, .{}, "", "");
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const dgs = parsed.value.object.get("default_generation_settings").?.object;
+        try testing.expectEqualStrings("openai/gpt-4o", dgs.get("model").?.string);
+    }
+    {
+        const body = try renderPropsBody(a, &cfg, "", "32768", 0, 0, 0, 0, 0, 0, .{}, "", "");
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const dgs = parsed.value.object.get("default_generation_settings").?.object;
+        try testing.expectEqualStrings("qwen4_exp", dgs.get("model").?.string);
+    }
+
+    // 4. Special JSON characters (e.g. quotes) escape cleanly across /v1/models, /v1/models/{id}, and /props,
+    //    and fully percent-encoded max-length aliases (>512 encoded bytes) still decode on GET /v1/models/{id}.
+    {
+        const quoted_alias = "org/model\"quoted";
+        _ = try reg.registerLaunchFolderWithAlias(model_dir, quoted_alias);
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        try handleModelGet(a, &wire.conn, "org%2Fmodel%22quoted");
+        var buf: [8192]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingBody;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw[split + 4 ..], .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(quoted_alias, parsed.value.object.get("id").?.string);
+
+        const props_body = try renderPropsBody(a, &cfg, request_policy.servedModelId(entry, &cfg), "32768", 0, 0, 0, 0, 0, 0, .{}, "", "");
+        defer a.free(props_body);
+        var props_parsed = try std.json.parseFromSlice(std.json.Value, a, props_body, .{});
+        defer props_parsed.deinit();
+        try testing.expectEqualStrings(quoted_alias, props_parsed.value.object.get("default_generation_settings").?.object.get("model").?.string);
+    }
+    {
+        var max_alias: [flag_value.MAX_ALIAS_BYTES]u8 = @splat('a');
+        var enc_max: [3 * flag_value.MAX_ALIAS_BYTES]u8 = undefined;
+        for (0..flag_value.MAX_ALIAS_BYTES) |idx| {
+            enc_max[idx * 3 + 0] = '%';
+            enc_max[idx * 3 + 1] = '6';
+            enc_max[idx * 3 + 2] = '1';
+        }
+        _ = try reg.registerLaunchFolderWithAlias(model_dir, &max_alias);
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        try handleModelGet(a, &wire.conn, &enc_max);
+        var buf: [8192]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingBody;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw[split + 4 ..], .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(&max_alias, parsed.value.object.get("id").?.string);
+    }
 }

@@ -2704,3 +2704,295 @@ test "cache import authenticates and admits the declared bytes before reading th
         if (authenticated) try t.expect(std.mem.indexOf(u8, response, "identity_pending") != null);
     }
 }
+
+test "issue #1155: --alias routes and echoes aliased served model ID across all OpenAI, Anthropic, Responses, Gemini, /v1/models, and /props endpoints" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "beamster/OrigPack");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "beamster/OrigPack/config.json",
+        .data = "{\"model_type\":\"qwen4_exp\",\"max_position_embeddings\":32768}",
+    });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const model_dir = try std.fmt.allocPrint(a, "{s}/beamster/OrigPack", .{root_path});
+    defer a.free(model_dir);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0, .max_position_embeddings = 32768 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+
+    const reg = try ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    const alias_id = "openai/gpt-4o";
+    const lm = try reg.registerLaunchFolderWithAlias(model_dir, alias_id);
+    try reg.setDefault(lm.id);
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.state = .ready;
+    defer {
+        lm.config = null;
+        lm.tokenizer = null;
+        lm.chat_config = null;
+        lm.state = .unloaded;
+    }
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    sch.registry = reg;
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const prev_sch = server_state.global_scheduler;
+    const prev_reg = server_state.global_registry;
+    const prev_ctx = server_state.server_config.max_context_size;
+    server_state.global_scheduler = &sch;
+    server_state.global_registry = reg;
+    server_state.server_config.max_context_size = 4096;
+    defer {
+        server_state.global_scheduler = prev_sch;
+        server_state.global_registry = prev_reg;
+        server_state.server_config.max_context_size = prev_ctx;
+    }
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        abort: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.orderedRemove(0);
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 4;
+            slot.cached_tokens = 0;
+            slot.completion_tokens = 2;
+            slot.pushToken('O');
+            slot.pushToken('K');
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    const runHttp = struct {
+        fn call(alloc: std.mem.Allocator, test_io: std.Io, raw_req: []const u8) ![]u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            defer _ = std.c.close(sv[1]);
+            const wide: c_int = 256 * 1024;
+            _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+            _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+            var sent: usize = 0;
+            while (sent < raw_req.len) {
+                const n = std.c.write(sv[1], raw_req[sent..].ptr, raw_req.len - sent);
+                try t.expect(n > 0);
+                sent += @intCast(n);
+            }
+            _ = std.posix.system.shutdown(sv[1], std.posix.SHUT.WR);
+            var conn: http_conn.Conn = undefined;
+            http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, test_io);
+            {
+                defer _ = std.c.close(sv[0]);
+                try handleConnection(alloc, &conn);
+            }
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(sv[1], &buf, buf.len);
+                if (n <= 0) break;
+                try out.appendSlice(alloc, buf[0..@intCast(n)]);
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    }.call;
+
+    // 1. Full HTTP routing via handleConnection: /v1/models, /v1/models/{alias} (verbatim and %2F),
+    //    /props?model=..., and 404 on replaced original id across /v1/models/{id}, chat, and Gemini.
+    {
+        const raw = try runHttp(a, io, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        const body = raw[(std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingBody) + 4 ..];
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try t.expectEqualStrings(alias_id, parsed.value.object.get("data").?.array.items[0].object.get("id").?.string);
+    }
+    for ([_][]const u8{
+        "GET /v1/models/openai/gpt-4o HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "GET /v1/models/openai%2Fgpt-4o HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    }) |req| {
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        const body = raw[(std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingBody) + 4 ..];
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try t.expectEqualStrings(alias_id, parsed.value.object.get("id").?.string);
+    }
+    {
+        const raw = try runHttp(a, io, "GET /v1/models/OrigPack HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404 Not Found"));
+        try t.expect(std.mem.indexOf(u8, raw, "model_not_found") != null);
+    }
+    {
+        const raw = try runHttp(a, io, "GET /props?model=openai%2Fgpt-4o HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        try t.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model: openai/gpt-4o\r\n") != null);
+        const body = raw[(std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingBody) + 4 ..];
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try t.expectEqualStrings(alias_id, parsed.value.object.get("default_generation_settings").?.object.get("model").?.string);
+    }
+    {
+        const body = "{\"model\":\"OrigPack\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const req = try std.fmt.allocPrint(a, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404 Not Found"));
+        try t.expect(std.mem.indexOf(u8, raw, "model_not_found") != null);
+    }
+    {
+        const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}";
+        const req = try std.fmt.allocPrint(a, "POST /v1beta/models/OrigPack:generateContent HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404 Not Found"));
+    }
+
+    // 2. Every generative & count-tokens surface reports the alias in its response model field and X-Sushi-Model header.
+    const Surface = enum { chat, completions, messages, messages_count_tokens, responses, gemini_gen, gemini_count };
+    for ([_]Surface{ .chat, .completions, .messages, .messages_count_tokens, .responses, .gemini_gen, .gemini_count }) |surf| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        const wide: c_int = 256 * 1024;
+        _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+        _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+        var conn: http_conn.Conn = undefined;
+        http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, io);
+
+        const needs_driver = surf != .messages_count_tokens and surf != .gemini_count;
+        var driver = Driver{ .sch = &sch };
+        const th: ?std.Thread = if (needs_driver) try std.Thread.spawn(.{}, Driver.run, .{&driver}) else null;
+        const call_res = switch (surf) {
+            .chat => chat_completions.handleChatCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .completions => completions.handleCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"prompt\":\"hi\"}", lm),
+            .messages => anthropic.handleAnthropicMessages(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .messages_count_tokens => anthropic.handleAnthropicCountTokens(a, &conn, "{\"model\":\"openai/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .responses => responses_api.handleResponses(a, &conn, "{\"model\":\"openai/gpt-4o\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm, .{}),
+            .gemini_gen => gemini_api.handleGemini(a, &conn, "/v1beta/models/openai/gpt-4o:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
+            .gemini_count => gemini_api.handleGemini(a, &conn, "/v1beta/models/openai%2Fgpt-4o:countTokens", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}", lm, .count_tokens),
+        };
+        if (th) |thread| {
+            driver.shutdown();
+            _ = std.c.close(sv[0]);
+            thread.join();
+        } else {
+            _ = std.c.close(sv[0]);
+        }
+        try call_res;
+
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(a);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &buf, buf.len);
+            if (n <= 0) break;
+            try raw.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        try t.expect(std.mem.startsWith(u8, raw.items, "HTTP/1.1 200 OK"));
+        try t.expect(std.mem.indexOf(u8, raw.items, "X-Sushi-Model: openai/gpt-4o\r\n") != null);
+        const body = raw.items[(std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.MissingBody) + 4 ..];
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        switch (surf) {
+            .chat, .completions, .messages, .responses => {
+                try t.expectEqualStrings(alias_id, parsed.value.object.get("model").?.string);
+            },
+            .gemini_gen => {
+                try t.expectEqualStrings(alias_id, parsed.value.object.get("modelVersion").?.string);
+            },
+            .messages_count_tokens => {
+                try t.expect(parsed.value.object.get("input_tokens") != null);
+            },
+            .gemini_count => {
+                try t.expect(parsed.value.object.get("totalTokens") != null);
+            },
+        }
+    }
+
+    // 3. Alias containing JSON-special quote characters escapes cleanly in response JSON and X-Sushi-Model.
+    const quoted_alias = "org/model\"quoted";
+    _ = try reg.registerLaunchFolderWithAlias(model_dir, quoted_alias);
+    for ([_]Surface{ .chat, .completions, .messages, .responses, .gemini_gen }) |surf| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        const wide: c_int = 256 * 1024;
+        _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+        _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+        var conn: http_conn.Conn = undefined;
+        http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, io);
+
+        var driver = Driver{ .sch = &sch };
+        const thread = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        const call_res = switch (surf) {
+            .chat => chat_completions.handleChatCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .completions => completions.handleCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"prompt\":\"hi\"}", lm),
+            .messages => anthropic.handleAnthropicMessages(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .responses => responses_api.handleResponses(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm, .{}),
+            .gemini_gen => gemini_api.handleGemini(a, &conn, "/v1beta/models/org%2Fmodel%22quoted:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
+            else => unreachable,
+        };
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        thread.join();
+        try call_res;
+
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(a);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &buf, buf.len);
+            if (n <= 0) break;
+            try raw.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        try t.expect(std.mem.startsWith(u8, raw.items, "HTTP/1.1 200 OK"));
+        try t.expect(std.mem.indexOf(u8, raw.items, "X-Sushi-Model: org/model\"quoted\r\n") != null);
+        const body = raw.items[(std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.MissingBody) + 4 ..];
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        if (surf == .gemini_gen) {
+            try t.expectEqualStrings(quoted_alias, parsed.value.object.get("modelVersion").?.string);
+        } else {
+            try t.expectEqualStrings(quoted_alias, parsed.value.object.get("model").?.string);
+        }
+    }
+}

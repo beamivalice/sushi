@@ -190,8 +190,14 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
   `org/repo`) resolves by folder identity (`routeRequestModel` → `registry.peekByPath`); any other unknown or
   non-matching `model` name is rejected with `404` `model_not_found` (`"Unknown model id"`, shaped as Anthropic
   `not_found_error` / Gemini `NOT_FOUND` on their routes), consistent with `/v1/load-model` — never silently served by
-  the default pack. Every model-backed `2xx` response reports the actual served pack id (`request_policy.servedModelId`)
-  in both the response `model` field and the `X-Sushi-Model` header (with `Access-Control-Expose-Headers: X-Sushi-Model`).
+  the default pack. Launching with `--alias <name>` (with `--model <dir>` or `sushi run <model>` in serve mode)
+  replaces the launch model's default folder/discovery ID with `<name>` in `/v1/models`, `/v1/models/{id}`, `/props`
+  (`default_generation_settings.model`), `X-Sushi-Model`, and response `"model"` / Gemini `"modelVersion"` fields
+  (conflicts with another discovered model ID, invalid/path-pitfall characters, and reserved names like `"sushi"` are
+  refused at startup; omitting `model`, sending `"sushi"`, or passing the model's path still routes to the aliased
+  entry, while the replaced default folder ID returns 404). Every model-backed `2xx` response reports the actual served
+  pack id (`request_policy.servedModelId`) in both the response `model` field and the `X-Sushi-Model` header (with
+  `Access-Control-Expose-Headers: X-Sushi-Model`).
 - **A request routes by its top-level `model` key only** (`request_model.extractTopLevelModel` / `request_model.parseBodyObject` via `std.json.Scanner`): decodes JSON-escaped keys (e.g. `"\u006dodel"`) and escaped values (e.g. Swift's `\/`, `\u002f`, surrogate pairs), skips every nested value so a `metadata`, tool schema, `input`, or message that spells `"model"` never picks a model, and rejects duplicate top-level `"model"` keys with 400 (`request_model.duplicate_model_message`) in the route's own error envelope before any model load.
 - **One conversation renders one prompt on every surface** (the `one conversation renders the same prompt` test in
   `anthropic.zig`): text parts, Anthropic text and thinking blocks and Responses reasoning parts join by one rule

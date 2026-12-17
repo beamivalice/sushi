@@ -89,6 +89,11 @@ const shared =
     \\
     \\Options:
     \\  --model <dir>       Path to MLX model directory
+    \\  --alias <name>      Override the launch model's served model ID in /v1/models,
+    \\                      /props, X-Sushi-Model, and response "model" fields (replaces
+    \\                      its default folder/discovery ID; requires --model or
+    \\                      `sushi run <model>` in serve mode; omitting `model` or
+    \\                      sending "sushi" still routes to it)
     \\  --serve             Start HTTP server mode
     \\  --host <ip>         Bind address (default: 127.0.0.1 — this Mac only;
     \\                      0.0.0.0 opens it to the local network)

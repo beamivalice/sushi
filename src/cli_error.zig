@@ -25,6 +25,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.ConflictingFlags => "two flags conflict; pass one",
         error.MissingRequired => "a required flag is missing",
         error.MissingModel => "--model <pack folder> is required",
+        error.AliasConflict => "--alias conflicts with another discovered model of the same id",
         error.MissingPrompts => "--prompts <fixture folder, .jsonl, or standard4> is required",
         error.MissingOut => "--out <folder> is required",
         error.MissingFixture => "--fixture <teacher fixture folder> is required",
@@ -51,6 +52,7 @@ test "cli error: a raw error name becomes a sentence" {
     try t.expect(std.mem.indexOf(u8, describe(error.UnknownSubcommand), "unknown subcommand") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.BaselineUnreadable), "baseline.json") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.MissingModel), "--model") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.AliasConflict), "--alias") != null);
     try t.expectEqualStrings("OutOfMemory", describe(error.OutOfMemory));
 }
 

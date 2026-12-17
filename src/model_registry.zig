@@ -1179,10 +1179,39 @@ pub const ModelRegistry = struct {
 
     /// The entry of the `--model` folder, registered when discovery did not list it.
     pub fn registerLaunchFolder(self: *ModelRegistry, model_dir: []const u8) !*LoadedModel {
+        return self.registerLaunchFolderWithAlias(model_dir, null);
+    }
+
+    /// The entry of the `--model` folder, registered when discovery did not list it.
+    /// When `alias` is non-null, renames (or registers) the launch entry under `alias` as its
+    /// served model ID, returning `error.AliasConflict` if another registered folder already
+    /// uses `alias`.
+    pub fn registerLaunchFolderWithAlias(self: *ModelRegistry, model_dir: []const u8, alias: ?[]const u8) !*LoadedModel {
+        if (alias) |target| if (target.len == 0) return error.InvalidAlias;
         const folder = FolderId.of(self.io, model_dir) catch return error.InvalidModelPath;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.peekByPathLocked(&folder)) |existing| return existing;
+        if (self.peekByPathLocked(&folder)) |existing| {
+            const target = alias orelse return existing;
+            if (std.mem.eql(u8, existing.id, target)) return existing;
+            if (self.entries.get(target)) |other| {
+                if (other != existing) return error.AliasConflict;
+            }
+            const new_id = try self.allocator.dupe(u8, target);
+            errdefer self.allocator.free(new_id);
+            const old_id = existing.id;
+            const was_default = std.mem.eql(u8, self.default_id, old_id);
+            try self.entries.putNoClobber(new_id, existing);
+            _ = self.entries.remove(old_id);
+            existing.id = new_id;
+            if (was_default) self.default_id = new_id;
+            self.allocator.free(old_id);
+            return existing;
+        }
+        if (alias) |target| {
+            if (self.entries.get(target) != null) return error.AliasConflict;
+            return self.registerStubAt(target, model_dir, folder, null, "", false);
+        }
         const id = try self.newFolderIdLocked(model_dir);
         defer self.allocator.free(id);
         return self.registerStubAt(id, model_dir, folder, null, "", false);
