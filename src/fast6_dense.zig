@@ -1022,6 +1022,136 @@ const greedy_source =
     \\const uint first = n;
 ++ "\n" ++ fast8_dense.greedy_tile;
 
+pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
+    \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
+    \\const int M = x_shape[0];
+    \\const int K = x_shape[1];
+    \\const int N = w_shape[0];
+    \\const int K_words = w_shape[1];
+    \\const int G = K >> 7;
+    \\constexpr int BM = 32;
+    \\constexpr int BN = 64;
+    \\constexpr int BK = 32;
+    \\constexpr int X_STRIDE = BK + 4;
+    \\constexpr int W_STRIDE = BK + 4;
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg_m = sg >> 1u;
+    \\const uint sg_n = sg & 1u;
+    \\const int tg_m = int(threadgroup_position_in_grid.y) * BM;
+    \\const int tg_n = int(threadgroup_position_in_grid.x) * BN;
+    \\if (tg_m >= M || tg_n >= N) return;
+    \\
+    \\threadgroup float X_tg[BM][X_STRIDE];
+    \\threadgroup float W_tg[BN][W_STRIDE];
+    \\
+    \\simdgroup_float8x8 acc[2][4];
+    \\#pragma clang loop unroll(full)
+    \\for (short im = 0; im < 2; im++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\  }
+    \\}
+    \\
+    \\const uint x_r = tid >> 2u;
+    \\const uint x_c = (tid & 3u) * 8u;
+    \\const int gm = tg_m + int(x_r);
+    \\const bool valid_m = gm < M;
+    \\
+    \\const uint w_r = tid >> 1u;
+    \\const uint w_sub = tid & 1u;
+    \\const int wn = tg_n + int(w_r);
+    \\const bool valid_n = wn < N;
+    \\const int safe_n = valid_n ? wn : (N - 1);
+    \\const device uint* w_row = (const device uint*)(w + int64_t(safe_n) * K_words);
+    \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
+    \\
+    \\for (int g = 0; g < G; g++) {
+    \\  const uint meta_u16 = valid_n ? uint(meta_ptr[g]) : 0u;
+    \\  const device uint* blk_ptr = w_row + int64_t(g) * 24;
+    \\  for (int sub = 0; sub < 4; sub++) {
+    \\    const int k_base = g * 128 + sub * BK;
+    \\    // Cooperative load of X_tg[32][32] (8 contiguous elements per thread).
+    \\    threadgroup float4* x_dst = (threadgroup float4*)(&X_tg[x_r][x_c]);
+    \\    if (valid_m) {
+    \\      const device T* xp = x + int64_t(gm) * K + k_base + int(x_c);
+    \\      if constexpr (sizeof(T) == 2) {
+    \\        const uint4 pair = *(const device uint4*)xp;
+    \\        x_dst[0] = float4(as_type<vec<T, 4>>(pair.xy));
+    \\        x_dst[1] = float4(as_type<vec<T, 4>>(pair.zw));
+    \\      } else {
+    \\        x_dst[0] = ((const device float4*)xp)[0];
+    \\        x_dst[1] = ((const device float4*)xp)[1];
+    \\      }
+    \\    } else {
+    \\      x_dst[0] = float4(0.0f);
+    \\      x_dst[1] = float4(0.0f);
+    \\    }
+    \\
+    \\    // Cooperative decode of W_tg[64][32] (16 weights per thread).
+    \\    threadgroup float4* w_dst = (threadgroup float4*)(&W_tg[w_r][w_sub * 16u]);
+    \\    if (valid_n) {
+    \\      const uint lk = uint(sub * 2) + w_sub;
+    \\      char4 q0, q1, q2, q3;
+    \\      fast6_g1_decode16(fast6_g1_load16(blk_ptr, meta_u16, lk), FAST6_G1_BOOK_I8, lk, q0, q1, q2, q3);
+    \\      w_dst[0] = float4(q0);
+    \\      w_dst[1] = float4(q1);
+    \\      w_dst[2] = float4(q2);
+    \\      w_dst[3] = float4(q3);
+    \\    } else {
+    \\      w_dst[0] = float4(0.0f);
+    \\      w_dst[1] = float4(0.0f);
+    \\      w_dst[2] = float4(0.0f);
+    \\      w_dst[3] = float4(0.0f);
+    \\    }
+    \\
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kk = 0; kk < BK; kk += 8) {
+    \\      simdgroup_float8x8 a0, a1;
+    \\      simdgroup_load(a0, &X_tg[sg_m * 16u][kk], X_STRIDE);
+    \\      simdgroup_load(a1, &X_tg[sg_m * 16u + 8u][kk], X_STRIDE);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short in = 0; in < 4; in++) {
+    \\        simdgroup_float8x8 b;
+    \\        simdgroup_load(b, &W_tg[sg_n * 32u + uint(in) * 8u][kk], W_STRIDE, ulong2(0, 0), true);
+    \\        simdgroup_multiply_accumulate(acc[0][in], a0, b, acc[0][in]);
+    \\        simdgroup_multiply_accumulate(acc[1][in], a1, b, acc[1][in]);
+    \\      }
+    \\    }
+    \\
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\
+    \\// Epilogue: reuse disjoint [sg*8..sg*8+7][0..31] slices of W_tg for coalesced stores.
+    \\threadgroup float* sg_buf = &W_tg[sg * 8u][0];
+    \\#pragma clang loop unroll(full)
+    \\for (short im = 0; im < 2; im++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    simdgroup_store(acc[im][in], sg_buf + in * 8, W_STRIDE);
+    \\  }
+    \\  simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const int col = tg_n + int(sg_n) * 32 + int(lane);
+    \\  if (col < N) {
+    \\    const float ws = sc[col];
+    \\    const int row0 = tg_m + int(sg_m) * 16 + im * 8;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < 8; r++) {
+    \\      const int row = row0 + r;
+    \\      if (row < M) {
+    \\        y[int64_t(row) * N + col] = Y(sg_buf[r * W_STRIDE + int(lane)] * ws);
+    \\      }
+    \\    }
+    \\  }
+    \\  if (im == 0) simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+;
+
 pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
 ++ "\n" ++ g1_dot ++ "\n" ++
@@ -1475,6 +1605,15 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .params = &.{.{ .name = "Y", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } }},
     },
     .{
+        .name = "sushi_fast6_g1_smat_w6a16",
+        .header = if (custom.is_codegen) fast6_g1_tables.MSL_GEMV_HEADER else "",
+        .source = if (custom.is_codegen) G1_SMAT_W6A16_SOURCE else "",
+        .inputs = &.{ activation, weight, row_scale },
+        .outputs = &gemv_y,
+        .params = &.{ act, .{ .name = "Y", .kind = .io_dtype, .dtypes = &floats } },
+        .filter = gemvTypes,
+    },
+    .{
         .name = "sushi_fast6_g1_gemv_w6a16_splitk",
         .header = if (custom.is_codegen) G1_HEADER else "",
         .source = if (custom.is_codegen) G1_GEMV_W6A16_SPLITK_SOURCE else "",
@@ -1605,6 +1744,7 @@ var score_shortlist_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var g1_quant_a8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_sg8x8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g1_smat_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_w6a8_fallback_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1777,6 +1917,37 @@ pub fn greedyArgmax(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
     if (!wi.is_g1 or wi.n != 262144) return error.InvalidShape;
     const mk = try makeKernel(&greedy_kernel, "sushi_fast6_g1_greedy", &.{ "x", "w", "sc", "suppress" }, &.{"pairs"}, greedy_source, fast6_g1_tables.MSL_GEMV_HEADER);
     return fast8_dense.greedyRows(s, mk, x, w, sc, suppress, @divExact(wi.n, 8));
+}
+
+fn smatG1W6A16(
+    s: mlx.mlx_stream,
+    x_2d: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    wi: WeightInfo,
+    rows: c_int,
+    out_dtype: mlx.mlx_dtype,
+) !mlx.mlx_array {
+    const wc = try ensureContiguous(s, w);
+    defer _ = mlx.mlx_array_free(wc);
+    const scc = try ensureContiguous(s, sc);
+    defer _ = mlx.mlx_array_free(scc);
+
+    const threads: c_int = 128;
+    const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
+    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 31, 32)) orelse return error.ShapeOverflow;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, wi.n }, 2, out_dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(x_2d)));
+
+    const mk = try makeKernel(&g1_smat_w6a16_kernel, "sushi_fast6_g1_smat_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SMAT_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER);
+    var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(mk, cfg, &.{ x_2d, wc, scc }, &outs, s);
+    return outs[0];
 }
 
 fn gemvG1W6A16(
@@ -2063,7 +2234,10 @@ fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
             _ = mlx.mlx_array_free(x_rot);
         };
         const y2 = if (wi.is_g1)
-            try gemvG1W6A16(s, x_rot, w, sc, wi, rows, output orelse dt)
+            (if (rows > 8)
+                try smatG1W6A16(s, x_rot, w, sc, wi, rows, output orelse dt)
+            else
+                try gemvG1W6A16(s, x_rot, w, sc, wi, rows, output orelse dt))
         else
             try gemvW6A16(s, x_rot, w, sc, wi, rows, output orelse dt);
         return try reshapeToLeading(s, y2, xsh, wi.n);
@@ -2126,7 +2300,10 @@ pub fn linearShared(
         for (ws, scs, 0..) |w, sc, i| {
             const wi = try validateWeight(w, sc, k);
             const y2 = if (wi.is_g1)
-                try gemvG1W6A16(s, x_rot, w, sc, wi, rows, dt)
+                (if (rows > 8)
+                    try smatG1W6A16(s, x_rot, w, sc, wi, rows, dt)
+                else
+                    try gemvG1W6A16(s, x_rot, w, sc, wi, rows, dt))
             else
                 try gemvW6A16(s, x_rot, w, sc, wi, rows, dt);
             outs[i] = try reshapeToLeading(s, y2, xsh, wi.n);
@@ -3488,6 +3665,8 @@ test "FAST6 verify tiles and native BF16 to FP32 bindings" {
     for ([_][]const u8{ "sushi_fast6_g1_regnax16", "sushi_fast6_g1_regnax32" }) |name| {
         try testing.expect(custom.resolveSpecs(metallib_specs, name, &.{ q, xs, w, sc, m }, &.{.bfloat16}, &.{ t, .{ .name = "SPLITS", .value = .{ .int = 4 } } }, &resolved));
     }
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_smat_w6a16", &.{ x, w, sc }, &.{.bfloat16}, &.{t}, &resolved));
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_smat_w6a16", &.{ x, w, sc }, &.{.float32}, &.{t}, &resolved));
     for ([_][]const u8{ "sushi_fast6_g1_gemv_w6a16", "sushi_fast6_g1_gemv_w6a16_splitk" }) |name| {
         try testing.expect(custom.resolveSpecs(metallib_specs, name, &.{ x, w, sc }, &.{.float32}, &.{ t, .{ .name = "BM_V", .value = .{ .int = 3 } } }, &resolved));
     }

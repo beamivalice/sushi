@@ -2516,6 +2516,8 @@ test "FAST6-G1 resolves quantization, both GEMVs, NAX, fallback and row operatio
     const m = custom.RuntimeInput{ .name = "M_size", .dtype = .int32, .scalar = true };
     const t = custom.RuntimeTarg{ .name = "T", .value = cd(.bfloat16) };
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_quant_a8", &.{ x, m, .{ .name = "RPAD_size", .dtype = .int32, .scalar = true } }, &.{ .int8, .float32 }, &.{t}, &out));
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_smat_w6a16", &.{ x, w, sc }, &.{.bfloat16}, &.{t}, &out));
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_smat_w6a16", &.{ x, w, sc }, &.{.float32}, &.{t}, &out));
     for ([_][]const u8{ "sushi_fast6_g1_gemv_w6a16", "sushi_fast6_g1_gemv_w6a16_splitk" }) |name| {
         for ([_]i32{ 1, 2, 4, 8 }) |bm| try std.testing.expect(custom.resolveSpecs(specs, name, &.{ x, w, sc }, &.{.bfloat16}, &.{ t, .{ .name = "BM_V", .value = ci(bm) } }, &out));
     }
