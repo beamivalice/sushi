@@ -254,7 +254,7 @@ pub fn freeVisionArray(ve: mlx.mlx_array) void {
 }
 
 /// Phase A4: pixel data for a single image, decoded by the connection
-/// thread (CPU only — stb_image / libwebp). The inference thread wraps this
+/// thread (CPU only — stb_image / pure-Zig WebP). The inference thread wraps this
 /// in an `mlx_array` via `mlx_array_new_data` and runs the vision encoder.
 pub const VisionImagePixels = struct {
     /// Raw bytes holding float32 pixel data. Qwen3-VL:

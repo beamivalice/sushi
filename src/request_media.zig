@@ -1418,7 +1418,7 @@ fn parseAudioContent(allocator: std.mem.Allocator, data: []const u8) ?chat_mod.A
 /// Decode an image content URL into the processor's pixel buffer. Supports:
 ///   data:image/jpeg|png|webp|...;base64,... (decoded via macOS ImageIO for
 ///   JPEG / > 2 MiB PNG, stb_image for small PNG / GIF / BMP / fallback, and
-///   libwebp for WebP, then resized via Sushi's Pillow-exact resampler).
+///   Sushi's pure-Zig WebP decoder (`webp.o`) for WebP, then resized via Sushi's Pillow-exact resampler).
 /// Returns null on any decode failure (caller treats as missing image).
 /// Derive per-request image preprocessing params from the loaded model config.
 pub fn visionPreprocFromConfig(config: *const model_mod.ModelConfig) chat_mod.VisionPreproc {
@@ -1639,7 +1639,7 @@ var media_decode_gate: DecodeGate = .{};
 var key_window_gate: KeyWindowGate = .{};
 
 const ImageCodec = enum { stb, webp };
-const ImageHeader = struct { codec: ImageCodec, w: u32, h: u32 };
+const ImageHeader = struct { codec: ImageCodec, w: u32, h: u32, has_alpha: bool = false };
 const ImageHeaderResult = union(enum) { ok: ImageHeader, too_large, unreadable };
 const ImageUrlOutcome = union(enum) { ok: chat_mod.ImageData, too_large, unreadable };
 
@@ -1648,7 +1648,7 @@ fn imageDimsWithinCap(w: u32, h: u32) bool {
     return @as(u64, w) * @as(u64, h) <= MAX_IMAGE_PIXELS;
 }
 
-/// Inspects raw PNG/WebP/GIF/BMP/JPEG header dimensions when `stbi_info_from_memory` or `WebPGetInfo`
+/// Inspects raw PNG/WebP/GIF/BMP/JPEG header dimensions when `stbi_info_from_memory` or `webp.getInfo`
 /// rejected an oversized image (e.g. `STBI_MAX_DIMENSIONS`), so callers return a specific 400 reason.
 fn headerExceedsImageCap(encoded: []const u8) bool {
     // PNG: 8-byte signature + 4-byte length (13) + "IHDR" + BE u32 w + BE u32 h.
@@ -1729,12 +1729,10 @@ fn probeImageHeader(encoded: []const u8) ImageHeaderResult {
         if (!imageDimsWithinCap(uw, uh)) return .too_large;
         return .{ .ok = .{ .codec = .stb, .w = uw, .h = uh } };
     }
-    if (webp.WebPGetInfo(encoded.ptr, encoded.len, &w, &h) != 0) {
-        if (w <= 0 or h <= 0) return .unreadable;
-        const uw: u32 = @intCast(w);
-        const uh: u32 = @intCast(h);
-        if (!imageDimsWithinCap(uw, uh)) return .too_large;
-        return .{ .ok = .{ .codec = .webp, .w = uw, .h = uh } };
+    if (webp.getInfo(encoded)) |info| {
+        if (info.width == 0 or info.height == 0) return .unreadable;
+        if (!imageDimsWithinCap(info.width, info.height)) return .too_large;
+        return .{ .ok = .{ .codec = .webp, .w = info.width, .h = info.height, .has_alpha = info.has_alpha } };
     }
     if (headerExceedsImageCap(encoded)) return .too_large;
     return .unreadable;
@@ -2171,8 +2169,8 @@ pub fn appendImageUrlContent(
 }
 
 /// A decoded source image as packed RGB8, owned by `allocator`. One owner and
-/// one free path — stb and libwebp buffers are copied out and released here, so
-/// callers do not juggle three different deallocators.
+/// one free path — stb buffers are copied out and released here and WebP decodes
+/// directly into caller-owned buffers, so callers do not juggle multiple deallocators.
 const DecodedRgb = struct {
     rgb: []u8,
     w: u32,
@@ -2738,7 +2736,7 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
         else => return null,
     };
     const px_est: u64 = @as(u64, hdr.w) * @as(u64, hdr.h);
-    const working_bytes: u64 = px_est * (if (hdr.codec == .stb) @as(u64, 7) else @as(u64, 6));
+    const working_bytes: u64 = px_est * (if (hdr.codec == .stb or hdr.has_alpha) @as(u64, 7) else @as(u64, 6));
     media_decode_gate.acquire(working_bytes);
     defer media_decode_gate.release(working_bytes);
 
@@ -2754,18 +2752,23 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
             return decodeRgbStb(allocator, encoded);
         },
         .webp => {
-            var webp_w: c_int = 0;
-            var webp_h: c_int = 0;
-            const decoded = webp.WebPDecodeRGB(encoded.ptr, encoded.len, &webp_w, &webp_h) orelse return null;
-            defer webp.WebPFree(decoded);
-            if (webp_w <= 0 or webp_h <= 0) return null;
-            const uw: u32 = @intCast(webp_w);
-            const uh: u32 = @intCast(webp_h);
-            if (!imageDimsWithinCap(uw, uh)) return null;
-            const total: usize = @intCast(@as(u64, uw) * @as(u64, uh) * 3);
-            const rgb = allocator.alloc(u8, total) catch return null;
-            @memcpy(rgb, decoded[0..total]);
-            return .{ .rgb = rgb, .w = uw, .h = uh };
+            if (!imageDimsWithinCap(hdr.w, hdr.h)) return null;
+            const total_px: usize = @intCast(@as(u64, hdr.w) * @as(u64, hdr.h));
+            const rgb = allocator.alloc(u8, total_px * 3) catch return null;
+            var keep_rgb = false;
+            defer if (!keep_rgb) allocator.free(rgb);
+            if (hdr.has_alpha) {
+                const rgba = allocator.alloc(u8, total_px * 4) catch return null;
+                defer allocator.free(rgba);
+                const dims = webp.decodeRgbaInto(encoded, rgba) orelse return null;
+                if (dims.width != hdr.w or dims.height != hdr.h) return null;
+                compositeRgbaOntoWhite(rgb, rgba, total_px);
+            } else {
+                const dims = webp.decodeRgbInto(encoded, rgb) orelse return null;
+                if (dims.width != hdr.w or dims.height != hdr.h) return null;
+            }
+            keep_rgb = true;
+            return .{ .rgb = rgb, .w = hdr.w, .h = hdr.h };
         },
     }
 }

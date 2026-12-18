@@ -283,7 +283,7 @@ pub const MediaFault = struct {
 
 /// Decode a single image_url string into preprocessed pixels. Provided as a
 /// callback because the actual decoder lives in `server.zig` (uses stb_image
-/// + libwebp). Returns null when it appended the image, else the reason it
+/// + pure-Zig WebP). Returns null when it appended the image, else the reason it
 /// could not, recorded as `image_fault` so the surface refuses by name.
 /// Appends one entry per tower call an `image_url` expands into — usually one,
 /// so a decoder may produce more than one per URL.

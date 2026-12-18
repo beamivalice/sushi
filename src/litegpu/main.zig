@@ -1,7 +1,7 @@
 //! `litegpu-test` — Zero-MLX, pure-Metal GPU shader correctness runner for Sushi Cooler.
 //!
 //! Designed to run safely alongside a live 205+ GB serving server:
-//! - Links zero `libmlx`/`libmlxc`/`libwebp`/`libc++` (uses `src/metal.zig` + `sushi.metallib`)
+//! - Links zero `libmlx`/`libmlxc`/`libc++` (uses `src/metal.zig` + `sushi.metallib`)
 //! - Hard 32 MiB GPU buffer cap + 64B leading/trailing canary OOB guards on every buffer
 //! - Lightweight POSIX `flock` serialization around the Metal dispatch phase
 //! - Per-suite (`shared`, `dsv41`, `qwen4`) and substring (`--filter`) selection
