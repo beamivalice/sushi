@@ -2,11 +2,10 @@
 //! One prefix per disk group expands to per-route offsets during input WHT.
 const std = @import("std");
 const format = @import("sushi_exl3").format;
-pub const rates = [_]u32{ 24, 28, 32, 36, 40, 44, 48, 56, 64 };
+pub const rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64 };
 
 fn isSupportedRate(n: u32) bool {
-    for (rates) |r| if (r == n) return true;
-    return false;
+    return format.pair1Pair(.{ .n = n }) != null;
 }
 
 pub fn decodePair(tile: []const u16, j: usize) [2]u16 {
@@ -181,8 +180,7 @@ const finish =
 fn codebooks() []const u8 {
     @setEvalBranchQuota(200000);
     var rows: []const u8 = "constant uint m5_books[][5]={";
-    var n: u32 = 24;
-    while (n <= 64) : (n += 2) {
+    for (rates) |n| {
         const rate: format.Rate = .{ .n = n };
         const p = format.pair1Pair(rate).?;
         const scale = format.int8WeightScale(.{ .codebook = .pair1 }, rate).?;
@@ -680,7 +678,7 @@ pub fn forwardPair1Moe(latent: A, ids: A, weights: A, bank: Pair1MoeBank, top_k:
     return forward(latent, ids, weights, bank, top_k);
 }
 
-test "M5 PAIR1 shared windows recover adjacent and NAX pairs across tile wrap" {
+pub fn testPairWindows() !void {
     var words: [64]u16 = undefined;
     for (&words, 0..) |*v, i| v.* = @truncate((i + 7) * 0x7f4a);
     for (rates) |n| {
@@ -696,7 +694,7 @@ test "M5 PAIR1 shared windows recover adjacent and NAX pairs across tile wrap" {
     }
 }
 
-test "M5 PAIR1 lane funnels match the canonical tile across all supported rates" {
+pub fn testPairDecode() !void {
     var words: [64]u16 = undefined;
     for (&words, 0..) |*v, i| v.* = @truncate((i + 19) * 0x9e37);
     var perm: [256]usize = undefined;

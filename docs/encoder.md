@@ -569,6 +569,29 @@ e8m0 scale per 32) through the MiMo source reader plus a dequant; DeepSeek-V4.1'
 first, `F8_E8M0` scales, `layers.L.ffn.experts.E.w1|w3|w2`) are the same decode behind `Arch.deepseek_v41`. A fixture pins each
 against the source's own dequant. The dequantized source is the target. A source the reader cannot identify is refused.
 
+## Mistral 5 STQ planning
+
+For Flash, use `bento pack-mistral5-stq --model <source> --capture <calib-dir> --out <dir> --target-bpw 2.4`.
+The 36 trunk MoE banks use mean rates of 2, 2.25, 2.625 and 3 bpw.
+The default W1 bonus splits these into W1/W2 rates of 36/28, 40/32,
+46/38 and 52/44 in sixteenths of a bit. The live-weight target and
+120,000,000,000-byte cap both apply. The cap includes padded channels,
+signs, dense weights, metadata allowances and the separate 2 bpw MTP bank.
+
+`--scrub-floor auto` enables layer floors for Flash 2.4 only. Use `on` to
+apply them to another ladder or `off` to disable them. The planner sums
+live channels before padding across all experts in each trunk layer.
+When at least 50% of channels are dead, every expert gets the highest rate.
+When 25% to under 50% are dead, each gets at least the second highest.
+The planner charges these minima before global Fisher upgrades and returns
+`OverBudget` if the minima cannot fit. Start a fresh output directory
+for older Flash conversions or when changing the effective policy.
+
+Calibration keeps experts resident and writes inputs and routes per
+prefill chunk. Enable MTP when capturing a source with an MTP bank.
+Capture indices follow MoE order, with MTP separate from the trunk.
+Packing loads one layer of capture rows at a time.
+
 ## Mistral 5 STQ indicators
 
 `bento pack-mistral5-stq` appends one record per newly committed layer to

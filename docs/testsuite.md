@@ -58,6 +58,8 @@ Every test has exactly one of these purposes. A test that fits none is not writt
 
 - `test-host-encoder` compiles an explicit subset of the MLX-free encoder tests for `test-host`. Keep its
   `pair_kernel:`, `hessians_cpu:`, `metal_search_cpu:`, Hessian diagonal, Fisher scaling and prefetch, DeepSeek embedding, CLI and resume key tests CPU-only.
+  Mistral 5 host checks cover PAIR1 CLI options, the rate table, all-dead bank resume and probe projection.
+  The dead-bank fixture must have zero live channels so it never enters Metal search.
   `build-encoder-nomlx` compiles the
   complete encoder test binary without executing it.
 - `zig build test-host` builds `src/tests_host.zig`, a root that links no MLX: a file in it that reaches MLX fails the

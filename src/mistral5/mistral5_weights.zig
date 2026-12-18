@@ -681,7 +681,7 @@ test "mistral5 FAST6 projection fusion preserves Nano and Flash checkpoint order
     }
 }
 
-test "mistral5 PAIR1 group plan validates both matrices and rejects invalid metadata" {
+pub fn testPair1GroupPlan() !void {
     const store = @import("mistral5_store.zig");
     const ReaderProbe = struct {
         src: *store.Source,
@@ -698,7 +698,9 @@ test "mistral5 PAIR1 group plan validates both matrices and rejects invalid meta
             self.bytes += bytes;
             const a = self.src.arena.allocator();
             const key = try std.mem.concat(a, u8, &.{ prefix, suffix });
-            try self.src.entries.put(a, key, .{ .fd = -1, .offset = 0, .entry = .{ .key = key, .shape = try a.dupe(c_int, shape), .wire_dtype = if (kind == .u16) .u16 else .f16, .dtype = kind.dtype(), .offset = 0, .nbytes = bytes } });
+            const dims = try a.dupe(c_int, shape);
+            errdefer a.free(dims);
+            try self.src.entries.put(a, key, .{ .fd = -1, .offset = 0, .entry = .{ .key = key, .shape = dims, .wire_dtype = if (kind == .u16) .u16 else .f16, .dtype = kind.dtype(), .offset = 0, .nbytes = bytes } });
             return api.none;
         }
     };
@@ -728,7 +730,9 @@ test "mistral5 PAIR1 group plan validates both matrices and rejects invalid meta
         }
     }
     try std.testing.expectEqual(r.bytes, total);
-    for ([_][3]u32{ .{ 16, 128, 42 }, .{ 16, 128, 43 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
+    for ([_]u32{ 42, 38, 46, 52 }) |n|
+        _ = try pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &.{ 16, 128, n }, .stride = 3 });
+    for ([_][3]u32{ .{ 16, 128, 22 }, .{ 16, 128, 66 }, .{ 16, 128, 43 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
         try std.testing.expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
 }
 

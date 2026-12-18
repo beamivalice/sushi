@@ -434,3 +434,31 @@ test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs
         try t.expectEqual(@as(u64, 4670) * mb, prefillScratchBytes(&raw_flash, 8192));
     }
 }
+
+test "M5 PAIR1 Flash bank prefix and byte counts cover the last expert" {
+    const t = std.testing;
+    const pair = @import("mistral5_pair1_moe.zig");
+    const tiles = 7168 * 1536 / 256;
+    for ([_]u32{ 52, 64 }, [_]u32{ 44, 64 }) |up, down| {
+        var layout = pair.Layout{ .width = 1536 };
+        try layout.append(512, 7168, up, down);
+        const tag = layout.entries[511].prefix(511);
+        try t.expectEqual(511, tag[0] & 511);
+        try t.expectEqual(7168, ((tag[0] >> 9) & 63) * 128);
+        try t.expectEqual(511 * 7168, (tag[0] >> 15) * 128);
+        try t.expectEqual(512 * 7168, layout.signs);
+        for (tag[1..], [_]u32{ up, down }, [_]u32{ layout.up_words, layout.down_words }) |packed_word, n, words| {
+            try t.expectEqual(n, ((packed_word & 31) + 1) * 2);
+            try t.expectEqual(511 * tiles * (n / 2), packed_word & ~@as(u32, 31));
+            try t.expectEqual(512 * tiles * (n / 2), words);
+            try t.expect(words * 2 <= std.math.maxInt(i32));
+        }
+        try t.expect(@as(u64, layout.up_words) * 4 > std.math.maxInt(i32));
+    }
+    var bank = pair.Layout{ .width = 1536 };
+    for (0..21) |i| {
+        const n: u32 = @intCast(24 + i * 2);
+        try bank.append(1, 128, n, 88 - n);
+    }
+    for ([_]u32{ 22, 43, 66 }) |n| try t.expectError(error.InvalidWeightShape, bank.append(1, 128, 32, n));
+}

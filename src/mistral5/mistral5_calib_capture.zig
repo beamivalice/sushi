@@ -554,3 +554,30 @@ pub fn testPromptWindows() !void {
     try std.testing.expectEqualStrings("g\nhi", prompts[2].text);
     try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, prompts[3].ids.?);
 }
+
+pub fn testFlashCapture() !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const shape: Shape = .{ .num_layers = 36, .num_experts = 512, .top_k = 10, .latent = 1536, .dim = 5632, .mtp = true, .head = false };
+    var s = try Capture.open(t.allocator, t.io, tmp.dir, shape, "flash", "key");
+    defer s.close();
+    const input: [1536]u16 = @splat(0x3f80);
+    const ids = [_]u32{ 511, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    const weights: [10]f32 = @splat(0.5);
+    for (0..shape.banks()) |i| {
+        const energy: [10]f32 = @splat(@floatFromInt(i + 1));
+        try s.rows(i, &input, &ids, &weights, &energy);
+    }
+    try s.commit(1, 1);
+    try s.finish();
+    for ([_][]const u8{ "mlp-in-35.bf16", "mtp-in-00.bf16", "routes-35.u32", "mtp-weights-00.f32" }, [_]usize{ 3072, 3072, 40, 40 }) |name, size|
+        try t.expectEqual(size, (try tmp.dir.statFile(t.io, name, .{})).size);
+    const raw = try tmp.dir.readFileAlloc(t.io, "fisher-experts.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(raw);
+    const parsed = try std.json.parseFromSlice(struct { layers: std.json.ArrayHashMap([]f32), mtp_0: []f32 }, t.allocator, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try t.expectEqual(36, parsed.value.layers.map.count());
+    try t.expectEqual(9, parsed.value.layers.map.get("35").?[511]);
+    try t.expectEqual(9.25, parsed.value.mtp_0[511]);
+}
