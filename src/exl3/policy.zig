@@ -1237,10 +1237,11 @@ test "exl3 policy: shared NAX guards, splits, row spans, OS floor, QA withhold, 
     try t.expectEqual(@as(c_int, 1), sharedDownNsplit(0));
     try t.expectEqual(@as(c_int, 1), sharedDownNsplit(-64));
 
-    // SIMD shared-rows span: 3 for 3/5/6, 2 otherwise.
+    // SIMD shared-rows span: 3 for 3/5/6/9, 4 for 4/7/8/10..16, 2 otherwise.
     for ([_]struct { r: c_int, span: c_int }{
-        .{ .r = 1, .span = 2 }, .{ .r = 2, .span = 2 }, .{ .r = 3, .span = 3 }, .{ .r = 4, .span = 2 },
-        .{ .r = 5, .span = 3 }, .{ .r = 6, .span = 3 }, .{ .r = 8, .span = 2 }, .{ .r = 16, .span = 2 },
+        .{ .r = 1, .span = 2 }, .{ .r = 2, .span = 2 }, .{ .r = 3, .span = 3 }, .{ .r = 4, .span = 4 },
+        .{ .r = 5, .span = 3 }, .{ .r = 6, .span = 3 }, .{ .r = 7, .span = 4 }, .{ .r = 8, .span = 4 },
+        .{ .r = 9, .span = 3 }, .{ .r = 16, .span = 4 },
     }) |c| try t.expectEqual(c.span, sharedRowsSpan(c.r));
 }
 
