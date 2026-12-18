@@ -11,6 +11,7 @@ pub const ArchEntry = struct {
 
 /// Single-line per-architecture registration table.
 pub const arch_registry = [_]ArchEntry{
+    .{ .arch = .mistral5, .open = @import("tune_mistral5.zig").open },
     .{ .arch = .deepseek_v41, .open = @import("tune_dsv41.zig").open },
 };
 
@@ -72,8 +73,9 @@ fn packHash(a: Allocator, io: std.Io, path: []const u8, local: bool) ![64]u8 {
     var dir = try cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     var sha = Sha.init(.{});
-    sha.update(&try hashFile(a, io, dir, "config.json"));
-    sha.update(&try hashFile(a, io, dir, "model.safetensors.index.json"));
+    const native = try source.identifySourceDir(a, io, dir) == .mistral5;
+    sha.update(&try hashFile(a, io, dir, if (native) "params.json" else "config.json"));
+    sha.update(&try hashFile(a, io, dir, if (native) "consolidated.safetensors.index.json" else "model.safetensors.index.json"));
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -1068,4 +1070,27 @@ test "tune_host: manifest hashes committed teacher rows only" {
     const json = try manifest(a, t.io, &cfg, .{ .ptr = &s, .vtable = &SyntheticArch.table }, plan.planRef(), &plan, &dp);
     const m = try std.json.parseFromSliceLeaky(Manifest, a, json, .{});
     try t.expectEqualStrings(&digest("ab"), m.identity.teacher_rows_sha256);
+}
+
+test "tune_host: Mistral 5 pack identity includes native params and consolidated index" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    const index = "consolidated.safetensors.index.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = "{}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "params.json", .data =
+        \\{"hybrid_layer_pattern":"A","n_layers":1}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{}" });
+    try t.expectEqual(source.Arch.mistral5, try source.identifySourceDir(t.allocator, t.io, tmp.dir));
+    const before = try packHash(t.allocator, t.io, path, false);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{ }" });
+    const changed = try packHash(t.allocator, t.io, path, false);
+    try t.expect(!std.mem.eql(u8, &before, &changed));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "params.json", .data =
+        \\{"hybrid_layer_pattern":"B","n_layers":1}
+    });
+    try t.expect(!std.mem.eql(u8, &changed, &try packHash(t.allocator, t.io, path, false)));
 }

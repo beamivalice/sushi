@@ -139,7 +139,8 @@ const Capture = struct {
         s.tokens = tokens;
     }
 
-    fn finish(s: *Capture) !void {
+    fn finish(s: *Capture, inputs: []const []const u32) !void {
+        try writeTokens(s.a, s.io, s.dir, inputs);
         var buf: Io.Writer.Allocating = .init(s.a);
         defer buf.deinit();
         const w = &buf.writer;
@@ -328,6 +329,13 @@ const util = @import("../kld_capture_util.zig");
 const lm = @import("../kld_layer_major.zig");
 
 fn promptsFor(a: Allocator, io: Io, opts: kld.Options) ![]const fixture.Prompt {
+    const prompts = try readPrompts(a, io, opts);
+    if (prompts.len == 0) return error.NoPromptsFound;
+    for (prompts) |p| if (p.force != null) return error.InvalidCalibrationOptions;
+    return prompts;
+}
+
+fn readPrompts(a: Allocator, io: Io, opts: kld.Options) ![]const fixture.Prompt {
     const list = fixture.loadPrompts(a, io, opts.prompts, opts.limit) catch |err| {
         if (err != error.BadPromptJsonl) return err;
         // Raw chat corpora use text or messages alongside ordinary KLD rows.
@@ -357,6 +365,49 @@ fn promptsFor(a: Allocator, io: Io, opts: kld.Options) ![]const fixture.Prompt {
         return items.items;
     };
     return list.items;
+}
+
+const tokenizer = @import("../text/tokenizer.zig");
+
+fn encodeInputs(a: Allocator, prompts: []const fixture.Prompt, tok: *const tokenizer.Tokenizer, vocab: usize, max_pos: usize) ![][]u32 {
+    return lm.encodePrompts(a, prompts, tok, vocab, max_pos, error.InvalidMistral5Input, error.Mistral5ContextExceeded, error.MissingTokenIds);
+}
+
+/// Use the original model directory and prompt corpus. Only tokenizer files are loaded.
+pub fn backfillTokens(a: Allocator, io: Io, model_dir: []const u8, prompts_path: []const u8, calib: Io.Dir) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const prompts = try promptsFor(temp, io, .{ .prompts = prompts_path });
+    var tok = try tokenizer.loadTokenizer(io, a, model_dir);
+    defer tok.deinit();
+    const inputs = try encodeInputs(temp, prompts, &tok, tok.definedVocabSize(), std.math.maxInt(usize));
+    try writeTokens(a, io, calib, inputs);
+}
+
+fn writeTokens(a: Allocator, io: Io, dir: Io.Dir, inputs: []const []const u32) !void {
+    const Window = struct { prompt_index: usize, tokens: usize, offset: usize };
+    const raw = try dir.readFileAlloc(io, "windows.jsonl", a, .limited(256 << 20));
+    defer a.free(raw);
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    var staged = try dir.createFileAtomic(io, "tokens.bin", .{ .replace = true });
+    defer staged.deinit(io);
+    var buf: [16384]u8 = undefined;
+    var writer = staged.file.writer(io, &buf);
+    var offset: usize = 0;
+    for (inputs, 0..) |ids, i| {
+        const line = lines.next() orelse return error.CaptureMismatch;
+        const parsed = try std.json.parseFromSlice(Window, a, line, .{});
+        defer parsed.deinit();
+        const row = parsed.value;
+        if (row.prompt_index != i or row.offset != offset or row.tokens != ids.len) return error.CaptureMismatch;
+        for (ids) |id| try writer.interface.writeInt(u32, id, .little);
+        offset += ids.len;
+    }
+    if (lines.next() != null) return error.CaptureMismatch;
+    try writer.interface.flush();
+    try staged.file.sync(io);
+    try staged.replace(io);
 }
 
 fn sourceKey(a: Allocator, io: Io, path: []const u8, inputs_hash: [64]u8, chunk: usize) ![64]u8 {
@@ -405,8 +456,6 @@ pub fn run(a: Allocator, io: Io, opts: kld.Options, out: *kld.Out) !void {
     defer arena.deinit();
     const temp = arena.allocator();
     const prompts = try promptsFor(temp, io, opts);
-    if (prompts.len == 0) return error.NoPromptsFound;
-    for (prompts) |p| if (p.force != null) return error.InvalidCalibrationOptions;
     var load = opts;
     load.mtp = opts.mtp orelse false;
     if (!opts.kv_quant_given) load.kv_quant_config = @import("../trunk.zig").KVQuantConfig.affine(8);
@@ -418,7 +467,7 @@ pub fn run(a: Allocator, io: Io, opts: kld.Options, out: *kld.Out) !void {
     if (m.stream != null) return error.CaptureNeedsResidentExperts;
     if (m.mtp_enabled != load.mtp.?) return error.MtpHeadMissing;
     const max_pos = if (opts.ctx_size == 0) c.max_pos else @min(opts.ctx_size, c.max_pos);
-    const inputs = try lm.encodePrompts(temp, prompts, &loaded.tok, c.vocab_size, max_pos, error.InvalidMistral5Input, error.Mistral5ContextExceeded, error.MissingTokenIds);
+    const inputs = try encodeInputs(temp, prompts, &loaded.tok, c.vocab_size, max_pos);
     const chunk = kld.promptChunk(&loaded.config);
     if (chunk == 0) return error.InvalidMistral5Input;
     const key = try sourceKey(temp, io, opts.model_dir, util.inputsSha(prompts, inputs), chunk);
@@ -453,7 +502,7 @@ pub fn run(a: Allocator, io: Io, opts: kld.Options, out: *kld.Out) !void {
         }
     }
     if (total != dst.tokens) return error.CaptureMismatch;
-    try dst.finish();
+    try dst.finish(inputs);
 }
 
 pub fn testCaptureLayout() !void {
@@ -475,13 +524,22 @@ pub fn testCaptureLayout() !void {
         try s.commit(i + 1, i + 1);
         if (i == 0) {
             try s.rows(0, &.{ 0, 0 }, &ids, &weights, &.{ 100, 100 });
-        } else try s.finish();
+        } else {
+            try tmp.dir.writeFile(io, .{ .sub_path = "windows.jsonl", .data =
+                \\{"prompt_index":0,"tokens":1,"offset":0}
+                \\{"prompt_index":1,"tokens":1,"offset":1}
+            });
+            try s.finish(&.{ &.{0x01020304}, &.{5} });
+        }
     }
     inline for (.{ "mlp-in-00.bf16", "mtp-in-00.bf16", "routes-00.u32", "mtp-routes-00.u32", "weights-00.f32", "mtp-weights-00.f32", "head-in.bf16" }, .{ input, input, ids, ids, weights, weights, head }) |name, values| {
         const bytes = try tmp.dir.readFileAlloc(io, name, a, .limited(64));
         defer a.free(bytes);
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&(values ++ values)), bytes);
     }
+    const tokens = try tmp.dir.readFileAlloc(io, "tokens.bin", a, .limited(64));
+    defer a.free(tokens);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1, 5, 0, 0, 0 }, tokens);
     const raw = try tmp.dir.readFileAlloc(io, "fisher-experts.json", a, .limited(1024));
     defer a.free(raw);
     const result = try std.json.parseFromSlice(struct {
@@ -518,7 +576,10 @@ pub fn testDisabledRows() !void {
         defer s.close();
         try s.rows(0, &.{0x3f80}, &.{1}, &.{0.5}, &.{4});
         try s.commit(1, 1);
-        try s.finish();
+        try tmp.dir.writeFile(io, .{ .sub_path = "windows.jsonl", .data =
+            \\{"prompt_index":0,"tokens":1,"offset":0}
+        });
+        try s.finish(&.{&.{1}});
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "head-in.bf16", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "mtp-in-00.bf16", .{}));
@@ -533,6 +594,7 @@ pub fn testDisabledRows() !void {
 }
 
 pub fn testPromptWindows() !void {
+    try testTokenBackfill();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -553,4 +615,38 @@ pub fn testPromptWindows() !void {
     try std.testing.expectEqualStrings("def", prompts[1].text);
     try std.testing.expectEqualStrings("g\nhi", prompts[2].text);
     try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, prompts[3].ids.?);
+}
+
+fn testTokenBackfill() !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tekken = comptime
+        \\{"config":{"version":"v15","default_vocab_size":3,"default_num_special_tokens":1,"pattern":
+    ++ std.fmt.comptimePrint("{f}", .{std.json.fmt(@import("../text/tokenizer_tekken.zig").pattern, .{})}) ++
+        \\},"special_tokens":[{"rank":0,"token_str":"<s>","is_control":true}],
+        \\"vocab":[{"rank":0,"token_bytes":"YQ=="},{"rank":1,"token_bytes":"Yg=="}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = tekken });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows.jsonl", .data =
+        \\{"text":"ba"}
+        \\{"prompt_ids":[2]}
+    });
+    const prompts = try tmp.dir.realPathFileAlloc(io, "rows.jsonl", a);
+    defer a.free(prompts);
+    const model = std.fs.path.dirname(prompts).?;
+    try tmp.dir.writeFile(io, .{ .sub_path = "windows.jsonl", .data =
+        \\{"prompt_index":0,"tokens":2,"offset":0}
+        \\{"prompt_index":1,"tokens":1,"offset":2}
+    });
+    try backfillTokens(a, io, model, prompts, tmp.dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "windows.jsonl", .data =
+        \\{"prompt_index":0,"tokens":1,"offset":0}
+        \\{"prompt_index":1,"tokens":2,"offset":1}
+    });
+    try std.testing.expectError(error.CaptureMismatch, backfillTokens(a, io, model, prompts, tmp.dir));
+    const bytes = try tmp.dir.readFileAlloc(io, "tokens.bin", a, .limited(64));
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0 }, bytes);
 }

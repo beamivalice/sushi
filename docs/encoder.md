@@ -10,7 +10,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [quality-kld](quality-kld.
 
 ## `bento tune`
 
-Tune selected pack tensors against a captured teacher plan. The first registered adapter is DeepSeek-V4.1.
+Tune selected pack tensors against a captured teacher plan. The registered adapters cover DeepSeek-V4.1 and Mistral 5.
 
 ```sh
 bento tune --pack pack --source source --plan capture --work work --mode preflight
@@ -39,8 +39,27 @@ bento tune --mode write --pack pack --work work --which auto --out tuned
   policy, `--dp-world N`, `--dp-master HOST:PORT` (rank 0), and `--dp-timeout` in seconds. Give each a distinct
   `--dp-rank` from 0 to N−1. Rank 0 owns checkpoints and export. Gradients are weighted by local token count.
 
+### Mistral 5 capture and tuning
+
+Use a PAIR1 pack with FAST6-G1 embeddings, trunk and output, and the original source directory.
+New layer-major captures include token IDs. For an older capture with head rows, regenerate the IDs
+from the original tokenizer and the exact JSONL rows in capture order, including any window limit.
+
+```sh
+bento backfill-mistral5-tokens --model source --prompts prompts.jsonl --capture capture/calib
+bento tune --pack pack --source source --plan capture --work work --mode preflight
+```
+
+Backfill runs on CPU and atomically replaces `tokens.bin` after checking prompt indices, lengths and
+offsets against `windows.jsonl`. These checks cannot distinguish equal-length replacements.
+Pass the parent of `calib/` to `--plan`. The adapter maps the pack, checkpoints three residual streams
+per mixer block, and replays one block and one routed expert at a time. The hard indexer shortlist is
+detached. The frozen head computes teacher and student KL in vocabulary tiles of `--head-chunk` rows.
+
+### Adapter integration
+
 Each architecture implements `ArchAdapter` in one `src/encoder/tune_<arch>.zig` file. Register its opener in
-`tune_trainer.zig` and include the file in the encoder root and build list. The source config's `model_type`
+`tune_trainer.zig` and include the file in the encoder root and build list. The source config's `model_type` or native Mistral 5 `params.json`
 selects the adapter. Shared training code handles batching, synchronization and checkpoint selection.
 
 Sparse multi-query attention processes up to 512 query rows per Metal dispatch. Backward uses the saved

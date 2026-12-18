@@ -28,7 +28,10 @@ pub const Plan = struct {
     pub fn openWithDim(a: std.mem.Allocator, io: std.Io, plan_dir: []const u8, expected_hidden_dim: ?usize) !Plan {
         const dir = try std.Io.Dir.cwd().openDir(io, plan_dir, .{});
         defer dir.close(io);
-        const raw = try dir.readFileAlloc(io, "windows.jsonl", a, .limited(256 << 20));
+        const raw = dir.readFileAlloc(io, "windows.jsonl", a, .limited(256 << 20)) catch |err| switch (err) {
+            error.FileNotFound => try dir.readFileAlloc(io, "calib/windows.jsonl", a, .limited(256 << 20)),
+            else => return err,
+        };
         defer a.free(raw);
         var windows: std.ArrayList(WindowMeta) = .empty;
         errdefer {
@@ -44,14 +47,21 @@ pub const Plan = struct {
             defer parsed.deinit();
             const row = parsed.value;
             if (row != .object) return error.InvalidWindow;
-            const id = row.object.get("id") orelse return error.InvalidWindow;
             const count = row.object.get("tokens") orelse return error.InvalidWindow;
-            const offset = row.object.get("token_offset") orelse return error.InvalidWindow;
-            if (id != .string or count != .integer or offset != .integer) return error.InvalidWindow;
-            if (id.string.len == 0 or count.integer <= 0 or offset.integer != total) return error.InvalidWindow;
+            const legacy = row.object.get("id");
+            const offset = row.object.get(if (legacy != null) "token_offset" else "offset") orelse return error.InvalidWindow;
+            if (count != .integer or count.integer <= 0 or offset != .integer or offset.integer != total) return error.InvalidWindow;
             const length: usize = @intCast(count.integer);
             try windows.ensureUnusedCapacity(a, 1);
-            windows.appendAssumeCapacity(.{ .id = try a.dupe(u8, id.string), .tokens = length, .token_offset = total });
+            const id = if (legacy) |v| blk: {
+                if (v != .string or v.string.len == 0) return error.InvalidWindow;
+                break :blk try a.dupe(u8, v.string);
+            } else blk: {
+                const prompt = row.object.get("prompt_index") orelse return error.InvalidWindow;
+                if (prompt != .integer or prompt.integer < 0) return error.InvalidWindow;
+                break :blk try std.fmt.allocPrint(a, "{d}", .{prompt.integer});
+            };
+            windows.appendAssumeCapacity(.{ .id = id, .tokens = length, .token_offset = total });
             total = try std.math.add(usize, total, length);
         }
         if (total == 0) return error.InvalidWindow;
@@ -86,8 +96,8 @@ pub const Plan = struct {
     }
 
     fn layoutDim(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?usize {
-        const Layout = struct { hidden: ?usize = null, hidden_dim: ?usize = null, hidden_size: ?usize = null };
-        for ([_][]const u8{ "calib/layout.json", "layout.json" }) |name| {
+        const Layout = struct { hidden: ?usize = null, hidden_dim: ?usize = null, hidden_size: ?usize = null, dim: ?usize = null, shape: ?struct { dim: ?usize = null } = null };
+        for ([_][]const u8{ "calib/layout.json", "layout.json", "calib/calib_meta.json" }) |name| {
             const raw = dir.readFileAlloc(io, name, a, .limited(16 << 20)) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
@@ -96,7 +106,8 @@ pub const Plan = struct {
             const parsed = try std.json.parseFromSlice(Layout, a, raw, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const l = parsed.value;
-            if (l.hidden orelse l.hidden_dim orelse l.hidden_size) |d| return d;
+            if (l.hidden orelse l.hidden_dim orelse l.hidden_size orelse l.dim) |d| return d;
+            if (l.shape) |shape| if (shape.dim) |d| return d;
         }
         return null;
     }
@@ -246,5 +257,34 @@ test "tune_host: plan committed digest, held-out tail, seeded length buckets and
     for ([_][]const u8{ "[]", "{\"id\":\"a\",\"tokens\":\"2\",\"token_offset\":0}", "{\"id\":\"a\",\"tokens\":2,\"token_offset\":false}", "{\"id\":0,\"tokens\":2,\"token_offset\":0}", "{\"id\":\"a\",\"tokens\":2,\"token_offset\":1}" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "windows.jsonl", .data = bad });
         try t.expectError(error.InvalidWindow, Plan.open(a, t.io, path));
+    }
+}
+
+test "tune_host: Mistral 5 calibration windows and dim ignore uncommitted rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(path);
+    try tmp.dir.createDir(t.io, "calib", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/calib_meta.json", .data = "{\"shape\":{\"dim\":2}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/tokens.bin", .data = std.mem.sliceAsBytes(&[_]u32{ 1, 2, 3 }) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/head-in.bf16", .data = std.mem.sliceAsBytes(&[_]u16{ 1, 2, 3, 4, 5, 6 }) });
+    for ([_][]const u8{ "calib/windows.jsonl", "windows.jsonl" }) |name| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data =
+            \\{"prompt_index":7,"tokens":1,"offset":0}
+            \\{"prompt_index":9,"tokens":1,"offset":1}
+        });
+        defer tmp.dir.deleteFile(t.io, name) catch {};
+        var plan = try Plan.open(a, t.io, path);
+        defer plan.deinit();
+        try t.expectEqual(2, plan.hidden_dim);
+        try t.expectEqualStrings("9", plan.windows[1].id);
+        var batch = try plan.loadBatch(a, &.{1});
+        defer batch.deinit(a);
+        try t.expectEqualSlices(u32, &.{2}, batch.view.tokens);
+        try t.expectEqualSlices(u16, &.{ 3, 4 }, batch.view.teacher_top_bf16);
+        try t.expectError(error.TuneHiddenDimMismatch, Plan.openWithDim(a, t.io, path, 3));
     }
 }

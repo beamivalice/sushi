@@ -260,13 +260,13 @@ pub fn build(b: *std.Build) void {
     const count_guard = addCountGuard(b, target);
 
     // Keep GPU tests out of the host binary even when the runtime filter is broad.
-    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key", "test.tune_host:", "test.tune_cli:" };
+    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key", "test.tune_host:", "test.tune_cli:", "test.tune_m5_cpu", "test.source:", "test.convert cli:", "test.bento pair1 i8", "test.pair1 window 18 CLI", "test.pair1 window auto", "test.M5 PAIR1 CLI" };
     const encoder_host_name = "test-host-encoder";
     runs.registerKnown(encoder_host_name, .{ "test-host", null, null });
     const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
         b,
         "src/encoder",
-        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel", "tune_types", "tune_plan", "tune_dp", "tune_optim", "tune_export", "tune_ops", "tune_dsv41", "tune_trainer" },
+        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel", "tune_types", "tune_plan", "tune_dp", "tune_optim", "tune_export", "tune_ops", "tune_dsv41", "tune_m5_ops", "tune_mistral5", "source", "tune_trainer" },
         b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
         u,
     ) else true;

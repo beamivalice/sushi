@@ -10,20 +10,21 @@ pub const Arch = enum {
     deepseek_v41,
     hy_v4_flash,
     step5_vl,
+    mistral5,
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 8,
             .glm5_next => 6,
             .deepseek_v41 => 4,
-            .hy_v4_flash, .step5_vl => 6,
+            .hy_v4_flash, .step5_vl, .mistral5 => 6,
         };
     }
 
     pub fn defaultTrunkGroup(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 64,
-            .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl => 128,
+            .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl, .mistral5 => 128,
         };
     }
 };
@@ -101,9 +102,28 @@ pub fn identifySourceDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.D
     while (try it.next(io)) |entry| {
         if (std.mem.endsWith(u8, entry.name, ".gguf")) return error.ModelFormatUnsupported;
     }
-    const cfg_bytes = dir.readFileAlloc(io, "config.json", allocator, .limited(16 * 1024 * 1024)) catch return error.UnknownSourceFormat;
-    defer allocator.free(cfg_bytes);
-    return identifyConfigJson(allocator, cfg_bytes);
+    if (dir.readFileAlloc(io, "config.json", allocator, .limited(16 << 20))) |cfg| {
+        defer allocator.free(cfg);
+        return identifyConfigJson(allocator, cfg) catch |err| switch (err) {
+            error.UnknownSourceFormat => identifyNativeParams(allocator, io, dir),
+            else => err,
+        };
+    } else |err| if (err != error.FileNotFound) return err;
+    return identifyNativeParams(allocator, io, dir);
+}
+
+fn identifyNativeParams(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !Arch {
+    const raw = dir.readFileAlloc(io, "params.json", allocator, .limited(16 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return error.UnknownSourceFormat,
+        else => return err,
+    };
+    defer allocator.free(raw);
+    const Params = struct { hybrid_layer_pattern: []const u8, n_layers: usize };
+    const parsed = std.json.parseFromSlice(Params, allocator, raw, .{ .ignore_unknown_fields = true }) catch |err|
+        return if (err == error.OutOfMemory) err else error.UnknownSourceFormat;
+    defer parsed.deinit();
+    if (parsed.value.hybrid_layer_pattern.len == 0 or parsed.value.n_layers == 0) return error.UnknownSourceFormat;
+    return .mistral5;
 }
 
 const Bf16U16x8 = @Vector(8, u16);
@@ -421,7 +441,7 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
             }
             return .{ .affine = .{ .bits = trunk_bits, .group_size = trunk_group, .override_in_config = true } };
         },
-        .deepseek_v41, .hy_v4_flash, .step5_vl => return .retain_source,
+        .deepseek_v41, .hy_v4_flash, .step5_vl, .mistral5 => return .retain_source,
         .mimo_v2 => {
             if (std.mem.eql(u8, key, "lm_head.weight") or
                 std.mem.eql(u8, key, "model.embed_tokens.weight") or
@@ -630,6 +650,7 @@ pub const SafetensorsSource = struct {
                 const skey = try std.fmt.bufPrint(&skey_buf, "model.layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ layer, expert, role.suffix() });
                 try self.readMxfp4Public(allocator, wkey, "U8", skey, "U8", out_dim, in_dim, dst_public);
             },
+            .mistral5 => return error.ArchitectureUnsupported,
             .step5_vl => {
                 // Step-5 stores 3 separate 3D BF16 banks: `model.layers.{L}.moe.{gate,up,down}_proj.weight` (`[E, out, in]`).
                 if (mtp) return error.MissingTensor;
@@ -1316,4 +1337,24 @@ test "source: publicFromMxfp4Bf16 matches publicFromMxfp4 bit-exact across edge 
             try t.expectError(error.NonFiniteSourceWeight, publicFromMxfp4Bf16(w, s, rows, cols, got_bf16));
         }
     }
+}
+
+test "tune_host: Mistral 5 native source detection respects HF precedence" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "params.json", .data =
+        \\{"n_layers":2}
+    });
+    try t.expectError(error.UnknownSourceFormat, identifySourceDir(t.allocator, t.io, tmp.dir));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "params.json", .data =
+        \\{"hybrid_layer_pattern":"AA","n_layers":2}
+    });
+    try t.expectEqual(Arch.mistral5, try identifySourceDir(t.allocator, t.io, tmp.dir));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = "{}" });
+    try t.expectEqual(Arch.mistral5, try identifySourceDir(t.allocator, t.io, tmp.dir));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"deepseek_v41"}
+    });
+    try t.expectEqual(Arch.deepseek_v41, try identifySourceDir(t.allocator, t.io, tmp.dir));
 }

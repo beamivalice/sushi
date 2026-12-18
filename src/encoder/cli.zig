@@ -39,6 +39,7 @@ pub const ArgError = error{
     MissingModel,
     MissingAdapter,
     MissingOut,
+    MissingM5Prompts,
     MissingM5Capture,
     CalibFileMissing,
     RatePlanFileMissing,
@@ -74,6 +75,7 @@ pub const Subcommand = enum {
     vision,
     pack_mistral5,
     pack_mistral5_stq,
+    backfill_mistral5_tokens,
     vision_mistral5,
     tune,
 };
@@ -108,6 +110,7 @@ pub const Options = struct {
     calib_ids: []const u8 = "",
     /// A DeepSeek-V4.1, Hy4-Flash, or Step-5 calibration capture's `calib/` directory.
     capture: []const u8 = "",
+    prompts: []const u8 = "",
     calib_windows: []const u8 = "",
     rate_plan: []const u8 = "",
     trunk_from: []const u8 = "",
@@ -217,6 +220,7 @@ pub const USAGE =
     \\  vision       Quantize a Hy4-Flash or Step-5 pack's vision tower to affine 8
     \\  pack-mistral5-stq  Pack Mistral 5 PAIR1 experts (default 2.00 bpw)
     \\  pack-mistral5    Convert a Mistral 5 checkpoint
+    \\  backfill-mistral5-tokens  Rebuild calibration token IDs on CPU
     \\  vision-mistral5  Quantize Mistral 5 vision matrices in place
     \\
     \\options:
@@ -510,6 +514,7 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         .fold_loop => USAGE_FOLD_LOOP,
         .fold_dspark => USAGE_FOLD_DSPARK,
         .tune => USAGE_TUNE,
+        .backfill_mistral5_tokens => "bento backfill-mistral5-tokens --model <dir> --prompts <jsonl> --capture <calib-dir>\n",
         .vision => USAGE_VISION,
         .pack_mistral5_stq =>
         \\bento pack-mistral5-stq --model <source> --out <dir> --capture <calib-dir>
@@ -547,6 +552,7 @@ fn subcommandLabel(sub: Subcommand) []const u8 {
         .fold_loop => "fold loop",
         .fold_dspark => "fold dspark",
         .tune => "tune",
+        .backfill_mistral5_tokens => "backfill-mistral5-tokens",
         .vision => "vision",
         .pack_mistral5 => "pack-mistral5",
         .pack_mistral5_stq => "pack-mistral5-stq",
@@ -728,6 +734,7 @@ fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
 fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgError!Options {
     if (diag) |d| d.subcommand = sub;
     var o = Options{ .subcommand = sub };
+    const backfill = sub == .backfill_mistral5_tokens;
     const stq = sub == .pack_mistral5_stq;
     if (stq) {
         o.m5.embed_codec = .fast6_g1;
@@ -741,6 +748,12 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
         if (diag) |d| d.flag = flag;
         if (std.mem.eql(u8, flag, "--model")) {
             o.model = try nextValue(args, &i, flag, diag);
+        } else if (backfill) {
+            if (std.mem.eql(u8, flag, "--prompts")) {
+                o.prompts = try nextValue(args, &i, flag, diag);
+            } else if (std.mem.eql(u8, flag, "--capture")) {
+                o.capture = try nextValue(args, &i, flag, diag);
+            } else return error.UnknownFlag;
         } else if (std.mem.eql(u8, flag, "--workers")) {
             o.m5.workers = std.fmt.parseInt(usize, try nextValue(args, &i, flag, diag), 10) catch return error.BadFlagValue;
             if (o.m5.workers == 0 or o.m5.workers > 128) return error.BadFlagValue;
@@ -772,6 +785,11 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
         if (diag) |d| d.flag = "";
     }
     if (o.model.len == 0) return error.MissingModel;
+    if (backfill) {
+        if (o.prompts.len == 0) return error.MissingM5Prompts;
+        if (o.capture.len == 0) return error.MissingM5Capture;
+        return o;
+    }
     if (sub != .vision_mistral5 and o.out.len == 0) return error.MissingOut;
     if (stq and o.capture.len == 0) return error.MissingM5Capture;
     if (stq and (o.m5.embed_codec != .fast6_g1 or o.m5.output_codec != .fast6_g1 or o.m5.trunk_codec != .fast6_g1 or o.m5.vision_codec != .fast8)) return error.BadFlagValue;
@@ -1260,7 +1278,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (std.mem.eql(u8, args[0], "dequant")) return parseDequantArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "verify")) return parseVerifyArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "fold")) return parseFoldArgs(args[1..], diag);
-    for ([_]Subcommand{ .pack_mistral5, .pack_mistral5_stq, .vision_mistral5 }) |sub| {
+    for ([_]Subcommand{ .pack_mistral5, .pack_mistral5_stq, .vision_mistral5, .backfill_mistral5_tokens }) |sub| {
         if (std.mem.eql(u8, args[0], subcommandLabel(sub))) return parseMistral5(args[1..], diag, sub);
     }
     if (std.mem.eql(u8, args[0], "vision")) return parseVisionArgs(args[1..], diag);
@@ -1529,7 +1547,7 @@ fn missingFile(io: std.Io, cwd: std.Io.Dir, opts: Options) ?MissingFile {
 /// The sentence for an argument error. This module cannot import `src/cli_error.zig`, so it keeps its own.
 fn argMessage(err: ArgError) []const u8 {
     return switch (err) {
-        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `tune`, `vision`, `pack-mistral5`, `pack-mistral5-stq`, or `vision-mistral5` (see `bento --help`)",
+        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `tune`, `vision`, `pack-mistral5`, `pack-mistral5-stq`, `vision-mistral5`, or `backfill-mistral5-tokens` (see `bento --help`)",
         error.UnknownSubcommand => "unknown command (see `bento --help`)",
         error.UnknownFlag => "unrecognized flag",
         error.MissingFlagValue => "the flag is missing its value",
@@ -1539,6 +1557,7 @@ fn argMessage(err: ArgError) []const u8 {
         error.MissingTuneWork => "--work is required",
         error.MissingModel => "--model / --pack <directory> is required",
         error.MissingAdapter => "--adapter <adapter directory> is required",
+        error.MissingM5Prompts => "--prompts <jsonl> is required",
         error.MissingM5Capture => "--capture <calib-dir> is required",
         error.MissingOut => "--out <output path> is required",
         error.MissingIn => "--in <source .safetensors file or folder> is required",
@@ -1577,7 +1596,7 @@ fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
 /// so `bento` can exit cleanly without initializing Metal.
 pub fn skipsMetalBoot(args: []const []const u8) bool {
     const opts = parseArgs(args, null) catch return true;
-    return opts.help or opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5 or
+    return opts.help or opts.subcommand == .backfill_mistral5_tokens or opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5 or
         (opts.subcommand == .tune and (opts.tune.mode == .preflight or opts.tune.mode == .write));
 }
 
@@ -1605,6 +1624,11 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (opts.help) {
         printOut("{s}", .{usageFor(opts.subcommand)});
         return;
+    }
+    if (opts.subcommand == .backfill_mistral5_tokens) {
+        const dir = try std.Io.Dir.cwd().openDir(io, opts.capture, .{});
+        defer dir.close(io);
+        return host.mistral5_calib_capture.backfillTokens(allocator, io, opts.model, opts.prompts, dir);
     }
     if (opts.subcommand == .pack_mistral5 or opts.subcommand == .pack_mistral5_stq or opts.subcommand == .vision_mistral5) {
         const root = std.Io.Dir.cwd();
@@ -3161,4 +3185,23 @@ test "tune_cli: refuse invalid policy and rank before boot" {
         try std.testing.expectError(error.BadFlagValue, parseArgs(&(tune_base ++ pair), &diag));
         try std.testing.expectEqual(.tune, diag.subcommand);
     }
+}
+
+test "tune_cli: CPU-only Mistral 5 token backfill requires all paths" {
+    const args = [_][]const u8{ "backfill-mistral5-tokens", "--model", "m", "--prompts", "p", "--capture", "c" };
+    const opts = try parseArgs(&args, null);
+    try std.testing.expect(skipsMetalBoot(&args));
+    try std.testing.expectEqualStrings("m", opts.model);
+    try std.testing.expectEqualStrings("p", opts.prompts);
+    try std.testing.expectEqualStrings("c", opts.capture);
+    try std.testing.expectError(error.MissingM5Prompts, parseArgs(args[0..3], null));
+    try std.testing.expectError(error.MissingM5Capture, parseArgs(args[0..5], null));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(&(args ++ .{ "--workers", "1" }), null));
+}
+
+test "tune_cli: Mistral 5 calibration layout and prompt windows" {
+    const capture = host.mistral5_calib_capture;
+    try capture.testCaptureLayout();
+    try capture.testDisabledRows();
+    try capture.testPromptWindows();
 }

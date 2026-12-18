@@ -29,7 +29,7 @@ fn isCode(name: []const u8) bool {
     return std.ascii.endsWithIgnoreCase(name, ".trellis") or std.ascii.endsWithIgnoreCase(name, ".trellis_pm");
 }
 fn isCodeDtype(dt: []const u8) bool {
-    for ([_][]const u8{ "U8", "U16", "U32", "F8_E4M3", "F8_E4M3FN", "F8_E8M0" }) |code| {
+    for ([_][]const u8{ "U8", "U16", "U32", "I32", "F8_E4M3", "F8_E4M3FN", "F8_E8M0" }) |code| {
         if (std.ascii.eqlIgnoreCase(dt, code)) return true;
     }
     return false;
@@ -380,4 +380,52 @@ test "tune_host: reject aliased output before creating any source subdirectory" 
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "src/new", .{}));
     try t.expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, root, &.{}, "{}"));
     try t.expect(inside("/", src));
+}
+
+test "tune_host: Mistral 5 consolidated export freezes PAIR1 and FAST6-G1" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "src", .default_dir);
+    const src = try tmp.dir.realPathFileAlloc(t.io, "src", a);
+    defer a.free(src);
+    const out = try std.fmt.allocPrint(a, "{s}-out", .{src});
+    defer a.free(out);
+    const dir = try tmp.dir.openDir(t.io, "src", .{});
+    defer dir.close(t.io);
+    for ([_][]const u8{ "params.json", "consolidated.safetensors.index.json", "tekken.json" }) |file|
+        try dir.writeFile(t.io, .{ .sub_path = file, .data = "{}" });
+    const file = "consolidated-00001-of-00001.safetensors";
+    var builder = pack.ShardBuilder.init(a);
+    defer builder.deinit();
+    try builder.add("e.trellis_pm", "U16", &.{ 1, 1, 1, 2, 2 }, "pairpair");
+    const names = [_][]const u8{ "e.svh", "e.suh", "q.scales", "norm.weight", "q.bias" };
+    var patches: [names.len]types.OwnedPatch = undefined;
+    var bytes = "abcdabcd".*;
+    for (names, &patches) |name, *p| {
+        try builder.add(name, "F32", &.{2}, "00000000");
+        p.* = .{ .tensor_name = @constCast(name), .dtype = "F32", .shape = .{ 2, 0, 0, 0 }, .ndim = 1, .bytes = &bytes };
+    }
+    try builder.add("q.weight", "I32", &.{1}, "fast");
+    try builder.flush(t.io, dir, file, &.{});
+    var frozen = patches[0];
+    frozen.tensor_name = @constCast("q.weight");
+    frozen.dtype = "I32";
+    try t.expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{frozen}, "{}"));
+    const summary = try writeTunedPack(a, t.io, src, out, &patches, "{}");
+    try t.expectEqual(1, summary.cloned_shards);
+    try t.expectEqual(2, summary.code_tensors_verified);
+    try t.expectError(error.CodePatchRefused, verifyTunedPack(a, t.io, src, out, &.{"q.weight"}));
+    const data = try tmp.dir.readFileAlloc(t.io, "src-out/" ++ file, a, .limited(4096));
+    defer a.free(data);
+    const first = data.len - 4 - bytes.len * names.len - 8;
+    try t.expectEqualStrings("pairpair", data[first..][0..8]);
+    try t.expectEqualStrings("fast", data[data.len - 4 ..]);
+    for ([_]usize{ first, data.len - 4 }) |i| {
+        data[i] ^= 1;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "src-out/" ++ file, .data = data });
+        try t.expectError(error.TensorMismatch, verifyTunedPack(a, t.io, src, out, &names));
+        data[i] ^= 1;
+    }
 }
