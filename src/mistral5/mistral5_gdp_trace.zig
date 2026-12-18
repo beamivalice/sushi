@@ -35,8 +35,10 @@ pub const specs = [_]custom.KernelSpec{
     ),
 };
 
+const max_rows = @import("mistral5_mtp.zig").max_rows;
+
 fn traceShape(t: c_int, heads: c_int) !struct { state: [4]c_int, hist: [3]c_int } {
-    if (t < 1 or t > @import("mistral5_mtp.zig").max_rows) return error.TensorShape;
+    if (t < 1 or t > max_rows) return error.TensorShape;
     const g = gdp.Geometry.init(@intCast(heads));
     return .{ .state = .{ t + 1, heads, gdp.dv, gdp.dk }, .hist = .{ t + 1, 3, @intCast(g.channels) } };
 }
@@ -132,14 +134,14 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
 
 pub fn checkTraceShapes() !void {
     for ([_]c_int{ 24, 40 }) |heads| {
-        for (1..5) |n| {
+        for (1..max_rows + 1) |n| {
             const t: c_int = @intCast(n);
             const shape = try traceShape(t, heads);
             try std.testing.expectEqualSlices(c_int, &.{ t + 1, heads, 64, 128 }, &shape.state);
             try std.testing.expectEqualSlices(c_int, &.{ t + 1, 3, heads * 704 }, &shape.hist);
         }
     }
-    try std.testing.expectError(error.TensorShape, traceShape(5, 24));
+    try std.testing.expectError(error.TensorShape, traceShape(max_rows + 1, 24));
     try std.testing.expectError(error.TensorShape, traceShape(0, 40));
 }
 
@@ -156,7 +158,7 @@ pub fn checkCpuPrefixes() !void {
             _ = gdp.stepCpu(&self.state, &q, &k, &values, 0.9, .{ 0.2, 0.5, 0.8 });
         }
     };
-    const ids = [_]u32{ 2, 7, 1, 4 };
+    const ids = [_]u32{ 2, 7, 1, 4, 6, 3, 5 };
     var trace: [ids.len + 1]Head = undefined;
     var live: Head = .{};
     trace[0] = live;

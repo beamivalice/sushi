@@ -381,25 +381,20 @@ pub const MSL_HEADER: [:0]const u8 =
     \\  q3 = fast6_g1_decode4(row, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
     \\}
     \\
-    \\template <typename T>
     \\__attribute__((always_inline)) static inline float fast6_g1_dot16_a16(
-    \\    char4 c0, char4 c1, char4 c2, char4 c3, vec<T, 8> x0, vec<T, 8> x1
+    \\    char4 c0, char4 c1, char4 c2, char4 c3, float4 x0, float4 x1, float4 x2, float4 x3
     \\) {
-    \\  const float d0 = fma(float(x0[0]), float(c0.x),
-    \\                   fma(float(x0[1]), float(c0.y),
-    \\                   fma(float(x0[2]), float(c0.z), float(x0[3]) * float(c0.w))));
-    \\  const float d1 = fma(float(x0[4]), float(c1.x),
-    \\                   fma(float(x0[5]), float(c1.y),
-    \\                   fma(float(x0[6]), float(c1.z), float(x0[7]) * float(c1.w))));
-    \\  const float d2 = fma(float(x1[0]), float(c2.x),
-    \\                   fma(float(x1[1]), float(c2.y),
-    \\                   fma(float(x1[2]), float(c2.z), float(x1[3]) * float(c2.w))));
-    \\  const float d3 = fma(float(x1[4]), float(c3.x),
-    \\                   fma(float(x1[5]), float(c3.y),
-    \\                   fma(float(x1[6]), float(c3.z), float(x1[7]) * float(c3.w))));
-    \\  return (d0 + d1) + (d2 + d3);
+    \\  return (dot(x0, float4(c0)) + dot(x1, float4(c1))) +
+    \\         (dot(x2, float4(c2)) + dot(x3, float4(c3)));
     \\}
     \\
+    \\template <typename T>
+    \\__attribute__((always_inline)) static inline float fast6_g1_dot16_a16(
+    \\    char4 c0, char4 c1, char4 c2, char4 c3, const device T* xp
+    \\) {
+    \\  const device vec<T, 4>* v = (const device vec<T, 4>*)xp;
+    \\  return fast6_g1_dot16_a16(c0, c1, c2, c3, float4(v[0]), float4(v[1]), float4(v[2]), float4(v[3]));
+    \\}
     \\__attribute__((always_inline)) static inline int fast6_g1_dot16_i8(
     \\    char4 c0, char4 c1, char4 c2, char4 c3, uint4 xz
     \\) {

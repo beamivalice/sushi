@@ -12,7 +12,8 @@ pub const kinds = [_]kind.Kind{.mtp};
 pub const head_kind: kind.Kind = .mtp;
 pub const uses_drafter_rounds = true;
 pub const Head = *Trunk;
-pub const depth = 3;
+pub const checkpoint_depth = 3;
+pub const depth = 6;
 pub const max_rows = depth + 1;
 
 pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
@@ -25,6 +26,13 @@ pub const diag_env = "SUSHI_MISTRAL5_MTP_ROWS";
 pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
     const value = std.c.getenv(diag_env) orelse return .off;
     return @import("../drafter_rows.zig").parseDiag(std.mem.span(value), max_rows);
+}
+
+pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
+    return if (xfm.config.hidden_size <= 4096)
+        .{ .plain_ms = 11.0, .step_ms = 1.2, .draft_ms = 1.6 }
+    else
+        .{ .plain_ms = 26.0, .step_ms = 3.0, .draft_ms = 2.8 };
 }
 
 pub fn stageBlock(_: *const Trunk) u32 {
@@ -118,11 +126,11 @@ test "mistral5 draft feeds each chosen token and the previous hidden back throug
     var probe: Probe = .{};
     var d = try chain(std.testing.allocator, &probe, 3, 7);
     defer d.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 3, 5, 10, 20 }, d.ids);
-    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5 }, d.conf);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 5, 10, 20, 40, 80, 160 }, d.ids);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 }, d.conf);
     var short = try chain(std.testing.allocator, &probe, 1, 1);
     defer short.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 1, 21 }, short.ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 161 }, short.ids);
 }
 
 test "mistral5 draft shortlist reranks strided buckets and reuses model storage" {

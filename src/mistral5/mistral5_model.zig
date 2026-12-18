@@ -374,7 +374,7 @@ test "mistral5 refuses invalid verify widths and context overflow before allocat
     var r: Request = .{ .limit = 4, .mtp_enabled = true };
     defer r.deinit();
     try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{}));
-    try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{ 0, 1, 2, 3, 4 }));
+    try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&@as([mtp.max_rows + 1]u32, @splat(0))));
     try std.testing.expectError(error.Mistral5ContextExceeded, r.reserve(5));
     r.limit = 1;
     try std.testing.expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
@@ -410,24 +410,25 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
 
     const gdp = @import("mistral5_gdp.zig");
     const g = comptime gdp.Geometry.init(1);
-    var r: Request = .{ .limit = 9, .spec = .{ .gdp_count = 1, .gdp_heads = 1, .dsa_count = 0 } };
+    const ids = [_]u32{ 2, 1, 4, 3, 1, 2, 3 };
+    const limit = 3 + 2 * ids.len;
+    var r: Request = .{ .limit = limit, .spec = .{ .gdp_count = 1, .gdp_heads = 1, .dsa_count = 0 } };
     defer r.deinit();
-    try r.reserve(9);
+    try r.reserve(limit);
     r.cache.pos = 3;
-    const ids = [_]u32{ 2, 1, 4, 3 };
     const baseline = r.residentBytes();
     try r.beginVerify(&ids);
     const v = &r.verify.?;
     const before = r.residentBytes();
     try std.testing.expectEqual(baseline, before);
-    var x: [4][g.projected]f32 = undefined;
+    var x: [ids.len][g.projected]f32 = undefined;
     for (&x, ids) |*row, id| @memset(row, @as(f32, @floatFromInt(id)) / 4);
-    const xf = try api.newData(&x, &.{ 4, g.projected }, .float32);
+    const xf = try api.newData(&x, &.{ ids.len, g.projected }, .float32);
     defer api.free(xf);
     const packed_w = g.projected + g.gate_dim;
-    var packed_f: [4][packed_w]f32 = @splat(@splat(0));
+    var packed_f: [ids.len][packed_w]f32 = @splat(@splat(0));
     for (&packed_f, &x) |*dst_row, *src_row| @memcpy(dst_row[0..g.projected], src_row);
-    const pf = try api.newData(&packed_f, &.{ 4, packed_w }, .float32);
+    const pf = try api.newData(&packed_f, &.{ ids.len, packed_w }, .float32);
     defer api.free(pf);
     const packed_bf = try api.astype(pf, .bfloat16);
     defer api.free(packed_bf);
@@ -453,20 +454,20 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     defer api.free(y);
     v.hidden_seq = try api.copyOwned(xf);
     v.recorded = true;
-    try r.cache.advance(4);
-    try std.testing.expectEqual(before + 5 * r.cache.fixedBytes() + @sizeOf(@TypeOf(x)), r.residentBytes());
+    try r.cache.advance(ids.len);
+    try std.testing.expectEqual(before + (ids.len + 1) * r.cache.fixedBytes() + @sizeOf(@TypeOf(x)), r.residentBytes());
 
     var cpu: [1][64][128]f32 = @splat(@splat(@splat(0)));
     var hist: [3][g.channels]f32 = @splat(@splat(0));
     var out: [64]f32 = undefined;
-    const accepted = 1;
+    const accepted = ids.len - 2;
     for (x[0 .. accepted + 1]) |*row| {
         gdp.rowCpuFor(1, &cpu, &hist, row, &@splat(0), &filter, .{0}, .{0}, &@splat(0), .{}, &out);
     }
     var m: Model = undefined;
     try m.finishVerify(&r, accepted);
     try std.testing.expect(r.verify == null and !layer.cold and layer.state.ctx == original);
-    try std.testing.expectEqual(5, r.position());
+    try std.testing.expectEqual(3 + accepted + 1, r.position());
     try std.testing.expectEqualSlices(f32, &x[accepted], try api.data(f32, r.hidden));
     try std.testing.expectEqualSlices(f32, @as(*const [3 * g.channels]f32, @ptrCast(&hist)), try api.data(f32, layer.hist));
     for (try api.data(f32, layer.state), 0..) |val, i| try std.testing.expectApproxEqAbs(cpu[0][i / 128][i % 128], val, 1e-5);
@@ -483,7 +484,7 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     r.hidden = api.none;
     r.abortVerify();
     try std.testing.expect(r.verify == null and !layer.cold and layer.state.ctx == original);
-    try std.testing.expectEqual(5, r.position());
+    try std.testing.expectEqual(3 + accepted + 1, r.position());
     try std.testing.expectEqualSlices(f32, &x[accepted], try api.data(f32, r.hidden));
     try std.testing.expectEqualSlices(f32, &saved_state, try api.data(f32, layer.state));
     try std.testing.expectEqualSlices(f32, @as(*const [3 * g.channels]f32, @ptrCast(&hist)), try api.data(f32, layer.hist));

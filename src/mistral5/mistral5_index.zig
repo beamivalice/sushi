@@ -36,20 +36,57 @@ pub const fp8_header =
     \\}
 ;
 pub const norm_source =
-    \\uint lane = thread_position_in_threadgroup.x, t = threadgroup_position_in_grid.y;
-    \\uint n = x_shape[1];
-    \\size_t base = size_t(t)*size_t(n);
-    \\float sum = 0;
-    \\for(uint i=lane;i<n;i+=32) sum += float(x[base+i]);
-    \\float mean = simd_sum(sum)/float(n);
-    \\float sq = 0;
-    \\for(uint i=lane;i<n;i+=32) {
-    \\    float v = float(x[base+i])-mean;
-    \\    sq += v*v;
+    \\uint tid=thread_position_in_threadgroup.x, lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint n=x_shape[1];
+    \\size_t base=size_t(threadgroup_position_in_grid.y)*n;
+    \\if((n&3) || n>8192) {
+    \\    if(sg) return;
+    \\    float sum=0, sq=0;
+    \\    for(uint i=lane;i<n;i+=32) sum+=float(x[base+i]);
+    \\    float mean=simd_sum(sum)/float(n);
+    \\    for(uint i=lane;i<n;i+=32) {
+    \\        float v=float(x[base+i])-mean;
+    \\        sq+=v*v;
+    \\    }
+    \\    float inv=precise::rsqrt(simd_sum(sq)/float(n)+as_type<float>(EPS));
+    \\    for(uint i=lane;i<n;i+=32)
+    \\        out[base+i]=bfloat16_t((float(x[base+i])-mean)*inv*float(w[i])+float(bias[i]));
+    \\    return;
     \\}
-    \\float inv = precise::rsqrt(simd_sum(sq)/float(n)+as_type<float>(EPS));
-    \\for(uint i=lane;i<n;i+=32)
-    \\    out[base+i] = bfloat16_t((float(x[base+i])-mean)*inv*float(w[i])+float(bias[i]));
+    \\threadgroup float red[8];
+    \\float4 buf[8], sum=0, sq=0;
+    \\#pragma clang loop unroll(full)
+    \\for(uint k=0;k<8;k++) {
+    \\    uint i=tid+256*k;
+    \\    if(i<n/4) {
+    \\        buf[k]=float4(reinterpret_cast<const device bfloat4*>(x+base)[i]);
+    \\        sum+=buf[k];
+    \\    }
+    \\}
+    \\float partial=simd_sum((sum.x+sum.y)+(sum.z+sum.w));
+    \\if(!lane) red[sg]=partial;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float mean=simd_sum(lane<8?red[lane]:0.f)/float(n);
+    \\#pragma clang loop unroll(full)
+    \\for(uint k=0;k<8;k++) if(tid+256*k<n/4) {
+    \\    buf[k]-=mean;
+    \\    sq=fma(buf[k],buf[k],sq);
+    \\}
+    \\partial=simd_sum((sq.x+sq.y)+(sq.z+sq.w));
+    \\// All groups must finish reading the mean before reusing red.
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if(!lane) red[sg]=partial;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float inv=precise::rsqrt(simd_sum(lane<8?red[lane]:0.f)/float(n)+as_type<float>(EPS));
+    \\#pragma clang loop unroll(full)
+    \\for(uint k=0;k<8;k++) {
+    \\    uint i=tid+256*k;
+    \\    if(i<n/4) {
+    \\        float4 scale=float4(reinterpret_cast<const device bfloat4*>(w)[i]);
+    \\        float4 shift=float4(reinterpret_cast<const device bfloat4*>(bias)[i]);
+    \\        reinterpret_cast<device bfloat4*>(out+base)[i]=bfloat4(buf[k]*inv*scale+shift);
+    \\    }
+    \\}
 ;
 pub const quant_source =
     \\uint lane = thread_position_in_threadgroup.x, h = threadgroup_position_in_grid.y;
@@ -156,7 +193,7 @@ fn norm(x: A, p: Norm, eps: f32) !A {
     const dims = api.getShape(x);
     try mlp.check(p.w, .bfloat16, dims[1..]);
     try mlp.check(p.bias, .bfloat16, dims[1..]);
-    var cfg: api.KernelConfig = .{ .grid = .{ 32, dims[0], 1 }, .group = .{ 32, 1, 1 } };
+    var cfg: api.KernelConfig = .{ .grid = .{ 256, dims[0], 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(dims, .bfloat16);
     try cfg.addTemplate("EPS", .{ .int = @bitCast(eps) });
     return api.launch1(try mlp.kernel(specs[0]), &.{ x, p.w, p.bias }, &cfg);

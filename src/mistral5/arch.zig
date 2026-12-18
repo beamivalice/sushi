@@ -92,7 +92,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
         c.num_gdp_blocks > native.max_gdp or c.num_dsa_blocks > native.max_dsa)
         return error.Mistral5UnsupportedGeometry;
     if (c.mtp) |h| {
-        if (h.n_layers != 1 or h.depth != drafter.depth or !h.is_moe or
+        if (h.n_layers != 1 or h.depth != drafter.checkpoint_depth or !h.is_moe or
             h.dsa.topk != 2048 or h.dsa.head_dim != 128 or !h.dsa.fp8_indexer)
             return error.Mistral5UnsupportedMtp;
     }
@@ -202,6 +202,7 @@ pub const spec_traits = traits.make(SpecTypes, .{
     .head_of = drafter.headOf,
     .drafter_diag = drafter.drafterDiag,
     .stage_block = drafter.stageBlock,
+    .solo_cost_priors = drafter.soloCostPriors,
 });
 pub const spec_round_traits = traits.make(traits.SpecRoundTraits, .{
     .next_drafter_round = spec_rounds.nextDrafterRound,
@@ -223,6 +224,12 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     try std.testing.expect(config.has_vision);
     try std.testing.expect(media.claims(&config));
     try std.testing.expectEqual(@as(u32, 3072), config.qv_out_hidden);
+    var xfm: trunk.Trunk = undefined;
+    xfm.config = config;
+    const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+    try std.testing.expectEqual(@as(f32, 1.2), priors.step_ms);
+    const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
+    try std.testing.expectEqual(7, policy.rows(&@as([drafter.depth]f32, @splat(12))));
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
     config.stream_mtp_head = true;
@@ -250,6 +257,9 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     try std.testing.expectEqual(@as(u32, 10), config.image_token_id);
     try std.testing.expectEqual(@as(u32, 30), config.qv_depth);
     try std.testing.expectEqual(@as(u32, 5632), config.qv_out_hidden);
+    var xfm: trunk.Trunk = undefined;
+    xfm.config = config;
+    try std.testing.expectEqual(3, spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
 }
 
 test "mistral5 params.json stub meta and consolidated index MTP advertisement" {

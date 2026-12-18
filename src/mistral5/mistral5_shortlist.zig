@@ -49,7 +49,16 @@ pub const specs = [_]mlp.custom.KernelSpec{
         \\for(uint v=b+sg*stride;v<uint(codes_shape[0]);v+=4*stride){
         \\    float acc=0.f;
         \\    for(uint j=l;j<width;j+=32){
-        \\        uint bits=codes[v*width+j];
+        \\        uint bits;
+        \\        if((width&3u)==0){
+        \\            // Route each word back to its original lane to preserve the FP32 reduction.
+        \\            const uint base=j-l;
+        \\            uint4 words=0;
+        \\            if(l<8 && base+4*l<width)
+        \\                words=((const device uint4*)(codes+v*width+base))[l];
+        \\            words=simd_shuffle(words,ushort(l>>2));
+        \\            bits=words[l&3];
+        \\        }else bits=codes[v*width+j];
         \\        const device bfloat4* a=(const device bfloat4*)(x+j*16);
         \\        #pragma unroll
         \\        for(uint k=0;k<4;k++){
@@ -124,7 +133,11 @@ pub const specs = [_]mlp.custom.KernelSpec{
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\if(sg==0){
         \\    float total=simd_sum(l<8?partial[l]:0.f);
-        \\    if(l==0){token[0]=chosen;confidence[0]=1.f/total;}
+        \\    if(l==0){
+        \\        token[0]=chosen;
+        \\        float logit=clamp(-log(max(total-1.0f,1e-6f)),-12.0f,12.0f);
+        \\        confidence[0]=logit;
+        \\    }
         \\}
         ,
     },
@@ -228,7 +241,7 @@ fn referencePick(scores: []const f32, ids: []const u32) Pick {
     };
     var sum: f32 = 0;
     for (scores) |v| sum += @exp(v - scores[best]);
-    return .{ .id = ids[best], .conf = 1 / sum };
+    return .{ .id = ids[best], .conf = std.math.clamp(-@log(@max(sum - 1, 1e-6)), -12, 12) };
 }
 
 pub fn checkPacking() !void {
@@ -240,8 +253,10 @@ pub fn checkPacking() !void {
 pub fn checkConfidence() !void {
     const p = referencePick(&.{ 1000, 999, 1000 }, &.{ 17, 2, 5 });
     try std.testing.expectEqual(5, p.id);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / (2 + @exp(-1.0))), p.conf, 1e-6);
-    try std.testing.expectEqual(1, referencePick(&.{-999}, &.{7}).conf);
+    try std.testing.expectApproxEqAbs(@as(f32, -@log(1 + @exp(-1.0))), p.conf, 1e-6);
+    try std.testing.expectEqual(0, referencePick(&.{ 0, 0 }, &.{ 1, 2 }).conf);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.944439), referencePick(&.{ @log(19.0), 0 }, &.{ 1, 2 }).conf, 1e-5);
+    try std.testing.expectEqual(12, referencePick(&.{-999}, &.{7}).conf);
 }
 
 pub fn checkRecall() !void {
@@ -292,6 +307,11 @@ pub fn checkRecall() !void {
 }
 
 pub fn checkGpu() !void {
+    for ([_]f32{ 0, @log(19.0), 100 }, [_]f32{ 0, 2.944439, 12 }) |gap, expected| {
+        const scores = try api.newData(&[2]f32{ gap, 0 }, &.{2}, .float32);
+        defer api.free(scores);
+        try std.testing.expectApproxEqAbs(expected, (try pick(scores, null, 2)).conf, 1e-5);
+    }
     const previous = full;
     defer full = previous;
     full = false;
@@ -325,14 +345,14 @@ pub fn checkGpu() !void {
     try std.testing.expectEqual(1573, first.id);
     const value: f32 = @bitCast(@as(u32, data[0] & 0x7fff) << 16);
     const tail = @exp(-128 * value);
-    try std.testing.expectApproxEqAbs(1 / (1 + (buckets - 1) * tail), first.conf, 1e-6);
+    try std.testing.expectApproxEqAbs(@min(12, -@log((buckets - 1) * tail)), first.conf, 1e-4);
     try std.testing.expectEqual(first, try pickDraft(&m, x));
     try std.testing.expectEqual(2, m.storage.map.count());
 
     full = true;
     const all = try pickDraft(&m, x);
     try std.testing.expectEqual(first.id, all.id);
-    try std.testing.expectApproxEqAbs(1 / (1 + 2047 * tail), all.conf, 1e-6);
+    try std.testing.expectApproxEqAbs(@min(12, -@log(2047 * tail)), all.conf, 1e-4);
 
     full = false;
     const table = try api.zeros(&.{ 2048, 128 }, .bfloat16);
@@ -342,5 +362,5 @@ pub fn checkGpu() !void {
     m.weights.output = .{ .weight = table };
     const tied = try pickDraft(&m, x);
     try std.testing.expectEqual(0, tied.id);
-    try std.testing.expectEqual(@as(f32, 1.0 / 2048.0), tied.conf);
+    try std.testing.expectApproxEqAbs(@as(f32, -@log(2047.0)), tied.conf, 1e-6);
 }

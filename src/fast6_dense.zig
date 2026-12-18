@@ -910,7 +910,7 @@ pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// Small-M (M <= 8, N > 1024) W6A16 GEMV: 4 SGs x 4 rows = 16 rows/TG, 0B TG, 0 barriers, 0 inner K scale folds.
+// Each SIMD group reads four consecutive 96-byte blocks per iteration.
 pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\const int M = x_shape[0];
     \\const int K = x_shape[1];
@@ -920,53 +920,56 @@ pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint lk = lane & 7u;
-    \\const int n = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4 + int(lane >> 3u);
+    \\constexpr int NR = BM_V <= 3 ? 2 : 1;
+    \\const int n = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
     \\const int row_base = int(threadgroup_position_in_grid.y) * BM_V;
-    \\if (row_base >= M) return;
-    \\const int safe_n = min(n, N - 1);
-    \\const device uint* w_row = (const device uint*)(w + int64_t(safe_n) * K_words);
+    \\if (n >= N || row_base >= M) return;
+    \\const device uint* w_row = (const device uint*)(w + int64_t(n) * K_words);
     \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
-    \\float acc[BM_V];
-    \\#pragma clang loop unroll(full)
-    \\for (short r = 0; r < BM_V; r++) acc[r] = 0.0f;
-    \\if (BM_V <= 4 || row_base + BM_V <= M) {
-    \\  for (int g = 0; g < G; g++) {
-    \\    const uint meta_u16 = uint(meta_ptr[g]);
-    \\    char4 q0, q1, q2, q3;
-    \\    fast6_g1_decode16(w_row + int64_t(g) * 24, meta_u16, lk, q0, q1, q2, q3);
-    \\    const int k_off = (g << 7) + int(lk) * 16;
-    \\    #pragma clang loop unroll(full)
-    \\    for (short r = 0; r < BM_V; r++) {
-    \\      const device T* xp = x + int64_t(row_base + int(r)) * K + k_off;
-    \\      acc[r] += fast6_g1_dot16_a16(q0, q1, q2, q3, *(const device vec<T, 8>*)(xp), *(const device vec<T, 8>*)(xp + 8));
-    \\    }
+    \\const int stride = n + 1 < N ? K_words : 0;
+    \\float acc[NR][BM_V] = {};
+    \\const uint gr = lane >> 3u;
+    \\for (int g = int(gr); g < G; g += 4) {
+    \\  const device uint* blk = w_row + int64_t(g) * 24;
+    \\  char4 q[NR][4];
+    \\  #pragma clang loop unroll(full)
+    \\  for (short i = 0; i < NR; i++) {
+    \\    const int64_t off = int64_t(i) * stride;
+    \\    fast6_g1_decode16(blk + off, meta_ptr[off * 2 + g], lk, q[i][0], q[i][1], q[i][2], q[i][3]);
     \\  }
-    \\} else {
-    \\  for (int g = 0; g < G; g++) {
-    \\    const uint meta_u16 = uint(meta_ptr[g]);
-    \\    char4 q0, q1, q2, q3;
-    \\    fast6_g1_decode16(w_row + int64_t(g) * 24, meta_u16, lk, q0, q1, q2, q3);
-    \\    const int k_off = (g << 7) + int(lk) * 16;
+    \\  const int k_off = (g << 7) + int(lk) * 16;
+    \\  // Consume one weight quartet across all activations before widening the next.
+    \\  float lo[NR][BM_V], hi[NR][BM_V];
+    \\  #pragma clang loop unroll(full)
+    \\  for (short k = 0; k < 4; k++) {
     \\    #pragma clang loop unroll(full)
     \\    for (short r = 0; r < BM_V; r++) {
-    \\      const int row = row_base + int(r);
-    \\      if (row < M) {
-    \\        const device T* xp = x + int64_t(row) * K + k_off;
-    \\        acc[r] += fast6_g1_dot16_a16(q0, q1, q2, q3, *(const device vec<T, 8>*)(xp), *(const device vec<T, 8>*)(xp + 8));
+    \\      if (BM_V <= 7 || row_base + BM_V <= M || row_base + r < M) {
+    \\        const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + int64_t(row_base + r) * K + k_off);
+    \\        const float4 v = float4(xp[k]);
+    \\        #pragma clang loop unroll(full)
+    \\        for (short i = 0; i < NR; i++) {
+    \\          const float d = dot(v, float4(q[i][k]));
+    \\          if (k == 0) lo[i][r] = d;
+    \\          if (k == 1) lo[i][r] += d;
+    \\          if (k == 2) hi[i][r] = d;
+    \\          if (k == 3) acc[i][r] += lo[i][r] + (hi[i][r] + d);
+    \\        }
     \\      }
     \\    }
     \\  }
     \\}
-    \\const float ws = sc[safe_n];
     \\#pragma clang loop unroll(full)
-    \\for (short r = 0; r < BM_V; r++) {
-    \\  float s = acc[r];
-    \\  s += simd_shuffle_xor(s, 4);
-    \\  s += simd_shuffle_xor(s, 2);
-    \\  s += simd_shuffle_xor(s, 1);
-    \\  const int row = row_base + int(r);
-    \\  if (lk == 0u && n < N && row < M) {
-    \\    y[int64_t(row) * N + n] = static_cast<T>(s * ws);
+    \\for (short i = 0; i < NR; i++) {
+    \\  if (n + i >= N) continue;
+    \\  const float ws = sc[n + i];
+    \\  #pragma clang loop unroll(full)
+    \\  for (short r = 0; r < BM_V; r++) {
+    \\    const float sum = simd_sum(acc[i][r]);
+    \\    const int row = row_base + r;
+    \\    if (lane == 0u && (BM_V <= 7 || row < M)) {
+    \\      y[int64_t(row) * N + n + i] = static_cast<T>(sum * ws);
+    \\    }
     \\  }
     \\}
 ;
@@ -992,7 +995,7 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\float acc[BM_V];
     \\#pragma clang loop unroll(full)
     \\for (short r = 0; r < BM_V; r++) acc[r] = 0.0f;
-    \\if (BM_V <= 4 || row_base + BM_V <= M) {
+    \\if (BM_V <= 7 || row_base + BM_V <= M) {
     \\  for (int g = int(sg); g < G; g += 4) {
     \\    const uint meta_u16 = uint(meta_ptr[g]);
     \\    char4 q0, q1, q2, q3;
@@ -1001,7 +1004,7 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\    #pragma clang loop unroll(full)
     \\    for (short r = 0; r < BM_V; r++) {
     \\      const device T* xp = x + int64_t(row_base + int(r)) * K + k_off;
-    \\      acc[r] += fast6_g1_dot16_a16(q0, q1, q2, q3, *(const device vec<T, 8>*)(xp), *(const device vec<T, 8>*)(xp + 8));
+    \\      acc[r] += fast6_g1_dot16_a16(q0, q1, q2, q3, xp);
     \\    }
     \\  }
     \\} else {
@@ -1015,7 +1018,7 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\      const int row = row_base + int(r);
     \\      if (row < M) {
     \\        const device T* xp = x + int64_t(row) * K + k_off;
-    \\        acc[r] += fast6_g1_dot16_a16(q0, q1, q2, q3, *(const device vec<T, 8>*)(xp), *(const device vec<T, 8>*)(xp + 8));
+    \\        acc[r] += fast6_g1_dot16_a16(q0, q1, q2, q3, xp);
     \\      }
     \\    }
     \\  }
@@ -1315,7 +1318,7 @@ pub const G1_SCORE_SHORTLIST_SOURCE: [:0]const u8 =
     \\  fast6_g1_decode16(w_row + int64_t(g) * 24, meta_u16, lk, q0, q1, q2, q3);
     \\  const int k_off = (g << 7) + int(lk) * 16;
     \\  const device T* xp = x + k_off;
-    \\  acc += fast6_g1_dot16_a16(q0, q1, q2, q3, *(const device vec<T, 8>*)(xp), *(const device vec<T, 8>*)(xp + 8));
+    \\  acc += fast6_g1_dot16_a16(q0, q1, q2, q3, xp);
     \\}
     \\acc += simd_shuffle_xor(acc, 4);
     \\acc += simd_shuffle_xor(acc, 2);
@@ -1354,7 +1357,7 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .source = if (custom.is_codegen) G1_GEMV_W6A16_SPLITK_SOURCE else "",
         .inputs = &.{ activation, weight, row_scale },
         .outputs = &y_out,
-        .params = &.{ act, .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 8 } } },
+        .params = &.{ act, .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } } },
     },
     .{
         .name = "sushi_fast6_g1_gemv_w6a16",
@@ -1362,7 +1365,7 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .source = if (custom.is_codegen) G1_GEMV_W6A16_SOURCE else "",
         .inputs = &.{ activation, weight, row_scale },
         .outputs = &y_out,
-        .params = &.{ act, .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 8 } } },
+        .params = &.{ act, .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } } },
     },
     .{
         .name = "sushi_fast6_g1_w6a8_fallback",
@@ -1571,7 +1574,7 @@ fn ensureContiguous(s: mlx.mlx_stream, a: mlx.mlx_array) !mlx.mlx_array {
 
 // ── Public API ──
 
-const g1_regnax_max_rows = 16;
+const g1_regnax_max_rows = 64;
 
 /// Fused `H128` rotation + per-row `A_G1` INT8 quantization (`1` FP32 scale per row, 0 inner-K folds).
 /// Accepts `[M, K]` or `[B, M, K]` in `bfloat16`/`float16`/`float32`, `K % 128 == 0`.
@@ -1629,10 +1632,10 @@ fn gemvG1W6A16(
     const scc = try ensureContiguous(s, sc);
     defer _ = mlx.mlx_array_free(scc);
 
-    // Both G1 kernels omit the tail path for BM_V <= 4, so these tiles must be exact.
-    const bm_v: c_int = if (rows <= 1) 1 else if (rows <= 2) 2 else if (rows <= 3) 3 else if (rows <= 4) 4 else 8;
+    // Both G1 kernels omit the tail path for BM_V <= 7, so these tiles must be exact.
+    const bm_v: c_int = @min(rows, 8);
     const use_splitk = wi.n <= 1024;
-    const rows_per_tg: i64 = if (use_splitk) 4 else 16;
+    const rows_per_tg: i64 = if (!use_splitk and bm_v <= 3) 8 else 4;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + rows_per_tg - 1, rows_per_tg) * 128) orelse return error.ShapeOverflow;
     const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + @as(i64, bm_v) - 1, @as(i64, bm_v))) orelse return error.ShapeOverflow;
 
@@ -2836,7 +2839,7 @@ test "fast6_dense: FAST6-G1 wordsForK/kFromWords bijective host check (512/2048 
     try testing.expectEqual(@as(?usize, null), fast6_g1_tables.kFromWords(122));
 }
 
-test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560 across M=1,3,8,17,64,256" {
+test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560 across M=1..8,17,64,65,256" {
     try @import("tensor/api.zig").requireGpu();
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2853,7 +2856,7 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
         .{ .n = 2560, .k = 640 }, // QFN down (odd G=5!)
         .{ .n = 640, .k = 2560 }, // QFN gate/up (N <= 1024 -> split-K!)
     };
-    const ms = [_]usize{ 1, 8, 64, 256, 3, 17 };
+    const ms = [_]usize{ 1, 8, 64, 256, 3, 17, 5, 6, 7, 2, 4, 65 };
 
     for (shapes, 0..) |sh, si| {
         const wt = try makeSyntheticFast6G1Weight(al, sh.n, sh.k, 0x6100 + si);
@@ -2862,6 +2865,7 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
         try testing.expectEqual(@as(?usize, sh.k), inDimFor(wt.w_arr, wt.sc_arr));
 
         for (ms, 0..) |m, mi| {
+            if (m == 65 and si != 0) continue;
             const dt: mlx.mlx_dtype = if (m == 3 and si < 2) .float32 else if ((si + mi) % 2 == 0) .bfloat16 else .float16;
             const inp = try makeSyntheticInput(al, s, &[_]c_int{ @intCast(m), @intCast(sh.k) }, dt, 0x6200 + si * 16 + mi);
             defer {
@@ -2872,7 +2876,7 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
             const y = if (m == 17 and si == 0 and nax_gate.verifyQmmNaxAvailable()) blk: {
                 const qa = try quantizeRowsG1(s, inp.arr);
                 defer qa.deinit();
-                try testing.expectEqual(64, qa.rpad);
+                try testing.expectEqual(32, qa.rpad);
                 break :blk try linearPreQuant(s, qa, wt.w_arr, wt.sc_arr, dt);
             } else try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
             defer _ = mlx.mlx_array_free(y);
