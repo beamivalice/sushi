@@ -1,5 +1,6 @@
 //! Pixtral for native consolidated checkpoints. Each call owns one image's attention domain.
 const std = @import("std");
+const fast8 = @import("../fast8_dense.zig");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const mw = @import("../model_weights.zig");
@@ -114,6 +115,15 @@ const Spec = struct {
     fn dims(self: *const Spec) []const c_int {
         return self.shape[0..(std.mem.indexOfScalar(c_int, &self.shape, 0) orelse 4)];
     }
+    fn isLinear(self: *const Spec) bool {
+        return self.dims().len == 2 and @rem(self.shape[1], 128) == 0;
+    }
+    fn scaleSpec(self: *const Spec, a: Allocator) !Spec {
+        return .{
+            .name = try std.mem.concat(a, u8, &.{ self.name[0 .. self.name.len - ".weight".len], ".scales" }),
+            .shape = .{ @divExact(self.shape[1], 128), self.shape[0], 0, 0 },
+        };
+    }
     fn bytes(self: *const Spec) usize {
         var n: usize = 2;
         for (self.dims()) |s| n *= @intCast(s);
@@ -175,7 +185,10 @@ pub fn loadWeights(io: std.Io, a: Allocator, dir: std.Io.Dir, v: VisionConfig) !
     var tmp = std.heap.ArenaAllocator.init(a);
     defer tmp.deinit();
     const aa = tmp.allocator();
-    const specs = try manifest(aa, v);
+    return loadSpecs(io, a, aa, dir, try manifest(aa, v));
+}
+
+fn loadSpecs(io: std.Io, a: Allocator, aa: Allocator, dir: std.Io.Dir, specs: []const Spec) !mw.Weights {
     const raw = try dir.readFileAlloc(io, "consolidated.safetensors.index.json", aa, .limited(64 << 20));
     const root = try std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{});
     if (root != .object) return error.InvalidSafetensorsIndex;
@@ -187,35 +200,60 @@ pub fn loadWeights(io: std.Io, a: Allocator, dir: std.Io.Dir, v: VisionConfig) !
         var it = shards.valueIterator();
         while (it.next()) |s| s.file.close(io);
     }
-    const Read = struct { file: std.Io.File, offset: u64, slot: mw.WeightArena.Slot };
-    var reads: [count]Read = undefined;
+    const Read = struct {
+        spec: Spec,
+        file: std.Io.File,
+        offset: u64,
+        slot: mw.WeightArena.Slot,
+        bytes: usize,
+        dtype: api.Dtype,
+    };
+    var reads: std.ArrayList(Read) = .empty;
+    try reads.ensureTotalCapacity(aa, 2 * specs.len);
     var arena = mw.WeightArena.init(a);
     defer arena.deinit();
-    for (specs, &reads) |*spec, *read| {
-        const path = map.object.get(spec.name) orelse return error.MissingVisionWeights;
-        if (path != .string or !std.mem.endsWith(u8, path.string, ".safetensors") or std.mem.indexOfAny(u8, path.string, "/\\\x00") != null) return error.InvalidShardName;
-        if (!shards.contains(path.string)) {
-            const file = try dir.openFile(io, path.string, .{});
-            errdefer file.close(io);
-            try shards.put(aa, path.string, .{ .file = file, .header = try st.readHeaderFile(io, aa, file) });
+    for (specs) |weight| {
+        var spec = weight;
+        var is_scale = false;
+        while (true) {
+            const path = map.object.get(spec.name) orelse return error.MissingVisionWeights;
+            if (path != .string or !std.mem.endsWith(u8, path.string, ".safetensors") or std.mem.indexOfAny(u8, path.string, "/\\\x00") != null) return error.InvalidShardName;
+            if (!shards.contains(path.string)) {
+                const file = try dir.openFile(io, path.string, .{});
+                errdefer file.close(io);
+                try shards.put(aa, path.string, .{ .file = file, .header = try st.readHeaderFile(io, aa, file) });
+            }
+            const shard = shards.getPtr(path.string).?;
+            const e = shard.header.find(spec.name) orelse return error.MissingVisionWeights;
+            const quantized = !is_scale and spec.isLinear() and e.wire_dtype == .i8;
+            const dtype: st.WireDtype = if (is_scale) .f16 else if (quantized) .i8 else .bf16;
+            const bytes = if (quantized) spec.bytes() / 2 else spec.bytes();
+            if (e.wire_dtype != dtype or !std.mem.eql(c_int, e.shape, spec.dims()) or e.nbytes != bytes) return error.InvalidVisionWeight;
+            reads.appendAssumeCapacity(.{
+                .spec = spec,
+                .file = shard.file,
+                .offset = shard.header.data_start + e.offset,
+                .slot = try arena.reserve(bytes),
+                .bytes = bytes,
+                .dtype = dtype.toMlx(),
+            });
+            if (!quantized) break;
+            spec = try weight.scaleSpec(aa);
+            is_scale = true;
         }
-        const shard = shards.getPtr(path.string).?;
-        const e = shard.header.find(spec.name) orelse return error.MissingVisionWeights;
-        if (e.wire_dtype != .bf16 or !std.mem.eql(c_int, e.shape, spec.dims()) or e.nbytes != spec.bytes()) return error.InvalidVisionWeight;
-        read.* = .{ .file = shard.file, .offset = shard.header.data_start + e.offset, .slot = try arena.reserve(e.nbytes) };
     }
     try arena.allocateRegions();
-    for (specs, reads) |*s, r| {
-        const dst = arena.sliceBytes(r.slot, s.bytes());
+    for (reads.items) |r| {
+        const dst = arena.sliceBytes(r.slot, r.bytes);
         if (try r.file.readPositionalAll(io, dst, r.offset) != dst.len) return error.TruncatedVisionWeight;
     }
     try arena.commitToEngine();
     var weights = mw.Weights.init(a);
     errdefer weights.deinit();
-    for (specs, reads) |*s, r| {
-        const key = try a.dupe(u8, s.name);
+    for (reads.items) |r| {
+        const key = try a.dupe(u8, r.spec.name);
         errdefer a.free(key);
-        const arr = try arena.wrapSlot(r.slot, s.bytes(), s.dims(), .bfloat16);
+        const arr = try arena.wrapSlot(r.slot, r.bytes, r.spec.dims(), r.dtype);
         errdefer api.free(arr.array);
         try weights.map.putNoClobber(key, arr.array);
     }
@@ -265,7 +303,8 @@ fn tables(a: Allocator, o: *Ops, h: u32, w: u32) !Rope {
     return .{ .cos = try o.own(try api.newData(buf.ptr, &shape, .float32)), .sin = try o.own(try api.newData(buf[plane..].ptr, &shape, .float32)) };
 }
 
-fn linear(o: *Ops, x: Arr, weight: Arr) !Arr {
+fn linear(o: *Ops, x: Arr, weight: Arr, sc: Arr) !Arr {
+    if (sc.ctx != null) return o.own(try fast8.linear(o.s, x, weight, sc));
     return o.binary(.mm, x, try o.transpose(weight, &.{ 1, 0 }));
 }
 
@@ -326,25 +365,46 @@ fn attention(o: *Ops, q: Arr, k: Arr, v: Arr, n: c_int) !Arr {
     return o.own(try api.concat(parts[0..used], 0));
 }
 
-fn block(x: Arr, w: *const [9]Arr, r: Rope, n: c_int) !Arr {
+fn ownShared(o: *Ops, outputs: []const Arr) !void {
+    for (outputs, 0..) |out, i| {
+        errdefer for (outputs[i + 1 ..]) |rest| api.free(rest);
+        _ = try o.own(out);
+    }
+}
+
+fn block(x: Arr, w: *const [9]Arr, s: *const [9]Arr, r: Rope, n: c_int) !Arr {
     const norm1, const wq, const wk, const wv, const wo, const norm2, const w1, const w2, const w3 = w.*;
     const residual = blk: {
         var o: Ops = .{ .s = api.stream() };
         defer o.deinit();
         const z = try o.rms(x, norm1, eps);
-        const q = try o.own(try rotate(try linear(&o, z, wq), r, n));
-        const k = try o.own(try rotate(try linear(&o, z, wk), r, n));
-        const ctx = try attention(&o, q, k, try linear(&o, z, wv), n);
-        break :blk try o.result(try o.binary(.add, x, try linear(&o, ctx, wo)));
+        var qkv: [3]Arr = undefined;
+        if (s[1].ctx != null and s[2].ctx != null and s[3].ctx != null) {
+            try fast8.matmulShared(o.s, z, &.{ wq, wk, wv }, &.{ s[1], s[2], s[3] }, &qkv);
+            try ownShared(&o, &qkv);
+        } else {
+            for (&qkv, 1..) |*out, i| out.* = try linear(&o, z, w[i], s[i]);
+        }
+        const q = try o.own(try rotate(qkv[0], r, n));
+        const k = try o.own(try rotate(qkv[1], r, n));
+        const ctx = try attention(&o, q, k, qkv[2], n);
+        break :blk try o.result(try o.binary(.add, x, try linear(&o, ctx, wo, s[4])));
     };
     defer api.free(residual);
     var o: Ops = .{ .s = api.stream() };
     defer o.deinit();
     const z = try o.rms(residual, norm2, eps);
-    const gate = try o.cast(try linear(&o, z, w1), .float32);
-    const up = try o.cast(try linear(&o, z, w3), .float32);
+    var gu: [2]Arr = undefined;
+    if (s[6].ctx != null and s[8].ctx != null) {
+        try fast8.matmulSharedOut(o.s, z, &.{ w1, w3 }, &.{ s[6], s[8] }, &gu, .float32);
+        try ownShared(&o, &gu);
+    } else {
+        gu[0] = try o.cast(try linear(&o, z, w1, s[6]), .float32);
+        gu[1] = try o.cast(try linear(&o, z, w3, s[8]), .float32);
+    }
+    const gate, const up = gu;
     const act = try o.cast(try o.binary(.mul, try o.silu(gate), up), .bfloat16);
-    const out = try o.binary(.add, residual, try linear(&o, act, w2));
+    const out = try o.binary(.add, residual, try linear(&o, act, w2, s[7]));
     try api.eval(out);
     return o.result(out);
 }
@@ -362,21 +422,30 @@ pub const Tower = struct {
     a: Allocator,
     v: VisionConfig,
     weights: [count]Arr,
+    scales: [count]Arr = @splat(api.none),
 
     pub fn init(a: Allocator, v: VisionConfig, weights: *const mw.Weights) !Tower {
         var tmp = std.heap.ArenaAllocator.init(a);
         defer tmp.deinit();
         var self = Tower{ .a = a, .v = v, .weights = @splat(api.none) };
         errdefer self.deinit();
-        for (try manifest(tmp.allocator(), v), &self.weights) |*spec, *dst| {
+        for (try manifest(tmp.allocator(), v), &self.weights, &self.scales) |*spec, *dst, *scale| {
             const x = weights.get(spec.name) orelse return error.MissingVisionWeights;
-            if (!api.isOurs(x) or api.dtype(x) != .bfloat16 or !std.mem.eql(c_int, api.getShape(x), spec.dims())) return error.InvalidVisionWeight;
+            if (!api.isOurs(x) or !std.mem.eql(c_int, api.getShape(x), spec.dims())) return error.InvalidVisionWeight;
+            if (spec.isLinear() and api.dtype(x) == .int8) {
+                const ss = try spec.scaleSpec(tmp.allocator());
+                const sc = weights.get(ss.name) orelse return error.MissingVisionWeights;
+                if (!api.isOurs(sc) or api.dtype(sc) != .float16 or !std.mem.eql(c_int, api.getShape(sc), ss.dims())) return error.InvalidVisionWeight;
+                scale.* = try api.retain(sc);
+            } else if (api.dtype(x) != .bfloat16) return error.InvalidVisionWeight;
             dst.* = try api.retain(x);
         }
         return self;
     }
     pub fn deinit(self: *Tower) void {
-        for (&self.weights) |*x| {
+        for (&self.weights, &self.scales) |*x, *sc| {
+            api.free(sc.*);
+            sc.* = api.none;
             api.free(x.*);
             x.* = api.none;
         }
@@ -393,20 +462,20 @@ pub const Tower = struct {
         defer o.deinit();
         const r = try tables(self.a, &o, h, w);
         const conv = try o.reshape(self.weights[0], &.{ d, features });
-        const projected = try linear(&o, try o.cast(patches, .bfloat16), conv);
+        const projected = try linear(&o, try o.cast(patches, .bfloat16), conv, api.none);
         var x = try o.result(try o.rms(projected, self.weights[1], eps));
         defer api.free(x);
         for (0..layers) |i| {
-            const next = try block(x, self.weights[6 + 9 * i ..][0..9], r, n);
+            const next = try block(x, self.weights[6 + 9 * i ..][0..9], self.scales[6 + 9 * i ..][0..9], r, n);
             api.free(x);
             x = next;
         }
         const norm = try o.rms(x, self.weights[2], self.v.norm_eps);
         const grid = try o.reshape(norm, &.{ @intCast(h / 2), 2, @intCast(w / 2), 2, d });
         const unfolded = try o.reshape(try o.transpose(grid, &.{ 0, 2, 4, 1, 3 }), &.{ @intCast(rows), 4 * d });
-        const merged = try linear(&o, unfolded, self.weights[3]);
-        const hidden = try geluGpu(&o, try linear(&o, merged, self.weights[4]));
-        const out = try linear(&o, hidden, self.weights[5]);
+        const merged = try linear(&o, unfolded, self.weights[3], self.scales[3]);
+        const hidden = try geluGpu(&o, try linear(&o, merged, self.weights[4], self.scales[4]));
+        const out = try linear(&o, hidden, self.weights[5], self.scales[5]);
         try api.eval(out);
         return o.result(out);
     }
@@ -464,4 +533,91 @@ test "mistral5 maximum Pixtral grid has bounded score scratch" {
     try std.testing.expect(peak >= 3 * heads * stripe * n * 4);
     try std.testing.expect(peak < heads * n * n * 4);
     try std.testing.expectEqual(std.math.maxInt(u64), scratchBytes(n + 1, 5632));
+}
+
+test "mistral5 Pixtral FAST8 block matches dequantized BF16" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+    var tmp = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer tmp.deinit();
+    const a = tmp.allocator();
+    const specs = try manifest(a, try VisionConfig.init(3072, eps));
+    var rng = std.Random.DefaultPrng.init(5678);
+    const buf = try a.alloc(i8, ff * d);
+    const scales = try a.alloc(f16, ff * d / 128);
+    var w: [9]Arr = undefined;
+    var s: [9]Arr = @splat(api.none);
+    var ref: [9]Arr = undefined;
+    const ones: [d]u16 = @splat(0x3f80);
+    for (specs[6..15], 0..) |*spec, i| {
+        if (!spec.isLinear()) {
+            w[i] = try o.own(try api.newData(&ones, &.{d}, .bfloat16));
+            ref[i] = w[i];
+            continue;
+        }
+        const n = spec.shape[0];
+        const k = spec.shape[1];
+        rng.random().bytes(std.mem.sliceAsBytes(buf[0..@intCast(n * k)]));
+        for (scales) |*sc| sc.* = @floatCast((0.5 + rng.random().float(f32)) * 0.00025);
+        w[i] = try o.own(try api.newData(buf.ptr, spec.dims(), .int8));
+        s[i] = try o.own(try api.newData(scales.ptr, &.{ @divExact(k, 128), n }, .float16));
+        ref[i] = try o.own(try fast8.dequantizeChunk(o.s, w[i], s[i], 0, n));
+    }
+    var input: [8 * d]f32 = undefined;
+    for (&input) |*v| v.* = rng.random().float(f32) * 2 - 1;
+    const x = try o.cast(try o.own(try api.newData(&input, &.{ 8, d }, .float32)), .bfloat16);
+    const r = try tables(a, &o, 2, 4);
+    const y = try o.cast(try o.own(try block(x, &w, &s, r, 8)), .float32);
+    const baseline = try o.cast(try o.own(try block(x, &ref, &@as([9]Arr, @splat(api.none)), r, 8)), .float32);
+    var aa: f64 = 0;
+    var bb: f64 = 0;
+    var ab: f64 = 0;
+    var err: f64 = 0;
+    for (try api.data(f32, y), try api.data(f32, baseline)) |u, v| {
+        aa += u * u;
+        bb += v * v;
+        ab += u * v;
+        err += (u - v) * (u - v);
+    }
+    try std.testing.expect(@sqrt(err / bb) < 0.03);
+    try std.testing.expect(ab / @sqrt(aa * bb) > 0.999);
+}
+
+test "mistral5 Pixtral standalone shard loads FAST8 scales alongside BF16" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index =
+        \\{"weight_map":{"a.weight":"v.safetensors","a.scales":"v.safetensors","b.weight":"v.safetensors"}}
+    ;
+    const header =
+        \\{"a.weight":{"dtype":"I8","shape":[1,128],"data_offsets":[0,128]},"a.scales":{"dtype":"F16","shape":[1,1],"data_offsets":[128,130]},"b.weight":{"dtype":"BF16","shape":[1,128],"data_offsets":[130,386]}}
+    ;
+    var len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len, header.len, .little);
+    const payload: [386]u8 = @splat(1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = index });
+    try tmp.dir.writeFile(io, .{ .sub_path = "v.safetensors", .data = &(len ++ header.* ++ payload) });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var weights = try loadSpecs(io, std.testing.allocator, arena.allocator(), tmp.dir, &.{
+        .{ .name = "a.weight", .shape = .{ 1, 128, 0, 0 } },
+        .{ .name = "b.weight", .shape = .{ 1, 128, 0, 0 } },
+    });
+    defer weights.deinit();
+    try std.testing.expectEqual(api.Dtype.int8, api.dtype(weights.get("a.weight").?));
+    try std.testing.expectEqual(api.Dtype.float16, api.dtype(weights.get("a.scales").?));
+    try std.testing.expectEqual(api.Dtype.bfloat16, api.dtype(weights.get("b.weight").?));
 }

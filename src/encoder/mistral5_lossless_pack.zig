@@ -31,6 +31,7 @@ pub const Options = struct {
     prune_mode: PruneMode = .per_expert,
     block32_only: bool = false,
     trunk_codec: DenseCodec = .fast6_g1,
+    vision_codec: OutputCodec = .fast8,
     output_codec: OutputCodec = .fast8,
     dry_run: bool = false,
     workers: usize = 4,
@@ -589,9 +590,11 @@ const Source = struct {
     entries: std.array_hash_map.String(Entry) = .empty,
 
     fn open(a: Alloc, io: Io, dir: Io.Dir) !Source {
+        return openIndex(a, io, dir, try jsonFile(Index, a, io, dir, index_name));
+    }
+    fn openIndex(a: Alloc, io: Io, dir: Io.Dir, index: Index) !Source {
         var src = Source{ .io = io };
         errdefer src.close();
-        const index = try jsonFile(Index, a, io, dir, index_name);
         for (index.weight_map.map.values()) |name| {
             if (src.files.contains(name)) continue;
             if (!std.mem.endsWith(u8, name, ".safetensors") or std.mem.findAny(u8, name, "/\\\x00") != null) return error.InvalidShardName;
@@ -895,13 +898,17 @@ const Matrix = struct {
     }
 };
 
+fn isVisionKey(key: Bytes) bool {
+    inline for (.{ "vision_encoder.", "patch_merger.", "vision_language_adapter.", "pre_mm_projector_norm." }) |p| {
+        if (std.mem.startsWith(u8, key, p)) return true;
+    }
+    return false;
+}
 fn keepExact(key: Bytes) bool {
     const stem = key[0 .. key.len - ".weight".len];
     const leaf = stem[(if (std.mem.findScalarLast(u8, stem, '.')) |i| i + 1 else 0)..];
     if (std.mem.find(u8, leaf, "norm") != null or std.mem.find(u8, leaf, "conv") != null or std.mem.endsWith(u8, leaf, "bias")) return true;
-    inline for (.{ "vision_encoder.", "patch_merger.", "vision_language_adapter.", "pre_mm_projector_norm." }) |p| {
-        if (std.mem.startsWith(u8, key, p)) return true;
-    }
+    if (isVisionKey(key)) return false;
     inline for (.{ ".gate.weight", ".indexer.wk.weight", ".indexer.weights_proj.weight" }) |s| {
         if (std.mem.endsWith(u8, key, s)) return true;
     }
@@ -921,7 +928,32 @@ fn denseCodec(key: Bytes, d: Desc, opt: Options) !?DenseCodec {
         if (output) return error.BadShape;
         return null;
     }
+    if (isVisionKey(key)) return if (opt.vision_codec == .fast8) .fast8 else null;
     return if (output or embedding) .fast8 else opt.trunk_codec;
+}
+fn copyTensor(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, cast_output: bool, jobs: []Job) !void {
+    const d = entry.desc;
+    const start = try sh.reserve(key, if (cast_output) "BF16" else d.dtype, d.shape);
+    const size = try d.size();
+    const a = jobs[0].arena.allocator();
+    const buf = try a.alloc(u8, @min(size, 4 << 20));
+    const converted = try a.alloc(u16, if (cast_output) buf.len / 4 else 0);
+    var offset: usize = 0;
+    while (offset < size) {
+        const chunk = buf[0..@min(size - offset, buf.len)];
+        try readAt(entry.file, src.io, entry.pos + offset, chunk);
+        if (cast_output) {
+            const dst = converted[0 .. chunk.len / 4];
+            for (std.mem.bytesAsSlice(f32, chunk), dst) |v, *out| {
+                if (!std.math.isFinite(v)) return error.InvalidWeight;
+                out.* = bf(v);
+                if (!std.math.isFinite(fromBf(out.*))) return error.InvalidRange;
+            }
+            try sh.write(start + offset / 2, std.mem.sliceAsBytes(dst));
+        } else try sh.write(start + offset, chunk);
+        offset += chunk.len;
+    }
+    jobs[0].reset();
 }
 fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options, jobs: []Job) !void {
     const w = sh.owner;
@@ -937,28 +969,7 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
     }
     const codec = try denseCodec(key, d, opt) orelse {
         const cast_output = eq(key, "output.weight") and eq(d.dtype, "F32");
-        const start = try sh.reserve(key, if (cast_output) "BF16" else d.dtype, d.shape);
-        const size = try d.size();
-        const a = jobs[0].arena.allocator();
-        const buf = try a.alloc(u8, @min(size, 4 << 20));
-        const converted = try a.alloc(u16, if (cast_output) buf.len / 4 else 0);
-        var offset: usize = 0;
-        while (offset < size) {
-            const chunk = buf[0..@min(size - offset, buf.len)];
-            try readAt(entry.file, src.io, entry.pos + offset, chunk);
-            if (cast_output) {
-                const dst = converted[0 .. chunk.len / 4];
-                for (std.mem.bytesAsSlice(f32, chunk), dst) |v, *out| {
-                    if (!std.math.isFinite(v)) return error.InvalidWeight;
-                    out.* = bf(v);
-                    if (!std.math.isFinite(fromBf(out.*))) return error.InvalidRange;
-                }
-                try sh.write(start + offset / 2, std.mem.sliceAsBytes(dst));
-            } else try sh.write(start + offset, chunk);
-            offset += chunk.len;
-        }
-        jobs[0].reset();
-        return;
+        return copyTensor(sh, src, key, entry, cast_output, jobs);
     };
     const rows = d.shape[0];
     const cols = d.shape[1];
@@ -1064,6 +1075,7 @@ pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Op
             .block32_only = opt.block32_only,
             .trunk_codec = opt.trunk_codec,
             .output_codec = opt.output_codec,
+            .vision_codec = opt.vision_codec,
             .embedding_codec = "fast8",
             .expert_format = "mxfp4",
         }, .{});
@@ -1073,6 +1085,101 @@ pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Op
     }
     try w.finish();
     return w.stats;
+}
+
+pub const RepackVisionStats = struct {
+    shards_rewritten: usize = 0,
+    vision_matrices_quantized: usize = 0,
+    bytes_before: usize = 0,
+    bytes_after: usize = 0,
+};
+
+const Pending = struct { name: Bytes, tmp: Bytes };
+
+fn stage(a: Alloc, io: Io, dir: Io.Dir, pending: *std.ArrayList(Pending), name: Bytes) !Io.File {
+    try pending.ensureUnusedCapacity(a, 1);
+    const tmp = try fmt(a, "{s}.tmp", .{name});
+    const file = try dir.createFile(io, tmp, .{ .exclusive = true });
+    pending.appendAssumeCapacity(.{ .name = name, .tmp = tmp });
+    return file;
+}
+
+fn repackable(key: Bytes, d: Desc) !bool {
+    return isVisionKey(key) and !d.fp8() and try denseCodec(key, d, .{}) == .fast8;
+}
+
+/// Counts tensor payload bytes in rewritten shards. Stage every file before publishing any change.
+pub fn repackVisionFast8(gpa: Alloc, io: Io, pack_dir: Io.Dir, workers: usize) !RepackVisionStats {
+    if (workers == 0 or workers > 128) return error.InvalidOptions;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var params = try jsonFile(std.json.Value, a, io, pack_dir, "params.json");
+    if (params != .object) return error.InvalidParams;
+    const meta = params.object.getPtr("sushi_mistral5_pack") orelse return error.InvalidParams;
+    if (meta.* != .object) return error.InvalidParams;
+    const format = meta.object.get("format") orelse return error.InvalidParams;
+    const version = meta.object.get("pack_version") orelse return error.InvalidParams;
+    if (format != .string or !eq(format.string, "mistral5_lossless_v1") or version != .integer or version.integer != 1) return error.InvalidParams;
+    try meta.object.put(a, "vision_codec", .{ .string = "fast8" });
+
+    var index = try jsonFile(std.json.Value, a, io, pack_dir, index_name);
+    if (index != .object) return error.InvalidIndex;
+    const map = index.object.getPtr("weight_map") orelse return error.InvalidIndex;
+    if (map.* != .object) return error.InvalidIndex;
+    var shards: std.array_hash_map.String(Index) = .empty;
+    for (map.object.keys(), map.object.values()) |key, value| {
+        if (value != .string) return error.InvalidIndex;
+        if (isVisionKey(key)) try shards.put(a, value.string, .{});
+    }
+    for (map.object.keys(), map.object.values()) |key, value| {
+        if (shards.getPtr(value.string)) |subset| try subset.weight_map.map.put(a, key, value.string);
+    }
+    var pending: std.ArrayList(Pending) = .empty;
+    errdefer for (pending.items) |p| pack_dir.deleteFile(io, p.tmp) catch {};
+    const jobs = try a.alloc(Job, workers);
+    for (jobs) |*j| j.* = .{};
+    defer for (jobs) |*j| j.arena.deinit();
+    var stats = RepackVisionStats{};
+    var w = Writer{ .io = io, .dir = pack_dir, .a = a };
+    for (shards.keys(), shards.values()) |name, subset| {
+        var src = try Source.openIndex(a, io, pack_dir, subset);
+        defer src.close();
+        var replace: std.array_hash_map.String(void) = .empty;
+        for (src.entries.keys(), src.entries.values()) |key, entry| {
+            if (!try repackable(key, entry.desc)) continue;
+            const scale = try fmt(a, "{s}.scales", .{key[0 .. key.len - ".weight".len]});
+            try replace.put(a, scale, {});
+        }
+        if (replace.count() == 0) continue;
+        var sh = Shard{ .owner = &w, .name = name, .file = try stage(a, io, pack_dir, &pending, name) };
+        defer sh.close();
+        for (src.entries.keys(), src.entries.values()) |key, entry| {
+            stats.bytes_before += try entry.desc.size();
+            if (replace.contains(key)) continue;
+            if (try repackable(key, entry.desc)) {
+                try dense(&sh, &src, key, entry, .{}, jobs);
+            } else try copyTensor(&sh, &src, key, entry, false, jobs);
+        }
+        try sh.finish();
+        for (replace.keys()) |scale| try map.object.put(a, scale, .{ .string = name });
+        stats.shards_rewritten += 1;
+    }
+    stats.vision_matrices_quantized = w.stats.fast8_matrices;
+    stats.bytes_after = w.stats.output_bytes;
+    if (index.object.getPtr("metadata")) |metadata| {
+        if (metadata.* == .object) if (metadata.object.getPtr("total_size")) |size| {
+            if (size.* != .integer or size.integer < stats.bytes_before) return error.InvalidIndex;
+            size.integer = size.integer - @as(i64, @intCast(stats.bytes_before)) + @as(i64, @intCast(stats.bytes_after));
+        };
+    }
+    for ([_]Bytes{ index_name, "params.json" }, [_]std.json.Value{ index, params }) |name, value| {
+        const file = try stage(a, io, pack_dir, &pending, name);
+        defer file.close(io);
+        try file.writePositionalAll(io, try std.json.Stringify.valueAlloc(a, value, .{ .whitespace = .indent_2 }), 0);
+    }
+    for (pending.items) |p| try pack_dir.rename(p.tmp, pack_dir, p.name, io);
+    return stats;
 }
 
 const t = std.testing;
@@ -1176,7 +1283,7 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
     for ([_]PruneMode{ .per_layer, .per_expert }) |mode| {
         const dir = try tmp.dir.createDirPathOpen(io, @tagName(mode), .{});
         defer dir.close(io);
-        const opts = Options{ .prune_mode = mode, .workers = 2, .output_codec = if (mode == .per_layer) .bf16 else .fast8, .trunk_codec = if (mode == .per_layer) .fast8 else .fast6_g1 };
+        const opts = Options{ .prune_mode = mode, .vision_codec = if (mode == .per_layer) .bf16 else .fast8, .workers = 2, .output_codec = if (mode == .per_layer) .bf16 else .fast8, .trunk_codec = if (mode == .per_layer) .fast8 else .fast6_g1 };
         const stats = try convert(t.allocator, io, src, dir, opts);
         try t.expectEqual(32, stats.dead);
         try t.expectEqual(if (mode == .per_layer) @as(usize, 128) else 96, stats.stored);
@@ -1206,7 +1313,33 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
         try t.expect(!meta.get("block32_only").?.bool);
         try t.expectEqualSlices(usize, &.{ 3, 256 }, result.entries.get("tok_embeddings.weight").?.desc.shape);
         try t.expectEqualSlices(usize, &.{ 2, 3 }, result.entries.get("tok_embeddings.scales").?.desc.shape);
-        try t.expectEqualSlices(u8, std.mem.asBytes(&@as([256]f32, @splat(1))), try result.read(a, "vision_encoder.proj.weight"));
+        try t.expectEqualStrings(@tagName(opts.vision_codec), meta.get("vision_codec").?.string);
+        const vision = "vision_encoder.proj.weight";
+        if (opts.vision_codec == .bf16) {
+            try t.expectEqualSlices(u8, std.mem.asBytes(&@as([256]f32, @splat(1))), try result.read(a, vision));
+            const expert = "consolidated-00002.safetensors";
+            const before = try dir.readFileAlloc(io, expert, a, .limited(2 << 20));
+            const repacked = try repackVisionFast8(t.allocator, io, dir, 2);
+            try t.expectEqual(1, repacked.shards_rewritten);
+            try t.expectEqual(1, repacked.vision_matrices_quantized);
+            try t.expectEqual(1024 - 260, repacked.bytes_before - repacked.bytes_after);
+            try t.expectEqualSlices(u8, before, try dir.readFileAlloc(io, expert, a, .limited(2 << 20)));
+            const updated_index = try jsonFile(Index, a, io, dir, index_name);
+            try t.expectEqualStrings(updated_index.weight_map.map.get(vision).?, updated_index.weight_map.map.get("vision_encoder.proj.scales").?);
+            try t.expectEqual(stats.output_bytes - 764, updated_index.metadata.total_size);
+            var after = try Source.open(a, io, dir);
+            defer after.close();
+            const weight = after.entries.get(vision).?.desc;
+            const sc = after.entries.get("vision_encoder.proj.scales").?.desc;
+            try t.expectEqualStrings("I8", weight.dtype);
+            try t.expectEqualSlices(usize, &.{ 2, 128 }, weight.shape);
+            try t.expectEqualStrings("F16", sc.dtype);
+            try t.expectEqualSlices(usize, &.{ 1, 2 }, sc.shape);
+            try t.expectEqualSlices(u8, try result.read(a, "output.weight"), try after.read(a, "output.weight"));
+            const updated = try jsonFile(std.json.Value, a, io, dir, "params.json");
+            try t.expectEqualStrings("fast8", updated.object.get("sushi_mistral5_pack").?.object.get("vision_codec").?.string);
+            try t.expectEqual(0, (try repackVisionFast8(t.allocator, io, dir, 1)).shards_rewritten);
+        } else try t.expectEqualStrings("I8", result.entries.get(vision).?.desc.dtype);
         const six = opts.trunk_codec == .fast6_g1;
         const stem = "layers.1.ffn.ffn.w1";
         const weight = result.entries.get(stem ++ ".weight").?.desc;
@@ -1216,7 +1349,7 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
         try t.expectEqualSlices(usize, if (six) &.{ 3, 50 } else &.{ 3, 256 }, weight.shape);
         try t.expectEqualSlices(usize, if (six) &.{ 1, 3 } else &.{ 2, 3 }, scales.shape);
         try t.expectEqual(if (six) @as(usize, 2) else 0, stats.fast6_matrices);
-        try t.expectEqual(if (six) @as(usize, 2) else 3, stats.fast8_matrices);
+        try t.expectEqual(3, stats.fast8_matrices);
         try t.expectEqual(2, stats.dropped_qscales);
         const embed = try result.read(a, "tok_embeddings.scales");
         const embedding_codes = try result.read(a, "tok_embeddings.weight");
@@ -1467,9 +1600,13 @@ test "dense codecs reject malformed rows and preserve zero blocks" {
     try t.expectError(error.InvalidWeight, encodeFast6G1(&x, &words, &scratch));
 }
 
-test "dense routing protects vision, router, indexer, norms, convolutions and head" {
+test "dense routing selects vision codec and protects router, indexer, norms, convolutions and head" {
     var d = Desc{ .dtype = "BF16", .shape = &.{ 2, 128 }, .data_offsets = .{ 0, 512 } };
-    for ([_]Bytes{ "vision_encoder.proj.weight", "patch_merger.w.weight", "vision_language_adapter.w.weight", "pre_mm_projector_norm.weight", "layers.1.gate.weight", "layers.1.indexer.wk.weight", "layers.1.indexer.weights_proj.weight", "layers.1.conv1d.weight", "layers.1.attention_norm.weight", "layers.1.norm1.weight", "layers.1.w.bias" }) |key| try t.expectEqual(null, try denseCodec(key, d, .{}));
+    for ([_]Bytes{ "vision_encoder.patch_conv.weight", "pre_mm_projector_norm.weight", "layers.1.gate.weight", "layers.1.indexer.wk.weight", "layers.1.indexer.weights_proj.weight", "layers.1.conv1d.weight", "layers.1.attention_norm.weight", "layers.1.norm1.weight", "layers.1.w.bias" }) |key| try t.expectEqual(null, try denseCodec(key, d, .{}));
+    for ([_]Bytes{ "vision_encoder.proj.weight", "patch_merger.w.weight", "vision_language_adapter.w.weight" }) |key| {
+        try t.expectEqual(DenseCodec.fast8, try denseCodec(key, d, .{}));
+        try t.expectEqual(null, try denseCodec(key, d, .{ .vision_codec = .bf16 }));
+    }
     try t.expectEqual(DenseCodec.fast6_g1, try denseCodec("layers.1.w.weight", d, .{}));
     try t.expectEqual(DenseCodec.fast8, try denseCodec("output.weight", d, .{}));
     try t.expectEqual(null, try denseCodec("output.weight", d, .{ .output_codec = .bf16 }));

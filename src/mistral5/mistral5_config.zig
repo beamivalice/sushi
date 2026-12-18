@@ -129,6 +129,7 @@ pub const OutputCodec = enum { fast8, bf16 };
 pub const PackConfig = struct {
     trunk_codec: DenseCodec = .fast6_g1,
     output_codec: OutputCodec = .fast8,
+    vision_codec: OutputCodec = .bf16,
     embedding_codec: OutputCodec = .fast8,
 };
 
@@ -138,6 +139,7 @@ const Params = struct {
         pack_version: u32,
         trunk_codec: DenseCodec = .fast6_g1,
         output_codec: OutputCodec = .fast8,
+        vision_codec: OutputCodec = .bf16,
         embedding_codec: OutputCodec = .fast8,
         expert_format: enum { mxfp4 } = .mxfp4,
     } = null,
@@ -305,7 +307,7 @@ pub const Config = struct {
         const pack: ?PackConfig = if (p.sushi_mistral5_pack) |meta| blk: {
             if (!std.mem.eql(u8, meta.format, "mistral5_lossless_v1") or meta.pack_version != 1)
                 return error.InvalidMistral5Pack;
-            break :blk .{ .trunk_codec = meta.trunk_codec, .output_codec = meta.output_codec, .embedding_codec = meta.embedding_codec };
+            break :blk .{ .trunk_codec = meta.trunk_codec, .output_codec = meta.output_codec, .vision_codec = meta.vision_codec, .embedding_codec = meta.embedding_codec };
         } else null;
         const gp = p.gdp;
         const w = p.residual.wide_residual;
@@ -651,6 +653,9 @@ test "mistral5 pack defaults and version gate preserve raw Nano quantization" {
     const json = "{" ++ meta ++ fixture[1..];
     const c = try Config.parseParamsJson(a, json);
     try testing.expectEqualDeep(PackConfig{}, c.pack.?);
+    try testing.expectEqual(OutputCodec.bf16, c.pack.?.vision_codec);
+    const fast = try Config.parseParamsJson(a, "{" ++ meta[0 .. meta.len - 2] ++ ",\"vision_codec\":\"fast8\"}," ++ fixture[1..]);
+    try testing.expectEqual(OutputCodec.fast8, fast.pack.?.vision_codec);
     try testing.expect(c.fp8_trunk);
     inline for (.{ "lossless_v1", "version\":1" }, .{ "lossless_v2", "version\":2" }) |from, to| {
         const bad = try std.mem.replaceOwned(u8, a, json, from, to);
@@ -676,4 +681,46 @@ test "mistral5 MTP KV quantization follows the pack unless enabled" {
     c.mtp = null;
     c.applyRuntimeFlags(true);
     try testing.expect(c.mtp == null);
+}
+
+test "mistral5 Pixtral vision codec bills every projection and scale" {
+    const schema = @import("mistral5_weights.zig");
+    const Counter = struct {
+        bytes: u64 = 0,
+        matrices: usize = 0,
+        scales: usize = 0,
+        expected: [2]c_int = undefined,
+
+        pub fn get(self: *@This(), _: []const u8, name: []const u8, shape: []const c_int, kind: schema.Kind) !void {
+            var size: u64 = if (kind == .i8) 1 else 2;
+            for (shape) |x| size *= @intCast(x);
+            self.bytes += size;
+            switch (kind) {
+                .i8 => {
+                    try testing.expectEqual(2, shape.len);
+                    self.expected = .{ @divExact(shape[1], 128), shape[0] };
+                    self.matrices += 1;
+                },
+                .f16 => {
+                    try testing.expect(std.mem.endsWith(u8, name, ".scales"));
+                    try testing.expectEqualSlices(c_int, &self.expected, shape);
+                    self.scales += 1;
+                },
+                .bf16 => {},
+                else => return error.InvalidVisionWeight,
+            }
+        }
+    };
+    for ([_][]const u8{ fixture, fixtures.flash_config }, [_]u64{ 3339231232, 3394281472 }, [_]u64{ 1697013760, 1724968960 }) |json, bf, fast| {
+        var c = try Config.parseParamsJson(testing.allocator, json);
+        defer c.deinit(testing.allocator);
+        for ([_]OutputCodec{ .bf16, .fast8 }) |codec| {
+            c.pack = .{ .vision_codec = codec };
+            var counter: Counter = .{};
+            try schema.describeVision(&c, &counter);
+            try testing.expectEqual(if (codec == .fast8) fast else bf, counter.bytes);
+            try testing.expectEqual(@as(usize, if (codec == .fast8) 213 else 0), counter.matrices);
+            try testing.expectEqual(counter.matrices, counter.scales);
+        }
+    }
 }

@@ -275,9 +275,16 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
     return result;
 }
 
+fn visionLinear(r: anytype, prefix: []const u8, comptime name: []const u8, n: c_int, k: c_int, fast8: bool) !void {
+    const quant = fast8 and @rem(k, 128) == 0;
+    _ = try r.get(prefix, name ++ ".weight", &.{ n, k }, if (quant) .i8 else .bf16);
+    if (quant) _ = try r.get(prefix, name ++ ".scales", &.{ @divExact(k, 128), n }, .f16);
+}
+
 /// Emits all Pixtral vision tower weights matching mistral5_vision.Tower.init.
 pub fn describeVision(config: *const Config, r: anytype) !void {
     const v = config.vision orelse return;
+    const fast8 = if (config.pack) |meta| meta.vision_codec == .fast8 else false;
     const dim = try dimCast(config.dim);
     const vd = try dimCast(v.hidden_size);
     const vff = try dimCast(v.intermediate_size);
@@ -291,22 +298,22 @@ pub fn describeVision(config: *const Config, r: anytype) !void {
     if (v.add_pre_mm_projector_layer_norm) {
         _ = try r.get("", "pre_mm_projector_norm.weight", &.{vd}, .bf16);
     }
-    _ = try r.get("", "patch_merger.merging_layer.weight", &.{ vd, merged_in }, .bf16);
-    _ = try r.get("", "vision_language_adapter.w_in.weight", &.{ dim, vd }, .bf16);
-    _ = try r.get("", "vision_language_adapter.w_out.weight", &.{ dim, dim }, .bf16);
+    try visionLinear(r, "", "patch_merger.merging_layer", vd, merged_in, fast8);
+    try visionLinear(r, "", "vision_language_adapter.w_in", dim, vd, fast8);
+    try visionLinear(r, "", "vision_language_adapter.w_out", dim, dim, fast8);
 
     var pbuf: [64]u8 = undefined;
     for (0..v.num_hidden_layers) |i| {
         const p = try std.fmt.bufPrint(&pbuf, "vision_encoder.transformer.layers.{d}.", .{i});
         _ = try r.get(p, "attention_norm.weight", &.{vd}, .bf16);
-        _ = try r.get(p, "attention.wq.weight", &.{ vd, vd }, .bf16);
-        _ = try r.get(p, "attention.wk.weight", &.{ vd, vd }, .bf16);
-        _ = try r.get(p, "attention.wv.weight", &.{ vd, vd }, .bf16);
-        _ = try r.get(p, "attention.wo.weight", &.{ vd, vd }, .bf16);
+        try visionLinear(r, p, "attention.wq", vd, vd, fast8);
+        try visionLinear(r, p, "attention.wk", vd, vd, fast8);
+        try visionLinear(r, p, "attention.wv", vd, vd, fast8);
+        try visionLinear(r, p, "attention.wo", vd, vd, fast8);
         _ = try r.get(p, "ffn_norm.weight", &.{vd}, .bf16);
-        _ = try r.get(p, "feed_forward.w1.weight", &.{ vff, vd }, .bf16);
-        _ = try r.get(p, "feed_forward.w2.weight", &.{ vd, vff }, .bf16);
-        _ = try r.get(p, "feed_forward.w3.weight", &.{ vff, vd }, .bf16);
+        try visionLinear(r, p, "feed_forward.w1", vff, vd, fast8);
+        try visionLinear(r, p, "feed_forward.w2", vd, vff, fast8);
+        try visionLinear(r, p, "feed_forward.w3", vff, vd, fast8);
     }
 }
 
