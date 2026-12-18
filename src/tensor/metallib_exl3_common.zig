@@ -90,7 +90,7 @@ pub fn capExpandHc(targs: []const RuntimeTarg) bool {
     return hc >= 1 and hc <= tg_caps.expand_hc;
 }
 
-pub const fc_b_mode: u32 = 34; // Part B SIMD mode: 0=lane, 1=one, 2=shared_rows(2), 3=shared_rows(3)
+pub const fc_b_mode: u32 = 34; // Part B SIMD mode: 0=lane, 1=one, 2=shared_rows(2), 3=shared_rows(3), 4=shared_rows(4)
 
 pub const fc_b_pair1_mask1: u32 = 35; // Part B PAIR1 mask1 (0 when Part B is scalar)
 
@@ -1319,7 +1319,7 @@ pub fn foldResidentFusedSpecs(comptime list: []const KernelSpec, comptime prefil
                     return if (prefill) patch.foldResidentPrefillMid(a, body) else patch.foldResidentBody(a, body, .{
                         .down = !is_pair,
                         .pack_pair = is_pair,
-                        .shared_nax_pair = is_pair and std.mem.indexOf(u8, base.name, "_snax") != null,
+                        .shared_nax_pair = is_pair and (std.mem.indexOf(u8, base.name, "_snax") != null or std.mem.indexOf(u8, base.name, "_smat") != null),
                         .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g") != null) .grouped else .ungrouped,
                         .mid = is_mid,
                     });

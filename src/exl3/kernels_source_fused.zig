@@ -1239,7 +1239,7 @@ pub const ONE_ROW_COOP_SOURCE: [:0]const u8 = "constexpr bool grouped_rows = fal
 pub const SHARED_ROWS_COOP_SOURCE: [:0]const u8 = "constexpr bool grouped_rows = true; constexpr uint row_count = uint(ROWS); constexpr uint outputs = uint(SHARED_ROWS);\n" ++ COOP_OUTPUTS_SOURCE;
 
 const COOP_OUTPUTS_SOURCE: [:0]const u8 =
-    \\threadgroup float partial[outputs * 4u * 256u];
+    \\threadgroup float partial[(outputs >= 4u ? 1u : outputs) * 4u * 256u];
     \\const uint ot = uint(threadgroup_position_in_grid.x) * (grouped_rows ? 1u : 2u);
     \\const uint slot = uint(threadgroup_position_in_grid.y) * (grouped_rows ? outputs : 1u);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
@@ -1251,17 +1251,6 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\constexpr uint IT = uint(IDIM) / TILE;
     \\constexpr uint OT = uint(ODIM) / TILE;
     \\constexpr uint SGS = 4u;
-    \\const uint prow = (lane & 3u) * 2u;
-    \\const uint pcol = lane >> 2u;
-    \\uint pos[8];
-    \\pos[0] = prow * 16u + pcol;
-    \\pos[1] = (prow + 1u) * 16u + pcol;
-    \\pos[2] = (prow + 8u) * 16u + pcol;
-    \\pos[3] = (prow + 9u) * 16u + pcol;
-    \\pos[4] = prow * 16u + pcol + 8u;
-    \\pos[5] = (prow + 1u) * 16u + pcol + 8u;
-    \\pos[6] = (prow + 8u) * 16u + pcol + 8u;
-    \\pos[7] = (prow + 9u) * 16u + pcol + 8u;
     \\float acc[outputs][8] = {};
     \\const size_t expert_stride = (size_t)IT * (size_t)OT * (size_t)N;
     \\const device uint* wp = (const device uint*)(trellis + (size_t)uint(slots[slot]) * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
@@ -1279,20 +1268,40 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\  #pragma clang loop unroll(full)
     \\  for (uint u = 0u; u < 2u; u++) {
     \\    if constexpr (grouped_rows) {
-    \\      float4 input[outputs];
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint r = 0u; r < outputs; r++) {
-    \\        const uint offset = slot + r < row_count ? r * uint(IDIM) : 0u;
-    \\        input[r] = float4(*((const device half4 *)(xp + offset + u * SGS * TILE)));
-    \\      }
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint p = 0u; p < 4u; p++) {
-    \\        const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
-    \\        const float2 w = exl3_decode2(cw);
+    \\      if constexpr (outputs >= 4u) {
+    \\        half4 input[outputs];
     \\        #pragma clang loop unroll(full)
     \\        for (uint r = 0u; r < outputs; r++) {
-    \\          acc[r][p * 2u] = fma(input[r][(p * 2u) & 3u], w.x, acc[r][p * 2u]);
-    \\          acc[r][p * 2u + 1u] = fma(input[r][(p * 2u + 1u) & 3u], w.y, acc[r][p * 2u + 1u]);
+    \\          const uint offset = slot + r < row_count ? r * uint(IDIM) : 0u;
+    \\          input[r] = *((const device half4 *)(xp + offset + u * SGS * TILE));
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint p = 0u; p < 4u; p++) {
+    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
+    \\          const float2 w = exl3_decode2(cw);
+    \\          #pragma clang loop unroll(full)
+    \\          for (uint r = 0u; r < outputs; r++) {
+    \\            const half2 in2 = (p & 1u) == 0u ? input[r].xy : input[r].zw;
+    \\            acc[r][p * 2u] = fma(float(in2.x), w.x, acc[r][p * 2u]);
+    \\            acc[r][p * 2u + 1u] = fma(float(in2.y), w.y, acc[r][p * 2u + 1u]);
+    \\          }
+    \\        }
+    \\      } else {
+    \\        float4 input[outputs];
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint r = 0u; r < outputs; r++) {
+    \\          const uint offset = slot + r < row_count ? r * uint(IDIM) : 0u;
+    \\          input[r] = float4(*((const device half4 *)(xp + offset + u * SGS * TILE)));
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint p = 0u; p < 4u; p++) {
+    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
+    \\          const float2 w = exl3_decode2(cw);
+    \\          #pragma clang loop unroll(full)
+    \\          for (uint r = 0u; r < outputs; r++) {
+    \\            acc[r][p * 2u] = fma(input[r][(p * 2u) & 3u], w.x, acc[r][p * 2u]);
+    \\            acc[r][p * 2u + 1u] = fma(input[r][(p * 2u + 1u) & 3u], w.y, acc[r][p * 2u + 1u]);
+    \\          }
     \\        }
     \\      }
     \\    } else {
@@ -1313,23 +1322,54 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\  wp += 2u * SGS * OT * PACKED_W;
     \\  xp += 2u * SGS * TILE;
     \\}
-    \\for (uint o = 0u; o < outputs; o++) {
-    \\  for (uint si = 0u; si < 8u; si++) {
-    \\    partial[(o * 4u + sg) * 256u + pos[si]] = acc[o][si];
-    \\  }
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (lid < outputs * 16u) {
-    \\  const uint o = lid >> 4u;
-    \\  const uint c = lid & 15u;
-    \\  float sum = 0.0f;
-    \\  for (uint r = 0u; r < 16u; r++) {
-    \\    for (uint g = 0u; g < SGS; g++) {
-    \\      sum += partial[(o * 4u + g) * 256u + r * 16u + c];
+    \\const uint prow = (lane & 3u) * 2u;
+    \\const uint pcol = lane >> 2u;
+    \\uint pos[8];
+    \\pos[0] = prow * 16u + pcol;
+    \\pos[1] = (prow + 1u) * 16u + pcol;
+    \\pos[2] = (prow + 8u) * 16u + pcol;
+    \\pos[3] = (prow + 9u) * 16u + pcol;
+    \\pos[4] = prow * 16u + pcol + 8u;
+    \\pos[5] = (prow + 1u) * 16u + pcol + 8u;
+    \\pos[6] = (prow + 8u) * 16u + pcol + 8u;
+    \\pos[7] = (prow + 9u) * 16u + pcol + 8u;
+    \\if constexpr (outputs >= 4u) {
+    \\  for (uint o = 0u; o < outputs; o++) {
+    \\    if (o > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint si = 0u; si < 8u; si++) {
+    \\      partial[sg * 256u + pos[si]] = acc[o][si];
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (lid < 16u) {
+    \\      float sum = 0.0f;
+    \\      for (uint r = 0u; r < 16u; r++) {
+    \\        for (uint g = 0u; g < SGS; g++) {
+    \\          sum += partial[g * 256u + r * 16u + lid];
+    \\        }
+    \\      }
+    \\      const uint row = slot + (grouped_rows ? o : 0u);
+    \\      if (!grouped_rows || row < row_count) y[(size_t)row * (size_t)(ODIM) + (ot + (grouped_rows ? 0u : o)) * TILE + lid] = half(exl3_out(sum));
     \\    }
     \\  }
-    \\  const uint row = slot + (grouped_rows ? o : 0u);
-    \\  if (!grouped_rows || row < row_count) y[(size_t)row * (size_t)(ODIM) + (ot + (grouped_rows ? 0u : o)) * TILE + c] = half(exl3_out(sum));
+    \\} else {
+    \\  for (uint o = 0u; o < outputs; o++) {
+    \\    for (uint si = 0u; si < 8u; si++) {
+    \\      partial[(o * 4u + sg) * 256u + pos[si]] = acc[o][si];
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (lid < outputs * 16u) {
+    \\    const uint o = lid >> 4u;
+    \\    const uint c = lid & 15u;
+    \\    float sum = 0.0f;
+    \\    for (uint r = 0u; r < 16u; r++) {
+    \\      for (uint g = 0u; g < SGS; g++) {
+    \\        sum += partial[(o * 4u + g) * 256u + r * 16u + c];
+    \\      }
+    \\    }
+    \\    const uint row = slot + (grouped_rows ? o : 0u);
+    \\    if (!grouped_rows || row < row_count) y[(size_t)row * (size_t)(ODIM) + (ot + (grouped_rows ? 0u : o)) * TILE + c] = half(exl3_out(sum));
+    \\  }
     \\}
 ;
 

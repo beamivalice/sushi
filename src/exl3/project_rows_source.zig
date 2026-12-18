@@ -543,6 +543,144 @@ const ROWS_SMAT_BODY: [:0]const u8 =
     \\}
 ;
 
+/// `ROWS_SMAT_SOURCE` reading already Hadamard-prepared `[ROWS, IDIM]` linear f16 rows directly from
+/// device memory (no `suh`, no input H128, no threadgroup prep buffer, `NSPLIT` k-splits).
+pub const ROWS_SMAT_PREPPED_SOURCE: [:0]const u8 =
+    \\static_assert(UNR == 1 || UNR == 2, "unrolled walk is 1 or 2 k-tiles");
+    \\constexpr uint TGT = 8u;
+    \\constexpr uint MB = (uint(ROWS) + 7u) / 8u;
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\constexpr uint OT = uint(ODIM) / TILE;
+    \\constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;
+    \\const uint ot0 = uint(threadgroup_position_in_grid.x) * TGT;
+    \\const uint split = uint(threadgroup_position_in_grid.y);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\const uint tk0 = split * KT;
+    \\const uint col0 = sg & 3u;
+    \\const ushort qid = ushort(lane >> 2u);
+    \\const ushort fm = (qid & 4u) + ((ushort(lane) >> 1u) & 3u);
+    \\const ushort fn = (qid & 2u) * 2u + (ushort(lane) & 1u) * 2u;
+    \\const uint g = uint(fm) * 4u + uint(fn >> 1u);
+    \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
+    \\const uint r0_0 = min(uint(fn), uint(ROWS) - 1u);
+    \\const uint r1_0 = min(uint(fn) + 1u, uint(ROWS) - 1u);
+    \\const uint r0_1 = min(8u + uint(fn), uint(ROWS) - 1u);
+    \\const uint r1_1 = min(8u + uint(fn) + 1u, uint(ROWS) - 1u);
+    \\simdgroup_matrix<float, 8, 8> acc[4][MB];
+    \\SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) {
+    \\  SMAT_UNROLL for (uint mb = 0u; mb < MB; mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\}
+    \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + 2u * col0) * PACKED_W;
+    \\const device half *p00 = (const device half *)x + (size_t)r0_0 * uint(IDIM) + tk0 * TILE + uint(fm);
+    \\const device half *p01 = (const device half *)x + (size_t)r1_0 * uint(IDIM) + tk0 * TILE + uint(fm);
+    \\const device half *p10 = (MB > 1u && uint(ROWS) > 8u) ? ((const device half *)x + (size_t)r0_1 * uint(IDIM) + tk0 * TILE + uint(fm)) : p00;
+    \\const device half *p11 = (MB > 1u && uint(ROWS) > 8u) ? ((const device half *)x + (size_t)r1_1 * uint(IDIM) + tk0 * TILE + uint(fm)) : p01;
+    \\for (uint tk = tk0; tk < tk0 + KT; tk += uint(UNR)) {
+    \\  if constexpr (EXL3_LANE_FIRST == 0u) {
+    \\    exl3_lane_bits<N> merged[UNR][2];
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint u = 0u; u < uint(UNR); u++) {
+    \\      const device uint *wp = wcol + (size_t)(tk + u - tk0) * OT * PACKED_W;
+    \\      SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
+    \\        merged[u][t] = exl3_lane<N>(wp + t * PACKED_W, g);
+    \\      }
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint u = 0u; u < uint(UNR); u++) {
+    \\      const uint koff = (tk + u - tk0) * TILE;
+    \\      simdgroup_matrix<half, 8, 8> b0[2];
+    \\      b0[0].thread_elements()[0] = p00[koff];
+    \\      b0[0].thread_elements()[1] = p01[koff];
+    \\      b0[1].thread_elements()[0] = p00[koff + 8u];
+    \\      b0[1].thread_elements()[1] = p01[koff + 8u];
+    \\      simdgroup_matrix<half, 8, 8> b1[2];
+    \\      if constexpr (MB > 1u) {
+    \\        if (uint(ROWS) > 8u) {
+    \\          b1[0].thread_elements()[0] = p10[koff];
+    \\          b1[0].thread_elements()[1] = p11[koff];
+    \\          b1[1].thread_elements()[0] = p10[koff + 8u];
+    \\          b1[1].thread_elements()[1] = p11[koff + 8u];
+    \\        }
+    \\      }
+    \\      SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
+    \\        simdgroup_matrix<half, 8, 8> a[2][2];
+    \\        SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
+    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][t], sh[2u * j]), exl3_lane_word(merged[u][t], sh[2u * j + 1u]));
+    \\          const half2 w = exl3_mma_pairh(cw);
+    \\          a[j >> 1u][j & 1u].thread_elements()[0] = w.x;
+    \\          a[j >> 1u][j & 1u].thread_elements()[1] = w.y;
+    \\        }
+    \\        SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\          SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][0], a[nb][kb], b0[kb], acc[2u * t + nb][0]);
+    \\        }
+    \\        if constexpr (MB > 1u) {
+    \\          if (uint(ROWS) > 8u) {
+    \\            SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\              SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][1], a[nb][kb], b1[kb], acc[2u * t + nb][1]);
+    \\            }
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  } else {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint u = 0u; u < uint(UNR); u++) {
+    \\      const device uint *wp = wcol + (size_t)(tk + u - tk0) * OT * PACKED_W;
+    \\      const uint koff = (tk + u - tk0) * TILE;
+    \\      simdgroup_matrix<half, 8, 8> b0[2];
+    \\      b0[0].thread_elements()[0] = p00[koff];
+    \\      b0[0].thread_elements()[1] = p01[koff];
+    \\      b0[1].thread_elements()[0] = p00[koff + 8u];
+    \\      b0[1].thread_elements()[1] = p01[koff + 8u];
+    \\      simdgroup_matrix<half, 8, 8> b1[2];
+    \\      if constexpr (MB > 1u) {
+    \\        if (uint(ROWS) > 8u) {
+    \\          b1[0].thread_elements()[0] = p10[koff];
+    \\          b1[0].thread_elements()[1] = p11[koff];
+    \\          b1[1].thread_elements()[0] = p10[koff + 8u];
+    \\          b1[1].thread_elements()[1] = p11[koff + 8u];
+    \\        }
+    \\      }
+    \\      SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
+    \\        half2 wf[4];
+    \\        smat_group<N>(wp + t * PACKED_W, g, wf);
+    \\        simdgroup_matrix<half, 8, 8> a[2][2];
+    \\        SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
+    \\          a[j >> 1u][j & 1u].thread_elements()[0] = wf[j].x;
+    \\          a[j >> 1u][j & 1u].thread_elements()[1] = wf[j].y;
+    \\        }
+    \\        SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\          SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][0], a[nb][kb], b0[kb], acc[2u * t + nb][0]);
+    \\        }
+    \\        if constexpr (MB > 1u) {
+    \\          if (uint(ROWS) > 8u) {
+    \\            SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\              SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][1], a[nb][kb], b1[kb], acc[2u * t + nb][1]);
+    \\            }
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\SMAT_UNROLL for (uint mb = 0u; mb < MB; mb++) {
+    \\  if (mb == 0u || uint(ROWS) > 8u) {
+    \\    const uint r0 = mb * 8u + uint(fn);
+    \\    const uint r1 = r0 + 1u;
+    \\    SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) {
+    \\      const uint col = col0 * 32u + nb * 8u + uint(fm);
+    \\      const float v0 = acc[nb][mb].thread_elements()[0];
+    \\      const float v1 = acc[nb][mb].thread_elements()[1];
+    \\      if (r0 < uint(ROWS)) y[(size_t)(r0 * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col] = exl3_out(v0);
+    \\      if (r1 < uint(ROWS)) y[(size_t)(r1 * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col] = exl3_out(v1);
+    \\    }
+    \\  }
+    \\}
+;
+
 /// `ROWS_SOURCE` on the matrix units: a simdgroup owns 32 outputs, decodes them into `matmul2d` weight
 /// fragments (the NAX GEMM's) and multiplies every k-tile with a 16-row tile holding the prepared rows
 /// (rows past ROWS repeat the last row; their sums are never stored), so a row costs no ALU of its own.

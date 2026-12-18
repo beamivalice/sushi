@@ -58,7 +58,7 @@ pub const MixedRgQuery = struct {
 };
 
 /// Part B SIMD/NAX mode for fused DSv41 EXL3 stages (`FusedFzQuery`).
-pub const FzPartBMode = enum { lane, one, shared_rows, snax };
+pub const FzPartBMode = enum { lane, one, shared_rows, smat, snax };
 
 /// Typed query for fused DSv41 EXL3 pair/down stages (`resolveFusedFzTyped`).
 pub const FusedFzQuery = struct {
@@ -529,7 +529,7 @@ fn resolveFusedFz(
     targs: []const RuntimeTarg,
     out: *Resolved,
 ) bool {
-    // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows][_tm]
+    // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows|_snax|_smat][_tm]
     var rest = name["sushi_exl3_fz_".len..];
     const resident = std.mem.endsWith(u8, rest, "_resident");
     if (resident) {
@@ -538,7 +538,7 @@ fn resolveFusedFz(
     }
     if (std.mem.startsWith(u8, rest, "prep_")) {
         if (resident) return false;
-        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_prep_snax" else "sushi_exl3_fz_prep";
+        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null or std.mem.indexOf(u8, rest, "_smat") != null) "sushi_exl3_fz_prep_snax" else "sushi_exl3_fz_prep";
         return custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out);
     }
     if (std.mem.startsWith(u8, rest, "mid_lora_") or std.mem.startsWith(u8, rest, "mid_")) {
@@ -558,7 +558,7 @@ fn resolveFusedFz(
             if (val < 0) return false;
             break :blk val;
         };
-        const is_snax = std.mem.indexOf(u8, rest, "_snax") != null;
+        const is_snax = std.mem.indexOf(u8, rest, "_snax") != null or std.mem.indexOf(u8, rest, "_smat") != null;
         const spec_name = if (is_lora)
             (if (is_snax) "sushi_exl3_fz_mid_lora_snax" else "sushi_exl3_fz_mid_lora")
         else
@@ -612,6 +612,9 @@ fn resolveFusedFz(
     } else if (std.mem.endsWith(u8, rest, "_one")) {
         b_mode = .one;
         rest = rest[0 .. rest.len - "_one".len];
+    } else if (std.mem.endsWith(u8, rest, "_smat")) {
+        b_mode = .smat;
+        rest = rest[0 .. rest.len - "_smat".len];
     } else if (std.mem.endsWith(u8, rest, "_snax")) {
         b_mode = .snax;
         rest = rest[0 .. rest.len - "_snax".len];
@@ -649,10 +652,11 @@ pub fn resolveFusedFzTyped(
 
     const a_tid = lookupMixedTableId(q.a_codec) orelse return false;
     const is_snax = q.b_mode == .snax;
+    const is_smat = q.b_mode == .smat;
     var simd_b_mode: i32 = 0;
     switch (q.b_mode) {
-        .snax => {
-            // Validate `srcFzSnaxStage` fixed geometry (`ROW_CAP=16`, `UNR<=2`, `KPH=1`, `TGRP=4`, `FOLD=0`, `S_GROUPS=1`,
+        .snax, .smat => {
+            // Validate `srcFzSnaxStage` / `srcFzSmatStage` fixed geometry (`ROW_CAP=16`, `UNR<=2`, `KPH=1`, `TGRP=4`, `FOLD=0`, `S_GROUPS=1`,
             // and `KT = S_IDIM / S_NSPLIT / 16` divisible by `S_UNR` so the unrolled k-loop stays in bounds).
             const s_rows = common.findIntTarg(targs, "S_ROWS") orelse return false;
             const s_unr = common.findIntTarg(targs, "S_UNR") orelse return false;
@@ -667,21 +671,21 @@ pub fn resolveFusedFzTyped(
         .one => simd_b_mode = 1,
         .shared_rows => {
             const sr = common.findIntTarg(targs, "S_SHARED_ROWS") orelse return false;
-            if (sr == 2) simd_b_mode = 2 else if (sr == 3) simd_b_mode = 3 else return false;
+            if (sr >= 2 and sr <= 4) simd_b_mode = sr else return false;
         },
     }
 
     var spec_buf: [128]u8 = undefined;
     const stage_s = if (q.is_down) "down" else "pair";
-    const snax_s = if (is_snax) "_snax" else "";
+    const mode_s = if (is_snax) "_snax" else if (is_smat) "_smat" else "";
     const spec_name = if (q.group > 0)
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}{s}", .{ stage_s, q.group, snax_s }) catch return false
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}{s}", .{ stage_s, q.group, mode_s }) catch return false
     else
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}{s}", .{ stage_s, snax_s }) catch return false;
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}{s}", .{ stage_s, mode_s }) catch return false;
 
     if (!custom.resolveSpecs(if (is_snax) &rg.fz_nax_specs else &rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
     if (!appendMixedPartA(out, q.a_codec, a_tid, q.tile_major, q.rate_masks, q.is_down, null)) return false;
-    if (!is_snax) {
+    if (!is_snax and !is_smat) {
         if (!appendFcInt(out, common.fc_b_mode, simd_b_mode)) return false;
     }
     if (!appendSecondaryCodec(out, q.b_codec, q.b_rate_n)) return false;
@@ -2335,6 +2339,61 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     }, &fz_in, &fz_outs, &fz_args, &fz_typ));
     try t.expectEqualStrings(fz_str.fnName(), fz_typ.fnName());
     try t.expectEqualStrings(fz_str.hashKey(), fz_typ.hashKey());
+
+    const fz_smat_in = [_]RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_xg", .dtype = .float16 },
+        .{ .name = "s_xu", .dtype = .float16 },
+        .{ .name = "s_tg", .dtype = .uint16 },
+        .{ .name = "s_tu", .dtype = .uint16 },
+    };
+    const fz_smat_outs = [_]Dtype{ .float32, .float32, .float32, .float32 };
+    const fz_smat_args = [_]RuntimeTarg{
+        .{ .name = "GROUP", .value = .{ .int = 2 } },
+        .{ .name = "OTPT", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "TOPK", .value = .{ .int = 6 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "NSLOTS", .value = .{ .int = 96 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 16 } },
+        .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+        .{ .name = "S_KPH", .value = .{ .int = 1 } },
+        .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+        .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+        .{ .name = "S_NHW", .value = .{ .int = 80 } },
+        .{ .name = "S_UNR", .value = .{ .int = 2 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 144 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 48 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 18 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 8 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 6912 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 144 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
+    };
+    var fz_smat_str: Resolved = .{};
+    var fz_smat_typ: Resolved = .{};
+    try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_smat_tm", &fz_smat_in, &fz_smat_outs, &fz_smat_args, &fz_smat_str));
+    try t.expect(resolveFusedFzTyped(.{
+        .is_down = false,
+        .a_codec = CodecMeta.fromDecode(spec1_dec, true),
+        .b_codec = CodecMeta.fromDecode(spec1_dec, true),
+        .b_rate_n = 80,
+        .group = 2,
+        .tile_major = true,
+        .b_mode = .smat,
+        .rate_masks = fz_masks,
+    }, &fz_smat_in, &fz_smat_outs, &fz_smat_args, &fz_smat_typ));
+    try t.expectEqualStrings(fz_smat_str.fnName(), fz_smat_typ.fnName());
+    try t.expectEqualStrings(fz_smat_str.hashKey(), fz_smat_typ.hashKey());
 
     // 4. Qwen4 folded EXL3 typed resolution (`resolveFoldTyped`).
     const fold_in = [_]RuntimeInput{
