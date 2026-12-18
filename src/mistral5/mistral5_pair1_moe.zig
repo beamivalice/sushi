@@ -289,42 +289,63 @@ const simd_header = window_header ++
 // entry per route, hence at least two entries for a multi-token input.
 const simd = "constexpr uint DIV=4; bool sorted=order_shape[0]>1;\n" ++ gemm ++ byRate("(x,tiles,order,y,first,stop,pitch,outPitch,K,W,col,lane,DOWN&&sorted)");
 
-// Isolate the 8x8 accumulator from the outer loop's routing and scatter state.
 const matrix_header = window_header ++
-    \\[[clang::noinline]] float2 project8(const device half* x,const device uint* tiles,uint first,uint stop,uint pitch,uint K,uint W,uint lane,uint b,bool down) {
+    \\inline void project(const device half* x,const device uint* tiles,const device uint* order,device float* y,
+    \\    threadgroup half* x_tg,uint first,uint stop,uint pitch,uint outPitch,uint K,uint W,uint col,uint lane,uint sg,bool down) {
     \\    constant uint* book=m5_books[W-12];
     \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=((lane>>2)&2)*2+(lane&1)*2;
-    \\    M5Window win(2*W,4*(fm*4+fn/2)+2*(b%2)+1,1);
-    \\    simdgroup_matrix<float,8,8> acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\    M5Window win(2*W,4*(fm*4+fn/2)+2*(sg&1)+1,1);
+    \\    uint tid=sg*32+lane,sr=tid>>3,sc=(tid&7u)<<1;
+    \\    bool has_m1=first+8<stop;
+    \\    const device half* x_row=x+size_t(min(first+sr,stop-1))*pitch*(down?2:1)+sc;
+    \\    tiles+=(sg>>1)*W;
+    \\    simdgroup_matrix<float,8,8> acc0=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\    simdgroup_matrix<float,8,8> acc1=make_filled_simdgroup_matrix<float,8,8>(0.f);
     \\    for(uint k=0;k<K;k+=16) {
-    \\        half4 weights=win.read(tiles+(k/8+b/2)*W,book);
+    \\        if(k>0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        if(sr<8 || has_m1) {
+    \\            *(threadgroup half2*)(x_tg+sr*16+sc)=*(const device half2*)(x_row+(down?(k+(k&~127u)):k));
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        half4 weights=win.read(tiles,book);
+    \\        tiles+=2*W;
+    \\        #pragma clang loop unroll(full)
     \\        for(uint d=0;d<2;d++) {
-    \\            simdgroup_matrix<half,8,8> a,v;
+    \\            simdgroup_matrix<half,8,8> a,v0;
     \\            half2 p=d?weights.zw:weights.xy;
     \\            a.thread_elements()[0]=p.x;
     \\            a.thread_elements()[1]=p.y;
-    \\            for(uint i=0;i<2;i++) {
-    \\                uint r=min(first+fn+i,stop-1);
-    \\                v.thread_elements()[i]=x[(size_t(r)*pitch+(k&~127u))*(down?2:1)+(k%128)+8*d+fm];
+    \\            uint kc=8*d+fm;
+    \\            v0.thread_elements()[0]=x_tg[fn*16+kc];
+    \\            v0.thread_elements()[1]=x_tg[(fn+1)*16+kc];
+    \\            simdgroup_multiply_accumulate(acc0,a,v0,acc0);
+    \\            if(has_m1) {
+    \\                simdgroup_matrix<half,8,8> v1;
+    \\                v1.thread_elements()[0]=x_tg[(8+fn)*16+kc];
+    \\                v1.thread_elements()[1]=x_tg[(9+fn)*16+kc];
+    \\                simdgroup_multiply_accumulate(acc1,a,v1,acc1);
     \\            }
-    \\            simdgroup_multiply_accumulate(acc,a,v,acc);
     \\        }
     \\    }
-    \\    return float2(acc.thread_elements()[0],acc.thread_elements()[1]);
+    \\    for(uint i=0;i<2;i++) {
+    \\        uint r=first+fn+i;
+    \\        if(r<stop) y[size_t(down?order[r]:r)*outPitch+col+fm]=acc0.thread_elements()[i];
+    \\    }
+    \\    if(has_m1) {
+    \\        for(uint i=0;i<2;i++) {
+    \\            uint r=first+8+fn+i;
+    \\            if(r<stop) y[size_t(down?order[r]:r)*outPitch+col+fm]=acc1.thread_elements()[i];
+    \\        }
+    \\    }
     \\}
     \\
 ;
 
 const sorted_gemm = "constexpr uint DIV=1; constexpr bool sorted=true;\n" ++ gemm;
-const smat = sorted_gemm ++
-    \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=((lane>>2)&2)*2+(lane&1)*2;
-    \\    for(uint m=0;first+8*m<stop;m++) for(uint b=0;b<4;b++) {
-    \\        float2 acc=project8((const device half*)x,tiles,first+8*m,stop,pitch,K,W,lane,b,DOWN);
-    \\        for(uint i=0;i<2;i++) {
-    \\            uint r=first+8*m+fn+i;
-    \\            if(r<stop) y[size_t(DOWN?order[r]:r)*outPitch+col+8*b+fm]=acc[i];
-    \\        }
-    \\    }
+const smat = "constexpr uint DIV=4; constexpr bool sorted=true;\n" ++ gemm ++
+    \\threadgroup half2 x_tg2[128];
+    \\project((const device half*)x,tiles,order,y,(threadgroup half*)x_tg2,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN);
+    \\
 ;
 
 const nax_header = window_header ++
@@ -616,8 +637,8 @@ const Run = struct {
         defer if (!second and path == .int8) api.free(tmp[1]);
 
         var cfg: api.KernelConfig = .{
-            .grid = .{ if (path == .decode) n * 4 else n, r.capacity, 1 },
-            .group = .{ if (path == .matrix) 32 else 128, 1, 1 },
+            .grid = .{ if (path == .int8) n else n * 4, r.capacity, 1 },
+            .group = .{ 128, 1, 1 },
         };
         try cfg.addTemplate("DOWN", .{ .boolean = second });
         try cfg.addOutput(&.{ r.rows, n }, .float32);
