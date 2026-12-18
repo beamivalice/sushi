@@ -1002,7 +1002,7 @@ pub fn qsaVerifyGatherAttn(
     try mlx.check(mlx.mlx_where(&safe_b, valid_b, blocks, sink_arr, s));
     var falses = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(falses);
-    try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&falses, &[_]c_int{ 1, seq_len, sel_w }, .bool_) else mlx.mlx_zeros(&falses, &[_]c_int{ 1, seq_len, sel_w }, 3, .bool_, s));
+    try mlx.check(mlx.engine.zerosOnGpu(&falses, &[_]c_int{ 1, seq_len, sel_w }, .bool_));
     const true_v = try mlx.newBool(true);
     defer _ = mlx.mlx_array_free(true_v);
     var sel3 = mlx.mlx_array_new();
@@ -1222,7 +1222,7 @@ pub fn qsaMaskFromBlocks(s: mlx.mlx_stream, blocks: mlx.mlx_array, kv: c_int, ra
     try mlx.check(mlx.mlx_where(&safe, valid, blocks, nb_i, s));
     var falses = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(falses);
-    try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, .bool_) else mlx.mlx_zeros(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, 3, .bool_, s));
+    try mlx.check(mlx.engine.zerosOnGpu(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, .bool_));
     const true_v = try mlx.newBool(true);
     defer _ = mlx.mlx_array_free(true_v);
     var put = mlx.mlx_array_new();
@@ -1261,7 +1261,7 @@ pub fn qsaMaskFromBlockSel(s: mlx.mlx_stream, blk_sel: mlx.mlx_array, offset: c_
     if (pad > 0) {
         var zeros_pad = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(zeros_pad);
-        try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, .bool_) else mlx.mlx_zeros(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, 3, .bool_, s));
+        try mlx.check(mlx.engine.zerosOnGpu(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, .bool_));
         const parts = [_]mlx.mlx_array{ sel_tok, zeros_pad };
         const vec = mlx.mlx_vector_array_new_data(&parts, 2);
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -2524,9 +2524,6 @@ test "qsa batched slots verify qL=2..4: one slots launch is byte-identical to pe
 
 test "qsa batched slots Cooler parity, KVCache.updatePacked kv_cap, and sealed zero-late-pipelines across NSGT rungs" {
     try mlx.requireGpu();
-    const was_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
     const s = mlx.gpuStream();
     const es = mlx.engine.stream();
     qsa_batched_slots_override = true;
@@ -4298,9 +4295,6 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
     // GPU parity across NSGT in {16, 8, 4, 2} on affine(8), plus non-vacuous zero-late-compiles seal check on untouched affine(4).
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

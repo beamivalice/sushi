@@ -1,7 +1,6 @@
 //! Flash-Next as the scheduler sees it: what batches, which rounds group, the head it commits beside the KV.
 const std = @import("std");
 const qwen4_config = @import("qwen4_config.zig");
-const arch_handle = @import("../arch/handle.zig");
 const sched_policy = @import("../sched_policy.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
@@ -62,11 +61,11 @@ pub fn sampleJoinedRows(
     return @import("../arch/handle.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
-/// Joined decode row ceiling: 64 on Sushi Cooler (M5 NAX), 16 on SIMD and legacy MLX.
+/// Joined decode row ceiling: 64 on Sushi Cooler (M5 NAX), 16 on SIMD.
 pub fn rowCap(config: *const ModelConfig) ?usize {
     if (!qwen4_config.supportsBatchedRows(config)) return null;
     const hw = sched.hwJoinedRowsMax();
-    return if (@import("../cooler_side.zig").onEngine(config)) hw else @min(hw, @as(usize, @intCast(@import("qwen4_common.zig").MLX_JOINED_MAX_ROWS)));
+    return if (@import("../cooler_side.zig").onEngine(config)) hw else @min(hw, @as(usize, 16));
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
@@ -75,7 +74,6 @@ pub fn modelBatches(xfm: *const Trunk) bool {
 
 pub fn allowsHostedNarrow(slot: *const sched.SlotConstView) bool {
     const xfm = slot.model.trunk orelse return false;
-    if (!arch_handle.onEngine(arch_handle.handleOf(xfm), slot.model.config)) return true;
     const p = qwen4_state.ofConst(xfm).plans orelse return false;
     if (p.host.narrow_arena == null) return false;
     const narrow_max: usize = @intCast(@import("qwen4_plan_exec.zig").narrowMaxRows(xfm));
@@ -345,30 +343,20 @@ pub fn coldLoadBill(load: sched.ColdLoad) !?u64 {
     };
 }
 
-test "qwen4_sched: Cooler joins up to 64 rows on NAX (16 on SIMD) while legacy MLX stays capped at 16" {
+test "qwen4_sched: Cooler joins up to 64 rows on NAX (16 on SIMD)" {
     const exl3 = @import("sushi_exl3");
-    const cooler_side = @import("../cooler_side.zig");
-    var cooler_cfg = ModelConfig{
+    const cooler_cfg = ModelConfig{
         .model_type = "qwen4_exp",
         .full_attention_interval = 4,
         .expert_layout = .exl3_k4,
         .expert_quant_codebook = .spec1,
     };
-    cooler_side.forTest(&cooler_cfg, true);
-    var mlx_cfg = ModelConfig{
-        .model_type = "qwen4_exp",
-        .full_attention_interval = 4,
-        .expert_layout = .exl3_k4,
-        .expert_quant_codebook = .spec1,
-    };
-    cooler_side.forTest(&mlx_cfg, false);
     {
         const scope = exl3.device.forceMatrix(true);
         defer scope.end();
         try std.testing.expectEqual(@as(usize, 64), sched.hwJoinedRowsMax());
         try std.testing.expectEqual(@as(?usize, 64), rowCap(&cooler_cfg));
         try std.testing.expectEqual(@as(usize, 64), coolerRows(&cooler_cfg).rows);
-        try std.testing.expectEqual(@as(?usize, 16), rowCap(&mlx_cfg));
     }
     {
         const scope = exl3.device.forceMatrix(false);
@@ -376,7 +364,6 @@ test "qwen4_sched: Cooler joins up to 64 rows on NAX (16 on SIMD) while legacy M
         try std.testing.expectEqual(@as(usize, 16), sched.hwJoinedRowsMax());
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&cooler_cfg));
         try std.testing.expectEqual(@as(usize, 16), coolerRows(&cooler_cfg).rows);
-        try std.testing.expectEqual(@as(?usize, 16), rowCap(&mlx_cfg));
     }
 }
 

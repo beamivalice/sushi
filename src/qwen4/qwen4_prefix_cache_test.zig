@@ -2202,9 +2202,6 @@ test "Cooler writeThroughHybrid avoids full pooled copy and trims pool across wr
     try mlx.requireGpu();
     const io = std.testing.io;
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = mlx.engine.widePhase();

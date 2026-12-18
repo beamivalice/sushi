@@ -304,7 +304,7 @@ var split_made: [8]c_int = @splat(0);
 /// Before the seal, on the engine, a block budget's first select makes the select at every row class the selectors
 /// pick (`qsaSelectTgFor`, `qsaSelectDigitBits`): a forward's rows, a chunk's remainder among them, take any count.
 pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
-    if (!qsaSelectKernelEnabled() or mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
+    if (!qsaSelectKernelEnabled() or mlx.engine.sealed()) return;
     if (@import("../tensor/plan/plan_api.zig").current().mode == .dry) return;
     const slot = for (&select_made) |*k| {
         if (k.* == kb) return;
@@ -341,7 +341,7 @@ pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
 var select_made: [8]c_int = @splat(0);
 
 fn makeSplitAhead(s: mlx.mlx_stream, kb: c_int) !void {
-    if (!qsaSelectSplitEnabled() or mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
+    if (!qsaSelectSplitEnabled() or mlx.engine.sealed()) return;
     if (@import("../tensor/plan/plan_api.zig").current().mode == .dry) return;
     const slot = for (&split_made) |*k| {
         if (k.* == kb) return;
@@ -2055,9 +2055,6 @@ fn qsaSelectMakeSheet(kind: u8, buf: []f32, rnd: std.Random) void {
 
 test "qsa select on the engine before the seal makes the split's pipelines, so a long select after it compiles none" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     // A block budget no other test takes: its pipelines are this test's to make.
     const kb: c_int = 37;
@@ -2096,9 +2093,6 @@ test "qsa select on the engine before the seal makes the split's pipelines, so a
 
 test "qsa select before the seal, at the one row class a warm's wide chunk takes, makes every row class's, so a chunk's remainder of any width compiles none" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     // A block budget no other test takes: its pipelines are this test's to make.
     const kb: c_int = 41;
@@ -4208,9 +4202,6 @@ test "qsa score simd: Cooler sealed path compiles 0 late pipelines off-NAX" {
     try mlx.requireGpu();
     if (!qsaScoreTf32Enabled()) return error.SkipZigTest;
     const core = @import("../tensor/core.zig");
-    const was_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_eng);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4343,10 +4334,6 @@ test "qsa score kernel: BN=64 slab and vectorized I/O are bit-identical across u
             const w_f32 = try qwen4ReadF32(testing.allocator, want_full, gs);
             defer testing.allocator.free(w_f32);
 
-            // Also verify Cooler `sushi.metallib` path matches the exact same bits on boundary/unaligned nb.
-            const was_eng = mlx.engine.enabled;
-            mlx.engine.enabled = true;
-            defer test_support.restoreEngine(was_eng);
             const es = mlx.engine.stream();
             const scope = mlx.engine.enter(es);
             defer scope.end();
@@ -4489,17 +4476,13 @@ test "qsa select kernel: float4 walks and popcount compaction are bit-exact acro
     }
     const part2_bounds_host = [_]i32{ part2_nb, part2_nb - 1, part2_nb - 2, part2_nb - 3, 259 };
 
-    // Verify both MLX JIT (`gpuStream`) and Cooler `sushi.metallib` (`engine.stream`).
-    for ([_]bool{ false, true }) |use_cooler| {
-        const was_eng = mlx.engine.enabled;
-        mlx.engine.enabled = use_cooler;
-        defer test_support.restoreEngine(was_eng);
-        const s = if (use_cooler) mlx.engine.stream() else mlx.gpuStream();
-        const scope = if (use_cooler) mlx.engine.enter(s) else null;
-        defer if (scope) |sc| sc.end();
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
 
-        const mk = if (use_cooler) mlx.engine.makers(true) else null;
-        defer if (mk) |m| m.end();
+        const mk = mlx.engine.makers(true);
+        defer mk.end();
 
         var outs: [cases.len * 4]mlx.mlx_array = undefined;
         var out_meta: [cases.len * 4]struct { ci: usize, is_split: bool } = undefined;

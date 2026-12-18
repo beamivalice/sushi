@@ -263,7 +263,7 @@ fn gatedFullAttnImpl(
     const flat_shape = [_]c_int{ batch, seq_len, h_count * hd };
 
     const want_qsa = fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa;
-    const offload_rt: ?*OffloadRt = if (want_qsa and hd == 256 and mlx.engine.isStream(self.s))
+    const offload_rt: ?*OffloadRt = if (want_qsa and hd == 256)
         qwen4_state.ofConst(self).kv_offload
     else
         null;
@@ -879,7 +879,7 @@ fn gatedFullAttnImpl(
                 _ = mlx.mlx_array_free(attn_out_b);
                 attn_out_b = dense;
                 if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
-            } else if (qwen4_state.ofConst(self).model != null and qwen4_state.ctxOf(ctx).qsa_mask.ctx == null and batchedAttnUsesPerSlot(&self.config, mlx.engine.isStream(self.s), nax_gate.verifyQmmNaxAvailable())) {
+            } else if (qwen4_state.ofConst(self).model != null and qwen4_state.ctxOf(ctx).qsa_mask.ctx == null) {
                 // Cooler has no fused array-mask SDPA kernel for `.vector` rows; when all slots
                 // are below QSA budget (no `qsa_blocks` / `qsa_mask`), run unpadded per-slot
                 // SDPA on each slot's exact KV slice and stack back to `[N, H, S, D]` while
@@ -1297,7 +1297,6 @@ pub fn qwen4AttnSlotBatchEligible(self: *const Trunk, ctx: *const ForwardCtx, fa
     const quant = ctx.cache.config.scheme == .affine;
     const offload_sparse = qwen4_state.ofConst(self).kv_offload != null and sparseSlot(self, ctx, fa);
     if (offload_sparse) {
-        if (!mlx.engine.isStream(self.s)) return false;
         if (seq_len < 1 or seq_len > 16 or !qsaSparseAttnServes(quant, seq_len)) return false;
     } else {
         if (!quant and !qwen4_qsa_attn.bf16SlotsServe(cfg.num_attention_heads, cfg.num_key_value_heads, seq_len)) return false;
@@ -1360,7 +1359,7 @@ pub fn qwen4AttnProjectedBatch(
         if (sparseSlot(self, ctx, fa) != sparse) return false;
     }
 
-    const offload_rt: ?*OffloadRt = if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa and hd == 256 and mlx.engine.isStream(self.s))
+    const offload_rt: ?*OffloadRt = if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa and hd == 256)
         qwen4_state.ofConst(self).kv_offload
     else
         null;
@@ -2056,36 +2055,6 @@ pub fn gatedDeltaNet(
     return qwen4_gdn.gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
 }
 
-/// Below 1024 KV tokens the stacked arm pads/stacks KV and builds a
-/// per-layer additive mask. On Cooler (`on_engine`), there is no fused
-/// array-mask SDPA kernel for `.vector` rows so per-slot SDPA always wins.
-/// On legacy MLX (`!on_engine`), NAX Macs at `head_dim == 256` (both
-/// `qwen4_exp` and `qwen4_moe` full-attention layers) also beat the stacked
-/// arm even below 1024 KV (mlx-serve #1666); non-NAX and non-256 keep the
-/// stacked arm. The caller keeps the QSA pad-waste cap intact by only taking
-/// this arm when no QSA mask is active.
-pub fn batchedAttnUsesPerSlot(cfg: *const trunk_mod.ModelConfig, on_engine: bool, nax: bool) bool {
-    if (on_engine) return true;
-    const is_qwen4 = std.mem.eql(u8, cfg.model_type, "qwen4_exp") or std.mem.eql(u8, cfg.model_type, "qwen4_moe") or std.mem.eql(u8, cfg.model_type, "qwen4_moe_text");
-    return is_qwen4 and nax and cfg.head_dim == 256;
-}
-
-test "batchedAttnUsesPerSlot: Cooler always uses per-slot; legacy MLX engages per-slot on NAX hd=256 only" {
-    var cfg256 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 256 };
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
-    cfg256.model_type = "qwen4_moe";
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
-    var cfg128 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 128 };
-    try testing.expect(batchedAttnUsesPerSlot(&cfg128, true, false));
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg128, false, true));
-    var other = trunk_mod.ModelConfig{ .model_type = "llama", .head_dim = 256 };
-    try testing.expect(!batchedAttnUsesPerSlot(&other, false, true));
-}
-
 // ── SSD KV-Offload Single-Slot & Batched Helpers ─────────────────────────────────────────────────
 
 const OffloadRt = @typeInfo(@typeInfo(@FieldType(qwen4_state.State, "kv_offload")).optional.child).pointer.child;
@@ -2192,8 +2161,8 @@ fn qwen4OffloadMigrateDenseToSlab(
     if (st.pos != 0 or layer >= cache.entries.len) return;
     const ent = &cache.entries[layer];
     if (!ent.initialized or ent.offset == 0) return;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     var dv = try cache.denseView(layer, s);
     defer dv.deinit();
     const kv_len: usize = @intCast(mlx.getShape(dv.k)[2]);
@@ -3285,9 +3254,6 @@ test "qwen4 offload rollback keeps dense crossing rows and reconstructs causal s
 
 test "qwen4 offload rollback retains dense KV until a committed sparse start" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     var xfm: Trunk = undefined;
     xfm.config = .{ .indexer_budget = 4, .indexer_compress_ratio = 4 };
     xfm.s = api.stream();

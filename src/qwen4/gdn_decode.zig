@@ -332,7 +332,7 @@ pub fn stepInto(g: Geometry, t_len: c_int, in: Inputs, capture: bool, dsts: Dire
     const v = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(v);
     const direct_seq = if (seq) dsts_eff.state_seq else null;
-    if ((dsts_eff.conv_out != null or dsts_eff.ssm_out != null or direct_seq != null) and mlx.engine.isStream(s)) {
+    if (dsts_eff.conv_out != null or dsts_eff.ssm_out != null or direct_seq != null) {
         const c = 2 * g.hk * g.dk + g.hv * g.dv;
         var y_arr = mlx.mlx_array_new();
         errdefer if (y_arr.ctx != null) {
@@ -398,7 +398,7 @@ var replay_ahead_key: ?Widths = null;
 /// rounds may never take: before the seal, on the engine, a captured verify also runs that kernel at each count up to
 /// its own, so a request compiles none.
 fn makeReplayAhead(g: Geometry, t_len: c_int, in: Inputs, s: mlx.mlx_stream) anyerror!void {
-    if (mlx.engine.sealed() or !mlx.engine.isStream(s) or @import("../tensor/core.zig").dryOn()) return;
+    if (mlx.engine.sealed() or @import("../tensor/core.zig").dryOn()) return;
     const widths = Widths{ .g = g, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype, .a_log = mlx.mlx_array_dtype(in.A_log) };
     if (replay_ahead_key == null or !std.meta.eql(replay_ahead_key.?, widths)) {
         replay_ahead = @splat(false);
@@ -678,14 +678,14 @@ pub fn stepFoldInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, nor
     // Probe with independent zeros: evaluating real inputs here could read a PLE
     // leaf before the caller fills it, or synchronize a still-lazy draft chain.
     if (fold_ok[idx] == null) {
-        if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
+        if (@import("../tensor/core.zig").dryOn()) return null;
         const ok = try probeFoldKernel(fold_kernel.?, fold_cfgs[idx].?, &ins, s, "gdn-fold", t_len, key.nt);
         fold_ok[idx] = ok;
         if (!ok) return null;
     }
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
-    if ((dsts.conv_out != null or dsts.ssm_out != null or dsts.conv_in != null or dsts.state_seq != null) and mlx.engine.isStream(s)) {
+    if (dsts.conv_out != null or dsts.ssm_out != null or dsts.conv_in != null or dsts.state_seq != null) {
         const c = 2 * g.hk * g.dk + g.hv * g.dv;
         var gated_arr = mlx.mlx_array_new();
         errdefer if (gated_arr.ctx != null) {
@@ -845,7 +845,7 @@ fn buildFoldNocapConfig(key: FoldKey, t_len: c_int) !mlx.mlx_fast_metal_kernel_c
 }
 
 fn probeFoldKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, s: mlx.mlx_stream, label: []const u8, t_len: c_int, nt: c_int) !bool {
-    if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return false;
+    if (@import("../tensor/core.zig").dryOn()) return false;
     if (mlx.errorPending()) return error.MlxError;
     var dummy: [13]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (dummy) |a| {
@@ -917,7 +917,7 @@ pub fn stepFoldDecodeInto(g: Geometry, in: Inputs, z: mlx.mlx_array, norm_w: mlx
     if (fold_decode_ok == false) return null;
     const ins = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, z, norm_w, eps };
     if (fold_decode_ok == null) {
-        if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
+        if (@import("../tensor/core.zig").dryOn()) return null;
         const cands: []const c_int = if (fold_nocap_nt_override != null) &.{req_nt} else &.{ 512, 256 };
         var granted: ?mlx.mlx_fast_metal_kernel_config = null;
         for (cands) |cand_nt| {
@@ -941,7 +941,7 @@ pub fn stepFoldDecodeInto(g: Geometry, in: Inputs, z: mlx.mlx_array, norm_w: mlx
     }
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
-    if ((dsts.conv_out != null or dsts.ssm_out != null) and mlx.engine.isStream(s)) {
+    if (dsts.conv_out != null or dsts.ssm_out != null) {
         const c = 2 * g.hk * g.dk + g.hv * g.dv;
         var gated_arr = mlx.mlx_array_new();
         errdefer if (gated_arr.ctx != null) {
@@ -1033,7 +1033,7 @@ fn buildFoldDecodeSlotsConfig(key: FoldKey, bn: usize) !mlx.mlx_fast_metal_kerne
 }
 
 fn probeFoldSlotsKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, s: mlx.mlx_stream, nt: c_int) !bool {
-    if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return false;
+    if (@import("../tensor/core.zig").dryOn()) return false;
     if (mlx.errorPending()) return error.MlxError;
     var dummy: [19]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (dummy) |a| {
@@ -1157,7 +1157,7 @@ pub fn stepFoldDecodeSlotsInto(
     }
 
     if (fold_decode_slots_ok == null) {
-        if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
+        if (@import("../tensor/core.zig").dryOn()) return null;
         const cands: []const c_int = if (fold_nocap_nt_override != null) &.{req_nt} else &.{ 512, 256 };
         var granted_nt: ?c_int = null;
         for (cands) |cand_nt| {
@@ -1197,7 +1197,7 @@ pub fn stepFoldDecodeSlotsInto(
             break;
         }
     }
-    if (any_direct and mlx.engine.isStream(s)) {
+    if (any_direct) {
         var gated_arr = mlx.mlx_array_new();
         errdefer if (gated_arr.ctx != null) {
             _ = mlx.mlx_array_free(gated_arr);
@@ -1307,7 +1307,7 @@ pub fn stepFoldNocapInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array
     if (fold_nocap_ok[idx] == false) return null;
     const ins = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, z, norm_w, eps };
     if (fold_nocap_ok[idx] == null) {
-        if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
+        if (@import("../tensor/core.zig").dryOn()) return null;
         const cands: []const c_int = if (fold_nocap_nt_override != null) &.{req_nt} else &.{ 512, 256 };
         var granted: ?mlx.mlx_fast_metal_kernel_config = null;
         for (cands) |cand_nt| {
@@ -1332,7 +1332,7 @@ pub fn stepFoldNocapInto(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     const direct_ab = if (ab_packed) dsts.ab_out else null;
-    if ((dsts.conv_out != null or dsts.ssm_out != null or dsts.conv_in != null or direct_ab != null) and mlx.engine.isStream(s)) {
+    if (dsts.conv_out != null or dsts.ssm_out != null or dsts.conv_in != null or direct_ab != null) {
         const c = 2 * g.hk * g.dk + g.hv * g.dv;
         var gated_arr = mlx.mlx_array_new();
         errdefer if (gated_arr.ctx != null) {
@@ -1541,9 +1541,6 @@ pub fn prepareFoldAndReplay(
 
 test "gdn recur: on the engine before the seal a captured verify makes the replay kernel at each count up to its own" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     // One key head and one value head: a geometry no other test takes, so its pipelines are this test's to make.
     const g: Geometry = .{ .hk = 1, .hv = 1, .dk = 128, .dv = 128 };
@@ -1590,9 +1587,6 @@ test "gdn recur: on the engine before the seal a captured verify makes the repla
 
 test "gdn recur: on the engine before the seal a verify that keeps only its final state makes the replay at each count up to its own" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     // One key head and two value heads: a geometry no other test takes, so its pipelines are this test's to make.
     const g: Geometry = .{ .hk = 1, .hv = 2, .dk = 128, .dv = 128 };
@@ -1676,9 +1670,6 @@ test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode
     try testing.expectEqual(@as(c_int, 9), foldCapFor(10));
     try testing.expectEqual(@as(c_int, 9), foldCapFor(19));
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2104,9 +2095,6 @@ fn expectPairsAllEqual(pairs: []const [2]mlx.mlx_array, st: mlx.mlx_stream) !voi
 test "gdn decode fold and verify nocap fold match unfolded recur + normgate + conv_in bit-for-bit" {
     try mlx.requireGpu();
     const qgdn = @import("qwen4_gdn.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x6D4F01D);
     const rnd = prng.random();
@@ -2135,13 +2123,13 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
         }
     }.f;
 
-    const streams = [_]mlx.mlx_stream{ mlx.engine.stream(), mlx.gpuStream() };
+    const s = mlx.engine.stream();
     const dt_arms = [_][2]mlx.mlx_dtype{
         .{ .bfloat16, .float32 }, // live --qwen-gdn 16 (bf16 state, f32 decay gate)
         .{ .bfloat16, .bfloat16 },
         .{ .float32, .float32 },
     };
-    for (streams) |s| {
+    {
         const scope = mlx.engine.enter(s);
         defer scope.end();
         const q_scale = try randArr(allocator, rnd, s, &.{}, .bfloat16, 0.1, 0.25);
@@ -2197,7 +2185,7 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
             z_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
         }
 
-        const nts: []const c_int = if (mlx.engine.isStream(s)) &.{ 512, 256 } else &.{512};
+        const nts: []const c_int = &.{ 512, 256 };
         for (nts) |nt| {
             fold_nocap_nt_override = nt;
             defer fold_nocap_nt_override = null;
@@ -2279,9 +2267,6 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
 
 test "gdn recur: stepFoldDecode + stepFoldNocap before the seal compiles zero late pipelines on 0-accepted replayState(rows=1)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2383,10 +2368,8 @@ test "gdn recur: stepFoldDecode + stepFoldNocap before the seal compiles zero la
     try testing.expectEqual(late, mlx.engine.latePipelines());
 }
 
-test "gdn decode and verify: packed [1, S, 2*Hv] ab matches split (a, b) bit for bit on MLX and Cooler" {
+test "gdn decode and verify: packed [1, S, 2*Hv] ab matches split (a, b) bit for bit on Cooler" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    defer test_support.restoreEngine(was);
 
     const g = Geometry{ .hk = 2, .hv = 4, .dk = 128, .dv = 128 };
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
@@ -2409,13 +2392,12 @@ test "gdn decode and verify: packed [1, S, 2*Hv] ab matches split (a, b) bit for
         }
     }.f;
 
-    for ([_]bool{ false, true }) |on_engine| {
-        mlx.engine.enabled = on_engine;
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
-        const scope = if (on_engine) mlx.engine.enter(s) else null;
-        defer if (scope) |sc| sc.end();
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
 
-        var prng = std.Random.DefaultPrng.init(0xab_4200 + @as(u64, @intFromBool(on_engine)));
+        var prng = std.Random.DefaultPrng.init(0xab_4201);
         const rnd = prng.random();
 
         const qkv = try randArr(rnd, &.{ 1, t, c }, .bfloat16, s);
@@ -2549,9 +2531,6 @@ test "gdn decode and verify: packed [1, S, 2*Hv] ab matches split (a, b) bit for
 test "gdn_decode direct ring writes match fresh outputs bit-for-bit across decode, verify, and step" {
     try mlx.requireGpu();
     const mlx_pages = @import("../mlx_pages.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2739,9 +2718,6 @@ test "gdn_decode direct ring writes match fresh outputs bit-for-bit across decod
 test "gdn_decode stepFoldNocapInto direct ab_out: wide (>32, >NT, >K1S_CAP) parity and unpacked safety" {
     try mlx.requireGpu();
     const mlx_pages = @import("../mlx_pages.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2861,9 +2837,6 @@ test "gdn_decode: stepFoldDecodeSlotsInto matches solo stepFoldDecode bit-for-bi
     const api = @import("../tensor/api.zig");
     try api.requireGpu();
     const s = api.stream();
-    const prev_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(prev_eng);
     const scope = api.enter(s);
     defer scope.end();
 

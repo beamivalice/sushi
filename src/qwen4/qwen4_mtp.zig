@@ -305,7 +305,7 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
     trunk_mod.ssm_cache.ssmFreeFixed(&m.entry);
     ssmFreeQsaState(&m.entry);
     m.qsa_marks.deinit();
-    if (mlx.engine.isStream(self.s)) mlx.engine.trim();
+    mlx.engine.trim();
     m.seq_offset = 0;
     m.pos_base = -1;
     if (qwen4_state.ofConst(self).plans != null) {
@@ -450,8 +450,8 @@ pub fn qwen4MtpShrinkToRows(self: *Trunk) !void {
         break :blk bs.len >= 2 and bs[1] > ps[1];
     } else true;
     if (!has_slack) return;
-    const owned_wide = if (mlx.engine.isStream(self.s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const own = blk: {
         var cut = try mlx_pages.cutBuffer(e.qsa_pooled, self.s);
         errdefer cut.deinit();
@@ -901,10 +901,8 @@ pub fn qwen4MtpForwardBatched(
         // mixed eligibility on the per-slot attention path while joining the MLP.
         const mtp_offloaded = if (qwen4_state.ofConst(self).kv_offload) |rt| rt.mtp_layer_ord != null else false;
         const mixed_offload = mtp_offloaded and mixedOffloadRows(&self.config, rows, seqs[0..rows.len]);
-        // Legacy MLX uses dynamic RoPE and multi-row projections for stacked attention.
-        // Preserve its solo head arithmetic before feeding the stream back into the next draft.
         const batch_attn = equal_seq and rows.len > 1 and !mixed_offload and
-            mlx.engine.isStream(self.s) and @import("../nax_gate.zig").verifyQmmNaxAvailable();
+            @import("../nax_gate.zig").verifyQmmNaxAvailable();
 
         var fused_mixer_h: mlx.mlx_array = .{ .ctx = null };
         defer if (fused_mixer_h.ctx != null) {
@@ -1357,13 +1355,11 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
     // The ONE env read: the built head carries its width from here on.
     var rc = (try mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.rerankCoarseBits())) orelse return false;
     errdefer rc.deinit();
-    if (mlx.engine.isStream(self.s)) {
-        try model_weights.ownInPlace(rc.q.w);
-        try model_weights.ownInPlace(rc.q.s);
-        try model_weights.ownInPlace(rc.q.b);
-        mlx.engine.close();
-        mlx.engine.trim();
-    }
+    try model_weights.ownInPlace(rc.q.w);
+    try model_weights.ownInPlace(rc.q.s);
+    try model_weights.ownInPlace(rc.q.b);
+    mlx.engine.close();
+    mlx.engine.trim();
     m.rerank = rc;
     const bytes = mtp_mod.rerankCoarseBytes(rc.rows, @intCast(self.config.hidden_size), rc.bits);
     const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));

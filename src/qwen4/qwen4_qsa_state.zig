@@ -546,8 +546,8 @@ pub fn sliceExtraKvToPos(
         try mlx.check(mlx.mlx_array_set(&vo, v_arr));
         return .{ .k = ko, .v = vo };
     }
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const keep_i: c_int = @intCast(keep_pos);
     var ks = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ks);
@@ -618,8 +618,8 @@ pub fn splitExtraKvForDisk(
     const vsh = mlx.getShape(v_arr);
     if (mlx.mlx_array_dtype(k_arr) != mlx.mlx_array_dtype(v_arr)) return error.MlxError;
     if (ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh)) return error.MlxError;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const perm = [_]c_int{ 0, 2, 1, 3 };
     var kt = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(kt);
@@ -731,8 +731,8 @@ pub fn packExtraKvFromDisk(
     const vsh = mlx.getShape(xv);
     if (ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh)) return error.DiskCacheCorruptSsm;
     for (ksh) |d| if (d <= 0) return error.DiskCacheCorruptSsm;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const perm = [_]c_int{ 0, 2, 1, 3 };
     var kt = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(kt);
@@ -753,8 +753,8 @@ fn packQuantKvSide(
     keep_pos: usize,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const e_cnt: u32 = @intCast(entries.len);
     const first_arr = if (is_keys) entries[0].keys.array else entries[0].values.array;
     const first_sc = if (is_keys) entries[0].keys_scales.array else entries[0].values_scales.array;
@@ -1011,8 +1011,8 @@ fn unpackLoopGdnBlob(le: *LoopLayerExtra, blob: mlx.mlx_array, s: mlx.mlx_stream
 /// so both RAM `HotPrefixCache` and SSD `DiskTier` persist & restore looped state losslessly.
 pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCacheEntry, s: mlx.mlx_stream) !void {
     if (cp.layers.len != entries.len) return error.SsmCheckpointLayerMismatch;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     var any = false;
     for (cp.layers, entries) |*dst, *src| {
         const le = loopExtraOfConst(src) orelse continue;
@@ -1158,8 +1158,8 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
     const has_pending = le.pending_a.ctx != null and le.pending_b.ctx != null;
     const has_stacked_qsa = le.extra_kv != null and entryHasStackedLoopQsa(entry, le.extra_ssm.len);
     if (!has_pending and !has_blob and !has_stacked_qsa) return;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
 
     if (has_blob) {
         defer le.clearPending();
@@ -1539,7 +1539,7 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
             const ratio = @max(entry.qsa_ratio, 1);
             if (entry.aux_state.ctx == null) {
                 if (keep < 0 or keep > hist or @mod(keep, ratio) != 0) return error.QsaRollbackBeyondRing;
-                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
                     core.setRefusal("qsa.rollbackQsaAux: fallback pooled materialization refused during an active arena execution");
                     return error.FixedBlocksHeld;
                 }
@@ -1558,7 +1558,7 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
                 if (keep < 0 or drop_tail < 0 or drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
                 const new_held = ks[1] - drop_tail;
                 if (new_held < @mod(keep, ratio)) return error.QsaRollbackBeyondRing;
-                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
                     core.setRefusal("qsa.rollbackQsaAux: fallback aux materialization refused during an active arena execution");
                     return error.FixedBlocksHeld;
                 }
@@ -1805,8 +1805,8 @@ fn verifyQsaRestoreBase(entry: *SSMCacheEntry, saved: *VerifyQsaSaved, s: mlx.ml
             entry.qsa_pooled = .{ .ctx = null };
             acc.pooled_blocks = 0;
             if (rb.blocks > 0 and acc.pooled_buf.array.ctx != null and mlx.getShape(acc.pooled_buf.array)[1] >= rb.blocks) {
-                const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-                defer if (owned) |w| w.end();
+                const owned = mlx.engine.widePhase();
+                defer owned.end();
                 const sh = mlx.getShape(acc.pooled_buf.array);
                 var view = mlx.mlx_array_new();
                 if (mlx.mlx_slice(&view, acc.pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ sh[0], rb.blocks, sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s) == 0) {
@@ -1933,7 +1933,7 @@ pub fn truncatePooled(pooled: *mlx.mlx_array, keep_rows: c_int, ratio: c_int, s:
 /// half of `capBufAppend`, done once. A tight seed made the next append grow (two full passes
 /// over the prefix, ~81 ms at 393k). Byte-identical to the pair it replaces.
 pub fn seedCapBuf(s: mlx.mlx_stream, src: mlx.mlx_array, axis: usize, reserve: usize) !mlx_pages.InPlace {
-    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
         core.setRefusal("qsa.seedCapBuf: capacity buffer allocation refused during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -1947,7 +1947,7 @@ pub fn seedCapBuf(s: mlx.mlx_stream, src: mlx.mlx_array, axis: usize, reserve: u
         shape[i] = d;
         stop[i] = d;
     }
-    shape[axis] = @intCast(pagedAxis(s, src, axis, @max(reserve, held)));
+    shape[axis] = @intCast(@max(reserve, held));
     if (shape[axis] == sh[axis]) return mlx_pages.InPlace.adopt(try materializedOwnedCopy(s, src), .paged);
     const start = [_]c_int{ 0, 0, 0, 0 };
     var grown = try mlx_pages.inPlaceBuffer(shape[0..nd], mlx.mlx_array_dtype(src), s);
@@ -1960,22 +1960,10 @@ pub fn seedCapBuf(s: mlx.mlx_stream, src: mlx.mlx_array, axis: usize, reserve: u
     return kept;
 }
 
-/// A capacity buffer's length along `axis` on MLX: on its page grid (`mlx_pages`), so every append into it writes in
-/// place. The engine of our own appends in place at any size.
-fn pagedAxis(s: mlx.mlx_stream, like: mlx.mlx_array, axis: usize, len: usize) usize {
-    if (mlx.engine.isStream(s)) return len;
-    const sh = mlx.getShape(like);
-    var row_bytes: u64 = mlx.mlx_array_itemsize(like);
-    for (sh, 0..) |d, i| {
-        if (i != axis) row_bytes *= @intCast(d);
-    }
-    return @intCast(mlx_pages.pagedCount(len, row_bytes));
-}
-
-/// Replaces `buf`, which holds `count` rows along `axis`, by a buffer of `new_cap` rows (on MLX's page grid) that has those rows
+/// Replaces `buf`, which holds `count` rows along `axis`, by a buffer of `new_cap` rows that has those rows
 /// at its front: the shape and dtype of `like` (a chunk that is appended, or `buf` itself) give its other dimensions.
 pub fn growCapBuf(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, count: c_int, axis: usize, like: mlx.mlx_array, new_cap: usize) !void {
-    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
         core.setRefusal("qsa.growCapBuf: capacity buffer growth refused during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -1989,7 +1977,7 @@ pub fn growCapBuf(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, count: c_int, axis
         shape[i] = d;
         stop[i] = d;
     }
-    shape[axis] = @intCast(pagedAxis(s, like, axis, new_cap));
+    shape[axis] = @intCast(new_cap);
     var grown = try mlx_pages.inPlaceBuffer(shape[0..nd], dtype, s);
     errdefer grown.deinit();
     if (buf.array.ctx != null) {
@@ -2020,7 +2008,7 @@ pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_a
 
     const cap: usize = if (buf.array.ctx != null) @intCast(mlx.getShape(buf.array)[axis]) else 0;
     const plan = qsaKeyAppendPlan(@intCast(count.*), cap, @intCast(add), hold, ratio);
-    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
         if (plan.new_cap != cap or buf.array.ctx == null or !mlx.engine.isOurs(buf.array)) {
             core.setRefusal("qsa.capBufAppend: capacity buffer missing or undersized during an active arena execution");
             return error.FixedBlocksHeld;
@@ -2288,7 +2276,7 @@ pub fn qsaScoreBank(self: *Trunk, entry: *SSMCacheEntry, batch: c_int, nb: c_int
         break :blk mlx.mlx_array_dtype(arr) == .float32 and ash.len == 4 and ash[0] == batch and ash[1] == 1 and ash[2] == idx_hd and ash[3] >= nb;
     } else false;
     if (!keep_buf) {
-        if (mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
             core.setRefusal("qsa.qsaScoreBank: score buffer missing or undersized during an active arena execution");
             return error.FixedBlocksHeld;
         }
@@ -2338,7 +2326,7 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
             return mlx.mlx_array_dtype(arr) == .bfloat16 and ash.len == 3 and ash[0] == b and ash[1] >= QSA_RING_ROWS and ash[2] == hd and buf.writable(stream);
         }
     }.ok;
-    const arena_on = mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive();
+    const arena_on = @import("../tensor/plan/plan_api.zig").arenaActive();
     if (arena_on) {
         const primary_ok = is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.soleWithView(acc.key_buf.array, entry.aux_state);
         const alt_ok = !primary_ok and is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_alt.array) and try mlx.engine.sole(acc.key_alt.array);
@@ -2351,14 +2339,14 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
     entry.aux_state = .{ .ctx = null };
     acc.key_rows = 0;
     // If `key_buf` is missing/mismatched or shared by an external snapshot/rollback, flip to `key_alt` before writing in-place.
-    if (mlx.engine.isStream(s)) {
+    {
         const key_ready = is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.sole(acc.key_buf.array);
         if (!key_ready and is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and (!mlx.engine.isOurs(acc.key_alt.array) or try mlx.engine.sole(acc.key_alt.array))) {
             std.mem.swap(mlx_pages.InPlace, &acc.key_buf, &acc.key_alt);
         }
     }
     const keep_fixed = @import("../tensor/plan/plan_api.zig").current().mode != .off or
-        (mlx.engine.isStream(s) and @import("../tensor/core.zig").poolGate() != .open);
+        @import("../tensor/core.zig").poolGate() != .open;
     const reuse_ring = is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and
         (keep_fixed or !(fresh and n == rows and rows == QSA_RING_ROWS));
     if (reuse_ring) {
@@ -2415,8 +2403,8 @@ const scatter_name = blk: {
 };
 const scatter_spec = api.kernel_mod.Precompiled{ .fn_name = &scatter_name };
 
-pub fn warmScatter(s: mlx.mlx_stream) !void {
-    if (mlx.engine.isStream(s) and !mlx.engine.sealed()) _ = try api.kernel_mod.precompiledPipeline(scatter_spec);
+pub fn warmScatter(_: mlx.mlx_stream) !void {
+    if (!mlx.engine.sealed()) _ = try api.kernel_mod.precompiledPipeline(scatter_spec);
 }
 
 const Scatter = struct {
@@ -2484,7 +2472,7 @@ pub fn scatterHistory(self: *Trunk, entries: []const *SSMCacheEntry, chunks: []c
     defer for (views) |v| if (v.ctx != null) api.free(v);
     var ends: [8]c_int = undefined;
     if (entries.len < 2 or entries.len > 8 or entries.len != chunks.len or
-        entries.len != offsets.len or !mlx.engine.isStream(self.s)) return false;
+        entries.len != offsets.len) return false;
     const first = mlx.getShape(chunks[0]);
     if (first.len != 3 or (first[2] != 128 and first[2] != 256)) return false;
     const width = first[2];
@@ -2525,7 +2513,7 @@ pub fn scatterHistory(self: *Trunk, entries: []const *SSMCacheEntry, chunks: []c
 // Only the steady-state dense case. Growth, shared restores and sliding caches
 // retain KVCache.updateDense's allocation, copy and compaction rules.
 pub fn scatterDense(s: mlx.mlx_stream, caches: []const *KVCache, layer: u32, k: api.Arr, v: api.Arr) !bool {
-    if (caches.len < 2 or caches.len > 8 or !mlx.engine.isStream(s) or caches[0].config.scheme != .off) return false;
+    if (caches.len < 2 or caches.len > 8 or caches[0].config.scheme != .off) return false;
     const sh = mlx.getShape(k);
     if (sh.len != 4 or sh[0] != caches.len or sh[1] != 2 or sh[2] <= 0 or sh[2] > 16 or sh[3] != 256 or !std.mem.eql(c_int, sh, mlx.getShape(v)) or
         !scatterSource(k) or !scatterSource(v)) return false;
@@ -2588,7 +2576,7 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
                 acc.key_rows = 0;
             }
         } else {
-            if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
                 core.setRefusal("qsa.qsaAppendKeys: raw key ring missing or mismatched during an active arena execution");
                 return error.FixedBlocksHeld;
             }
@@ -2607,7 +2595,7 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
     if (add >= QSA_RING_ROWS or acc.key_buf.array.ctx == null) {
         try qsaInstallRing(self, entry, k_raw, s, false);
     } else if (held + add <= QSA_RING_ROWS) {
-        if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
             const ksh = mlx.getShape(k_raw);
             const primary_sole = mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.soleWithView(acc.key_buf.array, entry.aux_state);
             const alt_ok = !primary_sole and acc.key_alt.array.ctx != null and blk: {
@@ -2623,7 +2611,7 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
         if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
         entry.aux_state = .{ .ctx = null };
         acc.key_rows = 0;
-        if (mlx.engine.isStream(s) and acc.key_buf.array.ctx != null and mlx.engine.isOurs(acc.key_buf.array) and !(try mlx.engine.sole(acc.key_buf.array)) and acc.key_alt.array.ctx != null) {
+        if (acc.key_buf.array.ctx != null and mlx.engine.isOurs(acc.key_buf.array) and !(try mlx.engine.sole(acc.key_buf.array)) and acc.key_alt.array.ctx != null) {
             if (held > 0) {
                 const ash = mlx.getShape(acc.key_buf.array);
                 var old_head = mlx.mlx_array_new();
@@ -2690,13 +2678,13 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                 var p_keep = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(p_keep);
                 try mlx.check(mlx.mlx_slice(&p_keep, entry.qsa_pooled, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ nsh[0], nb_cached, nsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-                if (mlx.engine.isStream(s) and mlx.engine.isOurs(acc.pooled_buf.array) and !(try mlx.engine.sole(acc.pooled_buf.array)) and acc.pooled_alt.array.ctx != null) {
+                if (mlx.engine.isOurs(acc.pooled_buf.array) and !(try mlx.engine.sole(acc.pooled_buf.array)) and acc.pooled_alt.array.ctx != null) {
                     const a_sh = mlx.getShape(acc.pooled_alt.array);
                     if (mlx.mlx_array_dtype(acc.pooled_alt.array) == mlx.mlx_array_dtype(new3) and a_sh.len == 3 and a_sh[0] == nsh[0] and a_sh[1] >= total and a_sh[2] == nsh[2] and (!mlx.engine.isOurs(acc.pooled_alt.array) or try mlx.engine.sole(acc.pooled_alt.array))) {
                         std.mem.swap(mlx_pages.InPlace, &acc.pooled_buf, &acc.pooled_alt);
                     }
                 }
-                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
                     if (!mlx.engine.isOurs(acc.pooled_buf.array) or !(try mlx.engine.sole(acc.pooled_buf.array))) {
                         core.setRefusal("qsa.qsaAppendPooled: pooled buffer is held by another live view during an active arena execution");
                         return error.FixedBlocksHeld;
@@ -2724,7 +2712,7 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                 acc.pooled_blocks = 0;
             }
         } else {
-            if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
                 core.setRefusal("qsa.qsaAppendPooled: pooled buffer missing or undersized during an active arena execution");
                 return error.FixedBlocksHeld;
             }
@@ -2743,7 +2731,7 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
     }
     // One row per completed block of `ratio` tokens.
     const ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
-    if (mlx.engine.isStream(s) and acc.pooled_buf.array.ctx != null) {
+    if (acc.pooled_buf.array.ctx != null) {
         const need_swap = mlx.engine.isOurs(acc.pooled_buf.array) and !(try mlx.engine.soleWithView(acc.pooled_buf.array, entry.qsa_pooled));
         if (need_swap and acc.pooled_alt.array.ctx != null and (!mlx.engine.isOurs(acc.pooled_alt.array) or try mlx.engine.sole(acc.pooled_alt.array))) {
             const nsh = mlx.getShape(new3);
@@ -2884,8 +2872,8 @@ pub fn qsaPooledCapacity(entries: ?[]const SSMCacheEntry) usize {
 /// and every layer's old buffer was alive beside its new one until the step ran: the whole history twice, unbilled. The
 /// capacity is the one `capBufAppend` would take (`qsaKeyAppendPlan`), so the forward finds it grown and appends in place.
 pub fn growQsaHistoryAhead(entries: ?[]SSMCacheEntry, rows: usize, s: mlx.mlx_stream) !void {
-    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned) |w| w.end();
+    const owned = mlx.engine.widePhase();
+    defer owned.end();
     for (entries orelse return) |*e| {
         const hold = qsaHold(e) orelse continue;
         const acc = e.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable) orelse continue;
@@ -2911,12 +2899,7 @@ fn growCapBufAhead(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_ar
     qsa_cap_buf_allocs += 1;
     try growCapBuf(s, buf, count, axis, buf.array, plan.new_cap);
     try mlx.check(mlx.mlx_array_eval(buf.array));
-    if (mlx.engine.isStream(s)) {
-        mlx.engine.trim();
-    } else {
-        try mlx.check(mlx.mlx_synchronize(s));
-        _ = mlx.mlx_clear_cache();
-    }
+    mlx.engine.trim();
     const sh = mlx.getShape(buf.array);
     var start = [_]c_int{ 0, 0, 0, 0 };
     var stop = [_]c_int{ 0, 0, 0, 0 };
@@ -3028,7 +3011,7 @@ pub fn qsaPrepareResliceToKeep(entry: *const SSMCacheEntry, keep: c_int, s: mlx.
 }
 
 /// Infallible commit phase of `qsaResliceToKeep`.
-pub fn qsaCommitReslice(entry: *SSMCacheEntry, prep: PreparedQsaReslice, s: mlx.mlx_stream) void {
+pub fn qsaCommitReslice(entry: *SSMCacheEntry, prep: PreparedQsaReslice, _: mlx.mlx_stream) void {
     const acc = qsaAccel(entry);
     if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
     entry.aux_state = prep.new_aux;
@@ -3041,10 +3024,6 @@ pub fn qsaCommitReslice(entry: *SSMCacheEntry, prep: PreparedQsaReslice, s: mlx.
     acc.pooled_blocks = prep.new_pooled_blocks;
     if (acc.score_bank.ctx != null) _ = mlx.mlx_array_free(acc.score_bank);
     acc.score_bank = .{ .ctx = null };
-    if (!mlx.engine.isStream(s)) {
-        acc.score_buf.deinit();
-        acc.score_buf = .none;
-    }
     acc.score_blocks = 0;
 }
 
@@ -3449,8 +3428,8 @@ fn qsaPooledBufferHoldsPast(src: *const SSMCacheEntry, keep: c_int) bool {
 }
 
 fn attachQsaHistoryToLatestMode(cps: []SSMCheckpoint, live: []const SSMCacheEntry, s: mlx.mlx_stream, mode: QsaAttachMode) !void {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     if (cps.len == 0) return;
     const cp = &cps[cps.len - 1];
     if (cp.layers.len != live.len) return error.SsmCheckpointLayerMismatch;
@@ -3627,8 +3606,8 @@ pub fn entriesHaveQsaHistory(entries: []const SSMCacheEntry) bool {
 /// source is a transient such as the SSD tier's overlay.
 pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint, pos: usize, s: mlx.mlx_stream, materialize: bool) !void {
     if (entries.len != src_cp.layers.len) return error.SsmCheckpointLayerMismatch;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const keep: c_int = @intCast(pos);
     for (entries, src_cp.layers) |*dst, src| {
         const has_qsa_hist = snapshotHasQsaHistory(&src);
@@ -3831,8 +3810,8 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
 /// capture, which is what the keep-own arm relies on when the source cannot supply them.
 pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpoint, pos: usize, s: mlx.mlx_stream) !void {
     if (dst.layers.len != src.layers.len) return error.SsmCheckpointLayerMismatch;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
 
     // Stage all replacements without mutating `dst` until every layer slice and `mlx_eval`
     // succeeds, so any failure leaves `dst` (including pre-existing `pos % ratio` raw-key
@@ -4189,9 +4168,6 @@ test "qsa raw-key ring: a fresh layer's first rows under the ring's size hold th
 test "qsa raw-key ring: on the engine a decode row appended to a full ring is one dispatch and keeps the newest rows" {
     try mlx.requireGpu();
     const t = std.testing;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -5772,9 +5748,6 @@ test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure a
     // Case 1: Cooler stream, 2 QSA layers with reservation slack; layer 2 fails with PoolOverBudget.
     // Every layer's pooled bank on the checkpoint must be dropped so `checkpointHasQsaPooled` is false.
     {
-        const was_enabled = mlx.engine.enabled;
-        mlx.engine.enabled = true;
-        defer test_support.restoreEngine(was_enabled);
         const s = mlx.engine.stream();
         var t: Trunk = undefined;
         t.s = s;
@@ -6123,9 +6096,6 @@ test "R2L-01: sliceQsaHistoryOntoCheckpoint preserves core QSA qsa_pooled when l
 test "lendQsaHistoryToLatest borrows reserved Cooler pooled bank zero-copy past QSA_HANDOFF_MAX_SLACK_ROWS" {
     try mlx.requireGpu();
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = mlx.engine.widePhase();
@@ -7034,9 +7004,6 @@ test "applyQsaHistoryAt and unpackPendingLoopExtra clear stale score_bank and ex
 
 test "qsa scatter shifts full rings and appends strided rows in one dispatch" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const scope = mlx.engine.enter(mlx.engine.stream());
     defer scope.end();
     var host: [8 * 2 * 256]u16 = undefined;
@@ -7073,9 +7040,6 @@ test "qsa scatter shifts full rings and appends strided rows in one dispatch" {
 
 test "qsa scatter publishes raw and pooled views and declines shared snapshots" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -7114,9 +7078,6 @@ test "qsa scatter publishes raw and pooled views and declines shared snapshots" 
 
 test "qsa scatter writes both dense KV heads for eight slots with different offsets" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

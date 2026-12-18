@@ -866,15 +866,11 @@ test "wide verify probes cover full and partial tiles within joined and slot cap
     for (wideVerifyProbes(15, 128, 16)) |probe| try std.testing.expect(probe == null);
 }
 
-test "joinedMaxRows gates 64 on NAX Cooler, 32 on SIMD Cooler, and 16 on legacy MLX" {
+test "joinedMaxRows gates 64 on NAX Cooler and 32 on SIMD Cooler" {
     try mlx.requireGpu();
     const t = std.testing;
     const device = @import("sushi_device");
     const test_support = @import("../test_support.zig");
-    try t.expectEqual(qwen4_common.MLX_JOINED_MAX_ROWS, qwen4_common.joinedMaxRows(mlx.gpuStream()));
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -1164,8 +1160,6 @@ const DryWarmSession = struct {
 };
 
 fn dryWarmEligible(xfm: *Trunk) ?*Plans {
-    if (!@import("../cooler_side.zig").onEngine(&xfm.config)) return null;
-    if (!mlx.engine.isStream(xfm.s)) return null;
     const p = qwen4_state.ofConst(xfm).plans orelse qwen4_state.ofConst(xfm).recorded orelse return null;
     if (core.isSealed() or @import("../tp.zig").on()) return null;
     if (xfm.moe_layers == null) return null;
@@ -3760,19 +3754,18 @@ test "qwen4 plan: coveringWarmWideWidths deduplicates QSA/GEMM/beside/cliff widt
     try t.expectEqualSlices(usize, &.{}, tiny);
 }
 
-test "qwen4 plan: makeWarmPipelines, warmTrunkDry, and warmSpecVerifyDry decline MLX, unplanned, and sealed trunks cleanly" {
+test "qwen4 plan: makeWarmPipelines, warmTrunkDry, and warmSpecVerifyDry decline unplanned and sealed trunks cleanly" {
     const t = std.testing;
     var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
     const dry_before = core.dry_makes;
 
-    // 1. Default MLX / unplanned trunk declines cleanly and leaves core.dry_makes untouched.
+    // 1. Unplanned trunk declines cleanly and leaves core.dry_makes untouched.
     try t.expectEqual(false, try makeWarmPipelines(&xfm, 512, 0));
     try t.expectEqual(false, try warmTrunkDry(&xfm, KVQuantConfig.engine_default));
     try t.expectEqual(false, try warmSpecVerifyDry(&xfm, 4, KVQuantConfig.engine_default));
     try t.expectEqual(dry_before, core.dry_makes);
 
     // 2. Cooler config with plans but sealed engine declines cleanly.
-    @import("../cooler_side.zig").forTest(&xfm.config, true);
     var dummy_plan: Plans = .{ .gpa = t.allocator, .reach = 512, .kv = KVQuantConfig.engine_default };
     qwen4_state.of(&xfm).plans = &dummy_plan;
     const sealed_before = core.sealed;
@@ -3899,12 +3892,8 @@ test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth pea
     const device = @import("sushi_device");
     const arch_meta = @import("../arch/meta.zig");
     const lw_mod = @import("../layer_weights.zig");
-    const test_support = @import("../test_support.zig");
     const qsa_select = @import("qwen4_qsa_select.zig");
 
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(eng_was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3957,7 +3946,6 @@ test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth pea
         .indexer_budget = 2048,
         .indexer_compress_ratio = 4,
     };
-    @import("../cooler_side.zig").forTest(&xfm.config, true);
 
     var owned: [40]Arr = undefined;
     var n_owned: usize = 0;

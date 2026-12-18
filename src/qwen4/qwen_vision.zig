@@ -168,12 +168,10 @@ const Load = struct {
             return;
         }
         q.* = try common.requantize(w.*, group, self.s);
-        if (mlx.engine.isStream(self.s)) {
-            if (q.*) |*lin| {
-                try model_weights.ownInPlace(lin.w);
-                try model_weights.ownInPlace(lin.scales);
-                try model_weights.ownInPlace(lin.biases);
-            }
+        if (q.*) |*lin| {
+            try model_weights.ownInPlace(lin.w);
+            try model_weights.ownInPlace(lin.scales);
+            try model_weights.ownInPlace(lin.biases);
         }
         _ = mlx.mlx_array_free(weights.take(key).?);
         w.* = .{ .ctx = null };
@@ -281,7 +279,7 @@ pub const QwenVision = struct {
                     try mlx.check(mlx.mlx_reshape(&patch_w, transposed, &flat_shape, 2, s));
                     // The flattened copy replaces the stored weight, which the resident bill names once.
                     try mlx.check(mlx.mlx_array_eval(patch_w));
-                    if (mlx.engine.isStream(s)) try @import("../model_weights.zig").ownInPlace(patch_w);
+                    try @import("../model_weights.zig").ownInPlace(patch_w);
                     if (weights.take(fmtKey(&kbuf, prefix, "patch_embed.proj.weight"))) |stored| _ = mlx.mlx_array_free(stored);
                 },
                 // Already [out, C, kT, ps, ps] — flatten as-is.
@@ -1560,8 +1558,7 @@ test "qwen encodeScratchBytes covers each measured peak by >= 25% without the N^
 }
 
 test "qwen vision: on Sushi Cooler a 1536^2 image's encode bills a chunk of query rows' score sheets, never N^2" {
-    var cfg = servedTowerConfig(27, 1152, 16, 4304, 2560, 2304);
-    @import("../cooler_side.zig").forTest(&cfg, true);
+    const cfg = servedTowerConfig(27, 1152, 16, 4304, 2560, 2304);
     const n: u64 = 96 * 96;
     // Two sheets of one query chunk, [heads, rows, N] f32; the block's rows, 28 bytes a hidden channel a patch (bf16
     // residual, norm, qkv, roped q and k and chunk outputs; f32 q, k and v), within 32 at the pool's classes; and the
@@ -1890,9 +1887,6 @@ test "qwen vision: the requantized tower stays within bf16's drift of the bf16 t
 test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing of MLX" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     for ([_]bool{ true, false }) |quantize| {
         var we = try tinyTower();
         defer we.deinit();
@@ -1900,8 +1894,7 @@ test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing
         cfg.model_type = "qwen4_exp";
         cfg.expert_layout = .exl3_k4;
         cfg.expert_quant_codebook = .spec1;
-        cfg.cooler.for_test = true;
-        var on_engine = try QwenVision.initWith(a, cfg, &we, quantize);
+            var on_engine = try QwenVision.initWith(a, cfg, &we, quantize);
         defer on_engine.deinit();
         try std.testing.expect(on_engine.ownStream() != null);
         for ([_][2]u32{ .{ 4, 4 }, .{ 8, 6 } }) |grid| {
@@ -1926,9 +1919,6 @@ test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing
 test "qwen vision: an encode on the engine, image or video, refused at a checked call or a pool buffer fails, frees each array once and leaves the pool as it was" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     defer mlx.fault.disarm();
     defer mlx.engine.fault.disarm();
     const core = @import("../tensor/core.zig");
@@ -1966,7 +1956,6 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
     cfg.model_type = "qwen4_exp";
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cfg.cooler.for_test = true;
     var tower = try QwenVision.initWith(a, cfg, &w, true);
     defer tower.deinit();
     defer mlx.engine.fault.sites = .{};
@@ -2052,9 +2041,6 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
 test "qwen vision: a tower load on the engine refused at a checked call or a pool buffer, or missing a tensor, leaves the pool as it was" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     defer mlx.fault.disarm();
     defer mlx.engine.fault.disarm();
     const inUse = struct {
@@ -2068,7 +2054,6 @@ test "qwen vision: a tower load on the engine refused at a checked call or a poo
     cfg.model_type = "qwen4_exp";
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cfg.cooler.for_test = true;
     for ([_]bool{ false, true }) |pool| {
         // One clean load records the site of every checked call, or pool ask; each site is refused at its first.
         var points: std.ArrayList(u64) = .empty;
@@ -2127,11 +2112,7 @@ test "qwen vision: a tower load on the engine refused at a checked call or a poo
 test "qwen vision: on the engine an encode's bill is what the pool keeps for it at the served widths, and the margin" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    var cfg = servedTowerConfig(2, 1152, 16, 4304, 2560, 2304);
-    @import("../cooler_side.zig").forTest(&cfg, true);
+    const cfg = servedTowerConfig(2, 1152, 16, 4304, 2560, 2304);
     var w = try servedTower(cfg);
     defer w.deinit();
     var tower = try QwenVision.init(a, cfg, &w);
@@ -2163,11 +2144,7 @@ test "qwen vision: on the engine an encode's bill is what the pool keeps for it 
 test "qwen vision: a Cooler load's tower warms before the seal, so images and videos of any grid compile nothing inside a request" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    var cfg = servedTowerConfig(1, 1152, 16, 4304, 2560, 2304);
-    @import("../cooler_side.zig").forTest(&cfg, true);
+    const cfg = servedTowerConfig(1, 1152, 16, 4304, 2560, 2304);
     var w = try servedTower(cfg);
     defer w.deinit();
     var tower = try @import("qwen4_media.zig").initTower(a, cfg, &w);
@@ -2333,27 +2310,23 @@ fn dropWhole(sheet: *mlx.mlx_array) void {
     sheet.* = .{ .ctx = null };
 }
 
-test "qwen vision: attention by chunks of query rows gives the whole-sheet attention's bytes, and so the tower's, on MLX and the engine" {
+test "qwen vision: attention by chunks of query rows gives the whole-sheet attention's bytes, and so the tower's, on the engine" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
-    for ([_]bool{ false, true }) |on_engine| {
+    {
         var w = try tinyTower();
         defer w.deinit();
         var cfg = tinyConfig();
         cfg.model_type = "qwen4_exp";
         cfg.expert_layout = .exl3_k4;
         cfg.expert_quant_codebook = .spec1;
-        cfg.cooler.for_test = on_engine;
         var tower = try QwenVision.init(a, cfg, &w);
         defer tower.deinit();
         // Three whole chunks; two and a ragged one.
         for ([_][2]u32{ .{ 8, 6 }, .{ 4, 10 } }) |grid| {
             const n: c_int = @intCast(grid[0] * grid[1]);
-            const run: ?mlx.engine.Makers = if (on_engine) mlx.engine.makers(true) else null;
-            defer if (run) |made| made.end();
+            const run = mlx.engine.makers(true);
+            defer run.end();
             const patches = try servedPatches(@intCast(n), grid[1]);
             defer _ = mlx.mlx_array_free(patches);
             const rope = try tower.buildVisionRope(grid[0], grid[1]);
@@ -2391,11 +2364,7 @@ fn expectSameBytes(want: mlx.mlx_array, got: mlx.mlx_array) !void {
 test "a Qwen encode on the engine admitted at its bill, with a request's rest of free buffers in the pool, holds no more than in use and the bill" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    var cfg = servedTowerConfig(2, 1152, 16, 4304, 2560, 2304);
-    @import("../cooler_side.zig").forTest(&cfg, true);
+    const cfg = servedTowerConfig(2, 1152, 16, 4304, 2560, 2304);
     var w = try servedTower(cfg);
     defer w.deinit();
     var tower = try QwenVision.init(a, cfg, &w);
@@ -2455,9 +2424,6 @@ test "a Qwen encode on the engine admitted at its bill, with a request's rest of
 test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when encoding past Layout.keep" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const core = @import("../tensor/core.zig");
     const encode_plan = @import("qwen4_encode_plan.zig");
     const qwen4_plan = @import("qwen4_plan_exec.zig");
@@ -2469,7 +2435,6 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     cfg.model_type = "qwen4_exp";
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cfg.cooler.for_test = true;
     var tower = try QwenVision.initWith(a, cfg, &we, false);
     defer tower.deinit();
 

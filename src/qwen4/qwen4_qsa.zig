@@ -268,7 +268,7 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
     var any = false;
     var any_blocks = false;
     const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
-    const scatter = N >= 2 and N <= 8 and seq_len < qwen4_qsa_state.QSA_RING_ROWS and mlx.engine.isStream(self.s) and mlx.engine.isOurs(qk);
+    const scatter = N >= 2 and N <= 8 and seq_len < qwen4_qsa_state.QSA_RING_ROWS and mlx.engine.isOurs(qk);
     var rows: [8]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (rows) |row| {
         if (row.ctx != null) _ = mlx.mlx_array_free(row);
@@ -701,7 +701,7 @@ pub fn qsaSelectMaskOps(
         }
         var falses = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(falses);
-        try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&falses, &[_]c_int{ batch, seq_len, nb }, .bool_) else mlx.mlx_zeros(&falses, &[_]c_int{ batch, seq_len, nb }, 3, .bool_, s));
+        try mlx.check(mlx.engine.zerosOnGpu(&falses, &[_]c_int{ batch, seq_len, nb }, .bool_));
         const true_v = try mlx.newBool(true);
         defer _ = mlx.mlx_array_free(true_v);
         var picked = mlx.mlx_array_new();
@@ -1081,9 +1081,6 @@ test "qsaAdaptiveNsplit disables width-dependent split-K for MTP, DFlash2, and a
 
 test "qsa scatter batched decode matches solo history across a pool boundary" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

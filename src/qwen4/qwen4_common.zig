@@ -29,14 +29,12 @@ const scalarOf = trunk_mod.scalarOf;
 const verifyJoinedProjection = trunk_mod.verifyJoinedProjection;
 
 /// Maximum summed decode/verify tokens eligible for joined projections and a single joined lm_head projection
-/// on Sushi Cooler (64 on M5 NAX, 32 on SIMD). Legacy MLX (`--qwen-mlx-engine`) stays capped at `MLX_JOINED_MAX_ROWS` (16).
+/// on Sushi Cooler (64 on M5 NAX, 32 on SIMD).
 pub const JOIN_LMHEAD_MAX_ROWS: c_int = 64;
 pub const SIMD_JOINED_MAX_ROWS: c_int = 32;
-pub const MLX_JOINED_MAX_ROWS: c_int = 16;
 
-/// Joined-row ceiling for `s`: 64 on NAX Cooler, 32 on SIMD Cooler, 16 on legacy MLX.
-pub inline fn joinedMaxRows(s: mlx.mlx_stream) c_int {
-    if (!mlx.engine.isStream(s)) return MLX_JOINED_MAX_ROWS;
+/// Joined-row ceiling on Sushi Cooler: 64 on NAX, 32 on SIMD.
+pub inline fn joinedMaxRows(_: mlx.mlx_stream) c_int {
     return if (sushi_exl3.device.current().has(.matrix_g17)) JOIN_LMHEAD_MAX_ROWS else SIMD_JOINED_MAX_ROWS;
 }
 
@@ -53,8 +51,6 @@ pub var mtp_verify_attn_output_calls: u64 = 0;
 pub var mtp_verify_lmhead_rows_calls: u64 = 0;
 /// Joined row groups whose trellis projections ran as one launch over every row.
 pub var trellis_rows_joined: u64 = 0;
-pub var mtp_verify_hc_prepared_active = false;
-pub var mtp_verify_hc_prepared_calls: u64 = 0;
 pub var qwen4_rows_logged: bool = false;
 pub var verify_fault_after_ple_row: ?usize = null;
 pub var qwen4_batched_ladder_engaged = false;

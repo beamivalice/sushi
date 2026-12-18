@@ -602,7 +602,7 @@ fn keepInFixedMatrix(
     s: mlx.mlx_stream,
 ) !void {
     if (arr.ctx == null) return;
-    if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
+    if (!mlx.engine.isOurs(arr.*)) return;
     const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
     const dt = mlx.mlx_array_dtype(arr.*);
     const sealed = core.poolGate() != .open or plan.arenaActive();
@@ -692,7 +692,7 @@ pub fn keepInFixedOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream)
 pub fn keepCaptureLayer(xfm: *Trunk, p: *Plans, arr: *Arr) !void {
     if (arr.ctx == null) return;
     const s = xfm.s;
-    if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
+    if (!mlx.engine.isOurs(arr.*)) return;
     const dt = mlx.mlx_array_dtype(arr.*);
     if (dt != .bfloat16) {
         try keepGlue(xfm, arr);
@@ -728,7 +728,7 @@ pub fn keepCaptureLayer(xfm: *Trunk, p: *Plans, arr: *Arr) !void {
 pub fn keepGlue(xfm: *Trunk, arr: *Arr) !void {
     if (arr.ctx == null) return;
     const p = qwen4_state.ofConst(xfm).plans orelse return;
-    if (!mlx.engine.isStream(xfm.s) or !mlx.engine.isOurs(arr.*)) return;
+    if (!mlx.engine.isOurs(arr.*)) return;
     const dt = mlx.mlx_array_dtype(arr.*);
     const n: c_int = @intCast(mlx.mlx_array_size(arr.*));
     const s = xfm.s;
@@ -757,7 +757,6 @@ pub fn keepGlue(xfm: *Trunk, arr: *Arr) !void {
 pub fn keepShortlist(xfm: *Trunk, sl: *mtp_mod.Shortlist) !void {
     const p = qwen4_state.ofConst(xfm).plans orelse return;
     const s = xfm.s;
-    if (!mlx.engine.isStream(s)) return;
     const n = p.shortlist_idx_fixed.len;
     const first = p.shortlist_turn % n;
     var chosen: ?usize = null;

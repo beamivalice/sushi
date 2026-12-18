@@ -1403,9 +1403,6 @@ test "VerifyRollback: restoring after a verify ring swap preserves qsa_key_buf c
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
@@ -1650,11 +1647,8 @@ test "qwen4AttnWith: Cooler batched unpadded per-slot SDPA matches solo across r
     const hd: c_int = 256;
     const init_kvs = [N]c_int{ 7, 13, 5 };
 
-    for ([_]bool{ false, true }) |on_engine| {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = on_engine;
-        defer test_support.restoreEngine(was);
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+    {
+        const s = mlx.engine.stream();
         const scope = mlx.engine.enter(s);
         defer scope.end();
 
@@ -1822,9 +1816,6 @@ test "issue #1053: ensureQsaLayerFixed detaches shared key_buf/key_alt and qsaIn
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
@@ -1914,9 +1905,6 @@ test "issue #1053: rollbackQsaAux fallback refuses inside active narrow arena wi
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
 

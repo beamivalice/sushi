@@ -221,9 +221,6 @@ fn appendTokensToOffload(
 
 test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify, gather, and tiled prefill with SSD evictions" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -450,9 +447,6 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
 
 test "qwen4 offload: mixed BF16 MTP head + kv8 trunk on one 16 KiB pool, c=2 concurrency, and atomic rollbackQsaAux" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -690,9 +684,6 @@ test "qwen4 offload: mixed BF16 MTP head + kv8 trunk on one 16 KiB pool, c=2 con
 
 test "qwen4 offload: Looped SSMCheckpoint packs 24-byte LOOP_OFFLOAD_MAGIC with zero extra_kv RAM clone" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -766,9 +757,6 @@ test "qwen4 offload: Looped SSMCheckpoint packs 24-byte LOOP_OFFLOAD_MAGIC with 
 
 test "qwen4 offload: billing, arch/kv_offload dispatch, pipeline scope, envelope key, reconfigSeats, and dry-mode no-op" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -921,9 +909,6 @@ test "qwen4 offload: billing, arch/kv_offload dispatch, pipeline scope, envelope
 
 test "qwen4 offload: 4096-tok chunked prefill append with post-append fence and tight pool (zero TailOverflow, zero deferSeal hang, bit-exact)" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -1083,9 +1068,6 @@ test "qwen4 offload: 4096-tok chunked prefill append with post-append fence and 
 
 test "qwen4 offload: dense->slab migration on short-to-long growth preserves bit-exact parity" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -1209,9 +1191,6 @@ test "qwen4 offload: dense->slab migration on short-to-long growth preserves bit
 
 test "qwen4 offload: pos0=0 wide sub-chunked tiled prefill matches all-RAM gatherQsa256Packed bit-for-bit (0.0) and separates decode/prefill telemetry" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -1370,9 +1349,6 @@ test "qwen4 offload: pos0=0 wide sub-chunked tiled prefill matches all-RAM gathe
 
 test "qwen4 offload: mixed-page_tokens MTP rollback (kv8 trunk + BF16 MTP) causes 0 evictions of valid MTP pages and 0 SSD writes" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -1483,9 +1459,6 @@ test "qwen4 offload: mixed-page_tokens MTP rollback (kv8 trunk + BF16 MTP) cause
 
 test "qwen4 offload: hydrateBenchLayer bulk-hydrates SSD KV and GPU decode gathers scattered blocks cleanly" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -1590,9 +1563,6 @@ test "qwen4 offload: SIMD blockToPageSubVec8 matches exact scalar division acros
 
 test "qwen4 offload: MTP verify routes draft-only misses to spec_quarantine and consumeColdRoundFlag guards round_cost" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -1703,9 +1673,6 @@ test "qwen4 offload: MTP verify routes draft-only misses to spec_quarantine and 
 
 test "qwen4 offload: Early-Residual Lookahead populates slab_pool ahead of ExactResolve with 0 residual misses, 0.0 bit-exact parity, and 0 pin leaks on abort" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -1892,9 +1859,6 @@ test "qwen4 offload: Early-Residual Lookahead populates slab_pool ahead of Exact
 
 test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across BF16/kv8/kv4 with 0 events/pwrites and transitions seamlessly to SSD offload" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -2184,9 +2148,6 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
 
 test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix snapshot/restore (Direct LUT & Overflow Two-FD SSD)" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
@@ -2484,9 +2445,6 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
 
 test "qwen4 offload: M5 Max GQA=12 NAX slab gather, wide .rows prefill slab, settled grantedNsgtSlab, and mc=4 joined resolve" {
     try mlx.requireGpu();
-    const was_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
 
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -2737,9 +2695,6 @@ test "qwen4 offload: spill and per-token terms stay trunk-only while MTP stays b
 test "qwen4 offload: single-launch 8-slot splitKAttnSlabBatchedDispatch is bit-exact for Qwen4 (gqa=8) and QwenFlash (gqa=12)" {
     try api.requireGpu();
     const s = api.stream();
-    const prev_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(prev_eng);
     const scope = api.enter(s);
     defer scope.end();
 
@@ -2884,9 +2839,6 @@ test "qwen4 offload: single-launch 8-slot splitKAttnSlabBatchedDispatch is bit-e
 test "splithunt3: qwen4_offload.snapshotSlotToKvp must not collide with live slot 0 delta file when kvp_dir coincides with offload store" {
     try mlx.requireGpu();
     const s = mlx.engine.stream();
-    const prev_eng = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = prev_eng;
     const eng_scope = mlx.engine.enter(s);
     defer eng_scope.end();
 

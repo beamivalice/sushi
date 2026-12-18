@@ -12,7 +12,6 @@ const ModelConfig = model_mod.ModelConfig;
 const expert_plan = @import("../expert_plan.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const slot_admission = @import("../slot_admission.zig");
-const MAX_BATCH_GROUP = sched_policy.MAX_BATCH_GROUP;
 const configBatchesDecode = slot_admission.configBatchesDecode;
 const batchGroupCap = slot_admission.batchGroupCap;
 const batchedKvKeepCount = sched_policy.batchedKvKeepCount;
@@ -76,25 +75,19 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
     ));
 }
 
-test "a resident qwen4_exp decodes rows of one forward without padding; a streamed one keeps the padded batch" {
-    const cooler_side = @import("../cooler_side.zig");
+test "a resident qwen4_exp decodes rows of one forward without padding; a streamed one stays serial on Cooler" {
     const hw_cap: usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
-    try testing.expect(qwen4_config.supportsBatchedRows(&cfg));
-    // Legacy MLX load stays capped at 16 rows on NAX (8 on SIMD).
-    try testing.expectEqual(@min(hw_cap, @as(usize, @intCast(@import("qwen4_common.zig").MLX_JOINED_MAX_ROWS))), batchGroupCap(&cfg));
-    // Cooler STQ load widens to full hardware joined-row cap (64 on M5 NAX, 16 on SIMD).
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cooler_side.forTest(&cfg, true);
+    try testing.expect(qwen4_config.supportsBatchedRows(&cfg));
+    // Cooler STQ load widens to full hardware joined-row cap (64 on M5 NAX, 16 on SIMD).
     try testing.expectEqual(hw_cap, batchGroupCap(&cfg));
-    // A streamed Qwen4 pack has no joined rows: Cooler stays at 1 row while MLX keeps the padded batch.
+    // A streamed Qwen4 Cooler pack decodes one row per forward (no joined rows).
     cfg.expert_streaming = true;
     try testing.expect(!qwen4_config.supportsBatchedRows(&cfg));
     try testing.expectEqual(@as(usize, 1), batchGroupCap(&cfg));
-    cooler_side.forTest(&cfg, false);
-    try testing.expectEqual(MAX_BATCH_GROUP, batchGroupCap(&cfg));
 }
 
 test "a 137k stream beside two fresh sub-agents stays one group on the gather bill" {
@@ -458,7 +451,6 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
     const mlx = @import("../mlx.zig");
     try mlx.requireGpu();
     const ta = testing.allocator;
-    const cooler_side = @import("../cooler_side.zig");
     const mlx_pages = @import("../mlx_pages.zig");
     const qsa_state = @import("qwen4_qsa_state.zig");
     const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
@@ -466,9 +458,6 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
     const ForwardCtx = @import("../model_handle.zig").ForwardCtx;
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = mlx.engine.widePhase();
@@ -481,7 +470,6 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
         .expert_layout = .exl3_k4,
         .expert_quant_codebook = .spec1,
     };
-    cooler_side.forTest(&cfg, true);
 
     var reg = try model_registry_mod.ModelRegistry.init(ta, testing.io, null, 2, 0, null);
     defer reg.deinit();

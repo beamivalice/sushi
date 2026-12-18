@@ -1,10 +1,8 @@
 const trunk_mod = @import("../trunk.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
-const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
-const qwen4_state = @import("qwen4_state.zig");
 const std = @import("std");
 const gdn_decode = @import("gdn_decode.zig");
 const mlx = @import("../mlx.zig");
@@ -172,39 +170,28 @@ pub fn qwen4BatchedPleForward(
     defer _ = mlx.mlx_array_free(tarr);
     const logits = try qwen4_forward.forwardQwen4With(xfm, &bctx, tarr);
     errdefer _ = mlx.mlx_array_free(logits);
-    const pending = qwen4_state.ctxOfConst(&bctx).ple_pending != null;
-    if (do_flush) try qwen4_hc.flushDeferredPle(xfm, &bctx) else if (qwen4_state.ctxOfConst(&bctx).ple_pending != null) qwen4_hc.discardDeferredPle(xfm, &bctx);
+    _ = do_flush;
     for (merged, 0..) |*m, li| {
         if (!ml[li].is_linear and ml[li].ple == null) continue;
         try qwen4_ssm_group.splitSsmToSlots(xfm, m, ctxs, li);
     }
     for (slots) |sl| sl.off += @intCast(seq_len);
-    return .{ .logits = logits, .pending = pending };
+    return .{ .logits = logits, .pending = false };
 }
 
 pub fn expectRowsByteEqual(alloc: std.mem.Allocator, s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array, tag: []const u8) !void {
-    if (mlx.engine.isStream(s)) {
-        try mlx.check(mlx.mlx_array_eval(a));
-        try mlx.check(mlx.mlx_array_eval(b));
-        const da = mlx.mlx_array_dtype(a);
-        const db = mlx.mlx_array_dtype(b);
-        const na = mlx.mlx_array_size(a);
-        const nb = mlx.mlx_array_size(b);
-        if (da == db and na == nb) {
-            if (da == .bfloat16) {
-                if (std.mem.eql(u16, mlx.mlx_array_data_bfloat16(a).?[0..na], mlx.mlx_array_data_bfloat16(b).?[0..nb])) return;
-            } else if (da == .float32) {
-                if (std.mem.eql(u32, @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(a).?))[0..na], @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(b).?))[0..nb])) return;
-            }
+    try mlx.check(mlx.mlx_array_eval(a));
+    try mlx.check(mlx.mlx_array_eval(b));
+    const da = mlx.mlx_array_dtype(a);
+    const db = mlx.mlx_array_dtype(b);
+    const na = mlx.mlx_array_size(a);
+    const nb = mlx.mlx_array_size(b);
+    if (da == db and na == nb) {
+        if (da == .bfloat16) {
+            if (std.mem.eql(u16, mlx.mlx_array_data_bfloat16(a).?[0..na], mlx.mlx_array_data_bfloat16(b).?[0..nb])) return;
+        } else if (da == .float32) {
+            if (std.mem.eql(u32, @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(a).?))[0..na], @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(b).?))[0..nb])) return;
         }
-    } else {
-        var eq = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(eq);
-        try mlx.check(mlx.mlx_array_equal(&eq, a, b, false, s));
-        try mlx.check(mlx.mlx_array_eval(eq));
-        var ok: bool = false;
-        try mlx.check(mlx.mlx_array_item_bool(&ok, eq));
-        if (ok) return;
     }
     const ha = try qwen4ReadF32(alloc, a, s);
     defer alloc.free(ha);

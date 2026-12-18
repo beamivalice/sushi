@@ -6,7 +6,6 @@ const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk = @import("../trunk.zig");
 const kv_cache = @import("../kv_cache.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
-const qwen4_common = @import("qwen4_common.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const model_mod = @import("../model.zig");
@@ -401,7 +400,6 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const coarse_before = trunk.mtp_coarse_pair_dispatches;
-    const hc_prepared_before = qwen4_common.mtp_verify_hc_prepared_calls;
     const verify_kernel_before = trunk.mtp_verify_kernel_calls;
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
@@ -529,7 +527,6 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
         const affine_trunk = config.trunk_quant == null;
         const affine_experts = config.expert_layout == .quantized_split;
         try testing.expectEqual(coarse_3b_head, trunk.mtp_coarse_pair_dispatches > coarse_before);
-        try testing.expect(qwen4_common.mtp_verify_hc_prepared_calls > hc_prepared_before);
         try testing.expectEqual(affine_trunk, trunk.mtp_verify_kernel_calls[0] > verify_kernel_before[0]);
         try testing.expect(trunk.mtp_verify_kernel_calls[1] > verify_kernel_before[1]);
         try testing.expectEqual(affine_experts, trunk.mtp_verify_kernel_calls[2] > verify_kernel_before[2]);
@@ -1966,10 +1963,6 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const mlx_pages = @import("../mlx_pages.zig");
-    const test_support = @import("../test_support.zig");
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     defer mlx.engine.budget(std.math.maxInt(u64)) catch {};
 
     const s = mlx.engine.stream();

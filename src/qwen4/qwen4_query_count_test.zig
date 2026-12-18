@@ -5,8 +5,6 @@ const mlx = @import("../mlx.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk_mod = @import("../trunk.zig");
-const qwen4_gdn = @import("qwen4_gdn.zig");
-const qwen4_hc = @import("qwen4_hc.zig");
 const Qwen4TestSlot = @import("qwen4_test_support.zig").Qwen4TestSlot;
 const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
 const Trunk = trunk_mod.Trunk;
@@ -48,8 +46,6 @@ test "qwen4 queries: a decode tick through forwardQwen4With (QWEN4_TEST_MODEL)" 
     model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
-    qwen4_hc.compileQwen4Hc(&xfm);
-    qwen4_gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     const slot = try Qwen4TestSlot.init(a, config.num_hidden_layers);
     defer slot.deinit(a);

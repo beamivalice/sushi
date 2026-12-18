@@ -2377,7 +2377,6 @@ fn warmFits(config: *const model_mod.ModelConfig, bits: u64, chunk: u64, headroo
 test "Flash-Next: the served warm's widest forward is its longest prompt's merged last chunk, which the warm floor prices" {
     var config = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer config.deinit(std.testing.allocator);
-    @import("../cooler_side.zig").forTest(&config, true);
     config.expert_streaming = true;
     config.pinned_context = 65_536;
     const bits = defaultKvBits(&config);
@@ -2391,7 +2390,6 @@ test "Flash-Next: a streamed load the preflight and the fit admit leaves its ser
     const t = std.testing;
     var config = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer config.deinit(t.allocator);
-    @import("../cooler_side.zig").forTest(&config, true);
     config.expert_streaming = true;
     config.pinned_context = 65_536;
     const MiB: u64 = 1 << 20;
@@ -2429,7 +2427,6 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
     // An STQ pack: the format Sushi Cooler loads, whose load runs the served warm.
     config.expert_layout = .exl3_k4;
     config.expert_quant_codebook = .spec1;
-    @import("../cooler_side.zig").forTest(&config, true);
     try t.expect(@import("../cooler_side.zig").onEngine(&config));
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
@@ -2466,7 +2463,6 @@ fn connBillAt(cfg: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_b
 
 pub fn coolerFlashNext() model_mod.ModelConfig {
     var cfg = fixtures.qwen4ExpLive364kConfig();
-    cfg.cooler.for_test = true;
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.trunk_quant = null;
@@ -3436,7 +3432,6 @@ test "qwen4_bill: rerankCoarseBill covers BF16 and 4D STQ heads on both qwen4_ex
         exp_exl3.expert_quant_codebook = cb;
         exp_exl3.expert_quant_window = .w15;
         exp_exl3.trunk_quant = null;
-        cooler_side.forTest(&exp_exl3, true);
         try t.expect(cooler_side.onEngine(&exp_exl3));
         try t.expectEqual(exp_pool3, bills_policy.rerankCoarseBill(stq_split, &exp_exl3, true, 3));
         try t.expectEqual(exp_pool3, bills_policy.rerankCoarseBill(bf16_split, &exp_exl3, true, 3));
@@ -3446,7 +3441,6 @@ test "qwen4_bill: rerankCoarseBill covers BF16 and 4D STQ heads on both qwen4_ex
 test "issue #483: qwen4_bill loopExtraLayerCounts, ledgerTerms, and thoughtPoint use stamped core bounds and bill extra QSA KV/history" {
     const t = std.testing;
     const qb = @import("qwen4_bill.zig");
-    const cooler_side = @import("../cooler_side.zig");
     const tiers = TierGuard.pin(true, 0);
     defer tiers.restore();
     const saved_stride = launch_state.shared().ssm_checkpoint_stride;
@@ -3479,7 +3473,6 @@ test "issue #483: qwen4_bill loopExtraLayerCounts, ledgerTerms, and thoughtPoint
         .max_position_embeddings = 4096,
         .pinned_context = 4096,
     };
-    cooler_side.forTest(&base_cfg, true);
 
     // Default core [L/3, 2L/3) = [2, 4) has 1 GDN (layer 2) + 1 QSA (layer 3).
     // Stamped adapter core [3, 6) has 2 GDN (layers 4, 5) + 1 QSA (layer 3).
@@ -3554,7 +3547,6 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
         .expert_quant_codebook = .mcg,
         .expert_quant_window = .w15,
         .expert_quant_rate = .{ .n = 32 },
-        .cooler = .{ .for_test = true },
     };
     try t.expectEqual(@as(?qwen4_cooler.Format, .exl3), qwen4_cooler.formatOf(&c));
     try t.expect(cooler_side.sideOf(&c) == .engine);
@@ -3614,7 +3606,6 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
     parsed_mcg.expert_quant_codebook = .mcg;
     parsed_mcg.expert_quant_window = .w15;
     parsed_mcg.expert_quant_rate = .{ .n = 32 };
-    parsed_mcg.cooler.for_test = true;
     try t.expectEqual(@as(?qwen4_cooler.Format, .exl3), qwen4_cooler.formatOf(&parsed_mcg));
     try t.expect(cooler_side.sideOf(&parsed_mcg) == .engine);
 
@@ -3686,7 +3677,6 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
 test "chooseLedgerPrefillChunk: Qwen3.8-Flash-Next L3 c=4 picks 4096 at 71 GiB room, stays monotonic in room, steps down on tight boxes, and honors explicit ctx" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
-    const cooler_side = @import("../cooler_side.zig");
     const qb = @import("qwen4_bill.zig");
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
@@ -3722,8 +3712,6 @@ test "chooseLedgerPrefillChunk: Qwen3.8-Flash-Next L3 c=4 picks 4096 at 71 GiB r
         .core_start = 16,
         .core_end = 32,
     };
-    cooler_side.forTest(&cfg, true);
-    defer cooler_side.forTest(&cfg, false);
     try t.expect(bills_ledger.ledgerArch(&cfg));
 
     const StubArena = struct {
@@ -3824,7 +3812,6 @@ test "chooseLedgerPrefillChunk: Qwen3.8-Flash-Next L3 c=4 picks 4096 at 71 GiB r
 test "qwen4_bill: --kv-offload on lets D97 size the slab pool, accept or refuse an explicit 800K context, and auto-size the context" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
-    const cooler_side = @import("../cooler_side.zig");
     const qb = @import("qwen4_bill.zig");
     const arch_kv_offload = @import("../arch/kv_offload.zig");
     const ledger_mod = @import("../billing/ledger.zig");
@@ -3850,8 +3837,6 @@ test "qwen4_bill: --kv-offload on lets D97 size the slab pool, accept or refuse 
     cfg.max_concurrent = 1;
     cfg.pinned_context = 0;
     cfg.overrides.ctx = 0;
-    cooler_side.forTest(&cfg, true);
-    defer cooler_side.forTest(&cfg, false);
 
     // 1. The plan is deterministic and pure: `off` plans nothing, `on` stamps a page-aligned pool between the static
     //    admission minimum and a sixth of the room (~384-448 MiB at 4.5x on c=1), and the benchmark override replaces it.

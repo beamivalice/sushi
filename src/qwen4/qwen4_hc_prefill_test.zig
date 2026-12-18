@@ -30,7 +30,6 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
     const qwen4_hc = @import("qwen4_hc.zig");
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
     const q4 = qwen4_state.stateOf(&xfm);
-    qwen4_hc.compileQwen4Hc(&xfm);
     defer q4.clearCompiled();
     var prng = std.Random.DefaultPrng.init(0x91831);
     const rnd = prng.random();
@@ -108,16 +107,12 @@ test "hc mix -> int8: bit-exact parity across HC 1..8, affine/fp8/mxfp8, tiny/Na
     const fp8_int8 = @import("../fp8_int8_nax.zig");
     const sushi_exl3 = @import("sushi_exl3");
 
-    const was_engine = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_engine);
-
-    const streams = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
+    const s = mlx.engine.stream();
     const plans = [_]linear_mod.PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
     var prng = std.Random.DefaultPrng.init(0x4C18_1007);
     const rnd = prng.random();
 
-    for (streams) |s| {
+    {
         for ([_][4]c_int{ .{ 1, 19, 1, 128 }, .{ 1, 23, 2, 256 }, .{ 2, 17, 4, 256 }, .{ 1, 33, 8, 512 } }) |geo| {
             const batch = geo[0];
             const seq = geo[1];

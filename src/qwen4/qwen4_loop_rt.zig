@@ -591,7 +591,7 @@ pub fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) 
     }
     // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= joined_rows_cap)
     // for `(act_dt, w_dt)` (core/coda LoRAs) and `(w_dt, w_dt)` (`applyEntry` / `applyCrossMixInto`).
-    if (mlx.engine.isEnabled() and mlx.engine.isStream(s)) {
+    {
         var x_act_1k = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x_act_1k);
         try mlx.check(mlx.mlx_zeros(&x_act_1k, &[_]c_int{ 1, 1024 }, 2, act_dt, s));
@@ -805,8 +805,8 @@ pub fn initFromLoadedFolded(
     s: S,
     folded_active: bool,
 ) !*LoopRuntime {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
 
     const mt = loaded.meta;
     const eff_depth: u32 = mt.effectiveDepth(spec);
@@ -981,7 +981,6 @@ pub fn loadForConfigLayers(
         return error.LoopRefused;
     }
     if (!spec.isRequested()) return null;
-    if (!mlx.engine.isStream(s)) return error.Qwen4LoopRequiresCooler;
     if ((config.tp.size orelse 1) > 1) return error.Qwen4LoopTpUnsupported;
 
     const dir_opt = qwen4_loop.resolveDirForSpec(gpa, io, model_dir, spec) catch |e| {

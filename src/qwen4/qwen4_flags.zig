@@ -191,7 +191,7 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
 }
 
 test "qwen4 flags: loop flags accepted on Cooler, refused on MLX engine/gap and on invalid combinations" {
-    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48, .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
+    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48, .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
     try std.testing.expect(flags.supportsLoop(&c));
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{} }) == null);
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }) == null);
@@ -226,7 +226,6 @@ test "qwen4 flags: qwen4_moe Cooler pack supportsLoop and loopBootLine tags delt
         .num_hidden_layers = 40,
         .expert_layout = .exl3_k4,
         .expert_quant_codebook = .pair1,
-        .cooler = .{ .for_test = true },
     };
     try std.testing.expect(flags.supportsLoop(&c));
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }) == null);

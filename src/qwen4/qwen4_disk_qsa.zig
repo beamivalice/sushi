@@ -167,8 +167,8 @@ const QsaWrite = struct { bytes: u64 = 0, segs: []kd.SideSeg = &.{}, inherited: 
 /// `qsa.safetensors` and its whole segments (`DiskTier.writeSegments`): a segment the entry or its donor holds
 /// byte for byte is kept or linked.
 fn writeQsaHistory(self: *DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SSMCheckpoint, s: mlx.mlx_stream, prev: DiskTier.SegPrev) !QsaWrite {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     var list = std.ArrayList(NamedTensor).empty;
     defer self.freeNamed(&list);
     var meta = std.ArrayList(MetaPair).empty;
@@ -269,7 +269,7 @@ pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.
     const rd = self.reading();
     defer rd.end();
     const cpu = rd.s;
-    defer if (mlx.engine.isStream(cpu)) mlx.engine.trim();
+    defer mlx.engine.trim();
     const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, id });
     defer self.allocator.free(path);
     if (self.fs.size(path) == null) return error.DiskCacheNoCheckpoint;

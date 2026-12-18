@@ -311,8 +311,7 @@ const Qwen4LadderRig = struct {
         return a;
     }
 
-    /// One serial decode step on a deferred PLE leaf at serial ladder stride `ladder`; reports whether the leaf was
-    /// still pending when the build returned, then fills it and reads the logits.
+    /// One serial decode step at serial ladder stride `ladder`.
     fn step(self: *Qwen4LadderRig, slot: *Slot, ids: mlx.mlx_array, ladder: u32) !Step {
         const x = self.fx.xfm();
         x.decode_async_ladder = ladder;
@@ -320,9 +319,7 @@ const Qwen4LadderRig = struct {
         var ctx: ForwardCtx = .{ .cache = @ptrCast(&self.fx.cache_bytes), .moe_seq_offset = &slot.off, .ssm_entries = &slot.entries, .capture_hidden = null, .vision_embeddings = null, .lazy_ids = true };
         const logits = try forwardQwen4With(x, &ctx, ids);
         defer _ = mlx.mlx_array_free(logits);
-        const pending = qwen4_state.ctxOfConst(&ctx).ple_pending != null;
-        try qwen4_hc.flushDeferredPle(x, &ctx);
-        return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = pending };
+        return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = false };
     }
 
     fn prefill(self: *Qwen4LadderRig, sl: *Qwen4TestSlot, ids: []const i32) !void {
@@ -938,9 +935,6 @@ test "exl3 loop LoRA MoE: a router + shared-expert LoRA wide prefill keeps the p
     // once read as joined verify rows: every one of a 4096-row chunk's rows took the one-row decode kernel.
     const t = std.testing;
     try mlx.requireGpu();
-    const was_engine = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_engine);
     const prev_st = qwen4_common.qwen4_standin_override;
     defer qwen4_common.qwen4_standin_override = prev_st;
     qwen4_common.qwen4_standin_override = .{};
@@ -1099,9 +1093,6 @@ test "exl3 MoE given its route folds the shared-expert gate tail as when it rout
 test "qwen4 elementwise tails run as one engine kernel each and give MLX's bytes, at decode and prefill widths" {
     try mlx.requireGpu();
     const t = std.testing;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     var xfm = test_support.testTrunk("qwen4_exp");
     const sides = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
     const hidden = 2560;
@@ -1174,9 +1165,6 @@ test "qwen4 elementwise tails run as one engine kernel each and give MLX's bytes
 test "exl3 MoE on the engine past one row adds the shared expert's gated tail as one kernel, with MLX's bytes" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const prev_st = qwen4_common.qwen4_standin_override;
     defer qwen4_common.qwen4_standin_override = prev_st;
     qwen4_common.qwen4_standin_override = .{};
@@ -1705,9 +1693,6 @@ test "qk norm rope fused hd-256 serves prefill widths: the composed chain's byte
     const base = mlx.mlx_optional_float{ .value = 10000000.0, .has_value = true };
     const no_freqs = mlx.mlx_array{ .ctx = null };
     const perm = [_]c_int{ 0, 2, 1, 3 };
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const gpu = mlx.gpuStream();
     var made: ?u64 = null;
     for ([_]c_int{ 33, 512, 4097 }) |seq| {
@@ -1788,9 +1773,6 @@ test "qk norm rope fused hd-256 serves prefill widths: the composed chain's byte
 
 test "qsa indexer Q norm+rope fused: bit-identical to composed chain (HD=128 and HD=256) and zero late pipelines on Cooler" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -1988,9 +1970,6 @@ test "issue #1053: qkAngleRowsFor stays transient inside unowned active arena wi
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
@@ -2424,24 +2403,19 @@ test "qwen4 decode ladder: stride resolution keeps an explicit off and leaves ot
     try testing.expectEqual(@as(u32, 0), Trunk.decodeAsyncLadderStride(null));
 }
 
-test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {
+test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride engages bit-identically" {
     try mlx.requireGpu();
     qwen4_common.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
     defer qwen4_common.qwen4_standin_override = null;
     var rig: Qwen4LadderRig = undefined;
     try rig.init();
     defer rig.deinit();
-    const s = rig.fx.xfm().s;
     const strides = [_]u32{ 1, 4 };
 
     var off = Qwen4LadderRig.Slot.init();
     defer off.deinit();
     var on: [strides.len]Qwen4LadderRig.Slot = .{ Qwen4LadderRig.Slot.init(), Qwen4LadderRig.Slot.init() };
     defer for (&on) |*sl| sl.deinit();
-    var lazy = Qwen4LadderRig.Slot.init();
-    defer lazy.deinit();
-    const zero = mlx.mlx_array_new_int(0);
-    defer _ = mlx.mlx_array_free(zero);
     for ([_]u32{ 11, 42, 7 }) |tok| {
         const ids = try ladderPleIds(&[_]u32{tok}, 1);
         defer _ = mlx.mlx_array_free(ids);
@@ -2449,33 +2423,20 @@ test "qwen4 decode ladder: serial decode keeps the default off; an explicit stri
         moe_gqmv.decode_ladder_engaged = false;
         const want = try rig.step(&off, ids, 0);
         defer testing.allocator.free(want.logits);
-        try testing.expect(want.pending);
         try testing.expect(!moe_gqmv.decode_ladder_engaged);
 
-        // Host-readable ids: the guard fills the leaf mid-build and the ladder fires.
+        // Explicit stride: ladder fires and matches off bit-for-bit.
         for (strides, &on) |stride, *sl| {
             moe_gqmv.decode_ladder_engaged = false;
             const got = try rig.step(sl, ids, stride);
             defer testing.allocator.free(got.logits);
             try expectLogitBitsEqual(want.logits, got.logits);
-            try testing.expect(!got.pending);
             try testing.expect(moe_gqmv.decode_ladder_engaged);
         }
-
-        // Ids still a lazy sample (pipelined decode): the ladder stands down instead of syncing on them.
-        var lazy_ids = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(lazy_ids);
-        try mlx.check(mlx.mlx_add(&lazy_ids, ids, zero, s));
-        moe_gqmv.decode_ladder_engaged = false;
-        const got = try rig.step(&lazy, lazy_ids, 1);
-        defer testing.allocator.free(got.logits);
-        try expectLogitBitsEqual(want.logits, got.logits);
-        try testing.expect(got.pending);
-        try testing.expect(!moe_gqmv.decode_ladder_engaged);
     }
 }
 
-test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits and per-slot history bit-identical to off" {
+test "qwen4 decode ladder: batched N=2 decode matches off bit-identically in logits and per-slot history" {
     try mlx.requireGpu();
     qwen4_common.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
     defer qwen4_common.qwen4_standin_override = null;
@@ -2483,10 +2444,10 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
     try rig.init();
     defer rig.deinit();
     const alloc = testing.allocator;
-    // Arms: off, on at stride 1, on at the shipped stride, and an unfilled leaf.
+    // Arms: off, on at stride 1, and on at the shipped stride.
     const strides = [_]u32{ 0, 1, qwen4DecodeLadderStride(null) };
     const prompts = [2][]const i32{ &.{ 5, 17, 42, 9 }, &.{ 11, 4, 19 } };
-    var slots: [strides.len + 1][2]*Qwen4TestSlot = undefined;
+    var slots: [strides.len][2]*Qwen4TestSlot = undefined;
     var made: usize = 0;
     defer for (0..made) |k| slots[k / 2][k % 2].deinit(alloc);
     for (&slots) |*arm| for (arm, prompts) |*sl, p| {
@@ -2496,22 +2457,14 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
     };
 
     const steps = [_][2]i32{ .{ 13, 6 }, .{ 27, 3 }, .{ 40, 12 } };
-    for (steps, 0..) |ids, k| {
+    for (steps) |ids| {
         const want = try rig.batchedStep(&slots[0], &ids, strides[0], true);
         defer alloc.free(want.logits);
-        try testing.expect(want.pending);
-        if (k == 0) {
-            // The harness has teeth: a leaf left unfilled changes the logits.
-            const zeroed = try rig.batchedStep(&slots[strides.len], &ids, strides[0], false);
-            defer alloc.free(zeroed.logits);
-            try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(want.logits), std.mem.sliceAsBytes(zeroed.logits)));
-        }
         for (strides[1..], slots[1..strides.len]) |stride, *arm| {
             moe_gqmv.decode_ladder_engaged = false;
             const got = try rig.batchedStep(arm, &ids, stride, true);
             defer alloc.free(got.logits);
             try expectLogitBitsEqual(want.logits, got.logits);
-            try testing.expect(!got.pending);
             try testing.expect(moe_gqmv.decode_ladder_engaged);
             for (slots[0], arm.*) |a, b| {
                 for (a.entries, b.entries) |*ea, *eb| {
@@ -2943,9 +2896,6 @@ test "attnGatePreQuant: bit-exact parity across GATED 0/1/2, affine/fp8/mxfp8, b
     const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-    const was_engine = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_engine);
 
     const sides = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
     const plans = [_]linear_mod.PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
@@ -3207,9 +3157,6 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
     const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-    const was_engine = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_engine);
 
     const saved_affine = affine_int8.shared().override;
     const saved_fp8 = fp8_int8.shared().block_override;
@@ -3225,11 +3172,10 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
     }
     qwen4_common.qwen4_standin_override = .{};
 
-    const Arm = struct { fp8: bool, cooler: bool };
+    const Arm = struct { fp8: bool };
     const arms = [_]Arm{
-        .{ .fp8 = false, .cooler = false },
-        .{ .fp8 = false, .cooler = true },
-        .{ .fp8 = true, .cooler = false },
+        .{ .fp8 = false },
+        .{ .fp8 = true },
     };
 
     const HIDDEN: c_int = 512;
@@ -3253,9 +3199,9 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
         errdefer {
             var ebuf: [512]u8 = undefined;
             const emsg = mlx.takeError(&ebuf) orelse "(none)";
-            std.debug.print("[fusion-test] fp8={} cooler={} stage={s} mlx_err={s}\n", .{ arm.fp8, arm.cooler, diag_stage, emsg });
+            std.debug.print("[fusion-test] fp8={} stage={s} mlx_err={s}\n", .{ arm.fp8, diag_stage, emsg });
         }
-        const s = if (arm.cooler) mlx.engine.stream() else mlx.gpuStream();
+        const s = mlx.engine.stream();
         var owned: std.ArrayList(mlx.mlx_array) = .empty;
         defer {
             for (owned.items) |a| _ = mlx.mlx_array_free(a);
@@ -3579,7 +3525,7 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
 
         // 3. Mixed dense `idx_qk` + quantized `q/k/v/o`: `attnInputPreQuantPlan` declines cleanly
         // (zero `attn_input_prequant_calls`), while `attnGatePreQuant` still fuses `fa.o`.
-        if (!arm.fp8 and !arm.cooler) {
+        if (!arm.fp8) {
             const saved_idx_lin = layers[1].attn.full.idx_qk;
             const dense_idx = try fusionRandBf16(&owned, r, &.{ HIDDEN, (IDX_H + 1) * IDX_D }, 0.04, s);
             layers[1].attn.full.idx_qk = .{ .dense = dense_idx };
@@ -3668,44 +3614,6 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
                 defer _ = mlx.mlx_array_free(tr_out);
                 try mlx.check(mlx.mlx_array_eval(tr_out));
                 try testing.expect(tr.mixed_attn.ctx != null and tr.mixed_mlp.ctx != null);
-            }
-
-            // 6. Legacy MLX producer-int8 warmup compiles active hc_mix/gdn_normgate/attn_gate specs
-            // without mutating telemetry, and skips cleanly on non-NAX and Cooler engine streams.
-            {
-                layers[1].attn.full.idx_qk = saved_idx_lin;
-                const plans = qwen4_forward.collectMlxProducerInt8Plans(xfm);
-                const want_bit = qwen4_forward.ProducerInt8WarmPlans.bit(if (arm.fp8) .fp8_block_g128 else .affine_g64);
-                try testing.expect((plans.hc_mix & want_bit) != 0);
-                try testing.expect((plans.gdn_normgate & want_bit) != 0);
-                try testing.expect((plans.attn_gate & want_bit) != 0);
-
-                const hc_w0 = qwen4_hc.hc_mix_int8_calls;
-                const gdn_w0 = qwen4_gdn.gdn_normgate_int8_calls;
-                const ag_w0 = qwen4_attn_kernels.attn_gate_int8_calls;
-                try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
-                try testing.expectEqual(hc_w0, qwen4_hc.hc_mix_int8_calls);
-                try testing.expectEqual(gdn_w0, qwen4_gdn.gdn_normgate_int8_calls);
-                try testing.expectEqual(ag_w0, qwen4_attn_kernels.attn_gate_int8_calls);
-
-                // Non-NAX hardware: plans are empty and warmup is a no-op.
-                {
-                    const no_nax = sushi_exl3.device.forceMatrix(false);
-                    defer no_nax.end();
-                    try testing.expect(!qwen4_forward.collectMlxProducerInt8Plans(xfm).hasAny());
-                    try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
-                }
-
-                // Cooler engine stream: warmup strictly declines without touching engine state.
-                if (!arm.cooler) {
-                    const saved_s = xfm.s;
-                    xfm.s = mlx.engine.stream();
-                    defer xfm.s = saved_s;
-                    try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
-                    try testing.expectEqual(hc_w0, qwen4_hc.hc_mix_int8_calls);
-                    try testing.expectEqual(gdn_w0, qwen4_gdn.gdn_normgate_int8_calls);
-                    try testing.expectEqual(ag_w0, qwen4_attn_kernels.attn_gate_int8_calls);
-                }
             }
         }
     }
@@ -3951,9 +3859,6 @@ test "packed prefill: PackedGroup generation reset and mid-group row deinit unbl
 
 test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, affine, mrope, and adaptive nsplit guards" {
     // Eligibility inspects the stream tag and handle presence without dispatching a kernel.
-    const was_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_eng;
     var model: qwen4_mod.Qwen4State = undefined;
     var trunk = test_support.testTrunk("qwen4_exp");
     const xfm = &trunk;
@@ -4071,9 +3976,6 @@ fn checkProjectedSlots(indexed: bool) !void {
     try rig.init();
     defer rig.deinit();
 
-    const was_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_eng);
     const was_sealed = core.sealed;
     defer core.sealed = was_sealed;
     const prev_override = qwen4_qsa_attn.qsa_batched_slots_override;
@@ -4472,24 +4374,22 @@ fn checkProjectedSlots(indexed: bool) !void {
     }
 }
 
-test "packed prefill: three MTP prompts match solo chunk and tail captures and final logits on Cooler and MLX" {
+test "packed prefill: three MTP prompts match solo chunk and tail captures and final logits on Cooler" {
     const contract = @import("../cooler_contract_test.zig");
     try contract.qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            for ([_]bool{ true, false }) |cooler| {
-                var ld: contract.Load = undefined;
-                try ld.prepare(Q, dir, cooler);
-                try ld.loadServed(dir);
-                defer _ = ld.close();
-                const turn = @import("../arch/handle.zig").turnFor(ld.h, &ld.config);
-                defer turn.end();
-                defer @import("../arch/sched.zig").endRequest(&ld.config);
-                try testing.expectEqual(cooler, ld.onEngine());
-                if (cooler) try testing.expect(qwen4_state.ofConst(ld.xfm).plans.?.has_mtp);
-                try parity(ld.xfm, ids, false);
-                try parity(ld.xfm, ids, true);
-                if (cooler) try wideMissingRefusesWithoutMutation(ld.xfm, ids);
-            }
+            var ld: contract.Load = undefined;
+            try ld.prepare(Q, dir, true);
+            try ld.loadServed(dir);
+            defer _ = ld.close();
+            const turn = @import("../arch/handle.zig").turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer @import("../arch/sched.zig").endRequest(&ld.config);
+            try testing.expect(ld.onEngine());
+            try testing.expect(qwen4_state.ofConst(ld.xfm).plans.?.has_mtp);
+            try parity(ld.xfm, ids, false);
+            try parity(ld.xfm, ids, true);
+            try wideMissingRefusesWithoutMutation(ld.xfm, ids);
         }
 
         fn wideMissingRefusesWithoutMutation(x: *Trunk, ids: []const u32) !void {
@@ -4572,7 +4472,7 @@ test "packed prefill: three MTP prompts match solo chunk and tail captures and f
             }
             // Both packed passes still own their wide banks. Detach the tail views so
             // the independent solo forwards can reuse one bank while the chunk stays live.
-            if (wide_and_cached and mlx.engine.isStream(x.s)) {
+            if (wide_and_cached) {
                 const wide = mlx.engine.widePhase();
                 defer wide.end();
                 for (rows[0..n_slots]) |*row| {

@@ -39,14 +39,14 @@ pub fn ensureQsaLayerFixed(
     const ring_shape_bad = if (qa.key_buf.array.ctx != null) blk: {
         const arr = qa.key_buf.array;
         const sh = mlx.getShape(arr);
-        break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
+        break :blk !mlx.engine.isOurs(arr) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
     } else true;
     var need_ring_sync = ring_shape_bad or (entry.aux_state.ctx != null and blk: {
         const ash = mlx.getShape(entry.aux_state);
         const keep: c_int = @min(ash[1], ring_rows);
-        break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(entry.aux_state)) or qa.key_rows != keep;
+        break :blk !mlx.engine.isOurs(entry.aux_state) or qa.key_rows != keep;
     });
-    if (!need_ring_sync and qa.key_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.key_buf.array)) {
+    if (!need_ring_sync and qa.key_buf.array.ctx != null and mlx.engine.isOurs(qa.key_buf.array)) {
         if (!(try mlx.engine.soleWithView(qa.key_buf.array, entry.aux_state))) {
             need_ring_sync = true;
         }
@@ -102,9 +102,9 @@ pub fn ensureQsaLayerFixed(
         var need_key_alt = if (qa.key_alt.array.ctx != null) blk: {
             const arr = qa.key_alt.array;
             const sh = mlx.getShape(arr);
-            break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
+            break :blk !mlx.engine.isOurs(arr) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
         } else true;
-        if (!need_key_alt and qa.key_alt.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.key_alt.array)) {
+        if (!need_key_alt and qa.key_alt.array.ctx != null and mlx.engine.isOurs(qa.key_alt.array)) {
             if (!(try mlx.engine.sole(qa.key_alt.array))) {
                 need_key_alt = true;
             }
@@ -131,14 +131,14 @@ pub fn ensureQsaLayerFixed(
     const cur_pooled_cap: c_int = if (qa.pooled_buf.array.ctx != null) blk: {
         const arr = qa.pooled_buf.array;
         const sh = mlx.getShape(arr);
-        if ((mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[2] != idx_hd) break :blk 0;
+        if (!mlx.engine.isOurs(arr) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[2] != idx_hd) break :blk 0;
         break :blk sh[1];
     } else 0;
-    var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and ((mlx.engine.isStream(s) and !mlx.engine.isOurs(entry.qsa_pooled)) or qa.pooled_blocks != ci(nb_cur)));
+    var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and (!mlx.engine.isOurs(entry.qsa_pooled) or qa.pooled_blocks != ci(nb_cur)));
     // Detach externally-shared `pooled_buf` (e.g. from a RAM prefix-cache snapshot) upfront under `widePhase()`,
     // so in-place appends always own a sole buffer without pre-allocating a second full-reach `pooled_alt`,
     // and without freeing live `entry.qsa_pooled` or zeroing `qa.pooled_blocks` before a replacement succeeds.
-    if (!need_pooled_sync and qa.pooled_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.pooled_buf.array)) {
+    if (!need_pooled_sync and qa.pooled_buf.array.ctx != null and mlx.engine.isOurs(qa.pooled_buf.array)) {
         if (!(try mlx.engine.soleWithView(qa.pooled_buf.array, entry.qsa_pooled))) {
             need_pooled_sync = true;
         }
@@ -190,11 +190,11 @@ pub fn ensureQsaLayerFixed(
         const cur_score_cap: c_int = if (qa.score_buf.array.ctx != null) blk: {
             const arr = qa.score_buf.array;
             const sh = mlx.getShape(arr);
-            if ((mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .float32 or sh.len != 4 or sh[0] != batch or sh[1] != 1 or sh[2] != idx_hd) break :blk 0;
+            if (!mlx.engine.isOurs(arr) or mlx.mlx_array_dtype(arr) != .float32 or sh.len != 4 or sh[0] != batch or sh[1] != 1 or sh[2] != idx_hd) break :blk 0;
             break :blk sh[3];
         } else 0;
         var need_score_sync = cur_score_cap < blocks_cap;
-        if (!need_score_sync and qa.score_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.score_buf.array)) {
+        if (!need_score_sync and qa.score_buf.array.ctx != null and mlx.engine.isOurs(qa.score_buf.array)) {
             if (!(try mlx.engine.soleWithView(qa.score_buf.array, qa.score_bank))) {
                 need_score_sync = true;
             }
@@ -227,7 +227,7 @@ pub fn reserveFor(
 ) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
-    defer if (mlx.engine.isStream(xfm.s)) mlx.engine.trim();
+    defer mlx.engine.trim();
 
     const cfg = &xfm.config;
     const s = xfm.s;
@@ -463,8 +463,8 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
         bindLoopExtraRows(ml, es, cs, ce, cache, qs.kv_offload != null);
         return;
     }
-    const owned = if (mlx.engine.isStream(xfm.s)) mlx.engine.widePhase() else null;
-    defer if (owned) |w| w.end();
+    const owned = mlx.engine.widePhase();
+    defer owned.end();
     var first_qsa: ?usize = null;
     for (ml[0..n_layers], 0..) |*lw, li| {
         if (lw.attn == .full and first_qsa == null) first_qsa = li;
@@ -537,7 +537,7 @@ pub fn reserveGroupFor(xfm: *Trunk, merged: []SSMCacheEntry, batch_n: usize) !vo
 pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usize) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
-    defer if (mlx.engine.isStream(xfm.s)) mlx.engine.trim();
+    defer mlx.engine.trim();
 
     const cfg = &xfm.config;
     const qs = qwen4_state.ofConst(xfm);

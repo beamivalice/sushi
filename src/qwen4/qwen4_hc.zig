@@ -12,12 +12,10 @@ const hc_d8_stock = @import("../tensor/stock.zig");
 const hc_d8_core = @import("../tensor/core.zig");
 const hc_d8_plan_api = @import("../tensor/plan/plan_api.zig");
 const trunk = @import("../trunk.zig");
-const kv_cache = @import("../kv_cache.zig");
 const io_util_mod = @import("../io_util.zig");
 const Trunk = trunk.Trunk;
 const std = @import("std");
 const sushi_exl3 = @import("sushi_exl3");
-const expert_exl3_kernels = sushi_exl3.kernels;
 const chains = @import("../tensor/chains.zig");
 const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const mlx = @import("../mlx.zig");
@@ -41,7 +39,6 @@ const testReadF32 = test_support.testReadF32;
 const ForwardCtx = trunk.ForwardCtx;
 const HcWeights = trunk.HcWeights;
 const KVCache = trunk.KVCache;
-const ModelConfig = trunk.ModelConfig;
 const PleWeights = trunk.PleWeights;
 const SSMCacheEntry = trunk.SSMCacheEntry;
 const MAX_BATCH_ROWS = trunk.MAX_BATCH_ROWS;
@@ -64,9 +61,6 @@ pub fn claimPleSpecCapture(entry: *SSMCacheEntry, n: usize, ctx_len: usize, capt
     entry.spec_ple_len = 0;
     return false;
 }
-
-/// No-op on Sushi Cooler (zero MLX JIT closures).
-pub fn compileQwen4Hc(_: *Trunk) void {}
 
 /// `mean(sigmoid(up4) * n4, axis 2)`: the mix closure's body and the forward's chain where it is not compiled.
 pub fn hcMixChain(self: *const Trunk, up4: mlx.mlx_array, n4: mlx.mlx_array) !mlx.mlx_array {
@@ -392,19 +386,6 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
     }
     if (trunk.shared().linear_tap != null or batch * seq_len > hcFusedMaxRows(self.s) or w.down_s.ctx == null or w.up_s.ctx == null or (w.inject != .absent and w.inject_flat.ctx == null)) return null;
     const dqp = fusedQuant(self, w) orelse return null;
-    if (self.verifyFeatureEnabled(.hc_graph, qwen4_common.mtp_verify_hc_prepared_active, batch, seq_len) and batch == 1 and hc == 4 and dqp.bits == 8 and dqp.group_size == 64) {
-        if (try hcReadPrepared(self.s, stream, w.*, seq_len, self.config.rms_norm_eps, pend)) |result| {
-            qwen4_common.mtp_verify_hc_prepared_calls +%= 1;
-            const Once = struct {
-                var logged = false;
-            };
-            if (!Once.logged) {
-                Once.logged = true;
-                log.info("[mtp-verify] prepared hyper-connection verifier graphs engaged\n", .{});
-            }
-            return result;
-        }
-    }
     return hcReadFused(self.s, stream, batch, seq_len, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, self.config.rms_norm_eps, hc, hidden, dqp.bits, dqp.group_size, pend);
 }
 
@@ -427,8 +408,7 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
 /// chunked pool rounds when `> MAX_ROWS`) across all slots' hashed rows, then each slot's
 /// own state commit + `pleForwardFromEmb` + `h += add` in slot order (bit-identical to the
 /// serial loop).
-/// Eager-only: if any slot uses inherit-and-defer PLE (`lazy_ids` off-engine and per-row
-/// `pleDeferrable`) or falls outside the stack-staged bounds (`rows.len > MAX_BATCH_ROWS` or
+/// Eager-only: if any slot falls outside the stack-staged bounds (`rows.len > MAX_BATCH_ROWS` or
 /// `seq` not in `1..16`), falls back to the serial loop.
 /// Rollback: entries are never mutated before the per-row commit loop (after `mlx.newData`),
 /// so any host-read, allocation, or gather failure leaves all entries untouched, and a
@@ -447,7 +427,6 @@ pub fn addVerifyPleBatch(self: *Trunk, rows: anytype, pw: *const PleWeights, lay
         }
         return;
     };
-    const is_engine = mlx.engine.isStream(self.s);
     if (rows.len > MAX_BATCH_ROWS) {
         for (rows, 0..) |*r2, i| {
             self.fwd_gen = r2.generation;
@@ -457,7 +436,7 @@ pub fn addVerifyPleBatch(self: *Trunk, rows: anytype, pw: *const PleWeights, lay
     }
     var total_n: usize = 0;
     for (rows) |row| {
-        if (row.seq <= 0 or row.seq > 16 or (row.ctx.lazy_ids and !is_engine and pleDeferrable(&self.config, @intCast(row.seq)))) {
+        if (row.seq <= 0 or row.seq > 16) {
             for (rows, 0..) |*r2, i| {
                 self.fwd_gen = r2.generation;
                 try addVerifyPle(self, r2, pw, layer, i);
@@ -485,25 +464,18 @@ pub fn addVerifyPleBatch(self: *Trunk, rows: anytype, pw: *const PleWeights, lay
         n_prep += 1;
     }
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-    if (is_engine) {
-        // On SSD-backed PLE tables, hand Layer 0 (and any prior encoded ops) to the GPU
-        // immediately so it runs in parallel with waiting for token IDs and reading PLE rows.
-        // Skip the extra handover when the table is RAM-backed (mmap/inline) to avoid splitting CBs.
-        if (hc_d8_plan_api.current().mode != .dry and !st.table.isRamBacked() and mlx.engine.openDispatches() > 0) {
-            try mlx.engine.submit();
+    // On SSD-backed PLE tables, hand Layer 0 (and any prior encoded ops) to the GPU
+    // immediately so it runs in parallel with waiting for token IDs and reading PLE rows.
+    // Skip the extra handover when the table is RAM-backed (mmap/inline) to avoid splitting CBs.
+    if (hc_d8_plan_api.current().mode != .dry and !st.table.isRamBacked() and mlx.engine.openDispatches() > 0) {
+        try mlx.engine.submit();
+    }
+    for (ids_c[0..n_prep]) |a| {
+        if (mlx.engine.isOurs(a)) {
+            try mlx.engine.waitWritten(a);
+        } else {
+            try mlx.check(mlx.mlx_array_eval(a));
         }
-        for (ids_c[0..n_prep]) |a| {
-            if (mlx.engine.isOurs(a)) {
-                try mlx.engine.waitWritten(a);
-            } else {
-                try mlx.check(mlx.mlx_array_eval(a));
-            }
-        }
-    } else {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (ids_c[0..n_prep]) |a| _ = mlx.mlx_vector_array_append_value(vec, a);
-        try mlx.check(mlx.mlx_eval(vec));
     }
     self.spec.verify_laps.ple_sync_ns = sync_lap.read();
     const RowPle = struct {
@@ -785,52 +757,15 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
         }
         break :blk pleClaimSpecCapture(self, entry, n);
     };
-    // The engine of our own runs each op as it is built: a leaf filled after the build would already have been read.
-    if (ctx.lazy_ids and !mlx.engine.isStream(self.s) and pleDeferrable(&self.config, n)) {
-        if (qwen4_state.ctxOfConst(ctx).ple_pending != null) return error.PlePendingAlreadySet;
-        @memset(pk, 0);
-        const emb = try mlx.newData(pk.ptr, &shape, .bfloat16);
-        errdefer _ = mlx.mlx_array_free(emb);
-        var emb_ref = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(emb_ref);
-        try mlx.check(mlx.mlx_array_set(&emb_ref, emb));
-        var ids_ref = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(ids_ref);
-        try mlx.check(mlx.mlx_array_set(&ids_ref, token_ids));
-        qwen4_state.ctxOf(ctx).ple_pending = .{ .emb = emb_ref, .token_ids = ids_ref, .entry = entry, .layer = layer, .seq_len = seq_len, .capture = capture };
-        return emb;
-    }
     try pleGatherBf16(self, ctx, token_ids, entry, layer, seq_len, pk, capture);
     return try mlx.newData(pk.ptr, &shape, .bfloat16);
 }
 
-/// A build that reads its routing back on the HOST cannot carry a deferred
-/// leaf: that read evaluates the stream, and an evaluated node never sees
-/// the fill. The EXL3 sorted GEMM builds its window table from the expert
-/// ids past `DECODE_ROWS_MAX` rows, so those widths gather eagerly.
-pub fn pleDeferrable(cfg: *const ModelConfig, rows: usize) bool {
-    if (cfg.expert_layout != .exl3_k4) return true;
-    return rows <= expert_exl3_kernels.DECODE_ROWS_MAX;
-}
-
 /// Claim (or clear) `entry`'s fixed spec-PLE token slot for a gather of
-/// `n` ids, reporting whether the verify history fits it. ONE predicate
-/// for the eager and the deferred arm: with `ple_defer` the gather that
-/// would set `spec_ple_len` runs AFTER the PLE layer's conv capture, which
-/// keys on it — so the length is claimed here, at build time, and the
-/// gather only fills the tokens.
+/// `n` ids, reporting whether the verify history fits it.
 pub fn pleClaimSpecCapture(self: *Trunk, entry: *SSMCacheEntry, n: usize) bool {
     const ctx_len: usize = qwen4_state.ofConst(self).model.?.hash.ngram_size - 1;
     return claimPleSpecCapture(entry, n, ctx_len, self.spec_capture_ssm);
-}
-
-/// Every eval inside a `ple_defer` build reads the leaf as it stands, and
-/// an evaluated node is never recomputed when the leaf's buffer is filled:
-/// a capture the MTP head consumes, and anything a cadence or profiler eval
-/// freezes on the way to it, must be materialized on a FILLED leaf.
-pub fn plePreEval(self: *Trunk, ctx: *ForwardCtx) !void {
-    if (qwen4_state.ctxOfConst(ctx).ple_pending == null) return;
-    try flushDeferredPle(self, ctx);
 }
 
 /// Qwen4ExpTextPLELayer.forward → the `[B,S,hc*hidden]` addend. Batched
@@ -999,7 +934,7 @@ pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, 
                     entry.aux_state = .{ .ctx = null };
                     entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
                 } else {
-                    if (mlx.engine.isStream(self.s) and mlx.engine.arenaActive()) {
+                    if (mlx.engine.arenaActive()) {
                         mlx.engine.setRefusal("qwen4_hc.pleForward: ple_fixed missing during an active arena execution");
                         return error.FixedBlocksHeld;
                     }
@@ -1009,7 +944,7 @@ pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, 
                 }
             }
             if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
-                if (entry.spec_ple_fixed == null and mlx.engine.isStream(self.s) and mlx.engine.arenaActive()) {
+                if (entry.spec_ple_fixed == null and mlx.engine.arenaActive()) {
                     mlx.engine.setRefusal("qwen4_hc.pleForward: spec_ple_fixed missing during an active arena execution");
                     return error.FixedBlocksHeld;
                 }
@@ -1555,7 +1490,7 @@ fn warmHcU8NaxCoolerPso(hidden: c_int, r: c_int, inj: c_int, dtype: mlx.mlx_dtyp
 }
 
 fn readHcD8Pick(
-    s: mlx.mlx_stream,
+    _: mlx.mlx_stream,
     hidden: c_int,
     r: c_int,
     gs: c_int,
@@ -1580,7 +1515,7 @@ fn readHcD8Pick(
     } else null;
     defer if (user_bytes) |ub| a.free(ub);
 
-    const can_query_pso = mlx.engine.isStream(s) and !hc_d8_core.isSealed() and !hc_d8_core.dryNoPipeline() and !hc_d8_stock.isNoting();
+    const can_query_pso = !hc_d8_core.isSealed() and !hc_d8_core.dryNoPipeline() and !hc_d8_stock.isNoting();
     const caps: ?HcD8PsoCaps = if (can_query_pso)
         (queryHcD8CoolerPsoCaps(hidden, r, gs, inj, dtype, rows_per, rows_per, user_bytes != null) catch null)
     else
@@ -1634,7 +1569,7 @@ fn probeAndRecordHcD8Variant(
     known_caps: ?HcD8PsoCaps,
     test_cache_path: ?[]const u8,
 ) !HcD8Variant {
-    if (!mlx.engine.isStream(s) or hc_d8_plan_api.planned() or hc_d8_stock.isNoting() or hc_d8_core.isSealed() or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
+    if (hc_d8_plan_api.planned() or hc_d8_stock.isNoting() or hc_d8_core.isSealed() or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
         return hc_d8_pick.staticFallback(known_caps);
     }
     const caps_now = known_caps orelse (queryHcD8CoolerPsoCaps(hidden, r, gs, inj, dtype, rows_per, rows_per, true) catch null);
@@ -1810,7 +1745,7 @@ fn chooseHcFused8DVariantImpl(
     if (rows_per <= 1 or !hcFused8Eligible(4, hidden, r, 8, gs)) return .unroll_full;
 
     const pkey = HcD8PickKey{
-        .cooler = mlx.engine.isStream(s),
+        .cooler = true,
         .h = hidden,
         .r = r,
         .gs = gs,
@@ -1848,7 +1783,7 @@ fn chooseHcFused8DVariantImpl(
         authoritative = false;
         break :blk_static fb;
     } else blk_probe: {
-        if (!mlx.engine.isStream(s) or hc_d8_plan_api.planned() or hc_d8_stock.isNoting() or hc_d8_core.isSealed() or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
+        if (hc_d8_plan_api.planned() or hc_d8_stock.isNoting() or hc_d8_core.isSealed() or hc_d8_core.dryOn() or hc_d8_core.dryNoPipeline()) {
             return hc_d8_pick.staticFallback(caps);
         }
         break :blk_probe try probeAndRecordHcD8Variant(s, hidden, r, gs, inj, dtype, rows_per, caps, test_cache_path);
@@ -1942,7 +1877,6 @@ fn collectHcD8SettleShape(
 /// before D97 plan recording / envelope restore so dry pipeline discovery and sealed live
 /// execution always choose the identical pre-warmed Cooler pipeline (`latePipelines() == 0`).
 pub fn settleHcFused8D(xfm: *Trunk) !void {
-    if (!mlx.streamIsGpu(xfm.s) or !mlx.engine.isStream(xfm.s)) return;
     const hc: c_int = @intCast(xfm.config.hc_count);
     const hidden: c_int = @intCast(xfm.config.hidden_size);
 
@@ -1996,7 +1930,7 @@ pub const HC_ROW_GROUP: c_int = 8;
 var hc_fused_eps: @import("sushi_exl3").side_cache.SideCache(f32, 1) = .{};
 
 pub fn prepareSharedCache(s: mlx.mlx_stream, eps: f32) !void {
-    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const side: u1 = 1;
     if (hc_fused_eps.get(side, eps) != null) return;
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2031,17 +1965,8 @@ pub const HC_FUSED_MAX_ROWS: c_int = 64;
 pub const HC_FUSED_SIMD_MAX_ROWS: c_int = 32;
 
 /// Above the SIMD ceiling both projections must also qualify for NAX.
-pub inline fn hcFusedMaxRows(s: mlx.mlx_stream) c_int {
-    if (!mlx.engine.isStream(s)) return qwen4_common.MLX_JOINED_MAX_ROWS;
+pub inline fn hcFusedMaxRows(_: mlx.mlx_stream) c_int {
     return if (hcNaxAvailable()) HC_FUSED_MAX_ROWS else HC_FUSED_SIMD_MAX_ROWS;
-}
-
-pub fn hcReadPrepared(_: mlx.mlx_stream, _: mlx.mlx_array, _: HcWeights, _: c_int, _: f32, _: ?HcPending) !?HcFusedOut {
-    return null;
-}
-
-pub fn hcReadPreparedWidth(_: mlx.mlx_stream, _: mlx.mlx_array, _: HcWeights, _: c_int, _: f32, _: ?HcPending, _: c_int) !?HcFusedOut {
-    return null;
 }
 
 pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, width: c_int, eps: f32, pending: ?[]const HcPending) !?[]HcFusedOut {
@@ -2104,9 +2029,8 @@ pub fn hcReadJoinedWidths(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []con
         errdefer _ = mlx.mlx_array_free(out);
         joined_pending = .{ .out = out, .inj = try Join.array(s, injs[0..values.len]) };
     }
-    // On the engine of our own the prepared closure declines; the fused read takes every request's rows in one launch.
-    const full = (try hcReadPreparedWidth(s, joined, w, total, eps, joined_pending, max_rows)) orelse
-        (try hcReadFused(s, joined, 1, total, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, eps, 4, hidden, 8, 64, joined_pending)) orelse return null;
+    // The fused read takes every request's rows in one launch.
+    const full = (try hcReadFused(s, joined, 1, total, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, eps, 4, hidden, 8, 64, joined_pending)) orelse return null;
     defer inline for (.{ "mixed", "inj", "stream" }) |name| {
         if (@field(full, name).ctx != null) _ = mlx.mlx_array_free(@field(full, name));
     };
@@ -2193,8 +2117,8 @@ pub fn hcReadFused(
         if (ish.len != 2 or ish[0] != K or ish[1] != hc) return null;
     }
 
-    const is_cooler = mlx.engine.isStream(s);
-    const side: u1 = @intFromBool(is_cooler);
+    const is_cooler = true;
+    const side: u1 = 1;
     const fast8 = hcFused8Eligible(hc, hidden, R, bits, gsi);
     const use_u8_nax = fast8 and hcFused8U8NaxEligible(hc, hidden, R, bits, gsi, xd);
     const d8_nax_eligible = use_u8_nax and is_cooler and hcD8NaxFits(R, rows);
@@ -2525,20 +2449,6 @@ pub fn fillPleSpecTokens(entry: *SSMCacheEntry, prev: []const u32, ids: []const 
     for (ids, 0..) |id, j| entry.spec_ple_tokens[ctx_len + j] = id;
 }
 
-pub const PlePending = struct {
-    emb: mlx.mlx_array,
-    token_ids: mlx.mlx_array,
-    entry: *SSMCacheEntry,
-    layer: usize,
-    seq_len: c_int,
-    /// Whether the gather owes `entry.spec_ple_tokens` the verify history.
-    /// Decided (and `spec_ple_len` claimed) at BUILD time: the PLE layer's own
-    /// conv capture, later in the same forward, keys on `spec_ple_len` while
-    /// this gather has not run yet, and `spec_capture_ssm` is already back to
-    /// false by the time the flush happens.
-    capture: bool,
-};
-
 /// Advance a PLE entry's (ngram_size-1)-token history past `ids`.
 pub fn advancePlePrev(entry: *SSMCacheEntry, prev: [8]u32, ids: []const u32, ctx_len: usize) void {
     const n = ids.len;
@@ -2556,87 +2466,19 @@ pub fn advancePlePrev(entry: *SSMCacheEntry, prev: [8]u32, ids: []const u32, ctx
     entry.ple_prev_valid = true;
 }
 
-/// Fill the leaf a `ple_defer` forward was built on: the token ids are
-/// read NOW (this is the one host sync of a pipelined qwen4 step), the
-/// rows gathered straight into the leaf's buffer, and the per-entry
-/// n-gram history advanced. No-op without a pending leaf.
-pub fn flushDeferredPle(self: *Trunk, ctx: *ForwardCtx) !void {
-    const p = qwen4_state.ctxOfConst(ctx).ple_pending orelse return;
-    const dst = mlx.mlx_array_data_bfloat16(p.emb) orelse return error.PleLeafUnreadable;
-    const out: [*]u16 = @constCast(dst);
-    try pleGatherBf16(self, ctx, p.token_ids, p.entry, p.layer, p.seq_len, out[0..mlx.mlx_array_size(p.emb)], p.capture);
-    qwen4_state.ctxOf(ctx).ple_pending = null;
-    _ = mlx.mlx_array_free(p.emb);
-    _ = mlx.mlx_array_free(p.token_ids);
-}
-
-/// Fill every pending deferred-PLE leaf of a group in ONE pass. The caller retains
-/// rollback state until the whole round succeeds.
-pub fn flushDeferredPleGroup(self: *Trunk, ctxs: []const *ForwardCtx) !void {
-    var ids: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    var n: usize = 0;
-    defer for (ids[0..n]) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    if (ctxs.len > ids.len) return error.PleGroupTooWide;
-    const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
-    for (ctxs) |ctx| {
-        const p = qwen4_state.ctxOfConst(ctx).ple_pending orelse continue;
-        ids[n] = try plePrepareIds(self, p.token_ids);
-        _ = mlx.mlx_vector_array_append_value(vec, ids[n]);
-        n += 1;
-    }
-    if (n == 0) return;
-    var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-    try mlx.check(mlx.mlx_eval(vec));
-    self.spec.verify_laps.ple_sync_ns = sync_lap.read();
-    kv_cache.deferred_ple_group_syncs += 1;
-    var k: usize = 0;
-    for (ctxs) |ctx| {
-        const p = qwen4_state.ctxOfConst(ctx).ple_pending orelse continue;
-        const dst = mlx.mlx_array_data_bfloat16(p.emb) orelse return error.PleLeafUnreadable;
-        const out: [*]u16 = @constCast(dst);
-        try pleFillFromIds(self, ctx, ids[k], p.entry, p.layer, p.seq_len, out[0..mlx.mlx_array_size(p.emb)], p.capture);
-        k += 1;
-        qwen4_state.ctxOf(ctx).ple_pending = null;
-        _ = mlx.mlx_array_free(p.emb);
-        _ = mlx.mlx_array_free(p.token_ids);
-        if (@import("builtin").is_test) {
-            if (kv_cache.verify_fail_after_flush == k) return error.InjectedGroupFlushFailure;
-        }
-    }
-}
-
-/// Drop a pending leaf without filling it (the forward that built on it
-/// is being abandoned). The spec-PLE slot the build claimed is released
-/// too — no gather ever filled its tokens.
-pub fn discardDeferredPle(_: *Trunk, ctx: *ForwardCtx) void {
-    const p = qwen4_state.ctxOfConst(ctx).ple_pending orelse return;
-    qwen4_state.ctxOf(ctx).ple_pending = null;
-    p.entry.spec_ple_len = 0;
-    if (ctx.batch_slots) |slots| {
-        for (slots) |sc| sc.ssm_entries.?[p.layer].spec_ple_len = 0;
-    }
-    _ = mlx.mlx_array_free(p.emb);
-    _ = mlx.mlx_array_free(p.token_ids);
-}
-
 /// The host side of the n-gram PLE embedding: token ids → hashed rows →
 /// gathered + bf16-packed into `pk` (`[n][emb_dim]`), advancing the
-/// entry's n-gram history. `capture` comes from `pleClaimSpecCapture` at
-/// BUILD time (never re-read off `spec_capture_ssm`, which a deferred
-/// flush sees already cleared).
+/// entry's n-gram history.
 pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, entry: *SSMCacheEntry, layer: usize, seq_len: c_int, pk: []u16, capture: bool) !void {
     const ids_c = try plePrepareIds(self, token_ids);
     defer _ = mlx.mlx_array_free(ids_c);
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-    // On the engine, wait only on the pass that wrote `ids_c`: `mlx_array_eval` also runs
+    // Wait only on the pass that wrote `ids_c`: `mlx_array_eval` also runs
     // `evalPoint()`, which drains the entire open pass (Layer 0) whenever the arena is active.
     // For SSD-backed PLE tables, submit open Layer-0 ops first so GPU executes Layer 0 in parallel
     // with SSD PLE reads; for RAM-backed tables (mmap/inline), keep Layer 0 open without an extra handover.
     const unmapped_ple = if (qwen4_state.ofConst(self).model) |st| !st.table.isRamBacked() else false;
-    if (mlx.engine.isStream(self.s) and mlx.engine.isOurs(ids_c)) {
+    if (mlx.engine.isOurs(ids_c)) {
         if (hc_d8_plan_api.current().mode != .dry and unmapped_ple and mlx.engine.openDispatches() > 0) {
             try mlx.engine.submit();
         }
@@ -2648,12 +2490,9 @@ pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, e
     return pleFillFromIds(self, ctx, ids_c, entry, layer, seq_len, pk, capture);
 }
 
-/// The gather ids as one contiguous int32 array, still LAZY: a group evaluates every
-/// row's ids together so the flush costs ONE host sync, not one per row.
-/// On the engine, hands the pass that writes `token_ids` (a sampled token) to the GPU before a forward encodes on it:
-/// the PLE's host read of the ids then waits for that pass alone, as MLX waits for the sample's graph alone.
-pub fn handOverIdsWriter(s: mlx.mlx_stream, token_ids: mlx.mlx_array) !void {
-    if (!mlx.engine.isStream(s)) return;
+/// Hands the pass that writes `token_ids` (a sampled token) to the GPU before a forward encodes on it:
+/// the PLE's host read of the ids then waits for that pass alone.
+pub fn handOverIdsWriter(_: mlx.mlx_stream, token_ids: mlx.mlx_array) !void {
     var ready = false;
     try mlx.check(mlx._mlx_array_is_available(&ready, token_ids));
     if (!ready) try mlx.engine.submit();
@@ -2663,8 +2502,7 @@ pub fn handOverIdsWriter(s: mlx.mlx_stream, token_ids: mlx.mlx_array) !void {
 /// row's token IDs (e.g. `concat(t1, drafts)` after `mtp_draft`) to the GPU BEFORE Layer 0
 /// encodes on top of it, so Layer 1's `waitWritten` wakes as soon as token IDs are ready
 /// while Layer 0 runs on the GPU in parallel with SSD PLE reads.
-pub fn handOverIdsWriterBatch(s: mlx.mlx_stream, token_rows: []const mlx.mlx_array) !void {
-    if (!mlx.engine.isStream(s)) return;
+pub fn handOverIdsWriterBatch(_: mlx.mlx_stream, token_rows: []const mlx.mlx_array) !void {
     for (token_rows) |tok| {
         var ready = false;
         try mlx.check(mlx._mlx_array_is_available(&ready, tok));
@@ -3346,9 +3184,6 @@ test "fused hyper-connection gate: banks solved at load decide as the per-call s
 test "a forward's PLE read of a sampled token waits for the sample's pass, not for the forward's layers encoded after it" {
     try mlx.requireGpu();
     const t = std.testing;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     var xfm = test_support.testTrunk("qwen4_exp");
     xfm.s = mlx.engine.stream();
     const vals = [_]f32{ 0.5, 3.0, -1.0, 2.0 };
@@ -3376,9 +3211,6 @@ test "a forward's PLE read of a sampled token waits for the sample's pass, not f
 test "the PLE gate on the engine is one dispatch with MLX's bytes, at decode and prefill widths" {
     try mlx.requireGpu();
     const t = std.testing;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     var xfm = test_support.testTrunk("qwen4_exp");
     var rng = std.Random.DefaultPrng.init(0x91e);
     for ([_]c_int{ 1, 7, 4096 }) |rows| {
@@ -3423,9 +3255,6 @@ test "qwen4 hc: a joined verify read on the engine's stream reads every request'
     verify_moe.shared().group_rows = 4;
     defer verify_moe.shared().group_rows = 1;
     if (!verifySharedHardware()) return error.SkipZigTest;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3514,15 +3343,12 @@ test "qwen4 hc: a joined verify read on the engine's stream reads every request'
     }
 }
 
-test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically while legacy MLX declines >16 rows" {
+test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically" {
     try mlx.requireGpu();
     const verify_moe = @import("../verify_moe.zig");
     verify_moe.shared().group_rows = 8;
     defer verify_moe.shared().group_rows = 1;
     if (!verifySharedHardware()) return error.SkipZigTest;
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const a = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4843_3232);
     const rnd = prng.random();
@@ -3704,23 +3530,6 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
                 }
             }
         }
-    }
-
-    // 2. Legacy MLX stream: >16 rows stays declined.
-    {
-        const s = mlx.gpuStream();
-        var owned: std.ArrayList(mlx.mlx_array) = .empty;
-        defer {
-            for (owned.items) |x| _ = mlx.mlx_array_free(x);
-            owned.deinit(a);
-        }
-        const down = try Make.quant8(a, &owned, rnd, s, 320, 10240);
-        const up = try Make.quant8(a, &owned, rnd, s, 10240, 320);
-        const norm_w = try Make.bf16(a, &owned, rnd, s, &.{ 4, 2560 }, 1);
-        const inj_w = try Make.bf16(a, &owned, rnd, s, &.{ 10240, 4 }, 0.05);
-        try testing.expectEqual(@as(c_int, 16), hcFusedMaxRows(s));
-        const x17 = try Make.bf16(a, &owned, rnd, s, &.{ 1, 17, 10240 }, 1);
-        try testing.expect((try hcReadFused(s, x17, 1, 17, norm_w, down[0], down[1], down[2], up[0], up[1], up[2], inj_w, 1e-6, 4, 2560, 8, 64, null)) == null);
     }
 }
 
@@ -4217,9 +4026,6 @@ test "qwen4 metallib FC bounds: resolver rejects OOB static TG/register paramete
 
 test "fused hyper-connection multi-row read is bit-identical to single-row read across ROWS=1..9, BITS=2/4/8, INJ, WR" {
     try mlx.requireGpu();
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5EED1234);
     const rnd = prng.random();
@@ -4481,9 +4287,6 @@ test "pleGatherBf16 inside an active Cooler narrow arena waits only for token_id
     const t = std.testing;
     const core = @import("../tensor/core.zig");
     const qwen4_exp = @import("qwen4_exp.zig");
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
 
     var xfm = testTrunk("qwen4_exp");
     xfm.allocator = t.allocator;
@@ -4579,9 +4382,6 @@ test "pleGatherBf16 inside an active Cooler narrow arena waits only for token_id
 
 test "fused hyper-connection fast8 Qwen4-35B-A3B geometry: 3 dispatches at rows=1 and rows=4, zero late pipelines, bit-identical" {
     try mlx.requireGpu();
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4695,9 +4495,6 @@ test "fused hyper-connection fast8 Qwen4-35B-A3B geometry: 3 dispatches at rows=
 
 test "fused hyper-connection fast8 matches the unfused op chain per element (bf16 and f16, plain and pending)" {
     try mlx.requireGpu();
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const gpu = mlx.gpuStream();
     const eng = mlx.engine.stream();
     const allocator = testing.allocator;
@@ -5062,9 +4859,6 @@ test "pleForward preserves LoopLayerExtra on a looped PLE layer without ple_fixe
 
 test "sushi_hc_read_d8_nu: catalog registration, bit-exactness across rows and inj, and probe-and-pick contract" {
     try mlx.requireGpu();
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const allocator = testing.allocator;
 
     // 1. Catalog resolution & Cooler PSO reflection for both d8 variants.
@@ -5335,44 +5129,6 @@ test "qwen4 hc: qwen4_moe (H=2048, R=256) joined verify reads match per-row hcRe
         }
         try test_support.qkvExpectBitsEqual(s, actual.mixed, want.mixed);
         try test_support.qkvExpectBitsEqual(s, actual.inj, want.inj);
-    }
-
-    // Same width=2 and hidden=2048 with distinct lowrank (256 vs 512) must not alias a cached prepared closure.
-    if (verifySharedHardware() and !mlx.engine.isStream(s)) {
-        const p256 = (try hcReadPreparedWidth(s, h0, w256, 2, 1e-6, null, 16)) orelse return error.Prepared256Declined;
-        defer {
-            _ = mlx.mlx_array_free(p256.mixed);
-            _ = mlx.mlx_array_free(p256.inj);
-        }
-        const w512 = try MakeWeights.build(a, &owned, rnd, s, 2048, 512);
-        const p512 = (try hcReadPreparedWidth(s, h0, w512, 2, 1e-6, null, 16)) orelse return error.Prepared512Declined;
-        defer {
-            _ = mlx.mlx_array_free(p512.mixed);
-            _ = mlx.mlx_array_free(p512.inj);
-        }
-        const want512 = (try hcReadFused(s, h0, 1, 2, w512.norm_w, w512.down_w, w512.down_s, w512.down_b, w512.up_w, w512.up_s, w512.up_b, w512.inject_flat, 1e-6, 4, 2048, 8, 64, null)) orelse return error.HcFused512Declined;
-        defer {
-            _ = mlx.mlx_array_free(want512.mixed);
-            _ = mlx.mlx_array_free(want512.inj);
-        }
-        try test_support.qkvExpectBitsEqual(s, p512.mixed, want512.mixed);
-        try test_support.qkvExpectBitsEqual(s, p512.inj, want512.inj);
-
-        // Unaligned hidden=128 or lowrank=32 must decline cleanly (null) rather than failing inside the closure callback.
-        const nw_bad = try rand(rnd, &.{ 4, 128 }, s);
-        try owned.append(a, nw_bad);
-        const x_bad = try rand(rnd, &.{ 1, 2, 512 }, s);
-        try owned.append(a, x_bad);
-        var w_bad = w256;
-        w_bad.norm_w = nw_bad;
-        try testing.expect((try hcReadPreparedWidth(s, x_bad, w_bad, 2, 1e-6, null, 16)) == null);
-
-        var dw_bad = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(dw_bad);
-        try mlx.check(mlx.mlx_zeros(&dw_bad, &.{ 32, 2048 }, 2, .uint32, s));
-        var w_bad_r = w256;
-        w_bad_r.down_w = dw_bad;
-        try testing.expect((try hcReadPreparedWidth(s, h0, w_bad_r, 2, 1e-6, null, 16)) == null);
     }
 }
 
@@ -5769,13 +5525,8 @@ test "addVerifyPleBatch: gather failure and verify_fault_after_ple_row never hal
 test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP width-invariant, SIMD parity, and sealed zero-late" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
-    const was = mlx.engine.isEnabled();
     const was_sealed = hc_d8_core.sealed;
-    mlx.engine.enabled = true;
-    defer {
-        hc_d8_core.sealed = was_sealed;
-        test_support.restoreEngine(was);
-    }
+    defer hc_d8_core.sealed = was_sealed;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -5938,13 +5689,8 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
 test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows exactly" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
-    const was = mlx.engine.isEnabled();
     const was_sealed = hc_d8_core.sealed;
-    mlx.engine.enabled = true;
-    defer {
-        hc_d8_core.sealed = was_sealed;
-        test_support.restoreEngine(was);
-    }
+    defer hc_d8_core.sealed = was_sealed;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -6034,9 +5780,6 @@ test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows 
 
 test "handOverIdsWriterBatch: submits only for unsettled engine rows and is a no-op on non-engine stream" {
     try mlx.requireGpu();
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
 
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
@@ -6082,9 +5825,6 @@ test "addVerifyPleBatch on engine stream: submits open Layer-0 only for unmapped
     const a = testing.allocator;
     const qwen4_exp = @import("qwen4_exp.zig");
     const engram_store = @import("../engram_store.zig");
-    const was = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
 
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);

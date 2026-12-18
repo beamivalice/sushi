@@ -1990,13 +1990,10 @@ test "gatherQsa256 NAX: dynamic block_topk parity at kb=13, 256, 512, 1024 (MLX 
     const max_kL: c_int = 4201;
     const kv_pool_shape = [_]c_int{ 1, 2, max_kL, 256 };
 
-    for ([_]bool{ false, true }) |use_cooler| {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = use_cooler;
-        defer test_support.restoreEngine(was);
-        const s = if (use_cooler) mlx.engine.stream() else mlx.gpuStream();
-        const scope = if (use_cooler) mlx.engine.enter(s) else null;
-        defer if (scope) |sc| sc.end();
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
 
         var prng = std.Random.DefaultPrng.init(0x4096_BEEF);
         const rnd = prng.random();
@@ -2032,7 +2029,7 @@ test "gatherQsa256 NAX: dynamic block_topk parity at kb=13, 256, 512, 1024 (MLX 
             try std.testing.expect(qsaProbeAllFinite(s, ref));
             const max_stock = try attn256MaxDiff(stock, ref, s);
             const max_nax = try attn256MaxDiff(nax, ref, s);
-            errdefer std.debug.print("[cooler={}] kb={d} kL={d}: max_stock={e} max_nax={e}\n", .{ use_cooler, c.kb, c.kL, max_stock, max_nax });
+            errdefer std.debug.print("[cooler] kb={d} kL={d}: max_stock={e} max_nax={e}\n", .{ c.kb, c.kL, max_stock, max_nax });
             try std.testing.expect(max_nax <= @max(max_stock, QSA_NAX_PROBE_FLOOR));
         }
     }
@@ -2209,28 +2206,6 @@ test "gatherQsa256 NAX: latch is consulted before NAX kernel construction" {
     try std.testing.expectEqual(builds, qsaNaxKernelBuilds());
 }
 
-test "gatherQsa256: declines a non-GPU stream before kernel selection" {
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
-    try std.testing.expect(!mlx.streamIsGpu(cpu));
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
-    var prng = std.Random.DefaultPrng.init(0xc0);
-    const rnd = prng.random();
-    const qL: c_int = 16;
-    const q_shape = [_]c_int{ 1, 24, qL, 256 };
-    const kv_shape = [_]c_int{ 1, 2, qL, 256 };
-    const q = try attn256RandBf16(rnd, &q_shape, cpu);
-    defer _ = mlx.mlx_array_free(q);
-    const k = try attn256RandBf16(rnd, &kv_shape, cpu);
-    defer _ = mlx.mlx_array_free(k);
-    const v = try attn256RandBf16(rnd, &kv_shape, cpu);
-    defer _ = mlx.mlx_array_free(v);
-    var fx = try QsaBlockFixture.build(rnd, qL, qL, 4, 4);
-    defer fx.deinit();
-    try std.testing.expect((try gatherQsa256(cpu, q, k, v, 1.0 / 16.0, fx.blocks, 4)) == null);
-}
-
 test "gatherQsa256: stock then NAX each fire one engaged line" {
     try mlx.requireGpu();
     if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -2280,9 +2255,6 @@ test "qsaBatchedGatherEnabled: default on, override restores the dense padded ma
 
 test "qsa packed FC: sushi_attn_qsa256_packed covers BITS {2,3,4,6,8}, GS {32,64,128}, NSG {1,2,8} bit-exact on sushi.metallib" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2536,9 +2508,6 @@ fn clearCfgCacheForTest(cache: anytype) void {
 
 test "qsaTileUnion: exact 4-way deduplicated merge, masks, and partial tails across edge shapes" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2643,9 +2612,6 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
     qsa_gather_override = true;
     qsa_nax_override = false;
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

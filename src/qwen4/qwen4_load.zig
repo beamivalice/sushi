@@ -199,14 +199,13 @@ fn specWarmMarker(scope: [16]u8, max_width: u32, joined: usize, kv: KVQuantConfi
 /// The head's verify at every draft width up to `max_width`, before the first request; a load without the head skips.
 pub fn warmVerify(config: *const model_mod.ModelConfig, xfm: *Trunk, max_width: u32, kv_config: KVQuantConfig) !void {
     if (qwen4_state.mtpOf(xfm) == null) return;
-    const on_engine = @import("../cooler_side.zig").onEngine(config);
     const joined: usize = @import("qwen4_sched.zig").rowCap(config) orelse 1;
-    const marker: ?[16]u8 = if (on_engine) if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| specWarmMarker(scope, max_width, joined, kv_config) else null else null;
+    const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| specWarmMarker(scope, max_width, joined, kv_config) else null;
     if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
         log.info("[spec-warmup] skipped: the manifest holds all verify, group and head pipelines\n", .{});
         return;
     };
-    if (on_engine and mlx.engine.isStream(xfm.s) and try @import("qwen4_plan.zig").warmSpecVerifyDry(xfm, max_width, kv_config)) {
+    if (try @import("qwen4_plan.zig").warmSpecVerifyDry(xfm, max_width, kv_config)) {
         if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 spec warm", &mk);
         return;
     }
@@ -271,7 +270,7 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
     var lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     const width_cap: usize = @min(@max(max_width, 1), MAX_WIDTH_WARM);
     const group_cap: usize = if (verifyQmmNaxAvailable())
-        (if (mlx.engine.isStream(self.s)) @min(@import("qwen4_sched.zig").rowCap(&self.config) orelse 16, MAX_BATCH_ROWS) else 16)
+        @min(@import("qwen4_sched.zig").rowCap(&self.config) orelse 16, MAX_BATCH_ROWS)
     else
         7;
     const max_rows: usize = @min(specWarmGroupRows(group_cap), MAX_BATCH_ROWS);
@@ -283,7 +282,7 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
             arch_state_mod.releaseGroup(self, &sl.ctx) catch {};
             sl.deinit(self.allocator);
         }
-        if (mlx.engine.isStream(self.s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
+        mlx.engine.trim();
     }
     var head_in = mlx.mlx_array_new();
     defer if (head_in.ctx != null) {

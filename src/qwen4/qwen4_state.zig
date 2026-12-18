@@ -115,12 +115,6 @@ pub const State = struct {
 
     pub const forwardVerifyRowsGrouped = qwen4_forward.forwardQwen4VerifyRows;
 
-    pub fn compile(t: *Trunk, set: arch_state.CompileSet) void {
-        if (!isLoaded(t)) return;
-        if (t.config.linear_num_key_heads > 0) qwen4_gdn.compileGdnGate(t);
-        if (set == .all) qwen4_hc.compileQwen4Hc(t);
-    }
-
     pub const applyHeadKvQuant = qwen4_mtp.qwen4MtpApplyKvQuant;
     pub const buildDraftRerank = qwen4_mtp.qwen4BuildDraftRerank;
     pub const draftShortlists = qwen4_mtp.qwen4DraftShortlistsBatched;
@@ -133,9 +127,6 @@ pub const State = struct {
     pub const resetTables = qwen4_qsa.resetQsaPooledRope;
     pub const releaseGroup = qwen4_ssm_group.ssmGroupRelease;
     pub const dropGroup = qwen4_ssm_group.ssmGroupDrop;
-    pub const flushDeferred = qwen4_hc.flushDeferredPle;
-    pub const flushDeferredGroup = qwen4_hc.flushDeferredPleGroup;
-    pub const discardDeferred = qwen4_hc.discardDeferredPle;
     pub const warmDraftTokens = qwen4_hc.warmDraftPle;
 
     pub fn init(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
@@ -262,9 +253,6 @@ pub const Ctx = struct {
     /// the trunk.
     qsa_entry: ?*trunk.SSMCacheEntry = null,
     qsa_pos_base: c_int = 0,
-    /// The PLE rows a forward over lazy ids (`ForwardCtx.lazy_ids`) left unfilled: `flushDeferredPle` gathers them on
-    /// the host right before the graph is evaluated; a forward evaluated with them pending reads zero rows.
-    ple_pending: ?qwen4_hc.PlePending = null,
     /// Receives the pre-mixer hyper-connection stream `[B, L, hc*hidden]` (all positions), what the MTP head consumes.
     capture_stream_all: ?*mlx.mlx_array = null,
     /// A layer-at-a-time capture: the stream entering the layer, in place of the embedding, and whether the layer

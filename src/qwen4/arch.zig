@@ -117,8 +117,7 @@ test {
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
     var line_buf: [256]u8 = undefined;
     @import("../log.zig").info("{s}\n", .{@import("../cooler_side.zig").line(&line_buf, "[qwen4] forwards", &config)});
-    const held = mlx.engine.isStream(s);
-    if (held) {
+    {
         const exl3_kernels = @import("sushi_exl3").kernels;
         if (config.expert_layout == .exl3_k4) {
             try exl3_kernels.prepareGemmNax(config.expertDecode(), if (config.expert_tile_order == .pair_major) .tile_major else .pack, s);
@@ -180,8 +179,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             }
         }
     }
-    if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
-    if (held and kvOffloadEffective(&xfm.config)) {
+    try qwen4_cooler.ownBuiltWeights(&xfm);
+    if (kvOffloadEffective(&xfm.config)) {
         const bills_policy = @import("../billing/policy.zig");
         const kv = bills_policy.configuredKvQuantFor(&xfm.config);
         const kv_bits: u8 = if (kv.isQuant()) kv.bits else 16;
@@ -258,7 +257,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     }
     try settleExpertStream(allocator, &xfm);
     // Commit and synchronously wire Metal residency sets for all weights + resident/warmed expert slabs before serving.
-    if (held) mlx.engine.touchSync();
+    mlx.engine.touchSync();
     return xfm;
 }
 
@@ -365,16 +364,14 @@ fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) 
 
 pub fn warmup(xfm: Model) !void {
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const on_engine = @import("../cooler_side.zig").onEngine(&xfm.config);
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
-    const marker: ?[16]u8 = if (on_engine) if (cooler_pipelines.settledScope()) |scope| trunkWarmMarker(scope, kv) else null else null;
+    const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope| trunkWarmMarker(scope, kv) else null;
     if (cooler_pipelines.takeWarmMarker(marker, "[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n")) return;
-    if (on_engine and mlx.engine.isStream(xfm.s) and try qwen4_plan.warmTrunkDry(xfm, kv)) {
+    if (try qwen4_plan.warmTrunkDry(xfm, kv)) {
         cooler_pipelines.recordWarmMarker("qwen4 trunk warm", marker);
         return;
     }
     try xfm.warmupTrunk();
-    if (!mlx.engine.isStream(xfm.s)) try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
     cooler_pipelines.recordWarmMarker("qwen4 trunk warm", marker);
 }
 
@@ -387,7 +384,7 @@ const qwen4_sample_plan = @import("qwen4_sample_plan.zig");
 
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const qs = qwen4_state.of(xfm);
-    if (!@import("../cooler_side.zig").onEngine(&xfm.config) or qs.plans != null or qs.recorded != null) return;
+    if (qs.plans != null or qs.recorded != null) return;
     if (qs.model == null) return;
     const bills_policy = @import("../billing/policy.zig");
     const bills_ledger = @import("../billing/ledger_plan.zig");
@@ -440,7 +437,7 @@ pub fn planArena(xfm: Model, chunk: u32) !?u64 {
 
 pub fn planBuild(xfm: Model) !void {
     const qs = qwen4_state.of(xfm);
-    if (!@import("../cooler_side.zig").onEngine(&xfm.config) or qs.plans != null) return;
+    if (qs.plans != null) return;
     if (qs.model == null) return;
     try planRecord(xfm, null);
     const p = qs.recorded orelse return;
@@ -772,9 +769,6 @@ test "issue #483: qwen4 coolerPipelineScope invalidates across in-place loop ada
     const load_settings = @import("../model_load/settings.zig");
     try mlx.requireGpu();
 
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -801,7 +795,6 @@ test "issue #483: qwen4 coolerPipelineScope invalidates across in-place loop ada
         .expert_layout = .exl3_k4,
         .expert_quant_codebook = .spec1,
     };
-    @import("../cooler_side.zig").forTest(&model_cfg, true);
     model_cfg.loop.spec = .{ .enabled = true, .depth = 2 };
 
     const geom: qwen4_loop.Geometry = .{
