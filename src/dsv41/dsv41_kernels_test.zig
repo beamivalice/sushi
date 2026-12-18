@@ -5539,6 +5539,9 @@ test "dsv41 attnFusedPacked: fusedHeads slices packed store to live comp_n < cap
 
 test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==hoisted FP4, edge cases, and JIT" {
     try mlx.requireGpu();
+    const device = @import("sushi_device");
+    const simd_only = device.withProfile(device.simdOnly());
+    defer simd_only.end();
     const was_enabled = mlx.engine.enabled;
     const was_hoist = kernels.hoist_fp4_max_nc_override;
     defer {
@@ -5816,8 +5819,12 @@ test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==h
         const jit_bf16 = try sc_mod.hostF32(try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .float32, null, false));
         try testing.expectEqualSlices(f32, jit_fp4, jit_bf16);
 
-        const band = try bandMask(&jsc, L, wp, window);
-        const ref = try sc_mod.hostF32(try mla_mod.attnCore(&jsc, try jsc.astype(sink, .float32), q, keys, band, unp.rows, unp.ids, scale, .float32));
+        const cs = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cs);
+        var csc = Scope.plain(testing.allocator, cs);
+        defer csc.deinit();
+        const band = try bandMask(&csc, L, wp, window);
+        const ref = try sc_mod.hostF32(try mla_mod.attnCore(&csc, try csc.astype(sink, .float32), q, keys, band, unp.rows, unp.ids, scale, .float32));
         try expectLe("JIT ATTN_FUSED_SOURCE max_rel", maxRelDiff(jit_bf16, ref), attn_nax_bar);
 
         const freqs = try ropeFreqs(&jsc);
