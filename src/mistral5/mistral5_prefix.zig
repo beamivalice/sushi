@@ -1,6 +1,9 @@
 //! Detached checkpoints. GDP needs full state, attention only the committed row prefixes.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const mlx = @import("../mlx.zig");
+const log = @import("../log.zig");
+const vt = @import("../prefix_vfs_tensors.zig");
 const trunk = @import("../trunk.zig");
 const pc = @import("../prefix_cache.zig");
 const disk = @import("../kv_disk_cache.zig");
@@ -158,6 +161,204 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
     return cp.pos;
 }
 
+const DiskInto = struct {
+    r: State,
+    pos: usize,
+    gdp_hist: [native.max_gdp]bool = @splat(false),
+    gdp_state: [native.max_gdp]bool = @splat(false),
+    dsa_kv: [native.max_dsa + 1]usize = @splat(0),
+    dsa_idx: [native.max_dsa + 1]usize = @splat(0),
+    got_hidden: bool = false,
+    failed: ?anyerror = null,
+
+    fn fail(self: *DiskInto, e: anyerror) anyerror {
+        self.failed = e;
+        return e;
+    }
+
+    fn matches(arr: api.Arr, dt: api.Dtype, t: vt.Named) bool {
+        return t.dtype == dt and std.mem.eql(c_int, t.shape, api.getShape(arr));
+    }
+
+    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8 {
+        const self: *DiskInto = @ptrCast(@alignCast(ctx));
+        const r = self.r;
+        const gdp_n: usize = r.spec.gdp_count;
+        const dsa_n: usize = r.spec.dsa_count;
+        if (li < gdp_n) {
+            if (row != 0) return self.fail(error.Mistral5CheckpointMismatch);
+            const g = &r.cache.gdpSlice()[li];
+            const dst = if (field == 0) g.hist else g.state;
+            if (!matches(dst, .float32, t)) return self.fail(error.Mistral5CheckpointMismatch);
+            if (field == 0) self.gdp_hist[li] = true else self.gdp_state[li] = true;
+            return api.core_mod.hostBytes(api.core_mod.of(dst)) catch |e| return self.fail(e);
+        }
+        const dsa_i = li - gdp_n;
+        if (dsa_i >= r.cache.layerCount()) return self.fail(error.Mistral5CheckpointMismatch);
+        if (t.dtype != .uint8 or t.shape.len != 2 or t.shape[0] < 0) return self.fail(error.Mistral5CheckpointMismatch);
+        const width: usize = @intCast(if (field == 0) r.cache.kvWidth(dsa_i) else native.index_width);
+        if (t.shape[1] != @as(c_int, @intCast(width))) return self.fail(error.Mistral5CheckpointMismatch);
+        const rows_n: usize = @intCast(t.shape[0]);
+        if (rows_n == 0) return null;
+        const expected_n = committed(self.pos, dsa_i, dsa_n);
+        if (row > expected_n or rows_n > expected_n - row) return self.fail(error.Mistral5CheckpointMismatch);
+        const dst = if (field == 0) r.cache.dsaSlice()[dsa_i].kv else r.cache.dsaSlice()[dsa_i].index;
+        const raw = api.core_mod.hostBytes(api.core_mod.of(dst)) catch |e| return self.fail(e);
+        const byte_off = row * width;
+        const byte_len = rows_n * width;
+        if (byte_off + byte_len > raw.len) return self.fail(error.Mistral5CheckpointMismatch);
+        if (field == 0) self.dsa_kv[dsa_i] += rows_n else self.dsa_idx[dsa_i] += rows_n;
+        return raw[byte_off..][0..byte_len];
+    }
+
+    fn auxDest(ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 {
+        const self: *DiskInto = @ptrCast(@alignCast(ctx));
+        const r = self.r;
+        if (li != 0 or !r.mtp_enabled or r.hidden.ctx == null) return self.fail(error.Mistral5CheckpointMismatch);
+        if (!matches(r.hidden, .bfloat16, t)) return self.fail(error.Mistral5CheckpointMismatch);
+        self.got_hidden = true;
+        return api.core_mod.hostBytes(api.core_mod.of(r.hidden)) catch |e| return self.fail(e);
+    }
+
+    fn validate(self: *const DiskInto) !void {
+        const r = self.r;
+        const gdp_n: usize = r.spec.gdp_count;
+        const dsa_n: usize = r.spec.dsa_count;
+        for (0..gdp_n) |i| {
+            if (!self.gdp_hist[i] or !self.gdp_state[i]) return error.Mistral5CheckpointMismatch;
+        }
+        for (0..r.cache.layerCount()) |i| {
+            const expected_n = committed(self.pos, i, dsa_n);
+            if (self.dsa_kv[i] != expected_n or self.dsa_idx[i] != expected_n) return error.Mistral5CheckpointMismatch;
+        }
+        if (r.mtp_enabled and !self.got_hidden) return error.Mistral5CheckpointMismatch;
+    }
+};
+
+fn poisonDiskEntry(d: *disk.DiskTier, entry_id: u64, err: anyerror, refusals: u64) void {
+    for (d.entries.items, 0..) |*e, idx| if (e.id == entry_id) {
+        pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
+        break;
+    };
+}
+
+fn failDiskRestore(d: *disk.DiskTier, r: State, target: *trunk.KVCache, old_step: usize, entry_id: u64, err: anyerror, refusals: u64, had_error: bool) void {
+    if (err != error.Cancelled) {
+        log.warn("[mistral5-prefix] SSD restore e{d} failed ({s}); falling back cold\n", .{ entry_id, @errorName(err) });
+        poisonDiskEntry(d, entry_id, err, refusals);
+    }
+    target.step = old_step;
+    r.deinit();
+    mlx.dropLatchedErrorUnless(had_error);
+}
+
+const DiskJob = struct {
+    hc: *pc.HotPrefixCache,
+    d: *disk.DiskTier,
+    r: State,
+    target: *trunk.KVCache,
+    old_step: usize,
+    entry_id: u64,
+    s: api.Stream,
+    into: DiskInto,
+    point: *disk.DiskTier.PointJob,
+
+    fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+        const job: *DiskJob = @ptrCast(@alignCast(ctx));
+        return job.point.step(max_bytes);
+    }
+
+    fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+        const job: *DiskJob = @ptrCast(@alignCast(ctx));
+        defer job.hc.allocator.destroy(job);
+        defer job.point.deinit();
+        const scope = api.enter(job.s);
+        defer scope.end();
+        const cap = mlx.engine.uncapped();
+        defer mlx.engine.capped(cap);
+        const had_error = mlx.errorPending();
+        const refusals = mlx.memoryRefusals();
+        const err = failed orelse blk: {
+            job.d.endPoint(job.point, job.target, job.s) catch |e| break :blk e;
+            job.into.validate() catch |e| break :blk e;
+            for (job.r.cache.gdpSlice()) |*g| g.cold = false;
+            job.r.cache.pos = job.point.pos;
+            job.target.step = job.point.pos;
+            job.hc.last_restored_disk_id = job.entry_id;
+            return .{
+                .matched = job.point.pos,
+                .full_match = false,
+                .slot_owned = true,
+                .disk_restore = .{ .id = job.entry_id, .rows = job.point.pos },
+            };
+        };
+        failDiskRestore(job.d, job.r, job.target, job.old_step, job.entry_id, err, refusals, had_error);
+        return null;
+    }
+};
+
+pub fn planDiskRestore(
+    hc: *pc.HotPrefixCache,
+    d: *disk.DiskTier,
+    r: State,
+    target: *trunk.KVCache,
+    ram: usize,
+    ids: []const u32,
+    tools: bool,
+    media: disk.MediaLimits,
+) ?pc.LookupResult {
+    const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
+    if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
+    if (r.verify != null or match.cp == 0 or match.cp > r.limit) return null;
+    const s = d.arrays_on orelse hc.arrays_on orelse api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+    const cap = mlx.engine.uncapped();
+    defer mlx.engine.capped(cap);
+    const had_error = mlx.errorPending();
+    const refusals = mlx.memoryRefusals();
+    const entry_id = d.entries.items[match.idx].id;
+    const old_step = target.step;
+
+    const job = hc.allocator.create(DiskJob) catch |err| {
+        failDiskRestore(d, r, target, old_step, entry_id, err, refusals, had_error);
+        return null;
+    };
+    job.* = .{
+        .hc = hc,
+        .d = d,
+        .r = r,
+        .target = target,
+        .old_step = old_step,
+        .entry_id = entry_id,
+        .s = s,
+        .into = .{ .r = r, .pos = match.cp },
+        .point = undefined,
+    };
+    r.reset();
+    if (r.cache.capacity > 0) api.core_mod.close();
+    r.reserve(match.cp) catch |err| {
+        failDiskRestore(d, r, target, old_step, entry_id, err, refusals, had_error);
+        hc.allocator.destroy(job);
+        return null;
+    };
+    if (r.mtp_enabled) {
+        r.hidden = api.core_mod.handle(api.ops_mod.reserve(&.{ 1, @intCast(r.dim) }, .bfloat16) catch |err| {
+            failDiskRestore(d, r, target, old_step, entry_id, err, refusals, had_error);
+            hc.allocator.destroy(job);
+            return null;
+        });
+    }
+    const sink: disk.DiskTier.PointSink = .{ .ctx = &job.into, .dest = DiskInto.dest, .aux_dest = DiskInto.auxDest };
+    job.point = d.beginPoint(match.idx, match.cp, count(r), sink, s) catch |err| {
+        failDiskRestore(d, r, target, old_step, entry_id, job.into.failed orelse err, refusals, had_error);
+        hc.allocator.destroy(job);
+        return null;
+    };
+    hc.pending_restore = .{ .ctx = job, .step = DiskJob.step, .finish = DiskJob.finish };
+    return .{ .matched = 0, .full_match = false, .pending = true };
+}
+
 pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, _: ?pc.DflashTarget, s: api.Stream) ?pc.LookupResult {
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
@@ -219,6 +420,16 @@ test "mistral5 prefix digest tags absent MTP history after plain decode" {
     var expected = Hash.init(.{});
     expected.update(&.{ 1, 0, 0, 0, 0, 0, 0, 0, 0 });
     try std.testing.expectEqualSlices(u8, &expected.finalResult(), &actual.finalResult());
+}
+
+test "mistral5 prefix request hooks follow per-arch dispatch without GLM-5 fixed stride bleed" {
+    const prefix_arch = @import("../arch/prefix.zig");
+    var r: model.Request = .{ .limit = 4096 };
+    const ref = @import("../arch/handle.zig").RequestRef{ .member = .{ .mistral5 = &r } };
+    try std.testing.expectEqual(@as(?usize, null), prefix_arch.requestCheckpointStride(ref));
+    try std.testing.expectEqual(@as(?usize, null), prefix_arch.requestCaptureStride(ref));
+    try std.testing.expectEqual(@as(usize, 0), prefix_arch.requestCaptureBackoff(ref, 4, 0, 100));
+    try std.testing.expectEqual(@as(?usize, null), prefix_arch.requestChunkEnd(ref, 0, 1024, 512, 512, 0, false));
 }
 
 test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round-trips across grown segments" {
@@ -432,7 +643,50 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         var got = Hash.init(.{});
         try stateDigest(&src, &want, s);
         try stateDigest(&dst, &got, s);
-        try t.expectEqualSlices(u8, &want.finalResult(), &got.finalResult());
+        const want_digest = want.finalResult();
+        try t.expectEqualSlices(u8, &want_digest, &got.finalResult());
+
+        // Stepped planDiskRestore matches synchronous restore byte-for-byte across multiple units.
+        {
+            var stepped_dst = model.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+            defer stepped_dst.deinit();
+            var stepped_kv = try trunk.KVCache.init(a, 0);
+            defer stepped_kv.deinit();
+            const planned = planDiskRestore(&hc, &hc.disk.?, &stepped_dst, &stepped_kv, 0, tokens[0 .. pos + 1], false, .{}) orelse return error.TestExpectedRestore;
+            try t.expect(planned.pending and hc.pending_restore != null);
+            var steps: usize = 0;
+            while (try hc.stepRestore(4096)) : (steps += 1) {}
+            try t.expect(steps > 0);
+            var stepped_off: usize = 0;
+            const fin = hc.finishRestore(&stepped_off, null) orelse return error.TestExpectedRestore;
+            try t.expectEqual(pos, fin.matched);
+            try t.expectEqual(pos, stepped_off);
+            try t.expectEqual(pos, stepped_kv.step);
+            try t.expect(hc.pending_restore == null and hc.disk.?.restoring == null);
+            var got_stepped = Hash.init(.{});
+            try stateDigest(&stepped_dst, &got_stepped, s);
+            try t.expectEqualSlices(u8, &want_digest, &got_stepped.finalResult());
+        }
     }
     try t.expectEqual(@as(usize, 1), hc.disk.?.entries.items[0].grown.len);
+
+    // Mid-restore cancel frees readied buffers with zero pool asks and leaves the SSD entry intact.
+    {
+        const pos: usize = 720;
+        var cancel_dst = model.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+        defer cancel_dst.deinit();
+        var cancel_kv = try trunk.KVCache.init(a, 0);
+        defer cancel_kv.deinit();
+        const planned = planDiskRestore(&hc, &hc.disk.?, &cancel_dst, &cancel_kv, 0, tokens[0 .. pos + 1], false, .{}) orelse return error.TestExpectedRestore;
+        try t.expect(planned.pending and hc.pending_restore != null);
+        try t.expect(try hc.stepRestore(4096));
+        const asks = api.core_mod.stats().asks;
+        var cancel_off: usize = 0;
+        try t.expect(hc.finishRestore(&cancel_off, error.Cancelled) == null);
+        try t.expectEqual(asks, api.core_mod.stats().asks);
+        try t.expectEqual(@as(usize, 0), cancel_off);
+        try t.expect(hc.pending_restore == null and hc.disk.?.restoring == null);
+        try t.expectEqual(@as(usize, 0), cancel_kv.step);
+        try t.expect(!hc.disk.?.entryPoisoned(hc.disk.?.entries.items[0].id));
+    }
 }

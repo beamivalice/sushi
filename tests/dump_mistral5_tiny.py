@@ -31,7 +31,7 @@ QUANTIZATION = {
 
 PARAMS = {
     "dim": 256, "n_layers": 8, "head_dim": 256, "hidden_dim": 512, "n_heads": 2, "n_kv_heads": 1, "rope_theta": 10000.0,
-    "norm_eps": 1e-05, "vocab_size": 1024, "tied_embeddings": False, "max_position_embeddings": 65536, "nope": "nope",
+    "norm_eps": 1e-05, "vocab_size": 1024, "tied_embeddings": False, "max_position_embeddings": 1048576, "nope": "nope",
     "dsa": {"topk": 2048, "n_heads": 2, "head_dim": 128, "rope_head_dim": 0, "match_nope": True, "ssmax_scaling": False,
             "norm_eps": 1e-06, "sharing": "off,off,full,off,off,off,off,full", "fp8_indexer": True, "fp8_kv_cache": True},
     "moe": {"num_experts": 8, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": 64, "num_shared_experts": 1,

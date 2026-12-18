@@ -42,6 +42,8 @@ const commonPrefixLen = types.commonPrefixLen;
 pub const PointSink = struct {
     ctx: *anyopaque,
     dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8,
+    /// Optional sink for unsegmented `.aux` tensors (e.g. Mistral 5 MTP handover `l0.aux`).
+    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 = null,
     /// Optional alternate snapshot layer count accepted from the point file (e.g. DSV4.1 with vs without DSpark stages).
     alt_n_layers: ?usize = null,
     /// Optional metadata callback invoked once the point file's `layers` header is validated.
@@ -109,9 +111,14 @@ pub const PointRead = struct {
         if (t.key[0] != 'l') return error.DiskCacheCorruptSsm;
         const li = std.fmt.parseInt(usize, t.key[1..dot], 10) catch return error.DiskCacheCorruptSsm;
         const name = t.key[dot + 1 ..];
-        const field: u1 = if (std.mem.eql(u8, name, "conv")) 0 else if (std.mem.eql(u8, name, "ssm")) 1 else return error.DiskCacheCorruptSsm;
         const max_layers = if (r.file_layers > 0) r.file_layers else r.n_layers;
         if (li >= max_layers) return error.DiskCacheCorruptSsm;
+        if (std.mem.eql(u8, name, "aux")) {
+            if (r.segment > 0) return error.DiskCacheCorruptSsm;
+            const cb = r.sink.aux_dest orelse return error.DiskCacheCorruptSsm;
+            return cb(r.sink.ctx, li, t);
+        }
+        const field: u1 = if (std.mem.eql(u8, name, "conv")) 0 else if (std.mem.eql(u8, name, "ssm")) 1 else return error.DiskCacheCorruptSsm;
         // A growing array's rows past the segments sit in the point's own file (`encodePoint`); a fixed one is whole.
         const div: u32 = if (li < r.divs.len) r.divs[li] else 0;
         const grows = div > 0 and r.span % div == 0 and t.shape.len == 2 and t.shape[0] > 0;

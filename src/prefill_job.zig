@@ -511,8 +511,8 @@ pub const PrefillJob = struct {
         const cp_stride_base: usize = @import("billing/ledger_plan.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
         const raw_ssm_cp_stride: usize = if (!want_ssm_cp)
             0
-        else if (arch_request != null)
-            prefix_arch.requestCheckpointStride()
+        else if (arch_request) |req|
+            prefix_arch.requestCheckpointStride(req) orelse prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base)
         else
             prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base);
         const arch_capture_min: usize = if (want_ssm_cp and arch_request == null and (xfm.config.static_prefill_chunk != 0 or cp_stride_base >= 2048))
@@ -525,7 +525,7 @@ pub const PrefillJob = struct {
             raw_ssm_cp_stride;
         // Where a checkpoint is captured: GLM chunks on its chunk grid but keeps points only on the wider
         // restore-point grid; CED archs lift both stride and capture grid together so interior chunks skip the decoder.
-        const cp_grid: usize = if (arch_request != null and want_ssm_cp) prefix_arch.requestCaptureStride() else ssm_cp_stride;
+        const cp_grid: usize = if (want_ssm_cp) (if (arch_request) |req| prefix_arch.requestCaptureStride(req) orelse ssm_cp_stride else ssm_cp_stride) else ssm_cp_stride;
         // Absolute KV position of `prompt_ids[0]`. Warm-path callers (the
         // scheduler after restoring a checkpoint) pass the matched prefix
         // length so the snapshots stamp positions valid in the full original
@@ -888,8 +888,9 @@ pub const PrefillJob = struct {
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
-        var end = if (pack_end) |pe| pe else if (self.arch_request != null)
-            prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+        var end = if (pack_end) |pe| pe else if (self.arch_request) |req|
+            prefix_arch.requestChunkEnd(req, self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive) orelse
+                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
             prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;

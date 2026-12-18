@@ -557,20 +557,24 @@ pub fn restorableCheckpoint(request: ?arch_state.RequestRef, pos: usize) bool {
     }
 }
 
-/// The absolute-position grid a request's prefill chunks on.
-pub fn requestCheckpointStride() usize {
-    inline for (tags) |t| {
-        if (comptime pt(t).request_checkpoint_stride) |f| return f();
+/// The absolute-position grid a request's prefill chunks on, when the request's arch overrides the launch stride.
+pub fn requestCheckpointStride(request: arch_state.RequestRef) ?usize {
+    switch (request.arch()) {
+        inline else => |t| {
+            if (comptime pt(t).request_checkpoint_stride) |f| return f();
+        },
     }
-    @panic("no arch keeps a slot request");
+    return null;
 }
 
-/// The grid its checkpoints are kept on.
-pub fn requestCaptureStride() usize {
-    inline for (tags) |t| {
-        if (comptime pt(t).request_capture_stride) |f| return f();
+/// The grid its checkpoints are kept on, when the request's arch overrides the chunk stride.
+pub fn requestCaptureStride(request: arch_state.RequestRef) ?usize {
+    switch (request.arch()) {
+        inline else => |t| {
+            if (comptime pt(t).request_capture_stride) |f| return f();
+        },
     }
-    @panic("no arch keeps a slot request");
+    return null;
 }
 
 /// Tail tokens the chunk loop holds back for the final checkpoint, for a prompt of `prompt_len` starting at `offset`,
@@ -584,12 +588,14 @@ pub fn requestCaptureBackoff(request: arch_state.RequestRef, cap: u32, offset: u
     @panic("no arch keeps a slot request");
 }
 
-/// The end of the next prefill chunk, which lands on every grid point.
-pub fn requestChunkEnd(pos: usize, prefix_len: usize, default_chunk: usize, grid: usize, offset: usize, adaptive_width: bool) usize {
-    inline for (tags) |t| {
-        if (comptime pt(t).request_chunk_end) |f| return f(pos, prefix_len, default_chunk, grid, offset, adaptive_width);
+/// The end of the next prefill chunk, when the request's arch overrides the default chunk grid walk.
+pub fn requestChunkEnd(request: arch_state.RequestRef, pos: usize, prefix_len: usize, default_chunk: usize, grid: usize, offset: usize, adaptive_width: bool) ?usize {
+    switch (request.arch()) {
+        inline else => |t| {
+            if (comptime pt(t).request_chunk_end) |f| return f(pos, prefix_len, default_chunk, grid, offset, adaptive_width);
+        },
     }
-    @panic("no arch keeps a slot request");
+    return null;
 }
 
 /// The stored-state layout the SSD namespace is keyed by, when the loaded arch names more than the config's own tag.
