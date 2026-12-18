@@ -118,35 +118,58 @@ pub const Kind = enum {
 };
 const Reader = struct {
     weights: *const Weights,
-    fn conv(self: *Reader, p: []const u8, rows: [3]c_int, k: c_int) !Arr {
+    pub fn conv(self: *Reader, p: []const u8, rows: [3]c_int, k: c_int) !Arr {
         return self.get(p, "attention.conv", &.{ try convRows(rows), k }, .bf16);
     }
 
     fn field(self: *Reader, p: []const u8, suffix: []const u8) !Arr {
         var buf: [192]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "{s}experts.{s}", .{ p, suffix });
-        return self.weights.get(name) orelse error.MissingWeight;
+        return self.weights.get(name) orelse {
+            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in Reader.field: {s}\n", .{name});
+            return error.MissingWeight;
+        };
     }
 
-    fn bank(self: *Reader, p: []const u8, m: cfg.MoeConfig) !ragged.RaggedBank {
-        var result: ragged.RaggedBank = undefined;
-        inline for (std.meta.fields(ragged.RaggedBank)) |f| {
-            if (f.type == Arr) @field(result, f.name) = try self.field(p, f.name);
-            if (f.type == ragged.Scales) {
-                inline for (std.meta.fields(ragged.Scales)) |sf|
-                    @field(@field(result, f.name), sf.name) = try self.field(p, f.name ++ "." ++ sf.name);
-            }
-        }
-        const heights = try api.data(u32, result.expert_h);
+    fn scales(self: *Reader, p: []const u8, comptime tag: []const u8) !ragged.Scales {
+        return .{
+            .raw = try self.field(p, tag ++ ".raw"),
+            .codes = try self.field(p, tag ++ ".codes"),
+            .scale_mode = try self.field(p, tag ++ ".scale_mode"),
+            .lut = try self.field(p, tag ++ ".lut"),
+            .row_base = try self.field(p, tag ++ ".row_base"),
+            .row_off = try self.field(p, tag ++ ".row_off"),
+            .esc_off = try self.field(p, tag ++ ".esc_off"),
+            .esc_idx = try self.field(p, tag ++ ".esc_idx"),
+            .esc_val = try self.field(p, tag ++ ".esc_val"),
+        };
+    }
+
+    pub fn bank(self: *Reader, p: []const u8, m: cfg.MoeConfig) !ragged.RaggedBank {
+        const expert_h = try self.field(p, "expert_h");
+        const heights = try api.data(u32, expert_h);
         if (heights.len != m.num_experts) return error.InvalidWeightShape;
-        result.max_h = @intCast(std.mem.max(u32, heights));
-        return result;
+        return .{
+            .max_h = @intCast(std.mem.max(u32, heights)),
+            .expert_h = expert_h,
+            .w1_data = try self.field(p, "w1_data"),
+            .w2_data = try self.field(p, "w2_data"),
+            .w1_offs16 = try self.field(p, "w1_offs16"),
+            .w2_offs16 = try self.field(p, "w2_offs16"),
+            .ws1_offs = try self.field(p, "ws1_offs"),
+            .ws2_offs = try self.field(p, "ws2_offs"),
+            .ws1 = try self.scales(p, "ws1"),
+            .ws2 = try self.scales(p, "ws2"),
+        };
     }
 
-    fn get(self: *Reader, prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: Kind) !Arr {
+    pub fn get(self: *Reader, prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: Kind) !Arr {
         var buf: [192]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, suffix });
-        const arr = self.weights.get(name) orelse return error.MissingWeight;
+        const arr = self.weights.get(name) orelse {
+            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in Reader.get: {s}\n", .{name});
+            return error.MissingWeight;
+        };
         if (api.dtype(arr) != kind.dtype() or !std.mem.eql(c_int, api.getShape(arr), shape)) return error.InvalidWeight;
         return arr;
     }
