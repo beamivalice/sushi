@@ -184,11 +184,154 @@ const attention_group2 =
     \\}
 ;
 
+// 16-head FP8 MQA via simdgroup_half8x8 -> float (2 H x 4 D SGs, 6,752 B TG).
+const attention_smat16 =
+    \\uint h0=threadgroup_position_in_grid.x*16u, t=threadgroup_position_in_grid.y;
+    \\uint tid=thread_position_in_threadgroup.x, lane=tid&31u, sg=tid>>5u;
+    \\uint sg_h=sg&1u, sg_d=sg>>1u;
+    \\uint visible=uint(start[0])+t+1u, n=min(visible,2048u);
+    \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
+    \\constexpr uint KV_STRIDE=264u;
+    \\threadgroup uchar* tg_raw=reinterpret_cast<threadgroup uchar*>(tg_mem);
+    \\threadgroup half (*kv_tg)[KV_STRIDE]=reinterpret_cast<threadgroup half (*)[KV_STRIDE]>(tg_raw);
+    \\threadgroup float (*s_tg)[4][8][8]=reinterpret_cast<threadgroup float (*)[4][8][8]>(tg_raw+4224u);
+    \\threadgroup half (*p_tg)[8][8]=reinterpret_cast<threadgroup half (*)[8][8]>(tg_raw+6272u);
+    \\threadgroup float (*alpha_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6528u);
+    \\threadgroup float (*m_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6592u);
+    \\threadgroup float (*z_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6656u);
+    \\threadgroup uint* idx_tg=reinterpret_cast<threadgroup uint*>(tg_raw+6720u);
+    \\uint ki=tid>>5u, kl=tid&31u;
+    \\simdgroup_matrix<half,8,8> q_mat[8];
+    \\#pragma clang loop unroll(full)
+    \\for(uint hh=0;hh<2u;hh++) {
+    \\    const device bfloat16_t* qp=q+base+(hh*8u+ki)*256u+kl*8u;
+    \\    bfloat4 q0=*reinterpret_cast<const device bfloat4*>(qp);
+    \\    bfloat4 q1=*reinterpret_cast<const device bfloat4*>(qp+4u);
+    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=half4(float4(q0));
+    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=half4(float4(q1));
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(sg_h==hh) {
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint k=0;k<8u;k++) simdgroup_load(q_mat[k],&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\simdgroup_matrix<float,8,8> o_mat[8];
+    \\#pragma clang loop unroll(full)
+    \\for(uint k=0;k<8u;k++) o_mat[k]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\if(tid<16u) {
+    \\    m_tg[tid>>3u][tid&7u]=-INFINITY;
+    \\    z_tg[tid>>3u][tid&7u]=0.0f;
+    \\}
+    \\uint row_i=((lane>>2u)&4u)|((lane>>1u)&3u);
+    \\uint col_j=((lane>>1u)&4u)|((lane&1u)<<1u);
+    \\for(uint p0=0;p0<n;p0+=8u) {
+    \\    if(tid<8u) {
+    \\        uint p=p0+tid;
+    \\        uint j=(p<n) ? (visible<=2048u ? p : uint(ids[size_t(t)*2048u+p])) : 0xffffffffu;
+    \\        idx_tg[tid]=(j<visible) ? j : 0xffffffffu;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    {
+    \\        uint j=idx_tg[ki];
+    \\        half4 h0=half4(0.0h), h1=half4(0.0h);
+    \\        if(j!=0xffffffffu) {
+    \\            const device uchar* row=cache+size_t(j)*528u;
+    \\            float sc=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
+    \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+kl*8u);
+    \\            h0=half4(m5_decode(as_type<uchar4>(raw.x))*sc);
+    \\            h1=half4(m5_decode(as_type<uchar4>(raw.y))*sc);
+    \\        }
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    simdgroup_float8x8 s_acc=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint k=0;k<8u;k++) {
+    \\        simdgroup_matrix<half,8,8> k_mat;
+    \\        simdgroup_load(k_mat,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
+    \\        simdgroup_multiply_accumulate(s_acc,q_mat[k],k_mat,s_acc);
+    \\    }
+    \\    simdgroup_store(s_acc,&s_tg[sg_h][sg_d][0][0],8);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(tid<16u) {
+    \\        uint hh=tid>>3u, hr=tid&7u;
+    \\        float sc[8];
+    \\        float block_max=-INFINITY;
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint c=0;c<8u;c++) {
+    \\            float sum=s_tg[hh][0][hr][c]+s_tg[hh][1][hr][c]+s_tg[hh][2][hr][c]+s_tg[hh][3][hr][c];
+    \\            sc[c]=(idx_tg[c]!=0xffffffffu) ? sum*0.0625f : -INFINITY;
+    \\            block_max=max(block_max,sc[c]);
+    \\        }
+    \\        float prev_m=m_tg[hh][hr], prev_z=z_tg[hh][hr];
+    \\        float next_m=max(prev_m,block_max);
+    \\        float alpha=1.0f;
+    \\        if(block_max>-INFINITY) {
+    \\            alpha=(prev_z>0.0f) ? precise::exp(prev_m-next_m) : 0.0f;
+    \\            float block_z=0.0f;
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint c=0;c<8u;c++) {
+    \\                float w=(idx_tg[c]!=0xffffffffu) ? precise::exp(sc[c]-next_m) : 0.0f;
+    \\                p_tg[hh][hr][c]=half(w);
+    \\                block_z+=w;
+    \\            }
+    \\            m_tg[hh][hr]=next_m;
+    \\            z_tg[hh][hr]=prev_z*alpha+block_z;
+    \\        } else {
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint c=0;c<8u;c++) p_tg[hh][hr][c]=half(0.0f);
+    \\        }
+    \\        alpha_tg[hh][hr]=alpha;
+    \\    }
+    \\    {
+    \\        uint j=idx_tg[ki];
+    \\        half4 h0=half4(0.0h), h1=half4(0.0h);
+    \\        if(j!=0xffffffffu) {
+    \\            const device uchar* row=cache+size_t(j)*528u;
+    \\            float sc=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)];
+    \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
+    \\            h0=half4(m5_decode(as_type<uchar4>(raw.x))*sc);
+    \\            h1=half4(m5_decode(as_type<uchar4>(raw.y))*sc);
+    \\        }
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float a=alpha_tg[sg_h][row_i];
+    \\    simdgroup_matrix<half,8,8> p_mat;
+    \\    simdgroup_load(p_mat,&p_tg[sg_h][0][0],8);
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint k=0;k<8u;k++) {
+    \\        o_mat[k].thread_elements()[0]*=a;
+    \\        o_mat[k].thread_elements()[1]*=a;
+    \\        simdgroup_matrix<half,8,8> v_mat;
+    \\        simdgroup_load(v_mat,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE);
+    \\        simdgroup_multiply_accumulate(o_mat[k],p_mat,v_mat,o_mat[k]);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\float denom=z_tg[sg_h][row_i];
+    \\float inv_z=denom>0.0f ? (1.0f/denom) : 0.0f;
+    \\size_t out_row=base+(sg_h*8u+row_i)*256u+sg_d*64u+col_j;
+    \\#pragma clang loop unroll(full)
+    \\for(uint k=0;k<8u;k++) {
+    \\    auto el=o_mat[k].thread_elements();
+    \\    out[out_row+k*8u+0u]=bfloat16_t(el[0]*inv_z);
+    \\    out[out_row+k*8u+1u]=bfloat16_t(el[1]*inv_z);
+    \\}
+;
+
 pub const attention_source =
-    \\threadgroup float part[8][128];
-    \\if(FP8 && threadgroups_per_grid.x*2u==uint(N_HEADS)) {
+    \\alignas(16) threadgroup uint4 tg_mem[422];
+    \\if(FP8 && threadgroups_per_grid.x*16u==uint(N_HEADS)) {
+++ "\n" ++ attention_smat16 ++ "\n" ++
+    \\} else if(FP8 && threadgroups_per_grid.x*2u==uint(N_HEADS)) {
+    \\threadgroup float (*part)[128]=reinterpret_cast<threadgroup float (*)[128]>(tg_mem);
 ++ "\n" ++ attention_group2 ++ "\n" ++
     \\} else {
+    \\threadgroup float (*part)[128]=reinterpret_cast<threadgroup float (*)[128]>(tg_mem);
 ++ "\n" ++ attention_single ++ "\n" ++
     \\}
 ;
@@ -429,9 +572,11 @@ pub const mma_source =
     \\}
 ;
 
+const attn_header = "#include <metal_simdgroup_matrix>\n" ++ idx.fp8_header;
+
 pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_kv_write", .source = store_source, .header = idx.fp8_header, .inputs = &.{ input("k", .bfloat16), input("v", .bfloat16), input("start", .int32) }, .outputs = &.{output("cache", .uint8)}, .params = &.{.{ .name = "FP8", .kind = .fc_bool }} },
-    .{ .name = "sushi_m5_sparse_mqa", .source = attention_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
+    .{ .name = "sushi_m5_sparse_mqa", .source = attention_source, .header = attn_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_mma", .source = mma_source, .nax = true, .header = mma_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_split", .source = split_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{ output("part_out", .float32), output("part_ml", .float32) }, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_reduce", .source = reduce_source, .inputs = &.{ input("part_out", .float32), input("part_ml", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "N_HEADS", .kind = .fc_int }} },
@@ -520,6 +665,8 @@ fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, 
     } else {
         try reduceConfig(cfg, t, n_heads);
         if (mma) {
+            cfg.grid[0] = @divExact(n_heads, 16) * 256;
+        } else if (fp8 and @rem(n_heads, 16) == 0) {
             cfg.grid[0] = @divExact(n_heads, 16) * 256;
         } else if (fp8 and @rem(n_heads, 2) == 0) {
             cfg.grid[0] = @divExact(n_heads, 2) * 256;
@@ -670,14 +817,14 @@ test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
     try std.testing.expect(specs[2].nax);
     var scalar: api.KernelConfig = .{};
     try std.testing.expectEqual(1, try attentionConfig(&scalar, 16, 32, true, 4096, false));
-    try std.testing.expectEqual([3]c_int{ 16 * 256, 16, 1 }, scalar.grid);
+    try std.testing.expectEqual([3]c_int{ 2 * 256, 16, 1 }, scalar.grid);
     for ([_]c_int{ 1, 2, 4, 8, 16, 32, 17 }) |heads| {
         for ([_]bool{ true, false }) |fp8| {
             for ([_]c_int{ 1, 2, 3, 5, 6, 7, 15, 16, 19 }) |t| {
                 var cfg: api.KernelConfig = .{};
                 const spec = specs[try attentionConfig(&cfg, t, heads, fp8, 255 - t, true)];
                 const fallback = heads < 16 or heads == 17 or t < 16;
-                const expected_tgs = if (!fallback) @divExact(heads, 16) else if (fp8 and @rem(heads, 2) == 0) @divExact(heads, 2) else heads;
+                const expected_tgs = if (!fallback) @divExact(heads, 16) else if (fp8 and @rem(heads, 16) == 0) @divExact(heads, 16) else if (fp8 and @rem(heads, 2) == 0) @divExact(heads, 2) else heads;
                 try std.testing.expectEqualStrings(if (fallback) "sushi_m5_sparse_mqa" else "sushi_m5_sparse_mqa_mma", spec.name);
                 try std.testing.expectEqual([3]c_int{ expected_tgs * 256, t, 1 }, cfg.grid);
                 try std.testing.expectEqual([3]c_int{ 256, 1, 1 }, cfg.group);
@@ -781,5 +928,105 @@ test "mistral5_attn direct row writes match concatenated FP8 and BF16 attention"
         const expected = try api.concat(&parts, 0);
         defer api.free(expected);
         try std.testing.expectEqualSlices(u16, try api.data(u16, expected), try api.data(u16, out));
+    }
+}
+
+test "mistral5_attn smat16 matches attendRef for 16/32 heads dense and sparse" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    for ([_]c_int{ 16, 32 }) |n_heads| {
+        for ([_]struct { visible: usize, sparse: bool }{
+            .{ .visible = 37, .sparse = false },
+            .{ .visible = 2100, .sparse = true },
+        }) |case| {
+            const t: usize = 2;
+            const visible = case.visible;
+            const p0: c_int = @intCast(visible - t);
+            var prng = std.Random.DefaultPrng.init(0x51a716 ^ @as(u64, @intCast(n_heads)) ^ visible);
+            const rng = prng.random();
+
+            const q_len = t * @as(usize, @intCast(n_heads)) * 256;
+            const q_f32 = try std.testing.allocator.alloc(f32, q_len);
+            defer std.testing.allocator.free(q_f32);
+            const q_bf16 = try std.testing.allocator.alloc(u16, q_len);
+            defer std.testing.allocator.free(q_bf16);
+            for (q_f32, q_bf16) |*qf, *qb| {
+                const v = (rng.float(f32) - 0.5) * 1.5;
+                qf.* = mlp.bf(v);
+                qb.* = @truncate(@as(u32, @bitCast(qf.*)) >> 16);
+            }
+
+            const cache_rows = try std.testing.allocator.alloc(Row, visible);
+            defer std.testing.allocator.free(cache_rows);
+            for (cache_rows) |*r| {
+                var k: [256]f32 = undefined;
+                var v: [256]f32 = undefined;
+                for (&k, &v) |*ke, *ve| {
+                    ke.* = (rng.float(f32) - 0.5) * 1.5;
+                    ve.* = (rng.float(f32) - 0.5) * 1.5;
+                }
+                r.* = packRef(&k, &v);
+            }
+
+            const ids_len = t * idx.topk;
+            const ids_buf = try std.testing.allocator.alloc(i32, ids_len);
+            defer std.testing.allocator.free(ids_buf);
+            for (0..t) |ti| {
+                const row_ids = ids_buf[ti * idx.topk ..][0..idx.topk];
+                for (row_ids, 0..) |*id, i| {
+                    // Include an all-masked block (i in 8..16) and sparse picks across visible rows.
+                    if (case.sparse and i >= 8 and i < 16) {
+                        id.* = -1;
+                    } else if (i < 64) {
+                        id.* = @intCast(rng.uintLessThan(usize, visible - (t - 1 - ti)));
+                    } else {
+                        id.* = -1;
+                    }
+                }
+            }
+
+            const q_t = try api.newData(q_bf16.ptr, &.{ @intCast(t), n_heads * 256 }, .bfloat16);
+            defer api.free(q_t);
+            const cache_bytes = std.mem.sliceAsBytes(cache_rows);
+            const cache_t = try api.newData(cache_bytes.ptr, &.{ @intCast(visible), fp8_row_bytes }, .uint8);
+            defer api.free(cache_t);
+            const ids_t = try api.newData(ids_buf.ptr, &.{ @intCast(t), idx.topk }, .int32);
+            defer api.free(ids_t);
+            const start_t = try api.newData(&p0, &.{1}, .int32);
+            defer api.free(start_t);
+
+            var cfg: api.KernelConfig = .{
+                .grid = .{ @divExact(n_heads, 16) * 256, @intCast(t), 1 },
+                .group = .{ 256, 1, 1 },
+            };
+            try cfg.addOutput(&.{ @intCast(t), n_heads * 256 }, .bfloat16);
+            try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+            try cfg.addTemplate("FP8", .{ .boolean = true });
+            const out_t = try api.launchInto(try mlp.kernel(specs[1]), &.{ q_t, cache_t, ids_t, start_t }, &cfg, api.none);
+            defer api.free(out_t);
+            const got_bf16 = try api.data(u16, out_t);
+
+            var max_diff: f32 = 0;
+            for (0..t) |ti| {
+                const vis_ti = @as(usize, @intCast(p0)) + ti + 1;
+                const picks: ?[]const i32 = if (case.sparse) ids_buf[ti * idx.topk ..][0..idx.topk] else null;
+                for (0..@intCast(n_heads)) |hi| {
+                    const q_slice = q_f32[(ti * @as(usize, @intCast(n_heads)) + hi) * 256 ..][0..256];
+                    const exp = attendRef(q_slice, cache_rows, vis_ti, picks);
+                    const got_slice = got_bf16[(ti * @as(usize, @intCast(n_heads)) + hi) * 256 ..][0..256];
+                    for (exp, got_slice) |e, gb| {
+                        const g: f32 = @bitCast(@as(u32, gb) << 16);
+                        const d = @abs(e - g);
+                        if (d > max_diff) max_diff = d;
+                    }
+                }
+            }
+            try std.testing.expect(max_diff <= 0.025);
+        }
     }
 }
