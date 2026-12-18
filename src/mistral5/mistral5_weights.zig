@@ -164,6 +164,12 @@ const Reader = struct {
         return self.get(p, "attention.conv", &.{ try convRows(rows), k }, .bf16);
     }
 
+    pub fn hasField(self: *Reader, p: []const u8, suffix: []const u8) bool {
+        var buf: [192]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "{s}experts.{s}", .{ p, suffix }) catch return false;
+        return self.weights.get(name) != null;
+    }
+
     fn field(self: *Reader, p: []const u8, suffix: []const u8) !Arr {
         var buf: [192]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "{s}experts.{s}", .{ p, suffix });
@@ -517,6 +523,16 @@ fn pair1Bank(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.MoeConfig, 
     return .{ .groups = groups };
 }
 
+fn usesPair1(r: anytype, p: []const u8, pack: ?cfg.PackConfig) !bool {
+    const meta = pack orelse return false;
+    if (meta.expert_format != .pair1) return false;
+    // Schema writers have no source to inspect and always emit PAIR1.
+    if (!@hasDecl(@TypeOf(r.*), "hasField")) return true;
+    if (r.hasField(p, "pair1_meta")) return true;
+    if (meta.hybrid_probe and r.hasField(p, "expert_h")) return false;
+    return error.MissingWeight;
+}
+
 fn moe(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_shortcut: bool, moe_idx: u16) !LatentMoeW {
     const m = config.moe;
     const dim = try dimCast(config.dim);
@@ -535,7 +551,7 @@ fn moe(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Config, i
         .routed_expert_norm = try r.get(p, "routed_expert_norm.weight", &.{latent}, .bf16),
         .routed_expert_up_proj = try linear(r, p, "routed_expert_up_proj", dim, latent, false, config.pack),
         .shared_experts = try mlp(r, p, "shared_experts", dim, shared_hidden, config.fp8_trunk, config.pack),
-        .bank = if (config.pack != null and config.pack.?.expert_format == .pair1)
+        .bank = if (try usesPair1(r, p, config.pack))
             .{ .pair1 = if (!skip_bank and @hasDecl(@TypeOf(r.*), "pair1Meta")) try pair1Bank(a, r, p, m, try r.pair1Meta(p)) else return error.InvalidMistral5Pack }
         else if (skip_bank)
             .{ .streamed = moe_idx }
@@ -658,4 +674,29 @@ test "mistral5 PAIR1 group plan validates both matrices and rejects invalid meta
     try std.testing.expectEqual(10 * (768 * 128 * (40 + 24) / 128 + 4 * (768 + 128)) + 6 * (768 * 256 * (36 + 28) / 128 + 4 * (768 + 256)), r.bytes);
     for ([_][3]u32{ .{ 16, 128, 42 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
         try std.testing.expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
+}
+
+test "M5 hybrid probe selects PAIR1 per bank in plan and reader" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var weights = Weights.init(arena.allocator());
+    var r = Reader{ .weights = &weights };
+    try weights.map.putNoClobber("layers.2.experts.pair1_meta", api.none);
+    const full = cfg.PackConfig{ .expert_format = .pair1 };
+    const hybrid = cfg.PackConfig{ .expert_format = .pair1, .hybrid_probe = true };
+    try std.testing.expect(try usesPair1(&r, "layers.2.", hybrid));
+    try std.testing.expectError(error.MissingWeight, r.field("layers.3.", "expert_h"));
+    const store = @import("mistral5_store.zig");
+    var src = store.Source{ .io = std.testing.io, .arena = .init(std.testing.allocator) };
+    defer src.deinit();
+    var plan = store.Plan{ .src = &src };
+    try src.entries.put(src.arena.allocator(), "layers.2.experts.pair1_meta", undefined);
+    try std.testing.expect(try usesPair1(&plan, "layers.2.", full));
+    try weights.map.putNoClobber("layers.3.experts.expert_h", api.none);
+    try src.entries.put(src.arena.allocator(), "layers.3.experts.expert_h", undefined);
+    inline for (.{ &plan, &r }) |reader| {
+        try std.testing.expect(!try usesPair1(reader, "layers.3.", hybrid));
+        try std.testing.expectError(error.MissingWeight, usesPair1(reader, "layers.3.", full));
+        try std.testing.expectError(error.MissingWeight, usesPair1(reader, "layers.4.", hybrid));
+    }
 }

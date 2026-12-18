@@ -212,18 +212,180 @@ fn project(x: []const f32, w: []const f32, y: []f32, k: usize, n: usize) void {
     blas.cblas_sgemm(101, 111, 111, @intCast(x.len / k), @intCast(n), @intCast(k), 1, x.ptr, @intCast(k), w.ptr, @intCast(n), 0, y.ptr, @intCast(n));
 }
 
-fn hiddenRows(a: Alloc, x: []f32, y: []f32, q: quant.Quantized, rate: format.Rate) !void {
+const Energy = struct {
+    noise: f64 = 0,
+    signal: f64 = 0,
+
+    fn add(e: *Energy, ref: f64, got: f64) void {
+        const delta = got - ref;
+        e.noise += delta * delta;
+        e.signal += ref * ref;
+    }
+
+    fn relative(e: Energy) f64 {
+        return e.noise / (if (e.signal == 0) @as(f64, 1e-12) else e.signal);
+    }
+};
+
+const Quality = struct {
+    w1: Energy = .{},
+    w2: Energy = .{},
+    sq: Energy = .{},
+
+    fn up(q: *Quality, ref: []const f32, got: []f32) void {
+        for (ref, got) |z, *v| {
+            q.w1.add(z, v.*);
+            v.* = activation(v.*);
+            q.sq.add(activation(z), v.*);
+        }
+    }
+};
+
+const metrics_file = ".mistral5-stq-metrics.jsonl";
+
+const Metrics = struct {
+    layer: Bytes,
+    live: usize = 0,
+    n1: f64 = 0,
+    n2: f64 = 0,
+    mean_bpw: f64 = 0,
+    w1_hmse: f64 = 0,
+    w2_hmse: f64 = 0,
+    sqrelu: f64 = 0,
+    max_w1: f64 = 0,
+    max_w2: f64 = 0,
+    max_w1_id: u32 = 0,
+    max_w2_id: u32 = 0,
+    cum_sqrelu: f64 = 0,
+    cum_bpw: f64 = 0,
+
+    fn valid(m: Metrics) bool {
+        inline for (comptime std.meta.fieldNames(Metrics)) |name| if (@TypeOf(@field(m, name)) == f64) {
+            const v = @field(m, name);
+            if (!std.math.isFinite(v) or v < 0) return false;
+        };
+        return true;
+    }
+
+    fn append(m: Metrics, a: Alloc, io: Io, dir: Io.Dir) !void {
+        const file = try dir.createFile(io, metrics_file, .{ .truncate = false });
+        defer file.close(io);
+        const line = try fmt(a, "{f}\n", .{std.json.fmt(m, .{})});
+        try file.writePositionalAll(io, line, try file.length(io));
+    }
+};
+
+const History = std.StringHashMapUnmanaged(Metrics);
+
+fn readMetrics(a: Alloc, io: Io, dir: Io.Dir) !History {
+    var prior: History = .empty;
+    const bytes = dir.readFileAlloc(io, metrics_file, a, .limited(4 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return prior,
+        else => return err,
+    };
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const m = std.json.parseFromSliceLeaky(Metrics, a, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        if (m.valid()) try prior.put(a, m.layer, m);
+    }
+    return prior;
+}
+
+const Running = struct {
+    count: usize = 0,
+    sq: f64 = 0,
+    bpw: f64 = 0,
+
+    fn include(r: *Running, m: *Metrics) void {
+        if (!m.valid()) return;
+        r.count += 1;
+        r.sq += m.sqrelu;
+        r.bpw += m.mean_bpw;
+        const count: f64 = @floatFromInt(r.count);
+        m.cum_sqrelu = r.sq / count;
+        m.cum_bpw = r.bpw / count;
+    }
+};
+
+// Repair torn or duplicate records before appending. An absent shard will
+// be rebuilt, so its old measurements must not survive a second interruption.
+fn repairMetrics(w: *base.Writer, layers: []const Layer, prior: *History) !void {
+    var buf: Io.Writer.Allocating = .init(w.a);
+    var running: Running = .{};
+    for (layers, 0..) |layer, i| {
+        var m = prior.get(layer.prefix) orelse continue;
+        const name = try fmt(w.a, "consolidated-{d:0>5}.safetensors", .{w.stats.shards + i + 1});
+        w.dir.?.access(w.io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                _ = prior.remove(layer.prefix);
+                continue;
+            },
+            else => return err,
+        };
+        running.include(&m);
+        try buf.writer.print("{f}\n", .{std.json.fmt(m, .{})});
+    }
+    try w.publish(metrics_file, buf.written());
+}
+
+const LayerQuality = struct {
+    total: Quality = .{},
+    width: f64 = 0,
+    m: Metrics,
+
+    fn add(l: *LayerQuality, id: u32, entry: plan.Entry, observed: ?Quality) void {
+        const m = &l.m;
+        // Both banks share the latent dimension. Only padded width varies.
+        const width: f64 = @floatFromInt(entry.hidden);
+        l.width += width;
+        m.n1 += width * @as(f64, @floatFromInt(entry.n1)) / 16;
+        m.n2 += width * @as(f64, @floatFromInt(entry.n2)) / 16;
+        const q = observed orelse return;
+        if (m.live == 0 or q.w1.relative() > m.max_w1) {
+            m.max_w1 = q.w1.relative();
+            m.max_w1_id = id;
+        }
+        if (m.live == 0 or q.w2.relative() > m.max_w2) {
+            m.max_w2 = q.w2.relative();
+            m.max_w2_id = id;
+        }
+        m.live += 1;
+        inline for (.{ "w1", "w2", "sq" }) |key| {
+            @field(l.total, key).noise += @field(q, key).noise;
+            @field(l.total, key).signal += @field(q, key).signal;
+        }
+    }
+
+    fn finish(l: LayerQuality) Metrics {
+        var m = l.m;
+        m.n1 /= @max(l.width, 1);
+        m.n2 /= @max(l.width, 1);
+        m.mean_bpw = (m.n1 + m.n2) / 2;
+        m.w1_hmse = l.total.w1.relative();
+        m.w2_hmse = l.total.w2.relative();
+        m.sqrelu = l.total.sq.relative();
+        return m;
+    }
+};
+
+fn decodedRows(inner: []u16, w: []f32, x: []f32, y: []f32, q: quant.Quantized, rate: format.Rate) void {
     const l = q.suh.len;
     const h = q.svh.len;
-    const inner = try a.alloc(u16, l * h);
-    format.reconstructInner(q.packed_out, l, h, rate, decoder, inner);
-    const w = try a.alloc(f32, l * h);
-    format.f16BitsSliceToF32(inner, w);
+    // Widen one tile row while hot instead of staging a second full matrix.
+    const step = format.TILE * h;
+    const words = h / format.TILE * rate.halfwords();
+    for (0..l / format.TILE) |i| {
+        format.reconstructInner(q.packed_out[i * words ..][0..words], format.TILE, h, rate, decoder, inner[0..step]);
+        format.f16BitsSliceToF32(inner[0..step], w[i * step ..][0..step]);
+    }
     for (x, 0..) |*v, i| v.* *= format.f16BitsToF32(q.suh[i % l]);
     for (0..x.len / 128) |i| format.hadamard128(x[i * 128 ..][0..128]);
     project(x, w, y, l, h);
     for (0..y.len / 128) |i| format.hadamard128(y[i * 128 ..][0..128]);
-    for (y, 0..) |*v, i| v.* = activation(v.* * format.f16BitsToF32(q.svh[i % h]));
+    for (y, 0..) |*v, i| v.* *= format.f16BitsToF32(q.svh[i % h]);
 }
 
 const Bank = struct {
@@ -290,7 +452,7 @@ fn batchLen(ids: []const u32, starts: []const usize, l: usize, h: usize, source_
     const fixed = 4 * (l * source_h + 10 * l * h + 8 * dim * dim);
     var remaining: usize = 16 << 30;
     for (ids[0..@min(ids.len, max_batch)], 0..) |id, i| {
-        const cost = fixed + 4 * (starts[id + 1] - starts[id]) * (l + h + 1);
+        const cost = fixed + 4 * (starts[id + 1] - starts[id]) * (l + h + @max(l, h) + 1);
         if (cost > remaining) return i;
         remaining -= cost;
     }
@@ -305,7 +467,11 @@ const Slot = struct {
     x: []f32 = undefined,
     y: []f32 = undefined,
     weights: []f32 = undefined,
+    w1: []f32 = undefined,
     w2: []f32 = undefined,
+    inner: []u16 = undefined,
+    ref_rows: []f32 = undefined,
+    quality: Quality = .{},
 
     fn prepare(s: *Slot, b: *Batch, id: usize) !void {
         const a = s.arena.allocator();
@@ -324,7 +490,9 @@ const Slot = struct {
             s.weights[i] = rows.weights[slot];
         }
         const w1, s.w2 = try expert.matrices(a, l, h);
-        s.y = try a.alloc(f32, routes.len * h);
+        s.w1 = w1;
+        s.ref_rows = try a.alloc(f32, routes.len * @max(l, h));
+        s.y = s.ref_rows[0 .. routes.len * h];
         s.job = try b.makeJob(a, id, 1, w1, s.x, l, h);
         s.job.?.out_scales = try scales(a, s.x, s.y, s.weights, w1, s.w2, l, h, expert.ids.len);
     }
@@ -336,8 +504,28 @@ const Slot = struct {
         const rate = format.Rate{ .n = if (p == 0) b.entry.n1 else b.entry.n2 };
         // Shard.write is positional. Each slot owns disjoint ranges in all three tensors.
         try b.banks[p].store(a, b.sh, b.offset + i, q, rate.n);
-        if (p == 1) return;
-        try hiddenRows(a, s.x, s.y, q, rate);
+        if (s.weights.len == 0) {
+            if (p == 0) s.job = try b.makeJob(a, b.ids[i], 2, s.w2, s.y, q.svh.len, q.suh.len);
+            return;
+        }
+        // scales left X W1 in y. Reuse the retired W1 storage for both decodes.
+        if (p == 0) {
+            s.inner = try a.alloc(u16, format.TILE * @max(q.suh.len, q.svh.len));
+            const got = try a.alloc(f32, s.y.len);
+            decodedRows(s.inner, s.w1, s.x, got, q, rate);
+            s.quality.up(s.y, got);
+            s.y = got;
+        } else {
+            // W2's Gram uses the routed, quantized hidden rows. Project before
+            // decodedRows applies the input signs and Hadamard in place.
+            const scope = blas.BlasSingleThreadScope.enter(b.ids.len > 1);
+            defer scope.exit();
+            project(s.y, s.w2, s.x, q.suh.len, q.svh.len);
+            const got = s.ref_rows[0..s.x.len];
+            decodedRows(s.inner, s.w1, s.y, got, q, rate);
+            for (s.x, got) |ref, v| s.quality.w2.add(ref, v);
+            return;
+        }
         const h = q.svh.len;
         for (s.weights, 0..) |weight, r| for (s.y[r * h ..][0..h]) |*v| {
             v.* *= weight;
@@ -387,7 +575,7 @@ const Batch = struct {
         for (b.slots[0..b.ids.len]) |s| if (s.failure) |err| return err;
     }
 
-    fn run(b: *Batch, pool: *Pool) !void {
+    fn run(b: *Batch, pool: *Pool, quality: *LayerQuality) !void {
         const slots = b.slots[0..b.ids.len];
         defer for (slots) |*s| s.arena.deinit();
         try b.dispatch(pool, .prepare);
@@ -403,17 +591,21 @@ const Batch = struct {
                 jobs[live] = job;
                 live += 1;
             };
-            if (live == 0) return;
+            if (live == 0) break;
             const up = phase == .up;
             const rate = format.Rate{ .n = if (up) b.entry.n1 else b.entry.n2 };
             try search.quantizeBatch(allocator, jobs[0..live], if (up) l else h, if (up) h else l, rate, decoder, .auto, null, b.results[0..live]);
             defer for (b.results[0..live]) |*q| q.deinit(allocator);
             try b.dispatch(pool, phase);
         }
+        for (b.ids, slots) |id, *slot| {
+            quality.add(id, b.entry, if (slot.job != null) slot.quality else null);
+        }
     }
 };
 
-fn writeLayer(pool: *Pool, w: *base.Writer, src: *const base.Source, cap: Io.Dir, c: Config, info: Capture, layer: Layer) !void {
+fn writeLayer(pool: *Pool, w: *base.Writer, src: *const base.Source, cap: Io.Dir, c: Config, info: Capture, layer: Layer) !?Metrics {
+    var quality = LayerQuality{ .m = .{ .layer = layer.prefix } };
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -463,16 +655,19 @@ fn writeLayer(pool: *Pool, w: *base.Writer, src: *const base.Source, cap: Io.Dir
                     .entry = e,
                     .cpu = cpu,
                 };
-                try batch.run(pool);
+                try batch.run(pool, &quality);
                 first += len;
             }
         }
         start = end;
     }
     try sh.put(try fmt(a, "{s}.pair1_meta", .{layer.prefix}), "U32", &.{ meta.items.len, 4 }, std.mem.sliceAsBytes(meta.items));
+    const metrics = quality.finish();
+    if (!metrics.valid()) return error.InvalidMetrics;
     try sh.finish();
     w.stats.layers += 1;
     w.stats.experts += ids.len;
+    return if (rows != null) metrics else null;
 }
 fn padded(n: usize) u32 {
     return std.mem.alignForward(u32, @intCast(@max(1, n)), 128);
@@ -600,12 +795,26 @@ pub fn pack(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, worker
     try allocate(a, &src, c, layers, info, rates.config(flash), w.stats.output_bytes);
     const pool = try Pool.init(gpa, @min(workers, max_batch) - 1);
     defer pool.deinit();
+    var prior = try readMetrics(a, io, out);
+    if (resuming) try repairMetrics(&w, layers, &prior);
+    var running: Running = .{};
     for (layers, 0..) |layer, i| {
         const started = Io.Timestamp.now(io, .awake);
-        try writeLayer(pool, &w, &src, cap, c, info, layer);
+        const fresh = try writeLayer(pool, &w, &src, cap, c, info, layer);
+        var m = fresh orelse prior.get(layer.prefix) orelse {
+            if (!@import("builtin").is_test) std.debug.print("[mistral5-stq] layer {d}/{d} {s} reused | metrics unavailable\n", .{ i + 1, layers.len, layer.prefix });
+            continue;
+        };
+        running.include(&m);
+        if (fresh != null) try m.append(a, io, out);
         if (!@import("builtin").is_test) {
             const seconds = @import("stq_driver.zig").secondsBetween(started, Io.Timestamp.now(io, .awake));
-            std.debug.print("[mistral5-stq] layer {d}/{d} {s} complete in {d:.1}s\n", .{ i + 1, layers.len, layer.prefix, seconds });
+            std.debug.print("[mistral5-stq] layer {d}/{d} {s} {s} in {d:.1}s | bpw={d:.2} (n1={d:.2} n2={d:.2}) | " ++
+                "w1_hmse={d:.4} w2_hmse={d:.4} sqrelu={d:.4} (max_w1={d:.4}@e{d} max_w2={d:.4}@e{d}) | cum_sqrelu={d:.4} cum_bpw={d:.2}\n", .{
+                i + 1, layers.len, layer.prefix, if (fresh != null) "complete" else "reused", seconds,
+                m.mean_bpw, m.n1, m.n2, m.w1_hmse, m.w2_hmse, m.sqrelu,
+                m.max_w1, m.max_w1_id, m.max_w2, m.max_w2_id, m.cum_sqrelu, m.cum_bpw,
+            });
         }
     }
     const meta = try std.json.Stringify.valueAlloc(a, .{
@@ -783,6 +992,13 @@ test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" 
     _ = try pack(t.allocator, io, dir, dir, out, 2, false, rates);
     var src = try base.Source.open(a, io, out);
     defer src.close();
+    const log = try out.readFileAlloc(io, metrics_file, a, .limited(4096));
+    try t.expectEqual(2, std.mem.countScalar(u8, log, '\n'));
+    const prior = try readMetrics(a, io, out);
+    try t.expectEqual(2, prior.get("layers.2.experts").?.mean_bpw);
+    try out.writeFile(io, .{ .sub_path = metrics_file, .data = try fmt(a, "{s}{s}{{", .{ log, log }) });
+    _ = try pack(t.allocator, io, dir, dir, out, 1, true, rates);
+    try t.expectEqualStrings(log, try out.readFileAlloc(io, metrics_file, a, .limited(4096)));
     const desc = src.entries.get("layers.2.experts.pair1_meta").?.desc;
     try t.expectEqualStrings("U32", desc.dtype);
     try t.expectEqualSlices(usize, &.{ 1, 4 }, desc.shape);
@@ -850,4 +1066,101 @@ test "M5 PAIR1 CPU parallel preparation keeps source signs and route weights" {
         try t.expectEqualSlices(f32, signs[128..], slot.job.?.sign_out);
     }
     try t.expectEqualSlices(f32, batch.slots[0].job.?.out_scales.?, batch.slots[1].job.?.out_scales.?);
+}
+
+test "M5 PAIR1 CPU projection errors use signal energy before and after squared ReLU" {
+    const x = [_]f32{ 1, 0, 0, 2 };
+    var ref: [4]f32 = undefined;
+    var got: [4]f32 = undefined;
+    project(&x, &.{ 1, -1, 1, 0 }, &ref, 2, 2);
+    got = ref;
+    var exact: Quality = .{};
+    exact.up(&ref, &got);
+    try t.expectEqual(0, exact.w1.relative());
+    try t.expectEqual(0, exact.sq.relative());
+    project(&x, &.{ 1, 1, 0, 0 }, &got, 2, 2);
+    var loss: Quality = .{};
+    loss.up(&ref, &got);
+    try t.expectEqual(@as(f64, 8.0 / 6.0), loss.w1.relative());
+    try t.expectEqual(1, loss.sq.relative());
+    try t.expectEqualSlices(f32, &.{ activation(1), activation(1), 0, 0 }, &got);
+    loss.w2.add(2, 1);
+    try t.expectEqual(0.25, loss.w2.relative());
+}
+
+test "M5 PAIR1 CPU metrics append and resume preserve layer means" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var running: Running = .{};
+    var first = Metrics{ .layer = "a", .sqrelu = 0.25, .mean_bpw = 2 };
+    running.include(&first);
+    try first.append(a, t.io, tmp.dir);
+    const prior = try readMetrics(a, t.io, tmp.dir);
+    var resumed: Running = .{};
+    var saved = prior.get("a").?;
+    resumed.include(&saved);
+    var second = Metrics{ .layer = "b", .sqrelu = 0.75, .mean_bpw = 3 };
+    resumed.include(&second);
+    try second.append(a, t.io, tmp.dir);
+    const both = try readMetrics(a, t.io, tmp.dir);
+    try t.expectEqual(2, both.count());
+    try t.expectEqual(0.25, both.get("a").?.cum_sqrelu);
+    try t.expectEqual(0.5, both.get("b").?.cum_sqrelu);
+    try t.expectEqual(2.5, both.get("b").?.cum_bpw);
+}
+
+test "M5 PAIR1 CPU layer pools signal energy and weights rates by padded width" {
+    var layer = LayerQuality{ .m = .{ .layer = "test" } };
+    var a: Quality = .{};
+    a.w1.add(1, 0);
+    a.w2.add(2, 2);
+    var b: Quality = .{};
+    b.w1.add(2, 2);
+    b.w2.add(1, 0);
+    layer.add(412, .{ .hidden = 128, .n1 = 40, .n2 = 32 }, a);
+    layer.add(7, .{ .hidden = 256, .n1 = 28, .n2 = 20 }, b);
+    const m = layer.finish();
+    try t.expectEqual(0.2, m.w1_hmse);
+    try t.expectEqual(0.2, m.w2_hmse);
+    try t.expectEqual(412, m.max_w1_id);
+    try t.expectEqual(7, m.max_w2_id);
+    try t.expectEqual(2, m.n1);
+    try t.expectEqual(1.5, m.n2);
+    try t.expectEqual(1.75, m.mean_bpw);
+}
+
+test "M5 PAIR1 CPU metrics reject nonfinite energy and preserve tiny signals" {
+    var e: Energy = .{};
+    e.add(1e-8, 0);
+    try t.expectEqual(1, e.relative());
+    var running = Running{};
+    var m = Metrics{ .layer = "bad", .sqrelu = std.math.nan(f64) };
+    running.include(&m);
+    try t.expectEqual(0, running.count);
+}
+
+test "M5 PAIR1 CPU asymmetric decoded rows match packed inner matrix" {
+    const l = 256;
+    const h = 128;
+    const rate = format.Rate{ .n = 28 };
+    var packed_out: [l * h / 256 * 28]u16 = undefined;
+    for (&packed_out, 0..) |*word, i| word.* = @truncate(i * 7919);
+    var suh: [l]u16 = @splat(0x3c00);
+    var svh: [h]u16 = @splat(0x3800);
+    var x: [l]f32 = @splat(0);
+    x[0] = 1;
+    x[l - 1] = -2;
+    var inner: [l * h]u16 = undefined;
+    var w: [l * h]f32 = undefined;
+    var got: [h]f32 = undefined;
+    decodedRows(&inner, &w, &x, &got, .{ .packed_out = &packed_out, .suh = &suh, .svh = &svh, .g = 1 }, rate);
+    format.reconstructInner(&packed_out, l, h, rate, decoder, &inner);
+    for (inner, w) |bits, value| try t.expectEqual(format.f16BitsToF32(bits), value);
+    var ref: [h]f32 = undefined;
+    project(&x, &w, &ref, l, h);
+    format.hadamard128(&ref);
+    for (ref, got) |v, y| try t.expectEqual(v * 0.5, y);
 }

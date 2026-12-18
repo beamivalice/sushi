@@ -203,6 +203,12 @@ pub const Plan = struct {
         return api.none;
     }
 
+    pub fn hasField(self: *const Plan, p: []const u8, suffix: []const u8) bool {
+        var buf: [192]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "{s}experts.{s}", .{ p, suffix }) catch return false;
+        return self.src.entries.get(key) != null;
+    }
+
     pub fn pair1Meta(self: *Plan, p: []const u8) !schema.Pair1Meta {
         const a = self.src.arena.allocator();
         const key = try std.mem.concat(a, u8, &.{ p, "experts.pair1_meta" });

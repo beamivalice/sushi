@@ -568,3 +568,21 @@ BF16 is read directly, FP8 e4m3 with 128x128 block scales through the `fp8_block
 e8m0 scale per 32) through the MiMo source reader plus a dequant; DeepSeek-V4.1's routed experts (`I8` e2m1 pairs, low nibble
 first, `F8_E8M0` scales, `layers.L.ffn.experts.E.w1|w3|w2`) are the same decode behind `Arch.deepseek_v41`. A fixture pins each
 against the source's own dequant. The dequantized source is the target. A source the reader cannot identify is refused.
+
+## Mistral 5 STQ indicators
+
+`bento pack-mistral5-stq` appends one record per newly committed layer to
+`.mistral5-stq-metrics.jsonl`. W1 and W2 HMSE divide total squared projection
+error by reference energy over routed rows. W2 uses the same weighted,
+quantized hidden rows for both projections. `sqrelu` compares the clamped
+squared-ReLU outputs before routing weights. Rates include padded rows.
+Cumulative values average layers with available records. Resume removes
+duplicate and torn records and skips measurements missing from older runs.
+
+`bento probe-mistral5-stq --partial <dir> --base <lossless-pack> --ref <teacher-dir>`
+runs a GPU KLD comparison using the committed PAIR1 layers and the matching
+base checkpoint's remaining MXFP4 banks. Use `--baseline-kld` for the same
+trunk and teacher fixture. The default 0.0052 is for FAST6-G1 Nano.
+The projection scales the positive KLD increase by the fraction of completed
+MoE layers or their Fisher share with `--capture <dir>`. It is an estimate.
+Use a full-pack comparison for the release gate.
