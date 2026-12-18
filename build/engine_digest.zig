@@ -575,10 +575,10 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 // Pin the Zig surrounding the audited Metal runs. A new multiline host
 // value (e.g. a parsed tile size) must be hashed until the module is re-audited.
 const embedded_metal = [_]struct { []const u8, []const u8 }{
-    .{ "exl3/project_rows_source.zig", "42cf9381a05afe33f14ab6c8b3b7b357bafc6d56fcc8318c2cce460f14b138ca" },
+    .{ "exl3/project_rows_source.zig", "d19aed2c502b3416e46b2476629f6364b654f61ec1fc0175f32accd39a24a19e" },
     .{ "exl3/kernels_source_i8.zig", "6d8f4001e4044dc7622ccef2c52d4e983a44fb7c92f3ef09d0848500a0772394" },
     .{ "exl3/rate_groups_kernels.zig", "e00d99fcdec8558c10eb5dadcad169e10c4cacd82c989e3bce81602cf10fe3c4" },
-    .{ "tensor/metallib_exl3_rg.zig", "f13ca1384e16ced968685e40da25724d439c6c468a67de3d2331133488811045" },
+    .{ "tensor/metallib_exl3_rg.zig", "992babdf1b89ab4a011796f478a4d434d0d3134f71373bb0eca1578f4ac8fe6c" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {

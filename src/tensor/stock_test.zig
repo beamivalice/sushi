@@ -1447,7 +1447,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
     var nbuf: [192]u8 = undefined;
 
     // 1. Resolution + disjoint FC slots + live PSO headroom across all 4 (Part A, Part B) codebook pairings,
-    //    all SIMD modes (lane/one/shared_rows 2 & 3), snax (UNR 1 & 2), and rg_fold/gated_fold (affine & trellis).
+    //    all SIMD modes (lane/one/shared_rows 2..4/smat), snax (UNR 1 & 2), and rg_fold/gated_fold (affine & trellis).
     const fz_down_ins = [_]catalog.RuntimeInput{
         .{ .name = "middle", .dtype = .float16, .scalar = false },
         .{ .name = "trellis", .dtype = .uint16, .scalar = false },
@@ -1527,12 +1527,13 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
     for (ab_pairs) |ab| {
         const b_dig = if (ab.b_is_p1) "" else "_t37f72431";
         for (ab.b_rates) |bn| {
-            // Check fz_down SIMD modes: lane, one, shared_rows(2), shared_rows(3)
+            // Check fz_down SIMD modes: lane, one, shared_rows(2, 3, 4)
             for ([_]struct { suf: []const u8, sr: i32 }{
                 .{ .suf = "", .sr = 2 },
                 .{ .suf = "_one", .sr = 2 },
                 .{ .suf = "_shared_rows", .sr = 2 },
                 .{ .suf = "_shared_rows", .sr = 3 },
+                .{ .suf = "_shared_rows", .sr = 4 },
             }) |m| {
                 const nm = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0{s}_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls, m.suf });
                 const targs = [_]catalog.RuntimeTarg{
@@ -1558,6 +1559,43 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try testing.expect(have.contains(res.fnName()));
                 try assertDisjointFcs(&res);
                 if (bn == ab.b_rates[0] or (m.suf.len == 0 and bn == ab.b_rates[ab.b_rates.len - 1])) {
+                    try pso_batch.addResolved(testing.allocator, &res, 640);
+                }
+            }
+
+            // Check fz_down_smat (UNR=1 & UNR=2)
+            for ([_]i32{ 1, 2 }) |unr| {
+                const nm = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g2_smat_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls });
+                const targs = [_]catalog.RuntimeTarg{
+                    .{ .name = "GROUP", .value = .{ .int = 2 } },
+                    .{ .name = "OTPT", .value = .{ .int = 2 } },
+                    .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+                    .{ .name = "IDIM", .value = .{ .int = 2304 } },
+                    .{ .name = "ODIM", .value = .{ .int = 5120 } },
+                    .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                    .{ .name = "NSLOTS", .value = .{ .int = 96 } },
+                    .{ .name = "S_IDIM", .value = .{ .int = 2304 } },
+                    .{ .name = "S_ODIM", .value = .{ .int = 5120 } },
+                    .{ .name = "S_ROWS", .value = .{ .int = 16 } },
+                    .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+                    .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+                    .{ .name = "S_KPH", .value = .{ .int = 1 } },
+                    .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+                    .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+                    .{ .name = "S_NHW", .value = .{ .int = bn } },
+                    .{ .name = "S_UNR", .value = .{ .int = unr } },
+                    .{ .name = "FZ_AX", .value = .{ .int = 160 } },
+                    .{ .name = "FZ_AY", .value = .{ .int = 48 } },
+                    .{ .name = "FZ_BX", .value = .{ .int = 40 } },
+                    .{ .name = "FZ_BY", .value = .{ .int = 4 } },
+                    .{ .name = "FZ_NA", .value = .{ .int = 7680 } },
+                    .{ .name = "FZ_NB", .value = .{ .int = 160 } },
+                    .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                };
+                try testing.expect(catalog.resolve(nm, fz_down_snax_ins[0..6], &.{ .float16, .float32 }, &targs, &res));
+                try testing.expect(have.contains(res.fnName()));
+                try assertDisjointFcs(&res);
+                if (bn == ab.b_rates[0] or (unr == 2 and bn == ab.b_rates[ab.b_rates.len - 1])) {
                     try pso_batch.addResolved(testing.allocator, &res, 640);
                 }
             }
@@ -1931,9 +1969,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         };
         // S_NHW=32 mismatches name _n64
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        // Bad S_SHARED_ROWS=4
+        // Bad S_SHARED_ROWS=5
         bad_targs[7].value = .{ .int = 64 };
-        bad_targs[9].value = .{ .int = 4 };
+        bad_targs[9].value = .{ .int = 5 };
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         // Out-of-range PAIR1 rate n=66
         bad_targs[7].value = .{ .int = 66 };
@@ -2363,8 +2401,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try expectMatmulU16(want_tiles[1][0..16], got[16..32]);
             }
 
-            // (c) Part B `_shared_rows` for both S_SHARED_ROWS=2 (FC_I34=2) and S_SHARED_ROWS=3 (FC_I34=3)
-            if (run_all_modes) for ([_]struct { sr: i32, by: i32 }{ .{ .sr = 2, .by = 3 }, .{ .sr = 3, .by = 2 } }) |sr| {
+            // (c) Part B `_shared_rows` for S_SHARED_ROWS=2, 3, and 4
+            if (run_all_modes) for ([_]struct { sr: i32, by: i32 }{ .{ .sr = 2, .by = 3 }, .{ .sr = 3, .by = 2 }, .{ .sr = 4, .by = 2 } }) |sr| {
                 const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_shared_rows", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
                 const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
                 var cfg: kernel_mod.Config = .{ .grid = .{ sr.by * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
@@ -2394,6 +2432,57 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 const got = try readU16(outs[1]);
                 try expectMatmulU16(want_tiles[0][0 .. 6 * 16], got);
             };
+
+            // (c2) Part B `_smat` (`exl3_fz_simd`, S_UNR=1 and S_UNR=2): 16×128 SMAT decode matches host bit-for-bit
+            {
+                const slice_64 = tr_buf[0 .. 64 * n];
+                for (slice_64[8 * n ..]) |*w| w.* = 0;
+                const tr_smat = try core.fromHost(std.mem.sliceAsBytes(slice_64), .uint16, &.{ 1, 8, 8, n_c });
+                defer core.release(tr_smat);
+                const unrs: []const i32 = if (run_all_modes) &.{ 1, 2 } else &.{2};
+                for (unrs) |unr| {
+                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_smat", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
+                    const def = try kernel_mod.Def.create(kn, fz_snax_in_names[0..6], &.{ "y", "s_y" }, "", "", true, false);
+                    var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+                    try cfg.addOutput(&.{ 1, 16 }, .float16);
+                    try cfg.addOutput(&.{ 16, 128 }, .float32);
+                    try cfg.addTemplate("OTPT", .{ .int = 1 });
+                    try cfg.addTemplate("NSPLIT", .{ .int = 1 });
+                    try cfg.addTemplate("IDIM", .{ .int = 128 });
+                    try cfg.addTemplate("ODIM", .{ .int = 16 });
+                    try cfg.addTemplate("FUNNEL", .{ .int = 1 });
+                    try cfg.addTemplate("S_IDIM", .{ .int = 128 });
+                    try cfg.addTemplate("S_ODIM", .{ .int = 128 });
+                    try cfg.addTemplate("S_ROWS", .{ .int = 16 });
+                    try cfg.addTemplate("S_GROUPS", .{ .int = 1 });
+                    try cfg.addTemplate("S_TGRP", .{ .int = 4 });
+                    try cfg.addTemplate("S_KPH", .{ .int = 1 });
+                    try cfg.addTemplate("S_NSPLIT", .{ .int = 1 });
+                    try cfg.addTemplate("S_FOLD", .{ .int = 0 });
+                    try cfg.addTemplate("S_NHW", .{ .int = n_c });
+                    try cfg.addTemplate("S_UNR", .{ .int = unr });
+                    try cfg.addTemplate("FZ_AX", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_AY", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_BX", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_BY", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_NA", .{ .int = 0 });
+                    try cfg.addTemplate("FZ_NB", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
+                    var outs: [2]*Tensor = undefined;
+                    try kernel_mod.launch(def, &.{ x_plain16, tr_1, slots16_t, meta_dummy_t, x_plain16, tr_smat }, &cfg, &outs);
+                    defer core.release(outs[0]);
+                    defer core.release(outs[1]);
+                    const got = try readF32(outs[1]);
+                    for (0..16) |r| {
+                        for (0..8) |ti| {
+                            for (0..16) |c| {
+                                const want_f: f32 = @floatCast(@as(f16, @bitCast(want_tiles[ti][r * 16 + c])));
+                                try testing.expectEqual(want_f, got[r * 128 + ti * 16 + c]);
+                            }
+                        }
+                    }
+                }
+            }
 
             // (d) Part B `_snax` (`exl3_fz_nax`, both S_UNR=1 and S_UNR=2): 16×128 NAX decode matches host bit-for-bit
             if (has_nax) {

@@ -542,6 +542,10 @@ fn sharedBankRaw(ly: *const Layer) ?exl3.rate_groups.SharedExpert {
     };
 }
 
+pub fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
+    return rows.exact and !rows.wide and !exl3.kernels.gemmNaxOn();
+}
+
 fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !?A {
     const ly = sl.ly;
     const has_lora = w_mod.sharedLora(ly);
@@ -590,14 +594,14 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
         };
         shared_lora = cfg;
     }
-    // `shared_nax` runs the same `16x32x16` NAX MMA and fixed split-K across `rows = 1..16`, so rows
-    // keep their one-row bytes at every width even under `sc.rows.exact`. Only `5..16`-row routed NAX
-    // changes sum order relative to 1-row decode and stays gated on `lm_head_nax`.
+    // `shared_smat` engages at `9..16` rows under `.wide` matching trunk `ROWS_SMAT`, while non-`.wide`
+    // `.exact` stays on exact SIMD `SHARED_ROWS_COOP_SOURCE`.
+    // Only `5..16`-row routed NAX changes routed sum order relative to 1-row decode and stays gated on `lm_head_nax`.
     const allow_routed_nax = sc.rows.lm_head_nax and dim(x, 0) >= @as(usize, @intCast(exl3.policy.ROUTED_NAX_I8_MIN_ROWS));
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedWith(sc.s, x, rb, flat, scores, k, out_dt, se, limit, .{
         .expand = epi,
         .keep = keep,
-        .shared_nax_off = false,
+        .shared_nax_off = sharedNaxOff(sc.rows),
         .routed_nax_off = sc.rows.exact and !allow_routed_nax,
         .shared_lora = shared_lora,
     }) orelse return null;
@@ -2605,6 +2609,43 @@ test "dsv41 non-BOS classification, bias selection and override" {
     try t.expect(cfg_mod.guardEnabledWith(null));
     try t.expect(cfg_mod.guardEnabledWith("1"));
     for ([_][]const u8{ "0", "false", "OFF" }) |s| try t.expect(!cfg_mod.guardEnabledWith(s));
+}
+
+test "dsv41 sharedNaxOff preserves shared_smat under exact wide and keeps non-wide exact on SIMD" {
+    const t = std.testing;
+    const os: exl3.device.Os = .{ .major = 26, .minor = 4 };
+    const m4 = exl3.device.Profile.from("applegpu_g16s", os, false);
+    const m5 = exl3.device.Profile.from("applegpu_g17d", os, false);
+    const geo: exl3.policy.Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
+    const wide_rows: exl3.project_rows.Mode = .{ .exact = true, .wide = true };
+    const strict_exact: exl3.project_rows.Mode = .{ .exact = true, .wide = false };
+
+    {
+        const sc = exl3.device.forceMatrix(false);
+        defer sc.end();
+        try t.expect(!sharedNaxOff(wide_rows));
+        try t.expect(sharedNaxOff(strict_exact));
+        for ([_]c_int{ 9, 12, 16 }) |r| {
+            const dp_wide = exl3.policy.decodePolicy(.ungated_fused, geo, r, r * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(wide_rows) });
+            try t.expect(dp_wide.shared_smat);
+            try t.expect(!dp_wide.shared_nax);
+            const dp_exact = exl3.policy.decodePolicy(.ungated_fused, geo, r, r * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(strict_exact) });
+            try t.expect(!dp_exact.shared_smat);
+            try t.expect(!dp_exact.shared_nax);
+        }
+        const dp_8 = exl3.policy.decodePolicy(.ungated_fused, geo, 8, 8 * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(wide_rows) });
+        try t.expect(!dp_8.shared_smat);
+        try t.expectEqual(@as(c_int, 4), dp_8.shared_rows_span);
+    }
+    {
+        const sc = exl3.device.forceMatrix(true);
+        defer sc.end();
+        try t.expect(!sharedNaxOff(wide_rows));
+        try t.expect(!sharedNaxOff(strict_exact));
+        const dp_nax = exl3.policy.decodePolicy(.ungated_fused, geo, 12, 12 * 6, m5, true, .{ .shared_nax_off = sharedNaxOff(strict_exact) });
+        try t.expect(dp_nax.shared_nax);
+        try t.expect(!dp_nax.shared_smat);
+    }
 }
 
 test "dsv41 non-BOS mask precedence, deduplication and bounds" {

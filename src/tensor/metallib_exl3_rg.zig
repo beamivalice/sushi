@@ -467,6 +467,53 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
     }.f;
 }
 
+fn hdrFzSmatStage() ?custom.SourceFn {
+    if (!custom.is_codegen) return null;
+    return struct {
+        fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const ah = try common.buildCodecHeader(a, .{ .mixed_rate = true, .secondary = false });
+            const bh = try common.buildCodecHeader(a, .{ .mixed_rate = false, .secondary = true, .fc_nhw = true });
+            const frags_and_helpers = try std.mem.concat(a, u8, &.{ common.FC_SMAT_FRAGS, "\n", project_rows.ROWS_HELPERS });
+            const frags_sx = try common.renamePartB(a, frags_and_helpers, &.{}, &.{}, false);
+            return std.mem.concat(a, u8, &.{ ah, "\n", bh, "\n", frags_sx });
+        }
+    }.f;
+}
+
+fn srcFzSmatStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
+    if (!custom.is_codegen) return null;
+    return struct {
+        fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false);
+            const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
+            const split_rep = if (!is_down)
+                \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
+                \\const uint split = uint(threadgroup_position_in_grid.z) >> 1u;
+                \\const device half *x = upper ? xu : xg;
+                \\const device ushort *trellis = upper ? tu : tg;
+                \\device float *y = upper ? yu : yg;
+            else
+                "const uint split = uint(threadgroup_position_in_grid.z);";
+            var s = try common.replaceOnceAlloc(a, project_rows.ROWS_SMAT_PREPPED_SOURCE, "const uint split = uint(threadgroup_position_in_grid.y);", split_rep);
+            s = try common.replaceOnceAlloc(a, s, "static_assert(UNR == 1 || UNR == 2, \"unrolled walk is 1 or 2 k-tiles\");", "");
+            s = try common.replaceOnceAlloc(a, s, "constexpr uint MB = (uint(ROWS) + 7u) / 8u;", "constexpr uint MB = 2u;");
+            s = try common.replaceOnceAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
+            s = try common.replaceOnceAlloc(a, s, "constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;", "const uint KT = uint(IDIM) / uint(NSPLIT) / TILE;");
+            s = try common.replaceOnceAlloc(a, s, "exl3_lane_bits<N> merged[UNR][2];", "exl3_lane_bits<N> merged[2][2];");
+            s = try common.replaceOnceAlloc(a, s, "if constexpr (EXL3_LANE_FIRST == 0u) {", "if (EXL3_LANE_FIRST == 0u) {");
+            s = try common.replaceAllAlloc(a, s, "#pragma clang loop unroll(full)\n    for (uint u = 0u; u < uint(UNR); u++) {", "#pragma clang loop unroll(full)\n    for (uint u = 0u; u < 2u; u++) { if (u >= uint(UNR)) break;");
+            const tr_fc = try common.fcSingleRateNhw(a, s);
+            const b_full = try std.mem.concat(a, u8, &.{ "{\n", tr_fc, "\n}\n" });
+            const b_io: []const []const u8 = if (is_down)
+                &.{ "x", "trellis", "y" }
+            else
+                &.{ "xg", "xu", "tg", "tu", "yg", "yu" };
+            const b_ints: []const []const u8 = &.{ "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "FOLD", "NHW", "UNR" };
+            return common.buildFusedSource(a, a_body, b_full, b_io, b_ints);
+        }
+    }.f;
+}
+
 fn hdrFzStage() ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
@@ -530,9 +577,9 @@ fn srcFzStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
             const one_b = try buildFzPartBArm(a, if (is_down) src_fused.ONE_ROW_COOP_SOURCE else src_fused.ONE_ROW_PAIR_SOURCE, null);
             const sr2_b = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 2);
             const sr3_b = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 3);
-            // Each FC_I34 (`fc_b_mode`) arm keeps its own exact `threadgroup float partial[...]`
-            // (4/8/8/12 KiB) and `outputs` register array; PSO specialization dead-code-eliminates
-            // the 3 inactive arms and their threadgroup allocations.
+            const sr4_b = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 4);
+            // Each FC_I34 (`fc_b_mode`) arm keeps its own `partial` (4/8/8/12/4 KiB) and `outputs`
+            // register array; PSO specialization dead-code-eliminates the 4 inactive arms.
             const b_body = try std.fmt.allocPrint(a,
                 \\if (FC_I{d} == 0) {{
                 \\{s}
@@ -540,10 +587,12 @@ fn srcFzStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
                 \\{s}
                 \\}} else if (FC_I{d} == 2) {{
                 \\{s}
+                \\}} else if (FC_I{d} == 3) {{
+                \\{s}
                 \\}} else {{
                 \\{s}
                 \\}}
-            , .{ common.fc_b_mode, lane_b, common.fc_b_mode, one_b, common.fc_b_mode, sr2_b, sr3_b });
+            , .{ common.fc_b_mode, lane_b, common.fc_b_mode, one_b, common.fc_b_mode, sr2_b, common.fc_b_mode, sr3_b, sr4_b });
             const b_io: []const []const u8 = if (is_down)
                 &.{ "x", "trellis", "slots", "y" }
             else
@@ -1118,6 +1167,10 @@ const fz_simd_specs_base = blk: {
         fzPairSpec(2),
         fzDownSpec(0),
         fzDownSpec(2),
+        fzPairSmatSpec(0),
+        fzPairSmatSpec(2),
+        fzDownSmatSpec(0),
+        fzDownSmatSpec(2),
         // 3. Qwen4 affine folded (rg_fold & gated_fold; Part A via FC_B11)
         foldAffineSpec(true, .pair, false),
         foldAffineSpec(true, .pair, true),
@@ -1278,6 +1331,52 @@ fn foldTrellisSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime 
             .down => common.capDownPrepared,
             .down_prepared => common.capDownDevicePrepared,
         },
+    };
+}
+
+fn fzPairSmatSpec(comptime group: u32) KernelSpec {
+    const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
+    const a_p = if (group == 0)
+        &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") }
+    else
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.ign("NSLOTS") };
+    const b_p = [_]ParamSpec{
+        common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_ROWS"), common.ign("S_GROUPS"), common.ign("S_TGRP"), common.ign("S_KPH"), common.fcInt("S_NSPLIT"), common.ign("S_FOLD"), common.fcInt("S_NHW"), common.fcInt("S_UNR"),
+    };
+    return .{
+        .name = "sushi_exl3_fz_pair" ++ g_s ++ "_smat",
+        .header_fn = hdrFzSmatStage(),
+        .source_fn = srcFzSmatStage(false, group),
+        .inputs = &.{
+            common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),    common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
+            common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),
+        },
+        .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_yg", common.fix(.float32)), common.outSlot("s_yu", common.fix(.float32)) },
+        .params = a_p ++ &b_p ++ &fz_grid_params,
+        .fc_filter = if (group == 0) common.capPairPrepared else null,
+    };
+}
+
+fn fzDownSmatSpec(comptime group: u32) KernelSpec {
+    const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
+    const a_p = if (group == 0)
+        &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") }
+    else
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.ign("NSLOTS") };
+    const b_p = [_]ParamSpec{
+        common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_ROWS"), common.ign("S_GROUPS"), common.ign("S_TGRP"), common.ign("S_KPH"), common.fcInt("S_NSPLIT"), common.ign("S_FOLD"), common.fcInt("S_NHW"), common.fcInt("S_UNR"),
+    };
+    return .{
+        .name = "sushi_exl3_fz_down" ++ g_s ++ "_smat",
+        .header_fn = hdrFzSmatStage(),
+        .source_fn = srcFzSmatStage(true, group),
+        .inputs = &.{
+            common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
+            common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)),
+        },
+        .outputs = &.{ common.outSlot("y", common.fix(.float16)), common.outSlot("s_y", common.fix(.float32)) },
+        .params = a_p ++ &b_p ++ &fz_grid_params,
+        .fc_filter = if (group == 0) common.capDownPrepared else null,
     };
 }
 

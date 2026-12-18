@@ -218,11 +218,13 @@ pub const DecodePolicy = struct {
     pair_nsplit: u32,
     /// Whether the multi-row NAX shared expert engages (`.ungated_fused` only).
     shared_nax: bool,
-    /// K-split count for the NAX shared pair projection (`1` when `!shared_nax`).
+    /// Whether the single-pass `ROWS_SMAT` shared expert engages on non-NAX (`9..16` rows, `.ungated_fused` only).
+    shared_smat: bool = false,
+    /// K-split count for the NAX or SMAT shared pair projection (`1` when scalar SIMD).
     shared_pair_nsplit: c_int,
-    /// K-split count for the NAX shared down projection (`1` when `!shared_nax`).
+    /// K-split count for the NAX or SMAT shared down projection (`1` when scalar SIMD).
     shared_down_nsplit: c_int,
-    /// Rows served per threadgroup on the SIMD shared-rows arm (`2` or `3`).
+    /// Rows served per threadgroup on the SIMD shared-rows arm (`2`, `3`, or `4`).
     shared_rows_span: c_int,
     /// Whether fused stages place the shared part's threadgroups ahead of the routed part's.
     shared_first: bool,
@@ -582,6 +584,16 @@ pub fn sharedNaxActive(geo: Geometry, rows: c_int, profile: device.Profile, has_
         has_shared_scales;
 }
 
+/// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `9..16`,
+/// `inter >= 512`, both `hidden` and `inter` 128-multiples, shared scales present).
+pub fn sharedSmatActive(geo: Geometry, rows: c_int, has_shared_scales: bool, overrides: Overrides) bool {
+    return !overrides.shared_nax_off and
+        rows > PROJECT_ROWS_MAX and rows <= ROWS_SMAT_MAX and
+        geo.hidden > 0 and geo.inter >= 512 and
+        @rem(geo.inter, 128) == 0 and @rem(geo.hidden, 128) == 0 and
+        has_shared_scales;
+}
+
 pub fn sharedPairNsplit(in_dim: c_int) c_int {
     if (in_dim <= 0) return 1;
     if (@rem(in_dim, 4 * 128) == 0) return 4;
@@ -596,11 +608,12 @@ pub fn sharedDownNsplit(in_dim: c_int) c_int {
     return 1;
 }
 
-/// Rows served per threadgroup on the SIMD shared-rows arm: threes fit narrow verify widths (`3, 5, 6`),
-/// pairs fit the remaining multi-row widths.
+/// Rows served per threadgroup on the SIMD shared-rows arm: threes fit `3, 5, 6, 9`,
+/// fours fit `4, 7, 8` and wider fallback widths (`10..16`), pairs fit `2`.
 pub fn sharedRowsSpan(rows: c_int) c_int {
     return switch (rows) {
-        3, 5, 6 => 3,
+        3, 5, 6, 9 => 3,
+        4, 7, 8, 10, 11, 12, 13, 14, 15, 16 => 4,
         else => 2,
     };
 }
@@ -774,6 +787,7 @@ pub fn decodePolicy(
     var down_kind: DownKind = .fused;
     var group: c_int = 0;
     var shared_nax: bool = false;
+    var shared_smat: bool = false;
     var shared_first: bool = false;
     var routed_nax_prefill: bool = false;
     var routed_nax_i8: bool = false;
@@ -795,6 +809,7 @@ pub fn decodePolicy(
             down_kind = .prepared;
             group = if (eligible) raggedGroup(geo, rows, nslots, true, overrides) else 0;
             shared_nax = eligible and sharedNaxActive(geo, rows, profile, has_shared_scales, overrides);
+            shared_smat = eligible and !shared_nax and sharedSmatActive(geo, rows, has_shared_scales, overrides);
             shared_first = overrides.shared_first orelse true;
             routed_nax_prefill = eligible and routedNaxPrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
             routed_nax_i8 = eligible and routedNaxI8PrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
@@ -831,8 +846,9 @@ pub fn decodePolicy(
         .down_layout = groupedLayout(down_base, group),
         .pair_nsplit = pairSplitCountForGeo(geo, profile, overrides.pair_splits),
         .shared_nax = shared_nax,
-        .shared_pair_nsplit = if (shared_nax) sharedPairNsplit(geo.hidden) else 1,
-        .shared_down_nsplit = if (shared_nax) sharedDownNsplit(geo.inter) else 1,
+        .shared_smat = shared_smat,
+        .shared_pair_nsplit = if (shared_nax or shared_smat) sharedPairNsplit(geo.hidden) else 1,
+        .shared_down_nsplit = if (shared_nax or shared_smat) sharedDownNsplit(geo.inter) else 1,
         .shared_rows_span = sharedRowsSpan(rows),
         .shared_first = shared_first,
         .routed_nax_prefill = routed_nax_prefill,
@@ -1149,9 +1165,11 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
                 const want_uf_group: c_int = if (want_uf_elig and rows >= group_min and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
                 try t.expectEqual(want_uf_group, p_uf.group);
                 const want_snax = want_uf_elig and is_nax and rows >= 1 and c.want_nax_3;
+                const want_ssmat = want_uf_elig and !is_nax and rows > PROJECT_ROWS_MAX and rows <= ROWS_SMAT_MAX and c.want_nax_3;
                 try t.expectEqual(want_snax, p_uf.shared_nax);
-                try t.expectEqual(if (want_snax) c.want_pair_nsplit else 1, p_uf.shared_pair_nsplit);
-                try t.expectEqual(if (want_snax) c.want_down_nsplit else 1, p_uf.shared_down_nsplit);
+                try t.expectEqual(want_ssmat, p_uf.shared_smat);
+                try t.expectEqual(if (want_snax or want_ssmat) c.want_pair_nsplit else 1, p_uf.shared_pair_nsplit);
+                try t.expectEqual(if (want_snax or want_ssmat) c.want_down_nsplit else 1, p_uf.shared_down_nsplit);
 
                 // Mode 3: .gated_rider (1..16 eligible on non-wide geometries; 17 ineligible)
                 const p_gr = decodePolicyCurrent(.gated_rider, c.geo, rows, nslots, false, .{});

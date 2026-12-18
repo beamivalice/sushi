@@ -786,6 +786,7 @@ pub const FuseKey = struct {
     coop: bool,
     b_first: bool,
     shared_nax: bool = false,
+    shared_smat: bool = false,
     shared_nsplit: c_int = 1,
     nsplit: c_int = 0,
 };
@@ -892,6 +893,32 @@ fn sharedNaxInts(alloc: std.mem.Allocator, in_dim: c_int, out_dim: c_int, rows: 
     });
 }
 
+fn sharedSmatInts(alloc: std.mem.Allocator, in_dim: c_int, out_dim: c_int, rows: c_int, nsplit: c_int, n: c_int) ![]const fuse.IntArg {
+    const slice = @divExact(in_dim, nsplit);
+    const kt = @divExact(slice, 16);
+    const unr: c_int = if (@rem(kt, 2) == 0) 2 else 1;
+    return intArgs(alloc, .{
+        .{ "IDIM", in_dim }, .{ "ODIM", out_dim }, .{ "ROWS", rows },     .{ "GROUPS", 1 },
+        .{ "TGRP", 4 },      .{ "KPH", 1 },        .{ "NSPLIT", nsplit }, .{ "FOLD", 0 },
+        .{ "NHW", n },       .{ "UNR", unr },
+    });
+}
+
+fn sharedSmatPairBody(alloc: std.mem.Allocator) ![]const u8 {
+    const rep =
+        \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
+        \\const uint split = uint(threadgroup_position_in_grid.z) >> 1u;
+        \\const device half *x = upper ? xu : xg;
+        \\const device ushort *trellis = upper ? tu : tg;
+        \\device float *y = upper ? yu : yg;
+    ;
+    return alloc.dupe(u8, src_f16.metalReplaceFound(project_rows.ROWS_SMAT_PREPPED_SOURCE, "const uint split = uint(threadgroup_position_in_grid.y);", rep));
+}
+
+fn sharedSmatDownBody(alloc: std.mem.Allocator) ![]const u8 {
+    return alloc.dupe(u8, src_f16.metalReplaceFound(project_rows.ROWS_SMAT_PREPPED_SOURCE, "const uint split = uint(threadgroup_position_in_grid.y);", "const uint split = uint(threadgroup_position_in_grid.z);"));
+}
+
 fn sharedNaxPairBody(alloc: std.mem.Allocator) ![]const u8 {
     const rep =
         \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
@@ -940,6 +967,12 @@ pub fn decodePolicyFor(mode: policy.SharedMode, rb: *const Ragged, rows: c_int, 
 /// redundant shared-expert weight walks on DSpark verify and prompt-lookup copy-draft rounds.
 pub fn sharedNaxActive(rows: c_int, rb: *const Ragged, se: SharedExpert) bool {
     return policy.sharedNaxActive(raggedGeometry(rb, 0), rows, device.current(), sharedHasScales(se), raggedOverrides());
+}
+
+/// Single-pass `ROWS_SMAT` shared expert for non-NAX hardware (`9..16` rows).
+pub fn sharedSmatActive(rows: c_int, rb: *const Ragged, se: SharedExpert) bool {
+    return !sharedNaxActive(rows, rb, se) and
+        policy.sharedSmatActive(raggedGeometry(rb, 0), rows, sharedHasScales(se), raggedOverrides());
 }
 
 fn outs1(alloc: std.mem.Allocator, a: fuse.Out) ![]const fuse.Out {
@@ -1019,7 +1052,7 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
     const down_tiles = @divExact(k.hidden, 16);
     const nsplit = k.shared_nsplit;
     switch (k.stage) {
-        .prep => if (k.shared_nax) return .{
+        .prep => if (k.shared_nax or k.shared_smat) return .{
             .launch = .{ .tgs = .{ @divExact(k.hidden, 128), rows, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", k.hidden }, .{ "TOPK", 1 } }), .outs = try outs2(alloc, try halfOut(alloc, rows, k.hidden), try halfOut(alloc, rows, k.hidden)) },
             .body = rg_kernels.SHARED_PREPARE_SOURCE,
             .ins = &.{ "x", "suhg", "suhu", "slots" },
@@ -1036,6 +1069,12 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
             .ins = &.{ "xg", "xu", "tg", "tu" },
             .outs = &.{ "yg", "yu" },
             .header = try std.mem.concat(alloc, u8, &.{ header_text, project_rows.ROWS_NAX_FRAGS }),
+        } else if (k.shared_smat) return .{
+            .launch = .{ .tgs = .{ @divExact(k.inter, 128), 1, 2 * nsplit }, .threads = 128, .ints = try sharedSmatInts(alloc, k.hidden, k.inter, rows, nsplit, n), .outs = try outs2(alloc, try typedOut(alloc, rows * nsplit, k.inter, .float32), try typedOut(alloc, rows * nsplit, k.inter, .float32)) },
+            .body = try sharedSmatPairBody(alloc),
+            .ins = &.{ "xg", "xu", "tg", "tu" },
+            .outs = &.{ "yg", "yu" },
+            .header = try std.mem.concat(alloc, u8, &.{ header_text, project_rows.ROWS_SMAT_FRAGS }),
         } else return .{
             .launch = .{ .tgs = .{ if (tile_pairs) @divExact(pair_tiles, 2) else pair_tiles, groups, 2 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", k.hidden }, .{ "ODIM", k.inter }, .{ "NHW", n }, .{ "ROWS", rows }, .{ "SHARED_ROWS", span } }), .outs = try outs2(alloc, try halfOut(alloc, rows, k.inter), try halfOut(alloc, rows, k.inter)) },
             .body = if (grouped_rows) src_fused.SHARED_ROWS_PAIR_SOURCE else if (tile_pairs) src_fused.ONE_ROW_PAIR_SOURCE else src_fused.LANE_PAIR_SOURCE,
@@ -1043,7 +1082,7 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
             .outs = &.{ "yg", "yu" },
             .header = header_text,
         },
-        .mid => if (k.shared_nax) {
+        .mid => if (k.shared_nax or k.shared_smat) {
             const body = if (k.limit != 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_LINEAR_SOURCE, k.limit) else try alloc.dupe(u8, src_fused.DECODE_MID_LINEAR_SOURCE);
             return .{
                 .launch = .{ .tgs = .{ @divExact(k.inter, 128), rows, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", k.inter }, .{ "NSPLIT", nsplit } }), .outs = try outs1(alloc, try halfOut(alloc, rows, k.inter)) },
@@ -1063,6 +1102,12 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
             .ins = &.{ "x", "trellis", "svh" },
             .outs = &.{"y"},
             .header = try std.mem.concat(alloc, u8, &.{ header_text, project_rows.ROWS_NAX_FRAGS }),
+        } else if (k.shared_smat) return .{
+            .launch = .{ .tgs = .{ @divExact(k.hidden, 128), 1, nsplit }, .threads = 128, .ints = try sharedSmatInts(alloc, k.inter, k.hidden, rows, nsplit, n), .outs = try outs1(alloc, try typedOut(alloc, rows * nsplit, k.hidden, .float32)) },
+            .body = try sharedSmatDownBody(alloc),
+            .ins = &.{ "x", "trellis" },
+            .outs = &.{"y"},
+            .header = try std.mem.concat(alloc, u8, &.{ header_text, project_rows.ROWS_SMAT_FRAGS }),
         } else return .{
             .launch = .{ .tgs = .{ if (tile_pairs) @divExact(down_tiles, 2) else down_tiles, groups, 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", k.inter }, .{ "ODIM", k.hidden }, .{ "NHW", n }, .{ "ROWS", rows }, .{ "SHARED_ROWS", span } }), .outs = try outs1(alloc, try halfOut(alloc, rows, k.hidden)) },
             .body = if (grouped_rows) src_fused.SHARED_ROWS_COOP_SOURCE else if (tile_pairs) src_fused.ONE_ROW_COOP_SOURCE else src_fused.DOWN_LANE_COOP_SOURCE,
@@ -1092,7 +1137,7 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     const resident = k.inter_stride != 0 and k.stage != .prep;
     var rules = rg_kernels.ResidentRules.mixed(if (k.stage == .pair) .pair_prepared else .down_prepared, k.group, !k.tile_major, k.tile_major);
     if (k.stage == .mid) rules = .{ .down = true, .mid = true };
-    rules.shared_nax_pair = k.stage == .pair and k.shared_nax;
+    rules.shared_nax_pair = k.stage == .pair and (k.shared_nax or k.shared_smat);
     const src = if (resident) try rg_kernels.residentBody(alloc, full, rules) else full;
     const head = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
@@ -1109,6 +1154,7 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     }
     if (k.coop) try name.appendSlice(alloc, if (k.rows == 1) "_one" else "_shared_rows");
     if (k.shared_nax) try name.appendSlice(alloc, "_snax");
+    if (k.shared_smat) try name.appendSlice(alloc, "_smat");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
     if (resident) try name.appendSlice(alloc, "_resident");
     try name.append(alloc, 0);
@@ -1577,6 +1623,8 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     if (group > 0) kernels.logGroupedEngaged(group);
     const layout = dp.pair_base_layout;
     const shared_nax = dp.shared_nax;
+    const shared_smat = dp.shared_smat;
+    const shared_linear = shared_nax or shared_smat;
     const shared_pair_nsplit = dp.shared_pair_nsplit;
     const shared_down_nsplit = dp.shared_down_nsplit;
     var key: FuseKey = .{
@@ -1601,6 +1649,7 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         .coop = false,
         .b_first = dp.shared_first,
         .shared_nax = shared_nax,
+        .shared_smat = shared_smat,
         .nsplit = @intCast(dp.pair_nsplit),
         .shared_nsplit = shared_pair_nsplit,
     };
@@ -1621,10 +1670,10 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     key.funnel = pair_layout.funnel;
     @memcpy(key.classes[0..pair.len], pair);
     key.class_count = pair.len;
-    key.coop = sr.coop_pair and !shared_nax;
+    key.coop = sr.coop_pair and !shared_linear;
     const pair_se_nax = [_]mlx.mlx_array{ sxg, sxu, se.bank.gate.trellis, se.bank.up.trellis };
     const pair_se_simd = [_]mlx.mlx_array{ sxg, sxu, se.bank.gate.trellis, se.bank.up.trellis, zeros };
-    const pair_ov = try applyStage(s, try stageFor(key), &.{ prep, rb.trellis[0], rb.trellis[1], slots, rb.meta }, if (shared_nax) &pair_se_nax else &pair_se_simd, 4);
+    const pair_ov = try applyStage(s, try stageFor(key), &.{ prep, rb.trellis[0], rb.trellis[1], slots, rb.meta }, if (shared_linear) &pair_se_nax else &pair_se_simd, 4);
     defer _ = mlx.mlx_vector_array_free(pair_ov);
     const ig = try getOut(pair_ov, 0);
     defer _ = mlx.mlx_array_free(ig);
@@ -1658,7 +1707,7 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
             .nsplit = routed_nsplit,
             .limit = limit,
             .b_first = dp.shared_first,
-            .shared_nax = shared_nax,
+            .shared_nax = shared_linear,
             .shared_nsplit = shared_pair_nsplit,
             .write_sact = vl.has_d,
         });
@@ -1721,13 +1770,13 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     key.limit = 0;
     @memcpy(key.classes[0..downs.len], downs);
     key.class_count = downs.len;
-    key.coop = sr.coop_down and !shared_nax;
+    key.coop = sr.coop_down and !shared_linear;
     key.shared_nsplit = shared_down_nsplit;
-    const down_se_ins = if (shared_nax)
-        [_]mlx.mlx_array{ smid, se.bank.down.trellis, se.bank.down.svh }
-    else
-        [_]mlx.mlx_array{ smid, se.bank.down.trellis, zeros };
-    const down_ov = try applyStage(s, try stageFor(key), &.{ middle, rb.trellis[2], slots, rb.meta }, &down_se_ins, 2);
+    const down_se_nax = [_]mlx.mlx_array{ smid, se.bank.down.trellis, se.bank.down.svh };
+    const down_se_smat = [_]mlx.mlx_array{ smid, se.bank.down.trellis };
+    const down_se_simd = [_]mlx.mlx_array{ smid, se.bank.down.trellis, zeros };
+    const down_se_ins: []const mlx.mlx_array = if (shared_nax) &down_se_nax else if (shared_smat) &down_se_smat else &down_se_simd;
+    const down_ov = try applyStage(s, try stageFor(key), &.{ middle, rb.trellis[2], slots, rb.meta }, down_se_ins, 2);
     defer _ = mlx.mlx_vector_array_free(down_ov);
     const down = try getOut(down_ov, 0);
     defer _ = mlx.mlx_array_free(down);
