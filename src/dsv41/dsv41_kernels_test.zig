@@ -517,11 +517,138 @@ test "dsv41 topk: the picks do not depend on the threadgroup width" {
     const x = try randn(&sc, &.{ 3, 5000 }, .float32, 52, 1.0);
     const want = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
     defer testing.allocator.free(want);
-    for ([_]usize{ 256, 512, 1024 }) |w| {
+    for ([_]usize{ 32, 64, 128, 256, 512, 1024 }) |w| {
         if (w > widest) continue;
         sel.topk_tg = w;
         try testing.expectEqualSlices(i32, want, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
         try testing.expectEqualSlices(i32, want, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 4)));
+    }
+    const x_small = try randn(&sc, &.{ 2, 1500 }, .float32, 53, 1.0);
+    sel.topk_tg = widest;
+    const want_small = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x_small, k, 1)));
+    defer testing.allocator.free(want_small);
+    for ([_]usize{ 32, 64, 128, 256, 512, 1024 }) |w| {
+        if (w > widest) continue;
+        sel.topk_tg = w;
+        try testing.expectEqualSlices(i32, want_small, try sc_mod.hostI32(try topkIndicesSplit(&sc, x_small, k, 1)));
+    }
+}
+
+test "dsv41 topk radix compact: K==0, n==0, all-identical rows, and compaction boundaries" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const metal_keys = @import("../metal_keys.zig");
+    var sc = Scope.plain(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    try probeTopk(sc.s);
+
+    const cpuRef = struct {
+        fn call(a: std.mem.Allocator, row: []const f32, k: usize) ![]i32 {
+            const Pair = struct { key: u32, idx: i32 };
+            const ps = try a.alloc(Pair, row.len);
+            defer a.free(ps);
+            for (row, 0..) |v, i| ps[i] = .{ .key = metal_keys.floatKey(v, .nan_high), .idx = @intCast(i) };
+            std.mem.sort(Pair, ps, {}, struct {
+                fn less(_: void, lhs: Pair, rhs: Pair) bool {
+                    return if (lhs.key != rhs.key) lhs.key > rhs.key else lhs.idx < rhs.idx;
+                }
+            }.less);
+            const m = @min(k, row.len);
+            const out = try a.alloc(i32, m);
+            for (out, 0..) |*dst, i| dst.* = ps[i].idx;
+            std.mem.sort(i32, out, {}, std.sort.asc(i32));
+            return out;
+        }
+    }.call;
+
+    // K == 0 (both n <= 2048 and n > 2048) and n == 0 must return empty [L, 0] without touching OOB memory.
+    for ([_]usize{ 0, 64, 2500 }) |n| {
+        const x = try sc.zeros(&.{ 2, ci(n) }, .float32);
+        const out = try topkIndicesSplit(&sc, x, 0, 1);
+        try mlx.check(mlx.mlx_array_eval(out));
+        try testing.expectEqual(@as(usize, 0), mlx.mlx_array_size(out));
+        const lens = try sc.ints(&.{ ci(n), 0 }, &.{ 2, 1 });
+        const out_b = try topkIndicesBelow(&sc, x, 2, 0, lens);
+        try mlx.check(mlx.mlx_array_eval(out_b));
+        try testing.expectEqual(@as(usize, 0), mlx.mlx_array_size(out_b));
+    }
+
+    // All-identical rows (all -inf, all NaN, all 0.0/-0.0 mix) at both n <= 2048 and n > 2048.
+    for ([_]usize{ 512, 3000 }) |n| {
+        const k: usize = 64;
+        const h = try gpa.alloc(f32, 3 * n);
+        defer gpa.free(h);
+        @memset(h[0..n], -std.math.inf(f32));
+        @memset(h[n .. 2 * n], std.math.nan(f32));
+        for (h[2 * n .. 3 * n], 0..) |*v, i| v.* = if (i % 2 == 0) -0.0 else 0.0;
+        const x = try sc.floats(h, &.{ 3, ci(n) });
+        const got = try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1));
+        for (0..3) |row| {
+            for (0..k) |j| try testing.expectEqual(@as(i32, @intCast(j)), got[row * k + j]);
+        }
+    }
+
+    // Exact n <= 2048 / n > 2048 fast-path boundary: n in {2047, 2048, 2049}.
+    var prng = std.Random.DefaultPrng.init(0x70f1);
+    const rnd = prng.random();
+    for ([_]usize{ 2047, 2048, 2049 }) |n| {
+        const k: usize = 257;
+        const h = try gpa.alloc(f32, n);
+        defer gpa.free(h);
+        for (h) |*v| v.* = rnd.floatNorm(f32);
+        h[0] = -std.math.inf(f32);
+        h[1] = -0.0;
+        h[2] = 0.0;
+        h[3] = std.math.inf(f32);
+        h[4] = std.math.nan(f32);
+        const want = try cpuRef(gpa, h, k);
+        defer gpa.free(want);
+        const got = try sc_mod.hostI32(try topkIndicesSplit(&sc, try sc.floats(h, &.{ 1, ci(n) }), k, 1));
+        try testing.expectEqualSlices(i32, want, got);
+    }
+
+    // Exact TG candidate compaction boundaries (_tk_cnt in {2048, 2049}) at both Pass 0 -> Pass 1 and Pass 1 -> Pass 2.
+    for ([_]usize{ 2048, 2049 }) |cnt| {
+        // Pass 0 threshold bucket (top 11 bits of 2.0f = 0x4000_0000) holds exactly `cnt` elements.
+        {
+            const n: usize = 4096;
+            const k: usize = 512;
+            const h = try gpa.alloc(f32, n);
+            defer gpa.free(h);
+            for (h, 0..) |*v, i| {
+                v.* = if (i < 100)
+                    4.0
+                else if (i < 100 + cnt)
+                    @bitCast(@as(u32, 0x4000_0000) + @as(u32, @intCast((i - 100) * 17)))
+                else
+                    1.0;
+            }
+            const want = try cpuRef(gpa, h, k);
+            defer gpa.free(want);
+            const got = try sc_mod.hostI32(try topkIndicesSplit(&sc, try sc.floats(h, &.{ 1, ci(n) }), k, 1));
+            try testing.expectEqualSlices(i32, want, got);
+        }
+        // Pass 0 overflows (>2048 share top 11 bits), then Pass 1 threshold bucket (top 22 bits of 2.0f) holds exactly `cnt` elements.
+        {
+            const n: usize = 4096;
+            const k: usize = 1500;
+            const h = try gpa.alloc(f32, n);
+            defer gpa.free(h);
+            for (h, 0..) |*v, i| {
+                v.* = if (i < 100)
+                    4.0
+                else if (i < 1100)
+                    @bitCast(@as(u32, 0x4010_0000))
+                else if (i < 1100 + cnt)
+                    @bitCast(@as(u32, 0x4000_0000) | @as(u32, @intCast((i - 1100) & 1023)))
+                else
+                    1.0;
+            }
+            const want = try cpuRef(gpa, h, k);
+            defer gpa.free(want);
+            const got = try sc_mod.hostI32(try topkIndicesSplit(&sc, try sc.floats(h, &.{ 1, ci(n) }), k, 1));
+            try testing.expectEqualSlices(i32, want, got);
+        }
     }
 }
 
