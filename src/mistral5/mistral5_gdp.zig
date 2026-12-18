@@ -170,15 +170,16 @@ pub const conv_source =
     \\const device bfloat16_t* src = PACKED || c < q_dim ? q : (c < qk_dim ? k : v);
     \\const size_t src_stride = PACKED ? size_t(HEADS)*772u : c < q_dim ? q_dim : (c < qk_dim ? k_dim : v_dim);
     \\const size_t src_col = PACKED || c < q_dim ? c : (c < qk_dim ? c - q_dim : c - qk_dim);
+    \\device float4* history = reinterpret_cast<device float4*>(hist);
     \\float4 p[3], w[4];
+    \\for (uint r=0; r<3; ++r) p[r] = COLD ? float4(0.f) : history[(r*ch+c)/4];
     \\for (uint j=0; j<4; ++j) {
-    \\  for (uint r=0; r<3; ++r) p[r][j] = COLD ? 0.f : hist[size_t(r)*ch+c+j];
-    \\  for (uint r=0; r<4; ++r) w[r][j] = float(filter[size_t(c+j)*4+r]);
+    \\  float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[c+j]);
+    \\  for (uint r=0; r<4; ++r) w[r][j] = taps[r];
     \\}
     \\for (int t=0; t<q_shape[0]; ++t) {
-    \\  float4 x;
     \\  const size_t row_in = size_t(t)*src_stride + src_col;
-    \\  for (uint j=0; j<4; ++j) x[j] = float(src[row_in+j]);
+    \\  float4 x = float4(*reinterpret_cast<const device bfloat4*>(src+row_in));
     \\  float4 y = fma(x,w[3],fma(p[2],w[2],fma(p[1],w[1],p[0]*w[0])));
     \\  p[0]=p[1]; p[1]=p[2]; p[2]=x;
     \\  y *= 1.f/(1.f+metal::precise::exp(-y));
@@ -187,10 +188,10 @@ pub const conv_source =
     \\    y *= scale * metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
     \\  }
     \\  const size_t row_out = size_t(t)*ch + c;
-    \\  for (uint j=0; j<4; ++j) z[row_out+j]=y[j];
+    \\  *reinterpret_cast<device float4*>(z+row_out)=y;
     \\}
     \\for (uint r=0; r<3; ++r)
-    \\  for (uint j=0; j<4; ++j) hist[size_t(r)*ch+c+j]=p[r][j];
+    \\  history[(r*ch+c)/4]=p[r];
 ;
 
 // One SIMD group per state row. Prefill keeps the row
@@ -198,14 +199,15 @@ pub const conv_source =
 pub const step_source =
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint i = thread_position_in_grid.x / 32;
-    \\const uint head = i/64, col = lane*4;
+    \\const uint head = i/64;
     \\const uint h_cnt = uint(HEADS);
     \\const size_t q_dim = size_t(h_cnt) * 128u;
     \\const size_t qk_dim = 4u * q_dim;
     \\const size_t ch = size_t(h_cnt) * 704u;
     \\const size_t out_dim = size_t(h_cnt) * 64u;
-    \\float4 s;
-    \\for (uint j=0; j<4; ++j) s[j]=COLD ? 0.f : state[size_t(i)*128+col+j];
+    \\device float4* state4 = reinterpret_cast<device float4*>(state);
+    \\const device float4* z4 = reinterpret_cast<const device float4*>(z);
+    \\float4 s = COLD ? float4(0.f) : state4[i*32+lane];
     \\const float rate = -metal::precise::exp(alog[head]);
     \\for (int t=0; t<z_shape[0]; ++t) {
     \\  const size_t base = size_t(t)*ch;
@@ -216,34 +218,32 @@ pub const step_source =
     \\  #pragma clang loop unroll(full)
     \\  for (uint h=0; h<3; ++h) {
     \\    uint u = head*3+h;
-    \\    float4 key;
-    \\    for (uint j=0; j<4; ++j) key[j]=z[base+q_dim+size_t(128u*u)+col+j];
+    \\    float4 key = z4[(base+q_dim)/4+32u*u+lane];
     \\    float v = z[base+qk_dim+size_t(64u*u)+(i%64)];
     \\    float b = 1.f/(1.f+metal::precise::exp(-float(beta[(PACKED ? size_t(t)*772u+769u : size_t(t)*3u)*h_cnt+u])));
     \\    float delta = (v-simd_sum(dot(s,key)))*b;
     \\    s = fma(key,float4(delta),s);
     \\  }
-    \\  float4 q;
-    \\  for (uint j=0; j<4; ++j) q[j]=z[base+size_t(128u*head)+col+j];
+    \\  float4 q = z4[base/4+32u*head+lane];
     \\  float y = simd_sum(dot(s,q));
     \\  if (!lane) result[size_t(t)*out_dim+i]=y;
     \\}
-    \\for (uint j=0; j<4; ++j) state[size_t(i)*128+col+j]=s[j];
+    \\state4[i*32+lane]=s;
 ;
 
 pub const gate_source =
-    \\const size_t i = size_t(thread_position_in_grid.x) * 2;
-    \\const size_t out_dim = size_t(HEADS) * 64u;
-    \\const size_t c = i % out_dim;
-    \\const size_t off = PACKED ? (i/out_dim*772u + 704u)*size_t(HEADS) + c : i;
-    \\float2 g = float2(wo_gate[off],wo_gate[off+1]);
+    \\const size_t c = thread_position_in_grid.x;
+    \\const size_t row = thread_position_in_grid.y;
+    \\const size_t i = row*size_t(HEADS)*32u+c;
+    \\const size_t off = PACKED ? (row*386u+352u)*size_t(HEADS)+c : i;
+    \\float2 g = float2(reinterpret_cast<const device bfloat2*>(wo_gate)[off]);
     \\g *= 1.f/(1.f+metal::precise::exp(-g));
-    \\float2 y = float2(result[i],result[i+1]);
+    \\float2 y = reinterpret_cast<const device float2*>(result)[i];
     \\if (!BEFORE) y *= g;
     \\y *= metal::precise::rsqrt(simd_sum(dot(y,y))/64.f + as_type<float>(EPS));
-    \\y *= float2(weight[c],weight[c+1]);
+    \\y *= float2(reinterpret_cast<const device bfloat2*>(weight)[c]);
     \\if (BEFORE) y *= g;
-    \\out[i]=bfloat16_t(y.x); out[i+1]=bfloat16_t(y.y);
+    \\reinterpret_cast<device bfloat2*>(out)[i]=bfloat2(y);
 ;
 
 pub const specs = [_]custom.KernelSpec{
@@ -339,15 +339,18 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
 
     cache.cold = false;
-    const gate_threads = rows * @divExact(out_dim, 2);
-    const gate_tg: c_int = if (@rem(gate_threads, 128) == 0) 128 else 32;
-    var gate: api.KernelConfig = .{ .grid = .{ gate_threads, 1, 1 }, .group = .{ gate_tg, 1, 1 } };
+    return applyGate(y, wo_gate, p.o_norm, rows, n_heads, is_packed, opts);
+}
+
+pub fn applyGate(y: Arr, wo_gate: Arr, weight: Arr, rows: c_int, n_heads: c_int, is_packed: bool, opts: Options) !Arr {
+    const out_dim = n_heads * dv;
+    var gate: api.KernelConfig = .{ .grid = .{ @divExact(out_dim, 2), rows, 1 }, .group = .{ 32, 1, 1 } };
     try gate.addOutput(&.{ rows, out_dim }, .bfloat16);
     try gate.addTemplate("HEADS", .{ .int = n_heads });
     try gate.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
     try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
     try gate.addTemplate("PACKED", .{ .boolean = is_packed });
-    return api.launch1(try kernel(specs[2]), &.{ y, wo_gate, p.o_norm }, &gate);
+    return api.launch1(try kernel(specs[2]), &.{ y, wo_gate, weight }, &gate);
 }
 
 /// Dense BF16 projections, checkpoint weights [out,in].

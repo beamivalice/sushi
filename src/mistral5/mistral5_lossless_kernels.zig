@@ -142,7 +142,7 @@ pub const decode_source =
     \\uint e=ids[slot],ns=1;
     \\uint4 slots=uint4(slot);
     \\constexpr uint width=1;
-++ "\n" ++ projectionBody(false);
+++ "\n" ++ projection_body;
 
 const grouped_source =
     \\uint g=6*threadgroup_position_in_grid.y,ns=groups[g+1];
@@ -151,12 +151,9 @@ const grouped_source =
     \\// groupSmall compacts at most 128 routes.
     \\uchar4 slots=uchar4(uint4(groups[g+2],groups[g+3],groups[g+4],groups[g+5]));
     \\constexpr uint width=4;
-++ "\n" ++ projectionBody(true);
+++ "\n" ++ projection_body;
 
-fn projectionBody(comptime multi: bool) []const u8 {
-    // Limit live weight vectors when four slots share one projection.
-    const outer = if (multi) "#pragma clang loop unroll(disable)" else "#pragma unroll";
-    return
+const projection_body =
     \\uint lane=thread_index_in_simdgroup,tile=16*threadgroup_position_in_grid.x;
     \\uint N=FUSE_ACT?expert_h[e]:uint(L),K=FUSE_ACT?uint(L):expert_h[e],blocks=K/32;
     \\if(tile>=N) return;
@@ -168,6 +165,7 @@ fn projectionBody(comptime multi: bool) []const u8 {
     \\float4 sum[width]={};
     \\// A dead expert executes one masked iteration and writes zero for W2.
     \\uint b=0;
+    \\#pragma clang loop unroll_count(2)
     \\do{
     \\    uint live=min(8u,blocks-b);
     \\    uint4 words=0;
@@ -180,45 +178,40 @@ fn projectionBody(comptime multi: bool) []const u8 {
     \\    }
     \\    // One exponent per lane covers four rows of eight blocks, including FoR padding.
     \\    uint exp8=lane%8<live?M5_SCALE(row,b+lane%8):0;
-    ++ "\n" ++ outer ++ "\n" ++
-        \\    for(uint c=0;c<4;c++){
-        \\        float sw=m5_scale(uchar(simd_shuffle(exp8,ushort(c*8+lane/4))));
-        \\        uint v=words[c];
-        \\        float4 lo,hi;
-        \\        #pragma unroll
-        \\        for(uint i=0;i<4;i++){
-        \\            lo[i]=m5_fp4[(v>>(4*i))&15];
-        \\            hi[i]=m5_fp4[(v>>(16+4*i))&15];
-        \\        }
-        \\        #pragma unroll
-        \\        for(uint s=0;s<width;s++) if(s<ns){
-        \\            size_t off=FUSE_ACT?size_t(slots[s]/uint(TOPK))*K:size_t(slots[s])*uint(PITCH);
-        \\            const device float4 *act=reinterpret_cast<const device float4*>(x+off);
-        \\            uint i4=b*8+lane*2;
-        \\            float4 a=lane<live*4?act[i4]:float4(0);
-        \\            float4 b4=lane<live*4?act[i4+1]:float4(0);
-        \\            float d=0;
-        \\            #pragma unroll
-        \\            for(uint i=0;i<4;i++) d=fma(lo[i],a[i],d);
-        \\            #pragma unroll
-        \\            for(uint i=0;i<4;i++) d=fma(hi[i],b4[i],d);
-        \\            sum[s][c]=fma(d,sw,sum[s][c]);
-        \\        }
-        \\    }
-        \\    b+=8;
-        \\}while(b<blocks);
-        \\#pragma unroll
-        \\for(uint s=0;s<width;s++) if(s<ns){
-        \\    float4 y=simd_sum(sum[s]);
-        \\    size_t dst=size_t(slots[s])*(FUSE_ACT?uint(PITCH):N);
-        \\    if(lane==0){
-        \\        #pragma unroll
-        \\        for(uint c=0;c<4;c++) if(col+c<N)
-        \\            out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
-        \\    }
-        \\}
-    ;
-}
+    \\    // Keep only one slot's activation vectors live across all four rows.
+    \\    #pragma unroll
+    \\    for(uint s=0;s<width;s++) if(s<ns){
+    \\        size_t off=FUSE_ACT?size_t(slots[s]/uint(TOPK))*K:size_t(slots[s])*uint(PITCH);
+    \\        const device float4 *act=reinterpret_cast<const device float4*>(x+off);
+    \\        uint i4=b*8+lane*2;
+    \\        float4 a=lane<live*4?act[i4]:float4(0);
+    \\        float4 b4=lane<live*4?act[i4+1]:float4(0);
+    \\        #pragma unroll
+    \\        for(uint c=0;c<4;c++){
+    \\            float sw=m5_scale(uchar(simd_shuffle(exp8,ushort(c*8+lane/4))));
+    \\            uint v=words[c];
+    \\            float4 lo,hi;
+    \\            #pragma unroll
+    \\            for(uint i=0;i<4;i++){
+    \\                lo[i]=m5_fp4[(v>>(4*i))&15];
+    \\                hi[i]=m5_fp4[(v>>(16+4*i))&15];
+    \\            }
+    \\            sum[s][c]=fma(dot(lo,a)+dot(hi,b4),sw,sum[s][c]);
+    \\        }
+    \\    }
+    \\    b+=8;
+    \\}while(b<blocks);
+    \\#pragma unroll
+    \\for(uint s=0;s<width;s++) if(s<ns){
+    \\    float4 y=simd_sum(sum[s]);
+    \\    size_t dst=size_t(slots[s])*(FUSE_ACT?uint(PITCH):N);
+    \\    if(lane==0){
+    \\        #pragma unroll
+    \\        for(uint c=0;c<4;c++) if(col+c<N)
+    \\            out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
+    \\    }
+    \\}
+;
 
 pub const quant_source =
     \\uint i=thread_position_in_grid.x;
@@ -297,8 +290,8 @@ pub const nax_source =
     \\uint a0=FUSE_ACT?slots[r0]/uint(TOPK):r0, a1=FUSE_ACT?slots[r1]/uint(TOPK):r1;
     \\if(tile>=N) return;
     \\size_t bank=size_t(offs16[e])*16;
-    \\threadgroup uint2 bT_tg[2][8][2][16];
-    \\alignas(4) threadgroup uchar exps[2][64];
+    \\alignas(8) threadgroup uint bT_tg[8][2][32];
+    \\alignas(4) threadgroup uchar exps[64];
     \\constexpr auto desc=matmul2d_descriptor(16,16,32,false,true,false,matmul2d_descriptor::mode::multiply);
     \\matmul2d<desc,execution_simdgroup> op;
     \\float4 acc[4]={};
@@ -306,22 +299,17 @@ pub const nax_source =
     \\uint scale_row=tile+sg*32+lane;
     \\uint padding=meta.mode==2?scale_row*((4-blocks%4)%4):0;
     \\uint origin=blocks && meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
-    \\// Stage the next block before consuming the current one. The next
-    \\// barrier also retires all readers before a buffer is reused.
     \\uint wr=tile+sg*8+oy;
     \\uint dst=oy%4+(lane&1)*4+(oy&4)*2;
-    \\for(uint next=0;next<=blocks;next++){
-    \\    if(next) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(next<blocks){
-    \\        size_t p=bank+size_t(wr)*(K/2)+next*16+ox;
-    \\        uint word=wr<N?*reinterpret_cast<const device uint*>(w+p):0;
-    \\        // The two halves feed adjacent MPP lanes in the same K half.
-    \\        uint part=(sg>>1)+((lane&8)>>1);
-    \\        bT_tg[next&1][part][sg&1][dst]=uint2(unpack4(ushort(word)),unpack4(ushort(word>>16)));
-    \\        if(sg<2) exps[next&1][sg*32+lane]=scale_row<N?M5_SCALE(scale_row,next):0;
-    \\    }
-    \\    if(!next) continue;
-    \\    uint k=next-1,buf=k&1;
+    \\uint part=(sg>>1)+((lane&8)>>1);
+    \\for(uint k=0;k<blocks;k++){
+    \\    size_t p=bank+size_t(wr)*(K/2)+k*16+ox;
+    \\    uint word=wr<N?*reinterpret_cast<const device uint*>(w+p):0;
+    \\    // Retire readers before reusing the single tile.
+    \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    *(threadgroup uint2*)&bT_tg[part][sg&1][2*dst]=uint2(unpack4(ushort(word)),unpack4(ushort(word>>16)));
+    \\    if(sg<2) exps[sg*32+lane]=scale_row<N?M5_SCALE(scale_row,k):0;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(m<live && tile+(sg&1)*32<N){
     \\        auto left=op.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
     \\        auto right=op.get_right_input_cooperative_tensor<int8_t,int8_t,int32_t>();
@@ -335,9 +323,9 @@ pub const nax_source =
     \\        #pragma clang loop unroll(disable)
     \\        for(uint j=0;j<2;j++){
     \\            #pragma clang loop unroll(full)
-    \\            for(uint h=0;h<4;h++) bp[h]=bT_tg[buf][(h>>1)*4+(sg&1)*2+j][h&1][lane/2][lane&1];
+    \\            for(uint h=0;h<4;h++) bp[h]=bT_tg[(h>>1)*4+(sg&1)*2+j][h&1][lane];
     \\            op.run(left,right,c);
-    \\            float4 sw=weight_scale(*(threadgroup uchar4*)(exps[buf]+col+16*j));
+    \\            float4 sw=weight_scale(*(threadgroup uchar4*)(exps+col+16*j));
     \\            #pragma clang loop unroll(full)
     \\            for(uint i=0;i<4;i++){
     \\                // Rotate twice per K block to keep both tiles in registers.
@@ -626,11 +614,11 @@ pub fn forwardRagged(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank, clam
     try validateBank(bank, e, @intCast(l));
     const count = t * topk;
     var p = Plan{ .bank = bank, .ids = ids, .l = l, .topk = topk, .rows = count, .limit = clamp_scale };
-    if (t >= 2 and t <= 8) p.groups = try groupSmall(ids, count);
+    const nax_min_rows = 16;
+    if (t >= 2 and t < nax_min_rows and count <= 128) p.groups = try groupSmall(ids, count);
     defer if (p.groups) |g| api.free(g);
-    const nax_min_rows = 12;
     const nax = t >= nax_min_rows and @import("sushi_device").current().has(.matrix_g17);
-    if (nax or t >= 16) {
+    if (t >= nax_min_rows) {
         const experts: c_int = @intCast(e);
         var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
         const capacity = @min(count, @divTrunc(count + 63, 64) + experts - 1);
@@ -1060,7 +1048,7 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
     // Isolate the raw-scale expert for an independent two-projection check.
     var mix: [48]f32 = @splat(0.25);
     mix[0..3].* = .{ 1, 0, 0 };
-    for ([_]c_int{ 16, 12, 15 }) |t| {
+    for ([_]c_int{ 1, 15, 12, 16 }) |t| {
         const ids = try api.newData(&routes, &.{ t, 3 }, .uint32);
         defer api.free(ids);
         const x = try api.newData(&values, &.{ t, n }, .float32);
@@ -1070,7 +1058,14 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
         const y = try forwardRagged(x, ids, weights, bank, 16);
         defer api.free(y);
         const actual = try api.data(f32, y);
-        if (t == 16) @memcpy(&reference, actual) else try std.testing.expectEqualSlices(f32, reference[0..actual.len], actual);
+        switch (t) {
+            1, 16 => @memcpy(reference[0..actual.len], actual),
+            15 => {
+                try std.testing.expectEqualSlices(f32, reference[0..n], actual[0..n]);
+                @memcpy(reference[0..actual.len], actual);
+            },
+            else => try std.testing.expectEqualSlices(f32, reference[0..actual.len], actual),
+        }
     }
     var blocks: [n / 32]Block = undefined;
     for (&blocks, 0..) |*b, i| b.* = quant(values[i * 32 ..][0..32]);

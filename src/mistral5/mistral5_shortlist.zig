@@ -42,8 +42,16 @@ pub const specs = [_]mlp.custom.KernelSpec{
         .source =
         \\const uint b=threadgroup_position_in_grid.x, l=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
         \\const uint width=codes_shape[1], stride=threadgroups_per_grid.x;
-        \\threadgroup float peaks[4];
-        \\threadgroup uint winners[4];
+        \\threadgroup uint4 x_s[768];
+        \\const device uint4* x4=(const device uint4*)x;
+        \\const bool cached=width<=384;
+        \\if(cached){
+        \\    for(uint i=sg*32+l;i<2*width;i+=128) x_s[i]=x4[i];
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\}
+        \\// Reuse the last 16 BF16 slots for reduction. Only a full cache reads them.
+        \\threadgroup uint* peaks=(threadgroup uint*)(x_s+766);
+        \\threadgroup uint* winners=(threadgroup uint*)(x_s+767);
         \\float best=-INFINITY;
         \\uint id=0xffffffffu;
         \\for(uint v=b+sg*stride;v<uint(codes_shape[0]);v+=4*stride){
@@ -59,7 +67,10 @@ pub const specs = [_]mlp.custom.KernelSpec{
         \\            words=simd_shuffle(words,ushort(l>>2));
         \\            bits=words[l&3];
         \\        }else bits=codes[v*width+j];
-        \\        const device bfloat4* a=(const device bfloat4*)(x+j*16);
+        \\        const uint4 lo=cached?x_s[2*j]:x4[2*j];
+        \\        const uint4 hi=cached?x_s[2*j+1]:x4[2*j+1];
+        \\        const bfloat4 a[4]={as_type<bfloat4>(lo.xy),as_type<bfloat4>(lo.zw),
+        \\                            as_type<bfloat4>(hi.xy),as_type<bfloat4>(hi.zw)};
         \\        #pragma unroll
         \\        for(uint k=0;k<4;k++){
         \\            float4 q=float4((uint4(bits)>>uint4(0,2,4,6))&3u)-1.5f;
@@ -70,10 +81,11 @@ pub const specs = [_]mlp.custom.KernelSpec{
         \\    float score=simd_sum(acc)*float(scales[v]);
         \\    if(score>best){best=score;id=v;}
         \\}
-        \\if(l==0){peaks[sg]=best; winners[sg]=id;}
+        \\if(width==384) threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\if(l==0){peaks[sg]=as_type<uint>(best); winners[sg]=id;}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\if(sg==0){
-        \\    float val=peaks[l&3];
+        \\    float val=as_type<float>(peaks[l&3]);
         \\    float peak=simd_max(val);
         \\    uint win=simd_min(val==peak?winners[l&3]:0xffffffffu);
         \\    if(l==0) ids[b]=win==0xffffffffu?b:win;

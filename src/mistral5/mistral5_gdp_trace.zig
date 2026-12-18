@@ -29,9 +29,9 @@ pub const specs = [_]custom.KernelSpec{
         \\    *reinterpret_cast<device float4*>(hist_seq+(size_t(t + 1)*3+r)*ch+c)=p[r];
     ),
     traced(gdp.specs[1], "state_seq",
-        \\*reinterpret_cast<device float4*>(state_seq+i*128+col)=s;
+        \\*reinterpret_cast<device float4*>(state_seq+i*128+lane*4)=s;
     ,
-        \\  *reinterpret_cast<device float4*>(state_seq+(size_t(t + 1)*out_dim+i)*128+col)=s;
+        \\  *reinterpret_cast<device float4*>(state_seq+(size_t(t + 1)*out_dim+i)*128+lane*4)=s;
     ),
 };
 
@@ -120,16 +120,7 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     out_state_seq.* = state_seq;
 
     cache.cold = false;
-    const gate_threads = rows * @divExact(out_dim, 2);
-    const gate_tg: c_int = if (@rem(gate_threads, 128) == 0) 128 else 32;
-    var gate: api.KernelConfig = .{ .grid = .{ gate_threads, 1, 1 }, .group = .{ gate_tg, 1, 1 } };
-    try gate.addOutput(&.{ rows, out_dim }, .bfloat16);
-    try gate.addTemplate("HEADS", .{ .int = n_heads });
-    try gate.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
-    try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
-    try gate.addTemplate("PACKED", .{ .boolean = is_packed });
-    const result = try api.launch1(try mlp.kernel(gdp.specs[2]), &.{ y, wo_gate, p.o_norm }, &gate);
-    return result;
+    return gdp.applyGate(y, wo_gate, p.o_norm, rows, n_heads, is_packed, opts);
 }
 
 pub fn checkTraceShapes() !void {

@@ -196,11 +196,15 @@ pub fn decodeBlock128(blk: []const u32, meta: u16, out_q: *[128]i8) void {
 }
 
 pub const MSL_HEADER: [:0]const u8 =
-    \\constant ushort FAST6_G1_EBCH128_Q_U16[32] = {
-    \\  0x96AAu, 0x96AAu, 0xA566u, 0xA566u, 0xAA96u, 0x5569u, 0x995Au, 0x66A5u,
-    \\  0x5AF0u, 0x69C3u, 0x5500u, 0x99CCu, 0x96C3u, 0xA5F0u, 0x9933u, 0x55FFu,
-    \\  0x0CC0u, 0x0C3Fu, 0x6556u, 0x65A9u, 0x596Au, 0x5995u, 0xCF03u, 0xCFFCu,
-    \\  0x6060u, 0x3A3Au, 0xF906u, 0xA35Cu, 0x6F6Fu, 0xCACAu, 0x09F6u, 0xAC53u,
+    \\constant ushort4 FAST6_G1_EBCH128_Q_U16[8] = {
+    \\  ushort4(0x96AAu, 0x5AF0u, 0x0CC0u, 0x6060u),
+    \\  ushort4(0x96AAu, 0x69C3u, 0x0C3Fu, 0x3A3Au),
+    \\  ushort4(0xA566u, 0x5500u, 0x6556u, 0xF906u),
+    \\  ushort4(0xA566u, 0x99CCu, 0x65A9u, 0xA35Cu),
+    \\  ushort4(0xAA96u, 0x96C3u, 0x596Au, 0x6F6Fu),
+    \\  ushort4(0x5569u, 0xA5F0u, 0x5995u, 0xCACAu),
+    \\  ushort4(0x995Au, 0x9933u, 0xCF03u, 0x09F6u),
+    \\  ushort4(0x66A5u, 0x55FFu, 0xCFFCu, 0xAC53u),
     \\};
     \\
     \\constant int8_t FAST6_G1_BOOK_I8[2048] = {
@@ -336,21 +340,22 @@ pub const MSL_HEADER: [:0]const u8 =
     \\
     \\__attribute__((always_inline)) static inline uint fast6_g1_rm128_sub16_mask(uint f7, uint inv, uint sub16) {
     \\  uint inv_eff = inv ^ (popcount((f7 >> 4u) & sub16) & 1u);
-    \\  uint m = (inv_eff != 0u) ? 0xFFFFu : 0u;
-    \\  m ^= ((f7 & 1u) != 0u) ? 0xAAAAu : 0u;
-    \\  m ^= ((f7 & 2u) != 0u) ? 0xCCCCu : 0u;
-    \\  m ^= ((f7 & 4u) != 0u) ? 0xF0F0u : 0u;
-    \\  m ^= ((f7 & 8u) != 0u) ? 0xFF00u : 0u;
+    \\  uint m = (0u - inv_eff) & 0xFFFFu;
+    \\  m ^= (0u - ((f7 >> 0u) & 1u)) & 0xAAAAu;
+    \\  m ^= (0u - ((f7 >> 1u) & 1u)) & 0xCCCCu;
+    \\  m ^= (0u - ((f7 >> 2u) & 1u)) & 0xF0F0u;
+    \\  m ^= (0u - ((f7 >> 3u) & 1u)) & 0xFF00u;
     \\  return m;
     \\}
     \\
     \\__attribute__((always_inline)) static inline uint fast6_g1_ebch12_sub16_mask(uint code12, uint sub16) {
     \\  uint m = fast6_g1_rm128_sub16_mask(code12 & 127u, (code12 >> 7u) & 1u, sub16);
-    \\  uint c = code12 >> 8u;
-    \\  m ^= ((c & 1u) != 0u) ? uint(FAST6_G1_EBCH128_Q_U16[       sub16]) : 0u;
-    \\  m ^= ((c & 2u) != 0u) ? uint(FAST6_G1_EBCH128_Q_U16[ 8u + sub16]) : 0u;
-    \\  m ^= ((c & 4u) != 0u) ? uint(FAST6_G1_EBCH128_Q_U16[16u + sub16]) : 0u;
-    \\  m ^= ((c & 8u) != 0u) ? uint(FAST6_G1_EBCH128_Q_U16[24u + sub16]) : 0u;
+    \\  const uint c = code12 >> 8u;
+    \\  const ushort4 q = FAST6_G1_EBCH128_Q_U16[sub16];
+    \\  m ^= (0u - ((c >> 0u) & 1u)) & uint(q[0]);
+    \\  m ^= (0u - ((c >> 1u) & 1u)) & uint(q[1]);
+    \\  m ^= (0u - ((c >> 2u) & 1u)) & uint(q[2]);
+    \\  m ^= (0u - ((c >> 3u) & 1u)) & uint(q[3]);
     \\  return m;
     \\}
     \\

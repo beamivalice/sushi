@@ -39,13 +39,31 @@ const online_source =
     \\size_t base=size_t(t)*size_t(N_HEADS)*256u+size_t(h)*256u;
     \\float query[8], acc[8]={};
     \\#pragma clang loop unroll(full)
-    \\for(uint i=0;i<8;i++) query[i]=float(q[base+lane+32*i]);
+    \\for(uint i=0;i<8;i++) query[i]=float(q[base+(FP8 && stride==4 ? lane*4+128*(i/4)+i%4 : lane+32*i)]);
     \\float m=-INFINITY,z=0;
     \\for(uint p=lo+sg;p<hi;p+=stride) {
     \\    uint j=visible<=2048 ? p : uint(ids[size_t(t)*2048u+p]);
     \\    if(j>=visible) continue;
     \\    float dotp=0;
-    \\    if (FP8) {
+    \\    if (FP8 && stride==4) {
+    \\        const device uchar* row=cache+size_t(j)*528;
+    \\        const device uchar4* kv=reinterpret_cast<const device uchar4*>(row)+lane;
+    \\        float4 scales=*reinterpret_cast<const device float4*>(row+512);
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint i=0;i<2;i++) {
+    \\            float4 qi=float4(query[4*i],query[4*i+1],query[4*i+2],query[4*i+3]);
+    \\            dotp+=dot(qi,m5_decode(kv[32*i])*scales[i]);
+    \\        }
+    \\        float s=simd_sum(dotp)*0.0625f;
+    \\        float next=max(s,m), a=z>0 ? precise::exp(m-next) : 0.f, b=precise::exp(s-next);
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint i=0;i<2;i++) {
+    \\            float4 v=m5_decode(kv[64+32*i])*scales[2+i];
+    \\            for(uint u=0;u<4;u++) acc[4*i+u]=a*acc[4*i+u]+b*v[u];
+    \\        }
+    \\        z=z*a+b;
+    \\        m=next;
+    \\    } else if (FP8) {
     \\        const device uchar* row=cache+size_t(j)*528+lane;
     \\        const device float* scales=reinterpret_cast<const device float*>(cache+size_t(j)*528+512);
     \\        #pragma clang loop unroll(full)
@@ -124,7 +142,7 @@ const split_source =
     \\#pragma clang loop unroll(full)
     \\for(uint block=0;block<2;block++) {
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    for(uint i=0;i<4;i++) tmp[sg][lane+32*i]=acc[4*block+i];
+    \\    for(uint i=0;i<4;i++) tmp[sg][FP8 ? lane*4+i : lane+32*i]=acc[4*block+i];
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    float value=0;
     \\    for(uint i=0;i<4;i++) value+=w[i]*tmp[i][tid];
@@ -160,7 +178,7 @@ const mma_header = idx.fp8_header ++ "\n" ++
     \\inline simdgroup_float8x8 m5_qk(
     \\    threadgroup float A_s[][65], threadgroup float B_s[][65],
     \\    uint k_half, uint c_sg, simdgroup_float8x8 s_acc) {
-    \\    #pragma clang loop unroll(full)
+    \\    #pragma clang loop unroll(disable)
     \\    for(uint kk=k_half*32;kk<k_half*32+32;kk+=8) {
     \\        simdgroup_float8x8 qa,kb;
     \\        simdgroup_load(qa,&A_s[0][kk],65);
@@ -186,9 +204,9 @@ pub const mma_source =
     \\uint h_lane=r_sg+((lane>>2)&4)+((lane>>1)&3);
     \\uint col_lane=(sg&3)*64+((lane>>1)&4)+2*(lane&1);
     \\uint b_row=tid/16, dk=(tid%16)*4;
-    \\simdgroup_float8x8 o_acc[8];
+    \\float2 o_acc[8];
     \\#pragma clang loop unroll(full)
-    \\for(uint j=0;j<8;j++) o_acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\for(uint j=0;j<8;j++) o_acc[j]=float2(0.f);
     \\if(tid<16) { m_s[tid]=-INFINITY; z_s[tid]=0.f; }
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\for(uint b0=0;b0<n;b0+=16) {
@@ -203,6 +221,7 @@ pub const mma_source =
     \\
     \\    // Two SIMD groups per key tile split each 64-wide dot product in half.
     \\    simdgroup_float8x8 s_acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\    #pragma clang loop unroll(disable)
     \\    for(uint k0=0;k0<256;k0+=64) {
     \\        float4 k=val_s[b_row] ? m5_kv4(cache,idx_s[b_row],k0+dk,FP8) : float4(0);
     \\        for(uint u=0;u<4;u++) {
@@ -253,12 +272,14 @@ pub const mma_source =
     \\        for(uint j=0;j<2;j++) {
     \\            uint col=(sg&3)*16+j*8, tile=slice*2+j;
     \\            simdgroup_float8x8 vb;
-    \\            o_acc[tile].thread_elements()[0]*=alpha;
-    \\            o_acc[tile].thread_elements()[1]*=alpha;
+    \\            simdgroup_float8x8 acc;
+    \\            acc.thread_elements()[0]=o_acc[tile].x*alpha;
+    \\            acc.thread_elements()[1]=o_acc[tile].y*alpha;
     \\            simdgroup_load(vb,&B_s[0][col],65);
-    \\            simdgroup_multiply_accumulate(o_acc[tile],pa0,vb,o_acc[tile]);
+    \\            simdgroup_multiply_accumulate(acc,pa0,vb,acc);
     \\            simdgroup_load(vb,&B_s[8][col],65);
-    \\            simdgroup_multiply_accumulate(o_acc[tile],pa1,vb,o_acc[tile]);
+    \\            simdgroup_multiply_accumulate(acc,pa1,vb,acc);
+    \\            o_acc[tile]=float2(acc.thread_elements()[0],acc.thread_elements()[1]);
     \\        }
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
@@ -266,8 +287,7 @@ pub const mma_source =
     \\float z=z_s[h_lane];
     \\#pragma clang loop unroll(full)
     \\for(uint j=0;j<8;j++) {
-    \\    for(uint u=0;u<2;u++)
-    \\        out[base+h_lane*256+col_lane+j*8+u]=bfloat16_t(z>0.f ? o_acc[j].thread_elements()[u]/z : 0.f);
+    \\    *reinterpret_cast<device bfloat2*>(out+base+h_lane*256+col_lane+j*8)=bfloat2(z>0.f ? o_acc[j]/z : float2(0));
     \\}
 ;
 
