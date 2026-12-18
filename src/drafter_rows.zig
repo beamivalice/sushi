@@ -908,3 +908,91 @@ test "drafter planner: streamed cold start defers fast-backoff and step fit unti
     try testing.expect(p.gate.edge < 0);
     try testing.expect(p.gate.owed > 0);
 }
+
+test "drafter planner: resident priors disable fast_backoff on bimodal prose while EpisodeGate still gates 0%-accept runs" {
+    const res_priors = CostPriors{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 2.1 };
+    const conf = [_]f32{ logit(0.45), logit(0.30), logit(0.20), logit(0.15), logit(0.10) };
+
+    var p = Policy.initWithPriors(.{}, 5, res_priors);
+    try testing.expect(p.gate.cfg.fast_backoff == null);
+    p.resetGate();
+    try testing.expect(p.gate.cfg.fast_backoff == null);
+
+    // Streamed policy keeps fast_backoff across init and resetGate.
+    var streamed = Policy.init(.{}, 5);
+    try testing.expect(streamed.gate.cfg.fast_backoff != null);
+    streamed.resetGate();
+    try testing.expect(streamed.gate.cfg.fast_backoff != null);
+
+    // Profitable bimodal prose (~40% accept, 3-miss streaks interleaved with 1..2-accept hits):
+    // never accumulates fast_backoff debt and spends only probe ticks on plain.
+    var plain_ticks: usize = 0;
+    const pattern = [_]u32{ 0, 0, 0, 1, 2, 0, 0, 0, 1, 1 };
+    for (0..80) |i| {
+        switch (p.next()) {
+            .plain => {
+                p.observePlain(14.5);
+                plain_ticks += 1;
+            },
+            .round => {
+                const acc = pattern[i % pattern.len];
+                const rows: u32 = if (acc >= 2) 3 else 2;
+                p.observeRound(&conf, rows, acc, 2.1, 14.5 + 2.5 * @as(f32, @floatFromInt(rows - 1)));
+                try testing.expectEqual(@as(u32, 0), p.gate.owed);
+            },
+        }
+    }
+    try testing.expect(plain_ticks <= 6);
+    try testing.expectEqual(@TypeOf(p.gate.mode).rounds, p.gate.mode);
+
+    // Genuinely unprofitable 0%-accept resident workload still transitions to .plain via EpisodeGate.verdict().
+    var dry = Policy.initWithPriors(.{}, 5, res_priors);
+    var dry_plain: usize = 0;
+    for (0..120) |_| {
+        switch (dry.next()) {
+            .plain => {
+                dry.observePlain(14.5);
+                dry_plain += 1;
+            },
+            .round => dry.observeRound(&conf, 2, 0, 2.1, 17.0),
+        }
+    }
+    try testing.expectEqual(@TypeOf(dry.gate.mode).plain, dry.gate.mode);
+    try testing.expect(dry_plain >= 60);
+}
+
+test "drafter rows: PLD-extended rounds preserve draft_ladder promotions without falsely demoting on short agreed prefixes" {
+    const conf = [_]f32{ 2.0, 2.0, 2.0, 2.0, 2.0 };
+    var p = Policy.initWithPriors(.{}, 15, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 2.1 });
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit());
+
+    // 1. Full 5/5 neural block extended by PLD to 11 rows (10/10 accepted) STILL promotes B=5 -> B=8.
+    p.observeRound(&conf, 11, 10, 2.1, 39.0);
+    try testing.expectEqual(@as(?u32, 8), p.draftLimit());
+
+    // 2. BlindZoneAssist rounds where neural agreed on 2 drafts and every neural draft accepted
+    //    (both accepted > n and exact boundary accepted == n) do NOT demote B=8 -> B=5.
+    p.observeRound(conf[0..2], 10, 9, 2.5, 36.0);
+    p.observeRound(conf[0..2], 10, 2, 2.5, 36.0);
+    try testing.expectEqual(@as(?u32, 8), p.draftLimit());
+
+    // 3. A PLD-extended round does not erase an existing low streak: 1 real miss + 1 PLD-extended round + 1 real miss demotes 8 -> 5.
+    p.observeRound(conf[0..2], 10, 1, 2.5, 36.0);
+    try testing.expectEqual(@as(?u32, 8), p.draftLimit());
+    p.observeRound(conf[0..2], 10, 9, 2.5, 36.0);
+    try testing.expectEqual(@as(?u32, 8), p.draftLimit());
+    p.observeRound(conf[0..2], 10, 1, 2.5, 36.0);
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit());
+
+    // 4. Grouped path preserves the same promotion, exact accepted == n boundary, and streak semantics.
+    var pg = Policy.initWithPriors(.{}, 15, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 2.1 });
+    pg.observeGroupedRound(&conf, 11, 10);
+    try testing.expectEqual(@as(?u32, 8), pg.draftLimit());
+    pg.observeGroupedRound(conf[0..2], 10, 9);
+    pg.observeGroupedRound(conf[0..2], 10, 2);
+    try testing.expectEqual(@as(?u32, 8), pg.draftLimit());
+    pg.observeGroupedRound(conf[0..2], 10, 1);
+    pg.observeGroupedRound(conf[0..2], 10, 9);
+    pg.observeGroupedRound(conf[0..2], 10, 1);
+    try testing.expectEqual(@as(?u32, 5), pg.draftLimit());
+}
