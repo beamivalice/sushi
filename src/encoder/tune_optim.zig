@@ -6,8 +6,8 @@ const types = @import("tune_types.zig");
 
 pub fn lrScale(schedule: types.LrSchedule, step: u32, total_steps: u32) f32 {
     if (schedule == .constant or total_steps <= 1) return 1.0;
-    const s = @min(step, total_steps - 1);
-    const t = @as(f64, @floatFromInt(s)) / @as(f64, @floatFromInt(total_steps - 1));
+    const s = @min(step, total_steps);
+    const t = @as(f64, @floatFromInt(s)) / @as(f64, @floatFromInt(total_steps));
     return @floatCast(0.5 * (1.0 + @cos(std.math.pi * t)));
 }
 
@@ -298,5 +298,6 @@ test "tune_host: coverage and cosine endpoints" {
     defer t.allocator.free(hard);
     try t.expectEqualSlices(f32, &.{ 0, 0, 1 }, hard);
     try t.expectEqual(1, lrScale(.cosine, 0, 3));
-    try t.expectEqual(0, lrScale(.cosine, 2, 3));
+    try t.expectApproxEqAbs(@as(f32, 0.25), lrScale(.cosine, 2, 3), 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 0.5), lrScale(.cosine, 1, 2), 1e-6);
 }

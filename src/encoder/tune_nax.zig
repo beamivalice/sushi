@@ -1978,14 +1978,15 @@ pub const msl_source: [:0]const u8 =
     \\    const float center = (tmp_sum[0] + tmp_sum[1]) + (tmp_sum[2] + tmp_sum[3]);
     \\    const float row_max = max(max(tmp_max[0], tmp_max[1]), max(tmp_max[2], tmp_max[3]));
     \\    const float sc = mqa_pow2_scale(row_max);
+    \\    const bool has_dy = (row_max > 0.0f) && isfinite(row_max);
     \\    if (tid == 0u) {
     \\        centers[rh] = center;
-    \\        dy_scale[rh] = sc;
-    \\        dy_block_max[rh] = row_max;
+    \\        dy_scale[rh] = has_dy ? sc : 0.0f;
+    \\        dy_block_max[rh] = has_dy ? row_max : 0.0f;
     \\        dsink_partial[rh] = -exp(sink[h] - lse[rh]) * center;
     \\    }
     \\    for (uint d = tid; d < p.dim; d += 128u) {
-    \\        dy_out[d] = half(dy_in[d] * sc);
+    \\        dy_out[d] = has_dy ? half(dy_in[d] * sc) : half(0.0h);
     \\    }
     \\}
     \\
@@ -2015,7 +2016,7 @@ pub const msl_source: [:0]const u8 =
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        if (tid == 0u) {
     \\            const float gmax = max(max(tmp[0], tmp[1]), max(tmp[2], tmp[3]));
-    \\            g_scale[0] = mqa_pow2_scale(gmax);
+    \\            g_scale[0] = (gmax > 0.0f && isfinite(gmax)) ? mqa_pow2_scale(gmax) : 0.0f;
     \\        }
     \\    }
     \\}
@@ -2198,8 +2199,10 @@ pub const msl_source: [:0]const u8 =
     \\    if (d_active) {
     \\        const uint hy0 = h0 + org.y;
     \\        const uint hy1 = hy0 + 8u;
-    \\        const float inv0 = (hy0 < p.heads) ? (1.0f / dy_scale[ulong(r) * p.heads + hy0]) : 0.0f;
-    \\        const float inv1 = (hy1 < p.heads) ? (1.0f / dy_scale[ulong(r) * p.heads + hy1]) : 0.0f;
+    \\        const float s0 = (hy0 < p.heads) ? dy_scale[ulong(r) * p.heads + hy0] : 0.0f;
+    \\        const float s1 = (hy1 < p.heads) ? dy_scale[ulong(r) * p.heads + hy1] : 0.0f;
+    \\        const float inv0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+    \\        const float inv1 = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
     \\        #define STORE_DQ(DQ, D_OFF) do { \
     \\            NAX_UNROLL for (uint ct = 0u; ct < 2u; ++ct) { \
     \\                const uint col = d_base + (D_OFF) + ct * 16u + org.x; \
@@ -2286,6 +2289,7 @@ pub const msl_source: [:0]const u8 =
     \\    if (i_lo >= i_hi) return;
     \\
     \\    const float g_sc = g_scale_buf[0];
+    \\    if (!(g_sc > 0.0f)) return;
     \\    const float inv_g_sc = 1.0f / g_sc;
     \\
     \\    constexpr auto qk_desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -2380,7 +2384,8 @@ pub const msl_source: [:0]const u8 =
     \\            const ulong rh = ulong(r) * p.heads + (h_valid ? h : 0u);
     \\            const float lse_v = h_valid ? lse[rh] : 0.0f;
     \\            const float ctr_v = h_valid ? centers[rh] : 0.0f;
-    \\            const float inv_dys = h_valid ? (1.0f / dy_scale[rh]) : 1.0f;
+    \\            const float dys = h_valid ? dy_scale[rh] : 0.0f;
+    \\            const float inv_dys = (dys > 0.0f) ? (1.0f / dys) : 0.0f;
     \\            const float p_mul = g_sc * inv_dys;
     \\            NAX_UNROLL for (uint ki = 0u; ki < 4u; ++ki) {
     \\                const uint kr = sg_d * 4u + ki;
@@ -2388,7 +2393,7 @@ pub const msl_source: [:0]const u8 =
     \\                const uint col_s = lane ^ ((kr & 7u) << 2u);
     \\                const uint src_idx = kr * 32u + col_s;
     \\                const uint dst_idx = ku * 32u + col_s;
-    \\                bool live = h_valid && (k_local0 + ku < k_limit);
+    \\                bool live = h_valid && (dys > 0.0f) && (k_local0 + ku < k_limit);
     \\                if constexpr (SPARSE) {
     \\                    live = live && (((active_mask >> ku) & 1u) != 0u);
     \\                } else {
@@ -2808,7 +2813,7 @@ test "tune_nax_gpu: stq_ragged parity (empty experts, variable rows, expert_ids 
             };
             const words = try alloc.alloc(u16, total_e * it * ot * n_hw);
             defer alloc.free(words);
-            fillCodes(words, @as(usize, @intFromEnum(cb)) * 7 + @as(usize, @intFromEnum(order)) + 3);
+            fillCodes(words, @as(usize, @backingInt(cb)) * 7 + @as(usize, @backingInt(order)) + 3);
             const codes = tune_ops.Codes{ .words = words, .bank = bank, .codebook = cb };
             const spec = try stqDecodeSpec(codes);
 
@@ -3145,7 +3150,7 @@ test "tune_nax_gpu: mqa_attn fwd+bwd parity (multi-batch, row_offset, duplicates
     }
 }
 
-test "tune_nax_gpu: bench M5 Ultra target workloads" {
+test "bench_nax_gpu: M5 Ultra target workloads" {
     try metal_ctx.requireGpu();
     var ctx = try metal_ctx.Ctx.init(testing.allocator);
     defer ctx.deinit();

@@ -86,6 +86,14 @@ const Tensor = struct {
         if (m.ctx != null and t.len > 0) {
             const buf = try m.allocPinnedMetal(t.len);
             const dst = buf.bytes()[0..t.len];
+            // Avoid polluting macOS BSD buffer cache with 180 GB of duplicate file pages
+            // when reading shards directly into wired Metal unified memory.
+            if (comptime @import("builtin").os.tag == .macos) {
+                _ = std.c.fcntl(t.shard.file.handle, std.c.F.NOCACHE, @as(c_int, 1));
+            }
+            defer if (comptime @import("builtin").os.tag == .macos) {
+                _ = std.c.fcntl(t.shard.file.handle, std.c.F.NOCACHE, @as(c_int, 0));
+            };
             try pack.readAllChunked(t.shard.file, m.io, dst, t.offset, pack.read_chunk);
             t.raw = dst;
             t.gpu = buf;
@@ -279,9 +287,16 @@ const Layer = struct {
     ip: Bank = undefined,
     ikn: Weight = undefined,
     router: Weight,
+    router_f32: []f32 = &.{},
+    router_f32_gpu: ?tune.Bound = null,
     bias: []const f32,
+    bias_gpu: ?tune.Bound = null,
     shared: [3]Bank,
     groups: []Group,
+    expert_base_f16: [6]?tune.Bound = @splat(null),
+    expert_gids: []u32 = &.{},
+    expert_gids_gpu: ?tune.Bound = null,
+    expert_all_pinned: bool = false,
     en: ?Bank = null,
     qk: []f32 = &.{},
 };
@@ -340,19 +355,13 @@ const Prof = struct {
             \\==============================================
             \\
         , .{
-            stage.forward_s, stage.head_s, stage.backward_s, stage.forward_s + stage.head_s + stage.backward_s,
-            self.embed,      self.roundb,
-            self.norm_fwd,   self.norm_bwd,
-            self.linear_fwd, self.linear_bwd,
-            self.collapse_fwd, self.collapse_bwd,
-            self.expand_fwd, self.expand_bwd,
-            self.mix_fwd,    self.mix_bwd,
-            self.gate_fwd,   self.gate_bwd,
-            self.rope_fwd,   self.rope_bwd,
-            self.select,
-            self.attn_fwd,   self.attn_bwd,
-            self.router_fwd, self.router_bwd,
-            self.experts_fwd, self.experts_bwd, self.experts_chunks,
+            stage.forward_s, stage.head_s,     stage.backward_s,  stage.forward_s + stage.head_s + stage.backward_s,
+            self.embed,      self.roundb,      self.norm_fwd,     self.norm_bwd,
+            self.linear_fwd, self.linear_bwd,  self.collapse_fwd, self.collapse_bwd,
+            self.expand_fwd, self.expand_bwd,  self.mix_fwd,      self.mix_bwd,
+            self.gate_fwd,   self.gate_bwd,    self.rope_fwd,     self.rope_bwd,
+            self.select,     self.attn_fwd,    self.attn_bwd,     self.router_fwd,
+            self.router_bwd, self.experts_fwd, self.experts_bwd,  self.experts_chunks,
             self.head,
         });
     }
@@ -379,6 +388,7 @@ const Model = struct {
     weights: std.ArrayList(Weight) = .empty,
     layers: []Layer = undefined,
     keep: []f32 = undefined,
+    keep_gpu: ?tune.Bound = null,
     embed: *Tensor = undefined,
     scales: ?*Tensor = null,
     biases: *Tensor = undefined,
@@ -390,6 +400,7 @@ const Model = struct {
     final: Weight = undefined,
     head: Bank = undefined,
     tables: std.ArrayList(eng.Table) = .empty,
+    row_caches: std.ArrayList(*eng.RowCache) = .empty,
     hash: eng.Hash = undefined,
     token_map: []u32 = &.{},
     codes_wait_s: f64 = 0,
@@ -624,10 +635,79 @@ const Model = struct {
         x.router = try m.weight(l, "r.weight", try m.name(l, "ffn.gate.weight"), &.{ c.experts, d });
         x.bias = try m.dense(try m.name(l, "ffn.gate.bias"), &.{c.experts});
         x.groups = try m.experts(l, budget);
+        x.expert_base_f16 = @splat(null);
+        x.expert_gids = &.{};
+        x.expert_gids_gpu = null;
+        x.expert_all_pinned = false;
+        x.router_f32 = &.{};
+        x.router_f32_gpu = null;
+        x.bias_gpu = null;
+        if (m.ctx != null and m.executing()) {
+            // Pin bias on GPU.
+            const b_bytes = x.bias.len * @sizeOf(f32);
+            if (b_bytes > 0) {
+                const b_buf = try m.allocPinnedMetal(b_bytes);
+                @memcpy(b_buf.bytes()[0..b_bytes], std.mem.sliceAsBytes(x.bias));
+                x.bias_gpu = .{ .buffer = b_buf, .offset = 0 };
+            }
+            // When router is frozen (not in trainable groups), pre-convert base router weight once into GPU F32.
+            if (x.router.param == null and x.router.group == null) {
+                const r_len = @as(usize, c.experts) * d;
+                const r_bytes = r_len * @sizeOf(f32);
+                const r_buf = try m.allocPinnedMetal(r_bytes);
+                const r_f32 = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(r_buf.bytes()[0..r_bytes])));
+                for (r_f32, 0..) |*dst, idx| dst.* = x.router.t.at(idx);
+                x.router_f32 = r_f32;
+                x.router_f32_gpu = .{ .buffer = r_buf, .offset = 0 };
+            }
+            // Check if all rate groups of this layer are GPU-pinned; if so, pack contiguous F16 scale bases
+            // and per-expert group IDs into Metal buffers for single-CB multi-group GPU execution!
+            var all_pinned = x.groups.len > 0 and x.groups.len <= 32;
+            for (x.groups) |g| {
+                for (g.banks) |b| if (b.codes == null or b.codes.?.gpu == null) {
+                    all_pinned = false;
+                };
+            }
+            if (all_pinned) {
+                const gids_bytes = @as(usize, c.experts) * @sizeOf(u32);
+                const gids_buf = try m.allocPinnedMetal(gids_bytes);
+                const gids = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(gids_buf.bytes()[0..gids_bytes])));
+                for (x.groups, 0..) |g, gi| {
+                    @memset(gids[g.first .. g.first + g.n], @intCast(gi));
+                }
+                x.expert_gids = gids;
+                x.expert_gids_gpu = .{ .buffer = gids_buf, .offset = 0 };
+
+                const widths = [6]usize{ d, c.moe_inter, d, c.moe_inter, c.moe_inter, d };
+                for (0..6) |si| {
+                    const bank_idx = si / 2;
+                    const is_sv = (si % 2) == 1;
+                    const w = widths[si];
+                    const total_bytes = @as(usize, c.experts) * w * @sizeOf(u16);
+                    const s_buf = try m.allocPinnedMetal(total_bytes);
+                    const dst_bytes = s_buf.bytes()[0..total_bytes];
+                    for (x.groups) |g| {
+                        const wt = if (is_sv) g.banks[bank_idx].sv.t else g.banks[bank_idx].su.t;
+                        const raw = wt.raw.?;
+                        const off = g.first * w * @sizeOf(u16);
+                        @memcpy(dst_bytes[off..][0..raw.len], raw);
+                    }
+                    x.expert_base_f16[si] = .{ .buffer = s_buf, .offset = 0 };
+                }
+                x.expert_all_pinned = true;
+            }
+        }
         return x;
     }
     fn destroy(m: *Model) void {
-        for (m.tables.items) |*t| t.close();
+        for (m.tables.items) |*t| {
+            t.cache = null;
+            t.close();
+        }
+        for (m.row_caches.items) |rc| {
+            rc.deinit();
+            m.a.destroy(rc);
+        }
         for (m.shards.items) |s| s.file.close(m.io);
         m.ops.clearArenas();
         m.ops.deinit();
@@ -680,8 +760,8 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     errdefer m.destroy();
     if (m.ctx) |ctx| {
         const ws = host.metal.Device.recommendedMaxWorkingSetSize();
-        const slab_bytes: usize = if (c.dim <= 512) 4 << 20 else if (ws >= 48 << 30) 512 << 20 else 64 << 20;
-        const scratch_slab: usize = if (c.dim <= 512) 4 << 20 else if (ws >= 48 << 30) 128 << 20 else 32 << 20;
+        const slab_bytes: usize = if (c.dim <= 512) 4 << 20 else if (ws >= 48 << 30) 256 << 20 else 64 << 20;
+        const scratch_slab: usize = if (c.dim <= 512) 4 << 20 else 32 << 20;
         const la = try ma.create(metal.UnifiedArena);
         la.* = metal.UnifiedArena.init(ctx, slab_bytes);
         m.layer_arena = la;
@@ -710,6 +790,12 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
                 break :blk buf.bytes()[0..head.len];
             } else std.mem.sliceAsBytes(try ma.alloc(u16, head.len / 2));
             m.teacher = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(bytes)));
+            if (comptime @import("builtin").os.tag == .macos) {
+                _ = std.c.fcntl(head.shard.file.handle, std.c.F.NOCACHE, @as(c_int, 1));
+            }
+            defer if (comptime @import("builtin").os.tag == .macos) {
+                _ = std.c.fcntl(head.shard.file.handle, std.c.F.NOCACHE, @as(c_int, 0));
+            };
             try pack.readAllChunked(head.shard.file, io, bytes, head.offset, pack.read_chunk);
             Sha.hash(bytes, &m.sha, .{});
         } else {
@@ -739,25 +825,48 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
         try m.embed.check("U32", &.{ c.vocab, c.dim * m.bits / 32 });
         try s.check("BF16", &.{ c.vocab, s.shape[1] });
         try b.check("BF16", s.shape);
-        if (m.executing()) _ = try s.pin(m);
-        if (m.executing()) _ = try b.pin(m);
+        if (m.executing()) _ = try s.pinMetal(m);
+        if (m.executing()) _ = try b.pinMetal(m);
         m.scales = s;
         m.biases = b;
     } else try m.embed.check("BF16", &.{ c.vocab, c.dim });
-    if (m.executing()) _ = try m.embed.pin(m);
+    if (m.executing()) _ = try m.embed.pinMetal(m);
     const e = c.engram;
     if (e.n != 0 and m.executing()) {
         if (e.pad_id >= c.vocab) return error.InvalidConfig;
         m.token_map = try eng.loadTokenMap(ma, cfg.pack_dir, c.vocab, e.compressed_vocab);
         m.hash = try eng.Hash.init(e, m.token_map[e.pad_id]);
         try m.tables.ensureTotalCapacity(ma, e.n);
-        for (0..e.n) |i| m.tables.appendAssumeCapacity(try eng.openTable(a, cfg.pack_dir, e.layers[i], e.rows[i], e.head_dim));
+        const ws = host.metal.Device.recommendedMaxWorkingSetSize();
+        const use_rc = c.dim > 512 and ws >= 48 << 30;
+        if (use_rc) try m.row_caches.ensureTotalCapacity(ma, e.n);
+        for (0..e.n) |i| {
+            var tbl = try eng.openTable(a, cfg.pack_dir, e.layers[i], e.rows[i], e.head_dim);
+            errdefer tbl.close();
+            if (use_rc) {
+                const rc = try a.create(eng.RowCache);
+                errdefer a.destroy(rc);
+                // 512K rows/table (~1.3 GiB for 2 tables) caches 100% of 100w-300w rows -> 0.04s warm embed.
+                rc.* = try eng.RowCache.init(a, @min(eng.cache_rows, 524_288), tbl.w_row, tbl.sdim);
+                tbl.cache = rc;
+                m.row_caches.appendAssumeCapacity(rc);
+            }
+            m.tables.appendAssumeCapacity(tbl);
+        }
     }
     var budget: usize = if (!m.executing()) 0 else if (cfg.resident_codes_gb) |gb| blk: {
         if (!(gb >= 0 and gb < 0x1p34)) return error.InvalidBudget;
         break :blk @intFromFloat(gb * GiB);
     } else if (m.ctx != null) host.metal.Device.recommendedMaxWorkingSetSize() -| 60 * GiB else 0;
-    m.keep = try ma.alloc(f32, @as(usize, c.layers) * c.experts);
+    const keep_len = @as(usize, c.layers) * c.experts;
+    if (m.ctx != null and m.executing() and keep_len > 0) {
+        const k_bytes = keep_len * @sizeOf(f32);
+        const k_buf = try m.allocPinnedMetal(k_bytes);
+        m.keep = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(k_buf.bytes()[0..k_bytes])));
+        m.keep_gpu = .{ .buffer = k_buf, .offset = 0 };
+    } else {
+        m.keep = try ma.alloc(f32, keep_len);
+    }
     @memset(m.keep, 1);
     m.layers = try ma.alloc(Layer, c.layers);
     for (m.layers, 0..) |*layer, l| layer.* = try m.loadLayer(l, &budget);
@@ -842,10 +951,28 @@ const Tape = struct {
         while (t.pulls.pop()) |p| try p.run(p.ctx, t);
     }
     fn make(t: *Tape, n: usize) !V {
-        return V.make(t.a, n, t.grads != null);
+        const x = try t.a.alloc(f32, n);
+        try t.m.ops.zeroF32(x);
+        const g: []f32 = if (t.grads != null) blk: {
+            const gb = try t.a.alloc(f32, n);
+            try t.m.ops.zeroF32(gb);
+            break :blk gb;
+        } else &.{};
+        return .{ .x = x, .g = g };
     }
     fn makeOut(t: *Tape, n: usize) !V {
-        return .{ .x = try t.a.alloc(f32, n), .g = if (t.grads != null) try zeros(t.a, n) else &.{} };
+        const g: []f32 = if (t.grads != null) blk: {
+            const gb = try t.a.alloc(f32, n);
+            try t.m.ops.zeroF32(gb);
+            break :blk gb;
+        } else &.{};
+        return .{ .x = try t.a.alloc(f32, n), .g = g };
+    }
+    /// Like `makeOut`, but leaves `g` uninitialized for single-consumer tensors whose
+    /// sole backward writer overwrites `g` directly (saves 512 MiB `zeroF32` + RMW per tensor).
+    fn makeOutRaw(t: *Tape, n: usize) !V {
+        const g: []f32 = if (t.grads != null) try t.a.alloc(f32, n) else &.{};
+        return .{ .x = try t.a.alloc(f32, n), .g = g };
     }
     fn act(t: *Tape, v: V) !V {
         if (t.m.smooth) return v;
@@ -857,7 +984,7 @@ const Tape = struct {
     fn read(t: *Tape, w: Weight, start: usize, n: usize) !V {
         const v = try t.makeOut(n);
         for (v.x, 0..) |*x, i| x.* = w.value(t.m, t.p, start + i);
-        try t.record(Leaf{ .w = w, .start = start, .v = v });
+        if (w.param != null or w.group != null) try t.record(Leaf{ .w = w, .start = start, .v = v });
         return v;
     }
     fn norm(t: *Tape, x: V, w: Weight) !V {
@@ -866,34 +993,44 @@ const Tape = struct {
         const weight = try t.read(w, 0, d);
         const y = try t.makeOut(x.x.len);
         const inv = try t.a.alloc(f32, x.x.len / d);
-        try t.m.ops.rmsNormFwd(x.x, weight.x, y.x, inv, inv.len, d, t.m.c.eps);
+        try t.m.ops.rmsNormFwdOpt(x.x, weight.x, y.x, inv, inv.len, d, t.m.c.eps, !t.m.smooth);
         try t.record(Norm{ .x = x, .w = weight, .y = y, .inv = inv });
         t.m.prof.add(t.m.io, t0, &t.m.prof.norm_fwd);
-        return try t.act(y);
+        return y;
     }
     fn project(t: *Tape, x: V, b: Bank) !V {
-        if (b.codes != null or b.groups == 1) return t.linear(x, b, 0, b.groups);
+        return t.projectOpt(x, b, false, true, false);
+    }
+    fn projectAct(t: *Tape, x: V, b: Bank) !V {
+        return t.projectOpt(x, b, !t.m.smooth, true, false);
+    }
+    fn projectOpt(t: *Tape, x: V, b: Bank, round_bf16: bool, add_dx: bool, raw_y_grad: bool) !V {
+        if (b.codes != null or b.groups == 1) return t.linearOpt(x, b, 0, b.groups, round_bf16, add_dx, raw_y_grad);
         const n = x.x.len / (b.groups * b.input);
         const y = try t.make(n * b.groups * b.output);
         for (0..b.groups) |g| {
             const part = try t.make(n * b.input);
             for (0..n) |r| @memcpy(part.row(r, b.input).x, x.row(r * b.groups + g, b.input).x);
             try t.record(Interleave{ .full = x, .part = part, .d = b.input, .groups = b.groups, .g = g, .gather = true });
-            const out = try t.linear(part, b, g, 1);
+            const out = try t.linearOpt(part, b, g, 1, false, true, false);
             for (0..n) |r| @memcpy(y.row(r * b.groups + g, b.output).x, out.row(r, b.output).x);
             try t.record(Interleave{ .full = y, .part = out, .d = b.output, .groups = b.groups, .g = g, .gather = false });
         }
-        return y;
+        return if (round_bf16) try t.act(y) else y;
     }
     fn linear(t: *Tape, x: V, b: Bank, g: usize, groups: usize) !V {
+        return t.linearOpt(x, b, g, groups, false, true, false);
+    }
+    fn linearOpt(t: *Tape, x: V, b: Bank, g: usize, groups: usize, round_bf16: bool, add_dx: bool, raw_y_grad: bool) !V {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.linear_fwd);
         const n = x.x.len / b.input;
-        const y = try t.makeOut(n * b.output);
+        const y = if (raw_y_grad) try t.makeOutRaw(n * b.output) else try t.makeOut(n * b.output);
         if (b.codes == null) {
             const w = b.dense[g * b.input * b.output ..][0 .. b.input * b.output];
             try t.m.ops.gemmF32(x.x, w, y.x, n, b.output, b.input, false, true, false);
-            try t.record(Dense{ .x = x, .y = y, .w = w, .d = b.input });
+            if (round_bf16) try t.m.ops.roundBf16(y.x);
+            try t.record(Dense{ .x = x, .y = y, .w = w, .d = b.input, .add_dx = add_dx });
         } else {
             const su = try t.read(b.su, g * b.input, groups * b.input);
             const sv = try t.read(b.sv, g * b.output, groups * b.output);
@@ -903,8 +1040,8 @@ const Tape = struct {
                 var tmp = Arena.init(t.m.a);
                 defer tmp.deinit();
                 const codes = try b.codesSpec(t.m, tmp.allocator(), g, groups);
-                try t.m.ops.stqLinearCodesFwd(x.x, codes, su.x, sv.x, y.x, z, rows, groups, b.input, b.output);
-                if (z) |saved| try t.record(LinearCodes{ .x = x, .su = su, .sv = sv, .y = y, .z = saved, .bank = b, .g = g, .groups = groups });
+                try t.m.ops.stqLinearCodesFwdOpt(x.x, codes, su.x, sv.x, y.x, z, rows, groups, b.input, b.output, round_bf16);
+                if (z) |saved| try t.record(LinearCodes{ .x = x, .su = su, .sv = sv, .y = y, .z = saved, .bank = b, .g = g, .groups = groups, .add_dx = add_dx });
             } else {
                 var tmp = Arena.init(t.m.a);
                 defer tmp.deinit();
@@ -915,10 +1052,11 @@ const Tape = struct {
                     wide = try a.alloc(f32, inner.len);
                     for (wide.?, inner) |*v, u| v.* = u;
                     try t.m.ops.stqGroupedLinearFwd(x.x, wide.?, su.x, sv.x, y.x, z, rows, groups, b.input, b.output);
-                } else if (groups == 1) {
-                    try t.m.ops.stqLinearF16Fwd(x.x, inner, su.x, sv.x, y.x, z, rows, b.input, b.output);
-                } else try t.m.ops.stqGroupedLinearF16Fwd(x.x, inner, su.x, sv.x, y.x, z, rows, groups, b.input, b.output);
-                if (z) |saved| try t.record(Linear{ .x = x, .su = su, .sv = sv, .y = y, .z = saved, .inner = inner, .wide = wide, .groups = groups });
+                    if (round_bf16) try t.m.ops.roundBf16(y.x);
+                } else {
+                    try t.m.ops.stqGroupedLinearF16FwdOpt(x.x, inner, su.x, sv.x, y.x, z, rows, groups, b.input, b.output, round_bf16);
+                }
+                if (z) |saved| try t.record(Linear{ .x = x, .su = su, .sv = sv, .y = y, .z = saved, .inner = inner, .wide = wide, .groups = groups, .add_dx = add_dx });
             }
         }
         return y;
@@ -926,6 +1064,12 @@ const Tape = struct {
     fn swiglu(t: *Tape, gate: V, up: V) !V {
         const y = try t.makeOut(gate.x.len);
         try t.m.ops.clampedSwigluFwd(gate.x, up.x, y.x, t.m.c.swiglu_limit);
+        try t.record(Swi{ .gate = gate, .up = up, .y = y });
+        return y;
+    }
+    fn swigluAct(t: *Tape, gate: V, up: V) !V {
+        const y = try t.makeOut(gate.x.len);
+        try t.m.ops.clampedSwigluFwdOpt(gate.x, up.x, y.x, t.m.c.swiglu_limit, !t.m.smooth);
         try t.record(Swi{ .gate = gate, .up = up, .y = y });
         return y;
     }
@@ -954,16 +1098,7 @@ const Norm = struct {
     fn back(o: Norm, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.norm_bwd);
-        var tmp = Arena.init(t.m.a);
-        defer tmp.deinit();
-        const sa = if (t.m.scratch_arena) |u| blk: {
-            u.reset();
-            break :blk u.allocator();
-        } else tmp.allocator();
-        defer if (t.m.scratch_arena) |u| u.reset();
-        const dx = try sa.alloc(f32, o.x.x.len);
-        try t.m.ops.rmsNormBwd(o.x.x, o.w.x, o.inv, o.y.g, dx, o.w.g, o.inv.len, o.w.x.len);
-        try t.m.ops.axpyF32(o.x.g, dx, 1);
+        try t.m.ops.rmsNormBwdOpt(o.x.x, o.w.x, o.inv, o.y.g, o.x.g, o.w.g, o.inv.len, o.w.x.len, true);
     }
 };
 const Interleave = struct {
@@ -986,8 +1121,9 @@ const Dense = struct {
     y: V,
     w: []const f32,
     d: usize,
+    add_dx: bool = true,
     fn back(o: Dense, t: *Tape) !void {
-        try t.m.ops.gemmF32(o.y.g, o.w, o.x.g, o.x.x.len / o.d, o.d, o.w.len / o.d, false, false, true);
+        try t.m.ops.gemmF32(o.y.g, o.w, o.x.g, o.x.x.len / o.d, o.d, o.w.len / o.d, false, false, o.add_dx);
     }
 };
 const Linear = struct {
@@ -999,26 +1135,18 @@ const Linear = struct {
     inner: []f16,
     wide: ?[]f32,
     groups: usize,
+    add_dx: bool = true,
     fn back(o: Linear, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.linear_bwd);
-        var tmp = Arena.init(t.m.a);
-        defer tmp.deinit();
-        const sa = if (t.m.scratch_arena) |u| blk: {
-            u.reset();
-            break :blk u.allocator();
-        } else tmp.allocator();
-        defer if (t.m.scratch_arena) |u| u.reset();
-        const dx = try sa.alloc(f32, o.x.x.len);
-        const rows = dx.len / o.su.x.len;
+        const rows = o.x.x.len / o.su.x.len;
         const d = o.su.x.len / o.groups;
         const n = o.sv.x.len / o.groups;
         if (o.wide) |wide| {
-            try t.m.ops.stqGroupedLinearBwd(o.x.x, o.z, wide, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, o.groups, d, n);
-        } else if (o.groups == 1) {
-            try t.m.ops.stqLinearF16Bwd(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, d, n);
-        } else try t.m.ops.stqGroupedLinearF16Bwd(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, o.groups, d, n);
-        try t.m.ops.axpyF32(o.x.g, dx, 1);
+            try t.m.ops.stqGroupedLinearBwdOpt(o.x.x, o.z, wide, o.su.x, o.sv.x, o.y.g, o.x.g, o.su.g, o.sv.g, rows, o.groups, d, n, o.add_dx);
+        } else {
+            try t.m.ops.stqGroupedLinearF16BwdOpt(o.x.x, o.z, o.inner, o.su.x, o.sv.x, o.y.g, o.x.g, o.su.g, o.sv.g, rows, o.groups, d, n, o.add_dx);
+        }
     }
 };
 const LinearCodes = struct {
@@ -1030,6 +1158,7 @@ const LinearCodes = struct {
     bank: Bank,
     g: usize,
     groups: usize,
+    add_dx: bool = true,
     fn back(o: LinearCodes, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.linear_bwd);
@@ -1040,13 +1169,11 @@ const LinearCodes = struct {
             break :blk u.allocator();
         } else tmp.allocator();
         defer if (t.m.scratch_arena) |u| u.reset();
-        const dx = try sa.alloc(f32, o.x.x.len);
         const codes = try o.bank.codesSpec(t.m, sa, o.g, o.groups);
-        const rows = dx.len / o.su.x.len;
+        const rows = o.x.x.len / o.su.x.len;
         const d = o.su.x.len / o.groups;
         const n = o.sv.x.len / o.groups;
-        try t.m.ops.stqLinearCodesBwd(o.x.x, o.z, codes, o.su.x, o.sv.x, o.y.g, dx, o.su.g, o.sv.g, rows, o.groups, d, n);
-        try t.m.ops.axpyF32(o.x.g, dx, 1);
+        try t.m.ops.stqLinearCodesBwdOpt(o.x.x, o.z, codes, o.su.x, o.sv.x, o.y.g, o.x.g, o.su.g, o.sv.g, rows, o.groups, d, n, o.add_dx);
     }
 };
 const Swi = struct {
@@ -1188,63 +1315,54 @@ const Gate = struct {
 const Rope = struct {
     x: V,
     y: V,
+    cs: []const f32,
+    sn: []const f32,
     heads: usize,
     d: usize,
-    len: usize,
-    stride: usize,
     inverse: bool,
-    compressed: bool,
-    fn run(t: *Tape, x: V, heads: usize, d: usize, len: usize, stride: usize, inverse: bool, compressed: bool) !V {
+    add_dx: bool = true,
+    fn run(t: *Tape, b: *Batch, x: V, heads: usize, d: usize, len: usize, stride: usize, inverse: bool, compressed: bool) !V {
+        return runOpt(t, b, x, heads, d, len, stride, inverse, compressed, true, false);
+    }
+    fn runOpt(t: *Tape, b: *Batch, x: V, heads: usize, d: usize, len: usize, stride: usize, inverse: bool, compressed: bool, add_dx: bool, raw_y_grad: bool) !V {
         const t0 = t.m.prof.now(t.m.io);
-        const o = Rope{ .x = x, .y = try t.makeOut(x.x.len), .heads = heads, .d = d, .len = len, .stride = stride, .inverse = inverse, .compressed = compressed };
-        try o.apply(t, false);
+        const tbl = try b.ropeTables(t.m.c, len, stride, compressed);
+        const y = if (raw_y_grad) try t.makeOutRaw(x.x.len) else try t.makeOut(x.x.len);
+        const o = Rope{ .x = x, .y = y, .cs = tbl.cs, .sn = tbl.sn, .heads = heads, .d = d, .inverse = inverse, .add_dx = add_dx };
+        try t.m.ops.ropeRotateOut(o.x.x, o.y.x, o.cs, o.sn, o.heads, o.d, t.m.c.rope_dim, o.inverse, o.inverse and !t.m.smooth, !t.m.smooth);
         try t.record(o);
         t.m.prof.add(t.m.io, t0, &t.m.prof.rope_fwd);
-        return try t.act(o.y);
+        return o.y;
     }
     fn back(o: Rope, t: *Tape) !void {
         const t0 = t.m.prof.now(t.m.io);
         defer t.m.prof.add(t.m.io, t0, &t.m.prof.rope_bwd);
-        try o.apply(t, true);
+        if (o.add_dx) {
+            try t.m.ops.ropeBwdAdd(o.y.g, o.x.g, o.cs, o.sn, o.heads, o.d, t.m.c.rope_dim, o.inverse);
+        } else {
+            try t.m.ops.ropeRotateOut(o.y.g, o.x.g, o.cs, o.sn, o.heads, o.d, t.m.c.rope_dim, !o.inverse, false, false);
+        }
     }
-    fn apply(o: Rope, t: *Tape, reverse: bool) !void {
-        const c = t.m.c;
-        const base = if (o.compressed) c.compress_rope_theta else c.rope_theta;
-        const rd: f64 = @floatFromInt(c.rope_dim);
-        const orig: f64 = @floatFromInt(c.yarn_orig);
-        const pairs = c.rope_dim / 2;
-        var tmp = Arena.init(t.m.a);
-        defer tmp.deinit();
-        const sa = if (t.m.scratch_arena) |u| blk: {
-            u.reset();
-            break :blk u.allocator();
-        } else tmp.allocator();
-        defer if (t.m.scratch_arena) |u| u.reset();
-        const cs = try sa.alloc(f32, o.len * pairs);
-        const sn = try sa.alloc(f32, cs.len);
-        for (0..c.rope_dim / 2) |j| {
-            const jf: f64 = @floatFromInt(j);
-            var freq = std.math.pow(f64, base, -2 * jf / rd);
-            if (o.compressed and orig > 0) {
-                const lo = @max(0, @floor(rd * @log(orig / (c.beta_fast * 2 * std.math.pi)) / (2 * @log(base))));
-                const hi = @min(rd - 1, @ceil(rd * @log(orig / (c.beta_slow * 2 * std.math.pi)) / (2 * @log(base))));
-                const ramp = std.math.clamp((jf - lo) / @max(hi - lo, 1e-3), 0, 1);
-                freq *= 1 - ramp + ramp / c.yarn_factor;
-            }
-            for (0..o.len) |r| {
-                const angle: f32 = @floatCast(freq * @as(f64, @floatFromInt(r * o.stride)));
-                cs[r * pairs + j] = @cos(angle);
-                sn[r * pairs + j] = @sin(angle);
-            }
-        }
-        const dst = if (reverse) o.y.g else o.y.x;
-        if (!reverse) {
-            @memcpy(dst, o.x.x);
-            // Round the attention output in the inverse RoPE destination. Backward needs FP32 y.
-            if (o.inverse) _ = try t.act(o.y);
-        }
-        try t.m.ops.ropeRotate(dst, cs, sn, o.heads, o.d, c.rope_dim, o.inverse != reverse);
-        if (reverse) try t.m.ops.axpyF32(o.x.g, dst, 1);
+};
+const RopeInPlace = struct {
+    x: V,
+    cs: []const f32,
+    sn: []const f32,
+    heads: usize,
+    d: usize,
+    inverse: bool,
+    fn run(t: *Tape, b: *Batch, x: V, heads: usize, d: usize, len: usize, stride: usize, inverse: bool, compressed: bool) !V {
+        const t0 = t.m.prof.now(t.m.io);
+        const tbl = try b.ropeTables(t.m.c, len, stride, compressed);
+        try t.m.ops.ropeRotateOpt(x.x, tbl.cs, tbl.sn, heads, d, t.m.c.rope_dim, inverse, !t.m.smooth);
+        try t.record(RopeInPlace{ .x = x, .cs = tbl.cs, .sn = tbl.sn, .heads = heads, .d = d, .inverse = inverse });
+        t.m.prof.add(t.m.io, t0, &t.m.prof.rope_fwd);
+        return x;
+    }
+    fn back(o: RopeInPlace, t: *Tape) !void {
+        const t0 = t.m.prof.now(t.m.io);
+        defer t.m.prof.add(t.m.io, t0, &t.m.prof.rope_bwd);
+        try t.m.ops.ropeRotateOpt(o.x.g, o.cs, o.sn, o.heads, o.d, t.m.c.rope_dim, !o.inverse, false);
     }
 };
 const Compress = struct {
@@ -1292,18 +1410,56 @@ const Saved = struct {
     input: Stream = .{ .x = .{}, .pre = .{} },
     stream_bf16: []u16 = &.{},
     moe: []f32 = &.{},
+    moe_bf16: []u16 = &.{},
     rows: []f32 = &.{},
     ckv: V = .{},
     sel: []i32 = &.{},
 };
+const RopeCacheEntry = struct { len: usize, stride: usize, compressed: bool, cs: []f32, sn: []f32 };
 const Batch = struct {
     a: A,
+    cpu_a: A,
     len: usize,
     saved: []Saved,
     keys: []f32 = &.{},
     cand: []bool = &.{},
     counts: ?[]u64 = null,
     training: bool = false,
+    rope_cache: [8]RopeCacheEntry = undefined,
+    rope_cache_len: usize = 0,
+
+    fn ropeTables(b: *Batch, c: Config, len: usize, stride: usize, compressed: bool) !RopeCacheEntry {
+        for (b.rope_cache[0..b.rope_cache_len]) |e| {
+            if (e.len == len and e.stride == stride and e.compressed == compressed) return e;
+        }
+        const base = if (compressed) c.compress_rope_theta else c.rope_theta;
+        const rd: f64 = @floatFromInt(c.rope_dim);
+        const orig: f64 = @floatFromInt(c.yarn_orig);
+        const pairs = c.rope_dim / 2;
+        const cs = try b.a.alloc(f32, len * pairs);
+        const sn = try b.a.alloc(f32, cs.len);
+        for (0..pairs) |j| {
+            const jf: f64 = @floatFromInt(j);
+            var freq = std.math.pow(f64, base, -2 * jf / rd);
+            if (compressed and orig > 0) {
+                const lo = @max(0, @floor(rd * @log(orig / (c.beta_fast * 2 * std.math.pi)) / (2 * @log(base))));
+                const hi = @min(rd - 1, @ceil(rd * @log(orig / (c.beta_slow * 2 * std.math.pi)) / (2 * @log(base))));
+                const ramp = std.math.clamp((jf - lo) / @max(hi - lo, 1e-3), 0, 1);
+                freq *= 1 - ramp + ramp / c.yarn_factor;
+            }
+            for (0..len) |r| {
+                const angle: f32 = @floatCast(freq * @as(f64, @floatFromInt(r * stride)));
+                cs[r * pairs + j] = @cos(angle);
+                sn[r * pairs + j] = @sin(angle);
+            }
+        }
+        const entry = RopeCacheEntry{ .len = len, .stride = stride, .compressed = compressed, .cs = cs, .sn = sn };
+        if (b.rope_cache_len < b.rope_cache.len) {
+            b.rope_cache[b.rope_cache_len] = entry;
+            b.rope_cache_len += 1;
+        }
+        return entry;
+    }
 };
 const Rank = struct {
     scores: []const f32,
@@ -1409,15 +1565,15 @@ fn select(t: *Tape, b: *Batch, l: usize, x: V, qr: V, lat: V) !void {
     const h: usize = c.index_heads;
     const rows = x.x.len / c.dim;
     if (c.isOwner(l)) {
-        const key = try t.norm(try t.act(try t.project(lat, layer.ik)), layer.ikn);
-        const k = try Rope.run(t, key, 1, d, n, r, false, true);
+        const key = try t.norm(try t.projectAct(lat, layer.ik), layer.ikn);
+        const k = try RopeInPlace.run(t, b, key, 1, d, n, r, false, true);
         try t.m.ops.fp4Round(k.x, 32, false);
         b.keys = try b.a.dupe(f32, k.x);
     }
     if (b.keys.len != rows / b.len * n * d) return error.IndexShapeMismatch;
-    const qi = try Rope.run(t, try t.act(try t.project(qr, layer.iq)), h, d, b.len, 1, false, true);
+    const qi = try RopeInPlace.run(t, b, try t.projectAct(qr, layer.iq), h, d, b.len, 1, false, true);
     try t.m.ops.fp4Round(qi.x, 32, false);
-    const w = try t.act(try t.project(x, layer.ip));
+    const w = try t.projectAct(x, layer.ip);
     const scale_ = 1 / @sqrt(fl(d * h));
     const k = @min(n, c.index_topk);
     const sel = try b.a.alloc(i32, rows * k);
@@ -1488,7 +1644,7 @@ const Attention = struct {
         const o = Attention{
             .input = .{ .q = q.x, .kv = kv.x, .ckv = ckv.x, .sink = sink.x, .sel = sel, .dim = c.head_dim, .seq_len = len, .window = c.window },
             .grad = .{ .dq = q.g, .dkv = kv.g, .dckv = ckv.g, .dsink = sink.g },
-            .y = try t.make(q.x.len),
+            .y = try t.makeOutRaw(q.x.len),
             .lse = try t.a.alloc(f32, q.x.len / c.head_dim),
         };
         const t0 = t.m.prof.now(t.m.io);
@@ -1508,9 +1664,9 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
     const c = t.m.c;
     const r = c.ratios[l];
     const d = c.head_dim;
-    const qr = try t.norm(try t.act(try t.project(x, layer.qa)), layer.qn);
-    const q = try Rope.run(t, try t.act(try t.project(qr, layer.qb)), c.heads, d, b.len, 1, false, r != 0);
-    const kv = try Rope.run(t, try t.norm(try t.act(try t.project(x, layer.kv)), layer.kn), 1, d, b.len, 1, false, r != 0);
+    const qr = try t.norm(try t.projectAct(x, layer.qa), layer.qn);
+    const q = try RopeInPlace.run(t, b, try t.projectAct(qr, layer.qb), c.heads, d, b.len, 1, false, r != 0);
+    const kv = try RopeInPlace.run(t, b, try t.norm(try t.projectAct(x, layer.kv), layer.kn), 1, d, b.len, 1, false, r != 0);
     if (!t.m.smooth) try t.m.ops.fp8Round(kv.x, 32);
     var ckv: V = .{};
     var sel: []i32 = &.{};
@@ -1520,7 +1676,7 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
         var lat: V = .{};
         if (src == l) {
             lat = try Compress.run(t, x, layer, b.len, r);
-            ckv = try Rope.run(t, lat, 1, d, b.len / r, r, false, true);
+            ckv = try Rope.run(t, b, lat, 1, d, b.len / r, r, false, true);
             if (!t.m.smooth) try t.m.ops.fp4Round(ckv.x, 16, true);
             if (t.grads == null) saved.ckv = try ckv.copy(b.a) else if (saved.ckv.g.len != 0) {
                 try t.m.ops.axpyF32(ckv.g, saved.ckv.g, 1);
@@ -1535,9 +1691,12 @@ fn attention(t: *Tape, b: *Batch, l: usize, x: V) !V {
     }
     const sink = try t.read(layer.sink, 0, c.heads);
     const out = try Attention.run(t, q, kv, ckv, sink, sel, b.len);
-    const rotated = try Rope.run(t, out, c.heads, d, b.len, 1, true, r != 0);
+    const oa_direct = layer.oa.codes != null or layer.oa.groups == 1;
+    const ob_direct = layer.ob.codes != null or layer.ob.groups == 1;
+    const rotated = try Rope.runOpt(t, b, out, c.heads, d, b.len, 1, true, r != 0, false, oa_direct);
     if (!t.m.smooth) try t.m.ops.fp8Round(rotated.x, 32);
-    return try t.act(try t.project(try t.act(try t.project(rotated, layer.oa)), layer.ob));
+    const oa_out = try t.projectOpt(rotated, layer.oa, !t.m.smooth, !oa_direct, ob_direct);
+    return try t.projectOpt(oa_out, layer.ob, !t.m.smooth, !ob_direct, false);
 }
 
 const ExpertScale = struct {
@@ -1645,6 +1804,8 @@ const Routed = struct {
     w: V,
     ids: []u32,
     router: V,
+    router_bound: ?tune.Bound = null,
+    router_trainable: bool = true,
     logits: []f32,
     scores: []f32,
     layer: usize,
@@ -1654,10 +1815,26 @@ const Routed = struct {
         const n = x.x.len / c.dim;
         const e: usize = c.experts;
         const k: usize = c.top_k;
-        const o = Routed{ .x = x, .y = try t.make(x.x.len), .w = try t.makeOut(n * k), .ids = try t.a.alloc(u32, n * k), .logits = try t.a.alloc(f32, n * e), .router = try t.read(layer.router, 0, e * c.dim), .scores = try t.a.alloc(f32, n * k), .layer = l };
+        const router_trainable = layer.router.param != null or layer.router.group != null;
+        const router_v: V = if (!router_trainable and layer.router_f32.len == e * c.dim)
+            .{ .x = layer.router_f32 }
+        else
+            try t.read(layer.router, 0, e * c.dim);
+        const router_b: ?tune.Bound = if (!router_trainable) layer.router_f32_gpu else null;
+        const o = Routed{
+            .x = x,
+            .y = try t.make(x.x.len),
+            .w = try t.makeOut(n * k),
+            .ids = try t.a.alloc(u32, n * k),
+            .logits = try t.a.alloc(f32, n * e),
+            .router = router_v,
+            .router_bound = router_b,
+            .router_trainable = router_trainable,
+            .scores = try t.a.alloc(f32, n * k),
+            .layer = l,
+        };
         const t_r0 = t.m.prof.now(t.m.io);
-        try t.m.ops.gemmF32(x.x, o.router.x, o.logits, n, e, c.dim, false, true, false);
-        try t.m.ops.routerFwd(o.logits, layer.bias, o.ids, o.scores, o.w.x, n, e, k, c.route_scale);
+        try t.m.ops.routerGemmFwd(x.x, o.router.x, o.router_bound, layer.bias, layer.bias_gpu, o.logits, o.ids, o.scores, o.w.x, n, c.dim, e, k, c.route_scale);
         if (t.grads == null) if (b.counts) |counts| {
             for (o.ids) |id| counts[l * e + id] += 1;
         };
@@ -1665,14 +1842,25 @@ const Routed = struct {
         if (t.grads == null) try o.experts(t, false);
         try t.record(o);
         const shared = layer.shared;
-        const mid = try t.act(try t.swiglu(try t.project(x, shared[0]), try t.project(x, shared[2])));
-        const y = try t.act(try t.project(mid, shared[1]));
+        const mid = try t.swigluAct(try t.project(x, shared[0]), try t.project(x, shared[2]));
+        const y = try t.projectAct(mid, shared[1]);
         if (t.grads == null) {
             try t.m.ops.axpyF32(o.y.x, y.x, 1);
             _ = try t.act(o.y);
-            if (b.training) b.saved[l].moe = try b.a.dupe(f32, o.y.x);
+            if (b.training) {
+                if (t.m.smooth) {
+                    b.saved[l].moe = try b.a.dupe(f32, o.y.x);
+                } else {
+                    b.saved[l].moe_bf16 = try b.cpu_a.alloc(u16, o.y.x.len);
+                    try t.m.ops.bf16Pack(o.y.x, b.saved[l].moe_bf16);
+                }
+            }
         } else {
-            @memcpy(o.y.x, b.saved[l].moe);
+            if (t.m.smooth) {
+                try t.m.ops.copyF32(b.saved[l].moe, o.y.x);
+            } else {
+                try t.m.ops.bf16Unpack(b.saved[l].moe_bf16, o.y.x);
+            }
             try t.record(Add{ .src = y, .dst = o.y });
         }
         return o.y;
@@ -1692,17 +1880,8 @@ const Routed = struct {
         const k: usize = c.top_k;
         const n = o.x.x.len / c.dim;
         const e: usize = c.experts;
-        var tmp = Arena.init(t.m.a);
-        defer tmp.deinit();
-        const sa = if (t.m.scratch_arena) |u| blk: {
-            u.reset();
-            break :blk u.allocator();
-        } else tmp.allocator();
-        defer if (t.m.scratch_arena) |u| u.reset();
-        const dz = try sa.alloc(f32, n * e);
-        try t.m.ops.routerBwd(o.logits, o.ids, o.scores, o.w.x, o.w.g, dz, n, e, k, c.route_scale);
-        try t.m.ops.gemmF32(dz, o.router.x, o.x.g, n, c.dim, e, false, false, true);
-        try t.m.ops.gemmF32(dz, o.x.x, o.router.g, e, c.dim, n, true, false, true);
+        const d_router: ?[]f32 = if (o.router_trainable) o.router.g else null;
+        try t.m.ops.routerGemmBwd(o.x.x, o.router.x, o.router_bound, o.logits, o.ids, o.scores, o.w.x, o.w.g, o.x.g, d_router, n, c.dim, e, k, c.route_scale);
     }
     fn foldExpertScaleHost(m: *Model, p: []const Buf, w: Weight, expert_ids: []const u32, out: []f32) !void {
         const width = w.width;
@@ -1875,7 +2054,181 @@ const Routed = struct {
         }
 
         const use_nax = if (t.m.ctx) |ctx| tune_nax.available(ctx) else false;
+        const layer_ref = t.m.layers[o.layer];
         const nax_max_rows: usize = if (metal.metal.Device.recommendedMaxWorkingSetSize() >= 48 << 30) 24576 else 8192;
+        const slice_target_rows: usize = if (metal.metal.Device.recommendedMaxWorkingSetSize() >= 48 << 30) 14000 else 8192;
+
+        // Ultra-fast multi-group NAX path: partitions rate groups into <= 14,000-row multi-group slices
+        // (2 CBs/layer at 4096 tok, 4 CBs/layer at 8192 tok) so peak GPU scratch stays <= 1.88 GiB
+        // (100% hot in BufferPool, zero evictions) with GPU scale fold/grad and concurrent NAX STQ!
+        var max_single_group_rows: usize = 0;
+        if (layer_ref.expert_all_pinned) {
+            for (layer_ref.groups) |g| {
+                const gr = offsets[g.first + g.n] - offsets[g.first];
+                if (gr > max_single_group_rows) max_single_group_rows = gr;
+            }
+        }
+        if (use_nax and layer_ref.expert_all_pinned and slots.len > 0 and max_single_group_rows <= nax_max_rows) {
+            const g0 = layer_ref.groups[0];
+            const keep_off = o.layer * @as(usize, c.experts);
+            const widths = [6]usize{ d, h, d, h, h, d };
+            const makeScaleSpec = struct {
+                fn f(p_bufs: []const Buf, w: Weight, base_b: tune.Bound, first_e: usize, slice_e: usize, width: usize) tune.ExpertScaleSpec {
+                    return .{
+                        .base_f16 = .{ .buffer = base_b.buffer, .offset = base_b.offset + first_e * width * @sizeOf(u16) },
+                        .delta = if (w.param) |pp| p_bufs[pp].data[first_e * width ..][0 .. slice_e * width] else null,
+                        .group_scales = if (w.group) |gp| p_bufs[gp].data else null,
+                    };
+                }
+            }.f;
+            const makeGradSpec = struct {
+                fn f(gb: []Buf, w: Weight, first_e: usize, slice_e: usize, width: usize) tune.ExpertScaleGradSpec {
+                    return .{
+                        .d_delta_accum = if (w.param) |pp| gb[pp].data[first_e * width ..][0 .. slice_e * width] else null,
+                        .d_group_scales_accum = if (w.group) |gp| gb[gp].data else null,
+                    };
+                }
+            }.f;
+
+            const token_slot = try t.a.alloc(u32, n_tokens);
+            @memset(token_slot, std.math.maxInt(u32));
+
+            var gi_start: usize = 0;
+            while (gi_start < layer_ref.groups.len) {
+                var gi_end = gi_start + 1;
+                var slice_rows = offsets[layer_ref.groups[gi_start].first + layer_ref.groups[gi_start].n] - offsets[layer_ref.groups[gi_start].first];
+                while (gi_end < layer_ref.groups.len) {
+                    const next_g = layer_ref.groups[gi_end];
+                    const next_r = offsets[next_g.first + next_g.n] - offsets[next_g.first];
+                    if (slice_rows > 0 and slice_rows + next_r > slice_target_rows) break;
+                    slice_rows += next_r;
+                    gi_end += 1;
+                }
+                const first_e = layer_ref.groups[gi_start].first;
+                const last_g = layer_ref.groups[gi_end - 1];
+                const slice_e = (last_g.first + last_g.n) - first_e;
+                const row_start = offsets[first_e];
+                const row_end = offsets[first_e + slice_e];
+                const rows = row_end - row_start;
+                gi_start = gi_end;
+                if (rows == 0) continue;
+
+                var tmp = Arena.init(t.m.a);
+                defer tmp.deinit();
+                const ta = if (t.m.scratch_arena) |u| blk: {
+                    u.reset();
+                    break :blk u.allocator();
+                } else tmp.allocator();
+                defer if (t.m.scratch_arena) |u| u.reset();
+
+                const seg_u32 = try ta.alloc(u32, slice_e + 1);
+                for (0..slice_e + 1) |i| seg_u32[i] = @intCast(offsets[first_e + i] - row_start);
+
+                const slice_slots = slots[row_start..row_end];
+                const sel = try ta.alloc(i32, rows);
+                const rw = try ta.alloc(f32, rows);
+                const active_buf = try ta.alloc(u32, @min(n_tokens, rows));
+                const csr_starts_buf = try ta.alloc(u32, active_buf.len + 1);
+                const csr_indices_buf = try ta.alloc(u32, rows);
+                var n_active: usize = 0;
+                for (sel, rw, slice_slots) |*s_out, *w_out, slot| {
+                    const tok = slot / k;
+                    s_out.* = @intCast(tok);
+                    w_out.* = o.w.x[slot];
+                    if (token_slot[tok] == std.math.maxInt(u32)) {
+                        token_slot[tok] = @intCast(n_active);
+                        active_buf[n_active] = @intCast(tok);
+                        csr_starts_buf[n_active] = 0;
+                        n_active += 1;
+                    }
+                    csr_starts_buf[token_slot[tok]] += 1;
+                }
+                for (1..n_active) |u| csr_starts_buf[u] += csr_starts_buf[u - 1];
+                csr_starts_buf[n_active] = if (n_active > 0) csr_starts_buf[n_active - 1] else 0;
+                var ri = rows;
+                while (ri > 0) {
+                    ri -= 1;
+                    const u = token_slot[@intCast(sel[ri])];
+                    csr_starts_buf[u] -= 1;
+                    csr_indices_buf[csr_starts_buf[u]] = @intCast(ri);
+                }
+                for (active_buf[0..n_active]) |tok| token_slot[tok] = std.math.maxInt(u32);
+
+                var grp_buf: [32]tune.LayerExpertGroup = undefined;
+                var grp_cnt: usize = 0;
+                for (layer_ref.groups) |g| {
+                    if (g.first < first_e or g.first >= first_e + slice_e) continue;
+                    grp_buf[grp_cnt] = .{
+                        .first_expert = @intCast(g.first - first_e),
+                        .n_experts = @intCast(g.n),
+                        .gate = try g.banks[0].codesSpec(t.m, ta, 0, g.n),
+                        .up = try g.banks[1].codesSpec(t.m, ta, 0, g.n),
+                        .down = try g.banks[2].codesSpec(t.m, ta, 0, g.n),
+                    };
+                    grp_cnt += 1;
+                }
+                const gids_b: ?tune.Bound = if (layer_ref.expert_gids_gpu) |gb| .{
+                    .buffer = gb.buffer,
+                    .offset = gb.offset + first_e * @sizeOf(u32),
+                } else null;
+                const keep_b: ?tune.Bound = if (t.m.keep_gpu) |kb| .{
+                    .buffer = kb.buffer,
+                    .offset = kb.offset + (keep_off + first_e) * @sizeOf(f32),
+                } else null;
+                const lp = tune.LayerExpertsParams{
+                    .experts = slice_e,
+                    .in_dim = d,
+                    .inter_dim = h,
+                    .swiglu_limit = c.swiglu_limit,
+                    .groups = grp_buf[0..grp_cnt],
+                    .group_ids = layer_ref.expert_gids[first_e..][0..slice_e],
+                    .group_ids_bound = gids_b,
+                    .keep = t.m.keep[keep_off + first_e ..][0..slice_e],
+                    .keep_bound = keep_b,
+                    .su_gate = makeScaleSpec(t.p, g0.banks[0].su, layer_ref.expert_base_f16[0].?, first_e, slice_e, widths[0]),
+                    .sv_gate = makeScaleSpec(t.p, g0.banks[0].sv, layer_ref.expert_base_f16[1].?, first_e, slice_e, widths[1]),
+                    .su_up = makeScaleSpec(t.p, g0.banks[1].su, layer_ref.expert_base_f16[2].?, first_e, slice_e, widths[2]),
+                    .sv_up = makeScaleSpec(t.p, g0.banks[1].sv, layer_ref.expert_base_f16[3].?, first_e, slice_e, widths[3]),
+                    .su_down = makeScaleSpec(t.p, g0.banks[2].su, layer_ref.expert_base_f16[4].?, first_e, slice_e, widths[4]),
+                    .sv_down = makeScaleSpec(t.p, g0.banks[2].sv, layer_ref.expert_base_f16[5].?, first_e, slice_e, widths[5]),
+                };
+                const io_spec = tune.RaggedMlpIO{
+                    .x_full = x_bound.?,
+                    .y_full = if (!reverse) y_bound.? else x_bound.?,
+                    .dy_full = if (reverse) dy_bound else null,
+                    .dx_full = if (reverse) dx_bound else null,
+                    .sel = sel,
+                    .active_tokens = active_buf[0..n_active],
+                    .csr_starts = csr_starts_buf[0 .. n_active + 1],
+                    .csr_indices = csr_indices_buf[0..rows],
+                };
+                t.m.prof.experts_chunks += 1;
+                if (!reverse) {
+                    try t.m.ops.stqLayerExpertsFwd(rw, seg_u32, lp, io_spec);
+                } else {
+                    const d_rw = try ta.alloc(f32, rows);
+                    const g_bufs = t.grads.?;
+                    const lgrads = tune.LayerExpertsGrads{
+                        .d_route_w_out = d_rw,
+                        .su_gate = makeGradSpec(g_bufs, g0.banks[0].su, first_e, slice_e, widths[0]),
+                        .sv_gate = makeGradSpec(g_bufs, g0.banks[0].sv, first_e, slice_e, widths[1]),
+                        .su_up = makeGradSpec(g_bufs, g0.banks[1].su, first_e, slice_e, widths[2]),
+                        .sv_up = makeGradSpec(g_bufs, g0.banks[1].sv, first_e, slice_e, widths[3]),
+                        .su_down = makeGradSpec(g_bufs, g0.banks[2].su, first_e, slice_e, widths[4]),
+                        .sv_down = makeGradSpec(g_bufs, g0.banks[2].sv, first_e, slice_e, widths[5]),
+                    };
+                    try t.m.ops.stqLayerExpertsBwd(rw, seg_u32, lp, lgrads, io_spec);
+                    for (slice_slots, d_rw) |slot, dw| o.w.g[slot] += dw;
+                }
+            }
+            if (!reverse) {
+                if (y_gpu) |yg| @memcpy(std.mem.sliceAsBytes(o.y.x), yg.buf.bytes()[0..act_bytes]);
+            } else {
+                if (dx_gpu) |dxg| @memcpy(std.mem.sliceAsBytes(o.x.g), dxg.buf.bytes()[0..act_bytes]);
+            }
+            return;
+        }
+
         const max_e_cap: usize = if (use_nax) @max(c.experts, 16) else 16;
         const max_rows_cap: usize = if (use_nax) nax_max_rows else 4096;
         const token_slot = try t.a.alloc(u32, n_tokens);
@@ -2084,21 +2437,20 @@ fn block(t: *Tape, b: *Batch, l: usize, s: Stream) !Stream {
 }
 fn embed(m: *Model, b: *Batch, ids: []const u32) !Stream {
     const d: usize = m.c.dim;
-    const s = Stream{ .x = try V.make(b.a, ids.len * 4 * d, false), .pre = try V.make(b.a, ids.len * 4, false) };
-    for (ids, 0..) |id, i| {
-        if (id >= m.c.vocab) return error.InvalidToken;
-        const row = s.x.row(i * 4, d).x;
-        for (row, 0..) |*v, j| {
-            const k = id * d + j;
-            if (m.scales) |sc| {
-                const byte = m.embed.raw.?[k * m.bits / 8];
-                const code = if (m.bits == 8) byte else if (k % 2 == 0) byte & 15 else byte >> 4;
-                const gi = k / (d / sc.shape[1]);
-                v.* = roundB(fl(code) * sc.at(gi) + m.biases.at(gi));
-            } else v.* = m.embed.at(k);
-        }
-        for (1..4) |j| @memcpy(s.x.row(i * 4 + j, d).x, row);
-        s.pre.x[4 * i] = 1;
+    const s = Stream{
+        .x = .{ .x = try b.a.alloc(f32, ids.len * 4 * d) },
+        .pre = .{ .x = try b.a.alloc(f32, ids.len * 4) },
+    };
+    for (ids) |id| if (id >= m.c.vocab) return error.InvalidToken;
+    const w_bound: ?tune.Bound = if (m.embed.gpu) |buf| .{ .buffer = buf, .offset = 0 } else null;
+    if (m.scales) |sc| {
+        const sc_u16 = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(sc.raw.?)));
+        const bi_u16 = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(m.biases.raw.?)));
+        const sc_bound: ?tune.Bound = if (sc.gpu) |buf| .{ .buffer = buf, .offset = 0 } else null;
+        const bi_bound: ?tune.Bound = if (m.biases.gpu) |buf| .{ .buffer = buf, .offset = 0 } else null;
+        try m.ops.embedLookup(ids, m.embed.raw.?, w_bound, sc_u16, sc_bound, bi_u16, bi_bound, s.x.x, s.pre.x, d, m.bits, sc.shape[1]);
+    } else {
+        try m.ops.embedLookup(ids, m.embed.raw.?, w_bound, null, null, null, null, s.x.x, s.pre.x, d, 0, 0);
     }
     const e = m.c.engram;
     if (e.n != 0 and m.executing()) {
@@ -2115,7 +2467,7 @@ fn embed(m: *Model, b: *Batch, ids: []const u32) !Stream {
             defer raw.deinit(m.a);
             const rows = try b.a.alloc(f32, indices.len * e.head_dim);
             if (raw.w.len != rows.len or raw.s.len != rows.len / 32) return error.ShapeMismatch;
-            for (rows, raw.w, 0..) |*v, w, j| v.* = roundB(fp8(w) * @exp2(fl(raw.s[j / 32]) - 127));
+            try m.ops.engramDequantFp8(raw.w, raw.s, rows);
             b.saved[e.layers[i]].rows = rows;
         }
     }
@@ -2212,8 +2564,12 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
         ba.reset();
         break :blk ba.allocator();
     } else arena.allocator();
-    defer if (m.batch_arena) |ba| ba.reset();
-    var b = Batch{ .a = a, .saved = try a.alloc(Saved, m.c.layers), .len = batch.seq_len, .counts = counts, .training = grads != null };
+    defer {
+        if (m.batch_arena) |ba| ba.trimTo(512 << 20);
+        if (m.layer_arena) |la| la.trimTo(1024 << 20);
+        if (m.scratch_arena) |sa| sa.trimTo(128 << 20);
+    }
+    var b = Batch{ .a = a, .cpu_a = arena.allocator(), .saved = try a.alloc(Saved, m.c.layers), .len = batch.seq_len, .counts = counts, .training = grads != null };
     @memset(b.saved, .{});
     m.codes_wait_s = 0;
     m.prof = .{ .enabled = std.c.getenv("SUSHI_TUNE_PROFILE") != null };
@@ -2233,18 +2589,19 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
         if (b.training) {
             checkpoint.input.pre = try s.pre.copy(a);
             if (m.smooth) checkpoint.input.x = try s.x.copy(a) else {
-                checkpoint.stream_bf16 = try a.alloc(u16, s.x.x.len);
+                checkpoint.stream_bf16 = try b.cpu_a.alloc(u16, s.x.x.len);
                 try m.ops.bf16Pack(s.x.x, checkpoint.stream_bf16);
             }
         }
         const next = try block(&t, &b, l, s);
-        @memcpy(s.x.x, next.x.x);
+        try m.ops.copyF32(next.x.x, s.x.x);
         @memcpy(s.pre.x, next.pre.x);
     }
     stage.forward_s = elapsed(m.io, then);
     then = std.Io.Timestamp.now(m.io, .awake);
     if (grads != null) {
-        s.x.g = try zeros(a, s.x.x.len);
+        s.x.g = try a.alloc(f32, s.x.x.len);
+        try m.ops.zeroF32(s.x.g);
         s.pre.g = try zeros(a, s.pre.x.len);
     }
     const loss = try headLoss(m, p, s, batch, chunk, grads);
@@ -2261,7 +2618,7 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
             const ratio = m.ops.rescaledCotangent(s.x.g, target);
             divisor *= @as(f64, ratio);
             try m.ops.scaleF32(s.pre.g, ratio);
-            for (b.saved[0 .. l + 1]) |saved| try m.ops.scaleF32(saved.ckv.g, ratio);
+            for (b.saved[0 .. l + 1]) |saved| if (saved.ckv.g.len > 0) try m.ops.scaleF32(saved.ckv.g, ratio);
             var tmp = Arena.init(m.a);
             defer tmp.deinit();
             const ta = if (m.layer_arena) |la| blk: {
@@ -2275,14 +2632,15 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
                 input.x = .{ .x = s.x.x };
                 try m.ops.bf16Unpack(b.saved[l].stream_bf16, input.x.x);
             }
-            input.x.g = try zeros(t.a, input.x.x.len);
+            input.x.g = try t.a.alloc(f32, input.x.x.len);
+            try m.ops.zeroF32(input.x.g);
             input.pre.g = try zeros(t.a, input.pre.x.len);
             const out = try block(&t, &b, l, input);
-            @memcpy(out.x.g, s.x.g);
+            try m.ops.copyF32(s.x.g, out.x.g);
             @memcpy(out.pre.g, s.pre.g);
             try t.reverse();
             unscale(m, g, l, divisor);
-            @memcpy(s.x.g, input.x.g);
+            try m.ops.copyF32(input.x.g, s.x.g);
             @memcpy(s.pre.g, input.pre.g);
         }
         stage.backward_s = elapsed(m.io, then);
@@ -2852,4 +3210,60 @@ test "tune_host: parallel selection across a batch boundary with partial blocks"
     };
     pool.run(2, &job, Selection.run);
     try std.testing.expectEqualSlices(i32, &.{ -1, 9, 14 }, sel[0..3]);
+}
+
+test "tune_gpu: DSv4.1 CPU vs GPU forward and backward parity" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+        try t.write(td.dir);
+    }
+    var buf: [1024]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
+    const plan = types.PlanRef{ .ptr = &td, .loadBatch = Tiny.load, .windowCount = Tiny.count, .windowTokens = Tiny.length };
+    var batch = try Tiny.load(&td, a, &.{0});
+    defer batch.deinit(a);
+
+    for ([_][]const u8{ "ebn", "ebnhgr" }) |grp_str| {
+        const groups = try types.GroupMask.parse(grp_str);
+        const cpu_ad = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .resident_codes_gb = 1.0, .groups = groups });
+        defer cpu_ad.deinit();
+        const gpu_ad = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = false, .resident_codes_gb = 1.0, .groups = groups });
+        defer gpu_ad.deinit();
+
+        const cpu_p = try cpu_ad.initParams(a);
+        defer types.freeParamBufs(a, cpu_p);
+        const gpu_p = try gpu_ad.initParams(a);
+        defer types.freeParamBufs(a, gpu_p);
+        const cpu_g = try cpu_ad.initParams(a);
+        defer types.freeParamBufs(a, cpu_g);
+        const gpu_g = try gpu_ad.initParams(a);
+        defer types.freeParamBufs(a, gpu_g);
+
+        const r_cpu = try cpu_ad.forwardLossAndGrads(cpu_p, batch.view, 3, 64, cpu_g);
+        const r_gpu = try gpu_ad.forwardLossAndGrads(gpu_p, batch.view, 3, 64, gpu_g);
+        try testing.expectApproxEqRel(r_cpu.mean_kl, r_gpu.mean_kl, 1e-3);
+
+        const ev_cpu = try cpu_ad.evalLoss(cpu_p, plan, &.{&.{0}}, 5);
+        const ev_gpu = try gpu_ad.evalLoss(gpu_p, plan, &.{&.{0}}, 5);
+        try testing.expectApproxEqRel(ev_cpu.mean(), ev_gpu.mean(), 1e-3);
+
+        for (cpu_ad.paramSpecs(), cpu_g, gpu_g) |spec, cg, gg| {
+            var max_diff: f32 = 0;
+            var max_mag: f32 = 0;
+            for (cg.data, gg.data) |cv, gv| {
+                max_diff = @max(max_diff, @abs(cv - gv));
+                max_mag = @max(max_mag, @abs(cv));
+            }
+            const tol = @max(@as(f32, 5e-3), max_mag * 2e-2);
+            if (max_diff > tol) {
+                std.debug.print("[parity {s}] GRAD MISMATCH {s} (unit {d}): max_diff={d} max_mag={d}\n", .{ grp_str, spec.key, spec.unit_idx, max_diff, max_mag });
+            }
+            try testing.expect(max_diff <= tol);
+        }
+    }
 }

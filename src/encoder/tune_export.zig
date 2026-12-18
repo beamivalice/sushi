@@ -138,9 +138,9 @@ fn patchShard(a: std.mem.Allocator, io: std.Io, entry: Dir.Walker.Entry, out: Di
     const after = try entry.dir.statFile(io, entry.basename, .{});
     if (before.inode != after.inode or before.size != after.size or before.mtime.nanoseconds != after.mtime.nanoseconds or before.ctime.nanoseconds != after.ctime.nanoseconds) return error.SourceChanged;
     try out.rename(tmp, out, entry.path, io);
+    summary.cloned_shards += @intFromBool(cloned);
     if (count != 0) {
         summary.patched_shards += 1;
-        summary.cloned_shards += @intFromBool(cloned);
         summary.tuned_tensors += count;
     }
 }

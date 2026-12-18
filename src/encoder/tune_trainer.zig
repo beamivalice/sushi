@@ -251,29 +251,49 @@ pub fn run(a: Allocator, io: std.Io, cfg: *const Config) !void {
         error.ArchitectureUnsupported => return error.UnsupportedTuneArchitecture,
         else => return err,
     };
-    inline for (arch_registry) |entry| {
+    const pending: ?PendingExport = inline for (arch_registry) |entry| {
         if (arch == entry.arch) {
             if (cfg.mode == .write) return write(a, io, cfg, saved);
             const adapter = try entry.open(a, io, cfg);
             defer adapter.deinit();
             var plan = try Plan.openWithDim(a, io, cfg.plan_dir, adapter.hiddenDim());
             defer plan.deinit();
-            return drive(a, io, cfg, adapter, plan.planRef(), &plan);
+            break try drive(a, io, tmp, cfg, adapter, plan.planRef(), &plan);
         }
-    }
-    log("unsupported architecture {s}", .{@tagName(arch)});
-    return error.UnsupportedTuneArchitecture;
+    } else {
+        log("unsupported architecture {s}", .{@tagName(arch)});
+        return error.UnsupportedTuneArchitecture;
+    };
+    // Adapter + resident Metal codes + optimizer states are freed before shard export.
+    if (pending) |ex| try exportPack(a, io, cfg, ex.work, ex.progress, ex.json);
 }
+
+const PendingExport = struct {
+    work: Work,
+    progress: Progress,
+    json: []const u8,
+};
 
 pub fn runWithAdapter(a: Allocator, io: std.Io, cfg: *const Config, adapter: Adapter, plan_ref: Ref) !void {
-    return drive(a, io, cfg, adapter, plan_ref, null);
+    if (cfg.mode == .write) return run(a, io, cfg);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    if (try drive(a, io, arena.allocator(), cfg, adapter, plan_ref, null)) |ex| {
+        try exportPack(a, io, cfg, ex.work, ex.progress, ex.json);
+    }
 }
 
-fn drive(a: Allocator, io: std.Io, cfg: *const Config, adapter: Adapter, plan: Ref, real: ?*const Plan) !void {
+fn drive(a: Allocator, io: std.Io, export_a: Allocator, cfg: *const Config, adapter: Adapter, plan: Ref, real: ?*const Plan) !?PendingExport {
     switch (cfg.mode) {
-        .preflight => return report(a, io, cfg, try adapter.preflight(a, plan, cfg.val_windows)),
-        .probe => return probe(a, io, cfg, adapter, plan),
-        .write => return run(a, io, cfg),
+        .preflight => {
+            try report(a, io, cfg, try adapter.preflight(a, plan, cfg.val_windows));
+            return null;
+        },
+        .probe => {
+            try probe(a, io, cfg, adapter, plan);
+            return null;
+        },
+        .write => unreachable,
         .run => {},
     }
     var dp = try DpGroup.init(a, cfg.dp_world, cfg.dp_rank, cfg.dp_master, cfg.dp_timeout_s);
@@ -299,7 +319,12 @@ fn drive(a: Allocator, io: std.Io, cfg: *const Config, adapter: Adapter, plan: R
     var trainer = Trainer{ .a = a, .io = io, .cfg = cfg, .adapter = adapter, .plan = plan, .dp = &dp, .work = work, .params = params };
     var opt = try optim.Optimizer.init(a, adapter.paramSpecs(), cfg.weight_decay);
     defer opt.deinit();
-    try trainer.train(&opt, json);
+    const p = (try trainer.train(&opt, json)) orelse return null;
+    return .{
+        .work = try Work.init(export_a, path),
+        .progress = p,
+        .json = try export_a.dupe(u8, json),
+    };
 }
 
 fn coverageWeights(a: Allocator, cfg: *const Config, adapter: Adapter, plan: Ref, n: usize, dp: *DpGroup) ![]f32 {
@@ -440,15 +465,48 @@ extern "c" fn mach_host_self() u32;
 extern "c" fn host_statistics64(port: u32, flavor: u32, info: [*]i32, count: *u32) i32;
 extern "c" fn host_page_size(port: u32, page: *usize) i32;
 
+const VmStatistics64 = extern struct {
+    free_count: u32 = 0,
+    active_count: u32 = 0,
+    inactive_count: u32 = 0,
+    wire_count: u32 = 0,
+    zero_fill_count: u64 = 0,
+    reactivations: u64 = 0,
+    pageins: u64 = 0,
+    pageouts: u64 = 0,
+    faults: u64 = 0,
+    cow_faults: u64 = 0,
+    lookups: u64 = 0,
+    hits: u64 = 0,
+    purges: u64 = 0,
+    purgeable_count: u32 = 0,
+    speculative_count: u32 = 0,
+    decompressions: u64 = 0,
+    compressions: u64 = 0,
+    swapins: u64 = 0,
+    swapouts: u64 = 0,
+    compressor_page_count: u32 = 0,
+    throttled_count: u32 = 0,
+    external_page_count: u32 = 0,
+    internal_page_count: u32 = 0,
+    total_uncompressed_pages_in_compressor: u64 = 0,
+    swapped_count: u64 = 0,
+};
+
 fn freeGiB() f64 {
     const port = mach_host_self();
     defer _ = std.c.mach_port_deallocate(std.c.mach_task_self(), port);
     var page: usize = 0;
-    // HOST_VM_INFO64 starts with free, active, inactive and wired page counts.
-    var stats: [64]u32 align(8) = @splat(0);
-    var count: u32 = stats.len;
+    var stats: VmStatistics64 = .{};
+    var count: u32 = @sizeOf(VmStatistics64) / @sizeOf(u32);
     if (host_page_size(port, &page) != 0 or host_statistics64(port, 4, @ptrCast(&stats), &count) != 0 or count < 3) return 0;
-    return @as(f64, @floatFromInt((@as(u64, stats[0]) + stats[2]) * page)) / (1 << 30);
+    // Include reclaimable file-backed cache (external_page_count) and purgeable pages without double-counting inactive.
+    const ext_count: u32 = (@offsetOf(VmStatistics64, "external_page_count") + @sizeOf(u32)) / @sizeOf(u32);
+    const reclaimable: u64 = if (count >= ext_count)
+        @as(u64, stats.free_count) + @max(@as(u64, stats.inactive_count), @as(u64, stats.external_page_count)) + @as(u64, stats.purgeable_count)
+    else
+        @as(u64, stats.free_count) + @as(u64, stats.inactive_count);
+    return @as(f64, @floatFromInt(reclaimable * page)) / (1 << 30);
 }
 
 const Progress = optim.Progress;
@@ -558,7 +616,7 @@ const Trainer = struct {
         return totals[0] / totals[1];
     }
 
-    fn train(t: Trainer, opt: *optim.Optimizer, json: []const u8) !void {
+    fn train(t: Trainer, opt: *optim.Optimizer, json: []const u8) !?Progress {
         const cfg = t.cfg;
         const a = t.a;
         var arena = std.heap.ArenaAllocator.init(a);
@@ -616,7 +674,10 @@ const Trainer = struct {
                     }
                     if (t.dp.rank == 0) log("held-out KL {d}, best {d}", .{ kl, p.best });
                 }
-                const pause = (t.writer() and try exists(t.io, t.work.pause)) or (cfg.min_free_gb > 0 and freeGiB() < cfg.min_free_gb);
+                const free_gb = if (cfg.min_free_gb > 0) freeGiB() else 0;
+                const low_mem = cfg.min_free_gb > 0 and free_gb < cfg.min_free_gb;
+                if (low_mem and t.dp.rank == 0) log("low memory pause: free={d:.2} GiB < min_free_gb={d:.2} GiB", .{ free_gb, cfg.min_free_gb });
+                const pause = (t.writer() and try exists(t.io, t.work.pause)) or low_mem;
                 var votes = [_]u64{@intFromBool(pause)};
                 try t.dp.allSumU64Slice(&votes);
                 if (votes[0] != 0 or (p.step < total and (score or (cfg.checkpoint_every > 0 and p.step % cfg.checkpoint_every == 0)))) try t.checkpoint(opt, p);
@@ -628,9 +689,9 @@ const Trainer = struct {
         }
         try t.snapshot(t.work.final, p, json);
         try t.dp.barrier();
-        if (t.dp.rank != 0) return;
+        if (t.dp.rank != 0) return null;
         try report(a, t.io, cfg, p);
-        if (cfg.out_dir.len != 0) try exportPack(a, t.io, cfg, t.work, p, json);
+        return if (cfg.out_dir.len != 0) p else null;
     }
 };
 

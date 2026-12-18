@@ -84,7 +84,12 @@ pub const BufferPool = struct {
 
     fn bucketSize(min_bytes: usize) usize {
         const floored = @max(min_bytes, 4096);
-        return std.math.ceilPowerOfTwo(usize, floored) catch floored;
+        const ceil_p2 = std.math.ceilPowerOfTwo(usize, floored) catch return floored;
+        if (ceil_p2 <= (16 << 20)) return ceil_p2;
+        // Quarter-power-of-two sub-buckets above 16 MiB cap rounding overhead at <=25%
+        // (avoids 264 MiB -> 512 MiB cliffs while preserving high pool reuse).
+        const step = ceil_p2 >> 3;
+        return std.mem.alignForward(usize, floored, step);
     }
 
     pub fn acquire(self: *BufferPool, allocator: std.mem.Allocator, dev: *const metal.Device, min_bytes: usize) metal.Error!PoolEntry {
@@ -267,17 +272,50 @@ pub const UnifiedArena = struct {
         self.active_slab = 0;
     }
 
+    /// Rewinds all slabs and releases excess slabs beyond `max_keep_bytes` back to Metal.
+    /// Must only be called when no allocations from this arena are live.
+    pub fn trimTo(self: *UnifiedArena, max_keep_bytes: usize) void {
+        self.reset();
+        var kept: usize = 0;
+        var keep_n: usize = 0;
+        for (self.slabs.items) |s| {
+            if (kept + s.cap <= max_keep_bytes) {
+                kept += s.cap;
+                keep_n += 1;
+            } else break;
+        }
+        if (keep_n < self.slabs.items.len) {
+            for (self.slabs.items[keep_n..]) |s| self.ctx.releaseTracked(s.buf, s.cap);
+            self.slabs.shrinkRetainingCapacity(keep_n);
+            metal.commitResident();
+        }
+    }
+
     pub fn allocBytesAligned(self: *UnifiedArena, byte_len: usize, align_n: usize) (metal.Error || error{OutOfMemory})![]u8 {
         if (byte_len == 0) return &.{};
         const a = @max(align_n, 16);
-        while (self.active_slab < self.slabs.items.len) {
-            const s = &self.slabs.items[self.active_slab];
+        // Best-fit scan across resident slabs prevents small allocations from fragmenting
+        // large 512 MiB slabs across layer resets.
+        var best_idx: ?usize = null;
+        var best_rem: usize = std.math.maxInt(usize);
+        var best_off: usize = 0;
+        for (self.slabs.items, 0..) |s, i| {
             const off = std.mem.alignForward(usize, s.used, a);
             if (off <= s.cap and byte_len <= s.cap - off) {
-                s.used = off + byte_len;
-                return s.ptr[off..][0..byte_len];
+                const rem = (s.cap - off) - byte_len;
+                if (rem < best_rem) {
+                    best_rem = rem;
+                    best_idx = i;
+                    best_off = off;
+                    if (rem == 0) break;
+                }
             }
-            self.active_slab += 1;
+        }
+        if (best_idx) |idx| {
+            const s = &self.slabs.items[idx];
+            s.used = best_off + byte_len;
+            self.active_slab = idx;
+            return s.ptr[best_off..][0..byte_len];
         }
         const cap = @max(self.default_slab_bytes, std.mem.alignForward(usize, byte_len, 1 << 20));
         const buf = try self.ctx.allocArenaTracked(cap);
@@ -383,10 +421,10 @@ pub const Ctx = struct {
         const q = try dev.newQueue();
         var pool: BufferPool = .{};
         const ws = metal.Device.recommendedMaxWorkingSetSize();
-        if (ws >= 128 << 30) {
-            pool.max_cached_bytes = 8 << 30; // 8 GiB cap on >=192 GiB unified-memory hosts
+        if (ws >= 256 << 30) {
+            pool.max_cached_bytes = 6 << 30; // 6 GiB cap on >=384 GiB unified-memory hosts
         } else if (ws >= 48 << 30) {
-            pool.max_cached_bytes = 4 << 30; // 4 GiB cap on >=64 GiB unified-memory hosts
+            pool.max_cached_bytes = 2560 << 20; // 2.5 GiB cap on 64-256 GiB unified-memory hosts (keeps 14k-row expert scratch + wq_b hot)
         } else if (ws >= 16 << 30) {
             pool.max_cached_bytes = 1 << 30; // 1 GiB cap on >=24 GiB hosts
         }
