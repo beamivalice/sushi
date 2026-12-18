@@ -1,6 +1,6 @@
 //! NoPE MQA on a contiguous byte cache: [capacity,528] FP8+scales (trunk) or
-//! [capacity,1024] BF16 (MTP when fp8_kv_cache=false). Decode and prefill use
-//! the same per-query reduction order, including across the dense cutoff.
+//! [capacity,1024] BF16 (MTP when fp8_kv_cache=false). Long decode merges FP32 split numerators
+//! before the single BF16 output rounding.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const A = api.Arr;
@@ -32,42 +32,48 @@ pub const store_source =
     \\}
 ;
 
-pub const attention_source =
-    \\uint h=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
+const online_source =
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
     \\uint visible=uint(start[0])+t+1, n=min(visible,2048u);
+    \\uint chunk=(n+7u)/8u, lo=sp*chunk, hi=stride==8 ? n : min(n,lo+chunk);
     \\size_t base=size_t(t)*size_t(N_HEADS)*256u+size_t(h)*256u;
     \\float query[8], acc[8]={};
     \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<8;i++) query[i]=float(q[base+lane+32*i]);
     \\float m=-INFINITY,z=0;
-    \\for(uint p=sg;p<n;p+=8) {
+    \\for(uint p=lo+sg;p<hi;p+=stride) {
     \\    uint j=visible<=2048 ? p : uint(ids[size_t(t)*2048u+p]);
     \\    if(j>=visible) continue;
     \\    float dotp=0;
     \\    if (FP8) {
-    \\        const device uchar* row=cache+size_t(j)*528;
-    \\        const device float* scales=reinterpret_cast<const device float*>(row+512);
+    \\        const device uchar* row=cache+size_t(j)*528+lane;
+    \\        const device float* scales=reinterpret_cast<const device float*>(cache+size_t(j)*528+512);
     \\        #pragma clang loop unroll(full)
-    \\        for(uint i=0;i<8;i++) dotp+=query[i]*(m5_decode(row[lane+32*i])*scales[i/4]);
+    \\        for(uint i=0;i<8;i++) dotp+=query[i]*(m5_decode(row[32*i])*scales[i/4]);
     \\        float s=simd_sum(dotp)*0.0625f;
     \\        float next=max(s,m), a=z>0 ? precise::exp(m-next) : 0.f, b=precise::exp(s-next);
     \\        #pragma clang loop unroll(full)
-    \\        for(uint i=0;i<8;i++) acc[i]=a*acc[i]+b*(m5_decode(row[256+lane+32*i])*scales[2+i/4]);
+    \\        for(uint i=0;i<8;i++) acc[i]=a*acc[i]+b*(m5_decode(row[256+32*i])*scales[2+i/4]);
     \\        z=z*a+b;
     \\        m=next;
     \\    } else {
-    \\        const device bfloat16_t* row=reinterpret_cast<const device bfloat16_t*>(cache+size_t(j)*1024);
+    \\        const device bfloat16_t* row=reinterpret_cast<const device bfloat16_t*>(cache+size_t(j)*1024)+lane;
     \\        #pragma clang loop unroll(full)
-    \\        for(uint i=0;i<8;i++) dotp+=query[i]*float(row[lane+32*i]);
+    \\        for(uint i=0;i<8;i++) dotp+=query[i]*float(row[32*i]);
     \\        float s=simd_sum(dotp)*0.0625f;
     \\        float next=max(s,m), a=z>0 ? precise::exp(m-next) : 0.f, b=precise::exp(s-next);
     \\        #pragma clang loop unroll(full)
-    \\        for(uint i=0;i<8;i++) acc[i]=a*acc[i]+b*float(row[256+lane+32*i]);
+    \\        for(uint i=0;i<8;i++) acc[i]=a*acc[i]+b*float(row[256+32*i]);
     \\        z=z*a+b;
     \\        m=next;
     \\    }
     \\}
+;
+
+pub const attention_source =
+    \\uint h=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
+    \\const uint stride=8, sp=0;
+++ "\n" ++ online_source ++ "\n" ++
     \\threadgroup float part[8][128];
     \\if(lane==0) { part[0][sg]=m; part[0][8+sg]=z; }
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -96,6 +102,50 @@ pub const attention_source =
     \\    for(uint i=0;i<8;i++) value+=w[i]*part[i][tid-128];
     \\    out[base+tid]=bfloat16_t(total>0 ? value/total : 0);
     \\}
+;
+
+const split_source =
+    \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
+    \\uint h=tg/8, sp=tg%8;
+    \\const uint stride=4;
+++ "\n" ++ online_source ++ "\n" ++
+    \\size_t slot=(size_t(t)*N_HEADS+h)*8+sp;
+    \\threadgroup float tmp[4][128];
+    \\if(lane==0) { tmp[0][sg]=m; tmp[0][4+sg]=z; }
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float peak=-INFINITY, total=0, w[4];
+    \\for(uint i=0;i<4;i++) peak=max(peak,tmp[0][i]);
+    \\for(uint i=0;i<4;i++) {
+    \\    float mass=tmp[0][4+i];
+    \\    w[i]=mass>0 ? precise::exp(tmp[0][i]-peak) : 0.f;
+    \\    total+=w[i]*mass;
+    \\}
+    \\if(tid==0) { part_ml[slot*2]=peak; part_ml[slot*2+1]=total; }
+    \\#pragma clang loop unroll(full)
+    \\for(uint block=0;block<2;block++) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for(uint i=0;i<4;i++) tmp[sg][lane+32*i]=acc[4*block+i];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float value=0;
+    \\    for(uint i=0;i<4;i++) value+=w[i]*tmp[i][tid];
+    \\    part_out[slot*256+block*128+tid]=value;
+    \\}
+;
+
+const reduce_source =
+    \\uint h=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
+    \\uint d=thread_position_in_threadgroup.x;
+    \\size_t row=size_t(t)*N_HEADS+h;
+    \\float peak=-INFINITY, total=0, val=0;
+    \\for(uint i=0;i<8;i++) peak=max(peak,part_ml[row*16+i*2]);
+    \\for(uint i=0;i<8;i++) {
+    \\    size_t slot=row*8+i;
+    \\    float z=part_ml[slot*2+1];
+    \\    float w=z>0 ? precise::exp(part_ml[slot*2]-peak) : 0.f;
+    \\    total+=w*z;
+    \\    val+=w*part_out[slot*256+d];
+    \\}
+    \\out[row*256+d]=bfloat16_t(total>0 ? val/total : 0.f);
 ;
 
 const mma_header = idx.fp8_header ++ "\n" ++
@@ -218,6 +268,8 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_kv_write", .source = store_source, .header = idx.fp8_header, .inputs = &.{ input("k", .bfloat16), input("v", .bfloat16), input("start", .int32) }, .outputs = &.{output("cache", .uint8)}, .params = &.{.{ .name = "FP8", .kind = .fc_bool }} },
     .{ .name = "sushi_m5_sparse_mqa", .source = attention_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_mma", .source = mma_source, .header = mma_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
+    .{ .name = "sushi_m5_sparse_mqa_split", .source = split_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{ output("part_out", .float32), output("part_ml", .float32) }, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
+    .{ .name = "sushi_m5_sparse_mqa_reduce", .source = reduce_source, .inputs = &.{ input("part_out", .float32), input("part_ml", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "N_HEADS", .kind = .fc_int }} },
 };
 
 /// Auto-detects head count (16 Nano / 32 Flash) from `q` and FP8 (528 B) vs BF16 (1024 B) from `cache`.
@@ -241,27 +293,48 @@ pub fn attention(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A) !A {
     try cfg.addOutput(c_dims, .uint8);
     try cfg.addTemplate("FP8", .{ .boolean = fp8 });
     try api.launchInPlace(try mlp.kernel(specs[0]), &.{ k, v, start }, &cfg, &.{cache});
-    const kernel_index = try attentionConfig(&cfg, t, n_heads, fp8);
-    const kernel = switch (kernel_index) {
-        inline 1, 2 => |i| try mlp.kernel(specs[i]),
+    const inputs = [_]A{ q, cache, picks orelse start, start };
+    switch (try attentionConfig(&cfg, t, n_heads, fp8, p0)) {
+        inline 1, 2 => |i| return api.launch1(try mlp.kernel(specs[i]), &inputs, &cfg),
+        3 => {
+            const parts = try api.launch2(try mlp.kernel(specs[3]), &inputs, &cfg);
+            defer for (parts) |part| api.free(part);
+            try reduceConfig(&cfg, t, n_heads);
+            return api.launch1(try mlp.kernel(specs[4]), &parts, &cfg);
+        },
         else => unreachable,
-    };
-    return api.launch1(kernel, &.{ q, cache, picks orelse start, start }, &cfg);
+    }
 }
 
-fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool) !usize {
-    const mma = @rem(n_heads, 16) == 0;
-    cfg.* = if (mma)
-        .{ .grid = .{ @divExact(n_heads, 16) * 128, t, 1 }, .group = .{ 128, 1, 1 } }
-    else
-        .{ .grid = .{ n_heads * 256, t, 1 }, .group = .{ 256, 1, 1 } };
+fn reduceConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int) !void {
+    cfg.* = .{ .grid = .{ n_heads * 256, t, 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(&.{ t, n_heads * 256 }, .bfloat16);
     try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+}
+
+fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, p0: c_int) !usize {
+    const aligned_heads = @rem(n_heads, 16) == 0;
+    const mma = aligned_heads and t >= 16;
+    const split = aligned_heads and t < 16 and p0 + t >= 256;
+    if (split) {
+        const splits: c_int = 8;
+        cfg.* = .{ .grid = .{ n_heads * splits * 128, t, 1 }, .group = .{ 128, 1, 1 } };
+        try cfg.addOutput(&.{ t, n_heads, splits, 256 }, .float32);
+        try cfg.addOutput(&.{ t, n_heads, splits, 2 }, .float32);
+        try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+    } else {
+        try reduceConfig(cfg, t, n_heads);
+        if (mma) {
+            cfg.grid[0] = @divExact(n_heads, 16) * 128;
+            cfg.group[0] = 128;
+        }
+    }
     try cfg.addTemplate("FP8", .{ .boolean = fp8 });
-    return if (mma) 2 else 1;
+    return if (mma) 2 else if (split) 3 else 1;
 }
 
 pub const Weights = struct { wq: A, wk: A, wv: A, wo: A };
+
 pub fn forward(x: A, w: Weights, cache: A, p0: c_int, picks: ?A) !A {
     const q = try mlp.linear(x, w.wq);
     defer api.free(q);
@@ -297,10 +370,42 @@ pub fn packBf16Ref(k: *const [256]f32, v: *const [256]f32) Bf16Row {
 
 /// Single head FP8 KV, explicit subset when picks are supplied.
 pub fn attendRef(q: *const [256]f32, cache: []const Row, visible: usize, picks: ?[]const i32) [256]f32 {
+    return partialRef(q, cache, visible, picks, 0, 1).finish();
+}
+
+const Partial = struct {
+    y: [256]f32 = @splat(0),
+    m: f32 = -std.math.inf(f32),
+    z: f32 = 0,
+
+    fn finish(self: *const Partial) [256]f32 {
+        var y = self.y;
+        if (self.z > 0) for (&y) |*r| {
+            r.* = mlp.bf(r.* / self.z);
+        };
+        return y;
+    }
+};
+
+fn mergeRef(parts: []const Partial) Partial {
+    var result: Partial = .{};
+    for (parts) |*part| result.m = @max(result.m, part.m);
+    for (parts) |*part| {
+        if (part.z == 0) continue;
+        const w = @exp(part.m - result.m);
+        result.z += w * part.z;
+        for (&result.y, part.y) |*r, x| r.* += w * x;
+    }
+    return result;
+}
+
+fn partialRef(q: *const [256]f32, cache: []const Row, visible: usize, picks: ?[]const i32, first: usize, stride: usize) Partial {
     var y: [256]f32 = @splat(0);
     var m = -std.math.inf(f32);
     var z: f32 = 0;
-    for (0..if (picks) |ids| ids.len else visible) |p| {
+    const n = if (picks) |ids| ids.len else visible;
+    var p = first;
+    while (p < n) : (p += stride) {
         const j = if (picks) |ids| std.math.cast(usize, ids[p]) orelse continue else p;
         if (j >= visible) continue;
         const row = &cache[j];
@@ -314,10 +419,7 @@ pub fn attendRef(q: *const [256]f32, cache: []const Row, visible: usize, picks: 
         z = z * a + b;
         m = next;
     }
-    if (z > 0) for (&y) |*r| {
-        r.* = mlp.bf(r.* / z);
-    };
-    return y;
+    return .{ .y = y, .m = m, .z = z };
 }
 
 /// Single head BF16 KV (MTP when fp8_kv_cache=false), explicit subset when picks are supplied.
@@ -371,12 +473,12 @@ test "mistral5 NoPE FP8 and BF16 row scales, causal mask and sparse gather" {
 test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
     for ([_]c_int{ 16, 32, 17 }) |heads| {
         for ([_]bool{ true, false }) |fp8| {
-            for ([_]c_int{ 1, 19 }) |t| {
+            for ([_]c_int{ 1, 4, 15, 16, 19 }) |t| {
                 var cfg: api.KernelConfig = .{};
-                const spec = specs[try attentionConfig(&cfg, t, heads, fp8)];
-                const fallback = heads == 17;
+                const spec = specs[try attentionConfig(&cfg, t, heads, fp8, 255 - t)];
+                const fallback = heads == 17 or t < 16;
                 try std.testing.expectEqualStrings(if (fallback) "sushi_m5_sparse_mqa" else "sushi_m5_sparse_mqa_mma", spec.name);
-                try std.testing.expectEqual([3]c_int{ if (fallback) 4352 else if (heads == 16) 128 else 256, t, 1 }, cfg.grid);
+                try std.testing.expectEqual([3]c_int{ if (fallback) heads * 256 else if (heads == 16) 128 else 256, t, 1 }, cfg.grid);
                 try std.testing.expectEqual([3]c_int{ if (fallback) 256 else 128, 1, 1 }, cfg.group);
                 try std.testing.expectEqual(1, cfg.n_out);
                 try std.testing.expectEqual(2, cfg.out_ndims[0]);
@@ -384,7 +486,57 @@ test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
                 try std.testing.expectEqual(.bfloat16, cfg.out_dtypes[0]);
                 try std.testing.expectEqual(heads, cfg.targs[0].value.int);
                 try std.testing.expectEqual(fp8, cfg.targs[1].value.boolean);
+                for ([_]c_int{ 256, 9216 }) |end| {
+                    var long: api.KernelConfig = .{};
+                    const selected = specs[try attentionConfig(&long, t, heads, fp8, end - t)];
+                    if (heads == 17 or t >= 16) {
+                        try std.testing.expectEqualStrings(spec.name, selected.name);
+                        continue;
+                    }
+                    try std.testing.expectEqualStrings("sushi_m5_sparse_mqa_split", selected.name);
+                    try std.testing.expectEqual([3]c_int{ heads * 8 * 128, t, 1 }, long.grid);
+                    try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, long.group);
+                    try std.testing.expectEqual(fp8, long.targs[1].value.boolean);
+                    try std.testing.expectEqual(2, long.n_out);
+                    for ([_]c_int{ 256, 2 }, 0..) |width, i| {
+                        try std.testing.expectEqualSlices(c_int, &.{ t, heads, 8, width }, long.out_shapes[i][0..long.out_ndims[i]]);
+                        try std.testing.expectEqual(.float32, long.out_dtypes[i]);
+                    }
+                    try reduceConfig(&long, t, heads);
+                    try std.testing.expectEqual(cfg.grid, long.grid);
+                    try std.testing.expectEqual(cfg.group, long.group);
+                    try std.testing.expectEqualSlices(c_int, &.{ t, heads * 256 }, long.out_shapes[0][0..2]);
+                    try std.testing.expectEqual(.bfloat16, long.out_dtypes[0]);
+                }
             }
         }
+    }
+}
+
+test "mistral5 split MQA matches attendRef after BF16 rounding" {
+    var q: [256]f32 = @splat(0);
+    q[0] = 1;
+    var rows: [9]Row = undefined;
+    for (&rows, 0..) |*row, i| {
+        var k: [256]f32 = @splat(0);
+        k[0] = @floatFromInt(i * 8);
+        var v: [256]f32 = undefined;
+        for (&v, 0..) |*x, d| x.* = @floatFromInt(1 + i + d % 4);
+        row.* = packRef(&k, &v);
+    }
+    var ids: [257]i32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = if (i < 33) -1 else @intCast(i / 33 + i % 2);
+    for (0..2) |_| {
+        const expected = attendRef(&q, &rows, rows.len, &ids);
+        var parts: [8]Partial = undefined;
+        const chunk = (ids.len + 7) / 8;
+        for (&parts, 0..) |*part, sp| {
+            const range = ids[sp * chunk .. @min(ids.len, (sp + 1) * chunk)];
+            var groups: [4]Partial = undefined;
+            for (&groups, 0..) |*group, sg| group.* = partialRef(&q, &rows, rows.len, range, sg, 4);
+            part.* = mergeRef(&groups);
+        }
+        try std.testing.expectEqualSlices(f32, &expected, &mergeRef(&parts).finish());
+        @memset(&ids, -1);
     }
 }

@@ -42,20 +42,36 @@ fn fresh(shape: []const c_int) !Arr {
 /// Derives head count dynamically from `cache.state` (24 for Nano, 40 for Flash).
 /// On a failed launch discard the slot or restore its snapshot.
 pub fn applySeparateTrace(cache: *gdp.Cache, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: gdp.Params, opts: gdp.Options, out_state_seq: *Arr, out_hist_seq: *Arr) !Arr {
+    return apply(cache, false, q, k, v, wo_gate, decay, beta, p, opts, out_state_seq, out_hist_seq);
+}
+
+pub fn applyProjectedTrace(cache: *gdp.Cache, qkv: Arr, gates: Arr, p: gdp.Params, opts: gdp.Options, out_state_seq: *Arr, out_hist_seq: *Arr) !Arr {
+    const joined = try api.concat(&.{ qkv, gates }, 1);
+    defer api.free(joined);
+    return applyPackedTrace(cache, joined, p, opts, out_state_seq, out_hist_seq);
+}
+
+pub fn applyPackedTrace(cache: *gdp.Cache, packed_in: Arr, p: gdp.Params, opts: gdp.Options, out_state_seq: *Arr, out_hist_seq: *Arr) !Arr {
+    return apply(cache, true, packed_in, packed_in, packed_in, packed_in, packed_in, packed_in, p, opts, out_state_seq, out_hist_seq);
+}
+
+fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: gdp.Params, opts: gdp.Options, out_state_seq: *Arr, out_hist_seq: *Arr) !Arr {
     const state_shape = api.getShape(cache.state);
     if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != gdp.dv or state_shape[2] != gdp.dk) return error.TensorShape;
     const n_heads: c_int = state_shape[0];
     const g = gdp.Geometry.init(@intCast(n_heads));
     const ch: c_int = @intCast(g.channels);
     const out_dim: c_int = @intCast(g.output_dim);
-    const rows = try mlp.rows(q, @intCast(g.q_dim));
+    const rows = try mlp.rows(q, @intCast(if (is_packed) g.projected + g.gate_dim else g.q_dim));
     const shape = try traceShape(rows, n_heads);
     if (!(opts.eps > 0)) return error.TensorShape;
-    try mlp.check(k, .bfloat16, &.{ rows, @intCast(g.k_dim) });
-    try mlp.check(v, .bfloat16, &.{ rows, gdp.updates * out_dim });
-    try mlp.check(wo_gate, .bfloat16, &.{ rows, out_dim });
-    try mlp.check(decay, .bfloat16, &.{ rows, n_heads });
-    try mlp.check(beta, .bfloat16, &.{ rows, gdp.updates * n_heads });
+    if (!is_packed) {
+        try mlp.check(k, .bfloat16, &.{ rows, @intCast(g.k_dim) });
+        try mlp.check(v, .bfloat16, &.{ rows, gdp.updates * out_dim });
+        try mlp.check(wo_gate, .bfloat16, &.{ rows, out_dim });
+        try mlp.check(decay, .bfloat16, &.{ rows, n_heads });
+        try mlp.check(beta, .bfloat16, &.{ rows, gdp.updates * n_heads });
+    }
     try mlp.check(p.conv, .bfloat16, &.{ ch, 4 });
     try mlp.check(p.a_log, .float32, &.{n_heads});
     try mlp.check(p.dt_bias, .float32, &.{n_heads});
@@ -77,6 +93,7 @@ pub fn applySeparateTrace(cache: *gdp.Cache, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try conv.addOutput(&shape.hist, .float32);
     try conv.addTemplate("HEADS", .{ .int = n_heads });
     try conv.addTemplate("COLD", .{ .boolean = cache.cold });
+    try conv.addTemplate("PACKED", .{ .boolean = is_packed });
     try api.launchInPlace(try mlp.kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z, hist_seq });
 
     var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
@@ -87,6 +104,7 @@ pub fn applySeparateTrace(cache: *gdp.Cache, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try step.addTemplate("COLD", .{ .boolean = cache.cold });
     try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
     try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
+    try step.addTemplate("PACKED", .{ .boolean = is_packed });
     try api.launchInPlace(try mlp.kernel(specs[1]), &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y, state_seq });
 
     cache.cold = false;
@@ -97,6 +115,7 @@ pub fn applySeparateTrace(cache: *gdp.Cache, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try gate.addTemplate("HEADS", .{ .int = n_heads });
     try gate.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
     try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
+    try gate.addTemplate("PACKED", .{ .boolean = is_packed });
     const result = try api.launch1(try mlp.kernel(gdp.specs[2]), &.{ y, wo_gate, p.o_norm }, &gate);
     out_state_seq.* = state_seq;
     out_hist_seq.* = hist_seq;

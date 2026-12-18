@@ -113,14 +113,103 @@ pub fn decodeBody(comptime scale_load: []const u8) []const u8 {
 
 pub const decode_source =
     \\uint lane=thread_index_in_simdgroup,slot=threadgroup_position_in_grid.y;
-    \\uint e=ids[slot],col=2*threadgroup_position_in_grid.x;
-    \\bool fuse=FUSE_ACT;
-    \\uint N=fuse?expert_h[e]:uint(L),K=fuse?uint(L):expert_h[e],blocks=K/32;
-    \\if(col>=N) return;
+    \\uint e=ids[slot],tile=16*threadgroup_position_in_grid.x;
+    \\uint N=FUSE_ACT?expert_h[e]:uint(L),K=FUSE_ACT?uint(L):expert_h[e],blocks=K/32;
+    \\if(tile>=N) return;
+    \\uint col=tile+4*simdgroup_index_in_threadgroup;
     \\size_t bank=size_t(offs16[e])*16;
-    \\size_t a=fuse?size_t(slot/uint(TOPK))*K:size_t(slot)*uint(PITCH);
-    \\size_t dst=size_t(slot)*(fuse?uint(PITCH):N);
-++ "\n" ++ decodeBody("exponent[c]=M5_SCALE(row,b+lane);");
+    \\size_t a=FUSE_ACT?size_t(slot/uint(TOPK))*K:size_t(slot)*uint(PITCH);
+    \\size_t dst=size_t(slot)*(FUSE_ACT?uint(PITCH):N);
+    \\size_t base=bases[e];
+    \\uchar mode=modes[e];
+    \\uint roff=row_off[e],elo=esc_off[e],ehi=esc_off[e+1];
+    \\uchar4 table=mode==1?reinterpret_cast<const device uchar4*>(lut)[e]:uchar4(0);
+    \\uint row=min(col+lane/8,N-1),pad=mode==2?(4-blocks%4)%4:0;
+    \\uint origin=mode==2?row_base[roff+row]:0;
+    \\threadgroup float4 xs[2][32];
+    \\float4 sum=0;
+    \\for(uint b=0;b<blocks;b+=8){
+    \\    uint live=min(8u,blocks-b);
+    \\    uint t=thread_index_in_threadgroup;
+    \\    if(FUSE_ACT){
+    \\        reinterpret_cast<threadgroup float2*>(xs)[t]=t<live*16?reinterpret_cast<const device float2*>(x+a)[b*16+t]:float2(0);
+    \\    }else if(t<64){
+    \\        xs[t&1][t/2]=t<live*8?reinterpret_cast<const device float4*>(x+a)[b*8+t]:float4(0);
+    \\    }
+    \\    uint4 words=0;
+    \\    if(!FUSE_ACT && lane<live*4){
+    \\        #pragma unroll
+    \\        for(uint c=0;c<4;c++){
+    \\            size_t p=bank+size_t(min(col+c,N-1))*(K/2)+b*16;
+    \\            words[c]=reinterpret_cast<const device uint*>(w+p)[lane];
+    \\        }
+    \\    }
+    \\    // One exponent per lane covers four rows of eight blocks, including FoR padding.
+    \\    uint exp8=0;
+    \\    if(lane%8<live){
+    \\        uint idx=row*blocks+b+lane%8;
+    \\        if(!mode) exp8=raw[base+idx];
+    \\        else{
+    \\            uint j=idx+row*pad;
+    \\            uint code=(codes[base+(j>>2)]>>((j&3)*2))&3;
+    \\            if(code!=3) exp8=mode==1?table[code]:origin+code;
+    \\            else{
+    \\                uint lo=elo,hi=ehi;
+    \\                while(lo<hi){
+    \\                    uint mid=lo+((hi-lo)>>1);
+    \\                    if(esc_idx[mid]<idx) lo=mid+1; else hi=mid;
+    \\                }
+    \\                exp8=esc_val[lo];
+    \\            }
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    // A reordered sum can cross a BF16 rounding boundary before tanh.
+    \\    // W1 keeps the original pair per lane with contiguous 32-byte reads.
+    \\    if(FUSE_ACT){
+    \\        uint four=exp8<<((lane/8)*8);
+    \\        four|=simd_shuffle_xor(four,8);
+    \\        four|=simd_shuffle_xor(four,16);
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++){
+    \\            uint block=2*i+lane/16;
+    \\            uchar4 exps=as_type<uchar4>(simd_shuffle(four,ushort(block)));
+    \\            float2 act=reinterpret_cast<threadgroup float2*>(xs)[32*i+lane];
+    \\            #pragma unroll
+    \\            for(uint c=0;c<4;c++){
+    \\                float sw=m5_scale(exps[c]);
+    \\                if(block<live){
+    \\                    size_t p=bank+size_t(min(col+c,N-1))*(K/2)+b*16;
+    \\                    uchar pair=w[p+32*i+lane];
+    \\                    sum[c]+=m5_fp4[pair&15]*sw*act.x;
+    \\                    sum[c]+=m5_fp4[pair>>4]*sw*act.y;
+    \\                }
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        continue;
+    \\    }
+    \\    float4 lo=xs[0][lane],hi=xs[1][lane];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    #pragma unroll
+    \\    for(uint c=0;c<4;c++){
+    \\        float sw=m5_scale(uchar(simd_shuffle(exp8,ushort(c*8+lane/4))));
+    \\        uint v=words[c];
+    \\        float d=0;
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++) d=fma(m5_fp4[(v>>(4*i))&15],lo[i],d);
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++) d=fma(m5_fp4[(v>>(16+4*i))&15],hi[i],d);
+    \\        sum[c]=fma(d,sw,sum[c]);
+    \\    }
+    \\}
+    \\float4 y=simd_sum(sum);
+    \\if(lane==0){
+    \\    #pragma unroll
+    \\    for(uint c=0;c<4;c++) if(col+c<N)
+    \\        out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
+    \\}
+;
 
 pub const quant_source =
     \\uint i=thread_position_in_grid.x;
@@ -423,8 +512,8 @@ const Plan = struct {
 
     fn config(p: Plan, up: bool, nax: bool) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
-        const threads: c_int = if (p.routes != null) 256 else 32;
-        const tile: c_int = if (nax) 64 else if (p.routes != null) 32 else 2;
+        const threads: c_int = if (p.routes != null) 256 else 128;
+        const tile: c_int = if (nax) 64 else if (p.routes != null) 32 else 16;
         const y = if (p.routes) |r| api.getShape(r[1])[0] else p.rows;
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
@@ -619,6 +708,10 @@ fn simdDot(x: []const f32, w: []const u8, s: []const u8) f32 {
         lane.* = @mulAdd(f32, decode(byte & 15) * sw, x[i * 2], lane.*);
         lane.* = @mulAdd(f32, decode(byte >> 4) * sw, x[i * 2 + 1], lane.*);
     }
+    return reduceLanes(&lanes);
+}
+
+fn reduceLanes(lanes: *[32]f32) f32 {
     var n: usize = 16;
     while (n > 0) : (n /= 2) for (0..n) |i| {
         lanes[i] += lanes[i + n];
@@ -705,7 +798,14 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     const scope = api.enter(api.stream());
     defer scope.end();
 
-    const x = try api.newData(&@as([64]f32, @splat(1)), &.{ 2, 32 }, .float32);
+    // Lane 0 cancels across blocks before adding lane 1. Grouping eight
+    // weights per lane loses the unit before the BF16 activation.
+    var values: [192]f32 = @splat(1);
+    for (0..2) |i| {
+        values[i * 96] = 0x1p24;
+        values[i * 96 + 64] = -0x1p24;
+    }
+    const x = try api.newData(&values, &.{ 2, 96 }, .float32);
     defer api.free(x);
     const ids = try api.newData(&[_]u32{ 0, 0 }, &.{ 2, 1 }, .uint32);
     defer api.free(ids);
@@ -719,17 +819,23 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     defer api.free(mode);
     const table = try api.newData(&@as(u32, 0), &.{4}, .uint8);
     defer api.free(table);
-    const raw = try api.newData(&@as([32]u8, @splat(127)), &.{32}, .uint8);
+    const raw = try api.newData(&@as([96]u8, @splat(127)), &.{96}, .uint8);
     defer api.free(raw);
-    var data: [512]u8 = @splat(0);
-    for (0..32) |i| data[i * 16] = 0x02;
-    const packed_w = try api.newData(&data, &.{512}, .uint8);
+    var data: [1536]u8 = @splat(0);
+    for (0..96) |i| data[i * 16] = 0x02;
+    const packed_w = try api.newData(&data, &.{1536}, .uint8);
     defer api.free(packed_w);
+    for (0..32) |i| {
+        data[i * 48 + 1] = 0x02;
+        data[i * 48 + 16] = 0;
+    }
+    const up_w = try api.newData(&data, &.{1536}, .uint8);
+    defer api.free(up_w);
     const scales = Scales{ .raw = raw, .codes = raw, .scale_mode = mode, .lut = table, .row_base = raw, .row_off = zero, .esc_off = ids, .esc_idx = zero, .esc_val = mode };
     const bank = RaggedBank{
         .max_h = 64,
         .expert_h = width,
-        .w1_data = packed_w,
+        .w1_data = up_w,
         .w2_data = packed_w,
         .w1_offs16 = zero,
         .w2_offs16 = zero,
@@ -740,5 +846,68 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     };
     const y = try forwardRagged(x, ids, weights, bank, 16);
     defer api.free(y);
-    for (try api.data(f32, y), 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i < 32) 1 else 0.5), v);
+    for (try api.data(f32, y), 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i < 96) 1 else 0.5), v);
+}
+
+test "mistral5 ragged decode tiles sixteen rows across four SIMD groups" {
+    var p = Plan{ .bank = undefined, .ids = undefined, .l = 768, .topk = 10, .rows = 10, .limit = 16 };
+    p.bank.max_h = 4096;
+    for ([_]bool{ true, false }) |up| {
+        const cfg = try p.config(up, false);
+        try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, cfg.group);
+        try std.testing.expectEqual([3]c_int{ if (up) 256 * 128 else 48 * 128, 10, 1 }, cfg.grid);
+    }
+}
+
+test "mistral5 ragged decode maps four rows and eight nibbles per lane through K and row tails" {
+    const n = 19;
+    const max_k = 7168;
+    var gen = std.Random.DefaultPrng.init(122);
+    const rng = gen.random();
+    var x: [max_k]f32 = undefined;
+    for (&x) |*v| v.* = bf(rng.float(f32) * 2 - 1);
+    var w: [max_k / 2]u8 = undefined;
+    var data: [n * (max_k / 32)]u8 = undefined;
+    var raw: [max_k / 32]u8 = undefined;
+    var bases: [n]u8 = undefined;
+    for (&bases, 0..) |*v, i| v.* = @intCast(117 + i % 3);
+    for ([_]usize{ 32, 96, 352, 768, 1536, 4096, max_k }) |k| {
+        const blocks = k / 32;
+        const keys = [_]u32{ 0, @intCast(n * blocks - 1) };
+        for (0..3) |mode| {
+            @memset(&data, 0);
+            const s = CpuScales{ .cols = blocks, .bytes = &data, .base = 0, .mode = @intCast(mode), .table = &.{ 119, 117, 121 }, .rows = &bases, .keys = &keys, .values = &.{ 122, 118 }, .start = 0, .end = 2 };
+            for (0..n * blocks) |idx| {
+                const code: u8 = if (idx == keys[0] or idx == keys[1]) 3 else @intCast((idx + idx / blocks) % 3);
+                const j = if (mode == 2) idx + idx / blocks * ((4 - blocks % 4) % 4) else idx;
+                if (mode == 0) data[idx] = 118 + code else data[j / 4] |= code << @intCast(2 * (j % 4));
+            }
+            for (0..(n + 3) / 4) |sg| {
+                var sums: [4][32]f32 = @splat(@splat(0));
+                rng.bytes(w[0 .. k / 2]);
+                var b: usize = 0;
+                while (b < blocks) : (b += 8) {
+                    const live: usize = @min(8, blocks - b);
+                    var exp: [32]u8 = @splat(0);
+                    for (&exp, 0..) |*v, lane| {
+                        const row = @min(4 * sg + lane / 8, n - 1);
+                        if (lane % 8 < live) v.* = s.read(row, row * blocks + b + lane % 8);
+                    }
+                    for (0..live * 4) |lane| {
+                        const word = std.mem.readInt(u32, w[b * 16 + lane * 4 ..][0..4], .little);
+                        var partial: f32 = 0;
+                        for (0..8) |i| partial = @mulAdd(f32, decode((word >> @intCast(4 * i)) & 15), x[b * 32 + lane * 8 + i], partial);
+                        for (&sums, 0..) |*acc, c| acc[lane] = @mulAdd(f32, partial, scale(exp[c * 8 + lane / 4]), acc[lane]);
+                    }
+                }
+                for (&sums, 0..) |*acc, c| {
+                    const row = 4 * sg + c;
+                    if (row >= n) break;
+                    for (raw[0..blocks], 0..) |*v, j| v.* = s.read(row, row * blocks + j);
+                    const ref = simdDot(x[0..k], w[0 .. k / 2], raw[0..blocks]);
+                    try std.testing.expectApproxEqAbs(ref, reduceLanes(acc), 1e-5);
+                }
+            }
+        }
+    }
 }

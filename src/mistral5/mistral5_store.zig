@@ -164,6 +164,24 @@ pub const Plan = struct {
     consumed: usize = 0,
     checks: std.ArrayList(ScaleCheck) = .empty,
 
+    pub fn fusedFast6G1(self: *Plan, p: []const u8, out_name: []const u8, names: []const []const u8, rows: []const c_int, k: c_int) !schema.DenseLin {
+        const a = self.src.arena.allocator();
+        if (names.len != rows.len or k <= 0 or @rem(k, 128) != 0) return error.InvalidGeometry;
+        const total = try schema.projectionRows(rows);
+        const words = schema.fast6Words(k);
+        inline for (.{ ".weight", ".scales" }, .{ schema.Kind.i32, schema.Kind.f32 }) |suffix, kind| {
+            const parts = try a.alloc(Piece, names.len);
+            for (names, rows, parts) |name, n, *part| {
+                const key = try std.mem.concat(a, u8, &.{ p, name, suffix });
+                part.* = try self.src.piece(key, if (kind == .i32) &.{ n, words } else &.{ 1, n }, kind);
+            }
+            const shape = try a.dupe(c_int, if (kind == .i32) &.{ total, words } else &.{ 1, total });
+            try self.outputs.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, out_name, suffix }), .shape = shape, .parts = parts, .kind = kind, .size = try checkedBytes(shape, 4) });
+        }
+        self.consumed += 2 * names.len;
+        return .{ .mode = .fast6_g1, .weight = api.none };
+    }
+
     pub fn conv(self: *Plan, p: []const u8, rows: [3]c_int, k: c_int) !api.Arr {
         const a = self.src.arena.allocator();
         const parts = try a.alloc(Piece, 3);

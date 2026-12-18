@@ -44,8 +44,8 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 31 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 31), specs.len);
+test "mistral5 metallib catalog resolves all 34 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 34), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -120,37 +120,37 @@ test "mistral5 metallib catalog resolves all 31 Nano and Flash kernel specs" {
             .name = "sushi_mistral5_gdp_conv",
             .ins = &.{ .{ .name = "q", .dtype = .bfloat16 }, .{ .name = "k", .dtype = .bfloat16 }, .{ .name = "v", .dtype = .bfloat16 }, .{ .name = "filter", .dtype = .bfloat16 } },
             .outs = &.{ .float32, .float32 },
-            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = true } } },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = true } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_mistral5_gdp_step",
             .ins = &.{ .{ .name = "z", .dtype = .float32 }, .{ .name = "decay", .dtype = .bfloat16 }, .{ .name = "beta", .dtype = .bfloat16 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
             .outs = &.{ .float32, .float32 },
-            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } } },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_mistral5_gdp_gate",
             .ins = &.{ .{ .name = "result", .dtype = .float32 }, .{ .name = "wo_gate", .dtype = .bfloat16 }, .{ .name = "weight", .dtype = .bfloat16 } },
             .outs = &.{.bfloat16},
-            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "BEFORE", .value = .{ .boolean = false } }, .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } } },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "BEFORE", .value = .{ .boolean = false } }, .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_mistral5_gdp_step_prefill",
             .ins = &.{ .{ .name = "z", .dtype = .float32 }, .{ .name = "decay", .dtype = .bfloat16 }, .{ .name = "beta", .dtype = .bfloat16 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
             .outs = &.{ .float32, .float32 },
-            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } } },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_mistral5_gdp_conv_trace",
             .ins = &.{ .{ .name = "q", .dtype = .bfloat16 }, .{ .name = "k", .dtype = .bfloat16 }, .{ .name = "v", .dtype = .bfloat16 }, .{ .name = "filter", .dtype = .bfloat16 } },
             .outs = &.{ .float32, .float32, .float32 },
-            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = true } } },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = true } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_mistral5_gdp_step_trace",
             .ins = &.{ .{ .name = "z", .dtype = .float32 }, .{ .name = "decay", .dtype = .bfloat16 }, .{ .name = "beta", .dtype = .bfloat16 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
             .outs = &.{ .float32, .float32, .float32 },
-            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } } },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_m5_kv_write",
@@ -169,6 +169,18 @@ test "mistral5 metallib catalog resolves all 31 Nano and Flash kernel specs" {
             .ins = &.{ .{ .name = "q", .dtype = .bfloat16 }, .{ .name = "cache", .dtype = .uint8 }, .{ .name = "ids", .dtype = .int32 }, .{ .name = "start", .dtype = .int32 } },
             .outs = &.{.bfloat16},
             .targs = &.{ .{ .name = "N_HEADS", .value = .{ .int = 32 } }, .{ .name = "FP8", .value = .{ .boolean = true } } },
+        },
+        .{
+            .name = "sushi_m5_sparse_mqa_split",
+            .ins = &.{ .{ .name = "q", .dtype = .bfloat16 }, .{ .name = "cache", .dtype = .uint8 }, .{ .name = "ids", .dtype = .int32 }, .{ .name = "start", .dtype = .int32 } },
+            .outs = &.{ .float32, .float32 },
+            .targs = &.{ .{ .name = "N_HEADS", .value = .{ .int = 32 } }, .{ .name = "FP8", .value = .{ .boolean = true } } },
+        },
+        .{
+            .name = "sushi_m5_sparse_mqa_reduce",
+            .ins = &.{ .{ .name = "part_out", .dtype = .float32 }, .{ .name = "part_ml", .dtype = .float32 } },
+            .outs = &.{.bfloat16},
+            .targs = &.{.{ .name = "N_HEADS", .value = .{ .int = 16 } }},
         },
         .{
             .name = "sushi_m5_layer_norm",
@@ -193,6 +205,12 @@ test "mistral5 metallib catalog resolves all 31 Nano and Flash kernel specs" {
             .ins = &.{ .{ .name = "q", .dtype = .uint8 }, .{ .name = "keys", .dtype = .uint8 }, .{ .name = "weights", .dtype = .bfloat16 }, .{ .name = "start", .dtype = .int32 } },
             .outs = &.{.float32},
             .targs = &.{ .{ .name = "N_HEADS", .value = .{ .int = 8 } }, .{ .name = "WSCALE", .value = .{ .int = @bitCast(@as(f32, 0.03125)) } } },
+        },
+        .{
+            .name = "sushi_m5_split_qkv",
+            .ins = &.{.{ .name = "x", .dtype = .bfloat16 }},
+            .outs = &.{ .bfloat16, .bfloat16, .bfloat16 },
+            .targs = &.{.{ .name = "Q4", .value = .{ .int = 1024 } }},
         },
         .{
             .name = "sushi_m5_relu2",

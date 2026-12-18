@@ -138,7 +138,6 @@ pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
 }
 
 fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config) !Arr {
-    const inputs = try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta });
     const gdp = @import("mistral5_gdp.zig");
     const cache = &req.cache.gdpSlice()[slot];
     const params: gdp.Params = .{
@@ -148,11 +147,20 @@ fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *
         .o_norm = w.o_norm,
     };
     const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
-    const y = try o.own(if (req.verify) |*v| blk: {
+    const trace = @import("mistral5_gdp_trace.zig");
+    if (req.verify) |*v| {
         v.clearSlot(slot);
         v.gdp_count = @max(v.gdp_count, @as(u16, @intCast(slot + 1)));
-        break :blk try @import("mistral5_gdp_trace.zig").applySeparateTrace(cache, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
-    } else try gdp.applySeparate(cache, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], params, opts));
+    }
+    const y = try o.own(if (w.in_proj) |proj| blk: {
+        const packed_in = try linear(o, x, proj);
+        if (req.verify) |*v| break :blk try trace.applyPackedTrace(cache, packed_in, params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
+        break :blk try gdp.applyPacked(cache, packed_in, params, opts);
+    } else blk: {
+        const a = try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta });
+        if (req.verify) |*v| break :blk try trace.applySeparateTrace(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
+        break :blk try gdp.applySeparate(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts);
+    });
     return linear(o, y, w.wo);
 }
 
@@ -168,7 +176,14 @@ pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
         .wq_b = i.wq_b,
     }, cache.index, p, dsa_cfg.norm_eps);
     defer if (picks) |ids| api.free(ids);
-    const qkv = try projections(o, x, 3, .{ w.wq, w.wk, w.wv });
+    const qkv = if (w.qkv_proj) |proj| blk: {
+        const joined = try fast6.linear(o.s, x, proj.weight, proj.scales);
+        defer api.free(joined);
+        if (o.values.len - o.count < 3) return error.GraphTooLarge;
+        const split = try mlp.splitQkv(joined);
+        for (split) |a| _ = try o.own(a);
+        break :blk split;
+    } else try projections(o, x, 3, .{ w.wq, w.wk, w.wv });
     const y = try o.own(try @import("mistral5_attn.zig").attention(qkv[0], qkv[1], qkv[2], cache.kv, p, picks));
     return linear(o, y, w.wo);
 }

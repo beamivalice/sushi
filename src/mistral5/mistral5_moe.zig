@@ -23,14 +23,46 @@ pub const RouteOpts = struct {
 const lossless = @import("mistral5_lossless_kernels.zig");
 
 pub const gate_source =
-    \\uint lane=thread_index_in_simdgroup,e=threadgroup_position_in_grid.x,t=threadgroup_position_in_grid.y;
-    \\size_t d=gate_shape[1];
-    \\const device bfloat4* xv=reinterpret_cast<const device bfloat4*>(shortcut+size_t(t)*d);
-    \\const device bfloat4* wv=reinterpret_cast<const device bfloat4*>(gate+size_t(e)*d);
-    \\float4 acc=0;
-    \\for(uint i=lane;i<d/4;i+=32) acc=fma(float4(xv[i]),float4(wv[i]),acc);
-    \\float v=simd_sum((acc.x+acc.y)+(acc.z+acc.w));
-    \\if(lane==0) logits[size_t(t)*gate_shape[0]+e]=v;
+    \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint e=threadgroup_position_in_grid.x*8+sg, t=threadgroup_position_in_grid.y*4;
+    \\uint n=gate_shape[0], d=gate_shape[1]/4, bt=min(4u,uint(shortcut_shape[0])-t);
+    \\const device bfloat4* xv=reinterpret_cast<const device bfloat4*>(shortcut);
+    \\const device bfloat4* wv=reinterpret_cast<const device bfloat4*>(gate);
+    \\alignas(16) threadgroup bfloat4 xs[4][64];
+    \\float4 a[4]={};
+    \\// Keep the original four FMA chains per lane and their reduction order.
+    \\for(uint k=0;k<d;k+=64) {
+    \\    uint col=lane*2;
+    \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(sg<bt && k+col<d) {
+    \\        size_t off=size_t(t+sg)*d+k+col;
+    \\        if(!(d&1)) reinterpret_cast<threadgroup uint4*>(xs[sg])[lane]=*reinterpret_cast<const device uint4*>(xv+off);
+    \\        else {
+    \\            xs[sg][col]=xv[off];
+    \\            if(k+col+1<d) xs[sg][col+1]=xv[off+1];
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    #pragma clang loop unroll(disable)
+    \\    for(uint h=0;h<2;h++) {
+    \\        uint j=lane+h*32;
+    \\        if(k+j<d && e<n) {
+    \\            float4 w=float4(wv[e*d+k+j]);
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint r=0;r<4;r++) {
+    \\                if(r<bt) a[r]=fma(float4(xs[r][j]),w,a[r]);
+    \\            }
+    \\        }
+    \\    }
+    \\}
+    \\#pragma clang loop unroll(full)
+    \\for(uint r=0;r<4;r++) {
+    \\    if(r<bt) {
+    \\        float v=simd_sum((a[r].x+a[r].y)+(a[r].z+a[r].w));
+    \\        size_t off=size_t(t+r)*n+e;
+    \\        if(!lane && e<n) logits[off]=v;
+    \\    }
+    \\}
 ;
 
 pub const router_source =
@@ -85,31 +117,37 @@ pub const expert_source =
 // When TOPK == 0, `values` is already weighted/mixed [tokens, D] (e.g. from MXFP4 NAX prefill).
 pub const mix_source =
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
-    \\size_t t=size_t(threadgroup_position_in_grid.y);
-    \\size_t d=size_t(D), topk=size_t(TOPK);
-    \\threadgroup float partial[8];
-    \\float v[8], ss=0;
+    \\size_t t=threadgroup_position_in_grid.y, d=D/4, topk=TOPK;
+    \\const device float4* src=reinterpret_cast<const device float4*>(values);
+    \\const device bfloat4* scale=reinterpret_cast<const device bfloat4*>(norm);
+    \\device bfloat4* dst=reinterpret_cast<device bfloat4*>(out);
+    \\threadgroup float squares[256], partial[8];
+    \\bfloat4 v[8]; float4 ss=0;
+    \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<8;i++) {
-    \\    uint c=tid+i*256;
-    \\    if(c>=uint(D)) break;
-    \\    float sum=0;
-    \\    if(TOPK==0) {
-    \\        sum=values[t*d+c];
-    \\    } else {
-    \\        for(uint k=0;k<uint(TOPK);k++) sum+=weights[t*topk+k]*values[(t*topk+k)*d+c];
+    \\    uint c=tid+i*64;
+    \\    if(c<d) {
+    \\        float4 sum=0;
+    \\        if(TOPK==0) sum=src[t*d+c];
+    \\        else for(uint k=0;k<uint(TOPK);k++) sum+=weights[t*topk+k]*src[(t*topk+k)*d+c];
+    \\        v[i]=bfloat4(sum);
+    \\        ss+=float4(v[i])*float4(v[i]);
     \\    }
-    \\    v[i]=float(bfloat16_t(sum));
-    \\    ss+=v[i]*v[i];
     \\}
-    \\ss=simd_sum(ss);
-    \\if(lane==0) partial[sg]=ss;
+    \\// Restore the scalar kernel's eight contiguous SIMD reductions.
+    \\reinterpret_cast<threadgroup float4*>(squares)[tid]=ss;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for(uint i=0;i<4;i++) {
+    \\    float s=simd_sum(squares[tid+i*64]);
+    \\    if(!lane) partial[sg+i*2]=s;
+    \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\float total=simd_sum(lane<8 ? partial[lane] : 0.f);
     \\float inv=precise::rsqrt(total/float(D)+eps[0]);
+    \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<8;i++) {
-    \\    uint c=tid+i*256;
-    \\    if(c>=uint(D)) break;
-    \\    out[t*d+c]=bfloat16_t(float(bfloat16_t(v[i]*inv))*float(norm[c]));
+    \\    uint c=tid+i*64;
+    \\    if(c<d) dst[t*d+c]=bfloat4(float4(bfloat4(float4(v[i])*inv))*float4(scale[c]));
     \\}
 ;
 pub const specs: []const mlp.custom.KernelSpec = &.{
@@ -217,18 +255,22 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
     if (api.getShape(values)[1] != latent_dim) return error.TensorShape;
     const epsilon = try api.newData(&eps, &.{1}, .float32);
     defer api.free(epsilon);
-    var cfg: api.KernelConfig = .{ .grid = .{ 256, t, 1 }, .group = .{ 256, 1, 1 } };
+    var cfg: api.KernelConfig = .{ .grid = .{ 64, t, 1 }, .group = .{ 64, 1, 1 } };
     try cfg.addOutput(&.{ t, latent_dim }, .bfloat16);
     try cfg.addTemplate("D", .{ .int = latent_dim });
     try cfg.addTemplate("TOPK", .{ .int = if (bank == .ragged or use_nax) 0 else topk });
     return api.launch1(try mlp.kernel(specs[2]), &.{ values, routes[1], norm, epsilon }, &cfg);
 }
 
+fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
+    return .{ .grid = .{ @divTrunc(e + 7, 8) * 256, @divTrunc(t - 1, 4) + 1, 1 }, .group = .{ 256, 1, 1 } };
+}
+
 pub fn gateLogits(shortcut: A, gate: A) !A {
     const dims = api.getShape(gate);
     if (dims.len != 2 or dims[0] <= 0 or dims[0] > max_experts or dims[1] <= 0 or @rem(dims[1], 4) != 0 or api.dtype(gate) != .bfloat16) return error.TensorShape;
     const t = try mlp.rows(shortcut, dims[1]);
-    var cfg: api.KernelConfig = .{ .grid = .{ dims[0] * 32, t, 1 }, .group = .{ 32, 1, 1 } };
+    var cfg = gateConfig(dims[0], t);
     try cfg.addOutput(&.{ t, dims[0] }, .float32);
     return api.launch1(try mlp.kernel(specs[3]), &.{ shortcut, gate }, &cfg);
 }
@@ -472,4 +514,11 @@ test "mistral5 SIMD MXFP4 verify preserves nibble order block scales and tail" {
         const t = i / 3;
         try std.testing.expectEqual(rowRef(x[t * k ..][0..k], &w, &s, ids[t] * 3 + i % 3), v);
     }
+}
+
+test "mistral5 gate tiles cover partial expert and token groups" {
+    const cfg = gateConfig(9, 17);
+    try std.testing.expectEqual(256, cfg.group[0]);
+    try std.testing.expectEqual(512, cfg.grid[0]);
+    try std.testing.expectEqual(5, cfg.grid[1]);
 }

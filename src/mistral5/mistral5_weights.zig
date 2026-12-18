@@ -14,6 +14,7 @@ pub const DenseLin = struct {
 };
 pub const WideConnW = struct { read_logit: Arr, write_logit: Arr, retention_logit: Arr };
 pub const GdpW = struct {
+    in_proj: ?DenseLin = null,
     wq: DenseLin,
     wk: DenseLin,
     wv: DenseLin,
@@ -35,7 +36,7 @@ pub const IndexerW = struct {
     q_input_norm: Arr,
     q_input_norm_bias: Arr,
 };
-pub const DsaW = struct { wq: DenseLin, wk: DenseLin, wv: DenseLin, wo: DenseLin, indexer: IndexerW };
+pub const DsaW = struct { qkv_proj: ?DenseLin = null, wq: DenseLin, wk: DenseLin, wv: DenseLin, wo: DenseLin, indexer: IndexerW };
 pub const DenseMlpW = struct { w1: DenseLin, w2: DenseLin };
 pub const LatentMoeW = struct {
     shortcut_moe_pre_norm: ?Arr,
@@ -118,6 +119,15 @@ pub const Kind = enum {
 };
 const Reader = struct {
     weights: *const Weights,
+    pub fn fusedFast6G1(self: *Reader, p: []const u8, comptime out_name: []const u8, _: []const []const u8, rows: []const c_int, k: c_int) !DenseLin {
+        const n = try projectionRows(rows);
+        return .{
+            .mode = .fast6_g1,
+            .weight = try self.get(p, out_name ++ ".weight", &.{ n, fast6Words(k) }, .i32),
+            .scales = try self.get(p, out_name ++ ".scales", &.{ 1, n }, .f32),
+        };
+    }
+
     pub fn conv(self: *Reader, p: []const u8, rows: [3]c_int, k: c_int) !Arr {
         return self.get(p, "attention.conv", &.{ try convRows(rows), k }, .bf16);
     }
@@ -302,7 +312,7 @@ fn linear(r: anytype, p: []const u8, comptime name: []const u8, n: c_int, k: c_i
             meta.trunk_codec;
         if (codec) |mode| return switch (mode) {
             .fast8 => .{ .mode = .fast8, .weight = try r.get(p, name ++ ".weight", &.{ n, k }, .i8), .scales = try r.get(p, name ++ ".scales", &.{ @divExact(k, 128), n }, .f16) },
-            .fast6_g1 => .{ .mode = .fast6_g1, .weight = try r.get(p, name ++ ".weight", &.{ n, @intCast(@import("../fast6_g1_tables.zig").wordsForK(@intCast(k))) }, .i32), .scales = try r.get(p, name ++ ".scales", &.{ 1, n }, .f32) },
+            .fast6_g1 => .{ .mode = .fast6_g1, .weight = try r.get(p, name ++ ".weight", &.{ n, fast6Words(k) }, .i32), .scales = try r.get(p, name ++ ".scales", &.{ 1, n }, .f32) },
         };
     }
     if (scaled) return .{
@@ -323,6 +333,27 @@ fn convolution(r: anytype, p: []const u8, rows: [3]c_int, k: c_int) !Arr {
     for (convNames, rows) |name, n| _ = try r.get(p, name, &.{ n, k }, .bf16);
     return api.none;
 }
+pub fn fast6Words(k: c_int) c_int {
+    return @intCast(@import("../fast6_g1_tables.zig").wordsForK(@intCast(k)));
+}
+
+pub fn projectionRows(rows: []const c_int) !c_int {
+    var total: c_int = 0;
+    for (rows) |n| {
+        if (n <= 0) return error.InvalidGeometry;
+        total = std.math.add(c_int, total, n) catch return error.InvalidGeometry;
+    }
+    return dimCast(@intCast(total));
+}
+
+fn fuse(r: anytype, p: []const u8, comptime name: []const u8, names: []const []const u8, rows: []const c_int, dim: c_int, pack: ?cfg.PackConfig) !?DenseLin {
+    if (@hasDecl(@TypeOf(r.*), "fusedFast6G1") and pack != null and pack.?.trunk_codec == .fast6_g1 and @rem(dim, 128) == 0)
+        return try r.fusedFast6G1(p, name, names, rows, dim);
+    return null;
+}
+
+const unused = DenseLin{ .weight = api.none };
+
 fn gdp(r: anytype, p: []const u8, config: *const Config) !GdpW {
     const g = config.gdp;
     const dim = try dimCast(config.dim);
@@ -333,14 +364,16 @@ fn gdp(r: anytype, p: []const u8, config: *const Config) !GdpW {
     const beta_dim = try mulDim(g.n_v_heads, g.num_householder);
     const decay_dim = try dimCast(g.n_v_heads);
     const conv_k = try dimCast(g.conv_kernel_size);
+    const fused = try fuse(r, p, "attention.in_proj", &.{ "attention.wq", "attention.wk", "attention.wv", "attention.wo_gate", "attention.w_decay", "attention.w_beta" }, &.{ qk_dim, k_dim, v_proj_dim, v_dim, decay_dim, beta_dim }, dim, config.pack);
     return .{
-        .wq = try linear(r, p, "attention.wq", qk_dim, dim, false, config.pack),
-        .wk = try linear(r, p, "attention.wk", k_dim, dim, false, config.pack),
-        .wv = try linear(r, p, "attention.wv", v_proj_dim, dim, false, config.pack),
+        .in_proj = fused,
+        .wq = if (fused != null) unused else try linear(r, p, "attention.wq", qk_dim, dim, false, config.pack),
+        .wk = if (fused != null) unused else try linear(r, p, "attention.wk", k_dim, dim, false, config.pack),
+        .wv = if (fused != null) unused else try linear(r, p, "attention.wv", v_proj_dim, dim, false, config.pack),
         .wo = try linear(r, p, "attention.wo", dim, v_dim, false, config.pack),
-        .wo_gate = try linear(r, p, "attention.wo_gate", v_dim, dim, false, config.pack),
-        .w_beta = try linear(r, p, "attention.w_beta", beta_dim, dim, false, config.pack),
-        .w_decay = try linear(r, p, "attention.w_decay", decay_dim, dim, false, config.pack),
+        .wo_gate = if (fused != null) unused else try linear(r, p, "attention.wo_gate", v_dim, dim, false, config.pack),
+        .w_beta = if (fused != null) unused else try linear(r, p, "attention.w_beta", beta_dim, dim, false, config.pack),
+        .w_decay = if (fused != null) unused else try linear(r, p, "attention.w_decay", decay_dim, dim, false, config.pack),
         .conv = try convolution(r, p, .{ qk_dim, k_dim, v_proj_dim }, conv_k),
         .o_norm = try r.get(p, "attention.o_norm.weight", &.{v_dim}, .bf16),
         .A_log = try r.get(p, "attention.decay.A_log", &.{decay_dim}, .widen),
@@ -356,10 +389,12 @@ fn dsa(r: anytype, p: []const u8, config: *const Config, d: DsaConfig) !DsaW {
     const idx_heads = try dimCast(d.n_heads);
     const scaled_attn = config.fp8_trunk and config.quantize_attn_projections;
     const scaled_idx_q = config.fp8_trunk and config.quantize_indexer_q_projection;
+    const fused = try fuse(r, p, "attention.qkv_proj", &.{ "attention.wq", "attention.wk", "attention.wv" }, &.{ q_dim, kv_dim, kv_dim }, dim, config.pack);
     return .{
-        .wq = try linear(r, p, "attention.wq", q_dim, dim, scaled_attn, config.pack),
-        .wk = try linear(r, p, "attention.wk", kv_dim, dim, scaled_attn, config.pack),
-        .wv = try linear(r, p, "attention.wv", kv_dim, dim, scaled_attn, config.pack),
+        .qkv_proj = fused,
+        .wq = if (fused != null) unused else try linear(r, p, "attention.wq", q_dim, dim, scaled_attn, config.pack),
+        .wk = if (fused != null) unused else try linear(r, p, "attention.wk", kv_dim, dim, scaled_attn, config.pack),
+        .wv = if (fused != null) unused else try linear(r, p, "attention.wv", kv_dim, dim, scaled_attn, config.pack),
         .wo = try linear(r, p, "attention.wo", dim, q_dim, scaled_attn, config.pack),
         .indexer = .{
             .wq_b = try linear(r, p, "attention.indexer.wq_b", idx_q_dim, dim, scaled_idx_q, config.pack),
@@ -402,4 +437,86 @@ fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_short
             .w2_scale = try r.get(p, "experts.w2.weight_scale", &.{ e_cnt, latent, try divDim(hidden, 32) }, .experts),
         } },
     };
+}
+
+test "mistral5 FAST6 projection fusion preserves Nano and Flash checkpoint order" {
+    const fixtures = @import("mistral5_fixtures.zig");
+    const store = @import("mistral5_store.zig");
+    const Headers = struct {
+        src: *store.Source,
+        pub fn get(self: *@This(), p: []const u8, name: []const u8, shape: []const c_int, kind: Kind) !Arr {
+            const a = self.src.arena.allocator();
+            const key = try std.mem.concat(a, u8, &.{ p, name });
+            const wire: @import("../safetensors.zig").WireDtype = switch (kind) {
+                .bf16 => .bf16,
+                .i32 => .i32,
+                .f16 => .f16,
+                .i8 => .i8,
+                .fp8 => .f8_e4m3,
+                .scale => .f8_e8m0,
+                .widen, .f32 => .f32,
+                else => unreachable,
+            };
+            var bytes: usize = wire.itemSize();
+            for (shape) |n| bytes *= @intCast(n);
+            try self.src.entries.put(a, key, .{ .fd = -1, .offset = 0, .entry = .{ .key = key, .shape = try a.dupe(c_int, shape), .wire_dtype = wire, .dtype = kind.dtype(), .offset = 0, .nbytes = bytes } });
+            return api.none;
+        }
+    };
+    for ([_][]const u8{ fixtures.config, fixtures.flash_config }) |json| {
+        var src = store.Source{ .io = std.testing.io, .arena = .init(std.testing.allocator) };
+        defer src.deinit();
+        var c = try Config.parseParamsJson(src.arena.allocator(), json);
+        var headers = Headers{ .src = &src };
+        for ([_]?cfg.PackConfig{ null, null, .{ .trunk_codec = .fast8 }, .{} }, 0..) |pack, case| {
+            c.fp8_trunk = case == 1;
+            src.entries.clearRetainingCapacity();
+            c.pack = pack;
+            _ = try gdp(&headers, "g.", &c);
+            _ = try dsa(&headers, "d.", &c, c.dsa);
+            var plan = store.Plan{ .src = &src };
+            const g = try gdp(&plan, "g.", &c);
+            const d = try dsa(&plan, "d.", &c, c.dsa);
+            const a = src.arena.allocator();
+            var weights = Weights.init(a);
+            // Reader borrows only dtype and shape, so no GPU storage is needed.
+            for (plan.outputs.items) |out| {
+                const t = try a.create(api.core_mod.Tensor);
+                t.* = .{ .store = undefined, .offset = 0, .dtype = out.kind.dtype(), .ndim = @intCast(out.shape.len), .shape = undefined, .strides = undefined };
+                @memcpy(t.shape[0..out.shape.len], out.shape);
+                try weights.map.putNoClobber(out.name, api.core_mod.handle(t));
+            }
+            var reader = Reader{ .weights = &weights };
+            const bound_g = try gdp(&reader, "g.", &c);
+            const bound_d = try dsa(&reader, "d.", &c, c.dsa);
+            try std.testing.expectEqual(src.entries.count(), plan.consumed);
+            try std.testing.expect(bound_d.indexer.wk.weight.ctx != null);
+            if (pack == null or pack.?.trunk_codec != .fast6_g1) {
+                try std.testing.expect(g.in_proj == null and d.qkv_proj == null);
+                try std.testing.expect(bound_g.in_proj == null and bound_d.qkv_proj == null);
+                try std.testing.expect(bound_g.w_decay.weight.ctx != null and bound_d.wk.weight.ctx != null);
+                continue;
+            }
+            try std.testing.expect(g.in_proj != null and d.qkv_proj != null);
+            try std.testing.expect(bound_g.in_proj.?.mode == .fast6_g1 and bound_d.qkv_proj.?.mode == .fast6_g1);
+            const names = [_][]const u8{ "wq", "wk", "wv", "wo_gate", "w_decay", "w_beta" };
+            const widths = [_]c_int{ @intCast(772 * c.gdp.n_v_heads), @intCast((c.n_heads + 2 * c.n_kv_heads) * c.head_dim) };
+            for ([_][]const u8{ "g.attention.in_proj", "d.attention.qkv_proj" }, widths, [_]usize{ 6, 3 }) |prefix, n, count| {
+                var found: usize = 0;
+                for (plan.outputs.items) |out| {
+                    if (!std.mem.startsWith(u8, out.name, prefix)) continue;
+                    const suffix = out.name[prefix.len..];
+                    const words: c_int = @intCast(@import("../fast6_g1_tables.zig").wordsForK(c.dim));
+                    try std.testing.expectEqualSlices(c_int, if (std.mem.eql(u8, suffix, ".weight")) &.{ n, words } else &.{ 1, n }, out.shape);
+                    try std.testing.expectEqual(count, out.parts.len);
+                    for (out.parts, names[0..count]) |part, name| {
+                        try std.testing.expectEqualStrings(name, part.entry.key["g.attention.".len .. part.entry.key.len - suffix.len]);
+                        try std.testing.expect(std.mem.endsWith(u8, part.entry.key, suffix));
+                    }
+                    found += 1;
+                }
+                try std.testing.expectEqual(2, found);
+            }
+        }
+    }
 }

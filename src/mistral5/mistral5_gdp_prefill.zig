@@ -36,12 +36,12 @@ pub const specs = [_]custom.KernelSpec{.{
     \\  }
     \\  if (tid < tb) {
     \\    const size_t row_t = size_t(t0+tid);
-    \\    float x = float(decay[row_t*h_cnt+head]) + bias[head];
+    \\    float x = float(decay[(PACKED ? row_t*772u+768u : row_t)*h_cnt+head]) + bias[head];
     \\    float g = rate * (x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
     \\    if (BOUNDED) g = max(g,as_type<float>(LOWER));
     \\    dec_s[tid] = metal::precise::exp(g);
     \\    for (uint h=0; h<3; ++h)
-    \\      beta_s[tid][h] = 1.f/(1.f+metal::precise::exp(-float(beta[row_t*(3u*h_cnt)+head*3+h])));
+    \\      beta_s[tid][h] = 1.f/(1.f+metal::precise::exp(-float(beta[(PACKED ? row_t*772u+769u : row_t*3u)*h_cnt+head*3+h])));
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  for (uint dt=0; dt<tb; ++dt) {

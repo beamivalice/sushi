@@ -337,6 +337,12 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     const tokens = try api.hostResult(u32, flat, m.config.vocab_size);
     if (ctx.cache.end_tokens > 0) try r.reserve(@min(r.limit, ctx.cache.end_tokens));
     const vision: ?media.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
+    const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{
+        .kind = if (tokens.len > 1) .prefill else .decode,
+        .active_slots = 1,
+        .total_rows = @intCast(@min(tokens.len, std.math.maxInt(u16))),
+    });
+    defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
     const out = try m.forward(r, tokens, vision, if (ctx.skip_lm_head) .hidden else .last);
     ctx.cache.step = r.cache.pos;
     if (vision != null) {
@@ -395,10 +401,13 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     for (&x, ids) |*row, id| @memset(row, @as(f32, @floatFromInt(id)) / 4);
     const xf = try api.newData(&x, &.{ 4, g.projected }, .float32);
     defer api.free(xf);
-    const qkv = try api.astype(xf, .bfloat16);
-    defer api.free(qkv);
-    const gates = try api.zeros(&.{ 4, 4 }, .bfloat16);
-    defer api.free(gates);
+    const packed_w = g.projected + g.gate_dim;
+    var packed_f: [4][packed_w]f32 = @splat(@splat(0));
+    for (&packed_f, &x) |*dst_row, *src_row| @memcpy(dst_row[0..g.projected], src_row);
+    const pf = try api.newData(&packed_f, &.{ 4, packed_w }, .float32);
+    defer api.free(pf);
+    const packed_bf = try api.astype(pf, .bfloat16);
+    defer api.free(packed_bf);
     const filter: [g.channels][4]f32 = @splat(.{ 0.125, 0.25, 0.5, 1 });
     const wf = try api.newData(&filter, &.{ g.channels, 4 }, .float32);
     defer api.free(wf);
@@ -411,7 +420,7 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     const layer = &r.cache.gdp[0];
     const original = layer.state.ctx;
     v.gdp_count = 1;
-    const y = try @import("mistral5_gdp_trace.zig").applyProjectedTrace(layer, qkv, gates, .{
+    const y = try @import("mistral5_gdp_trace.zig").applyPackedTrace(layer, packed_bf, .{
         .conv = conv,
         .a_log = zero,
         .dt_bias = zero,
