@@ -2948,3 +2948,66 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     boundary_cfg.expert_cache_bytes = bills_ledger.STREAMED_WIDE_ARENA_CACHE_RATIO *| delta_4096;
     try t.expectEqual(@as(u32, 4096), bills_mlx.streamedLedgerArenaChunk(&boundary_cfg));
 }
+
+test "issue 1198: DeepSeek-V4.1 with kv_offload_active engages SSD-first, exposes commitKvOffloadSidecar, and drops phantom RAM checkpoints" {
+    const t = std.testing;
+    const pc = @import("../prefix_cache.zig");
+    const dsv41_prefix = @import("dsv41_prefix.zig");
+    const kv_disk_index = @import("../kv_disk_index.zig");
+    const kv_disk_types = @import("../kv_disk_types.zig");
+
+    // 1. Both arch prefix-seam sidecar hooks must be public declarations so `arch/prefix.zig` dispatches them.
+    try t.expect(@hasDecl(dsv41_prefix, "commitKvOffloadSidecar"));
+    try t.expect(@hasDecl(dsv41_prefix, "restoreKvOffloadSidecar"));
+
+    // 2. DeepSeek-V4.1 has ssdFirstCapable() == false, so without kv_offload_active `--prefix-cache-mem > 0`
+    //    disables SSD-first; WITH kv_offload_active (`--kv-offload on`), disk-backed loads MUST engage SSD-first
+    //    so write-through, live seats, and `.kvp` sidecars stay active even with `--prefix-cache-mem 2GB`.
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .dsv41 = c };
+    cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .cap, .bytes = 100 << 30, .source = .flag },
+        .ram = .{ .enabled = true, .bytes = 2 << 30, .source = .flag },
+    };
+    cfg.prefix_cache.setDiskAsk(cfg.prefix_cache.plan.disk);
+    cfg.prefix_cache.stamped = true;
+
+    try t.expect(!cfg.ssdFirstCapable());
+    try t.expect(!pc.ssdFirstActive(&cfg, true, true));
+    try t.expect(pc.ssdFirstActive(&cfg, true, false));
+    try t.expect(dsv41_bill.ramCheckpointCount(&cfg, 4096) > 0);
+    const terms_ram = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    try t.expectEqual(@as(u64, 0), terms_ram.copy_cap);
+
+    cfg.kv_offload_active = true;
+    try t.expect(pc.ssdFirstActive(&cfg, true, true));
+    try t.expect(pc.ssdFirstActive(&cfg, true, false));
+    try t.expect(!pc.ssdFirstActive(&cfg, false, true));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.ramCheckpointCount(&cfg, 4096));
+    const terms_off = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    try t.expectEqual(bills_server_state.disk_writer_permit_bytes, terms_off.copy_cap);
+
+    // RAM-only offload (`--prefix-cache-disk off --prefix-cache-mem 2GB --kv-offload on`) still keeps RAM checkpoints.
+    cfg.prefix_cache.plan.disk = .{ .mode = .off, .bytes = 0, .source = .flag };
+    cfg.prefix_cache.setDiskAsk(cfg.prefix_cache.plan.disk);
+    try t.expect(dsv41_bill.ramCheckpointCount(&cfg, 4096) > 0);
+
+    // 3. `kvpBlockedIn` protects a pinned entry id even if `kvp_bytes == 0` mid-extension.
+    const items = [_]kv_disk_types.IndexEntry{.{
+        .id = 42,
+        .tokens = &.{},
+        .tokens_hash = 0,
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+        .kvp_bytes = 0,
+    }};
+    const pinned = [_]u64{42};
+    try t.expect(kv_disk_index.kvpBlockedIn(&items, &pinned, 0));
+    try t.expect(!kv_disk_index.kvpBlockedIn(&items, &.{}, 0));
+}

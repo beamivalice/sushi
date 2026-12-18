@@ -53,16 +53,22 @@ pub fn slotCount(m: *const Model) usize {
 
 /// The request's state at `st.n` as owned copies in `out` (`slotCount` nil slots); frees them on a failure.
 pub fn captureState(m: *Model, out: []Slot) !void {
-    return captureInto(m, out, false);
+    return captureInto(m, out, false, false);
+}
+
+/// `captureState` omitting offloaded `ls.comp` rows (which ride `.kvp` sidecars on a `kvp_required` SSD tier),
+/// while still copying non-offloaded arrays so the checkpoint owns its rows across subsequent forwards.
+pub fn captureStateOmittingOffloadComp(m: *Model, out: []Slot) !void {
+    return captureInto(m, out, false, true);
 }
 
 /// `captureState` whose compressed rows and index keys are views of the request's own rows: no copy, so the caller
 /// must drop them before the next forward appends, or that append copies the whole store.
 pub fn captureStateShared(m: *Model, out: []Slot) !void {
-    return captureInto(m, out, true);
+    return captureInto(m, out, true, true);
 }
 
-fn captureInto(m: *Model, out: []Slot, share: bool) !void {
+fn captureInto(m: *Model, out: []Slot, share: bool, omit_offload_comp: bool) !void {
     // A resident state-only chunk returns with its last layers in flight.
     try moe_mod.pipeDrain(m.pipeCtx());
     const st = try dsv41_model.ensureState(m);
@@ -87,6 +93,7 @@ fn captureInto(m: *Model, out: []Slot, share: bool) !void {
             of[2] = store_mod.rowBytes(ls.pend_gate, store_mod.rowsOf(ls.pend_gate));
             for ([_]?Rows{ ls.comp, ls.idx_k }, 0..) |rows, k| if (rows) |r| {
                 if (k == 0 and st.offload_rt != null) {
+                    if (omit_offload_comp) continue;
                     // `ls.comp` lives in the slab pool, not a Cooler pool array: no room ask.
                     const w = offloadRowWidths(r, st.offload_rt.?.layout);
                     of[3] = r.used * w.codes;
@@ -114,10 +121,10 @@ fn captureInto(m: *Model, out: []Slot, share: bool) !void {
             try store_mod.shareInto(&a[2], ls.pend_gate);
         }
         const b = &out[2 * li + 1];
-        // Shared capture into the SSD tier: an offloaded `ls.comp` rides the .kvp sidecar, so it
-        // stays absent here (no host copy); the owned (non-shared) path still reads rows host-side.
+        // Disk-bound capture (`omit_offload_comp`): an offloaded `ls.comp` rides the .kvp sidecar, so it
+        // stays absent here (no host copy); the RAM-only owned path still reads rows host-side.
         if (ls.comp) |r| {
-            if (share and st.offload_rt != null) {
+            if (omit_offload_comp and st.offload_rt != null) {
                 // skipped: b[0]/b[1] stay none
             } else if (st.offload_rt) |rt| blk: {
                 if (r.used == 0) break :blk;
