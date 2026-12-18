@@ -21,6 +21,7 @@ const plan_api = @import("plan_api.zig");
 const region = @import("plan_region.zig");
 
 pub const BorrowMode = enum { all_from_borrow, within_wide };
+pub const WideLease = enum { lease, unaliased };
 
 /// Test hook: allow serving `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
 /// exercise lent-route paths without artificially forcing SSD streaming.
@@ -320,14 +321,31 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
 
         /// `beginWide` placing scratch asks of at most `band_limit` bytes in the region's top band (`Split`).
         pub fn beginWideBand(self: *const Self, band_limit: u64) !WideGuard {
+            return self.beginWideBandWith(band_limit, .lease);
+        }
+
+        /// `beginWideBand` with explicit tail-lease policy: `.unaliased` skips `acquireAliasLease()` and relies on
+        /// the arena's `Layout.keep` ceiling so any ask past the unaliased prefix fails with `PlanNeedsLease`
+        /// instead of touching borrowed expert slabs.
+        pub fn beginWideBandWith(self: *const Self, band_limit: u64, lease: WideLease) !WideGuard {
             if (Plan.session.mode != .off or Core.isSuspended()) {
                 try Core.beginWideBand(band_limit);
                 return Core.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
             }
-            try self.acquireAliasLease();
-            errdefer self.releaseAliasLease() catch {};
-            try Core.beginWideBand(band_limit);
-            return .{ .host = self, .active = true };
+            switch (lease) {
+                .lease => {
+                    try self.acquireAliasLease();
+                    errdefer self.releaseAliasLease() catch {};
+                    try Core.beginWideBand(band_limit);
+                    return .{ .host = self, .active = true, .release_on_abort = true };
+                },
+                .unaliased => {
+                    const had_lease = self.leaseHeld();
+                    errdefer if (had_lease) self.releaseAliasLease() catch {};
+                    try Core.beginWideBand(band_limit);
+                    return .{ .host = self, .active = true, .release_on_abort = had_lease };
+                },
+            }
         }
 
         /// Begins a planned narrow execution on this host's dedicated per-model narrow arena, ALWAYS releasing any
@@ -349,13 +367,14 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         pub const WideGuard = struct {
             host: *const Self,
             active: bool = false,
+            release_on_abort: bool = true,
 
             /// Commits the wide execution (`endWide`). On `endWide` failure (e.g. `PlanEscape`), releases the tail
-            /// lease so a failed execution never leaves expert layers stuck borrowed.
+            /// lease when held/acquired so a failed execution never leaves expert layers stuck borrowed.
             pub fn finish(self: *WideGuard) !void {
                 if (!self.active) return;
                 self.active = false;
-                errdefer self.host.releaseAliasLease() catch {};
+                errdefer if (self.release_on_abort) self.host.releaseAliasLease() catch {};
                 try Core.endWide();
             }
 
@@ -365,12 +384,12 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             }
 
             /// Unwinds an unfinished wide execution (`abortWide` first so `plan.arenaActive()` clears, then
-            /// `releaseAliasLease`). No-op after `finish()` or prior `abort()`/`deinit()`.
+            /// `releaseAliasLease` if a lease was held/acquired). No-op after `finish()` or prior `abort()`/`deinit()`.
             pub fn deinit(self: *WideGuard) void {
                 if (!self.active) return;
                 self.active = false;
                 Core.abortWide();
-                self.host.releaseAliasLease() catch {};
+                if (self.release_on_abort) self.host.releaseAliasLease() catch {};
             }
         };
 

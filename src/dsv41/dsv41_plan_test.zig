@@ -2117,3 +2117,143 @@ test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across 
     const mac_vis3 = try Check.finalParity(m, engine, reach, vis_rows, &ids, @intCast(((warm_p0 + n_macro) * 19 + 11) % text_mod));
     testing.allocator.free(mac_vis3);
 }
+
+test "dsv41 plan: dry-measured unaliased wideAhead and wideState skip tail lease and gate non-standard modes (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    var pack = try Packed.open("DSV41_STQ_TINY", true);
+    defer pack.deinit();
+    const m = pack.mdl;
+    try testing.expect(m.cfg.layers > 4);
+    const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+    const engine = stq.engine;
+    engine.borrow_from = 4;
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 96);
+    const small_rows: usize = exl3.kernels.DECODE_ROWS_MAX + 2;
+    const large_rows: usize = @min(@as(usize, 64), reach);
+    try testing.expect(small_rows < large_rows);
+
+    var small0: [small_rows]u32 = undefined;
+    var small1: [small_rows]u32 = undefined;
+    for (&small0, 0..) |*tok, i| tok.* = @intCast((1 + i * 5) % m.cfg.vocab);
+    for (&small1, 0..) |*tok, i| tok.* = @intCast((3 + i * 7) % m.cfg.vocab);
+
+    var large_buf: [64]u32 = undefined;
+    const large_ids = large_buf[0..large_rows];
+    for (large_ids, 0..) |*tok, i| tok.* = @intCast((2 + i * 3) % m.cfg.vocab);
+
+    const can_ced = m.ced_split != null and small_rows > m.cfg.window and 2 * small_rows + 1 <= reach;
+
+    // Pool reference for small unaliased wide sequence + decode step.
+    const small_ref = blk: {
+        try dsv41_model.reserveNew(m, reach);
+        const a_pre = m.arm(.prefill);
+        defer a_pre.end();
+        if (can_ced) {
+            try dsv41_forward.extendState(m, &small0, dsv41_weights.SPAN, null, &.{});
+            const lg = try dsv41_model.extendVision(m, &small1, .last, dsv41_weights.SPAN, null);
+            defer _ = mlx.mlx_array_free(lg);
+            break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+        }
+        const lg = try dsv41_model.extendVision(m, &small0, .last, dsv41_weights.SPAN, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(small_ref);
+    const step_ref = blk: {
+        const a_step = m.arm(.step);
+        defer a_step.end();
+        const lg = try dsv41_model.extendVision(m, &.{7}, .last, dsv41_weights.SPAN, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(step_ref);
+    dsv41_model.resetState(m);
+
+    const large_ref = blk: {
+        try dsv41_model.reserveNew(m, reach);
+        const a_pre = m.arm(.prefill);
+        defer a_pre.end();
+        const lg = try dsv41_model.extendVision(m, large_ids, .last, dsv41_weights.SPAN, null);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(large_ref);
+    dsv41_model.resetState(m);
+
+    // Record joined narrow envelope (`joined = 24`) so Layout.keep fits `small_rows` (18) while `large_rows` (64) needs the tail lease.
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, large_rows, 24);
+    m.plans = plans;
+    try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+    try testing.expect(core.arenaTail() != null);
+    try testing.expect(!core.arenaLeaseHeld());
+    try testing.expect(engine.layers[4].aliased);
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+
+    // Non-standard modes fail closed to `.lease` before probing or caching.
+    try testing.expect(dsv41_plan.wideLeaseFor(m, plans, &small0, .all, false) == .lease);
+    try testing.expect(dsv41_plan.wideLeaseFor(m, plans, &small0, .last, true) == .lease);
+    const noop_tap: dsv41_model.Tap = .{
+        .ctx = @ptrCast(m),
+        .input = struct {
+            fn f(_: *anyopaque, _: usize, _: dsv41_model.TapKind, _: mlx.mlx_array) anyerror!void {}
+        }.f,
+        .routes = struct {
+            fn f(_: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {}
+        }.f,
+        .expert_act = struct {
+            fn f(_: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {}
+        }.f,
+    };
+    m.tap = noop_tap;
+    try testing.expect(dsv41_plan.wideLeaseFor(m, plans, &small0, .last, false) == .lease);
+    m.tap = null;
+    try testing.expectEqual(@as(usize, 0), plans.unaliased_cache.count());
+
+    // Run twice to exercise both the cold exact dry probe and the cached O(1) lookup under closed pool.
+    for (0..2) |_| {
+        try dsv41_model.reserveNew(m, reach);
+        if (can_ced) {
+            try dsv41_plan.wideState(m, &small0, null, &.{});
+            try testing.expect(!core.arenaLeaseHeld());
+            try testing.expect(!engine.layers[4].borrowed);
+            const lg = try dsv41_plan.wideAhead(m, &small1, .last, null, &.{});
+            defer _ = mlx.mlx_array_free(lg);
+            try testing.expect(!core.arenaLeaseHeld());
+            try testing.expect(!engine.layers[4].borrowed);
+            try testing.expectEqualSlices(f32, small_ref, try evalSlice(lg));
+        } else {
+            const lg = try dsv41_plan.wideAhead(m, &small0, .last, null, &.{});
+            defer _ = mlx.mlx_array_free(lg);
+            try testing.expect(!core.arenaLeaseHeld());
+            try testing.expect(!engine.layers[4].borrowed);
+            try testing.expectEqualSlices(f32, small_ref, try evalSlice(lg));
+        }
+        const step_lg = try dsv41_plan.run(m, &.{7}, .last, null);
+        defer _ = mlx.mlx_array_free(step_lg);
+        try testing.expect(!core.arenaLeaseHeld());
+        try testing.expectEqualSlices(f32, step_ref, try evalSlice(step_lg));
+        dsv41_model.resetState(m);
+    }
+    try testing.expect(plans.unaliased_cache.count() >= 1);
+
+    // Wide chunk exceeding Layout.keep falls back to `.lease` cleanly without PlanNeedsLease.
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const lg = try dsv41_plan.wideAhead(m, large_ids, .last, null, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        try testing.expect(core.arenaLeaseHeld());
+        try testing.expect(engine.layers[4].borrowed);
+        try testing.expectEqualSlices(f32, large_ref, try evalSlice(lg));
+    }
+    dsv41_model.resetState(m);
+    try plans.releaseAliasLease();
+}
