@@ -45,7 +45,7 @@ Each forward runs its own resident expert kernels on slab-local ids, so a stream
 resident one; the ledger bills from the stored headers, a slot sized to the widest layer rate. The trunk (and MiMo's
 coarse lm_head) stays resident; with no budget a pack loads resident.
 
-Mistral 5 uses its own Cooler `StreamEngine` for dense and ragged MXFP4 trunk experts. The MTP head stays resident when enabled. Ragged waves pad or split routed pairs to preserve the original token batch’s choice of FP32 or NAX at the 16-row boundary.
+Mistral 5 uses its own Cooler `StreamEngine` for dense and ragged MXFP4 trunk experts. The MTP head stays resident when enabled. On G17, ragged batches use INT8 NAX at 25 rows or more, or whenever the batch exceeds 512 routed pairs. The development override `SUSHI_M5_NAX_MIN_ROWS` sets the row threshold once per process (clamped to 8–64). Short NAX waves group pairs on the host. FP32 waves split below the threshold so cache hits and misses preserve resident arithmetic.
 
 | Model | Checkpoint | Layout | `serve`, `run`, `kld compare` | `kld capture` |
 |---|---|---|---|---|

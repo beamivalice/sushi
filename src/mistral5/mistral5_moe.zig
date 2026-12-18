@@ -306,9 +306,11 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
     return mixNormRotated(values, routes[1], norm, eps, latent_dim, if (use_nax) 0 else topk, rotate);
 }
 
+const gate_mma_min_rows: c_int = 64;
+
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
-    const cols: c_int = if (t >= 16) 32 else 1;
-    const rows: c_int = if (t >= 16) 16 else 4;
+    const cols: c_int = if (t >= gate_mma_min_rows) 32 else 1;
+    const rows: c_int = if (t >= gate_mma_min_rows) 16 else 4;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * 128, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ 128, 1, 1 } };
 }
 
@@ -318,7 +320,7 @@ pub fn gateLogits(shortcut: A, gate: A) !A {
     const t = try mlp.rows(shortcut, dims[1]);
     var cfg = gateConfig(dims[0], t);
     try cfg.addOutput(&.{ t, dims[0] }, .float32);
-    const kernel = if (t < 16) try mlp.kernel(specs[3]) else try mlp.kernel(specs[4]);
+    const kernel = if (t < gate_mma_min_rows) try mlp.kernel(specs[3]) else try mlp.kernel(specs[4]);
     return api.launch1(kernel, &.{ shortcut, gate }, &cfg);
 }
 
@@ -564,14 +566,15 @@ test "mistral5 SIMD MXFP4 verify preserves nibble order block scales and tail" {
 }
 
 test "mistral5 gate tiles cover partial expert and token groups" {
-    const decode = gateConfig(511, 15);
+    const decode = gateConfig(511, 63);
     try std.testing.expectEqual(128, decode.group[0]);
     try std.testing.expectEqual(511 * 128, decode.grid[0]);
-    try std.testing.expectEqual(4, decode.grid[1]);
-    const prefill = gateConfig(33, 17);
+    try std.testing.expectEqual(16, decode.grid[1]);
+    try std.testing.expectEqual(256, gateConfig(33, 64).grid[0]);
+    const prefill = gateConfig(33, 65);
     try std.testing.expectEqual(128, prefill.group[0]);
     try std.testing.expectEqual(256, prefill.grid[0]);
-    try std.testing.expectEqual(2, prefill.grid[1]);
+    try std.testing.expectEqual(5, prefill.grid[1]);
 }
 
 test "mistral5 gate logits match FP32 and ordered Flash top ten" {

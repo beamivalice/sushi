@@ -160,7 +160,8 @@ pub fn rowCpu(state: *[heads][dv][dk]f32, history: *[3][channels]f32, x: *const 
 }
 
 // Each SIMD group owns 128 contiguous channels, exactly one Q/K vector or two V vectors.
-pub const conv_source =
+pub const conv_source = conv_init ++ "\nfor (int t=0; t<q_shape[0]; ++t) {\n" ++ conv_row;
+const conv_init =
     \\const uint c = thread_position_in_grid.x * 4;
     \\const uint q_dim = uint(HEADS) * 128u;
     \\const uint qk_dim = 4u * q_dim;
@@ -177,7 +178,8 @@ pub const conv_source =
     \\  float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[c+j]);
     \\  for (uint r=0; r<4; ++r) w[r][j] = taps[r];
     \\}
-    \\for (int t=0; t<q_shape[0]; ++t) {
+;
+const conv_row =
     \\  const size_t row_in = size_t(t)*src_stride + src_col;
     \\  float4 x = float4(*reinterpret_cast<const device bfloat4*>(src+row_in));
     \\  float4 y = fma(x,w[3],fma(p[2],w[2],fma(p[1],w[1],p[0]*w[0])));
@@ -196,7 +198,8 @@ pub const conv_source =
 
 // One SIMD group per state row. Prefill keeps the row
 // in registers across the entire chunk, with no scratch for expanded GDN steps.
-pub const step_source =
+pub const step_source = step_init ++ "\nfor (int t=0; t<z_shape[0]; ++t) {\n" ++ step_row;
+const step_init =
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint i = thread_position_in_grid.x / 32;
     \\const uint head = i/64;
@@ -209,7 +212,8 @@ pub const step_source =
     \\const device float4* z4 = reinterpret_cast<const device float4*>(z);
     \\float4 s = COLD ? float4(0.f) : state4[i*32+lane];
     \\const float rate = -metal::precise::exp(alog[head]);
-    \\for (int t=0; t<z_shape[0]; ++t) {
+;
+const step_row =
     \\  const size_t base = size_t(t)*ch;
     \\  float x = float(decay[(PACKED ? size_t(t)*772u+768u : size_t(t))*h_cnt+head]) + bias[head];
     \\  float g = rate * (x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
@@ -246,7 +250,34 @@ pub const gate_source =
     \\reinterpret_cast<device bfloat2*>(out)[i]=bfloat2(y);
 ;
 
-pub const specs = [_]custom.KernelSpec{
+const wave = 8;
+
+// Bind the last live slot again for padding. Only live lanes of grid.y run.
+fn batchSpec(comptime serial: custom.KernelSpec, comptime init: []const u8, comptime body: []const u8) custom.KernelSpec {
+    const name = serial.outputs[0].name;
+    var outputs: [wave + 1]custom.OutputSlot = undefined;
+    var select: []const u8 = "device float* " ++ name ++ " = ";
+    for (0..wave) |i| {
+        const digit = std.fmt.comptimePrint("{d}", .{i});
+        outputs[i] = mlp.output("slot" ++ digit, .float32);
+        select = select ++ (if (i == wave - 1) "slot" ++ digit ++ ";\n" else "slot_id==" ++ digit ++ " ? slot" ++ digit ++ " : ");
+    }
+    outputs[wave] = serial.outputs[1];
+    const out = outputs;
+    return .{
+        .name = serial.name ++ "_batch",
+        .inputs = serial.inputs ++ &[_]custom.InputSlot{mlp.input("meta", .uint32)},
+        .outputs = &out,
+        .params = serial.params[0..1] ++ serial.params[2..],
+        .source =
+        \\const uint slot_id = thread_position_in_grid.y;
+        \\const int t = int(meta[0]+slot_id);
+        \\const bool COLD = (meta[1] & (1u<<slot_id)) != 0;
+        ++ "\n" ++ select ++ init ++ "\n{\n" ++ body,
+    };
+}
+
+const serial_specs = [_]custom.KernelSpec{
     .{ .name = "sushi_mistral5_gdp_conv", .source = conv_source, .inputs = &.{
         .{ .name = "q", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "k", .ty = .{ .fixed = .bfloat16 } },
         .{ .name = "v", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "filter", .ty = .{ .fixed = .bfloat16 } },
@@ -317,6 +348,11 @@ pub const specs = [_]custom.KernelSpec{
     },
 };
 
+pub const specs = serial_specs ++ [_]custom.KernelSpec{
+    batchSpec(serial_specs[0], conv_init, conv_row),
+    batchSpec(serial_specs[1], step_init, step_row),
+};
+
 pub const Cache = struct {
     state: Arr = api.none,
     hist: Arr = api.none,
@@ -347,7 +383,75 @@ pub fn applyPacked(cache: *Cache, packed_in: Arr, p: Params, opts: Options) !Arr
     return apply(cache, true, packed_in, packed_in, packed_in, packed_in, packed_in, packed_in, p, opts, true);
 }
 
-fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options, comptime fuse: bool) !Arr {
+/// One contiguous BF16 row per distinct cache. On launch failure restore or discard all slots.
+pub fn applyPackedBatch(caches: []const *Cache, packed_in: Arr, p: Params, opts: Options) !Arr {
+    return applyBatch(caches, true, packed_in, packed_in, packed_in, packed_in, packed_in, packed_in, p, opts);
+}
+
+/// Same slot order and failure contract as applyPackedBatch.
+pub fn applySeparateBatch(caches: []const *Cache, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Arr {
+    return applyBatch(caches, false, q, k, v, wo_gate, decay, beta, p, opts);
+}
+
+fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Arr {
+    if (caches.len == 0) return error.TensorShape;
+    const dims = try validate(caches[0], is_packed, q, k, v, wo_gate, decay, beta, p, opts);
+    const rows = dims.rows;
+    const nh = dims.n_heads;
+    const ch = dims.ch;
+    const out_dim = dims.out_dim;
+    if (rows != caches.len) return error.TensorShape;
+    for (caches[1..]) |cache| {
+        try mlp.check(cache.state, .float32, &.{ nh, dv, dk });
+        try mlp.check(cache.hist, .float32, &.{ 3, ch });
+    }
+
+    const y = try fresh(&.{ rows, out_dim });
+    defer api.free(y);
+    const z = try fresh(&.{ rows, ch });
+    defer api.free(z);
+    var base: usize = 0;
+    while (base < caches.len) : (base += wave) {
+        const slots = caches[base..][0..@min(wave, caches.len - base)];
+        const count: c_int = @intCast(slots.len);
+        const threads = @divExact(ch, 4);
+        var conv: api.KernelConfig = .{ .grid = .{ threads, count, 1 }, .group = .{ if (@rem(threads, 128) == 0) 128 else 32, 1, 1 } };
+        var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, count, 1 }, .group = .{ 128, 1, 1 } };
+        var histories: [wave + 1]Arr = undefined;
+        var states: [wave + 1]Arr = undefined;
+        var mask: u32 = 0;
+        for (0..wave) |i| {
+            const slot = slots[@min(i, slots.len - 1)];
+            if (slot.cold) mask |= @as(u32, 1) << @intCast(i);
+            histories[i] = slot.hist;
+            states[i] = slot.state;
+            try conv.addOutput(&.{ 3, ch }, .float32);
+            try step.addOutput(&.{ nh, dv, dk }, .float32);
+        }
+        histories[wave] = z;
+        states[wave] = y;
+        try conv.addOutput(&.{ rows, ch }, .float32);
+        try conv.addTemplate("HEADS", .{ .int = nh });
+        try conv.addTemplate("PACKED", .{ .boolean = is_packed });
+        try step.addOutput(&.{ rows, out_dim }, .float32);
+        try step.addTemplate("HEADS", .{ .int = nh });
+        try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
+        try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
+        try step.addTemplate("PACKED", .{ .boolean = is_packed });
+
+        // Runtime metadata avoids a pipeline specialization for every cold mask.
+        const meta = try api.newData(&[2]u32{ @intCast(base), mask }, &.{2}, .uint32);
+        defer api.free(meta);
+        try api.launchInPlace(try kernel(specs[4]), &.{ q, k, v, p.conv, meta }, &conv, &histories);
+        try api.launchInPlace(try kernel(specs[5]), &.{ z, decay, beta, p.a_log, p.dt_bias, meta }, &step, &states);
+        for (slots) |slot| slot.cold = false;
+    }
+    return applyGate(y, wo_gate, p.o_norm, rows, nh, is_packed, opts);
+}
+
+const Dimensions = struct { rows: c_int, n_heads: c_int, ch: c_int, out_dim: c_int };
+
+fn validate(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Dimensions {
     const state_shape = api.getShape(cache.state);
     if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != dv or state_shape[2] != dk) return error.TensorShape;
     const n_heads: c_int = state_shape[0];
@@ -368,6 +472,15 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     try mlp.check(p.dt_bias, .float32, &.{n_heads});
     try mlp.check(p.o_norm, .bfloat16, &.{out_dim});
     try mlp.check(cache.hist, .float32, &.{ 3, ch });
+    return .{ .rows = rows, .n_heads = n_heads, .ch = ch, .out_dim = out_dim };
+}
+
+fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options, comptime fuse: bool) !Arr {
+    const dims = try validate(cache, is_packed, q, k, v, wo_gate, decay, beta, p, opts);
+    const rows = dims.rows;
+    const n_heads = dims.n_heads;
+    const ch = dims.ch;
+    const out_dim = dims.out_dim;
     const y = try fresh(&.{ rows, out_dim });
     defer api.free(y);
     const prefill = @import("mistral5_gdp_prefill.zig");
@@ -601,6 +714,78 @@ test "mistral5 gdp packed single token matches split kernels" {
             try std.testing.expectEqualSlices(u16, try api.data(u16, ref), try api.data(u16, got));
             try std.testing.expectEqualSlices(f32, try api.data(f32, slots[0].hist), try api.data(f32, slots[1].hist));
             try std.testing.expectEqualSlices(f32, try api.data(f32, slots[0].state), try api.data(f32, slots[1].state));
+        }
+    }
+}
+
+test "mistral5_gdp plain decode waves match serial packed output and caches" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const g = comptime Geometry.init(2);
+    const width = g.projected + g.gate_dim;
+    var data: [12 * width]u16 = undefined;
+    for (&data, 0..) |*v, j| v.* = @intCast(0x3d00 + j * 37 % 480 + (j % 7 % 2) * 32768);
+    const conv = try api.newData(&data, &.{ g.channels, 4 }, .bfloat16);
+    defer api.free(conv);
+    const norm = try api.newData(&data, &.{g.output_dim}, .bfloat16);
+    defer api.free(norm);
+    const zero = try api.zeros(&.{g.heads}, .float32);
+    defer api.free(zero);
+    const p = Params{ .conv = conv, .a_log = zero, .dt_bias = zero, .o_norm = norm };
+    var serial: [12]Cache = @splat(.{});
+    var batch: [12]Cache = @splat(.{});
+    defer for (&serial) |*slot| slot.deinit();
+    defer for (&batch) |*slot| slot.deinit();
+    var caches: [12]*Cache = undefined;
+    for (&serial, &batch, &caches) |*ref, *got, *ptr| {
+        ptr.* = got;
+        for ([_]*Cache{ ref, got }) |slot| {
+            slot.state = try fresh(&.{ g.heads, dv, dk });
+            slot.hist = try fresh(&.{ 3, g.channels });
+            slot.cold = true;
+        }
+    }
+    for ([_]usize{ 1, 4, 8, 12, 12 }, 0..) |n, tick| {
+        const rows: c_int = @intCast(n);
+        const opts = Options{ .lower_bound = -0.5 };
+        const x = try api.newData(&data, &.{ rows, width }, .bfloat16);
+        defer api.free(x);
+        const split = tick == 4;
+        if (split) {
+            serial[9].cold = true;
+            batch[9].cold = true;
+        }
+        const out = if (!split) try applyPackedBatch(caches[0..n], x, p, opts) else blk: {
+            var parts: [6]Arr = @splat(api.none);
+            defer for (parts) |a| if (a.ctx != null) api.free(a);
+            var col: c_int = 0;
+            for (&parts, [_]c_int{ g.q_dim, g.k_dim, 3 * g.output_dim, g.output_dim, g.heads, 3 * g.heads }) |*a, w| {
+                const view = try api.slice(x, &.{ 0, col }, &.{ rows, col + w }, &.{ 1, 1 });
+                defer api.free(view);
+                a.* = try api.contiguous(view);
+                col += w;
+            }
+            break :blk try applySeparateBatch(caches[0..n], parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], p, opts);
+        };
+        defer api.free(out);
+        try mlp.check(out, .bfloat16, &.{ rows, g.output_dim });
+        var expected: [12]Arr = @splat(api.none);
+        defer for (expected) |a| if (a.ctx != null) api.free(a);
+        for (0..n) |i| {
+            const row = try api.newData(data[i * width ..].ptr, &.{ 1, width }, .bfloat16);
+            defer api.free(row);
+            expected[i] = try applyPacked(&serial[i], row, p, opts);
+        }
+        const result = try api.data(u16, out);
+        for (0..n) |i| {
+            try std.testing.expect(!batch[i].cold);
+            try std.testing.expectEqualSlices(u16, try api.data(u16, expected[i]), result[i * g.output_dim ..][0..g.output_dim]);
+            try std.testing.expectEqualSlices(f32, try api.data(f32, serial[i].hist), try api.data(f32, batch[i].hist));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, serial[i].state), try api.data(f32, batch[i].state));
         }
     }
 }

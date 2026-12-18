@@ -1301,7 +1301,7 @@ pub const G1_TGNAX_SOURCE: [:0]const u8 =
 ;
 
 // Dequantizes rows [r0, r1) of FAST6-G1 weight via H128^-1(decode_g1(w) * ws_row) into bfloat16 [r1-r0, K].
-pub const G1_DEQUANT_ROWS_SOURCE: [:0]const u8 =
+const g1_dequant_grid: [:0]const u8 =
     \\const int K_words = w_shape[1];
     \\const int d_kw = K_words - 26;
     \\const int G = (d_kw / 98) * 4 + ((d_kw % 98) / 24) + 1;
@@ -1309,7 +1309,17 @@ pub const G1_DEQUANT_ROWS_SOURCE: [:0]const u8 =
     \\const int row = int(thread_position_in_grid.y);
     \\const int col = int(thread_position_in_grid.x) * 4;
     \\if (col >= K) return;
-    \\const int n = r0 + row;
+;
+pub const G1_DEQUANT_ROWS_SOURCE: [:0]const u8 = g1_dequant_grid ++ "\n    const int n = r0 + row;\n" ++ g1_dequant_body;
+const g1_gather_source: [:0]const u8 = g1_dequant_grid ++ "\n" ++
+    \\const uint n = uint(ids[row]);
+    \\if (n >= uint(w_shape[0])) {
+    \\    *(device vec<bfloat, 4>*)(y + int64_t(row) * K + col) = vec<bfloat, 4>(0);
+    \\    return;
+    \\}
+    \\
+++ g1_dequant_body;
+const g1_dequant_body: [:0]const u8 =
     \\const ushort l = ushort(thread_index_in_simdgroup);
     \\const int g = col >> 7;
     \\const uint pos = uint(col & 127);
@@ -1457,6 +1467,14 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .outputs = &.{.{ .name = "y", .ty = .{ .fixed = .bfloat16 } }},
     },
     .{
+        .name = "sushi_fast6_g1_gather",
+        .header = if (custom.is_codegen) G1_DEQUANT_HEADER else "",
+        .source = if (custom.is_codegen) g1_gather_source else "",
+        .inputs = &.{ weight, row_scale, .{ .name = "ids", .ty = .{ .param = "IT" } } },
+        .outputs = &.{.{ .name = "y", .ty = .{ .fixed = .bfloat16 } }},
+        .params = &.{.{ .name = "IT", .kind = .ct_dtype, .dtypes = &.{ .int32, .uint32 } }},
+    },
+    .{
         .name = "sushi_fast6_g1_score_shortlist",
         .header = if (custom.is_codegen) G1_HEADER else "",
         .source = if (custom.is_codegen) G1_SCORE_SHORTLIST_SOURCE else "",
@@ -1531,6 +1549,7 @@ var g1_gemv_w6a16_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_w6a8_fallback_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_regnax32_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_tgnax_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g1_gather_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_dequant_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_score_shortlist_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -1817,7 +1836,7 @@ pub fn linearPreQuant(
 
         if (qa.rows <= g1_regnax_max_rows) {
             // A single 32-row tile leaves too few independent SIMD groups for long K.
-            const split_k = qa.batch == 1 and qa.rows > 8 and qa.rows <= 32 and wi.k >= 1536 and wi.n > 1024 and out_dtype == .bfloat16;
+            const split_k = qa.batch == 1 and qa.rows > 8 and qa.rows <= 32 and wi.k >= 1536 and out_dtype == .bfloat16;
             const splits: c_int = if (split_k) 8 else 1;
             const threads = splits * 32;
             const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 15, 16) * threads) orelse return error.ShapeOverflow;
@@ -1914,16 +1933,21 @@ fn reshapeToLeading(s: mlx.mlx_stream, y2d: mlx.mlx_array, xsh: []const c_int, n
 /// Dense FAST6 linear projection: accepts arbitrary leading dims `[..., M, K]`,
 /// returns `[..., M, N]` in `x`'s dtype.
 pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
-    return linearImpl(s, x, w, sc, false);
+    return linearImpl(s, x, w, sc, false, null);
+}
+
+/// GEMV shares the input and output dtype, so rotate in FP32 for logits.
+pub fn linearF32Out(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
+    return linearImpl(s, x, w, sc, false, .float32);
 }
 
 /// FAST6-G1 projection of H128-rotated rows. For A8, quantization uses the
 /// supplied precision (the fused path keeps the rotation in f32).
 pub fn linearRotated(s: mlx.mlx_stream, x_rot: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
-    return linearImpl(s, x_rot, w, sc, true);
+    return linearImpl(s, x_rot, w, sc, true, null);
 }
 
-fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, rotated: bool) !mlx.mlx_array {
+fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, rotated: bool, output: ?mlx.mlx_dtype) !mlx.mlx_array {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt)) return error.UnsupportedDtype;
@@ -1933,7 +1957,7 @@ fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
     const k = xsh[xsh.len - 1];
     if (k <= 0) return error.InvalidShape;
     const wi = try validateWeight(w, sc, k);
-    if (rotated and !wi.is_g1) return error.InvalidFast6Weight;
+    if ((rotated or output != null) and !wi.is_g1) return error.InvalidFast6Weight;
 
     const rows_usize = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
     if (rows_usize == 0) return error.InvalidShape;
@@ -1947,20 +1971,24 @@ fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
 
     const small_m_limit: c_int = if (wi.is_g1) 8 else 4;
     if (rows <= small_m_limit or !nax_gate.verifyQmmNaxAvailable()) {
-        const x_rot = if (rotated) x2 else try rotateA16Rows(s, x2);
+        var promoted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(promoted);
+        const promote = output != null and dt != .float32;
+        if (promote) try mlx.check(mlx.mlx_astype(&promoted, x2, .float32, s));
+        const x_rot = if (rotated) x2 else try rotateA16Rows(s, if (promote) promoted else x2);
         defer if (!rotated) {
             _ = mlx.mlx_array_free(x_rot);
         };
         const y2 = if (wi.is_g1)
-            try gemvG1W6A16(s, x_rot, w, sc, wi, rows, dt)
+            try gemvG1W6A16(s, x_rot, w, sc, wi, rows, output orelse dt)
         else
-            try gemvW6A16(s, x_rot, w, sc, wi, rows, dt);
+            try gemvW6A16(s, x_rot, w, sc, wi, rows, output orelse dt);
         return try reshapeToLeading(s, y2, xsh, wi.n);
     }
 
     const qa = if (wi.is_g1) try quantizeG1(s, x2, rotated) else try quantizeRows(s, x2, false);
     defer qa.deinit();
-    const y2 = try linearPreQuant(s, qa, w, sc, dt);
+    const y2 = try linearPreQuant(s, qa, w, sc, output orelse dt);
     return try reshapeToLeading(s, y2, xsh, wi.n);
 }
 
@@ -2072,6 +2100,32 @@ pub fn dequantizeChunk(
         try makeKernel(&dequant_rows_kernel, "sushi_fast6_dequant_rows", &.{ "w", "sc", "r0" }, &.{"y"}, DEQUANT_ROWS_SOURCE, FAST6_DEQUANT_HEADER);
     var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
     try applyKernel(mk, cfg, &.{ wc, scc, r0_arr }, &outs, s);
+    return outs[0];
+}
+
+/// Gather signed inverse-H128 embeddings into ids.shape ++ [K]. Invalid IDs yield zeros.
+pub fn gatherDequantRows(s: mlx.mlx_stream, ids: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
+    const wi = try validateWeight(w, sc, 0);
+    if (!wi.is_g1) return error.InvalidFast6Weight;
+    if (ids.ctx == null) return error.InvalidInput;
+    const dt = mlx.mlx_array_dtype(ids);
+    if (dt != .int32 and dt != .uint32) return error.InvalidIdsDtype;
+    var buf: [8]c_int = undefined;
+    const shape = try readShape(ids, &buf);
+    if (shape.len != 1 and shape.len != 2) return error.InvalidShape;
+    const rows = std.math.cast(c_int, mlx.mlx_array_size(ids)) orelse return error.ShapeOverflow;
+    if (rows <= 0) return error.InvalidShape;
+    buf[shape.len] = wi.k;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &buf, shape.len + 1, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(wi.k, 4), rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "IT", dt));
+    const mk = try makeKernel(&g1_gather_kernel, "sushi_fast6_g1_gather", &.{ "w", "sc", "ids" }, &.{"y"}, g1_gather_source, G1_DEQUANT_HEADER);
+    var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(mk, cfg, &.{ w, sc, ids }, &outs, s);
     return outs[0];
 }
 
@@ -3275,4 +3329,56 @@ test "fast6_dense: FAST6-G1 split K partial row tile and uneven groups" {
     const ref = try cpuFast6G1RefA8(al, input.f32_host, wt, m);
     defer al.free(ref);
     try testing.expect(cpuRelL2(ref, got) < 8.0e-3);
+}
+
+test "fast6_dense: FAST6-G1 gathered embeddings and FP32 logits" {
+    try @import("tensor/api.zig").requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const al = testing.allocator;
+    const k = 384;
+    const wt = try makeSyntheticFast6G1Weight(al, 67, k, 0x6351);
+    defer wt.deinit(al);
+
+    const indices = [_]u32{ 66, 3, 66, 0xffffffff };
+    for ([_]mlx.mlx_dtype{ .int32, .uint32 }) |dt| {
+        const ids = try mlx.newData(&indices, if (dt == .int32) &.{ 2, 2 } else &.{4}, dt);
+        defer _ = mlx.mlx_array_free(ids);
+        const y = try gatherDequantRows(s, ids, wt.w_arr, wt.sc_arr);
+        defer _ = mlx.mlx_array_free(y);
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(y));
+        try testing.expectEqualSlices(c_int, if (dt == .int32) &.{ 2, 2, k } else &.{ 4, k }, mlx.getShape(y));
+        const got = try test_support.evalToF32(al, y, indices.len * k, s);
+        defer al.free(got);
+        for (indices, 0..) |id, row| {
+            var ref: [k]f32 = @splat(0);
+            if (id < wt.n) {
+                for (&ref, 0..) |*v, j| v.* = @as(f32, @floatFromInt(wt.w_dec[id * k + j])) * wt.ws_row[id];
+                for (0..k / 128) |g| cpuFwht128Inplace(ref[g * 128 ..][0..128]);
+            }
+            for (ref, 0..) |v, j| try testing.expect(@abs(got[row * k + j] - v * cpuSm64Sign(j)) < 1e-2);
+        }
+    }
+
+    for ([_]usize{ 1, 4, 8, 16, 65 }) |m| {
+        const inp = try makeSyntheticInput(al, s, &.{ @intCast(m), k }, .bfloat16, 0x6360 + m);
+        defer al.free(inp.f32_host);
+        defer _ = mlx.mlx_array_free(inp.arr);
+        const y = try linearF32Out(s, inp.arr, wt.w_arr, wt.sc_arr);
+        defer _ = mlx.mlx_array_free(y);
+        try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y));
+        try testing.expectEqualSlices(c_int, &.{ @intCast(m), @intCast(wt.n) }, mlx.getShape(y));
+        const got = try test_support.evalToF32(al, y, m * wt.n, s);
+        defer al.free(got);
+        const ref = if (m > 8 and nax_gate.verifyQmmNaxAvailable())
+            try cpuFast6G1RefA8(al, inp.f32_host, wt, m)
+        else
+            try cpuFast6G1RefA16(al, inp.f32_host, wt, m);
+        defer al.free(ref);
+        try testing.expect(cpuRelL2(got, ref) < 1e-5);
+    }
 }
