@@ -432,15 +432,24 @@ fn work(rt: *Runtime, a: std.mem.Allocator, session: []const u8, ms: ?u64) Snaps
 fn exportSession(ctx: *anyopaque, a: std.mem.Allocator, session: []const u8, ms: ?u64) !transfer.Snapshot {
     const rt = cast(ctx);
     if (rt.distributed.load(.acquire)) return error.Unavailable;
+    var live_err: ?anyerror = null;
     if (rt.holdDefault()) |lm| {
         const has_id = lm.config != null and lm.config.?.cache_identity != null;
         rt.scheduler.registry.releaseStatus(lm);
         if (has_id) {
             var w = work(rt, a, session, ms);
-            if (w.dispatch()) |_| return w.output.? else |err| if (err != error.IdentityPending and err != error.UnsupportedModel) return err;
+            if (w.dispatch()) |_| return w.output.? else |err| {
+                if (err != error.IdentityPending and err != error.UnsupportedModel) return err;
+                live_err = err;
+            }
+        } else {
+            live_err = error.UnsupportedModel;
         }
     } else |_| {}
-    return rt.parked_exports.load(rt.scheduler.io, a, session, budget(rt));
+    return rt.parked_exports.load(rt.scheduler.io, a, session, budget(rt)) catch |err| {
+        if (err == error.IdentityPending) if (live_err) |orig| return orig;
+        return err;
+    };
 }
 
 fn importSession(ctx: *anyopaque, session: []const u8, view: transfer.Decoded, ms: ?u64) !void {
@@ -608,6 +617,7 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     rt.parked_exports.publish(t.io);
     rt.onModelReady(model_a);
     try t.expectError(error.UnsupportedModel, exportIdentity(&rt));
+    try t.expectError(error.UnsupportedModel, exportSession(&rt, t.allocator, "sid-after-unload", 5000));
 }
 
 // Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`transfer_static_ledger_double_lending_counterexample`, `repaired_transfer_ledger_safety`).
