@@ -45,7 +45,7 @@ pub const Draft = struct {
 };
 
 fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: usize) !Draft {
-    const n = @min(limit, depth);
+    const n: usize = @min(limit, depth);
     const ids = try allocator.alloc(u32, n + 1);
     errdefer allocator.free(ids);
     const conf = try allocator.alloc(f32, n);

@@ -62,7 +62,7 @@ pub const write_source =
     \\}
 ;
 
-// Each thread holds up to 32 columns (D <= 8192, covering Nano 3072 and Flash 5632).
+// Bound each thread to 16 packed BF16 pairs, including at the largest width.
 // Both readers share the same FP32 stream loads and round each mixed activation to BF16 before RMSNorm.
 pub const read_source =
     \\const uint lane = thread_index_in_simdgroup;
@@ -70,37 +70,38 @@ pub const read_source =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const size_t row = size_t(threadgroup_position_in_grid.x);
     \\const size_t d = size_t(D);
-    \\threadgroup float2 partial[8];
+    \\threadgroup float2 partial[16];
     \\float2 g[3];
     \\for (uint s=0; s<3; ++s) {
     \\  g[s].x = 1.f / (1.f + metal::precise::exp(-logits[s]));
     \\  g[s].y = DUAL ? (1.f / (1.f + metal::precise::exp(-logits2[s]))) : 0.f;
     \\}
-    \\bfloat16_t mix_x[32], mix_y[32];
+    \\bfloat2 mixed[16];
     \\float2 ss = float2(0.f);
-    \\for (uint j=0; j<32; ++j) {
-    \\  uint i = tid + j*256;
-    \\  if (i >= uint(D)) break;
+    \\#pragma unroll
+    \\for (uint j=0; j<16; ++j) {
+    \\  uint i = tid + j*(D>4096?512:256);
+    \\  if (i >= uint(D)) continue;
     \\  float2 m = float2(0.f);
     \\  for (uint s=0; s<3; ++s) m = fma(g[s],float2(streams[(3*row+s)*d+i]),m);
     \\  bfloat16_t bx = bfloat16_t(m.x);
     \\  bfloat16_t by = DUAL ? bfloat16_t(m.y) : bfloat16_t(0.f);
-    \\  mix_x[j] = bx;
-    \\  mix_y[j] = by;
+    \\  mixed[j] = bfloat2(bx,by);
     \\  float2 mf = float2(float(bx), float(by));
     \\  ss = fma(mf,mf,ss);
     \\}
     \\ss = simd_sum(ss);
     \\if (!lane) partial[sg] = ss;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\ss = simd_sum(lane < 8 ? partial[lane] : float2(0.f));
+    \\ss = simd_sum(lane < (D>4096?16:8) ? partial[lane] : float2(0.f));
     \\float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
-    \\for (uint j=0; j<32; ++j) {
-    \\  uint i = tid + j*256;
-    \\  if (i >= uint(D)) break;
-    \\  float2 y = float2(float(mix_x[j]), float(mix_y[j])) * inv;
+    \\#pragma unroll
+    \\for (uint j=0; j<16; ++j) {
+    \\  uint i = tid + j*(D>4096?512:256);
+    \\  if (i >= uint(D)) continue;
+    \\  float2 y = float2(mixed[j]) * inv;
     \\  out[row*d+i] = bfloat16_t(y.x*float(weight[i]));
-    \\  if (DUAL) out[(row+size_t(ROWS))*d+i] = bfloat16_t(y.y*float(weight2[i]));
+    \\  if (DUAL) out[(row+size_t(streams_shape[0]))*d+i] = bfloat16_t(y.y*float(weight2[i]));
     \\}
 ;
 
@@ -117,7 +118,7 @@ pub const specs = [_]custom.KernelSpec{
         .{ .name = "streams", .ty = .{ .fixed = .float32 } },  .{ .name = "logits", .ty = .{ .fixed = .float32 } },
         .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },  .{ .name = "logits2", .ty = .{ .fixed = .float32 } },
         .{ .name = "weight2", .ty = .{ .fixed = .bfloat16 } },
-    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "D", .kind = .fc_int }, .{ .name = "ROWS", .kind = .fc_int }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "EPS2", .kind = .fc_int }, .{ .name = "DUAL", .kind = .fc_bool } } },
+    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "D", .kind = .fc_int }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "EPS2", .kind = .fc_int }, .{ .name = "DUAL", .kind = .fc_bool } } },
 };
 
 fn shape(x: Arr) ![2]c_int {
@@ -158,10 +159,10 @@ pub fn read(streams: Arr, first: Read, shortcut: ?Read) !Arr {
         try mlp.check(r.weight, .bfloat16, &.{d});
         if (!(r.eps > 0)) return error.TensorShape;
     }
-    var cfg: api.KernelConfig = .{ .grid = .{ rows * 256, 1, 1 }, .group = .{ 256, 1, 1 } };
+    const threads: c_int = if (d > 4096) 512 else 256;
+    var cfg: api.KernelConfig = .{ .grid = .{ rows * threads, 1, 1 }, .group = .{ threads, 1, 1 } };
     try cfg.addOutput(if (shortcut != null) &.{ 2, rows, d } else &.{ rows, d }, .bfloat16);
     try cfg.addTemplate("D", .{ .int = d });
-    try cfg.addTemplate("ROWS", .{ .int = rows });
     try cfg.addTemplate("EPS", .{ .int = @bitCast(first.eps) });
     try cfg.addTemplate("EPS2", .{ .int = @bitCast(second.eps) });
     try cfg.addTemplate("DUAL", .{ .boolean = shortcut != null });

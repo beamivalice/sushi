@@ -28,7 +28,12 @@ pub const fp8_header =
     \\    float v = m < 8 ? float(m) / 512.0f : as_type<float>((m + 960u) << 20);
     \\    return (x & 128) ? -v : v;
     \\}
-    \\
+    \\inline float4 m5_decode(uchar4 x) {
+    \\    uint4 m=uint4(x)&127u;
+    \\    float4 v=select(as_type<float4>((m+960u)<<20),float4(m)/512.f,m<8u);
+    \\    v=select(v,float4(NAN),m==127u);
+    \\    return as_type<float4>(as_type<uint4>(v)|((uint4(x)&128u)<<24));
+    \\}
 ;
 pub const norm_source =
     \\uint lane = thread_position_in_threadgroup.x, t = threadgroup_position_in_grid.y;
@@ -59,27 +64,32 @@ pub const quant_source =
     \\for(uint i=0;i<4;i++) dst[lane+i*32]=m5_encode(a[i]/scale);
 ;
 pub const score_source =
-    \\uint lane=thread_position_in_threadgroup.x, j=threadgroup_position_in_grid.x;
-    \\uint t=threadgroup_position_in_grid.y;
-    \\uint n_heads=uint(N_HEADS);
-    \\uint n=uint(start[0])+uint(q_shape[0])/n_heads;
-    \\float wscale=as_type<float>(WSCALE);
-    \\float score=0;
-    \\if(j<=uint(start[0])+t) {
-    \\    const device uchar* key=keys+size_t(j)*132;
-    \\    float ks=*reinterpret_cast<const device float*>(key+128);
-    \\    for(uint h=0;h<n_heads;h++) {
-    \\        size_t id=size_t(t)*n_heads+h;
-    \\        const device uchar* query=q+id*132;
-    \\        float qs=*reinterpret_cast<const device float*>(query+128);
-    \\        float dotp=0;
-    \\        for(uint c=lane;c<128;c+=32) dotp+=m5_decode(query[c])*m5_decode(key[c]);
-    \\        float weight=float(weights[id])*qs*wscale;
-    \\        score+=weight*max(simd_sum(dotp),0.0f);
+    \\uint lane=thread_index_in_simdgroup, j=4*threadgroup_position_in_grid.x;
+    \\uint t=threadgroup_position_in_grid.y, heads=uint(N_HEADS);
+    \\uint n=uint(start[0])+uint(q_shape[0])/heads;
+    \\uint visible=uint(start[0])+t+1;
+    \\float4 score=0;
+    \\if(j<visible) {
+    \\    float4 key[4], ks;
+    \\    #pragma unroll
+    \\    for(uint i=0;i<4;i++) {
+    \\        const device uchar* p=keys+size_t(min(j+i,visible-1))*132;
+    \\        key[i]=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
+    \\        ks[i]=*reinterpret_cast<const device float*>(p+128);
+    \\    }
+    \\    for(uint h=0;h<heads;h++) {
+    \\        size_t id=size_t(t)*heads+h;
+    \\        const device uchar* p=q+id*132;
+    \\        float4 query=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
+    \\        float weight=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
+    \\        float4 dots;
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++) dots[i]=dot(query,key[i]);
+    \\        score+=weight*max(simd_sum(dots),0.f);
     \\    }
     \\    score*=ks;
-    \\} else score=-INFINITY;
-    \\if(lane==0) scores[size_t(t)*size_t(n)+j]=score;
+    \\}
+    \\if(lane<4 && j+lane<n) scores[size_t(t)*n+j+lane]=j+lane<visible?score[lane]:-INFINITY;
 ;
 pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_layer_norm", .source = norm_source, .inputs = &.{ input("x", .bfloat16), input("w", .bfloat16), input("bias", .bfloat16) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "EPS", .kind = .fc_int, .default_int = @bitCast(@as(f32, 1e-6)) }} },
@@ -150,7 +160,7 @@ pub fn forwardWithEps(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int, eps:
     try mlp.check(weights, .bfloat16, &.{ t, n_heads });
     if (n > std.math.maxInt(c_int) / 32) return error.TensorShape;
     const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(@as(u32, @intCast(n_heads)) * 128)));
-    cfg = .{ .grid = .{ n * 32, t, 1 }, .group = .{ 32, 1, 1 } };
+    cfg = .{ .grid = .{ @divTrunc(n + 3, 4) * 32, t, 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ t, n }, .float32);
     try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
     try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });

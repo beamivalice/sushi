@@ -2,7 +2,9 @@
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
 const KernelSpec = custom.KernelSpec;
+const ragged = @import("mistral5_lossless_kernels.zig");
 const modules = .{
+    ragged,
     @import("mistral5_wide_res.zig"),
     @import("mistral5_gdp.zig"),
     @import("mistral5_attn.zig"),
@@ -40,15 +42,66 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 19 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 19), specs.len);
+test "mistral5 metallib catalog resolves all 26 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 26), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
         outs: []const custom.Dtype,
         targs: []const custom.RuntimeTarg,
     };
+    const bank = [_]custom.RuntimeInput{
+        .{ .name = "expert_h", .dtype = .uint32 }, .{ .name = "w", .dtype = .uint8 },
+        .{ .name = "offs16", .dtype = .uint32 },   .{ .name = "bases", .dtype = .uint32 },
+        .{ .name = "raw", .dtype = .uint8 },       .{ .name = "codes", .dtype = .uint8 },
+        .{ .name = "modes", .dtype = .uint8 },     .{ .name = "lut", .dtype = .uint8 },
+        .{ .name = "row_base", .dtype = .uint8 },  .{ .name = "row_off", .dtype = .uint32 },
+        .{ .name = "esc_off", .dtype = .uint32 },  .{ .name = "esc_idx", .dtype = .uint32 },
+        .{ .name = "esc_val", .dtype = .uint8 },
+    };
+    const sorted = [_]custom.RuntimeInput{ .{ .name = "slots", .dtype = .uint32 }, .{ .name = "windows", .dtype = .uint32 } };
+    const projection = [_]custom.RuntimeTarg{
+        .{ .name = "TOPK", .value = .{ .int = 10 } },                        .{ .name = "FUSE_ACT", .value = .{ .boolean = true } },
+        .{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } }, .{ .name = "L", .value = .{ .int = 768 } },
+        .{ .name = "PITCH", .value = .{ .int = 4096 } },
+    };
     const cases = [_]Case{
+        .{
+            .name = "m5_mxfp4_ragged_decode",
+            .ins = &(bank ++ [_]custom.RuntimeInput{ .{ .name = "x", .dtype = .float32 }, .{ .name = "ids", .dtype = .uint32 } }),
+            .outs = &.{.float32},
+            .targs = &projection,
+        },
+        .{
+            .name = "m5_mxfp4_ragged_smat_gemm",
+            .ins = &(bank ++ [_]custom.RuntimeInput{.{ .name = "x", .dtype = .float32 }} ++ sorted),
+            .outs = &.{.float32},
+            .targs = &projection,
+        },
+        .{
+            .name = "m5_mxfp4_ragged_nax_i8_gemm",
+            .ins = &(bank ++ [_]custom.RuntimeInput{ .{ .name = "x", .dtype = .int8 }, .{ .name = "xs", .dtype = .float32 } } ++ sorted),
+            .outs = &.{ .int8, .float32, .float32 },
+            .targs = &projection,
+        },
+        .{
+            .name = "m5_mxfp4_ragged_quant_act_i8",
+            .ins = &.{.{ .name = "x", .dtype = .bfloat16 }},
+            .outs = &.{ .int8, .float32 },
+            .targs = &.{},
+        },
+        .{
+            .name = "m5_mxfp4_ragged_sort_routes",
+            .ins = &.{.{ .name = "ids", .dtype = .uint32 }},
+            .outs = &.{ .uint32, .uint32 },
+            .targs = &.{.{ .name = "EXPERTS", .value = .{ .int = 512 } }},
+        },
+        .{
+            .name = "m5_mxfp4_ragged_mix",
+            .ins = &.{ .{ .name = "pairs", .dtype = .float32 }, .{ .name = "weights", .dtype = .float32 } },
+            .outs = &.{.float32},
+            .targs = projection[0..1],
+        },
         .{
             .name = "sushi_mistral5_wide_write",
             .ins = &.{ .{ .name = "update", .dtype = .bfloat16 }, .{ .name = "extra", .dtype = .bfloat16 }, .{ .name = "wr", .dtype = .float32 }, .{ .name = "ret", .dtype = .float32 } },
@@ -59,19 +112,19 @@ test "mistral5 metallib catalog resolves all 19 Nano and Flash kernel specs" {
             .name = "sushi_mistral5_wide_read",
             .ins = &.{ .{ .name = "streams", .dtype = .float32 }, .{ .name = "logits", .dtype = .float32 }, .{ .name = "weight", .dtype = .bfloat16 }, .{ .name = "logits2", .dtype = .float32 }, .{ .name = "weight2", .dtype = .bfloat16 } },
             .outs = &.{.bfloat16},
-            .targs = &.{ .{ .name = "D", .value = .{ .int = 5632 } }, .{ .name = "ROWS", .value = .{ .int = 4 } }, .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "EPS2", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "DUAL", .value = .{ .boolean = true } } },
+            .targs = &.{ .{ .name = "D", .value = .{ .int = 5632 } }, .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "EPS2", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "DUAL", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_mistral5_gdp_conv",
             .ins = &.{ .{ .name = "qkv_gate", .dtype = .bfloat16 }, .{ .name = "filter", .dtype = .bfloat16 } },
             .outs = &.{ .float32, .float32 },
-            .targs = &.{ .{ .name = "ROWS", .value = .{ .int = 1 } }, .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = true } } },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_mistral5_gdp_step",
             .ins = &.{ .{ .name = "z", .dtype = .float32 }, .{ .name = "gates", .dtype = .bfloat16 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
             .outs = &.{ .float32, .float32 },
-            .targs = &.{ .{ .name = "ROWS", .value = .{ .int = 1 } }, .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } } },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } } },
         },
         .{
             .name = "sushi_mistral5_gdp_gate",
@@ -116,6 +169,12 @@ test "mistral5 metallib catalog resolves all 19 Nano and Flash kernel specs" {
             .targs = &.{.{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } }},
         },
         .{
+            .name = "sushi_m5_gate_logits",
+            .ins = &.{ .{ .name = "shortcut", .dtype = .bfloat16 }, .{ .name = "gate", .dtype = .bfloat16 } },
+            .outs = &.{.float32},
+            .targs = &.{},
+        },
+        .{
             .name = "sushi_m5_router",
             .ins = &.{ .{ .name = "logits", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
             .outs = &.{ .uint32, .float32 },
@@ -123,9 +182,9 @@ test "mistral5 metallib catalog resolves all 19 Nano and Flash kernel specs" {
         },
         .{
             .name = "sushi_m5_expert",
-            .ins = &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "w", .dtype = .uint8 }, .{ .name = "scales", .dtype = .uint8 }, .{ .name = "ids", .dtype = .uint32 }, .{ .name = "order", .dtype = .uint32 } },
+            .ins = &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "w", .dtype = .uint8 }, .{ .name = "scales", .dtype = .uint8 }, .{ .name = "ids", .dtype = .uint32 } },
             .outs = &.{.float32},
-            .targs = &.{ .{ .name = "TOPK", .value = .{ .int = 10 } }, .{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } }, .{ .name = "UP", .value = .{ .boolean = true } }, .{ .name = "PREFILL", .value = .{ .boolean = true } } },
+            .targs = &.{ .{ .name = "TOPK", .value = .{ .int = 10 } }, .{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } }, .{ .name = "UP", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_m5_mix_norm",
@@ -164,6 +223,7 @@ test "mistral5 metallib catalog resolves all 19 Nano and Flash kernel specs" {
             .targs = &.{.{ .name = "TOPK", .value = .{ .int = 10 } }},
         },
     };
+    try std.testing.expectEqual(specs.len, cases.len);
     for (cases) |c| {
         var resolved: custom.Resolved = .{};
         try std.testing.expect(custom.resolveSpecs(specs, c.name, c.ins, c.outs, c.targs, &resolved));

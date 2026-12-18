@@ -171,7 +171,7 @@ pub const conv_source =
     \\  for (uint r=0; r<3; ++r) p[r][j] = COLD ? 0.f : hist[size_t(r)*ch+c+j];
     \\  for (uint r=0; r<4; ++r) w[r][j] = float(filter[size_t(c+j)*4+r]);
     \\}
-    \\for (int t=0; t<ROWS; ++t) {
+    \\for (int t=0; t<qkv_gate_shape[0]; ++t) {
     \\  float4 x;
     \\  const size_t row_in = size_t(t)*proj + c;
     \\  for (uint j=0; j<4; ++j) x[j] = float(qkv_gate[row_in+j]);
@@ -189,7 +189,7 @@ pub const conv_source =
     \\  for (uint j=0; j<4; ++j) hist[size_t(r)*ch+c+j]=p[r][j];
 ;
 
-// One SIMD group per state row. Decode specializes ROWS=1. Prefill keeps the row
+// One SIMD group per state row. Prefill keeps the row
 // in registers across the entire chunk, with no scratch for expanded GDN steps.
 pub const step_source =
     \\const uint lane = thread_index_in_simdgroup;
@@ -204,7 +204,7 @@ pub const step_source =
     \\float4 s;
     \\for (uint j=0; j<4; ++j) s[j]=COLD ? 0.f : state[size_t(i)*128+col+j];
     \\const float rate = -metal::precise::exp(alog[head]);
-    \\for (int t=0; t<ROWS; ++t) {
+    \\for (int t=0; t<z_shape[0]; ++t) {
     \\  const size_t base = size_t(t)*ch;
     \\  const size_t gbase = size_t(t)*gate_dim;
     \\  float x = float(gates[gbase+head]) + bias[head];
@@ -249,11 +249,11 @@ pub const gate_source =
 pub const specs = [_]custom.KernelSpec{
     .{ .name = "sushi_mistral5_gdp_conv", .source = conv_source, .inputs = &.{
         .{ .name = "qkv_gate", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "filter", .ty = .{ .fixed = .bfloat16 } },
-    }, .outputs = &.{ .{ .name = "hist", .ty = .{ .fixed = .float32 } }, .{ .name = "z", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "ROWS", .kind = .fc_int }, .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool } } },
+    }, .outputs = &.{ .{ .name = "hist", .ty = .{ .fixed = .float32 } }, .{ .name = "z", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool } } },
     .{ .name = "sushi_mistral5_gdp_step", .source = step_source, .inputs = &.{
         .{ .name = "z", .ty = .{ .fixed = .float32 } },    .{ .name = "gates", .ty = .{ .fixed = .bfloat16 } },
         .{ .name = "alog", .ty = .{ .fixed = .float32 } }, .{ .name = "bias", .ty = .{ .fixed = .float32 } },
-    }, .outputs = &.{ .{ .name = "state", .ty = .{ .fixed = .float32 } }, .{ .name = "result", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "ROWS", .kind = .fc_int }, .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int } } },
+    }, .outputs = &.{ .{ .name = "state", .ty = .{ .fixed = .float32 } }, .{ .name = "result", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int } } },
     .{ .name = "sushi_mistral5_gdp_gate", .source = gate_source, .inputs = &.{
         .{ .name = "result", .ty = .{ .fixed = .float32 } },  .{ .name = "qkv_gate", .ty = .{ .fixed = .bfloat16 } },
         .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },
@@ -308,7 +308,6 @@ pub fn applyProjected(cache: *Cache, qkv_gate: Arr, gates: Arr, p: Params, opts:
     var conv: api.KernelConfig = .{ .grid = .{ conv_threads, 1, 1 }, .group = .{ conv_tg, 1, 1 } };
     try conv.addOutput(&.{ 3, ch }, .float32);
     try conv.addOutput(&.{ rows, ch }, .float32);
-    try conv.addTemplate("ROWS", .{ .int = rows });
     try conv.addTemplate("HEADS", .{ .int = n_heads });
     try conv.addTemplate("COLD", .{ .boolean = cache.cold });
     try api.launchInPlace(try kernel(specs[0]), &.{ qkv_gate, p.conv }, &conv, &.{ cache.hist, z });
@@ -316,7 +315,6 @@ pub fn applyProjected(cache: *Cache, qkv_gate: Arr, gates: Arr, p: Params, opts:
     var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, dv, dk }, .float32);
     try step.addOutput(&.{ rows, out_dim }, .float32);
-    try step.addTemplate("ROWS", .{ .int = rows });
     try step.addTemplate("HEADS", .{ .int = n_heads });
     try step.addTemplate("COLD", .{ .boolean = cache.cold });
     try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });

@@ -11,6 +11,7 @@ pub const tests = .{
     @import("mistral5_index.zig"),
     @import("mistral5_mlp.zig"),
     @import("mistral5_moe.zig"),
+    @import("mistral5_lossless_kernels.zig"),
     @import("mistral5_mxfp4_nax.zig"),
     @import("mistral5_model.zig"),
     @import("mistral5_forward.zig"),

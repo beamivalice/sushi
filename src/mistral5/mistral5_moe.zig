@@ -20,89 +20,67 @@ pub const RouteOpts = struct {
     clamp_scale: f32 = 16.0,
 };
 
-pub const router_source =
-    \\uint lane=thread_position_in_threadgroup.x;
-    \\size_t t=size_t(threadgroup_position_in_grid.y);
-    \\uint n_exp=uint(NUM_EXPERTS), topk=uint(TOPK);
-    \\float scores[16],keys[16];
-    \\for(uint i=0;i<16;i++) {
-    \\    uint e=32*i+lane;
-    \\    if(e<n_exp) {
-    \\        float logit=logits[t*size_t(n_exp)+e];
-    \\        scores[i]=1.0f/(1.0f+precise::exp(-logit));
-    \\        float key=(BIAS_ON_LOGITS ? logit : scores[i])+bias[e];
-    \\        keys[i]=isnan(key)?INFINITY:key;
-    \\    } else {
-    \\        scores[i]=0.0f;
-    \\        keys[i]=-INFINITY;
-    \\    }
-    \\}
-    \\uint used=0;
-    \\float selected[16], sum=0;
-    \\for(uint k=0;k<topk;k++) {
-    \\    float best=-INFINITY;
-    \\    uint id=n_exp;
-    \\    for(uint i=0;i<16;i++) {
-    \\        uint e=i*32+lane;
-    \\        if(e<n_exp && !(used & (1u<<i)) && (id==n_exp || keys[i]>best)) { best=keys[i]; id=e; }
-    \\    }
-    \\    float peak=simd_max(best);
-    \\    uint winner=simd_min(best==peak?id:n_exp);
-    \\    float score=simd_broadcast(scores[winner/32],ushort(winner%32));
-    \\    if(winner%32==lane) used|=1u<<(winner/32);
-    \\    if(lane==0) ids[t*size_t(topk)+k]=winner;
-    \\    selected[k]=score;
-    \\    sum+=score;
-    \\}
-    \\float rscale=as_type<float>(ROUTED_SCALE);
-    \\if(lane<topk) weights[t*size_t(topk)+lane]=selected[lane]/sum*rscale;
+const lossless = @import("mistral5_lossless_kernels.zig");
+
+pub const gate_source =
+    \\uint lane=thread_index_in_simdgroup,e=threadgroup_position_in_grid.x,t=threadgroup_position_in_grid.y;
+    \\size_t d=gate_shape[1];
+    \\const device bfloat4* xv=reinterpret_cast<const device bfloat4*>(shortcut+size_t(t)*d);
+    \\const device bfloat4* wv=reinterpret_cast<const device bfloat4*>(gate+size_t(e)*d);
+    \\float4 acc=0;
+    \\for(uint i=lane;i<d/4;i+=32) acc=fma(float4(xv[i]),float4(wv[i]),acc);
+    \\float v=simd_sum((acc.x+acc.y)+(acc.z+acc.w));
+    \\if(lane==0) logits[size_t(t)*gate_shape[0]+e]=v;
 ;
 
-// One SIMD group owns an output column. Equal experts in a sorted prefill
-// tile reuse each unpacked pair; scatter restores token/rank before reduction.
-pub const expert_source =
-    \\uint lane=thread_position_in_threadgroup.x;
-    \\uint col=threadgroup_position_in_grid.x, tile=threadgroup_position_in_grid.y;
-    \\size_t K=size_t(x_shape[1]), N=size_t(w_shape[1]);
-    \\uint topk=uint(TOPK);
-    \\uint routes=uint(ids_shape[0])*topk;
-    \\uint first=tile*(PREFILL?4u:1u), end=min(routes,first+(PREFILL?4u:1u));
-    \\const float lut[8]={0,0.5f,1,1.5f,2,3,4,6};
-    \\const float sc=as_type<float>(CLAMP);
-    \\while(first<end) {
-    \\    uint r=PREFILL?order[first]:first, e=ids[r];
-    \\    uint count=1, rank[4]={r,0,0,0};
-    \\    while(first+count<end && ids[order[first+count]]==e) {
-    \\        rank[count]=order[first+count];
-    \\        count++;
-    \\    }
-    \\    size_t row=size_t(e)*N+col;
-    \\    float acc[4]={};
-    \\    for(uint k=2*lane;k<uint(K);k+=64) {
-    \\        uint pair=w[row*(K/2)+k/2];
-    \\        uint exp8=scales[row*(K/32)+k/32];
-    \\        float scale=exp8==0 ? as_type<float>(0x00400000u) : as_type<float>(exp8<<23);
-    \\        float lo=lut[pair&7]*((pair&8)?-scale:scale);
-    \\        float hi=lut[(pair>>4)&7]*((pair&128)?-scale:scale);
-    \\        for(uint j=0;j<count;j++) {
-    \\            size_t base=size_t(UP?rank[j]/topk:rank[j])*K+k;
-    \\            acc[j]+=lo*float(x[base]);
-    \\            acc[j]+=hi*float(x[base+1]);
-    \\        }
-    \\    }
-    \\    for(uint j=0;j<count;j++) {
-    \\        float y=simd_sum(acc[j]);
-    \\        if(lane==0) {
-    \\            if(UP) {
-    \\                float c=float(bfloat16_t(sc*precise::tanh(float(bfloat16_t(y))/sc)));
-    \\                y=c<0 ? 0 : float(bfloat16_t(c*c));
-    \\            }
-    \\            out[size_t(rank[j])*N+col]=y;
-    \\        }
-    \\    }
-    \\    first+=count;
+pub const router_source =
+    \\uint lane=thread_index_in_simdgroup,t=threadgroup_position_in_grid.y;
+    \\uint n=uint(NUM_EXPERTS),topk=uint(TOPK);
+    \\float keys[16];
+    \\#pragma unroll
+    \\for(uint i=0;i<16;i++){
+    \\    uint e=i*32+lane;
+    \\    float v=e<n?logits[size_t(t)*n+e]:0.f;
+    \\    float key=e<n?(BIAS_ON_LOGITS?v:1.f/(1.f+precise::exp(-v)))+bias[e]:-INFINITY;
+    \\    keys[i]=isnan(key)?INFINITY:key;
+    \\}
+    \\uint selected=0,used=0;
+    \\for(uint k=0;k<topk;k++){
+    \\    float best=-INFINITY;
+    \\    #pragma unroll
+    \\    for(uint i=0;i<16;i++) best=max(best,keys[i]);
+    \\    float peak=simd_max(best);
+    \\    // An explicit mask distinguishes a live -inf from a consumed key.
+    \\    uint matches=0;
+    \\    #pragma unroll
+    \\    for(uint i=0;i<16;i++) if(keys[i]==peak) matches|=1u<<i;
+    \\    uint winner=simd_min(min(n,32u*ctz(matches&~used)+lane));
+    \\    if(lane==(winner&31)) used|=1u<<(winner/32);
+    \\    #pragma unroll
+    \\    for(uint i=0;i<16;i++) if(winner==i*32+lane) keys[i]=-INFINITY;
+    \\    if(lane==k) selected=winner;
+    \\}
+    \\// One lane per rank. Preserve the serial normalization order.
+    \\float score=1.f/(1.f+precise::exp(-logits[size_t(t)*n+selected]));
+    \\float sum=0;
+    \\for(uint k=0;k<topk;k++) sum+=simd_shuffle(score,ushort(k));
+    \\if(lane<topk){
+    \\    ids[size_t(t)*topk+lane]=selected;
+    \\    weights[size_t(t)*topk+lane]=score/sum*as_type<float>(ROUTED_SCALE);
     \\}
 ;
+
+pub const expert_source =
+    \\uint lane=thread_index_in_simdgroup,col=2*threadgroup_position_in_grid.x;
+    \\uint slot=threadgroup_position_in_grid.y;
+    \\uint K=x_shape[1],N=w_shape[1],blocks=K/32;
+    \\bool fuse=UP;
+    \\size_t base=size_t(ids[slot])*N;
+    \\size_t bank=base*(K/2);
+    \\size_t a=size_t(fuse?slot/uint(TOPK):slot)*K;
+    \\size_t dst=size_t(slot)*N;
+++ "\n" ++ lossless.decodeBody("exponent[c]=scales[(base+row)*blocks+b+lane];");
+
 // 256 threads per token, up to 8 columns/thread (D <= 2048, covering Nano 768 and Flash 1536).
 // When TOPK == 0, `values` is already weighted/mixed [tokens, D] (e.g. from MXFP4 NAX prefill).
 pub const mix_source =
@@ -141,16 +119,16 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
         .{ .name = "ROUTED_SCALE", .kind = .fc_int },
         .{ .name = "BIAS_ON_LOGITS", .kind = .fc_bool },
     } },
-    .{ .name = "sushi_m5_expert", .source = expert_source, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32), input("order", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &.{
+    .{ .name = "sushi_m5_expert", .source = expert_source, .header = lossless.fp4_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &.{
         .{ .name = "TOPK", .kind = .fc_int },
         .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
         .{ .name = "UP", .kind = .fc_bool },
-        .{ .name = "PREFILL", .kind = .fc_bool },
     } },
     .{ .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16), input("eps", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
         .{ .name = "D", .kind = .fc_int },
         .{ .name = "TOPK", .kind = .fc_int },
     } },
+    .{ .name = "sushi_m5_gate_logits", .source = gate_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
 };
 
 pub const Bank = struct { w1: A, w1_scale: A, w2: A, w2_scale: A };
@@ -183,7 +161,7 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
 }
 
-fn project(x: A, w: A, scales: A, ids: A, order: A, n_exp: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
+fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const t = api.getShape(ids)[0];
     const x_dims = api.getShape(x);
     const w_dims = api.getShape(w);
@@ -193,14 +171,13 @@ fn project(x: A, w: A, scales: A, ids: A, order: A, n_exp: c_int, topk: c_int, c
     if (k <= 0 or n <= 0 or @rem(k, 32) != 0) return error.TensorShape;
     try mlp.check(w, .uint8, &.{ n_exp, n, @divExact(k, 2) });
     try mlp.check(scales, .uint8, &.{ n_exp, n, @divExact(k, 32) });
-    const tiles = if (t == 1) topk else @divTrunc(t * topk + 3, 4);
-    var cfg: api.KernelConfig = .{ .grid = .{ n * 32, tiles, 1 }, .group = .{ 32, 1, 1 } };
+    const tiles = t * topk;
+    var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + 1, 2) * 32, tiles, 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addTemplate("TOPK", .{ .int = topk });
     try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
     try cfg.addTemplate("UP", .{ .boolean = up });
-    try cfg.addTemplate("PREFILL", .{ .boolean = t > 1 });
     try cfg.addOutput(&.{ t * topk, n }, .float32);
-    return api.launch1(try mlp.kernel(specs[1]), &.{ x, w, scales, ids, order }, &cfg);
+    return api.launch1(try mlp.kernel(specs[1]), &.{ x, w, scales, ids }, &cfg);
 }
 
 pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts) !A {
@@ -226,17 +203,11 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
     const values = if (use_nax)
         try mxfp4_nax.forwardRoutedNax(latent, ids, routes[1], bank.w1, bank.w1_scale, bank.w2, bank.w2_scale, opts.clamp_scale)
     else blk: {
-        const order = if (t == 1) ids else ord: {
-            const flat = try api.reshape(ids, &.{t * topk});
-            defer api.free(flat);
-            break :ord try api.argsortAxis(flat, 0);
-        };
-        defer if (t > 1) api.free(order);
         const x = try api.astype(latent, .float32);
         defer api.free(x);
-        const hidden = try project(x, bank.w1, bank.w1_scale, ids, order, n_exp, topk, opts.clamp_scale, true);
+        const hidden = try project(x, bank.w1, bank.w1_scale, ids, n_exp, topk, opts.clamp_scale, true);
         defer api.free(hidden);
-        break :blk try project(hidden, bank.w2, bank.w2_scale, ids, order, n_exp, topk, opts.clamp_scale, false);
+        break :blk try project(hidden, bank.w2, bank.w2_scale, ids, n_exp, topk, opts.clamp_scale, false);
     };
     defer api.free(values);
     if (api.getShape(values)[1] != latent_dim) return error.TensorShape;
@@ -250,11 +221,12 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
 }
 
 pub fn gateLogits(shortcut: A, gate: A) !A {
-    const x = try api.astype(shortcut, .float32);
-    defer api.free(x);
-    const g = try api.astype(gate, .float32);
-    defer api.free(g);
-    return mlp.linear(x, g);
+    const dims = api.getShape(gate);
+    if (dims.len != 2 or dims[0] <= 0 or dims[0] > max_experts or dims[1] <= 0 or @rem(dims[1], 4) != 0 or api.dtype(gate) != .bfloat16) return error.TensorShape;
+    const t = try mlp.rows(shortcut, dims[1]);
+    var cfg: api.KernelConfig = .{ .grid = .{ dims[0] * 32, t, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(&.{ t, dims[0] }, .float32);
+    return api.launch1(try mlp.kernel(specs[3]), &.{ shortcut, gate }, &cfg);
 }
 
 pub fn forward(shortcut: A, ffn: A, w: Weights, eps: f32, opts: RouteOpts) !Result {
@@ -444,4 +416,56 @@ test "mistral5 shortcut and shared paths consume distinct inputs" {
     }, 1e-5, &routed, &shared);
     try std.testing.expectEqual(@as(f32, 5.65625), routed[0]);
     try std.testing.expectEqual(@as(f32, 1.9921875), shared[0]);
+}
+
+test "mistral5 SIMD router ties across lanes and repeated winners in one lane" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const logits: [512]f32 = @splat(0);
+    var bias: [512]f32 = @splat(-std.math.inf(f32));
+    for ([_]usize{ 511, 479, 63, 31, 32, 128 }) |i| bias[i] = 1;
+    const x = try api.newData(&logits, &.{ 1, 512 }, .float32);
+    defer api.free(x);
+    const b = try api.newData(&bias, &.{512}, .float32);
+    defer api.free(b);
+    const got = try router(x, b, .{});
+    defer for (got) |a| api.free(a);
+    const want = routeRef(&logits, &bias);
+    try std.testing.expectEqualSlices(u32, &want.ids, try api.data(u32, got[0]));
+    for (want.weights, try api.data(f32, got[1])) |v, actual| try std.testing.expectApproxEqAbs(v, actual, 1e-7);
+}
+
+test "mistral5 SIMD MXFP4 verify preserves nibble order block scales and tail" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const k = 288;
+    var x: [3 * k]f32 = undefined;
+    var w: [2 * 3 * k / 2]u8 = undefined;
+    var s: [2 * 3 * k / 32]u8 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) - 6;
+    for (&w, 0..) |*v, i| v.* = @truncate(i * 73 + 19);
+    for (&s, 0..) |*v, i| v.* = @intCast(124 + i % 7);
+    const ids = [_]u32{ 1, 0, 1 };
+    const a = try api.newData(&x, &.{ 3, k }, .float32);
+    defer api.free(a);
+    const b = try api.newData(&w, &.{ 2, 3, k / 2 }, .uint8);
+    defer api.free(b);
+    const scales = try api.newData(&s, &.{ 2, 3, k / 32 }, .uint8);
+    defer api.free(scales);
+    const routes = try api.newData(&ids, &.{ 3, 1 }, .uint32);
+    defer api.free(routes);
+    const y = try project(a, b, scales, routes, 2, 1, 16, false);
+    defer api.free(y);
+    for (try api.data(f32, y), 0..) |v, i| {
+        const t = i / 3;
+        try std.testing.expectEqual(rowRef(x[t * k ..][0..k], &w, &s, ids[t] * 3 + i % 3), v);
+    }
 }
