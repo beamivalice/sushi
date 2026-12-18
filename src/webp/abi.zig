@@ -9,6 +9,9 @@ pub const Info = struct {
     width: u32,
     height: u32,
     has_alpha: bool,
+    /// True whenever the container/bitstream can carry non-opaque pixels (anything
+    /// other than a simple opaque `VP8 ` chunk, e.g. `VP8L`, `VP8X`, or `ANIM`).
+    can_have_alpha: bool = false,
 };
 
 pub const Dims = struct {
@@ -22,6 +25,7 @@ extern fn sushi_webp_get_info(
     out_w: *u32,
     out_h: *u32,
     out_has_alpha: *bool,
+    out_can_have_alpha: *bool,
 ) callconv(.c) bool;
 
 extern fn sushi_webp_decode_rgb_into(
@@ -48,8 +52,14 @@ pub fn getInfo(data: []const u8) ?Info {
     var w: u32 = 0;
     var h: u32 = 0;
     var has_alpha: bool = false;
-    if (!sushi_webp_get_info(data.ptr, data.len, &w, &h, &has_alpha)) return null;
-    return .{ .width = w, .height = h, .has_alpha = has_alpha };
+    var can_have_alpha: bool = false;
+    if (!sushi_webp_get_info(data.ptr, data.len, &w, &h, &has_alpha, &can_have_alpha)) return null;
+    return .{
+        .width = w,
+        .height = h,
+        .has_alpha = has_alpha,
+        .can_have_alpha = can_have_alpha,
+    };
 }
 
 /// Decode WebP image directly into a caller-allocated RGB buffer (`out.len >= w * h * 3`).

@@ -284,9 +284,22 @@ pub fn readTree(
         const sym1 = try br.readBits(8);
         if (sym1 >= alphabet_size) return error.CorruptBitstream;
 
+        // RFC 9649 §3.7.2.1.1 & libwebp: duplicate symbol collapses to a 0-bit tree;
+        // distinct symbols follow canonical order (bit 0 -> min, bit 1 -> max).
+        if (sym0 == sym1) {
+            return .{
+                .table = &.{},
+                .root_bits = 0,
+                .single_sym = @intCast(sym0),
+                .is_single = true,
+            };
+        }
+
+        const lo: u16 = @intCast(@min(sym0, sym1));
+        const hi: u16 = @intCast(@max(sym0, sym1));
         const table = try allocator.alloc(TableEntry, 2);
-        table[0] = .{ .value = @intCast(sym0), .bits = 1, .is_subtable = false };
-        table[1] = .{ .value = @intCast(sym1), .bits = 1, .is_subtable = false };
+        table[0] = .{ .value = lo, .bits = 1, .is_subtable = false };
+        table[1] = .{ .value = hi, .bits = 1, .is_subtable = false };
         return .{
             .table = table,
             .root_bits = 1,
@@ -379,4 +392,32 @@ test "HuffmanTree canonical 2-level decode and Kraft validation" {
     try std.testing.expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 2, 2, 0 }, 15));
     try std.testing.expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 1, 1, 1 }, 15));
     try std.testing.expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 16, 1 }, 15));
+}
+
+test "readTree simple 2-symbol canonical sorting (sym0 > sym1) and duplicate collapse (sym0 == sym1)" {
+    const a = std.testing.allocator;
+
+    // Simple 2-symbol code: is_simple(1)=1, num_syms-1(1)=1, is_first_8bits(1)=1,
+    // sym0=200 (0xc8), sym1=50 (0x32), followed by payload bits 0 then 1.
+    // Total 3 + 8 + 8 + 2 = 21 bits LSB-first:
+    // bits 0..2 = 0b111, bits 3..10 = 200, bits 11..18 = 50, bit 19 = 0, bit 20 = 1.
+    const val1: u32 = 0b111 | (@as(u32, 200) << 3) | (@as(u32, 50) << 11) | (0 << 19) | (1 << 20);
+    const bytes1 = [_]u8{ @truncate(val1), @truncate(val1 >> 8), @truncate(val1 >> 16) };
+    var br1 = BitReader.init(&bytes1);
+    var t1 = try readTree(a, &br1, 256);
+    defer t1.deinit(a);
+    try std.testing.expect(!t1.is_single);
+    try std.testing.expectEqual(@as(u16, 50), try t1.readSymbol(&br1)); // bit 0 -> min(200, 50)
+    try std.testing.expectEqual(@as(u16, 200), try t1.readSymbol(&br1)); // bit 1 -> max(200, 50)
+
+    // Duplicate simple 2-symbol code: sym0=42, sym1=42 -> must collapse to 0-bit single-symbol tree.
+    const val2: u32 = 0b111 | (@as(u32, 42) << 3) | (@as(u32, 42) << 11) | (1 << 19);
+    const bytes2 = [_]u8{ @truncate(val2), @truncate(val2 >> 8), @truncate(val2 >> 16) };
+    var br2 = BitReader.init(&bytes2);
+    var t2 = try readTree(a, &br2, 256);
+    defer t2.deinit(a);
+    try std.testing.expect(t2.is_single);
+    const before_bits = br2.remainingBits();
+    try std.testing.expectEqual(@as(u16, 42), try t2.readSymbol(&br2));
+    try std.testing.expectEqual(before_bits, br2.remainingBits());
 }

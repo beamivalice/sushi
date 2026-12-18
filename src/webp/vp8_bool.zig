@@ -10,10 +10,7 @@ pub const BoolDecoder = struct {
     value: u32,
     bit_count: u8,
     overread_bytes: u32,
-
-    /// Maximum zero-padded tail bytes tolerated while draining the arithmetic coder
-    /// at the end of a partition (2 prefetch bytes + trailing flush margin).
-    pub const max_overread_bytes: u32 = 4;
+    eof: bool = false,
 
     pub fn init(data: []const u8) BoolDecoder {
         if (data.len >= 2) {
@@ -47,15 +44,21 @@ pub const BoolDecoder = struct {
     }
 
     pub inline fn isTruncated(self: *const BoolDecoder) bool {
-        return self.overread_bytes > max_overread_bytes;
+        return self.eof;
     }
 
     pub inline fn checkOk(self: *const BoolDecoder) limits.Error!void {
-        if (self.overread_bytes > max_overread_bytes) return error.Truncated;
+        if (self.eof) return error.Truncated;
     }
 
     /// Decode a single boolean with probability `prob / 256` of being `false` (0).
     pub inline fn readBool(self: *BoolDecoder, prob: u8) bool {
+        // Exact libwebp VP8BitReader EOF semantics: the 8-bit comparison window
+        // (top byte of `value`) must consist entirely of real bytes from `buf`.
+        if (self.overread_bytes > 1 or (self.overread_bytes == 1 and self.bit_count > 0)) {
+            self.eof = true;
+        }
+
         const split: u32 = 1 + (((self.range - 1) * @as(u32, prob)) >> 8);
         const big_split: u32 = split << 8;
 

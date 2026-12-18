@@ -251,8 +251,8 @@ test "webp embedded regression fixtures match libwebp bit-exact SHA-256 on RGB a
             .h = 12,
             .has_alpha = true,
             .is_animated = true,
-            .rgb_sha256 = "c1420e1a596f689903e14a6b43ff23f8ea17973df0102a725a4da184ec3ba99c",
-            .rgba_sha256 = "07d65da24f6c58d41b254043ef19ae0f4915ce2d21a0f93ae7c0ffbd5c239a32",
+            .rgb_sha256 = "62a91f85f4f8fdfb3001e7ea840eef669334509b2aa04da83adbe0f44ca87e7f",
+            .rgba_sha256 = "4f1c3d7787a77abfcc194c989e123f2fd37b80d4793bdde2989dbf8d75bb83f8",
         },
         .{
             .bytes = &fixture_anim_vp8_noblend,
@@ -260,8 +260,8 @@ test "webp embedded regression fixtures match libwebp bit-exact SHA-256 on RGB a
             .h = 12,
             .has_alpha = true,
             .is_animated = true,
-            .rgb_sha256 = "5c30ca10aebb6627e21d746436c5d0b6a4bcc0cf1ca013cfbfd6c09cc6b83a5f",
-            .rgba_sha256 = "fbb062a74887ef2b4e90c0d3e80d7970dd70c4fc8184fcd2cb3dbbc6a51c44fd",
+            .rgb_sha256 = "50f22575a7b54e386ccea418caec2a93d27622116a204476764db483ffe39a99",
+            .rgba_sha256 = "3946a773f05bf74fdc9ff096d37d51dbd8ac5aa10f143cfe1c6b0429e08e880c",
         },
         .{
             .bytes = &fixture_vp8x_exif,
@@ -384,7 +384,7 @@ test "webp adversarial fuzz: truncations, bit flips, oversized headers, and corr
     std.mem.writeInt(u32, ff_vp8[4..8], 56, .little);
     @memcpy(ff_vp8[8..16], "WEBPVP8 ");
     std.mem.writeInt(u32, ff_vp8[16..20], 44, .little);
-    ff_vp8[20] = 0x20; // keyframe, version 0, first_part_size = 17
+    ff_vp8[20] = 0x30; // keyframe, version 0, show_frame 1, first_part_size = 17
     ff_vp8[21] = 0x02;
     ff_vp8[22] = 0x00;
     ff_vp8[23] = 0x9d;

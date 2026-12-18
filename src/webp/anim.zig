@@ -15,9 +15,9 @@ pub const Vp8DecodeFn = *const fn (
 ) limits.Error!limits.Dims;
 
 /// Decodes the first `ANMF` frame of an animated WebP container onto the canvas in `out`,
-/// filling the canvas with the `ANIM` background color and compositing the frame at
-/// `(frame_x, frame_y, frame_w, frame_h)` using either overwrite (`no_blend`) or
-/// Porter-Duff source-over alpha blending.
+/// clearing the Frame-0 canvas to transparent black `(0, 0, 0, 0)` (matching `libwebp`
+/// `WebPAnimDecoder` and macOS ImageIO, treating `ANIM.bgcolor` as a viewer hint per
+/// RFC 9649 §2.7.1) and placing the frame at `(frame_x, frame_y, frame_w, frame_h)`.
 pub fn decodeFirstFrame(
     allocator: std.mem.Allocator,
     container: riff.Container,
@@ -37,8 +37,6 @@ pub fn decodeFirstFrame(
     const frame_y_u64: u64 = @as(u64, limits.readU24LE(anmf[3..6])) * 2;
     const frame_w_u64: u64 = @as(u64, limits.readU24LE(anmf[6..9])) + 1;
     const frame_h_u64: u64 = @as(u64, limits.readU24LE(anmf[9..12])) + 1;
-    const flags: u8 = anmf[15];
-    const no_blend: bool = (flags & 0x02) != 0;
 
     if (frame_x_u64 + frame_w_u64 > @as(u64, canvas_w)) return error.CorruptBitstream;
     if (frame_y_u64 + frame_h_u64 > @as(u64, canvas_h)) return error.CorruptBitstream;
@@ -67,13 +65,13 @@ pub fn decodeFirstFrame(
         pos = if ((chunk_size & 1) != 0 and payload_end < anmf.len) payload_end + 1 else payload_end;
 
         if (std.mem.eql(u8, fourcc, "ALPH")) {
-            if (alph_chunk != null) return error.InvalidHeader;
+            if (alph_chunk != null or vp8_chunk != null or vp8l_chunk != null) return error.InvalidHeader;
             alph_chunk = payload;
         } else if (std.mem.eql(u8, fourcc, "VP8 ")) {
             if (vp8_chunk != null or vp8l_chunk != null) return error.InvalidHeader;
             vp8_chunk = payload;
         } else if (std.mem.eql(u8, fourcc, "VP8L")) {
-            if (vp8_chunk != null or vp8l_chunk != null) return error.InvalidHeader;
+            if (vp8_chunk != null or vp8l_chunk != null or alph_chunk != null) return error.InvalidHeader;
             vp8l_chunk = payload;
         }
     }
@@ -81,13 +79,20 @@ pub fn decodeFirstFrame(
     if (vp8_chunk == null and vp8l_chunk == null) return error.InvalidHeader;
     if (vp8l_chunk != null and alph_chunk != null) return error.InvalidHeader;
 
+    // Validate embedded frame header dimensions before allocating or invoking sub-decoders.
+    if (vp8l_chunk) |chunk| {
+        const hdr = try vp8l.parseHeader(chunk);
+        if (hdr.width != fw or hdr.height != fh) return error.CorruptBitstream;
+    } else if (vp8_chunk) |chunk| {
+        const hdr = try riff.parseVp8KeyHeader(chunk);
+        if (hdr.width != fw or hdr.height != fh) return error.CorruptBitstream;
+    }
+
     // Decode frame pixels into a temporary RGBA buffer.
     const frame_rgba = try allocator.alloc(u8, frame_rgba_len);
     defer allocator.free(frame_rgba);
 
     const decoded_dims: limits.Dims = if (vp8l_chunk) |chunk| blk: {
-        const hdr = try vp8l.parseHeader(chunk);
-        if (hdr.width != fw or hdr.height != fh) return error.CorruptBitstream;
         break :blk try vp8l.decode(allocator, chunk, frame_rgba, .rgba);
     } else if (vp8_chunk) |chunk| blk: {
         if (alph_chunk) |achunk| {
@@ -102,36 +107,14 @@ pub fn decodeFirstFrame(
         return error.CorruptBitstream;
     }
 
-    // Extract ANIM background color (BGRA little-endian: byte0=B, byte1=G, byte2=R, byte3=A).
-    const bg = container.anim_bg_bgra;
-    const bg_b: u8 = @truncate(bg);
-    const bg_g: u8 = @truncate(bg >> 8);
-    const bg_r: u8 = @truncate(bg >> 16);
-    const bg_a: u8 = @truncate(bg >> 24);
+    // Clear Frame-0 canvas to transparent black (0, 0, 0, 0) matching libwebp WebPAnimDecoder
+    // and macOS ImageIO (ANIM.bgcolor is a viewer-only canvas hint per RFC 9649 §2.7.1).
+    @memset(out[0..out_needed], 0);
 
-    // Fill canvas with background color.
+    // Place first frame onto the transparent canvas at (fx, fy).
+    // For Frame 0 over transparent (0,0,0,0), WebPAnimDecoder copies frame pixels directly
+    // regardless of the blend bit.
     const ch = fmt.channels();
-    const total_canvas_px: usize = @as(usize, canvas_w) * @as(usize, canvas_h);
-    if (fmt == .rgb) {
-        var i: usize = 0;
-        while (i < total_canvas_px) : (i += 1) {
-            const off = i * 3;
-            out[off + 0] = bg_r;
-            out[off + 1] = bg_g;
-            out[off + 2] = bg_b;
-        }
-    } else {
-        var i: usize = 0;
-        while (i < total_canvas_px) : (i += 1) {
-            const off = i * 4;
-            out[off + 0] = bg_r;
-            out[off + 1] = bg_g;
-            out[off + 2] = bg_b;
-            out[off + 3] = bg_a;
-        }
-    }
-
-    // Place / composite first frame onto canvas at (fx, fy).
     const cw: usize = canvas_w;
     const fw_usize: usize = fw;
     const fh_usize: usize = fh;
@@ -143,33 +126,10 @@ pub fn decodeFirstFrame(
             const s_off = (src_row_px + col) * 4;
             const d_off = (dst_row_px + col) * ch;
 
-            const sr = frame_rgba[s_off + 0];
-            const sg = frame_rgba[s_off + 1];
-            const sb = frame_rgba[s_off + 2];
-            const sa = frame_rgba[s_off + 3];
-
-            if (no_blend or sa == 255) {
-                out[d_off + 0] = sr;
-                out[d_off + 1] = sg;
-                out[d_off + 2] = sb;
-                if (fmt == .rgba) out[d_off + 3] = sa;
-            } else if (sa == 0) {
-                // Keep canvas background pixel untouched.
-            } else {
-                // Exact Porter-Duff source-over onto canvas background (bg_r, bg_g, bg_b, bg_a).
-                const sa32: u32 = sa;
-                const da32: u32 = bg_a;
-                const inv_sa: u32 = 255 - sa32;
-                const out_a_255: u32 = sa32 * 255 + da32 * inv_sa;
-                const out_a: u8 = @intCast((out_a_255 + 127) / 255);
-                const out_r: u8 = @intCast((@as(u32, sr) * sa32 * 255 + @as(u32, bg_r) * da32 * inv_sa + out_a_255 / 2) / out_a_255);
-                const out_g: u8 = @intCast((@as(u32, sg) * sa32 * 255 + @as(u32, bg_g) * da32 * inv_sa + out_a_255 / 2) / out_a_255);
-                const out_b: u8 = @intCast((@as(u32, sb) * sa32 * 255 + @as(u32, bg_b) * da32 * inv_sa + out_a_255 / 2) / out_a_255);
-                out[d_off + 0] = out_r;
-                out[d_off + 1] = out_g;
-                out[d_off + 2] = out_b;
-                if (fmt == .rgba) out[d_off + 3] = out_a;
-            }
+            out[d_off + 0] = frame_rgba[s_off + 0];
+            out[d_off + 1] = frame_rgba[s_off + 1];
+            out[d_off + 2] = frame_rgba[s_off + 2];
+            if (fmt == .rgba) out[d_off + 3] = frame_rgba[s_off + 3];
         }
     }
 }
@@ -204,18 +164,18 @@ test {
     _ = @import("vp8l_transforms.zig");
 }
 
-test "decodeFirstFrame composites offset VP8+ALPH frame onto ANIM background and checks bounds" {
+test "decodeFirstFrame clears Frame-0 canvas to transparent black and checks bounds" {
     const a = std.testing.allocator;
 
     // Build an ANMF chunk: frame_x = 2 (stored as 1), frame_y = 2 (stored as 1),
-    // frame_w = 2 (stored as 1), frame_h = 2 (stored as 1), blend = 0 (source-over).
-    // Sub-chunks: ALPH (5B raw none, padded to 6B) + VP8 (4B dummy for stub).
-    var anmf: [16 + 8 + 6 + 8 + 4]u8 = @splat(0);
+    // frame_w = 2 (stored as 1), frame_h = 2 (stored as 1), blend = 0.
+    // Sub-chunks: ALPH (5B raw none, padded to 6B) + VP8 (10B valid 2x2 keyframe header).
+    var anmf: [16 + 8 + 6 + 8 + 10]u8 = @splat(0);
     anmf[0] = 1; // x = 2
     anmf[3] = 1; // y = 2
     anmf[6] = 1; // w = 2
     anmf[9] = 1; // h = 2
-    anmf[15] = 0; // blend enabled (Porter-Duff source-over)
+    anmf[15] = 0; // blend enabled
     @memcpy(anmf[16..20], "ALPH");
     std.mem.writeInt(u32, anmf[20..24], 5, .little);
     anmf[24] = 0x00; // raw, no filter
@@ -225,9 +185,15 @@ test "decodeFirstFrame composites offset VP8+ALPH frame onto ANIM background and
     anmf[28] = 255; // opaque
     anmf[29] = 0; // odd pad
     @memcpy(anmf[30..34], "VP8 ");
-    std.mem.writeInt(u32, anmf[34..38], 4, .little);
+    std.mem.writeInt(u32, anmf[34..38], 10, .little);
+    anmf[38] = 0x30; // keyframe, version=0, show_frame=1
+    anmf[41] = 0x9d;
+    anmf[42] = 0x01;
+    anmf[43] = 0x2a;
+    std.mem.writeInt(u16, anmf[44..46], 2, .little);
+    std.mem.writeInt(u16, anmf[46..48], 2, .little);
 
-    // Canvas 4x4, ANIM bg BGRA = (B=10, G=20, R=30, A=255) = 0xff1e140a
+    // Canvas 4x4, ANIM bg BGRA = (B=10, G=20, R=30, A=255) — viewer hint only; Frame-0 canvas is (0,0,0,0).
     const container = riff.Container{
         .info = .{ .width = 4, .height = 4, .has_alpha = true, .is_animated = true, .format = .vp8x },
         .anim_bg_bgra = 0xff1e140a,
@@ -237,18 +203,17 @@ test "decodeFirstFrame composites offset VP8+ALPH frame onto ANIM background and
     var out: [4 * 4 * 4]u8 = undefined;
     try decodeFirstFrame(a, container, &out, .rgba, stubVp8Decode);
 
-    // (0,0) should be ANIM background (R=30, G=20, B=10, A=255).
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 30, 20, 10, 255 }, out[0..4]);
+    // (0,0) outside frame is transparent black (0, 0, 0, 0) matching libwebp WebPAnimDecoder.
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0 }, out[0..4]);
     // (2,2) -> frame(0,0) alpha=255 -> (200, 40, 20, 255).
     const off_2_2 = (2 * 4 + 2) * 4;
     try std.testing.expectEqualSlices(u8, &[_]u8{ 200, 40, 20, 255 }, out[off_2_2 .. off_2_2 + 4]);
-    // (3,2) -> frame(1,0) alpha=0 -> background preserved (30, 20, 10, 255).
+    // (3,2) -> frame(1,0) alpha=0 -> (200, 40, 20, 0).
     const off_3_2 = (2 * 4 + 3) * 4;
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 30, 20, 10, 255 }, out[off_3_2 .. off_3_2 + 4]);
-    // (2,3) -> frame(0,1) alpha=128 blended onto opaque bg (30, 20, 10, 255).
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 200, 40, 20, 0 }, out[off_3_2 .. off_3_2 + 4]);
+    // (2,3) -> frame(0,1) alpha=128 -> (200, 40, 20, 128).
     const off_2_3 = (3 * 4 + 2) * 4;
-    try std.testing.expectEqual(@as(u8, 255), out[off_2_3 + 3]);
-    try std.testing.expectEqual(@as(u8, 115), out[off_2_3 + 0]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 200, 40, 20, 128 }, out[off_2_3 .. off_2_3 + 4]);
 
     // Out-of-bounds ANMF rect (canvas 3x3 < 2+2) must be rejected cleanly.
     const oob_container = riff.Container{
@@ -257,4 +222,34 @@ test "decodeFirstFrame composites offset VP8+ALPH frame onto ANIM background and
         .first_anmf = &anmf,
     };
     try std.testing.expectError(error.CorruptBitstream, decodeFirstFrame(a, oob_container, &out, .rgba, stubVp8Decode));
+
+    // ANMF with VP8 header dimensions (16x12) mismatching ANMF (2x2) returns CorruptBitstream, not BufferTooSmall.
+    var bad_dims = anmf;
+    std.mem.writeInt(u16, bad_dims[44..46], 16, .little);
+    std.mem.writeInt(u16, bad_dims[46..48], 12, .little);
+    const bad_dims_container = riff.Container{
+        .info = .{ .width = 4, .height = 4, .has_alpha = true, .is_animated = true, .format = .vp8x },
+        .first_anmf = &bad_dims,
+    };
+    try std.testing.expectError(error.CorruptBitstream, decodeFirstFrame(a, bad_dims_container, &out, .rgba, stubVp8Decode));
+
+    // ANMF with ALPH appearing after VP8 must be rejected with InvalidHeader.
+    var bad_order: [16 + 8 + 10 + 8 + 6]u8 = @splat(0);
+    bad_order[6] = 1; // w = 2
+    bad_order[9] = 1; // h = 2
+    @memcpy(bad_order[16..20], "VP8 ");
+    std.mem.writeInt(u32, bad_order[20..24], 10, .little);
+    bad_order[24] = 0x30;
+    bad_order[27] = 0x9d;
+    bad_order[28] = 0x01;
+    bad_order[29] = 0x2a;
+    std.mem.writeInt(u16, bad_order[30..32], 2, .little);
+    std.mem.writeInt(u16, bad_order[32..34], 2, .little);
+    @memcpy(bad_order[34..38], "ALPH");
+    std.mem.writeInt(u32, bad_order[38..42], 5, .little);
+    const bad_order_container = riff.Container{
+        .info = .{ .width = 4, .height = 4, .has_alpha = true, .is_animated = true, .format = .vp8x },
+        .first_anmf = &bad_order,
+    };
+    try std.testing.expectError(error.InvalidHeader, decodeFirstFrame(a, bad_order_container, &out, .rgba, stubVp8Decode));
 }

@@ -325,7 +325,6 @@ fn computeKeyframeParams(
             level += seg.lf_levels[mb.segment_id];
         }
     }
-    level = std.math.clamp(level, 0, 63);
 
     if (lf.delta_enabled) {
         // Keyframes always use reference frame 0 (INTRA / CURRENT_FRAME).
@@ -373,8 +372,8 @@ pub fn filterFrame(
     lf: LoopFilterConfig,
     seg: SegmentFilterConfig,
 ) void {
-    // Fast skip only when frame level == 0 AND no segment/delta can raise it above 0.
-    if (lf.level == 0 and !seg.enabled and !lf.delta_enabled) return;
+    // RFC 6386 §9.4/§15.1: frame-level filter_level == 0 unconditionally disables loop filtering.
+    if (lf.level == 0) return;
 
     for (0..mb_h) |mb_y| {
         const y0 = mb_y * 16;

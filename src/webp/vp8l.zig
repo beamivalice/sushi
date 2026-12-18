@@ -10,6 +10,8 @@ const kNumLiteralCodes: usize = 256;
 const kNumLengthCodes: usize = 24;
 const kNumDistanceCodes: usize = 40;
 const kMaxHuffmanGroups: usize = 65536;
+const kMaxTotalHuffmanTableEntries: usize = 4 * 1024 * 1024; // 16 MiB cap across retained groups
+const kUnusedGroup: u16 = std.math.maxInt(u16);
 
 /// Exact 120-entry 2D distance map `(dx, dy)` per RFC 9649 §3.4.2.
 /// `dist = dy * width + dx`, clamped to `>= 1`.
@@ -44,6 +46,14 @@ const HuffmanGroup = struct {
         self.blue.deinit(allocator);
         self.alpha.deinit(allocator);
         self.dist.deinit(allocator);
+    }
+
+    fn tableEntries(self: *const HuffmanGroup) usize {
+        return self.green.table.len +
+            self.red.table.len +
+            self.blue.table.len +
+            self.alpha.table.len +
+            self.dist.table.len;
     }
 
     fn read(allocator: std.mem.Allocator, br: *huff.BitReader, cache_size: usize) limits.Error!HuffmanGroup {
@@ -286,7 +296,10 @@ fn decodeImageDataInto(
     var huff_w: u32 = 0;
     var huff_image: []u32 = &.{};
     defer if (huff_image.len > 0) allocator.free(huff_image);
-    var num_groups: usize = 1;
+    var num_stream_groups: usize = 1;
+    var used_groups: usize = 1;
+    var group_map: []u16 = &.{};
+    defer if (group_map.len > 0) allocator.free(group_map);
 
     if (is_top_level and (try br.readBits(1)) == 1) {
         huff_bits = @intCast((try br.readBits(3)) + 2);
@@ -294,27 +307,78 @@ fn decodeImageDataInto(
         const huff_h = xform.subSampleSize(height, huff_bits);
         huff_image = try decodeSubImage(allocator, br, huff_w, huff_h);
 
+        var used_bits: [kMaxHuffmanGroups / 64]u64 = @splat(0);
         var max_idx: u32 = 0;
+        used_groups = 0;
         for (huff_image) |px| {
-            const idx = (px >> 8) & 0xffff;
-            if (idx > max_idx) max_idx = idx;
+            const raw_idx: u32 = (px >> 8) & 0xffff;
+            if (raw_idx > max_idx) max_idx = raw_idx;
+            const word: usize = raw_idx >> 6;
+            const bit: u64 = @as(u64, 1) << @as(u6, @intCast(raw_idx & 63));
+            if ((used_bits[word] & bit) == 0) {
+                used_bits[word] |= bit;
+                used_groups += 1;
+            }
         }
-        num_groups = @as(usize, max_idx) + 1;
-        if (num_groups > kMaxHuffmanGroups) return error.CorruptBitstream;
+        num_stream_groups = @as(usize, max_idx) + 1;
+        if (num_stream_groups > kMaxHuffmanGroups) return error.CorruptBitstream;
         // Each Huffman group requires at least 5 trees * 4 bits = 20 bits in the stream.
-        if (@as(u64, num_groups) * 20 > br.remainingBits()) return error.Truncated;
+        if (@as(u64, num_stream_groups) * 20 > br.remainingBits()) return error.Truncated;
+
+        if (used_groups == num_stream_groups) {
+            // Identity mapping: every group in 0..num_stream_groups-1 is referenced.
+            for (huff_image) |*px| {
+                px.* = (px.* >> 8) & 0xffff;
+            }
+        } else {
+            // Compact referenced group indices to 0..used_groups-1 (< 65535), leaving kUnusedGroup free.
+            group_map = try allocator.alloc(u16, num_stream_groups);
+            @memset(group_map, kUnusedGroup);
+            var next_dense: u16 = 0;
+            for (huff_image) |*px| {
+                const raw_idx: usize = (px.* >> 8) & 0xffff;
+                if (group_map[raw_idx] == kUnusedGroup) {
+                    group_map[raw_idx] = next_dense;
+                    next_dense += 1;
+                }
+                px.* = group_map[raw_idx];
+            }
+            std.debug.assert(next_dense == used_groups);
+        }
     }
 
-    const groups = try allocator.alloc(HuffmanGroup, num_groups);
-    var built_groups: usize = 0;
+    const groups = try allocator.alloc(HuffmanGroup, used_groups);
+    @memset(groups, .{});
     defer {
-        for (groups[0..built_groups]) |*g| g.deinit(allocator);
+        for (groups) |*g| g.deinit(allocator);
         allocator.free(groups);
     }
 
-    for (0..num_groups) |gi| {
-        groups[gi] = try HuffmanGroup.read(allocator, br, color_cache.len);
-        built_groups += 1;
+    var total_table_entries: usize = 0;
+    for (0..num_stream_groups) |gi| {
+        var g = try HuffmanGroup.read(allocator, br, color_cache.len);
+        const dense_opt: ?usize = if (group_map.len == 0)
+            gi
+        else if (group_map[gi] != kUnusedGroup)
+            group_map[gi]
+        else
+            null;
+
+        if (dense_opt) |dense_idx| {
+            const entries = g.tableEntries();
+            if (entries > kMaxTotalHuffmanTableEntries - total_table_entries) {
+                g.deinit(allocator);
+                return error.CorruptBitstream;
+            }
+            total_table_entries += entries;
+            groups[dense_idx] = g;
+        } else {
+            g.deinit(allocator);
+        }
+    }
+    if (group_map.len > 0) {
+        allocator.free(group_map);
+        group_map = &.{};
     }
 
     // Decode pixel stream (literals, LZ77 backward refs, color cache hits).
@@ -331,8 +395,7 @@ fn decodeImageDataInto(
     while (pos < total) {
         if (use_meta and (x & tile_mask) == 0) {
             const tile_idx: usize = @as(usize, y >> huff_bits) * @as(usize, huff_w) + @as(usize, x >> huff_bits);
-            const g_idx: usize = (huff_image[tile_idx] >> 8) & 0xffff;
-            group = &groups[g_idx];
+            group = &groups[huff_image[tile_idx]];
         }
 
         const sym = try group.green.readSymbol(br);
@@ -393,8 +456,7 @@ fn decodeImageDataInto(
                 y = @intCast(pos / w_usize);
                 x = @intCast(pos % w_usize);
                 const tile_idx: usize = @as(usize, y >> huff_bits) * @as(usize, huff_w) + @as(usize, x >> huff_bits);
-                const g_idx: usize = (huff_image[tile_idx] >> 8) & 0xffff;
-                group = &groups[g_idx];
+                group = &groups[huff_image[tile_idx]];
             } else {
                 x = @intCast(pos % w_usize);
                 y = @intCast(pos / w_usize);
@@ -447,4 +509,128 @@ test "decode rejects corrupt cache_bits, duplicate transforms, and bad LZ77 refs
     // Duplicate Subtract-Green transform (type 2 twice):
     // has_xform(1), type=2(10), has_xform(1), type=2(10) -> bits: 1, 0, 1, 1, 0, 1 = 0b101101 = 0x2d
     try std.testing.expectError(error.CorruptBitstream, decode(a, &[_]u8{ 0x2f, 0, 0, 0, 0, 0x2d, 0x00 }, &out, .rgba));
+}
+
+test "decode compacts Meta-Huffman groups and bounds peak heap on 1x1 8192-group stream" {
+    const a = std.testing.allocator;
+    const BitWriter = struct {
+        out: std.ArrayListUnmanaged(u8) = .empty,
+        bits: u64 = 0,
+        nbits: u7 = 0,
+
+        fn write(self: *@This(), alloc: std.mem.Allocator, val: u32, n: u6) !void {
+            const mask: u64 = if (n == 0) 0 else (@as(u64, 1) << n) - 1;
+            self.bits |= (@as(u64, val) & mask) << @as(u6, @intCast(self.nbits));
+            self.nbits += n;
+            while (self.nbits >= 8) {
+                try self.out.append(alloc, @truncate(self.bits));
+                self.bits >>= 8;
+                self.nbits -= 8;
+            }
+        }
+        fn writeSimple1(self: *@This(), alloc: std.mem.Allocator, sym: u8) !void {
+            try self.write(alloc, 1, 1);
+            try self.write(alloc, 0, 1);
+            if (sym <= 1) {
+                try self.write(alloc, 0, 1);
+                try self.write(alloc, sym, 1);
+            } else {
+                try self.write(alloc, 1, 1);
+                try self.write(alloc, sym, 8);
+            }
+        }
+        fn writeDepth15(self: *@This(), alloc: std.mem.Allocator) !void {
+            try self.write(alloc, 0, 1);
+            try self.write(alloc, 15, 4);
+            for (huff.code_length_code_order) |sym| {
+                const l: u32 = if (sym >= 1 and sym <= 14) 4 else if (sym == 15) 3 else 0;
+                try self.write(alloc, l, 3);
+            }
+            try self.write(alloc, 1, 1);
+            try self.write(alloc, 1, 3);
+            try self.write(alloc, 14, 4);
+            for (1..15) |sym| {
+                const x: u32 = @intCast(sym + 1);
+                const r = ((x & 1) << 3) | ((x & 2) << 1) | ((x & 4) >> 1) | ((x & 8) >> 3);
+                try self.write(alloc, r, 4);
+            }
+            try self.write(alloc, 0, 3);
+            try self.write(alloc, 0, 3);
+        }
+        fn finish(self: *@This(), alloc: std.mem.Allocator) ![]u8 {
+            if (self.nbits > 0) {
+                try self.out.append(alloc, @truncate(self.bits));
+                self.bits = 0;
+                self.nbits = 0;
+            }
+            return self.out.toOwnedSlice(alloc);
+        }
+    };
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        live: usize = 0,
+        peak: usize = 0,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = cAlloc, .resize = cResize, .remap = cRemap, .free = cFree } };
+        }
+        fn cAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live += len;
+            if (self.live > self.peak) self.peak = self.live;
+            return p;
+        }
+        fn cResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.live = self.live - memory.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return true;
+        }
+        fn cRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.live = self.live - memory.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return p;
+        }
+        fn cFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.live -= memory.len;
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const num_groups: u32 = 8192;
+    const max_idx: u32 = num_groups - 1;
+    var bw = BitWriter{};
+    defer bw.out.deinit(a);
+    try bw.write(a, 0, 1); // no transforms
+    try bw.write(a, 0, 1); // no cache
+    try bw.write(a, 1, 1); // use_meta
+    try bw.write(a, 0, 3); // huff_bits = 2 -> 1x1 huff_image
+    try bw.write(a, 0, 1); // huff_image no cache
+    try bw.writeSimple1(a, @truncate(max_idx & 0xff));
+    try bw.writeSimple1(a, @truncate((max_idx >> 8) & 0xff));
+    try bw.writeSimple1(a, 0);
+    try bw.writeSimple1(a, 255);
+    try bw.writeSimple1(a, 0);
+    for (0..num_groups - 1) |_| {
+        for (0..5) |_| try bw.writeDepth15(a);
+    }
+    for (0..5) |_| try bw.writeSimple1(a, 0);
+
+    const body = try bw.finish(a);
+    defer a.free(body);
+    const chunk = try a.alloc(u8, 5 + body.len);
+    defer a.free(chunk);
+    chunk[0] = 0x2f;
+    std.mem.writeInt(u32, chunk[1..5], 0, .little); // 1x1
+    @memcpy(chunk[5..], body);
+
+    var ca = CountingAllocator{ .child = a };
+    var out: [4]u8 = undefined;
+    _ = try decode(ca.allocator(), chunk, &out, .rgba);
+    try std.testing.expectEqual(@as(usize, 0), ca.live);
+    try std.testing.expect(ca.peak < 64 * 1024);
 }

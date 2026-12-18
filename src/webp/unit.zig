@@ -13,12 +13,14 @@ fn webpGetInfo(
     out_w: *u32,
     out_h: *u32,
     out_has_alpha: *bool,
+    out_can_have_alpha: *bool,
 ) callconv(.c) bool {
     if (data_len == 0) return false;
     const info = root.getInfo(data_ptr[0..data_len]) catch return false;
     out_w.* = info.width;
     out_h.* = info.height;
     out_has_alpha.* = info.has_alpha;
+    out_can_have_alpha.* = info.has_alpha or info.format != .vp8;
     return true;
 }
 
