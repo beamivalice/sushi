@@ -1882,13 +1882,12 @@ pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
 
     const small_m_limit: c_int = if (wi.is_g1) 8 else 4;
     if (rows <= small_m_limit or !nax_gate.verifyQmmNaxAvailable()) {
+        const x_rot = try rotateA16Rows(s, x2);
+        defer _ = mlx.mlx_array_free(x_rot);
         const y2 = if (wi.is_g1)
-            try gemvG1W6A16(s, x2, w, sc, wi, rows, dt, true)
-        else blk: {
-            const x_rot = try rotateA16Rows(s, x2);
-            defer _ = mlx.mlx_array_free(x_rot);
-            break :blk try gemvW6A16(s, x_rot, w, sc, wi, rows, dt);
-        };
+            try gemvG1W6A16(s, x_rot, w, sc, wi, rows, dt, false)
+        else
+            try gemvW6A16(s, x_rot, w, sc, wi, rows, dt);
         return try reshapeToLeading(s, y2, xsh, wi.n);
     }
 

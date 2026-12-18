@@ -97,6 +97,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
             return error.Mistral5UnsupportedMtp;
     }
     config.mistral5 = c;
+    config.mistral5.?.applyRuntimeFlags(trunk.Trunk.mtp_head_kv_quant_flag);
     config.model_type = model_types[0];
     config.weight_prefix = "";
     config.addEosToken(2);

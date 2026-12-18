@@ -12,8 +12,10 @@ const Ctx = trunk.ForwardCtx;
 pub const Hooks = struct {
     pub const Draft = mtp.Draft;
     pub const row_grammar = @import("../text/row_grammar.zig");
-    pub const max_verify_rows = mtp.max_rows;
-    pub const copy_narrow = mtp.depth;
+    pub const max_verify_rows: u8 = mtp.max_rows;
+    pub const copy_narrow: usize = mtp.depth;
+    pub const meter_env: [:0]const u8 = "SUSHI_MISTRAL5_MTP_STAGE_TIMES";
+    pub const meter_tag: []const u8 = "[m5-mtp-stage]";
     pub const diag_env = mtp.diag_env;
     pub const stageBlock = mtp.stageBlock;
 
@@ -22,8 +24,12 @@ pub const Hooks = struct {
         return true;
     }
 
-    pub fn copyArm(_: *Trunk) ?dr.CopyArm {
-        return null;
+    pub fn copyArm(xfm: *Trunk) ?dr.CopyArm {
+        if (!widthExact(xfm)) return null;
+        return .{ .exact_rows = max_verify_rows, .block = mtp.depth };
+    }
+    pub fn drafterWindow(xfm: *Trunk) usize {
+        return if (model.of(xfm)) |m| m.config.max_pos else |_| dr.default_drafter_window;
     }
     pub fn vocab(xfm: *Trunk) usize {
         return xfm.config.vocab_size;
@@ -41,7 +47,9 @@ pub const Hooks = struct {
         return draftMeasured(xfm, ctx, t1, null, null);
     }
 
-    pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, _: ?*dr.RoundMeter) !Draft {
+    pub const stochasticDraftEnabled = mtp.stochasticDraftEnabled;
+
+    pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, meter: ?*dr.RoundMeter) !Draft {
         const m = try model.of(xfm);
         const r = m.request(ctx);
         if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
@@ -49,7 +57,51 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-        return mtp.draft(m, r, t1, limit orelse mtp.depth);
+        const block = try mtp.draft(m, r, t1, limit orelse mtp.depth);
+        if (meter) |timer| timer.mark(.stage);
+        return block;
+    }
+
+    pub fn draftMeasuredSampled(
+        xfm: *Trunk,
+        ctx: *Ctx,
+        t1: u32,
+        limit: ?u32,
+        sampling: sampler.SamplingParams,
+        round_root: u64,
+        draw_base: u64,
+        meter: ?*dr.RoundMeter,
+    ) !Draft {
+        const m = try model.of(xfm);
+        const r = m.request(ctx);
+        if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
+        const scope = api.enter(m.s);
+        defer scope.end();
+        const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
+        defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+        const block = try mtp.draftSampled(m, r, t1, limit orelse mtp.depth, sampling, round_root, draw_base);
+        if (meter) |timer| timer.mark(.stage);
+        return block;
+    }
+
+    pub fn setPlainKeepHidden(xfm: *Trunk, keep: bool) bool {
+        const m = model.of(xfm) catch return true;
+        const prev = m.plain_keep_hidden;
+        m.plain_keep_hidden = keep;
+        return prev;
+    }
+
+    pub fn verifyPlain(xfm: *Trunk, ctx: *Ctx, id: u32) !api.Arr {
+        const m = try model.of(xfm);
+        const r = m.request(ctx);
+        if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
+        const scope = api.enter(m.s);
+        defer scope.end();
+        const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
+        defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+        const logits = try m.verifyPlain(r, id);
+        ctx.cache.step = r.cache.pos;
+        return logits;
     }
 
     pub fn verify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !api.Arr {
@@ -109,4 +161,26 @@ test "mistral5 greedy verification keeps adaptive widths through seven rows" {
         .min_rows = 1,
         .max_rows = Hooks.max_verify_rows,
     }, false, exact));
+}
+
+test "mistral5 copy arm and stage meter follow the verify contract" {
+    var xfm: Trunk = undefined;
+    const arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+    try std.testing.expectEqual(mtp.max_rows, arm.exact_rows);
+    try std.testing.expectEqual(mtp.depth, arm.block);
+    try std.testing.expectEqual(mtp.depth, Hooks.copy_narrow);
+    const cfg = rounds.meterConfig();
+    try std.testing.expectEqualStrings("SUSHI_MISTRAL5_MTP_STAGE_TIMES", cfg.stage_env.?);
+    try std.testing.expectEqualStrings("[m5-mtp-stage]", cfg.stage_tag);
+}
+
+test "mistral5 drafter window uses the loaded context limit" {
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    try std.testing.expectEqual(dr.default_drafter_window, Hooks.drafterWindow(&xfm));
+    var m: model.Model = undefined;
+    m.config = std.mem.zeroes(@TypeOf(m.config));
+    m.config.max_pos = 8192;
+    xfm.arch_state.mistral5.model = &m;
+    try std.testing.expectEqual(8192, Hooks.drafterWindow(&xfm));
 }

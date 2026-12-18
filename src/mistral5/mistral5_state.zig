@@ -91,6 +91,20 @@ pub const Dsa = struct {
     kv: Arr = api.none,
     index: Arr = api.none,
 
+    // Draft and prefix restore address absolute positions, including skipped priming rows.
+    pub fn clearRows(self: *Dsa, start: usize, end: usize) !void {
+        if (start == end) return;
+        const scalar = try api.zeros(&.{1}, .uint8);
+        defer api.free(scalar);
+        for ([_]Arr{ self.kv, self.index }) |a| {
+            const dst = try model_mod.rows(a, start, end);
+            defer api.free(dst);
+            const zero = api.core_mod.handle(try api.ops_mod.broadcastTo(api.core_mod.of(scalar), api.getShape(dst)));
+            defer api.free(zero);
+            try api.copyInto(dst, zero);
+        }
+    }
+
     fn deinit(self: *Dsa) void {
         api.free(self.kv);
         api.free(self.index);
@@ -237,9 +251,11 @@ pub const Cache = struct {
         out.pos = self.pos;
         const n = self.pos;
         if (n != 0) {
-            for (out.dsaSlice(), self.dsaConst()) |*dst, *src| {
-                try model_mod.copyRows(dst.kv, src.kv, n);
-                try model_mod.copyRows(dst.index, src.index, n);
+            for (out.dsaSlice(), self.dsaConst(), 0..) |*dst, *src, i| {
+                const committed = if (i == self.spec.dsa_count) n - 1 else n;
+                if (committed == 0) continue;
+                try model_mod.copyRows(dst.kv, src.kv, committed);
+                try model_mod.copyRows(dst.index, src.index, committed);
             }
         }
         return out;

@@ -1,4 +1,4 @@
-//! One threadgroup shares four tokens of Q, K and gates across 16 state rows.
+//! One threadgroup shares eight tokens of Q, K and gates across 16 state rows.
 const api = @import("../tensor/api.zig");
 const custom = @import("../tensor/metallib_custom.zig");
 const step = @import("mistral5_gdp.zig").specs[1];
@@ -17,17 +17,17 @@ pub const specs = [_]custom.KernelSpec{.{
     \\const size_t ch = size_t(HEADS) * 704, out_dim = size_t(HEADS) * 64;
     \\const size_t h_cnt = size_t(HEADS);
     \\const uint T = uint(z_shape[0]);
-    \\threadgroup float4 q_s[4][32];
-    \\threadgroup float4 k_s[4][3][32];
-    \\threadgroup float dec_s[4], beta_s[4][3];
+    \\threadgroup float4 q_s[8][32];
+    \\threadgroup float4 k_s[8][3][32];
+    \\threadgroup float dec_s[8], beta_s[8][3];
     \\float4 s;
     \\for (uint j=0; j<4; ++j) s[j] = COLD ? 0.f : state[size_t(i)*128+lane*4+j];
     \\const float rate = -metal::precise::exp(alog[head]);
-    \\for (uint t0=0; t0<T; t0+=4) {
-    \\  const uint tb = min(4u, T-t0);
-    \\  // Each SIMD group copies one contiguous Q or K vector.
-    \\  if (tid<tb*128) {
-    \\    const uint dt = tid/128, plane = (tid/32)%4;
+    \\for (uint t0=0; t0<T; t0+=8) {
+    \\  const uint tb = min(8u, T-t0);
+    \\  // Each SIMD group copies one contiguous Q or K vector per pass.
+    \\  for (uint slot=tid; slot<tb*128; slot+=512) {
+    \\    const uint dt = slot/128, plane = (slot/32)%4;
     \\    const size_t base = size_t(t0+dt)*ch;
     \\    const size_t offset = plane == 0 ? head*128 : q_dim + (head*3+plane-1)*128;
     \\    const float4 vec = *reinterpret_cast<const device float4*>(z+base+offset+lane*4);

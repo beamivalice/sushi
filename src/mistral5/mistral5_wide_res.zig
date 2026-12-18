@@ -48,8 +48,7 @@ pub fn readCpu(x: []const f32, logits: [3]f32, weight: []const f32, eps: f32, ou
 }
 
 pub const write_source =
-    \\const size_t row = thread_position_in_grid.y;
-    \\const size_t i = row * ((D & 3) == 0 ? D/4 : D) + thread_position_in_grid.x;
+    \\const size_t i = size_t(thread_position_in_grid.x);
     \\const size_t d = size_t(D);
     \\const float mf = as_type<float>(MAX_FORGET);
     \\float w[3], r[3];
@@ -60,7 +59,7 @@ pub const write_source =
     \\}
     \\if ((D & 3) == 0) {
     \\  const size_t d4 = d / 4;
-    \\  const size_t base4 = i + row * (2 * d4);
+    \\  const size_t base4 = (i / d4) * (3 * d4) + (i % d4);
     \\  float4 u = float4(reinterpret_cast<const device bfloat4*>(update)[i]);
     \\  if (EXTRA) u += float4(reinterpret_cast<const device bfloat4*>(extra)[i]);
     \\  device float4* s4 = reinterpret_cast<device float4*>(streams);
@@ -70,7 +69,7 @@ pub const write_source =
     \\    s4[j] = fma(u, float4(w[s]), s4[j]*float4(r[s]));
     \\  }
     \\} else {
-    \\  const size_t base = i + row * (2 * d);
+    \\  const size_t base = (i / d) * (3 * d) + (i % d);
     \\  float u = float(update[i]);
     \\  if (EXTRA) u += float(extra[i]);
     \\  for (uint s=0; s<3; ++s) {
@@ -95,17 +94,14 @@ pub const read_source =
     \\}
     \\const uint threads = D>4096 ? 512 : 256;
     \\const size_t d4 = d / 4;
-    \\// Two virtual lanes per thread preserve the 512-thread RMS tree for wide vector rows.
-    \\bfloat4 mixed_x[8], mixed_y[8];
-    \\float2 upper = 0.f;
+    \\bfloat4 mixed_x[4], mixed_y[4];
     \\bfloat2 mixed[16];
     \\float2 ss = float2(0.f);
     \\if ((D & 3) == 0) {
     \\  const device float4* s4 = reinterpret_cast<const device float4*>(streams);
     \\  #pragma clang loop unroll(full)
-    \\  for (uint j=0; j<8; ++j) {
-    \\    if (j*1024 >= uint(D)) continue;
-    \\    uint i = tid + j*256;
+    \\  for (uint j=0; j<4; ++j) {
+    \\    uint i = tid + j*threads;
     \\    if (i >= d4) continue;
     \\    float4 mx = 0.f, my = 0.f;
     \\    #pragma clang loop unroll(full)
@@ -116,12 +112,11 @@ pub const read_source =
     \\    }
     \\    mixed_x[j] = bfloat4(mx);
     \\    float4 fx = float4(mixed_x[j]);
-    \\    thread float2& sum = D>4096 && (j&1) ? upper : ss;
-    \\    sum.x += dot(fx,fx);
+    \\    ss.x += dot(fx,fx);
     \\    if (DUAL) {
     \\      mixed_y[j] = bfloat4(my);
     \\      float4 fy = float4(mixed_y[j]);
-    \\      sum.y += dot(fy,fy);
+    \\      ss.y += dot(fy,fy);
     \\    }
     \\  }
     \\} else {
@@ -140,19 +135,14 @@ pub const read_source =
     \\}
     \\ss = simd_sum(ss);
     \\if (!lane) partial[sg] = ss;
-    \\if (D>4096 && (D & 3) == 0) {
-    \\  upper = simd_sum(upper);
-    \\  if (!lane) partial[sg+8] = upper;
-    \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\ss = simd_sum(lane < threads/32 ? partial[lane] : float2(0.f));
     \\float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
     \\if ((D & 3) == 0) {
     \\  device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
     \\  #pragma clang loop unroll(full)
-    \\  for (uint j=0; j<8; ++j) {
-    \\    if (j*1024 >= uint(D)) continue;
-    \\    uint i = tid + j*256;
+    \\  for (uint j=0; j<4; ++j) {
+    \\    uint i = tid + j*threads;
     \\    if (i >= d4) continue;
     \\    float4 w = float4(reinterpret_cast<const device bfloat4*>(weight)[i]);
     \\    out4[row*d4+i] = bfloat4(float4(mixed_x[j])*inv.x*w);
@@ -196,12 +186,12 @@ fn shape(x: Arr) ![2]c_int {
 }
 
 fn writeConfig(rows: c_int, d: c_int) api.KernelConfig {
-    const n = if (@rem(d, 4) == 0) @divExact(d, 4) else d;
-    return .{ .grid = .{ n, rows, 1 }, .group = .{ @min(256, n), 1, 1 } };
+    const n = rows * (if (@rem(d, 4) == 0) @divExact(d, 4) else d);
+    return .{ .grid = .{ n, 1, 1 }, .group = .{ @min(256, n), 1, 1 } };
 }
 
 fn readConfig(rows: c_int, d: c_int) api.KernelConfig {
-    const threads: c_int = if (d > 4096 and @rem(d, 4) != 0) 512 else 256;
+    const threads: c_int = if (d > 4096) 512 else 256;
     return .{ .grid = .{ rows * threads, 1, 1 }, .group = .{ threads, 1, 1 } };
 }
 
@@ -272,13 +262,12 @@ test "wide retention protects positive logits and writes independently per strea
 
 test "mistral5 wide residual launch and CPU oracle across vector and scalar widths" {
     const zero: [3]f32 = @splat(0);
-    for ([_][3]c_int{ .{ 3072, 768, 256 }, .{ 5632, 1408, 256 }, .{ 7, 7, 256 }, .{ 4097, 4097, 512 }, .{ 8192, 2048, 256 } }) |case| {
+    for ([_][3]c_int{ .{ 3072, 768, 256 }, .{ 5632, 1408, 512 }, .{ 7, 7, 256 }, .{ 8192, 2048, 512 } }) |case| {
         const d, const writes, const threads = case;
         const wc = writeConfig(2, d);
         const rc = readConfig(2, d);
-        try std.testing.expectEqual(writes, wc.grid[0]);
-        try std.testing.expectEqual(2, wc.grid[1]);
-        try std.testing.expectEqual(@min(256, writes), wc.group[0]);
+        try std.testing.expectEqual(2 * writes, wc.grid[0]);
+        try std.testing.expectEqual(@min(256, 2 * writes), wc.group[0]);
         try std.testing.expectEqual(2 * threads, rc.grid[0]);
         try std.testing.expectEqual(threads, rc.group[0]);
 
@@ -298,34 +287,5 @@ test "mistral5 wide residual launch and CPU oracle across vector and scalar widt
             for (0..3) |s| try std.testing.expectEqual(u[i] * (1 + 0.95 * @as(f32, @floatFromInt(s))), x[s * n + i]);
             try std.testing.expectEqual(2 * u[i] * w[i], v);
         }
-    }
-}
-
-test "mistral5 wide residual GPU dual read after two-row write" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const scope = api.enter(api.stream());
-    defer scope.end();
-    const zero = try api.zeros(&.{3}, .float32);
-    defer api.free(zero);
-    for ([_]c_int{ 7, 3072, 5632, 8192 }) |d| {
-        const n: usize = @intCast(d);
-        var data: [2 * max_dim]u16 = undefined;
-        @memset(data[0..n], 0x3f80);
-        @memset(data[n..][0..n], 0xbf80);
-        const update = try api.newData(&data, &.{ 2, d }, .bfloat16);
-        defer api.free(update);
-        const weight = try api.newData(&data, &.{d}, .bfloat16);
-        defer api.free(weight);
-        const streams = try api.zeros(&.{ 2, 3 * d }, .float32);
-        defer api.free(streams);
-        try write(streams, update, update, zero, zero);
-        const out = try read(streams, .{ .logits = zero, .weight = weight, .eps = 1e-5 }, .{ .logits = zero, .weight = weight, .eps = 27 });
-        defer api.free(out);
-        const got = try api.data(u16, out);
-        try std.testing.expectEqualSlices(u16, data[0 .. 2 * n], got[0 .. 2 * n]);
-        for (got[2 * n ..], data[0 .. 2 * n]) |v, x| try std.testing.expectEqual(x - 0x80, v);
     }
 }

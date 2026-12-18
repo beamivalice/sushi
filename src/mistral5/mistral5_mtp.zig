@@ -41,31 +41,63 @@ pub fn stageBlock(_: *const Trunk) u32 {
 
 const shortlist = @import("mistral5_shortlist.zig");
 const Pick = shortlist.Pick;
+const sampler = @import("../sampler.zig");
+const spec = @import("../spec_commit.zig");
+pub const early_stop_cum_p: f32 = 0.15;
+
+const Sample = struct {
+    sampling: sampler.SamplingParams,
+    suppress: ?[]const bool,
+    root: u64,
+    base: u64,
+
+    fn pick(self: *const Sample, allocator: std.mem.Allocator, row: []const f32, i: usize) !Pick {
+        var q = try spec.FilteredRow.init(allocator, row, self.suppress, self.sampling);
+        defer q.deinit(allocator);
+        const u = spec.drawUniform(self.root, self.base +% i, spec.DRAFT_DRAW_SALT);
+        const id = q.sample(row, self.suppress, u);
+        const p = std.math.clamp(q.probOf(row, self.suppress, id), 1e-12, 1 - 1e-12);
+        return .{ .id = id, .conf = @floatCast(std.math.clamp(@log(p / (1 - p)), -12, 12)) };
+    }
+};
 
 pub const Draft = struct {
     allocator: std.mem.Allocator,
     ids: []u32,
     conf: []f32,
+    logits: []f32 = &.{},
 
     pub fn deinit(self: *Draft) void {
         self.allocator.free(self.ids);
         self.allocator.free(self.conf);
+        self.allocator.free(self.logits);
     }
 };
 
-fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: usize) !Draft {
+fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: usize, vocab: usize, early_stop: bool) !Draft {
     const n: usize = @min(limit, depth);
-    const ids = try allocator.alloc(u32, n + 1);
-    errdefer allocator.free(ids);
-    const conf = try allocator.alloc(f32, n);
-    errdefer allocator.free(conf);
+    var ids: [max_rows]u32 = undefined;
+    var conf: [depth]f32 = undefined;
+    var logits = try allocator.alloc(f32, n * vocab);
+    errdefer allocator.free(logits);
     ids[0] = pending;
-    for (conf, 0..) |*c, i| {
-        const pick = try session.step(ids[i]);
-        ids[i + 1] = pick.id;
-        c.* = pick.conf;
+    var cum_p: f32 = 1;
+    var k: usize = 0;
+    for (0..n) |i| {
+        const pick = try session.step(ids[i], logits[i * vocab ..][0..vocab], i);
+        k = i + 1;
+        ids[k] = pick.id;
+        conf[i] = pick.conf;
+        if (early_stop and k < n) {
+            const p = 1 / (1 + @exp(-pick.conf));
+            cum_p *= p;
+            if (cum_p < early_stop_cum_p or (i >= 1 and p < 0.20)) break;
+        }
     }
-    return .{ .allocator = allocator, .ids = ids, .conf = conf };
+    if (k < n and vocab != 0) logits = try allocator.realloc(logits, k * vocab);
+    const tokens = try allocator.dupe(u32, ids[0 .. k + 1]);
+    errdefer allocator.free(tokens);
+    return .{ .allocator = allocator, .ids = tokens, .conf = try allocator.dupe(f32, conf[0..k]), .logits = logits };
 }
 
 /// When `shortcut_moe_pre_norm` is present (Nano), the routed branch reads the pre-attention projection;
@@ -94,41 +126,71 @@ const Session = struct {
     req: *Request,
     pos: usize,
     hidden: Arr,
+    sample: ?Sample,
 
-    fn step(self: *Session, id: u32) !Pick {
+    fn step(self: *Session, id: u32, row: []f32, i: usize) !Pick {
         const emb = try self.m.embed(&.{id});
         defer api.free(emb);
         const h = try predict(self.m, self.req, self.pos, emb, self.hidden);
         api.free(self.hidden);
         self.hidden = h;
         self.pos += 1;
+        if (self.sample) |sample| {
+            const scores = try self.m.lmHead(h);
+            defer api.free(scores);
+            @memcpy(row, try api.hostResult(f32, scores, null));
+            return sample.pick(self.m.allocator, row, i);
+        }
         return shortlist.pickDraft(self.m, h);
     }
 };
 
 /// Drafts only overwrite the uncommitted tail. Target replay replaces those KV rows.
 pub fn draft(m: *Model, req: *Request, pending: u32, limit: usize) !Draft {
+    return run(m, req, pending, limit, null);
+}
+
+pub fn stochasticDraftEnabled() bool {
+    return true;
+}
+
+pub fn draftSampled(m: *Model, req: *Request, pending: u32, limit: usize, sampling: sampler.SamplingParams, round_root: u64, draw_base: u64) !Draft {
+    if (!spec.stochasticSpecEligible(sampling)) return draft(m, req, pending, limit);
+    return run(m, req, pending, limit, .{
+        .sampling = sampling,
+        .suppress = if (sampling.suppress_mask) |mask| try api.hostResult(bool, mask, null) else null,
+        .root = round_root,
+        .base = draw_base,
+    });
+}
+
+fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample) !Draft {
     if (!m.mtp_enabled or req.cache.pos == 0 or req.hidden.ctx == null) return error.Mistral5MissingHistory;
     try req.reserve(@min(req.limit, req.cache.pos + @min(depth, limit) + 1));
-    var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden) };
+    var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample };
     defer api.free(session.hidden);
-    return chain(m.allocator, &session, pending, @min(limit, req.cache.capacity -| (req.cache.pos + 1)));
+    const cap = @min(limit, req.cache.capacity -| (req.cache.pos + 1));
+    const early_stop = switch (drafterDiag()) {
+        .rows, .sweep => false,
+        .off, .log => true,
+    };
+    return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, early_stop);
 }
 
 test "mistral5 draft feeds each chosen token and the previous hidden back through one layer" {
     const Probe = struct {
         hidden: u32 = 1,
-        fn step(self: *@This(), id: u32) !Pick {
+        fn step(self: *@This(), id: u32, _: []f32, _: usize) !Pick {
             self.hidden += id;
             return .{ .id = self.hidden + 1, .conf = 0.5 };
         }
     };
     var probe: Probe = .{};
-    var d = try chain(std.testing.allocator, &probe, 3, 7);
+    var d = try chain(std.testing.allocator, &probe, 3, 7, 0, false);
     defer d.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 3, 5, 10, 20, 40, 80, 160 }, d.ids);
     try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 }, d.conf);
-    var short = try chain(std.testing.allocator, &probe, 1, 1);
+    var short = try chain(std.testing.allocator, &probe, 1, 1, 0, true);
     defer short.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 1, 161 }, short.ids);
 }
@@ -154,4 +216,53 @@ test "mistral5 draft confidence uses the selected support and lowest token on ti
 
 test "mistral5 draft Gaussian 4096 x 3072 coarse2 bucket recall exceeds 99 percent" {
     try shortlist.checkRecall();
+}
+
+test "mistral5 draft chain stops on cumulative confidence and preserves confident depth" {
+    const Probe = struct {
+        p: f32,
+        calls: usize = 0,
+        fn step(self: *@This(), id: u32, _: []f32, _: usize) !Pick {
+            self.calls += 1;
+            return .{ .id = id + 1, .conf = @log(self.p / (1 - self.p)) };
+        }
+    };
+    for ([_]f32{ 0.93, 0.45, 0.25, 0.1 }, [_]usize{ 6, 3, 2, 1 }) |p, k| {
+        var probe: Probe = .{ .p = p };
+        var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+        defer d.deinit();
+        try std.testing.expectEqual(k, probe.calls);
+        try std.testing.expectEqual(k, d.conf.len);
+        try std.testing.expectEqual(k + 1, d.ids.len);
+        try std.testing.expectEqual(7 + k, d.ids[k]);
+    }
+}
+
+test "mistral5 draft chain keeps sampled rows paired through a stop and forced width" {
+    const Probe = struct {
+        sample: Sample,
+        fn step(self: *@This(), id: u32, row: []f32, i: usize) !Pick {
+            @memset(row, 0);
+            row[3] = @floatFromInt(id + 10);
+            return self.sample.pick(std.testing.allocator, row, i);
+        }
+    };
+    var probe: Probe = .{ .sample = .{
+        .sampling = .{ .temperature = 0.8 },
+        .suppress = &.{ false, false, false, true },
+        .root = 91,
+        .base = 17,
+    } };
+    for ([_]bool{ true, false }, [_]usize{ 2, 6 }) |stop, k| {
+        var d = try chain(std.testing.allocator, &probe, 7, depth, 4, stop);
+        defer d.deinit();
+        try std.testing.expectEqual(k * 4, d.logits.len);
+        try std.testing.expectEqual(k + 1, d.ids.len);
+        for (0..k) |i| {
+            const row = d.logits[i * 4 ..][0..4];
+            try std.testing.expectEqual(@as(f32, @floatFromInt(d.ids[i] + 10)), row[3]);
+            try std.testing.expectEqual(try spec.sampleFromLogits(std.testing.allocator, row, probe.sample.suppress, probe.sample.sampling, 91, 17 + i), d.ids[i + 1]);
+            try std.testing.expectApproxEqAbs(-@log(@as(f32, 2)), d.conf[i], 1e-6);
+        }
+    }
 }

@@ -275,6 +275,11 @@ pub const Config = struct {
     num_moe_blocks: u32 = 0,
     num_dense_blocks: u32 = 0,
 
+    pub fn applyRuntimeFlags(self: *Config, mtp_head_kv_quant: bool) void {
+        if (!mtp_head_kv_quant) return;
+        if (self.mtp) |*head| head.dsa.fp8_kv_cache = true;
+    }
+
     pub fn layerSlice(self: *const Config) []const LayerSpec {
         return self.layers_buf[0..self.n_blocks];
     }
@@ -652,4 +657,23 @@ test "mistral5 pack defaults and version gate preserve raw Nano quantization" {
         defer a.free(bad);
         try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
     }
+}
+
+test "mistral5 MTP KV quantization follows the pack unless enabled" {
+    const bill = @import("mistral5_bill.zig");
+    const Spec = @import("mistral5_state.zig").Spec;
+    var c = try Config.parseParamsJson(testing.allocator, fixture);
+    defer c.deinit(testing.allocator);
+    c.applyRuntimeFlags(false);
+    try testing.expect(!c.mtp.?.dsa.fp8_kv_cache);
+    try testing.expectEqual(1156, bill.drafterBytesPerToken(&c));
+    c.applyRuntimeFlags(true);
+    try testing.expect(c.mtp.?.dsa.fp8_kv_cache);
+    try testing.expectEqual(528, Spec.fromConfig(&c).kvWidth(c.num_dsa_blocks));
+    try testing.expectEqual(660, bill.drafterBytesPerToken(&c));
+    c.applyRuntimeFlags(false);
+    try testing.expect(c.mtp.?.dsa.fp8_kv_cache);
+    c.mtp = null;
+    c.applyRuntimeFlags(true);
+    try testing.expect(c.mtp == null);
 }

@@ -5,7 +5,7 @@ const DsaConfig = cfg.DsaConfig;
 
 const ModelConfig = @import("../model.zig").ModelConfig;
 pub const Terms = @import("../billing/ledger.zig").RequestTerms;
-pub const max_verify_rows: u64 = 4;
+pub const max_verify_rows: u64 = @import("mistral5_drafter.zig").Hooks.max_verify_rows;
 
 /// FP8 rows carry one f32 scale per 128 elements, independently for K, V and the index key.
 fn rowBytes(width: u64) u64 {
@@ -184,7 +184,9 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     try std.testing.expectEqual(5280, base.per_token);
     try std.testing.expectEqual(6436, spec.per_token);
     try std.testing.expectEqual(spec.fixed + 4096 + 7 * 6436, spec.at(7));
-    try std.testing.expect(spec.fixed >= base.fixed + gdpStateBytes(&c));
+    const hidden = @as(u64, c.dim) * @sizeOf(f32);
+    const rollback = 8 * gdpStateBytes(&c) + 6 * spec.per_token + 8 * hidden;
+    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, 7) + 7 * hidden + rollback, spec.fixed);
     c.mtp = null;
     try std.testing.expectEqualDeep(base, ledgerTermsForWithMtp(&c, 8, 32, 0, true));
 }

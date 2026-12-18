@@ -13,12 +13,16 @@ const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
 const Mode = enum { last, all, hidden };
 
+const verify_max = @max(12, mtp.max_rows);
+const prime_tail_max = 512;
+
 const Verify = struct {
     mark_pos: usize,
     gdp_cold: [state.max_gdp]bool = @splat(false),
     hidden: Arr,
-    ids: [mtp.max_rows]u32 = undefined,
+    ids: [verify_max]u32 = undefined,
     n: usize,
+    emb_seq: Arr = api.none,
     hidden_seq: Arr = api.none,
     gdp_state_seq: [state.max_gdp]Arr = @splat(api.none),
     gdp_hist_seq: [state.max_gdp]Arr = @splat(api.none),
@@ -61,6 +65,7 @@ pub const Request = struct {
     dim: u32 = 3072,
     cache: state.Cache = .{},
     hidden: Arr = api.none,
+    plain_keep_hidden: bool = true,
     verify: ?Verify = null,
     mtp_enabled: bool = false,
     limit: usize = 0,
@@ -76,7 +81,7 @@ pub const Request = struct {
     pub fn residentBytes(self: *const Request) u64 {
         var total = self.cache.residentBytes() + bytes(self.hidden);
         if (self.verify) |*v| {
-            total += bytes(v.hidden_seq);
+            total += bytes(v.hidden_seq) + bytes(v.emb_seq);
             if (v.hidden.ctx != null and (self.hidden.ctx == null or api.core_mod.storeKey(v.hidden) != api.core_mod.storeKey(self.hidden))) total += bytes(v.hidden);
             for (0..v.gdp_count) |i| total += bytes(v.gdp_state_seq[i]) + bytes(v.gdp_hist_seq[i]);
         }
@@ -110,6 +115,7 @@ pub const Request = struct {
     fn dropVerify(self: *Request) void {
         if (self.verify) |*v| {
             api.free(v.hidden);
+            api.free(v.emb_seq);
             api.free(v.hidden_seq);
             for (0..v.gdp_count) |i| v.clearSlot(i);
             self.verify = null;
@@ -130,7 +136,7 @@ pub const Request = struct {
 
     pub fn beginVerify(self: *Request, ids: []const u32) !void {
         if (self.verify != null) return error.Mistral5VerifyOpen;
-        if (ids.len == 0 or ids.len > mtp.max_rows) return error.SpecDecodeUnsupported;
+        if (ids.len == 0 or ids.len > verify_max) return error.SpecDecodeUnsupported;
         if (self.cache.pos + ids.len > self.limit) return error.Mistral5ContextExceeded;
         if (self.spec.gdp_count > state.max_gdp) return error.TensorShape;
         self.verify = .{
@@ -188,6 +194,7 @@ pub const Model = struct {
     weights: schema.ModelWeights,
     s: api.Stream,
     mtp_enabled: bool,
+    plain_keep_hidden: bool = true,
     own: Request,
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
@@ -266,18 +273,40 @@ pub const Model = struct {
         return api.launch1(try mlp.kernel(@import("metallib.zig").head), &.{ x, o.weight }, &cfg);
     }
 
-    /// At target position i, the head consumes (token[i], target_hidden[i-1]).
-    fn prime(self: *Model, r: *Request, emb: Arr, h: Arr, n: usize) !void {
-        const first: usize = @intFromBool(r.cache.pos == 0);
-        if (n > first) {
-            const e = try rows(emb, first, n);
-            defer api.free(e);
-            const prev = if (n > 1) try rows(h, 0, n - 1) else api.none;
-            defer api.free(prev);
-            const history = if (first != 0) try api.retain(prev) else if (n == 1) try api.retain(r.hidden) else try api.concat(&.{ r.hidden, prev }, 0);
-            defer api.free(history);
-            const y = try mtp.predict(self, r, r.cache.pos -| 1, e, history);
-            api.free(y);
+    pub fn setPlainKeepHidden(_: *Model, r: *Request, keep: bool) void {
+        r.plain_keep_hidden = keep;
+    }
+
+    pub fn forwardPlain(self: *Model, r: *Request, id: u32) !Arr {
+        if (r.verify != null) return error.Mistral5VerifyOpen;
+        return self.forward(r, &.{id}, null, .last);
+    }
+
+    // The shared round still calls finish(0). A plain step has already committed GDP.
+    pub fn verifyPlain(self: *Model, r: *Request, id: u32) !Arr {
+        const keep = r.plain_keep_hidden;
+        r.plain_keep_hidden = false;
+        defer r.plain_keep_hidden = keep;
+        const logits = try self.forwardPlain(r, id);
+        r.verify = .{ .mark_pos = r.cache.pos, .hidden = api.none, .n = 1 };
+        return logits;
+    }
+
+    /// At target position i, head row i-1 consumes (token[i], target_hidden[i-1]).
+    fn primeAt(self: *Model, r: *Request, base: usize, emb: Arr, h: Arr, n: usize, skip: usize, comptime predict: anytype) !void {
+        if (r.mtp_enabled) {
+            const first = @max(skip, @as(usize, @intFromBool(base == 0 or r.hidden.ctx == null)));
+            const pos = (base + first) -| 1;
+            try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
+            if (n > first) {
+                const e = try rows(emb, first, n);
+                defer api.free(e);
+                const prev = if (n > 1) try rows(h, first -| 1, n - 1) else api.none;
+                defer api.free(prev);
+                const history = if (first != 0) try api.retain(prev) else if (n == 1) try api.retain(r.hidden) else try api.concat(&.{ r.hidden, prev }, 0);
+                defer api.free(history);
+                api.free(try predict(self, r, pos, e, history));
+            }
         }
         const last = try rows(h, n - 1, n);
         defer api.free(last);
@@ -286,7 +315,28 @@ pub const Model = struct {
         r.hidden = saved;
     }
 
+    fn updateHistory(self: *Model, r: *Request, emb: Arr, h: Arr, n: usize, rest: usize, comptime predict: anytype) !void {
+        if (r.verify) |*v| {
+            if (r.mtp_enabled) v.emb_seq = try api.copyOwned(emb);
+            v.hidden_seq = try api.copyOwned(h);
+            v.recorded = true;
+        } else if (r.mtp_enabled) {
+            if (n == 1 and !(self.plain_keep_hidden and r.plain_keep_hidden)) {
+                try r.cache.dsa[r.spec.dsa_count].clearRows(r.cache.pos -| 1, r.cache.pos);
+                api.free(r.hidden);
+                r.hidden = api.none;
+                return;
+            }
+            const skip = n -| (prime_tail_max -| rest);
+            try self.primeAt(r, r.cache.pos, emb, h, n, skip, predict);
+        }
+    }
+
     pub fn forward(self: *Model, r: *Request, ids: []const u32, vision: ?media.VisionRows, mode: Mode) !Arr {
+        return self.forwardChunk(r, ids, vision, mode, 0);
+    }
+
+    fn forwardChunk(self: *Model, r: *Request, ids: []const u32, vision: ?media.VisionRows, mode: Mode, rest: usize) !Arr {
         if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
         try r.reserve(r.cache.pos + ids.len);
         const text_emb = try self.embed(ids);
@@ -299,11 +349,7 @@ pub const Model = struct {
         }
         const h = try fwd.forward(self, r, emb);
         defer api.free(h);
-        if (r.verify) |*v| {
-            v.hidden_seq = try api.copyOwned(h);
-            v.recorded = true;
-        }
-        if (self.mtp_enabled) try self.prime(r, emb, h, ids.len);
+        try self.updateHistory(r, emb, h, ids.len, rest, mtp.predict);
         try r.cache.advance(ids.len);
         const take = if (mode == .all) ids.len else 1;
         const selected = try rows(h, ids.len - take, ids.len);
@@ -316,28 +362,28 @@ pub const Model = struct {
 
     pub fn finishVerify(self: *Model, r: *Request, accepted: usize) !void {
         const v = if (r.verify) |*p| p else return error.Mistral5VerifyNotOpen;
-        const pos = try v.commitPos(accepted);
+        if (v.recorded) return self.finishRecorded(r, accepted, mtp.predict);
+        _ = try v.commitPos(accepted);
         if (accepted + 1 == v.n) return r.dropVerify();
-        if (v.recorded) {
-            const row = try rows(v.hidden_seq, accepted, accepted + 1);
-            defer api.free(row);
-            const saved = try api.copyOwned(row);
-            errdefer api.free(saved);
+        const ids = v.ids;
+        r.abortVerify();
+        const h = try self.forward(r, ids[0 .. accepted + 1], null, .hidden);
+        api.free(h);
+    }
+
+    fn finishRecorded(self: *Model, r: *Request, accepted: usize, comptime predict: anytype) !void {
+        const v = &r.verify.?;
+        const pos = try v.commitPos(accepted);
+        if (accepted + 1 != v.n) {
             for (r.cache.gdpSlice(), 0..) |*layer, slot| {
                 try restoreRow(3, layer.state, v.gdp_state_seq[slot], accepted + 1);
                 try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
                 layer.cold = false;
             }
-            // Both DSA caches are append-only. The next write replaces the rejected suffix.
-            r.cache.pos = pos;
-            api.free(r.hidden);
-            r.hidden = saved;
-            return r.dropVerify();
         }
-        const ids = v.ids;
-        r.abortVerify();
-        const h = try self.forward(r, ids[0 .. accepted + 1], null, .hidden);
-        api.free(h);
+        try self.primeAt(r, v.mark_pos, v.emb_seq, v.hidden_seq, accepted + 1, 0, predict);
+        r.cache.pos = pos;
+        r.dropVerify();
     }
 };
 
@@ -362,7 +408,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
         .total_rows = @intCast(@min(tokens.len, std.math.maxInt(u16))),
     });
     defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-    const out = try m.forward(r, tokens, vision, if (ctx.skip_lm_head) .hidden else .last);
+    const out = try m.forwardChunk(r, tokens, vision, if (ctx.skip_lm_head) .hidden else .last, ctx.prefill_rest);
     ctx.cache.step = r.cache.pos;
     if (vision != null) {
         ctx.vision_splice_offset += std.mem.count(u32, tokens, &.{vision_mod.image_id});
@@ -374,7 +420,7 @@ test "mistral5 refuses invalid verify widths and context overflow before allocat
     var r: Request = .{ .limit = 4, .mtp_enabled = true };
     defer r.deinit();
     try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{}));
-    try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&@as([mtp.max_rows + 1]u32, @splat(0))));
+    try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&@as([verify_max + 1]u32, @splat(0))));
     try std.testing.expectError(error.Mistral5ContextExceeded, r.reserve(5));
     r.limit = 1;
     try std.testing.expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
@@ -382,7 +428,7 @@ test "mistral5 refuses invalid verify widths and context overflow before allocat
 }
 
 test "mistral5 verify keeps the seed and exactly the accepted drafts" {
-    for (1..mtp.max_rows + 1) |n| {
+    for (1..verify_max + 1) |n| {
         var v: Verify = .{ .mark_pos = 17, .hidden = api.none, .n = n };
         try std.testing.expectError(error.SpecDecodeUnsupported, v.commitPos(n));
         try std.testing.expectError(error.SpecDecodeUnsupported, v.commitPos(std.math.maxInt(usize)));
@@ -521,4 +567,94 @@ test "mistral5 recorded verify abort handles cold, convolution-only and untouche
     try std.testing.expect(!layers[1].cold and layers[1].state.ctx == state_ctx);
     try std.testing.expectEqualSlices(f32, &history[0], try api.data(f32, layers[1].hist));
     try std.testing.expect(!layers[2].cold and layers[2].state.ctx == untouched);
+}
+
+test "mistral5 verify accepts widths through twelve" {
+    var r: Request = .{ .limit = 12 };
+    defer r.deinit();
+    try r.beginVerify(&@as([12]u32, @splat(1)));
+}
+
+// Store both inputs directly so a wrong shift, offset or rejected write is visible without weights.
+fn recordPairs(_: *Model, r: *Request, pos: usize, e: Arr, h: Arr) !Arr {
+    const slot = r.cache.dsaSlice()[0];
+    const n: usize = @intCast(api.getShape(e)[0]);
+    inline for (.{ slot.kv, slot.index }, .{ e, h }) |dst, src| {
+        const view = try rows(dst, pos, pos + n);
+        defer api.free(view);
+        try api.copyInto(view, src);
+    }
+    return api.none;
+}
+
+test "mistral5 deferred prime matches eager pairs and handover across verify widths" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    var m: Model = undefined;
+    var r: Request = .{ .limit = 14, .mtp_enabled = true, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    r.cache.spec = r.spec;
+    r.cache.mtp = true;
+    r.cache.capacity = r.limit;
+    const slot = &r.cache.dsa[0];
+    slot.kv = try api.zeros(&.{ 14, 1 }, .uint8);
+    slot.index = try api.zeros(&.{ 14, 1 }, .uint8);
+    const tokens = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const states = [_]u8{ 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 };
+    const e = try api.newData(&tokens, &.{ 12, 1 }, .uint8);
+    defer api.free(e);
+    const h = try api.newData(states[1..].ptr, &.{ 12, 1 }, .uint8);
+    defer api.free(h);
+    for (1..13) |n| {
+        for (0..n) |accepted| {
+            r.reset();
+            r.cache.pos = 2;
+            r.hidden = try api.newData(&states, &.{ 1, 1 }, .uint8);
+            const ids: [12]u32 = @splat(1);
+            try r.beginVerify(ids[0..n]);
+            const emb = try rows(e, 0, n);
+            defer api.free(emb);
+            const seq = try rows(h, 0, n);
+            defer api.free(seq);
+            try m.updateHistory(&r, emb, seq, n, 0, recordPairs);
+            try r.cache.advance(n);
+            try std.testing.expectEqual(states[0], (try api.data(u8, r.hidden))[0]);
+            try m.finishRecorded(&r, accepted, recordPairs);
+            const kept = accepted + 1;
+            try std.testing.expectEqual(2 + kept, r.position());
+            try std.testing.expectEqual(states[kept], (try api.data(u8, r.hidden))[0]);
+            try std.testing.expectEqualSlices(u8, tokens[0..kept], (try api.data(u8, slot.kv))[1..][0..kept]);
+            try std.testing.expectEqualSlices(u8, states[0..kept], (try api.data(u8, slot.index))[1..][0..kept]);
+            try std.testing.expectEqual(0, (try api.data(u8, slot.kv))[1 + kept]);
+            try slot.clearRows(1, 1 + kept);
+        }
+    }
+    r.cache.pos = 2;
+    _ = try recordPairs(&m, &r, 1, e, h);
+    try m.updateHistory(&r, e, h, 12, 509, recordPairs);
+    try std.testing.expectEqualSlices(u8, &@as([9]u8, @splat(0)), (try api.data(u8, slot.kv))[1..10]);
+    try std.testing.expectEqualSlices(u8, tokens[9..], (try api.data(u8, slot.kv))[10..13]);
+    try std.testing.expectEqualSlices(u8, states[9..12], (try api.data(u8, slot.index))[10..13]);
+    try m.updateHistory(&r, e, h, 12, 512, recordPairs);
+    try std.testing.expectEqualSlices(u8, &@as([12]u8, @splat(0)), (try api.data(u8, slot.index))[1..13]);
+    try std.testing.expectEqual(states[12], (try api.data(u8, r.hidden))[0]);
+    try r.beginVerify(&.{1});
+    try m.updateHistory(&r, e, h, 1, 0, recordPairs);
+    r.abortVerify();
+    try std.testing.expectEqual(0, (try api.data(u8, slot.kv))[1]);
+    try std.testing.expectEqual(states[12], (try api.data(u8, r.hidden))[0]);
+
+    m.setPlainKeepHidden(&r, false);
+    try m.updateHistory(&r, e, h, 1, 0, recordPairs);
+    try std.testing.expect(r.hidden.ctx == null);
+    try r.cache.advance(1);
+    m.setPlainKeepHidden(&r, true);
+    try m.updateHistory(&r, e, h, 1, 0, recordPairs);
+    try std.testing.expectEqual(states[1], (try api.data(u8, r.hidden))[0]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0 }, (try api.data(u8, slot.kv))[1..3]);
 }
