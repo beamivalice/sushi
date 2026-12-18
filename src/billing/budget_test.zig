@@ -1909,3 +1909,138 @@ test "plannedRamDefaultBeside: auto-ctx conc floor preserves single-request, exp
     const m_slot_64k = bills_policy.sessionBytesPerToken(&mcfg, m_kv) *| bills_ledger.AUTO_CONC_FLOOR_TOKENS +| bills_policy.slotRingBytes(&mcfg, m_kv);
     try testing.expect(m_wide > 8 *| m_slot_64k);
 }
+
+test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow spillover, sole-arena, and co-resident ledger)" {
+    try test_note.needArchs(&.{"qwen4"});
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const ledger_mod = @import("ledger.zig");
+    const bills = @import("root.zig");
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        settings_resolve.launch.prefill_chunk_min = saved_min;
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+    }
+    bills_server_state.server_config.max_context_size = 65_536;
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = 8192;
+
+    // 1. Non-aliasing arch (Qwen4 streamed with expert_borrow_bytes == 0): tailAliasesWideArena is false,
+    //    tailAliasedArenaBytes returns exact unaliased_arena, and preferred cap stays 4096.
+    var qcfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hidden_size = 2560,
+        .num_experts = 512,
+        .num_experts_per_tok = 8,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .expert_streaming = true,
+        .expert_cache_bytes = 24 * GiB,
+        .expert_borrow_bytes = 0,
+        .cooler = .{ .for_test = true },
+    };
+    try testing.expect(!bills_ledger.tailAliasesWideArena(&qcfg));
+    try testing.expectEqual(@as(u64, 7200 * MiB), bills_ledger.tailAliasedArenaBytes(&qcfg, 7200 * MiB, 1000 * MiB, 1000 * MiB));
+    var bbuf: [256]u8 = undefined;
+    const qbounds = bills_ledger.prefillChunkBounds(&bbuf, &qcfg).bounds;
+    try testing.expectEqual(@as(u32, 4096), bills_ledger.streamedPreferredChunkCapFor(&qcfg, qbounds));
+
+    // Resident load with borrow_bytes > 0 still never tail-aliases (`isStreamedExperts == false`).
+    var res_cfg = qcfg;
+    res_cfg.expert_resident = true;
+    res_cfg.expert_borrow_bytes = 12 * GiB;
+    try testing.expect(!bills_ledger.tailAliasesWideArena(&res_cfg));
+    try testing.expectEqual(@as(u64, 7200 * MiB), bills_ledger.tailAliasedArenaBytes(&res_cfg, 7200 * MiB, 1000 * MiB, 1000 * MiB));
+
+    // 2. Low-borrow spillover guard: when `7/8 * expert_borrow_bytes` is smaller than the wide arena,
+    //    `tailAliasedArenaBytes` bills the exact unaliased spillover (`unaliased - 7/8 * borrow`).
+    var low_cfg = qcfg;
+    low_cfg.expert_borrow_bytes = 4 * GiB; // 7/8 * 4 GiB = 3.5 GiB = 3584 MiB
+    try testing.expect(bills_ledger.tailAliasesWideArena(&low_cfg));
+    const low_net = bills_ledger.tailAliasedArenaBytes(&low_cfg, 7200 * MiB, 1000 * MiB, 1000 * MiB);
+    try testing.expectEqual(@as(u64, 7200 * MiB - 3584 * MiB), low_net);
+    // At base rung (512), unaliased == base_arena -> exact identity (`min_tenths` unchanged).
+    try testing.expectEqual(@as(u64, 1000 * MiB), bills_ledger.tailAliasedArenaBytes(&low_cfg, 1000 * MiB, 1000 * MiB, 1000 * MiB));
+
+    // 3. Static ledger co-residency & sole-arena guards in `chooseLedgerPrefillChunk`:
+    //    - sole ledger with `open_sole_arena = true` and sufficient `open_mount_room` admits 8192;
+    //    - `open_sole_arena = false` (another model owns the wide arena) disables tail-aliasing credit;
+    //    - `open_mount_room < 7200 MiB` enforces transient mount OOM safety;
+    //    - a second active ledger (`unseenBeside(l) > 0`) disables tail-aliasing credit.
+    var alias_cfg = qcfg;
+    alias_cfg.expert_borrow_bytes = 12 * GiB;
+    alias_cfg.prefix_cache.stamped = true;
+    alias_cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+        .ram = .{ .enabled = false, .bytes = 0, .source = .flag },
+    };
+    const MockArena = struct {
+        fn at(_: *anyopaque, chunk: u32) anyerror!u64 {
+            return switch (chunk) {
+                512 => 1000 * MiB,
+                1024 => 1452 * MiB,
+                2048 => 2109 * MiB,
+                4096 => 3748 * MiB,
+                8192 => 7200 * MiB,
+                else => 14_000 * MiB,
+            };
+        }
+        var tok: u8 = 0;
+        const iface: bills.ArenaAt = .{ .ctx = &tok, .at = at };
+    };
+    const kv = bills_policy.defaultKvBits(&alias_cfg);
+    const req_8k = bills_ledger.ledgerTermsAt(&alias_cfg, kv, 8192).?.at(65_536);
+    const eff_8k = bills_ledger.tailAliasedMeasuredArenaBytes(&alias_cfg, 7200 * MiB, 1000 * MiB);
+    // Pick room that fits tail-aliased 8192 (`eff_8k + req_8k`) and unaliased 2048, but NOT unaliased 8192 (`7200 MiB + req_8k`).
+    const room = @max(eff_8k + req_8k + 128 * MiB, 2109 * MiB + req_8k + 128 * MiB);
+    try testing.expect(room < 7200 * MiB + req_8k);
+
+    var l1: ledger_mod.Ledger = .{};
+    l1.setBudget(50 * GiB);
+    l1.open_sole_arena = true;
+    l1.open_mount_room = 10 * GiB;
+    defer l1.letGo();
+    alias_cfg.static_ledger = &l1;
+    defer alias_cfg.static_ledger = null;
+
+    // Sole ledger + generous mount_room -> 8192 admitted via tail-aliasing.
+    const p_sole = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_sole == .chunk);
+    try testing.expectEqual(@as(u32, 8192), p_sole.chunk);
+
+    // Tight `open_mount_room` (5 GiB < 7200 MiB) -> steps down to 4096 (3748 MiB <= 5 GiB).
+    l1.open_mount_room = 5 * GiB;
+    const p_mount = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_mount == .chunk);
+    try testing.expectEqual(@as(u32, 4096), p_mount.chunk);
+    l1.open_mount_room = 10 * GiB;
+
+    // `open_sole_arena = false` -> disables tail-aliasing credit, drops below 8192.
+    l1.open_sole_arena = false;
+    const p_shared = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_shared == .chunk);
+    try testing.expect(p_shared.chunk < 8192);
+    l1.open_sole_arena = true;
+
+    // Second live ledger (`unseenBeside(&l1) > 0`) -> disables tail-aliasing credit, drops below 8192.
+    var l2: ledger_mod.Ledger = .{};
+    l2.setBudget(20 * GiB);
+    l2.holdWhole(4 * GiB);
+    defer l2.letGo();
+    const p_beside = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_beside == .chunk);
+    try testing.expect(p_beside.chunk < 8192);
+}
