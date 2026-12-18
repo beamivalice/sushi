@@ -977,6 +977,79 @@ pub fn qsaScoreRowsPerChunkFused(n_idx: u64, nb: u64, rows: u64, fused: bool) u6
     return raw;
 }
 
+/// Pooled block counts `nb < nb_max` where `qsaSelectBlocks`'s row-chunked score sheet
+/// (`qsaScoreRowsPerChunkFused`) hits local sawtooth peaks that can exceed the deep `nb_max`
+/// probe whenever `nb_max` lands in a chunk-step trough (for example, at `reach = 786432` with
+/// `rows = 2048` and 256 MiB sheet budget, `nb_max = 196608` aligns `raw = 341` down to the
+/// 128-row `.h4` tile `256` -> 192 MiB sheet, whereas interior depths like `pos = 159744`
+/// (`nb = 40448`, `rows_per = 1536` -> 237 MiB) and `nb = 34952` (`rows_per = 1920` -> 256 MiB)
+/// ask significantly more scratch).
+///
+/// Emits up to 4 deduplicated interior `nb` values strictly below `nb_max`:
+/// 1. Unsplit ceiling (`rows_per == rows`, `parts.len == 1`, up to full sheet budget).
+/// 2. First split ceiling (largest `rows_per < rows`, maximizing `q_chunk` copy + `sorted[0]` + full sheet).
+/// 3. Multi-full-chunk ceiling (`rows_per <= rows / 2`, `>= 2` full chunks accumulating `parts` beside full sheet).
+/// 4. Deepest sawtooth tooth strictly below `nb_max` (just before `nb_max`'s step-down).
+pub fn qsaScorePeakBlocks(n_idx: u64, rows: u64, nb_max: u64, fused: bool, buf: *[4]u64) []const u64 {
+    const per_cell: u64 = if (fused) 4 else n_idx * 4;
+    if (per_cell == 0 or rows <= 16 or nb_max <= 1) return buf[0..0];
+    const cap_cells = qsaScoreSheetBudget() / per_cell;
+    if (cap_cells == 0) return buf[0..0];
+
+    // Below the unsplit ceiling `rows_per == rows` is constant, so sheet size grows monotonically
+    // up to `nb_max` (already probed at `reach - rows`).
+    const nb_unsplit = cap_cells / rows;
+    if (nb_max <= nb_unsplit) return buf[0..0];
+
+    const tile: u64 = @intCast(qsaScoreRowsPerTg(.h4, qsaScoreNsg(.h4)));
+    var len: usize = 0;
+    const push = struct {
+        fn add(out: *[4]u64, n: *usize, nb: u64, limit: u64) void {
+            if (nb == 0 or nb >= limit) return;
+            for (out[0..n.*]) |prev| if (prev == nb) return;
+            if (n.* < out.len) {
+                out[n.*] = nb;
+                n.* += 1;
+            }
+        }
+    }.add;
+
+    // 1. Unsplit ceiling (`rows_per == rows`).
+    push(buf, &len, nb_unsplit, nb_max);
+
+    // 2. First split plateau right endpoint (largest split `rows_per < rows`).
+    const nb_first_split = nb_unsplit + 1;
+    if (nb_first_split < nb_max) {
+        const k_hi = qsaScoreRowsPerChunkFused(n_idx, nb_first_split, rows, fused);
+        if (k_hi > 0 and k_hi < rows) {
+            push(buf, &len, cap_cells / k_hi, nb_max);
+        }
+    }
+
+    // 3. Multi-full-chunk plateau right endpoint (`rows_per <= rows / 2`, `>= 2` full chunks).
+    if (rows >= 32) {
+        const half = rows / 2;
+        const k_half: u64 = if (fused and half >= tile) (half / tile) * tile else half;
+        if (k_half >= 16 and k_half < rows) {
+            push(buf, &len, cap_cells / k_half, nb_max);
+        }
+    }
+
+    // 4. Deepest sawtooth tooth strictly below `nb_max` (just before `nb_max`'s step-down).
+    const k_max = qsaScoreRowsPerChunkFused(n_idx, nb_max, rows, fused);
+    if (k_max < rows) {
+        const k_prev: u64 = if (fused and k_max >= tile)
+            @min(rows, k_max + tile)
+        else
+            @min(rows, k_max + 1);
+        if (k_prev > 0) {
+            push(buf, &len, cap_cells / k_prev, nb_max);
+        }
+    }
+
+    return buf[0..len];
+}
+
 /// Prefill transient of the block-gathered QSA path for ONE live layer.
 /// Composed: matmul out + relu per head + scores + argpartition temps + selection.
 /// Fused: the [rows,nb] f32 sheet (×4 when the select kernel is off) + selection.
@@ -1100,6 +1173,11 @@ pub fn qsaScoreSimdKernelBuilt() bool {
 
 pub fn qsaScoreFusedEnabled() bool {
     return qsa_score_fused_override orelse true;
+}
+
+/// Pure config/env check (independent of runtime probe verdict) for envelope key hashing.
+pub fn qsaScoreFusedConfigured() bool {
+    return qsaScoreFusedEnabled() and qsaScoreTf32Enabled();
 }
 
 /// Separate per-side trials for NAX (`sushi_qsa_score`), narrow NAX decode (pure-SIMD warp arm
@@ -4332,6 +4410,65 @@ test "qsa score fused: chunked NAX sheets align down to the 128-row h4 tile" {
     try testing.expectEqual(@as(u64, 8192), qsaScoreRowsPerChunkFused(4, 4096, 8192, true));
     // The composed arm keeps its raw chunk: its sheet is per-head, not the fused one.
     try testing.expectEqual(qsaScoreRowsPerChunkFor(4 * 128_000 * 4, 8192), qsaScoreRowsPerChunkFused(4, 128_000, 8192, false));
+}
+
+test "1165 qsa score fused: qsaScorePeakBlocks brackets every sawtooth peak across 1..nb_max" {
+    const saved_sheet = qsa_score_sheet_mb_override;
+    defer qsa_score_sheet_mb_override = saved_sheet;
+    qsa_score_sheet_mb_override = 256;
+
+    // Exact issue #1165 geometry: rows=2048, reach=786432 (nb_max=196608), ratio=4, fused=true.
+    // At nb_max=196608, raw=341 aligns down to 256 -> 192 MiB sheet; at pos=159744 (kv=161792, nb=40448),
+    // rows_per=1536 -> 237 MiB (+45 MiB larger), and the sawtooth peaks reach 256 MiB.
+    const nb_786k: u64 = 786_432 / 4;
+    const nb_160k: u64 = (159_744 + 2048) / 4;
+    try testing.expectEqual(@as(u64, 256), qsaScoreRowsPerChunkFused(4, nb_786k, 2048, true));
+    try testing.expectEqual(@as(u64, 1536), qsaScoreRowsPerChunkFused(4, nb_160k, 2048, true));
+    try testing.expectEqual(@as(u64, 196_608 << 10), qsaScoreRowsPerChunkFused(4, nb_786k, 2048, true) * nb_786k * 4);
+    try testing.expectEqual(@as(u64, 242_688 << 10), qsaScoreRowsPerChunkFused(4, nb_160k, 2048, true) * nb_160k * 4);
+
+    var peak_buf: [4]u64 = undefined;
+    const peaks = qsaScorePeakBlocks(4, 2048, nb_786k, true, &peak_buf);
+    try testing.expectEqualSlices(u64, &.{ 32_768, 34_952, 65_536, 174_762 }, peaks);
+
+    // Exhaustive sweep over representative (rows, reach, fused) pairs: the max sheet bytes over
+    // `peaks U {nb_max}` must cover every interior `nb in 1..nb_max` and stay <= static bill.
+    const Case = struct { rows: u64, reach: u64, fused: bool, budget_mb: u64 };
+    const cases = [_]Case{
+        .{ .rows = 2048, .reach = 128_000, .fused = true, .budget_mb = 256 },
+        .{ .rows = 2048, .reach = 786_432, .fused = true, .budget_mb = 256 },
+        .{ .rows = 1024, .reach = 786_432, .fused = true, .budget_mb = 256 },
+        .{ .rows = 2048, .reach = 1_048_580, .fused = true, .budget_mb = 256 },
+        .{ .rows = 2048, .reach = 1_500_000, .fused = true, .budget_mb = 256 },
+        .{ .rows = 300, .reach = 1_500_000, .fused = true, .budget_mb = 256 },
+        .{ .rows = 2048, .reach = 786_432, .fused = false, .budget_mb = 256 },
+        .{ .rows = 2048, .reach = 24_576, .fused = true, .budget_mb = 4 },
+        .{ .rows = 16, .reach = 786_432, .fused = true, .budget_mb = 256 },
+    };
+    for (cases) |c| {
+        qsa_score_sheet_mb_override = c.budget_mb;
+        const nb_max = c.reach / 4;
+        const per_cell: u64 = if (c.fused) 4 else 4 * 4;
+        const got_peaks = qsaScorePeakBlocks(4, c.rows, nb_max, c.fused, &peak_buf);
+        if (c.rows <= 16 or c.rows * nb_max <= (c.budget_mb << 20) / per_cell) {
+            try testing.expectEqual(@as(usize, 0), got_peaks.len);
+        }
+        var max_probed: u64 = qsaScoreRowsPerChunkFused(4, nb_max, c.rows, c.fused) * nb_max;
+        for (got_peaks) |pnb| {
+            try testing.expect(pnb > 0 and pnb < nb_max);
+            const cells = qsaScoreRowsPerChunkFused(4, pnb, c.rows, c.fused) * pnb;
+            if (cells > max_probed) max_probed = cells;
+        }
+        var max_all: u64 = 0;
+        var nb: u64 = 1;
+        while (nb <= nb_max) : (nb += 1) {
+            const cells = qsaScoreRowsPerChunkFused(4, nb, c.rows, c.fused) * nb;
+            if (cells > max_all) max_all = cells;
+            // Static bill (`qsaBilledSheetCells`) must upper-bound every interior `nb`.
+            try testing.expect(cells <= qsaBilledSheetCells(4, nb, c.rows, c.fused));
+        }
+        try testing.expectEqual(max_all, max_probed);
+    }
 }
 
 test "qsa score/select policy: qwen4_moe (gqa 8) and qwen4_exp (gqa 12) land the same lever" {
