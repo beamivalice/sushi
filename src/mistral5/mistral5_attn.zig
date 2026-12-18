@@ -184,22 +184,23 @@ const attention_group2 =
     \\}
 ;
 
-// 16-head FP8 MQA via simdgroup_half8x8 -> float (2 H x 4 D SGs, 6,752 B TG).
+// 16-head FP8 MQA via simdgroup_half8x8 -> float (2 H x 4 D SGs, 7,104 B TG).
 const attention_smat16 =
     \\uint h0=threadgroup_position_in_grid.x*16u, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, lane=tid&31u, sg=tid>>5u;
     \\uint sg_h=sg&1u, sg_d=sg>>1u;
     \\uint visible=uint(start[0])+t+1u, n=min(visible,2048u);
     \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
-    \\constexpr uint KV_STRIDE=264u;
+    \\constexpr uint KV_STRIDE=264u, S_STRIDE=9u, S_D=8u*S_STRIDE, S_H=4u*S_D+2u;
+    \\constexpr uint P_STRIDE=10u, P_H=8u*P_STRIDE+2u;
     \\threadgroup uchar* tg_raw=reinterpret_cast<threadgroup uchar*>(tg_mem);
     \\threadgroup half (*kv_tg)[KV_STRIDE]=reinterpret_cast<threadgroup half (*)[KV_STRIDE]>(tg_raw);
-    \\threadgroup float (*s_tg)[4][8][8]=reinterpret_cast<threadgroup float (*)[4][8][8]>(tg_raw+4224u);
-    \\threadgroup half (*p_tg)[8][8]=reinterpret_cast<threadgroup half (*)[8][8]>(tg_raw+6272u);
-    \\threadgroup float (*alpha_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6528u);
-    \\threadgroup float (*m_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6592u);
-    \\threadgroup float (*z_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6656u);
-    \\threadgroup uint* idx_tg=reinterpret_cast<threadgroup uint*>(tg_raw+6720u);
+    \\threadgroup float* s_tg=reinterpret_cast<threadgroup float*>(tg_raw+4224u);
+    \\threadgroup half* p_tg=reinterpret_cast<threadgroup half*>(tg_raw+6544u);
+    \\threadgroup float (*alpha_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6880u);
+    \\threadgroup float (*m_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6944u);
+    \\threadgroup float (*z_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+7008u);
+    \\threadgroup uint* idx_tg=reinterpret_cast<threadgroup uint*>(tg_raw+7072u);
     \\uint ki=tid>>5u, kl=tid&31u;
     \\simdgroup_matrix<half,8,8> q_mat[8];
     \\#pragma clang loop unroll(full)
@@ -253,7 +254,7 @@ const attention_smat16 =
     \\        simdgroup_load(k_mat,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
     \\        simdgroup_multiply_accumulate(s_acc,q_mat[k],k_mat,s_acc);
     \\    }
-    \\    simdgroup_store(s_acc,&s_tg[sg_h][sg_d][0][0],8);
+    \\    simdgroup_store(s_acc,&s_tg[sg_h*S_H+sg_d*S_D],S_STRIDE);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(tid<16u) {
     \\        uint hh=tid>>3u, hr=tid&7u;
@@ -261,7 +262,8 @@ const attention_smat16 =
     \\        float block_max=-INFINITY;
     \\        #pragma clang loop unroll(full)
     \\        for(uint c=0;c<8u;c++) {
-    \\            float sum=s_tg[hh][0][hr][c]+s_tg[hh][1][hr][c]+s_tg[hh][2][hr][c]+s_tg[hh][3][hr][c];
+    \\            uint off=hh*S_H+hr*S_STRIDE+c;
+    \\            float sum=s_tg[off]+s_tg[off+S_D]+s_tg[off+2u*S_D]+s_tg[off+3u*S_D];
     \\            sc[c]=(idx_tg[c]!=0xffffffffu) ? sum*0.0625f : -INFINITY;
     \\            block_max=max(block_max,sc[c]);
     \\        }
@@ -274,14 +276,14 @@ const attention_smat16 =
     \\            #pragma clang loop unroll(full)
     \\            for(uint c=0;c<8u;c++) {
     \\                float w=(idx_tg[c]!=0xffffffffu) ? precise::exp(sc[c]-next_m) : 0.0f;
-    \\                p_tg[hh][hr][c]=half(w);
+    \\                p_tg[hh*P_H+hr*P_STRIDE+c]=half(w);
     \\                block_z+=w;
     \\            }
     \\            m_tg[hh][hr]=next_m;
     \\            z_tg[hh][hr]=prev_z*alpha+block_z;
     \\        } else {
     \\            #pragma clang loop unroll(full)
-    \\            for(uint c=0;c<8u;c++) p_tg[hh][hr][c]=half(0.0f);
+    \\            for(uint c=0;c<8u;c++) p_tg[hh*P_H+hr*P_STRIDE+c]=half(0.0f);
     \\        }
     \\        alpha_tg[hh][hr]=alpha;
     \\    }
@@ -301,7 +303,7 @@ const attention_smat16 =
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    float a=alpha_tg[sg_h][row_i];
     \\    simdgroup_matrix<half,8,8> p_mat;
-    \\    simdgroup_load(p_mat,&p_tg[sg_h][0][0],8);
+    \\    simdgroup_load(p_mat,&p_tg[sg_h*P_H],P_STRIDE);
     \\    #pragma clang loop unroll(full)
     \\    for(uint k=0;k<8u;k++) {
     \\        o_mat[k].thread_elements()[0]*=a;
@@ -324,7 +326,7 @@ const attention_smat16 =
 ;
 
 pub const attention_source =
-    \\alignas(16) threadgroup uint4 tg_mem[422];
+    \\alignas(16) threadgroup uint4 tg_mem[444];
     \\if(FP8 && threadgroups_per_grid.x*16u==uint(N_HEADS)) {
 ++ "\n" ++ attention_smat16 ++ "\n" ++
     \\} else if(FP8 && threadgroups_per_grid.x*2u==uint(N_HEADS)) {

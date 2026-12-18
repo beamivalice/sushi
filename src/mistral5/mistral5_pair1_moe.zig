@@ -240,45 +240,58 @@ fn byRate(comptime call: []const u8) []const u8 {
     return body ++ "default: project<0>" ++ call ++ "; break;\n}\n";
 }
 
-// Four SIMD groups split the 32 columns without splitting a dot product.
+// Four SIMD groups each cover one full 16x16 PAIR1 tile (64 columns per TG).
 const simd_header = window_header ++
-    \\template<uint N> inline void project(const device float* x,const device uint* tiles,const device uint* order,device float* y,
-    \\    uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,bool scatter) {
-    \\    uint W=N?N/2:words;
+    \\inline void project(const device float* x,const device uint* tiles,const device uint* order,device float* y,
+    \\    uint first,uint stop,uint pitch,uint outPitch,uint K,uint W,uint col,uint lane,bool scatter) {
     \\    constant uint* book=m5_books[W-12];
     \\    uint fm=lane/4,fn=2*(lane%4);
-    \\    M5Window win(2*W,4*lane+2*((col/8)%2)+1,1);
-    \\    tiles+=((col/16)%2)*W;
+    \\    M5Window win0(2*W,4*lane+1,1),win1(2*W,4*lane+3,1);
     \\    if(stop==first+1) {
     \\        const device float2* a=(const device float2*)(x+size_t(first)*pitch+fn);
-    \\        float sum=0;
+    \\        float sum0=0,sum1=0;
     \\        #pragma clang loop unroll_count(4)
     \\        for(uint k=0;k<K;k+=16) {
-    \\            float4 w=float4(win.read(tiles+(k/8)*W,book));
-    \\            sum+=dot(float4(a[k/2],a[k/2+4]),w);
+    \\            const device uint* tile=tiles+(k/8)*W;
+    \\            float4 xv=float4(a[k/2],a[k/2+4]);
+    \\            sum0+=dot(xv,float4(win0.read(tile,book)));
+    \\            sum1+=dot(xv,float4(win1.read(tile,book)));
     \\        }
-    \\        sum+=simd_shuffle_xor(sum,1);
-    \\        sum+=simd_shuffle_xor(sum,2);
-    \\        if(fn==0) y[size_t(scatter?order[first]:first)*outPitch+col+fm]=sum;
+    \\        sum0+=simd_shuffle_xor(sum0,1);
+    \\        sum0+=simd_shuffle_xor(sum0,2);
+    \\        sum1+=simd_shuffle_xor(sum1,1);
+    \\        sum1+=simd_shuffle_xor(sum1,2);
+    \\        if(fn==0) {
+    \\            device float* dst=y+size_t(scatter?order[first]:first)*outPitch+col+fm;
+    \\            dst[0]=sum0;
+    \\            dst[8]=sum1;
+    \\        }
     \\        return;
     \\    }
     \\    for(uint row=first;row<stop;row+=4) {
     \\        uint count=min(4u,stop-row);
-    \\        float4 acc=0;
+    \\        float4 acc0=0,acc1=0;
     \\        const device float2* a=(const device float2*)(x+size_t(row)*pitch+fn);
     \\        for(uint k=0;k<K;k+=16) {
-    \\            float4 w=float4(win.read(tiles+(k/8)*W,book));
+    \\            const device uint* tile=tiles+(k/8)*W;
+    \\            float4 w0=float4(win0.read(tile,book));
+    \\            float4 w1=float4(win1.read(tile,book));
     \\            #pragma clang loop unroll(full)
     \\            for(uint i=0;i<4;i++) if(i<count) {
     \\                const device float2* v=a+(size_t(i)*pitch+k)/2;
-    \\                acc[i]+=dot(float4(v[0],v[4]),w);
+    \\                float4 xv=float4(v[0],v[4]);
+    \\                acc0[i]+=dot(xv,w0);
+    \\                acc1[i]+=dot(xv,w1);
     \\            }
     \\        }
-    \\        acc+=simd_shuffle_xor(acc,1);
-    \\        acc+=simd_shuffle_xor(acc,2);
+    \\        acc0+=simd_shuffle_xor(acc0,1);
+    \\        acc0+=simd_shuffle_xor(acc0,2);
+    \\        acc1+=simd_shuffle_xor(acc1,1);
+    \\        acc1+=simd_shuffle_xor(acc1,2);
     \\        if(fn==0) for(uint i=0;i<count;i++) {
-    \\            uint r=scatter?order[row+i]:row+i;
-    \\            y[size_t(r)*outPitch+col+fm]=acc[i];
+    \\            device float* dst=y+size_t(scatter?order[row+i]:row+i)*outPitch+col+fm;
+    \\            dst[0]=acc0[i];
+    \\            dst[8]=acc1[i];
     \\        }
     \\    }
     \\}
@@ -287,8 +300,27 @@ const simd_header = window_header ++
 
 // Unsorted order aliases the single input row of ids. Sorted order has one
 // entry per route, hence at least two entries for a multi-token input.
-const simd = "constexpr uint DIV=4; bool sorted=order_shape[0]>1;\n" ++ gemm ++ byRate("(x,tiles,order,y,first,stop,pitch,outPitch,K,W,col,lane,DOWN&&sorted)");
+const simd =
+    \\bool sorted=order_shape[0]>1;
+    \\uint lane=thread_index_in_simdgroup,sg=simdgroup_index_in_threadgroup;
+    \\uint col=threadgroup_position_in_grid.x*64u+sg*16u;
+    \\uint win=threadgroup_position_in_grid.y,first=win,stop=win+1;
+    \\if(sorted) {
+    \\    uint count=windows[3*win+2];
+    \\    if(!count) return;
+    \\    first=windows[3*win+1];
+    \\    stop=first+count;
+    \\}
+    \\uint H=desc[4*first],pitch=x_shape[1],outPitch=threads_per_grid.x/2u;
+    \\uint K=DOWN?H:pitch,N=DOWN?outPitch:H;
+    \\if(col>=N) return;
+    \\uint packed=desc[4*first+(DOWN?3:2)],W=(packed&31u)+1;
+    \\const device uint *tiles=(const device uint*)trellis+(packed&~31u)+(col/32)*(K/16)*2*W+((col/16)%2)*W;
+    \\project(x,tiles,order,y,first,stop,pitch,outPitch,K,W,col,lane,DOWN&&sorted);
+    \\
+;
 
+// Four SIMD groups share one 16x16 PAIR1 activation tile in TG memory (512 B).
 const matrix_header = window_header ++
     \\inline void project(const device half* x,const device uint* tiles,const device uint* order,device float* y,
     \\    threadgroup half* x_tg,uint first,uint stop,uint pitch,uint outPitch,uint K,uint W,uint col,uint lane,uint sg,bool down) {
@@ -637,7 +669,7 @@ const Run = struct {
         defer if (!second and path == .int8) api.free(tmp[1]);
 
         var cfg: api.KernelConfig = .{
-            .grid = .{ if (path == .int8) n else n * 4, r.capacity, 1 },
+            .grid = .{ if (path == .int8) n else if (path == .matrix) n * 4 else @divTrunc(n + 63, 64) * 128, r.capacity, 1 },
             .group = .{ 128, 1, 1 },
         };
         try cfg.addTemplate("DOWN", .{ .boolean = second });

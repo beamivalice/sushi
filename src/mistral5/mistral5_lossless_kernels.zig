@@ -157,8 +157,8 @@ const projection_body =
     \\uint lane=thread_index_in_simdgroup,tile=8*threadgroup_position_in_grid.x;
     \\uint N=FUSE_ACT?expert_h[e]:uint(L),K=FUSE_ACT?uint(L):expert_h[e],blocks=K/32;
     \\if(tile>=N) return;
-    \\// W1 shares each activation load across two rows per half SIMD.
-    \\uint lanes=FUSE_ACT?16:32;
+    \\// Both projections share each activation load across two rows per half SIMD.
+    \\uint lanes=16;
     \\uint col=tile+2*((32/lanes)*simdgroup_index_in_threadgroup+lane/lanes);
     \\using X4 = metal::vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>,4>;
     \\size_t bank=size_t(offs16[e])*16;
@@ -210,10 +210,8 @@ const projection_body =
     \\#pragma unroll
     \\for(uint s=0;s<width;s++) if(s<ns){
     \\    float2 y=sum[s];
-    \\    if(FUSE_ACT){
-    \\        #pragma unroll
-    \\        for(ushort i=8;i;i>>=1) y+=simd_shuffle_xor(y,i);
-    \\    } else y=simd_sum(y);
+    \\    #pragma unroll
+    \\    for(ushort i=8;i;i>>=1) y+=simd_shuffle_xor(y,i);
     \\    size_t dst=size_t(slots[s])*(FUSE_ACT?uint(PITCH):N);
     \\    if(lane%lanes==0){
     \\        #pragma unroll
@@ -432,18 +430,28 @@ pub const smat_source =
     \\uint wr_s=tile+tid;
     \\uint padding=meta.mode==2?wr_s*((4-blocks%4)%4):0;
     \\uint origin=tid<64 && blocks && meta.mode==2 && wr_s<N?row_base[meta.roff+wr_s]:0;
+    \\const device uint *w_ptr=reinterpret_cast<const device uint*>(bank+size_t(wr_w)*(K/2)+w_chunk*4);
+    \\uint col_k=w_chunk*8;
+    \\uint cur_word=0u;
+    \\float cur_sw=0.0f;
+    \\if(blocks>0){
+    \\    if(wr_w<N) cur_word=w_ptr[0];
+    \\    if(tid<64 && wr_s<N)
+    \\        cur_sw=m5_scale(!meta.mode?scale_ptr[size_t(wr_s)*blocks]:m5_decode_ue8m0_scale_hoisted(meta,wr_s*blocks,padding,origin,scale_ptr,scale_ptr,esc_idx,esc_val));
+    \\}
     \\float2 acc0[4]={},acc1[4]={};
     \\for(uint k=0;k<blocks;k++){
-    \\    uint word=wr_w<N?*reinterpret_cast<const device uint*>(bank+size_t(wr_w)*(K/2)+k*16+w_chunk*4):0u;
-    \\    uint col_k=w_chunk*8;
-    \\    half4 h0=half4(half(m5_fp4[word&15]),half(m5_fp4[(word>>4)&15]),half(m5_fp4[(word>>8)&15]),half(m5_fp4[(word>>12)&15]));
-    \\    half4 h1=half4(half(m5_fp4[(word>>16)&15]),half(m5_fp4[(word>>20)&15]),half(m5_fp4[(word>>24)&15]),half(m5_fp4[(word>>28)&15]));
+    \\    half4 h0=half4(half(m5_fp4[cur_word&15]),half(m5_fp4[(cur_word>>4)&15]),half(m5_fp4[(cur_word>>8)&15]),half(m5_fp4[(cur_word>>12)&15]));
+    \\    half4 h1=half4(half(m5_fp4[(cur_word>>16)&15]),half(m5_fp4[(cur_word>>20)&15]),half(m5_fp4[(cur_word>>24)&15]),half(m5_fp4[(cur_word>>28)&15]));
     \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k])=h0;
     \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k+4])=h1;
-    \\    if(tid<64){
-    \\        sw_tg[tid]=wr_s<N?m5_scale(!meta.mode?scale_ptr[size_t(wr_s)*blocks+k]:m5_decode_ue8m0_scale_hoisted(meta,wr_s*blocks+k,padding,origin,scale_ptr,scale_ptr,esc_idx,esc_val)):0.0f;
-    \\    }
+    \\    if(tid<64) sw_tg[tid]=cur_sw;
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(k+1<blocks){
+    \\        if(wr_w<N) cur_word=w_ptr[(k+1)*4];
+    \\        if(tid<64 && wr_s<N)
+    \\            cur_sw=m5_scale(!meta.mode?scale_ptr[size_t(wr_s)*blocks+k+1]:m5_decode_ue8m0_scale_hoisted(meta,wr_s*blocks+k+1,padding,origin,scale_ptr,scale_ptr,esc_idx,esc_val));
+    \\    }
     \\    if(m0<live && tile+n_off<N){
     \\        simdgroup_float8x8 sum0[4],sum1[4];
     \\        #pragma clang loop unroll(full)
@@ -643,7 +651,7 @@ const Plan = struct {
 
     fn config(p: Plan, up: bool, nax: bool) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
-        const threads: c_int = if (p.routes != null) 256 else if (up) 64 else 128;
+        const threads: c_int = if (p.routes != null) 256 else 64;
         const tile: c_int = if (p.routes != null) 64 else 8;
         const y = if (p.routes) |r| api.getShape(r[1])[0] else p.rows;
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
@@ -1054,8 +1062,8 @@ test "mistral5 ragged decode tiles eight rows for both projections" {
     p.bank.max_h = 4096;
     for ([_]bool{ true, false }) |up| {
         const cfg = try p.config(up, false);
-        try std.testing.expectEqual([3]c_int{ if (up) 64 else 128, 1, 1 }, cfg.group);
-        try std.testing.expectEqual([3]c_int{ if (up) 512 * 64 else 96 * 128, 10, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ 64, 1, 1 }, cfg.group);
+        try std.testing.expectEqual([3]c_int{ if (up) 512 * 64 else 96 * 64, 10, 1 }, cfg.grid);
     }
 }
 
@@ -1089,7 +1097,7 @@ test "mistral5 ragged decode maps two rows and one uint4 per lane through K and 
                     if (row >= n) break;
                     var lanes: [32]f32 = @splat(0);
                     for (0..blocks) |b| {
-                        const lane = if (k <= 1536) 16 * (sg % 2) + b % 16 else b % 32;
+                        const lane = 16 * (sg % 2) + b % 16;
                         const sw = scale(s.read(row, row * blocks + b));
                         var sum = lanes[lane];
                         for (0..4) |j| {
