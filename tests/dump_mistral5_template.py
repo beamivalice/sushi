@@ -249,7 +249,20 @@ def main():
         cases.append({"label": label, "messages": messages, "tools": tools, "effort": effort, "want": want, "ids": collapse_images(enc.tokens)})
     generator = f"tests/dump_mistral5_template.py: mistral_common {mistral_common.__version__} encode_chat_completion"
     OUT.parent.mkdir(exist_ok=True)
-    OUT.write_text(json.dumps({"generator": generator, "cases": cases}, indent=1, ensure_ascii=False) + "\n")
+    lines = ["{", f' "generator": {json.dumps(generator, ensure_ascii=False)},', ' "cases": [']
+    for idx, c in enumerate(cases):
+        comma = "," if idx + 1 < len(cases) else ""
+        lines.append("  {")
+        lines.append(f'   "label": {json.dumps(c["label"], ensure_ascii=False)},')
+        lines.append(f'   "messages": {json.dumps(c["messages"], ensure_ascii=False)},')
+        lines.append(f'   "tools": {json.dumps(c["tools"], ensure_ascii=False)},')
+        lines.append(f'   "effort": {json.dumps(c["effort"], ensure_ascii=False)},')
+        lines.append(f'   "want": {json.dumps(c["want"], ensure_ascii=False)},')
+        lines.append(f'   "ids": {json.dumps(c["ids"], separators=(",", ":"))}')
+        lines.append(f"  }}{comma}")
+    lines.append(" ]")
+    lines.append("}")
+    OUT.write_text("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":
