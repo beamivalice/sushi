@@ -149,6 +149,26 @@ pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u
 /// Transient GPU activation scratch for one prefill chunk of `chunk` rows
 /// (wide residual streams + embeddings + worst single-block peak across GDP, MoE, dense FFN, and DSA).
 pub fn prefillScratchBytes(c: *const Config, chunk: u64) u64 {
+    return prefillScratchBytesFor(c, chunk, false);
+}
+
+fn moeUsesNax(c: *const Config, chunk: u64) bool {
+    if (isPair1(c)) return false;
+    if (!@import("sushi_device").current().has(.matrix_g17)) return false;
+    if (c.pack != null) {
+        // Ragged lossless MXFP4 enters NAX only when sorted (`rows >= naxMinRows` or `pairs > 512`).
+        // Use the upper bound of `SUSHI_M5_NAX_MIN_ROWS` (64) so billing never under-bills custom thresholds.
+        return chunk >= 64 or chunk *| c.moe.top_k > 512;
+    }
+    // Dense MXFP4 NAX (`mistral5_mxfp4_nax.zig`) requires rows >= 16 and 64-aligned latent/hidden dims.
+    return chunk >= 16 and c.moe.latent_dim % 64 == 0 and c.moe.expert_hidden_dim % 64 == 0;
+}
+
+fn isMultiWave(config: *const ModelConfig, c: *const Config) bool {
+    return !isPair1(c) and config.expert_streaming and !config.expert_resident;
+}
+
+fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     if (chunk == 0) return 0;
     const streams = chunk *| c.wide_res.num_streams *| c.dim *| @sizeOf(f32);
     const emb = chunk *| c.dim *| 6;
@@ -160,10 +180,23 @@ pub fn prefillScratchBytes(c: *const Config, chunk: u64) u64 {
     const gdp_peak = chunk *| (proj *| 4 +| ch *| 4 +| v *| 8);
     const h: u64 = if (isPair1(c)) std.mem.alignForward(u64, c.moe.expert_hidden_dim, 128) else c.moe.expert_hidden_dim;
     const l: u64 = c.moe.latent_dim;
-    // PAIR1 reuses the FP32 up-projection in place for the hidden transform, keeping at most
-    // one FP32 hidden buffer, one FP32 latent buffer, and per-route order/windows/desc (<= 8 u32)
-    // live simultaneously (which also dominates the hybrid MXFP4 scratch h + 4*l).
-    const routed = if (isPair1(c)) (h +| l) *| @sizeOf(f32) +| @sizeOf(u32) * 8 else h +| l *| 4;
+    // Routed MoE peak per (token, rank) pair:
+    // - PAIR1 reuses the FP32 up-projection in place, keeping one FP32 hidden buffer, one FP32 latent buffer,
+    //   and per-route order/windows/desc (<= 8 u32) live simultaneously.
+    // - MXFP4 NAX (M5 matrix_g17) quantizes the hidden activation to INT8 + FP32 block-32 scales (h + h/8)
+    //   alongside the FP32 output (4*l); multi-wave streaming adds wave_latent (2*l) or 3x FP32 concat/take (12*l).
+    // - Non-NAX MXFP4 (dense `mistral5_moe.project` and ragged `mistral5_lossless_kernels`) materializes
+    //   the routed hidden activation in FP32 (4*h) alongside the FP32 down-projection output (4*l);
+    //   multi-wave streaming (`StreamEngine.runWave`) additionally holds `wave_latent` (2*l, plus `x_f32` 4*l on dense).
+    const routed: u64 = if (isPair1(c))
+        (h +| l) *| @sizeOf(f32) +| @sizeOf(u32) * 8
+    else if (moeUsesNax(c, chunk))
+        if (multi_wave) @max(h +| h / 8 +| l *| 6, l *| 12) else h +| h / 8 +| l *| @sizeOf(f32)
+    else blk: {
+        const base = (h +| l) *| @sizeOf(f32);
+        const wave_extra: u64 = if (!multi_wave) 0 else if (c.pack != null) l *| 2 else l *| 6;
+        break :blk base +| wave_extra;
+    };
     const moe_peak = chunk *| (@as(u64, c.moe.top_k) *| routed +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
     const dense_peak = chunk *| c.hidden_dim *| 6;
@@ -181,7 +214,7 @@ fn scratchRows(c: *const Config, prefill: u64, mtp: bool) u64 {
 pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = config.mistral5 orelse return null;
     var t = ledgerTermsForWithMtp(&c, kv_bits, 1, 0, config.stream_mtp_head);
-    t.fixed +|= prefillScratchBytes(&c, scratchRows(&c, chunk, config.stream_mtp_head));
+    t.fixed +|= prefillScratchBytesFor(&c, scratchRows(&c, chunk, config.stream_mtp_head), isMultiWave(config, &c));
     return t;
 }
 
@@ -191,12 +224,12 @@ pub fn requestBill(config: *const ModelConfig, seq: u64, max_tokens: u32, kv_bit
     const t = ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp);
     const total = seq +| max_tokens;
     const fwd = @min(chunk, total -| warm.matched_tokens);
-    return t.at(total) +| prefillScratchBytes(&c, scratchRows(&c, fwd, mtp));
+    return t.at(total) +| prefillScratchBytesFor(&c, scratchRows(&c, fwd, mtp), isMultiWave(config, &c));
 }
 
 pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
     const c = config.mistral5 orelse return null;
-    return gdpStateBytes(&c) +| prefillScratchBytes(&c, 512);
+    return gdpStateBytes(&c) +| prefillScratchBytesFor(&c, 512, isMultiWave(config, &c));
 }
 
 pub fn diskTokenBytes(config: *const ModelConfig, kv_bits: u64) ?u64 {
@@ -324,4 +357,80 @@ test "M5 hybrid probe charges ragged resident streams and PAIR1 payload separate
     var plain = try Config.parseParamsJson(t.allocator, fixtures.config);
     defer plain.deinit(t.allocator);
     try t.expect(prefillScratchBytes(&c, 64) > prefillScratchBytes(&plain, 64));
+}
+
+test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs (#1199)" {
+    const t = std.testing;
+    const dev = @import("sushi_device");
+    const mb: u64 = 1 << 20;
+
+    var raw_nano = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer raw_nano.deinit(t.allocator);
+    var lossless_nano = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer lossless_nano.deinit(t.allocator);
+    lossless_nano.pack = .{ .expert_format = .mxfp4 };
+    var pair1_nano = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer pair1_nano.deinit(t.allocator);
+    pair1_nano.pack = .{ .expert_format = .pair1 };
+    var raw_flash = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer raw_flash.deinit(t.allocator);
+
+    var nax_8192: u64 = 0;
+    var pair1_nax: u64 = 0;
+    {
+        const nax = dev.forceMatrix(true);
+        defer nax.end();
+        nax_8192 = prefillScratchBytes(&raw_nano, 8192);
+        pair1_nax = prefillScratchBytes(&pair1_nano, 8192);
+        // On NAX at 8192 rows, INT8 routed hidden keeps MoE below GDP (2040 MiB).
+        try t.expectEqual(@as(u64, 2040) * mb, nax_8192);
+        try t.expectEqual(nax_8192, prefillScratchBytes(&lossless_nano, 8192));
+        try t.expect(pair1_nax > nax_8192);
+        try t.expect(prefillScratchBytes(&pair1_nano, 64) > prefillScratchBytes(&raw_nano, 64));
+        // Below the NAX row threshold (16 dense, 64/512-pair ragged), even M5 runs FP32 hidden.
+        try t.expect(!moeUsesNax(&raw_nano, 8));
+        try t.expect(moeUsesNax(&raw_nano, 16));
+        try t.expect(!moeUsesNax(&lossless_nano, 8));
+        try t.expect(moeUsesNax(&lossless_nano, 64));
+    }
+
+    {
+        const no_nax = dev.forceMatrix(false);
+        defer no_nax.end();
+        const non_nax_raw = prefillScratchBytes(&raw_nano, 8192);
+        const non_nax_lossless = prefillScratchBytes(&lossless_nano, 8192);
+        // Non-NAX MXFP4 materializes FP32 routed hidden (4*h) alongside FP32 output (4*l) -> 2600 MiB scratch.
+        try t.expectEqual(@as(u64, 2600) * mb, non_nax_raw);
+        try t.expectEqual(non_nax_raw, non_nax_lossless);
+        try t.expect(non_nax_raw > nax_8192);
+        // PAIR1 stays unchanged across NAX and remains strictly above non-NAX MXFP4.
+        try t.expectEqual(pair1_nax, prefillScratchBytes(&pair1_nano, 8192));
+        try t.expect(prefillScratchBytes(&pair1_nano, 64) > prefillScratchBytes(&raw_nano, 64));
+
+        // Issue #1199: 8193-token warm + 96 reply at 8192-row chunks must cover the 2551 MB (--no-mtp raw)
+        // and 2547 MB (lossless + MTP) non-NAX peaks even before BILL_MARGIN_BYTES.
+        var mc_no_mtp: ModelConfig = .{ .model_type = "mistral5", .mistral5 = raw_nano, .stream_mtp_head = false, .expert_streaming = true, .expert_resident = true };
+        const bill_no_mtp = requestBill(&mc_no_mtp, 8193, 96, 8, 8192, .{}).?;
+        try t.expect(bill_no_mtp > 2551 * mb);
+
+        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .mistral5 = lossless_nano, .stream_mtp_head = true, .expert_streaming = true, .expert_resident = true };
+        const bill_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{ .mtp_on = true }).?;
+        try t.expect(bill_lossless > 2547 * mb);
+
+        // Partial-cache multi-wave streaming (`expert_streaming && !expert_resident`) additionally bills
+        // `StreamEngine.runWave` wave_latent (+ x_f32 on dense).
+        var mc_stream_raw = mc_no_mtp;
+        mc_stream_raw.expert_resident = false;
+        const bill_stream_raw = requestBill(&mc_stream_raw, 8193, 96, 8, 8192, .{}).?;
+        try t.expect(bill_stream_raw > bill_no_mtp);
+
+        var mc_stream_lossless = mc_lossless;
+        mc_stream_lossless.expert_resident = false;
+        const bill_stream_lossless = requestBill(&mc_stream_lossless, 8193, 96, 8, 8192, .{ .mtp_on = true }).?;
+        try t.expect(bill_stream_lossless > bill_lossless);
+        try t.expect(bill_stream_raw - bill_no_mtp > bill_stream_lossless - bill_lossless);
+
+        // Flash-422B non-NAX also bills FP32 routed hidden (4670 MiB scratch at 8192 rows).
+        try t.expectEqual(@as(u64, 4670) * mb, prefillScratchBytes(&raw_flash, 8192));
+    }
 }
