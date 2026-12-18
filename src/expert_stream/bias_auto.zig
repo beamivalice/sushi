@@ -20,15 +20,25 @@ pub const target_mean_bias: f32 = 0.99;
 pub const min_layer_bias: f32 = 0.25;
 pub const max_layer_bias: f32 = 3.0;
 
+/// The sampler gates the host logits readback to one layer-forward in this many, so calibrating does not
+/// stall the decode pipeline on every layer of every token (the readback waits on the GPU mid-layer).
+pub const sample_stride: u64 = 8;
+/// Active queries after which an unfinished calibration gives up and keeps the scalar penalty:
+/// four times the queries a healthy run needs (layers x samples x stride, one layer sampled per query).
+pub fn stallLimit(layers: usize) u64 {
+    return @as(u64, layers) * samples_per_layer * sample_stride * 4;
+}
+
 /// The cache file's format; bump when the layout changes (old files fail validation and recalibrate).
 const cache_format_version = 2;
 
 /// A cache key for a model: its directory and expert geometry, so a swapped checkpoint or quant recalibrates.
-pub fn key(model_dir: []const u8, layers: u16, experts: u16) u64 {
+pub fn key(model_dir: []const u8, layers: u16, experts: u16, per_expert_bytes: u64) u64 {
     var h = std.hash.Wyhash.init(0x5a51);
     h.update(model_dir);
     h.update(std.mem.asBytes(&layers));
     h.update(std.mem.asBytes(&experts));
+    h.update(std.mem.asBytes(&per_expert_bytes));
     return h.final();
 }
 
@@ -44,14 +54,17 @@ pub const Calibrator = struct {
     pub fn init(allocator: std.mem.Allocator, layers: usize, experts: usize) !*Calibrator {
         const self = try allocator.create(Calibrator);
         errdefer allocator.destroy(self);
+        const samples = try allocator.alloc(f32, layers * samples_per_layer);
+        errdefer allocator.free(samples);
+        const counts = try allocator.alloc(u32, layers);
+        @memset(counts, 0);
         self.* = .{
             .allocator = allocator,
             .layers = layers,
             .experts = experts,
-            .samples = try allocator.alloc(f32, layers * samples_per_layer),
-            .counts = try allocator.alloc(u32, layers),
+            .samples = samples,
+            .counts = counts,
         };
-        @memset(self.counts, 0);
         return self;
     }
 
@@ -64,7 +77,7 @@ pub const Calibrator = struct {
     /// Records the top1-top2 logit gap of each row of a decode-width forward's router logits (`values` is
     /// `rows * experts` f32, read on the host by the caller). Layers already full are skipped.
     pub fn addGaps(self: *Calibrator, layer: usize, values: []const f32, experts: usize) void {
-        if (layer >= self.layers or experts != self.experts) return;
+        if (layer >= self.layers or self.experts < 2 or experts != self.experts) return;
         const rows = values.len / experts;
         var r: usize = 0;
         while (r < rows) : (r += 1) {
@@ -78,7 +91,11 @@ pub const Calibrator = struct {
                     t1 = v;
                 } else if (v > t2) t2 = v;
             }
-            self.samples[layer * samples_per_layer + n] = t1 - t2;
+            // A row needs two finite logits to produce a gap; NaN fails every comparison above, but a
+            // +inf logit would win t1 outright, so validate the pair instead of the values.
+            const gap = t1 - t2;
+            if (!std.math.isFinite(gap)) continue;
+            self.samples[layer * samples_per_layer + n] = gap;
             self.counts[layer] = n + 1;
             self.total += 1;
         }
@@ -87,12 +104,13 @@ pub const Calibrator = struct {
     /// Whether calibration is done: every layer the router reported is full. Layers that never route
     /// (dense) report no samples and stay out of the profile.
     pub fn complete(self: *const Calibrator) bool {
-        var any = false;
+        var full: usize = 0;
         for (self.counts) |n| {
             if (n > 0 and n < samples_per_layer) return false;
-            if (n == samples_per_layer) any = true;
+            if (n == samples_per_layer) full += 1;
         }
-        return any;
+        // Same floor as buildProfile: fewer than half the layers profiled is degenerate input.
+        return full * 2 >= self.layers;
     }
 
     /// Builds the per-layer penalty: each full layer's median gap scaled so the profile means `target_mean_bias`,
@@ -130,6 +148,7 @@ pub const Calibrator = struct {
 fn cacheFilePathZ(buf: []u8, k: u64) ?[:0]const u8 {
     const home = std.c.getenv("HOME") orelse return null;
     const s = std.fmt.bufPrint(buf, "{s}/.sushi/cache/bias-auto/{x:0>16}.json", .{ std.mem.span(home), k }) catch return null;
+    if (s.len >= buf.len) return null;
     buf[s.len] = 0;
     return buf[0..s.len :0];
 }
@@ -152,9 +171,17 @@ pub fn saveProfileTo(path: [:0]const u8, profile: []const f32, layers: usize, ex
         pos += (std.fmt.bufPrint(buf[pos..], "{s}{d:.4}", .{ if (i == 0) "" else ",", v }) catch return).len;
     }
     pos += (std.fmt.bufPrint(buf[pos..], "]}}", .{}) catch return).len;
-    const f = std.c.fopen(path, "w") orelse return;
-    defer _ = std.c.fclose(f);
-    _ = std.c.fwrite(buf[0..pos].ptr, 1, pos, f);
+    // A temp sibling renamed over the target: a crash or a concurrent writer can never leave a torn profile.
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = (try std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}.tmp-{d}", .{ path, std.c.getpid() })).len;
+    tmp_buf[tmp_len] = 0;
+    const tmp = tmp_buf[0..tmp_len :0];
+    {
+        const f = std.c.fopen(tmp, "w") orelse return error.ProfileWriteFailed;
+        defer _ = std.c.fclose(f);
+        if (std.c.fwrite(buf[0..pos].ptr, 1, pos, f) != pos) return error.ProfileWriteFailed;
+    }
+    if (std.c.rename(tmp.ptr, path.ptr) != 0) return error.ProfileRenameFailed;
 }
 
 /// Reads and validates a cached profile for `key`; null on any mismatch or read failure (recalibrate then).
@@ -193,6 +220,10 @@ pub fn loadProfileFrom(allocator: std.mem.Allocator, path: [:0]const u8, layers:
                 return null;
             },
         };
+        if (!std.math.isFinite(o.*) or o.* < min_layer_bias or o.* > max_layer_bias) {
+            allocator.free(out);
+            return null;
+        }
     }
     return out;
 }

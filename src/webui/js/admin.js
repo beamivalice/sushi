@@ -440,7 +440,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
-  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
+  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max", auto: "Auto" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {

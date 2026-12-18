@@ -268,8 +268,10 @@ pub fn SpecFor(comptime Engine: type) type {
         /// The pick-score penalty `--expert-cache-bias` gives a layer's decode-width router (f32 `[experts]`); null where
         /// `biasedLayer` is.
         pub fn cachePenalty(self: *Engine, layer_index: u16) !?mlx.mlx_array {
+            self.applyBiasAuto();
             const layer = biasedLayer(self, layer_index) orelse return null;
-            try layer.refreshSpec(self.allocator, self.s, self.cache_bias);
+            const bias = if (self.cache_bias_per_layer) |bl| if (layer_index < bl.len) bl[layer_index] else self.cache_bias else self.cache_bias;
+            try layer.refreshSpec(self.allocator, self.s, bias);
             if (layer.spec_pen.ctx == null) return null;
             biasEngaged(self);
             return layer.spec_pen;

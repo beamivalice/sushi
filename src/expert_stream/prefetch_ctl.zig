@@ -382,7 +382,8 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
                         if (layer.slabs.len != self.store.componentCount()) return false;
                     }
                     if (layer.spec_host.len == out.len and layer.spec_host.len > 0) {
-                        plan_mod.biasPenalty(layer.spec_host, self.cache_bias, out);
+                        const bias = if (self.cache_bias_per_layer) |bl| if (layer_index < bl.len) bl[layer_index] else self.cache_bias else self.cache_bias;
+                        plan_mod.biasPenalty(layer.spec_host, bias, out);
                         return true;
                     }
                     return false;

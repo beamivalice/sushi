@@ -486,6 +486,9 @@ pub const LayerState = struct {
     /// True once pre-allocated on Cooler so subsequent updates overwrite in place (`hostWritable`) with zero allocs.
     spec_fixed: bool = false,
     spec_dirty: bool = false,
+    /// The bias the live spec penalty map was built with; a changed bias re-dirties the map even when
+    /// occupancy is unchanged (the per-layer profile lands after the scalar maps were built).
+    spec_bias: f32 = -1,
 
     pub const RouteTraceAcc = struct {
         flips: u64 = 0,
@@ -536,6 +539,7 @@ pub const LayerState = struct {
     /// `cache_bias` > 0 also builds the map's pick-score penalty (`spec_pen`).
     pub fn refreshSpec(self: *LayerState, allocator: std.mem.Allocator, s: mlx.mlx_stream, cache_bias: f32) !void {
         try self.refreshSpecHost(allocator);
+        if (self.spec_pen.ctx != null and self.spec_bias != cache_bias) self.spec_dirty = true;
         if (self.spec_fixed and self.spec_slots.ctx != null) {
             if (!self.spec_dirty) return;
             // Write into the pre-allocated idle half of the ping-pong so a pass still binding the live half never stalls
@@ -560,6 +564,7 @@ pub const LayerState = struct {
             if (swap_raw) std.mem.swap(mlx.mlx_array, &self.spec_raw, &self.spec_raw_idle);
             if (swap_pen) std.mem.swap(mlx.mlx_array, &self.spec_pen, &self.spec_pen_idle);
             self.spec_dirty = false;
+            self.spec_bias = cache_bias;
             return;
         }
         if (self.spec_slots.ctx != null) return;
@@ -612,6 +617,7 @@ pub const LayerState = struct {
         self.spec_pen_idle = pen_idle;
         // Freshly allocated `spec_slots`/`spec_raw`/`spec_pen` (and idle halves when fixed) already match `spec_host`.
         self.spec_dirty = false;
+        self.spec_bias = cache_bias;
     }
 
     /// Brings the host map up to the cache; a GPU copy it no longer matches goes, for `refreshSpec` to make again.

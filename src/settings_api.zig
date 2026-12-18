@@ -6,6 +6,8 @@ const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");
+const bias_auto_mod = @import("expert_stream/bias_auto.zig");
+const expert_plan = @import("expert_plan.zig");
 const settings_schema = @import("settings_schema.zig");
 const json_text = @import("text/json_text.zig");
 const JsonWriter = json_text.JsonWriter;
@@ -1936,7 +1938,20 @@ pub fn applyModelEditsOnEntry(
                         }
                         if (missing_pen) continue;
                     }
+                    const new_auto = probe.expertCacheBiasAuto();
                     eng.prefetchQuiesce();
+                    // Auto -> scalar: detach the per-layer profile and any in-flight calibration; both are
+                    // restored below if the scalar maps fail to refresh.
+                    const old_per_layer = if (new_auto) eng.cache_bias_per_layer else blk: {
+                        const v = eng.cache_bias_per_layer;
+                        eng.cache_bias_per_layer = null;
+                        break :blk v;
+                    };
+                    const old_cal = if (new_auto) eng.bias_auto else blk: {
+                        const v = eng.bias_auto;
+                        eng.bias_auto = null;
+                        break :blk v;
+                    };
                     eng.cache_bias = new_bias;
                     eng.cache_bias_label = new_label;
                     eng.bias_logged = false;
@@ -1955,6 +1970,8 @@ pub fn applyModelEditsOnEntry(
                         eng.cache_bias = old_bias;
                         eng.cache_bias_label = old_label;
                         eng.bias_logged = old_bias_logged;
+                        eng.cache_bias_per_layer = old_per_layer;
+                        eng.bias_auto = old_cal;
                         for (eng.layers) |*layer| {
                             if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) continue;
                             if (layer.spec_slots.ctx != null) {
@@ -1963,6 +1980,18 @@ pub fn applyModelEditsOnEntry(
                             }
                         }
                         continue;
+                    }
+                    if (old_per_layer) |bl| eng.allocator.free(bl);
+                    if (old_cal) |cal| cal.deinit();
+                    // Scalar -> auto: arm the sampler or adopt a cached profile, exactly as a load would.
+                    if (new_auto and eng.cache_bias_per_layer == null and eng.bias_auto == null and expert_plan.pick_tolerance == 0) {
+                        if (bias_auto_mod.loadProfile(eng.allocator, eng.bias_auto_key, eng.geometry.layers, eng.geometry.experts)) |profile| {
+                            eng.cache_bias_per_layer = profile;
+                            log.info("expert-stream: --expert-cache-bias auto: cached per-layer profile ({d} layers)\n", .{profile.len});
+                        } else if (bias_auto_mod.Calibrator.init(eng.allocator, eng.geometry.layers, eng.geometry.experts) catch null) |cal| {
+                            eng.bias_auto = cal;
+                            log.info("expert-stream: --expert-cache-bias auto: calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ eng.geometry.layers, bias_auto_mod.samples_per_layer });
+                        }
                     }
                 }
             }

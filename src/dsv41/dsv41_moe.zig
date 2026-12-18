@@ -474,6 +474,18 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
         eps,
         map,
     );
+    // --expert-cache-bias auto: the fused kernel already wrote full router logits; sample them like the
+    // router path does (throttled by the engine), so plain decode calibrates without unfusing anything.
+    if (li < c.layers and plan_api.session.mode != .dry and sfi.routes.logits.ctx != null) switch (ctx.experts.*) {
+        .hook => |hk| if (hk.gap_sample_active) |active| {
+            if (active(hk.ctx)) {
+                if (sc_mod.hostResultF32Async(sfi.routes.logits) catch null) |vals| {
+                    if (hk.gap_sample) |gs| gs(hk.ctx, li, vals, c.experts);
+                }
+            }
+        },
+        else => {},
+    };
     return .{
         .x1 = sfi.x1,
         .h2 = sfi.h2,

@@ -338,9 +338,11 @@ const shared =
     \\                        near-tie wins; routing weights stay unbiased. Ignored
     \\                        when --expert-pick-tolerance is set.
     \\                        `auto` (DeepSeek-V4.1) calibrates the penalty per
-    \\                        layer from the router's own top1/top2 gaps on the
-    \\                        first ~20k decode tokens, then caches the profile
-    \\                        under ~/.sushi/cache/bias-auto/.
+    \\                        layer from the router's own top1/top2 logit gaps,
+    \\                        512 samples per layer (throttled to one sampled
+    \\                        layer-forward in eight: the first few thousand
+    \\                        decode tokens), then caches the profile under
+    \\                        ~/.sushi/cache/bias-auto/.
     \\  --memory-budget-gb <n[.d]>
     \\                      Total RAM budget (GiB, up to 1 decimal digit, e.g. 46
     \\                        or 45.5) for streaming routed experts from SSD

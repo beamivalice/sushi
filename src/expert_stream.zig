@@ -282,6 +282,7 @@ pub const Engine = struct {
     cache_bias_per_layer: ?[]const f32 = null,
     /// `--expert-cache-bias auto`: live per-layer gap calibration; null once the profile is applied or never asked.
     bias_auto: ?*bias_auto_mod.Calibrator = null,
+    bias_auto_tick: u64 = 0,
     /// The auto profile's cache key (`~/.sushi/cache/bias-auto/<key>.json`).
     bias_auto_key: u64 = 0,
     /// Active background load (`startAsyncResidentLoad` or `startAsyncWarmCache`); joined before use or in `deinit`.
@@ -418,8 +419,8 @@ pub const Engine = struct {
         };
         engine.cache_bias_per_layer = biasProfileFromEnv(allocator);
         errdefer if (engine.cache_bias_per_layer) |bl| allocator.free(bl);
-        if (engine.cache_bias_per_layer == null and opts.cache_bias_auto) {
-            engine.bias_auto_key = bias_auto_mod.key(model_dir, geometry.layers, geometry.experts);
+        engine.bias_auto_key = bias_auto_mod.key(model_dir, geometry.layers, geometry.experts, engine.store.perExpertBytes());
+        if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.pick_tolerance == 0) {
             if (bias_auto_mod.loadProfile(allocator, engine.bias_auto_key, geometry.layers, geometry.experts)) |profile| {
                 engine.cache_bias_per_layer = profile;
                 log.info("expert-stream: --expert-cache-bias auto: cached per-layer profile ({d} layers)\n", .{profile.len});
@@ -612,9 +613,20 @@ pub const Engine = struct {
         cal.addGaps(layer, values, experts);
     }
 
-    /// Whether the auto sampler still wants router logits (`Hook.gap_sample_active`).
-    pub fn biasAutoActive(self: *const Engine) bool {
-        return self.bias_auto != null and self.cache_bias_per_layer == null;
+    /// Whether the auto sampler wants router logits now (Hook.gap_sample_active). Throttled to one
+    /// layer-forward in sample_stride (the readback waits on the GPU mid-layer) and gives up after
+    /// stallLimit queries so a layer whose gaps never complete cannot stall decode forever.
+    pub fn biasAutoActive(self: *Engine) bool {
+        const cal = self.bias_auto orelse return false;
+        if (self.cache_bias_per_layer != null or cal.complete()) return false;
+        self.bias_auto_tick +%= 1;
+        if (self.bias_auto_tick > bias_auto_mod.stallLimit(cal.layers)) {
+            log.warn("expert-stream: --expert-cache-bias auto: router gaps never completed, keeping the scalar penalty\n", .{});
+            cal.deinit();
+            self.bias_auto = null;
+            return false;
+        }
+        return self.bias_auto_tick % bias_auto_mod.sample_stride == 0;
     }
 
     /// Applies the calibrated per-layer profile once every routed layer is full; keeps the scalar otherwise.
@@ -1223,16 +1235,18 @@ fn biasProfileFromEnv(allocator: std.mem.Allocator) ?[]const f32 {
     var buf: [16384]u8 = undefined;
     const n = std.c.fread(&buf, 1, buf.len, f);
     var list: std.ArrayList(f32) = .empty;
+    defer list.deinit(allocator);
     var it = std.mem.tokenizeAny(u8, buf[0..n], " \t\r\n,");
     while (it.next()) |tok| {
         const v = std.fmt.parseFloat(f32, tok) catch continue;
+        if (!std.math.isFinite(v) or v < bias_auto_mod.min_layer_bias or v > bias_auto_mod.max_layer_bias) {
+            log.warn("expert-stream: SUSHI_BIAS_PROFILE value {s} is outside [{d}, {d}], ignoring the file\n", .{ tok, bias_auto_mod.min_layer_bias, bias_auto_mod.max_layer_bias });
+            return null;
+        }
         list.append(allocator, v) catch return null;
     }
-    if (list.items.len == 0) {
-        list.deinit(allocator);
-        return null;
-    }
+    if (list.items.len == 0) return null;
     const owned = list.toOwnedSlice(allocator) catch return null;
-    std.debug.print("expert-stream: per-layer cache bias profile {s} ({d} layers)\n", .{ path, owned.len });
+    log.info("expert-stream: per-layer cache bias profile {s} ({d} layers)\n", .{ path, owned.len });
     return owned;
 }
