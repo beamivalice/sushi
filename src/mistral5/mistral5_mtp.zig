@@ -1,5 +1,8 @@
 //! One Megatron head reused at successive positions. The target owns both vocabulary matrices.
 const std = @import("std");
+const idx_mod = @import("mistral5_index.zig");
+const attn_mod = @import("mistral5_attn.zig");
+const DsaW = @import("mistral5_weights.zig").DsaW;
 const fwd = @import("mistral5_forward.zig");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -168,12 +171,25 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
     // Start the projection while the CPU encodes attention, experts and selection.
     if (!prime_only) try api.asyncEval(&.{x});
     const attn_in = try o.rms(x, w.attention_norm, eps);
+    if (prime_only) {
+        const cache = &reqs[0].cache.dsaSlice()[m.config.num_dsa_blocks];
+        const pos: c_int = @intCast(pos_or_step);
+        const aw = w.attention;
+        try idx_mod.writeIndexKeys(o.s, attn_in, idxWeights(aw), cache.index, pos, head_cfg.dsa.norm_eps);
+        if (aw.qkv_proj != null) {
+            const qkv = try projectQkv(&o, attn_in, aw);
+            try attn_mod.writeKv(qkv[1], qkv[2], cache.kv, pos);
+        } else {
+            const k = try fwd.linear(&o, attn_in, aw.wk);
+            const v = try fwd.linear(&o, attn_in, aw.wv);
+            try attn_mod.writeKv(k, v, cache.kv, pos);
+        }
+        return api.none;
+    }
     const attn = if (batched)
         try attentionBatch(&o, m, reqs, pos_or_step, attn_in)
     else
         try fwd.attention(&o, reqs[0], m.config.num_dsa_blocks, pos_or_step, attn_in, w.attention, head_cfg.dsa);
-    // Priming consumes only the index and KV writes. The handover uses target hidden.
-    if (prime_only) return api.none;
     const residual = try o.binary(.add, x, attn);
     const shared = try o.rms(residual, w.ffn_norm, eps);
     const routed = if (w.moe.shortcut_moe_pre_norm) |pre| try o.rms(x, pre, eps) else shared;
@@ -182,7 +198,7 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
     return api.retain(try o.rms(try o.binary(.add, residual, update), w.norm, eps));
 }
 
-fn projectQkv(o: *Ops, x: Arr, w: @import("mistral5_weights.zig").DsaW) ![3]Arr {
+fn projectQkv(o: *Ops, x: Arr, w: DsaW) ![3]Arr {
     const fast6 = @import("../fast6_dense.zig");
     const fast8 = @import("../fast8_dense.zig");
     if (o.values.len - o.count < 3) return error.GraphTooLarge;
@@ -200,30 +216,42 @@ fn projectQkv(o: *Ops, x: Arr, w: @import("mistral5_weights.zig").DsaW) ![3]Arr 
     return qkv;
 }
 
+fn idxWeights(w: DsaW) idx_mod.Weights {
+    const idx = w.indexer;
+    return .{
+        .q_input_norm = .{ .w = idx.q_input_norm, .bias = idx.q_input_norm_bias },
+        .k_norm = .{ .w = idx.k_norm, .bias = idx.k_norm_bias },
+        .wk = idx.wk.weight,
+        .weights_proj = idx.weights_proj.weight,
+        .wq_b = idx.wq_b,
+    };
+}
+
+pub fn needsScores(reqs: []const *Request, step: usize) bool {
+    for (reqs) |req| {
+        if (req.cache.pos + step > idx_mod.topk) return true;
+    }
+    return false;
+}
+
 fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Arr) !Arr {
     const w = m.weights.mtp.?.attention;
-    const idx = w.indexer;
     const qkv = try projectQkv(o, x, w);
-    var ys: [max_slots]Arr = undefined;
+    var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), m.config.mtp.?.dsa.norm_eps, needsScores(reqs, step));
+    defer proj.deinit();
+    const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
     for (reqs, 0..) |req, b| {
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
         const cache = &req.cache.dsaSlice()[m.config.num_dsa_blocks];
         const pos: c_int = @intCast(req.cache.pos - 1 + step);
-        const row = try tmp.own(try model_mod.rows(x, b, b + 1));
-        const picks = try @import("mistral5_index.zig").forwardWithEps(o.s, row, .{
-            .q_input_norm = .{ .w = idx.q_input_norm, .bias = idx.q_input_norm_bias },
-            .k_norm = .{ .w = idx.k_norm, .bias = idx.k_norm_bias },
-            .wk = idx.wk.weight,
-            .weights_proj = idx.weights_proj.weight,
-            .wq_b = idx.wq_b,
-        }, cache.index, pos, m.config.mtp.?.dsa.norm_eps);
+        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, pos);
         defer if (picks) |ids| api.free(ids);
         var a: [3]Arr = undefined;
         for (qkv, &a) |v, *dst| dst.* = try tmp.own(try model_mod.rows(v, b, b + 1));
-        ys[b] = try o.own(try @import("mistral5_attn.zig").attention(a[0], a[1], a[2], cache.kv, pos, picks));
+        try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, pos, picks, out, @intCast(b));
     }
-    return fwd.linear(o, try o.own(try api.concat(ys[0..reqs.len], 0)), w.wo);
+    return fwd.linear(o, out, w.wo);
 }
 
 const Session = struct {
