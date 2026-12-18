@@ -40,14 +40,14 @@ pub const release_template =
     \\{%- if level not in ['low','high','max'] -%}{{ raise_exception('Unsupported Mistral reasoning effort') }}{%- endif -%}
     \\{%- for m in messages -%}
     \\  {%- if m.role == 'system' -%}
-    \\    [SYSTEM_PROMPT]{{ m.content }}[/SYSTEM_PROMPT]
+    \\    [SYSTEM_PROMPT]{{ m.content or '' }}[/SYSTEM_PROMPT]
     \\  {%- elif m.role == 'user' -%}
     \\    {%- if state.first -%}
     \\      {%- if tools is defined and tools -%}[AVAILABLE_TOOLS]{{ tools | tojson(ensure_ascii=false) }}[/AVAILABLE_TOOLS]{%- endif -%}
     \\      [MODEL_SETTINGS]{"reasoning_effort":"{{ level }}"}[/MODEL_SETTINGS]
     \\      {%- set state.first = false -%}
     \\    {%- endif -%}
-    \\    [INST]{{ m.content }}[/INST]
+    \\    [INST]{{ m.content or '' }}[/INST]
     \\  {%- elif m.role == 'assistant' -%}
     \\    {%- if m.reasoning_content is defined and m.reasoning_content -%}[THINK]{{ m.reasoning_content }}[/THINK]{%- endif -%}
     \\    {{- m.content or '' -}}
@@ -59,7 +59,7 @@ pub const release_template =
     \\    {%- endfor -%}
     \\    </s>
     \\  {%- elif m.role == 'tool' -%}
-    \\    [TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]
+    \\    [TOOL_RESULTS]{{ m.content or '' }}[/TOOL_RESULTS]
     \\  {%- else -%}{{ raise_exception('Unsupported Mistral role') }}
     \\  {%- endif -%}
     \\{%- endfor -%}
@@ -355,4 +355,147 @@ test "Mistral v15 serving reply.settle and ReplyStream parse Tekken [THINK] and 
     // 3. Leaked [TOOL_CALLS] cut when no tools are declared (and plain BPE prose is NOT cut).
     const no_tools_split = think_tags.splitThinkBlock(reading, decoded, true, false);
     try testing.expectEqualStrings("Sure, checking.", no_tools_split.content);
+}
+
+fn testChatConfig() !chat.ChatConfig {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    return chat.loadChatConfig(io, testing.allocator, path_buf[0..dir_len], "mistral5");
+}
+
+test "mistral5 empty system and tool content render empty" {
+    const a = testing.allocator;
+    var cfg = try testChatConfig();
+    defer cfg.deinit();
+
+    const calls = [_]chat.ToolCall{.{ .id = "c1", .name = "mkdir", .arguments = "{\"dir\":\"x\"}" }};
+    const msgs = [_]chat.Message{
+        .{ .role = "system", .content = "" },
+        .{ .role = "user", .content = "create dir" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "", .tool_call_id = "c1" },
+    };
+    const rendered = try chat.renderChatTemplate(a, &msgs, &cfg, null, null, true, "high", false);
+    defer a.free(rendered);
+
+    const want = "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\":\"high\"}[/MODEL_SETTINGS][INST]create dir[/INST][TOOL_CALLS]mkdir[CALL_ID]c1[ARGS]{\"dir\": \"x\"}</s>[TOOL_RESULTS][/TOOL_RESULTS]";
+    try testing.expectEqualStrings(want, rendered);
+}
+
+test "mistral5 forced calls allow both ID and direct argument tails" {
+    const a = testing.allocator;
+    var cfg = try testChatConfig();
+    defer cfg.deinit();
+
+    for ([_]?[]const u8{ "get_weather", null }) |name| {
+        var fc = (try chat.forcedCallText(a, &cfg, name)).?;
+        defer fc.deinit(a);
+        try testing.expectEqualStrings(call_opener, fc.call);
+        try testing.expectEqual(2, fc.name_tails.len);
+        try testing.expectEqualStrings(call_id, fc.name_tails[0]);
+        try testing.expectEqualStrings(args_opener, fc.name_tails[1]);
+    }
+}
+
+test "mistral5 pinned prompt includes one BOS with add_bos_token" {
+    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena.allocator(), &.{
+        "<s>", "</s>", "[INST]", "[/INST]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    tok.bos_id = tok.special_tokens.get("<s>").?;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"add_bos_token\": true, \"bos_token\": \"<s>\", \"eos_token\": \"</s>\"}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+
+    var cfg = try chat.loadChatConfig(io, a, path_buf[0..dir_len], "mistral5");
+    defer cfg.deinit();
+
+    const msgs = [_]chat.Message{.{ .role = "user", .content = "Hi" }};
+    const ids = try chat.formatChat(a, &tok, &msgs, &cfg, null, null, true, "high", false);
+    defer a.free(ids);
+
+    const bos = tok.bos_id.?;
+    try testing.expect(ids.len >= 2);
+    try testing.expectEqual(bos, ids[0]);
+    try testing.expect(ids[1] != bos);
+}
+
+test "mistral5 model settings preserve effort and default offline requests to high" {
+    const a = testing.allocator;
+    var cfg = try testChatConfig();
+    defer cfg.deinit();
+
+    const msgs = [_]chat.Message{.{ .role = "user", .content = "" }};
+    for ([_]?[]const u8{ "low", "high", "max", null }) |level| {
+        const rendered = try chat.renderChatTemplate(a, &msgs, &cfg, null, null, level != null, level, false);
+        defer a.free(rendered);
+        const want = try std.mem.concat(a, u8, &.{ "<s>[MODEL_SETTINGS]{\"reasoning_effort\":\"", level orelse "high", "\"}[/MODEL_SETTINGS][INST][/INST]" });
+        defer a.free(want);
+        try testing.expectEqualStrings(want, rendered);
+    }
+}
+
+test "mistral5 prompt-opened reasoning uses the bracket closer" {
+    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const request_arm = @import("../request_arm.zig");
+    const rp_mod = @import("../reasoning_protocol.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena.allocator(), &.{
+        "<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    var cfg = try testChatConfig();
+    defer cfg.deinit();
+
+    const think_open_id = tok.special_tokens.get("[THINK]").?;
+    const think_close_id = tok.special_tokens.get("[/THINK]").?;
+    const prompt_ids = [_]u32{ tok.special_tokens.get("<s>").?, tok.special_tokens.get("[INST]").?, 'h', 'i', tok.special_tokens.get("[/INST]").?, think_open_id };
+
+    try testing.expect(request_arm.promptOpensThink(a, &tok, &prompt_ids));
+
+    const FakeMarker = struct {
+        text: []const u8,
+        atomic: ?u32,
+        open_candidates: []const u32,
+        close_candidates: []const u32,
+        suffix: []const rp_mod.SuffixRun,
+        tokens: []const u32,
+    };
+    const FakeProvider = struct {
+        seen_text: ?[]const u8 = null,
+        close_id: u32,
+        pub fn reasoningMarker(self: *@This(), _: std.mem.Allocator, _: std.Io, text: []const u8) !FakeMarker {
+            self.seen_text = text;
+            const atomic: ?u32 = if (std.mem.eql(u8, text, "[/THINK]")) self.close_id else null;
+            return .{
+                .text = text,
+                .atomic = atomic,
+                .tokens = &.{},
+                .suffix = &.{.{ .offset = 0, .len = 0 }},
+                .open_candidates = &.{},
+                .close_candidates = &.{},
+            };
+        }
+    };
+    var provider = FakeProvider{ .close_id = think_close_id };
+    var proto: rp_mod.Protocol = .{};
+    const ok = request_arm.resolveReasoningProtocol(a, io, true, &provider, &tok, &cfg, &prompt_ids, &proto, true);
+    try testing.expectEqualStrings("[/THINK]", provider.seen_text orelse "(none)");
+    try testing.expect(ok);
+    try testing.expectEqualStrings("[/THINK]", proto.closerText());
 }

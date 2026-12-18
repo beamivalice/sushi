@@ -190,3 +190,17 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     c.mtp = null;
     try std.testing.expectEqualDeep(base, ledgerTermsForWithMtp(&c, 8, 32, 0, true));
 }
+
+test "mistral5 joined decode bills one row per request at every concurrency" {
+    var config: ModelConfig = .{ .model_type = "mistral5", .mistral5 = try Config.parseParamsJson(std.testing.allocator, fixtures.config) };
+    defer config.mistral5.?.deinit(std.testing.allocator);
+    for ([_]bool{ false, true }) |mtp_on| {
+        config.stream_mtp_head = mtp_on;
+        const one = ledgerTerms(&config, 8, 1).?;
+        for ([_]u32{ 1, 4, 8, 16 }) |n| {
+            config.max_concurrent = @intCast(n);
+            try std.testing.expectEqualDeep(one, ledgerTerms(&config, 8, 1).?);
+            try std.testing.expectEqual(one.at(20), requestBill(&config, 19, 1, 8, 1, .{}).?);
+        }
+    }
+}

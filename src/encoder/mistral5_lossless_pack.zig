@@ -565,8 +565,12 @@ const Desc = struct {
     dtype: Bytes,
     shape: []const usize,
     data_offsets: [2]usize,
+    fn fp8(d: Desc) bool {
+        return eq(d.dtype, "F8_E4M3") or eq(d.dtype, "F8_E4M3FN");
+    }
+
     fn size(d: Desc) !usize {
-        var n: usize = if (eq(d.dtype, "I8") or eq(d.dtype, "U8") or eq(d.dtype, "F8_E8M0")) 1 else if (eq(d.dtype, "BF16") or eq(d.dtype, "F16")) 2 else if (eq(d.dtype, "F32") or eq(d.dtype, "U32") or eq(d.dtype, "I32")) 4 else if (eq(d.dtype, "U64")) 8 else return error.UnsupportedDtype;
+        var n: usize = if (d.fp8() or eq(d.dtype, "I8") or eq(d.dtype, "U8") or eq(d.dtype, "F8_E8M0")) 1 else if (eq(d.dtype, "BF16") or eq(d.dtype, "F16")) 2 else if (eq(d.dtype, "F32") or eq(d.dtype, "U32") or eq(d.dtype, "I32")) 4 else if (eq(d.dtype, "U64")) 8 else return error.UnsupportedDtype;
         for (d.shape) |dim| n = try std.math.mul(usize, n, dim);
         return n;
     }
@@ -826,7 +830,13 @@ fn layer(w: *Writer, src: *const Source, prefix: Bytes, cfg: Config, opt: Option
     w.stats.layers += 1;
 }
 
+fn checkQscale(d: Desc, weight: Desc) !void {
+    if (!(eq(d.dtype, "F32") or eq(d.dtype, "F8_E8M0") or eq(d.dtype, "U8"))) return error.UnsupportedDtype;
+    if (!std.mem.eql(usize, d.shape, &.{ weight.shape[0], weight.shape[1] / 32 })) return error.BadShape;
+}
+
 const Matrix = struct {
+    qscale: ?Entry,
     entry: Entry,
     sh: *Shard,
     start: usize,
@@ -838,6 +848,12 @@ const Matrix = struct {
         };
     }
 
+    fn decodeFp8E4m3Byte(b: u8) !f32 {
+        if ((b & 0x7F) == 0x7F) return error.NonFiniteSourceWeight;
+        const h_bits: u16 = (@as(u16, b & 0x7F) << 7) | (@as(u16, b & 0x80) << 8);
+        return @as(f32, @floatCast(@as(f16, @bitCast(h_bits)))) * 256.0;
+    }
+
     fn chunk(m: Matrix, j: *Job, first: usize, count: usize) !void {
         const a = j.arena.allocator();
         const d = m.entry.desc;
@@ -845,9 +861,20 @@ const Matrix = struct {
         const x = try a.alloc(f32, count * k);
         const raw = std.mem.sliceAsBytes(x);
         const bf16 = eq(d.dtype, "BF16");
-        const input = if (bf16) raw[raw.len / 2 ..] else raw;
+        const input = if (d.fp8()) raw[raw.len - x.len ..] else if (bf16) raw[raw.len / 2 ..] else raw;
         try readAt(m.entry.file, m.sh.owner.io, m.entry.pos + first * (input.len / count), input);
-        // Expand from the upper half so unread BF16 elements stay ahead of the cursor.
+        // Expand from the tail so unread source elements stay ahead of the cursor.
+        if (m.qscale) |q| {
+            const wide = eq(q.desc.dtype, "F32");
+            const scales = try a.alloc(u8, x.len / 32 * (if (wide) @as(usize, 4) else 1));
+            try readAt(q.file, m.sh.owner.io, q.pos + first * (scales.len / count), scales);
+            for (0..x.len / 32) |i| {
+                const scale: f32 = if (wide) @bitCast(std.mem.readInt(u32, scales[i * 4 ..][0..4], .little)) else @bitCast(@as(u32, scales[i]) << 23);
+                if (!(scale > 0) or !std.math.isFinite(scale)) return error.InvalidScale;
+                for (input[i * 32 ..][0..32], x[i * 32 ..][0..32]) |v, *dst|
+                    dst.* = try decodeFp8E4m3Byte(v) * scale;
+            }
+        }
         if (bf16) for (std.mem.bytesAsSlice(u16, input), x) |v, *dst| {
             dst.* = fromBf(v);
         };
@@ -884,7 +911,7 @@ fn denseCodec(key: Bytes, d: Desc, opt: Options) !?DenseCodec {
     if (!std.mem.endsWith(u8, key, ".weight") or keepExact(key)) return null;
     const output = eq(key, "output.weight");
     const embedding = eq(key, "tok_embeddings.weight");
-    if (d.shape.len != 2 or !(eq(d.dtype, "BF16") or eq(d.dtype, "F32"))) {
+    if (d.shape.len != 2 or !(d.fp8() or eq(d.dtype, "BF16") or eq(d.dtype, "F32"))) {
         if (output or embedding) return error.BadShape;
         return null;
     }
@@ -902,8 +929,8 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
     if (std.mem.endsWith(u8, key, ".qscale_weight")) {
         const name = try fmt(w.a, "{s}.weight", .{key[0 .. key.len - ".qscale_weight".len]});
         const other = (src.entries.get(name) orelse return error.MissingWeight).desc;
-        if (try denseCodec(name, other, opt) != null and eq(other.dtype, "BF16") and eq(d.dtype, "F32")) {
-            if (!std.mem.eql(usize, d.shape, &.{ other.shape[0], other.shape[1] / 32 })) return error.BadShape;
+        if (try denseCodec(name, other, opt) != null and (eq(other.dtype, "BF16") or other.fp8())) {
+            try checkQscale(d, other);
             w.stats.dropped_qscales += 1;
             return;
         }
@@ -939,6 +966,11 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
     const six = codec == .fast6_g1;
     const a = std.heap.page_allocator;
     const m = Matrix{
+        .qscale = if (d.fp8()) q: {
+            const scale = src.entries.get(try fmt(w.a, "{s}.qscale_weight", .{stem})) orelse return error.MissingWeight;
+            try checkQscale(scale.desc, d);
+            break :q scale;
+        } else null,
         .entry = entry,
         .sh = sh,
         .start = try sh.reserve(key, if (six) "I32" else "I8", &.{ rows, if (six) wordsForK(cols) else cols }),
@@ -1131,6 +1163,11 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
             try sh.put("vision_encoder.proj.weight", "F32", &.{ 2, 128 }, std.mem.asBytes(&@as([256]f32, @splat(1))));
             try sh.put("output.weight", "F32", &.{ 1, 128 }, std.mem.asBytes(&@as([128]f32, @splat(1))));
             try sh.put("layers.1.ffn.ffn.w1.weight", "BF16", &.{ 3, 256 }, std.mem.asBytes(&vals));
+            // Same values as w1, encoded as E4M3 with a factor of two.
+            var codes: [768]u8 = undefined;
+            for (&codes, 0..) |*v, j| v.* = ([_]u8{ 0x30, 0x38, 0x3c, 0x40, 0x42, 0x44 })[j / 128];
+            try sh.put("layers.1.ffn.ffn.w2.weight", "F8_E4M3", &.{ 3, 256 }, &codes);
+            try sh.put("layers.1.ffn.ffn.w2.qscale_weight", "U8", &.{ 3, 8 }, &(@as([24]u8, @splat(128))));
             try sh.put("layers.1.ffn.ffn.w1.qscale_weight", "F32", &.{ 3, 8 }, &(@as([96]u8, @splat(0))));
         }
         try sh.finish();
@@ -1146,6 +1183,8 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
         var result = try Source.open(a, io, dir);
         defer result.close();
         try t.expect(!result.entries.contains("layers.1.ffn.ffn.w1.qscale_weight"));
+        try t.expect(!result.entries.contains("layers.1.ffn.ffn.w2.qscale_weight"));
+        try t.expectEqualStrings(if (opts.trunk_codec == .fast8) "I8" else "I32", result.entries.get("layers.1.ffn.ffn.w2.weight").?.desc.dtype);
         try t.expect(!result.entries.contains("layers.1.ffn.ffn.w1.biases"));
         try t.expectEqualStrings(if (opts.output_codec == .bf16) "BF16" else "I8", result.entries.get("output.weight").?.desc.dtype);
         if (opts.output_codec == .bf16) try t.expectEqualSlices(u8, std.mem.asBytes(&@as([128]u16, @splat(0x3f80))), try result.read(a, "output.weight"));
@@ -1176,13 +1215,15 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
         try t.expectEqualStrings(if (six) "F32" else "F16", scales.dtype);
         try t.expectEqualSlices(usize, if (six) &.{ 3, 50 } else &.{ 3, 256 }, weight.shape);
         try t.expectEqualSlices(usize, if (six) &.{ 1, 3 } else &.{ 2, 3 }, scales.shape);
-        try t.expectEqual(@intFromBool(six), stats.fast6_matrices);
-        try t.expectEqual(2, stats.fast8_matrices);
-        try t.expectEqual(1, stats.dropped_qscales);
+        try t.expectEqual(if (six) @as(usize, 2) else 0, stats.fast6_matrices);
+        try t.expectEqual(if (six) @as(usize, 2) else 3, stats.fast8_matrices);
+        try t.expectEqual(2, stats.dropped_qscales);
         const embed = try result.read(a, "tok_embeddings.scales");
         const embedding_codes = try result.read(a, "tok_embeddings.weight");
         const trunk_codes = try result.read(a, stem ++ ".weight");
         const trunk_scales = try result.read(a, stem ++ ".scales");
+        try t.expectEqualSlices(u8, trunk_codes, try result.read(a, "layers.1.ffn.ffn.w2.weight"));
+        try t.expectEqualSlices(u8, trunk_scales, try result.read(a, "layers.1.ffn.ffn.w2.scales"));
         var expected: [6]f16 = undefined;
         for (0..3) |r| {
             var row: [256]f32 = undefined;
@@ -1213,7 +1254,7 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
         if (six) {
             dry.trunk_codec = .fast8;
             const wide = try convert(t.allocator, io, src, null, dry);
-            try t.expectEqual(stats.output_bytes + 3 * (256 - 50 * 4), wide.output_bytes);
+            try t.expectEqual(stats.output_bytes + 6 * (256 - 50 * 4), wide.output_bytes);
             dry.output_codec = .bf16;
             const kept = try convert(t.allocator, io, src, null, dry);
             try t.expectEqual(wide.output_bytes + 256 - 130, kept.output_bytes);

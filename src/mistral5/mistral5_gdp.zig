@@ -259,6 +259,62 @@ pub const specs = [_]custom.KernelSpec{
         .{ .name = "result", .ty = .{ .fixed = .float32 } },  .{ .name = "wo_gate", .ty = .{ .fixed = .bfloat16 } },
         .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },
     }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } } },
+    // Eight SIMD groups share one head's normalized Q, three K and three V vectors.
+    // Only the first tile writes the next history. All tiles read the same old rows.
+    .{
+        .name = "sushi_m5_gdp_step1",
+        .inputs = &.{ mlp.input("packed_in", .bfloat16), mlp.input("filter", .bfloat16), mlp.input("hist", .float32), mlp.input("alog", .float32), mlp.input("bias", .float32) },
+        .outputs = &.{ mlp.output("state", .float32), mlp.output("result", .float32), mlp.output("next_hist", .float32) },
+        .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int } },
+        .source =
+        \\const uint tid = thread_position_in_threadgroup.x;
+        \\const uint lane = tid%32, sg = tid/32;
+        \\const uint tg = threadgroup_position_in_grid.x;
+        \\const uint head = tg/8, row = (tg%8)*8+sg;
+        \\const uint H = uint(HEADS), stride = H*176;
+        \\threadgroup float4 vec[176];
+        \\if (tid < 176) {
+        \\  uint c = tid<32 ? head*32+tid : tid<128 ? H*32+head*96+tid-32 : H*128+head*48+tid-128;
+        \\  const device float4* old = reinterpret_cast<const device float4*>(hist);
+        \\  float4 a = COLD ? float4(0) : old[c];
+        \\  float4 b = COLD ? float4(0) : old[c+stride];
+        \\  float4 d = COLD ? float4(0) : old[c+2*stride];
+        \\  float4 x = float4(reinterpret_cast<const device bfloat4*>(packed_in)[c]);
+        \\  if (tg%8==0) {
+        \\    device float4* dst = reinterpret_cast<device float4*>(next_hist);
+        \\    dst[c]=b; dst[c+stride]=d; dst[c+2*stride]=x;
+        \\  }
+        \\  float4 w[4];
+        \\  for (uint j=0;j<4;++j) {
+        \\    float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[4*c+j]);
+        \\    for (uint r=0;r<4;++r) w[r][j]=taps[r];
+        \\  }
+        \\  float4 y = fma(x,w[3],fma(d,w[2],fma(b,w[1],a*w[0])));
+        \\  y *= 1.f/(1.f+metal::precise::exp(-y));
+        \\  if (tid<128) y *= (tid<32 ? 0.08838834764831845f : 1.f)*metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
+        \\  vec[tid]=y;
+        \\}
+        \\const uint i = head*64+row;
+        \\device float4* state4 = reinterpret_cast<device float4*>(state);
+        \\float4 s = COLD ? float4(0.f) : state4[i*32+lane];
+        \\float x = float(packed_in[768*H+head])+bias[head];
+        \\float g = -metal::precise::exp(alog[head])*(x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
+        \\if (BOUNDED) g = max(g,as_type<float>(LOWER));
+        \\s *= metal::precise::exp(g);
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\#pragma clang loop unroll(full)
+        \\for (uint h=0;h<3;++h) {
+        \\  float4 key = vec[32*(h+1)+lane];
+        \\  float v = vec[128+16*h+row/4][row%4];
+        \\  float b = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+h])));
+        \\  float delta = (v-simd_sum(dot(s,key)))*b;
+        \\  s = fma(key,float4(delta),s);
+        \\}
+        \\state4[i*32+lane]=s;
+        \\float y = simd_sum(dot(s,vec[lane]));
+        \\if (!lane) result[i]=y;
+        ,
+    },
 };
 
 pub const Cache = struct {
@@ -284,14 +340,14 @@ fn fresh(shape: []const c_int) !Arr {
 /// Derives head count dynamically from `cache.state` (24 for Nano, 40 for Flash).
 /// On a failed launch discard the slot or restore its snapshot.
 pub fn applySeparate(cache: *Cache, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Arr {
-    return apply(cache, false, q, k, v, wo_gate, decay, beta, p, opts);
+    return apply(cache, false, q, k, v, wo_gate, decay, beta, p, opts, false);
 }
 
 pub fn applyPacked(cache: *Cache, packed_in: Arr, p: Params, opts: Options) !Arr {
-    return apply(cache, true, packed_in, packed_in, packed_in, packed_in, packed_in, packed_in, p, opts);
+    return apply(cache, true, packed_in, packed_in, packed_in, packed_in, packed_in, packed_in, p, opts, true);
 }
 
-fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Arr {
+fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options, comptime fuse: bool) !Arr {
     const state_shape = api.getShape(cache.state);
     if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != dv or state_shape[2] != dk) return error.TensorShape;
     const n_heads: c_int = state_shape[0];
@@ -312,20 +368,8 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     try mlp.check(p.dt_bias, .float32, &.{n_heads});
     try mlp.check(p.o_norm, .bfloat16, &.{out_dim});
     try mlp.check(cache.hist, .float32, &.{ 3, ch });
-    const z = try fresh(&.{ rows, ch });
-    defer api.free(z);
     const y = try fresh(&.{ rows, out_dim });
     defer api.free(y);
-    const conv_threads = @divExact(ch, 4);
-    const conv_tg: c_int = if (@rem(conv_threads, 128) == 0) 128 else 32;
-    var conv: api.KernelConfig = .{ .grid = .{ conv_threads, 1, 1 }, .group = .{ conv_tg, 1, 1 } };
-    try conv.addOutput(&.{ 3, ch }, .float32);
-    try conv.addOutput(&.{ rows, ch }, .float32);
-    try conv.addTemplate("HEADS", .{ .int = n_heads });
-    try conv.addTemplate("COLD", .{ .boolean = cache.cold });
-    try conv.addTemplate("PACKED", .{ .boolean = is_packed });
-    try api.launchInPlace(try kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z });
-
     const prefill = @import("mistral5_gdp_prefill.zig");
     var step: api.KernelConfig = if (rows >= 16) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, dv, dk }, .float32);
@@ -334,10 +378,32 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     try step.addTemplate("COLD", .{ .boolean = cache.cold });
     try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
     try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
-    try step.addTemplate("PACKED", .{ .boolean = is_packed });
-    const step_k = if (rows >= 16) try kernel(prefill.specs[0]) else try kernel(specs[1]);
-    try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
 
+    if (fuse and is_packed and rows == 1) {
+        const next = try fresh(&.{ 3, ch });
+        errdefer api.free(next);
+        step.group = .{ 256, 1, 1 };
+        try step.addOutput(&.{ 3, ch }, .float32);
+        try api.launchInPlace(try kernel(specs[3]), &.{ q, p.conv, cache.hist, p.a_log, p.dt_bias }, &step, &.{ cache.state, y, next });
+        api.free(cache.hist);
+        cache.hist = next;
+    } else {
+        const z = try fresh(&.{ rows, ch });
+        defer api.free(z);
+        const conv_threads = @divExact(ch, 4);
+        const conv_tg: c_int = if (@rem(conv_threads, 128) == 0) 128 else 32;
+        var conv: api.KernelConfig = .{ .grid = .{ conv_threads, 1, 1 }, .group = .{ conv_tg, 1, 1 } };
+        try conv.addOutput(&.{ 3, ch }, .float32);
+        try conv.addOutput(&.{ rows, ch }, .float32);
+        try conv.addTemplate("HEADS", .{ .int = n_heads });
+        try conv.addTemplate("COLD", .{ .boolean = cache.cold });
+        try conv.addTemplate("PACKED", .{ .boolean = is_packed });
+        try api.launchInPlace(try kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z });
+
+        try step.addTemplate("PACKED", .{ .boolean = is_packed });
+        const step_k = if (rows >= 16) try kernel(prefill.specs[0]) else try kernel(specs[1]);
+        try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
+    }
     cache.cold = false;
     return applyGate(y, wo_gate, p.o_norm, rows, n_heads, is_packed, opts);
 }
@@ -496,5 +562,45 @@ test "mistral5 FAST6 projection packed GDP matches separate decode and prefill" 
         const fused = try applyPacked(&cache, joined, p, .{});
         defer api.free(fused);
         try std.testing.expectEqualSlices(u16, try api.data(u16, separate), try api.data(u16, fused));
+    }
+}
+
+test "mistral5 gdp packed single token matches split kernels" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    inline for (.{ 24, 40 }) |nh| {
+        const g = comptime Geometry.init(nh);
+        const opts = Options{ .lower_bound = if (nh == 40) -20 else null };
+        var data: [g.channels * 4]u16 = undefined;
+        for (&data, 0..) |*v, j| v.* = @intCast(0x3d00 + j * 37 % 480 + (j % 7 % 2) * 32768);
+        const conv = try api.newData(&data, &.{ g.channels, 4 }, .bfloat16);
+        defer api.free(conv);
+        const norm = try api.newData(&data, &.{g.output_dim}, .bfloat16);
+        defer api.free(norm);
+        const zero = try api.zeros(&.{nh}, .float32);
+        defer api.free(zero);
+        const p = Params{ .conv = conv, .a_log = zero, .dt_bias = zero, .o_norm = norm };
+        var slots: [2]Cache = @splat(.{ .cold = true });
+        defer for (&slots) |*slot| slot.deinit();
+        for (&slots) |*slot| {
+            slot.state = try fresh(&.{ nh, dv, dk });
+            slot.hist = try fresh(&.{ 3, g.channels });
+        }
+        // Fill and then shift all three taps with distinct tokens.
+        for (0..4) |t| {
+            const x = try api.newData(data[t * 17 ..].ptr, &.{ 1, nh * 772 }, .bfloat16);
+            defer api.free(x);
+            const ref = try apply(&slots[0], true, x, x, x, x, x, x, p, opts, false);
+            defer api.free(ref);
+            const got = try applyPacked(&slots[1], x, p, opts);
+            defer api.free(got);
+            try std.testing.expectEqualSlices(u16, try api.data(u16, ref), try api.data(u16, got));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, slots[0].hist), try api.data(f32, slots[1].hist));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, slots[0].state), try api.data(f32, slots[1].state));
+        }
     }
 }

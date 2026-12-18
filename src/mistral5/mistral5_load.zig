@@ -85,8 +85,10 @@ fn isWidenedKey(name: []const u8) bool {
 
 fn heldTensorBytes(catalog: *const CheckpointCatalog, entry: *const @import("../checkpoint_catalog.zig").TensorEntry, c: *const Config) u64 {
     const k = entry.name;
+    if (c.pack != null and std.mem.indexOf(u8, k, ".experts.") != null)
+        return @import("../expert_store.zig").mxfp4RaggedResidentBytes(catalog, entry);
     if (isWidenedKey(k) and entry.wire_dtype == .bf16) return entry.nbytes * 2;
-    if (c.fp8_trunk and c.pack == null) {
+    if (c.fp8_trunk) {
         if (std.mem.endsWith(u8, k, ".qscale_weight") and entry.wire_dtype == .f32) return entry.nbytes / 4;
         if (std.mem.endsWith(u8, k, ".weight") and entry.wire_dtype == .bf16) {
             var qbuf: [256]u8 = undefined;
@@ -337,88 +339,14 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
     try testing.expect(!c_bf16.fp8_trunk);
     try testing.expect(!c_bf16.mtp.?.shortcut_moe);
 
-    // Emit a real safetensors shard + index from the schema itself.
-    const Writer = struct {
-        aa: Allocator,
-        hdr: std.ArrayList(u8) = .empty,
-        idx: std.ArrayList(u8) = .empty,
-        offset: usize = 0,
-        first: bool = true,
-        live: std.ArrayList([2]usize) = .empty,
-        frame: std.ArrayList(usize) = .empty,
-        readout: usize = 0,
-        conv: [3]usize = undefined,
-
-        fn emit(self: *@This(), name: []const u8, shape: []const c_int, wire: []const u8, elem: usize) !void {
-            var nbytes: usize = elem;
-            for (shape) |d| nbytes *= @intCast(d);
-            if (!self.first) {
-                try self.hdr.append(self.aa, ',');
-                try self.idx.append(self.aa, ',');
-            }
-            self.first = false;
-            try self.idx.appendSlice(self.aa, try std.fmt.allocPrint(self.aa, "\"{s}\":\"s.safetensors\"", .{name}));
-            try self.hdr.appendSlice(self.aa, try std.fmt.allocPrint(self.aa, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ name, wire }));
-            for (shape, 0..) |d, i| {
-                if (i > 0) try self.hdr.append(self.aa, ',');
-                try self.hdr.appendSlice(self.aa, try std.fmt.allocPrint(self.aa, "{d}", .{d}));
-            }
-            try self.hdr.appendSlice(self.aa, try std.fmt.allocPrint(self.aa, "],\"data_offsets\":[{d},{d}]}}", .{ self.offset, self.offset + nbytes }));
-            self.offset += nbytes;
-        }
-
-        pub fn get(self: *@This(), prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !@import("../tensor/api.zig").Arr {
-            if (kind == .experts) {
-                const cnt: usize = @intCast(shape[0]);
-                const tail = suffix["experts.".len..];
-                for (0..cnt) |id| {
-                    const name = try std.fmt.allocPrint(self.aa, "{s}experts.{d}.{s}", .{ prefix, id, tail });
-                    if (id == 1 and std.mem.eql(u8, tail, "w1.weight_scale")) try self.frame.append(self.aa, self.offset);
-                    if (id == 1) try self.live.append(self.aa, .{ self.offset, self.offset + @as(usize, @intCast(shape[1] * shape[2])) });
-                    try self.emit(name, shape[1..], "U8", 1);
-                }
-                return @import("../tensor/api.zig").none;
-            }
-            const name = try std.mem.concat(self.aa, u8, &.{ prefix, suffix });
-            if (std.mem.eql(u8, name, "wide_residual_readout.read_logit")) self.readout = self.offset;
-            for (schema.convNames, 0..) |key, i| {
-                if (std.mem.eql(u8, suffix, key)) self.conv[i] = self.offset;
-            }
-            const wire: []const u8 = switch (kind) {
-                .bf16, .widen, .fp8 => "BF16",
-                .f32, .scale => "F32",
-                else => unreachable,
-            };
-            const elem: usize = switch (kind) {
-                .bf16, .widen, .fp8 => 2,
-                .f32, .scale => 4,
-                else => unreachable,
-            };
-            try self.emit(name, shape, wire, elem);
-            return @import("../tensor/api.zig").none;
-        }
-    };
-
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
-    var w = Writer{ .aa = aa };
-    try w.hdr.append(aa, '{');
-    try w.idx.appendSlice(aa, "{\"weight_map\":{");
-    var dummy = try schema.describe(aa, &c_bf16, &w, true);
-    dummy.deinit(aa);
-    try schema.describeVision(&c_bf16, &w);
-    try w.hdr.append(aa, '}');
-    try w.idx.appendSlice(aa, "}}");
-
+    var w = TestWriter{ .aa = aa };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = store.index_name, .data = w.idx.items });
-    const shard = try aa.alloc(u8, 8 + w.hdr.items.len + w.offset);
-    std.mem.writeInt(u64, shard[0..8], w.hdr.items.len, .little);
-    @memcpy(shard[8..][0..w.hdr.items.len], w.hdr.items);
+    const shard = try w.makeShard(tmp.dir, &c_bf16, true);
     const payload = shard[8 + w.hdr.items.len ..];
-    @memset(payload, 0);
     @memcpy(payload[w.readout..][0..6], std.mem.asBytes(&[_]u16{ 0x3f80, 0xc000, 0x3f00 }));
     for (w.conv, 0..) |start, i| payload[start] = @intCast(i + 1);
     for (w.live.items) |span| @memset(payload[span[0]..span[1]], 0x11);
@@ -521,7 +449,12 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
         const split_res = (try catalogResidentSplit(a, &dest_cat, &mcfg, false, true, true, true)).?;
         const split_str_mtp = (try catalogResidentSplit(a, &dest_cat, &mcfg, true, true, true, true)).?;
         const split_str_nomtp = (try catalogResidentSplit(a, &dest_cat, &mcfg, true, false, false, true)).?;
-        try testing.expect(split_str_mtp.trunk < split_res.trunk);
+        var expert_payload: u64 = 0;
+        for (plan.outputs.items) |out| {
+            if (store.isTrunkExpertKey(out.name)) expert_payload += out.size;
+        }
+        try testing.expectEqual(expert_payload, ragged_bill.shape.all_bytes);
+        try testing.expectEqual(expert_payload, split_res.trunk - split_str_mtp.trunk);
         try testing.expect(split_str_mtp.mtp > 0);
         try testing.expect(split_str_mtp.vision > 0);
         try testing.expectEqual(@as(u64, 0), split_str_nomtp.mtp);
@@ -650,4 +583,161 @@ test "mistral5_stream: cache bias resolves presets and raw router units" {
     try std.testing.expect(c.effectiveExpertCacheBias() > 0);
     c.overrides.expert_cache_bias = .{ .raw = 0.375 };
     try std.testing.expectEqual(@as(f32, 0.375), c.effectiveExpertCacheBias());
+}
+
+// Emit a real safetensors shard + index from the schema itself.
+const TestWriter = struct {
+    aa: Allocator,
+    scale: []const u8 = "F32",
+    hdr: std.ArrayList(u8) = .empty,
+    idx: std.ArrayList(u8) = .empty,
+    offset: usize = 0,
+    first: bool = true,
+    live: std.ArrayList([2]usize) = .empty,
+    frame: std.ArrayList(usize) = .empty,
+    readout: usize = 0,
+    conv: [3]usize = undefined,
+
+    fn makeShard(w: *TestWriter, dir: std.Io.Dir, cfg: *const Config, vision: bool) ![]u8 {
+        const aa = w.aa;
+        try w.hdr.append(aa, '{');
+        try w.idx.appendSlice(aa, "{\"weight_map\":{");
+        var dummy = try schema.describe(aa, cfg, w, vision);
+        dummy.deinit(aa);
+        if (vision) try schema.describeVision(cfg, w);
+        try w.hdr.append(aa, '}');
+        try w.idx.appendSlice(aa, "}}");
+        try dir.writeFile(testing.io, .{ .sub_path = store.index_name, .data = w.idx.items });
+        const shard = try aa.alloc(u8, 8 + w.hdr.items.len + w.offset);
+        std.mem.writeInt(u64, shard[0..8], w.hdr.items.len, .little);
+        @memcpy(shard[8..][0..w.hdr.items.len], w.hdr.items);
+        @memset(shard[8 + w.hdr.items.len ..], 0);
+        return shard;
+    }
+
+    fn emit(self: *@This(), name: []const u8, shape: []const c_int, wire: []const u8, elem: usize) !void {
+        var nbytes: usize = elem;
+        for (shape) |d| nbytes *= @intCast(d);
+        if (!self.first) {
+            try self.hdr.append(self.aa, ',');
+            try self.idx.append(self.aa, ',');
+        }
+        self.first = false;
+        try self.idx.print(self.aa, "\"{s}\":\"s.safetensors\"", .{name});
+        try self.hdr.print(self.aa, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ name, wire });
+        for (shape, 0..) |d, i| {
+            if (i > 0) try self.hdr.append(self.aa, ',');
+            try self.hdr.print(self.aa, "{d}", .{d});
+        }
+        try self.hdr.print(self.aa, "],\"data_offsets\":[{d},{d}]}}", .{ self.offset, self.offset + nbytes });
+        self.offset += nbytes;
+    }
+
+    pub fn get(self: *@This(), prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !@import("../tensor/api.zig").Arr {
+        if (kind == .experts) {
+            const cnt: usize = @intCast(shape[0]);
+            const tail = suffix["experts.".len..];
+            for (0..cnt) |id| {
+                const name = try std.fmt.allocPrint(self.aa, "{s}experts.{d}.{s}", .{ prefix, id, tail });
+                if (id == 1 and std.mem.eql(u8, tail, "w1.weight_scale")) try self.frame.append(self.aa, self.offset);
+                if (id == 1) try self.live.append(self.aa, .{ self.offset, self.offset + @as(usize, @intCast(shape[1] * shape[2])) });
+                try self.emit(name, shape[1..], "U8", 1);
+            }
+            return @import("../tensor/api.zig").none;
+        }
+        const name = try std.mem.concat(self.aa, u8, &.{ prefix, suffix });
+        if (std.mem.eql(u8, name, "wide_residual_readout.read_logit")) self.readout = self.offset;
+        for (schema.convNames, 0..) |key, i| {
+            if (std.mem.eql(u8, suffix, key)) self.conv[i] = self.offset;
+        }
+        const wire: []const u8 = switch (kind) {
+            .bf16, .widen, .fp8 => "BF16",
+            .f32 => "F32",
+            .scale => self.scale,
+            else => unreachable,
+        };
+        const elem: usize = switch (kind) {
+            .bf16, .widen, .fp8 => 2,
+            .f32 => 4,
+            .scale => if (std.mem.eql(u8, self.scale, "F32")) 4 else 1,
+            else => unreachable,
+        };
+        try self.emit(name, shape, wire, elem);
+        return @import("../tensor/api.zig").none;
+    }
+};
+
+test "mistral5 expert_store bills four dead experts in a packed trunk" {
+    try checkPackedPayload("F32", .fast6_g1);
+}
+
+test "mistral5 packed byte scales" {
+    try checkPackedPayload("F8_E8M0", .fast6_g1);
+    try checkPackedPayload("U8", .fast8);
+}
+
+fn checkPackedPayload(scale: []const u8, codec: @import("../encoder/mistral5_lossless_pack.zig").DenseCodec) !void {
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const tiny_fp8_json =
+        \\{
+        \\"dim": 128, "n_layers": 2, "head_dim": 32, "hidden_dim": 128,
+        \\"n_heads": 4, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 64,
+        \\"max_position_embeddings": 128, "nope": "nope",
+        \\"dsa": {"topk": 16, "n_heads": 1, "head_dim": 32, "norm_eps": 1e-6, "sharing": "full,off", "fp8_indexer": true, "fp8_kv_cache": true},
+        \\"moe": {"num_experts": 4, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 32, "num_shared_experts": 1, "expert_latent_dim": 128, "expert_latent_rms_norm": true, "shortcut_moe_pos1": false, "experts_fake_quant": "mxfp4", "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": true, "router_bias_space": "score"},
+        \\"hybrid_layer_pattern": "*E", "layer_naming_convention": "megatron",
+        \\"ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": 16.0, "unemb_logits_in_fp32": true,
+        \\"gdp": {"n_qk_heads": 1, "n_v_heads": 1, "qk_head_dim": 32, "v_head_dim": 32, "conv_kernel_size": 4, "num_householder": 1},
+        \\"residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+        \\"quantization": {"qformat_weight": "fp8_e4m3", "block_size_out": 1, "block_size_in": 32, "quantize_attn_projections": true, "quantize_indexer_q_projection": true}
+        \\}
+    ;
+    const cfg = try Config.parseParamsJson(a, tiny_fp8_json);
+
+    var w = TestWriter{ .aa = aa, .scale = scale };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = tiny_fp8_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = "{}" });
+    const shard = try w.makeShard(tmp.dir, &cfg, false);
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.safetensors", .data = shard });
+    var raw = try store.Source.open(io, a, tmp.dir);
+    defer raw.deinit();
+    _ = try store.Plan.init(&raw, &cfg, false);
+
+    var dest = testing.tmpDir(.{});
+    defer dest.cleanup();
+    _ = try @import("../encoder/mistral5_lossless_pack.zig").convert(a, io, tmp.dir, dest.dir, .{ .trunk_codec = codec, .workers = 1 });
+
+    const packed_params = try dest.dir.readFileAlloc(io, "params.json", aa, .limited(1 << 20));
+    const packed_cfg = try Config.parseParamsJson(a, packed_params);
+    var packed_src = try store.Source.open(io, a, dest.dir);
+    defer packed_src.deinit();
+    const plan = try store.Plan.init(&packed_src, &packed_cfg, false);
+    var plan_payload: u64 = 0;
+    for (plan.outputs.items) |out| plan_payload += out.size;
+
+    var dest_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dest_len = try dest.dir.realPath(io, &dest_path_buf);
+    var cat = try CheckpointCatalog.open(a, io, dest_path_buf[0..dest_len]);
+    defer cat.deinit();
+    const mcfg = ModelConfig{ .model_type = "mistral5", .mistral5 = packed_cfg };
+    const split = (try catalogResidentSplit(a, &cat, &mcfg, false, false, false, true)).?;
+
+    try testing.expect(split.trunk >= plan_payload);
+}
+
+test "mistral5 model_discovery parseStubMeta counts hybrid blocks" {
+    const parseStubMeta = @import("../model_discovery.zig").parseStubMeta;
+    const a = testing.allocator;
+    const nano = parseStubMeta(a, fixtures.config, false);
+    const flash = parseStubMeta(a, fixtures.flash_config, false);
+    try testing.expectEqual(@as(u32, 40), nano.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 52), flash.num_hidden_layers);
 }

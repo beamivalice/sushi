@@ -1232,13 +1232,12 @@ pub fn promptTailOpensThink(tail: []const u8) bool {
     return endsWithThinkOpenTag(trimmed) != null;
 }
 
-/// Which reasoning opener a rendered generation prompt ENDS with (trailing
-/// whitespace ignored): a bare `<think>`, or nothing. Generation-side protocol
-/// resolution consumes this.
-pub const ThinkTailClass = enum { bare, none };
+/// The reasoning opener at the end of a rendered generation prompt.
+pub const ThinkTailClass = enum { bare, bracket, none };
 
 pub fn promptThinkTailClass(tail: []const u8) ThinkTailClass {
     const trimmed_tail = std.mem.trimEnd(u8, tail, "\n\r\t ");
+    if (std.mem.endsWith(u8, trimmed_tail, "[THINK]")) return .bracket;
     return if (std.mem.endsWith(u8, trimmed_tail, BARE_THINK_OPENER)) .bare else .none;
 }
 
@@ -2153,6 +2152,12 @@ fn toolOrInvokeTailHolds(buf: []const u8) bool {
     };
 }
 
+const marked_bracket_call = Reading.call_token.lead() ++ tool_syntax.MISTRAL_CALL_OPEN;
+
+fn bracketCallMarker(reading: Reading) []const u8 {
+    return if (reading == .call_token) marked_bracket_call else tool_syntax.MISTRAL_CALL_OPEN;
+}
+
 /// `streamShouldBufferForTools` kept over a growing buffer, so a token costs its own bytes plus a marker's
 /// overlap, not the whole reply. A marker is judged from bytes that cannot change, so its verdict latches
 /// (`held`); only an opener still arriving (`pending`) is judged again. Reset wherever the buffer is cleared.
@@ -2178,7 +2183,7 @@ pub const ToolHoldScan = struct {
     const needles = [_][]const u8{ "<｜DSML｜", "</｜DSML｜", FUNCTION_CALLS_TAG };
     const overlap = blk: {
         var longest: usize = "\"name\"".len;
-        for (needles ++ [_][]const u8{ "<tool", "<function", BARE_INVOKE.invoke, Reading.token.close(), "<channel|>" }) |n| longest = @max(longest, n.len);
+        for (needles ++ [_][]const u8{ marked_bracket_call, "<tool", "<function", BARE_INVOKE.invoke, Reading.token.close(), "<channel|>" }) |n| longest = @max(longest, n.len);
         break :blk longest - 1;
     };
 
@@ -2233,6 +2238,13 @@ pub const ToolHoldScan = struct {
             }
         }
         for (needles) |n| if (std.mem.indexOf(u8, win, n) != null) return self.latch();
+
+        const marker = bracketCallMarker(self.reading);
+        if (std.mem.indexOf(u8, win, marker) != null) return self.latch();
+        const suffix = win[win.len -| (marker.len - 1)..];
+        if (std.mem.lastIndexOfScalar(u8, suffix, marker[0])) |i| {
+            if (std.mem.startsWith(u8, marker, suffix[i..])) self.pending = true;
+        }
 
         var scan = @max(self.tool_from, from);
         while (std.mem.indexOfPos(u8, buf, scan, "<tool")) |p| {
@@ -2528,10 +2540,14 @@ pub const ThinkScan = struct {
             return;
         }
     }
-    /// Single-pass '<'-anchored call-marker check over `buf[start..]` plus any active `last_attr_opener` 256B window.
+    /// Single-pass call-marker check over `buf[start..]` plus any active `last_attr_opener` 256B window.
     /// Enforces `<tool` follow-byte validation (`>`, ` `, `\t`, `\n`, `_`) so prose `<toolkit>`/`<toolbar>` never
     /// false-latches `saw_tool_marker` into O(N^2) rescans.
     fn scanCallMarkers(self: *ThinkScan, buf: []const u8, start: usize) void {
+        if (std.mem.indexOf(u8, buf[start..], bracketCallMarker(self.reading)) != null) {
+            self.saw_tool_marker = true;
+            return;
+        }
         if (self.last_attr_opener) |op| {
             const win_end = @min(buf.len, op + 256);
             const scan_start = @max(op, self.checked_upto -| 4);

@@ -195,9 +195,11 @@ pub fn copyRows(dst: Arr, src: Arr, n: usize) !void {
     try api.copyInto(to, from);
 }
 
-pub fn of(xfm: *trunk.Trunk) !*Model {
+pub fn of(xfm: *const trunk.Trunk) !*Model {
     return xfm.arch_state.mistral5.model orelse error.Mistral5ModelMissing;
 }
+
+pub const max_batch = 16;
 
 pub const Mistral5Model = Model;
 pub const Model = struct {
@@ -306,6 +308,32 @@ pub const Model = struct {
         return self.forward(r, &.{id}, null, .last);
     }
 
+    pub fn forwardBatch(self: *Model, reqs: []const *Request, ids: []const u32) !Arr {
+        if (reqs.len == 0 or reqs.len > max_batch or reqs.len != ids.len) return error.InvalidMistral5Input;
+        for (reqs, 0..) |r, i| {
+            if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
+            if (r.verify != null) return error.Mistral5VerifyOpen;
+            if (std.mem.indexOfScalar(*Request, reqs[0..i], r) != null) return error.InvalidMistral5Input;
+        }
+        for (reqs) |r| try r.reserve(r.cache.pos + 1);
+        const emb = try self.embed(ids);
+        defer api.free(emb);
+        errdefer for (reqs) |r| r.reset();
+        const h = try fwd.forwardBatch(self, reqs, emb);
+        defer api.free(h);
+        for (reqs) |r| {
+            if (r.mtp_enabled) try discardHandover(r);
+            try r.cache.advance(1);
+        }
+        return self.lmHead(h);
+    }
+
+    fn discardHandover(r: *Request) !void {
+        try r.cache.dsa[r.spec.dsa_count].clearRows(r.cache.pos -| 1, r.cache.pos);
+        api.free(r.hidden);
+        r.hidden = api.none;
+    }
+
     // The shared round still calls finish(0). A plain step has already committed GDP.
     pub fn verifyPlain(self: *Model, r: *Request, id: u32) !Arr {
         const keep = r.plain_keep_hidden;
@@ -349,10 +377,7 @@ pub const Model = struct {
             v.recorded = true;
         } else if (r.mtp_enabled) {
             if (n == 1 and !(self.plain_keep_hidden and r.plain_keep_hidden)) {
-                try r.cache.dsa[r.spec.dsa_count].clearRows(r.cache.pos -| 1, r.cache.pos);
-                api.free(r.hidden);
-                r.hidden = api.none;
-                return;
+                return discardHandover(r);
             }
             const skip = n -| (prime_tail_max -| rest);
             try self.primeAt(r, r.cache.pos, emb, h, n, skip, predict);
@@ -728,4 +753,181 @@ test "mistral5 recorded verify queues large settled rollback rows on GPU" {
     try restoreRow(2, hist, seq, 1);
     try std.testing.expectEqual(before + 1, api.core_mod.stats().dispatches);
     try std.testing.expectEqual(@as(f32, 2), (try api.data(f32, hist))[3 * ch - 1]);
+}
+
+test "mistral5 joined decode matches independent slots and resumes solo MTP" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const a = std.testing.allocator;
+    var c = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(a);
+    var layout = try config.parseHybridPattern(a, "M-*E");
+    defer layout.deinit(a);
+    c.n_blocks = 2;
+    c.n_sublayers = 4;
+    @memcpy(c.layers_buf[0..2], layout.layers);
+    @memcpy(c.sublayer_buf[0..4], layout.sublayer_to_block);
+    c.num_gdp_blocks = 1;
+    c.num_dsa_blocks = 1;
+    c.num_dense_blocks = 1;
+    c.num_moe_blocks = 1;
+    c.gdp.n_v_heads = 2;
+    c.gdp.n_qk_heads = 2;
+    c.n_heads = 2;
+    c.dim = 128;
+    c.hidden_dim = 256;
+    c.vocab_size = 64;
+    c.moe.num_experts = 4;
+    c.moe.top_k = 2;
+    c.moe.latent_dim = 128;
+    c.moe.expert_hidden_dim = 128;
+    c.fp8_trunk = false;
+
+    const Reader = struct {
+        o: @import("../mlx_ops.zig").Ops,
+        rng: std.Random.DefaultPrng = .init(42),
+
+        fn fast6(self: *@This(), n: c_int) !schema.DenseLin {
+            return .{
+                .mode = .fast6_g1,
+                .weight = try self.get("", "", &.{ n, schema.fast6Words(128) }, .i32),
+                .scales = try self.get("", "scales", &.{ 1, n }, .f32),
+            };
+        }
+
+        pub fn conv(self: *@This(), p: []const u8, dims: [3]c_int, k: c_int) !Arr {
+            return self.get(p, "conv", &.{ try schema.convRows(dims), k }, .bf16);
+        }
+
+        pub fn get(self: *@This(), _: []const u8, name: []const u8, shape: []const c_int, kind: schema.Kind) !Arr {
+            const core = api.core_mod;
+            const t = try core.freshHost(kind.dtype(), shape);
+            const result = try self.o.own(core.handle(t));
+            const buf = try core.hostBytes(t);
+            switch (kind) {
+                .bf16 => {
+                    for (std.mem.bytesAsSlice(u16, buf)) |*v| {
+                        const f: f32 = if (shape.len == 1) 1 else (self.rng.random().float(f32) - 0.5) / 8;
+                        v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+                    }
+                },
+                .experts => if (std.mem.endsWith(u8, name, "_scale")) @memset(buf, 120) else self.rng.random().bytes(buf),
+                .i32 => self.rng.random().bytes(buf),
+                .widen, .f32 => @memset(std.mem.bytesAsSlice(f32, buf), if (std.mem.eql(u8, name, "scales")) 0.002 else 0),
+                else => unreachable,
+            }
+            return result;
+        }
+    };
+    var reader: Reader = .{ .o = .{ .s = api.stream() } };
+    defer reader.o.deinit();
+    const empty: Request = .{ .spec = state.Spec.fromConfig(&c), .dim = c.dim, .limit = 32, .mtp_enabled = true };
+    var m: Model = .{ .allocator = a, .config = c, .storage = trunk.Weights.init(a), .weights = try schema.describe(a, &c, &reader, false), .s = api.stream(), .mtp_enabled = true, .own = empty };
+    defer m.storage.deinit();
+    defer m.weights.deinit(a);
+    const lengths = [_]usize{ 1, 5, 11, 19 };
+    const ids = [_]u32{ 3, 9, 12, 17 };
+    var slots: [4]Request = @splat(empty);
+    defer for (&slots) |*r| r.deinit();
+    var reqs: [4]*Request = undefined;
+    var expected: [4][64]f32 = undefined;
+    for (&slots, lengths, ids, 0..) |*r, n, id, i| {
+        reqs[i] = r;
+        const prompt: [19]u32 = @splat(id + 1);
+        var serial = empty;
+        defer serial.deinit();
+        try r.reserve(32);
+        api.free(try m.forward(r, prompt[0..n], null, .last));
+        serial.cache = try r.cache.clone();
+        serial.hidden = try api.retain(r.hidden);
+        const logits = try m.forwardPlain(&serial, id);
+        defer api.free(logits);
+        @memcpy(&expected[i], try api.hostResult(f32, logits, null));
+    }
+    // A draft may have populated the first uncommitted KV and index rows.
+    var stale = try mtp.draft(&m, reqs[3], ids[3], 1);
+    defer stale.deinit();
+    const joined = try m.forwardBatch(&reqs, &ids);
+    defer api.free(joined);
+    try std.testing.expectEqualSlices(c_int, &.{ 4, 64 }, api.getShape(joined));
+    try std.testing.expectEqual(api.Dtype.float32, api.dtype(joined));
+    const actual = try api.hostResult(f32, joined, null);
+    for (reqs, lengths, expected, 0..) |r, n, ref, i| {
+        try std.testing.expectEqual(n + 1, r.cache.pos);
+        try std.testing.expect(r.hidden.ctx == null);
+        try std.testing.expect(std.mem.min(f32, &ref) < std.mem.max(f32, &ref));
+        for (ref, actual[i * 64 ..][0..64]) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
+    }
+    const r = reqs[3];
+    const head = r.cache.dsa[r.spec.dsa_count];
+    for ([_]Arr{ head.kv, head.index }) |layer| {
+        const cleared = try rows(layer, 18, 19);
+        defer api.free(cleared);
+        try std.testing.expect(std.mem.allEqual(u8, try api.data(u8, cleared), 0));
+    }
+    api.free(try m.forwardPlain(r, 7));
+    try std.testing.expect(r.hidden.ctx != null);
+    var draft = try mtp.draft(&m, r, 8, 1);
+    defer draft.deinit();
+    try std.testing.expectEqual(2, draft.ids.len);
+    try r.beginVerify(draft.ids);
+    api.free(try m.forward(r, draft.ids, null, .all));
+    try m.finishVerify(r, 0);
+    try std.testing.expectEqual(22, r.cache.pos);
+    try std.testing.expect(r.verify == null and r.hidden.ctx != null);
+
+    // Exercise the packed projections and the scheduler-to-sampler boundary at both widths.
+    const g = @import("mistral5_gdp.zig").Geometry.init(c.gdp.n_v_heads);
+    m.weights.blocks[0].attention.gdp.in_proj = try reader.fast6(@intCast(g.projected + g.gate_dim));
+    m.weights.blocks[1].attention.dsa.qkv_proj = try reader.fast6(@intCast((c.n_heads + 2) * c.head_dim));
+    const scheduler = @import("../scheduler.zig");
+    const sched = @import("../arch/sched.zig");
+    const sampler = @import("../sampler.zig");
+    var xfm: trunk.Trunk = undefined;
+    xfm.config = .{ .model_type = "mistral5", .mistral5 = c };
+    xfm.arch_state = .{};
+    xfm.arch_state.mistral5.model = &m;
+    m.mtp_enabled = false;
+    var copies: [max_batch]Request = @splat(.{ .spec = empty.spec, .dim = c.dim, .limit = 32 });
+    defer for (&copies) |*copy| copy.deinit();
+    const live = try a.alloc(scheduler.Slot, max_batch);
+    defer a.free(live);
+    var loaded: @import("../model_registry.zig").LoadedModel = undefined;
+    loaded.config = &xfm.config;
+    var batch: [max_batch]*scheduler.Slot = undefined;
+    var ctxs: [max_batch]*trunk.ForwardCtx = undefined;
+    for (&copies, live, 0..) |*copy, *slot, i| {
+        if (i == 0) {
+            try copy.reserve(4);
+            api.free(try m.forwardPlain(copy, 4));
+        } else copy.cache = try copies[0].cache.clone();
+        slot.* = scheduler.Slot.initForTest(std.testing.io, a, &loaded);
+        slot.cache.step = copy.cache.pos;
+        slot.ctx.cache = &slot.cache;
+        slot.ctx.arch_ctx.mistral5.request = copy;
+        batch[i] = slot;
+        ctxs[i] = &slot.ctx;
+    }
+    var sch = scheduler.Scheduler.initForTest(std.testing.io, a);
+    var next: [max_batch]u32 = undefined;
+    for (&next, 0..) |*id, i| id.* = @intCast(i + 1);
+    var params: [max_batch]sampler.SamplingParams = @splat(.{ .temperature = 0 });
+    var sampled: [max_batch]i32 = undefined;
+    for ([_]usize{ 8, 16 }) |n| {
+        var group = batch[0..n];
+        const arm = sched.batchArm(&xfm, ctxs[0..n]).?;
+        const logits = try sched.batchedForward(&sch, a, &xfm, &group, next[0..n], ctxs[0..n], &.{}, arm, null);
+        defer a.free(logits);
+        defer for (logits) |row| api.free(row);
+        try sampler.sampleRows(sampled[0..n], logits, params[0..n], m.s);
+        for (logits, 0..) |row, i| {
+            try std.testing.expectEqualSlices(c_int, &.{ 1, 1, 64 }, api.getShape(row));
+            try std.testing.expectEqual(@as(usize, if (n == 16 and i < 8) 3 else 2), ctxs[i].cache.step);
+            try std.testing.expectEqual(std.mem.indexOfMax(f32, try api.data(f32, row)), @as(usize, @intCast(sampled[i])));
+        }
+    }
 }

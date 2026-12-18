@@ -309,6 +309,9 @@ pub fn resolveReasoningProtocol(
     const proto = proto_out;
     proto_out.* = .{};
     switch (think_tags.promptThinkTailClass(trimmed)) {
+        .bracket => {
+            if (!proto.setCloser("[/THINK]")) return false;
+        },
         .bare => {
             if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
         },

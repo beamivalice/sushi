@@ -76,6 +76,7 @@ fn block(b: anytype, ffn: cfg.FfnType) !void {
 const Block = struct {
     o: *Ops,
     r: *model.Request,
+    batch: ?[]const *model.Request = null,
     c: *const cfg.Config,
     stream: ?*stream_mod.StreamEngine = null,
     streams: Arr,
@@ -115,7 +116,10 @@ const Block = struct {
     fn mix(self: *Block) !void {
         const rot = self.mixRotates();
         const x = self.mixer orelse try self.input(null, rot);
-        const y = switch (self.w.attention) {
+        const y = if (self.batch) |reqs| switch (self.w.attention) {
+            .gdp => |w| try gdpBatch(self.o, reqs, self.slot, x, w, self.c, rot),
+            .dsa => |w| try attentionBatch(self.o, reqs, self.slot, x, w, self.c.dsa),
+        } else switch (self.w.attention) {
             .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot),
             .dsa => |w| try attention(self.o, self.r, self.slot, self.r.cache.pos, x, w, self.c.dsa),
         };
@@ -164,15 +168,66 @@ pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
     return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
 }
 
+pub fn forwardBatch(m: *model.Model, reqs: []const *model.Request, embeddings: Arr) !Arr {
+    if (reqs.len == 0 or reqs.len > model.max_batch) return error.InvalidMistral5Input;
+    try mlp.check(embeddings, .bfloat16, &.{ @intCast(reqs.len), @intCast(m.config.dim) });
+    for (reqs) |r| std.debug.assert(r.verify == null);
+    if (m.stream) |st| st.beginForward();
+    defer if (m.stream) |st| st.finishForward();
+    const x = try api.astype(embeddings, .float32);
+    defer api.free(x);
+    const streams = try api.concat(&.{ x, x, x }, 1);
+    defer api.free(streams);
+    var gdp_idx: usize = 0;
+    var dsa_idx: usize = 0;
+    for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
+        var o: Ops = .{ .s = m.s };
+        defer o.deinit();
+        const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
+        var b: Block = .{ .o = &o, .r = reqs[0], .batch = reqs, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
+        try block(&b, spec.ffn);
+        cursor.* += 1;
+    }
+    return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
+}
+
+const gdp = @import("mistral5_gdp.zig");
+
+fn gdpParams(w: W.GdpW) gdp.Params {
+    return .{ .conv = w.conv, .a_log = w.A_log, .dt_bias = w.dt_bias, .o_norm = w.o_norm };
+}
+
+fn rowViews(o: *Ops, arrays: anytype, b: usize) !@TypeOf(arrays) {
+    var views: @TypeOf(arrays) = undefined;
+    for (arrays, &views) |a, *v| v.* = try o.own(try model.rows(a, b, b + 1));
+    return views;
+}
+
+fn gdpBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
+    const params = gdpParams(w);
+    const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
+    const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
+    const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
+    var ys: [model.max_batch]Arr = undefined;
+    for (reqs, 0..) |r, b| {
+        var tmp: Ops = .{ .s = o.s };
+        defer tmp.deinit();
+        const cache = &r.cache.gdpSlice()[slot];
+        ys[b] = try o.own(if (packed_in) |joined| blk: {
+            const row = try model.rows(joined, b, b + 1);
+            defer api.free(row);
+            break :blk try gdp.applyPacked(cache, row, params, opts);
+        } else blk: {
+            const a = try rowViews(&tmp, parts, b);
+            break :blk try gdp.applySeparate(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts);
+        });
+    }
+    return linear(o, try o.own(try api.concat(ys[0..reqs.len], 0)), w.wo);
+}
+
 fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
-    const gdp = @import("mistral5_gdp.zig");
     const cache = &req.cache.gdpSlice()[slot];
-    const params: gdp.Params = .{
-        .conv = w.conv,
-        .a_log = w.A_log,
-        .dt_bias = w.dt_bias,
-        .o_norm = w.o_norm,
-    };
+    const params = gdpParams(w);
     const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
     const trace = @import("mistral5_gdp_trace.zig");
     if (req.verify) |*v| {
@@ -191,19 +246,19 @@ fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *
     return linear(o, y, w.wo);
 }
 
-pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.DsaConfig) !?Arr {
     const i = w.indexer;
-    const p: c_int = @intCast(pos);
-    const cache = &req.cache.dsaSlice()[slot];
-    const picks = try @import("mistral5_index.zig").forwardWithEps(o.s, x, .{
+    return @import("mistral5_index.zig").forwardWithEps(o.s, x, .{
         .q_input_norm = .{ .w = i.q_input_norm, .bias = i.q_input_norm_bias },
         .k_norm = .{ .w = i.k_norm, .bias = i.k_norm_bias },
         .wk = i.wk.weight,
         .weights_proj = i.weights_proj.weight,
         .wq_b = i.wq_b,
-    }, cache.index, p, dsa_cfg.norm_eps);
-    defer if (picks) |ids| api.free(ids);
-    const qkv = if (w.qkv_proj) |proj| blk: {
+    }, index, p, dsa_cfg.norm_eps);
+}
+
+fn projectQkv(o: *Ops, x: Arr, w: W.DsaW) ![3]Arr {
+    return if (w.qkv_proj) |proj| blk: {
         const joined = try fast6.linear(o.s, x, proj.weight, proj.scales);
         defer api.free(joined);
         if (o.values.len - o.count < 3) return error.GraphTooLarge;
@@ -211,6 +266,32 @@ pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
         for (split) |a| _ = try o.own(a);
         break :blk split;
     } else try projections(o, x, 3, .{ w.wq, w.wk, w.wv });
+}
+
+fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+    const qkv = try projectQkv(o, x, w);
+    var ys: [model.max_batch]Arr = undefined;
+    for (reqs, 0..) |r, b| {
+        var tmp: Ops = .{ .s = o.s };
+        defer tmp.deinit();
+        const cache = &r.cache.dsaSlice()[slot];
+        const p: c_int = @intCast(r.cache.pos);
+        const row = try model.rows(x, b, b + 1);
+        defer api.free(row);
+        const picks = try indexPicks(o, row, w, cache.index, p, dsa_cfg);
+        defer if (picks) |ids| api.free(ids);
+        const a = try rowViews(&tmp, qkv, b);
+        ys[b] = try o.own(try @import("mistral5_attn.zig").attention(a[0], a[1], a[2], cache.kv, p, picks));
+    }
+    return linear(o, try o.own(try api.concat(ys[0..reqs.len], 0)), w.wo);
+}
+
+pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+    const p: c_int = @intCast(pos);
+    const cache = &req.cache.dsaSlice()[slot];
+    const picks = try indexPicks(o, x, w, cache.index, p, dsa_cfg);
+    defer if (picks) |ids| api.free(ids);
+    const qkv = try projectQkv(o, x, w);
     const y = try o.own(try @import("mistral5_attn.zig").attention(qkv[0], qkv[1], qkv[2], cache.kv, p, picks));
     return linear(o, y, w.wo);
 }

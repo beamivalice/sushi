@@ -45,8 +45,8 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 41 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 41), specs.len);
+test "mistral5 metallib catalog resolves all 42 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 42), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -145,6 +145,12 @@ test "mistral5 metallib catalog resolves all 41 Nano and Flash kernel specs" {
             .ins = &.{ .{ .name = "z", .dtype = .float32 }, .{ .name = "decay", .dtype = .bfloat16 }, .{ .name = "beta", .dtype = .bfloat16 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
             .outs = &.{ .float32, .float32 },
             .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
+        },
+        .{
+            .name = "sushi_m5_gdp_step1",
+            .ins = &.{ .{ .name = "packed_in", .dtype = .bfloat16 }, .{ .name = "filter", .dtype = .bfloat16 }, .{ .name = "hist", .dtype = .float32 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
+            .outs = &.{ .float32, .float32, .float32 },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 24 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = false } }, .{ .name = "LOWER", .value = .{ .int = 0 } } },
         },
         .{
             .name = "sushi_mistral5_gdp_gate",

@@ -1156,6 +1156,52 @@ pub const Mxfp4W12Bill = struct {
     shape: StoreShape,
 };
 
+/// One shard per ragged bank. Charge it once at expert_h, replacing the
+/// on-disk offsets, modes and optional LUTs with the resident vectors.
+pub fn mxfp4RaggedResidentBytes(catalog: *const CheckpointCatalog, entry: *const catalog_mod.TensorEntry) u64 {
+    if (!std.mem.endsWith(u8, entry.name, ".experts.expert_h")) return 0;
+    const prefix = entry.name[0 .. entry.name.len - "expert_h".len];
+    const experts = entry.nbytes / 4;
+    // Per projection: weight, scale, row and escape offsets (one sentinel),
+    // one mode byte and four LUT bytes per expert.
+    var bytes = entry.nbytes +| 2 *| (21 *| experts +| 4);
+    const Streams = struct {
+        raw: u64 = 0,
+        bases: u64 = 0,
+        codes: u64 = 0,
+        escapes: u64 = 0,
+    };
+    var streams = [2]Streams{ .{}, .{} };
+    for (catalog.shardTensors(entry.shard_idx)) |*part| {
+        const key = part.name;
+        if (!std.mem.startsWith(u8, key, prefix) or catalog.get(key) != part) continue;
+        const one = std.mem.indexOf(u8, key, ".w1.") != null;
+        const stream = &streams[@intFromBool(!one)];
+        if (std.mem.endsWith(u8, key, ".weight")) {
+            bytes +|= part.nbytes;
+            if (part.nbytes == 0) {
+                // A zero height expands to 32 rows in each projection.
+                const latent = if (one) part.shape[1] *| 2 else part.shape[0];
+                bytes +|= latent *| 16;
+                stream.raw +|= latent;
+            }
+        } else if (std.mem.endsWith(u8, key, ".weight_scale")) {
+            stream.raw +|= part.nbytes;
+        } else if (std.mem.endsWith(u8, key, ".codes")) {
+            stream.codes +|= part.nbytes;
+        } else if (std.mem.endsWith(u8, key, ".row_base")) {
+            stream.bases +|= part.nbytes;
+        } else if (std.mem.endsWith(u8, key, ".esc_val")) {
+            stream.escapes +|= part.nbytes;
+        }
+    }
+    // Empty streams bind one element. Each escape pairs a U32 index with a byte.
+    for (streams) |st| {
+        bytes +|= @max(1, st.raw) +| @max(1, st.bases) +| @max(1, st.codes) +| 5 *| @max(1, st.escapes);
+    }
+    return bytes;
+}
+
 /// Pure O(N_tensors) catalog billing for two-matrix MXFP4 routed experts (dense or compacted ragged).
 /// Uses `union_sets = 0` because multi-wave execution streams directly through the per-layer cache slab.
 pub fn mxfp4W12BillFromCatalog(catalog: *const CheckpointCatalog, geometry: Geometry, layout: Layout) !Mxfp4W12Bill {
@@ -1174,7 +1220,7 @@ pub fn mxfp4W12BillFromCatalog(catalog: *const CheckpointCatalog, geometry: Geom
     for (catalog.tensors) |*entry| {
         if (catalog.get(entry.name) != entry) continue;
         if (isRoutedExpertKey(.mxfp4_w12_ragged, entry.name)) {
-            ragged_all +|= entry.nbytes;
+            ragged_all +|= mxfp4RaggedResidentBytes(catalog, entry);
         }
     }
     return .{

@@ -481,6 +481,7 @@ const TemplateProfile = struct {
         effort_ladder,
         no_think_word,
         reasoning_header,
+        model_settings_effort,
         default,
     };
 
@@ -509,6 +510,8 @@ const TemplateProfile = struct {
             .no_think_word
         else if (asks.reasoningHeader(f))
             .reasoning_header
+        else if (f.reads("reasoning_effort") and f.emits("[MODEL_SETTINGS]"))
+            .model_settings_effort
         else
             .default;
         return .{
@@ -852,21 +855,13 @@ pub fn formatChat(
     const rendered = try renderChatSpans(allocator, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
     defer freeSpans(allocator, rendered);
 
-    var ids = std.ArrayList(u32).empty;
-    errdefer ids.deinit(allocator);
-
-    if (chat_config.add_bos_token) {
-        if (tok.bos_id) |bos| {
-            try ids.append(allocator, bos);
-        }
-    }
-
     const body = try tok.encodeSpans(allocator, rendered);
-    defer allocator.free(body);
-    try ids.appendSlice(allocator, body);
-    log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.bytes.len, ids.items.len });
-
-    return ids.toOwnedSlice(allocator);
+    const ids = if (chat_config.add_bos_token and tok.bos_id != null and (body.len == 0 or body[0] != tok.bos_id.?)) blk: {
+        defer allocator.free(body);
+        break :blk try std.mem.concat(allocator, u32, &.{ &.{tok.bos_id.?}, body });
+    } else body;
+    log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.bytes.len, ids.len });
+    return ids;
 }
 
 /// Renders whose shipped template raised and fell to the generic format; `/props` reports it.
@@ -1602,7 +1597,10 @@ pub fn forcedCallText(allocator: std.mem.Allocator, chat_config: *const ChatConf
     tails.appendAssumeCapacity(try allocator.dupe(u8, first));
     // A tag after the name differs with the arguments: a call with none closes there instead.
     const first_trimmed = std.mem.trimStart(u8, first, " \t\r\n");
-    if (first_trimmed.len > 0 and (first_trimmed[0] == '<' or first_trimmed[0] == '[')) {
+    if (std.mem.eql(u8, first, tool_syntax.MISTRAL_CALL_ID)) {
+        // Tekken v15 can omit the ID and start the arguments immediately.
+        tails.appendAssumeCapacity(try allocator.dupe(u8, tool_syntax.MISTRAL_ARGS_OPEN));
+    } else if (first_trimmed.len > 0 and (first_trimmed[0] == '<' or first_trimmed[0] == '[')) {
         if (try renderProbeCall(allocator, chat_config, .call_empty)) |bare| {
             defer allocator.free(bare);
             const closes = if (locateProbeCall(bare)) |b| nameClose(b.after) else null;
@@ -2294,8 +2292,8 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
         .effort_ladder => .{ .word = ladderEffortFor(effort, enable_thinking) },
         // Hy4-Flash's no_think|high|max: the arm's word as the effort table sends it (xhigh and max send max).
         .no_think_word => .{ .word = if (enable_thinking) effort orelse "high" else "no_think" },
-        // Step-5's low|medium|high header (`Reasoning: <word>`): defaults to high, no thinking-off switch.
-        .reasoning_header => .{ .word = effort orelse "high" },
+        // Both templates take the effort word directly and have no thinking-off switch.
+        .reasoning_header, .model_settings_effort => .{ .word = effort orelse "high" },
         .default => .{ .word = if (enable_thinking) "high" else "no_think" },
     };
     return .{

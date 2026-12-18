@@ -1309,7 +1309,7 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     if (meta.num_hidden_layers == 0) {
         if (root.get("hybrid_layer_pattern")) |p| if (p == .string) {
             var blocks: u32 = 0;
-            for (p.string) |ch| if (ch == 'A' or ch == 'L') {
+            for (p.string) |ch| if (ch == 'M' or ch == '*') {
                 blocks += 1;
             };
             meta.num_hidden_layers = blocks;
