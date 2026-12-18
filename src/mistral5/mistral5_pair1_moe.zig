@@ -290,9 +290,8 @@ const simd_header = window_header ++
 const simd = "constexpr uint DIV=4; bool sorted=order_shape[0]>1;\n" ++ gemm ++ byRate("(x,tiles,order,y,first,stop,pitch,outPitch,K,W,col,lane,DOWN&&sorted)");
 
 const matrix_header = window_header ++
-    \\template<uint N> inline void project(const device half* x,const device uint* tiles,const device uint* order,device float* y,
-    \\    threadgroup half* x_tg,uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,uint sg,bool down) {
-    \\    uint W=N?N/2:words;
+    \\inline void project(const device half* x,const device uint* tiles,const device uint* order,device float* y,
+    \\    threadgroup half* x_tg,uint first,uint stop,uint pitch,uint outPitch,uint K,uint W,uint col,uint lane,uint sg,bool down) {
     \\    constant uint* book=m5_books[W-12];
     \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=((lane>>2)&2)*2+(lane&1)*2;
     \\    M5Window win(2*W,4*(fm*4+fn/2)+2*(sg&1)+1,1);
@@ -345,8 +344,9 @@ const matrix_header = window_header ++
 const sorted_gemm = "constexpr uint DIV=1; constexpr bool sorted=true;\n" ++ gemm;
 const smat = "constexpr uint DIV=4; constexpr bool sorted=true;\n" ++ gemm ++
     \\threadgroup half2 x_tg2[128];
+    \\project((const device half*)x,tiles,order,y,(threadgroup half*)x_tg2,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN);
     \\
-++ byRate("((const device half*)x,tiles,order,y,(threadgroup half*)x_tg2,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
+;
 
 const nax_header = window_header ++
     \\template<uint N> inline void project(const device char* x,const device float* xs,const device uint* tiles,const device uint* order,
