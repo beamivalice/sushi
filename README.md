@@ -10,6 +10,8 @@ Usage see [recommended launch commands and coding agent usage](docs/usage.md).
 Which pack suits your Mac, and running a bigger one from the SSD: [Choosing a pack and streaming](docs/usage-streaming.md).
 Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen3.8 STQ packs (Cooler-only): [Looped reasoning guide](docs/usage-loop.md).
 
+* [NemoChonk-Nano-95B-A7B-Preview-Sushi](https://huggingface.co/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi) (Mistral 5 Nano, 49.05 GiB on disk, recommended for 64 GB+ Macs, text and image input, `sushi pull nemochonk-nano`)
+* [NemoChonk-Flash-422B-A24B-Preview-Sushi](https://huggingface.co/beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi) (Mistral 5 Flash, 179.77 GiB on disk, 128 GB with SSD expert streaming, recommended for 256 GB+ Macs, text and image input, `sushi pull nemochonk-flash`)
 * [DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw) (Robust Fisher + E2E + weight-space calibrated, recommended for 64 GB+ Macs with experts [streamed](docs/dsv41-64gb-mac.md) or resident on 192 GB+, 8-category to-EOS KLD 0.1849 / 87.64% top-1, text and image input; generates on Sushi Cooler across all Apple Silicon GPUs, `sushi pull deepseek-v4.1-flash`)
 * [DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw) (requires 64 GB+ [streamed](docs/dsv41-64gb-mac.md) with `--expert-cache-bias`, recommended for 256 GB+ Macs with every expert resident, 8-category to-EOS KLD 0.0478 / 94.22% top-1, text and image input; generates on Sushi Cooler, `sushi pull deepseek-v4.1-flash:2.7bpw`)
 * [Hy4-Flash-Sushi-STQ-4bpw](https://huggingface.co/beamster/Hy4-Flash-Sushi-STQ-4bpw) (requires 96 GB+ and sushi 1.8.0 or later, up to a 1M context on 128 GB, KLD 0.0194, text and image input; Cooler-only, `sushi pull hy4-flash`)
@@ -53,7 +55,7 @@ Update with `brew upgrade sushi`.
 `sushibar` puts the server in the menu bar: the generation speed in tok/s as its title, and a menu with a live status card, Start/Stop and Load/Unload buttons (Start brings the server up empty; Load brings back the last model), a port switcher, its pages, and Log, Update and Quit buttons (Log follows the server log live; hold ⌥ for Quit & Stop).
 
 * The server listens on `127.0.0.1:12345` (Settings has a Default port).
-* Support speculative decoding: MTP for Qwen and MiMo, DFlash2 for GLM, DSpark for DeepSeek, DFly2 for Hy4-Flash, and MTP-3 for Step-5 (experimental).
+* Support speculative decoding: MTP for Qwen, MiMo and Mistral 5, DFlash2 for GLM, DSpark for DeepSeek, DFly2 for Hy4-Flash, and MTP-3 for Step-5 (experimental).
 * `return_progress: true` streams llama.cpp's `prompt_progress` (total, cache, processed, time_ms) on chat completions and completions while the prefill runs.
 * 8-bit KV cache are on by default.
 

@@ -268,6 +268,23 @@ test "pull and list reject stray arguments and validate --connections" {
     try testing.expectError(error.UnexpectedArgument, parseListArgs(&.{"--anything"}));
 }
 
+test "cli: NemoChonk catalog defaults, recommendations and pull tiers" {
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "mistral5")) return error.SkipZigTest;
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", resolveShortName("nemochonk-nano").?.repo);
+    try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", resolveShortName("nemochonk-nano:fast6").?.repo);
+    try testing.expect(recommendedAlias("nemochonk-nano", 63) == null);
+    try testing.expectEqualStrings("fast6", recommendedAlias("nemochonk-nano", 64).?.tag);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", 63) != null);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", 64) == null);
+    try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", resolveShortName("nemochonk-flash").?.repo);
+    try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", resolveShortName("nemochonk-flash:fast6").?.repo);
+    try testing.expect(recommendedAlias("nemochonk-flash", 255) == null);
+    try testing.expectEqualStrings("fast6", recommendedAlias("nemochonk-flash", 256).?.tag);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", 127) != null);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", 128) == null);
+}
+
 test "cli: hy4-flash resolves to its 4bpw pack and hy4-flash:2.25bpw to the other, each recommended by RAM" {
     try test_note.needArchs(&.{"hy4flash"});
     try testing.expectEqualStrings("beamster/Hy4-Flash-Sushi-STQ-4bpw", resolveShortName("hy4-flash").?.repo);
@@ -448,6 +465,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     var qwen = false;
     var qwen4_35b = false;
     var dsv41 = false;
+    var nano = false;
     var hy4 = false;
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
@@ -461,10 +479,14 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
             qwen4_35b = true;
         } else if (std.mem.startsWith(u8, line, "deepseek-v4.1-flash:1.75bpw")) {
             dsv41 = true;
-        } else if (std.mem.startsWith(u8, line, "hy4-flash:2.25bpw")) hy4 = true;
+        } else if (std.mem.startsWith(u8, line, "hy4-flash:2.25bpw")) {
+            hy4 = true;
+        } else if (std.mem.startsWith(u8, line, "nemochonk-nano:fast6")) nano = true;
     }
     try testing.expect(qwen and qwen4_35b and dsv41 and hy4);
-    try testing.expectEqual(@as(usize, 4), recommended);
+    const has_nano = @hasField(@import("arch/registry.zig").Tag, "mistral5");
+    try testing.expectEqual(has_nano, nano);
+    try testing.expectEqual(@as(usize, if (has_nano) 5 else 4), recommended);
     try testing.expect(std.mem.indexOf(u8, out, "may stream (--memory-budget-gb)") != null);
 }
 
@@ -555,6 +577,8 @@ test "cli: every short name is a published Sushi pack" {
             std.mem.startsWith(u8, a.repo, "beamster/Qwen4-35B-A3B-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
             std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-") or
+            std.mem.eql(u8, a.repo, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi") or
+            std.mem.eql(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi") or
             std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));
     }
 }

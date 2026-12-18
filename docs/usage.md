@@ -29,7 +29,7 @@ largest context per Mac: [README, Memory](../README.md#memory).
 
 `sushi pull <model>` downloads a pack into `~/.sushi/models/beamster/<repo>`, where `sushi serve` and `sushi run` find it
 by name. `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `qwen4-35b-a3b[:tag]`, `glm-5.3-flash[:tag]`,
-`deepseek-v4.1-flash[:tag]`, `hy4-flash[:tag]`) or `beamster/<repo>`; packs from any other org are refused. A rerun downloads only what is missing
+`deepseek-v4.1-flash[:tag]`, `hy4-flash[:tag]`, `nemochonk-nano[:fast6]`, `nemochonk-flash[:fast6]`) or `beamster/<repo>`; packs from any other org are refused. A rerun downloads only what is missing
 or changed, so it finishes an interrupted pull; until then the folder holds `.pull-incomplete`. A private repo pulls after
 `hf auth login` or with `HF_TOKEN`. A peer that accepts and never answers cannot hold a pull: every request a pull
 makes is bounded, and a bound that fires names the step it stopped.
@@ -56,7 +56,7 @@ recommends. Local test-fixture folders (`tiny-models`, `test-fixtures`) are hidd
 or `changed` in the TYPE column, with the line that says what to do. A Mac's tier is its installed RAM in whole GB. Below a pack's tier it reads `may stream (--memory-budget-gb)`:
 it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)), with no promise.
 
-| pack | runs in memory from | recommended from |
+| pack | documented RAM tier | recommended from |
 |---|---:|---:|
 | Qwen3.8-Flash-Next-Sushi-STQ-2bpw | 48 GB | 32 GB (streamed) |
 | Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw | 64 GB | 64 GB |
@@ -70,6 +70,8 @@ it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)),
 | DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw | 64 GB (experts streamed; resident from 256 GB) | 256 GB |
 | Hy4-Flash-Sushi-STQ-2.25bpw | 64 GB | 48 GB (streamed) |
 | Hy4-Flash-Sushi-STQ-4bpw | 96 GB | 96 GB |
+| NemoChonk-Nano-95B-A7B-Preview-Sushi | 64 GB (SSD expert streaming available) | 64 GB |
+| NemoChonk-Flash-422B-A24B-Preview-Sushi | 128 GB (experts streamed) | 256 GB |
 
 Sizes are the whole download; a Qwen pack's n-gram table, DeepSeek's 189 GiB of Engram tables and Hy4-Flash's Engram tables stay on the SSD and are
 never loaded. Offline, `sushi list` shows only the models on disk. Step-5 (`step5_vl`) is experimental with no published STQ pack yet, and MiMo-V2.6-Flash (`mimo_v2`) is unsupported (existing packs on disk still load, and explicit `sushi pull beamster/<repo>` still works), so `sushi pull`, `sushi list`, and WebUI Available do not offer aliases or recommendations for them ([step5-arch](step5-arch.md)).
@@ -207,6 +209,26 @@ Images, video, 8-bit KV and DFlash2 are on by default, and up to four requests d
 [DFlash2 assistant](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) under CC BY-NC-ND 4.0 (non-commercial, no
 derivatives); the smaller copy sushi builds from it in `dflash2/` on first load is a derivative, so keep it local.
 `--no-drafter` turns it off.
+
+**Mistral 5 Nano and Flash (NemoChonk)**
+
+Both Apache 2.0 packs use a FAST6-G1 trunk, FAST8 embeddings, output head and 30-layer Pixtral vision encoder,
+and dead-pruned MXFP4 experts. Both support MTP and SSD expert streaming on Sushi Cooler.
+The default tag for each is `:fast6`.
+
+**Nano-95B, 64 GB+ Macs** (49.05 GiB / 52.67 GB on disk)
+
+```bash
+sushi pull nemochonk-nano
+sushi serve --model ~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi
+```
+
+**Flash-422B, 256 GB+ Macs** (179.77 GiB / 193.02 GB on disk, also runs on 128 GB with streamed experts)
+
+```bash
+sushi pull nemochonk-flash
+sushi serve --model ~/.sushi/models/beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi
+```
 
 <a id="deepseek-launch"></a>
 **64 GB, 96 GB, and 128 GB Macs, DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw** (recommended for 64 GB+; limit 125000 on 128 GB, 93000 on 96 GB, 59000 on 64 GB)

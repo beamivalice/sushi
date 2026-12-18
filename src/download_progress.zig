@@ -121,7 +121,9 @@ pub fn parseOrgPacks(allocator: std.mem.Allocator, json: []const u8, org: []cons
         ids.deinit(allocator);
     }
     for (parsed.value) |r| {
-        if (r.private or !validRepo(org, r.id) or std.ascii.findIgnoreCase(r.id, "-Sushi-") == null or isRetiredCatalogPack(r.id) or isTestFixtureRepo(r.id)) continue;
+        if (r.private or !validRepo(org, r.id)) continue;
+        if (std.ascii.findIgnoreCase(r.id, "-Sushi-") == null and !std.ascii.endsWithIgnoreCase(r.id, "-Sushi")) continue;
+        if (isRetiredCatalogPack(r.id) or isTestFixtureRepo(r.id)) continue;
         try ids.ensureUnusedCapacity(allocator, 1);
         ids.appendAssumeCapacity(try allocator.dupe(u8, r.id));
     }
@@ -265,7 +267,7 @@ test "downloads: a repo name is one plain folder under the org" {
     try testing.expect(!validRepo("", "/anything"));
 }
 
-test "org listing: only the org's public non-retired non-fixture Sushi repos, in the API's order" {
+test "catalog org listing: only the org's public non-retired non-fixture Sushi repos, in the API's order" {
     const ids = try parseOrgPacks(testing.allocator,
         \\[{"id":"beamster/New-Pack-Sushi-3bpw","private":false},
         \\ {"id":"beamster/Secret-Sushi-1bpw","private":true},
@@ -288,10 +290,12 @@ test "org listing: only the org's public non-retired non-fixture Sushi repos, in
         \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw"},
         \\ {"id":"beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw"},
         \\ {"id":"beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw"},
-        \\ {"id":"beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw"}]
+        \\ {"id":"beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw"},
+        \\ {"id":"beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi"},
+        \\ {"id":"beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"}]
     , "beamster");
     defer freeOrgPacks(testing.allocator, ids);
-    try testing.expectEqual(@as(usize, 7), ids.len);
+    try testing.expectEqual(@as(usize, 9), ids.len);
     try testing.expectEqualStrings("beamster/New-Pack-Sushi-3bpw", ids[0]);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", ids[1]);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", ids[2]);
@@ -299,6 +303,8 @@ test "org listing: only the org's public non-retired non-fixture Sushi repos, in
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", ids[4]);
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", ids[5]);
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", ids[6]);
+    try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", ids[7]);
+    try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", ids[8]);
     try testing.expectError(error.InvalidListing, parseOrgPacks(testing.allocator, "{}", "beamster"));
 }
 

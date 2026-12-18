@@ -30,8 +30,10 @@ pub const discovery_types = model_types;
 pub const samplingDefaults = chat.samplingDefaults;
 pub const packs = struct {
     pub const product = "Mistral 5";
-    pub const published = false;
-    pub const aliases = [_]ac.Alias{};
+    pub const aliases = [_]ac.Alias{
+        .{ .name = "nemochonk-nano", .tag = "fast6", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams_experts = true },
+        .{ .name = "nemochonk-flash", .tag = "fast6", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams_experts = true },
+    };
 };
 pub const pack_layout: ac.PackLayout = .{ .prefix = "", .router_suffix = "gate.weight", .head = .{ .layer = "mtp_layers.0" } };
 pub const config_facts: ac.Facts = .{

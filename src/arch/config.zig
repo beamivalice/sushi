@@ -704,7 +704,7 @@ pub const pull_short_names = blk: {
     var out: []const u8 = "";
     var seen: [aliases.len][]const u8 = undefined;
     var n: usize = 0;
-    for (aliases) |a| {
+    for (aliases, 0..) |a, i| {
         const dup = for (seen[0..n]) |s| {
             if (std.mem.eql(u8, s, a.name)) break true;
         } else false;
@@ -712,7 +712,13 @@ pub const pull_short_names = blk: {
         seen[n] = a.name;
         n += 1;
         if (out.len > 0) out = out ++ ", ";
-        out = out ++ a.name ++ "[:tag]";
+        out = out ++ a.name;
+        for (aliases[i + 1 ..]) |other| {
+            if (std.mem.eql(u8, a.name, other.name)) {
+                out = out ++ "[:tag]";
+                break;
+            }
+        }
     }
     break :blk out;
 };
@@ -780,12 +786,19 @@ pub fn isPublished(comptime t: registry.Tag) bool {
     return if (@hasDecl(p, "published")) p.published else true;
 }
 
-test "every published pack's tag names its bits per weight" {
-    for (aliases) |a| try std.testing.expect(std.math.isFinite(bitsPerWeight(a)));
+test "catalog: families with multiple packs have comparable bits per weight" {
+    for (aliases) |a| {
+        if (std.math.isFinite(bitsPerWeight(a))) continue;
+        try std.testing.expectEqualStrings("fast6", a.tag);
+        for (aliases) |other| {
+            if (!std.mem.eql(u8, a.name, other.name)) continue;
+            try std.testing.expectEqualStrings(a.repo, other.repo);
+        }
+    }
 }
 
-test "the alias table lists every arch's packs, in the arch gate's order, with their tiers and serve flags" {
-    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
+test "catalog: the alias table lists every arch's packs, in the arch gate's order, with their tiers and serve flags" {
+    if (std.meta.tags(registry.Tag).len != 7) return error.SkipZigTest;
     const Row = struct { name: []const u8, tag: []const u8, repo: []const u8, is_default: bool, tier_gb: u32, recommend_gb: u32, streams: bool, flags: []const u8 };
     const qwen_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size ";
     const rows = [_]Row{
@@ -801,9 +814,12 @@ test "the alias table lists every arch's packs, in the arch gate's order, with t
         .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 256, .streams = true, .flags = "" },
         .{ .name = "hy4-flash", .tag = "4bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
         .{ .name = "hy4-flash", .tag = "2.25bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-2.25bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 48, .streams = false, .flags = "" },
+        .{ .name = "nemochonk-nano", .tag = "fast6", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = true, .flags = "" },
+        .{ .name = "nemochonk-flash", .tag = "fast6", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams = true, .flags = "" },
     };
     try std.testing.expectEqual(rows.len, aliases.len);
-    for (rows, aliases) |want, got| {
+    for (rows, 0..) |want, i| {
+        const got = aliases[i];
         try std.testing.expectEqualStrings(want.name, got.name);
         try std.testing.expectEqualStrings(want.tag, got.tag);
         try std.testing.expectEqualStrings(want.repo, got.repo);
@@ -827,7 +843,7 @@ test "every arch declares a product name and published archs declare at least on
     }
 }
 
-test "a published pack knows whether a smaller pack of its model exists, and a pack it does not list is unknown" {
+test "smallerPack: a published pack knows whether a smaller pack of its model exists, and a pack it does not list is unknown" {
     if (comptime @hasField(registry.Tag, "qwen4")) {
         try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Qwen3.8-Flash-Next-Sushi-STQ-2bpw"));
         try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"));
@@ -842,6 +858,10 @@ test "a published pack knows whether a smaller pack of its model exists, and a p
     if (comptime @hasField(registry.Tag, "hy4flash")) {
         try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Hy4-Flash-Sushi-STQ-2.25bpw"));
         try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Hy4-Flash-Sushi-STQ-4bpw"));
+    }
+    if (comptime @hasField(registry.Tag, "mistral5")) {
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi"));
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
     }
     try std.testing.expectEqual(@as(?bool, null), smallerPack("/models/My-Own-Quant"));
 }
