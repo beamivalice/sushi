@@ -11,6 +11,13 @@ if [ ! -x .zig-toolchain/zig ]; then
   exit 1
 fi
 
+# Warm up the Metal toolchain mount once so parallel `xcrun -sdk macosx metal`
+# build steps do not race in xcodebuild/DVTDownloads on a cold boot.
+if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+  echo "compile.sh: Metal compiler unavailable — run: xcodebuild -downloadComponent MetalToolchain" >&2
+  exit 1
+fi
+
 now_ms() {
   perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d\n", clock_gettime(CLOCK_MONOTONIC) * 1000'
 }
