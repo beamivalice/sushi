@@ -326,13 +326,12 @@ const serial_specs = [_]custom.KernelSpec{
         \\threadgroup float4 vec[176];
         \\if (tid < 176) {
         \\  uint c = tid<32 ? head*32+tid : tid<128 ? H*32+head*96+tid-32 : H*128+head*48+tid-128;
-        \\  const device float4* old = reinterpret_cast<const device float4*>(hist);
-        \\  float4 a = COLD ? float4(0) : old[c];
-        \\  float4 b = COLD ? float4(0) : old[c+stride];
-        \\  float4 d = COLD ? float4(0) : old[c+2*stride];
+        \\  device float4* window = reinterpret_cast<device float4*>(next_hist);
+        \\  float4 a = COLD ? float4(0) : window[c];
+        \\  float4 b = COLD ? float4(0) : window[c+stride];
+        \\  float4 d = COLD ? float4(0) : window[c+2*stride];
         \\  float4 x = float4(reinterpret_cast<const device bfloat4*>(packed_in)[c]);
-        \\  device float4* dst = reinterpret_cast<device float4*>(next_hist);
-        \\  dst[c]=b; dst[c+stride]=d; dst[c+2*stride]=x;
+        \\  window[c]=b; window[c+stride]=d; window[c+2*stride]=x;
         \\  float4 w[4];
         \\  for (uint j=0;j<4;++j) {
         \\    float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[4*c+j]);
@@ -388,6 +387,12 @@ pub const Cache = struct {
     state: Arr = api.none,
     hist: Arr = api.none,
     cold: bool = false,
+
+    // Keep the catalog's hist input slot. Each lane reads and shifts its own
+    // three float4s through the writable binding alone.
+    fn stepOutputs(self: *const Cache, out: Arr) [3]Arr {
+        return .{ self.state, out, self.hist };
+    }
 
     pub fn deinit(self: *Cache) void {
         if (self.state.ctx != null) api.free(self.state);
@@ -525,8 +530,6 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     if (fused) {
         const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ rows, out_dim }));
         errdefer api.free(out);
-        const next = try fresh(&.{ 3, ch });
-        errdefer api.free(next);
         try step.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
         try step.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
         try step.addOutput(&.{ 3, ch }, .float32);
@@ -536,15 +539,13 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         while (true) {
             step.grid = .{ n_heads * threads, 1, 1 };
             step.group = .{ threads, 1, 1 };
-            api.launchInPlace(k1, &.{ q, p.conv, cache.hist, p.a_log, p.dt_bias, p.o_norm }, &step, &.{ cache.state, out, next }) catch |err| {
+            api.launchInPlace(k1, &.{ q, p.conv, cache.hist, p.a_log, p.dt_bias, p.o_norm }, &step, &cache.stepOutputs(out)) catch |err| {
                 if (err != error.ThreadGroupTooLarge or threads == 256) return err;
                 threads = @divExact(threads, 2);
                 continue;
             };
             break;
         }
-        api.free(cache.hist);
-        cache.hist = next;
         cache.cold = false;
         return out;
     }
@@ -868,4 +869,16 @@ test "GDP prefill grid covers each state row and convolution tail" {
     }
     for ([_]c_int{ 63, 64, 65, 8192 }, [_]c_int{ 1, 2, 3, 256 }) |rows, tiles|
         try std.testing.expectEqual(tiles, convTiles(rows));
+}
+
+test "GDP step1 binds the same history across warm ticks" {
+    var markers: [4]u8 = undefined;
+    const cache: Cache = .{ .state = .{ .ctx = &markers[0] }, .hist = .{ .ctx = &markers[1] } };
+    for (markers[2..]) |*token| {
+        const out: Arr = .{ .ctx = token };
+        const dst = cache.stepOutputs(out);
+        try std.testing.expect(dst[0].ctx == cache.state.ctx);
+        try std.testing.expect(dst[1].ctx == out.ctx);
+        try std.testing.expect(dst[2].ctx == cache.hist.ctx);
+    }
 }

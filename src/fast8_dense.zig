@@ -302,28 +302,7 @@ pub const SWIGLU_QUANT_A8_SOURCE: [:0]const u8 =
     \\}
 ;
 
-/// Wide W8A16 GEMV (`M = 1..4`, 4 SGs/TG, `NR in {1, 2, 4}` rows/SG, 0 B TG, 0 barriers).
-/// Supports native `OT` (`T` or `float`) for zero-`astype` `applyF32Out`, `G in {64, 128}` FC,
-/// `GROUPED` FC for single-dispatch 3D grouped projections (`[groups, M, K] x [groups, N_g, K]`),
-/// and `NR` FC for multi-row coalesced `half4`/`half2` scales + `x` reuse (requires `N % NR == 0`).
-const GEMV_FOUR: [:0]const u8 =
-    \\const int M = GROUPED ? x_shape[1] : x_shape[0];
-    \\const int K = GROUPED ? x_shape[2] : x_shape[1];
-    \\const int N = GROUPED ? w_shape[1] : w_shape[0];
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint l = thread_index_in_simdgroup;
-    \\const int n_base = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
-    \\if (n_base >= N) return;
-    \\const int row_base = int(threadgroup_position_in_grid.y) * BM_V;
-    \\if (row_base >= M) return;
-    \\const int g_idx = GROUPED ? int(threadgroup_position_in_grid.z) : 0;
-    \\const int g_shift = (G == 64) ? 6 : 7;
-    \\const device T* x_g = GROUPED ? (x + int64_t(g_idx) * M * K) : x;
-    \\const device int8_t* w_base = w + (GROUPED ? (int64_t(g_idx) * N + n_base) : int64_t(n_base)) * K;
-    \\const device half* sc_g = GROUPED ? (sc + int64_t(g_idx) * (K >> g_shift) * N) : sc;
-    \\device OT* y_g = GROUPED ? (y + int64_t(g_idx) * M * N) : y;
-    \\
-    \\if (BM_V == 1 && NR == 4) {
+const four_dot =
     \\  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     \\  const device T* xr = x_g + int64_t(row_base) * K;
     \\  const device int8_t* w0 = w_base;
@@ -416,6 +395,96 @@ const GEMV_FOUR: [:0]const u8 =
     \\  const float y1 = simd_sum(acc1);
     \\  const float y2 = simd_sum(acc2);
     \\  const float y3 = simd_sum(acc3);
+;
+
+// Map IEEE bits to ascending unsigned keys, folding signed zero and NaNs
+// before comparison so fast-math cannot discard the NaN check.
+pub const greedy_tile =
+    \\threadgroup uint2 local[4];
+    \\if (thread_index_in_simdgroup == 0) {
+    \\  uint2 best = uint2(0u, UINT_MAX);
+    \\  for (uint i = 0; i < NR; ++i) {
+    \\    uint b = as_type<uint>(scores[i]);
+    \\    uint mag = b & 0x7fffffffu;
+    \\    if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[first + i])) b = 0xff800000u;
+    \\    else if (!mag) b = 0;
+    \\    uint key = b ^ ((b >> 31) ? UINT_MAX : 0x80000000u);
+    \\    if (key > best.x) best = uint2(key, first + i);
+    \\  }
+    \\  local[sg] = best;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (thread_index_in_threadgroup == 0) {
+    \\  uint2 winner = local[0];
+    \\  for (uint i = 1; i < 4; ++i)
+    \\    if (local[i].x > winner.x) winner = local[i];
+    \\  ((device uint2*)pairs)[row_base * (N / (4 * NR)) + threadgroup_position_in_grid.x] = winner;
+    \\}
+;
+
+const greedy_pick =
+    \\const uint count = pairs_shape[1];
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const device uint2* src = (const device uint2*)pairs + row * count;
+    \\uint2 best = uint2(0u, UINT_MAX);
+    \\for (uint i = thread_index_in_threadgroup; i < count; i += 256) {
+    \\  uint2 p = src[i];
+    \\  if (p.x > best.x) best = p;
+    \\}
+    \\threadgroup uint2 partial[8];
+    \\uint high = simd_max(best.x);
+    \\uint id = simd_min(best.x == high ? best.y : UINT_MAX);
+    \\if (!lane) partial[sg] = uint2(high, id);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (!sg) {
+    \\  best = lane < 8 ? partial[lane] : uint2(0u, UINT_MAX);
+    \\  high = simd_max(best.x);
+    \\  id = simd_min(best.x == high ? best.y : UINT_MAX);
+    \\  if (!lane) ids[row] = id;
+    \\}
+;
+
+const greedy_source =
+    \\using T = bfloat;
+    \\constexpr uint NR = 4;
+    \\const int K = x_shape[1], N = w_shape[0];
+    \\const int g_shift = sc_shape[0] * 64 == K ? 6 : 7;
+    \\const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
+    \\const int n_base = (threadgroup_position_in_grid.x * 4 + sg) * NR;
+    \\const int row_base = threadgroup_position_in_grid.y;
+    \\const device T* x_g = x;
+    \\const device int8_t* w_base = w + int64_t(n_base) * K;
+    \\const device half* sc_g = sc;
+++ "\n" ++ four_dot ++ "\n" ++
+    \\const float4 scores = float4(y0, y1, y2, y3);
+    \\const uint first = n_base;
+++ "\n" ++ greedy_tile;
+
+/// Wide W8A16 GEMV (`M = 1..4`, 4 SGs/TG, `NR in {1, 2, 4}` rows/SG, 0 B TG, 0 barriers).
+/// Supports native `OT` (`T` or `float`) for zero-`astype` `applyF32Out`, `G in {64, 128}` FC,
+/// `GROUPED` FC for single-dispatch 3D grouped projections (`[groups, M, K] x [groups, N_g, K]`),
+/// and `NR` FC for multi-row coalesced `half4`/`half2` scales + `x` reuse (requires `N % NR == 0`).
+const GEMV_FOUR: [:0]const u8 =
+    \\const int M = GROUPED ? x_shape[1] : x_shape[0];
+    \\const int K = GROUPED ? x_shape[2] : x_shape[1];
+    \\const int N = GROUPED ? w_shape[1] : w_shape[0];
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint l = thread_index_in_simdgroup;
+    \\const int n_base = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
+    \\if (n_base >= N) return;
+    \\const int row_base = int(threadgroup_position_in_grid.y) * BM_V;
+    \\if (row_base >= M) return;
+    \\const int g_idx = GROUPED ? int(threadgroup_position_in_grid.z) : 0;
+    \\const int g_shift = (G == 64) ? 6 : 7;
+    \\const device T* x_g = GROUPED ? (x + int64_t(g_idx) * M * K) : x;
+    \\const device int8_t* w_base = w + (GROUPED ? (int64_t(g_idx) * N + n_base) : int64_t(n_base)) * K;
+    \\const device half* sc_g = GROUPED ? (sc + int64_t(g_idx) * (K >> g_shift) * N) : sc;
+    \\device OT* y_g = GROUPED ? (y + int64_t(g_idx) * M * N) : y;
+    \\
+    \\if (BM_V == 1 && NR == 4) {
+++ "\n" ++ four_dot ++ "\n" ++
     \\  if (l == 0u) {
     \\    device OT* yd = y_g + int64_t(row_base) * N + n_base;
 ;
@@ -1222,6 +1291,23 @@ fn gemvRopeFilter(vals: []const custom.CtVal) bool {
 
 pub const metallib_specs_array = [_]custom.KernelSpec{
     .{
+        .name = "sushi_fast8_greedy",
+        .source = if (custom.is_codegen) greedy_source else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "w", .ty = .{ .fixed = .int8 } },
+            .{ .name = "sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "suppress", .ty = .{ .fixed = .bool_ } },
+        },
+        .outputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
+    },
+    .{
+        .name = "sushi_dense_pick",
+        .source = if (custom.is_codegen) greedy_pick else "",
+        .inputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
+        .outputs = &.{.{ .name = "ids", .ty = .{ .fixed = .uint32 } }},
+    },
+    .{
         .name = "sushi_fast8_rotate_a16",
         .header = if (custom.is_codegen) HAD128_HEADER else "",
         .source = if (custom.is_codegen) ROTATE_A16_SOURCE else "",
@@ -1929,6 +2015,59 @@ pub fn quantizeSwigluRows(
         .k = k,
         .batch = batch,
     };
+}
+
+var greedy_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var pick_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn greedyArgmax(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, suppress: ?mlx.mlx_array) !mlx.mlx_array {
+    const wi = try validateWeight(w, sc, try greedyWidth(x));
+    if (wi.n != 262144) return error.InvalidShape;
+    const mk = try makeKernel(&greedy_kernel, "sushi_fast8_greedy", &.{ "x", "w", "sc", "suppress" }, &.{"pairs"}, greedy_source, "");
+    return greedyRows(s, mk, x, w, sc, suppress, @divExact(wi.n, 16));
+}
+
+pub fn greedyWidth(x: mlx.mlx_array) !c_int {
+    if (x.ctx == null or mlx.mlx_array_dtype(x) != .bfloat16) return error.UnsupportedDtype;
+    var buf: [8]c_int = undefined;
+    const sh = try readShape(x, &buf);
+    if (sh.len != 2 or sh[0] < 1 or sh[0] > 8 or sh[1] <= 0) return error.InvalidShape;
+    return sh[1];
+}
+
+/// Each row follows the single-token A16 accumulation order, including on NAX.
+pub fn greedyRows(s: mlx.mlx_stream, mk: mlx.mlx_fast_metal_kernel, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, suppress: ?mlx.mlx_array, tiles: c_int) !mlx.mlx_array {
+    const rotated = try rotateA16Rows(s, x);
+    defer _ = mlx.mlx_array_free(rotated);
+    const rows = mlx.getShape(rotated)[0];
+    const wc = try ensureContiguous(s, w);
+    defer _ = mlx.mlx_array_free(wc);
+    const scc = try ensureContiguous(s, sc);
+    defer _ = mlx.mlx_array_free(scc);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, tiles, 2 }, 3, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tiles * 128, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    var pairs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    const mask = if (suppress) |m| blk: {
+        const shape = mlx.getShape(m);
+        if (mlx.mlx_array_dtype(m) != .bool_ or shape.len != 1 or shape[0] != mlx.getShape(w)[0]) return error.InvalidShape;
+        break :blk try ensureContiguous(s, m);
+    } else try mlx.newData(&[_]bool{false}, &.{1}, .bool_);
+    defer _ = mlx.mlx_array_free(mask);
+    try applyKernel(mk, cfg, &.{ rotated, wc, scc, mask }, &pairs, s);
+    defer _ = mlx.mlx_array_free(pairs[0]);
+
+    const pick = try makeKernel(&pick_kernel, "sushi_dense_pick", &.{"pairs"}, &.{"ids"}, greedy_pick, "");
+    const reduce = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(reduce);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(reduce, &[_]c_int{rows}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(reduce, 256, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(reduce, 256, 1, 1));
+    var ids = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(pick, reduce, &pairs, &ids, s);
+    return ids[0];
 }
 
 fn gemvW8A16(
@@ -3738,4 +3877,54 @@ test "fast8_dense: gather dequant reorders signed H128 blocks on Cooler" {
         try testing.expectEqualSlices(f32, rows[id * 256 ..][0..256], got[i * 256 ..][0..256]);
     }
     for (got[3 * 256 ..]) |v| try testing.expectEqual(@as(f32, 0), v);
+}
+
+test "fast8_dense greedy head CPU bindings" {
+    var out: custom.Resolved = undefined;
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_greedy", &.{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "w", .dtype = .int8 },
+        .{ .name = "sc", .dtype = .float16 },
+        .{ .name = "suppress", .dtype = .bool_ },
+    }, &.{.uint32}, &.{}, &out));
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_dense_pick", &.{.{ .name = "pairs", .dtype = .uint32 }}, &.{.uint32}, &.{}, &out));
+}
+
+// Model the per-thread scan and cross-lane merge separately. A tie can
+// reach lane zero after the earlier index has gone to a different lane.
+test "fast8_dense greedy head CPU ordered pairs across FAST6 and FAST8 tiles" {
+    const Pair = struct {
+        key: u32 = 0,
+        id: u32 = std.math.maxInt(u32),
+
+        fn offer(best: *@This(), score: f32, id: u32, suppressed: bool) void {
+            var bits: u32 = @bitCast(if (suppressed) -std.math.inf(f32) else score);
+            const mag = bits & 0x7fffffff;
+            if (mag > 0x7f800000) bits = 0xff800000;
+            if (mag == 0) bits = 0;
+            const key = bits ^ @as(u32, if (bits >> 31 != 0) 0xffffffff else 0x80000000);
+            if (key > best.key) best.* = .{ .key = key, .id = id };
+        }
+    };
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    var masked: Pair = .{};
+    masked.offer(inf, 0, true);
+    try testing.expectEqual(0, masked.id);
+    masked.offer(nan, 1, false);
+    try testing.expectEqual(0, masked.id);
+    for ([_]u32{ 8, 16 }) |width| {
+        for ([_][3]f32{ .{ nan, -inf, -nan }, .{ nan, -3, -3 }, .{ -inf, -0.0, 0.0 }, .{ 3, inf, inf }, .{ -2, -1, 4 } }, [_]u32{ 0, 1, 1, 1, 2 }) |scores, expected| {
+            var lanes: [256]Pair = @splat(.{});
+            lanes[0].offer(inf, 0, true);
+            lanes[255].offer(inf, width * 255, true);
+            const ids = [_]u32{ 1, width * 255 + 1, width * 256 };
+            for (ids, scores) |id, score| lanes[@divTrunc(id, width) % 256].offer(score, id, false);
+            var winner: Pair = .{};
+            for (lanes) |p| {
+                if (p.key > winner.key or (p.key == winner.key and p.id < winner.id)) winner = p;
+            }
+            try testing.expectEqual(if (expected == 0) @as(u32, 0) else ids[expected], winner.id);
+        }
+    }
 }

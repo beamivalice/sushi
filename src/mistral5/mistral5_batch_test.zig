@@ -24,7 +24,7 @@ test "mistral5 packed prefill caps each joined span at the chunk and group limit
     var m: model.Model = undefined;
     m.stream = null;
     xfm.arch_state.mistral5.model = &m;
-    try std.testing.expectEqual(32, native.packedMaxTokens(&xfm));
+    try std.testing.expectEqual(64, native.packedMaxTokens(&xfm));
     xfm.config.static_prefill_chunk = 12;
     try std.testing.expectEqual(12, native.packedMaxTokens(&xfm));
     var loaded: @import("../model_registry.zig").LoadedModel = undefined;

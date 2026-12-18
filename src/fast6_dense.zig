@@ -949,8 +949,7 @@ pub const G1_SG8X8_W6A16_SOURCE: [:0]const u8 =
 ;
 
 // Each SIMD group reads four consecutive 96-byte blocks per iteration.
-pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
-    \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
+const g1_dot =
     \\const int M = x_shape[0];
     \\const int K = x_shape[1];
     \\const int N = w_shape[0];
@@ -1013,6 +1012,19 @@ pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\    }
     \\  }
     \\}
+;
+
+const greedy_source =
+    \\using T = bfloat;
+    \\constexpr int BM_V = 1;
+++ "\n" ++ g1_dot ++ "\n" ++
+    \\const float2 scores = float2(simd_sum(acc[0][0]) * sc[n], simd_sum(acc[1][0]) * sc[n + 1]);
+    \\const uint first = n;
+++ "\n" ++ fast8_dense.greedy_tile;
+
+pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
+    \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
+++ "\n" ++ g1_dot ++ "\n" ++
     \\#pragma clang loop unroll(full)
     \\for (short i = 0; i < NR; i++) {
     \\  if (n + i >= N) continue;
@@ -1435,6 +1447,18 @@ pub const g1_score_spec: custom.KernelSpec = .{
 
 pub const metallib_specs: []const custom.KernelSpec = &.{
     .{
+        .name = "sushi_fast6_g1_greedy",
+        .header = if (custom.is_codegen) fast6_g1_tables.MSL_GEMV_HEADER else "",
+        .source = if (custom.is_codegen) greedy_source else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .fixed = .bfloat16 } },
+            weight,
+            row_scale,
+            .{ .name = "suppress", .ty = .{ .fixed = .bool_ } },
+        },
+        .outputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
+    },
+    .{
         .name = "sushi_fast6_g1_quant_a8",
         .header = if (custom.is_codegen) G1_QUANT_HEADER else "",
         .source = if (custom.is_codegen) G1_QUANT_A8_SOURCE else "",
@@ -1744,6 +1768,15 @@ fn quantizeG1(s: mlx.mlx_stream, x: mlx.mlx_array, rotated: bool) !QuantizedActi
     var outs = [_]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
     try applyKernel(mk, cfg, &.{ x3, m_arr, rpad_arr }, &outs, s);
     return .{ .xq = outs[0], .xs = outs[1], .batch = batch, .rows = rows, .rpad = rpad, .k = k };
+}
+
+var greedy_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn greedyArgmax(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, suppress: ?mlx.mlx_array) !mlx.mlx_array {
+    const wi = try validateWeight(w, sc, try fast8_dense.greedyWidth(x));
+    if (!wi.is_g1 or wi.n != 262144) return error.InvalidShape;
+    const mk = try makeKernel(&greedy_kernel, "sushi_fast6_g1_greedy", &.{ "x", "w", "sc", "suppress" }, &.{"pairs"}, greedy_source, fast6_g1_tables.MSL_GEMV_HEADER);
+    return fast8_dense.greedyRows(s, mk, x, w, sc, suppress, @divExact(wi.n, 8));
 }
 
 fn gemvG1W6A16(
@@ -3459,4 +3492,14 @@ test "FAST6 verify tiles and native BF16 to FP32 bindings" {
         try testing.expect(custom.resolveSpecs(metallib_specs, name, &.{ x, w, sc }, &.{.float32}, &.{ t, .{ .name = "BM_V", .value = .{ .int = 3 } } }, &resolved));
     }
     try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_sg8x8_w6a16", &.{ x, w, sc }, &.{.float32}, &.{}, &resolved));
+}
+
+test "fast6_dense greedy head CPU bindings" {
+    var out: custom.Resolved = undefined;
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_greedy", &.{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "w", .dtype = .int32 },
+        .{ .name = "sc", .dtype = .float32 },
+        .{ .name = "suppress", .dtype = .bool_ },
+    }, &.{.uint32}, &.{}, &out));
 }
