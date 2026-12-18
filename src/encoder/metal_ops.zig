@@ -411,6 +411,8 @@ const SwigluParams = extern struct {
     cols: u32,
     limit: f32,
     post_silu_clamp: u32,
+    /// 0: SwiGLU of `g` and `u`; 1: NemoChonk's `relu(limit tanh(g / limit))^2`, no `u`.
+    relu2: u32 = 0,
 };
 
 const SyrkParams = extern struct {
@@ -536,6 +538,20 @@ pub fn encodeSwiglu(
     pass.pipeline(pipes.fused_swiglu_clamp_f32);
     pass.buffer(g_buf, g_offset, 0);
     pass.buffer(u_buf, u_offset, 1);
+    pass.buffer(out_buf, out_offset, 2);
+    pass.constant(p, 3);
+    const tx: usize = @min(cols, 256);
+    pass.dispatch(.{ .x = cols, .y = rows }, .{ .x = tx, .y = 1 });
+}
+
+/// `out[rows, cols] = relu(c tanh(g / c))^2` in f32: a two-projection (NemoChonk) expert's down input from its gate
+/// products, through `fused_swiglu_clamp_f32`'s `relu2` mode.
+pub fn encodeRelu2Clamp(pass: metal.Pass, pipes: Pipelines, g_buf: metal.Buffer, g_offset: usize, out_buf: metal.Buffer, out_offset: usize, rows: usize, cols: usize, c: f32) void {
+    if (rows == 0 or cols == 0) return;
+    const p = SwigluParams{ .rows = @intCast(rows), .cols = @intCast(cols), .limit = c, .post_silu_clamp = 0, .relu2 = 1 };
+    pass.pipeline(pipes.fused_swiglu_clamp_f32);
+    pass.buffer(g_buf, g_offset, 0);
+    pass.buffer(g_buf, g_offset, 1);
     pass.buffer(out_buf, out_offset, 2);
     pass.constant(p, 3);
     const tx: usize = @min(cols, 256);
@@ -1122,6 +1138,7 @@ const ops_msl: [:0]const u8 =
     \\    uint cols;
     \\    float limit;
     \\    uint post_silu_clamp;
+    \\    uint relu2;
     \\};
     \\
     \\kernel void fused_swiglu_clamp_f32(
@@ -1133,6 +1150,11 @@ const ops_msl: [:0]const u8 =
     \\    if (gid.x >= p.cols || gid.y >= p.rows) return;
     \\    const ulong off = ulong(gid.y) * ulong(p.cols) + ulong(gid.x);
     \\    const float gv = g[off];
+    \\    if (p.relu2 != 0u) {
+    \\        const float r = max(p.limit * precise::tanh(gv / p.limit), 0.0f);
+    \\        out[off] = r * r;
+    \\        return;
+    \\    }
     \\    const float uv = u[off];
     \\    const float uc = (p.limit > 0.0f) ? clamp(uv, -p.limit, p.limit) : uv;
     \\    float sv;

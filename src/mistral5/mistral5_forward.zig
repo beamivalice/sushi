@@ -366,7 +366,7 @@ pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *
     const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
     const y = try o.own(switch (w.bank) {
         .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
-        .dense, .ragged => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
+        .dense, .ragged, .stq => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
     });
     const up = try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
     const rot_w2 = canFuseRotate(up, w.shared_experts.w2);

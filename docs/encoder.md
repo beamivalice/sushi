@@ -552,6 +552,22 @@ tower takes seconds of CPU. Tests: `hy4 vision affine8` (`HY4_STQ_TINY`) and `st
 
 Code sources are selected with exactly one of `--capture <calib dir>` (reading `calib/{mlp-in-LL.{bf16,f32},route-LL.u16,trunk-LL.safetensors,trunk-head.safetensors}` from `sushi kld capture --layer-major`, verifying the capture manifest's source hashes, enforcing `MLX_ENABLE_TF32=0` for expert Hessian recomputation, and using Step-5's post-SiLU clamped SwiGLU `limit = 7` for routed `down_proj` Hessians), `--identity-hessian`, or `--synthetic-codes`. `--resume` validates every existing shard's `pack_revision`, `tile_order`, and file size against `data_offsets` up front, refuses an empty or missing `--out` (`ResumeNothingToResume`), and resumes from the remaining shards (with `F_FULLFSYNC` before publish); `SUSHI_ENCODER_STEP5_LAYERS=<L,...>` encodes a layer subset for timing runs. Tests: `step5 convert` (`STEP5_BF16_TINY_STQ`) and `./tests/test_step5_pack_recipe.sh`.
 
+<a id="mistral5"></a>
+### Mistral 5 (`bento pack-mistral5`)
+
+`bento pack-mistral5 --model <consolidated checkpoint> --out <empty dir>` keeps the routed experts lossless by default
+(`--experts mxfp4`, [pack-format](pack-format.md#experimental-mistral-5-dense-weights)). `--experts stq
+--identity-hessian` re-rounds every trunk MoE layer's experts from their exact MXFP4 values to PAIR1 (`pair1-w16-v1`)
+at `--experts-k` (default 2.5, 1.5 to 4 in 0.125 steps) against identity Hessians, with `--batch` experts searched
+together (default 16). `w1` becomes the `gate_proj` bank and `w2` the `down_proj` bank, written pair-major
+([layout](pack-format.md#mistral5-stq)). The dense trunk, embeddings, head, vision tower and the MTP head's experts are
+written as in the lossless pack. Mistral 5 has no calibration capture yet: `--experts stq` needs `--identity-hessian`
+(`Mistral5StqNeedsIdentityHessian`), and `--experts-k` or `--identity-hessian` without it is refused
+(`Mistral5StqFlagWithoutStq`). There is no `--resume`; the output folder must be empty.
+
+On the Nano-95B checkpoint (28 MoE layers of 512 experts, latent 768, hidden 4096, M2 Max) a K2.5 layer took about
+215 s. Quality and size: [quality-kld](quality-kld.md#mistral5-stq).
+
 ## Generic tensor quantization (`bento quant`, `dequant`, `verify`) & adapter folding (`bento fold`)
 
 `bento quant` / `bento dequant` / `bento verify` (`src/encoder/stq_tensor.zig`) quantize, dequantize, or verify any `.safetensors` file or sharded directory with zero model-architecture assumptions (and `bento fold loop` / `bento fold dspark` fold LoRA loop and DSpark adapters into STQ weights):

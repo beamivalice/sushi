@@ -27,7 +27,17 @@ fn eq(x: Bytes, y: Bytes) bool {
 pub const PruneMode = enum { per_expert, per_layer };
 pub const DenseCodec = enum { fast6_g1, fast8 };
 pub const OutputCodec = enum { fast8, bf16 };
+/// Writes one trunk layer's routed experts in another format. `write` creates shard `file` in `dir` holding every
+/// tensor of raw sublayer `sublayer`'s bank; `expert_quant` is the JSON object the pack's `params.json` stamps.
+pub const ExpertWriter = struct {
+    ctx: *anyopaque,
+    write: *const fn (ctx: *anyopaque, dir: Io.Dir, sublayer: u32, file: Bytes) anyerror!void,
+    expert_quant: Bytes,
+};
+
 pub const Options = struct {
+    /// Null keeps the trunk experts as lossless MXFP4. The MTP experts always stay MXFP4.
+    trunk_experts: ?ExpertWriter = null,
     prune_mode: PruneMode = .per_expert,
     block32_only: bool = false,
     trunk_codec: DenseCodec = .fast6_g1,
@@ -833,6 +843,34 @@ fn layer(w: *Writer, src: *const Source, prefix: Bytes, cfg: Config, opt: Option
     w.stats.layers += 1;
 }
 
+/// Hands layer `prefix` (`layers.S.experts`) to `hook`, then indexes the shard it wrote.
+fn hookedLayer(w: *Writer, prefix: Bytes, cfg: Config, hook: ExpertWriter) !void {
+    const dir = w.dir orelse return error.InvalidOptions;
+    const sub = std.fmt.parseInt(u32, prefix["layers.".len .. prefix.len - ".experts".len], 10) catch return error.InvalidIndex;
+    w.stats.shards += 1;
+    const name = try fmt(w.a, "consolidated-{d:0>5}.safetensors", .{w.stats.shards});
+    try hook.write(hook.ctx, dir, sub, name);
+    const f = try dir.openFile(w.io, name, .{});
+    defer f.close(w.io);
+    var prefix_len: [8]u8 = undefined;
+    try readAt(f, w.io, 0, &prefix_len);
+    const len = std.mem.readInt(u64, &prefix_len, .little);
+    if (len > 100_000_000) return error.InvalidHeader;
+    const raw = try w.a.alloc(u8, len);
+    try readAt(f, w.io, 8, raw);
+    const header = try std.json.parseFromSliceLeaky(std.json.Value, w.a, raw, .{});
+    if (header != .object) return error.InvalidHeader;
+    var it = header.object.iterator();
+    while (it.next()) |kv| {
+        if (eq(kv.key_ptr.*, "__metadata__")) continue;
+        const d = try std.json.parseFromValueLeaky(Desc, w.a, kv.value_ptr.*, .{});
+        if (try w.index.weight_map.map.fetchPut(w.a, kv.key_ptr.*, name) != null) return error.DuplicateWeight;
+        w.stats.output_bytes += d.data_offsets[1] - d.data_offsets[0];
+    }
+    w.stats.layers += 1;
+    w.stats.experts += cfg.moe.num_experts;
+}
+
 fn checkQscale(d: Desc, weight: Desc) !void {
     if (!(eq(d.dtype, "F32") or eq(d.dtype, "F8_E8M0") or eq(d.dtype, "U8"))) return error.UnsupportedDtype;
     if (!std.mem.eql(usize, d.shape, &.{ weight.shape[0], weight.shape[1] / 32 })) return error.BadShape;
@@ -1021,6 +1059,7 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
 /// is written last. Stats count tensor payload bytes, excluding JSON and headers.
 pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Options) !Stats {
     if (opt.workers == 0 or opt.workers > 128 or (!opt.dry_run and destination == null)) return error.InvalidOptions;
+    if (opt.trunk_experts != null and opt.dry_run) return error.InvalidOptions;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1065,6 +1104,10 @@ pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Op
     if (prefixes.count() == 0) return error.MissingWeight;
     for (prefixes.keys(), prefixes.values()) |prefix, count| {
         if (count != 4 * cfg.moe.num_experts) return error.IncompleteLayer;
+        if (opt.trunk_experts) |hook| if (std.mem.startsWith(u8, prefix, "layers.")) {
+            try hookedLayer(&w, prefix, cfg, hook);
+            continue;
+        };
         try layer(&w, &src, prefix, cfg, opt, jobs);
     }
     if (w.dir) |dir| {
@@ -1077,9 +1120,10 @@ pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Op
             .output_codec = opt.output_codec,
             .vision_codec = opt.vision_codec,
             .embedding_codec = "fast8",
-            .expert_format = "mxfp4",
+            .expert_format = if (opt.trunk_experts != null) "stq" else "mxfp4",
         }, .{});
         try params.object.put(a, "sushi_mistral5_pack", try std.json.parseFromSliceLeaky(std.json.Value, a, meta, .{}));
+        if (opt.trunk_experts) |hook| try params.object.put(a, "expert_quant", try std.json.parseFromSliceLeaky(std.json.Value, a, hook.expert_quant, .{}));
         try source.copyFile("tekken.json", dir, "tekken.json", io, .{ .replace = false });
         try dir.writeFile(io, .{ .sub_path = "params.json", .flags = .{ .exclusive = true }, .data = try std.json.Stringify.valueAlloc(a, params, .{ .whitespace = .indent_2 }) });
     }

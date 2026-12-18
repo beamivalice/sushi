@@ -630,3 +630,24 @@ uses U32 `.esc_idx` and U8 `.esc_val` with matching lengths. The loader
 checks exact escape coverage in increasing, unpadded expert-local order.
 Empty resident streams bind one dummy element. All offsets, padding and
 dummy elements are included in the mapped weight bill.
+
+<a id="mistral5-stq"></a>
+### Mistral 5 STQ experts
+
+`bento pack-mistral5 --experts stq` ([encoder](encoder.md#mistral5)) stamps `expert_format = "stq"` in
+`sushi_mistral5_pack` and a top-level `expert_quant` block in `params.json` (`format` `stq`, `k`, `codebook`,
+`window`, `codebook_table`, `codebook_digest`, `tile_order = "pair_major"`, `encoder`, `hessian`). Each trunk MoE
+layer, named by its mixer sublayer S, is one shard holding two pair-major banks at one rate `n = 16k`. There is no
+`up_proj`.
+
+| Tensor | Dtype | Shape |
+|---|---|---|
+| `layers.S.mlp.switch_mlp.gate_proj.g0.trellis_pm` (`w1`) | U16 | `[E, H/32, L/16, 2, n]` |
+| `layers.S.mlp.switch_mlp.gate_proj.g0.suh`, `.svh` | F16 | `[E, L]`, `[E, H]` |
+| `layers.S.mlp.switch_mlp.down_proj.g0.trellis_pm` (`w2`) | U16 | `[E, L/32, H/16, 2, n]` |
+| `layers.S.mlp.switch_mlp.down_proj.g0.suh`, `.svh` | F16 | `[E, H]`, `[E, L]` |
+
+U8 `__pad__.<shard>.N` tensors fill each trellis out to a 16 KiB page. The MTP head's experts keep the MXFP4
+layout above. The dense trunk uses the codecs of the lossless pack. The loader moves each expert's tiles into the
+pack order `[E, in/16, out/16, n]` once and keeps every expert resident: a load that would stream them is refused
+(`Mistral5StqStreamingUnsupported`). A pack-order trellis or a second rate group is refused as an unknown weight.

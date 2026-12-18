@@ -115,6 +115,14 @@ fn swiglu(act: []f32, up: []const f32, limit: f32, post: bool) void {
     }
 }
 
+/// NemoChonk's non-gated expert activation in place: `relu(c * tanh(g / c))^2` over the gate products alone.
+fn relu2Clamp(act: []f32, c: f32) void {
+    for (act) |*g| {
+        const r = @max(c * std.math.tanh(g.* / c), 0);
+        g.* = r * r;
+    }
+}
+
 fn ScratchSlot(comptime T: type) type {
     return struct {
         busy: std.atomic.Value(bool) = .init(false),
@@ -182,6 +190,9 @@ pub const RowsHessians = struct {
     arch: source.Arch = .qwen4_exp,
     limit: f32 = 0,
     post_silu_clamp: bool = false,
+    /// A two-projection (`w12`) expert's down input is `relu(c * tanh(gate / c))^2` with this `c`, no up (NemoChonk);
+    /// 0 = SwiGLU. Its down Grams run one expert a pass (`down`), or on the CPU in `.cpu` gram mode.
+    relu2_clamp: f32 = 0,
     max_rows: usize = 0,
     allow_bf16_down: bool = false,
     gram: GramPolicy = .{},
@@ -265,6 +276,8 @@ pub const RowsHessians = struct {
         if (self.gram.mode == .cpu) {
             return .{ .ctx = self, .gate_up = gateUpCpu, .down = downCpu, .batch_gate_up = batchGateUpCpu, .batch_down = batchDownCpu, .cpu_background = true };
         }
+        // The grouped down kernels run SwiGLU; a two-projection expert's down Grams go one expert a pass.
+        if (self.relu2_clamp > 0) return .{ .ctx = self, .gate_up = gateUp, .down = down, .batch_gate_up = batchGateUp };
         var hs = self.metalSource();
         if (self.gram.mode == .hybrid) {
             hs.cpu_batch_gate_up = batchGateUpCpu;
@@ -324,8 +337,10 @@ pub const RowsHessians = struct {
         if (scratch.len < needed) scratch.* = try a.realloc(scratch.*, needed);
         const work = scratch.*[0..work_len];
         const weights = scratch.*[work_len..];
+        const gated = self.relu2_clamp == 0;
         if (is_down) {
-            for ([_]source.ProjRole{ .gate, .up }, 0..) |role, p| {
+            const roles: []const source.ProjRole = if (gated) &.{ .gate, .up } else &.{.gate};
+            for (roles, 0..) |role, p| {
                 var reader = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(work));
                 try self.src.readExpertPublic(reader.allocator(), self.arch, self.layer, self.mtp, role, expert, hid, inter, weights[p * weight_len ..][0..weight_len]);
             }
@@ -352,10 +367,11 @@ pub const RowsHessians = struct {
             if (is_down) {
                 const up = work[x.len + act.len ..][0..act.len];
                 const k: c_int = @intCast(hid);
-                for ([_][]f32{ act, up }, 0..) |dst, p| {
+                const outs = [_][]f32{ act, up };
+                for (outs[0 .. @as(usize, 1) + @intFromBool(gated)], 0..) |dst, p| {
                     blas.cblas_sgemm(row_major, no_trans, no_trans, @intCast(m), dim, k, 1, x.ptr, k, weights.ptr + p * weight_len, dim, 0, dst.ptr, dim);
                 }
-                swiglu(act, up, self.limit, self.post_silu_clamp);
+                if (gated) swiglu(act, up, self.limit, self.post_silu_clamp) else relu2Clamp(act, self.relu2_clamp);
             }
             cblas_ssyrk(row_major, lower, trans, dim, @intCast(m), scale, act.ptr, dim, if (first == 0) 0 else 1, out.ptr, dim);
         }
@@ -665,7 +681,7 @@ pub const RowsHessians = struct {
         const gram_entry = try self.ctx.acquirePooled(i_dim * i_dim * @sizeOf(f32));
         defer self.ctx.releasePooled(gram_entry);
 
-        if (self.useBf16Down()) {
+        if (self.relu2_clamp == 0 and self.useBf16Down()) {
             const w_bytes = 2 * h_dim * i_dim * @sizeOf(u16);
             const w_entry = try self.ctx.acquirePooled(w_bytes);
             defer self.ctx.releasePooled(w_entry);
@@ -691,8 +707,9 @@ pub const RowsHessians = struct {
             const w_entry = try self.ctx.acquirePooled(w_bytes);
             defer self.ctx.releasePooled(w_entry);
             const w_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, w_entry.buf.bytes()[0..w_bytes]));
+            const gated = self.relu2_clamp == 0;
             try self.src.readExpertPublic(self.allocator, self.arch, self.layer, self.mtp, .gate, expert, h_dim, i_dim, w_f32[0 .. h_dim * i_dim]);
-            try self.src.readExpertPublic(self.allocator, self.arch, self.layer, self.mtp, .up, expert, h_dim, i_dim, w_f32[h_dim * i_dim ..]);
+            if (gated) try self.src.readExpertPublic(self.allocator, self.arch, self.layer, self.mtp, .up, expert, h_dim, i_dim, w_f32[h_dim * i_dim ..]);
 
             const rows_entry = try self.ctx.acquirePooled(eff * h_dim * @sizeOf(f32));
             defer self.ctx.releasePooled(rows_entry);
@@ -701,9 +718,12 @@ pub const RowsHessians = struct {
             metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, 0, rows_entry.buf, 0, eff);
             metal_ops.barrierIfM3(pass);
             metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
-            metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, h_dim * i_dim * @sizeOf(f32), u_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
+            if (gated) metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, h_dim * i_dim * @sizeOf(f32), u_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
+            if (gated)
+                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp)
+            else
+                metal_ops.encodeRelu2Clamp(pass, pipes, g_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.relu2_clamp);
             metal_ops.barrierIfM3(pass);
             metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, gram_entry.buf, 0, eff, i_dim, self.gramScale(m_total), 0.0);
             try waitPass(pass);
@@ -859,7 +879,7 @@ pub const RowsHessians = struct {
                 const a = rh.allocator;
                 const len = rh.geom.hidden * rh.geom.inter;
                 const bytes = switch (rh.arch) {
-                    .deepseek_v41, .mimo_v2 => len / 2 + len / 32,
+                    .deepseek_v41, .mimo_v2, .mistral5 => len / 2 + len / 32,
                     else => len * @sizeOf(u16),
                 };
                 var local = ReaderSlot{};

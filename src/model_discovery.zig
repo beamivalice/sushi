@@ -324,7 +324,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
-        .mxfp4_w12, .mxfp4_w12_ragged => {},
+        .mxfp4_w12, .mxfp4_w12_ragged, .stq_w12 => {},
         .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();

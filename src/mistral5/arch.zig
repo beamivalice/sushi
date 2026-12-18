@@ -63,9 +63,16 @@ pub fn serveDefaults(comptime D: type) D {
 pub const streamed_mtp_head = struct {
     pub const phrase = "a Mistral 5 pack that ships MTP";
     pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
-        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged;
+        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged or layout == .stq_w12;
     }
 };
+
+/// An STQ pack's experts decode at the rate its `expert_quant` stamps.
+pub fn adoptLayout(config: *Config) void {
+    const c = config.mistral5 orelse return;
+    const pack = c.pack orelse return;
+    if (pack.stq_experts) |q| config.expert_quant_rate = q.rate;
+}
 
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     return try load.streamedSplit(io, allocator, model_dir, config);

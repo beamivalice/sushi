@@ -286,12 +286,15 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
     const ids = routes[0];
     const topk: c_int = @intCast(opts.top_k);
     if (bank == .ragged and api.size(bank.ragged.expert_h) != n_exp) return error.TensorShape;
+    if (bank == .stq and t > stq_chunk_rows) return stqChunked(latent, routes, bank.stq, norm, eps, opts, rotate);
     const w1_dims = if (bank == .dense) api.getShape(bank.dense.w1) else &[_]c_int{};
 
     const use_nax = bank == .dense and mxfp4_nax.isAvailable(@intCast(t)) and
         @rem(latent_dim, 64) == 0 and
         w1_dims.len == 3 and w1_dims[1] > 0 and @rem(w1_dims[1], 64) == 0;
-    const values = if (bank == .ragged)
+    const values = if (bank == .stq)
+        try @import("mistral5_stq.zig").pairs(latent, ids, bank.stq, opts.clamp_scale)
+    else if (bank == .ragged)
         try lossless.forwardRaggedPairs(latent, ids, routes[1], bank.ragged, opts.clamp_scale)
     else if (use_nax)
         try mxfp4_nax.forwardRoutedNax(latent, ids, routes[1], bank.dense.w1, bank.dense.w1_scale, bank.dense.w2, bank.dense.w2_scale, opts.clamp_scale)
@@ -304,6 +307,40 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
     };
     defer api.free(values);
     return mixNormRotated(values, routes[1], norm, eps, latent_dim, if (use_nax) 0 else topk, rotate);
+}
+
+/// Rows an STQ wave routes at once: each routed pair holds about 40 KB of expert scratch, so a long prefill chunk runs
+/// in waves that keep it inside the chunk's MoE bill.
+pub const stq_chunk_rows: c_int = 512;
+
+fn contiguousRows(x: A, start: c_int, end: c_int) !A {
+    const view = try @import("mistral5_model.zig").rows(x, @intCast(start), @intCast(end));
+    defer api.free(view);
+    return api.contiguous(view);
+}
+
+fn stqChunked(latent: A, routes: [2]A, bank: @import("mistral5_weights.zig").StqBank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
+    const t = api.getShape(latent)[0];
+    const latent_dim = api.getShape(latent)[1];
+    var parts: [64]A = undefined;
+    var n: usize = 0;
+    defer for (parts[0..n]) |p| api.free(p);
+    var start: c_int = 0;
+    while (start < t) : (start += stq_chunk_rows) {
+        if (n == parts.len) return error.TensorShape;
+        const end = @min(t, start + stq_chunk_rows);
+        const x = try contiguousRows(latent, start, end);
+        defer api.free(x);
+        const ids = try contiguousRows(routes[0], start, end);
+        defer api.free(ids);
+        const w = try contiguousRows(routes[1], start, end);
+        defer api.free(w);
+        const values = try @import("mistral5_stq.zig").pairs(x, ids, bank, opts.clamp_scale);
+        defer api.free(values);
+        parts[n] = try mixNormRotated(values, w, norm, eps, latent_dim, @intCast(opts.top_k), rotate);
+        n += 1;
+    }
+    return api.concat(parts[0..n], 0);
 }
 
 const gate_mma_min_rows: c_int = 64;

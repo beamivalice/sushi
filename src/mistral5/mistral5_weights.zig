@@ -50,9 +50,14 @@ pub const LatentMoeW = struct {
     bank: Bank,
 };
 const ragged = @import("mistral5_lossless_kernels.zig");
+const exl3 = @import("sushi_exl3");
+/// STQ routed experts: `w1` as the `gate` bank `[latent -> hidden]`, `w2` as `down`. Trellis U16
+/// `[E, in/16, out/16, n]` in pack order, `suh` F16 `[E, in]`, `svh` F16 `[E, out]`.
+pub const StqBank = struct { gate: exl3.Proj, down: exl3.Proj, dec: exl3.format.Decode };
 pub const Bank = union(enum) {
     dense: struct { w1: Arr, w1_scale: Arr, w2: Arr, w2_scale: Arr },
     ragged: ragged.RaggedBank,
+    stq: StqBank,
     streamed: u16,
 };
 pub const BlockW = struct {
@@ -110,6 +115,8 @@ pub const Kind = enum {
     f16,
     u32,
     u8,
+    /// A pair-major STQ trellis (`<bank>.trellis_pm`) loaded in pack order as `<bank>.trellis`.
+    trellis,
     pub fn dtype(self: Kind) api.Dtype {
         return switch (self) {
             .bf16 => .bfloat16,
@@ -118,6 +125,7 @@ pub const Kind = enum {
             .i32 => .int32,
             .f16 => .float16,
             .u32 => .uint32,
+            .trellis => .uint16,
             else => .uint8,
         };
     }
@@ -446,6 +454,8 @@ fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_short
     const hidden = try dimCast(m.expert_hidden_dim);
     const shared_hidden = try mulDim(m.num_shared_experts, m.expert_hidden_dim);
     const skip_bank = !is_mtp and @hasDecl(@TypeOf(r.*), "skipTrunkExperts") and r.skipTrunkExperts();
+    const stq = if (is_mtp) null else if (config.pack) |pk| pk.stq_experts else null;
+    if (skip_bank and stq != null) return error.Mistral5StqStreamingUnsupported;
     return .{
         .shortcut_moe_pre_norm = if (has_shortcut) try r.get(p, "shortcut_moe_pre_norm.weight", &.{dim}, .bf16) else null,
         .shortcut_read_logit = if (!is_mtp and has_shortcut) try r.get(p, "shortcut_moe_reader.read_logit", &.{streams}, .widen) else null,
@@ -457,6 +467,12 @@ fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_short
         .shared_experts = try mlp(r, p, "shared_experts", dim, shared_hidden, config.fp8_trunk, config.pack),
         .bank = if (skip_bank)
             .{ .streamed = moe_idx }
+        else if (stq) |q|
+            .{ .stq = .{
+                .gate = try stqProj(r, p, "gate_proj", e_cnt, latent, hidden, q.rate.n),
+                .down = try stqProj(r, p, "down_proj", e_cnt, hidden, latent, q.rate.n),
+                .dec = q.dec,
+            } }
         else if (config.pack != null)
             .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack }
         else
@@ -466,6 +482,15 @@ fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_short
                 .w2 = try r.get(p, "experts.w2.weight", &.{ e_cnt, latent, try divDim(hidden, 2) }, .experts),
                 .w2_scale = try r.get(p, "experts.w2.weight_scale", &.{ e_cnt, latent, try divDim(hidden, 32) }, .experts),
             } },
+    };
+}
+
+fn stqProj(r: anytype, p: []const u8, comptime proj: []const u8, e: c_int, in: c_int, out: c_int, n: u32) !exl3.Proj {
+    const pre = "mlp.switch_mlp." ++ proj ++ ".g0.";
+    return .{
+        .trellis = try r.get(p, pre ++ "trellis", &.{ e, try divDim(in, 16), try divDim(out, 16), @intCast(n) }, .trellis),
+        .suh = try r.get(p, pre ++ "suh", &.{ e, in }, .f16),
+        .svh = try r.get(p, pre ++ "svh", &.{ e, out }, .f16),
     };
 }
 

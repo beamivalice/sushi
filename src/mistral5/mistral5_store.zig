@@ -16,8 +16,12 @@ pub fn isVisionKey(name: []const u8) bool {
     return false;
 }
 
+/// A trunk layer's routed-expert tensor: MXFP4 (`layers.S.experts.*`) or STQ (`layers.S.mlp.switch_mlp.*` and the
+/// page padding of its shard).
 pub fn isTrunkExpertKey(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "layers.") and std.mem.indexOf(u8, name, ".experts.") != null;
+    if (std.mem.startsWith(u8, name, @import("sushi_exl3").group_layout.pad_prefix)) return true;
+    return std.mem.startsWith(u8, name, "layers.") and
+        (std.mem.indexOf(u8, name, ".experts.") != null or std.mem.indexOf(u8, name, ".mlp.switch_mlp.") != null);
 }
 
 const Piece = struct {
@@ -113,6 +117,7 @@ pub const Source = struct {
             .experts => dt == .u8 or dt == .f8_e8m0,
             .fp8 => dt == .bf16 or dt == .f8_e4m3,
             .scale => dt == .f32 or dt == .f8_e8m0 or dt == .u8,
+            .trellis => dt == .u16,
         };
         if (!valid) return error.InvalidWeightDtype;
         const wire_bytes = try checkedBytes(shape, dt.itemSize());
@@ -213,13 +218,19 @@ pub const Plan = struct {
         const parts = if (kind == .experts) blk: {
             if (shape.len != 3 or !std.mem.startsWith(u8, suffix, "experts.")) return error.InvalidWeightShape;
             break :blk try self.src.stack(prefix, suffix["experts.".len..], shape[0..3]);
+        } else if (kind == .trellis) blk: {
+            // Stored pair-major `[E, OT/2, IT, 2, n]`; `fill` moves the tiles into the pack order `[E, IT, OT, n]`.
+            if (shape.len != 4 or @rem(shape[2], 2) != 0) return error.InvalidWeightShape;
+            const single = try a.alloc(Piece, 1);
+            single[0] = try self.src.piece(try std.mem.concat(a, u8, &.{ name, "_pm" }), &.{ shape[0], @divExact(shape[2], 2), shape[1], 2, shape[3] }, kind);
+            break :blk single;
         } else blk: {
             const single = try a.alloc(Piece, 1);
             single[0] = try self.src.piece(name, shape, kind);
             break :blk single;
         };
         const elem: usize = switch (kind) {
-            .bf16, .f16 => 2,
+            .bf16, .f16, .trellis => 2,
             .f32, .widen, .i32, .u32 => 4,
             else => 1,
         };
@@ -253,6 +264,13 @@ pub const Plan = struct {
             var keys = src.entries.keyIterator();
             while (keys.next()) |key| {
                 if (isVisionKey(key.*)) self.consumed += 1;
+            }
+        }
+        if (!skip_trunk_experts) {
+            // A pair-major shard's page padding holds no weight.
+            var keys = src.entries.keyIterator();
+            while (keys.next()) |key| {
+                if (std.mem.startsWith(u8, key.*, @import("sushi_exl3").group_layout.pad_prefix)) self.consumed += 1;
             }
         }
         if (skip_trunk_experts) {
@@ -321,8 +339,11 @@ pub const Plan = struct {
             count += out.parts.len;
         }
         if (count > 0) try readBatch(allocator, ops[0..count]);
+        var tiles: []u16 = &.{};
+        defer allocator.free(tiles);
         for (self.outputs.items) |out| {
             if (out.kind == .widen and out.parts[0].entry.wire_dtype == .bf16) widen(out.bytes(arena));
+            if (out.kind == .trellis) try packOrder(allocator, out, arena, &tiles);
         }
         for (self.checks.items) |check| try check.validate(self.outputs.items, arena);
     }
@@ -344,6 +365,23 @@ pub const Plan = struct {
         return weights;
     }
 };
+
+/// A trellis read pair-major (`[E, OT/2, IT, 2, n]`) rewritten in place, expert by expert, into the pack order
+/// `[E, IT, OT, n]` the indexed STQ kernels read. `scratch` holds one expert and grows as needed.
+fn packOrder(allocator: Allocator, out: Output, arena: *const mw.WeightArena, scratch: *[]u16) !void {
+    const it: usize = @intCast(out.shape[1]);
+    const ot: usize = @intCast(out.shape[2]);
+    const n: usize = @intCast(out.shape[3]);
+    const per = it * ot * n;
+    if (scratch.len < per) scratch.* = try allocator.realloc(scratch.*, per);
+    const words: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out.bytes(arena)));
+    var e: usize = 0;
+    while (e * per < words.len) : (e += 1) {
+        const expert = words[e * per ..][0..per];
+        @memcpy(scratch.*[0..per], expert);
+        @import("sushi_exl3").group_layout.tileMajorInverse(u16, expert, scratch.*[0..per], it, ot, n);
+    }
+}
 
 const readExact = @import("../io_util.zig").readExact;
 fn readScales(part: Piece, dst: []u8, scratch: []u32) !void {

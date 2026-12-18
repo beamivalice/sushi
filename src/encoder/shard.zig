@@ -96,8 +96,20 @@ pub fn formatName(cb: format.Codebook) []const u8 {
 }
 
 /// Where a bank set's tensors live: `{nest}.mlp.switch_mlp.<proj>[.gN].<part>` in the shard `file`. `pair_major` writes the
-/// trellis as `trellis_pm` on 16 KiB pages (docs/pack-format.md#tile-order); the pack order is the default.
-pub const Naming = struct { nest: []const u8, file: []const u8, pair_major: bool = false };
+/// trellis as `trellis_pm` on 16 KiB pages (docs/pack-format.md#tile-order); the pack order is the default. `projs`
+/// `.w12` writes a two-projection expert (`gate_proj`, `down_proj`; no `up_proj`, whose bank is then ignored).
+pub const Naming = struct { nest: []const u8, file: []const u8, pair_major: bool = false, projs: Projs = .w123 };
+
+/// The projections of a routed expert: gate/up/down, or a non-gated two-matrix `w1 -> act -> w2` stored gate/down.
+pub const Projs = enum {
+    w123,
+    w12,
+
+    /// Whether projection `p` (0 gate, 1 up, 2 down) is written.
+    pub fn has(self: Projs, p: usize) bool {
+        return self == .w123 or p != 1;
+    }
+};
 
 /// `writeGroups` under a caller's names (DeepSeek-V4.1: `model.layers.{L}` and the DSpark stages' `mtp.{i}`).
 pub fn writeGroupsNamed(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, naming: Naming, groups: []const Group, dec: format.Decode, provenance: []const [2][]const u8) !void {
@@ -119,7 +131,8 @@ fn writeNamed(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, naming:
     try validateDecode(dec);
     if (dec.codebook != .pair1 and (dec.window == .w16_18 or dec.window.bits() < 12 or dec.window.bits() > 16)) return error.WindowUnsupported;
     if (dec.codebook == .pair1 and dec.window != .w16 and dec.window != .w18 and dec.window != .w16_18) return error.WindowUnsupported;
-    for (groups) |g| for (g.banks, g.rates) |b, rate| {
+    for (groups) |g| for (g.banks, g.rates, 0..) |b, rate, p| {
+        if (!naming.projs.has(p)) continue;
         if (dec.codebook == .pair1 and (format.pair1Pair(rate) == null or (dec.window == .w18 and rate.n < 44))) return error.RateUnsupported;
         if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
         if (!bankOk(b, rate) or b.experts != g.banks[0].experts) return error.BankShape;
@@ -230,7 +243,8 @@ fn packShard(allocator: std.mem.Allocator, naming: Naming, groups: []const Group
     const proj_names = [3][]const u8{ "gate_proj", "up_proj", "down_proj" };
     var narrowest = format.Rate{ .n = format.Rate.max_n };
     var widest = format.Rate{ .n = 0 };
-    for (groups) |g| for (g.rates) |r| {
+    for (groups) |g| for (g.rates, 0..) |r, p| {
+        if (!naming.projs.has(p)) continue;
         narrowest.n = @min(narrowest.n, r.n);
         widest.n = @max(widest.n, r.n);
     };
@@ -251,6 +265,7 @@ fn packShard(allocator: std.mem.Allocator, naming: Naming, groups: []const Group
     var pads: usize = 0;
     const stem = if (std.mem.endsWith(u8, naming.file, ".safetensors")) naming.file[0 .. naming.file.len - ".safetensors".len] else naming.file;
     for (proj_names, 0..) |proj_name, p| for (groups, 0..) |g, gi| {
+        if (!naming.projs.has(p)) continue;
         const bank = g.banks[p];
         const parts = [_]struct { part: []const u8, dtype: []const u8, rank: usize, bytes: []const u8, d1: usize }{
             .{ .part = "trellis", .dtype = "U16", .rank = 4, .bytes = std.mem.sliceAsBytes(bank.trellis), .d1 = bank.in_features / 16 },

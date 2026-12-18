@@ -24,13 +24,15 @@ export HY4_BF16_TINY_STQ="$SUSHI_FIXTURES/hy4-bf16-tiny-stq"
 export QWEN4_TEST_MODEL="$SUSHI_FIXTURES/qwen4-stq-cut"
 SUSHI_FIXTURE_ENVS="QWEN4_STQ_TINY QWEN4_BF16_TINY DSV41_STQ_TINY DSV41_STQ_TINY_PM DSV41_STQ_TINY_ADAPTIVE DSV41_TINY DSV41_EPI_TINY HY4_BF16_TINY HY4_STQ_TINY HY4_BF16_TINY_STQ QWEN4_TEST_MODEL"
 
-# Experimental Step-5 tinies are optional: export and include each in SUSHI_FIXTURE_ENVS only when its folder exists
-# (unsetting any stale value when absent) so boxes without step5-*-tiny skip cleanly instead of failing with FileNotFound.
+# Experimental Step-5 tinies and the Mistral 5 STQ source are optional: export and include each in SUSHI_FIXTURE_ENVS
+# only when its folder exists (unsetting any stale value when absent) so boxes without them skip cleanly instead of
+# failing with FileNotFound.
 for _pair in \
   "STEP5_BF16_TINY:step5-bf16-tiny" \
   "STEP5_BF16_TINY_MTP:step5-bf16-tiny-mtp" \
   "STEP5_BF16_TINY_STQ:step5-bf16-tiny-stq" \
-  "STEP5_STQ_TINY:step5-stq-tiny"; do
+  "STEP5_STQ_TINY:step5-stq-tiny" \
+  "MISTRAL5_STQ_SRC_TINY:mistral5-stq-src-tiny"; do
   _var="${_pair%%:*}"
   _dir="$SUSHI_FIXTURES/${_pair#*:}"
   if [ -d "$_dir" ]; then

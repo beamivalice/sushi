@@ -46,6 +46,7 @@ pub const layoutOfDir = store.layoutOfDir;
 pub const moeLayerCount = store.moeLayerCount;
 pub const mxfp4W12ExpertBytes = store.mxfp4W12ExpertBytes;
 pub const mxfp4W12BillFromCatalog = store.mxfp4W12BillFromCatalog;
+pub const stqW12BillFromCatalog = store.stqW12BillFromCatalog;
 pub const rate_group_limit = store.rate_group_limit;
 pub const LayerGroups = store.LayerGroups;
 pub const QuantStore = store.QuantStore;

@@ -1,5 +1,6 @@
 //! Mistral 5 consolidated text and vision parameters. Sublayer numbers are checkpoint indices.
 const std = @import("std");
+const exl3 = @import("sushi_exl3");
 const Allocator = std.mem.Allocator;
 
 pub const max_blocks: usize = 128;
@@ -126,11 +127,15 @@ pub fn parseHybridPattern(a: Allocator, pattern: []const u8) !Layout {
 
 pub const DenseCodec = enum { fast6_g1, fast8 };
 pub const OutputCodec = enum { fast8, bf16 };
+/// A pack's STQ trunk experts (`expert_format = "stq"`): pair-major `gate_proj` (`w1`) and `down_proj` (`w2`) banks
+/// at one rate, decoded as `expert_quant` names. The MTP head's experts stay MXFP4.
+pub const StqExperts = struct { dec: exl3.format.Decode, rate: exl3.format.Rate };
 pub const PackConfig = struct {
     trunk_codec: DenseCodec = .fast6_g1,
     output_codec: OutputCodec = .fast8,
     vision_codec: OutputCodec = .bf16,
     embedding_codec: OutputCodec = .fast8,
+    stq_experts: ?StqExperts = null,
 };
 
 const Params = struct {
@@ -141,7 +146,7 @@ const Params = struct {
         output_codec: OutputCodec = .fast8,
         vision_codec: OutputCodec = .bf16,
         embedding_codec: OutputCodec = .fast8,
-        expert_format: enum { mxfp4 } = .mxfp4,
+        expert_format: enum { mxfp4, stq } = .mxfp4,
     } = null,
     dim: u32,
     n_layers: u32,
@@ -247,6 +252,20 @@ fn applySharing(layout: Layout, sharing: []const u8) !void {
     if (modes.next() != null) return error.InvalidDsaSharing;
 }
 
+/// The `expert_quant` block of an STQ pack's `params.json`; only the pair-major tile order is stored.
+fn stqExperts(a: Allocator, json_bytes: []const u8) !StqExperts {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidMistral5Pack;
+    const block = parsed.value.object.get("expert_quant") orelse return error.InvalidMistral5Pack;
+    if (block != .object) return error.InvalidMistral5Pack;
+    const order = block.object.get("tile_order") orelse return error.InvalidMistral5Pack;
+    if (order != .string or !std.mem.eql(u8, order.string, "pair_major")) return error.InvalidMistral5Pack;
+    const spec = exl3.parseQuantBlock(block) catch return error.InvalidMistral5Pack;
+    if (!spec.codebook.hasTable()) return error.InvalidMistral5Pack;
+    return .{ .dec = .{ .codebook = spec.codebook, .window = spec.window, .table = spec.table }, .rate = spec.rate };
+}
+
 pub const Config = struct {
     dim: u32,
     n_sublayers: u32,
@@ -307,7 +326,13 @@ pub const Config = struct {
         const pack: ?PackConfig = if (p.sushi_mistral5_pack) |meta| blk: {
             if (!std.mem.eql(u8, meta.format, "mistral5_lossless_v1") or meta.pack_version != 1)
                 return error.InvalidMistral5Pack;
-            break :blk .{ .trunk_codec = meta.trunk_codec, .output_codec = meta.output_codec, .vision_codec = meta.vision_codec, .embedding_codec = meta.embedding_codec };
+            break :blk .{
+                .trunk_codec = meta.trunk_codec,
+                .output_codec = meta.output_codec,
+                .vision_codec = meta.vision_codec,
+                .embedding_codec = meta.embedding_codec,
+                .stq_experts = if (meta.expert_format == .stq) try stqExperts(a, json_bytes) else null,
+            };
         } else null;
         const gp = p.gdp;
         const w = p.residual.wide_residual;
@@ -662,6 +687,22 @@ test "mistral5 pack defaults and version gate preserve raw Nano quantization" {
         defer a.free(bad);
         try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
     }
+}
+
+test "mistral5 STQ pack reads its expert_quant and refuses a missing or pack-order block" {
+    const a = testing.allocator;
+    const meta = "\"sushi_mistral5_pack\":{\"format\":\"mistral5_lossless_v1\",\"pack_version\":1,\"expert_format\":\"stq\"},";
+    const quant = "\"expert_quant\":{\"tile_order\":\"pair_major\",\"format\":\"stq\",\"k\":2.5,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"},";
+    const c = try Config.parseParamsJson(a, "{" ++ meta ++ quant ++ fixture[1..]);
+    const q = c.pack.?.stq_experts.?;
+    try testing.expectEqual(@as(u32, 40), q.rate.n);
+    try testing.expectEqual(exl3.format.Codebook.pair1, q.dec.codebook);
+    try testing.expectEqual(exl3.codebook_tables.indexOf("pair1-w16-v1"), q.dec.table);
+    try testing.expect((try Config.parseParamsJson(a, "{" ++ meta[0 .. meta.len - 24] ++ "}," ++ quant ++ fixture[1..])).pack.?.stq_experts == null);
+    try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, "{" ++ meta ++ fixture[1..]));
+    const pack_order = try std.mem.replaceOwned(u8, a, "{" ++ meta ++ quant ++ fixture[1..], "pair_major", "pack");
+    defer a.free(pack_order);
+    try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, pack_order));
 }
 
 test "mistral5 MTP KV quantization follows the pack unless enabled" {

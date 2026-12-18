@@ -195,6 +195,26 @@ Refused by name: a quantized latent,
 - `head-in.f32` (on by default, 16 KB a token / ~16 GB per 1M tokens at `hidden=4096`; opt out via `SUSHI_STEP5_HEAD_ROWS=0|false|off` or `--no-head-rows`, or set `SUSHI_STEP5_CAPTURE_LEAN=1` to write only tokens, windows, fixture, layout, and `head-in.f32` while skipping per-layer MLP rows, routes, and Grams; mode is bound into the manifest).
 - Refused by name (`step5_kld_capture.accepts`): quantized KV (`Step5LayerMajorNeedsBf16Kv`), `--tokens` other than 1 (`Step5LayerMajorNeedsOneRow`), `--hidden-out`, `--imatrix-windows`, `SUSHI_IMATRIX_OUT`, and template / `--mtp` / non-zero wired margin (`Step5CaptureNeedsLosslessStreaming`).
 
+<a id="mistral5-stq"></a>
+### Mistral 5 STQ experts
+
+An STQ pack of the Nano-95B checkpoint, scored against the upstream teacher (the official numerics on the CPU,
+4 prompts x 48 tokens):
+
+```sh
+bento pack-mistral5 --model "$MODEL" --out mistral5-nano-stq-k25 --experts stq --identity-hessian --experts-k 2.5
+sushi kld compare --model mistral5-nano-stq-k25 --fixture <upstream teacher> --json k25.json
+```
+
+| model | size on disk | mean KLD | top-1 | NLL |
+|---|---|---|---|---|
+| raw checkpoint (MXFP4 experts) | 59 GB | 0.000843 | 191/192 | |
+| STQ K2.5 experts, identity Hessians, FAST6-G1 trunk | 36.2 GB (33.7 GiB) | 0.0438 | 177/192 | 0.351 |
+
+The K2.5 experts take 28 of the 36 GB. The prose prompts lose more than the code prompts (worst prompt 0.084, best
+0.025). The encode took about 210 s a layer on an M2 Max, 28 layers. Mistral 5 has no calibration capture yet, so the
+experts are rounded against identity Hessians.
+
 <a id="dsv41-capture"></a>
 ### DeepSeek-V4.1 calibration capture (layer-major)
 

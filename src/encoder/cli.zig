@@ -21,6 +21,7 @@ const trunk = @import("trunk.zig");
 const trunk_stq = @import("trunk_stq.zig");
 const stq_tensor = @import("stq_tensor.zig");
 const vision_affine = @import("vision_affine.zig");
+const mistral5_stq = @import("mistral5_stq.zig");
 
 pub const version = "sushi-encoder-1";
 const capture_budget_bytes: u64 = 8 << 30;
@@ -52,6 +53,8 @@ pub const ArgError = error{
     FisherDirectoryRequired,
     MissingIn,
     MissingStq,
+    Mistral5StqFlagWithoutStq,
+    Mistral5StqNeedsIdentityHessian,
 };
 
 const mistral5 = host.mistral5_pack;
@@ -74,6 +77,9 @@ pub const Options = struct {
     help: bool = false,
     subcommand: Subcommand = .pack,
     m5: mistral5.Options = .{},
+    /// `pack-mistral5 --experts stq`: trunk routed experts rounded to STQ at `--experts-k`.
+    m5_stq: bool = false,
+    experts_k_given: bool = false,
     model: []const u8 = "",
     out: []const u8 = "",
     experts_n: u32 = 40,
@@ -485,7 +491,12 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         .pack_mistral5 =>
         \\bento pack-mistral5 --model <source> --out <empty-dir> [--workers N]
         \\  [--trunk-codec fast6_g1|fast8] [--output-codec fast8|bf16] [--vision-codec fast8|bf16]
+        \\  [--experts mxfp4|stq] [--experts-k K] [--identity-hessian] [--batch N]
         \\Defaults are fast6_g1 for trunk, fast8 for output and vision, and 4 workers (1–128).
+        \\--experts mxfp4 (default) keeps the routed experts lossless. --experts stq rounds the trunk
+        \\layers' experts to PAIR1 STQ at --experts-k (default 2.5) against identity Hessians, which
+        \\--identity-hessian must name; the MTP head's experts stay MXFP4. --batch (1–64, default 16)
+        \\sets the experts searched together.
         \\
         ,
         .vision_mistral5 =>
@@ -604,11 +615,25 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
         } else if (std.mem.eql(u8, flag, "--vision-codec") or std.mem.eql(u8, flag, "--output-codec")) {
             const codec = std.meta.stringToEnum(mistral5.OutputCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
             if (std.mem.eql(u8, flag, "--vision-codec")) o.m5.vision_codec = codec else o.m5.output_codec = codec;
+        } else if (std.mem.eql(u8, flag, "--experts")) {
+            const v = try nextValue(args, &i, flag, diag);
+            o.m5_stq = if (std.mem.eql(u8, v, "stq")) true else if (std.mem.eql(u8, v, "mxfp4")) false else return error.BadFlagValue;
+        } else if (std.mem.eql(u8, flag, "--experts-k")) {
+            o.experts_n = parseExpertsN(try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
+            if (format.pair1Pair(.{ .n = o.experts_n }) == null) return error.Pair1RateUnsupported;
+            o.experts_k_given = true;
+        } else if (std.mem.eql(u8, flag, "--identity-hessian")) {
+            o.identity_hessian = true;
+        } else if (std.mem.eql(u8, flag, "--batch")) {
+            o.batch = std.fmt.parseInt(u32, try nextValue(args, &i, flag, diag), 10) catch return error.BadFlagValue;
+            if (o.batch == 0 or o.batch > max_batch) return error.BadFlagValue;
         } else return error.UnknownFlag;
         if (diag) |d| d.flag = "";
     }
     if (o.model.len == 0) return error.MissingModel;
     if (sub == .pack_mistral5 and o.out.len == 0) return error.MissingOut;
+    if (!o.m5_stq and (o.experts_k_given or o.identity_hessian)) return error.Mistral5StqFlagWithoutStq;
+    if (o.m5_stq and !o.identity_hessian) return error.Mistral5StqNeedsIdentityHessian;
     return o;
 }
 
@@ -1372,6 +1397,8 @@ fn argMessage(err: ArgError) []const u8 {
         error.MissingOut => "--out <output path> is required",
         error.MissingIn => "--in <source .safetensors file or folder> is required",
         error.MissingStq => "--stq <STQ .safetensors file or folder> is required",
+        error.Mistral5StqFlagWithoutStq => "--experts-k and --identity-hessian round the experts to STQ: add --experts stq",
+        error.Mistral5StqNeedsIdentityHessian => "--experts stq rounds against identity Hessians: add --identity-hessian",
         error.CalibFileMissing => "the calibration file does not exist",
         error.RatePlanFileMissing => "the --rate-plan file does not exist",
         error.TargetNoneWithBoundaries => "--target-boundaries needs a --target other than none",
@@ -1395,7 +1422,7 @@ fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
     if (err == error.Pair1RateUnsupported) {
         return switch (sub) {
             .quant => "PAIR1 has no table row at this --k (valid range: 1.5..4 in 0.125 steps)",
-            .pack => "PAIR1 has no table row at this --experts-k (valid range: 1.5..4 in 0.125 steps)",
+            .pack, .pack_mistral5 => "PAIR1 has no table row at this --experts-k (valid range: 1.5..4 in 0.125 steps)",
             else => argMessage(err),
         };
     }
@@ -1406,7 +1433,7 @@ fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
 /// can exit cleanly without initializing Metal.
 pub fn skipsMetalBoot(args: []const []const u8) bool {
     const opts = parseArgs(args, null) catch return true;
-    return opts.help or opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5;
+    return opts.help or (opts.subcommand == .pack_mistral5 and !opts.m5_stq) or opts.subcommand == .vision_mistral5;
 }
 
 pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -1448,7 +1475,16 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         defer out.close(io);
         var it = out.iterate();
         if (try it.next(io) != null) return error.OutputNotEmpty;
-        const s = try mistral5.convert(allocator, io, model, out, opts.m5);
+        var m5_opts = opts.m5;
+        const experts: ?*mistral5_stq.Experts = if (opts.m5_stq) try mistral5_stq.Experts.init(allocator, io, model, .{
+            .rate = .{ .n = opts.experts_n },
+            .batch = opts.batch,
+            .version = version,
+            .sink = .{ .write = progress },
+        }) else null;
+        defer if (experts) |e| e.deinit();
+        if (experts) |e| m5_opts.trunk_experts = e.writer();
+        const s = try mistral5.convert(allocator, io, model, out, m5_opts);
         printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
         return;
     }
@@ -2242,6 +2278,8 @@ test "convert cli: per-command --help routes cleanly, lists every pack flag, and
     try t.expect(!skipsMetalBoot(&.{ "pack", "--model", "m", "--out", "o" }));
     try t.expect(!skipsMetalBoot(&.{ "quant", "--in", "a", "--out", "b" }));
     try t.expect(!skipsMetalBoot(&.{ "vision", "--pack", "p", "--out", "o" }));
+    try t.expect(skipsMetalBoot(&.{ "pack-mistral5", "--model", "m", "--out", "o" }));
+    try t.expect(!skipsMetalBoot(&.{ "pack-mistral5", "--model", "m", "--out", "o", "--experts", "stq", "--identity-hessian" }));
 }
 
 test "convert cli: --layer-cooldown and --cpu-threads default to off and parse whole positive counts" {
@@ -2870,4 +2908,17 @@ test "convert cli: Mistral 5 codecs and in-place worker bounds" {
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "vision-mistral5", "--model", "m", "--workers", "0" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "vision-mistral5", "--model", "m", "--out", "o" }, null));
     try t.expectError(error.MissingOut, parseArgs(&.{ "pack-mistral5", "--model", "m" }, null));
+    const base = [_][]const u8{ "pack-mistral5", "--model", "m", "--out", "o" };
+    const stq = try expectParse(&(base ++ [_][]const u8{ "--experts", "stq", "--identity-hessian", "--experts-k", "3", "--batch", "8" }));
+    try t.expect(stq.m5_stq and stq.identity_hessian);
+    try t.expectEqual(@as(u32, 48), stq.experts_n);
+    try t.expectEqual(@as(u32, 8), stq.batch);
+    try t.expectEqual(@as(u32, 40), (try expectParse(&(base ++ [_][]const u8{ "--experts", "stq", "--identity-hessian" }))).experts_n);
+    try t.expect(!(try expectParse(&(base ++ [_][]const u8{ "--experts", "mxfp4" }))).m5_stq);
+    try t.expectError(error.Mistral5StqNeedsIdentityHessian, parseArgs(&(base ++ [_][]const u8{ "--experts", "stq" }), null));
+    try t.expectError(error.Mistral5StqFlagWithoutStq, parseArgs(&(base ++ [_][]const u8{ "--experts-k", "3" }), null));
+    try t.expectError(error.Mistral5StqFlagWithoutStq, parseArgs(&(base ++ [_][]const u8{"--identity-hessian"}), null));
+    try t.expectError(error.Pair1RateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--experts", "stq", "--identity-hessian", "--experts-k", "8" }), null));
+    try t.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--experts", "fp8" }), null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "vision-mistral5", "--model", "m", "--experts", "stq" }, null));
 }

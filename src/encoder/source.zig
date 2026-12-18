@@ -10,20 +10,22 @@ pub const Arch = enum {
     deepseek_v41,
     hy_v4_flash,
     step5_vl,
+    /// Mistral 5 (`params.json` + consolidated shards): routed experts only, through `bento pack-mistral5`.
+    mistral5,
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 8,
             .glm5_next => 6,
             .deepseek_v41 => 4,
-            .hy_v4_flash, .step5_vl => 6,
+            .hy_v4_flash, .step5_vl, .mistral5 => 6,
         };
     }
 
     pub fn defaultTrunkGroup(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 64,
-            .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl => 128,
+            .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl, .mistral5 => 128,
         };
     }
 };
@@ -421,7 +423,7 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
             }
             return .{ .affine = .{ .bits = trunk_bits, .group_size = trunk_group, .override_in_config = true } };
         },
-        .deepseek_v41, .hy_v4_flash, .step5_vl => return .retain_source,
+        .deepseek_v41, .hy_v4_flash, .step5_vl, .mistral5 => return .retain_source,
         .mimo_v2 => {
             if (std.mem.eql(u8, key, "lm_head.weight") or
                 std.mem.eql(u8, key, "model.embed_tokens.weight") or
@@ -462,7 +464,12 @@ pub const SafetensorsSource = struct {
             shard_names.deinit(allocator);
         }
 
-        if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(32 * 1024 * 1024))) |idx_raw| {
+        const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(32 * 1024 * 1024)) catch |err| switch (err) {
+            // Mistral's consolidated checkpoints index their shards under their own name.
+            error.FileNotFound => dir.readFileAlloc(io, "consolidated.safetensors.index.json", allocator, .limited(32 * 1024 * 1024)),
+            else => err,
+        };
+        if (index_raw) |idx_raw| {
             defer allocator.free(idx_raw);
             const parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_raw, .{});
             defer parsed.deinit();
@@ -642,6 +649,18 @@ pub const SafetensorsSource = struct {
                 defer allocator.free(raw_u16);
                 try self.readRange(loc, byte_offset, std.mem.sliceAsBytes(raw_u16));
                 try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
+            },
+            .mistral5 => {
+                // Raw sublayer `layer` (or MTP layer `layer`): `w1` `[H, L/2]` is the expert's only input projection, `w2`
+                // its output; there is no `up`.
+                if (role == .up) return error.MissingTensor;
+                var skey_buf: [192]u8 = undefined;
+                const pfx = if (mtp) "mtp_layers" else "layers";
+                const name = if (role == .gate) "w1" else "w2";
+                const wkey = try std.fmt.bufPrint(&key_buf, "{s}.{d}.experts.{d}.{s}.weight", .{ pfx, layer, expert, name });
+                const skey = try std.fmt.bufPrint(&skey_buf, "{s}.{d}.experts.{d}.{s}.weight_scale", .{ pfx, layer, expert, name });
+                const sloc = self.tensors.get(skey) orelse return error.MissingTensor;
+                try self.readMxfp4Public(allocator, wkey, "U8", skey, if (std.mem.eql(u8, sloc.dtype, "F8_E8M0")) "F8_E8M0" else "U8", out_dim, in_dim, dst_public);
             },
             .deepseek_v41 => {
                 // `mtp` reads DSpark stage `layer`'s experts.

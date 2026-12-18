@@ -124,7 +124,7 @@ pub fn slotOnEngine(s: *Slot) bool {
 fn modelBwSpec(lm: anytype) metrics_mod.ModelBwSpec {
     const c = lm.config orelse return .{ .bytes_resident = lm.bytes_resident };
     const expert_bits_x16: u32 = switch (c.expert_layout) {
-        .exl3_k4 => c.expert_quant_rate.n,
+        .exl3_k4, .stq_w12 => c.expert_quant_rate.n,
         .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged => 4 * 16 + 4,
         .fp8_individual => 8 * 16 + 4,
         .bf16_individual, .bf16_fused, .bf16_split => if (c.quant_bits == 0) 16 * 16 else 0,

@@ -128,8 +128,9 @@ pub fn isExpertStreamingArch(model_type: []const u8) bool {
 /// `mxfp4_w123` is `mxfp4_individual` under DeepSeek's names (`layers.L.ffn.experts.E.w1|w3|w2`, `.scale`),
 /// with routed experts in every layer.
 /// `mxfp4_w12` and `mxfp4_w12_ragged` are two-matrix MXFP4 routed experts (`layers.S.experts.E.w{1,2}.weight`
-/// or compacted ragged `layers.S.experts.expert_h` + `.offsets`).
-pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual };
+/// or compacted ragged `layers.S.experts.expert_h` + `.offsets`). `stq_w12` holds those experts rounded to STQ as two
+/// pair-major banks per layer (`layers.S.mlp.switch_mlp.{gate,down}_proj.g0.*`), served resident only.
+pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, stq_w12, fp8_individual };
 
 pub const Component = pack.Component;
 pub const component_count = pack.component_count;
@@ -239,10 +240,10 @@ pub fn streamingLayoutOfCatalog(catalog: *const CheckpointCatalog, model_type: [
 pub fn streamingLayoutOfCatalogRange(catalog: *const CheckpointCatalog, model_type: []const u8, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) !Layout {
     if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
     const wm = WeightMap.fromCatalog(&catalog.weight_map);
-    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
+    const layout = layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl);
+    if (layout != .stq_w12 and !(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
         try rejectExl3RateGroups(wm);
-    return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse
-        error.ExpertStreamingUnsupportedLayout;
+    return layout orelse error.ExpertStreamingUnsupportedLayout;
 }
 
 pub fn streamingLayoutOfDir(allocator: std.mem.Allocator, io: std.Io, model_type: []const u8, model_dir: []const u8, layers: u16, first_moe_layer: u16) !Layout {
@@ -569,6 +570,7 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
         .mxfp4_individual => parseMxfp4IndividualKey(key) == .valid,
         .mxfp4_w123 => parseW123Key(key) == .valid,
         .mxfp4_w12, .mxfp4_w12_ragged => std.mem.startsWith(u8, key, "layers.") and std.mem.indexOf(u8, key, ".experts.") != null,
+        .stq_w12 => std.mem.startsWith(u8, key, "layers.") and std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
     };
 }
 
@@ -1115,10 +1117,12 @@ fn detectMxfp4W12Layout(map: WeightMap) ?Layout {
     var has_ragged_off = false;
     var has_dense_w1 = false;
     var has_dense_w2 = false;
+    var has_stq = false;
     var it = map.iterator();
     while (it.next()) |entry| {
         const key = entry.key;
         if (!std.mem.startsWith(u8, key, "layers.")) continue;
+        if (std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null and std.mem.endsWith(u8, key, ".trellis_pm")) has_stq = true;
         if (std.mem.indexOf(u8, key, ".experts.") == null) continue;
         if (entry.value == null) return null;
         if (std.mem.endsWith(u8, key, ".experts.expert_h")) {
@@ -1131,6 +1135,7 @@ fn detectMxfp4W12Layout(map: WeightMap) ?Layout {
             has_dense_w2 = true;
         }
     }
+    if (has_stq) return if (has_ragged_h or has_ragged_off or has_dense_w1 or has_dense_w2) null else .stq_w12;
     if (has_ragged_h and has_ragged_off) return .mxfp4_w12_ragged;
     if (has_ragged_h or has_ragged_off) return null;
     if (has_dense_w1 and has_dense_w2) return .mxfp4_w12;
@@ -1227,6 +1232,21 @@ pub fn mxfp4W12BillFromCatalog(catalog: *const CheckpointCatalog, geometry: Geom
         .expert_bytes = dense_per,
         .shape = .{ .union_sets = 0, .all_bytes = if (ragged_all > 0) ragged_all else dense_all },
     };
+}
+
+/// Catalog billing for STQ two-matrix routed experts (`stq_w12`): every bank tensor as stored, the page padding
+/// between them excluded, shared evenly by the routed experts.
+pub fn stqW12BillFromCatalog(catalog: *const CheckpointCatalog, geometry: Geometry) !Mxfp4W12Bill {
+    const layers: u64 = moeLayerCount(geometry);
+    const experts: u64 = geometry.kept();
+    if (layers == 0 or experts == 0) return error.InvalidExpertGeometry;
+    var all: u64 = 0;
+    for (catalog.tensors) |*entry| {
+        if (catalog.get(entry.name) != entry) continue;
+        if (isRoutedExpertKey(.stq_w12, entry.name)) all +|= entry.nbytes;
+    }
+    if (all == 0) return error.InvalidExpertGeometry;
+    return .{ .expert_bytes = std.math.divCeil(u64, all, layers * experts) catch unreachable, .shape = .{ .union_sets = 0, .all_bytes = all } };
 }
 
 /// The nine leading-index banks of a streamed quantized expert pack, resolved

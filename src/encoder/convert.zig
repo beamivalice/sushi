@@ -92,6 +92,7 @@ pub const AsyncWriter = struct {
                 nest: []u8,
                 file: []u8,
                 pair_major: bool,
+                projs: shard.Projs,
                 dec: format.Decode,
                 prov_pairs: [][2][]const u8,
                 prov_owned: [][]u8,
@@ -135,7 +136,7 @@ pub const AsyncWriter = struct {
                         self.allocator,
                         self.io,
                         self.dir,
-                        .{ .nest = g.nest, .file = g.file, .pair_major = g.pair_major },
+                        .{ .nest = g.nest, .file = g.file, .pair_major = g.pair_major, .projs = g.projs },
                         g.groups,
                         g.dec,
                         g.prov_pairs,
@@ -212,6 +213,7 @@ pub const AsyncWriter = struct {
                 .nest = nest,
                 .file = file,
                 .pair_major = naming.pair_major,
+                .projs = naming.projs,
                 .dec = dec,
                 .prov_pairs = prov_pairs,
                 .prov_owned = prov_owned,
@@ -347,15 +349,16 @@ const Banks = struct {
     suh: [3][]u16,
     svh: [3][]u16,
 
-    fn init(allocator: std.mem.Allocator, geom: Geometry, cls: Class) !Banks {
+    /// A two-projection (`.w12`) layer has no up bank: its slices stay empty.
+    fn init(allocator: std.mem.Allocator, geom: Geometry, cls: Class, projs: shard.Projs) !Banks {
         var self: Banks = undefined;
         var made: usize = 0;
         errdefer self.release(allocator, made);
-        const experts = cls.ids.len;
         while (made < 3) : (made += 1) {
             const in = if (made == 2) geom.inter else geom.hidden;
             const out = if (made == 2) geom.hidden else geom.inter;
             const n = if (made == 2) cls.down.n else cls.gate_up.n;
+            const experts = if (projs.has(made)) cls.ids.len else 0;
             self.trellis[made] = try allocator.alloc(u16, experts * (in / 16) * (out / 16) * n);
             errdefer allocator.free(self.trellis[made]);
             self.suh[made] = try allocator.alloc(u16, experts * in);
@@ -390,6 +393,8 @@ const Unit = struct {
     down: bool,
     cpu_batch: ?HessianSource.Batch = null,
     prev_cpu_v: ?usize = null,
+    /// A two-projection (`.w12`) layer's first bank: its gate projections alone, one tensor per expert.
+    gate_only: bool = false,
 };
 
 const Slot = struct {
@@ -452,7 +457,7 @@ const Slot = struct {
     }
 
     fn tensors(self: *const Slot) usize {
-        return if (self.unit.down) self.unit.ids.len else 2 * self.unit.ids.len;
+        return if (self.unit.down or self.unit.gate_only) self.unit.ids.len else 2 * self.unit.ids.len;
     }
 };
 
@@ -485,12 +490,12 @@ const Layer = struct {
 
     /// The tensor at `t` of a slot: gate/up units interleave gate(e), up(e) so each pair shares one Hessian.
     fn role(slot: *const Slot, t: usize) source.ProjRole {
-        return if (slot.unit.down) .down else roles[t % 2];
+        return if (slot.unit.down) .down else if (slot.unit.gate_only) .gate else roles[t % 2];
     }
 
     /// The tensor's position in its slot's run of experts.
     fn localOf(slot: *const Slot, t: usize) usize {
-        return if (slot.unit.down) t else t / 2;
+        return if (slot.unit.down or slot.unit.gate_only) t else t / 2;
     }
 
     fn expertOf(slot: *const Slot, t: usize) usize {
@@ -970,10 +975,13 @@ pub const LayerSession = struct {
             covered += 1;
         };
         if (covered != geom.experts) return error.RateGroupsInvalid;
+        // The target runs the down Hessians through the rounded gate and up; a two-projection expert has no up.
+        const projs: shard.Projs = if (policy.naming) |nm| nm.projs else .w123;
+        if (projs == .w12 and policy.target) return error.TargetNeedsGateUp;
 
         self.all_banks = try allocator.alloc(Banks, self.classes.len);
         while (self.banks_made < self.classes.len) : (self.banks_made += 1) {
-            self.all_banks[self.banks_made] = try Banks.init(allocator, geom, self.classes[self.banks_made]);
+            self.all_banks[self.banks_made] = try Banks.init(allocator, geom, self.classes[self.banks_made], projs);
         }
 
         const group = @max(1, @min(policy.batch, geom.experts));
@@ -984,7 +992,7 @@ pub const LayerSession = struct {
             var first: usize = 0;
             while (first < c.ids.len) : (first += group) {
                 const ids = c.ids[first..@min(first + group, c.ids.len)];
-                if (pass != true) try self.units.append(allocator, .{ .ids = ids, .at = first, .group = g, .rate = c.gate_up, .down = false });
+                if (pass != true) try self.units.append(allocator, .{ .ids = ids, .at = first, .group = g, .rate = c.gate_up, .down = false, .gate_only = projs == .w12 });
                 if (pass != false) try self.units.append(allocator, .{ .ids = ids, .at = first, .group = g, .rate = c.down, .down = true });
             }
         };
@@ -1925,7 +1933,7 @@ test "convert: AsyncWriter matches synchronous shard writes byte-for-byte" {
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
     const prov = [_][2][]const u8{ .{ "encoder", "test-v1" }, .{ "quantizer", "ldlq" } };
 
-    var sync_banks = try Banks.init(t.allocator, geom, cls);
+    var sync_banks = try Banks.init(t.allocator, geom, cls, .w123);
     defer sync_banks.deinit(t.allocator);
     var prng = std.Random.DefaultPrng.init(0x2026_a5c1);
     for (0..3) |p| {
@@ -1940,7 +1948,7 @@ test "convert: AsyncWriter matches synchronous shard writes byte-for-byte" {
     try shard.writeGroupsNamed(t.allocator, io, sync_dir, .{ .nest = "model.layers.0", .file = "model-layer-00.safetensors", .pair_major = true }, &sync_groups, dec, &prov);
 
     const async_banks = try t.allocator.alloc(Banks, 1);
-    async_banks[0] = try Banks.init(t.allocator, geom, cls);
+    async_banks[0] = try Banks.init(t.allocator, geom, cls, .w123);
     for (0..3) |p| {
         @memcpy(async_banks[0].trellis[p], sync_banks.trellis[p]);
         @memcpy(async_banks[0].suh[p], sync_banks.suh[p]);
@@ -2428,7 +2436,7 @@ test "hessians_cpu: feed pool packs interleaved gate and up and separate down at
     const geom = Geometry{ .experts = 3, .hidden = 16, .inter = 32 };
     const rate = format.Rate{ .n = 32 };
     const ids = [_]u32{ 3, 5, 7 };
-    var banks = try Banks.init(t.allocator, geom, .{ .ids = &ids, .gate_up = rate, .down = rate });
+    var banks = try Banks.init(t.allocator, geom, .{ .ids = &ids, .gate_up = rate, .down = rate }, .w123);
     defer banks.deinit(t.allocator);
     var slot = try Slot.init(t.allocator, geom, 2);
     defer slot.deinit();
