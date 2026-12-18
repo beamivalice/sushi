@@ -286,6 +286,6 @@ local path.
   `tests/bench.sh`. On a new box set `git config submodule.lib/mlx-src.ignore dirty` (and the same for `lib/mlxc-src`).
 - Pins: `lib/mlx-src` v0.32.3 and `lib/mlxc-src` 56b2d39 (mlx-serve's). Bumping: check out the tag, `git add` the
   submodule, rerun `scripts/build-mlx.sh`, re-diff `src/mlx.zig` externs against `lib/mlxc-src/mlx/c/*.h`.
-- Image input links `stb_image` and libwebp; the only non-system dylibs are `libmlxc` and `libwebp`
+- Image input links `stb_image` and Sushi's pure-Zig WebP unit (`src/webp/`); the only non-system dylib is `libmlxc`
   (`tests/test_serving_deps.sh`); NAX needs macOS 26.2 (`tests/test_mlx_staged_nax.sh`).
 - `scripts/fetch-zig.sh` replaces a stale `.zig-toolchain` link with its own copy.

@@ -748,7 +748,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   image/video tower, M-RoPE positions over every block; MiMo-ViT images, [mimo2-arch](mimo2-arch.md#vision));
   `src/dsv41/dsv41_vision.zig` (DeepSeek-V4.1 images, [dsv41-arch](dsv41-arch.md#image-input));
   `src/hy4flash/hy4_vision.zig` and `src/hy4flash/hy4_media.zig` (Hy4-Flash vision tower, merger, and processor);
-  `stb_image` (JPEG, PNG, GIF first frame, BMP) + libwebp decode image input; `lib/stb_image_impl.c` names the formats compiled in.
+  `stb_image` (JPEG, PNG, GIF first frame, BMP) + Sushi's pure-Zig WebP decoder (`src/webp/`) decode image input; `lib/stb_image_impl.c` names the formats compiled in.
 
 <a id="machine-state"></a>
 ## Machine state

@@ -42,7 +42,6 @@ pub fn build(b: *std.Build) void {
     const encoder_no_mlx = b.option(bool, "encoder-no-mlx", "Build test-encoder with enable_mlx=false and zero libmlxc linkage (default: true)") orelse true;
 
     if (target.result.os.tag == .macos) {
-        deps.verifyBrewDeps(b);
         if (enable_mlx) deps.verifyMlxStage(b);
     }
     if (builtin.os.tag != .macos) return;
@@ -113,7 +112,8 @@ pub fn build(b: *std.Build) void {
     }, strip);
 
     const stb_mod = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, strip);
-    const webp_mod = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize, strip);
+    const webp_obj = addWebpObject(b, target, optimize, strip);
+    const webp_abi_mod = addWebpAbiModule(b, target, optimize, strip);
     const device_mod = addDeviceModule(b, target, optimize, strip);
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
 
@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "version_options", .module = version_options_mod },
         .{ .name = "webui_generated", .module = webui_mod },
         .{ .name = "stb", .module = stb_mod },
-        .{ .name = "webp", .module = webp_mod },
+        .{ .name = "webp", .module = webp_abi_mod },
         .{ .name = "sushi_device", .module = device_mod },
     };
     const mod = b.createModule(.{
@@ -133,7 +133,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .imports = serve_imports,
     });
-    attachEngineDeps(b, mod, target, optimize, strip, macos_sdk, macos_sdk_frameworks, enable_mlx);
+    attachEngineDeps(b, mod, webp_obj, target, optimize, strip, macos_sdk, macos_sdk_frameworks, enable_mlx);
     _ = addExl3Module(b, mod, device_mod, target, optimize, strip);
 
     const exe = b.addExecutable(.{ .name = "sushi", .root_module = mod });
@@ -160,7 +160,7 @@ pub fn build(b: *std.Build) void {
         engine_step.dependOn(&b.addFail("engine-dylib links no MLX: pass -Denable-mlx=false").step);
     } else {
         const engine_mod = b.createModule(.{ .root_source_file = b.path("src/engine_dylib.zig"), .target = target, .optimize = optimize, .strip = strip, .imports = serve_imports });
-        attachEngineDeps(b, engine_mod, target, optimize, strip, macos_sdk, macos_sdk_frameworks, false);
+        attachEngineDeps(b, engine_mod, webp_obj, target, optimize, strip, macos_sdk, macos_sdk_frameworks, false);
         _ = addExl3Module(b, engine_mod, device_mod, target, optimize, strip);
         const engine_lib = b.addLibrary(.{ .linkage = .dynamic, .name = "sushi_engine", .root_module = engine_mod });
         engine_lib.headerpad_max_install_names = true;
@@ -220,7 +220,8 @@ pub fn build(b: *std.Build) void {
         .version_options_mod = version_options_mod,
         .webui_mod = webui_mod,
         .stb_mod = stb_mod,
-        .webp_mod = webp_mod,
+        .webp_mod = webp_abi_mod,
+        .webp_obj = webp_obj,
         .device_mod = device_mod,
     };
     const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, false, null, enable_mlx).exl3;
@@ -321,7 +322,8 @@ pub fn build(b: *std.Build) void {
             addVideoFrames(b, host_mod);
             linkImageIO(host_mod, target);
             host_mod.addIncludePath(b.path("lib"));
-            host_mod.addImport("webp", webp_mod);
+            host_mod.addImport("webp", webp_abi_mod);
+            host_mod.addObject(webp_obj);
             addTpShim(b, host_mod, target, optimize, strip, macos_sdk);
         }
         linkApple(host_mod, macos_sdk_frameworks);
@@ -402,6 +404,34 @@ pub fn build(b: *std.Build) void {
                 const device_count = countGuard(b, count_guard, device_tests);
                 test_host_step.dependOn(device_count);
                 count_guards.append(b.allocator, device_count) catch @panic("OOM");
+            }
+        }
+    }
+
+    // Pure-Zig WebP decoder (`src/webp/root.zig`) unit tests: MLX-free, run in `test-host`, `test`, and `test-build`.
+    runs.registerKnown("test-host-webp", .{ "test-host", null, null });
+    const run_webp = if (test_filter) |u| tp.dirMatchesUserFilter(b, "src/webp", u) else true;
+    if (run_webp) {
+        const webp_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/webp/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        });
+        const webp_tests = b.addTest(.{
+            .name = "test-host-webp",
+            .root_module = webp_test_mod,
+            .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
+        });
+        test_build.dependOn(&b.addInstallArtifact(webp_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        if (runs.add(webp_tests, webp_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null })) |run_webp_tests| {
+            test_host_step.dependOn(&run_webp_tests.step);
+            scheduled_runs.append(b.allocator, .{ .run = run_webp_tests, .weight = 1 }) catch @panic("OOM");
+            if (test_filter == null) {
+                const webp_count = countGuard(b, count_guard, webp_tests);
+                test_host_step.dependOn(webp_count);
+                count_guards.append(b.allocator, webp_count) catch @panic("OOM");
             }
         }
     }
@@ -796,6 +826,7 @@ fn linkImageIO(module: *std.Build.Module, target: std.Build.ResolvedTarget) void
 fn attachEngineDeps(
     b: *std.Build,
     mod: *std.Build.Module,
+    webp_obj: *std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     strip: bool,
@@ -810,9 +841,7 @@ fn attachEngineDeps(
     linkImageIO(mod, target);
     mod.addIncludePath(b.path("lib"));
     if (enable_mlx) addMlxLib(b, mod);
-    mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
-    mod.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
-    mod.linkSystemLibrary("webp", .{});
+    mod.addObject(webp_obj);
     linkApple(mod, macos_sdk_frameworks);
     addTpShim(b, mod, target, optimize, strip, macos_sdk);
 }
@@ -833,6 +862,7 @@ const MlxTestEnv = struct {
     webui_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
     webp_mod: *std.Build.Module,
+    webp_obj: *std.Build.Step.Compile,
     device_mod: *std.Build.Module,
 };
 
@@ -875,7 +905,7 @@ fn makeMlxTestModule(
     if (needs_version) m.addImport("version_options", env.version_options_mod);
     if (needs_webui) m.addImport("webui_generated", env.webui_mod);
     if (mod_enable_mlx) m.linkSystemLibrary("c++", .{});
-    attachEngineDeps(b, m, env.target, env.optimize, env.strip, env.macos_sdk, env.macos_sdk_frameworks, mod_enable_mlx);
+    attachEngineDeps(b, m, env.webp_obj, env.target, env.optimize, env.strip, env.macos_sdk, env.macos_sdk_frameworks, mod_enable_mlx);
     const exl3 = addExl3Module(b, m, env.device_mod, env.target, env.optimize, env.strip);
     const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
         const enc = addEncoderModule(b, m, exl3, env.device_mod, env.target, env.optimize, env.strip);
@@ -902,6 +932,40 @@ fn addCHeaderModule(
     const mod = translate.createModule();
     mod.strip = strip;
     return mod;
+}
+
+fn addWebpObject(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+) *std.Build.Step.Compile {
+    const unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/webp/unit.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+        .link_libc = true,
+    });
+    return b.addObject(.{
+        .name = "webp",
+        .root_module = unit_mod,
+    });
+}
+
+fn addWebpAbiModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/webp/abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
 }
 
 fn addDeviceModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
@@ -983,7 +1047,7 @@ fn addLiteGpuTest(
     lite_opts_mod.strip = strip;
 
     // Pure-Zig zero-MLX host stub matching `gen-metallib` so `litegpu-test` resolves real
-    // catalog symbol names & function constants without linking libmlx/libmlxc/libwebp/libc++.
+    // catalog symbol names & function constants without linking libmlx/libmlxc/libc++.
     const exl3_stub = b.createModule(.{
         .root_source_file = b.path("src/metallib_exl3_host.zig"),
         .target = target,

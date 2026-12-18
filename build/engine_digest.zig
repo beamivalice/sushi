@@ -36,6 +36,7 @@ pub const excluded_top_dirs = [_][]const u8{
     "template",
     "text",
     "tool_calls",
+    "webp",
     "webui",
 };
 

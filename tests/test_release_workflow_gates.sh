@@ -262,18 +262,18 @@ for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
     check(os.path.isfile(f), f"{f} exists at the repo root")
 
 # ── mlx-serve's engine rides the same tarball (its licenses, signing, notarization and dylib hygiene): built without
-# MLX for the shipped Cooler archs (qwen4, dsv41, hy4flash — never step5/glm5/mimo2), beside sushi.metallib, its webp
-# reference relocatable, its entry symbol exported, and zero MLX/libc++ linkage verified.
+# MLX for the shipped Cooler archs (qwen4, dsv41, hy4flash — never step5/glm5/mimo2), beside sushi.metallib, with
+# zero libwebp/libsharpyuv staging, its entry symbol exported, and system-only dylib linkage verified.
 build_run = str(sushi_builds[0].get("run", "")) if sushi_builds else ""
 check(re.search(r"zig build engine-dylib\b.*-Denable-mlx=false.*-Darchs=qwen4,dsv41,hy4flash\b.*-p zig-out/engine", build_run) is not None,
       "the release builds the engine dylib without MLX for qwen4,dsv41,hy4flash into zig-out/engine")
 check('cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"' in package_run, "the engine dylib ships in lib/")
-check('@loader_path/libwebp.dylib "$STAGING/lib/libsushi_engine.dylib"' in package_run,
-      "the engine dylib's webp reference is rewritten to its sibling")
+check("libwebp" not in package_run and "libsharpyuv" not in package_run and "brew --prefix webp" not in package_run,
+      "Package CLI binary stages zero libwebp/libsharpyuv dylibs and never runs brew --prefix webp")
 check("_mlx_serve_engine_v1" in package_run, "the packaged engine dylib is checked for its entry symbol")
 hygiene_run = str(steps.get("Verify staged dylib hygiene", {}).get("run", ""))
-check('$STAGING/lib/libsushi_engine.dylib' in hygiene_run and '*libmlx*' in hygiene_run,
-      "staged dylib hygiene rejects MLX and libc++ references in libsushi_engine.dylib")
+check('$STAGING/lib/libsushi_engine.dylib' in hygiene_run and '*libmlx*' in hygiene_run and '*libwebp*' in hygiene_run,
+      "staged dylib hygiene rejects MLX, libc++, and webp/sharpyuv references in libsushi_engine.dylib")
 
 # An attribution must point at a file a reader of this tree can open.
 def expand_braces(p):
@@ -406,7 +406,7 @@ with tempfile.TemporaryDirectory() as d:
     staging = os.path.join(d, "sushi-macos-arm64")
     os.makedirs(os.path.join(staging, "lib"))
     os.makedirs(bin_dir)
-    for rel in ("sushi", "sushibar", "bento", "lib/libmlx.dylib", "lib/libwebp.dylib"):
+    for rel in ("sushi", "sushibar", "bento", "lib/libmlx.dylib", "lib/libsushi_engine.dylib"):
         open(os.path.join(staging, rel), "w").write("stub")
     open(os.path.join(d, "sushi-cli.zip"), "w").write("zip")
 
@@ -475,12 +475,11 @@ with tempfile.TemporaryDirectory() as d:
     check(rc != 0,
           "notarization self-test: non-zero notarytool submit exit fails")
 
-# 3. Staged dylib hygiene check (otool -L) across sushi, sushibar, and lib/*.dylib (M-82).
+# 3. Staged dylib hygiene check (otool -L) across sushi, sushibar, bento, and lib/*.dylib (M-82).
 hygiene_run = str(hygiene_step.get("run", ""))
 check("otool -L" in hygiene_run, "Verify staged dylib hygiene runs otool -L")
-check("chmod u+w" in _pkg and "install_name_tool -id @loader_path/libwebp.dylib" in _pkg
-      and "install_name_tool -id @loader_path/libsharpyuv.dylib" in _pkg,
-      "Package CLI binary makes staged dylibs writable and rewrites webp/sharpyuv install_names")
+check("chmod u+w" in _pkg and "libwebp" not in _pkg and "libsharpyuv" not in _pkg,
+      "Package CLI binary makes staged dylibs writable and ships zero libwebp/libsharpyuv")
 
 # Self-test: execute the actual Verify staged dylib hygiene script against stub otool output.
 with tempfile.TemporaryDirectory() as d:
@@ -488,7 +487,7 @@ with tempfile.TemporaryDirectory() as d:
     staging = os.path.join(d, "sushi-macos-arm64")
     os.makedirs(os.path.join(staging, "lib"))
     os.makedirs(bin_dir)
-    for rel in ("sushi", "sushibar", "bento", "lib/libmlx.dylib", "lib/libwebp.dylib"):
+    for rel in ("sushi", "sushibar", "bento", "lib/libmlx.dylib", "lib/libsushi_engine.dylib"):
         open(os.path.join(staging, rel), "w").write("stub")
 
     otool_stub = os.path.join(bin_dir, "otool")
@@ -505,7 +504,6 @@ with tempfile.TemporaryDirectory() as d:
         "    printf '\\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    printf '\\t@executable_path/lib/libmlxc.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
-        "    printf '\\t@executable_path/lib/libwebp.dylib (compatibility version 10.0.0, current version 10.0.0)\\n'\n"
         "    ;;\n"
         "  */sushibar)\n"
         "    printf '\\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 45.0.0)\\n'\n"
@@ -522,9 +520,9 @@ with tempfile.TemporaryDirectory() as d:
         "    printf '\\t@rpath/libjaccl.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
         "    printf '\\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    ;;\n"
-        "  */lib/libwebp.dylib)\n"
-        "    printf '\\t@loader_path/libwebp.dylib (compatibility version 10.0.0, current version 10.0.0)\\n'\n"
-        "    printf '\\t@loader_path/libsharpyuv.dylib (compatibility version 2.0.0, current version 2.2.0)\\n'\n"
+        "  */lib/libsushi_engine.dylib)\n"
+        "    printf '\\t@rpath/libsushi_engine.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
+        "    printf '\\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    ;;\n"
         "esac\n"
@@ -546,7 +544,11 @@ with tempfile.TemporaryDirectory() as d:
 
     for target, dep, label in (
         ("sushi-macos-arm64/sushi", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in sushi"),
-        ("sushi-macos-arm64/lib/libwebp.dylib", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in libwebp.dylib"),
+        ("sushi-macos-arm64/sushi", "@executable_path/lib/libwebp.dylib", "@executable_path/lib/libwebp.dylib in sushi"),
+        ("sushi-macos-arm64/sushi", "@executable_path/lib/libsharpyuv.dylib", "@executable_path/lib/libsharpyuv.dylib in sushi"),
+        ("sushi-macos-arm64/lib/libsushi_engine.dylib", "@loader_path/libwebp.dylib", "@loader_path/libwebp.dylib in libsushi_engine.dylib"),
+        ("sushi-macos-arm64/lib/libsushi_engine.dylib", "@rpath/libmlxc.dylib", "@rpath/libmlxc.dylib in libsushi_engine.dylib"),
+        ("sushi-macos-arm64/lib/libsushi_engine.dylib", "/usr/lib/libc++.1.dylib", "/usr/lib/libc++.1.dylib in libsushi_engine.dylib"),
         ("sushi-macos-arm64/sushibar", "/usr/local/lib/libfoo.dylib", "/usr/local in sushibar"),
         ("sushi-macos-arm64/bento", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in bento"),
         ("sushi-macos-arm64/bento", "@rpath/libmlxc.dylib", "@rpath/libmlxc.dylib in bento"),
@@ -561,6 +563,11 @@ with tempfile.TemporaryDirectory() as d:
         rc, out = run_hygiene(target, dep)
         check(rc != 0 and dep in out and target in out,
               f"dylib hygiene self-test: rejects {label}")
+
+    open(os.path.join(staging, "lib/libwebp.dylib"), "w").write("stub")
+    rc, out = run_hygiene()
+    check(rc != 0 and "libwebp.dylib" in out, "dylib hygiene self-test: rejects staged lib/libwebp.dylib")
+    os.remove(os.path.join(staging, "lib/libwebp.dylib"))
 
     os.remove(os.path.join(staging, "bento"))
     rc, out = run_hygiene()

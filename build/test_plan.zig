@@ -711,25 +711,29 @@ pub fn hostBucketMatchesUserFilter(
     return false;
 }
 
-pub fn encoderMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
+pub fn dirMatchesUserFilter(b: *std.Build, rel_dir: []const u8, user: []const []const u8) bool {
     const io = b.graph.io;
-    var dir = deps.buildRootHandle(b).openDir(io, "src/encoder", .{ .iterate = true }) catch return false;
+    var dir = deps.buildRootHandle(b).openDir(io, rel_dir, .{ .iterate = true }) catch return false;
     defer dir.close(io);
-    b.dependOnDirectoryContents(b.path("src/encoder"));
+    b.dependOnDirectoryContents(b.path(rel_dir));
     var walker = dir.walk(b.allocator) catch @panic("OOM");
     defer walker.deinit();
     while (walker.next(io) catch null) |entry| {
         if (entry.kind == .directory) {
-            b.dependOnDirectoryContents(b.path(b.fmt("src/encoder/{s}", .{entry.path})));
+            b.dependOnDirectoryContents(b.path(b.fmt("{s}/{s}", .{ rel_dir, entry.path })));
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         const no_ext = entry.path[0 .. entry.path.len - ".zig".len];
         const pfx = dotPrefix(b, no_ext);
-        const rel = b.fmt("src/encoder/{s}", .{entry.path});
+        const rel = b.fmt("{s}/{s}", .{ rel_dir, entry.path });
         if (fileHasMatchingTest(b, rel, pfx, "", user)) return true;
     }
     return false;
+}
+
+pub fn encoderMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
+    return dirMatchesUserFilter(b, "src/encoder", user);
 }
 
 /// Plans all run steps for one MLX domain from its manifest file list (zero full-repo scanning).
