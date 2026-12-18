@@ -53,7 +53,6 @@ pub const release_template =
     \\    {{- m.content or '' -}}
     \\    {%- for c in m.tool_calls or [] -%}
     \\      [TOOL_CALLS]{{ c.function.name }}
-    \\      {%- if c.id is defined and c.id -%}[CALL_ID]{{ c.id }}{%- endif -%}
     \\      {%- set args = c.function.arguments -%}
     \\      [ARGS]{{ (args | fromjson if args is string else args) | tojson(ensure_ascii=false) }}
     \\    {%- endfor -%}
@@ -165,7 +164,7 @@ test "Mistral v15 settings only on first user, tool history and native ID-less c
         \\[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"why","tool_calls":[{"id":"a","function":{"name":"f","arguments":"{\"x\":1}"}}]},{"role":"tool","content":"yes","tool_call_id":"a"},{"role":"assistant","content":"ok"},{"role":"user","content":"Bye"}]
     ;
     const expected =
-        \\<s>[AVAILABLE_TOOLS][{"name": "f"}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]why[/THINK][TOOL_CALLS]f[CALL_ID]a[ARGS]{"x": 1}</s>[TOOL_RESULTS]yes[/TOOL_RESULTS]ok</s>[INST]Bye[/INST]
+        \\<s>[AVAILABLE_TOOLS][{"name": "f"}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]why[/THINK][TOOL_CALLS]f[ARGS]{"x": 1}</s>[TOOL_RESULTS]yes[/TOOL_RESULTS]ok</s>[INST]Bye[/INST]
     ;
     try testing.expectEqualStrings(expected, try renderPrompt(arena.allocator(), messages, "[{\"name\":\"f\"}]", null));
     const calls = (try parseToolCalls(testing.allocator, "[TOOL_CALLS]f[ARGS]{}")).?;
@@ -211,7 +210,7 @@ test "Mistral v15 chat config loads without tokenizer_config.json and reports di
     try testing.expectEqualStrings("", sep);
 
     // Real printedFacts() from assistantTurnRenders must mask framing ([INST], [SYSTEM_PROMPT],
-    // [MODEL_SETTINGS]) while keeping [THINK], [/THINK], [TOOL_CALLS], [CALL_ID], [ARGS], and </s> unmasked.
+    // [MODEL_SETTINGS], unused [CALL_ID]) while keeping [THINK], [/THINK], [TOOL_CALLS], [ARGS], and </s> unmasked.
     const tokenizer_mod = @import("../text/tokenizer.zig");
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -227,7 +226,7 @@ test "Mistral v15 chat config loads without tokenizer_config.json and reports di
     for ([_][]const u8{ "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[IMG]" }) |sp| {
         try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, tok.special_tokens.get(sp).?) != null);
     }
-    for ([_][]const u8{ "</s>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]" }) |sp| {
+    for ([_][]const u8{ "</s>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" }) |sp| {
         try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, tok.special_tokens.get(sp).?) == null);
     }
 }
@@ -381,23 +380,24 @@ test "mistral5 empty system and tool content render empty" {
     const rendered = try chat.renderChatTemplate(a, &msgs, &cfg, null, null, true, "high", false);
     defer a.free(rendered);
 
-    const want = "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\":\"high\"}[/MODEL_SETTINGS][INST]create dir[/INST][TOOL_CALLS]mkdir[CALL_ID]c1[ARGS]{\"dir\": \"x\"}</s>[TOOL_RESULTS][/TOOL_RESULTS]";
+    const want = "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\":\"high\"}[/MODEL_SETTINGS][INST]create dir[/INST][TOOL_CALLS]mkdir[ARGS]{\"dir\": \"x\"}</s>[TOOL_RESULTS][/TOOL_RESULTS]";
     try testing.expectEqualStrings(want, rendered);
 }
 
-test "mistral5 forced calls allow both ID and direct argument tails" {
+test "mistral5 forced calls use native Tekken v15 [ARGS] framing" {
     const a = testing.allocator;
     var cfg = try testChatConfig();
     defer cfg.deinit();
 
-    for ([_]?[]const u8{ "get_weather", null }) |name| {
-        var fc = (try chat.forcedCallText(a, &cfg, name)).?;
-        defer fc.deinit(a);
-        try testing.expectEqualStrings(call_opener, fc.call);
-        try testing.expectEqual(2, fc.name_tails.len);
-        try testing.expectEqualStrings(call_id, fc.name_tails[0]);
-        try testing.expectEqualStrings(args_opener, fc.name_tails[1]);
-    }
+    var named = (try chat.forcedCallText(a, &cfg, "get_weather")).?;
+    defer named.deinit(a);
+    try testing.expectEqualStrings("[TOOL_CALLS]get_weather[ARGS]", named.call);
+
+    var req = (try chat.forcedCallText(a, &cfg, null)).?;
+    defer req.deinit(a);
+    try testing.expectEqualStrings(call_opener, req.call);
+    try testing.expectEqual(1, req.name_tails.len);
+    try testing.expectEqualStrings(args_opener, req.name_tails[0]);
 }
 
 test "mistral5 pinned prompt includes one BOS with add_bos_token" {
