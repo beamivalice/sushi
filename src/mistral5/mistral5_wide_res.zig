@@ -1,0 +1,386 @@
+//! Three FP32 residual streams per row. Read mix rounds to BF16 before RMSNorm
+//! (matching `wide_residual.py` and `_all_reduce_wide_residual_cutedsl.py`).
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const custom = @import("../tensor/metallib_custom.zig");
+const Arr = api.Arr;
+const mlp = @import("mistral5_mlp.zig");
+const kernel = mlp.kernel;
+
+pub const max_dim: c_int = 8192;
+
+fn sigmoid(x: f32) f32 {
+    return 1 / (1 + @exp(-x));
+}
+
+/// One row, stream-major.
+pub fn writeCpu(x: []f32, update: []const f32, extra: ?[]const f32, write_logits: [3]f32, retention: [3]f32) void {
+    writeCpuWithForget(x, update, extra, write_logits, retention, 0.1);
+}
+
+pub fn writeCpuWithForget(x: []f32, update: []const f32, extra: ?[]const f32, write_logits: [3]f32, retention: [3]f32, max_forget: f32) void {
+    const d = update.len;
+    std.debug.assert(x.len == 3 * d and (extra == null or extra.?.len == d));
+    for (write_logits, retention, 0..) |w, r, s| {
+        const keep = @mulAdd(f32, -max_forget, sigmoid(-r), 1);
+        for (x[s * d ..][0..d], update, 0..) |*v, u, i| {
+            const sum = u + if (extra) |e| e[i] else 0;
+            v.* = @mulAdd(f32, sum, 2 * sigmoid(w), v.* * keep);
+        }
+    }
+}
+
+pub fn readCpu(x: []const f32, logits: [3]f32, weight: []const f32, eps: f32, out: []f32) void {
+    const d = out.len;
+    std.debug.assert(d > 0 and x.len == 3 * d and weight.len == d);
+    @memset(out, 0);
+    for (logits, 0..) |l, s| {
+        const gate = sigmoid(l);
+        for (x[s * d ..][0..d], out) |v, *m| m.* = @mulAdd(f32, gate, v, m.*);
+    }
+    var ss: f32 = 0;
+    for (out) |*v| {
+        v.* = mlp.bf(v.*);
+        ss += v.* * v.*;
+    }
+    const inv = 1 / @sqrt(ss / @as(f32, @floatFromInt(d)) + eps);
+    for (out, weight) |*v, w| v.* = mlp.bf(v.* * inv * mlp.bf(w));
+}
+
+pub const write_source =
+    \\const size_t i = size_t(thread_position_in_grid.x);
+    \\const size_t d = size_t(D);
+    \\const float mf = as_type<float>(MAX_FORGET);
+    \\float w[3], r[3];
+    \\#pragma clang loop unroll(full)
+    \\for (uint s=0; s<3; ++s) {
+    \\  w[s] = 2.f / (1.f + metal::precise::exp(-wr[s]));
+    \\  r[s] = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[s])), 1.f);
+    \\}
+    \\if ((D & 3) == 0) {
+    \\  const size_t d4 = d / 4;
+    \\  const size_t base4 = (i / d4) * (3 * d4) + (i % d4);
+    \\  float4 u = float4(reinterpret_cast<const device bfloat4*>(update)[i]);
+    \\  if (EXTRA) u += float4(reinterpret_cast<const device bfloat4*>(extra)[i]);
+    \\  device float4* s4 = reinterpret_cast<device float4*>(streams);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint s=0; s<3; ++s) {
+    \\    size_t j = base4 + size_t(s)*d4;
+    \\    s4[j] = fma(u, float4(w[s]), s4[j]*float4(r[s]));
+    \\  }
+    \\} else {
+    \\  const size_t base = (i / d) * (3 * d) + (i % d);
+    \\  float u = float(update[i]);
+    \\  if (EXTRA) u += float(extra[i]);
+    \\  for (uint s=0; s<3; ++s) {
+    \\    size_t j = base + size_t(s)*d;
+    \\    streams[j] = fma(u,w[s],streams[j]*r[s]);
+    \\  }
+    \\}
+;
+
+// Both readers share the same FP32 stream loads and round each mixed activation to BF16 before RMSNorm.
+// Dual reads overlap both norm loads with the mix. The shape check bounds all
+// element offsets to 32 bits, keeping the extra live weights below the next register tier.
+pub const read_source =
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const size_t row = size_t(threadgroup_position_in_grid.x);
+    \\const size_t d = size_t(D);
+    \\threadgroup float2 partial[16];
+    \\float2 g[3];
+    \\for (uint s=0; s<3; ++s) {
+    \\  g[s].x = 1.f / (1.f + metal::precise::exp(-logits[s]));
+    \\  g[s].y = DUAL ? (1.f / (1.f + metal::precise::exp(-logits2[s]))) : 0.f;
+    \\}
+    \\const uint threads = D>4096 ? 512 : 256;
+    \\const size_t d4 = d / 4;
+    \\bfloat4 mixed_x[4], mixed_y[4], wx[4], wy[4];
+    \\bfloat2 mixed[16];
+    \\float2 ss = float2(0.f);
+    \\if ((D & 3) == 0) {
+    \\  const device float4* s4 = reinterpret_cast<const device float4*>(streams);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint j=0; j<4; ++j) {
+    \\    uint i = tid + j*threads;
+    \\    if (i >= d4) continue;
+    \\    if (DUAL || ROTATE0) {
+    \\      wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
+    \\      if (DUAL) wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
+    \\    }
+    \\    float4 mx = 0.f, my = 0.f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint s=0; s<3; ++s) {
+    \\      const size_t idx = (3*row+s)*d4+i;
+    \\      float4 v = s4[uint(idx)];
+    \\      mx = fma(float4(g[s].x),v,mx);
+    \\      if (DUAL) my = fma(float4(g[s].y),v,my);
+    \\    }
+    \\    mixed_x[j] = bfloat4(mx);
+    \\    float4 fx = float4(mixed_x[j]);
+    \\    ss.x += dot(fx,fx);
+    \\    if (DUAL) {
+    \\      mixed_y[j] = bfloat4(my);
+    \\      float4 fy = float4(mixed_y[j]);
+    \\      ss.y += dot(fy,fy);
+    \\    }
+    \\  }
+    \\} else {
+    \\  #pragma unroll
+    \\  for (uint j=0; j<16; ++j) {
+    \\    uint i = tid + j*threads;
+    \\    if (i >= uint(D)) continue;
+    \\    float2 m = float2(0.f);
+    \\    for (uint s=0; s<3; ++s) m = fma(g[s],float2(streams[(3*row+s)*d+i]),m);
+    \\    bfloat16_t bx = bfloat16_t(m.x);
+    \\    bfloat16_t by = DUAL ? bfloat16_t(m.y) : bfloat16_t(0.f);
+    \\    mixed[j] = bfloat2(bx,by);
+    \\    float2 mf = float2(float(bx), float(by));
+    \\    ss = fma(mf,mf,ss);
+    \\  }
+    \\}
+    \\ss = simd_sum(ss);
+    \\if (!lane) partial[sg] = ss;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\ss = simd_sum(lane < threads/32 ? partial[lane] : float2(0.f));
+    \\float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
+    \\if ((D & 3) == 0) {
+    \\  device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint j=0; j<4; ++j) {
+    \\    uint i = tid + j*threads;
+    \\    if (i >= d4) continue;
+    \\    float4 w = float4((DUAL || ROTATE0) ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
+    \\    const size_t dst = row*d4+i;
+    \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*w);
+    \\    out4[uint(dst)] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
+    \\    if (DUAL) {
+    \\      float4 w2 = float4(wy[j]);
+    \\      bfloat4 y = bfloat4(float4(mixed_y[j])*inv.y*w2);
+    \\      out4[uint((row+size_t(streams_shape[0]))*d4+i)] = ROTATE1 ? rotate_bf16(y, i*4, lane) : y;
+    \\    }
+    \\  }
+    \\} else {
+    \\  #pragma unroll
+    \\  for (uint j=0; j<16; ++j) {
+    \\    uint i = tid + j*threads;
+    \\    if (i >= uint(D)) continue;
+    \\    float2 y = float2(mixed[j]) * inv;
+    \\    out[row*d+i] = bfloat16_t(y.x*float(weight[i]));
+    \\    if (DUAL) out[(row+size_t(streams_shape[0]))*d+i] = bfloat16_t(y.y*float(weight2[i]));
+    \\  }
+    \\}
+;
+
+pub const specs = [_]custom.KernelSpec{
+    .{ .name = "sushi_mistral5_wide_write", .source = write_source, .inputs = &.{
+        .{ .name = "update", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "extra", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "wr", .ty = .{ .fixed = .float32 } },      .{ .name = "ret", .ty = .{ .fixed = .float32 } },
+    }, .outputs = &.{.{ .name = "streams", .ty = .{ .fixed = .float32 } }}, .params = &.{
+        .{ .name = "D", .kind = .fc_int },
+        .{ .name = "MAX_FORGET", .kind = .fc_int, .default_int = @bitCast(@as(f32, 0.1)) },
+        .{ .name = "EXTRA", .kind = .fc_bool },
+    } },
+    .{ .header = mlp.rotation_header, .name = "sushi_mistral5_wide_read", .source = read_source, .inputs = &.{
+        .{ .name = "streams", .ty = .{ .fixed = .float32 } },  .{ .name = "logits", .ty = .{ .fixed = .float32 } },
+        .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },  .{ .name = "logits2", .ty = .{ .fixed = .float32 } },
+        .{ .name = "weight2", .ty = .{ .fixed = .bfloat16 } },
+    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "ROTATE0", .kind = .fc_bool }, .{ .name = "ROTATE1", .kind = .fc_bool }, .{ .name = "D", .kind = .fc_int }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "EPS2", .kind = .fc_int }, .{ .name = "DUAL", .kind = .fc_bool } } },
+};
+
+fn shape(x: Arr) ![2]c_int {
+    const sh = api.getShape(x);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or sh[1] > 3 * max_dim or sh[0] > std.math.maxInt(c_int) / 256 or api.dtype(x) != .float32 or @rem(sh[1], 3) != 0 or api.size(x) > std.math.maxInt(c_int)) return error.TensorShape;
+    return .{ sh[0], @divExact(sh[1], 3) };
+}
+
+fn writeConfig(rows: c_int, d: c_int) api.KernelConfig {
+    const n = rows * (if (@rem(d, 4) == 0) @divExact(d, 4) else d);
+    return .{ .grid = .{ n, 1, 1 }, .group = .{ @min(256, n), 1, 1 } };
+}
+
+fn readConfig(rows: c_int, d: c_int) api.KernelConfig {
+    const threads: c_int = if (d > 4096) 512 else 256;
+    return .{ .grid = .{ rows * threads, 1, 1 }, .group = .{ threads, 1, 1 } };
+}
+
+/// Mutates [rows,3*dim] streams with default max_forget = 0.1. Both update tensors are BF16.
+pub fn write(streams: Arr, update: Arr, extra: ?Arr, wr: Arr, ret: Arr) !void {
+    return writeWithForget(streams, update, extra, wr, ret, 0.1);
+}
+
+pub fn writeWithForget(streams: Arr, update: Arr, extra: ?Arr, wr: Arr, ret: Arr, max_forget: f32) !void {
+    if (!(max_forget >= 0 and max_forget <= 1) or !std.math.isFinite(max_forget)) return error.TensorShape;
+    const rows, const d = try shape(streams);
+    try mlp.check(update, .bfloat16, &.{ rows, d });
+    if (extra) |e| try mlp.check(e, .bfloat16, &.{ rows, d });
+    try mlp.check(wr, .float32, &.{3});
+    try mlp.check(ret, .float32, &.{3});
+    var cfg = writeConfig(rows, d);
+    try cfg.addOutput(&.{ rows, 3 * d }, .float32);
+    try cfg.addTemplate("D", .{ .int = d });
+    try cfg.addTemplate("MAX_FORGET", .{ .int = @bitCast(max_forget) });
+    try cfg.addTemplate("EXTRA", .{ .boolean = extra != null });
+    try api.launchInPlace(try kernel(specs[0]), &.{ update, extra orelse update, wr, ret }, &cfg, &.{streams});
+}
+
+pub const Read = struct { logits: Arr, weight: Arr, eps: f32 };
+
+/// Single/final read returns [rows,dim]. Dual returns [2,rows,dim] in mixer,shortcut order.
+pub fn read(streams: Arr, first: Read, shortcut: ?Read) !Arr {
+    return readRotated(streams, first, shortcut, false, false);
+}
+
+pub fn readRotated(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rotate_second: bool) !Arr {
+    const rows, const d = try shape(streams);
+    if ((rotate_first or rotate_second) and @rem(d, 128) != 0) return error.TensorShape;
+    if (rotate_second and shortcut == null) return error.TensorShape;
+    const second = shortcut orelse first;
+    for ([_]Read{ first, second }) |r| {
+        try mlp.check(r.logits, .float32, &.{3});
+        try mlp.check(r.weight, .bfloat16, &.{d});
+        if (!(r.eps > 0)) return error.TensorShape;
+    }
+    var cfg = readConfig(rows, d);
+    try cfg.addOutput(if (shortcut != null) &.{ 2, rows, d } else &.{ rows, d }, .bfloat16);
+    try cfg.addTemplate("ROTATE0", .{ .boolean = rotate_first });
+    try cfg.addTemplate("ROTATE1", .{ .boolean = rotate_second });
+    try cfg.addTemplate("D", .{ .int = d });
+    try cfg.addTemplate("EPS", .{ .int = @bitCast(first.eps) });
+    try cfg.addTemplate("EPS2", .{ .int = @bitCast(second.eps) });
+    try cfg.addTemplate("DUAL", .{ .boolean = shortcut != null });
+    return api.launch1(try kernel(specs[1]), &.{ streams, first.logits, first.weight, second.logits, second.weight }, &cfg);
+}
+
+pub fn wideResidualReadout(streams: Arr, final: Read) !Arr {
+    return read(streams, final, null);
+}
+
+test "wide write includes both branches and rounds the mixed read to BF16 before RMSNorm" {
+    var x = [_]f32{ 2, 0, 0, 2, -2, 0 };
+    const zero: [3]f32 = @splat(0);
+    writeCpu(&x, &.{ 1, 2 }, &.{ 1, -2 }, zero, zero);
+    try std.testing.expectEqualSlices(f32, &.{ 3.9, 0, 2, 1.9, 0.100000024, 0 }, &x);
+    var out: [2]f32 = undefined;
+    readCpu(&x, .{ 1, 0, 0 }, &.{ 2, 1 }, 0.01, &out);
+    const m0 = mlp.bf(3.9 * sigmoid(1) + 2.0 * 0.5 + 0.100000024 * 0.5);
+    const m1 = mlp.bf(1.9 * 0.5);
+    const r = 1 / @sqrt((m0 * m0 + m1 * m1) / 2 + 0.01);
+    try std.testing.expectEqual(mlp.bf(m0 * r * 2), out[0]);
+    try std.testing.expectEqual(mlp.bf(m1 * r), out[1]);
+}
+
+test "wide retention protects positive logits and writes independently per stream" {
+    var x = [_]f32{ 10, 10, 10 };
+    const log3 = @log(@as(f32, 3));
+    writeCpu(&x, &.{2}, null, .{ log3, -log3, 0 }, .{ -log3, log3, 0 });
+    for (x, [_]f32{ 12.25, 10.75, 11.5 }) |v, want| try std.testing.expectApproxEqAbs(want, v, 1e-6);
+}
+
+test "mistral5 wide residual launch and CPU oracle across vector and scalar widths" {
+    const zero: [3]f32 = @splat(0);
+    for ([_][3]c_int{ .{ 3072, 768, 256 }, .{ 5632, 1408, 512 }, .{ 7, 7, 256 }, .{ 8192, 2048, 512 } }) |case| {
+        const d, const writes, const threads = case;
+        const wc = writeConfig(2, d);
+        const rc = readConfig(2, d);
+        try std.testing.expectEqual(2 * writes, wc.grid[0]);
+        try std.testing.expectEqual(@min(256, 2 * writes), wc.group[0]);
+        try std.testing.expectEqual(2 * threads, rc.grid[0]);
+        try std.testing.expectEqual(threads, rc.group[0]);
+
+        const n: usize = @intCast(d);
+        var x: [3 * max_dim]f32 = undefined;
+        var u: [max_dim]f32 = undefined;
+        var w: [max_dim]f32 = undefined;
+        var out: [max_dim]f32 = undefined;
+        for (u[0..n], w[0..n], 0..) |*v, *weight, i| {
+            v.* = if (i % 2 == 0) 0.5 else -0.5;
+            weight.* = @floatFromInt(1 + i % 4);
+            for (0..3) |s| x[s * n + i] = @as(f32, @floatFromInt(s)) * v.*;
+        }
+        writeCpuWithForget(x[0 .. 3 * n], u[0..n], null, zero, zero, 0.1);
+        readCpu(x[0 .. 3 * n], zero, w[0..n], 1e-5, out[0..n]);
+        for (out[0..n], 0..) |v, i| {
+            for (0..3) |s| try std.testing.expectEqual(u[i] * (1 + 0.95 * @as(f32, @floatFromInt(s))), x[s * n + i]);
+            try std.testing.expectEqual(2 * u[i] * w[i], v);
+        }
+    }
+}
+
+test "mistral5 wide dual read keeps mixer and shortcut weights distinct through the partial tile" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const d = 5632;
+    var x: [2][3 * d]f32 = @splat(@splat(0));
+    @memset(x[0][0..d], 2);
+    @memset(x[1][0..d], -2);
+    const streams = try api.newData(&x, &.{ 2, 3 * d }, .float32);
+    defer api.free(streams);
+    const logits = try api.zeros(&.{3}, .float32);
+    defer api.free(logits);
+    var weights: [2]Arr = @splat(api.none);
+    defer for (weights) |weight| api.free(weight);
+    var w: [d]f32 = undefined;
+    inline for (0..2) |s| {
+        for (&w, 0..) |*v, i| v.* = @floatFromInt(1 + 16 * s + i % 13);
+        const f = try api.newData(&w, &.{d}, .float32);
+        defer api.free(f);
+        weights[s] = try api.astype(f, .bfloat16);
+    }
+    const y = try read(streams, .{ .logits = logits, .weight = weights[0], .eps = 1e-5 }, .{ .logits = logits, .weight = weights[1], .eps = 1e-5 });
+    defer api.free(y);
+    const yf = try api.astype(y, .float32);
+    defer api.free(yf);
+    try api.synchronize(api.stream());
+    for (try api.data(f32, yf), 0..) |v, i| {
+        const weight: f32 = @floatFromInt(1 + 16 * (i / (2 * d)) + i % d % 13);
+        try std.testing.expectEqual(if (i / d % 2 == 0) weight else -weight, v);
+    }
+}
+
+test "mistral5 wide H128 matches standalone Fast8 on Nano and Flash" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    inline for (.{ 3, 7 }) |t| {
+        inline for (.{ 3072, 5632 }) |d| {
+            var data: [t * 3 * d]f32 = undefined;
+            for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
+            const f = try api.newData(&data, &.{ t, 3 * d }, .float32);
+            defer api.free(f);
+            const logits = try api.zeros(&.{3}, .float32);
+            defer api.free(logits);
+            const norm = try api.newData(&@as([d]u16, @splat(0x3fa0)), &.{d}, .bfloat16);
+            defer api.free(norm);
+            const first: Read = .{ .logits = logits, .weight = norm, .eps = 1e-5 };
+            const second: Read = .{ .logits = logits, .weight = norm, .eps = 0.25 };
+            const plain = try read(f, first, null);
+            defer api.free(plain);
+            const fused = try readRotated(f, first, null, true, false);
+            defer api.free(fused);
+            try mlp.expectRotation(plain, fused);
+            const dual = try read(f, first, second);
+            defer api.free(dual);
+            const rotated = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), dual);
+            defer api.free(rotated);
+            for ([_][2]bool{ .{ false, true }, .{ true, false }, .{ true, true } }) |rotate| {
+                const result = try readRotated(f, first, second, rotate[0], rotate[1]);
+                defer api.free(result);
+                for (0..2) |s| {
+                    const expected = if (rotate[s]) rotated else dual;
+                    const start = s * t * d;
+                    try std.testing.expectEqualSlices(u16, (try api.data(u16, expected))[start..][0 .. t * d], (try api.data(u16, result))[start..][0 .. t * d]);
+                }
+            }
+        }
+    }
+}

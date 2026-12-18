@@ -481,6 +481,7 @@ const TemplateProfile = struct {
         effort_ladder,
         no_think_word,
         reasoning_header,
+        model_settings_effort,
         default,
     };
 
@@ -509,6 +510,8 @@ const TemplateProfile = struct {
             .no_think_word
         else if (asks.reasoningHeader(f))
             .reasoning_header
+        else if (f.reads("reasoning_effort") and f.emits("[MODEL_SETTINGS]"))
+            .model_settings_effort
         else
             .default;
         return .{
@@ -653,12 +656,19 @@ pub const asks = struct {
                 found = tag;
                 offset = start + len;
             }
+            offset = 0;
+            while (std.mem.indexOfPos(u8, piece, offset, "[THINK]")) |start| {
+                const tag = piece[start..][0.."[THINK]".len];
+                if (found) |previous| if (!std.mem.eql(u8, previous, tag)) return null;
+                found = tag;
+                offset = start + tag.len;
+            }
         }
         return found;
     }
     /// It reads `enable_thinking` or prints a think opener: the model can produce reasoning_content.
     pub fn reasoning(f: *const Facts) bool {
-        return enableThinking(f) or f.emits("<think>") or f.emits("thought");
+        return enableThinking(f) or f.emits("<think>") or f.emits("[THINK]") or f.emits("thought");
     }
 };
 
@@ -769,9 +779,23 @@ fn readChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u
     var config: ChatConfig = .{ .chat_template = &.{}, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator };
     errdefer config.deinit();
 
+    const pin = if (model_type) |m| arch_chat.pinOf(m) else null;
     const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{model_dir});
     defer allocator.free(path);
-    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => if (pin) |p| {
+            if (model_type) |m| config.model_type = try allocator.dupe(u8, m);
+            config.image_placeholder = p.image_placeholder;
+            config.chat_template = try allocator.dupe(u8, p.template);
+            config.add_bos_token = false;
+            try config.compileSaying(say);
+            if (!say) return config;
+            if (model_type) |m| if (config.compiled) |c| if (c.late_system == null and arch_chat.editsLateSystem(m))
+                log.info("[load] chat template: no late-system branch to edit; a system turn after the first folds into the first\n", .{});
+            return config;
+        } else return err,
+        else => return err,
+    };
     defer file.close(io);
     var read_buf: [4096]u8 = undefined;
     var reader_state = file.reader(io, &read_buf);
@@ -784,7 +808,6 @@ fn readChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u
     const root = parsed.value.object;
 
     if (model_type) |m| config.model_type = try allocator.dupe(u8, m);
-    const pin = if (model_type) |m| arch_chat.pinOf(m) else null;
     config.image_placeholder = if (pin) |p| p.image_placeholder else null;
     const own: ?[]const u8 = switch (root.get("chat_template") orelse .null) {
         .null, .string, .array => chatTemplateFromValue(root.get("chat_template")),
@@ -832,21 +855,13 @@ pub fn formatChat(
     const rendered = try renderChatSpans(allocator, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
     defer freeSpans(allocator, rendered);
 
-    var ids = std.ArrayList(u32).empty;
-    errdefer ids.deinit(allocator);
-
-    if (chat_config.add_bos_token) {
-        if (tok.bos_id) |bos| {
-            try ids.append(allocator, bos);
-        }
-    }
-
     const body = try tok.encodeSpans(allocator, rendered);
-    defer allocator.free(body);
-    try ids.appendSlice(allocator, body);
-    log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.bytes.len, ids.items.len });
-
-    return ids.toOwnedSlice(allocator);
+    const ids = if (chat_config.add_bos_token and tok.bos_id != null and (body.len == 0 or body[0] != tok.bos_id.?)) blk: {
+        defer allocator.free(body);
+        break :blk try std.mem.concat(allocator, u32, &.{ &.{tok.bos_id.?}, body });
+    } else body;
+    log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.bytes.len, ids.len });
+    return ids;
 }
 
 /// Renders whose shipped template raised and fell to the generic format; `/props` reports it.
@@ -1443,9 +1458,10 @@ fn assistantTurnRenders(arena: std.mem.Allocator, chat_config: *const ChatConfig
             const head = (try renderEngine(arena, tpl, &head_ctx, false, &failure)) orelse continue;
             const prompt = (try renderEngine(arena, tpl, &head_ctx, true, &failure)) orelse continue;
             const full = (try renderEngine(arena, tpl, &full_ctx, false, &failure)) orelse continue;
-            const gen_at = std.mem.indexOfDiff(u8, head.bytes, prompt.bytes) orelse continue;
             const turn_at = std.mem.indexOfDiff(u8, head.bytes, full.bytes) orelse continue;
-            try turns.append(arena, prompt.bytes[gen_at..]);
+            if (std.mem.indexOfDiff(u8, head.bytes, prompt.bytes)) |gen_at| {
+                try turns.append(arena, prompt.bytes[gen_at..]);
+            }
             try turns.append(arena, full.bytes[turn_at..]);
             try outside.append(arena, full.bytes[0..turn_at]);
         };
@@ -1509,14 +1525,18 @@ pub fn answerSeparator(allocator: std.mem.Allocator, chat_config: *const ChatCon
     return try allocator.dupe(u8, rendered[closer.pos + closer.len .. at]);
 }
 
-/// The `<tag>` the template opens every tool call with (`<tool_call>`), or null when its call
-/// markup does not start with one.
+/// The `<tag>` or `[TAG]` the template opens every tool call with (`<tool_call>`, `[TOOL_CALLS]`), or null when its
+/// call markup does not start with one.
 pub fn callOpener(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?[]u8 {
     const rendered = (try renderProbeCall(allocator, chat_config, .call)) orelse return null;
     defer allocator.free(rendered);
     const head = (locateProbeCall(rendered) orelse return null).head;
-    if (head[0] != '<') return null;
-    const end = std.mem.indexOfScalar(u8, head, '>') orelse return null;
+    const close_ch: u8 = switch (head[0]) {
+        '<' => '>',
+        '[' => ']',
+        else => return null,
+    };
+    const end = std.mem.indexOfScalar(u8, head, close_ch) orelse return null;
     return try allocator.dupe(u8, head[0 .. end + 1]);
 }
 
@@ -1535,6 +1555,7 @@ fn probeCallDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig
     const before = rendered[name_at -| 48..name_at];
     if (std.mem.indexOf(u8, before, "<function=") != null) return .function_tag;
     if (std.mem.indexOf(u8, before, "DSML") != null) return .dsml;
+    if (std.mem.indexOf(u8, before, tool_syntax.MISTRAL_CALL_OPEN) != null) return .mistral;
     const after = rendered[name_at + probe_name.len ..];
     // Hy4 spells GLM's tags with an `:opensource` suffix (`<arg_key:opensource>`).
     if (std.mem.startsWith(u8, after, "<arg_key>") or std.mem.startsWith(u8, after, "<arg_key:opensource>")) return .arg_key;
@@ -1542,15 +1563,20 @@ fn probeCallDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig
 }
 
 /// What follows a function name in a render, up to the first byte the model chooses: a delimiter of one to four
-/// bytes with the whitespace after it (`>\n`), or, where a tag follows the name, that tag (`<arg_key>`).
+/// bytes with the whitespace after it (`>\n`), or, where a tag follows the name, that tag (`<arg_key>`, `[CALL_ID]`).
 fn nameClose(after: []const u8) ?[]const u8 {
     var delim: usize = 0;
-    while (delim < after.len and delim < 4 and !nameByte(after[delim]) and !std.ascii.isWhitespace(after[delim]) and after[delim] != '<') delim += 1;
+    while (delim < after.len and delim < 4 and !nameByte(after[delim]) and !std.ascii.isWhitespace(after[delim]) and after[delim] != '<' and after[delim] != '[') delim += 1;
     var at = delim;
     while (at < after.len and std.ascii.isWhitespace(after[at])) at += 1;
     if (delim > 0) return after[0..at];
-    if (at >= after.len or after[at] != '<') return null;
-    const end = std.mem.indexOfScalar(u8, after[at..], '>') orelse return null;
+    if (at >= after.len) return null;
+    const close_ch: u8 = switch (after[at]) {
+        '<' => '>',
+        '[' => ']',
+        else => return null,
+    };
+    const end = std.mem.indexOfScalar(u8, after[at..], close_ch) orelse return null;
     return after[0 .. at + end + 1];
 }
 
@@ -1570,7 +1596,11 @@ pub fn forcedCallText(allocator: std.mem.Allocator, chat_config: *const ChatConf
     try tails.ensureTotalCapacity(allocator, 2);
     tails.appendAssumeCapacity(try allocator.dupe(u8, first));
     // A tag after the name differs with the arguments: a call with none closes there instead.
-    if (std.mem.trimStart(u8, first, " \t\r\n")[0] == '<') {
+    const first_trimmed = std.mem.trimStart(u8, first, " \t\r\n");
+    if (std.mem.eql(u8, first, tool_syntax.MISTRAL_CALL_ID)) {
+        // Tekken v15 can omit the ID and start the arguments immediately.
+        tails.appendAssumeCapacity(try allocator.dupe(u8, tool_syntax.MISTRAL_ARGS_OPEN));
+    } else if (first_trimmed.len > 0 and (first_trimmed[0] == '<' or first_trimmed[0] == '[')) {
         if (try renderProbeCall(allocator, chat_config, .call_empty)) |bare| {
             defer allocator.free(bare);
             const closes = if (locateProbeCall(bare)) |b| nameClose(b.after) else null;
@@ -2262,8 +2292,8 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
         .effort_ladder => .{ .word = ladderEffortFor(effort, enable_thinking) },
         // Hy4-Flash's no_think|high|max: the arm's word as the effort table sends it (xhigh and max send max).
         .no_think_word => .{ .word = if (enable_thinking) effort orelse "high" else "no_think" },
-        // Step-5's low|medium|high header (`Reasoning: <word>`): defaults to high, no thinking-off switch.
-        .reasoning_header => .{ .word = effort orelse "high" },
+        // Both templates take the effort word directly and have no thinking-off switch.
+        .reasoning_header, .model_settings_effort => .{ .word = effort orelse "high" },
         .default => .{ .word = if (enable_thinking) "high" else "no_think" },
     };
     return .{

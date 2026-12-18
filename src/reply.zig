@@ -1300,9 +1300,6 @@ test "settle matches client stop sequences across structural tag leads with no f
     try testing.expectEqualStrings("", split2.content);
 }
 
-
-
-
 test "r173-f-foreign-opener: an opener mentioned inside a thought that closed is no open call" {
     const a = testing.allocator;
     const texts = [_][]const u8{
@@ -1409,7 +1406,6 @@ test "r173-f-lost-close-wrapper: a call whose inner call closed but whose wrappe
     try testing.expectEqual(@as(usize, 0), bad);
 }
 
-
 test "r173-f-lost-close-merge: a call that lost its last parameter close, followed by a whole call, is declined and the whole call ships" {
     const a = testing.allocator;
     const dsml = "\u{ff5c}DSML\u{ff5c}";
@@ -1463,7 +1459,6 @@ test "r173-f-foreign-opener: Hermes JSON: a string value ending in a brace right
     }
     try testing.expectEqual(@as(usize, 0), bad);
 }
-
 
 test "r173-f-foreign-opener: a finished call whose value spells its own dialect's opener ships whole" {
     const a = testing.allocator;
@@ -1581,17 +1576,17 @@ test "r173-f-foreign-opener: DSML: a finished call whose value spells its closer
     try testing.expectEqual(@as(usize, 0), bad);
 }
 
-
 test "r173-f-foreign-opener: a finished call whose value spells think tags keeps the value as written" {
     const a = testing.allocator;
     const value = "a <think>b</think> c";
     const leads = [_][]const u8{ "", "<think>plan</think>\n\n", "plan</think>\n\n" };
     var bad: usize = 0;
-    for (leads, [_]bool{ false, false, true }) |lead, opens| for ([_]?tool_syntax.Dialect{ .function_tag, .arg_key, .dsml }) |dialect| {
+    for (leads, [_]bool{ false, false, true }) |lead, opens| for ([_]?tool_syntax.Dialect{ .function_tag, .arg_key, .dsml, .mistral }) |dialect| {
         const call = switch (dialect.?) {
             .function_tag => "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\n" ++ value ++ "\n</parameter>\n</function>\n</tool_call>",
             .arg_key => "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>",
             .dsml => "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"write_file\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">a.md</\u{ff5c}DSML\u{ff5c}parameter>\n<\u{ff5c}DSML\u{ff5c}parameter name=\"content\" string=\"true\">" ++ value ++ "</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>",
+            .mistral => "[TOOL_CALLS]write_file[CALL_ID]c1[ARGS]{\"path\":\"a.md\",\"content\":\"" ++ value ++ "\"}",
         };
         const text = try std.mem.concat(a, u8, &.{ lead, call });
         defer a.free(text);
@@ -1612,7 +1607,6 @@ test "r173-f-foreign-opener: a finished call whose value spells think tags keeps
     };
     try testing.expectEqual(@as(usize, 0), bad);
 }
-
 
 test "r173-f-foreign-opener: a declined call's markup never reaches content, streamed or not" {
     const a = testing.allocator;

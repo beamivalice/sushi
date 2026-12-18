@@ -2692,3 +2692,86 @@ test "reply_stream: H1 incremental surface_budget matches full-buffer unstreamed
         }
     }
 }
+
+test "bracket call token: live tool calls stream only the preamble" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena.allocator(), &.{
+        "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    const reading = reply_tags.readingOf(&tok);
+    try testing.expectEqual(reply_tags.Reading.call_token, reading);
+
+    const ids = try tok.encode(a, "[THINK]plan[/THINK]Checking.[TOOL_CALLS]find[CALL_ID]abc[ARGS]{\"q\":\"hi\"}");
+    defer a.free(ids);
+
+    const tools_json =
+        \\[{"type":"function","function":{"name":"find","parameters":{"type":"object"}}}]
+    ;
+
+    var rs = ReplyStream.init(.{
+        .reading = reading,
+        .prompt_opened_think = false,
+        .enable_thinking = true,
+        .has_tools = true,
+        .live_tool_gate = true,
+        .tools_json = tools_json,
+        .allow_parallel_tools = true,
+        .dialect = .mistral,
+    });
+    defer rs.deinit(a);
+
+    var dec: reply_tags.ReplyDecoder = .{ .reading = reading };
+    var tok_buf: std.ArrayList(u8) = .empty;
+    defer tok_buf.deinit(a);
+    var streamed_content: std.ArrayList(u8) = .empty;
+    defer streamed_content.deinit(a);
+
+    for (ids) |id| {
+        const piece = try dec.decodeInto(a, &tok, id, &tok_buf);
+        const evs = try rs.pushChunk(a, &tok, piece, false);
+        for (evs) |ev| switch (ev) {
+            .content_delta => |s| try streamed_content.appendSlice(a, s),
+            else => {},
+        };
+    }
+    var g = try rs.settleGated(a, &tok, null, "stop", null);
+    defer g.deinit(a);
+    for (g.events) |ev| switch (ev) {
+        .content_delta => |s| try streamed_content.appendSlice(a, s),
+        else => {},
+    };
+
+    try testing.expectEqualStrings("Checking.", streamed_content.items);
+}
+
+test "bracket call token: thought tags inside tool arguments stay in the call" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena.allocator(), &.{
+        "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    const reading = reply_tags.readingOf(&tok);
+    var scan: think_tags.ThinkScan = .{ .reading = reading };
+    const ids = try tok.encode(a, "[TOOL_CALLS]write_file[ARGS]{\"text\":\"[THINK]inner[/THINK]\"}");
+    defer a.free(ids);
+    const decoded = try reply_tags.decodeReply(a, &tok, reading, ids);
+    defer a.free(decoded);
+
+    const gate = think_tags.streamThinkGateScan(decoded, true, false, false, &scan);
+    try testing.expect(scan.saw_tool_marker);
+    try testing.expectEqual(think_tags.StreamThinkGate.flush_text, gate);
+}
+
+test "bracket call token: stream holds every split of the call token and releases plain mentions" {
+    const marked = comptime reply_tags.Reading.call_token.lead() ++ tool_syntax.MISTRAL_CALL_OPEN;
+    var scan: think_tags.ToolHoldScan = .{ .reading = .call_token };
+    for (1..marked.len + 1) |end| try testing.expect(think_tags.streamShouldBufferForToolsScan(marked[0..end], &scan));
+    try testing.expect(!think_tags.streamShouldBufferForTools(.call_token, "say [TOOL_CALLS]"));
+}

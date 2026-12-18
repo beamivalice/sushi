@@ -194,15 +194,24 @@ pub fn partialTagTailLen(s: []const u8, tags: []const []const u8) usize {
     return best;
 }
 
-/// The last think closer that ends at or before `end` in a template's render, in the plain spelling or Hy4's
-/// `</think:opensource>`: a render spells what the template writes, where generated text decodes to the plain tag.
+/// The last think closer that ends at or before `end` in a template's render, in the plain spelling, Hy4's
+/// `</think:opensource>`, or Mistral 5's `[/THINK]`: a render spells what the template writes, where generated text
+/// decodes to the plain tag.
 pub fn lastRenderedCloseBefore(text: []const u8, end: usize) ?TagAt {
+    var best: ?TagAt = null;
     var before = end;
     while (std.mem.lastIndexOf(u8, text[0..before], "</think")) |at| {
-        if (callTagLenAt(text[at..], "</think")) |len| if (at + len <= end) return .{ .pos = at, .len = len };
+        if (callTagLenAt(text[at..], "</think")) |len| if (at + len <= end) {
+            best = .{ .pos = at, .len = len };
+            break;
+        };
         before = at;
     }
-    return null;
+    const mistral_close = "[/THINK]";
+    if (std.mem.lastIndexOf(u8, text[0..end], mistral_close)) |at| {
+        if (best == null or at > best.?.pos) best = .{ .pos = at, .len = mistral_close.len };
+    }
+    return best;
 }
 
 /// The bytes a reply's text carries before a think tag the model wrote as its own special token
@@ -257,7 +266,7 @@ pub const Reading = enum {
 
 /// The added tokens that open a call where the opener is one token. DeepSeek's `｜DSML｜` follows a plain `<`, so its
 /// opener is not one token and is read as text (`Reading.dsml`).
-pub const call_opener_tokens = [_][]const u8{ "<tool_call>", "<tool_calls:opensource>", "<tool_call:opensource>" };
+pub const call_opener_tokens = [_][]const u8{ "<tool_call>", "<tool_calls:opensource>", "<tool_call:opensource>", "[TOOL_CALLS]" };
 const dsml_token = "｜DSML｜";
 
 /// The reading of a model's replies, from its tokenizer alone. `.text` unless both think tags are added tokens (Qwen,
@@ -275,10 +284,14 @@ fn addedToken(tok: *const Tokenizer, spelling: []const u8) ?u32 {
     return if (std.mem.eql(u8, tok.id_to_token.get(id) orelse return null, spelling)) id else null;
 }
 
-const ThinkTokens = struct { open: u32, close: u32 };
+pub const ThinkTokens = struct { open: u32, close: u32 };
 
-fn thinkTokens(tok: *const Tokenizer) ?ThinkTokens {
-    return .{ .open = addedToken(tok, "<think>") orelse return null, .close = addedToken(tok, "</think>") orelse return null };
+pub fn thinkTokens(tok: *const Tokenizer) ?ThinkTokens {
+    if (addedToken(tok, "<think>")) |open| if (addedToken(tok, "</think>")) |close|
+        return .{ .open = open, .close = close };
+    if (addedToken(tok, "[THINK]")) |open| if (addedToken(tok, "[/THINK]")) |close|
+        return .{ .open = open, .close = close };
+    return null;
 }
 
 /// The spelling a reply's text carries behind `tag_lead` for the token `id`, or null for a plain piece.
@@ -484,16 +497,15 @@ pub fn leadLenAt(text: []const u8, at: usize) usize {
 }
 
 /// `text` as a reader that knows no call lead takes it, owned, or null when it is the same bytes: a call opener the
-/// model wrote as its token stands bare, and `<tool_call` spelled by plain pieces carries `tag_lead` after its `<`, so
-/// no scan reads it as an opener and `withoutLead` gives its bytes back. The `.call_token` reading of a text is the
-/// `.token` reading of this one.
+/// model wrote as its token stands bare, and `<tool_call` / `[TOOL_CALLS]` spelled by plain pieces carries `tag_lead`
+/// after its opening delimiter, so no scan reads it as an opener and `withoutLead` gives its bytes back. The
+/// `.call_token` reading of a text is the `.token` reading of this one.
 pub fn tokenOpenersAsText(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
-    const spelling = "<tool_call";
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var copied: usize = 0;
     var from: usize = 0;
-    while (std.mem.indexOfPos(u8, text, from, spelling)) |at| : (from = at + 1) {
+    while (nextTokenOpener(text, from)) |at| : (from = at + 1) {
         const lead = leadLenBefore(text, at);
         if (lead > 0) {
             try out.appendSlice(allocator, text[copied .. at - lead]);
@@ -507,6 +519,13 @@ pub fn tokenOpenersAsText(allocator: std.mem.Allocator, text: []const u8) !?[]u8
     if (copied == 0) return null;
     try out.appendSlice(allocator, text[copied..]);
     return try out.toOwnedSlice(allocator);
+}
+
+fn nextTokenOpener(text: []const u8, from: usize) ?usize {
+    const a = std.mem.indexOfPos(u8, text, from, "<tool_call");
+    const b = std.mem.indexOfPos(u8, text, from, "[TOOL_CALLS]");
+    if (a) |pa| return if (b) |pb| @min(pa, pb) else pa;
+    return b;
 }
 
 /// `text` without any `tag_lead`, owned, or null when it holds none. The one exit of the lead: every JSON string the server

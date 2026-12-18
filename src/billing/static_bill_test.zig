@@ -349,6 +349,7 @@ test "static bill: holdBillProtecting subtracts live-protected parked entries fr
 }
 
 test "static bill: DSV4.1 RAM checkpoint counts clamp 0 and 16 to 4 across lazy-disk and RAM-only modes, and ledgerTerms stays unchanged when RAM tier is off" {
+    if (comptime !@hasField(@import("../arch/config.zig").Tag, "dsv41")) return;
     const dsv41_bill = @import("../dsv41/dsv41_bill.zig");
     const dsv41_config = @import("../dsv41/dsv41_config.zig");
     const dsv41_prefix = @import("../dsv41/dsv41_prefix.zig");

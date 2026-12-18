@@ -501,6 +501,7 @@ pub const ModelConfig = struct {
     dsv41: ?arch_config.OwnConfig("dsv41") = null,
     hy4flash: ?arch_config.OwnConfig("hy4flash") = null,
     step5: ?arch_config.OwnConfig("step5") = null,
+    mistral5: ?arch_config.OwnConfig("mistral5") = null,
     serve_defaults: ServeDefaults = .{},
 
     // Multi-head Latent Attention (GLM's full-attention layers,
@@ -652,6 +653,7 @@ pub const ModelConfig = struct {
     // well outside the model card's intended envelope.
     gen_temperature: ?f32 = null,
     gen_top_p: ?f32 = null,
+    gen_min_p: ?f32 = null,
     gen_top_k: ?u32 = null,
 
     // The checkpoint's OWN thinking default, from generation_config.json's
@@ -1416,6 +1418,7 @@ pub const ModelConfig = struct {
             .intermediate = inter,
             .first_moe_layer = first_moe,
             .last_moe_layer_excl = self.last_moe_layer_excl,
+            .moe_layer_count = if (self.moe_layer_count) |n| (std.math.cast(u16, n) orelse return error.InvalidExpertGeometry) else null,
             .exl3_n = self.expert_quant_rate.n,
             .exl3_rates = self.expert_quant_rates,
             .tile_order = self.expert_tile_order,
@@ -1445,6 +1448,7 @@ pub const ModelConfig = struct {
             .intermediate = inter,
             .first_moe_layer = std.math.cast(u16, self.first_k_dense_replace) orelse std.math.maxInt(u16),
             .last_moe_layer_excl = self.last_moe_layer_excl,
+            .moe_layer_count = if (self.moe_layer_count) |n| std.math.cast(u16, n) else null,
             .exl3_n = self.expert_quant_rate.n,
             .exl3_rates = self.expert_quant_rates,
             .tile_order = self.expert_tile_order,

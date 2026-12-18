@@ -1,0 +1,434 @@
+//! Causal DSA. Each FP8 query head and cached key owns one 132-byte row.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const A = api.Arr;
+const mlp = @import("mistral5_mlp.zig");
+const input = mlp.input;
+const output = mlp.output;
+
+const sparse = @import("../sparse_select.zig");
+pub const topk = 2048;
+
+pub const fp8_header =
+    \\inline float m5_scale(float peak) {
+    \\    return as_type<float>((as_type<uint>(peak / 448.0f) + 0x7fffffu) & 0x7f800000u);
+    \\}
+    \\inline uchar m5_encode(float x) {
+    \\    uint b = as_type<uint>(x);
+    \\    const uint sign = (b >> 24) & 128u;
+    \\    b &= 0x7fffffffu;
+    \\    if (b > 0x7f800000u) return uchar(sign | 127u);
+    \\    if (b < (121u << 23)) return uchar(sign | uint(rint(abs(x)*512.0f)));
+    \\    uint code = ((b + 0x7ffffu + ((b >> 20) & 1u)) >> 20) - 960u;
+    \\    return uchar(sign | min(code,126u));
+    \\}
+    \\inline float m5_decode(uchar x) {
+    \\    uint m = uint(x & 127);
+    \\    if (m == 127u) return NAN;
+    \\    float v = m < 8 ? float(m) / 512.0f : as_type<float>((m + 960u) << 20);
+    \\    return (x & 128) ? -v : v;
+    \\}
+    \\inline float4 m5_decode(uchar4 x) {
+    \\    // E4M3 fits binary16 with a bias difference of eight, including subnormals.
+    \\    ushort4 m=ushort4(x)&ushort(127);
+    \\    ushort4 bits=(m<<7)|((ushort4(x)&ushort(128))<<8);
+    \\    return select(float4(as_type<half4>(bits))*256.f,float4(NAN),m==ushort(127));
+    \\}
+;
+pub const norm_source =
+    \\uint tid=thread_position_in_threadgroup.x, lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint n=x_shape[1];
+    \\size_t base=size_t(threadgroup_position_in_grid.y)*n;
+    \\if((n&3) || n>8192) {
+    \\    if(sg) return;
+    \\    float sum=0, sq=0;
+    \\    for(uint i=lane;i<n;i+=32) sum+=float(x[base+i]);
+    \\    float mean=simd_sum(sum)/float(n);
+    \\    for(uint i=lane;i<n;i+=32) {
+    \\        float v=float(x[base+i])-mean;
+    \\        sq+=v*v;
+    \\    }
+    \\    float inv=precise::rsqrt(simd_sum(sq)/float(n)+as_type<float>(EPS));
+    \\    for(uint i=lane;i<n;i+=32)
+    \\        out[base+i]=bfloat16_t((float(x[base+i])-mean)*inv*float(w[i])+float(bias[i]));
+    \\    return;
+    \\}
+    \\threadgroup float red[8];
+    \\float4 buf[8], sum=0, sq=0;
+    \\#pragma clang loop unroll(full)
+    \\for(uint k=0;k<8;k++) {
+    \\    uint i=tid+256*k;
+    \\    if(i<n/4) {
+    \\        buf[k]=float4(reinterpret_cast<const device bfloat4*>(x+base)[i]);
+    \\        sum+=buf[k];
+    \\    }
+    \\}
+    \\float partial=simd_sum((sum.x+sum.y)+(sum.z+sum.w));
+    \\if(!lane) red[sg]=partial;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float mean=simd_sum(lane<8?red[lane]:0.f)/float(n);
+    \\#pragma clang loop unroll(full)
+    \\for(uint k=0;k<8;k++) if(tid+256*k<n/4) {
+    \\    buf[k]-=mean;
+    \\    sq=fma(buf[k],buf[k],sq);
+    \\}
+    \\partial=simd_sum((sq.x+sq.y)+(sq.z+sq.w));
+    \\// All groups must finish reading the mean before reusing red.
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if(!lane) red[sg]=partial;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float inv=precise::rsqrt(simd_sum(lane<8?red[lane]:0.f)/float(n)+as_type<float>(EPS));
+    \\#pragma clang loop unroll(full)
+    \\for(uint k=0;k<8;k++) {
+    \\    uint i=tid+256*k;
+    \\    if(i<n/4) {
+    \\        float4 scale=float4(reinterpret_cast<const device bfloat4*>(w)[i]);
+    \\        float4 shift=float4(reinterpret_cast<const device bfloat4*>(bias)[i]);
+    \\        reinterpret_cast<device bfloat4*>(out+base)[i]=bfloat4(buf[k]*inv*scale+shift);
+    \\    }
+    \\}
+;
+pub const quant_source =
+    \\uint lane = thread_position_in_threadgroup.x, h = threadgroup_position_in_grid.y;
+    \\device uchar* dst = out + size_t(start[0]+h)*132;
+    \\float a[4], peak = 1e-10f;
+    \\for(uint i=0;i<4;i++) {
+    \\    a[i]=float(x[size_t(h)*128+lane+i*32]);
+    \\    peak=max(peak,abs(a[i]));
+    \\}
+    \\float scale=m5_scale(simd_max(peak));
+    \\if(lane==0) reinterpret_cast<device float*>(dst+128)[0]=scale;
+    \\for(uint i=0;i<4;i++) dst[lane+i*32]=m5_encode(a[i]/scale);
+;
+pub const score_source =
+    \\uint lane=thread_index_in_simdgroup, j=4*threadgroup_position_in_grid.x;
+    \\uint t=threadgroup_position_in_grid.y, heads=uint(N_HEADS);
+    \\uint n=uint(start[0])+uint(q_shape[0])/heads;
+    \\uint visible=uint(start[0])+t+1;
+    \\float4 score=0;
+    \\if(j<visible) {
+    \\    float4 key[4], ks;
+    \\    #pragma unroll
+    \\    for(uint i=0;i<4;i++) {
+    \\        const device uchar* p=keys+size_t(min(j+i,visible-1))*132;
+    \\        key[i]=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
+    \\        ks[i]=*reinterpret_cast<const device float*>(p+128);
+    \\    }
+    \\    for(uint h=0;h<heads;h++) {
+    \\        size_t id=size_t(t)*heads+h;
+    \\        const device uchar* p=q+id*132;
+    \\        float4 query=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
+    \\        float weight=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
+    \\        float4 dots;
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++) dots[i]=dot(query,key[i]);
+    \\        score+=weight*max(simd_sum(dots),0.f);
+    \\    }
+    \\    score*=ks;
+    \\}
+    \\if(lane<4 && j+lane<n) scores[size_t(t)*n+j+lane]=j+lane<visible?score[lane]:-INFINITY;
+;
+pub const score_mma_source =
+    \\uint tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint s0=threadgroup_position_in_grid.x*32, t0=threadgroup_position_in_grid.y*16;
+    \\uint heads=uint(N_HEADS), rows=uint(q_shape[0])/heads, p0=uint(start[0]);
+    \\uint end_key=p0+rows, n=max(end_key,2048u);
+    \\uint c=tid%32, j=s0+c;
+    \\if(s0>=p0+min(t0+16u,rows)) {
+    \\    for(uint t=t0+tid/32;t<min(t0+16u,rows);t+=4)
+    \\        if(j<n) scores[size_t(t)*n+j]=-INFINITY;
+    \\    return;
+    \\}
+    \\threadgroup half K_s[32][136], Q_s[16][136];
+    \\threadgroup float ks_s[32], qw_s[16];
+    \\for(uint i=tid/32;i<32;i+=4) {
+    \\    const device uchar* p=keys+size_t(min(s0+i,end_key-1))*132;
+    \\    half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
+    \\    *reinterpret_cast<threadgroup half4*>(&K_s[i][4*c])=v;
+    \\    if(c==0) ks_s[i]=*reinterpret_cast<const device float*>(p+128);
+    \\}
+    \\uint r0=(sg>>1)*8, c0=(sg&1)*16;
+    \\// Each SIMD matrix lane owns two neighboring columns in each fragment.
+    \\uint row=r0+((c>>2)&4)+((c>>1)&3), col=c0+((c>>1)&4)+2*(c&1);
+    \\float2 left=0.f, right=0.f;
+    \\for(uint h=0;h<heads;h++) {
+    \\    for(uint r=tid/32;r<16;r+=4) {
+    \\        size_t id=size_t(min(t0+r,rows-1))*heads+h;
+    \\        const device uchar* p=q+id*132;
+    \\        half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
+    \\        *reinterpret_cast<threadgroup half4*>(&Q_s[r][4*c])=v;
+    \\        if(c==0) qw_s[r]=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    simdgroup_float8x8 a=make_filled_simdgroup_matrix<float,8,8>(0.f), b=a;
+    \\    for(uint k=0;k<128;k+=8) {
+    \\        simdgroup_half8x8 x,y,z;
+    \\        simdgroup_load(x,&Q_s[r0][k],136);
+    \\        simdgroup_load(y,&K_s[c0][k],136,ulong2(0),true);
+    \\        simdgroup_multiply_accumulate(a,x,y,a);
+    \\        simdgroup_load(z,&K_s[c0+8][k],136,ulong2(0),true);
+    \\        simdgroup_multiply_accumulate(b,x,z,b);
+    \\    }
+    \\    float w=qw_s[row];
+    \\    for(uint u=0;u<2;u++) {
+    \\        left[u]+=w*max(a.thread_elements()[u],0.f);
+    \\        right[u]+=w*max(b.thread_elements()[u],0.f);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\uint t=t0+row;
+    \\for(uint u=0;u<2;u++) {
+    \\    uint x=col+u;
+    \\    if(t<rows && s0+x<n) scores[size_t(t)*n+s0+x]=s0+x<=p0+t ? left[u]*ks_s[x] : -INFINITY;
+    \\    x+=8;
+    \\    if(t<rows && s0+x<n) scores[size_t(t)*n+s0+x]=s0+x<=p0+t ? right[u]*ks_s[x] : -INFINITY;
+    \\}
+;
+pub const specs: []const mlp.custom.KernelSpec = &.{
+    .{ .name = "sushi_m5_layer_norm", .source = norm_source, .inputs = &.{ input("x", .bfloat16), input("w", .bfloat16), input("bias", .bfloat16) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "EPS", .kind = .fc_int, .default_int = @bitCast(@as(f32, 1e-6)) }} },
+    .{ .name = "sushi_m5_quant", .source = quant_source, .header = fp8_header, .inputs = &.{ input("x", .bfloat16), input("start", .int32) }, .outputs = &.{output("out", .uint8)} },
+    .{ .name = "sushi_m5_score", .source = score_source, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys", .uint8), input("weights", .bfloat16), input("start", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
+    .{ .name = "sushi_m5_score_mma", .source = score_mma_source, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys", .uint8), input("weights", .bfloat16), input("start", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
+};
+
+pub const Norm = struct { w: A, bias: A };
+pub const Weights = struct { q_input_norm: Norm, wq_b: @import("mistral5_weights.zig").DenseLin, wk: A, k_norm: Norm, weights_proj: A };
+
+fn norm(x: A, p: Norm, eps: f32) !A {
+    const dims = api.getShape(x);
+    try mlp.check(p.w, .bfloat16, dims[1..]);
+    try mlp.check(p.bias, .bfloat16, dims[1..]);
+    var cfg: api.KernelConfig = .{ .grid = .{ 256, dims[0], 1 }, .group = .{ 256, 1, 1 } };
+    try cfg.addOutput(dims, .bfloat16);
+    try cfg.addTemplate("EPS", .{ .int = @bitCast(eps) });
+    return api.launch1(try mlp.kernel(specs[0]), &.{ x, p.w, p.bias }, &cfg);
+}
+
+pub fn capacity(cache: A, width: c_int, p0: c_int, t: c_int) !void {
+    const dims = api.getShape(cache);
+    if (api.dtype(cache) != .uint8 or dims.len != 2 or dims[1] != width or p0 < 0 or t <= 0 or dims[0] - t < p0) return error.TensorShape;
+}
+
+/// A null result requests dense causal attention. The key cache still advances.
+/// Derives model dim (3072 Nano / 5632 Flash) and index head count (4 Nano / 8 Flash) from inputs.
+pub fn forward(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int) !?A {
+    return forwardWithEps(s, x, w, cache, p0, 1e-6);
+}
+
+pub fn forwardWithEps(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int, eps: f32) !?A {
+    const x_dims = api.getShape(x);
+    if (x_dims.len != 2 or x_dims[0] <= 0 or x_dims[1] <= 0 or api.dtype(x) != .bfloat16 or !(eps > 0)) return error.TensorShape;
+    const t = x_dims[0];
+    const dim = x_dims[1];
+    const wp_dims = api.getShape(w.weights_proj);
+    if (wp_dims.len != 2 or wp_dims[0] <= 0 or wp_dims[0] > 64 or wp_dims[1] != dim or api.dtype(w.weights_proj) != .bfloat16) return error.TensorShape;
+    const n_heads = wp_dims[0];
+    try capacity(cache, 132, p0, t);
+    const start = try api.newData(&p0, &.{1}, .int32);
+    defer api.free(start);
+    const k = try mlp.linear(x, w.wk);
+    defer api.free(k);
+    try mlp.check(k, .bfloat16, &.{ t, 128 });
+    const kn = try norm(k, w.k_norm, eps);
+    defer api.free(kn);
+    var cfg: api.KernelConfig = .{ .grid = .{ 32, t, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(api.getShape(cache), .uint8);
+    const quant = try mlp.kernel(specs[1]);
+    try api.launchInPlace(quant, &.{ kn, start }, &cfg, &.{cache});
+    const n = p0 + t;
+    if (n <= topk) return null;
+    const xn = try norm(x, w.q_input_norm, eps);
+    defer api.free(xn);
+    var ops: @import("../mlx_ops.zig").Ops = .{ .s = s };
+    defer ops.deinit();
+    const q = try @import("mistral5_forward.zig").linear(&ops, xn, w.wq_b);
+    try mlp.check(q, .bfloat16, &.{ t, n_heads * 128 });
+    const zero = try api.newData(&@as(i32, 0), &.{1}, .int32);
+    defer api.free(zero);
+    if (t > @divTrunc(@as(c_int, std.math.maxInt(c_int)), n_heads)) return error.TensorShape;
+    cfg = .{ .grid = .{ 32, t * n_heads, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(&.{ t * n_heads, 132 }, .uint8);
+    const fq = try api.launch1(quant, &.{ q, zero }, &cfg);
+    defer api.free(fq);
+    const weights = try mlp.linear(x, w.weights_proj);
+    defer api.free(weights);
+    try mlp.check(weights, .bfloat16, &.{ t, n_heads });
+    if (n > std.math.maxInt(c_int) / 32) return error.TensorShape;
+    if (t <= q_tile) return try selectTile(s, fq, cache, weights, start, p0, t, n_heads);
+
+    const allocator = std.heap.c_allocator;
+    const parts = try allocator.alloc(A, @intCast(@divTrunc(t - 1, q_tile) + 1));
+    defer allocator.free(parts);
+    var count: usize = 0;
+    defer for (parts[0..count]) |part| api.free(part);
+    var row: c_int = 0;
+    while (row < t) {
+        const chunk = @min(q_tile, t - row);
+        const pos = p0 + row;
+        const offset = try api.newData(&pos, &.{1}, .int32);
+        defer api.free(offset);
+        const queries = try api.slice(fq, &.{ row * n_heads, 0 }, &.{ (row + chunk) * n_heads, 132 }, &.{ 1, 1 });
+        defer api.free(queries);
+        const w_chunk = try api.slice(weights, &.{ row, 0 }, &.{ row + chunk, n_heads }, &.{ 1, 1 });
+        defer api.free(w_chunk);
+        parts[count] = try selectTile(s, queries, cache, w_chunk, offset, pos, chunk, n_heads);
+        count += 1;
+        row += chunk;
+    }
+    return try api.concat(parts, 0);
+}
+
+const q_tile: c_int = 512;
+
+fn scoreWidth(p0: c_int, t: c_int) c_int {
+    // The short-row top-k path only writes n picks. Include masked columns for every -1.
+    return @max(topk, p0 + t);
+}
+
+fn scoreGrid(t: c_int, n: c_int) [3]c_int {
+    return if (t >= 8)
+        .{ @divTrunc(n + 31, 32) * 128, @divTrunc(t + 15, 16), 1 }
+    else
+        .{ @divTrunc(n + 3, 4) * 32, t, 1 };
+}
+
+fn selectTile(s: api.Stream, fq: A, cache: A, weights: A, start: A, p0: c_int, t: c_int, n_heads: c_int) !A {
+    const n = scoreWidth(p0, t);
+    const mma = t >= 8;
+    var cfg: api.KernelConfig = .{ .grid = scoreGrid(t, n), .group = .{ if (mma) 128 else 32, 1, 1 } };
+    const kernel = if (mma) try mlp.kernel(specs[3]) else try mlp.kernel(specs[2]);
+    const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(@as(u32, @intCast(n_heads)) * 128)));
+    try cfg.addOutput(&.{ t, n }, .float32);
+    try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+    try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });
+    const scores = try api.launch1(kernel, &.{ fq, cache, weights, start }, &cfg);
+    defer api.free(scores);
+    if (p0 < topk - 1) {
+        const lens = try api.arange(@floatFromInt(p0 + 1), @floatFromInt(p0 + t + 1), 1, .int32);
+        defer api.free(lens);
+        return try sparse.topkIndicesBelow(s, scores, @intCast(t), topk, lens);
+    }
+    return try sparse.topkIndices(s, scores, topk);
+}
+
+pub const Block = extern struct { data: [128]u8, scale: f32 };
+pub fn encode(x: f32) u8 {
+    const bits: u32 = @bitCast(x);
+    const b = bits & 0x7fffffff;
+    const sign: u8 = @intCast((bits >> 24) & 128);
+    if (b > 0x7f800000) return sign | 127;
+    if (b < 121 << 23) {
+        const rounded: u32 = @bitCast(@abs(x) + @as(f32, 16384));
+        return sign | @as(u8, @truncate(rounded));
+    }
+    return sign | @as(u8, @intCast(@min(126, ((b + 0x7ffff + ((b >> 20) & 1)) >> 20) - 960)));
+}
+pub fn decode(x: u8) f32 {
+    const m: u32 = x & 127;
+    if (m == 127) return std.math.nan(f32);
+    const a: f32 = if (m < 8) @as(f32, @floatFromInt(m)) / 512 else @bitCast((m + 960) << 20);
+    return if (x & 128 != 0) -a else a;
+}
+pub fn quantRef(x: *const [128]f32, floor: f32) Block {
+    var peak = floor;
+    for (x) |v| peak = @max(peak, @abs(mlp.bf(v)));
+    const bits: u32 = @bitCast(peak / 448);
+    const scale: f32 = @bitCast((bits + 0x7fffff) & 0x7f800000);
+    var r: Block = .{ .data = undefined, .scale = scale };
+    for (x, &r.data) |v, *b| b.* = if (scale == 0) 0 else encode(mlp.bf(v) / scale);
+    return r;
+}
+pub fn normRef(x: []const f32, w: []const f32, b: []const f32, out: []f32) void {
+    const n: f32 = @floatFromInt(x.len);
+    var mean: f32 = 0;
+    for (x) |v| mean += mlp.bf(v);
+    mean /= n;
+    var sq: f32 = 0;
+    for (x) |v| {
+        const d = mlp.bf(v) - mean;
+        sq += d * d;
+    }
+    const inv = 1 / @sqrt(sq / n + 1e-6);
+    for (x, w, b, out) |v, g, z, *o| o.* = mlp.bf((mlp.bf(v) - mean) * inv * mlp.bf(g) + mlp.bf(z));
+}
+pub fn scoreRef(q: []const Block, k: *const Block, w: []const f32) f32 {
+    std.debug.assert(q.len == w.len and q.len > 0);
+    const wscale = 1 / @sqrt(@as(f32, @floatFromInt(128 * q.len)));
+    var sum: f32 = 0;
+    for (q, w) |*h, a| {
+        var dot: f32 = 0;
+        for (h.data, k.data) |u, v| dot += decode(u) * decode(v);
+        sum += mlp.bf(a) * h.scale * wscale * @max(dot, 0);
+    }
+    return sum * k.scale;
+}
+pub fn selectRef(scores: []const f32, visible: usize, out: *[topk]i32) usize {
+    const count = @min(visible, topk);
+    for (0..count) |i| out[i] = @intCast(i);
+    for (count..visible) |i| {
+        var worst: usize = 0;
+        for (1..count) |j| if (scores[@intCast(out[j])] <= scores[@intCast(out[worst])]) {
+            worst = j;
+        };
+        if (scores[i] > scores[@intCast(out[worst])]) {
+            std.mem.copyForwards(i32, out[worst .. count - 1], out[worst + 1 ..]);
+            out[count - 1] = @intCast(i);
+        }
+    }
+    return count;
+}
+
+test "mistral5 index signed head weights and causal topk (Nano 4h & Flash 8h)" {
+    var x: [128]f32 = @splat(0);
+    x[0] = 1;
+    var q4: [4]Block = @splat(quantRef(&x, 1e-10));
+    x[0] = -1;
+    q4[1] = quantRef(&x, 1e-10);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.044194174), scoreRef(&q4, &q4[0], &.{ 1, 10, -2, 0 }), 1e-7);
+    var q8: [8]Block = @splat(q4[0]);
+    q8[1] = q4[1];
+    try std.testing.expectApproxEqAbs(@as(f32, -0.03125), scoreRef(&q8, &q8[0], &.{ 1, 10, -2, 0, 0, 0, 0, 0 }), 1e-7);
+    var scores: [2049]f32 = @splat(-1);
+    scores[2048] = 1;
+    var ids: [2048]i32 = undefined;
+    try std.testing.expectEqual(2048, selectRef(&scores, 2048, &ids));
+    try std.testing.expectEqual(2047, ids[2047]);
+    _ = selectRef(&scores, 2049, &ids);
+    try std.testing.expectEqual(2046, ids[2046]);
+    try std.testing.expectEqual(2048, ids[2047]);
+    var y: [2]f32 = undefined;
+    normRef(&.{ 1, 3 }, &.{ 2, 3 }, &.{ 1, 2 }, &y);
+    try std.testing.expectEqualSlices(f32, &.{ -1, 5 }, &y);
+}
+
+test "mistral5 E4M3fn round-to-even, finite saturation and NaN" {
+    try std.testing.expectEqual(0x38, encode(1.0625));
+    try std.testing.expectEqual(0x3a, encode(1.1875));
+    try std.testing.expectEqual(2, encode(0x1.8p-9));
+    try std.testing.expectEqual(0xfe, encode(-512));
+    try std.testing.expect(std.math.isNan(decode(0x7f)));
+    try std.testing.expectEqual(0x7f, encode(std.math.nan(f32)));
+    const zeros: [128]f32 = @splat(0);
+    try std.testing.expectEqual(@as(f32, 0x1p-42), quantRef(&zeros, 1e-10).scale);
+}
+
+test "mistral5 index finite E4M3 staging preserves every bit through half" {
+    for (0..256) |i| {
+        if (i & 127 == 127) continue;
+        const x = decode(@intCast(i));
+        const bits: u16 = @intCast(((i & 127) << 7) | ((i & 128) << 8));
+        const raw: f16 = @bitCast(bits);
+        try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(@as(f32, raw) * 256)));
+        const staged: f16 = @floatCast(x);
+        try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(@as(f32, staged))));
+    }
+}
+
+test "mistral5 index causal tile widths and partial MMA groups" {
+    try std.testing.expectEqual(topk, scoreWidth(0, 512));
+    try std.testing.expectEqual(32768, scoreWidth(32256, 512));
+    try std.testing.expectEqual(512, q_tile);
+    try std.testing.expectEqualDeep([3]c_int{ 65 * 128, 2, 1 }, scoreGrid(17, 2049));
+    try std.testing.expectEqualDeep([3]c_int{ 64 * 128, 1, 1 }, scoreGrid(8, 2048));
+    try std.testing.expectEqualDeep([3]c_int{ 513 * 32, 7, 1 }, scoreGrid(7, 2049));
+}

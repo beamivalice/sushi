@@ -11,6 +11,7 @@ const segment_cache_mod = @import("segment_cache.zig");
 const prompt_tok_cache_mod = @import("prompt_tok_cache.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const nfc = @import("tokenizer_nfc.zig");
+const tekken_mod = @import("tokenizer_tekken.zig");
 
 /// What a compiled chat template may print (`reservedOutputIds`).
 pub const TemplateFacts = template_engine.Facts;
@@ -327,6 +328,8 @@ pub const Tokenizer = struct {
     /// Incremental prefix tokenization LRU cache (`enablePromptTokCache`), reusing verified
     /// special-token boundaries across growing multi-turn prompts; owned, dropped at unload.
     prompt_tok_cache: ?*prompt_tok_cache_mod.PromptTokCache = null,
+    /// Native Mistral Tekken v15 tokenizer (`tekken.json`), active when loaded instead of HF `tokenizer.json`.
+    tekken: ?tekken_mod.TekkenTokenizer = null,
 
     // Loaded merges are immutable. Hand-built tokenizers populate merge_ranks
     // directly and leave this index empty.
@@ -392,7 +395,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn deinit(self: *Tokenizer) void {
-        // Map keys/values either point into `string_pool` / `parsed_json` (no
+        // Map keys/values either point into `string_pool` / `parsed_json` / `tekken` (no
         // per-entry free needed) or were duped explicitly when constructed by
         // hand (e.g., the test-only constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
@@ -411,6 +414,10 @@ pub const Tokenizer = struct {
             self.string_pool = &.{};
             if (self.parsed_json) |*p| p.deinit();
             self.parsed_json = null;
+            if (self.tekken) |*tk| {
+                tk.deinit();
+                self.tekken = null;
+            }
             return;
         }
         var vit = self.vocab.iterator();
@@ -433,6 +440,10 @@ pub const Tokenizer = struct {
         }
         self.special_tokens.deinit();
         self.unicode_to_byte.deinit();
+        if (self.tekken) |*tk| {
+            tk.deinit();
+            self.tekken = null;
+        }
     }
 
     /// Encode engine/template text to token IDs (no BOS/EOS added). Recognises special-token spellings and
@@ -582,7 +593,7 @@ pub const Tokenizer = struct {
         if (self.defined_vocab_count != self.id_to_token.count()) self.refreshDefinedVocabSize();
         const vocab = self.defined_vocab_size;
         const count = self.id_to_token.count();
-        if (vocab == 0 or count == 0) return;
+        if (vocab == 0 or count == 0 or vocab > (1 << 24)) return;
         const nwords = (vocab + 63) / 64;
         const bits = try self.allocator.alloc(u64, nwords);
         @memset(bits, 0);
@@ -671,15 +682,21 @@ pub const Tokenizer = struct {
             var body = t;
             var it = self.special_tokens.iterator();
             var opener: ?u32 = null;
-            var opener_len: usize = 0;
-            while (it.next()) |e| if (e.key_ptr.len > opener_len and std.mem.startsWith(u8, t, e.key_ptr.*)) {
+            var opener_str: []const u8 = "";
+            while (it.next()) |e| if (e.key_ptr.len > opener_str.len and std.mem.startsWith(u8, t, e.key_ptr.*)) {
                 opener = e.value_ptr.*;
-                opener_len = e.key_ptr.len;
+                opener_str = e.key_ptr.*;
             };
-            if (opener) |id| {
+            // A turn with no role header (Mistral 5) begins directly with its reply body (`[THINK]`, `[TOOL_CALLS]`):
+            // those are model-written reply markers, never turn-framing headers to mask.
+            const is_reply_opener = std.mem.eql(u8, opener_str, "<think>") or
+                std.mem.eql(u8, opener_str, "[THINK]") or
+                std.mem.eql(u8, opener_str, "<tool_call>") or
+                std.mem.eql(u8, opener_str, "[TOOL_CALLS]");
+            if (opener) |id| if (!is_reply_opener) {
                 try seen.put(allocator, id, {});
-                body = t[opener_len..];
-            }
+                body = t[opener_str.len..];
+            };
             it = self.special_tokens.iterator();
             while (it.next()) |e| if (e.key_ptr.len > 0 and std.mem.indexOf(u8, body, e.key_ptr.*) != null) try inside.put(allocator, e.value_ptr.*, {});
         }
@@ -700,7 +717,8 @@ pub const Tokenizer = struct {
         defer line.deinit(self.allocator);
         for (framing, 0..) |id, i| {
             if (i > 0) try line.appendSlice(self.allocator, " ");
-            try line.appendSlice(self.allocator, self.id_to_token.get(id) orelse "?");
+            const tok_bytes = self.id_to_token.get(id) orelse (if (self.tekken) |*tk| tk.idToBytes(id) else null) orelse "?";
+            try line.appendSlice(self.allocator, tok_bytes);
         }
         log.info("[load] chat template: tokens printed only outside an assistant turn (never sampled, text in a reply): {s}\n", .{line.items});
     }
@@ -719,6 +737,7 @@ pub const Tokenizer = struct {
     /// or an assistant message's and the model can write that special inside a turn (`bindTemplate`); in other
     /// input, or across two origins, it is text. Text is never split where its origin changes: BPE merges across.
     pub fn encodeSpans(self: *const Tokenizer, allocator: std.mem.Allocator, text: template_engine.Str) ![]u32 {
+        if (self.tekken) |*tk| return tk.encodeSpans(allocator, text);
         var temp: ?SpecialScan = null;
         defer if (temp) |*t| t.deinit(allocator);
         const scan = try self.specialScan(allocator, &temp);
@@ -1045,6 +1064,7 @@ pub const Tokenizer = struct {
     /// Uses the load-time L1D bitset when `indexSpecials` built it and `id_to_token` is unchanged;
     /// falls back to the map scan for unindexed/mutated test tokenizers.
     pub inline fn tokenHasNewline(self: *const Tokenizer, id: u32) bool {
+        if (self.tekken) |*tk| return tk.tokenHasNewline(id);
         if (self.newline_vocab > 0 and self.newline_token_count == self.id_to_token.count()) {
             if (id >= self.newline_vocab) return false;
             return ((self.newline_bits[id >> 6] >> @intCast(id & 63)) & 1) != 0;
@@ -1055,6 +1075,7 @@ pub const Tokenizer = struct {
 
     /// Look up a special token ID by its string representation.
     pub fn specialTokenId(self: *const Tokenizer, name: []const u8) ?u32 {
+        if (self.tekken) |*tk| return tk.specialTokenId(name);
         return self.special_tokens.get(name);
     }
 
@@ -1067,6 +1088,7 @@ pub const Tokenizer = struct {
     /// 0 when nothing is defined (an `initEmpty` tokenizer) — callers
     /// treat that as "no padding known", never as "suppress everything".
     pub fn definedVocabSize(self: *const Tokenizer) usize {
+        if (self.tekken) |*tk| return tk.definedVocabSize();
         const n = self.id_to_token.count();
         if (n == 0) return 0;
         if (self.defined_vocab_count == n) return self.defined_vocab_size;
@@ -1079,6 +1101,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn encodeByteLevel(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        if (self.tekken) |*tk| return tk.encodeByteLevel(allocator, text);
         var all_ids: std.ArrayList(u32) = .empty;
         errdefer all_ids.deinit(allocator);
         var scratch: BpeScratch = .{};
@@ -1191,6 +1214,7 @@ pub const Tokenizer = struct {
 
     /// Whether `id` is an added token: one the encoder writes only for its own text, never inside a text segment.
     pub fn isAddedId(self: *const Tokenizer, id: u32) bool {
+        if (self.tekken) |*tk| return tk.isAddedId(id);
         if (self.added_ids.count() > 0) return self.added_ids.contains(id);
         if (self.special_tokens.count() == 0) return false;
         const text = self.id_to_token.get(id) orelse return false;
@@ -1206,6 +1230,11 @@ pub const Tokenizer = struct {
             }
             fn decodeInto(ctx: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
                 const tok: *const Tokenizer = @ptrCast(@alignCast(ctx));
+                if (tok.tekken) |*tk| {
+                    for (ids) |id| if (tk.idToBytes(id) == null) return error.TokenWithoutText;
+                    for (ids) |id| try tk.decodeAppend(a, id, out);
+                    return;
+                }
                 // `decodeAppend` skips an id it has no text for: two runs of such ids would read as the same bytes.
                 for (ids) |id| if (!tok.id_to_token.contains(id)) return error.TokenWithoutText;
                 for (ids) |id| try tok.decodeAppend(a, id, out);
@@ -1343,6 +1372,11 @@ pub const Tokenizer = struct {
 
     /// Appends the decoded bytes of a single token `id` directly into `out` without intermediate allocations.
     pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32, out: *std.ArrayList(u8)) !void {
+        if (self.tekken) |*tk| {
+            const bytes = tk.idToBytes(id) orelse return;
+            try out.appendSlice(allocator, bytes);
+            return;
+        }
         const token = self.id_to_token.get(id) orelse return;
         if (self.useStdByteMap()) {
             return decodeTokenStdInto(out, allocator, token);
@@ -1355,6 +1389,11 @@ pub const Tokenizer = struct {
     /// 2. Regular vocab entries map codepoints through `unicode_to_byte`, then decode UTF-8 with U+FFFD replacement
     ///    for maximal ill-formed subsequences; if any codepoint is absent from `unicode_to_byte`, returns raw token text.
     pub fn decodeTokenForLogprobs(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32) ![]u8 {
+        if (self.tekken) |*tk| {
+            const raw = tk.idToBytes(id) orelse return std.fmt.allocPrint(allocator, "<unk:{d}>", .{id});
+            if (tk.isAddedId(id)) return allocator.dupe(u8, raw);
+            return utf8ReplaceAlloc(allocator, raw);
+        }
         if (findAddedToken(self.added_tokens, id)) |raw| {
             return allocator.dupe(u8, raw);
         }
@@ -1528,6 +1567,7 @@ pub const Tokenizer = struct {
 
     /// Decode token IDs to text in a single pass directly into `output` (no intermediate `token_str`).
     pub fn decode(self: *const Tokenizer, allocator: std.mem.Allocator, ids: []const u32) ![]u8 {
+        if (self.tekken) |*tk| return tk.decode(allocator, ids);
         var output = std.ArrayList(u8).empty;
         errdefer output.deinit(allocator);
         if (ids.len == 0) return output.toOwnedSlice(allocator);
@@ -3027,7 +3067,8 @@ pub const byte_to_utf8: [256]ByteUtf8 = blk: {
 };
 
 /// Parse tokenizer.json (falling back to tokenizer-compat/tokenizer.json for checkpoints such as Qwen4
-/// that keep a fast BPE tokenizer in a compatibility subdirectory) and return a Tokenizer.
+/// that keep a fast BPE tokenizer in a compatibility subdirectory, or tekken.json for Mistral Tekken v15)
+/// and return a Tokenizer.
 pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
     defer allocator.free(path);
@@ -3037,7 +3078,11 @@ pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
             const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{model_dir});
             defer allocator.free(compat);
             break :blk std.Io.Dir.openFileAbsolute(io, compat, .{}) catch |cerr| switch (cerr) {
-                error.NotDir => return error.FileNotFound,
+                error.FileNotFound, error.NotDir => {
+                    const tekken_path = try std.fmt.allocPrint(allocator, "{s}/tekken.json", .{model_dir});
+                    defer allocator.free(tekken_path);
+                    return loadTokenizerTekken(io, allocator, tekken_path);
+                },
                 else => return cerr,
             };
         },
@@ -3119,12 +3164,45 @@ fn appendJsonEscapedTok(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s
     };
 }
 
-/// Try the fast `tokenizer.json` format, falling back to slow vocab.json+merges.txt.
+/// Try the fast `tokenizer.json` / `tekken.json` formats, falling back to slow vocab.json+merges.txt.
 pub fn loadTokenizerAny(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     return loadTokenizer(io, allocator, model_dir) catch |e| {
         if (e == error.FileNotFound) return loadTokenizerSlow(io, allocator, model_dir);
         return e;
     };
+}
+
+pub fn loadTokenizerTekken(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Tokenizer {
+    var tk = try tekken_mod.loadIntoTokenizer(io, allocator, path);
+    var tk_moved = false;
+    errdefer if (!tk_moved) tk.deinit();
+    var tok = Tokenizer.initEmpty(allocator);
+    tok.borrowed_strings = true;
+    errdefer tok.deinit();
+    tok.bos_id = tk.specialTokenId("<s>");
+    tok.eos_id = tk.specialTokenId("</s>");
+    var flagged: std.ArrayList(FlaggedSpecial) = .empty;
+    errdefer flagged.deinit(allocator);
+    var added: std.ArrayList(FlaggedSpecial) = .empty;
+    errdefer added.deinit(allocator);
+    try tok.special_tokens.ensureTotalCapacity(@intCast(tk.control.len));
+    try tok.id_to_token.ensureTotalCapacity(@intCast(tk.control.len));
+    try tok.added_ids.ensureTotalCapacity(allocator, @intCast(tk.control.len));
+    for (0..tk.control.len) |i| {
+        const id: u32 = @intCast(i);
+        const content = tk.tokens[i];
+        if (content.len == 0) continue;
+        try tok.special_tokens.put(content, id);
+        try tok.id_to_token.put(id, content);
+        try tok.added_ids.put(allocator, id, {});
+        try added.append(allocator, .{ .id = id, .content = content });
+        if (tk.control[i]) try flagged.append(allocator, .{ .id = id, .content = content });
+    }
+    tok.flagged_specials = try flagged.toOwnedSlice(allocator);
+    tok.added_tokens = try added.toOwnedSlice(allocator);
+    tok.tekken = tk;
+    tk_moved = true;
+    return tok;
 }
 
 /// A key of `tokenizer.json` that the load cannot read: named in a `[load]` line, and the load fails.

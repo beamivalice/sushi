@@ -25,7 +25,8 @@ pub const CostLayout = @import("../round_cost.zig").Layout;
 /// first two are banks under the checkpoint's `language_model.model.layers.` and `model.layers.` nesting.
 /// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer.
 /// `split_bf16_banks`: 3 separate 3D BF16 banks `model.layers.L.moe.{gate,up,down}_proj.weight` per routed layer.
-pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks };
+/// `mxfp4_w12`: two-matrix MXFP4 experts (`layers.S.experts.E.w{1,2}.weight` or compacted ragged `layers.S.experts.expert_h`).
+pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks, mxfp4_w12 };
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
 pub const Facts = struct {
@@ -928,8 +929,13 @@ test "a streamed MTP head is an arch's own declaration, and the refusal names th
     }
     const m = model.ModelConfig{ .model_type = "mimo_v2" };
     try std.testing.expect(!streamedMtpHead(&m, .exl3_k4));
-    if (registry.ofModelType("qwen4_exp") != null and registry.ofModelType("deepseek_v41") != null and registry.ofModelType("hy_v4_flash") != null and registry.ofModelType("step5_vl") != null)
-        try std.testing.expectEqualStrings("MTP under expert streaming needs --mtp on a Sushi EXL3 Qwen3.8-Flash-Next pack or DeepSeek-V4.1-Flash or a Hy4-Flash pack that ships DFly2 or a Step-5 pack that ships MTP", mtp_unsupported);
+    if (registry.ofModelType("qwen4_exp") != null and registry.ofModelType("deepseek_v41") != null and registry.ofModelType("hy_v4_flash") != null and registry.ofModelType("step5_vl") != null) {
+        const expected = if (registry.ofModelType("mistral5") != null)
+            "MTP under expert streaming needs --mtp on a Sushi EXL3 Qwen3.8-Flash-Next pack or DeepSeek-V4.1-Flash or a Hy4-Flash pack that ships DFly2 or a Step-5 pack that ships MTP or a Mistral 5 pack that ships MTP"
+        else
+            "MTP under expert streaming needs --mtp on a Sushi EXL3 Qwen3.8-Flash-Next pack or DeepSeek-V4.1-Flash or a Hy4-Flash pack that ships DFly2 or a Step-5 pack that ships MTP";
+        try std.testing.expectEqualStrings(expected, mtp_unsupported);
+    }
 }
 
 test "expert-stream traits per model type and layout" {

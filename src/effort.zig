@@ -49,6 +49,7 @@ pub const Family = enum {
     glm5_next,
     hy_v4_flash,
     step5_vl,
+    mistral5,
 
     pub fn of(model_type: []const u8) ?Family {
         const offer = arch_chat.effortOffer(model_type) orelse return null;
@@ -706,6 +707,8 @@ test "effort table: each family's template takes only its own values, on save an
         .{ .f = .qwen4_exp, .body = "{\"low\":{\"sends\":62}}", .field = "sends" },
         .{ .f = .glm5_next, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
         .{ .f = .glm5_next, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
+        .{ .f = .mistral5, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
+        .{ .f = .mistral5, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":0}}", .field = "sends" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":101}}", .field = "sends" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":\"high\"}}", .field = "sends" },
@@ -868,6 +871,7 @@ test "every served model type offers the effort arms it always did" {
         .{ .model_type = "mimo_v2", .arms = "off on ", .section = null },
         .{ .model_type = "hy_v4_flash", .arms = "off low:cap2048:=high medium:cap16384:=high high:=high xhigh:=max max:=max minimal:cap2048:=high on:=high ", .section = "hy_v4_flash" },
         .{ .model_type = "step5_vl", .arms = "low:=low medium:=medium high:=high xhigh:=xhigh max:=max ", .section = "step5_vl" },
+        .{ .model_type = "mistral5", .arms = "low:=low high:=high max:=max ", .section = "mistral5" },
     }) |c| {
         const arms = effortArms(c.model_type) orelse continue;
         const text = try armsText(testing.allocator, arms);

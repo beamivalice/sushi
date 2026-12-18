@@ -626,20 +626,63 @@ fn dropUnnamedCalls(allocator: std.mem.Allocator, calls: *std.ArrayList(ParsedTo
     calls.items.len = named;
 }
 
-/// DeepSeek's DSML and GLM's arg_key calls, each family's calls kept only under a valid name. A served dialect's family
-/// is read first and the other only when it found no call (marked `inferred` so schema name filtering protects prose);
-/// with no dialect both are read, DSML first.
+const TaggedFamily = enum { dsml, arg_key, mistral };
+
+/// Parse Mistral 5 Tekken v15 tool calls:
+///   `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}`
+/// Parallel calls appear back-to-back with no closing delimiter after the balanced JSON object.
+fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, tool_syntax.MISTRAL_CALL_OPEN)) |at| {
+        const span = tool_syntax.mistralCallSpan(text, at) orelse {
+            pos = at + tool_syntax.MISTRAL_CALL_OPEN.len;
+            continue;
+        };
+        const end = span.end orelse {
+            pos = @max(span.args_start, at + tool_syntax.MISTRAL_CALL_OPEN.len);
+            continue;
+        };
+        const name_copy = try allocator.dupe(u8, span.name);
+        errdefer allocator.free(name_copy);
+        const args_copy = try allocator.dupe(u8, text[span.args_start..end]);
+        errdefer allocator.free(args_copy);
+        try calls.append(allocator, .{ .name = name_copy, .arguments = args_copy });
+        pos = end;
+    }
+}
+
+/// DeepSeek's DSML, GLM's arg_key, and Mistral 5's `[TOOL_CALLS]` calls, each family's calls kept only under a valid
+/// name. A served dialect's family is read first and the others only when it found no call (marked `inferred` so schema
+/// name filtering protects prose); with no dialect all three are read, DSML first.
 fn parseTaggedFamilies(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), dialect: ?Dialect) !void {
-    const dsml_first = dialect != .arg_key;
-    for ([_]bool{ dsml_first, !dsml_first }) |dsml| {
+    const order: [3]TaggedFamily = switch (dialect orelse .dsml) {
+        .mistral => .{ .mistral, .dsml, .arg_key },
+        .arg_key => .{ .arg_key, .dsml, .mistral },
+        .dsml, .function_tag => .{ .dsml, .arg_key, .mistral },
+    };
+    for (order) |fam| {
         if (dialect != null and calls.items.len > 0) return;
+        if (fam == .mistral and std.mem.indexOf(u8, text, tool_syntax.MISTRAL_CALL_OPEN) == null) continue;
         const start = calls.items.len;
+        const keep: *const fn ([]const u8, tool_reading.Call) bool = switch (fam) {
+            .dsml => tool_reading.isDsmlCall,
+            .arg_key => tool_reading.isArgKeyCall,
+            .mistral => tool_reading.isMistralCall,
+        };
         // A family reads only its own calls: another family's markup in a value is payload.
-        const own = try tool_reading.maskedExcept(reading, allocator, text, if (dsml) tool_reading.isDsmlCall else tool_reading.isArgKeyCall);
+        const own = try tool_reading.maskedExcept(reading, allocator, text, keep);
         defer if (own) |o| allocator.free(o);
-        if (dsml) try parseDsmlToolCalls(allocator, own orelse text, calls) else try parseArgKeyToolCalls(allocator, own orelse text, calls);
+        switch (fam) {
+            .dsml => try parseDsmlToolCalls(allocator, own orelse text, calls),
+            .arg_key => try parseArgKeyToolCalls(allocator, own orelse text, calls),
+            .mistral => try parseMistralToolCalls(allocator, own orelse text, calls),
+        }
         if (dialect) |d| {
-            const is_served = if (dsml) d == .dsml else d == .arg_key;
+            const is_served = switch (fam) {
+                .dsml => d == .dsml,
+                .arg_key => d == .arg_key,
+                .mistral => d == .mistral,
+            };
             if (!is_served) for (calls.items[start..]) |*tc| {
                 tc.inferred = true;
             };

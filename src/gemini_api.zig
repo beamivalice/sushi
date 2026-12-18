@@ -322,6 +322,7 @@ pub fn handleGemini(
         .temperature = temperature,
         .top_p = top_p,
         .top_k = top_k,
+        .min_p = request_policy.samplingMinP(config, null),
         .seed = prompt.req.gen.seed,
     };
 

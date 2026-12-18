@@ -47,6 +47,7 @@ test {
     _ = @import("text/tokenizer_test.zig");
     _ = @import("text/tokenizer_nfc.zig");
     _ = @import("text/tokenizer_deepseek.zig");
+    _ = @import("text/tokenizer_tekken.zig");
     _ = @import("text/pretok_json.zig");
     _ = @import("text/utf8_seq.zig");
     _ = @import("text/script_ban.zig");

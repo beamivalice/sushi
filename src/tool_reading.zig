@@ -64,7 +64,31 @@ pub const families = [_]Family{
     // Hy4-Flash: GLM's calls in a `<tool_calls:opensource>` wrapper, a tag spelled `<tool_call:opensource>` where its pack
     // decodes no plain one. Hermes' `<tool_call` opener gives these up (`not_openers`).
     .{ .openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .closers = &.{ "</tool_call:opensource>", "</tool_call>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .token_opener = true },
+    // Mistral 5 / Tekken v15: `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` (no closing tag; ends at the balanced JSON object).
+    .{ .openers = &.{tool_syntax.MISTRAL_CALL_OPEN}, .closers = &.{}, .body_reads = mistralReadsAsCall, .values = .mistral, .token_opener = true },
 };
+
+const mistral_family: *const Family = &families[families.len - 1];
+
+/// `[TOOL_CALLS]` opens a call when followed by a tool name and `[CALL_ID]` or `[ARGS]` (or an unfinished tail
+/// that could still grow into one while streaming / at reply end). Prose like `The token is [TOOL_CALLS] in Mistral.`
+/// has non-delimiter text after the first word and is not read as a call.
+fn mistralReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
+    const tail = text[at..];
+    if (tail.len <= tool_syntax.MISTRAL_CALL_OPEN.len) return true;
+    const body = std.mem.trimStart(u8, tail[tool_syntax.MISTRAL_CALL_OPEN.len..], " \t\r\n");
+    if (body.len == 0) return true;
+    var name: usize = 0;
+    while (name < body.len and (std.ascii.isAlphanumeric(body[name]) or body[name] == '_' or body[name] == '-' or body[name] == '.' or body[name] == ':')) name += 1;
+    if (name == 0) return false;
+    const after = std.mem.trimStart(u8, body[name..], " \t\r\n");
+    if (after.len == 0) return true;
+    if (std.mem.startsWith(u8, after, tool_syntax.MISTRAL_ARGS_OPEN) or std.mem.startsWith(u8, after, tool_syntax.MISTRAL_CALL_ID)) return true;
+    if (!scan.complete and after[0] == '[') {
+        return std.mem.startsWith(u8, tool_syntax.MISTRAL_ARGS_OPEN, after) or std.mem.startsWith(u8, tool_syntax.MISTRAL_CALL_ID, after);
+    }
+    return false;
+}
 
 /// How many bytes of a tag's lead stand before the opener of `f` at `at`, or null when the reading takes that opener
 /// only as the model's token and plain pieces spell this one.
@@ -217,13 +241,12 @@ fn openersWithSecondByte(comptime b: u8) []const OpenerEntry {
     comptime {
         var n: usize = 0;
         for (opener_table) |o| {
-            std.debug.assert(o.spelling.len >= 2 and o.spelling[0] == '<');
-            if (o.spelling[1] == b) n += 1;
+            if (o.spelling.len >= 2 and o.spelling[0] == '<' and o.spelling[1] == b) n += 1;
         }
         var out: [n]OpenerEntry = undefined;
         var k: usize = 0;
         for (opener_table) |o| {
-            if (o.spelling[1] == b) {
+            if (o.spelling.len >= 2 and o.spelling[0] == '<' and o.spelling[1] == b) {
                 out[k] = o;
                 k += 1;
             }
@@ -235,7 +258,12 @@ fn openersWithSecondByte(comptime b: u8) []const OpenerEntry {
 
 comptime {
     for (opener_table) |o| {
-        if (o.spelling.len < 2 or o.spelling[0] != '<') @compileError("opener must start with '<': " ++ o.spelling);
+        if (o.spelling.len < 2) @compileError("opener too short: " ++ o.spelling);
+        if (o.spelling[0] == '[') {
+            if (!std.mem.eql(u8, o.spelling, tool_syntax.MISTRAL_CALL_OPEN)) @compileError("'[' opener must be [TOOL_CALLS]: " ++ o.spelling);
+            continue;
+        }
+        if (o.spelling[0] != '<') @compileError("opener must start with '<' or '[': " ++ o.spelling);
         switch (o.spelling[1]) {
             't' => if (!std.mem.startsWith(u8, o.spelling, "<tool")) @compileError("'t' opener must start with '<tool': " ++ o.spelling),
             0xef => if (!std.mem.startsWith(u8, o.spelling, "<｜DSML｜")) @compileError("0xef opener must start with '<｜DSML｜': " ++ o.spelling),
@@ -252,6 +280,7 @@ comptime {
 /// an opener's reading looks for next stands, and which inline code span a byte falls in.
 pub const Scan = struct {
     lt: Next = .{ .needle = "<" },
+    lbracket: Next = .{ .needle = tool_syntax.MISTRAL_CALL_OPEN },
     gt: Next = .{ .needle = ">" },
     closers: [closer_spellings.len]Next,
     opensource_container_close: Next = .{ .needle = "</tool_calls:opensource>" },
@@ -287,10 +316,19 @@ pub const Scan = struct {
     }
 };
 
-/// Check whether a call opener starts strictly at byte offset `at` (which must hold `'<'`).
+/// Check whether a call opener starts strictly at byte offset `at` (which must hold `'<'` or `'['`).
 /// Dispatches via a comptime-derived 2nd-byte `switch` so non-tool `<` bytes reject in O(1).
 fn openerAt(text: []const u8, at: usize, scan: *Scan) ?Opener {
-    if (at + 1 >= text.len or text[at] != '<') return null;
+    if (at + 1 >= text.len) return null;
+    if (text[at] == '[') {
+        if (!std.mem.startsWith(u8, text[at..], tool_syntax.MISTRAL_CALL_OPEN)) return null;
+        const lead = leadBefore(scan.reading, mistral_family, text, at) orelse return null;
+        if (opensCall(mistral_family, text, at, scan)) {
+            return .{ .at = at, .len = tool_syntax.MISTRAL_CALL_OPEN.len, .family = mistral_family, .lead = lead };
+        }
+        return null;
+    }
+    if (text[at] != '<') return null;
     const b1 = text[at + 1];
     const bucket: []const OpenerEntry = switch (b1) {
         't' => blk: {
@@ -313,10 +351,19 @@ fn openerAt(text: []const u8, at: usize, scan: *Scan) ?Opener {
     return null;
 }
 
+fn nextCandidate(text: []const u8, p: usize, scan: *Scan) ?usize {
+    const lt = scan.lt.find(text, p);
+    // `[TOOL_CALLS]` contains no `<`, so any match starting before `a` fits wholly inside `text[0..a]`.
+    // Bounding `lbracket` by `a` keeps prefix queries (`firstOutsideCalls`, `markupScanIn`) strictly O(a).
+    const lb = if (lt) |a| scan.lbracket.findBefore(text, p, a) else scan.lbracket.find(text, p);
+    if (lt) |a| return if (lb) |b| @min(a, b) else a;
+    return lb;
+}
+
 /// The first call opener at or after `from`.
 pub fn nextOpener(text: []const u8, from: usize, scan: *Scan) ?Opener {
     var p = from;
-    while (scan.lt.find(text, p)) |at| : (p = at + 1) {
+    while (nextCandidate(text, p, scan)) |at| : (p = at + 1) {
         if (openerAt(text, at, scan)) |o| return o;
     }
     return null;
@@ -331,6 +378,14 @@ const End = struct { at: usize, lost: bool = false };
 /// its value's close: the value never runs across a call. Null when the text stops before an end. `model_ended`
 /// is the model's own end of the generation: a wrapper whose function closed is whole then.
 fn callEnd(f: *const Family, text: []const u8, at: usize, model_ended: bool, scan: *Scan) ?End {
+    if (f.values == .mistral) {
+        if (tool_syntax.mistralCallEnd(text, at)) |end| return .{ .at = end };
+        var p = at + tool_syntax.MISTRAL_CALL_OPEN.len;
+        while (scan.lbracket.find(text, p)) |cand| : (p = cand + 1) {
+            if (openerAt(text, cand, scan)) |o| return .{ .at = o.at - o.lead, .lost = true };
+        }
+        return null;
+    }
     const best = callClosedBefore(f, text, at, text.len, model_ended, scan);
     if (f.values == .wrapper) {
         if (nextArgCallOpener(text, at, if (best) |b| b.at else text.len, scan)) |next| return .{ .at = next, .lost = true };
@@ -341,6 +396,10 @@ fn callEnd(f: *const Family, text: []const u8, at: usize, model_ended: bool, sca
 /// First real closer of `f` (`f.closers` or `f.body_closers`) that ends at or before `max_end`.
 /// Uses `scan`'s forward-cached `Next` cursors bounded to `max_end` so scanning many quoted openers in one long span stays linear.
 fn callClosedBefore(f: *const Family, text: []const u8, at: usize, max_end: usize, model_ended: bool, scan: *Scan) ?End {
+    if (f.values == .mistral) {
+        const end = tool_syntax.mistralCallEnd(text, at) orelse return null;
+        return if (end <= max_end) .{ .at = end } else null;
+    }
     var best: ?End = null;
     for (f.closers) |c| best = earlierEnd(best, firstEndBefore(f, text, at, c, max_end, best, scan));
     if (model_ended and f.body_closers.len > 0 and bodyIsFunction(text, at)) {
@@ -819,10 +878,15 @@ pub fn isDsmlCall(_: []const u8, call: Call) bool {
     return call.family.values == .dsml;
 }
 
+/// A call of Mistral 5's `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` dialect.
+pub fn isMistralCall(_: []const u8, call: Call) bool {
+    return call.family.values == .mistral;
+}
+
 /// A call of GLM's `<tool_call>NAME<arg_key>…` dialect: a bare `<tool_call>` whose body is neither JSON nor a
 /// `<function=` tag.
 pub fn isArgKeyCall(text: []const u8, call: Call) bool {
-    if (call.family != &families[0] and call.family != &families[families.len - 1]) return false;
+    if (!(call.family.values == .wrapper and call.family.token_opener)) return false;
     const gt = std.mem.indexOfScalarPos(u8, text, call.start, '>') orelse return true;
     const body = std.mem.trimStart(u8, text[gt + 1 ..], " \t\r\n");
     return !(std.mem.startsWith(u8, body, "{") or std.mem.startsWith(u8, body, "<function="));
@@ -846,6 +910,10 @@ pub const MarkupScan = union(enum) {
 /// appearing after `span_close` (e.g. ``The opener is `<tool_call>` and closer is `</tool_call>`.``) never turns
 /// the quoted opener into a call. Uses `scan.gt` so repeated `>`-less openers inside one long span stay O(1).
 fn spanHoldsOnlyOpener(text: []const u8, at: usize, span_close: usize, scan: *Scan) bool {
+    if (text[at] == '[') {
+        const rb = std.mem.indexOfScalarPos(u8, text[0..span_close], at, ']') orelse return true;
+        return std.mem.indexOfNone(u8, text[rb + 1 .. span_close], " \t\r") == null;
+    }
     const gt = scan.gt.findBefore(text, at, span_close) orelse return true;
     if (gt >= span_close) return true;
     return std.mem.indexOfNone(u8, text[gt + 1 .. span_close], " \t\r") == null;
@@ -878,8 +946,23 @@ fn markupScanIn(reading: reply_tags.Reading, text: []const u8, complete: bool) M
     // (since `text[at] == '<'` cannot be part of `tag_lead`), the first `.cut` or `.unresolved` hit is
     // guaranteed to be earliest and returns immediately in O(best_cut).
     var p: usize = 0;
-    while (scan.lt.find(text, p)) |at| : (p = at + 1) {
+    while (nextCandidate(text, p, &scan)) |at| : (p = at + 1) {
         if (at + 1 >= text.len) break;
+        if (text[at] == '[') {
+            const o = openerAt(text, at, &scan) orelse continue;
+            const start = o.at - o.lead;
+            switch (scan.spans.read(text, o.at, complete)) {
+                .outside => return .{ .cut = start },
+                .inside => {
+                    const span_close = scan.spans.currentClose() orelse text.len;
+                    if (!spanHoldsOnlyOpener(text, o.at, span_close, &scan) and callClosedBefore(o.family, text, o.at, span_close, true, &scan) != null) {
+                        return .{ .cut = start };
+                    }
+                },
+                .unresolved => return .{ .wait = start },
+            }
+            continue;
+        }
         switch (text[at + 1]) {
             '/' => {
                 if (!std.mem.startsWith(u8, text[at..], "</｜DSML｜")) continue;
@@ -1123,6 +1206,7 @@ pub fn closedThoughtMarkupStart(reading: reply_tags.Reading, thought: []const u8
 /// Whether `tail` is the start of an opener (or DSML markup) that more bytes may complete.
 pub fn openerMayGrow(tail: []const u8) bool {
     if (tail.len == 0) return true;
+    if (tail[0] == '[') return tail.len < tool_syntax.MISTRAL_CALL_OPEN.len and std.mem.startsWith(u8, tool_syntax.MISTRAL_CALL_OPEN, tail);
     if (tail[0] != '<') return false;
     if (tail.len == 1) return true;
     switch (tail[1]) {
@@ -1159,6 +1243,8 @@ pub fn openerMayGrow(tail: []const u8) bool {
 /// The tool the `name="…"` attribute of the opener at `start` names (`<tool name="x">`, `<tool_call name="x">`), for a
 /// call cut before its body gave the parser a name. Null when the opener has no whole tag or no plain name.
 pub fn attributeName(text: []const u8, start: usize) ?[]const u8 {
+    const lead = reply_tags.leadLenAt(text, start);
+    if (tool_syntax.mistralCallSpan(text, start + lead)) |span| return span.name;
     const tail = text[start..];
     const gt = std.mem.indexOfScalar(u8, tail[0..@min(tail.len, 512)], '>') orelse return null;
     const attrs_at = std.mem.indexOfAny(u8, tail[0..gt], " \t\n") orelse return null;

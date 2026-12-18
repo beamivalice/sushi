@@ -352,9 +352,12 @@ fn openFilteredDirImpl(
     var subdir_names_list: std.ArrayList([]const u8) = .empty;
     var missing_list: std.ArrayList([]const u8) = .empty;
 
-    // 1. Read and parse `model.safetensors.index.json` once when present.
+    // 1. Read and parse `model.safetensors.index.json` (or Mistral-style `consolidated.safetensors.index.json`) once when present.
     const index_raw: ?[]u8 = dir.readFileAlloc(io, "model.safetensors.index.json", aa, .limited(MAX_INDEX_BYTES)) catch |err| switch (err) {
-        error.FileNotFound => if (opts.require_index) return error.FileNotFound else null,
+        error.FileNotFound => dir.readFileAlloc(io, "consolidated.safetensors.index.json", aa, .limited(MAX_INDEX_BYTES)) catch |err2| switch (err2) {
+            error.FileNotFound => if (opts.require_index) return error.FileNotFound else null,
+            else => return err2,
+        },
         else => return err,
     };
 

@@ -37,9 +37,10 @@ pub fn promptOpensThink(
     prompt_ids: []const u32,
 ) bool {
     if (prompt_ids.len == 0) return false;
-    const open = atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER) orelse
+    const think = reply_tags.thinkTokens(tok);
+    const open = (if (think) |t| t.open else atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER)) orelse
         return promptTailOpensThink(allocator, tok, prompt_ids);
-    const close = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
+    const close = if (think) |t| t.close else atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
     var cut: [think_tags.turn_boundaries.len]?u32 = undefined;
     for (think_tags.turn_boundaries, 0..) |text, i| cut[i] = tok.specialTokenId(text);
     // Walk back to the last marker so a filled turn (e.g. a long reminder standing inside `<think>`)
@@ -138,11 +139,12 @@ fn thinkBoundWithBudget(
     announce: bool,
 ) ?decode_constraints.ThinkBound {
     if (!enable_thinking or !model_loaded) return null;
-    const closer = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) orelse {
+    const think = reply_tags.thinkTokens(tok);
+    const closer = (if (think) |t| t.close else atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER)) orelse {
         if (announce) log.info("  reasoning budget {d}: think markers are not atomic tokens, delivery cap only\n", .{budget});
         return null;
     };
-    const opener = atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER);
+    const opener = if (think) |t| t.open else atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER);
     const opened = promptOpensThink(allocator, tok, prompt_ids);
     if (opener == null and !opened) return null;
 
@@ -192,8 +194,9 @@ pub fn armCallForce(
         return null;
     };
     defer text.deinit(allocator);
-    const closer = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
-    const opener = atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER);
+    const think = reply_tags.thinkTokens(tok);
+    const closer = if (think) |t| t.close else atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
+    const opener = if (think) |t| t.open else atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER);
     const phase: decode_constraints.CallForce.Phase = if (promptOpensThink(allocator, tok, prompt_ids)) blk: {
         if (closer == null) {
             log.info("  [tool-choice] forced call is prompt-only: the think closer is not one token\n", .{});
@@ -306,6 +309,9 @@ pub fn resolveReasoningProtocol(
     const proto = proto_out;
     proto_out.* = .{};
     switch (think_tags.promptThinkTailClass(trimmed)) {
+        .bracket => {
+            if (!proto.setCloser("[/THINK]")) return false;
+        },
         .bare => {
             if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
         },
@@ -317,7 +323,7 @@ pub fn resolveReasoningProtocol(
             } else {
                 const opener = chat_mod.templateThinkOpener(chat_config) orelse return false;
                 var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
-                const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
+                const close = std.fmt.bufPrint(&closer_buf, "{c}/{s}", .{ opener[0], opener[1..] }) catch return false;
                 if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
             }
         },

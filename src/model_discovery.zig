@@ -75,10 +75,23 @@ const ConfigPeek = union(enum) {
 ///
 /// Returned strings are owned by `allocator`; the caller frees them via
 /// the helpers in `freeConfigPeek`.
+fn openConfigOrParams(io: std.Io, sub: std.Io.Dir) !std.Io.File {
+    return sub.openFile(io, "config.json", .{}) catch |err| {
+        if (err == error.FileNotFound) return sub.openFile(io, "params.json", .{});
+        return err;
+    };
+}
+
+fn hasConfigOrParams(io: std.Io, sub: std.Io.Dir) bool {
+    if (sub.statFile(io, "config.json", .{})) |st| if (st.kind == .file) return true else {} else |_| {}
+    if (sub.statFile(io, "params.json", .{})) |st| if (st.kind == .file) return true else {} else |_| {}
+    return false;
+}
+
 fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_name: []const u8) ConfigPeek {
     var sub = dir.openDir(io, entry_name, .{}) catch return .missing_or_unparseable;
     defer sub.close(io);
-    var file = sub.openFile(io, "config.json", .{}) catch return .missing_or_unparseable;
+    var file = openConfigOrParams(io, sub) catch return .missing_or_unparseable;
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
     var rs = file.reader(io, &rbuf);
@@ -92,10 +105,15 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     // config-indistinguishable from its trunk family without this probe (one
     // predicate, shared with the loader's own detection).
     if (dflash.isDflashConfigJson(root)) return .drafter;
-    const mt_val = root.get("model_type") orelse return .missing_or_unparseable;
-    if (mt_val != .string) return .missing_or_unparseable;
-    const supported = arch_config.discoveredType(mt_val.string) orelse {
-        const dup = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable;
+    const mt_str: []const u8 = if (root.get("model_type")) |mt_val| blk: {
+        if (mt_val != .string) return .missing_or_unparseable;
+        break :blk mt_val.string;
+    } else if (root.get("hybrid_layer_pattern") != null and root.get("gdp") != null)
+        "mistral5"
+    else
+        return .missing_or_unparseable;
+    const supported = arch_config.discoveredType(mt_str) orelse {
+        const dup = allocator.dupe(u8, mt_str) catch return .missing_or_unparseable;
         return .{ .unsupported_arch = dup };
     };
     // Quantization gate: if a model declares a `quantization.mode`, accept
@@ -306,6 +324,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
+        .mxfp4_w12, .mxfp4_w12_ragged => {},
         .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
@@ -591,15 +610,13 @@ fn readRefMain(io: std.Io, repo_dir: std.Io.Dir, buf: *[256]u8) ?[]const u8 {
 fn snapshotHasConfig(io: std.Io, snaps: std.Io.Dir, rev: []const u8) bool {
     var sub = snaps.openDir(io, rev, .{}) catch return false;
     defer sub.close(io);
-    const st = sub.statFile(io, "config.json", .{}) catch return false;
-    return st.kind == .file;
+    return hasConfigOrParams(io, sub);
 }
 
 fn isLoadableSnapshot(io: std.Io, snaps: std.Io.Dir, rev: []const u8) bool {
     var sub = snaps.openDir(io, rev, .{ .iterate = true }) catch return false;
     defer sub.close(io);
-    const st = sub.statFile(io, "config.json", .{}) catch return false;
-    if (st.kind != .file) return false;
+    if (!hasConfigOrParams(io, sub)) return false;
     return pack_state.ofDir(io, sub, rev).loadable();
 }
 
@@ -877,7 +894,7 @@ fn checkModelDir(
     sub: std.Io.Dir,
     log_name: []const u8,
 ) ModelCheck {
-    const has_config = if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false;
+    const has_config = hasConfigOrParams(io, sub);
     if (!has_config) return .not_model;
     const state = pack_state.ofDir(io, sub, log_name);
     if (!state.loadable()) {
@@ -1173,9 +1190,14 @@ pub fn ropeFacts(cfg: std.json.ObjectMap) RopeFacts {
 
 /// The RoPE of the config.json at `abs_path`; `native` 0 when it cannot be read.
 pub fn readRopeFacts(io: std.Io, allocator: std.mem.Allocator, abs_path: []const u8) RopeFacts {
-    const path = std.fmt.allocPrint(allocator, "{s}/config.json", .{trimTrailingSlash(abs_path)}) catch return .{};
+    const trimmed = trimTrailingSlash(abs_path);
+    const path = std.fmt.allocPrint(allocator, "{s}/config.json", .{trimmed}) catch return .{};
     defer allocator.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024)) catch return .{};
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024)) catch blk: {
+        const ppath = std.fmt.allocPrint(allocator, "{s}/params.json", .{trimmed}) catch return .{};
+        defer allocator.free(ppath);
+        break :blk std.Io.Dir.cwd().readFileAlloc(io, ppath, allocator, .limited(4 * 1024 * 1024)) catch return .{};
+    };
     defer allocator.free(bytes);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .{};
     defer parsed.deinit();
@@ -1282,8 +1304,20 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
 
     meta.vocab_size = cfgU32(root, text_cfg, "vocab_size");
     meta.hidden_size = cfgU32(root, text_cfg, "hidden_size");
+    if (meta.hidden_size == 0) meta.hidden_size = cfgU32(root, text_cfg, "dim");
     meta.num_hidden_layers = cfgU32(root, text_cfg, "num_hidden_layers");
+    if (meta.num_hidden_layers == 0) {
+        if (root.get("hybrid_layer_pattern")) |p| if (p == .string) {
+            var blocks: u32 = 0;
+            for (p.string) |ch| if (ch == 'M' or ch == '*') {
+                blocks += 1;
+            };
+            meta.num_hidden_layers = blocks;
+        };
+        if (meta.num_hidden_layers == 0) meta.num_hidden_layers = cfgU32(root, text_cfg, "n_layers");
+    }
     meta.max_position_embeddings = cfgU32(root, text_cfg, "max_position_embeddings");
+    if (meta.max_position_embeddings == 0) meta.max_position_embeddings = cfgU32(root, text_cfg, "max_seq_len");
     const split_parts = cfgU32(root, text_cfg, "split_ngram_parts");
     if (split_parts > 0 and split_parts <= std.math.maxInt(u16)) meta.split_ngram_parts = @intCast(split_parts);
     meta.rope = ropeFacts(text_cfg orelse root);
@@ -1335,8 +1369,22 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     if (meta.num_experts_per_tok == 0) meta.num_experts_per_tok = cfgU32(root, text_cfg, "moe_top_k");
     meta.expert_hidden = cfgU32(root, text_cfg, "routed_expert_hidden_size");
     meta.moe_intermediate_size = cfgU32(root, text_cfg, "moe_intermediate_size");
-    const mt: []const u8 = if (root.get("model_type")) |v|
+    if (root.get("moe")) |mv| if (mv == .object) {
+        const moe_obj = mv.object;
+        if (meta.num_experts == 0) meta.num_experts = jsonU32(moe_obj, "num_experts");
+        if (meta.num_experts_per_tok == 0) meta.num_experts_per_tok = jsonU32(moe_obj, "num_experts_per_tok");
+        if (meta.expert_hidden == 0) meta.expert_hidden = jsonU32(moe_obj, "expert_latent_dim");
+        if (meta.moe_intermediate_size == 0) meta.moe_intermediate_size = jsonU32(moe_obj, "expert_hidden_dim");
+        if (meta.num_experts > 0) meta.is_moe = true;
+    };
+    const mt_raw: []const u8 = if (root.get("model_type")) |v|
         (if (v == .string) v.string else "")
+    else
+        "";
+    const mt: []const u8 = if (mt_raw.len > 0)
+        mt_raw
+    else if (root.get("hybrid_layer_pattern") != null and root.get("gdp") != null)
+        "mistral5"
     else
         "";
     if (mt.len <= meta.model_type_buf.len) {
@@ -1393,9 +1441,10 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
             }
         }
     }
-    // Vision: a `vision_config` block on a non-`_text` arch (the `_text` guard
+    // Vision: a `vision_config` or Mistral `vision_encoder` block on a non-`_text` arch (the `_text` guard
     // skips text-only quantized checkpoints with a vestigial block).
-    meta.has_vision = root.get("vision_config") != null and !std.mem.endsWith(u8, mt, "_text");
+    const has_vision_encoder = if (root.get("vision_encoder")) |ve| ve != .null else false;
+    meta.has_vision = (root.get("vision_config") != null or has_vision_encoder) and !std.mem.endsWith(u8, mt, "_text");
     // An arch that wires no video serves images only.
     meta.has_video = meta.has_vision and cfgU32(root, text_cfg, "video_token_id") > 0 and factsOf(mt).serves_video;
     meta.has_chat = has_chat_template or factsOf(mt).renders_own_chat_template;
@@ -1440,11 +1489,13 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 /// `readStubMeta` / `hasChatTemplate` / `mtp.dirAdvertisesMtp` move together.
 pub const stub_meta_files = [_][]const u8{
     "config.json",
+    "params.json",
     "tokenizer_config.json",
     "generation_config.json",
     "chat_template.jinja",
     "tokenizer-compat/chat_template.jinja",
     "model.safetensors.index.json",
+    "consolidated.safetensors.index.json",
     "ngram_table.bin",
 };
 
@@ -1595,7 +1646,7 @@ pub fn readStubMetaCached(io: std.Io, allocator: std.mem.Allocator, abs_path: []
     // A config.json that is not a regular file once symlinks are followed (a FIFO
     // a test streams through, a dangling link) is re-read every time: its bytes
     // are not reusable. A symlink to a regular file (HF Hub blobs) is memoized.
-    const memoizable = fp.files[0].present;
+    const memoizable = fp.files[0].present or fp.files[1].present;
     if (memoizable) {
         if (stub_meta_cache.get(io, trimmed, &fp)) |hit| return hit;
     }
@@ -1612,7 +1663,7 @@ pub fn readStubMetaCached(io: std.Io, allocator: std.mem.Allocator, abs_path: []
 /// the settings-aware config parse, which reads `~/.sushi/model-settings.json`).
 fn readStubMetaInDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const u8, dir: std.Io.Dir) StubMeta {
     const trimmed = trimTrailingSlash(abs_path);
-    var file = dir.openFile(io, "config.json", .{}) catch return .{};
+    var file = openConfigOrParams(io, dir) catch return .{};
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
     var rs = file.reader(io, &rbuf);

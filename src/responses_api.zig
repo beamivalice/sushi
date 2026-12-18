@@ -589,7 +589,7 @@ fn parseResponsesRequest(
     out.temperature = request_policy.samplingTemperature(config, req.number("temperature"));
     out.top_p = request_policy.samplingTopP(config, req.number("top_p"));
     out.top_k = request_policy.samplingTopK(config, req.topK());
-    out.min_p = req.minP();
+    out.min_p = request_policy.samplingMinP(config, req.number("min_p"));
     out.frequency_penalty = req.additivePenalty("frequency_penalty");
     out.repeat_penalty = req.repeatPenalty();
     out.presence_penalty = req.additivePenalty("presence_penalty");

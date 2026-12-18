@@ -562,3 +562,71 @@ composite.
   kept whichever file the directory listed last and leaked the other's name. An owner shard that is not on disk
   claims nothing (a partly stale index); without an owner the later file stands and the earlier is released. The
   served MiMo path reads through `mimo_source`, which refuses a duplicate.
+
+## Experimental Mistral 5 dense weights
+
+In `params.json`, `sushi_mistral5_pack` records `format = "mistral5_lossless_v1"`,
+`pack_version = 1`, `trunk_codec` (`fast6_g1` by default or `fast8`),
+`output_codec` (`fast8` by default or `bf16`), `embedding_codec = "fast8"`,
+`expert_format = "mxfp4"`, `prune_mode` (`per_expert` or `per_layer`) and
+`block32_only`. Dense quantization is lossy. Expert UE8M0 scale coding is lossless.
+
+For an eligible trunk or MTP matrix of shape `[N,K]`, let `G = K / 128`.
+Both codecs use `sm64_fwht128_v1` along K. To decode, multiply the signed
+values by their scales, apply the normalized 128-point Walsh-Hadamard
+transform in F32, then apply SplitMix64 signs indexed by the column within
+the row. Signs continue across blocks. Neither codec has a bias tensor.
+
+| Codec | `.weight` | `.scales` |
+|---|---|---|
+| FAST8 (`I8-H128-B128H`) | I8 `[N,K]` in −127…127 | F16 `[G,N]`, contiguous in N |
+| FAST6-G1 (`FAST6-V2-G1-EBCH12-C2K`) | I32 `[N,24*G + 2*ceil(G/4)]` | F32 `[1,N]`, one scale per row |
+
+FAST8 uses 8.125 bits per weight. FAST6-G1 stores 24 little-endian words
+per block, followed after all blocks by G little-endian 16-bit metadata
+values, zero-padded to a multiple of four. Each block starts with 16 words
+of low nibbles and eight words of two-bit fields (high magnitude bit,
+then sign), low lanes first. Metadata bits 0–3 select the E2M2 scale,
+4–10 the linear mask, 11 its inversion and 12–15 the Gold-trace coset
+of eBCH(128,12,56). This costs 6.125 bits per weight plus row padding
+and the F32 row scale.
+
+`output.weight` never uses FAST6-G1. Token embeddings use FAST8 when
+K is a multiple of 128. Other widths for embeddings and trunk matrices
+retain the original dtype. Pixtral vision and adapters, routers, indexer
+`wk` and `weights_proj`, norms, convolutions, biases and vectors retain
+their source precision. Re-encoded BF16 matrices omit their paired F32
+`.qscale_weight`. Dry-run payload totals exclude headers and JSON.
+
+### Mistral 5 resident layout
+
+Without `sushi_mistral5_pack` the loader reads the raw consolidated checkpoint.
+Version 1 uses the codec metadata for eligible matrices, including narrow GDP
+outputs and the MTP head. The loader also accepts BF16 embeddings. It widens
+residual logits and GDP decay vectors to F32 and joins the Q, K and V convolution
+weights in channel order once. Preflight prices these resident slots.
+
+Each `layers.{i}.experts` or `mtp_layers.0.experts` shard ends with U32
+`expert_h[E]` and U64 `offsets[E+1]`. Offsets delimit experts in bytes from
+the start of the shard payload. For height H and latent width L, each expert
+has U8 `w1.weight[H,L/2]` and `w2.weight[L,H/2]`. A zero height becomes a
+neutral 32-row block in memory. Both projections use 16-byte units for
+resident weight offsets. In SIMD decode and small groups, each lane loads
+one aligned `uint4` per row for a 32-weight block. A SIMD group handles
+two rows. At L = 1536, each half of the group takes the last 16 W1 blocks
+of one row. This requires no extra padding in the pack.
+
+For a projection with R rows and C blocks of 32 columns, U8
+`weight_scale.mode[1]` selects the inline UE8M0 decoder.
+
+| Mode | Scale payload |
+|---|---|
+| 0 | U8 `weight_scale[R,C]` |
+| 1 | U8 `.lut[4]` and `.codes[ceil(R*C/4)]` |
+| 2 | U8 `.row_base[R]` and `.codes[R,ceil(C/4)]` |
+
+Modes 1 and 2 pack four two-bit codes per byte, low bits first. Code 3
+uses U32 `.esc_idx` and U8 `.esc_val` with matching lengths. The loader
+checks exact escape coverage in increasing, unpadded expert-local order.
+Empty resident streams bind one dummy element. All offsets, padding and
+dummy elements are included in the mapped weight bill.

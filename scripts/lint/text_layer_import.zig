@@ -11,7 +11,7 @@
 //!     - host-only cache leaf (allows only `src/cache_stats.zig`):
 //!       `segment_cache.zig`
 //!   Rank 1 (pure `src/text/`-only leaves + host prompt-prefix cache):
-//!     - `tokenizer_nfc.zig`, `tokenizer_deepseek.zig`, `json_schema.zig` (pure `src/text/`-only)
+//!     - `tokenizer_nfc.zig`, `tokenizer_deepseek.zig`, `tokenizer_tekken.zig`, `json_schema.zig` (pure `src/text/`-only)
 //!     - `prompt_tok_cache.zig` (host tier)
 //!   Rank 2:
 //!     - `json_grammar.zig` (pure `src/text/`-only leaf)
@@ -56,6 +56,7 @@ const layers = [_]Layer{
     .{ .path = "src/text/segment_cache.zig", .rank = 0, .kind = .segment_cache },
     .{ .path = "src/text/tokenizer_nfc.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/tokenizer_deepseek.zig", .rank = 1, .kind = .text_only },
+    .{ .path = "src/text/tokenizer_tekken.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/json_schema.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/script_ban.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/prompt_tok_cache.zig", .rank = 1, .kind = .host_general },

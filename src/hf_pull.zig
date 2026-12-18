@@ -140,10 +140,18 @@ pub const weights_index_name = "model.safetensors.index.json";
 
 /// The distinct files the pack's weights index names, owned by `arena`; `error.NoIndex` when there is none.
 pub fn indexedFiles(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) error{ NoIndex, InvalidIndex, OutOfMemory }![]const []const u8 {
-    const raw = dir.readFileAlloc(io, weights_index_name, arena, .limited(64 * 1024 * 1024)) catch |err| return switch (err) {
-        error.FileNotFound => error.NoIndex,
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidIndex,
+    const raw = dir.readFileAlloc(io, weights_index_name, arena, .limited(64 * 1024 * 1024)) catch |err| blk: {
+        if (err == error.FileNotFound) {
+            break :blk dir.readFileAlloc(io, "consolidated.safetensors.index.json", arena, .limited(64 * 1024 * 1024)) catch |err2| return switch (err2) {
+                error.FileNotFound => error.NoIndex,
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidIndex,
+            };
+        }
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidIndex,
+        };
     };
     const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return error.InvalidIndex;
     if (doc != .object) return error.InvalidIndex;
