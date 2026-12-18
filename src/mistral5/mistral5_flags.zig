@@ -13,9 +13,9 @@ pub const options = if (shared_option) [_]flags.Option{} else [_]flags.Option{
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --mtp-min-depth", .text = if (shared_option)
-        "                        On Mistral 5, store MTP head KV in FP8.\n"
+        "                        On Mistral 5, MTP head KV uses FP8 by default.\n"
     else
-        "  --mtp-head-kv-quant Store Mistral 5 MTP head KV in FP8.\n" },
+        "  --mtp-head-kv-quant Store Mistral 5 MTP head KV in FP8 (default).\n" },
 };
 
 fn setMtpHeadKvQuant(_: []const u8) bool {

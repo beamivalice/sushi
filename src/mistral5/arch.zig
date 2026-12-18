@@ -141,7 +141,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
             return error.Mistral5UnsupportedMtp;
     }
     config.mistral5 = c;
-    config.mistral5.?.applyRuntimeFlags(trunk.Trunk.mtp_head_kv_quant_flag);
+    config.mistral5.?.applyRuntimeFlags(true);
     config.model_type = model_types[0];
     config.serve_defaults = serveDefaults(@TypeOf(config.serve_defaults));
     config.weight_prefix = "";
@@ -282,9 +282,11 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
     try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
     try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
+    try std.testing.expect(config.mistral5.?.mtp.?.dsa.fp8_kv_cache);
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
     config.stream_mtp_head = true;
+    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v1", cacheLayoutNamespace(&config).?);
     try std.testing.expect(!std.mem.eql(u8, plain, cacheLayoutNamespace(&config).?));
 }
 
