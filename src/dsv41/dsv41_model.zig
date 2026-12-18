@@ -237,7 +237,6 @@ pub const Model = struct {
     gpa: std.mem.Allocator,
     s: S,
     cfg: Config,
-    on_engine: bool,
     lookup_ablation: ?@import("../ablation.zig").Active = null,
     profile_registry: ?*const @import("../ablation.zig").Registry = null,
     adaptive_tp: bool = false,
@@ -348,14 +347,9 @@ pub const Model = struct {
     defer_head: bool = false,
     /// Passes whose logits `finishPass` handed back unevaluated.
     heads_deferred: u64 = 0,
-    /// A decode forward queues layer 0 behind the computation of its token before the host reads it (`extendLazy`);
-    /// off, the token is read first (the tests' oracle).
-    lazy_start: bool = true,
     /// `ownBegin`s open on this model, and whether the engine's scope was open before the first of them.
     own_depth: u32 = 0,
     own_side: mlx.engine.Makers = .{ .was = false },
-    /// Decode forwards that queued layer 0 ahead of their token.
-    lazy_starts: u64 = 0,
     /// Host time the forwards waited on Engram rows, and the decode forwards since the last report.
     engram_wait_ns: u64 = 0,
     engram_forwards: u64 = 0,
@@ -548,7 +542,6 @@ pub const Model = struct {
             .gpa = self.gpa,
             .s = self.s,
             .cfg = &self.cfg,
-            .on_engine = self.on_engine,
             .act = self.act,
             .drop = self.drop,
             .owned = &self.owned,
@@ -586,7 +579,6 @@ pub const Model = struct {
             .act = self.act,
             .qat_on = self.qat_on,
             .fused = self.fused,
-            .on_engine = self.on_engine,
             .attn_f16 = self.attn_f16,
             .attn_nax = self.attn_nax,
             .index_nax = self.index_nax,
@@ -994,14 +986,8 @@ pub const Model = struct {
         self.dropDraftEngramWarm();
     }
 
-    /// Whether this model's forwards (decode, DSpark rounds and prefill chunks of every width) run on the engine of our
-    /// own (`src/tensor`), not on MLX: the side its load decided (`cooler_side`), for its whole life.
-    pub fn onEngine(self: *const Model) bool {
-        return self.on_engine;
-    }
-
-    /// Whether the loaded pack's linears and experts have one arm at every width: no linear runs an MLX quantized
-    /// product (an mxfp8 trunk linear, an mxfp4 expert bank), whose plan follows the row count.
+    /// Whether the loaded pack's linears and experts have one arm at every width: no linear runs a quantized
+    /// product whose plan follows the row count.
     pub fn widthExactLinears(self: *const Model) bool {
         if (self.cfg.expert_dec == null) return false;
         const mlxQuant = struct {
@@ -1060,13 +1046,12 @@ pub const Model = struct {
 /// Builds the model from `weights` (the resident tensors, `source.loadResident`); `dir_path` holds the
 /// Engram tables. The weight map is emptied of every tensor the model takes.
 pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights, dir_path: []const u8, s: S, opts: Opts) !*Model {
-    if (opts.adaptive_tp and (!opts.on_engine or opts.tp_plan != null)) return error.Dsv41AdaptiveRequiresResidentStq;
+    if (opts.adaptive_tp and opts.tp_plan != null) return error.Dsv41AdaptiveRequiresResidentStq;
     const m = try gpa.create(Model);
     m.* = .{
         .gpa = gpa,
         .s = s,
         .cfg = cfg,
-        .on_engine = opts.on_engine,
         .adaptive_tp = opts.adaptive_tp,
         .act = opts.act,
         .qat_on = opts.qat,
@@ -1201,11 +1186,11 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     if (mlx.streamIsGpu(s)) try kernels.probeTopk(s);
     setWideArms(m);
     m.ced_split = c.cedSplit();
-    if (opts.on_engine) _ = try m.ensurePlaceholder();
+    _ = try m.ensurePlaceholder();
     return m;
 }
 
-/// Where the load's weight arrays live: sushi's owned regions or MLX's allocator. Evaluates them.
+/// Where the load's weight arrays live: sushi's owned regions or the engine's pool. Evaluates them.
 pub fn memoryAudit(m: *const Model) !owned_mod.Audit {
     return w_mod.memoryAudit(m.gpa, m.owned.items, if (m.dspark) |*ds| ds else null);
 }
@@ -1214,9 +1199,9 @@ pub fn logMemory(m: *const Model) void {
     w_mod.logMemory(m.gpa, m.owned.items, if (m.dspark) |*ds| ds else null, m.built);
 }
 
-/// Where a request's state is made, copied and viewed: the engine's stream on a load whose forwards run there.
-pub fn stateStream(m: *const Model) S {
-    return if (m.onEngine()) mlx.engine.stream() else m.s;
+/// Where a request's state is made, copied and viewed: Cooler's engine stream.
+pub fn stateStream(_: *const Model) S {
+    return mlx.engine.stream();
 }
 
 /// The last id a made state took (inference thread).
@@ -1535,7 +1520,7 @@ pub const Request = struct {
 
     pub fn residentBytes(self: *const Request) u64 {
         const st = &(self.state orelse return 0);
-        if (st.points != null or (self.model != null and self.model.?.onEngine())) return store_mod.heldBytes(st);
+        if (st.points != null or self.model != null) return store_mod.heldBytes(st);
         return store_mod.stateBytes(st);
     }
 
@@ -1716,7 +1701,7 @@ pub fn liveSlot(m: *Model) !*?State {
 /// between requests so forwards make zero state allocations).
 pub fn reserveFor(m: *Model, reach: usize) !void {
     const st = try ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, stateStream(m));
+    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, reach, stateStream(m));
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
 }
 
@@ -1730,7 +1715,7 @@ pub fn reserveNew(m: *Model, reach: usize) !void {
 pub fn prepareUnboundForward(m: *Model, n: usize) !void {
     const st = try ensureState(m);
     const s = stateStream(m);
-    if (m.onEngine()) try store_mod.ensureFixedOwners(st, &m.cfg, m.act, m.dspark != null, s);
+    try store_mod.ensureFixedOwners(st, &m.cfg, m.act, m.dspark != null, s);
     for (st.layers, 0..) |*ls, li| {
         const r = m.layers[li].ratio;
         if (r == 0) continue;
@@ -1741,14 +1726,14 @@ pub fn prepareUnboundForward(m: *Model, n: usize) !void {
         if (st.offload_rt == null) if (ls.comp) |*rows| {
             if (rows.used + add > rows.cap) {
                 store_mod.shared().store_grows += 1;
-                const cap = rows.pagedCap(cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal), s);
+                const cap = cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal);
                 try rows.growTo(cap, s, true);
             }
         };
         if (ls.idx_k) |*rows| {
             if (rows.used + add > rows.cap) {
                 store_mod.shared().store_grows += 1;
-                const cap = rows.pagedCap(cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal), s);
+                const cap = cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal);
                 try rows.growTo(cap, s, true);
             }
         }
@@ -1765,18 +1750,8 @@ pub fn bindRequest(m: *Model, end: usize, fresh: bool) !void {
     if (fresh) resetState(m);
     const st = try ensureState(m);
     st.bound_fresh = fresh;
-    if (m.onEngine()) {
-        try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, true, end, stateStream(m));
-        if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
-        return;
-    }
-    for (st.layers, 0..) |*ls, li| {
-        const goal: usize = @intCast(m.cfg.storeRows(li, end));
-        // With SSD KV offload `ls.comp`'s buffer is `.none` (rows live in the runtime); binding
-        // it would allocate a buffer the offload path never uses.
-        if (st.offload_rt == null) if (ls.comp) |*rows| try rows.bind(goal, stateStream(m));
-        if (ls.idx_k) |*rows| try rows.bind(goal, stateStream(m));
-    }
+    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, end, stateStream(m));
+    if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
 }
 
 /// Whether the state the model runs was made for the request whose first forward this is (`bindRequest`); the forward
@@ -2055,7 +2030,6 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
 }
 
 pub fn beginSegment(m: *Model, st: *State, ids: []const u32, p0: usize, span: usize, vision: ?VisionRows, joined: bool) !Pass {
-    try flushMain(m, st);
     const gpa = m.gpa;
     const L = ids.len;
 
@@ -2143,18 +2117,18 @@ pub fn writesSelection(m: *const Model, li: usize) bool {
 }
 
 /// Maximum in-flight speculative depth allowed for `m`: `4` on Cooler when `PassFixed` is inactive (all D97
-/// planned loads and `.dry` probes), else `1` (legacy `PassFixed` 2-slot unres ring or MLX fallback).
+/// planned loads and `.dry` probes), else `1` (`PassFixed` 2-slot unres ring).
 pub fn maxSpecDepth(m: *const Model) usize {
-    if (m.activePassFixed() != null or !mlx.engine.isStream(m.s)) return 1;
+    if (m.activePassFixed() != null) return 1;
     return moe_mod.SpecGate.max_spec_depth;
 }
 
 /// Ensures the oldest entry in `ring` has its router picks (`idx`) committed to a GPU CB before waiting on it
 /// or queuing a resident/head pass behind it, so `waitWritten` takes `waitForKeepWarm` instead of draining.
-pub fn ensureFrontSubmitted(m: *const Model, ring: anytype) !void {
+pub fn ensureFrontSubmitted(_: *const Model, ring: anytype) !void {
     const f = ring.frontConst() orelse return;
     if (!f.idx_submitted) {
-        if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
+        try mlx.engine.submit();
         ring.markAllSubmitted();
     }
 }
@@ -3213,38 +3187,24 @@ pub fn swapPassRings(st: *State, lp: *const Loop, q: usize) void {
 /// Copies the `n` newly written KV rows at positions `[p0, p0 + n)` from active core pass `exited_q`
 /// (currently swapped into `st.layers[core_start..core_end]`) into every skipped pass `q2 > exited_q`
 /// (`st.extra_rings[(q2 - 1) * core_len .. q2 * core_len]`), keeping all pass rings 100% position-aligned.
-/// On MLX fallback (`!mlx.engine.isStream(s)`), submits updated skipped-pass rings via `w_mod.submitAll`
-/// so lazy `slice_update` chains do not accumulate or break buffer donation across consecutive early exits.
 pub fn syncSkippedPassRings(st: *State, lp: *const Loop, exited_q: usize, p0: usize, n: usize, s: S) !void {
     if (n == 0 or exited_q + 1 >= lp.depth) return;
     const cs: usize = lp.meta.core_start;
     const core_len: usize = lp.meta.coreLen();
-    const flush_mlx = !mlx.engine.isStream(s);
-    var pending: [64]A = undefined;
-    var n_pending: usize = 0;
     var q2: usize = exited_q + 1;
     while (q2 < lp.depth) : (q2 += 1) {
         const base_extra = (q2 - 1) * core_len;
         for (0..core_len) |j| {
             const dst = &st.extra_rings[base_extra + j].win;
             try dst.copyRowsFrom(&st.layers[cs + j].win, p0, n, s);
-            if (flush_mlx) {
-                pending[n_pending] = dst.buf.array;
-                n_pending += 1;
-                if (n_pending == pending.len) {
-                    try w_mod.submitAll(pending[0..n_pending]);
-                    n_pending = 0;
-                }
-            }
         }
     }
-    if (n_pending > 0) try w_mod.submitAll(pending[0..n_pending]);
 }
 
 /// Stores `x` into `lp.early_exit_prev_x` (fixed Cooler owner, lazily allocated in `widePhase` if null)
 /// and returns a zero-copy view reshaped to `x`'s exact shape.
 pub fn storeEarlyExitPrev(lp: *Loop, x: A, x_cap: c_int, s: S) !A {
-    if (lp.early_exit_prev_x == null and mlx.engine.isStream(s)) {
+    if (lp.early_exit_prev_x == null) {
         const wide = mlx.engine.widePhase();
         defer wide.end();
         return store_mod.storeFixed(&lp.early_exit_prev_x, x, x_cap, s);
@@ -3601,18 +3561,13 @@ pub fn takeEngram(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, n: usize
         return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
     }
     if (pf.shard_exchange != null) {
-        if (mlx.engine.isStream(m.s)) {
-            const rows = try pf.exchangeInput(p.p0, ei, 0);
-            defer rows.deinit(m.gpa);
-            return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
-        }
-        const raw = try pf.exchangeSharded(p.p0, ei, 0);
-        defer raw.deinit(m.gpa);
-        return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
+        const rows = try pf.exchangeInput(p.p0, ei, 0);
+        defer rows.deinit(m.gpa);
+        return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
     }
     // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
     // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
-    if (mlx.engine.isStream(m.s) and !pf.isReady(p.p0, ei, 0)) try mlx.engine.submit();
+    if (!pf.isReady(p.p0, ei, 0)) try mlx.engine.submit();
     const raw = try pf.take(p.p0, ei, 0);
     defer raw.deinit(m.gpa);
     return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
@@ -3916,8 +3871,6 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
     if (p.engram_local_tokens != 0) {
         if (ectx.engram_shard) |*sp| sp.rows_local = true else return error.TpLost;
     }
-    const on_engine = mlx.engine.isStream(m.s);
-
     var mb_a = try Micro.init(m, p, 0, half);
     defer mb_a.deinit(gpa);
     var mb_b = try Micro.init(m, p, half, L - half);
@@ -3927,7 +3880,7 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
     defer if (pend_a) |*f| f.deinit();
     var pend_b: ?Flight = null;
     defer if (pend_b) |*f| f.deinit();
-    const defer_expand = on_engine and !m.sync_layers;
+    const defer_expand = !m.sync_layers;
 
     for (0..end_layer) |li| {
         mb_a.sh.visit = li;
@@ -4015,7 +3968,7 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
         p.x = nx;
         p.cpre = npre;
     }
-    if (!on_engine or m.sync_layers) try evalAll(&.{ p.x, p.cpre });
+    if (m.sync_layers) try evalAll(&.{ p.x, p.cpre });
 }
 
 fn landPend(m: *const Model, mb: *Micro, pend: *?Flight, active: ?@import("../ablation.zig").Active) !void {
@@ -4353,7 +4306,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
     }
 
     const cb_stride = p.spec_gate.cbStride(max_depth);
-    const ride_cb = moe_mod.shouldRideSpecCB(mlx.engine.isStream(m.s), cb_stride, p.spec_ring.cb_batch_pos, canNextSpecSolo(m, p, li));
+    const ride_cb = moe_mod.shouldRideSpecCB(cb_stride, p.spec_ring.cb_batch_pos, canNextSpecSolo(m, p, li));
 
     var undo: ?w_mod.Undo = null;
     var use_fixed_undo = false;
@@ -4435,7 +4388,7 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
                     break :blk try e.table.dequantAs(raw, mine.len, m.act, m.s);
                 }
                 // Hand off the open GPU pass before reading Engram table rows from SSD so GPU work overlaps disk I/O.
-                if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
+                try mlx.engine.submit();
                 break :blk try e.table.gatherAs(gpa, mine, m.act, m.s); // [L * cols, head_dim]
             };
             if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS and pf.engram_rows[ei] != null) {
@@ -4578,7 +4531,7 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         if (w_mod.shared().width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
         const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
         const can_defer = tp.on() and m.loop == null and li + 1 < m.cfg.layers and !p.sh.spec_on and L >= 2 and L <= NARROW_ROWS and m.activePassFixed() == null and
-            mlx.engine.isStream(m.s) and !piped and !wait and m.trace == null and m.tap == null and w_mod.shared().width_probe == null and
+            !piped and !wait and m.trace == null and m.tap == null and w_mod.shared().width_probe == null and
             prof(m, L) == null and p.img.ctx == null and m.cfg.engram.layerAt(li + 1) == null and
             !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
             m.fused and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult and dim(p.x, 2) % 32 == 0 and
@@ -4626,22 +4579,21 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         return .{ .unres = new_unres, .committed = true };
     }
     // Streamed runs retain their core boundaries. TP already submits at both reductions.
-    const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
     const core_end = activeLoopCoreEnd(m);
-    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else residentRidesCB(m.cfg.layers, li, L)) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else residentRidesCB(m.cfg.layers, li, L)) and moe_mod.residentLayer(mctx, li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }
     // On Cooler, skip the redundant trailing `asyncEval` when either:
     // - `queueOpaque` already submitted `idx + pred` (`early_submitted`), so MoE(li) coalesces directly into
     //   Undo(li+1) + Attn(li+1) + Router(li+1), OR
     // - this speculative layer rides an open multi-layer CB (`spec_ride_cb`).
-    if (on_engine) if (new_unres) |u| {
+    if (new_unres) |u| {
         if (u.early_submitted or p.sh.spec_ride_cb) {
             try w_mod.settleEngineArrays(ev.items);
             return .{ .unres = new_unres, .committed = u.early_submitted };
         }
-    };
+    }
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try w_mod.asyncEval(vec);
@@ -4690,12 +4642,8 @@ pub fn advancePass(m: *Model, p: *Pass) !void {
             // Read only by `finishVerify`'s lazy commit, from targets the layers already evaluated.
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = none;
-            if (m.onEngine()) {
-                try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, msc.s);
-                v.mh = try store_mod.headRows(p.st.verify_mh.?, L, msc.s);
-            } else {
-                v.mh = msc.out(main_rows);
-            }
+            try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, msc.s);
+            v.mh = try store_mod.headRows(p.st.verify_mh.?, L, msc.s);
         } else try commitMain(&msc, m, p.st, main_rows, p.p0, if (L > exl3.kernels.DECODE_ROWS_MAX) .wait else .lazy);
     }
 }
@@ -4900,9 +4848,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
     }
     if (p.engram_pf) |pf| {
         if (pf.shard_exchange != null) {
-            if (mlx.engine.isStream(m.s)) {
-                for (m.engrams, 0..) |_, ei| p.engram_inputs[ei] = try pf.exchangeInput(p.p0, ei, 0);
-            } else try pf.exchangeChunk(p.p0);
+            for (m.engrams, 0..) |_, ei| p.engram_inputs[ei] = try pf.exchangeInput(p.p0, ei, 0);
         }
         if (pf.finished()) aheadEngram(m, p) catch {};
     }
@@ -5083,7 +5029,6 @@ pub fn commitMain(sc: *Scope, m: *Model, st: *State, rows: A, p0: usize, how: Co
         }
         try ring.write(try mla.windowRow(sc, actx, ly, kv_proj, m.rope_plain.freqs, pos), base_p0, sc.s);
     }
-    st.main_lazy = how == .lazy and !mlx.engine.isStream(sc.s);
     if (how == .lazy) return;
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(sc.a);
@@ -5091,19 +5036,6 @@ pub fn commitMain(sc: *Scope, m: *Model, st: *State, rows: A, p0: usize, how: Co
     const t0 = w_mod.readStart();
     defer w_mod.readDone(.state, t0);
     try evalAll(ev.items);
-}
-
-/// Submits the commit a step left lazy, so the GPU runs it while the host builds the next pass.
-pub fn flushMain(m: *const Model, st: *State) !void {
-    if (!st.main_lazy) return;
-    st.main_lazy = false;
-    if (mlx.engine.isStream(m.s)) return;
-    var bufs: [cfg_mod.max_targets]A = undefined;
-    if (st.ds.len > bufs.len) return error.Dsv41NoDspark;
-    for (st.ds, bufs[0..st.ds.len]) |r, *b| b.* = r.buf.array;
-    const vec = mlx.mlx_vector_array_new_data(&bufs, st.ds.len);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try w_mod.asyncEval(vec);
 }
 
 /// The DSpark stages over one window's stored main rows `main_rows` `[T, targets * dim]`, for the converter's

@@ -152,12 +152,11 @@ pub const Stq = struct {
         const in = sh[sh.len - 1];
         const dt = mlx.mlx_array_dtype(x);
         const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
-        const on_engine = mlx.engine.isStream(sc.s);
-        const x2 = if (on_engine and sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
+        const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
         // The geo pins bf16 launches.
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = sc.rows }) else null;
         const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
-        if (on_engine and sh.len == 2 and mlx.mlx_array_dtype(y) == dt) return y;
+        if (sh.len == 2 and mlx.mlx_array_dtype(y) == dt) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);
         shape[sh.len - 1] = @intCast(self.outDim());
@@ -171,13 +170,12 @@ pub const Stq = struct {
         const in = sh[sh.len - 1];
         const dt = mlx.mlx_array_dtype(x);
         const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
-        const on_engine = mlx.engine.isStream(sc.s);
-        const x2 = if (on_engine and sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
+        const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
         var rmode = sc.rows;
         rmode.out_f32 = true;
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = rmode }) else null;
         const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
-        if (on_engine and sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
+        if (sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);
         shape[sh.len - 1] = @intCast(self.outDim());
@@ -875,8 +873,8 @@ pub const Opts = struct {
     dspark: bool = false,
     /// `--drop-expert`: the backbone routers never pick these. Read while the layers load.
     drop: ?*const expert_usage.Drop = null,
-    /// The side the load decided (`cooler_side`): the engine of our own for its whole life.
-    on_engine: bool = false,
+    /// Retained for external callers (`src/bento/dsv41.zig`); dsv41 always runs on Sushi Cooler.
+    on_engine: bool = true,
     /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
     tp_plan: ?tp.SlicePlan = null,
     adaptive_tp: bool = false,
@@ -1323,7 +1321,7 @@ pub const Undo = struct {
                 .head_dim = hd,
             };
         }
-        if (!use_fixed_slot and mlx.engine.isStream(s)) {
+        if (!use_fixed_slot) {
             const win_saved = rows > 1;
             var win_copy = none;
             errdefer freeHandle(&win_copy);
@@ -1860,7 +1858,7 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
         const hw = kernels.HcWeights{ .fn_w = hc.fn_w, .scale = hc.scale, .base = hc.base };
         const rows = dim(x, 0);
         const joined_fast = sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS;
-        if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and
+        if (kernels.hcStageFastFits(x, hw) and
             ((rows <= NARROW_ROWS and (ex == null or kernels.hcExpandProbed())) or joined_fast))
         {
             if (ex) |e| {
@@ -1881,7 +1879,7 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
             return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
         }
         const sp = if (ex) |e| try e.prev.split(sc, c) else null;
-        if (hc_mix_nax and kernels.hcFastOn() and kernels.hcPreNaxFits(x, norm_w, hw) and (!mlx.engine.isStream(sc.s) or kernels.hcPreNaxReady(ex != null, c.hc_iters))) {
+        if (hc_mix_nax and kernels.hcFastOn() and kernels.hcPreNaxFits(x, norm_w, hw) and kernels.hcPreNaxReady(ex != null, c.hc_iters)) {
             const out = if (ex) |e|
                 try kernels.hcPreExNax(sc, x, e.y, sp.?.post, sp.?.comb, sp.?.pre, norm_w, hw, c.hc_iters, eps)
             else
@@ -1906,7 +1904,6 @@ pub const LoadCtx = struct {
     gpa: std.mem.Allocator,
     s: S,
     cfg: *const Config,
-    on_engine: bool,
     act: mlx.mlx_dtype,
     drop: ?*const expert_usage.Drop,
     owned: *std.ArrayList(A),
@@ -1955,11 +1952,9 @@ pub const LoadCtx = struct {
     /// `x` cast to `dt` and staged for eval, owned by the model. Same-dtype tensors share their handle with zero copy;
     /// a bf16 tensor widened to f32 is built in an owned region.
     pub fn ownCast(self: *LoadCtx, x: A, dt: mlx.mlx_dtype) !A {
-        if (mlx.mlx_array_dtype(x) == dt and (!self.on_engine or mlx.engine.isOurs(x))) {
+        if (mlx.mlx_array_dtype(x) == dt and mlx.engine.isOurs(x)) {
             var made = mlx.mlx_array_new();
-            const o = try self.res(mlx.mlx_array_set(&made, x), &made);
-            if (!self.on_engine) try self.stageEval(o);
-            return o;
+            return self.res(mlx.mlx_array_set(&made, x), &made);
         }
         if (dt == .float32) if (try owned_mod.widenF32(x)) |wide| {
             self.built.widened += mlx.mlx_array_size(wide) * 4;
@@ -2538,7 +2533,7 @@ pub fn sharedApplyF32Out(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.De
 pub fn tempCast(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
     const x = try getW(w, name);
     defer source.drop(w, name);
-    if (mlx.mlx_array_dtype(x) == dt and (!lc.on_engine or mlx.engine.isOurs(x))) {
+    if (mlx.mlx_array_dtype(x) == dt and mlx.engine.isOurs(x)) {
         var made = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(made);
         try mlx.check(mlx.mlx_array_set(&made, x));

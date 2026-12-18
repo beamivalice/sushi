@@ -865,7 +865,6 @@ test "dsv41 DSpark: a one-row verify round opens no verify and leaves the rings 
         defer _ = mlx.mlx_array_free(got);
         const st = try ensureState(one);
         try testing.expect(st.verify == null);
-        try testing.expect(st.main_lazy);
         try finishVerify(one, 0);
         try testing.expectEqual(P + i + 1, st.n);
         t = argmaxRow(try sc_mod.hostF32(got));
@@ -981,7 +980,7 @@ test "dsv41 DSpark bills: the load's resident bytes and the state's windows are 
     defer with.deinit();
     const without = try tinyModel(dir, .{ .act = .bfloat16 }, cpu);
     defer without.deinit();
-    try testing.expectEqual(try source.dsparkBytes(io, testing.allocator, dir, false), dsparkHeldBytes(with));
+    try testing.expectEqual(try source.dsparkBytes(io, testing.allocator, dir), dsparkHeldBytes(with));
     try testing.expect(source.shipsDspark(io, testing.allocator, dir));
 
     var st_with = try newState(with);
@@ -2021,9 +2020,6 @@ test "dsv41 hc mix NAX arm: a load keeps it where the stream fits and its trial 
 test "dsv41 NAX trials on the engine's stream: the release shapes pass with nothing asked of MLX, and a trial that cannot run is an error, never a declined arm" {
     try mlx.requireGpu();
     if (!mlx.engine.matrixUnits() or !kernels.attnNaxFits(64, 512) or !kernels.indexNaxFits(.fp4_ue8m0, 32, 32, 128)) return error.SkipZigTest;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     // As a load that is the engine's runs them.
     mlx.engine.hold();
@@ -2035,11 +2031,6 @@ test "dsv41 NAX trials on the engine's stream: the release shapes pass with noth
     try testing.expect(try kernels.hcMixNaxTrial(testing.allocator, s, 4, 5120, kernels.hc_mix_nax_bar));
     try testing.expect(!try kernels.hcMixNaxTrial(testing.allocator, s, 4, 5120, 0));
     try testing.expectEqual(calls, mlx.engine.mlxCalls());
-
-    // A trial that meets an MLX stream there: the refusal comes back, the arm is not declined.
-    const had = mlx.errorPending();
-    try expectError(error.MlxError, kernels.attnNaxTrial(testing.allocator, mlx.gpuStream(), 64, 512, 64, 8, kernels.attn_nax_bar));
-    mlx.dropLatchedErrorUnless(had);
 }
 
 test "dsv41 index NAX trial: the release shape passes it, and a model whose index heads the kernel does not serve keeps the scalar kernel" {
@@ -2098,9 +2089,6 @@ test "dsv41 draftBatch: NAX dsparkAttention and batched Markov match solo NAX dr
     const dir = try epiFixtureDir();
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -3031,7 +3019,6 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
         .gpa = testing.allocator,
         .s = sc.s,
         .cfg = .{ .eps = 1e-6 },
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = true,
         .embed = .{ .w = none },
@@ -3140,11 +3127,8 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
     try mlx.requireGpu();
     const dir = try epiFixtureDir();
     const core = @import("../tensor/core.zig");
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
-    const m = try tinyModel(dir, .{ .on_engine = true, .experts = false }, s);
+    const m = try tinyModel(dir, .{ .experts = false }, s);
     defer m.deinit();
     var st = try newState(m);
     defer st.deinit();
@@ -3178,11 +3162,8 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
 test "dsv41 grouped prefill heads reach the projection without a span join" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
-    const m = try tinyModel(try epiFixtureDir(), .{ .on_engine = true, .experts = false }, s);
+    const m = try tinyModel(try epiFixtureDir(), .{ .experts = false }, s);
     defer m.deinit();
     m.attn_epilogue = true;
     var sc = Scope.plain(testing.allocator, s);
@@ -3476,9 +3457,6 @@ test "dsv41 fused normedRing and linearRope match ropeKvRing bit-for-bit at r=1 
 
 test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on Cooler (folded and split-K)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -3618,9 +3596,6 @@ test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on 
 
 test "dsv41 fused normedRing in-place matches out-of-place bit-for-bit and CoWs shared rings on Cooler" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -3812,7 +3787,6 @@ test "dsv41 initEngram: mid-loop failure unwinds without double-free or uninitia
                 .compressed_vocab = 4,
             },
         },
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -3894,7 +3868,6 @@ test "dsv41 initDspark: head layout mismatch unwinds without double-freeing bank
             .n_mtp = 1,
             .dspark = .{ .block = 2, .experts = 2, .top_k = 1, .rank = 16 },
         },
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -3919,7 +3892,6 @@ test "dsv41 InitBatch: O(1) disown and unstage preserve swap-remove index integr
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{},
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -3979,7 +3951,6 @@ test "dsv41 abortVerifyReq drains pipelined layers and falls back to resetState 
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4 },
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -4030,7 +4001,6 @@ test "dsv41 finishVerifyJoined preserves verify snapshots on error for caller ab
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 2, .eps = 1e-6 },
-        .on_engine = false,
         .serves_rows = true,
         .act = .float32,
         .qat_on = false,
@@ -4112,7 +4082,6 @@ test "dsv41 Request.dropState clears pipeDrain error latch on drain_fault and fa
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 2, .eps = 1e-6 },
-        .on_engine = false,
         .serves_rows = true,
         .act = .float32,
         .qat_on = false,
@@ -4171,7 +4140,6 @@ test "dsv41 draftBatch with skip_head initializes all out_drafts safely for dein
             .eps = 1e-6,
             .dspark = .{ .block = 4, .noise_id = 1 },
         },
-        .on_engine = false,
         .serves_rows = true,
         .skip_head = true,
         .act = .float32,
@@ -4221,10 +4189,6 @@ test "dsv41 draftMeasured and draftBatch early-return on TP follower after shard
     const tp = @import("../tp.zig");
     try mlx.requireGpu();
 
-    const was_eng = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
-    mlx.engine.enabled = true;
-
     const saved_rank = tp.shared().rank;
     const saved_size = tp.shared().size;
     const saved_planned = tp.shared().planned_size;
@@ -4269,7 +4233,6 @@ test "dsv41 draftMeasured and draftBatch early-return on TP follower after shard
             .eps = 1e-6,
             .dspark = .{ .block = 4, .noise_id = 1 },
         },
-        .on_engine = true,
         .serves_rows = true,
         .skip_head = false,
         .head_plan = head_plan,
@@ -4346,10 +4309,6 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
     const tp = @import("../tp.zig");
     try mlx.requireGpu();
 
-    const was_eng = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
-    mlx.engine.enabled = true;
-
     const saved_rank = tp.shared().rank;
     const saved_size = tp.shared().size;
     const saved_planned = tp.shared().planned_size;
@@ -4422,7 +4381,6 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
             .eps = 1e-6,
             .dspark = .{ .block = 4, .noise_id = 1, .rank = @intCast(rank_sz) },
         },
-        .on_engine = true,
         .fused = true,
         .serves_rows = true,
         .skip_head = false,
@@ -4504,9 +4462,6 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
 
 test "dsv41 sharedApply frees trailing output handles when Scope.keep hits OOM" {
     try mlx.requireGpu();
-    const was_eng = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
-    mlx.engine.enabled = true;
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -4564,9 +4519,6 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
     const core = @import("../tensor/core.zig");
     const dsv41_warm = @import("dsv41_warm.zig");
     try mlx.requireGpu();
-    const was_eng = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
-    mlx.engine.enabled = true;
     const cpu_s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu_s);
 
@@ -4590,7 +4542,6 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
         .gpa = fail.allocator(),
         .s = cpu_s,
         .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 4, .hc_mult = 2, .vocab = 8, .max_pos = 64, .eps = 1e-6 },
-        .on_engine = true,
         .serves_rows = false,
         .act = .float32,
         .qat_on = false,
@@ -4616,7 +4567,7 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
         const es = mlx.engine.stream();
         const scope = mlx.engine.enter(es);
         defer scope.end();
-        const tm = try tinyModel(dir, .{ .on_engine = true }, es);
+        const tm = try tinyModel(dir, .{}, es);
         defer tm.deinit();
         tm.serves_rows = true;
         var r0: Request = .{ .model = tm };
@@ -4666,9 +4617,6 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
 
 test "issue #483: dsv41 Request.reset frees logits_fixed and pick_fixed so idle slots hold zero off-ledger bytes" {
     try mlx.requireGpu();
-    const was_en = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_en);
 
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -4680,7 +4628,6 @@ test "issue #483: dsv41 Request.reset frees logits_fixed and pick_fixed so idle 
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 4, .hc_mult = 2, .vocab = 4096, .max_pos = 64, .eps = 1e-6 },
-        .on_engine = true,
         .serves_rows = false,
         .act = .float32,
         .qat_on = false,
@@ -4762,7 +4709,6 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
                 .gpa = testing.allocator,
                 .cfg = c,
                 .s = st,
-                .on_engine = false,
                 .act = .bfloat16,
                 .drop = null,
                 .owned = owned,
@@ -4889,7 +4835,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
             .o_lora = 32,
             .moe_inter = 32,
         };
-        try expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false, .on_engine = false }));
+        try testing.expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false }));
     }
 
     // 5. initDspark: rank-1 confidence_head.proj.weight / markov_head.embed.weight return Dsv41WeightLayout.

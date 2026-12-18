@@ -87,9 +87,6 @@ fn encodePoolRef(a: std.mem.Allocator, t: *dsv41_vision.Dsv41Vision, pixels: []c
 test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks closed pool nothing, and checks canaries" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
 
     const vis: cfg_mod.Vision = .{
         .layers = 2,
@@ -192,9 +189,6 @@ test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks close
 test "dsv41 encode plan: ask past measured wide region is refused with WideFull" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
 
     const vis: cfg_mod.Vision = .{
         .layers = 2,
@@ -247,9 +241,6 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
 test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease cleanly" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
     const expert_stream = @import("../expert_stream.zig");
 
     const vis: cfg_mod.Vision = .{

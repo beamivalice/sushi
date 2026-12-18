@@ -45,17 +45,18 @@ pub fn warmKernels(m: *Model) !void {
 /// True when a Cooler D97 planned load (`plans != null`) can dry-discover Metal PSOs
 /// under `core.dry_makes = true` instead of executing real GPU forwards.
 pub fn canDryWarm(m: *const Model) bool {
-    return plan_api.dryWarmEligibleNow(m.onEngine(), m.plans != null, tp.on());
+    return plan_api.dryWarmEligibleNow(true, m.plans != null, tp.on());
 }
 
-/// What a warm runs: everything, or only the forwards on MLX, when the engine's pipelines come from a manifest.
+/// What a warm runs: everything, or `.mlx` (no-op on Cooler-only loads when the engine's pipelines came from a manifest).
 pub const WarmScope = enum { all, mlx };
 
 pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
+    if (scope == .mlx) return;
     dsv41_model.resetState(m);
     defer dsv41_model.resetState(m);
     defer if (m.loop) |lp| lp.resetEarlyExitStats();
-    if (m.loop) |lp| if (scope == .all or !m.onEngine()) {
+    if (m.loop) |lp| {
         const s = dsv41_model.stateStream(m);
         try loop_ops.warmLoopPipelines(s, m.act);
         if (lp.earlyExitActive()) {
@@ -72,23 +73,15 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
                 _ = try dsv41_model.convergedRows(a, b, lp.early_exit_cos, s);
             }
         }
-    };
-    if (scope == .all or !m.onEngine()) try warmOwnGreedyHead(m);
+    }
+    try warmOwnGreedyHead(m);
     var ids: [exl3.kernels.DECODE_ROWS_MAX]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % m.cfg.vocab);
-    if (scope == .all and canDryWarm(m)) {
+    if (canDryWarm(m)) {
         try warmEngineDry(m, ids[0]);
         return;
     }
-    // With decode on the engine, MLX runs no forward, so only the engine's decode widths are warmed.
-    if (!m.onEngine()) {
-        // The first steps hold one compressed row a layer: an input under 8 elements binds as another library.
-        for ([_]usize{ 1, 1, 2 }) |w| try warmRun(try dsv41_model.extend(m, ids[0..w], .last));
-        for (1..ids.len + 1) |w| try warmRun(try dsv41_model.extend(m, ids[0..w], .last));
-        // A round of one row is the plain step between drafted rounds: it takes the rows' arm of the trunk linears, which
-        // a one-row forward outside a round does not. A copy round is wider than the block, up to the ring's slack.
-        if (m.dspark != null) for (1..cfg_mod.ring_slack + 1) |w| try warmRound(m, ids[0], w);
-    } else if (scope == .all) try warmOwn(m, ids[0], .both);
+    try warmOwn(m, ids[0], .both);
     // The prefill path: a chunk past the window runs CED and its 256 rows fill 8 GEMM windows (an input of 8 binds as a
     // device array), a narrower chunk runs every layer over 2 windows; at the context they leave a decode step's rows
     // span two attention splits.
@@ -106,10 +99,6 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
             wide[n - 1] = bos;
         }
     }
-    // Where prefill is the engine's, MLX runs no forward at all: with the engine's pipelines read from a manifest there
-    // is nothing left to warm, and without one these chunks run on the engine and leave the state its other warms
-    // start from.
-    if (m.onEngine() and scope == .mlx) return;
     // The last is the held-back span a prompt's last forward runs (`prefill_plan.ssmSnapshotBackoff` + its last token).
     const bm64: usize = if (m.cfg.trunk_dec == null and n >= 64) 64 else 0;
     const wide_ws = [_]usize{ n, bm64, n / 6, @import("../prefill_plan.zig").SSM_SNAPSHOT_BACKOFF + 1 };
@@ -126,34 +115,25 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
                 }
             }
             if (dup) continue;
-            const was = if (m.onEngine()) dsv41_model.ownBegin(m) else m.s;
+            const was = dsv41_model.ownBegin(m);
             const chunk = blk: {
-                defer if (m.onEngine()) dsv41_model.ownEnd(m, was);
+                defer dsv41_model.ownEnd(m, was);
                 try warmBudget(m, w);
                 break :blk try dsv41_model.extend(m, wide[0..w], .last);
             };
             try warmRun(chunk);
         }
     }
-    if (!m.onEngine() and m.cfg.trunk_dec == null) {
-        try @import("../fp8_int8_nax.zig").warmMlxKernels(m.s, .{ .dtype = m.act, .mxfp8_dense = true });
-    }
-    if (!m.onEngine()) {
-        for ([_]usize{ 1, 6 }) |w| try warmRun(try dsv41_model.extend(m, ids[0..w], .last));
-        if (m.dspark != null) try warmRound(m, ids[0], m.cfg.dspark.block + 1);
-    }
     // The engine's kernels have one signature each, so the widths it ran above are not other pipelines here.
-    if (m.onEngine() and scope == .all) {
-        try warmOwnFills(m, ids[0]);
-        try warmOwnBlocks(m, ids[0]);
-        try warmOwnLong(m, ids[0]);
-        try warmOwnCapture(m);
-        try warmOwnImages(m);
-        try warmOwnStream(m);
-        try warmOwnSpPicks(m);
-        try warmOwnLoopWindow(m, ids[0]);
-        try warmOwnRows(m, ids[0]);
-    }
+    try warmOwnFills(m, ids[0]);
+    try warmOwnBlocks(m, ids[0]);
+    try warmOwnLong(m, ids[0]);
+    try warmOwnCapture(m);
+    try warmOwnImages(m);
+    try warmOwnStream(m);
+    try warmOwnSpPicks(m);
+    try warmOwnLoopWindow(m, ids[0]);
+    try warmOwnRows(m, ids[0]);
 }
 
 fn runDryStage(m: *Model, stage: *plan_api.DryStage, ctx: anytype, comptime body: anytype) !void {
@@ -637,10 +617,10 @@ fn warmOwnBlocks(m: *Model, t1: u32) !void {
     const ctx = try m.gpa.alloc(u32, rows);
     defer m.gpa.free(ctx);
     for (ctx, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % c.vocab);
-    // The context is a prefill chunk: the engine's where prefill is, as in a request.
-    const was = if (m.onEngine()) dsv41_model.ownBegin(m) else m.s;
+    // The context is a prefill chunk on the engine, as in a request.
+    const was = dsv41_model.ownBegin(m);
     const chunk = blk: {
-        defer if (m.onEngine()) dsv41_model.ownEnd(m, was);
+        defer dsv41_model.ownEnd(m, was);
         try warmBudget(m, rows);
         break :blk try dsv41_model.extend(m, ctx, .last);
     };
@@ -654,7 +634,6 @@ fn warmOwnBlocks(m: *Model, t1: u32) !void {
 /// and, as `warmOwnBlocks`, fewer blocks kept: neither count is a kernel's template value.
 fn warmOwnStream(m: *Model) !void {
     const c = &m.cfg;
-    if (!m.onEngine()) return;
     const tile = mla.indexStreamTileMin(c, m.act);
     var r_min: usize = std.math.maxInt(usize);
     var r_max: usize = 0;
@@ -692,7 +671,7 @@ fn warmOwnStream(m: *Model) !void {
 /// context the load can build), so the transpose-and-reshape runs here once on picks of its own.
 fn warmOwnSpPicks(m: *Model) !void {
     const k: usize = m.cfg.index_topk;
-    if (k == 0 or !m.onEngine()) return;
+    if (k == 0) return;
     const was = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, was);
     var sc = m.scope();
@@ -716,7 +695,7 @@ fn warmOwnSpPicks(m: *Model) !void {
 /// context (`4096`/`8192` vs ~2k warm context), preventing late pipeline compiles after pool seal.
 fn warmOwnLoopWindow(m: *Model, t1: u32) !void {
     const lp = m.loop orelse return;
-    if (!m.onEngine() or lp.depth < 2 or lp.ring_window <= m.cfg.window) return;
+    if (lp.depth < 2 or lp.ring_window <= m.cfg.window) return;
     const c = &m.cfg;
     const saved_rw = lp.ring_window;
     defer lp.ring_window = saved_rw;
@@ -785,8 +764,8 @@ fn warmOwnLoopWindow(m: *Model, t1: u32) !void {
 /// and Adaptive TP4 dry-probes with `use_suppress == false`.
 pub fn warmOwnGreedyHead(m: *Model) !void {
     if (!(m.vocabSharded() or m.adaptive_tp)) return;
-    const was = if (m.onEngine()) dsv41_model.ownBegin(m) else m.s;
-    defer if (m.onEngine()) dsv41_model.ownEnd(m, was);
+    const was = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, was);
     if (!mlx.streamIsGpu(m.s)) return;
     var sc = m.scope();
     defer sc.deinit();
@@ -874,7 +853,7 @@ fn warmRound(m: *Model, t1: u32, w: usize) !void {
 /// load without the image bias takes no image and warms nothing.
 pub fn warmOwnImages(m: *Model) !void {
     const c = &m.cfg;
-    if (!m.onEngine() or c.image_token_id == 0) return;
+    if (c.image_token_id == 0) return;
     for (m.layers[0..c.layers]) |*ly| if (ly.gate_bias_vl.ctx == null) return;
     dsv41_model.resetState(m);
     defer dsv41_model.resetState(m);
@@ -897,9 +876,8 @@ pub fn warmOwnImages(m: *Model) !void {
 
 /// While the load's warm runs, the engine budget a request's forward of `rows` at the state's position has.
 pub fn warmBudget(m: *const Model, rows: usize) !void {
-    if (!m.onEngine()) return;
     const at = if (try dsv41_model.currentState(m)) |st| st.n else 0;
-    dsv41_borrow.enterWarmMlx(rows, at + rows, &m.cfg, m.onEngine());
+    dsv41_borrow.enterWarmMlx(rows, at + rows, &m.cfg, true);
 }
 
 fn warmRun(logits: A) !void {

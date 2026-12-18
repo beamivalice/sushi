@@ -4,7 +4,6 @@
 //! written behind a DSpark round.
 const std = @import("std");
 const testTrunk = @import("../test_support.zig").testTrunk;
-const arch_handle = @import("../arch/handle.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const transformer = @import("../trunk.zig");
@@ -52,7 +51,7 @@ pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
         .experts = if (c) |d| d.experts else 0,
         .top_k = if (c) |d| d.top_k else 0,
         .cache_slots = config.expert_cache_slots,
-        .on_engine = @import("../cooler_side.zig").onEngine(config),
+        .on_engine = true,
         .width_exact = if (c) |d| d.widthExactLayout() else true,
         .width_exact_why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows",
         .resident_note = "steps run the exact arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn",
@@ -79,7 +78,6 @@ pub fn batches(config: *const ModelConfig) bool {
 
 pub fn allowsHostedNarrow(slot: *const sched.SlotConstView) bool {
     const xfm = slot.model.trunk orelse return false;
-    if (!arch_handle.onEngine(arch_handle.handleOf(xfm), slot.model.config)) return true;
     const m = dsv41_state.modelOf(xfm) orelse return false;
     const p = m.plans orelse return false;
     return group_sched.allowsHostedNarrow(slot, p.host.narrow_arena != null, true, dsv41_plan.groupPlanned(m), dsv41_plan.groupVerifyMax(m));
@@ -626,7 +624,7 @@ const GroupTraits = struct {
         const planned = dsv41_plan.groupPlanned(m);
         const copy_arm = Rounds.Hooks.copyArm(xfm);
         const layout_exact = copy_arm != null;
-        const stream_exact = mlx.engine.isStream(xfm.outStream()) and layout_exact;
+        const stream_exact = layout_exact;
 
         var copy_draft_lens: [max_rows]usize = undefined;
         var n_copy: usize = 0;
@@ -1164,16 +1162,14 @@ pub fn releaseParked(entry: LoadedView, ask: sched.ParkedAsk) void {
             dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
         else
             dsv41_prefix.releaseSeatsFor(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, null);
-        if (freed > 0) {
-            if (m.onEngine()) group_sched.syncAndTrim();
-        }
+        if (freed > 0) group_sched.syncAndTrim();
         return;
     }
     // Single-row load with an active request owning the sole state: never reset or release it as parked.
     if (group_sched.singleRowStateActive(entry, xfm)) return;
     if (entry.prefix_cache) |hc| dsv41_prefix.releaseLive(hc, m, "admission");
     dsv41_model.resetState(m);
-    if (m.onEngine()) group_sched.syncAndTrim();
+    group_sched.syncAndTrim();
 }
 
 /// The next exclusive request is admitted as soon as the slot leaves `decoding` and takes the record over, so a
@@ -1192,14 +1188,8 @@ fn skipLoopCdPrefix(dsv: *const dsv41_model.Model, slot: *const Slot) bool {
     return if (dsv.loop) |lp| lp.cdArmed() and !slot.enable_thinking else false;
 }
 
-/// The cache holds a one-byte-a-token row marker for the model's rows when off Cooler (`!points_hold_state`).
-pub fn prepareCommit(slot: *Slot) !void {
-    const xfm = slot.model.trunk orelse return;
-    const dsv = dsv41_state.modelOf(xfm) orelse return;
-    if (skipLoopCdPrefix(dsv, slot)) return;
-    if (dsv.onEngine()) return;
-    try dsv41_prefix.markRows(slot.cache, @import("dsv41_model.zig").stateStream(dsv));
-}
+/// No-op on Cooler (`points_hold_state` is always true).
+pub fn prepareCommit(_: *Slot) !void {}
 
 pub fn publishLive(pub_ctx: PublishCtx, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
     thought_point.publishLive(pub_ctx, slot, hc, tokens);
@@ -1292,7 +1282,7 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
         };
         _ = dsv41_model.lendFor(dsv, slotRequest(slot));
     }
-    if (dsv.onEngine()) {
+    {
         const had = mlx.errorPending();
         defer mlx.dropLatchedErrorUnless(had);
         reserveSlot(dsv, slot, xfm) catch |e|
@@ -1322,17 +1312,16 @@ pub fn parkState(slot: *Slot) void {
     const seat = r.seat orelse {
         const m = r.model orelse return;
         if (!m.serves_rows) return;
-        const on_engine = m.onEngine();
         const had_state = r.state != null;
         r.dropState();
-        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
+        if (had_state or mlx.engine.poolFree() > 0) group_sched.syncAndTrim();
         return;
     };
     const hc = slot.model.prefix_cache orelse {
-        const on_engine = if (r.model) |m| m.onEngine() else false;
+        const has_model = r.model != null;
         const had_state = r.state != null;
         r.dropState();
-        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
+        if (has_model and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
         return;
     };
     const live = &dsv41_prefix.lives(hc).recs[seat];
@@ -1346,10 +1335,10 @@ pub fn parkState(slot: *Slot) void {
     };
     if (!reusable) {
         live.clear(hc.allocator);
-        const on_engine = if (r.model) |m| m.onEngine() else false;
+        const has_model = r.model != null;
         const had_state = r.state != null;
         r.dropState();
-        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
+        if (has_model and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
         return;
     }
     if (live.open) {
@@ -1375,8 +1364,8 @@ const RestoreHooks = struct {
     pub fn servesMulti(dsv: *dsv41_model.Model) bool {
         return dsv.serves_rows;
     }
-    pub fn onEngine(dsv: *dsv41_model.Model) bool {
-        return dsv.onEngine();
+    pub fn onEngine(_: *dsv41_model.Model) bool {
+        return true;
     }
     pub fn assertBound(dsv: *dsv41_model.Model, slot: *Slot) void {
         std.debug.assert(dsv.bound == slotRequest(slot));
@@ -1722,7 +1711,6 @@ test "dsv41 groupForward error unwind resets plain slots even when st.n still eq
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4 },
-        .on_engine = false,
         .serves_rows = true,
         .act = .bfloat16,
         .qat_on = false,
@@ -1786,7 +1774,6 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4 },
-        .on_engine = false,
         .serves_rows = true,
         .act = .bfloat16,
         .qat_on = false,
@@ -1860,7 +1847,6 @@ test "dsv41 Request.deinit on a leased seated request clears m.lessee and seat.r
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4 },
-        .on_engine = false,
         .serves_rows = true,
         .act = .bfloat16,
         .qat_on = false,
@@ -1896,7 +1882,6 @@ test "dsv41 Request.deinit trims pre-reserved slack rows before parking onto sea
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 1, .window = 4 },
-        .on_engine = false,
         .serves_rows = true,
         .act = .float32,
         .qat_on = false,
@@ -2215,7 +2200,6 @@ test "dsv41 grouped .rows pushRowsLmHeadNax eligibility predicate requires unsee
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4 },
-        .on_engine = false,
         .serves_rows = true,
         .dspark_exact = true,
         .act = .bfloat16,
@@ -3362,7 +3346,6 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     const m = try testing.allocator.create(dsv41_model.Model);
     defer testing.allocator.destroy(m);
     m.serves_rows = true;
-    m.on_engine = true;
     const Hook = struct {
         fn allResident(ctx: *anyopaque) bool {
             const e: *@import("../expert_stream.zig").Engine = @ptrCast(@alignCast(ctx));
@@ -3440,9 +3423,6 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     m.serves_rows = false;
     try testing.expect(!packedPrefillEligible(&slot.asConst()));
     m.serves_rows = true;
-    m.on_engine = false;
-    try testing.expect(!packedPrefillEligible(&slot.asConst()));
-    m.on_engine = true;
     plans.region_rows = 3072;
     try testing.expectEqual(3072, packedMaxTokens(&xfm));
     xfm.config.static_prefill_chunk = 256;

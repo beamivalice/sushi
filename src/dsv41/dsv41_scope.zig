@@ -316,9 +316,6 @@ pub fn hostResultI32Async(a: A, below: ?u32) ![]const i32 {
 
 test "a scope's concat of one part and astype to the same dtype give a handle of the scope's own: the input freed and its box reused, the result keeps its bytes" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const want = [_]f32{ 1, 2, 3, 4 };
     for (0..2) |case| {
         var sc = Scope.plain(std.testing.allocator, mlx.engine.stream());
@@ -334,9 +331,6 @@ test "a scope's concat of one part and astype to the same dtype give a handle of
 
 test "a scope's top-k indices read back on the host: the op chain's slice of the partition is made row-major" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     var sc = Scope.plain(std.testing.allocator, mlx.engine.stream());
     defer sc.deinit();
     const x = try sc.floats(&.{ 0.1, 0.9, 0.5, 0.3, 0.7, 0.2, 0.8, 0.4 }, &.{ 2, 4 });
@@ -351,9 +345,6 @@ test "a scope's top-k indices read back on the host: the op chain's slice of the
 test "dsv41 scope: hostResultF32Async and hostResultI32Async return exact values without triggering evalPoint syncState" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
 
     const s = mlx.engine.stream();
     const want_f = [_]f32{ 1.25, -2.5, 3.75, 0.5 };

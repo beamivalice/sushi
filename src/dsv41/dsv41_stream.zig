@@ -280,7 +280,7 @@ pub const StqStream = struct {
     /// The prefill chain of a route that spills into the union workspace (more pools than the fused chain takes), run
     /// once at load over a layer's own pools on `rows` rows of zeros: it compiles what the first spilled route of a long
     /// prompt would, reads nothing and changes no cache. At the prefill width its picks sort as a wide chunk's do.
-    pub fn warmSplit(self: *StqStream, m: *const model.Model, rows: usize, on_engine: bool) !void {
+    pub fn warmSplit(self: *StqStream, m: *const model.Model, rows: usize) !void {
         const engine = self.engine;
         const li = for (engine.layers, 0..) |*layer, i| {
             if (layer.active and layer.grouped != null and layer.grouped.?.union_ragged.count == layer.grouped.?.cache_ragged.count) break i;
@@ -289,8 +289,7 @@ pub const StqStream = struct {
         var overflow: [stream.quant.rate_group_limit]u32 = @splat(1);
         var bank = try exl3.Ragged.initSplit(engine.s, &gl.cache_ragged, &gl.union_ragged, overflow[0..gl.cache_ragged.count]);
         defer bank.deinit();
-        // The slab views above are MLX's; the chain is the engine's when it is to serve the chunk.
-        var sc = Scope.plain(engine.allocator, if (on_engine) mlx.engine.stream() else engine.s);
+        var sc = Scope.plain(engine.allocator, mlx.engine.stream());
         defer sc.deinit();
         const host = mlx.engine.enter(sc.s);
         defer host.end();
@@ -310,7 +309,7 @@ pub const StqStream = struct {
     /// precompiles `.prep`, `.mid`, BF16 `sharedGemm`, and BF16 routed GEMMs before Cooler seals) across every
     /// distinct `(shared_dec, shared_rates, routed_rate_mask)` layer combination.
     pub fn warmDecodeFallback(self: *StqStream, m: *const model.Model) !void {
-        if (!m.onEngine() or m.act != .bfloat16) return;
+        if (m.act != .bfloat16) return;
         const engine = self.engine;
         const WarmKey = struct {
             dec: ?exl3.format.Decode,
@@ -831,7 +830,6 @@ pub const StqStream = struct {
             const svals = if (wide) try sc_mod.hostResultF32(sv) else try sc_mod.hostResultF32Async(sv);
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
         }
-        const on_engine = mlx.engine.isStream(sc.s);
         const can_overlap = !wide and self.overlap and shared == .layer and shared.layer.expand == null and !w_mod.sharedLora(shared.layer.ly) and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer));
         if (dry and can_overlap and plan_api.choose(@src(), bool, false)) {
             var hit_prep = try self.engine.prepareDry(@intCast(layer), host, false);
@@ -871,8 +869,8 @@ pub const StqStream = struct {
                 const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
                 var kept: exl3.rate_groups.Kept = .{};
                 defer kept.deinit();
-                const hit_out = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, hit_local, wts, shared, &kept);
-                if (on_engine) try mlx.engine.submit() else try w_mod.submit(hit_out);
+                _ = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, hit_local, wts, shared, &kept);
+                try mlx.engine.submit();
                 var prepared = try self.engine.finishDecodeOverlap(&ov);
                 defer prepared.deinit();
                 const rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped;
@@ -894,21 +892,14 @@ pub const StqStream = struct {
                 return out;
             }
         }
-        const staged = wide and self.overlap and (!on_engine or self.stage_on_engine);
-        const ranged = wide and self.overlap and on_engine and !self.stage_on_engine;
+        const staged = wide and self.overlap and self.stage_on_engine;
+        const ranged = wide and self.overlap and !self.stage_on_engine;
         if (!dry) self.mlx_order_routes += @intFromBool(staged);
         var prepared = if (dry) blk: {
             const use_ws = if (wide) (!self.engine.plan.resident) else (self.engine.routeMayOverflow(@intCast(layer), host.len) and plan_api.choose(@src(), bool, false));
             break :blk try self.engine.prepareDry(@intCast(layer), host, use_ws and !ranged);
         } else blk: {
-            // Slab views an MLX-stream expert engine makes are MLX's own arrays; the engine imports them when a kernel reads them.
-            const theirs: ?mlx.engine.Makers = if (wide and !mlx.engine.isStream(self.engine.s)) mlx.engine.makers(false) else null;
-            const p = (if (ranged) self.engine.prepareHostStagedRanged(@intCast(layer), host) else if (staged) self.engine.prepareHostStaged(@intCast(layer), host) else if (wide) self.engine.prepareHostWide(@intCast(layer), host) else self.engine.prepareHost(@intCast(layer), host)) catch |e| {
-                if (theirs) |made| made.end();
-                return e;
-            };
-            if (theirs) |made| made.end();
-            break :blk p;
+            break :blk try if (ranged) self.engine.prepareHostStagedRanged(@intCast(layer), host) else if (staged) self.engine.prepareHostStaged(@intCast(layer), host) else if (wide) self.engine.prepareHostWide(@intCast(layer), host) else self.engine.prepareHost(@intCast(layer), host);
         };
         defer prepared.deinit();
         errdefer _ = mlx.mlx_synchronize(sc.s);
@@ -2880,7 +2871,7 @@ fn borrowCase(dir: []const u8, ids: []const u32, sc: *Scope, steps: []const usiz
 
     // The first chunk finds the need less one and a half of the last two pools: those two go, the rest stay.
     const first = steps[0];
-    const need = borrow.prefillNeed(&dsv41_state.modelOf(&xfm).?.cfg, @import("../cooler_side.zig").onEngine(&config), first, first);
+    const need = borrow.prefillNeed(&dsv41_state.modelOf(&xfm).?.cfg, true, first, first);
     BorrowProbe.engine = engine;
     try testing.expectEqual(cache_bytes == 64 << 20, engine.plan.resident);
     BorrowProbe.base = need + engine.unionPending() - engine.poolBytes(last) - engine.poolBytes(last - 1) / 2;
@@ -3662,7 +3653,7 @@ test "dsv41 kernels: the spilled-route warm reads nothing, leaves every pool as 
             var before: std.ArrayList(i32) = .empty;
             defer before.deinit(testing.allocator);
             for (served.engine.layers) |*layer| if (layer.grouped) |gl| for (gl.caches[0..gl.groups.count]) |c| try before.appendSlice(testing.allocator, c.expert_to_slot);
-            try served.hook.warmSplit(served.m, 400, false);
+            try served.hook.warmSplit(served.m, 400);
             try testing.expectEqual(filled, served.engine.fill_experts_total);
             var after: std.ArrayList(i32) = .empty;
             defer after.deinit(testing.allocator);
@@ -3692,9 +3683,6 @@ test "dsv41 kernels: the load's warm leaves no state, and the served logits are 
         break :blk try model_test.tokens(&sc, &fx);
     };
     defer testing.allocator.free(ids);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     var rows: [2][]f32 = undefined;
     var filled: usize = 0;
     defer for (rows[0..filled]) |r| testing.allocator.free(r);
@@ -3706,7 +3694,6 @@ test "dsv41 kernels: the load's warm leaves no state, and the served logits are 
         config.expert_cache_bytes = 3 * 8 * 256 * 128 * 3 * 64 / 128;
         config.expert_source_dir = try testing.allocator.dupe(u8, dir);
         config.test_skip_warm = true;
-        @import("../cooler_side.zig").forTest(&config, true);
         var weights = try model_weights.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
         defer weights.deinit();
         var xfm = try Trunk.init(io, testing.allocator, config, &weights);
@@ -4009,8 +3996,8 @@ test "dsv41 pair-major: the resident bill and load of a padded pair-major pack e
     defer pm.deinit();
     const io = std.Io.Threaded.global_single_threaded.io();
     const source = @import("dsv41_source.zig");
-    try testing.expectEqual(try source.residentBytes(io, testing.allocator, dir, false), try source.residentBytes(io, testing.allocator, pm.path, false));
-    try testing.expectEqual(try source.dsparkBytes(io, testing.allocator, dir, false), try source.dsparkBytes(io, testing.allocator, pm.path, false));
+    try testing.expectEqual(try source.residentBytes(io, testing.allocator, dir), try source.residentBytes(io, testing.allocator, pm.path));
+    try testing.expectEqual(try source.dsparkBytes(io, testing.allocator, dir), try source.dsparkBytes(io, testing.allocator, pm.path));
 }
 
 test "dsv41 pair-major: a pack-order pool cannot take pair-major tiles, and a uniform layer cannot be pair-major (DSV41_STQ_TINY)" {

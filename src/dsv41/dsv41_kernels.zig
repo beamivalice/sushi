@@ -800,7 +800,7 @@ pub fn ropeTail(sc: *Scope, x: A, freqs: A, pos: A, rd: usize, inverse: bool, qa
     const odt = out_dt orelse dt;
     const D = dim(x, -1);
     var o: [1]A = undefined;
-    if (D % 4 == 0 and rd % 2 == 0 and n % 4 == 0 and (!mlx.engine.isStream(sc.s) or ropeTailV4Ready(dt, odt))) {
+    if (D % 4 == 0 and rd % 2 == 0 and n % 4 == 0 and ropeTailV4Ready(dt, odt)) {
         const nv4 = n / 4;
         try launch(sc, &rope_tail_v4_def, &.{ x, freqs, pos }, &.{.{ .shape = mlx.getShape(x), .dt = odt }}, .{ ((nv4 + 31) / 32) * 32, 1, 1 }, .{ @min(((nv4 + 31) / 32) * 32, 256), 1, 1 }, &.{
             .{ .name = "RD", .v = ci(rd) },
@@ -879,7 +879,6 @@ pub fn ropeKvRing(sc: *Scope, q: A, kv: A, w: A, freqs: A, pos: A, rd: usize, ep
 /// In-place tail rotation of `q` (`[L, H, D]` or `[L, H*D]`, `rd > 0` even) at per-row `pos` `[L]`: leaves the
 /// leading `D - rd` untouched channels in place with zero copy. Returns false off the engine stream.
 pub fn ropeTailInPlace(sc: *Scope, q: A, freqs: A, pos: A, L: usize, H: usize, D: usize, rd: usize) !bool {
-    if (!mlx.engine.isStream(sc.s)) return false;
     if (rd == 0 or rd % 2 != 0) return false;
     const dt = mlx.mlx_array_dtype(q);
     const total_p = L * H * (rd / 2);
@@ -897,7 +896,6 @@ pub fn ropeTailInPlace(sc: *Scope, q: A, freqs: A, pos: A, L: usize, H: usize, D
 /// Writes `kvRow(kv)` directly into `ring` `[cap, D]` at slot `pos[l] % cap` in place (automatic CoW if `ring` is
 /// shared). Returns false off the engine stream.
 pub fn kvRowRingInPlace(sc: *Scope, kv: A, w: A, freqs: A, pos: A, rd: usize, eps: f32, qat: bool, ring: A, cap: usize) !bool {
-    if (!mlx.engine.isStream(sc.s)) return false;
     const L = dim(kv, 0);
     const D = dim(kv, 1);
     if (cap == 0 or L > cap) return false;
@@ -919,7 +917,6 @@ pub fn kvRowRingInPlace(sc: *Scope, kv: A, w: A, freqs: A, pos: A, rd: usize, ep
 /// the `L` KV rows directly into `ring` `[cap, D]` without copying the untouched ring rows. Returns false off the
 /// engine stream or when `rd` is 0/odd.
 pub fn ropeKvRingInPlace(sc: *Scope, q: A, kv: A, w: A, freqs: A, pos: A, H: usize, rd: usize, eps: f32, qat: bool, ring: A, cap: usize) !bool {
-    if (!mlx.engine.isStream(sc.s)) return false;
     if (rd == 0 or rd % 2 != 0) return false;
     const L = dim(kv, 0);
     const D = dim(kv, 1);
@@ -1282,7 +1279,7 @@ pub fn attnDecode(sc: *Scope, a: DecodeArgs) !A {
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
     const L = dim(a.q, 0);
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
-    const use_nax = a.nax and mlx.engine.isStream(sc.s) and attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
+    const use_nax = a.nax and attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
     const parts = try sc.a.alloc(A, L);
     defer sc.a.free(parts);
     var np: usize = 0;
@@ -1330,7 +1327,7 @@ pub fn attnDecodeSplit(sc: *Scope, a: DecodeArgs, splits: usize) !A {
     };
     // A riding split takes one more threadgroup a row, past the heads'.
     const ride = a.mixes;
-    if (a.nax and mlx.engine.isStream(sc.s) and attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
+    if (a.nax and attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
         return attnDecodeNaxSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, out_shape);
     }
     const grid: Grid = .{ (H + @intFromBool(ride != null)) * attn_dec_nsg * 32, L, splits };
@@ -2403,10 +2400,8 @@ fn maxRelDiff(got: []const f32, want: []const f32) f64 {
     return worst / peak;
 }
 
-/// A trial's normal inputs: MLX's own draw on MLX's stream, values made on the host on the engine's, where no key is
-/// asked of MLX.
+/// A trial's normal inputs made on the host on Cooler's stream.
 fn trialValues(sc: *Scope, shape: []const c_int, dt: mlx.mlx_dtype, seed: u64, std_dev: f32) !A {
-    if (!mlx.engine.isStream(sc.s)) return randn(sc, shape, dt, seed, std_dev);
     return sc.astype(try probeValues(sc, shape, seed, std_dev), dt);
 }
 
@@ -3904,8 +3899,8 @@ fn segFfnRg(rows: usize, d: usize) usize {
 }
 
 /// Whether `segFfnIn` serves this bf16 decode FFN entry on Cooler's engine stream (`R <= 8`, `HC == 4`, `D % 512 == 0`, TG mem <= 32 KB).
-pub fn segFfnInServes(s: mlx.mlx_stream, rows: usize, d: usize, e: usize, top_k: usize, hc: usize, mix: usize, x: A, norm_w: A, gate_w: A) bool {
-    if (shared().seg_ffn_in_off or !mlx.engine.isEnabled() or !mlx.engine.isStream(s)) return false;
+pub fn segFfnInServes(_: mlx.mlx_stream, rows: usize, d: usize, e: usize, top_k: usize, hc: usize, mix: usize, x: A, norm_w: A, gate_w: A) bool {
+    if (shared().seg_ffn_in_off) return false;
     if (rows < 1 or rows > 8 or hc != 4 or mix != 24) return false;
     if (d < 512 or d > 6144 or d % 512 != 0) return false;
     if (top_k < 1 or top_k > 32 or e < top_k or e > 1024) return false;
@@ -4055,8 +4050,8 @@ var seg_gate_route_split_r4_def = Def{
     .header = SEG_FFN_IN_HEADER,
 };
 
-pub fn segGateRouteSplitServes(s: mlx.mlx_stream, rows: usize, d: usize, e: usize, top_k: usize, hc: usize, h2: A, gate_w: A) bool {
-    if (shared().seg_ffn_in_off or !mlx.engine.isEnabled() or !mlx.engine.isStream(s)) return false;
+pub fn segGateRouteSplitServes(_: mlx.mlx_stream, rows: usize, d: usize, e: usize, top_k: usize, hc: usize, h2: A, gate_w: A) bool {
+    if (shared().seg_ffn_in_off) return false;
     if (rows < 1 or rows > 8 or hc != 4) return false;
     if (d < 512 or d > 6144 or d % 512 != 0) return false;
     if (top_k < 1 or top_k > 32 or e < top_k or e > 1024) return false;
@@ -4575,7 +4570,7 @@ pub fn hcExpandFusedInto(sc: *Scope, dst: A, x: A, y: A, post: A, comb: A) !bool
 }
 
 fn hcExpandFusedDefInto(sc: *Scope, dst: A, x: A, y: A, post: A, comb: A, fp32: bool) !bool {
-    if (!mlx.engine.isStream(sc.s) or dst.ctx == null or !mlx.engine.isOurs(dst)) return false;
+    if (dst.ctx == null or !mlx.engine.isOurs(dst)) return false;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[1] != 4 or sh[0] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return false;
     const ysh = mlx.getShape(y);

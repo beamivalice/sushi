@@ -45,10 +45,10 @@ pub const State = struct {
         return if (self.model) |m| m.dspark != null else false;
     }
 
-    /// The stream the sampler and the token arrays run on after a forward: the engine's while decode runs there.
+    /// The stream the sampler and the token arrays run on after a forward: the engine's.
     pub fn outStream(self: *const State, s: mlx.mlx_stream) mlx.mlx_stream {
-        const m = self.model orelse return s;
-        return if (m.onEngine()) mlx.engine.stream() else s;
+        _ = self.model orelse return s;
+        return mlx.engine.stream();
     }
 
     /// The served warm's forwards run under the caps a request of their rows has (`dsv41_borrow.enterWarm`), and its

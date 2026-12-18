@@ -228,7 +228,7 @@ pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     const split = m.ced_split orelse return false;
     if (split == 0 or split >= m.cfg.layers) return false;
     if (m.dspark != null) return false;
-    if (tp.on() or !m.onEngine() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or m.profile != null) return false;
+    if (tp.on() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or m.profile != null) return false;
     if (m.experts != .hook or eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) return false;
     if (eng.geometry.drop != null or eng.warm_cache_only) return false;
     if (m.cfg.expert_dec == null or projection.shared().spans.len != 0) return false;
@@ -416,7 +416,6 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
     m.route_spec = false;
 
     const st = try dsv41_model.ensureState(m);
-    try dsv41_model.flushMain(m, st);
     const p0 = st.n;
 
     // Hash all N tokens for Engram and adopt or launch a layer-major multi-span prefetch (span = sub_max).

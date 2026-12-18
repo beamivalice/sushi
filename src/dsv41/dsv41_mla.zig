@@ -27,7 +27,6 @@ const Scope = sc_mod.Scope;
 const none = sc_mod.none;
 const dim = sc_mod.dim;
 const ci = sc_mod.ci;
-const evalAll = sc_mod.evalAll;
 const Config = cfg_mod.Config;
 const Rows = store_mod.Rows;
 const State = store_mod.State;
@@ -86,7 +85,6 @@ pub const AttnCtx = struct {
     act: mlx.mlx_dtype,
     qat_on: bool,
     fused: bool,
-    on_engine: bool,
     attn_f16: bool,
     attn_nax: bool,
     index_nax: bool,
@@ -121,10 +119,6 @@ pub const AttnCtx = struct {
     pub fn activePassFixed(self: AttnCtx) ?*store_mod.PassFixed {
         if (plan_api.current().mode == .wide) return null;
         return self.pass_fixed;
-    }
-
-    pub fn onEngine(self: AttnCtx) bool {
-        return self.on_engine;
     }
 
     pub fn maxJoinedRows(self: AttnCtx) usize {
@@ -246,57 +240,36 @@ pub fn compress(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, p0: usize
         const full = groups * r;
         // Both slices before either leaves the scope: a failed second one leaves the first to the scope.
         const tail: [2]mlx.mlx_array = if (full < total) .{ try sc.slice(kv, 0, full, total), try sc.slice(gate, 0, full, total) } else .{ none, none };
-        if (ctx.onEngine()) {
-            // Save verify snapshots into `st.verify_pend_*` BEFORE mutating `ls.pend_*` so a mid-layer error never
-            // wipes `ls.pend_*` while `v.pend_kv[li]` is still unset.
-            if (st.verify) |*v| {
-                if (v.pend_kv[li].ctx != null) _ = mlx.mlx_array_free(v.pend_kv[li]);
-                if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
+        // Save verify snapshots into `st.verify_pend_*` BEFORE mutating `ls.pend_*` so a mid-layer error never
+        // wipes `ls.pend_*` while `v.pend_kv[li]` is still unset.
+        if (st.verify) |*v| {
+            if (v.pend_kv[li].ctx != null) _ = mlx.mlx_array_free(v.pend_kv[li]);
+            if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
+            v.pend_kv[li] = none;
+            v.pend_gate[li] = none;
+            try store_mod.writeFixed(&st.verify_pend_kv[li], kv, &.{ ci(r - 1 + cfg_mod.ring_slack), ci(hd) }, sc.s);
+            try store_mod.writeFixed(&st.verify_pend_gate[li], gate, &.{ ci(r - 1 + cfg_mod.ring_slack), ci(hd) }, sc.s);
+            v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, sc.s);
+            v.pend_gate[li] = store_mod.headRows(st.verify_pend_gate[li].?, total, sc.s) catch |e| {
+                _ = mlx.mlx_array_free(v.pend_kv[li]);
                 v.pend_kv[li] = none;
-                v.pend_gate[li] = none;
-                try store_mod.writeFixed(&st.verify_pend_kv[li], kv, &.{ ci(r - 1 + cfg_mod.ring_slack), ci(hd) }, sc.s);
-                try store_mod.writeFixed(&st.verify_pend_gate[li], gate, &.{ ci(r - 1 + cfg_mod.ring_slack), ci(hd) }, sc.s);
-                v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, sc.s);
-                v.pend_gate[li] = store_mod.headRows(st.verify_pend_gate[li].?, total, sc.s) catch |e| {
-                    _ = mlx.mlx_array_free(v.pend_kv[li]);
-                    v.pend_kv[li] = none;
-                    return e;
-                };
-            }
-            // Free open views first so fixed owners stay sole (`refs == 1`) before in-place write.
-            if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
-            if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
-            ls.pend_kv = none;
-            ls.pend_gate = none;
-            if (full < total) {
-                try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(hd) }, sc.s);
-                try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(hd) }, sc.s);
-                ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, total - full, sc.s);
-                ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, total - full, sc.s) catch |e| {
-                    _ = mlx.mlx_array_free(ls.pend_kv);
-                    ls.pend_kv = none;
-                    return e;
-                };
-            }
-        } else {
-            // A wide forward copies its pending rows out: a slice would keep its whole projections in use until the next
-            // forward. A narrow one's projections are a few rows, and a decode step makes no copy.
-            const wide = rows > cfg_mod.verify_rows;
-            const new_kv = if (full == total) none else if (wide) try store_mod.ownedRows(tail[0], total - full, sc.s) else sc.out(tail[0]);
-            const new_gate = if (full == total) none else if (wide) store_mod.ownedRows(tail[1], total - full, sc.s) catch |e| {
-                _ = mlx.mlx_array_free(new_kv);
                 return e;
-            } else sc.out(tail[1]);
-            if (st.verify) |*v| {
-                if (v.pend_kv[li].ctx != null) _ = mlx.mlx_array_free(v.pend_kv[li]);
-                if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
-                v.pend_kv[li] = sc.out(kv);
-                v.pend_gate[li] = sc.out(gate);
-            }
-            if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
-            if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
-            ls.pend_kv = new_kv;
-            ls.pend_gate = new_gate;
+            };
+        }
+        // Free open views first so fixed owners stay sole (`refs == 1`) before in-place write.
+        if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+        if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+        ls.pend_kv = none;
+        ls.pend_gate = none;
+        if (full < total) {
+            try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(hd) }, sc.s);
+            try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(hd) }, sc.s);
+            ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, total - full, sc.s);
+            ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, total - full, sc.s) catch |e| {
+                _ = mlx.mlx_array_free(ls.pend_kv);
+                ls.pend_kv = none;
+                return e;
+            };
         }
         if (groups == 0) return;
         g0 = (p0 - pend_rows) / r;
@@ -496,7 +469,7 @@ fn indexStreamMode(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale:
         const done = [_]A{ next.ids, next.vals, next_blocks.ids, next_blocks.vals };
         const ev = if (kb > 0) &done else done[0..2];
         // On Cooler, submitting the pass frees the tile's pool buffers for the next tile without draining the GPU.
-        if (mlx.engine.isStream(sc.s)) try w_mod.submitAll(ev) else try evalAll(ev);
+        try w_mod.submitAll(ev);
         picks.free();
         picks = next;
         if (kb > 0) {
@@ -559,7 +532,7 @@ fn indexStreamWindowed(
         var next = try picks.folded(&ts, scores, t0, k);
         errdefer next.free();
         const done = [_]A{ next.ids, next.vals };
-        if (mlx.engine.isStream(sc.s)) try w_mod.submitAll(&done) else try evalAll(&done);
+        try w_mod.submitAll(&done);
         picks.free();
         picks = next;
     }
@@ -1074,7 +1047,7 @@ fn packedPicksWithNc(sc: *Scope, comp: *const Rows, topk: A, nc: usize, raw: boo
     if (raw) return .{ .topk = topk, .store = comp, .comp_n = nc };
     const pk = comp.pack.?;
     const topk_i32 = try sc.astype(topk, .int32);
-    if (mlx.engine.isStream(sc.s)) {
+    {
         const L = dim(topk_i32, 0);
         const K = dim(topk_i32, 1);
         const w = dim(comp.buf.array, 1) * 2;
@@ -1178,7 +1151,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
     const full_span = one_pass and n_spans > 1 and ctx.trace == null and attnFullSpanOn() and picksDirect(ctx, st, li);
     // Every span's epilogue writes its rows into the first span's buffer, so the grouped projection reads one input
     // and no join copies the spans.
-    const write_grouped = fold and !full_span and mlx.engine.isStream(sc.s) and (n_spans > 1 or st.offload_rt != null);
+    const write_grouped = fold and !full_span and (n_spans > 1 or st.offload_rt != null);
     var heads_local: [16]A = undefined;
     const heads = try scratch(A, sc.a, &heads_local, if (write_grouped or full_span) 1 else n_spans);
     defer if (heads.len > heads_local.len) sc.a.free(heads);
@@ -1473,7 +1446,7 @@ fn attentionDecodeFused(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p
     if (ls.win.dt != mlx.mlx_array_dtype(h) or ls.win.width != hd or hd % 8 != 0) return null;
     const eps = try kernels.hcEps(sc, c.eps, c.hc_eps);
     const norm: exl3.project_rows.Norm = .{ .w = ly.q_norm, .eps = eps, .cols = sh_in.cols[1] };
-    const use_ip = mlx.engine.isStream(sc.s) and mlx.engine.isOurs(ls.win.buf.array);
+    const use_ip = mlx.engine.isOurs(ls.win.buf.array);
     if (use_ip) {
         try ls.win.buf.landed(sc.s);
         if (!try mlx.engine.sole(ls.win.buf.array)) {
@@ -1779,7 +1752,7 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
 
     // Collapse all joined segments' in-place KV window ring writes into a single batched launch (up to 8 rings/dispatch).
     var ring_done_all = false;
-    if (n > 1 and fus and mlx.engine.isStream(sc.s)) {
+    if (n > 1 and fus) {
         var targets_local: [store_mod.max_joined_slots]mla_joined.RingTarget = undefined;
         const targets = try scratch(mla_joined.RingTarget, sc.a, &targets_local, n);
         defer if (targets.len > targets_local.len) sc.a.free(targets);
@@ -1793,7 +1766,7 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
     // Zero-copy strided attention output: on Cooler with `n > 1`, allocate one `[og, L, H/og * D]` (or `[L, H, D]`)
     // buffer on the first segment and let every segment write its disjoint rows directly (`bindOutDisjoint`),
     // eliminating the per-layer `concat` copy and inter-segment output barriers.
-    const use_span = n > 1 and mlx.engine.isStream(sc.s);
+    const use_span = n > 1;
     var joined_out: A = none;
     const os: []A = if (use_span) &.{} else try sc.a.alloc(A, n);
     defer if (!use_span) sc.a.free(os);
@@ -1951,14 +1924,9 @@ pub const DsBatch = struct {
 /// everything. With `batch` set, runs the stage projections once across multiple requests' draft blocks.
 pub const DsKeys = struct { keys: A = none, band: A = none, pos: A = none, batch: ?DsBatch = null };
 
-fn suhFirstTwoRowsEqual(s: S, suh: A, in_dim: c_int) !bool {
+fn suhFirstTwoRowsEqual(_: S, suh: A, in_dim: c_int) !bool {
     const sh = mlx.getShape(suh);
     if (sh.len != 2 or sh[0] < 2 or sh[1] != in_dim or mlx.mlx_array_dtype(suh) != .float16) return false;
-    if (!mlx.engine.isStream(s)) {
-        var avail: bool = false;
-        _ = mlx._mlx_array_is_available(&avail, suh);
-        if (!avail) try mlx.check(mlx.mlx_array_eval(suh));
-    }
     const bytes = mlx.mlx_array_data_uint8(suh) orelse return false;
     const row_bytes: usize = @as(usize, @intCast(in_dim)) * 2;
     return std.mem.eql(u8, bytes[0..row_bytes], bytes[row_bytes .. 2 * row_bytes]);
@@ -2210,7 +2178,7 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
             }
         };
         const can_nax_b = ctx.tap == null and ctx.trace == null and
-            mlx.engine.isStream(sc.s) and all_bf16 and
+            all_bf16 and
             dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
         if (can_nax_b) {
             const q_flat = if (ly.wq_b.stq) |qb|
@@ -2253,7 +2221,7 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
     try tapInput(ctx, li, .q_lora, qr);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const can_nax = ds.pos.ctx == null and ds.band.ctx == null and ctx.tap == null and ctx.trace == null and
-        mlx.engine.isStream(sc.s) and mlx.mlx_array_dtype(ds.keys) == .bfloat16 and
+        mlx.mlx_array_dtype(ds.keys) == .bfloat16 and
         dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
     if (can_nax) {
         const q_flat = if (ly.wq_b.stq) |qb|
@@ -2541,9 +2509,6 @@ test "dsv41 attention: one full-span attnFused launch gives each span's own laun
     const testing = std.testing;
     try mlx.requireGpu();
     if (!kernels.attnNaxFits(16, 512)) return error.SkipZigTest;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -2680,7 +2645,6 @@ test "dsv41 attnIn: stacked STQ in_shared matches unsharded bit-exact for shared
             .act = .bfloat16,
             .qat_on = false,
             .fused = true,
-            .on_engine = false,
             .attn_f16 = false,
             .attn_nax = false,
             .index_nax = false,
@@ -2769,7 +2733,6 @@ test "dsv41 attnInWideShared: respects DENSE_I8_FAST_MIN_ROWS (rows=24)" {
             .act = .bfloat16,
             .qat_on = false,
             .fused = true,
-            .on_engine = false,
             .attn_f16 = false,
             .attn_nax = false,
             .index_nax = false,
@@ -2835,7 +2798,6 @@ test "dsv41 attnInWideShared: supports 3-proj in_shared (sh.count == 3)" {
             .act = .bfloat16,
             .qat_on = false,
             .fused = true,
-            .on_engine = false,
             .attn_f16 = false,
             .attn_nax = false,
             .index_nax = false,
@@ -2875,9 +2837,6 @@ test "dsv41 attnInWideShared: supports 3-proj in_shared (sh.count == 3)" {
 test "dsv41 spIndexSpans: fault during shard j>0 does not leak cands[0] owned handle" {
     const testing = std.testing;
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -2961,7 +2920,6 @@ test "dsv41 spIndexSpans: fault during shard j>0 does not leak cands[0] owned ha
         .act = .bfloat16,
         .qat_on = false,
         .fused = false,
-        .on_engine = true,
         .attn_f16 = false,
         .attn_nax = false,
         .index_nax = false,
@@ -3091,7 +3049,6 @@ test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and com
         .act = .bfloat16,
         .qat_on = false,
         .fused = true,
-        .on_engine = false,
         .attn_f16 = false,
         .attn_nax = true,
         .index_nax = false,
@@ -3130,9 +3087,6 @@ test "dsv41_mla: joined position scratch fits eight slots of eight rows and spil
 
 test "dsv41 MLA offload sub-tiles mask the full shared key width" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();

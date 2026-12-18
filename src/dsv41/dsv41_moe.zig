@@ -276,7 +276,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     const sample_bias = bias;
     // An expert the layer's cache lacks scores lower in a decode-width text pick; the weights stay unbiased.
     if (img.ctx == null and li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
-        .hook => |hk| if (mlx.engine.isStream(sc.s)) {
+        .hook => |hk| {
             if (hk.penalty_host) |pen_host| {
                 const want = if (plan_api.current().mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
                 if (want) {
@@ -293,14 +293,12 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
                     bias = try bsc.add(bias, pen);
                 };
             }
-        } else if (hk.penalty) |pen_fn| {
-            if (try pen_fn(hk.ctx, li)) |pen| bias = try bsc.add(bias, pen);
         },
         .resident => {},
     };
     if (ctx.fusedOn(sc) and c.experts <= 1024) {
         const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else NARROW_ROWS;
-        const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and (!mlx.engine.isStream(sc.s) or gateNaxMetallibReady());
+        const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and gateNaxMetallibReady();
         const logits = if (rows <= gate_rows and c.dim % 8 == 0)
             try kernels.gateLogits(sc, h, ly.gate_w)
         else if (use_gate_nax)
@@ -369,13 +367,8 @@ pub fn gateLogitsWide(sc: *Scope, h: A, w: A) !A {
             tile.* = try sc.matmul(rows, wt);
             continue;
         }
-        if (mlx.engine.isStream(sc.s)) {
-            var o = mlx.mlx_array_new();
-            tile.* = try sc.res(mlx.engine.matmulRowsAs(&o, rows, wt, T), &o);
-            continue;
-        }
-        const padded = try sc.concat(&.{ rows, try sc.zeros(&.{ ci(T - (hi - lo)), ci(dim(h, 1)) }, .float32) }, 0);
-        tile.* = try sc.slice(try sc.matmul(padded, wt), 0, 0, hi - lo);
+        var o = mlx.mlx_array_new();
+        tile.* = try sc.res(mlx.engine.matmulRowsAs(&o, rows, wt, T), &o);
     }
     return if (n_tiles == 1) tiles[0] else sc.concat(tiles, 0);
 }
@@ -969,8 +962,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         const rows = dim(h, 0);
         const early = !ctx.sync_layers and rows <= exl3.kernels.DECODE_ROWS_MAX;
         const resident = residentLayer(ctx, li);
-        const resident_engine = mlx.engine.isStream(ctx.s) and resident;
-        if (early and !resident_engine) try w_mod.submitWith(r.idx, ride);
+        if (early and !resident) try w_mod.submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
         // Joined 17..64-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
@@ -989,7 +981,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             break :blk if (expand) |e| .{ .array_expand = .{ .y = sa, .expand = e } } else .{ .array = sa };
         };
         if (sy.precomputed()) |sa| {
-            if (early and !resident_engine) try w_mod.submit(sa);
+            if (early and !resident) try w_mod.submit(sa);
             if (pf) |p| try p.mark(.shared, &.{sa});
         }
         const host0 = if (pf != null and hk.host_ns != null) hk.host_ns.?(hk.ctx) else 0;
@@ -1000,7 +992,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         }
         // Under TP the collective that follows commits this pass with its RDMA signal: a submit here only adds an empty one.
         const collective_commits = tp.on() and pipeOn(ctx, dim(h, 0));
-        if (!early and !collective_commits and !(mlx.engine.isStream(ctx.s) and residentLayer(ctx, li) and !ctx.sync_layers and dim(h, 0) <= JOINED_NARROW_ROWS)) {
+        if (!early and !collective_commits and !(residentLayer(ctx, li) and !ctx.sync_layers and dim(h, 0) <= JOINED_NARROW_ROWS)) {
             try if (pipeOn(ctx, dim(h, 0))) w_mod.submit(out) else mlx.check(mlx.mlx_array_eval(out));
         }
         return out;
@@ -1229,11 +1221,11 @@ pub const SpecHistory = struct {
     }
 };
 
-/// Whether a speculative streamed layer rides the open multi-layer CB instead of committing its own CB.
-/// Only active on Cooler (`on_engine`) when `cb_stride > 1`, not the last layer of the `K`-layer batch,
-/// and the immediately following layer is also eligible to continue speculation without a drain boundary.
-pub fn shouldRideSpecCB(on_engine: bool, cb_stride: usize, batch_pos: usize, next_can_spec: bool) bool {
-    return on_engine and cb_stride > 1 and (batch_pos + 1) < cb_stride and next_can_spec;
+/// Whether a speculative streamed layer rides the open multi-layer CB instead of committing its own CB:
+/// active when `cb_stride > 1`, not the last layer of the `K`-layer batch, and the immediately following
+/// layer is also eligible to continue speculation without a drain boundary.
+pub fn shouldRideSpecCB(cb_stride: usize, batch_pos: usize, next_can_spec: bool) bool {
+    return cb_stride > 1 and (batch_pos + 1) < cb_stride and next_can_spec;
 }
 
 /// Fixed-capacity FIFO ring (`SpecGate.max_spec_depth`) of in-flight speculative layers with LIFO rollback
@@ -1552,7 +1544,7 @@ fn engramPackKernelOk(sc: *Scope, ctx: MoeCtx, x_dt: mlx.mlx_dtype, kv_dt: mlx.m
     if ((x_dt != .bfloat16 and x_dt != .float32) or (kv_dt != .bfloat16 and kv_dt != .float32)) return false;
     const ablated = ctx.ablation != null;
     if (ctx.ablation) |a| if (a.direction.len != ctx.cfg.dim) return false;
-    return !mlx.engine.isStream(sc.s) or engramPackMetallibReady(x_dt, kv_dt, ablated);
+    return engramPackMetallibReady(x_dt, kv_dt, ablated);
 }
 
 fn engramPackKv(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) !A {
@@ -1677,7 +1669,7 @@ fn engramGateApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) 
     if (ctx.ablation) |a| {
         const x_dt = mlx.mlx_array_dtype(x);
         const kv_dt = mlx.mlx_array_dtype(kv);
-        const abl_kernel_ok = ctx.fusedOn(sc) and a.direction.len == ctx.cfg.dim and (x_dt == .bfloat16 or x_dt == .float32) and (kv_dt == .bfloat16 or kv_dt == .float32) and (!mlx.engine.isStream(sc.s) or engramAblMetallibReady(x_dt, kv_dt));
+        const abl_kernel_ok = ctx.fusedOn(sc) and a.direction.len == ctx.cfg.dim and (x_dt == .bfloat16 or x_dt == .float32) and (kv_dt == .bfloat16 or kv_dt == .float32) and engramAblMetallibReady(x_dt, kv_dt);
         if (abl_kernel_ok) {
             const dir = try sc.floats(a.direction, &.{@intCast(a.direction.len)});
             return kernels.engramGateAbl(sc, x, kv, e.qk, ctx.cfg.eps, dir, a.strength);
@@ -2162,7 +2154,7 @@ test "dsv41 SpecGate + SpecRing: zero GPU queue drains across D=1/3/4, transitio
                 }
 
                 const cb_stride = sg.cbStride(max_depth);
-                const ride_cb = shouldRideSpecCB(true, cb_stride, ring.cb_batch_pos, li + 1 < n_layers);
+                const ride_cb = shouldRideSpecCB(cb_stride, ring.cb_batch_pos, li + 1 < n_layers);
                 const committed = !ride_cb;
                 ring.push(.{ .li = li, .cb_seq = cur_cb, .idx_submitted = committed });
                 if (committed) {
@@ -2298,12 +2290,11 @@ test "dsv41 SpecRing: FIFO settle, LIFO rollback order, fixed undo arbitration, 
     try t.expect(!ring.fixed_undo_busy);
     try t.expectEqual(@as(usize, 0), ring.cb_batch_pos);
 
-    // `shouldRideSpecCB`: rides only on Cooler, stride > 1, before batch end, and when next layer can spec.
-    try t.expect(shouldRideSpecCB(true, 2, 0, true));
-    try t.expect(!shouldRideSpecCB(true, 2, 1, true));
-    try t.expect(!shouldRideSpecCB(true, 2, 0, false));
-    try t.expect(!shouldRideSpecCB(true, 1, 0, true));
-    try t.expect(!shouldRideSpecCB(false, 2, 0, true));
+    // `shouldRideSpecCB`: rides when stride > 1, before batch end, and when next layer can spec.
+    try t.expect(shouldRideSpecCB(2, 0, true));
+    try t.expect(!shouldRideSpecCB(2, 1, true));
+    try t.expect(!shouldRideSpecCB(2, 0, false));
+    try t.expect(!shouldRideSpecCB(1, 0, true));
 }
 
 test "dsv41 joined NAX dispatch and adaptive warm widths preserve the separate prefill probe" {

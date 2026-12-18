@@ -213,7 +213,7 @@ fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig,
     const dc = dsv_cfg.of(cfg).?;
     // What the load's plan bills resident: the trunk, the Engram row caches and the MLX buffer pool. The DSpark stages
     // and the vision tower stay out of a kld load.
-    const resident = try dsv_source.residentBytes(io, a, model_dir, @import("../cooler_side.zig").onEngine(cfg)) +| @import("dsv41_bill.zig").engramHostPlanForConfig(cfg).totalBytes() +| cfg.expertPoolBytes();
+    const resident = try dsv_source.residentBytes(io, a, model_dir) +| @import("dsv41_bill.zig").engramHostPlanForConfig(cfg).totalBytes() +| cfg.expertPoolBytes();
     return floorBudget(&dc, resident, try dsv_stream.expertBytes(&dc));
 }
 
@@ -2015,7 +2015,6 @@ test "deepseek_v41 layer-major capture runs end to end and resumes on a Sushi Co
     config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(dsv_cfg.ofPtr(&config).?);
     config.expert_source_dir = try a.dupe(u8, root);
     config.test_skip_warm = true;
-    @import("../cooler_side.zig").forTest(&config, true);
     var loaded = kld.Loaded{
         .allocator = a,
         .io = io,

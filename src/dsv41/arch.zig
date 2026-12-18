@@ -1,7 +1,6 @@
 //! DeepSeek-V4.1-Flash (`deepseek_v41`) as the registry sees it: its one public face.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const log = @import("../log.zig");
 const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const dsv41_state = @import("dsv41_state.zig");
@@ -10,7 +9,6 @@ const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const cooler_side = @import("../cooler_side.zig");
 const serving = @import("dsv41_serving.zig");
 const admission = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
@@ -54,12 +52,11 @@ pub const streamed_mtp_head = struct {
         return layout == .mxfp4_w123 or layout == .exl3_k4;
     }
 };
-/// The pool parked beside the model between requests: MLX's decode pool, or on a Cooler load the engine's free
-/// buffers under the cap a request's end leaves it (`dsv41_borrow.endRequest`). MLX's pool is empty under such a load.
+/// The pool parked beside the model between requests: the Cooler engine's free buffers under the decode cap.
 pub fn expertPoolBytes(config: *const Config) u64 {
     const c = config_file.ofPtr(config) orelse return config_file.dsv41_pool_bytes;
     const borrow = @import("dsv41_borrow.zig");
-    return if (cooler_side.onEngine(config)) borrow.ownCap(c, true, 1) else config_file.dsv41_pool_bytes;
+    return borrow.ownCap(c, true, 1);
 }
 
 /// An STQ pack on Sushi Cooler keeps the scales of the experts it has read (`dsv41_borrow.keepsScales`).
@@ -230,7 +227,6 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
 
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     const source = @import("dsv41_source.zig");
-    const engine = cooler_side.onEngine(config);
     return try source.streamedSplitWithPlan(
         io,
         allocator,
@@ -238,7 +234,6 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
         config_file.ofPtr(config).?.dspark.block > 0,
         config.has_vision,
         @import("../vision_common.zig").shared().vision_bf16,
-        engine,
         try config.tpSlicePlan(),
     );
 }
@@ -271,7 +266,6 @@ pub fn coolerGap(_: *const Config) ?[]const u8 {
 
 pub fn deinit(xfm: Model) void {
     const st = dsv41_state.of(xfm);
-    const held = if (st.model) |m| m.onEngine() else false;
     if (tp.on() and tp.isLead()) {
         tp.markShutdown();
         tp.lead(.shutdown, .{}, &.{}) catch {};
@@ -280,12 +274,6 @@ pub fn deinit(xfm: Model) void {
     st.deinit(xfm.allocator);
     arch_host.deinitHost(xfm);
     tp.deinit();
-    if (!held) return;
-    if (comptime mlx.enable_mlx) {
-        const breaks = mlx.rest_breaks.load(.monotonic);
-        const swallows = mlx.rest_swallows.load(.monotonic);
-        if (breaks != 0 or swallows != 0) log.warn("[engine] while MLX was at rest it was called {d} times and asked {d} settings that reached nothing (process totals): work outside its model's turn\n", .{ breaks, swallows });
-    }
 }
 
 pub fn resetCache(xfm: Model) !void {
@@ -404,7 +392,6 @@ pub fn warmup(xfm: Model) !void {
     const was_suppressed = tp.leadSuppressed();
     if (tp.on()) tp.setSuppressLead(true);
     defer if (tp.on()) tp.setSuppressLead(was_suppressed);
-    if (!cooler_side.onEngine(&xfm.config)) return xfm.warmupTrunk();
     const ds = dsv41_state.of(xfm);
     const m = ds.model orelse return xfm.warmupTrunk();
     const load_clock = @import("../load_clock.zig");
@@ -434,7 +421,7 @@ pub const host_sized_plan = true;
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const ds = dsv41_state.of(xfm);
     const m = ds.model orelse return error.Dsv41NoModel;
-    if (!m.onEngine() or m.plans != null or m.recorded != null) return;
+    if (m.plans != null or m.recorded != null) return;
     const reach: usize = bills_ledger.recordReach(&xfm.config);
     const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
     const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
@@ -502,7 +489,7 @@ pub fn planArena(xfm: Model, chunk: u32) !?u64 {
 /// Finalizes recorded plans at the widest chosen prefill chunk and allocates the shared static arena + tail alias.
 pub fn planBuild(xfm: Model) !void {
     const m = dsv41_state.modelOf(xfm) orelse return error.Dsv41NoModel;
-    if (!m.onEngine() or m.plans != null) return;
+    if (m.plans != null) return;
     try planRecord(xfm, null);
     const p = m.recorded.?;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
@@ -586,7 +573,7 @@ pub const memory_bill = struct {
         _: bool,
         want_vision: bool,
         mtp_on: bool,
-        engine: bool,
+        _: bool,
     ) !?@import("../model_weights.zig").ResidentSplit {
         const dsv41_source = @import("dsv41_source.zig");
         const want_stages = mtp_on and dsv41_source.shipsDsparkFromCatalog(catalog);
@@ -596,7 +583,6 @@ pub const memory_bill = struct {
             want_stages,
             want_vision,
             @import("../vision_common.zig").shared().vision_bf16,
-            engine,
         );
     }
 };
@@ -905,7 +891,6 @@ test "dsv41 arch: reconfigSeats enforces joined plan and PassFixed slot_cap boun
         .gpa = t.allocator,
         .s = xfm.s,
         .cfg = try config_file.parseText(config_file.release_config),
-        .on_engine = false,
         .serves_rows = true,
         .act = .bfloat16,
         .qat_on = false,

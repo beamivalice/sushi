@@ -244,13 +244,13 @@ pub fn restoredPeak(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, at: usi
     {
         const lent = if (m.serves_rows) dsv41_model.lendOwn(m) else null;
         defer if (lent) |l| l.end();
-        if (m.onEngine()) try dsv41_model.reserveNew(m, end);
+        try dsv41_model.reserveNew(m, end);
         try prefix.restore(m, &cp, ids[0..at]);
     }
     try prefix.bindRows(xfm, &ctx, end);
     mlx.engine.close();
     var rings: u64 = 0;
-    if (m.onEngine()) {
+    {
         const lent = if (m.serves_rows) dsv41_model.lendOwn(m) else null;
         defer if (lent) |l| l.end();
         if (try dsv41_model.currentState(m)) |st| rings = stateFixedRings(st);

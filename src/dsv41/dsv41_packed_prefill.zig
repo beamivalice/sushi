@@ -36,7 +36,7 @@ pub fn tokenLimit(region_rows: usize, static_chunk: usize, ids_rows: usize) usiz
 pub fn supported(xfm: *const trunk.Trunk) bool {
     const m = state.modelOf(xfm) orelse return false;
     // Offloaded compressed rows need per-request append and resolve windows.
-    if (m.kv_offload != null or tp.on() or tp.isLost() or !m.serves_rows or !m.onEngine() or
+    if (m.kv_offload != null or tp.on() or tp.isLost() or !m.serves_rows or
         m.plans == null or m.vocabSharded() or m.tap != null or m.trace != null or m.profile != null or
         weights.shared().width_probe != null or moe.streamsExperts(&m.experts)) return false;
     // Convergence is a whole-batch decision and could change one prompt's depth.
@@ -166,7 +166,6 @@ pub fn forwardPrefillRows(
 // streams once over the flat ids, before any layer needs a request-local view.
 fn begin(m: *model.Model, sg: forward.Seg, i: usize) !model.Pass {
     const st = &sg.request.state.?;
-    try model.flushMain(m, st);
     const len = sg.ids.len;
     var sh = try weights.Shared.init(m.gpa, (len + weights.SPAN - 1) / weights.SPAN);
     errdefer sh.deinit(m.gpa);

@@ -209,15 +209,8 @@ fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share:
         errdefer for (slots[0..base_slots]) |*sl| dsv41_snapshot.freeSlot(sl);
         try store.captureExtraSlots(st, slots[base_slots..], share, model.stateStream(m));
     }
-    if (m.onEngine()) {
-        const ph = m.placeholder orelse try m.ensurePlaceholder();
-        return fromSlots(allocator, slots, pos, ph);
-    }
-    // The placeholder of the absent slots is made where the state is, and the pool is told of it like a copy.
-    const host = mlx.engine.enter(model.stateStream(m));
-    defer host.end();
-    mlx.engine.room(&.{1});
-    return fromSlots(allocator, slots, pos, null);
+    const ph = m.placeholder orelse try m.ensurePlaceholder();
+    return fromSlots(allocator, slots, pos, ph);
 }
 
 /// The checkpoint that takes ownership of the arrays in `slots`, which are freed on a failure.
@@ -263,14 +256,8 @@ fn captureLive(allocator: std.mem.Allocator, m: *model.Model, p: *const LivePoin
             for (0..3) |k| try store.shareInto(&dst[k], src[k]);
         }
     }
-    if (m.onEngine()) {
-        const ph = m.placeholder orelse try m.ensurePlaceholder();
-        return fromSlots(allocator, slots, p.pos, ph);
-    }
-    const host = mlx.engine.enter(model.stateStream(m));
-    defer host.end();
-    mlx.engine.room(&.{1});
-    return fromSlots(allocator, slots, p.pos, null);
+    const ph = m.placeholder orelse try m.ensurePlaceholder();
+    return fromSlots(allocator, slots, p.pos, ph);
 }
 
 /// Makes the request's state `cp` over the first `cp.pos` of `ids`; the checkpoint's arrays are shared.
@@ -324,7 +311,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_src_extra_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
             return error.Dsv41CheckpointMismatch;
         }
-        if (m.onEngine() and mlx.mlx_array_dtype(sl[0]) != m.act) return error.Dsv41CheckpointMismatch;
+        if (mlx.mlx_array_dtype(sl[0]) != m.act) return error.Dsv41CheckpointMismatch;
     }
     errdefer dsv41_model.resetState(m);
     try dsv41_snapshot.restoreStateWithDspark(m, slots[0..saved_base], saved_has_ds, cp.pos, ids);
@@ -333,15 +320,15 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const s = model.stateStream(m);
         if (st.extra_rings.len == 0) {
             try st.initExtraRings(extra, expected_dst_extra_cap, m.cfg.head_dim, mlx.mlx_array_dtype(slots[saved_base][0]), s);
-            if (m.onEngine()) try store.ensureFixedOwners(st, &m.cfg, m.act, cur_has_ds, s);
+            try store.ensureFixedOwners(st, &m.cfg, m.act, cur_has_ds, s);
         }
         if (expected_src_extra_cap == expected_dst_extra_cap) {
-            try store.restoreExtraSlots(st, slots[saved_base..], m.onEngine(), s);
+            try store.restoreExtraSlots(st, slots[saved_base..], s);
         } else {
             for (st.extra_rings, slots[saved_base..]) |*ls, sl| {
                 const src_dt = mlx.mlx_array_dtype(sl[0]);
                 ls.win.dt = src_dt;
-                if (m.onEngine()) @memset(try mlx.engine.hostWritable(ls.win.buf.array), 0);
+                @memset(try mlx.engine.hostWritable(ls.win.buf.array), 0);
                 const src_ring: store.Ring = .{
                     .buf = mlx_pages.InPlace.adopt(sl[0], .ring),
                     .cap = expected_src_extra_cap,
@@ -443,7 +430,7 @@ pub const Live = struct {
             for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
             allocator.free(slots);
         }
-        if (m.onEngine()) if ((try model.liveSlot(m)).*) |*st| if (st.points != null) {
+        if ((try model.liveSlot(m)).*) |*st| if (st.points != null) {
             const src_slots = try allocator.alloc(store.Slot, n_slots);
             defer allocator.free(src_slots);
             @memset(src_slots, store.nil_slot);
@@ -564,7 +551,7 @@ pub const Live = struct {
             if (!store.present(sl[0]) or store.dim(sl[0], 0) != ls.win.cap or store.dim(sl[0], 1) != ls.win.width) {
                 return error.Dsv41CheckpointMismatch;
             }
-            if (m.onEngine() and mlx.mlx_array_dtype(sl[0]) != ls.win.dt) return error.Dsv41CheckpointMismatch;
+            if (mlx.mlx_array_dtype(sl[0]) != ls.win.dt) return error.Dsv41CheckpointMismatch;
         }
         const kept = try allocator.dupe(u32, self.tokens[0..p.pos]);
         errdefer allocator.free(kept);
@@ -572,7 +559,7 @@ pub const Live = struct {
             errdefer dsv41_model.resetState(m);
             try dsv41_snapshot.rollbackState(m, p.slots[0..base_slots], p.pos, prompt);
             if (p.slots.len > base_slots) {
-                try store.rollbackExtraSlots(st, p.slots[base_slots..], m.onEngine(), model.stateStream(m));
+                try store.rollbackExtraSlots(st, p.slots[base_slots..], model.stateStream(m));
             }
         }
         self.dropPointsPast(allocator, p.pos);
@@ -691,7 +678,7 @@ fn offloadIndexBytesPerToken(c: *const cfg_mod.Config) u64 {
 
 /// `setDiskGrownSpec` with `extra_layers` pass window rings (0 extra when loop is off).
 pub fn setDiskGrownSpecWithExtra(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, disk: *kv_disk_cache.DiskTier, extra_layers: usize) !void {
-    if (@import("../cooler_side.zig").onEngine(config)) disk.points_hold_state = true;
+    disk.points_hold_state = true;
     const c = cfg_mod.ofPtr(config) orelse return;
     const divs = try rowDivisorsWithExtra(allocator, c, config.drafterOn(), extra_layers);
     defer allocator.free(divs);
@@ -1550,8 +1537,8 @@ const Adapter = struct {
         if (end >= cur.n) try model.reserveFor(m, end) else cur.reach = end;
     }
 
-    pub fn usesDirectDiskRestore(m: State) bool {
-        return m.onEngine();
+    pub fn usesDirectDiskRestore(_: State) bool {
+        return true;
     }
 
     pub fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, _: *KVCache, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
@@ -1664,13 +1651,9 @@ const Adapter = struct {
         if (liveFor(hc, m)) |live| {
             if (cp.layers.len == snapshotLayers(m)) {
                 live.keepRestored(hc.allocator, m, &cp, entry_id) catch latch.drop();
-            } else if (m.onEngine()) {
+            } else {
                 live.keepRestoredFromState(hc.allocator, m, cp.pos, entry_id) catch latch.drop();
-            } else if (capture(hc.allocator, m, cp.pos)) |norm_val| {
-                var norm = norm_val;
-                defer norm.deinit(hc.allocator);
-                live.keepRestored(hc.allocator, m, &norm, entry_id) catch latch.drop();
-            } else |_| latch.drop();
+            }
         }
         log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ cp_pos, prompt_ids.len, sw.read() / std.time.ns_per_ms, cp_pos });
         return Bridge.diskLookupResult(entry_id, cp_pos);
@@ -1960,9 +1943,6 @@ test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly d
 
 test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero extra layers when loop is off" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();
@@ -1978,7 +1958,6 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
         .gpa = testing.allocator,
         .s = s,
         .cfg = c,
-        .on_engine = true,
         .act = .float32,
         .qat_on = false,
         .embed = undefined,
@@ -2059,7 +2038,6 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
         .gpa = testing.allocator,
         .s = s,
         .cfg = c,
-        .on_engine = true,
         .act = .float32,
         .qat_on = false,
         .embed = undefined,
@@ -2105,9 +2083,6 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
 
 test "dsv41 prefix: capture and restore preserve comp, idx_k, pend_kv, pend_gate, and extra_rings" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();
@@ -2134,7 +2109,6 @@ test "dsv41 prefix: capture and restore preserve comp, idx_k, pend_kv, pend_gate
         .gpa = testing.allocator,
         .s = s,
         .cfg = c,
-        .on_engine = true,
         .act = .float32,
         .qat_on = false,
         .embed = undefined,
@@ -2150,7 +2124,7 @@ test "dsv41 prefix: capture and restore preserve comp, idx_k, pend_kv, pend_gate
         _ = mlx.mlx_array_free(ph);
     };
     try mdl.dec_state.?.initExtraRings(1, c.window, c.head_dim, .float32, s);
-    try store.reserveState(&mdl.dec_state.?, &c, .float32, false, true, 8, s);
+    try store.reserveState(&mdl.dec_state.?, &c, .float32, false, 8, s);
 
     // Populate comp (1 row for pos=5, r=4), idx_k (1 row), pend_kv/pend_gate (1 row = 5 % 4), and extra_rings[0].
     const makeRow = struct {

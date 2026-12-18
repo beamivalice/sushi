@@ -119,12 +119,12 @@ pub const Rows = struct {
     /// `written`, evaluated) before any old one is freed, so a failure at any part frees what was built and leaves every
     /// part and `cap` as they were, never a part and `cap` that disagree.
     pub fn growTo(self: *Rows, cap: usize, s: S, written: bool) !void {
-        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+        if (mlx.engine.arenaActive()) {
             mlx.engine.setRefusal("dsv41_store.Rows.growTo: persistent row store growth refused during an active arena execution");
             return error.FixedBlocksHeld;
         }
-        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-        defer if (owned) |o| o.end();
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
         const Shape = struct { cols: usize, dtype: mlx.mlx_dtype };
         const olds = [2]*mlx_pages.InPlace{ &self.buf, &self.sbuf };
         var shapes: [2]Shape = undefined;
@@ -151,7 +151,7 @@ pub const Rows = struct {
     }
 
     pub fn put(buf: *mlx_pages.InPlace, x: A, at: usize, s: S) !void {
-        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+        if (mlx.engine.arenaActive()) {
             if (buf.array.ctx == null or !mlx.engine.isOurs(buf.array) or !(try mlx.engine.sole(buf.array))) {
                 mlx.engine.setRefusal("dsv41_store.Rows.put: buffer missing or held by another live view during an active arena execution");
                 return error.FixedBlocksHeld;
@@ -168,45 +168,39 @@ pub const Rows = struct {
         buf.* = next;
         if (@import("../tensor/plan/plan_api.zig").planned()) {
             next.landed(s) catch |e| {
-                if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) mlx.engine.dropPending(next.array);
+                if (mlx.engine.arenaActive()) mlx.engine.dropPending(next.array);
                 return e;
             };
         }
     }
 
-    /// `count` rows on MLX's page grid for every buffer that grows with these rows (`mlx_pages`), so each append writes in
-    /// place; the engine of our own appends in place at any size.
-    pub fn pagedCap(self: *const Rows, count: usize, s: S) usize {
-        if (mlx.engine.isStream(s)) return count;
-        const item: u64 = @import("../tensor/core.zig").itemSize(self.dtype);
-        const parts: []const u64 = if (self.pack) |pk| &.{ self.width / 2, self.width / pk.group } else &.{self.width * item};
-        return @intCast(mlx_pages.pagedCountAll(count, parts));
+    /// The engine of our own appends in place at any row count.
+    pub fn pagedCap(_: *const Rows, count: usize, _: S) usize {
+        return count;
     }
 
-    /// Whether this store is no larger than a request billed `billed` rows pays for: the bill on MLX's page grid, which
-    /// `Config.mlxForwardCap` adds (`rowsGridBytes`) and `pagedCap` sizes every store by.
-    pub fn fitsBill(self: *const Rows, billed: usize, s: S) bool {
-        return self.cap <= self.pagedCap(billed, s);
+    /// Whether this store is no larger than a request billed `billed` rows pays for.
+    pub fn fitsBill(self: *const Rows, billed: usize, _: S) bool {
+        return self.cap <= billed;
     }
 
     /// The grow the next append would make, made now: a buffer of this state's own with that append's slack.
     pub fn reserve(self: *Rows, s: S) !void {
         if (self.used == 0) return;
-        try self.regrow(self.pagedCap(cfg_mod.reservedRows(self.used), s), s);
+        try self.regrow(cfg_mod.reservedRows(self.used), s);
     }
 
-    /// The store of a request that ends at `goal` rows: its buffers made that long now with the rows it holds kept (none
-    /// yet, when it holds none), so no append makes or grows one.
+    /// The store of a request that ends at `goal` rows: its buffers made that long now with the rows it holds kept.
     pub fn bind(self: *Rows, goal: usize, s: S) !void {
         self.goal = goal;
-        const cap = self.pagedCap(@max(goal, self.used), s);
+        const cap = @max(goal, self.used);
         if (cap != self.cap) try self.regrow(cap, s);
     }
 
     /// Cooler reservation: size the store to `cap` rows (growing or shrinking cleanly between requests), or free when 0.
     pub fn reserveFor(self: *Rows, cap: usize, s: S) !void {
         self.goal = cap;
-        const target = self.pagedCap(@max(cap, self.used), s);
+        const target = @max(cap, self.used);
         if (target == 0) {
             self.deinit();
             self.cap = 0;
@@ -240,7 +234,7 @@ pub const Rows = struct {
         const s = sc.s;
         if (self.used + n > self.cap) {
             shared().store_grows += 1;
-            const cap = self.pagedCap(cfg_mod.grownRows(self.cap, self.used, n, self.goal), s);
+            const cap = cfg_mod.grownRows(self.cap, self.used, n, self.goal);
             try self.growTo(cap, s, false);
         }
         if (self.pack) |pk| {
@@ -279,13 +273,7 @@ pub const Ring = struct {
     dt: mlx.mlx_dtype,
 
     pub fn init(cap: usize, width: usize, dt: mlx.mlx_dtype, s: S) !Ring {
-        if (mlx.engine.isStream(s)) {
-            return .{ .buf = try mlx_pages.ringBuffer(&.{ ci(cap), ci(width) }, dt, s), .cap = cap, .width = width, .dt = dt };
-        }
-        var z = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(z);
-        try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ ci(cap), ci(width) }, 2, dt, s));
-        return .{ .buf = mlx_pages.InPlace.adopt(z, .ring), .cap = cap, .width = width, .dt = dt };
+        return .{ .buf = try mlx_pages.ringBuffer(&.{ ci(cap), ci(width) }, dt, s), .cap = cap, .width = width, .dt = dt };
     }
 
     pub fn deinit(self: *Ring) void {
@@ -566,8 +554,6 @@ pub const State = struct {
     hist: std.ArrayList(u32) = .empty,
     /// Per DSpark stage: the window of the main stream's keys for the committed positions.
     ds: []Ring = &.{},
-    /// The stage rings hold a commit no pass has submitted yet (`commitMain` lazy); `flushMain` submits it.
-    main_lazy: bool = false,
     verify: ?Verify = null,
     /// Fixed Cooler verify buffers (`r - 1 + ring_slack` rows) and main hidden rows (`ring_slack` rows).
     verify_pend_kv: [cfg_mod.max_layers]?A = @splat(null),
@@ -620,8 +606,8 @@ pub const State = struct {
     pub fn initExtraRings(self: *State, count: usize, cap: usize, width: usize, dt: mlx.mlx_dtype, s: S) !void {
         self.deinitExtraRings();
         if (count == 0) return;
-        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-        defer if (owned) |o| o.end();
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
         const rings = try self.gpa.alloc(LState, count);
         var made: usize = 0;
         errdefer {
@@ -641,7 +627,7 @@ pub const State = struct {
             for (v_rings[0..v_made]) |*r| r.deinit();
             if (v_rings.len != 0) self.gpa.free(v_rings);
         }
-        if (self.ds.len > 0 and mlx.engine.isStream(s)) {
+        if (self.ds.len > 0) {
             v_rings = try self.gpa.alloc(Ring, count);
             for (v_rings) |*r| {
                 r.* = try Ring.init(cap, width, dt, s);
@@ -702,7 +688,6 @@ pub const State = struct {
         self.dropVerify();
         self.n = 0;
         self.owner = 0;
-        self.main_lazy = false;
         self.bound_fresh = false;
         self.hist.clearRetainingCapacity();
         for (self.layers) |*ls| {
@@ -730,10 +715,10 @@ pub const State = struct {
         const v = &(self.verify orelse return error.Dsv41NoVerify);
         const n = self.extra_rings.len;
         if (n == 0 or v.extra_rings.len != 0) return;
-        const use_fixed = mlx.engine.isStream(s) and self.verify_extra_rings.len == n;
-        const owned = if (!use_fixed and mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        const use_fixed = self.verify_extra_rings.len == n;
+        const owned = if (!use_fixed) mlx.engine.widePhase() else null;
         defer if (owned) |o| o.end();
-        if (!use_fixed and mlx.engine.isStream(s)) {
+        if (!use_fixed) {
             const lens = try self.gpa.alloc(usize, 3 * n);
             defer self.gpa.free(lens);
             for (self.extra_rings, 0..) |*ls, i| {
@@ -777,14 +762,7 @@ pub const State = struct {
             } else {
                 var snap = try Ring.init(ls.win.cap, ls.win.width, ls.win.dt, s);
                 errdefer snap.deinit();
-                if (mlx.engine.isStream(s)) {
-                    try snap.writeAll(ls.win.buf.array, s);
-                } else {
-                    const copy = try ownedRows(ls.win.buf.array, ls.win.cap, s);
-                    errdefer _ = mlx.mlx_array_free(copy);
-                    try mlx.check(mlx.mlx_array_eval(copy));
-                    snap.replace(copy);
-                }
+                try snap.writeAll(ls.win.buf.array, s);
                 rings[i] = .{ .win = snap };
             }
             made += 1;
@@ -810,11 +788,7 @@ pub const State = struct {
             return error.Dsv41CheckpointMismatch;
         }
         for (self.extra_rings, v.extra_rings, 0..) |*ls, *snap, i| {
-            if (mlx.engine.isStream(s)) {
-                try ls.win.writeAll(snap.win.buf.array, s);
-            } else {
-                try shareBuf(&ls.win.buf, snap.win.buf.array, .ring);
-            }
+            try ls.win.writeAll(snap.win.buf.array, s);
             ls.win.dt = snap.win.dt;
             if (ls.comp) |*r| r.used = v.extra_comp_used[i];
             if (ls.idx_k) |*r| r.used = v.extra_idx_used[i];
@@ -823,7 +797,7 @@ pub const State = struct {
             ls.pend_kv = none;
             ls.pend_gate = none;
             if (present(v.extra_pend_kv[i])) {
-                if (mlx.engine.isStream(s) and ls.pend_kv_buf != null) {
+                if (ls.pend_kv_buf != null) {
                     const bs = mlx.getShape(ls.pend_kv_buf.?);
                     try writeFixed(&ls.pend_kv_buf, v.extra_pend_kv[i], &.{ bs[0], bs[1] }, s);
                     ls.pend_kv = try headRows(ls.pend_kv_buf.?, rowsOf(v.extra_pend_kv[i]), s);
@@ -832,7 +806,7 @@ pub const State = struct {
                 }
             }
             if (present(v.extra_pend_gate[i])) {
-                if (mlx.engine.isStream(s) and ls.pend_gate_buf != null) {
+                if (ls.pend_gate_buf != null) {
                     const bs = mlx.getShape(ls.pend_gate_buf.?);
                     try writeFixed(&ls.pend_gate_buf, v.extra_pend_gate[i], &.{ bs[0], bs[1] }, s);
                     ls.pend_gate = try headRows(ls.pend_gate_buf.?, rowsOf(v.extra_pend_gate[i]), s);
@@ -1012,15 +986,7 @@ pub fn ownedRows(x: A, n: usize, s: S) !A {
     var copy = mlx.mlx_array_new();
     {
         errdefer _ = mlx.mlx_array_free(copy);
-        if (mlx.engine.isStream(s)) {
-            // The engine copies into one buffer of the pool; MLX's own copy shares, so there an add of zero makes one.
-            try mlx.check(mlx.engine.copyOwned(&copy, raw));
-        } else {
-            var zero = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(zero);
-            try mlx.check(mlx.mlx_zeros(&zero, &[_]c_int{1}, 1, raw_dt, s));
-            try mlx.check(mlx.mlx_add(&copy, raw, zero, s));
-        }
+        try mlx.check(mlx.engine.copyOwned(&copy, raw));
     }
     if (raw_dt == dt) return copy;
     defer _ = mlx.mlx_array_free(copy);
@@ -1102,21 +1068,19 @@ pub fn viewFixed(owner: A, shape: []const c_int, s: S) !A {
 /// Falls back to `storeFixed(pin_slot, live_view, cap, s)` whenever zero-copy pinning does not apply.
 pub fn pinFixedSlot(live_slot: *?A, pin_slot: *?A, live_view: A, cap: c_int, s: S) !A {
     if (live_view.ctx == null) return error.Dsv41CheckpointMismatch;
-    if (mlx.engine.isStream(s)) {
-        if (pin_slot.*) |pb| if (live_slot.*) |lb| {
-            if (isViewOf(live_view, lb) and
-                mlx.mlx_array_dtype(pb) == mlx.mlx_array_dtype(lb) and
-                std.mem.eql(c_int, mlx.getShape(pb), mlx.getShape(lb)) and
-                (mlx.engine.sole(pb) catch false))
-            {
-                var out = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_array_set(&out, live_view));
-                std.mem.swap(?A, live_slot, pin_slot);
-                return out;
-            }
-        };
-    }
+    if (pin_slot.*) |pb| if (live_slot.*) |lb| {
+        if (isViewOf(live_view, lb) and
+            mlx.mlx_array_dtype(pb) == mlx.mlx_array_dtype(lb) and
+            std.mem.eql(c_int, mlx.getShape(pb), mlx.getShape(lb)) and
+            (mlx.engine.sole(pb) catch false))
+        {
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_set(&out, live_view));
+            std.mem.swap(?A, live_slot, pin_slot);
+            return out;
+        }
+    };
     return storeFixed(pin_slot, live_view, cap, s);
 }
 
@@ -1143,16 +1107,6 @@ pub fn writeGroupBlock(blocks: *[2]?A, turn_ptr: *u1, joined: A, start: c_int, s
 /// A slot array the checkpoint holds; every real one is 2-D, and an absent one is stored as a one-byte placeholder.
 pub fn present(a: A) bool {
     return a.ctx != null and mlx.mlx_array_ndim(a) == 2 and mlx.mlx_array_size(a) > 0;
-}
-
-/// `shareInto` for a buffer later rows are written into: its record is read off `src`, a restore's own exact copy.
-pub fn shareBuf(dst: *mlx_pages.InPlace, src: A, grid: mlx_pages.Grid) !void {
-    dst.deinit();
-    if (!present(src)) return;
-    var copy = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(copy);
-    try mlx.check(mlx.mlx_array_set(&copy, src));
-    dst.* = mlx_pages.InPlace.adopt(copy, grid);
 }
 
 pub fn shareInto(dst: *A, src: A) !void {
@@ -1187,7 +1141,7 @@ pub fn slotCountWithExtra(c: *const cfg_mod.Config, dspark: bool, extra_layers: 
 /// Ensures `st` has every fixed owner (`pend_kv_buf`, `pend_gate_buf`, `verify_*`, `Points` slots) and row stores
 /// sized for a request reaching `reach` tokens. Enters `widePhase()` on Cooler so persistent owner allocations pass a
 /// closed pool cleanly.
-pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, reach: usize, s: S) !void {
+pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, reach: usize, s: S) !void {
     st.reach = reach;
     const owned = mlx.engine.widePhase();
     defer owned.end();
@@ -1199,13 +1153,11 @@ pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, ha
                 rows.sbuf = .none;
                 rows.cap = 0;
                 rows.goal = 0;
-            } else if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
+            } else try rows.reserveFor(goal, s);
         }
-        if (ls.idx_k) |*rows| {
-            if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
-        }
+        if (ls.idx_k) |*rows| try rows.reserveFor(goal, s);
     }
-    if (on_engine) try ensureFixedOwners(st, c, act, has_dspark, s);
+    try ensureFixedOwners(st, c, act, has_dspark, s);
 }
 
 pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, s: S) !void {
@@ -1391,10 +1343,10 @@ pub fn captureExtraSlots(st: *const State, out_extra: []Slot, share: bool, s: S)
     };
     const host = mlx.engine.enter(s);
     defer host.end();
-    const copy_small = !(mlx.engine.isStream(s) and share);
-    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned) |o| o.end();
-    if (mlx.engine.isStream(s) and !share) {
+    const copy_small = !share;
+    const owned = mlx.engine.widePhase();
+    defer owned.end();
+    if (!share) {
         const lens = try st.gpa.alloc(usize, 3 * st.extra_rings.len);
         defer st.gpa.free(lens);
         for (st.extra_rings, 0..) |*ls, i| {
@@ -1423,18 +1375,14 @@ pub fn captureExtraSlots(st: *const State, out_extra: []Slot, share: bool, s: S)
 }
 
 /// Restores `st.extra_rings` from `src_extra` (length `st.extra_rings.len`). Atomic validation before mutating.
-pub fn restoreExtraSlots(st: *State, src_extra: []const Slot, on_engine: bool, s: S) !void {
+pub fn restoreExtraSlots(st: *State, src_extra: []const Slot, s: S) !void {
     if (src_extra.len != st.extra_rings.len) return error.Dsv41CheckpointMismatch;
     if (st.extra_rings.len == 0) return;
     for (st.extra_rings, src_extra) |*ls, sl| {
         if (!present(sl[0]) or dim(sl[0], 0) != ls.win.cap or dim(sl[0], 1) != ls.win.width) return error.Dsv41CheckpointMismatch;
     }
     for (st.extra_rings, src_extra) |*ls, sl| {
-        if (on_engine) {
-            try ls.win.writeAll(sl[0], s);
-        } else {
-            try shareBuf(&ls.win.buf, sl[0], .ring);
-        }
+        try ls.win.writeAll(sl[0], s);
         ls.win.dt = mlx.mlx_array_dtype(sl[0]);
         if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
         if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
@@ -1446,13 +1394,13 @@ pub fn restoreExtraSlots(st: *State, src_extra: []const Slot, on_engine: bool, s
 }
 
 /// Rolls back `st.extra_rings` to `src_extra` (a live restore point's extra window rings).
-pub fn rollbackExtraSlots(st: *State, src_extra: []const Slot, on_engine: bool, s: S) !void {
-    return restoreExtraSlots(st, src_extra, on_engine, s);
+pub fn rollbackExtraSlots(st: *State, src_extra: []const Slot, s: S) !void {
+    return restoreExtraSlots(st, src_extra, s);
 }
 
 /// Empties `st` in place for `restoreBegin`: keeps all ring/row/point/fixed allocations so a subsequent
 /// `DiskTier.beginPoint` writes into `st`'s own buffers with zero pool asks.
-pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, pos: usize, s: S) !void {
+pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, pos: usize, s: S) !void {
     st.reset();
     if (st.offload_rt != null) {
         for (st.layers) |*ls| if (ls.comp) |*r| {
@@ -1464,7 +1412,7 @@ pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype,
         };
     }
     const need_reach = @max(pos, st.reach);
-    try reserveState(st, c, act, has_dspark, on_engine, need_reach, s);
+    try reserveState(st, c, act, has_dspark, need_reach, s);
     // Replace any shared live rings so hostWritable writes into sole buffers.
     const owned = mlx.engine.widePhase();
     defer owned.end();
@@ -1886,9 +1834,6 @@ const testing = std.testing;
 
 test "dsv41 store: rowBytes handles 0-row arrays and Ring.read handles windows wider than 512 and invalid ranges" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();
@@ -1931,9 +1876,6 @@ test "dsv41 store: rowBytes handles 0-row arrays and Ring.read handles windows w
 
 test "dsv41 store: restoreDest rejects null-ctx sbuf, negative shapes, and overflowing rows, and restoreEnd is atomic on mismatch" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();
@@ -1958,7 +1900,7 @@ test "dsv41 store: restoreDest rejects null-ctx sbuf, negative shapes, and overf
     }
     var st: State = .{ .gpa = testing.allocator, .layers = layers };
     defer st.deinit();
-    try reserveState(&st, &c, .float32, false, true, 8, s);
+    try reserveState(&st, &c, .float32, false, 8, s);
 
     // Layer 0 comp has pack == null so sbuf.array.ctx == null; restoreDest must return mismatch, not crash.
     try expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 2, 1, 0, .uint8, &.{ 1, 4 }));
@@ -1987,9 +1929,6 @@ test "dsv41 store: restoreDest rejects null-ctx sbuf, negative shapes, and overf
 
 test "dsv41 store: writeFixed and storeFixed reject overflowing shapes and handle zero-element tensors, and copyCheckpointIntoFixedSlot rejects missing slots" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();
@@ -2026,9 +1965,6 @@ test "dsv41 store: writeFixed and storeFixed reject overflowing shapes and handl
 
 test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpark and skips pending buffers on non-KV-source layers" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();
@@ -2119,9 +2055,6 @@ test "dsv41 store: PassFixed.urows enables cache_unpacked on slots 1..63 at rows
 
 test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all joined slots" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
 
     const c: cfg_mod.Config = .{
@@ -2227,9 +2160,6 @@ fn writeRingConstF32(ring: *Ring, base: f32, s: S) !void {
 
 test "dsv41 store: extra_rings init, swapPassRing, Verify rollback, Points snapshot/restore, and zero-alloc when off" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();
@@ -2344,7 +2274,7 @@ test "dsv41 store: extra_rings init, swapPassRing, Verify rollback, Points snaps
     // Mutate extra rings, then restore from the fixed point slot.
     try writeRingConstF32(&st.extra_rings[0].win, 777.0, s);
     try writeRingConstF32(&st.extra_rings[1].win, 666.0, s);
-    try restoreExtraSlots(&st, copied[2 * c.layers ..], true, s);
+    try restoreExtraSlots(&st, copied[2 * c.layers ..], s);
     {
         var sc = Scope.plain(testing.allocator, s);
         defer sc.deinit();
@@ -2382,9 +2312,6 @@ test "dsv41 store: extra_rings init, swapPassRing, Verify rollback, Points snaps
 
 test "dsv41 store: Ring.copyRowsFrom copies contiguous and wrapped slots in place while keeping both rings sole" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();
@@ -2435,9 +2362,6 @@ test "dsv41 store: Ring.copyRowsFrom copies contiguous and wrapped slots in plac
 
 test "dsv41 store: pinFixedSlot swaps matching sole owners zero-copy, viewFixed reshapes flat owners, and fallback copies safely" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const wide = mlx.engine.widePhase();
     defer wide.end();

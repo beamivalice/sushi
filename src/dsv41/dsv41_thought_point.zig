@@ -10,7 +10,6 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const model_settings = @import("../model_settings.zig");
 const log = @import("../log.zig");
 const dsv41_model = @import("dsv41_model.zig");
-const dsv41_store = @import("dsv41_store.zig");
 const sched_types = @import("../arch/sched_types.zig");
 const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
@@ -115,7 +114,7 @@ pub fn dsv41StateBytes(s: *const sched_types.SlotConstView) u64 {
     const hc = s.model.prefix_cache orelse return 0;
     const r = if (s.request.*) |*sr| sr.asConst(.dsv41, dsv41_model.Request) orelse return 0 else return 0;
     const rec = &dsv41_prefix.lives(hc).recs[r.seat orelse return 0];
-    return if (dsv.onEngine()) @as(u64, rec.tokens.len) * @sizeOf(u32) else rec.bytes();
+    return @as(u64, rec.tokens.len) * @sizeOf(u32);
 }
 
 /// `dsv41StateBytes` of the model alone, with no request on it: what it keeps for the next one, a joined load every
@@ -124,16 +123,11 @@ pub fn dsv41StateBytes(s: *const sched_types.SlotConstView) u64 {
 pub fn dsv41ModelStateBytes(entry: LoadedView) u64 {
     const dsv = dsv41_state.modelOf(entry.trunk orelse return 0) orelse return 0;
     if (dsv.serves_rows) return if (entry.prefix_cache) |hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
-    if (dsv.onEngine()) {
-        var bytes: u64 = if (dsv.dec_state) |*st| @import("dsv41_store.zig").heldBytes(st) else 0;
-        if (entry.prefix_cache) |hc| {
-            const live = dsv41_prefix.liveOf(hc);
-            bytes += @as(u64, live.tokens.len) * @sizeOf(u32);
-        }
-        return bytes;
+    var bytes: u64 = if (dsv.dec_state) |*st| @import("dsv41_store.zig").heldBytes(st) else 0;
+    if (entry.prefix_cache) |hc| {
+        const live = dsv41_prefix.liveOf(hc);
+        bytes += @as(u64, live.tokens.len) * @sizeOf(u32);
     }
-    var bytes: u64 = if (dsv.dec_state) |*st| dsv41_store.stateBytes(st) else 0;
-    if (entry.prefix_cache) |hc| bytes += dsv41_prefix.liveBytes(hc);
     return bytes;
 }
 

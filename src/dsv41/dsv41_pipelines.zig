@@ -179,7 +179,6 @@ const Served = struct {
         self.config.expert_cache_bytes = 64 << 20;
         self.config.expert_source_dir = try a.dupe(u8, dir);
         self.config.test_skip_warm = true;
-        @import("../cooler_side.zig").forTest(&self.config, true);
         self.weights = try model_weights.loadWeightsForConfig(io, a, dir, &self.config, false);
         errdefer self.weights.deinit();
         self.xfm = try trunk_mod.Trunk.init(io, a, self.config, &self.weights);

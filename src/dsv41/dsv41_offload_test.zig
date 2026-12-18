@@ -105,16 +105,6 @@ fn rtOptions(dir: []const u8, gov: *governor_mod.Governor, n_slabs: u32, max_slo
     };
 }
 
-fn gpuOn() !mlx.mlx_stream {
-    try mlx.requireGpu();
-    mlx.engine.enabled = true;
-    return mlx.engine.stream();
-}
-
-fn gpuOff(was: bool) void {
-    mlx.engine.enabled = was;
-}
-
 const PackedRows = struct { codes: []u8, scales: []u8 };
 
 fn makePacked(alloc: std.mem.Allocator, seed: u64, n_rows: usize) !PackedRows {
@@ -213,14 +203,7 @@ fn sleepMs(ms: u64) void {
 // ── Test 1: Bit-exactness (direct LUT) ───────────────────────────────────────
 
 test "dsv41 offload: direct LUT unpackPicks is bit-exact vs stock qat (200 rows, 4 slabs, mixed picks)" {
-    const was_pre = mlx.engine.enabled;
-    _ = was_pre;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
-    const s = gpuOn() catch unreachable;
-    _ = s;
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
     defer sc.deinit();
 
@@ -254,9 +237,6 @@ test "dsv41 offload: direct LUT unpackPicks is bit-exact vs stock qat (200 rows,
 
 test "dsv41 offload: Split-CB spillover round-trips cold evicted rows bit-exactly (2400 rows, 32 slabs)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -335,9 +315,6 @@ test "dsv41 offload: Split-CB spillover round-trips cold evicted rows bit-exactl
 
 test "dsv41 offload: mid-append pool exhaustion preserves the already collected prefix" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -368,9 +345,6 @@ test "dsv41 offload: mid-append pool exhaustion preserves the already collected 
 
 test "dsv41 offload: direct LUT transitions seamlessly to Split-CB past pool capacity (32 slabs)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -408,9 +382,6 @@ test "dsv41 offload: direct LUT transitions seamlessly to Split-CB past pool cap
 
 test "dsv41 offload: truncateLayer rollback at mid-slab row 118 keeps prefix and accepts fresh rows" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -464,9 +435,6 @@ test "dsv41 offload: truncateLayer rollback at mid-slab row 118 keeps prefix and
 
 test "dsv41 offload: four concurrent slots stay isolated under eviction pressure (c=4)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -513,9 +481,6 @@ test "dsv41 offload: four concurrent slots stay isolated under eviction pressure
 
 test "dsv41 offload: plan.Mode.dry is a strict no-op and governor expert reads yield prefetch without blocking P0" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -596,9 +561,6 @@ test "dsv41 offload: plan.Mode.dry is a strict no-op and governor expert reads y
 
 test "dsv41 offload: host snapshot bridge round-trips 2000+ spilled rows into a second slot bit-identically" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -648,9 +610,6 @@ test "dsv41 offload: host snapshot bridge round-trips 2000+ spilled rows into a 
 
 test "dsv41_offload: prefill direct-LUT, Split-CB prefill spillover, and dryOn host ops" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -831,9 +790,6 @@ test "dsv41_offload: prefill direct-LUT, Split-CB prefill spillover, and dryOn h
 
 test "dsv41 offload: c=4 multi-slot Direct-LUT to Split-CB transition, 16-row Split-CB prefill, and SSD spillover parity" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -920,9 +876,6 @@ test "dsv41 offload: c=4 multi-slot Direct-LUT to Split-CB transition, 16-row Sp
 
 test "dsv41 offload: Two-FD .kvp prefix sidecar snapshot + Direct-LUT and zero-copy overflow restore with append continuation" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -1097,9 +1050,6 @@ test "dsv41 offload: Two-FD .kvp prefix sidecar snapshot + Direct-LUT and zero-c
 
 test "dsv41 offload: Direct-LUT >128 pages (161 pages / 9000 rows) append, .kvp snapshot/restore, truncate, and zero-leak free" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer gpuOff(was);
     const eng_scope = api.enter(mlx.engine.stream());
     defer eng_scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -1178,7 +1128,6 @@ test "DeepSeek unload detaches offload from a request that outlives its seat" {
         .gpa = a,
         .s = api.stream(),
         .cfg = miniCfg(),
-        .on_engine = true,
         .act = .float32,
         .qat_on = false,
         .embed = undefined,

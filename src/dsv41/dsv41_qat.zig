@@ -308,13 +308,12 @@ var hc_split_cfgs: metal_def.CfgCache = .{};
 var hc_split_eps: @import("sushi_exl3").side_cache.SideCache(u32, 4) = .{};
 
 fn getHcSplitEps(sc: *Scope, eps: f32) !A {
-    const side: u1 = @intFromBool(mlx.engine.isStream(sc.s));
     const key: u32 = @bitCast(eps);
-    if (hc_split_eps.get(side, key)) |arr| return arr;
+    if (hc_split_eps.get(1, key)) |arr| return arr;
     if (mlx.engine.planActive()) return sc.floats(&.{eps}, &.{1});
     const scope = mlx.engine.enter(sc.s);
     defer scope.end();
-    return hc_split_eps.put(side, key, mlx.mlx_array_new_data(&eps, &[_]c_int{1}, 1, .float32));
+    return hc_split_eps.put(1, key, mlx.mlx_array_new_data(&eps, &[_]c_int{1}, 1, .float32));
 }
 
 pub const Split = struct { pre: A, post: A, comb: A };

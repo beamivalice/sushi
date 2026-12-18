@@ -6,9 +6,6 @@ test "adaptive trunk columns match physically split STQ projections on Cooler" {
     const mlx = @import("../mlx.zig");
     const exl3 = @import("sushi_exl3");
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -255,9 +252,6 @@ fn checkAdaptiveArena(m: *M) !void {
 
 test "adaptive four-layer rebind matches physical pack and pair-major expert shards" {
     try mlx_api.requireGpu();
-    const was = mlx_api.engine.enabled;
-    mlx_api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx_api.engine.stream();
     const host = mlx_api.engine.enter(s);
@@ -298,7 +292,6 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
         .gpa = alloc,
         .s = s,
         .cfg = .{ .dim = 128, .hc_mult = 4, .top_k = 1, .heads = 4, .o_groups = 4, .moe_inter = 512, .vocab = 512, .head_dim = 128, .rope_dim = 64, .o_lora = 128, .layers = 4 },
-        .on_engine = true,
         .adaptive_tp = true,
         .act = .float16,
         .qat_on = false,
@@ -486,9 +479,6 @@ test "adaptive embedding writes match the projection oracle before hc broadcast"
     const model = @import("dsv41_model.zig");
     const abl = @import("../ablation.zig");
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const host = mlx.engine.enter(mlx.engine.stream());
     defer host.end();
     var sc = @import("dsv41_scope.zig").Scope.plain(std.testing.allocator, mlx.engine.stream());
@@ -523,9 +513,6 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     const abl = @import("../ablation.zig");
     const scopes = @import("dsv41_scope.zig");
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const host = mlx.engine.enter(mlx.engine.stream());
     defer host.end();
     var sc = scopes.Scope.plain(std.testing.allocator, mlx.engine.stream());
@@ -573,9 +560,6 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
 
 test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching full-width bit-for-bit" {
     try mlx_api.requireGpu();
-    const was = mlx_api.engine.enabled;
-    mlx_api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx_api.engine.stream();
     const host = mlx_api.engine.enter(s);
@@ -665,7 +649,6 @@ test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching fu
             .n_mtp = 1,
             .dspark = .{ .block = 5, .experts = 2, .top_k = 1, .rank = rank_dim },
         },
-        .on_engine = true,
         .adaptive_tp = true,
         .act = .float16,
         .qat_on = false,
@@ -733,9 +716,6 @@ test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching fu
 
 test "adaptive TP shards non-divisible DSpark dims, fused shared+routed output, attention projections, and prewarms DSpark safely" {
     try mlx_api.requireGpu();
-    const was = mlx_api.engine.enabled;
-    mlx_api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx_api.engine.stream();
     const host = mlx_api.engine.enter(s);
@@ -831,7 +811,6 @@ test "adaptive TP shards non-divisible DSpark dims, fused shared+routed output, 
             .n_mtp = 1,
             .dspark = .{ .block = 5, .experts = 2, .top_k = 1, .rank = rank_dim },
         },
-        .on_engine = true,
         .adaptive_tp = true,
         .act = .bfloat16,
         .qat_on = false,
@@ -942,9 +921,6 @@ test "adaptive TP shards non-divisible DSpark dims, fused shared+routed output, 
 
 test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and sharded Markov PSOs with zero late compiles" {
     try mlx_api.requireGpu();
-    const was = mlx_api.engine.enabled;
-    mlx_api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx_api.engine.stream();
     const host = mlx_api.engine.enter(s);
@@ -1006,7 +982,6 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
             .n_mtp = 1,
             .dspark = .{ .block = 5, .experts = experts, .top_k = 1, .rank = rank_dim },
         },
-        .on_engine = true,
         .adaptive_tp = true,
         .act = .bfloat16,
         .qat_on = false,

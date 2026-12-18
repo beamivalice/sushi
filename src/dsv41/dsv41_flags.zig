@@ -195,12 +195,6 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
     if (use.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos) if (use.loop.depth) |d| if (d < 3) {
         return "--loop-exit-cos acts after pass 1: it needs --loop-depth 3 or more";
     };
-    if (use.loop.isRequested()) {
-        switch (@import("../cooler_side.zig").sideOf(config)) {
-            .mlx_gap => return "--loop requires Sushi Cooler on deepseek_v41; drop --loop",
-            .engine, .mlx_no_engine => {},
-        }
-    }
     return null;
 }
 

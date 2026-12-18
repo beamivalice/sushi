@@ -688,7 +688,6 @@ fn launchBatch(sc: *Scope, q: A, slots: []const SpanSlot, splits: usize, dst: Sp
 /// Cooler engine stream. Handles intra-segment split-count boundaries without dropping `og` or
 /// running an intermediate `concat`.
 pub fn attnDecodeSpan(sc: *Scope, a: kernels.DecodeArgs, dst: SpanDst) !A {
-    if (!mlx.engine.isStream(sc.s)) return error.TensorUnsupported;
     if (a.mixes != null) return error.TensorUnsupported;
     const L = dim(a.q, 0);
     if (L == 0 or dst.rows == 0 or dst.first > dst.rows or L > dst.rows - dst.first) return error.TensorShape;
@@ -909,7 +908,6 @@ pub fn unpackPicksDedup(
     group: usize,
     dt: mlx.mlx_dtype,
 ) !qat_mod.UnpackedPicks {
-    if (!mlx.engine.isStream(sc.s)) return error.TensorUnsupported;
     const L = dim(topk, 0);
     const K = dim(topk, 1);
     const w = dim(codes, 1) * 2;
@@ -937,7 +935,6 @@ pub fn unpackPicksDedup(
 /// Precompiles `dsv41_topk_dedup` and `dsv41_unpack_picks_unique` before `core.seal()` so both `1x`
 /// verify (`serves_rows == false`) and joined verify hit 0 late PSOs.
 pub fn warmDedupPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, head_dim: usize, act: mlx.mlx_dtype) !void {
-    if (!mlx.engine.isStream(s)) return;
     if (!unpackPicksDedupFits(2, 1, 1, head_dim, 16, act)) return;
     var sc = Scope.plain(gpa, s);
     defer sc.deinit();
@@ -973,7 +970,6 @@ pub fn kvRowRingBatchInPlace(
     qat: bool,
     targets: []const RingTarget,
 ) !bool {
-    if (!mlx.engine.isStream(sc.s)) return false;
     if (kv.ctx == null or w.ctx == null or freqs.ctx == null or pos.ctx == null) return false;
     if (!mlx.engine.isOurs(kv) or !mlx.engine.isOurs(w) or !mlx.engine.isOurs(freqs) or !mlx.engine.isOurs(pos)) return false;
     if (targets.len < 2) return false;
@@ -1161,7 +1157,6 @@ pub const WarmSpec = struct {
 /// - `dsv41_kv_row_ring_ip_batch`.
 /// Covers `--no-dspark`, `p.joined == 2`, off-plan wide runs, `--loop` short windows, and `--adaptive-tp` `o_groups`.
 pub fn warmSpanPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, spec: WarmSpec) !void {
-    if (!mlx.engine.isStream(s)) return;
     const H = spec.heads;
     const D = spec.head_dim;
     const rd = spec.rope_dim;
@@ -1588,9 +1583,6 @@ fn makeF32(sc: *Scope, rnd: std.Random, shape: []const c_int, spread: f32) !A {
 
 test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat bit-identically (SIMD + NAX, single + split-K)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -1726,9 +1718,6 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
 
 test "dsv41_mla_joined: kvRowRingBatchInPlace matches per-segment kvRowRingInPlace across n=2,5,8" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -1797,9 +1786,6 @@ test "dsv41_mla_joined: kvRowRingBatchInPlace matches per-segment kvRowRingInPla
 
 test "dsv41_mla_joined: denseF32x stays width-exact up to L=32 (JOINED_NARROW_ROWS)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -1822,9 +1808,6 @@ test "dsv41_mla_joined: denseF32x stays width-exact up to L=32 (JOINED_NARROW_RO
 test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merge, and batched KV ring PSOs" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
 
     const spec: WarmSpec = .{
@@ -1911,9 +1894,6 @@ test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merg
 
 test "dsv41_mla_joined: unpackPicksDedup matches qat.unpackPicks bit-identically across L=2..6, overlaps, holes, and OOB" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -1997,9 +1977,6 @@ test "dsv41_mla_joined: unpackPicksDedup matches qat.unpackPicks bit-identically
 
 test "dsv41_mla_joined: topk_dedup bitset multi-chunk (nc>8192), boundary nc=65536, nc=0, and nc=65537 bitonic parity" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -2127,9 +2104,6 @@ test "dsv41_mla_joined: topk_dedup bitset multi-chunk (nc>8192), boundary nc=655
 test "dsv41_mla_joined: attnDecodeSpan MQ KV-sharing matches single-Q attnDecode across L=1..6, causal tails, sink, RoPE, QAT, unpacked + packed FP4" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -2283,9 +2257,6 @@ test "dsv41_mla_joined: attnDecodeSpan MQ KV-sharing matches single-Q attnDecode
 
 test "dsv41_mla_joined: kvRowRingBatchInPlace handles n=9,10 multi-chunk writes and rejects invalid chunk 1 without mutating chunk 0" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -2381,9 +2352,6 @@ test "dsv41_mla_joined: kvRowRingBatchInPlace handles n=9,10 multi-chunk writes 
 
 test "dsv41_mla_joined: 64-slot joined decode B=32,64 attnDecodeSpan matches per-slot attnDecode (packed sparse DSA)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -2475,9 +2443,6 @@ test "dsv41_mla_joined: 64-slot joined decode B=32,64 attnDecodeSpan matches per
 
 test "dsv41_mla_joined: kvRowRingBatchInPlace B=32,64 joined slots matches per-slot kvRowRingInPlace" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -2531,9 +2496,6 @@ test "dsv41_mla_joined: kvRowRingBatchInPlace B=32,64 joined slots matches per-s
 test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=512, mixed window/ratio/K=0, and fallbacks" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -2835,9 +2797,6 @@ fn checkBatchMatchesSpan(sc: *Scope, q: A, slots: []const SpanSlot) !void {
 test "dsv41_mla_joined: MS4 4x8 and 8x8 QAT FP8 match two-split spans byte-for-byte with one live key" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
     defer sc.deinit();
     var prng = std.Random.DefaultPrng.init(0x6488);

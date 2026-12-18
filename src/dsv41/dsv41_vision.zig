@@ -279,8 +279,8 @@ pub fn quantizedBytes(out: u64, in: u64) u64 {
     return common.quantizedBytes(out, in, QUANT_GROUP);
 }
 
-pub fn quantizedHeldBytes(out: u64, in: u64, engine: bool) u64 {
-    return common.quantizedHeldBytes(out, in, QUANT_GROUP, engine);
+pub fn quantizedHeldBytes(out: u64, in: u64) u64 {
+    return common.quantizedHeldBytes(out, in, QUANT_GROUP, true);
 }
 
 /// The rows the tower sees for the images a processor admits: ViT patches (every ViT linear's rows, and the keys of
@@ -385,7 +385,7 @@ fn lin(ld: *Load, comptime fmt: []const u8, args: anytype, out_dim: usize, in_di
         ld.bf16_bytes += 2 * out_dim * in_dim;
         return l;
     }
-    if (mlx.engine.isStream(ld.s) and ld.consume) {
+    if (ld.consume) {
         // The codes, scales and biases outlive every forward: the pool's cap rises by them.
         const groups = 2 * out_dim * (in_dim / QUANT_GROUP);
         mlx.engine.room(&.{ out_dim * in_dim * common.QUANT_BITS / 8, groups, groups });
@@ -403,10 +403,8 @@ fn lin(ld: *Load, comptime fmt: []const u8, args: anytype, out_dim: usize, in_di
 
 pub const Dsv41Vision = struct {
     allocator: std.mem.Allocator,
-    /// MLX's stream: the whole forward runs on it when `own` is off, and so does that load's requantization.
+    /// Cooler engine stream.
     s: mlx.mlx_stream,
-    /// The forward runs on the engine of our own, on its stream and with its ops: set at the load that serves on the engine.
-    own: bool = false,
     v: cfg_mod.Vision,
     /// The text width an aligner row and a delimiter take.
     out_dim: u32,
@@ -434,44 +432,30 @@ pub const Dsv41Vision = struct {
         const quantize_at_load = !common.shared().vision_bf16;
         const c = cfg_mod.ofPtr(&config) orelse return error.MissingVisionWeights;
         const v = c.vision orelse return error.MissingVisionWeights;
-        var own = false;
-        if (@import("../cooler_side.zig").onEngine(&config)) {
-            // Decided here, once: a Cooler load runs nothing on MLX, so a tower the engine cannot run refuses the load.
-            if (engineGap(v)) |g| {
-                log.err("[vision] Sushi Cooler does not support this vision tower: an image of {d} rows reaches {s}\n", .{ g.rows, g.what });
-                return error.VisionTowerNotPorted;
-            }
-            if (!mlx.engine.isEnabled()) return error.EngineNotEnabled;
-            own = true;
+        if (engineGap(v)) |g| {
+            log.err("[vision] Sushi Cooler does not support this vision tower: an image of {d} rows reaches {s}\n", .{ g.rows, g.what });
+            return error.VisionTowerNotPorted;
         }
         // The requantization's kernel is this load's to make, as the warm's are.
-        const making = @import("../arch/handle.zig").making(own);
+        const making = @import("../arch/handle.zig").making(true);
         defer if (making) |seal| seal.end();
-        var self = try load(allocator, config, weights, quantize_at_load, own, consume);
+        var self = try load(allocator, config, weights, quantize_at_load, consume);
         errdefer self.deinit();
-        if (own) try self.useEngine();
+        try self.warmEngine();
         return self;
     }
 
-    /// From here the forward runs on the engine of our own, after a run of every pipeline an image can reach.
-    pub fn useEngine(self: *Dsv41Vision) !void {
-        if (!mlx.engine.isEnabled()) return error.EngineNotEnabled;
-        self.own = true;
-        errdefer self.own = false;
-        try self.warmEngine();
+    fn stream(_: *const Dsv41Vision) mlx.mlx_stream {
+        return mlx.engine.stream();
     }
 
-    fn stream(self: *const Dsv41Vision) mlx.mlx_stream {
-        return if (self.own) mlx.engine.stream() else self.s;
+    /// Cooler engine stream: where callers make patch arrays and join spans.
+    pub fn ownStream(_: *const Dsv41Vision) ?mlx.mlx_stream {
+        return mlx.engine.stream();
     }
 
-    /// The engine's stream when the tower runs there: where its caller makes patch arrays and joins spans.
-    pub fn ownStream(self: *const Dsv41Vision) ?mlx.mlx_stream {
-        return if (self.own) mlx.engine.stream() else null;
-    }
-
-    pub fn writesMedia(self: *const Dsv41Vision) bool {
-        return self.own;
+    pub fn writesMedia(_: *const Dsv41Vision) bool {
+        return true;
     }
 
     pub fn makeMedia(self: *Dsv41Vision, rows: usize) !A {
@@ -483,29 +467,27 @@ pub const Dsv41Vision = struct {
         return @import("dsv41_encode_plan.zig").run(m.plans, self, media, row0, pixels, grid_h, grid_w);
     }
 
-    /// The engine runs this pass: its ops take over, an MLX stream among them is refused by name, and its pool may
-    /// hold the pass's scratch, or the encode's bill when one is installed. A no-op on MLX's side.
+    /// The engine runs this pass: its ops take over and its pool may hold the pass's scratch, or the encode's bill
+    /// when one is installed.
     const Run = struct {
-        makers: ?mlx.engine.Makers,
+        makers: mlx.engine.Makers,
 
         fn end(r: Run) void {
-            if (r.makers) |made| made.end();
+            r.makers.end();
         }
     };
 
     fn engage(self: *const Dsv41Vision, patches: usize) !Run {
-        if (!self.own) return .{ .makers = null };
         if (!dsv41_borrow.visionBilled() and !plan_api.planned()) try mlx.engine.budget(scratchOf(self.v, self.out_dim, patches));
         return .{ .makers = mlx.engine.makers(true) };
     }
 
     /// `quantize` false keeps every linear bf16 (the reference-parity tests).
     pub fn initWith(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, quantize: bool) !Dsv41Vision {
-        return load(allocator, config, weights, quantize, false, true);
+        return load(allocator, config, weights, quantize, true);
     }
 
-    /// `own`: the requantization runs on the engine of our own, which then holds the codes.
-    fn load(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, quantize: bool, own: bool, consume: bool) !Dsv41Vision {
+    fn load(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, quantize: bool, consume: bool) !Dsv41Vision {
         const c = cfg_mod.ofPtr(&config) orelse return error.MissingVisionWeights;
         const v = c.vision orelse return error.MissingVisionWeights;
         const d = v.hidden;
@@ -534,7 +516,7 @@ pub const Dsv41Vision = struct {
             self.release();
             _ = mlx.mlx_stream_free(self.s);
         }
-        var ld: Load = .{ .weights = weights, .s = if (own) mlx.engine.stream() else self.s, .quantize = quantize, .consume = consume };
+        var ld: Load = .{ .weights = weights, .s = mlx.engine.stream(), .quantize = quantize, .consume = consume };
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
         self.patch = try lin(&ld, "vision.patch_embed.proj", .{}, d, feat, true);
         for (blocks, 0..) |*b, i| {
@@ -582,7 +564,7 @@ pub const Dsv41Vision = struct {
     pub fn forward(self: *Dsv41Vision, patches: A, grid_h: u32, grid_w: u32) !A {
         const out = try self.encode(patches, grid_h, grid_w);
         // The pass's scratch leaves the pool; the span stays.
-        if (self.own and !plan_api.planned()) mlx.engine.trim();
+        if (!plan_api.planned()) mlx.engine.trim();
         return out;
     }
 
@@ -1186,7 +1168,7 @@ fn putBf16(w: *model_weights.Weights, name: []const u8, shape: []const c_int, se
     try common.putRandomBf16(w.allocator, &w.map, name, shape, seed, scale, base);
 }
 
-const tiny_vision: cfg_mod.Vision = .{ .layers = 2, .hidden = 256, .heads = 4, .inter = 256, .patch = 4, .rope_theta = 10000, .downsample = 2, .max_tokens = 64, .min_pixels = 0, .max_wh_ratio = 0 };
+const tiny_vision: cfg_mod.Vision = .{ .layers = 2, .hidden = 256, .heads = 4, .inter = 256, .patch = 4, .rope_theta = 10000, .downsample = 2, .max_tokens = 64, .min_pixels = 256, .max_wh_ratio = 0 };
 const tiny_dim: u32 = 128;
 
 /// A synthetic tower of the release's structure at widths of whole 128-groups.
@@ -1323,22 +1305,18 @@ test "dsv41 vision: --vision-bf16 keeps bf16 linears and matches the bf16 arm by
     try testing.expectEqual(@as(f64, 0), g.max_abs);
 }
 
-/// Every linear's inner width is one group, so MLX's quantized matmul never splits K for these rows.
-const engine_vision: cfg_mod.Vision = .{ .layers = 2, .hidden = 128, .heads = 2, .inter = 128, .patch = 4, .rope_theta = 10000, .downsample = 1, .max_tokens = 4096, .min_pixels = 0, .max_wh_ratio = 0 };
+/// Every linear's inner width is one group.
+const engine_vision: cfg_mod.Vision = .{ .layers = 2, .hidden = 128, .heads = 2, .inter = 128, .patch = 4, .rope_theta = 10000, .downsample = 1, .max_tokens = 4096, .min_pixels = 128, .max_wh_ratio = 0 };
 
 test "dsv41 vision: the tower on the engine's stream asks no MLX op, lends nothing and makes no pipeline after the warm" {
     try mlx.requireGpu();
     // A failed engine warm leaves its raise latched; taking it keeps it from failing a later test that reads the latch.
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
     var we = try towerOf(engine_vision, tiny_dim);
     defer we.deinit();
     var on_engine = try Dsv41Vision.init(testing.allocator, configOf(engine_vision, tiny_dim), &we);
     defer on_engine.deinit();
-    try on_engine.useEngine();
     defer mlx.engine.seal(false);
     // A pass leaves its pool budget in place, as a forward does; a later test sees no limit.
     defer mlx.engine.budget(1 << 62) catch {};
@@ -1415,25 +1393,19 @@ test "dsv41 vision: a Cooler encode of large images and a small last one joins t
     try mlx.requireGpu();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
     // A wide trunk gives large spans from a cheap tower: eight of them outgrow a small image's pass cap.
-    const v: cfg_mod.Vision = .{ .layers = 2, .hidden = 128, .heads = 2, .inter = 128, .patch = 4, .rope_theta = 10000, .downsample = 3, .max_tokens = 4096, .min_pixels = 0, .max_wh_ratio = 0 };
+    const v: cfg_mod.Vision = .{ .layers = 2, .hidden = 128, .heads = 2, .inter = 128, .patch = 4, .rope_theta = 10000, .downsample = 3, .max_tokens = 4096, .min_pixels = 144, .max_wh_ratio = 0 };
     const dim: u32 = 4096;
     var w = try towerOf(v, dim);
     defer w.deinit();
     var config = configOf(v, dim);
     config.model_type = "deepseek_v41";
-    var t = try Dsv41Vision.init(testing.allocator, config, &w);
+    // Skip warmEngine (not this test's subject).
+    var t = try Dsv41Vision.initWith(testing.allocator, config, &w, true);
     defer t.deinit();
-    // On the engine without the warm, which is not this test's subject.
-    t.own = true;
     defer mlx.engine.budget(1 << 62) catch {};
     // The request's end closes the pass the join left open, as `endRequestMlx` does.
     defer mlx.engine.close();
-    // The encode's caps follow a pack that decodes on the engine.
-    config.cooler.for_test = true;
     const ram_cap = dsv41_borrow.pool_ram_cap;
     dsv41_borrow.pool_ram_cap = 8 << 30;
     defer dsv41_borrow.pool_ram_cap = ram_cap;
@@ -1483,14 +1455,10 @@ test "dsv41 vision: a Cooler encode of large images and a small last one joins t
 
 test "dsv41 vision: an image under every generation's vector limit runs its linears on the engine's vector kernels with no op on MLX" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
     var we = try towerOf(engine_vision, tiny_dim);
     defer we.deinit();
-    var on_engine = try Dsv41Vision.init(testing.allocator, configOf(engine_vision, tiny_dim), &we);
+    var on_engine = try Dsv41Vision.initWith(testing.allocator, configOf(engine_vision, tiny_dim), &we, true);
     defer on_engine.deinit();
-    on_engine.own = true;
     defer mlx.engine.budget(1 << 62) catch {};
     // Four patches: under the vector limit of every generation (6 rows at the least).
     var px: [2 * 2 * 48]f32 = undefined;
@@ -1542,25 +1510,18 @@ test "dsv41 vision: every image the release processor admits gives the tower row
     try testing.expectEqualStrings("attention head dimension other than 64", engineGap(wide_head).?.what);
 }
 
-test "dsv41 vision: a Cooler load refuses a tower the engine does not port by name; the MLX route loads it" {
+test "dsv41 vision: a Cooler load refuses a tower the engine does not port by name" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
     // No pixel floor: a one-patch image is admissible, and no chunk of keys covers it.
-    var w = try towerOf(engine_vision, tiny_dim);
+    var floorless = engine_vision;
+    floorless.min_pixels = 0;
+    var w = try towerOf(floorless, tiny_dim);
     defer w.deinit();
-    try testing.expect(engineGap(engine_vision) != null);
-    var cooler = configOf(engine_vision, tiny_dim);
-    cooler.cooler.for_test = true;
+    try testing.expect(engineGap(floorless) != null);
+    const cooler = configOf(floorless, tiny_dim);
     const calls = mlx.engine.mlxCalls();
     try expectError(error.VisionTowerNotPorted, Dsv41Vision.init(testing.allocator, cooler, &w));
     try testing.expectEqual(calls, mlx.engine.mlxCalls());
-    var mlx_side = configOf(engine_vision, tiny_dim);
-    mlx_side.cooler.for_test = false;
-    var on_mlx = try Dsv41Vision.init(testing.allocator, mlx_side, &w);
-    defer on_mlx.deinit();
-    try testing.expect(!on_mlx.own and on_mlx.ownStream() == null);
 }
 
 test "dsv41 vision: the fewest patches and aligner cells any image gives the release tower, over every thin size" {
@@ -1577,9 +1538,6 @@ test "dsv41 vision: at the release's geometry the engine's tower loads and encod
     try mlx.requireGpu();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
     cooler_pipelines.forget();
     var v = try releaseVision();
     v.layers = 2;
@@ -1590,8 +1548,7 @@ test "dsv41 vision: at the release's geometry the engine's tower loads and encod
     try mlx.engine.budget(8 << 20);
     const load_ops = mlx.engine.mlxOps();
     const load_stats = mlx.engine.stats();
-    var cooler = configOf(v, 5120);
-    cooler.cooler.for_test = true;
+    const cooler = configOf(v, 5120);
     // The model's load has sealed the engine by the time the tower loads.
     mlx.engine.seal(true);
     defer mlx.engine.seal(false);
@@ -1600,7 +1557,7 @@ test "dsv41 vision: at the release's geometry the engine's tower loads and encod
     defer on_engine.deinit();
     try testing.expectEqual(late, mlx.engine.latePipelines());
     // The Cooler load requantized on the engine: nothing asked of MLX, no weight taken from it or lent to it.
-    try testing.expect(on_engine.own and mlx.engine.isOurs(on_engine.blocks[0].wqkv.q.?.w));
+    try testing.expect(mlx.engine.isOurs(on_engine.blocks[0].wqkv.q.?.w));
     try testing.expectEqual(load_ops, mlx.engine.mlxOps());
     try testing.expectEqual(load_stats.imports, mlx.engine.stats().imports);
     try testing.expectEqual(load_stats.lends, mlx.engine.stats().lends);
@@ -1682,9 +1639,6 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
     // A failed engine warm leaves its raise latched; taking it keeps it from failing a later test that reads the latch.
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
-    const was_enabled = mlx.engine.isEnabled();
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
     defer mlx.engine.seal(false);
     defer cooler_pipelines.forget();
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1705,10 +1659,9 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
     try testing.expectEqual(cooler_pipelines.Case.none, first.case);
     _ = first.settle();
     first.store();
+    const warms = Dsv41Vision.warms;
     var one = try Dsv41Vision.init(testing.allocator, configOf(engine_vision, tiny_dim), &w1);
     defer one.deinit();
-    const warms = Dsv41Vision.warms;
-    try one.useEngine();
     defer mlx.engine.budget(1 << 62) catch {};
     try testing.expectEqual(warms + 1, Dsv41Vision.warms);
     var stored = try manifest.lookup(testing.allocator, io, tmp.dir, key);
@@ -1724,11 +1677,10 @@ test "dsv41 vision: the tower's pipelines ride the manifest: a first load warms 
     defer second.deinit();
     try testing.expectEqual(cooler_pipelines.Case.same, second.case);
     try testing.expect(second.settle());
-    var two = try Dsv41Vision.init(testing.allocator, configOf(engine_vision, tiny_dim), &w2);
-    defer two.deinit();
     const late = mlx.engine.latePipelines();
     const made = mlx.engine.pipelinesMade().count;
-    try two.useEngine();
+    var two = try Dsv41Vision.init(testing.allocator, configOf(engine_vision, tiny_dim), &w2);
+    defer two.deinit();
     try testing.expectEqual(warms + 1, Dsv41Vision.warms);
     try testing.expectEqual(late, mlx.engine.latePipelines());
     try testing.expectEqual(made, mlx.engine.pipelinesMade().count);

@@ -123,9 +123,6 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
     try mlx.requireGpu();
     const dsv41_plan = @import("dsv41_plan.zig");
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
     defer _ = ld.close();
@@ -1424,7 +1421,6 @@ test "dsv41 cleanupSlot parks exclusive request state before billing static ledg
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 1, .window = 4, .head_dim = 4 },
-        .on_engine = false,
         .serves_rows = false,
         .act = .float32,
         .qat_on = false,
@@ -1493,7 +1489,6 @@ test "dsv41 single-row active donor: cedeFromDonor never wipes live state or dou
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 1, .window = 4 },
-        .on_engine = false,
         .serves_rows = false,
         .act = .float32,
         .qat_on = false,
