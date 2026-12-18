@@ -247,10 +247,16 @@ const Choice = struct {
     from: u8,
     to: u8,
 
-    fn widest(entries: []const Entry, x: Choice, y: Choice) bool {
-        const a = entries[x.id].hidden;
-        const b = entries[y.id].hidden;
-        return if (a != b) a > b else better({}, x, y);
+    const WidestCtx = struct { entries: []const Entry, inputs: []const Expert };
+
+    fn widest(ctx: WidestCtx, x: Choice, y: Choice) bool {
+        const a = ctx.entries[x.id].hidden;
+        const b = ctx.entries[y.id].hidden;
+        if (a != b) return a > b;
+        const la = ctx.inputs[x.id].alive;
+        const lb = ctx.inputs[y.id].alive;
+        if (la != lb) return la > lb;
+        return better({}, x, y);
     }
 
     fn better(_: void, x: Choice, y: Choice) bool {
@@ -300,7 +306,7 @@ fn assign(cfg: Config, plan: Plan, inputs: []const Expert, choices: []Choice, wi
             o.* = .{ .id = id, .value = -density, .from = 0, .to = 0 };
         }
         if (widest_first)
-            std.mem.sortUnstable(Choice, order[0..experts], @as([]const Entry, plan.entries), Choice.widest)
+            std.mem.sortUnstable(Choice, order[0..experts], Choice.WidestCtx{ .entries = plan.entries, .inputs = inputs }, Choice.widest)
         else
             std.mem.sortUnstable(Choice, order[0..experts], {}, Choice.better);
         for (order[0..experts], 0..) |o, j| {
@@ -596,4 +602,23 @@ test "M5 PAIR1 Nano keeps legacy splits with no scrubbed layers" {
         try t.expectEqual(48, e.mean());
         try t.expectEqual(@as(u8, if (i % 2 == 0) 56 else 48), e.n1);
     }
+}
+
+test "M5 PAIR1 widest fallback breaks equal-padded ties by descending live channels" {
+    const t = std.testing;
+    const cfg = (Options{ .target_tenths = 24 }).config(true);
+    const inputs = [_]Expert{
+        .{ .alive = 2525, .fisher = 1 }, .{ .alive = 2525, .fisher = 1 },
+        .{ .alive = 2525, .fisher = 1 }, .{ .alive = 2525, .fisher = 1 },
+        .{ .alive = 7041, .fisher = 1 }, .{ .alive = 7168, .fisher = 1 },
+        .{ .alive = 7168, .fisher = 1 }, .{ .alive = 7168, .fisher = 1 },
+    };
+    const p = try allocateConfig(t.allocator, cfg, &inputs, 4, .{});
+    defer p.deinit(t.allocator);
+    for (p.entries[0..4]) |e| try t.expectEqual(48, e.mean());
+    var floored_full: usize = 0;
+    for (p.entries[4..8], inputs[4..8]) |e, x| {
+        if (e.mean() == 32 and x.alive == 7168) floored_full += 1;
+    }
+    try t.expectEqual(1, floored_full);
 }
