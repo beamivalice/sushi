@@ -566,14 +566,15 @@ test "mistral5 SIMD MXFP4 verify preserves nibble order block scales and tail" {
 }
 
 test "mistral5 gate tiles cover partial expert and token groups" {
-    const decode = gateConfig(511, 15);
+    const decode = gateConfig(511, 63);
     try std.testing.expectEqual(128, decode.group[0]);
     try std.testing.expectEqual(511 * 128, decode.grid[0]);
-    try std.testing.expectEqual(4, decode.grid[1]);
-    const prefill = gateConfig(33, 17);
+    try std.testing.expectEqual(16, decode.grid[1]);
+    try std.testing.expectEqual(256, gateConfig(33, 64).grid[0]);
+    const prefill = gateConfig(33, 65);
     try std.testing.expectEqual(128, prefill.group[0]);
     try std.testing.expectEqual(256, prefill.grid[0]);
-    try std.testing.expectEqual(2, prefill.grid[1]);
+    try std.testing.expectEqual(5, prefill.grid[1]);
 }
 
 test "mistral5 gate logits match FP32 and ordered Flash top ten" {

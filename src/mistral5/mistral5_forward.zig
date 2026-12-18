@@ -154,15 +154,15 @@ pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
 
 pub const Group = struct { req: *model.Request, rows: usize };
 
-fn singleRows(reqs: []const *model.Request, buf: *[model.max_batch]Group) ![]const Group {
-    if (reqs.len == 0 or reqs.len > buf.len) return error.InvalidMistral5Input;
+fn singleRows(reqs: []const *model.Request, buf: *[model.max_batch]Group, x_shape: []const c_int) ![]const Group {
+    if (reqs.len == 0 or reqs.len > buf.len or x_shape.len != 2 or x_shape[0] != reqs.len) return error.InvalidMistral5Input;
     for (reqs, 0..) |req, i| buf[i] = .{ .req = req, .rows = 1 };
     return buf[0..reqs.len];
 }
 
 pub fn forwardBatch(m: *model.Model, reqs: []const *model.Request, embeddings: Arr) !Arr {
     var buf: [model.max_batch]Group = undefined;
-    return forwardGroups(m, try singleRows(reqs, &buf), embeddings);
+    return forwardGroups(m, try singleRows(reqs, &buf, api.getShape(embeddings)), embeddings);
 }
 
 pub fn forwardGroups(m: *model.Model, groups: []const Group, embeddings: Arr) !Arr {
@@ -304,7 +304,7 @@ fn projectQkv(o: *Ops, x: Arr, w: W.DsaW) ![3]Arr {
 
 pub fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
     var buf: [model.max_batch]Group = undefined;
-    return attentionGroups(o, try singleRows(reqs, &buf), slot, x, w, dsa_cfg);
+    return attentionGroups(o, try singleRows(reqs, &buf, api.getShape(x)), slot, x, w, dsa_cfg);
 }
 
 fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
@@ -404,4 +404,11 @@ test "mistral5 shortcut precedes mixer write and shared expert sees updated stre
     try std.testing.expectEqual(41, p.x);
     try block(&p, .dense);
     try std.testing.expectEqual(90, p.x);
+}
+
+test "mistral5 single-row requests must cover the joined attention output" {
+    var buf: [model.max_batch]Group = undefined;
+    var req: model.Request = undefined;
+    try std.testing.expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
+    try std.testing.expectEqual(1, (try singleRows(&.{&req}, &buf, &.{ 1, 128 })).len);
 }

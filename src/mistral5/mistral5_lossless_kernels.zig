@@ -618,6 +618,11 @@ const Plan = struct {
 
 pub const nax_min_rows = 25;
 
+// Decide on the original batch before streaming partitions its routes.
+pub fn needsSort(rows: usize, pairs: usize, threshold: usize) bool {
+    return rows >= threshold or pairs > 512;
+}
+
 fn parseNaxMinRows(raw: ?[]const u8) c_int {
     const rows = std.fmt.parseInt(c_int, raw orelse return nax_min_rows, 10) catch return nax_min_rows;
     return std.math.clamp(rows, 8, 64);
@@ -679,7 +684,7 @@ pub fn forwardRaggedPairs(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank,
     try validateBank(bank, e, @intCast(l));
     const count = t * topk;
     var p = Plan{ .bank = bank, .ids = ids, .l = l, .topk = topk, .rows = count, .limit = clamp_scale };
-    const sorted = t >= naxMinRows() or count > 512;
+    const sorted = needsSort(@intCast(t), @intCast(count), @intCast(naxMinRows()));
     if (t >= 2 and !sorted) p.groups = try groupSmall(ids, count);
     defer if (p.groups) |g| api.free(g);
     const nax = sorted and @import("sushi_device").current().has(.matrix_g17);
@@ -1027,6 +1032,12 @@ test "mistral5 ragged decode maps two rows and one uint4 per lane through K and 
             }
         }
     }
+}
+
+test "mistral5 ragged dispatch respects both group capacity and the row threshold" {
+    try std.testing.expect(!needsSort(32, 512, 64));
+    try std.testing.expect(needsSort(52, 520, 64));
+    try std.testing.expect(needsSort(25, 250, 25));
 }
 
 test "mistral5 SUSHI_M5_NAX_MIN_ROWS defaults and clamps the crossover" {

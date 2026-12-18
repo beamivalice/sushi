@@ -886,7 +886,7 @@ pub const StreamEngine = struct {
         defer api.free(pair_weights);
 
         const nax_rows: usize = @intCast(lossless.naxMinRows());
-        const ragged_want_nax = self.layout == .ragged and t >= nax_rows and @import("sushi_device").current().has(.matrix_g17);
+        const ragged_want_nax = self.layout == .ragged and lossless.needsSort(t, total_pairs, nax_rows) and @import("sushi_device").current().has(.matrix_g17);
         var in_wave: [512]bool = @splat(false);
         var out_cursor: u32 = 0;
 
@@ -2111,7 +2111,7 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
         for ([_]u16{ 6, 11, 4, 8 }, 0..) |e, i| {
             try std.testing.expectEqual(i < cache_slots, engine.layers[0].cache.expert_to_slot[e] >= 0);
         }
-        // Include dead expert 0 + Mode 0/1/2 experts, cache hit repeat, eviction, T=3, T=12 (FP32), T=20 (NAX on G17).
+        // Include dead expert 0 + Mode 0/1/2 experts, cache hit repeat, eviction, T=3, T=12, T=20 and the NAX threshold on G17.
         const cases = [_]struct { t: usize, forced: ?[]const usize }{
             .{ .t = 1, .forced = &.{ 4, 6, 8, 11 } },
             .{ .t = 1, .forced = &.{ 0, 6, 2, 11 } },
@@ -2121,6 +2121,7 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             .{ .t = 3, .forced = null },
             .{ .t = 12, .forced = null },
             .{ .t = 20, .forced = null },
+            .{ .t = @intCast(lossless.naxMinRows()), .forced = null },
         };
         for (cases, 0..) |tc, ci| {
             const inp = try synthInputs(allocator, rng, tc.t, L, E, tc.forced);
