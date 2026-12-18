@@ -273,6 +273,8 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     try std.testing.expectEqual(@as(u32, 3072), config.qv_out_hidden);
     var xfm: trunk.Trunk = undefined;
     xfm.config = config;
+    try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
+    xfm.config.expert_resident = true;
     const priors = spec_traits.solo_cost_priors.?(&xfm).?;
     try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
     const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
@@ -307,6 +309,8 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     try std.testing.expectEqual(@as(u32, 5632), config.qv_out_hidden);
     var xfm: trunk.Trunk = undefined;
     xfm.config = config;
+    try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
+    xfm.config.expert_resident = true;
     try std.testing.expectEqual(@as(f32, 2.2), spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
 }
 
