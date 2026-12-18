@@ -2505,6 +2505,9 @@ test "FAST8 resolves native f32 head and gathered bf16 embeddings" {
         .{ .name = "GROUPED", .value = .{ .boolean = false } },
     }, &out));
     try std.testing.expectEqual(2, out.intSlice().len);
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast8_smat_w8a16", &.{ .{ .name = "x", .dtype = .bfloat16 }, w, sc }, &.{.bfloat16}, &.{.{ .name = "T", .value = cd(.bfloat16) }}, &out));
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast8_smat_w8a16", &.{ .{ .name = "x", .dtype = .bfloat16 }, w, sc }, &.{.float32}, &.{.{ .name = "T", .value = cd(.bfloat16) }}, &out));
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast8_smat_w8a16", &.{ .{ .name = "x", .dtype = .float16 }, w, sc }, &.{.float16}, &.{.{ .name = "T", .value = cd(.float16) }}, &out));
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast8_gather_dequant", &.{ w, sc, .{ .name = "ids", .dtype = .uint32 } }, &.{.bfloat16}, &.{}, &out));
 }
 

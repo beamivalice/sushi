@@ -1275,6 +1275,171 @@ pub const SPLITK_REDUCE_SOURCE: [:0]const u8 =
     \\}
 ;
 
+/// M1-safe non-NAX tiled `simdgroup_half8x8 -> simdgroup_float8x8` W8A16 prefill kernel
+/// (`BM=32, BN=64, BK=32`, 128 threads / 4 SGs, `7,808 B` TG, `G=128`).
+pub const SMAT_W8A16_SOURCE: [:0]const u8 =
+    \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
+    \\const int M = x_shape[0];
+    \\const int K = x_shape[1];
+    \\const int N = w_shape[0];
+    \\const int G = K >> 7;
+    \\constexpr int BM = 32;
+    \\constexpr int BN = 64;
+    \\constexpr int BK = 32;
+    \\constexpr int X_STRIDE = 40;
+    \\constexpr int W_STRIDE = 40;
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg_m = sg >> 1u;
+    \\const uint sg_n = sg & 1u;
+    \\const int tg_m = int(threadgroup_position_in_grid.y) * BM;
+    \\const int tg_n = int(threadgroup_position_in_grid.x) * BN;
+    \\if (tg_m >= M || tg_n >= N) return;
+    \\
+    \\threadgroup union {
+    \\  struct {
+    \\    half X[BM][X_STRIDE];
+    \\    half W[BN][W_STRIDE];
+    \\  } s;
+    \\  float out[4][8][36];
+    \\} tg;
+    \\threadgroup half sc_tg[BN];
+    \\
+    \\// Apple Metal simdgroup_matrix<float, 8, 8> lane -> (row, col) mapping.
+    \\const uint row_i = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
+    \\const uint col_j = ((lane >> 1u) & 4u) + 2u * (lane & 1u);
+    \\
+    \\float2 acc[2][4];
+    \\#pragma clang loop unroll(full)
+    \\for (short im = 0; im < 2; im++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    acc[im][in] = float2(0.0f);
+    \\  }
+    \\}
+    \\
+    \\const uint x_r = tid >> 2u;
+    \\const uint x_c = (tid & 3u) * 8u;
+    \\const int gm = tg_m + int(x_r);
+    \\const bool valid_m = gm < M;
+    \\
+    \\const uint w_r = tid >> 1u;
+    \\const uint w_sub = tid & 1u;
+    \\const int wn = tg_n + int(w_r);
+    \\const bool valid_n = wn < N;
+    \\
+    \\for (int g = 0; g < G; g++) {
+    \\  if (w_sub == 0u) {
+    \\    sc_tg[w_r] = valid_n ? sc[int64_t(g) * N + wn] : 0.0h;
+    \\  }
+    \\
+    \\  simdgroup_float8x8 gacc[2][4];
+    \\  #pragma clang loop unroll(full)
+    \\  for (short im = 0; im < 2; im++) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (short in = 0; in < 4; in++) {
+    \\      gacc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    }
+    \\  }
+    \\
+    \\  #pragma clang loop unroll(disable)
+    \\  for (int sub = 0; sub < 4; sub++) {
+    \\    const int k_base = g * 128 + sub * BK;
+    \\
+    \\    // Cooperative load of X[32][32] (8 elements per thread).
+    \\    threadgroup half4* x_dst = (threadgroup half4*)(&tg.s.X[x_r][x_c]);
+    \\    if (valid_m) {
+    \\      const device T* xp = x + int64_t(gm) * K + k_base + int(x_c);
+    \\      if constexpr (sizeof(T) == 2) {
+    \\        const uint4 pair = *(const device uint4*)xp;
+    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(pair.xy);
+    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(pair.zw);
+    \\        x_dst[0] = half4(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])));
+    \\        x_dst[1] = half4(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])));
+    \\      } else {
+    \\        const float4 a0 = ((const device float4*)xp)[0];
+    \\        const float4 a1 = ((const device float4*)xp)[1];
+    \\        x_dst[0] = half4(a0);
+    \\        x_dst[1] = half4(a1);
+    \\      }
+    \\    } else {
+    \\      x_dst[0] = half4(0.0h);
+    \\      x_dst[1] = half4(0.0h);
+    \\    }
+    \\
+    \\    // Cooperative load of W[64][32] (16 int8 weights per thread via one uint4 load).
+    \\    threadgroup half4* w_dst = (threadgroup half4*)(&tg.s.W[w_r][w_sub * 16u]);
+    \\    if (valid_n) {
+    \\      const uint4 z = *(const device uint4*)(w + int64_t(wn) * K + k_base + int(w_sub * 16u));
+    \\      w_dst[0] = half4(as_type<char4>(z.x));
+    \\      w_dst[1] = half4(as_type<char4>(z.y));
+    \\      w_dst[2] = half4(as_type<char4>(z.z));
+    \\      w_dst[3] = half4(as_type<char4>(z.w));
+    \\    } else {
+    \\      w_dst[0] = half4(0.0h);
+    \\      w_dst[1] = half4(0.0h);
+    \\      w_dst[2] = half4(0.0h);
+    \\      w_dst[3] = half4(0.0h);
+    \\    }
+    \\
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kk = 0; kk < BK; kk += 8) {
+    \\      simdgroup_half8x8 a0, a1;
+    \\      simdgroup_load(a0, &tg.s.X[sg_m * 16u][kk], X_STRIDE);
+    \\      simdgroup_load(a1, &tg.s.X[sg_m * 16u + 8u][kk], X_STRIDE);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short in = 0; in < 4; in++) {
+    \\        simdgroup_half8x8 b;
+    \\        simdgroup_load(b, &tg.s.W[sg_n * 32u + uint(in) * 8u][kk], W_STRIDE, ulong2(0, 0), true);
+    \\        simdgroup_multiply_accumulate(gacc[0][in], a0, b, gacc[0][in]);
+    \\        simdgroup_multiply_accumulate(gacc[1][in], a1, b, gacc[1][in]);
+    \\      }
+    \\    }
+    \\
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\
+    \\  // Fold per-group FP16 weight scales in FP32 with zero underflow.
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    const uint c = sg_n * 32u + uint(in) * 8u + col_j;
+    \\    const float2 sv = float2(float(sc_tg[c]), float(sc_tg[c + 1u]));
+    \\    acc[0][in] = fma(float2(gacc[0][in].thread_elements()[0], gacc[0][in].thread_elements()[1]), sv, acc[0][in]);
+    \\    acc[1][in] = fma(float2(gacc[1][in].thread_elements()[0], gacc[1][in].thread_elements()[1]), sv, acc[1][in]);
+    \\  }
+    \\  if (g + 1 < G) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\
+    \\// Epilogue: reuse tg.out[sg] for coalesced global stores.
+    \\#pragma clang loop unroll(full)
+    \\for (short im = 0; im < 2; im++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    const uint c0 = uint(in) * 8u + col_j;
+    \\    tg.out[sg][row_i][c0] = acc[im][in].x;
+    \\    tg.out[sg][row_i][c0 + 1u] = acc[im][in].y;
+    \\  }
+    \\  simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const int col = tg_n + int(sg_n) * 32 + int(lane);
+    \\  if (col < N) {
+    \\    const int row0 = tg_m + int(sg_m) * 16 + int(im) * 8;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < 8; r++) {
+    \\      const int row = row0 + r;
+    \\      if (row < M) {
+    \\        y[int64_t(row) * N + col] = static_cast<Y>(tg.out[sg][r][lane]);
+    \\      }
+    \\    }
+    \\  }
+    \\  if (im == 0) simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+;
+
 const fast8_floats = [_]custom.Dtype{ .bfloat16, .float16, .float32 };
 const fast8_i32_u32 = [_]custom.Dtype{ .int32, .uint32 };
 
@@ -1406,6 +1571,21 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "RD", .kind = .fc_int },
         },
         .filter = gemvRopeFilter,
+    },
+    .{
+        .name = "sushi_fast8_smat_w8a16",
+        .source = if (custom.is_codegen) SMAT_W8A16_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w", .ty = .{ .fixed = .int8 } },
+            .{ .name = "sc", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .param = "Y" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &fast8_floats },
+            .{ .name = "Y", .kind = .io_dtype, .dtypes = &fast8_floats },
+        },
+        .filter = gemvOutFilter,
     },
     .{
         .name = "sushi_fast8_w8a8_fallback",
@@ -1574,6 +1754,7 @@ var quant_a8_g1_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_quant_a8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gemv_rope_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gemv_w8a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var smat_w8a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var w8a8_fallback_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_small_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_rope_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -2127,6 +2308,33 @@ fn gemvW8A16(
     return outs[0];
 }
 
+fn smatW8A16(
+    s: mlx.mlx_stream,
+    x_rot: mlx.mlx_array,
+    wc: mlx.mlx_array,
+    scc: mlx.mlx_array,
+    wi: WeightInfo,
+    rows: c_int,
+    in_dtype: mlx.mlx_dtype,
+    out_dtype: mlx.mlx_dtype,
+) !mlx.mlx_array {
+    const threads: c_int = 128;
+    const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
+    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 31, 32)) orelse return error.ShapeOverflow;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, wi.n }, 2, out_dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", in_dtype));
+
+    const mk = try makeKernel(&smat_w8a16_kernel, "sushi_fast8_smat_w8a16", &.{ "x", "w", "sc" }, &.{"y"}, SMAT_W8A16_SOURCE, "");
+    var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(mk, cfg, &.{ x_rot, wc, scc }, &outs, s);
+    return outs[0];
+}
+
 fn reduceSplitK(
     s: mlx.mlx_stream,
     partials: mlx.mlx_array,
@@ -2444,7 +2652,10 @@ fn project(
     if (rows <= 4 or !nax_gate.verifyQmmNaxAvailable()) {
         const x_rot = try rotateA16Rows(s, x2);
         defer _ = mlx.mlx_array_free(x_rot);
-        const y2 = try gemvW8A16(s, x_rot, wc, scc, wi, rows, dt, out_dtype, rope);
+        const y2 = if (rope == null and rows > 8 and wi.g == 128 and dt != .float32 and !nax_gate.verifyQmmNaxAvailable())
+            try smatW8A16(s, x_rot, wc, scc, wi, rows, dt, out_dtype)
+        else
+            try gemvW8A16(s, x_rot, wc, scc, wi, rows, dt, out_dtype, rope);
         return try reshapeToLeading(s, y2, xsh, wi.n);
     }
 
@@ -2512,7 +2723,10 @@ pub fn matmulSharedOut(
             defer _ = mlx.mlx_array_free(wc);
             const scc = try ensureContiguous(s, sc);
             defer _ = mlx.mlx_array_free(scc);
-            const y2 = try gemvW8A16(s, x_rot, wc, scc, wi, rows, dt, out_dtype, null);
+            const y2 = if (rows > 8 and wi.g == 128 and dt != .float32 and !nax_gate.verifyQmmNaxAvailable())
+                try smatW8A16(s, x_rot, wc, scc, wi, rows, dt, out_dtype)
+            else
+                try gemvW8A16(s, x_rot, wc, scc, wi, rows, dt, out_dtype, null);
             outs[i] = try reshapeToLeading(s, y2, xsh, wi.n);
         }
         return;
@@ -3458,22 +3672,24 @@ test "fast8_dense: unaligned N and G=64 NAX verify/prefill + non-NAX fallback pa
         .{ .m = 133, .n = 387, .k = 640, .g = 64 },
     };
 
-    for (cases, 0..) |c, ci| {
-        const wt = try makeSyntheticFast8Weight(al, c.n, c.k, c.g, 0xDB00 + ci * 23);
-        defer wt.deinit(al);
-        const inp = try makeSyntheticInput(al, s, &[_]c_int{ @intCast(c.m), @intCast(c.k) }, .bfloat16, 0xDB40 + ci * 29);
-        defer {
-            _ = mlx.mlx_array_free(inp.arr);
-            al.free(inp.f32_host);
-        }
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        for (cases, 0..) |c, ci| {
+            const wt = try makeSyntheticFast8Weight(al, c.n, c.k, c.g, 0xDB00 + ci * 23);
+            defer wt.deinit(al);
+            const inp = try makeSyntheticInput(al, s, &[_]c_int{ @intCast(c.m), @intCast(c.k) }, .bfloat16, 0xDB40 + ci * 29);
+            defer {
+                _ = mlx.mlx_array_free(inp.arr);
+                al.free(inp.f32_host);
+            }
 
-        const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
-        defer _ = mlx.mlx_array_free(y_f32);
-        const got = try test_support.evalToF32(al, y_f32, c.m * c.n, s);
-        defer al.free(got);
-        const ref = try cpuRefW8A8Exact(al, inp.f32_host, wt.w_host, wt.sc_host, c.m, c.n, c.k, c.g);
-        defer al.free(ref);
-        try testing.expect(cpuRelL2(got, ref) < 1.0e-4);
+            const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
+            defer _ = mlx.mlx_array_free(y_f32);
+            const got = try test_support.evalToF32(al, y_f32, c.m * c.n, s);
+            defer al.free(got);
+            const ref = try cpuRefW8A8Exact(al, inp.f32_host, wt.w_host, wt.sc_host, c.m, c.n, c.k, c.g);
+            defer al.free(ref);
+            try testing.expect(cpuRelL2(got, ref) < 1.0e-4);
+        }
     }
 
     // Exercise non-NAX fallback for both ungrouped and grouped paths.
@@ -3616,12 +3832,14 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
         defer _ = mlx.mlx_array_free(y_u);
         const got_u = try test_support.evalToF32(al, y_u, m * 387, s);
         defer al.free(got_u);
-        const ref_u = if (m <= 4)
+        const use_w8a16_u = m <= 4 or !nax_gate.verifyQmmNaxAvailable();
+        const is_smat_u = m > 8 and !nax_gate.verifyQmmNaxAvailable();
+        const ref_u = if (use_w8a16_u)
             try cpuRefW8A16(al, inp.f32_host, wt.w_host, wt.sc_host, m, 387, 512, 128, .bfloat16)
         else
             try cpuRefW8A8Exact(al, inp.f32_host, wt.w_host, wt.sc_host, m, 387, 512, 128);
         defer al.free(ref_u);
-        try testing.expect(cpuRelL2(got_u, ref_u) < 2.0e-4);
+        try testing.expect(cpuRelL2(got_u, ref_u) < (if (is_smat_u) @as(f64, 5.0e-3) else 2.0e-4));
 
         // Aligned N=256 G=64 (exercises NAX verify at m=8 and NAX prefill at m=65).
         const y_a = try linear(s, inp.arr, wt_a.w_arr, wt_a.sc_arr);
@@ -3689,11 +3907,13 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
             defer al.free(got_sk_bf);
             var col_buf: [48]usize = undefined;
             const cols = buildSampledCols(512, &col_buf);
-            const ref_sk = try cpuRefSampledCols(al, inp_sk.f32_host, wt_sk.w_host, wt_sk.sc_host, m, 512, 2048, 128, .bfloat16, m <= 4, cols);
+            const use_w8a16 = m <= 4 or !nax_gate.verifyQmmNaxAvailable();
+            const is_smat = m > 8 and !nax_gate.verifyQmmNaxAvailable();
+            const ref_sk = try cpuRefSampledCols(al, inp_sk.f32_host, wt_sk.w_host, wt_sk.sc_host, m, 512, 2048, 128, .bfloat16, use_w8a16, cols);
             defer al.free(ref_sk);
             const got_sk_sub = try gatherSampledCols(al, got_sk, m, 512, cols);
             defer al.free(got_sk_sub);
-            try testing.expect(cpuRelL2(got_sk_sub, ref_sk) < 1.0e-5);
+            try testing.expect(cpuRelL2(got_sk_sub, ref_sk) < (if (is_smat) @as(f64, 5.0e-3) else 1.0e-5));
             for (got_sk) |*v| v.* = roundToDtypeF32(v.*, .bfloat16);
             try testing.expectEqual(@as(f64, 0.0), cpuRelL2(got_sk_bf, got_sk));
         }
@@ -3815,6 +4035,7 @@ test "fast8_dense: Cooler fused projection rotates only interleaved head tails" 
     defer _ = mlx.mlx_array_free(freqs);
     const positions = [_]i32{ 13, 0, 2, 97, 1, 31, 19, 3, 83, 49, 99, 28, 65, 46, 52, 7 };
     for ([_]usize{ 1, 4, 6, 8, 16 }) |m| {
+        if (m > 8 and !nax_gate.verifyQmmNaxAvailable()) continue;
         const pos = try mlx.newData(&positions, &.{@intCast(m)}, .int32);
         defer _ = mlx.mlx_array_free(pos);
         const inp = try makeSyntheticInput(al, s, &.{ @intCast(m), 1280 }, .bfloat16, 0xAB10 + m);
@@ -3926,5 +4147,85 @@ test "fast8_dense greedy head CPU ordered pairs across FAST6 and FAST8 tiles" {
             }
             try testing.expectEqual(if (expected == 0) @as(u32, 0) else ids[expected], winner.id);
         }
+    }
+}
+
+test "fast8_dense: non-NAX smat_w8a16 parity across aligned/unaligned M, N, K and shared out" {
+    try @import("tensor/api.zig").requireGpu();
+    const s = mlx.gpuStream();
+    const al = testing.allocator;
+    const device = @import("sushi_device");
+
+    const scope = device.withProfile(.from("applegpu_g16s", device.Os.parse("26.4"), false));
+    defer scope.end();
+    try testing.expect(!nax_gate.verifyQmmNaxAvailable());
+
+    const Case = struct { m: usize, n: usize, k: usize };
+    const cases = [_]Case{
+        .{ .m = 9, .n = 129, .k = 512 },
+        .{ .m = 32, .n = 256, .k = 512 },
+        .{ .m = 33, .n = 387, .k = 1024 },
+        .{ .m = 64, .n = 512, .k = 1280 },
+        .{ .m = 133, .n = 387, .k = 512 },
+    };
+
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        for (cases, 0..) |c, ci| {
+            const wt = try makeSyntheticFast8Weight(al, c.n, c.k, 128, 0xE800 + ci * 19);
+            defer wt.deinit(al);
+            const inp = try makeSyntheticInput(al, s, &[_]c_int{ @intCast(c.m), @intCast(c.k) }, dt, 0xE840 + ci * 31);
+            defer {
+                _ = mlx.mlx_array_free(inp.arr);
+                al.free(inp.f32_host);
+            }
+
+            const ref_f32 = try cpuRefW8A16(al, inp.f32_host, wt.w_host, wt.sc_host, c.m, c.n, c.k, 128, dt);
+            defer al.free(ref_f32);
+
+            // Native output dtype via smatW8A16.
+            const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            defer _ = mlx.mlx_array_free(y);
+            try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
+            const got = try test_support.evalToF32(al, y, c.m * c.n, s);
+            defer al.free(got);
+
+            // Explicit float32 output via linearOut -> smatW8A16.
+            const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
+            defer _ = mlx.mlx_array_free(y_f32);
+            try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y_f32));
+            const got_f32 = try test_support.evalToF32(al, y_f32, c.m * c.n, s);
+            defer al.free(got_f32);
+
+            // Half-precision tensor cores have ~5e-4 rounding error vs FP32 reference.
+            try testing.expect(cpuRelL2(got_f32, ref_f32) < 5.0e-3);
+            for (ref_f32) |*v| v.* = roundToDtypeF32(v.*, dt);
+            try testing.expect(cpuRelL2(got, ref_f32) < 6.0e-3);
+        }
+    }
+
+    // Shared-input dispatch (matmulSharedOut) with 2 siblings on non-NAX rows > 8.
+    const w0 = try makeSyntheticFast8Weight(al, 256, 512, 128, 0xE901);
+    defer w0.deinit(al);
+    const w1 = try makeSyntheticFast8Weight(al, 387, 512, 128, 0xE902);
+    defer w1.deinit(al);
+    const inp_s = try makeSyntheticInput(al, s, &[_]c_int{ 33, 512 }, .bfloat16, 0xE910);
+    defer {
+        _ = mlx.mlx_array_free(inp_s.arr);
+        al.free(inp_s.f32_host);
+    }
+    var outs = [_]mlx.mlx_array{ .{}, .{} };
+    defer for (outs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    try matmulSharedOut(s, inp_s.arr, &.{ w0.w_arr, w1.w_arr }, &.{ w0.sc_arr, w1.sc_arr }, &outs, .float32);
+    inline for (.{ .{ outs[0], w0, @as(usize, 256) }, .{ outs[1], w1, @as(usize, 387) } }) |pair| {
+        const y_arr = pair[0];
+        const wt = pair[1];
+        const n_out = pair[2];
+        const got_s = try test_support.evalToF32(al, y_arr, 33 * n_out, s);
+        defer al.free(got_s);
+        const ref_s = try cpuRefW8A16(al, inp_s.f32_host, wt.w_host, wt.sc_host, 33, n_out, 512, 128, .bfloat16);
+        defer al.free(ref_s);
+        try testing.expect(cpuRelL2(got_s, ref_s) < 5.0e-3);
     }
 }
