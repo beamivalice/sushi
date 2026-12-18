@@ -302,18 +302,12 @@ test "mistral5 Nano-95B and Flash-422B manifests match exact tensor counts and c
     try testing.expectEqual(77156, flash_text.keys.count());
     try testing.expectEqual(0, flash_text.vision);
 
-    try verifyRealIndexIfPresent(
-        testing.allocator,
-        "/Users/beam/llm/models/NemoChonk-Nano-95B-A7B-Preview",
-        &nano,
-        60861,
-    );
-    try verifyRealIndexIfPresent(
-        testing.allocator,
-        "/Users/beam/llm/work/nemochonk_ref/flash_meta",
-        &flash,
-        77432,
-    );
+    if (std.c.getenv("SUSHI_MISTRAL5_NANO_REF_DIR")) |p| {
+        try verifyRealIndexIfPresent(testing.allocator, std.mem.span(p), &nano, 60861);
+    }
+    if (std.c.getenv("SUSHI_MISTRAL5_FLASH_REF_DIR")) |p| {
+        try verifyRealIndexIfPresent(testing.allocator, std.mem.span(p), &flash, 77432);
+    }
 }
 
 test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP" {
