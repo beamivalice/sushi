@@ -47,8 +47,8 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 60 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 60), specs.len);
+test "mistral5 metallib catalog resolves all 62 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 62), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -329,8 +329,8 @@ test "mistral5 metallib catalog resolves all 60 Nano and Flash kernel specs" {
     };
     try std.testing.expectEqual(specs.len, cases.len + pair1.specs.len);
     for (pair1.specs) |spec| {
-        var ins: [5]custom.RuntimeInput = undefined;
-        var outs: [2]custom.Dtype = undefined;
+        var ins: [6]custom.RuntimeInput = undefined;
+        var outs: [3]custom.Dtype = undefined;
         var args: [10]custom.RuntimeTarg = undefined;
         for (spec.inputs, 0..) |slot, i| ins[i] = .{ .name = slot.name, .dtype = slot.ty.fixed };
         for (spec.outputs, 0..) |slot, i| outs[i] = slot.ty.fixed;

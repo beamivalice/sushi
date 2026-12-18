@@ -160,9 +160,10 @@ pub fn prefillScratchBytes(c: *const Config, chunk: u64) u64 {
     const gdp_peak = chunk *| (proj *| 4 +| ch *| 4 +| v *| 8);
     const h: u64 = if (isPair1(c)) std.mem.alignForward(u64, c.moe.expert_hidden_dim, 128) else c.moe.expert_hidden_dim;
     const l: u64 = c.moe.latent_dim;
-    // PAIR1 retains the pair buffer and up projection through the second
-    // transform and projection. Decode uses FP32 for the transformed rows.
-    const routed = if (isPair1(c)) (h +| l) *| 2 *| @sizeOf(f32) +| @sizeOf(u32) * 3 else h +| l *| 4;
+    // PAIR1 reuses the FP32 up-projection in place for the hidden transform, keeping at most
+    // one FP32 hidden buffer, one FP32 latent buffer, and per-route order/windows/desc (<= 8 u32)
+    // live simultaneously (which also dominates the hybrid MXFP4 scratch h + 4*l).
+    const routed = if (isPair1(c)) (h +| l) *| @sizeOf(f32) +| @sizeOf(u32) * 8 else h +| l *| 4;
     const moe_peak = chunk *| (@as(u64, c.moe.top_k) *| routed +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
     const dense_peak = chunk *| c.hidden_dim *| 6;
@@ -320,4 +321,7 @@ test "M5 hybrid probe charges ragged resident streams and PAIR1 payload separate
     try t.expectEqual(0, heldTensorBytes(&cat, &tensor, &c));
     tensor.name = "layers.2.experts.g0.w1.suh";
     try t.expectEqual(4, heldTensorBytes(&cat, &tensor, &c));
+    var plain = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer plain.deinit(t.allocator);
+    try t.expect(prefillScratchBytes(&c, 64) > prefillScratchBytes(&plain, 64));
 }
