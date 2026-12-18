@@ -1,0 +1,48 @@
+name: User's guide / benchmark write-up
+description: Share serving settings, hardware setup, or a measured benchmark write-up
+labels: ["user's guide"]
+body:
+  - type: textarea
+    id: version
+    attributes:
+      label: sushi --version
+      description: Full output of `sushi --version` (include the `git` describe line for source builds)
+      placeholder: |
+        sushi 1.11.0
+        git v1.11.0
+        mlx 0.32.2
+        mlx-c 56b2d39
+        nax on (M5 neural accelerators)
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware + macOS
+      placeholder: "M5 Max 128 GB, macOS 26.6"
+    validations:
+      required: true
+  - type: textarea
+    id: model
+    attributes:
+      label: Model + flags/settings
+      description: Exact HF repo / quant and the full `sushi` command or serving flags (context length, kv-quant, MTP / drafter, memory or SSD budget, prefix cache, etc.)
+      placeholder: |
+        Model: <org/model-quant>
+        Command: sushi serve <model> --ctx 131072 --kv-quant 8
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: guide
+    attributes:
+      label: Measured numbers / guide body
+      description: Settings walkthrough, tuning notes, and measured numbers (decode tok/s, prefill tok/s, TTFT, memory usage, prompt lengths, and how you measured).
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes / caveats
+      description: Optional — client harness, thermal notes, known trade-offs, or links to related issues.

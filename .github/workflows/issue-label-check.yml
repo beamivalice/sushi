@@ -1,0 +1,110 @@
+name: Issue label check
+
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  issues: write
+
+jobs:
+  label-check:
+    if: ${{ join(github.event.issue.labels.*.name, '') == '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Infer label or request one
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.issue.number;
+
+            const { data: currentLabels } = await github.rest.issues.listLabelsOnIssue({
+              owner,
+              repo,
+              issue_number,
+            });
+            if (currentLabels.length > 0) {
+              return;
+            }
+
+            const title = (context.payload.issue.title || '').trim();
+            const body = context.payload.issue.body || '';
+
+            function inferLabel(t, b) {
+              if (
+                /^\[(user'?s?\s+guide|guide|write-?up|benchmark\s+write-?up)\](?:\s|$|:)/i.test(t) ||
+                /^(user'?s?\s+guide|guide|write-?up|benchmark\s+write-?up)\s*[:\-–—]/i.test(t) ||
+                /\((write-?up|user'?s?\s+guide)\)\s*$/i.test(t) ||
+                /^###\s+Measured numbers\s*\/\s*guide body\b/im.test(b)
+              ) {
+                return "user's guide";
+              }
+              if (
+                /^\[(docs?|documentation)\](?:\s|$|:)/i.test(t) ||
+                /^(docs?|documentation)(\([^)]+\))?\s*[:\-–—]/i.test(t)
+              ) {
+                return 'documentation';
+              }
+              if (
+                /^\[(feat|feature|feature request|enhancement|rfc|proposal)\](?:\s|$|:)/i.test(t) ||
+                /^(feat|feature|feature request|enhancement|rfc|proposal)(\([^)]+\))?\s*[:\-–—]/i.test(t) ||
+                /^###\s+Proposed solution\b/im.test(b)
+              ) {
+                return 'enhancement';
+              }
+              if (
+                /^\[(perf|performance|benchmark)\](?:\s|$|:)/i.test(t) ||
+                /^(perf|performance|benchmark)(\([^)]+\))?\s*[:\-–—]/i.test(t) ||
+                /^###\s+Measured numbers\s*$/im.test(b)
+              ) {
+                return 'perf';
+              }
+              if (
+                /^\[(bug|bug report|crash|regression)\](?:\s|$|:)/i.test(t) ||
+                /^(bug|bug report|fix|crash|regression)(\([^)]+\))?\s*[:\-–—]/i.test(t) ||
+                /^###\s+What happened vs what you expected\b/im.test(b)
+              ) {
+                return 'bug';
+              }
+              return null;
+            }
+
+            const inferred = inferLabel(title, body);
+            if (inferred) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number,
+                labels: [inferred],
+              });
+              core.info(`Applied inferred label "${inferred}" to #${issue_number}.`);
+              return;
+            }
+
+            const marker = '<!-- issue-label-check -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            if (comments.some((c) => (c.body || '').includes(marker))) {
+              return;
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body: [
+                marker,
+                'Thanks for opening this issue! It currently has no labels — please add one of the standard labels (or reply with which fits best so a maintainer can apply it):',
+                '',
+                '- `bug` — crash, wrong output, or API misbehavior',
+                '- `perf` — throughput, latency, regression, or memory budgeting',
+                '- `enhancement` — new feature or improvement',
+                "- `user's guide` — serving settings or benchmark write-up",
+                '- `documentation` — documentation improvements or additions',
+              ].join('\n'),
+            });
