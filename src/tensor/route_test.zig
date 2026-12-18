@@ -1380,7 +1380,7 @@ test "a refusal on the engine gives its own reason, never one an earlier call le
     const ms = ramp(f32, 4 * 4, 1, 0);
     const m = hostArray(f32, &ms, &.{ 4, 4 }, .float32);
     defer _ = mlx.mlx_array_free(m);
-    try t_std.expect(mlx.mlx_fast_scaled_dot_product_attention(&o, x, x, x, 0.125, "array", m, .{}, false, core.stream()) != 0);
+    try t_std.expect(mlx.mlx_fast_scaled_dot_product_attention(&o, x, x, x, 0.125, "array", m, .{}, true, core.stream()) != 0);
     const said = mlx.takeError(&msg) orelse return error.TestNoLatchedError;
     try t_std.expect(std.mem.indexOf(u8, said, "group size") == null);
     try t_std.expect(std.mem.indexOf(u8, said, "mask") != null);
@@ -9236,4 +9236,76 @@ test "concatenate: adjacent contiguous slices coalesce zero-copy and non-adjacen
     fake_store.escaped = false;
     try t.expect(!core.canCoalesceStore(&fake_store, false));
     try t.expect(core.canCoalesceStore(&fake_store, true));
+}
+
+test "mlx_matmul promotes mixed float dtypes (bf16 x f32 -> f32)" {
+    try mlx.requireGpu();
+    const was = route.enabled;
+    route.enabled = true;
+    defer route.enabled = was;
+    route.active = true;
+    defer route.active = false;
+    const s = core.stream();
+    const af = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const bf = [_]f32{ 5.0, 6.0, 7.0, 8.0 };
+    const a32 = mlx.mlx_array_new_data(&af, &.{ 2, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(a32);
+    var a16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a16);
+    try mlx.check(mlx.mlx_astype(&a16, a32, .bfloat16, s));
+    const b32 = mlx.mlx_array_new_data(&bf, &.{ 2, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(b32);
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_matmul(&out, a16, b32, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    try t_std.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(out));
+    try t_std.expectEqualSlices(f32, &.{ 19.0, 22.0, 43.0, 50.0 }, mlx.mlx_array_data_float32(out).?[0..4]);
+}
+
+test "mlx_fast_scaled_dot_product_attention falls back for array mask, head_dim=128 prefill, and sinks" {
+    try mlx.requireGpu();
+    const was = route.enabled;
+    route.enabled = true;
+    defer route.enabled = was;
+    route.active = true;
+    defer route.active = false;
+    const s = core.stream();
+    // 1. head_dim=128 prefill (q_len=16 > 8) with causal mask
+    {
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        try mlx.check(mlx.mlx_zeros(&q, &.{ 1, 2, 16, 128 }, 4, .float32, s));
+        var out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out, q, q, q, 0.125, "causal", .{}, .{}, false, s));
+        try mlx.check(mlx.mlx_array_eval(out));
+        try t_std.expectEqualSlices(c_int, &.{ 1, 2, 16, 128 }, mlx.getShape(out));
+    }
+    // 2. array mask + sinks (verifies sink column shifts softmax weights downward accurately)
+    {
+        // q = 0, k = 0 -> scores = [0, 0]; with sink = 0 -> softmax([0, 0, 0]) = [1/3, 1/3, 1/3] -> out = (2/3) * v
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        try mlx.check(mlx.mlx_zeros(&q, &.{ 1, 2, 2, 4 }, 4, .float32, s));
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        try mlx.check(mlx.mlx_zeros(&k, &.{ 1, 1, 2, 4 }, 4, .float32, s));
+        const v_data = [_]f32{ 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0 };
+        const v = mlx.mlx_array_new_data(&v_data, &.{ 1, 1, 2, 4 }, 4, .float32);
+        defer _ = mlx.mlx_array_free(v);
+        const m_data = [_]bool{ true, true, true, true };
+        const mask = mlx.mlx_array_new_data(&m_data, &.{ 1, 1, 2, 2 }, 4, .bool_);
+        defer _ = mlx.mlx_array_free(mask);
+        const sink_data = [_]f32{ 0.0, 0.0 };
+        const sinks = mlx.mlx_array_new_data(&sink_data, &.{2}, 1, .float32);
+        defer _ = mlx.mlx_array_free(sinks);
+        var out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out, q, k, v, 0.5, "array", mask, sinks, false, s));
+        try mlx.check(mlx.mlx_array_eval(out));
+        for (mlx.mlx_array_data_float32(out).?[0..16]) |val| {
+            try t_std.expectApproxEqAbs(@as(f32, 2.0), val, 2e-3);
+        }
+    }
 }

@@ -3432,7 +3432,7 @@ test "metal_search_cpu: BF16 GEMM records ragged grids and wide byte offsets wit
     defer rec.byte_recs.deinit(a);
     defer rec.arena.deinit(a);
     var queue: metal.Queue = undefined;
-    const pass: metal.Pass = .{ .pool = null, .cmd = null, .encoder = null, .rec = &rec, .queue = &queue };
+    const pass: metal.Pass = .{ .cmd = null, .encoder = null, .rec = &rec, .queue = &queue };
     var pipes: Pipelines = undefined;
     pipes.gemm_bf16_to_f32_nn = .{ .raw = null, .max_threads = 128, .pso_id = 1 };
     pipes.gemm_bf16_to_f32_nn_batched_gu = .{ .raw = null, .max_threads = 128, .pso_id = 2 };

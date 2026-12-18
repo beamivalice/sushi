@@ -875,7 +875,9 @@ pub fn freshOut(dtype: Dtype, shape: []const c_int) Error!*Tensor {
         return refusing("an op's output unlike the tensor `into` named for it", error.TensorShape);
     const t = try share(dst);
     errdefer release(t);
-    if (recordingOn()) _ = plan.session.recorder.?.ask(@max(t.nbytes(), 1), false, true) catch return error.OutOfMemory;
+    if (recordingOn()) if (plan.session.recorder) |rec| {
+        _ = rec.ask(@max(t.nbytes(), 1), false, true) catch return error.OutOfMemory;
+    };
     into_taken = dst.store;
     return t;
 }
@@ -919,7 +921,7 @@ fn freshFor(dtype: Dtype, shape: []const c_int, for_host: bool) Error!*Tensor {
     t.offset = 0;
     const nbytes = std.math.mul(usize, t.size(), itemSize(dtype)) catch return error.TensorShape;
     const len = @max(nbytes, 1);
-    if (plan.arenaActive()) {
+    if (plan.arenaActive() and arena_mgr.active_arena != null) {
         t.store = try arena_mgr.arenaStore(
             len,
             for_host,
@@ -957,11 +959,11 @@ fn freshFor(dtype: Dtype, shape: []const c_int, for_host: bool) Error!*Tensor {
     t.store.plan_gen = 0;
     t.store.wrote_gen = 0;
     t.store.dry_written = false;
-    if (recordingOn()) {
+    if (recordingOn()) if (plan.session.recorder) |rec| {
         errdefer dropStore(t.store);
-        t.store.plan_ref = plan.session.recorder.?.ask(len, for_host, false) catch return error.OutOfMemory;
+        t.store.plan_ref = rec.ask(len, for_host, false) catch return error.OutOfMemory;
         t.store.plan_gen = recording.gen;
-    }
+    };
     return t;
 }
 
@@ -1096,7 +1098,9 @@ pub fn hostResult(t: *const Tensor, below: ?u32) Error![]u8 {
 
 /// The store's last reference went: notify the active recording if this ask belonged to it.
 fn noteDeath(store: *const Store) void {
-    if (store.plan_gen == recording.gen) plan.session.recorder.?.free(store.plan_ref);
+    if (store.plan_gen != 0 and store.plan_gen == recording.gen) {
+        if (plan.session.recorder) |rec| rec.free(store.plan_ref);
+    }
 }
 
 /// The made-up bytes a dry recording's classified readbacks read (`hostResult`): zeros, or a ramp of distinct words.
@@ -1683,7 +1687,7 @@ pub fn pass() Error!metal.Pass {
         .recording_on = rec,
         .doubling_on = dbl,
     };
-    if (dry) return .{ .pool = null, .cmd = null, .encoder = null, .rec = &dry_rec };
+    if (dry) return .{ .cmd = null, .encoder = null, .rec = &dry_rec };
     return s.sched.openPass(execEnv(s), prof);
 }
 
@@ -1894,7 +1898,9 @@ pub fn sync() Error!void {
 /// The forward evaluated an array: a recording marks the wait, and an arena execution waits for every pass submitted
 /// and gives back its host ring's bytes past the highest host ask still alive (`plan_region`).
 pub fn evalPoint() Error!void {
-    if (recordingOn()) plan.session.recorder.?.wait() catch return error.OutOfMemory;
+    if (recordingOn()) if (plan.session.recorder) |rec| {
+        rec.wait() catch return error.OutOfMemory;
+    };
     if (!plan.arenaActive()) return;
     const s = try st();
     try s.sched.syncState(execEnv(s));

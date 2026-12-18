@@ -2172,32 +2172,41 @@ pub const Device = struct {
     /// A command buffer with one compute encoder whose dispatches run in the order they are encoded.
     pub fn begin(dev: *const Device) Pass {
         const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         if (has_retired.load(.acquire)) reapRetired();
-        if (dev.unavailable()) return .{ .pool = pool, .cmd = null, .encoder = null };
+        if (dev.unavailable()) return .{ .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
             slot.serial = true;
             const enc = send(id, slot.cmd, "computeCommandEncoder", .{});
-            send(void, enc, "setArgumentTable:", .{slot.arg_table});
-            return .{ .pool = pool, .cmd = slot.cmd, .encoder = enc, .m4 = slot };
+            if (enc) |e| {
+                _ = send(id, e, "retain", .{});
+                send(void, e, "setArgumentTable:", .{slot.arg_table});
+            }
+            return .{ .cmd = slot.cmd, .encoder = enc, .m4 = slot };
         }
         const cmd = dev.newM3CommandBuffer();
-        return .{ .pool = pool, .cmd = cmd, .encoder = send(id, cmd, "computeCommandEncoder", .{}) };
+        if (cmd) |c| _ = send(id, c, "retain", .{});
+        const enc = send(id, cmd, "computeCommandEncoder", .{});
+        if (enc) |e| _ = send(id, e, "retain", .{});
+        return .{ .cmd = cmd, .encoder = enc };
     }
 
     /// A command buffer with one compute encoder whose dispatches may overlap, held in `rec` until `Pass.replay`
     /// encodes them by level. The encoder is opened lazily in `replay` so `waitSharedEvent` can be encoded beforehand.
     pub fn beginConcurrent(dev: *const Device, rec: *Recorder) Pass {
         const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         rec.clear();
         if (has_retired.load(.acquire)) reapRetired();
-        if (dev.unavailable()) return .{ .pool = pool, .cmd = null, .encoder = null };
+        if (dev.unavailable()) return .{ .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
-            return .{ .pool = pool, .cmd = slot.cmd, .encoder = null, .rec = rec, .m4 = slot };
+            return .{ .cmd = slot.cmd, .encoder = null, .rec = rec, .m4 = slot };
         }
         const cmd = dev.newM3CommandBuffer();
-        return .{ .pool = pool, .cmd = cmd, .encoder = null, .rec = rec };
+        if (cmd) |c| _ = send(id, c, "retain", .{});
+        return .{ .cmd = cmd, .encoder = null, .rec = rec };
     }
 };
 
@@ -2274,22 +2283,29 @@ pub const Queue = struct {
     /// A command buffer on this queue with one serial compute encoder.
     pub fn begin(q: *Queue) Pass {
         const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         if (has_retired.load(.acquire)) reapRetired();
-        if (gpu_unhealthy.load(.acquire)) return .{ .pool = pool, .cmd = null, .encoder = null };
+        if (gpu_unhealthy.load(.acquire)) return .{ .cmd = null, .encoder = null };
         q.syncSets();
         if (q.m4) |m4| {
-            if (m4.stalled_val.load(.acquire) != 0) return .{ .pool = pool, .cmd = null, .encoder = null };
+            if (m4.stalled_val.load(.acquire) != 0) return .{ .cmd = null, .encoder = null };
             const slot = m4.acquireSlot();
             slot.serial = true;
             const enc = send(id, slot.cmd, "computeCommandEncoder", .{});
-            send(void, enc, "setArgumentTable:", .{slot.arg_table});
-            return .{ .pool = pool, .cmd = slot.cmd, .encoder = enc, .m4 = slot, .queue = q };
+            if (enc) |e| {
+                _ = send(id, e, "retain", .{});
+                send(void, e, "setArgumentTable:", .{slot.arg_table});
+            }
+            return .{ .cmd = slot.cmd, .encoder = enc, .m4 = slot, .queue = q };
         }
         const cmd = if (q.has_unretained)
             send(id, q.queue, "commandBufferWithUnretainedReferences", .{})
         else
             send(id, q.queue, "commandBuffer", .{});
-        return .{ .pool = pool, .cmd = cmd, .encoder = send(id, cmd, "computeCommandEncoder", .{}), .queue = q };
+        if (cmd) |c| _ = send(id, c, "retain", .{});
+        const enc = send(id, cmd, "computeCommandEncoder", .{});
+        if (enc) |e| _ = send(id, e, "retain", .{});
+        return .{ .cmd = cmd, .encoder = enc, .queue = q };
     }
 
     pub fn deinit(q: *Queue) void {
@@ -2895,7 +2911,6 @@ pub const Recorder = struct {
 };
 
 pub const Pass = struct {
-    pool: ?*anyopaque,
     cmd: id,
     encoder: id,
     /// Set on a concurrent pass: its dispatches are held until `replay`.
@@ -3000,7 +3015,10 @@ pub const Pass = struct {
     /// Encoder 2 in a single command buffer without stalling Encoder 1.
     pub fn endEncoder(p: *Pass) void {
         if (p.encoder) |enc| {
+            const pool = objc_autoreleasePoolPush();
+            defer objc_autoreleasePoolPop(pool);
             send(void, enc, "endEncoding", .{});
+            send(void, enc, "release", .{});
             p.encoder = null;
             if (p.m4) |slot| {
                 slot.cur_pipe = null;
@@ -3012,15 +3030,23 @@ pub const Pass = struct {
     /// Opens the compute encoder if it was deferred (e.g. `beginConcurrent`).
     pub fn ensureEncoder(p: *Pass) void {
         if (p.encoder == null) {
+            const pool = objc_autoreleasePoolPush();
+            defer objc_autoreleasePoolPop(pool);
             if (p.m4) |slot| {
-                p.encoder = send(id, p.cmd, "computeCommandEncoder", .{});
-                send(void, p.encoder, "setArgumentTable:", .{slot.arg_table});
+                const enc = send(id, p.cmd, "computeCommandEncoder", .{});
+                if (enc) |e| {
+                    _ = send(id, e, "retain", .{});
+                    send(void, e, "setArgumentTable:", .{slot.arg_table});
+                }
+                p.encoder = enc;
                 return;
             }
-            p.encoder = if (p.rec != null)
+            const enc = if (p.rec != null)
                 send(id, p.cmd, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)})
             else
                 send(id, p.cmd, "computeCommandEncoder", .{});
+            if (enc) |e| _ = send(id, e, "retain", .{});
+            p.encoder = enc;
         }
     }
 
@@ -3131,13 +3157,19 @@ pub const Pass = struct {
 
     /// Ends the encoding and drops the command buffer without running it.
     pub fn discard(p: Pass) void {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         if (p.rec) |r| r.clear();
-        if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
+        if (p.encoder) |enc| {
+            send(void, enc, "endEncoding", .{});
+            send(void, enc, "release", .{});
+        }
         if (p.m4) |slot| {
             send(void, slot.cmd, "endCommandBuffer", .{});
             slot.state.recycleSlot(slot);
+        } else if (p.cmd) |cmd| {
+            send(void, cmd, "release", .{});
         }
-        objc_autoreleasePoolPop(p.pool);
     }
 
     /// Hands the command buffer to the GPU. Every buffer it binds lives until the pass has run (`Committed.wait`,
@@ -3159,9 +3191,14 @@ pub const Pass = struct {
 
     /// Hands the command buffer to the GPU, optionally signaling `sig` and/or requesting GPU timing feedback.
     pub fn commitSignalWithTiming(p: Pass, sig: ?EventPoint, want_timing: bool) Committed {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         if (p.queue) |q| q.syncSets();
         if (p.m4) |slot| {
-            if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
+            if (p.encoder) |enc| {
+                send(void, enc, "endEncoding", .{});
+                send(void, enc, "release", .{});
+            }
             slot.attachExternalResidency();
             send(void, slot.cmd, "endCommandBuffer", .{});
             commitSets();
@@ -3202,15 +3239,16 @@ pub const Pass = struct {
             send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, ev_val });
             _ = std.c.pthread_mutex_unlock(&m4.commit_mu);
 
-            objc_autoreleasePoolPop(p.pool);
             return .{ .cmd = slot.cmd, .m4 = slot };
         }
-        if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
+        if (p.encoder) |enc| {
+            send(void, enc, "endEncoding", .{});
+            send(void, enc, "release", .{});
+        }
         if (sig) |s| send(void, p.cmd, "encodeSignalEvent:value:", .{ s.ev.raw, s.val });
         commitSets();
-        _ = send(id, p.cmd, "retain", .{});
+        // Ownership of `p.cmd` (retained in `begin`/`beginConcurrent`/`Queue.begin`) transfers to `Committed`.
         send(void, p.cmd, "commit", .{});
-        objc_autoreleasePoolPop(p.pool);
         return .{ .cmd = p.cmd };
     }
 };
@@ -4563,4 +4601,44 @@ test "metal: MTL4CounterHeap shares capacity across live slots and resets on reu
     try t.expectEqual(tail, reused.ensureCounterHeapChunk(0).?);
     try t.expectEqual(0, reused.ts_next);
     try t.expectEqual(0, reused.dropped_dispatches);
+}
+
+test "Pass opened on one thread commits and discards safely on another thread without cross-thread autorelease crash" {
+    const dev = device() catch return error.SkipZigTest;
+    var rec: Recorder = .{};
+
+    // 1. Serial pass opened on main thread, committed on worker thread.
+    {
+        const p = dev.begin();
+        const Worker = struct {
+            fn run(pass: Pass) void {
+                pass.commit().wait() catch {};
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Worker.run, .{p});
+        th.join();
+    }
+    // 2. Concurrent pass opened on main thread, replayed + committed on worker thread.
+    {
+        var p = dev.beginConcurrent(&rec);
+        const Worker = struct {
+            fn run(pass: *Pass) void {
+                _ = pass.replay();
+                pass.commit().wait() catch {};
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Worker.run, .{&p});
+        th.join();
+    }
+    // 3. Serial pass opened on main thread, discarded on worker thread.
+    {
+        const p = dev.begin();
+        const Worker = struct {
+            fn run(pass: Pass) void {
+                pass.discard();
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Worker.run, .{p});
+        th.join();
+    }
 }
