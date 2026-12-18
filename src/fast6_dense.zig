@@ -1032,8 +1032,9 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\constexpr int BM = 32;
     \\constexpr int BN = 64;
     \\constexpr int BK = 32;
-    \\constexpr int X_STRIDE = BK + 4;
-    \\constexpr int W_STRIDE = BK + 4;
+    \\constexpr int X_STRIDE = BK + 8;
+    \\constexpr int W_STRIDE = BK + 8;
+    \\constexpr int OUT_STRIDE = 36;
     \\const uint tid = thread_index_in_threadgroup;
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
@@ -1043,8 +1044,13 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\const int tg_n = int(threadgroup_position_in_grid.x) * BN;
     \\if (tg_m >= M || tg_n >= N) return;
     \\
-    \\threadgroup float X_tg[BM][X_STRIDE];
-    \\threadgroup float W_tg[BN][W_STRIDE];
+    \\threadgroup union {
+    \\  struct {
+    \\    half X[BM][X_STRIDE];
+    \\    half W[BN][W_STRIDE];
+    \\  } s;
+    \\  float out[4][8][OUT_STRIDE];
+    \\} tg __attribute__((aligned(16)));
     \\
     \\simdgroup_float8x8 acc[2][4];
     \\#pragma clang loop unroll(full)
@@ -1071,53 +1077,56 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\for (int g = 0; g < G; g++) {
     \\  const uint meta_u16 = valid_n ? uint(meta_ptr[g]) : 0u;
     \\  const device uint* blk_ptr = w_row + int64_t(g) * 24;
+    \\  #pragma clang loop unroll(disable)
     \\  for (int sub = 0; sub < 4; sub++) {
     \\    const int k_base = g * 128 + sub * BK;
-    \\    // Cooperative load of X_tg[32][32] (8 contiguous elements per thread).
-    \\    threadgroup float4* x_dst = (threadgroup float4*)(&X_tg[x_r][x_c]);
+    \\    // Cooperative load of X_tg[32][32] (8 contiguous elements per thread, staged in half).
+    \\    threadgroup half4* x_dst = (threadgroup half4*)(&tg.s.X[x_r][x_c]);
     \\    if (valid_m) {
     \\      const device T* xp = x + int64_t(gm) * K + k_base + int(x_c);
     \\      if constexpr (sizeof(T) == 2) {
     \\        const uint4 pair = *(const device uint4*)xp;
-    \\        x_dst[0] = float4(as_type<vec<T, 4>>(pair.xy));
-    \\        x_dst[1] = float4(as_type<vec<T, 4>>(pair.zw));
+    \\        x_dst[0] = half4(as_type<vec<T, 4>>(pair.xy));
+    \\        x_dst[1] = half4(as_type<vec<T, 4>>(pair.zw));
     \\      } else {
-    \\        x_dst[0] = ((const device float4*)xp)[0];
-    \\        x_dst[1] = ((const device float4*)xp)[1];
+    \\        const float4 v0 = ((const device float4*)xp)[0];
+    \\        const float4 v1 = ((const device float4*)xp)[1];
+    \\        x_dst[0] = half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
+    \\        x_dst[1] = half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
     \\      }
     \\    } else {
-    \\      x_dst[0] = float4(0.0f);
-    \\      x_dst[1] = float4(0.0f);
+    \\      x_dst[0] = half4(0.0h);
+    \\      x_dst[1] = half4(0.0h);
     \\    }
     \\
-    \\    // Cooperative decode of W_tg[64][32] (16 weights per thread).
-    \\    threadgroup float4* w_dst = (threadgroup float4*)(&W_tg[w_r][w_sub * 16u]);
+    \\    // Cooperative decode of W_tg[64][32] (16 weights per thread, exact in half).
+    \\    threadgroup half4* w_dst = (threadgroup half4*)(&tg.s.W[w_r][w_sub * 16u]);
     \\    if (valid_n) {
     \\      const uint lk = uint(sub * 2) + w_sub;
     \\      char4 q0, q1, q2, q3;
     \\      fast6_g1_decode16(fast6_g1_load16(blk_ptr, meta_u16, lk), FAST6_G1_BOOK_I8, lk, q0, q1, q2, q3);
-    \\      w_dst[0] = float4(q0);
-    \\      w_dst[1] = float4(q1);
-    \\      w_dst[2] = float4(q2);
-    \\      w_dst[3] = float4(q3);
+    \\      w_dst[0] = half4(q0);
+    \\      w_dst[1] = half4(q1);
+    \\      w_dst[2] = half4(q2);
+    \\      w_dst[3] = half4(q3);
     \\    } else {
-    \\      w_dst[0] = float4(0.0f);
-    \\      w_dst[1] = float4(0.0f);
-    \\      w_dst[2] = float4(0.0f);
-    \\      w_dst[3] = float4(0.0f);
+    \\      w_dst[0] = half4(0.0h);
+    \\      w_dst[1] = half4(0.0h);
+    \\      w_dst[2] = half4(0.0h);
+    \\      w_dst[3] = half4(0.0h);
     \\    }
     \\
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
     \\    #pragma clang loop unroll(full)
     \\    for (int kk = 0; kk < BK; kk += 8) {
-    \\      simdgroup_float8x8 a0, a1;
-    \\      simdgroup_load(a0, &X_tg[sg_m * 16u][kk], X_STRIDE);
-    \\      simdgroup_load(a1, &X_tg[sg_m * 16u + 8u][kk], X_STRIDE);
+    \\      simdgroup_half8x8 a0, a1;
+    \\      simdgroup_load(a0, &tg.s.X[sg_m * 16u][kk], X_STRIDE);
+    \\      simdgroup_load(a1, &tg.s.X[sg_m * 16u + 8u][kk], X_STRIDE);
     \\      #pragma clang loop unroll(full)
     \\      for (short in = 0; in < 4; in++) {
-    \\        simdgroup_float8x8 b;
-    \\        simdgroup_load(b, &W_tg[sg_n * 32u + uint(in) * 8u][kk], W_STRIDE, ulong2(0, 0), true);
+    \\        simdgroup_half8x8 b;
+    \\        simdgroup_load(b, &tg.s.W[sg_n * 32u + uint(in) * 8u][kk], W_STRIDE, ulong2(0, 0), true);
     \\        simdgroup_multiply_accumulate(acc[0][in], a0, b, acc[0][in]);
     \\        simdgroup_multiply_accumulate(acc[1][in], a1, b, acc[1][in]);
     \\      }
@@ -1127,13 +1136,13 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\  }
     \\}
     \\
-    \\// Epilogue: reuse disjoint [sg*8..sg*8+7][0..31] slices of W_tg for coalesced stores.
-    \\threadgroup float* sg_buf = &W_tg[sg * 8u][0];
+    \\// Epilogue: reuse TG union for disjoint per-SG float staging and coalesced stores.
+    \\threadgroup float* sg_buf = &tg.out[sg][0][0];
     \\#pragma clang loop unroll(full)
     \\for (short im = 0; im < 2; im++) {
     \\  #pragma clang loop unroll(full)
     \\  for (short in = 0; in < 4; in++) {
-    \\    simdgroup_store(acc[im][in], sg_buf + in * 8, W_STRIDE);
+    \\    simdgroup_store(acc[im][in], sg_buf + in * 8, OUT_STRIDE);
     \\  }
     \\  simdgroup_barrier(mem_flags::mem_threadgroup);
     \\  const int col = tg_n + int(sg_n) * 32 + int(lane);
@@ -1144,7 +1153,7 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\    for (int r = 0; r < 8; r++) {
     \\      const int row = row0 + r;
     \\      if (row < M) {
-    \\        y[int64_t(row) * N + col] = Y(sg_buf[r * W_STRIDE + int(lane)] * ws);
+    \\        y[int64_t(row) * N + col] = Y(sg_buf[r * OUT_STRIDE + int(lane)] * ws);
     \\      }
     \\    }
     \\  }
