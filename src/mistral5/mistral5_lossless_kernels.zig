@@ -163,6 +163,16 @@ const projection_body =
     \\using X4 = metal::vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>,4>;
     \\size_t bank=size_t(offs16[e])*16;
     \\M5Meta meta=M5_META;
+    \\const device uchar *scale_ptr=(meta.mode?codes:raw)+meta.base;
+    \\meta.base=0;
+    \\uint row_c[2]={min(col,N-1),min(col+1,N-1)};
+    \\uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
+    \\uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
+    \\size_t act_off[width];
+    \\#pragma unroll
+    \\for(uint s=0;s<width;s++)
+    \\    act_off[s]=s<ns?(FUSE_ACT?size_t(slots[s]/uint(TOPK))*K:size_t(slots[s])*uint(PITCH)):0;
+    \\const device uint4 *wb=reinterpret_cast<const device uint4*>(w+bank);
     \\float2 sum[width]={};
     \\#pragma clang loop unroll(disable)
     \\for(uint b=lane%lanes;b<blocks;b+=lanes){
@@ -170,11 +180,9 @@ const projection_body =
     \\    float sw[2];
     \\    #pragma unroll
     \\    for(uint c=0;c<2;c++){
-    \\        uint row=min(col+c,N-1);
-    \\        words[c]=reinterpret_cast<const device uint4*>(w+bank)[row*blocks+b];
-    \\        uint padding=meta.mode==2?row*((4-blocks%4)%4):0;
-    \\        uint origin=meta.mode==2?row_base[meta.roff+row]:0;
-    \\        sw[c]=m5_scale(M5_SCALE(row,b));
+    \\        uint row=row_c[c];
+    \\        words[c]=wb[row*blocks+b];
+    \\        sw[c]=m5_scale(m5_decode_ue8m0_scale_hoisted(meta,row*blocks+b,pad_c[c],orig_c[c],scale_ptr,scale_ptr,esc_idx,esc_val));
     \\    }
     \\    #pragma clang loop unroll(disable)
     \\    for(uint j=0;j<4;j++){
@@ -191,8 +199,7 @@ const projection_body =
     \\        }
     \\        #pragma unroll
     \\        for(uint s=0;s<width;s++) if(s<ns){
-    \\            size_t off=FUSE_ACT?size_t(slots[s]/uint(TOPK))*K:size_t(slots[s])*uint(PITCH);
-    \\            const device X4 *act=reinterpret_cast<const device X4*>(x+off)+8*b+2*j;
+    \\            const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
     \\            float4 a=float4(act[0]),d=float4(act[1]);
     \\            #pragma unroll
     \\            for(uint c=0;c<2;c++)
@@ -394,45 +401,70 @@ pub const mix_source =
 // Eight sorted rows by 32 columns per SIMD group. Keep the exponent
 // outside the half matrix so UE8M0 is applied to the FP32 block sum.
 pub const smat_source =
-    \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
-    \\uint m=8*simdgroup_index_in_threadgroup;
-    \\if(m>=live) return;
-    \\uint e=windows[win],start=windows[win+1], tile=32*threadgroup_position_in_grid.x;
-    \\uint N=FUSE_ACT?expert_h[e]:uint(L), K=FUSE_ACT?uint(L):expert_h[e], blocks=K/32;
+    \\uint win=3*threadgroup_position_in_grid.y,live=simd_broadcast_first(windows[win+2]);
+    \\if(!live) return;
+    \\uint e=simd_broadcast_first(windows[win]),start=simd_broadcast_first(windows[win+1]);
+    \\uint tile=32*threadgroup_position_in_grid.x;
+    \\uint width=simd_broadcast_first(expert_h[e]);
+    \\uint N=FUSE_ACT?width:uint(L), K=FUSE_ACT?uint(L):width, blocks=K/32;
     \\if(tile>=N) return;
-    \\uint lane=thread_index_in_simdgroup;
+    \\uint tid=thread_index_in_threadgroup,lane=thread_index_in_simdgroup;
+    \\uint m=8*simdgroup_index_in_threadgroup;
     \\uint i=((lane>>2)&4)+((lane>>1)&3),j=((lane>>1)&4)+2*(lane&1);
     \\uint r=start+min(m+i,live-1);
     \\size_t a=FUSE_ACT?size_t(slots[r]/uint(TOPK))*K:size_t(r)*uint(PITCH);
-    \\size_t bank=size_t(offs16[e])*16;
-    \\float2 acc[4]={};
+    \\const device uchar *bank=w+size_t(simd_broadcast_first(offs16[e]))*16;
+    \\alignas(16) threadgroup half w_tg[32][32];
+    \\alignas(8) threadgroup float sw_tg[32];
     \\M5Meta meta=M5_META;
-    \\uint scale_row=tile+lane;
-    \\uint padding=meta.mode==2?scale_row*((4-blocks%4)%4):0;
-    \\uint origin=blocks && meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
+    \\const device uchar *scale_ptr=(meta.mode?codes:raw)+simd_broadcast_first(meta.base);
+    \\meta.base=0;
+    \\meta.roff=simd_broadcast_first(meta.roff);
+    \\meta.lo=simd_broadcast_first(meta.lo);
+    \\meta.hi=simd_broadcast_first(meta.hi);
+    \\uint wr_l=tid>>2,w_chunk=tid&3,wr_w=tile+wr_l;
+    \\uint s_tid=tid-128,wr_s=tile+s_tid;
+    \\uint padding=meta.mode==2?wr_s*((4-blocks%4)%4):0;
+    \\uint origin=tid>=128 && tid<160 && blocks && meta.mode==2 && wr_s<N?row_base[meta.roff+wr_s]:0;
+    \\float2 acc[4]={};
     \\for(uint k=0;k<blocks;k++){
-    \\    float sw=m5_scale(M5_SCALE(tile+lane,k));
-    \\    simdgroup_matrix<half,8,8> left[4];
-    \\    for(uint u=0;u<4;u++){
-    \\        size_t p=a+k*32+8*u+j;
-    \\        left[u].thread_elements()[0]=half(x[p]);
-    \\        left[u].thread_elements()[1]=half(x[p+1]);
-    \\    }
-    \\    for(uint v=0;v<4;v++){
-    \\        uint col=tile+v*8+j;
-    \\        simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8,8>(0.0f);
-    \\        for(uint u=0;u<4;u++){
-    \\            simdgroup_matrix<half,8,8> right;
-    \\            size_t p=bank+size_t(col)*(K/2)+16*k+4*u+i/2;
-    \\            right.thread_elements()[0]=half(m5_fp4[(w[p]>>((i&1)*4))&15]);
-    \\            right.thread_elements()[1]=half(m5_fp4[(w[p+K/2]>>((i&1)*4))&15]);
-    \\            simdgroup_multiply_accumulate(sum,left[u],right,sum);
+    \\    if(tid<128){
+    \\        uint word=wr_w<N?*reinterpret_cast<const device uint*>(bank+size_t(wr_w)*(K/2)+k*16+w_chunk*4):0u;
+    \\        uint col_k=w_chunk*8;
+    \\        #pragma unroll
+    \\        for(uint n=0;n<4;n++){
+    \\            uchar byte=uchar(word>>(n*8));
+    \\            w_tg[wr_l][col_k+2*n]=half(m5_fp4[byte&15]);
+    \\            w_tg[wr_l][col_k+2*n+1]=half(m5_fp4[byte>>4]);
     \\        }
-    \\        float2 scales=float2(simd_shuffle(sw,ushort(v*8+j)),simd_shuffle(sw,ushort(v*8+j+1)));
-    \\        acc[v]=fma(float2(sum.thread_elements()[0],sum.thread_elements()[1]),scales,acc[v]);
+    \\    }else if(tid<160){
+    \\        sw_tg[s_tid]=wr_s<N?m5_scale(m5_decode_ue8m0_scale_hoisted(meta,wr_s*blocks+k,padding,origin,scale_ptr,scale_ptr,esc_idx,esc_val)):0.0f;
     \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(m<live){
+    \\        simdgroup_matrix<half,8,8> left[4];
+    \\        #pragma unroll
+    \\        for(uint u=0;u<4;u++){
+    \\            float2 xv=*reinterpret_cast<const device float2*>(x+a+k*32+8*u+j);
+    \\            left[u].thread_elements()[0]=half(xv.x);
+    \\            left[u].thread_elements()[1]=half(xv.y);
+    \\        }
+    \\        #pragma unroll
+    \\        for(uint v=0;v<4;v++){
+    \\            simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\            #pragma unroll
+    \\            for(uint u=0;u<4;u++){
+    \\                simdgroup_matrix<half,8,8> right;
+    \\                simdgroup_load(right,&w_tg[v*8][u*8],32,ulong2(0,0),true);
+    \\                simdgroup_multiply_accumulate(sum,left[u],right,sum);
+    \\            }
+    \\            float2 scales=float2(sw_tg[v*8+j],sw_tg[v*8+j+1]);
+    \\            acc[v]=fma(float2(sum.thread_elements()[0],sum.thread_elements()[1]),scales,acc[v]);
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
-    \\if(m+i<live){
+    \\if(m<live && m+i<live){
     \\    size_t dst=FUSE_ACT?size_t(r)*uint(PITCH):size_t(slots[r])*N;
     \\    for(uint v=0;v<4;v++) for(uint t=0;t<2;t++){
     \\        float y=acc[v][t];
