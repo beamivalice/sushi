@@ -64,6 +64,15 @@ pub fn applyPackedTrace(cache: *gdp.Cache, packed_in: Arr, p: gdp.Params, opts: 
     return apply(cache, true, packed_in, packed_in, packed_in, packed_in, packed_in, packed_in, p, opts, out_state_seq, out_hist_seq);
 }
 
+fn convConfig(ch: c_int) api.KernelConfig {
+    // One SIMD group normalizes a full 128-channel Q/K vector.
+    return .{ .grid = .{ @divExact(ch, 4), 1, 1 }, .group = .{ 32, 1, 1 } };
+}
+
+fn stepConfig(out_dim: c_int) api.KernelConfig {
+    return .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 256, 1, 1 } };
+}
+
 fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: gdp.Params, opts: gdp.Options, out_state_seq: *Arr, out_hist_seq: *Arr) !Arr {
     std.debug.assert(out_hist_seq.ctx == null and out_state_seq.ctx == null);
     const state_shape = api.getShape(cache.state);
@@ -95,9 +104,7 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     defer api.free(z);
     const y = try fresh(&.{ rows, out_dim });
     defer api.free(y);
-    const conv_threads = @divExact(ch, 4);
-    const conv_tg: c_int = if (@rem(conv_threads, 128) == 0) 128 else 32;
-    var conv: api.KernelConfig = .{ .grid = .{ conv_threads, 1, 1 }, .group = .{ conv_tg, 1, 1 } };
+    var conv = convConfig(ch);
     try conv.addOutput(&.{ 3, ch }, .float32);
     try conv.addOutput(&.{ rows, ch }, .float32);
     try conv.addOutput(&shape.hist, .float32);
@@ -107,7 +114,7 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try api.launchInPlace(try mlp.kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z, hist_seq });
     out_hist_seq.* = hist_seq;
 
-    var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
+    var step = stepConfig(out_dim);
     try step.addOutput(&.{ n_heads, gdp.dv, gdp.dk }, .float32);
     try step.addOutput(&.{ rows, out_dim }, .float32);
     try step.addOutput(&shape.state, .float32);
@@ -125,6 +132,12 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
 
 pub fn checkTraceShapes() !void {
     for ([_]c_int{ 24, 40 }) |heads| {
+        const conv = convConfig(heads * 704);
+        const step = stepConfig(heads * gdp.dv);
+        try std.testing.expectEqual(32, conv.group[0]);
+        try std.testing.expectEqual(256, step.group[0]);
+        try std.testing.expectEqual(heads * 704, conv.grid[0] * 4);
+        try std.testing.expectEqual(heads * gdp.dv * 32, step.grid[0]);
         for (1..max_rows + 1) |n| {
             const t: c_int = @intCast(n);
             const shape = try traceShape(t, heads);

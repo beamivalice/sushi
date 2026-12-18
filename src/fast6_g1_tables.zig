@@ -195,19 +195,7 @@ pub fn decodeBlock128(blk: []const u32, meta: u16, out_q: *[128]i8) void {
     }
 }
 
-pub const MSL_HEADER: [:0]const u8 =
-    \\constant ushort4 FAST6_G1_EBCH128_Q_U16[8] = {
-    \\  ushort4(0x96AAu, 0x5AF0u, 0x0CC0u, 0x6060u),
-    \\  ushort4(0x96AAu, 0x69C3u, 0x0C3Fu, 0x3A3Au),
-    \\  ushort4(0xA566u, 0x5500u, 0x6556u, 0xF906u),
-    \\  ushort4(0xA566u, 0x99CCu, 0x65A9u, 0xA35Cu),
-    \\  ushort4(0xAA96u, 0x96C3u, 0x596Au, 0x6F6Fu),
-    \\  ushort4(0x5569u, 0xA5F0u, 0x5995u, 0xCACAu),
-    \\  ushort4(0x995Au, 0x9933u, 0xCF03u, 0x09F6u),
-    \\  ushort4(0x66A5u, 0x55FFu, 0xCFFCu, 0xAC53u),
-    \\};
-    \\
-    \\constant int8_t FAST6_G1_BOOK_I8[2048] = {
+const msl_book_values =
     \\     1,    1,    3,    4,    5,    7,    8,   10,   12,   13,   15,   17,   18,   20,   22,   24,
     \\    25,   27,   29,   31,   33,   35,   37,   39,   41,   43,   46,   48,   51,   55,   60,   68,
     \\    -1,   -2,   -3,   -5,   -6,   -8,   -9,  -11,  -12,  -14,  -16,  -17,  -19,  -21,  -23,  -24,
@@ -336,6 +324,20 @@ pub const MSL_HEADER: [:0]const u8 =
     \\     5,    5,    6,    6,    7,    7,    7,    8,    8,    9,    9,   10,   11,   12,   13,   15,
     \\     0,    0,    0,    0,   -1,   -1,   -1,   -2,   -2,   -2,   -3,   -3,   -3,   -4,   -4,   -5,
     \\    -5,   -5,   -6,   -6,   -6,   -7,   -7,   -8,   -8,   -9,   -9,  -10,  -10,  -11,  -12,  -14,
+;
+
+pub const MSL_HEADER: [:0]const u8 = msl_mask ++ "\n" ++ msl_decode;
+
+const msl_mask =
+    \\constant ushort4 FAST6_G1_EBCH128_Q_U16[8] = {
+    \\  ushort4(0x96AAu, 0x5AF0u, 0x0CC0u, 0x6060u),
+    \\  ushort4(0x96AAu, 0x69C3u, 0x0C3Fu, 0x3A3Au),
+    \\  ushort4(0xA566u, 0x5500u, 0x6556u, 0xF906u),
+    \\  ushort4(0xA566u, 0x99CCu, 0x65A9u, 0xA35Cu),
+    \\  ushort4(0xAA96u, 0x96C3u, 0x596Au, 0x6F6Fu),
+    \\  ushort4(0x5569u, 0xA5F0u, 0x5995u, 0xCACAu),
+    \\  ushort4(0x995Au, 0x9933u, 0xCF03u, 0x09F6u),
+    \\  ushort4(0x66A5u, 0x55FFu, 0xCFFCu, 0xAC53u),
     \\};
     \\
     \\__attribute__((always_inline)) static inline uint fast6_g1_rm128_sub16_mask(uint f7, uint inv, uint sub16) {
@@ -359,12 +361,20 @@ pub const MSL_HEADER: [:0]const u8 =
     \\  return m;
     \\}
     \\
-    \\__attribute__((always_inline)) static inline char4 fast6_g1_decode4(const constant int8_t* row, ushort q16, uchar l8, uint pm4) {
+;
+
+const msl_decode =
+    \\constant char FAST6_G1_BOOK_I8[2048] = {
+++ "\n" ++ msl_book_values ++ "\n" ++
+    \\};
+    \\
+    \\template <typename Q>
+    \\__attribute__((always_inline)) static inline vec<Q, 4> fast6_g1_decode4(const constant Q* row, ushort q16, uchar l8, uint pm4) {
     \\  uint i0 = ((pm4 & 1u) << 6u) | ((uint(l8) &   3u) << 4u) | ( q16         & 15u);
     \\  uint i1 = ((pm4 & 2u) << 5u) | ((uint(l8) &  12u) << 2u) | ((q16 >>  4u) & 15u);
     \\  uint i2 = ((pm4 & 4u) << 4u) | ( uint(l8) &  48u       ) | ((q16 >>  8u) & 15u);
     \\  uint i3 = ((pm4 & 8u) << 3u) | ((uint(l8) & 192u) >> 2u) | ((q16 >> 12u) & 15u);
-    \\  return char4(row[i0], row[i1], row[i2], row[i3]);
+    \\  return vec<Q, 4>(row[i0], row[i1], row[i2], row[i3]);
     \\}
     \\
     \\struct Fast6G1Block16 {
@@ -375,17 +385,19 @@ pub const MSL_HEADER: [:0]const u8 =
     \\static inline Fast6G1Block16 fast6_g1_load16(const device uint* blk, uint meta, uint sub16) {
     \\  return {((const device uint2*)blk)[sub16], blk[16u + sub16], meta};
     \\}
+    \\template <typename Q>
     \\__attribute__((always_inline)) static inline void fast6_g1_decode16(
     \\    Fast6G1Block16 data,
+    \\    const constant Q* book,
     \\    uint sub16,
-    \\    thread char4& q0,
-    \\    thread char4& q1,
-    \\    thread char4& q2,
-    \\    thread char4& q3
+    \\    thread vec<Q, 4>& q0,
+    \\    thread vec<Q, 4>& q1,
+    \\    thread vec<Q, 4>& q2,
+    \\    thread vec<Q, 4>& q3
     \\) {
     \\  const uint2 h2 = data.h2;
     \\  const uint l4 = data.l4, meta_u16 = data.meta;
-    \\  const constant int8_t* row = FAST6_G1_BOOK_I8 + ((meta_u16 & 15u) << 7u);
+    \\  const constant Q* row = book + ((meta_u16 & 15u) << 7u);
     \\  const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
     \\  q0 = fast6_g1_decode4(row, ushort(h2.x & 0xFFFFu), uchar( l4         & 0xFFu),  mask16         & 15u);
     \\  q1 = fast6_g1_decode4(row, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
@@ -401,7 +413,7 @@ pub const MSL_HEADER: [:0]const u8 =
     \\    thread char4& q2,
     \\    thread char4& q3
     \\) {
-    \\  fast6_g1_decode16(fast6_g1_load16(blk, meta_u16, sub16), sub16, q0, q1, q2, q3);
+    \\  fast6_g1_decode16(fast6_g1_load16(blk, meta_u16, sub16), FAST6_G1_BOOK_I8, sub16, q0, q1, q2, q3);
     \\}
     \\
     \\__attribute__((always_inline)) static inline float fast6_g1_dot16_a16(
@@ -429,5 +441,38 @@ pub const MSL_HEADER: [:0]const u8 =
     \\         int(c1.x) * int(x1.x) + int(c1.y) * int(x1.y) + int(c1.z) * int(x1.z) + int(c1.w) * int(x1.w) +
     \\         int(c2.x) * int(x2.x) + int(c2.y) * int(x2.y) + int(c2.z) * int(x2.z) + int(c2.w) * int(x2.w) +
     \\         int(c3.x) * int(x3.x) + int(c3.y) * int(x3.y) + int(c3.z) * int(x3.z) + int(c3.w) * int(x3.w);
+    \\}
+;
+
+// The low and high nibbles select independent XOR masks. The middle nibble
+// controls inversion through the parity of its dot product with (8 | sub16).
+fn maskTable(comptime high: bool) []const u8 {
+    @setEvalBranchQuota(100_000);
+    const count = if (high) 128 else 16;
+    var out: [count * 7]u8 = undefined;
+    for (0..count) |i| {
+        const mask = if (high) ebch128Sub16Mask(@intCast((i / 8) << 8), @intCast(i % 8)) else ebch128Sub16Mask(@intCast(i), 0);
+        @memcpy(out[i * 7 ..][0..7], @import("std").fmt.comptimePrint("0x{x:0>4},", .{mask}));
+    }
+    const result = out;
+    return &result;
+}
+
+const msl_gemv_mask = "constant ushort g1_high[128] = {" ++ maskTable(true) ++ "};\n" ++
+    "constant ushort g1_low[16] = {" ++ maskTable(false) ++ "};\n" ++
+    \\__attribute__((always_inline)) static inline uint fast6_g1_ebch12_sub16_mask(uint code, uint sub16) {
+    \\  const uint inv = popcount((code >> 4u) & (8u | sub16)) & 1u;
+    \\  return g1_high[(code >> 8u) * 8u + sub16] ^ g1_low[code & 15u] ^ (0u - inv);
+    \\}
+;
+
+// All signed book entries are exact in half. GEMV can reuse them across rows with FP32 dots.
+pub const MSL_GEMV_HEADER: [:0]const u8 = msl_gemv_mask ++ "\n" ++ msl_decode ++ "\n" ++
+    \\constant half FAST6_G1_BOOK_F16[2048] = {
+++ "\n" ++ msl_book_values ++ "\n" ++
+    \\};
+    \\template <bool Wide> static inline auto fast6_g1_gemv_book() {
+    \\  if constexpr (Wide) return FAST6_G1_BOOK_F16;
+    \\  else return FAST6_G1_BOOK_I8;
     \\}
 ;

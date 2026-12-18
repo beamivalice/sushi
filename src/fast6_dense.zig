@@ -777,7 +777,7 @@ pub const NAX_PREFILL_SOURCE: [:0]const u8 =
 
 // ── FAST6-G1 (`FAST6-V2-G1-EBCH12-C2K`) Metal 4 Headers & Kernels ──
 // Zero `simd_shuffle` LUTs, zero per-weight integer multiplies, zero inner-K weight-scale folds.
-// 2 KiB pre-signed constant LUT (`FAST6_G1_BOOK_I8[2048]`), per-row FP32 scale applied ONCE at epilogue.
+// GEMV shares activation loads across two outputs. Six or more rows amortize the wider half LUT.
 
 pub const G1_HEADER: [:0]const u8 = fast6_g1_tables.MSL_HEADER;
 
@@ -920,7 +920,9 @@ pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint lk = lane & 7u;
-    \\constexpr int NR = BM_V <= 4 ? 2 : 1;
+    \\constexpr int NR = 2;
+    \\constexpr bool wide = BM_V >= 6;
+    \\auto book = fast6_g1_gemv_book<wide>();
     \\const int n = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
     \\const int row_base = int(threadgroup_position_in_grid.y) * BM_V;
     \\if (n >= N) return;
@@ -937,7 +939,7 @@ pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\    next[i] = fast6_g1_load16(w_row + off + g * 24, meta_ptr[off * 2 + g], lk);
     \\  }
     \\  for (; g < G; g += 4) {
-    \\    char4 q[NR][4];
+    \\    conditional_t<wide, half4, char4> q[NR][4];
     \\    #pragma clang loop unroll(full)
     \\    for (short i = 0; i < NR; i++) {
     \\      const auto cur = next[i];
@@ -945,14 +947,13 @@ pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\        const int64_t off = int64_t(i) * stride;
     \\        next[i] = fast6_g1_load16(w_row + off + (g + 4) * 24, meta_ptr[off * 2 + g + 4], lk);
     \\      }
-    \\      fast6_g1_decode16(cur, lk, q[i][0], q[i][1], q[i][2], q[i][3]);
+    \\      fast6_g1_decode16(cur, book, lk, q[i][0], q[i][1], q[i][2], q[i][3]);
     \\    }
-    \\    // With one output, finish each row before loading the next to shorten live ranges.
     \\    float lo[NR][BM_V];
     \\    #pragma clang loop unroll(full)
     \\    for (short t = 0; t < 2 * BM_V; t++) {
-    \\      const short r = NR == 1 ? t / 2 : t % BM_V;
-    \\      const short j = NR == 1 ? t % 2 : t / BM_V;
+    \\      const short r = t % BM_V;
+    \\      const short j = t / BM_V;
     \\      const int row = BM_V == 8 ? min(row_base + r, M - 1) : row_base + r;
     \\      const device T* xp = x + int64_t(row) * K + g * 128 + lk * 16 + j * 8;
     \\      float4 v0, v1;
@@ -1204,7 +1205,7 @@ pub const G1_TGNAX_SOURCE: [:0]const u8 =
     \\
     \\for (uint g = 0u; g < G; ++g) {
     \\  const uint meta_u16 = uint(meta_ptr[g]);
-    \\  const constant int8_t* row_lut = FAST6_G1_BOOK_I8 + ((meta_u16 & 15u) << 7u);
+    \\  const constant char* row_lut = FAST6_G1_BOOK_I8 + ((meta_u16 & 15u) << 7u);
     \\  const device uint* blk = w_row_ptr + int64_t(g) * 24;
     \\  #pragma clang loop unroll(disable)
     \\  for (uint t = 0u; t < 4u; ++t) {
@@ -1359,7 +1360,7 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
     },
     .{
         .name = "sushi_fast6_g1_gemv_w6a16",
-        .header = if (custom.is_codegen) G1_HEADER else "",
+        .header = if (custom.is_codegen) fast6_g1_tables.MSL_GEMV_HEADER else "",
         .source = if (custom.is_codegen) G1_GEMV_W6A16_SOURCE else "",
         .inputs = &.{ activation, weight, row_scale },
         .outputs = &y_out,
@@ -1633,7 +1634,7 @@ fn gemvG1W6A16(
     // Both G1 kernels omit the tail path for BM_V <= 7, so these tiles must be exact.
     const bm_v: c_int = @min(rows, 8);
     const use_splitk = wi.n <= 1024;
-    const rows_per_tg: i64 = if (!use_splitk and bm_v <= 4) 8 else 4;
+    const rows_per_tg: i64 = if (use_splitk) 4 else 8;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + rows_per_tg - 1, rows_per_tg) * 128) orelse return error.ShapeOverflow;
     const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + @as(i64, bm_v) - 1, @as(i64, bm_v))) orelse return error.ShapeOverflow;
 
@@ -1648,7 +1649,7 @@ fn gemvG1W6A16(
     const mk = if (use_splitk)
         try makeKernel(&g1_gemv_w6a16_splitk_kernel, "sushi_fast6_g1_gemv_w6a16_splitk", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SPLITK_SOURCE, G1_HEADER)
     else
-        try makeKernel(&g1_gemv_w6a16_kernel, "sushi_fast6_g1_gemv_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SOURCE, G1_HEADER);
+        try makeKernel(&g1_gemv_w6a16_kernel, "sushi_fast6_g1_gemv_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER);
     var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
     try applyKernel(mk, cfg, &.{ x_2d, wc, scc }, &outs, s);
     return outs[0];
@@ -2905,6 +2906,31 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
             const tol: f64 = if (dt == .float32) 1.0e-4 else if (dt == .bfloat16) 8.0e-3 else 3.0e-3;
             try testing.expect(rel < tol);
         }
+    }
+
+    {
+        // Exercise the last unpaired output and isolate GEMV from rotation and BF16 rounding.
+        const n = 1025;
+        const k = 128;
+        const m = 7;
+        const wt = try makeSyntheticFast6G1Weight(al, n, k, 0x6401);
+        defer wt.deinit(al);
+        const inp = try makeSyntheticInput(al, s, &.{ m, k }, .bfloat16, 0x6402);
+        defer al.free(inp.f32_host);
+        defer _ = mlx.mlx_array_free(inp.arr);
+        const wi = try validateWeight(wt.w_arr, wt.sc_arr, k);
+        const y = try gemvG1W6A16(s, inp.arr, wt.w_arr, wt.sc_arr, wi, m, .bfloat16);
+        defer _ = mlx.mlx_array_free(y);
+        const got = try test_support.evalToF32(al, y, m * n, s);
+        defer al.free(got);
+        const ref = try al.alloc(f32, got.len);
+        defer al.free(ref);
+        for (ref, 0..) |*v, i| {
+            var sum: f32 = 0;
+            for (0..k) |j| sum += inp.f32_host[i / n * k + j] * @as(f32, @floatFromInt(wt.w_dec[i % n * k + j]));
+            v.* = roundToDtypeF32(sum * wt.ws_row[i % n], .bfloat16);
+        }
+        try testing.expect(cpuRelL2(ref, got) < 1e-3);
     }
 }
 

@@ -139,37 +139,42 @@ pub const expert_source =
 // 256 threads per token, up to 8 columns/thread (D <= 2048, covering Nano 768 and Flash 1536).
 // When TOPK == 0, `values` is already weighted/mixed [tokens, D] (e.g. from MXFP4 NAX prefill).
 pub const mix_source =
-    \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
+    \\uint lane=thread_index_in_simdgroup,sg=simdgroup_index_in_threadgroup;
     \\size_t t=threadgroup_position_in_grid.y, d=D/4, topk=TOPK;
     \\const device float4* src=reinterpret_cast<const device float4*>(values);
     \\const device bfloat4* scale=reinterpret_cast<const device bfloat4*>(norm);
     \\device bfloat4* dst=reinterpret_cast<device bfloat4*>(out);
-    \\threadgroup float squares[256], partial[8];
-    \\bfloat4 v[8]; float4 ss=0;
-    \\#pragma clang loop unroll(full)
-    \\for(uint i=0;i<8;i++) {
-    \\    uint c=tid+i*64;
+    \\threadgroup float partial[8];
+    \\bfloat4 v[2];
+    \\uint base=sg*8+(lane%8)+(lane/8)*64;
+    \\float ss=0;
+    \\#pragma unroll
+    \\for(uint i=0;i<2;i++) {
+    \\    uint c=base+i*256;
+    \\    float4 sum=0;
     \\    if(c<d) {
-    \\        float4 sum=0;
     \\        if(TOPK==0) sum=src[t*d+c];
-    \\        else for(uint k=0;k<uint(TOPK);k++) sum+=weights[t*topk+k]*src[(t*topk+k)*d+c];
-    \\        v[i]=bfloat4(sum);
-    \\        ss+=float4(v[i])*float4(v[i]);
+    \\        else {
+    \\            #pragma clang loop unroll_count(10)
+    \\            for(uint k=0;k<uint(TOPK);k++) sum=fma(weights[t*topk+k],src[(t*topk+k)*d+c],sum);
+    \\        }
+    \\    }
+    \\    v[i]=bfloat4(sum);
+    \\    // Restore scalar columns in stride-256 order before the SIMD reduction.
+    \\    #pragma unroll
+    \\    for(uint j=0;j<4;j++){
+    \\        float x=simd_shuffle(float4(v[i]),ushort(j*8+lane/4))[lane%4];
+    \\        ss+=x*x;
     \\    }
     \\}
-    \\// Restore the scalar kernel's eight contiguous SIMD reductions.
-    \\reinterpret_cast<threadgroup float4*>(squares)[tid]=ss;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for(uint i=0;i<4;i++) {
-    \\    float s=simd_sum(squares[tid+i*64]);
-    \\    if(!lane) partial[sg+i*2]=s;
-    \\}
+    \\float subtotal=simd_sum(ss);
+    \\if(!lane) partial[sg]=subtotal;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\float total=simd_sum(lane<8 ? partial[lane] : 0.f);
     \\float inv=precise::rsqrt(total/float(D)+eps[0]);
     \\#pragma clang loop unroll(full)
-    \\for(uint i=0;i<8;i++) {
-    \\    uint c=tid+i*64;
+    \\for(uint i=0;i<2;i++) {
+    \\    uint c=base+i*256;
     \\    if(c<d) dst[t*d+c]=bfloat4(float4(bfloat4(float4(v[i])*inv))*float4(scale[c]));
     \\}
 ;
@@ -213,7 +218,7 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
         return error.TensorShape;
     try mlp.check(bias, .float32, &.{n_exp});
     const topk: c_int = @intCast(opts.top_k);
-    var cfg: api.KernelConfig = .{ .grid = .{ 256, dims[0], 1 }, .group = .{ 256, 1, 1 } };
+    var cfg: api.KernelConfig = .{ .grid = .{ 32, dims[0], 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ dims[0], topk }, .uint32);
     try cfg.addOutput(&.{ dims[0], topk }, .float32);
     try cfg.addTemplate("NUM_EXPERTS", .{ .int = n_exp });
@@ -247,7 +252,7 @@ pub fn mixNorm(values: A, weights: A, norm: A, eps: f32, latent_dim: c_int, topk
     const t = api.getShape(weights)[0];
     const epsilon = try api.newData(&eps, &.{1}, .float32);
     defer api.free(epsilon);
-    var cfg: api.KernelConfig = .{ .grid = .{ 64, t, 1 }, .group = .{ 64, 1, 1 } };
+    var cfg: api.KernelConfig = .{ .grid = .{ 256, t, 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(&.{ t, latent_dim }, .bfloat16);
     try cfg.addTemplate("D", .{ .int = latent_dim });
     try cfg.addTemplate("TOPK", .{ .int = topk });
@@ -277,7 +282,7 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
         @rem(latent_dim, 64) == 0 and
         w1_dims.len == 3 and w1_dims[1] > 0 and @rem(w1_dims[1], 64) == 0;
     const values = if (bank == .ragged)
-        try lossless.forwardRagged(latent, ids, routes[1], bank.ragged, opts.clamp_scale)
+        try lossless.forwardRaggedPairs(latent, ids, routes[1], bank.ragged, opts.clamp_scale)
     else if (use_nax)
         try mxfp4_nax.forwardRoutedNax(latent, ids, routes[1], bank.dense.w1, bank.dense.w1_scale, bank.dense.w2, bank.dense.w2_scale, opts.clamp_scale)
     else blk: {
@@ -288,7 +293,7 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
         break :blk try project(hidden, bank.dense.w2, bank.dense.w2_scale, ids, n_exp, topk, opts.clamp_scale, false);
     };
     defer api.free(values);
-    return mixNorm(values, routes[1], norm, eps, latent_dim, if (bank == .ragged or use_nax) 0 else topk);
+    return mixNorm(values, routes[1], norm, eps, latent_dim, if (use_nax) 0 else topk);
 }
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
@@ -598,4 +603,28 @@ test "mistral5 gate logits match FP32 and ordered Flash top ten" {
             try std.testing.expectEqualSlices(u32, &want.ids, &actual.ids);
         }
     }
+}
+
+test "mistral5 Flash mix norm includes the partial second vector pass in RMS" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const d = 1536;
+    var rows: [2 * d]f32 = @splat(1);
+    @memset(rows[d + 1024 ..], 5);
+    const values = try api.newData(&rows, &.{ 2, d }, .float32);
+    defer api.free(values);
+    const weights = try api.newData(&[_]f32{ 0.75, 0.25 }, &.{ 1, 2 }, .float32);
+    defer api.free(weights);
+    const norm = try api.newData(&@as([d]u16, @splat(0x3f80)), &.{d}, .bfloat16);
+    defer api.free(norm);
+    // Mixed values are 1 and 2. Mean square 2 plus epsilon 2 gives inverse RMS 0.5.
+    const out = try mixNorm(values, weights, norm, 2, d, 2);
+    defer api.free(out);
+    for (try api.data(u16, out), 0..) |bits, i|
+        try std.testing.expectEqual(@as(u16, if (i < 1024) 0x3f00 else 0x3f80), bits);
 }

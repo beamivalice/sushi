@@ -100,6 +100,39 @@ fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: us
     return .{ .allocator = allocator, .ids = tokens, .conf = try allocator.dupe(f32, conf[0..k]), .logits = logits };
 }
 
+// Single-row priming and decode can write both stock RMS results directly into
+// the projection input. With several rows the two destination slices are strided.
+fn normPair(e: Arr, h: Arr, we: Arr, wh: Arr, d: c_int, eps: f32) !Arr {
+    const core = api.core_mod;
+    const mlp = @import("mistral5_mlp.zig");
+    const out = try core.fresh(.bfloat16, &.{ 1, 2 * d });
+    errdefer core.release(out);
+    const looped = d > 4096;
+    const k = try @import("../tensor/stock.zig").kernel(if (looped) "rms_loopedbfloat16" else "rmsbfloat16");
+    const axis: u32 = @intCast(d);
+    const group = if (looped) k.max_threads else 32 * ((axis + 127) / 128);
+    if (group > k.max_threads) return error.TensorShape;
+    for ([_]Arr{ e, h }, [_]Arr{ we, wh }, [_]c_int{ 0, d }) |x, w, start| {
+        try mlp.check(x, .bfloat16, &.{ 1, d });
+        try mlp.check(w, .bfloat16, &.{d});
+        const src = try api.ops_mod.contiguous(try core.ready(x));
+        defer core.release(src);
+        const weight = try core.ready(w);
+        const dst = try api.ops_mod.slice(out, &.{ 0, start }, &.{ 1, start + d }, &.{ 1, 1 });
+        defer core.release(dst);
+        const pass = try core.pass();
+        pass.pipeline(k);
+        core.bind(pass, src, 0);
+        core.bind(pass, weight, 1);
+        if (start == 0) core.bindOut(pass, dst, 2) else core.bindOutDisjoint(pass, dst, 2);
+        pass.constant(eps, 3);
+        pass.constant(axis, 4);
+        pass.constant(@as(u32, @intCast(weight.strides[0])), 5);
+        core.dispatch(pass, .{ .x = group }, .{ .x = group });
+    }
+    return core.handle(out);
+}
+
 /// When `shortcut_moe_pre_norm` is present (Nano), the routed branch reads the pre-attention projection;
 /// otherwise (Flash) both branches read post-attention `ffn_norm(residual)` per `mtp.py`.
 pub fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr) !Arr {
@@ -108,9 +141,12 @@ pub fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr
     var o: Ops = .{ .s = m.s };
     defer o.deinit();
     const eps = m.config.norm_eps;
-    const e = try o.rms(embedding, w.norm_e, eps);
-    const h = try o.rms(hidden, w.norm_h, eps);
-    const x = try fwd.linear(&o, try o.concat(&.{ e, h }, 1), w.linear);
+    const d: c_int = @intCast(m.config.dim);
+    const joined = if (api.size(embedding) == d)
+        try o.own(try normPair(embedding, hidden, w.norm_e, w.norm_h, d, eps))
+    else
+        try o.concat(&.{ try o.rms(embedding, w.norm_e, eps), try o.rms(hidden, w.norm_h, eps) }, 1);
+    const x = try fwd.linear(&o, joined, w.linear);
     const attn_in = try o.rms(x, w.attention_norm, eps);
     const attn = try fwd.attention(&o, req, m.config.num_dsa_blocks, pos, attn_in, w.attention, head_cfg.dsa);
     const residual = try o.binary(.add, x, attn);
@@ -280,4 +316,31 @@ test "mistral5 draft solo priors split at Nano width" {
     try std.testing.expectEqual(Priors{ .plain_ms = 9.0, .step_ms = 0.9, .draft_ms = 1.2 }, soloCostPriors(&xfm).?);
     xfm.config.hidden_size = 4097;
     try std.testing.expectEqual(Priors{ .plain_ms = 23.6, .step_ms = 2.8, .draft_ms = 2.0 }, soloCostPriors(&xfm).?);
+}
+
+test "mistral5 draft paired norms preserve BF16 rounding and row order" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    for ([_]c_int{ 3072, 5632 }) |d| {
+        var o: Ops = .{ .s = api.stream() };
+        defer o.deinit();
+        var data: [5632]u16 = undefined;
+        var args: [4]Arr = undefined;
+        var rng = std.Random.DefaultPrng.init(53);
+        for (&args, 0..) |*arg, i| {
+            for (&data) |*v| v.* = @truncate(@as(u32, @bitCast(rng.random().float(f32) * 2 - 1)) >> 16);
+            arg.* = try o.own(try api.newData(&data, if (i < 2) &.{ 1, d } else &.{d}, .bfloat16));
+        }
+        const eps = 1e-5;
+        const a = try o.rms(args[0], args[2], eps);
+        const b = try o.rms(args[1], args[3], eps);
+        const joined = try o.concat(&.{ a, b }, 1);
+        const pair = try o.own(try normPair(args[0], args[1], args[2], args[3], d, eps));
+        try std.testing.expectEqualSlices(u16, try api.data(u16, joined), try api.data(u16, pair));
+    }
 }

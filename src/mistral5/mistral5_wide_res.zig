@@ -80,6 +80,8 @@ pub const write_source =
 ;
 
 // Both readers share the same FP32 stream loads and round each mixed activation to BF16 before RMSNorm.
+// Dual reads overlap both norm loads with the mix. The shape check bounds all
+// element offsets to 32 bits, keeping the extra live weights below the next register tier.
 pub const read_source =
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint tid = thread_position_in_threadgroup.x;
@@ -94,7 +96,7 @@ pub const read_source =
     \\}
     \\const uint threads = D>4096 ? 512 : 256;
     \\const size_t d4 = d / 4;
-    \\bfloat4 mixed_x[4], mixed_y[4];
+    \\bfloat4 mixed_x[4], mixed_y[4], wx[4], wy[4];
     \\bfloat2 mixed[16];
     \\float2 ss = float2(0.f);
     \\if ((D & 3) == 0) {
@@ -103,10 +105,15 @@ pub const read_source =
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4) continue;
+    \\    if (DUAL) {
+    \\      wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
+    \\      wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
+    \\    }
     \\    float4 mx = 0.f, my = 0.f;
     \\    #pragma clang loop unroll(full)
     \\    for (uint s=0; s<3; ++s) {
-    \\      float4 v = s4[(3*row+s)*d4+i];
+    \\      const size_t idx = (3*row+s)*d4+i;
+    \\      float4 v = s4[DUAL ? uint(idx) : idx];
     \\      mx = fma(float4(g[s].x),v,mx);
     \\      if (DUAL) my = fma(float4(g[s].y),v,my);
     \\    }
@@ -144,11 +151,12 @@ pub const read_source =
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4) continue;
-    \\    float4 w = float4(reinterpret_cast<const device bfloat4*>(weight)[i]);
-    \\    out4[row*d4+i] = bfloat4(float4(mixed_x[j])*inv.x*w);
+    \\    float4 w = float4(DUAL ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
+    \\    const size_t dst = row*d4+i;
+    \\    out4[DUAL ? uint(dst) : dst] = bfloat4(float4(mixed_x[j])*inv.x*w);
     \\    if (DUAL) {
-    \\      float4 w2 = float4(reinterpret_cast<const device bfloat4*>(weight2)[i]);
-    \\      out4[(row+size_t(streams_shape[0]))*d4+i] = bfloat4(float4(mixed_y[j])*inv.y*w2);
+    \\      float4 w2 = float4(wy[j]);
+    \\      out4[uint((row+size_t(streams_shape[0]))*d4+i)] = bfloat4(float4(mixed_y[j])*inv.y*w2);
     \\    }
     \\  }
     \\} else {
@@ -287,5 +295,41 @@ test "mistral5 wide residual launch and CPU oracle across vector and scalar widt
             for (0..3) |s| try std.testing.expectEqual(u[i] * (1 + 0.95 * @as(f32, @floatFromInt(s))), x[s * n + i]);
             try std.testing.expectEqual(2 * u[i] * w[i], v);
         }
+    }
+}
+
+test "mistral5 wide dual read keeps mixer and shortcut weights distinct through the partial tile" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const d = 5632;
+    var x: [2][3 * d]f32 = @splat(@splat(0));
+    @memset(x[0][0..d], 2);
+    @memset(x[1][0..d], -2);
+    const streams = try api.newData(&x, &.{ 2, 3 * d }, .float32);
+    defer api.free(streams);
+    const logits = try api.zeros(&.{3}, .float32);
+    defer api.free(logits);
+    var weights: [2]Arr = @splat(api.none);
+    defer for (weights) |weight| api.free(weight);
+    var w: [d]f32 = undefined;
+    inline for (0..2) |s| {
+        for (&w, 0..) |*v, i| v.* = @floatFromInt(1 + 16 * s + i % 13);
+        const f = try api.newData(&w, &.{d}, .float32);
+        defer api.free(f);
+        weights[s] = try api.astype(f, .bfloat16);
+    }
+    const y = try read(streams, .{ .logits = logits, .weight = weights[0], .eps = 1e-5 }, .{ .logits = logits, .weight = weights[1], .eps = 1e-5 });
+    defer api.free(y);
+    const yf = try api.astype(y, .float32);
+    defer api.free(yf);
+    try api.synchronize(api.stream());
+    for (try api.data(f32, yf), 0..) |v, i| {
+        const weight: f32 = @floatFromInt(1 + 16 * (i / (2 * d)) + i % d % 13);
+        try std.testing.expectEqual(if (i / d % 2 == 0) weight else -weight, v);
     }
 }

@@ -104,13 +104,8 @@ pub const attention_source =
     \\}
 ;
 
-const split_source =
-    \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
-    \\uint h=tg/8, sp=tg%8;
-    \\const uint stride=4;
-++ "\n" ++ online_source ++ "\n" ++
+const split_merge =
     \\size_t slot=(size_t(t)*N_HEADS+h)*8+sp;
-    \\threadgroup float tmp[4][128];
     \\if(lane==0) { tmp[0][sg]=m; tmp[0][4+sg]=z; }
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\float peak=-INFINITY, total=0, w[4];
@@ -129,6 +124,74 @@ const split_source =
     \\    float value=0;
     \\    for(uint i=0;i<4;i++) value+=w[i]*tmp[i][tid];
     \\    part_out[slot*256+block*128+tid]=value;
+    \\}
+;
+
+const split_single =
+    \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
+    \\uint h=tg/8, sp=tg%8;
+    \\const uint stride=4;
+++ "\n" ++ online_source ++ "\n" ++ split_merge;
+
+// Four SIMD groups keep the same strided softmax partitions for each head.
+const split_body =
+    \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
+    \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
+    \\uint h0=tg/8*heads, sp=tg%8;
+    \\uint visible=uint(start[0])+t+1, n=min(visible,2048u);
+    \\uint chunk=(n+7u)/8u, lo=sp*chunk, hi=min(n,lo+chunk);
+    \\size_t base=(size_t(t)*N_HEADS+h0)*256;
+    \\float query[heads][8], values[heads][8]={}, peaks[heads], masses[heads]={};
+    \\for(uint r=0;r<heads;r++) {
+    \\    for(uint i=0;i<8;i++) query[r][i]=float(q[base+r*256+lane+32*i]);
+    \\    peaks[r]=-INFINITY;
+    \\}
+    \\// Each lane fetches one sparse ID for the next 32 iterations.
+    \\uint pick=0;
+    \\for(uint p=lo+sg;p<hi;p+=4) {
+    \\    uint offset=((p-lo)/4)%32;
+    \\    if(!offset && visible>2048 && p+lane*4<hi) pick=uint(ids[size_t(t)*2048u+p+lane*4]);
+    \\    uint j=visible<=2048 ? p : simd_broadcast(pick,offset);
+    \\    if(j>=visible) continue;
+    \\    float kv[16];
+    \\    const device uchar* row=cache+size_t(j)*528;
+    \\    const device float* scales=reinterpret_cast<const device float*>(row+512);
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint i=0;i<16;i++) kv[i]=m5_decode(row[32*i+lane])*scales[i/4];
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint r=0;r<heads;r++) {
+    \\        float dotp=0;
+    \\        for(uint i=0;i<8;i++) dotp+=query[r][i]*kv[i];
+    \\        float s=simd_sum(dotp)*0.0625f, next=max(s,peaks[r]);
+    \\        float a=masses[r]>0 ? precise::exp(peaks[r]-next) : 0.f, b=precise::exp(s-next);
+    \\        for(uint i=0;i<8;i++) values[r][i]=a*values[r][i]+b*kv[8+i];
+    \\        masses[r]=masses[r]*a+b;
+    \\        peaks[r]=next;
+    \\    }
+    \\}
+    \\#pragma clang loop unroll(full)
+    \\for(uint r=0;r<heads;r++) {
+    \\    if(r) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    uint h=h0+r;
+    \\    float m=peaks[r], z=masses[r];
+    \\    const thread float* acc=values[r];
+++ "\n" ++ split_merge ++ "\n" ++
+    \\}
+;
+
+const split_source =
+    \\threadgroup float tmp[4][128];
+    \\if(!FP8) {
+++ "\n" ++ split_single ++ "\n" ++
+    \\} else if(threadgroups_per_grid.x==N_HEADS*8u) {
+    \\constexpr uint heads=1;
+++ "\n" ++ split_body ++ "\n" ++
+    \\} else if(threadgroups_per_grid.x==N_HEADS*4u) {
+    \\constexpr uint heads=2;
+++ "\n" ++ split_body ++ "\n" ++
+    \\} else {
+    \\constexpr uint heads=4;
+++ "\n" ++ split_body ++ "\n" ++
     \\}
 ;
 
@@ -157,18 +220,6 @@ const mma_header = idx.fp8_header ++ "\n" ++
     \\    }
     \\    return float4(reinterpret_cast<const device bfloat4*>(cache+size_t(row)*1024)[d/4]);
     \\}
-    \\inline simdgroup_float8x8 m5_qk(
-    \\    threadgroup float A_s[][65], threadgroup float B_s[][65],
-    \\    uint k_half, uint c_sg, simdgroup_float8x8 s_acc) {
-    \\    #pragma clang loop unroll(full)
-    \\    for(uint kk=k_half*32;kk<k_half*32+32;kk+=8) {
-    \\        simdgroup_float8x8 qa,kb;
-    \\        simdgroup_load(qa,&A_s[0][kk],65);
-    \\        simdgroup_load(kb,&B_s[c_sg][kk],65,ulong2(0,0),true);
-    \\        simdgroup_multiply_accumulate(s_acc,qa,kb,s_acc);
-    \\    }
-    \\    return s_acc;
-    \\}
 ;
 
 pub const mma_source =
@@ -177,7 +228,7 @@ pub const mma_source =
     \\uint visible=uint(start[0])+t+1, n=min(visible,2048u);
     \\size_t base=(size_t(t)*N_HEADS+h0)*256;
     \\uint r_sg=(sg>>2)*8, k_half=(sg>>1)&1, c_sg=(sg&1)*8;
-    \\threadgroup float A_s[16][65], B_s[16][65], S_s[2][16][17];
+    \\threadgroup float B_s[16][65], S_s[2][16][17];
     \\threadgroup float m_s[16], z_s[16], alpha_s[16];
     \\threadgroup uint idx_s[16];
     \\threadgroup uchar val_s[16];
@@ -186,6 +237,13 @@ pub const mma_source =
     \\uint h_lane=r_sg+((lane>>2)&4)+((lane>>1)&3);
     \\uint col_lane=(sg&3)*64+((lane>>1)&4)+2*(lane&1);
     \\uint b_row=tid/16, dk=(tid%16)*4;
+    \\// Q is invariant across sparse tiles. Keep the lane's BF16 pairs in registers.
+    \\bfloat2 query[16];
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<16;i++) {
+    \\    uint d=(i/4)*64+k_half*32+(i%4)*8+col_lane%8;
+    \\    query[i]=*reinterpret_cast<const device bfloat2*>(q+base+h_lane*256+d);
+    \\}
     \\simdgroup_float8x8 o_acc[8];
     \\#pragma clang loop unroll(full)
     \\for(uint j=0;j<8;j++) o_acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
@@ -203,14 +261,18 @@ pub const mma_source =
     \\
     \\    // Two SIMD groups per key tile split each 64-wide dot product in half.
     \\    simdgroup_float8x8 s_acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\    #pragma clang loop unroll(full)
     \\    for(uint k0=0;k0<256;k0+=64) {
     \\        float4 k=val_s[b_row] ? m5_kv4(cache,idx_s[b_row],k0+dk,FP8) : float4(0);
-    \\        for(uint u=0;u<4;u++) {
-    \\            A_s[b_row][dk+u]=float(q[base+b_row*256+k0+dk+u]);
-    \\            B_s[b_row][dk+u]=k[u];
-    \\        }
+    \\        for(uint u=0;u<4;u++) B_s[b_row][dk+u]=k[u];
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        s_acc=m5_qk(A_s+r_sg,B_s,k_half,c_sg,s_acc);
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint i=0;i<4;i++) {
+    \\            simdgroup_float8x8 qa,kb;
+    \\            for(uint u=0;u<2;u++) qa.thread_elements()[u]=float(query[k0/16+i][u]);
+    \\            simdgroup_load(kb,&B_s[c_sg][k_half*32+i*8],65,ulong2(0,0),true);
+    \\            simdgroup_multiply_accumulate(s_acc,qa,kb,s_acc);
+    \\        }
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\    simdgroup_store(s_acc,&S_s[k_half][r_sg][c_sg],17);
@@ -324,7 +386,9 @@ fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, 
     const split = @rem(n_heads, 16) == 0 and t < 16 and p0 + t >= 256;
     if (split) {
         const splits: c_int = 8;
-        cfg.* = .{ .grid = .{ n_heads * splits * 128, t, 1 }, .group = .{ 128, 1, 1 } };
+        // Keep enough independent groups for narrow decode. Wider batches share each decoded row.
+        const group_heads: c_int = if (!fp8 or t < 3) 1 else if (n_heads * t < 96) 2 else 4;
+        cfg.* = .{ .grid = .{ @divExact(n_heads, group_heads) * splits * 128, t, 1 }, .group = .{ 128, 1, 1 } };
         try cfg.addOutput(&.{ t, n_heads, splits, 256 }, .float32);
         try cfg.addOutput(&.{ t, n_heads, splits, 2 }, .float32);
         try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
@@ -476,12 +540,12 @@ test "mistral5 NoPE FP8 and BF16 row scales, causal mask and sparse gather" {
 }
 
 test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
-    for ([_]c_int{ 8, 16, 32, 17 }) |heads| {
+    for ([_]c_int{ 1, 2, 4, 8, 16, 32, 17 }) |heads| {
         for ([_]bool{ true, false }) |fp8| {
-            for ([_]c_int{ 1, 4, 15, 16, 19 }) |t| {
+            for ([_]c_int{ 1, 2, 3, 5, 6, 7, 15, 16, 19 }) |t| {
                 var cfg: api.KernelConfig = .{};
                 const spec = specs[try attentionConfig(&cfg, t, heads, fp8, 255 - t)];
-                const fallback = heads == 8 or heads == 17 or t < 16;
+                const fallback = heads < 16 or heads == 17 or t < 16;
                 try std.testing.expectEqualStrings(if (fallback) "sushi_m5_sparse_mqa" else "sushi_m5_sparse_mqa_mma", spec.name);
                 try std.testing.expectEqual([3]c_int{ if (fallback) heads * 256 else @divExact(heads, 16) * 256, t, 1 }, cfg.grid);
                 try std.testing.expectEqual([3]c_int{ 256, 1, 1 }, cfg.group);
@@ -499,7 +563,8 @@ test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
                         continue;
                     }
                     try std.testing.expectEqualStrings("sushi_m5_sparse_mqa_split", selected.name);
-                    try std.testing.expectEqual([3]c_int{ heads * 8 * 128, t, 1 }, long.grid);
+                    const groups = if (!fp8 or t < 3) heads else if (heads == 16 and t < 6) @as(c_int, 8) else @divExact(heads, 4);
+                    try std.testing.expectEqual([3]c_int{ groups * 8 * 128, t, 1 }, long.grid);
                     try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, long.group);
                     try std.testing.expectEqual(fp8, long.targs[1].value.boolean);
                     try std.testing.expectEqual(2, long.n_out);

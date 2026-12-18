@@ -643,3 +643,11 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
     const un = try stream_mod.collectHitsFirst(&.{ 2, 3, 0, 1, 2 }, 4, &cached, &seen, &uniq);
     try testing.expectEqualSlices(u16, &.{ 3, 1, 2, 0 }, uniq[0..un]);
 }
+
+test "mistral5_stream: cache bias resolves presets and raw router units" {
+    var c = ModelConfig{ .model_type = "mistral5" };
+    c.overrides.expert_cache_bias = .{ .preset = .medium };
+    try std.testing.expect(c.effectiveExpertCacheBias() > 0);
+    c.overrides.expert_cache_bias = .{ .raw = 0.375 };
+    try std.testing.expectEqual(@as(f32, 0.375), c.effectiveExpertCacheBias());
+}

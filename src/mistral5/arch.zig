@@ -69,8 +69,15 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
     return try load.streamedSplit(io, allocator, model_dir, config);
 }
 
+pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
+    .low = 0.05,
+    .medium = 0.15,
+    .high = 0.35,
+    .max = 1.0,
+};
+
 pub fn expertStream(_: *const Config) ac.ExpertStreamTraits {
-    return .{};
+    return .{ .cache_bias = true };
 }
 
 pub const memory_bill = struct {
@@ -104,7 +111,9 @@ pub fn drafterOn(config: *const Config) bool {
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
-    return if (drafterOn(config)) "mistral5-gdp-dsa-mtp-v1" else "mistral5-gdp-dsa-v1";
+    if (!drafterOn(config)) return "mistral5-gdp-dsa-v1";
+    if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1";
+    return "mistral5-gdp-dsa-mtp-v1";
 }
 
 pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectMap) !void {
@@ -170,6 +179,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     var shell = try host.initHost(a, config, s);
     errdefer host.deinitHost(&shell);
     const m = try runtime.Model.init(a, &config, weights, s);
+    if (m.stream) |engine| engine.cache_bias = config.effectiveExpertCacheBias();
     shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
     host.finishCoolerBoot(&config);
     return shell;
@@ -262,7 +272,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     var xfm: trunk.Trunk = undefined;
     xfm.config = config;
     const priors = spec_traits.solo_cost_priors.?(&xfm).?;
-    try std.testing.expectEqual(@as(f32, 1.2), priors.step_ms);
+    try std.testing.expectEqual(@as(f32, 0.9), priors.step_ms);
     const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
     try std.testing.expectEqual(7, policy.rows(&@as([drafter.depth]f32, @splat(12))));
     config.stream_mtp_head = false;
@@ -294,7 +304,7 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     try std.testing.expectEqual(@as(u32, 5632), config.qv_out_hidden);
     var xfm: trunk.Trunk = undefined;
     xfm.config = config;
-    try std.testing.expectEqual(3, spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
+    try std.testing.expectEqual(@as(f32, 2.8), spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
 }
 
 test "mistral5 params.json stub meta and consolidated index MTP advertisement" {

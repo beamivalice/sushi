@@ -59,15 +59,38 @@ pub const specs = [_]mlp.custom.KernelSpec{
         \\const int bias=int(32*width+simd_sum(extra));
         \\float best=-INFINITY;
         \\uint id=0xffffffffu;
-        \\for(uint v=b+sg*stride;v<uint(codes_shape[0]);v+=4*stride){
-        \\    uint acc=0;
-        \\    for(uint j=l;j<width/4;j+=32){
-        \\        uint4 agree=~(((const device uint4*)codes)[v*(width/4)+j]^signs[j]);
-        \\        uint4 counts=popcount(agree)+popcount(agree&high[j]);
-        \\        acc+=counts.x+counts.y+counts.z+counts.w;
+        \\// Up to 8192 features fit in two uint4 loads per lane. Keep both planes live across rows.
+        \\const uint n=codes_shape[0], k=width/4;
+        \\const device uint4* W=(const device uint4*)codes;
+        \\uint4 s0=0,h0=0,s1=0,h1=0;
+        \\if(l<k){s0=signs[l];h0=high[l];}
+        \\if(l+32<k){s1=signs[l+32];h1=high[l+32];}
+        \\for(uint v=b+sg*stride;v<n;v+=8*stride){
+        \\    const uint u=v+4*stride;
+        \\    uint4 a0=0,b0=0;
+        \\    if(l<k) a0=W[v*k+l];
+        \\    if(l+32<k) b0=W[v*k+l+32];
+        \\    uint4 a1=0,b1=0;
+        \\    if(u<n){
+        \\        if(l<k) a1=W[u*k+l];
+        \\        if(l+32<k) b1=W[u*k+l+32];
         \\    }
-        \\    float score=float(2*int(simd_sum(acc))-bias)*float(scales[v]);
-        \\    if(score>best){best=score;id=v;}
+        \\    uint4 x0=~(a0^s0),y0=~(b0^s1);
+        \\    uint4 x1=~(a1^s0),y1=~(b1^s1);
+        \\    {
+        \\        uint4 c=popcount(x0)+popcount(x0&h0);
+        \\        if(l>=k)c=0;
+        \\        if(l+32<k)c+=popcount(y0)+popcount(y0&h1);
+        \\        float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*float(scales[v]);
+        \\        if(score>best){best=score;id=v;}
+        \\    }
+        \\    if(u<n){
+        \\        uint4 c=popcount(x1)+popcount(x1&h0);
+        \\        if(l>=k)c=0;
+        \\        if(l+32<k)c+=popcount(y1)+popcount(y1&h1);
+        \\        float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*float(scales[u]);
+        \\        if(score>best){best=score;id=u;}
+        \\    }
         \\}
         \\if(l==0){peaks[sg]=best; winners[sg]=id;}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -316,6 +339,7 @@ pub fn checkRecall() !void {
 
 pub fn checkGpu() !void {
     try checkSpikedRecall();
+    try checkBucketTail();
     for ([_]f32{ 0, @log(19.0), 100 }, [_]f32{ 0, 2.944439, 12 }) |gap, expected| {
         const scores = try api.newData(&[2]f32{ gap, 0 }, &.{2}, .float32);
         defer api.free(scores);
@@ -439,4 +463,30 @@ fn checkSpikedRecall() !void {
         try std.testing.expectEqual(exact.id, (try pickDraft(&m, input_row)).id);
     }
     try std.testing.expectEqual(2, m.storage.map.count());
+}
+
+fn checkBucketTail() !void {
+    const v = 5 * buckets + 3;
+    const d = 3072;
+    const x = try api.zeros(&.{ 1, d }, .bfloat16);
+    defer api.free(x);
+    const codes = try api.zeros(&.{ v, d / 32 }, .uint32);
+    defer api.free(codes);
+    // All rows disagree. The smallest scale wins, with a tie across SIMD groups.
+    var scales: [v]f16 = @splat(2);
+    scales[v - 1] = 0;
+    scales[4 * buckets + 1] = 1;
+    scales[buckets + 1] = 1;
+    const sc = try api.newData(&scales, &.{v}, .float16);
+    defer api.free(sc);
+    var cfg: api.KernelConfig = .{ .grid = .{ 128 * buckets, 1, 1 }, .group = .{ 128, 1, 1 } };
+    try cfg.addOutput(&.{buckets}, .uint32);
+    const ids = try api.launch1(try mlp.kernel(specs[1]), &.{ x, codes, sc }, &cfg);
+    defer api.free(ids);
+    const winners = try api.data(u32, ids);
+    for (winners, 0..) |id, b| try std.testing.expectEqual(@as(u32, @intCast(switch (b) {
+        1 => buckets + 1,
+        2 => v - 1,
+        else => b,
+    })), id);
 }

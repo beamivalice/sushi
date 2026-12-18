@@ -60,7 +60,7 @@ pub const Ctx = struct {
     request: ?*model_mod.Request = null,
 
     pub fn verifyRowsMax(_: *const @import("../model.zig").ModelConfig) usize {
-        return 4;
+        return @import("mistral5_mtp.zig").max_rows;
     }
 };
 

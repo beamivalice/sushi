@@ -29,10 +29,10 @@ pub const fp8_header =
     \\    return (x & 128) ? -v : v;
     \\}
     \\inline float4 m5_decode(uchar4 x) {
-    \\    uint4 m=uint4(x)&127u;
-    \\    float4 v=select(as_type<float4>((m+960u)<<20),float4(m)/512.f,m<8u);
-    \\    v=select(v,float4(NAN),m==127u);
-    \\    return as_type<float4>(as_type<uint4>(v)|((uint4(x)&128u)<<24));
+    \\    // E4M3 fits binary16 with a bias difference of eight, including subnormals.
+    \\    ushort4 m=ushort4(x)&ushort(127);
+    \\    ushort4 bits=(m<<7)|((ushort4(x)&ushort(128))<<8);
+    \\    return select(float4(as_type<half4>(bits))*256.f,float4(NAN),m==ushort(127));
     \\}
 ;
 pub const norm_source =
@@ -140,7 +140,7 @@ pub const score_mma_source =
     \\    return;
     \\}
     \\threadgroup half K_s[32][136], Q_s[16][136];
-    \\threadgroup float ks_s[32], qw_s[16], dot_s[16][34], acc_s[16][34];
+    \\threadgroup float ks_s[32], qw_s[16];
     \\for(uint i=tid/32;i<32;i+=4) {
     \\    const device uchar* p=keys+size_t(min(s0+i,end_key-1))*132;
     \\    half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
@@ -148,6 +148,9 @@ pub const score_mma_source =
     \\    if(c==0) ks_s[i]=*reinterpret_cast<const device float*>(p+128);
     \\}
     \\uint r0=(sg>>1)*8, c0=(sg&1)*16;
+    \\// Each SIMD matrix lane owns two neighboring columns in each fragment.
+    \\uint row=r0+((c>>2)&4)+((c>>1)&3), col=c0+((c>>1)&4)+2*(c&1);
+    \\float2 left=0.f, right=0.f;
     \\for(uint h=0;h<heads;h++) {
     \\    for(uint r=tid/32;r<16;r+=4) {
     \\        size_t id=size_t(min(t0+r,rows-1))*heads+h;
@@ -166,17 +169,19 @@ pub const score_mma_source =
     \\        simdgroup_load(z,&K_s[c0+8][k],136,ulong2(0),true);
     \\        simdgroup_multiply_accumulate(b,x,z,b);
     \\    }
-    \\    simdgroup_store(a,&dot_s[r0][c0],34);
-    \\    simdgroup_store(b,&dot_s[r0][c0+8],34);
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    for(uint r=tid/32;r<16;r+=4) {
-    \\        acc_s[r][c]=(h==0 ? 0.f : acc_s[r][c])+qw_s[r]*max(dot_s[r][c],0.f);
+    \\    float w=qw_s[row];
+    \\    for(uint u=0;u<2;u++) {
+    \\        left[u]+=w*max(a.thread_elements()[u],0.f);
+    \\        right[u]+=w*max(b.thread_elements()[u],0.f);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
-    \\for(uint r=tid/32;r<16;r+=4) {
-    \\    uint t=t0+r;
-    \\    if(t<rows && j<n) scores[size_t(t)*n+j]=j<p0+t+1 ? acc_s[r][c]*ks_s[c] : -INFINITY;
+    \\uint t=t0+row;
+    \\for(uint u=0;u<2;u++) {
+    \\    uint x=col+u;
+    \\    if(t<rows && s0+x<n) scores[size_t(t)*n+s0+x]=s0+x<=p0+t ? left[u]*ks_s[x] : -INFINITY;
+    \\    x+=8;
+    \\    if(t<rows && s0+x<n) scores[size_t(t)*n+s0+x]=s0+x<=p0+t ? right[u]*ks_s[x] : -INFINITY;
     \\}
 ;
 pub const specs: []const mlp.custom.KernelSpec = &.{
@@ -411,6 +416,9 @@ test "mistral5 index finite E4M3 staging preserves every bit through half" {
     for (0..256) |i| {
         if (i & 127 == 127) continue;
         const x = decode(@intCast(i));
+        const bits: u16 = @intCast(((i & 127) << 7) | ((i & 128) << 8));
+        const raw: f16 = @bitCast(bits);
+        try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(@as(f32, raw) * 256)));
         const staged: f16 = @floatCast(x);
         try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(@as(f32, staged))));
     }

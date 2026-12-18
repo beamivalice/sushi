@@ -154,7 +154,7 @@ const grouped_source =
 ++ "\n" ++ projection_body;
 
 const projection_body =
-    \\uint lane=thread_index_in_simdgroup,tile=16*threadgroup_position_in_grid.x;
+    \\uint lane=thread_index_in_simdgroup,tile=(width==1 && FUSE_ACT?8:16)*threadgroup_position_in_grid.x;
     \\uint N=FUSE_ACT?expert_h[e]:uint(L),K=FUSE_ACT?uint(L):expert_h[e],blocks=K/32;
     \\if(tile>=N) return;
     \\uint col=tile+4*simdgroup_index_in_threadgroup;
@@ -560,8 +560,8 @@ const Plan = struct {
 
     fn config(p: Plan, up: bool, nax: bool) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
-        const threads: c_int = if (p.routes != null) 256 else 128;
-        const tile: c_int = if (nax) 64 else if (p.routes != null) 32 else 16;
+        const threads: c_int = if (p.routes != null) 256 else if (up and p.groups == null) 64 else 128;
+        const tile: c_int = if (nax) 64 else @divExact(threads, 8);
         const y = if (p.routes) |r| api.getShape(r[1])[0] else p.rows;
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
@@ -613,6 +613,27 @@ pub const nax_min_rows = 16;
 /// [T,L] f32 or BF16, router IDs and weights [T,top_k]. Returns the
 /// deterministic FP32 mix before latent BF16 rounding and RMS norm.
 pub fn forwardRagged(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank, clamp_scale: f32) !Arr {
+    const pairs = try forwardRaggedPairs(latent, ids, weights, bank, clamp_scale);
+    defer api.free(pairs);
+    return mixPairs(pairs, weights);
+}
+
+fn linearConfig(count: c_int) api.KernelConfig {
+    return .{ .grid = .{ count, 1, 1 }, .group = .{ @min(count, 256), 1, 1 } };
+}
+
+fn mixPairs(pairs: Arr, weights: Arr) !Arr {
+    const shape = api.getShape(weights);
+    const topk = shape[1];
+    const dims = [_]c_int{ shape[0], api.getShape(pairs)[1] };
+    var mix = linearConfig(dims[0] * dims[1]);
+    try mix.addTemplate("TOPK", .{ .int = topk });
+    try mix.addOutput(&dims, .float32);
+    return api.launch1(try kernel(specs[5]), &.{ pairs, weights }, &mix);
+}
+
+/// All projection paths scatter FP32 rows in router order [T * top_k, L].
+pub fn forwardRaggedPairs(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank, clamp_scale: f32) !Arr {
     const dims = api.getShape(latent);
     const shape = api.getShape(ids);
     if (dims.len != 2 or shape.len != 2 or dims[0] <= 0 or dims[0] != shape[0]) return error.TensorShape;
@@ -643,20 +664,12 @@ pub fn forwardRagged(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank, clam
     defer if (p.routes) |r| {
         for (r) |v| api.free(v);
     };
-    var mix: api.KernelConfig = .{ .grid = .{ t * l, 1, 1 }, .group = .{ @min(t * l, 256), 1, 1 } };
-    const pairs = if (nax)
-        try p.int8Pairs(latent, mix)
-    else blk: {
-        const x = try api.astype(latent, .float32);
-        defer api.free(x);
-        const h = try p.project(x, true);
-        defer api.free(h);
-        break :blk try p.project(h, false);
-    };
-    defer api.free(pairs);
-    try mix.addTemplate("TOPK", .{ .int = topk });
-    try mix.addOutput(dims, .float32);
-    return api.launch1(try kernel(specs[5]), &.{ pairs, weights }, &mix);
+    if (nax) return p.int8Pairs(latent, linearConfig(t * l));
+    const x = try api.astype(latent, .float32);
+    defer api.free(x);
+    const h = try p.project(x, true);
+    defer api.free(h);
+    return p.project(h, false);
 }
 
 const CpuScales = struct {
@@ -903,13 +916,13 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     for (try api.data(f32, y), 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i < 96) 0 else 0.5), v);
 }
 
-test "mistral5 ragged decode tiles sixteen rows across four SIMD groups" {
+test "mistral5 ragged decode tiles eight W1 rows and sixteen W2 rows" {
     var p = Plan{ .bank = undefined, .ids = undefined, .l = 768, .topk = 10, .rows = 10, .limit = 16 };
     p.bank.max_h = 4096;
     for ([_]bool{ true, false }) |up| {
         const cfg = try p.config(up, false);
-        try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, cfg.group);
-        try std.testing.expectEqual([3]c_int{ if (up) 256 * 128 else 48 * 128, 10, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ if (up) 64 else 128, 1, 1 }, cfg.group);
+        try std.testing.expectEqual([3]c_int{ if (up) 512 * 64 else 48 * 128, 10, 1 }, cfg.grid);
     }
 }
 
@@ -1061,6 +1074,10 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
     // Isolate the raw-scale expert for an independent two-projection check.
     var mix: [48]f32 = @splat(0.25);
     mix[0..3].* = .{ 1, 0, 0 };
+    const moe = @import("mistral5_moe.zig");
+    const norm_bits: [n]u16 = @splat(0x3f80);
+    const norm = try api.newData(&norm_bits, &.{n}, .bfloat16);
+    defer api.free(norm);
     for ([_]c_int{ 1, 15, 12, 16 }) |t| {
         const ids = try api.newData(&routes, &.{ t, 3 }, .uint32);
         defer api.free(ids);
@@ -1068,8 +1085,16 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
         defer api.free(x);
         const weights = try api.newData(&mix, &.{ t, 3 }, .float32);
         defer api.free(weights);
-        const y = try forwardRagged(x, ids, weights, bank, 16);
+        const pairs = try forwardRaggedPairs(x, ids, weights, bank, 16);
+        defer api.free(pairs);
+        try std.testing.expectEqual(t * 3, api.getShape(pairs)[0]);
+        const y = try mixPairs(pairs, weights);
         defer api.free(y);
+        const fused = try moe.mixNorm(pairs, weights, norm, 1e-5, n, 3);
+        defer api.free(fused);
+        const separate = try moe.mixNorm(y, weights, norm, 1e-5, n, 0);
+        defer api.free(separate);
+        try std.testing.expectEqualSlices(u16, try api.data(u16, separate), try api.data(u16, fused));
         const actual = try api.data(f32, y);
         switch (t) {
             1, 16 => @memcpy(reference[0..actual.len], actual),

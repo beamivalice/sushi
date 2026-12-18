@@ -41,7 +41,7 @@ pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {
     const c = config.mistral5 orelse return null;
     const head = c.mtp orelse return null;
     if (head.n_layers == 0 or head.depth == 0) return null;
-    return .{ .max_depth = @min(max_verify_drafts, head.depth), .label = "Mistral 5's MTP head" };
+    return .{ .max_depth = max_verify_drafts, .label = "Mistral 5's MTP head" };
 }
 
 test "mistral5 flags admit only the engine kv8 setting" {
@@ -50,14 +50,14 @@ test "mistral5 flags admit only the engine kv8 setting" {
         try std.testing.expect(kvQuantRequestRefusal(kv) != null);
 }
 
-test "mistral5 shared MTP layer can draft three tokens" {
+test "mistral5 shared MTP layer can draft up to max_verify_drafts tokens" {
     var config: ModelConfig = .{};
     try std.testing.expect(mtpDepthCap(&config) == null);
     config.mistral5 = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config);
     defer config.mistral5.?.deinit(std.testing.allocator);
-    try std.testing.expectEqual(3, mtpDepthCap(&config).?.max_depth);
-    config.mistral5.?.mtp.?.depth = 1;
-    try std.testing.expectEqual(1, mtpDepthCap(&config).?.max_depth);
+    try std.testing.expectEqual(max_verify_drafts, mtpDepthCap(&config).?.max_depth);
+    config.mistral5.?.mtp.?.depth = 0;
+    try std.testing.expect(mtpDepthCap(&config) == null);
     config.mistral5.?.mtp = null;
     try std.testing.expect(mtpDepthCap(&config) == null);
 }
