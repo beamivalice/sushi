@@ -4051,6 +4051,47 @@ test "H-01: oversized PNG and WebP headers are refused with 400 before decode al
     }
 }
 
+test "H-01: WebP opaque decode stays straight RGB and transparent WebP composites onto white" {
+    const a = std.testing.allocator;
+    // 2x2 opaque VP8L: [(200,40,20), (10,20,30), (40,50,60), (70,80,90)]
+    const opaque_webp = [_]u8{
+        0x52, 0x49, 0x46, 0x46, 0x34, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
+        0x28, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x00, 0x1f, 0x20, 0x16, 0x4c, 0x24, 0xba, 0xe7,
+        0x8f, 0x14, 0x9a, 0x58, 0x30, 0xf9, 0x83, 0x18, 0x6c, 0xe4, 0xf7, 0xd0, 0x9d, 0xff, 0x28, 0x01,
+        0x3e, 0x90, 0x49, 0xdb, 0x86, 0xda, 0xee, 0x5a, 0x44, 0xff, 0x63, 0x07,
+    };
+    // 2x2 RGBA VP8L: [(200,40,20,0), (200,40,20,128), (200,40,20,255), (0,0,0,0)]
+    const transparent_webp = [_]u8{
+        0x52, 0x49, 0x46, 0x46, 0x2a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
+        0x1e, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x10, 0x1f, 0x30, 0x28, 0x83, 0x3c, 0x14, 0x02,
+        0x82, 0xa2, 0xe7, 0x4c, 0x0f, 0x38, 0x8c, 0x40, 0x26, 0x6d, 0x1b, 0x6a, 0xbb, 0x6b, 0x11, 0xfd,
+        0x8f, 0x0f,
+    };
+
+    const op_hdr = probeImageHeader(&opaque_webp);
+    try std.testing.expect(op_hdr == .ok and op_hdr.ok.codec == .webp and !op_hdr.ok.has_alpha);
+    const op_dec = decodeRgbOwned(a, &opaque_webp) orelse return error.TestUnexpectedResult;
+    defer a.free(op_dec.rgb);
+    try std.testing.expectEqual(@as(u32, 2), op_dec.w);
+    try std.testing.expectEqual(@as(u32, 2), op_dec.h);
+    try std.testing.expectEqualSlices(u8, &[_]u8{
+        200, 40, 20, 10, 20, 30,
+        40,  50, 60, 70, 80, 90,
+    }, op_dec.rgb);
+
+    const tr_hdr = probeImageHeader(&transparent_webp);
+    try std.testing.expect(tr_hdr == .ok and tr_hdr.ok.codec == .webp and tr_hdr.ok.has_alpha);
+    const tr_dec = decodeRgbOwned(a, &transparent_webp) orelse return error.TestUnexpectedResult;
+    defer a.free(tr_dec.rgb);
+    try std.testing.expectEqual(@as(u32, 2), tr_dec.w);
+    try std.testing.expectEqual(@as(u32, 2), tr_dec.h);
+    // alpha=0 -> white (255,255,255); alpha=128 -> (200*128 + 255*127)/255 = (227, 147, 137); alpha=255 -> (200,40,20).
+    try std.testing.expectEqualSlices(u8, &[_]u8{
+        255, 255, 255, 227, 147, 137,
+        200, 40,  20,  255, 255, 255,
+    }, tr_dec.rgb);
+}
+
 test "H-01: oversized video frame count is refused with 400 before decoding frames" {
     const a = std.testing.allocator;
     const procs = processors();

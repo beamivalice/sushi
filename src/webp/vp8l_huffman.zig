@@ -143,11 +143,11 @@ pub fn buildTree(
         };
     }
 
-    // Validate exact Kraft sum for complete prefix code.
-    var space: u32 = @as(u32, 1) << @as(u5, @intCast(max_len));
+    // Validate exact Kraft sum for complete prefix code (u64 avoids shift overflow for any alphabet).
+    var space: u64 = @as(u64, 1) << @as(u6, @intCast(max_len));
     for (1..@as(usize, max_len) + 1) |len| {
-        const shift: u5 = @intCast(max_len - @as(u8, @intCast(len)));
-        const needed = counts[len] << shift;
+        const shift: u6 = @intCast(max_len - @as(u8, @intCast(len)));
+        const needed: u64 = @as(u64, counts[len]) << shift;
         if (needed > space) return error.CorruptBitstream;
         space -= needed;
     }
