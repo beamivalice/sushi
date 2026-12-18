@@ -199,7 +199,13 @@ pub fn resetCache(xfm: Model) !void {
     try host.resetHost(xfm);
 }
 
-pub const warmup = host.warmupHost;
+pub fn warmup(xfm: Model) !void {
+    try host.warmupHost(xfm);
+    const m = try runtime.of(xfm);
+    const scope = api.enter(m.s);
+    defer scope.end();
+    try @import("mistral5_mlp.zig").warmRows(@import("metallib.zig").head_rows);
+}
 pub const forward = runtime.forwardTrunk;
 pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
     return (try runtime.of(xfm)).lmHead(x);

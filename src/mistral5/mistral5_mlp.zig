@@ -349,6 +349,31 @@ pub fn mxfp8Rows(x: A, w: A, scales: A) !A {
     return rowsLaunch(specs[3], &.{ x, w, scales }, .bfloat16);
 }
 
+/// Builds every row count's pipeline of the rows kernels (and `head`, their FP32-logits form) at load:
+/// a verify, a copy round or a joined decode may reach any width up to `rows_max`.
+pub fn warmRows(comptime head: custom.KernelSpec) !void {
+    const k = 32;
+    const w = try api.zeros(&.{ 4, k }, .bfloat16);
+    defer api.free(w);
+    if (!rowsShapeAny(w, w)) return;
+    const codes = try api.zeros(&.{ 4, k }, .uint8);
+    defer api.free(codes);
+    const scales = try api.zeros(&.{ 4, 1 }, .uint8);
+    defer api.free(scales);
+    var t: c_int = 1;
+    while (t <= rows_max) : (t += 1) {
+        const x = try api.zeros(&.{ t, k }, .bfloat16);
+        defer api.free(x);
+        const a = try linearRows(x, w);
+        defer api.free(a);
+        const b = try mxfp8Rows(x, codes, scales);
+        defer api.free(b);
+        const c = try rowsLaunch(head, &.{ x, w }, .float32);
+        defer api.free(c);
+        try api.evalAll(&.{ a, b, c });
+    }
+}
+
 pub fn rowsLaunch(comptime spec: custom.KernelSpec, inputs: []const A, out: api.Dtype) !A {
     const t = api.getShape(inputs[0])[0];
     const n = api.getShape(inputs[1])[0];
