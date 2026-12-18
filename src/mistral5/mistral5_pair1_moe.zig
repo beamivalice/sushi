@@ -2,7 +2,12 @@
 //! One prefix per disk group expands to per-route offsets during input WHT.
 const std = @import("std");
 const format = @import("sushi_exl3").format;
-pub const rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64 };
+pub const rates = [_]u32{ 24, 28, 32, 36, 40, 44, 48, 56, 64 };
+
+fn isSupportedRate(n: u32) bool {
+    for (rates) |r| if (r == n) return true;
+    return false;
+}
 
 pub fn decodePair(tile: []const u16, j: usize) [2]u16 {
     return format.decodePair(pairWindow(tile, j) & 0xffff, format.pair1Pair(.{ .n = @intCast(tile.len) }).?);
@@ -176,7 +181,8 @@ const finish =
 fn codebooks() []const u8 {
     @setEvalBranchQuota(200000);
     var rows: []const u8 = "constant uint m5_books[][5]={";
-    for (rates) |n| {
+    var n: u32 = 24;
+    while (n <= 64) : (n += 2) {
         const rate: format.Rate = .{ .n = n };
         const p = format.pair1Pair(rate).?;
         const scale = format.int8WeightScale(.{ .codebook = .pair1 }, rate).?;
@@ -558,7 +564,7 @@ pub const Layout = struct {
 
     pub fn append(self: *Layout, count: u32, h: u32, n1: u32, n2: u32) !void {
         if (count == 0 or count > 512 - self.experts or h == 0 or h > 7168 or h % 128 != 0 or self.width == 0 or self.width > 2048 or self.width % 128 != 0 or
-            format.pair1Pair(.{ .n = n1 }) == null or format.pair1Pair(.{ .n = n2 }) == null) return error.InvalidWeightShape;
+            !isSupportedRate(n1) or !isSupportedRate(n2)) return error.InvalidWeightShape;
         const tiles = self.width * h / 256;
         self.max_h = @max(self.max_h, h);
         for (0..count) |_| {
@@ -800,25 +806,32 @@ test "M5 PAIR1 last route selects the correct token in decode and sorted prefill
     const scope = api.enter(api.stream());
     defer scope.end();
     const l = 1536;
-    const h = 128;
-    const n = 44;
-    const words = try std.testing.allocator.alloc(u16, 16 * l * h / 256 * n);
-    defer std.testing.allocator.free(words);
-    for (words, 0..) |*v, i| v.* = @truncate(i * 73 + 19);
-    const up = try api.newData(words.ptr, &.{ 16, h / 32, l / 16, 2, n }, .uint16);
-    defer api.free(up);
-    const down = try api.newData(words.ptr, &.{ 16, l / 32, h / 16, 2, 24 }, .uint16);
-    defer api.free(down);
-    const signs: [16 * l]f16 = @splat(0.125);
-    const sl = try api.newData(&signs, &.{16 * l}, .float16);
-    defer api.free(sl);
-    const sh = try api.newData(&signs, &.{ 16, h }, .float16);
-    defer api.free(sh);
+    const h0 = 128;
+    const h1 = 256;
     var layout = Layout{ .width = l };
-    try layout.append(16, h, n, 24);
+    try layout.append(8, h0, 44, 24);
+    try layout.append(8, h1, 32, 40);
+    const up_words = try std.testing.allocator.alloc(u16, layout.up_words * 2);
+    defer std.testing.allocator.free(up_words);
+    const down_words = try std.testing.allocator.alloc(u16, layout.down_words * 2);
+    defer std.testing.allocator.free(down_words);
+    for (up_words, 0..) |*v, i| v.* = @truncate(i * 73 + 19);
+    for (down_words, 0..) |*v, i| v.* = @truncate(i * 97 + 11);
+    const up = try api.newData(up_words.ptr, &.{@intCast(up_words.len)}, .uint16);
+    defer api.free(up);
+    const down = try api.newData(down_words.ptr, &.{@intCast(down_words.len)}, .uint16);
+    defer api.free(down);
+    const sl_data: [16 * l]f16 = @splat(1.0);
+    const sl = try api.newData(&sl_data, &.{16 * l}, .float16);
+    defer api.free(sl);
+    const sh_data = try std.testing.allocator.alloc(f16, layout.signs);
+    defer std.testing.allocator.free(sh_data);
+    @memset(sh_data, 1.0);
+    const sh = try api.newData(sh_data.ptr, &.{@intCast(layout.signs)}, .float16);
+    defer api.free(sh);
     const meta = try api.newData(&[_][3]u32{ layout.entries[0].prefix(0), layout.entries[8].prefix(8) }, &.{ 2, 3 }, .uint32);
     defer api.free(meta);
-    const bank: Pair1MoeBank = .{ .experts = 16, .width = l, .max_h = h, .meta = meta, .w1 = .{ .trellis_pm = up, .suh = sl, .svh = sh }, .w2 = .{ .trellis_pm = down, .suh = sh, .svh = sl } };
+    const bank: Pair1MoeBank = .{ .experts = 16, .width = l, .max_h = h1, .meta = meta, .w1 = .{ .trellis_pm = up, .suh = sl, .svh = sh }, .w2 = .{ .trellis_pm = down, .suh = sh, .svh = sl } };
     var single: [l]f32 = undefined;
     for ([_]usize{ 10, 10, 10, 16 }, [_]usize{ 1, 2, 5, 25 }) |k, m| {
         var x: [25 * l]u16 = @splat(0);
@@ -826,7 +839,11 @@ test "M5 PAIR1 last route selects the correct token in decode and sorted prefill
         var ids: [25 * 16]u32 = undefined;
         var weights: [25 * 16]f32 = @splat(0);
         for (0..m * k) |i| ids[i] = @intCast(i % k);
-        for (0..m) |i| weights[i * k + k - 1] = 1;
+        // Pin the weighted last route to expert 9 (group 1: h=256, n1=32, n2=40) across every case.
+        for (0..m) |i| {
+            ids[i * k + k - 1] = 9;
+            weights[i * k + k - 1] = 1;
+        }
         const shape = [_]c_int{ @intCast(m), @intCast(k) };
         const a = try api.newData(&x, &.{ shape[0], l }, .bfloat16);
         defer api.free(a);
@@ -843,14 +860,14 @@ test "M5 PAIR1 last route selects the correct token in decode and sorted prefill
             try std.testing.expect(std.math.isFinite(v));
             peak = @max(peak, @abs(v));
         }
-        try std.testing.expect(peak > 0);
+        try std.testing.expect(peak > 0.1);
         const last = got[(m - 1) * l ..][0..l];
         if (m == 1) {
             single = last.*;
         } else if (selectPath(shape[0], @import("sushi_device").current().has(.matrix_g17)) == .decode) {
             try std.testing.expectEqualSlices(f32, &single, last);
         } else {
-            for (single, last) |want, actual| try std.testing.expectApproxEqAbs(want, actual, @max(0.05 * peak, 1e-2));
+            for (single, last) |want, actual| try std.testing.expectApproxEqAbs(want, actual, 0.03 * peak);
         }
     }
 }
@@ -890,7 +907,7 @@ test "M5 PAIR1 ragged bucket bounds and decode cutover" {
 test "M5 PAIR1 ragged group prefix selects the same expert as separate matrices" {
     var layout = Layout{ .width = 128 };
     try layout.append(1, 128, 24, 64);
-    try layout.append(2, 256, 42, 26);
+    try layout.append(2, 256, 44, 28);
     const tag = layout.entries[1].prefix(1);
     const local = 2 - (tag[0] & 511);
     const h = ((tag[0] >> 9) & 63) * 128;
@@ -899,8 +916,8 @@ test "M5 PAIR1 ragged group prefix selects the same expert as separate matrices"
     const n2 = ((tag[2] & 31) + 1) * 2;
     const up = (tag[1] & ~@as(u32, 31)) * 2 + local * (h / 2) * n1;
     const down = (tag[2] & ~@as(u32, 31)) * 2 + local * (h / 2) * n2;
-    var a: [64 * 24 + 256 * 42]u16 = undefined;
-    var b: [64 * 64 + 256 * 26]u16 = undefined;
+    var a: [64 * 24 + 256 * 44]u16 = undefined;
+    var b: [64 * 64 + 256 * 28]u16 = undefined;
     var signs: [128 + 512]f16 = undefined;
     for (&a, 0..) |*v, i| v.* = @truncate(i * 73 + 19);
     for (&b, 0..) |*v, i| v.* = @truncate(i * 97 + 11);
@@ -912,7 +929,7 @@ test "M5 PAIR1 ragged group prefix selects the same expert as separate matrices"
     var expected: [128]f32 = undefined;
     var got: [128]f32 = undefined;
     const latent = signs[256..384];
-    expertRef(&original, .{ .trellis_pm = a[64 * 24 + 128 * 42 ..], .suh = latent, .svh = signs[384..], .n = 42 }, .{ .trellis_pm = b[64 * 64 + 128 * 26 ..], .suh = signs[384..], .svh = latent, .n = 26 }, &scratch, &expected);
+    expertRef(&original, .{ .trellis_pm = a[64 * 24 + 128 * 44 ..], .suh = latent, .svh = signs[384..], .n = 44 }, .{ .trellis_pm = b[64 * 64 + 128 * 28 ..], .suh = signs[384..], .svh = latent, .n = 28 }, &scratch, &expected);
     expertRef(&x, .{ .trellis_pm = a[up..], .suh = latent, .svh = signs[sign..], .n = n1 }, .{ .trellis_pm = b[down..], .suh = signs[sign..], .svh = latent, .n = n2 }, scratch[0..h], &got);
     try std.testing.expect(std.mem.max(f32, &expected) > 0);
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.asBytes(&expected)), std.mem.bytesAsSlice(u32, std.mem.asBytes(&got)));

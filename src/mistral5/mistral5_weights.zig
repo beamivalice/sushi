@@ -728,7 +728,7 @@ test "mistral5 PAIR1 group plan validates both matrices and rejects invalid meta
         }
     }
     try std.testing.expectEqual(r.bytes, total);
-    for ([_][3]u32{ .{ 16, 128, 43 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
+    for ([_][3]u32{ .{ 16, 128, 42 }, .{ 16, 128, 43 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
         try std.testing.expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
 }
 
