@@ -316,6 +316,7 @@ pub fn build(b: *std.Build) void {
             _ = addExl3Module(b, host_mod, device_mod, target, optimize, strip);
             host_mod.addImport("stb", stb_mod);
             host_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
+            if (bucket.has_arch_bills) host_mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
             host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
             addVideoFrames(b, host_mod);
             linkImageIO(host_mod, target);

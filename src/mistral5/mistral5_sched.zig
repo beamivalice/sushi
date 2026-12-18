@@ -1,4 +1,4 @@
-//! Joined plain decode and variable-width grouped MTP with independent GDP and DSA caches.
+//! Packed text prefill, joined plain decode and variable-width grouped MTP with independent GDP and DSA caches.
 const builtin = @import("builtin");
 const group_sched = @import("../group_sched.zig");
 const group_policy = @import("../group_spec_policy.zig");
@@ -64,6 +64,149 @@ pub fn modelBatches(xfm: *const Trunk) bool {
 
 pub fn rowCap(config: *const Config) ?usize {
     return group_sched.rowCapFrom(@min(max_concurrent_slots, coolerRows(config).rows));
+}
+
+const PrefilledRow = @import("../model_handle.zig").PrefilledRow;
+const fwd = @import("mistral5_forward.zig");
+
+pub fn packedMaxTokens(xfm: *const Trunk) usize {
+    const m = model.of(xfm) catch return 0;
+    const cfg = &xfm.config;
+    var limit: usize = model.max_group_rows;
+    if (m.stream) |stream| {
+        // Cache-biased routing depends on which earlier prompts populated the slots.
+        if (stream.cache_bias != 0) return 0;
+        limit = @min(limit, coolerRows(cfg).rows);
+        if (limit < 2) return 0;
+    }
+    for ([_]u32{ cfg.static_prefill_chunk, cfg.pinned_prefill_chunk, cfg.interleave_prefill_chunk }) |cap| {
+        if (cap != 0) limit = @min(limit, cap);
+    }
+    return limit;
+}
+
+pub fn packedPrefillEligible(slot: *const Slot) bool {
+    const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return false);
+    if (slot.full_prompt.len == 0 or slot.full_prompt.len > packedMaxTokens(xfm)) return false;
+    if (slot.cancelled.load(.acquire) or slot.cached_tokens != 0 or slot.cache.step != 0) return false;
+    if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null or
+        slot.media_chain.len != 0 or slot.mrope.pos != null or slot.top_logprobs != null or slot.dflash != null) return false;
+    if (slot.enable_mtp) if (slot.mtp) |head| if (!head.usesDrafterRounds()) return false;
+    if (slot.prefillDriver()) |sp| if (sp.lookup != null or sp.job != null or sp.hot_matched != 0) return false;
+    const req = &(slot.request orelse return false);
+    return req.member == .mistral5 and req.member.mistral5.verify == null;
+}
+
+// A packed span is shorter than the prime window. Pair its first token only with
+// this request's handover, never with the preceding prompt in the joined tensor.
+fn primeSpan(m: *model.Model, r: *model.Request, emb: api.Arr, h: api.Arr, start: usize, end: usize, last: api.Arr) !void {
+    const base = r.cache.pos;
+    if (end == start + 1 and !(m.plain_keep_hidden and r.plain_keep_hidden)) {
+        try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, base);
+        api.free(r.hidden);
+        r.hidden = api.none;
+        return;
+    }
+    const from_prev = base != 0 and r.hidden.ctx != null;
+    const first = start + @as(usize, @intFromBool(!from_prev));
+    const pos = if (from_prev) base - 1 else base;
+    try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
+    if (first < end) {
+        const e = try model.rows(emb, first, end);
+        defer api.free(e);
+        const seq = if (end > start + 1) try model.rows(h, start, end - 1) else api.none;
+        defer api.free(seq);
+        const history = if (!from_prev)
+            try api.retain(seq)
+        else if (seq.ctx == null)
+            try api.retain(r.hidden)
+        else
+            try api.concat(&.{ r.hidden, seq }, 0);
+        defer api.free(history);
+        api.free(try mtp.prime(m, r, pos, e, history));
+    }
+    const saved = try api.copyOwned(last);
+    api.free(r.hidden);
+    r.hidden = saved;
+}
+
+pub const PackedLayout = struct {
+    groups: [model.max_batch]fwd.Group = undefined,
+    count: usize = 0,
+    total: usize = 0,
+    limit: usize,
+
+    pub fn append(self: *PackedLayout, r: *model.Request, step: usize, len: usize) !usize {
+        if (len == 0 or self.count == self.groups.len or len > self.limit - self.total) return error.PackedPrefillUnsupported;
+        for (self.groups[0..self.count]) |g| if (g.req == r) return error.InvalidMistral5Input;
+        if (len > r.limit -| step) return error.Mistral5ContextExceeded;
+        const start = self.total;
+        self.groups[self.count] = .{ .req = r, .rows = len };
+        self.total += len;
+        self.count += 1;
+        return start;
+    }
+};
+
+pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []const *ForwardCtx, rows: []const *PrefilledRow) !void {
+    const n = tokens.len;
+    const limit = packedMaxTokens(xfm);
+    if (n == 0 or n > model.max_batch or n != ctxs.len or n != rows.len or limit == 0) return error.PackedPrefillUnsupported;
+    const m = try model.of(xfm);
+    const scope = api.enter(m.s);
+    defer scope.end();
+    var ids: [model.max_group_rows]u32 = undefined;
+    var layout: PackedLayout = .{ .limit = limit };
+    for (tokens, ctxs, rows, 0..) |a, ctx, row, i| {
+        const shape = api.getShape(a);
+        if (shape.len != 2 or shape[0] != 1 or shape[1] <= 0) return error.InvalidMistral5Input;
+        const len: usize = @intCast(shape[1]);
+        if (ctx.vision_embeddings != null or ctx.skip_lm_head != ctxs[0].skip_lm_head or
+            row.n_spans >= row.spans.len) return error.PackedPrefillUnsupported;
+        const r = ctx.arch_ctx.mistral5.request orelse return error.Mistral5NoRequest;
+        for (rows[0..i], ctxs[0..i]) |prev_row, prev_ctx| if (prev_row == row or prev_ctx.cache == ctx.cache) return error.InvalidMistral5Input;
+        if (r.verify != null or r.mtp_enabled != m.mtp_enabled or
+            (ctx.cache.step != 0 and r.cache.pos != ctx.cache.step)) return error.Mistral5CachePositionMismatch;
+        const start = try layout.append(r, ctx.cache.step, len);
+        // PackedGroup slices a flat int32 array. Negative ids fail embed's unsigned vocabulary check.
+        if (api.dtype(a) != .int32 and api.dtype(a) != .uint32) return error.InvalidMistral5Input;
+        @memcpy(ids[start..layout.total], try api.hostResult(u32, a, m.config.vocab_size));
+    }
+
+    const groups = layout.groups[0..n];
+    const total = layout.total;
+    const prev = mlx.engine.setPassPhase(.{ .kind = .prefill, .active_slots = @intCast(n), .total_rows = @intCast(total) });
+    defer _ = mlx.engine.setPassPhase(prev);
+    errdefer for (groups, ctxs) |g, ctx| {
+        g.req.reset();
+        ctx.cache.step = 0;
+    };
+    for (groups, ctxs) |g, ctx| {
+        if (ctx.cache.step == 0) g.req.reset();
+        try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
+    }
+    const emb = try m.embed(ids[0..total]);
+    defer api.free(emb);
+    const h = try fwd.forwardGroups(m, groups, emb);
+    defer api.free(h);
+    var start: usize = 0;
+    for (groups, ctxs, rows) |g, ctx, row| {
+        const end = start + g.rows;
+        const last = try model.rows(h, end - 1, end);
+        defer api.free(last);
+        if (m.mtp_enabled) try primeSpan(m, g.req, emb, h, start, end, last);
+        try g.req.cache.advance(g.rows);
+        ctx.cache.step = g.req.cache.pos;
+        const span = &row.spans[row.n_spans];
+        span.len = g.rows;
+        if (!ctx.skip_lm_head) {
+            const logits = try m.lmHead(last);
+            defer api.free(logits);
+            span.logits = try api.reshape(logits, &.{ 1, 1, @intCast(m.config.vocab_size) });
+        }
+        row.n_spans += 1;
+        start = end;
+    }
 }
 
 pub fn padsBatch(_: *const Config) bool {
@@ -615,4 +758,11 @@ test "mistral5 grouped costs and deferred observations belong to the loaded mode
     try std.testing.expect(!gs.inited);
     gs.ensure(GroupTraits.cost_policy, false);
     try std.testing.expectEqual(30.0, gs.cost.base_ms);
+}
+
+test "mistral5 packed dispatch rejects empty input" {
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.config = .{ .model_type = "mistral5" };
+    try std.testing.expectError(error.PackedPrefillUnsupported, sched.forwardPrefillRows(&xfm, &.{}, &.{}, &.{}));
 }
