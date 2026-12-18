@@ -87,8 +87,11 @@ pub fn restoreMoveEnabled() bool {
 }
 
 /// The SSD-first predicate: arch, the mode switch, AND a disk tier.
+/// Active KV-offload (`config.kv_offload_active`) stores offloaded KV pages on SSD via `.kvp` sidecars
+/// (`kvp_disk_only` in `commitImpl`), so any disk-backed offloaded load runs SSD-first even when
+/// `--prefix-cache-mem` is set.
 pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_enabled: bool) bool {
-    return has_disk and ssdFirstEnabled() and (config.ssdFirstCapable() or !ram_enabled);
+    return has_disk and ssdFirstEnabled() and (config.ssdFirstCapable() or config.kv_offload_active or !ram_enabled);
 }
 
 /// Test seam: forces eager SSD write-through on (true) or off (false); null = read `SUSHI_PREFIX_DISK_WRITE_THROUGH`.

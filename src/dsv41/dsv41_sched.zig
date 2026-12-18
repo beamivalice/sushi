@@ -1213,17 +1213,58 @@ pub fn commitOwn(
     hc: *prefix_cache.HotPrefixCache,
     slot: *Slot,
     gen: ?*Generator,
-    _: []const u32,
+    tokens: []const u32,
     cps: ?[]transformer.SSMCheckpoint,
-    _: usize,
+    prompt_len: usize,
 ) bool {
     const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
-    if (!skipLoopCdPrefix(dsv, slot) and (if (slotRequest(slot)) |r| r.ablation == null else true)) return false;
-    _ = hc.takeCommitMeta();
-    if (cps) |all| {
-        const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
-        for (all) |*cp| cp.deinit(alloc);
-        alloc.free(all);
+    const drop_prefix = skipLoopCdPrefix(dsv, slot) or (if (slotRequest(slot)) |r| r.ablation != null else false);
+    if (drop_prefix) {
+        _ = hc.takeCommitMeta();
+        if (cps) |all| {
+            const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
+            for (all) |*cp| cp.deinit(alloc);
+            alloc.free(all);
+        }
+        return true;
+    }
+    const disk = if (hc.disk) |*d| d else return false;
+    if (!disk.kvp_required) return false;
+    // Under SSD-first KV-offload, a finished turn's `publishLive` has already kept its live seat points
+    // (flushed with `.kvp` via `afterFlush`) or persisted an unseated turn's end point via `writeEndPoint`
+    // (with `.kvp` via `afterWriteThrough`). Free any remaining prefill checkpoints and skip the generic
+    // `commitWithRing` path, which runs after `publishLive` unbound `slot.request` in joined-rows mode.
+    if (gen != null and hc.ssd_first) {
+        _ = hc.takeCommitMeta();
+        if (cps) |all| {
+            const alloc = gen.?.ssm_checkpoint_alloc orelse hc.allocator;
+            for (all) |*cp| cp.deinit(alloc);
+            alloc.free(all);
+        }
+        return true;
+    }
+    // Cancelled prefill (or non-SSD-first KV-offload fallback): commit with `slot.request` lent so
+    // `commitKvOffloadSidecarFor` can snapshot the request's offload slot even when `m.serves_rows` is true.
+    const lent = lendSlot(slot);
+    defer if (lent) |l| l.end();
+    const media = if (gen == null)
+        prefix_cache.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, tokens.len)
+    else
+        prefix_cache.MediaStamp.of(slot.vision_key, slot.media_start);
+    const media_start: ?usize = if (media.start) |v| @as(usize, v) else null;
+    hc.commit_restored = slot.restored_disk;
+    hc.commit_media_chain = slot.media_chain;
+    hc.commit_slot = @intFromPtr(slot);
+    const st = hc.commitWithMediaState(&slot.cache, tokens, slot.has_tools, media.key, slot.cache_key, media_start, cps, null, null, prompt_len) catch |err| {
+        log.warn("[dsv41-prefix] kv-offload disk commit failed: {s}\n", .{mlx.settledErrorName(err)});
+        return true;
+    };
+    if (st == .disk_only) {
+        const s = dsv41_model.stateStream(dsv);
+        hc.flushPendingDisk(s);
+        if (hc.disk_only_written_id) |eid| {
+            dsv41_prefix.commitKvOffloadSidecarFor(dsv, disk, eid, tokens.len);
+        }
     }
     return true;
 }
@@ -1527,6 +1568,42 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
     // 5. Contrast: a thinking slot under armed LoopCD-Hidden does NOT skip commitOwn (returns false).
     slot.enable_thinking = true;
     try std.testing.expect(!commitOwn(&hc, &slot, null, &prompt, null, prompt.len));
+}
+
+test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished turn checkpoints without falling through unbound" {
+    const gpa = std.testing.allocator;
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    const m = try gpa.create(dsv41_model.Model);
+    defer gpa.destroy(m);
+    m.gpa = gpa;
+    m.serves_rows = true;
+    m.bound = null;
+    m.own_lent = false;
+    m.loop = null;
+    m.kv_offload = null;
+    xfm.arch_state.dsv41.model = m;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    var hc = prefix_cache.HotPrefixCache.initWithMem(gpa, 0, 0);
+    defer hc.deinit();
+    hc.ssd_first = true;
+    hc.disk = try @import("../kv_disk_cache.zig").DiskTier.init(gpa, std.testing.io, base, "dsv41-commitown-kvp", 0, 128);
+    hc.disk.?.kvp_required = true;
+    hc.commit_restored = .{ .id = 9, .rows = 64 };
+
+    var gen: Generator = undefined;
+    gen.ssm_checkpoint_alloc = gpa;
+    const cps = try gpa.alloc(transformer.SSMCheckpoint, 1);
+    cps[0] = .{ .pos = 32, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) };
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    try std.testing.expect(commitOwn(&hc, &slot, &gen, &prompt, cps, prompt.len));
+    try std.testing.expectEqual(@as(?@import("../kv_disk_cache.zig").RestoredRows, null), hc.commit_restored);
+    try std.testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
 }
 
 test "R2L-04: single-row DeepSeek restoreTarget under skipLoopCdPrefix hands over live record before state reset" {

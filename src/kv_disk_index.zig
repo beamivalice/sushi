@@ -123,8 +123,8 @@ pub const KvpPins = struct {
 /// Whether `items[idx]` may not be evicted for room: a reader holds its sidecar, or another entry's sidecar chains on it.
 pub fn kvpBlockedIn(items: []const IndexEntry, pinned: []const u64, idx: usize) bool {
     const id = items[idx].id;
-    if (items[idx].kvp_bytes == 0) return false;
     if (std.mem.indexOfScalar(u64, pinned, id) != null) return true;
+    if (items[idx].kvp_bytes == 0) return false;
     for (items, 0..) |*o, i| {
         if (i != idx and o.kvp_base == id and o.kvp_bytes > 0) return true;
     }
