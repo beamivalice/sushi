@@ -22,7 +22,7 @@ const modules = .{
 pub const specs: []const KernelSpec = blk: {
     var out: []const KernelSpec = &.{};
     for (modules) |mod| out = out ++ mod.specs[0..];
-    break :blk out ++ &[_]KernelSpec{head};
+    break :blk out ++ &[_]KernelSpec{ head, head_rows };
 };
 
 const mlp = @import("mistral5_mlp.zig");
@@ -47,8 +47,18 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 62 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 62), specs.len);
+/// `head` for GPUs without NAX (`mistral5_mlp.linear_rows_source` with FP32 logits): up to
+/// `mlp.rows_max` rows read the table once, each row's logits independent of the others.
+pub const head_rows: KernelSpec = .{
+    .name = "sushi_m5_lm_head_rows",
+    .inputs = &.{ mlp.input("x", .bfloat16), mlp.input("w", .bfloat16) },
+    .outputs = &.{mlp.output("out", .float32)},
+    .params = &.{.{ .name = "ROWS", .kind = .fc_int }},
+    .source = mlp.linear_rows_f32_source,
+};
+
+test "mistral5 metallib catalog resolves all 67 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 67), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -261,6 +271,18 @@ test "mistral5 metallib catalog resolves all 62 Nano and Flash kernel specs" {
             .targs = &.{.{ .name = "Q4", .value = .{ .int = 1024 } }},
         },
         .{
+            .name = "sushi_m5_linear_rows",
+            .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
+            .outs = &.{.bfloat16},
+            .targs = &.{.{ .name = "ROWS", .value = .{ .int = 4 } }},
+        },
+        .{
+            .name = "sushi_m5_mxfp8_rows",
+            .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .uint8 }, .{ .name = "scales", .dtype = .uint8 } },
+            .outs = &.{.bfloat16},
+            .targs = &.{.{ .name = "ROWS", .value = .{ .int = 8 } }},
+        },
+        .{
             .name = "sushi_m5_relu2",
             .ins = &.{.{ .name = "x", .dtype = .bfloat16 }},
             .outs = &.{.bfloat16},
@@ -291,6 +313,18 @@ test "mistral5 metallib catalog resolves all 62 Nano and Flash kernel specs" {
             .targs = &.{ .{ .name = "TOPK", .value = .{ .int = 10 } }, .{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } }, .{ .name = "UP", .value = .{ .boolean = true } } },
         },
         .{
+            .name = "sushi_m5_expert_mv",
+            .ins = &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "w", .dtype = .uint8 }, .{ .name = "scales", .dtype = .uint8 }, .{ .name = "ids", .dtype = .uint32 } },
+            .outs = &.{.float32},
+            .targs = &.{ .{ .name = "TOPK", .value = .{ .int = 10 } }, .{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } }, .{ .name = "UP", .value = .{ .boolean = true } } },
+        },
+        .{
+            .name = "sushi_m5_expert_mm",
+            .ins = &.{ .{ .name = "x", .dtype = .float32 }, .{ .name = "w", .dtype = .uint8 }, .{ .name = "scales", .dtype = .uint8 }, .{ .name = "slots", .dtype = .uint32 }, .{ .name = "windows", .dtype = .uint32 } },
+            .outs = &.{.float32},
+            .targs = &.{ .{ .name = "TOPK", .value = .{ .int = 10 } }, .{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } }, .{ .name = "UP", .value = .{ .boolean = false } } },
+        },
+        .{
             .name = "sushi_m5_mix_norm",
             .ins = &.{ .{ .name = "values", .dtype = .float32 }, .{ .name = "weights", .dtype = .float32 }, .{ .name = "norm", .dtype = .bfloat16 }, .{ .name = "eps", .dtype = .float32 } },
             .outs = &.{.bfloat16},
@@ -301,6 +335,12 @@ test "mistral5 metallib catalog resolves all 62 Nano and Flash kernel specs" {
             .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
             .outs = &.{.float32},
             .targs = &.{ .{ .name = "D", .value = .{ .int = 5632 } }, .{ .name = "V", .value = .{ .int = 262144 } } },
+        },
+        .{
+            .name = "sushi_m5_lm_head_rows",
+            .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
+            .outs = &.{.float32},
+            .targs = &.{.{ .name = "ROWS", .value = .{ .int = 8 } }},
         },
         .{
             .name = "m5_mxfp4_quant_act_i8",

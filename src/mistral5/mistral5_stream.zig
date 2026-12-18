@@ -960,9 +960,7 @@ pub const StreamEngine = struct {
             else blk: {
                 const x = try api.astype(latent, .float32);
                 defer api.free(x);
-                const hidden = try moe_mod.project(x, b.w1, b.w1_scale, remapped, @intCast(lc.slots), topk_i, clamp_scale, true);
-                defer api.free(hidden);
-                break :blk try moe_mod.project(hidden, b.w2, b.w2_scale, remapped, @intCast(lc.slots), topk_i, clamp_scale, false);
+                break :blk try moe_mod.expertPairs(x, b.w1, b.w1_scale, b.w2, b.w2_scale, remapped, @intCast(lc.slots), topk_i, clamp_scale);
             },
         };
         defer api.free(values);
@@ -997,9 +995,7 @@ pub const StreamEngine = struct {
                 }
                 const x_f32 = try api.astype(wave_latent, .float32);
                 defer api.free(x_f32);
-                const hidden = try moe_mod.project(x_f32, b.w1, b.w1_scale, wave_ids, @intCast(lc.slots), 1, clamp_scale, true);
-                defer api.free(hidden);
-                return moe_mod.project(hidden, b.w2, b.w2_scale, wave_ids, @intCast(lc.slots), 1, clamp_scale, false);
+                return moe_mod.expertPairs(x_f32, b.w1, b.w1_scale, b.w2, b.w2_scale, wave_ids, @intCast(lc.slots), 1, clamp_scale);
             },
             .ragged => |b| {
                 // Wave pair counts can cross the original token batch’s NAX threshold in either direction.

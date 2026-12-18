@@ -45,6 +45,11 @@ pub fn rows(x: A, width: c_int) !c_int {
 }
 
 pub fn linear(x: A, w: A) !A {
+    if (rowsFit(x, w)) return linearRows(x, w);
+    return stockLinear(x, w);
+}
+
+fn stockLinear(x: A, w: A) !A {
     const a = try core.take(x);
     defer core.release(a);
     const b = try core.take(w);
@@ -206,7 +211,178 @@ pub const specs: []const custom.KernelSpec = &.{
         \\else reinterpret_cast<device ushort4*>(v)[t*64+c-Q4-64] = value;
         ,
     },
+    .{
+        .name = "sushi_m5_linear_rows",
+        .source = linear_rows_source,
+        .inputs = &.{ input("x", .bfloat16), input("w", .bfloat16) },
+        .outputs = &.{output("out", .bfloat16)},
+        .params = &.{.{ .name = "ROWS", .kind = .fc_int }},
+    },
+    .{
+        .name = "sushi_m5_mxfp8_rows",
+        .source = mxfp8_rows_source,
+        .inputs = &.{ input("x", .bfloat16), input("w", .uint8), input("scales", .uint8) },
+        .outputs = &.{output("out", .bfloat16)},
+        .params = &.{.{ .name = "ROWS", .kind = .fc_int }},
+    },
 };
+
+/// Rows `linearRows` takes in one launch.
+pub const rows_max: c_int = 8;
+/// Weight rows a SIMD group sums, and SIMD groups a threadgroup.
+const rows_tm: c_int = 4;
+const rows_nsg: c_int = 4;
+
+/// GPUs without NAX: decode and verify rows (1 to `rows_max`) read a weight once, where the
+/// stock product drops from its one-row GEMV to a tiled GEMM. Each lane sums fixed columns of a
+/// weight row in FP32, so a row's bits do not depend on how many rows share the launch.
+const rows_prologue =
+    \\using B4 = metal::vec<bfloat16_t, 4>;
+++ std.fmt.comptimePrint("constexpr int MAX_ROWS = {d};\nconstexpr int TM = {d};\nconstexpr int NSG = {d};\n", .{ rows_max, rows_tm, rows_nsg }) ++
+    \\const int K = x_shape[1];
+    \\const int N = w_shape[0];
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const int n0 = (int(threadgroup_position_in_grid.x) * NSG + int(simdgroup_index_in_threadgroup)) * TM;
+    \\if (n0 >= N) return;
+    \\float acc[MAX_ROWS][TM];
+    \\#pragma clang loop unroll(full)
+    \\for (int t = 0; t < MAX_ROWS; ++t)
+    \\  #pragma clang loop unroll(full)
+    \\  for (int m = 0; m < TM; ++m) acc[t][m] = 0.0f;
+    \\for (int c = int(lane) * 8; c < K; c += 256) {
+    \\  float4 xa[MAX_ROWS], xb[MAX_ROWS];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int t = 0; t < MAX_ROWS; ++t) {
+    \\    if (t >= ROWS) break;
+    \\    const device bfloat16_t* xr = x + size_t(t) * size_t(K) + size_t(c);
+    \\    xa[t] = float4(*(const device B4*)xr);
+    \\    xb[t] = float4(*(const device B4*)(xr + 4));
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (int m = 0; m < TM; ++m) {
+    \\    const size_t row = size_t(metal::min(n0 + m, N - 1));
+;
+
+const rows_epilogue =
+    \\    #pragma clang loop unroll(full)
+    \\    for (int t = 0; t < MAX_ROWS; ++t) {
+    \\      if (t >= ROWS) break;
+    \\      float s = acc[t][m];
+    \\      s = metal::fma(wa.x, xa[t].x, s);
+    \\      s = metal::fma(wa.y, xa[t].y, s);
+    \\      s = metal::fma(wa.z, xa[t].z, s);
+    \\      s = metal::fma(wa.w, xa[t].w, s);
+    \\      s = metal::fma(wb.x, xb[t].x, s);
+    \\      s = metal::fma(wb.y, xb[t].y, s);
+    \\      s = metal::fma(wb.z, xb[t].z, s);
+    \\      s = metal::fma(wb.w, xb[t].w, s);
+    \\      acc[t][m] = s;
+    \\    }
+    \\  }
+    \\}
+    \\#pragma clang loop unroll(full)
+    \\for (int t = 0; t < MAX_ROWS; ++t) {
+    \\  if (t >= ROWS) break;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int m = 0; m < TM; ++m) {
+    \\    const float s = metal::simd_sum(acc[t][m]);
+    \\    if (lane == 0u && n0 + m < N) out[size_t(t) * size_t(N) + size_t(n0 + m)] = OutT(s);
+    \\  }
+    \\}
+;
+
+const bf16_rows_body = rows_prologue ++
+    \\    const float4 wa = float4(*(const device B4*)(w + row * size_t(K) + c));
+    \\    const float4 wb = float4(*(const device B4*)(w + row * size_t(K) + c + 4));
+++ "\n" ++ rows_epilogue;
+pub const linear_rows_source = "using OutT = bfloat16_t;\n" ++ bf16_rows_body;
+/// The same sums kept FP32 (the LM head's logits).
+pub const linear_rows_f32_source = "using OutT = float;\n" ++ bf16_rows_body;
+
+/// E4M3 codes with one E8M0 exponent per 32 columns, each weight decoded to its exact value
+/// (`code * 2^(s - 127)`) before the same FP32 sums.
+pub const mxfp8_rows_source = "using OutT = bfloat16_t;\n" ++ rows_prologue ++
+    \\    const uint2 q = *(const device uint2*)(w + row * size_t(K) + c);
+    \\    const uchar e = scales[row * size_t(K / 32) + size_t(c / 32)];
+    \\    const float sc = as_type<float>(e ? uint(e) << 23 : 0x00400000u) * 256.0f;
+    \\    const ushort4 lo = ushort4(q.x, q.x >> 8, q.x >> 16, q.x >> 24) & ushort4(0xff);
+    \\    const ushort4 hi = ushort4(q.y, q.y >> 8, q.y >> 16, q.y >> 24) & ushort4(0xff);
+    \\    const float4 wa = float4(as_type<half4>(((lo & ushort4(0x7f)) << 7) | ((lo & ushort4(0x80)) << 8))) * sc;
+    \\    const float4 wb = float4(as_type<half4>(((hi & ushort4(0x7f)) << 7) | ((hi & ushort4(0x80)) << 8))) * sc;
+++ "\n" ++ rows_epilogue;
+
+fn rowsKernelFits(x: A, w: A, w_dtype: api.Dtype) bool {
+    const xs = api.getShape(x);
+    const ws = api.getShape(w);
+    return xs.len == 2 and ws.len == 2 and xs[0] >= 1 and xs[1] == ws[1] and @rem(xs[1], 8) == 0 and
+        api.dtype(x) == .bfloat16 and api.dtype(w) == w_dtype and !@import("sushi_device").current().has(.matrix_g17);
+}
+
+fn rowsShape(x: A, w: A, w_dtype: api.Dtype) bool {
+    return rowsKernelFits(x, w, w_dtype) and api.getShape(x)[0] <= rows_max;
+}
+
+/// BF16 `x [T, K]` and `w [N, K]` the rows kernels take in launches of `rows_max` rows.
+pub fn rowsShapeAny(x: A, w: A) bool {
+    return rowsKernelFits(x, w, .bfloat16);
+}
+
+pub fn rowsFit(x: A, w: A) bool {
+    return rowsShape(x, w, .bfloat16);
+}
+
+/// `x [T, K] @ w [N, K]^T` as BF16 for `rowsFit` inputs: FP32 products and sums, one rounding.
+pub fn linearRows(x: A, w: A) !A {
+    return rowsLaunch(specs[2], &.{ x, w }, .bfloat16);
+}
+
+/// E4M3 codes `w [N, K]` with E8M0 `scales [N, K/32]`.
+pub fn mxfp8RowsFit(x: A, w: A, scales: A) bool {
+    if (!rowsShape(x, w, .uint8)) return false;
+    const k = api.getShape(x)[1];
+    return @rem(k, 32) == 0 and api.dtype(scales) == .uint8 and
+        std.mem.eql(c_int, api.getShape(scales), &.{ api.getShape(w)[0], @divExact(k, 32) });
+}
+
+/// `x [T, K] @ (codes * scale) [N, K]^T` as BF16 for `mxfp8RowsFit` inputs.
+pub fn mxfp8Rows(x: A, w: A, scales: A) !A {
+    return rowsLaunch(specs[3], &.{ x, w, scales }, .bfloat16);
+}
+
+/// Builds every row count's pipeline of the rows kernels (and `head`, their FP32-logits form) at load:
+/// a verify, a copy round or a joined decode may reach any width up to `rows_max`.
+pub fn warmRows(comptime head: custom.KernelSpec) !void {
+    const k = 32;
+    const w = try api.zeros(&.{ 4, k }, .bfloat16);
+    defer api.free(w);
+    if (!rowsShapeAny(w, w)) return;
+    const codes = try api.zeros(&.{ 4, k }, .uint8);
+    defer api.free(codes);
+    const scales = try api.zeros(&.{ 4, 1 }, .uint8);
+    defer api.free(scales);
+    var t: c_int = 1;
+    while (t <= rows_max) : (t += 1) {
+        const x = try api.zeros(&.{ t, k }, .bfloat16);
+        defer api.free(x);
+        const a = try linearRows(x, w);
+        defer api.free(a);
+        const b = try mxfp8Rows(x, codes, scales);
+        defer api.free(b);
+        const c = try rowsLaunch(head, &.{ x, w }, .float32);
+        defer api.free(c);
+        try api.evalAll(&.{ a, b, c });
+    }
+}
+
+pub fn rowsLaunch(comptime spec: custom.KernelSpec, inputs: []const A, out: api.Dtype) !A {
+    const t = api.getShape(inputs[0])[0];
+    const n = api.getShape(inputs[1])[0];
+    const per_group = rows_tm * rows_nsg;
+    var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + per_group - 1, per_group) * 32 * rows_nsg, 1, 1 }, .group = .{ 32 * rows_nsg, 1, 1 } };
+    try cfg.addOutput(&.{ t, n }, out);
+    try cfg.addTemplate("ROWS", .{ .int = t });
+    return api.launch1(try kernel(spec), inputs, &cfg);
+}
 
 pub fn splitQkv(x: A) ![3]A {
     const shape = api.getShape(x);
@@ -356,4 +532,59 @@ test "Fast6 producer accepts packed A8 output with H128 width" {
         .{ .name = "ROTATE", .value = .{ .boolean = true } },
         .{ .name = "D", .value = .{ .int = 16896 } },
     }, &resolved));
+}
+
+test "mistral5 rows kernels match the stock products and give a row the same bits alone" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const k = 320;
+    const n = 37;
+    const t = rows_max;
+    var rng = std.Random.DefaultPrng.init(29);
+    const r = rng.random();
+    var xs: [t * k]u16 = undefined;
+    var wb: [n * k]u16 = undefined;
+    var codes: [n * k]u8 = undefined;
+    var sc: [n * k / 32]u8 = undefined;
+    for (&xs) |*b| b.* = @truncate(@as(u32, @bitCast(@as(f32, @floatFromInt(r.int(i8))) / 32)) >> 16);
+    for (&wb) |*b| b.* = @truncate(@as(u32, @bitCast(@as(f32, @floatFromInt(r.int(i8))) / 64)) >> 16);
+    for (&codes) |*c| c.* = r.int(u8) & 0xf7;
+    for (&sc) |*e| e.* = 118 + r.uintLessThan(u8, 6);
+    const x = try api.newData(&xs, &.{ t, k }, .bfloat16);
+    defer api.free(x);
+    const w = try api.newData(&wb, &.{ n, k }, .bfloat16);
+    defer api.free(w);
+    const q = try api.newData(&codes, &.{ n, k }, .uint8);
+    defer api.free(q);
+    const s = try api.newData(&sc, &.{ n, k / 32 }, .uint8);
+    defer api.free(s);
+    const qt = try core.take(q);
+    defer core.release(qt);
+    const qw = core.handle(try api.ops_mod.reinterpret(qt, .uint32));
+    defer api.free(qw);
+    const pairs = [_][2]A{
+        .{ try linearRows(x, w), try stockLinear(x, w) },
+        .{ try mxfp8Rows(x, q, s), try api.quantizedMatmul(x, qw, s, api.none, true, 32, 8, .mxfp8) },
+    };
+    defer for (pairs) |p| for (p) |a| api.free(a);
+    for (pairs, 0..) |p, which| {
+        const got = try api.data(u16, p[0]);
+        const want = try api.data(u16, p[1]);
+        for (got, want) |g, h| {
+            const gf: f32 = @bitCast(@as(u32, g) << 16);
+            const hf: f32 = @bitCast(@as(u32, h) << 16);
+            try std.testing.expect(@abs(gf - hf) <= 1e-2 * @max(1, @abs(hf)));
+        }
+        for (0..t) |row| {
+            const xr = try api.newData(xs[row * k ..][0..k], &.{ 1, k }, .bfloat16);
+            defer api.free(xr);
+            const one = if (which == 0) try linearRows(xr, w) else try mxfp8Rows(xr, q, s);
+            defer api.free(one);
+            try std.testing.expectEqualSlices(u16, got[row * n ..][0..n], try api.data(u16, one));
+        }
+    }
 }
