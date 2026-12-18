@@ -212,17 +212,47 @@ fn gdpBatch(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.GdpW, c: *
     const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
     const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
     var ys: [model.max_batch]Arr = undefined;
+    var n_ys: usize = 0;
     var off: usize = 0;
-    for (groups, 0..) |g, i| {
+    const params = gdpParams(w);
+    const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
+    var i: usize = 0;
+    while (i < groups.len) {
+        if (groups[i].rows == 1 and groups[i].req.verify == null) {
+            var j = i + 1;
+            while (j < groups.len and groups[j].rows == 1 and groups[j].req.verify == null) : (j += 1) {}
+            const run_len = j - i;
+            if (run_len >= 2) {
+                var tmp: Ops = .{ .s = o.s };
+                defer tmp.deinit();
+                var caches: [model.max_batch]*gdp.Cache = undefined;
+                for (groups[i..j], 0..) |g, k| caches[k] = &g.req.cache.gdpSlice()[slot];
+                const end = off + run_len;
+                ys[n_ys] = if (packed_in) |p|
+                    try o.own(try gdp.applyPackedBatch(caches[0..run_len], try tmp.own(try model.rows(p, off, end)), params, opts))
+                else blk: {
+                    const v = try rowViews(&tmp, parts, off, end);
+                    break :blk try o.own(try gdp.applySeparateBatch(caches[0..run_len], v[0], v[1], v[2], v[3], v[4], v[5], params, opts));
+                };
+                n_ys += 1;
+                off = end;
+                i = j;
+                continue;
+            }
+        }
+        const g = groups[i];
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
         const end = off + g.rows;
         const joined = if (packed_in) |a| try tmp.own(try model.rows(a, off, end)) else null;
         const views = if (joined == null) try rowViews(&tmp, parts, off, end) else undefined;
-        ys[i] = try o.own(try applyGdp(g.req, slot, w, c, joined, views));
+        ys[n_ys] = try o.own(try applyGdp(g.req, slot, w, c, joined, views));
+        n_ys += 1;
         off = end;
+        i += 1;
     }
-    return linear(o, try o.own(try api.concat(ys[0..groups.len], 0)), w.wo);
+    const y = if (n_ys == 1) ys[0] else try o.own(try api.concat(ys[0..n_ys], 0));
+    return linear(o, y, w.wo);
 }
 
 fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
@@ -246,15 +276,19 @@ fn applyGdp(req: *model.Request, slot: usize, w: W.GdpW, c: *const cfg.Config, p
     return gdp.applySeparate(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts);
 }
 
-fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.DsaConfig) !?Arr {
+fn idxWeights(w: W.DsaW) @import("mistral5_index.zig").Weights {
     const i = w.indexer;
-    return @import("mistral5_index.zig").forwardWithEps(o.s, x, .{
+    return .{
         .q_input_norm = .{ .w = i.q_input_norm, .bias = i.q_input_norm_bias },
         .k_norm = .{ .w = i.k_norm, .bias = i.k_norm_bias },
         .wk = i.wk.weight,
         .weights_proj = i.weights_proj.weight,
         .wq_b = i.wq_b,
-    }, index, p, dsa_cfg.norm_eps);
+    };
+}
+
+fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.DsaConfig) !?Arr {
+    return @import("mistral5_index.zig").forwardWithEps(o.s, x, idxWeights(w), index, p, dsa_cfg.norm_eps);
 }
 
 fn projectQkv(o: *Ops, x: Arr, w: W.DsaW) ![3]Arr {
@@ -274,25 +308,34 @@ pub fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr
 }
 
 fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+    const idx_mod = @import("mistral5_index.zig");
+    const attn_mod = @import("mistral5_attn.zig");
     const qkv = try projectQkv(o, x, w);
-    var ys: [model.max_batch]Arr = undefined;
+    var need_scores = false;
+    for (groups) |g| {
+        if (g.req.cache.pos + g.rows > idx_mod.topk) {
+            need_scores = true;
+            break;
+        }
+    }
+    var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
+    defer proj.deinit();
+    const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
     var off: usize = 0;
-    for (groups, 0..) |g, b| {
+    for (groups) |g| {
         const r = g.req;
         const end = off + g.rows;
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
         const cache = &r.cache.dsaSlice()[slot];
         const p: c_int = @intCast(r.cache.pos);
-        const row = try model.rows(x, off, end);
-        defer api.free(row);
-        const picks = try indexPicks(o, row, w, cache.index, p, dsa_cfg);
+        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
         defer if (picks) |ids| api.free(ids);
         const a = try rowViews(&tmp, qkv, off, end);
+        try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(off));
         off = end;
-        ys[b] = try o.own(try @import("mistral5_attn.zig").attention(a[0], a[1], a[2], cache.kv, p, picks));
     }
-    return linear(o, try o.own(try api.concat(ys[0..groups.len], 0)), w.wo);
+    return linear(o, out, w.wo);
 }
 
 pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {

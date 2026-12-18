@@ -216,27 +216,42 @@ pub fn forward(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int) !?A {
 }
 
 pub fn forwardWithEps(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int, eps: f32) !?A {
+    const dims = api.getShape(x);
+    if (dims.len != 2) return error.TensorShape;
+    try capacity(cache, 132, p0, dims[0]);
+    var proj = try projectBatch(s, x, w, eps, p0 + dims[0] > topk);
+    defer proj.deinit();
+    return selectFromBatch(s, &proj, 0, dims[0], cache, p0);
+}
+
+pub const BatchProj = struct {
+    kn: A,
+    scores: ?struct { fq: A, weights: A } = null,
+
+    pub fn deinit(self: *BatchProj) void {
+        api.free(self.kn);
+        if (self.scores) |q| {
+            api.free(q.fq);
+            api.free(q.weights);
+        }
+    }
+};
+
+/// Request scores if any slot ends beyond topk.
+pub fn projectBatch(s: api.Stream, x: A, w: Weights, eps: f32, need_scores: bool) !BatchProj {
     const x_dims = api.getShape(x);
     if (x_dims.len != 2 or x_dims[0] <= 0 or x_dims[1] <= 0 or api.dtype(x) != .bfloat16 or !(eps > 0)) return error.TensorShape;
     const t = x_dims[0];
-    const dim = x_dims[1];
-    const wp_dims = api.getShape(w.weights_proj);
-    if (wp_dims.len != 2 or wp_dims[0] <= 0 or wp_dims[0] > 64 or wp_dims[1] != dim or api.dtype(w.weights_proj) != .bfloat16) return error.TensorShape;
-    const n_heads = wp_dims[0];
-    try capacity(cache, 132, p0, t);
-    const start = try api.newData(&p0, &.{1}, .int32);
-    defer api.free(start);
     const k = try mlp.linear(x, w.wk);
     defer api.free(k);
     try mlp.check(k, .bfloat16, &.{ t, 128 });
     const kn = try norm(k, w.k_norm, eps);
-    defer api.free(kn);
-    var cfg: api.KernelConfig = .{ .grid = .{ 32, t, 1 }, .group = .{ 32, 1, 1 } };
-    try cfg.addOutput(api.getShape(cache), .uint8);
-    const quant = try mlp.kernel(specs[1]);
-    try api.launchInPlace(quant, &.{ kn, start }, &cfg, &.{cache});
-    const n = p0 + t;
-    if (n <= topk) return null;
+    errdefer api.free(kn);
+    if (!need_scores) return .{ .kn = kn };
+    const dim = x_dims[1];
+    const wp_dims = api.getShape(w.weights_proj);
+    if (wp_dims.len != 2 or wp_dims[0] <= 0 or wp_dims[0] > 64 or wp_dims[1] != dim or api.dtype(w.weights_proj) != .bfloat16) return error.TensorShape;
+    const n_heads = wp_dims[0];
     const xn = try norm(x, w.q_input_norm, eps);
     defer api.free(xn);
     var ops: @import("../mlx_ops.zig").Ops = .{ .s = s };
@@ -246,13 +261,38 @@ pub fn forwardWithEps(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int, eps:
     const zero = try api.newData(&@as(i32, 0), &.{1}, .int32);
     defer api.free(zero);
     if (t > @divTrunc(@as(c_int, std.math.maxInt(c_int)), n_heads)) return error.TensorShape;
-    cfg = .{ .grid = .{ 32, t * n_heads, 1 }, .group = .{ 32, 1, 1 } };
+    var cfg: api.KernelConfig = .{ .grid = .{ 32, t * n_heads, 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ t * n_heads, 132 }, .uint8);
-    const fq = try api.launch1(quant, &.{ q, zero }, &cfg);
-    defer api.free(fq);
+    const fq = try api.launch1(try mlp.kernel(specs[1]), &.{ q, zero }, &cfg);
+    errdefer api.free(fq);
     const weights = try mlp.linear(x, w.weights_proj);
-    defer api.free(weights);
+    errdefer api.free(weights);
     try mlp.check(weights, .bfloat16, &.{ t, n_heads });
+    return .{ .kn = kn, .scores = .{ .fq = fq, .weights = weights } };
+}
+
+pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, rows: c_int, cache: A, p0: c_int) !?A {
+    const t = rows;
+    try capacity(cache, 132, p0, t);
+    if (row_off < 0 or row_off > api.getShape(proj.kn)[0] - t) return error.TensorShape;
+    const n = p0 + t;
+    if (n > topk and proj.scores == null) return error.MissingIndices;
+    const view = @import("mistral5_model.zig").rows;
+    const kn = try view(proj.kn, @intCast(row_off), @intCast(row_off + t));
+    defer api.free(kn);
+    const start = try api.newData(&p0, &.{1}, .int32);
+    defer api.free(start);
+    var cfg: api.KernelConfig = .{ .grid = .{ 32, t, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(api.getShape(cache), .uint8);
+    const quant = try mlp.kernel(specs[1]);
+    try api.launchInPlace(quant, &.{ kn, start }, &cfg, &.{cache});
+    if (n <= topk) return null;
+    const scores = proj.scores.?;
+    const n_heads = api.getShape(scores.weights)[1];
+    const fq = try view(scores.fq, @intCast(row_off * n_heads), @intCast((row_off + t) * n_heads));
+    defer api.free(fq);
+    const weights = try view(scores.weights, @intCast(row_off), @intCast(row_off + t));
+    defer api.free(weights);
     if (n > std.math.maxInt(c_int) / 32) return error.TensorShape;
     if (t <= q_tile) return try selectTile(s, fq, cache, weights, start, p0, t, n_heads);
 
@@ -431,4 +471,59 @@ test "mistral5 index causal tile widths and partial MMA groups" {
     try std.testing.expectEqualDeep([3]c_int{ 65 * 128, 2, 1 }, scoreGrid(17, 2049));
     try std.testing.expectEqualDeep([3]c_int{ 64 * 128, 1, 1 }, scoreGrid(8, 2048));
     try std.testing.expectEqualDeep([3]c_int{ 513 * 32, 7, 1 }, scoreGrid(7, 2049));
+}
+
+test "mistral5_index joined projections match serial dense, crossing and decode slots" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+    var o: @import("../mlx_ops.zig").Ops = .{ .s = s };
+    defer o.deinit();
+    const rows = @import("mistral5_model.zig").rows;
+    var data: [512 * 128]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(17);
+    for (&data) |*v| v.* = rng.random().float(f32) - 0.5;
+    const raw = try o.own(try api.newData(&data, &.{ 512, 128 }, .float32));
+    const matrix = try o.own(try api.astype(raw, .bfloat16));
+    const x = try o.own(try rows(matrix, 130, 136));
+    const scale = try o.own(try api.reshape(try o.own(try rows(matrix, 129, 130)), &.{128}));
+    const n: Norm = .{ .w = scale, .bias = try o.own(try api.zeros(&.{128}, .bfloat16)) };
+    const w: Weights = .{
+        .wk = try o.own(try rows(matrix, 0, 128)),
+        .wq_b = .{ .weight = matrix },
+        .weights_proj = try o.own(try rows(matrix, 140, 144)),
+        .q_input_norm = n,
+        .k_norm = n,
+    };
+    var dense = try projectBatch(s, x, w, 1e-5, false);
+    defer dense.deinit();
+    try std.testing.expect(dense.scores == null);
+    var batch = try projectBatch(s, x, w, 1e-5, true);
+    defer batch.deinit();
+    var prefix: [topk + 4]Block = undefined;
+    for (&prefix, 0..) |*block, i| block.* = quantRef(data[i..][0..128], 1e-6);
+    var off: c_int = 0;
+    for ([_]c_int{ 2, 3, 1 }, [_]c_int{ topk - 2, topk - 2, topk + 3 }) |t, pos| {
+        const a = try api.newData(&prefix, &.{ prefix.len, 132 }, .uint8);
+        defer api.free(a);
+        const b = try api.newData(&prefix, &.{ prefix.len, 132 }, .uint8);
+        defer api.free(b);
+        const slot = try rows(x, @intCast(off), @intCast(off + t));
+        defer api.free(slot);
+        const expected = try forwardWithEps(s, slot, w, a, pos, 1e-5);
+        defer if (expected) |ids| api.free(ids);
+        const actual = try selectFromBatch(s, &batch, off, t, b, pos);
+        defer if (actual) |ids| api.free(ids);
+        try std.testing.expectEqualSlices(u8, try api.data(u8, a), try api.data(u8, b));
+        if (pos + t <= topk) {
+            try std.testing.expect(expected == null and actual == null);
+        } else {
+            try std.testing.expectEqualSlices(i32, try api.data(i32, expected.?), try api.data(i32, actual.?));
+        }
+        off += t;
+    }
 }

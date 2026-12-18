@@ -343,6 +343,21 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
 
 /// Auto-detects head count (16 Nano / 32 Flash) from `q` and FP8 (528 B) vs BF16 (1024 B) from `cache`.
 pub fn attention(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A) !A {
+    return attentionImpl(q, k, v, cache, p0, picks, api.none);
+}
+
+/// Each slot owns disjoint rows of a fresh, row-contiguous joined output.
+pub fn attentionInto(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, out: A, row_off: c_int) !void {
+    const dims = api.getShape(out);
+    const shape = api.getShape(q);
+    if (dims.len != 2 or shape.len != 2 or shape[0] <= 0 or dims[1] != shape[1] or
+        api.dtype(out) != .bfloat16 or row_off < 0 or row_off > dims[0] - shape[0]) return error.TensorShape;
+    const dst = try @import("mistral5_model.zig").rows(out, @intCast(row_off), @intCast(row_off + shape[0]));
+    defer api.free(dst);
+    api.free(try attentionImpl(q, k, v, cache, p0, picks, dst));
+}
+
+fn attentionImpl(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, dst: A) !A {
     const q_dims = api.getShape(q);
     if (q_dims.len != 2 or q_dims[0] <= 0 or q_dims[1] <= 0 or @rem(q_dims[1], 256) != 0 or api.dtype(q) != .bfloat16) return error.TensorShape;
     const t = q_dims[0];
@@ -364,12 +379,12 @@ pub fn attention(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A) !A {
     try api.launchInPlace(try mlp.kernel(specs[0]), &.{ k, v, start }, &cfg, &.{cache});
     const inputs = [_]A{ q, cache, picks orelse start, start };
     switch (try attentionConfig(&cfg, t, n_heads, fp8, p0)) {
-        inline 1, 2 => |i| return api.launch1(try mlp.kernel(specs[i]), &inputs, &cfg),
+        inline 1, 2 => |i| return api.launchInto(try mlp.kernel(specs[i]), &inputs, &cfg, dst),
         3 => {
             const parts = try api.launch2(try mlp.kernel(specs[3]), &inputs, &cfg);
             defer for (parts) |part| api.free(part);
             try reduceConfig(&cfg, t, n_heads);
-            return api.launch1(try mlp.kernel(specs[4]), &parts, &cfg);
+            return api.launchInto(try mlp.kernel(specs[4]), &parts, &cfg, dst);
         },
         else => unreachable,
     }
@@ -608,5 +623,46 @@ test "mistral5 split MQA matches attendRef after BF16 rounding" {
         }
         try std.testing.expectEqualSlices(f32, &expected, &mergeRef(&parts).finish());
         @memset(&ids, -1);
+    }
+}
+
+test "mistral5_attn direct row writes match concatenated FP8 and BF16 attention" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const width = 16 * 256;
+    const shape = &[_]c_int{ 19, width };
+    const q = try api.zeros(shape, .bfloat16);
+    defer api.free(q);
+    var values: [19 * 256]u16 = undefined;
+    for (&values, 0..) |*v, i| v.* = @intCast(0x3e00 + i % 521);
+    const kv = try api.newData(&values, &.{ 19, 256 }, .bfloat16);
+    defer api.free(kv);
+    const rows = @import("mistral5_model.zig").rows;
+    for ([_]c_int{ fp8_row_bytes, bf16_row_bytes }) |bytes| {
+        const out = try api.zeros(shape, .bfloat16);
+        defer api.free(out);
+        var parts: [3]A = undefined;
+        var count: usize = 0;
+        defer for (parts[0..count]) |part| api.free(part);
+        var off: usize = 0;
+        for ([_]usize{ 2, 1, 16 }, [_]c_int{ 0, 255, 0 }) |t, pos| {
+            const cache = try api.zeros(&.{ 256, bytes }, .uint8);
+            defer api.free(cache);
+            const query = try rows(q, off, off + t);
+            defer api.free(query);
+            const pair = try rows(kv, off, off + t);
+            defer api.free(pair);
+            parts[count] = try attention(query, pair, pair, cache, pos, null);
+            count += 1;
+            try attentionInto(query, pair, pair, cache, pos, null, out, @intCast(off));
+            off += t;
+        }
+        const expected = try api.concat(&parts, 0);
+        defer api.free(expected);
+        try std.testing.expectEqualSlices(u16, try api.data(u16, expected), try api.data(u16, out));
     }
 }

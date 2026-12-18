@@ -306,9 +306,11 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
     return mixNormRotated(values, routes[1], norm, eps, latent_dim, if (use_nax) 0 else topk, rotate);
 }
 
+const gate_mma_min_rows: c_int = 64;
+
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
-    const cols: c_int = if (t >= 16) 32 else 1;
-    const rows: c_int = if (t >= 16) 16 else 4;
+    const cols: c_int = if (t >= gate_mma_min_rows) 32 else 1;
+    const rows: c_int = if (t >= gate_mma_min_rows) 16 else 4;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * 128, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ 128, 1, 1 } };
 }
 
@@ -318,7 +320,7 @@ pub fn gateLogits(shortcut: A, gate: A) !A {
     const t = try mlp.rows(shortcut, dims[1]);
     var cfg = gateConfig(dims[0], t);
     try cfg.addOutput(&.{ t, dims[0] }, .float32);
-    const kernel = if (t < 16) try mlp.kernel(specs[3]) else try mlp.kernel(specs[4]);
+    const kernel = if (t < gate_mma_min_rows) try mlp.kernel(specs[3]) else try mlp.kernel(specs[4]);
     return api.launch1(kernel, &.{ shortcut, gate }, &cfg);
 }
 

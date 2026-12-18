@@ -16,7 +16,6 @@ const log = @import("../log.zig");
 const timeline = @import("../timeline_trace.zig");
 const cfg = @import("mistral5_config.zig");
 const lossless = @import("mistral5_lossless_kernels.zig");
-const nax_min_rows = lossless.nax_min_rows;
 const moe_mod = @import("mistral5_moe.zig");
 const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
 const store = @import("mistral5_store.zig");
@@ -871,17 +870,23 @@ pub const StreamEngine = struct {
             for (wave_outs) |w| api.free(w);
             self.allocator.free(wave_outs);
         }
-        const inv_perm = try self.allocator.alloc(u32, total_pairs);
-        defer self.allocator.free(inv_perm);
-        const wave_tokens = try self.allocator.alloc(u32, total_pairs);
-        defer self.allocator.free(wave_tokens);
-        const wave_slots = try self.allocator.alloc(u32, total_pairs);
-        defer self.allocator.free(wave_slots);
-        const wave_weights_one = try self.allocator.alloc(f32, @max(total_pairs, nax_min_rows));
-        defer self.allocator.free(wave_weights_one);
-        @memset(wave_weights_one, 1.0);
+        const scratch = try self.allocator.alloc(u32, 3 * total_pairs);
+        defer self.allocator.free(scratch);
+        const inv_perm = scratch[0..total_pairs];
+        const wave_tokens = scratch[total_pairs .. 2 * total_pairs];
+        const wave_slots = scratch[2 * total_pairs ..];
+        // Ragged pair projection only checks the weight shape. The final mix applies router weights once.
+        const pair_shape = [_]c_int{ @intCast(total_pairs), 1 };
+        const pair_weights = if (dense_use_nax) blk: {
+            const ones = try self.allocator.alloc(f32, total_pairs);
+            defer self.allocator.free(ones);
+            @memset(ones, 1);
+            break :blk try api.newData(ones.ptr, &pair_shape, .float32);
+        } else if (self.layout == .ragged) try api.reshape(routes[1], &pair_shape) else api.none;
+        defer api.free(pair_weights);
 
-        const ragged_want_nax = self.layout == .ragged and t >= nax_min_rows and @import("sushi_device").current().has(.matrix_g17);
+        const nax_rows: usize = @intCast(lossless.naxMinRows());
+        const ragged_want_nax = self.layout == .ragged and t >= nax_rows and @import("sushi_device").current().has(.matrix_g17);
         var in_wave: [512]bool = @splat(false);
         var out_cursor: u32 = 0;
 
@@ -918,7 +923,7 @@ pub const StreamEngine = struct {
                 latent,
                 wave_tokens[0..p_count],
                 wave_slots[0..p_count],
-                wave_weights_one,
+                pair_weights,
                 opts.clamp_scale,
                 dense_use_nax,
                 ragged_want_nax,
@@ -970,7 +975,7 @@ pub const StreamEngine = struct {
         latent: Arr,
         tokens: []const u32,
         slots: []const u32,
-        ones_f32: []const f32,
+        pair_weights: Arr,
         clamp_scale: f32,
         dense_use_nax: bool,
         ragged_want_nax: bool,
@@ -986,7 +991,7 @@ pub const StreamEngine = struct {
                 const wave_ids = try api.newData(slots.ptr, &.{ @intCast(p), 1 }, .uint32);
                 defer api.free(wave_ids);
                 if (dense_use_nax) {
-                    const wave_w = try api.newData(ones_f32.ptr, &.{ @intCast(p), 1 }, .float32);
+                    const wave_w = try api.slice(pair_weights, &.{ 0, 0 }, &.{ @intCast(p), 1 }, &.{ 1, 1 });
                     defer api.free(wave_w);
                     return mxfp4_nax.forwardRoutedNax(wave_latent, wave_ids, wave_w, b.w1, b.w1_scale, b.w2, b.w2_scale, clamp_scale);
                 }
@@ -998,29 +1003,10 @@ pub const StreamEngine = struct {
             },
             .ragged => |b| {
                 // Wave pair counts can cross the original token batch’s NAX threshold in either direction.
-                if (ragged_want_nax and p < nax_min_rows) {
-                    var pad_tok: [nax_min_rows]u32 = undefined;
-                    var pad_slot: [nax_min_rows]u32 = undefined;
-                    @memcpy(pad_tok[0..p], tokens);
-                    @memcpy(pad_slot[0..p], slots);
-                    for (p..nax_min_rows) |i| {
-                        pad_tok[i] = tokens[0];
-                        pad_slot[i] = slots[0];
-                    }
-                    const pad_tok_arr = try api.newData(&pad_tok, &.{nax_min_rows}, .uint32);
-                    defer api.free(pad_tok_arr);
-                    const pad_latent = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(latent), api.core_mod.of(pad_tok_arr), 0));
-                    defer api.free(pad_latent);
-                    const pad_ids = try api.newData(&pad_slot, &.{ nax_min_rows, 1 }, .uint32);
-                    defer api.free(pad_ids);
-                    const pad_w = try api.newData(ones_f32.ptr, &.{ nax_min_rows, 1 }, .float32);
-                    defer api.free(pad_w);
-                    const full = try lossless.forwardRagged(pad_latent, pad_ids, pad_w, b.bank, clamp_scale);
-                    defer api.free(full);
-                    return api.slice(full, &.{ 0, 0 }, &.{ @intCast(p), @intCast(self.latent_dim) }, &.{ 1, 1 });
-                }
-                if (!ragged_want_nax and p >= nax_min_rows) {
-                    const max_chunk: usize = 8;
+                const nax_rows: usize = @intCast(lossless.naxMinRows());
+                if (ragged_want_nax and p < nax_rows) return shortNaxPairs(wave_latent, slots, b.bank, clamp_scale);
+                if (!ragged_want_nax and p >= nax_rows) {
+                    const max_chunk: usize = @min(@as(usize, 8), @max(@as(usize, 1), nax_rows - 1));
                     const n_chunks = (p + max_chunk - 1) / max_chunk;
                     const parts = try self.allocator.alloc(Arr, n_chunks);
                     @memset(parts, api.none);
@@ -1036,17 +1022,17 @@ pub const StreamEngine = struct {
                         defer api.free(sub_x);
                         const sub_ids = try api.newData(slots[lo..hi].ptr, &.{ @intCast(len), 1 }, .uint32);
                         defer api.free(sub_ids);
-                        const sub_w = try api.newData(ones_f32.ptr, &.{ @intCast(len), 1 }, .float32);
+                        const sub_w = try api.slice(pair_weights, &.{ 0, 0 }, &.{ @intCast(len), 1 }, &.{ 1, 1 });
                         defer api.free(sub_w);
-                        parts[ci] = try lossless.forwardRagged(sub_x, sub_ids, sub_w, b.bank, clamp_scale);
+                        parts[ci] = try lossless.forwardRaggedPairs(sub_x, sub_ids, sub_w, b.bank, clamp_scale);
                     }
                     return api.concat(parts, 0);
                 }
                 const wave_ids = try api.newData(slots.ptr, &.{ @intCast(p), 1 }, .uint32);
                 defer api.free(wave_ids);
-                const wave_w = try api.newData(ones_f32.ptr, &.{ @intCast(p), 1 }, .float32);
+                const wave_w = try api.slice(pair_weights, &.{ 0, 0 }, &.{ @intCast(p), 1 }, &.{ 1, 1 });
                 defer api.free(wave_w);
-                return lossless.forwardRagged(wave_latent, wave_ids, wave_w, b.bank, clamp_scale);
+                return lossless.forwardRaggedPairs(wave_latent, wave_ids, wave_w, b.bank, clamp_scale);
             },
         }
     }
@@ -1133,10 +1119,8 @@ pub const StreamEngine = struct {
                 // Chunk ragged misses so all parallel reads fit inside `self.ragged_bounce`.
                 var total_bytes: u64 = 0;
                 var i: usize = 0;
-                const ops = try self.allocator.alloc(expert_io.ReadOp, misses.len);
-                defer self.allocator.free(ops);
-                const bounce_offs = try self.allocator.alloc(usize, misses.len);
-                defer self.allocator.free(bounce_offs);
+                var ops: [512]expert_io.ReadOp = undefined;
+                var bounce_offs: [512]usize = undefined;
 
                 while (i < misses.len) {
                     var chunk_end = i;
@@ -1213,6 +1197,90 @@ pub const StreamEngine = struct {
         }
     }
 };
+
+// Resident G17 prefill quantizes both projections. Group the short wave on the
+// host so it keeps that arithmetic without a sort dispatch or dummy pairs.
+fn shortNaxPairs(x: Arr, slots: []const u32, bank: lossless.RaggedBank, limit: f32) !Arr {
+    const kernel = @import("mistral5_mlp.zig").kernel;
+    const dims = api.getShape(x);
+    const e = api.size(bank.expert_h);
+    if (slots.len == 0 or slots.len >= @as(usize, @intCast(lossless.naxMinRows())) or dims.len != 2 or dims[0] != slots.len or api.dtype(x) != .bfloat16) return error.TensorShape;
+    const rows = dims[0];
+    const l = dims[1];
+    if (e == 0 or e > 512 or l <= 0 or l > 2048 or @rem(l, 32) != 0 or !(limit > 0) or !std.math.isFinite(limit)) return error.TensorShape;
+    if (bank.max_h < 32 or bank.max_h > 7168 or @rem(bank.max_h, 32) != 0) return error.TensorShape;
+    for ([_]Arr{ bank.expert_h, bank.w1_offs16, bank.w2_offs16, bank.ws1_offs, bank.ws2_offs }) |a| {
+        if (api.dtype(a) != .uint32 or api.size(a) != e) return error.TensorShape;
+    }
+    for ([_]Arr{ bank.w1_data, bank.w2_data }) |a| {
+        if (api.dtype(a) != .uint8 or api.size(a) < e * @as(usize, @intCast(l)) * 16 or api.size(a) % 16 != 0) return error.TensorShape;
+    }
+    for ([_]lossless.Scales{ bank.ws1, bank.ws2 }) |s| {
+        if (api.size(s.scale_mode) != e or api.size(s.lut) != 4 * e or api.size(s.row_off) != e or api.size(s.esc_off) != e + 1 or api.size(s.esc_idx) != api.size(s.esc_val)) return error.TensorShape;
+        for ([_]Arr{ s.row_off, s.esc_off, s.esc_idx }) |a| {
+            if (api.dtype(a) != .uint32) return error.TensorShape;
+        }
+        for ([_]Arr{ s.scale_mode, s.lut, s.raw, s.codes, s.row_base, s.esc_val }) |a| {
+            if (api.dtype(a) != .uint8 or api.size(a) == 0) return error.TensorShape;
+        }
+    }
+
+    var order: [63]u32 = undefined;
+    var windows: [63][3]u32 = undefined;
+    var count: usize = 0;
+    var cursor: usize = 0;
+    for (slots, 0..) |slot, i| {
+        if (slot >= e) return error.ExpertOutOfRange;
+        if (std.mem.indexOfScalar(u32, slots[0..i], slot) != null) continue;
+        const start = cursor;
+        for (slots[i..], i..) |other, j| {
+            if (other != slot) continue;
+            order[cursor] = @intCast(j);
+            cursor += 1;
+        }
+        windows[count] = .{ slot, @intCast(start), @intCast(cursor - start) };
+        count += 1;
+    }
+    std.debug.assert(cursor == slots.len);
+    const ids = try api.newData(&order, &.{ rows, 1 }, .uint32);
+    defer api.free(ids);
+    const win = try api.newData(&windows, &.{ @intCast(count), 3 }, .uint32);
+    defer api.free(win);
+    var quant: api.KernelConfig = .{ .grid = .{ rows * l, 1, 1 }, .group = .{ @min(rows * l, 256), 1, 1 } };
+    try quant.addOutput(dims, .int8);
+    try quant.addOutput(&.{ rows, @divExact(l, 32) }, .float32);
+    var q = try api.launch2(try kernel(lossless.specs[3]), &.{x}, &quant);
+    defer for (q) |a| api.free(a);
+    inline for (.{ true, false }) |up| {
+        const n = if (up) bank.max_h else l;
+        const s = if (up) bank.ws1 else bank.ws2;
+        var config: api.KernelConfig = .{ .grid = .{ @divTrunc(n + 63, 64) * 256, @intCast(count), 1 }, .group = .{ 256, 1, 1 } };
+        try config.addTemplate("TOPK", .{ .int = 1 });
+        try config.addTemplate("FUSE_ACT", .{ .boolean = up });
+        try config.addTemplate("CLAMP", .{ .int = @bitCast(limit) });
+        try config.addTemplate("L", .{ .int = l });
+        try config.addTemplate("PITCH", .{ .int = bank.max_h });
+        try config.addOutput(if (up) &.{ rows, n } else &.{1}, .int8);
+        try config.addOutput(if (up) &.{ rows, @divExact(n, 32) } else &.{1}, .float32);
+        try config.addOutput(if (up) &.{1} else &.{ rows, n }, .float32);
+        const out = try api.launch3(try kernel(lossless.specs[1]), &.{
+            bank.expert_h, if (up) bank.w1_data else bank.w2_data, if (up) bank.w1_offs16 else bank.w2_offs16, if (up) bank.ws1_offs else bank.ws2_offs,
+            s.raw,         s.codes,                                s.scale_mode,                               s.lut,
+            s.row_base,    s.row_off,                              s.esc_off,                                  s.esc_idx,
+            s.esc_val,     q[0],                                   q[1],                                       ids,
+            win,
+        }, &config);
+        if (up) {
+            for (q) |a| api.free(a);
+            q = .{ out[0], out[1] };
+            api.free(out[2]);
+        } else {
+            api.free(out[0]);
+            api.free(out[1]);
+            return out[2];
+        }
+    }
+}
 
 fn unpackRaggedScale(raw: []const u8, meta: RaggedScaleMeta, rows: usize, cols: usize, out: []u8) !void {
     if (meta.mode_rel >= raw.len) return error.InvalidScale;
@@ -2078,6 +2146,41 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             if (cache_slots == 4 and (ci == 0 or ci == 3)) {
                 try std.testing.expectEqual(misses_before, engine.stats().misses);
             }
+        }
+        if (cache_slots == 4) {
+            // A single repeated miss at the tail of a joined batch, including the last token.
+            const hit: usize = @intCast(engine.layers[0].cache.slot_to_expert[0]);
+            var miss: usize = 1;
+            while (engine.layers[0].cache.expert_to_slot[miss] >= 0) miss += 1;
+            const inp = try synthInputs(allocator, rng, 16, L, E, null);
+            defer api.free(inp.latent);
+            defer api.free(inp.logits);
+            defer api.free(inp.bias);
+            defer api.free(inp.norm);
+            const tail = try api.slice(inp.latent, &.{ 13, 0 }, &.{ 16, L }, &.{ 1, 1 });
+            defer api.free(tail);
+            const bank = engine.layers[0].bank.ragged.bank;
+            try std.testing.expectError(error.TensorShape, shortNaxPairs(tail, &.{ 0, 0 }, bank, opts.clamp_scale));
+            try std.testing.expectError(error.ExpertOutOfRange, shortNaxPairs(tail, &.{ 0, 0, cache_slots }, bank, opts.clamp_scale));
+            var scores: [16][E]f32 = @splat(@splat(-10));
+            for (&scores, 0..) |*row, i| row[if (i < 13) hit else miss] = 10;
+            const logits = try api.newData(&scores, &.{ 16, E }, .float32);
+            defer api.free(logits);
+            var one = opts;
+            one.top_k = 1;
+            const before = engine.total_misses;
+            engine.beginForward();
+            const got = try engine.routedLatent(0, inp.latent, logits, inp.bias, inp.norm, 1e-5, one);
+            defer api.free(got);
+            const ref = try moe_mod.routedLatent(inp.latent, logits, inp.bias, res_bank, inp.norm, 1e-5, one);
+            defer api.free(ref);
+            try api.eval(got);
+            try api.eval(ref);
+            engine.finishForward();
+            try std.testing.expectEqual(before + 1, engine.total_misses);
+            try std.testing.expectEqual(2, engine.fwd_routes);
+            try std.testing.expectEqual(16 * L, api.size(got));
+            try std.testing.expectEqualSlices(u16, try api.data(u16, ref), try api.data(u16, got));
         }
         const st = engine.stats();
         try std.testing.expect(st.evictions > 0);

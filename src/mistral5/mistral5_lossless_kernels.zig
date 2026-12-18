@@ -109,7 +109,7 @@ pub fn decodeBody(comptime scale_load: []const u8) []const u8 {
 }
 
 const group_source =
-    \\threadgroup uint keys[128],prefix[4];
+    \\threadgroup uint keys[512],prefix[16];
     \\uint t=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup;
     \\uint count=uint(COUNT),e=t<count?ids[t]:0;
     \\keys[t]=e;
@@ -123,7 +123,7 @@ const group_source =
     \\if(thread_index_in_simdgroup==0) prefix[sg]=total;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\uint used=0;
-    \\for(uint i=0;i<4;i++){
+    \\for(uint i=0;i<(count+31)/32;i++){
     \\    if(i<sg) g+=prefix[i];
     \\    used+=prefix[i];
     \\}
@@ -148,8 +148,8 @@ const grouped_source =
     \\uint g=6*threadgroup_position_in_grid.y,ns=groups[g+1];
     \\if(!ns) return;
     \\uint e=groups[g];
-    \\// groupSmall compacts at most 128 routes.
-    \\uchar4 slots=uchar4(uint4(groups[g+2],groups[g+3],groups[g+4],groups[g+5]));
+    \\// groupSmall compacts at most 512 routes.
+    \\ushort4 slots=ushort4(uint4(groups[g+2],groups[g+3],groups[g+4],groups[g+5]));
     \\constexpr uint width=4;
 ++ "\n" ++ projection_body;
 
@@ -520,7 +520,9 @@ pub const specs: []const custom.KernelSpec = &.{
 };
 
 fn groupSmall(ids: Arr, count: c_int) !Arr {
-    var cfg: api.KernelConfig = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+    std.debug.assert(count > 0 and count <= 512);
+    const threads = @divTrunc(count + 31, 32) * 32;
+    var cfg: api.KernelConfig = .{ .grid = .{ threads, 1, 1 }, .group = .{ threads, 1, 1 } };
     try cfg.addTemplate("COUNT", .{ .int = count });
     try cfg.addOutput(&.{ count, 6 }, .uint32);
     return api.launch1(try kernel(specs[6]), &.{ids}, &cfg);
@@ -614,7 +616,29 @@ const Plan = struct {
     }
 };
 
-pub const nax_min_rows = 16;
+pub const nax_min_rows = 25;
+
+fn parseNaxMinRows(raw: ?[]const u8) c_int {
+    const rows = std.fmt.parseInt(c_int, raw orelse return nax_min_rows, 10) catch return nax_min_rows;
+    return std.math.clamp(rows, 8, 64);
+}
+
+pub fn naxMinRows() c_int {
+    const Cache = struct {
+        // Zero is unset, -1 reserves initialization for the first caller.
+        var rows = std.atomic.Value(c_int).init(0);
+    };
+    const cached = Cache.rows.load(.acquire);
+    if (cached > 0) return cached;
+    if (Cache.rows.cmpxchgStrong(0, -1, .acquire, .acquire) == null) {
+        const raw = std.c.getenv("SUSHI_M5_NAX_MIN_ROWS");
+        const rows = parseNaxMinRows(if (raw) |v| std.mem.span(v) else null);
+        Cache.rows.store(rows, .release);
+        return rows;
+    }
+    while (Cache.rows.load(.acquire) < 0) std.atomic.spinLoopHint();
+    return Cache.rows.load(.acquire);
+}
 
 /// [T,L] f32 or BF16, router IDs and weights [T,top_k]. Returns the
 /// deterministic FP32 mix before latent BF16 rounding and RMS norm.
@@ -655,10 +679,11 @@ pub fn forwardRaggedPairs(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank,
     try validateBank(bank, e, @intCast(l));
     const count = t * topk;
     var p = Plan{ .bank = bank, .ids = ids, .l = l, .topk = topk, .rows = count, .limit = clamp_scale };
-    if (t >= 2 and t < nax_min_rows and count <= 128) p.groups = try groupSmall(ids, count);
+    const sorted = t >= naxMinRows() or count > 512;
+    if (t >= 2 and !sorted) p.groups = try groupSmall(ids, count);
     defer if (p.groups) |g| api.free(g);
-    const nax = t >= nax_min_rows and @import("sushi_device").current().has(.matrix_g17);
-    if (t >= nax_min_rows) {
+    const nax = sorted and @import("sushi_device").current().has(.matrix_g17);
+    if (sorted) {
         const experts: c_int = @intCast(e);
         var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
         const capacity = @min(count, @divTrunc(count + 63, 64) + experts - 1);
@@ -1004,6 +1029,17 @@ test "mistral5 ragged decode maps two rows and one uint4 per lane through K and 
     }
 }
 
+test "mistral5 SUSHI_M5_NAX_MIN_ROWS defaults and clamps the crossover" {
+    try std.testing.expectEqual(25, parseNaxMinRows(null));
+    try std.testing.expectEqual(25, parseNaxMinRows(""));
+    try std.testing.expectEqual(25, parseNaxMinRows("16x"));
+    try std.testing.expectEqual(8, parseNaxMinRows("-1"));
+    try std.testing.expectEqual(20, parseNaxMinRows("20"));
+    try std.testing.expectEqual(64, parseNaxMinRows("100"));
+    const raw = std.c.getenv("SUSHI_M5_NAX_MIN_ROWS");
+    try std.testing.expectEqual(parseNaxMinRows(if (raw) |v| std.mem.span(v) else null), naxMinRows());
+}
+
 test "mistral5 grouped routes compact first occurrences and split every fourth hit" {
     try api.requireGpu();
     const was = api.engine.enabled;
@@ -1012,9 +1048,9 @@ test "mistral5 grouped routes compact first occurrences and split every fourth h
     const scope = api.enter(api.stream());
     defer scope.end();
 
-    for ([_]usize{ 1, 3, 8 }) |t| {
-        var routes: [128]u32 = undefined;
-        for (&routes, 0..) |*v, i| v.* = @intCast(if (i % 16 == 0) 511 else i);
+    for ([_]usize{ 1, 3, 8, 15, 16, 17, 31, 32 }) |t| {
+        var routes: [512]u32 = undefined;
+        for (&routes, 0..) |*v, i| v.* = @intCast(if (i % 16 == 0) 0 else i);
         const count: c_int = @intCast(t * 16);
         const ids = try api.newData(&routes, &.{count}, .uint32);
         defer api.free(ids);
@@ -1044,7 +1080,8 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
     defer scope.end();
     const n = 288;
     var rng = std.Random.DefaultPrng.init(32);
-    var values: [16 * n]f32 = undefined;
+    const max_rows = 65;
+    var values: [max_rows * n]f32 = undefined;
     for (&values) |*v| v.* = rng.random().float(f32) - 0.5;
     var bytes: [n * n / 2]u8 = undefined;
     rng.random().bytes(&bytes);
@@ -1098,17 +1135,18 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
     }
 
     if (!@import("sushi_device").current().has(.matrix_g17)) return;
-    var reference: [16 * n]f32 = undefined;
-    var routes: [48]u32 = undefined;
+    var reference: [max_rows * n]f32 = undefined;
+    var routes: [max_rows * 3]u32 = undefined;
     for (&routes, 0..) |*v, i| v.* = @intCast(i % 3);
     // Isolate the raw-scale expert for an independent two-projection check.
-    var mix: [48]f32 = @splat(0.25);
+    var mix: [max_rows * 3]f32 = @splat(0.25);
     mix[0..3].* = .{ 1, 0, 0 };
     const moe = @import("mistral5_moe.zig");
     const norm_bits: [n]u16 = @splat(0x3f80);
     const norm = try api.newData(&norm_bits, &.{n}, .bfloat16);
     defer api.free(norm);
-    for ([_]c_int{ 1, 15, 12, 16 }) |t| {
+    const threshold = naxMinRows();
+    for ([_]c_int{ 1, 7, 6, threshold + 1, threshold }) |t| {
         const ids = try api.newData(&routes, &.{ t, 3 }, .uint32);
         defer api.free(ids);
         const x = try api.newData(&values, &.{ t, n }, .float32);
@@ -1126,13 +1164,11 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
         defer api.free(separate);
         try std.testing.expectEqualSlices(u16, try api.data(u16, separate), try api.data(u16, fused));
         const actual = try api.data(f32, y);
-        switch (t) {
-            1, 16 => @memcpy(reference[0..actual.len], actual),
-            15 => {
-                try std.testing.expectEqualSlices(f32, reference[0..n], actual[0..n]);
-                @memcpy(reference[0..actual.len], actual);
-            },
-            else => try std.testing.expectEqualSlices(f32, reference[0..actual.len], actual),
+        if (t == 7) try std.testing.expectEqualSlices(f32, reference[0..n], actual[0..n]);
+        if (t == 1 or t == 7 or t > threshold) {
+            @memcpy(reference[0..actual.len], actual);
+        } else {
+            try std.testing.expectEqualSlices(f32, reference[0..actual.len], actual);
         }
     }
     var blocks: [n / 32]Block = undefined;
@@ -1144,5 +1180,84 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
     for (reference[0..n], 0..) |v, i| {
         const expected = dot(&blocks, bytes[i * (n / 2) ..][0 .. n / 2], &exps);
         try std.testing.expectApproxEqAbs(expected, v, 1e-5);
+    }
+}
+
+test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    // Expert e broadcasts column e in both projections. An unused peak
+    // makes INT8 rounding observable even with exactly representable inputs.
+    const device = @import("sushi_device");
+    const k = 16;
+    const n = 32;
+    var packed_w: [k * n * 16]u8 = @splat(0);
+    var offsets: [k]u32 = undefined;
+    for (&offsets, 0..) |*off, e| {
+        off.* = @intCast(e * n);
+        for (0..n) |i| packed_w[(e * n + i) * 16 + e / 2] = if (e % 2 == 0) 2 else 0x20;
+    }
+    const w = try api.newData(&packed_w, &.{packed_w.len}, .uint8);
+    defer api.free(w);
+    const offs = try api.newData(&offsets, &.{k}, .uint32);
+    defer api.free(offs);
+    const widths = try api.newData(&@as([k]u32, @splat(n)), &.{k}, .uint32);
+    defer api.free(widths);
+    const mode = try api.newData(&@as([k]u8, @splat(0)), &.{k}, .uint8);
+    defer api.free(mode);
+    const raw = try api.newData(&@as([k * n]u8, @splat(127)), &.{k * n}, .uint8);
+    defer api.free(raw);
+    const table = try api.newData(&@as([4 * k]u8, @splat(0)), &.{4 * k}, .uint8);
+    defer api.free(table);
+    const esc = try api.newData(&@as([k + 1]u32, @splat(0)), &.{k + 1}, .uint32);
+    defer api.free(esc);
+    const scales = Scales{ .raw = raw, .codes = raw, .scale_mode = mode, .lut = table, .row_base = raw, .row_off = offs, .esc_off = esc, .esc_idx = offs, .esc_val = mode };
+    const bank = RaggedBank{ .max_h = n, .expert_h = widths, .w1_data = w, .w2_data = w, .w1_offs16 = offs, .w2_offs16 = offs, .ws1_offs = offs, .ws2_offs = offs, .ws1 = scales, .ws2 = scales };
+    var values: [33][n]f32 = @splat(@splat(8));
+    var routes: [33][k]u32 = undefined;
+    var mix: [33][k]f32 = undefined;
+    for (0..33) |r| for (0..k) |j| {
+        values[r][j] = @as(f32, @floatFromInt(r + j + 1)) / 16;
+        routes[r][j] = @intCast((r + j) % k);
+        mix[r][j] = @as(f32, @floatFromInt(j + 1)) / 64;
+    };
+    const dev = device.current();
+    const Case = struct { profile: device.Profile, rows: []const c_int };
+    const cases = [_]Case{
+        .{ .profile = dev, .rows = &.{ 1, 2, 8, 16, 17, 24, 25, 32, 33 } },
+        .{ .profile = device.simdOnly(), .rows = &.{ 24, 25, 33 } },
+        .{ .profile = device.Profile.from("g17s", .{ .major = 26, .minor = 2 }, false), .rows = &.{ 24, 25 } },
+    };
+    for (cases) |case| {
+        const profile = device.withProfile(case.profile);
+        defer profile.end();
+        for (case.rows) |t| {
+            const int8 = case.profile.has(.matrix_g17) and (t >= naxMinRows() or t > 32);
+            const ids = try api.newData(&routes, &.{ t, k }, .uint32);
+            defer api.free(ids);
+            const x = try api.newData(&values, &.{ t, n }, .float32);
+            defer api.free(x);
+            const weights = try api.newData(&mix, &.{ t, k }, .float32);
+            defer api.free(weights);
+            const y = try forwardRagged(x, ids, weights, bank, 16);
+            defer api.free(y);
+            const actual = try api.data(f32, y);
+            for (0..@intCast(t)) |r| {
+                const block = quant(&values[r]);
+                var expected: f32 = 0;
+                for (routes[r], mix[r]) |e, weight| {
+                    const v = if (int8) @as(f32, @floatFromInt(block.x[e])) * block.sx else values[r][e];
+                    const h = activate(v);
+                    expected = @mulAdd(f32, weight, if (int8) (h / 127) * 127 else h, expected);
+                }
+                for (actual[r * n ..][0..n]) |v| try std.testing.expectApproxEqAbs(expected, v, 1e-5);
+            }
+        }
+        if (!dev.has(.matrix_g17)) break;
     }
 }
