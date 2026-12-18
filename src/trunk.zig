@@ -1157,6 +1157,7 @@ pub const Trunk = struct {
     pub const ladderStep = trunk_ops.ladderStep;
     pub const ladderStepMulti = trunk_ops.ladderStepMulti;
     pub const prefillEvalCadence = trunk_ops.prefillEvalCadence;
+    pub const prefillEvalCadenceMaxKv = trunk_ops.prefillEvalCadenceMaxKv;
     pub const bindOwnRows = trunk_ops.bindOwnRows;
     pub const warmupTrunk = trunk_ops.warmupTrunk;
     pub const SpecWarmSlot = trunk_ops.SpecWarmSlot;

@@ -2620,6 +2620,84 @@ fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
     try warmMlpRows(cfg, widths);
 }
 
+/// Deduplicated interior starting depths `0 < n < reach - r_use` that `regionAt` must probe at
+/// `r_use` rows because wide scratch is non-monotonic across context depth:
+/// - QSA gather / dense-rebuild ceilings (`QSA_GATHER_MIN_KV_DEFAULT`, `QSA_GATHER_MIN_KV_NAX`,
+///   `QSA_DENSE_REBUILD_MAX_KV`);
+/// - QSA row-chunked score-sheet sawtooth peaks (`qsaScorePeakBlocks`) whenever `reach` lands in a
+///   chunk-step trough (e.g., 786K context aligns `raw = 341` down to the 128-row `.h4` tile `256` ->
+///   192 MiB sheet, while interior depths like `pos = 159744` hit 237 MiB and `nb = 34952` hits 256 MiB);
+/// - `prefillEvalCadence` 4->1 cliff (`prefillEvalCadenceMaxKv`) plus its deepest QSA sawtooth tooth
+///   whenever `reach` exceeds the 2 GiB cadence drain threshold.
+pub fn wideInteriorProbeDepths(
+    cfg: *const trunk_mod.ModelConfig,
+    reach: usize,
+    r_use: usize,
+    kv_dequant: bool,
+    qsa_fused: bool,
+    buf: *[12]usize,
+) []const usize {
+    if (reach <= r_use or r_use == 0) return buf[0..0];
+    const n_deep = reach - r_use;
+    var len: usize = 0;
+    const pushKv = struct {
+        fn add(out: *[12]usize, count: *usize, kv: usize, r: usize, max_reach: usize, deep_n: usize) void {
+            const eff = @min(max_reach, kv);
+            if (eff <= r) return;
+            const n = eff - r;
+            if (n == 0 or n == deep_n) return;
+            for (out[0..count.*]) |prev| if (prev == n) return;
+            if (count.* < out.len) {
+                out[count.*] = n;
+                count.* += 1;
+            }
+        }
+    }.add;
+
+    const ratio: usize = @max(@as(usize, cfg.indexer_compress_ratio), 1);
+    const qsa_select = @import("qwen4_qsa_select.zig");
+    if (cfg.indexer_budget > 0) {
+        const qsa_ceilings = [_]usize{
+            @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_DEFAULT)),
+            @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_NAX)),
+            @as(usize, @intCast(@import("qwen4_qsa_attn.zig").QSA_DENSE_REBUILD_MAX_KV)),
+        };
+        for (qsa_ceilings) |cap| pushKv(buf, &len, cap, r_use, reach, n_deep);
+
+        const nb_max: u64 = @intCast(reach / ratio);
+        var peak_buf: [4]u64 = undefined;
+        const sparse_floor: usize = @as(usize, cfg.indexer_budget) + ratio - 1;
+        for (qsa_select.qsaScorePeakBlocks(cfg.indexer_n_heads, r_use, nb_max, qsa_fused, &peak_buf)) |pnb| {
+            const kv = std.math.mul(usize, @intCast(pnb), ratio) catch continue;
+            if (kv <= sparse_floor) continue;
+            pushKv(buf, &len, kv, r_use, reach, n_deep);
+        }
+    }
+
+    if (r_use <= std.math.maxInt(c_int) and trunk_mod.Trunk.prefillEvalCadenceApplies(@intCast(r_use))) {
+        if (trunk_mod.Trunk.prefillEvalCadenceMaxKv(cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads, r_use, kv_dequant)) |cap_u64| {
+            if (cap_u64 < reach) {
+                const cap: usize = @intCast(cap_u64);
+                pushKv(buf, &len, cap, r_use, reach, n_deep);
+                if (cfg.indexer_budget > 0) {
+                    const nb_cap: u64 = @intCast(cap / ratio);
+                    var cap_peaks: [4]u64 = undefined;
+                    const sparse_floor: usize = @as(usize, cfg.indexer_budget) + ratio - 1;
+                    const peaks = qsa_select.qsaScorePeakBlocks(cfg.indexer_n_heads, r_use, nb_cap, qsa_fused, &cap_peaks);
+                    if (peaks.len > 0) {
+                        const deepest = peaks[peaks.len - 1];
+                        if (std.math.mul(usize, @intCast(deepest), ratio)) |kv| {
+                            if (kv > sparse_floor) pushKv(buf, &len, kv, r_use, reach, n_deep);
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+    }
+
+    return buf[0..len];
+}
+
 /// Measures worst-case wide prefill chunk demand at `rows` width (cached by `rows`).
 pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| {
@@ -2714,31 +2792,35 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
             }
         }
     }
-    if (cfg.indexer_budget > 0) {
-        const qsa_ceilings = [_]usize{
-            @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_DEFAULT)),
-            @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_NAX)),
-            @as(usize, @intCast(@import("qwen4_qsa_attn.zig").QSA_DENSE_REBUILD_MAX_KV)),
-        };
-        var seen_mask_n: [3]usize = .{ 0, 0, 0 };
-        var seen_mask_count: usize = 0;
-        for (qsa_ceilings) |cap| {
-            const eff = @min(p.reach, cap);
-            if (eff <= r_use) continue;
-            const n_mask = eff -| r_use;
-            if (n_mask == 0 or n_mask == p.reach -| r_use) continue;
-            var dup = false;
-            for (seen_mask_n[0..seen_mask_count]) |prev| if (prev == n_mask) {
-                dup = true;
-                break;
-            };
-            if (dup) continue;
-            seen_mask_n[seen_mask_count] = n_mask;
-            seen_mask_count += 1;
-            try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = n_mask, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
+    {
+        const qsa_select = @import("qwen4_qsa_select.zig");
+        const qsa_fused = cfg.indexer_budget > 0 and
+            qsa_select.qsaScoreFusedActiveFor(1, @intCast(cfg.indexer_n_heads), @intCast(cfg.indexer_head_dim)) and
+            mlx.streamIsGpu(xfm.s);
+        var interior_buf: [12]usize = undefined;
+        for (wideInteriorProbeDepths(cfg, p.reach, r_use, p.kv.scheme != .off, qsa_fused, &interior_buf)) |n_mask| {
+            try measureProbe(xfm, p, &most, .{
+                .kind = .wide,
+                .rows = r_use,
+                .n = n_mask,
+                .skip_lm_head = true,
+                .capture_hidden = p.has_mtp,
+                .capture_hidden_all = p.has_mtp,
+                .capture_layers = cfg.dflash.loaded,
+            });
             if (p.has_mtp) try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = n_mask });
             if (use_mrope) {
-                try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = n_mask, .has_img = probe_img, .has_mrope = true, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
+                try measureProbe(xfm, p, &most, .{
+                    .kind = .wide,
+                    .rows = r_use,
+                    .n = n_mask,
+                    .has_img = probe_img,
+                    .has_mrope = true,
+                    .skip_lm_head = true,
+                    .capture_hidden = p.has_mtp,
+                    .capture_hidden_all = p.has_mtp,
+                    .capture_layers = cfg.dflash.loaded,
+                });
                 if (p.has_mtp) try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = n_mask, .has_mrope = true });
             }
         }
@@ -2850,7 +2932,7 @@ pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }
 
-pub const envelope_arch = "qwen4-v5";
+pub const envelope_arch = "qwen4-v6";
 
 pub const VisionEncodeKey = struct {
     quantized: bool = false,
@@ -2925,6 +3007,7 @@ pub const EnvelopeKeyInput = struct {
     qsa_nax_enabled: bool = true,
     int8_nax_flags: u8 = 0,
     qsa_score_sheet_budget: u64 = 0,
+    qsa_score_fused_configured: bool = true,
     num_experts_per_tok: u32 = 0,
     partial_rotary_bits: u32 = 0,
     layer_types_hash: [16]u8 = @splat('0'),
@@ -3059,6 +3142,7 @@ pub fn envelopeKeyForOffload(
         .qsa_nax_enabled = qwen4_qsa_gather.qsaNaxEnabled(),
         .int8_nax_flags = int8NaxFlags(),
         .qsa_score_sheet_budget = @import("qwen4_qsa_select.zig").qsaScoreSheetBudget(),
+        .qsa_score_fused_configured = @import("qwen4_qsa_select.zig").qsaScoreFusedConfigured(),
         .num_experts_per_tok = cfg.num_experts_per_tok,
         .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
         .layer_types_hash = layerTypesHash(xfm),
@@ -4007,5 +4091,334 @@ test "qwen4 plan: isAffine8Linear distinguishes 8-bit affine from 4-bit and 2-bi
         var solved: @import("../linear.zig").Affine.Solved = .{};
         const lin: lw.Linear = .{ .affine = .{ .w = w, .s = sc, .b = bi, .solved = &solved } };
         try t.expectEqual(c.want, isAffine8Linear(&cfg, &lin, in_dim));
+    }
+}
+
+test "1165 qwen4 plan: wideInteriorProbeDepths covers QSA sawtooth peaks, cadence cliff, and envelope invalidation" {
+    const t = std.testing;
+    const qsa_select = @import("qwen4_qsa_select.zig");
+    const saved_sheet = qsa_select.qsa_score_sheet_mb_override;
+    const saved_fused = qsa_select.qsa_score_fused_override;
+    defer {
+        qsa_select.qsa_score_sheet_mb_override = saved_sheet;
+        qsa_select.qsa_score_fused_override = saved_fused;
+    }
+    qsa_select.qsa_score_sheet_mb_override = 256;
+
+    // Exact issue #1165 model config: Qwen3.8-Flash-Next (qwen4_exp, 48L, QSA 2048/4, reach=786432, rows=2048).
+    const cfg: trunk_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .hidden_size = 2560,
+        .num_hidden_layers = 48,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+    };
+
+    var buf: [12]usize = undefined;
+    const depths_786k = wideInteriorProbeDepths(&cfg, 786_432, 2048, true, true, &buf);
+    // Must include the QSA gather/rebuild ceilings plus all 4 sawtooth peak depths:
+    // kv=131072 (n=129024), kv=139808 (n=137760), kv=262144 (n=260096), kv=699048 (n=697000).
+    for ([_]usize{ 6144, 4, 63_488, 129_024, 137_760, 260_096, 697_000 }) |want_n| {
+        try t.expect(std.mem.indexOfScalar(usize, depths_786k, want_n) != null);
+    }
+
+    // 1024-row chunk at 786K must also probe its interior peaks (256K..699K), preventing the same
+    // sawtooth WideFull at ~260K depth that `--prefill-chunk-max 1024` only dodged at 162K.
+    const depths_1024 = wideInteriorProbeDepths(&cfg, 786_432, 1024, true, true, &buf);
+    for ([_]usize{ 262_144 - 1024, 299_592 - 1024, 524_288 - 1024, 699_048 - 1024 }) |want_n| {
+        try t.expect(std.mem.indexOfScalar(usize, depths_1024, want_n) != null);
+    }
+
+    // Past 1M context with kv_quant=8 (dequant=2048 B/tok -> cadence drops 4->1 past 1,048,576),
+    // wideInteriorProbeDepths must include the cadence cliff depth (1,048,576 - 2048).
+    const depths_1500k = wideInteriorProbeDepths(&cfg, 1_500_000, 2048, true, true, &buf);
+    try t.expect(std.mem.indexOfScalar(usize, depths_1500k, 1_048_576 - 2048) != null);
+
+    // Below the unsplit QSA ceiling (reach=128000 <= 131072), no extra sawtooth probes are emitted.
+    const depths_128k = wideInteriorProbeDepths(&cfg, 128_000, 2048, true, true, &buf);
+    try t.expectEqualSlices(usize, &.{ 6144, 4, 63_488 }, depths_128k);
+
+    // Narrow rows <= 16 never chunk the score sheet, so no extra sawtooth probes are emitted.
+    const depths_16 = wideInteriorProbeDepths(&cfg, 786_432, 16, true, true, &buf);
+    try t.expectEqualSlices(usize, &.{ 8176, 2036, 65_520 }, depths_16);
+
+    // Envelope key must invalidate when qsa_score_fused_configured flips (e.g. MLX_ENABLE_TF32=0).
+    const base_key: EnvelopeKeyInput = .{
+        .manifest_key = .{ .scope = @splat('q'), .build = @splat('6') },
+        .reach = 786_432,
+        .joined = 1,
+        .kv = KVQuantConfig.engine_default,
+        .qsa_score_sheet_budget = 256 << 20,
+        .qsa_score_fused_configured = true,
+    };
+    var composed_key = base_key;
+    composed_key.qsa_score_fused_configured = false;
+    try t.expect(!std.mem.eql(u8, &envelopeKey(base_key), &envelopeKey(composed_key)));
+}
+
+test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth peaks at 160K..786K without WideFull" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const arch_registry = @import("../arch/registry.zig");
+    const lw_mod = @import("../layer_weights.zig");
+    const test_support = @import("../test_support.zig");
+    const qsa_select = @import("qwen4_qsa_select.zig");
+
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(eng_was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const saved_sheet = qsa_select.qsa_score_sheet_mb_override;
+    defer qsa_select.qsa_score_sheet_mb_override = saved_sheet;
+
+    // Self-contained 1-layer full-attention QSA Qwen4 trunk (hidden=64, H=16, KV_H=2, D=256,
+    // QSA budget 2048/4, n_idx=4, idx_hd=128) matching Qwen3.8-Flash-Next's QSA geometry.
+    const hidden: c_int = 64;
+    const hc: c_int = 4;
+    const hc_hidden: c_int = hc * hidden;
+    const hc_rank: c_int = 8;
+    const vocab: c_int = 64;
+    const n_heads: c_int = 8;
+    const kv_heads: c_int = 1;
+    const hd: c_int = 256;
+    const inter: c_int = 64;
+    const n_idx: c_int = 4;
+    const idx_hd: c_int = 128;
+
+    var xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)) = @splat(0);
+    const xfm: *Trunk = @ptrCast(&xfm_bytes);
+    var dummy_qwen4_st: @import("qwen4_exp.zig").Qwen4State = std.mem.zeroInit(@import("qwen4_exp.zig").Qwen4State, .{});
+    xfm.allocator = t.allocator;
+    xfm.s = s;
+    xfm.arch_state.qwen4.model = &dummy_qwen4_st;
+    xfm.arch = arch_registry.ofModelType("qwen4_exp") orelse return error.SkipZigTest;
+    xfm.config = .{
+        .model_type = "qwen4_exp",
+        .hidden_size = @intCast(hidden),
+        .hc_count = @intCast(hc),
+        .hc_lowrank = @intCast(hc_rank),
+        .num_hidden_layers = 1,
+        .vocab_size = @intCast(vocab),
+        .num_attention_heads = @intCast(n_heads),
+        .num_key_value_heads = @intCast(kv_heads),
+        .head_dim = @intCast(hd),
+        .intermediate_size = @intCast(inter),
+        .hidden_act = .silu,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 1000000.0,
+        .partial_rotary_factor = 0.25,
+        .query_pre_attn_scalar = @intCast(hd),
+        .attn_output_gate = true,
+        .full_attention_interval = 1,
+        .indexer_n_heads = @intCast(n_idx),
+        .indexer_head_dim = @intCast(idx_hd),
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+    };
+    @import("../cooler_side.zig").forTest(&xfm.config, true);
+
+    var owned: [40]Arr = undefined;
+    var n_owned: usize = 0;
+    defer {
+        for (owned[0..n_owned]) |a| _ = mlx.mlx_array_free(a);
+        if (xfm.scalars.one.ctx != null) _ = mlx.mlx_array_free(xfm.scalars.one);
+        if (xfm.scalars.rms_eps_arr.ctx != null) _ = mlx.mlx_array_free(xfm.scalars.rms_eps_arr);
+        if (xfm.arch_state.qwen4.ones_hidden) |a| _ = mlx.mlx_array_free(a);
+        xfm.clearQkAngleCache();
+        xfm.arch_state.qwen4.qsa_pooled_rope.deinit();
+        xfm.arch_state.qwen4.qsa_consts.deinit();
+    }
+    const mkZero = struct {
+        fn f(arrs: *[40]Arr, cnt: *usize, st: mlx.mlx_stream, sh: []const c_int) !Arr {
+            var a = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a);
+            try mlx.check(mlx.mlx_zeros(&a, sh.ptr, sh.len, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(a));
+            arrs[cnt.*] = a;
+            cnt.* += 1;
+            return a;
+        }
+    }.f;
+
+    const none: Arr = .{ .ctx = null };
+    xfm.scalars = .{
+        .one = try mlx.newFloat(1.0),
+        .rms_eps_arr = try mlx.newFloat(xfm.config.rms_norm_eps),
+    };
+    {
+        var ones_h = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ones_h);
+        try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(ones_h));
+        xfm.arch_state.qwen4.ones_hidden = ones_h;
+    }
+
+    xfm.emb.w = try mkZero(&owned, &n_owned, s, &.{ vocab, hidden });
+    xfm.head.w = try mkZero(&owned, &n_owned, s, &.{ vocab, hidden });
+    xfm.head.linear = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ hidden, vocab }) };
+
+    var hc_w: lw_mod.HcWeights = .{
+        .norm_w = try mkZero(&owned, &n_owned, s, &.{ hc, hidden }),
+        .down_w = try mkZero(&owned, &n_owned, s, &.{ hc_hidden, hc_rank }),
+        .down_s = none,
+        .down_b = none,
+        .up_w = try mkZero(&owned, &n_owned, s, &.{ hc_rank, hc_hidden }),
+        .up_s = none,
+        .up_b = none,
+        .inject_flat = try mkZero(&owned, &n_owned, s, &.{ hc_hidden, hc }),
+        .inject = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ hc_hidden, hc }) },
+    };
+    try lw_mod.bindLinears(&hc_w, &xfm.config);
+    var mixer_w = hc_w;
+    mixer_w.inject = .absent;
+    mixer_w.inject_flat = none;
+    xfm.arch_state.qwen4.mixer = mixer_w;
+
+    var fa: lw_mod.FullAttnWeights = .{
+        .q_w = try mkZero(&owned, &n_owned, s, &.{ hidden, n_heads * hd * 2 }),
+        .q_s = none,
+        .q_b = none,
+        .k_w = try mkZero(&owned, &n_owned, s, &.{ hidden, kv_heads * hd }),
+        .k_s = none,
+        .k_b = none,
+        .v_w = try mkZero(&owned, &n_owned, s, &.{ hidden, kv_heads * hd }),
+        .v_s = none,
+        .v_b = none,
+        .o_w = try mkZero(&owned, &n_owned, s, &.{ n_heads * hd, hidden }),
+        .o_s = none,
+        .o_b = none,
+        .q_norm = try mkZero(&owned, &n_owned, s, &.{hd}),
+        .k_norm = try mkZero(&owned, &n_owned, s, &.{hd}),
+        .idx_qk_w = try mkZero(&owned, &n_owned, s, &.{ hidden, (n_idx + 1) * idx_hd }),
+        .idx_q_norm = try mkZero(&owned, &n_owned, s, &.{idx_hd}),
+        .idx_k_norm = try mkZero(&owned, &n_owned, s, &.{idx_hd}),
+    };
+    try lw_mod.bindLinears(&fa, &xfm.config);
+    const mlp: lw_mod.DenseMlpWeights = .{
+        .gate = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ hidden, inter }) },
+        .up = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ hidden, inter }) },
+        .down = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ inter, hidden }) },
+    };
+    var layers = [_]lw_mod.MoeLayerWeights{.{
+        .input_norm = none,
+        .post_attn_norm = none,
+        .is_linear = false,
+        .attn = .{ .full = fa },
+        .mlp = .{ .dense = mlp },
+        .hc_attn = hc_w,
+        .hc_mlp = hc_w,
+    }};
+    xfm.moe_layers = &layers;
+
+    const kv = KVQuantConfig.engine_default; // 8-bit KV quant matching #1165
+    const rows: usize = 2048;
+
+    // Test both M1-M4 pure-SIMD (`sushi_qsa_score_simd`, exact #1165 path) and M5 NAX (`sushi_qsa_score`).
+    const nax_hw = @import("../nax_gate.zig").verifyQmmNaxAvailable();
+    const arms = [_]bool{ false, true };
+    for (arms) |use_nax| {
+        if (use_nax and !nax_hw) continue;
+        const mode = device.forceMatrix(use_nax);
+        defer mode.end();
+
+        // Part A: Exact #1165 dry-mode reproduction at reach=786432, rows=2048, budget=256 MiB.
+        {
+            qsa_select.qsa_score_sheet_mb_override = 256;
+            const reach: usize = 786_432;
+            const p = try record(xfm, t.allocator, reach, kv, 0);
+            defer {
+                p.deinit();
+                t.allocator.destroy(p);
+            }
+            const region_need = try regionAt(xfm, p, rows);
+
+            var at_786k: plan.region.Need = .{};
+            try measureProbe(xfm, p, &at_786k, .{ .kind = .wide, .rows = rows, .n = reach - rows, .skip_lm_head = true });
+            var at_160k: plan.region.Need = .{};
+            try measureProbe(xfm, p, &at_160k, .{ .kind = .wide, .rows = rows, .n = 159_744, .skip_lm_head = true });
+
+            // Reproduce the exact #1165 non-monotonicity: pos=159744 (237 MiB sheet) strictly exceeds
+            // reach-rows=784384 (192 MiB sheet) even past `withWideHeadroom` (+5% / 16 MiB floor)!
+            try t.expect(at_160k.scratch > at_786k.scratch + (32 << 20));
+            try t.expect(at_160k.scratch > plan.region.withWideHeadroom(at_786k, p.alignment).scratch);
+            // `regionAt` must cover pos=159744 AND every interior sawtooth peak up to reach.
+            for ([_]usize{ 129_024, 137_760, 159_744, 260_096, 522_240, 697_000, reach - rows }) |pos| {
+                var probe_need: plan.region.Need = .{};
+                try measureProbe(xfm, p, &probe_need, .{ .kind = .wide, .rows = rows, .n = pos, .skip_lm_head = true });
+                try t.expect(region_need.scratch >= probe_need.scratch);
+                try t.expect(region_need.host >= probe_need.host);
+            }
+            // Static bill (`billedArenaBytesWith`) must reflect the full sawtooth-covered wide scratch.
+            const billed = p.billedArenaBytesWith(region_need);
+            try t.expect(billed >= plan.region.withWideHeadroom(at_160k, p.alignment).scratch);
+        }
+
+        // Part B: Live GPU execution under a sealed pool (`core.closePool(.refuse)`) with 8-bit KV
+        // (`KVQuantConfig.engine_default`, matching #1165), 128 MiB sheet budget, and reach=393216
+        // (nb_max=98304 -> raw=341 -> rows_per=256 -> 96 MiB sheet; exact 1/2 scale mirror of
+        // #1165's 786K@256 MiB!). At interior pos=77824 (kv=79872 > QSA_DENSE_REBUILD_MAX_KV,
+        // nb=19968), rows_per=1664 -> 126.75 MiB sheet, exceeding even `withWideHeadroom(at_reach)`
+        // and proving `regionAt` prevents live `WideFull` inside `sushi_qsa_score_simd` / `sushi_qsa_score`.
+        {
+            qsa_select.qsa_score_sheet_mb_override = 128;
+            const reach: usize = 393_216;
+            const peak_pos: usize = 77_824;
+            const p = try record(xfm, t.allocator, reach, kv, 0);
+            defer {
+                xfm.arch_state.qwen4.plans = null;
+                p.deinit();
+                t.allocator.destroy(p);
+            }
+            const region_need = try regionAt(xfm, p, rows);
+            var at_reach: plan.region.Need = .{};
+            try measureProbe(xfm, p, &at_reach, .{ .kind = .wide, .rows = rows, .n = reach - rows, .skip_lm_head = true });
+            var at_peak: plan.region.Need = .{};
+            try measureProbe(xfm, p, &at_peak, .{ .kind = .wide, .rows = rows, .n = peak_pos, .skip_lm_head = true });
+            try t.expect(at_peak.scratch > plan.region.withWideHeadroom(at_reach, p.alignment).scratch);
+            try t.expect(region_need.scratch >= at_peak.scratch);
+
+            try makeArenaWithBorrowBudget(xfm, p, null, .within_wide);
+            xfm.arch_state.qwen4.plans = p;
+
+            const sl = try DrySlot.init(xfm, t.allocator, kv, false);
+            defer sl.deinit();
+            try sl.seedAt(xfm, reach, peak_pos, rows);
+            sl.ctx.skip_lm_head = true;
+
+            const ids = try t.allocator.alloc(i32, rows);
+            defer t.allocator.free(ids);
+            for (ids, 0..) |*v, i| v.* = @intCast(i % @as(usize, @intCast(vocab)));
+            const tok_arr = (try idsInput(xfm, ids)) orelse return error.ExpectedIdsInput;
+            defer _ = mlx.mlx_array_free(tok_arr);
+
+            // Warm pipelines once before sealing the pool.
+            {
+                const warm_out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_arr);
+                defer _ = mlx.mlx_array_free(warm_out);
+                try mlx.check(mlx.mlx_array_eval(warm_out));
+            }
+            // Re-seed at interior sawtooth peak pos=77824 and execute under a closed pool: zero WideFull!
+            try sl.seedAt(xfm, reach, peak_pos, rows);
+            sl.ctx.skip_lm_head = true;
+            const pool_was = core.poolGate();
+            try core.closePool(.refuse);
+            defer core.closePool(pool_was) catch {};
+            const ref0 = core.pool_refusals;
+
+            const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_arr);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            try t.expectEqual(ref0, core.pool_refusals);
+        }
     }
 }

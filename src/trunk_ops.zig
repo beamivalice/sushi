@@ -776,6 +776,22 @@ pub fn prefillEvalCadence(
     return if (scores + dequant > PREFILL_EVAL_TRANSIENT_BUDGET) 1 else default_cadence;
 }
 
+/// Largest `total_kv` at which `prefillEvalCadence` still keeps `default_cadence` instead of
+/// dropping to per-layer drains (`1`), or null when cadence never drops with `total_kv`.
+pub fn prefillEvalCadenceMaxKv(
+    head_dim: u32,
+    n_heads: u32,
+    kv_heads: u32,
+    chunk_len: u64,
+    kv_dequant: bool,
+) ?u64 {
+    const scores_per_kv: u64 = if (!prefillHeadDimFused(head_dim)) @as(u64, n_heads) *| chunk_len *| 2 else 0;
+    const dequant_per_kv: u64 = if (kv_dequant) 4 *| @as(u64, kv_heads) *| @as(u64, head_dim) else 0;
+    const per_kv = scores_per_kv +| dequant_per_kv;
+    if (per_kv == 0) return null;
+    return PREFILL_EVAL_TRANSIENT_BUDGET / per_kv;
+}
+
 // Per-model forward code lives in the model files; these keep the method API.
 
 /// Binds this model's own request state, its KV cache and QSA histories, for a pass no request runs (a warm, a KLD
