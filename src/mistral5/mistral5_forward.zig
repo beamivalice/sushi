@@ -16,24 +16,39 @@ fn packedWords(w: Arr) !Arr {
     return core.handle(try api.ops_mod.reinterpret(t, .uint32));
 }
 
+const fast6 = @import("../fast6_dense.zig");
+const fast8 = @import("../fast8_dense.zig");
+
 pub fn linear(o: *Ops, x: Arr, w: W.DenseLin) !Arr {
-    if (w.qscale_weight) |scales| {
-        const words = try packedWords(w.weight);
-        defer api.free(words);
-        return o.own(try api.quantizedMatmul(x, words, scales, api.none, true, 32, 8, .mxfp8));
-    }
-    return o.own(try mlp.linear(x, w.weight));
+    return o.own(switch (w.mode) {
+        .bf16 => try mlp.linear(x, w.weight),
+        .fast6_g1 => try fast6.linear(o.s, x, w.weight, w.scales),
+        .fast8 => try fast8.linear(o.s, x, w.weight, w.scales),
+        .mxfp8 => blk: {
+            const words = try packedWords(w.weight);
+            defer api.free(words);
+            break :blk try api.quantizedMatmul(x, words, w.scales, api.none, true, 32, 8, .mxfp8);
+        },
+    });
 }
 
-/// For operators that take dense matrices, scope the expanded weights to this block.
-fn denseWeight(o: *Ops, w: W.DenseLin) !Arr {
-    const scales = w.qscale_weight orelse return w.weight;
-    const words = try packedWords(w.weight);
-    defer api.free(words);
-    const s = try core.take(scales);
-    defer core.release(s);
-    const tensor = try @import("../tensor/stock.zig").dequantize(core.of(words), s, null, 32, 8, .mxfp8, null, .bfloat16);
-    return o.own(core.handle(tensor));
+fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Arr {
+    var weights: [n]Arr = undefined;
+    var scales: [n]Arr = undefined;
+    var out: [n]Arr = undefined;
+    const mode = layers[0].mode;
+    for (layers, 0..) |w, i| {
+        if (w.mode != mode or (mode != .fast6_g1 and mode != .fast8)) {
+            for (layers, 0..) |layer, j| out[j] = try linear(o, x, layer);
+            return out;
+        }
+        weights[i] = w.weight;
+        scales[i] = w.scales;
+    }
+    if (o.values.len - o.count < n) return error.GraphTooLarge;
+    if (mode == .fast6_g1) try fast6.linearShared(o.s, x, &weights, &scales, &out) else try fast8.linearShared(o.s, x, &weights, &scales, &out);
+    for (out) |arr| _ = try o.own(arr);
+    return out;
 }
 
 fn block(b: anytype, ffn: cfg.FfnType) !void {
@@ -55,18 +70,18 @@ const Block = struct {
     slot: usize,
     mixer: ?Arr = null,
 
-    fn reader(self: *Block, logits: Arr, weight: Arr) !wide.Read {
-        return .{ .logits = try self.o.cast(logits, .float32), .weight = weight, .eps = self.c.norm_eps };
+    fn reader(self: *Block, logits: Arr, weight: Arr) wide.Read {
+        return .{ .logits = logits, .weight = weight, .eps = self.c.norm_eps };
     }
 
     fn input(self: *Block, shortcut: ?wide.Read) !Arr {
-        const first = try self.reader(self.w.attention_connection.read_logit, self.w.attention_norm);
+        const first = self.reader(self.w.attention_connection.read_logit, self.w.attention_norm);
         return self.o.own(try wide.read(self.streams, first, shortcut));
     }
 
     fn readShortcut(self: *Block) !Arr {
         const w = self.w.ffn.moe;
-        const pair = try self.input(try self.reader(w.shortcut_read_logit.?, w.shortcut_moe_pre_norm.?));
+        const pair = try self.input(self.reader(w.shortcut_read_logit.?, w.shortcut_moe_pre_norm.?));
         const shape = api.getShape(pair);
         const flat = try self.o.reshape(pair, &.{ 2 * shape[1], shape[2] });
         self.mixer = try self.o.slice(flat, 0, 0, shape[1]);
@@ -74,7 +89,7 @@ const Block = struct {
     }
 
     fn write(self: *Block, c: W.WideConnW, update: Arr, extra: ?Arr) !void {
-        try wide.writeWithForget(self.streams, update, extra, try self.o.cast(c.write_logit, .float32), try self.o.cast(c.retention_logit, .float32), self.c.wide_res.max_forget);
+        try wide.writeWithForget(self.streams, update, extra, c.write_logit, c.retention_logit, self.c.wide_res.max_forget);
     }
 
     fn mix(self: *Block) !void {
@@ -87,7 +102,7 @@ const Block = struct {
     }
 
     fn ffnInput(self: *Block) !Arr {
-        const read = try self.reader(self.w.ffn_connection.?.read_logit, self.w.ffn_norm.?);
+        const read = self.reader(self.w.ffn_connection.?.read_logit, self.w.ffn_norm.?);
         return self.o.own(try wide.read(self.streams, read, null));
     }
 
@@ -119,18 +134,17 @@ pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
         try block(&b, spec.ffn);
         cursor.* += 1;
     }
-    const logits = try api.astype(m.weights.read_logit, .float32);
-    defer api.free(logits);
-    return wide.wideResidualReadout(streams, .{ .logits = logits, .weight = m.weights.norm, .eps = m.config.norm_eps });
+    return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
 }
 
 fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config) !Arr {
-    const qkv = try o.concat(&.{ try linear(o, x, w.wq), try linear(o, x, w.wk), try linear(o, x, w.wv), try linear(o, x, w.wo_gate) }, 1);
-    const gates = try o.concat(&.{ try linear(o, x, w.w_decay), try linear(o, x, w.w_beta) }, 1);
+    const inputs = try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta });
+    const qkv = try o.concat(inputs[0..4], 1);
+    const gates = try o.concat(inputs[4..], 1);
     const y = try o.own(try @import("mistral5_gdp.zig").applyProjected(&req.cache.gdpSlice()[slot], qkv, gates, .{
-        .conv = try o.concat(&.{ w.q_conv1d, w.k_conv1d, w.v_conv1d }, 0),
-        .a_log = try o.cast(w.A_log, .float32),
-        .dt_bias = try o.cast(w.dt_bias, .float32),
+        .conv = w.conv,
+        .a_log = w.A_log,
+        .dt_bias = w.dt_bias,
         .o_norm = w.o_norm,
     }, .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound }));
     return linear(o, y, w.wo);
@@ -145,10 +159,11 @@ pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
         .k_norm = .{ .w = i.k_norm, .bias = i.k_norm_bias },
         .wk = i.wk.weight,
         .weights_proj = i.weights_proj.weight,
-        .wq_b = if (pos + @as(usize, @intCast(api.getShape(x)[0])) > dsa_cfg.topk) try denseWeight(o, i.wq_b) else api.none,
+        .wq_b = i.wq_b,
     }, cache.index, p, dsa_cfg.norm_eps);
     defer if (picks) |ids| api.free(ids);
-    const y = try o.own(try @import("mistral5_attn.zig").attention(try linear(o, x, w.wq), try linear(o, x, w.wk), try linear(o, x, w.wv), cache.kv, p, picks));
+    const qkv = try projections(o, x, 3, .{ w.wq, w.wk, w.wv });
+    const y = try o.own(try @import("mistral5_attn.zig").attention(qkv[0], qkv[1], qkv[2], cache.kv, p, picks));
     return linear(o, y, w.wo);
 }
 
@@ -157,12 +172,7 @@ const moe_mod = @import("mistral5_moe.zig");
 pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config) !moe_mod.Result {
     const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
     const latent = try linear(o, shortcut, w.routed_expert_down_proj);
-    const y = try o.own(try moe_mod.routedLatent(latent, logits, w.router_biases, .{
-        .w1 = w.w1,
-        .w1_scale = w.w1_scale,
-        .w2 = w.w2,
-        .w2_scale = w.w2_scale,
-    }, w.routed_expert_norm, c.norm_eps, .{
+    const y = try o.own(try moe_mod.routedLatent(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, .{
         .bias_on_score = c.moe.bias_on_score,
         .routed_scale = c.moe.routed_scale,
         .top_k = c.moe.top_k,

@@ -98,7 +98,7 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
 };
 
 pub const Norm = struct { w: A, bias: A };
-pub const Weights = struct { q_input_norm: Norm, wq_b: A, wk: A, k_norm: Norm, weights_proj: A };
+pub const Weights = struct { q_input_norm: Norm, wq_b: @import("mistral5_weights.zig").DenseLin, wk: A, k_norm: Norm, weights_proj: A };
 
 fn norm(x: A, p: Norm, eps: f32) !A {
     const dims = api.getShape(x);
@@ -145,8 +145,9 @@ pub fn forwardWithEps(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int, eps:
     if (n <= topk) return null;
     const xn = try norm(x, w.q_input_norm, eps);
     defer api.free(xn);
-    const q = try mlp.linear(xn, w.wq_b);
-    defer api.free(q);
+    var ops: @import("../mlx_ops.zig").Ops = .{ .s = s };
+    defer ops.deinit();
+    const q = try @import("mistral5_forward.zig").linear(&ops, xn, w.wq_b);
     try mlp.check(q, .bfloat16, &.{ t, n_heads * 128 });
     const zero = try api.newData(&@as(i32, 0), &.{1}, .int32);
     defer api.free(zero);

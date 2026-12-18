@@ -131,7 +131,7 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_gate_logits", .source = gate_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
 };
 
-pub const Bank = struct { w1: A, w1_scale: A, w2: A, w2_scale: A };
+pub const Bank = @import("mistral5_weights.zig").Bank;
 pub const Weights = struct {
     gate: A,
     router_biases: A,
@@ -196,18 +196,22 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
     defer api.free(routes[1]);
     const ids = routes[0];
     const topk: c_int = @intCast(opts.top_k);
-    const w1_dims = api.getShape(bank.w1);
-    const use_nax = mxfp4_nax.isAvailable(@intCast(t)) and
+    if (bank == .ragged and api.size(bank.ragged.expert_h) != n_exp) return error.TensorShape;
+    const w1_dims = if (bank == .dense) api.getShape(bank.dense.w1) else &[_]c_int{};
+
+    const use_nax = bank == .dense and mxfp4_nax.isAvailable(@intCast(t)) and
         @rem(latent_dim, 64) == 0 and
         w1_dims.len == 3 and w1_dims[1] > 0 and @rem(w1_dims[1], 64) == 0;
-    const values = if (use_nax)
-        try mxfp4_nax.forwardRoutedNax(latent, ids, routes[1], bank.w1, bank.w1_scale, bank.w2, bank.w2_scale, opts.clamp_scale)
+    const values = if (bank == .ragged)
+        try lossless.forwardRagged(latent, ids, routes[1], bank.ragged, opts.clamp_scale)
+    else if (use_nax)
+        try mxfp4_nax.forwardRoutedNax(latent, ids, routes[1], bank.dense.w1, bank.dense.w1_scale, bank.dense.w2, bank.dense.w2_scale, opts.clamp_scale)
     else blk: {
         const x = try api.astype(latent, .float32);
         defer api.free(x);
-        const hidden = try project(x, bank.w1, bank.w1_scale, ids, n_exp, topk, opts.clamp_scale, true);
+        const hidden = try project(x, bank.dense.w1, bank.dense.w1_scale, ids, n_exp, topk, opts.clamp_scale, true);
         defer api.free(hidden);
-        break :blk try project(hidden, bank.w2, bank.w2_scale, ids, n_exp, topk, opts.clamp_scale, false);
+        break :blk try project(hidden, bank.dense.w2, bank.dense.w2_scale, ids, n_exp, topk, opts.clamp_scale, false);
     };
     defer api.free(values);
     if (api.getShape(values)[1] != latent_dim) return error.TensorShape;
@@ -216,7 +220,7 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
     var cfg: api.KernelConfig = .{ .grid = .{ 256, t, 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(&.{ t, latent_dim }, .bfloat16);
     try cfg.addTemplate("D", .{ .int = latent_dim });
-    try cfg.addTemplate("TOPK", .{ .int = if (use_nax) 0 else topk });
+    try cfg.addTemplate("TOPK", .{ .int = if (bank == .ragged or use_nax) 0 else topk });
     return api.launch1(try mlp.kernel(specs[2]), &.{ values, routes[1], norm, epsilon }, &cfg);
 }
 

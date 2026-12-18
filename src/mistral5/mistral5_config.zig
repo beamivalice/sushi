@@ -124,7 +124,23 @@ pub fn parseHybridPattern(a: Allocator, pattern: []const u8) !Layout {
     return .{ .layers = layers, .sublayer_to_block = map };
 }
 
+pub const DenseCodec = enum { fast6_g1, fast8 };
+pub const OutputCodec = enum { fast8, bf16 };
+pub const PackConfig = struct {
+    trunk_codec: DenseCodec = .fast6_g1,
+    output_codec: OutputCodec = .fast8,
+    embedding_codec: OutputCodec = .fast8,
+};
+
 const Params = struct {
+    sushi_mistral5_pack: ?struct {
+        format: []const u8,
+        pack_version: u32,
+        trunk_codec: DenseCodec = .fast6_g1,
+        output_codec: OutputCodec = .fast8,
+        embedding_codec: OutputCodec = .fast8,
+        expert_format: enum { mxfp4 } = .mxfp4,
+    } = null,
     dim: u32,
     n_layers: u32,
     head_dim: u32,
@@ -242,6 +258,7 @@ pub const Config = struct {
     max_pos: u32,
     clamp_scale: f32,
     unemb_fp32: bool,
+    pack: ?PackConfig = null,
     fp8_trunk: bool = false,
     quantize_attn_projections: bool = true,
     quantize_indexer_q_projection: bool = true,
@@ -280,6 +297,11 @@ pub const Config = struct {
         const parsed = try std.json.parseFromSlice(Params, a, json_bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const p = parsed.value;
+        const pack: ?PackConfig = if (p.sushi_mistral5_pack) |meta| blk: {
+            if (!std.mem.eql(u8, meta.format, "mistral5_lossless_v1") or meta.pack_version != 1)
+                return error.InvalidMistral5Pack;
+            break :blk .{ .trunk_codec = meta.trunk_codec, .output_codec = meta.output_codec, .embedding_codec = meta.embedding_codec };
+        } else null;
         const gp = p.gdp;
         const w = p.residual.wide_residual;
         const m = p.moe;
@@ -350,6 +372,7 @@ pub const Config = struct {
             .max_pos = p.max_position_embeddings,
             .clamp_scale = p.squared_relu_tanh_clamp_scale,
             .unemb_fp32 = p.unemb_logits_in_fp32,
+            .pack = pack,
             .fp8_trunk = fp8_trunk,
             .quantize_attn_projections = q_attn,
             .quantize_indexer_q_projection = q_idx,
@@ -613,4 +636,20 @@ test "mistral5 params reject mismatched counts and invalid geometry" {
     const bad_latent = try std.mem.replaceOwned(u8, a, fixture, "\"expert_latent_dim\": 768", "\"expert_latent_dim\": 770");
     defer a.free(bad_latent);
     try testing.expectError(error.InvalidMoe, Config.parseParamsJson(a, bad_latent));
+}
+
+test "mistral5 pack defaults and version gate preserve raw Nano quantization" {
+    const a = testing.allocator;
+    const raw = try Config.parseParamsJson(a, fixture);
+    try testing.expect(raw.pack == null);
+    const meta = "\"sushi_mistral5_pack\":{\"format\":\"mistral5_lossless_v1\",\"pack_version\":1},";
+    const json = "{" ++ meta ++ fixture[1..];
+    const c = try Config.parseParamsJson(a, json);
+    try testing.expectEqualDeep(PackConfig{}, c.pack.?);
+    try testing.expect(c.fp8_trunk);
+    inline for (.{ "lossless_v1", "version\":1" }, .{ "lossless_v2", "version\":2" }) |from, to| {
+        const bad = try std.mem.replaceOwned(u8, a, json, from, to);
+        defer a.free(bad);
+        try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
+    }
 }

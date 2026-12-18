@@ -597,3 +597,33 @@ retain the original dtype. Pixtral vision and adapters, routers, indexer
 `wk` and `weights_proj`, norms, convolutions, biases and vectors retain
 their source precision. Re-encoded BF16 matrices omit their paired F32
 `.qscale_weight`. Dry-run payload totals exclude headers and JSON.
+
+### Mistral 5 resident layout
+
+Without `sushi_mistral5_pack` the loader reads the raw consolidated checkpoint.
+Version 1 uses the codec metadata for eligible matrices, including narrow GDP
+outputs and the MTP head. The loader also accepts BF16 embeddings. It widens
+residual logits and GDP decay vectors to F32 and joins the Q, K and V convolution
+weights in channel order once. Preflight prices these resident slots.
+
+Each `layers.{i}.experts` or `mtp_layers.0.experts` shard ends with U32
+`expert_h[E]` and U64 `offsets[E+1]`. Offsets delimit experts in bytes from
+the start of the shard payload. For height H and latent width L, each expert
+has U8 `w1.weight[H,L/2]` and `w2.weight[L,H/2]`. A zero height becomes a
+neutral 32-row block in memory. Both projections use 16-byte units for
+resident weight offsets.
+
+For a projection with R rows and C blocks of 32 columns, U8
+`weight_scale.mode[1]` selects the inline UE8M0 decoder.
+
+| Mode | Scale payload |
+|---|---|
+| 0 | U8 `weight_scale[R,C]` |
+| 1 | U8 `.lut[4]` and `.codes[ceil(R*C/4)]` |
+| 2 | U8 `.row_base[R]` and `.codes[R,ceil(C/4)]` |
+
+Modes 1 and 2 pack four two-bit codes per byte, low bits first. Code 3
+uses U32 `.esc_idx` and U8 `.esc_val` with matching lengths. The loader
+checks exact escape coverage in increasing, unpadded expert-local order.
+Empty resident streams bind one dummy element. All offsets, padding and
+dummy elements are included in the mapped weight bill.

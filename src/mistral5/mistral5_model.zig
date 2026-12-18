@@ -186,18 +186,22 @@ pub const Model = struct {
         for (ids) |id| if (id >= self.config.vocab_size) return error.InvalidMistral5Input;
         const idx = try api.newData(ids.ptr, &.{@intCast(ids.len)}, .uint32);
         defer api.free(idx);
-        return api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(self.weights.tok_embeddings), api.core_mod.of(idx), 0));
+        const e = self.weights.tok_embeddings;
+        if (e.mode == .fast8) return @import("../fast8_dense.zig").gatherDequantRows(self.s, e.weight, e.scales, idx);
+        return api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(e.weight), api.core_mod.of(idx), 0));
     }
 
     pub fn lmHead(self: *Model, x: Arr) !Arr {
         const mlp = @import("mistral5_mlp.zig");
         const t = try mlp.rows(x, @intCast(self.config.dim));
+        const o = self.weights.output;
+        if (o.mode == .fast8) return @import("../fast8_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
         const vocab: c_int = @intCast(self.config.vocab_size);
         var cfg: api.KernelConfig = .{ .grid = .{ 32 * vocab, t, 1 }, .group = .{ 32, 1, 1 } };
         try cfg.addOutput(&.{ t, vocab }, .float32);
         try cfg.addTemplate("D", .{ .int = @intCast(self.config.dim) });
         try cfg.addTemplate("V", .{ .int = vocab });
-        return api.launch1(try mlp.kernel(@import("metallib.zig").head), &.{ x, self.weights.output }, &cfg);
+        return api.launch1(try mlp.kernel(@import("metallib.zig").head), &.{ x, o.weight }, &cfg);
     }
 
     /// At target position i, the head consumes (token[i], target_hidden[i-1]).

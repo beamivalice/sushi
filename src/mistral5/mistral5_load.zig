@@ -239,17 +239,17 @@ test "mistral5 Nano-95B and Flash-422B manifests match exact tensor counts and c
     );
 }
 
-test "mistral5 Plan handles BF16 vs FP8 trunk, vision toggle, MTP shortcut toggle, and rejects unknown/duplicate keys" {
+test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP" {
     const a = testing.allocator;
     const io = testing.io;
-    // Build a minimal valid Mistral 5 config (dim=32, 2 blocks: M- and *E, 2 experts, 1 vision layer).
+    // Build a minimal valid Mistral 5 config (dim=128, 2 blocks: M- and *E, 2 experts, 1 vision layer).
     const tiny_bf16_json =
         \\{
-        \\"dim": 32, "n_layers": 4, "head_dim": 32, "hidden_dim": 64,
+        \\"dim": 128, "n_layers": 4, "head_dim": 32, "hidden_dim": 64,
         \\"n_heads": 1, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 64,
         \\"max_position_embeddings": 128, "nope": "nope",
         \\"dsa": {"topk": 16, "n_heads": 1, "head_dim": 32, "norm_eps": 1e-6, "sharing": "off,off,full,off", "fp8_indexer": true, "fp8_kv_cache": true},
-        \\"moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 32, "num_shared_experts": 1, "expert_latent_dim": 32, "expert_latent_rms_norm": true, "shortcut_moe_pos1": true, "experts_fake_quant": "mxfp4", "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": true, "router_bias_space": "logit"},
+        \\"moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 32, "num_shared_experts": 1, "expert_latent_dim": 160, "expert_latent_rms_norm": true, "shortcut_moe_pos1": true, "experts_fake_quant": "mxfp4", "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": true, "router_bias_space": "logit"},
         \\"vision_encoder": {"image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13, "intermediate_size": 16, "num_hidden_layers": 1, "num_attention_heads": 1, "mm_projector_id": "patch_merge", "spatial_merge_size": 2, "hidden_size": 8, "num_channels": 3, "max_image_size": 28, "patch_size": 14, "rope_theta": 10000.0, "add_pre_mm_projector_layer_norm": true, "adapter_bias": false, "projector_gelu_tanh_approximate": true},
         \\"mtp": {"n_layers": 1, "depth": 3, "is_moe": true, "dsa": {"topk": 16, "n_heads": 1, "head_dim": 32, "norm_eps": 1e-6, "fp8_indexer": true, "fp8_kv_cache": false}},
         \\"hybrid_layer_pattern": "M-*E", "layer_naming_convention": "megatron",
@@ -269,6 +269,10 @@ test "mistral5 Plan handles BF16 vs FP8 trunk, vision toggle, MTP shortcut toggl
         idx: std.ArrayList(u8) = .empty,
         offset: usize = 0,
         first: bool = true,
+        live: std.ArrayList([2]usize) = .empty,
+        frame: std.ArrayList(usize) = .empty,
+        readout: usize = 0,
+        conv: [3]usize = undefined,
 
         fn emit(self: *@This(), name: []const u8, shape: []const c_int, wire: []const u8, elem: usize) !void {
             var nbytes: usize = elem;
@@ -294,20 +298,26 @@ test "mistral5 Plan handles BF16 vs FP8 trunk, vision toggle, MTP shortcut toggl
                 const tail = suffix["experts.".len..];
                 for (0..cnt) |id| {
                     const name = try std.fmt.allocPrint(self.aa, "{s}experts.{d}.{s}", .{ prefix, id, tail });
+                    if (id == 1 and std.mem.eql(u8, tail, "w1.weight_scale")) try self.frame.append(self.aa, self.offset);
+                    if (id == 1) try self.live.append(self.aa, .{ self.offset, self.offset + @as(usize, @intCast(shape[1] * shape[2])) });
                     try self.emit(name, shape[1..], "U8", 1);
                 }
                 return @import("../tensor/api.zig").none;
             }
             const name = try std.mem.concat(self.aa, u8, &.{ prefix, suffix });
+            if (std.mem.eql(u8, name, "wide_residual_readout.read_logit")) self.readout = self.offset;
+            for (schema.convNames, 0..) |key, i| {
+                if (std.mem.eql(u8, suffix, key)) self.conv[i] = self.offset;
+            }
             const wire: []const u8 = switch (kind) {
-                .bf16, .fp8 => "BF16",
+                .bf16, .widen, .fp8 => "BF16",
                 .f32, .scale => "F32",
-                .experts => unreachable,
+                else => unreachable,
             };
             const elem: usize = switch (kind) {
-                .bf16, .fp8 => 2,
+                .bf16, .widen, .fp8 => 2,
                 .f32, .scale => 4,
-                .experts => unreachable,
+                else => unreachable,
             };
             try self.emit(name, shape, wire, elem);
             return @import("../tensor/api.zig").none;
@@ -332,7 +342,16 @@ test "mistral5 Plan handles BF16 vs FP8 trunk, vision toggle, MTP shortcut toggl
     const shard = try aa.alloc(u8, 8 + w.hdr.items.len + w.offset);
     std.mem.writeInt(u64, shard[0..8], w.hdr.items.len, .little);
     @memcpy(shard[8..][0..w.hdr.items.len], w.hdr.items);
-    @memset(shard[8 + w.hdr.items.len ..], 0);
+    const payload = shard[8 + w.hdr.items.len ..];
+    @memset(payload, 0);
+    @memcpy(payload[w.readout..][0..6], std.mem.asBytes(&[_]u16{ 0x3f80, 0xc000, 0x3f00 }));
+    for (w.conv, 0..) |start, i| payload[start] = @intCast(i + 1);
+    for (w.live.items) |span| @memset(payload[span[0]..span[1]], 0x11);
+    // Five scales per row force byte padding in mode 2. The outlier is an escape.
+    for (w.frame.items) |start| {
+        for (0..32) |row| @memset(payload[start + row * 5 ..][0..5], @intCast(100 + row));
+        payload[start + 9] = 150;
+    }
     try tmp.dir.writeFile(io, .{ .sub_path = "s.safetensors", .data = shard });
 
     var src = try store.Source.open(io, a, tmp.dir);
@@ -350,4 +369,45 @@ test "mistral5 Plan handles BF16 vs FP8 trunk, vision toggle, MTP shortcut toggl
     c_no_mtp.mtp = null;
     const plan_no_mtp = try store.Plan.init(&src, &c_no_mtp, false);
     try testing.expect(plan_no_mtp.outputs.items.len < plan_no_vis.outputs.items.len);
+
+    const packer = @import("../encoder/mistral5_lossless_pack.zig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = tiny_bf16_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = "{}" });
+    for ([_]packer.DenseCodec{ .fast6_g1, .fast8 }) |codec| {
+        var dest = testing.tmpDir(.{});
+        defer dest.cleanup();
+        const stats = try packer.convert(a, io, tmp.dir, dest.dir, .{ .trunk_codec = codec, .output_codec = if (codec == .fast8) .bf16 else .fast8, .workers = 1 });
+        for (stats.scale_modes) |count| try testing.expect(count > 0);
+        const params = try dest.dir.readFileAlloc(io, "params.json", aa, .limited(1 << 20));
+        const config = try Config.parseParamsJson(a, params);
+        var converted = try store.Source.open(io, a, dest.dir);
+        defer converted.deinit();
+        var plan = try store.Plan.init(&converted, &config, true);
+        try testing.expectEqual(converted.entries.count(), plan.consumed);
+        var storage = @import("../model_weights.zig").WeightArena.init(a);
+        defer storage.deinit();
+        try plan.fill(a, &storage);
+        var mapped: usize = 0;
+        for (storage.slabs.items) |slab| mapped += slab.region.?.len;
+        try testing.expectEqual(mapped, try plan.residentBytes());
+        var data: std.StringHashMapUnmanaged([]align(4) const u8) = .empty;
+        for (plan.outputs.items) |out| {
+            try testing.expect(out.size > 0);
+            try data.putNoClobber(aa, out.name, @alignCast(storage.sliceBytes(out.slot, out.size)));
+        }
+        try testing.expectEqualSlices(f32, &.{ 1, -2, 0.5 }, std.mem.bytesAsSlice(f32, data.get("wide_residual_readout.read_logit").?));
+        const conv = data.get("layers.0.attention.conv").?;
+        for (0..3) |i| try testing.expectEqual(i + 1, conv[i * 32 * 4 * 2]);
+        const prefix = "layers.2.experts.";
+        try testing.expectEqualSlices(u32, &.{ 32, 32 }, std.mem.bytesAsSlice(u32, data.get(prefix ++ "expert_h").?));
+        try testing.expectEqualSlices(u32, &.{ 0, 160 }, std.mem.bytesAsSlice(u32, data.get(prefix ++ "w1_offs16").?));
+        const one = data.get(prefix ++ "w1_data").?;
+        try testing.expect(std.mem.allEqual(u8, one[0..2560], 0));
+        try testing.expect(std.mem.allEqual(u8, one[2560..], 0x11));
+        try testing.expectEqualSlices(u8, &.{ 0, 2 }, data.get(prefix ++ "ws1.scale_mode").?);
+        try testing.expectEqualSlices(u8, &.{ 0, 1 }, data.get(prefix ++ "ws2.scale_mode").?);
+        try testing.expectEqualSlices(u32, &.{ 0, 0, 1 }, std.mem.bytesAsSlice(u32, data.get(prefix ++ "ws1.esc_off").?));
+        try testing.expectEqualSlices(u32, &.{9}, std.mem.bytesAsSlice(u32, data.get(prefix ++ "ws1.esc_idx").?));
+        try testing.expectEqualSlices(u8, &.{150}, data.get(prefix ++ "ws1.esc_val").?);
+    }
 }

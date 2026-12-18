@@ -20,6 +20,7 @@ const Piece = struct {
     fd: std.c.fd_t,
     offset: u64,
     entry: st.HeaderEntry,
+    padding: usize = 0,
     fn read(self: Piece, dst: []u8) ReadOp {
         std.debug.assert(dst.len == self.entry.nbytes);
         return .{ .fd = self.fd, .offset = self.offset, .dst = dst };
@@ -92,6 +93,12 @@ pub const Source = struct {
         const dt = part.entry.wire_dtype;
         const valid = switch (kind) {
             .bf16 => dt == .bf16,
+            .widen => dt == .bf16 or dt == .f32,
+            .i8 => dt == .i8,
+            .i32 => dt == .i32,
+            .f16 => dt == .f16,
+            .u32 => dt == .u32,
+            .u8 => dt == .u8,
             .f32 => dt == .f32,
             .experts => dt == .u8 or dt == .f8_e8m0,
             .fp8 => dt == .bf16 or dt == .f8_e4m3,
@@ -116,8 +123,14 @@ pub const Source = struct {
 };
 
 pub fn enqueue(parts: []const Piece, dst: []u8, ops: []ReadOp) void {
-    const stride = @divExact(dst.len, parts.len);
-    for (parts, ops, 0..) |part, *op, id| op.* = part.read(dst[id * stride ..][0..stride]);
+    var pos: usize = 0;
+    for (parts, ops) |part, *op| {
+        const end = pos + part.entry.nbytes;
+        op.* = part.read(dst[pos..end]);
+        pos = end + part.padding;
+        if (part.padding != 0) @memset(dst[end..pos], if (std.mem.endsWith(u8, part.entry.key, ".weight_scale")) 127 else 0);
+    }
+    std.debug.assert(pos == dst.len);
 }
 pub fn readBatch(allocator: Allocator, ops: []const ReadOp) !void {
     var pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
@@ -129,7 +142,8 @@ const Output = struct {
     name: []const u8,
     shape: []const c_int,
     kind: schema.Kind,
-    parts: []const Piece,
+    parts: []const Piece = &.{},
+    initial: []const u8 = &.{},
     size: usize,
     slot: mw.WeightArena.Slot = undefined,
 
@@ -142,6 +156,23 @@ pub const Plan = struct {
     src: *Source,
     outputs: std.ArrayList(Output) = .empty,
     consumed: usize = 0,
+    checks: std.ArrayList(ScaleCheck) = .empty,
+
+    pub fn conv(self: *Plan, p: []const u8, rows: [3]c_int, k: c_int) !api.Arr {
+        const a = self.src.arena.allocator();
+        const parts = try a.alloc(Piece, 3);
+        for (schema.convNames, rows, parts) |name, n, *part|
+            part.* = try self.src.piece(try std.mem.concat(a, u8, &.{ p, name }), &.{ n, k }, .bf16);
+        const shape = try a.dupe(c_int, &.{ try schema.convRows(rows), k });
+        try self.outputs.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, "attention.conv" }), .shape = shape, .kind = .bf16, .parts = parts, .size = try checkedBytes(shape, 2) });
+        self.consumed += 3;
+        return api.none;
+    }
+
+    pub fn bank(self: *Plan, p: []const u8, m: @import("mistral5_config.zig").MoeConfig) !@import("mistral5_lossless_kernels.zig").RaggedBank {
+        try planBank(self, p, m);
+        return undefined;
+    }
 
     pub fn get(self: *Plan, prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
         const a = self.src.arena.allocator();
@@ -155,8 +186,8 @@ pub const Plan = struct {
             break :blk single;
         };
         const elem: usize = switch (kind) {
-            .bf16 => 2,
-            .f32 => 4,
+            .bf16, .f16 => 2,
+            .f32, .widen, .i32, .u32 => 4,
             else => 1,
         };
         const size = try checkedBytes(shape, elem);
@@ -221,13 +252,11 @@ pub const Plan = struct {
         }
     }
 
-    pub fn load(self: *Plan, allocator: Allocator) !mw.Weights {
-        var arena = mw.WeightArena.init(allocator);
-        defer arena.deinit();
+    pub fn fill(self: *Plan, allocator: Allocator, arena: *mw.WeightArena) !void {
         for (self.outputs.items) |*out| out.slot = try arena.reserve(out.size);
         try arena.allocateRegions();
         for (self.src.files.items) |file| expert_io.applyReadHints(file.handle, .{ .readahead_off = false });
-        try self.convert(&arena, allocator);
+        try self.convert(arena, allocator);
         var total_ops: usize = 0;
         for (self.outputs.items) |out| {
             if (out.kind == .scale or (out.kind == .fp8 and out.parts[0].entry.wire_dtype == .bf16)) continue;
@@ -238,10 +267,27 @@ pub const Plan = struct {
         var count: usize = 0;
         for (self.outputs.items) |out| {
             if (out.kind == .scale or (out.kind == .fp8 and out.parts[0].entry.wire_dtype == .bf16)) continue;
-            enqueue(out.parts, out.bytes(&arena), ops[count..][0..out.parts.len]);
+            const dst = out.bytes(arena);
+            if (out.parts.len == 0) {
+                if (out.initial.len != 0) @memcpy(dst, out.initial) else @memset(dst, 0);
+                continue;
+            }
+            if (out.kind == .widen and out.parts[0].entry.wire_dtype == .bf16) {
+                enqueue(out.parts, dst[0 .. dst.len / 2], ops[count..][0..1]);
+            } else enqueue(out.parts, dst, ops[count..][0..out.parts.len]);
             count += out.parts.len;
         }
         if (count > 0) try readBatch(allocator, ops[0..count]);
+        for (self.outputs.items) |out| {
+            if (out.kind == .widen and out.parts[0].entry.wire_dtype == .bf16) widen(out.bytes(arena));
+        }
+        for (self.checks.items) |check| try check.validate(self.outputs.items, arena);
+    }
+
+    pub fn load(self: *Plan, allocator: Allocator) !mw.Weights {
+        var arena = mw.WeightArena.init(allocator);
+        defer arena.deinit();
+        try self.fill(allocator, &arena);
         try arena.commitToEngine();
         var weights = mw.Weights.init(allocator);
         errdefer weights.deinit();
@@ -337,4 +383,220 @@ pub fn dequantize(codes: []const u8, scales: []const u8, output: []u16) !void {
         const bits: u32 = @bitCast(value * scale);
         out.* = (@as(u16, code & 128) << 8) | @as(u16, @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16));
     }
+}
+
+fn widen(bytes: []u8) void {
+    // Expand backwards so the source and destination share one arena slot.
+    const src = std.mem.bytesAsSlice(u16, bytes);
+    const dst = std.mem.bytesAsSlice(u32, bytes);
+    var i = dst.len;
+    while (i > 0) {
+        i -= 1;
+        dst[i] = @as(u32, src[i]) << 16;
+    }
+}
+
+const Payload = struct {
+    parts: std.ArrayList(Piece) = .empty,
+    bytes: usize = 0,
+
+    fn append(self: *Payload, a: Allocator, part: Piece, padding: usize) !void {
+        var item = part;
+        item.padding = padding;
+        try self.parts.append(a, item);
+        self.bytes += part.entry.nbytes + padding;
+    }
+};
+
+const ScaleCheck = struct {
+    codes: usize,
+    indices: usize,
+    start: usize,
+    first: usize,
+    count: usize,
+    rows: usize,
+    cols: usize,
+    frame: bool,
+
+    fn validate(self: ScaleCheck, outputs: []const Output, arena: *const mw.WeightArena) !void {
+        const data = outputs[self.codes].bytes(arena)[self.start..];
+        const idx = std.mem.bytesAsSlice(u32, outputs[self.indices].bytes(arena))[self.first..][0..self.count];
+        const stride = if (self.frame) std.mem.alignForward(usize, self.cols, 4) else self.cols;
+        // Scan 32 codes at a time. Only escape lanes need a row/column lookup.
+        const bytes = (self.rows * stride + 3) / 4;
+        var pos: usize = 0;
+        var found: usize = 0;
+        while (pos < bytes) : (pos += 8) {
+            const word = if (bytes - pos >= 8) std.mem.readInt(u64, data[pos..][0..8], .little) else std.mem.readVarInt(u64, data[pos..bytes], .little);
+            var mask = word & (word >> 1) & 0x5555555555555555;
+            while (mask != 0) : (mask &= mask - 1) {
+                const j = pos * 4 + @ctz(mask) / 2;
+                const col = j % stride;
+                if (col >= self.cols or j >= self.rows * stride) continue;
+                if (found == idx.len or idx[found] != (j / stride) * self.cols + col) return error.InvalidScale;
+                found += 1;
+            }
+        }
+        if (found != idx.len) return error.InvalidScale;
+    }
+};
+
+const BankPlan = struct {
+    plan: *Plan,
+    a: Allocator,
+    prefix: []const u8,
+    fd: std.c.fd_t,
+    cursor: u64 = 0,
+
+    fn take(self: *BankPlan, key: []const u8, dt: st.WireDtype, shape: []const c_int) !Piece {
+        const part = self.plan.src.entries.get(key) orelse return error.MissingWeight;
+        if (part.entry.wire_dtype != dt) return error.InvalidWeightDtype;
+        if (!std.mem.eql(c_int, part.entry.shape, shape)) return error.InvalidWeightShape;
+        if (part.fd != self.fd or part.entry.offset != self.cursor) return error.InvalidExpertOffset;
+        self.cursor += part.entry.nbytes;
+        self.plan.consumed += 1;
+        return part;
+    }
+
+    fn add(self: *BankPlan, name: []const u8, kind: schema.Kind, shape: []const c_int, data: []const u8, parts: []const Piece) !usize {
+        const i = self.plan.outputs.items.len;
+        const size = try checkedBytes(shape, if (kind == .u32) 4 else 1);
+        const dims = try self.a.dupe(c_int, shape);
+        try self.plan.outputs.append(self.a, .{
+            .name = try std.mem.concat(self.a, u8, &.{ self.prefix, name }),
+            .kind = kind,
+            .shape = dims,
+            .size = size,
+            .initial = data,
+            .parts = parts,
+        });
+        return i;
+    }
+
+    fn vector(self: *BankPlan, name: []const u8, values: []const u32) !void {
+        _ = try self.add(name, .u32, &.{@intCast(values.len)}, std.mem.sliceAsBytes(values), &.{});
+    }
+
+    fn stream(self: *BankPlan, name: []const u8, payload: Payload, kind: schema.Kind) !usize {
+        const elems = if (kind == .u32) payload.bytes / 4 else payload.bytes;
+        return self.add(name, kind, &.{@intCast(@max(1, elems))}, &.{}, if (elems == 0) &.{} else payload.parts.items);
+    }
+};
+
+const Projection = struct {
+    weights: Payload = .{},
+    raw: Payload = .{},
+    codes: Payload = .{},
+    bases: Payload = .{},
+    indices: Payload = .{},
+    values: Payload = .{},
+    modes: []u8,
+    lut: []u8,
+    w_off: []u32,
+    s_off: []u32,
+    row_off: []u32,
+    esc_off: []u32,
+    checks: std.ArrayList(ScaleCheck) = .empty,
+
+    fn init(a: Allocator, e: usize) !Projection {
+        const lut = try a.alloc(u8, e * 4);
+        @memset(lut, 0);
+        return .{ .modes = try a.alloc(u8, e), .lut = lut, .w_off = try a.alloc(u32, e), .s_off = try a.alloc(u32, e), .row_off = try a.alloc(u32, e), .esc_off = try a.alloc(u32, e + 1) };
+    }
+
+    fn expert(self: *Projection, b: *BankPlan, id: usize, which: usize, n: usize, k: usize) !void {
+        var buf: [192]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "{s}{d}.w{d}.weight", .{ b.prefix, id, which });
+        const weight = try b.take(key, .u8, &.{ @intCast(n), @intCast(k / 2) });
+        self.w_off[id] = @intCast(@divExact(self.weights.bytes, 16));
+        const empty = n == 0 or k == 0;
+        const neutral = if (empty) @max(n, k) else 0;
+        try self.weights.append(b.a, weight, neutral * 16);
+        const s = try std.mem.concat(b.a, u8, &.{ key, "_scale" });
+        const mode = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".mode" }), .u8, &.{1});
+        try readExact(mode.fd, self.modes[id..][0..1], mode.offset);
+        const cols = k / 32;
+        const shape = [2]c_int{ @intCast(n), @intCast(cols) };
+        self.row_off[id] = @intCast(self.bases.bytes);
+        self.esc_off[id] = @intCast(self.values.bytes);
+        if (self.modes[id] == 0) {
+            self.s_off[id] = @intCast(self.raw.bytes);
+            try self.raw.append(b.a, try b.take(s, .u8, &shape), neutral);
+            return;
+        }
+        if (empty or self.modes[id] > 2) return error.InvalidScale;
+        const frame = self.modes[id] == 2;
+        self.s_off[id] = @intCast(self.codes.bytes);
+        if (frame) {
+            try self.bases.append(b.a, try b.take(try std.mem.concat(b.a, u8, &.{ s, ".row_base" }), .u8, &.{shape[0]}), 0);
+        } else {
+            const lut = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".lut" }), .u8, &.{4});
+            try readExact(lut.fd, self.lut[id * 4 ..][0..4], lut.offset);
+        }
+        const codes = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".codes" }), .u8, if (frame) &.{ shape[0], @intCast((cols + 3) / 4) } else &.{@intCast((n * cols + 3) / 4)});
+        const idx_key = try std.mem.concat(b.a, u8, &.{ s, ".esc_idx" });
+        const idx = b.plan.src.entries.get(idx_key) orelse return error.MissingWeight;
+        const count = idx.entry.nbytes / 4;
+        if (count > n * cols) return error.InvalidScale;
+        const esc_shape = [1]c_int{@intCast(count)};
+        try self.checks.append(b.a, .{ .codes = undefined, .indices = undefined, .start = self.codes.bytes, .first = self.values.bytes, .count = count, .rows = n, .cols = cols, .frame = frame });
+        try self.codes.append(b.a, codes, 0);
+        try self.indices.append(b.a, try b.take(idx_key, .u32, &esc_shape), 0);
+        try self.values.append(b.a, try b.take(try std.mem.concat(b.a, u8, &.{ s, ".esc_val" }), .u8, &esc_shape), 0);
+    }
+
+    fn finish(self: *Projection, b: *BankPlan, comptime num: []const u8, l: usize) !void {
+        const w = "w" ++ num;
+        const s = "ws" ++ num;
+        const e: c_int = @intCast(self.modes.len);
+        self.esc_off[self.modes.len] = @intCast(self.values.bytes);
+        _ = try b.add(w ++ "_data", .u8, &.{ @intCast(@divExact(self.weights.bytes, l / 2)), @intCast(l / 2) }, &.{}, self.weights.parts.items);
+        try b.vector(w ++ "_offs16", self.w_off);
+        try b.vector(s ++ "_offs", self.s_off);
+        _ = try b.add(s ++ ".scale_mode", .u8, &.{e}, self.modes, &.{});
+        _ = try b.add(s ++ ".lut", .u8, &.{ e, 4 }, self.lut, &.{});
+        try b.vector(s ++ ".row_off", self.row_off);
+        try b.vector(s ++ ".esc_off", self.esc_off);
+        _ = try b.stream(s ++ ".raw", self.raw, .u8);
+        _ = try b.stream(s ++ ".row_base", self.bases, .u8);
+        const codes = try b.stream(s ++ ".codes", self.codes, .u8);
+        const indices = try b.stream(s ++ ".esc_idx", self.indices, .u32);
+        _ = try b.stream(s ++ ".esc_val", self.values, .u8);
+        for (self.checks.items) |*check| {
+            check.codes = codes;
+            check.indices = indices;
+        }
+        try b.plan.checks.appendSlice(b.a, self.checks.items);
+    }
+};
+
+fn planBank(plan: *Plan, p: []const u8, m: @import("mistral5_config.zig").MoeConfig) !void {
+    const a = plan.src.arena.allocator();
+    const e: usize = m.num_experts;
+    const l: usize = m.latent_dim;
+    if (e == 0 or e > 512 or l == 0 or l > 2048 or l % 32 != 0 or m.top_k > 16) return error.InvalidGeometry;
+    const prefix = try std.mem.concat(a, u8, &.{ p, "experts." });
+    const h_key = try std.mem.concat(a, u8, &.{ prefix, "expert_h" });
+    const h_part = try plan.src.piece(h_key, &.{@intCast(e)}, .u32);
+    const heights = try a.alloc(u32, e);
+    try readExact(h_part.fd, std.mem.sliceAsBytes(heights), h_part.offset);
+    var b = BankPlan{ .plan = plan, .a = a, .prefix = prefix, .fd = h_part.fd, .cursor = h_part.entry.offset };
+    _ = try b.take(h_key, .u32, &.{@intCast(e)});
+    const off = try b.take(try std.mem.concat(a, u8, &.{ prefix, "offsets" }), .u64, &.{@intCast(e + 1)});
+    const offsets = try a.alloc(u64, e + 1);
+    try readExact(off.fd, std.mem.sliceAsBytes(offsets), off.offset);
+    var one = try Projection.init(a, e);
+    var two = try Projection.init(a, e);
+    b.cursor = 0;
+    for (heights, 0..) |*h, id| {
+        if (h.* > 7168 or h.* > m.expert_hidden_dim or h.* % 32 != 0) return error.InvalidWeightShape;
+        if (b.cursor != offsets[id]) return error.InvalidExpertOffset;
+        try one.expert(&b, id, 1, h.*, l);
+        try two.expert(&b, id, 2, l, h.*);
+        h.* = @max(32, h.*);
+    }
+    if (b.cursor != offsets[e] or b.cursor != h_part.entry.offset) return error.InvalidExpertOffset;
+    try b.vector("expert_h", heights);
+    try one.finish(&b, "1", l);
+    try two.finish(&b, "2", l);
 }

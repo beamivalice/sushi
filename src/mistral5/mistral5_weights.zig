@@ -9,8 +9,8 @@ const Weights = @import("../model_weights.zig").Weights;
 
 pub const DenseLin = struct {
     weight: Arr,
-    /// Null for BF16. Otherwise weight holds E4M3fn bytes and each exponent covers 32 columns.
-    qscale_weight: ?Arr = null,
+    mode: enum { bf16, mxfp8, fast8, fast6_g1 } = .bf16,
+    scales: Arr = api.none,
 };
 pub const WideConnW = struct { read_logit: Arr, write_logit: Arr, retention_logit: Arr };
 pub const GdpW = struct {
@@ -21,9 +21,7 @@ pub const GdpW = struct {
     wo_gate: DenseLin,
     w_beta: DenseLin,
     w_decay: DenseLin,
-    q_conv1d: Arr,
-    k_conv1d: Arr,
-    v_conv1d: Arr,
+    conv: Arr,
     o_norm: Arr,
     A_log: Arr,
     dt_bias: Arr,
@@ -48,11 +46,12 @@ pub const LatentMoeW = struct {
     routed_expert_norm: Arr,
     routed_expert_up_proj: DenseLin,
     shared_experts: DenseMlpW,
-    /// Expert-major U8 [E,N,K/2] and [E,N,K/32], preserving checkpoint nibble order.
-    w1: Arr,
-    w1_scale: Arr,
-    w2: Arr,
-    w2_scale: Arr,
+    bank: Bank,
+};
+const ragged = @import("mistral5_lossless_kernels.zig");
+pub const Bank = union(enum) {
+    dense: struct { w1: Arr, w1_scale: Arr, w2: Arr, w2_scale: Arr },
+    ragged: ragged.RaggedBank,
 };
 pub const BlockW = struct {
     attention_connection: WideConnW,
@@ -74,8 +73,8 @@ pub const MtpW = struct {
 };
 
 pub const ModelWeights = struct {
-    tok_embeddings: Arr,
-    output: Arr,
+    tok_embeddings: DenseLin,
+    output: DenseLin,
     norm: Arr,
     read_logit: Arr,
     blocks: []BlockW,
@@ -99,16 +98,51 @@ pub const Kind = enum {
     fp8,
     scale,
     experts,
+    widen,
+    i8,
+    i32,
+    f16,
+    u32,
+    u8,
     pub fn dtype(self: Kind) api.Dtype {
         return switch (self) {
             .bf16 => .bfloat16,
-            .f32 => .float32,
+            .f32, .widen => .float32,
+            .i8 => .int8,
+            .i32 => .int32,
+            .f16 => .float16,
+            .u32 => .uint32,
             else => .uint8,
         };
     }
 };
 const Reader = struct {
     weights: *const Weights,
+    fn conv(self: *Reader, p: []const u8, rows: [3]c_int, k: c_int) !Arr {
+        return self.get(p, "attention.conv", &.{ try convRows(rows), k }, .bf16);
+    }
+
+    fn field(self: *Reader, p: []const u8, suffix: []const u8) !Arr {
+        var buf: [192]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{s}experts.{s}", .{ p, suffix });
+        return self.weights.get(name) orelse error.MissingWeight;
+    }
+
+    fn bank(self: *Reader, p: []const u8, m: cfg.MoeConfig) !ragged.RaggedBank {
+        var result: ragged.RaggedBank = undefined;
+        inline for (std.meta.fields(ragged.RaggedBank)) |f| {
+            if (f.type == Arr) @field(result, f.name) = try self.field(p, f.name);
+            if (f.type == ragged.Scales) {
+                inline for (std.meta.fields(ragged.Scales)) |sf|
+                    @field(@field(result, f.name), sf.name) = try self.field(p, f.name ++ "." ++ sf.name);
+            }
+        }
+        const heights = try api.data(u32, result.expert_h);
+        if (heights.len != m.num_experts) return error.InvalidWeightShape;
+        result.max_h = @intCast(std.mem.max(u32, heights));
+        return result;
+    }
+
     fn get(self: *Reader, prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: Kind) !Arr {
         var buf: [192]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, suffix });
@@ -145,10 +179,10 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
     var result = ModelWeights{
         .blocks = blocks,
         .has_vision = has_vision,
-        .tok_embeddings = try r.get("", "tok_embeddings.weight", &.{ vocab, dim }, .bf16),
-        .output = try r.get("", "output.weight", &.{ vocab, dim }, .bf16),
+        .tok_embeddings = try linear(r, "", "tok_embeddings", vocab, dim, false, config.pack),
+        .output = try linear(r, "", "output", vocab, dim, false, config.pack),
         .norm = try r.get("", "norm.weight", &.{dim}, .bf16),
-        .read_logit = try r.get("", "wide_residual_readout.read_logit", &.{streams}, .bf16),
+        .read_logit = try r.get("", "wide_residual_readout.read_logit", &.{streams}, .widen),
     };
     for (layers, 0..) |layer, i| {
         if (layer.mixer_sublayer >= sub_map.len or sub_map[layer.mixer_sublayer] != i) return error.InvalidSublayer;
@@ -172,13 +206,13 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
         b.ffn = if (layer.ffn == .moe)
             .{ .moe = try moe(r, f, config, false, config.moe.shortcut_moe) }
         else
-            .{ .dense = try mlp(r, f, "ffn.ffn", dim, hidden_dim, config.fp8_trunk) };
+            .{ .dense = try mlp(r, f, "ffn.ffn", dim, hidden_dim, config.fp8_trunk, config.pack) };
     }
     if (config.mtp) |head| {
         const p = "mtp_layers.0.";
         const dim2 = try mulDim(config.dim, 2);
         result.mtp = .{
-            .linear = try linear(r, "", "mtp_linear", dim, dim2, config.fp8_trunk),
+            .linear = try linear(r, "", "mtp_linear", dim, dim2, config.fp8_trunk, config.pack),
             .norm = try r.get("", "mtp_norm.weight", &.{dim}, .bf16),
             .norm_e = try r.get("", "mtp_norm_e.weight", &.{dim}, .bf16),
             .norm_h = try r.get("", "mtp_norm_h.weight", &.{dim}, .bf16),
@@ -228,17 +262,43 @@ pub fn describeVision(config: *const Config, r: anytype) !void {
 
 fn conn(r: anytype, p: []const u8, comptime branch: []const u8, streams: c_int) !WideConnW {
     return .{
-        .read_logit = try r.get(p, branch ++ "_connection.reader.read_logit", &.{streams}, .bf16),
-        .write_logit = try r.get(p, branch ++ "_connection.writer.write_logit", &.{streams}, .bf16),
-        .retention_logit = try r.get(p, branch ++ "_connection.writer.discount.retention_logit", &.{streams}, .bf16),
+        .read_logit = try r.get(p, branch ++ "_connection.reader.read_logit", &.{streams}, .widen),
+        .write_logit = try r.get(p, branch ++ "_connection.writer.write_logit", &.{streams}, .widen),
+        .retention_logit = try r.get(p, branch ++ "_connection.writer.discount.retention_logit", &.{streams}, .widen),
     };
 }
-fn linear(r: anytype, p: []const u8, comptime name: []const u8, n: c_int, k: c_int, scaled: bool) !DenseLin {
-    const scale = if (scaled) try r.get(p, name ++ ".qscale_weight", &.{ n, try divDim(k, 32) }, .scale) else null;
-    return .{
-        .qscale_weight = scale,
-        .weight = try r.get(p, name ++ ".weight", &.{ n, k }, if (scaled) .fp8 else .bf16),
+fn linear(r: anytype, p: []const u8, comptime name: []const u8, n: c_int, k: c_int, scaled: bool, pack: ?cfg.PackConfig) !DenseLin {
+    const exact = comptime std.mem.eql(u8, name, "gate") or std.mem.eql(u8, name, "attention.indexer.wk") or std.mem.eql(u8, name, "attention.indexer.weights_proj");
+    if (pack != null and !exact and @rem(k, 128) == 0) {
+        const meta = pack.?;
+        const codec: ?cfg.DenseCodec = if (comptime std.mem.eql(u8, name, "output"))
+            (if (meta.output_codec == .fast8) .fast8 else null)
+        else if (comptime std.mem.eql(u8, name, "tok_embeddings"))
+            (if (meta.embedding_codec == .fast8) .fast8 else null)
+        else
+            meta.trunk_codec;
+        if (codec) |mode| return switch (mode) {
+            .fast8 => .{ .mode = .fast8, .weight = try r.get(p, name ++ ".weight", &.{ n, k }, .i8), .scales = try r.get(p, name ++ ".scales", &.{ @divExact(k, 128), n }, .f16) },
+            .fast6_g1 => .{ .mode = .fast6_g1, .weight = try r.get(p, name ++ ".weight", &.{ n, @intCast(@import("../fast6_g1_tables.zig").wordsForK(@intCast(k))) }, .i32), .scales = try r.get(p, name ++ ".scales", &.{ 1, n }, .f32) },
+        };
+    }
+    if (scaled) return .{
+        .mode = .mxfp8,
+        .scales = try r.get(p, name ++ ".qscale_weight", &.{ n, try divDim(k, 32) }, .scale),
+        .weight = try r.get(p, name ++ ".weight", &.{ n, k }, .fp8),
     };
+    return .{ .weight = try r.get(p, name ++ ".weight", &.{ n, k }, .bf16) };
+}
+
+pub fn convRows(rows: [3]c_int) !c_int {
+    return dimCast(@as(u64, @intCast(rows[0])) + @as(u64, @intCast(rows[1])) + @as(u64, @intCast(rows[2])));
+}
+
+pub const convNames = [_][]const u8{ "attention.q_conv1d.weight", "attention.k_conv1d.weight", "attention.v_conv1d.weight" };
+fn convolution(r: anytype, p: []const u8, rows: [3]c_int, k: c_int) !Arr {
+    if (@hasDecl(@TypeOf(r.*), "conv")) return r.conv(p, rows, k);
+    for (convNames, rows) |name, n| _ = try r.get(p, name, &.{ n, k }, .bf16);
+    return api.none;
 }
 fn gdp(r: anytype, p: []const u8, config: *const Config) !GdpW {
     const g = config.gdp;
@@ -251,19 +311,17 @@ fn gdp(r: anytype, p: []const u8, config: *const Config) !GdpW {
     const decay_dim = try dimCast(g.n_v_heads);
     const conv_k = try dimCast(g.conv_kernel_size);
     return .{
-        .wq = try linear(r, p, "attention.wq", qk_dim, dim, false),
-        .wk = try linear(r, p, "attention.wk", k_dim, dim, false),
-        .wv = try linear(r, p, "attention.wv", v_proj_dim, dim, false),
-        .wo = try linear(r, p, "attention.wo", dim, v_dim, false),
-        .wo_gate = try linear(r, p, "attention.wo_gate", v_dim, dim, false),
-        .w_beta = try linear(r, p, "attention.w_beta", beta_dim, dim, false),
-        .w_decay = try linear(r, p, "attention.w_decay", decay_dim, dim, false),
-        .q_conv1d = try r.get(p, "attention.q_conv1d.weight", &.{ qk_dim, conv_k }, .bf16),
-        .k_conv1d = try r.get(p, "attention.k_conv1d.weight", &.{ k_dim, conv_k }, .bf16),
-        .v_conv1d = try r.get(p, "attention.v_conv1d.weight", &.{ v_proj_dim, conv_k }, .bf16),
+        .wq = try linear(r, p, "attention.wq", qk_dim, dim, false, config.pack),
+        .wk = try linear(r, p, "attention.wk", k_dim, dim, false, config.pack),
+        .wv = try linear(r, p, "attention.wv", v_proj_dim, dim, false, config.pack),
+        .wo = try linear(r, p, "attention.wo", dim, v_dim, false, config.pack),
+        .wo_gate = try linear(r, p, "attention.wo_gate", v_dim, dim, false, config.pack),
+        .w_beta = try linear(r, p, "attention.w_beta", beta_dim, dim, false, config.pack),
+        .w_decay = try linear(r, p, "attention.w_decay", decay_dim, dim, false, config.pack),
+        .conv = try convolution(r, p, .{ qk_dim, k_dim, v_proj_dim }, conv_k),
         .o_norm = try r.get(p, "attention.o_norm.weight", &.{v_dim}, .bf16),
-        .A_log = try r.get(p, "attention.decay.A_log", &.{decay_dim}, .bf16),
-        .dt_bias = try r.get(p, "attention.decay.dt_bias", &.{decay_dim}, .bf16),
+        .A_log = try r.get(p, "attention.decay.A_log", &.{decay_dim}, .widen),
+        .dt_bias = try r.get(p, "attention.decay.dt_bias", &.{decay_dim}, .widen),
     };
 }
 fn dsa(r: anytype, p: []const u8, config: *const Config, d: DsaConfig) !DsaW {
@@ -276,14 +334,14 @@ fn dsa(r: anytype, p: []const u8, config: *const Config, d: DsaConfig) !DsaW {
     const scaled_attn = config.fp8_trunk and config.quantize_attn_projections;
     const scaled_idx_q = config.fp8_trunk and config.quantize_indexer_q_projection;
     return .{
-        .wq = try linear(r, p, "attention.wq", q_dim, dim, scaled_attn),
-        .wk = try linear(r, p, "attention.wk", kv_dim, dim, scaled_attn),
-        .wv = try linear(r, p, "attention.wv", kv_dim, dim, scaled_attn),
-        .wo = try linear(r, p, "attention.wo", dim, q_dim, scaled_attn),
+        .wq = try linear(r, p, "attention.wq", q_dim, dim, scaled_attn, config.pack),
+        .wk = try linear(r, p, "attention.wk", kv_dim, dim, scaled_attn, config.pack),
+        .wv = try linear(r, p, "attention.wv", kv_dim, dim, scaled_attn, config.pack),
+        .wo = try linear(r, p, "attention.wo", dim, q_dim, scaled_attn, config.pack),
         .indexer = .{
-            .wq_b = try linear(r, p, "attention.indexer.wq_b", idx_q_dim, dim, scaled_idx_q),
-            .wk = try linear(r, p, "attention.indexer.wk", idx_k_dim, dim, false),
-            .weights_proj = try linear(r, p, "attention.indexer.weights_proj", idx_heads, dim, false),
+            .wq_b = try linear(r, p, "attention.indexer.wq_b", idx_q_dim, dim, scaled_idx_q, config.pack),
+            .wk = try linear(r, p, "attention.indexer.wk", idx_k_dim, dim, false, config.pack),
+            .weights_proj = try linear(r, p, "attention.indexer.weights_proj", idx_heads, dim, false, config.pack),
             .k_norm = try r.get(p, "attention.indexer.k_norm.weight", &.{idx_k_dim}, .bf16),
             .k_norm_bias = try r.get(p, "attention.indexer.k_norm.bias", &.{idx_k_dim}, .bf16),
             .q_input_norm = try r.get(p, "attention.indexer.q_input_norm.weight", &.{dim}, .bf16),
@@ -291,10 +349,10 @@ fn dsa(r: anytype, p: []const u8, config: *const Config, d: DsaConfig) !DsaW {
         },
     };
 }
-fn mlp(r: anytype, p: []const u8, comptime name: []const u8, dim: c_int, n: c_int, scaled: bool) !DenseMlpW {
+fn mlp(r: anytype, p: []const u8, comptime name: []const u8, dim: c_int, n: c_int, scaled: bool, pack: ?cfg.PackConfig) !DenseMlpW {
     return .{
-        .w1 = try linear(r, p, name ++ ".w1", n, dim, scaled),
-        .w2 = try linear(r, p, name ++ ".w2", dim, n, scaled),
+        .w1 = try linear(r, p, name ++ ".w1", n, dim, scaled, pack),
+        .w2 = try linear(r, p, name ++ ".w2", dim, n, scaled, pack),
     };
 }
 fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_shortcut: bool) !LatentMoeW {
@@ -307,16 +365,18 @@ fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_short
     const shared_hidden = try mulDim(m.num_shared_experts, m.expert_hidden_dim);
     return .{
         .shortcut_moe_pre_norm = if (has_shortcut) try r.get(p, "shortcut_moe_pre_norm.weight", &.{dim}, .bf16) else null,
-        .shortcut_read_logit = if (!is_mtp and has_shortcut) try r.get(p, "shortcut_moe_reader.read_logit", &.{streams}, .bf16) else null,
-        .gate = try linear(r, p, "gate", e_cnt, dim, false),
+        .shortcut_read_logit = if (!is_mtp and has_shortcut) try r.get(p, "shortcut_moe_reader.read_logit", &.{streams}, .widen) else null,
+        .gate = try linear(r, p, "gate", e_cnt, dim, false, config.pack),
         .router_biases = try r.get(p, "router_biases", &.{e_cnt}, .f32),
-        .routed_expert_down_proj = try linear(r, p, "routed_expert_down_proj", latent, dim, false),
+        .routed_expert_down_proj = try linear(r, p, "routed_expert_down_proj", latent, dim, false, config.pack),
         .routed_expert_norm = try r.get(p, "routed_expert_norm.weight", &.{latent}, .bf16),
-        .routed_expert_up_proj = try linear(r, p, "routed_expert_up_proj", dim, latent, false),
-        .shared_experts = try mlp(r, p, "shared_experts", dim, shared_hidden, config.fp8_trunk),
-        .w1 = try r.get(p, "experts.w1.weight", &.{ e_cnt, hidden, try divDim(latent, 2) }, .experts),
-        .w1_scale = try r.get(p, "experts.w1.weight_scale", &.{ e_cnt, hidden, try divDim(latent, 32) }, .experts),
-        .w2 = try r.get(p, "experts.w2.weight", &.{ e_cnt, latent, try divDim(hidden, 2) }, .experts),
-        .w2_scale = try r.get(p, "experts.w2.weight_scale", &.{ e_cnt, latent, try divDim(hidden, 32) }, .experts),
+        .routed_expert_up_proj = try linear(r, p, "routed_expert_up_proj", dim, latent, false, config.pack),
+        .shared_experts = try mlp(r, p, "shared_experts", dim, shared_hidden, config.fp8_trunk, config.pack),
+        .bank = if (config.pack != null) .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack } else .{ .dense = .{
+            .w1 = try r.get(p, "experts.w1.weight", &.{ e_cnt, hidden, try divDim(latent, 2) }, .experts),
+            .w1_scale = try r.get(p, "experts.w1.weight_scale", &.{ e_cnt, hidden, try divDim(latent, 32) }, .experts),
+            .w2 = try r.get(p, "experts.w2.weight", &.{ e_cnt, latent, try divDim(hidden, 2) }, .experts),
+            .w2_scale = try r.get(p, "experts.w2.weight_scale", &.{ e_cnt, latent, try divDim(hidden, 32) }, .experts),
+        } },
     };
 }
