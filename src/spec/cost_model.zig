@@ -167,6 +167,10 @@ pub const SoloCost = struct {
     draft_ms: f32 = default_draft_ms,
     /// The step `tick` drifts back to.
     prior: f32 = prior_step,
+    /// 5-sample rolling window rejecting transient streamed SSD-miss verify spikes before updating `step_ms`.
+    step_recent: [5]f32 = @splat(0),
+    step_recent_len: u8 = 0,
+    step_recent_idx: u8 = 0,
 
     const ema: f32 = 0.85;
     const drift: f32 = 0.03;
@@ -180,14 +184,36 @@ pub const SoloCost = struct {
         };
     }
 
+    pub fn resetStepWindow(self: *SoloCost) void {
+        self.step_recent_len = 0;
+        self.step_recent_idx = 0;
+    }
+
+    fn medianStep(self: *SoloCost, sample: f32) f32 {
+        self.step_recent[self.step_recent_idx] = sample;
+        self.step_recent_idx = (self.step_recent_idx + 1) % @as(u8, self.step_recent.len);
+        if (self.step_recent_len < self.step_recent.len) self.step_recent_len += 1;
+        var sorted: [5]f32 = undefined;
+        const len: usize = self.step_recent_len;
+        @memcpy(sorted[0..len], self.step_recent[0..len]);
+        var i: usize = 1;
+        while (i < len) : (i += 1) {
+            const key = sorted[i];
+            var j: usize = i;
+            while (j > 0 and sorted[j - 1] > key) : (j -= 1) sorted[j] = sorted[j - 1];
+            sorted[j] = key;
+        }
+        return sorted[(len - 1) / 2];
+    }
+
     fn bounded(old: f32, sample: f32) f32 {
         return ema * old + (1 - ema) * std.math.clamp(sample, old * 0.7, old * 1.5);
     }
 
-    fn updatePlain(self: *SoloCost, ms: f32) void {
+    fn updatePlainSample(self: *SoloCost, ms: f32, mark_measured: bool) void {
         const old = self.plain_ms;
         self.plain_ms = bounded(old, ms);
-        if (ms >= old * 0.7 and ms <= old * 1.5) self.plain_measured = true;
+        if (mark_measured and ms >= old * 0.7 and ms <= old * 1.5) self.plain_measured = true;
         if (self.streamed_backoff_ms) |ref| self.streamed_backoff_ms = bounded(ref, ms);
     }
 
@@ -202,19 +228,20 @@ pub const SoloCost = struct {
             self.observeVerifyBase(ms);
             return;
         }
-        self.updatePlain(ms);
+        self.updatePlainSample(ms, true);
     }
 
     pub fn observePipelinedPlain(self: *SoloCost, ms: f32) void {
         if (!std.math.isFinite(ms) or ms <= 0) return;
-        self.updatePlain(ms);
+        self.updatePlainSample(ms, true);
         self.pipelined_plain = true;
     }
 
     pub fn observeVerifyBase(self: *SoloCost, ms: f32) void {
         if (!std.math.isFinite(ms) or ms <= 0) return;
         if (!self.pipelined_plain) {
-            self.updatePlain(ms);
+            // Dismissed 1-row drafted blocks must not prematurely mark `plain_measured` before a true serial plain tick/probe.
+            self.updatePlainSample(ms, false);
             return;
         }
         const overhead = @min(@max(ms - self.plain_ms, 0), self.plain_ms * 0.5);
@@ -233,8 +260,11 @@ pub const SoloCost = struct {
             return;
         }
         const step = (verify_ms - self.verifyBase()) / @as(f32, @floatFromInt(rows - 1));
-        const min_step: f32 = if (self.prior >= 5.0) 1.0 else 0.3;
-        self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, min_step)), min_step, 40);
+        const streamed = self.prior >= 5.0;
+        const min_step: f32 = if (streamed) 1.0 else 0.3;
+        const clamped_step = @max(step, min_step);
+        const eff_step = if (streamed) self.medianStep(clamped_step) else clamped_step;
+        self.step_ms = std.math.clamp(bounded(self.step_ms, eff_step), min_step, 40);
     }
 
     /// Updates only `draft_ms` without fitting `step_ms` against an unmeasured `plain_ms` prior.
@@ -831,8 +861,14 @@ pub const FastBackoffConfig = struct {
     edge_keep: f32 = 0.8,
     edge_gain: f32 = 0.2,
     max_period: u32 = 16,
-    /// When true, a winning round (`saved >= 0`) does not trigger new backoff debt while `edge` recovers.
+    /// When true, a winning round (`saved >= 0`) does not trigger new backoff debt while `edge` recovers
+    /// and resets the exponential backoff `period` back to 1.
     only_on_loss: bool = false,
+    /// Minimum consecutive losing rounds (`saved < 0`) required before scheduling backoff debt (`1` = immediate).
+    min_loss_streak: u32 = 1,
+    /// Optional cap on single-round negative `saved` as a fraction of `plain_ref_ms` (`null` = uncapped).
+    /// Bounds transient cold-SSD-miss latency spikes so one slow miss cannot wipe out positive `edge`.
+    max_loss_frac: ?f32 = null,
 };
 
 pub const EpisodeConfig = struct {
@@ -869,6 +905,7 @@ pub const EpisodeGate = struct {
     batch_sig: u64 = 0,
     owed: u32 = 0,
     period: u32 = 1,
+    loss_streak: u32 = 0,
     edge: f32 = 10.0,
 
     pub fn init(cfg: EpisodeConfig) EpisodeGate {
@@ -892,6 +929,12 @@ pub const EpisodeGate = struct {
                 self.ms = 0;
                 self.tokens = 0;
                 self.reprice_first = 0;
+                if (self.cfg.fast_backoff) |fb| if (fb.only_on_loss) {
+                    self.owed = 0;
+                    self.period = 1;
+                    self.loss_streak = 0;
+                    self.edge = @max(self.edge, fb.edge_start);
+                };
                 break :blk .round;
             },
             .rounds => blk: {
@@ -946,17 +989,28 @@ pub const EpisodeGate = struct {
         self.verdict();
         if (self.cfg.fast_backoff) |fb| if (plain_ref_ms) |ref_ms| {
             const round_ms_f32: f32 = @floatCast(ms);
-            const saved = @as(f32, @floatFromInt(tokens)) * ref_ms - round_ms_f32;
-            if (std.math.isFinite(saved)) {
+            const raw_saved = @as(f32, @floatFromInt(tokens)) * ref_ms - round_ms_f32;
+            if (std.math.isFinite(raw_saved)) {
+                const saved = if (fb.max_loss_frac) |frac|
+                    @max(raw_saved, -@abs(ref_ms) * frac)
+                else
+                    raw_saved;
                 self.edge = fb.edge_keep * self.edge + fb.edge_gain * saved;
-            }
-            if (self.edge < 0) {
-                if (!fb.only_on_loss or saved < 0) {
-                    self.owed = self.period;
-                    self.period = @min(self.period * 2, fb.max_period);
+                if (raw_saved < 0) {
+                    self.loss_streak +|= 1;
+                } else {
+                    self.loss_streak = 0;
+                    if (fb.only_on_loss) self.period = 1;
                 }
-            } else {
-                self.period = 1;
+                if (self.edge < 0) {
+                    const streak_ok = fb.min_loss_streak <= 1 or self.loss_streak >= fb.min_loss_streak;
+                    if ((!fb.only_on_loss or raw_saved < 0) and streak_ok) {
+                        self.owed = self.period;
+                        self.period = @min(self.period * 2, fb.max_period);
+                    }
+                } else {
+                    self.period = 1;
+                }
             }
         };
     }

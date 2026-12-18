@@ -243,10 +243,21 @@ pub const AUTO_CONC_FLOOR_TOKENS: u64 = 65_536;
 pub const STREAMED_PREFERRED_CHUNK_MAX: u32 = 4096;
 
 /// Minimum ratio of kept expert cache bytes to extra arena bytes (`arena(c) - arena(b.min)`) required before
-/// a streamed static-bill load reserves chunk rung `c` ahead of marginal expert slots.
+/// a streamed static-bill load reserves chunk rung `c <= 2048` ahead of marginal expert slots.
 /// Because this compares `cache_bytes` directly against a fixed constant per rung (independent of `s(b.min)`),
 /// both the reserved chunk and `total_need(s)` stay strictly monotonic as weights shrink or budget grows (#1156).
 pub const STREAMED_ARENA_CACHE_RATIO: u64 = 8;
+
+/// Stricter cache-to-arena ratio required for wide rungs `c > 2048` (e.g. `4096`):
+/// reserving `4096` costs ~2.4–2.7 GB over `b.min` (5 expert slots/layer on 48 GB Macs) for diminishing
+/// prefill speedup over `2048`. Requiring 12x cache (~30+ GB) keeps 40–48 GB streamed budgets at `2048`
+/// (+3 expert slots/layer vs 4096) while 64 GB+ budgets still reserve `4096` monotonically (#1147, #1156).
+pub const STREAMED_WIDE_ARENA_CACHE_RATIO: u64 = 12;
+
+/// Cache-to-arena ratio required to reserve streamed chunk rung `c` ahead of marginal expert slots.
+pub fn streamedArenaCacheRatio(chunk: u32) u64 {
+    return if (chunk > 2048) STREAMED_WIDE_ARENA_CACHE_RATIO else STREAMED_ARENA_CACHE_RATIO;
+}
 
 /// `choice.room` less the SSD KV-offload slab pool the load will hold (`choice.kv_slab`; absent = 0). One constant
 /// deduction shared by the `b.max`-first probe and every `b.min` / rung probe, so the pick stays monotonic in `room`:
