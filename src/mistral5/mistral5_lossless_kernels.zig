@@ -182,7 +182,7 @@ const projection_body =
     \\    for(uint c=0;c<2;c++){
     \\        uint row=row_c[c];
     \\        words[c]=wb[row*blocks+b];
-    \\        sw[c]=m5_scale(m5_decode_ue8m0_scale_hoisted(meta,row*blocks+b,pad_c[c],orig_c[c],scale_ptr,scale_ptr,esc_idx,esc_val));
+    \\        sw[c]=m5_scale(!meta.mode?scale_ptr[size_t(row)*blocks+b]:m5_decode_ue8m0_scale_hoisted(meta,row*blocks+b,pad_c[c],orig_c[c],scale_ptr,scale_ptr,esc_idx,esc_val));
     \\    }
     \\    #pragma clang loop unroll(disable)
     \\    for(uint j=0;j<4;j++){
@@ -398,24 +398,30 @@ pub const mix_source =
     \\out[i]=sum;
 ;
 
-// Eight sorted rows by 32 columns per SIMD group. Keep the exponent
-// outside the half matrix so UE8M0 is applied to the FP32 block sum.
+// 64x64x32 tile (4x2 SIMD groups, 16x32 each) with 256-thread cooperative MXFP4
+// unpack into padded TG memory. Keep the UE8M0 exponent outside the half matrix.
 pub const smat_source =
     \\uint win=3*threadgroup_position_in_grid.y,live=simd_broadcast_first(windows[win+2]);
     \\if(!live) return;
     \\uint e=simd_broadcast_first(windows[win]),start=simd_broadcast_first(windows[win+1]);
-    \\uint tile=32*threadgroup_position_in_grid.x;
+    \\uint tile=64*threadgroup_position_in_grid.x;
     \\uint width=simd_broadcast_first(expert_h[e]);
     \\uint N=FUSE_ACT?width:uint(L), K=FUSE_ACT?uint(L):width, blocks=K/32;
     \\if(tile>=N) return;
     \\uint tid=thread_index_in_threadgroup,lane=thread_index_in_simdgroup;
-    \\uint m=8*simdgroup_index_in_threadgroup;
+    \\uint sg=simdgroup_index_in_threadgroup;
+    \\uint sg_m=sg>>1,sg_n=sg&1;
+    \\uint m0=sg_m*16,n_off=sg_n*32;
     \\uint i=((lane>>2)&4)+((lane>>1)&3),j=((lane>>1)&4)+2*(lane&1);
-    \\uint r=start+min(m+i,live-1);
-    \\size_t a=FUSE_ACT?size_t(slots[r]/uint(TOPK))*K:size_t(r)*uint(PITCH);
+    \\uint r0=start+min(m0+i,live-1);
+    \\uint r1=start+min(m0+8+i,live-1);
+    \\size_t a0=FUSE_ACT?size_t(slots[r0]/uint(TOPK))*K:size_t(r0)*uint(PITCH);
+    \\size_t a1=FUSE_ACT?size_t(slots[r1]/uint(TOPK))*K:size_t(r1)*uint(PITCH);
+    \\bool has_m1=(m0+8)<live;
     \\const device uchar *bank=w+size_t(simd_broadcast_first(offs16[e]))*16;
-    \\alignas(16) threadgroup half w_tg[32][32];
-    \\alignas(8) threadgroup float sw_tg[32];
+    \\constexpr uint W_STRIDE=40;
+    \\alignas(16) threadgroup half w_tg[64][W_STRIDE];
+    \\alignas(8) threadgroup float sw_tg[64];
     \\M5Meta meta=M5_META;
     \\const device uchar *scale_ptr=(meta.mode?codes:raw)+simd_broadcast_first(meta.base);
     \\meta.base=0;
@@ -423,57 +429,83 @@ pub const smat_source =
     \\meta.lo=simd_broadcast_first(meta.lo);
     \\meta.hi=simd_broadcast_first(meta.hi);
     \\uint wr_l=tid>>2,w_chunk=tid&3,wr_w=tile+wr_l;
-    \\uint s_tid=tid-128,wr_s=tile+s_tid;
+    \\uint wr_s=tile+tid;
     \\uint padding=meta.mode==2?wr_s*((4-blocks%4)%4):0;
-    \\uint origin=tid>=128 && tid<160 && blocks && meta.mode==2 && wr_s<N?row_base[meta.roff+wr_s]:0;
-    \\float2 acc[4]={};
+    \\uint origin=tid<64 && blocks && meta.mode==2 && wr_s<N?row_base[meta.roff+wr_s]:0;
+    \\float2 acc0[4]={},acc1[4]={};
     \\for(uint k=0;k<blocks;k++){
-    \\    if(tid<128){
-    \\        uint word=wr_w<N?*reinterpret_cast<const device uint*>(bank+size_t(wr_w)*(K/2)+k*16+w_chunk*4):0u;
-    \\        uint col_k=w_chunk*8;
-    \\        #pragma unroll
-    \\        for(uint n=0;n<4;n++){
-    \\            uchar byte=uchar(word>>(n*8));
-    \\            w_tg[wr_l][col_k+2*n]=half(m5_fp4[byte&15]);
-    \\            w_tg[wr_l][col_k+2*n+1]=half(m5_fp4[byte>>4]);
-    \\        }
-    \\    }else if(tid<160){
-    \\        sw_tg[s_tid]=wr_s<N?m5_scale(!meta.mode?scale_ptr[size_t(wr_s)*blocks+k]:m5_decode_ue8m0_scale_hoisted(meta,wr_s*blocks+k,padding,origin,scale_ptr,scale_ptr,esc_idx,esc_val)):0.0f;
+    \\    uint word=wr_w<N?*reinterpret_cast<const device uint*>(bank+size_t(wr_w)*(K/2)+k*16+w_chunk*4):0u;
+    \\    uint col_k=w_chunk*8;
+    \\    half4 h0=half4(half(m5_fp4[word&15]),half(m5_fp4[(word>>4)&15]),half(m5_fp4[(word>>8)&15]),half(m5_fp4[(word>>12)&15]));
+    \\    half4 h1=half4(half(m5_fp4[(word>>16)&15]),half(m5_fp4[(word>>20)&15]),half(m5_fp4[(word>>24)&15]),half(m5_fp4[(word>>28)&15]));
+    \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k])=h0;
+    \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k+4])=h1;
+    \\    if(tid<64){
+    \\        sw_tg[tid]=wr_s<N?m5_scale(!meta.mode?scale_ptr[size_t(wr_s)*blocks+k]:m5_decode_ue8m0_scale_hoisted(meta,wr_s*blocks+k,padding,origin,scale_ptr,scale_ptr,esc_idx,esc_val)):0.0f;
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(m<live){
-    \\        simdgroup_float8x8 sum[4];
+    \\    if(m0<live && tile+n_off<N){
+    \\        simdgroup_float8x8 sum0[4],sum1[4];
     \\        #pragma clang loop unroll(full)
-    \\        for(uint v=0;v<4;v++) sum[v]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\        for(uint v=0;v<4;v++){
+    \\            sum0[v]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\            sum1[v]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\        }
     \\        #pragma clang loop unroll(disable)
     \\        for(uint u=0;u<4;u++){
-    \\            float2 xv=*reinterpret_cast<const device float2*>(x+a+k*32+8*u+j);
-    \\            simdgroup_matrix<half,8,8> left;
-    \\            left.thread_elements()[0]=half(xv.x);
-    \\            left.thread_elements()[1]=half(xv.y);
+    \\            float2 xv0=*reinterpret_cast<const device float2*>(x+a0+k*32+8*u+j);
+    \\            simdgroup_matrix<half,8,8> left0,left1;
+    \\            left0.thread_elements()[0]=half(xv0.x);
+    \\            left0.thread_elements()[1]=half(xv0.y);
+    \\            if(has_m1){
+    \\                float2 xv1=*reinterpret_cast<const device float2*>(x+a1+k*32+8*u+j);
+    \\                left1.thread_elements()[0]=half(xv1.x);
+    \\                left1.thread_elements()[1]=half(xv1.y);
+    \\            }
     \\            #pragma clang loop unroll(full)
     \\            for(uint v=0;v<4;v++){
     \\                simdgroup_matrix<half,8,8> right;
-    \\                simdgroup_load(right,&w_tg[v*8][u*8],32,ulong2(0,0),true);
-    \\                simdgroup_multiply_accumulate(sum[v],left,right,sum[v]);
+    \\                simdgroup_load(right,&w_tg[n_off+v*8][u*8],W_STRIDE,ulong2(0,0),true);
+    \\                simdgroup_multiply_accumulate(sum0[v],left0,right,sum0[v]);
+    \\                if(has_m1) simdgroup_multiply_accumulate(sum1[v],left1,right,sum1[v]);
     \\            }
     \\        }
     \\        #pragma clang loop unroll(full)
     \\        for(uint v=0;v<4;v++){
-    \\            float2 scales=float2(sw_tg[v*8+j],sw_tg[v*8+j+1]);
-    \\            acc[v]=fma(float2(sum[v].thread_elements()[0],sum[v].thread_elements()[1]),scales,acc[v]);
+    \\            float2 scales=float2(sw_tg[n_off+v*8+j],sw_tg[n_off+v*8+j+1]);
+    \\            acc0[v]=fma(float2(sum0[v].thread_elements()[0],sum0[v].thread_elements()[1]),scales,acc0[v]);
+    \\            if(has_m1) acc1[v]=fma(float2(sum1[v].thread_elements()[0],sum1[v].thread_elements()[1]),scales,acc1[v]);
     \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
-    \\if(m<live && m+i<live){
-    \\    size_t dst=FUSE_ACT?size_t(r)*uint(PITCH):size_t(slots[r])*N;
-    \\    #pragma clang loop unroll(full)
-    \\    for(uint v=0;v<4;v++){
+    \\if(m0<live && tile+n_off<N){
+    \\    if(m0+i<live){
+    \\        size_t dst0=FUSE_ACT?size_t(r0)*uint(PITCH):size_t(slots[r0])*N;
     \\        #pragma clang loop unroll(full)
-    \\        for(uint t=0;t<2;t++){
-    \\            float y=acc[v][t];
-    \\            out[dst+tile+8*v+j+t]=FUSE_ACT?m5_act(y,as_type<float>(CLAMP)):y;
+    \\        for(uint v=0;v<4;v++){
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint t=0;t<2;t++){
+    \\                uint col=tile+n_off+8*v+j+t;
+    \\                if(col<N){
+    \\                    float y=acc0[v][t];
+    \\                    out[dst0+col]=FUSE_ACT?m5_act(y,as_type<float>(CLAMP)):y;
+    \\                }
+    \\            }
+    \\        }
+    \\    }
+    \\    if(m0+8+i<live){
+    \\        size_t dst1=FUSE_ACT?size_t(r1)*uint(PITCH):size_t(slots[r1])*N;
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint v=0;v<4;v++){
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint t=0;t<2;t++){
+    \\                uint col=tile+n_off+8*v+j+t;
+    \\                if(col<N){
+    \\                    float y=acc1[v][t];
+    \\                    out[dst1+col]=FUSE_ACT?m5_act(y,as_type<float>(CLAMP)):y;
+    \\                }
+    \\            }
     \\        }
     \\    }
     \\}
@@ -612,7 +644,7 @@ const Plan = struct {
     fn config(p: Plan, up: bool, nax: bool) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
         const threads: c_int = if (p.routes != null) 256 else if (up) 64 else 128;
-        const tile: c_int = if (nax) 64 else if (p.routes != null) 32 else 8;
+        const tile: c_int = if (p.routes != null) 64 else 8;
         const y = if (p.routes) |r| api.getShape(r[1])[0] else p.rows;
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
@@ -994,7 +1026,7 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     };
     // Only the window count enters the sorted grid. Reuse the two-row shape.
     const sorted = Plan{ .bank = bank, .ids = ids, .l = 96, .topk = 1, .rows = 2, .limit = 16, .routes = .{ ids, ids } };
-    try std.testing.expectEqual([3]c_int{ 3 * 256, 2, 1 }, (try sorted.config(false, false)).grid);
+    try std.testing.expectEqual([3]c_int{ 2 * 256, 2, 1 }, (try sorted.config(false, false)).grid);
     try std.testing.expectEqual([3]c_int{ 2 * 256, 2, 1 }, (try sorted.config(false, true)).grid);
     const y = try forwardRagged(x, ids, weights, bank, 16);
     defer api.free(y);
