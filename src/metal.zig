@@ -30,9 +30,69 @@ const mtl_gpu_family_metal4: isize = 5002;
 const mtl_stage_dispatch: usize = 1 << 27;
 const mtl4_visibility_device: usize = 1 << 0;
 const mtl4_counter_heap_type_timestamp: isize = 1;
-const m4_counter_heap_chunk: u32 = 4096;
-const m4_counter_heap_max_chunks: u32 = 8;
-const m4_counter_heap_cap: u32 = m4_counter_heap_chunk * m4_counter_heap_max_chunks;
+// AGX allows 32 live heaps per process and 4096 timestamps per heap. Share
+// disjoint ranges across queues until each owning command buffer retires.
+const m4_heap_count = 32;
+const m4_heap_size = 4096;
+const m4_counter_heap_chunk: u32 = m4_heap_size / @bitSizeOf(u64);
+var counter_mu: std.c.pthread_mutex_t = .{};
+var counter_heaps: [m4_heap_count]CounterHeap = @splat(.{});
+
+const CounterHeap = struct {
+    dev: id = null,
+    raw: id = null,
+    used: u64 = 0,
+};
+
+const CounterChunk = struct {
+    heap: *CounterHeap,
+    index: u6,
+
+    fn offset(self: CounterChunk) usize {
+        return @as(usize, self.index) * m4_counter_heap_chunk;
+    }
+
+    fn acquire(dev: id) ?CounterChunk {
+        _ = std.c.pthread_mutex_lock(&counter_mu);
+        defer _ = std.c.pthread_mutex_unlock(&counter_mu);
+        var empty: ?*CounterHeap = null;
+        for (&counter_heaps) |*heap| {
+            if (heap.raw == null) {
+                empty = heap;
+            } else if (heap.dev == dev and heap.used != std.math.maxInt(u64)) {
+                const index: u6 = @intCast(@ctz(~heap.used));
+                heap.used |= @as(u64, 1) << index;
+                return .{ .heap = heap, .index = index };
+            }
+        }
+        const heap = empty orelse return null;
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        const desc = send(id, send(id, objc_getClass("MTL4CounterHeapDescriptor"), "alloc", .{}), "init", .{}) orelse return null;
+        defer send(void, desc, "release", .{});
+        send(void, desc, "setType:", .{mtl4_counter_heap_type_timestamp});
+        send(void, desc, "setCount:", .{@as(usize, m4_heap_size)});
+        var ns_error: id = null;
+        const raw = send(id, dev, "newCounterHeapWithDescriptor:error:", .{ desc, &ns_error }) orelse return null;
+        heap.* = .{ .dev = dev, .raw = raw, .used = 1 };
+        return .{ .heap = heap, .index = 0 };
+    }
+
+    fn releaseAll(chunks: []const CounterChunk) void {
+        if (chunks.len == 0) return;
+        _ = std.c.pthread_mutex_lock(&counter_mu);
+        defer _ = std.c.pthread_mutex_unlock(&counter_mu);
+        for (chunks) |chunk| {
+            const heap = chunk.heap;
+            heap.used &= ~(@as(u64, 1) << chunk.index);
+            if (heap.used == 0) {
+                send(void, heap.raw, "release", .{});
+                heap.* = .{};
+            }
+        }
+    }
+};
+
 const m4_param_align: usize = 16;
 const m4_param_init_cap: usize = 64 * 1024;
 const m4_wait_timeout_ms: u64 = 60_000;
@@ -826,7 +886,7 @@ const M4Slot = struct {
     has_err_fb: bool = false,
     failed_latched: bool = false,
     fb: ?*FeedbackBox = null,
-    counter_heaps: [m4_counter_heap_max_chunks]id = @splat(null),
+    counter_chunks: std.ArrayList(CounterChunk) = .empty,
     dispatches: std.ArrayListUnmanaged(M4DispatchRec) = .empty,
     dispatch_batch_buf: std.ArrayListUnmanaged(u8) = .empty,
     ts_next: u32 = 0,
@@ -835,36 +895,26 @@ const M4Slot = struct {
     state: *M4State,
     next_free: ?*M4Slot = null,
 
-    fn ensureCounterHeapChunk(self: *M4Slot, chunk_idx: u32) id {
-        if (chunk_idx >= m4_counter_heap_max_chunks) return null;
-        if (self.counter_heaps[chunk_idx] != null) return self.counter_heaps[chunk_idx];
-        if (!self.state.counter_heap_ok) return null;
-        const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
-        const desc = send(id, send(id, objc_getClass("MTL4CounterHeapDescriptor"), "alloc", .{}), "init", .{}) orelse return null;
-        defer send(void, desc, "release", .{});
-        send(void, desc, "setType:", .{mtl4_counter_heap_type_timestamp});
-        send(void, desc, "setCount:", .{@as(usize, m4_counter_heap_chunk)});
-        var ns_error: id = null;
-        self.counter_heaps[chunk_idx] = send(id, self.state.dev_raw, "newCounterHeapWithDescriptor:error:", .{ desc, &ns_error });
-        return self.counter_heaps[chunk_idx];
+    fn ensureCounterHeapChunk(self: *M4Slot, chunk_idx: u32) ?CounterChunk {
+        if (chunk_idx < self.counter_chunks.items.len) return self.counter_chunks.items[chunk_idx];
+        std.debug.assert(chunk_idx == self.counter_chunks.items.len);
+        self.counter_chunks.ensureUnusedCapacity(std.heap.c_allocator, 1) catch return null;
+        const chunk = CounterChunk.acquire(self.state.dev_raw) orelse return null;
+        self.counter_chunks.appendAssumeCapacity(chunk);
+        return chunk;
     }
 
     inline fn beginDispatchTimestamp(self: *M4Slot, enc: id) ?u32 {
         if (self.ts_gran == 0xFF) return null;
-        if (self.ts_next + 2 > m4_counter_heap_cap) {
-            self.dropped_dispatches += 1;
-            return null;
-        }
         const write_sel = replay_sels.m4_write_timestamp orelse return null;
         const idx0 = self.ts_next;
         const chunk_idx = idx0 / m4_counter_heap_chunk;
         const local_idx = idx0 % m4_counter_heap_chunk;
-        const heap = self.ensureCounterHeapChunk(chunk_idx) orelse {
+        const chunk = self.ensureCounterHeapChunk(chunk_idx) orelse {
             self.dropped_dispatches += 1;
             return null;
         };
-        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), heap, @as(usize, local_idx) });
+        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), chunk.heap.raw, chunk.offset() + local_idx });
         return idx0;
     }
 
@@ -873,8 +923,8 @@ const M4Slot = struct {
         const write_sel = replay_sels.m4_write_timestamp orelse return;
         const chunk_idx = idx0 / m4_counter_heap_chunk;
         const local_idx = idx0 % m4_counter_heap_chunk;
-        const heap = self.counter_heaps[chunk_idx] orelse return;
-        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), heap, @as(usize, local_idx + 1) });
+        const chunk = self.counter_chunks.items[chunk_idx];
+        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), chunk.heap.raw, chunk.offset() + local_idx + 1 });
         self.ts_next = idx0 + 2;
         self.dispatches.append(std.heap.c_allocator, .{
             .pso_id = pso_id,
@@ -975,12 +1025,8 @@ const M4Slot = struct {
         if (self.ext_res_set) |rs| send(void, rs, "release", .{});
         self.freeStaleBuffers();
         self.stale_bufs.deinit(std.heap.c_allocator);
-        for (&self.counter_heaps) |*h| {
-            if (h.*) |heap| {
-                send(void, heap, "release", .{});
-                h.* = null;
-            }
-        }
+        CounterChunk.releaseAll(self.counter_chunks.items);
+        self.counter_chunks.deinit(std.heap.c_allocator);
         self.dispatches.deinit(std.heap.c_allocator);
         self.dispatch_batch_buf.deinit(std.heap.c_allocator);
         self.state.removeInternalBuffer(self.param_buf);
@@ -1297,6 +1343,8 @@ const M4State = struct {
         }
         slot.clearExternalResidency();
         slot.freeStaleBuffers();
+        CounterChunk.releaseAll(slot.counter_chunks.items);
+        slot.counter_chunks.clearRetainingCapacity();
         _ = std.c.pthread_mutex_lock(&self.slot_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
         slot.checked_out = false;
@@ -1572,6 +1620,11 @@ fn probeMetal4Inner(raw: id) error{ MetalUnavailable, OutOfMemory }!*M4State {
         if (!verifyObjcMethod(ch_desc, sel("setCount:"), "v@:Q", false)) break :blk false;
         send(void, ch_desc, "setType:", .{mtl4_counter_heap_type_timestamp});
         send(void, ch_desc, "setCount:", .{@as(usize, 2)});
+        _ = std.c.pthread_mutex_lock(&counter_mu);
+        defer _ = std.c.pthread_mutex_unlock(&counter_mu);
+        for (&counter_heaps) |*heap| {
+            if (heap.raw == null) break;
+        } else break :blk false;
         const probe_heap = send(id, raw, "newCounterHeapWithDescriptor:error:", .{ ch_desc, &ns_error }) orelse break :blk false;
         defer send(void, probe_heap, "release", .{});
         const resolve_ok = verifyObjcMethod(probe_heap, sel("resolveCounterRange:"), "@@:{_NSRange=QQ}", false) or
@@ -3289,13 +3342,11 @@ pub const Committed = struct {
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const Range = extern struct { location: usize, length: usize };
-        const n_chunks: usize = (count + m4_counter_heap_chunk - 1) / m4_counter_heap_chunk;
-        var chunk_ptrs: [m4_counter_heap_max_chunks]?[*]const u64 = @splat(null);
-        for (0..n_chunks) |ci| {
-            const heap = slot.counter_heaps[ci] orelse return;
+        var chunk_ptrs: [m4_heap_count * @bitSizeOf(u64)][*]const u64 = undefined;
+        for (slot.counter_chunks.items, 0..) |chunk, ci| {
             const remaining = count - ci * m4_counter_heap_chunk;
             const chunk_len = @min(remaining, m4_counter_heap_chunk);
-            const data = send(id, heap, "resolveCounterRange:", .{Range{ .location = 0, .length = chunk_len }}) orelse return;
+            const data = send(id, chunk.heap.raw, "resolveCounterRange:", .{Range{ .location = chunk.offset(), .length = chunk_len }}) orelse return;
             const byte_len = send(usize, data, "length", .{});
             if (byte_len < chunk_len * @sizeOf(u64)) return;
             const raw_ptr = send(?*const anyopaque, data, "bytes", .{}) orelse return;
@@ -3317,7 +3368,7 @@ pub const Committed = struct {
         for (slot.dispatches.items) |rec| {
             const ci = rec.ts_idx / m4_counter_heap_chunk;
             const li = rec.ts_idx % m4_counter_heap_chunk;
-            const entries = chunk_ptrs[ci].?;
+            const entries = chunk_ptrs[ci];
             const t0 = entries[li];
             const t1 = entries[li + 1];
             const dt_ticks: u64 = if (t1 >= t0 and t0 > 0) t1 - t0 else 0;
@@ -4127,7 +4178,8 @@ test "metal: Metal 4 MTL4CounterHeap emits per-dispatch timestamps with live fun
     p.constant(@as(f32, 3.0), 1);
     p.buffer(b, 0, 2);
     p.constant(@as(u32, n), 3);
-    p.dispatch(.{ .x = n / 4 }, .{ .x = 64 });
+    const dispatch_count = m4_counter_heap_chunk / 2 + 1;
+    for (0..dispatch_count) |_| p.dispatch(.{ .x = n / 4 }, .{ .x = 64 });
     const c = p.commitWithTiming(true);
     c.waitDone();
     try t.expect(!c.failed());
@@ -4144,7 +4196,7 @@ test "metal: Metal 4 MTL4CounterHeap emits per-dispatch timestamps with live fun
     defer t.allocator.free(data);
     try t.expectEqual(@as(u64, 0), timeline.droppedCount());
     try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.pso_def\"") != null);
-    try t.expect(std.mem.indexOf(u8, data, "\"event\":\"gpu.dispatch\"") != null);
+    try t.expectEqual(dispatch_count, std.mem.count(u8, data, "\"event\":\"gpu.dispatch\""));
     try t.expect(std.mem.indexOf(u8, data, test_scale_fn) != null);
     try t.expect(std.mem.indexOf(u8, data, "\"phase\":2") != null);
     try t.expect(std.mem.indexOf(u8, data, "\"fc_flags\":{") != null);
@@ -4476,4 +4528,39 @@ test "Device.compileSource compiles safe-math MSL and executes on secondary Queu
     for (out_f32, 0..) |v, i| {
         try t.expectEqual(@as(f32, @floatFromInt(i)) + bias, v);
     }
+}
+
+test "metal: MTL4CounterHeap shares capacity across live slots and resets on reuse" {
+    const t = std.testing;
+    const dev = try device();
+    const state = dev.m4 orelse return;
+    var slots: [40]*M4Slot = undefined;
+    var live: usize = 0;
+    defer for (slots[0..live]) |slot| state.recycleSlot(slot);
+    for (&slots) |*entry| {
+        const slot = state.acquireSlot();
+        send(void, slot.cmd, "endCommandBuffer", .{});
+        entry.* = slot;
+        live += 1;
+        try t.expect(slot.ensureCounterHeapChunk(0) != null);
+    }
+    const last = slots[live - 1];
+    const first = slots[0].counter_chunks.items[0];
+    const tail = last.counter_chunks.items[0];
+    try t.expectEqual(first.heap, tail.heap);
+    try t.expect(first.offset() + m4_counter_heap_chunk <= tail.offset());
+    try t.expectEqual(0, m4_counter_heap_chunk % 2);
+    try t.expectEqual(4096, m4_heap_size);
+    last.ts_next = 2;
+    last.dropped_dispatches = 1;
+    state.recycleSlot(last);
+    live -= 1;
+    const reused = state.acquireSlot();
+    send(void, reused.cmd, "endCommandBuffer", .{});
+    defer state.recycleSlot(reused);
+    try t.expectEqual(last, reused);
+    try t.expectEqual(0, reused.counter_chunks.items.len);
+    try t.expectEqual(tail, reused.ensureCounterHeapChunk(0).?);
+    try t.expectEqual(0, reused.ts_next);
+    try t.expectEqual(0, reused.dropped_dispatches);
 }

@@ -31,7 +31,8 @@ pub fn stageBlock(_: *const Trunk) u32 {
     return depth;
 }
 
-const Pick = struct { id: u32, conf: f32 };
+const shortlist = @import("mistral5_shortlist.zig");
+const Pick = shortlist.Pick;
 
 pub const Draft = struct {
     allocator: std.mem.Allocator,
@@ -93,16 +94,7 @@ const Session = struct {
         api.free(self.hidden);
         self.hidden = h;
         self.pos += 1;
-        const logits = try self.m.lmHead(h);
-        defer api.free(logits);
-        var o: Ops = .{ .s = self.m.s };
-        defer o.deinit();
-        const best = try o.cast(try o.own(try api.argmaxAxis(logits, 1, false)), .uint32);
-        const peak = try o.own(try api.maxAxis(logits, 1, true));
-        const sum = try o.reduce(try o.unary(.exp, try o.binary(.sub, logits, peak)), 1, false, false);
-        const confidence = try o.binary(.div, try o.scalar(1, .float32), sum);
-        try api.evalAll(&.{ best, confidence });
-        return .{ .id = (try api.hostResult(u32, best, self.m.config.vocab_size))[0], .conf = (try api.hostResult(f32, confidence, null))[0] };
+        return shortlist.pickDraft(self.m, h);
     }
 };
 
@@ -131,4 +123,27 @@ test "mistral5 draft feeds each chosen token and the previous hidden back throug
     var short = try chain(std.testing.allocator, &probe, 1, 1);
     defer short.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 1, 21 }, short.ids);
+}
+
+test "mistral5 draft shortlist reranks strided buckets and reuses model storage" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    try shortlist.checkGpu();
+}
+
+test "mistral5 draft coarse2 signed thresholds and little-endian packing" {
+    try shortlist.checkPacking();
+}
+
+test "mistral5 draft confidence uses the selected support and lowest token on ties" {
+    try shortlist.checkConfidence();
+}
+
+test "mistral5 draft Gaussian 4096 x 3072 coarse2 bucket recall exceeds 99 percent" {
+    try shortlist.checkRecall();
 }

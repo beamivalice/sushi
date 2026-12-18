@@ -5,6 +5,7 @@ const KernelSpec = custom.KernelSpec;
 const ragged = @import("mistral5_lossless_kernels.zig");
 const modules = .{
     ragged,
+    @import("mistral5_shortlist.zig"),
     @import("mistral5_wide_res.zig"),
     @import("mistral5_gdp.zig"),
     @import("mistral5_gdp_prefill.zig"),
@@ -44,8 +45,8 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 34 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 34), specs.len);
+test "mistral5 metallib catalog resolves all 40 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 40), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -68,11 +69,28 @@ test "mistral5 metallib catalog resolves all 34 Nano and Flash kernel specs" {
         .{ .name = "PITCH", .value = .{ .int = 4096 } },
     };
     const cases = [_]Case{
+        .{ .name = "sushi_m5_build_coarse2", .ins = &.{ .{ .name = "w", .dtype = .int8 }, .{ .name = "sc", .dtype = .float16 } }, .outs = &.{ .uint32, .float16 }, .targs = &.{} },
+        .{ .name = "sushi_m5_coarse2_topk", .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "codes", .dtype = .uint32 }, .{ .name = "scales", .dtype = .float16 } }, .outs = &.{.uint32}, .targs = &.{} },
+        .{ .name = "sushi_m5_fast8_rerank", .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .int8 }, .{ .name = "sc", .dtype = .float16 }, .{ .name = "ids", .dtype = .uint32 } }, .outs = &.{.float32}, .targs = &.{} },
+        .{ .name = "sushi_m5_draft_pick", .ins = &.{ .{ .name = "scores", .dtype = .float32 }, .{ .name = "ids", .dtype = .uint32 } }, .outs = &.{ .uint32, .float32 }, .targs = &.{.{ .name = "MAPPED", .value = .{ .boolean = true } }} },
+
         .{
             .name = "m5_mxfp4_ragged_decode",
             .ins = &(bank ++ [_]custom.RuntimeInput{ .{ .name = "x", .dtype = .float32 }, .{ .name = "ids", .dtype = .uint32 } }),
             .outs = &.{.float32},
             .targs = &projection,
+        },
+        .{
+            .name = "m5_mxfp4_ragged_decode_grouped",
+            .ins = &(bank ++ [_]custom.RuntimeInput{ .{ .name = "x", .dtype = .float32 }, .{ .name = "groups", .dtype = .uint32 } }),
+            .outs = &.{.float32},
+            .targs = &projection,
+        },
+        .{
+            .name = "m5_mxfp4_group_small",
+            .ins = &.{.{ .name = "ids", .dtype = .uint32 }},
+            .outs = &.{.uint32},
+            .targs = &.{.{ .name = "COUNT", .value = .{ .int = 30 } }},
         },
         .{
             .name = "m5_mxfp4_ragged_smat_gemm",

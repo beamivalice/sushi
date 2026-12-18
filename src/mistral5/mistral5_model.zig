@@ -14,7 +14,8 @@ const Allocator = std.mem.Allocator;
 const Mode = enum { last, all, hidden };
 
 const Verify = struct {
-    mark: state.Snapshot,
+    mark_pos: usize,
+    gdp_cold: [state.max_gdp]bool = @splat(false),
     hidden: Arr,
     ids: [mtp.max_rows]u32 = undefined,
     n: usize,
@@ -33,7 +34,7 @@ const Verify = struct {
 
     fn commitPos(v: *const Verify, accepted: usize) !usize {
         if (accepted >= v.n) return error.SpecDecodeUnsupported;
-        return v.mark.pos + accepted + 1;
+        return v.mark_pos + accepted + 1;
     }
 };
 
@@ -41,10 +42,10 @@ fn bytes(a: Arr) u64 {
     return if (a.ctx != null) api.size(a) * api.itemsize(a) else 0;
 }
 
-fn restoreRow(comptime rank: usize, dst: Arr, seq: Arr, accepted: usize) !void {
+fn restoreRow(comptime rank: usize, dst: Arr, seq: Arr, checkpoint: usize) !void {
     const shape = api.getShape(dst);
     var start: [rank + 1]c_int = @splat(0);
-    start[0] = @intCast(accepted);
+    start[0] = @intCast(checkpoint);
     var end = start;
     end[0] += 1;
     @memcpy(end[1..], shape);
@@ -75,8 +76,8 @@ pub const Request = struct {
     pub fn residentBytes(self: *const Request) u64 {
         var total = self.cache.residentBytes() + bytes(self.hidden);
         if (self.verify) |*v| {
-            total += self.cache.fixedBytes() + bytes(v.hidden_seq);
-            if (v.hidden.ctx != self.hidden.ctx) total += bytes(v.hidden);
+            total += bytes(v.hidden_seq);
+            if (v.hidden.ctx != null and (self.hidden.ctx == null or api.core_mod.storeKey(v.hidden) != api.core_mod.storeKey(self.hidden))) total += bytes(v.hidden);
             for (0..v.gdp_count) |i| total += bytes(v.gdp_state_seq[i]) + bytes(v.gdp_hist_seq[i]);
         }
         return total;
@@ -85,7 +86,10 @@ pub const Request = struct {
     pub fn reserve(self: *Request, need: usize) !void {
         if (need > self.limit) return error.Mistral5ContextExceeded;
         if (need <= self.cache.capacity) return;
-        if (self.verify != null) return error.Mistral5VerifyOpen;
+        // Only the initial forward may grow an open round, before any trace runs.
+        if (self.verify) |*v| {
+            if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
+        }
         var next = try state.Cache.init(self.spec, need, self.mtp_enabled);
         errdefer next.deinit();
         if (self.cache.pos != 0) {
@@ -105,7 +109,6 @@ pub const Request = struct {
 
     fn dropVerify(self: *Request) void {
         if (self.verify) |*v| {
-            v.mark.deinit();
             api.free(v.hidden);
             api.free(v.hidden_seq);
             for (0..v.gdp_count) |i| v.clearSlot(i);
@@ -128,16 +131,32 @@ pub const Request = struct {
     pub fn beginVerify(self: *Request, ids: []const u32) !void {
         if (self.verify != null) return error.Mistral5VerifyOpen;
         if (ids.len == 0 or ids.len > mtp.max_rows) return error.SpecDecodeUnsupported;
-        try self.reserve(self.cache.pos + ids.len);
-        var mark = try self.cache.snapshot();
-        errdefer mark.deinit();
-        self.verify = .{ .mark = mark, .hidden = if (self.hidden.ctx != null) try api.retain(self.hidden) else api.none, .n = ids.len };
-        @memcpy(self.verify.?.ids[0..ids.len], ids);
+        if (self.cache.pos + ids.len > self.limit) return error.Mistral5ContextExceeded;
+        if (self.spec.gdp_count > state.max_gdp) return error.TensorShape;
+        self.verify = .{
+            .mark_pos = self.cache.pos,
+            .hidden = if (self.hidden.ctx != null) try api.retain(self.hidden) else api.none,
+            .n = ids.len,
+            .gdp_count = self.spec.gdp_count,
+        };
+        const v = &self.verify.?;
+        for (self.cache.gdp[0..v.gdp_count], 0..) |layer, i|
+            v.gdp_cold[i] = self.cache.capacity == 0 or layer.cold;
+        @memcpy(v.ids[0..ids.len], ids);
     }
 
     pub fn abortVerify(self: *Request) void {
         const v = if (self.verify) |*p| p else return;
-        self.cache.restore(&v.mark);
+        for (self.cache.gdp[0..v.gdp_count], 0..) |*layer, i| {
+            layer.cold = v.gdp_cold[i];
+            if (layer.cold) continue;
+            // Convolution may have run even if the recurrent step failed.
+            if (v.gdp_hist_seq[i].ctx != null)
+                restoreRow(2, layer.hist, v.gdp_hist_seq[i], 0) catch return self.reset();
+            if (v.gdp_state_seq[i].ctx != null)
+                restoreRow(3, layer.state, v.gdp_state_seq[i], 0) catch return self.reset();
+        }
+        self.cache.pos = v.mark_pos;
         api.free(self.hidden);
         self.hidden = v.hidden;
         v.hidden = api.none;
@@ -305,8 +324,8 @@ pub const Model = struct {
             const saved = try api.copyOwned(row);
             errdefer api.free(saved);
             for (r.cache.gdpSlice(), 0..) |*layer, slot| {
-                try restoreRow(3, layer.state, v.gdp_state_seq[slot], accepted);
-                try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted);
+                try restoreRow(3, layer.state, v.gdp_state_seq[slot], accepted + 1);
+                try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
                 layer.cold = false;
             }
             // Both DSA caches are append-only. The next write replaces the rejected suffix.
@@ -357,12 +376,14 @@ test "mistral5 refuses invalid verify widths and context overflow before allocat
     try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{}));
     try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{ 0, 1, 2, 3, 4 }));
     try std.testing.expectError(error.Mistral5ContextExceeded, r.reserve(5));
+    r.limit = 1;
+    try std.testing.expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
     try std.testing.expectEqual(0, r.residentBytes());
 }
 
 test "mistral5 verify keeps the seed and exactly the accepted drafts" {
     for (1..mtp.max_rows + 1) |n| {
-        var v: Verify = .{ .mark = .{ .pos = 17 }, .hidden = api.none, .n = n };
+        var v: Verify = .{ .mark_pos = 17, .hidden = api.none, .n = n };
         try std.testing.expectError(error.SpecDecodeUnsupported, v.commitPos(n));
         try std.testing.expectError(error.SpecDecodeUnsupported, v.commitPos(std.math.maxInt(usize)));
         for (0..n) |accepted| {
@@ -389,14 +410,16 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
 
     const gdp = @import("mistral5_gdp.zig");
     const g = comptime gdp.Geometry.init(1);
-    var r: Request = .{ .limit = 8, .spec = .{ .gdp_count = 1, .gdp_heads = 1, .dsa_count = 0 } };
+    var r: Request = .{ .limit = 9, .spec = .{ .gdp_count = 1, .gdp_heads = 1, .dsa_count = 0 } };
     defer r.deinit();
-    try r.reserve(8);
+    try r.reserve(9);
     r.cache.pos = 3;
     const ids = [_]u32{ 2, 1, 4, 3 };
+    const baseline = r.residentBytes();
     try r.beginVerify(&ids);
     const v = &r.verify.?;
     const before = r.residentBytes();
+    try std.testing.expectEqual(baseline, before);
     var x: [4][g.projected]f32 = undefined;
     for (&x, ids) |*row, id| @memset(row, @as(f32, @floatFromInt(id)) / 4);
     const xf = try api.newData(&x, &.{ 4, g.projected }, .float32);
@@ -419,18 +442,19 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     defer api.free(norm);
     const layer = &r.cache.gdp[0];
     const original = layer.state.ctx;
-    v.gdp_count = 1;
-    const y = try @import("mistral5_gdp_trace.zig").applyPackedTrace(layer, packed_bf, .{
+    const trace = @import("mistral5_gdp_trace.zig");
+    const params: gdp.Params = .{
         .conv = conv,
         .a_log = zero,
         .dt_bias = zero,
         .o_norm = norm,
-    }, .{}, &v.gdp_state_seq[0], &v.gdp_hist_seq[0]);
+    };
+    const y = try trace.applyPackedTrace(layer, packed_bf, params, .{}, &v.gdp_state_seq[0], &v.gdp_hist_seq[0]);
     defer api.free(y);
     v.hidden_seq = try api.copyOwned(xf);
     v.recorded = true;
     try r.cache.advance(4);
-    try std.testing.expectEqual(before + 4 * r.cache.fixedBytes() + @sizeOf(@TypeOf(x)), r.residentBytes());
+    try std.testing.expectEqual(before + 5 * r.cache.fixedBytes() + @sizeOf(@TypeOf(x)), r.residentBytes());
 
     var cpu: [1][64][128]f32 = @splat(@splat(@splat(0)));
     var hist: [3][g.channels]f32 = @splat(@splat(0));
@@ -446,4 +470,54 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     try std.testing.expectEqualSlices(f32, &x[accepted], try api.data(f32, r.hidden));
     try std.testing.expectEqualSlices(f32, @as(*const [3 * g.channels]f32, @ptrCast(&hist)), try api.data(f32, layer.hist));
     for (try api.data(f32, layer.state), 0..) |val, i| try std.testing.expectApproxEqAbs(cpu[0][i / 128][i % 128], val, 1e-5);
+
+    const warm_bytes = r.residentBytes();
+    const saved_state = (try api.data(f32, layer.state))[0 .. 64 * 128].*;
+    try r.beginVerify(&ids);
+    try std.testing.expectEqual(warm_bytes, r.residentBytes());
+    const warm = &r.verify.?;
+    const next = try trace.applyPackedTrace(layer, packed_bf, params, .{}, &warm.gdp_state_seq[0], &warm.gdp_hist_seq[0]);
+    defer api.free(next);
+    try r.cache.advance(ids.len);
+    api.free(r.hidden);
+    r.hidden = api.none;
+    r.abortVerify();
+    try std.testing.expect(r.verify == null and !layer.cold and layer.state.ctx == original);
+    try std.testing.expectEqual(5, r.position());
+    try std.testing.expectEqualSlices(f32, &x[accepted], try api.data(f32, r.hidden));
+    try std.testing.expectEqualSlices(f32, &saved_state, try api.data(f32, layer.state));
+    try std.testing.expectEqualSlices(f32, @as(*const [3 * g.channels]f32, @ptrCast(&hist)), try api.data(f32, layer.hist));
+}
+
+test "mistral5 recorded verify abort handles cold, convolution-only and untouched layers" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    var r: Request = .{ .limit = 2, .spec = .{ .gdp_count = 3, .gdp_heads = 1, .dsa_count = 0 } };
+    defer r.deinit();
+    try r.beginVerify(&.{ 1, 2 });
+    try std.testing.expectEqual(0, r.residentBytes());
+    try r.reserve(2);
+    r.abortVerify();
+    try std.testing.expect(r.cache.gdp[0].cold);
+    const layers = r.cache.gdpSlice();
+    layers[1].cold = false;
+    layers[2].cold = false;
+    const untouched = layers[2].state.ctx;
+    const state_ctx = layers[1].state.ctx;
+    try r.beginVerify(&.{ 1, 2 });
+    layers[0].cold = false;
+    const ch = comptime @import("mistral5_gdp.zig").Geometry.init(1).channels;
+    const history: [3][3 * ch]f32 = .{ @splat(1), @splat(2), @splat(3) };
+    r.verify.?.gdp_hist_seq[1] = try api.newData(&history, &.{ 3, 3, ch }, .float32);
+    try restoreRow(2, layers[1].hist, r.verify.?.gdp_hist_seq[1], 1);
+    r.abortVerify();
+    try std.testing.expect(r.verify == null and layers[0].cold);
+    try std.testing.expect(!layers[1].cold and layers[1].state.ctx == state_ctx);
+    try std.testing.expectEqualSlices(f32, &history[0], try api.data(f32, layers[1].hist));
+    try std.testing.expect(!layers[2].cold and layers[2].state.ctx == untouched);
 }

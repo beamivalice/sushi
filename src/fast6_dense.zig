@@ -929,7 +929,7 @@ pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\float acc[BM_V];
     \\#pragma clang loop unroll(full)
     \\for (short r = 0; r < BM_V; r++) acc[r] = 0.0f;
-    \\if (row_base + BM_V <= M) {
+    \\if (BM_V <= 4 || row_base + BM_V <= M) {
     \\  for (int g = 0; g < G; g++) {
     \\    const uint meta_u16 = uint(meta_ptr[g]);
     \\    char4 q0, q1, q2, q3;
@@ -992,7 +992,7 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\float acc[BM_V];
     \\#pragma clang loop unroll(full)
     \\for (short r = 0; r < BM_V; r++) acc[r] = 0.0f;
-    \\if (row_base + BM_V <= M) {
+    \\if (BM_V <= 4 || row_base + BM_V <= M) {
     \\  for (int g = int(sg); g < G; g += 4) {
     \\    const uint meta_u16 = uint(meta_ptr[g]);
     \\    char4 q0, q1, q2, q3;
@@ -1354,7 +1354,7 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .source = if (custom.is_codegen) G1_GEMV_W6A16_SPLITK_SOURCE else "",
         .inputs = &.{ activation, weight, row_scale },
         .outputs = &y_out,
-        .params = &.{ act, .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 4, 8 } } },
+        .params = &.{ act, .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 8 } } },
     },
     .{
         .name = "sushi_fast6_g1_gemv_w6a16",
@@ -1362,7 +1362,7 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .source = if (custom.is_codegen) G1_GEMV_W6A16_SOURCE else "",
         .inputs = &.{ activation, weight, row_scale },
         .outputs = &y_out,
-        .params = &.{ act, .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 4, 8 } } },
+        .params = &.{ act, .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 8 } } },
     },
     .{
         .name = "sushi_fast6_g1_w6a8_fallback",
@@ -1571,6 +1571,8 @@ fn ensureContiguous(s: mlx.mlx_stream, a: mlx.mlx_array) !mlx.mlx_array {
 
 // ── Public API ──
 
+const g1_regnax_max_rows = 16;
+
 /// Fused `H128` rotation + per-row `A_G1` INT8 quantization (`1` FP32 scale per row, 0 inner-K folds).
 /// Accepts `[M, K]` or `[B, M, K]` in `bfloat16`/`float16`/`float32`, `K % 128 == 0`.
 pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array) !QuantizedActivation {
@@ -1585,8 +1587,7 @@ pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array) !QuantizedActivation 
     const k: c_int = xsh[xsh.len - 1];
     if (batch <= 0 or rows <= 0 or k <= 0 or @mod(k, 128) != 0) return error.InvalidShape;
 
-    // Pad rows to 128 when rows >= 128 (for tgnax128), 64 when rows > 64 (tgnax64), else 32 (regnax32).
-    const pad_unit: i64 = if (rows >= 128) 128 else if (rows > 64) 64 else 32;
+    const pad_unit: i64 = if (rows >= 128) 128 else if (rows > g1_regnax_max_rows) 64 else 32;
     const rpad: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + pad_unit - 1, pad_unit) * pad_unit) orelse return error.ShapeOverflow;
 
     const xc = try ensureContiguous(s, x);
@@ -1628,7 +1629,8 @@ fn gemvG1W6A16(
     const scc = try ensureContiguous(s, sc);
     defer _ = mlx.mlx_array_free(scc);
 
-    const bm_v: c_int = if (rows <= 1) 1 else if (rows <= 2) 2 else if (rows <= 4) 4 else 8;
+    // Both G1 kernels omit the tail path for BM_V <= 4, so these tiles must be exact.
+    const bm_v: c_int = if (rows <= 1) 1 else if (rows <= 2) 2 else if (rows <= 3) 3 else if (rows <= 4) 4 else 8;
     const use_splitk = wi.n <= 1024;
     const rows_per_tg: i64 = if (use_splitk) 4 else 16;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + rows_per_tg - 1, rows_per_tg) * 128) orelse return error.ShapeOverflow;
@@ -1726,7 +1728,7 @@ pub fn linearPreQuant(
             return outs[0];
         }
 
-        if (qa.rows <= 64) {
+        if (qa.rows <= g1_regnax_max_rows) {
             // Direct-register Metal 4 NAX verify kernel (`regnax32`: 1 SG = 32 thr/TG, BM=32, BN=16, 0B TG, 0 barriers, 0 inner K folds).
             const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 15, 16) * 32) orelse return error.ShapeOverflow;
             const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, qa.rows) + 31, 32)) orelse return error.ShapeOverflow;
@@ -1742,6 +1744,7 @@ pub fn linearPreQuant(
 
         // Compact-TG Staged Metal 4 NAX prefill (`tgnax64` / `tgnax128`, 6,144 B TG <= 8 KiB, 0 spills, 0 inner K folds).
         const use_128 = qa.rows >= 128 and @mod(qa.rpad, 128) == 0;
+        if (@mod(qa.rpad, 64) != 0) return error.InvalidQuantizedActivation;
         const bm_tile: c_int = if (use_128) 128 else 64;
         const tg_threads: c_int = if (use_128) 256 else 128;
         const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * @as(i64, tg_threads)) orelse return error.ShapeOverflow;
@@ -2833,7 +2836,7 @@ test "fast6_dense: FAST6-G1 wordsForK/kFromWords bijective host check (512/2048 
     try testing.expectEqual(@as(?usize, null), fast6_g1_tables.kFromWords(122));
 }
 
-test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560 across M=1,8,64,256" {
+test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560 across M=1,3,8,17,64,256" {
     try @import("tensor/api.zig").requireGpu();
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2850,7 +2853,7 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
         .{ .n = 2560, .k = 640 }, // QFN down (odd G=5!)
         .{ .n = 640, .k = 2560 }, // QFN gate/up (N <= 1024 -> split-K!)
     };
-    const ms = [_]usize{ 1, 8, 64, 256 };
+    const ms = [_]usize{ 1, 8, 64, 256, 3, 17 };
 
     for (shapes, 0..) |sh, si| {
         const wt = try makeSyntheticFast6G1Weight(al, sh.n, sh.k, 0x6100 + si);
@@ -2859,14 +2862,19 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
         try testing.expectEqual(@as(?usize, sh.k), inDimFor(wt.w_arr, wt.sc_arr));
 
         for (ms, 0..) |m, mi| {
-            const dt: mlx.mlx_dtype = if ((si + mi) % 2 == 0) .bfloat16 else .float16;
+            const dt: mlx.mlx_dtype = if (m == 3 and si < 2) .float32 else if ((si + mi) % 2 == 0) .bfloat16 else .float16;
             const inp = try makeSyntheticInput(al, s, &[_]c_int{ @intCast(m), @intCast(sh.k) }, dt, 0x6200 + si * 16 + mi);
             defer {
                 _ = mlx.mlx_array_free(inp.arr);
                 al.free(inp.f32_host);
             }
 
-            const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            const y = if (m == 17 and si == 0 and nax_gate.verifyQmmNaxAvailable()) blk: {
+                const qa = try quantizeRowsG1(s, inp.arr);
+                defer qa.deinit();
+                try testing.expectEqual(64, qa.rpad);
+                break :blk try linearPreQuant(s, qa, wt.w_arr, wt.sc_arr, dt);
+            } else try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
             defer _ = mlx.mlx_array_free(y);
             try testing.expectEqualSlices(c_int, &[_]c_int{ @intCast(m), @intCast(sh.n) }, mlx.getShape(y));
             try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
@@ -2881,7 +2889,7 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
             defer al.free(ref);
 
             const rel = cpuRelL2(ref, got);
-            const tol: f64 = if (dt == .bfloat16) 8.0e-3 else 3.0e-3;
+            const tol: f64 = if (dt == .float32) 1.0e-4 else if (dt == .bfloat16) 8.0e-3 else 3.0e-3;
             try testing.expect(rel < tol);
         }
     }

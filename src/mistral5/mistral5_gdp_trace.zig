@@ -6,32 +6,39 @@ const mlp = @import("mistral5_mlp.zig");
 const gdp = @import("mistral5_gdp.zig");
 const Arr = api.Arr;
 
-// The final outer block in both base kernels is the token loop. Insert the
-// checkpoint before its closing brace so all arithmetic stays shared.
-fn traced(comptime base: custom.KernelSpec, comptime name: []const u8, comptime store: []const u8) custom.KernelSpec {
+// The final outer block in both base kernels is the token loop. Save the initial
+// registers before it and each completed prefix inside it.
+fn traced(comptime base: custom.KernelSpec, comptime name: []const u8, comptime initial: []const u8, comptime store: []const u8) custom.KernelSpec {
     @setEvalBranchQuota(20000);
+    const start = std.mem.indexOf(u8, base.source, "for (int t=0;") orelse @compileError("missing GDP token loop");
     const end = std.mem.lastIndexOf(u8, base.source, "\n}") orelse @compileError("missing GDP token loop");
     var spec = base;
     spec.name = base.name ++ "_trace";
-    spec.source = base.source[0..end] ++ "\n" ++ store ++ base.source[end..];
+    spec.source = base.source[0..start] ++ initial ++ "\n" ++ base.source[start..end] ++ "\n" ++ store ++ base.source[end..];
     spec.outputs = base.outputs ++ &[_]custom.OutputSlot{mlp.output(name, .float32)};
     return spec;
 }
 
+// Trace buffers are fresh and both channel strides and thread offsets are float4-aligned.
 pub const specs = [_]custom.KernelSpec{
     traced(gdp.specs[0], "hist_seq",
+        \\for (uint r=0; r<3; ++r)
+        \\  *reinterpret_cast<device float4*>(hist_seq+r*ch+c)=p[r];
+    ,
         \\  for (uint r=0; r<3; ++r)
-        \\    for (uint j=0; j<4; ++j) hist_seq[(size_t(t)*3+r)*ch+c+j]=p[r][j];
+        \\    *reinterpret_cast<device float4*>(hist_seq+(size_t(t + 1)*3+r)*ch+c)=p[r];
     ),
     traced(gdp.specs[1], "state_seq",
-        \\  for (uint j=0; j<4; ++j) state_seq[(size_t(t)*out_dim+i)*128+col+j]=s[j];
+        \\*reinterpret_cast<device float4*>(state_seq+i*128+col)=s;
+    ,
+        \\  *reinterpret_cast<device float4*>(state_seq+(size_t(t + 1)*out_dim+i)*128+col)=s;
     ),
 };
 
 fn traceShape(t: c_int, heads: c_int) !struct { state: [4]c_int, hist: [3]c_int } {
     if (t < 1 or t > @import("mistral5_mtp.zig").max_rows) return error.TensorShape;
     const g = gdp.Geometry.init(@intCast(heads));
-    return .{ .state = .{ t, heads, gdp.dv, gdp.dk }, .hist = .{ t, 3, @intCast(g.channels) } };
+    return .{ .state = .{ t + 1, heads, gdp.dv, gdp.dk }, .hist = .{ t + 1, 3, @intCast(g.channels) } };
 }
 
 fn fresh(shape: []const c_int) !Arr {
@@ -40,7 +47,7 @@ fn fresh(shape: []const c_int) !Arr {
 
 /// Each BF16 projection must have contiguous rows.
 /// Derives head count dynamically from `cache.state` (24 for Nano, 40 for Flash).
-/// On a failed launch discard the slot or restore its snapshot.
+/// Each successful in-place launch transfers its trace to the caller, even on later errors.
 pub fn applySeparateTrace(cache: *gdp.Cache, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: gdp.Params, opts: gdp.Options, out_state_seq: *Arr, out_hist_seq: *Arr) !Arr {
     return apply(cache, false, q, k, v, wo_gate, decay, beta, p, opts, out_state_seq, out_hist_seq);
 }
@@ -56,6 +63,7 @@ pub fn applyPackedTrace(cache: *gdp.Cache, packed_in: Arr, p: gdp.Params, opts: 
 }
 
 fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: gdp.Params, opts: gdp.Options, out_state_seq: *Arr, out_hist_seq: *Arr) !Arr {
+    std.debug.assert(out_hist_seq.ctx == null and out_state_seq.ctx == null);
     const state_shape = api.getShape(cache.state);
     if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != gdp.dv or state_shape[2] != gdp.dk) return error.TensorShape;
     const n_heads: c_int = state_shape[0];
@@ -78,9 +86,9 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try mlp.check(p.o_norm, .bfloat16, &.{out_dim});
     try mlp.check(cache.hist, .float32, &.{ 3, ch });
     const state_seq = try fresh(&shape.state);
-    errdefer api.free(state_seq);
+    errdefer if (out_state_seq.ctx == null) api.free(state_seq);
     const hist_seq = try fresh(&shape.hist);
-    errdefer api.free(hist_seq);
+    errdefer if (out_hist_seq.ctx == null) api.free(hist_seq);
     const z = try fresh(&.{ rows, ch });
     defer api.free(z);
     const y = try fresh(&.{ rows, out_dim });
@@ -95,6 +103,7 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try conv.addTemplate("COLD", .{ .boolean = cache.cold });
     try conv.addTemplate("PACKED", .{ .boolean = is_packed });
     try api.launchInPlace(try mlp.kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z, hist_seq });
+    out_hist_seq.* = hist_seq;
 
     var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, gdp.dv, gdp.dk }, .float32);
@@ -106,6 +115,7 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
     try step.addTemplate("PACKED", .{ .boolean = is_packed });
     try api.launchInPlace(try mlp.kernel(specs[1]), &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y, state_seq });
+    out_state_seq.* = state_seq;
 
     cache.cold = false;
     const gate_threads = rows * @divExact(out_dim, 2);
@@ -117,8 +127,6 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
     try gate.addTemplate("PACKED", .{ .boolean = is_packed });
     const result = try api.launch1(try mlp.kernel(gdp.specs[2]), &.{ y, wo_gate, p.o_norm }, &gate);
-    out_state_seq.* = state_seq;
-    out_hist_seq.* = hist_seq;
     return result;
 }
 
@@ -127,8 +135,8 @@ pub fn checkTraceShapes() !void {
         for (1..5) |n| {
             const t: c_int = @intCast(n);
             const shape = try traceShape(t, heads);
-            try std.testing.expectEqualSlices(c_int, &.{ t, heads, 64, 128 }, &shape.state);
-            try std.testing.expectEqualSlices(c_int, &.{ t, 3, heads * 704 }, &shape.hist);
+            try std.testing.expectEqualSlices(c_int, &.{ t + 1, heads, 64, 128 }, &shape.state);
+            try std.testing.expectEqualSlices(c_int, &.{ t + 1, 3, heads * 704 }, &shape.hist);
         }
     }
     try std.testing.expectError(error.TensorShape, traceShape(5, 24));
@@ -149,15 +157,16 @@ pub fn checkCpuPrefixes() !void {
         }
     };
     const ids = [_]u32{ 2, 7, 1, 4 };
-    var trace: [ids.len]Head = undefined;
+    var trace: [ids.len + 1]Head = undefined;
     var live: Head = .{};
-    for (ids, &trace) |id, *checkpoint| {
+    trace[0] = live;
+    for (ids, trace[1..]) |id, *checkpoint| {
         live.append(id);
         checkpoint.* = live;
     }
-    for (0..ids.len) |accepted| {
+    for (trace, 0..) |checkpoint, n| {
         var fresh_head: Head = .{};
-        for (ids[0 .. accepted + 1]) |id| fresh_head.append(id);
-        try std.testing.expectEqualDeep(fresh_head, trace[accepted]);
+        for (ids[0..n]) |id| fresh_head.append(id);
+        try std.testing.expectEqualDeep(fresh_head, checkpoint);
     }
 }
