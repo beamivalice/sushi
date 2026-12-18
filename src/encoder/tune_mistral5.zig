@@ -1,4 +1,4 @@
-//! Mistral 5 PAIR1 tuning. The only persistent activations are wide block inputs.
+//! Mistral 5 PAIR1 tuning. Checkpoint wide inputs and the Metal routed sum for block replay.
 const std = @import("std");
 const types = @import("tune_types.zig");
 const m5 = @import("tune_m5_ops.zig");
@@ -59,7 +59,7 @@ const Config = struct {
     sushi_mistral5_pack: ?struct { expert_format: Bytes, trunk_codec: Bytes, output_codec: Bytes, embedding_codec: Bytes, codebook: Bytes = "pair1", codebook_table: Bytes = "pair1-w16-v1", window: usize = 16, tile_order: Bytes = "pair_major" } = null,
     fn check(c: Config) !void {
         if (c.n_layers != c.hybrid_layer_pattern.len) return error.InvalidHybridPattern;
-        for ([_]f32{c.moe.routed_scale,c.dsa.norm_eps,c.norm_eps}) |value| {
+        for ([_]f32{ c.moe.routed_scale, c.dsa.norm_eps, c.norm_eps }) |value| {
             if (!(value > 0) or !std.math.isFinite(value)) return error.InvalidGeometry;
         }
         if (c.moe.expert_latent_dim > 2048 or
@@ -170,13 +170,24 @@ const Model = struct {
     norm: Weight = undefined,
     sha: [32]u8 = undefined,
     ctx: ?metal.Ctx = null,
+    layer: metal.UnifiedArena = undefined,
+    scratch: metal.UnifiedArena = undefined,
     ops: tune.Ops = undefined,
     kernels: m5.Ops = undefined,
     fn alloc(m: *Model) A {
         return m.arena.allocator();
     }
+    fn layerAllocator(m: *Model, tmp: *Arena) A {
+        if (m.ctx == null) return tmp.allocator();
+        m.layer.reset();
+        return m.layer.allocator();
+    }
     fn destroy(m: *Model) void {
-        if (m.ctx) |*ctx| ctx.deinit();
+        if (m.ctx) |*ctx| {
+            m.scratch.deinit();
+            m.layer.deinit();
+            ctx.deinit();
+        }
         var it = m.files.valueIterator();
         while (it.next()) |v| std.posix.munmap(v.data);
         m.src.close();
@@ -414,10 +425,19 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     hash.update(m.head.sc.tensor.raw);
     hash.final(&m.sha);
     const cpu = cfg.force_cpu or cfg.mode == .write or cfg.mode == .preflight;
-    if (!cpu) m.ctx = try metal.Ctx.init(a);
+    if (!cpu) {
+        m.ctx = try metal.Ctx.init(a);
+        m.layer = metal.UnifiedArena.init(&m.ctx.?, 64 << 20);
+        m.scratch = metal.UnifiedArena.init(&m.ctx.?, 64 << 20);
+    }
     const ctx = if (m.ctx) |*context| context else null;
     m.ops = try tune.Ops.init(a, ctx);
     m.kernels = .{ .allocator = a, .force_cpu = cpu, .ctx = ctx };
+    if (!cpu) {
+        m.ops.registerArena(&m.layer);
+        m.kernels.layer = &m.layer;
+        m.kernels.scratch = &m.scratch;
+    }
     return .{ .ptr = m, .vtable = &vtable };
 }
 
@@ -588,7 +608,7 @@ fn sigmoid(x: f32) f32 {
     return 1 / (1 + @exp(-x));
 }
 
-// Each replay owns one short-lived tape. Expert sub-tapes are consumed one at a time.
+// Each replay owns one short-lived tape.
 const Pull = struct { ctx: *anyopaque, run: *const fn (*anyopaque, *Tape) anyerror!void };
 const Tape = struct {
     a: A,
@@ -596,7 +616,14 @@ const Tape = struct {
     p: []const Buf,
     grads: ?[]Buf = null,
     divisor: f64 = 1,
+    routed_sum: ?[]f32 = null,
     pulls: std.ArrayList(Pull) = .empty,
+    temp_grad: []f32 = &.{},
+    fn tempGrad(t: *Tape, n: usize) ![]f32 {
+        if (t.m.ctx == null) return t.m.a.alloc(f32, n);
+        if (t.temp_grad.len < n) t.temp_grad = try t.a.alloc(f32, n);
+        return t.temp_grad[0..n];
+    }
     fn record(t: *Tape, op: anytype) !void {
         if (t.grads == null) return;
         const T = @TypeOf(op);
@@ -651,6 +678,8 @@ fn buildStoredPatches(ptr: *anyopaque, a: A, p: []const Buf) ![]types.OwnedPatch
 
 // Operations with a shared CPU/Metal implementation use the synchronous Ops context.
 fn make(t: *Tape, n: usize) !V {
+    // Metal producers overwrite their output. The routed sum is the exception.
+    if (t.m.ctx != null) return .{ .x = try t.a.alloc(f32, n), .g = if (t.grads != null) try zeros(t.a, n) else &.{} };
     return V.make(t.a, n, t.grads != null);
 }
 
@@ -702,11 +731,14 @@ fn gather(ops: m5.Ops, w: m5.Fast6, ids: []const u32, y: []f32) !void {
 }
 
 const Dense = struct {
-    x: V, y: V, w: m5.Fast6, ds: ?[]f32,
+    x: V,
+    y: V,
+    w: m5.Fast6,
+    ds: ?[]f32,
     fn back(o: Dense, t: *Tape) !void {
         // Several projections share each normalized input. Ops overwrites dx.
-        const dx = try t.m.a.alloc(f32, o.x.x.len);
-        defer t.m.a.free(dx);
+        const dx = try t.tempGrad(o.x.x.len);
+        defer if (t.m.ctx == null) t.m.a.free(dx);
         try t.m.kernels.fast6G1LinearBwd(o.w, o.x.x, o.y.g, dx, o.ds);
         axpy(o.x.g, dx, 1);
     }
@@ -764,10 +796,14 @@ fn norm(t: *Tape, x: V, w: Weight) !V {
 }
 
 const Mix = struct {
-    x: V, y: V, l: V, w: V, args: m5.Read,
+    x: V,
+    y: V,
+    l: V,
+    w: V,
+    args: m5.Read,
     fn back(o: Mix, t: *Tape) !void {
-        const dx = try t.m.a.alloc(f32, o.x.x.len);
-        defer t.m.a.free(dx);
+        const dx = try t.tempGrad(o.x.x.len);
+        defer if (t.m.ctx == null) t.m.a.free(dx);
         try t.m.kernels.wideReadBwd(o.args, o.y.g, dx, o.l.g, o.w.g);
         axpy(o.x.g, dx, 1);
     }
@@ -784,10 +820,16 @@ fn collapse(t: *Tape, x: V, reader: Weight, rms: Weight) !V {
 }
 
 const Write = struct {
-    x: V, w: V, r: V, u: V, extra: ?V, y: V, args: m5.Write,
+    x: V,
+    w: V,
+    r: V,
+    u: V,
+    extra: ?V,
+    y: V,
+    args: m5.Write,
     fn back(o: Write, t: *Tape) !void {
-        const dx = try t.m.a.alloc(f32, o.x.x.len);
-        defer t.m.a.free(dx);
+        const dx = try t.tempGrad(o.x.x.len);
+        defer if (t.m.ctx == null) t.m.a.free(dx);
         try t.m.kernels.wideWriteBwd(o.args, o.y.g, dx, o.u.g, o.w.g, o.r.g);
         axpy(o.x.g, dx, 1);
         if (o.extra) |e| @memcpy(e.g, o.u.g);
@@ -806,7 +848,9 @@ fn write(t: *Tape, x: V, c: Conn, u: V, extra: ?V) !V {
 }
 
 const Act = struct {
-    x: V, y: V, mode: m5.Ops.Cap,
+    x: V,
+    y: V,
+    mode: m5.Ops.Cap,
     fn back(o: Act, t: *Tape) !void {
         try t.m.kernels.activation(o.x.x, o.x.g, o.y.g, o.mode);
     }
@@ -820,7 +864,9 @@ fn activate(t: *Tape, x: V, routed: bool) !V {
 }
 
 const Conv = struct {
-    x: V, y: V, w: []f32,
+    x: V,
+    y: V,
+    w: []f32,
     fn back(o: Conv, t: *Tape) !void {
         try t.m.kernels.gdpConvBwd(o.x.x, o.w, o.y.g, o.x.g, try t.a.alloc(f32, o.w.len));
     }
@@ -836,7 +882,14 @@ fn convolve(t: *Tape, x: V, w: Tensor) !V {
 }
 
 const Delta = struct {
-    args: m5.Gdp, grad: m5.GdpGrad, state: []f32, gate: m5.NormGate, raw: V, y: V, dg: []f32, dw: []f32,
+    args: m5.Gdp,
+    grad: m5.GdpGrad,
+    state: []f32,
+    gate: m5.NormGate,
+    raw: V,
+    y: V,
+    dg: []f32,
+    dw: []f32,
     fn back(o: Delta, t: *Tape) !void {
         try t.m.kernels.gdpNormGateBwd(o.gate, o.y.g, o.raw.g, o.dg, o.dw);
         try t.m.kernels.gdpRecurrenceBwd(o.args, o.state, o.raw.g, o.grad);
@@ -911,7 +964,11 @@ fn picks(t: *Tape, x: V, w: Indexer) ![]u32 {
 }
 
 const Attention = struct {
-    args: m5.Mqa, y: V, dq: []f32, dk: []f32, dv: []f32,
+    args: m5.Mqa,
+    y: V,
+    dq: []f32,
+    dk: []f32,
+    dv: []f32,
     fn back(o: Attention, t: *Tape) !void {
         try t.m.kernels.dsaSparseMqaBwd(o.args, o.y.g, o.dq, o.dk, o.dv);
     }
@@ -927,7 +984,11 @@ fn attention(t: *Tape, x: V, q: V, k: V, v: V, w: Indexer) !V {
 }
 
 const Expert = struct {
-    x: V, y: V, w: m5.Pair1, du: []f32, dv: []f32,
+    x: V,
+    y: V,
+    w: m5.Pair1,
+    du: []f32,
+    dv: []f32,
     fn back(o: Expert, t: *Tape) !void {
         try t.m.kernels.pair1LinearBwd(o.w, o.x.x, o.y.g, o.x.g, o.dv, o.du);
     }
@@ -939,10 +1000,9 @@ fn half(a: A, x: []const f32) ![]f16 {
     return y;
 }
 
-fn project(t: *Tape, x: V, w: Pair, id: usize, round: bool) !V {
+fn projection(t: *Tape, w: Pair, id: usize) !m5.Projection {
     const k = w.u.tensor.shape[1];
     const n = w.v.tensor.shape[1];
-    const r = x.x.len / k;
     const u = try slice(t, w.u, id * k, k);
     const v = try slice(t, w.v, id * n, n);
     const rate = w.codes.shape[4];
@@ -954,10 +1014,15 @@ fn project(t: *Tape, x: V, w: Pair, id: usize, round: bool) !V {
         break :blk buf;
     };
     const codes = m5.Pair1{ .trellis_pm = words, .suh = try half(t.a, u.x), .svh = try half(t.a, v.x), .n = @intCast(rate) };
-    const y = try make(t, n * r);
-    try t.m.kernels.pair1LinearFwd(codes, x.x, y.x);
+    return .{ .w = codes, .du = u.g, .dv = v.g };
+}
+
+fn project(t: *Tape, x: V, w: Pair, id: usize, round: bool) !V {
+    const p = try projection(t, w, id);
+    const y = try make(t, x.x.len / p.w.suh.len * p.w.svh.len);
+    try t.m.kernels.pair1LinearFwd(p.w, x.x, y.x);
     if (round) try t.m.ops.roundBf16(y.x);
-    try t.record(Expert{ .x = x, .y = y, .w = codes, .du = u.g, .dv = v.g });
+    try t.record(Expert{ .x = x, .y = y, .w = p.w, .du = p.du, .dv = p.dv });
     return y;
 }
 
@@ -968,6 +1033,42 @@ const Route = struct {
     ids: []usize,
     weights: []f32,
     groups: []Group,
+    fn gpu(o: Route, t: *Tape, starts: []const usize, slots: []const usize, dw: []f32, comptime backward: bool) !void {
+        const c = t.m.c.moe;
+        const d = c.expert_latent_dim;
+        const k = c.num_experts_per_tok;
+        // This tape contains only the sign leaves. Consume their gradients
+        // after all experts finish, before the layer arena is rewound.
+        var s = Tape{ .a = t.a, .m = t.m, .p = t.p, .grads = if (backward) t.grads else null, .divisor = t.divisor };
+        const jobs = try t.a.alloc(m5.Routed, c.num_experts);
+        const input = try t.a.alloc(f32, slots.len * d);
+        const out = try t.a.alloc(f32, input.len);
+        const dx = if (backward) try t.a.alloc(f32, input.len) else &.{};
+        const dy = if (backward) try t.a.alloc(f32, input.len) else &.{};
+        for (slots, 0..) |slot, i| {
+            @memcpy(row(input, i, d), o.x.row(slot / k, d).x);
+            if (backward) for (row(dy, i, d), o.y.row(slot / k, d).g) |*v, g| {
+                v.* = g * o.weights[slot];
+            };
+        }
+        var count: usize = 0;
+        for (o.groups) |group| for (0..group.count) |j| {
+            const id = group.start + j;
+            const n = starts[id + 1] - starts[id];
+            if (n == 0) continue;
+            jobs[count] = .{ .up = try projection(&s, group.up, j), .down = try projection(&s, group.down, j), .count = n };
+            count += 1;
+        };
+        try m5.routedGpu(t.m.kernels, jobs[0..count], input, out, dy, dx);
+        for (slots, 0..) |slot, i| {
+            const dst = o.y.row(slot / k, d);
+            if (backward) {
+                dw[slot] = dot(dst.g, row(out, i, d));
+                axpy(o.x.row(slot / k, d).g, row(dx, i, d), 1);
+            } else axpy(dst.x, row(out, i, d), o.weights[slot]);
+        }
+        try s.reverse();
+    }
     fn apply(o: Route, t: *Tape, comptime backward: bool) !void {
         const c = t.m.c.moe;
         const d = c.expert_latent_dim;
@@ -984,7 +1085,9 @@ const Route = struct {
             next[id] += 1;
         }
         const dw = if (backward) try zeros(t.a, o.ids.len) else &.{};
-        for (o.groups) |group| for (0..group.count) |j| {
+        if (!t.m.kernels.force_cpu) {
+            try o.gpu(t, starts, slots, dw, backward);
+        } else for (o.groups) |group| for (0..group.count) |j| {
             const id = group.start + j;
             const indices = slots[starts[id]..starts[id + 1]];
             if (indices.len == 0) continue;
@@ -1031,7 +1134,7 @@ fn routeExperts(t: *Tape, x: V, w: Moe, counts: ?[]u64) !V {
     const ranks = try t.a.alloc(Rank, c.num_experts);
     const op = Route{
         .x = latent,
-        .y = try make(t, latent.x.len),
+        .y = try V.make(t.a, latent.x.len, t.grads != null),
         .logits = logits,
         .ids = try t.a.alloc(usize, len * k),
         .weights = try zeros(t.a, len * k),
@@ -1044,7 +1147,18 @@ fn routeExperts(t: *Tape, x: V, w: Moe, counts: ?[]u64) !V {
             if (!std.math.isFinite(v) or !std.math.isFinite(b)) return error.InvalidRouter;
             r.* = .{ .id = j, .score = (if (c.router_bias_space == .score) sigmoid(v) else v) + b };
         }
-        std.sort.pdq(Rank, ranks, {}, Rank.before);
+        if (t.m.kernels.force_cpu) {
+            std.sort.pdq(Rank, ranks, {}, Rank.before);
+        } else {
+            // Keep the same tie order without sorting hundreds of discarded scores.
+            std.sort.insertion(Rank, ranks[0..k], {}, Rank.before);
+            for (ranks[k..]) |r| {
+                if (!Rank.before({}, r, ranks[k - 1])) continue;
+                var j = k - 1;
+                while (j > 0 and Rank.before({}, r, ranks[j - 1])) : (j -= 1) ranks[j] = ranks[j - 1];
+                ranks[j] = r;
+            }
+        }
         var sum: f32 = 0;
         for (ranks[0..k], 0..) |r, j| {
             op.ids[i * k + j] = r.id;
@@ -1055,7 +1169,14 @@ fn routeExperts(t: *Tape, x: V, w: Moe, counts: ?[]u64) !V {
         if (!(sum > 0) or !std.math.isFinite(sum)) return error.InvalidRouter;
         scale(row(op.weights, i, k), c.routed_scale / sum);
     }
-    try op.apply(t, false);
+    // Reverse already reconstructs every active expert to obtain sign gradients.
+    // Save the small latent sum to avoid a third expert pass during replay.
+    if (t.grads != null and t.routed_sum != null) {
+        @memcpy(op.y.x, t.routed_sum.?);
+    } else {
+        try op.apply(t, false);
+        if (t.routed_sum) |sum| @memcpy(sum, op.y.x);
+    }
     try t.record(op);
     try t.m.ops.roundBf16(op.y.x);
     return linear(t, try norm(t, op.y, w.norm), w.up);
@@ -1118,6 +1239,13 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
         const size = len * 3 * d;
         const saved = try a.alloc([]f32, if (grads != null) m.layers.len + 1 else 1);
         for (saved) |*v| v.* = try a.alloc(f32, size);
+        const routed = try a.alloc(?[]f32, m.layers.len);
+        for (m.layers, routed) |l, *sum| {
+            sum.* = if (grads != null and m.ctx != null and l.ffn != null and l.ffn.?.moe != null)
+                try a.alloc(f32, len * m.c.moe.expert_latent_dim)
+            else
+                null;
+        }
         var x = saved[0];
         const embeds = try a.alloc(f32, len * d);
         try gather(m.kernels, try frozen(a, m.embed), batch.tokens[b * len ..][0..len], embeds);
@@ -1130,7 +1258,7 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
         for (m.layers, 0..) |l, i| {
             var tmp = Arena.init(m.a);
             defer tmp.deinit();
-            var t = Tape{ .a = tmp.allocator(), .m = m, .p = p };
+            var t = Tape{ .a = m.layerAllocator(&tmp), .m = m, .p = p, .routed_sum = routed[i] };
             const y = try block(&t, l, .{ .x = x }, if (counts) |cnt| cnt[i * e ..][0..e] else null);
             x = if (grads != null) saved[i + 1] else saved[0];
             @memcpy(x, y.x);
@@ -1141,7 +1269,7 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
         {
             var tmp = Arena.init(m.a);
             defer tmp.deinit();
-            var t = Tape{ .a = tmp.allocator(), .m = m, .p = p, .grads = grads, .divisor = denom };
+            var t = Tape{ .a = m.layerAllocator(&tmp), .m = m, .p = p, .grads = grads, .divisor = denom };
             total += try headLoss(&t, .{ .x = x, .g = dy }, batch.teacher_top_bf16[b * len * d ..][0 .. len * d], chunk);
         }
         times.head_s += elapsed(m.io, ts);
@@ -1154,7 +1282,7 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
             var tmp = Arena.init(m.a);
             defer tmp.deinit();
             divisor *= m.ops.rescaledCotangent(dy, target);
-            var t = Tape{ .a = tmp.allocator(), .m = m, .p = p, .grads = grads, .divisor = divisor };
+            var t = Tape{ .a = m.layerAllocator(&tmp), .m = m, .p = p, .grads = grads, .divisor = divisor, .routed_sum = routed[i] };
             const input = V{ .x = saved[i], .g = try zeros(t.a, size) };
             const y = try block(&t, m.layers[i], input, null);
             @memcpy(y.g, dy);
@@ -1280,6 +1408,64 @@ const Tiny = struct {
     }
 };
 
+test "tune_gpu: M5 checkpointed PAIR1 gradient parity" {
+    try metal.requireGpu();
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    {
+        var arena = Arena.init(a);
+        defer arena.deinit();
+        var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+        try t.write(td.dir);
+    }
+    var path: [1024]u8 = undefined;
+    const cfg = types.TuneConfig{
+        .pack_dir = path[0..try td.dir.realPath(testing.io, &path)],
+        .force_cpu = true,
+        .groups = try types.GroupMask.parse("ebnhgr"),
+        .head_chunk = 2,
+        .min_expert_tokens = 1,
+        .norm_lr = 0.005,
+        .trunk_lr = 0.001,
+    };
+    const batch = types.BatchView{
+        .tokens = &.{ 1, 3, 7 },
+        .teacher_top_bf16 = &@as([384]u16, @splat(0x3e80)),
+        .batch_size = 1,
+        .seq_len = 3,
+        .hidden_dim = 128,
+    };
+    const ref = try open(a, testing.io, &cfg);
+    defer ref.deinit();
+    var gpu_cfg = cfg;
+    gpu_cfg.force_cpu = false;
+    const gpu = try open(a, testing.io, &gpu_cfg);
+    defer gpu.deinit();
+    const p = try ref.initParams(a);
+    defer types.freeParamBufs(a, p);
+    const expected = try ref.initParams(a);
+    defer types.freeParamBufs(a, expected);
+    const actual = try gpu.initParams(a);
+    defer types.freeParamBufs(a, actual);
+    const cpu_loss = try ref.forwardLossAndGrads(p, batch, 2, 64, expected);
+    const gpu_loss = try gpu.forwardLossAndGrads(p, batch, 2, 64, actual);
+    try testing.expectApproxEqRel(cpu_loss.mean_kl, gpu_loss.mean_kl, 1e-3);
+    for (expected, actual, 0..) |x, y, i| {
+        var delta: f64 = 0;
+        var norm2: f64 = 0;
+        for (x.data, y.data) |u, v| {
+            const diff = @as(f64, u) - v;
+            delta += diff * diff;
+            norm2 += @as(f64, u) * u;
+        }
+        if (!(delta <= 1e-6 * norm2)) {
+            std.debug.print("M5 parameter {d} relative L2 {d}\n", .{ i, @sqrt(delta / norm2) });
+            return error.GradientMismatch;
+        }
+    }
+}
+
 test "tune_host: M5 GDP dense and sparse PAIR1 checkpointed KL" {
     const a = testing.allocator;
     var td = testing.tmpDir(.{});
@@ -1346,7 +1532,7 @@ test "tune_host: M5 GDP dense and sparse PAIR1 checkpointed KL" {
     defer cov.deinit(a);
     try testing.expectEqualSlices(u64, &.{ 0, 0, 0 }, cov.counts[0..3]);
     try testing.expectEqual(6, cov.counts[3] + cov.counts[4] + cov.counts[5]);
-    try testing.expectError(error.InvalidCoverage, ad.setCoverageWeights(&.{0,0,0,1,std.math.nan(f32),1}));
+    try testing.expectError(error.InvalidCoverage, ad.setCoverageWeights(&.{ 0, 0, 0, 1, std.math.nan(f32), 1 }));
     const keep = try optim.coverageWeights(a, cov.counts, cfg.min_expert_tokens, cfg.soft_coverage_tau);
     defer a.free(keep);
     try ad.setCoverageWeights(keep);
@@ -1452,13 +1638,13 @@ test "tune_host: M5 FAST6 gather reverses the global signed rotation" {
 
 test "tune_host: M5 Nano and Flash checkpoint geometry" {
     const fixtures = @import("mlx_host").mistral5_fixtures;
-    for ([_]Bytes{fixtures.config, fixtures.flash_config}, [_]usize{40,52}, [_]usize{768,1536}) |json, blocks, latent| {
+    for ([_]Bytes{ fixtures.config, fixtures.flash_config }, [_]usize{ 40, 52 }, [_]usize{ 768, 1536 }) |json, blocks, latent| {
         const parsed = try std.json.parseFromSlice(Config, testing.allocator, json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         var c = parsed.value;
         try c.check();
         const pattern = c.hybrid_layer_pattern;
-        try testing.expectEqual(blocks, std.mem.countScalar(u8,pattern,'M') + std.mem.countScalar(u8,pattern,'*'));
+        try testing.expectEqual(blocks, std.mem.countScalar(u8, pattern, 'M') + std.mem.countScalar(u8, pattern, '*'));
         try testing.expectEqual(latent, c.moe.expert_latent_dim);
         c.n_layers = blocks;
         try testing.expectError(error.InvalidHybridPattern, c.check());
