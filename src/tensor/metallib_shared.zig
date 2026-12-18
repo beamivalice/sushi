@@ -14,6 +14,8 @@ const router = @import("../moe_router.zig");
 const stream_compute = @import("../moe_stream_compute.zig");
 const gqmv = @import("../moe_gqmv.zig");
 const expert_bf16 = @import("../expert_bf16_kernels.zig");
+const fast8_dense = @import("../fast8_dense.zig");
+const fast6_dense = @import("../fast6_dense.zig");
 const fp8 = @import("../fp8_block.zig");
 const fp8_int8 = @import("../fp8_int8_nax.zig");
 const mtp = @import("../mtp.zig");
@@ -2387,8 +2389,8 @@ const static_specs = [_]KernelSpec{
     },
 };
 
-const all_specs = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs;
-pub const specs: []const KernelSpec = &all_specs;
+pub const specs: []const KernelSpec = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs ++
+    fast8_dense.metallib_specs ++ fast6_dense.metallib_specs;
 
 /// Engine / Metal / Route contract self-test kernels (6 tiny contract-specific self-tests; excluded from
 /// shipping `sushi.metallib` and stitched only into test/ubench metallibs when `include_test_kernels = true`).
@@ -2489,3 +2491,39 @@ pub const test_specs: []const KernelSpec = &.{
         },
     },
 };
+
+test "FAST8 resolves native f32 head and gathered bf16 embeddings" {
+    var out: custom.Resolved = undefined;
+    const w = custom.RuntimeInput{ .name = "w", .dtype = .int8 };
+    const sc = custom.RuntimeInput{ .name = "sc", .dtype = .float16 };
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast8_gemv_w8a16", &.{ .{ .name = "x", .dtype = .bfloat16 }, w, sc }, &.{.float32}, &.{
+        .{ .name = "T", .value = cd(.bfloat16) },
+        .{ .name = "OT", .value = cd(.float32) },
+        .{ .name = "G", .value = ci(128) },
+        .{ .name = "NR", .value = ci(4) },
+        .{ .name = "BM_V", .value = ci(1) },
+        .{ .name = "GROUPED", .value = .{ .boolean = false } },
+    }, &out));
+    try std.testing.expectEqual(2, out.intSlice().len);
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast8_gather_dequant", &.{ w, sc, .{ .name = "ids", .dtype = .uint32 } }, &.{.bfloat16}, &.{}, &out));
+}
+
+test "FAST6-G1 resolves quantization, both GEMVs, NAX, fallback and row operations" {
+    var out: custom.Resolved = undefined;
+    const x = custom.RuntimeInput{ .name = "x", .dtype = .bfloat16 };
+    const w = custom.RuntimeInput{ .name = "w", .dtype = .int32 };
+    const sc = custom.RuntimeInput{ .name = "sc", .dtype = .float32 };
+    const m = custom.RuntimeInput{ .name = "M_size", .dtype = .int32, .scalar = true };
+    const t = custom.RuntimeTarg{ .name = "T", .value = cd(.bfloat16) };
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_quant_a8", &.{ x, m, .{ .name = "RPAD_size", .dtype = .int32, .scalar = true } }, &.{ .int8, .float32 }, &.{t}, &out));
+    for ([_][]const u8{ "sushi_fast6_g1_gemv_w6a16", "sushi_fast6_g1_gemv_w6a16_splitk" }) |name| {
+        for ([_]i32{ 1, 2, 4, 8 }) |bm| try std.testing.expect(custom.resolveSpecs(specs, name, &.{ x, w, sc }, &.{.bfloat16}, &.{ t, .{ .name = "BM_V", .value = ci(bm) } }, &out));
+    }
+    const inputs = [_]custom.RuntimeInput{ .{ .name = "xq", .dtype = .int8 }, .{ .name = "xs", .dtype = .float32 }, w, sc, m };
+    for ([_][]const u8{ "sushi_fast6_g1_regnax32", "sushi_fast6_g1_w6a8_fallback" }) |name| {
+        try std.testing.expect(custom.resolveSpecs(specs, name, &inputs, &.{.bfloat16}, &.{t}, &out));
+    }
+    for ([_]i32{ 64, 128 }) |bm| try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_tgnax", &inputs, &.{.bfloat16}, &.{ t, .{ .name = "BM_TILE", .value = ci(bm) } }, &out));
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_dequant_rows", &.{ w, sc, .{ .name = "r0", .dtype = .int32, .scalar = true } }, &.{.bfloat16}, &.{}, &out));
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_score_shortlist", &.{ x, w, sc, .{ .name = "ids", .dtype = .uint32 } }, &.{.bfloat16}, &.{ t, .{ .name = "IT", .value = cd(.uint32) } }, &out));
+}

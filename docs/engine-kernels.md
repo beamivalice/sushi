@@ -159,6 +159,21 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
   shape and dtype. The rest of a dense, affine or FP8 projection is the queries of `qmatmulBits` and the FP8 launch,
   which the binding leaves.
 
+### FAST8 and FAST6-G1 dense projections
+
+`fast8_dense.zig` and `fast6_dense.zig` register their kernel specs in the shared catalog.
+FAST8 uses signed int8 rows with FP16 scales per 64 or 128 columns. `linearF32Out` writes
+FP32 logits directly from GEMV or NAX. For 128-column groups, `gatherDequantRows` takes
+one-dimensional uint32 IDs and returns BF16 embeddings in ID order. Each SIMD group
+rescales and inverts one H128 block. Out-of-range IDs produce zero rows.
+
+FAST6-G1 uses packed int32 rows and one FP32 scale per output channel. The row stride
+includes padded block metadata, so use `inDimFor` with the scales to recover the input
+width. `fast6_g1_tables.zig` holds the shared decode tables. GEMV uses split K for
+outputs up to 1024 channels. The NAX path uses register tiles through 64 rows and
+threadgroup tiles above that. The GEMV row count and NAX tile size specialize static
+array bounds and thread assignments.
+
 ## Batched Qwen4 decode overlap
 
 - Qwen4 batched S=1 forwards submit the live residual and pending MLP output every fourth layer. An explicit

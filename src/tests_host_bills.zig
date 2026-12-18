@@ -32,6 +32,7 @@ test {
     if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
     if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
     _ = @import("metallib_path.zig");
+    _ = @import("tensor/metallib_shared.zig");
     _ = @import("round_cost.zig");
     _ = @import("billing/bills_test.zig");
     _ = @import("billing/machine_test.zig");
