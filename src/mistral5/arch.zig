@@ -322,7 +322,7 @@ test "mistral5 params.json stub meta and consolidated index MTP advertisement" {
 
     const params_json =
         \\{"dim":3072,"n_layers":77,"vocab_size":131072,"max_seq_len":262144,
-        \\ "hybrid_layer_pattern":"L-A-L-",
+        \\ "hybrid_layer_pattern":"M-*EM-",
         \\ "gdp":{"n_qk_heads":48,"n_v_heads":48},
         \\ "moe":{"num_experts":128,"num_experts_per_tok":6,"expert_latent_dim":1024,"expert_hidden_dim":1792},
         \\ "vision_encoder":{"hidden_size":2048}}

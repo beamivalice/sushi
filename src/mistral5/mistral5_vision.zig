@@ -158,14 +158,6 @@ fn manifest(a: Allocator, v: VisionConfig) ![]Spec {
     return out;
 }
 
-pub fn residentBytes(a: Allocator, v: VisionConfig) !u64 {
-    var tmp = std.heap.ArenaAllocator.init(a);
-    defer tmp.deinit();
-    var sizes: [count]u64 = undefined;
-    for (try manifest(tmp.allocator(), v), &sizes) |*s, *size| size.* = s.bytes();
-    return mw.WeightArena.plannedMappedBytes(&sizes);
-}
-
 /// Add to a trunk map only after all reads succeed. Keys and retained slabs move together.
 pub fn loadInto(io: std.Io, model_dir: []const u8, v: VisionConfig, dst: *mw.Weights) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});

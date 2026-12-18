@@ -535,7 +535,8 @@ pub const StreamEngine = struct {
 
                     const w1_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w1.weight", .{ spec.mixer_sublayer, e });
                     const w1_p = src.entries.get(w1_key) orelse return error.MissingWeight;
-                    if (w1_p.fd != h_part.fd or w1_p.entry.offset < start_rel or w1_p.entry.offset + w1_p.entry.nbytes > end_rel)
+                    const expected_w1_bytes = @as(u64, h) * @as(u64, m.latent_dim / 2);
+                    if (w1_p.fd != h_part.fd or w1_p.entry.offset < start_rel or w1_p.entry.offset + w1_p.entry.nbytes > end_rel or w1_p.entry.nbytes != expected_w1_bytes)
                         return error.InvalidExpertOffset;
                     dst.w1_rel = @intCast(w1_p.entry.offset - start_rel);
                     dst.w1_len = @intCast(w1_p.entry.nbytes);
@@ -543,7 +544,8 @@ pub const StreamEngine = struct {
 
                     const w2_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w2.weight", .{ spec.mixer_sublayer, e });
                     const w2_p = src.entries.get(w2_key) orelse return error.MissingWeight;
-                    if (w2_p.fd != h_part.fd or w2_p.entry.offset < start_rel or w2_p.entry.offset + w2_p.entry.nbytes > end_rel)
+                    const expected_w2_bytes = @as(u64, m.latent_dim) * @as(u64, h / 2);
+                    if (w2_p.fd != h_part.fd or w2_p.entry.offset < start_rel or w2_p.entry.offset + w2_p.entry.nbytes > end_rel or w2_p.entry.nbytes != expected_w2_bytes)
                         return error.InvalidExpertOffset;
                     dst.w2_rel = @intCast(w2_p.entry.offset - start_rel);
                     dst.w2_len = @intCast(w2_p.entry.nbytes);

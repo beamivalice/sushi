@@ -134,7 +134,7 @@ pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
 
 pub fn diskTokenBytes(config: *const ModelConfig, kv_bits: u64) ?u64 {
     const c = config.mistral5 orelse return null;
-    return stateBytesPerToken(&c, kv_bits);
+    return stateBytesPerToken(&c, kv_bits) +| if (config.stream_mtp_head) drafterBytesPerToken(&c) else 0;
 }
 
 const fixtures = @import("mistral5_fixtures.zig");

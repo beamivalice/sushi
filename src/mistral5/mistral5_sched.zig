@@ -152,7 +152,8 @@ const GroupTraits = struct {
 
     pub fn groupEligible(gen: *const Generator) bool {
         return gen.drafter_on and !gen.done and !gen.spec_disabled_runtime and !gen.samplesSync() and
-            gen.sampling.constraint == null and gen.sampling.think_bound == null and gen.sampling.call_force == null;
+            gen.sampling.constraint == null and gen.sampling.think_bound == null and gen.sampling.call_force == null and
+            @import("../mtp.zig").mtpCtxWithinLimit(gen.opts.max_mtp_ctx, gen.mtpKvLen());
     }
 
     pub fn slotReadyToDraft(m: Model, gen: *const Generator, ctx: *const ForwardCtx, req: Request) bool {
@@ -243,7 +244,7 @@ const GroupTraits = struct {
     pub fn draftGroupWithCopy(
         sch: *Scheduler,
         allocator: std.mem.Allocator,
-        xfm: *Trunk,
+        _: *Trunk,
         m: Model,
         _: *group_policy.GroupSchedState,
         batch: []const *Slot,
@@ -255,7 +256,6 @@ const GroupTraits = struct {
         scope: *DraftScope,
     ) !?group_policy.PlainReason {
         const n = batch.len;
-        const spec_commit = @import("../spec_commit.zig");
         var greedy_reqs: [model.max_batch]*model.Request = undefined;
         var greedy_ids: [model.max_batch]u32 = undefined;
         var greedy_limits: [model.max_batch]usize = undefined;
@@ -293,22 +293,13 @@ const GroupTraits = struct {
             if (!scope.isCopy(d)) {
                 if (copy_only) continue;
                 const width: u32 = @intCast(@min(limit, cap / n - 1));
-                const stochastic = drafter.Hooks.stochasticDraftEnabled() and spec_commit.stochasticSpecEligible(gen.sampling);
-                if (stochastic) {
-                    var timer = Stopwatch.init(sch.io);
-                    const root = gen.sampling.draw_root orelse try generate.drawRoot(sch.io, gen.sampling.seed);
-                    const key = root ^ ((@as(u64, gen.drafter_stats.rounds) +% 1) *% 0x94D0_49BB_1331_11EB);
-                    scope.blocks[d] = try drafter.Hooks.draftMeasuredSampled(xfm, ctx, gen.next_token_id, width, gen.sampling, key, gen.sampling.draw, null);
-                    scope.draft_ns += timer.read();
-                } else {
-                    if (req.cache.pos != ctx.cache.step or req.verify != null) return error.Mistral5CachePositionMismatch;
-                    scope.blocks[d] = .{ .allocator = m.allocator, .ids = &.{}, .conf = &.{} };
-                    greedy_reqs[greedy_n] = req;
-                    greedy_ids[greedy_n] = gen.next_token_id;
-                    greedy_limits[greedy_n] = width;
-                    greedy_d[greedy_n] = d;
-                    greedy_n += 1;
-                }
+                if (req.cache.pos != ctx.cache.step or req.verify != null) return error.Mistral5CachePositionMismatch;
+                scope.blocks[d] = .{ .allocator = m.allocator, .ids = &.{}, .conf = &.{} };
+                greedy_reqs[greedy_n] = req;
+                greedy_ids[greedy_n] = gen.next_token_id;
+                greedy_limits[greedy_n] = width;
+                greedy_d[greedy_n] = d;
+                greedy_n += 1;
             }
             scope.slot_draft_idx[i] = d;
             scope.n_drafting += 1;
