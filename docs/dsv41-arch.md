@@ -124,8 +124,9 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   the same way into its mask, and later layers mask each tile with theirs. The picks are the whole row's, order and ties
   included: the running ids precede the tile's, so the merged row's ties go to the lower id as `sushi_topk` does. A
   tile scores the bits of the whole list's columns (`indexScoresTile` takes the tile's key offset, a multiple of the
-  kernel's key tile). A decode-width block (up to 16 rows) scores the packed index keys directly
-  (`indexScoresPacked`), with no unpacked copy. A trace run keeps the whole scores.
+  kernel's key tile; the non-NAX `sushi_index_tile` path scores 8 query rows per 256-thread threadgroup across two
+  padded `KT / 2` key sub-tiles with register-only head reduction). A decode-width block (up to 16 rows) scores the
+  packed index keys directly (`indexScoresPacked`), with no unpacked copy. A trace run keeps the whole scores.
 - **Decode indexer cost, by context** (`sushi-ubench run dsv41.index_decode`): the
   score pass is one thread a key and linear in keys AND rows (the FMAs and threadgroup loads of q, not the key reads, bound
   it); the top-k is one threadgroup a row. A plain step at 209k tokens cost ~4 ms more than at 5k (serial `--no-mtp`, 46079949:
