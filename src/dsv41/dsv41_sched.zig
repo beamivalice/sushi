@@ -2602,11 +2602,19 @@ test "dsv41 8x post-cliff policy: n=6..8 at 92-96% sustains full 32-row d>=3 all
         try testing.expectEqual([8]u32{ 5, 5, 5, 5, 1, 1, 1, 1 }, dw_mix);
     }
 
-    // 3. End-to-end Loop3 64L simulation across n=6, 7, 8 (plain_ms measured only at n=7, flat 3.45 ms/row curve):
+    // 3. End-to-end Loop3 64L simulation across n=6, 7, 8 (plain_ms measured only at n=7, 3.45 ms initial marginal cost):
     //    proves 0 plain_cap, 0 plain_gain oscillation at 92-96% acceptance, and clean pruning at <40%.
     var gs: group_policy.GroupSchedState = .{};
     gs.ensure(cost_policy, true);
-    gs.cost.observePlain(7, 36.0 + 7.0 * 3.45);
+    // Sum the marginal costs independently of the geometric sum used by observeVerify.
+    var timing: [33]f64 = undefined;
+    timing[0] = 36.0;
+    var untouched: f64 = 1.0;
+    for (1..timing.len) |i| {
+        timing[i] = timing[i - 1] + 3.45 * (0.15 + 0.85 * untouched);
+        untouched *= 378.0 / 384.0;
+    }
+    gs.cost.observePlain(7, timing[7]);
 
     const p94 = [_]f32{ 0.94, 0.94, 0.94, 0.94, 0.94 };
     const p92 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92 };
@@ -2643,8 +2651,7 @@ test "dsv41 8x post-cliff policy: n=6..8 at 92-96% sustains full 32-row d>=3 all
         }
         try testing.expectEqual(@as(usize, 32), total_rows);
 
-        const sim_verify_ms = 36.0 + @as(f64, @floatFromInt(total_rows)) * 3.45;
-        gs.cost.observeVerify(n, total_rows, sim_verify_ms, 0.5, 4.9);
+        gs.cost.observeVerify(n, total_rows, timing[total_rows], 0.5, 4.9);
     }
     try testing.expectApproxEqAbs(@as(f64, 3.45), gs.cost.row_ms, 0.35);
 
@@ -3358,7 +3365,8 @@ test "dsv41_sched paid draft changes marginal width without changing plain timin
     gs.cost.observePlain(4, 32);
     const mins: [4]usize = @splat(1);
     const maxs: [4]usize = @splat(2);
-    const p = [_]f32{0.24};
+    // Row five costs 1.896 ms. Break-even falls from 4 * 1.896 / 32 to 4 * 1.896 / 35.6.
+    const p = [_]f32{0.225};
     const probs: [4][]const f32 = @splat(&p);
     var perm: [4]usize = undefined;
     var out: [4]usize = undefined;

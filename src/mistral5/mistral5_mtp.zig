@@ -31,6 +31,7 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
 }
 
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
+    if (!xfm.config.expert_resident) return null;
     return if (xfm.config.hidden_size <= 4096)
         .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
     else
@@ -461,10 +462,14 @@ test "mistral5 draft chain keeps sampled rows paired through a stop and forced w
 test "mistral5 draft solo priors split at Nano width" {
     const Priors = @import("../drafter_rows.zig").CostPriors;
     var xfm: Trunk = undefined;
-    xfm.config = .{ .hidden_size = 4096 };
+    xfm.config = .{ .hidden_size = 4096, .expert_resident = false };
+    try std.testing.expectEqual(null, soloCostPriors(&xfm));
+    xfm.config.expert_resident = true;
     try std.testing.expectEqual(Priors{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }, soloCostPriors(&xfm).?);
     xfm.config.hidden_size = 4097;
     try std.testing.expectEqual(Priors{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 }, soloCostPriors(&xfm).?);
+    xfm.config.expert_resident = false;
+    try std.testing.expectEqual(null, soloCostPriors(&xfm));
 }
 
 test "mistral5 draft paired norms preserve BF16 rounding and row order" {

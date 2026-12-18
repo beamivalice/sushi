@@ -950,6 +950,10 @@ test "dsv41 borrow: the load's warm gives each engine forward, of any width, the
             const grp_seqs: [32]u64 = @splat(8);
             enterWarmGroupRows(&grp_rows, &grp_seqs, c, PoolProbe.ops);
             try testing.expectEqual(c.joinedGroupsCapOn(true, &grp_rows, &grp_seqs), PoolProbe.own);
+            // The fixed decode reserve can cover all 192 rows. Force the wide scratch to dominate too.
+            c.top_k = 32;
+            enterWarmGroupRows(&grp_rows, &grp_seqs, c, PoolProbe.ops);
+            try testing.expectEqual(c.forwardCap(192, 8), PoolProbe.own);
             try testing.expect(PoolProbe.own > c.joinedCap(&grp_seqs));
             try testing.expectEqual(@as(usize, 0), PoolProbe.n);
             try testing.expectEqual(@as(usize, 0), PoolProbe.transient_sets);
