@@ -93,7 +93,7 @@ pub fn streamedLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
         if (c <= b.min) break;
         if (c > cap) continue;
         const delta = warmChunkPeakBytes(config, kv, c) -| floor_arena;
-        if (config.expert_cache_bytes >= bills_ledger.STREAMED_ARENA_CACHE_RATIO *| delta or delta <= per_slot) return c;
+        if (config.expert_cache_bytes >= bills_ledger.streamedArenaCacheRatio(c) *| delta or delta <= per_slot) return c;
     }
     return b.min;
 }

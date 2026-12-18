@@ -2833,3 +2833,118 @@ test "issue #1156: tight-budget per_slot sawtooth, layer_floor_bytes floor invar
     }
     try t.expectEqual(80 * GiB, prev_gb96_bytes);
 }
+
+test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead of burning 5 slots for 4096 while preserving monotonicity" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const status_mod = @import("../status.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    const saved_max_chunk = settings_resolve.launch.prefill_chunk_max;
+    const saved_margin = bills_machine.bill_margin_override.*;
+    const saved_mem = status_mod.total_mem_override;
+    const saved_disk = bills_server_state.prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.prefix_cache_mem_flag;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+        settings_resolve.launch.prefill_chunk_max = saved_max_chunk;
+        bills_machine.bill_margin_override.* = saved_margin;
+        status_mod.total_mem_override = saved_mem;
+        bills_server_state.prefix_cache_disk_flag = saved_disk;
+        bills_server_state.prefix_cache_mem_flag = saved_ram;
+    }
+
+    bills_server_state.server_config.max_context_size = 262_144;
+    bills_server_state.max_concurrent_flag = 1;
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = 8192;
+    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    status_mod.total_mem_override = 48 * GiB;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = false,
+    };
+    cfg.dsv41 = try dsv41_config.releaseStqForTest();
+    const own = &cfg.dsv41.?;
+    cfg.num_hidden_layers = own.layers;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_experts = own.experts;
+    cfg.num_experts_per_tok = own.top_k;
+    cfg.hidden_size = own.dim;
+    cfg.moe_intermediate_size = own.moe_inter;
+    cfg.expert_hidden = own.moe_inter;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    @import("../cooler_side.zig").forTest(&cfg, true);
+    defer @import("../cooler_side.zig").forTest(&cfg, false);
+
+    // 48 GB Mac / 42 GiB budget with 2.7bpw pack geometry (~559 MB/slot across 40 MoE layers).
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_slot_target: u64 = 559_000_000;
+    const per_expert: u64 = per_slot_target / layers;
+    cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+
+    const budget_42 = 42 * GiB;
+    const pk = streaming_budget.StreamingPack{
+        .streamed = cfg,
+        .split = .{ .trunk = 10_323 * MiB, .mtp = 0, .vision = 0 },
+        .per_expert = per_expert,
+    };
+    const ev_42 = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_42, false, 0, false)).fits;
+    try t.expect(!ev_42.breakdown.resident);
+    // Wide 12x ratio keeps 42 GiB at chunk 2048 instead of burning ~2.4 GB / 5 slots for 4096.
+    try t.expectEqual(@as(u32, 2048), ev_42.breakdown.reserved_chunk);
+
+    // Compare against explicit --prefill-chunk-min 4096: keeping 2048 recovers multiple expert slots/layer.
+    settings_resolve.launch.prefill_chunk_min = 4096;
+    const ev_42_at_4096 = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_42, false, 0, false)).fits;
+    settings_resolve.launch.prefill_chunk_min = null;
+    try t.expectEqual(@as(u32, 4096), ev_42_at_4096.breakdown.reserved_chunk);
+    try t.expect(ev_42.breakdown.slots_per_layer >= ev_42_at_4096.breakdown.slots_per_layer + 2);
+
+    // Monotonicity across a 1.8 GB downward weight sweep at 42 GiB: reserved_chunk never drops as weights shrink.
+    var prev_res: u32 = 0;
+    var w_mib: u64 = 10_923;
+    while (w_mib >= 9_123) : (w_mib -= 150) {
+        const p_w = streaming_budget.StreamingPack{
+            .streamed = cfg,
+            .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
+            .per_expert = per_expert,
+        };
+        const ev_w = (try streaming_budget.solveMemoryBudgetForPack(&p_w, budget_42, false, 0, false)).fits;
+        try t.expect(ev_w.breakdown.reserved_chunk >= prev_res);
+        prev_res = ev_w.breakdown.reserved_chunk;
+    }
+
+    // Roomy 96+ GB Mac budget (80 GiB) still reserves 4096 cleanly under the 12x wide ratio
+    // (holds for both INT8 NAX and FP16 host wide-byte estimates), and the exact 12x boundary flips 2048 -> 4096.
+    status_mod.total_mem_override = 96 * GiB;
+    const ev_80 = (try streaming_budget.solveMemoryBudgetForPack(&pk, 80 * GiB, false, 0, false)).fits;
+    try t.expectEqual(@as(u32, 4096), ev_80.breakdown.reserved_chunk);
+
+    const kv = bills_policy.defaultKvBits(&ev_42.config);
+    const delta_4096 = bills_mlx.warmChunkPeakBytes(&ev_42.config, kv, 4096) -| bills_mlx.warmChunkPeakBytes(&ev_42.config, kv, 512);
+    var boundary_cfg = ev_42.config;
+    boundary_cfg.expert_cache_slots = 64;
+    boundary_cfg.expert_cache_bytes = bills_ledger.STREAMED_WIDE_ARENA_CACHE_RATIO *| delta_4096 -| 1;
+    try t.expectEqual(@as(u32, 2048), bills_mlx.streamedLedgerArenaChunk(&boundary_cfg));
+    boundary_cfg.expert_cache_bytes = bills_ledger.STREAMED_WIDE_ARENA_CACHE_RATIO *| delta_4096;
+    try t.expectEqual(@as(u32, 4096), bills_mlx.streamedLedgerArenaChunk(&boundary_cfg));
+}

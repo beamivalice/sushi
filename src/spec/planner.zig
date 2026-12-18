@@ -197,8 +197,13 @@ pub const SoloPolicy = struct {
     const ladder_down_streak: u8 = 2;
 
     pub const gate_cfg: cost_model.EpisodeConfig = .{
+        .margin = 0.12,
         .episode_reprice = true,
-        .fast_backoff = .{ .only_on_loss = true },
+        .fast_backoff = .{
+            .only_on_loss = true,
+            .min_loss_streak = 3,
+            .max_loss_frac = 0.5,
+        },
     };
 
     /// Resident loads (`prior < 5 ms`) skip twitchy 5-round `fast_backoff` so bimodal prose miss streaks
@@ -315,8 +320,19 @@ pub const SoloPolicy = struct {
             const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
             o.* = cal.probability(sigmoidF32(c));
         }
+        const m = @min(n, self.range.max_rows - 1);
         const costs = self.cost.costs();
-        const chosen = chooseRows(p[0..@min(n, self.range.max_rows - 1)], &costs).rows;
+        var chosen = chooseRows(p[0..m], &costs).rows;
+        // Once a block is already drafted, avoid dismissing it to 1 row when verifying `d1`
+        // strictly beats 1-row throughput (only lost to ROW_TIE) or before the first streamed
+        // serial probe has measured `plain_ms` (where the 28 ms default over-penalizes step/plain).
+        if (chosen == 1 and m > 0) {
+            const r1 = 1.0 / costs[1];
+            const r2 = (1.0 + p[0]) / costs[2];
+            if (r2 > r1 or (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured and p[0] >= 0.25)) {
+                chosen = 2;
+            }
+        }
         return std.math.clamp(chosen, self.range.min_rows, self.range.max_rows);
     }
 
@@ -332,15 +348,16 @@ pub const SoloPolicy = struct {
 
     pub fn observeRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
         self.observeGroupedRound(conf, verified, accepted);
-        if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured and verified >= 2) {
-            // Avoid fitting marginal row cost against the unmeasured streamed default plain prior.
+        if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured) {
+            // Before the first serial probe (or an un-clamped serial plain sample), update draft_ms
+            // only so neither multi-row rounds nor dismissed 1-row blocks fit step_ms or leak plain_measured.
             self.cost.observeDraftOnly(draft_ms);
         } else {
             self.cost.observeRound(verified, verify_ms, draft_ms);
         }
         const round_ms: f32 = draft_ms + verify_ms;
-        // Defer streamed fast-backoff until the first serial probe or an un-clamped plain sample.
-        const backoff_ref: ?f32 = if (self.isStreamedCost() and self.gate.serial_ms == null and (verified >= 2 or !self.cost.plain_measured))
+        // Defer streamed fast-backoff until the first serial probe or an un-clamped serial plain sample.
+        const backoff_ref: ?f32 = if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured)
             null
         else
             self.cost.streamed_backoff_ms orelse self.cost.plain_ms;
@@ -351,8 +368,7 @@ pub const SoloPolicy = struct {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n: usize = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
-        const low_hit = if (self.isStreamedCost()) accepted < short_drafts else accepted == 0;
-        self.low_stages = if (low_hit) self.low_stages +| 1 else 0;
+        self.low_stages = if (accepted == 0) self.low_stages +| 1 else 0;
         const pld_extended_full = n > 0 and verified > 1 + n and accepted >= n;
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
         self.updateDraftLadder(stage_accepted, !pld_extended_full);
@@ -399,15 +415,18 @@ pub const SoloPolicy = struct {
         self.cost.plain_measured = true;
         if (serial > old * 1.10) {
             self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+            self.cost.resetStepWindow();
             if (self.gate.cfg.fast_backoff) |fb| {
                 // Clear stale fast-backoff debt from the lower baseline and scale edge to the measured plain step.
                 const floor_edge: f32 = @max(fb.edge_start, if (self.isStreamedCost()) serial * 0.5 else fb.edge_start);
                 self.gate.edge = @max(self.gate.edge, floor_edge);
                 self.gate.owed = 0;
                 self.gate.period = 1;
+                self.gate.loss_streak = 0;
             }
         } else if (serial < old * 0.90) {
             self.cost.step_ms = @max(self.cost.step_ms, self.cost.prior);
+            self.cost.resetStepWindow();
         }
     }
 
