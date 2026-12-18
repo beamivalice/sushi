@@ -438,37 +438,43 @@ pub const smat_source =
     \\            w_tg[wr_l][col_k+2*n+1]=half(m5_fp4[byte>>4]);
     \\        }
     \\    }else if(tid<160){
-    \\        sw_tg[s_tid]=wr_s<N?m5_scale(m5_decode_ue8m0_scale_hoisted(meta,wr_s*blocks+k,padding,origin,scale_ptr,scale_ptr,esc_idx,esc_val)):0.0f;
+    \\        sw_tg[s_tid]=wr_s<N?m5_scale(!meta.mode?scale_ptr[size_t(wr_s)*blocks+k]:m5_decode_ue8m0_scale_hoisted(meta,wr_s*blocks+k,padding,origin,scale_ptr,scale_ptr,esc_idx,esc_val)):0.0f;
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(m<live){
-    \\        simdgroup_matrix<half,8,8> left[4];
-    \\        #pragma unroll
+    \\        simdgroup_float8x8 sum[4];
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint v=0;v<4;v++) sum[v]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\        #pragma clang loop unroll(disable)
     \\        for(uint u=0;u<4;u++){
     \\            float2 xv=*reinterpret_cast<const device float2*>(x+a+k*32+8*u+j);
-    \\            left[u].thread_elements()[0]=half(xv.x);
-    \\            left[u].thread_elements()[1]=half(xv.y);
-    \\        }
-    \\        #pragma unroll
-    \\        for(uint v=0;v<4;v++){
-    \\            simdgroup_float8x8 sum=make_filled_simdgroup_matrix<float,8,8>(0.0f);
-    \\            #pragma unroll
-    \\            for(uint u=0;u<4;u++){
+    \\            simdgroup_matrix<half,8,8> left;
+    \\            left.thread_elements()[0]=half(xv.x);
+    \\            left.thread_elements()[1]=half(xv.y);
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint v=0;v<4;v++){
     \\                simdgroup_matrix<half,8,8> right;
     \\                simdgroup_load(right,&w_tg[v*8][u*8],32,ulong2(0,0),true);
-    \\                simdgroup_multiply_accumulate(sum,left[u],right,sum);
+    \\                simdgroup_multiply_accumulate(sum[v],left,right,sum[v]);
     \\            }
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint v=0;v<4;v++){
     \\            float2 scales=float2(sw_tg[v*8+j],sw_tg[v*8+j+1]);
-    \\            acc[v]=fma(float2(sum.thread_elements()[0],sum.thread_elements()[1]),scales,acc[v]);
+    \\            acc[v]=fma(float2(sum[v].thread_elements()[0],sum[v].thread_elements()[1]),scales,acc[v]);
     \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
     \\if(m<live && m+i<live){
     \\    size_t dst=FUSE_ACT?size_t(r)*uint(PITCH):size_t(slots[r])*N;
-    \\    for(uint v=0;v<4;v++) for(uint t=0;t<2;t++){
-    \\        float y=acc[v][t];
-    \\        out[dst+tile+8*v+j+t]=FUSE_ACT?m5_act(y,as_type<float>(CLAMP)):y;
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint v=0;v<4;v++){
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint t=0;t<2;t++){
+    \\            float y=acc[v][t];
+    \\            out[dst+tile+8*v+j+t]=FUSE_ACT?m5_act(y,as_type<float>(CLAMP)):y;
+    \\        }
     \\    }
     \\}
 ;
