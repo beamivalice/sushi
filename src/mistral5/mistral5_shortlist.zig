@@ -1,4 +1,4 @@
-//! Draft-only H128 shortlist. Each strided bucket contributes one FAST8 rerank candidate.
+//! Draft-only H128 shortlist. Each strided bucket contributes one rerank candidate.
 //! The coarse2 metallib entry points consume one weight sign bit and two activation planes.
 const std = @import("std");
 const mlp = @import("mistral5_mlp.zig");
@@ -167,6 +167,40 @@ const scalar = [_]mlp.custom.KernelSpec{
     },
 };
 
+const fast6 = @import("../fast6_dense.zig");
+const build_g1: mlp.custom.KernelSpec = .{
+    .name = "sushi_m5_build_coarse2_g1",
+    .inputs = &.{ input("w", .int32), input("sc", .float32) },
+    .outputs = scalar[0].outputs,
+    .params = &.{.{ .name = "G", .kind = .fc_int }},
+    .header = fast6.G1_HEADER,
+    .source =
+    \\const uint v=threadgroup_position_in_grid.x, lane=thread_index_in_simdgroup;
+    \\const device uint* row=(const device uint*)(w+size_t(v)*w_shape[1]);
+    \\const device ushort* meta=(const device ushort*)(row+24*G);
+    \\float sum=0.f;
+    \\for(uint j=lane;j<4u*G;j+=32){
+    \\    const uint g=j/4;
+    \\    uint bits=0;
+    \\    #pragma unroll
+    \\    for(uint part=0;part<2;part++){
+    \\        char4 q[4];
+    \\        fast6_g1_decode16(row+24*g,meta[g],2*(j%4)+part,q[0],q[1],q[2],q[3]);
+    \\        #pragma unroll
+    \\        for(uint k=0;k<4;k++){
+    \\            float4 z=float4(q[k])*sc[v];
+    \\            sum+=dot(abs(z),float4(1.f));
+    \\            #pragma unroll
+    \\            for(uint i=0;i<4;i++) bits|=uint(z[i]>=0.f)<<(16*part+4*k+i);
+    \\        }
+    \\    }
+    \\    codes[v*4*G+j]=bits;
+    \\}
+    \\float mean=simd_sum(sum)/float(128*G);
+    \\if(lane==0) scales[v]=half(mean);
+    ,
+};
+
 pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
     .{
         .name = "sushi_m5_coarse2_topk_batch",
@@ -271,6 +305,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\confidence+=row;
         ++ "\n" ++ pickBody,
     },
+    build_g1,
 };
 
 pub const max_slots = 8;
@@ -311,7 +346,11 @@ fn coarse(m: *Model, d: c_int, v: c_int) !?[2]A {
     var cfg: api.KernelConfig = .{ .grid = .{ 32 * v, 1, 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ v, @divExact(d, 32) }, .uint32);
     try cfg.addOutput(&.{v}, .float16);
-    const pair = try api.launch2(try mlp.kernel(specs[0]), &.{ o.weight, o.scales }, &cfg);
+    const builder = if (o.mode == .fast6_g1) blk: {
+        try cfg.addTemplate("G", .{ .int = @divExact(d, 128) });
+        break :blk try mlp.kernel(build_g1);
+    } else try mlp.kernel(scalar[0]);
+    const pair = try api.launch2(builder, &.{ o.weight, o.scales }, &cfg);
     store.map.putAssumeCapacityNoClobber(k, pair[0]);
     store.map.putAssumeCapacityNoClobber(sk, pair[1]);
     return pair;
@@ -332,32 +371,36 @@ fn pick(scores: A, ids: ?A, vocab: u32) !Pick {
     return .{ .id = (try api.hostResult(u32, result[0], vocab))[0], .conf = (try api.hostResult(f32, result[1], null))[0] };
 }
 
-pub fn pickDraft(m: *Model, h: A) !Pick {
+pub fn coarseGeometry(v: u32, d: u32) bool {
+    return v >= buckets and v <= std.math.maxInt(c_int) / 32 and d > 0 and d <= 8192 and d % 128 == 0;
+}
+
+pub fn supportsCoarse(mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"), v: c_int, d: c_int) bool {
+    return (mode == .fast8 or mode == .fast6_g1) and v > 0 and d > 0 and coarseGeometry(@intCast(v), @intCast(d));
+}
+
+fn rerankDraft(m: *Model, x: A, ids: A, groups: c_int, n: c_int) !A {
     const o = m.weights.output;
-    const v: c_int = @intCast(m.config.vocab_size);
-    const d: c_int = @intCast(m.config.dim);
-    if (try mlp.rows(h, d) != 1) return error.TensorShape;
-    if (o.mode == .fast8 and v >= buckets and d <= 8192 and @mod(d, 128) == 0 and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
-        if (try coarse(m, d, v)) |pair| {
-            const x = try fast8.rotateA16Rows(m.s, h);
-            defer api.free(x);
-            const groups = candidateCount(v);
-            var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
-            try cfg.addOutput(&.{groups}, .uint32);
-            const ids = try api.launch1(try mlp.kernel(specs[1]), &.{ x, pair[0], pair[1] }, &cfg);
-            defer api.free(ids);
-            var rerank: api.KernelConfig = .{ .grid = .{ 32 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
-            try rerank.addOutput(&.{groups}, .float32);
-            const scores = try api.launch1(try mlp.kernel(specs[2]), &.{ x, o.weight, o.scales, ids }, &rerank);
-            defer api.free(scores);
-            return pick(scores, ids, m.config.vocab_size);
-        }
+    const shape: []const c_int = if (n == 1) &.{groups} else &.{ n, groups };
+    if (o.mode == .fast6_g1) {
+        const flat = try api.reshape(ids, &.{n * groups});
+        defer api.free(flat);
+        var cfg: api.KernelConfig = .{ .grid = .{ 128 * @divTrunc(groups + 15, 16), n, 1 }, .group = .{ 128, 1, 1 } };
+        try cfg.addOutput(shape, .float32);
+        try cfg.addTemplate("T", .{ .dtype = .float32 });
+        try cfg.addTemplate("IT", .{ .dtype = .uint32 });
+        return api.launch1(try mlp.kernel(fast6.g1_score_spec), &.{ x, o.weight, o.scales, flat }, &cfg);
     }
-    const logits = try m.lmHead(h);
-    defer api.free(logits);
-    const flat = try api.reshape(logits, &.{v});
-    defer api.free(flat);
-    return pick(flat, null, m.config.vocab_size);
+    var cfg: api.KernelConfig = .{ .grid = .{ 32 * groups, n, 1 }, .group = .{ 128, 1, 1 } };
+    try cfg.addOutput(shape, .float32);
+    const kernel = if (n == 1) try mlp.kernel(specs[2]) else try mlp.kernel(specs[5]);
+    return api.launch1(kernel, &.{ x, o.weight, o.scales, ids }, &cfg);
+}
+
+pub fn pickDraft(m: *Model, h: A) !Pick {
+    var out: [1]Pick = undefined;
+    try pickDraftBatch(m, h, &out);
+    return out[0];
 }
 
 fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
@@ -387,31 +430,46 @@ fn pickRows(scores: A, ids: ?A, vocab: u32, out: []Pick) !void {
 }
 
 pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
-    if (out.len == 1) {
-        out[0] = try pickDraft(m, h);
-        return;
-    }
     const o = m.weights.output;
     const v: c_int = @intCast(m.config.vocab_size);
     const d: c_int = @intCast(m.config.dim);
     const n = try mlp.rows(h, d);
     if (n != out.len or n > max_slots) return error.TensorShape;
-    if (o.mode == .fast8 and v >= buckets and d <= 8192 and @mod(d, 128) == 0 and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
+    if (supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
         if (try coarse(m, d, v)) |pair| {
-            const x = try fast8.rotateA16Rows(m.s, h);
+            // Share one rotation. FAST6-G1 retains F32 for exact reranking.
+            const g1 = o.mode == .fast6_g1;
+            const promoted = if (g1) try api.astype(h, .float32) else api.none;
+            defer api.free(promoted);
+            const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h);
             defer api.free(x);
+            const rounded = if (g1) try api.astype(x, .bfloat16) else api.none;
+            defer api.free(rounded);
+            const query = if (g1) rounded else x;
             const groups = candidateCount(v);
-            const ids = try coarseBatch(x, pair, groups, n);
+            const ids = if (n == 1) blk: {
+                var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+                try cfg.addOutput(&.{groups}, .uint32);
+                break :blk try api.launch1(try mlp.kernel(specs[1]), &.{ query, pair[0], pair[1] }, &cfg);
+            } else try coarseBatch(query, pair, groups, n);
             defer api.free(ids);
-            var rerank: api.KernelConfig = .{ .grid = .{ 32 * groups, n, 1 }, .group = .{ 128, 1, 1 } };
-            try rerank.addOutput(&.{ n, groups }, .float32);
-            const scores = try api.launch1(try mlp.kernel(specs[5]), &.{ x, o.weight, o.scales, ids }, &rerank);
+            const scores = try rerankDraft(m, x, ids, groups, n);
             defer api.free(scores);
+            if (n == 1) {
+                out[0] = try pick(scores, ids, m.config.vocab_size);
+                return;
+            }
             return pickRows(scores, ids, m.config.vocab_size, out);
         }
     }
     const logits = try m.lmHead(h);
     defer api.free(logits);
+    if (n == 1) {
+        const flat = try api.reshape(logits, &.{v});
+        defer api.free(flat);
+        out[0] = try pick(flat, null, m.config.vocab_size);
+        return;
+    }
     return pickRows(logits, null, m.config.vocab_size, out);
 }
 
@@ -586,6 +644,35 @@ pub fn checkGpu() !void {
     const tied = try pickDraft(&m, x);
     try std.testing.expectEqual(0, tied.id);
     try std.testing.expectApproxEqAbs(@as(f32, -@log(2047.0)), tied.conf, 1e-6);
+
+    // Opposite queries must select different rows from the same bucket.
+    const words = comptime @import("../fast6_g1_tables.zig").wordsForK(128);
+    const packed_rows_g1 = try std.testing.allocator.alloc([words]u32, 2048);
+    defer std.testing.allocator.free(packed_rows_g1);
+    @memset(packed_rows_g1, @splat(0));
+    var sc: [2048]f32 = @splat(0);
+    for ([_]usize{ 549, 1573 }, 0..) |id, side| {
+        sc[id] = 0.5;
+        for (data, 0..) |bits, i| {
+            if ((bits >> 15) != side) packed_rows_g1[id][16 + i / 16] |= @as(u32, 2) << @intCast(2 * (i % 16));
+        }
+    }
+    const g1_w = try api.newData(packed_rows_g1.ptr, &.{ 2048, words }, .int32);
+    defer api.free(g1_w);
+    const g1_sc = try api.newData(&sc, &.{ 1, 2048 }, .float32);
+    defer api.free(g1_sc);
+    m.weights.output = .{ .mode = .fast6_g1, .weight = g1_w, .scales = g1_sc };
+    var opposite = [2][128]u16{ h, h };
+    opposite[1][0] ^= 0x8000;
+    const queries = try api.newData(&opposite, &.{ 2, 128 }, .bfloat16);
+    defer api.free(queries);
+    try pickDraftBatch(&m, queries, picks[0..2]);
+    try std.testing.expectEqual(549, picks[0].id);
+    try std.testing.expectEqual(1573, picks[1].id);
+    const solo = try pickDraft(&m, x);
+    try std.testing.expectEqual(picks[0].id, solo.id);
+    try std.testing.expectApproxEqAbs(picks[0].conf, solo.conf, 1e-4);
+    try std.testing.expectEqual(4, m.storage.map.count());
 }
 
 fn checkSpikedRecall() !void {

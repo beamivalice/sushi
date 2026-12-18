@@ -1212,7 +1212,8 @@ pub const ModelConfig = struct {
     /// its precision: both the dense HF layout and an MLX pack's per-projection
     /// banks stream. The disk-side half of the answer is the discovery layout probe.
     pub fn supportsExpertStreaming(self: *const ModelConfig) bool {
-        return expert_quant.isExpertStreamingArch(self.model_type) and self.expertLayerCount() > 0 and self.num_experts > 0 and
+        return !arch_config.expertStream(self).resident_only and expert_quant.isExpertStreamingArch(self.model_type) and
+            self.expertLayerCount() > 0 and self.num_experts > 0 and
             self.num_experts_per_tok > 0 and self.hidden_size > 0 and self.moe_intermediate_size > 0;
     }
 
@@ -1479,6 +1480,7 @@ pub const ModelConfig = struct {
     /// read as they are, whatever the trunk's own width says.
     pub fn expertStreamingRequired(self: *const ModelConfig) bool {
         const facts = arch_config.facts(self) orelse arch_config.Facts{};
+        if (arch_config.expertStream(self).resident_only) return false;
         if (facts.streams_experts) return true;
         if (self.expert_layout == .exl3_k4) return false;
         if (!self.supportsExpertStreaming()) return false;

@@ -1,4 +1,6 @@
 //! The STQ/EXL3 encoder behind `bento`. Imports `sushi_exl3` for the codebooks and decoders.
+pub const mistral5_stq_plan = @import("mistral5_stq_plan.zig");
+pub const mistral5_stq_pack = @import("mistral5_stq_pack.zig");
 pub const affine = @import("affine.zig");
 pub const capture = @import("capture.zig");
 pub const calib = @import("calib.zig");
@@ -44,6 +46,8 @@ pub const stq_tensor = @import("stq_tensor.zig");
 pub const vision_affine = @import("vision_affine.zig");
 
 test {
+    _ = mistral5_stq_plan;
+    _ = mistral5_stq_pack;
     _ = affine;
     _ = capture;
     _ = calib;

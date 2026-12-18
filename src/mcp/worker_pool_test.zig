@@ -476,6 +476,10 @@ test "worker_pool: deliverBoardNotificationWithMode handles wake, none, self-ski
     defer by_old_id.release();
     try testing.expectEqualStrings(wid1, by_old_id.id);
 
+    // The replacement worker clears telemetry when its initial turn finishes.
+    const settled = try pool.status(wid2, 3000, 10, null);
+    defer a.free(settled);
+
     // List status surfaces `active_tool` and `last_error` when present.
     {
         by_name_live.tel.mu.lockUncancelable(io);

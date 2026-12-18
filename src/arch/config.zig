@@ -871,6 +871,8 @@ test "smallerPack: a published pack knows whether a smaller pack of its model ex
 // ============================================================================
 
 pub const ExpertStreamTraits = struct {
+    /// This pack has no streamable layout even if the architecture normally streams.
+    resident_only: bool = false,
     /// `--drop-expert` is accepted.
     drop_expert: bool = false,
     /// `--ssd-prefetch` is accepted: the arch has an expert prefetcher.

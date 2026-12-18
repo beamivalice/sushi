@@ -567,7 +567,8 @@ composite.
 
 In `params.json`, `sushi_mistral5_pack` records `format = "mistral5_lossless_v1"`,
 `pack_version = 1`, `trunk_codec` (`fast6_g1` by default or `fast8`),
-`output_codec` (`fast8` by default or `bf16`), `embedding_codec = "fast8"`,
+`output_codec` (`fast8` by default, `bf16` or `fast6_g1`),
+`embedding_codec` (`fast8` by default or `fast6_g1`),
 `expert_format = "mxfp4"`, `prune_mode` (`per_expert` or `per_layer`) and
 `block32_only`. Dense quantization is lossy. Expert UE8M0 scale coding is lossless.
 
@@ -591,12 +592,35 @@ then sign), low lanes first. Metadata bits 0–3 select the E2M2 scale,
 of eBCH(128,12,56). This costs 6.125 bits per weight plus row padding
 and the F32 row scale.
 
-`output.weight` never uses FAST6-G1. Token embeddings use FAST8 when
+In lossless-v1 packs, token embeddings default to FAST8 when
 K is a multiple of 128. Other widths for embeddings and trunk matrices
 retain the original dtype. Pixtral vision and adapters, routers, indexer
 `wk` and `weights_proj`, norms, convolutions, biases and vectors retain
 their source precision. Re-encoded BF16 matrices omit their paired F32
 `.qscale_weight`. Dry-run payload totals exclude headers and JSON.
+
+### Mistral 5 STQ
+
+With `format = "mistral5_stq_v1"` and `expert_format = "pair1"`, trunk and
+MTP experts are resident W16 PAIR1 groups in router order. They bypass
+MXFP4 streaming discovery even when a streaming budget is set. The
+squared-ReLU tanh clamp is 16 and the router selects at most 16 experts.
+Each row of `experts.pair1_meta` (U32, G × 4) gives the expert count, padded hidden
+width, W1 rate and W2 rate. A legacy G × 3 row uses its last value for
+both projections. Each rate is one of 24, 28, 32, 36, 40, 44, 48, 56 or 64
+in sixteenths of a bit per weight.
+
+For a group of C experts, hidden width H and latent width L,
+`experts.g{i}.w1.trellis_pm` is U16 [C,H/32,L/16,2,rate_n1] and
+`w2.trellis_pm` is U16 [C,L/32,H/16,2,rate_n2]. Billing sums the actual
+bytes of both trellises, their F16 signs and scales, and the metadata.
+
+Embeddings and the output head can use FAST6-G1. Single and batched MTP
+drafts use the same coarse2 bucket search for eligible FAST8 and FAST6-G1
+heads. FAST6-G1 builds the sign table from decoded blocks and rescores
+candidates with F32 logits. With MTP enabled, the resident bill includes
+one sign bit per weight and one F16 mean per vocabulary row, rounded
+separately to the pool size classes. Verification uses the full head.
 
 ### Mistral 5 resident layout
 
@@ -606,7 +630,7 @@ outputs and the MTP head. The loader also accepts BF16 embeddings. It widens
 residual logits and GDP decay vectors to F32 and joins the Q, K and V convolution
 weights in channel order once. Preflight prices these resident slots.
 
-Each `layers.{i}.experts` or `mtp_layers.0.experts` shard ends with U32
+Each MXFP4 `layers.{i}.experts` or `mtp_layers.0.experts` shard ends with U32
 `expert_h[E]` and U64 `offsets[E+1]`. Offsets delimit experts in bytes from
 the start of the shard payload. For height H and latent width L, each expert
 has U8 `w1.weight[H,L/2]` and `w2.weight[L,H/2]`. A zero height becomes a

@@ -7,6 +7,16 @@ const Config = cfg.Config;
 const DsaConfig = cfg.DsaConfig;
 const Weights = @import("../model_weights.zig").Weights;
 
+pub const Pair1Meta = struct {
+    words: []const u32,
+    stride: usize,
+
+    pub fn length(shape: []const c_int) !usize {
+        if (shape.len != 2 or shape[0] <= 0 or shape[0] > 512 or (shape[1] != 3 and shape[1] != 4)) return error.InvalidWeightShape;
+        return @intCast(shape[0] * shape[1]);
+    }
+};
+
 pub const DenseLin = struct {
     weight: Arr,
     mode: enum { bf16, mxfp8, fast8, fast6_g1 } = .bf16,
@@ -49,10 +59,12 @@ pub const LatentMoeW = struct {
     shared_experts: DenseMlpW,
     bank: Bank,
 };
+const pair1_moe = @import("mistral5_pair1_moe.zig");
 const ragged = @import("mistral5_lossless_kernels.zig");
 pub const Bank = union(enum) {
     dense: struct { w1: Arr, w1_scale: Arr, w2: Arr, w2_scale: Arr },
     ragged: ragged.RaggedBank,
+    pair1: pair1_moe.Pair1MoeBank,
     streamed: u16,
 };
 pub const BlockW = struct {
@@ -93,10 +105,18 @@ pub const ModelWeights = struct {
     }
 
     pub fn deinit(self: *ModelWeights, allocator: std.mem.Allocator) void {
+        freeGroups(allocator, self.blocks);
+        if (self.mtp) |head| if (head.moe.bank == .pair1) allocator.free(head.moe.bank.pair1.groups);
         allocator.free(self.blocks);
         self.* = undefined;
     }
 };
+
+fn freeGroups(a: std.mem.Allocator, blocks: []const BlockW) void {
+    for (blocks) |*block| {
+        if (block.ffn == .moe and block.ffn.moe.bank == .pair1) a.free(block.ffn.moe.bank.pair1.groups);
+    }
+}
 
 pub const Kind = enum {
     bf16,
@@ -109,6 +129,7 @@ pub const Kind = enum {
     i32,
     f16,
     u32,
+    u16,
     u8,
     pub fn dtype(self: Kind) api.Dtype {
         return switch (self) {
@@ -118,6 +139,7 @@ pub const Kind = enum {
             .i32 => .int32,
             .f16 => .float16,
             .u32 => .uint32,
+            .u16 => .uint16,
             else => .uint8,
         };
     }
@@ -163,6 +185,14 @@ const Reader = struct {
             .esc_idx = try self.field(p, tag ++ ".esc_idx"),
             .esc_val = try self.field(p, tag ++ ".esc_val"),
         };
+    }
+
+    pub fn pair1Meta(self: *Reader, p: []const u8) !Pair1Meta {
+        const meta = try self.field(p, "pair1_meta");
+        const shape = api.getShape(meta);
+        if (api.dtype(meta) != .uint32) return error.InvalidWeightShape;
+        _ = try Pair1Meta.length(shape);
+        return .{ .words = try api.data(u32, meta), .stride = @intCast(shape[1]) };
     }
 
     pub fn bank(self: *Reader, p: []const u8, m: cfg.MoeConfig) !ragged.RaggedBank {
@@ -224,6 +254,8 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
     const streams = try dimCast(config.wide_res.num_streams);
     const blocks = try allocator.alloc(BlockW, layers.len);
     errdefer allocator.free(blocks);
+    var initialized: usize = 0;
+    errdefer freeGroups(allocator, blocks[0..initialized]);
     var result = ModelWeights{
         .blocks = blocks,
         .has_vision = has_vision,
@@ -244,6 +276,7 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
             .attention_norm = try r.get(p, "attention_norm.weight", &.{dim}, .bf16),
             .attention = if (layer.mixer == .full_attention) .{ .dsa = try dsa(r, p, config, config.dsa) } else .{ .gdp = try gdp(r, p, config) },
         };
+        initialized = i + 1;
         if (layer.ffn == .none) continue;
         const sub = layer.ffn_sublayer orelse return error.InvalidSublayer;
         if (sub >= sub_map.len or sub_map[sub] != i) return error.InvalidSublayer;
@@ -255,7 +288,7 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
         b.ffn = if (layer.ffn == .moe) blk: {
             const idx = moe_idx;
             moe_idx += 1;
-            break :blk .{ .moe = try moe(r, f, config, false, config.moe.shortcut_moe, idx) };
+            break :blk .{ .moe = try moe(allocator, r, f, config, false, config.moe.shortcut_moe, idx) };
         } else .{ .dense = try mlp(r, f, "ffn.ffn", dim, hidden_dim, config.fp8_trunk, config.pack) };
     }
     if (config.mtp) |head| {
@@ -269,7 +302,7 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
             .attention_norm = try r.get(p, "attention_norm.weight", &.{dim}, .bf16),
             .attention = try dsa(r, p, config, head.dsa),
             .ffn_norm = try r.get(p, "ffn_norm.weight", &.{dim}, .bf16),
-            .moe = try moe(r, p, config, true, head.shortcut_moe, 0),
+            .moe = try moe(allocator, r, p, config, true, head.shortcut_moe, 0),
         };
     }
     return result;
@@ -324,14 +357,22 @@ fn conn(r: anytype, p: []const u8, comptime branch: []const u8, streams: c_int) 
         .retention_logit = try r.get(p, branch ++ "_connection.writer.discount.retention_logit", &.{streams}, .widen),
     };
 }
+fn tableCodec(codec: cfg.OutputCodec) ?cfg.DenseCodec {
+    return switch (codec) {
+        .bf16 => null,
+        .fast6_g1 => .fast6_g1,
+        .fast8 => .fast8,
+    };
+}
+
 fn linear(r: anytype, p: []const u8, comptime name: []const u8, n: c_int, k: c_int, scaled: bool, pack: ?cfg.PackConfig) !DenseLin {
     const exact = comptime std.mem.eql(u8, name, "gate") or std.mem.eql(u8, name, "attention.indexer.wk") or std.mem.eql(u8, name, "attention.indexer.weights_proj");
     if (pack != null and !exact and @rem(k, 128) == 0) {
         const meta = pack.?;
         const codec: ?cfg.DenseCodec = if (comptime std.mem.eql(u8, name, "output"))
-            (if (meta.output_codec == .fast8) .fast8 else null)
+            tableCodec(meta.output_codec)
         else if (comptime std.mem.eql(u8, name, "tok_embeddings"))
-            (if (meta.embedding_codec == .fast8) .fast8 else null)
+            tableCodec(meta.embedding_codec)
         else
             meta.trunk_codec;
         if (codec) |mode| return switch (mode) {
@@ -437,7 +478,46 @@ fn mlp(r: anytype, p: []const u8, comptime name: []const u8, dim: c_int, n: c_in
         .w2 = try linear(r, p, name ++ ".w2", dim, n, scaled, pack),
     };
 }
-fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_shortcut: bool, moe_idx: u16) !LatentMoeW {
+fn pair1Matrix(r: anytype, p: []const u8, comptime name: []const u8, count: c_int, k: c_int, n: c_int, rate: c_int) !pair1_moe.Matrix {
+    return .{
+        .trellis_pm = try r.get(p, name ++ ".trellis_pm", &.{ count, @divExact(n, 32), @divExact(k, 16), 2, rate }, .u16),
+        .suh = try r.get(p, name ++ ".suh", &.{ count, k }, .f16),
+        .svh = try r.get(p, name ++ ".svh", &.{ count, n }, .f16),
+    };
+}
+
+fn pair1Bank(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.MoeConfig, meta: Pair1Meta) !pair1_moe.Pair1MoeBank {
+    if ((meta.stride != 3 and meta.stride != 4) or meta.words.len == 0 or meta.words.len % meta.stride != 0 or
+        meta.words.len / meta.stride > m.num_experts or m.num_experts > 512 or
+        m.latent_dim == 0 or m.latent_dim > 2048 or m.latent_dim % 128 != 0) return error.InvalidWeightShape;
+    const latent: c_int = @intCast(m.latent_dim);
+    const groups = try a.alloc(pair1_moe.Group, meta.words.len / meta.stride);
+    errdefer a.free(groups);
+    var left = m.num_experts;
+    for (groups, 0..) |*group, i| {
+        const row = meta.words[meta.stride * i ..][0..meta.stride];
+        const count, const hidden, const rate1 = row[0..3].*;
+        const rate2 = row[row.len - 1];
+        if (count == 0 or count > left or hidden == 0 or hidden > 7168 or hidden > std.mem.alignForward(u64, m.expert_hidden_dim, 128) or hidden % 128 != 0 or
+            std.mem.indexOfScalar(u32, &pair1_moe.rates, rate1) == null or std.mem.indexOfScalar(u32, &pair1_moe.rates, rate2) == null) return error.InvalidWeightShape;
+        left -= count;
+        var buf: [96]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&buf, "{s}experts.g{d}.", .{ p, i });
+        const h = try dimCast(hidden);
+        group.* = .{
+            .count = @intCast(count),
+            .hidden = h,
+            .rate_n1 = rate1,
+            .rate_n2 = rate2,
+            .w1 = try pair1Matrix(r, prefix, "w1", @intCast(count), latent, h, @intCast(rate1)),
+            .w2 = try pair1Matrix(r, prefix, "w2", @intCast(count), h, latent, @intCast(rate2)),
+        };
+    }
+    if (left != 0) return error.InvalidWeightShape;
+    return .{ .groups = groups };
+}
+
+fn moe(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_shortcut: bool, moe_idx: u16) !LatentMoeW {
     const m = config.moe;
     const dim = try dimCast(config.dim);
     const streams = try dimCast(config.wide_res.num_streams);
@@ -455,7 +535,9 @@ fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_short
         .routed_expert_norm = try r.get(p, "routed_expert_norm.weight", &.{latent}, .bf16),
         .routed_expert_up_proj = try linear(r, p, "routed_expert_up_proj", dim, latent, false, config.pack),
         .shared_experts = try mlp(r, p, "shared_experts", dim, shared_hidden, config.fp8_trunk, config.pack),
-        .bank = if (skip_bank)
+        .bank = if (config.pack != null and config.pack.?.expert_format == .pair1)
+            .{ .pair1 = if (!skip_bank and @hasDecl(@TypeOf(r.*), "pair1Meta")) try pair1Bank(a, r, p, m, try r.pair1Meta(p)) else return error.InvalidMistral5Pack }
+        else if (skip_bank)
             .{ .streamed = moe_idx }
         else if (config.pack != null)
             .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack }
@@ -549,4 +631,31 @@ test "mistral5 FAST6 projection fusion preserves Nano and Flash checkpoint order
             }
         }
     }
+}
+
+test "mistral5 PAIR1 group plan validates both matrices and rejects invalid metadata" {
+    const ReaderProbe = struct {
+        bytes: usize = 0,
+        pub fn get(self: *@This(), prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: Kind) !Arr {
+            try std.testing.expect(std.mem.startsWith(u8, prefix, "mtp_layers.0.experts.g"));
+            if (std.mem.endsWith(u8, suffix, ".trellis_pm")) {
+                try std.testing.expectEqual(.uint16, kind.dtype());
+                try std.testing.expectEqual(5, shape.len);
+                try std.testing.expectEqual(2, shape[3]);
+            } else try std.testing.expectEqual(.float16, kind.dtype());
+            var bytes: usize = 2;
+            for (shape) |dim| bytes *= @intCast(dim);
+            self.bytes += bytes;
+            return api.none;
+        }
+    };
+    var r: ReaderProbe = .{};
+    const m = cfg.MoeConfig{ .num_experts = 16 };
+    const a = std.testing.allocator;
+    const bank = try pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &.{ 10, 128, 40, 24, 6, 256, 36, 28 }, .stride = 4 });
+    defer a.free(bank.groups);
+    try std.testing.expectEqual(2, bank.groups.len);
+    try std.testing.expectEqual(10 * (768 * 128 * (40 + 24) / 128 + 4 * (768 + 128)) + 6 * (768 * 256 * (36 + 28) / 128 + 4 * (768 + 256)), r.bytes);
+    for ([_][3]u32{ .{ 16, 128, 42 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
+        try std.testing.expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
 }

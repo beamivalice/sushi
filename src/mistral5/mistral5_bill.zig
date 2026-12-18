@@ -3,6 +3,52 @@ const cfg = @import("mistral5_config.zig");
 const Config = cfg.Config;
 const DsaConfig = cfg.DsaConfig;
 
+const CheckpointCatalog = @import("../checkpoint_catalog.zig").CheckpointCatalog;
+
+pub fn isPair1(c: *const Config) bool {
+    return c.pack != null and c.pack.?.expert_format == .pair1;
+}
+
+/// The draft sign bits and row means live in separate pool buffers for the model lifetime.
+pub fn draftTableBytes(c: *const Config) u64 {
+    const pack = c.pack orelse return 0;
+    if (c.mtp == null or pack.output_codec == .bf16) return 0;
+    const draft = @import("mistral5_shortlist.zig");
+    if (!draft.coarseGeometry(c.vocab_size, c.dim)) return 0;
+    const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
+    const rows: u64 = c.vocab_size;
+    return poolBytes(rows * c.dim / 8) + poolBytes(rows * 2);
+}
+
+fn isWidenedKey(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".read_logit") or
+        std.mem.endsWith(u8, name, ".write_logit") or
+        std.mem.endsWith(u8, name, ".retention_logit") or
+        std.mem.endsWith(u8, name, ".A_log") or
+        std.mem.endsWith(u8, name, ".dt_bias");
+}
+
+pub fn heldTensorBytes(catalog: *const CheckpointCatalog, entry: *const @import("../checkpoint_catalog.zig").TensorEntry, c: *const Config) u64 {
+    const k = entry.name;
+    // Each PAIR1 trellis carries its own rate in the final extent. Charge both
+    // payloads and the actual three- or four-column metadata verbatim.
+    if (isPair1(c) and std.mem.indexOf(u8, k, ".experts.") != null) return entry.nbytes;
+    if (c.pack != null and c.pack.?.expert_format == .mxfp4 and std.mem.indexOf(u8, k, ".experts.") != null)
+        return @import("../expert_store.zig").mxfp4RaggedResidentBytes(catalog, entry);
+    if (isWidenedKey(k) and entry.wire_dtype == .bf16) return entry.nbytes * 2;
+    if (c.fp8_trunk) {
+        if (std.mem.endsWith(u8, k, ".qscale_weight") and entry.wire_dtype == .f32) return entry.nbytes / 4;
+        if (std.mem.endsWith(u8, k, ".weight") and entry.wire_dtype == .bf16) {
+            var qbuf: [256]u8 = undefined;
+            const stem = k[0 .. k.len - "weight".len];
+            if (std.fmt.bufPrint(&qbuf, "{s}qscale_weight", .{stem})) |qkey| {
+                if (catalog.hasWeight(qkey)) return entry.nbytes / 2;
+            } else |_| {}
+        }
+    }
+    return entry.nbytes;
+}
+
 const ModelConfig = @import("../model.zig").ModelConfig;
 pub const Terms = @import("../billing/ledger.zig").RequestTerms;
 pub const max_verify_rows: u64 = @import("mistral5_drafter.zig").Hooks.max_verify_rows;
@@ -110,7 +156,12 @@ pub fn prefillScratchBytes(c: *const Config, chunk: u64) u64 {
     const ch = qk +| @as(u64, g.num_householder) *| (qk +| v);
     const proj = ch +| v;
     const gdp_peak = chunk *| (proj *| 4 +| ch *| 4 +| v *| 8);
-    const moe_peak = chunk *| (@as(u64, c.moe.top_k) *| (@as(u64, c.moe.expert_hidden_dim) +| @as(u64, c.moe.latent_dim) *| 4) +|
+    const h: u64 = if (isPair1(c)) std.mem.alignForward(u64, c.moe.expert_hidden_dim, 128) else c.moe.expert_hidden_dim;
+    const l: u64 = c.moe.latent_dim;
+    // PAIR1 retains the pair buffer and up projection through the second
+    // transform and projection. Decode uses FP32 for the transformed rows.
+    const routed = if (isPair1(c)) (h +| l) *| 2 *| @sizeOf(f32) +| @sizeOf(u32) * 3 else h +| l *| 4;
+    const moe_peak = chunk *| (@as(u64, c.moe.top_k) *| routed +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
     const dense_peak = chunk *| c.hidden_dim *| 6;
     const dsa_peak = chunk *| (@as(u64, c.n_heads) *| c.head_dim *| 6 +| (@as(u64, c.dsa.topk) +| chunk) *| 4);

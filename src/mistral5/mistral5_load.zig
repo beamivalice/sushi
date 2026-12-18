@@ -50,6 +50,7 @@ pub fn load(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *co
 
 /// True when this load streams trunk routed experts from SSD rather than keeping all 512 resident.
 pub fn isStreamingActive(config: *const ModelConfig) bool {
+    if (config.mistral5) |c| if (weight_bill.isPair1(&c)) return false;
     return config.expert_streaming and !config.expert_resident;
 }
 
@@ -72,34 +73,10 @@ pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8
     var src = try open(io, allocator, model_dir);
     defer src.deinit();
     const plan = try store.Plan.initWithOptions(&src, &c, load_vision, isStreamingActive(config));
-    return try plan.residentBytes();
+    return (try plan.residentBytes()) +| weight_bill.draftTableBytes(&c);
 }
 
-fn isWidenedKey(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".read_logit") or
-        std.mem.endsWith(u8, name, ".write_logit") or
-        std.mem.endsWith(u8, name, ".retention_logit") or
-        std.mem.endsWith(u8, name, ".A_log") or
-        std.mem.endsWith(u8, name, ".dt_bias");
-}
-
-fn heldTensorBytes(catalog: *const CheckpointCatalog, entry: *const @import("../checkpoint_catalog.zig").TensorEntry, c: *const Config) u64 {
-    const k = entry.name;
-    if (c.pack != null and std.mem.indexOf(u8, k, ".experts.") != null)
-        return @import("../expert_store.zig").mxfp4RaggedResidentBytes(catalog, entry);
-    if (isWidenedKey(k) and entry.wire_dtype == .bf16) return entry.nbytes * 2;
-    if (c.fp8_trunk) {
-        if (std.mem.endsWith(u8, k, ".qscale_weight") and entry.wire_dtype == .f32) return entry.nbytes / 4;
-        if (std.mem.endsWith(u8, k, ".weight") and entry.wire_dtype == .bf16) {
-            var qbuf: [256]u8 = undefined;
-            const stem = k[0 .. k.len - "weight".len];
-            if (std.fmt.bufPrint(&qbuf, "{s}qscale_weight", .{stem})) |qkey| {
-                if (catalog.hasWeight(qkey)) return entry.nbytes / 2;
-            } else |_| {}
-        }
-    }
-    return entry.nbytes;
-}
+const weight_bill = @import("mistral5_bill.zig");
 
 /// Pure header-only `(trunk, mtp, vision)` resident weight split over `catalog` for `memory-bill` and streaming plans.
 pub fn catalogResidentSplit(
@@ -123,15 +100,15 @@ pub fn catalogResidentSplit(
             continue;
         }
         if (std.mem.startsWith(u8, k, "mtp_")) {
-            if (mtp_on) mtp +|= heldTensorBytes(catalog, entry, &c);
+            if (mtp_on) mtp +|= weight_bill.heldTensorBytes(catalog, entry, &c);
             continue;
         }
-        if (streamed and store.isTrunkExpertKey(k)) continue;
-        trunk +|= heldTensorBytes(catalog, entry, &c);
+        if (streamed and !weight_bill.isPair1(&c) and store.isTrunkExpertKey(k)) continue;
+        trunk +|= weight_bill.heldTensorBytes(catalog, entry, &c);
     }
     return .{
         .trunk = trunk,
-        .mtp = mtp,
+        .mtp = mtp +| if (mtp != 0) weight_bill.draftTableBytes(&c) else 0,
         .vision = vision,
     };
 }
@@ -592,6 +569,16 @@ const TestWriter = struct {
     readout: usize = 0,
     conv: [3]usize = undefined,
 
+    meta_offsets: std.ArrayList(usize) = .empty,
+    pair1_meta: []const u32 = &.{},
+
+    pub fn pair1Meta(self: *TestWriter, prefix: []const u8) !schema.Pair1Meta {
+        const stride = self.pair1_meta.len / 2;
+        try self.meta_offsets.append(self.aa, self.offset);
+        try self.emit(try std.mem.concat(self.aa, u8, &.{ prefix, "experts.pair1_meta" }), &.{ 2, @intCast(stride) }, "U32", 4);
+        return .{ .words = self.pair1_meta, .stride = stride };
+    }
+
     fn makeShard(w: *TestWriter, dir: std.Io.Dir, cfg: *const Config, vision: bool) ![]u8 {
         const aa = w.aa;
         try w.hdr.append(aa, '{');
@@ -606,6 +593,8 @@ const TestWriter = struct {
         std.mem.writeInt(u64, shard[0..8], w.hdr.items.len, .little);
         @memcpy(shard[8..][0..w.hdr.items.len], w.hdr.items);
         @memset(shard[8 + w.hdr.items.len ..], 0);
+        const bytes = std.mem.sliceAsBytes(w.pair1_meta);
+        for (w.meta_offsets.items) |offset| @memcpy(shard[8 + w.hdr.items.len + offset ..][0..bytes.len], bytes);
         return shard;
     }
 
@@ -647,12 +636,16 @@ const TestWriter = struct {
         const wire: []const u8 = switch (kind) {
             .bf16, .widen, .fp8 => "BF16",
             .f32 => "F32",
+            .i32 => "I32",
+            .u16 => "U16",
+            .f16 => "F16",
             .scale => self.scale,
             else => unreachable,
         };
         const elem: usize = switch (kind) {
             .bf16, .widen, .fp8 => 2,
-            .f32 => 4,
+            .f32, .i32 => 4,
+            .u16, .f16 => 2,
             .scale => if (std.mem.eql(u8, self.scale, "F32")) 4 else 1,
             else => unreachable,
         };
@@ -734,4 +727,109 @@ test "mistral5 model_discovery parseStubMeta counts hybrid blocks" {
     const flash = parseStubMeta(a, fixtures.flash_config, false);
     try testing.expectEqual(@as(u32, 40), nano.num_hidden_layers);
     try testing.expectEqual(@as(u32, 52), flash.num_hidden_layers);
+}
+
+test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables" {
+    const a = testing.allocator;
+    const meta =
+        \\{"sushi_mistral5_pack":{"format":"mistral5_stq_v1","pack_version":1,"expert_format":"pair1","embedding_codec":"fast6_g1","output_codec":"fast6_g1"},
+    ;
+    var c = try Config.parseParamsJson(a, meta ++ fixtures.config[1..]);
+    try testing.expect(c.pack.?.output_codec == .fast6_g1 and c.pack.?.embedding_codec == .fast6_g1);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const layout = try @import("mistral5_config.zig").parseHybridPattern(arena.allocator(), "ME");
+    c.n_blocks = 1;
+    c.n_sublayers = 2;
+    c.layers_buf[0] = layout.layers[0];
+    @memcpy(c.sublayer_buf[0..2], layout.sublayer_to_block);
+    c.dim = 128;
+    c.vocab_size = 1024;
+    c.moe.num_experts = 10;
+    c.moe.expert_hidden_dim = 256;
+    c.moe.latent_dim = 128;
+    c.gdp.n_qk_heads = 2;
+    c.gdp.n_v_heads = 2;
+    c.n_heads = 2;
+    for ([_][]const u32{ &.{ 4, 128, 32, 6, 256, 44 }, &.{ 4, 128, 40, 24, 6, 256, 36, 28 } }) |words| {
+        const legacy = words.len == 6;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var writer = TestWriter{ .aa = arena.allocator(), .pair1_meta = words };
+        const shard = try writer.makeShard(tmp.dir, &c, false);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.safetensors", .data = shard });
+        var src = try store.Source.open(testing.io, a, tmp.dir);
+        defer src.deinit();
+        const plan = try store.Plan.init(&src, &c, false);
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        var cat = try CheckpointCatalog.open(a, testing.io, path[0..try tmp.dir.realPath(testing.io, &path)]);
+        defer cat.deinit();
+        const config = ModelConfig{ .model_type = "mistral5", .mistral5 = c };
+        const split = (try catalogResidentSplit(a, &cat, &config, false, false, true, false)).?;
+        var trunk: u64 = 0;
+        var mtp: u64 = 0;
+        for (plan.outputs.items) |out| {
+            if (std.mem.startsWith(u8, out.name, "mtp_")) mtp += out.size else trunk += out.size;
+        }
+        try testing.expectEqual(trunk, split.trunk);
+        try testing.expect(mtp > 0);
+        const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
+        const coarse = poolBytes(1024 * 128 / 8) + poolBytes(1024 * 2);
+        try testing.expectEqual(mtp + coarse, split.mtp);
+        const dir = path[0..try tmp.dir.realPath(testing.io, &path)];
+        try testing.expectEqual(try plan.residentBytes() + coarse, (try residentLoadBytes(testing.io, a, dir, &config, false, true)).?);
+        try testing.expectEqualDeep(split, (try catalogResidentSplit(a, &cat, &config, true, false, true, false)).?);
+        try testing.expectEqual(0, (try catalogResidentSplit(a, &cat, &config, false, false, false, false)).?.mtp);
+        try testing.expectEqualSlices(c_int, &.{ 6, 8, 8, 2, if (legacy) 44 else 36 }, src.entries.get("layers.0.experts.g1.w1.trellis_pm").?.entry.shape);
+        try testing.expectEqualSlices(c_int, &.{ 6, 4, 16, 2, if (legacy) 44 else 28 }, src.entries.get("mtp_layers.0.experts.g1.w2.trellis_pm").?.entry.shape);
+        const up = cat.get("layers.0.experts.g0.w1.trellis_pm").?;
+        const down = cat.get("layers.0.experts.g0.w2.trellis_pm").?;
+        try testing.expectEqual(@as(u64, if (legacy) 32 else 40) * 4 * 128 * 128 / 128, weight_bill.heldTensorBytes(&cat, up, &c));
+        try testing.expectEqual(@as(u64, if (legacy) 32 else 24) * 4 * 128 * 128 / 128, weight_bill.heldTensorBytes(&cat, down, &c));
+        try testing.expectEqualSlices(c_int, &.{ 1024, schema.fast6Words(128) }, src.entries.get("tok_embeddings.weight").?.entry.shape);
+        try testing.expectEqualSlices(c_int, &.{ 1, 1024 }, src.entries.get("output.scales").?.entry.shape);
+    }
+    for ([_][]const u32{ &.{ 4, 128, 25, 24, 6, 256, 36, 28 }, &.{ 4, 128, 40, 25, 6, 256, 36, 28 } }) |bad| {
+        var writer = TestWriter{ .aa = arena.allocator(), .pair1_meta = bad };
+        try testing.expectError(error.InvalidWeightShape, schema.describe(arena.allocator(), &c, &writer, false));
+    }
+    try testing.expectError(error.InvalidWeightShape, schema.Pair1Meta.length(&.{ 2, 5 }));
+}
+
+test "mistral5 PAIR1 draft head codec selection" {
+    const draft = @import("mistral5_shortlist.zig");
+    try testing.expect(draft.supportsCoarse(.fast6_g1, 131072, 5632));
+    try testing.expect(draft.supportsCoarse(.fast8, 4096, 128));
+    try testing.expect(!draft.supportsCoarse(.bf16, 4096, 128));
+    try testing.expect(!draft.supportsCoarse(.fast6_g1, 512, 128));
+    try testing.expect(!draft.supportsCoarse(.fast6_g1, 4096, 129));
+}
+
+test "mistral5 calibration resumes binary rows and preserves prompt windows" {
+    const capture = @import("mistral5_calib_capture.zig");
+    try capture.testCaptureLayout();
+    try capture.testDisabledRows();
+    try capture.testPromptWindows();
+}
+
+test "mistral5 PAIR1 bypasses MXFP4 streaming discovery with and without a budget" {
+    const a = testing.allocator;
+    const meta =
+        \\{"sushi_mistral5_pack":{"format":"mistral5_stq_v1","pack_version":1,"expert_format":"pair1"},
+    ;
+    var config = try @import("../model_parse.zig").parseConfigFromJson(a, meta ++ fixtures.config[1..]);
+    defer config.deinit(a);
+    const bf16 = try std.mem.replaceOwned(u8, a, meta ++ fixtures.config[1..], "\"experts_fake_quant\": \"mxfp4\"", "\"experts_fake_quant\": null");
+    defer a.free(bf16);
+    var from_bf16 = try @import("../model_parse.zig").parseConfigFromJson(a, bf16);
+    defer from_bf16.deinit(a);
+    try testing.expect(!from_bf16.supportsExpertStreaming());
+    const budget = @import("../billing/budget.zig");
+    for ([_]u32{ 0, 640 }) |limit| {
+        const checked = try budget.resolveBudgetChecked(&config, limit, 0, null, null);
+        try testing.expect(!checked.streamed);
+    }
+    try testing.expect(!config.expertStreamingRequired());
+    config.mistral5.?.pack.?.expert_format = .mxfp4;
+    try testing.expect(config.supportsExpertStreaming() and config.expertStreamingRequired());
 }

@@ -291,7 +291,9 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
     const use_nax = bank == .dense and mxfp4_nax.isAvailable(@intCast(t)) and
         @rem(latent_dim, 64) == 0 and
         w1_dims.len == 3 and w1_dims[1] > 0 and @rem(w1_dims[1], 64) == 0;
-    const values = if (bank == .ragged)
+    const values = if (bank == .pair1)
+        try @import("mistral5_pair1_moe.zig").forwardPair1Moe(latent, ids, routes[1], bank.pair1, topk)
+    else if (bank == .ragged)
         try lossless.forwardRaggedPairs(latent, ids, routes[1], bank.ragged, opts.clamp_scale)
     else if (use_nax)
         try mxfp4_nax.forwardRoutedNax(latent, ids, routes[1], bank.dense.w1, bank.dense.w1_scale, bank.dense.w2, bank.dense.w2_scale, opts.clamp_scale)
@@ -303,7 +305,7 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
         break :blk try project(hidden, bank.dense.w2, bank.dense.w2_scale, ids, n_exp, topk, opts.clamp_scale, false);
     };
     defer api.free(values);
-    return mixNormRotated(values, routes[1], norm, eps, latent_dim, if (use_nax) 0 else topk, rotate);
+    return mixNormRotated(values, routes[1], norm, eps, latent_dim, if (use_nax or bank == .pair1) 0 else topk, rotate);
 }
 
 const gate_mma_min_rows: c_int = 64;

@@ -22,6 +22,7 @@ pub const sched = @import("mistral5_sched.zig");
 pub const prefix = @import("mistral5_prefix.zig");
 pub const bill = @import("mistral5_bill.zig");
 pub const load = @import("mistral5_load.zig");
+pub const kld = @import("mistral5_calib_capture.zig");
 pub const cooler: ac.Cooler = .{ .opt_out = null };
 pub const cooler_contract = @import("mistral5_contract.zig");
 pub const model_types = chat.model_types;
@@ -78,7 +79,8 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
     .max = 1.0,
 };
 
-pub fn expertStream(_: *const Config) ac.ExpertStreamTraits {
+pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
+    if (config.mistral5) |*c| if (bill.isPair1(c)) return .{ .resident_only = true };
     return .{ .cache_bias = true };
 }
 
@@ -130,7 +132,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
         c.gdp.qk_head_dim != 128 or c.gdp.v_head_dim != 64 or
         c.gdp.conv_kernel_size != 4 or c.gdp.num_householder != 3 or
         c.dsa.topk != 2048 or c.dsa.head_dim != 128 or !c.dsa.fp8_indexer or
-        !c.moe.mxfp4 or c.moe.num_shared_experts != 1 or !c.moe.latent_rms_norm or
+        (!bill.isPair1(&c) and !c.moe.mxfp4) or c.moe.num_shared_experts != 1 or !c.moe.latent_rms_norm or
         c.moe.num_experts > 512 or c.moe.top_k > 16 or c.moe.latent_dim > 2048 or
         !c.moe.use_load_balancing_bias or !c.moe.shortcut_moe or
         c.num_gdp_blocks > native.max_gdp or c.num_dsa_blocks > native.max_dsa)
@@ -354,4 +356,8 @@ test "mistral5 params.json stub meta and consolidated index MTP advertisement" {
     try testing.expect(meta.has_vision);
     try testing.expect(meta.has_chat);
     try testing.expect(mtp.dirAdvertisesMtp(io, a, dir));
+}
+
+test "mistral5 resident calibration capture" {
+    try kld.testCaptureOptions();
 }

@@ -78,6 +78,7 @@ pub const Options = struct {
     imatrix_windows: u32 = 0,
     /// Native GLM teacher capture: windows run in batches, layer by layer (resumable).
     layer_major: bool = false,
+    resident_calibration: bool = false,
     /// Windows per layer-major batch; 0 = chosen from the budget.
     batch_windows: u32 = 0,
     /// Layer-major: while this file exists the capture idles after its current batch.
@@ -166,6 +167,7 @@ const value_flags = [_]struct { []const u8, ValueFlag }{
     .{ "--tokens", .tokens },
     .{ "--top-k", .top_k },
     .{ "--limit", .limit },
+    .{ "--max-windows", .limit },
     .{ "--ctx-size", .ctx_size },
     .{ "--kv-quant", .kv_quant },
     .{ "--qwen-gdn", .qwen_gdn },
@@ -324,6 +326,7 @@ pub const USAGE =
     \\  --top-k <n>           top_k recorded in baseline.json (default 10)
     \\  --label <s>           label/run recorded in the output (default sushi)
     \\  --limit <n>           only the first n prompts (0 = all)
+    \\  --max-windows <n>     alias for --limit when capturing prompt windows
     \\  --no-template         feed the raw prompt text, no chat template
     \\  --json <file>         compare: write the numbers as JSON
     \\  --ctx-size <n>        context length override
@@ -351,9 +354,9 @@ pub const USAGE =
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
 ++ std.fmt.comptimePrint(" {d}..{d})\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max }) ++
-    \\  --layer-major         native GLM BF16 teacher or a streamed checkpoint's calibration capture, --tokens 1:
-    \\                        batches of windows run layer by layer, each layer's experts read once per batch;
-    \\                        resumable by rerunning
+    \\  --layer-major         native GLM BF16 teacher, streamed or resident calibration capture, --tokens 1:
+    \\                        rerun to resume at the last committed batch. Resident calibration takes
+    \\                        --no-template with prompt, text, messages or prompt_ids in JSONL.
     \\  --imatrix-windows <n> layer-major: SUSHI_IMATRIX_OUT counts only the first n windows (0 = all)
     \\  --batch-windows <n>   windows per layer-major batch (default: from the budget, at most 32)
     \\  --pause-file <path>   layer-major: idle after the current batch while <path> exists (<path>.ack)
@@ -549,10 +552,11 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     cat_scope.enter(io, allocator, opts.model_dir, &self.config, null);
     defer cat_scope.deinit();
 
+    if (opts.resident_calibration) self.config.stream_mtp_head = opts.mtp orelse false;
     if (checked_budget.streamed) {
         var settle: bills_machine.SettleBudget = .{};
         const rs = try load_streaming.resolveStreamingBudgetPlan(io, allocator, .{
-            .profile = .kld,
+            .profile = if (opts.resident_calibration) .offline else .kld,
             .model_dir = opts.model_dir,
             .config = &self.config,
             .catalog = cat_scope.active,
@@ -560,6 +564,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
             .mtp_flag = opts.mtp,
             .settle_budget = &settle,
         });
+        if (opts.resident_calibration and !self.config.expert_resident) return error.CaptureNeedsResidentExperts;
         log.info("[kld] expert streaming: cache {d:.2} GB, {d} slots/layer\n", .{
             @as(f64, @floatFromInt(rs.plan.cache.cache_bytes)) / 1e9,
             rs.plan.cache.slots_per_layer,
@@ -1570,6 +1575,10 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     if (opts.command == .capture) if (@import("imatrix.zig").envPath()) |path| {
         opts.imatrix_out = path;
     };
+    if (opts.layer_major and opts.command == .capture) {
+        if (opts.wired_mode) |mode| wired_pin.setMode(mode);
+        if (try offline.tryRun(allocator, io, opts, &out)) return;
+    }
     var refusal_buf: [1024]u8 = undefined;
     if (inputRefusal(allocator, io, opts, &refusal_buf)) |why| {
         log.err("sushi kld: {s}\n", .{why});
