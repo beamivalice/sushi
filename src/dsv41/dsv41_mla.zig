@@ -793,6 +793,8 @@ pub const Picks = struct {
     comp_rows: A = none,
     topk: A = none,
     store: ?*const Rows = null,
+    /// Live row cap when `store` is set (`null` uses `store.used`).
+    comp_n: ?usize = null,
     ratio: usize = 0,
 
     pub fn any(self: Picks) bool {
@@ -872,7 +874,7 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
     var picks: Picks = if (comp.pack == null)
         .{ .topk = sh.topk[si], .comp_rows = try comp.rows(sc, clen) }
     else if (off_rt == null and raw)
-        .{ .topk = sh.topk[si], .store = comp }
+        .{ .topk = sh.topk[si], .store = comp, .comp_n = clen }
     else if (cache_unpacked and sh.usrc[si] == src and sh.uclen[si] == clen and sh.urows[si].ctx != null)
         .{ .topk = sh.uids[si], .comp_rows = sh.urows[si] }
     else blk: {
@@ -1062,7 +1064,7 @@ pub fn packedPicks(sc: *Scope, comp: *const Rows, topk: A, raw: bool) !Picks {
 }
 
 fn packedPicksWithNc(sc: *Scope, comp: *const Rows, topk: A, nc: usize, raw: bool) !Picks {
-    if (raw) return .{ .topk = topk, .store = comp };
+    if (raw) return .{ .topk = topk, .store = comp, .comp_n = nc };
     const pk = comp.pack.?;
     const topk_i32 = try sc.astype(topk, .int32);
     if (mlx.engine.isStream(sc.s)) {
@@ -1419,11 +1421,15 @@ fn fullSpanHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, q
     var picks: Picks = .{ .topk = try joinSpanPicks(&fsc, topks, rows) };
     if (picks.topk.ctx != null) {
         const comp = &st.layers[c.latest(li, Config.isKvSource)].comp.?;
+        const comp_n = (p0 + L) / ly.ratio;
         if (hoisted_comp.ctx != null) {
             picks.comp_rows = hoisted_comp;
         } else if (comp.pack == null) {
-            picks.comp_rows = try comp.rows(&fsc, (p0 + L) / ly.ratio);
-        } else picks.store = comp;
+            picks.comp_rows = try comp.rows(&fsc, comp_n);
+        } else {
+            picks.store = comp;
+            picks.comp_n = comp_n;
+        }
     }
     if (pf) |p| try p.mark(.indexer, &.{ keys_w, picks.comp_rows, picks.topk });
     const H = c.heads;
@@ -1914,8 +1920,16 @@ pub fn attentionRows(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const At
 /// `kernels.attnFused` over a span's `picks`: a packed store is decoded inside the kernel when `q` is the store's dtype.
 pub fn fusedHeads(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize, picks: Picks, scale: f32, out_dt: mlx.mlx_dtype, epi: ?kernels.Epilogue, nax: bool) !A {
     const rows = picks.store orelse return kernels.attnFused(sc, sink, q, keys_w, wp, window, picks.comp_rows, picks.topk, scale, out_dt, epi, nax);
+    if (rows.buf.array.ctx == null or rows.sbuf.array.ctx == null)
+        return kernels.attnFused(sc, sink, q, keys_w, wp, window, none, none, scale, out_dt, epi, nax);
     const pk = rows.pack.?;
-    return kernels.attnFusedPacked(sc, sink, q, keys_w, wp, window, rows.buf.array, rows.sbuf.array, pk.mode, pk.group, picks.topk, scale, out_dt, epi, nax);
+    const codes_cap = dim(rows.buf.array, 0);
+    const scales_cap = dim(rows.sbuf.array, 0);
+    const live = @min(picks.comp_n orelse rows.used, @min(codes_cap, scales_cap));
+    if (live == 0) return kernels.attnFused(sc, sink, q, keys_w, wp, window, none, none, scale, out_dt, epi, nax);
+    const codes = if (live < codes_cap) try sc.slice(rows.buf.array, 0, 0, live) else rows.buf.array;
+    const scales = if (live < scales_cap) try sc.slice(rows.sbuf.array, 0, 0, live) else rows.sbuf.array;
+    return kernels.attnFusedPacked(sc, sink, q, keys_w, wp, window, codes, scales, pk.mode, pk.group, picks.topk, scale, out_dt, epi, nax);
 }
 
 /// Per-request DSpark stage windows joined into one `draftBatch` stage pass.

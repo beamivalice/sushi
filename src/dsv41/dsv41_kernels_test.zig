@@ -2221,8 +2221,8 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
     const lib = try stock.lib(dev);
     const min_threads: usize = if (nax_gate.verifyQmmNaxAvailable()) 1024 else 640;
 
-    const checkPso = struct {
-        fn run(d: *const metal.Device, l: metal.Library, r: *const catalog.Resolved, floor: usize) !void {
+    const pso_check = struct {
+        fn runTg(d: *const metal.Device, l: metal.Library, r: *const catalog.Resolved, floor: usize, max_tg: ?usize) !void {
             var fbuf: [512]u8 = undefined;
             const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{r.fnName()}, 0);
             var flags: [catalog.max_fc_bools]metal.Flag = undefined;
@@ -2231,8 +2231,14 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
             for (r.intSlice(), 0..) |c, i| ints_fc[i] = .{ .index = c.index, .value = c.value };
             const p = try d.pipelineOfConstants(l, fname, flags[0..r.n_flags], ints_fc[0..r.n_ints]);
             try testing.expect(p.max_threads >= floor);
+            if (max_tg) |lim| try testing.expect(p.static_tg_mem > 0 and p.static_tg_mem <= lim);
         }
-    }.run;
+        fn run(d: *const metal.Device, l: metal.Library, r: *const catalog.Resolved, floor: usize) !void {
+            return runTg(d, l, r, floor, null);
+        }
+    };
+    const checkPso = pso_check.run;
+    const checkPsoTg = pso_check.runTg;
 
     var res: catalog.Resolved = undefined;
 
@@ -2378,9 +2384,22 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
         .{ .name = "G", .value = .{ .int = 16 } },
         .{ .name = "MODE", .value = .{ .int = 0 } },
     };
+    const fus_unpacked_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "keys", .dtype = .bfloat16 },
+        .{ .name = "comp", .dtype = .bfloat16 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "sink", .dtype = .bfloat16 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+        .{ .name = "freqs", .dtype = .float32 },
+    };
+    const fused_floor = if (nax_gate.verifyQmmNaxAvailable()) min_threads else fused_nsg * 32;
+    try testing.expect(catalog.resolve("dsv41_attn_fused", &fus_unpacked_ins, &.{.bfloat16}, fus_ok[0..10], &res));
+    try checkPsoTg(dev, lib, &res, fused_floor, 16_384);
     try testing.expect(catalog.resolve("dsv41_attn_fused_fp4", &fus_ins, &.{.bfloat16}, &fus_ok, &res));
     // An M1 Max grants the fused FP4 core 384 threads a group: without matrix units it is held to what its launch asks.
-    try checkPso(dev, lib, &res, if (nax_gate.verifyQmmNaxAvailable()) min_threads else fused_nsg * 32);
+    try checkPsoTg(dev, lib, &res, fused_floor, 16_384);
     for ([_][2]i32{ .{ 576, 16 }, .{ 32, 16 }, .{ 512, 4 } }) |bad| {
         var targs = fus_ok;
         targs[0].value = .{ .int = bad[0] };
@@ -5436,5 +5455,389 @@ test "dsv41 attnDecodeSplit NAX: non-finite score does not poison tile or split"
         const got_ds = try hostOf(&sc, try sc.astype(out_ds, .float32));
         for (got_ds) |v| try testing.expect(std.math.isFinite(v));
         for (0..H) |h| try testing.expectApproxEqAbs(@as(f32, 1.0), got_ds[h * D + 1], 1e-2);
+    }
+}
+
+test "dsv41 attnFusedPacked: fusedHeads slices packed store to live comp_n < cap and rejects mismatched codes/scales" {
+    try mlx.requireGpu();
+    const store_mod = @import("dsv41_store.zig");
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const D: usize = 256;
+    const H: usize = 16;
+    const L: usize = 20;
+    const wp: usize = 8;
+    const window: usize = 16;
+    const cap: usize = 256;
+    const used: usize = 24;
+    const comp_n: usize = 16;
+    const K: usize = 32;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const q = try trialValues(&sc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xb101, 0.8);
+    const keys = try trialValues(&sc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xb102, 0.8);
+    const sink = try trialValues(&sc, &.{ 1, ci(H), 1 }, .bfloat16, 0xb103, 0.5);
+
+    var store = store_mod.Rows{
+        .width = D,
+        .dtype = .bfloat16,
+        .pack = .{ .mode = .fp4_e4m3, .group = 16 },
+    };
+    defer store.deinit();
+    try store.growTo(cap, s, true);
+    const live_rows = try trialValues(&sc, &.{ ci(comp_n), ci(D) }, .bfloat16, 0xb104, 0.8);
+    try store.append(&sc, live_rows);
+    // High-magnitude rows in [comp_n, used) verify fusedHeads slices to live comp_n rather than used/cap.
+    const tail_rows = try trialValues(&sc, &.{ ci(used - comp_n), ci(D) }, .bfloat16, 0xb105, 50.0);
+    try store.append(&sc, tail_rows);
+    try testing.expectEqual(used, store.used);
+    try testing.expect(store.cap >= cap);
+
+    var tk_h: [L * K]i32 = undefined;
+    for (&tk_h, 0..) |*v, i| {
+        v.* = switch (i % 6) {
+            0 => -1,
+            1 => @intCast(comp_n),
+            2 => @intCast(used + 7),
+            else => @intCast((i * 5) % comp_n),
+        };
+    }
+    const topk = try sc.ints(&tk_h, &.{ ci(L), ci(K) });
+
+    const live_codes = try sc.slice(store.buf.array, 0, 0, comp_n);
+    const live_scales = try sc.slice(store.sbuf.array, 0, 0, comp_n);
+    const want = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, live_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+    const got = try sc_mod.hostF32(try mla_mod.fusedHeads(&sc, sink, q, keys, wp, window, .{ .topk = topk, .store = &store, .comp_n = comp_n }, scale, .float32, null, false));
+    try testing.expectEqualSlices(f32, want, got);
+
+    const used_codes = try sc.slice(store.buf.array, 0, 0, used);
+    const used_scales = try sc.slice(store.sbuf.array, 0, 0, used);
+    const want_used = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, used_codes, used_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+    const got_used = try sc_mod.hostF32(try mla_mod.fusedHeads(&sc, sink, q, keys, wp, window, .{ .topk = topk, .store = &store }, scale, .float32, null, false));
+    try testing.expectEqualSlices(f32, want_used, got_used);
+
+    const want_win = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, sc_mod.none, sc_mod.none, scale, .float32, null, false));
+    const got_zero = try sc_mod.hostF32(try mla_mod.fusedHeads(&sc, sink, q, keys, wp, window, .{ .topk = topk, .store = &store, .comp_n = 0 }, scale, .float32, null, false));
+    try testing.expectEqualSlices(f32, want_win, got_zero);
+
+    const empty_store = store_mod.Rows{ .width = D, .dtype = .bfloat16 };
+    const got_unalloc = try sc_mod.hostF32(try mla_mod.fusedHeads(&sc, sink, q, keys, wp, window, .{ .topk = topk, .store = &empty_store }, scale, .float32, null, false));
+    try testing.expectEqualSlices(f32, want_win, got_unalloc);
+
+    try testing.expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, used_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+    const narrow_scales = try sc.slice(live_scales, 1, 0, dim(live_scales, 1) - 1);
+    try testing.expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, narrow_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+}
+
+test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==hoisted FP4, edge cases, and JIT" {
+    try mlx.requireGpu();
+    const device = @import("sushi_device");
+    const simd_only = device.withProfile(device.simdOnly());
+    defer simd_only.end();
+    const was_enabled = mlx.engine.enabled;
+    const was_hoist = kernels.hoist_fp4_max_nc_override;
+    defer {
+        kernels.hoist_fp4_max_nc_override = was_hoist;
+        @import("../test_support.zig").restoreEngine(was_enabled);
+    }
+
+    const bandMask = struct {
+        fn run(tsc: *Scope, L: usize, wp: usize, window: usize) !A {
+            const wk = wp + L;
+            const buf = try testing.allocator.alloc(i32, L * wk);
+            defer testing.allocator.free(buf);
+            for (0..L) |l| {
+                const c1 = wp + l;
+                const c0 = if (c1 + 1 >= window) c1 + 1 - window else 0;
+                for (0..wk) |j| buf[l * wk + j] = @intFromBool(j >= c0 and j <= c1);
+            }
+            return tsc.astype(try tsc.ints(buf, &.{ ci(L), ci(wk) }), .bool_);
+        }
+    }.run;
+
+    // Engine (metallib) path.
+    {
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+
+        // 1. D=512, H=64, W=128, K=2048 (with -1 and OOB picks) vs FP32 GPU reference (`attnCore`).
+        {
+            var tsc = sc.child();
+            defer tsc.deinit();
+            const L: usize = 4;
+            const H: usize = 64;
+            const D: usize = 512;
+            const wp: usize = 127;
+            const window: usize = 128;
+            const K: usize = 2048;
+            const nc: usize = 2560;
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+            const q = try trialValues(&tsc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xc101, 1.5);
+            const keys = try trialValues(&tsc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xc102, 1.5);
+            const comp = try trialValues(&tsc, &.{ ci(nc), ci(D) }, .bfloat16, 0xc103, 1.5);
+            const sink = try trialValues(&tsc, &.{ 1, ci(H), 1 }, .bfloat16, 0xc104, 1.0);
+
+            var prng = std.Random.DefaultPrng.init(0xc105);
+            const rand = prng.random();
+            const tk_h = try testing.allocator.alloc(i32, L * K);
+            defer testing.allocator.free(tk_h);
+            const tk_ref_h = try testing.allocator.alloc(i32, L * K);
+            defer testing.allocator.free(tk_ref_h);
+            for (tk_h, tk_ref_h, 0..) |*v, *vr, i| {
+                if (i % 31 == 0) {
+                    v.* = -1;
+                    vr.* = -1;
+                } else if (i % 97 == 0) {
+                    v.* = @intCast(nc + 5);
+                    vr.* = -1;
+                } else {
+                    const idx: i32 = @intCast(rand.uintLessThan(usize, nc));
+                    v.* = idx;
+                    vr.* = idx;
+                }
+            }
+            const topk = try tsc.ints(tk_h, &.{ ci(L), ci(K) });
+            const topk_ref = try tsc.ints(tk_ref_h, &.{ ci(L), ci(K) });
+            const band = try bandMask(&tsc, L, wp, window);
+
+            const ref_f32 = try sc_mod.hostF32(try mla_mod.attnCore(&tsc, try tsc.astype(sink, .float32), q, keys, band, comp, topk_ref, scale, .float32));
+            const got_f32 = try sc_mod.hostF32(try kernels.attnFused(&tsc, sink, q, keys, wp, window, comp, topk, scale, .float32, null, false));
+            var max_abs: f64 = 0;
+            for (got_f32, ref_f32) |g, r| {
+                try testing.expect(std.math.isFinite(g));
+                max_abs = @max(max_abs, @abs(@as(f64, g) - @as(f64, r)));
+            }
+            try expectLe("D=512 H=64 K=2048 max_abs", max_abs, attn_nax_bar);
+            try expectLe("D=512 H=64 K=2048 max_rel", maxRelDiff(got_f32, ref_f32), attn_nax_bar);
+        }
+
+        // 2. Extreme logit ranges (±150 logits on unit-RMS K/V, plus large-magnitude K/V) at D=512, H=64 vs FP32 ref.
+        {
+            var tsc = sc.child();
+            defer tsc.deinit();
+            const L: usize = 2;
+            const H: usize = 64;
+            const D: usize = 512;
+            const wp: usize = 31;
+            const window: usize = 32;
+            const K: usize = 64;
+            const nc: usize = 80;
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+            const q = try trialValues(&tsc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xc201, 25.0);
+            const keys = try trialValues(&tsc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xc202, 1.0);
+            const comp = try trialValues(&tsc, &.{ ci(nc), ci(D) }, .bfloat16, 0xc203, 1.0);
+            const sink = try trialValues(&tsc, &.{ 1, ci(H), 1 }, .bfloat16, 0xc204, 25.0);
+            var tk_h: [L * K]i32 = undefined;
+            for (&tk_h, 0..) |*v, i| v.* = if (i % 13 == 0) -1 else @intCast((i * 7) % nc);
+            const topk = try tsc.ints(&tk_h, &.{ ci(L), ci(K) });
+            const band = try bandMask(&tsc, L, wp, window);
+
+            const ref_f32 = try sc_mod.hostF32(try mla_mod.attnCore(&tsc, try tsc.astype(sink, .float32), q, keys, band, comp, topk, scale, .float32));
+            const got_f32 = try sc_mod.hostF32(try kernels.attnFused(&tsc, sink, q, keys, wp, window, comp, topk, scale, .float32, null, false));
+            var max_abs: f64 = 0;
+            for (got_f32, ref_f32) |g, r| {
+                try testing.expect(std.math.isFinite(g));
+                max_abs = @max(max_abs, @abs(@as(f64, g) - @as(f64, r)));
+            }
+            try expectLe("extreme logits max_abs", max_abs, attn_nax_bar);
+            try expectLe("extreme logits max_rel", maxRelDiff(got_f32, ref_f32), attn_nax_bar);
+
+            const q_hi = try trialValues(&tsc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xc211, 6.0);
+            const k_hi = try trialValues(&tsc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xc212, 6.0);
+            const c_hi = try trialValues(&tsc, &.{ ci(nc), ci(D) }, .bfloat16, 0xc213, 6.0);
+            const s_hi = try trialValues(&tsc, &.{ 1, ci(H), 1 }, .bfloat16, 0xc214, 15.0);
+            const ref_hi = try sc_mod.hostF32(try mla_mod.attnCore(&tsc, try tsc.astype(s_hi, .float32), q_hi, k_hi, band, c_hi, topk, scale, .float32));
+            const got_hi = try sc_mod.hostF32(try kernels.attnFused(&tsc, s_hi, q_hi, k_hi, wp, window, c_hi, topk, scale, .float32, null, false));
+            try expectLe("large-scale QKV max_rel", maxRelDiff(got_hi, ref_hi), attn_nax_bar);
+        }
+
+        // 3. Inline FP4 (dsv41_attn_fused_fp4) == Hoisted FP4 (dequantCompFp4 + dsv41_attn_fused) == unpackPicks + attnFused
+        //    bit-exact across D=64/256/512 (D=64 exercises the non-NAX hoist guard), modes, and EPI/QAT.
+        {
+            const freqs = try ropeFreqs(&sc);
+            for ([_]struct { D: usize, H: usize, mode: qat_mod.Qat, group: usize, epi: bool, qat: bool }{
+                .{ .D = 64, .H = 16, .mode = .fp4_e4m3, .group = 16, .epi = false, .qat = false },
+                .{ .D = 256, .H = 32, .mode = .fp4_ue8m0, .group = 32, .epi = true, .qat = true },
+                .{ .D = 512, .H = 64, .mode = .fp4_e4m3, .group = 16, .epi = true, .qat = true },
+                .{ .D = 512, .H = 64, .mode = .fp4_ue8m0, .group = 32, .epi = false, .qat = false },
+            }) |cs| {
+                var tsc = sc.child();
+                defer tsc.deinit();
+                const L: usize = 20;
+                const wp: usize = 19;
+                const window: usize = 32;
+                const nc: usize = 48;
+                const K: usize = 48;
+                const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cs.D)));
+
+                const q = try trialValues(&tsc, &.{ ci(L), ci(cs.H), ci(cs.D) }, .bfloat16, 0xc401 + cs.D, 1.0);
+                const keys = try trialValues(&tsc, &.{ ci(wp + L), ci(cs.D) }, .bfloat16, 0xc402 + cs.H, 1.0);
+                const sink = try trialValues(&tsc, &.{ 1, ci(cs.H), 1 }, .bfloat16, 0xc403, 0.5);
+                const comp_raw = try trialValues(&tsc, &.{ ci(nc), ci(cs.D) }, .bfloat16, 0xc404 + cs.group, 1.0);
+                const pk = try qat_mod.packFp4(&tsc, comp_raw, cs.mode, cs.group);
+                var tk_h: [L * K]i32 = undefined;
+                var tk_valid_h: [L * K]i32 = undefined;
+                for (&tk_h, &tk_valid_h, 0..) |*v, *vv, i| {
+                    if (i % 9 == 0) {
+                        v.* = -1;
+                        vv.* = -1;
+                    } else if (i % 19 == 0) {
+                        v.* = @intCast(nc + 3);
+                        vv.* = -1;
+                    } else {
+                        const idx: i32 = @intCast((i * 5 + 1) % nc);
+                        v.* = idx;
+                        vv.* = idx;
+                    }
+                }
+                const topk = try tsc.ints(&tk_h, &.{ ci(L), ci(K) });
+                const topk_valid = try tsc.ints(&tk_valid_h, &.{ ci(L), ci(K) });
+                const epi: ?kernels.Epilogue = if (cs.epi) .{ .freqs = freqs, .rd = 64, .pos0 = 17, .qat = cs.qat, .og = @divExact(cs.H, 8) } else null;
+                const out_dt: mlx.mlx_dtype = if (cs.epi) .bfloat16 else .float32;
+
+                kernels.hoist_fp4_max_nc_override = 0;
+                const inline_out = try sc_mod.hostF32(try tsc.astype(try kernels.attnFusedPacked(&tsc, sink, q, keys, wp, window, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, false), .float32));
+                kernels.hoist_fp4_max_nc_override = kernels.default_hoist_fp4_max_nc;
+                const hoisted_out = try sc_mod.hostF32(try tsc.astype(try kernels.attnFusedPacked(&tsc, sink, q, keys, wp, window, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, false), .float32));
+                try testing.expectEqualSlices(f32, inline_out, hoisted_out);
+
+                const unp = try qat_mod.unpackPicks(&tsc, pk.codes, pk.scales, topk_valid, cs.mode, cs.group, .bfloat16);
+                const unp_out = try sc_mod.hostF32(try tsc.astype(try kernels.attnFused(&tsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, out_dt, epi, false), .float32));
+                try testing.expectEqualSlices(f32, inline_out, unp_out);
+            }
+        }
+
+        // 4. Finite bf16 score overflow (-Inf, +Inf, NaN) with -Inf sink: bad key dropped without poisoning valid key.
+        {
+            const H: usize = 16;
+            const D: usize = 256;
+            var q_h: [H * D]f32 = @splat(0.0);
+            for (0..H) |h| {
+                q_h[h * D] = -1.0e20;
+                q_h[h * D + 32] = 1.0e20;
+            }
+            const sink_h: [H]f32 = @splat(-std.math.inf(f32));
+            for ([_][2]f32{ .{ 1.0e20, 0.0 }, .{ -1.0e20, 0.0 }, .{ -1.0e20, -1.0e20 } }) |bad| {
+                var tsc = sc.child();
+                defer tsc.deinit();
+                var k_h: [2 * D]f32 = @splat(0.0);
+                k_h[0] = bad[0];
+                k_h[32] = bad[1];
+                k_h[D + 1] = 1.0;
+                const q = try tsc.astype(try tsc.floats(&q_h, &.{ 1, ci(H), ci(D) }), .bfloat16);
+                const keys = try tsc.astype(try tsc.floats(&k_h, &.{ 2, ci(D) }), .bfloat16);
+                const sink = try tsc.floats(&sink_h, &.{ 1, ci(H), 1 });
+
+                const got_mix = try sc_mod.hostF32(try kernels.attnFused(&tsc, sink, q, keys, 1, 2, sc_mod.none, sc_mod.none, 1.0, .float32, null, false));
+                for (got_mix) |v| try testing.expect(std.math.isFinite(v));
+                for (0..H) |h| {
+                    try testing.expectApproxEqAbs(@as(f32, 1.0), got_mix[h * D + 1], 1e-3);
+                    try testing.expectEqual(@as(f32, 0.0), got_mix[h * D]);
+                    try testing.expectEqual(@as(f32, 0.0), got_mix[h * D + 32]);
+                }
+                const got_only = try sc_mod.hostF32(try kernels.attnFused(&tsc, sink, q, keys, 0, 1, sc_mod.none, sc_mod.none, 1.0, .float32, null, false));
+                for (got_only) |v| try testing.expectEqual(@as(f32, 0.0), v);
+            }
+        }
+
+        // 5. Odd L/K/window (L=3, K=17, window=17) and K=0 window-only vs FP32 ref, plus packed==unpacked parity.
+        {
+            var tsc = sc.child();
+            defer tsc.deinit();
+            const L: usize = 3;
+            const H: usize = 32;
+            const D: usize = 256;
+            const wp: usize = 16;
+            const window: usize = 17;
+            const K: usize = 17;
+            const nc: usize = 23;
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+            const q = try trialValues(&tsc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xc601, 1.0);
+            const keys = try trialValues(&tsc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xc602, 1.0);
+            const sink = try trialValues(&tsc, &.{ 1, ci(H), 1 }, .bfloat16, 0xc603, 0.5);
+            const comp_raw = try trialValues(&tsc, &.{ ci(nc), ci(D) }, .bfloat16, 0xc604, 1.0);
+            const pk = try qat_mod.packFp4(&tsc, comp_raw, .fp4_e4m3, 16);
+            var tk_h: [L * K]i32 = undefined;
+            for (&tk_h, 0..) |*v, i| v.* = if (i % 5 == 0) -1 else @intCast((i * 7 + 2) % nc);
+            const topk = try tsc.ints(&tk_h, &.{ ci(L), ci(K) });
+            const unp = try qat_mod.unpackPicks(&tsc, pk.codes, pk.scales, topk, .fp4_e4m3, 16, .bfloat16);
+            const band = try bandMask(&tsc, L, wp, window);
+
+            const ref_odd = try sc_mod.hostF32(try mla_mod.attnCore(&tsc, try tsc.astype(sink, .float32), q, keys, band, unp.rows, unp.ids, scale, .float32));
+            const got_odd = try sc_mod.hostF32(try kernels.attnFused(&tsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .float32, null, false));
+            const got_odd_fp4 = try sc_mod.hostF32(try kernels.attnFusedPacked(&tsc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+            try testing.expectEqualSlices(f32, got_odd, got_odd_fp4);
+            try expectLe("odd L/K/window max_rel", maxRelDiff(got_odd, ref_odd), attn_nax_bar);
+
+            const ref_k0 = try sc_mod.hostF32(try mla_mod.attnCore(&tsc, try tsc.astype(sink, .float32), q, keys, band, sc_mod.none, sc_mod.none, scale, .float32));
+            const got_k0 = try sc_mod.hostF32(try kernels.attnFused(&tsc, sink, q, keys, wp, window, sc_mod.none, sc_mod.none, scale, .float32, null, false));
+            try expectLe("K=0 window-only max_rel", maxRelDiff(got_k0, ref_k0), attn_nax_bar);
+        }
+    }
+
+    // 6. JIT path (`ATTN_FUSED_SOURCE` & `ATTN_FUSED_FP4_SOURCE`, including EPI + QAT).
+    {
+        mlx.engine.enabled = false;
+        const gs = mlx.gpuStream();
+        var jsc = Scope.plain(testing.allocator, gs);
+        defer jsc.deinit();
+        const L: usize = 4;
+        const H: usize = 32;
+        const D: usize = 256;
+        const wp: usize = 15;
+        const window: usize = 16;
+        const nc: usize = 24;
+        const K: usize = 32;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        const q = try trialValues(&jsc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xc501, 1.0);
+        const keys = try trialValues(&jsc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xc502, 1.0);
+        const sink = try trialValues(&jsc, &.{ 1, ci(H), 1 }, .bfloat16, 0xc503, 0.5);
+        const comp_raw = try trialValues(&jsc, &.{ ci(nc), ci(D) }, .bfloat16, 0xc504, 1.0);
+        const pk = try qat_mod.packFp4(&jsc, comp_raw, .fp4_e4m3, 16);
+        var tk_h: [L * K]i32 = undefined;
+        for (&tk_h, 0..) |*v, i| v.* = if (i % 7 == 0) -1 else @intCast((i * 5) % nc);
+        const topk = try jsc.ints(&tk_h, &.{ ci(L), ci(K) });
+        const unp = try qat_mod.unpackPicks(&jsc, pk.codes, pk.scales, topk, .fp4_e4m3, 16, .bfloat16);
+
+        kernels.hoist_fp4_max_nc_override = 0;
+        const jit_fp4 = try sc_mod.hostF32(try kernels.attnFusedPacked(&jsc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+        const jit_bf16 = try sc_mod.hostF32(try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .float32, null, false));
+        try testing.expectEqualSlices(f32, jit_fp4, jit_bf16);
+
+        const cs = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cs);
+        var csc = Scope.plain(testing.allocator, cs);
+        defer csc.deinit();
+        const band = try bandMask(&csc, L, wp, window);
+        const ref = try sc_mod.hostF32(try mla_mod.attnCore(&csc, try csc.astype(sink, .float32), q, keys, band, unp.rows, unp.ids, scale, .float32));
+        try expectLe("JIT ATTN_FUSED_SOURCE max_rel", maxRelDiff(jit_bf16, ref), attn_nax_bar);
+
+        const freqs = try ropeFreqs(&jsc);
+        const epi: kernels.Epilogue = .{ .freqs = freqs, .rd = 64, .pos0 = 17, .qat = true, .og = @divExact(H, 8) };
+        const heads_bf = try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .bfloat16, null, false);
+        const pos = try w_mod.posArray(&jsc, epi.pos0, L, 1);
+        const rot = try kernels.ropeTail(&jsc, heads_bf, freqs, pos, epi.rd, true, .none, null);
+        const grouped = try jsc.reshape(rot, &.{ ci(L), ci(epi.og), ci(H * D / epi.og) });
+        const rounded = try qat_mod.qat(&jsc, grouped, .fp8_ue8m0, 32);
+        const want_epi = try sc_mod.hostF32(try jsc.astype(try jsc.contiguous(try jsc.transpose(rounded, &.{ 1, 0, 2 })), .float32));
+        const jit_epi_bf16 = try sc_mod.hostF32(try jsc.astype(try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .bfloat16, epi, false), .float32));
+        const jit_epi_fp4 = try sc_mod.hostF32(try jsc.astype(try kernels.attnFusedPacked(&jsc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .bfloat16, epi, false), .float32));
+        try testing.expectEqualSlices(f32, want_epi, jit_epi_bf16);
+        try testing.expectEqualSlices(f32, want_epi, jit_epi_fp4);
     }
 }
