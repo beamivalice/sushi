@@ -1,0 +1,2166 @@
+{
+ "generator": "tests/dump_mistral5_template.py: mistral_common 1.13.1 encode_chat_completion",
+ "cases": [
+  {
+   "label": "system and user, effort omitted",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]",
+   "ids": [
+    1,
+    17,
+    5123,
+    24966,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "label": "effort low without system",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "effort": "low",
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "effort high without system",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "effort": "high",
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "effort max with system",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Think hard."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "effort": "max",
+   "want": "<s>[SYSTEM_PROMPT]Think hard.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]",
+   "ids": [
+    1,
+    17,
+    161531,
+    8385,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "empty system prompt",
+   "messages": [
+    {
+     "role": "system",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]",
+   "ids": [
+    1,
+    17,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "label": "empty user message",
+   "messages": [
+    {
+     "role": "user",
+     "content": ""
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4
+   ]
+  },
+  {
+   "label": "two system prompts",
+   "messages": [
+    {
+     "role": "system",
+     "content": "One."
+    },
+    {
+     "role": "system",
+     "content": "Two."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[SYSTEM_PROMPT]One.[/SYSTEM_PROMPT][SYSTEM_PROMPT]Two.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]",
+   "ids": [
+    1,
+    17,
+    9943,
+    1046,
+    18,
+    17,
+    24699,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "label": "system after a user turn",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    },
+    {
+     "role": "system",
+     "content": "Now in French."
+    },
+    {
+     "role": "user",
+     "content": "again"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST][SYSTEM_PROMPT]Now in French.[/SYSTEM_PROMPT][INST]again[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4420,
+    4,
+    17,
+    20561,
+    1320,
+    25111,
+    1046,
+    18,
+    3,
+    166548,
+    4
+   ]
+  },
+  {
+   "label": "consecutive user turns join",
+   "messages": [
+    {
+     "role": "user",
+     "content": "first"
+    },
+    {
+     "role": "user",
+     "content": "second"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]first\n\nsecond[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    11441,
+    1266,
+    18070,
+    4
+   ]
+  },
+  {
+   "label": "tools with a user turn",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather of a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST]",
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    54892,
+    1398,
+    1263,
+    11205,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    54892,
+    1320,
+    13125,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "client tool without description, keys reordered, strict",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Ping."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      },
+      "name": "ping",
+      "strict": true
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "note",
+      "description": "Écrit une note 🙂 \"quoted\"",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "text": {
+         "type": "string",
+         "enum": [
+          "oui",
+          "non"
+         ]
+        }
+       }
+      }
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}, {\"type\": \"function\", \"function\": {\"name\": \"note\", \"description\": \"Écrit une note 🙂 \\\"quoted\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"text\": {\"type\": \"string\", \"enum\": [\"oui\", \"non\"]}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Ping.[/INST]",
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    26904,
+    1588,
+    1418,
+    8490,
+    1557,
+    29130,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    1426,
+    3500,
+    29147,
+    6333,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    18887,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    3452,
+    8429,
+    2711,
+    10625,
+    116324,
+    5975,
+    27884,
+    1321,
+    1893,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    1910,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    42727,
+    1557,
+    10003,
+    161455,
+    1588,
+    1418,
+    15868,
+    6230,
+    3500,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    126444,
+    1046,
+    4
+   ]
+  },
+  {
+   "label": "history with reasoning",
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add them"
+    },
+    {
+     "role": "user",
+     "content": "and 3+3?"
+    }
+   ],
+   "tools": null,
+   "effort": "low",
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]2+2?[/INST][THINK]add them[/THINK]4</s>[INST]and 3+3?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    1050,
+    1043,
+    1050,
+    1063,
+    4,
+    34,
+    2603,
+    4360,
+    35,
+    1052,
+    2,
+    3,
+    1445,
+    1032,
+    1051,
+    1043,
+    1051,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "history with reasoning and no answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "add them"
+    },
+    {
+     "role": "user",
+     "content": "well?"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]2+2?[/INST][THINK]add them[/THINK]</s>[INST]well?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    1050,
+    1043,
+    1050,
+    1063,
+    4,
+    34,
+    2603,
+    4360,
+    35,
+    2,
+    3,
+    22282,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "plain assistant history",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello! How can I help?"
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[SYSTEM_PROMPT]You are helpful.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]Hello! How can I help?</s>[INST]Tell me a joke.[/INST]",
+   "ids": [
+    1,
+    17,
+    8683,
+    1907,
+    30469,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4,
+    21424,
+    1033,
+    4989,
+    2093,
+    1408,
+    5485,
+    1063,
+    2,
+    3,
+    177312,
+    1775,
+    1263,
+    133394,
+    1046,
+    4
+   ]
+  },
+  {
+   "label": "consecutive assistant turns join",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]a\n\nb</s>[INST]x[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4,
+    1097,
+    1266,
+    1098,
+    2,
+    3,
+    1120,
+    4
+   ]
+  },
+  {
+   "label": "assistant history with reasoning and a tool round",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "I should call the tool.",
+     "tool_calls": [
+      {
+       "id": "abc123XYZ",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "abc123XYZ",
+     "content": "{\"temp\": 21}"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 21 degrees.",
+     "reasoning_content": "The tool says 21."
+    },
+    {
+     "role": "user",
+     "content": "Thanks!"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[SYSTEM_PROMPT]You are helpful.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather of a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST][THINK]I should call the tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]{\"temp\": 21}[/TOOL_RESULTS][THINK]The tool says 21.[/THINK]It is 21 degrees.</s>[INST]Thanks![/INST]",
+   "ids": [
+    1,
+    17,
+    8683,
+    1907,
+    30469,
+    1046,
+    18,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    54892,
+    1398,
+    1263,
+    11205,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    54892,
+    1320,
+    13125,
+    1063,
+    4,
+    34,
+    1073,
+    3482,
+    4811,
+    1327,
+    6689,
+    1046,
+    35,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    2,
+    7,
+    3745,
+    10338,
+    1557,
+    1032,
+    2466,
+    1125,
+    8,
+    34,
+    2599,
+    6689,
+    11364,
+    1032,
+    2466,
+    1046,
+    35,
+    8088,
+    1460,
+    1032,
+    2466,
+    33693,
+    1046,
+    2,
+    3,
+    30839,
+    1033,
+    4
+   ]
+  },
+  {
+   "label": "parallel tool calls with a preamble",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Paris and Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "Checking both.",
+     "tool_calls": [
+      {
+       "id": "aaaaaaaa1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\"}"
+      },
+      {
+       "id": "bbbbbbbb2",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Rome\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "aaaaaaaa1",
+     "content": "20"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "bbbbbbbb2",
+     "content": "25"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "effort": "max",
+   "want": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather of a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Paris and Rome?[/INST]Checking both.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}</s>[TOOL_RESULTS]20[/TOOL_RESULTS][TOOL_RESULTS]25[/TOOL_RESULTS]",
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    54892,
+    1398,
+    1263,
+    11205,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    65852,
+    1413,
+    32709,
+    1063,
+    4,
+    142785,
+    5582,
+    1046,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    2,
+    7,
+    1806,
+    8,
+    7,
+    1964,
+    8
+   ]
+  },
+  {
+   "label": "tool results out of call order",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Paris and Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "aaaaaaaa1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\"}"
+      },
+      {
+       "id": "bbbbbbbb2",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Rome\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "bbbbbbbb2",
+     "content": "25"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "aaaaaaaa1",
+     "content": "20"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather of a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Paris and Rome?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}</s>[TOOL_RESULTS]20[/TOOL_RESULTS][TOOL_RESULTS]25[/TOOL_RESULTS]",
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    54892,
+    1398,
+    1263,
+    11205,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    65852,
+    1413,
+    32709,
+    1063,
+    4,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    2,
+    7,
+    1806,
+    8,
+    7,
+    1964,
+    8
+   ]
+  },
+  {
+   "label": "consecutive assistant turns with reasoning",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "c1"
+    },
+    {
+     "role": "assistant",
+     "content": "c2",
+     "reasoning_content": "r2"
+    },
+    {
+     "role": "assistant",
+     "content": "c3"
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]c1[THINK]r2[/THINK]c2\n\nc3</s>[INST]x[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    25415,
+    4,
+    1099,
+    1049,
+    34,
+    1114,
+    1050,
+    35,
+    1099,
+    1050,
+    1266,
+    1099,
+    1051,
+    2,
+    3,
+    1120,
+    4
+   ]
+  },
+  {
+   "label": "compact and empty call arguments, empty tool result",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Go."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "ccccccccc",
+       "name": "get_weather",
+       "arguments": "{\"city\":\"Zürich\",\"days\":[1,2.50,true,null],\"o\":{}}"
+      },
+      {
+       "id": "ddddddddd",
+       "name": "ping",
+       "arguments": ""
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "ccccccccc",
+     "content": "ok"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "ddddddddd",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Thanks."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      },
+      "name": "ping",
+      "strict": true
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather of a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Go.[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Zürich\", \"days\": [1, 2.5, true, null], \"o\": {}}[TOOL_CALLS]ping[ARGS]{}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS][TOOL_RESULTS][/TOOL_RESULTS][INST]Thanks.[/INST]",
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    54892,
+    1398,
+    1263,
+    11205,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    2424,
+    6333,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    26904,
+    1588,
+    1418,
+    8490,
+    1557,
+    29130,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    1426,
+    3500,
+    3500,
+    1093,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    11695,
+    1046,
+    4,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1090,
+    2335,
+    1748,
+    1588,
+    1418,
+    48897,
+    1557,
+    1638,
+    1049,
+    1044,
+    1032,
+    1050,
+    1046,
+    1053,
+    1044,
+    2879,
+    1044,
+    3165,
+    3681,
+    1418,
+    1111,
+    1557,
+    1426,
+    3500,
+    9,
+    26904,
+    32,
+    25742,
+    2,
+    7,
+    1755,
+    8,
+    7,
+    8,
+    3,
+    30839,
+    1046,
+    4
+   ]
+  },
+  {
+   "label": "call argument strings with escapes and markers",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write it."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "eeeeeeeee",
+       "name": "note",
+       "arguments": "{\"text\": \"line\\nnext \\\"q\\\" \\u00e9 [TOOL_CALLS] </s> \\\\ \\t\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "eeeeeeeee",
+     "content": "saved"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "note",
+      "description": "Écrit une note 🙂 \"quoted\"",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "text": {
+         "type": "string",
+         "enum": [
+          "oui",
+          "non"
+         ]
+        }
+       }
+      }
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"note\", \"description\": \"Écrit une note 🙂 \\\"quoted\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"text\": {\"type\": \"string\", \"enum\": [\"oui\", \"non\"]}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Write it.[/INST][TOOL_CALLS]note[ARGS]{\"text\": \"line\\nnext \\\"q\\\" é [TOOL_CALLS] </s> \\\\ \\t\"}</s>[TOOL_RESULTS]saved[/TOOL_RESULTS]",
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    18887,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    3452,
+    8429,
+    2711,
+    10625,
+    116324,
+    5975,
+    27884,
+    1321,
+    1893,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    1910,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    1588,
+    1418,
+    42727,
+    1557,
+    10003,
+    161455,
+    1588,
+    1418,
+    15868,
+    6230,
+    3500,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    19089,
+    1732,
+    1046,
+    4,
+    9,
+    18887,
+    32,
+    3745,
+    1910,
+    1557,
+    1418,
+    2585,
+    2246,
+    6661,
+    5975,
+    1113,
+    1893,
+    1885,
+    1638,
+    6360,
+    4450,
+    91696,
+    1083,
+    1093,
+    2129,
+    1115,
+    1062,
+    3124,
+    1403,
+    1116,
+    23665,
+    2,
+    7,
+    129885,
+    8
+   ]
+  },
+  {
+   "label": "image before text",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is this?",
+     "media_parts": [
+      {
+       "at": 0,
+       "kind": "image"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]What is this?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    14603,
+    1460,
+    1769,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "image after text renders first",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is this?",
+     "media_parts": [
+      {
+       "at": 13,
+       "kind": "image"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]What is this?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    14603,
+    1460,
+    1769,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "image between texts",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Left right",
+     "media_parts": [
+      {
+       "at": 5,
+       "kind": "image"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Left [IMG]right[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    13335,
+    1032,
+    10,
+    2244,
+    4
+   ]
+  },
+  {
+   "label": "consecutive user turns, the second ending in an image",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "user",
+     "content": "b",
+     "media_parts": [
+      {
+       "at": 1,
+       "kind": "image"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]a\n\nb[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    1097,
+    1266,
+    1098,
+    4
+   ]
+  },
+  {
+   "label": "consecutive user turns, the first opening with an image",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x",
+     "media_parts": [
+      {
+       "at": 0,
+       "kind": "image"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "y"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]x\n\ny[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    1120,
+    1266,
+    1121,
+    4
+   ]
+  },
+  {
+   "label": "two images then text",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Compare.",
+     "media_parts": [
+      {
+       "at": 0,
+       "kind": "image"
+      },
+      {
+       "at": 0,
+       "kind": "image"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG][IMG]Compare.[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    10,
+    10,
+    58705,
+    1046,
+    4
+   ]
+  },
+  {
+   "label": "unicode and digits",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Bonjour à tous! 1234567 Ünïcödé 東京 🙂"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Bonjour à tous! 1234567 Ünïcödé 東京 🙂[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    78892,
+    1856,
+    10504,
+    1033,
+    1032,
+    1049,
+    16557,
+    28299,
+    76640,
+    143135,
+    1792,
+    53480,
+    179438,
+    116324,
+    4
+   ]
+  },
+  {
+   "label": "bracket text in user content",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain [INST] and [THINK] tags."
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Explain [INST] and [THINK] tags.[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    212988,
+    1638,
+    213975,
+    1093,
+    1413,
+    1638,
+    10339,
+    46300,
+    1093,
+    18803,
+    1046,
+    4
+   ]
+  }
+ ]
+}
