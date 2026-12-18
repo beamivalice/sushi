@@ -48,8 +48,9 @@ pub fn readCpu(x: []const f32, logits: [3]f32, weight: []const f32, eps: f32, ou
 }
 
 pub const write_source =
-    \\const size_t i = size_t(thread_position_in_grid.x);
-    \\const size_t d = size_t(D);
+    \\const size_t row = size_t(thread_position_in_grid.y);
+    \\const uint col = thread_position_in_grid.x;
+    \\const uint stride = threads_per_grid.x;
     \\const float mf = as_type<float>(MAX_FORGET);
     \\float w[3], r[3];
     \\#pragma clang loop unroll(full)
@@ -58,23 +59,33 @@ pub const write_source =
     \\  r[s] = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[s])), 1.f);
     \\}
     \\if ((D & 3) == 0) {
-    \\  const size_t d4 = d / 4;
-    \\  const size_t base4 = (i / d4) * (3 * d4) + (i % d4);
-    \\  float4 u = float4(reinterpret_cast<const device bfloat4*>(update)[i]);
-    \\  if (EXTRA) u += float4(reinterpret_cast<const device bfloat4*>(extra)[i]);
-    \\  device float4* s4 = reinterpret_cast<device float4*>(streams);
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint s=0; s<3; ++s) {
-    \\    size_t j = base4 + size_t(s)*d4;
-    \\    s4[j] = fma(u, float4(w[s]), s4[j]*float4(r[s]));
+    \\  const uint d4 = uint(D) >> 2;
+    \\  const size_t row_base = row * size_t(d4);
+    \\  const device bfloat4* up4 = reinterpret_cast<const device bfloat4*>(update) + row_base;
+    \\  const device bfloat4* ex4 = reinterpret_cast<const device bfloat4*>(extra) + row_base;
+    \\  device float4* s4 = reinterpret_cast<device float4*>(streams) + row_base * 3;
+    \\  for (uint i = col; i < d4; i += stride) {
+    \\    float4 u = float4(up4[i]);
+    \\    if (EXTRA) u += float4(ex4[i]);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint s=0; s<3; ++s) {
+    \\      const uint j = i + s * d4;
+    \\      s4[j] = fma(u, float4(w[s]), s4[j] * float4(r[s]));
+    \\    }
     \\  }
     \\} else {
-    \\  const size_t base = (i / d) * (3 * d) + (i % d);
-    \\  float u = float(update[i]);
-    \\  if (EXTRA) u += float(extra[i]);
-    \\  for (uint s=0; s<3; ++s) {
-    \\    size_t j = base + size_t(s)*d;
-    \\    streams[j] = fma(u,w[s],streams[j]*r[s]);
+    \\  const uint d = uint(D);
+    \\  const size_t row_base = row * size_t(d);
+    \\  const device bfloat16_t* up = update + row_base;
+    \\  const device bfloat16_t* ex = extra + row_base;
+    \\  device float* s_row = streams + row_base * 3;
+    \\  for (uint i = col; i < d; i += stride) {
+    \\    float u = float(up[i]);
+    \\    if (EXTRA) u += float(ex[i]);
+    \\    for (uint s=0; s<3; ++s) {
+    \\      const uint j = i + s * d;
+    \\      s_row[j] = fma(u, w[s], s_row[j] * r[s]);
+    \\    }
     \\  }
     \\}
 ;
@@ -105,7 +116,7 @@ pub const read_source =
     \\  return;
     \\}
     \\const size_t d4 = d / 4;
-    \\bfloat4 mixed_x[4], mixed_y[4], wx[4], wy[4];
+    \\bfloat4 mixed_x[4], mixed_y[4];
     \\bfloat2 mixed[16];
     \\float2 ss = float2(0.f);
     \\if ((D & 3) == 0) {
@@ -114,10 +125,6 @@ pub const read_source =
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4) continue;
-    \\    if (DUAL || ROTATE0) {
-    \\      wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
-    \\      if (DUAL) wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
-    \\    }
     \\    float4 mx = 0.f, my = 0.f;
     \\    #pragma clang loop unroll(full)
     \\    for (uint s=0; s<3; ++s) {
@@ -156,17 +163,19 @@ pub const read_source =
     \\float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
     \\if ((D & 3) == 0) {
     \\  device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
+    \\  const device bfloat4* w0_4 = reinterpret_cast<const device bfloat4*>(weight);
+    \\  const device bfloat4* w1_4 = reinterpret_cast<const device bfloat4*>(weight2);
     \\  #pragma clang loop unroll(full)
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4) continue;
-    \\    float4 w = float4((DUAL || ROTATE0) ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
+    \\    float4 w = float4(w0_4[i]);
     \\    const size_t dst = row*d4+i;
     \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*w);
     \\    if (quant) rot[j] = rotate_f32(x, i*4, lane);
     \\    else out4[uint(dst)] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
     \\    if (DUAL) {
-    \\      float4 w2 = float4(wy[j]);
+    \\      float4 w2 = float4(w1_4[i]);
     \\      bfloat4 y = bfloat4(float4(mixed_y[j])*inv.y*w2);
     \\      out4[uint((row+size_t(streams_shape[0]))*d4+i)] = ROTATE1 ? rotate_bf16(y, i*4, lane) : y;
     \\    }
@@ -207,8 +216,11 @@ fn shape(x: Arr) ![2]c_int {
 }
 
 fn writeConfig(rows: c_int, d: c_int) api.KernelConfig {
-    const n = rows * (if (@rem(d, 4) == 0) @divExact(d, 4) else d);
-    return .{ .grid = .{ n, 1, 1 }, .group = .{ @min(256, n), 1, 1 } };
+    const n = if (@rem(d, 4) == 0) @divExact(d, 4) else d;
+    const threads: c_int = if (rows <= 2) @min(64, n) else @min(256, n);
+    const tiles = @divTrunc(n + threads - 1, threads);
+    const groups_x = if (rows <= 2) tiles else @divTrunc(tiles + 1, 2);
+    return .{ .grid = .{ groups_x * threads, rows, 1 }, .group = .{ threads, 1, 1 } };
 }
 
 fn readConfig(rows: c_int, d: c_int) api.KernelConfig {
@@ -306,8 +318,9 @@ test "mistral5 wide residual launch and CPU oracle across vector and scalar widt
         const d, const writes, const threads = case;
         const wc = writeConfig(2, d);
         const rc = readConfig(2, d);
-        try std.testing.expectEqual(2 * writes, wc.grid[0]);
-        try std.testing.expectEqual(@min(256, 2 * writes), wc.group[0]);
+        try std.testing.expectEqual(2, wc.grid[1]);
+        try std.testing.expectEqual(@min(64, writes), wc.group[0]);
+        try std.testing.expect(wc.grid[0] >= writes);
         try std.testing.expectEqual(2 * threads, rc.grid[0]);
         try std.testing.expectEqual(threads, rc.group[0]);
 
