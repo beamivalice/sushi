@@ -559,6 +559,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m.joined_rows_cap = 0;
     m.dspark = null;
     m.loop = null;
+    m.kv_offload = null;
     const cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = own, .keeps_tower = false, .expert_cache_bytes = 64 << 20 };
     const scope: [16]u8 = @splat('d');
     const base = archWarmMarker(scope, &cfg, &m, null, null, 2048);

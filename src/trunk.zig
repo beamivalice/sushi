@@ -458,6 +458,8 @@ pub const Trunk = struct {
     /// The seal its Cooler build lifted (`arch_cooler.LoadScope.build`): its warm's end takes it (`warmEnded`), and a
     /// model torn down before then ends it, so a failed load leaves the engine as it found it.
     warm_seal: ?mlx.engine.Seal = null,
+    /// True iff `arch_life.init`'s `LoadScope.build` acquired an engine hold that `arch_life.deinit` must release.
+    engine_held: bool = false,
     /// Tests: the load sealed with no warm (`ModelConfig.test_skip_warm`), which its unload gives back
     /// (`engine.warmSkippedEnd`).
     warm_skipped: bool = false,

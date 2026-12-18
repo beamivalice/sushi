@@ -800,8 +800,8 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
 
             st.overflow = overflow;
-            // A ranged or deferred-bank route builds its bank once scales land (`stageBank`): the bank concatenates them.
-            const bank: ?*Ragged = if (self.range_marks or self.defer_split_bank) null else try splitBank(self, gl, overflow[0..resolutions.len], self.s);
+            // A ranged, deferred-bank, or engine-stream route builds its bank once scales land (`stageBank`): the bank concatenates them.
+            const bank: ?*Ragged = if (self.range_marks or self.defer_split_bank or mlx.engine.isStream(self.s)) null else try splitBank(self, gl, overflow[0..resolutions.len], self.s);
             errdefer if (bank) |b| {
                 b.deinit();
                 self.allocator.destroy(b);
@@ -850,6 +850,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 try ready(ctx, g);
             }
             try stageEnd(self, p);
+            if (p.ragged == null) _ = try self.stageBankOn(p, self.s);
         }
 
         /// `prepareHostStaged` for a caller on the engine of our own, which reads the route stage by stage (`stageScales`,

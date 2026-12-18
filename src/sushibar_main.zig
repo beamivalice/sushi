@@ -1470,7 +1470,12 @@ pub fn main(init: std.process.Init) !void {
     g_io = init.io;
 
     var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
+    defer it.deinit();
     var list: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (list.items) |s| gpa.free(s);
+        list.deinit(gpa);
+    }
     while (it.next()) |a| {
         try list.ensureUnusedCapacity(gpa, 1);
         list.appendAssumeCapacity(try gpa.dupe(u8, a));

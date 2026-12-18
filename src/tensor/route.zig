@@ -849,6 +849,18 @@ pub fn soleWithView(a: A, view: A) !bool {
 pub fn storeLen(a: A) usize {
     return core.of(a).store.len;
 }
+
+/// Whether `a` is an engine pool-owned, sole-owner, contiguous, offset-0, tight tensor that can be
+/// transferred directly without copying.
+pub fn canMoveTight(a: A) bool {
+    if (!core.isOurs(a)) return false;
+    const t = core.of(a);
+    if (t.pending != null) return false;
+    if (t.offset != 0 or !t.rowContiguous()) return false;
+    if (t.store.origin != .pool) return false;
+    if (t.store.len != @max(t.nbytes(), 1)) return false;
+    return core.sole(t.store) catch false;
+}
 pub const stream = core.stream;
 pub const stats = core.stats;
 pub const poolLimit = core.poolLimit;
@@ -1672,7 +1684,17 @@ fn softmaxOf(x: *Tensor, axis: c_int, precise: bool) core.Error!*Tensor {
 }
 
 pub fn mlx_matmul(res: *A, a: A, b: A, _: S) c_int {
-    return op2("matmul", res, a, b, @import("matmul.zig").matmul, .{});
+    return op2("matmul", res, a, b, matmulOf, .{});
+}
+
+fn matmulOf(a: *Tensor, b: *Tensor) core.Error!*Tensor {
+    if (a.dtype == b.dtype) return @import("matmul.zig").matmul(a, b);
+    const dt = dtype_rule.promoteFloats(a.dtype, b.dtype) orelse return @import("matmul.zig").matmul(a, b);
+    const pa = try dtype_rule.as(a, dt);
+    defer core.release(pa);
+    const pb = try dtype_rule.as(b, dt);
+    defer core.release(pb);
+    return @import("matmul.zig").matmul(pa, pb);
 }
 
 /// `mlx_matmul` of two matrices on the engine, its kernel and tile chosen as for `rows_as` rows of `a`
@@ -1916,7 +1938,6 @@ pub fn mlx_gather_mm(res: *A, a: A, b: A, lhs_indices: A, rhs_indices: A, sorted
 
 pub fn mlx_fast_scaled_dot_product_attention(res: *A, queries: A, keys: A, values: A, scale: f32, mask_mode: [*:0]const u8, mask_arr: A, sinks: A, force_fused: bool, s: S) c_int {
     const what = "scaled_dot_product_attention";
-    if (sinks.ctx != null) return fail(what, core.refusing("sinks are not ported", error.TensorUnsupported));
     const kind: attention.MaskKind = switch (mask_mode[0]) {
         0 => if (mask_arr.ctx != null) .array else .none,
         'c' => if (cstrEql(mask_mode, "causal")) .causal else return fail(what, core.refusing("a mask mode MLX does not name", error.TensorUnsupported)),
@@ -1932,8 +1953,14 @@ pub fn mlx_fast_scaled_dot_product_attention(res: *A, queries: A, keys: A, value
     defer core.release(v);
     if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or k.shape[1] == 0 or @rem(q.shape[1], k.shape[1]) != 0) return fail(what, error.TensorShape);
     if (k.dtype != q.dtype or v.dtype != q.dtype) return fail(what, core.refusing("queries, keys and values of mixed dtypes", error.TensorUnsupported));
+    if (sinks.ctx != null) {
+        const sk = core.take(sinks) catch |e| return fail(what, e);
+        defer core.release(sk);
+        if (sk.ndim != 1 or sk.shape[0] != q.shape[1]) return fail(what, error.TensorShape);
+        if (force_fused) return fail(what, core.refusing("sinks are not ported", error.TensorUnsupported));
+    }
     const g = @import("matmul.zig").gpu() catch |e| return fail(what, e);
-    const route = attention.routeOf(g, .{
+    const ask: attention.Ask = .{
         .q_len = @intCast(q.shape[2]),
         .k_len = @intCast(k.shape[2]),
         .heads = @intCast(q.shape[1]),
@@ -1943,32 +1970,42 @@ pub fn mlx_fast_scaled_dot_product_attention(res: *A, queries: A, keys: A, value
         .dtype = q.dtype,
         .mask = kind,
         .force_fused = force_fused,
-    });
-    switch (route) {
+    };
+    const route = attention.routeOf(g, ask);
+    const use_fallback = switch (route) {
         .invalid => |why| return fail(what, core.refusing(why, error.TensorUnsupported)),
-        .fallback => {
-            const mask_type: mlx.mlx_dtype = if (kind == .array) blk: {
-                const m = core.take(mask_arr) catch |e| return fail(what, e);
-                defer core.release(m);
-                break :blk m.dtype;
-            } else .bool_;
-            return attentionChain(res, .{ queries, keys, values }, .{ q.shape[0], q.shape[1], q.shape[2], q.shape[3], k.shape[1], k.shape[2], v.shape[3] }, q.dtype, scale, kind, mask_arr, mask_type, s);
+        .fallback => true,
+        .vector, .full => blk: {
+            if (sinks.ctx != null) break :blk true;
+            if (kind == .array) {
+                if (force_fused) return fail(what, core.refusing("a fused attention kernel with an array mask is not ported", error.TensorUnsupported));
+                break :blk true;
+            }
+            if (!force_fused and !attention.canServe(g, ask)) break :blk true;
+            break :blk false;
         },
-        .vector, .full => if (kind == .array) return fail(what, core.refusing("a fused attention kernel with an array mask is not ported", error.TensorUnsupported)),
+    };
+    if (use_fallback) {
+        const mask_type: mlx.mlx_dtype = if (kind == .array) blk: {
+            const m = core.take(mask_arr) catch |e| return fail(what, e);
+            defer core.release(m);
+            break :blk m.dtype;
+        } else .bool_;
+        return attentionChain(res, .{ queries, keys, values }, .{ q.shape[0], q.shape[1], q.shape[2], q.shape[3], k.shape[1], k.shape[2], v.shape[3] }, q.dtype, scale, kind, mask_arr, mask_type, sinks, s);
     }
     return put(res, attention.attention(q, k, v, scale, kind == .causal) catch |e| return fail(what, e));
 }
 
 /// `fast::scaled_dot_product_attention`'s `fallback` (mlx/fast.cpp) with the mask MLX hands it, op for op on the
 /// engine's own routes, so each step has the bytes and dtype it has under MLX. `dims`: B, H, qL, D, kv heads, kL, vD.
-fn attentionChain(res: *A, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scale: f32, kind: attention.MaskKind, mask_in: A, mask_type: mlx.mlx_dtype, s: S) c_int {
-    var held: [24]A = undefined;
+fn attentionChain(res: *A, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scale: f32, kind: attention.MaskKind, mask_in: A, mask_type: mlx.mlx_dtype, sinks_in: A, s: S) c_int {
+    var held: [32]A = undefined;
     var n_held: usize = 0;
     defer for (held[0..n_held]) |a| {
         _ = mlx_array_free(a);
     };
     const Chain = struct {
-        held: *[24]A,
+        held: *[32]A,
         n: *usize,
         /// A fresh result slot: a route frees what its result slot held before.
         fn slot(c: @This()) *A {
@@ -1982,14 +2019,14 @@ fn attentionChain(res: *A, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scal
         }
     };
     const c: Chain = .{ .held = &held, .n = &n_held };
-    const out = attentionSteps(c, qkv, dims, dtype, scale, kind, mask_in, mask_type, s) catch return 1;
+    const out = attentionSteps(c, qkv, dims, dtype, scale, kind, mask_in, mask_type, sinks_in, s) catch return 1;
     if (res.ctx != null) _ = mlx_array_free(res.*);
     res.* = out;
     n_held -= 1;
     return 0;
 }
 
-fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scale: f32, kind: attention.MaskKind, mask_in: A, mask_type: mlx.mlx_dtype, s: S) error{Chain}!A {
+fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scale: f32, kind: attention.MaskKind, mask_in: A, mask_type: mlx.mlx_dtype, sinks_in: A, s: S) error{Chain}!A {
     const b, const heads, const q_len, const q_dim, const kv_heads, const k_len, const v_dim = dims;
     const repeats = @divExact(heads, kv_heads);
     // fast.cpp before the fallback: an additive mask in the output dtype, broadcast to [B, H, qL, kL].
@@ -2037,7 +2074,26 @@ fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, s
             scores = try c.keep(mlx_add(c.slot(), scores, m, s));
         }
     }
-    const weights = try c.keep(mlx_softmax_axis(c.slot(), scores, -1, true, s));
+    if (sinks_in.ctx != null) {
+        const scores_f32 = if (dtype == .float32) scores else try c.keep(mlx_astype(c.slot(), scores, .float32, s));
+        const sk_f32 = try c.keep(mlx_astype(c.slot(), sinks_in, .float32, s));
+        const sk_shape: [5]c_int = if (repeats > 1) .{ 1, kv_heads, repeats, 1, 1 } else .{ 1, heads, 1, 1, 0 };
+        const sk_bcast: [5]c_int = if (repeats > 1) .{ b, kv_heads, repeats, q_len, 1 } else .{ b, heads, q_len, 1, 0 };
+        const sk_r = try c.keep(mlx_reshape(c.slot(), sk_f32, &sk_shape, rank, s));
+        const sk_b = try c.keep(mlx_broadcast_to(c.slot(), sk_r, &sk_bcast, rank, s));
+        const pair = [_]A{ scores_f32, sk_b };
+        const vec = mlx_vector_array_new_data(&pair, 2);
+        defer _ = mlx_vector_array_free(vec);
+        scores = try c.keep(mlx_concatenate_axis(c.slot(), vec, -1, s));
+    }
+    var weights = try c.keep(mlx_softmax_axis(c.slot(), scores, -1, true, s));
+    if (sinks_in.ctx != null) {
+        const starts: [5]c_int = .{ 0, 0, 0, 0, 0 };
+        const stops: [5]c_int = if (repeats > 1) .{ b, kv_heads, repeats, q_len, k_len } else .{ b, heads, q_len, k_len, 0 };
+        const strides: [5]c_int = .{ 1, 1, 1, 1, 1 };
+        weights = try c.keep(mlx_slice(c.slot(), weights, &starts, rank, &stops, rank, &strides, rank, s));
+        if (dtype != .float32) weights = try c.keep(mlx_astype(c.slot(), weights, dtype, s));
+    }
     var out = try c.keep(mlx_matmul(c.slot(), weights, v, s));
     if (repeats > 1) out = try c.keep(mlx_reshape(c.slot(), out, &[_]c_int{ b, heads, q_len, v_dim }, 4, s));
     return out;

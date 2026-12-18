@@ -1500,6 +1500,12 @@ pub fn handOverSsmCheckpointWith(
 
 fn moveTight(s: mlx.mlx_stream, live: *mlx.mlx_array, dst: *mlx.mlx_array) !void {
     if (live.ctx == null) return;
+    if (mlx.engine.canMoveTight(live.*)) {
+        if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+        dst.* = live.*;
+        live.* = .{ .ctx = null };
+        return;
+    }
     const owned = try materializedOwnedCopy(s, live.*);
     _ = mlx.mlx_array_free(live.*);
     live.* = .{ .ctx = null };

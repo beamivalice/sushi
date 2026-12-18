@@ -229,7 +229,7 @@ fn floorBudget(dc: *const dsv_cfg.Config, resident: u64, per_expert: u64) !u64 {
 fn sumsBytes(dc: *const dsv_cfg.Config) u64 {
     const d: u64 = dc.dim;
     const og: u64 = dc.o_groups;
-    const gin: u64 = @as(u64, dc.heads) * dc.head_dim / dc.o_groups;
+    const gin: u64 = if (dc.o_groups == 0) 0 else @as(u64, dc.heads) * dc.head_dim / dc.o_groups;
     const wide: u64 = og * dc.o_lora;
     const e: u64 = @as(u64, dc.engram.cols()) * dc.engram.head_dim;
     return 4 * (2 * d * d + @as(u64, dc.q_lora) * dc.q_lora + @as(u64, dc.index_head_dim) * dc.index_head_dim + og * gin * gin + wide * wide +

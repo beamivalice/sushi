@@ -1747,6 +1747,7 @@ test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD pre
     mdl.hc_mix_nax = true;
     mdl.token_map = &.{};
     mdl.loop = null;
+    mdl.kv_offload = null;
 
     var xfm: transformer.Trunk = undefined;
     xfm.arch_state = .{};
@@ -1844,6 +1845,7 @@ test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly d
     mdl.hc_mix_nax = true;
     mdl.token_map = &.{};
     mdl.loop = null;
+    mdl.kv_offload = null;
 
     var xfm: transformer.Trunk = undefined;
     xfm.arch_state = .{};

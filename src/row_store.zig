@@ -169,7 +169,28 @@ pub const Store = struct {
     pub fn appendN(self: *Store, rows: []const A, n: usize, s: S) !void {
         if (rows.len != self.n) return error.RowStorePartsMismatch;
         if (n == 0) return;
-        try self.reserveAppend(n, s);
+        if (self.used + n > self.cap) {
+            if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+                mlx.engine.setRefusal("row_store.growTo: persistent row store growth refused during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+            const next_cap = self.pagedTo(appendCap(self.used, n, self.cap, self.div), s);
+            var next: [max_parts]mlx_pages.InPlace = @splat(.none);
+            var built: usize = 0;
+            errdefer for (next[0..built]) |*b| b.deinit();
+            for (self.bufs[0..self.n], self.parts[0..self.n], rows, next[0..self.n]) |b, p, x, *dst| {
+                dst.* = try grown(b, self.used, next_cap, p.cols, p.dtype, s);
+                built += 1;
+                try put(dst, x, self.used, s);
+            }
+            for (self.bufs[0..self.n], next[0..self.n]) |*b, z| {
+                b.deinit();
+                b.* = z;
+            }
+            self.cap = next_cap;
+            self.used += n;
+            return;
+        }
         for (self.bufs[0..self.n], rows) |*b, x| try put(b, x, self.used, s);
         self.used += n;
     }
@@ -188,12 +209,28 @@ pub const Store = struct {
     /// The grow the next append would make, made now and written: buffers of the store's own with that slack.
     pub fn reserve(self: *Store, s: S) !void {
         if (self.used == 0) return;
-        try self.growTo(self.pagedTo(reserveCap(self.used, self.div), s), s);
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            mlx.engine.setRefusal("row_store.growTo: persistent row store growth refused during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+        const cap = self.pagedTo(reserveCap(self.used, self.div), s);
+        var next: [max_parts]mlx_pages.InPlace = @splat(.none);
+        var built: usize = 0;
+        errdefer for (next[0..built]) |*b| b.deinit();
+        for (self.bufs[0..self.n], self.parts[0..self.n], next[0..self.n]) |b, p, *dst| {
+            dst.* = try grown(b, self.used, cap, p.cols, p.dtype, s);
+            built += 1;
+        }
         var i = self.n;
         while (i > 0) {
             i -= 1;
-            try mlx.check(mlx.mlx_array_eval(self.bufs[i].array));
+            try mlx.check(mlx.mlx_array_eval(next[i].array));
         }
+        for (self.bufs[0..self.n], next[0..self.n]) |*b, z| {
+            b.deinit();
+            b.* = z;
+        }
+        self.cap = cap;
     }
 
     /// The buffers cut back to the rows they hold with `reserve`'s slack, or gone when they hold none.

@@ -2440,7 +2440,7 @@ test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks
     var stats: Stats = .{};
     var profiler: KernelProfiler = .{};
     var dry_rec: metal.Recorder = .{};
-    const p: metal.Pass = .{ .pool = null, .cmd = null, .encoder = null, .rec = &sched.rec };
+    const p: metal.Pass = .{ .cmd = null, .encoder = null, .rec = &sched.rec };
 
     // Dispatch 1: bind duplicate input + whole output (stores[0] read twice, stores[1] written twice).
     sched.bind(p, &tensors[0], 0, false, false, null);
@@ -2510,7 +2510,7 @@ test "pass Scheduler preserves bind_seq dedup across arena spare reuse, discardO
     var stats: Stats = .{};
     var profiler: KernelProfiler = .{};
     var dry_rec: metal.Recorder = .{};
-    const p: metal.Pass = .{ .pool = null, .cmd = null, .encoder = null, .rec = &sched.rec };
+    const p: metal.Pass = .{ .cmd = null, .encoder = null, .rec = &sched.rec };
 
     // (a) ar.spare-style reuse within one open pass: seq resets to 0 while bind_seq stays sched.seq.
     sched.bind(p, &tensors[0], 0, false, false, null);

@@ -43,7 +43,7 @@ pub const Geometry = struct {
     compressed_vocab: u32 = 0,
 
     pub fn cols(self: Geometry) u32 {
-        return (self.max_ngram - 1) * self.heads;
+        return (self.max_ngram -| 1) * self.heads;
     }
 
     pub fn layerAt(self: Geometry, layer: usize) ?usize {

@@ -250,6 +250,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, cfg: ModelConfig, w: *trun
             var m = try rt(t).init(io, allocator, cfg, w, s);
             m.arch = t;
             m.warm_seal = scope.seal;
+            m.engine_held = scope.held;
             break :blk m;
         },
     };
@@ -259,7 +260,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, cfg: ModelConfig, w: *trun
 pub fn deinit(a: Handle) void {
     switch (a) {
         inline else => |m, t| {
-            const held = mlx.engine.isStream(m.s);
+            const held = m.engine_held;
+            m.engine_held = false;
             const seal = m.warm_seal;
             const light = m.warm_skipped;
             m.warm_skipped = false;
