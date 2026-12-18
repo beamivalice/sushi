@@ -542,7 +542,7 @@ fn sharedBankRaw(ly: *const Layer) ?exl3.rate_groups.SharedExpert {
     };
 }
 
-pub fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
+fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
     return rows.exact and !rows.wide and !exl3.kernels.gemmNaxOn();
 }
 

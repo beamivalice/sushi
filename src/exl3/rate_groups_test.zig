@@ -5736,6 +5736,8 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
     const t = std.testing;
     const ms = mlx.gpuStream();
     if (!mlx.streamIsGpu(ms)) return error.SkipZigTest;
+    const simd_scope = root.device.forceMatrix(false);
+    defer simd_scope.end();
     const was_eng = mlx.engine.enabled;
     defer mlx.engine.enabled = was_eng;
     defer kernels.setDecodeParams(.mul1);
@@ -5767,6 +5769,8 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
         defer freeBank(&se.bank);
 
         for ([_]usize{ 1, 2, 3, 4, 5, 8, 9, 12, 16 }) |rows| {
+            try t.expect(!rg.sharedNaxActive(@intCast(rows), &f.rb, se));
+            try t.expectEqual(rows >= 9, rg.sharedSmatActive(@intCast(rows), &f.rb, se));
             try f.redraw(arena.allocator(), rows, 400, null, 0x5aa7 + rows);
             try sharedFusedCase(t.allocator, es, &f, se, 0x5aa7 + rows, .{
                 .all_variants = rows == 4 or rows == 12,
@@ -5798,7 +5802,7 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
                 try t.expectEqualSlices(u8, want_bytes, try bytesOf(es, got_exact, &cg));
                 try t.expectEqual(@as(c_int, 1), kept_exact.shared_nsplit);
 
-                // Default `shared_nax_off = false` uses single-pass split-K (SMAT on non-NAX, NAX on G17).
+                // Default `shared_nax_off = false` uses single-pass split-K SMAT on non-NAX.
                 var kept_fast: rg.Kept = .{};
                 defer kept_fast.deinit();
                 kernels.setDecodeParams(dec);
@@ -5810,6 +5814,19 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
                 try t.expectEqual(@as(c_int, 4), kept_fast.shared_nsplit);
             }
         }
+
+        // Odd tail row (`rows = 11`) with a lane-first (`pair1`) shared bank covers `EXL3_LANE_FIRST == 1u`
+        // across both `fz_pair_g2_smat` and `fz_down_g2_smat`.
+        var se_pair1 = se;
+        se_pair1.dec = dec;
+        try t.expect(rg.sharedSmatActive(11, &f.rb, se_pair1));
+        try f.redraw(arena.allocator(), 11, 400, null, 0x5aa7 + 11);
+        try sharedFusedCase(t.allocator, es, &f, se_pair1, 0x5aa7 + 11, .{
+            .all_variants = false,
+            .with_expand = true,
+            .first = true,
+            .use_bound = true,
+        });
     }
 
     // 2. MLX JIT path verification for `ROWS_SMAT_PREPPED_SOURCE` at `rows = 12`.

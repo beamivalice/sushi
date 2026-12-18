@@ -529,7 +529,7 @@ fn resolveFusedFz(
     targs: []const RuntimeTarg,
     out: *Resolved,
 ) bool {
-    // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows][_tm]
+    // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows|_snax|_smat][_tm]
     var rest = name["sushi_exl3_fz_".len..];
     const resident = std.mem.endsWith(u8, rest, "_resident");
     if (resident) {

@@ -2433,19 +2433,20 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try expectMatmulU16(want_tiles[0][0 .. 6 * 16], got);
             };
 
-            // (c2) Part B `_smat` (`exl3_fz_simd`, S_UNR=1 and S_UNR=2): 16×128 SMAT decode matches host bit-for-bit
+            // (c2) Part B `_smat` (`exl3_fz_simd`, S_UNR=1 and S_UNR=2): 11×128 and 16×128 SMAT decode match host bit-for-bit
             {
                 const slice_64 = tr_buf[0 .. 64 * n];
                 for (slice_64[8 * n ..]) |*w| w.* = 0;
                 const tr_smat = try core.fromHost(std.mem.sliceAsBytes(slice_64), .uint16, &.{ 1, 8, 8, n_c });
                 defer core.release(tr_smat);
                 const unrs: []const i32 = if (run_all_modes) &.{ 1, 2 } else &.{2};
-                for (unrs) |unr| {
+                const s_rows_list: []const i32 = if (run_all_modes) &.{ 11, 16 } else &.{11};
+                for (unrs) |unr| for (s_rows_list) |s_rows| {
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_smat", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
                     const def = try kernel_mod.Def.create(kn, fz_snax_in_names[0..6], &.{ "y", "s_y" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 1, 16 }, .float16);
-                    try cfg.addOutput(&.{ 16, 128 }, .float32);
+                    try cfg.addOutput(&.{ s_rows, 128 }, .float32);
                     try cfg.addTemplate("OTPT", .{ .int = 1 });
                     try cfg.addTemplate("NSPLIT", .{ .int = 1 });
                     try cfg.addTemplate("IDIM", .{ .int = 128 });
@@ -2453,7 +2454,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try cfg.addTemplate("FUNNEL", .{ .int = 1 });
                     try cfg.addTemplate("S_IDIM", .{ .int = 128 });
                     try cfg.addTemplate("S_ODIM", .{ .int = 128 });
-                    try cfg.addTemplate("S_ROWS", .{ .int = 16 });
+                    try cfg.addTemplate("S_ROWS", .{ .int = s_rows });
                     try cfg.addTemplate("S_GROUPS", .{ .int = 1 });
                     try cfg.addTemplate("S_TGRP", .{ .int = 4 });
                     try cfg.addTemplate("S_KPH", .{ .int = 1 });
@@ -2473,7 +2474,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     defer core.release(outs[0]);
                     defer core.release(outs[1]);
                     const got = try readF32(outs[1]);
-                    for (0..16) |r| {
+                    for (0..@intCast(s_rows)) |r| {
                         for (0..8) |ti| {
                             for (0..16) |c| {
                                 const want_f: f32 = @floatCast(@as(f16, @bitCast(want_tiles[ti][r * 16 + c])));
@@ -2481,7 +2482,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                             }
                         }
                     }
-                }
+                };
             }
 
             // (d) Part B `_snax` (`exl3_fz_nax`, both S_UNR=1 and S_UNR=2): 16×128 NAX decode matches host bit-for-bit

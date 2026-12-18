@@ -1044,8 +1044,8 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
     const n: c_int = @intCast(k.sn);
     const grouped_rows = k.coop and rows > 1;
     const tile_pairs = k.coop and rows == 1;
-    // Rows a shared-expert weight walk serves at once: threes fit the narrow verify widths, pairs the wide copies
-    // (fours slowed an eight-row forward); every row keeps its one-row bytes.
+    // Rows a shared-expert weight walk serves at once (`policy.sharedRowsSpan`: 2 at 2, 3 at 3, 4 at 4+);
+    // every row keeps its one-row bytes.
     const span: c_int = policy.sharedRowsSpan(rows);
     const groups = if (grouped_rows) @divTrunc(rows + span - 1, span) else rows;
     const pair_tiles = @divExact(k.inter, 16);
