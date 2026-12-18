@@ -39,7 +39,6 @@
 const std = @import("std");
 const testing = std.testing;
 const chat = @import("chat.zig");
-const arch_chat = @import("arch/chat.zig");
 const arch_fx = @import("arch_fixtures_test.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
@@ -3867,7 +3866,7 @@ test "format corpus: tool traffic renders through every served template, never t
         \\ {"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{}}}}]
     ;
     const Case = struct { name: []const u8, tpl: ?[]const u8, media: bool = true };
-    const step5_fx = arch_chat.Fixtures("step5");
+    const step5_fx = @import("arch/registry.zig").Fixtures("step5");
     const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const cases = [_]Case{
         .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
@@ -3921,7 +3920,7 @@ test "format corpus: tool traffic renders through every served template, never t
         } },
     };
     const efforts = [_]?[]const u8{ null, "low" };
-    const before = chat.template_fallbacks.load(.monotonic);
+    const before = chat.shared().template_fallbacks.load(.monotonic);
     for (cases) |c| {
         const tpl = c.tpl orelse continue;
         var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
@@ -3932,7 +3931,7 @@ test "format corpus: tool traffic renders through every served template, never t
             const rendered = try chat.renderChatTemplate(allocator, shape.messages, &config, tj, null, thinking, effort, false);
             defer allocator.free(rendered);
             errdefer std.debug.print("\n[{s}] {s} tools={} thinking={}\n{s}\n", .{ c.name, shape.label, tj != null, thinking, rendered });
-            try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
+            try testing.expectEqual(before, chat.shared().template_fallbacks.load(.monotonic));
         };
     }
     }
@@ -3962,7 +3961,7 @@ test "format corpus: a history call whose arguments are not an object still rend
     // A template iterates `tool_call.arguments|items`; a non-object value raises, and the raise is a
     // SILENT fallback that drops the call from the prompt.
     const allocator = testing.allocator;
-    const step5_fx = arch_chat.Fixtures("step5");
+    const step5_fx = @import("arch/registry.zig").Fixtures("step5");
     const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const templates = [_]struct { name: []const u8, tpl: ?[]const u8 }{
         .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
@@ -3972,7 +3971,7 @@ test "format corpus: a history call whose arguments are not an object still rend
         .{ .name = "step5", .tpl = step5_tpl },
     };
     const bad_args = [_][]const u8{ "", "null", "[]", "[1,2]", "5", "\"text\"", "not json", "{\"a\":" };
-    const before = chat.template_fallbacks.load(.monotonic);
+    const before = chat.shared().template_fallbacks.load(.monotonic);
     for (templates) |t| {
         const tpl = t.tpl orelse continue;
         var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
@@ -3986,7 +3985,7 @@ test "format corpus: a history call whose arguments are not an object still rend
             const rendered = try chat.renderChatTemplate(allocator, &messages, &config, null, null, true, null, false);
             defer allocator.free(rendered);
             errdefer std.debug.print("\n[{s}] arguments={s}\n{s}\n", .{ t.name, args, rendered });
-            try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
+            try testing.expectEqual(before, chat.shared().template_fallbacks.load(.monotonic));
             try testing.expect(std.mem.indexOf(u8, rendered, "get_weather") != null);
         }
     }
@@ -3994,7 +3993,7 @@ test "format corpus: a history call whose arguments are not an object still rend
 
 test "format corpus: a history call whose arguments repeat a key renders the last value, as json.loads reads it" {
     const allocator = testing.allocator;
-    const step5_fx = arch_chat.Fixtures("step5");
+    const step5_fx = @import("arch/registry.zig").Fixtures("step5");
     const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const templates = [_]struct { name: []const u8, tpl: ?[]const u8 }{
         .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
@@ -4003,7 +4002,7 @@ test "format corpus: a history call whose arguments repeat a key renders the las
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
         .{ .name = "step5", .tpl = step5_tpl },
     };
-    const before = chat.template_fallbacks.load(.monotonic);
+    const before = chat.shared().template_fallbacks.load(.monotonic);
     for (templates) |t| {
         const tpl = t.tpl orelse continue;
         var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
@@ -4016,7 +4015,7 @@ test "format corpus: a history call whose arguments repeat a key renders the las
         const rendered = try chat.renderChatTemplate(allocator, &messages, &config, null, null, true, null, false);
         defer allocator.free(rendered);
         errdefer std.debug.print("\n[{s}]\n{s}\n", .{ t.name, rendered });
-        try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
+        try testing.expectEqual(before, chat.shared().template_fallbacks.load(.monotonic));
         try testing.expect(std.mem.indexOf(u8, rendered, "Rome") != null);
         try testing.expect(std.mem.indexOf(u8, rendered, "Paris") == null);
         // The repeated key keeps its first place, before `unit`.
@@ -4026,13 +4025,13 @@ test "format corpus: a history call whose arguments repeat a key renders the las
 
 test "format corpus: a conversation with no user turn is refused by name when the template raises for it, never rendered by the generic fallback" {
     const config = chat.ChatConfig{ .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = testing.allocator };
-    const before = chat.template_fallbacks.load(.monotonic);
+    const before = chat.shared().template_fallbacks.load(.monotonic);
     const system_only = [_]chat.Message{.{ .role = "system", .content = "You are terse." }};
     const assistant_only = [_]chat.Message{.{ .role = "assistant", .content = "hi" }};
     for ([_][]const chat.Message{ &system_only, &assistant_only }) |messages| {
         try expectError(error.ChatNeedsUserTurn, chat.renderChatTemplate(testing.allocator, messages, &config, null, null, true, null, false));
     }
-    try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
+    try testing.expectEqual(before, chat.shared().template_fallbacks.load(.monotonic));
     const with_user = [_]chat.Message{ .{ .role = "system", .content = "You are terse." }, .{ .role = "user", .content = "hi" } };
     const rendered = try chat.renderChatTemplate(testing.allocator, &with_user, &config, null, null, true, null, false);
     testing.allocator.free(rendered);
@@ -4192,13 +4191,13 @@ test "format corpus: an opener the model wrote and nothing more is a cut call: d
 
 /// The bytes the reading's searches covered over `text`, and the open call it left.
 fn readWork(text: []const u8) struct { work: usize, open: ?usize } {
-    const before = reply_tags.work;
+    const before = reply_tags.workPtr().*;
     var reader = tool_reading.Reader.init(.text, text, false);
     var open: ?usize = null;
     while (reader.next()) |c| if (c.end == null) {
         open = c.start;
     };
-    return .{ .work = reply_tags.work - before, .open = open };
+    return .{ .work = reply_tags.workPtr().* - before, .open = open };
 }
 
 test "format corpus: the reading is linear in the text: quoted and prose openers cost their own bytes, however many, and the calls after them are found" {
@@ -4450,12 +4449,12 @@ test "r173-f-callend-linear: a value that spells its call's closer thousands of 
             for (0..k) |_| try text.appendSlice(allocator, c.spelled);
             try text.appendSlice(allocator, c.tail);
             errdefer std.debug.print("{f} x{d}\n", .{ std.zig.fmtString(c.head), k });
-            const before = reply_tags.work;
+            const before = reply_tags.workPtr().*;
             var reader = tool_reading.Reader.init(.text, text.items, false);
             const call = reader.next() orelse return error.CallNotRead;
             try testing.expectEqual(@as(?usize, text.items.len), call.end);
             try testing.expect(reader.next() == null);
-            work[i] = reply_tags.work - before;
+            work[i] = reply_tags.workPtr().* - before;
             try testing.expect(work[i] <= 24 * text.items.len);
         }
         errdefer std.debug.print("{f}: work {d} then {d}\n", .{ std.zig.fmtString(c.head), work[0], work[1] });
@@ -5671,9 +5670,9 @@ test "format corpus Issue #391: markupStart stays linear on long inline code spa
             for (0..count) |_| try text.appendSlice(allocator, unit);
             try text.appendSlice(allocator, "` </tool_call>");
 
-            reply_tags.work = 0;
+            reply_tags.workPtr().* = 0;
             const cut = tool_reading.markupStart(.dsml, text.items);
-            work[i] = reply_tags.work;
+            work[i] = reply_tags.workPtr().*;
             try testing.expectEqual(@as(?usize, null), cut);
             try testing.expect(work[i] <= 24 * text.items.len);
         }
@@ -5983,10 +5982,10 @@ test "N391-06: firstOutsideCalls and closedThoughtMarkupStart stay linear in rep
         try buf.appendSlice(a, "<think>");
         for (0..500) |_| try buf.appendSlice(a, "a <tool_call>{ ");
         try buf.appendSlice(a, "</think>done");
-        reply_tags.work = 0;
+        reply_tags.workPtr().* = 0;
         const split = think_tags.splitThinkBlock(.text, buf.items, true, false);
         try testing.expectEqualStrings("done", split.content);
-        try testing.expect(reply_tags.work <= buf.items.len * 64);
+        try testing.expect(reply_tags.workPtr().* <= buf.items.len * 64);
     }
     // 6B: 400 repeated `<tool_calls:opensource>` openers in `closedThoughtMarkupStart`.
     {
@@ -5998,10 +5997,10 @@ test "N391-06: firstOutsideCalls and closedThoughtMarkupStart stay linear in rep
             try buf.appendSlice(a, "<tool_calls:opensource> ");
         }
         try buf.appendSlice(a, "</tool_calls:opensource>");
-        reply_tags.work = 0;
+        reply_tags.workPtr().* = 0;
         const cut = tool_reading.closedThoughtMarkupStart(.call_token, buf.items);
         try testing.expectEqual(@as(?usize, null), cut);
-        try testing.expect(reply_tags.work <= buf.items.len * 64);
+        try testing.expect(reply_tags.workPtr().* <= buf.items.len * 64);
     }
 }
 

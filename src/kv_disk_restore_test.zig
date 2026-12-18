@@ -265,10 +265,10 @@ test "DiskTier: byte budget evicts LRU entries, keeps newest" {
     _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens_a, false, null, s);
     // A budget that holds one entry but not two: the newest evicts the previous one.
     tier.max_bytes = tier.budgetBytes() + tier.budgetBytes() / 2;
-    const evicted_before = cache_stats.process.snapshot();
+    const evicted_before = cache_stats.shared().process.snapshot();
     _ = try tier.appendCommit(cache_b.entries, cache_b.step, cache_b.config, &tokens_b, false, null, s);
     try testing.expectEqual(@as(usize, 1), tier.entryCount());
-    const evicted_after = cache_stats.process.snapshot();
+    const evicted_after = cache_stats.shared().process.snapshot();
     try testing.expectEqual(evicted_before.evictions[1] + 1, evicted_after.evictions[1]);
     try testing.expect(evicted_after.evicted_bytes[1] > evicted_before.evicted_bytes[1]);
     try testing.expect(std.mem.eql(u32, tier.entries.items[0].tokens, &tokens_b));
@@ -2052,7 +2052,7 @@ test "R3S-04: restoreKvInto rejects all-empty chunk files instead of installing 
 
 test "R2D-01: Reading.end does not free a borrowed arrays_on MLX stream" {
     const kv_disk_restore = @import("kv_disk_restore.zig");
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const before = mlx.calls.load(.monotonic);
@@ -2239,18 +2239,18 @@ test "kv_disk_restore: parallel direct-pread matches sequential restore bit-for-
 
         // Full (768) and partial mid-chunk (600) restores: parallel vs sequential bit-exact parity.
         for ([_]u32{ 768, 600 }) |limit| {
-            const waves_before = kv_disk_restore.parallel_restore_stats.waves.load(.monotonic);
-            const nocache_before = kv_disk_restore.parallel_restore_stats.nocache_fds.load(.monotonic);
-            const rdahead_before = kv_disk_restore.parallel_restore_stats.readahead_off_fds.load(.monotonic);
+            const waves_before = kv_disk_restore.shared().parallel_restore_stats.waves.load(.monotonic);
+            const nocache_before = kv_disk_restore.shared().parallel_restore_stats.nocache_fds.load(.monotonic);
+            const rdahead_before = kv_disk_restore.shared().parallel_restore_stats.readahead_off_fds.load(.monotonic);
 
             var par_cache = try KVCache.init(testing.allocator, 3);
             defer par_cache.deinit();
             kv_disk_restore.setForceSequentialForTest(false);
             try tier.restorePrefixInto(&par_cache, 0, limit, s);
 
-            try testing.expectEqual(waves_before + 1, kv_disk_restore.parallel_restore_stats.waves.load(.monotonic));
-            try testing.expect(kv_disk_restore.parallel_restore_stats.nocache_fds.load(.monotonic) > nocache_before);
-            try testing.expect(kv_disk_restore.parallel_restore_stats.readahead_off_fds.load(.monotonic) > rdahead_before);
+            try testing.expectEqual(waves_before + 1, kv_disk_restore.shared().parallel_restore_stats.waves.load(.monotonic));
+            try testing.expect(kv_disk_restore.shared().parallel_restore_stats.nocache_fds.load(.monotonic) > nocache_before);
+            try testing.expect(kv_disk_restore.shared().parallel_restore_stats.readahead_off_fds.load(.monotonic) > rdahead_before);
 
             var seq_cache = try KVCache.init(testing.allocator, 3);
             defer seq_cache.deinit();
@@ -2263,13 +2263,13 @@ test "kv_disk_restore: parallel direct-pread matches sequential restore bit-for-
 
         // Synthetic EMFILE in parallel wave -> clean 1-FD sequential fallback with bit-exact output.
         {
-            const emfile_before = kv_disk_restore.parallel_restore_stats.emfile_fallbacks.load(.monotonic);
+            const emfile_before = kv_disk_restore.shared().parallel_restore_stats.emfile_fallbacks.load(.monotonic);
             var emfile_cache = try KVCache.init(testing.allocator, 3);
             defer emfile_cache.deinit();
             kv_disk_restore.setForceEmfileForTest(true);
             defer kv_disk_restore.setForceEmfileForTest(false);
             try tier.restorePrefixInto(&emfile_cache, 0, 600, s);
-            try testing.expectEqual(emfile_before + 1, kv_disk_restore.parallel_restore_stats.emfile_fallbacks.load(.monotonic));
+            try testing.expectEqual(emfile_before + 1, kv_disk_restore.shared().parallel_restore_stats.emfile_fallbacks.load(.monotonic));
 
             var seq_cache = try KVCache.init(testing.allocator, 3);
             defer seq_cache.deinit();
@@ -2385,22 +2385,22 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
         try pdir.rename("0.pack", pdir, "0.pack.real", io);
         try pdir.symLink(io, "0.pack.real", "0.pack", .{});
 
-        const rej_before = kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic);
-        try expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
-        try testing.expectEqual(rej_before + 1, kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic));
+        const rej_before = kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic);
+        try testing.expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
+        try testing.expectEqual(rej_before + 1, kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic));
 
         var sym_cache = try KVCache.init(testing.allocator, 2);
         defer sym_cache.deinit();
         try expectError(error.MlxError, tier.restorePrefixInto(&sym_cache, 0, 512, s));
         try testing.expectEqual(@as(usize, 0), sym_cache.step);
         try testing.expect(!sym_cache.entries[0].initialized);
-        try testing.expect(kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic) >= rej_before + 2);
+        try testing.expect(kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic) >= rej_before + 2);
 
         // Also verify symlinked `packs/` directory is rejected via O_NOFOLLOW.
         try tier.fs.vfs.vdir.rename("packs", tier.fs.vfs.vdir, "packs.real", io);
         try tier.fs.vfs.vdir.symLink(io, "packs.real", "packs", .{ .is_directory = true });
-        const rej_dir = kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic);
-        try expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
-        try testing.expectEqual(rej_dir + 1, kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic));
+        const rej_dir = kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic);
+        try testing.expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
+        try testing.expectEqual(rej_dir + 1, kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic));
     }
 }

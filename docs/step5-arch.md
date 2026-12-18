@@ -183,11 +183,11 @@ Step-5 follows the architecture seam ([engine-arch-seam](engine-arch-seam.md)): 
   - Generic `ModelConfig` MoE bounds (`last_moe_layer_excl`, `moe_layer_count`) set by `parseFamily` so trailing dense layer `91` is skipped without naming Step-5 in shared code, and `PackLayout.router_suffix = "moe.gate.weight"`.
   - Post-SiLU clamped SwiGLU in `src/exl3/` (`POST_SILU_CLAMP_BIAS = 256`, `FC_I41 = 256 + L`, zero extra `.ct_*` functions; existing archs keep `limit >= 0` unchanged).
   - `| fromjson` Jinja filter in `src/template/builtins.zig`, `reasoningHeader` / `Family.step5_vl` effort routing in `src/effort.zig` & `src/chat.zig`, `.mtp` on shared `src/arch/spec_dispatch.zig` + `group_sched.Runtime`, and `packs.published = false` for unshipped archs.
-- **Module Tree (`src/step5/` + `src/encoder/`)**:
+- **Module Tree (`src/step5/` + `src/bento/`)**:
   - **Host-tier (MLX-free):** `step5_config.zig`, `step5_census.zig`, `step5_chat.zig`, `step5_flags.zig`, `step5_bill.zig`, `step5_fixtures.zig`.
   - **Cooler Metal 4.0 Kernels (`metallib.zig`):** `step5_norm.zig`, `step5_rope.zig`, `step5_index.zig`, `step5_attn.zig`, `step5_route.zig`, `step5_kv.zig`, `step5_expert_mv.zig`, `step5_vision.zig`.
   - **Serving Runtime & D97 Static Bill:** `arch.zig`, `step5_model.zig`, `step5_forward.zig`, `step5_stq.zig`, `step5_embed.zig`, `step5_store.zig`, `step5_state.zig`, `step5_load.zig`, `step5_media.zig`, `step5_plan.zig` (`fixed_ring` & `probe_driver`), `step5_sample_plan.zig` (`sample_arena`), `step5_encode_plan.zig`, `step5_held.zig`, `step5_prefix.zig` (`prefix_controller`), `step5_sched.zig` (`group_sched.Runtime`), `step5_mtp.zig`, `step5_drafter.zig`, `step5_contract.zig`, `step5_late_test.zig`, `ubench.zig`, `arch_tests.zig`, `step5_oracle_test.zig`, `step5_mtp_test.zig`, `step5_prefix_test.zig`, `step5_plan_test.zig`.
-  - **Calibration, Teacher, Memory-Bill & Encoder:** `step5_layer_major.zig` (single FP32 residual stream, `batch_cap = 128`, `mlp-in-LL.{bf16,f32}`, `route-LL.u16`, `route-w-LL.f32`, `trunk-LL.safetensors`, `trunk-head.safetensors`, default-on `head-in.f32`, `layer-major.json` resume), `step5_kld_capture.zig` (`arch.kld` hooks, `MLX_ENABLE_TF32=0`), `src/encoder/step5.zig`, `src/encoder/vision_affine.zig`, and `tests/test_step5_pack_recipe.sh`.
+  - **Calibration, Teacher, Memory-Bill & Encoder:** `step5_layer_major.zig` (single FP32 residual stream, `batch_cap = 128`, `mlp-in-LL.{bf16,f32}`, `route-LL.u16`, `route-w-LL.f32`, `trunk-LL.safetensors`, `trunk-head.safetensors`, default-on `head-in.f32`, `layer-major.json` resume), `step5_kld_capture.zig` (`arch.kld` hooks, `MLX_ENABLE_TF32=0`), `src/bento/step5.zig`, `src/bento/vision_affine.zig`, and `tests/test_step5_pack_recipe.sh`.
 
 ---
 

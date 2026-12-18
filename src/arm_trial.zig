@@ -1,8 +1,6 @@
 //! A kernel arm a load keeps only if its trial on this GPU passes (a matrix-unit kernel against the SIMD one it would
-//! replace). One rule for every arch: on the engine's stream a trial that could not run is the load's error, since a
-//! launch there is never refused for the GPU's sake; on MLX's stream it declines the arm, as a GPU without the
-//! kernel's features needs, and drops the error the trial latched. A verdict is kept for each side of the host, so a
-//! trial on MLX's side decides nothing for a later Cooler load.
+//! replace). Under zero-MLX every GPU stream is the Cooler engine's stream (side 1), so a trial that could not run is
+//! the load's error, and verdicts are always stored and read on Cooler side 1 regardless of `engine.isActive()`.
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -16,14 +14,15 @@ pub fn run(s: mlx.mlx_stream, comptime trial: anytype, args: anytype) !bool {
     return ok;
 }
 
-/// The side of stream `s`: 1 the engine's, 0 MLX's.
-pub fn sideOf(s: mlx.mlx_stream) u1 {
-    return @intFromBool(mlx.engine.isStream(s));
+/// The side of stream `s`: always 1 (Cooler) in zero-MLX builds.
+pub fn sideOf(_: mlx.mlx_stream) u1 {
+    return 1;
 }
 
-/// The side arrays are made on now, for a reader inside a forward with no stream to hand.
+/// The side arrays are made on now, for a reader inside a forward or preflight with no stream to hand.
+/// Always 1 (Cooler) under zero-MLX so verdicts recorded on `gpuStream()` are visible even before `engine.enter()`.
 pub fn making() u1 {
-    return @intFromBool(mlx.engine.active);
+    return 1;
 }
 
 /// A trial's verdict, once a process for each side.
@@ -67,24 +66,24 @@ const Fake = struct {
     }
 };
 
-test "a trial on MLX's stream that cannot run declines the arm and drops what it latched; on the engine's it fails the load" {
+test "a trial on the engine's GPU stream fails the load on launch error; making and sideOf agree on Cooler side 1" {
     try mlx.requireGpu();
     const gpu = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(gpu);
+    try testing.expectEqual(@as(u1, 1), sideOf(gpu));
+    try testing.expectEqual(@as(u1, 1), making());
     try testing.expect(try run(gpu, Fake.passes, .{}));
     try testing.expect(!try run(gpu, Fake.differs, .{}));
-    try testing.expect(!try run(gpu, Fake.cannotRun, .{}));
-    try testing.expect(!mlx.errorPending());
-
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    try testing.expect(try run(es, Fake.passes, .{}));
-    try testing.expect(!try run(es, Fake.differs, .{}));
-    try expectError(error.MlxError, run(es, Fake.cannotRun, .{}));
+    try testing.expectError(error.MlxError, run(gpu, Fake.cannotRun, .{}));
     var said: [128]u8 = undefined;
     try testing.expect(mlx.takeError(&said) != null);
+
+    // A synthetic non-engine stream still declines without leaving a latched error.
+    const non_engine: mlx.mlx_stream = .{ .ctx = null };
+    try testing.expect(try run(non_engine, Fake.passes, .{}));
+    try testing.expect(!try run(non_engine, Fake.differs, .{}));
+    try testing.expect(!try run(non_engine, Fake.cannotRun, .{}));
+    try testing.expect(!mlx.errorPending());
 }
 
 test "a verdict on one side decides nothing for the other" {

@@ -2,9 +2,10 @@
 //! policy (MLX-free, host tier). Rank 3 leaf in the bills DAG: imports only `machine.zig`
 //! and `refusal.zig` (never `ledger_plan.zig`, `legacy_mlx.zig`, `budget.zig`, or `root.zig`).
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const arch_config = @import("../arch/config.zig");
-const arch_registry = @import("../arch/registry.zig");
 const arch_traits = @import("../arch/traits.zig");
+const arch_vtable = @import("../arch/vtable.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const cooler_side = @import("../cooler_side.zig");
 const sushi_exl3 = @import("sushi_exl3");
@@ -20,7 +21,7 @@ const expert_plan = @import("../expert_plan.zig");
 const mtp_mod = @import("../mtp.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const pool_class = @import("../tensor/pool_class.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const bills_machine = @import("machine.zig");
 
 /// Typed compile-time billing hook table for `config`'s architecture (`arch/traits.zig`).
@@ -37,8 +38,8 @@ pub fn headKvBitsOrDefault(config: *const model_mod.ModelConfig) u64 {
 /// GPU memory the built archs' own mapped tables hold outside any bill, whichever model asks.
 pub fn pageCacheClaims() u64 {
     var total: u64 = 0;
-    inline for (comptime std.enums.values(arch_registry.Tag)) |tag| {
-        if (comptime arch_registry.Mod(tag).billing_traits.page_cache_claim) |f| total +|= f();
+    for (arch_vtable.all()) |vt| {
+        if (vt.billing.page_cache_claim) |f| total +|= f();
     }
     return total;
 }
@@ -52,8 +53,6 @@ pub fn forceMtpFor(config: *const model_mod.ModelConfig) bool {
 /// (`sessionBytesPerToken`) price its KV whenever it does, the request-time bill per request.
 pub fn mtpHeadDefaultOn(config: *const model_mod.ModelConfig) bool {
     if (arch_config.fact(config, "no_mtp_head")) return false;
-    // A loaded DFlash2 drafter outranks the head: the default round never builds its cache.
-    if (config.dflash.loaded) return false;
     const choice = mtpChoiceFor(config);
     if (choice.forced()) return true;
     return choice.on and model_mod.isServedArch(config.model_type) and (!config.expert_streaming or config.stream_mtp_head);
@@ -61,15 +60,15 @@ pub fn mtpHeadDefaultOn(config: *const model_mod.ModelConfig) bool {
 
 /// THIS model's MTP decision and its source, the answer the load log and `/props` read.
 pub fn mtpChoiceFor(config: *const model_mod.ModelConfig) model_settings.MtpChoice {
-    if (launch_state.global_scheduler) |sch| return model_settings.MtpChoice.resolve(sch.mtp, config.overrides.mtp, model_settings.default_mtp);
-    const flag: ?bool = launch_state.configured_mtp orelse (if (launch_state.server_config.default_force_mtp) @as(?bool, true) else null);
+    if (launch_state.liveSchedulerLaunch()) |sch| return model_settings.MtpChoice.resolve(sch.mtp, config.overrides.mtp, model_settings.default_mtp);
+    const flag: ?bool = launch_state.shared().configured_mtp orelse (if (launch_state.shared().server_config.default_force_mtp) @as(?bool, true) else null);
     return model_settings.MtpChoice.resolve(flag, config.overrides.mtp, model_settings.default_mtp);
 }
 
 /// THIS model's KV scheme and its source, the one answer the load log, `/props` and every bill read.
 pub fn kvCacheFor(config: *const model_mod.ModelConfig) trunk.KvCacheChoice {
-    if (launch_state.global_scheduler) |sch| return kvCacheForLaunch(config, sch.kv_quant);
-    return kvCacheForLaunch(config, launch_state.configured_kv_quant);
+    if (launch_state.liveSchedulerLaunch()) |sch| return kvCacheForLaunch(config, sch.kv_quant);
+    return kvCacheForLaunch(config, launch_state.shared().configured_kv_quant);
 }
 
 /// `kvCacheFor` under a given launch choice. deepseek_v41 keeps its own compressed state; `--kv-quant` has nothing to quantize.
@@ -85,7 +84,7 @@ pub fn configuredKvQuantFor(config: *const model_mod.ModelConfig) trunk.KVQuantC
 /// The explicit context for THIS model: `--ctx-size`, else its `model-settings.json` `ctx_size`.
 /// 0 = auto. Every reader of the manual context goes through here, never `server_config.max_context_size`.
 pub fn manualContext(config: *const model_mod.ModelConfig) u32 {
-    return model_settings.contextPick(launch_state.server_config.max_context_size, config.overrides.ctx).value;
+    return model_settings.contextPick(launch_state.shared().server_config.max_context_size, config.overrides.ctx).value;
 }
 
 pub const DiskAsk = prefix_policy.DiskCacheAsk;
@@ -204,7 +203,7 @@ pub fn effectiveSsmCheckpointStride(stride: u32, ram_enabled: bool, disk_bytes: 
 /// reading every bill of a checkpoint (a prefill's, a thought point's, a restore point's) asks, so a bill holds
 /// checkpoints only where the walk takes them.
 pub fn launchCheckpointStride(config: *const model_mod.ModelConfig) u32 {
-    return effectiveSsmCheckpointStride(launch_state.ssm_checkpoint_stride, ramTierOn(config), diskBytesFor(config));
+    return effectiveSsmCheckpointStride(launch_state.shared().ssm_checkpoint_stride, ramTierOn(config), diskBytesFor(config));
 }
 
 /// Percentage of the memory-derived ceiling we actually admit as context when
@@ -685,7 +684,7 @@ pub fn fp8ExpertScratchBytes(layout: expert_plan.quant.Layout, geometry: expert_
 
 /// The expert fill peak a streamed load and its requests bill. Flash-Next's streamed prefill peaked no higher than
 /// its resident one, the union workspace and bounce already inside the budget (engine-expert-streaming.md#budget).
-/// Architectures with `fills_slabs_in_place` (DeepSeek, Hy4-Flash, Step-5) fill preallocated slabs in place: their fill stages
+/// Architectures with `fills_slabs_in_place` (DeepSeek, Step-5) fill preallocated slabs in place: their fill stages
 /// nothing beyond the workspace and bounce the budget holds.
 pub fn billedFillPeakBytes(config: *const model_mod.ModelConfig, prefill_peak_bytes: u64) u64 {
     return if (config.longCtxGated() or arch_config.fact(config, "fills_slabs_in_place")) 0 else prefill_peak_bytes;
@@ -750,9 +749,8 @@ pub fn streamedRerankCoarseBill(split: model_weights.ResidentSplit, config: *con
 pub fn loadWarmupBytes(config: *const model_mod.ModelConfig, mtp_on: bool) u64 {
     const gib: u64 = 1 << 30;
     if (billingOf(config).load_warmup) |f| if (f(config, mtp_on)) |bytes| return bytes;
-    // Flash-Next: reading the MTP head peaks about a GiB above its resident bytes, and quantizing the
-    // drafter holds its dense linears beside the quantized ones until the load ends.
-    return gib / 8 +| (if (mtp_on) gib * 9 / 8 else 0) +| config.dflash.load_transient_bytes;
+    // Flash-Next: reading the MTP head peaks about a GiB above its resident bytes.
+    return gib / 8 +| (if (mtp_on) gib * 9 / 8 else 0);
 }
 
 /// The reply of the served warm's longest request (`cooler_warm.warmServed`).
@@ -924,21 +922,22 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     return bytes;
 }
 
-threadlocal var pricing_ablation_state: bool = false;
+pub const pricing_ablation_tls = shared_cell.SharedThreadLocal(bool, "billing_policy_pricing_ablation", false);
 
 pub fn isPricingAblation() bool {
-    return pricing_ablation_state;
+    return pricing_ablation_tls.get().*;
 }
 
 pub fn setPricingAblation(active: bool) void {
-    pricing_ablation_state = active;
+    pricing_ablation_tls.get().* = active;
 }
 
 /// Admission hooks run synchronously for one slot. Restore the previous selection
 /// after sibling pricing or a nested inference tick.
 pub fn priceAblation(active: bool) bool {
-    const previous = pricing_ablation_state;
-    pricing_ablation_state = active;
+    const p = pricing_ablation_tls.get();
+    const previous = p.*;
+    p.* = active;
     return previous;
 }
 
@@ -992,16 +991,15 @@ pub const WarmPrefix = struct {
     }
 };
 
-/// Whether a request's bill holds the MTP head's cache: it runs MTP, or MTP is forced and no DFlash2 drafter outranks it.
+/// Whether a request's bill holds the MTP head's cache: it runs MTP, or MTP is forced.
 pub fn headBilled(config: *const model_mod.ModelConfig, warm: WarmPrefix) bool {
-    return warm.mtp_on or (forceMtpFor(config) and !config.dflash.loaded);
+    return warm.mtp_on or forceMtpFor(config);
 }
 
-/// Rows a speculative round writes past the reply's last row: the drafts of its widest verify, the MTP head's depth or
-/// a block drafter's block less its anchor. The trunk's cache, its history and the head's grow to them.
+/// Rows a speculative round writes past the reply's last row: the drafts of its widest verify.
+/// The trunk's cache, its history and the head's grow to them.
 pub fn speculativeRowsPastEnd(config: *const model_mod.ModelConfig, warm: WarmPrefix) u64 {
     if (headBilled(config, warm)) return mtp_mod.MAX_DEPTH;
-    if (config.dflash.loaded and !arch_config.fact(config, "own_dflash_bill")) return @import("../sampler_draw.zig").max_rows - 1;
     return 0;
 }
 
@@ -1352,18 +1350,18 @@ pub fn headroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, active: 
 }
 
 /// `headroomFrom` over the live readings, the lent decoder pools held off (`promisedActive`).
-pub const transfer_bytes: *std.atomic.Value(u64) = bills_machine.transfer_bytes;
+pub const transferBytes = bills_machine.transferBytes;
 
 pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host +| transfer_bytes.load(.acquire), gpu_mem.engineFree());
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host +| transferBytes().load(.acquire), gpu_mem.engineFree());
 }
 
 /// Live headroom respecting every resident static ledger's unseen reservation (including `config`'s own, via
 /// `reader = null`), for global reservations outside `config`'s ledger such as cache-transfer staging.
 pub fn transferHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, null), staged_host +| transfer_bytes.load(.acquire), gpu_mem.engineFree());
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, null), staged_host +| transferBytes().load(.acquire), gpu_mem.engineFree());
 }
 
 /// The one reading that counts lent decoder pools free: their lessee's (DeepSeek's borrow, for its prefill's releases
@@ -1372,7 +1370,7 @@ pub fn transferHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u6
 pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
     const own = @atomicLoad(u64, &config.expert_lent_bytes, .monotonic);
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config) -| own, transfer_bytes.load(.acquire), gpu_mem.engineFree());
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config) -| own, transferBytes().load(.acquire), gpu_mem.engineFree());
 }
 
 /// What admission compares a request's bill against: the live headroom, plus the parked bytes the bill holds itself
@@ -1381,7 +1379,7 @@ pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
 pub fn admissionAvailableFor(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, engine_free: u64) u64 {
     const billed = if (billingOf(config).billed_parked_bytes) |f| (f(config) orelse 0) else 0;
     const reusable = if (billingOf(config).reusable_under_cap) |f| (f(config, engine_free) orelse 0) else 0;
-    return admissionAvailable(ceiling, active) -| transfer_bytes.load(.acquire) -| (parkedBytes(config, engine_free) -| billed -| reusable);
+    return admissionAvailable(ceiling, active) -| transferBytes().load(.acquire) -| (parkedBytes(config, engine_free) -| billed -| reusable);
 }
 
 /// What a context is priced against at a reading (`memoryContextAtChunk`, an arch's `requestBillContextUpper`): admission's

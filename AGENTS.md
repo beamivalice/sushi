@@ -84,8 +84,6 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/dsv41-memory-plan.md](docs/dsv41-memory-plan.md) | DeepSeek-V4.1 STQ phase-aware memory plan: ranked tradeoffs, landed pieces (1–6), dropped phase swaps |
 | [docs/dsv41-64gb-mac.md](docs/dsv41-64gb-mac.md) | DeepSeek-V4.1 STQ 2.7bpw on 64 / 96 / 48 GB Macs: build, wired limits, launch profiles, KLD and speed (Samuel Reed's guide) |
 | [docs/dsv41-parity.md](docs/dsv41-parity.md) | DeepSeek-V4.1 against Qwen: feature matrix, larger gaps, live checks |
-| [docs/hy4-flash-arch.md](docs/hy4-flash-arch.md) | Hy4-Flash (served from 1.8.0): forward on Sushi Cooler, seams, bills, pack, parity, 1.8.0 parts |
-| [docs/hy4-parity.md](docs/hy4-parity.md) | Hy4-Flash against Qwen and DeepSeek: feature matrix, larger gaps, live checks |
 | [docs/step5-arch.md](docs/step5-arch.md) | Step-5 (`step5_vl`, experimental/unshipped): Cooler forward, precision contract, DSA sparse attn, MTP-3, prefix cache, static bill, capture |
 | [docs/engine-exl3-experts.md](docs/engine-exl3-experts.md) | EXL3 rate/codebook/window, prefill GEMM, decode chain, f32 SwiGLU, parity bars |
 | [docs/encoder.md](docs/encoder.md) | `bento pack` / `vision` / `fold`: flags, what a pack holds, trunk rules, calibration, Hessians, resume, stamps |

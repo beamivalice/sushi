@@ -11,7 +11,6 @@ const arch_forward = @import("arch/handle.zig");
 const arch_prefix = @import("arch/prefix.zig");
 const arch_life = @import("arch/handle.zig");
 const arch_request = @import("arch/handle.zig");
-const arch_registry = @import("arch/registry.zig");
 const arch_state = @import("arch/handle.zig");
 
 // ── Forward context ──
@@ -218,7 +217,7 @@ pub fn setLayerCapture(ctx: *ForwardCtx, input: ?mlx.mlx_array, skip_ple: bool) 
 
 /// Whether this model is single-flight at admission (`slot_admission.modelExclusiveDecode`).
 pub fn ownsModuleDecodeState(self: *const Trunk) bool {
-    return arch_request.ownsModuleDecodeState(arch_registry.handleOf(@constCast(self)));
+    return arch_request.ownsModuleDecodeState(arch_life.handleOf(@constCast(self)));
 }
 
 /// A streamed expert engine is read-only per-model state every slot reads; so may an arch's own state be
@@ -288,7 +287,7 @@ pub fn forwardWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !ml
         try ctx.cache.growAhead(rows, self.s);
         try arch_prefix.aux.growQsaHistoryAhead(ctx.ssm_entries, rows, self.s);
     }
-    return arch_forward.forward(arch_registry.handleOf(self), ctx, token_ids);
+    return arch_forward.forward(arch_life.handleOf(self), ctx, token_ids);
 }
 
 /// The widest forward `forwardWith` grows the cache ahead of: past a verify block's rows it is a prefill chunk.
@@ -299,20 +298,20 @@ const grow_ahead_rows = 64;
 /// THIS head — the reference applies the bare Linear (no softcap /
 /// output_multiplier; both are monotone, so draft argmax is unaffected).
 pub fn lmHeadForDraft(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    return arch_forward.lmHeadForDraft(arch_registry.handleOf(@constCast(self)), x);
+    return arch_forward.lmHeadForDraft(arch_life.handleOf(@constCast(self)), x);
 }
 
 /// Frees the model: the arch's own state first, then the trunk's.
 pub fn deinit(self: *Trunk) void {
-    arch_life.deinit(arch_registry.handleOf(self));
+    arch_life.deinit(arch_life.handleOf(self));
 }
 
 /// Empties every cache for a new request.
 pub fn resetCache(self: *Trunk) !void {
-    return arch_life.resetCache(arch_registry.handleOf(self));
+    return arch_life.resetCache(arch_life.handleOf(self));
 }
 
 /// Pre-faults the weights and compiles the first-touch kernels before the first request.
 pub fn warmup(self: *Trunk) !void {
-    return arch_life.warmup(arch_registry.handleOf(self));
+    return arch_life.warmup(arch_life.handleOf(self));
 }

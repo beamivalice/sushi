@@ -3,7 +3,6 @@
 //! stage windows), stored as an `SSMCheckpoint` whose layers are the model's slots, so the cache's
 //! checkpoint list, thinning, merge and byte bill serve it unchanged.
 const std = @import("std");
-const arch_handle = @import("../arch/handle.zig");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const transformer = @import("../trunk.zig");
@@ -57,6 +56,14 @@ pub const State = *dsv41_model.Model;
 /// What the hot cache keeps beside its entries: the record of each conversation whose state stays live between its
 /// turns, which the next turn's state can be rolled back to.
 pub const CacheState = Lives;
+
+pub fn lives(hc: *pc.HotPrefixCache) *Lives {
+    return hc.arch.ensure(.dsv41, Lives, hc.allocator) catch unreachable;
+}
+
+pub fn livesConst(hc: *const pc.HotPrefixCache) ?*const Lives {
+    return hc.arch.get(.dsv41, Lives);
+}
 
 /// A one-row load keeps one record, of the state its model parks; a load that joins rows one per seat
 /// (`dsv41_model.Seat`), by the seat's index.
@@ -664,7 +671,7 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, 
 /// Gives the SSD tier this model's split of its restore points.
 /// On Cooler, marks `points_hold_state = true` so commits persist without allocating `[1, 1, n, 1]` row marker arrays.
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
-    const extra: usize = if (config.loop.active) (if (config.dsv41) |c| c.loopExtraLayers() else 0) else 0;
+    const extra: usize = if (config.loop.active) (if (cfg_mod.ofPtr(config)) |c| c.loopExtraLayers() else 0) else 0;
     return setDiskGrownSpecWithExtra(allocator, config, disk, extra);
 }
 
@@ -685,15 +692,15 @@ fn offloadIndexBytesPerToken(c: *const cfg_mod.Config) u64 {
 /// `setDiskGrownSpec` with `extra_layers` pass window rings (0 extra when loop is off).
 pub fn setDiskGrownSpecWithExtra(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, disk: *kv_disk_cache.DiskTier, extra_layers: usize) !void {
     if (@import("../cooler_side.zig").onEngine(config)) disk.points_hold_state = true;
-    const c = config.dsv41 orelse return;
-    const divs = try rowDivisorsWithExtra(allocator, &c, config.drafterOn(), extra_layers);
+    const c = cfg_mod.ofPtr(config) orelse return;
+    const divs = try rowDivisorsWithExtra(allocator, c, config.drafterOn(), extra_layers);
     defer allocator.free(divs);
     if (config.kv_offload_active) {
         // Offloaded `ls.comp` rows live in the `.kvp` sidecar, not `g*.safetensors`: zero their
         // divisors (only `idx_k` at 4*li+3 stays grown) and require the sidecar for a match.
         disk.kvp_required = true;
         for (0..c.layers) |li| divs[4 * li + 2] = 0;
-        try disk.setGrownSpec(row_span, divs, offloadIndexBytesPerToken(&c));
+        try disk.setGrownSpec(row_span, divs, offloadIndexBytesPerToken(c));
         return;
     }
     try disk.setGrownSpec(row_span, divs, c.stateBytesPerToken());
@@ -757,7 +764,7 @@ pub const LoopKey = struct {
 /// and the Engram token map it runs (the pack's `engram_token_map.json` or the built-in one): every Engram row reads it.
 /// Salts with `LoopKey` whenever looped reasoning (`depth > 1` or a `control` adapter) is active on the model.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *transformer.Trunk) !?[]u8 {
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     const lk: LoopKey = if (m.loop) |lp|
         (if (lp.depth > 1 or lp.meta.control) .{
             .digest = lp.digest,
@@ -777,7 +784,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
 pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *transformer.Trunk, loop_key: LoopKey) !?[]u8 {
     var drop: ?expert_usage.Drop = if (config.drop_expert == 0) null else try expert_usage.load(allocator, model_dir, config.expertDropRequest());
     defer if (drop) |*d| d.deinit();
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     const tp = @import("../tp.zig");
     const tp_world_size: u32 = if (tp.effSize() > 1)
         tp.effSize()
@@ -785,7 +792,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -1300,10 +1307,10 @@ pub fn releaseLive(self: *pc.HotPrefixCache, m: *dsv41_model.Model, why: []const
 
 /// `flushLiveDsv41` for a resident model, if it is a DeepSeek one: its one record, or every parked seat's. Inference
 /// thread.
-pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: []const u8) void {
-    const hc = if (entry.prefix_cache) |*p| p else return;
-    const xfm = arch_handle.trunk(entry.handle orelse return);
-    const m = xfm.arch_state.dsv41.model orelse return;
+pub fn flushResident(entry: @import("../arch/sched_types.zig").LoadedView, why: []const u8) void {
+    const hc = entry.prefix_cache orelse return;
+    const xfm = entry.trunk orelse return;
+    const m = dsv41_state.modelOf(xfm) orelse return;
     Ctrl.flushAll(hc, m, why);
 }
 
@@ -1427,8 +1434,7 @@ const Adapter = struct {
     pub const always_release_on_write_through = false;
 
     pub fn livesOf(hc: *pc.HotPrefixCache) *Lives {
-        if (comptime !prefix_arch.has("dsv41")) unreachable;
-        return &hc.arch.dsv41;
+        return lives(hc);
     }
 
     pub fn clearLive(live: *Live, hc: *pc.HotPrefixCache, _: State) void {
@@ -1786,8 +1792,8 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
 test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD prefix-cache dir" {
     const a = testing.allocator;
     const tp = @import("../tp.zig");
-    const saved_planned = tp.planned_size;
-    defer tp.planned_size = saved_planned;
+    const saved_planned = tp.shared().planned_size;
+    defer tp.shared().planned_size = saved_planned;
 
     var mdl: dsv41_model.Model = undefined;
     mdl.attn_nax = true;
@@ -1800,21 +1806,21 @@ test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD pre
 
     var xfm: transformer.Trunk = undefined;
     xfm.arch_state = .{};
-    xfm.arch_state.dsv41.model = &mdl;
+    dsv41_state.of(&xfm).model = &mdl;
 
     const cfg: @import("../model.zig").ModelConfig = .{ .model_type = "deepseek_v41" };
 
-    tp.planned_size = 1;
+    tp.shared().planned_size = 1;
     const k1 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
     defer a.free(k1);
     try testing.expectEqualStrings("dsv41-state-v6", k1);
 
-    tp.planned_size = 2;
+    tp.shared().planned_size = 2;
     const k2 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
     defer a.free(k2);
     try testing.expectEqualStrings("dsv41-state-v6-tp2", k2);
 
-    tp.planned_size = 4;
+    tp.shared().planned_size = 4;
     const k4 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
     defer a.free(k4);
     try testing.expectEqualStrings("dsv41-state-v6-tp4", k4);
@@ -1883,9 +1889,9 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
 test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly distinct across (digest, depth, omega, ref)" {
     const a = testing.allocator;
     const tp = @import("../tp.zig");
-    const saved_planned = tp.planned_size;
-    defer tp.planned_size = saved_planned;
-    tp.planned_size = 1;
+    const saved_planned = tp.shared().planned_size;
+    defer tp.shared().planned_size = saved_planned;
+    tp.shared().planned_size = 1;
 
     var mdl: dsv41_model.Model = undefined;
     mdl.attn_nax = true;
@@ -1898,7 +1904,7 @@ test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly d
 
     var xfm: transformer.Trunk = undefined;
     xfm.arch_state = .{};
-    xfm.arch_state.dsv41.model = &mdl;
+    dsv41_state.of(&xfm).model = &mdl;
     const cfg: @import("../model.zig").ModelConfig = .{ .model_type = "deepseek_v41" };
 
     const stock = (try diskLayoutKey(a, &cfg, "", &xfm)).?;

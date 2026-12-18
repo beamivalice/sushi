@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Static Zig @import closure and SCC analyzer for Sushi's planned -Dunits build.
+
+Zig keys compilation cache invalidation on every source file reachable through
+`@import(...)` (including inline `test` blocks). Under `-Dunits`, each unit must
+stay within its allowed import closure so single-unit edits recompile only that
+unit instead of pulling the monolithic graph.
+
+Planned units:
+  sushibar, gen-metallib, cooler, exl3, qwen4, dsv41, step5,
+  bento, engine, host
+
+Usage:
+  python3 scripts/unit_closure.py --report [unit ...]
+  python3 scripts/unit_closure.py --strict [unit ...]
+  python3 scripts/unit_closure.py --summary [unit ...]
+  python3 scripts/unit_closure.py --strict --except host,engine
+"""
+
+import argparse
+import os
+import re
+import sys
+
+# Matches @import("...") after line-comment stripping.
+IMP_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
+
+# Named Zig build modules mapped to their src/ entrypoints when resolving edges.
+NAMED_MODULES = {
+    "sushi_exl3": "src/exl3/root.zig",
+    "sushi_exl3_spec": "src/exl3_spec.zig",
+    "sushi_device": "src/device.zig",
+    "sushi_bento": "src/bento/root.zig",
+    "bento_host": "src/bento_host.zig",
+}
+
+# Leaf utilities safe to share across units.
+COMMON_LEAVES = (
+    "src/io_util.zig",
+    "src/shared_cell.zig",
+    "src/err_name.zig",
+    "src/device.zig",
+    "src/chip.zig",
+    "src/log.zig",
+    "src/wired_pin.zig",
+    "src/fill_marks.zig",
+    "src/xxh3.zig",
+    "src/default_port.zig",
+    "src/byte_budget.zig",
+    "src/transient_peak.zig",
+    "src/uncached_read.zig",
+    "src/folder_identity.zig",
+    "src/metal_minify.zig",
+    "src/exl3_spec.zig",
+    "src/engine_digest_abi.zig",
+    "src/metallib_resolve_abi.zig",
+    "src/metallib_path.zig",
+    "src/unit_split.zig",
+    "src/unit_call.zig",
+    "src/cli_error.zig",
+    "src/http_head.zig",
+)
+
+ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5")
+ARCH_PREFIXES = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS)
+ARCH_KERNEL_PREFIXES = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS)
+
+HOST_ONLY_PREFIXES = (
+    "src/mcp/",
+    "src/webui/",
+    "src/sushibar/",
+    "src/sushibar_main.zig",
+    "src/http",
+    "src/server.zig",
+    "src/server_state.zig",
+    "src/cli",
+    "src/chat_completions.zig",
+    "src/completions.zig",
+    "src/responses",
+    "src/anthropic.zig",
+    "src/gemini",
+    "src/models_api.zig",
+    "src/settings_api.zig",
+    "src/ws.zig",
+    "src/webui.zig",
+    "src/launch.zig",
+    "src/update.zig",
+    "src/downloads.zig",
+    "src/repl_",
+    "src/workspace_fs.zig",
+    "src/web_tools.zig",
+    "src/zcode_launch.zig",
+)
+
+
+def _matches_any(path, rules):
+    for r in rules:
+        if r.endswith("/"):
+            if path.startswith(r):
+                return True
+        elif path == r or (r.endswith("_") and path.startswith(r)):
+            return True
+        elif path.startswith(r) and not r.endswith(".zig"):
+            return True
+    return False
+
+
+def _allow_sushibar(path):
+    return (
+        path in COMMON_LEAVES
+        or path == "src/sushibar_main.zig"
+        or path.startswith("src/sushibar/")
+        or path in (
+            "src/download_progress.zig",
+            "src/text/json_text.zig",
+            "src/text/utf8_seq.zig",
+            "src/text/tag_lead.zig",
+            "src/version.zig",
+        )
+    )
+
+
+def _allow_gen_metallib(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in (
+        "src/metallib_gen_main.zig",
+        "src/metallib_catalog.zig",
+        "src/metallib_exl3_host.zig",
+        "src/arch/meta.zig",
+        "src/arch/metallib_registry.zig",
+        "src/metal.zig",
+        "src/metal_keys.zig",
+        "src/tensor/chains.zig",
+        "src/timeline_trace.zig",
+    ):
+        return True
+    if path.startswith(("src/tensor/metallib", "src/tensor/kernel", "src/kernels/", "src/exl3/")):
+        return True
+    if re.match(r"^src/[^/]+/(metallib|msl)\.zig$", path):
+        return True
+    return False
+
+
+def _allow_cooler(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in (
+        "src/metal.zig",
+        "src/timeline_trace.zig",
+        "src/mlx.zig",
+        "src/mlx_kernel_keys.zig",
+        "src/cooler_unit.zig",
+        "src/cooler_call.zig",
+        "src/kv_offload/types.zig",
+        "src/pipeline_manifest.zig",
+        "src/cooler_pipelines.zig",
+        "src/cooler_side.zig",
+        "src/arch/meta.zig",
+    ):
+        return True
+    if path.startswith("src/tensor/"):
+        return True
+    return False
+
+
+def _allow_exl3(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path.startswith(("src/exl3/", "src/tensor/")):
+        return True
+    if path in (
+        "src/metal.zig",
+        "src/timeline_trace.zig",
+        "src/mlx.zig",
+        "src/mlx_kernel_keys.zig",
+        "src/cooler_call.zig",
+        "src/exl3_unit_host.zig",
+        "src/kv_offload/types.zig",
+        "src/pipeline_manifest.zig",
+        "src/cooler_pipelines.zig",
+        "src/cooler_side.zig",
+        "src/arch/meta.zig",
+    ):
+        return True
+    return False
+
+
+def _make_arch_allow(arch):
+    other_arches = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
+    other_kernels = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
+
+    def _allow(path):
+        if path in COMMON_LEAVES:
+            return True
+        if path == "src/arch/registry.zig":
+            return False
+        if path.startswith(other_arches) or path.startswith(other_kernels):
+            return False
+        if _matches_any(path, HOST_ONLY_PREFIXES):
+            return False
+        if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+            return False
+        return True
+
+    return _allow
+
+
+def _allow_bento(path):
+    if path == "src/arch/registry.zig":
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    return True
+
+
+def _allow_engine(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    return True
+
+
+def _allow_host(path):
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if path.startswith(("src/tensor/", "src/exl3/", "src/bento/")):
+        return False
+    return True
+
+
+UNITS = {
+    "sushibar": {
+        "root": "src/sushibar_main.zig",
+        "allow": _allow_sushibar,
+        "max_files": 22,
+        "max_scc": 1,
+        "target_note": "<= 22 files (Wave 2A+2B)",
+    },
+    "gen-metallib": {
+        "root": "src/metallib_gen_main.zig",
+        "allow": _allow_gen_metallib,
+        "max_files": 70,
+        "target_note": "<= 70 files (Wave 2A)",
+    },
+    "cooler": {
+        "root": "src/cooler_unit.zig",
+        "allow": _allow_cooler,
+        "target_note": "tensor/ + metal + timeline (Wave 2B)",
+    },
+    "exl3": {
+        "root": "src/exl3/unit.zig",
+        "allow": _allow_exl3,
+        "target_note": "exl3/ + cooler ABI (Wave 2B)",
+    },
+    "qwen4": {
+        "root": "src/qwen4/unit.zig",
+        "allow": _make_arch_allow("qwen4"),
+        "target_note": "isolated arch unit (Wave 2C)",
+    },
+    "dsv41": {
+        "root": "src/dsv41/unit.zig",
+        "allow": _make_arch_allow("dsv41"),
+        "target_note": "isolated arch unit (Wave 2C)",
+    },
+    "step5": {
+        "root": "src/step5/unit.zig",
+        "allow": _make_arch_allow("step5"),
+        "target_note": "isolated arch unit (Wave 2C)",
+    },
+    "bento": {
+        "root": "src/bento/unit.zig",
+        "allow": _allow_bento,
+        "target_note": "isolated bento unit (Wave 2C)",
+    },
+    "engine": {
+        "root": "src/engine_unit.zig",
+        "allow": _allow_engine,
+        "target_note": "arch-agnostic engine unit (Wave 3)",
+    },
+    "host": {
+        "root": "src/host_unit.zig",
+        "allow": _allow_host,
+        "target_note": "host/HTTP/CLI/MCP unit (Wave 3)",
+    },
+}
+
+UNIT_ORDER = (
+    "sushibar",
+    "gen-metallib",
+    "cooler",
+    "exl3",
+    "qwen4",
+    "dsv41",
+    "step5",
+    "bento",
+    "engine",
+    "host",
+)
+
+
+def strip_line_comments(src):
+    """Strip Zig `//` comments while preserving line count and avoiding `\\\\` strings."""
+    out = []
+    for line in src.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("\\\\") or stripped.startswith("//"):
+            out.append("")
+            continue
+        # Remove trailing // comments outside double-quoted string literals.
+        in_str = False
+        esc = False
+        cut = len(line)
+        for i, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if not in_str and ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+                cut = i
+                break
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
+_imports_cache = {}
+
+
+def file_imports(path):
+    if path in _imports_cache:
+        return _imports_cache[path]
+    try:
+        raw = open(path, encoding="utf-8", errors="ignore").read()
+    except OSError:
+        _imports_cache[path] = []
+        return []
+    cleaned = strip_line_comments(raw)
+    edges = []
+    for m in IMP_RE.finditer(cleaned):
+        spec = m.group(1)
+        line = cleaned.count("\n", 0, m.start()) + 1
+        if spec.endswith(".zig"):
+            target = os.path.normpath(os.path.join(os.path.dirname(path), spec))
+            if target.startswith("src/") and os.path.exists(target):
+                edges.append((target, line))
+        elif spec in NAMED_MODULES:
+            target = NAMED_MODULES[spec]
+            if os.path.exists(target):
+                edges.append((target, line))
+    _imports_cache[path] = edges
+    return edges
+
+
+def all_src_zig_files():
+    files = []
+    for root, dirs, names in os.walk("src"):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(names):
+            if name.endswith(".zig"):
+                files.append(os.path.normpath(os.path.join(root, name)))
+    return files
+
+
+def tarjan_sccs(nodes, adj):
+    """Iterative Tarjan SCC over directed graph `(nodes, adj)`."""
+    index = {}
+    lowlink = {}
+    on_stack = set()
+    stack = []
+    sccs = []
+    next_index = 0
+
+    for start in nodes:
+        if start in index:
+            continue
+        call_stack = [(start, iter(adj.get(start, ())))]
+        index[start] = lowlink[start] = next_index
+        next_index += 1
+        stack.append(start)
+        on_stack.add(start)
+
+        while call_stack:
+            v, it = call_stack[-1]
+            try:
+                w = next(it)
+                if w not in index:
+                    index[w] = lowlink[w] = next_index
+                    next_index += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, iter(adj.get(w, ()))))
+                elif w in on_stack:
+                    if index[w] < lowlink[v]:
+                        lowlink[v] = index[w]
+            except StopIteration:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == index[v]:
+                    comp = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    sccs.append(comp)
+    return sccs
+
+
+def analyze_unit(name):
+    cfg = UNITS[name]
+    root = cfg["root"]
+    allow = cfg["allow"]
+    if not os.path.exists(root):
+        return {
+            "name": name,
+            "root": root,
+            "missing": True,
+            "reachable": set(),
+            "allowed_seen": set(),
+            "leaks": [],
+            "max_scc": 0,
+        }
+
+    # 1. Full transitive closure (actual Zig compiler file-watch set today).
+    full_seen = {root}
+    full_adj = {}
+    stack = [root]
+    while stack:
+        p = stack.pop()
+        targets = []
+        for t, _line in file_imports(p):
+            targets.append(t)
+            if t not in full_seen:
+                full_seen.add(t)
+                stack.append(t)
+        full_adj[p] = targets
+
+    sccs = tarjan_sccs(sorted(full_seen), full_adj)
+    max_scc = max((len(c) for c in sccs), default=0)
+
+    # 2. Boundary leak scan: walk only inside allowed files and record every edge leaving.
+    allowed_seen = {root}
+    leaks = []
+    stack = [root]
+    while stack:
+        p = stack.pop()
+        for t, line in file_imports(p):
+            if not allow(t):
+                leaks.append((p, line, t))
+                continue
+            if t not in allowed_seen:
+                allowed_seen.add(t)
+                stack.append(t)
+
+    leaks.sort()
+    return {
+        "name": name,
+        "root": root,
+        "missing": False,
+        "reachable": full_seen,
+        "allowed_seen": allowed_seen,
+        "leaks": leaks,
+        "max_scc": max_scc,
+    }
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--report", action="store_true", help="Print full closure, SCC, and cross-unit leak report (always exits 0)")
+    mode.add_argument("--strict", action="store_true", help="Fail (exit 1) if any selected unit has forbidden cross-unit edges")
+    mode.add_argument("--summary", action="store_true", help="Print one summary line per unit (exits 0)")
+    parser.add_argument("--except", dest="except_units", default="", help="Comma-separated unit names to skip")
+    parser.add_argument("--enforce", dest="enforce_units", default="", help="Comma-separated unit names strictly enforced even in --report/--summary mode (0 leaks, max_files, max_scc)")
+    parser.add_argument("--max-leaks", type=int, default=8, help="Max sample leak edges printed per unit in --report (default: 8)")
+    parser.add_argument("units", nargs="*", help=f"Units to inspect (default: all: {', '.join(UNIT_ORDER)})")
+    args = parser.parse_args(argv[1:])
+
+    skipped = {u.strip() for u in args.except_units.split(",") if u.strip()}
+    enforced = {u.strip() for u in args.enforce_units.split(",") if u.strip()}
+    unknown_enforced = [u for u in sorted(enforced) if u not in UNITS]
+    if unknown_enforced:
+        print(f"unit_closure: unknown --enforce unit(s): {', '.join(unknown_enforced)}", file=sys.stderr)
+        print(f"available: {', '.join(UNIT_ORDER)}", file=sys.stderr)
+        return 2
+    if args.units:
+        unknown = [u for u in args.units if u not in UNITS]
+        if unknown:
+            print(f"unit_closure: unknown unit(s): {', '.join(unknown)}", file=sys.stderr)
+            print(f"available: {', '.join(UNIT_ORDER)}", file=sys.stderr)
+            return 2
+        selected = [u for u in args.units if u not in skipped]
+    else:
+        selected = [u for u in UNIT_ORDER if u not in skipped]
+
+    # Default mode if none specified: --report.
+    is_strict = args.strict
+    is_summary = args.summary
+    is_report = args.report or (not is_strict and not is_summary)
+
+    # Repo-wide SCC overview for --report.
+    if is_report:
+        all_files = all_src_zig_files()
+        adj = {p: [t for t, _ in file_imports(p)] for p in all_files}
+        total_edges = sum(len(v) for v in adj.values())
+        sccs = [c for c in tarjan_sccs(all_files, adj) if len(c) > 1]
+        sccs.sort(key=len, reverse=True)
+        print(f"=== Sushi @import Graph Baseline ===")
+        print(f"src/**/*.zig files : {len(all_files)}")
+        print(f"internal edges     : {total_edges}")
+        print(f"non-trivial SCCs   : {len(sccs)}")
+        for i, comp in enumerate(sccs[:5], 1):
+            sample = ", ".join(sorted(comp)[:4])
+            more = f", ... (+{len(comp) - 4})" if len(comp) > 4 else ""
+            print(f"  SCC #{i}: {len(comp):4d} files  [{sample}{more}]")
+        print()
+        print(f"{'Unit':<14} {'Root':<28} {'Reach':>6} {'MaxSCC':>6} {'Leaks':>6}  Target")
+        print("-" * 92)
+
+    results = [analyze_unit(u) for u in selected]
+    bad_units = 0
+    enforce_failures = []
+
+    for res in results:
+        name = res["name"]
+        cfg = UNITS[name]
+        if res["missing"]:
+            if is_summary or is_report:
+                print(f"{name:<14} {res['root']:<28} {'MISS':>6} {'-':>6} {'-':>6}")
+            continue
+
+        n_reach = len(res["reachable"])
+        n_leaks = len(res["leaks"])
+        max_files = cfg.get("max_files")
+        max_scc_limit = cfg.get("max_scc")
+        unit_errs = []
+        if n_leaks > 0:
+            unit_errs.append(f"{n_leaks} forbidden cross-unit leak(s)")
+        if max_files is not None and n_reach > max_files:
+            unit_errs.append(f"reach {n_reach} exceeds limit {max_files}")
+        if max_scc_limit is not None and res["max_scc"] > max_scc_limit:
+            unit_errs.append(f"max SCC {res['max_scc']} exceeds limit {max_scc_limit}")
+
+        if unit_errs:
+            bad_units += 1
+            if name in enforced:
+                enforce_failures.append((name, unit_errs, res["leaks"]))
+
+        if is_summary:
+            print(f"{n_leaks:4d} leaks, {n_reach:4d} files (max SCC {res['max_scc']:4d})  {name}")
+        elif is_report:
+            note = cfg["target_note"]
+            print(f"{name:<14} {res['root']:<28} {n_reach:6d} {res['max_scc']:6d} {n_leaks:6d}  {note}")
+        elif is_strict:
+            for p, line, t in res["leaks"]:
+                print(f"{p}:{line}: [{name}] forbidden cross-unit import -> {t}")
+            if max_files is not None and n_reach > max_files:
+                print(f"[{name}] reach {n_reach} exceeds limit {max_files}")
+            if max_scc_limit is not None and res["max_scc"] > max_scc_limit:
+                print(f"[{name}] max SCC {res['max_scc']} exceeds limit {max_scc_limit}")
+
+    if is_report:
+        print()
+        for res in results:
+            if res["missing"] or not res["leaks"]:
+                continue
+            print(f"[{res['name']}] {len(res['leaks'])} cross-unit leak(s) (showing up to {args.max_leaks}):")
+            for p, line, t in res["leaks"][: args.max_leaks]:
+                print(f"  {p}:{line} -> {t}")
+            if len(res["leaks"]) > args.max_leaks:
+                print(f"  ... (+{len(res['leaks']) - args.max_leaks} more)")
+
+    if enforce_failures:
+        for name, errs, leaks in enforce_failures:
+            print(f"\nunit_closure: ENFORCED unit '{name}' failed: {', '.join(errs)}", file=sys.stderr)
+            for p, line, t in leaks[: args.max_leaks]:
+                print(f"  {p}:{line} -> {t}", file=sys.stderr)
+        return 1
+
+    if is_strict and bad_units:
+        print(
+            f"\nunit_closure: {bad_units} unit(s) violate cross-unit closure boundaries.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -2,9 +2,10 @@
 //! thread a key, or a matrix tile for a wide block) and the top-k of each row (one threadgroup a row, or split in
 //! chunks and merged; ties to the lower index). Each launch takes a stream and returns an array the caller frees.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
+const shared_msl = @import("kernels/shared_msl.zig");
 const mlx = @import("mlx.zig");
 const metal_def = @import("metal_def.zig");
-const metal_keys = @import("metal_keys.zig");
 const nax_gate = @import("nax_gate.zig");
 const log = @import("log.zig");
 
@@ -383,9 +384,7 @@ pub const TOPK_BODY =
     \\}
 ;
 
-pub const TOPK_PRE =
-    \\const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-;
+pub const TOPK_PRE = shared_msl.sparse.TOPK_PRE;
 
 pub const TOPK_SOURCE = TOPK_PRE ++
     \\const int l = threadgroup_position_in_grid.y, n = x_shape[1];
@@ -429,60 +428,22 @@ pub const TOPK_MERGE_SOURCE = TOPK_PRE ++
     \\
 ++ TOPK_BODY;
 
-pub const TOPK_HEADER = metal_keys.HEADER ++
-    \\inline uint sushi_key(float f) { return sushi_float_key_nan_high(f); }
-;
+pub const TOPK_HEADER = shared_msl.sparse.TOPK_HEADER;
 
 /// The indexer's scores `[L, nb]`: sum over heads of weight * relu(q_h . k_n), a weight being its projection times
 /// `wsc`, keys read in their cached dtype, -inf past the groups row l's query sees ((p0 + l + 1) / ratio).
 /// meta = {p0, ratio}.
-pub const IDX_SCORE_FIRST =
-    \\const int n = thread_position_in_grid.x, l = thread_position_in_grid.y;
-    \\const uint tid = thread_index_in_threadgroup, tgn = threads_per_threadgroup.x;
-;
+pub const IDX_SCORE_FIRST = shared_msl.sparse.IDX_SCORE_FIRST;
 
-pub const IDX_SCORE_SECOND =
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr int IH_CAP = 64;
-    \\threadgroup float qs[QS_CAP];
-    \\#else
-    \\constexpr int IH_CAP = IH;
-    \\threadgroup float qs[IH * IHD];
-    \\#endif
-    \\for (uint k = tid; k < uint(IH * IHD); k += tgn) qs[k] = float(q[l * IH * IHD + k]);
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (n >= nb) return;
-    \\float dots[IH_CAP];
-    \\#pragma clang loop unroll(full)
-    \\for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; dots[h] = 0.0f; }
-;
+pub const IDX_SCORE_SECOND = shared_msl.sparse.IDX_SCORE_SECOND;
 
-pub const IDX_SCORE_DOT =
-    \\for (int j = 0; j < IHD; ++j) {
-    \\  const float kv = KEY(j);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; dots[h] += qs[h * IHD + j] * kv; }
-    \\}
-    \\float s = 0.0f;
-    \\#pragma clang loop unroll(full)
-    \\for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; s += (float(w[l * IH + h]) * wsc[0]) * metal::max(dots[h], 0.0f); }
-;
+pub const IDX_SCORE_DOT = shared_msl.sparse.IDX_SCORE_DOT;
 
-pub const IDX_SCORE_TAIL =
-    \\const int seen = (meta[0] + l + 1) / meta[1];
-    \\scores[size_t(l) * nb + n] = n < seen ? s : -INFINITY;
-;
+pub const IDX_SCORE_TAIL = shared_msl.sparse.IDX_SCORE_TAIL;
 
-pub const IDX_SCORE_LAST = IDX_SCORE_DOT ++ IDX_SCORE_TAIL;
+pub const IDX_SCORE_LAST = shared_msl.sparse.IDX_SCORE_LAST;
 
-pub const IDX_SCORE_SOURCE: [:0]const u8 = IDX_SCORE_FIRST ++
-    \\const int nb = keys_shape[0];
-    \\
-++ IDX_SCORE_SECOND ++
-    \\const device KT* kr = keys + size_t(n) * IHD;
-    \\#define KEY(j) float(kr[j])
-    \\
-++ IDX_SCORE_LAST;
+pub const IDX_SCORE_SOURCE = shared_msl.sparse.IDX_SCORE_SOURCE;
 
 /// `IDX_SCORE_SOURCE` for a wide block: one 256-thread threadgroup scores 8 query rows across two padded
 /// `KT / 2` key sub-tiles, reducing heads directly from `thread_elements()` with no reduction barriers.
@@ -748,24 +709,30 @@ pub const IDX_TILE_NAX_SOURCE =
 var idx_tile_nax_def = Def{ .name = "sushi_index_tile_nax", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_NAX_SOURCE, .header = metal_def.NAX_HEADER };
 
 /// Threads a top-k threadgroup runs; `probeTopk` halves it where the GPU caps a kernel lower.
-pub var topk_tg: usize = 1024;
+pub const SharedState = struct {
+    topk_tg: usize = 1024,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "sparse_select_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Launches the top-k kernels (one threadgroup a row, chunked and merged, cut at each row's length) at `topk_tg`
 /// threads, halving it until they run: Metal grants them fewer than 1024 threads a group on some GPUs (M1, M2). Every
 /// arch whose forward launches one runs this at its load, before a plan records a launch; all four are launched, so
 /// the width is the GPU's, whichever arch loads first.
 pub fn probeTopk(s: mlx.mlx_stream) !void {
-    defer mlx.expected_refusal = null;
-    const widest = topk_tg;
+    defer mlx.setExpectedRefusal(null);
+    const widest = shared().topk_tg;
     while (true) {
         // The floor's refusal is the load's error, logged as one.
-        mlx.expected_refusal = if (topk_tg > 32) "Thread group size" else null;
+        mlx.setExpectedRefusal(if (shared().topk_tg > 32) "Thread group size" else null);
         probeTopkOnce(s) catch |e| {
-            if (e != error.MlxError or topk_tg <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
-            topk_tg /= 2;
+            if (e != error.MlxError or shared().topk_tg <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
+            shared().topk_tg /= 2;
             continue;
         };
-        if (topk_tg < widest) log.info("[engine] top-k kernels run {d} threads a group on this GPU (widest {d})\n", .{ topk_tg, widest });
+        if (shared().topk_tg < widest) log.info("[engine] top-k kernels run {d} threads a group on this GPU (widest {d})\n", .{ shared().topk_tg, widest });
         return;
     }
 }
@@ -827,7 +794,7 @@ pub fn topkIndicesBelow(s: mlx.mlx_stream, x: A, rows: usize, k: usize, lens: A)
     const kk = try ints(&.{@intCast(k)});
     defer _ = mlx.mlx_array_free(kk);
     var o: [1]A = undefined;
-    try launch(s, &topk_below_def, &.{ x, kk, lens }, &.{.{ .shape = &.{ ci(rows), ci(k) }, .dt = .int32 }}, .{ topk_tg, rows, 1 }, .{ topk_tg, 1, 1 }, &.{.{ .name = "TG", .v = ci(topk_tg) }}, &.{}, &o);
+    try launch(s, &topk_below_def, &.{ x, kk, lens }, &.{.{ .shape = &.{ ci(rows), ci(k) }, .dt = .int32 }}, .{ shared().topk_tg, rows, 1 }, .{ shared().topk_tg, 1, 1 }, &.{.{ .name = "TG", .v = ci(shared().topk_tg) }}, &.{}, &o);
     return o[0];
 }
 
@@ -835,21 +802,21 @@ pub fn topkIndicesBelow(s: mlx.mlx_stream, x: A, rows: usize, k: usize, lens: A)
 pub fn topkIndicesSplit(s: mlx.mlx_stream, x: A, k: usize, splits: usize) !A {
     const L = dim(x, 0);
     var o: [1]A = undefined;
-    const tmpl: []const Tmpl = &.{.{ .name = "TG", .v = ci(topk_tg) }};
+    const tmpl: []const Tmpl = &.{.{ .name = "TG", .v = ci(shared().topk_tg) }};
     const spec: []const OutSpec = &.{.{ .shape = &.{ ci(L), ci(k) }, .dt = .int32 }};
     // k rides in a buffer: as a template arg every index width up to index_topk was its own Metal compile.
     const kk = try ints(&.{@intCast(k)});
     defer _ = mlx.mlx_array_free(kk);
     if (splits <= 1) {
-        try launch(s, &topk_def, &.{ x, kk }, spec, .{ topk_tg, L, 1 }, .{ topk_tg, 1, 1 }, tmpl, &.{}, &o);
+        try launch(s, &topk_def, &.{ x, kk }, spec, .{ shared().topk_tg, L, 1 }, .{ shared().topk_tg, 1, 1 }, tmpl, &.{}, &o);
         return o[0];
     }
     const ks = try ints(&.{ @intCast(k), @intCast(splits) });
     defer _ = mlx.mlx_array_free(ks);
     var cand: [1]A = undefined;
-    try launch(s, &topk_chunk_def, &.{ x, ks }, &.{.{ .shape = &.{ ci(L), ci(splits * k) }, .dt = .int32 }}, .{ topk_tg * splits, L, 1 }, .{ topk_tg, 1, 1 }, tmpl, &.{}, &cand);
+    try launch(s, &topk_chunk_def, &.{ x, ks }, &.{.{ .shape = &.{ ci(L), ci(splits * k) }, .dt = .int32 }}, .{ shared().topk_tg * splits, L, 1 }, .{ shared().topk_tg, 1, 1 }, tmpl, &.{}, &cand);
     defer _ = mlx.mlx_array_free(cand[0]);
-    try launch(s, &topk_merge_def, &.{ x, cand[0], kk }, spec, .{ topk_tg, L, 1 }, .{ topk_tg, 1, 1 }, tmpl, &.{}, &o);
+    try launch(s, &topk_merge_def, &.{ x, cand[0], kk }, spec, .{ shared().topk_tg, L, 1 }, .{ shared().topk_tg, 1, 1 }, tmpl, &.{}, &o);
     return o[0];
 }
 

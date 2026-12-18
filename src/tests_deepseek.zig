@@ -1,15 +1,18 @@
 // Test root for the `deepseek` (`dsv41`) domain (`test-deepseek`).
 // Run with: zig build test -Dtest-step=test-deepseek
 
-// src/exl3 and src/encoder/dsv41_loop_fold.zig reach these through `mlx_host`.
+// src/exl3 and src/bento/dsv41_loop_fold.zig reach these through `mlx_host`.
 pub const mlx = @import("mlx.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const engine_backend = @import("engine_backend.zig");
+pub const arch_registry_test = @import("arch/registry.zig");
 pub const tokenizer = @import("text/tokenizer.zig");
 pub const trunk = @import("trunk.zig");
 pub const dsv41_model = @import("dsv41/dsv41_model.zig");
+pub const dsv41_state = @import("dsv41/dsv41_state.zig");
 pub const dsv41_config = @import("dsv41/dsv41_config.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
@@ -21,6 +24,9 @@ pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 pub const model_weights = @import("model_weights.zig");
 
 comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    @import("metallib_resolve_root.zig").exportAlways();
+    @import("arch/registry.zig").exportAlways();
     _ = @import("test_rest.zig");
     _ = @import("test_note.zig");
 }

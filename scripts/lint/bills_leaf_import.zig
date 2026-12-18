@@ -20,7 +20,7 @@
 //!
 //! 2. Live Cooler isolation: live Cooler bill/warm/config/media/sched modules (`src/billing/static_bill.zig`,
 //!    `src/static_bill.zig`, `src/cooler_warm.zig`, `src/group_sched.zig`, `src/prefill_job.zig`, all non-test
-//!    files under `src/hy4flash/`, `src/qwen4/`, and `src/step5/`, `src/dsv41/dsv41_{bill,borrow,config}.zig`,
+//!    files under `src/qwen4/` and `src/step5/`, `src/dsv41/dsv41_{bill,borrow,config}.zig`,
 //!    and non-test scopes of other `src/dsv41/` production files) must never `@import` `src/billing/legacy_mlx.zig`
 //!    (or legacy bridge `src/bills_mlx.zig`).
 //!
@@ -70,6 +70,7 @@ const legacy_bridge_paths = [_][]const u8{
 };
 const bills_top_path = "src/billing/root.zig";
 const server_state_path = "src/server_state.zig";
+const runtime_state_path = "src/runtime_state.zig";
 
 const cooler_no_mlx_strict = [_][]const u8{
     "src/billing/static_bill.zig",
@@ -105,7 +106,7 @@ const forbidden_prefixes = [_][]const u8{
 const shared_subdirs = [_][]const u8{
     "arch",
     "billing",
-    "encoder",
+    "bento",
     "exl3",
     "exl3_ubench",
     "expert_stream",
@@ -153,7 +154,6 @@ const CoolerMlxGuard = enum { none, strict, non_test_only };
 fn coolerMlxGuard(path: []const u8) CoolerMlxGuard {
     if (inList(&cooler_no_mlx_strict, path)) return .strict;
     if (rule.testFile(path)) return .none;
-    if (std.mem.startsWith(u8, path, "src/hy4flash/")) return .strict;
     if (std.mem.startsWith(u8, path, "src/qwen4/")) return .strict;
     if (std.mem.startsWith(u8, path, "src/step5/")) return .strict;
     if (std.mem.startsWith(u8, path, "src/dsv41/")) return .non_test_only;
@@ -174,7 +174,7 @@ fn unwrapGroup(tree: *const Ast, start: Node.Index) Node.Index {
 }
 
 fn isShimTargetModule(resolved: []const u8) bool {
-    return rankOf(resolved) != null or inList(&legacy_bridge_paths, resolved) or std.mem.eql(u8, resolved, server_state_path);
+    return rankOf(resolved) != null or inList(&legacy_bridge_paths, resolved) or std.mem.eql(u8, resolved, server_state_path) or std.mem.eql(u8, resolved, runtime_state_path);
 }
 
 fn resolvedImportTarget(arena: std.mem.Allocator, tree: *const Ast, dir: []const u8, node: Node.Index) !?[]const u8 {
@@ -299,7 +299,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         }
 
         if (src_rank) |rank| {
-            if (rank == 0) {
+            if (rank == 0 and !std.mem.eql(u8, resolved, "src/shared_cell.zig")) {
                 try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank 0 ({s}) must stay a pure std-only leaf", .{ target, report.file });
                 continue;
             }

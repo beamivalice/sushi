@@ -8,6 +8,7 @@ const mlx_pages = @import("../mlx_pages.zig");
 const core = @import("../tensor/core.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
+const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
@@ -88,7 +89,7 @@ pub fn joinedRows(config: *const model.ModelConfig) usize {
 }
 
 pub const SampleState = @import("dsv41_sample_plan.zig").State;
-const arena_host = plan.arena_host;
+const arena_host = plan_host.arena_host;
 pub const ArenaHost = arena_host.ArenaHost;
 
 const max_unaliased_cache_entries: usize = 128;
@@ -624,8 +625,8 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
 
 fn measureWith(m: *Model, p: *Plans, probe: Probe, shared: ?*DryRequests) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
-    if (m.adaptive_tp and tp.planned_size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
-    if (@import("builtin").is_test and m.adaptive_tp and tp.planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
+    if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
+    if (@import("builtin").is_test and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
     var passes = try recordCheckedWith(m, p.gpa, probe, p.reach, shared);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
@@ -654,7 +655,7 @@ pub fn measureModes(m: *Model, args: anytype, comptime measure: anytype) !plan.r
     if (!m.adaptive_tp) return @call(.auto, measure, .{m} ++ args);
     if (tp.configured()) return error.Dsv41AdaptiveBusy;
     const mode = @import("dsv41_mode.zig");
-    const saved = tp.planned_size;
+    const saved = tp.shared().planned_size;
     defer tp.setPlannedSize(saved);
     try mode.rebindTpMode(m, 0, 1);
     const head_grains = if (m.cfg.vocab % 128 == 0) m.cfg.vocab / 128 else 0;
@@ -689,7 +690,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     const max_narrow = @min(@as(usize, exl3.kernels.DECODE_ROWS_MAX), reach);
     if (max_narrow > 0) {
         var narrow_buf: [5]usize = undefined;
-        for (plan.cliffs.narrowCliffWidths(max_narrow, &narrow_buf)) |rows| {
+        for (plan_host.cliffs.narrowCliffWidths(max_narrow, &narrow_buf)) |rows| {
             const max_p0 = reach -| rows;
             const pend_p0 = pendPos(max_p0, max_r);
             if (rows == 1) {
@@ -747,7 +748,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         const spec_v_max = @min(@as(usize, cfg_mod.route_spec_rows), v_max);
         if (v_max >= 2) {
             var vrows_buf: [5]usize = undefined;
-            for (plan.cliffs.verifyCliffWidths(v_max, &vrows_buf)) |vrows| {
+            for (plan_host.cliffs.verifyCliffWidths(v_max, &vrows_buf)) |vrows| {
                 const max_v = reach -| vrows;
                 const pend_v = pendPos(max_v, max_r);
                 try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec });
@@ -775,8 +776,8 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         if (block_max >= 1 and reach >= block_max) {
             const w_candidates = [_]usize{
                 1,
-                @min(plan.cliffs.project_rows_max, block_max),
-                @min(plan.cliffs.project_rows_max + 1, block_max),
+                @min(plan_host.cliffs.project_rows_max, block_max),
+                @min(plan_host.cliffs.project_rows_max + 1, block_max),
                 block_max,
             };
             for (w_candidates, 0..) |width, wi| {
@@ -818,7 +819,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         const pend_p0 = pendPos(max_p0, max_r);
         const max_plain = @min(p.joined, store_mod.max_joined_slots);
         var joined_buf: [4]usize = undefined;
-        for (plan.cliffs.plainJoinedWidths(p.joined, store_mod.max_joined_slots, &joined_buf)) |nrows| {
+        for (plan_host.cliffs.plainJoinedWidths(p.joined, store_mod.max_joined_slots, &joined_buf)) |nrows| {
             var groups: [store_mod.max_joined_slots]u32 = @splat(1);
             var ns: [store_mod.max_joined_slots]usize = @splat(max_p0);
             try measureProbe(m, p, .{
@@ -1683,7 +1684,7 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const p = m.plans orelse {
         return dsv41_model.extendVision(m, ids, eff_want, dsv41_weights.SPAN, vision);
     };
-    if (!plan.dispatch.narrowForwardFits(.{ .rows = ids.len, .max_narrow = exl3.kernels.DECODE_ROWS_MAX })) return wide(m, ids, eff_want, vision);
+    if (!plan_host.dispatch.narrowForwardFits(.{ .rows = ids.len, .max_narrow = exl3.kernels.DECODE_ROWS_MAX })) return wide(m, ids, eff_want, vision);
     const dh = m.defer_head;
     const armed = m.arm(.step);
     defer armed.end();
@@ -1885,9 +1886,9 @@ pub fn wideRefusalInfo(m: *const Model, p: *const Plans, refused: core.WideRefus
 
 /// Names a refused narrow or wide execution's start so overflow diagnostics stay uniform across arches.
 fn noteWideRefusal(m: *const Model, p: *const Plans, rows: usize) void {
-    const refused = core.refused_wide orelse return;
+    const refused = core.refusedWide() orelse return;
     const info = wideRefusalInfo(m, p, refused);
-    _ = plan.dispatch.logArenaRefusal("[dsv41-plan]", rows, info.start, p.region_rows);
+    _ = plan_host.dispatch.logArenaRefusal("[dsv41-plan]", rows, info.start, p.region_rows);
 }
 
 pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, ahead: []const u32) !void {
@@ -1921,8 +1922,8 @@ pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
     defer region.end();
     const p = region.plans orelse return dsv41_forward.verify(m, ids);
     const v_max = verifyMax(m);
-    const kind = plan.dispatch.execKindFor(.{ .rows = ids.len, .max_narrow = v_max });
-    var guard = try plan.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
+    const kind = plan_host.dispatch.execKindFor(.{ .rows = ids.len, .max_narrow = v_max });
+    var guard = try plan_host.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
     defer guard.deinit();
     const logits = blk: {
         const scope = try GemmScope.begin();
@@ -1944,8 +1945,8 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
     const st = (try dsv41_model.currentState(m)) orelse return dsv41_forward.finishVerify(m, accepted);
     const v = st.verify orelse return dsv41_forward.finishVerify(m, accepted);
     const v_max = verifyMax(m);
-    const kind = plan.dispatch.execKindFor(.{ .rows = v.rows, .max_narrow = v_max });
-    var guard = try plan.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
+    const kind = plan_host.dispatch.execKindFor(.{ .rows = v.rows, .max_narrow = v_max });
+    var guard = try plan_host.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
     defer guard.deinit();
     dsv41_forward.finishVerify(m, accepted) catch |e| {
         noteWideRefusal(m, p, v.rows);
@@ -2802,13 +2803,13 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
     if (m.loop != null) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
     const dry = plan.DryMakesGuard.begin();
     defer dry.end();
-    const made = core.pipelines;
+    const made = core.pipelineCount();
     const t0 = core.nowNs();
     var session = try DrySession.init(m, gpa, p.reach);
     defer session.deinit();
     var ticks: GroupTicks = .{ .m = m, .gpa = gpa, .reach = p.reach, .joined = p.joined };
     try ticks.covering(&session);
-    log.info("[dsv41-plan] grouped DSpark warm: {d} pipelines from {d} dry executions in {d} ms\n", .{ core.pipelines - made, ticks.ran, (core.nowNs() - t0) / std.time.ns_per_ms });
+    log.info("[dsv41-plan] grouped DSpark warm: {d} pipelines from {d} dry executions in {d} ms\n", .{ core.pipelineCount() - made, ticks.ran, (core.nowNs() - t0) / std.time.ns_per_ms });
     return true;
 }
 
@@ -2824,7 +2825,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     const dry = plan.DryMakesGuard.begin();
     defer dry.end();
 
-    const made0 = core.pipelines;
+    const made0 = core.pipelineCount();
     const t0 = core.nowNs();
     var session = try DrySession.init(m, gpa, p.reach);
     defer session.deinit();
@@ -2923,7 +2924,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         }
     }
 
-    log.info("[dsv41-plan] dry warm: {d} pipelines from {d} probes in {d} ms\n", .{ core.pipelines - made0, probes, (core.nowNs() - t0) / std.time.ns_per_ms });
+    log.info("[dsv41-plan] dry warm: {d} pipelines from {d} probes in {d} ms\n", .{ core.pipelineCount() - made0, probes, (core.nowNs() - t0) / std.time.ns_per_ms });
     return true;
 }
 
@@ -3096,7 +3097,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
         m.fused and dsv41_kernels.hcExpandMode() == .fp32,
         m.fused and dsv41_kernels.hcExpandMode() == .tf32,
         m.fused and dsv41_kernels.hcExpandProbed(),
-        m.fused and !dsv41_kernels.seg_ffn_in_off,
+        m.fused and !dsv41_kernels.shared().seg_ffn_in_off,
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1OnFor(cache_bias_on, tight_residency),
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1Early(),
     };
@@ -3153,7 +3154,7 @@ pub fn envelopeKeyFor(
     };
     const tp_key: TpKey = if (tp_active) .{ .sharded = .{
         .adaptive = m.adaptive_tp,
-        .rank = if (tp.on()) tp.rank else 0,
+        .rank = if (tp.on()) tp.shared().rank else 0,
         .size = tp_eff,
         .heads = m.cfg.heads,
         .o_groups = m.cfg.o_groups,
@@ -3162,7 +3163,7 @@ pub fn envelopeKeyFor(
         .vocab_hi = m.vocab_hi,
         .prefill = tp_prefill,
     } } else if (m.adaptive_tp) .{ .adaptive = tp_prefill } else .off;
-    const cache_bias_on = if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").pick_tolerance == 0) else false;
+    const cache_bias_on = if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan.zig").shared().pick_tolerance == 0) else false;
     const tight_residency = if (engine) |e| dsv41_moe.isTightResidency(e.plan.slots_per_layer, e.geometry.experts) else false;
     return envelopeKey(.{
         .manifest_key = manifest_key,
@@ -3352,9 +3353,9 @@ test "dsv41 plan: envelopeKey normalizes joined, logits_rows, and degenerate TP1
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
     const t = std.testing;
     const expert_plan = @import("../expert_plan.zig");
-    const saved_tol = expert_plan.pick_tolerance;
-    defer expert_plan.pick_tolerance = saved_tol;
-    expert_plan.pick_tolerance = 0;
+    const saved_tol = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = saved_tol;
+    expert_plan.shared().pick_tolerance = 0;
 
     var m: Model = undefined;
     m.adaptive_tp = false;
@@ -3445,7 +3446,7 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
 
     eng.cache_bias = 0;
-    expert_plan.pick_tolerance = 0.1;
+    expert_plan.shared().pick_tolerance = 0.1;
     const k_tol = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_base, &k_tol));
     try t.expect(!std.mem.eql(u8, &k_bias, &k_tol));

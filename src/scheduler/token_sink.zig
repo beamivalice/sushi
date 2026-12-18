@@ -762,9 +762,9 @@ test "token_sink: handoverToken and takeHandoverEcho deduplicate pre-streamed t1
     defer fix.deinit();
     var target = fix.target();
     var gen = testGen(&eos);
-    if (@import("../arch/drafter.zig").Drafter.has("qwen4")) {
+    if (comptime @import("../arch/drafter.zig").Drafter.has("qwen4")) {
         var dummy_trunk = @import("../test_support.zig").testTrunk("qwen4_exp");
-        gen.mtp = generate_mod.MtpHeadRef.of("qwen4", &dummy_trunk);
+        gen.mtp = generate_mod.MtpHeadRef.of(@field(@import("../arch/meta.zig").Tag, "qwen4"), &dummy_trunk);
         gen.next_token_id = 42;
         publishHandover(&target, &gen);
         try testing.expectEqual(@as(?u32, 42), fix.handover_token);

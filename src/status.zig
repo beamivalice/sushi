@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("shared_cell.zig");
 const is_macos = builtin.os.tag == .macos;
 
 // ── macOS Mach externs ──
@@ -166,7 +167,20 @@ pub fn getProcAvailableMemBytes() u64 {
 }
 
 /// Test seam: the RAM `getTotalMemBytes` reads, for a machine of another size.
-pub var total_mem_override: ?u64 = null;
+pub const SharedState = struct {
+    total_mem_override: ?u64 = null,
+    available_mem_override: ?u64 = null,
+    agx_state: std.atomic.Value(u8) = .init(0), // 0=uninit, 1=initing, 2=ready, 3=unavailable
+    agx_entry: std.atomic.Value(u32) = .init(0),
+    agx_gpu_cores: std.atomic.Value(u32) = .init(0),
+    agx_key_perf: std.atomic.Value(?*const anyopaque) = .init(null),
+    agx_key_util: std.atomic.Value(?*const anyopaque) = .init(null),
+    agx_key_in_use: std.atomic.Value(?*const anyopaque) = .init(null),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "status_overrides", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 var cached_total_mem = std.atomic.Value(u64).init(0);
 var cached_page_size = std.atomic.Value(usize).init(0);
@@ -192,7 +206,7 @@ fn hostPageSize() usize {
 
 /// Total physical RAM (hw.memsize; works on macOS and iOS). 0 on failure.
 pub fn getTotalMemBytes() u64 {
-    if (total_mem_override) |bytes| return bytes;
+    if (shared().total_mem_override) |bytes| return bytes;
     return totalMemBytesRaw();
 }
 
@@ -208,10 +222,10 @@ pub fn getWiredMemBytes() u64 {
 
 /// Test seam: the reclaimable bytes `getAvailableMemBytes` reads, in place of the machine's, which other processes move
 /// between two reads.
-pub var available_mem_override: ?u64 = null;
+
 
 pub fn getAvailableMemBytes() u64 {
-    if (available_mem_override) |bytes| return bytes;
+    if (shared().available_mem_override) |bytes| return bytes;
     const total_mem = totalMemBytesRaw();
     if (total_mem == 0) return 0;
 
@@ -333,40 +347,32 @@ pub fn getCpuPct() u32 {
     return @intCast((total - idle) * 100 / total);
 }
 
-// Cached AGXAccelerator service port and immortal CFString keys so each GPU read
-// fetches only PerformanceStatistics instead of serializing the full IORegistry dictionary.
-var agx_state = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=ready, 3=unavailable
-var agx_entry = std.atomic.Value(u32).init(0);
-var agx_gpu_cores = std.atomic.Value(u32).init(0);
-var agx_key_perf = std.atomic.Value(?*const anyopaque).init(null);
-var agx_key_util = std.atomic.Value(?*const anyopaque).init(null);
-var agx_key_in_use = std.atomic.Value(?*const anyopaque).init(null);
-
 /// Test seam: forces `getGpuCoreCount()` to return a specific core count.
 pub var gpu_core_count_override: ?u32 = null;
 
 fn ensureAgx() u32 {
     if (comptime !is_macos) return 0;
+    const st = shared();
     while (true) {
-        switch (agx_state.load(.acquire)) {
-            2 => return agx_entry.load(.acquire),
+        switch (st.agx_state.load(.acquire)) {
+            2 => return st.agx_entry.load(.acquire),
             3 => return 0,
             1 => std.atomic.spinLoopHint(),
             else => {
-                if (agx_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
+                if (st.agx_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
                 const matching = IOServiceMatching("AGXAccelerator") orelse {
-                    agx_state.store(3, .release);
+                    st.agx_state.store(3, .release);
                     return 0;
                 };
                 var iter: u32 = 0;
                 if (IOServiceGetMatchingServices(0, matching, &iter) != 0) {
-                    agx_state.store(3, .release);
+                    st.agx_state.store(3, .release);
                     return 0;
                 }
                 defer _ = IOObjectRelease(iter);
                 const entry = IOIteratorNext(iter);
                 if (entry == 0) {
-                    agx_state.store(3, .release);
+                    st.agx_state.store(3, .release);
                     return 0;
                 }
                 const utf8: u32 = 0x08000100;
@@ -378,12 +384,12 @@ fn ensureAgx() u32 {
                     if (k_util) |p| CFRelease(p);
                     if (k_in_use) |p| CFRelease(p);
                     _ = IOObjectRelease(entry);
-                    agx_state.store(3, .release);
+                    st.agx_state.store(3, .release);
                     return 0;
                 }
-                agx_key_perf.store(k_perf, .release);
-                agx_key_util.store(k_util, .release);
-                agx_key_in_use.store(k_in_use, .release);
+                st.agx_key_perf.store(k_perf, .release);
+                st.agx_key_util.store(k_util, .release);
+                st.agx_key_in_use.store(k_in_use, .release);
                 if (CFStringCreateWithCString(null, "gpu-core-count", utf8)) |k_cores| {
                     defer CFRelease(k_cores);
                     if (IORegistryEntryCreateCFProperty(entry, k_cores, null, 0)) |prop| {
@@ -391,13 +397,13 @@ fn ensureAgx() u32 {
                         if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
                             var cores_i64: i64 = 0;
                             if (CFNumberGetValue(prop, 4, @ptrCast(&cores_i64)) != 0 and cores_i64 > 0 and cores_i64 <= 4096) {
-                                agx_gpu_cores.store(@intCast(cores_i64), .release);
+                                st.agx_gpu_cores.store(@intCast(cores_i64), .release);
                             }
                         }
                     }
                 }
-                agx_entry.store(entry, .release);
-                agx_state.store(2, .release);
+                st.agx_entry.store(entry, .release);
+                st.agx_state.store(2, .release);
                 return entry;
             },
         }
@@ -408,7 +414,7 @@ fn readAgxPerfStat(key: *const std.atomic.Value(?*const anyopaque)) ?i64 {
     if (comptime !is_macos) return null;
     const entry = ensureAgx();
     if (entry == 0) return null;
-    const perf_key = agx_key_perf.load(.acquire) orelse return null;
+    const perf_key = shared().agx_key_perf.load(.acquire) orelse return null;
     const stat_key = key.load(.acquire) orelse return null;
 
     const perf = IORegistryEntryCreateCFProperty(entry, perf_key, null, 0) orelse return null;
@@ -426,7 +432,7 @@ pub fn getGpuPct() u32 {
     // IOKit's IOServiceMatching/AGXAccelerator path is macOS-only; the symbols
     // aren't in the public iOS SDK (and apps are sandboxed from the GPU service
     // registry anyway). On iOS we report 0 — the value is only a log-line stat.
-    const value = readAgxPerfStat(&agx_key_util) orelse return 0;
+    const value = readAgxPerfStat(&shared().agx_key_util) orelse return 0;
     return if (value >= 0 and value <= 100) @intCast(value) else 0;
 }
 
@@ -434,7 +440,7 @@ pub fn getGpuPct() u32 {
 /// Metal allocations plus the driver's, the quantity `iogpu.wired_limit_mb` is enforced on.
 /// 0 when IOKit is unavailable.
 pub fn getGpuInUseSystemMemBytes() u64 {
-    const value = readAgxPerfStat(&agx_key_in_use) orelse return 0;
+    const value = readAgxPerfStat(&shared().agx_key_in_use) orelse return 0;
     return if (value > 0) @intCast(value) else 0;
 }
 
@@ -444,7 +450,7 @@ pub fn getGpuCoreCount() u32 {
     if (gpu_core_count_override) |forced| return forced;
     if (comptime !is_macos) return 0;
     _ = ensureAgx();
-    return agx_gpu_cores.load(.acquire);
+    return shared().agx_gpu_cores.load(.acquire);
 }
 
 test "getAppMemFootprintMb returns a plausible nonzero footprint" {
@@ -456,14 +462,14 @@ test "getAppMemFootprintMb returns a plausible nonzero footprint" {
 }
 
 test "cached AGX property reads and total_mem_override remain valid across repeated calls" {
-    const prev = total_mem_override;
-    defer total_mem_override = prev;
-    total_mem_override = null;
+    const prev = shared().total_mem_override;
+    defer shared().total_mem_override = prev;
+    shared().total_mem_override = null;
     const real_mem = getTotalMemBytes();
     try std.testing.expect(real_mem > 0);
-    total_mem_override = 16 * 1024 * 1024 * 1024;
+    shared().total_mem_override = 16 * 1024 * 1024 * 1024;
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024 * 1024), getTotalMemBytes());
-    total_mem_override = null;
+    shared().total_mem_override = null;
     try std.testing.expectEqual(real_mem, getTotalMemBytes());
 
     if (comptime is_macos) {

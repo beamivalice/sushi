@@ -10,18 +10,17 @@ const http = @import("http.zig");
 const request_arm = @import("request_arm.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
-const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
 const trunk = @import("trunk.zig");
 const generate_mod = @import("generate.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
-const dflash_mod = @import("dflash.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const streaming_budget = @import("billing/budget.zig");
 const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const expert_plan = @import("expert_plan.zig");
 const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli.zig");
@@ -103,8 +102,6 @@ pub const LaunchArgs = struct {
     timeout: u32 = 300, // seconds, 0 = no timeout
     no_vision: bool = false,
     vision: bool = false,
-    drafter_dir: ?[]const u8 = null, // Path to a DFlash2 assistant checkpoint
-    no_drafter: bool = false, // --no-drafter: never load one, merged-in ones included
     // `--mtp` / `--no-mtp`, the last one given. `--mtp` also forces the head on where requests do not default to
     // it: an SSD-streamed pack and inherited MoE arches (server.defaultEnableMtp).
     mtp_flag: ?bool = null,
@@ -290,7 +287,7 @@ pub fn tryParseLaunchArgs(
                 },
                 .think => {
                     const f = cli_mod.parseThinkFlag(if (i + 1 < args.len) args[i + 1] else null) catch {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--think requires a model-supported value: " ++ help.think_values, .{}) };
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--think requires a model-supported value: {s}", .{help.thinkValues()}) };
                     };
                     out.run_opts.think = f.think;
                     if (f.consumed) i += 1;
@@ -360,17 +357,12 @@ pub fn tryParseLaunchArgs(
                 },
                 .no_vision => out.no_vision = true,
                 .vision => out.vision = true,
-                .vision_bf16 => @import("vision_common.zig").vision_bf16 = true,
+                .vision_bf16 => @import("vision_common.zig").shared().vision_bf16 = true,
                 .no_prevent_sleep => sleep_inhibit_mod.setEnabled(false),
                 .skip_mem_preflight => out.skip_mem_preflight = true,
                 .no_continue_after_thought => out.no_continue_after_thought = true,
                 .no_tool_autocorrect => server_state.g_tool_autocorrect = false,
-                .no_mtp_lookup => generate_mod.mtp_lookup_disabled = true,
-                .drafter => {
-                    i += 1;
-                    out.drafter_dir = args[i];
-                    settings_resolve.launch.drafter = true;
-                },
+                .no_mtp_lookup => generate_mod.shared().mtp_lookup_disabled = true,
                 .metrics => out.metrics_enabled = true,
                 .no_metrics => out.metrics_enabled = false,
                 .api_key => {
@@ -393,7 +385,7 @@ pub fn tryParseLaunchArgs(
                     i += 1;
                     @import("adaptive_config.zig").paths.ablation_key_file = args[i];
                 },
-                .adaptive_tp => server_state.adaptive_tp = true,
+                .adaptive_tp => runtime_state.shared().adaptive_tp = true,
                 .api_key_strict => server_state.g_api_key_strict = true,
                 .api_key_env => {
                     i += 1;
@@ -407,16 +399,6 @@ pub fn tryParseLaunchArgs(
                     i += 1;
                     server_state.g_admin_key = requireEnvKeyOrDiag(allocator, "--admin-key-env", "admin routes", args[i], &diag) orelse return .{ .refused = diag };
                 },
-                .drafter_min_depth, .drafter_max_depth => {
-                    const is_min = flag == .drafter_min_depth;
-                    i += 1;
-                    const text = args[i];
-                    const n = dflash_mod.parseDrafterDepth(text) catch {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "{s}: expected an integer in {d}..{d}; got '{s}'", .{ arg, dflash_mod.DRAFTER_DEPTH_MIN, dflash_mod.DRAFTER_DEPTH_MAX, text }) };
-                    };
-                    if (is_min) dflash_mod.drafter_min_depth = n else dflash_mod.drafter_max_depth = n;
-                },
-                .no_drafter => out.no_drafter = true,
                 .no_mtp => out.no_mtp = true,
                 .mtp => out.mtp_on = true,
                 .mtp_min_depth, .mtp_max_depth => {
@@ -426,11 +408,11 @@ pub fn tryParseLaunchArgs(
                     const n = depth_bounds.parseDepth(text, mtp_mod.MAX_DEPTH) catch {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "{s}: expected an integer in 1..{d}; got '{s}'", .{ arg, mtp_mod.MAX_DEPTH, text }) };
                     };
-                    if (is_min) depth_bounds.active.min = n else depth_bounds.active.max = n;
+                    if (is_min) depth_bounds.shared().active.min = n else depth_bounds.shared().active.max = n;
                 },
                 .max_mtp_ctx => {
                     i += 1;
-                    generate_mod.max_mtp_ctx = flagIntOrDiag(u32, "--max-mtp-ctx", args[i], 0, &diag) orelse return .{ .refused = diag };
+                    generate_mod.shared().max_mtp_ctx = flagIntOrDiag(u32, "--max-mtp-ctx", args[i], 0, &diag) orelse return .{ .refused = diag };
                 },
                 .log_level => {
                     i += 1;
@@ -470,7 +452,7 @@ pub fn tryParseLaunchArgs(
                     const bytes = parseSizeArg(args[i]) catch {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--prefix-cache-mem: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'", .{args[i]}) };
                     };
-                    server_state.prefix_cache_mem_flag = .{
+                    runtime_state.shared().prefix_cache_mem_flag = .{
                         .enabled = bytes > 0,
                         .bytes = bytes,
                         .source = .flag,
@@ -485,7 +467,7 @@ pub fn tryParseLaunchArgs(
                     const bytes = parseSizeArg(args[i]) catch {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'", .{args[i]}) };
                     };
-                    server_state.prefix_cache_disk_flag = .{
+                    runtime_state.shared().prefix_cache_disk_flag = .{
                         .mode = if (bytes == 0) .off else .cap,
                         .bytes = bytes,
                         .source = .flag,
@@ -493,13 +475,13 @@ pub fn tryParseLaunchArgs(
                 },
                 .preserve_thinking => {
                     i += 1;
-                    model_settings_mod.preserve_thinking_flag = request_arm.parseOnOff(args[i]) orelse {
+                    model_settings_mod.shared().preserve_thinking_flag = request_arm.parseOnOff(args[i]) orelse {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--preserve-thinking: expected on or off; got '{s}'", .{args[i]}) };
                     };
                 },
                 .ssm_checkpoint_max => {
                     i += 1;
-                    server_state.ssm_checkpoint_max = flagIntOrDiag(u32, "--ssm-checkpoint-max", args[i], 0, &diag) orelse return .{ .refused = diag };
+                    runtime_state.shared().ssm_checkpoint_max = flagIntOrDiag(u32, "--ssm-checkpoint-max", args[i], 0, &diag) orelse return .{ .refused = diag };
                 },
                 .wired => {
                     i += 1;
@@ -510,19 +492,19 @@ pub fn tryParseLaunchArgs(
                 },
                 .wired_margin_gib => {
                     i += 1;
-                    server_state.wired_margin_flag_bytes = settings_schema.parseWiredMarginCli(args[i]) orelse {
+                    runtime_state.shared().wired_margin_flag_bytes = settings_schema.parseWiredMarginCli(args[i]) orelse {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--wired-margin-gib: expected an integer {d}..{d}, got '{s}'", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max, args[i] }) };
                     };
                 },
                 .expert_pick_tolerance => {
                     i += 1;
-                    expert_plan.pick_tolerance = expert_plan.parsePickTolerance(args[i]) catch {
+                    expert_plan.shared().pick_tolerance = expert_plan.parsePickTolerance(args[i]) catch {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-pick-tolerance: expected a number from 0 to 0.6, got '{s}'", .{args[i]}) };
                     };
                 },
                 .expert_cache_bias => {
                     i += 1;
-                    model_settings_mod.expert_cache_bias_flag = expert_plan.parseCacheBias(args[i]) catch {
+                    model_settings_mod.shared().expert_cache_bias_flag = expert_plan.parseCacheBias(args[i]) catch {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-cache-bias: expected off, low, medium, high, max, or a number from 0 to {d}, got '{s}'", .{ expert_plan.MAX_CACHE_BIAS, args[i] }) };
                     };
                 },
@@ -540,8 +522,8 @@ pub fn tryParseLaunchArgs(
                             return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--max-concurrent: expected a whole number of at most {d}; got '{s}'", .{ MAX_CONCURRENT_CAP, args[i] }) };
                         },
                     };
-                    server_state.max_concurrent = n;
-                    server_state.max_concurrent_flag = n;
+                    runtime_state.shared().max_concurrent = n;
+                    runtime_state.shared().max_concurrent_flag = n;
                 },
                 .model_dir => {
                     // REPEATABLE. A user's library can live in more than one place (the
@@ -581,7 +563,7 @@ pub fn tryParseLaunchArgs(
                 },
                 .gpu_warm_secs => {
                     i += 1;
-                    scheduler_mod.control_plane.gpu_warm_secs = flag_value.parseDigits(u32, args[i]) orelse {
+                    scheduler_mod.control_plane.shared().gpu_warm_secs = flag_value.parseDigits(u32, args[i]) orelse {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--gpu-warm-secs: expected a whole number of seconds, got '{s}'", .{args[i]}) };
                     };
                 },
@@ -613,17 +595,17 @@ pub fn tryParseLaunchArgs(
                 },
                 .engram_cache_rows => {
                     i += 1;
-                    model_mod.engram_flags.rows = flag_value.EngramRows.parse(args[i]) orelse
+                    model_mod.shared().engram_flags.rows = flag_value.EngramRows.parse(args[i]) orelse
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--engram-cache-rows: expected auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M or 16M; got '{s}'", .{args[i]}) };
                 },
                 .engram_resident_scales => {
                     i += 1;
-                    model_mod.engram_flags.scales = flag_value.EngramScales.parse(args[i]) orelse
+                    model_mod.shared().engram_flags.scales = flag_value.EngramScales.parse(args[i]) orelse
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--engram-resident-scales: expected auto, on or off; got '{s}'", .{args[i]}) };
                 },
                 .ssd_prefetch => {
                     i += 1;
-                    model_mod.ssd_prefetch = model_mod.parseSsdPrefetch(args[i]) orelse {
+                    model_mod.shared().ssd_prefetch = model_mod.parseSsdPrefetch(args[i]) orelse {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ssd-prefetch: expected an integer in 0..100; got '{s}'", .{args[i]}) };
                     };
                 },
@@ -685,7 +667,8 @@ pub fn tryParseLaunchArgs(
 /// Whether the launch parser reads a value after `arg`: its own value flags, `loop_spec`'s, and every enabled arch's.
 pub fn takesValue(arg: []const u8) bool {
     if (flag_value.isLaunchValueFlag(arg)) return true;
-    inline for (arch_flags.options) |o| {
+    var opts_buf: [arch_flags.max_options]arch_flags.Option = undefined;
+    for (arch_flags.collectOptions(&opts_buf)) |o| {
         if (o.takes_value and std.mem.eql(u8, arg, o.name)) return true;
     }
     return false;
@@ -736,10 +719,10 @@ pub fn tryValidateAndFinalize(
     parsed.mtp_flag = model_settings_mod.onOffFlagFrom(parsed.mtp_on, parsed.no_mtp) catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp and --no-mtp conflict; pass one", .{}) };
     };
-    model_settings_mod.vision_flag = model_settings_mod.onOffFlagFrom(parsed.vision, parsed.no_vision) catch {
+    model_settings_mod.shared().vision_flag = model_settings_mod.onOffFlagFrom(parsed.vision, parsed.no_vision) catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--vision and --no-vision conflict; pass one", .{}) };
     };
-    if (settings_resolve.launch.prefill_chunk_min) |lo| if (settings_resolve.launch.prefill_chunk_max) |hi| if (lo > hi) {
+    if (settings_resolve.shared().launch.prefill_chunk_min) |lo| if (settings_resolve.shared().launch.prefill_chunk_max) |hi| if (lo > hi) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--prefill-chunk-min {d} is above --prefill-chunk-max {d}", .{ lo, hi }) };
     };
 
@@ -788,23 +771,23 @@ pub fn tryValidateAndFinalize(
     }
 
     if (parsed.decode_share_flag) |text| {
-        scheduler_mod.prefill_decode_share = @import("sched_policy.zig").parseDecodeShare(text) catch {
+        runtime_state.shared().prefill_decode_share = @import("sched_policy.zig").parseDecodeShare(text) catch {
             return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--prefill-decode-share: expected a number from 0 to 0.9; got '{s}'", .{text}) };
         };
-        scheduler_mod.prefill_decode_share_explicit = true;
+        runtime_state.shared().prefill_decode_share_explicit = true;
         log.info("[prefill] decode share: configured={d}, effective={d} (--prefill-decode-share)\n", .{
-            scheduler_mod.prefill_decode_share, scheduler_mod.prefillDecodeShare(),
+            runtime_state.shared().prefill_decode_share, scheduler_mod.prefillDecodeShare(),
         });
     }
 
-    server_state.loop_flag = parsed.loop;
+    runtime_state.shared().loop_flag = parsed.loop;
     server_state.mcp_root = parsed.mcp_root;
     server_state.mcp_root_flag = parsed.mcp_root;
     server_state.mcp_root_locked = parsed.mcp_root != null;
     server_state.fast_model_flag = parsed.fast_model_flag;
-    server_state.ban_script_flag = parsed.ban_script_flag;
-    server_state.kv_offload_flag = parsed.kv_offload_flag;
-    server_state.kv_offload_dir_flag = parsed.kv_offload_dir_flag;
+    runtime_state.shared().ban_script_flag = parsed.ban_script_flag;
+    runtime_state.shared().kv_offload_flag = parsed.kv_offload_flag;
+    runtime_state.shared().kv_offload_dir_flag = parsed.kv_offload_dir_flag;
     pinLaunchFlags(.{
         .ctx_size = parsed.ctx_size,
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
@@ -830,11 +813,8 @@ pub fn tryValidateAndFinalize(
         .kv_offload = parsed.kv_offload_flag,
         .kv_offload_dir = parsed.kv_offload_dir_flag,
     });
-    if (dflash_mod.drafter_min_depth) |lo| if (dflash_mod.drafter_max_depth) |hi| if (lo > hi) {
-        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--drafter-min-depth {d} is above --drafter-max-depth {d}", .{ lo, hi }) };
-    };
-    depth_bounds.validate(depth_bounds.active) catch {
-        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-min-depth {d} is above --mtp-max-depth {d}", .{ depth_bounds.active.min, depth_bounds.active.max }) };
+    depth_bounds.validate(depth_bounds.shared().active) catch {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-min-depth {d} is above --mtp-max-depth {d}", .{ depth_bounds.shared().active.min, depth_bounds.shared().active.max }) };
     };
     var margin_buf: [bills_machine.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
     if (bills_machine.wiredMarginRefusal(&margin_buf, bills_machine.ceilingNow())) |why| {
@@ -915,39 +895,36 @@ pub fn pinLaunchFlags(given: struct {
         locks.modelMut("ssd_budget_gb").pin("{d}", .{given.ssd_budget_bytes >> 30});
         locks.modelMut("memory_budget_gb").pin("--ssd-budget-gb {d}", .{given.ssd_budget_bytes >> 30});
     }
-    if (model_mod.engram_flags.rows) |r| locks.modelMut("engram_cache_rows").pin("{s}", .{@tagName(r)});
-    if (model_mod.engram_flags.scales) |s| locks.modelMut("engram_resident_scales").pin("{s}", .{@tagName(s)});
-    if (model_mod.ssd_prefetch) |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p});
-    inline for (comptime std.meta.tags(arch_config.Tag)) |t| {
-        if (comptime arch_config.coolerOptOut(t)) |o| if (model_mod.cooler_off.contains(t)) locks.modelMut(o.setting).pin("{s}", .{o.flag});
-    }
-    if (model_settings_mod.preserve_thinking_flag) |p| locks.modelMut("preserve_thinking").pin("{s}", .{if (p) "on" else "off"});
-    if (model_settings_mod.expert_cache_bias_flag) |b| {
+    if (model_mod.shared().engram_flags.rows) |r| locks.modelMut("engram_cache_rows").pin("{s}", .{@tagName(r)});
+    if (model_mod.shared().engram_flags.scales) |s| locks.modelMut("engram_resident_scales").pin("{s}", .{@tagName(s)});
+    if (model_mod.shared().ssd_prefetch) |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p});
+    if (model_settings_mod.shared().preserve_thinking_flag) |p| locks.modelMut("preserve_thinking").pin("{s}", .{if (p) "on" else "off"});
+    if (model_settings_mod.shared().expert_cache_bias_flag) |b| {
         var bias_buf: [32]u8 = undefined;
         locks.modelMut("expert_cache_bias").pin("{s}", .{b.formatLabel(&bias_buf)});
     }
-    if (settings_resolve.launch.prefill_chunk_max) |n| locks.modelMut("prefill_chunk_max").pin("{d}", .{n});
-    if (settings_resolve.launch.prefill_chunk_min) |n| locks.modelMut("prefill_chunk_min").pin("{d}", .{n});
+    if (settings_resolve.shared().launch.prefill_chunk_max) |n| locks.modelMut("prefill_chunk_max").pin("{d}", .{n});
+    if (settings_resolve.shared().launch.prefill_chunk_min) |n| locks.modelMut("prefill_chunk_min").pin("{d}", .{n});
     if (given.serve_default_max_tokens > 0) locks.modelMut("max_tokens").pin("{d}", .{given.serve_default_max_tokens});
     if (given.temp_flag) |t| locks.modelMut("temperature").pin("{d}", .{if (t == 0) @as(f32, 0.0) else t});
     if (given.top_p_flag) |p| locks.modelMut("top_p").pin("{d}", .{if (p == 0) @as(f32, 0.0) else p});
     if (given.top_k_flag) |k| locks.modelMut("top_k").pin("{d}", .{k});
     if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
     if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
-    if (server_state.prefix_cache_disk_flag) |disk| {
+    if (runtime_state.shared().prefix_cache_disk_flag) |disk| {
         var size_buf: [32]u8 = undefined;
         const text = model_settings_mod.sizeText(&size_buf, disk.bytes);
         locks.prefix_cache_disk_gb.pin("{s}", .{text});
         locks.modelMut("prefix_cache_disk_gb").pin("{s}", .{text});
     }
-    if (server_state.prefix_cache_mem_flag) |ram| {
+    if (runtime_state.shared().prefix_cache_mem_flag) |ram| {
         var size_buf: [32]u8 = undefined;
         const text = model_settings_mod.sizeText(&size_buf, ram.bytes);
         locks.prefix_cache_mem_gb.pin("{s}", .{text});
         locks.modelMut("prefix_cache_mem_gb").pin("{s}", .{text});
     }
-    if (server_state.wired_margin_flag_bytes) |b| locks.wired_margin_gib.pin("{d}", .{b >> 30});
-    if (server_state.max_concurrent_flag) |n| {
+    if (runtime_state.shared().wired_margin_flag_bytes) |b| locks.wired_margin_gib.pin("{d}", .{b >> 30});
+    if (runtime_state.shared().max_concurrent_flag) |n| {
         locks.max_concurrent.pin("{d}", .{n});
         locks.modelMut("max_concurrent").pin("{d}", .{n});
     }
@@ -1063,14 +1040,14 @@ test "launch flags: --prefix-cache-entries is gone and refuses by name, naming w
 test "launch flags: --prefill-chunk-max and --prefill-chunk-min pin their keys, and no flag leaves them free" {
     const saved = model_settings_mod.launch_locks;
     defer model_settings_mod.launch_locks = saved;
-    const launch_was = settings_resolve.launch;
-    defer settings_resolve.launch = launch_was;
+    const launch_was = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = launch_was;
     model_settings_mod.launch_locks = .{};
-    settings_resolve.launch = .{};
+    settings_resolve.shared().launch = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.model("prefill_chunk_max").?.set);
     try std.testing.expect(!model_settings_mod.launch_locks.model("prefill_chunk_min").?.set);
-    settings_resolve.launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 512 };
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 512 };
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("4096", model_settings_mod.launch_locks.model("prefill_chunk_max").?.text());
     try std.testing.expectEqualStrings("512", model_settings_mod.launch_locks.model("prefill_chunk_min").?.text());
@@ -1145,33 +1122,33 @@ test "launch flags: --hf-cache pins server.hf_cache, and no flag leaves it free"
 
 test "launch flags: --wired-margin-gib pins server.wired_margin_gib to the flag's value, and no flag leaves it free" {
     const saved = model_settings_mod.launch_locks;
-    const flag_was = server_state.wired_margin_flag_bytes;
+    const flag_was = runtime_state.shared().wired_margin_flag_bytes;
     defer {
         model_settings_mod.launch_locks = saved;
-        server_state.wired_margin_flag_bytes = flag_was;
+        runtime_state.shared().wired_margin_flag_bytes = flag_was;
     }
     model_settings_mod.launch_locks = .{};
-    server_state.wired_margin_flag_bytes = null;
+    runtime_state.shared().wired_margin_flag_bytes = null;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.wired_margin_gib.set);
-    server_state.wired_margin_flag_bytes = 5 << 30;
+    runtime_state.shared().wired_margin_flag_bytes = 5 << 30;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("5", model_settings_mod.launch_locks.wired_margin_gib.text());
 }
 
 test "launch flags: --max-concurrent pins the saved server key and every model's own key, and no flag leaves both free" {
     const saved = model_settings_mod.launch_locks;
-    const flag_was = server_state.max_concurrent_flag;
+    const flag_was = runtime_state.shared().max_concurrent_flag;
     defer {
         model_settings_mod.launch_locks = saved;
-        server_state.max_concurrent_flag = flag_was;
+        runtime_state.shared().max_concurrent_flag = flag_was;
     }
     model_settings_mod.launch_locks = .{};
-    server_state.max_concurrent_flag = null;
+    runtime_state.shared().max_concurrent_flag = null;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.max_concurrent.set);
     try std.testing.expect(!model_settings_mod.launch_locks.model("max_concurrent").?.set);
-    server_state.max_concurrent_flag = 4;
+    runtime_state.shared().max_concurrent_flag = 4;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.max_concurrent.text());
     try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.model("max_concurrent").?.text());
@@ -1179,24 +1156,24 @@ test "launch flags: --max-concurrent pins the saved server key and every model's
 
 test "launch flags: --prefix-cache-disk and --prefix-cache-mem pin both the server key and every model's own key" {
     const saved = model_settings_mod.launch_locks;
-    const disk_was = server_state.prefix_cache_disk_flag;
-    const mem_was = server_state.prefix_cache_mem_flag;
+    const disk_was = runtime_state.shared().prefix_cache_disk_flag;
+    const mem_was = runtime_state.shared().prefix_cache_mem_flag;
     defer {
         model_settings_mod.launch_locks = saved;
-        server_state.prefix_cache_disk_flag = disk_was;
-        server_state.prefix_cache_mem_flag = mem_was;
+        runtime_state.shared().prefix_cache_disk_flag = disk_was;
+        runtime_state.shared().prefix_cache_mem_flag = mem_was;
     }
     model_settings_mod.launch_locks = .{};
-    server_state.prefix_cache_disk_flag = null;
-    server_state.prefix_cache_mem_flag = null;
+    runtime_state.shared().prefix_cache_disk_flag = null;
+    runtime_state.shared().prefix_cache_mem_flag = null;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.prefix_cache_disk_gb.set);
     try std.testing.expect(!model_settings_mod.launch_locks.model("prefix_cache_disk_gb").?.set);
     try std.testing.expect(!model_settings_mod.launch_locks.prefix_cache_mem_gb.set);
     try std.testing.expect(!model_settings_mod.launch_locks.model("prefix_cache_mem_gb").?.set);
 
-    server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
+    runtime_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.prefix_cache_disk_gb.text());
     try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("prefix_cache_disk_gb").?.text());
@@ -1206,13 +1183,13 @@ test "launch flags: --prefix-cache-disk and --prefix-cache-mem pin both the serv
 
 test "a launch margin of 0 pins the saved setting instead of leaving it free" {
     const saved = model_settings_mod.launch_locks;
-    const flag_was = server_state.wired_margin_flag_bytes;
+    const flag_was = runtime_state.shared().wired_margin_flag_bytes;
     defer {
         model_settings_mod.launch_locks = saved;
-        server_state.wired_margin_flag_bytes = flag_was;
+        runtime_state.shared().wired_margin_flag_bytes = flag_was;
     }
     model_settings_mod.launch_locks = .{};
-    server_state.wired_margin_flag_bytes = 0;
+    runtime_state.shared().wired_margin_flag_bytes = 0;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(model_settings_mod.launch_locks.wired_margin_gib.set);
     try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.wired_margin_gib.text());
@@ -1229,24 +1206,6 @@ test "launch flags: --config-overrides pins yarn_factor only when it names the R
     model_parse.setConfigOverrides("{\"text_config\":{\"rope_parameters\":{\"factor\":4}}}");
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("--config-overrides", model_settings_mod.launch_locks.model("yarn_factor").?.text());
-}
-
-test "launch flags: each arch's Sushi Cooler opt-out flag pins that arch's model setting, and no flag leaves it free" {
-    const saved_off = model_mod.cooler_off;
-    defer model_mod.cooler_off = saved_off;
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
-    inline for (comptime std.meta.tags(arch_config.Tag)) |t| {
-        if (comptime arch_config.coolerOptOut(t)) |o| {
-            model_settings_mod.launch_locks = .{};
-            model_mod.cooler_off = .empty;
-            pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-            try std.testing.expect(!model_settings_mod.launch_locks.model(o.setting).?.set);
-            model_mod.cooler_off.insert(t);
-            pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-            try std.testing.expectEqualStrings(o.flag, model_settings_mod.launch_locks.model(o.setting).?.text());
-        }
-    }
 }
 
 test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopcd-ref pin their model settings keys" {
@@ -1336,7 +1295,6 @@ test "launch flags: in-process parser refuses missing values (including key-file
         "-p",
         "--prefill-chunk-max",
         "--loop-depth",
-        "--drafter-min-depth",
         "--mtp-min-depth",
     };
     for (missing_flags) |flag| {
@@ -1398,6 +1356,14 @@ test "launch flags: in-process parser refuses missing values (including key-file
         .{ .args = &.{ "sushi", "--prefix-cache-entries=2" }, .kind = .removed_flag, .needle = "--prefix-cache-entries is removed" },
         .{ .args = &.{ "sushi", "--prefill-chunk", "4096" }, .kind = .removed_flag, .needle = "--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096, 8192 or 16384 rows)" },
         .{ .args = &.{ "sushi", "--prefill-chunk=4096" }, .kind = .removed_flag, .needle = "--prefill-chunk is removed" },
+        .{ .args = &.{ "sushi", "--drafter", "/tmp/d" }, .kind = .removed_flag, .needle = "--drafter is removed" },
+        .{ .args = &.{ "sushi", "--drafter=/tmp/d" }, .kind = .removed_flag, .needle = "--drafter is removed" },
+        .{ .args = &.{ "sushi", "--drafter-min-depth", "2" }, .kind = .removed_flag, .needle = "--drafter-min-depth is removed" },
+        .{ .args = &.{ "sushi", "--drafter-max-depth", "8" }, .kind = .removed_flag, .needle = "--drafter-max-depth is removed" },
+        .{ .args = &.{ "sushi", "--no-drafter" }, .kind = .removed_flag, .needle = "--no-drafter is removed" },
+        .{ .args = &.{ "sushi", "--glm-mlx-engine" }, .kind = .removed_flag, .needle = "--glm-mlx-engine is removed" },
+        .{ .args = &.{ "sushi", "--qwen-mlx-engine" }, .kind = .removed_flag, .needle = "--qwen-mlx-engine is removed" },
+        .{ .args = &.{ "sushi", "--ds41-mlx-engine" }, .kind = .removed_flag, .needle = "--ds41-mlx-engine is removed" },
     };
     for (bad_cases) |c| {
         switch (tryParseLaunchArgs(a, io, c.args, 1)) {
@@ -1455,16 +1421,14 @@ test "launch flags: in-process parser refuses missing values (including key-file
     }
 }
 
-test "launch flags: in-process parser accepts --ssd-prefetch, --ds41-mlx-engine, key-file flags, and --max-resident-mem auto reset" {
+test "launch flags: in-process parser accepts --ssd-prefetch, key-file flags, and --max-resident-mem auto reset" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const adaptive_config = @import("adaptive_config.zig");
-    const saved_prefetch = model_mod.ssd_prefetch;
-    const saved_cooler = model_mod.cooler_off;
+    const saved_prefetch = model_mod.shared().ssd_prefetch;
     const saved_paths = adaptive_config.paths;
     defer {
-        model_mod.ssd_prefetch = saved_prefetch;
-        model_mod.cooler_off = saved_cooler;
+        model_mod.shared().ssd_prefetch = saved_prefetch;
         adaptive_config.paths = saved_paths;
     }
 
@@ -1477,21 +1441,7 @@ test "launch flags: in-process parser accepts --ssd-prefetch, --ds41-mlx-engine,
             .ok => {},
             else => return error.TestUnexpectedResult,
         }
-        try std.testing.expectEqual(@as(?u8, c.want), model_mod.ssd_prefetch);
-    }
-
-    if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
-        model_mod.cooler_off = .empty;
-        switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--ds41-mlx-engine", "--serve" }, 1)) {
-            .ok => |p| try std.testing.expect(p.serve_mode),
-            else => return error.TestUnexpectedResult,
-        }
-        try std.testing.expectEqual(@as(usize, 1), model_mod.cooler_off.count());
-        // Stray positional token after --ds41-mlx-engine is NOT consumed as a value.
-        switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--ds41-mlx-engine", "stray" }, 1)) {
-            .refused => |d| try std.testing.expectEqual(ParseDiagnostic.Kind.unknown_flag, d.kind),
-            else => return error.TestUnexpectedResult,
-        }
+        try std.testing.expectEqual(@as(?u8, c.want), model_mod.shared().ssd_prefetch);
     }
 
     switch (tryParseLaunchArgs(a, io, &.{
@@ -1525,15 +1475,15 @@ test "launch flags: in-process parser accepts --ssd-prefetch, --ds41-mlx-engine,
 test "launch flags: in-process validation refuses cross-flag conflicts" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const saved_launch = settings_resolve.launch;
-    const saved_vision = model_settings_mod.vision_flag;
-    const saved_decode = scheduler_mod.prefill_decode_share;
-    const saved_decode_exp = scheduler_mod.prefill_decode_share_explicit;
+    const saved_launch = settings_resolve.shared().launch;
+    const saved_vision = model_settings_mod.shared().vision_flag;
+    const saved_decode = runtime_state.shared().prefill_decode_share;
+    const saved_decode_exp = runtime_state.shared().prefill_decode_share_explicit;
     defer {
-        settings_resolve.launch = saved_launch;
-        model_settings_mod.vision_flag = saved_vision;
-        scheduler_mod.prefill_decode_share = saved_decode;
-        scheduler_mod.prefill_decode_share_explicit = saved_decode_exp;
+        settings_resolve.shared().launch = saved_launch;
+        model_settings_mod.shared().vision_flag = saved_vision;
+        runtime_state.shared().prefill_decode_share = saved_decode;
+        runtime_state.shared().prefill_decode_share_explicit = saved_decode_exp;
     }
 
     const base_ctx = ValidationContext{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
@@ -1556,7 +1506,7 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
     }
 
     // --prefill-chunk-min above --prefill-chunk-max.
-    settings_resolve.launch = .{};
+    settings_resolve.shared().launch = .{};
     {
         var parsed = switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--prefill-chunk-min", "2048", "--prefill-chunk-max", "1024" }, 1)) {
             .ok => |p| p,
@@ -1567,7 +1517,7 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
             else => return error.TestUnexpectedResult,
         }
     }
-    settings_resolve.launch = .{};
+    settings_resolve.shared().launch = .{};
 
     // --prefill-decode-share out of range.
     for ([_][]const u8{ "0.95", "inf" }) |bad| {
@@ -1790,10 +1740,10 @@ test "launch flags: --mcp-root sets server_state.mcp_root_locked/flag and pins l
 test "launch flags: --ban-script parses off|cjk, rejects invalid values, and pins server.ban_script" {
     const a = std.testing.allocator;
     const saved_locks = model_settings_mod.launch_locks;
-    const saved_flag = server_state.ban_script_flag;
+    const saved_flag = runtime_state.shared().ban_script_flag;
     defer {
         model_settings_mod.launch_locks = saved_locks;
-        server_state.ban_script_flag = saved_flag;
+        runtime_state.shared().ban_script_flag = saved_flag;
     }
 
     const r_cjk = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--ban-script", "cjk" }, 1);
@@ -1867,15 +1817,15 @@ test "launch flags: --kv-offload and --kv-offload-dir parse, reject bad values (
 }
 
 test "launch flags: Engram accepts explicit auto and rejects unsupported choices" {
-    const saved = model_mod.engram_flags;
-    defer model_mod.engram_flags = saved;
+    const saved = model_mod.shared().engram_flags;
+    defer model_mod.shared().engram_flags = saved;
     for ([_][]const u8{ "auto", "off", "0", "256K", "512K", "1M", "2M", "4M", "8M", "16M" }) |rows| {
         switch (tryParseLaunchArgs(std.testing.allocator, std.testing.io, &.{ "sushi", "--engram-cache-rows", rows, "--engram-resident-scales", "auto" }, 1)) {
             .ok => {},
             else => return error.TestUnexpectedResult,
         }
-        try std.testing.expectEqualStrings(if (std.mem.eql(u8, rows, "0")) "off" else rows, @tagName(model_mod.engram_flags.rows.?));
-        try std.testing.expect(model_mod.engram_flags.scales == .auto);
+        try std.testing.expectEqualStrings(if (std.mem.eql(u8, rows, "0")) "off" else rows, @tagName(model_mod.shared().engram_flags.rows.?));
+        try std.testing.expect(model_mod.shared().engram_flags.scales == .auto);
     }
     for ([_][]const u8{ "--engram-cache-rows", "--engram-resident-scales" }) |key| {
         try std.testing.expect(tryParseLaunchArgs(std.testing.allocator, std.testing.io, &.{ "sushi", key, "bad" }, 1) == .refused);

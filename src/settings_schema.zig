@@ -452,8 +452,6 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ssd_prefetch", .kind = .int, .min = 0, .max = 100, .reaches_load = true, .cli_flag = "--ssd-prefetch" },
     .{ .name = "preserve_thinking", .kind = .bool, .reaches_load = false, .cli_flag = "--preserve-thinking" },
     .{ .name = "vision", .kind = .bool, .reaches_load = true, .cli_flag = "--vision", .cli_neg_flag = "--no-vision" },
-    .{ .name = "ds41_cooler", .kind = .bool, .reaches_load = true },
-    .{ .name = "qwen_cooler", .kind = .bool, .reaches_load = true },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32), .reaches_load = false, .cli_flag = "--max-tokens" },
     .{ .name = "temperature", .kind = .number, .min = 0, .max = 2, .reaches_load = false, .cli_flag = "--temp" },
     .{ .name = "top_p", .kind = .number, .min = 0, .max = 1, .min_exclusive = true, .reaches_load = false, .cli_flag = "--top-p" },
@@ -555,6 +553,8 @@ pub const removed_model_keys = [_]RemovedKey{
     .{ .name = "prefix_cache_entries", .why = "the hot cache keeps as many finished conversations as the model's max_concurrent; set max_concurrent, and max_kv_tokens to bound its memory" },
     .{ .name = "think_penalty", .why = "bound a thought with reasoning_effort or reasoning_budget_tokens" },
     .{ .name = "logit_bias_file", .why = "sushi applies no vocabulary biases" },
+    .{ .name = "ds41_cooler", .why = "Sushi 2.0 serves models exclusively on Sushi Cooler (MLX serving engine removed)" },
+    .{ .name = "qwen_cooler", .why = "Sushi 2.0 serves models exclusively on Sushi Cooler (MLX serving engine removed)" },
 };
 
 /// Why `key` is no longer a setting; null when it never was one or still is.
@@ -574,6 +574,34 @@ pub const removed_cli_flags = [_]RemovedFlag{
     .{
         .flag = "--prefill-chunk",
         .refusal = "--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (" ++ setting_source.static_chunk_rungs_text ++ ")",
+    },
+    .{
+        .flag = "--drafter",
+        .refusal = "--drafter is removed: DFlash2 sidecar drafters were retired in Sushi 2.0; native MTP and DSpark drafters are controlled with --mtp / --no-mtp",
+    },
+    .{
+        .flag = "--drafter-min-depth",
+        .refusal = "--drafter-min-depth is removed: DFlash2 sidecar drafters were retired in Sushi 2.0; use --mtp-min-depth <n> for native MTP / DSpark",
+    },
+    .{
+        .flag = "--drafter-max-depth",
+        .refusal = "--drafter-max-depth is removed: DFlash2 sidecar drafters were retired in Sushi 2.0; use --mtp-max-depth <n> for native MTP / DSpark",
+    },
+    .{
+        .flag = "--no-drafter",
+        .refusal = "--no-drafter is removed: DFlash2 sidecar drafters were retired in Sushi 2.0; use --no-mtp to disable native MTP / DSpark",
+    },
+    .{
+        .flag = "--glm-mlx-engine",
+        .refusal = "--glm-mlx-engine is removed: GLM-5.3-Flash was retired in Sushi 2.0",
+    },
+    .{
+        .flag = "--qwen-mlx-engine",
+        .refusal = "--qwen-mlx-engine is removed: Sushi 2.0 serves models exclusively on Sushi Cooler (MLX serving engine removed)",
+    },
+    .{
+        .flag = "--ds41-mlx-engine",
+        .refusal = "--ds41-mlx-engine is removed: Sushi 2.0 serves models exclusively on Sushi Cooler (MLX serving engine removed)",
     },
 };
 
@@ -821,7 +849,7 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .missing_detail = "expected auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M or 16M",
         .bad_detail = "expected auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M or 16M",
         .help_synopsis = "--engram-cache-rows <rows>",
-        .help_desc = "Engram rows per table (auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M, 16M). Auto uses 1M on DeepSeek and Hy4 (Hy4 off below 48 GiB)",
+        .help_desc = "Engram rows per table (auto, off, 0, 256K, 512K, 1M, 2M, 4M, 8M, 16M). Auto uses 1M on DeepSeek",
         .apply = setEngramRows,
     },
     .{

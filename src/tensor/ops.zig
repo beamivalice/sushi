@@ -6,6 +6,8 @@ const metal = @import("../metal.zig");
 const core = @import("core.zig");
 const stock_reduce = @import("reduce.zig");
 const stock = @import("stock.zig");
+const unit_split = @import("../unit_split.zig");
+const cooler_call = @import("../cooler_call.zig");
 const spec = @import("metallib_spec.zig");
 
 const Tensor = core.Tensor;
@@ -518,6 +520,7 @@ fn exprInputs(comptime expr: []const u8) usize {
 /// Before the seal: the contiguous copy and every concatenate part count at each dtype a model's state holds. A restore
 /// that rolls a live state back copies whole tensors, and a sampled draft joins rows of a dtype no warm width reaches.
 pub fn makeCopiesAhead() Error!void {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_makeCopiesAhead", .{});
     inline for (.{ Dtype.bfloat16, Dtype.float16, Dtype.float32, Dtype.int32, Dtype.uint32, Dtype.uint8 }) |d| {
         _ = try elemKernel("copy", .{ .flat = 0 }, &.{d}, d);
         _ = try copyIntoKernel(d, d);
@@ -669,7 +672,7 @@ pub fn binary(comptime op: Binary, a: *Tensor, b: *Tensor) Error!*Tensor {
     return elementwise("bin_" ++ @tagName(op), 2, &.{ a, b }, if (compare) .bool_ else a.dtype, shape);
 }
 
-pub const Unary = enum { exp, log, abs, sigmoid, sqrt, rsqrt, square, floor, negative, erf, tanh, cos, sin, log1p, sign };
+pub const Unary = enum { exp, log, abs, sigmoid, sqrt, rsqrt, square, floor, negative, erf, tanh, cos, sin, log1p, sign, round };
 
 pub fn unary(comptime op: Unary, a: *Tensor) Error!*Tensor {
     if (op == .log and a.dtype != .float32 and a.dtype != .float16 and a.dtype != .bfloat16) return core.refusing("log of a non-float here: the seam casts it first", error.TensorDtype);
@@ -1243,6 +1246,44 @@ fn wholeOf(r: *Tensor, t: *const Tensor, keepdims: bool) Error!*Tensor {
     defer core.release(r);
     const ones_shape: [max_dims]c_int = @splat(1);
     return reshape(r, ones_shape[0..t.ndim]);
+}
+
+/// MLX's `sum` over every axis. Caller promotes `t` per MLX's sum dtype rule first.
+pub fn sumAll(t: *Tensor, keepdims: bool) Error!*Tensor {
+    if (t.size() == 0) {
+        const z = try zeros(&.{}, t.dtype);
+        return wholeOf(z, t, keepdims);
+    }
+    const flat = try reshape(t, &.{@intCast(t.size())});
+    defer core.release(flat);
+    return wholeOf(try reduce(.sum, flat, 0, false), t, keepdims);
+}
+
+/// MLX's `triu(t, k)`: zeros elements strictly below the `k`-th diagonal of the last two axes.
+pub fn triu(t: *Tensor, k: c_int) Error!*Tensor {
+    if (t.ndim < 2) return error.TensorShape;
+    const m = t.shape[t.ndim - 2];
+    const n = t.shape[t.ndim - 1];
+    if (t.size() == 0) return contiguousCopy(t);
+    if (k >= n) return zeros(t.dims(), t.dtype);
+    if (k <= 1 - m) return contiguousCopy(t);
+    const rows = arange(0, @floatFromInt(m), 1, .int32) catch return error.TensorShape;
+    defer core.release(rows);
+    const rows_2d = try reshape(rows, &.{ m, 1 });
+    defer core.release(rows_2d);
+    const cols = arange(0, @floatFromInt(n), 1, .int32) catch return error.TensorShape;
+    defer core.release(cols);
+    const cols_2d = try reshape(cols, &.{ 1, n });
+    defer core.release(cols_2d);
+    const k_t = try core.fromHost(std.mem.asBytes(&k), .int32, &.{});
+    defer core.release(k_t);
+    const bound = try binary(.add, rows_2d, k_t);
+    defer core.release(bound);
+    const mask = try binary(.greater_equal, cols_2d, bound);
+    defer core.release(mask);
+    const z = try zeros(&.{}, t.dtype);
+    defer core.release(z);
+    return where(mask, t, z);
 }
 
 /// MLX's `max` over every axis.

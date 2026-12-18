@@ -61,14 +61,14 @@ pub fn tpShardExchange() ?ShardExchange {
     const tp = @import("tp.zig");
     if (!@hasDecl(tp, "allGatherBytes")) return null;
     if (!tp.on() or !tp.configured()) return null;
-    return .{ .rank = tp.rank, .size = tp.size, .all_gather = gatherTpBytes };
+    return .{ .rank = tp.shared().rank, .size = tp.shared().size, .all_gather = gatherTpBytes };
 }
 
 fn gatherTpBytes(_: ?*anyopaque, gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
     const tp = @import("tp.zig");
     try tp.waitWorkerIdle();
     var gathered = try tp.allGatherBytes(gpa, local, max_peer_bytes);
-    if (gathered.size != tp.size) {
+    if (gathered.size != tp.shared().size) {
         gathered.deinit(gpa);
         return error.EngramShard;
     }
@@ -2293,10 +2293,6 @@ test "engram: Prefetch.sliceIds rejects overflowing slice extents" {
     try expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 0, &.{ .{ 0, std.math.maxInt(usize) }, .{ 0, 1 } }));
 }
 
-test "engram: TP shard reads, exchange, cache and cancellation" {
-    try @import("dsv41/dsv41_engram_tp_test.zig").run(writePatternShard);
-}
-
 test "engram: warm TP staging dequantizes to the same bytes as a table read" {
     try mlx.requireGpu();
     var cache = try RowCache.init(testing.allocator, 8, 256, 8);
@@ -2378,7 +2374,7 @@ fn writeFp8Fixture(io: std.Io, dir: std.Io.Dir, indexed: bool) !void {
 
 test "engram: the table is found by the index, or by the headers when there is none, and dequantizes as mxfp8" {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     for ([_]bool{ true, false }) |indexed| {
         var td = testing.tmpDir(.{});
@@ -2451,7 +2447,7 @@ fn patternByte(plane: u8, row: u64, col: u64) u8 {
     return @truncate(row *% 131 +% col *% 7 +% plane *% 91 +% (row >> 8));
 }
 
-fn writePatternShard(io: std.Io, dir: std.Io.Dir, rows: usize) !void {
+pub fn writePatternShard(io: std.Io, dir: std.Io.Dir, rows: usize) !void {
     var hdr_buf: [512]u8 = undefined;
     const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},64],\"data_offsets\":[0,{d}]}}," ++
         "\"layers.1.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},2],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 64, rows, rows * 64, rows * 66 });
@@ -2807,7 +2803,7 @@ test "engram: a prefetch hands each span's rows as a gather of the same ids woul
     var buf: [512]u8 = undefined;
     var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, 4, 64);
     defer t.close();
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     // 5 tokens, 2 layers, 2 columns: ids [(token * 2 + layer) * 2 + column]; spans of 2 leave a ragged last one.
     var ids: [5 * 2 * 2]u32 = undefined;
@@ -4136,10 +4132,10 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
     try testing.expect(!p_tiny.resident_scales);
     try testing.expectEqual(2 * RowCache.bytesFor(4096, 64, 2), p_tiny.totalBytes());
 
-    const saved_total = status.total_mem_override;
-    defer status.total_mem_override = saved_total;
+    const saved_total = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = saved_total;
     for ([_]u64{ 64, 96, 128, 192, 256, 512 }) |ram| {
-        status.total_mem_override = ram * GiB;
+        status.shared().total_mem_override = ram * GiB;
         try testing.expectEqual(base_rc_bytes, cacheBytes(dsv41_geo));
     }
 }
@@ -4971,8 +4967,8 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
 
     const saved_override = engram_store.engram_warm_override;
     defer engram_store.engram_warm_override = saved_override;
-    const saved_avail = status.available_mem_override;
-    defer status.available_mem_override = saved_avail;
+    const saved_avail = status.shared().available_mem_override;
+    defer status.shared().available_mem_override = saved_avail;
     const saved_hooks = engram_store.test_hooks;
     defer engram_store.test_hooks = saved_hooks;
 
@@ -4987,13 +4983,13 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
 
     // 1. Tight RAM: F_NOCACHE + pread + RowCache (never warms on a 256 GB full-resident host).
     engram_store.engram_warm_override = null;
-    status.available_mem_override = 20 * (@as(u64, 1) << 30);
+    status.shared().available_mem_override = 20 * (@as(u64, 1) << 30);
     {
         var t = try Table.open(testing.allocator, dir, layer1, 4, 64);
         defer t.close();
         const bytes = t.tableBytes();
         try testing.expectEqual(@as(u64, 4 * 64 + 4 * 2), bytes);
-        try testing.expect(!engram_store.pageCacheEligible(status.available_mem_override.?, bytes));
+        try testing.expect(!engram_store.pageCacheEligible(status.shared().available_mem_override.?, bytes));
         // Full-resident DS4.1 on 256 GB (~40 GiB free, ~20 GiB total Engram tables) also stays off page cache.
         try testing.expect(!engram_store.pageCacheEligible(40 * (@as(u64, 1) << 30), 20 * (@as(u64, 1) << 30)));
         try testing.expect(!t.page_cache);
@@ -5078,8 +5074,8 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
 
     // 4. enforcePageCacheHeadroom downgrades when planned expert slabs eat the headroom.
     engram_store.engram_warm_override = null;
-    status.available_mem_override = 128 * (@as(u64, 1) << 30);
-    try testing.expect(engram_store.pageCacheEligible(status.available_mem_override.?, total));
+    status.shared().available_mem_override = 128 * (@as(u64, 1) << 30);
+    try testing.expect(engram_store.pageCacheEligible(status.shared().available_mem_override.?, total));
     t.page_cache = true;
     t.enableMappedArm(testing.allocator);
     try testing.expect(t.isMapped());
@@ -5099,12 +5095,12 @@ test "engram Table.enforcePageCacheHeadroom deducts upcoming_bytes against ram_b
 
     const saved_override = engram_store.engram_warm_override;
     defer engram_store.engram_warm_override = saved_override;
-    const saved_avail = status.available_mem_override;
-    defer status.available_mem_override = saved_avail;
+    const saved_avail = status.shared().available_mem_override;
+    defer status.shared().available_mem_override = saved_avail;
 
     const gib: u64 = 1 << 30;
     engram_store.engram_warm_override = null;
-    status.available_mem_override = 200 * gib;
+    status.shared().available_mem_override = 200 * gib;
     var t = try Table.open(testing.allocator, dir, layer1, 4, 64);
     defer t.close();
 
@@ -5142,7 +5138,7 @@ test "engram Table.enforcePageCacheHeadroom deducts upcoming_bytes against ram_b
     try testing.expect(!t.isMapped());
 
     // When host avail is tighter than ram_bytes, upcoming deducts from host avail.
-    status.available_mem_override = 50 * gib;
+    status.shared().available_mem_override = 50 * gib;
     t.page_cache = true;
     t.enableMappedArm(testing.allocator);
     try testing.expect(t.isMapped());

@@ -136,7 +136,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
         xfm.config.loop.cd_omega = lp.cd_omega;
         xfm.config.loop.cd_ref = lp.cd_ref;
         xfm.config.loop.exit_cos = if (lp.earlyExitActive()) lp.early_exit_cos else loop_spec.default_exit_cos;
-        if (xfm.config.dsv41) |*c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
+        if (dsv_cfg.ofMut(&xfm.config)) |c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
     } else {
         xfm.config.loop.active = false;
         xfm.config.loop.depth = 1;
@@ -145,7 +145,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
         xfm.config.loop.exit_cos = loop_spec.default_exit_cos;
     }
     config.loop = xfm.config.loop;
-    if (config.dsv41) |*c| if (xfm.config.dsv41) |xc| {
+    if (dsv_cfg.ofMut(config)) |c| if (dsv_cfg.ofPtr(&xfm.config)) |xc| {
         c.setLoopStats(xc.loopExtraLayers(), xc.loopResidentBytes());
     };
 }
@@ -210,7 +210,7 @@ fn loadOptions(opts: kld.Options, floor: u64) kld.Options {
 }
 
 fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, model_dir: []const u8) !u64 {
-    const dc = cfg.dsv41.?;
+    const dc = dsv_cfg.of(cfg).?;
     // What the load's plan bills resident: the trunk, the Engram row caches and the MLX buffer pool. The DSpark stages
     // and the vision tower stay out of a kld load.
     const resident = try dsv_source.residentBytes(io, a, model_dir, @import("../cooler_side.zig").onEngine(cfg)) +| @import("dsv41_bill.zig").engramHostPlanForConfig(cfg).totalBytes() +| cfg.expertPoolBytes();
@@ -264,7 +264,7 @@ const Sizing = struct { budget: streaming_budget.SsdBudgetChoice, batch: u32 };
 /// The budget the batch is sized from (flag, setting, else the RAM default of `tier`, resolved as serve does) and the
 /// batch it buys. A RAM default too small for one window is refused by name: only the owner's flag can grant more.
 fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, opts: kld.Options, floor: u64, tier: ?streaming_budget.RamTier) !Sizing {
-    const dc = cfg.dsv41.?;
+    const dc = dsv_cfg.of(cfg).?;
     const asked = resolveEffectiveBudget(cfg, opts);
     var plan_cfg = cfg.*;
     if (asked.mode == .total_memory) plan_cfg.expert_memory_budget_tenths = asked.tenths;
@@ -972,7 +972,7 @@ const TinyLoaded = struct {
         var config = try model_parse.parseConfig(io, a, root);
         errdefer config.deinit(a);
         config.expert_streaming = true;
-        config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(&config.dsv41.?);
+        config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(dsv_cfg.ofPtr(&config).?);
         config.expert_source_dir = try a.dupe(u8, root);
         config.test_skip_warm = true;
         self.loaded = .{ .allocator = a, .io = io, .config = config, .tok = try @import("../text/tokenizer.zig").loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
@@ -1562,7 +1562,7 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     const dir = try dsv_test.fixtureDir();
     var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
-    const dc = cfg.dsv41.?;
+    const dc = dsv_cfg.of(&cfg).?;
     const floor = try captureFloor(io, a, &cfg, dir);
     const no_flag = kld.Options{ .model_dir = dir, .command = .capture, .layer_major = true, .no_template = true, .tokens = 1 };
 
@@ -1601,7 +1601,7 @@ test "deepseek_v41 layer-major capture: an explicit budget sizes the batch as be
     const dir = try dsv_test.fixtureDir();
     var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
-    const dc = cfg.dsv41.?;
+    const dc = dsv_cfg.of(&cfg).?;
     const floor = try captureFloor(io, a, &cfg, dir);
     var opts = kld.Options{ .model_dir = dir, .command = .capture, .layer_major = true, .no_template = true, .tokens = 1, .ssd_budget_bytes = 100 << 30 };
     for ([_]?streaming_budget.RamTier{ null, .gb96, .gb192 }) |tier| {
@@ -1941,9 +1941,7 @@ test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY
     const dsv41_model = @import("dsv41_model.zig");
     const dsv41_stream = @import("dsv41_stream.zig");
     const dir = try dsv_test.fixtureDir();
-    var metal: bool = false;
-    mlx.check(mlx.mlx_metal_is_available(&metal)) catch return error.SkipZigTest;
-    if (!metal) return error.SkipZigTest;
+    try mlx.requireGpu();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -1963,7 +1961,7 @@ test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY
 
     var config = try model_parse.parseConfig(io, allocator, dir);
     config.expert_streaming = true;
-    config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv41_stream.expertBytes(&config.dsv41.?);
+    config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv41_stream.expertBytes(dsv_cfg.ofPtr(&config).?);
     config.expert_source_dir = try allocator.dupe(u8, dir);
     var loaded = kld.Loaded{ .allocator = allocator, .io = io, .config = config, .tok = try tokenizer_mod.loadTokenizer(io, allocator, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
     defer loaded.config.deinit(allocator);
@@ -2014,7 +2012,7 @@ test "deepseek_v41 layer-major capture runs end to end and resumes on a Sushi Co
 
     var config = try model_parse.parseConfig(io, a, root);
     config.expert_streaming = true;
-    config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(&config.dsv41.?);
+    config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(dsv_cfg.ofPtr(&config).?);
     config.expert_source_dir = try a.dupe(u8, root);
     config.test_skip_warm = true;
     @import("../cooler_side.zig").forTest(&config, true);
@@ -2093,9 +2091,9 @@ test "dsv41 layer-major capture honors model-settings.json and preserves --memor
     defer a.free(ms_json);
     try tmp.dir.writeFile(io, .{ .sub_path = ".sushi/model-settings.json", .data = ms_json });
 
-    const saved_mem = status.total_mem_override;
-    defer status.total_mem_override = saved_mem;
-    status.total_mem_override = 512 * gib;
+    const saved_mem = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = saved_mem;
+    status.shared().total_mem_override = 512 * gib;
 
     var cfg_try = try model_parse.parseConfig(io, a, dir);
     defer cfg_try.deinit(a);

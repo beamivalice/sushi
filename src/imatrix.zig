@@ -28,12 +28,35 @@
 //! and nothing is allocated.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const safetensors = @import("safetensors.zig");
 const log = @import("log.zig");
-const calib = @import("kld_calib.zig");
 const offline = @import("arch/offline.zig");
 const expectError = @import("test_expect.zig").expectError;
+
+fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const got = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
+        if (got < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.CalibCaptureWriteFailed;
+        }
+        if (got == 0) return error.CalibCaptureWriteFailed;
+        done += @intCast(got);
+    }
+}
+
+fn hostBytes(a: std.mem.Allocator, s: mlx.mlx_stream, x: mlx.mlx_array) ![]u8 {
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
+    try mlx.check(mlx.mlx_array_eval(c));
+    const n = mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c);
+    const data: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.MlxArrayDataNull);
+    return a.dupe(u8, data[0..n]);
+}
 
 pub const ENV_VAR = "SUSHI_IMATRIX_OUT";
 
@@ -70,7 +93,13 @@ pub const Naming = struct {
     experts_infix: []const u8 = ".mlp.experts.",
 };
 
-pub var rows_request: ?usize = null;
+pub const SharedState = struct {
+    rows_request: ?usize = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "imatrix_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Absolute output path from the environment, or null when capture is off.
 pub fn envPath() ?[]const u8 {
@@ -177,13 +206,13 @@ pub const Collector = struct {
     /// `init` from the environment; null when capture is off or the model type
     /// has no expert-naming contract.
     pub fn forModel(allocator: std.mem.Allocator, s: mlx.mlx_stream, model_type: []const u8, num_layers: usize, experts: c_int) !?*Collector {
-        const path = envPath() orelse (if (rows_request != null) "" else return null);
+        const path = envPath() orelse (if (shared().rows_request != null) "" else return null);
         const naming = offline.imatrixNaming(model_type) orelse {
             log.warn("[imatrix] no expert naming contract for model_type {s}: capture off\n", .{model_type});
             return null;
         };
         const self = try init(allocator, s, path, num_layers, experts, naming);
-        if (rows_request) |layer| self.armRows(layer);
+        if (shared().rows_request) |layer| self.armRows(layer);
         log.info("[imatrix] expert activation capture armed: {s} ({s}, {d} layers, {d} experts)\n", .{ path, model_type, num_layers, experts });
         return self;
     }
@@ -426,7 +455,7 @@ pub const Collector = struct {
         }
         const owned_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(owned_name);
-        const bytes = try calib.hostBytes(self.allocator, self.s, arr);
+        const bytes = try hostBytes(self.allocator, self.s, arr);
         errdefer self.allocator.free(bytes);
         try entries.ensureUnusedCapacity(self.allocator, 1);
         entries.appendAssumeCapacity(.{
@@ -476,9 +505,9 @@ pub const Collector = struct {
         defer _ = std.c.close(fd);
         var len_buf: [8]u8 = undefined;
         std.mem.writeInt(u64, &len_buf, header.written().len, .little);
-        try calib.writeAll(fd, &len_buf);
-        try calib.writeAll(fd, header.written());
-        for (entries) |e| try calib.writeAll(fd, e.bytes);
+        try writeAll(fd, &len_buf);
+        try writeAll(fd, header.written());
+        for (entries) |e| try writeAll(fd, e.bytes);
     }
 
     const ParsedTensor = struct {
@@ -780,7 +809,7 @@ test "imatrix writes the converter's keys, shapes and layer-normalized values" {
     const bytes = try col.flush();
     try testing.expect(bytes > 0);
 
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var loaded = try safetensors.loadFile(alloc, io, out, cpu);
     defer loaded.deinit();
@@ -844,7 +873,7 @@ test "a bare layer prefix keys the same per-layer layout by the checkpoint's own
     try col.observeDown(2, acta, aida);
     try testing.expect(try col.flush() > 0);
 
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var loaded = try safetensors.loadFile(alloc, io, out, cpu);
     defer loaded.deinit();
@@ -891,7 +920,7 @@ test "imatrix records a dense linear's input rows under its source weight name" 
     try expectError(error.ImatrixLayerOutOfRange, col.observeLinear(.{ .o_proj = 3 }, xa));
     try testing.expect(try col.flush() > 0);
 
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var loaded = try safetensors.loadFile(alloc, io, out, cpu);
     defer loaded.deinit();
@@ -984,8 +1013,8 @@ test "rows captured out of order come back in the order asked, ids with their ro
 
 test "an encoder request arms the rows tap without the environment variable, and only for a known architecture" {
     const alloc = testing.allocator;
-    defer rows_request = null;
-    rows_request = 2;
+    defer shared().rows_request = null;
+    shared().rows_request = 2;
     if (offline.imatrixNaming("qwen4_exp") == null) return error.SkipZigTest;
     const col = (try Collector.forModel(alloc, mlx.gpuStream(), "qwen4_exp", 3, 4)) orelse return error.TestExpectedCollector;
     defer col.deinit();

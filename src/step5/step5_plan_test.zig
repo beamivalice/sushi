@@ -17,6 +17,7 @@ const step5_config = @import("step5_config.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
 const step5_model = @import("step5_model.zig");
 const step5_plan = @import("step5_plan.zig");
+const step5_state = @import("step5_state.zig");
 const step5_stq = @import("step5_stq.zig");
 const step5_held = @import("step5_held.zig");
 const fwd = @import("step5_forward.zig");
@@ -34,7 +35,7 @@ const Tiny = struct {
         var t: Tiny = .{
             .pack = model_weights.Weights.init(a),
             .config = undefined,
-            .cpu = mlx.mlx_default_cpu_stream_new(),
+            .cpu = mlx.engine.stream(),
         };
         errdefer _ = mlx.mlx_stream_free(t.cpu);
         errdefer t.pack.deinit();
@@ -82,10 +83,9 @@ fn fillPrompt(c: *const step5_config.Config, buf: []u32, seed: usize) void {
 test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distinguish quant, vision, resident, drop, and prefetch" {
     const own = try step5_config.parseText(step5_fixtures.config);
     const kv = kv_quant.KVQuantConfig.engine_default;
-    const base_cfg: model_mod.ModelConfig = .{
+    const base_cfg = (model_mod.ModelConfig{
         .model_type = "step5_vl",
         .vocab_size = own.vocab_size,
-        .step5 = own,
         .has_vision = true,
         .keeps_tower = true,
         .expert_streaming = true,
@@ -99,7 +99,7 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         .expert_quant_table = 0,
         .expert_resident = false,
         .drop_expert = 0,
-    };
+    }).withOwnConfig(own);
 
     const base_scope = arch.coolerPipelineScope(&base_cfg);
     const base_mark = arch.archWarmMarker(base_scope, &base_cfg, 4, kv, &.{ 80, 80 });
@@ -157,17 +157,17 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
     // vision_config.{mlp_inter, quant.{bits, group}}.
     {
         var c_mlp = base_cfg;
-        c_mlp.step5.?.vision_config.?.mlp_inter = 4096;
+        step5_config.ofMut(&c_mlp).?.vision_config.?.mlp_inter = 4096;
         try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c_mlp)));
         try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c_mlp, 4, kv, &.{ 80, 80 })));
 
         var c_vq = base_cfg;
-        c_vq.step5.?.vision_config.?.quant = .{ .bits = 8, .group = 64 };
+        step5_config.ofMut(&c_vq).?.vision_config.?.quant = .{ .bits = 8, .group = 64 };
         try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c_vq)));
         try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c_vq, 4, kv, &.{ 80, 80 })));
 
         var c_vq2 = c_vq;
-        c_vq2.step5.?.vision_config.?.quant = .{ .bits = 8, .group = 128 };
+        step5_config.ofMut(&c_vq2).?.vision_config.?.quant = .{ .bits = 8, .group = 128 };
         try testing.expect(!std.mem.eql(u8, &arch.coolerPipelineScope(&c_vq), &arch.coolerPipelineScope(&c_vq2)));
     }
 
@@ -359,7 +359,7 @@ test "step5 plan: image splice runs on wide arena, rejects OOB offset+count, and
     try mlx.requireGpu();
     const held = try step5_held.acquire(.bf16_openLight);
     const ld = held.ld;
-    const m = ld.xfm.arch_state.step5.model.?;
+    const m = step5_state.ofConst(ld.xfm).model.?;
     const es = ld.xfm.s;
     const h = m.config.hidden_size;
     const img_id = m.config.image_token_id;
@@ -602,13 +602,12 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
     const step5_bill = @import("step5_bill.zig");
     const step5_sched = @import("step5_sched.zig");
     const own = try step5_config.parseText(step5_fixtures.config);
-    var cfg: model_mod.ModelConfig = .{
+    var cfg = (model_mod.ModelConfig{
         .model_type = "step5_vl",
         .vocab_size = own.vocab_size,
-        .step5 = own,
         .expert_streaming = true,
         .expert_layout = .exl3_k4,
-    };
+    }).withOwnConfig(own);
 
     // 1. Streamed with multi-row working-set headroom: joined decode allowed up to joinedRowsCap.
     cfg.expert_resident = false;
@@ -702,7 +701,7 @@ test "step5 bill: visionEncodeArenaFloor and warmFloorChunkBytes bound the live 
     const bills_mlx = @import("../billing/legacy_mlx.zig");
     const step5_bill = @import("step5_bill.zig");
     const s = try step5_held.acquire(.bf16_vision);
-    const m = s.ld.xfm.arch_state.step5.model.?;
+    const m = step5_state.ofConst(s.ld.xfm).model.?;
     const p = m.plans.?;
     try testing.expect(s.ld.config.keeps_tower);
     try testing.expect(p.encode.scratch > 0);
@@ -1032,8 +1031,8 @@ test "R4P-06 step5_plan: runSyncCommitted on KV mismatch and ids.len > verify_ro
 test "R4P-09 step5_plan: envelopeKeyFor invalidates on expert_plan.pick_tolerance toggle" {
     const expert_stream = @import("../expert_stream.zig");
     const expert_plan = @import("../expert_plan.zig");
-    const saved_tol = expert_plan.pick_tolerance;
-    defer expert_plan.pick_tolerance = saved_tol;
+    const saved_tol = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = saved_tol;
 
     var m: step5_model.Model = undefined;
     m.config = .{};
@@ -1057,9 +1056,9 @@ test "R4P-09 step5_plan: envelopeKeyFor invalidates on expert_plan.pick_toleranc
     const mk: manifest.Key = .{ .scope = @splat('s'), .build = @splat('5') };
     const kv = kv_quant.KVQuantConfig.engine_default;
 
-    expert_plan.pick_tolerance = 0;
+    expert_plan.shared().pick_tolerance = 0;
     const k0 = step5_plan.envelopeKeyFor(mk, &m, 2048, null, kv, false, 0, 4, false);
-    expert_plan.pick_tolerance = 0.1;
+    expert_plan.shared().pick_tolerance = 0.1;
     const k1 = step5_plan.envelopeKeyFor(mk, &m, 2048, null, kv, false, 0, 4, false);
     try testing.expect(!std.mem.eql(u8, &k0, &k1));
 }
@@ -1309,4 +1308,87 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
     P.dropLatchedErrorUnless(false);
     try testing.expect(!P.errorPending());
     try testing.expect(!mlx.errorPending());
+}
+
+test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId with parity and eliminates duplicate embed PSOs" {
+    const exl3 = @import("sushi_exl3");
+    const step5_embed = @import("step5_embed.zig");
+    const step5_metallib = @import("metallib.zig");
+
+    // Live Drift #1: Step-5 shares `exl3.stq_embed.Gather` and has zero duplicate `step5_embed_*` PSOs.
+    try testing.expect(step5_embed.Gather == exl3.stq_embed.Gather);
+    try testing.expect(std.mem.indexOf(u8, step5_embed.ROW_FROM_ID_SOURCE, "metal::popcount") != null);
+    for (step5_metallib.specs) |sp| {
+        try testing.expect(!std.mem.startsWith(u8, sp.name, "step5_embed_"));
+    }
+
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+    const was = mlx.engine.isEnabled();
+    defer test_support.restoreEngine(was);
+    mlx.engine.enabled = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    const es = mlx.gpuStream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x57e5e4b);
+    const dim: usize = 256;
+    const vocab: usize = 512;
+    const tb = try exl3.trunk.TestBank.init(arena.allocator(), prng.random(), dim, vocab, 64);
+    const tensors = try tb.tensors();
+    defer for (tensors) |arr| {
+        _ = mlx.mlx_array_free(arr);
+    };
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const w = try o.reshape(tensors[0], &.{ 1, @intCast(dim / 16), @intCast(vocab / 16), 64 });
+    const suh = try o.reshape(tensors[1], &.{ 1, @intCast(dim) });
+    const svh = try o.reshape(tensors[2], &.{ 1, @intCast(vocab) });
+    const dec = exl3.format.Decode.tabled(.spec1, .w15);
+    const bank: step5_stq.Bank = .{ .w = w, .suh = suh, .svh = svh, .dec = dec };
+
+    var host = try step5_stq.EmbedGather.of(a, bank);
+    defer host.deinit(a);
+    const gpu: step5_embed.Gather = .{ .bank = bank };
+
+    const ids = [_]u32{ 0, 1, 63, 127, 128, 129, 255, 384, 511 };
+    const host_out = try a.alloc(f32, ids.len * dim);
+    defer a.free(host_out);
+    try host.rows(a, &ids, host_out);
+
+    const gpu_rows_arr = try o.own(try gpu.rows(a, es, &ids));
+    const gpu_rows = (try api.data(f32, gpu_rows_arr))[0 .. ids.len * dim];
+    try testing.expectEqualSlices(u32, @ptrCast(host_out), @ptrCast(gpu_rows));
+
+    for (ids, 0..) |tid, idx| {
+        var ro: Ops = .{ .s = es };
+        defer ro.deinit();
+        const id_arr = if (idx % 2 == 0)
+            try ro.own(try mlx.newData(&[_]u32{tid}, &.{1}, .uint32))
+        else
+            try ro.own(try mlx.newData(&[_]i32{@intCast(tid)}, &.{1}, .int32));
+        const got_arr = try ro.own(try gpu.rowFromId(es, id_arr));
+        const got = (try api.data(f32, got_arr))[0..dim];
+        const want = host_out[idx * dim ..][0..dim];
+        var max_diff: f32 = 0;
+        for (want, got) |wv, gv| {
+            const d = @abs(wv - gv);
+            if (d > max_diff) max_diff = d;
+        }
+        try testing.expect(max_diff < 1e-4);
+    }
+
+    const bad_suh_f32 = try o.zeros(&.{ 1, @intCast(dim) }, .float32);
+    const bad_gpu: step5_embed.Gather = .{ .bank = .{ .w = w, .suh = bad_suh_f32, .svh = svh, .dec = dec } };
+    try testing.expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
+    try testing.expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
 }

@@ -4,6 +4,7 @@
 //! Tier-1 leaf of the `src/dsv41/` model split: imports Tier-0 (`dsv41_weights.zig`) and existing leaves;
 //! never imports peer `dsv41_moe.zig`, `dsv41_model.zig`, Tier-3 orchestrators, or upper modules.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../mlx.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
@@ -51,12 +52,18 @@ fn scratch(comptime T: type, allocator: std.mem.Allocator, local: []T, n: usize)
 const INDEX_TILE: usize = 4096;
 /// Keys one pass of a wide span's streamed top-k scores (`indexStream`).
 pub const INDEX_STREAM_TILE: usize = @intCast(cfg_mod.index_stream_tile);
-/// Tests: the spans whose index top-k streamed.
-var index_streams: std.atomic.Value(usize) = .init(0);
+pub const SharedState = struct {
+    index_streams: std.atomic.Value(usize) = .init(0),
+    attn_full_span_override: ?bool = null,
+};
+pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_mla_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Index top-ks streamed over key tiles since the process began.
 pub fn indexStreams() usize {
-    return index_streams.load(.monotonic);
+    return shared().index_streams.load(.monotonic);
 }
 
 /// The smallest tile `indexStream` takes on keys of `act` with config `cfg`: whole key tiles of the kernel and whole candidate blocks.
@@ -112,7 +119,7 @@ pub const AttnCtx = struct {
     }
 
     pub fn activePassFixed(self: AttnCtx) ?*store_mod.PassFixed {
-        if (plan_api.session.mode == .wide) return null;
+        if (plan_api.current().mode == .wide) return null;
         return self.pass_fixed;
     }
 
@@ -187,7 +194,7 @@ fn appendCompRow(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, ls: *store_mod
                 if (n == 0) return;
                 const p = try qat_mod.packFp4(sc, try sc.astype(rot, rows.dtype), pk.mode, pk.group);
                 const ord = dsv41_offload.kvSourceOrdinal(ctx.cfg, li) orelse return error.Dsv41OffloadInvalidLayer;
-                const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
+                const slot: u8 = if (plan_api.current().mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
                 try rt.appendComp(sc, slot, ord, p.codes, p.scales, rows.used);
                 rows.used += n;
                 return;
@@ -602,7 +609,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
         var local_picked: A = undefined;
         const wide_nax = indexWideNaxOn(sc, ctx, rows, Ls, q);
         if (streamsIndex(sc, ctx, Ls, tail_nb)) {
-            _ = index_streams.fetchAdd(1, .monotonic);
+            _ = shared().index_streams.fetchAdd(1, .monotonic);
             const raw_idx = try indexStreamWindowed(sc, rows, key_lo, tail_nb, q, wts, wscale, p0_eff, r, tail_kk, ctx.index_stream_tile, row_lo_local, wide_nax);
             local_picked = try sc.where(try sc.lt(raw_idx, lens_eff), raw_idx, try sc.i(-1));
         } else {
@@ -665,7 +672,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             try kernels.indexScoresGather(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs);
         idx = try kernels.candidateKeys(sc, try w_mod.topkRows(sc, ctx.fused, scores, kk), cand.*, bs);
     } else if (streamsIndex(sc, ctx, Ls, nb)) {
-        _ = index_streams.fetchAdd(1, .monotonic);
+        _ = shared().index_streams.fetchAdd(1, .monotonic);
         const kb = if (is_source and (nb + bs - 1) / bs > c.cand_blocks) c.cand_blocks else 0;
         const ids_only = kb > 0 and rows.pack != null and ctx.trace == null and (c.cand_blocks -| 1) * bs >= c.index_topk and
             ((wide_nax and nb > (3 * kb * bs) / 2) or (nb > 2 * kb * bs and indexNaxOn(ctx, rows.pack.?, q, nb, true)));
@@ -881,7 +888,7 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
         const pk = comp.pack.?;
         const p: Picks = if (off_rt) |rt| blk_rt: {
             const ord = dsv41_offload.kvSourceOrdinal(c, src) orelse return error.Dsv41OffloadInvalidLayer;
-            const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
+            const slot: u8 = if (plan_api.current().mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
             const u = try rt.unpackPicks(sc, slot, ord, try sc.astype(sh.topk[si], .int32), clen, pk.mode, pk.group, comp.dtype, (b - a) > NARROW_ROWS);
             break :blk_rt .{ .topk = u.ids, .comp_rows = u.rows };
         } else try packedPicksWithNc(sc, comp, sh.topk[si], clen, false);
@@ -972,7 +979,7 @@ fn spIndexAuto(p0: usize) ?SpRows {
     if (!tp.on() or !spIndexAutoMode()) return null;
     const size = tp.effSize();
     if (size < 2 or p0 < sp_index_auto_p0) return null;
-    return .{ .rank = tp.rank, .size = size };
+    return .{ .rank = tp.shared().rank, .size = size };
 }
 
 /// Whether this layer's index picks run on row shards (`SUSHI_DSV41_TP_SP_INDEXER`, or auto mode past
@@ -1212,7 +1219,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                 // The span's picks are made once over [a, b), then sliced per sub-tile below.
                 try ensureSpanTopk(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, null, sp_picked);
                 const ord = dsv41_offload.kvSourceOrdinal(c, src) orelse return error.Dsv41OffloadInvalidLayer;
-                const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
+                const slot: u8 = if (plan_api.current().mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
                 const ratio = sh.topk_ratio[si];
                 var local_heads: [16]A = undefined;
                 const sub_heads = try scratch(A, sc.a, &local_heads, if (write_grouped) 0 else (Ls + sub_span - 1) / sub_span);
@@ -1311,11 +1318,10 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
 }
 
 /// Kill switch for one `attnFused` launch over a whole chunk (`SUSHI_DSV41_ATTN_FULL_SPAN=0` launches per span).
-pub var attn_full_span_override: ?bool = null;
 var attn_full_span_cache: std.atomic.Value(u8) = .init(0);
 
 pub fn attnFullSpanOn() bool {
-    if (attn_full_span_override) |v| return v;
+    if (shared().attn_full_span_override) |v| return v;
     const cached = attn_full_span_cache.load(.monotonic);
     if (cached != 0) return cached == 2;
     const on = blk: {
@@ -1507,7 +1513,7 @@ fn attentionDecodeFused(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p
     if (ly.comp != null and sh.floor == null) try compress(sc, ctx, st, li, h, p0, none, sh, null);
     if (!qr_ring.in_place) ls.win.replace(sc.out(next_ring));
     const picks = try compressedPicks(sc, ctx, st, li, h, qr, p0, 0, L, sh, 0, false, null, false);
-    if (w_mod.width_probe) |t| {
+    if (w_mod.shared().width_probe) |t| {
         try t.put("a_q_{d}", .{li}, q);
         if (picks.topk.ctx != null) try t.put("a_topk_{d}", .{li}, picks.topk);
     }
@@ -1531,10 +1537,10 @@ fn attentionDecodeFused(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p
         .split = &rode_split,
         .apart = ctx.attn_apart,
         .nax = ctx.attn_nax,
-        .groups = if (ctx.tap == null and ctx.trace == null and w_mod.width_probe == null and c.heads % c.o_groups == 0) c.o_groups else 0,
+        .groups = if (ctx.tap == null and ctx.trace == null and w_mod.shared().width_probe == null and c.heads % c.o_groups == 0) c.o_groups else 0,
         .grouped = &grouped,
     });
-    if (w_mod.width_probe) |t| try t.put("a_o_{d}", .{li}, o);
+    if (w_mod.shared().width_probe) |t| try t.put("a_o_{d}", .{li}, o);
     return try decodeOut(sc, ctx, li, .{ .o = o, .grouped = grouped, .split = rode_split }, ride);
 }
 
@@ -1562,7 +1568,7 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
     else
         try kernels.attnDecode(sc, decode_args);
     if (ctx.prof(L)) |p| try p.mark(.core, &.{o});
-    if (w_mod.width_probe) |t| try t.put("a_o_{d}", .{li}, o);
+    if (w_mod.shared().width_probe) |t| try t.put("a_o_{d}", .{li}, o);
     return .{ .o = o, .grouped = grouped, .split = rode_split };
 }
 
@@ -1632,7 +1638,7 @@ fn prepareHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize,
     // non-owner layers: beats per-head in-register FP4 unpacking at 4k+ contexts where K=2048 picks repeat 256x.
     const picks = try compressedPicks(sc, ctx, st, li, h, qr, p0, 0, L, sh, 0, false, pre.idx, false);
     if (pf) |p| try p.mark(.indexer, &.{ ls.win.buf.array, if (picks.store) |st_c| st_c.buf.array else picks.comp_rows, picks.topk });
-    if (w_mod.width_probe) |t| {
+    if (w_mod.shared().width_probe) |t| {
         try t.put("a_q_{d}", .{li}, q);
         if (picks.topk.ctx != null) try t.put("a_topk_{d}", .{li}, picks.topk);
     }
@@ -1658,7 +1664,7 @@ fn prepareHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize,
         .mixes = if (z) |zz| .{ .z = zz, .hc = c.hc_mult, .iters = c.hc_iters, .eps = try kernels.hcEps(sc, c.eps, c.hc_eps) } else null,
         .apart = ctx.attn_apart,
         .nax = ctx.attn_nax,
-        .groups = if (ctx.tap == null and ctx.trace == null and w_mod.width_probe == null and c.heads % c.o_groups == 0) c.o_groups else 0,
+        .groups = if (ctx.tap == null and ctx.trace == null and w_mod.shared().width_probe == null and c.heads % c.o_groups == 0) c.o_groups else 0,
     };
 }
 
@@ -1669,7 +1675,7 @@ fn decodeOut(sc: *Scope, ctx: AttnCtx, li: usize, dh: DecodeHeads, ride: ?RideSp
     if (ride) |rs| if (dh.split) |sp| {
         rs.out.* = .{ .pre = sp.pre, .post = sp.post, .comb = sp.comb };
     };
-    if (ride) |rs| if (rs.out.*) |sp| if (!tp.on() and ly.wo_b.stq != null and ctx.trace == null and w_mod.width_probe == null) {
+    if (ride) |rs| if (rs.out.*) |sp| if (!tp.on() and ly.wo_b.stq != null and ctx.trace == null and w_mod.shared().width_probe == null) {
         var req: ExpandReq = .{ .e = .{ .x = rs.x, .post = sp.post, .comb = sp.comb } };
         const y = if (dh.grouped) try attnOutGrouped(sc, ctx, li, ly, dh.o, &req) else try attnOut(sc, ctx, li, ly, dh.o, ctx.qat_on, &req);
         rs.expanded.* = req.done;
@@ -1687,7 +1693,7 @@ pub const AttnSeg = struct { st: *State, p0: usize, sh: *Shared, span: usize, ro
 /// request's rows are not decode rows, or a probe or the profile reads the layer per request.
 fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const AttnSeg, ride: ?RideSplit) !?A {
     const L = dim(h, 0);
-    if (ctx.prof(L) != null or ctx.tap != null or ctx.trace != null or w_mod.width_probe != null) return null;
+    if (ctx.prof(L) != null or ctx.tap != null or ctx.trace != null or w_mod.shared().width_probe != null) return null;
     const c = ctx.cfg;
     for (segs) |sg| if (!decodeAttnFits(sc, ctx, sg.st, li, sg.rows, effWindow(c, sg.sh))) return null;
     const ly = &ctx.layers[li];
@@ -1964,7 +1970,7 @@ fn suhFirstTwoRowsEqual(s: S, suh: A, in_dim: c_int) !bool {
 fn attnInWideShared(sc: *Scope, ly: *const Layer, h: A) !?[2]A {
     const sh = ly.in_shared orelse return null;
     if (sh.count < 2 or sh.p.columns != null) return null;
-    if (exl3.linear.force_arm != null or sc.rows.thru_bf16 or sc.rows.out_f32) return null;
+    if (exl3.linear.isForceArmSet() or sc.rows.thru_bf16 or sc.rows.out_f32) return null;
     const qa = ly.wq_a.stq orelse return null;
     const kv = ly.wkv.stq orelse return null;
     if (!std.meta.eql(qa.dec, kv.dec)) return null;
@@ -2296,8 +2302,8 @@ fn attnOut(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, o: A, rounded:
 fn woaApply(sc: *Scope, ly: *const Layer, obg: A) !A {
     if (ly.wo_a.stq) |q| return q.applyGrouped(sc, obg);
     if (ly.wo_a.s.ctx == null) return sc.matmul(obg, try sc.transpose(ly.wo_a.w, &.{ 0, 2, 1 }));
-    if (w_mod.exact_matmul) return sc.matmul(obg, try sc.transpose(try w_mod.dequant(sc, ly.wo_a.w, ly.wo_a.s, 8, "mxfp8", mlx.mlx_array_dtype(obg)), &.{ 0, 2, 1 }));
-    if (sc.prefill_int8 and !w_mod.exact_matmul and !@import("../fp8_block.zig").reference_route and dim(obg, 2) >= 1024) {
+    if (w_mod.shared().exact_matmul) return sc.matmul(obg, try sc.transpose(try w_mod.dequant(sc, ly.wo_a.w, ly.wo_a.s, 8, "mxfp8", mlx.mlx_array_dtype(obg)), &.{ 0, 2, 1 }));
+    if (sc.prefill_int8 and !w_mod.shared().exact_matmul and !@import("../fp8_block.zig").shared().reference_route and dim(obg, 2) >= 1024) {
         if (try @import("../fp8_int8_nax.zig").matmulMxfp8(sc.s, obg, ly.wo_a.w, ly.wo_a.s)) |out| {
             return sc.keep(out);
         }
@@ -3042,7 +3048,7 @@ fn tryHoistFp4Comp(
 
 test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and comp_ref.buf is unallocated" {
     const testing = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const gpa = testing.allocator;
 

@@ -11,6 +11,7 @@
 //! MLX-free and arch-free: the host tier links it.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 
 /// One flush `pwrite`/`pwritev` never exceeds this (plan §2.4.2: 1 MiB writes hit P99 > 3.7 ms on AP1024R).
 pub const max_pwrite_bytes: usize = 256 * 1024;
@@ -102,11 +103,11 @@ pub const Governor = struct {
     }
 };
 
-var global_governor: Governor = .{};
+pub const global_governor_cell = shared_cell.Shared(Governor, "ssd_io_governor", .{});
 
 /// The process-wide governor.
 pub fn global() *Governor {
-    return &global_governor;
+    return global_governor_cell.get();
 }
 
 test "governor: pwrite yields to P0 reads and expert reads, and resumes when both end" {

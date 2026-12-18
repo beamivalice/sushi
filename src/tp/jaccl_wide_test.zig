@@ -1097,8 +1097,8 @@ pub fn runWideTeardownAndSizingInvariants() !void {
 
     // 2. Clean wide buffer & MR teardown invariant (0 release_failures, 0 pinned_bytes, 0 allocator leaks,
     // including partial OOM rollback during lazy `ensureWideBuffers`).
-    const pinned_before = jaccl.pinned_bytes.load(.monotonic);
-    const refused_before = jaccl.release_failures.load(.monotonic);
+    const pinned_before = jaccl.shared().pinned_bytes.load(.monotonic);
+    const refused_before = jaccl.shared().release_failures.load(.monotonic);
 
     // Construct a synthetic 4-rank MeshGroup with 0-device Connections (pd == null, so SharedBuffer.init allocates
     // page-aligned backing without hitting librdma.dylib) and exercise lazy init + full teardown + OOM rollback.
@@ -1184,8 +1184,8 @@ pub fn runWideTeardownAndSizingInvariants() !void {
         }
     }
 
-    try t.expectEqual(pinned_before, jaccl.pinned_bytes.load(.monotonic));
-    try t.expectEqual(refused_before, jaccl.release_failures.load(.monotonic));
+    try t.expectEqual(pinned_before, jaccl.shared().pinned_bytes.load(.monotonic));
+    try t.expectEqual(refused_before, jaccl.shared().release_failures.load(.monotonic));
 
     // 3. Two-rank allGatherBytesWith readiness vote: 1-rank oversize rejection, output OOM, and
     //    lazy wide-buffer setup failure all wake the healthy peer immediately without entering

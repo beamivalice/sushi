@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const utf8_seq = @import("utf8_seq.zig");
 const reply_tags = @import("../reply_tags.zig");
 const expectError = @import("../test_expect.zig").expectError;
+const reply_lead = @import("tag_lead.zig");
 
 /// `{f}` writes `s` quoted and escaped; invalid UTF-8 sequences become U+FFFD and
 /// every control byte < 0x20 is escaped.
@@ -198,11 +199,11 @@ pub fn writeGenerated(
     allocator: std.mem.Allocator,
     generated: []const u8,
 ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-    if (!reply_tags.hasLead(generated)) return write(w, generated);
+    if (!reply_lead.hasLead(generated)) return write(w, generated);
     var stack_buf: [512]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
     const scratch = bfa.allocator();
-    const bare = (try reply_tags.withoutLead(scratch, generated)).?;
+    const bare = (try reply_lead.withoutLead(scratch, generated)).?;
     defer scratch.free(bare);
     try write(w, bare);
 }
@@ -211,7 +212,7 @@ pub fn writeGenerated(
 /// (`reply_tags.withoutLead`), sanitizes ill-formed UTF-8 (one U+FFFD per invalid sequence),
 /// and escapes quotes, backslashes, and control bytes < 0x20.
 pub fn jsonEscape(allocator: std.mem.Allocator, generated: []const u8) std.mem.Allocator.Error![]const u8 {
-    const bare = try reply_tags.withoutLead(allocator, generated);
+    const bare = try reply_lead.withoutLead(allocator, generated);
     defer if (bare) |b| allocator.free(b);
     const src = bare orelse generated;
     var out: std.Io.Writer.Allocating = try .initCapacity(allocator, std.math.add(usize, src.len, 2) catch return error.OutOfMemory);
@@ -883,7 +884,7 @@ test "json text: vectorized write matches scalar reference on unbuffered / 1-byt
 
 test "writeGenerated matches jsonEscape bit-for-bit with zero heap allocations on normal and small lead-bearing tokens" {
     const a = testing.allocator;
-    const lead = reply_tags.Reading.token.lead();
+    const lead = reply_lead.leadBytes();
 
     // Small lead-bearing input (< 512 B) and large lead-bearing input (> 512 B fallback).
     const with_small_lead = try std.fmt.allocPrint(a, "hi \"q\"\\b\n\x01é{s}<think>ok", .{lead});

@@ -3,16 +3,16 @@
 . "$(dirname "$0")/private_cache.sh"
 # test_serving_deps.sh — the served binary's runtime dependency and refusal contract.
 #
-# This engine serves mimo_v2 / qwen4_exp / EXL3 on our self-built MLX, and
-# nothing else. A stray `linkSystemLibrary(...)` re-links silently and can make
-# the binary unlaunchable without a staged dylib no served path ever calls.
+# Sushi 2.0 serves on Sushi Cooler (pure Zig + Metal, zero MLX, zero libc++).
+# A stray `linkSystemLibrary(...)` re-links silently and can make the binary
+# unlaunchable without a staged dylib no served path ever calls.
 #
 # Checks:
 #   1. zig-out/bin/sushi exists (build it first)
-#   2. otool -L lists no non-system dylib beyond the staged MLX (zero libwebp/libsharpyuv/Homebrew)
-#   3. the staged MLX is still linked (the contract is "no stray deps", not "no deps")
-#   4. an unknown flag is REJECTED BY NAME, never silently eaten — a script that
-#      passes one must fail loudly, not serve under different settings (the
+#   2. otool -L lists no non-system dylib (zero libwebp/libsharpyuv/Homebrew)
+#   3. zero libmlx, libmlxc, or libc++ linkage in sushi (and bento/sushibar if built)
+#   4. an unknown or removed flag is REJECTED BY NAME, never silently eaten — a script
+#      that passes one must fail loudly, not serve under different settings (the
 #      flag-eater rule, docs/server-lifecycle.md)
 #   5. a checkpoint in an unsupported file format is refused by name before load
 #
@@ -42,11 +42,11 @@ echo "== linked libraries =="
 LINKED=$(otool -L "$BIN" | tail -n +2)
 echo "$LINKED" | sed 's/^/    /'
 
-STRAY=$(echo "$LINKED" | awk '{print $1}' | grep -v -E '^(/System/|/usr/lib/)' | grep -v -E '/libmlxc\.dylib$')
+STRAY=$(echo "$LINKED" | awk '{print $1}' | grep -v -E '^(/System/|/usr/lib/)')
 if [ -n "$STRAY" ]; then
   fail "unexpected non-system dylib(s): $(echo "$STRAY" | tr '\n' ' ')"
 else
-  ok "no non-system dylib beyond libmlxc"
+  ok "no non-system dylib linked"
 fi
 
 if echo "$LINKED" | grep -qiE 'libwebp|libsharpyuv|/opt/homebrew/'; then
@@ -61,11 +61,22 @@ else
   ok "libIOReport is not linked (bound at run time)"
 fi
 
-if echo "$LINKED" | grep -q "libmlxc"; then
-  ok "libmlxc still linked (self-built MLX)"
+if echo "$LINKED" | grep -qiE "libmlx|libmlxc|libc\+\+"; then
+  fail "disallowed MLX or libc++ dylib linked into $BIN:"$'\n'"$(echo "$LINKED" | grep -iE 'libmlx|libmlxc|libc\+\+')"
 else
-  fail "libmlxc missing — the served path needs the staged MLX"
+  ok "zero libmlx, libmlxc, and libc++ linkage in $BIN"
 fi
+
+for extra_bin in zig-out/bin/bento zig-out/bin/sushibar; do
+  if [ -x "$extra_bin" ]; then
+    EXTRA_LINKED=$(otool -L "$extra_bin" | tail -n +2)
+    if echo "$EXTRA_LINKED" | grep -qiE "libmlx|libmlxc|libc\+\+"; then
+      fail "disallowed MLX or libc++ dylib linked into $extra_bin"
+    else
+      ok "zero libmlx, libmlxc, and libc++ linkage in $extra_bin"
+    fi
+  fi
+done
 
 echo "== unknown flags rejected by name =="
 check_flag() {
@@ -81,6 +92,8 @@ check_flag() {
   fi
 }
 check_flag --no-such-flag 8
+check_flag --qwen-mlx-engine
+check_flag --ds41-mlx-engine
 # Full table of removed launch flags is tested in-process in src/cli_flags.zig (`tryParseLaunchArgs`).
 
 echo "== unsupported checkpoint format refused by name =="

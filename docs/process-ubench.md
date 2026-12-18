@@ -63,7 +63,7 @@ A `--contended` number is a smoke, never a recorded baseline.
   reference arm, opts, and a body.
 - The body calls `run.interleave(label, ctx, f)` per rung, then `run.metric` / `run.invalid`. Chains of dependent calls
   come from `src/exl3_ubench/bench_util.zig`, so launch latency counts as it does in a forward.
-- Bench files (`src/ubench_shared.zig`, `src/exl3_ubench/ubench.zig`, `src/encoder/ubench.zig`, and every arch's `r.benches` files; `ubench_report.zig` keeps host tests) hold no `test` block: the build
+- Bench files (`src/ubench_shared.zig`, `src/exl3_ubench/ubench.zig`, `src/bento/ubench.zig`, and every arch's `r.benches` files; `ubench_report.zig` keeps host tests) hold no `test` block: the build
   refuses one. A bench's correctness half (bytes against an oracle) stays a test beside the code.
 - Knobs are flags (`--opt`), never env vars.
 

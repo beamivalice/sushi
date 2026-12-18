@@ -1,4 +1,4 @@
-//! The web page's Available list. `GET /v1/downloads` lists the published Sushi packs (the `cli.aliases` table plus
+//! The web page's Available list. `GET /v1/downloads` lists the published Sushi packs (the `cli.aliases()` table plus
 //! the org's public repos Hugging Face lists) with size, fit for this Mac's RAM and whether each is on disk, beside
 //! the download queue; `POST /v1/downloads` queues a pack, `POST /v1/downloads/cancel` stops or unqueues one.
 //! Downloads run one at a time through `cli.pullRepo` on a thread this module owns, never the inference thread and
@@ -27,6 +27,12 @@ const ModelRegistry = @import("model_registry.zig").ModelRegistry;
 
 const Allocator = std.mem.Allocator;
 const Phase = dp.Phase;
+
+comptime {
+    std.debug.assert(dp.default_connections == model_settings.default_download_connections);
+    std.debug.assert(dp.min_connections == model_settings.min_download_connections);
+    std.debug.assert(dp.max_connections == model_settings.max_download_connections);
+}
 
 const Job = struct {
     allocator: Allocator,
@@ -160,7 +166,7 @@ const offline_retry_ms: i64 = 60 * 1000;
 /// `updates`, each installed pack's update is looked up too.
 fn buildCatalog(arena: Allocator, io: std.Io, rs: []const []const u8, updates: bool) struct { entries: []Entry, state: CatalogState } {
     var repos = std.ArrayList([]const u8).empty;
-    for (cli.aliases) |a| repos.append(arena, a.repo) catch {};
+    for (cli.aliases()) |a| repos.append(arena, a.repo) catch {};
     const listed = cli.fetchOrgPacks(arena, io);
     if (listed) |ids| for (ids) |id| {
         if (cli.aliasForRepo(id) == null) repos.append(arena, id) catch {};
@@ -180,7 +186,7 @@ fn buildCatalog(arena: Allocator, io: std.Io, rs: []const []const u8, updates: b
             .offline => {},
         }
         if (!offline and updates) if (installedPath(arena, io, rs, repo)) |path| {
-            switch (pack_update.checkPack(arena, io, &cli.known_packs, path)) {
+            switch (pack_update.checkPack(arena, io, cli.knownPacks(), path)) {
                 .available => |u| e.update = u,
                 else => {},
             }
@@ -400,7 +406,8 @@ pub fn forgetFinishedJobFor(io: std.Io, folder: *const FolderId) void {
 /// nor can any folder `pack_state` says is not loadable (a stopped or failed pull's, a sealed file since replaced). A
 /// job's folder is derived from its `dest` at the check too, so neither side keeps an identity from before a
 /// rename or a relink.
-pub fn loadGate(io: std.Io, buf: []u8, folder: *const FolderId) ?[]const u8 {
+pub fn loadGate(io_in: std.Io, buf: []u8, folder: *const FolderId) ?[]const u8 {
+    const io = io_util.local(io_in);
     {
         lock();
         defer unlock();
@@ -814,8 +821,8 @@ fn render(allocator: Allocator, io: std.Io) ![]u8 {
                 .update = if (e.update) |u| @as(?pack_update.Available, .{ .local = try arena.dupe(u8, u.local), .latest = try arena.dupe(u8, u.latest), .command = "" }) else null,
             };
         } else {
-            entries = try arena.alloc(Entry, cli.aliases.len);
-            for (cli.aliases, entries) |a, *c| c.* = .{ .repo = a.repo, .size = null };
+            entries = try arena.alloc(Entry, cli.aliases().len);
+            for (cli.aliases(), entries) |a, *c| c.* = .{ .repo = a.repo, .size = null };
         }
         for (jobs.items) |j| if (j.phase.active()) try active.append(arena, try arena.dupe(u8, j.repo));
     }
@@ -1233,7 +1240,7 @@ test "downloads: a download of a pack whose flat-layout update stopped fills the
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
-    const repo = cli.aliases[0].repo;
+    const repo = cli.aliases()[0].repo;
     const base = repo[std.mem.indexOfScalar(u8, repo, '/').? + 1 ..];
     try md.writePackStub(io, tmp.dir, base);
     var sb: [512]u8 = undefined;
@@ -1277,7 +1284,7 @@ const FolderFixture = struct {
         const io = testing.io;
         const md = @import("model_discovery.zig");
         self.tmp = testing.tmpDir(.{ .iterate = true });
-        const repo = cli.aliases[0].repo;
+        const repo = cli.aliases()[0].repo;
         try md.writePackStub(io, self.tmp.dir, repo);
         var sb: [256]u8 = undefined;
         try self.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sb, "{s}/model.safetensors", .{repo}), .data = "0123456789" });
@@ -1305,7 +1312,7 @@ const FolderFixture = struct {
         _ = self;
         var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
         var roots_buf: [9][]const u8 = undefined;
-        return installedPath(arena, testing.io, roots(&roots_buf, destRoot(&dest_buf, testing.io, server_state.global_registry).path, server_state.global_registry), cli.aliases[0].repo) orelse error.PackNotInstalled;
+        return installedPath(arena, testing.io, roots(&roots_buf, destRoot(&dest_buf, testing.io, server_state.global_registry).path, server_state.global_registry), cli.aliases()[0].repo) orelse error.PackNotInstalled;
     }
 };
 
@@ -1313,7 +1320,7 @@ test "downloads: with --model-dir typed with a trailing slash, an update of the 
     var s: FolderFixture = .{ .tmp = undefined };
     try s.init();
     defer s.deinit();
-    const e = s.reg.peek(cli.aliases[0].repo) orelse return error.PackNotDiscovered;
+    const e = s.reg.peek(cli.aliases()[0].repo) orelse return error.PackNotDiscovered;
     e.state = .ready;
     defer e.state = .unloaded;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1329,11 +1336,11 @@ test "downloads: with --model-dir typed with a trailing slash, a running update 
     var s: FolderFixture = .{ .tmp = undefined };
     try s.init();
     defer s.deinit();
-    const e = s.reg.peek(cli.aliases[0].repo) orelse return error.PackNotDiscovered;
+    const e = s.reg.peek(cli.aliases()[0].repo) orelse return error.PackNotDiscovered;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const installed = try s.installed(arena_state.allocator());
-    const job = try Job.create(testing.allocator, cli.aliases[0].repo, installed, true);
+    const job = try Job.create(testing.allocator, cli.aliases()[0].repo, installed, true);
     job.phase = .downloading;
     lock();
     jobs.append(gpa, job) catch unreachable;
@@ -1368,7 +1375,7 @@ test "downloads: a pack folder spelled in another case than the catalog's still 
     const md = @import("model_discovery.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const repo = cli.aliases[0].repo;
+    const repo = cli.aliases()[0].repo;
     const name = repo[std.mem.indexOfScalar(u8, repo, '/').? + 1 ..];
     var lower_buf: [256]u8 = undefined;
     const lower = std.ascii.lowerString(&lower_buf, name);
@@ -1406,17 +1413,17 @@ test "downloads: a folder a stopped pull left, with a model loaded from it, refu
     var s: FolderFixture = .{ .tmp = undefined };
     try s.init();
     defer s.deinit();
-    const e = s.reg.peek(cli.aliases[0].repo) orelse return error.PackNotDiscovered;
+    const e = s.reg.peek(cli.aliases()[0].repo) orelse return error.PackNotDiscovered;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const dest = try std.fmt.allocPrint(arena_state.allocator(), "{s}/{s}", .{ std.mem.trimEnd(u8, s.root, "/"), cli.aliases[0].repo });
-    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(arena_state.allocator(), "{s}/{s}", .{ cli.aliases[0].repo, pack_state.pull_marker }), .data = "" });
+    const dest = try std.fmt.allocPrint(arena_state.allocator(), "{s}/{s}", .{ std.mem.trimEnd(u8, s.root, "/"), cli.aliases()[0].repo });
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(arena_state.allocator(), "{s}/{s}", .{ cli.aliases()[0].repo, pack_state.pull_marker }), .data = "" });
     // The marker makes the pack read as not installed: the check must not depend on that.
     try testing.expect(!pack_state.of(testing.io, dest).loadable());
     e.state = .ready;
     defer e.state = .unloaded;
     const folder = try FolderId.of(testing.io, dest);
-    const claim = claimDest(arena_state.allocator(), testing.io, cli.aliases[0].repo, dest, &folder, false);
+    const claim = claimDest(arena_state.allocator(), testing.io, cli.aliases()[0].repo, dest, &folder, false);
     try testing.expectEqualStrings(e.id, claim.loaded_as orelse return error.DownloadQueuedOverALoadedModel);
 }
 // ── The download gates against a folder whose spelling or link changed after it listed ──

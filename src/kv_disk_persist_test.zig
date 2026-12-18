@@ -1483,7 +1483,7 @@ test "DiskTier: the staged encoder carries __metadata__, and refuses a value it 
     const path = try std.fmt.allocPrint(testing.allocator, "{s}/meta-probe.safetensors", .{base});
     defer testing.allocator.free(path);
 
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var loaded = try safetensors.loadFile(testing.allocator, io, path, cpu);
     defer loaded.deinit();
@@ -1957,16 +1957,16 @@ test "DiskTier: the staged serializer evals ONCE per chunk, byte-identically to 
     }
     try testing.expectEqual(@as(usize, 18), a.items.len);
 
-    const before = safetensors.eval_count.load(.monotonic);
+    const before = safetensors.shared().eval_count.load(.monotonic);
     const got = try tier.serializeNamed(a.items, DiskTier.no_meta, s);
     defer testing.allocator.free(got);
-    try testing.expectEqual(@as(u64, 1), safetensors.eval_count.load(.monotonic) - before);
+    try testing.expectEqual(@as(u64, 1), safetensors.shared().eval_count.load(.monotonic) - before);
 
     try materializeLegacyPerTensorForTest(b.items, s);
-    const mid = safetensors.eval_count.load(.monotonic);
+    const mid = safetensors.shared().eval_count.load(.monotonic);
     const want = try tier.encodeNamed(b.items, DiskTier.no_meta);
     defer testing.allocator.free(want);
-    try testing.expectEqual(mid, safetensors.eval_count.load(.monotonic));
+    try testing.expectEqual(mid, safetensors.shared().eval_count.load(.monotonic));
     try testing.expect(got.len > 4096);
     try testing.expectEqualSlices(u8, want, got);
 }
@@ -2377,8 +2377,8 @@ test "DiskTier chunk share: the legacy arm and the kill switch never link" {
         defer tmp.cleanup();
         var buf: [512]u8 = undefined;
         const base = try tmpRoot(&tmp, io, &buf);
-        disk.chunk_share_override = arm.share;
-        defer disk.chunk_share_override = null;
+        disk.shared().chunk_share_override = arm.share;
+        defer disk.shared().chunk_share_override = null;
         var tier = try DiskTier.init(testing.allocator, io, base, "fp-nolink", 0, 128);
         defer tier.deinit();
         tier.ssd_first = arm.ssd;

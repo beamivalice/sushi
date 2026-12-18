@@ -7,6 +7,7 @@ const drafter_rows = @import("../drafter_rows.zig");
 const spec_kind = @import("../spec_kind.zig");
 const trunk_mod = @import("../trunk.zig");
 const step5_mtp = @import("step5_mtp.zig");
+const step5_state = @import("step5_state.zig");
 
 const Trunk = trunk_mod.Trunk;
 
@@ -19,7 +20,8 @@ pub const Head = *Trunk;
 
 pub fn headOf(xfm: *Trunk, mtp_enabled: bool, _: ?*anyopaque) ?Head {
     if (!mtp_enabled) return null;
-    return if (xfm.arch_state.step5.model != null and xfm.arch_state.step5.drafter != null) xfm else null;
+    const st = step5_state.ofConst(xfm);
+    return if (st.model != null and st.drafter != null) xfm else null;
 }
 
 /// Widest verify block for MTP-3: pending token `t1` plus up to `step5_mtp.max_layers` (3) drafted tokens.
@@ -31,8 +33,9 @@ pub fn drafterDiag() drafter_rows.Diag {
 }
 
 pub fn stageBlock(xfm: *const Trunk) u32 {
-    if (xfm.arch_state.step5.drafter) |d| return @intCast(d.num_layers);
-    if (xfm.arch_state.step5.model) |m| if (m.config.num_nextn_predict_layers > 0) {
+    const st = step5_state.ofConst(xfm);
+    if (st.drafter) |d| return @intCast(d.num_layers);
+    if (st.model) |m| if (m.config.num_nextn_predict_layers > 0) {
         return @min(m.config.num_nextn_predict_layers, @as(u32, step5_mtp.max_layers));
     };
     return @intCast(step5_mtp.max_layers);

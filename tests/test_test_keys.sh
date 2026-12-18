@@ -42,11 +42,10 @@ cmp -s "$TMP/base" "$TMP/other_cache" && fail "the two caches' builds should dif
 # metallib invalidation: only steps whose plan marks metallib=true (or omits it, fail-safe) hash zig-out/lib/sushi.metallib,
 # and tracked .metal files do not spuriously bust pure-host / non-metallib steps.
 REPO="$TMP/repo"
-mkdir -p "$REPO/lib/mlx/lib" "$REPO/src/tensor/metallib" "$REPO/zig-out/tests" "$REPO/zig-out/lib"
+mkdir -p "$REPO/src/tensor/metallib" "$REPO/zig-out/tests" "$REPO/zig-out/lib"
 git -C "$REPO" init -q
-printf 'mlx' > "$REPO/lib/mlx/lib/libmlx.dylib"
 printf 'kernel void k() {}\n' > "$REPO/src/tensor/metallib/k.metal"
-git -C "$REPO" -c user.name=t -c user.email=t@t add lib/mlx/lib/libmlx.dylib src/tensor/metallib/k.metal
+git -C "$REPO" -c user.name=t -c user.email=t@t add src/tensor/metallib/k.metal
 git -C "$REPO" -c user.name=t -c user.email=t@t commit -qm init
 cp "$TMP/base" "$REPO/zig-out/tests/t"
 printf 'mlib-v1' > "$REPO/zig-out/lib/sushi.metallib"
@@ -98,11 +97,11 @@ SUSHI_FIXTURE_ENVS="" python3 -I tests/lib/test_keys.py keys "$REPO/zig-out/test
 [ "$(kval "$TMP/k3.tsv" step-default-mlib)" != "$(kval "$TMP/k4.tsv" step-default-mlib)" ] \
   || fail "editing src/tensor/metallib/*.h must invalidate default-metallib step"
 
-# Runtime fixtures under src/**/fixtures/**, src/encoder/calib/**, and tests/fixtures/** MUST invalidate keys.
+# Runtime fixtures under src/**/fixtures/**, src/bento/calib/**, and tests/fixtures/** MUST invalidate keys.
 for fx in \
   "src/fixtures/sample.json" \
   "src/dsv41/fixtures/engram.bin" \
-  "src/encoder/calib/code.txt" \
+  "src/bento/calib/code.txt" \
   "tests/fixtures/img.jpg"; do
   prev="$TMP/k_prev.tsv"
   cp "$TMP/k4.tsv" "$prev"

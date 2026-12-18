@@ -271,8 +271,8 @@ test "a spec cache handed to Generator init is out of the caller's errdefer reac
 }
 
 test "a live MTP slot never ticks regular, an unarmed one always does" {
-    try testing.expectEqual(sched_policy.SpecParadigm.autoregressive_mtp, sched_policy.specParadigm(true, true, false, false, false));
-    try testing.expectEqual(sched_policy.SpecParadigm.none, sched_policy.specParadigm(true, false, false, false, false));
+    try testing.expectEqual(sched_policy.SpecParadigm.autoregressive_mtp, sched_policy.specParadigm(true, true, false));
+    try testing.expectEqual(sched_policy.SpecParadigm.none, sched_policy.specParadigm(true, false, false));
 }
 
 test "a saved SSD-cache setting makes the re-arm check due at once, a declined tier otherwise waits its minute" {
@@ -300,7 +300,8 @@ test "complete keeps a slot in decoding until its pass is out, so admission neve
     defer sch.decoding.deinit(allocator);
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-    var cfg = try model_parse.parseConfigFromJson(allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    defer cfg.deinit(allocator);
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
@@ -442,7 +443,7 @@ test "single MTP slot reaches the round entry through runDecodeTick, and its ref
     gen.generated_ids = .empty;
     gen.loop_guard_start = 0;
     gen.think_closed_by_loop = false;
-    gen.mtp = Drafter.of("qwen4", &xfm);
+    gen.mtp = Drafter.of(.qwen4, &xfm);
     gen.mtp_cache = generate_mod.MtpCacheRef.of("mimo2", undefined);
     gen.has_last_hidden = true;
     gen.dflash = null;
@@ -730,8 +731,8 @@ test "a submit refused before a slot exists frees the M-RoPE table it was handed
     try expectError(error.EmptyPrompt, sch.submit(.{ .model = &model, .prompt_ids = &.{}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 4, .mrope_pos = table, .mrope_total = 1 }));
 }
 
-test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {
-    try test_note.needArchs(&.{"mimo2"});
+test "a freed KV-reserving slot returns its KV to the OS, not to MLX's pool" {
+    try test_note.needArchs(&.{"qwen4"});
     try mlx.requireGpu();
     const allocator = testing.allocator;
     var sch = submitTestScheduler(allocator, 2);
@@ -741,10 +742,10 @@ test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {
     defer sch.prefilling.deinit(allocator);
     const s = mlx.gpuStream();
     const kv_bytes: usize = 64 << 20;
-    var mimo = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 1, .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
+    var qwen = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 1 };
     var plain = ModelConfig{ .model_type = "not_a_served_arch", .num_hidden_layers = 1 };
-    try testing.expect(mimo.reservesKvCapacity() and !plain.reservesKvCapacity());
-    for ([_]*ModelConfig{ &mimo, &plain }) |cfg| {
+    try testing.expect(qwen.reservesKvCapacity() and !plain.reservesKvCapacity());
+    for ([_]*ModelConfig{ &qwen, &plain }) |cfg| {
         var model: LoadedModel = undefined;
         model.config = cfg;
         model.handle = null;
@@ -763,7 +764,7 @@ test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {
         deinitSlotsReturningPool(&.{done});
         var pooled: usize = 0;
         _ = mlx.mlx_get_cache_memory(&pooled);
-        if (cfg == &mimo) {
+        if (cfg == &qwen) {
             try testing.expectEqual(@as(usize, 0), pooled);
         } else {
             try testing.expect(pooled >= kv_bytes);
@@ -773,7 +774,7 @@ test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {
 }
 
 test "deferred pool return survives multi-model teardown when last finisher does not reserve KV" {
-    try test_note.needArchs(&.{"mimo2"});
+    try test_note.needArchs(&.{"qwen4"});
     try mlx.requireGpu();
     const allocator = testing.allocator;
     var sch = submitTestScheduler(allocator, 4);
@@ -783,10 +784,10 @@ test "deferred pool return survives multi-model teardown when last finisher does
     defer sch.prefilling.deinit(allocator);
     const s = mlx.gpuStream();
     const kv_bytes: usize = 64 << 20;
-    var mimo = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 1, .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
+    var qwen = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 1 };
     var plain = ModelConfig{ .model_type = "not_a_served_arch", .num_hidden_layers = 1 };
     var model_a: LoadedModel = undefined;
-    model_a.config = &mimo;
+    model_a.config = &qwen;
     model_a.handle = null;
     model_a.prefix_cache = null;
     var model_b: LoadedModel = undefined;
@@ -1075,82 +1076,6 @@ test "admission respells a #640 media slot against a text-only record, shifts me
     try testing.expectEqualSlices(u32, &prompt, with_ve.full_prompt);
     try testing.expectEqual(@as(?usize, 15), with_ve.media_start);
     try testing.expectEqual(@as(u32, 3), with_ve.max_tokens);
-}
-
-test "respellPrompt treats Hy4Flash media delimiters as hard specials and never splices them across text runs" {
-    const a = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_start|>", "<|im_end|>" });
-    defer tokenizer_mod.deinitTestTokenizer(&tok);
-    // The prompt spells "hi" and "ok" as one merged token each; the record spells both with byte tokens.
-    try tok.id_to_token.put(300, "hi");
-    try tok.id_to_token.put(301, "ok");
-
-    var cfg = ModelConfig{ .num_hidden_layers = 0, .image_token_id = 120120 };
-    const Own = @typeInfo(@TypeOf(cfg.hy4flash)).optional.child;
-    if (comptime @hasField(Own, "image_newline_id")) {
-        cfg.hy4flash = Own{
-            .image_id = 120120,
-            .image_start_id = 120118,
-            .image_end_id = 120119,
-            .image_newline_id = 120121,
-        };
-    }
-    cfg.pinned_context = 64;
-
-    // Turn 1's record: text, image delimiters, the newline delimiter, then trailing text.
-    const record = [_]u32{ 'h', 'i', 120118, 120120, 120120, 120119, 120121, 'o', 'k' };
-    // Turn 2's prompt spells "hi" and "ok" as merged tokens; it ends after the media span with no newline token.
-    const prompt = [_]u32{ 300, 120118, 120120, 120120, 120119, 301 };
-    const chain = [_]prefix_cache_mod.MediaSpan{.{ .start = 1, .len = 4, .key = 0x1234 }};
-
-    var model: LoadedModel = undefined;
-    model.config = &cfg;
-    model.handle = null;
-    model.tokenizer = &tok;
-    model.prefix_cache = prefix_cache_mod.HotPrefixCache.init(a, 4);
-    defer model.prefix_cache.?.deinit();
-    var sch = submitTestScheduler(a, 4);
-    defer sch.pending.deinit(a);
-    defer sch.decoding.deinit(a);
-    defer sch.deinitCleanupQueueForTest();
-    defer sch.prefilling.deinit(a);
-
-    const slot = try sch.submit(.{
-        .model = &model,
-        .prompt_ids = &prompt,
-        .sampling = .{},
-        .eos_token_ids = &.{},
-        .max_tokens = 8,
-        .vision_key = 0x1234,
-        .media_chain = &chain,
-    });
-    _ = sch.pending.orderedRemove(0);
-    defer slot.deinit();
-    try model.prefix_cache.?.entries.append(a, .{
-        .tokens = try a.dupe(u32, &record),
-        .has_tools = false,
-        .snapshot = .{ .entries = try a.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = a, .config = slot.cache.config },
-        .last_used = 1,
-        .quant_config = slot.cache.config,
-        .vision_key = 0x1234,
-        .media_start = 2,
-        .kv_bytes = 0,
-        .ssm_checkpoints = null,
-        .ssm_bytes = 0,
-    });
-
-    scheduler.respellPrompt(slot);
-    if (cfg.hy4flash == null) return;
-
-    // "hi" is respelled to the record's two tokens. The record's image_newline (120121) must stay out of the
-    // prompt: it is a hard special, so the trailing text run is not merged across it.
-    try testing.expectEqualSlices(u32, &.{ 'h', 'i', 120118, 120120, 120120, 120119, 301 }, slot.full_prompt);
-    try testing.expectEqual(@as(usize, 7), slot.full_prompt.len);
-    try testing.expectEqual(@as(u32, 0), std.mem.count(u32, slot.full_prompt, &.{120121}));
-    try testing.expectEqual(@as(usize, 1), slot.media_chain.len);
-    try testing.expectEqual(prefix_cache_mod.MediaSpan{ .start = 2, .len = 4, .key = 0x1234 }, slot.media_chain[0]);
 }
 
 test "admission respells a Turn 3 multi-image slot across image 1 against a Turn 2 image-1 record, preserving relocated image 1 and shifting image 2" {
@@ -1655,31 +1580,32 @@ test "a shutdown drain ends a queued request with an error, a client cancel ends
 test "decode share: the default is 0.25 and reaches /props" {
     const saved = swapPrefillInterleaveForTest(true);
     defer _ = swapPrefillInterleaveForTest(saved);
-    try testing.expectEqual(@as(f32, 0.25), scheduler.prefill_decode_share);
+    try testing.expectEqual(@as(f32, 0.25), @import("runtime_state.zig").shared().prefill_decode_share);
     try testing.expectEqual(@as(f32, 0.25), prefillDecodeShare());
 }
 
 test "decode share: the kill switch disables the effective share" {
-    const saved_share = scheduler.prefill_decode_share;
-    const saved_explicit = scheduler.prefill_decode_share_explicit;
+    const rt = @import("runtime_state.zig").shared();
+    const saved_share = rt.prefill_decode_share;
+    const saved_explicit = rt.prefill_decode_share_explicit;
     const saved_interleave = swapPrefillInterleaveForTest(false);
     defer {
-        scheduler.prefill_decode_share = saved_share;
-        scheduler.prefill_decode_share_explicit = saved_explicit;
+        rt.prefill_decode_share = saved_share;
+        rt.prefill_decode_share_explicit = saved_explicit;
         _ = swapPrefillInterleaveForTest(saved_interleave);
     }
-    scheduler.prefill_decode_share = 0.5;
+    rt.prefill_decode_share = 0.5;
     try testing.expectEqual(@as(f32, 0), prefillDecodeShare());
     try testing.expectEqual(@as(f32, 0), scheduler.prefillDecodeShareFor(7, 1));
     _ = swapPrefillInterleaveForTest(true);
     try testing.expectEqual(@as(f32, 0.5), prefillDecodeShare());
     try testing.expectEqual(@as(f32, 0.5), scheduler.prefillDecodeShareFor(7, 1));
     // Default (0.25, not explicit) scales with active decoding concurrency; explicit 0.25 stays pinned.
-    scheduler.prefill_decode_share = sched_policy.PREFILL_DECODE_SHARE_DEFAULT;
-    scheduler.prefill_decode_share_explicit = false;
+    rt.prefill_decode_share = sched_policy.PREFILL_DECODE_SHARE_DEFAULT;
+    rt.prefill_decode_share_explicit = false;
     try testing.expectEqual(@as(f32, 0.25), scheduler.prefillDecodeShareFor(2, 1));
     try testing.expectApproxEqAbs(@as(f32, 0.50), scheduler.prefillDecodeShareFor(7, 1), 1e-6);
-    scheduler.prefill_decode_share_explicit = true;
+    rt.prefill_decode_share_explicit = true;
     try testing.expectEqual(@as(f32, 0.25), scheduler.prefillDecodeShareFor(7, 1));
     try testing.expectEqual(std.math.maxInt(u64), sched_policy.decodeShareBudgetNs(std.math.maxInt(u64), 0.9));
 }
@@ -1874,9 +1800,6 @@ test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode
             j.ssm_cp_offset = 0;
             j.ssm_checkpoints = .empty;
             j.mtp_cache = null;
-            j.dflash_ctx = null;
-            j.dfl_out_buf = &.{};
-            j.dfl_cl = .{ .ids = &.{}, .out = &.{} };
             j.options = .{ .cancel_flag = &sl.cancelled, .cancelled_checkpoint_sink = sl.cancelledPrefillSink() };
             return j;
         }
@@ -2729,8 +2652,6 @@ test "ensureLoaded: a streamed pack with no ssd budget is gated at its RAM-tier 
     sch.mtp = null;
     sch.kv_quant = null;
     sch.ctx_size_flag = 0;
-    sch.no_drafter = true;
-    sch.drafter_dir = "";
     sch.primary_model_dir = "";
 
     // The plan the gate bills reaches the eviction verdict: the pinned resident model cannot go.
@@ -2813,8 +2734,6 @@ fn coldLoadTestScheduler(reg: *ModelRegistry) Scheduler {
     sch.kv_quant = null;
     sch.ctx_size_flag = 0;
     sch.test_on_cooler = null;
-    sch.no_drafter = true;
-    sch.drafter_dir = "";
     sch.primary_model_dir = "";
     sch.ssm_checkpoint_stride = 0;
     sch.ssm_checkpoint_max = 0;
@@ -2902,7 +2821,7 @@ test "a setting saved after a cold load read its settings and before it claims t
         var report: LoadReport = .{};
         try expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
         try testing.expect(save.before_claim);
-        try testing.expectEqual(@as(?anyerror, if (row.tokenizer[0] == '{') error.FileNotFound else error.SyntaxError), report.failed);
+        try testing.expectEqualStrings(if (row.tokenizer[0] == '{') "FileNotFound" else "SyntaxError", report.failed.get().?);
         // The load ran on the settings read before the save: the next request loads again.
         try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
     }
@@ -3237,7 +3156,7 @@ test "a request answered fast from a stored failure carries that failure's name 
     var report: LoadReport = .{};
     try expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
     try testing.expectEqualStrings("FileNotFound", report.stored.get().?);
-    try testing.expect(report.failed == null);
+    try testing.expect(report.failed.get() == null);
 }
 
 test "beginShutdown fails a queued unload with error.Shutdown and restores the entry" {
@@ -3452,7 +3371,6 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     model.prefix_cache = hc;
     defer if (model.prefix_cache) |*p| p.deinit();
     model.mtp = null;
-    model.dflash = null;
     model.vision_encoder = null;
     model.tokenizer = null;
     model.ssm_checkpoint_stride = 0;
@@ -3871,9 +3789,6 @@ test "prefillUnitsLeft returns 1 in prefix_done and PrefillJob.step honors cance
     j.ssm_cp_offset = 0;
     j.ssm_checkpoints = .empty;
     j.mtp_cache = null;
-    j.dflash_ctx = null;
-    j.dfl_out_buf = &.{};
-    j.dfl_cl = .{ .ids = &.{}, .out = &.{} };
     j.options = .{ .cancel_flag = &slot.cancelled, .cancelled_checkpoint_sink = slot.cancelledPrefillSink() };
     sp.job = j;
 
@@ -4424,7 +4339,7 @@ test "allowsHostedNarrow rejects Cooler loads without plans and rejects drafter 
         var trunk_q = testTrunk("qwen4_exp");
         trunk_q.config = cfg;
         trunk_q.s = mlx.engine.stream();
-        trunk_q.arch_state.qwen4.plans = null;
+        trunk_q.arch_state.ensure(.qwen4, registry.Mod(.qwen4).State).plans = null;
         var m: LoadedModel = undefined;
         m.config = &cfg;
         m.handle = arch_handle.fixtureHandle(&trunk_q);
@@ -4433,54 +4348,6 @@ test "allowsHostedNarrow rejects Cooler loads without plans and rejects drafter 
         var s = Slot.initForTest(std.testing.io, allocator, &m);
         s.state = .decoding;
         try testing.expect(!sched.allowsHostedNarrow(&s));
-    }
-    if (comptime @hasField(registry.Tag, "hy4flash")) {
-        const hy4_model = @import("hy4flash/hy4_model.zig");
-        const hy4_plan = @import("hy4flash/hy4_plan.zig");
-        const hy4_fwd = @import("hy4flash/hy4_forward.zig");
-        const core = @import("tensor/core.zig");
-        var cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
-        cooler_side.forTest(&cfg, true);
-        var trunk_h = testTrunk("hy_v4_flash");
-        trunk_h.config = cfg;
-        trunk_h.s = mlx.engine.stream();
-        var hm: hy4_model.Model = undefined;
-        hm.plans = null;
-        trunk_h.arch_state.hy4flash.model = &hm;
-        var m: LoadedModel = undefined;
-        m.config = &cfg;
-        m.handle = arch_handle.fixtureHandle(&trunk_h);
-        m.prefix_cache = null;
-        m.vision_encoder = null;
-        var s = Slot.initForTest(std.testing.io, allocator, &m);
-        s.state = .decoding;
-        // plans == null on Cooler load -> refused!
-        try testing.expect(!sched.allowsHostedNarrow(&s));
-
-        var fake_na: core.NarrowArena = undefined;
-        var fake_drafter: @import("hy4flash/hy4_dfly.zig").Drafter = undefined;
-        var fake_plans: hy4_plan.Plans = .{ .gpa = allocator, .reach = 1, .kv = s.cache.config, .drafter = &fake_drafter };
-        fake_plans.host.narrow_arena = &fake_na;
-        hm.plans = &fake_plans;
-        var g: Generator = undefined;
-        g.drafter_on = true;
-        g.drafter_diag = .off;
-        g.drafter_copy_rows = null;
-        s.legacy_gen = g;
-        defer s.legacy_gen = null;
-        // Default drafter_copy (copy_rows == null, diag == .off) -> allowed!
-        try testing.expect(sched.allowsHostedNarrow(&s));
-        // drafter_diag != .off -> refused!
-        s.legacy_gen.?.drafter_diag = .{ .rows = 12 };
-        try testing.expect(!sched.allowsHostedNarrow(&s));
-        s.legacy_gen.?.drafter_diag = .sweep;
-        try testing.expect(!sched.allowsHostedNarrow(&s));
-        s.legacy_gen.?.drafter_diag = .off;
-        // Oversized drafter_copy_rows -> refused!
-        s.legacy_gen.?.drafter_copy_rows = @as(usize, @intCast(hy4_fwd.verify_rows_max)) + 1;
-        try testing.expect(!sched.allowsHostedNarrow(&s));
-        s.legacy_gen.?.drafter_copy_rows = @as(usize, @intCast(hy4_fwd.verify_rows_max));
-        try testing.expect(sched.allowsHostedNarrow(&s));
     }
     if (comptime @hasField(registry.Tag, "dsv41")) {
         const dsv41_model = @import("dsv41/dsv41_model.zig");
@@ -4498,7 +4365,7 @@ test "allowsHostedNarrow rejects Cooler loads without plans and rejects drafter 
         dm.joined_rows_cap = 0;
         dm.logits_rows = 8;
         dm.cfg = .{ .dspark = .{ .block = 3 } };
-        trunk_d.arch_state.dsv41.model = &dm;
+        trunk_d.arch_state.ensure(.dsv41, registry.Mod(.dsv41).State).model = &dm;
         var m: LoadedModel = undefined;
         m.config = &cfg;
         m.handle = arch_handle.fixtureHandle(&trunk_d);
@@ -4805,14 +4672,14 @@ test "two schedulers hold distinct Services and test seams without cross-talk" {
 }
 
 test "coldLoadDisk with bills takes the SSD ask and the checkpoint stride the settings hold now, not the boot snapshot" {
-    const server_state = @import("server_state.zig");
-    const saved_flag = server_state.prefix_cache_disk_flag;
+    const server_state = @import("runtime_state.zig");
+    const saved_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv = server_state.serverDiskCacheGb();
     defer {
-        server_state.prefix_cache_disk_flag = saved_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_flag;
         server_state.setServerDiskCacheGb(saved_srv);
     }
-    server_state.prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
 
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.services.storage = .{
@@ -4980,7 +4847,7 @@ test "prefillInterleaveEnabled and prefillDecodeShare stay race-free across conc
         fn run(expected: bool) void {
             for (0..200) |_| {
                 if (prefillInterleaveEnabled() != expected) _ = mismatches.fetchAdd(1, .monotonic);
-                const expected_share: f32 = if (expected) scheduler.prefill_decode_share else 0;
+                const expected_share: f32 = if (expected) @import("runtime_state.zig").shared().prefill_decode_share else 0;
                 if (prefillDecodeShare() != expected_share) _ = mismatches.fetchAdd(1, .monotonic);
             }
         }
@@ -5776,7 +5643,7 @@ test "test_harness: initForTest, submitTestScheduler, and slot fixture defaults 
 }
 
 test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSharedViews without poisoning HotPrefixCache" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const a = testing.allocator;
@@ -5923,9 +5790,9 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
 
 test "R3S-11: live_unflushed idle park does not starve tiers_declined rearm check for 300s" {
     const control_plane = @import("scheduler/control_plane.zig");
-    const saved_warm = control_plane.gpu_warm_secs;
-    control_plane.gpu_warm_secs = 0;
-    defer control_plane.gpu_warm_secs = saved_warm;
+    const saved_warm = control_plane.shared().gpu_warm_secs;
+    control_plane.shared().gpu_warm_secs = 0;
+    defer control_plane.shared().gpu_warm_secs = saved_warm;
 
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -6099,188 +5966,11 @@ test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state
     try testing.expectEqual(baseline, mlx.engine.poolTotal());
 }
 
-test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram RowCache" {
-    try test_note.needArchs(&.{"hy4flash"});
-    const Env = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    const Fx = struct {
-        fn writeCheckpoint(
-            alloc: std.mem.Allocator,
-            io_ctx: std.Io,
-            dir_handle: std.Io.Dir,
-            cfg_text: []const u8,
-            n_experts: u32,
-        ) !void {
-            try dir_handle.writeFile(io_ctx, .{ .sub_path = "config.json", .data = cfg_text });
-            try dir_handle.writeFile(io_ctx, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
-            try dir_handle.writeFile(io_ctx, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
-
-            const trunk_bytes: u64 = 16 * (1 << 20);
-            const bank_bytes: u64 = @as(u64, n_experts) * 16 * 16 * 2;
-            var hdr: std.Io.Writer.Allocating = .init(alloc);
-            defer hdr.deinit();
-            var idx: std.Io.Writer.Allocating = .init(alloc);
-            defer idx.deinit();
-            var off: u64 = 0;
-            try hdr.writer.writeAll("{");
-            try idx.writer.writeAll("{\"weight_map\":{");
-            try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
-            try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
-            off += trunk_bytes;
-            for (1..42) |l| {
-                try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[{d},16,16],\"data_offsets\":[{d},{d}]}}", .{ l, n_experts, off, off + bank_bytes });
-                try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{l});
-                off += bank_bytes;
-                try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[{d},16,16],\"data_offsets\":[{d},{d}]}}", .{ l, n_experts, off, off + bank_bytes });
-                try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{l});
-                off += bank_bytes;
-            }
-            try hdr.writer.writeAll("}");
-            try idx.writer.writeAll("}}");
-            {
-                var f = try dir_handle.createFile(io_ctx, "model-00001-of-00001.safetensors", .{ .truncate = true });
-                defer f.close(io_ctx);
-                var len_buf: [8]u8 = undefined;
-                std.mem.writeInt(u64, &len_buf, hdr.written().len, .little);
-                try f.writePositionalAll(io_ctx, &len_buf, 0);
-                try f.writePositionalAll(io_ctx, hdr.written(), 8);
-                try f.setLength(io_ctx, 8 + hdr.written().len + off);
-            }
-            try dir_handle.writeFile(io_ctx, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
-        }
-    };
-    const status_mod = @import("status.zig");
-    const mls = @import("model_load/streaming.zig");
-    const bills_machine = @import("billing/machine.zig");
-    const arch_admission = @import("arch/config.zig");
-    const a = testing.allocator;
-    const io = testing.io;
-    const gib: u64 = 1 << 30;
-    const mib: u64 = 1 << 20;
-
-    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, "src/hy4flash/fixtures/hy_v4_flash.json", a, .limited(1 << 20));
-    defer a.free(cfg_json);
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    try Fx.writeCheckpoint(a, io, tmp.dir, cfg_json, 512);
-
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
-    status_mod.total_mem_override = 256 * gib;
-
-    // 1. False SsdBudgetBelowResident rejection: runtime accepts `min_tenths` (billing 0 RowCache bytes),
-    //    so Stage-1 must accept `min_tenths` too and reach the posted LoadRequest (`error.LoadFailed`).
-    var runtime_cfg = try model_parse.parseConfig(io, a, dir);
-    defer runtime_cfg.deinit(a);
-    var settle: bills_machine.SettleBudget = .{};
-    const solved = try mls.resolveStreamingBudgetPlan(io, a, .{
-        .profile = .serve,
-        .model_dir = dir,
-        .config = &runtime_cfg,
-        .budget = .{ .bytes = 32 * gib, .tenths = 320, .mode = .total_memory, .origin = .flag, .setting_ignored = false },
-        .mtp_flag = false,
-        .load_vision = false,
-        .settle_budget = &settle,
-    });
-    try testing.expectEqual(@as(u64, 0), arch_admission.residentExtra(&runtime_cfg));
-
-    const probe_floor = try streaming_budget.solveMemoryBudgetForPack(&solved.pack.?, 1 * gib, false, 0, false);
-    const min_tenths = probe_floor.too_small.min_tenths;
-    const min_bytes = streaming_budget.memoryBudgetTenthsToBytes(min_tenths);
-    try testing.expect(min_bytes < 48 * gib);
-
-    {
-        var reg = try ModelRegistry.init(a, io, null, 2, 0, null);
-        defer reg.deinit();
-        _ = try reg.registerStub("m", dir, 100);
-
-        var sch = coldLoadTestScheduler(reg);
-        defer sch.admin.deinit(a);
-        sch.memory_budget_tenths = min_tenths;
-        sch.mtp = false;
-
-        var fail_load = FailNextLoad{ .sch = &sch, .err = error.LoadFailed };
-        const th = try std.Thread.spawn(.{}, FailNextLoad.run, .{&fail_load});
-        const res = sch.ensureLoaded("m", null);
-        fail_load.end();
-        th.join();
-        try expectError(error.LoadFailed, res);
-    }
-
-    // 2. Reverse under-billing: model-settings `memory_budget_gb=32` overridden by CLI `--memory-budget-gb 192`
-    //    on a fixture whose full 32-expert bank fits under 192 GiB must bill the 1M-row cache (+802 MiB plus owners)
-    //    in Stage-1 and refuse `max_resident_mem = need_without_cache` with `error.NotEnoughMemory`.
-    {
-        var tmp2 = testing.tmpDir(.{ .iterate = true });
-        defer tmp2.cleanup();
-        const cfg_32 = try std.mem.replaceOwned(u8, a, cfg_json, "\"n_routed_experts\": 512", "\"n_routed_experts\": 32");
-        defer a.free(cfg_32);
-        try Fx.writeCheckpoint(a, io, tmp2.dir, cfg_32, 32);
-
-        var pbuf2: [std.fs.max_path_bytes]u8 = undefined;
-        const dir2 = pbuf2[0..try tmp2.dir.realPath(io, &pbuf2)];
-
-        const saved_home = if (std.c.getenv("HOME")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
-        defer if (saved_home) |v| {
-            _ = Env.setenv("HOME", v, 1);
-            a.free(v);
-        } else {
-            _ = Env.unsetenv("HOME");
-        };
-        var dir_z: [std.fs.max_path_bytes]u8 = undefined;
-        @memcpy(dir_z[0..dir2.len], dir2);
-        dir_z[dir2.len] = 0;
-        try testing.expectEqual(@as(c_int, 0), Env.setenv("HOME", dir_z[0..dir2.len :0], 1));
-        try tmp2.dir.createDir(io, ".sushi", .default_dir);
-        const ms_json = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"memory_budget_gb\":32}}}}", .{dir2});
-        defer a.free(ms_json);
-        try tmp2.dir.writeFile(io, .{ .sub_path = ".sushi/model-settings.json", .data = ms_json });
-
-        var cfg_no_cache = try model_parse.parseConfig(io, a, dir2);
-        defer cfg_no_cache.deinit(a);
-        cfg_no_cache.overrides.memory_budget_tenths = 320;
-        const geom = try mls.computeStreamingGeometryForDir(io, a, dir2, &cfg_no_cache);
-        const pack_no_cache = streaming_budget.packFromGeometry(&geom, &cfg_no_cache, 0);
-        const need_without_cache = (try streaming_budget.solveMemoryBudgetForPack(&pack_no_cache, 192 * gib, false, 0, false)).fits.breakdown.total_need_bytes;
-
-        var cfg_with_cache = try model_parse.parseConfig(io, a, dir2);
-        defer cfg_with_cache.deinit(a);
-        cfg_with_cache.overrides.memory_budget_tenths = 320;
-        cfg_with_cache.expert_memory_budget_tenths = 1920;
-        const pack_with_cache = streaming_budget.packFromGeometry(&geom, &cfg_with_cache, 0);
-        const need_with_cache = (try streaming_budget.solveMemoryBudgetForPack(&pack_with_cache, 192 * gib, false, 0, false)).fits.breakdown.total_need_bytes;
-        try testing.expectEqual(need_without_cache + arch_admission.residentExtra(&cfg_with_cache), need_with_cache);
-        try testing.expectEqual(802 * mib + 4 * @sizeOf(@import("engram_store.zig").RowCache), need_with_cache - need_without_cache);
-
-        var reg2 = try ModelRegistry.init(a, io, null, 2, need_without_cache, null);
-        defer reg2.deinit();
-        _ = try reg2.registerStub("m", dir2, 100);
-
-        var sch2 = coldLoadTestScheduler(reg2);
-        defer sch2.admin.deinit(a);
-        sch2.memory_budget_tenths = 1920;
-        sch2.mtp = false;
-
-        var fail_load2 = FailNextLoad{ .sch = &sch2, .err = error.LoadFailed };
-        const th2 = try std.Thread.spawn(.{}, FailNextLoad.run, .{&fail_load2});
-        const res2 = sch2.ensureLoaded("m", null);
-        fail_load2.end();
-        th2.join();
-        try expectError(error.NotEnoughMemory, res2);
-    }
-}
-
 test "recoverTickState unwinds a leaked armed into, into_taken, and recording, leaving clean or suspended state alone" {
     const t = testing;
-    const prev_session = plan_api.session;
-    defer plan_api.session = prev_session;
-    plan_api.session = .{};
+    const prev_session = plan_api.current().*;
+    defer plan_api.current().* = prev_session;
+    plan_api.current().* = .{};
     const mgr = engine_core.test_hooks.arenaMgrPtr();
     mgr.resetSuspendedForTest();
     // LIFO: unsuspends first, then clears any leaked into_next / into_taken / session even on assertion failure.
@@ -6302,15 +5992,15 @@ test "recoverTickState unwinds a leaked armed into, into_taken, and recording, l
     try t.expect(engine_core.recoverTickState() == null);
 
     // Leaked `.real` / `.dry` recording calls `endRecording` with `"leaked recording"` and clears `into_taken`.
-    plan_api.session = .{ .mode = .real };
+    plan_api.current().* = .{ .mode = .real };
     engine_core.test_hooks.intoTakenPtr().* = &fake_store;
     try t.expectEqualStrings("leaked recording", engine_core.recoverTickState().?);
-    try t.expectEqual(plan_api.Mode.off, plan_api.session.mode);
+    try t.expectEqual(plan_api.Mode.off, plan_api.current().mode);
     try t.expect(engine_core.test_hooks.intoTakenPtr().* == null);
 
-    plan_api.session = .{ .mode = .dry };
+    plan_api.current().* = .{ .mode = .dry };
     try t.expectEqualStrings("leaked recording", engine_core.recoverTickState().?);
-    try t.expectEqual(plan_api.Mode.off, plan_api.session.mode);
+    try t.expectEqual(plan_api.Mode.off, plan_api.current().mode);
 
     // A suspended outer execution is never touched.
     _ = try engine_core.into(&dst);
@@ -6398,9 +6088,9 @@ test "mtp_tick.failRows unwinds leaked Cooler tick state, drains refusal, and ma
     defer if (s1.error_code) |e| if (e.ptr != slot_mod.static_error_name.ptr) allocator.free(e);
     s1.request_id = 902;
 
-    const prev_session = plan_api.session;
-    defer plan_api.session = prev_session;
-    plan_api.session = .{};
+    const prev_session = plan_api.current().*;
+    defer plan_api.current().* = prev_session;
+    plan_api.current().* = .{};
     defer _ = engine_core.recoverTickState();
     defer _ = mlx.engine.takeRefusal();
 
@@ -6417,17 +6107,17 @@ test "mtp_tick.failRows unwinds leaked Cooler tick state, drains refusal, and ma
 
 test "sessionModeName names each session mode for a log line" {
     const t = testing;
-    const prev_session = plan_api.session;
-    defer plan_api.session = prev_session;
-    plan_api.session = .{ .mode = .off };
+    const prev_session = plan_api.current().*;
+    defer plan_api.current().* = prev_session;
+    plan_api.current().* = .{ .mode = .off };
     try t.expectEqualStrings("off", engine_core.sessionModeName());
-    plan_api.session = .{ .mode = .real };
+    plan_api.current().* = .{ .mode = .real };
     try t.expectEqualStrings("record", engine_core.sessionModeName());
-    plan_api.session = .{ .mode = .dry };
+    plan_api.current().* = .{ .mode = .dry };
     try t.expectEqualStrings("record", engine_core.sessionModeName());
-    plan_api.session = .{ .mode = .narrow };
+    plan_api.current().* = .{ .mode = .narrow };
     try t.expectEqualStrings("narrow", engine_core.sessionModeName());
-    plan_api.session = .{ .mode = .wide };
+    plan_api.current().* = .{ .mode = .wide };
     try t.expectEqualStrings("wide", engine_core.sessionModeName());
 }
 
@@ -6436,16 +6126,16 @@ test "sample_arena.begin refuses to open inside an open arena execution" {
     var st: sample_arena.State = .{ .planned = true };
     defer st.deinit();
     var host: arena_host.ArenaHost = undefined;
-    const prev_session = plan_api.session;
-    defer plan_api.session = prev_session;
+    const prev_session = plan_api.current().*;
+    defer plan_api.current().* = prev_session;
 
-    plan_api.session = .{ .mode = .narrow };
+    plan_api.current().* = .{ .mode = .narrow };
     try t.expect(!(try sample_arena.begin(&st, &host, undefined, .{ .entry = .step })));
-    plan_api.session = .{ .mode = .wide };
+    plan_api.current().* = .{ .mode = .wide };
     try t.expect(!(try sample_arena.begin(&st, &host, undefined, .{ .entry = .step })));
     // Not planned: no execution either way.
     st.planned = false;
-    plan_api.session = .{};
+    plan_api.current().* = .{};
     try t.expect(!(try sample_arena.begin(&st, &host, undefined, .{ .entry = .step })));
 }
 
@@ -6800,7 +6490,7 @@ test "packed prefill keeps a joint failure until the lead unwinds" {
     sch.packed_group = &group;
     close(&sch, &loop);
     try testing.expect(group.failed.? == error.OutOfMemory);
-    try testing.expect(sch.packed_group == &group);
+    try testing.expect(sch.packed_group == @as(?*anyopaque, @ptrCast(&group)));
     loop.packed_recruit_depth = 0;
     close(&sch, &loop);
     try testing.expect(sch.packed_group == null);
@@ -6808,33 +6498,34 @@ test "packed prefill keeps a joint failure until the lead unwinds" {
 }
 
 test "runTpFollowerIfNeeded sets shutdown_requested and wakes shutdown pipe on follower exit" {
-    const server_state = @import("server_state.zig");
+    const runtime_state = @import("runtime_state.zig");
     const tp = @import("tp.zig");
-    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const shut = &runtime_state.shared().shutdown_requested;
+    const prev_shutdown = shut.swap(false, .acq_rel);
     const prev_hook = tp.swapOnLostHook(null);
     defer {
         tp.setOnLostHook(prev_hook);
         tp.deinit();
-        server_state.shutdown_requested.store(prev_shutdown, .release);
-        server_state.drainShutdownWakeIfNotRequested();
+        shut.store(prev_shutdown, .release);
+        runtime_state.drainShutdownWakeIfNotRequested();
     }
 
-    const rfd = server_state.ensureShutdownWake();
+    const rfd = runtime_state.ensureShutdownWake();
     try testing.expect(rfd >= 0);
-    server_state.drainShutdownWakeIfNotRequested();
+    runtime_state.drainShutdownWakeIfNotRequested();
 
     // Non-follower (TP1): returns false and leaves shutdown_requested untouched.
-    tp.size = 1;
-    tp.rank = 0;
+    tp.shared().size = 1;
+    tp.shared().rank = 0;
     try testing.expect(!scheduler.runTpFollowerIfNeeded(null));
-    try testing.expect(!server_state.shutdown_requested.load(.acquire));
+    try testing.expect(!shut.load(.acquire));
 
     // Follower (size > 1, rank > 0): exit sets shutdown_requested = true AND wakes pipe (not drained/ignored).
-    tp.size = 2;
-    tp.rank = 1;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
     try testing.expect(scheduler.runTpFollowerIfNeeded(null));
-    try testing.expect(server_state.shutdown_requested.load(.acquire));
-    server_state.drainShutdownWakeIfNotRequested();
+    try testing.expect(shut.load(.acquire));
+    runtime_state.drainShutdownWakeIfNotRequested();
     var pfd = [_]std.posix.pollfd{.{ .fd = rfd, .events = std.posix.POLL.IN, .revents = 0 }};
     try testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 0));
     try testing.expect((pfd[0].revents & std.posix.POLL.IN) != 0);
@@ -6843,22 +6534,22 @@ test "runTpFollowerIfNeeded sets shutdown_requested and wakes shutdown pipe on f
     // before `on_lost_hook` ran, `finishTpFollower(error.TpLost)` still invokes `on_lost_hook`
     // BEFORE `requestShutdown()` so `onTpLost()` observes `shutdown_requested == false`.
     tp.deinit();
-    server_state.shutdown_requested.store(false, .release);
-    server_state.drainShutdownWakeIfNotRequested();
+    shut.store(false, .release);
+    runtime_state.drainShutdownWakeIfNotRequested();
     const Hook = struct {
         var calls: std.atomic.Value(u32) = .init(0);
         var saw_shutdown_false: std.atomic.Value(bool) = .init(false);
         fn run() void {
             _ = calls.fetchAdd(1, .acq_rel);
-            if (!server_state.shutdown_requested.load(.acquire)) {
+            if (!runtime_state.shared().shutdown_requested.load(.acquire)) {
                 saw_shutdown_false.store(true, .release);
             }
         }
     };
     Hook.calls.store(0, .release);
     Hook.saw_shutdown_false.store(false, .release);
-    tp.size = 2;
-    tp.rank = 1;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
     // Simulate workerLoop having latched isLost() prior to hook invocation.
     tp.markLostWith(error.JacclQpErrorState, "worker_all_sum");
     try testing.expect(tp.isLost());
@@ -6866,20 +6557,20 @@ test "runTpFollowerIfNeeded sets shutdown_requested and wakes shutdown pipe on f
     scheduler.finishTpFollower(error.TpLost);
     try testing.expectEqual(@as(u32, 1), Hook.calls.load(.acquire));
     try testing.expect(Hook.saw_shutdown_false.load(.acquire));
-    try testing.expect(server_state.shutdown_requested.load(.acquire));
+    try testing.expect(shut.load(.acquire));
     try testing.expectEqual(@as(?anyerror, error.JacclQpErrorState), tp.firstLostError());
 
     // Planned leave (`tp.cancelLink()`): `finishTpFollower(error.TpLost)` skips `markLostWith` hook
     // and still requests clean shutdown.
     tp.deinit();
-    server_state.shutdown_requested.store(false, .release);
-    server_state.drainShutdownWakeIfNotRequested();
+    shut.store(false, .release);
+    runtime_state.drainShutdownWakeIfNotRequested();
     Hook.calls.store(0, .release);
-    tp.size = 2;
-    tp.rank = 1;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
     tp.cancelLink();
     tp.setOnLostHook(&Hook.run);
     scheduler.finishTpFollower(error.TpLost);
     try testing.expectEqual(@as(u32, 0), Hook.calls.load(.acquire));
-    try testing.expect(server_state.shutdown_requested.load(.acquire));
+    try testing.expect(shut.load(.acquire));
 }

@@ -146,7 +146,7 @@ pub fn resolveSpecFlags(
     req_mtp: ?bool,
     req_batch_mtp: ?bool,
 ) SpecFlags {
-    const drafter = req_drafter orelse (lm.dflash != null);
+    _ = req_drafter;
     const mtp = req_mtp orelse request_admission.defaultEnableMtpForStreaming(
         lm.mtp != null,
         config.isMoe(),
@@ -156,7 +156,7 @@ pub fn resolveSpecFlags(
         config.expert_streaming and !config.stream_mtp_head,
     );
     return .{
-        .enable_drafter = drafter and lm.dflash != null,
+        .enable_drafter = false,
         .enable_mtp = mtp and lm.mtp != null,
         .allow_batch_mtp = req_batch_mtp orelse true,
     };
@@ -474,7 +474,7 @@ pub fn admitAndArm(
     const bill_head = request_admission.requestBillsMtpHead(
         params.enable_drafter,
         out.enable_mtp,
-        params.lm.dflash != null,
+        false,
         request_admission.mtpCapable(params.lm),
         .{
             .repeat_penalty = params.sampling.repeat_penalty,
@@ -565,7 +565,7 @@ pub fn admitAndArm(
 // ── Tests ──
 
 const testing = std.testing;
-const server_state = @import("server_state.zig");
+const server_state = @import("runtime_state.zig");
 
 fn runAdmitTestConn(is_anthropic: bool, wire: *http_conn.TestWire) void {
     wire.conn.api = if (is_anthropic) .anthropic else .openai;
@@ -602,9 +602,9 @@ test "request_ingress.parseBodyObject preserves OpenAI vs Anthropic 400 envelope
 
 test "request_ingress.admitAndArm enforces empty-prompt, context overflow, max_tokens clamp, and MTP ctx ceiling" {
     const a = testing.allocator;
-    const saved_ctx = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = saved_ctx;
-    server_state.server_config.max_context_size = 16;
+    const saved_ctx = server_state.shared().server_config.max_context_size;
+    defer server_state.shared().server_config.max_context_size = saved_ctx;
+    server_state.shared().server_config.max_context_size = 16;
 
     const reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 1, 0, null);
     defer reg.deinit();
@@ -792,7 +792,7 @@ test "ablation ingress refuses unsupported routes before model execution" {
 }
 
 test "ablation ingress emits the selected profile on SSE and JSON, including zero strength" {
-    if (comptime !@hasField(@import("arch/registry.zig").Tag, "dsv41")) return error.SkipZigTest;
+    if (comptime !@hasField(@import("arch/meta.zig").Tag, "dsv41")) return error.SkipZigTest;
     const abl = @import("ablation.zig");
     var profiles = [_]abl.Profile{.{ .name = "axis", .direction = &.{ 0, 1 }, .hash = 42 }};
     var reg: abl.Registry = .{ .arena = .init(testing.allocator), .profiles = &profiles, .key_digest = undefined };

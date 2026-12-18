@@ -18,6 +18,7 @@ const kv_cache = @import("../kv_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const model_mod = @import("../model.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const trunk_mod = @import("../trunk.zig");
 const arch_kv_offload = @import("../arch/kv_offload.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -604,11 +605,11 @@ test "qwen4 offload: mixed BF16 MTP head + kv8 trunk on one 16 KiB pool, c=2 con
     qwen4_qsa_state.qsaAccel(&ssm_e).bindOffload(@ptrCast(rt), &vt, 0, 0);
 
     // 1. Beyond-ring rollback must return `QsaRollbackBeyondRing` and leave offload untouched!
-    try expectError(error.QsaRollbackBeyondRing, qwen4_qsa_state.ssm_hooks.rollback_aux(&ssm_e, 0, 12, s));
+    try testing.expectError(error.QsaRollbackBeyondRing, qwen4_qsa_state.ssm_hooks.rollback_aux(&ssm_e, 0, 12, s).unwrap());
     try testing.expectEqual(@as(usize, 42), rt.layerState(0, 0).pos);
 
     // 2. Valid rollback (`accepted = 1, verify_len = 6` -> `keep = 38`) atomically rolls back QSA + offload!
-    try qwen4_qsa_state.ssm_hooks.rollback_aux(&ssm_e, 1, 6, s);
+    try qwen4_qsa_state.ssm_hooks.rollback_aux(&ssm_e, 1, 6, s).unwrap();
     try testing.expectEqual(@as(c_int, 38), ssm_e.qsa_hist_rows);
     try testing.expectEqual(@as(usize, 38), rt.layerState(0, 0).pos);
     try testing.expect(qwen4_qsa_state.qsaAccelConst(&ssm_e).offload_bound);
@@ -849,7 +850,8 @@ test "qwen4 offload: billing, arch/kv_offload dispatch, pipeline scope, envelope
     });
     defer rt.destroy();
     var xfm: trunk_mod.Trunk = undefined;
-    xfm.arch_state = .{ .qwen4 = .{ .kv_offload = rt } };
+    xfm.arch_state = .{};
+    qwen4_state.of(&xfm).kv_offload = rt;
     try testing.expect(qwen4_arch.reconfigSeats(&xfm, 1));
     try testing.expect(!qwen4_arch.reconfigSeats(&xfm, 2));
     try testing.expect(!qwen4_arch.reconfigSeats(&xfm, 0));
@@ -2425,7 +2427,7 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
         });
         var xfm: trunk_mod.Trunk = undefined;
         xfm.arch_state = .{};
-        xfm.arch_state.qwen4.kv_offload = rt_ovf;
+        qwen4_state.of(&xfm).kv_offload = rt_ovf;
         xfm.config = .{ .num_hidden_layers = 1, .indexer_budget = 64, .indexer_compress_ratio = ratio };
         var cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, kv_cfg);
         defer cache.deinit();
@@ -2684,12 +2686,12 @@ test "qwen4 offload: module owner does not replace a peer MTP key" {
 }
 
 test "qwen4 offload: spill and per-token terms stay trunk-only while MTP stays bounded in fixed RAM (qwen4_exp + qwen4_moe parity)" {
-    const bills_server_state = @import("../server_state.zig");
+    const bills_server_state = @import("../runtime_state.zig");
     const fixtures = @import("../billing/fixtures_test.zig");
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    const saved = bills_server_state.configured_kv_quant;
-    defer bills_server_state.configured_kv_quant = saved;
-    bills_server_state.configured_kv_quant = KVQuantConfig.affine(8);
+    const saved = bills_server_state.shared().configured_kv_quant;
+    defer bills_server_state.shared().configured_kv_quant = saved;
+    bills_server_state.shared().configured_kv_quant = KVQuantConfig.affine(8);
     const old = trunk_mod.Trunk.mtp_head_kv_quant_override;
     defer trunk_mod.Trunk.mtp_head_kv_quant_override = old;
 

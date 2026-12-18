@@ -51,7 +51,7 @@ const prefetch_lead_rows: u8 = 3;
 /// Returns `null` when `--loop` is inactive or `effectiveDepth <= 1`.
 fn initLoopVisitSchedule(allocator: std.mem.Allocator, config: *const ModelConfig) !?[]u16 {
     if (!config.loop.spec.isRequested()) return null;
-    const layers = config.dsv41.?.layers;
+    const layers = dsv41_config.ofPtr(config).?.layers;
     var core_start: usize = config.loop.core_start;
     var core_end: usize = config.loop.core_end;
     var eff_depth: usize = config.loop.depth;
@@ -135,7 +135,7 @@ fn offloadSlots(cfg: *const dsv41_config.Config, bytes: u64, requested: u32) !u8
 }
 
 pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
-    const stq = config.dsv41.?.expert_dec != null;
+    const stq = dsv41_config.ofPtr(&config).?.expert_dec != null;
     if (!config.expert_streaming or config.expert_layout != (if (stq) expert_quant_mod.Layout.exl3_k4 else .mxfp4_w123)) return error.ExpertStreamingRequired;
     // Decided before any kernel is made: the engine records each kernel as it is created.
     const own_decode = @import("../cooler_side.zig").onEngine(&config);
@@ -151,7 +151,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
             log.err("[dsv41] --loop is not supported with tensor parallelism\n", .{});
             return error.LoopUnsupportedTp;
         }
-        if (dsv41_loop.refusal(config.loop.spec, null, config.dsv41.?.layers)) |why| {
+        if (dsv41_loop.refusal(config.loop.spec, null, dsv41_config.ofPtr(&config).?.layers)) |why| {
             log.err("[dsv41] {s}\n", .{why});
             return error.LoopRefused;
         }
@@ -164,7 +164,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
     var shell = try Trunk.initHost(allocator, config, model_stream);
     errdefer shell.deinitTrunk();
-    const ds = &shell.arch_state.dsv41;
+    const ds = dsv41_state.of(&shell);
     errdefer ds.deinit(allocator);
     // Join/stop any background expert engine thread (async resident load, warm cache, or prefetch) BEFORE tearing down
     // `ds.model` or the rest of `shell`, detaching/freeing `StqStream`/`Stream` first while `eng` is still alive.
@@ -198,7 +198,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         try engine.startAsyncWarmCache();
     }
     if (own_decode) {
-        const dsv41 = &config.dsv41.?;
+        const dsv41 = dsv41_config.ofPtr(&config).?;
         if (dsv41.expert_dec) |dec| {
             try expert_exl3_kernels.prepareGemmNax(dec, if (config.expert_tile_order == .pair_major) .tile_major else .pack, model_stream);
             try @import("sushi_exl3").rate_groups.prepareSharedCaches(model_stream);
@@ -206,7 +206,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         if (dsv41.trunk_dec) |dec| try expert_exl3_kernels.prepareGemmNax(dec, .pack, model_stream);
     }
     // The pools a route makes follow the plan this load runs under, whatever the config said before it.
-    var own_cfg = config.dsv41.?;
+    var own_cfg = dsv41_config.of(&config).?;
     own_cfg.spill_pools = !engine.plan.resident;
     const tp_plan = try config.tpSlicePlan();
     if (tp_plan) |pl| {
@@ -282,12 +282,12 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.folded_dspark_rate_n = mdl.loop.?.folded_dspark_rate_n;
         shell.config.loop.folded_dspark_has_extras = mdl.loop.?.folded_dspark_has_extras;
         shell.config.loop.folded_dspark_block_size = mdl.loop.?.folded_dspark_block_size;
-        shell.config.dsv41.?.dspark.block = mdl.cfg.dspark.block;
+        dsv41_config.ofMut(&shell.config).?.dspark.block = mdl.cfg.dspark.block;
         shell.config.loop.delta_rms_match = ex.meta.delta_rms_match;
         shell.config.loop.cd_omega = eff_omega;
         shell.config.loop.cd_ref = eff_ref;
         shell.config.loop.exit_cos = if (mdl.loop.?.earlyExitActive()) mdl.loop.?.early_exit_cos else @import("../loop_spec.zig").default_exit_cos;
-        shell.config.dsv41.?.setLoopStats(mdl.cfg.loopExtraLayers(), mdl.cfg.loopResidentBytes());
+        dsv41_config.ofMut(&shell.config).?.setLoopStats(mdl.cfg.loopExtraLayers(), mdl.cfg.loopResidentBytes());
         var loop_line_buf: [256]u8 = undefined;
         if (dsv41_flags.loopBootLine(&shell.config, .{ .loop = config.loop.spec }, ex.meta, &loop_line_buf)) |ln| {
             log.info("{s}\n", .{ln});
@@ -320,9 +320,10 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         mdl.profile.?.* = .init(verify_profile);
     }
     // The trunk's bills price the arms this load serves; `arch_config.adoptLoaded` hands them to the caller's config.
-    shell.config.dsv41.?.wide_arms = mdl.cfg.wide_arms;
-    shell.config.dsv41.?.spill_pools = mdl.cfg.spill_pools;
-    shell.config.dsv41.?.non_bos_mask = mdl.cfg.non_bos_mask;
+    const shell_own = dsv41_config.ofMut(&shell.config).?;
+    shell_own.wide_arms = mdl.cfg.wide_arms;
+    shell_own.spill_pools = mdl.cfg.spill_pools;
+    shell_own.non_bos_mask = mdl.cfg.non_bos_mask;
     // Join any background expert SSD read strictly before setting visit schedule, `borrow_from`, probing/starting prefetch, or routing.
     try engine.awaitAsyncResidentLoad();
     try engine.awaitAsyncWarmCache();
@@ -360,7 +361,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                 const io_ = std.Io.Threaded.global_single_threaded.io();
                 var override_buf: [std.fs.max_path_bytes]u8 = undefined;
                 var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const dir: []const u8 = @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io_, &override_buf), &dir_buf);
+                const dir: []const u8 = @import("../disk_placement.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io_, &override_buf), &dir_buf);
                 @import("../io_util.zig").makeDirPath(io_, dir) catch {};
                 const rt = dsv41_offload.Runtime.create(allocator, .{
                     .cfg = mdl.cfg,
@@ -1199,7 +1200,7 @@ pub fn applyRowsWithSlots(mdl: *dsv41_model.Model, rows: usize, plan_resident: b
     if (rows <= 1) return;
     const hw_max = mdl.maxJoinedRows();
     if (!plan_resident) {
-        const allowed = @import("../arch/sched.zig").streamedRowsCap(mdl.cfg.experts, mdl.cfg.top_k, slots_per_layer, hw_max);
+        const allowed = @import("../arch/sched_types.zig").streamedRowsCap(mdl.cfg.experts, mdl.cfg.top_k, slots_per_layer, hw_max);
         if (allowed <= 1 or rows > allowed) {
             log.err("[cooler] the DeepSeek config claims {d} joined rows over a streamed plan ({d}/{d} slots/layer, allows {d})\n", .{ rows, slots_per_layer, mdl.cfg.experts, allowed });
             return error.Dsv41ResidencyMismatch;
@@ -1313,7 +1314,7 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending(m);
     if (tp.isLost()) return error.TpLost;
-    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
     const budget = try ProjectionBudget.group(m, reqs, widths);
     defer budget.end();
@@ -1349,7 +1350,7 @@ pub fn warmJoinedEngramEarly(
     token_slices: []const []const u32,
 ) ?*dsv41_engram.Prefetch {
     const plan_api = @import("../tensor/plan/plan_api.zig");
-    if (plan_api.session.mode == .dry) return null;
+    if (plan_api.current().mode == .dry) return null;
     const pool = m.engram_pool orelse return null;
     if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return null;
     if (reqs.len == 0 or reqs.len != token_slices.len) return null;
@@ -1503,7 +1504,7 @@ fn dsv41DraftMeasuredHeads(
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
-    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
     const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
     defer budget.end();
@@ -1539,7 +1540,7 @@ pub fn dsv41DraftMeasuredSampled(
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
-    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
     const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
     defer budget.end();
@@ -2051,7 +2052,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 fake_cache.end_tokens = goal;
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
-                ctx.arch_ctx.dsv41.request = req;
+                dsv41_state.ctxOf(&ctx).request = req;
                 ctx.lazy_logits = lazy_logits;
                 ctx.want_logprobs = want_logprobs;
                 ctx.argmax_only = greedy_head;
@@ -2086,7 +2087,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 var fake_cache = self.cache;
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
-                ctx.arch_ctx.dsv41.request = req;
+                dsv41_state.ctxOf(&ctx).request = req;
                 var dr = try dsv41DraftMeasuredHeads(self, &ctx, dw.t1, if (dw.full_heads) .full else .conf, dw.limit, null);
                 dr.deinit();
                 if (dw.active != null and m.onEngine()) mlx.engine.trim();
@@ -2102,7 +2103,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 fake_cache.step = st.n;
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
-                ctx.arch_ctx.dsv41.request = req;
+                dsv41_state.ctxOf(&ctx).request = req;
                 ctx.argmax_only = (hdr.flags & 1) != 0;
                 ctx.allow_suppress = (hdr.flags & 2) != 0;
                 {
@@ -2122,7 +2123,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 fake_cache.step = st.n;
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
-                ctx.arch_ctx.dsv41.request = req;
+                dsv41_state.ctxOf(&ctx).request = req;
                 try dsv41FinishImpl(self, &ctx, hdr.prev_accepted);
                 if (req != null and req.?.ablation != null and m.onEngine()) mlx.engine.trim();
             },
@@ -2268,7 +2269,7 @@ test "a TP follower adopts media and provisions existing and fresh request block
     try mounted.wide_cache.put(t.allocator, 20, .{});
     var shell: Trunk = undefined;
     shell.arch_state = .{};
-    shell.arch_state.dsv41.model = &m;
+    dsv41_state.of(&shell).model = &m;
     m.recorded = null;
     const priced = (try @import("arch.zig").planArena(&shell, 20)).?;
     try t.expectEqual(mounted.billedArenaBytesWith(.{}) + @import("../tensor/pool_class.zig").poolBytes(capacity), priced);
@@ -2364,17 +2365,17 @@ test "dsv41 warm: the wide warm plans every compressed-row count of every ratio,
 
 test "dsv41BeginGroupVerify: validates and opens local verify before broadcasting begin_group" {
     const t = std.testing;
-    const saved_size = tp.size;
-    const saved_rank = tp.rank;
-    const saved_sup = tp.suppress_lead;
+    const saved_size = tp.shared().size;
+    const saved_rank = tp.shared().rank;
+    const saved_sup = tp.shared().suppress_lead;
     defer {
-        tp.size = saved_size;
-        tp.rank = saved_rank;
-        tp.suppress_lead = saved_sup;
+        tp.shared().size = saved_size;
+        tp.shared().rank = saved_rank;
+        tp.shared().suppress_lead = saved_sup;
     }
-    tp.size = 2;
-    tp.rank = 0;
-    tp.suppress_lead = false;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
+    tp.shared().suppress_lead = false;
 
     var model: dsv41_model.Model = undefined;
     model.gpa = t.allocator;
@@ -2394,11 +2395,11 @@ test "dsv41BeginGroupVerify: validates and opens local verify before broadcastin
         .capture_hidden = null,
         .vision_embeddings = null,
     };
-    ctx.arch_ctx.dsv41.request = &req;
+    dsv41_state.ctxOf(&ctx).request = &req;
 
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
-    xfm.arch_state.dsv41.model = &model;
+    dsv41_state.of(&xfm).model = &model;
 
     // 1. beginVerifyReq fails (too wide) BEFORE leadBeginGroup: must return Dsv41VerifyTooWide
     //    and must not mark req.tp_led or open a verify snapshot.
@@ -2473,15 +2474,15 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
     const expert_plan = @import("../expert_plan.zig");
     const plan_api = @import("../tensor/plan/plan_api.zig");
 
-    const prev_tol = expert_plan.pick_tolerance;
-    defer expert_plan.pick_tolerance = prev_tol;
-    expert_plan.pick_tolerance = 0;
+    const prev_tol = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = prev_tol;
+    expert_plan.shared().pick_tolerance = 0;
 
-    const prev_mode = plan_api.session.mode;
-    const prev_planned = tp.planned_size;
+    const prev_mode = plan_api.current().mode;
+    const prev_planned = tp.shared().planned_size;
     defer {
-        plan_api.session.mode = prev_mode;
-        tp.planned_size = prev_planned;
+        plan_api.current().mode = prev_mode;
+        tp.shared().planned_size = prev_planned;
     }
 
     var m: dsv41_model.Model = undefined;
@@ -2499,7 +2500,7 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
     m.dspark_exact = true;
 
     var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
-    xfm.arch_state.dsv41.model = &m;
+    dsv41_state.of(&xfm).model = &m;
 
     // 1. Baseline STQ model with no loop early exit is widthExact and allows copyArm.
     try t.expect(m.widthExactLinears());
@@ -2537,16 +2538,16 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
 
     // 3. Under TP (`tp.on()`), earlyExitActive is false so early exit is inert across widthExact/props/cache.
     lp.depth = 3;
-    plan_api.session.mode = .dry;
-    tp.planned_size = 2;
+    plan_api.current().mode = .dry;
+    tp.shared().planned_size = 2;
     try t.expect(tp.on());
     try t.expect(!lp.earlyExitActive());
     try t.expect(m.widthExact());
     try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) != null);
 
     // Restore non-TP state and turn off early exit.
-    plan_api.session.mode = prev_mode;
-    tp.planned_size = prev_planned;
+    plan_api.current().mode = prev_mode;
+    tp.shared().planned_size = prev_planned;
     lp.early_exit_cos = 0.0;
 
     // 4. Streamed hook with pick_tolerance > 0 disables widthExact & copyArm,
@@ -2583,14 +2584,14 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
     } };
     try t.expect(m.widthExact());
 
-    expert_plan.pick_tolerance = 0.3;
+    expert_plan.shared().pick_tolerance = 0.3;
     try t.expect(!m.widthExact());
     try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) == null);
     // Resident hook ignores pick_tolerance.
     mock.resident = true;
     try t.expect(m.widthExact());
     mock.resident = false;
-    expert_plan.pick_tolerance = 0;
+    expert_plan.shared().pick_tolerance = 0;
 
     // Streamed --expert-cache-bias penalty keeps widthExact & copyArm enabled (both sampled and greedy).
     mock.penalty = true;
@@ -2604,20 +2605,20 @@ test "dsv41_bill: Cooler static-bill defaults to 8192 chunk, steps down 8192->40
     const t = std.testing;
     const bills_ledger = @import("../billing/ledger_plan.zig");
     const bills_policy = @import("../billing/policy.zig");
-    const bills_server_state = @import("../server_state.zig");
+    const bills_server_state = @import("../runtime_state.zig");
     const cooler_side = @import("../cooler_side.zig");
     const settings_resolve = @import("../settings_resolve.zig");
-    const saved_launch = settings_resolve.launch;
-    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_launch = settings_resolve.shared().launch;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
     defer {
-        settings_resolve.launch = saved_launch;
-        bills_server_state.server_config.max_context_size = saved_ctx;
+        settings_resolve.shared().launch = saved_launch;
+        bills_server_state.shared().server_config.max_context_size = saved_ctx;
     }
-    settings_resolve.launch = .{};
-    bills_server_state.server_config.max_context_size = 0;
+    settings_resolve.shared().launch = .{};
+    bills_server_state.shared().server_config.max_context_size = 0;
 
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
-    cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     cfg.max_position_embeddings = 1_048_576;
     cfg.overrides.ctx = 16_384;
@@ -2634,14 +2635,14 @@ test "dsv41_bill: Cooler static-bill defaults to 8192 chunk, steps down 8192->40
     try t.expect(!bounds.max_given);
 
     // Explicit --prefill-chunk-max caps prefillChunkBounds without widening past the user's bound.
-    settings_resolve.launch.prefill_chunk_max = 2048;
+    settings_resolve.shared().launch.prefill_chunk_max = 2048;
     const capped = switch (bills_ledger.prefillChunkBounds(&buf, &cfg)) {
         .bounds => |b| b,
         .refused => return error.TestUnexpectedResult,
     };
     try t.expectEqual(@as(u32, 2048), capped.max);
     try t.expect(capped.max_given);
-    settings_resolve.launch.prefill_chunk_max = null;
+    settings_resolve.shared().launch.prefill_chunk_max = null;
 
     // Monotonic step-down 8192 -> 4096 -> 2048 -> 1024 -> 512 -> refused as room tightens.
     const MockArena = struct {
@@ -2667,8 +2668,8 @@ test "dsv41_bill: Cooler static-bill defaults to 8192 chunk, steps down 8192->40
 
     // CED interior checkpoint stride hook activates encoder-only tailUnread on interior 8192-row chunks.
     try t.expectEqual(@as(?usize, 32768), dsv41_bill.cedCaptureStride(&cfg));
-    try t.expect(tailUnread(cfg.dsv41.?.window, 8192, 8192, false));
-    try t.expect(!tailUnread(cfg.dsv41.?.window, 8192, 8192, true));
+    try t.expect(tailUnread(dsv41_config.ofPtr(&cfg).?.window, 8192, 8192, false));
+    try t.expect(!tailUnread(dsv41_config.ofPtr(&cfg).?.window, 8192, 8192, true));
 }
 
 test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
@@ -3252,17 +3253,17 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was_eng);
 
-    const saved_size = tp.size;
-    const saved_rank = tp.rank;
-    const saved_sup = tp.suppress_lead;
+    const saved_size = tp.shared().size;
+    const saved_rank = tp.shared().rank;
+    const saved_sup = tp.shared().suppress_lead;
     defer {
-        tp.size = saved_size;
-        tp.rank = saved_rank;
-        tp.suppress_lead = saved_sup;
+        tp.shared().size = saved_size;
+        tp.shared().rank = saved_rank;
+        tp.shared().suppress_lead = saved_sup;
     }
-    tp.size = 2;
-    tp.rank = 0;
-    tp.suppress_lead = true;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
+    tp.shared().suppress_lead = true;
 
     const es = mlx.engine.stream();
     const V: usize = 256;
@@ -3347,7 +3348,7 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
     xfm.s = es;
     xfm.expert_stream = null;
     xfm.suppress_mask = null;
-    xfm.arch_state.dsv41.model = model;
+    dsv41_state.of(&xfm).model = model;
 
     var kv_cache = try trunk_mod.KVCache.init(t.allocator, 0);
     defer kv_cache.deinit();
@@ -3423,8 +3424,8 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
     // 5. TP follower (rank=1, size=2) with argmax_only=true & allow_suppress=true fails loudly with
     //    Dsv41InvalidTpPayload when suppress_mask is missing or undersized instead of running unmasked.
     {
-        tp.rank = 1;
-        defer tp.rank = 0;
+        tp.shared().rank = 1;
+        defer tp.shared().rank = 0;
         xfm.suppress_mask = null;
         try expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
         xfm.suppress_mask = tiny_mask;
@@ -3495,7 +3496,7 @@ test "dsv41 model: warmDraftEngram uses draft_engram_warm, enforces guards, skip
     defer _ = mlx.mlx_array_free(emb_w);
     var m: dsv41_model.Model = .{
         .gpa = t.allocator,
-        .s = mlx.mlx_default_cpu_stream_new(),
+        .s = mlx.engine.stream(),
         .cfg = .{
             .layers = 2,
             .dim = 64,
@@ -3787,11 +3788,11 @@ test "dsv41 boot refuses more seats than the offload slab pool admits" {
 // Regression witness for `CollectiveSymmetry.lean`: `ce_resolveGreedyHead_follower_silent_fallthrough`.
 test "dsv41 resolveGreedyHead: TP follower rejects argmax_only whenever !greedy_head" {
     const t = std.testing;
-    const saved_rank = tp.rank;
-    const saved_size = tp.size;
+    const saved_rank = tp.shared().rank;
+    const saved_size = tp.shared().size;
     defer {
-        tp.rank = saved_rank;
-        tp.size = saved_size;
+        tp.shared().rank = saved_rank;
+        tp.shared().size = saved_size;
     }
 
     const head_plan = try tp.SlicePlan.initWithVocab(1, 2, 2, 256, 256);
@@ -3826,8 +3827,8 @@ test "dsv41 resolveGreedyHead: TP follower rejects argmax_only whenever !greedy_
         .allow_suppress = false,
     };
 
-    tp.size = 2;
-    tp.rank = 1;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
 
     // Matching follower with no disqualifier honors argmax_only cleanly.
     const ok = try resolveGreedyHead(&xfm, &m, &ctx);
@@ -3861,15 +3862,15 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     defer @import("../test_support.zig").restoreEngine(was_eng);
     mlx.engine.enabled = true;
 
-    const saved_rank = tp.rank;
-    const saved_size = tp.size;
-    const saved_planned = tp.planned_size;
-    const saved_loopback = tp.loopback_all_gather_for_test;
+    const saved_rank = tp.shared().rank;
+    const saved_size = tp.shared().size;
+    const saved_planned = tp.shared().planned_size;
+    const saved_loopback = tp.shared().loopback_all_gather_for_test;
     defer {
-        tp.rank = saved_rank;
-        tp.size = saved_size;
+        tp.shared().rank = saved_rank;
+        tp.shared().size = saved_size;
         tp.setPlannedSize(saved_planned);
-        tp.loopback_all_gather_for_test = saved_loopback;
+        tp.shared().loopback_all_gather_for_test = saved_loopback;
     }
 
     const s = mlx.engine.stream();
@@ -3974,10 +3975,10 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     defer req1.deinit();
     req1.state = .{ .gpa = t.allocator, .n = 3, .layers = try t.allocator.alloc(dsv41_store.LState, 0) };
 
-    tp.size = 2;
-    tp.rank = 0;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
     tp.setPlannedSize(2);
-    tp.loopback_all_gather_for_test = true;
+    tp.shared().loopback_all_gather_for_test = true;
     dsv41_forward.markov_head_gathers_for_test = 0;
 
     // 1. Leader first draft gathers and caches full_markov_head once in bf16; 2nd draft + draftBatch reuse cache.
@@ -4024,7 +4025,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     // 2. Follower gathers once, latches full_markov_head_cached without retaining tensor, and skips subsequent gathers.
     m.freeFullMarkovHead();
     try t.expect(m.full_markov_head == null and !m.full_markov_head_cached);
-    tp.rank = 1;
+    tp.shared().rank = 1;
     {
         const scope = try dsv41_model.enterForward(m, &req0);
         defer scope.endForward();
@@ -4041,7 +4042,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
 
     // 3. Dry-plan recording never captures a transient dry buffer into full_markov_head.
     m.freeFullMarkovHead();
-    tp.rank = 0;
+    tp.shared().rank = 0;
     const prev_dry_makes = core.dry_makes;
     core.dry_makes = true;
     defer core.dry_makes = prev_dry_makes;

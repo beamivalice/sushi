@@ -7,14 +7,20 @@
 const std = @import("std");
 const metal = @import("metal.zig");
 const expectError = @import("test_expect.zig").expectError;
+const shared_cell = @import("shared_cell.zig");
 
 pub const version: u32 = 3;
 const magic = "SUSHIPLM";
 pub const file_name = "manifest.bin";
 pub const archive_file_name = "archive.bin";
 pub const archives_dir_name = "archives";
-/// A writer's temp file is its own (process and write), so two writers of one manifest never share bytes.
-var temp_seq = std.atomic.Value(u32).init(0);
+/// Process-wide pipeline manifest root and unique temp-file counter, shared across units.
+const ManifestState = struct {
+    temp_seq: std.atomic.Value(u32) = .init(0),
+    configured_buf: [std.fs.max_path_bytes]u8 = @splat(0),
+    configured_len: usize = 0,
+};
+pub const state_cell = shared_cell.Shared(ManifestState, "pipeline_manifest_state", .{});
 
 pub const Kind = enum(u8) {
     /// A function of `sushi.metallib` made as it is: `function` is its name and `key` the engine's table key.
@@ -286,7 +292,7 @@ pub fn planIdentity(key: Key, engine: []const u8, gpu: []const u8, profile: @imp
     return .{ .scope = key.scope, .build = d.final()[0..16].* };
 }
 
-pub fn planPack(a: std.mem.Allocator, io: std.Io, cat: *const CheckpointCatalog) ![32]u8 {
+pub fn planPack(a: std.mem.Allocator, io: std.Io, cat: anytype) ![32]u8 {
     var d: Digest = .{};
     try addPackFromCatalog(&d, a, io, cat);
     for (cat.shards) |shard| {
@@ -360,31 +366,69 @@ fn fileSha256(io: std.Io, path: []const u8) ![digest_len]u8 {
     return sum;
 }
 
-const CheckpointCatalog = @import("checkpoint_catalog.zig").CheckpointCatalog;
+/// Lightweight read-only view over an open checkpoint catalog, decoupling `pipeline_manifest`
+/// from `checkpoint_catalog.zig` so the `cooler` unit has zero dependency on checkpoint loading.
+pub const PackCatalogView = struct {
+    ctx: *const anyopaque,
+    dir_path: []const u8,
+    index_raw: ?[]const u8,
+    shardSizeFn: *const fn (ctx: *const anyopaque, rel_name: []const u8) ?u64,
 
-fn catalogShardSize(catalog: *const CheckpointCatalog, rel_name: []const u8) ?u64 {
-    if (catalog.shardByName(rel_name)) |s| return s.file_size;
-    for (catalog.subdir_shards) |s| if (std.mem.eql(u8, s.name, rel_name)) return s.file_size;
+    pub fn shardSize(self: PackCatalogView, rel_name: []const u8) ?u64 {
+        return self.shardSizeFn(self.ctx, rel_name);
+    }
+};
+
+pub const active_pack_catalog_tls = shared_cell.SharedThreadLocal(?PackCatalogView, "pipeline_manifest_active_catalog", null);
+
+pub const PackCatalogScope = struct {
+    prev: ?PackCatalogView,
+
+    pub fn end(self: PackCatalogScope) void {
+        active_pack_catalog_tls.get().* = self.prev;
+    }
+};
+
+pub fn enterPackCatalog(view: PackCatalogView) PackCatalogScope {
+    const slot = active_pack_catalog_tls.get();
+    const prev = slot.*;
+    slot.* = view;
+    return .{ .prev = prev };
+}
+
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') : (end -= 1) {}
+    return path[0..end];
+}
+
+fn currentCatalogViewFor(dir_path: []const u8) ?PackCatalogView {
+    const view = active_pack_catalog_tls.get().* orelse return null;
+    if (std.mem.eql(u8, trimTrailingSlashes(view.dir_path), trimTrailingSlashes(dir_path))) return view;
     return null;
 }
 
 /// Catalog-backed equivalent of `addPack`: reuses `catalog.index_raw` and pre-stat'd shard sizes
 /// instead of re-reading `model.safetensors.index.json` or re-statting indexed shards on disk, while
 /// producing a bit-exact identical digest to `addPack` across root shards, depth-1 subdirs, stray files, and symlinks.
-pub fn addPackFromCatalog(d: *Digest, a: std.mem.Allocator, io: std.Io, catalog: *const CheckpointCatalog) !void {
-    try addPackImpl(d, a, io, catalog.dir_path, catalog);
+pub fn addPackFromView(d: *Digest, a: std.mem.Allocator, io: std.Io, view: PackCatalogView) !void {
+    try addPackImpl(d, a, io, view.dir_path, view);
+}
+
+pub fn addPackFromCatalog(d: *Digest, a: std.mem.Allocator, io: std.Io, catalog: anytype) !void {
+    try addPackFromView(d, a, io, catalog.packCatalogView());
 }
 
 /// Which pack: its config.json (which carries the pack revision), its index, and the name and size of each shard.
 /// Not the shards' bytes.
 pub fn addPack(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
-    if (CheckpointCatalog.currentFor(dir_path)) |cat| {
-        return addPackImpl(d, a, io, dir_path, cat);
+    if (currentCatalogViewFor(dir_path)) |view| {
+        return addPackImpl(d, a, io, dir_path, view);
     }
     return addPackImpl(d, a, io, dir_path, null);
 }
 
-fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u8, catalog: ?*const CheckpointCatalog) !void {
+fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u8, catalog: ?PackCatalogView) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
     const cfg_bytes: ?[]u8 = dir.readFileAlloc(io, "config.json", a, .limited(64 << 20)) catch |e| switch (e) {
@@ -444,7 +488,7 @@ fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
 
 const ShardInfo = struct { name: []u8, size: u64 };
 
-fn addSubdirShards(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, catalog: ?*const CheckpointCatalog, shards: *std.ArrayList(ShardInfo)) !void {
+fn addSubdirShards(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, catalog: ?PackCatalogView, shards: *std.ArrayList(ShardInfo)) !void {
     var sub = dir.openDir(io, name, .{ .iterate = true }) catch return;
     defer sub.close(io);
     var sit = sub.iterate();
@@ -455,12 +499,12 @@ fn addSubdirShards(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []co
     };
 }
 
-fn addShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, parent: []const u8, name: []const u8, is_symlink: bool, catalog: ?*const CheckpointCatalog, shards: *std.ArrayList(ShardInfo)) !void {
+fn addShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, parent: []const u8, name: []const u8, is_symlink: bool, catalog: ?PackCatalogView, shards: *std.ArrayList(ShardInfo)) !void {
     if (!std.mem.endsWith(u8, name, ".safetensors")) return;
     const shown = if (parent.len == 0) try a.dupe(u8, name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ parent, name });
     errdefer a.free(shown);
     const size = if (catalog) |cat|
-        catalogShardSize(cat, shown) orelse (try shardStatSize(io, dir, name, is_symlink) orelse {
+        cat.shardSize(shown) orelse (try shardStatSize(io, dir, name, is_symlink) orelse {
             a.free(shown);
             return;
         })
@@ -497,23 +541,22 @@ pub fn archiveKeyPath(buf: []u8, root_path: []const u8, scope: [16]u8, archive_b
     return std.fmt.bufPrintSentinel(buf, "{s}/{s}/{s}-{s}.bin", .{ root_path, archives_dir_name, scope, archive_build }, 0);
 }
 
-var configured_buf: [std.fs.max_path_bytes]u8 = undefined;
-var configured_len: usize = 0;
-
 /// Gives the process its manifest root, `rootPath(home)`: the server does this at start. Until then there is none, and
 /// a load reads and writes no manifest.
 pub fn setRootFromHome(home: []const u8) !void {
-    configured_len = (try rootPath(&configured_buf, home)).len;
+    const st = state_cell.get();
+    st.configured_len = (try rootPath(&st.configured_buf, home)).len;
 }
 
 /// TEST-ONLY: the process has no root again.
 pub fn clearRootForTest() void {
     comptime std.debug.assert(@import("builtin").is_test);
-    configured_len = 0;
+    state_cell.get().configured_len = 0;
 }
 
 pub fn configuredRoot() ?[]const u8 {
-    return if (configured_len == 0) null else configured_buf[0..configured_len];
+    const st = state_cell.get();
+    return if (st.configured_len == 0) null else st.configured_buf[0..st.configured_len];
 }
 
 pub const Lookup = union(enum) {
@@ -598,7 +641,7 @@ pub fn write(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: Key, recip
     var dir = try root.createDirPathOpen(io, dir_name, .{});
     defer dir.close(io);
     var temp_buf: [64]u8 = undefined;
-    const temp_name = std.fmt.bufPrint(&temp_buf, "{s}.{d}-{d}.tmp", .{ file_name, std.c.getpid(), temp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
+    const temp_name = std.fmt.bufPrint(&temp_buf, "{s}.{d}-{d}.tmp", .{ file_name, std.c.getpid(), state_cell.get().temp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
     errdefer dir.deleteFile(io, temp_name) catch {};
     try dir.writeFile(io, .{ .sub_path = temp_name, .data = bytes });
     try dir.rename(temp_name, dir, file_name, io);
@@ -894,7 +937,7 @@ pub fn writePlanEnvelope(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, man
     var dir = try root.createDirPathOpen(io, dir_name, .{});
     defer dir.close(io);
     var temp_buf: [envelope_file_name_len + 32]u8 = undefined;
-    const temp_name = std.fmt.bufPrint(&temp_buf, "{s}.{d}-{d}.tmp", .{ final_name, std.c.getpid(), temp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
+    const temp_name = std.fmt.bufPrint(&temp_buf, "{s}.{d}-{d}.tmp", .{ final_name, std.c.getpid(), state_cell.get().temp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
     errdefer dir.deleteFile(io, temp_name) catch {};
     try dir.writeFile(io, .{ .sub_path = temp_name, .data = bytes });
     try dir.rename(temp_name, dir, final_name, io);
@@ -1439,7 +1482,7 @@ fn buildKeyWithDigest(engine_digest: []const u8, arch: []const u8, lib: []const 
 test "pipeline manifest: a process has no root until it is given the home" {
     try testing.expect(configuredRoot() == null);
     try setRootFromHome("/home/someone");
-    defer configured_len = 0;
+    defer state_cell.get().configured_len = 0;
     try testing.expectEqualStrings("/home/someone/.sushi/cache/pipelines", configuredRoot().?);
 }
 
@@ -1477,64 +1520,8 @@ test "pipeline manifest: encoding a large manifest asks for its one buffer, neve
     try testing.expectEqual(out.len, Asked.bytes);
 }
 
-test "pipeline manifest: plan pack tracks dtype, addPackFromCatalog and scoped addPack match addPack bit-for-bit across subdirs, stray shards, and symlinks" {
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    const writeShard = struct {
-        fn w(dir: std.Io.Dir, name: []const u8, payload_len: usize) !void {
-            const hdr = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
-            const total = 8 + hdr.len + payload_len;
-            const buf = try a.alloc(u8, total);
-            defer a.free(buf);
-            @memset(buf, 0);
-            std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
-            @memcpy(buf[8..][0..hdr.len], hdr);
-            try dir.writeFile(io, .{ .sub_path = name, .data = buf });
-        }
-    }.w;
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"dsv41\"}" });
-    try writeShard(tmp.dir, "model-01.safetensors", 16);
-    try writeShard(tmp.dir, "stray.safetensors", 32);
-    try tmp.dir.createDirPath(io, "dflash2");
-    try writeShard(tmp.dir, "dflash2/model.safetensors", 24);
-    try tmp.dir.symLink(io, "model-01.safetensors", "link.safetensors", .{});
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "model.safetensors.index.json",
-        .data = "{\"weight_map\":{\"w\":\"model-01.safetensors\"}}",
-    });
-
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-
-    const direct = try packKey(root);
-
-    var cat = try CheckpointCatalog.open(a, io, root);
-    defer cat.deinit();
-    const original = try planPack(a, io, &cat);
-    var changed = cat;
-    var entries = [_]@TypeOf(cat.tensors[0]){cat.tensors[0]};
-    changed.tensors = &entries;
-    try testing.expectEqual(original, try planPack(a, io, &changed));
-    entries[0].wire_dtype = .i8;
-    try testing.expect(!std.mem.eql(u8, &original, &try planPack(a, io, &changed)));
-    var d_cat: Digest = .{};
-    try addPackFromCatalog(&d_cat, a, io, &cat);
-    try testing.expectEqualSlices(u8, &direct, &d_cat.hex());
-
-    const catalog_mod = @import("checkpoint_catalog.zig");
-    const opens0 = catalog_mod.open_count.load(.monotonic);
-    const parses0 = catalog_mod.shard_parse_count.load(.monotonic);
-    const sc = cat.enter();
-    defer sc.end();
-    const scoped = try packKey(root);
-    try testing.expectEqualSlices(u8, &direct, &scoped);
-    try testing.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
-    try testing.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
-}
+// CheckpointCatalog parity tests live in `checkpoint_catalog.zig` so `pipeline_manifest.zig`
+// stays decoupled from checkpoint loading inside the `cooler` compilation unit.
 
 test "pipeline manifest: binaryUuid is non-zero on macOS and addBuild is zero-allocation and tracks engine_digest" {
     if (comptime @import("builtin").os.tag != .macos) return;
@@ -1775,7 +1762,6 @@ test "pipeline manifest: plan envelope round-trips bit-exact and rejects corrupt
 }
 
 test "pipeline manifest: symlinked shard size changes pack key across root, subdir, symlinked subdir, and catalog parity" {
-    const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1811,24 +1797,6 @@ test "pipeline manifest: symlinked shard size changes pack key across root, subd
     try tmp.dir.writeFile(io, .{ .sub_path = "extdir/ext-1.safetensors", .data = "xyz123" });
     const fourth = try packKey(snap);
     try testing.expect(!std.mem.eql(u8, &third, &fourth));
-
-    // addPackFromCatalog matches packKey bit-for-bit when symlinked shards carry valid safetensors headers.
-    try tmp.dir.deleteFile(io, "snap/dirlink.safetensors");
-    try tmp.dir.deleteFile(io, "snap/dangling.safetensors");
-    const hdr = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
-    var st_buf: [8 + hdr.len + 1]u8 = undefined;
-    std.mem.writeInt(u64, st_buf[0..8], hdr.len, .little);
-    @memcpy(st_buf[8..][0..hdr.len], hdr);
-    st_buf[8 + hdr.len] = 0;
-    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w1", .data = &st_buf });
-    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w2", .data = &st_buf });
-    try tmp.dir.writeFile(io, .{ .sub_path = "extdir/ext-1.safetensors", .data = &st_buf });
-    const direct = try packKey(snap);
-    var cat = try CheckpointCatalog.open(a, io, snap);
-    defer cat.deinit();
-    var d_cat: Digest = .{};
-    try addPackFromCatalog(&d_cat, a, io, &cat);
-    try testing.expectEqualSlices(u8, &direct, &d_cat.hex());
 }
 
 test "pipeline manifest: addArchiveBuild excludes LC_UUID, tracks metallib/gpu/os, and archiveKeyPath isolates archives dir" {

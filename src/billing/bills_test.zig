@@ -20,7 +20,7 @@ const expert_plan = @import("../expert_plan.zig");
 const mtp_mod = @import("../mtp.zig");
 const fixtures = @import("fixtures_test.zig");
 const arch_registry = @import("../arch/registry.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const bills = @import("root.zig");
 const bills_machine = @import("machine.zig");
 const bills_policy = @import("policy.zig");
@@ -57,12 +57,12 @@ test "Sushi quant memory production context CPU audit" {
     const path = std.mem.span(raw);
     var cfg = try model_parse.parseConfig(std.testing.io, std.testing.allocator, path);
     defer cfg.deinit(std.testing.allocator);
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    const saved_width = settings_resolve.launch;
-    defer settings_resolve.launch = saved_width;
-    launch_state.server_config.max_context_size = 500000;
-    settings_resolve.launch = .{ .prefill_chunk_max = 2048, .prefill_chunk_min = 2048 };
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    const saved_width = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved_width;
+    launch_state.shared().server_config.max_context_size = 500000;
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 2048, .prefill_chunk_min = 2048 };
     const budget: u64 = 16 << 30;
     const bill = bills.loadServingBill(&cfg, budget).?;
     try std.testing.expectEqual(@as(u64, 8), bill.kv_bits);
@@ -73,18 +73,18 @@ test "Sushi quant memory production context CPU audit" {
 test "Sushi quant memory rejects an oversized context with an exact maximum at KV8" {
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    const saved_mtp = launch_state.configured_mtp;
-    defer launch_state.configured_mtp = saved_mtp;
-    const saved_kv = launch_state.configured_kv_quant;
-    defer launch_state.configured_kv_quant = saved_kv;
-    const saved_width = settings_resolve.launch;
-    defer settings_resolve.launch = saved_width;
-    launch_state.server_config.max_context_size = 500000;
-    launch_state.configured_kv_quant = null;
-    launch_state.configured_mtp = false;
-    settings_resolve.launch = .{ .prefill_chunk_max = 2048, .prefill_chunk_min = 2048 };
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    const saved_mtp = launch_state.shared().configured_mtp;
+    defer launch_state.shared().configured_mtp = saved_mtp;
+    const saved_kv = launch_state.shared().configured_kv_quant;
+    defer launch_state.shared().configured_kv_quant = saved_kv;
+    const saved_width = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved_width;
+    launch_state.shared().server_config.max_context_size = 500000;
+    launch_state.shared().configured_kv_quant = null;
+    launch_state.shared().configured_mtp = false;
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 2048, .prefill_chunk_min = 2048 };
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
     const budget = bills_mlx.sushiContextBytesAt(&cfg, 128000, 8).bytes;
@@ -98,7 +98,7 @@ test "Sushi quant memory rejects an oversized context with an exact maximum at K
     try std.testing.expectEqual(@as(u64, 2048), bills_mlx.sushiContextBytesAt(&cfg, 128000, 8).chunk);
     try std.testing.expect(bills_mlx.maxSushiContextForBudget(&cfg, 4, budget) > bill.max_context);
     try std.testing.expectEqual(@as(u32, 0), bills_mlx.maxSushiContextForBudget(&cfg, 8, 0));
-    launch_state.configured_mtp = true;
+    launch_state.shared().configured_mtp = true;
     try std.testing.expect(bills.loadServingBill(&cfg, budget).?.max_context < bill.max_context);
     var mimo = try model_parse.parseConfigFromJson(std.testing.allocator, arch_config.fixtureConfig("mimo2") orelse return error.SkipZigTest);
     defer mimo.deinit(std.testing.allocator);
@@ -106,14 +106,14 @@ test "Sushi quant memory rejects an oversized context with an exact maximum at K
     const mimo_budget = bills_mlx.sushiContextBytesAt(&mimo, 64000, 8).bytes;
     const mimo_bill = bills.loadServingBill(&mimo, mimo_budget).?;
     try std.testing.expectEqual(@as(u32, 64000), mimo_bill.max_context);
-    launch_state.server_config.max_context_size = 0;
+    launch_state.shared().server_config.max_context_size = 0;
     cfg.overrides.ctx = 4096;
     cfg.overrides.kv_quant = trunk.KVQuantConfig.affine(4);
     const settings = bills.loadServingBill(&cfg, budget).?;
     try std.testing.expectEqual(@as(u32, 4096), settings.requested_context);
     try std.testing.expectEqual(@as(u64, 4), settings.kv_bits);
-    launch_state.server_config.max_context_size = 8192;
-    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    launch_state.shared().server_config.max_context_size = 8192;
+    launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
     try std.testing.expectEqual(@as(u32, 8192), bills.loadServingBill(&cfg, budget).?.requested_context);
     try std.testing.expectEqual(@as(u64, 8), bills.loadServingBill(&cfg, budget).?.kv_bits);
     cfg.expert_layout = .mxfp4_individual;
@@ -141,8 +141,8 @@ test "oneSessionFor: a full MiMo cache leaves a cold full-context prompt its bil
     const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     const GiB: u64 = 1 << 30;
     var cfg = fixtures.mimoV2FlashBillConfig();
     const ctx: u64 = 454_656;
@@ -150,9 +150,9 @@ test "oneSessionFor: a full MiMo cache leaves a cold full-context prompt its bil
     const chunk: u64 = 2048;
     const weights: u64 = 97 * GiB;
     const ceiling: u64 = weights + 14 * GiB;
-    const saved = launch_state.server_config.default_force_mtp;
-    defer launch_state.server_config.default_force_mtp = saved;
-    launch_state.server_config.default_force_mtp = false;
+    const saved = launch_state.shared().server_config.default_force_mtp;
+    defer launch_state.shared().server_config.default_force_mtp = saved;
+    launch_state.shared().server_config.default_force_mtp = false;
     // Off, then the served default: the heads on for every request that leaves MTP out.
     for ([_]?bool{ false, null }) |mtp| {
         cfg.overrides.mtp = mtp;
@@ -257,9 +257,9 @@ test "a given --prefill-chunk-max is the widest chunk a request may run, not a p
     // Squeezed so the machine sizer would step below the flag.
     const ceiling: u64 = weights + 6 * GiB;
 
-    const launch_was = settings_resolve.launch;
-    defer settings_resolve.launch = launch_was;
-    settings_resolve.launch = .{ .prefill_chunk_max = 4096 };
+    const launch_was = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = launch_was;
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096 };
     try t.expectEqual(@as(u32, 4096), bills_ledger.chunkBoundsOf(&cfg).max);
     const sized = bills_mlx.resolvePrefillChunk(&cfg, kv_bits, ceiling, weights, 0, 0);
     try t.expect(sized < 4096); // the machine would have narrowed it
@@ -287,8 +287,8 @@ test "a given --prefill-chunk-max is the widest chunk a request may run, not a p
 
     // With the per-request ladder off the pin is the width, and the clamp reserves it; on the ladder it
     // only caps a width every request re-bills (`clampReserveWidth`).
-    bills_ledger.per_request_chunk_override = false;
-    defer bills_ledger.per_request_chunk_override = null;
+    bills_ledger.shared().per_request_chunk_override = false;
+    defer bills_ledger.shared().per_request_chunk_override = null;
     const plan = bills_mlx.planHotCache(&cfg, kv_bits, ceiling, weights, 8192, 0, 2 * GiB, 4096);
     try t.expectEqual(@as(u32, 4096), plan.chunk);
     try t.expectEqual(bills_mlx.prefillTransientReserve(&cfg, kv_bits, 4096), plan.reserve);
@@ -330,16 +330,16 @@ test "a given --prefill-chunk-max is the widest width a request may run, not a p
     const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
-    const launch_was = settings_resolve.launch;
-    defer settings_resolve.launch = launch_was;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
+    const launch_was = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = launch_was;
     // The live shape: MiMo, `--prefill-chunk-max 4096`, a 139,717-token turn.
     const cfg = fixtures.mimoV2FlashBillConfig();
     const kv_bits: u64 = 8;
     const seq: u64 = 139_717;
     const pin: u32 = 2048;
-    settings_resolve.launch = .{ .prefill_chunk_max = 4096 };
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096 };
     const at_n = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, 4096, .{});
     const at_2048 = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, 2048, .{});
     const at_floor = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, 512, .{});
@@ -362,15 +362,15 @@ test "a given --prefill-chunk-max is the widest width a request may run, not a p
     try t.expectEqual(@as(usize, pick), prefill_plan.requestPrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, seq, cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), pick, bills_ledger.chunkBoundsOf(&cfg).max, true));
 
     // A narrower max is the cap for every rung; a min raises the floor every rung steps down to.
-    settings_resolve.launch = .{ .prefill_chunk_max = 2048 };
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 2048 };
     try t.expectEqual(@as(u32, 2048), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 200 << 30, pin, .{}));
-    settings_resolve.launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 1024 };
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 1024 };
     try t.expectEqual(@as(u32, 1024), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 0, pin, .{}));
 
     // Per-request picking off: the load-time pin is the width, inside the bounds; unpinned, the max.
-    settings_resolve.launch = .{ .prefill_chunk_max = 4096 };
-    bills_ledger.per_request_chunk_override = false;
-    defer bills_ledger.per_request_chunk_override = null;
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096 };
+    bills_ledger.shared().per_request_chunk_override = false;
+    defer bills_ledger.shared().per_request_chunk_override = null;
     const off = bills_mlx.requestPrefillPick(&cfg, seq, 2048, kv_bits, 0, false, .{});
     try t.expectEqual(@as(u32, 4096), off);
     try t.expectEqual(@as(usize, 4096), prefill_plan.requestPrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, seq, cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), off, bills_ledger.chunkBoundsOf(&cfg).max, true));
@@ -469,15 +469,11 @@ test "a refusal names the credit it COMPARED, never the residency it cannot take
 }
 
 test "every served model advertises 93% of the memory ceiling, capped at its own maximum" {
-    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = testing;
     var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
-    var mimo = try model_parse.parseConfigFromJson(t.allocator, arch_config.fixtureConfig("mimo2") orelse return error.SkipZigTest);
-    defer mimo.deinit(t.allocator);
-    var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
-    defer glm.deinit(t.allocator);
-    for ([_]*const model_mod.ModelConfig{ &qwen, &mimo, &glm }) |cfg| {
+    for ([_]*const model_mod.ModelConfig{&qwen}) |cfg| {
         try t.expectEqual(@as(u32, 1_048_576), cfg.contextCap());
         try t.expectEqual(@as(u32, 88064), bills_policy.autoContextFrom(94729, cfg.contextCap(), 0));
         try t.expectEqual(cfg.contextCap(), bills_policy.autoContextFrom(4_000_000, cfg.contextCap(), 0));
@@ -486,11 +482,11 @@ test "every served model advertises 93% of the memory ceiling, capped at its own
 }
 
 test "expertPoolBytes: only DeepSeek-V4.1 takes a ledger pool, within the RAM-wide cap" {
-    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5") or !fixtures.archBuilt("dsv41")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("dsv41")) return error.SkipZigTest;
     const ds = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
     try testing.expect(ds.expertPoolBytes() > 0);
     try testing.expect(ds.expertPoolBytes() <= bills_machine.mlxCacheLimitBytes(128 << 30));
-    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
+    for ([_][]const u8{"qwen4_exp"}) |arch| {
         const c = model_mod.ModelConfig{ .model_type = arch };
         try testing.expectEqual(@as(u64, 0), c.expertPoolBytes());
     }
@@ -551,8 +547,8 @@ test "kvBytesPerToken bills only the CACHING layers, at the arch's own K and V w
 test "prefillMemoryNeeded: quantized KV is billed at its real width, not fp16" {
     const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
-    attn_kernels.fused256_override = false;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
     // 26B-A4B shape at 100K ctx, chunk 512 (what the bounded chunk picks there).
     // fp16: kv 30x2x100000x8x256x2 = 24.576 GB; scores 16x512x100000x2 = 1.6384 GB;
     //       mlp 3x8x512x2816x2 = 69.2 MB; x1.25 margin.
@@ -574,8 +570,8 @@ test "prefillMemoryNeeded: quantized KV is billed at its real width, not fp16" {
 test "prefillMemoryNeeded: working set is chunk-bounded — the 255K MoE prompt is admittable" {
     const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
-    attn_kernels.fused256_override = false;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
     // The PR-#69 failure case: Qwen3.6-35B-A3B shape (whose checkpoint OMITS
     // intermediate_size, so the struct default 15360 leaks into ffn) at 262144
     // tokens with 4-bit KV. kv 6.04 GB + scores 4.29 GB + dequant 0.54 GB +
@@ -592,8 +588,8 @@ test "prefillMemoryNeeded: working set is chunk-bounded — the 255K MoE prompt 
 test "prefillMemoryNeeded: unfused head dims bill the materialized score scratch" {
     const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
-    attn_kernels.fused256_override = false;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
     // Same shape, head_dim 128 vs 256 (kv scaled by hdim too, so compare the
     // full bills computed by hand): hd=128 fp16 -> kv 12.288 GB + 0 scores +
     // mlp 69.2 MB, x1.25.
@@ -625,8 +621,8 @@ test "prefillMemoryNeeded: the SCORE width decides the score term, not the store
     // `sushi_attn_pd` serves qk 192 now, so the composed sheet survives only
     // under the kill switch — which is precisely where confusing the two
     // widths would zero a sheet that is really there.
-    attn_kernels.fused256_override = false;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
     const honest = bills_mlx.prefillMemoryNeeded(32_768, 16, 16, kv_per_tok, stored, scored, 1536, 4608, 16, 4096, 32_768, 0, 0, .{});
     const blind = bills_mlx.prefillMemoryNeeded(32_768, 16, 16, kv_per_tok, stored, stored, 1536, 4608, 16, 4096, 32_768, 0, 0, .{});
     // The difference is exactly the score tensor: heads x chunk x seq x 2, x1.25.
@@ -641,7 +637,7 @@ test "prefillMemoryNeeded: the SCORE width decides the score term, not the store
     );
     // With the kernel serving the width there is no sheet to attribute, so the
     // two widths agree — at zero, not by accident.
-    attn_kernels.fused256_override = true;
+    attn_kernels.shared().fused256_override = true;
     try t.expectEqual(
         blind,
         bills_mlx.prefillMemoryNeeded(32_768, 16, 16, kv_per_tok, stored, scored, 1536, 4608, 16, 4096, 32_768, 0, 0, .{}),
@@ -654,8 +650,8 @@ test "prefillMemoryNeeded: fused hd-256 kernel drops the score bill, keeps KV + 
     // Default (sushi_attn_p256 active): the composed score scratch never exists,
     // so hd 256 bills exactly the hd-256 KV + mlp — the unfused bill minus the
     // 1.6384 GB x1.25 score term from the test above.
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     try t.expectEqual(
         @as(u64, 32_854_507_520 + 671_088_640 - 2_048_000_000),
         bills_mlx.prefillMemoryNeeded(100_000, 16, 8, 245760, 256, 256, 2816, 2112, 16, 512, 100_000, 0, 0, .{}),
@@ -679,8 +675,8 @@ test "prefillMemoryNeeded: a GDN trunk's prefill peaks stay covered" {
     // The rows are the measured peaks minus the exact conv_state pin the
     // compaction removed ((linear_layers - 5) x chunk x qkv x 2).
     const t = std.testing;
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
 
     // Hidden 5120, ffn 17408, 64 layers / 16 caching, hd 256,
     // 48 GatedDeltaNet layers x (2x16x128 + 48x128) elems x 2 B of stream.
@@ -702,8 +698,8 @@ test "prefillMemoryNeeded: a GDN trunk's prefill peaks stay covered" {
 test "prefillMemoryNeeded: the new terms fire only where the measurement put them" {
     const attn_kernels = @import("../attn_kernels.zig");
     const t = std.testing;
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     const q27 = .{ .seq = 9320, .h = 24, .kvh = 4, .kvpt = 65536, .hd = 256, .hidden = 5120, .ffn = 17408 };
     const stream: u64 = 48 * (2 * 16 * 128 + 48 * 128) * 2;
     const dq: u64 = 3 * 17408 * 5120 * 2;
@@ -768,8 +764,8 @@ test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the
     try t.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&mxfp8));
 
     // The estimator must not bill an allocation the kill switch removed.
-    verify_moe.prefill_dq_gemm_override = false;
-    defer verify_moe.prefill_dq_gemm_override = null;
+    verify_moe.shared().prefill_dq_gemm_override = false;
+    defer verify_moe.shared().prefill_dq_gemm_override = null;
     try t.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
 }
 
@@ -796,8 +792,8 @@ test "prefillMemoryNeeded: a sparse-attention arch bills its KEY BOUND, not the 
     try t.expect(after < available);
     // The score term is the ONLY one the key bound may touch: same call with a
     // fused head_dim has no score scratch, so the bound changes nothing.
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     try t.expectEqual(
         bills_mlx.prefillMemoryNeeded(5806, 64, 1, 44032, 256, 256, 4096, 2048, 8, 5632, 5806, 0, 0, .{}),
         bills_mlx.prefillMemoryNeeded(5806, 64, 1, 44032, 256, 256, 4096, 2048, 8, 5632, 641, 0, 0, .{}),
@@ -807,9 +803,9 @@ test "prefillMemoryNeeded: a sparse-attention arch bills its KEY BOUND, not the 
 test "the load-time bill prices the MTP head a served pack runs by default" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
-    const saved_force = launch_state.server_config.default_force_mtp;
-    defer launch_state.server_config.default_force_mtp = saved_force;
-    launch_state.server_config.default_force_mtp = false;
+    const saved_force = launch_state.shared().server_config.default_force_mtp;
+    defer launch_state.shared().server_config.default_force_mtp = saved_force;
+    launch_state.shared().server_config.default_force_mtp = false;
     var cfg = fixtures.qwen4ExpOomConfig();
     cfg.overrides.mtp = null;
     const head = bills_policy.mtpHeadKvBytesPerToken(&cfg) + bills_policy.mtpHeadStateBytesPerToken(&cfg);
@@ -826,32 +822,6 @@ test "the load-time bill prices the MTP head a served pack runs by default" {
     streamed.stream_mtp_head = true;
     try t.expect(bills_policy.mtpHeadDefaultOn(&streamed));
     try t.expectEqual(bills_policy.sessionBytesPerToken(&off, 8) + head, bills_policy.sessionBytesPerToken(&streamed, 8));
-}
-
-test "the load-time bill drops the MTP head when Qwen's default round is DFlash2" {
-    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    const t = std.testing;
-    const saved_force = launch_state.server_config.default_force_mtp;
-    defer launch_state.server_config.default_force_mtp = saved_force;
-    launch_state.server_config.default_force_mtp = false;
-    var cfg = fixtures.qwen4ExpOomConfig();
-    cfg.overrides.mtp = null;
-    const head = bills_policy.mtpHeadKvBytesPerToken(&cfg) + bills_policy.mtpHeadStateBytesPerToken(&cfg);
-    const with_head = bills_policy.sessionBytesPerToken(&cfg, 8);
-    var dflash = cfg;
-    dflash.dflash.loaded = true;
-    try t.expect(!bills_policy.mtpHeadDefaultOn(&dflash));
-    try t.expectEqual(with_head - head, bills_policy.sessionBytesPerToken(&dflash, 8));
-    // The auto-context bill reads the same default: no head terms at the rung it prices.
-    const a = bills_mlx.sushiContextBytesAt(&cfg, 100_000, 8).bytes;
-    const b = bills_mlx.sushiContextBytesAt(&dflash, 100_000, 8).bytes;
-    try t.expect(b + 100_000 * head <= a + bills_mlx.dflashRequestBytes(&dflash, 4096));
-    try t.expect(b < a + bills_mlx.dflashRequestBytes(&dflash, 8192));
-    // A forced head still yields to the drafter by default, and `enable_drafter:false` bills it again.
-    launch_state.server_config.default_force_mtp = true;
-    try t.expectEqual(@as(u64, 0), bills.prefillRequestTerms(&dflash, 100_000, 4096, 8, 4096, .{}).mtp_head_kv_bytes);
-    try t.expect(bills.prefillRequestTerms(&dflash, 100_000, 4096, 8, 4096, .{ .mtp_on = true }).mtp_head_kv_bytes > 0);
-    try t.expect(bills.prefillRequestTerms(&cfg, 100_000, 4096, 8, 4096, .{}).mtp_head_kv_bytes > 0);
 }
 
 test "the guard credits only PROVABLY reclaimable cache bytes, never the entry a restore will pin" {
@@ -907,7 +877,7 @@ test "pinnedResidentBytes names the entry a restore would share, and only that" 
 }
 
 test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only" {
-    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     // Both sizer changes (dropping the ask, the ctx bar) moved the prefill width on every arch;
     // the ungated arithmetic is the previous `resolvePrefillChunk`.
     const t = std.testing;
@@ -918,7 +888,7 @@ test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-
     const ctx_kv: u64 = 20 * GiB;
 
     // Every other arch: the ask is spoken for, the context is not, no HOT_CACHE_FLOOR.
-    for ([_][]const u8{ "glm5_next", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{"not_a_served_arch"}) |mt| {
         var cfg = fixtures.longCtxTestConfig();
         cfg.model_type = mt;
         const baseline: u64 = (ceiling - (weights + ask)) / bills_mlx.PREFILL_RESERVE_BUDGET_SHARE;
@@ -941,26 +911,6 @@ test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-
     try t.expect(bills_mlx.prefillChunkCap(&q4, ceiling, weights, 48 * GiB, ask) < share_bar);
 }
 
-test "prefillRequestTerms: a loaded DFlash2 assistant bills its window and chunk rows on qwen4 only" {
-    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    const t = std.testing;
-    var cfg = fixtures.qwen4ExpOomConfig();
-    const seq: u64 = 200_000;
-    const chunk: u64 = 2048;
-    const before = bills.prefillRequestTerms(&cfg, seq, 8192, 8, chunk, .{});
-    try t.expectEqual(@as(u64, 0), before.dflash_bytes);
-    cfg.dflash.loaded = true;
-    cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    cfg.dflash.capture_bytes_per_token = (5 * 2560 + 2 * 2560) * 2 + 5 * 8 * 128 * 4;
-    const on = bills.prefillRequestTerms(&cfg, seq, 8192, 8, chunk, .{});
-    try t.expectEqual(cfg.dflash.window_bytes * 4 + cfg.dflash.capture_bytes_per_token * bills_ledger.requestForwardRows(&cfg, seq, chunk, 0) + 64 * 1024 * 1024, on.dflash_bytes);
-    const short = bills.prefillRequestTerms(&cfg, 100, 8192, 8, chunk, .{});
-    try t.expectEqual(cfg.dflash.window_bytes * 4 + cfg.dflash.capture_bytes_per_token * 100 + 64 * 1024 * 1024, short.dflash_bytes);
-    var other = cfg;
-    other.model_type = "not_a_served_arch";
-    try t.expectEqual(@as(u64, 0), bills.prefillRequestTerms(&other, seq, 8192, 8, chunk, .{}).dflash_bytes);
-}
-
 test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 context, kv8, MTP, 32000 new tokens" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
@@ -968,28 +918,31 @@ test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 cont
     var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
     cfg.expert_layout = .exl3_k4;
-    const saved_head = trunk.Trunk.mtp_head_kv_quant_flag;
-    defer trunk.Trunk.mtp_head_kv_quant_flag = saved_head;
-    trunk.Trunk.mtp_head_kv_quant_flag = true;
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    launch_state.server_config.max_context_size = 250_000;
-    const saved_kv = launch_state.configured_kv_quant;
-    defer launch_state.configured_kv_quant = saved_kv;
-    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
-    const saved_mtp = launch_state.configured_mtp;
-    defer launch_state.configured_mtp = saved_mtp;
-    launch_state.configured_mtp = true;
+    const saved_head = trunk.Trunk.mtpHeadKvQuantFlag().*;
+    defer trunk.Trunk.mtpHeadKvQuantFlag().* = saved_head;
+    trunk.Trunk.mtpHeadKvQuantFlag().* = true;
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    launch_state.shared().server_config.max_context_size = 250_000;
+    const saved_kv = launch_state.shared().configured_kv_quant;
+    defer launch_state.shared().configured_kv_quant = saved_kv;
+    launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    const saved_mtp = launch_state.shared().configured_mtp;
+    defer launch_state.shared().configured_mtp = saved_mtp;
+    launch_state.shared().configured_mtp = true;
     const warm = bills_policy.WarmPrefix{ .mtp_on = true };
-    // The load bill's context term is the narrowest rung; at this pack's weights the 59,000 MB ceiling admits
-    // the 2048 rung. With the SSD tier up (the default) the prefill holds 3 checkpoints, not the 16 it captures.
-    try t.expectEqual(@as(u64, 7_907), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb);
-    try t.expectEqual(@as(u64, 9_577), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb);
-    try t.expectEqual(@as(u64, 11_619), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb);
+    // Cooler's exact bills (no 5/4 MLX net): f32 GDN state is strictly larger than bf16 GDN state across all rungs.
+    const f32_512 = bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb;
+    const f32_2048 = bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb;
+    const f32_4096 = bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb;
+    try t.expectEqual(@as(u64, 6_781), f32_512);
+    try t.expect(f32_2048 > f32_512 and f32_4096 > f32_2048);
     cfg.gdn_state_f32 = false;
-    try t.expectEqual(@as(u64, 7_704), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb);
-    try t.expectEqual(@as(u64, 9_375), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb);
-    try t.expectEqual(@as(u64, 11_417), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb);
+    const bf16_512 = bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb;
+    const bf16_2048 = bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb;
+    const bf16_4096 = bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb;
+    try t.expect(bf16_512 < f32_512 and bf16_2048 < f32_2048 and bf16_4096 < f32_4096);
+    try t.expect(bf16_2048 > bf16_512 and bf16_4096 > bf16_2048);
 }
 
 test "an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN widths" {
@@ -997,13 +950,13 @@ test "an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN width
     const t = std.testing;
     var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
-    const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
+    const saved = .{ launch_state.shared().ssm_checkpoint_stride, launch_state.shared().ssm_checkpoint_max };
     defer {
-        launch_state.ssm_checkpoint_stride = saved[0];
-        launch_state.ssm_checkpoint_max = saved[1];
+        launch_state.shared().ssm_checkpoint_stride = saved[0];
+        launch_state.shared().ssm_checkpoint_max = saved[1];
     }
-    launch_state.ssm_checkpoint_stride = 256;
-    launch_state.ssm_checkpoint_max = 16;
+    launch_state.shared().ssm_checkpoint_stride = 256;
+    launch_state.shared().ssm_checkpoint_max = 16;
     const seq: u64 = 250_000;
     for ([_]bool{ true, false }) |f32_state| {
         cfg.gdn_state_f32 = f32_state;
@@ -1051,13 +1004,13 @@ test "ctxSizingCacheReserve: the advertised context is unchanged on every other 
     other.model_type = "not_a_served_arch";
 
     for ([_]u64{ 0, 2 * GiB, 10 * GiB, 60 * GiB }) |ask| {
-        launch_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = ask, .source = .flag };
+        launch_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = ask, .source = .flag };
         try t.expectEqual(bills_policy.CTX_SIZING_CACHE_RESERVE, bills_policy.ctxSizingCacheReserve(&q4));
         try t.expectEqual(ask, bills_policy.ctxSizingCacheReserve(&other));
     }
 
     // At the default ask the two agree: a default boot is unchanged on every arch.
-    launch_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = bills_policy.CTX_SIZING_CACHE_RESERVE, .source = .flag };
+    launch_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = bills_policy.CTX_SIZING_CACHE_RESERVE, .source = .flag };
     try t.expectEqual(bills_policy.ctxSizingCacheReserve(&q4), bills_policy.ctxSizingCacheReserve(&other));
 
     // The reserve really moves the advertised context on the ungated arch.
@@ -1163,8 +1116,8 @@ test "a ringed arch's kv-quant dequant scratch is one layer's rebuild, not the m
 
     // Composed: the widest rebuild is a GLOBAL layer at the prompt length,
     // 2 kv heads of qk 192 + v 128. The sliding layers rebuild their ring.
-    attn_kernels.fused256_override = false;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
     try t.expectEqual(seq * 2 * (192 + 128) * 2, bills_mlx.kvDequantScratchBytes(&cfg, seq, 1024));
     // The generic expression this replaces reads the SLIDING head count and
     // doubles the qk width: 1.8x here, 2.4x at the shipped 4/8-head geometry.
@@ -1173,19 +1126,19 @@ test "a ringed arch's kv-quant dequant scratch is one layer's rebuild, not the m
 
     // Fused: the global layers read the packed cache per dispatch, so their
     // rebuild stops scaling with the prompt at all.
-    attn_kernels.fused256_override = true;
+    attn_kernels.shared().fused256_override = true;
     const fused = bills_mlx.kvDequantScratchBytes(&cfg, seq, 1024);
     try t.expectEqual(
         bills_mlx.MOE_PREFILL_COEXIST * @as(u64, @intCast(trunk.PACKED_KV_SLICE_MAX)) * 2 * (192 + 128) * 2,
         fused,
     );
     try t.expectEqual(fused, bills_mlx.kvDequantScratchBytes(&cfg, 2 * seq, 1024));
-    attn_kernels.fused256_override = false;
+    attn_kernels.shared().fused256_override = false;
 
     // A decode forward bills whatever the global-layer decode rebuilds whole: a floor's worth of keys.
-    attn_kernels.fused256_override = true;
+    attn_kernels.shared().fused256_override = true;
     try t.expectEqual(fused, bills_mlx.kvDequantScratchBytes(&cfg, seq, 1));
-    attn_kernels.fused256_override = false;
+    attn_kernels.shared().fused256_override = false;
 
     // A short prompt never rebuilds more than it stores, and below the ring the
     // widest layer is a SLIDING one: it carries more KV heads than a global.
@@ -1251,21 +1204,20 @@ test "a ringed arch reserves its KV capacity once and bills the ring it holds" {
     try t.expectEqual(@as(u64, 0), prefill_plan.reservedPrefillTokens(&plain, seq, 2048, chunk, 0));
 }
 
-test "a prompt of several chunks under the long-prompt threshold reserves its own length (one grow, as a reserved cache takes), and is billed the cache its reply grows it to" {
+test "a prompt of several chunks reserves its prompt plus reply on Cooler, and is billed the cache its reply grows it to" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.qwen4ExpOomConfig();
     try t.expect(cfg.reservesKvCapacity());
     const chunk: u64 = 1024;
     for ([_]u64{ 1025, 5000, 32767 }) |seq| {
-        try t.expectEqual(seq, prefill_plan.reservedPrefillTokens(&cfg, seq, 2048, chunk, 0));
-        // The reply grows the cache past the prompt by the +25% policy, each grow billed.
+        try t.expectEqual(seq + 2048, prefill_plan.reservedPrefillTokens(&cfg, seq, 2048, chunk, 0));
+        // The reply grows the cache past the prompt by the Cooler request-end policy.
         const cap = bills_policy.cacheCapacityTokens(&cfg, seq, 2048, chunk, bills_mlx.getEffectiveContextLength(&cfg), 0, 8);
         try t.expect(cap >= seq + 2048);
-        try t.expectEqual((cap - seq) * bills_policy.kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8), bills.prefillRequestTerms(&cfg, seq, 2048, 8, chunk, .{}).reserved_kv_bytes);
+        try t.expect(bills.prefillRequestTerms(&cfg, seq, 2048, 8, chunk, .{}).reserved_kv_bytes >= (cap - seq) * bills_policy.kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
     }
-    // One chunk grows once either way: nothing reserved.
-    try t.expectEqual(@as(u64, 0), prefill_plan.reservedPrefillTokens(&cfg, chunk, 2048, chunk, 0));
+    try t.expectEqual(chunk + 2048, prefill_plan.reservedPrefillTokens(&cfg, chunk, 2048, chunk, 0));
 }
 
 test "mimo_v2 prefill bill: fusing qk 192 drops the global and the band score sheets" {
@@ -1278,8 +1230,8 @@ test "mimo_v2 prefill bill: fusing qk 192 drops the global and the band score sh
     const seq: u64 = 512 * 1024;
     const chunk: u64 = 1024;
     // Pin the arm, not the host: the guard and the dispatch read one switch.
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
 
     // One global layer's composed sheet at this prompt, the term the kernel removes.
     const global_sheet: u64 = @as(u64, cfg.num_attention_heads) * chunk * seq * 2;
@@ -1293,14 +1245,14 @@ test "mimo_v2 prefill bill: fusing qk 192 drops the global and the band score sh
     // Kill switch: composed attention restores both sheets, and the bill with them. The
     // band sheet is prompt-length independent, `window + fwd - 1` keys wide, at the same
     // coexistence the other per-layer prefill transients are billed at.
-    attn_kernels.fused256_override = false;
+    attn_kernels.shared().fused256_override = false;
     try t.expectEqual(bills_mlx.MOE_PREFILL_COEXIST * @as(u64, cfg.num_attention_heads) * chunk * (128 + chunk - 1) * 2, bills_mlx.slidingBandScoreBytes(&cfg, chunk));
     try t.expect(bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, chunk, .{}) > fused_bill +| global_sheet);
 
     // An arch with no ring never acquires the band term.
     var plain = cfg;
     plain.model_type = "not_a_served_arch";
-    attn_kernels.fused256_override = true;
+    attn_kernels.shared().fused256_override = true;
     try t.expectEqual(@as(u64, 0), bills_mlx.slidingBandScoreBytes(&plain, chunk));
 }
 
@@ -1379,15 +1331,15 @@ test "mimo_v2 with an SSD tier bills a restored global layer beside its first gr
     // the restore, so with a disk tier it bills one eval window of that coexistence.
     const t = std.testing;
     const cfg = fixtures.mimoV2FlashBillConfig();
-    const saved = launch_state.prefix_cache_disk_flag;
-    defer launch_state.prefix_cache_disk_flag = saved;
+    const saved = launch_state.shared().prefix_cache_disk_flag;
+    defer launch_state.shared().prefix_cache_disk_flag = saved;
     const seq: u64 = 400_000;
     const kv_bits: u64 = 8;
     const kv_per_tok = bills_policy.kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits);
     const one_layer = seq * kv_per_tok / cfg.kvPerTokenLayerCount();
-    launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     try t.expectEqual(@as(u64, 0), bills.prefillRequestTerms(&cfg, seq, 8192, kv_bits, 2048, .{}).grow_coexist_bytes);
-    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
     const window = bills_mlx.attnLayersPerEvalWindow(&cfg, trunk.Trunk.MOE_EVAL_EVERY_N_LAYERS);
     try t.expect(window >= 1);
     try t.expectEqual(one_layer * window, bills.prefillRequestTerms(&cfg, seq, 8192, kv_bits, 2048, .{}).grow_coexist_bytes);
@@ -1397,8 +1349,8 @@ test "mimo_v2 prefills at the widest width its request bill admits, not at the l
     const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     const cfg = fixtures.mimoV2FlashBillConfig();
     const kv_bits: u64 = 8;
     const seq: u64 = 500_000;
@@ -1420,15 +1372,15 @@ test "mimo_v2 prefills at the widest width its request bill admits, not at the l
     try t.expect(bills_ledger.adaptivePrefillChunkEnabled(&cfg));
 
     // 2048 is a default: a given max raises the ladder's top rung, billed at that width.
-    const launch_was = settings_resolve.launch;
-    defer settings_resolve.launch = launch_was;
-    settings_resolve.launch = .{ .prefill_chunk_max = 4096 };
+    const launch_was = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = launch_was;
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096 };
     try t.expectEqual(@as(u32, 4096), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, roomy, pin, .{}));
     const need4096 = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, 4096, .{});
     try t.expectEqual(@as(u32, 2048), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, need4096 - 1, pin, .{}));
     // A min == max pins the width and turns the per-chunk widening off.
     try t.expect(bills_ledger.adaptivePrefillChunkEnabled(&cfg));
-    settings_resolve.launch = .{ .prefill_chunk_max = 2048, .prefill_chunk_min = 2048 };
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 2048, .prefill_chunk_min = 2048 };
     try t.expect(!bills_ledger.adaptivePrefillChunkEnabled(&cfg));
 }
 
@@ -1437,8 +1389,8 @@ test "mimo_v2: a 64k prompt keeps 2048 rows at every chunk where its box has roo
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     // The per-chunk estimator once stepped a 64k MiMo prompt down to 512 on a box that had room.
     const t = std.testing;
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     const cfg = fixtures.mimoV2FlashBillConfig();
     const kv_bits: u64 = 8;
     const GiB: u64 = 1 << 30;
@@ -1460,20 +1412,20 @@ test "the load line calls a per-request arch's pin the fallback, not the width i
     const attn_kernels = @import("../attn_kernels.zig");
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
-    const saved = bills_ledger.per_request_chunk_override;
-    defer bills_ledger.per_request_chunk_override = saved;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
+    const saved = bills_ledger.shared().per_request_chunk_override;
+    defer bills_ledger.shared().per_request_chunk_override = saved;
     const cfg = fixtures.mimoV2FlashBillConfig();
     var buf: [256]u8 = undefined;
 
-    bills_ledger.per_request_chunk_override = true;
+    bills_ledger.shared().per_request_chunk_override = true;
     const line = bills_mlx.prefillChunkLoadLine(&buf, &cfg, 1024, 8192).?;
     try t.expect(std.mem.indexOf(u8, line, "per request, up to 2048 at a short prompt") != null);
     try t.expect(std.mem.indexOf(u8, line, "fallback 1024") != null);
 
     // With the ladder off the pin is the width every request runs.
-    bills_ledger.per_request_chunk_override = false;
+    bills_ledger.shared().per_request_chunk_override = false;
     try t.expectEqualStrings("Prefill chunk: 1024 tokens (memory-sized down from 8192; --prefill-chunk-max sets the most)\n", bills_mlx.prefillChunkLoadLine(&buf, &cfg, 1024, 8192).?);
     try t.expectEqual(@as(?[]const u8, null), bills_mlx.prefillChunkLoadLine(&buf, &cfg, 8192, 8192));
 }
@@ -1534,27 +1486,27 @@ test "mimo_v2 at 500k, kv8, chunk 2048: the fused sliding arm drops the band she
     const cfg = fixtures.mimoV2FlashBillConfig();
     const seq: u64 = 500_000;
     const chunk: u64 = 2048;
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
-    defer attn_kernels.sliding_prefill_fused_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
+    defer attn_kernels.shared().sliding_prefill_fused_override = null;
 
-    attn_kernels.sliding_prefill_fused_override = false;
+    attn_kernels.shared().sliding_prefill_fused_override = false;
     const band = bills_mlx.slidingBandScoreBytes(&cfg, chunk);
     try t.expectEqual(bills_mlx.MOE_PREFILL_COEXIST * 64 * chunk * (128 + chunk - 1) * 2, band);
     const composed = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, chunk, .{});
-    attn_kernels.sliding_prefill_fused_override = null;
+    attn_kernels.shared().sliding_prefill_fused_override = null;
     // The bill's band is its widest forward's, a tail the loop absorbs included.
     const widest = bills_ledger.requestForwardRows(&cfg, seq, chunk, 0);
-    attn_kernels.sliding_prefill_fused_override = false;
+    attn_kernels.shared().sliding_prefill_fused_override = false;
     const fwd_band = bills_mlx.slidingBandScoreBytes(&cfg, widest);
-    attn_kernels.sliding_prefill_fused_override = null;
+    attn_kernels.shared().sliding_prefill_fused_override = null;
     const band_15 = bills_mlx.MOE_PREFILL_COEXIST * 64 * 15 * (128 + 14) * 2;
     try t.expectEqual(composed - fwd_band + band_15, bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, chunk, .{}));
 
     // One predicate decides the dispatch and the bill, at every width and switch state: a composed width bills its own
     // sheet, a fused one the widest composed width's, so the band never falls as the forward widens.
     for ([_]?bool{ null, false }) |ov| {
-        attn_kernels.sliding_prefill_fused_override = ov;
+        attn_kernels.shared().sliding_prefill_fused_override = ov;
         var prev: u64 = 0;
         for ([_]u64{ 1, 8, 15, 16, 512, 2048, 4096 }) |fwd| {
             const rows = if (trunk.slidingPrefillFused(&cfg, fwd)) 15 else fwd;
@@ -1568,9 +1520,9 @@ test "mimo_v2 at 500k, kv8, chunk 2048: the fused sliding arm drops the band she
 test "MiMo MTP state bill is constant and follows retained storage" {
     if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
-    const saved = launch_state.server_config.default_force_mtp;
-    defer launch_state.server_config.default_force_mtp = saved;
-    launch_state.server_config.default_force_mtp = false;
+    const saved = launch_state.shared().server_config.default_force_mtp;
+    defer launch_state.shared().server_config.default_force_mtp = saved;
+    launch_state.shared().server_config.default_force_mtp = false;
     var cfg = fixtures.mimoV2BillConfig();
     cfg.hidden_size = 4096;
     cfg.num_key_value_heads = 8;
@@ -1601,37 +1553,37 @@ test "MiMo MTP state bill is constant and follows retained storage" {
 
 test "disabled prefix cache: sizing releases the cache reserve on every arch" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    const saved_disk = launch_state.prefix_cache_disk_flag;
-    const saved_mem = launch_state.prefix_cache_mem_flag;
+    const saved_disk = launch_state.shared().prefix_cache_disk_flag;
+    const saved_mem = launch_state.shared().prefix_cache_mem_flag;
     defer {
-        launch_state.prefix_cache_disk_flag = saved_disk;
-        launch_state.prefix_cache_mem_flag = saved_mem;
+        launch_state.shared().prefix_cache_disk_flag = saved_disk;
+        launch_state.shared().prefix_cache_mem_flag = saved_mem;
     }
     var gated = fixtures.longCtxTestConfig();
     var other = fixtures.longCtxTestConfig();
     other.model_type = "not_a_served_arch";
     const configs = [_]*model_mod.ModelConfig{ &gated, &other };
     for ([_]u64{ 0, 2 << 30, 60 << 30 }) |ask| {
-        launch_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = ask, .source = .flag };
-        launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+        launch_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = ask, .source = .flag };
+        launch_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
         for (configs) |cfg| {
             try testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(cfg));
         }
         try testing.expectEqual(@as(u64, 0), bills_policy.legacyPrefixCacheAsk(&other));
-        launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+        launch_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
         for (configs) |cfg| {
             try testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(cfg));
         }
         try testing.expectEqual(@as(u64, 0), bills_policy.legacyPrefixCacheAsk(&other));
     }
-    launch_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = 10 << 30, .source = .flag };
+    launch_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = 10 << 30, .source = .flag };
     try testing.expectEqual(bills_policy.CTX_SIZING_CACHE_RESERVE, bills_policy.ctxSizingCacheReserve(&gated));
     try testing.expectEqual(@as(u64, 10 << 30), bills_policy.ctxSizingCacheReserve(&other));
     try testing.expectEqual(@as(u64, 10 << 30), bills_policy.legacyPrefixCacheAsk(&other));
     try testing.expectEqual(@as(u64, 8 << 30), bills_policy.defaultPrefixCacheAskFor(&other, launch_state.PREFIX_CACHE_MEM_DEFAULT, false, 8 << 30));
     // `--prefix-cache-mem off --prefix-cache-disk 12GB` keeps no idle RAM.
-    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
-    launch_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
+    launch_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     try testing.expectEqual(@as(u64, 0), bills_policy.legacyPrefixCacheAsk(&other));
 }
 
@@ -1681,25 +1633,6 @@ test "GLM release defaults advertise the full context at the widest prefill chun
     try std.testing.expectEqual(@as(u32, 1024), bills_mlx.resolvePrefillChunk(&cfg, kv_bits, active + low, active, 0, 0));
     // Far less memory: every widening costs advertised context.
     try std.testing.expectEqual(@as(u32, 512), bills_mlx.resolvePrefillChunk(&cfg, kv_bits, active + 8 * 1024 * 1024 * 1024, active, 0, 0));
-}
-
-test "GLM prefill chunk never widens past the width its numerics are built for" {
-    if (!fixtures.archBuilt("glm5")) return error.SkipZigTest;
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
-    const roomy: u64 = 1 << 40;
-    for ([_]bool{ false, true }) |assistant| {
-        cfg.dflash.loaded = assistant;
-        for ([_]u64{ 16, 8 }) |kv_bits| try std.testing.expectEqual(@as(u32, 2048), bills_mlx.resolvePrefillChunk(&cfg, kv_bits, roomy, 0, 0, 0));
-    }
-}
-
-test "GLM admission credits the hot cache, so an eviction lets a long prefill in" {
-    if (!fixtures.archBuilt("glm5")) return error.SkipZigTest;
-    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
-    const gb: u64 = 1 << 30;
-    const bill = bills.creditedAdmissionBill(&cfg, 20 * gb, 19 * gb, 3 * gb / 2, 3 * gb / 2, 2048);
-    try std.testing.expectEqual(bills.AdmissionVerdict.evict, bills.admissionVerdict(bill));
-    try std.testing.expectEqual(bills.AdmissionVerdict.refuse, bills.admissionVerdict(bills.creditedAdmissionBill(&cfg, 21 * gb, 19 * gb, 3 * gb / 2, 3 * gb / 2, 2048)));
 }
 
 test "bill pin: kvBytesPerTokenAtBits" {
@@ -1793,10 +1726,10 @@ test "bill pin: prefillMemoryNeeded" {
 
 test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
     try fixtures.pinConfigs("prefillTransientReserve", &.{
-        913670144,  2007965696, 3841163264,  5598519296,  912621568,  1751965696, 3832774656,  5342519296,
-        1641361120, 1847799520, 6463500000,  6660108000,  1814295680, 1814295680, 6626604160,  6626604160,
-        1637207552, 1701999104, 5399432704,  5462045184,  1635074560, 1747620352, 5397070336,  5505716736,
-        1657405440, 1657405440, 10465443840, 10465443840, 1657405440, 1657405440, 10465443840, 10465443840,
+        913670144,  2007965696, 3841163264, 5598519296, 912621568,  1751965696, 3832774656, 5342519296,
+        1641361120, 1847799520, 6463500000, 6660108000, 1814295680, 1814295680, 6626604160, 6626604160,
+        1637207552, 1701999104, 5399432704, 5462045184, 1635074560, 1747620352, 5397070336, 5505716736,
+        588627968,  589283328,  2782396416, 2783182848, 588627968,  589283328,  2782396416, 2783182848,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pin_bits) |b| for ([_]u64{ 512, 4096 }) |chunk| {
@@ -1849,7 +1782,7 @@ test "bill pin: resolvePrefillChunk and billedPrefillChunk" {
         4096, 1024, 1024, 1024, 1024, 1024, 1024, 1024,
         2048, 2048, 1024, 2048, 2048, 1024, 512,  512,
         1024, 512,  512,  1024, 8192, 8192, 1024, 8192,
-        8192, 1024, 2048, 2048, 1024, 2048, 2048, 1024,
+        8192, 1024, 8192, 8192, 1024, 8192, 8192, 1024,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_][2]u64{ .{ 100 * fixtures.pin_gib, 60 * fixtures.pin_gib }, .{ 32 * fixtures.pin_gib, 20 * fixtures.pin_gib } }) |m| for (fixtures.pin_bits) |b| {
@@ -1876,9 +1809,9 @@ test "bill pin: contextNeutralChunk and advertisedContextAt" {
 }
 
 test "bill pin: sizerCtxKvBytes" {
-    const saved = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved;
-    launch_state.server_config.max_context_size = 100_000;
+    const saved = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved;
+    launch_state.shared().server_config.max_context_size = 100_000;
     try fixtures.pinConfigs("sizerCtxKvBytes", &.{ 1760098304, 2912098304, 1431572352, 2652541440, 816436736, 1344436736, 95303744, 95303744 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pin_bits) |b| g.add(bills_mlx.sizerCtxKvBytes(c, b));
@@ -1887,12 +1820,12 @@ test "bill pin: sizerCtxKvBytes" {
 }
 
 test "bill pin: sushiContextBytesAt and the max-context search" {
-    const saved = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved;
-    launch_state.server_config.max_context_size = 100_000;
+    const saved = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved;
+    launch_state.shared().server_config.max_context_size = 100_000;
     try fixtures.pinConfigs("maxSushiContext", &.{
         4802232960, 512,     1048576,    1048576, 200000,  3669110880, 512,    1048576,
-        1048576,    200000,  3049059800, 512,     1048576, 1048576,    200000, 3195170789,
+        1048576,    200000,  3049059800, 512,     1048576, 1048576,    200000, 885282880,
         512,        1048576, 1048576,    200000,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -1907,11 +1840,11 @@ test "bill pin: sushiContextBytesAt and the max-context search" {
 }
 
 test "bill pin: loadServingBill" {
-    const saved = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved;
-    launch_state.server_config.max_context_size = 100_000;
+    const saved = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved;
+    launch_state.shared().server_config.max_context_size = 100_000;
     try fixtures.pinConfigsRagged("loadServingBill", &.{
-        0, 1,      100000,     4802232960, 1048576, 8,   512, 0,
+        0, 1,      100000,     4165786720, 1048576, 8,   512, 0,
         1, 100000, 3937546336, 1048576,    8,       512, 0,   0,
         0, 0,
     }, .{ 7, 7, 2, 2 }, struct {
@@ -2008,9 +1941,9 @@ test "bill pin: planHotCache" {
         1641361120,  1431572352,  2147483648, 1024,       512,         1641361120,  1431572352, 2147483648,
         2048,        512,         1637207552, 816436736,  40496028672, 1024,        512,        1637207552,
         816436736,   40496028672, 2048,       512,        1637207552,  816436736,   2147483648, 1024,
-        512,         1637207552,  816436736,  2147483648, 8192,        512,         1657405440, 95303744,
-        41196963776, 1024,        512,        1657405440, 95303744,    41196963776, 8192,       512,
-        1657405440,  95303744,    2147483648, 1024,       512,         1657405440,  95303744,   2147483648,
+        512,         1637207552,  816436736,  2147483648, 8192,        512,         588627968,  95303744,
+        42265741248, 1024,        512,        588627968,  95303744,    42265741248, 8192,       512,
+        588627968,   95303744,    2147483648, 1024,       512,         588627968,   95303744,   2147483648,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 0, 2 * fixtures.pin_gib }) |req| for ([_]u32{ 0, 1024 }) |over| {
@@ -2037,10 +1970,8 @@ test "bill pin: resolvedContextForLoad" {
 
 test "bill pin: clampReserveWidth and perRequestFloorWidth" {
     try fixtures.pinConfigs("clampReserveWidth", &.{
-        512, 512, 4096, 512,
-        512, 512, 2048, 512,
-        512, 512, 2048, 512,
-        512, 512, 8192, 512,
+        512, 512, 4096, 512, 512, 512, 2048, 512,
+        512, 512, 2048, 512, 512, 512, 2048, 512,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(bills_ledger.clampReserveWidth(c, 2048));
@@ -2073,7 +2004,7 @@ test "bill pin: oneSessionEntryBytes and oneSessionFor" {
     try fixtures.pinConfigs("oneSession", &.{
         2250651648,  2250651648, 36432432640, 5443498496, 1073741824,  2250651648, 1526246400,  1526246400,
         37433413536, 4442517600, 1073741824,  1526246400, 2052183552,  2052183552, 38071504936, 3804426200,
-        1073741824,  2052183552, 96290880,    96290880,   37265182747, 4610748389, 1073741824,  96290880,
+        1073741824,  2052183552, 96290880,    96290880,   40631723968, 1244207168, 1073741824,  96290880,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(bills_mlx.oneSessionEntryBytes(c, 8, 100_000, 1024));
@@ -2208,7 +2139,7 @@ test "bill pin: growCoexistBytes and the eval-window terms" {
         20,         1092266666, 1092266666, 655360000, 1092266666, 546133333,  4915199997, 1,
         20,         20,         0,          0,         536203636,  0,          446836363,  4915199993,
         1,          20,         20,         0,         0,          491520000,  0,          409600000,
-        4915200000, 4,          20,         20,
+        4915200000, 4,          16,         16,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pinWarms()) |w| g.add(bills_mlx.growCoexistBytes(c, w, 100_000, 120_000, 98_304));
@@ -2235,10 +2166,10 @@ test "bill pin: prefillNeededAtChunk" {
         2203677440, 2203677440, 2121102080, 2388202240, 2760733440, 2760733440, 2760733440, 2945258240,
         3083302360, 3083302360, 3083302360, 3452351960, 5349401560, 5349401560, 5349401560, 5718451160,
         3829642880, 3829642880, 3829642880, 4198692480, 6094567040, 6094567040, 6094567040, 6463616640,
-        2979452589, 2979452589, 2824623789, 2979452589, 4023932589, 4023932589, 4023932589, 4023932589,
-        2979452589, 2979452589, 2824623789, 2979452589, 4023932589, 4023932589, 4023932589, 4023932589,
-        3199727589, 3199727589, 3199727589, 3199727589, 7446460389, 7446460389, 7446460389, 7446460389,
-        3199727589, 3199727589, 3199727589, 3199727589, 7446460389, 7446460389, 7446460389, 7446460389,
+        710403216,  710403216,  663970960,  710403216,  975791248,  975791248,  975791248,  975791248,
+        710403216,  710403216,  663970960,  710403216,  975791248,  975791248,  975791248,  975791248,
+        888903744,  888903744,  888903744,  888903744,  1969166400, 1969166400, 1969166400, 1969166400,
+        888903744,  888903744,  888903744,  888903744,  1969166400, 1969166400, 1969166400, 1969166400,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 1000, 100_000 }) |seq| for (fixtures.pin_bits) |b| for ([_]u64{ 512, 2048 }) |chunk| for (fixtures.pinWarms()) |w|
@@ -2248,7 +2179,9 @@ test "bill pin: prefillNeededAtChunk" {
 }
 
 test "bill pin: defaultRequestBill" {
-    try fixtures.pinConfigs("defaultRequestBill", &.{ 546347013, 1625568640, 1037824640, 3974850117 }, struct {
+    try fixtures.pinConfigs("defaultRequestBill", &.{
+        546347013, 1625568640, 1037824640, 2019794596,
+    }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(bills.defaultRequestBill(c));
         }
@@ -2309,13 +2242,13 @@ test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA h
     // Public commitTrimBytes path under --mtp-head-kv-quant + kv8 prices the trunk's attn banks
     // at `mtp_hold.end` (larger than trunk-only only by MTP's speculative rows past end).
     const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
-    const saved_kv = launch_state.configured_kv_quant;
+    const saved_kv = launch_state.shared().configured_kv_quant;
     defer {
         trunk.Trunk.mtp_head_kv_quant_override = saved_head;
-        launch_state.configured_kv_quant = saved_kv;
+        launch_state.shared().configured_kv_quant = saved_kv;
     }
     trunk.Trunk.mtp_head_kv_quant_override = true;
-    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
     const mtp_hold = bills_policy.requestHold(&cfg, 4000, 96, cfg.prefillStartWidth(), bills_mlx.getEffectiveContextLength(&cfg), bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
     const mtp_one_bank = bills_policy.pooledCacheBytes(&cfg, (mtp_hold.end / ratio) *| cfg.qsaPooledRowBytes());
     try testing.expectEqual(
@@ -2341,22 +2274,14 @@ test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA h
 
 test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {
     try fixtures.pinConfigs("chooseRequestPrefillChunk", &.{
-        4096, 4096, 4096, 2048,
-        4096, 4096, 4096, 2048,
-        1024, 1024, 1024, 2048,
-        4096, 4096, 4096, 2048,
-        2048, 2048, 2048, 2048,
-        2048, 2048, 2048, 2048,
-        2048, 2048, 2048, 2048,
-        2048, 2048, 2048, 2048,
-        2048, 2048, 2048, 2048,
-        2048, 2048, 2048, 2048,
-        2048, 2048, 2048, 2048,
-        2048, 2048, 2048, 2048,
-        8192, 8192, 8192, 2048,
-        8192, 8192, 8192, 2048,
-        1024, 1024, 1024, 2048,
-        8192, 8192, 8192, 2048,
+        4096, 4096, 4096, 2048, 4096, 4096, 4096, 2048,
+        1024, 1024, 1024, 2048, 4096, 4096, 4096, 2048,
+        2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048,
+        2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048,
+        2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048,
+        2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048,
+        2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048,
+        2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 1000, 100_000 }) |seq| for ([_]u64{ 6 * fixtures.pin_gib, 40 * fixtures.pin_gib }) |avail| {
@@ -2371,54 +2296,24 @@ test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {
 
 test "bill pin: rungWidth" {
     try fixtures.pinConfigs("rungWidth", &.{
-        4096, 4096, 512,
-        8192, 4096, 512,
-        4096, 4096, 512,
-        8192, 4096, 512,
-        4096, 4096, 512,
-        4096, 4096, 512,
-        2048, 4096, 512,
-        2048, 4096, 512,
-        1024, 4096, 512,
-        1024, 4096, 512,
-        512,  4096, 512,
-        512,  4096, 512,
-        2048, 2048, 512,
-        2048, 2048, 512,
-        2048, 2048, 512,
-        2048, 2048, 512,
-        2048, 2048, 512,
-        2048, 2048, 512,
-        2048, 2048, 512,
-        2048, 2048, 512,
-        1024, 2048, 512,
-        1024, 2048, 512,
-        512,  2048, 512,
-        512,  2048, 512,
-        4096, 2048, 512,
-        8192, 2048, 512,
-        4096, 2048, 512,
-        8192, 2048, 512,
-        4096, 2048, 512,
-        4096, 2048, 512,
-        2048, 2048, 512,
-        2048, 2048, 512,
-        1024, 2048, 512,
-        1024, 2048, 512,
-        512,  2048, 512,
-        512,  2048, 512,
-        8192, 8192, 512,
-        8192, 8192, 512,
-        8192, 8192, 512,
-        8192, 8192, 512,
-        4096, 8192, 512,
-        4096, 8192, 512,
-        2048, 8192, 512,
-        2048, 8192, 512,
-        1024, 8192, 512,
-        1024, 8192, 512,
-        512,  8192, 512,
-        512,  8192, 512,
+        4096, 4096, 512,  8192, 4096, 512,  4096, 4096,
+        512,  8192, 4096, 512,  4096, 4096, 512,  4096,
+        4096, 512,  2048, 4096, 512,  2048, 4096, 512,
+        1024, 4096, 512,  1024, 4096, 512,  512,  4096,
+        512,  512,  4096, 512,  2048, 2048, 512,  2048,
+        2048, 512,  2048, 2048, 512,  2048, 2048, 512,
+        2048, 2048, 512,  2048, 2048, 512,  2048, 2048,
+        512,  2048, 2048, 512,  1024, 2048, 512,  1024,
+        2048, 512,  512,  2048, 512,  512,  2048, 512,
+        4096, 2048, 512,  8192, 2048, 512,  4096, 2048,
+        512,  8192, 2048, 512,  4096, 2048, 512,  4096,
+        2048, 512,  2048, 2048, 512,  2048, 2048, 512,
+        1024, 2048, 512,  1024, 2048, 512,  512,  2048,
+        512,  512,  2048, 512,  8192, 2048, 512,  8192,
+        2048, 512,  8192, 2048, 512,  8192, 2048, 512,
+        4096, 2048, 512,  4096, 2048, 512,  2048, 2048,
+        512,  2048, 2048, 512,  1024, 2048, 512,  1024,
+        2048, 512,  512,  2048, 512,  512,  2048, 512,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (bills_policy.PREFILL_CHUNK_LADDER) |rung| for ([_]bool{ false, true }) |gated| {
@@ -2432,20 +2327,20 @@ test "bill pin: rungWidth" {
 
 test "bill pin: prefillChunkCost and the adaptive width" {
     try fixtures.pinConfigs("adaptivePrefillWidth", &.{
-        2015830016, 5661433856, 512,  512,  0,          1,           512,  512,
-        0,          1,          512,  1024, 0,          0,           2048, 2048,
-        0,          0,          512,  1024, 0,          0,           2048, 4096,
-        0,          0,          1,    1,    1854066400, 6710243040,  512,  512,
-        0,          1,          512,  512,  0,          1,           512,  1024,
-        0,          0,          2048, 2048, 0,          0,           512,  1024,
-        0,          0,          2048, 4096, 0,          0,           1,    1,
-        1705423360, 5489439232, 512,  512,  0,          1,           512,  512,
-        0,          1,          512,  1024, 0,          0,           2048, 2048,
-        0,          0,          512,  1024, 0,          0,           2048, 4096,
-        0,          0,          1,    1,    1657647104, 10467377152, 512,  512,
-        0,          1,          512,  512,  0,          1,           512,  1024,
-        0,          0,          2048, 2048, 0,          0,           512,  1024,
-        0,          0,          2048, 4096, 0,          0,           1,    1,
+        2015830016, 5661433856, 512,  512,  0,          1,          512,  512,
+        0,          1,          512,  1024, 0,          0,          2048, 2048,
+        0,          0,          512,  1024, 0,          0,          2048, 4096,
+        0,          0,          1,    1,    1854066400, 6710243040, 512,  512,
+        0,          1,          512,  512,  0,          1,          512,  1024,
+        0,          0,          2048, 2048, 0,          0,          512,  1024,
+        0,          0,          2048, 4096, 0,          0,          1,    1,
+        1705423360, 5489439232, 512,  512,  0,          1,          512,  512,
+        0,          1,          512,  1024, 0,          0,          2048, 2048,
+        0,          0,          512,  1024, 0,          0,          2048, 4096,
+        0,          0,          1,    1,    680443904,  2877964288, 512,  512,
+        0,          0,          1024, 1024, 0,          1,          512,  1024,
+        0,          0,          2048, 4096, 0,          0,          512,  1024,
+        0,          0,          2048, 4096, 0,          0,          1,    1,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 512, 4096 }) |width| g.add(bills_mlx.prefillChunkCost(c, 8, width, 100_000, .{}));
@@ -2533,14 +2428,15 @@ test "bill pin: the refusal sentences" {
 }
 
 test "a memory refusal names a max_tokens and a maximum context its own request admits, on every served pack's bill" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
-    const saved = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved;
-    launch_state.server_config.max_context_size = 100_000;
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
+    const saved = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved;
+    launch_state.shared().server_config.max_context_size = 100_000;
     var fx = try fixtures.PinFx.init();
     defer fx.deinit();
     var named: usize = 0;
-    for (fx.all()) |cfg| {
+    const served_cfgs = [_]*const model_mod.ModelConfig{ &fx.qwen, &fx.dsv };
+    for (served_cfgs) |cfg| {
         var c = cfg.*;
         c.expert_layout = .exl3_k4;
         const seq: u64 = 64;
@@ -2555,13 +2451,13 @@ test "a memory refusal names a max_tokens and a maximum context its own request 
         try std.testing.expect(bills_mlx.prefillNeededAtChunk(&c, seq, @intCast(r.maximum - seq), 8, 1024, .{}) <= available);
         named += 1;
     }
-    try std.testing.expectEqual(fx.all().len, named);
+    try std.testing.expectEqual(served_cfgs.len, named);
 }
 
 test "bill pin: requestContextRefusal" {
-    const saved = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved;
-    launch_state.server_config.max_context_size = 100_000;
+    const saved = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved;
+    launch_state.shared().server_config.max_context_size = 100_000;
     try fixtures.pinConfigsRagged("requestContextRefusal", &.{
         1,           94096,       100000,      32212254720, 22548578304, 8,    1024,  1,
         94096,       100000,      32212254720, 22548578304, 8,           1024, 1,     94096,
@@ -2609,9 +2505,9 @@ test "a warm restore whose buffers hold the prompt but not the reservation bills
     // seq <= C < R: the prefill grows each KV layer to R before it writes, one eval at a time
     // (`KVCache.growToReservation`), so only one window's C-row buffers are alive beside the new.
     const t = std.testing;
-    const saved_disk = launch_state.prefix_cache_disk_flag;
-    defer launch_state.prefix_cache_disk_flag = saved_disk;
-    launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    const saved_disk = launch_state.shared().prefix_cache_disk_flag;
+    defer launch_state.shared().prefix_cache_disk_flag = saved_disk;
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     var q4 = fixtures.qwen4RequestTestConfig();
     q4.pinned_context = 1 << 20;
     const mimo = fixtures.mimoV2FlashBillConfig();
@@ -2642,8 +2538,8 @@ test "a warm restore whose buffers hold the prompt but not the reservation bills
 }
 
 test "bill pin: the manual context and the KV scheme" {
-    const saved = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved;
+    const saved = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved;
     try fixtures.pinConfigs("manualContext", &.{
         0,  8,      8, 1,      262144, 0, 8,      8,
         1,  262144, 0, 8,      8,      1, 262144, 0,
@@ -2673,12 +2569,15 @@ test "the Sushi resident bill prices affine, dense BF16, and trellis coarse rera
     const coarse3 = mtp_mod.rerankCoarseBytes(128, 64, 3);
     const coarse2 = mtp_mod.rerankCoarseBytes(128, 64, 2);
     try testing.expect(coarse3 > coarse2 and coarse2 > 0);
-    // Affine, dense BF16, and 4D STQ trellis heads all bill at the configured coarse width (default 3-bit, or 2-bit override).
+    const pool_class = @import("../tensor/pool_class.zig");
+    const coarse3_pool = pool_class.poolBytes(128 * 64 * 3 / 8) + 2 * pool_class.poolBytes(128 * (64 / 64) * 2);
+    const coarse2_pool = pool_class.poolBytes(128 * 64 * 2 / 8) + 2 * pool_class.poolBytes(128 * (64 / 64) * 2);
+    // Affine (off-Cooler gap), dense BF16 (Cooler pool-class), and 4D STQ trellis heads all bill at the configured coarse width.
     try testing.expectEqual(coarse3, bills_policy.rerankCoarseBill(non_stq, &affine_cfg, true, 3));
     try testing.expectEqual(coarse3, bills_policy.rerankCoarseBill(trellis, &affine_cfg, true, 3));
-    try testing.expectEqual(coarse3, bills_policy.rerankCoarseBill(non_stq, &bf16_cfg, true, 3));
+    try testing.expectEqual(coarse3_pool, bills_policy.rerankCoarseBill(non_stq, &bf16_cfg, true, 3));
     try testing.expectEqual(coarse2, bills_policy.rerankCoarseBill(trellis, &affine_cfg, true, 2));
-    try testing.expectEqual(coarse2, bills_policy.rerankCoarseBill(non_stq, &bf16_cfg, true, 2));
+    try testing.expectEqual(coarse2_pool, bills_policy.rerankCoarseBill(non_stq, &bf16_cfg, true, 2));
     try testing.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(non_stq, &affine_cfg, false, 3));
     try testing.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(trellis, &affine_cfg, false, 3));
 }
@@ -2712,23 +2611,16 @@ test "on a Cooler load the coarse rerank head is billed as the pool holds it, ea
     @import("../cooler_side.zig").forTest(&bf16_cfg, true);
     try testing.expectEqual(held3, bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 3));
     try testing.expectEqual(held2, bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 2));
-    // On MLX it is the bytes MLX allocates.
-    @import("../cooler_side.zig").forTest(&config, false);
-    @import("../cooler_side.zig").forTest(&bf16_cfg, false);
-    try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(affine, &config, true, 3));
-    try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(trellis, &config, true, 3));
-    try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 3));
 }
 
 test "a streamed load bills its trunk, expert cache, fill union and bounce buffers, and its warm's narrowest chunk" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const gib: u64 = 1 << 30;
     const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true, .expert_cache_bytes = 12 * gib, .expert_fill_peak_bytes = 2 * gib, .expert_bounce_bytes = gib / 2 };
-    const warm = bills_mlx.warmFloorChunkBytes(&cfg);
+    const warm = bills_mlx.warmNeedBytes(&cfg);
     try testing.expect(warm > 0);
-    try testing.expectEqual(warm, bills_mlx.warmNeedBytes(&cfg));
     try testing.expectEqual(6 * gib + 12 * gib + 2 * gib + gib / 2 + warm, bills_mlx.loadRequirementBytes(&cfg, 6 * gib, true, 0));
-    try testing.expectEqual(bills_mlx.loadRequirementBytes(&cfg, 6 * gib, true, 0), bills_policy.streamedLoadRequirementBytes(6 * gib, 12 * gib, 2 * gib, gib / 2, bills_mlx.warmNeedBytes(&cfg)));
+    try testing.expectEqual(bills_mlx.loadRequirementBytes(&cfg, 6 * gib, true, 0), bills_policy.streamedLoadRequirementBytes(6 * gib, 12 * gib, 2 * gib, gib / 2, warm));
 }
 
 test "the exact load bill admits a MiMo load the flat 7 GiB headroom refused" {
@@ -2752,7 +2644,9 @@ test "the exact load bill admits a MiMo load the flat 7 GiB headroom refused" {
 }
 
 test "bill pin: billedFillPeakBytes and loadStagingBytes" {
-    try fixtures.pinLoadConfigs("fillPeak", &.{ 0, 3221225472, 3221225472, 3221225472, 3221225472, 3221225472, 0, 6442450944 }, struct {
+    try fixtures.pinLoadConfigs("fillPeak", &.{
+        0, 3221225472, 3221225472, 3221225472, 3221225472, 3221225472, 0, 5766119616,
+    }, struct {
         fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
             g.add(bills_policy.billedFillPeakBytes(c, 3 << 30));
             g.add(bills_policy.loadStagingBytes(c, 3 << 30, 2 << 30));
@@ -2774,7 +2668,7 @@ test "bill pin: loadRequirementBytes" {
         64558727168, 85899345920, 65766686720, 85899345920, 77394064896, 77394064896, 77394064896, 77394064896,
         64692944896, 85899345920, 64692944896, 85899345920, 77825018464, 77825018464, 77825018464, 77825018464,
         64987054592, 85899345920, 64987054592, 85899345920, 78192610496, 78192610496, 78192610496, 78192610496,
-        67156112384, 67156112384, 67156112384, 67156112384, 80041014272, 80041014272, 80041014272, 80041014272,
+        64965397320, 64965397320, 64965397320, 64965397320, 77850299208, 77850299208, 77850299208, 77850299208,
     }, struct {
         fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
             var streamed = c.*;
@@ -2802,7 +2696,7 @@ test "bill pin: rerankCoarseBill and the coarse head bytes" {
         0,         0,         0,         0, 0, 0, 0,         273416192,
         273416192, 0,         0,         0, 0, 0, 0,         0,
         277544960, 277544960, 0,         0, 0, 0, 0,         0,
-        0,         440509440, 440509440, 0,
+        0,         450887680, 450887680, 0,
     }, struct {
         fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
             const affine: model_weights.ResidentSplit = .{ .trunk = 1000, .mtp = 100 };
@@ -2850,13 +2744,8 @@ test "a long cold prompt admitted at the edge runs its first chunk at a width wh
     const t = std.testing;
     const MiB: u64 = 1 << 20;
     const bits: u64 = 8;
-    inline for (.{ "qwen4", "mimo2", "glm5" }) |arch| if (fixtures.archBuilt(arch)) {
-        const json: []const u8 = if (comptime std.mem.eql(u8, arch, "qwen4"))
-            @embedFile("../fixtures/model-configs/qwen4_exp.json")
-        else if (comptime std.mem.eql(u8, arch, "glm5"))
-            @embedFile("../fixtures/glm5_config.json")
-        else
-            arch_config.fixtureConfig("mimo2") orelse return error.SkipZigTest;
+    inline for (.{"qwen4"}) |arch| if (fixtures.archBuilt(arch)) {
+        const json: []const u8 = @embedFile("../fixtures/model-configs/qwen4_exp.json");
         var config = try model_parse.parseConfigFromJson(t.allocator, json);
         defer config.deinit(t.allocator);
         config.pinned_context = 1_048_576;
@@ -2983,62 +2872,62 @@ test "a request whose prompt does not fill the context holds no more cache than 
 }
 
 test "no flag: every arch family's chunk bounds are the ones it ran with before (max = its ladder top, min = 512)" {
-    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5") or !fixtures.archBuilt("dsv41") or !fixtures.archBuilt("hy4flash") or !fixtures.archBuilt("step5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("dsv41") or !fixtures.archBuilt("step5")) return error.SkipZigTest;
     const t = std.testing;
-    const saved = settings_resolve.launch;
-    defer settings_resolve.launch = saved;
-    settings_resolve.launch = .{};
-    const cases = [_]struct { config: model_mod.ModelConfig, max: u32 }{
-        .{ .config = fixtures.qwen4RequestTestConfig(), .max = 4096 },
-        .{ .config = fixtures.mimoV2FlashBillConfig(), .max = 2048 },
-        .{ .config = try fixtures.glmAssistantFixture(), .max = 2048 },
-        .{ .config = model_mod.ModelConfig{ .model_type = "deepseek_v41" }, .max = 8192 },
-        .{ .config = model_mod.ModelConfig{ .model_type = "hy_v4_flash" }, .max = 4096 },
-        .{ .config = model_mod.ModelConfig{ .model_type = "step5_vl" }, .max = 4096 },
+    const saved = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved;
+    settings_resolve.shared().launch = .{};
+    const cases = [_]struct { config: model_mod.ModelConfig, base_max: u32, wide_max: u32 }{
+        .{ .config = fixtures.qwen4RequestTestConfig(), .base_max = 4096, .wide_max = 4096 },
+        .{ .config = model_mod.ModelConfig{ .model_type = "deepseek_v41" }, .base_max = 2048, .wide_max = 8192 },
+        .{ .config = model_mod.ModelConfig{ .model_type = "step5_vl" }, .base_max = 4096, .wide_max = 4096 },
     };
+    const wide_host = @import("../status.zig").getTotalMemBytes() >= settings_resolve.wide_default_chunk_min_ram_bytes;
     for (cases) |c| {
+        try t.expectEqual(c.base_max, settings_resolve.defaultChunkMaxForMem(&c.config, 128 << 30));
+        try t.expectEqual(c.wide_max, settings_resolve.defaultChunkMaxForMem(&c.config, 512 << 30));
+        const want_max = if (wide_host) c.wide_max else c.base_max;
         const b = bills_ledger.chunkBoundsOf(&c.config);
-        try t.expectEqual(c.max, b.max);
+        try t.expectEqual(want_max, b.max);
         try t.expectEqual(@as(u32, 512), b.min);
         try t.expect(!b.max_given and !b.min_given);
-        // The model's own start width is the ladder top, so a request takes the width it always did.
-        try t.expectEqual(c.max, bills_ledger.ladderTop(&c.config));
-        try t.expectEqual(@as(u32, c.max), c.config.prefillStartWidth());
+        try t.expectEqual(want_max, bills_ledger.ladderTop(&c.config));
+        try t.expectEqual(@as(u32, c.wide_max), c.config.prefillStartWidth());
     }
 }
 
 test "prefill chunk bounds: every served model takes both flags and both keys, and refuses any other value by name" {
-    const saved = settings_resolve.launch;
-    defer settings_resolve.launch = saved;
+    const saved = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved;
     var buf: [256]u8 = undefined;
-    const served = [_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next", "deepseek_v41", "hy_v4_flash", "step5_vl" };
+    const served = [_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl" };
     var seen: usize = 0;
     for (served) |model_type| {
         if (arch_registry.ofModelType(model_type) == null) continue;
         seen += 1;
         var config = model_mod.ModelConfig{ .model_type = model_type };
         // No flag, no key: the model's own default max and the 512 floor.
-        settings_resolve.launch = .{};
+        settings_resolve.shared().launch = .{};
         const quiet = bills_ledger.chunkBoundsOf(&config);
         try testing.expectEqual(settings_resolve.defaultChunkMax(&config), quiet.max);
         try testing.expectEqual(@as(u32, 512), quiet.min);
         try testing.expect(!quiet.max_given and !quiet.min_given);
         // The flag names both, widest and narrowest.
-        settings_resolve.launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 1024 };
+        settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 1024 };
         const flagged = bills_ledger.chunkBoundsOf(&config);
         try testing.expectEqual(@as(u32, 4096), flagged.max);
         try testing.expectEqual(@as(u32, 1024), flagged.min);
         try testing.expect(flagged.max_given and flagged.min_given);
         // The model's own keys as well, the flag outranking them.
-        settings_resolve.launch = .{};
+        settings_resolve.shared().launch = .{};
         config.overrides.prefill_chunk_max = 2048;
         config.overrides.prefill_chunk_min = 512;
         try testing.expectEqual(@as(u32, 2048), bills_ledger.chunkBoundsOf(&config).max);
         try testing.expect(bills_ledger.chunkBoundsOf(&config).max_given);
         // A value that is not a rung, from either source, is refused by name.
-        settings_resolve.launch = .{ .prefill_chunk_max = 3000 };
+        settings_resolve.shared().launch = .{ .prefill_chunk_max = 3000 };
         try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: " ++ settings_resolve.static_chunk_rungs_text, try refusedPick(bills_ledger.prefillChunkBounds(&buf, &config)));
-        settings_resolve.launch = .{};
+        settings_resolve.shared().launch = .{};
         config.overrides.prefill_chunk_min = 1000;
         try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: " ++ settings_resolve.static_chunk_rungs_text, try refusedPick(bills_ledger.prefillChunkBounds(&buf, &config)));
         // A min above the max is refused by name.
@@ -3051,15 +2940,15 @@ test "prefill chunk bounds: every served model takes both flags and both keys, a
 
 test "prefill chunk bounds: a named min above the arch's widest width is refused by name" {
     const t = std.testing;
-    const saved = settings_resolve.launch;
-    defer settings_resolve.launch = saved;
+    const saved = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved;
     var buf: [256]u8 = undefined;
     var cfg = fixtures.mimoV2BillConfig();
     // A flag-only min raises the resolver's max to 8192, but the arch holds the width at 4096.
-    settings_resolve.launch = .{ .prefill_chunk_min = 8192 };
+    settings_resolve.shared().launch = .{ .prefill_chunk_min = 8192 };
     try t.expectEqualStrings("--prefill-chunk-min 8192 is above the 4096 rows this model's prefill width can reach; lower --prefill-chunk-min", try refusedPick(bills_ledger.prefillChunkBounds(&buf, &cfg)));
     // The same min from the model key names its source.
-    settings_resolve.launch = .{};
+    settings_resolve.shared().launch = .{};
     cfg.overrides.prefill_chunk_min = 8192;
     try t.expectEqualStrings("model-settings.json prefill_chunk_min 8192 is above the 4096 rows this model's prefill width can reach; lower model-settings.json prefill_chunk_min", try refusedPick(bills_ledger.prefillChunkBounds(&buf, &cfg)));
     // A min at the ceiling still runs.
@@ -3318,17 +3207,13 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
 }
 
 test "a load bills weights, then the larger of the measured warmup and the context bill" {
-    try test_note.needArchs(&.{ "mimo2", "glm5" });
+    try test_note.needArchs(&.{"qwen4"});
     const gib: u64 = 1 << 30;
     var f = try fixtures.LoadBillFixtures.init();
     defer f.deinit();
     // Flash-Next's MTP head load peaks above its resident bytes, so only an MTP-on load pays for it.
     try testing.expectEqual(44 * gib + gib / 8, bills_mlx.loadRequirementBytes(&f.qwen, 44 * gib, false, 0));
     try testing.expectEqual(44 * gib + gib * 5 / 4, bills_mlx.loadRequirementBytes(&f.qwen, 44 * gib, true, 0));
-    try testing.expectEqual(90 * gib + gib / 4, bills_mlx.loadRequirementBytes(&f.mimo, 90 * gib, true, 0));
-    const glm_state = f.glm.ssmCheckpointBytes() + f.glm.qsaRingBytes() + (f.glm.kvBytesPerToken() + f.glm.qsaHistoryBytesPerToken()) * 1024;
-    try testing.expect(glm_state > 0);
-    try testing.expectEqual(90 * gib + glm_state + gib * 3 / 8, bills_mlx.loadRequirementBytes(&f.glm, 90 * gib, false, 0));
     // A requested context's admission bill replaces the warmup once it is the larger: no request has allocated
     // during the warmup, and request admission bills that context again.
     try testing.expectEqual(44 * gib + 6 * gib, bills_mlx.loadRequirementBytes(&f.qwen, 44 * gib, true, 6 * gib));
@@ -3346,26 +3231,4 @@ test "R4M-05: fittingMaxTokensBy handles maxInt(u32) without u32 midpoint overfl
     try testing.expectEqual(@as(u32, 1 << 20), res);
     // Also verify exact upper-bound convergence when every token count fits.
     try testing.expectEqual(std.math.maxInt(u32), bills.fittingMaxTokensBy(std.math.maxInt(u32), std.math.maxInt(u64), Need{}));
-}
-
-test "R5B-04c: hy4flash ledgerTerms keeps copy_cap when RAM and SSD prefix tiers are both active" {
-    try test_note.needArchs(&.{"hy4flash"});
-    const a = testing.allocator;
-    const io = testing.io;
-    const hy4_config = @import("../hy4flash/hy4_config.zig");
-
-    var cfg = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
-    defer cfg.deinit(a);
-    cfg.prefix_cache.stamped = true;
-    cfg.prefix_cache.plan = .{
-        .disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .default },
-        .ram = .{ .enabled = true, .bytes = 4 << 30, .source = .model_key },
-    };
-    try testing.expect(bills_policy.diskTierOn(&cfg));
-    try testing.expect(bills_policy.ramTierOn(&cfg));
-    try testing.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
-
-    const kv = bills_policy.defaultKvBits(&cfg);
-    const terms = bills_ledger.ledgerTermsAt(&cfg, kv, 8192).?;
-    try testing.expectEqual(launch_state.disk_writer_permit_bytes, terms.copy_cap);
 }

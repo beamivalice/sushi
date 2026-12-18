@@ -50,6 +50,7 @@
 //! native Zig safetensors reads land directly into Cooler Metal buffers or MLX arrays.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
 const prefix_arch = @import("arch/prefix.zig");
@@ -253,9 +254,9 @@ pub const DiskTier = struct {
         opts: InitOptions,
     ) !DiskTier {
         if (base_dir.len == 0 or !std.fs.path.isAbsolute(base_dir)) return error.BadDiskCacheDir;
-        const shared = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, fingerprint });
-        var root = shared;
-        defer if (root.ptr != shared.ptr) allocator.free(shared);
+        const shared_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, fingerprint });
+        var root = shared_dir;
+        defer if (root.ptr != shared_dir.ptr) allocator.free(shared_dir);
         errdefer allocator.free(root);
         try io_util.makeDirPath(io, base_dir);
         _ = disk_placement.ensureCacheRootSentinel(io, base_dir);
@@ -263,26 +264,26 @@ pub const DiskTier = struct {
         const gate = try disk_placement.lockNamespaceGate(io, base_dir, fingerprint);
         var lock: ?std.Io.File = null;
         errdefer if (lock) |f| f.close(io);
-        errdefer if (root.ptr != shared.ptr) disk_placement.deleteTreeAbsolute(io, root);
+        errdefer if (root.ptr != shared_dir.ptr) disk_placement.deleteTreeAbsolute(io, root);
         {
             defer gate.close(io);
             try io_util.makeDirPath(io, root);
-            lock = try disk_placement.lockRoot(io, shared);
+            lock = try disk_placement.lockRoot(io, shared_dir);
             if (lock == null) {
-                const own = try disk_placement.ownPrivateRoot(allocator, io, shared);
+                const own = try disk_placement.ownPrivateRoot(allocator, io, shared_dir);
                 root = own.root;
                 lock = own.lock;
             }
         }
-        if (root.ptr != shared.ptr) {
-            log.info("[disk-cache] {s} is in use by another sushi process: this one keeps a private SSD tier at {s}, removed at exit\n", .{ shared, root });
+        if (root.ptr != shared_dir.ptr) {
+            log.info("[disk-cache] {s} is in use by another sushi process: this one keeps a private SSD tier at {s}, removed at exit\n", .{ shared_dir, root });
         }
-        disk_placement.reapPrivateRoots(allocator, io, shared);
+        disk_placement.reapPrivateRoots(allocator, io, shared_dir);
         var fs = try kv_disk_fs.Fs.open(allocator, io, root);
         errdefer fs.close();
         const stats = try allocator.create(write_stats.Stats);
         errdefer allocator.destroy(stats);
-        stats.* = .{ .parent = &write_stats.process };
+        stats.* = .{ .parent = &write_stats.shared().process };
         var self: DiskTier = .{
             .allocator = allocator,
             .io = io,
@@ -297,7 +298,7 @@ pub const DiskTier = struct {
             .total_bytes = 0,
             .counter = 0,
             .root_lock = lock,
-            .private_root = root.ptr != shared.ptr,
+            .private_root = root.ptr != shared_dir.ptr,
             .fs = fs,
         };
         self.fs.stats = stats;
@@ -322,7 +323,7 @@ pub const DiskTier = struct {
     pub fn enableBackgroundWriter(self: *DiskTier) void {
         if (self.writer != null) return;
         const w = self.allocator.create(disk_writer.Writer) catch return;
-        w.* = disk_writer.Writer.init(self.allocator, self.io);
+        w.* = disk_writer.Writer.init(self.allocator, io_util.local(self.io));
         w.permit_bytes = self.writer_permit_bytes;
         w.stats = self.stats;
         w.start() catch {
@@ -398,7 +399,7 @@ pub const DiskTier = struct {
                 std.heap.c_allocator.free(job.root);
                 std.heap.c_allocator.destroy(job);
             }
-            disk_placement.sweepBase(std.heap.c_allocator, job.io, job.base, job.root, job.max_bytes);
+            disk_placement.sweepBase(std.heap.c_allocator, io_util.local(job.io), job.base, job.root, job.max_bytes);
         }
     };
 
@@ -423,7 +424,7 @@ pub const DiskTier = struct {
             self.sweepSiblings();
             return;
         };
-        job.* = .{ .io = self.io, .base = base_copy, .root = root_copy, .max_bytes = self.max_bytes };
+        job.* = .{ .io = io_util.local(self.io), .base = base_copy, .root = root_copy, .max_bytes = self.max_bytes };
         self.sibling_sweep_thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, SiblingSweepJob.run, .{job}) catch {
             std.heap.c_allocator.free(base_copy);
             std.heap.c_allocator.free(root_copy);
@@ -458,8 +459,9 @@ pub const DiskTier = struct {
         self.entries.deinit(self.allocator);
         self.fs.close();
         // Removed under its lock, so no other tier reaps it mid-delete.
-        if (self.private_root) disk_placement.deleteTreeAbsolute(self.io, self.root);
-        if (self.root_lock) |f| f.close(self.io);
+        const local_io = io_util.local(self.io);
+        if (self.private_root) disk_placement.deleteTreeAbsolute(local_io, self.root);
+        if (self.root_lock) |f| f.close(local_io);
         self.root_lock = null;
         self.allocator.destroy(self.stats);
         self.allocator.free(self.root);
@@ -739,10 +741,16 @@ pub const clampAdd = kv_disk_types.clampAdd;
 pub const commonPrefixLen = kv_disk_types.commonPrefixLen;
 
 /// Test seam: false makes every commit write all its chunks instead of hard-linking a donor's.
-pub var chunk_share_override: ?bool = null;
+pub const SharedState = struct {
+    chunk_share_override: ?bool = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "kv_disk_cache_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn chunkShareEnabled() bool {
-    return chunk_share_override orelse true;
+    return shared().chunk_share_override orelse true;
 }
 
 pub const statFile = kv_disk_fs.statFile;

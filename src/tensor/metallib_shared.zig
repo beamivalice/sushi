@@ -4,30 +4,29 @@
 
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
-const matmul = @import("matmul.zig");
-const hc = @import("../hc_kernels.zig");
-const sparse = @import("../sparse_select.zig");
-const sampler = @import("../sampler_draw.zig");
-const trunk = @import("../trunk.zig");
-const attn = @import("../attn_kernels.zig");
-const router = @import("../moe_router.zig");
-const stream_compute = @import("../moe_stream_compute.zig");
-const gqmv = @import("../moe_gqmv.zig");
-const expert_bf16 = @import("../expert_bf16_kernels.zig");
-const fast8_dense = @import("../fast8_dense.zig");
-const fast6_dense = @import("../fast6_dense.zig");
-const fp8 = @import("../fp8_block.zig");
-const fp8_int8 = @import("../fp8_int8_nax.zig");
-const mtp = @import("../mtp.zig");
-const mtp_dense = @import("../mtp_dense_rows.zig");
-const mtp_qmv = @import("../mtp_qmv.zig");
-const verify_moe = @import("../verify_moe.zig");
-const verify_qmm = @import("../verify_qmm.zig");
-const affine_int8 = @import("../affine_int8_nax.zig");
-const dflash_conv = @import("../dflash_conv.zig");
-const dflash_qmv = @import("../dflash_qmv.zig");
-const kv_quant = @import("../kv_quant.zig");
-const loop_ops = @import("loop_ops.zig");
+const shared_msl = @import("../kernels/shared_msl.zig");
+const fast8_dense = @import("../kernels/fast8_dense_msl.zig");
+const fast6_dense = @import("../kernels/fast6_dense_msl.zig");
+const matmul = shared_msl.matmul;
+const hc = shared_msl.hc;
+const sparse = shared_msl.sparse;
+const sampler = shared_msl.sampler;
+const trunk = shared_msl.trunk;
+const attn = shared_msl.attn;
+const router = shared_msl.router;
+const stream_compute = shared_msl.stream_compute;
+const gqmv = shared_msl.gqmv;
+const expert_bf16 = shared_msl.expert_bf16;
+const fp8 = shared_msl.fp8;
+const fp8_int8 = shared_msl.fp8_int8;
+const mtp = shared_msl.mtp;
+const mtp_dense = shared_msl.mtp_dense;
+const mtp_qmv = shared_msl.mtp_qmv;
+const verify_moe = shared_msl.verify_moe;
+const verify_qmm = shared_msl.verify_qmm;
+const affine_int8 = shared_msl.affine_int8;
+const kv_quant = shared_msl.kv_quant;
+const loop_ops = shared_msl.loop_ops;
 
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -308,13 +307,6 @@ fn mtpQmvTileFcFilter(targs: []const custom.RuntimeTarg) bool {
     const pair_ok = (fast == 1 and rps == 2) or (fast == 0 and rps == 4);
     const vpt: i32 = if (fast != 0) 8 else 4;
     return pair_ok and m >= 1 and gs >= vpt and @rem(gs, vpt) == 0;
-}
-
-fn dflashGateUpActFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const m = findIntTarg(targs, "M") orelse return false;
-    const n = findIntTarg(targs, "N") orelse return false;
-    const k = findIntTarg(targs, "K") orelse return false;
-    return m >= 1 and n >= 1 and k >= 64 and @rem(k, 64) == 0;
 }
 
 fn mtpQmvStreamFcFilter(targs: []const custom.RuntimeTarg) bool {
@@ -2072,82 +2064,6 @@ const static_specs = [_]KernelSpec{
             .{ .name = "BM", .kind = .ct_int, .ints = &.{ 64, 128 } },
             .{ .name = "ALIGNED_N", .kind = .fc_bool },
         },
-    },
-
-    // ── src/dflash_conv.zig (2 kernels) ──
-    .{
-        .name = "sushi_dflash_two_tap_bf16",
-        .source = dflash_conv.SOURCE,
-        .inputs = &.{
-            .{ .name = "hidden", .ty = fix(.bfloat16) },
-            .{ .name = "dynamic", .ty = fix(.bfloat16) },
-            .{ .name = "base", .ty = fix(.bfloat16) },
-        },
-        .outputs = &.{.{ .name = "y", .ty = fix(.bfloat16) }},
-        .params = &.{
-            .{ .name = "L", .kind = .fc_int },
-            .{ .name = "H", .kind = .fc_int },
-            .{ .name = "GS", .kind = .fc_int },
-        },
-    },
-    .{
-        .name = "sushi_dflash_two_tap_bf16_add",
-        .source = dflash_conv.SOURCE_ADD,
-        .inputs = &.{
-            .{ .name = "hidden", .ty = fix(.bfloat16) },
-            .{ .name = "dynamic", .ty = fix(.bfloat16) },
-            .{ .name = "base", .ty = fix(.bfloat16) },
-            .{ .name = "residual", .ty = fix(.bfloat16) },
-        },
-        .outputs = &.{.{ .name = "y", .ty = fix(.bfloat16) }},
-        .params = &.{
-            .{ .name = "L", .kind = .fc_int },
-            .{ .name = "H", .kind = .fc_int },
-            .{ .name = "GS", .kind = .fc_int },
-        },
-    },
-
-    // ── src/dflash_qmv.zig (2 kernels) ──
-    .{
-        .name = "sushi_dflash_a4_wide",
-        .source = dflash_qmv.SOURCE,
-        .inputs = &.{
-            .{ .name = "x", .ty = par("T") },
-            .{ .name = "w", .ty = fix(.uint32) },
-            .{ .name = "sc", .ty = par("T") },
-            .{ .name = "bi", .ty = par("T") },
-        },
-        .outputs = &.{.{ .name = "y", .ty = par("T") }},
-        .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
-            .{ .name = "M", .kind = .fc_int },
-            .{ .name = "N", .kind = .fc_int },
-            .{ .name = "K", .kind = .fc_int },
-            .{ .name = "NV", .kind = .ct_int, .ints = &.{8} },
-        },
-    },
-    .{
-        .name = "sushi_dflash_a4_gate_up_act",
-        .header = dflash_qmv.ACT_HEADER,
-        .source = dflash_qmv.ACT_SOURCE,
-        .inputs = &.{
-            .{ .name = "x", .ty = fix(.bfloat16) },
-            .{ .name = "gw", .ty = fix(.uint32) },
-            .{ .name = "gsc", .ty = fix(.bfloat16) },
-            .{ .name = "gbi", .ty = fix(.bfloat16) },
-            .{ .name = "uw", .ty = fix(.uint32) },
-            .{ .name = "usc", .ty = fix(.bfloat16) },
-            .{ .name = "ubi", .ty = fix(.bfloat16) },
-            .{ .name = "sigmoid", .ty = fix(.bfloat16) },
-        },
-        .outputs = &.{.{ .name = "y", .ty = fix(.bfloat16) }},
-        .params = &.{
-            .{ .name = "M", .kind = .fc_int },
-            .{ .name = "N", .kind = .fc_int },
-            .{ .name = "K", .kind = .fc_int },
-            .{ .name = "NV", .kind = .fc_int, .ints = &.{ 3, 8 } },
-        },
-        .fc_filter = dflashGateUpActFcFilter,
     },
 
     // ── src/tensor/loop_ops.zig (10 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──

@@ -108,7 +108,7 @@ pub fn applyStored(o: *Ops, x: Arr, b: Bank) !Arr {
 
 /// Loads `<base>.{trellis,suh,svh}` as a trellis bank when present, else null.
 pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: api.Stream) !?Bank {
-    const load_s = if (s.ctx == null and api.engine.active) api.stream() else s;
+    const load_s = if (s.ctx == null and api.engine.isActive()) api.stream() else s;
     const t = (try trunk_stq.load(w, base, dec, owned, gpa, load_s)) orelse return null;
     return .{ .w = t.w, .suh = t.s, .svh = t.b, .dec = dec.? };
 }
@@ -241,7 +241,7 @@ test "step5 stq: loadExperts refuses pack-order .trellis tensor by name" {
 
 test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token ID" {
     try api.requireGpu();
-    const was = api.engine.enabled;
+    const was = api.engine.isEnabled();
     api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     const scope = api.enter(api.stream());
@@ -442,13 +442,12 @@ test "step5 stq: routedAs rejects non-whole swiglu limit" {
 
 test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even when TF32 is enabled on NAX" {
     try api.requireGpu();
-    const step5_held = @import("step5_held.zig");
     const test_support = @import("../test_support.zig");
     const matmul = @import("../tensor/matmul.zig");
     const fwd = @import("step5_forward.zig");
 
-    step5_held.releaseHeld();
-    const was = api.engine.enabled;
+    @import("../test_rest.zig").releaseHeld();
+    const was = api.engine.isEnabled();
     defer test_support.restoreEngine(was);
     api.engine.enabled = true;
     defer {
@@ -543,12 +542,11 @@ test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even whe
 
 test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical to 1-row decode" {
     try api.requireGpu();
-    const step5_held = @import("step5_held.zig");
     const test_support = @import("../test_support.zig");
     const fwd = @import("step5_forward.zig");
 
-    step5_held.releaseHeld();
-    const was = api.engine.enabled;
+    @import("../test_rest.zig").releaseHeld();
+    const was = api.engine.isEnabled();
     defer test_support.restoreEngine(was);
     api.engine.enabled = true;
     defer {
@@ -624,7 +622,6 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
     const dir = std.mem.span(dir_ptr);
     try api.requireGpu();
 
-    const step5_held = @import("step5_held.zig");
     const step5_load = @import("step5_load.zig");
     const step5_model = @import("step5_model.zig");
     const model_parse = @import("../model_parse.zig");
@@ -632,15 +629,15 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
     const expert_stream = @import("../expert_stream.zig");
     const test_support = @import("../test_support.zig");
 
-    step5_held.releaseHeld();
-    const was = api.engine.enabled;
-    const was_own = api.engine.own_weights;
+    @import("../test_rest.zig").releaseHeld();
+    const was = api.engine.isEnabled();
+    const was_own = api.engine.ownWeights();
     defer {
-        api.engine.own_weights = was_own;
+        api.engine.setOwnWeights(was_own);
         test_support.restoreEngine(was);
     }
     api.engine.enabled = true;
-    api.engine.own_weights = true;
+    api.engine.setOwnWeights(true);
     defer {
         api.engine.close();
         api.engine.trim();
@@ -654,7 +651,7 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
     const io = std.Io.Threaded.global_single_threaded.io();
     var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
-    const own = cfg.step5 orelse return error.Step5ConfigMissing;
+    const own = @import("step5_config.zig").of(&cfg) orelse return error.Step5ConfigMissing;
     const quant = try readQuant(io, a, dir);
     if (quant.expert) |dec| try exl3.kernels.prepareGemmNax(dec, .tile_major, es);
     if (quant.trunk) |dec| try exl3.kernels.prepareGemmNax(dec, .pack, es);
@@ -740,7 +737,7 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
 test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI8 with parity and clean fallback" {
     try api.requireGpu();
     const test_support = @import("../test_support.zig");
-    const was = api.engine.enabled;
+    const was = api.engine.isEnabled();
     defer test_support.restoreEngine(was);
     api.engine.enabled = true;
     defer {

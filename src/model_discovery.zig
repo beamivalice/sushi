@@ -12,20 +12,25 @@
 //! On-demand load + LRU eviction live in plan 05 phases 2-5 and depend on
 //! plan 01 Phase 0 (detangling Trunk state).
 
-const arch_packs = @import("arch/config.zig");
 const disk_placement = @import("disk_placement.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const log = @import("log.zig");
 const pack_state = @import("pack_state.zig");
-// Only the pure JSON contract predicate is referenced — lazy analysis keeps
-// dflash.zig's mlx FFI out of this filesystem-only module.
-const dflash = @import("dflash.zig");
 const model_settings = @import("model_settings.zig");
+
+/// Returns true when a config.json root declares a legacy DFlash2 sidecar contract
+/// (`block_size`, `mask_token_id`, `target_layer_ids`, optionally nested under `dflash_config`).
+fn isDflashConfigJson(root: std.json.ObjectMap) bool {
+    const dc = if (root.get("dflash_config")) |v| (if (v == .object) v.object else null) else null;
+    const has_bs = root.get("block_size") != null or (dc != null and dc.?.get("block_size") != null);
+    const has_mask = root.get("mask_token_id") != null or (dc != null and dc.?.get("mask_token_id") != null);
+    const has_targets = root.get("target_layer_ids") != null or (dc != null and dc.?.get("target_layer_ids") != null);
+    return has_bs and has_mask and has_targets;
+}
 const mtp = @import("mtp.zig");
 const expert_stream_store = @import("expert_stream/store.zig");
-const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const ngram_store = @import("ngram_store.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
@@ -105,7 +110,7 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     // The DFlash contract outranks model_type: a DFlash2 sidecar is
     // config-indistinguishable from its trunk family without this probe (one
     // predicate, shared with the loader's own detection).
-    if (dflash.isDflashConfigJson(root)) return .drafter;
+    if (isDflashConfigJson(root)) return .drafter;
     const mt_str: []const u8 = if (root.get("model_type")) |mt_val| blk: {
         if (mt_val != .string) return .missing_or_unparseable;
         break :blk mt_val.string;
@@ -402,7 +407,7 @@ pub const ModelKind = enum {
     pub fn describe(self: ModelKind) []const u8 {
         return switch (self) {
             .chat => "a chat model",
-            .drafter => "a speculative-decoding drafter sidecar, not a standalone model (load it via --drafter beside its " ++ arch_packs.dflash_targets_or ++ " target)",
+            .drafter => "a retired speculative-decoding drafter sidecar, not a standalone model",
             .unsupported => "an architecture sushi does not support",
         };
     }
@@ -1175,40 +1180,9 @@ pub fn probeModelDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const
 /// clients see context window, dims, MoE-ness, and capabilities (tools/vision)
 /// before a cold load. `found=false` means config.json couldn't be read/parsed.
 /// The RoPE a config.json declares by itself, before any setting or launch flag.
-pub const RopeFacts = struct {
-    /// The window a YaRN factor extends from: the declared original window of a YaRN config, else its own.
-    native: u32 = 0,
-    window: u32 = 0,
-    yarn: bool = false,
-    factor: f32 = 0,
-
-    /// The window the config serves by itself, as `ModelConfig.contextCap` derives it.
-    pub fn cap(self: RopeFacts) u32 {
-        if (!self.yarn or self.factor <= 0) return self.window;
-        const scaled: f64 = @floor(@as(f64, @floatFromInt(self.native)) * self.factor);
-        const widened: u32 = if (scaled >= @as(f64, @floatFromInt(std.math.maxInt(u32)))) std.math.maxInt(u32) else @intFromFloat(scaled);
-        return if (self.window == 0) widened else @min(widened, self.window);
-    }
-};
-
-/// `cfg` is the text block (`text_config`, else the root).
-pub fn ropeFacts(cfg: std.json.ObjectMap) RopeFacts {
-    var out: RopeFacts = .{ .window = jsonU32(cfg, "max_position_embeddings") };
-    out.native = out.window;
-    const rp = cfg.get("rope_parameters") orelse return out;
-    if (rp != .object) return out;
-    const t = rp.object.get("rope_type") orelse return out;
-    if (t != .string or !std.mem.eql(u8, t.string, "yarn")) return out;
-    out.yarn = true;
-    if (rp.object.get("factor")) |f| out.factor = switch (f) {
-        .integer => |i| @floatFromInt(i),
-        .float => |x| @floatCast(x),
-        else => 0,
-    };
-    const orig = jsonU32(rp.object, "original_max_position_embeddings");
-    if (orig > 0) out.native = orig;
-    return out;
-}
+const rope_facts = @import("rope_facts.zig");
+pub const RopeFacts = rope_facts.RopeFacts;
+pub const ropeFacts = rope_facts.ropeFacts;
 
 /// The RoPE of the config.json at `abs_path`; `native` 0 when it cannot be read.
 pub fn readRopeFacts(io: std.Io, allocator: std.mem.Allocator, abs_path: []const u8) RopeFacts {
@@ -1749,19 +1723,19 @@ fn lessThanById(_: void, a: DiscoveredModel, b: DiscoveredModel) bool {
 const testing = std.testing;
 
 test "discoverModels finds flat and org/repo model dirs" {
-    try test_note.needArchs(&.{ "mimo2", "glm5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     try tmp.dir.createDirPath(io, "flat-model");
-    try tmp.dir.writeFile(io, .{ .sub_path = "flat-model/config.json", .data = "{\"model_type\":\"mimo_v2\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "flat-model/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "flat-model/model.safetensors", .data = "x" });
     // HF-style org/repo layout — the DownloadManager / `sushi pull`
     // convention. Must be discovered with id "org/name".
     try tmp.dir.createDirPath(io, "mlx-community/nested-model");
-    try tmp.dir.writeFile(io, .{ .sub_path = "mlx-community/nested-model/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlx-community/nested-model/config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "mlx-community/nested-model/model.safetensors", .data = "x" });
     // Junk that must not surface: an org dir with a non-model child, and a
     // dot-dir.
@@ -1774,10 +1748,10 @@ test "discoverModels finds flat and org/repo model dirs" {
     try std.testing.expectEqual(@as(usize, 2), result.models.len);
     try std.testing.expectEqualStrings("flat-model", result.models[0].id);
     try std.testing.expectEqualStrings("/models-root/flat-model", result.models[0].path);
-    try std.testing.expectEqualStrings("mimo_v2", result.models[0].model_type);
+    try std.testing.expectEqualStrings("qwen4_exp", result.models[0].model_type);
     try std.testing.expectEqualStrings("mlx-community/nested-model", result.models[1].id);
     try std.testing.expectEqualStrings("/models-root/mlx-community/nested-model", result.models[1].path);
-    try std.testing.expectEqualStrings("glm5_next", result.models[1].model_type);
+    try std.testing.expectEqualStrings("deepseek_v41", result.models[1].model_type);
 }
 
 fn writeStreamingQuantFixture(io: std.Io, dir: std.Io.Dir, model_type: []const u8) !void {
@@ -1938,7 +1912,7 @@ test "real qwen checkpoint is a complete streaming discovery candidate" {
 }
 
 test "discoverModelsMany merges roots in order and de-dups by id" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41", "step5" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var a_dir = std.testing.tmpDir(.{ .iterate = true });
@@ -1951,10 +1925,10 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
     // a duplicate entry — it fails the whole registry init, i.e. the server
     // does not start. De-dup is not tidiness here.
     try a_dir.dir.createDirPath(io, "org/shared");
-    try a_dir.dir.writeFile(io, .{ .sub_path = "org/shared/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try a_dir.dir.writeFile(io, .{ .sub_path = "org/shared/config.json", .data = "{\"model_type\":\"step5_vl\"}" });
     try a_dir.dir.writeFile(io, .{ .sub_path = "org/shared/model.safetensors", .data = "x" });
     try a_dir.dir.createDirPath(io, "org/only-in-a");
-    try a_dir.dir.writeFile(io, .{ .sub_path = "org/only-in-a/config.json", .data = "{\"model_type\":\"mimo_v2\"}" });
+    try a_dir.dir.writeFile(io, .{ .sub_path = "org/only-in-a/config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
     try a_dir.dir.writeFile(io, .{ .sub_path = "org/only-in-a/model.safetensors", .data = "x" });
     try b_dir.dir.createDirPath(io, "org/shared");
     try b_dir.dir.writeFile(io, .{ .sub_path = "org/shared/config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
@@ -1991,7 +1965,7 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
         // registry stores a path nothing can open.
         try std.testing.expect(m.path.len > 0 and m.path[0] == '/');
     }
-    try std.testing.expectEqualStrings("glm5_next", shared_type);
+    try std.testing.expectEqualStrings("step5_vl", shared_type);
     try std.testing.expect(saw_a and saw_b);
 
     // One root behaves exactly like `discoverModels` — the multi path is the
@@ -2014,7 +1988,7 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
 }
 
 test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
-    try test_note.needArchs(&.{"mimo2"});
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2024,7 +1998,7 @@ test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
     // bytes_on_disk feeds /v1/models, the app's RAM column AND
     // model_load.gateEstimateBytes — all of which saw ~0 for a 121 GB model.
     try tmp.dir.createDirPath(io, "blobs");
-    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/cfg", .data = "{\"model_type\":\"mimo_v2\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/cfg", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w1", .data = "0123456789" });
     try tmp.dir.createDirPath(io, "org/snap-model");
     try tmp.dir.symLink(io, "../../blobs/cfg", "org/snap-model/config.json", .{});
@@ -2039,7 +2013,7 @@ test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
 }
 
 test "discovery counts shard bytes that come through symlinks leaving the pack" {
-    try test_note.needArchs(&.{"mimo2"});
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2048,7 +2022,7 @@ test "discovery counts shard bytes that come through symlinks leaving the pack" 
     try tmp.dir.createDirPath(io, "elsewhere");
     try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/engram.safetensors", .data = "0123456789abcdef" });
     try tmp.dir.createDirPath(io, "pack");
-    try tmp.dir.writeFile(io, .{ .sub_path = "pack/config.json", .data = "{\"model_type\":\"mimo_v2\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "pack/own.safetensors", .data = "0123" });
     try tmp.dir.symLink(io, "../elsewhere/engram.safetensors", "pack/engram.safetensors", .{});
     try tmp.dir.symLink(io, "own.safetensors", "pack/alias.safetensors", .{});
@@ -2068,13 +2042,12 @@ test "discovery counts shard bytes that come through symlinks leaving the pack" 
 }
 
 test "bytes_on_disk leaves out a shard holding only tables its arch reads from the SSD (Engram / PLE), on discovery and by path" {
-    try test_note.needArchs(&.{ "hy4flash", "dsv41", "qwen4" });
+    try test_note.needArchs(&.{ "dsv41", "qwen4" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const packs = [_]struct { dir: []const u8, model_type: []const u8, table: []const u8 }{
-        .{ .dir = "hy4", .model_type = "hy_v4_flash", .table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight" },
         .{ .dir = "ds", .model_type = "deepseek_v41", .table = "layers.1.engram.embed.weight" },
         .{ .dir = "q4exp", .model_type = "qwen4_exp", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
         .{ .dir = "q4moe", .model_type = "qwen4_moe", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
@@ -2105,13 +2078,13 @@ test "bytes_on_disk leaves out a shard holding only tables its arch reads from t
 }
 
 test "bytes_total counts every regular file of the pack, a symlink at its target's size, and bytes_on_disk stays the weights" {
-    try test_note.needArchs(&.{"mimo2"});
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const cfg = "{\"model_type\":\"mimo_v2\"}";
+    const cfg = "{\"model_type\":\"qwen4_exp\"}";
     try tmp.dir.createDirPath(io, "elsewhere");
     try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/shared.bin", .data = "0123456789abcdef" });
     try tmp.dir.createDirPath(io, "pack/sub");
@@ -2140,9 +2113,11 @@ test "bytes_total counts every regular file of the pack, a symlink at its target
 }
 
 test "modelKindFromType labels every family (list TYPE column + run preflight)" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     try testing.expectEqual(ModelKind.chat, modelKindFromType("qwen4_exp"));
-    try testing.expectEqual(ModelKind.chat, modelKindFromType("mimo_v2"));
+    try testing.expectEqual(ModelKind.chat, modelKindFromType("deepseek_v41"));
+    try testing.expectEqual(ModelKind.unsupported, modelKindFromType("mimo_v2"));
+    try testing.expectEqual(ModelKind.unsupported, modelKindFromType("glm5_next"));
     try testing.expectEqual(ModelKind.unsupported, modelKindFromType("gemma4"));
     try testing.expectEqual(ModelKind.unsupported, modelKindFromType("qwen3_5_moe"));
     // Drafter sidecars, and genuinely unsupported archs (media
@@ -2274,9 +2249,9 @@ test "lessThanById sorts ascending" {
 
 test "the supported model_type list is the served four" {
     for (@import("model.zig").served_model_types) |t| {
-        try testing.expectEqual(@import("arch/registry.zig").ofModelType(t) != null, isSupportedModelType(t));
+        try testing.expectEqual(@import("arch/meta.zig").ofModelType(t) != null, isSupportedModelType(t));
     }
-    try testing.expectEqual(@import("arch/registry.zig").ofModelType("qwen4_exp") != null, isSupportedModelType("qwen4_exp_text"));
+    try testing.expectEqual(@import("arch/meta.zig").ofModelType("qwen4_exp") != null, isSupportedModelType("qwen4_exp_text"));
     // The config parse reads `glm5_next_text`; discovery has never listed it.
     try testing.expect(!isSupportedModelType("glm5_next_text"));
     for ([_][]const u8{ "qwen3", "qwen3_moe", "qwen3_5_moe", "gemma3_text", "gemma4", "llama", "lfm2", "lfm2_vl", "bert", "totally_made_up_arch" }) |t| {
@@ -2290,72 +2265,6 @@ test "isSupportedQuantMode accepts affine, mxfp4 and mxfp8, rejects nvfp4 and un
     try testing.expect(isSupportedQuantMode("mxfp8"));
     try testing.expect(!isSupportedQuantMode("nvfp4"));
     try testing.expect(!isSupportedQuantMode("fp99"));
-}
-
-test "parseStubMeta mimo_v2 reports routed count and image input without video" {
-    try test_note.needArchs(&.{"mimo2"});
-    const m = parseStubMeta(testing.allocator,
-        \\{"model_type":"mimo_v2", "num_hidden_layers":4, "hidden_size":384,
-        \\ "n_routed_experts":16, "num_experts_per_tok":4, "moe_intermediate_size":192,
-        \\ "moe_layer_freq":[0,1,1,1], "quantization":{"bits":4,"mode":"mxfp4"},
-        \\ "vision_config":{}, "audio_config":{}, "video_token_id":151656}
-    , true);
-    try testing.expect(m.found and m.has_chat and m.is_moe);
-    try testing.expectEqual(@as(u32, 16), m.num_experts);
-    try testing.expectEqual(@as(u32, 1), m.first_moe_layer);
-    try testing.expectEqual(@as(u32, 4), m.quant_bits);
-    try testing.expect(m.has_vision and !m.has_video and !m.has_mtp);
-}
-
-test "mimo_v2 streaming discovery validates MXFP4 headers without a PLE table" {
-    try test_note.needArchs(&.{"mimo2"});
-    const a = testing.allocator;
-    try testing.expect(isSupportedModelType("mimo_v2"));
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const bytes = try expert_stream_fixtures.writeTinyMxfp4Checkpoint(a, tmp.dir, 4, 64, 32);
-    defer a.free(bytes);
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "config.json",
-        .data =
-        \\{"model_type":"mimo_v2", "num_hidden_layers":2, "hidden_size":64,
-        \\ "n_routed_experts":4, "num_experts_per_tok":2, "moe_intermediate_size":32,
-        \\ "moe_layer_freq":[0,1], "quantization":{"bits":4,"mode":"mxfp4"}}
-        ,
-    });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = try tmp.dir.realPath(testing.io, &path_buf);
-    const path = path_buf[0..n];
-    try testing.expectEqual(expert_quant.Layout.mxfp4_split, streamingIndexComplete(testing.io, a, path).?);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mxfp4.safetensors", .data = bytes[0..16] });
-    try testing.expect(streamingIndexComplete(testing.io, a, path) == null);
-}
-
-test "real mimo_v2 original checkpoint discovers complete streamed expert headers" {
-    const source = std.c.getenv("MIMO_V2_SOURCE") orelse return error.SkipZigTest;
-    const layout = streamingIndexComplete(testing.io, testing.allocator, std.mem.span(source)) orelse
-        return error.IncompleteMimoSource;
-    try testing.expectEqual(expert_quant.Layout.mxfp4_individual, layout);
-}
-
-test "mimo_v2 original source discovery validates individual MXFP4 tensors" {
-    try test_note.needArchs(&.{"mimo2"});
-    const a = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const bytes = try expert_quant.writeTinyMxfp4IndividualCheckpoint(a, tmp.dir, 4, 64, 32);
-    defer a.free(bytes);
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "config.json",
-        .data =
-        \\{"model_type":"mimo_v2", "num_hidden_layers":2, "hidden_size":64,
-        \\ "n_routed_experts":4, "num_experts_per_tok":2, "moe_intermediate_size":32,
-        \\ "moe_layer_freq":[0,1], "quantization_config":{"quant_method":"fp8","store_dtype":"mxfp4"}}
-        ,
-    });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = try tmp.dir.realPath(testing.io, &path_buf);
-    try testing.expectEqual(expert_quant.Layout.mxfp4_individual, streamingIndexComplete(testing.io, a, path_buf[0..n]).?);
 }
 
 test "parseStubMeta extracts dims/ctx/quant/MoE + chat/vision capabilities" {
@@ -2519,8 +2428,8 @@ test "readStubMeta frees the config it parses for the context cap, pack revision
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "m");
-    const glm = @embedFile("fixtures/glm5_config.json");
-    const stamped = try std.mem.concat(allocator, u8, &.{ "{\"pack_revision\":{\"id\":\"2.0\",\"unstamped\":[\"engram-a.safetensors\",\"engram-b.safetensors\"]},", glm[std.mem.indexOfScalar(u8, glm, '{').? + 1 ..] });
+    const qwen = @embedFile("fixtures/model-configs/qwen4_exp.json");
+    const stamped = try std.mem.concat(allocator, u8, &.{ "{\"pack_revision\":{\"id\":\"2.0\",\"unstamped\":[\"engram-a.safetensors\",\"engram-b.safetensors\"]},", qwen[std.mem.indexOfScalar(u8, qwen, '{').? + 1 ..] });
     defer allocator.free(stamped);
     try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = stamped });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2688,7 +2597,7 @@ pub fn writePackStub(io: std.Io, dir: std.Io.Dir, sub: []const u8) !void {
     try dir.createDirPath(io, sub);
     const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/config.json", .{sub});
     defer std.testing.allocator.free(path);
-    const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"model_type\":\"{s}\"}}", .{@import("arch/registry.zig").served_model_types[0]});
+    const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"model_type\":\"{s}\"}}", .{@import("arch/meta.zig").served_model_types[0]});
     defer std.testing.allocator.free(body);
     try dir.writeFile(io, .{ .sub_path = path, .data = body });
 }
@@ -2739,7 +2648,7 @@ test "discovery below a root skips tiny-models, test-fixtures and dot folders at
 }
 
 test "a stub states what its arch wires: the dense prefix from moe_layer_freq, the first routed layer, video" {
-    const built = @import("arch/registry.zig").ofModelType;
+    const built = @import("arch/meta.zig").ofModelType;
     if (built("mimo_v2") != null) {
         const mimo = parseStubMeta(testing.allocator, "{\"model_type\":\"mimo_v2\",\"num_hidden_layers\":3,\"moe_layer_freq\":[0,0,1],\"vision_config\":{},\"video_token_id\":9}", true);
         try testing.expectEqual(@as(u32, 2), mimo.first_moe_layer);
@@ -2814,13 +2723,12 @@ fn writeTestShard(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, names: []co
 }
 
 test "a pack with no index leaves out a shard whose every tensor is an arch SSD table" {
-    try test_note.needArchs(&.{ "hy4flash", "dsv41", "qwen4" });
+    try test_note.needArchs(&.{ "dsv41", "qwen4" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const packs = [_]struct { dir: []const u8, config: []const u8, table: []const u8 }{
-        .{ .dir = "hy4", .config = "{\"model_type\":\"hy_v4_flash\"}", .table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight" },
         .{ .dir = "ds", .config = "{\"model_type\":\"deepseek_v41\"}", .table = "layers.1.engram.embed.weight" },
         .{ .dir = "q4", .config = "{\"model_type\":\"qwen4_moe\"}", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
     };
@@ -2851,20 +2759,20 @@ test "a pack with no index leaves out a shard whose every tensor is an arch SSD 
 }
 
 test "a stale index leaves out an arch SSD table shard by its header, not by the stale index's names" {
-    try test_note.needArchs(&.{"hy4flash"});
+    try test_note.needArchs(&.{"dsv41"});
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
-    try tmp.dir.createDirPath(io, "hy4");
-    try tmp.dir.writeFile(io, .{ .sub_path = "hy4/config.json", .data = "{\"model_type\":\"hy_v4_flash\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "hy4/model-1.safetensors", .data = "0123" });
+    const table = "layers.1.engram.embed.weight";
+    try tmp.dir.createDirPath(io, "ds");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ds/config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ds/model-1.safetensors", .data = "0123" });
     // The index names no shard present: stale, so the headers decide.
-    try writeTestShard(io, tmp.dir, "hy4/old.safetensors", &.{table});
-    try tmp.dir.writeFile(io, .{ .sub_path = "hy4/model.safetensors.index.json", .data = "{\"weight_map\":{\"model.norm.weight\":\"gone.safetensors\"}}" });
-    var d = try tmp.dir.openDir(io, "hy4", .{ .iterate = true });
+    try writeTestShard(io, tmp.dir, "ds/old.safetensors", &.{table});
+    try tmp.dir.writeFile(io, .{ .sub_path = "ds/model.safetensors.index.json", .data = "{\"weight_map\":{\"model.norm.weight\":\"gone.safetensors\"}}" });
+    var d = try tmp.dir.openDir(io, "ds", .{ .iterate = true });
     defer d.close(io);
-    const w = weightBytes(io, d, "hy_v4_flash");
+    const w = weightBytes(io, d, "deepseek_v41");
     try std.testing.expectEqual(@as(?u64, 4), w.bytes);
 }
 
@@ -3050,7 +2958,7 @@ test "parseStubMeta falls back to moe_layer_list when moe_layers_enum is absent"
 }
 
 test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_table.bin" {
-    if (comptime !@hasField(@import("arch/registry.zig").Tag, "step5")) {
+    if (comptime !@hasField(@import("arch/meta.zig").Tag, "step5")) {
         test_note.notePartSkipped("step5: not in this build (-Darchs)");
         return error.SkipZigTest;
     }

@@ -4,8 +4,10 @@
 const std = @import("std");
 const metal = @import("../metal.zig");
 const manifest = @import("../pipeline_manifest.zig");
+const split = @import("../unit_split.zig");
+const cooler_call = @import("../cooler_call.zig");
+const io_util = @import("../io_util.zig");
 const registry = @import("pipeline_registry.zig");
-const core = @import("core.zig");
 const stock = @import("stock.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -36,16 +38,18 @@ pub const Archive = metal.BinaryArchive;
 
 var archive_temp_seq = std.atomic.Value(u32).init(0);
 
-pub fn openArchive(path: [:0]const u8) !Archive {
+pub fn openArchive(path: [:0]const u8) metal.Error!Archive {
+    if (comptime split.call_cooler_extern) return cooler_call.call("pc_openArchive", .{path});
     const dev = try metal.device();
     return dev.newBinaryArchive(path);
 }
 
 pub fn lastMetalError() []const u8 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("pc_lastMetalError", .{});
     return metal.lastError();
 }
 
-fn writeArchiveAtomic(io: std.Io, path: [:0]const u8, ctx: anytype, comptime serialize_fn: fn (@TypeOf(ctx), [:0]const u8) anyerror!void) !void {
+pub fn writeArchiveAtomic(io: std.Io, path: [:0]const u8, ctx: anytype, comptime serialize_fn: fn (@TypeOf(ctx), [:0]const u8) anyerror!void) !void {
     var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
     const tmp_path = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}.{d}-{d}.tmp", .{ path, std.c.getpid(), archive_temp_seq.fetchAdd(1, .monotonic) }, 0);
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
@@ -58,7 +62,9 @@ fn serializeMetalArchive(archive: Archive, tmp_path: [:0]const u8) !void {
 }
 
 /// Builds and atomically writes an `MTLBinaryArchive` at `path` for every stock/specialized recipe in `recipes`.
-pub fn writeArchive(io: std.Io, recipes: []const Recipe, path: [:0]const u8) !usize {
+pub fn writeArchive(io_in: std.Io, recipes: []const Recipe, path: [:0]const u8) anyerror!usize {
+    if (comptime split.call_cooler_extern) return cooler_call.call("pc_writeArchive", .{ io_in, recipes, path });
+    const io = io_util.local(io_in);
     const dev = try metal.device();
     const lib = try stock.lib(dev);
     const archive = try dev.newBinaryArchive(null);
@@ -139,13 +145,15 @@ pub const Job = struct {
 };
 
 /// Starts making the pipelines of `recipes` on up to `threads` threads. The recipes outlive `finish`.
-pub fn start(recipes: []const Recipe, threads: usize) !*Job {
+pub fn start(recipes: []const Recipe, threads: usize) anyerror!*Job {
+    if (comptime split.call_cooler_extern) return cooler_call.call("pc_start", .{ recipes, threads });
     return startWithArchive(recipes, threads, null);
 }
 
 /// `start` backed by an optional `MTLBinaryArchive` (`archive` must outlive `finish`).
 /// Recipes already loaded in `stock` are skipped before spawning workers so in-process reloads avoid duplicate Metal work.
-pub fn startWithArchive(recipes: []const Recipe, threads: usize, archive: ?Archive) !*Job {
+pub fn startWithArchive(recipes: []const Recipe, threads: usize, archive: ?Archive) anyerror!*Job {
+    if (comptime split.call_cooler_extern) return cooler_call.call("pc_startWithArchive", .{ recipes, threads, archive });
     const dev = try metal.device();
     const skip = try gpa.alloc(bool, recipes.len);
     errdefer gpa.free(skip);
@@ -180,6 +188,7 @@ pub fn startWithArchive(recipes: []const Recipe, threads: usize, archive: ?Archi
 
 /// Waits for the workers and installs what they made. A recipe that did not make is counted and named, not installed.
 pub fn finish(job: *Job) Report {
+    if (comptime split.call_cooler_extern) return cooler_call.call("pc_finish", .{job});
     for (job.handles[0..job.started]) |t| t.join();
     defer {
         gpa.free(job.handles);
@@ -218,6 +227,7 @@ pub fn finish(job: *Job) Report {
 
 /// Cancels/joins a running job without installing its pipelines (for error unwind paths).
 pub fn abort(job: *Job) void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("pc_abort", .{job});
     for (job.handles[0..job.started]) |t| t.join();
     for (job.pipelines) |made| if (made) |p| p.release();
     gpa.free(job.handles);

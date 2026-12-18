@@ -385,7 +385,7 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
     const plan_no_mtp = try store.Plan.init(&src, &c_no_mtp, false);
     try testing.expect(plan_no_mtp.outputs.items.len < plan_no_vis.outputs.items.len);
 
-    const packer = @import("../encoder/mistral5_lossless_pack.zig");
+    const packer = @import("../bento/mistral5_lossless_pack.zig");
     try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = tiny_bf16_json });
     try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = "{}" });
     for ([_]packer.DenseCodec{ .fast6_g1, .fast8 }) |codec| {
@@ -720,7 +720,7 @@ test "mistral5 packed byte scales" {
     try checkPackedPayload("U8", .fast8);
 }
 
-fn checkPackedPayload(scale: []const u8, codec: @import("../encoder/mistral5_lossless_pack.zig").DenseCodec) !void {
+fn checkPackedPayload(scale: []const u8, codec: @import("../bento/mistral5_lossless_pack.zig").DenseCodec) !void {
     const a = testing.allocator;
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -757,7 +757,7 @@ fn checkPackedPayload(scale: []const u8, codec: @import("../encoder/mistral5_los
 
     var dest = testing.tmpDir(.{});
     defer dest.cleanup();
-    _ = try @import("../encoder/mistral5_lossless_pack.zig").convert(a, io, tmp.dir, dest.dir, .{ .trunk_codec = codec, .workers = 1 });
+    _ = try @import("../bento/mistral5_lossless_pack.zig").convert(a, io, tmp.dir, dest.dir, .{ .trunk_codec = codec, .workers = 1 });
 
     const packed_params = try dest.dir.readFileAlloc(io, "params.json", aa, .limited(1 << 20));
     const packed_cfg = try Config.parseParamsJson(a, packed_params);

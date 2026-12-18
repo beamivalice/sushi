@@ -88,10 +88,7 @@ fn collectMediaExtraSpecials(cfg: *const ModelConfig, extras: *[16]u32, n: *usiz
 
 pub const TO_PREFILL_MAX = 16;
 
-pub const GaugeState = struct {
-    phases: metrics_mod.Phases,
-    busy: bool,
-};
+pub const GaugeState = @import("state.zig").GaugeState;
 
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
@@ -926,7 +923,7 @@ pub fn deinitSlotsReturningPoolDeferred(
         const turn = arch_handle.turnFor(s.model.handle, s.model.config);
         defer turn.end();
         // A model on the engine's stream returns nothing to MLX's pool.
-        if (mlx.engine.active) {
+        if (mlx.engine.isActive()) {
             returns_engine_pool = true;
         } else if (s.model.config) |c| {
             returns_pool = returns_pool or c.reservesKvCapacity();
@@ -1255,9 +1252,6 @@ fn cachedRequestBytes(sch: *Scheduler, s: *const Slot) u64 {
 
 fn slotStateBytesWithReqBytes(s: *const Slot, req_bytes: u64) u64 {
     var bytes = s.cache.residentBytes() + req_bytes;
-    if (s.decodeStateConst()) |gen| {
-        if (gen.dflash_ctx) |*ctx| bytes += ctx.cache.residentBytes();
-    }
     if (s.ssm_entries) |ents| for (ents) |*e| {
         bytes += trunk.ssmEntryBytes(e);
     };

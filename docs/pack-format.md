@@ -1,6 +1,6 @@
 # Pack format — the consumer contract
 
-What this engine reads out of an EXL3 pack, and what `src/encoder/` writes back.
+What this engine reads out of an EXL3 pack, and what `src/bento/` writes back.
 `bento pack` ([encoder](encoder.md)) writes a whole pack; the numerical core and the shard writer are
 [engine-exl3-encoder](engine-exl3-encoder.md).
 A change to any line here is a format change.

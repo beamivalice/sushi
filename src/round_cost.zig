@@ -18,8 +18,7 @@
 //! token per bucket. Kept out of the width grid (a serial tick is not a round), it answers
 //! the one question no width can: is speculation worth running here at all?
 const std = @import("std");
-const builtin = @import("builtin");
-const build_options = @import("build_options");
+const engine_digest_abi = @import("engine_digest_abi.zig");
 const io_util = @import("io_util.zig");
 const metallib_path = @import("metallib_path.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
@@ -809,7 +808,7 @@ pub fn persistDiagArmedFrom(raws: []const ?[*:0]const u8) bool {
 }
 
 pub fn persistDiagArmed(arch_diag_armed: bool) bool {
-    return arch_diag_armed or depth_bounds.active.pinned() != null or
+    return arch_diag_armed or depth_bounds.shared().active.pinned() != null or
         persistDiagArmedFrom(&.{std.c.getenv("SUSHI_MTP_TRACE")});
 }
 
@@ -826,7 +825,8 @@ pub fn engineBuildId() []const u8 {
     defer _ = std.c.pthread_mutex_unlock(&build_id_mu);
     if (build_id_len != 0) return build_id_buf[0..build_id_len];
     var h = std.hash.Fnv1a_64.init();
-    if (buildIdReadsExe(build_options.git_sha)) mixExeBytes(&h) else h.update(build_options.git_sha);
+    const git_sha = engine_digest_abi.gitSha();
+    if (buildIdReadsExe(git_sha)) mixExeBytes(&h) else h.update(git_sha);
     h.update("\x00");
     mixMlxArtifacts(&h);
     const printed = std.fmt.bufPrint(&build_id_buf, "{x:0>16}", .{h.final()}) catch build_id_buf[0..0];
@@ -862,43 +862,6 @@ fn mixExeBytes(h: *std.hash.Fnv1a_64) void {
 fn mixMlxArtifacts(h: *std.hash.Fnv1a_64) void {
     var sushi_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (metallib_path.forThisProcess(&sushi_buf)) |p| mixFileStamp(h, p) else |_| {}
-    var dylib_buf: [4096]u8 = undefined;
-    const dylib = mlxDylibPath(&dylib_buf) orelse return;
-    mixFileStamp(h, dylib);
-    var metal_buf: [4096]u8 = undefined;
-    const dir = std.fs.path.dirname(dylib) orelse return;
-    const metal = std.fmt.bufPrint(&metal_buf, "{s}/mlx.metallib", .{dir}) catch return;
-    mixFileStamp(h, metal);
-}
-
-fn mlxDylibPath(buf: []u8) ?[]const u8 {
-    if (builtin.os.tag.isDarwin()) {
-        const n = std.c._dyld_image_count();
-        var i: u32 = 0;
-        while (i < n) : (i += 1) {
-            const name = std.mem.span(std.c._dyld_get_image_name(i));
-            if (std.mem.endsWith(u8, name, "libmlx.dylib")) return name;
-        }
-    }
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = metallib_path.imagePath(&exe_buf) orelse return null;
-    const dir = std.fs.path.dirname(exe) orelse return null;
-    for ([_][]const u8{ "../../lib/mlx/lib/libmlx.dylib", "../../../lib/mlx/lib/libmlx.dylib" }) |rel| {
-        const p = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, rel }) catch continue;
-        if (fileExists(p)) return p;
-    }
-    return null;
-}
-
-fn fileExists(path: []const u8) bool {
-    var pbuf: [4096]u8 = undefined;
-    if (path.len >= pbuf.len) return false;
-    @memcpy(pbuf[0..path.len], path);
-    pbuf[path.len] = 0;
-    const fd = std.c.open(pbuf[0..path.len :0], .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return false;
-    _ = std.c.close(fd);
-    return true;
 }
 
 fn mixFileStamp(h: *std.hash.Fnv1a_64, path: []const u8) void {

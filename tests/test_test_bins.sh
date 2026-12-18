@@ -43,23 +43,19 @@ taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$ENCODER" 
 COOLER="cooler contract runner: SUSHI_CONTRACT_FIXTURE names the fixtures a run takes, and without it a missing fixture skips the test before any load"
 DEEPSEEK="dsv41 forward cap: on MLX, covers what every measured peak added to the state it started from, with no multiplier"
 QWEN="qwen4 convolution transform rejects a non-unit channel axis"
-GLM="GLM config maps compressed MLA and FP32 recurrent state without Qwen assumptions"
-MIMO="a model stamped as mimo2 is dispatched to mimo2"
 KERNELS="lastDim reads the innermost size and refuses a null handle"
 LOAD="EXL3 shard stamp rejects invalid and nonfinite rates"
 SERVER="routeRequestModel: a path names its own entry, an unknown name the default"
 PREFIX="HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints"
 while [ -e "$QUIET" ]; do sleep 5; done
 taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$COOLER" "-Dtest-filter=$DEEPSEEK" \
-  "-Dtest-filter=$QWEN" "-Dtest-filter=$GLM" "-Dtest-filter=$MIMO" "-Dtest-filter=$KERNELS" "-Dtest-filter=$LOAD" \
+  "-Dtest-filter=$QWEN" "-Dtest-filter=$KERNELS" "-Dtest-filter=$LOAD" \
   "-Dtest-filter=$SERVER" "-Dtest-filter=$PREFIX" "-Dtest-log=$TMP/domains.tsv" >"$TMP/out" 2>&1 \
   || fail "one test of each domain runs green"
 want="cooler-load PASS cooler_contract_test.test.$COOLER
 test-deepseek-core PASS dsv41.dsv41_config.test.$DEEPSEEK
-test-glm-core PASS glm5.glm5_config.test.$GLM
 test-kernels-core PASS mlx_util.test.$KERNELS
 test-load PASS pack_index.test.$LOAD
-test-mimo PASS mimo2.arch.test.$MIMO
 test-prefix-cache PASS prefix_cache.test.$PREFIX
 test-qwen-core PASS qwen4.qwen4_config.test.$QWEN
 test-server PASS http_conn.test.$SERVER"

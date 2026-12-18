@@ -5,14 +5,14 @@ const model_mod = @import("../model.zig");
 const metrics = @import("../status.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const ledger_mod = @import("ledger.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const machine = @import("machine.zig");
 const expectError = @import("../test_expect.zig").expectError;
-const gpu_floor_bytes = machine.gpu_floor_bytes;
+const gpu_floor_bytes = machine.gpuFloorBytes();
 const wired_floor_logged = machine.wired_floor_logged;
-const wired_limit_mb_override = machine.wired_limit_mb_override;
-const bill_margin_override = machine.bill_margin_override;
-const static_ceiling_override = machine.static_ceiling_override;
+const wired_limit_mb_override = machine.wiredLimitMbOverride();
+const bill_margin_override = machine.billMarginOverride();
+const static_ceiling_override = machine.staticCeilingOverride();
 const testing = std.testing;
 const BILL_FIT_MB_PER_BUFFER = machine.BILL_FIT_MB_PER_BUFFER;
 const BillMarginSource = machine.BillMarginSource;
@@ -76,26 +76,26 @@ test "the declared ceiling reads the safety margin at call time: the saved value
     const limit_was = wired_limit_mb_override.*;
     const floor_was = gpu_floor_bytes.load(.monotonic);
     const logged_was = wired_floor_logged.load(.monotonic);
-    const flag_was = launch_state.wired_margin_flag_bytes;
+    const flag_was = launch_state.shared().wired_margin_flag_bytes;
     defer {
         wired_limit_mb_override.* = limit_was;
         gpu_floor_bytes.store(floor_was, .monotonic);
         wired_floor_logged.store(logged_was, .monotonic);
-        launch_state.wired_margin_flag_bytes = flag_was;
+        launch_state.shared().wired_margin_flag_bytes = flag_was;
         launch_state.setWiredMarginFile(null);
     }
     wired_limit_mb_override.* = 120_000;
     gpu_floor_bytes.store(0, .monotonic);
     wired_floor_logged.store(true, .monotonic);
-    launch_state.wired_margin_flag_bytes = null;
+    launch_state.shared().wired_margin_flag_bytes = null;
     const status = @import("../status.zig");
-    const total_was = status.total_mem_override;
+    const total_was = status.shared().total_mem_override;
     const static_was = static_ceiling_override.*;
     defer {
-        status.total_mem_override = total_was;
+        status.shared().total_mem_override = total_was;
         static_ceiling_override.* = static_was;
     }
-    status.total_mem_override = 128 * gib;
+    status.shared().total_mem_override = 128 * gib;
     static_ceiling_override.* = 100 * gib;
     const limit = wiredLimitBytes();
     try t.expectEqual(limit - GPU_FLOOR_SLACK_BYTES, ceilingNow().floor().?);
@@ -106,7 +106,7 @@ test "the declared ceiling reads the safety margin at call time: the saved value
     // An explicit saved margin of 0 resolves to 0 (auto: GPU floor + 512 MiB slack).
     launch_state.setWiredMarginFile(0);
     try t.expectEqual(@as(u64, 0), launch_state.wiredMarginBytes());
-    launch_state.wired_margin_flag_bytes = 4 * gib;
+    launch_state.shared().wired_margin_flag_bytes = 4 * gib;
     try t.expectEqual(limit - 4 * gib, ceilingNow().floor().?);
 }
 
@@ -116,27 +116,27 @@ test "static and default ceilings both default wired margin to 0 GiB (auto: floo
     const limit_was = wired_limit_mb_override.*;
     const floor_was = gpu_floor_bytes.load(.monotonic);
     const logged_was = wired_floor_logged.load(.monotonic);
-    const flag_was = launch_state.wired_margin_flag_bytes;
+    const flag_was = launch_state.shared().wired_margin_flag_bytes;
     defer {
         wired_limit_mb_override.* = limit_was;
         gpu_floor_bytes.store(floor_was, .monotonic);
         wired_floor_logged.store(logged_was, .monotonic);
-        launch_state.wired_margin_flag_bytes = flag_was;
+        launch_state.shared().wired_margin_flag_bytes = flag_was;
         launch_state.setWiredMarginFile(null);
     }
     wired_limit_mb_override.* = 123_000;
     gpu_floor_bytes.store(0, .monotonic);
     wired_floor_logged.store(true, .monotonic);
-    launch_state.wired_margin_flag_bytes = null;
+    launch_state.shared().wired_margin_flag_bytes = null;
     launch_state.setWiredMarginFile(null);
     const status = @import("../status.zig");
-    const total_was = status.total_mem_override;
+    const total_was = status.shared().total_mem_override;
     const static_was = static_ceiling_override.*;
     defer {
-        status.total_mem_override = total_was;
+        status.shared().total_mem_override = total_was;
         static_ceiling_override.* = static_was;
     }
-    status.total_mem_override = 128 * gib;
+    status.shared().total_mem_override = 128 * gib;
     static_ceiling_override.* = 123_000 << 20;
     const limit = wiredLimitBytes();
 
@@ -148,7 +148,7 @@ test "static and default ceilings both default wired margin to 0 GiB (auto: floo
     try t.expectEqual(limit - GPU_FLOOR_SLACK_BYTES, st.planning());
 
     // Explicit flag overrides both.
-    launch_state.wired_margin_flag_bytes = 2 * gib;
+    launch_state.shared().wired_margin_flag_bytes = 2 * gib;
     try t.expectEqual(limit - 2 * gib, ceilingNow().planning());
     try t.expectEqual(limit - 2 * gib, ceilingNowStatic().planning());
 }
@@ -159,30 +159,30 @@ test "a margin of 0 plans to the declared limit less the floor and the 512 MB sl
     const limit_was = wired_limit_mb_override.*;
     const floor_was = gpu_floor_bytes.load(.monotonic);
     const logged_was = wired_floor_logged.load(.monotonic);
-    const flag_was = launch_state.wired_margin_flag_bytes;
+    const flag_was = launch_state.shared().wired_margin_flag_bytes;
     defer {
         wired_limit_mb_override.* = limit_was;
         gpu_floor_bytes.store(floor_was, .monotonic);
         wired_floor_logged.store(logged_was, .monotonic);
-        launch_state.wired_margin_flag_bytes = flag_was;
+        launch_state.shared().wired_margin_flag_bytes = flag_was;
         launch_state.setWiredMarginFile(null);
     }
     wired_limit_mb_override.* = 120_000;
     gpu_floor_bytes.store(0, .monotonic);
     wired_floor_logged.store(true, .monotonic);
     const status = @import("../status.zig");
-    const total_was = status.total_mem_override;
+    const total_was = status.shared().total_mem_override;
     const static_was = static_ceiling_override.*;
     defer {
-        status.total_mem_override = total_was;
+        status.shared().total_mem_override = total_was;
         static_ceiling_override.* = static_was;
     }
-    status.total_mem_override = 128 * gib;
+    status.shared().total_mem_override = 128 * gib;
     static_ceiling_override.* = 100 * gib;
     const limit = wiredLimitBytes();
 
     launch_state.setWiredMarginFile(8);
-    launch_state.wired_margin_flag_bytes = 0;
+    launch_state.shared().wired_margin_flag_bytes = 0;
     const c = ceilingNow();
     try t.expectEqual(@as(u64, 0), c.margin);
     try t.expectEqual(GPU_FLOOR_SLACK_BYTES, c.unplanned);
@@ -196,7 +196,7 @@ test "a margin of 0 plans to the declared limit less the floor and the 512 MB sl
     try t.expectEqual(@as(u64, (620 << 20) + GPU_FLOOR_SLACK_BYTES), c2.unplanned);
     try t.expectEqual(limit - ((620 << 20) + GPU_FLOOR_SLACK_BYTES), c2.floor().?);
 
-    launch_state.wired_margin_flag_bytes = null;
+    launch_state.shared().wired_margin_flag_bytes = null;
     try t.expectEqual(@as(u64, 8 * gib), launch_state.wiredMarginBytes());
 }
 
@@ -940,28 +940,28 @@ test "promisedActive avoids double-counting physically-allocated static-ledger .
     // Before physical allocation, unallocated .state stays protected in unseen.
     try t.expectEqual(@as(u64, 40 * GiB), l_a.unseenNow());
 
-    const saved_active = gpu_mem.active_bytes_override;
-    const saved_cache = gpu_mem.cache_bytes_override;
+    const saved_active = gpu_mem.shared().active_bytes_override;
+    const saved_cache = gpu_mem.shared().cache_bytes_override;
     const saved_ceil = static_ceiling_override.*;
     const saved_wired = wired_limit_mb_override.*;
-    const saved_avail = metrics.available_mem_override;
+    const saved_avail = metrics.shared().available_mem_override;
     defer {
-        gpu_mem.active_bytes_override = saved_active;
-        gpu_mem.cache_bytes_override = saved_cache;
+        gpu_mem.shared().active_bytes_override = saved_active;
+        gpu_mem.shared().cache_bytes_override = saved_cache;
         static_ceiling_override.* = saved_ceil;
         wired_limit_mb_override.* = saved_wired;
-        metrics.available_mem_override = saved_avail;
+        metrics.shared().available_mem_override = saved_avail;
     }
 
     // Once Model A allocates 20 GiB of live KV/state (already in gpu_mem.activeBytes()), live_seen deducts it from unseen.
     l_a.setLiveSeen(20 * GiB);
     try t.expectEqual(@as(u64, 20 * GiB), l_a.unseenNow());
 
-    gpu_mem.active_bytes_override = 80 * GiB; // Model A weights (40) + Model A live KV (20) + Model B weights (20)
-    gpu_mem.cache_bytes_override = 0;
+    gpu_mem.shared().active_bytes_override = 80 * GiB; // Model A weights (40) + Model A live KV (20) + Model B weights (20)
+    gpu_mem.shared().cache_bytes_override = 0;
     static_ceiling_override.* = 115 * GiB;
     wired_limit_mb_override.* = 0;
-    metrics.available_mem_override = 35 * GiB;
+    metrics.shared().available_mem_override = 35 * GiB;
 
     var cfg_b = model_mod.ModelConfig{ .model_type = "mimo_v2" };
     const promised = promisedActive(gpu_mem.activeBytes(), &cfg_b);

@@ -1,0 +1,193 @@
+//! Host-tier regression tests for cross-unit ABI, error marshaling, TP error latching,
+//! cross-thread `err_name.last_tls` preservation, and `ArchVTable` error-path cleanup.
+const std = @import("std");
+const err_name = @import("err_name.zig");
+const mlx = @import("mlx.zig");
+const tp = @import("tp.zig");
+const model_registry = @import("model_registry.zig");
+const control_plane = @import("scheduler/control_plane.zig");
+const arch_meta = @import("arch/meta.zig");
+const arch_vtable = @import("arch/vtable.zig");
+const model_parse = @import("model_parse.zig");
+
+test "tp: firstLostError never falls through to foreign @errorFromInt and preserves unmapped names" {
+    err_name.clearLast();
+    const st = tp.shared();
+    const saved_code = st.lost_err_code.load(.acquire);
+    const saved_state = st.lost_err_name.state.load(.acquire);
+    const saved_len = st.lost_err_name.len;
+    const saved_buf = st.lost_err_name.buf;
+    defer {
+        st.lost_err_code.store(saved_code, .release);
+        st.lost_err_name.buf = saved_buf;
+        st.lost_err_name.len = saved_len;
+        st.lost_err_name.state.store(saved_state, .release);
+    }
+
+    // 1. Known TP error (`JacclGatherAborted`) with a foreign `u16` code matching `OutOfMemory`
+    // must decode by name to `error.JacclGatherAborted`, never `error.OutOfMemory`.
+    st.lost_err_name.reset();
+    st.lost_err_code.store(@intFromError(error.OutOfMemory), .release);
+    st.lost_err_name.latch("JacclGatherAborted");
+    try std.testing.expectEqual(@as(?anyerror, error.JacclGatherAborted), tp.firstLostError());
+    try std.testing.expectEqualStrings("JacclGatherAborted", tp.firstLostErrorName().?);
+
+    // 2. Unmapped foreign error name with a foreign `u16` code must return `error.EngineFailed`
+    // with `err_name.last()` populated from the latched name — never `@errorFromInt`.
+    err_name.clearLast();
+    st.lost_err_name.reset();
+    st.lost_err_code.store(@intFromError(error.OutOfMemory), .release);
+    st.lost_err_name.latch("ForeignUnitCustomTpFault");
+    try std.testing.expectEqual(@as(?anyerror, error.EngineFailed), tp.firstLostError());
+    try std.testing.expectEqualStrings("ForeignUnitCustomTpFault", err_name.last());
+    try std.testing.expectEqualStrings("ForeignUnitCustomTpFault", tp.firstLostErrorName().?);
+
+    // 3. Even if only `lost_err_code != 0` is visible without a name, must never call `@errorFromInt`.
+    st.lost_err_name.reset();
+    st.lost_err_code.store(@intFromError(error.OutOfMemory), .release);
+    try std.testing.expectEqual(@as(?anyerror, error.EngineFailed), tp.firstLostError());
+    try std.testing.expectEqualStrings("EngineFailed", tp.firstLostErrorName().?);
+}
+
+test "mlx.settledErrorName, LoadReport.setFailed, and LoadAttempt.Outcome.errorName preserve unmapped cross-unit error names" {
+    err_name.clearLast();
+    const mlx_err = err_name.toError("MlxFailure");
+    try std.testing.expectEqual(error.MlxFailure, mlx_err);
+    try std.testing.expectEqualStrings("MlxFailure", mlx.settledErrorName(mlx_err));
+
+    err_name.clearLast();
+    const custom_err = err_name.toError("CustomArchLoadError");
+    try std.testing.expectEqual(error.EngineFailed, custom_err);
+    try std.testing.expectEqualStrings("CustomArchLoadError", mlx.settledErrorName(custom_err));
+
+    var rep: control_plane.LoadReport = .{};
+    rep.setFailed(custom_err);
+    try std.testing.expectEqualStrings("CustomArchLoadError", rep.failed.get().?);
+
+    const outcome: model_registry.LoadAttempt.Outcome = .{ .failed = custom_err };
+    try std.testing.expectEqualStrings("CustomArchLoadError", outcome.errorName().?);
+}
+
+test "cross-thread LoadRequest/LoadAttempt error name handoff resists stale caller last_tls bleed" {
+    err_name.clearLast();
+    // Caller thread previously hit an unrelated unmapped error (e.g. from probe()).
+    const stale = err_name.toError("StaleProbeError");
+    try std.testing.expectEqual(error.EngineFailed, stale);
+    try std.testing.expectEqualStrings("StaleProbeError", err_name.last());
+
+    var reg = try model_registry.ModelRegistry.init(std.testing.allocator, std.testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m-cross-thread", "/tmp/m-cross-thread", 1);
+
+    const TestReq = control_plane.LoadRequestFor(struct {});
+    var req = TestReq{
+        .entry = entry,
+        .config = undefined,
+        .tok = undefined,
+        .chat_config = undefined,
+        .model_dir = "",
+    };
+
+    // Worker thread fails with a DIFFERENT unmapped cross-unit error and captures err_name.format(err).
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(r: *TestReq) void {
+            const worker_err = err_name.toError("ActualServeLoadError");
+            r.failed_name.set(err_name.format(worker_err));
+            r.outcome = .{ .failed = worker_err };
+        }
+    }.run, .{&req});
+    worker.join();
+
+    // Caller thread still has stale TLS, yet outcomeErrorName + LoadAttempt.end + LoadReport all see the worker's error.
+    try std.testing.expectEqualStrings("StaleProbeError", err_name.last());
+    const captured = req.outcomeErrorName().?;
+    try std.testing.expectEqualStrings("ActualServeLoadError", captured);
+
+    var rep: control_plane.LoadReport = .{};
+    rep.setFailedName(captured);
+    try std.testing.expectEqualStrings("ActualServeLoadError", rep.failed.get().?);
+
+    var attempt = reg.beginAttempt(entry);
+    attempt.recordFailed(req.outcome.failed, captured);
+    attempt.end();
+
+    try std.testing.expectEqual(@TypeOf(entry.state).error_state, entry.state);
+    try std.testing.expectEqualStrings("ActualServeLoadError", entry.error_name.?);
+}
+
+test "ArchVTable.state.init_request cleans up allocated request on SlotRequest.create OOM" {
+    if (comptime !@hasField(arch_meta.Tag, "step5")) return;
+    const vt = arch_vtable.getOpt(.step5) orelse return;
+    const init_req = vt.state.init_request orelse return;
+    const fixture_json = vt.chat.fixture_config orelse return;
+
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, fixture_json);
+    defer cfg.deinit(std.testing.allocator);
+
+    // Exhaustively fail every allocation index 0..31 so both `initServed` internal allocations
+    // and the final `handles.SlotRequest.create` allocation hit `OutOfMemory`, verifying
+    // `req.deinit()` runs and zero bytes leak in `std.testing.allocator`.
+    var saw_success = false;
+    var saw_oom = false;
+    for (0..32) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        const res = init_req(failing.allocator(), &cfg).unwrap();
+        if (res) |opt_sr| {
+            saw_success = true;
+            if (opt_sr) |sr_const| {
+                var sr = sr_const;
+                sr.deinit();
+            }
+            break;
+        } else |e| {
+            try std.testing.expectEqual(error.OutOfMemory, e);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_success);
+}
+
+test "tp.ErrorNameLatch: err_name.toError survives reset+relatch and get/reset spin through state==1" {
+    var latch: tp.ErrorNameLatch = .{};
+    err_name.clearLast();
+
+    latch.latch("VeryLongUnmappedTransportFault");
+    const first_err = err_name.toError(latch.get().?);
+    try std.testing.expectEqual(error.EngineFailed, first_err);
+    latch.reset();
+    latch.latch("ShortErr");
+    try std.testing.expectEqualStrings("VeryLongUnmappedTransportFault", err_name.format(first_err));
+
+    latch.reset();
+    latch.state.store(1, .release);
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(l: *tp.ErrorNameLatch) void {
+            std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(2), .awake) catch {};
+            const msg = "JacclQpErrorState";
+            @memcpy(l.buf[0..msg.len], msg);
+            l.len = msg.len;
+            l.state.store(2, .release);
+        }
+    }.run, .{&latch});
+    const observed = latch.get();
+    writer.join();
+    try std.testing.expect(observed != null);
+    try std.testing.expectEqualStrings("JacclQpErrorState", observed.?);
+    try std.testing.expectEqual(error.JacclQpErrorState, err_name.toError(observed.?));
+
+    latch.reset();
+    latch.state.store(1, .release);
+    const writer2 = try std.Thread.spawn(.{}, struct {
+        fn run(l: *tp.ErrorNameLatch) void {
+            std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(2), .awake) catch {};
+            const msg = "JacclPeerFailed";
+            @memcpy(l.buf[0..msg.len], msg);
+            l.len = msg.len;
+            l.state.store(2, .release);
+        }
+    }.run, .{&latch});
+    latch.reset();
+    writer2.join();
+    try std.testing.expectEqual(@as(?[]const u8, null), latch.get());
+}

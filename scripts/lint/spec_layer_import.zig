@@ -1,28 +1,23 @@
 //! Rule `spec-layer-import`: enforces speculation paradigm separation, cycle elimination,
 //! Rank 0..2 arch-neutrality, and zero `anytype` leaks across the speculation seam:
 //!
-//! 1. **Zero cross-paradigm imports** (autoregressive MTP ↮ parallel block drafters ↮ legacy 1.x DFlash2):
+//! 1. **Zero cross-paradigm imports** (autoregressive MTP ↮ parallel block drafters):
 //!    - MTP modules (`mtp_policy`, `mtp_round`, `mtp_tick`, `mtp_group_planner`, `mtp_group_cost`) never
-//!      import block-drafter (`drafter_round`, `group_sched`, `drafter_rows`, `group_spec_policy`) or
-//!      DFlash2 (`dflash_round`, `dflash_policy`, `dflash`, `glm5_generate`, `glm5_rows_tick`) modules.
+//!      import block-drafter (`drafter_round`, `group_sched`, `drafter_rows`, `group_spec_policy`) modules.
 //!    - Block-drafter modules (`drafter_round`, `group_sched`, `drafter_rows`, `group_spec_policy`) never
-//!      import MTP (`mtp_policy`, `mtp_round`, `mtp_tick`, `mtp_group_planner`, `mtp_group_cost`) or
-//!      DFlash2 round (`dflash_round`, `dflash`, `glm5_generate`, `glm5_rows_tick`) modules.
-//!    - Legacy DFlash2 modules (`dflash_round`, `dflash_policy`, `glm5_generate`, `glm5_rows_tick`) never
-//!      import MTP (`mtp_policy`, `mtp_round`, `mtp_tick`, `mtp_group_planner`, `mtp_group_cost`) or
-//!      block-drafter (`drafter_round`, `group_sched`, `group_spec_policy`) modules.
+//!      import MTP (`mtp_policy`, `mtp_round`, `mtp_tick`, `mtp_group_planner`, `mtp_group_cost`) modules.
 //! 2. **Scheduler & outcome decoupling**: `src/scheduler.zig` and `src/slot_outcome.zig` never directly
-//!    import `mtp_round.zig`, `mtp_policy.zig`, `drafter_round.zig`, or `dflash_round.zig`.
+//!    import `mtp_round.zig`, `mtp_policy.zig`, or `drafter_round.zig`.
 //! 3. **Acyclic `generate <-> arch/*` split**:
 //!    - `src/generate.zig` never imports `src/arch/spec_dispatch.zig`, `src/arch/registry.zig`, or
 //!      `src/arch/drafter_rounds.zig`.
-//!    - Trunk-level arch drafters (`dsv41_drafter`, `hy4_drafter_head`, `qwen4_drafter`, `qwen4_mtp_batch`,
-//!      `mimo2_drafter`, `glm5_drafter`) never import `generate.zig`, round runners, or `arch/spec_dispatch.zig`.
+//!    - Trunk-level arch drafters (`dsv41_drafter`, `step5_drafter_head`, `qwen4_drafter`,
+//!      `qwen4_mtp_batch`) never import `generate.zig`, round runners, or `arch/spec_dispatch.zig`.
 //! 4. **Rank 0 MLX-free host leaves** (`spec_kind`, `spec_cost_gate`, `spec_stats`, `mtp_depth_bounds`,
-//!    `mtp_group_cost`, `mtp_group_planner`, `dflash_policy`, `group_spec_policy`, `sched_policy`):
+//!    `mtp_group_cost`, `mtp_group_planner`, `group_spec_policy`, `sched_policy`):
 //!    never import MLX/runtime modules, `src/arch/*`, or concrete `src/<arch>/*`.
 //! 5. **Zero arch names in Rank 0..2 shared spec modules** (`spec_kind`, `spec_cost_gate`, `spec_stats`,
-//!    `spec_types`, `spec_commit`, `mtp_depth_bounds`, `dflash_policy`, `drafter_rows`,
+//!    `spec_types`, `spec_commit`, `mtp_depth_bounds`, `drafter_rows`,
 //!    `group_spec_policy`, `round_meter`): never import concrete `src/<arch>/*` and never mention
 //!    concrete architecture names in AST identifier or string-literal tokens.
 //! 6. **Zero `anytype`** in `src/arch/drafter.zig` and `src/arch/spec_dispatch.zig`.
@@ -48,23 +43,11 @@ const block_modules = [_][]const u8{
     "src/group_spec_policy.zig",
 };
 
-const dflash_modules = [_][]const u8{
-    "src/dflash_round.zig",
-    "src/dflash_policy.zig",
-    "src/glm5/glm5_generate.zig",
-    "src/glm5/glm5_rows_tick.zig",
-};
-
 const mtp_forbidden = [_][]const u8{
     "src/drafter_round.zig",
     "src/group_sched.zig",
     "src/drafter_rows.zig",
     "src/group_spec_policy.zig",
-    "src/dflash_round.zig",
-    "src/dflash_policy.zig",
-    "src/dflash.zig",
-    "src/glm5/glm5_generate.zig",
-    "src/glm5/glm5_rows_tick.zig",
 };
 
 const block_forbidden = [_][]const u8{
@@ -73,21 +56,6 @@ const block_forbidden = [_][]const u8{
     "src/mtp_tick.zig",
     "src/mtp_group_planner.zig",
     "src/mtp_group_cost.zig",
-    "src/dflash_round.zig",
-    "src/dflash.zig",
-    "src/glm5/glm5_generate.zig",
-    "src/glm5/glm5_rows_tick.zig",
-};
-
-const dflash_forbidden = [_][]const u8{
-    "src/mtp_policy.zig",
-    "src/mtp_round.zig",
-    "src/mtp_tick.zig",
-    "src/mtp_group_planner.zig",
-    "src/mtp_group_cost.zig",
-    "src/drafter_round.zig",
-    "src/group_sched.zig",
-    "src/group_spec_policy.zig",
 };
 
 const scheduler_callers = [_][]const u8{
@@ -99,30 +67,23 @@ const scheduler_forbidden_spec = [_][]const u8{
     "src/mtp_round.zig",
     "src/mtp_policy.zig",
     "src/drafter_round.zig",
-    "src/dflash_round.zig",
 };
 
 const trunk_drafters = [_][]const u8{
     "src/dsv41/dsv41_drafter.zig",
-    "src/hy4flash/hy4_drafter_head.zig",
     "src/step5/step5_drafter_head.zig",
     "src/qwen4/qwen4_drafter.zig",
     "src/qwen4/qwen4_mtp_batch.zig",
-    "src/mimo2/mimo2_drafter.zig",
-    "src/glm5/glm5_drafter.zig",
 };
 
 const trunk_drafter_forbidden = [_][]const u8{
     "src/generate.zig",
     "src/drafter_round.zig",
-    "src/dflash_round.zig",
     "src/mtp_round.zig",
     "src/mtp_policy.zig",
     "src/arch/spec_dispatch.zig",
     "src/arch/drafter_rounds.zig",
-    "src/glm5/glm5_generate.zig",
     "src/dsv41/dsv41_dspark.zig",
-    "src/hy4flash/hy4_drafter.zig",
     "src/step5/step5_drafter.zig",
 };
 
@@ -142,7 +103,6 @@ const rank0_mlx_free_leaves = [_][]const u8{
     "src/mtp_depth_bounds.zig",
     "src/mtp_group_cost.zig",
     "src/mtp_group_planner.zig",
-    "src/dflash_policy.zig",
     "src/group_spec_policy.zig",
     "src/sched_policy.zig",
 };
@@ -169,7 +129,6 @@ const arch_neutral_shared = [_][]const u8{
     "src/spec_types.zig",
     "src/spec_commit.zig",
     "src/mtp_depth_bounds.zig",
-    "src/dflash_policy.zig",
     "src/drafter_rows.zig",
     "src/group_spec_policy.zig",
     "src/round_meter.zig",
@@ -189,7 +148,7 @@ const shared_subdirs = [_][]const u8{
     "tensor",
     "exl3",
     "exl3_ubench",
-    "encoder",
+    "bento",
     "kernels",
     "template",
     "text",
@@ -264,7 +223,6 @@ fn containsArchWord(text: []const u8) ?[]const u8 {
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     const is_mtp = containsPath(&mtp_modules, report.file);
     const is_block = containsPath(&block_modules, report.file);
-    const is_dflash = containsPath(&dflash_modules, report.file);
     const is_sched_caller = containsPath(&scheduler_callers, report.file);
     const is_trunk_drafter = containsPath(&trunk_drafters, report.file);
     const is_generate = std.mem.eql(u8, report.file, "src/generate.zig");
@@ -272,7 +230,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     const is_arch_neutral = containsPath(&arch_neutral_shared, report.file);
     const is_no_anytype = containsPath(&no_anytype_files, report.file);
 
-    if (!is_mtp and !is_block and !is_dflash and !is_sched_caller and !is_trunk_drafter and !is_generate and !is_rank0 and !is_arch_neutral and !is_no_anytype) return;
+    if (!is_mtp and !is_block and !is_sched_caller and !is_trunk_drafter and !is_generate and !is_rank0 and !is_arch_neutral and !is_no_anytype) return;
 
     const owners = try rule.owners(arena, tree);
 
@@ -298,7 +256,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         }
     }
 
-    if (!is_mtp and !is_block and !is_dflash and !is_sched_caller and !is_trunk_drafter and !is_generate and !is_rank0 and !is_arch_neutral) return;
+    if (!is_mtp and !is_block and !is_sched_caller and !is_trunk_drafter and !is_generate and !is_rank0 and !is_arch_neutral) return;
 
     const imports = try rule.collectImports(arena, tree);
     const dir = std.fs.path.dirname(report.file) orelse return;
@@ -313,13 +271,10 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         if (std.mem.eql(u8, resolved, report.file)) continue;
 
         if (is_mtp and containsPath(&mtp_forbidden, resolved)) {
-            try report.add(tree, imp.token, key, "forbidden cross-paradigm @import(\"{s}\"): MTP modules cannot import block-drafter or DFlash2 modules", .{target});
+            try report.add(tree, imp.token, key, "forbidden cross-paradigm @import(\"{s}\"): MTP modules cannot import block-drafter modules", .{target});
         }
         if (is_block and containsPath(&block_forbidden, resolved)) {
-            try report.add(tree, imp.token, key, "forbidden cross-paradigm @import(\"{s}\"): block-drafter modules cannot import MTP or DFlash2 round modules", .{target});
-        }
-        if (is_dflash and containsPath(&dflash_forbidden, resolved)) {
-            try report.add(tree, imp.token, key, "forbidden cross-paradigm @import(\"{s}\"): DFlash2 modules cannot import MTP or block-drafter modules", .{target});
+            try report.add(tree, imp.token, key, "forbidden cross-paradigm @import(\"{s}\"): block-drafter modules cannot import MTP modules", .{target});
         }
         if (is_sched_caller and containsPath(&scheduler_forbidden_spec, resolved)) {
             try report.add(tree, imp.token, key, "forbidden direct spec-round @import(\"{s}\"): route through arch/spec_dispatch.zig", .{target});

@@ -4,6 +4,7 @@
 //! weight map, so a host with its own loader serves a trunk bank through the same code. The pack side is
 //! `docs/pack-format.md#qwen4-stq`: `<base>.{trellis,suh,svh}` under a config `trunk_quant` block.
 const std = @import("std");
+const exl3_call = @import("call.zig");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const format = @import("expert_exl3.zig");
@@ -39,6 +40,7 @@ fn launchOpts(wide: bool) linear.Opts {
 
 /// Select width-independent pipelines for joined batches, returning the previous setting.
 pub fn joinedRows(on: bool) bool {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_joinedRows", .{on});
     const was = project_rows.dyn_rows;
     project_rows.dyn_rows = on;
     return was;
@@ -46,11 +48,13 @@ pub fn joinedRows(on: bool) bool {
 
 /// Whether `matmul` of `rows` rows runs the sorted GEMM, which holds its prepared rows and an f16 plane beside its output.
 pub fn gemmRows(rows: u64, wide: bool) bool {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemmRows", .{rows, wide});
     return rows > @as(u64, @intCast(project_rows.rowsMax(launchOpts(wide).rows)));
 }
 
 /// `x` `[..., in]` through the bank, in x's dtype, each row rounding as it does alone; `wide` marks a spec verify.
-pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool) !mlx.mlx_array {
+pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmul", .{s, x, w, suh, svh, dec, wide});
     return matmulWith(s, x, w, suh, svh, dec, launchOpts(wide));
 }
 
@@ -65,12 +69,14 @@ fn selfFinished(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.
 /// `matmul` of f32 rows into f32 rows through bf16 (`project_rows.Mode.thru_bf16`): the bytes of casting `x` to bf16,
 /// `matmul` and casting its rows to f32, with no cast dispatch at decode widths and, where `selfFinished` serves, no
 /// finish dispatch.
-pub fn matmulThruBf16(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool) !mlx.mlx_array {
+pub fn matmulThruBf16(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmulThruBf16", .{s, x, w, suh, svh, dec, wide});
     return matmulThruBf16With(s, x, w, suh, svh, dec, wide, false);
 }
 
 /// `matmulThruBf16` with explicit `Mode.lm_head_nax` opt-in for `9..16`-row non-bit-exact `lm_head` paths.
-pub fn matmulThruBf16With(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool, lm_head_nax: bool) !mlx.mlx_array {
+pub fn matmulThruBf16With(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool, lm_head_nax: bool) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmulThruBf16With", .{s, x, w, suh, svh, dec, wide, lm_head_nax});
     var opts = launchOpts(wide);
     opts.rows.thru_bf16 = true;
     opts.rows.lm_head_nax = lm_head_nax;
@@ -80,7 +86,8 @@ pub fn matmulThruBf16With(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
 
 /// `matmul` of f32 rows `x` `[rows, in]` cast to bf16, its bf16 rows: where `selfFinished` serves one launch that
 /// reads `x` through bf16 and finishes its own partials, else the cast and `matmul`.
-pub fn matmulThruBf16Stored(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) !mlx.mlx_array {
+pub fn matmulThruBf16Stored(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmulThruBf16Stored", .{s, x, w, suh, svh, dec});
     var opts = launchOpts(false);
     opts.rows.thru_bf16 = true;
     if (try selfFinished(s, x, w, suh, svh, dec, opts, .stored)) |y| return y;
@@ -93,7 +100,8 @@ pub fn matmulThruBf16Stored(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_arra
 /// `silu(matmulThruBf16(x, gate)) · matmulThruBf16(x, up)` of f32 rows `x` `[rows, in]` through two banks of one shape,
 /// in one launch that finishes both (`linear.linearPairCounted`): the bytes of the two, their finishes and an f32
 /// SwiGLU as MLX's Sigmoid and Multiply give it. Null, with nothing launched, where `selfFinished` would not serve.
-pub fn matmulThruBf16Swiglu(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Triple, up: Triple, dec: format.Decode) !?mlx.mlx_array {
+pub fn matmulThruBf16Swiglu(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Triple, up: Triple, dec: format.Decode) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmulThruBf16Swiglu", .{s, x, gate, up, dec});
     const sh = mlx.getShape(x);
     if (sh.len != 2 or sh[0] > project_rows.COUNTED_ROWS_MAX or host_side.counters(s) == 0) return null;
     var opts = launchOpts(false);
@@ -105,7 +113,8 @@ pub fn matmulThruBf16Swiglu(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Triple, u
 /// the epsilon `eps[0]`, f32: the bytes of the through launch, then MLX's f32 rms norm over `norm_w` widened, with its
 /// finish and the norm in one dispatch. Null, with nothing made, where one launch does not serve it (rows past the
 /// multi-row arm, an output wider than one threadgroup's row).
-pub fn matmulThruBf16Normed(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, norm_w: mlx.mlx_array, eps: mlx.mlx_array) !?mlx.mlx_array {
+pub fn matmulThruBf16Normed(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, norm_w: mlx.mlx_array, eps: mlx.mlx_array) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmulThruBf16Normed", .{s, x, w, suh, svh, dec, norm_w, eps});
     const out: c_int = @intCast(outDim(w));
     var opts = launchOpts(false);
     opts.rows.thru_bf16 = true;
@@ -118,7 +127,8 @@ pub fn matmulThruBf16Normed(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_arra
 
 /// `matmulThruBf16` of `x` `[rows, in]` left as its launch's k-split partials (`linear.linearParts`), for a reader that
 /// finishes them. Null, with nothing made, where that launch folds its finish or does not serve the rows.
-pub fn matmulThruBf16Parts(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) !?linear.Parts {
+pub fn matmulThruBf16Parts(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) anyerror!?linear.Parts {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmulThruBf16Parts", .{s, x, w, suh, svh, dec});
     var opts = launchOpts(false);
     opts.rows.thru_bf16 = true;
     return linear.linearParts(s, x, .{ .trellis = w, .suh = suh, .svh = svh }, dec, opts);
@@ -127,7 +137,8 @@ pub fn matmulThruBf16Parts(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array
 /// `matmulThruBf16` of `x` `[rows, in]` in one launch that finishes its own k-split partials on a stream with a
 /// counter page (`linear.linearCounted`) at any rows the rows arm takes: the same bytes, no finish dispatch. Null, with
 /// nothing launched, where `matmulThruBf16Parts` is null or the stream has no page.
-pub fn matmulThruBf16Counted(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) !?mlx.mlx_array {
+pub fn matmulThruBf16Counted(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmulThruBf16Counted", .{s, x, w, suh, svh, dec});
     var opts = launchOpts(false);
     opts.rows.thru_bf16 = true;
     return linear.linearCounted(s, x, .{ .trellis = w, .suh = suh, .svh = svh }, dec, opts, .thru);
@@ -154,7 +165,8 @@ fn matmulWith(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.ml
 /// `matmul` for a bank whose launches `geo` holds (`linear.Geo.get` on its trellis, read once at load): the weight's
 /// shapes and the launch's configs are not read again, so a bf16 `x` costs its own shape query and a dtype query.
 /// A call `geo` does not serve (rows past the multi-row arm, another dtype) is `matmul`.
-pub fn matmulGeo(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, geo: *const linear.Geo, dec: format.Decode, wide: bool) !mlx.mlx_array {
+pub fn matmulGeo(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, geo: *const linear.Geo, dec: format.Decode, wide: bool) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_matmulGeo", .{s, x, w, suh, svh, geo, dec, wide});
     const sh = mlx.getShape(x);
     const in = sh[sh.len - 1];
     const rows = leadingRows(sh);
@@ -183,7 +195,8 @@ pub const Shared = linear.Shared;
 /// serves them all at decode widths (`sharedProject`) while a wider chunk still runs each alone. Null, with nothing
 /// changed, unless every part is a trellis bank of the same input width and rate, its width a multiple of 128. The
 /// arrays the parts held before are freed from `owned` (the caller drops what else holds them).
-pub fn fuse(parts: []const *Triple, owned: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !?Shared {
+pub fn fuse(parts: []const *Triple, owned: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) anyerror!?Shared {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_fuse", .{parts, owned, allocator, s});
     if (parts.len < 2 or parts.len > linear.SHARED_MAX) return null;
     // A copy: the shape lives in the array.
     if (!isStq(parts[0].w) or mlx.getShape(parts[0].w).len != 4) return null;
@@ -254,7 +267,8 @@ fn disown(owned: *std.ArrayList(mlx.mlx_array), a: mlx.mlx_array) void {
 /// `x` `[..., in]` through every linear of `sh` in one launch: `outs[i]` is linear i's `[..., width]` in x's dtype,
 /// owned by the caller. False, with nothing made, when x has more rows than a multi-row launch serves (`wide`: a spec
 /// verify).
-pub fn sharedProject(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: format.Decode, outs: []mlx.mlx_array, wide: bool) !bool {
+pub fn sharedProject(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: format.Decode, outs: []mlx.mlx_array, wide: bool) anyerror!bool {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_sharedProject", .{s, x, sh, dec, outs, wide});
     const sx = mlx.getShape(x);
     const in = sx[sx.len - 1];
     const rows = leadingRows(sx);

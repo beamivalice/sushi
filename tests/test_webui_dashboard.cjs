@@ -744,19 +744,6 @@ async function chartExtras(browser) {
     await context.close();
   }
   {
-    // A Hy4-Flash server drafts with DFly2, its own drafter: its rows name DFly2, never DSpark.
-    const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
-    const specData = { speculative: { mtp: zero, dflash: zero, dspark: zero, dfly2: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 4: 15 } } } };
-    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData, storage: ALL_ON });
-    await page.waitForFunction(() => document.getElementById('dashSpecModes').textContent.includes('DFly2'), null, { timeout: 15000 });
-    await page.click('#dashSpecRowsDetails > summary');
-    const rows = (id) => page.evaluate((i) => [...document.querySelectorAll(`#${i} .hb`)].map((r) => [r.querySelector('span').textContent, r.querySelector('b').textContent]), id);
-    assert.deepEqual(await rows('dashSpecModes'), [['DFly2', '60%, 3.0 per round'], ['DFly2 rounds without a draft', '25%']], 'DFly2 acceptance under its own name');
-    assert.deepEqual(await rows('dashSpecRows'), [['1 token (no draft)', '5'], ['4 tokens', '15']], 'DFly2 rounds by tokens verified');
-    assert.deepEqual(errors, []);
-    await context.close();
-  }
-  {
     // An older server that exports no drafting counters is not read as one where nothing drafted.
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', storage: ALL_ON });
     await page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
@@ -775,7 +762,7 @@ async function chartExtras(browser) {
     await page.waitForFunction(() => (window.__axis.dashCSpec ?? []).some((t) => /No request used speculative decoding/.test(t)));
     assert.equal(await textOf(page, 'dashSpecModes'), '', 'and draws no empty method rows');
     await page.click('#dashSpecRowsDetails > summary');
-    assert.match(await textOf(page, 'dashSpecRows'), /No DSpark or DFly2 round yet/);
+    assert.match(await textOf(page, 'dashSpecRows'), /No DSpark round yet/);
     await context.close();
   }
 }
@@ -867,7 +854,7 @@ async function chartAudit(browser) {
       prefill: /prefill/, decode: /decode/, gpu: /utilization/, memory: /footprint.*MLX active.*MLX cache/,
       requests: /prefill.*batched/, latency: /TTFT.*prefill.*decode.*e2e.*requests_.*decode_serial/,
       cachereuse: /prefix cache.*hit.*computed.*evict.*prefix_cache_writes/, length: /prompt_tokens.*output_tokens/,
-      specaccept: /draft acceptance.*MTP.*DFlash2.*DSpark.*verifier rows/, experts: /expert cache/,
+      specaccept: /draft acceptance.*MTP.*DSpark.*verifier rows/, experts: /expert cache/,
     };
     assert.equal(Object.keys(charts).length, Object.keys(chartTerms).length, 'every chart title was checked');
     for (const [id, term] of Object.entries(chartTerms)) assert.match(charts[id] ?? '', term, `chart ${id}: its title names the technical term`);

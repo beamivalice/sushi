@@ -223,14 +223,14 @@ fn decodeTokens(env: [:0]const u8) !?[6]u64 {
 test "dsv41 queries: a decode token (DSV41_TINY, DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const kernels = @import("dsv41_kernels.zig");
-    defer kernels.hc_expand_probe_override = null;
+    defer kernels.shared().hc_expand_probe_override = null;
     var ran = false;
     for ([_][:0]const u8{ "DSV41_TINY", "DSV41_STQ_TINY" }) |env| {
         const is_tiny = std.mem.eql(u8, env, "DSV41_TINY");
         const folds_list: []const bool = if (is_tiny) &.{true} else &.{ true, false };
         // A GPU whose f32 matmul is true f32 keeps the op chain where the fused expand would serve: both arms, pinned.
         for (folds_list) |folds| {
-            kernels.hc_expand_probe_override = folds;
+            kernels.shared().hc_expand_probe_override = folds;
             const got = (try decodeTokens(env)) orelse continue;
             ran = true;
             try testing.expectEqual(folds, kernels.hcExpandProbed());

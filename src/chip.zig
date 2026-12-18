@@ -1,11 +1,15 @@
 //! Machine identity read from sysctl.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 
-var chip_brand_buf: [128]u8 = undefined;
-var chip_brand_len: usize = 0;
-/// 0 = unread, 1 = one thread is reading it, 2 = published.
-var chip_brand_state = std.atomic.Value(u8).init(0);
+const State = struct {
+    buf: [128]u8 = @splat(0),
+    len: usize = 0,
+    /// 0 = unread, 1 = one thread is reading it, 2 = published.
+    state: std.atomic.Value(u8) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(State, "chip_brand_state", .{});
 
 /// Cached `machdep.cpu.brand_string` ("Apple M3 Ultra"); empty on failure, and
 /// callers then fall to their default row. THE accessor for full SKU identity
@@ -13,15 +17,16 @@ var chip_brand_state = std.atomic.Value(u8).init(0);
 /// block caps); for die count / Ultra-vs-Max class detection, ask
 /// `device.current().isUltra()` (`class == .d`). The sysctl runs exactly once.
 pub fn chipBrand() []const u8 {
-    if (chip_brand_state.load(.acquire) != 2) {
-        if (chip_brand_state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
-            chip_brand_len = chipBrandString(&chip_brand_buf).len;
-            chip_brand_state.store(2, .release);
+    const st = state_cell.get();
+    if (st.state.load(.acquire) != 2) {
+        if (st.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+            st.len = chipBrandString(&st.buf).len;
+            st.state.store(2, .release);
         } else {
-            while (chip_brand_state.load(.acquire) != 2) std.atomic.spinLoopHint();
+            while (st.state.load(.acquire) != 2) std.atomic.spinLoopHint();
         }
     }
-    return chip_brand_buf[0..chip_brand_len];
+    return st.buf[0..st.len];
 }
 
 fn chipBrandString(buf: []u8) []const u8 {

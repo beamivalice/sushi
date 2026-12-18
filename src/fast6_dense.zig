@@ -19,7 +19,6 @@
 //!   - `M >= 65` (NAX, or unaligned `N % 32 != 0`): `H128 + A128` activation quantization +
 //!     double-buffered Metal 4 NAX `matmul2d(16, 64, 32)` prefill kernel (`BM=64/128, BN=64, BK=128`).
 
-const custom = @import("tensor/metallib_custom.zig");
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const nax_gate = @import("nax_gate.zig");

@@ -53,30 +53,27 @@ const Trunk = trunk.Trunk;
 const ForwardCtx = model_handle.ForwardCtx;
 const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
-const dflash_mod = @import("dflash.zig");
-const DflashModel = dflash_mod.DflashModel;
-const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 const slot_outcome = @import("slot_outcome.zig");
-const prefix_cache_admin = @import("prefix_cache_admin.zig");
+const prefix_cache_admin = @import("prefix_cache_ops.zig");
 const slot_admission = @import("slot_admission.zig");
-pub const control_plane = @import("scheduler/control_plane.zig");
+pub const state_mod = @import("scheduler/state.zig");
+pub const control_plane = state_mod.control_plane;
 pub const decode_tick_mod = @import("scheduler/decode_tick.zig");
 pub const inference_loop_mod = @import("scheduler/inference_loop.zig");
 pub const model_lifecycle_mod = @import("scheduler/model_lifecycle.zig");
-pub const prefill_driver = @import("scheduler/prefill_driver.zig");
-pub const prefix_ops = @import("scheduler/prefix_ops.zig");
+pub const prefill_driver = state_mod.prefill_driver;
+pub const prefix_ops = state_mod.prefix_ops;
 pub const queue_ops_mod = @import("scheduler/queue_ops.zig");
-const services_mod = @import("scheduler/services.zig");
+const services_mod = state_mod.services_mod;
 pub const slot_exit = @import("scheduler/slot_exit.zig");
-pub const slot_mod = @import("scheduler/slot.zig");
+pub const slot_mod = state_mod.slot_mod;
 pub const test_harness_mod = if (builtin.is_test) @import("scheduler/test_harness.zig") else @compileError("test_harness_mod is test-only");
-pub const token_sink = @import("scheduler/token_sink.zig");
+pub const token_sink = state_mod.token_sink;
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
 const prefix_attach = @import("model_load/prefix_attach.zig");
 const bills_policy = @import("billing/policy.zig");
-const streaming_budget = @import("billing/budget.zig");
 const sched = @import("arch/sched.zig");
 const arch_prefix = @import("arch/prefix.zig");
 
@@ -236,7 +233,6 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .has_tools = slot.has_tools,
         .enable_thinking = slot.enable_thinking,
         .enable_drafter = slot.enable_drafter,
-        .dflash = slot.dflash,
         .ablated = @import("arch/handle.zig").requestAblated(&slot.request),
         .enable_mtp = slot.enable_mtp,
         .return_progress = slot.return_progress,
@@ -468,10 +464,6 @@ const PrefillBridge = struct {
     fn releaseGroup(xfm: *Trunk, ctx: *ForwardCtx) anyerror!void {
         return arch_state.releaseGroup(xfm, ctx);
     }
-    fn nativeDflashArmed(slot_raw: *anyopaque) bool {
-        const s: *const Slot = @ptrCast(@alignCast(slot_raw));
-        return sched.nativeDflashArmed(s);
-    }
     fn addLiveShared(allocator: std.mem.Allocator, sch_raw: *anyopaque, model: usize, exclude_raw: *anyopaque, out: *std.ArrayList(u64)) anyerror!void {
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
         const exclude: *const Slot = @ptrCast(@alignCast(exclude_raw));
@@ -556,7 +548,6 @@ pub const prefill_hooks: prefill_driver.PrefillHooks = .{
     .admit_static_ledger = PrefillBridge.admitStaticLedger,
     .bind_mrope = PrefillBridge.bindMrope,
     .release_group = PrefillBridge.releaseGroup,
-    .native_dflash_armed = PrefillBridge.nativeDflashArmed,
     .add_live_shared = PrefillBridge.addLiveShared,
     .add_live = PrefillBridge.addLive,
     .admission_pass_armed = PrefillBridge.admissionPassArmed,
@@ -601,17 +592,14 @@ pub fn finalizeSlotOnce(sch: *Scheduler, slot: *Slot, mode: FinalizeMode) void {
     slot_exit.finalizeSlotOnce(sch.prefixHost(), &sv, mode, null);
 }
 
-/// A session row with `request_id` 0 is a cached entry, not a request, so live ids start at 1.
-pub const first_request_id: u64 = 1;
-
-/// Plan 05 Phase D: cold-load work item. Re-exported from `control_plane`.
-pub const load_refusal_cap = control_plane.load_refusal_cap;
-pub const BudgetRevise = control_plane.BudgetRevise;
-pub const LoadRequest = control_plane.LoadRequestFor(streaming_budget.FitResolver);
-pub const UnloadRequest = control_plane.UnloadRequest;
-pub const LoadReport = control_plane.LoadReport;
-pub const AdminQueue = control_plane.AdminQueueFor(LoadRequest, prefix_cache_admin.ClearRequest);
-pub const AdminCmd = AdminQueue.Command;
+pub const first_request_id = state_mod.first_request_id;
+pub const load_refusal_cap = state_mod.load_refusal_cap;
+pub const BudgetRevise = state_mod.BudgetRevise;
+pub const LoadRequest = state_mod.LoadRequest;
+pub const UnloadRequest = state_mod.UnloadRequest;
+pub const LoadReport = state_mod.LoadReport;
+pub const AdminQueue = state_mod.AdminQueue;
+pub const AdminCmd = state_mod.AdminCmd;
 const coldLoadDisk = control_plane.coldLoadDisk;
 
 const model_lifecycle_ops = model_lifecycle_mod;
@@ -628,7 +616,7 @@ pub fn finishTpFollower(follow_res: anyerror!void) void {
         // set `isLost()`) so `on_lost_hook` runs BEFORE `requestShutdown()` and attributes the exit.
         if (!tp.leaving()) tp.markLostWith(err, "follower_loop");
     };
-    @import("server_state.zig").requestShutdown();
+    @import("runtime_state.zig").requestShutdown();
 }
 
 pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
@@ -638,762 +626,345 @@ pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
     return true;
 }
 
-/// Cohesive startup-load synchronization and error-reporting state embedded on `Scheduler`.
-pub const StartupState = struct {
-    started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    mu: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    /// Set true by the inference thread if model load fails. Read by `init` / `awaitStartupLoad`.
-    load_failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Owned, dupe'd error name (e.g. "MissingVisionWeights"). null on success. Freed in `deinit`.
-    load_error_name: ?[]const u8 = null,
-    /// Set (under `mu`) once the startup load has passed every refusal that runs before its weights load.
-    prechecked: bool = false,
-    /// The launch model's claim reference (`ModelRegistry.claimStartupLoad`), held until `releaseStartupPin`.
-    pin: ?*LoadedModel = null,
-};
+pub const StartupState = state_mod.StartupState;
+pub const SlotReqBytesCache = state_mod.SlotReqBytesCache;
+pub const Scheduler = state_mod.Scheduler;
 
-/// Per-slot cached `sched.requestBytes(s)` entry keyed by `(slot ptr, requestResidencyStamp)`.
-pub const SlotReqBytesCache = struct {
-    slot: usize = 0,
-    stamp: u64 = 0,
-    bytes: u64 = 0,
-};
-
-/// Continuous-batching scheduler. One per server. Owns the inference
-/// thread, the queue of in-flight slots, AND (post-A1) the loaded model
-/// state — Trunk + weights + vision encoder + drafter all live here,
-/// allocated on the inference thread so mlx's thread-local GPU stream is
-/// bound on the right thread from the start.
-pub const Scheduler = struct {
-    comptime {
-        const cl = std.atomic.cache_line;
-        if (@alignOf(Scheduler) < cl) @compileError("Scheduler alignment must be at least one cache line");
-        const isolated = [_][]const u8{ "queue_mu", "digest_mu", "req_seq" };
-        for (isolated, 0..) |name_a, i| {
-            const a_start = @offsetOf(Scheduler, name_a) / cl;
-            const a_end = (@offsetOf(Scheduler, name_a) + @sizeOf(@FieldType(Scheduler, name_a)) - 1) / cl;
-            for (isolated[i + 1 ..]) |name_b| {
-                const b_start = @offsetOf(Scheduler, name_b) / cl;
-                const b_end = (@offsetOf(Scheduler, name_b) + @sizeOf(@FieldType(Scheduler, name_b)) - 1) / cl;
-                if (!(a_end < b_start or b_end < a_start)) {
-                    @compileError("Scheduler." ++ name_a ++ " and Scheduler." ++ name_b ++ " share a cache line");
-                }
-            }
-            for (@typeInfo(Scheduler).@"struct".field_names) |fname| {
-                const fsize = @sizeOf(@FieldType(Scheduler, fname));
-                if (fsize == 0) continue;
-                if (std.mem.eql(u8, fname, name_a)) continue;
-                const f_start = @offsetOf(Scheduler, fname) / cl;
-                const f_end = (@offsetOf(Scheduler, fname) + fsize - 1) / cl;
-                if (!(a_end < f_start or f_end < a_start)) {
-                    @compileError("Scheduler." ++ name_a ++ " shares a cache line with Scheduler." ++ fname);
-                }
-            }
-        }
-    }
-
-    // ── Hot cross-thread locks & request-sequence atomic (each on its own cache line) ──
-    // Isolated at `2 * cache_line` ahead of the `cache_line`-aligned `allocator` sentinel so
-    // Zig's unstable alignment sort can never pack unaligned fields onto these lines.
-    queue_mu: std.Io.Mutex align(2 * std.atomic.cache_line),
-    /// Guards `cached_sessions`.
-    digest_mu: std.Io.Mutex align(2 * std.atomic.cache_line) = .init,
-    /// Monotonic request-id sequence stamped on log lines and session rows: taken atomically via
-    /// `takeRequestId` outside `queue_mu` (immutable on the slot; a thought continuation inherits its head's id).
-    req_seq: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(first_request_id),
-
-    // Trailing aligned sentinel: remaining config and lock-guarded scheduler fields pack after this.
-    allocator: std.mem.Allocator align(std.atomic.cache_line),
+pub fn initImpl(
+    allocator: std.mem.Allocator,
     io: std.Io,
-
-    // ── Plan 05 — multi-model state. Source of truth for model fields is
-    //    `current_model` (a borrowed *LoadedModel owned by the registry), with
-    //    `model_runtime` owning the atomic load/unload/reload lifecycle reset.
-    registry: *ModelRegistry,
-    /// The model loaded last, the only per-model state the scheduler keeps: every view of a model derives from it
-    /// (`hotPrefixCache`, `currentDflash`), so none outlives the model.
-    current_model: ?*LoadedModel,
-    /// Active loaded-model runtime mount (drafter state, load generation, post-unload budget-revise window).
-    model_runtime: model_lifecycle_mod.ModelRuntime = .{},
-
-    drafter_block_size: u32,
-    kv_quant: ?trunk.KVQuantConfig,
-    /// `LoadParams.ctx_size`, retained so every load resolves its context
-    /// against the launch flag (`model_settings.contextPick`).
-    ctx_size_flag: u32,
-    /// Prefix-cache budget resolvers retained for cold loads and re-clamping; each model's own
-    /// disk and RAM asks live on `ModelConfig.prefix_cache.plan`.
-    prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
-    prefix_cache_disk_resolver: ?prefix_attach.DiskResolver,
-    memory_budget_tenths: u32 = 0,
-    ssd_budget_bytes: u64,
-    expert_cache_fit_resolver: ?streaming_budget.FitResolver,
-    ssm_checkpoint_stride: u32,
-    ssm_checkpoint_max: u32,
-    /// Launch-flag MTP settings, retained so cold-loaded models honor `--no-mtp` / `--mtp-max-depth`.
-    mtp: ?bool,
-    mtp_head_kv_quant: bool,
-    mtp_depth: u32,
-    /// Launch-flag drafter settings, retained for cold loads.
-    no_drafter: bool,
-    drafter_dir: []const u8,
-    primary_model_dir: []const u8,
-
-    /// KV + recurrent state the live slots own beyond what the hot caches bill, and the state the current model keeps
-    /// between requests, once per tick (`/props`).
-    resident_live_kv_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    /// Per-slot cached `sched.requestBytes(s)` avoiding per-tick heap `AutoHashMap` rebuilds on steady-state decode.
-    slot_req_bytes_cache: [32]SlotReqBytesCache = @splat(.{}),
-    slot_req_bytes_next: usize = 0,
-
-    /// Per-slot context snapshot for `/metrics.json`, published by the inference
-    /// thread inside the `queue_mu` holds that already bracket the cull, the
-    /// prefill entry, and the interleave chunk boundaries; readers copy under the
-    /// same lock (the `cached_sessions` discipline, on the queue instead).
-    live_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
-    live_session_count: usize = 0,
-    /// A DeepSeek live record holds restore points not yet on SSD: the idle park flushes them (`flushLiveStates`).
-    live_unflushed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Requests that reached the queue (queue_mu): a test tells one still on its way there from one queued.
-    submitted_for_test: u64 = 0,
-    /// Server-side service callbacks and flags injected at `init` (defaults to null no-ops in tests; isolated per-instance overrides allowed in tests).
-    services: Services = .{},
-    /// Test seam: one-shot end-of-turn override consumed under `queue_mu` in `submit`.
-    end_turn_for_test: ?EndTurnForTest = null,
-    /// Test seam: cancels a prefill after this many chunks, read under `queue_mu` in `prefillChunk`.
-    cancel_after_chunks_for_test: ?u32 = null,
-    /// Every ready model's hot-cache entries for `/metrics.json`, under `digest_mu`.
-    cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
-    cached_session_count: usize = 0,
-
-    /// Moves whenever the loop ran something that is no request's own decode (`ranOther`): a decode clock that spans
-    /// a move has no sample (`sched_policy.EpochClock`). Inference thread only.
-    work_epoch: u64 = 0,
-    /// True while running a hosted narrow decode tick inside another model's fill wait. Suppresses top-level
-    /// finalization side effects (`finishSlot` defers commit/release/flush/cache-clear to `cullDecodingWith`).
-    in_hosted_tick: bool = false,
-    /// Pool returns deferred because live work remained when a reserving/engine slot drained; flushed when
-    /// live work reaches 0 so multi-model or cancelled/abandoned finishers never leak pooled KV buffers.
-    deferred_mlx_pool_return: bool = false,
-    deferred_engine_pool_trim: bool = false,
-    /// Lifetime counters for hosted narrow decode ticks executed during fill waits (inference thread).
-    hosted_ticks_total: u64 = 0,
-    hosted_ns_total: u64 = 0,
-
+    params: model_load.LoadParams,
     max_concurrent: u32,
-    /// Phase A7 test hook: when true, `runDecodeTick` forces the batched
-    /// kernel even at `active.len == 1`. Set via the `SUSHI_FORCE_BATCHED`
-    /// environment variable (`=1` to enable).
-    force_batched: bool,
+) anyerror!*Scheduler {
+    const self = try allocator.create(Scheduler);
+    errdefer allocator.destroy(self);
 
-    adaptive_exit: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
-    queue_cond: std.Io.Condition,
-    pending: std.ArrayList(*Slot),
-    decoding: std.ArrayList(*Slot),
-    /// Unified inference-thread admin command queue (`load_model`, `unload_model`, `prefix_admin`),
-    /// popped only once `cleanupSettledLocked()` holds (`docs/server-lifecycle.md#threads`).
-    admin: AdminQueue,
-    /// Ready models whose SSD tier the load declined while an SSD size is asked (`publishDiskStats`).
-    tiers_declined: std.atomic.Value(u32),
-    /// Declined-SSD-tier re-arm probe state (`forced`, stopwatch, backoff wait).
-    rearm: control_plane.RearmState,
-    /// Slots awaiting cleanup, linked FIFO through `Slot.cleanup_next` (queue_mu).
-    cleanup_head: ?*Slot,
-    cleanup_tail: ?*Slot,
-    /// Condvar + waiter counter waking `waitPassesOut` when `Slot.in_pass` reaches 0.
-    pass_cond: std.Io.Condition,
-    pass_waiters: std.atomic.Value(u32),
-    /// Slots whose `submit` failed after they were built, linked through `Slot.abandoned_next`
-    /// (queue_mu). An intrusive list, so handing one over cannot fail for want of memory.
-    abandoned: ?*Slot,
-    /// Vision arrays of requests whose `submit` failed before a slot took them (queue_mu).
-    /// Fixed-size, so handing one over never allocates; the inference thread frees them.
-    orphan_vision: [vision_queue.orphan_vision_cap]mlx.mlx_array,
-    orphan_vision_n: usize,
-    /// Slots out of `pending` whose prefill pass is running: neither pending nor decoding, so
-    /// a shutdown reaches them only here (queue_mu).
-    prefilling: std.ArrayList(*Slot),
-    /// Every admitted slot until its memory is freed, whichever list it is in or between (queue_mu).
-    live_hold: slot_admission.LiveHold = .{},
-    /// The rows of the widest joined forward this decode tick has dispatched (inference thread).
-    tick_joined_rows: u32 = 0,
-    /// Metrics sink. Null while metrics are off. Populated from LoadParams, and adopted by the inference thread
-    /// (its only writer) once `POST /metrics/enable` publishes one. Read once per REQUEST in `finishSlot`.
-    metrics: ?*metrics_mod.Metrics,
-    /// The packed multi-prompt prefill group forming on the inference thread (`prefill_job.PackedGroup`): live
-    /// between the first member's arrival and the joint forwards; null outside a group. Inference thread only.
-    packed_group: ?*@import("prefill_job.zig").PackedGroup = null,
-    /// The recruit chain context for the forming group (scheduler + lead model); set at formation, inference thread only.
-    packed_recruit_ctx: inference_loop_mod.PackedRecruitCtx = undefined,
-    /// Tokens forwarded so far by the prefill currently running on the inference thread; 0 when no prefill is in flight.
-    inflight_prefill_tokens: std.atomic.Value(u64),
-    /// Post-cache tail the in-flight prefill will forward, same scale as `inflight_prefill_tokens`; 0 when none is running.
-    inflight_prefill_expected: std.atomic.Value(u64),
-    /// Counts `pending.len + decoding.len` for back-pressure.
-    in_flight: u32,
-    /// Capacity for back-pressure. `submit` waits when in_flight >= cap (`max_concurrent + 32`).
-    queue_cap: u32,
-    /// What one unit of a request's restore from SSD reads before the loop has the thread back.
-    restore_unit_bytes: u64 = sched_policy.RESTORE_UNIT_BYTES,
-    submit_cond: std.Io.Condition,
-
-    inference_thread: ?std.Thread,
-    /// `ServerConfig.test_on_cooler`, for the cold loads (read in test builds only).
-    test_on_cooler: ?bool = null,
-    /// `ServerConfig.test_skip_warm`, for the cold loads (read in test builds only).
-    test_skip_warm: bool = false,
-    budget_revise_gen: std.atomic.Value(u64) = .init(0),
-    shutdown: std.atomic.Value(bool),
-    /// Set by `beginShutdown`, the first step of a shutdown (queue_mu): from here no new request, load, image encode,
-    /// unload or cache job is taken, while the inference thread still settles what was already in flight.
-    draining: bool,
-    /// Inference loop is parked on `queue_cond` under `queue_mu` (all idle cleanup/turn teardown for prior work is done).
-    parked: bool = false,
-    /// Startup-load synchronization, failure latch, and launch claim pin.
-    startup: StartupState,
-
-    pub const GaugeState = queue_ops_mod.GaugeState;
-    pub const ModelRuntime = model_lifecycle_mod.ModelRuntime;
-    pub const UnloadedIdle = model_lifecycle_mod.UnloadedIdle;
-
-    /// `UNLOAD_DRAIN_MS`, which a test shortens.
-    pub var unload_drain_ms: i64 = model_lifecycle_mod.UNLOAD_DRAIN_MS;
-
-    /// Construct a Scheduler whose inference thread loads the model. Returns once that load has passed every refusal
-    /// that runs before its weights load (`model_load.signalPrechecked`); the load runs on, and `awaitStartupLoad`
-    /// waits for it. A refusal returns `error.LoadFailed` here, before anything listens; the inference thread has
-    /// already cleaned up any partially-allocated mlx state by then.
-    pub fn init(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        params: model_load.LoadParams,
-        max_concurrent: u32,
-    ) !*Scheduler {
-        const self = try allocator.create(Scheduler);
-        errdefer allocator.destroy(self);
-
-        const cap = if (max_concurrent == 0) 1 else max_concurrent;
-        // Phase A7: force-batched test hook (`SUSHI_FORCE_BATCHED=1`).
-        const force_batched = blk: {
-            const raw = std.c.getenv("SUSHI_FORCE_BATCHED");
-            if (raw == null) break :blk false;
-            const slice = std.mem.sliceTo(raw.?, 0);
-            break :blk std.mem.eql(u8, slice, "1");
-        };
-        if (force_batched) {
-            log.info("[scheduler] force_batched=on (SUSHI_FORCE_BATCHED=1) — single-slot ticks will route through batched kernel\n", .{});
-        }
-        self.* = .{
-            .allocator = allocator,
-            .io = io,
-            .registry = params.registry,
-            .current_model = null,
-            .model_runtime = .{},
-            .drafter_block_size = 0,
-            .kv_quant = params.kv_quant,
-            .ctx_size_flag = params.ctx_size,
-            .prefix_cache_mem_resolver = params.prefix_cache_mem_resolver,
-            .prefix_cache_disk_resolver = params.prefix_cache_disk_resolver,
-            .memory_budget_tenths = params.memory_budget_tenths,
-            .ssd_budget_bytes = params.ssd_budget_bytes,
-            .expert_cache_fit_resolver = params.expert_cache_fit_resolver,
-            .ssm_checkpoint_stride = params.ssm_checkpoint_stride,
-            .ssm_checkpoint_max = params.ssm_checkpoint_max,
-            .mtp = params.mtp,
-            .mtp_head_kv_quant = params.mtp_head_kv_quant,
-            .mtp_depth = params.mtp_depth,
-            .no_drafter = params.no_drafter,
-            .drafter_dir = params.drafter_dir,
-            .primary_model_dir = params.model_dir,
-            .max_concurrent = cap,
-            .force_batched = force_batched,
-            .queue_mu = .init,
-            .queue_cond = .init,
-            .pending = std.ArrayList(*Slot).empty,
-            .decoding = std.ArrayList(*Slot).empty,
-            .admin = .{},
-            .tiers_declined = std.atomic.Value(u32).init(0),
-            .rearm = .{
-                .forced = std.atomic.Value(bool).init(false),
-                .sw = io_util.Stopwatch.init(io),
-                .wait_ns = sched_policy.REARM_PROBE_NS,
-            },
-            .cleanup_head = null,
-            .cleanup_tail = null,
-            .pass_cond = .init,
-            .pass_waiters = std.atomic.Value(u32).init(0),
-            .abandoned = null,
-            .orphan_vision = undefined,
-            .orphan_vision_n = 0,
-            .prefilling = std.ArrayList(*Slot).empty,
-            .metrics = params.metrics,
-            .inflight_prefill_tokens = std.atomic.Value(u64).init(0),
-            .inflight_prefill_expected = std.atomic.Value(u64).init(0),
-            .in_flight = 0,
-            .queue_cap = cap + 32,
-            .submit_cond = .init,
-            .inference_thread = null,
-            .shutdown = std.atomic.Value(bool).init(false),
-            .draining = false,
-            .startup = .{},
-            .services = params.services.withDefaults(.{ .spec = default_spec_hooks }),
-            .end_turn_for_test = null,
-            .cancel_after_chunks_for_test = null,
-        };
-        errdefer if (self.startup.load_error_name) |n| allocator.free(n);
-
-        if (!params.no_initial_load and try params.registry.claimStartupLoad(
-            params.entry,
-            bills_policy.gateEstimateBytes(params.entry.bytes_on_disk, params.config.num_hidden_layers, params.config.hidden_size),
-        )) self.startup.pin = params.entry;
-        errdefer self.releaseStartupPin();
-
-        const ctx = ThreadCtx{ .scheduler = self, .params = params };
-        self.inference_thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, inferenceLoop, .{ctx});
-
-        self.startup.mu.lockUncancelable(io);
-        while (!self.startup.started.load(.acquire) and !self.startup.prechecked) {
-            self.startup.cond.waitUncancelable(io, &self.startup.mu);
-        }
-        self.startup.mu.unlock(io);
-        if (self.startup.started.load(.acquire)) try self.startupLoadOutcome();
-        return self;
+    const cap = if (max_concurrent == 0) 1 else max_concurrent;
+    const force_batched = blk: {
+        const raw = std.c.getenv("SUSHI_FORCE_BATCHED");
+        if (raw == null) break :blk false;
+        const slice = std.mem.sliceTo(raw.?, 0);
+        break :blk std.mem.eql(u8, slice, "1");
+    };
+    if (force_batched) {
+        log.info("[scheduler] force_batched=on (SUSHI_FORCE_BATCHED=1) — single-slot ticks will route through batched kernel\n", .{});
     }
+    self.* = .{
+        .allocator = allocator,
+        .io = io,
+        .registry = params.registry,
+        .current_model = null,
+        .model_runtime = .{},
+        .drafter_block_size = 0,
+        .kv_quant = params.kv_quant,
+        .ctx_size_flag = params.ctx_size,
+        .prefix_cache_mem_resolver = params.prefix_cache_mem_resolver,
+        .prefix_cache_disk_resolver = params.prefix_cache_disk_resolver,
+        .memory_budget_tenths = params.memory_budget_tenths,
+        .ssd_budget_bytes = params.ssd_budget_bytes,
+        .expert_cache_fit_resolver = params.expert_cache_fit_resolver,
+        .ssm_checkpoint_stride = params.ssm_checkpoint_stride,
+        .ssm_checkpoint_max = params.ssm_checkpoint_max,
+        .mtp = params.mtp,
+        .mtp_head_kv_quant = params.mtp_head_kv_quant,
+        .mtp_depth = params.mtp_depth,
+        .primary_model_dir = params.model_dir,
+        .max_concurrent = cap,
+        .force_batched = force_batched,
+        .queue_mu = .init,
+        .queue_cond = .init,
+        .pending = std.ArrayList(*Slot).empty,
+        .decoding = std.ArrayList(*Slot).empty,
+        .admin = .{},
+        .tiers_declined = std.atomic.Value(u32).init(0),
+        .rearm = .{
+            .forced = std.atomic.Value(bool).init(false),
+            .sw = io_util.Stopwatch.init(io),
+            .wait_ns = sched_policy.REARM_PROBE_NS,
+        },
+        .cleanup_head = null,
+        .cleanup_tail = null,
+        .pass_cond = .init,
+        .pass_waiters = std.atomic.Value(u32).init(0),
+        .abandoned = null,
+        .orphan_vision = undefined,
+        .orphan_vision_n = 0,
+        .prefilling = std.ArrayList(*Slot).empty,
+        .metrics = params.metrics,
+        .inflight_prefill_tokens = std.atomic.Value(u64).init(0),
+        .inflight_prefill_expected = std.atomic.Value(u64).init(0),
+        .in_flight = 0,
+        .queue_cap = cap + 32,
+        .submit_cond = .init,
+        .inference_thread = null,
+        .shutdown = std.atomic.Value(bool).init(false),
+        .draining = false,
+        .startup = .{},
+        .services = params.services.withDefaults(.{ .spec = default_spec_hooks }),
+        .end_turn_for_test = null,
+        .cancel_after_chunks_for_test = null,
+    };
+    errdefer if (self.startup.load_error_name) |n| allocator.free(n);
 
-    /// Blocks until the startup load is done. submit() relies on xfm/weights being live.
-    pub fn awaitStartupLoad(self: *Scheduler) !void {
-        self.startup.mu.lockUncancelable(self.io);
-        while (!self.startup.started.load(.acquire)) {
-            self.startup.cond.waitUncancelable(self.io, &self.startup.mu);
-        }
-        self.startup.mu.unlock(self.io);
-        try self.startupLoadOutcome();
+    if (!params.no_initial_load and try params.registry.claimStartupLoad(
+        params.entry,
+        bills_policy.gateEstimateBytes(params.entry.bytes_on_disk, params.config.num_hidden_layers, params.config.hidden_size),
+    )) self.startup.pin = params.entry;
+    errdefer self.releaseStartupPin();
+
+    const ctx = ThreadCtx{ .scheduler = self, .params = params };
+    self.inference_thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, inferenceLoop, .{ctx});
+
+    self.startup.mu.lockUncancelable(io);
+    while (!self.startup.started.load(.acquire) and !self.startup.prechecked) {
+        self.startup.cond.waitUncancelable(io, &self.startup.mu);
     }
+    self.startup.mu.unlock(io);
+    if (self.startup.started.load(.acquire)) try startupLoadOutcome(self);
+    return self;
+}
 
-    fn startupLoadOutcome(self: *Scheduler) !void {
-        if (!self.startup.load_failed.load(.acquire)) return;
-        // Inference thread already exited cleanly. Join + bubble up.
-        if (self.inference_thread) |t| t.join();
-        self.inference_thread = null;
-        const name = self.startup.load_error_name orelse "unknown";
-        log.err("[scheduler] model load failed: {s}\n", .{name});
-        return error.LoadFailed;
+pub fn awaitStartupLoadImpl(self: *Scheduler) anyerror!void {
+    self.startup.mu.lockUncancelable(self.io);
+    while (!self.startup.started.load(.acquire)) {
+        self.startup.cond.waitUncancelable(self.io, &self.startup.mu);
     }
+    self.startup.mu.unlock(self.io);
+    try startupLoadOutcome(self);
+}
 
-    /// The current model's hot prefix cache: a view derived from `current_model` each time, never stored.
-    pub fn hotPrefixCache(self: *const Scheduler) ?*prefix_cache_mod.HotPrefixCache {
-        const model = self.current_model orelse return null;
-        return if (model.prefix_cache) |*hc| hc else null;
-    }
+fn startupLoadOutcome(self: *Scheduler) !void {
+    if (!self.startup.load_failed.load(.acquire)) return;
+    if (self.inference_thread) |t| t.join();
+    self.inference_thread = null;
+    const name = self.startup.load_error_name orelse "unknown";
+    log.err("[scheduler] model load failed: {s}\n", .{name});
+    return error.LoadFailed;
+}
 
-    /// The current model's DFlash drafter, derived as `hotPrefixCache` is.
-    pub fn currentDflash(self: *const Scheduler) ?*DflashModel {
-        const model = self.current_model orelse return null;
-        return model.dflash;
-    }
+pub fn deinitImpl(self: *Scheduler) void {
+    self.shutdown.store(true, .release);
+    self.queue_mu.lockUncancelable(self.io);
+    self.queue_cond.broadcast(self.io);
+    self.submit_cond.broadcast(self.io);
+    self.queue_mu.unlock(self.io);
 
-    /// Clears transient per-load staging fields before a startup or cold load so a model
-    /// without a drafter never inherits a prior load's stale `drafter_block_size`.
-    pub fn beginModelLoad(self: *Scheduler) void {
-        self.drafter_block_size = 0;
-    }
+    if (self.inference_thread) |t| t.join();
+    self.releaseStartupPin();
 
-    /// Synchronizes `model_runtime` and top-level mirrors (`current_model`, `drafter_block_size`)
-    /// after a startup or cold load finishes (whether it succeeded or rolled back).
-    pub fn syncModelRuntime(self: *Scheduler) void {
-        if (self.current_model) |entry| {
-            self.model_runtime.mount(entry);
-            self.drafter_block_size = entry.drafter_block_size;
-            return;
-        }
-        self.resetActiveModelFields();
-    }
+    for (self.pending.items) |slot| slot.deinit();
+    self.pending.deinit(self.allocator);
+    for (self.decoding.items) |slot| slot.deinit();
+    self.decoding.deinit(self.allocator);
+    while (self.popCleanupLocked()) |slot| slot.deinit();
+    destroyAbandoned(self.abandoned);
+    for (self.orphan_vision[0..self.orphan_vision_n]) |ve| vision_queue.freeVisionArray(ve);
+    self.prefilling.deinit(self.allocator);
+    self.failQueuedWaiters();
+    self.admin.deinit(self.allocator);
 
-    /// Reconciles per-model runtime state after `entry` has been unloaded on the inference thread.
-    pub fn onModelUnloaded(self: *Scheduler, entry: *LoadedModel) void {
-        if (self.current_model == null or self.current_model == entry or self.model_runtime.entry == entry) {
-            self.model_runtime.reset();
-            self.current_model = null;
-            self.drafter_block_size = 0;
-        }
-        self.model_runtime.armBudgetRevise(self.io);
-        self.clearResidentCountersIfEmpty();
-    }
+    self.deinitLoadedModels();
+    if (self.startup.load_error_name) |n| self.allocator.free(n);
 
-    /// Atomically resets every per-loaded-model field on `Scheduler` back to its unloaded baseline.
-    pub fn resetModelRuntime(self: *Scheduler) void {
-        self.model_runtime.reset();
-        self.current_model = null;
-        self.drafter_block_size = 0;
-        self.live_unflushed.store(false, .release);
-        self.resident_live_kv_bytes.store(0, .monotonic);
-    }
+    self.allocator.destroy(self);
+}
 
-    /// Unloads every `.ready`/`.evicting` entry in the registry and resets all per-model runtime state.
-    pub fn deinitLoadedModels(self: *Scheduler) void {
-        self.model_runtime.deinit(self.registry, self.io);
-        self.current_model = null;
-        self.drafter_block_size = 0;
-        self.live_unflushed.store(false, .release);
-        self.resident_live_kv_bytes.store(0, .monotonic);
-    }
+pub fn prefixHostImpl(self: *Scheduler) prefix_ops.PrefixHost {
+    return .{
+        .raw = self,
+        .allocator = self.allocator,
+        .io = self.io,
+        .queue_mu = &self.queue_mu,
+        .hooks = &prefix_hooks,
+    };
+}
 
-    fn resetActiveModelFields(self: *Scheduler) void {
-        const sw = self.model_runtime.budget_revise_sw;
-        self.model_runtime.reset();
-        self.model_runtime.budget_revise_sw = sw;
-        self.current_model = null;
-        self.drafter_block_size = 0;
-        self.clearResidentCountersIfEmpty();
-    }
-
-    fn clearResidentCountersIfEmpty(self: *Scheduler) void {
-        self.registry.mutex.lockUncancelable(self.io);
-        const remaining = self.registry.countLoadedLocked();
-        self.registry.mutex.unlock(self.io);
-        if (remaining == 0) {
-            self.live_unflushed.store(false, .release);
-            self.resident_live_kv_bytes.store(0, .monotonic);
-        }
-    }
-
-    pub fn releaseStartupPin(self: *Scheduler) void {
-        const entry = self.startup.pin orelse return;
-        self.startup.pin = null;
-        self.registry.releaseStatus(entry);
-    }
-
-    pub fn deinit(self: *Scheduler) void {
-        self.shutdown.store(true, .release);
-        // Wake inference thread if it's waiting on queue_cond.
-        self.queue_mu.lockUncancelable(self.io);
-        self.queue_cond.broadcast(self.io);
-        self.submit_cond.broadcast(self.io);
-        self.queue_mu.unlock(self.io);
-
-        if (self.inference_thread) |t| t.join();
-        self.releaseStartupPin();
-
-        // Drain any leftover slots — should be empty if all conn threads
-        // called `complete` properly, but defensive. Inference thread has
-        // already exited by now (joined above), so freeing here is safe.
-        for (self.pending.items) |slot| slot.deinit();
-        self.pending.deinit(self.allocator);
-        for (self.decoding.items) |slot| slot.deinit();
-        self.decoding.deinit(self.allocator);
-        while (self.popCleanupLocked()) |slot| slot.deinit();
-        destroyAbandoned(self.abandoned);
-        for (self.orphan_vision[0..self.orphan_vision_n]) |ve| vision_queue.freeVisionArray(ve);
-        self.prefilling.deinit(self.allocator);
-        self.failQueuedWaiters();
-        self.admin.deinit(self.allocator);
-
-        // Plan 05: release mlx pieces for every .ready/.evicting entry in the registry and reset runtime state.
-        self.deinitLoadedModels();
-        if (self.startup.load_error_name) |n| self.allocator.free(n);
-
-        self.allocator.destroy(self);
-    }
-
-    fn shutdownGate(self: *const Scheduler) control_plane.ShutdownGate {
-        return .{
-            .draining = &self.draining,
-            .shutdown = &self.shutdown,
-            .external_shutdown = self.services.shutdown_flag,
-        };
-    }
-
-    fn prefixHost(self: *Scheduler) prefix_ops.PrefixHost {
-        return .{
-            .raw = self,
-            .allocator = self.allocator,
-            .io = self.io,
-            .queue_mu = &self.queue_mu,
-            .hooks = &prefix_hooks,
-        };
-    }
-
-    fn cullTarget(self: *Scheduler) prefix_ops.CullTarget {
-        const CullBridge = struct {
-            fn collectDroppable(sch_raw: *anyopaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void {
-                const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
-                sch.queue_mu.lockUncancelable(sch.io);
-                defer sch.queue_mu.unlock(sch.io);
-                var i: usize = 0;
-                while (i < sch.decoding.items.len) {
-                    const s = sch.decoding.items[i];
-                    const drop = !s.joinsTick();
-                    if (drop and if (out.append(allocator, s)) true else |_| false) {
-                        _ = sch.decoding.orderedRemove(i);
-                        const s_key = @intFromPtr(s);
-                        for (&sch.slot_req_bytes_cache) |*ce| if (ce.slot == s_key) {
-                            ce.* = .{};
-                            break;
-                        };
-                        // Hold a pass reference across post-unlock finalization so a concurrent
-                        // `Scheduler.complete` blocks in `waitPassesOut` until finish/commit/release ends.
-                        _ = s.in_pass.fetchAdd(1, .seq_cst);
-                    } else i += 1;
-                }
-                if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
-                publishLiveKvResidency(sch);
+pub fn cullTargetImpl(self: *Scheduler) prefix_ops.CullTarget {
+    const CullBridge = struct {
+        fn collectDroppable(sch_raw: *anyopaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void {
+            const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            var i: usize = 0;
+            while (i < sch.decoding.items.len) {
+                const s = sch.decoding.items[i];
+                const drop = !s.joinsTick();
+                if (drop and if (out.append(allocator, s)) true else |_| false) {
+                    _ = sch.decoding.orderedRemove(i);
+                    const s_key = @intFromPtr(s);
+                    for (&sch.slot_req_bytes_cache) |*ce| if (ce.slot == s_key) {
+                        ce.* = .{};
+                        break;
+                    };
+                    _ = s.in_pass.fetchAdd(1, .seq_cst);
+                } else i += 1;
             }
-            fn leavePassBatch(sch_raw: *anyopaque, slots: []const *anyopaque) void {
-                const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
-                for (slots) |rs| sch.leavePass(@ptrCast(@alignCast(rs)));
-            }
-        };
-        return .{
-            .host = self.prefixHost(),
-            .collect_droppable = CullBridge.collectDroppable,
-            .leave_pass_batch = CullBridge.leavePassBatch,
-            .view_slot = slotPrefixViewOpaque,
-        };
-    }
-
-    pub fn prefillHost(self: *Scheduler) prefill_driver.PrefillHost {
-        return .{
-            .raw = self,
-            .allocator = self.allocator,
-            .io = self.io,
-            .queue_mu = &self.queue_mu,
-            .metrics_enabled = self.metrics != null,
-            .admission = self.services.admission,
-            .inflight_tokens = &self.inflight_prefill_tokens,
-            .inflight_expected = &self.inflight_prefill_expected,
-            .restore_unit_bytes = self.restore_unit_bytes,
-            .work_epoch = self.work_epoch,
-            .cancel_after_chunks_for_test = self.cancel_after_chunks_for_test,
-            .hooks = &prefill_hooks,
-            .packed_group = self.packed_group,
-        };
-    }
-
-    /// Whether new work is refused: a shutdown was asked (queue_mu).
-    pub fn refusingLocked(self: *const Scheduler) bool {
-        return self.shutdownGate().isRefusing();
-    }
-
-    fn appendSeatedCachedSessions(entry: *LoadedModel, out: []metrics_mod.Session, n: *usize) void {
-        const hc = if (entry.prefix_cache) |*h| h else return;
-        const xfm: ?*trunk.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
-        var i: usize = 0;
-        while (arch_prefix.liveRecord(&hc.arch, i)) |rec| : (i += 1) {
-            if (n.* >= out.len) return;
-            if (!rec.ready or rec.tokens.len == 0) continue;
-            const bytes: u64 = if (xfm) |x| (arch_prefix.parkedSeatBytes(x, i) orelse continue) else 0;
-            const len: u32 = @intCast(@min(rec.tokens.len, std.math.maxInt(u32)));
-            out[n.*] = .init(entry.id, .cached, len, len, 0, bytes);
-            n.* += 1;
+            if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
+            publishLiveKvResidency(sch);
         }
-    }
+        fn leavePassBatch(sch_raw: *anyopaque, slots: []const *anyopaque) void {
+            const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
+            for (slots) |rs| sch.leavePass(@ptrCast(@alignCast(rs)));
+        }
+    };
+    return .{
+        .host = self.prefixHost(),
+        .collect_droppable = CullBridge.collectDroppable,
+        .leave_pass_batch = CullBridge.leavePassBatch,
+        .view_slot = slotPrefixViewOpaque,
+    };
+}
 
-    fn residencyTarget(self: *Scheduler) control_plane.ResidencyTarget {
-        return .{
-            .io = self.io,
-            .registry = self.registry,
-            .storage = self.services.storage,
-            .tiers_declined = &self.tiers_declined,
-            .metrics = self.metrics,
-            .digest_mu = &self.digest_mu,
-            .cached_sessions = &self.cached_sessions,
-            .cached_session_count = &self.cached_session_count,
-            .parked_beside_live = sched.parkedBesideLive,
-            .append_seated_sessions = appendSeatedCachedSessions,
-        };
-    }
+pub fn prefillHostImpl(self: *Scheduler) prefill_driver.PrefillHost {
+    return .{
+        .raw = self,
+        .allocator = self.allocator,
+        .io = self.io,
+        .queue_mu = &self.queue_mu,
+        .metrics_enabled = self.metrics != null,
+        .admission = self.services.admission,
+        .inflight_tokens = &self.inflight_prefill_tokens,
+        .inflight_expected = &self.inflight_prefill_expected,
+        .restore_unit_bytes = self.restore_unit_bytes,
+        .work_epoch = self.work_epoch,
+        .cancel_after_chunks_for_test = self.cancel_after_chunks_for_test,
+        .hooks = &prefill_hooks,
+        .packed_group = if (self.packed_group) |p| @ptrCast(@alignCast(p)) else null,
+    };
+}
 
-    fn budgetReviseTarget(self: *Scheduler) control_plane.BudgetReviseTarget {
-        return .{
-            .residency = self.residencyTarget(),
-            .current_model = self.current_model,
-            .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
-            .budget_revise_gen = &self.budget_revise_gen,
-            .sync_parked = @import("billing/static_bill.zig").syncParked,
-        };
+fn appendSeatedCachedSessions(entry: *LoadedModel, out: []metrics_mod.Session, n: *usize) void {
+    const hc = if (entry.prefix_cache) |*h| h else return;
+    const xfm: ?*trunk.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
+    var i: usize = 0;
+    while (arch_prefix.liveRecord(&hc.arch, i)) |rec| : (i += 1) {
+        if (n.* >= out.len) return;
+        if (!rec.ready or rec.tokens.len == 0) continue;
+        const bytes: u64 = if (xfm) |x| (arch_prefix.parkedSeatBytes(x, i) orelse continue) else 0;
+        const len: u32 = @intCast(@min(rec.tokens.len, std.math.maxInt(u32)));
+        out[n.*] = .init(entry.id, .cached, len, len, 0, bytes);
+        n.* += 1;
     }
+}
 
-    /// Ends every queued admin waiter the inference thread has not taken with the shutdown error.
-    pub fn failQueuedWaiters(self: *Scheduler) void {
-        self.admin.failQueuedWaiters(self.io);
-    }
+pub fn residencyTargetImpl(self: *Scheduler) control_plane.ResidencyTarget {
+    return .{
+        .io = self.io,
+        .registry = self.registry,
+        .storage = self.services.storage,
+        .tiers_declined = &self.tiers_declined,
+        .metrics = self.metrics,
+        .digest_mu = &self.digest_mu,
+        .cached_sessions = &self.cached_sessions,
+        .cached_session_count = &self.cached_session_count,
+        .parked_beside_live = sched.parkedBesideLive,
+        .append_seated_sessions = appendSeatedCachedSessions,
+    };
+}
 
-    /// Hands `cmd` to the inference thread through `admin`, refused once a shutdown was asked.
-    pub fn postAdmin(self: *Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
-        return self.admin.post(self.allocator, self.io, &self.queue_mu, &self.queue_cond, cmd, self.shutdownGate());
-    }
+pub fn budgetReviseTargetImpl(self: *Scheduler) control_plane.BudgetReviseTarget {
+    return .{
+        .residency = self.residencyTarget(),
+        .current_model = self.current_model,
+        .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
+        .budget_revise_gen = &self.budget_revise_gen,
+        .sync_parked = @import("billing/static_bill.zig").syncParked,
+    };
+}
 
-    pub fn setEndTurnForTest(self: *Scheduler, v: ?EndTurnForTest) void {
-        self.queue_mu.lockUncancelable(self.io);
-        defer self.queue_mu.unlock(self.io);
-        self.end_turn_for_test = v;
-    }
-
-    pub fn setCancelAfterChunksForTest(self: *Scheduler, n: ?u32) void {
-        self.queue_mu.lockUncancelable(self.io);
-        defer self.queue_mu.unlock(self.io);
-        self.cancel_after_chunks_for_test = n;
-    }
-
-    pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
-        return queue_ops.submit(self, params);
-    }
-
-    pub fn replaceForContinuation(self: *Scheduler, old_slot: *Slot, params: SubmitParams) !*Slot {
-        return queue_ops.replaceForContinuation(self, old_slot, params);
-    }
-
-    fn initSlot(self: *Scheduler, params: SubmitParams) !*Slot {
-        return queue_ops.initSlot(self, params);
-    }
-
-    pub fn orphanVision(self: *Scheduler, ve: mlx.mlx_array) void {
-        queue_ops.orphanVision(self, ve);
-    }
-
-    pub fn complete(self: *Scheduler, slot: *Slot) void {
-        queue_ops.complete(self, slot);
-    }
-
-    pub fn pushCleanupLocked(self: *Scheduler, slot: *Slot) void {
-        queue_ops.pushCleanupLocked(self, slot);
-    }
-
-    pub fn popCleanupLocked(self: *Scheduler) ?*Slot {
-        return queue_ops.popCleanupLocked(self);
-    }
-
-    pub fn cleanupSettledLocked(self: *const Scheduler) bool {
-        return queue_ops.cleanupSettledLocked(self);
-    }
-
-    pub fn drainCleanupQueue(self: *Scheduler) void {
-        queue_ops.drainCleanupQueue(self);
-    }
-
-    pub fn deinitCleanupQueueForTest(self: *Scheduler) void {
-        queue_ops.deinitCleanupQueueForTest(self);
-    }
-
-    pub fn leavePass(self: *Scheduler, slot: *Slot) void {
-        queue_ops.leavePass(self, slot);
-    }
-
-    pub fn leavePassBatch(self: *Scheduler, slots: []const *Slot) void {
-        queue_ops.leavePassBatch(self, slots);
-    }
-
-    pub fn quiesce(self: *Scheduler, slot: *Slot) void {
-        queue_ops.quiesce(self, slot);
-    }
-
-    pub fn beginShutdown(self: *Scheduler) void {
-        queue_ops.beginShutdown(self);
-    }
-
-    pub fn stillHeld(self: *Scheduler, buf: []u8) []const u8 {
-        return queue_ops.stillHeld(self, buf);
-    }
-
-    /// The next request's id: taken on the connection thread as a request is read, so every line about it, the
-    /// first included, names it.
-    pub fn takeRequestId(self: *Scheduler) u64 {
-        return self.req_seq.fetchAdd(1, .monotonic);
-    }
-
-    pub fn beginTickJoined(self: *Scheduler) void {
-        self.tick_joined_rows = 0;
-    }
-
-    /// A joined forward of `rows` is about to run: called where one is dispatched, so no caller can leave it out.
-    /// Single-row dispatches are not joined (`batched_group_size == 0` means none shared a pass).
-    pub fn noteJoinedForward(self: *Scheduler, rows: usize) void {
-        if (rows < 2) return;
-        self.tick_joined_rows = @max(self.tick_joined_rows, @as(u32, @intCast(rows)));
-    }
-
-    /// `batched_group_size`: the rows of the tick's widest joined forward, 0 when it joined none.
-    pub fn publishTickJoined(self: *Scheduler) void {
-        if (self.metrics) |m| m.batched_group_size.set(self.tick_joined_rows);
-    }
-
-    /// Clear `batched_group_size` when no slots are decoding (idle or prefill-only).
-    pub fn resetJoinedGauge(self: *Scheduler) void {
-        if (self.metrics) |m| m.batched_group_size.set(0);
-    }
-
-    pub fn gaugeState(self: *Scheduler) GaugeState {
-        return queue_ops.gaugeState(self);
-    }
-
-    pub fn phaseCounts(self: *Scheduler) metrics_mod.Phases {
-        return queue_ops.phaseCounts(self);
-    }
-
-    pub fn cancelSlotById(self: *Scheduler, request_id: u64) bool {
-        return queue_ops.cancelSlotById(self, request_id);
-    }
-
-    pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8, report: ?*LoadReport) !*LoadedModel {
-        return model_lifecycle_ops.ensureLoaded(self, id_or_empty, report);
-    }
-
-    pub fn ensureLoadedFresh(self: *Scheduler, id_or_empty: []const u8, report: ?*LoadReport) !*LoadedModel {
-        return model_lifecycle_ops.ensureLoadedFresh(self, id_or_empty, report);
-    }
-
-    pub fn release(self: *Scheduler, lm: *LoadedModel) void {
-        model_lifecycle_ops.release(self, lm);
-    }
-
-    pub fn releaseStatus(self: *Scheduler, lm: *LoadedModel) void {
-        model_lifecycle_ops.releaseStatus(self, lm);
-    }
-
-    pub fn unloadModel(self: *Scheduler, id_or_empty: []const u8) !void {
-        return model_lifecycle_ops.unloadModel(self, id_or_empty);
-    }
-
-    pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64) !void {
-        return model_lifecycle_ops.unloadModelIfIdle(self, id_or_empty, idle_window_ms);
-    }
-
-    pub fn requestDiskRearm(self: *Scheduler) void {
-        model_lifecycle_ops.requestDiskRearm(self);
-    }
-
-    pub fn prefixAdmin(self: *Scheduler, req_in: prefix_cache_admin.ClearRequest) !prefix_cache_admin.ClearRequest {
-        return model_lifecycle_ops.prefixAdmin(self, req_in);
-    }
-
-    pub fn unloadLruIdleModel(self: *Scheduler, keep: []const u8) ?UnloadedIdle {
-        return model_lifecycle_ops.unloadLruIdleModel(self, keep);
-    }
-
-    pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) sched_policy.BatchVerdict {
-        _ = self;
-        return decode_tick_ops.batchVerdict(slot);
-    }
-
-    pub const initForTest = if (builtin.is_test) test_harness_ops.initForTest else @compileError("Scheduler.initForTest is test-only");
-};
+pub fn submitImpl(self: *Scheduler, params: SubmitParams) anyerror!*Slot {
+    return queue_ops.submit(self, params);
+}
+pub fn replaceForContinuationImpl(self: *Scheduler, old_slot: *Slot, params: SubmitParams) anyerror!*Slot {
+    return queue_ops.replaceForContinuation(self, old_slot, params);
+}
+fn initSlot(self: *Scheduler, params: SubmitParams) !*Slot {
+    return queue_ops.initSlot(self, params);
+}
+pub fn orphanVisionImpl(self: *Scheduler, ve: mlx.mlx_array) void {
+    queue_ops.orphanVision(self, ve);
+}
+pub fn completeImpl(self: *Scheduler, slot: *Slot) void {
+    queue_ops.complete(self, slot);
+}
+pub fn pushCleanupLockedImpl(self: *Scheduler, slot: *Slot) void {
+    queue_ops.pushCleanupLocked(self, slot);
+}
+pub fn popCleanupLockedImpl(self: *Scheduler) ?*Slot {
+    return queue_ops.popCleanupLocked(self);
+}
+pub fn cleanupSettledLockedImpl(self: *const Scheduler) bool {
+    return queue_ops.cleanupSettledLocked(self);
+}
+pub fn drainCleanupQueueImpl(self: *Scheduler) void {
+    queue_ops.drainCleanupQueue(self);
+}
+pub fn deinitCleanupQueueForTestImpl(self: *Scheduler) void {
+    queue_ops.deinitCleanupQueueForTest(self);
+}
+pub fn leavePassImpl(self: *Scheduler, slot: *Slot) void {
+    queue_ops.leavePass(self, slot);
+}
+pub fn leavePassBatchImpl(self: *Scheduler, slots: []const *Slot) void {
+    queue_ops.leavePassBatch(self, slots);
+}
+pub fn quiesceImpl(self: *Scheduler, slot: *Slot) void {
+    queue_ops.quiesce(self, slot);
+}
+pub fn beginShutdownImpl(self: *Scheduler) void {
+    queue_ops.beginShutdown(self);
+}
+pub fn stillHeldImpl(self: *Scheduler, buf: []u8) []const u8 {
+    return queue_ops.stillHeld(self, buf);
+}
+pub fn gaugeStateImpl(self: *Scheduler) state_mod.GaugeState {
+    return queue_ops.gaugeState(self);
+}
+pub fn phaseCountsImpl(self: *Scheduler) metrics_mod.Phases {
+    return queue_ops.phaseCounts(self);
+}
+pub fn cancelSlotByIdImpl(self: *Scheduler, request_id: u64) bool {
+    return queue_ops.cancelSlotById(self, request_id);
+}
+pub fn ensureLoadedImpl(self: *Scheduler, id_or_empty: []const u8, report: ?*LoadReport) anyerror!*LoadedModel {
+    return model_lifecycle_ops.ensureLoaded(self, id_or_empty, report);
+}
+pub fn ensureLoadedFreshImpl(self: *Scheduler, id_or_empty: []const u8, report: ?*LoadReport) anyerror!*LoadedModel {
+    return model_lifecycle_ops.ensureLoadedFresh(self, id_or_empty, report);
+}
+pub fn releaseImpl(self: *Scheduler, lm: *LoadedModel) void {
+    model_lifecycle_ops.release(self, lm);
+}
+pub fn releaseStatusImpl(self: *Scheduler, lm: *LoadedModel) void {
+    model_lifecycle_ops.releaseStatus(self, lm);
+}
+pub fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8) anyerror!void {
+    return model_lifecycle_ops.unloadModel(self, id_or_empty);
+}
+pub fn unloadModelIfIdleImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64) anyerror!void {
+    return model_lifecycle_ops.unloadModelIfIdle(self, id_or_empty, idle_window_ms);
+}
+pub fn requestDiskRearmImpl(self: *Scheduler) void {
+    model_lifecycle_ops.requestDiskRearm(self);
+}
+pub fn prefixAdminImpl(self: *Scheduler, req_in: prefix_cache_admin.ClearRequest) anyerror!prefix_cache_admin.ClearRequest {
+    return model_lifecycle_ops.prefixAdmin(self, req_in);
+}
+pub fn unloadLruIdleModelImpl(self: *Scheduler, keep: []const u8) ?state_mod.UnloadedIdle {
+    return model_lifecycle_ops.unloadLruIdleModel(self, keep);
+}
+pub fn batchVerdictImpl(self: *const Scheduler, slot: *const Slot) sched_policy.BatchVerdict {
+    _ = self;
+    return decode_tick_ops.batchVerdict(slot);
+}
+pub const initForTest = if (builtin.is_test) test_harness_ops.initForTest else @compileError("Scheduler.initForTest is test-only");
 
 pub const testSlotModel = if (builtin.is_test) test_harness_mod.testSlotModel else @compileError("testSlotModel is test-only");
 
 const ThreadCtx = inference_loop_ops.ThreadCtx;
 
-/// Bypasses the model-load memory pre-flight. A module global, not a `LoadParams` field, so it applies uniformly to
-/// startup loads and later hot-loads; atomic because the settings page flips it from an HTTP thread.
-var skip_mem_preflight = std.atomic.Value(bool).init(false);
-
-pub fn setSkipMemPreflight(on: bool) void {
-    skip_mem_preflight.store(on, .release);
-}
-
-pub fn skipMemPreflight() bool {
-    return skip_mem_preflight.load(.acquire);
-}
+pub const setSkipMemPreflight = state_mod.setSkipMemPreflight;
+pub const skipMemPreflight = state_mod.skipMemPreflight;
 
 pub const hotCacheMemForLoad = control_plane.hotCacheMemForLoad;
 
@@ -1541,20 +1112,11 @@ pub fn publishDiskStats(sch: *Scheduler) void {
 
 const deinitSlotsReturningPool = queue_ops.deinitSlotsReturningPool;
 
-pub const prefillInterleaveEnabled = prefill_driver.prefillInterleaveEnabled;
+pub const prefillInterleaveEnabled = state_mod.prefillInterleaveEnabled;
 const swapPrefillInterleaveForTest = prefill_driver.swapPrefillInterleaveForTest;
 
-pub var prefill_decode_share: f32 = sched_policy.PREFILL_DECODE_SHARE_DEFAULT;
-pub var prefill_decode_share_explicit: bool = false;
-
-pub fn prefillDecodeShare() f32 {
-    return if (prefillInterleaveEnabled()) prefill_decode_share else 0;
-}
-
-pub fn prefillDecodeShareFor(n_dec: usize, n_pref: usize) f32 {
-    if (!prefillInterleaveEnabled()) return 0;
-    return sched_policy.effectiveDecodeShare(prefill_decode_share, prefill_decode_share_explicit, n_dec, n_pref);
-}
+pub const prefillDecodeShare = state_mod.prefillDecodeShare;
+pub const prefillDecodeShareFor = state_mod.prefillDecodeShareFor;
 
 pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = prefix_ops.WRITE_THROUGH_FLUSH_BOUND_BYTES;
 pub const walkCheckpointStride = prefill_driver.walkCheckpointStride;
@@ -1672,7 +1234,7 @@ pub const test_hooks = if (builtin.is_test) struct {
         return sch.cullTarget();
     }
     pub fn initSlot(sch: *Scheduler, params: SubmitParams) !*Slot {
-        return sch.initSlot(params);
+        return self_mod.initSlot(sch, params);
     }
     pub const waitPassesOut = self_mod.waitPassesOut;
 } else struct {};

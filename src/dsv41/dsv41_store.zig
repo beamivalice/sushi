@@ -2,10 +2,12 @@
 //! Separated from forward orchestration (`dsv41_model.zig`) so state layout, reservation, eager in-place landing, and
 //! point slot ownership live in one place.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const fixed_ring = plan_api.fixed_ring;
+const plan_host = @import("../tensor/plan/plan_host.zig");
+const fixed_ring = plan_host.fixed_ring;
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
@@ -21,7 +23,13 @@ pub const dim = sc_mod.dim;
 pub const ci = sc_mod.ci;
 
 /// Appends that had to grow a store: none while a request that reserved/bound its stores runs.
-pub var store_grows: u64 = 0;
+pub const SharedState = struct {
+    store_grows: u64 = 0,
+};
+pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_store_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// The arrays one slot of a restore point keeps; the prefix cache stores them in an SSM snapshot's four fields.
 pub const Slot = [4]A;
@@ -231,7 +239,7 @@ pub const Rows = struct {
         if (n == 0) return;
         const s = sc.s;
         if (self.used + n > self.cap) {
-            store_grows += 1;
+            shared().store_grows += 1;
             const cap = self.pagedCap(cfg_mod.grownRows(self.cap, self.used, n, self.goal), s);
             try self.growTo(cap, s, false);
         }
@@ -597,7 +605,7 @@ pub const State = struct {
         if (new_used >= old_used) return;
         const rt = self.offload_rt orelse return;
         const slot = self.offload_slot orelse return;
-        if (plan_api.session.mode == .dry) return;
+        if (plan_api.current().mode == .dry) return;
         if (li >= self.layers.len) return;
         const rows = self.layers[li].comp orelse return;
         if (rows.pack == null) return;
@@ -683,7 +691,7 @@ pub const State = struct {
     /// Resets per-request state fields in place (backbone layers and `extra_rings`), keeping buffer allocations.
     pub fn reset(self: *State) void {
         if (self.offload_slot) |slot| if (self.offload_rt) |rt| {
-            if (plan_api.session.mode != .dry) {
+            if (plan_api.current().mode != .dry) {
                 rt.freeSlot(slot);
                 self.offload_slot = null;
             }

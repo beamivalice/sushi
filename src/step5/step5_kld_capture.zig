@@ -17,11 +17,9 @@ const expert_store = @import("../expert_store.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const step5_config = @import("step5_config.zig");
 const step5_flags = @import("step5_flags.zig");
+const step5_state = @import("step5_state.zig");
 const layer_major = @import("step5_layer_major.zig");
 const expectError = @import("../test_expect.zig").expectError;
-
-const has_step5_config = @hasField(model.ModelConfig, "step5");
-const has_step5_state = @hasField(@FieldType(@import("../trunk.zig").Trunk, "arch_state"), "step5");
 
 fn isStep5Model(config: *const model.ModelConfig) bool {
     if (@import("../arch/config.zig").isOf(config, "step5")) return true;
@@ -76,35 +74,30 @@ pub fn accepts(config: *const model.ModelConfig, opts: kld.Options) !bool {
 /// two-slot-per-MoE-layer floor + full union workspace and spends the remaining budget on window batches.
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
     if (opts.command != .capture or !opts.layer_major) return false;
-    if (comptime has_step5_config and has_step5_state) {
-        var cfg = try @import("../model_parse.zig").parseConfig(io, a, opts.model_dir);
-        defer cfg.deinit(a);
-        if (!try accepts(&cfg, opts)) return false;
-        const c = cfg.step5 orelse return error.Step5ConfigMissing;
-        const mode = try layer_major.modeFromOpts(opts);
-        layerMajorLoad(&cfg);
-        const floor = try captureFloor(io, a, &cfg, opts.model_dir);
-        const chunk = kld.promptChunk(&cfg);
-        const rows: u64 = try longestWindow(a, io, opts, null);
-        const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
-        var settle: bills_machine.SettleBudget = .{};
-        const budget = (try model_load_streaming.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
-        var load = opts;
-        load.memory_budget_tenths = 0;
-        load.memory_budget_bytes = 0;
-        load.ssd_budget_bytes = floor;
-        const loaded = try kld.loadModel(io, a, load);
-        defer loaded.deinit();
-        const m = loaded.xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
-        const window = try layer_major.windowBytes(m, a, rows, chunk);
-        const batch = if (opts.batch_windows != 0) opts.batch_windows else try layer_major.batchWindows(&c, budget, floor, rows, window);
-        try layer_major.checkBatch(&c, budget, floor, rows, window, batch);
-        try layer_major.runLoaded(a, io, loaded, opts, batch, chunk, out, mode);
-        return true;
-    } else {
-        _ = .{ a, io, out };
-        return false;
-    }
+    var cfg = try @import("../model_parse.zig").parseConfig(io, a, opts.model_dir);
+    defer cfg.deinit(a);
+    if (!try accepts(&cfg, opts)) return false;
+    const c = step5_config.ofPtr(&cfg) orelse return error.Step5ConfigMissing;
+    const mode = try layer_major.modeFromOpts(opts);
+    layerMajorLoad(&cfg);
+    const floor = try captureFloor(io, a, &cfg, opts.model_dir);
+    const chunk = kld.promptChunk(&cfg);
+    const rows: u64 = try longestWindow(a, io, opts, null);
+    const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    var settle: bills_machine.SettleBudget = .{};
+    const budget = (try model_load_streaming.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
+    var load = opts;
+    load.memory_budget_tenths = 0;
+    load.memory_budget_bytes = 0;
+    load.ssd_budget_bytes = floor;
+    const loaded = try kld.loadModel(io, a, load);
+    defer loaded.deinit();
+    const m = step5_state.ofConst(&loaded.xfm).model orelse return error.Step5ModelMissing;
+    const window = try layer_major.windowBytes(m, a, rows, chunk);
+    const batch = if (opts.batch_windows != 0) opts.batch_windows else try layer_major.batchWindows(c, budget, floor, rows, window);
+    try layer_major.checkBatch(c, budget, floor, rows, window, batch);
+    try layer_major.runLoaded(a, io, loaded, opts, batch, chunk, out, mode);
+    return true;
 }
 
 /// Longest window length in tokens across the prompts file (used to bill batch carried residuals).
@@ -138,28 +131,23 @@ fn longestWindow(a: std.mem.Allocator, io: std.Io, opts: kld.Options, tok: ?*con
 /// Minimum `--ssd-budget-gb` accepted for layer-major capture with a whole MoE layer union pinned beside the cache
 /// floor (skipping dense prefix `0..2` and trailing dense layer `91`).
 pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, model_dir: []const u8) !u64 {
-    if (comptime has_step5_config) {
-        const c = cfg.step5 orelse return error.Step5ConfigMissing;
-        const split = try @import("../model_weights.zig").streamingResidentSplit(io, a, model_dir, cfg);
-        const geo = cfg.expertGeometry();
-        const layout = try expert_store.streamingLayoutOfDirRange(
-            a,
-            io,
-            cfg.model_type,
-            model_dir,
-            @intCast(cfg.num_hidden_layers),
-            geo.first_moe_layer,
-            geo.last_moe_layer_excl,
-        );
-        const bill = try expert_plan.expertBillFor(a, model_dir, geo, layout);
-        var shape = expert_plan.servedShape(geo, bill.shape);
-        shape.pool_bytes = cfg.expertPoolBytes();
-        shape.kept_bytes = if (cfg.expertKeepsScales()) bill.shape.scale_bytes else 0;
-        return layer_major.floorBudget(&c, split.trunk, bill.expert_bytes, shape);
-    } else {
-        _ = .{ io, a, cfg, model_dir };
-        return error.Step5ConfigMissing;
-    }
+    const c = step5_config.ofPtr(cfg) orelse return error.Step5ConfigMissing;
+    const split = try @import("../model_weights.zig").streamingResidentSplit(io, a, model_dir, cfg);
+    const geo = cfg.expertGeometry();
+    const layout = try expert_store.streamingLayoutOfDirRange(
+        a,
+        io,
+        cfg.model_type,
+        model_dir,
+        @intCast(cfg.num_hidden_layers),
+        geo.first_moe_layer,
+        geo.last_moe_layer_excl,
+    );
+    const bill = try expert_plan.expertBillFor(a, model_dir, geo, layout);
+    var shape = expert_plan.servedShape(geo, bill.shape);
+    shape.pool_bytes = cfg.expertPoolBytes();
+    shape.kept_bytes = if (cfg.expertKeepsScales()) bill.shape.scale_bytes else 0;
+    return layer_major.floorBudget(c, split.trunk, bill.expert_bytes, shape);
 }
 
 /// Standalone floor computation directly from `step5_config.Config` and checkpoint directory (`bf16_split` or `exl3_k4`).

@@ -2,7 +2,8 @@
 //! MLX-free, so a host test pins the whole text. The arch parts come from each arch's `flags` slot (`arch/flags.zig`).
 const std = @import("std");
 const settings_schema = @import("settings_schema.zig");
-const registry = @import("arch/registry.zig");
+const meta = @import("arch/meta.zig");
+const vtable = @import("arch/vtable.zig");
 const flags = @import("arch/flags.zig");
 const flag_value = @import("flag_value.zig");
 const packs = @import("arch/config.zig");
@@ -148,7 +149,7 @@ const shared =
     \\  --vision-bf16       Keep a bf16 vision tower as stored instead of requantizing
     \\                      it to affine 8-bit at load (more memory, exact tower)
     \\  --vision            Load the vision tower on an SSD-streamed load too (off by
-    \\                      default there, except for DeepSeek-V4.1, Hy4-Flash and
+    \\                      default there, except for DeepSeek-V4.1 and
     \\                      Step-5: their weights come out of the expert cache)
     \\  --no-prevent-sleep  Allow Mac idle sleep during inference and model
     \\                      loads. Display sleep is always allowed.
@@ -165,30 +166,14 @@ const shared =
     \\                        is being refused. A genuine over-commit can
     \\                        hard-crash the server.
     \\  --no-mtp-lookup     Turn off the prompt-lookup drafts inside MTP
-    \\                        rounds and GLM DFlash2 (default: ON).
-    \\  --no-mtp            Disable the native MTP head. Qwen and MiMo load it
-    \\                        and run it by default; GLM's stays off. On
-    \\                        DeepSeek-V4.1 it turns DSpark off, on Hy4-Flash
-    \\                        DFly2, and on Step-5 MTP-3.
-    \\  --mtp               Force the MTP head ON. Qwen and MiMo run it by
-    \\                        default, GLM does not; an SSD-streamed pack
-    \\                        that cannot stream its head refuses --mtp.
-    \\  --drafter <dir>     Use the DFlash2 assistant stored in <dir>. GLM
-    \\                        finds the pack's own dflash2/ folder or the
-    \\                        released assistant folder beside the weights
-    \\                        by itself; Qwen3.8-Flash-Next decodes with MTP
-    \\                        unless this flag names the assistant.
-    \\  --drafter-min-depth <n> Fewest verifier rows (t1 plus drafts) a DFlash2
-    \\                        round carries, 2..16 (default 2). On
-    \\                        Qwen3.8-Flash-Next the round picks its rows
-    \\                        within --drafter-min-depth..--drafter-max-depth
-    \\                        from the drafter's confidence; equal values
-    \\                        pin one count. GLM only checks it.
-    \\  --drafter-max-depth <n> Most verifier rows a DFlash2 round carries
-    \\                        (default: 8; at most 8 on GLM, and on
-    \\                        Qwen3.8-Flash-Next the assistant's block, at
-    \\                        most 9).
-    \\  --no-drafter        Never load the DFlash2 assistant (saves its memory).
+    \\                        rounds (default: ON).
+    \\  --no-mtp            Disable the native MTP head. Qwen loads it
+    \\                        and runs it by default. On
+    \\                        DeepSeek-V4.1 it turns DSpark off, and on
+    \\                        Step-5 MTP-3.
+    \\  --mtp               Force the MTP head ON. Qwen runs it by default;
+    \\                        an SSD-streamed pack that cannot stream its head
+    \\                        refuses --mtp.
     \\  --mtp-min-depth <n> Fewest tokens an MTP round drafts, 1..8
     \\                        (default 1). Every depth the planner picks
     \\                        stays inside --mtp-min-depth..--mtp-max-depth;
@@ -244,8 +229,7 @@ const shared =
     \\  --kv-quant <mode>   KV-cache quantization scheme:
     \\                        8, 6 or 4 — affine group quant; default 8 on
     \\                          every model but DeepSeek-V4.1, which has no
-    \\                          KV cache and refuses the flag (GLM refuses
-    \\                          4). 16 (or `off` / 0)
+    \\                          KV cache and refuses the flag. 16 (or `off` / 0)
     \\                          keeps dense bf16 KV. It outranks a
     \\                          model's model-settings.json `kv_quant`.
     \\                          Per-request override via the `kv_quant`
@@ -253,8 +237,8 @@ const shared =
     \\  --prefill-chunk-max <n>
     \\                      The widest prefill chunk any forward of this model runs:
     \\                        512, 1024, 2048, 4096, 8192 or 16384 rows (default: the
-    \\                        width the model's own prefill starts at; Hy4-Flash
-    \\                        and Step-5 fix 4096 at load). Any other value is
+    \\                        width the model's own prefill starts at; Step-5
+    \\                        fixes 4096 at load). Any other value is
     \\                        refused. It outranks the model's prefill_chunk_max
     \\                        setting.
     \\  --prefill-chunk-min <n>
@@ -326,11 +310,11 @@ const shared =
     \\                        cache is replaced by the best cached expert the
     \\                        router did not pick, when that expert's probability
     \\                        is at least (1 - n) x the missed one's. 0..0.6;
-    \\                        0.3 is a mild setting. A sigmoid router (MiMo)
+    \\                        0.3 is a mild setting. A sigmoid router
     \\                        compares sigmoid probabilities.
     \\  --expert-cache-bias <level|n>
     \\                      LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
-    \\                        Mistral 5, Hy4-Flash and Step-5 streamed packs only
+    \\                        Mistral 5 and Step-5 streamed packs only
     \\                        (default: off = exact routing).
     \\                        Accepts a calibrated preset (off, low, medium, high,
     \\                        max) or a raw flat router penalty (0..2); legacy
@@ -362,7 +346,6 @@ const shared =
     \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
     \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
-    \\                        Hy4 auto uses 1M rows (~0.84 GB), off below 48 GiB.
     \\  --ssd-prefetch <n>  Streamed-expert prefetch read cap (default: 0, off).
     \\                        The share, in percent (0..100), of this Mac's SSD
     \\                        read rate (measured at load) that the expert
@@ -448,91 +431,48 @@ const shared =
     \\
 ;
 
-fn flagsOf(comptime tag: registry.Tag) type {
-    return registry.Mod(tag).flags;
-}
-
-fn insertBefore(comptime body: []const u8, comptime anchor: []const u8, comptime chunk: []const u8) []const u8 {
-    const at = std.mem.indexOf(u8, body, "\n" ++ anchor) orelse @compileError("--help has no line starting \"" ++ anchor ++ "\"");
-    return body[0 .. at + 1] ++ chunk ++ body[at + 1 ..];
-}
-
-/// The archs declaring `think_help` in `think_rank` order.
-fn thinkOrder() []const registry.Tag {
-    comptime {
-        const tags = std.meta.tags(registry.Tag);
-        var order: [tags.len]registry.Tag = undefined;
-        var n: usize = 0;
-        for (tags) |t| if (@hasDecl(flagsOf(t), "think_help")) {
-            order[n] = t;
+fn thinkOrderBuf(out: *[meta.enabled.len]*const vtable.ArchVTable) []*const vtable.ArchVTable {
+    var n: usize = 0;
+    for (vtable.all()) |vt| {
+        if (vt.flags.think_help != null) {
+            out[n] = vt;
             n += 1;
-        };
-        for (0..n) |i| {
-            var j = i;
-            while (j > 0 and flagsOf(order[j]).think_rank < flagsOf(order[j - 1]).think_rank) : (j -= 1) {
-                const a = order[j];
-                order[j] = order[j - 1];
-                order[j - 1] = a;
+        }
+    }
+    for (0..n) |i| {
+        var j = i;
+        while (j > 0 and (out[j].flags.think_rank orelse 255) < (out[j - 1].flags.think_rank orelse 255)) : (j -= 1) {
+            const a = out[j];
+            out[j] = out[j - 1];
+            out[j - 1] = a;
+        }
+    }
+    return out[0..n];
+}
+
+fn appendSlice(buf: []u8, pos: *usize, src: []const u8) void {
+    @memcpy(buf[pos.* .. pos.* + src.len], src);
+    pos.* += src.len;
+}
+
+fn appendThinkRefusalFor(buf: []u8, pos: *usize, vt: *const vtable.ArchVTable) void {
+    const eff = vt.chat.effort orelse return;
+    switch (eff) {
+        .table => |table| {
+            appendSlice(buf, pos, table.label);
+            appendSlice(buf, pos, " ");
+            if (table.off_offerable) appendSlice(buf, pos, "off|");
+            for (table.words, 0..) |w, i| {
+                if (i > 0) appendSlice(buf, pos, "|");
+                appendSlice(buf, pos, @tagName(w));
             }
-        }
-        const final = order[0..n].*;
-        return &final;
-    }
-}
-
-/// The archs' `--think` help paragraphs in `think_rank` order.
-fn thinkHelpText() []const u8 {
-    comptime {
-        var out: []const u8 = "";
-        for (thinkOrder()) |t| out = out ++ flagsOf(t).think_help;
-        return out;
-    }
-}
-
-/// Derives one arch's `--think` refusal phrase directly from `Chat(t).effort` for table-backed
-/// archs, and validates `flagsOf(t).think_refusal` against `Chat(t).effort` for fixed-arm archs.
-fn thinkRefusalFor(comptime t: registry.Tag) []const u8 {
-    comptime {
-        const offer = registry.Chat(t).effort;
-        return switch (offer) {
-            .table => |table| blk: {
-                var out: []const u8 = table.label ++ " ";
-                if (table.off_offerable) out = out ++ "off|";
-                for (table.words, 0..) |w, i| {
-                    if (i > 0) out = out ++ "|";
-                    out = out ++ @tagName(w);
-                }
-                break :blk out;
-            },
-            .fixed => |arms| blk: {
-                if (arms.len == 0 or arms[0].effort != .off) {
-                    @compileError(@tagName(t) ++ ": fixed effort offer must begin with .off");
-                }
-                const words = flagsOf(t).think_refusal;
-                if (std.mem.indexOf(u8, words, "off") == null) {
-                    @compileError(@tagName(t) ++ ": fixed effort think_refusal must name 'off'");
-                }
-                break :blk words;
-            },
-        };
-    }
-}
-
-fn thinkRefusalParts(comptime sep: []const u8) []const u8 {
-    comptime {
-        var out: []const u8 = "";
-        for (thinkOrder(), 0..) |t, i| {
-            out = out ++ (if (i == 0) "" else sep) ++ thinkRefusalFor(t);
-        }
-        return out;
-    }
-}
-
-fn indentLines(comptime paragraph: []const u8) []const u8 {
-    comptime {
-        var out: []const u8 = "";
-        for (paragraph) |c| out = out ++ (if (c == '\n') "\n" ++ think_indent else &[_]u8{c});
-        return out;
+        },
+        .fixed => |arms| {
+            std.debug.assert(arms.len > 0 and arms[0].effort == .off);
+            const words = vt.flags.think_refusal.?;
+            std.debug.assert(std.mem.indexOf(u8, words, "off") != null);
+            appendSlice(buf, pos, words);
+        },
     }
 }
 
@@ -566,7 +506,7 @@ const pull_help = wrapParagraph(
     50,
 );
 
-/// What `sushi pull --help` and `sushi list --help` print; the rest of the text is `text`.
+/// What `sushi pull --help` and `sushi list --help` print; the rest of the text is `text()`.
 pub const pull_usage = "usage: sushi pull <model> [--connections <n>]\n  " ++ wrapParagraph(
     "<model> is " ++ pull_short_clause ++ "beamster/<repo>; it downloads into the models folder. `sushi --help` lists the packs.",
     "  ",
@@ -582,8 +522,6 @@ pub const list_usage =
 ;
 const memory_bill_arch_options =
     \\  --qwen-gdn <16|32>        GDN recurrent state width
-    \\  --ds41-mlx-engine         Price DeepSeek-V4.1 on MLX instead of Sushi Cooler
-    \\  --qwen-mlx-engine         Price Qwen3.8 on MLX instead of Sushi Cooler
     \\
 ;
 
@@ -600,35 +538,111 @@ pub const memory_bill_usage =
     \\
 ;
 
-/// `--think`'s accepted words, derived at comptime from each arch's `Chat(t).effort`.
-pub const think_values = thinkRefusalParts(", ");
+var think_values_buf: [512]u8 = undefined;
+var think_values_len: usize = 0;
+var think_values_ready: std.atomic.Value(bool) = .init(false);
 
-/// The commands the launcher takes: its own, the archs', and the rest.
-pub const known_commands = "run, pull, list, launch, mcp, kld, bench, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
-
-fn archCommands() []const u8 {
-    comptime {
-        var out: []const u8 = "";
-        for (flags.commands) |c| out = out ++ c.name ++ ", ";
-        return out;
+/// `--think`'s accepted words, derived at runtime from each enabled arch's `ChatVTable.effort`.
+pub fn thinkValues() []const u8 {
+    if (!think_values_ready.load(.acquire)) {
+        var order_buf: [meta.enabled.len]*const vtable.ArchVTable = undefined;
+        const order = thinkOrderBuf(&order_buf);
+        var pos: usize = 0;
+        for (order, 0..) |vt, i| {
+            if (i > 0) appendSlice(&think_values_buf, &pos, ", ");
+            appendThinkRefusalFor(&think_values_buf, &pos, vt);
+        }
+        think_values_len = pos;
+        think_values_ready.store(true, .release);
     }
+    return think_values_buf[0..think_values_len];
 }
 
-pub const text = blk: {
-    @setEvalBranchQuota(20_000_000);
-    var body: []const u8 = shared;
-    for (packs.gate_order) |t| {
-        if (@hasDecl(flagsOf(t), "help")) for (flagsOf(t).help) |chunk| {
-            body = insertBefore(body, chunk.before, chunk.text);
-        };
-    }
-    const pull_at = std.mem.indexOf(u8, body, pull_placeholder) orelse @compileError("--help has no " ++ pull_placeholder);
-    body = body[0..pull_at] ++ pull_help ++ body[pull_at + pull_placeholder.len ..];
-    const at = std.mem.indexOf(u8, body, think_marker) orelse @compileError("--help has no " ++ think_marker);
-    break :blk body[0..at] ++ "--think <value>: " ++ indentLines(thinkHelpText()) ++ body[at + think_marker.len ..];
-};
+var known_commands_buf: [512]u8 = undefined;
+var known_commands_len: usize = 0;
+var known_commands_ready: std.atomic.Value(bool) = .init(false);
 
-fn helpDocuments(comptime haystack: []const u8, comptime flag: []const u8) bool {
+/// The commands the launcher takes: its own, the archs', and the rest.
+pub fn knownCommands() []const u8 {
+    if (!known_commands_ready.load(.acquire)) {
+        var pos: usize = 0;
+        appendSlice(&known_commands_buf, &pos, "run, pull, list, launch, mcp, kld, bench, repack, memory-bill, ");
+        var cmds_buf: [flags.max_commands]flags.Command = undefined;
+        for (flags.collectCommands(&cmds_buf)) |c| {
+            appendSlice(&known_commands_buf, &pos, c.name);
+            appendSlice(&known_commands_buf, &pos, ", ");
+        }
+        appendSlice(&known_commands_buf, &pos, "update, or serve");
+        known_commands_len = pos;
+        known_commands_ready.store(true, .release);
+    }
+    return known_commands_buf[0..known_commands_len];
+}
+
+var help_text_buf: [65536]u8 = undefined;
+var help_text_len: usize = 0;
+var help_text_ready: std.atomic.Value(bool) = .init(false);
+
+fn insertBeforeBuf(buf: []u8, len: *usize, anchor: []const u8, chunk: []const u8) void {
+    var needle_buf: [128]u8 = undefined;
+    needle_buf[0] = '\n';
+    @memcpy(needle_buf[1 .. 1 + anchor.len], anchor);
+    const needle = needle_buf[0 .. 1 + anchor.len];
+    const at = std.mem.indexOf(u8, buf[0..len.*], needle) orelse @panic("--help anchor missing");
+    const ins = at + 1;
+    std.mem.copyBackwards(u8, buf[ins + chunk.len .. len.* + chunk.len], buf[ins..len.*]);
+    @memcpy(buf[ins .. ins + chunk.len], chunk);
+    len.* += chunk.len;
+}
+
+fn replaceMarkerBuf(buf: []u8, len: *usize, marker: []const u8, replacement: []const u8) void {
+    const at = std.mem.indexOf(u8, buf[0..len.*], marker) orelse @panic("--help marker missing");
+    const tail_start = at + marker.len;
+    const tail_len = len.* - tail_start;
+    const new_tail = at + replacement.len;
+    if (replacement.len > marker.len) {
+        std.mem.copyBackwards(u8, buf[new_tail .. new_tail + tail_len], buf[tail_start .. tail_start + tail_len]);
+    } else if (replacement.len < marker.len) {
+        std.mem.copyForwards(u8, buf[new_tail .. new_tail + tail_len], buf[tail_start .. tail_start + tail_len]);
+    }
+    @memcpy(buf[at .. at + replacement.len], replacement);
+    len.* = new_tail + tail_len;
+}
+
+pub fn text() []const u8 {
+    if (!help_text_ready.load(.acquire)) {
+        var len: usize = shared.len;
+        @memcpy(help_text_buf[0..len], shared);
+        for (packs.gate_order) |t| {
+            const vt = vtable.getOpt(t) orelse continue;
+            for (vt.flags.help) |chunk| {
+                insertBeforeBuf(&help_text_buf, &len, chunk.before, chunk.text);
+            }
+        }
+        replaceMarkerBuf(&help_text_buf, &len, pull_placeholder, pull_help);
+        var think_buf: [4096]u8 = undefined;
+        var think_pos: usize = 0;
+        appendSlice(&think_buf, &think_pos, "--think <value>: ");
+        var order_buf: [meta.enabled.len]*const vtable.ArchVTable = undefined;
+        for (thinkOrderBuf(&order_buf)) |vt| {
+            for (vt.flags.think_help.?) |c| {
+                if (c == '\n') {
+                    appendSlice(&think_buf, &think_pos, "\n");
+                    appendSlice(&think_buf, &think_pos, think_indent);
+                } else {
+                    think_buf[think_pos] = c;
+                    think_pos += 1;
+                }
+            }
+        }
+        replaceMarkerBuf(&help_text_buf, &len, think_marker, think_buf[0..think_pos]);
+        help_text_len = len;
+        help_text_ready.store(true, .release);
+    }
+    return help_text_buf[0..help_text_len];
+}
+
+fn helpDocuments(haystack: []const u8, flag: []const u8) bool {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, haystack, from, flag)) |at| : (from = at + 1) {
         const end = at + flag.len;
@@ -639,57 +653,49 @@ fn helpDocuments(comptime haystack: []const u8, comptime flag: []const u8) bool 
     return false;
 }
 
-comptime {
-    @setEvalBranchQuota(50_000_000);
-    if (std.mem.indexOf(u8, text, "{{") != null) {
-        @compileError("--help text contains an unexpanded '{{' format escape");
-    }
-    for (std.meta.tags(flag_value.LaunchFlag)) |tag| {
+test "--help covers every LaunchFlag, arch_flags option, and settings_schema key" {
+    const body = text();
+    try std.testing.expect(std.mem.indexOf(u8, body, "{{") == null);
+    inline for (std.meta.tags(flag_value.LaunchFlag)) |tag| {
         const spec = flag_value.launchFlagSpec(tag);
-        if (!spec.in_help) continue;
-        if (!helpDocuments(text, spec.name)) {
-            @compileError("LaunchFlag '" ++ spec.name ++ "' is marked in_help but missing from --help");
-        }
-        if (spec.short_alias) |alias| {
-            if (!helpDocuments(text, alias)) {
-                @compileError("LaunchFlag alias '" ++ alias ++ "' is marked in_help but missing from --help");
-            }
+        if (spec.in_help) {
+            try std.testing.expect(helpDocuments(body, spec.name));
+            if (spec.short_alias) |alias| try std.testing.expect(helpDocuments(body, alias));
         }
     }
-    for (flags.options) |opt| {
-        if (!helpDocuments(text, opt.name)) {
-            @compileError("arch_flags option '" ++ opt.name ++ "' is missing from --help");
-        }
+    var opts_buf: [flags.max_options]flags.Option = undefined;
+    for (flags.collectOptions(&opts_buf)) |opt| {
+        try std.testing.expect(helpDocuments(body, opt.name));
     }
     for (settings_schema.model_keys) |k| {
-        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema model key flag missing from --help: " ++ f);
-        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema model neg flag missing from --help: " ++ f);
+        if (k.cli_flag) |f| try std.testing.expect(helpDocuments(body, f));
+        if (k.cli_neg_flag) |f| try std.testing.expect(helpDocuments(body, f));
     }
     for (settings_schema.server_keys) |k| {
-        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema server key flag missing from --help: " ++ f);
-        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema server neg flag missing from --help: " ++ f);
+        if (k.cli_flag) |f| try std.testing.expect(helpDocuments(body, f));
+        if (k.cli_neg_flag) |f| try std.testing.expect(helpDocuments(body, f));
     }
     for (settings_schema.board_keys) |k| {
-        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema board key flag missing from --help: " ++ f);
-        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema board neg flag missing from --help: " ++ f);
+        if (k.cli_flag) |f| try std.testing.expect(helpDocuments(body, f));
+        if (k.cli_neg_flag) |f| try std.testing.expect(helpDocuments(body, f));
     }
-    // Force comptime derivation & fixed-arm validation of `--think` refusal words.
-    if (thinkOrder().len > 0 and think_values.len == 0) @compileError("think_values is empty");
+    var order_buf: [meta.enabled.len]*const vtable.ArchVTable = undefined;
+    if (thinkOrderBuf(&order_buf).len > 0) try std.testing.expect(thinkValues().len > 0);
 }
 
 test "--help is byte for byte what it has always printed, every arch built" {
-    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
-    try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text);
+    if (std.meta.tags(meta.Tag).len != 3) return error.SkipZigTest;
+    try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text());
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {
-    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
+    if (std.meta.tags(meta.Tag).len != 3) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
-        "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), deepseek_v41 (DeepSeek-V4.1-Flash), hy_v4_flash (Hy4-Flash), and step5_vl (Step-5)",
+        "qwen4_exp (Qwen3.8-Flash-Next), deepseek_v41 (DeepSeek-V4.1-Flash), and step5_vl (Step-5)",
         packs.served_list,
     );
-    try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
-    try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
-    try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag], hy4-flash[:tag]", packs.pull_short_names);
-    try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, update, or serve", known_commands);
+    try std.testing.expectEqualStrings("qwen4_exp, deepseek_v41 or step5_vl", packs.served_types_or);
+    try std.testing.expectEqualStrings("Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh", thinkValues());
+    try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], deepseek-v4.1-flash[:tag]", packs.pull_short_names);
+    try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, update, or serve", knownCommands());
 }

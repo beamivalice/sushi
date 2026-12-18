@@ -402,7 +402,7 @@ test "handoffHistory settles the MLX error latch and leaves no partial QSA banks
     const mlx = @import("../mlx.zig");
     const qwen4_sched = @import("qwen4_sched.zig");
     const qsa_state = @import("qwen4_qsa_state.zig");
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const hd: c_int = 8;
 
@@ -446,7 +446,8 @@ test "handoffHistory settles the MLX error latch and leaves no partial QSA banks
             _ = mlx.takeError(&buf);
         }
     }
-    qwen4_sched.handoffHistory(&slot, &cps);
+    var sv = @import("../arch/sched.zig").slotView(&slot, 0);
+    qwen4_sched.handoffHistory(&sv, &cps);
     errdefer std.debug.print("handoffHistory failure: fired={} errorPending={} hasQsaPooled={}\n", .{ mlx.latchingFaultFiredForTest(), mlx.errorPending(), qsa_state.checkpointHasQsaPooled(&cps[0]) });
     try testing.expect(mlx.latchingFaultFiredForTest());
     try testing.expect(!mlx.errorPending());
@@ -593,18 +594,25 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
 
 test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, LoopCD, vision and long tails" {
     const qwen4_sched = @import("qwen4_sched.zig");
-    const eligible = qwen4_sched.packedPrefillEligible;
+    const qwen4_state = @import("qwen4_state.zig");
+    const arch_sched = @import("../arch/sched.zig");
+    const eligible = struct {
+        fn check(s: *Slot) bool {
+            const v = arch_sched.slotView(s, 0);
+            return qwen4_sched.packedPrefillEligible(&v.asConst());
+        }
+    }.check;
     var xfm: Trunk = undefined;
     var lm: LoadedModel = undefined;
-    var slot = @import("../arch/sched.zig").testSlot(&xfm, &lm, .{ .model_type = "qwen4_exp" });
+    var slot = arch_sched.testSlot(&xfm, &lm, .{ .model_type = "qwen4_exp" });
     lm.config = &xfm.config;
     xfm.expert_stream = null;
-    xfm.arch_state = .{ .qwen4 = .{} };
+    xfm.arch_state = .{};
     var ids: [@import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL + 1]u32 = undefined;
     slot.full_prompt = ids[0..5];
     slot.enable_mtp = true;
     slot.enable_drafter = false;
-    slot.mtp = .{ .u = undefined };
+    slot.mtp = @import("../arch/drafter.zig").Drafter.of(.qwen4, &xfm);
     const offload = @import("qwen4_offload.zig");
     try testing.expect(offload.max_slots_cap >= @import("../kv_cache.zig").MAX_BATCH_ROWS);
     const rt = try testing.allocator.create(offload.Runtime);
@@ -617,7 +625,7 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
     for ([_][]const u8{ "qwen4_moe", "qwen4_exp" }) |model_type| {
         xfm.config = .{ .model_type = model_type, .indexer_budget = 2048, .indexer_compress_ratio = 4 };
         try testing.expect(eligible(&slot));
-        xfm.arch_state.qwen4.kv_offload = rt;
+        qwen4_state.of(&xfm).kv_offload = rt;
         // Short unbound prompts stay dense and ride packed prefill under `--kv-offload on`.
         try testing.expect(eligible(&slot));
         // Prompts crossing the offload deferral threshold or already bound stay off packed prefill.
@@ -629,7 +637,7 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
         slot.ssm_entries = &bound_entries;
         try testing.expect(!eligible(&slot));
         slot.ssm_entries = null;
-        xfm.arch_state.qwen4.kv_offload = null;
+        qwen4_state.of(&xfm).kv_offload = null;
     }
     // Zero uncached suffix (cached_tokens >= full_prompt.len) must be rejected.
     slot.cached_tokens = 5;
@@ -638,15 +646,11 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
     try testing.expect(!eligible(&slot));
     slot.cached_tokens = 0;
 
-    var flash: @import("../dflash.zig").DflashModel = undefined;
-    slot.dflash = &flash;
-    try testing.expect(!eligible(&slot));
-    slot.dflash = null;
     var lp: @import("qwen4_loop_rt.zig").LoopRuntime = undefined;
     lp.depth = 2;
-    xfm.arch_state.qwen4.loop = &lp;
+    qwen4_state.of(&xfm).loop = &lp;
     try testing.expect(!eligible(&slot));
-    xfm.arch_state.qwen4.loop = null;
+    qwen4_state.of(&xfm).loop = null;
     slot.vision_embeddings = .{ .ctx = null };
     try testing.expect(!eligible(&slot));
     slot.vision_embeddings = null;
@@ -655,7 +659,7 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
     slot.cached_tokens = 1;
     try testing.expect(eligible(&slot));
     var plans: @import("qwen4_plan.zig").Plans = .{ .gpa = testing.allocator, .reach = 4096, .ids_cap = 2048, .region_rows = 1024 };
-    xfm.arch_state.qwen4.plans = &plans;
+    qwen4_state.of(&xfm).plans = &plans;
     // Real MTP slot (enable_mtp=true, enable_drafter=false) must be refused when Cooler plan lacks MTP.
     try testing.expect(!eligible(&slot));
     // Non-MTP slot is still admitted when Cooler plan lacks MTP.

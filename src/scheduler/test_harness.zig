@@ -88,8 +88,6 @@ pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
         .mtp = null,
         .mtp_head_kv_quant = false,
         .mtp_depth = 0,
-        .no_drafter = false,
-        .drafter_dir = "",
         .primary_model_dir = "",
         .resident_live_kv_bytes = std.atomic.Value(u64).init(0),
         .live_sessions = @splat(metrics_mod.Session.init("", .prefill, 0, 0, 0, 0)),

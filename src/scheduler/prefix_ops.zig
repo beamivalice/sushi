@@ -34,11 +34,7 @@ pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = 1;
 pub const FinalizeMode = slot_mod.FinalizeMode;
 
 /// The committed MTP head of an arch whose head rides the trunk's own cache.
-pub const HeadParts = struct {
-    entry: ?*const trunk.SSMCacheEntry = null,
-    pos_base: c_int = 0,
-    marks: []const trunk.QsaHeadMark = &.{},
-};
+pub const HeadParts = @import("../arch/sched_types.zig").HeadParts;
 
 /// Custom commit callback passed by cull/cleanup callers (`ctx`, `sch.raw`, `slot.raw`).
 pub const CommitHook = struct {
@@ -364,7 +360,7 @@ pub fn noteRestore(slot: *const PrefixSlot, matched: u32, source: cache_stats.So
 /// away is no hit, so hits never exceed the requests that logged `cached_tokens`.
 pub fn recordKeptRestore(slot: *const PrefixSlot) void {
     const tier = slot.takeRestoreTier() orelse return;
-    cache_stats.process.recordHit(tier);
+    cache_stats.shared().process.recordHit(tier);
 }
 
 /// The cold re-prefill of a request whose restore failed its check: nothing it restored stays.
@@ -426,7 +422,7 @@ pub fn settleThoughtPoint(slot: *const PrefixSlot, gen: *Generator) void {
     defer slot.allocator.free(first);
     const tail = tok.decode(slot.allocator, generated[end - 2 .. end]) catch return gen.dropThoughtPoint();
     defer slot.allocator.free(tail);
-    const style: mtp_plan.CloserStyle = if (gen.native_dflash.enabled) .bare_closer else .newline_before_closer;
+    const style: mtp_plan.CloserStyle = .newline_before_closer;
     if (!mtp_plan.thoughtEdgesSurvive(style, first, tail)) {
         log.info("[prefix] no thought restore point: the template re-renders the thought's edges\n", .{});
         gen.dropThoughtPoint();
@@ -575,19 +571,12 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
         };
     };
     if (ssm_cps_opt) |cps| host.hooks.handoff_history(slot.raw, cps);
-    const dflash_commit: ?prefix_cache_mod.DflashCommit = if (gen_ptr.dflash_ctx) |*dc|
-        if (dflashContextCoversPrefix(dc.absLen(), total_len))
-            .{ .cache = &dc.cache, .base_pos = dc.base_pos }
-        else
-            null
-    else
-        null;
     const ring_cps = slot.ring_cps.*;
     slot.ring_cps.* = .{};
     hc.commit_restored = slot.restored_disk.*;
     hc.commit_media_chain = slot.media_chain;
     hc.commit_slot = @intFromPtr(slot.raw);
-    const finish_st = hc.commitWithRing(slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
+    const finish_st = hc.commitWithRing(slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, null, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
         log.warn("[hot-cache] commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
     };
@@ -826,7 +815,7 @@ test "prefix_ops: noteRestore, discardRestore, and recordKeptRestore track kept 
     var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
     const model = try stubLoadedModel(reg, "nr", null);
-    const before = cache_stats.process.snapshot();
+    const before = cache_stats.shared().process.snapshot();
     var slot = StubSlot{
         .model = model,
         .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
@@ -858,7 +847,7 @@ test "prefix_ops: noteRestore, discardRestore, and recordKeptRestore track kept 
     };
     const cv = cold.view();
     recordKeptRestore(&cv);
-    const after = cache_stats.process.snapshot();
+    const after = cache_stats.shared().process.snapshot();
     try testing.expectEqual(before.hits[0], after.hits[0]);
     try testing.expectEqual(before.hits[1] + 1, after.hits[1]);
 }

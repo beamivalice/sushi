@@ -7,11 +7,13 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
-const fixed_ring = plan.fixed_ring;
+const plan_host = @import("../tensor/plan/plan_host.zig");
+const fixed_ring = plan_host.fixed_ring;
 const kv_quant = @import("../kv_quant.zig");
 const mtp_mod = @import("../mtp.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_common = @import("qwen4_common.zig");
+const qwen4_state = @import("qwen4_state.zig");
 
 const Trunk = trunk_mod.Trunk;
 const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -39,10 +41,10 @@ pub const glue_f32_verify_slots = MAX_BATCH_ROWS + 4;
 pub const glue_bf16_small_slots = 128;
 pub const glue_bf16_slots = MAX_BATCH_ROWS + 4;
 
-const arena_host = plan.arena_host;
+const arena_host = plan_host.arena_host;
 pub const ArenaHost = arena_host.ArenaHost;
 pub const BorrowMode = arena_host.BorrowMode;
-pub const SampleState = plan.sample_arena.State;
+pub const SampleState = plan_host.sample_arena.State;
 
 pub const Plans = struct {
     gpa: std.mem.Allocator,
@@ -432,8 +434,7 @@ pub const Plans = struct {
         else
             4;
         try fixed_ring.ensureSlice(p.hidden_all_fixed[0..ha_slots], verify_max * hc_hidden, .bfloat16, s);
-        const cap_rows: c_int = if (cfg.dflash.loaded) wide_cap else verify_max;
-        try fixed_ring.ensureSlice(&p.capture_layers_fixed, cap_rows * hc_hidden, .bfloat16, s);
+        try fixed_ring.ensureSlice(&p.capture_layers_fixed, verify_max * hc_hidden, .bfloat16, s);
         try fixed_ring.ensureSlice(&p.stream_fixed, stream_rows * hc_hidden, .bfloat16, s);
         if (p.has_mtp) {
             try fixed_ring.ensureSlice(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
@@ -476,7 +477,7 @@ pub const Plans = struct {
 /// `p.has_mtp` (`xfm.arch_state.qwen4.mtp != null`); without MTP, `p.narrow` is sized for 1-row decode
 /// (plus joined rows when active), so multi-row forwards (`tok_seq > 1`) must run on the wide arena.
 pub fn narrowMaxRows(xfm: *const Trunk) c_int {
-    return if (xfm.arch_state.qwen4.mtp != null)
+    return if (qwen4_state.ofConst(xfm).mtp != null)
         @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17))
     else
         1;
@@ -487,22 +488,22 @@ pub fn narrowMaxRows(xfm: *const Trunk) c_int {
 /// `logits_rows` slice to last-row logits identically in both dry and live paths.
 pub var dry_logits_cap: ?c_int = null;
 
-/// Active Cooler execution guard on `qwen4`: opens `plan.dispatch.enterArena` when not already
+/// Active Cooler execution guard on `qwen4`: opens `plan_host.dispatch.enterArena` when not already
 /// inside a plan/recording session, automatically unwinding the tail alias lease on abort or `endWide` error.
 pub const Exec = struct {
-    guard: plan.dispatch.Guard = .{},
+    guard: plan_host.dispatch.Guard = .{},
     plans: ?*Plans = null,
     xfm: ?*Trunk = null,
     gemm_scope: ?@import("sushi_exl3").linear.GemmScope = null,
 };
 
 pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
-    const p = xfm.arch_state.qwen4.plans orelse return .{};
-    if (plan.session.mode != .off) return .{};
+    const p = qwen4_state.ofConst(xfm).plans orelse return .{};
+    if (plan.current().mode != .off) return .{};
     const gs = try @import("sushi_exl3").linear.GemmScope.begin();
     errdefer gs.end();
-    const kind: plan.dispatch.ExecKind = if (wide) .wide else .narrow;
-    const guard = try plan.dispatch.enterArena(&p.host, kind, 0);
+    const kind: plan_host.dispatch.ExecKind = if (wide) .wide else .narrow;
+    const guard = try plan_host.dispatch.enterArena(&p.host, kind, 0);
     ownExecCaches(xfm);
     return .{
         .guard = guard,
@@ -515,19 +516,20 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
 /// Logs a narrow or wide arena refusal on `ex` when `core.refused_wide` latched.
 pub fn logExecRefusal(ex: *const Exec, rows: usize, at: usize) bool {
     const p = ex.plans orelse return false;
-    return plan.dispatch.logArenaRefusal("[qwen4-plan]", rows, at, p.region_rows);
+    return plan_host.dispatch.logArenaRefusal("[qwen4-plan]", rows, at, p.region_rows);
 }
 
 pub fn ownExecCaches(xfm: *Trunk) void {
-    xfm.arch_state.qwen4.exec_caches_owned = true;
+    qwen4_state.of(xfm).exec_caches_owned = true;
     xfm.qk_angle_cache_owned = true;
 }
 
 pub fn clearExecCaches(xfm: *Trunk) void {
     xfm.clearQkAngleCache();
     xfm.qk_angle_cache_owned = false;
-    xfm.arch_state.qwen4.qsa_pooled_rope.deinit();
-    xfm.arch_state.qwen4.exec_caches_owned = false;
+    const qs = qwen4_state.of(xfm);
+    qs.qsa_pooled_rope.deinit();
+    qs.exec_caches_owned = false;
 }
 
 pub fn endExec(ex: *Exec) !void {
@@ -551,7 +553,7 @@ pub fn abortExec(ex: *Exec) void {
 }
 
 pub fn idsInput(xfm: *Trunk, ids: []const i32) !?Arr {
-    const p = xfm.arch_state.qwen4.plans orelse return null;
+    const p = qwen4_state.ofConst(xfm).plans orelse return null;
     if (ids.len == 0 or ids.len > @as(usize, @intCast(p.ids_cap))) return null;
     try p.makeIdsBlock(xfm);
     const turn = try pickSoleSlice(&p.ids_fixed, &p.ids_turn, xfm.s);
@@ -725,7 +727,7 @@ pub fn keepCaptureLayer(xfm: *Trunk, p: *Plans, arr: *Arr) !void {
 /// Keeps a generic glue result from `mtp_round.zig` / `qwen4_mtp_batch.zig` inside `Plans` fixed ring banks.
 pub fn keepGlue(xfm: *Trunk, arr: *Arr) !void {
     if (arr.ctx == null) return;
-    const p = xfm.arch_state.qwen4.plans orelse return;
+    const p = qwen4_state.ofConst(xfm).plans orelse return;
     if (!mlx.engine.isStream(xfm.s) or !mlx.engine.isOurs(arr.*)) return;
     const dt = mlx.mlx_array_dtype(arr.*);
     const n: c_int = @intCast(mlx.mlx_array_size(arr.*));
@@ -753,7 +755,7 @@ pub fn keepGlue(xfm: *Trunk, arr: *Arr) !void {
 
 /// Keeps a `Shortlist` emitted by `qwen4DraftShortlist` / `qwen4DraftShortlistsBatched` outside the arena.
 pub fn keepShortlist(xfm: *Trunk, sl: *mtp_mod.Shortlist) !void {
-    const p = xfm.arch_state.qwen4.plans orelse return;
+    const p = qwen4_state.ofConst(xfm).plans orelse return;
     const s = xfm.s;
     if (!mlx.engine.isStream(s)) return;
     const n = p.shortlist_idx_fixed.len;

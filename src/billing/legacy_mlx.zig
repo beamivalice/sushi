@@ -4,7 +4,7 @@
 //! `--ds41-mlx-engine`, `--qwen-mlx-engine`, dynamic MLX pool formulas, per-request/adaptive
 //! prefill chunking, and warm/load bills) cleanly isolated for removal in Sushi 2.0.
 const std = @import("std");
-const arch_config = @import("../arch/config.zig");
+const shared_cell = @import("../shared_cell.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const cooler_side = @import("../cooler_side.zig");
 const trunk = @import("../trunk.zig");
@@ -16,7 +16,7 @@ const metrics = @import("../status.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const gpu_mem = @import("../gpu_mem.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const bills_machine = @import("machine.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
@@ -193,7 +193,7 @@ pub fn prefillTransientReserveAtKv(
         },
     ) + (forwardWidthBytes(config, kv_bits, fwd, seq, false) -| credit) +
         (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
-        bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
+        bills_machine.cadenceInflightBytes(bills_machine.shared().mlx_mb_per_buffer);
 }
 
 /// The composed score sheet a ringed arch's SLIDING layers build where
@@ -480,7 +480,7 @@ fn longestRegrowingPrompt(config: *const model_mod.ModelConfig, ctx: u64, kv_bit
 }
 
 fn splitNeed(config: *const model_mod.ModelConfig, ctx: u64, prompt: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
-    _ = context_bills_priced.fetchAdd(1, .monotonic);
+    _ = shared().context_bills_priced.fetchAdd(1, .monotonic);
     return prefillNeededAtChunk(config, prompt, @intCast(ctx - prompt), kv_bits, chunk, warm);
 }
 
@@ -507,7 +507,13 @@ pub fn maxSushiContextUpTo(config: *const model_mod.ModelConfig, upper: u32, kv_
 
 /// Bills the max-context search has priced (`contextNeed`'s): each walks a request's cache growth, so the test that
 /// holds the search's cost counts them.
-pub var context_bills_priced = std.atomic.Value(u64).init(0);
+pub const SharedState = struct {
+    context_bills_priced: std.atomic.Value(u64) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "billing_legacy_mlx_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 fn contextFits(config: *const model_mod.ModelConfig, ctx: u32, kv_bits: u64, budget: u64, fixed_chunk: ?u64, warm: bills_policy.WarmPrefix) bool {
     // Before the auto context is pinned the bill's reservation reads `getEffectiveContextLength`,
@@ -1090,13 +1096,6 @@ pub fn cacheCommitBytes(config: *const model_mod.ModelConfig, prompt_len: u64, m
     return bills_policy.cacheCommitBytesAt(config, prompt_len, max_tokens, kv_bits, chunk, getEffectiveContextLength(config), mtp_on);
 }
 
-/// The sliding DFlash2 assistant's per-request bytes on a non-GLM target: the physical window and
-/// its trim copies, plus the tap and encoder rows of one prefill chunk.
-pub fn dflashRequestBytes(config: *const model_mod.ModelConfig, chunk: u64) u64 {
-    if (!config.dflash.loaded or arch_config.fact(config, "own_dflash_bill")) return 0;
-    return config.dflash.window_bytes *| 4 +| config.dflash.capture_bytes_per_token *| chunk +| 64 * 1024 * 1024;
-}
-
 pub fn prefillRequestTermsWith(
     config: *const model_mod.ModelConfig,
     seq: u64,
@@ -1140,7 +1139,7 @@ pub fn prefillRequestTermsWith(
         .commit_trim_bytes = bills_policy.commitTrimBytesForHold(config, kv_bits, hold, mtp_on, head_bits),
         .qsa_ring_bytes = bills_policy.slotRingBytes(config, kv_bits) +| head_qsa_ring,
         .mtp_head_kv_bytes = storage.head_kv,
-        .dflash_bytes = dflashRequestBytes(config, fwd),
+        .dflash_bytes = 0,
         .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(fwd, seq)),
         .uplift_16ths = bills_policy.billUplift16ths(config, seq),
         .decode_keys = decode_keys,
@@ -1256,7 +1255,7 @@ fn requestPhasesWith(
         .prefill = forwardWidthBytes(config, kv_bits, fwd, seq, head),
         .decode = forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, head),
         .both = (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
-            bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer),
+            bills_machine.cadenceInflightBytes(bills_machine.shared().mlx_mb_per_buffer),
     });
 }
 
@@ -1369,7 +1368,7 @@ pub fn widestChunkAdmitted(config: *const model_mod.ModelConfig, kv_bits: u64, t
 pub fn warmChunkPeakBytes(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) u64 {
     const prefix_len: usize = @intCast(bills_policy.warmLongestPrompt(config, chunk) - 1);
     var peak: u64 = 0;
-    for ([_]usize{ 0, launch_state.ssm_checkpoint_stride }) |stride| {
+    for ([_]usize{ 0, launch_state.shared().ssm_checkpoint_stride }) |stride| {
         var walk = prefill_plan.ForwardWalk.init(prefix_len, @intCast(chunk), stride, false);
         // A cold cache: each forward finds what the ones before it grew it to.
         var room: trunk.Room = .{};

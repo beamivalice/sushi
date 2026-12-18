@@ -3,7 +3,7 @@ const std = @import("std");
 const model_mod = @import("../model.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const bills_server_state = @import("../server_state.zig");
+const bills_server_state = @import("../runtime_state.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
@@ -12,7 +12,7 @@ const prefix_cache_mod = @import("../prefix_cache.zig");
 const ledger = @import("../billing/ledger.zig");
 const engram = @import("../engram_store.zig");
 const pool_class = @import("../tensor/pool_class.zig");
-const sched = @import("../arch/sched.zig");
+const sched = @import("../arch/sched_types.zig");
 const Room = @import("../kv_cache.zig").Room;
 const kv_offload_types = @import("../kv_offload/types.zig");
 const dsv41_slab_layout = @import("dsv41_slab_layout.zig");
@@ -119,8 +119,8 @@ pub const kv_offload = struct {
 
     pub fn pageGeometry(config: *const model_mod.ModelConfig, kv_bits: u8) kv_offload_types.PageGeometry {
         _ = kv_bits;
-        const c = config.dsv41 orelse return .{};
-        return pageGeometryFor(&c);
+        const c = dsv41_config.ofPtr(config) orelse return .{};
+        return pageGeometryFor(c);
     }
 
     /// Exact worst-case `.kvp` bytes for one DeepSeek-V4.1 slot at `ctx_tokens`: sums every `isKvSource`
@@ -128,7 +128,7 @@ pub const kv_offload = struct {
     pub fn spillBytesPerRequest(config: *const model_mod.ModelConfig, kv_bits: u8, ctx_tokens: u64) u64 {
         _ = kv_bits;
         if (ctx_tokens == 0) return 0;
-        const c = config.dsv41 orelse return 0;
+        const c = dsv41_config.ofPtr(config) orelse return 0;
         if (c.index_topk == 0) return 0;
         const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return 0;
         const rps: u64 = layout.rows_per_slab;
@@ -175,7 +175,7 @@ pub fn engramPolicy(config: *const model_mod.ModelConfig) engram.HostPolicy {
 
 /// Host memory plan for DeepSeek Engram honoring `--memory-budget-gb` overrides on `config`.
 pub fn engramHostPlanForConfig(config: *const model_mod.ModelConfig) engram.HostPlan {
-    const c = config.dsv41 orelse return .{};
+    const c = dsv41_config.ofPtr(config) orelse return .{};
     return engramPolicy(config).forLoad(c.engram, 0);
 }
 
@@ -266,19 +266,19 @@ fn fixedWithLoop(config: *const model_mod.ModelConfig, c: *const dsv41_config.Co
 /// taken before a thin, each a full copy of the state at most `seq` tokens deep; SSD-first only what is in flight to
 /// the tier. Zero with no prefix cache at all.
 pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
-    const c = config.dsv41 orelse return 0;
+    const c = dsv41_config.ofPtr(config) orelse return 0;
     const base = bills_policy.launchCheckpointStride(config);
     const stride = bills_ledger.walkStride(config, base, chunk);
     if (stride == 0) return 0;
-    const fixed = fixedWithLoop(config, &c);
-    const per_tok = if (offloadActive(config, &c)) offloadedBytesPerToken(&c) else c.stateBytesPerToken();
+    const fixed = fixedWithLoop(config, c);
+    const per_tok = if (offloadActive(config, c)) offloadedBytesPerToken(c) else c.stateBytesPerToken();
     const one = fixed +| seq *| per_tok;
     // SSD-first, a point the tier takes shares the request's rows and leaves RAM as the writer copies it: what is in
     // flight is the writer's bounded host buffer, and the fixed rings each point copies; the deepest few of those
     // stay in RAM as the next turn's rollback points (`dsv41_prefix.Live`).
     if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config)))
-        return @min(bills_server_state.disk_writer_permit_bytes, one) +| (1 + @as(u64, dsv41_prefix.live_point_cap)) *| fixed;
-    const held = @min(@as(u64, dsv41_prefix.checkpointMax(bills_server_state.ssm_checkpoint_max)), seq / stride + 1) + 1;
+        return @min(bills_server_state.shared().disk_writer_permit_bytes, one) +| (1 + @as(u64, dsv41_prefix.live_point_cap)) *| fixed;
+    const held = @min(@as(u64, dsv41_prefix.checkpointMax(bills_server_state.shared().ssm_checkpoint_max)), seq / stride + 1) + 1;
     return held *| one;
 }
 
@@ -290,16 +290,16 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
 
 pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix, ablated: bool) ?u64 {
     _ = kv_bits;
-    const c = config.dsv41 orelse return null;
+    const c = dsv41_config.ofPtr(config) orelse return null;
     // The row stores are made at the request's last row, so it holds them whole from its first chunk on.
     const engine = @import("../cooler_side.zig").onEngine(config);
-    const held = (if (offloadActive(config, &c)) offloadStateReservedBytes(&c, engine, @as(u64, seq) +| max_tokens) else c.stateReservedBytes(engine, @as(u64, seq) +| max_tokens)) +| fixedWithLoop(config, &c) +| (if (offloadActive(config, &c)) activeTailBytes(&c) else 0);
+    const held = (if (offloadActive(config, c)) offloadStateReservedBytes(c, engine, @as(u64, seq) +| max_tokens) else c.stateReservedBytes(engine, @as(u64, seq) +| max_tokens)) +| fixedWithLoop(config, c) +| (if (offloadActive(config, c)) activeTailBytes(c) else 0);
     // The cap a forward runs under (`Config.forwardCap`) is its bill. The prefill's comes out of the decoder pools it
     // may release or already holds lent (`bills_policy.lendableBytes`, `dsv41_borrow`); a decode forward's never does, and the
     // last runs at the reply's end, its verify block past it. On MLX the decode pool is parked beside either. On a
     // Cooler load the engine's pool is the cap itself (its free buffers are inside it) and MLX holds nothing.
     const decode_end = seq +| max_tokens +| dsv41_borrow.verify_rows;
-    const capped = @max(forwardCapOnWith(&c, true, dsv41_borrow.verify_rows, decode_end, ablated), forwardCapOnWith(&c, engine, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
+    const capped = @max(forwardCapOnWith(c, true, dsv41_borrow.verify_rows, decode_end, ablated), forwardCapOnWith(c, engine, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills_policy.billMargin` adds to the bill: the bill takes the cost.
     const forward = if (engine) capped -| bills_policy.BILL_MARGIN_BYTES else capped;
     const work = forward +| (if (engine) 0 else config.expertPoolBytes());
@@ -310,7 +310,7 @@ pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_token
 
 /// An active request runs in the pool beside the static ledger's still-mounted plain arena.
 pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32) u64 {
-    const c = &(config.dsv41 orelse return std.math.maxInt(u64));
+    const c = dsv41_config.ofPtr(config) orelse return std.math.maxInt(u64);
     const chunk = bills_ledger.widestServedRung(config);
     const rows = bills_ledger.requestForwardRows(config, prompt_len, chunk, 0);
     const verify = dsv41_config.verify_rows;
@@ -362,19 +362,20 @@ pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_
     _ = chunk;
     _ = mtp_on;
     _ = get_ctx;
-    const c = config.dsv41 orelse return null;
+    const c = dsv41_config.ofPtr(config) orelse return null;
     // Every Cooler load that joins rows (resident or cache-generous streamed, exact layout only) gives each concurrent
     // request its own decode state, which admission must bill. Matches `dsv41_sched.coolerRows`.
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return null;
-    const joins = config.expert_resident or (!sched.singleRequestStreamedOneRow(config) and sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1);
+    const single_streamed = config.expert_streaming and !config.expert_resident and config.max_concurrent <= 1;
+    const joins = config.expert_resident or (!single_streamed and sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1);
     if (!joins) return null;
-    const reserved = if (offloadActive(config, &c)) offloadStateReservedBytes(&c, true, @as(u64, prompt_len) +| max_tokens) else c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens);
-    return reserved +| fixedWithLoop(config, &c) +| (if (offloadActive(config, &c)) activeTailBytes(&c) else 0);
+    const reserved = if (offloadActive(config, c)) offloadStateReservedBytes(c, true, @as(u64, prompt_len) +| max_tokens) else c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens);
+    return reserved +| fixedWithLoop(config, c) +| (if (offloadActive(config, c)) activeTailBytes(c) else 0);
 }
 
 pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
     _ = kv_bits;
-    const c = config.dsv41 orelse return null;
+    const c = dsv41_config.ofPtr(config) orelse return null;
     // `chunk` is one forward's rows at `seq` (the warm and the adaptive width price a tail the loop absorbs).
     return c.forwardCapOn(@import("../cooler_side.zig").onEngine(config), @min(chunk, @max(seq, 1)), seq) +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
 }
@@ -383,7 +384,7 @@ pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chun
 /// a tail the loop absorbs included (`prefill_plan.ForwardWalk`, `adaptiveForwardRows`).
 pub fn chunkTransientAt(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64) ?u64 {
     _ = kv_bits;
-    const c = config.dsv41 orelse return null;
+    const c = dsv41_config.ofPtr(config) orelse return null;
     return c.forwardCapOn(@import("../cooler_side.zig").onEngine(config), width, kv_len +| width) +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
 }
 
@@ -413,20 +414,20 @@ fn offloadGrowRowStores(c: *const dsv41_config.Config, caps: *[dsv41_config.max_
 
 pub fn chunkGrowthBytes(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: Room) ?u64 {
     _ = kv_bits; // DeepSeek's row stores keep their own formats.
-    const c = config.dsv41 orelse return null;
+    const c = dsv41_config.ofPtr(config) orelse return null;
     if (!@import("../cooler_side.zig").onEngine(config)) return null;
     var caps = room.rows;
-    if (offloadActive(config, &c)) return offloadGrowRowStores(&c, &caps, kv_len, width, boundEnd(room));
+    if (offloadActive(config, c)) return offloadGrowRowStores(c, &caps, kv_len, width, boundEnd(room));
     return c.growRowStores(&caps, kv_len, width, boundEnd(room));
 }
 
 /// The room the next chunk finds once the one of `width` rows from `kv_len` has grown the stores.
 pub fn roomAfter(config: *const model_mod.ModelConfig, width: u64, kv_len: u64, room: Room) ?Room {
-    const c = config.dsv41 orelse return null;
+    const c = dsv41_config.ofPtr(config) orelse return null;
     if (!@import("../cooler_side.zig").onEngine(config)) return null;
     var after = room;
-    if (offloadActive(config, &c)) {
-        _ = offloadGrowRowStores(&c, &after.rows, kv_len, width, boundEnd(room));
+    if (offloadActive(config, c)) {
+        _ = offloadGrowRowStores(c, &after.rows, kv_len, width, boundEnd(room));
     } else {
         _ = c.growRowStores(&after.rows, kv_len, width, boundEnd(room));
     }
@@ -435,15 +436,15 @@ pub fn roomAfter(config: *const model_mod.ModelConfig, width: u64, kv_len: u64, 
 
 pub fn sessionBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
-    const c = config.dsv41 orelse return null;
-    if (offloadActive(config, &c)) return offloadedBytesPerToken(&c);
+    const c = dsv41_config.ofPtr(config) orelse return null;
+    if (offloadActive(config, c)) return offloadedBytesPerToken(c);
     return c.stateBytesPerToken();
 }
 
 pub fn slotRing(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
-    const c = config.dsv41 orelse return null;
-    return fixedWithLoop(config, &c);
+    const c = dsv41_config.ofPtr(config) orelse return null;
+    return fixedWithLoop(config, c);
 }
 
 pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
@@ -456,8 +457,8 @@ pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
 
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
-    const c = config.dsv41 orelse return null;
-    return dsv41_prefix.diskBytesPerTokenWithExtra(&c, config.drafterOn(), activeExtraLayers(config, &c));
+    const c = dsv41_config.ofPtr(config) orelse return null;
+    return dsv41_prefix.diskBytesPerTokenWithExtra(c, config.drafterOn(), activeExtraLayers(config, c));
 }
 
 /// DeepSeek's request bill grows with the prompt (the indexer's scores), so off-ledger auto-context searches its
@@ -506,13 +507,13 @@ pub fn parkedBytes(config: *const model_mod.ModelConfig, engine_free: u64) u64 {
 }
 
 fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
-    const c = config.dsv41 orelse return 1;
+    const c = dsv41_config.ofPtr(config) orelse return 1;
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return 1;
     const hw_max = sched.hwJoinedRowsMax();
     if (config.expert_resident) {
         const exl3 = @import("sushi_exl3");
         const w_mod = @import("dsv41_weights.zig");
-        if (hw_max > 1 and !w_mod.exact_matmul and exl3.kernels.gemmNaxOn()) return w_mod.JOINED_NARROW_ROWS;
+        if (hw_max > 1 and !w_mod.shared().exact_matmul and exl3.kernels.gemmNaxOn()) return w_mod.JOINED_NARROW_ROWS;
         return hw_max;
     }
     return sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, hw_max);
@@ -528,12 +529,12 @@ fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
 /// (`SUSHI_PREFIX_DISK_WRITE_THROUGH=1`), prefill still holds `checkpointMax` copies before `commitImpl` trims the
 /// hot entry to `CHECKPOINT_HOT_KEPT` (`2`).
 pub fn ramCheckpointCount(config: *const model_mod.ModelConfig, chunk: u64) u64 {
-    const c = config.dsv41 orelse return 0;
+    const c = dsv41_config.ofPtr(config) orelse return 0;
     if (!bills_policy.ramTierOn(config)) return 0;
-    if (offloadActive(config, &c) and bills_policy.diskTierOn(config)) return 0;
+    if (offloadActive(config, c) and bills_policy.diskTierOn(config)) return 0;
     const base = bills_policy.launchCheckpointStride(config);
     if (bills_ledger.walkStride(config, base, chunk) == 0) return 0;
-    return dsv41_prefix.checkpointMax(bills_server_state.ssm_checkpoint_max);
+    return dsv41_prefix.checkpointMax(bills_server_state.shared().ssm_checkpoint_max);
 }
 
 /// Full-state `SSMCheckpoint` copies retained on a committed hot-cache entry after `commitImpl`:
@@ -552,10 +553,10 @@ pub fn hotEntryCheckpointsKept(config: *const model_mod.ModelConfig, chunk: u64)
 /// Request terms on the static ledger for DeepSeek-V4.1 (`bills.ledgerArch`).
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     _ = kv_bits;
-    const c = config.dsv41 orelse return null;
-    const offloaded = offloadActive(config, &c);
-    const g = pageGeometryFor(&c);
-    const raw_rate = if (offloaded) indexBytesPerToken(&c) + g.page_index_bytes_per_token else c.stateBytesPerToken();
+    const c = dsv41_config.ofPtr(config) orelse return null;
+    const offloaded = offloadActive(config, c);
+    const g = pageGeometryFor(c);
+    const raw_rate = if (offloaded) indexBytesPerToken(c) + g.page_index_bytes_per_token else c.stateBytesPerToken();
     const rate = raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable);
     var store_bufs: u64 = 0;
     for (0..c.layers) |l| {
@@ -568,7 +569,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const win_ring_bytes = pool_class.poolBytes(@intCast((@as(u64, c.window) + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
     const ds_ring_bytes = pool_class.poolBytes(@intCast(@as(u64, c.window) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
     const live_rings = @as(u64, c.layers) *| win_ring_bytes +| (if (drafts) @as(u64, c.n_mtp) *| ds_ring_bytes else 0) +|
-        loopExtraRingBytesWith(&c, activeExtraLayers(config, &c), drafts);
+        loopExtraRingBytesWith(c, activeExtraLayers(config, c), drafts);
     var pend_slot_bytes: u64 = 0;
     var owners_fixed: u64 = 0;
     var max_r: u64 = 1;
@@ -585,13 +586,13 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     }
     if (drafts) {
         owners_fixed +|= pool_class.poolBytes(@intCast(@as(u64, dsv41_config.ring_slack) * @as(u64, c.dspark.n_targets) * @as(u64, c.dim) * dsv41_config.act_bytes));
-        owners_fixed +|= loopExtraRingBytesWith(&c, activeExtraLayers(config, &c), true);
+        owners_fixed +|= loopExtraRingBytesWith(c, activeExtraLayers(config, c), true);
     }
     owners_fixed +|= win_ring_bytes;
-    const extra_layers_n = activeExtraLayers(config, &c);
+    const extra_layers_n = activeExtraLayers(config, c);
     const ring_win = @import("dsv41_loop.zig").ringWindow();
     if (extra_layers_n > 0 and @import("dsv41_loop.zig").extraRingWindow(c.window, ring_win) < c.window) {
-        owners_fixed +|= loopExtraRingBytesWithWindow(&c, 1, drafts, ring_win);
+        owners_fixed +|= loopExtraRingBytesWithWindow(c, 1, drafts, ring_win);
     }
     if (max_r > 1) {
         owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1) * @as(u64, c.head_dim) * 4));
@@ -615,7 +616,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const ssd_first = prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
-    const copy_cap: u64 = if (stride == 0 or !ssd_first or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
+    const copy_cap: u64 = if (stride == 0 or !ssd_first or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.shared().disk_writer_permit_bytes;
     const active_tail: u64 = if (offloaded) @as(u64, g.offloaded_layers) * g.pinned_tail_slabs_per_layer * g.page_bytes else 0;
     return .{
         .per_token = (1 +| ram_cps) *| rate,
@@ -636,8 +637,8 @@ pub fn ledgerWideChunkMax(config: *const model_mod.ModelConfig) ?u32 {
 /// Interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (`SUSHI_DSV41_CED_CP_STRIDE`,
 /// default `32768`). Returns null when CED is inactive or the env disables the lift (`0`).
 pub fn cedCaptureStride(config: *const model_mod.ModelConfig) ?usize {
-    const c = config.dsv41 orelse return null;
-    const stride = dsv41_config.cedCheckpointStride(&c);
+    const c = dsv41_config.ofPtr(config) orelse return null;
+    const stride = dsv41_config.cedCheckpointStride(c);
     return if (stride > 0) stride else null;
 }
 

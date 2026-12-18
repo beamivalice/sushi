@@ -1,5 +1,6 @@
 const trunk = @import("trunk.zig");
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
 const io_util_mod = @import("io_util.zig");
@@ -70,8 +71,16 @@ pub fn layerCap(n: usize) usize {
     return if (cap == 0) n else @min(cap, n);
 }
 
-pub var decode_prof: DecodeProf = .{};
-var decode_prof_enabled: ?bool = null;
+pub const SharedState = struct {
+    decode_prof: DecodeProf = .{},
+    decode_prof_enabled: ?bool = null,
+    decode_prof_forced_rows: c_int = 0,
+    moe_dump_warmup_depth: u32 = 0,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "forward_diag_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 var standin_ones: ?mlx.mlx_array = null;
 pub fn standinOnes(shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -124,15 +133,16 @@ pub const ProfClock = struct {
 
 
 pub fn decodeProfileEnabled() bool {
-    if (decode_prof_enabled) |v| return v;
+    const st = shared();
+    if (st.decode_prof_enabled) |v| return v;
     const v = diagEnvOn("SUSHI_DECODE_PROFILE");
-    decode_prof_enabled = v;
+    st.decode_prof_enabled = v;
     return v;
 }
 
 /// Widest forward the profiler times: `SUSHI_DECODE_PROFILE=<rows>` also times verify widths.
 pub fn decodeProfileRows() c_int {
-    if (decode_prof_forced_rows > 0) return decode_prof_forced_rows;
+    if (shared().decode_prof_forced_rows > 0) return shared().decode_prof_forced_rows;
     return decodeProfileRowsFrom(std.c.getenv("SUSHI_DECODE_PROFILE"));
 }
 
@@ -140,20 +150,20 @@ fn decodeProfileRowsFrom(raw: ?[*:0]const u8) c_int {
     if (!diagEnvValueOn(raw)) return 0;
     return @max(1, std.fmt.parseInt(c_int, std.mem.sliceTo(raw.?, 0), 10) catch 1);
 }
-var decode_prof_forced_rows: c_int = 0;
 
 /// The forward microbench's profiled pass: `rows > 0` times forwards up to that
 /// width, `rows == 0` reports what was timed and restores the env's setting.
 pub fn decodeProfileSession(rows: c_int) void {
+    const st = shared();
     if (rows > 0) {
-        decode_prof = .{};
-        decode_prof_forced_rows = rows;
-        decode_prof_enabled = true;
+        st.decode_prof = .{};
+        st.decode_prof_forced_rows = rows;
+        st.decode_prof_enabled = true;
         return;
     }
     decodeProfReport();
-    decode_prof_forced_rows = 0;
-    decode_prof_enabled = null;
+    st.decode_prof_forced_rows = 0;
+    st.decode_prof_enabled = null;
 }
 
 pub const diagEnvValueOn = io_util_mod.diagEnvValueOn;
@@ -163,10 +173,8 @@ var moe_dump_asked: bool = false;
 pub var moe_dump_layer: u32 = 0;
 var moe_dump_done: bool = false;
 var moe_dump_active: bool = false;
-pub var moe_dump_warmup_depth: u32 = 0;
-
 pub fn moeDumpBeginForward() bool {
-    if (moe_dump_warmup_depth != 0 or moe_dump_done or moe_dump_active or moeDumpDir() == null) return false;
+    if (shared().moe_dump_warmup_depth != 0 or moe_dump_done or moe_dump_active or moeDumpDir() == null) return false;
     moe_dump_active = true;
     return true;
 }
@@ -235,22 +243,22 @@ test "moe dump waits for a real forward before writing tensors" {
     const saved_asked = moe_dump_asked;
     const saved_done = moe_dump_done;
     const saved_active = moe_dump_active;
-    const saved_warmup = moe_dump_warmup_depth;
+    const saved_warmup = shared().moe_dump_warmup_depth;
     const saved_layer = moe_dump_layer;
     defer {
         moe_dump_dir = saved_dir;
         moe_dump_asked = saved_asked;
         moe_dump_done = saved_done;
         moe_dump_active = saved_active;
-        moe_dump_warmup_depth = saved_warmup;
+        shared().moe_dump_warmup_depth = saved_warmup;
         moe_dump_layer = saved_layer;
     }
     moe_dump_dir = path_buf[0..path_len];
     moe_dump_asked = true;
     moe_dump_done = false;
     moe_dump_active = false;
-    moe_dump_warmup_depth = 0;
-    const s = mlx.mlx_default_cpu_stream_new();
+    shared().moe_dump_warmup_depth = 0;
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const values = [_]f32{ 1, 2, 3, 4 };
     const a = mlx.mlx_array_new_data(&values, &.{ 1, 2, 2 }, 3, .float32);
@@ -269,10 +277,10 @@ test "moe dump waits for a real forward before writing tensors" {
             }
         }
     }.run;
-    moe_dump_warmup_depth += 1;
+    shared().moe_dump_warmup_depth += 1;
     forward(config, s, a);
-    moe_dump_warmup_depth -= 1;
-    try expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
+    shared().moe_dump_warmup_depth -= 1;
+    try t.expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
     try t.expect(!moe_dump_done);
     forward(config, s, a);
     for ([_][]const u8{ "L01_x_1_2_2.f32", "L02_x_1_2_2.f32" }) |name| {
@@ -295,7 +303,7 @@ test "moe dump waits for a real forward before writing tensors" {
 }
 
 test "constTableAs hands a load-time f32 table back in the activation dtype" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const vals = [_]f32{ 1.3465735, 1.3465735, 1.0, 1.0 };
     const shape = [_]c_int{4};
@@ -318,7 +326,7 @@ test "constTableAs hands a load-time f32 table back in the activation dtype" {
 }
 
 test "a constant table must not widen the activation it scales" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const mvals = [_]f32{ 1.3465735, 1.3465735, 1.0, 1.0 };
     const mshape = [_]c_int{4};

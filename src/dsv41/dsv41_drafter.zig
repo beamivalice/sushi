@@ -17,7 +17,7 @@ pub const head_kind: spec_kind.Kind = .dspark;
 pub const Head = *Trunk;
 
 pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?Head {
-    return if (xfm.arch_state.dsv41.model != null and xfm.arch_state.dsv41.model.?.dspark != null) xfm else null;
+    return if (dsv41_state.modelOf(xfm)) |m| (if (m.dspark != null) xfm else null) else null;
 }
 
 pub const diag_env: [:0]const u8 = "SUSHI_DSV41_DSPARK_ROWS";
@@ -68,7 +68,7 @@ pub fn testLoopCostPriors() !void {
     m.cfg = .{ .layers = 40 };
     m.head_plan = null;
     m.loop = null;
-    xfm.arch_state.dsv41.model = &m;
+    dsv41_state.of(&xfm).model = &m;
     const stock = soloCostPriors(&xfm).?;
     try std.testing.expectEqual(@as(f32, 14.5), stock.plain_ms);
     var lp: model.Loop = undefined;

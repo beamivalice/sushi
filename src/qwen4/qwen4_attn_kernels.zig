@@ -3,11 +3,10 @@
 //! Imports only shared `src/` modules — never any sibling `src/qwen4/*.zig`.
 
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const linear_mod = @import("../linear.zig");
-const affine_int8 = @import("../affine_int8_nax.zig");
-const fp8_int8 = @import("../fp8_int8_nax.zig");
 const nax_gate = @import("../nax_gate.zig");
 const hc_prefill = @import("../hc_prefill.zig");
 const sdpa_split = @import("../sdpa_split.zig");
@@ -256,47 +255,7 @@ var qk_fused_engaged: bool = false;
 // apart), f32 arithmetic, one T rounding — then the optional mscale multiply
 // reproduces the composed path's separate broadcast multiply (one more T
 // rounding, table value 1.0 on the pass-through tail).
-pub const QK_NORM_ROPE_SOURCE =
-    \\constexpr uint HD = 128;
-    \\uint head = threadgroup_position_in_grid.x;
-    \\uint lane = thread_position_in_threadgroup.x;
-    \\bool is_q = head < uint(HQ);
-    \\const device T* src = is_q ? (q + head * HD) : (k + (head - uint(HQ)) * HD);
-    \\const device T* w = is_q ? qw : kw;
-    \\device T* dst = is_q ? (oq + head * HD) : (ok + (head - uint(HQ)) * HD);
-    \\uint base = lane * 4;
-    \\float acc = 0.0f;
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    float v = float(src[base + i]);
-    \\    acc += v * v;
-    \\}
-    \\acc = simd_sum(acc);
-    \\float inv = metal::precise::rsqrt(acc / float(HD) + float(eps));
-    \\T nrm[4];
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    nrm[i] = w[base + i] * T(float(src[base + i]) * inv);
-    \\}
-    \\const uint half_rd = uint(RD) / 2;
-    \\float partner[4];
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    partner[i] = simd_shuffle(float(nrm[i]), lane ^ (half_rd / 4));
-    \\}
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    uint j = base + i;
-    \\    T r;
-    \\    if (j < half_rd) {
-    \\        r = T(float(nrm[i]) * angles[j] - partner[i] * angles[half_rd + j]);
-    \\    } else if (j < uint(RD)) {
-    \\        r = T(partner[i] * angles[j] + float(nrm[i]) * angles[j - half_rd]);
-    \\    } else {
-    \\        r = nrm[i];
-    \\    }
-    \\    if (SCALED != 0) {
-    \\        r = r * ms[j];
-    \\    }
-    \\    dst[j] = r;
-    \\}
-;
+pub const QK_NORM_ROPE_SOURCE = arch_msl.qattn_k.QK_NORM_ROPE_SOURCE;
 
 fn getQkNormRopeKernel() !mlx.mlx_fast_metal_kernel {
     if (qk_fused_kernel) |k| return k;
@@ -390,69 +349,7 @@ pub fn fusedQkNormRope(
     return .{ oq, ok };
 }
 
-pub const QK_NORM_ROPE_256_SOURCE =
-    \\constexpr uint HD = 256;
-    \\const uint half_rd = uint(RD) / 2;
-    \\uint S = uint(q_shape[1]);
-    \\uint q_stride = uint(q_shape[3]);
-    \\uint row = threadgroup_position_in_grid.x;
-    \\uint tid = thread_position_in_threadgroup.x;
-    \\uint simd_lane = thread_index_in_simdgroup;
-    \\uint simd_group = simdgroup_index_in_threadgroup;
-    \\uint q_rows = uint(HQ) * S;
-    \\bool is_q = row < q_rows;
-    \\uint local_row = is_q ? row : row - q_rows;
-    \\uint head = local_row / S;
-    \\uint seq = local_row % S;
-    \\// Inputs are row-contiguous [1, S, H, 256] or packed q+gate [1, S, HQ, 512]; outputs head-major [1, H, S, 256].
-    \\const device T* src = is_q ? (q + (size_t)(seq * uint(HQ) + head) * (size_t)q_stride)
-    \\                           : (k + (size_t)(seq * uint(HK) + head) * (size_t)HD);
-    \\const device T* w = is_q ? qw : kw;
-    \\device T* dst = is_q ? (oq + local_row * HD) : (ok + local_row * HD);
-    \\uint base = tid * 4;
-    \\threadgroup float local_sums[32];
-    \\threadgroup float local_inv[1];
-    \\threadgroup T nrm[HD];
-    \\float acc = 0.0f;
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    float v = float(src[base + i]);
-    \\    acc += v * v;
-    \\}
-    \\acc = simd_sum(acc);
-    \\if (simd_group == 0) {
-    \\    local_sums[simd_lane] = 0.0f;
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (simd_lane == 0) {
-    \\    local_sums[simd_group] = acc;
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (simd_group == 0) {
-    \\    acc = simd_sum(local_sums[simd_lane]);
-    \\    if (simd_lane == 0) {
-    \\        local_inv[0] = metal::precise::rsqrt(acc / float(HD) + float(eps));
-    \\    }
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\float inv = local_inv[0];
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    nrm[base + i] = w[base + i] * T(float(src[base + i]) * inv);
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const device float* arow = angles + seq * uint(RD);
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    uint j = base + i;
-    \\    T r;
-    \\    if (j < half_rd) {
-    \\        r = T(float(nrm[j]) * arow[j] - float(nrm[j + half_rd]) * arow[half_rd + j]);
-    \\    } else if (j < uint(RD)) {
-    \\        r = T(float(nrm[j - half_rd]) * arow[j] + float(nrm[j]) * arow[j - half_rd]);
-    \\    } else {
-    \\        r = nrm[j];
-    \\    }
-    \\    dst[j] = r;
-    \\}
-;
+pub const QK_NORM_ROPE_256_SOURCE = arch_msl.qattn_k.QK_NORM_ROPE_256_SOURCE;
 
 var qk256_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qk256_fused_engaged: bool = false;
@@ -569,47 +466,9 @@ pub fn fusedQkNormRope256(
 /// - `GATED == 1`: apply `attn * sigtab[gate]` with standalone `[B, S, H, D]` gate.
 /// - `GATED == 2`: apply `attn * sigtab[q_gate[..., D..2*D]]` directly from packed `[B, S, H, 2*D]`,
 ///   avoiding strided split/transpose copies, the `[B, S, H*D]` BF16 buffer, and standalone `quantizeRows`.
-pub const ATTN_GATE_INT8_HEADER: [:0]const u8 = affine_int8.QUANT_HEADER ++ fp8_int8.QUANT_HEADER;
+pub const ATTN_GATE_INT8_HEADER = arch_msl.qattn_k.ATTN_GATE_INT8_HEADER;
 
-pub const ATTN_GATE_INT8_SOURCE: [:0]const u8 =
-    \\const int B = attn_shape[0];
-    \\const int S = attn_shape[2];
-    \\const int M = B * S;
-    \\const int K = H * D;
-    \\const int RPAD = int(threads_per_grid.y);
-    \\const int KG = (GS == 128) ? (K >> 7) : ((GS == 64) ? (K >> 6) : (K >> 5));
-    \\const uint simd_lid = thread_index_in_simdgroup;
-    \\const int k = int(thread_position_in_grid.x) * 8;
-    \\const int row = int(thread_position_in_grid.y);
-    \\const bool valid = k < K;
-    \\vec<T, 8> v = vec<T, 8>(0);
-    \\if (valid && row < M) {
-    \\  const int b = (B == 1) ? 0 : (row / S);
-    \\  const int s = (B == 1) ? row : (row - b * S);
-    \\  const int h = k / D;
-    \\  const int d = k - h * D;
-    \\  const int64_t a_off = ((int64_t(b) * H + h) * S + s) * D + d;
-    \\  const vec<T, 8> av = *(const device vec<T, 8>*)(attn + a_off);
-    \\  if (GATED == 0) {
-    \\    v = av;
-    \\  } else {
-    \\    const int64_t g_off = (GATED == 2)
-    \\        ? ((int64_t(row) * H + h) * (2 * D) + D + d)
-    \\        : ((int64_t(row) * H + h) * D + d);
-    \\    const vec<T, 8> gv = *(const device vec<T, 8>*)(gate_in + g_off);
-    \\    #pragma clang loop unroll(full)
-    \\    for (short j = 0; j < 8; j++) {
-    \\      const T sig = sigtab[as_type<ushort>(gv[j])];
-    \\      v[j] = T(float(av[j]) * float(sig));
-    \\    }
-    \\  }
-    \\}
-    \\if (WITH_QSUM != 0) {
-    \\  affine_int8_quantize_vec8<T>(v, valid, k, row, K, KG, GS, simd_lid, xq, xs);
-    \\} else {
-    \\  fp8_int8_quantize_vec8<T>(v, valid, k, row, 0, K, RPAD, KG, GS, simd_lid, xq, xs);
-    \\}
-;
+pub const ATTN_GATE_INT8_SOURCE = arch_msl.qattn_k.ATTN_GATE_INT8_SOURCE;
 
 pub var attn_gate_int8_calls: u64 = 0;
 

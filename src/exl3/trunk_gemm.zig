@@ -3,6 +3,7 @@
 //! sorted GEMM decodes the bank again for every 32-row window. MLX's regular NAX GEMM sums each output as the sorted
 //! GEMM does (16x32x16 MMAs, k ascending, one f32 accumulator, stored f16), so the inner plane is its bytes.
 const std = @import("std");
+const exl3_call = @import("call.zig");
 const mlx = @import("mlx_host").mlx;
 const kernels = @import("expert_exl3_kernels.zig");
 const fmt = @import("expert_exl3.zig");
@@ -11,6 +12,10 @@ const kernel_src = @import("kernel_source.zig");
 
 /// Test and bench seam: false keeps every linear on the sorted GEMM.
 pub var enabled: bool = true;
+pub fn setEnabled(v: bool) void {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_setEnabled", .{v});
+    enabled = v;
+}
 /// Inner planes taken through the decoded path, for a test.
 pub var decoded_calls: u64 = 0;
 
@@ -57,11 +62,13 @@ const DenseKey = struct { groups: c_int, in_dim: c_int, out_dim: c_int, n: c_int
 var dense_cfgs: kernel_src.CfgCache(DenseKey, 32) = .{};
 
 /// The bank's weight as f16 `[out, in]` (or `[G, out, in]` for G > 1) under the active decode parameters.
-pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) !mlx.mlx_array {
+pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_decodeDense", .{s, trellis});
     return decodeDenseFor(s, trellis, kernels.activeDecode());
 }
 
-pub fn decodeDenseFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, dec: fmt.Decode) !mlx.mlx_array {
+pub fn decodeDenseFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, dec: fmt.Decode) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_decodeDenseFor", .{s, trellis, dec});
     const tsh = mlx.getShape(trellis);
     if (tsh.len != 4) return error.BadExl3Shape;
     return decodeDenseColumnsFor(s, trellis, 0, tsh[2], dec);
@@ -126,6 +133,7 @@ pub const DECODED_SCRATCH_BYTES: u64 = 2 * DECODED_MAX_WEIGHTS * 2;
 /// bill holds `DECODED_SCRATCH_BYTES`.
 /// Whether a decoded weight can serve on this machine at all: the route is on and the GPU runs MLX's NAX GEMM.
 pub fn decodedCanServe() bool {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_decodedCanServe", .{});
     if (@import("builtin").is_test) if (can_serve_for_test) |v| return v;
     return enabled and kernels.gemmNaxOn();
 }
@@ -133,11 +141,13 @@ pub fn decodedCanServe() bool {
 pub var can_serve_for_test: ?bool = null;
 
 pub fn decodedServes(billed: bool, rows: c_int, in: c_int, out: c_int) bool {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_decodedServes", .{billed, rows, in, out});
     return decodedServesWith(billed, rows, in, out, 1, DECODED_MIN_ROWS, DECODED_MAX_WEIGHTS);
 }
 
 /// Generalized `decodedServes` for callers that bill a custom decoded scratch cap or grouped banks.
 pub fn decodedServesWith(billed: bool, rows: c_int, in: c_int, out: c_int, groups: usize, min_rows: c_int, max_weights: usize) bool {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_decodedServesWith", .{billed, rows, in, out, groups, min_rows, max_weights});
     return decodedCanServe() and billed and rows >= min_rows and
         groups * @as(usize, @intCast(in)) * @as(usize, @intCast(out)) <= max_weights and
         denseOrderMatches(rows, in, out);
@@ -147,18 +157,21 @@ pub fn decodedServesWith(billed: bool, rows: c_int, in: c_int, out: c_int, group
 /// one f32 accumulator per output, the sorted GEMM's order. MLX splits K (another sum order) when K is large against
 /// the output (`steel_matmul_axpby`, mlx 0.32.3).
 pub fn denseOrderMatches(rows: c_int, in: c_int, out: c_int) bool {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_denseOrderMatches", .{rows, in, out});
     const mx = @max(rows, out);
     return kernels.gemmNaxOn() and !(in >= 3 * mx or (mx <= 1024 and in > 2 * mx));
 }
 
 /// `inner`'s bytes by another road: the bank decoded to f16 once, then MLX's GEMM. Only where `denseOrderMatches`.
-pub fn innerDense(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array) !mlx.mlx_array {
+pub fn innerDense(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_innerDense", .{s, x, trellis});
     const ts = mlx.getShape(trellis);
     if (ts.len != 4) return error.BadExl3Shape;
     return innerDenseColumns(s, x, trellis, 0, ts[2]);
 }
 
-pub fn innerDenseColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int) !mlx.mlx_array {
+pub fn innerDenseColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_innerDenseColumns", .{s, x, trellis, ot_lo, ot});
     decoded_calls += 1;
     const w = try decodeDenseColumns(s, trellis, ot_lo, ot);
     defer _ = mlx.mlx_array_free(w);
@@ -173,7 +186,8 @@ pub fn innerDenseColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_a
 
 /// `innerDense` for a G-bank grouped linear (`x` `[G * rows, in]`, `trellis` `[G, in/16, out/16, n]`): decodes all G
 /// banks in one launch and multiplies them in one batched NAX GEMM.
-pub fn innerDenseGrouped(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, groups: c_int) !mlx.mlx_array {
+pub fn innerDenseGrouped(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, groups: c_int) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("trunk_gemm_innerDenseGrouped", .{s, x, trellis, groups});
     decoded_calls += 1;
     const xsh = mlx.getShape(x);
     const rows = @divExact(xsh[0], groups);

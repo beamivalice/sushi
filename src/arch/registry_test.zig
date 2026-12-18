@@ -11,7 +11,6 @@ const tags = std.meta.tags(Tag);
 
 test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTraits, PrefixTraits, SpecTraits, and SpecRoundTraits" {
     const testing = std.testing;
-    @import("prefix.zig").assertContracts();
     inline for (tags) |t| {
         const M = Mod(t);
         const bt: traits.BillingTraits = M.billing_traits;
@@ -20,7 +19,7 @@ test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTrait
         const sr: traits.SpecRoundTraits = M.spec_round_traits;
         _ = .{ kt, sr };
         const PT = @TypeOf(M.prefix_traits);
-        try testing.expect(PT == traits.PrefixTraits(PT.State, PT.Rows, PT.CacheState));
+        try testing.expect(PT == traits.PrefixTraits(PT.State, PT.CacheState));
         const ST = @TypeOf(M.spec_traits);
         try testing.expect(ST == traits.SpecTraits(ST.Head, ST.Cache));
 
@@ -85,17 +84,20 @@ test "every enabled arch's own tests are part of the build" {
 
 test "an empty arch list builds every arch, a named one only itself" {
     const testing = std.testing;
-    try testing.expect(registry.selected(&.{}, "glm5"));
-    try testing.expect(registry.selected(&.{ "qwen4", "glm5" }, "glm5"));
-    try testing.expect(!registry.selected(&.{ "qwen4", "glm5" }, "dsv41"));
+    try testing.expect(registry.selected(&.{}, "step5"));
+    try testing.expect(registry.selected(&.{ "qwen4", "step5" }, "step5"));
+    try testing.expect(!registry.selected(&.{ "qwen4", "step5" }, "dsv41"));
 }
 
 test "a model type resolves to the arch that claims it" {
     const testing = std.testing;
-    inline for (.{ .{ "qwen4_exp", "qwen4" }, .{ "mimo_v2", "mimo2" }, .{ "glm5_next", "glm5" }, .{ "deepseek_v41", "dsv41" }, .{ "hy_v4_flash", "hy4flash" }, .{ "step5_vl", "step5" } }) |c| {
+    inline for (.{ .{ "qwen4_exp", "qwen4" }, .{ "deepseek_v41", "dsv41" }, .{ "step5_vl", "step5" } }) |c| {
         if (comptime registry.selected(opts.archs, c[1])) try testing.expectEqualStrings(c[1], @tagName(registry.ofModelType(c[0]).?));
     }
     try testing.expectEqual(@as(?Tag, null), registry.ofModelType("mistral"));
+    try testing.expectEqual(@as(?Tag, null), registry.ofModelType("glm5_next"));
+    try testing.expectEqual(@as(?Tag, null), registry.ofModelType("mimo_v2"));
+    try testing.expectEqual(@as(?Tag, null), registry.ofModelType("hy_v4_flash"));
     try testing.expectEqual(@as(?Tag, null), registry.ofModelType(""));
 }
 
@@ -131,5 +133,107 @@ test "served model types list each enabled arch's types once" {
     try testing.expectEqual(n, registry.served_model_types.len);
     for (registry.served_model_types, 0..) |t, i| {
         for (registry.served_model_types[i + 1 ..]) |u| try testing.expect(!std.mem.eql(u8, t, u));
+    }
+}
+
+const known_sched_hooks = [_][]const u8{
+    "facts",              "batches",              "rowCap",                          "row_cap_override",          "max_concurrent_slots", "modelBatches",     "padsBatch",                "batchArm",
+    "readyToBatch",       "coolerRows",           "sampleJoinedRows",                "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",
+    "mtpGroupable",       "initRequest",          "checkKvQuant",                    "coldLoadBill",              "modelStateBytes",      "parkedStateBytes", "releaseParked",            "commitsAtCull",
+    "prepareCommit",      "publishLive",          "commitOwn",                       "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
+    "writeThrough",       "thoughtGrid",          "armThoughtPoint",                 "afterSpecBlock",            "endRequest",           "resetForRetry",    "flushResident",            "logCheckpointsKept",
+    "prepare_commit_label", "cancelled_entry_label", "rows_company_min",             "joined_rows_min",           "parkState",            "parkedBesideLive", "restorePause",             "restoreResume",
+    "allowsHostedNarrow", "single_request_streamed_one_row", "packedPrefillEligible", "packedMaxTokens",          "forwardPrefillRows",
+};
+
+const internal_sched_exports = [_][]const u8{
+    "evalGroupVerdicts",
+    "groupBudget",
+    "allocateDraftWidthsWithFloor",
+    "groupCostPolicy",
+};
+
+fn isKnownSchedDecl(comptime name: []const u8) bool {
+    @setEvalBranchQuota(100_000);
+    inline for (known_sched_hooks) |h| if (std.mem.eql(u8, h, name)) return true;
+    inline for (internal_sched_exports) |h| if (std.mem.eql(u8, h, name)) return true;
+    return false;
+}
+
+test "every enabled arch publishes a sched module, with only its known public declarations" {
+    inline for (tags) |t| {
+        const M = Mod(t).sched;
+        inline for (comptime std.meta.declarations(M)) |d| {
+            if (comptime !isKnownSchedDecl(d)) @compileError(@tagName(t) ++ " sched module declares " ++ d ++ ", which no dispatch function reads");
+        }
+    }
+}
+
+fn namesTerm(comptime field: []const u8, comptime term: []const u8) bool {
+    var i: usize = 0;
+    while (i + term.len <= field.len) : (i += 1) {
+        const starts = i == 0 or field[i - 1] == '_';
+        const ends = i + term.len == field.len or field[i + term.len] == '_';
+        if (starts and ends and std.mem.eql(u8, field[i..][0..term.len], term)) return true;
+    }
+    return false;
+}
+
+fn stem(comptime name: []const u8) []const u8 {
+    var n = name.len;
+    while (n > 0 and std.ascii.isDigit(name[n - 1])) n -= 1;
+    return name[0..n];
+}
+
+test "no field of Trunk, ForwardCtx or Slot names an arch" {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        const handles = .{ @import("../trunk.zig").Trunk, @import("../trunk.zig").ForwardCtx, @import("../scheduler.zig").Slot };
+        var offenders: []const u8 = "";
+        for (handles) |T| for (@typeInfo(T).@"struct".field_names) |field| {
+            const type_name = @typeName(T);
+            const qualified = type_name[if (std.mem.lastIndexOfScalar(u8, type_name, '.')) |i| i + 1 else 0..] ++ "." ++ field;
+            const names_arch = for (registry.registered_names) |arch| {
+                if (std.mem.indexOf(u8, field, stem(arch)) != null) break true;
+            } else for (registry.registered_seam_terms) |term| {
+                if (namesTerm(field, term)) break true;
+            } else false;
+            if (names_arch) offenders = offenders ++ " " ++ qualified;
+        };
+        if (offenders.len > 0) @compileError("arch-named handle fields:" ++ offenders);
+    }
+}
+
+test "arch flags: uniform MTP depth cap validation across deepseek_v41, qwen4_exp, and step5_vl" {
+    const testing = std.testing;
+    const model = @import("../model.zig");
+    const arch_flags = @import("flags.zig");
+    if (comptime @hasField(Tag, "dsv41")) {
+        var ds = model.ModelConfig{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+        ds.setOwnConfig(Mod(.dsv41).OwnConfig{ .dspark = .{ .block = 5 } });
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", arch_flags.archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 7 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", arch_flags.archFlagRefusal(&ds, .{ .mtp_min_depth = 7 }).?);
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", arch_flags.archFlagRefusal(&ds, .{ .mtp_min_depth = 7, .mtp_max_depth = 6 }).?);
+        try testing.expect(std.mem.startsWith(u8, arch_flags.archFlagRefusal(&ds, .{ .kv_quant = true, .mtp_max_depth = 6 }).?, "--kv-quant has no effect on deepseek_v41"));
+        try testing.expect(arch_flags.archFlagRefusal(&ds, .{ .mtp_min_depth = 5, .mtp_max_depth = 5 }) == null);
+
+        ds.setOwnConfig(Mod(.dsv41).OwnConfig{ .dspark = .{ .block = 0 } });
+        try testing.expect(arch_flags.archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }) == null);
+    }
+    if (comptime @hasField(Tag, "qwen4")) {
+        var qw = model.ModelConfig{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true } };
+        try testing.expect(arch_flags.archFlagRefusal(&qw, .{ .mtp_min_depth = 8, .mtp_max_depth = 8 }) == null);
+        try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", arch_flags.archFlagRefusal(&qw, .{ .mtp_max_depth = 9 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", arch_flags.archFlagRefusal(&qw, .{ .mtp_min_depth = 9 }).?);
+    }
+    if (comptime @hasField(Tag, "step5")) {
+        var s5 = model.ModelConfig{ .model_type = "step5_vl" };
+        try testing.expect(arch_flags.archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }) == null);
+        s5.setOwnConfig(Mod(.step5).OwnConfig{ .num_nextn_predict_layers = 3 });
+        try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", arch_flags.archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", arch_flags.archFlagRefusal(&s5, .{ .mtp_min_depth = 4 }).?);
+        try testing.expect(arch_flags.archFlagRefusal(&s5, .{ .mtp_min_depth = 1, .mtp_max_depth = 3 }) == null);
+        s5.setOwnConfig(Mod(.step5).OwnConfig{ .num_nextn_predict_layers = 5 });
+        try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's verify window of 3 drafts; use 3 or lower", arch_flags.archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
     }
 }

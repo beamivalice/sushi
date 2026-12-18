@@ -1,14 +1,14 @@
 //! Fixtures and helpers the bill tests share: the served shapes as configs, tier/pin guards, and the pin fixture over all four archs.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
-const arch_registry = @import("../arch/registry.zig");
+const arch_registry = @import("module_root").arch_registry_test;
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 pub const PinCfg = model_mod.ModelConfig;
 const bills_policy = @import("policy.zig");
 const bills_mlx = @import("legacy_mlx.zig");
 const bills_ledger = @import("ledger_plan.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const testing = std.testing;
 
@@ -161,11 +161,7 @@ pub fn mimoV2FlashBillConfig() model_mod.ModelConfig {
 }
 
 pub fn glmAssistantFixture() !model_mod.ModelConfig {
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
-    cfg.dflash.loaded = true;
-    cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    cfg.dflash.capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
-    return cfg;
+    return try model_parse.parseConfigFromJson(std.testing.allocator, arch_config.fixtureConfig("glm5") orelse arch_config.unbuilt_config);
 }
 
 pub const PinFx = struct {
@@ -184,10 +180,12 @@ pub const PinFx = struct {
         errdefer qwen.deinit(a);
         var mimo = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
         errdefer mimo.deinit(a);
-        var glm = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/glm5_config.json"));
+        var glm = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("glm5") orelse arch_config.unbuilt_config);
         errdefer glm.deinit(a);
         var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
-        dsv.dsv41 = try arch_config.releaseOwn("dsv41");
+        if (comptime @hasField(arch_registry.Tag, "dsv41")) {
+            dsv.setOwnConfig(try arch_registry.Mod(.dsv41).releaseOwn());
+        }
         dsv.serve_defaults = arch_config.releaseServeDefaults("dsv41");
         dsv.max_position_embeddings = 1_048_576;
         // Pinned as a load pins them: unpinned, the bills read the live GPU.
@@ -222,7 +220,7 @@ pub const LoadBillFixtures = struct {
         errdefer qwen.deinit(a);
         var mimo = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
         errdefer mimo.deinit(a);
-        return .{ .qwen = qwen, .mimo = mimo, .glm = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/glm5_config.json")) };
+        return .{ .qwen = qwen, .mimo = mimo, .glm = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("glm5") orelse arch_config.unbuilt_config) };
     }
 
     pub fn deinit(self: *LoadBillFixtures) void {
@@ -240,14 +238,14 @@ pub const TierGuard = struct {
 
     pub fn pin(ram: bool, disk: u64) TierGuard {
         const saved: TierGuard = .{
-            .disk_flag = launch_state.prefix_cache_disk_flag,
-            .mem_flag = launch_state.prefix_cache_mem_flag,
+            .disk_flag = launch_state.shared().prefix_cache_disk_flag,
+            .mem_flag = launch_state.shared().prefix_cache_mem_flag,
         };
-        launch_state.prefix_cache_mem_flag = if (ram)
+        launch_state.shared().prefix_cache_mem_flag = if (ram)
             .{ .enabled = true, .bytes = launch_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag }
         else
             .{ .enabled = false, .bytes = 0, .source = .flag };
-        launch_state.prefix_cache_disk_flag = if (disk > 0)
+        launch_state.shared().prefix_cache_disk_flag = if (disk > 0)
             .{ .mode = .cap, .bytes = disk, .source = .flag }
         else
             .{ .mode = .off, .bytes = 0, .source = .flag };
@@ -255,8 +253,8 @@ pub const TierGuard = struct {
     }
 
     pub fn restore(self: TierGuard) void {
-        launch_state.prefix_cache_disk_flag = self.disk_flag;
-        launch_state.prefix_cache_mem_flag = self.mem_flag;
+        launch_state.shared().prefix_cache_disk_flag = self.disk_flag;
+        launch_state.shared().prefix_cache_mem_flag = self.mem_flag;
     }
 };
 
@@ -380,6 +378,8 @@ pub fn pinLoadConfigs(comptime name: []const u8, want: []const u64, comptime run
     var fx = try LoadBillFixtures.init();
     defer fx.deinit();
     var dsv = PinCfg{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
-    dsv.dsv41 = try arch_config.releaseOwn("dsv41");
+    if (comptime @hasField(arch_registry.Tag, "dsv41")) {
+        dsv.setOwnConfig(try arch_registry.Mod(.dsv41).releaseOwn());
+    }
     try pinRows(name, want, null, .{ &fx.qwen, &fx.mimo, &fx.glm, &dsv }, run);
 }

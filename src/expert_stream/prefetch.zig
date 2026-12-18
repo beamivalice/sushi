@@ -7,6 +7,7 @@
 const std = @import("std");
 const io_mod = @import("../expert_io.zig");
 const io_util = @import("../io_util.zig");
+const err_name = @import("../err_name.zig");
 const timeline = @import("../timeline_trace.zig");
 const quant = @import("../expert_quant.zig");
 const expert_drop = @import("../expert_drop.zig");
@@ -41,7 +42,7 @@ pub const AsyncKind = enum { resident, warm_cache };
 pub const AsyncTask = struct {
     thread: std.Thread,
     kind: AsyncKind,
-    err: ?anyerror = null,
+    err: err_name.Result(void) = .of({}),
     handled: bool = false,
     bytes: u64 = 0,
     elapsed_ns: u64 = 0,
@@ -79,7 +80,7 @@ pub const PrefillTask = struct {
     pool: *io_mod.FillPool,
     fds: []const std.c.fd_t,
     plan: ?io_mod.FillPlan = null,
-    err: ?anyerror = null,
+    err: err_name.Result(void) = .of({}),
     elapsed_ns: u64 = 0,
 
     pub const WaitOutcome = struct {
@@ -114,7 +115,7 @@ pub const PrefillTask = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         self.plan = plan;
-        self.err = null;
+        self.err = .of({});
         self.elapsed_ns = 0;
         self.done.store(false, .release);
         self.has_job = true;
@@ -128,7 +129,7 @@ pub const PrefillTask = struct {
         defer self.mu.unlock(io);
         if (!self.done.load(.acquire) or self.plan != null) return false;
         self.plan = plan;
-        self.err = null;
+        self.err = .of({});
         self.elapsed_ns = 0;
         self.done.store(false, .release);
         self.has_job = true;
@@ -147,11 +148,12 @@ pub const PrefillTask = struct {
         var plan = self.plan;
         self.plan = null;
         const fill_err = self.err;
-        self.err = null;
+        self.err = .of({});
         const elapsed = self.elapsed_ns;
         self.mu.unlock(io);
         if (plan) |*p| p.deinit();
-        return .{ .elapsed_ns = elapsed, .err = fill_err, .waited = waited };
+        const err_opt: ?anyerror = if (fill_err.ok) null else if (fill_err.unwrap()) |_| null else |e| e;
+        return .{ .elapsed_ns = elapsed, .err = err_opt, .waited = waited };
     }
 
     pub fn cancel(self: *PrefillTask) void {
@@ -160,7 +162,7 @@ pub const PrefillTask = struct {
         while (!self.done.load(.acquire)) self.cv.wait(io, &self.mu) catch {};
         var plan = self.plan;
         self.plan = null;
-        self.err = null;
+        self.err = .of({});
         self.mu.unlock(io);
         if (plan) |*p| p.deinit();
     }
@@ -180,7 +182,7 @@ pub const PrefillTask = struct {
             const elapsed = clock.lap();
             self.mu.lockUncancelable(io);
             self.elapsed_ns = elapsed;
-            self.err = if (outcome) |_| null else |e| e;
+            self.err = .from(outcome);
             self.done.store(true, .release);
             self.cv.broadcast(io);
         }

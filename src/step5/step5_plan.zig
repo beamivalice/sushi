@@ -7,6 +7,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
+const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const manifest = @import("../pipeline_manifest.zig");
@@ -45,9 +46,9 @@ comptime {
 }
 
 /// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
-/// delegates to shared `arch/sched.streamedRowsCap`.
+/// delegates to shared `arch/sched_types.streamedRowsCap`.
 pub fn streamedRowsCap(experts: usize, top_k: usize, slots: usize, hw_max: usize) usize {
-    return @import("../arch/sched.zig").streamedRowsCap(experts, top_k, slots, hw_max);
+    return @import("../arch/sched_types.zig").streamedRowsCap(experts, top_k, slots, hw_max);
 }
 
 pub fn joinedRows(config: *const @import("../model.zig").ModelConfig) usize {
@@ -84,7 +85,7 @@ pub const Probe = struct {
 
 pub const Key = Probe;
 pub const Encode = struct { tower: *const step5_vision.Tower, max_patches: u64 };
-pub const ArenaHost = plan.arena_host.ArenaHost;
+pub const ArenaHost = plan_host.arena_host.ArenaHost;
 
 pub const Plans = struct {
     gpa: std.mem.Allocator,
@@ -415,7 +416,7 @@ pub fn record(
         const mtp_d = d.num_layers;
         if (verify_max >= 2) {
             var vrows_buf: [5]usize = undefined;
-            for (plan.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
+            for (plan_host.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
                 const n_deep = reach -| vr;
                 try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
                 probes += 1;
@@ -530,18 +531,18 @@ pub fn record(
     return p;
 }
 
-pub const group_probe_bf16_cap: usize = plan.cliffs.bf16_nax_max;
+pub const group_probe_bf16_cap: usize = plan_host.cliffs.bf16_nax_max;
 
 /// Plain joined decode probe widths covering `max_joined_slots`, full `joined`,
 /// the `9..16`-row BF16 NAX arm (`ROWS_NAX_BF16_MAX`), and the `<= 8`-row SIMD arm (`PROJECT_ROWS_MAX`).
 pub fn plainJoinedProbeWidths(joined: usize, max_joined_slots: usize, out: *[4]usize) []usize {
-    return plan.cliffs.plainJoinedArmWidths(joined, max_joined_slots, out);
+    return plan_host.cliffs.plainJoinedArmWidths(joined, max_joined_slots, out);
 }
 
 /// Extra `draftBatch` step widths below `n_use` covering the `9..16`-row BF16 NAX arm (`ROWS_NAX_BF16_MAX`)
 /// and `<= 8`-row SIMD arm (`PROJECT_ROWS_MAX`) when `slots * (n_use + 1)` crosses either cliff.
 pub fn draftBatchClampedWidths(slots: usize, n_use: usize, out: *[2]usize) []usize {
-    return plan.cliffs.draftBatchClampedWidths(slots, n_use, out);
+    return plan_host.cliffs.draftBatchClampedWidths(slots, n_use, out);
 }
 
 pub fn build(m: *Model, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConfig, wide_rows: usize) !*Plans {
@@ -576,7 +577,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
     var widths_buf: [9]usize = undefined;
-    const widths = plan.cliffs.wideCliffWidths(.{
+    const widths = plan_host.cliffs.wideCliffWidths(.{
         .rows = rows,
         .span_lm = span,
         .nax_avail = exl3.kernels.gemmNaxOn(),
@@ -832,7 +833,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     const dry = plan.DryMakesGuard.begin();
     defer dry.end();
 
-    const made0 = core.pipelines;
+    const made0 = core.pipelineCount();
     const t0 = @import("../load_clock.zig").now();
     var passes_ran: usize = 0;
     for (specs) |sp| {
@@ -1073,7 +1074,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         }
     }
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-    log.info("[step5-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelines - made0, specs.len, passes_ran, ms });
+    log.info("[step5-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelineCount() - made0, specs.len, passes_ran, ms });
     return true;
 }
 
@@ -1087,13 +1088,13 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
     const r = m.req();
     const mtp_st = try m.ensureMtpState(r, d.num_layers);
     const p = m.plans orelse return d.draftBlock(m, mtp_st, t1, r.last_hidden, n_draft);
-    const kind = plan.dispatch.execKindFor(.{
+    const kind = plan_host.dispatch.execKindFor(.{
         .rows = 1,
         .max_narrow = 1,
         .kv_matches = std.meta.eql(r.kv, p.kv),
     });
     const at = r.pos;
-    var guard = try plan.dispatch.enterArena(&p.host, kind, 0);
+    var guard = try plan_host.dispatch.enterArena(&p.host, kind, 0);
     defer guard.deinit();
     var drafted = blk: {
         const scope: ?GemmScope = if (kind == .wide) try GemmScope.begin() else null;
@@ -1101,7 +1102,7 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
         break :blk d.draftBlock(m, mtp_st, t1, r.last_hidden, n_draft);
     } catch |e| {
         guard.deinit();
-        if (plan.dispatch.logArenaRefusal("[step5-plan]", n_draft, at, p.region_rows)) return error.WideFull;
+        if (plan_host.dispatch.logArenaRefusal("[step5-plan]", n_draft, at, p.region_rows)) return error.WideFull;
         return e;
     };
     errdefer drafted.deinit();
@@ -1164,13 +1165,13 @@ pub fn runDraftBatch(
         defer scope.end();
         d.draftBatch(m, mtp_states[0..n], t1s, h_targets[0..n], n_use, out_drafts) catch |e| {
             narrow.deinit();
-            if (plan.dispatch.logArenaRefusal("[step5-plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
+            if (plan_host.dispatch.logArenaRefusal("[step5-plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
             return e;
         };
     }
     errdefer for (out_drafts) |*b| b.deinit();
     narrow.finish() catch |e| {
-        if (plan.dispatch.logArenaRefusal("[step5-plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
+        if (plan_host.dispatch.logArenaRefusal("[step5-plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
         return e;
     };
 }
@@ -1184,20 +1185,20 @@ pub fn runSyncCommitted(
 ) !void {
     if (ids.len == 0 or mtp_st.num_layers == 0) return;
     const p = m.plans orelse return mtp_st.syncCommitted(d, m, ids, h_target);
-    const kind = plan.dispatch.execKindFor(.{
+    const kind = plan_host.dispatch.execKindFor(.{
         .rows = ids.len,
         .max_narrow = @intCast(fwd.verify_rows_max),
         .kv_matches = std.meta.eql(mtp_st.kv_cfg, p.kv),
     });
     const at = mtp_st.committed_pos;
-    var guard = try plan.dispatch.enterArena(&p.host, kind, 0);
+    var guard = try plan_host.dispatch.enterArena(&p.host, kind, 0);
     defer guard.deinit();
     {
         const scope: ?GemmScope = if (kind == .wide) try GemmScope.begin() else null;
         defer if (scope) |sc| sc.end();
         mtp_st.syncCommitted(d, m, ids, h_target) catch |e| {
             guard.deinit();
-            if (plan.dispatch.logArenaRefusal("[step5-plan]", ids.len, at, p.region_rows)) return error.WideFull;
+            if (plan_host.dispatch.logArenaRefusal("[step5-plan]", ids.len, at, p.region_rows)) return error.WideFull;
             return e;
         };
     }
@@ -1673,7 +1674,7 @@ test "step5 plan: dry arch warm discovers kernels and joined/grouped pipelines w
     try m.warmAll(4, .dense, null);
     try m.warmJoinedGroups(4, .dense, null);
     try t.expectEqual(dry_before, core.dry_makes);
-    try t.expectEqual(plan.Mode.off, plan.session.mode);
+    try t.expectEqual(plan.Mode.off, plan.current().mode);
     try t.expect(m.last_moe_acc == null);
     try t.expect(try makeWarmPipelines(&m, a, 16, 8));
     try t.expectEqual(dry_before, core.dry_makes);

@@ -2247,7 +2247,7 @@ test "DeepSeek seats: a conversation that only shares a prefix with a parked one
     var want = try SeatTurn.run(&net, &hc, &ra, &a_buf, &.{ 512, 1024 }, &reply, &tokens);
     defer want.deinit(a);
     ra.reset();
-    const rec = &hc.arch.dsv41.recs[0];
+    const rec = &dsv41_prefix.lives(&hc).recs[0];
     try testing.expectEqual(@as(?usize, 1024), rec.pointBelow(len));
 
     // Another conversation under the same first 600 tokens: A's state could serve it to 512, and it is not A's.
@@ -2584,7 +2584,7 @@ test "DeepSeek seats: a short turn restored from a shared SSD system prompt does
             var off: usize = 0;
             const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, s, &prompt_b, false, 0, null, &.{}, 9, false);
             try testing.expectEqual(@as(usize, 512), res.matched);
-            try testing.expectEqual(@as(usize, 512), hc.arch.dsv41.recs[0].base);
+            try testing.expectEqual(@as(usize, 512), dsv41_prefix.lives(&hc).recs[0].base);
             _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, b_full[512..], .last));
             want_tip = try dsv41_prefix.capture(a, net.m, b_full.len);
             try testing.expect(try dsv41_prefix.keepEndPointDsv41(&hc, net.m, b_full.len));
@@ -2593,7 +2593,7 @@ test "DeepSeek seats: a short turn restored from a shared SSD system prompt does
         rb.reset();
     }
     defer want_tip.deinit(a);
-    const rec0 = &hc.arch.dsv41.recs[0];
+    const rec0 = &dsv41_prefix.lives(&hc).recs[0];
     try testing.expectEqual(@as(usize, 512), rec0.base);
     try testing.expectEqual(@as(?usize, null), rec0.pointBelow(turn_len));
     try testing.expect(rec0.unflushed(&hc.disk.?));
@@ -2684,18 +2684,19 @@ test "DeepSeek seats: a cancelled or failed take before publishLive leaves survi
     }
     var slot = scheduler.Slot.initForTest(io, a, &lm);
     slot.bindCtxForTest();
-    slot.request = sched.NativeRequest.of(.dsv41, .{});
+    slot.request = try sched.NativeRequest.create(.dsv41, a, dsv41_model.Request{});
     defer if (slot.request) |*sr| sr.deinit();
-    const rb = slot.request.?.as(.dsv41).?;
+    const rb = slot.request.?.as(.dsv41, dsv41_model.Request).?;
 
     dsv41_prefix.seatRequest(&lm.prefix_cache.?, net.m, rb, &b_buf, false, .{}, 0);
     try testing.expectEqual(@as(?u8, 0), rb.seat);
-    dsv41_sched.parkState(&slot);
+    var slot_view = sched.slotView(&slot, 0);
+    dsv41_sched.parkState(&slot_view);
     rb.reset();
 
     try testing.expectEqual(turn_before, net.m.seats[0].turn);
     try testing.expectEqual(tok_a.len, net.m.seats[0].req.state.?.n);
-    try testing.expect(lm.prefix_cache.?.arch.dsv41.recs[0].ready);
+    try testing.expect(dsv41_prefix.lives(&lm.prefix_cache.?).recs[0].ready);
 }
 
 test "dsv41 snapshotBackoff preserves TP1 default backoff and uses completion_backoff (1) when TP is active" {
@@ -2749,10 +2750,11 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     defer entered.end();
     const m = try dsv41_model_test.tinyModel(fixture, .{ .on_engine = true, .dspark = false }, s);
     defer m.deinit();
+    const arch_sched = @import("../arch/sched.zig");
     var trunk: trunk_mod.Trunk = undefined;
     trunk.arch_state = .{};
-    trunk.arch_state.dsv41.model = m;
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    @import("dsv41_state.zig").of(&trunk).model = m;
+    var cfg: model_mod.ModelConfig = (model_mod.ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } }).withOwnConfig(m.cfg);
     var lm: @import("../model_registry.zig").LoadedModel = undefined;
     lm.config = &cfg;
     lm.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
@@ -2767,9 +2769,10 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     try live.publish(testing.allocator, m, &ids, false, 0, null);
     std.crypto.hash.sha2.Sha256.hash("source", &live.session_tag, .{});
     const Counter = struct {
-        fn acquire(ctx: *anyopaque, n: u64) !void {
+        fn acquire(ctx: *anyopaque, n: u64) @import("../err_name.zig").Result(void) {
             const held: *u64 = @ptrCast(@alignCast(ctx));
             held.* += n;
+            return .of({});
         }
         fn release(ctx: *anyopaque, n: u64) void {
             const held: *u64 = @ptrCast(@alignCast(ctx));
@@ -2779,7 +2782,7 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     var held: u64 = 0;
     const budget: transfer.Budget = .{ .ctx = &held, .acquire = Counter.acquire, .relinquish = Counter.release };
     {
-        const snap = try migration.capture(&lm, testing.allocator, "source", budget);
+        const snap = try migration.capture(arch_sched.loadedView(&lm), testing.allocator, "source", budget);
         defer snap.lease.release();
         defer testing.allocator.free(snap.payload);
         defer testing.allocator.free(snap.ids);
@@ -2788,12 +2791,12 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
         const view = try transfer.decode(wire, cfg.cache_identity.?);
         live.clear(testing.allocator);
         dsv41_model.resetState(m);
-        try migration.attach(&lm, "destination", view, budget, null);
+        try migration.attach(arch_sched.loadedView(&lm), "destination", view, budget, null);
         try testing.expectEqual(ids.len, m.dec_state.?.n);
         try testing.expectEqualSlices(u32, &ids, live.tokens);
         const point = (try live.pick(m, &.{ 1, 2, 1, 3 }, false, 4)) orelse return error.ImportedPrefixMiss;
         try testing.expectEqual(ids.len, live.points.items[point].pos);
-        const again = try migration.capture(&lm, testing.allocator, "destination", budget);
+        const again = try migration.capture(arch_sched.loadedView(&lm), testing.allocator, "destination", budget);
         defer again.lease.release();
         defer testing.allocator.free(again.payload);
         defer testing.allocator.free(again.ids);
@@ -2819,8 +2822,8 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
     try dsv41_model.setSeats(m, 2);
     var trunk: trunk_mod.Trunk = undefined;
     trunk.arch_state = .{};
-    trunk.arch_state.dsv41.model = m;
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    @import("dsv41_state.zig").of(&trunk).model = m;
+    var cfg: model_mod.ModelConfig = (model_mod.ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } }).withOwnConfig(m.cfg);
 
     var sch = scheduler_mod.Scheduler.initForTest(testing.io, testing.allocator);
     sch.registry = try @import("../model_registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
@@ -2879,9 +2882,9 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
     sch.registry.mutex.unlock(testing.io);
 
     const svc = adaptive.service(&rt);
-    try testing.expectEqualDeep(cfg.cache_identity.?, try svc.export_identity.?(svc.ctx));
+    try testing.expectEqualDeep(cfg.cache_identity.?, try svc.export_identity.?(svc.ctx).unwrap());
     for (sessions) |sess| {
-        const snap = try svc.export_session(svc.ctx, testing.allocator, sess.name, 5000);
+        const snap = try svc.export_session(svc.ctx, testing.allocator, sess.name, 5000).unwrap();
         defer {
             snap.lease.release();
             testing.allocator.free(snap.ids);

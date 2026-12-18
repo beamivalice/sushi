@@ -11,6 +11,7 @@ const http_routes = @import("http_routes.zig");
 const ByteBudget = @import("byte_budget.zig").ByteBudget;
 pub const nowMsMonotonic = io_util.nowMsMonotonic;
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 
 pub fn startListener(host: []const u8, port: u16) (error{InvalidHost} || std.Io.net.IpAddress.ListenError)!std.Io.net.Server {
     var addr = try http.bindAddress(host, port);
@@ -228,16 +229,16 @@ pub const SocketWriter = struct {
                 .INTR => continue,
                 .AGAIN => {
                     // The socket's own timeout is one poll slice: the send waits out its limit in slices a shutdown wakes.
-                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                    if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                     const left = deadline - nowMsMonotonic(w.io);
                     if (left <= 0) return error.SendTimedOut;
                     const slice_ms = @min(left, Conn.SHUTDOWN_POLL_MS);
                     const n = std.posix.poll(fds[0..nfds], @intCast(slice_ms)) catch return error.SendTimedOut;
                     if (n > 0) {
-                        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                        if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                         if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
                     }
-                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                    if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                     continue;
                 },
                 .PIPE => return error.BrokenPipe,
@@ -438,7 +439,7 @@ pub const Conn = struct {
     /// waits here, and the shutdown flag is read first: a client that keeps bytes arriving cannot hold the drain, and
     /// an idle one is let go within `SHUTDOWN_POLL_MS`. Bytes the reader already buffered count as readable.
     fn awaitReadable(c: *Conn, limit_ms: ?i64) error{Shutdown}!bool {
-        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+        if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
         if (c.early.len > 0 or c.reader().bufferedLen() > 0) return true;
         const deadline = if (limit_ms) |ms| nowMsMonotonic(c.io) +| ms else null;
         const wake = server_state.shutdownWakeReadFd();
@@ -459,14 +460,14 @@ pub const Conn = struct {
             }
             const n = std.posix.poll(fds[0..nfds], @intCast(slice_ms)) catch return true;
             if (n > 0) {
-                if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                 if (fds[0].revents != 0) return true;
                 if (nfds == 2 and fds[1].revents != 0) {
                     server_state.drainShutdownWakeIfNotRequested();
-                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                    if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                 }
             }
-            if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+            if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
             if (deadline) |d| {
                 const left = d - nowMsMonotonic(c.io);
                 if (left <= 0) return false;
@@ -512,10 +513,10 @@ pub const Conn = struct {
             const nfds: usize = if (wake >= 0) 2 else 1;
             const poll_cap: i64 = if (nfds == 2) std.math.maxInt(i32) else 500;
             var sink: [256]u8 = undefined;
-            while (nowMsMonotonic(c.io) < deadline and !server_state.shutdown_requested.load(.acquire)) {
+            while (nowMsMonotonic(c.io) < deadline and !runtime_state.shared().shutdown_requested.load(.acquire)) {
                 const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, poll_cap))) catch break;
                 if (n == 0) continue;
-                if (server_state.shutdown_requested.load(.acquire)) break;
+                if (runtime_state.shared().shutdown_requested.load(.acquire)) break;
                 if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
                 if (fds[0].revents == 0) continue;
                 // EOF or reset ends the wait; discard any pipelined request bytes.

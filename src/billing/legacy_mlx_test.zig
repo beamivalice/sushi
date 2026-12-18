@@ -1,11 +1,10 @@
 // Unit tests for src/billing/legacy_mlx.zig.
 const std = @import("std");
-const arch_config = @import("../arch/config.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const cooler_side = @import("../cooler_side.zig");
 const model_mod = @import("../model.zig");
 const prefill_plan = @import("../prefill_plan.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const bills_machine = @import("machine.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
@@ -35,9 +34,9 @@ test "the effective context is never 0: a request always runs against a concrete
     try testing.expect(bills_policy.autoContextFrom(0, 131_072, 0) > 0);
     try testing.expect(bills_policy.autoContextFrom(0, 0, 262_144) > 0);
     try testing.expect(bills_policy.autoContextFrom(0, 131_072, 262_144) > 0);
-    const original = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = original;
-    launch_state.server_config.max_context_size = 0;
+    const original = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = original;
+    launch_state.shared().server_config.max_context_size = 0;
     try testing.expectEqual(@as(u32, 4096), getEffectiveContextLength(&model_mod.ModelConfig{ .pinned_context = 4096 }));
 }
 
@@ -232,9 +231,9 @@ test "resolvePrefillChunk: the sizer and the guard bill the chunk that was pinne
         bills_ledger.chunkBoundsOf(&cfg).max_given,
     ));
     // A given max caps the width; the load-time pin still narrows it further.
-    const launch_was = settings_resolve.launch;
-    defer settings_resolve.launch = launch_was;
-    settings_resolve.launch = .{ .prefill_chunk_max = 2048 };
+    const launch_was = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = launch_was;
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 2048 };
     try t.expectEqual(@as(usize, 2048), prefill_plan.effectivePrefillChunk(
         cfg.prefillScoreHeadDim(),
         cfg.num_attention_heads,
@@ -375,9 +374,9 @@ test "bill: a decode step's dense KV rebuild prices every key up to its cap, pas
 }
 
 test "getEffectiveContextLength returns the PINNED value, not a fresh memory reading" {
-    const original = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = original;
-    launch_state.server_config.max_context_size = 0; // auto
+    const original = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = original;
+    launch_state.shared().server_config.max_context_size = 0; // auto
 
     var config = model_mod.ModelConfig{};
     config.max_position_embeddings = 131072;
@@ -393,15 +392,15 @@ test "getEffectiveContextLength returns the PINNED value, not a fresh memory rea
     try testing.expectEqual(@as(u32, 12345), getEffectiveContextLength(&config));
 
     // ...but an explicit --ctx-size still wins.
-    launch_state.server_config.max_context_size = 4096;
+    launch_state.shared().server_config.max_context_size = 4096;
     try testing.expectEqual(@as(u32, 4096), getEffectiveContextLength(&config));
 }
 
 test "getEffectiveContextLength uses ctx_size override" {
-    const original = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = original;
+    const original = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = original;
 
-    launch_state.server_config.max_context_size = 4096;
+    launch_state.shared().server_config.max_context_size = 4096;
     var config = model_mod.ModelConfig{};
     config.max_position_embeddings = 32768;
     try testing.expectEqual(@as(u32, 4096), getEffectiveContextLength(&config));
@@ -445,7 +444,7 @@ test "prefillTransientReserveAtKv uses billUplift16ths (16/16 on Cooler, no phan
     try testing.expectEqual(@as(u64, 20), bills_policy.billUplift16ths(&base_cfg, 512));
     const mlx_res = prefillTransientReserveAtKv(&base_cfg, 8, 512, 512);
     const mlx_extra = forwardWidthBytes(&base_cfg, 8, 512, 512, false) +
-        bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
+        bills_machine.cadenceInflightBytes(bills_machine.shared().mlx_mb_per_buffer);
     const base_16 = prefillMemoryNeeded(
         512,
         base_cfg.num_attention_heads,
@@ -485,15 +484,15 @@ test "prefillTransientReserveAtKv uses billUplift16ths (16/16 on Cooler, no phan
     const registry = @import("../arch/registry.zig");
     var checked_cooler = false;
     inline for (comptime std.meta.tags(registry.Tag)) |tag| {
-        if (comptime arch_config.cooler(tag)) |c| {
-            if (comptime c.opt_out == null) {
+        if (comptime @hasDecl(registry.Mod(tag), "cooler")) {
+            if (true) {
                 var cooler_cfg = base_cfg;
                 cooler_cfg.model_type = registry.Mod(tag).config_types[0];
                 try testing.expect(cooler_side.onEngine(&cooler_cfg));
                 try testing.expectEqual(@as(u64, 16), bills_policy.billUplift16ths(&cooler_cfg, 512));
                 const credit: u64 = if (bills_policy.billingOf(&cooler_cfg).transient_reserve_credit) |f| (f(&cooler_cfg, 512) orelse 0) else 0;
                 const extra = (forwardWidthBytes(&cooler_cfg, 8, 512, 512, false) -| credit) +
-                    bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
+                    bills_machine.cadenceInflightBytes(bills_machine.shared().mlx_mb_per_buffer);
                 const want_16 = prefillMemoryNeeded(
                     512,
                     cooler_cfg.num_attention_heads,

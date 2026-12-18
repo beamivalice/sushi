@@ -1150,13 +1150,13 @@ test "KVCache.growToReservation: the attention reads the same rows, and the deco
                 const w: c_int = if (at == 0) 16 else 1;
                 const step = try sliceAttentionSeq(s, rows, at, at + w);
                 defer _ = mlx.mlx_array_free(step);
-                const g0 = KVCache.kv_cap_buf_grows;
+                const g0 = KVCache.kvCapBufGrows().*;
                 var ev = try eager.update(0, step, step, s, 0);
                 defer ev.deinit();
-                try testing.expectEqual(g0, KVCache.kv_cap_buf_grows);
+                try testing.expectEqual(g0, KVCache.kvCapBufGrows().*);
                 var lv = try lazy.update(0, step, step, s, 0);
                 defer lv.deinit();
-                lazy_grows += KVCache.kv_cap_buf_grows - g0;
+                lazy_grows += KVCache.kvCapBufGrows().* - g0;
                 try qkvExpectBitsEqual(s, ev.k, lv.k);
                 try qkvExpectBitsEqual(s, ev.v, lv.v);
                 at += w;
@@ -2891,7 +2891,7 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
 
 test "KVCache: restore and restoreRing refuse mismatched quantization configs" {
     try mlx.requireGpu();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var q8 = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.affine(8));
@@ -2920,7 +2920,7 @@ test "KVCache: restore and restoreRing refuse mismatched quantization configs" {
 
 test "KVCache: truncate clamps to stored rows and dense V preserves its own dtype" {
     try mlx.requireGpu();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
@@ -2949,7 +2949,7 @@ test "KVCache: truncate clamps to stored rows and dense V preserves its own dtyp
 }
 
 test "KVCache: truncate clamps to step on 0-layer and arch-owned uninitialized caches" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 0-layer cache (e.g. mtpRoundFinish unit tests).
@@ -2975,7 +2975,7 @@ test "KVCache: truncate clamps to step on 0-layer and arch-owned uninitialized c
 
 test "R2P-06: handOffRingViews and appendAffineBatched enforce max_seq on denseView after ring compaction" {
     try mlx.requireGpu();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const window: u32 = 8;

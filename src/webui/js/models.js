@@ -46,7 +46,7 @@
       id: "runtime",
       legacyGroup: null,
       title: "Capabilities & Engine",
-      quick: ["vision", "ds41_cooler", "qwen_cooler"],
+      quick: ["vision"],
       tuning: [],
     },
   ];
@@ -89,7 +89,7 @@
   }
 
   // Matches `src/cli_flags.zig` launch-lock flag spellings ("off", "on", "--no-*", "--loop", "--loop off",
-  // "--loop <dir>", "--loop-depth N", "--ds41-mlx-engine", "--qwen-mlx-engine").
+  // "--loop <dir>", "--loop-depth N").
   function isOffFlag(flag) {
     const s = String(flag ?? "").trim().toLowerCase();
     return s === "off"
@@ -97,8 +97,6 @@
       || s === "0"
       || s === "--loop off"
       || s === "--loop-depth 1"
-      || s === "--ds41-mlx-engine"
-      || s === "--qwen-mlx-engine"
       || /^--no-/.test(s);
   }
 
@@ -415,11 +413,6 @@
         const on = effectiveBool(m, "vision", draft, m.defaults?.vision !== false);
         parts.push(`Vision: ${on ? "On" : "Off"}`);
       }
-      const coolerKey = ctx.specMap.has("ds41_cooler") ? "ds41_cooler" : ctx.specMap.has("qwen_cooler") ? "qwen_cooler" : null;
-      if (coolerKey) {
-        const on = effectiveBool(m, coolerKey, draft, true);
-        parts.push(`Engine: ${on ? "Sushi Cooler" : "MLX fallback"}`);
-      }
       return parts.join(" · ") || "Capabilities";
     }
     return "";
@@ -490,8 +483,7 @@
           loopOn || loopMeta?.update_available || activeDl || !loopMeta?.baked_available || customizedCount > 0 || dirtyCount > 0 || invalidCount > 0 || refusedCount > 0 || lockedCount > 0
         );
       } else if (def.id === "runtime") {
-        const hasCooler = specMap.has("ds41_cooler") || specMap.has("qwen_cooler");
-        defaultOpen = Boolean(hasCooler || customizedCount > 0 || dirtyCount > 0 || invalidCount > 0 || refusedCount > 0 || lockedCount > 0);
+        defaultOpen = Boolean(customizedCount > 0 || dirtyCount > 0 || invalidCount > 0 || refusedCount > 0 || lockedCount > 0);
       }
 
       const liveTag = def.id === "prompt-cache" && canLiveResizeDiskCache(m) ? "SSD live resize" : null;

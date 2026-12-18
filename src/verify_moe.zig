@@ -1,7 +1,9 @@
 const mlx_util = @import("mlx_util.zig");
+const shared_msl = @import("kernels/shared_msl.zig");
 const trunk = @import("trunk.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mtp_mod = @import("mtp.zig");
 const mlx = @import("mlx.zig");
 const kv_quant = @import("kv_quant.zig");
@@ -51,69 +53,24 @@ pub fn prefillDqGemmTakes(rows: usize, bits: u32) bool {
 }
 
 /// Test seam: forces the route on/off without the environment.
-pub var prefill_dq_gemm_override: ?bool = null;
+pub const SharedState = struct {
+    prefill_dq_gemm_override: ?bool = null,
+    group_rows: usize = 1,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "verify_moe_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn prefillDqGemmEnabled() bool {
-    return prefill_dq_gemm_override orelse true;
+    return shared().prefill_dq_gemm_override orelse true;
 }
 
 /// Test seam: engagement is counted, never inferred from output equality.
 pub var prefill_dq_gemm_engaged: u64 = 0;
 
 // Preserve MLX's affine qmv K reduction while sharing each packed word across a pair.
-pub const VERIFY_EXPERT_REUSE_SOURCE =
-    \\auto lane = thread_index_in_simdgroup;
-    \\auto sg = simdgroup_index_in_threadgroup;
-    \\auto tg = threadgroup_position_in_grid;
-    \\uint row = tg.z;
-    \\uint eid = ids[row];
-    \\uint first = row;
-    \\while (first > 0 && ids[first - 1] == eid) --first;
-    \\if ((row - first) % 2 != 0) return;
-    \\bool pair = row + 1 < uint(ids_shape[0]) && ids[row + 1] == eid;
-    \\uint out_row = tg.y * 8 + sg * 4;
-    \\float2 result[4] = {float2(0), float2(0), float2(0), float2(0)};
-    \\constexpr uint VPT = 8;
-    \\for (uint k = 0; k < K; k += VPT * 32) {
-    \\  uint offset = k + lane * VPT;
-    \\  if (offset >= K) continue;
-    \\  float2 xt[VPT];
-    \\  float2 sum = float2(0);
-    \\  for (uint i = 0; i < VPT; i += 4) {
-    \\    size_t p = size_t(row) * K + offset + i;
-    \\    T a0 = x[p], a1 = x[p+1], a2 = x[p+2], a3 = x[p+3];
-    \\    T b0 = T(0), b1 = T(0), b2 = T(0), b3 = T(0);
-    \\    if (pair) { b0 = x[p+K]; b1 = x[p+K+1]; b2 = x[p+K+2]; b3 = x[p+K+3]; }
-    \\    sum.x += a0 + a1 + a2 + a3;
-    \\    sum.y += b0 + b1 + b2 + b3;
-    \\    xt[i] = float2(float(a0), float(b0));
-    \\    xt[i+1] = float2(float(a1), float(b1)) / 16.0f;
-    \\    xt[i+2] = float2(float(a2), float(b2)) / 256.0f;
-    \\    xt[i+3] = float2(float(a3), float(b3)) / 4096.0f;
-    \\  }
-    \\  for (uint r = 0; r < 4; ++r) {
-    \\    size_t wr = size_t(eid) * N + out_row + r;
-    \\    uint packed[VPT/8];
-    \\    for (uint i = 0; i < VPT/8; ++i) packed[i] = w[wr * (K/8) + offset/8 + i];
-    \\    float scale = float(sc[wr * (K/64) + offset/64]);
-    \\    float bias = float(bi[wr * (K/64) + offset/64]);
-    \\    float2 accum = float2(0);
-    \\    for (uint i = 0; i < VPT/4; ++i) {
-    \\      uint ws = (packed[i/2] >> (16*(i%2))) & 65535;
-    \\      accum += (xt[4*i] * float(ws & 0x000f) + xt[4*i+1] * float(ws & 0x00f0) + xt[4*i+2] * float(ws & 0x0f00) + xt[4*i+3] * float(ws & 0xf000));
-    \\    }
-    \\    result[r] += scale * accum + sum * bias;
-    \\  }
-    \\}
-    \\for (uint r = 0; r < 4; ++r) {
-    \\  float a = simd_sum(result[r].x);
-    \\  float b = simd_sum(result[r].y);
-    \\  if (lane == 0) {
-    \\    y[size_t(row) * N + out_row + r] = T(a);
-    \\    if (pair) y[size_t(row+1) * N + out_row + r] = T(b);
-    \\  }
-    \\}
-;
+pub const VERIFY_EXPERT_REUSE_SOURCE = shared_msl.verify_moe.VERIFY_EXPERT_REUSE_SOURCE;
 
 var verify_expert_reuse_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -176,24 +133,7 @@ pub fn verifyExpertReuse(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, 
 }
 
 // Match the eight bf16 partial sums used by MLX col_reduce_small for top-10.
-pub const VERIFY_EXPERT_REDUCE_SOURCE =
-    \\uint p = thread_position_in_grid.x;
-    \\uint row = p / 2560;
-    \\uint col = p % 2560;
-    \\T partial[8];
-    \\#pragma unroll
-    \\for (uint i = 0; i < 8; ++i) partial[i] = T(0);
-    \\#pragma unroll
-    \\for (uint e = 0; e < 10; ++e) {
-    \\  uint at = row * 10 + e;
-    \\  T product = down[size_t(inverse[at]) * 2560 + col] * scores[at];
-    \\  partial[e % 8] = product + partial[e % 8];
-    \\}
-    \\T total = partial[0];
-    \\#pragma unroll
-    \\for (uint i = 1; i < 8; ++i) total = partial[i] + total;
-    \\y[p] = total;
-;
+pub const VERIFY_EXPERT_REDUCE_SOURCE = shared_msl.verify_moe.VERIFY_EXPERT_REDUCE_SOURCE;
 var verify_expert_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var verify_expert_reduce_cfgs = QsaCfgCache(c_int, 1){};
 
@@ -244,155 +184,7 @@ pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.m
 }
 
 // MLX affine qmv-fast reduction, with one 3-bit weight read serving RPT in {2, 4} rows.
-pub const MTP_COARSE_PAIRS_SOURCE =
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\auto tg = threadgroup_position_in_grid;
-    \\int K = int(K_size), N = int(N_size);
-    \\uint nrows = uint(x_shape[0]);
-    \\uint out_row = tg.y * 8 + sg * 4;
-    \\const device uint8_t* w8 = (const device uint8_t*)w;
-    \\const bool x_aligned = (ulong(x) & 7u) == 0u;
-    \\if (RPT == 2) {
-    \\  uint row = tg.z * 2;
-    \\  bool v1 = row + 1 < nrows;
-    \\  float2 result[4] = {float2(0), float2(0), float2(0), float2(0)};
-    \\  for (int k = 0; k < K; k += 512) {
-    \\    float2 xt[16];
-    \\    float2 sum = float2(0);
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint i = 0; i < 16; i += 8) {
-    \\      size_t at = size_t(row) * size_t(K) + k + lane * 16 + i;
-    \\      const device T* p0 = x + at;
-    \\      const device T* p1 = p0 + (v1 ? size_t(K) : 0);
-    \\      const vec<T, 4> a0 = x_aligned ? *(const device vec<T, 4>*)(p0) : vec<T, 4>(p0[0], p0[1], p0[2], p0[3]);
-    \\      const vec<T, 4> a1 = x_aligned ? *(const device vec<T, 4>*)(p0 + 4) : vec<T, 4>(p0[4], p0[5], p0[6], p0[7]);
-    \\      const vec<T, 4> b0 = x_aligned ? *(const device vec<T, 4>*)(p1) : vec<T, 4>(p1[0], p1[1], p1[2], p1[3]);
-    \\      const vec<T, 4> b1 = x_aligned ? *(const device vec<T, 4>*)(p1 + 4) : vec<T, 4>(p1[4], p1[5], p1[6], p1[7]);
-    \\      sum.x += a0[0] + a0[1] + a0[2] + a0[3] + a1[0] + a1[1] + a1[2] + a1[3];
-    \\      sum.y += b0[0] + b0[1] + b0[2] + b0[3] + b1[0] + b1[1] + b1[2] + b1[3];
-    \\      xt[i]     = float2(float(a0[0]), float(b0[0]));
-    \\      xt[i + 1] = float2(float(a0[1]), float(b0[1])) / 8.0f;
-    \\      xt[i + 2] = float2(float(a0[2]), float(b0[2])) / 64.0f;
-    \\      xt[i + 3] = float2(float(a0[3]), float(b0[3])) / 2.0f;
-    \\      xt[i + 4] = float2(float(a1[0]), float(b1[0])) / 16.0f;
-    \\      xt[i + 5] = float2(float(a1[1]), float(b1[1])) / 128.0f;
-    \\      xt[i + 6] = float2(float(a1[2]), float(b1[2])) / 4.0f;
-    \\      xt[i + 7] = float2(float(a1[3]), float(b1[3])) / 32.0f;
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint r = 0; r < 4; ++r) {
-    \\      const device uint16_t* w16p = (const device uint16_t*)(w8 + size_t(out_row + r) * size_t((K / 8) * 3) + (k / 8) * 3 + lane * 6);
-    \\      const uint w0 = w16p[0], w1 = w16p[1], w2 = w16p[2];
-    \\      const uint wb[6] = { w0 & 0xffu, w0 >> 8, w1 & 0xffu, w1 >> 8, w2 & 0xffu, w2 >> 8 };
-    \\      float scale = float(sc[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
-    \\      float bias = float(bi[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
-    \\      float2 accum = float2(0);
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint i = 0; i < 2; ++i) {
-    \\        uint a = wb[3 * i], b = wb[3 * i + 1], c = wb[3 * i + 2];
-    \\        accum += float(a & 0x07u) * xt[8 * i];
-    \\        accum += float(a & 0x38u) * xt[8 * i + 1];
-    \\        accum += float(a & 0xc0u) * xt[8 * i + 2];
-    \\        accum += float(b & 0x01u) * (xt[8 * i + 2] * 256.0f);
-    \\        accum += float(b & 0x0eu) * xt[8 * i + 3];
-    \\        accum += float(b & 0x70u) * xt[8 * i + 4];
-    \\        accum += float(b & 0x80u) * xt[8 * i + 5];
-    \\        accum += float(c & 0x03u) * (xt[8 * i + 5] * 256.0f);
-    \\        accum += float(c & 0x1cu) * xt[8 * i + 6];
-    \\        accum += float(c & 0xe0u) * xt[8 * i + 7];
-    \\      }
-    \\      result[r] += scale * accum + sum * bias;
-    \\    }
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint r = 0; r < 4; ++r) {
-    \\    float a = simd_sum(result[r].x);
-    \\    float b = simd_sum(result[r].y);
-    \\    if (lane == 0) {
-    \\      y[size_t(row) * size_t(N) + out_row + r] = T(a);
-    \\      if (v1) y[size_t(row + 1) * size_t(N) + out_row + r] = T(b);
-    \\    }
-    \\  }
-    \\} else {
-    \\  uint row = tg.z * 4;
-    \\  bool v1 = row + 1 < nrows;
-    \\  bool v2 = row + 2 < nrows;
-    \\  bool v3 = row + 3 < nrows;
-    \\  float4 result[4] = {float4(0), float4(0), float4(0), float4(0)};
-    \\  for (int k = 0; k < K; k += 512) {
-    \\    vec<T, 4> x_raw[4][4];
-    \\    float4 sum = float4(0);
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint i = 0; i < 2; ++i) {
-    \\      size_t at = size_t(row) * size_t(K) + k + lane * 16 + i * 8;
-    \\      const device T* p0 = x + at;
-    \\      const device T* p1 = p0 + (v1 ? size_t(K) : 0);
-    \\      const device T* p2 = p0 + (v2 ? size_t(2) * size_t(K) : 0);
-    \\      const device T* p3 = p0 + (v3 ? size_t(3) * size_t(K) : 0);
-    \\      const vec<T, 4> a0 = x_aligned ? *(const device vec<T, 4>*)(p0) : vec<T, 4>(p0[0], p0[1], p0[2], p0[3]);
-    \\      const vec<T, 4> a1 = x_aligned ? *(const device vec<T, 4>*)(p0 + 4) : vec<T, 4>(p0[4], p0[5], p0[6], p0[7]);
-    \\      const vec<T, 4> b0 = x_aligned ? *(const device vec<T, 4>*)(p1) : vec<T, 4>(p1[0], p1[1], p1[2], p1[3]);
-    \\      const vec<T, 4> b1 = x_aligned ? *(const device vec<T, 4>*)(p1 + 4) : vec<T, 4>(p1[4], p1[5], p1[6], p1[7]);
-    \\      const vec<T, 4> c0 = x_aligned ? *(const device vec<T, 4>*)(p2) : vec<T, 4>(p2[0], p2[1], p2[2], p2[3]);
-    \\      const vec<T, 4> c1 = x_aligned ? *(const device vec<T, 4>*)(p2 + 4) : vec<T, 4>(p2[4], p2[5], p2[6], p2[7]);
-    \\      const vec<T, 4> d0 = x_aligned ? *(const device vec<T, 4>*)(p3) : vec<T, 4>(p3[0], p3[1], p3[2], p3[3]);
-    \\      const vec<T, 4> d1 = x_aligned ? *(const device vec<T, 4>*)(p3 + 4) : vec<T, 4>(p3[4], p3[5], p3[6], p3[7]);
-    \\      sum.x += a0[0] + a0[1] + a0[2] + a0[3] + a1[0] + a1[1] + a1[2] + a1[3];
-    \\      sum.y += b0[0] + b0[1] + b0[2] + b0[3] + b1[0] + b1[1] + b1[2] + b1[3];
-    \\      sum.z += c0[0] + c0[1] + c0[2] + c0[3] + c1[0] + c1[1] + c1[2] + c1[3];
-    \\      sum.w += d0[0] + d0[1] + d0[2] + d0[3] + d1[0] + d1[1] + d1[2] + d1[3];
-    \\      x_raw[0][2 * i] = a0; x_raw[0][2 * i + 1] = a1;
-    \\      x_raw[1][2 * i] = b0; x_raw[1][2 * i + 1] = b1;
-    \\      x_raw[2][2 * i] = c0; x_raw[2][2 * i + 1] = c1;
-    \\      x_raw[3][2 * i] = d0; x_raw[3][2 * i + 1] = d1;
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint r = 0; r < 4; ++r) {
-    \\      const device uint16_t* w16p = (const device uint16_t*)(w8 + size_t(out_row + r) * size_t((K / 8) * 3) + (k / 8) * 3 + lane * 6);
-    \\      const uint w0 = w16p[0], w1 = w16p[1], w2 = w16p[2];
-    \\      const uint wb[6] = { w0 & 0xffu, w0 >> 8, w1 & 0xffu, w1 >> 8, w2 & 0xffu, w2 >> 8 };
-    \\      float scale = float(sc[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
-    \\      float bias = float(bi[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
-    \\      float4 accum = float4(0);
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint i = 0; i < 2; ++i) {
-    \\        const uint a = wb[3 * i], b = wb[3 * i + 1], c = wb[3 * i + 2];
-    \\        const vec<T, 4> a0 = x_raw[0][2 * i], a1 = x_raw[0][2 * i + 1];
-    \\        const vec<T, 4> b0 = x_raw[1][2 * i], b1 = x_raw[1][2 * i + 1];
-    \\        const vec<T, 4> c0 = x_raw[2][2 * i], c1 = x_raw[2][2 * i + 1];
-    \\        const vec<T, 4> d0 = x_raw[3][2 * i], d1 = x_raw[3][2 * i + 1];
-    \\        const float4 t2 = float4(float(a0[2]), float(b0[2]), float(c0[2]), float(d0[2])) / 64.0f;
-    \\        const float4 t5 = float4(float(a1[1]), float(b1[1]), float(c1[1]), float(d1[1])) / 128.0f;
-    \\        accum += float(a & 0x07u) * float4(float(a0[0]), float(b0[0]), float(c0[0]), float(d0[0]));
-    \\        accum += float(a & 0x38u) * (float4(float(a0[1]), float(b0[1]), float(c0[1]), float(d0[1])) / 8.0f);
-    \\        accum += float(a & 0xc0u) * t2;
-    \\        accum += float(b & 0x01u) * (t2 * 256.0f);
-    \\        accum += float(b & 0x0eu) * (float4(float(a0[3]), float(b0[3]), float(c0[3]), float(d0[3])) / 2.0f);
-    \\        accum += float(b & 0x70u) * (float4(float(a1[0]), float(b1[0]), float(c1[0]), float(d1[0])) / 16.0f);
-    \\        accum += float(b & 0x80u) * t5;
-    \\        accum += float(c & 0x03u) * (t5 * 256.0f);
-    \\        accum += float(c & 0x1cu) * (float4(float(a1[2]), float(b1[2]), float(c1[2]), float(d1[2])) / 4.0f);
-    \\        accum += float(c & 0xe0u) * (float4(float(a1[3]), float(b1[3]), float(c1[3]), float(d1[3])) / 32.0f);
-    \\      }
-    \\      result[r] += scale * accum + sum * bias;
-    \\    }
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint r = 0; r < 4; ++r) {
-    \\    float a = simd_sum(result[r].x);
-    \\    float b = simd_sum(result[r].y);
-    \\    float c = simd_sum(result[r].z);
-    \\    float d = simd_sum(result[r].w);
-    \\    if (lane == 0) {
-    \\      y[size_t(row) * size_t(N) + out_row + r] = T(a);
-    \\      if (v1) y[size_t(row + 1) * size_t(N) + out_row + r] = T(b);
-    \\      if (v2) y[size_t(row + 2) * size_t(N) + out_row + r] = T(c);
-    \\      if (v3) y[size_t(row + 3) * size_t(N) + out_row + r] = T(d);
-    \\    }
-    \\  }
-    \\}
-;
+pub const MTP_COARSE_PAIRS_SOURCE = shared_msl.verify_moe.MTP_COARSE_PAIRS_SOURCE;
 var mtp_coarse_pairs_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mtp_coarse_pairs_cfgs = QsaCfgCache(c_int, 1){};
 
@@ -452,24 +244,7 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
 }
 
 // Preserve input order on ties so routing and the inverse permutation stay stable.
-pub const VERIFY_ROUTE_PACK_SOURCE =
-    \\threadgroup uint values[320];
-    \\const uint n = uint(ids_shape[0]);
-    \\const uint lane = thread_index_in_threadgroup;
-    \\for (uint i = lane; i < n; i += 128) values[i] = ids[i];
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for (uint i = lane; i < n; i += 128) {
-    \\  const uint key = values[i];
-    \\  uint rank = 0;
-    \\  for (uint j = 0; j < n; ++j) {
-    \\    const uint other = values[j];
-    \\    rank += uint(other < key || (other == key && j < i));
-    \\  }
-    \\  inverse[i] = rank;
-    \\  sorted[rank] = key;
-    \\  lhs[rank] = i / 10;
-    \\}
-;
+pub const VERIFY_ROUTE_PACK_SOURCE = shared_msl.verify_moe.VERIFY_ROUTE_PACK_SOURCE;
 var verify_route_pack_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var verify_route_pack_configs = QsaCfgCache(c_int, 1){};
 const VerifyRoutePack = struct {
@@ -538,11 +313,8 @@ pub fn verifyIndexedExpertInput(s: mlx.mlx_stream, x: mlx.mlx_array, lhs: mlx.ml
     return view;
 }
 
-/// The rows of the joined group the inference thread is running: 1 outside one.
-pub var group_rows: usize = 1;
-
 pub fn verifySharedHardware() bool {
-    return verifySharedOn(device.current(), group_rows);
+    return verifySharedOn(device.current(), shared().group_rows);
 }
 
 /// Pure-SIMD fused verify/joined kernels serve every Apple GPU; on dual-die Ultra chips (`class == .d`),
@@ -636,7 +408,7 @@ fn qmatmulBitsImpl(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     // affine. Checked BEFORE the legacy null-bias heuristic below, which
     // would misroute e.g. an mxfp4 weight to mxfp8.
     if (mode != .affine) {
-        if (mode == .mxfp8 and !@import("fp8_block.zig").reference_route) {
+        if (mode == .mxfp8 and !@import("fp8_block.zig").shared().reference_route) {
             if (try @import("fp8_int8_nax.zig").matmulMxfp8(s, x, w, sc)) |out| return out;
         }
         var result = mlx.mlx_array_new();
@@ -673,7 +445,7 @@ fn qmatmulBitsImpl(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
             break :blk 32;
         } else 32;
 
-        if (mxfp_gs == 32 and !@import("fp8_block.zig").reference_route) {
+        if (mxfp_gs == 32 and !@import("fp8_block.zig").shared().reference_route) {
             if (try @import("fp8_int8_nax.zig").matmulMxfp8(s, x, w, sc)) |out| return out;
         }
         const null_bi = mlx.mlx_array{ .ctx = null };
@@ -1225,18 +997,18 @@ test "qmatmulBits: prefill-width affine calls take the dequant+GEMM route (engag
     const on: usize = @intCast(M * N);
 
     // Stock qmm (both routes forced off).
-    const int8_was = affine_int8_nax.override;
-    affine_int8_nax.override = false;
-    defer affine_int8_nax.override = int8_was;
-    prefill_dq_gemm_override = false;
+    const int8_was = affine_int8_nax.shared().override;
+    affine_int8_nax.shared().override = false;
+    defer affine_int8_nax.shared().override = int8_was;
+    shared().prefill_dq_gemm_override = false;
     const stock = try qmatmulBits(x, wq, wsc, wbi, 4, 64, .affine, s);
     defer _ = mlx.mlx_array_free(stock);
     const stock_f = try evalToF32(al, stock, on, s);
     defer al.free(stock_f);
 
     // Routed (default on): engagement must be COUNTED.
-    prefill_dq_gemm_override = true;
-    defer prefill_dq_gemm_override = null;
+    shared().prefill_dq_gemm_override = true;
+    defer shared().prefill_dq_gemm_override = null;
     const before = prefill_dq_gemm_engaged;
     const routed = try qmatmulBits(x, wq, wsc, wbi, 4, 64, .affine, s);
     defer _ = mlx.mlx_array_free(routed);
@@ -1319,12 +1091,12 @@ test "qmatmulBits: INT8 NAX affine prefill bypasses dequant+GEMM on M5" {
             try mlx.check(mlx.mlx_vector_array_get(&wsc, triple, 1));
             try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
 
-            const int8_before = affine_int8_nax.engaged;
+            const int8_before = affine_int8_nax.shared().engaged;
             const dq_before = prefill_dq_gemm_engaged;
             const out = try qmatmulBits(x, wq, wsc, wbi, bits, gs, .affine, s);
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
-            try testing.expectEqual(int8_before + 1, affine_int8_nax.engaged);
+            try testing.expectEqual(int8_before + 1, affine_int8_nax.shared().engaged);
             try testing.expectEqual(dq_before, prefill_dq_gemm_engaged);
         }
     }
@@ -1374,7 +1146,7 @@ test "verify expert reuse preserves stock gather reductions" {
                 defer _ = mlx.mlx_array_free(ids);
             if (count == 20 and pattern == 0) {
                 try testing.expect((try verifyExpertReuse(s, x, w, sc, .{}, ids)) == null);
-                const cpu = mlx.mlx_default_cpu_stream_new();
+                const cpu = mlx.engine.stream();
                 defer _ = mlx.mlx_stream_free(cpu);
                 try testing.expect((try verifyExpertReuse(cpu, x, w, sc, bi, ids)) == null);
                 var x32 = mlx.mlx_array_new();
@@ -1428,7 +1200,7 @@ test "verify expert reduction preserves unsort multiply and sum" {
         defer _ = mlx.mlx_array_free(inverse);
         if (tokens == 4) {
             try testing.expect((try verifyExpertReduce(s, down, inverse, .{})) == null);
-            const cpu = mlx.mlx_default_cpu_stream_new();
+            const cpu = mlx.engine.stream();
             defer _ = mlx.mlx_stream_free(cpu);
             try testing.expect((try verifyExpertReduce(cpu, down, inverse, scores)) == null);
             var down32 = mlx.mlx_array_new();
@@ -1465,7 +1237,7 @@ test "verify route packing preserves stable order and row indices" {
             };
             const input = mlx.mlx_array_new_data(&ids, &.{count}, 1, .uint32);
             defer _ = mlx.mlx_array_free(input);
-            const cpu = mlx.mlx_default_cpu_stream_new();
+            const cpu = mlx.engine.stream();
             defer _ = mlx.mlx_stream_free(cpu);
             try testing.expect((try verifyRoutePack(cpu, input, 10)) == null);
             try testing.expect((try verifyRoutePack(s, input, 8)) == null);
@@ -1553,7 +1325,7 @@ test "verify indexed expert inputs preserve projections without activation copie
         defer _ = mlx.mlx_array_free(sparse_view);
         try testing.expect((try verifyIndexedExpertInput(s, x, lhs, 0)) == null);
         if (tokens == 4) {
-            const cpu = mlx.mlx_default_cpu_stream_new();
+            const cpu = mlx.engine.stream();
             defer _ = mlx.mlx_stream_free(cpu);
             try testing.expect((try verifyIndexedExpertInput(cpu, x, lhs, 64)) == null);
             var x32 = mlx.mlx_array_new();
@@ -1592,7 +1364,7 @@ test "MTP coarse pairs preserve row-kernel logits (MTP_LMHEAD_TEST_FILE)" {
         if (rows == 4) {
             try testing.expect((try mtpCoarsePairs(s, x, coarse.w, coarse.s, .{}, 3, 64)) == null);
             try testing.expect((try mtpCoarsePairs(s, x, coarse.w, coarse.s, coarse.b, 2, 64)) == null);
-            const cpu = mlx.mlx_default_cpu_stream_new();
+            const cpu = mlx.engine.stream();
             defer _ = mlx.mlx_stream_free(cpu);
             try testing.expect((try mtpCoarsePairs(cpu, x, coarse.w, coarse.s, coarse.b, 3, 64)) == null);
             var wide = mlx.mlx_array_new();
@@ -1863,9 +1635,9 @@ test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 ro
     try testing.expect((try decodeRowsProjection(s, x65, w, sc, bi, &w65)) == null);
 
     // verifyJoinedProjection (.gdn: K=2560, N=48) on Cooler accepts 48 and 64 total rows and declines 65.
-    const prev_group_rows = group_rows;
-    group_rows = 16;
-    defer group_rows = prev_group_rows;
+    const prev_group_rows = shared().group_rows;
+    shared().group_rows = 16;
+    defer shared().group_rows = prev_group_rows;
     if (verifySharedHardware() and !mixedPlainEnabled(8, 64, 48)) {
         const gk: c_int = 2560;
         const gn: c_int = 48;
@@ -2024,19 +1796,19 @@ test "verify_moe: uncovered and narrow standalone prefillAffine falls back clean
         try mlx.check(mlx.mlx_array_eval(gt));
         const gtd = mlx.mlx_array_data_float32(gt) orelse return error.InvalidDtype;
 
-        prefill_dq_gemm_override = false;
-        defer prefill_dq_gemm_override = null;
+        shared().prefill_dq_gemm_override = false;
+        defer shared().prefill_dq_gemm_override = null;
         const stock = try qmatmulBits(x, wq, wsc, wbi, c.bits, c.gs, .affine, s);
         defer _ = mlx.mlx_array_free(stock);
         const stock_f = try evalToF32(al, stock, on, s);
         defer al.free(stock_f);
 
-        prefill_dq_gemm_override = true;
-        const int8_before = affine_int8_nax.engaged;
+        shared().prefill_dq_gemm_override = true;
+        const int8_before = affine_int8_nax.shared().engaged;
         const dq_before = prefill_dq_gemm_engaged;
         const routed = try qmatmulBits(x, wq, wsc, wbi, c.bits, c.gs, .affine, s);
         defer _ = mlx.mlx_array_free(routed);
-        try testing.expectEqual(int8_before, affine_int8_nax.engaged);
+        try testing.expectEqual(int8_before, affine_int8_nax.shared().engaged);
         try testing.expectEqual(dq_before + 1, prefill_dq_gemm_engaged);
         const routed_f = try evalToF32(al, routed, on, s);
         defer al.free(routed_f);
@@ -2121,18 +1893,18 @@ test "verify_moe: moeSharedDown .qmatmul reuses INT8 NAX across shared gate/up/d
         .shared_down = try Linear.bind(&xfm.config, dw[0], dw[1], dw[2]),
     });
 
-    const before_shared = affine_int8_nax.engaged;
-    const before_shared_q = affine_int8_nax.quant_calls;
-    const before_shared_sw = affine_int8_nax.fused_swiglu_quant_calls;
+    const before_shared = affine_int8_nax.shared().engaged;
+    const before_shared_q = affine_int8_nax.shared().quant_calls;
+    const before_shared_sw = affine_int8_nax.shared().fused_swiglu_quant_calls;
     const got = (try xfm.moeSharedDown(.qmatmul, x, &mw, &.{})).?;
     defer _ = mlx.mlx_array_free(got);
-    try testing.expectEqual(before_shared + 3, affine_int8_nax.engaged);
+    try testing.expectEqual(before_shared + 3, affine_int8_nax.shared().engaged);
     // Shared gate + up quantize x once; shared_down fuses SwiGLU -> int8 directly (1 standalone + 1 fused).
-    try testing.expectEqual(before_shared_q + 1, affine_int8_nax.quant_calls);
-    try testing.expectEqual(before_shared_sw + 1, affine_int8_nax.fused_swiglu_quant_calls);
+    try testing.expectEqual(before_shared_q + 1, affine_int8_nax.shared().quant_calls);
+    try testing.expectEqual(before_shared_sw + 1, affine_int8_nax.shared().fused_swiglu_quant_calls);
 
-    const before_ref = affine_int8_nax.engaged;
-    const before_ref_q = affine_int8_nax.quant_calls;
+    const before_ref = affine_int8_nax.shared().engaged;
+    const before_ref_q = affine_int8_nax.shared().quant_calls;
     const ref_gate = try xfm.qmatmul(x, &mw.shared_gate);
     defer _ = mlx.mlx_array_free(ref_gate);
     const ref_up = try xfm.qmatmul(x, &mw.shared_up);
@@ -2142,8 +1914,8 @@ test "verify_moe: moeSharedDown .qmatmul reuses INT8 NAX across shared gate/up/d
     defer _ = mlx.mlx_array_free(ref_act);
     const want = try xfm.qmatmul(ref_act, &mw.shared_down);
     defer _ = mlx.mlx_array_free(want);
-    try testing.expectEqual(before_ref + 3, affine_int8_nax.engaged);
-    try testing.expectEqual(before_ref_q + 3, affine_int8_nax.quant_calls);
+    try testing.expectEqual(before_ref + 3, affine_int8_nax.shared().engaged);
+    try testing.expectEqual(before_ref_q + 3, affine_int8_nax.shared().quant_calls);
 
     try testing.expect(try qsaArraysAllEqual(got, want, s));
 }

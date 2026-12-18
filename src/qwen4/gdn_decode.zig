@@ -10,6 +10,7 @@
 //! kernel and host plumbing from mlx-serve #517 by Samuel Reed); its Hadamard
 //! norm-gate-rotate kernel is not ported. The verify fold adapts mlx-serve #558.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -34,454 +35,37 @@ pub fn recurMaxBatch() c_int {
 // Grid.y is the batch row (S=1 only, B=1..recurMaxBatch): every per-row
 // pointer is offset by batch_idx, so each row's arithmetic is bit-identical
 // to its solo B=1 dispatch (mlx-serve #1673 decode_k1.metal port).
-pub const K1_SOURCE =
-    \\constexpr int NSG = NT / 32;
-    \\constexpr int RB = DV / SPLIT;       // dv rows per threadgroup
-    \\constexpr int R = RB / NSG;          // dv rows per simdgroup
-    \\const int GRP = HV / HK;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\uint hv = threadgroup_position_in_grid.x / SPLIT;
-    \\uint part = threadgroup_position_in_grid.x % SPLIT;
-    \\uint hk = hv / GRP;
-    \\uint batch_idx = threadgroup_position_in_grid.y;
-    \\const device T* qkv_b = qkv + size_t(batch_idx) * C;
-    \\const device T* cs_b = conv_state + size_t(batch_idx) * 3 * C;
-    \\device T* co_b = conv_out + size_t(batch_idx) * 3 * C;
-    \\const device StT* si_b = state_in + size_t(batch_idx) * HV * DV * DK;
-    \\device StT* so_b = state_out + size_t(batch_idx) * HV * DV * DK;
-    \\device T* y_b = y + size_t(batch_idx) * HV * DV;
-    \\threadgroup float qs[DK], ks[DK], vs[DV];
-    \\threadgroup float gb[2];
-    \\uint row0 = part * RB + sg * R;
-    \\float st[R][4];
-    \\for (int j = 0; j < R; ++j) {
-    \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
-    \\  for (int i = 0; i < 4; ++i) st[j][i] = float(si_b[base + i]);
-    \\}
-    \\if (sg < 3) {
-    \\  uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-    \\  T act[4];
-    \\  float sumsq = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    uint ch = cb + lane * 4 + i;
-    \\    float acc = 0.0f;
-    \\    for (int tap = 0; tap < 3; ++tap) acc += float(cs_b[tap * C + ch]) * float(conv_w[ch * 4 + tap]);
-    \\    acc += float(qkv_b[ch]) * float(conv_w[ch * 4 + 3]);
-    \\    const T conv = T(acc);
-    \\    T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); T sig = conv < T(0) ? sy : T(1) - sy;
-    \\    act[i] = conv * sig;
-    \\    float v = float(act[i]);
-    \\    sumsq += v * v;
-    \\  }
-    \\  if (sg < 2) {
-    \\    sumsq = simd_sum(sumsq);
-    \\    float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
-    \\    const T scale = sg == 0 ? q_scale : k_scale;
-    \\    threadgroup float* dst = sg == 0 ? qs : ks;
-    \\    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = float(scale * T(1) * T(float(act[i]) * inv));
-    \\  } else {
-    \\    for (int i = 0; i < 4; ++i) vs[lane * 4 + i] = float(act[i]);
-    \\  }
-    \\  if (part == 0 && (sg == 2 || hv % GRP == 0)) {
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      uint ch = cb + lane * 4 + i;
-    \\      co_b[ch] = cs_b[C + ch];
-    \\      co_b[C + ch] = cs_b[2 * C + ch];
-    \\      co_b[2 * C + ch] = qkv_b[ch];
-    \\    }
-    \\  }
-    \\}
-    \\if (sg == (NSG > 3 ? 3 : 0) && lane == 31) {
-    \\  const bool ab_packed = (a_in_shape[2] == 2 * HV);
-    \\  const size_t ab_off = size_t(batch_idx) * uint(a_in_shape[2]);
-    \\  const T bv = ab_packed ? a_in[ab_off + HV + hv] : b_in[ab_off + hv];
-    \\  T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
-    \\  gb[1] = float(bsig);
-    \\  const float apd_raw = float(a_in[ab_off + hv]) + float(dt_bias[hv]);
-    \\  const float apd = GATE_F32 ? apd_raw : float(T(apd_raw));
-    \\  float sp = sushi_log1p(metal::precise::exp(apd));
-    \\  float ea = metal::precise::exp(float(A_log[hv]));
-    \\  const float g_raw = metal::precise::exp(-(ea * sp));
-    \\  gb[0] = GATE_F32 ? g_raw : float(T(g_raw));
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\float kk[4], qq[4];
-    \\for (int i = 0; i < 4; ++i) { kk[i] = ks[lane * 4 + i]; qq[i] = qs[lane * 4 + i]; }
-    \\const float g = gb[0], beta = gb[1];
-    \\for (int j = 0; j < R; ++j) {
-    \\  uint dv = row0 + j;
-    \\  float kv_mem = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] * g; kv_mem += st[j][i] * kk[i]; }
-    \\  kv_mem = simd_sum(kv_mem);
-    \\  float delta = (vs[dv] - kv_mem) * beta;
-    \\  float out = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
-    \\  out = simd_sum(out);
-    \\  uint base = (hv * DV + dv) * DK + lane * 4;
-    \\  for (int i = 0; i < 4; ++i) so_b[base + i] = static_cast<StT>(st[j][i]);
-    \\  if (lane == 0) y_b[hv * DV + dv] = static_cast<T>(out);
-    \\}
-;
+pub const K1_SOURCE = arch_msl.gdn_dec.K1_SOURCE;
 
 // K1 over TL tokens (verify widths). Each captured step stores the state and
 // carries the stored value on, as gated_delta_step_seq does, so state_seq[t]
 // is the state serial decode holds after token t. state_seq[TL-1] is never
 // written (the capture-tail trim).
-const K1S_SETUP_PRE =
-    \\const int NSG = NT / 32;
-    \\constexpr int RB = DV / SPLIT;
-    \\const int R = RB / NSG;
-    \\const int GRP = HV / HK;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\uint hv = threadgroup_position_in_grid.x / SPLIT;
-    \\uint part = threadgroup_position_in_grid.x % SPLIT;
-    \\uint hk = hv / GRP;
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr int R_CAP = 4;
-    \\float st[R_CAP][4];
-    \\#else
-    \\constexpr int R_CAP = R;
-    \\float st[R][4];
-    \\#endif
-;
 
-const K1S_SETUP_TG =
-    \\alignas(16) threadgroup Stage qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
-;
 
-const K1S_SETUP_POST =
-    \\uint row0 = part * RB + sg * R;
-;
 
-const K1S_STATE_LOAD =
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < R_CAP; ++j) if (j < R) {
-    \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
-    \\  const metal::vec<StT, 4> sv = *(const device metal::vec<StT, 4>*)(state_in + base);
-    \\  st[j][0] = float(sv.x); st[j][1] = float(sv.y); st[j][2] = float(sv.z); st[j][3] = float(sv.w);
-    \\}
-;
 
-const K1S_SETUP = K1S_SETUP_PRE ++ "\n" ++ K1S_SETUP_TG ++ "\n" ++ K1S_SETUP_POST;
 
-const K1S_STEP_BODY = k1sStage(false) ++ "\n" ++ k1sRecur(false);
-const K1S_FOLD_NOCAP_STAGE = k1sStage(true);
-const K1S_FOLD_NOCAP_RECUR = k1sRecur(true);
 
 // Keep the other recurrence kernels on their original load paths. Folded
 // verify owns four consecutive channels per lane, with four taps per channel.
-fn k1sStage(comptime wide: bool) []const u8 {
-    const conv_load = if (wide)
-        \\    #pragma clang loop unroll(full)
-        \\    for (int i = 0; i < 4; ++i) {
-        \\      uint ch = cb + lane * 4 + (i & 2);
-        \\      const metal::vec<T, 8> pair = *(const device metal::vec<T, 8>*)(conv_w + ch * 4);
-        \\      const int off = (i & 1) * 4;
-        \\      const metal::vec<T, 4> cw(pair[off], pair[off + 1], pair[off + 2], pair[off + 3]);
-    else
-        \\    for (int i = 0; i < 4; ++i) {
-        \\      uint ch = cb + lane * 4 + i;
-        \\      const metal::vec<T, 4> cw = *(const device metal::vec<T, 4>*)(conv_w + ch * 4);
-    ;
-    return
-    \\  // q, k and v of every token in this chunk are independent work items: spread them over the simdgroups.
-    \\  for (int item = int(sg); item < 3 * tc; item += NSG) {
-    \\    const int kind = item / tc;
-    \\    const int lt = item % tc;
-    \\    const int t = t0 + lt;
-    \\    uint cb = kind == 0 ? hk * DK : (kind == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-    \\    T act[4];
-    \\    float sumsq = 0.0f;
-    \\    metal::vec<T, 4> xt[4];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tap = 0; tap < 4; ++tap) {
-    \\      int w = t + tap;
-    \\      xt[tap] = w < 3
-    \\          ? *(const device metal::vec<T, 4>*)(conv_state + uint(w) * uint(C) + cb + lane * 4)
-    \\          : *(const device metal::vec<T, 4>*)(qkv + uint(w - 3) * uint(C) + cb + lane * 4);
-    \\    }
-    ++ "\n" ++ conv_load ++ "\n" ++
-        \\      float acc = 0.0f;
-        \\      acc += float(xt[0][i]) * float(cw.x);
-        \\      acc += float(xt[1][i]) * float(cw.y);
-        \\      acc += float(xt[2][i]) * float(cw.z);
-        \\      acc += float(xt[3][i]) * float(cw.w);
-        \\      const T conv = T(acc);
-        \\      T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); T sig = conv < T(0) ? sy : T(1) - sy;
-        \\      act[i] = conv * sig;
-        \\      float v = float(act[i]);
-        \\      sumsq += v * v;
-        \\    }
-        \\    if (kind < 2) {
-        \\      sumsq = simd_sum(sumsq);
-        \\      float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
-        \\      const T scale = kind == 0 ? q_scale : k_scale;
-        \\      threadgroup Stage* dst = kind == 0 ? qs[lt] : ks[lt];
-        \\      for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = Stage(scale * T(1) * T(float(act[i]) * inv));
-        \\    } else {
-        \\      for (int i = 0; i < 4; ++i) vs[lt][lane * 4 + i] = Stage(act[i]);
-        \\    }
-        \\  }
-        \\  if (t0 == 0 && sg < 3 && part == 0 && (sg == 2 || hv % GRP == 0)) {
-        \\    uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-        \\    uint ch0 = cb + lane * 4;
-        \\    for (int j = 0; j < 3; ++j) {
-        \\      int w = TL + j;
-        \\      *(device metal::vec<T, 4>*)(conv_out + uint(j) * uint(C) + ch0) = w < 3
-        \\          ? *(const device metal::vec<T, 4>*)(conv_state + uint(w) * uint(C) + ch0)
-        \\          : *(const device metal::vec<T, 4>*)(qkv + uint(w - 3) * uint(C) + ch0);
-        \\    }
-        \\  }
-        \\  // Keep (g, beta) per chunk step in simdgroup registers (tc <= K1S_CAP <= 9 < 32) and broadcast via
-        \\  // simd_shuffle so CAP=4 TG SRAM fits in 8,192 B exact (4 TGs/core instead of 3 at 8,224 B).
-        \\  float g_lane = 0.0f, beta_lane = 0.0f;
-        \\  if (lane < uint(tc)) {
-        \\    const int lt = int(lane);
-        \\    const int t = t0 + lt;
-        \\    const bool ab_packed = (a_in_shape[2] == 2 * HV);
-        \\    const int a_stride = ab_packed ? (2 * HV) : HV;
-        \\    float ea = metal::precise::exp(float(A_log[hv]));
-        \\    const T bv = ab_packed ? a_in[t * a_stride + HV + hv] : b_in[t * HV + hv];
-        \\    T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
-        \\    beta_lane = float(bsig);
-        \\    const float apd_raw = float(a_in[t * a_stride + hv]) + float(dt_bias[hv]);
-        \\    const float apd = GATE_F32 ? apd_raw : float(T(apd_raw));
-        \\    float sp = sushi_log1p(metal::precise::exp(apd));
-        \\    const float g_raw = metal::precise::exp(-(ea * sp));
-        \\    g_lane = GATE_F32 ? g_raw : float(T(g_raw));
-        \\  }
-        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    ;
-}
 
-fn k1sRecur(comptime wide: bool) []const u8 {
-    const qk_load = if (wide)
-        \\    const float4 kk = float4(*(const threadgroup metal::vec<T, 4>*)(ks[lt] + lane * 4));
-        \\    const float4 qq = float4(*(const threadgroup metal::vec<T, 4>*)(qs[lt] + lane * 4));
-    else
-        \\    float kk[4], qq[4];
-        \\    for (int i = 0; i < 4; ++i) { kk[i] = float(ks[lt][lane * 4 + i]); qq[i] = float(qs[lt][lane * 4 + i]); }
-    ;
-    return
-    \\  for (int lt = 0; lt < tc; ++lt) {
-    \\    const int t = t0 + lt;
-    ++ "\n" ++ qk_load ++ "\n" ++
-        \\    const float g = metal::simd_shuffle(g_lane, ushort(lt));
-        \\    const float beta = metal::simd_shuffle(beta_lane, ushort(lt));
-        \\    #pragma clang loop unroll(full)
-        \\    for (int j = 0; j < R_CAP; ++j) if (j < R) {
-        \\      uint dv = row0 + j;
-        \\      float kv_mem = 0.0f;
-        \\      for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] * g; kv_mem += st[j][i] * kk[i]; }
-        \\      kv_mem = simd_sum(kv_mem);
-        \\      float delta = (float(vs[lt][dv]) - kv_mem) * beta;
-        \\      float out = 0.0f;
-        \\      for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
-        \\      out = simd_sum(out);
-    ;
-}
 
-const K1S_SEQ_CAP =
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr int K1S_CAP = 9;
-    \\#else
-    \\constexpr int K1S_CAP = TL < 9 ? TL : 9;
-    \\#endif
-;
 
-const K1S_STATE_STORE =
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < R_CAP; ++j) if (j < R) {
-    \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
-    \\  *(device metal::vec<StT, 4>*)(state_out + base) = metal::vec<StT, 4>(
-    \\      static_cast<StT>(st[j][0]), static_cast<StT>(st[j][1]),
-    \\      static_cast<StT>(st[j][2]), static_cast<StT>(st[j][3]));
-    \\}
-;
 
-const K1S_CAP_STORE =
-    \\      if (t + 1 < TL) {
-    \\        uint sbase = uint(t) * uint(HV * DV * DK) + (hv * DV + dv) * DK + lane * 4;
-    \\        for (int i = 0; i < 4; ++i) {
-    \\          state_seq[sbase + i] = static_cast<StT>(st[j][i]);
-    \\          st[j][i] = static_cast<float>(state_seq[sbase + i]);
-    \\        }
-    \\      }
-    \\    }
-    \\  }
-;
 
-const K1S_NOCAP_STORE =
-    \\      if (t + 1 < TL) {
-    \\        for (int i = 0; i < 4; ++i) st[j][i] = static_cast<float>(static_cast<StT>(st[j][i]));
-    \\      }
-    \\    }
-    \\  }
-;
 
-fn k1sSeqSource(comptime stage: []const u8, comptime inner_tail: []const u8) [:0]const u8 {
-    return K1S_SEQ_CAP ++ "\n" ++ stage ++ "\n" ++ K1S_SETUP ++ "\n" ++ K1S_STATE_LOAD ++ "\n" ++
-        \\if (TL <= K1S_CAP) {
-        \\  const int t0 = 0;
-        \\  const int tc = TL;
-    ++ "\n" ++ K1S_STEP_BODY ++ "\n" ++
-        \\      if (lane == 0) y[(t * HV + hv) * DV + dv] = static_cast<T>(out);
-    ++ "\n" ++ inner_tail ++ "\n" ++
-        \\} else {
-        \\  for (int t0 = 0; t0 < TL; t0 += K1S_CAP) {
-        \\    if (t0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\    const int tc = metal::min(K1S_CAP, TL - t0);
-    ++ "\n" ++ K1S_STEP_BODY ++ "\n" ++
-        \\      if (lane == 0) y[(t * HV + hv) * DV + dv] = static_cast<T>(out);
-    ++ "\n" ++ inner_tail ++ "\n" ++
-        \\  }
-        \\}
-    ++ "\n" ++ K1S_STATE_STORE;
-}
 
-pub const K1S_SOURCE = k1sSeqSource("typedef float Stage;", K1S_CAP_STORE);
+pub const K1S_SOURCE = arch_msl.gdn_dec.K1S_SOURCE;
 
 // The same recurrence with no per-step state buffer: each step still rounds the carried state to its stored width.
-pub const K1S_NOCAP_SOURCE = k1sSeqSource("typedef T Stage;", K1S_NOCAP_STORE);
+pub const K1S_NOCAP_SOURCE = arch_msl.gdn_dec.K1S_NOCAP_SOURCE;
 
-const K1S_FOLD_CONV_IN =
-    \\  if (sg < 3 && (sg == 2 || hv % GRP == 0)) {
-    \\    uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-    \\    uint ch0 = cb + lane * 4;
-    \\    for (int w = 0; w < 3 + TL; ++w) {
-    \\      *(device metal::vec<T, 4>*)(conv_in + uint(w) * uint(C) + ch0) = w < 3
-    \\          ? *(const device metal::vec<T, 4>*)(conv_state + uint(w) * uint(C) + ch0)
-    \\          : *(const device metal::vec<T, 4>*)(qkv + uint(w - 3) * uint(C) + ch0);
-    \\    }
-    \\  }
-;
 
-const K1S_FOLD_GATE =
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  for (uint lt = sg; lt < uint(tc); lt += uint(NSG)) {
-    \\    float xs[4];
-    \\    float sumsq = 0.0f;
-    \\    for (int i = 0; i < 4; ++i) { xs[i] = float(ys[lt][lane * 4 + i]); sumsq += xs[i] * xs[i]; }
-    \\    sumsq = simd_sum(sumsq);
-    \\    float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
-    \\    uint base = ((uint(t0) + lt) * HV + hv) * DV + lane * 4;
-    \\    const metal::vec<T, 4> nw4 = *(const device metal::vec<T, 4>*)(norm_w + lane * 4);
-    \\    const metal::vec<T, 4> z4 = *(const device metal::vec<T, 4>*)(z + base);
-    \\    metal::vec<T, 4> out4;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      const T normed = nw4[i] * T(xs[i] * inv);
-    \\      const T zv = z4[i];
-    \\      T sy = T(1) / (T(1) + metal::exp(metal::abs(zv))); T sig = zv < T(0) ? sy : T(1) - sy;
-    \\      out4[i] = SWISH ? (zv * sig) * normed : normed * sig;
-    \\    }
-    \\    *(device metal::vec<T, 4>*)(gated + base) = out4;
-    \\  }
-;
 
 // Single-token decode recurrence with the norm-gate epilogue folded in (SPLIT=1, one TG per head).
 // NT is compile-time so `st[R][4]` sizes exactly to DV / (NT / 32) without spills.
-pub const K1_FOLD_SOURCE =
-    \\constexpr int NSG = NT / 32;
-    \\constexpr int R = DV / NSG;
-    \\const int GRP = HV / HK;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\uint hv = threadgroup_position_in_grid.x;
-    \\uint hk = hv / GRP;
-    \\threadgroup float qs[DK], ks[DK], vs[DV], ys[DV];
-    \\threadgroup float gb[2];
-    \\uint row0 = sg * R;
-    \\float st[R][4];
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < R; ++j) {
-    \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
-    \\  const metal::vec<StT, 4> sv = *(const device metal::vec<StT, 4>*)(state_in + base);
-    \\  st[j][0] = float(sv.x); st[j][1] = float(sv.y); st[j][2] = float(sv.z); st[j][3] = float(sv.w);
-    \\}
-    \\if (sg < 3) {
-    \\  uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-    \\  T act[4];
-    \\  float sumsq = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    uint ch = cb + lane * 4 + i;
-    \\    float acc = 0.0f;
-    \\    for (int tap = 0; tap < 3; ++tap) acc += float(conv_state[tap * C + ch]) * float(conv_w[ch * 4 + tap]);
-    \\    acc += float(qkv[ch]) * float(conv_w[ch * 4 + 3]);
-    \\    const T conv = T(acc);
-    \\    T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); T sig = conv < T(0) ? sy : T(1) - sy;
-    \\    act[i] = conv * sig;
-    \\    float v = float(act[i]);
-    \\    sumsq += v * v;
-    \\  }
-    \\  if (sg < 2) {
-    \\    sumsq = simd_sum(sumsq);
-    \\    float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
-    \\    const T scale = sg == 0 ? q_scale : k_scale;
-    \\    threadgroup float* dst = sg == 0 ? qs : ks;
-    \\    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = float(scale * T(1) * T(float(act[i]) * inv));
-    \\  } else {
-    \\    for (int i = 0; i < 4; ++i) vs[lane * 4 + i] = float(act[i]);
-    \\  }
-    \\  if (sg == 2 || hv % GRP == 0) {
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      uint ch = cb + lane * 4 + i;
-    \\      conv_out[ch] = conv_state[C + ch];
-    \\      conv_out[C + ch] = conv_state[2 * C + ch];
-    \\      conv_out[2 * C + ch] = qkv[ch];
-    \\    }
-    \\  }
-    \\}
-    \\if (sg == (NSG > 3 ? 3 : 0) && lane == 31) {
-    \\  const bool ab_packed = (a_in_shape[2] == 2 * HV);
-    \\  const T bv = ab_packed ? a_in[HV + hv] : b_in[hv];
-    \\  T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
-    \\  gb[1] = float(bsig);
-    \\  const float apd_raw = float(a_in[hv]) + float(dt_bias[hv]);
-    \\  const float apd = GATE_F32 ? apd_raw : float(T(apd_raw));
-    \\  float sp = sushi_log1p(metal::precise::exp(apd));
-    \\  float ea = metal::precise::exp(float(A_log[hv]));
-    \\  const float g_raw = metal::precise::exp(-(ea * sp));
-    \\  gb[0] = GATE_F32 ? g_raw : float(T(g_raw));
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\float kk[4], qq[4];
-    \\for (int i = 0; i < 4; ++i) { kk[i] = ks[lane * 4 + i]; qq[i] = qs[lane * 4 + i]; }
-    \\const float g = gb[0], beta = gb[1];
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < R; ++j) {
-    \\  uint dv = row0 + j;
-    \\  float kv_mem = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] * g; kv_mem += st[j][i] * kk[i]; }
-    \\  kv_mem = simd_sum(kv_mem);
-    \\  float delta = (vs[dv] - kv_mem) * beta;
-    \\  float out = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
-    \\  out = simd_sum(out);
-    \\  uint base = (hv * DV + dv) * DK + lane * 4;
-    \\  *(device metal::vec<StT, 4>*)(state_out + base) = metal::vec<StT, 4>(
-    \\      static_cast<StT>(st[j][0]), static_cast<StT>(st[j][1]),
-    \\      static_cast<StT>(st[j][2]), static_cast<StT>(st[j][3]));
-    \\  if (lane == 0) ys[dv] = float(static_cast<T>(out));
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (sg == 0) {
-    \\  float xs[4];
-    \\  float sumsq = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) { xs[i] = ys[lane * 4 + i]; sumsq += xs[i] * xs[i]; }
-    \\  sumsq = simd_sum(sumsq);
-    \\  float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
-    \\  uint base = hv * DV + lane * 4;
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
-    \\    const T zv = z[base + i];
-    \\    T sy = T(1) / (T(1) + metal::exp(metal::abs(zv))); T sig = zv < T(0) ? sy : T(1) - sy;
-    \\    gated[base + i] = SWISH ? (zv * sig) * normed : normed * sig;
-    \\  }
-    \\}
-;
+pub const K1_FOLD_SOURCE = arch_msl.gdn_dec.K1_FOLD_SOURCE;
 
 /// Max plain (`S=1`) decode slots served by one `sushi_gdn_decode_fold_slots` dispatch.
 /// 11 shared inputs + 2*4 per-slot state inputs + 1 shape info (`a_in_shape`) + 9 outputs = 29 / 31 Metal slots.
@@ -496,238 +80,22 @@ pub fn gdnFoldSlotsChunk(remaining: usize) usize {
 // each `(hv, slot_idx)` threadgroup runs bit-identical arithmetic to solo `K1_FOLD_SOURCE` while
 // reading/writing each slot's own independent `conv_state`/`ssm_state` ring buffers directly in place
 // (zero state concatenation copies, 4x TG occupancy per GPU core, 4x fewer Metal dispatches).
-pub const K1_FOLD_SLOTS_SOURCE =
-    \\constexpr int NSG = NT / 32;
-    \\constexpr int R = DV / NSG;
-    \\const int GRP = HV / HK;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\uint hv = threadgroup_position_in_grid.x;
-    \\uint slot_idx = threadgroup_position_in_grid.y;
-    \\uint hk = hv / GRP;
-    \\const device T* qkv_b = qkv + size_t(slot_idx) * C;
-    \\const device T* z_b = z + size_t(slot_idx) * (HV * DV);
-    \\device T* gated_b = gated + size_t(slot_idx) * (HV * DV);
-    \\const device T* cs_b = (slot_idx == 0) ? cs0 : ((slot_idx == 1) ? cs1 : ((slot_idx == 2) ? cs2 : cs3));
-    \\const device StT* si_b = (slot_idx == 0) ? si0 : ((slot_idx == 1) ? si1 : ((slot_idx == 2) ? si2 : si3));
-    \\device T* co_b = (slot_idx == 0) ? co0 : ((slot_idx == 1) ? co1 : ((slot_idx == 2) ? co2 : co3));
-    \\device StT* so_b = (slot_idx == 0) ? so0 : ((slot_idx == 1) ? so1 : ((slot_idx == 2) ? so2 : so3));
-    \\threadgroup float qs[DK], ks[DK], vs[DV], ys[DV];
-    \\threadgroup float gb[2];
-    \\uint row0 = sg * R;
-    \\float st[R][4];
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < R; ++j) {
-    \\  uint base = (hv * DV + row0 + j) * DK + lane * 4;
-    \\  const metal::vec<StT, 4> sv = *(const device metal::vec<StT, 4>*)(si_b + base);
-    \\  st[j][0] = float(sv.x); st[j][1] = float(sv.y); st[j][2] = float(sv.z); st[j][3] = float(sv.w);
-    \\}
-    \\if (sg < 3) {
-    \\  uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
-    \\  T act[4];
-    \\  float sumsq = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    uint ch = cb + lane * 4 + i;
-    \\    float acc = 0.0f;
-    \\    for (int tap = 0; tap < 3; ++tap) acc += float(cs_b[tap * C + ch]) * float(conv_w[ch * 4 + tap]);
-    \\    acc += float(qkv_b[ch]) * float(conv_w[ch * 4 + 3]);
-    \\    const T conv = T(acc);
-    \\    T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); T sig = conv < T(0) ? sy : T(1) - sy;
-    \\    act[i] = conv * sig;
-    \\    float v = float(act[i]);
-    \\    sumsq += v * v;
-    \\  }
-    \\  if (sg < 2) {
-    \\    sumsq = simd_sum(sumsq);
-    \\    float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
-    \\    const T scale = sg == 0 ? q_scale : k_scale;
-    \\    threadgroup float* dst = sg == 0 ? qs : ks;
-    \\    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = float(scale * T(1) * T(float(act[i]) * inv));
-    \\  } else {
-    \\    for (int i = 0; i < 4; ++i) vs[lane * 4 + i] = float(act[i]);
-    \\  }
-    \\  if (sg == 2 || hv % GRP == 0) {
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      uint ch = cb + lane * 4 + i;
-    \\      co_b[ch] = cs_b[C + ch];
-    \\      co_b[C + ch] = cs_b[2 * C + ch];
-    \\      co_b[2 * C + ch] = qkv_b[ch];
-    \\    }
-    \\  }
-    \\}
-    \\if (sg == (NSG > 3 ? 3 : 0) && lane == 31) {
-    \\  const bool ab_packed = (a_in_shape[2] == 2 * HV);
-    \\  const size_t a_off = size_t(slot_idx) * uint(a_in_shape[2]);
-    \\  const T bv = ab_packed ? a_in[a_off + HV + hv] : b_in[size_t(slot_idx) * HV + hv];
-    \\  T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); T bsig = bv < T(0) ? by : T(1) - by;
-    \\  gb[1] = float(bsig);
-    \\  const float apd_raw = float(a_in[a_off + hv]) + float(dt_bias[hv]);
-    \\  const float apd = GATE_F32 ? apd_raw : float(T(apd_raw));
-    \\  float sp = sushi_log1p(metal::precise::exp(apd));
-    \\  float ea = metal::precise::exp(float(A_log[hv]));
-    \\  const float g_raw = metal::precise::exp(-(ea * sp));
-    \\  gb[0] = GATE_F32 ? g_raw : float(T(g_raw));
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\float kk[4], qq[4];
-    \\for (int i = 0; i < 4; ++i) { kk[i] = ks[lane * 4 + i]; qq[i] = qs[lane * 4 + i]; }
-    \\const float g = gb[0], beta = gb[1];
-    \\#pragma clang loop unroll(full)
-    \\for (int j = 0; j < R; ++j) {
-    \\  uint dv = row0 + j;
-    \\  float kv_mem = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] * g; kv_mem += st[j][i] * kk[i]; }
-    \\  kv_mem = simd_sum(kv_mem);
-    \\  float delta = (vs[dv] - kv_mem) * beta;
-    \\  float out = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
-    \\  out = simd_sum(out);
-    \\  uint base = (hv * DV + dv) * DK + lane * 4;
-    \\  *(device metal::vec<StT, 4>*)(so_b + base) = metal::vec<StT, 4>(
-    \\      static_cast<StT>(st[j][0]), static_cast<StT>(st[j][1]),
-    \\      static_cast<StT>(st[j][2]), static_cast<StT>(st[j][3]));
-    \\  if (lane == 0) ys[dv] = float(static_cast<T>(out));
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (sg == 0) {
-    \\  float xs[4];
-    \\  float sumsq = 0.0f;
-    \\  for (int i = 0; i < 4; ++i) { xs[i] = ys[lane * 4 + i]; sumsq += xs[i] * xs[i]; }
-    \\  sumsq = simd_sum(sumsq);
-    \\  float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
-    \\  uint base = hv * DV + lane * 4;
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
-    \\    const T zv = z_b[base + i];
-    \\    T sy = T(1) / (T(1) + metal::exp(metal::abs(zv))); T sig = zv < T(0) ? sy : T(1) - sy;
-    \\    gated_b[base + i] = SWISH ? (zv * sig) * normed : normed * sig;
-    \\  }
-    \\}
-;
+pub const K1_FOLD_SLOTS_SOURCE = arch_msl.gdn_dec.K1_FOLD_SLOTS_SOURCE;
 
-const K1S_SETUP_PRE_CT =
-    \\constexpr int NSG = NT / 32;
-    \\constexpr int RB = DV / SPLIT;
-    \\constexpr int R = RB / NSG;
-    \\const int GRP = HV / HK;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\uint hv = threadgroup_position_in_grid.x / SPLIT;
-    \\uint part = threadgroup_position_in_grid.x % SPLIT;
-    \\uint hk = hv / GRP;
-    \\typedef T Stage;
-    \\const int K1S_CAP = CAP;
-    \\// Q/K/V already round to T. Each SIMD group owns disjoint V rows,
-    \\// reused for Y until the norm-gate barrier. 768 bytes per token.
-    \\typedef T Row[DK];
-    \\static_assert(DK == DV, "GDN row widths must match");
-    \\alignas(16) threadgroup Row small[3 * 2], medium[3 * 4], large[3 * 9];
-    \\threadgroup Row* qs = CAP <= 2 ? small : (CAP <= 4 ? medium : large);
-    \\threadgroup Row* ks = qs + CAP;
-    \\threadgroup Row* vs = ks + CAP;
-    \\threadgroup Row* ys = vs;
-;
 
 // Multi-token verify recurrence with norm-gate and conv_in folded, WITHOUT writing per-step state_seq.
 // Partial-accept rollback replays from pre-verify state + conv_in + a/b (`replayState`).
 // The packed a/b is stashed into `ab_out` in the same dispatch (see K1S_FOLD_NOCAP_AB),
 // so capture needs no separate copy_into.
-const K1S_FOLD_NOCAP_AB =
-    \\  if (part == 0 && hv == 0 && a_in_shape[2] == 2 * HV) {
-    \\    const uint tid = thread_position_in_threadgroup.x;
-    \\    const uint nab = metal::min(uint(TL) * 2 * HV, uint(a_in_shape[0]) * uint(a_in_shape[1]) * uint(a_in_shape[2]));
-    \\    for (uint i = tid; i < nab; i += NT) ab_out[i] = a_in[i];
-    \\  }
-;
-pub const K1S_FOLD_NOCAP_SOURCE =
-    K1S_SETUP_PRE_CT ++ "\n" ++
-    \\if (TL <= K1S_CAP) {
-    \\  const int t0 = 0;
-    \\  const int tc = TL;
-    ++ "\n" ++ K1S_FOLD_NOCAP_STAGE ++ "\n" ++
-    \\  // Tile rows after staging so convolution and full-head state never overlap.
-    \\  constexpr int R_CAP = 4;
-    \\  #pragma clang loop unroll(disable)
-    \\  for (int r = 0; r < R; r += R_CAP) {
-    \\    uint row0 = sg * R + r;
-    \\    float st[R_CAP][4];
-    ++ "\n" ++ K1S_STATE_LOAD ++ "\n" ++ K1S_FOLD_NOCAP_RECUR ++ "\n" ++
-    \\      simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\      if (lane == 0) ys[lt][dv] = T(out);
-    ++ "\n" ++ K1S_NOCAP_STORE ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++
-    \\  }
-    ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++ K1S_FOLD_NOCAP_AB ++ "\n" ++
-    \\} else {
-    \\  constexpr int R_CAP = R;
-    \\  float st[R_CAP][4];
-    ++ "\n" ++ K1S_SETUP_POST ++ "\n" ++ K1S_STATE_LOAD ++ "\n" ++
-    \\  for (int t0 = 0; t0 < TL; t0 += K1S_CAP) {
-    \\    if (t0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    const int tc = metal::min(K1S_CAP, TL - t0);
-    ++ "\n" ++ K1S_FOLD_NOCAP_STAGE ++ "\n" ++ K1S_FOLD_NOCAP_RECUR ++ "\n" ++
-    \\      simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\      if (lane == 0) ys[lt][dv] = T(out);
-    ++ "\n" ++ K1S_NOCAP_STORE ++ "\n" ++
-    \\    if (t0 + K1S_CAP >= TL) {
-    ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_NOCAP_AB ++ "\n" ++
-    \\    }
-    ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++
-    \\  }
-    \\}
-    ;
+pub const K1S_FOLD_NOCAP_SOURCE = arch_msl.gdn_dec.K1S_FOLD_NOCAP_SOURCE;
 
 // One threadgroup owns a head. Its stored-precision y stays in shared memory
 // for the norm-gate reduction; rollback also receives the convolution inputs.
 // CAP ({2, 4, 9}) selects one of three disjoint threadgroup buffers (4/8/18 KiB,
 // total 30.0 KiB <= 32 KiB) so Metal PSO specialization DCEs the unused buckets
 // and preserves exact 4/8 KiB wave overlap while CAP and TL stay fc_int.
-const K1S_FOLD_TG =
-    \\#ifdef SUSHI_METALLIB
-    \\const int K1S_CAP = CAP;
-    \\typedef float TgRowK[DK];
-    \\typedef float TgRowV[DV];
-    \\threadgroup TgRowV tg2_ys[2];
-    \\alignas(16) threadgroup TgRowK tg2_qs[2], tg2_ks[2];
-    \\threadgroup TgRowV tg2_vs[2];
-    \\threadgroup TgRowV tg4_ys[4];
-    \\alignas(16) threadgroup TgRowK tg4_qs[4], tg4_ks[4];
-    \\threadgroup TgRowV tg4_vs[4];
-    \\threadgroup TgRowV tg9_ys[9];
-    \\alignas(16) threadgroup TgRowK tg9_qs[9], tg9_ks[9];
-    \\threadgroup TgRowV tg9_vs[9];
-    \\threadgroup TgRowV* ys = (CAP <= 2) ? tg2_ys : ((CAP <= 4) ? tg4_ys : tg9_ys);
-    \\threadgroup TgRowK* qs = (CAP <= 2) ? tg2_qs : ((CAP <= 4) ? tg4_qs : tg9_qs);
-    \\threadgroup TgRowK* ks = (CAP <= 2) ? tg2_ks : ((CAP <= 4) ? tg4_ks : tg9_ks);
-    \\threadgroup TgRowV* vs = (CAP <= 2) ? tg2_vs : ((CAP <= 4) ? tg4_vs : tg9_vs);
-    \\#else
-    \\constexpr int K1S_CAP = CAP;
-    \\threadgroup float ys[K1S_CAP][DV];
-    \\alignas(16) threadgroup float qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
-    \\#endif
-;
 
-pub const K1S_FOLD_SOURCE =
-    K1S_SETUP_PRE ++ "\ntypedef float Stage;\n" ++ K1S_FOLD_TG ++ "\n" ++ K1S_SETUP_POST ++ "\n" ++ K1S_STATE_LOAD ++ "\n" ++
-    \\if (TL <= K1S_CAP) {
-    \\  const int t0 = 0;
-    \\  const int tc = TL;
-    ++ "\n" ++ K1S_STEP_BODY ++ "\n" ++
-    \\      if (lane == 0) ys[lt][dv] = float(static_cast<T>(out));
-    ++ "\n" ++ K1S_CAP_STORE ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++
-    \\} else {
-    \\  for (int t0 = 0; t0 < TL; t0 += K1S_CAP) {
-    \\    if (t0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    const int tc = metal::min(K1S_CAP, TL - t0);
-    ++ "\n" ++ K1S_STEP_BODY ++ "\n" ++
-    \\      if (lane == 0) ys[lt][dv] = float(static_cast<T>(out));
-    ++ "\n" ++ K1S_CAP_STORE ++ "\n" ++
-    \\    if (t0 + K1S_CAP >= TL) {
-    ++ "\n" ++ K1S_STATE_STORE ++ "\n" ++ K1S_FOLD_CONV_IN ++ "\n" ++
-    \\    }
-    ++ "\n" ++ K1S_FOLD_GATE ++ "\n" ++
-    \\  }
-    \\}
-    ;
+pub const K1S_FOLD_SOURCE = arch_msl.gdn_dec.K1S_FOLD_SOURCE;
 
 const SPLIT: c_int = 4;
 const NT: c_int = 256; // 4 dv rows per simdgroup
@@ -1192,9 +560,9 @@ pub const replay_vtable: ssm_cache.ReplayVTable = .{
         }
     }.f,
     .replay_state = struct {
-        fn f(raw: *const anyopaque, conv_input: mlx.mlx_array, rows: c_int, s: mlx.mlx_stream) anyerror!mlx.mlx_array {
+        fn f(raw: *const anyopaque, conv_input: mlx.mlx_array, rows: c_int, s: mlx.mlx_stream) @import("../err_name.zig").Result(mlx.mlx_array) {
             const rep: *const Replay = @ptrCast(@alignCast(raw));
-            return replayState(rep.*, conv_input, rows, s);
+            return .from(replayState(rep.*, conv_input, rows, s));
         }
     }.f,
     .pre_state_info = struct {
@@ -1209,9 +577,9 @@ pub const replay_vtable: ssm_cache.ReplayVTable = .{
         }
     }.f,
     .replay_state_into = struct {
-        fn f(raw: *const anyopaque, conv_input: mlx.mlx_array, rows: c_int, dsts: ssm_cache.ReplayDirectDsts, s: mlx.mlx_stream) anyerror!ssm_cache.ReplayIntoResult {
+        fn f(raw: *const anyopaque, conv_input: mlx.mlx_array, rows: c_int, dsts: ssm_cache.ReplayDirectDsts, s: mlx.mlx_stream) @import("../err_name.zig").Result(ssm_cache.ReplayIntoResult) {
             const rep: *const Replay = @ptrCast(@alignCast(raw));
-            return replayStateInto(rep.*, conv_input, rows, dsts, s);
+            return .from(replayStateInto(rep.*, conv_input, rows, dsts, s));
         }
     }.f,
 };
@@ -1495,8 +863,8 @@ fn probeFoldKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_ke
     var po = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(po);
     // Cooler checks pipeline.max_threads synchronously in apply; MLX checks on eval.
-    mlx.expected_refusal = "Thread group size";
-    defer mlx.expected_refusal = null;
+    mlx.setExpectedRefusal("Thread group size");
+    defer mlx.setExpectedRefusal(null);
     const apply_rc = mlx.mlx_fast_metal_kernel_apply(&po, kernel, pv, cfg, s);
     if (apply_rc != 0) {
         if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
@@ -1682,8 +1050,8 @@ fn probeFoldSlotsKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_met
     defer _ = mlx.mlx_vector_array_free(pv);
     var po = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(po);
-    mlx.expected_refusal = "Thread group size";
-    defer mlx.expected_refusal = null;
+    mlx.setExpectedRefusal("Thread group size");
+    defer mlx.setExpectedRefusal(null);
     const apply_rc = mlx.mlx_fast_metal_kernel_apply(&po, kernel, pv, cfg, s);
     if (apply_rc != 0) {
         if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
@@ -2266,7 +1634,7 @@ test "gdn recur: on the engine before the seal a verify that keeps only its fina
 }
 
 test "logical capture includes every defined state and the separate final state" {
-    const stream = mlx.mlx_default_cpu_stream_new();
+    const stream = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(stream);
     const captures = [_]mlx.mlx_array{
         mlx.mlx_array_new_data(&[_]f32{ 11, 22, 999 }, &[_]c_int{ 3, 1, 1, 1, 1 }, 5, .float32),
@@ -2506,9 +1874,9 @@ test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode
         defer _ = mlx.mlx_vector_array_free(f_out);
         // A GPU that grants the fold fewer than FOLD_NT threads a group is not served it (`stepFold` declines the
         // launch there, as an M1 Max's 832 does): the two recurrence kernels are held above, the fold's part said.
-        mlx.expected_refusal = "Thread group size";
+        mlx.setExpectedRefusal("Thread group size");
         const fold_rc = mlx.mlx_fast_metal_kernel_apply(&f_out, fk, v13, fcfg, s);
-        mlx.expected_refusal = null;
+        mlx.setExpectedRefusal(null);
         if (fold_rc != 0) {
             if (!mlx.takeErrorIf("Thread group size")) return error.MlxError;
             try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
@@ -2582,7 +1950,7 @@ test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode
     }
 
     // Verify maxTotalThreadsPerThreadgroup on the specialized FC pipelines (CAP in {2, 4, 9}, NSG in {1, 8}, HC).
-    const catalog = @import("../metallib_catalog.zig");
+    const catalog = @import("../metallib_resolve_abi.zig");
     const stock = @import("../tensor/stock.zig");
     const metal_mod = @import("../metal.zig");
     const vf_in = [_]catalog.RuntimeInput{

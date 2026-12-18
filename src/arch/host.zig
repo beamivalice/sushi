@@ -19,7 +19,7 @@ const expert_usage = @import("../expert_usage.zig");
 const expert_store = @import("../expert_store.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
-const arch_registry = @import("registry.zig");
+const meta = @import("meta.zig");
 const arch_state_mod = @import("handle.zig");
 const arch_admission = @import("config.zig");
 const exl3 = @import("sushi_exl3");
@@ -64,7 +64,7 @@ pub const KvOffloadHandle = struct {
 /// Minimal typed host shell for arch-owned models: zero legacy trunk weights,
 /// scalar constants, RoPE tables, JIT closures, or `TrunkCells`.
 pub const ModelHost = struct {
-    arch: arch_registry.Tag,
+    arch: meta.Tag,
     arch_state: arch_state_mod.State = .{},
     warm_seal: ?mlx.engine.Seal = null,
     warm_skipped: bool = false,
@@ -80,7 +80,7 @@ pub const ModelHost = struct {
     spec: trunk_mod.SpecState = .{},
 
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, s: mlx.mlx_stream) !ModelHost {
-        const arch = arch_registry.ofModelType(config.model_type) orelse return error.ArchitectureUnsupported;
+        const arch = arch_admission.servedTagOfType(config.model_type) orelse return error.ArchitectureUnsupported;
         const cache = try KVCache.init(allocator, 0);
         return .{
             .arch = arch,
@@ -163,8 +163,8 @@ pub fn resetHost(xfm: *Trunk) !void {
 /// Host-only 1-token decode + 8-token prefill warmup without legacy trunk `cache.entries`,
 /// `moe_layers`, FP8-block, or MLX affine-INT8 JIT warmup paths.
 pub fn warmupHost(xfm: *Trunk) !void {
-    forward_diag.moe_dump_warmup_depth += 1;
-    defer forward_diag.moe_dump_warmup_depth -= 1;
+    forward_diag.shared().moe_dump_warmup_depth += 1;
+    defer forward_diag.shared().moe_dump_warmup_depth -= 1;
 
     const dummy_id: i32 = 0;
     const decode_shape = [_]c_int{ 1, 1 };
@@ -335,11 +335,9 @@ pub fn finishCoolerBoot(config: *const ModelConfig) void {
 }
 
 test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and resetHost keeps 0-layer cache" {
-    const first_tag: arch_registry.Tag = @fromBackingInt(@intCast(0));
-    const model_type: []const u8 = switch (first_tag) {
-        inline else => |t| arch_registry.Chat(t).model_types[0],
-    };
-    const s = mlx.mlx_default_cpu_stream_new();
+    const first_tag: meta.Tag = @fromBackingInt(@intCast(0));
+    const model_type: []const u8 = meta.modelTypesOfTag(first_tag)[0];
+    const s = mlx.engine.stream();
     var host = try ModelHost.init(std.testing.allocator, .{ .model_type = model_type, .num_hidden_layers = 64 }, s);
     try std.testing.expectEqual(first_tag, host.arch);
     try std.testing.expectEqual(@as(usize, 0), host.cache.entries.len);
@@ -361,15 +359,13 @@ test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and rese
 }
 
 test "ModelHost: rejects unsupported model_type cleanly and deinit frees standalone host" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     try expectError(error.ArchitectureUnsupported, ModelHost.init(std.testing.allocator, .{ .model_type = "nonexistent_arch_xyz" }, s));
 
-    const first_tag: arch_registry.Tag = @fromBackingInt(@intCast(0));
-    const model_type: []const u8 = switch (first_tag) {
-        inline else => |t| arch_registry.Chat(t).model_types[0],
-    };
-    const s2 = mlx.mlx_default_cpu_stream_new();
+    const first_tag: meta.Tag = @fromBackingInt(@intCast(0));
+    const model_type: []const u8 = meta.modelTypesOfTag(first_tag)[0];
+    const s2 = mlx.engine.stream();
     var host = try ModelHost.init(std.testing.allocator, .{ .model_type = model_type }, s2);
     const MockOffload = struct {
         destroyed: *bool,

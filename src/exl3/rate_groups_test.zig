@@ -4152,6 +4152,10 @@ fn loraDownTestMatmul(s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array) a
     return out;
 }
 
+fn loraDownTestMatmulCb(s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array) rg.CallbackResult(mlx.mlx_array) {
+    return .from(loraDownTestMatmul(s, x, a_t));
+}
+
 fn hostLoraAddRoundBf16(base: f32, dv: f32, active: bool, is_sushi: bool) f32 {
     if (!active) return bf16ToF32(roundBf16(base));
     if (is_sushi) {
@@ -4318,7 +4322,7 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
             .b_down = if (cs.has_d) bd_w else null,
             .scale_down = if (cs.has_d) 0.6 else 0.0,
             .sushi_down = cs.sushi,
-            .down_fn = loraDownTestMatmul,
+            .down_fn = loraDownTestMatmulCb,
         };
 
         var xa: mlx.mlx_array = .{ .ctx = null };
@@ -4652,7 +4656,7 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora covers R > 1
                 .a_t_down = a_d_arr,
                 .b_down = b_d_arr,
                 .scale_down = 0.6,
-                .down_fn = loraDownTestMatmul,
+                .down_fn = loraDownTestMatmulCb,
             };
 
             // Exact host unfused reference (non-NAX).
@@ -4834,7 +4838,7 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora covers R > 1
                 .a_t_down = a_d_arr,
                 .b_down = b_d_arr,
                 .scale_down = 0.6,
-                .down_fn = loraDownTestMatmul,
+                .down_fn = loraDownTestMatmulCb,
             };
 
             kernels.setDecodeParams(se.dec);

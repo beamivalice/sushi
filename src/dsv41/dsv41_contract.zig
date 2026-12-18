@@ -27,13 +27,13 @@ pub const reads_out_last_row_only = true;
 /// plan); an MXFP4 store is never resident.
 pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !void {
     try contract_util.prepareStreamed(a, config, dir, true, 64 << 20);
-    config.expert_resident = if (config.dsv41) |c| c.expert_dec != null else false;
+    config.expert_resident = if (@import("dsv41_config.zig").ofPtr(config)) |c| c.expert_dec != null else false;
 }
 
 /// While on, the load's expand probe serves the arm its parse did not guess (`dsv41_config.Config.wide_arms`), so a
 /// config that kept the guess prices a wide forward the model does not run.
 pub fn armsAgainstParse(on: bool) void {
-    @import("dsv41_kernels.zig").hc_expand_probe_override = if (on) !@import("sushi_exl3").kernels.gemmNaxOn() else null;
+    @import("dsv41_kernels.zig").shared().hc_expand_probe_override = if (on) !@import("sushi_exl3").kernels.gemmNaxOn() else null;
 }
 
 /// What each layer's row stores of the state the model runs hold now: the rows of their buffers (0 where a layer keeps
@@ -70,7 +70,7 @@ pub fn rowStores(xfm: *Trunk) !RowStores {
 
 /// How many appends have had to grow a store, process-wide (`dsv41_store.store_grows`).
 pub fn storeGrows() u64 {
-    return @import("dsv41_store.zig").store_grows;
+    return @import("dsv41_store.zig").shared().store_grows;
 }
 
 fn rowStoresOf(st: *const dsv41_store.State) RowStores {
@@ -108,7 +108,7 @@ pub fn unboundChunks(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, chunk:
     var ctx = xfm.defaultCtx();
     ctx.cache = &cache;
     ctx.moe_seq_offset = &offset;
-    ctx.arch_ctx.dsv41.request = &req;
+    dsv41_state.ctxOf(&ctx).request = &req;
     var at: usize = 0;
     while (true) {
         {
@@ -362,7 +362,7 @@ pub fn greedyRows(a: std.mem.Allocator, xfm: *Trunk, prompts: []const []const u3
         var ctx = xfm.defaultCtx();
         ctx.cache = &caches[i];
         ctx.moe_seq_offset = &offsets[i];
-        ctx.arch_ctx.dsv41.request = &reqs[i];
+        dsv41_state.ctxOf(&ctx).request = &reqs[i];
         // As a request prefills with no restore points: the prompt but its last token, then that token alone for the
         // logits (`Generator`'s final forward).
         if (p.len > 1) _ = mlx.mlx_array_free(try forwardIds(xfm, &ctx, p[0 .. p.len - 1]));

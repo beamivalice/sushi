@@ -1306,7 +1306,7 @@ pub const NgramTable = struct {
     /// and also inserted into `row_cache`; `gatherBf16Checked` harvests them in O(log N) and only
     /// reads remaining un-warmed rows from SSD.
     pub fn warmRowsAsync(self: *const NgramTable, row_ids: []const i64) bool {
-        if (row_ids.len == 0 or plan_api.session.mode == .dry or self.isRamBacked() or self.bits != 16) return false;
+        if (row_ids.len == 0 or plan_api.current().mode == .dry or self.isRamBacked() or self.bits != 16) return false;
         const p = self.pool orelse return false;
         const slot = self.warm_rows orelse return false;
         const need = self.rowBytes();
@@ -1560,7 +1560,7 @@ pub const NgramTable = struct {
     pub fn gatherQuantToBf16Checked(self: *const NgramTable, row_ids: []const i64, out: []u16) !void {
         std.debug.assert(self.bf16 == null and self.bits < 16);
         std.debug.assert(out.len >= row_ids.len * self.dim);
-        if (plan_api.session.mode == .dry) {
+        if (plan_api.current().mode == .dry) {
             @memset(out[0 .. row_ids.len * self.dim], 0);
             return;
         }
@@ -1595,7 +1595,7 @@ pub const NgramTable = struct {
     /// Gather + concatenate the `n_heads` rows of each token: `out` is
     /// `[ids.len / n_heads][n_heads * dim]` row-major; pooled and serial reads produce identical bytes.
     pub fn gatherChecked(self: *const NgramTable, row_ids: []const i64, out: []f32) !void {
-        if (plan_api.session.mode == .dry) {
+        if (plan_api.current().mode == .dry) {
             const dim: usize = if (self.bf16) |*store| store.dim else self.dim;
             @memset(out[0 .. row_ids.len * dim], 0);
             return;
@@ -1649,7 +1649,7 @@ pub const NgramTable = struct {
     pub fn gatherBf16Checked(self: *const NgramTable, allocator: std.mem.Allocator, row_ids: []const i64, out: []u16) !void {
         std.debug.assert(self.bits == 16);
         std.debug.assert(out.len >= row_ids.len * self.dim);
-        if (plan_api.session.mode == .dry) {
+        if (plan_api.current().mode == .dry) {
             @memset(out[0 .. row_ids.len * self.dim], 0);
             return;
         }
@@ -2371,9 +2371,9 @@ test "ngram prefill gather: unconditional F_NOCACHE=1 pools on first miss and se
     var full: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]});
 
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
-    status_mod.total_mem_override = 128 * (@as(u64, 1) << 30);
+    const saved_mem = status_mod.shared().total_mem_override;
+    defer status_mod.shared().total_mem_override = saved_mem;
+    status_mod.shared().total_mem_override = 128 * (@as(u64, 1) << 30);
 
     var t = try NgramTable.open(path);
     defer t.close();
@@ -2900,8 +2900,8 @@ test "ngram row cache: headroom gating and quantized and bf16 caches eliminate r
     try testing.expectEqual(@as(u64, 1 << 20), ngramRowCacheCapRows(128 * gib));
     try testing.expectEqual(@as(u64, 1 << 20), ngramRowCacheCapRows(512 * gib));
 
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
+    const saved_mem = status_mod.shared().total_mem_override;
+    defer status_mod.shared().total_mem_override = saved_mem;
 
     // 1. Quantized table: auto-enables RowCache on >= 32 GiB, stays null on < 32 GiB;
     //    repeat gathers hit RAM with 0 narrow_preads and 0 pool wakeups.
@@ -2916,14 +2916,14 @@ test "ngram row cache: headroom gating and quantized and bf16 caches eliminate r
     var full: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]});
 
-    status_mod.total_mem_override = 16 * gib;
+    status_mod.shared().total_mem_override = 16 * gib;
     {
         var tight = try NgramTable.open(path);
         defer tight.close();
         try testing.expect(tight.row_cache == null);
     }
 
-    status_mod.total_mem_override = 64 * gib;
+    status_mod.shared().total_mem_override = 64 * gib;
     {
         var t = try NgramTable.open(path);
         defer t.close();
@@ -2981,7 +2981,7 @@ test "ngram row cache: headroom gating and quantized and bf16 caches eliminate r
         var root2: [std.fs.max_path_bytes]u8 = undefined;
         const len2 = try tmp2.dir.realPath(io, &root2);
 
-        status_mod.total_mem_override = 64 * gib;
+        status_mod.shared().total_mem_override = 64 * gib;
         var tbl = try NgramTable.openBf16(a, root2[0..len2]);
         defer tbl.close();
         tbl.disablePageCache();
@@ -3023,14 +3023,14 @@ test "ngram EngramStore integration: scan-resistant RowCache, SUSHI_ENGRAM_THREA
     var full: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]});
 
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
+    const saved_mem = status_mod.shared().total_mem_override;
+    defer status_mod.shared().total_mem_override = saved_mem;
     const saved_threads = engram_store.par_threads_override;
     defer engram_store.par_threads_override = saved_threads;
     const saved_pf = ple_prefill_prefetch_override;
     defer ple_prefill_prefetch_override = saved_pf;
 
-    status_mod.total_mem_override = 128 * (@as(u64, 1) << 30);
+    status_mod.shared().total_mem_override = 128 * (@as(u64, 1) << 30);
 
     // 1. Opening a table allocates RowCache on >= 32 GiB with zero eagerly spawned worker threads!
     {
@@ -3216,8 +3216,8 @@ test "qwen4 quantized NgramTable.open unconditionally sets F_NOCACHE=1 and headr
     var full: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&full, "{s}/ngram_table.bin", .{pbuf[0..len]});
 
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
+    const saved_mem = status_mod.shared().total_mem_override;
+    defer status_mod.shared().total_mem_override = saved_mem;
     const saved_hook = engram_store.test_hooks.on_fcntl_nocache;
     defer engram_store.test_hooks.on_fcntl_nocache = saved_hook;
 
@@ -3238,7 +3238,7 @@ test "qwen4 quantized NgramTable.open unconditionally sets F_NOCACHE=1 and headr
     // 1. Even on a tiny table on 128 GiB host: unconditionally sets F_NOCACHE=1 and allocates RowCache.
     Hook.called = false;
     Hook.saw_false = false;
-    status_mod.total_mem_override = 128 * (@as(u64, 1) << 30);
+    status_mod.shared().total_mem_override = 128 * (@as(u64, 1) << 30);
     {
         var t = try NgramTable.open(path);
         defer t.close();
@@ -3252,7 +3252,7 @@ test "qwen4 quantized NgramTable.open unconditionally sets F_NOCACHE=1 and headr
     // 2. Under < 32 GiB host RAM: F_NOCACHE=1 is still set unconditionally, while RowCache stays null.
     Hook.called = false;
     Hook.saw_false = false;
-    status_mod.total_mem_override = 16 * (@as(u64, 1) << 30);
+    status_mod.shared().total_mem_override = 16 * (@as(u64, 1) << 30);
     {
         var t_small = try NgramTable.open(path);
         defer t_small.close();
@@ -3264,8 +3264,8 @@ test "qwen4 quantized NgramTable.open unconditionally sets F_NOCACHE=1 and headr
 
 test "qwen4 ngram RowCache bill vs runtime parity under --memory-budget-gb tiers and SUSHI_ENGRAM_CACHE_ROWS" {
     const gib: u64 = 1 << 30;
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
+    const saved_mem = status_mod.shared().total_mem_override;
+    defer status_mod.shared().total_mem_override = saved_mem;
     const saved_cr = engram_store.cache_rows_override;
     defer engram_store.cache_rows_override = saved_cr;
     const saved_pc = NgramTable.page_cache_override;
@@ -3273,7 +3273,7 @@ test "qwen4 ngram RowCache bill vs runtime parity under --memory-budget-gb tiers
     // Pin page-cache arm off: this test checks F_NOCACHE=1 RowCache bill vs runtime parity.
     NgramTable.page_cache_override = false;
 
-    status_mod.total_mem_override = 128 * gib;
+    status_mod.shared().total_mem_override = 128 * gib;
     engram_store.cache_rows_override = null;
 
     // Pure env helper parity: null falls back to RAM tiers; explicit cache_rows overrides every tier.
@@ -3424,8 +3424,8 @@ test "qwen4 ngram RowCache bill vs runtime parity under --memory-budget-gb tiers
 test "qwen4 ngram wide bf16 batched RowCache insert populates cache across workers with 0 repeat preads and preserves doorkeeper" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
+    const saved_mem = status_mod.shared().total_mem_override;
+    defer status_mod.shared().total_mem_override = saved_mem;
     const saved_threads = engram_store.par_threads_override;
     defer engram_store.par_threads_override = saved_threads;
     const saved_cr = engram_store.cache_rows_override;
@@ -3495,7 +3495,7 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
     var root: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try td.dir.realPath(io, &root);
 
-    status_mod.total_mem_override = 128 * (@as(u64, 1) << 30);
+    status_mod.shared().total_mem_override = 128 * (@as(u64, 1) << 30);
     engram_store.par_threads_override = 8;
     engram_store.cache_rows_override = null;
 
@@ -3664,8 +3664,8 @@ test "ngram dry-run recording skips pool and logs, and live gather keeps pooled/
 
     const saved_pf = ple_prefill_prefetch_override;
     defer ple_prefill_prefetch_override = saved_pf;
-    const saved_mode = plan_api.session.mode;
-    defer plan_api.session.mode = saved_mode;
+    const saved_mode = plan_api.current().mode;
+    defer plan_api.current().mode = saved_mode;
 
     var t = try NgramTable.open(path);
     defer t.close();
@@ -3691,7 +3691,7 @@ test "ngram dry-run recording skips pool and logs, and live gather keeps pooled/
     ple_prefill_arm_said[1][1].store(false, .monotonic);
 
     // During `.dry` recording: no pool runs, no arm announcements, zeroed output.
-    plan_api.session.mode = .dry;
+    plan_api.current().mode = .dry;
     @memset(out_f32_a, 1.0);
     @memset(out_bf16_a, 0x3F80);
     const dry_runs_before = pool.runs.load(.monotonic);
@@ -3705,7 +3705,7 @@ test "ngram dry-run recording skips pool and logs, and live gather keeps pooled/
     try testing.expectEqual(@as(u16, 0), out_bf16_a[0]);
 
     // During live execution (`.off`): pooled and serial paths produce bit-identical f32 & bf16 outputs.
-    plan_api.session.mode = .off;
+    plan_api.current().mode = .off;
     ple_prefill_prefetch_override = false;
     try t.gatherChecked(ids, out_f32_a);
     try t.gatherQuantToBf16Checked(ids, out_bf16_a);
@@ -3883,8 +3883,8 @@ test "qwen4 ngram page-cache warm: sharded bf16 warms all shards, respects budge
 
     const saved_override = NgramTable.page_cache_override;
     defer NgramTable.page_cache_override = saved_override;
-    const saved_avail = status_mod.available_mem_override;
-    defer status_mod.available_mem_override = saved_avail;
+    const saved_avail = status_mod.shared().available_mem_override;
+    defer status_mod.shared().available_mem_override = saved_avail;
     const saved_hook = engram_store.test_hooks.on_fcntl_nocache;
     defer engram_store.test_hooks.on_fcntl_nocache = saved_hook;
 
@@ -3899,7 +3899,7 @@ test "qwen4 ngram page-cache warm: sharded bf16 warms all shards, respects budge
 
     // 1. Tight --memory-budget-gb caps eligibility even when OS reports ample free RAM.
     NgramTable.page_cache_override = null;
-    status_mod.available_mem_override = 128 * (@as(u64, 1) << 30);
+    status_mod.shared().available_mem_override = 128 * (@as(u64, 1) << 30);
     {
         var t_budget = try NgramTable.openBf16WithRamBytes(a, dir, 16 * (@as(u64, 1) << 30));
         defer t_budget.close();
@@ -4202,10 +4202,10 @@ test "ngram mmap arm: multi-file sharded bf16, single-file bf16 .bin, RowCache r
 
     const saved_override = NgramTable.page_cache_override;
     defer NgramTable.page_cache_override = saved_override;
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
+    const saved_mem = status_mod.shared().total_mem_override;
+    defer status_mod.shared().total_mem_override = saved_mem;
     NgramTable.page_cache_override = true;
-    status_mod.total_mem_override = 128 * (@as(u64, 1) << 30);
+    status_mod.shared().total_mem_override = 128 * (@as(u64, 1) << 30);
 
     // 1. Multi-file sharded BF16 (`files.len == 2`): shard_0 in shard0.safetensors, shard_1 in shard1.safetensors.
     {
@@ -4311,13 +4311,13 @@ test "qwen4 NgramTable.enforcePageCacheHeadroom deducts upcoming_bytes against r
 
     const saved_override = NgramTable.page_cache_override;
     defer NgramTable.page_cache_override = saved_override;
-    const saved_avail = status_mod.available_mem_override;
-    defer status_mod.available_mem_override = saved_avail;
+    const saved_avail = status_mod.shared().available_mem_override;
+    defer status_mod.shared().available_mem_override = saved_avail;
 
     const gib: u64 = 1 << 30;
     const budget: u64 = 64 * gib;
     NgramTable.page_cache_override = null;
-    status_mod.available_mem_override = 200 * gib;
+    status_mod.shared().available_mem_override = 200 * gib;
 
     // 1 byte above the headroom boundary stays page-cached and mapped; exact boundary downgrades.
     {

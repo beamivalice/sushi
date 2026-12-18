@@ -18,6 +18,7 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const contract = @import("../cooler_contract_test.zig");
 const test_support = @import("../test_support.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_plan = @import("qwen4_plan.zig");
@@ -924,7 +925,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 defer turn.end();
                 const wp = mlx.engine.widePhase();
                 defer wp.end();
-                const lp = ld.xfm.arch_state.qwen4.loop.?;
+                const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                 var loaded = try qwen4_loop.load(a, io, adapter_dir, geom);
                 defer loaded.deinit();
 
@@ -1412,7 +1413,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                 {
                     const wp = mlx.engine.widePhase();
                     defer wp.end();
-                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                     var loaded = try qwen4_loop.load(a, io, adapter_dir, geom);
                     defer loaded.deinit();
 
@@ -1632,7 +1633,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 {
                     const wp = mlx.engine.widePhase();
                     defer wp.end();
-                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                     const hc: usize = geom.hc_count;
                     const d: usize = geom.hidden_size;
 
@@ -1778,7 +1779,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                     defer turn.end();
                     const wp = mlx.engine.widePhase();
                     defer wp.end();
-                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                     var loaded_zero = try qwen4_loop.load(a, io, zero_dir, geom);
                     defer loaded_zero.deinit();
 
@@ -2438,7 +2439,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                 {
                     const wp = mlx.engine.widePhase();
                     defer wp.end();
-                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                     const hc: usize = geom.hc_count;
                     const d: usize = geom.hidden_size;
                     const rows: usize = 6;
@@ -2568,7 +2569,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                             verify_toks[t] = prompt[(i + t + sc_idx) % prompt_len];
                         }
                         solo_slots[i].ctx.capture_ssm_seq = sc.widths[i] >= 2;
-                        solo_slots[i].ctx.arch_ctx.qwen4.verify_rows = true;
+                        qwen4_state.ctxOf(&solo_slots[i].ctx).verify_rows = true;
                         solo_logits[i] = try solo_slots[i].forward(ld.xfm, verify_toks[0..sc.widths[i]]);
 
                         const tok_shape = [_]c_int{ 1, @intCast(sc.widths[i]) };

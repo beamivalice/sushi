@@ -15,6 +15,7 @@
 //! Leaf helper below `dsv41_mla.zig`: imports only `dsv41_kernels.zig`, `dsv41_qat.zig`,
 //! `dsv41_scope.zig`, `metal_def.zig`, `nax_gate.zig`, and `mlx.zig`.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const mlx = @import("../mlx.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
@@ -41,12 +42,7 @@ pub const KV_RING_BATCH_MAX: usize = 8;
 
 /// Replaces a unique substring in a comptime Metal source string, failing compilation if the
 /// needle moves or matches more than once so span/batch kernels stay bit-identical to upstream.
-fn replaceExact(comptime haystack: [:0]const u8, comptime needle: []const u8, comptime replacement: []const u8) [:0]const u8 {
-    @setEvalBranchQuota(200_000);
-    const idx = std.mem.indexOf(u8, haystack, needle) orelse @compileError("dsv41_mla_joined: needle not found in Metal source");
-    if (std.mem.indexOfPos(u8, haystack, idx + needle.len, needle) != null) @compileError("dsv41_mla_joined: needle matched more than once in Metal source");
-    return haystack[0..idx] ++ replacement ++ haystack[idx + needle.len ..];
-}
+const replaceExact = arch_msl.mj.replaceExact;
 
 // ── strided-destination decode attention kernels ─────────────────────────
 // `meta = {p0, total_rows, K, window, cap, nc, ratio, row_off}` (8 int32s):
@@ -74,33 +70,9 @@ pub const ATTN_MERGE_SPAN_SOURCE: [:0]const u8 = replaceExact(
 
 // Q and all three partials use the joined row l. Only the pick list is
 // indexed by the slot-local row. Each cache is a separate buffer binding.
-pub const ATTN_SPLIT_NAX_MS4_SOURCE = blk: {
-    const joined = replaceExact(kernels.ATTN_SPLIT_NAX_SOURCE, "const int p0 = meta[0],",
-        \\const auto meta = rows + l * 9;
-        \\const int stream = meta[7] & 3;
-        \\const auto ring = stream == 0 ? ring0 : stream == 1 ? ring1 : stream == 2 ? ring2 : ring3;
-        \\const auto comp = stream == 0 ? comp0 : stream == 1 ? comp1 : stream == 2 ? comp2 : comp3;
-        \\const auto topk = stream == 0 ? topk0 : stream == 1 ? topk1 : stream == 2 ? topk2 : topk3;
-        \\const int p0 = meta[0] - l,
-    );
-    const picks = replaceExact(joined, "topk[size_t(l) * K + t - nw]", "pick_row[t - nw]");
-    // Flatten only the tile loop so the NAX helpers inline and AIR can scalarize
-    // the address-taken Q, KV, score, probability and output fragments.
-    const tiles = replaceExact(picks, "for (int t0 = t_lo;",
-        \\const auto pick_row = topk + size_t(meta[8]) * K;
-        \\auto run_tiles = [&]() __attribute__((flatten, always_inline)) {
-        \\for (int t0 = t_lo;
-    );
-    break :blk replaceExact(tiles, "if (sub == 0) {",
-        \\};
-        \\run_tiles();
-        \\if (sub == 0) {
-    );
-};
+pub const ATTN_SPLIT_NAX_MS4_SOURCE = arch_msl.mj.ATTN_SPLIT_NAX_MS4_SOURCE;
 
-pub fn mergeMs4Source(comptime source: [:0]const u8) [:0]const u8 {
-    return replaceExact(replaceExact(source, "meta[0] + i", "meta[i * 9]"), "meta[7] + i", "(meta[7] >> 2) + i");
-}
+pub const mergeMs4Source = arch_msl.mj.mergeMs4Source;
 
 pub const ATTN_DEC_NAX_SPAN_SOURCE: [:0]const u8 = replaceExact(
     kernels.ATTN_DEC_NAX_SOURCE,
@@ -131,146 +103,7 @@ pub const MQ_Q_TILE: usize = 2;
 /// falling back to in-TG bitonic sort of packed `(uint(c) << 12) | idx` for `nc > 65536`;
 /// emits sorted unique compressed row ids `u_ids[0..U-1]` (`-1` past `U`), exact per-entry compact
 /// remapping `remap[L, K]` (`u in 0..U-1`, or `-1`), and `u_count[0] = U` with zero host sync.
-pub const TOPK_DEDUP_SOURCE: [:0]const u8 =
-    \\const uint tid = thread_index_in_threadgroup;
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const ushort lane = thread_index_in_simdgroup;
-    \\const int N = topk_shape[0] * topk_shape[1];
-    \\const int nc = meta[0];
-    \\if (N <= 0) {
-    \\  if (tid == 0) u_count[0] = 0;
-    \\  return;
-    \\}
-    \\threadgroup uint tg_kv[4096];
-    \\threadgroup uint tg_sg_tot[8];
-    \\if (nc <= 65536) {
-    \\  const int words = (nc > 0) ? ((nc + 31) >> 5) : 0;
-    \\  threadgroup metal::atomic_uint* bits = (threadgroup metal::atomic_uint*)tg_kv;
-    \\  threadgroup uint* wbase = tg_kv + 2048;
-    \\  for (int w = int(tid); w < words; w += 256) {
-    \\    metal::atomic_store_explicit(&bits[w], 0u, metal::memory_order_relaxed);
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int i = int(tid); i < N; i += 256) {
-    \\    const int c = topk[i];
-    \\    if (c >= 0 && c < nc) {
-    \\      metal::atomic_fetch_or_explicit(&bits[c >> 5], 1u << uint(c & 31), metal::memory_order_relaxed);
-    \\    } else {
-    \\      remap[i] = -1;
-    \\    }
-    \\    u_ids[i] = -1;
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  uint running = 0u;
-    \\  for (int base = 0; base < words; base += 256) {
-    \\    const int w = base + int(tid);
-    \\    const uint mask = (w < words) ? metal::atomic_load_explicit(&bits[w], metal::memory_order_relaxed) : 0u;
-    \\    const uint pc = metal::popcount(mask);
-    \\    const uint s_incl = metal::simd_prefix_inclusive_sum(pc);
-    \\    if (lane == 31) tg_sg_tot[sg] = s_incl;
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    uint sg_off = 0u;
-    \\    uint chunk_tot = 0u;
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint g = 0; g < 8u; ++g) {
-    \\      const uint t = tg_sg_tot[g];
-    \\      if (g < sg) sg_off += t;
-    \\      chunk_tot += t;
-    \\    }
-    \\    if (w < words) {
-    \\      const uint w_off = running + sg_off + s_incl - pc;
-    \\      wbase[w] = w_off;
-    \\      uint m = mask;
-    \\      uint out_u = w_off;
-    \\      while (m != 0u) {
-    \\        const uint b = metal::ctz(m);
-    \\        u_ids[out_u] = (w << 5) | int(b);
-    \\        out_u++;
-    \\        m &= m - 1u;
-    \\      }
-    \\    }
-    \\    running += chunk_tot;
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  }
-    \\  for (int i = int(tid); i < N; i += 256) {
-    \\    const int c = topk[i];
-    \\    if (c >= 0 && c < nc) {
-    \\      const uint w = uint(c) >> 5;
-    \\      const uint b = uint(c) & 31u;
-    \\      const uint mask = metal::atomic_load_explicit(&bits[w], metal::memory_order_relaxed);
-    \\      const uint below = (b == 0u) ? 0u : (mask & ((1u << b) - 1u));
-    \\      remap[i] = int(wbase[w] + metal::popcount(below));
-    \\    }
-    \\  }
-    \\  if (tid == 0) u_count[0] = int(running);
-    \\  return;
-    \\}
-    \\int P = 1;
-    \\while (P < N) P <<= 1;
-    \\for (int i = int(tid); i < P; i += 256) {
-    \\  uint v = 0xFFFFFFFFu;
-    \\  if (i < N) {
-    \\    const int c = topk[i];
-    \\    if (c >= 0 && c < nc) {
-    \\      v = (uint(c) << 12) | uint(i);
-    \\    } else {
-    \\      remap[i] = -1;
-    \\    }
-    \\    u_ids[i] = -1;
-    \\  }
-    \\  tg_kv[i] = v;
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\for (int k = 2; k <= P; k <<= 1) {
-    \\  for (int j = k >> 1; j > 0; j >>= 1) {
-    \\    for (int p = int(tid); p < (P >> 1); p += 256) {
-    \\      const int i = ((p & ~(j - 1)) << 1) | (p & (j - 1));
-    \\      const int ixj = i | j;
-    \\      const uint a = tg_kv[i];
-    \\      const uint b = tg_kv[ixj];
-    \\      const bool asc = ((i & k) == 0);
-    \\      if (asc ? (a > b) : (a < b)) {
-    \\        tg_kv[i] = b;
-    \\        tg_kv[ixj] = a;
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  }
-    \\}
-    \\uint running = 0u;
-    \\for (int base = 0; base < N; base += 256) {
-    \\  const int i = base + int(tid);
-    \\  uint h = 0u;
-    \\  if (i < N) {
-    \\    const uint kv = tg_kv[i];
-    \\    if (kv != 0xFFFFFFFFu) {
-    \\      h = (i == 0 || (kv >> 12) != (tg_kv[i - 1] >> 12)) ? 1u : 0u;
-    \\    }
-    \\  }
-    \\  const uint s_incl = metal::simd_prefix_inclusive_sum(h);
-    \\  if (lane == 31) tg_sg_tot[sg] = s_incl;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  uint sg_off = 0u;
-    \\  uint chunk_tot = 0u;
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint g = 0; g < 8u; ++g) {
-    \\    const uint t = tg_sg_tot[g];
-    \\    if (g < sg) sg_off += t;
-    \\    chunk_tot += t;
-    \\  }
-    \\  if (i < N) {
-    \\    const uint kv = tg_kv[i];
-    \\    if (kv != 0xFFFFFFFFu) {
-    \\      const uint u = running + sg_off + s_incl - 1u;
-    \\      if (h != 0u) u_ids[u] = int(kv >> 12);
-    \\      remap[kv & 0xFFFu] = int(u);
-    \\    }
-    \\  }
-    \\  running += chunk_tot;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\}
-    \\if (tid == 0) u_count[0] = int(running);
-;
+pub const TOPK_DEDUP_SOURCE = arch_msl.mj.TOPK_DEDUP_SOURCE;
 
 /// Unpacks only the `u_count[0]` unique FP4 rows listed in `u_ids[0..u_count-1]` into `y[0..u_count-1, :]`
 /// (exact bit-identical FP4 arithmetic to `qat_mod.UNPACK_PICKS_SOURCE`); threads for `r >= u_count[0]`
@@ -1546,7 +1379,7 @@ test "dsv41_mla_joined: effectiveSplits preserves exact 1x solo guardrail and TP
 }
 
 test "dsv41_mla_joined: metallib catalog resolves all 6 span and batch specs and rejects OOB" {
-    const catalog = @import("../metallib_catalog.zig");
+    const catalog = @import("../metallib_resolve_abi.zig");
     var res: catalog.Resolved = undefined;
 
     const dec_ins = [_]catalog.RuntimeInput{

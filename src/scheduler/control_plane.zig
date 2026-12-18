@@ -4,11 +4,13 @@
 //! Never imports `scheduler.zig`, `server.zig`, `model_load.zig`, `bills.zig`, or `static_bill.zig`.
 
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
 const chat_mod = @import("../chat.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const disk_placement = @import("../disk_placement.zig");
+const err_name = @import("../err_name.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const metrics_mod = @import("../metrics.zig");
@@ -57,14 +59,22 @@ fn warnPastStore(len: usize) void {
 /// What the caller's own cold load reports beside its error, handed back to that caller as a value (`ensureLoaded`'s
 /// out-parameter), never left on the thread for a later reader.
 pub const LoadReport = struct {
-    /// The error the load, or its files read, ended with.
-    failed: ?anyerror = null,
+    /// The error name the load, or its files read, ended with (marshaled as a string across `-Dunits`).
+    failed: model_registry_mod.FailureName = .{},
     /// The context a memory refusal names.
     context: ?model_registry_mod.MemoryContextRefusal = null,
     /// The stored failure the request was answered with fast, when it ran no load of its own.
     stored: model_registry_mod.FailureName = .{},
     text: [load_refusal_cap]u8 = undefined,
     text_len: usize = 0,
+
+    pub fn setFailed(self: *LoadReport, err: anyerror) void {
+        self.failed.set(err_name.format(err));
+    }
+
+    pub fn setFailedName(self: *LoadReport, name: []const u8) void {
+        self.failed.set(name);
+    }
 
     /// The text a setting, launch-flag or memory check wrote, which the client gets whole.
     pub fn record(self: *LoadReport, text: []const u8) void {
@@ -93,8 +103,6 @@ pub fn LoadRequestFor(comptime FitResolver: type) type {
         model_dir: []const u8,
         /// Optional single-pass catalog opened during the cold-load gate; borrowed until `done`.
         catalog: ?*const catalog_mod.CheckpointCatalog = null,
-        drafter_dir: []const u8 = "",
-        no_drafter: bool = false,
         mtp: ?bool = null,
         mtp_head_kv_quant: bool = false,
         mtp_depth: u32 = 0,
@@ -116,6 +124,9 @@ pub fn LoadRequestFor(comptime FitResolver: type) type {
 
         /// Output, read once `done`.
         outcome: model_registry_mod.LoadAttempt.Outcome = .pending,
+        /// Captured on the inference thread via `err_name.format(err)` before broadcasting `done`
+        /// so connection threads never lose cross-unit `err_name.last_tls` names across threads.
+        failed_name: model_registry_mod.FailureName = .{},
         memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null,
         refusal_text: [load_refusal_cap]u8 = undefined,
         refusal_text_len: usize = 0,
@@ -124,6 +135,10 @@ pub fn LoadRequestFor(comptime FitResolver: type) type {
         done: bool = false,
         done_mu: std.Io.Mutex = .init,
         done_cond: std.Io.Condition = .init,
+
+        pub fn outcomeErrorName(self: *const @This()) ?[]const u8 {
+            return self.failed_name.get() orelse self.outcome.errorName();
+        }
 
         pub fn recordRefusalText(self: *@This(), text: []const u8) void {
             warnPastStore(text.len);
@@ -383,7 +398,7 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
 
 /// Republishes RAM hot-cache gauges, SSD tier stats, and (when `--metrics` is active) cached session rows.
 pub fn publishHotCacheResidency(target: ResidencyTarget) void {
-    cache_stats.process.setHotBytes(publishModelGaugesWith(target.io, target.registry, target.parked_beside_live));
+    cache_stats.shared().process.setHotBytes(publishModelGaugesWith(target.io, target.registry, target.parked_beside_live));
     publishDiskStats(target.io, target.registry, target.storage, target.tiers_declined);
     if (target.metrics != null) publishCachedSessionsWith(target.io, target.registry, target.digest_mu, target.cached_sessions, target.cached_session_count, target.append_seated_sessions);
 }
@@ -608,18 +623,24 @@ pub fn rearmDeclinedTiers(
     if (revise_target.prefix_cache_mem_resolver == null) publishHotCacheResidency(revise_target.residency);
 }
 
-/// `--gpu-warm-secs` (0 = off): how long after its last prefill or decode the idle inference
-/// thread keeps the GPU awake.
-pub var gpu_warm_secs: u32 = 60;
-pub var gpu_warm_tick_ns: u64 = sched_policy.GPU_WARM_TICK_NS;
+pub const SharedState = struct {
+    /// `--gpu-warm-secs` (0 = off): how long after its last prefill or decode the idle inference
+    /// thread keeps the GPU awake.
+    gpu_warm_secs: u32 = 60,
+    gpu_warm_tick_ns: u64 = sched_policy.GPU_WARM_TICK_NS,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "control_plane_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn gpuWarmSecs() u32 {
-    return gpu_warm_secs;
+    return shared().gpu_warm_secs;
 }
 
 pub fn effectiveGpuWarmParkNs(idle_ns: ?u64, window_ns: u64) ?u64 {
     const park = sched_policy.gpuWarmParkNs(idle_ns, window_ns) orelse return null;
-    return @min(park, gpu_warm_tick_ns);
+    return @min(park, shared().gpu_warm_tick_ns);
 }
 
 /// Inference thread only. Beside a load that holds the engine's scope, a model on MLX has its queue touched in a turn
@@ -879,10 +900,10 @@ test "control_plane: rearmCheckDue and gpuWarmSecs / effectiveGpuWarmParkNs" {
     rearm.wait_ns = 0;
     try testing.expect(!rearmCheckDue(&rearm, &declined));
 
-    try testing.expectEqual(gpu_warm_secs, gpuWarmSecs());
-    const was = gpu_warm_tick_ns;
-    gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
-    defer gpu_warm_tick_ns = was;
+    try testing.expectEqual(shared().gpu_warm_secs, gpuWarmSecs());
+    const was = shared().gpu_warm_tick_ns;
+    shared().gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    defer shared().gpu_warm_tick_ns = was;
     try testing.expectEqual(@as(?u64, 10 * std.time.ns_per_ms), effectiveGpuWarmParkNs(0, 60 * std.time.ns_per_s));
     try testing.expectEqual(@as(?u64, null), effectiveGpuWarmParkNs(null, 60 * std.time.ns_per_s));
 }
@@ -1094,7 +1115,7 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
         },
     };
     var cfg_seat: model_mod.ModelConfig = .{
-        .model_type = "hy_v4_flash",
+        .model_type = "step5_vl",
         .prefix_cache = .{
             .stamped = true,
             .plan = .{

@@ -42,8 +42,6 @@ jobs:
             || { echo "::error::the local gate passed on '$GATE_SHA', but this run builds $GITHUB_SHA: run tests/gate.sh on $GITHUB_SHA, then ./release.sh"; exit 1; }
 
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: No local paths in tracked files
         run: bash tests/test_no_local_paths.sh
@@ -113,24 +111,24 @@ jobs:
 
       # Bounded: build.zig.zon is omitted while `.dependencies = .{}` so release
       # version bumps hit the warm cache instead of forcing a cold rebuild. The
-      # toolchain, submodules and Xcode prefix isolates configure-time SDK paths
-      # and serves as the restore-keys fallback so build.zig or metallib edits
-      # reuse warm .zig-cache and unchanged metallib shards incrementally.
+      # toolchain and Xcode prefix isolates configure-time SDK paths and serves as
+      # the restore-keys fallback so build.zig or metallib edits reuse warm
+      # .zig-cache and unchanged metallib shards incrementally.
       - name: Cache Zig build artifacts
         uses: actions/cache@v4
         with:
           path: |
             .zig-cache
             ~/.cache/zig
-          key: zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.submodules }}-${{ steps.setup.outputs.xcode }}-${{ hashFiles('build.zig', 'src/metallib_*.zig', 'src/tensor/metallib_*.zig', 'src/**/*.metal', 'src/*/metallib.zig') }}
+          key: zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.xcode }}-${{ hashFiles('build.zig', 'src/metallib_*.zig', 'src/tensor/metallib_*.zig', 'src/**/*.metal', 'src/*/metallib.zig') }}
           restore-keys: |
-            zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.submodules }}-${{ steps.setup.outputs.xcode }}-
+            zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.xcode }}-
 
       - name: Build sushi (Zig)
         run: |
           zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
-          # mlx-serve's engine (docs/mlx-serve-integration.md): the serve path of the Cooler archs a host may route, no MLX.
-          zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41,hy4flash -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
+          # mlx-serve's engine (docs/mlx-serve-integration.md): the serve path of the Cooler archs a host may route, zero MLX.
+          zig build engine-dylib -Doptimize=ReleaseFast -Darchs=qwen4,dsv41 -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
 
       - name: Smoke test sushi binary
         run: |
@@ -141,10 +139,9 @@ jobs:
           ./zig-out/bin/bento pack --help > /dev/null
           ./zig-out/bin/bento quant --help > /dev/null
 
-      # Static guard: the staged metallib contains the *_nax kernels, minos
-      # >= 26.2, and the built binary links no leftover brew mlx/mlx-c. A
-      # cache-miss rebuild on this runner is the stage that ships in the tarball.
-      - name: Verify staged mlx (NAX kernels + minos)
+      # Static guard: sushi.metallib contains the *_nax kernels, minos >= 26.2,
+      # and the built binary links zero MLX or libc++.
+      - name: Verify sushi metallib and linkage (NAX kernels + minos)
         run: bash tests/test_mlx_staged_nax.sh
 
       # ── CLI tarball (standalone binary + libs) ──
@@ -164,32 +161,14 @@ jobs:
           # reaches nobody who downloads a release.
           cp LICENSE LICENSE-APACHE-2.0 NOTICE "$STAGING/"
 
-          # Self-built mlx + mlx-c (scripts/build-mlx.sh): libmlxc + libmlx +
-          # sibling deps like libjaccl (@rpath-referenced — missing them causes
-          # a "no such file" dyld error at startup) + the NAX-enabled metallib,
-          # plus Sushi Cooler's own compiled metallib (`zig-out/lib/sushi.metallib`).
-          cp lib/mlx/lib/*.dylib "$STAGING/lib/"
-          cp lib/mlx/lib/mlx.metallib "$STAGING/lib/"
+          # Sushi Cooler's own compiled metallib (`zig-out/lib/sushi.metallib`) and
+          # mlx-serve's zero-MLX engine dylib (reads sushi.metallib beside it; zero non-system dylib deps).
           cp zig-out/lib/sushi.metallib "$STAGING/lib/"
-          # mlx-serve's engine: it reads sushi.metallib beside it (zero non-system dylib deps).
           cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"
 
           # Ensure write permission on staged dylibs before install_name_tool/codesign.
           chmod u+w "$STAGING/lib/"*.dylib
 
-          install_name_tool -change \
-            @rpath/libmlxc.dylib \
-            @executable_path/lib/libmlxc.dylib \
-            "$STAGING/sushi"
-
-          install_name_tool -change \
-            @rpath/libmlx.dylib \
-            @loader_path/libmlx.dylib \
-            "$STAGING/lib/libmlxc.dylib"
-
-          # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any
-          # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
-          install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
 
           # The hardened runtime rejects libraries without a Team ID, so an ad-hoc build must go without it.
           RUNTIME_FLAG=(--options runtime)
@@ -224,7 +203,7 @@ jobs:
 
       # Every staged Mach-O binary and .dylib must reference only macOS system
       # libraries or relocatable @executable_path/@loader_path/@rpath paths —
-      # never /opt/homebrew/, /usr/local/, /Users/, or other host-local paths.
+      # never /opt/homebrew/, /usr/local/, /Users/, libmlx/libmlxc, or libc++.
       - name: Verify staged dylib hygiene
         run: |
           set -euo pipefail
@@ -239,6 +218,12 @@ jobs:
           TARGETS+=("${DYLIBS[@]}")
 
           FAIL=0
+          for forbidden in "$STAGING/lib/"*libmlx* "$STAGING/lib/mlx.metallib"; do
+            if [ -e "$forbidden" ]; then
+              echo "::error::disallowed MLX artifact staged in release tarball: $forbidden" >&2
+              FAIL=1
+            fi
+          done
           for bin in "${TARGETS[@]}"; do
             if [ ! -f "$bin" ]; then
               echo "::error::expected staged Mach-O binary missing: $bin" >&2
@@ -257,8 +242,8 @@ jobs:
               [ -n "$dep" ] || continue
               if [ "$bin" = "$STAGING/bento" ]; then
                 case "$dep" in
-                  /usr/lib/libc++*|*libwebp*|*libsharpyuv*)
-                    echo "::error::disallowed C++ or webp runtime dylib in $bin: $dep" >&2
+                  /usr/lib/libc++*|*libmlx*|*libmlxc*|*libwebp*|*libsharpyuv*)
+                    echo "::error::disallowed MLX, C++, or webp runtime dylib in $bin: $dep" >&2
                     FAIL=1
                     ;;
                   /System/Library/*|/usr/lib/*)
@@ -285,8 +270,8 @@ jobs:
                 esac
               else
                 case "$dep" in
-                  *libwebp*|*libsharpyuv*)
-                    echo "::error::disallowed webp dylib reference in $bin: $dep" >&2
+                  /usr/lib/libc++*|*libmlx*|*libmlxc*|*libwebp*|*libsharpyuv*)
+                    echo "::error::disallowed MLX, C++, or webp dylib reference in $bin: $dep" >&2
                     FAIL=1
                     ;;
                   /System/Library/*|/usr/lib/*|@executable_path/*|@loader_path/*|@rpath/*)
@@ -300,7 +285,7 @@ jobs:
             done <<< "$DEPS"
           done
           if [ "$FAIL" -ne 0 ]; then
-            echo "::error::staged dylib hygiene check failed — only /System/Library/*, /usr/lib/*, @executable_path/*, @loader_path/*, and @rpath/* are allowed" >&2
+            echo "::error::staged dylib hygiene check failed — zero MLX/libc++ and only /System/Library/*, /usr/lib/*, @executable_path/*, @loader_path/*, and @rpath/* are allowed" >&2
             exit 1
           fi
 

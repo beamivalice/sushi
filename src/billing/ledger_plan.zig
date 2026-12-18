@@ -3,6 +3,7 @@
 //! `streaming_budget.zig`, or `bills.zig`) so dropping legacy MLX in 2.0 leaves the static-bill
 //! ledger planner untouched.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const arch_config = @import("../arch/config.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const cooler_side = @import("../cooler_side.zig");
@@ -10,7 +11,7 @@ const model_mod = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const ledger_mod = @import("ledger.zig");
 const prefill_plan = @import("../prefill_plan.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const bills_machine = @import("machine.zig");
 const bills_policy = @import("policy.zig");
@@ -228,7 +229,7 @@ pub const LedgerContext = struct { tokens: u32, source: ContextSource };
 /// model bill leaves, computed once by the caller): `--ctx-size`, else the model's `ctx_size` setting, else the context a
 /// session pinned, else `fits`.
 pub fn ledgerContext(config: *const model_mod.ModelConfig, fits: u32) LedgerContext {
-    const manual = model_settings.contextPick(launch_state.server_config.max_context_size, config.overrides.ctx);
+    const manual = model_settings.contextPick(launch_state.shared().server_config.max_context_size, config.overrides.ctx);
     if (manual.value > 0) return .{ .tokens = manual.value, .source = if (manual.source == .flag) .flag else .setting };
     if (config.pinned_context > 0) return .{ .tokens = config.pinned_context, .source = .pinned };
     return .{ .tokens = fits, .source = .auto };
@@ -791,16 +792,19 @@ pub fn ledgerWarmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u64,
     return t.at(bills_policy.warmReach(config, chunk));
 }
 
-/// Test seam: false makes the load-time pin the width again.
-pub var per_request_chunk_override: ?bool = null;
+pub const SharedState = struct {
+    per_request_chunk_override: ?bool = null,
+    adaptive_chunk_override: ?bool = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "billing_ledger_plan_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn perRequestPrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
     if (!config.perRequestPrefillChunk()) return false;
-    return per_request_chunk_override orelse true;
+    return shared().per_request_chunk_override orelse true;
 }
-
-/// Test seam: false turns the per-chunk adaptive width off.
-pub var adaptive_chunk_override: ?bool = null;
 
 /// The per-chunk adaptive width: subordinate to the per-request gate, and only where the bounds leave the width a
 /// choice: min == max pins it and turns widening off.
@@ -810,7 +814,7 @@ pub fn adaptivePrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
     if (!perRequestPrefillChunkEnabled(config)) return false;
     const b = chunkBoundsOf(config);
     if (b.min >= b.max) return false;
-    return adaptive_chunk_override orelse true;
+    return shared().adaptive_chunk_override orelse true;
 }
 
 /// The narrowest width a request can step down to on the per-request ladder: its floor. Null where the width is pinned
@@ -914,7 +918,7 @@ pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64
     const span: u64 = seq -| @min(matched, seq);
     var n: u64 = seq / stride -| @min(matched, seq) / stride;
     if (prefill_plan.endSnapshotTaken(@intCast(span), matched > 0, prefill_plan.SSM_SNAPSHOT_BACKOFF)) n += 1;
-    if (launch_state.ssm_checkpoint_max > 0) n = @min(n, launch_state.ssm_checkpoint_max);
+    if (launch_state.shared().ssm_checkpoint_max > 0) n = @min(n, launch_state.shared().ssm_checkpoint_max);
     if (bills_policy.ssmResidentCap(config)) |cap| n = @min(n, cap);
     return n * per_cp;
 }

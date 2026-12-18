@@ -9,7 +9,7 @@
 //! - concrete architecture folders (`src/<arch>/...`),
 //! - the single architecture registry (`src/arch/registry.zig`),
 //! - test-only files (`*_test.zig`, `*test_support.zig`) and test roots (`src/tests.zig`, `src/tests_*.zig`),
-//! - offline converter (`src/encoder/...`) and offline microbenches (`src/exl3_ubench/...`, `src/ubench_*.zig`).
+//! - offline converter (`src/bento/...`) and offline microbenches (`src/exl3_ubench/...`, `src/ubench_*.zig`).
 //! Inside checked shared files, `test` blocks and private test-only helpers (`rule.testOnly`) are skipped so
 //! unit tests may reference model types while production paths remain architecture-agnostic.
 //!
@@ -32,7 +32,7 @@ const shared_subdirs = [_][]const u8{
     "prefix",
     "arch",
     "assets",
-    "encoder",
+    "bento",
     "exl3",
     "exl3_ubench",
     "expert_stream",
@@ -101,17 +101,26 @@ fn isConcreteArchPath(path: []const u8) bool {
     return !inList(&shared_subdirs, rest[0..slash]);
 }
 
+fn isArchUnitShim(path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, "src/") or !std.mem.endsWith(u8, path, "_unit.zig")) return false;
+    const rest = path["src/".len .. path.len - "_unit.zig".len];
+    if (std.mem.indexOfScalar(u8, rest, '/') != null) return false;
+    return !std.mem.eql(u8, rest, "cooler") and !std.mem.eql(u8, rest, "host") and !std.mem.eql(u8, rest, "exl3") and !std.mem.eql(u8, rest, "bento");
+}
+
 fn isExemptFile(path: []const u8) bool {
     if (!std.mem.startsWith(u8, path, "src/")) return true;
-    if (isConcreteArchPath(path)) return true;
-    if (std.mem.eql(u8, path, "src/arch/registry.zig")) return true;
+    if (isConcreteArchPath(path) or isArchUnitShim(path)) return true;
+    if (std.mem.eql(u8, path, "src/arch/registry.zig") or
+        std.mem.eql(u8, path, "src/arch/meta.zig") or
+        std.mem.eql(u8, path, "src/arch/metallib_registry.zig")) return true;
     if (rule.testFile(path)) return true;
     const base = std.fs.path.basename(path);
     if (std.mem.eql(u8, path, "src/tests.zig") or
         (std.mem.eql(u8, std.fs.path.dirname(path) orelse "", "src") and std.mem.startsWith(u8, base, "tests_")))
         return true;
-    if (std.mem.startsWith(u8, path, "src/encoder/") or std.mem.startsWith(u8, path, "src/exl3_ubench/") or std.mem.startsWith(u8, path, "src/litegpu/")) return true;
-    if (std.mem.eql(u8, path, "src/bento_host.zig") or std.mem.eql(u8, path, "src/litegpu_main.zig") or std.mem.eql(u8, path, "src/ubench_main.zig") or std.mem.eql(u8, path, "src/ubench_report.zig") or std.mem.eql(u8, path, "src/ubench_shared.zig")) return true;
+    if (std.mem.startsWith(u8, path, "src/bento/") or std.mem.startsWith(u8, path, "src/exl3_ubench/") or std.mem.startsWith(u8, path, "src/litegpu/")) return true;
+    if (std.mem.eql(u8, path, "src/bento_host.zig") or std.mem.eql(u8, path, "src/bento_link_host.zig") or std.mem.eql(u8, path, "src/bento_unit_host.zig") or std.mem.eql(u8, path, "src/litegpu_main.zig") or std.mem.eql(u8, path, "src/ubench_main.zig") or std.mem.eql(u8, path, "src/ubench_report.zig") or std.mem.eql(u8, path, "src/ubench_shared.zig")) return true;
     return false;
 }
 

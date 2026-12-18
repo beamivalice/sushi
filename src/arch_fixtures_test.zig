@@ -6,7 +6,7 @@ const model_mod = @import("model.zig");
 const std = @import("std");
 
 fn declOf(comptime name: []const u8, comptime decl: []const u8) ?[]const u8 {
-    const fx = arch_chat.Fixtures(name);
+    const fx = @import("module_root").arch_registry_test.Fixtures(name);
     return if (@hasDecl(fx, decl)) @field(fx, decl) else null;
 }
 

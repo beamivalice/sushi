@@ -1,5 +1,6 @@
 //! EXL3 multi-row SIMD, SMAT, and NAX projection launchers, column slices, counted/pending/thru/dyn/RoPE paths.
 const std = @import("std");
+const exl3_call = @import("call.zig");
 const device = @import("sushi_device");
 const policy = @import("policy.zig");
 const exl3 = @import("expert_exl3.zig");
@@ -524,7 +525,8 @@ pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, 
     return applyCountedRows(s, kernel, &.{ x, a[0], a[1], a[2], b[0], b[1], b[2] }, cfg);
 }
 
-pub fn rowsKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
+pub fn rowsKernel(g: RowsGeom) anyerror!mlx.mlx_fast_metal_kernel {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_dispatch_rowsKernel", .{g});
     return rowsKernelFor(g, kernels.activeDecode());
 }
 
@@ -648,7 +650,8 @@ pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
 /// trellis `[in/16, out/16, n]` (or a one-matrix bank), its `suh [in]` and `svh [out]`: `projectIndexed`'s
 /// numbers, each weight decoded once for all rows. Returns `[rows, out]` in x's dtype, rounded once from the f32 sum. A bank `[G, in/16, out/16, n]` takes
 /// `x` `[G * rows, in]`, group g's rows contiguous, `suh [G, in]` and `svh [G, out]`, and returns `[G * rows, out]`.
-pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode) !mlx.mlx_array {
+pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_dispatch_projectRows", .{s, x, trellis, suh, svh, mode});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or ts.len < 3) return error.BadExl3Shape;
@@ -793,7 +796,8 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     return flat;
 }
 
-pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int) !mlx.mlx_array {
+pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_dispatch_projectRowsWith", .{s, x, trellis, suh, svh, g, kernel, seg_bounds});
     return projectRowsKernel(s, x, trellis, suh, svh, g, kernel, seg_bounds, false, false, false);
 }
 

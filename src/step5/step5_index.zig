@@ -6,6 +6,7 @@
 //!
 //! Reference math verified verbatim from `Step-5-Preview-BF16/inference/kernel.py:45-1195,1921-2190`.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const sparse = @import("../sparse_select.zig");
@@ -17,44 +18,7 @@ pub const max_hpg: c_int = 8;
 
 /// Exact OCP FP8 E4M3fn encode (round-to-nearest-even, saturating finite >448 to 0x7E, NaN to 0x7F)
 /// and exact decode via half-scale trick (ported from MLX `fp8.h` / PyTorch `Float8_e4m3fn.h`).
-pub const E4M3_HEADER: [:0]const u8 =
-    \\inline uint8_t step5_f32_to_e4m3(float f) {
-    \\  uint32_t f_bits = as_type<uint32_t>(f);
-    \\  const uint32_t sign = f_bits & 0x80000000u;
-    \\  f_bits ^= sign;
-    \\  if (f_bits > 0x7F800000u) return static_cast<uint8_t>(0x7Fu | (sign >> 24));
-    \\  constexpr uint32_t fp8_max = 543u << 21;
-    \\  constexpr uint32_t denorm_mask = 141u << 23;
-    \\  uint8_t bits;
-    \\  if (f_bits >= fp8_max) {
-    \\    bits = 0x7Eu;
-    \\  } else if (f_bits < (121u << 23)) {
-    \\    const uint32_t tmp = as_type<uint32_t>(as_type<float>(f_bits) + as_type<float>(denorm_mask));
-    \\    bits = static_cast<uint8_t>(tmp - denorm_mask);
-    \\  } else {
-    \\    const uint32_t mant_odd = (f_bits >> 20) & 1u;
-    \\    f_bits += (static_cast<uint32_t>(7 - 127) << 23) + 0x7FFFFu + mant_odd;
-    \\    bits = static_cast<uint8_t>(f_bits >> 20);
-    \\  }
-    \\  return static_cast<uint8_t>(bits | (sign >> 24));
-    \\}
-    \\inline float step5_e4m3_to_f32(uint8_t bits) {
-    \\  const uint16_t v = uint16_t(bits & 127u);
-    \\  const uint16_t sign_bit = uint16_t((bits >> 7) & 1u) << 15;
-    \\  const uint16_t u = uint16_t((v << 7) | (((v + 1u) >> 7) << 14) | sign_bit);
-    \\  return static_cast<float>(as_type<half>(u) * half(256.0f));
-    \\}
-    \\inline float4 step5_e4m3_decode4(uint w) {
-    \\  return float4(
-    \\    step5_e4m3_to_f32(uint8_t(w & 0xFFu)),
-    \\    step5_e4m3_to_f32(uint8_t((w >> 8) & 0xFFu)),
-    \\    step5_e4m3_to_f32(uint8_t((w >> 16) & 0xFFu)),
-    \\    step5_e4m3_to_f32(uint8_t((w >> 24) & 0xFFu)));
-    \\}
-    \\inline float step5_round_e4m3_f32(bfloat16_t v) {
-    \\  return step5_e4m3_to_f32(step5_f32_to_e4m3(static_cast<float>(v)));
-    \\}
-;
+pub const E4M3_HEADER = arch_msl.step5_index.E4M3_HEADER;
 
 /// Host-side exact FP8 E4M3fn encode (matching `step5_f32_to_e4m3` bit-for-bit).
 pub fn hostF32ToE4m3(f: f32) u8 {
@@ -95,64 +59,7 @@ pub fn hostE4m3ToF32(bits: u8) f32 {
 
 /// Normalizes one head of one token (RMSNorm `1+w` for Q, LayerNorm `w+b` for K, with weights rounded to BF16
 /// per `kernel.py:1977-1979`), materializes the BF16 barrier, then applies NeoX RoPE to the leading `2*HALF` dims.
-pub const idx_norm_rope_source: [:0]const u8 =
-    \\constexpr uint TG = 64u;
-    \\const uint tid = thread_position_in_threadgroup.x;
-    \\const uint h = threadgroup_position_in_grid.x;
-    \\const uint t = threadgroup_position_in_grid.y;
-    \\const size_t off = (size_t(t) * size_t(NH) + size_t(h)) * size_t(D);
-    \\const device bfloat16_t* src = x + off;
-    \\device bfloat16_t* dst = out + off;
-    \\threadgroup float sg_sum[2], sg_sq[2];
-    \\threadgroup bfloat16_t norm_buf[256];
-    \\float lsum = 0.0f, lsq = 0.0f;
-    \\for (uint c = tid; c < uint(D); c += TG) {
-    \\  const float v = static_cast<float>(src[c]);
-    \\  lsum += v;
-    \\  lsq += v * v;
-    \\}
-    \\lsum = metal::simd_sum(lsum);
-    \\lsq = metal::simd_sum(lsq);
-    \\if (thread_index_in_simdgroup == 0u) {
-    \\  sg_sum[simdgroup_index_in_threadgroup] = lsum;
-    \\  sg_sq[simdgroup_index_in_threadgroup] = lsq;
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float inv_d = 1.0f / static_cast<float>(D);
-    \\const float mean = SUBTRACT_MEAN ? ((sg_sum[0] + sg_sum[1]) * inv_d) : 0.0f;
-    \\const float raw_var = (sg_sq[0] + sg_sq[1]) * inv_d - (SUBTRACT_MEAN ? (mean * mean) : 0.0f);
-    \\const float rstd = metal::precise::rsqrt(metal::max(raw_var, 0.0f) + as_type<float>(EPS));
-    \\const float wb = as_type<float>(W_BIAS);
-    \\for (uint c = tid; c < uint(D); c += TG) {
-    \\  const float v = static_cast<float>(src[c]);
-    \\#ifdef SUSHI_METALLIB
-    \\  const float wc = sushi_fc_round(sushi_fc_ld(w, size_t(c), TW_DT), SUSHI_DT_BF16);
-    \\#else
-    \\  const float wc = static_cast<float>(static_cast<bfloat16_t>(w[c]));
-    \\#endif
-    \\  float y = (v - mean) * rstd * (wc + wb);
-    \\#ifdef SUSHI_METALLIB
-    \\  if (HAS_BIAS) y += sushi_fc_round(sushi_fc_ld(b, size_t(c), TB_DT), SUSHI_DT_BF16);
-    \\#else
-    \\  if (HAS_BIAS) y += static_cast<float>(static_cast<bfloat16_t>(b[c]));
-    \\#endif
-    \\  norm_buf[c] = static_cast<bfloat16_t>(y);
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float p = static_cast<float>(PER_ROW ? pos[t] : (pos[0] + int(t)));
-    \\for (uint i = tid; i < uint(HALF); i += TG) {
-    \\  const float angle = p * inv_freq[i];
-    \\  const float cos_v = static_cast<float>(static_cast<bfloat16_t>(metal::precise::cos(angle)));
-    \\  const float sin_v = static_cast<float>(static_cast<bfloat16_t>(metal::precise::sin(angle)));
-    \\  const float v0 = static_cast<float>(norm_buf[i]);
-    \\  const float v1 = static_cast<float>(norm_buf[i + uint(HALF)]);
-    \\  dst[i] = static_cast<bfloat16_t>(v0 * cos_v - v1 * sin_v);
-    \\  dst[i + uint(HALF)] = static_cast<bfloat16_t>(v0 * sin_v + v1 * cos_v);
-    \\}
-    \\for (uint c = 2u * uint(HALF) + tid; c < uint(D); c += TG) {
-    \\  dst[c] = norm_buf[c];
-    \\}
-;
+pub const idx_norm_rope_source = arch_msl.step5_index.idx_norm_rope_source;
 
 var idx_nr_kernel: ?api.Kernel = null;
 
@@ -237,36 +144,7 @@ pub fn normRope(
 /// Compresses `num_regions` complete regions of `RSIZE` tokens from `index_k [N, D]` and `index_z [N, D]` BF16
 /// into FP8 E4M3fn `summary [num_regions, D]` UINT8. Uses global scalar max across the `(RSIZE, D)` tile to
 /// match `kernel.py:331-345` (`summary.to(bfloat16).to(float8_e4m3fn)`).
-pub const csa_compress_source: [:0]const u8 =
-    \\constexpr uint TG = 64u;
-    \\const uint tid = thread_position_in_threadgroup.x;
-    \\const uint r = threadgroup_position_in_grid.y;
-    \\const size_t base = size_t(r) * size_t(RSIZE) * size_t(D);
-    \\threadgroup float sg_max[2];
-    \\float lmax = -INFINITY;
-    \\for (uint c = tid; c < uint(D); c += TG) {
-    \\  for (int t = 0; t < RSIZE; ++t) {
-    \\    lmax = metal::max(lmax, static_cast<float>(z[base + size_t(t) * size_t(D) + size_t(c)]));
-    \\  }
-    \\}
-    \\lmax = metal::simd_max(lmax);
-    \\if (thread_index_in_simdgroup == 0u) sg_max[simdgroup_index_in_threadgroup] = lmax;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float shift = metal::max(sg_max[0], sg_max[1]);
-    \\device uint8_t* dst = out + size_t(r) * size_t(D);
-    \\for (uint c = tid; c < uint(D); c += TG) {
-    \\  float denom = 0.0f;
-    \\  float num = 0.0f;
-    \\  for (int t = 0; t < RSIZE; ++t) {
-    \\    const size_t idx = base + size_t(t) * size_t(D) + size_t(c);
-    \\    const float w = metal::precise::exp(static_cast<float>(z[idx]) - shift);
-    \\    denom += w;
-    \\    num += w * static_cast<float>(k[idx]);
-    \\  }
-    \\  const float val = (denom > 0.0f) ? (num / metal::max(denom, 1e-20f)) : 0.0f;
-    \\  dst[c] = step5_f32_to_e4m3(static_cast<float>(static_cast<bfloat16_t>(val)));
-    \\}
-;
+pub const csa_compress_source = arch_msl.step5_index.csa_compress_source;
 
 var csa_kernel: ?api.Kernel = null;
 
@@ -308,60 +186,7 @@ pub fn compressRegions(_: api.Stream, k: Arr, z: Arr, rsize: c_int) !Arr {
 /// summary buffer `[R_total, D]` UINT8 while rounding `q [T, G * HPG * D]` BF16 through E4M3fn in registers.
 /// Each 128-thread threadgroup scores 1 `(query t, KV group g)` against `128 / HPG` regions (32 regions at HPG=4).
 /// Regions `r >= q_pos / RSIZE` receive `-INFINITY` (strictly past completed history).
-pub const idx_score_source: [:0]const u8 =
-    \\constexpr uint TG = 128u;
-    \\const uint tid = thread_position_in_threadgroup.x;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint t = threadgroup_position_in_grid.y;
-    \\const uint g = threadgroup_position_in_grid.z;
-    \\const uint R_total = uint(summary_shape[0]);
-    \\const uint T_total = uint(q_shape[0]);
-    \\const uint rpt = TG / uint(HPG);
-    \\const uint r0 = threadgroup_position_in_grid.x * rpt;
-    \\const uint rr = tid / uint(HPG);
-    \\const uint h = tid % uint(HPG);
-    \\const uint r = r0 + rr;
-    \\const int q_pos = PER_ROW ? pos[t] : (pos[0] + int(t));
-    \\const uint visible = uint(metal::max(q_pos / RSIZE, 0));
-    \\const size_t out_row = (size_t(g) * size_t(T_total) + size_t(t)) * size_t(R_total);
-    \\if (r0 >= visible) {
-    \\  if (h == 0u && r < R_total) scores[out_row + size_t(r)] = -INFINITY;
-    \\  return;
-    \\}
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup float qs[8 * 256];
-    \\#else
-    \\threadgroup float qs[HPG * D];
-    \\#endif
-    \\const size_t q_base = (size_t(t) * size_t(G) + size_t(g)) * size_t(HPG) * size_t(D);
-    \\for (uint idx = tid; idx < uint(HPG * D); idx += TG) {
-    \\  qs[idx] = step5_round_e4m3_f32(q[q_base + size_t(idx)]);
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\float dot = 0.0f;
-    \\if (r < visible && r < R_total) {
-    \\  const uint d4 = uint(D) >> 2;
-    \\  const device uint* kr4 = reinterpret_cast<const device uint*>(summary + size_t(r) * size_t(D));
-    \\  const threadgroup float4* qh4 = reinterpret_cast<const threadgroup float4*>(qs + size_t(h) * size_t(D));
-    \\  for (uint j = 0u; j < d4; ++j) {
-    \\    const float4 kv = step5_e4m3_decode4(kr4[j]);
-    \\    const float4 qv = qh4[j];
-    \\    dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
-    \\  }
-    \\}
-    \\const float wv = w[(size_t(t) * size_t(G) + size_t(g)) * size_t(HPG) + size_t(h)];
-    \\const float term = metal::max(dot, 0.0f) * wv;
-    \\const uint first = lane - h;
-    \\float total = 0.0f;
-    \\#pragma clang loop unroll(full)
-    \\for (int hh = 0; hh < 8; ++hh) {
-    \\  if (hh >= HPG) break;
-    \\  total += metal::simd_shuffle(term, ushort(first + uint(hh)));
-    \\}
-    \\if (h == 0u && r < R_total) {
-    \\  scores[out_row + size_t(r)] = (r < visible) ? total : -INFINITY;
-    \\}
-;
+pub const idx_score_source = arch_msl.step5_index.idx_score_source;
 
 var idx_score_kernel: ?api.Kernel = null;
 
@@ -428,88 +253,17 @@ pub fn scoreRegions(
 /// Per-KV-group top-k selection (`sparse_select.TOPK_BODY`) + force-append of the query's current region.
 /// Output `packed [G * T, topk + 1]` int32 holds `region_id | (valid_tokens << 24)` (`-1` tail padding),
 /// and `counts [G * T]` int32 holds `min(visible_history, topk) + 1`.
-pub const idx_select_source: [:0]const u8 = "#pragma clang fp contract(off)\n" ++ sparse.TOPK_PRE ++
-    \\const int row = int(threadgroup_position_in_grid.y);
-    \\const int T_total = meta[0];
-    \\const int RSIZE = meta[1];
-    \\const int R_total = meta[2];
-    \\const int topk = kk[0];
-    \\const int stride_out = topk + 1;
-    \\const int t = row % T_total;
-    \\const int q_pos = PER_ROW ? qpos[t] : (qpos[0] + t);
-    \\const int curr_reg = metal::max(q_pos / RSIZE, 0);
-    \\const int visible = metal::min(curr_reg, R_total);
-    \\const int valid_curr = metal::clamp(q_pos + 1 - curr_reg * RSIZE, 0, RSIZE);
-    \\device int* dst = packed + size_t(row) * size_t(stride_out);
-    \\if (visible <= topk) {
-    \\  for (int i = int(tid); i < stride_out; i += TG) {
-    \\    if (i < visible) dst[i] = i | (RSIZE << 24);
-    \\    else if (i == visible) dst[i] = curr_reg | (valid_curr << 24);
-    \\    else dst[i] = -1;
-    \\  }
-    \\  if (tid == 0u) counts[row] = visible + 1;
-    \\  return;
-    \\}
-    \\const int n = visible;
-    \\const auto xr = x + size_t(row) * size_t(x_shape[1]);
-    \\#define ELEM(i) sushi_key(xr[i])
-    \\#define EMIT(p, i) dst[(p)] = int(i) | (RSIZE << 24)
-    \\
-++ sparse.TOPK_BODY ++
-    \\if (tid == 0u) {
-    \\  dst[topk] = curr_reg | (valid_curr << 24);
-    \\  counts[row] = topk + 1;
-    \\}
-;
+pub const idx_select_source = arch_msl.step5_index.idx_select_source;
 
-pub const idx_select_chunk_source: [:0]const u8 = "#pragma clang fp contract(off)\n" ++ sparse.TOPK_PRE ++
-    \\const int row = int(threadgroup_position_in_grid.y);
-    \\const int sp = int(threadgroup_position_in_grid.x);
-    \\const int S = kk[1];
-    \\const int T_total = meta[0];
-    \\const int RSIZE = meta[1];
-    \\const int R_total = meta[2];
-    \\const int t = row % T_total;
-    \\const int q_pos = PER_ROW ? qpos[t] : (qpos[0] + t);
-    \\const int curr_reg = metal::max(q_pos / RSIZE, 0);
-    \\const int visible = metal::min(curr_reg, R_total);
-    \\const size_t c0 = size_t(visible) * size_t(sp) / size_t(S);
-    \\const int n = int(size_t(visible) * size_t(sp + 1) / size_t(S) - c0);
-    \\const auto xr = x + size_t(row) * size_t(x_shape[1]) + c0;
-    \\#define ELEM(i) sushi_key(xr[i])
-    \\#define EMIT(p, i) cand[(size_t(row) * size_t(S) + size_t(sp)) * size_t(kk[0]) + (p)] = int(c0) + (i)
-    \\
-++ sparse.TOPK_BODY;
+pub const idx_select_chunk_source = arch_msl.step5_index.idx_select_chunk_source;
 
-pub const idx_select_merge_source: [:0]const u8 = "#pragma clang fp contract(off)\n" ++ sparse.TOPK_PRE ++
-    \\const int row = int(threadgroup_position_in_grid.y);
-    \\const int T_total = meta[0];
-    \\const int RSIZE = meta[1];
-    \\const int topk = kk[0];
-    \\const int stride_out = topk + 1;
-    \\const int t = row % T_total;
-    \\const int q_pos = PER_ROW ? qpos[t] : (qpos[0] + t);
-    \\const int curr_reg = metal::max(q_pos / RSIZE, 0);
-    \\const int valid_curr = metal::clamp(q_pos + 1 - curr_reg * RSIZE, 0, RSIZE);
-    \\device int* dst = packed + size_t(row) * size_t(stride_out);
-    \\const int n = ids_shape[1];
-    \\const auto xr = x + size_t(row) * size_t(x_shape[1]);
-    \\const auto ir = ids + size_t(row) * size_t(n);
-    \\#define ELEM(i) sushi_key(xr[ir[i]])
-    \\#define EMIT(p, i) dst[(p)] = ir[i] | (RSIZE << 24)
-    \\
-++ sparse.TOPK_BODY ++
-    \\if (tid == 0u) {
-    \\  dst[topk] = curr_reg | (valid_curr << 24);
-    \\  counts[row] = topk + 1;
-    \\}
-;
+pub const idx_select_merge_source = arch_msl.step5_index.idx_select_merge_source;
 
 /// Override threadgroup width for Step-5 top-k kernels when a GPU caps them below `sparse.topk_tg`.
 pub var select_tg: ?usize = null;
 
 fn selectTg() c_int {
-    return @intCast(select_tg orelse sparse.topk_tg);
+    return @intCast(select_tg orelse sparse.shared().topk_tg);
 }
 
 var idx_select_kernel: ?api.Kernel = null;
@@ -691,14 +445,14 @@ pub fn probeTopk(s: api.Stream) void {
 pub fn probeTopkChecked(s: api.Stream) !void {
     const scope = api.enter(s);
     defer scope.end();
-    const widest_sparse = sparse.topk_tg;
+    const widest_sparse = sparse.shared().topk_tg;
     const saved_select = select_tg;
     errdefer {
-        sparse.topk_tg = widest_sparse;
+        sparse.shared().topk_tg = widest_sparse;
         select_tg = saved_select;
     }
     try sparse.probeTopk(s);
-    var cur = saved_select orelse sparse.topk_tg;
+    var cur = saved_select orelse sparse.shared().topk_tg;
     const widest = cur;
     while (true) {
         select_tg = cur;
@@ -708,7 +462,7 @@ pub fn probeTopkChecked(s: api.Stream) !void {
             continue;
         };
         if (cur < widest) log.info("[step5] index select runs {d} threads a group on this GPU (widest {d})\n", .{ cur, widest });
-        if (cur == sparse.topk_tg) select_tg = null;
+        if (cur == sparse.shared().topk_tg) select_tg = null;
         return;
     }
 }
@@ -920,14 +674,14 @@ test "step5 index: probeTopk steps down threadgroup width on grant_cap=512 (M1/M
     const was_en = api.engine.enabled;
     const was_cap = kernel.grant_cap;
     const was_name = kernel.grant_cap_name;
-    const was_sparse_tg = sparse.topk_tg;
+    const was_sparse_tg = sparse.shared().topk_tg;
     const was_select_tg = select_tg;
     api.engine.enabled = true;
     defer {
         @import("../test_support.zig").restoreEngine(was_en);
         kernel.grant_cap = was_cap;
         kernel.grant_cap_name = was_name;
-        sparse.topk_tg = was_sparse_tg;
+        sparse.shared().topk_tg = was_sparse_tg;
         select_tg = was_select_tg;
     }
 
@@ -935,7 +689,7 @@ test "step5 index: probeTopk steps down threadgroup width on grant_cap=512 (M1/M
     const scope = api.enter(s);
     defer scope.end();
 
-    sparse.topk_tg = 1024;
+    sparse.shared().topk_tg = 1024;
     select_tg = null;
     kernel.grant_cap = 512;
     kernel.grant_cap_name = "sushi_step5_idx_select";

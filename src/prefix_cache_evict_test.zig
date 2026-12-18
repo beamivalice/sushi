@@ -2212,15 +2212,15 @@ test "HotPrefixCache: a capacity eviction is counted with its bytes in the hot t
     var cache = HotPrefixCache.init(testing.allocator, 8);
     defer cache.deinit();
     try appendCounterStubs(&cache);
-    const before = cache_stats.process.snapshot();
+    const before = cache_stats.shared().process.snapshot();
     cache.evictOneLru("count cap", null);
-    const after = cache_stats.process.snapshot();
+    const after = cache_stats.shared().process.snapshot();
     try testing.expectEqual(before.evictions[0] + 1, after.evictions[0]);
     try testing.expectEqual(before.evicted_bytes[0] + 100, after.evicted_bytes[0]);
     try testing.expectEqual(before.evictions[1], after.evictions[1]);
     // An invalidation (a failed check) is not a capacity eviction.
     cache.evictAt(0, "QSA history check");
-    try testing.expectEqual(before.evictions[0] + 1, cache_stats.process.snapshot().evictions[0]);
+    try testing.expectEqual(before.evictions[0] + 1, cache_stats.shared().process.snapshot().evictions[0]);
 }
 
 test "HotPrefixCache: entries evicted to admit a prefill are hot-tier evictions" {
@@ -2232,10 +2232,10 @@ test "HotPrefixCache: entries evicted to admit a prefill are hot-tier evictions"
             return false;
         }
     };
-    const before = cache_stats.process.snapshot();
+    const before = cache_stats.shared().process.snapshot();
     const rep = cache.evictLruToAdmit(1 << 20, null, Never.call, false);
     try testing.expectEqual(@as(usize, 2), rep.entries);
-    const after = cache_stats.process.snapshot();
+    const after = cache_stats.shared().process.snapshot();
     try testing.expectEqual(before.evictions[0] + 2, after.evictions[0]);
     try testing.expectEqual(before.evicted_bytes[0] + 300, after.evicted_bytes[0]);
 }
@@ -3232,9 +3232,9 @@ test "HotPrefixCache: evictOldestForTokens and evictOldestForTokensDeferringSpil
         const bytes_probationary = hc.entries.items[1].kv_bytes;
         try testing.expect(hc.entries.items[0].last_used < hc.entries.items[1].last_used);
 
-        const snap_before = cache_stats.process.snapshot();
+        const snap_before = cache_stats.shared().process.snapshot();
         const freed = hc.evictOldestForTokens(128, &.{});
-        const snap_after = cache_stats.process.snapshot();
+        const snap_after = cache_stats.shared().process.snapshot();
         try testing.expectEqual(@as(u64, 128), freed);
         try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
         try testing.expectEqual(id_protected, hc.entries.items[0].id);
@@ -3257,9 +3257,9 @@ test "HotPrefixCache: evictOldestForTokens and evictOldestForTokensDeferringSpil
         const bytes_prob = hc.entries.items[1].kv_bytes;
 
         // Protecting the probationary entry forces eviction of the protected entry instead.
-        const before_protect = cache_stats.process.snapshot();
+        const before_protect = cache_stats.shared().process.snapshot();
         try testing.expectEqual(@as(u64, 4), hc.evictOldestForTokensDeferringSpill(4, &.{20}));
-        const after_protect = cache_stats.process.snapshot();
+        const after_protect = cache_stats.shared().process.snapshot();
         try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
         try testing.expectEqual(@as(u64, 20), hc.entries.items[0].id);
         try testing.expectEqual(before_protect.evictions[hot_idx] + 1, after_protect.evictions[hot_idx]);
@@ -3269,9 +3269,9 @@ test "HotPrefixCache: evictOldestForTokens and evictOldestForTokensDeferringSpil
         try appendTokenStub(&hc, &.{ 9, 10, 11, 12 }, 1);
         hc.entries.items[1].id = 30;
         hc.entries.items[1].protected = true;
-        const before_slru = cache_stats.process.snapshot();
+        const before_slru = cache_stats.shared().process.snapshot();
         try testing.expectEqual(@as(u64, 4), hc.evictOldestForTokensDeferringSpill(4, &.{}));
-        const after_slru = cache_stats.process.snapshot();
+        const after_slru = cache_stats.shared().process.snapshot();
         try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
         try testing.expectEqual(@as(u64, 30), hc.entries.items[0].id);
         try testing.expectEqual(before_slru.evictions[hot_idx] + 1, after_slru.evictions[hot_idx]);

@@ -11,6 +11,7 @@ const Trunk = trunk_mod.Trunk;
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const qwen4_common = @import("qwen4_common.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -98,7 +99,7 @@ pub fn packedGatherTail(budget: u64, ratio: u64) ?[2]usize {
 /// full-attention layer's keys as the cache holds them, at the tail's width. Their pipelines follow the model's geometry
 /// and the cache's quantization, not how many keys there are, so they need no long prefill.
 pub fn warmPackedGather(xfm: *Trunk) !void {
-    if (xfm.arch_state.qwen4.kv_offload != null) return;
+    if (qwen4_state.ofConst(xfm).kv_offload != null) return;
     const cfg = &xfm.config;
     const tail = packedGatherTail(cfg.indexer_budget, cfg.indexer_compress_ratio) orelse return;
     var layer: u32 = 0;
@@ -139,19 +140,20 @@ pub fn qsaPooledTableEq(a: ?[]const i32, b: ?[]const i32) bool {
 
 /// The pooled-block cos/sin for this forward, built on first ask. Borrowed handles.
 pub fn qsaPooledCosSin(self: *Trunk, ctx: *ForwardCtx, rope_dims: c_int, base: c_int, step: c_int, n: c_int, dt: mlx.mlx_dtype) !Trunk.MropeCosSin {
-    const is_mrope = ctx.arch_ctx.qwen4.mrope_pos != null;
-    const c = &self.arch_state.qwen4.qsa_pooled_rope;
+    const qc = qwen4_state.ctxOfConst(ctx);
+    const is_mrope = qc.mrope_pos != null;
+    const c = &qwen4_state.of(self).qsa_pooled_rope;
     if (c.stale.load(.acquire)) c.deinit();
     if (c.cos.ctx != null and
         c.base == base and c.step == step and c.n == n and
         c.dtype == dt and c.mrope == is_mrope and
-        qsaPooledTableEq(c.mrope_pos, ctx.arch_ctx.qwen4.mrope_pos) and
-        c.mrope_total == ctx.arch_ctx.qwen4.mrope_total and c.mrope_delta == ctx.arch_ctx.qwen4.mrope_delta and
-        c.mrope_base == ctx.arch_ctx.qwen4.mrope_base)
+        qsaPooledTableEq(c.mrope_pos, qc.mrope_pos) and
+        c.mrope_total == qc.mrope_total and c.mrope_delta == qc.mrope_delta and
+        c.mrope_base == qc.mrope_base)
         return .{ .cos = c.cos, .sin = c.sin };
     c.deinit();
     const cs = if (is_mrope)
-        try self.mropeCosSinAt(ctx.arch_ctx.qwen4.mrope().?, @intCast(base), @intCast(step), @intCast(n), dt)
+        try self.mropeCosSinAt(qc.mrope().?, @intCast(base), @intCast(step), @intCast(n), dt)
     else
         try self.ropeCosSinFromFreqs(rope_dims, try self.ropeInvFreq(rope_dims, self.config.rope_theta), @floatFromInt(base), @floatFromInt(step), n, dt);
     c.cos = cs.cos;
@@ -161,10 +163,10 @@ pub fn qsaPooledCosSin(self: *Trunk, ctx: *ForwardCtx, rope_dims: c_int, base: c
     c.n = n;
     c.dtype = dt;
     c.mrope = is_mrope;
-    c.mrope_pos = ctx.arch_ctx.qwen4.mrope_pos;
-    c.mrope_total = ctx.arch_ctx.qwen4.mrope_total;
-    c.mrope_delta = ctx.arch_ctx.qwen4.mrope_delta;
-    c.mrope_base = ctx.arch_ctx.qwen4.mrope_base;
+    c.mrope_pos = qc.mrope_pos;
+    c.mrope_total = qc.mrope_total;
+    c.mrope_delta = qc.mrope_delta;
+    c.mrope_base = qc.mrope_base;
     c.builds += 1;
     return cs;
 }
@@ -177,8 +179,8 @@ pub fn qsaPooledKeys(self: *Trunk, ctx: *ForwardCtx, kb4: mlx.mlx_array, norm_w:
     // Only cache `qsa_pooled_rope` inside an active plan/arena execution when `qwen4_plan` owns
     // that execution (`exec_caches_owned`) and is guaranteed to call `clearExecCaches` before it ends
     // (including dry probes). External recordings/arenas stay transient so no arena store escapes.
-    const transient = !self.arch_state.qwen4.exec_caches_owned and @import("../tensor/plan/plan_api.zig").session.mode != .off;
-    const is_mrope = ctx.arch_ctx.qwen4.mrope_pos != null;
+    const transient = !qwen4_state.ofConst(self).exec_caches_owned and @import("../tensor/plan/plan_api.zig").current().mode != .off;
+    const is_mrope = qwen4_state.ctxOfConst(ctx).mrope_pos != null;
     if (!is_mrope and qsaPoolRopeFusedEnabled() and mlx.mlx_array_dtype(norm_w) == .bfloat16) {
         const cs = if (transient)
             try self.ropeCosSinFromFreqs(rope_dims, try self.ropeInvFreq(rope_dims, self.config.rope_theta), @floatFromInt(base), @floatFromInt(sh[2]), sh[1], .bfloat16)
@@ -195,7 +197,7 @@ pub fn qsaPooledKeys(self: *Trunk, ctx: *ForwardCtx, kb4: mlx.mlx_array, norm_w:
     const dt = mlx.mlx_array_dtype(pn);
     const cs = if (transient)
         if (is_mrope)
-            try self.mropeCosSinAt(ctx.arch_ctx.qwen4.mrope().?, @intCast(base), @intCast(sh[2]), @intCast(sh[1]), dt)
+            try self.mropeCosSinAt(qwen4_state.ctxOfConst(ctx).mrope().?, @intCast(base), @intCast(sh[2]), @intCast(sh[1]), dt)
         else
             try self.ropeCosSinFromFreqs(rope_dims, try self.ropeInvFreq(rope_dims, self.config.rope_theta), @floatFromInt(base), @floatFromInt(sh[2]), sh[1], dt)
     else
@@ -226,7 +228,7 @@ pub fn qsaPooledKeys(self: *Trunk, ctx: *ForwardCtx, kb4: mlx.mlx_array, norm_w:
 /// as attention on an image request (queries from the chunk's cos/sin,
 /// pooled block keys at 3-D block-start positions), scalar rope otherwise.
 pub fn qsaSlotEntry(sc: *ForwardCtx, layer: u32) *SSMCacheEntry {
-    if (sc.arch_ctx.qwen4.qsa_entry) |e| return e;
+    if (qwen4_state.ctxOfConst(sc).qsa_entry) |e| return e;
     return &sc.ssm_entries.?[layer];
 }
 
@@ -247,8 +249,9 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
     const N = slots.len;
     // The per-slot ctxs have no other net: without this one throw orphaned a slot's selection.
     errdefer for (slots) |sc| {
-        if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.arch_ctx.qwen4.qsa_blocks);
-        sc.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+        const scq = qwen4_state.ctxOf(sc);
+        if (scq.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(scq.qsa_blocks);
+        scq.qsa_blocks = .{ .ctx = null };
     };
     const qk_sh = mlx.getShape(qk);
     const seq_len: c_int = qk_sh[1];
@@ -277,7 +280,7 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
             const idx: c_int = @intCast(i);
             const row = try @import("../tensor/api.zig").slice(qk, &.{ idx, 0, 0 }, &.{ idx + 1, seq_len, w }, &.{ 1, 1, 1 });
             rows[i] = row;
-            try prepareHistory(self, sc, row, fa, qsaSlotEntry(sc, layer), @intCast(sc.moe_seq_offset.*), sc.arch_ctx.qwen4.qsa_pos_base, 1, seq_len, &history, i);
+            try prepareHistory(self, sc, row, fa, qsaSlotEntry(sc, layer), @intCast(sc.moe_seq_offset.*), qwen4_state.ctxOfConst(sc).qsa_pos_base, 1, seq_len, &history, i);
         }
         try history.append(self, N);
     }
@@ -285,38 +288,40 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
         const e = qsaSlotEntry(sc, layer);
         const cache_len: c_int = @intCast(sc.moe_seq_offset.*);
         if (scatter) {
-            masks[i] = try scoreHistory(self, sc, rows[i], fa, e, cache_len, sc.arch_ctx.qwen4.qsa_pos_base, 1, seq_len, layer);
+            masks[i] = try scoreHistory(self, sc, rows[i], fa, e, cache_len, qwen4_state.ctxOfConst(sc).qsa_pos_base, 1, seq_len, layer);
         } else {
             const i_c: c_int = @intCast(i);
             var qk_i = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(qk_i);
             try mlx.check(mlx.mlx_slice(&qk_i, qk, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seq_len, w }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            masks[i] = try qsaMaskFromQk(self, sc, qk_i, fa, e, cache_len, sc.arch_ctx.qwen4.qsa_pos_base, 1, seq_len, layer);
+            masks[i] = try qsaMaskFromQk(self, sc, qk_i, fa, e, cache_len, qwen4_state.ctxOfConst(sc).qsa_pos_base, 1, seq_len, layer);
         }
         kv_lens[i] = cache_len + seq_len;
         if (kv_lens[i] > kv_max) kv_max = kv_lens[i];
         if (masks[i].ctx != null) any = true;
-        if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) any_blocks = true;
+        if (qwen4_state.ctxOfConst(sc).qsa_blocks.ctx != null) any_blocks = true;
     }
-    const keep_blocks = any_blocks and (self.arch_state.qwen4.kv_offload != null or
-        (qsaBatchedGatherEnabled() and self.arch_state.qwen4.model != null));
+    const keep_blocks = any_blocks and (qwen4_state.ofConst(self).kv_offload != null or
+        (qsaBatchedGatherEnabled() and qwen4_state.ofConst(self).model != null));
     if (keep_blocks) {
         for (slots, 0..) |sc, i| {
-            if (sc.arch_ctx.qwen4.qsa_blocks.ctx == null and masks[i].ctx != null) {
-                sc.arch_ctx.qwen4.qsa_mask = masks[i];
+            const scq = qwen4_state.ctxOf(sc);
+            if (scq.qsa_blocks.ctx == null and masks[i].ctx != null) {
+                scq.qsa_mask = masks[i];
                 masks[i] = .{ .ctx = null };
             }
         }
         return mlx.mlx_array_new();
     }
     for (slots, 0..) |sc, i| {
-        if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) {
+        const scq = qwen4_state.ctxOf(sc);
+        if (scq.qsa_blocks.ctx != null) {
             // Decode-width selection is per-slot unusable in the stacked
             // mask path — expand it to the equivalent dense mask (the same
             // fallback the serial arm uses when its gatherer declines).
-            const m = try qsaMaskFromBlocks(self.s, sc.arch_ctx.qwen4.qsa_blocks, kv_lens[i], ratio);
-            _ = mlx.mlx_array_free(sc.arch_ctx.qwen4.qsa_blocks);
-            sc.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+            const m = try qsaMaskFromBlocks(self.s, scq.qsa_blocks, kv_lens[i], ratio);
+            _ = mlx.mlx_array_free(scq.qsa_blocks);
+            scq.qsa_blocks = .{ .ctx = null };
             _ = mlx.mlx_array_free(masks[i]);
             masks[i] = m;
             any = true;
@@ -479,11 +484,11 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     var q_rope = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_rope);
     var fused_idx_q = false;
-    if ((idx_hd == 128 or idx_hd == 256) and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
+    if ((idx_hd == 128 or idx_hd == 256) and qwen4_state.ctxOfConst(ctx).mrope_cos_cur == null and
         qwen4_qsa_select.fusedIdxQNormRopeApplies(self.s, qk, fa.idx_q_norm, self.scalars.rms_eps_arr, n_idx, seq_len, idx_hd, rope_dims))
     blk: {
         const use_yarn = self.yarnActive();
-        const eff_off: c_int = pos_base + offset + ctx.arch_ctx.qwen4.mropeScalarShift();
+        const eff_off: c_int = pos_base + offset + qwen4_state.ctxOfConst(ctx).mropeScalarShift();
         const rope_family: usize = if (use_yarn) 1 else 0;
         const rope_base = mlx.mlx_optional_float{ .value = cfg.rope_theta, .has_value = !use_yarn };
         const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
@@ -519,11 +524,11 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
         var qt = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qt);
         try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, self.s));
-        if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
+        if (qwen4_state.ctxOfConst(ctx).mrope_cos_cur) |cos| {
             _ = mlx.mlx_array_free(q_rope);
-            q_rope = try self.applyMrope(qt, cos, ctx.arch_ctx.qwen4.mrope_sin_cur.?, rope_dims);
+            q_rope = try self.applyMrope(qt, cos, qwen4_state.ctxOfConst(ctx).mrope_sin_cur.?, rope_dims);
         } else {
-            const eff_off: c_int = pos_base + offset + ctx.arch_ctx.qwen4.mropeScalarShift();
+            const eff_off: c_int = pos_base + offset + qwen4_state.ctxOfConst(ctx).mropeScalarShift();
             const use_yarn = self.yarnActive();
             try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, mlx.mlx_optional_float{
                 .value = cfg.rope_theta,
@@ -575,7 +580,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     const legacy_blocks = kv > gather_floor and
         (seq_len >= FUSED256_MIN_Q_LEN or (seq_len == 1 and qsaDecodeGatherEnabled()) or
             (seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN and qsaVerifyGatherEnabled() and kv > qsaVerifyGatherMinKvFor(quantized)));
-    const want_blocks = batch == 1 and (self.arch_state.qwen4.kv_offload != null or (qsaGatherEnabled() and (row_sparse or legacy_blocks)));
+    const want_blocks = batch == 1 and (qwen4_state.ofConst(self).kv_offload != null or (qsaGatherEnabled() and (row_sparse or legacy_blocks)));
     if (want_blocks) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
@@ -587,15 +592,16 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
             clk = ProfClock.init();
         }
         // Free before assign: a `defer` registered below a fallible call leaked a handle per tick.
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_blocks);
-        ctx.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
-        ctx.arch_ctx.qwen4.qsa_blocks = try qsaSelectBlocks(self, q_rope, k32, entry.qsa_pooled, offset, seq_len, nb, block_topk, fused);
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) {
-            const kb_dim: c_int = if (mlx.mlx_array_ndim(ctx.arch_ctx.qwen4.qsa_blocks) == 3) mlx.getShape(ctx.arch_ctx.qwen4.qsa_blocks)[2] else block_topk;
-            qsaDumpQsaBlocks(layer, offset, seq_len, kb_dim, ctx.arch_ctx.qwen4.qsa_blocks);
+        const qctx = qwen4_state.ctxOf(ctx);
+        if (qctx.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qctx.qsa_blocks);
+        qctx.qsa_blocks = .{ .ctx = null };
+        qctx.qsa_blocks = try qsaSelectBlocks(self, q_rope, k32, entry.qsa_pooled, offset, seq_len, nb, block_topk, fused);
+        if (qctx.qsa_blocks.ctx != null) {
+            const kb_dim: c_int = if (mlx.mlx_array_ndim(qctx.qsa_blocks) == 3) mlx.getShape(qctx.qsa_blocks)[2] else block_topk;
+            qsaDumpQsaBlocks(layer, offset, seq_len, kb_dim, qctx.qsa_blocks);
         }
         if (prof) {
-            try mlx.check(mlx.mlx_array_eval(ctx.arch_ctx.qwen4.qsa_blocks));
+            try mlx.check(mlx.mlx_array_eval(qctx.qsa_blocks));
             log.info("[qsa-prof] select S={d} nb={d}: {d:.2} ms\n", .{ seq_len, nb, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
         }
         return mlx.mlx_array_new();
@@ -625,8 +631,8 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     };
     if (!all_vis or nb <= block_topk) vis3 = try qsaBlockVisibility(self, offset, seq_len, nb, ratio);
 
-    const transient = self.arch_state.qwen4.plans != null or @import("../tensor/plan/plan_api.zig").session.mode != .off;
-    const qconsts = try self.arch_state.qwen4.qsa_consts.acquire(self.s, nb, ratio, transient);
+    const transient = qwen4_state.ofConst(self).plans != null or @import("../tensor/plan/plan_api.zig").current().mode != .off;
+    const qconsts = try qwen4_state.of(self).qsa_consts.acquire(self.s, nb, ratio, transient);
     defer qconsts.deinit();
     return qsaSelectMaskOps(self.allocator, self.s, scores, vis3, qconsts.tie_bias, offset, seq_len, kv, nb, ratio, block_topk, batch);
 }
@@ -715,8 +721,8 @@ pub fn qsaSelectMaskOps(
 /// cache position p iff blk*ratio + ratio - 1 <= p. The block-end column comes from `qsa_consts`.
 pub fn qsaBlockVisibility(self: *Trunk, offset: c_int, seq_len: c_int, nb: c_int, ratio: c_int) !mlx.mlx_array {
     const s = self.s;
-    const transient = self.arch_state.qwen4.plans != null or @import("../tensor/plan/plan_api.zig").session.mode != .off;
-    const qconsts = try self.arch_state.qwen4.qsa_consts.acquire(s, nb, ratio, transient);
+    const transient = qwen4_state.ofConst(self).plans != null or @import("../tensor/plan/plan_api.zig").current().mode != .off;
+    const qconsts = try qwen4_state.of(self).qsa_consts.acquire(s, nb, ratio, transient);
     defer qconsts.deinit();
     var pos_col = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pos_col);
@@ -752,8 +758,8 @@ pub fn qsaChunkSelect(self: *Trunk, scores: mlx.mlx_array, canonical: mlx.mlx_ar
     };
     if (!all_vis) vis3 = try qsaBlockVisibility(self, row0, rows, nb, ratio);
     if (canonical.ctx == null) {
-        const transient = self.arch_state.qwen4.plans != null or @import("../tensor/plan/plan_api.zig").session.mode != .off;
-        const qconsts = try self.arch_state.qwen4.qsa_consts.acquire(self.s, nb, ratio, transient);
+        const transient = qwen4_state.ofConst(self).plans != null or @import("../tensor/plan/plan_api.zig").current().mode != .off;
+        const qconsts = try qwen4_state.of(self).qsa_consts.acquire(self.s, nb, ratio, transient);
         defer qconsts.deinit();
         return qsaSelectComposedOps(self.s, scores, vis3, qconsts.tie_bias, rows, nb, kb, block_topk, all_vis);
     }
@@ -826,10 +832,10 @@ pub fn qsaBatchedAttn(
     attn_scale: f32,
 ) !?mlx.mlx_array {
     if (!qsaBatchedGatherEnabled()) return null;
-    if (self.arch_state.qwen4.model == null) return null;
-    if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) return null;
+    if (qwen4_state.ofConst(self).model == null) return null;
+    if (qwen4_state.ctxOfConst(ctx).qsa_mask.ctx != null) return null;
     var any_blocks = false;
-    for (slots) |sc| if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) {
+    for (slots) |sc| if (qwen4_state.ctxOfConst(sc).qsa_blocks.ctx != null) {
         any_blocks = true;
     };
     if (!any_blocks) return null;
@@ -849,8 +855,8 @@ pub fn qsaBatchedAttn(
     for (slots, 0..) |slot_ctx, i| {
         views[i] = try slot_ctx.cache.denseViewPacked(layer, self.s);
         views_inited += 1;
-        blks[i] = slot_ctx.arch_ctx.qwen4.qsa_blocks;
-        slot_masks[i] = slot_ctx.arch_ctx.qwen4.qsa_mask;
+        blks[i] = qwen4_state.ctxOfConst(slot_ctx).qsa_blocks;
+        slot_masks[i] = qwen4_state.ctxOfConst(slot_ctx).qsa_mask;
     }
     if (!qsa_batched_gather_logged) {
         qsa_batched_gather_logged = true;
@@ -867,7 +873,7 @@ pub fn qsaBatchedAttn(
     }
     const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit, slots[0].cache.config.scheme == .off);
     for (slots, arms) |slot_ctx, arm| {
-        slot_ctx.arch_ctx.qwen4.qsa_arms.note(arm);
+        qwen4_state.ctxOf(slot_ctx).qsa_arms.note(arm);
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {
             .mask => @as(u8, 16),
             .decode_gather => 2,
@@ -882,8 +888,7 @@ pub fn qsaBatchedAttn(
 /// Disabled whenever speculative verification (MTP, DFlash2, or an active verify/capture pass)
 /// can compare multi-token verify blocks against serial `S = 1` ticks.
 pub fn qsaAdaptiveNsplit(self: *const Trunk, ctx: ?*const ForwardCtx) bool {
-    if (self.arch_state.qwen4.mtp != null) return false;
-    if (self.config.dflash.loaded) return false;
+    if (qwen4_state.ofConst(self).mtp != null) return false;
     if (self.spec_capture_ssm) return false;
     if (ctx) |c| {
         if (c.capture_ssm_seq or c.capture_layers != null) return false;
@@ -892,11 +897,11 @@ pub fn qsaAdaptiveNsplit(self: *const Trunk, ctx: ?*const ForwardCtx) bool {
 }
 
 pub fn resetQsaPooledRope(self: *Trunk) void {
-    self.arch_state.qwen4.qsa_pooled_rope.deinit();
+    qwen4_state.of(self).qsa_pooled_rope.deinit();
 }
 
 pub fn markQsaPooledRopeStale(self: *Trunk) void {
-    self.arch_state.qwen4.qsa_pooled_rope.stale.store(true, .release);
+    qwen4_state.of(self).qsa_pooled_rope.stale.store(true, .release);
 }
 
 test "qsa pooled rope: one cos/sin build per forward, not one per full-attention layer" {
@@ -914,8 +919,8 @@ test "qsa pooled rope: one cos/sin build per forward, not one per full-attention
     t.yarn = .{};
     t.fwd_gen = 0;
     t.cells = .{};
-    t.arch_state.qwen4.qsa_pooled_rope = .{};
-    defer t.arch_state.qwen4.qsa_pooled_rope.deinit();
+    qwen4_state.of(&t).qsa_pooled_rope = .{};
+    defer qwen4_state.of(&t).qsa_pooled_rope.deinit();
 
     var cache = try KVCache.init(testing.allocator, 1);
     defer cache.deinit();
@@ -928,12 +933,12 @@ test "qsa pooled rope: one cos/sin build per forward, not one per full-attention
     const n: c_int = 5;
 
     const cs = try qsaPooledCosSin(&t, &ctx, rope_dims, base, step, n, .bfloat16);
-    try testing.expectEqual(@as(usize, 1), t.arch_state.qwen4.qsa_pooled_rope.builds);
+    try testing.expectEqual(@as(usize, 1), qwen4_state.ofConst(&t).qsa_pooled_rope.builds);
     for (0..11) |_| {
         const again = try qsaPooledCosSin(&t, &ctx, rope_dims, base, step, n, .bfloat16);
         try testing.expect(again.cos.ctx == cs.cos.ctx and again.sin.ctx == cs.sin.ctx);
     }
-    try testing.expectEqual(@as(usize, 1), t.arch_state.qwen4.qsa_pooled_rope.builds);
+    try testing.expectEqual(@as(usize, 1), qwen4_state.ofConst(&t).qsa_pooled_rope.builds);
 
     var data: [@as(usize, @intCast(n)) * 128]f32 = undefined;
     for (&data, 0..) |*d, i| d.* = @floatFromInt((i % 37) + 1);
@@ -952,25 +957,25 @@ test "qsa pooled rope: one cos/sin build per forward, not one per full-attention
     // A new forward at the same position hits: the forward counter is not in the key.
     t.fwd_gen += 1;
     _ = try qsaPooledCosSin(&t, &ctx, rope_dims, base, step, n, .bfloat16);
-    try testing.expectEqual(@as(usize, 1), t.arch_state.qwen4.qsa_pooled_rope.builds);
+    try testing.expectEqual(@as(usize, 1), qwen4_state.ofConst(&t).qsa_pooled_rope.builds);
     _ = try qsaPooledCosSin(&t, &ctx, rope_dims, base + step, step, n, .bfloat16);
-    try testing.expectEqual(@as(usize, 2), t.arch_state.qwen4.qsa_pooled_rope.builds);
+    try testing.expectEqual(@as(usize, 2), qwen4_state.ofConst(&t).qsa_pooled_rope.builds);
 
     // The M-RoPE arm is a different table at the same (base, step, n).
     const pos = try testing.allocator.alloc(i32, 3 * 256);
     defer testing.allocator.free(pos);
     for (pos, 0..) |*p, i| p.* = @intCast(i % 256);
-    ctx.arch_ctx.qwen4.mrope_pos = pos;
-    ctx.arch_ctx.qwen4.mrope_total = 256;
+    qwen4_state.ctxOf(&ctx).mrope_pos = pos;
+    qwen4_state.ctxOf(&ctx).mrope_total = 256;
     const m = try qsaPooledCosSin(&t, &ctx, rope_dims, base + step, step, n, .bfloat16);
-    try testing.expectEqual(@as(usize, 3), t.arch_state.qwen4.qsa_pooled_rope.builds);
+    try testing.expectEqual(@as(usize, 3), qwen4_state.ofConst(&t).qsa_pooled_rope.builds);
     const direct = try t.mropeCosSinAt(.{ .pos = pos, .total = 256, .delta = 0 }, @intCast(base + step), @intCast(step), @intCast(n), .bfloat16);
     defer _ = mlx.mlx_array_free(direct.cos);
     defer _ = mlx.mlx_array_free(direct.sin);
     try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.cos, direct.cos, s));
     try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.sin, direct.sin, s));
     for (0..11) |_| _ = try qsaPooledCosSin(&t, &ctx, rope_dims, base + step, step, n, .bfloat16);
-    try testing.expectEqual(@as(usize, 3), t.arch_state.qwen4.qsa_pooled_rope.builds);
+    try testing.expectEqual(@as(usize, 3), qwen4_state.ofConst(&t).qsa_pooled_rope.builds);
 }
 
 test "qsa pooled rope: a mark from another thread is observed by the next lookup" {
@@ -987,8 +992,8 @@ test "qsa pooled rope: a mark from another thread is observed by the next lookup
     t.yarn = .{};
     t.fwd_gen = 0;
     t.cells = .{};
-    t.arch_state.qwen4.qsa_pooled_rope = .{};
-    defer t.arch_state.qwen4.qsa_pooled_rope.deinit();
+    qwen4_state.of(&t).qsa_pooled_rope = .{};
+    defer qwen4_state.of(&t).qsa_pooled_rope.deinit();
 
     var cache = try KVCache.init(testing.allocator, 1);
     defer cache.deinit();
@@ -1001,7 +1006,7 @@ test "qsa pooled rope: a mark from another thread is observed by the next lookup
     const n: c_int = 5;
 
     _ = try qsaPooledCosSin(&t, &ctx, rope_dims, base, step, n, .bfloat16);
-    try testing.expectEqual(@as(usize, 1), t.arch_state.qwen4.qsa_pooled_rope.builds);
+    try testing.expectEqual(@as(usize, 1), qwen4_state.ofConst(&t).qsa_pooled_rope.builds);
 
     const Worker = struct {
         fn run(xfm: *Trunk) void {
@@ -1010,9 +1015,9 @@ test "qsa pooled rope: a mark from another thread is observed by the next lookup
     };
     const th = try std.Thread.spawn(.{}, Worker.run, .{&t});
     th.join();
-    try testing.expect(t.arch_state.qwen4.qsa_pooled_rope.stale.load(.acquire));
+    try testing.expect(qwen4_state.ofConst(&t).qsa_pooled_rope.stale.load(.acquire));
     _ = try qsaPooledCosSin(&t, &ctx, rope_dims, base, step, n, .bfloat16);
-    try testing.expectEqual(@as(usize, 2), t.arch_state.qwen4.qsa_pooled_rope.builds);
+    try testing.expectEqual(@as(usize, 2), qwen4_state.ofConst(&t).qsa_pooled_rope.builds);
 }
 
 test "the warm's packed tail is the narrowest past the aligned kernel, over the fewest keys the packed gather serves" {
@@ -1052,12 +1057,6 @@ test "qsaAdaptiveNsplit disables width-dependent split-K for MTP, DFlash2, and a
     try testing.expect(qsaAdaptiveNsplit(&tr, &ctx));
     try testing.expect(qsaAdaptiveNsplit(&tr, null));
 
-    // DFlash2 loaded: keep nsplit width-invariant across serial and verify widths.
-    tr.config.dflash.loaded = true;
-    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
-    try testing.expect(!qsaAdaptiveNsplit(&tr, null));
-    tr.config.dflash.loaded = false;
-
     // Active speculative verify pass (`spec_capture_ssm` or `ctx.capture_ssm_seq`): width-invariant.
     tr.spec_capture_ssm = true;
     try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
@@ -1074,9 +1073,9 @@ test "qsaAdaptiveNsplit disables width-dependent split-K for MTP, DFlash2, and a
     ctx.capture_layers = null;
 
     // MTP loaded: width-invariant.
-    const dummy_mtp: @TypeOf(tr.arch_state.qwen4.mtp.?) = undefined;
-    tr.arch_state.qwen4.mtp = dummy_mtp;
-    defer tr.arch_state.qwen4.mtp = null;
+    const dummy_mtp: @TypeOf(qwen4_state.ofConst(&tr).mtp.?) = undefined;
+    qwen4_state.of(&tr).mtp = dummy_mtp;
+    defer qwen4_state.of(&tr).mtp = null;
     try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
 }
 
@@ -1091,7 +1090,7 @@ test "qsa scatter batched decode matches solo history across a pool boundary" {
     var tr: qwen4_qsa_select.QsaPoolTestTrunk = undefined;
     try tr.init(s, true);
     defer tr.deinit();
-    tr.t.arch_state.qwen4.exec_caches_owned = false;
+    qwen4_state.of(&tr.t).exec_caches_owned = false;
     var rng = std.Random.DefaultPrng.init(473);
     var fa: FullAttnWeights = undefined;
     fa.idx_k_norm = try test_support.testRandUniformBf16(rng.random(), &.{128}, 0.25, 1.75, s);
@@ -1102,7 +1101,7 @@ test "qsa scatter batched decode matches solo history across a pool boundary" {
     var entries: [4]SSMCacheEntry = @splat(.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = 128, .reserve_rows = 128 }) });
     defer for (&entries) |*e| qwen4_qsa_state.ssmFreeQsaState(e);
     var ctxs: [2]ForwardCtx = @splat(.{ .cache = &cache, .moe_seq_offset = &offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null });
-    for (&ctxs, 0..) |*ctx, i| ctx.arch_ctx.qwen4.qsa_entry = &entries[i];
+    for (&ctxs, 0..) |*ctx, i| qwen4_state.ctxOf(ctx).qsa_entry = &entries[i];
     for ([_]c_int{ 34, 1, 1 }) |width| {
         const qk = try test_support.attn256RandBf16(rng.random(), &.{ 2, width, 640 }, s);
         defer _ = mlx.mlx_array_free(qk);

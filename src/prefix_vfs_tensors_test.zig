@@ -20,7 +20,7 @@ const RowMap = vt.RowMap;
 
 /// The file's tensors as MLX's arrays, on its CPU stream as the tier reads them.
 fn loadMlx(vfs: *Vfs, path: []const u8) !vt.Loaded {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     return vt.loadTensors(vfs, path, cpu);
 }
@@ -129,7 +129,7 @@ const Env = struct {
 };
 
 fn cpuLoad(path: []const u8) !vt.Loaded {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     return st.loadFile(ta, tio, path, cpu);
 }
@@ -570,7 +570,7 @@ test "tensor files on the vfs: a refused input stages nothing" {
 
     const f32_arr = makeArray(&.{ 4, 8 }, .float32, 1);
     defer _ = mlx.mlx_array_free(f32_arr);
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var f64_arr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f64_arr);
@@ -765,7 +765,7 @@ fn expectProductionChunks(config: kv_quant.KVQuantConfig, dtype: mlx.mlx_dtype) 
     var vfs = try Vfs.open(ta, tio, vroot, .{});
     defer vfs.close();
 
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     for (0..2) |idx| {
         const file = try std.fmt.allocPrint(ta, "{s}/e{d}/c{d:0>6}.safetensors", .{ tier.root, tier.entries.items[0].id, idx });

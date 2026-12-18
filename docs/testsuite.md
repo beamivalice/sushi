@@ -216,7 +216,7 @@ Every test has exactly one of these purposes. A test that fits none is not writt
 - **Another GPU's arms** are tested by running the binaries as that GPU: `MLX_METAL_GPU_ARCH=applegpu_g13s` makes MLX, the device
   profile and the engine dispatch as an M1 Max (`tests/dsv41/test_g13_rehearsal.sh`). A test about one arm's bytes names it
   (`device.current().has(.matrix_g17)`), never a chip.
-- The pack tier's envs: `HY4_BF16_TINY` (the Hy4-Flash tiny in the release's layout and its transformers oracle, `${SUSHI_MODELS_DIR}/tiny-models/hy4-bf16-tiny`; `tests/dump_hy4_fixtures.py`; its GPU tests run with `MLX_ENABLE_TF32=0`, which the `test-hy4` and `hy4-late-*` steps set themselves (`hy4_tf32_off` in `build.zig`), else TF32 products move the logits past the oracle's bar), `STEP5_BF16_TINY`, `STEP5_BF16_TINY_MTP`, `STEP5_BF16_TINY_STQ`, `STEP5_STQ_TINY` (the Step-5 tiny BF16 oracle, MTP-3, STQ-source, and converted STQ packs under `${SUSHI_MODELS_DIR}/tiny-models/step5-*`; `tests/dump_step5_fixtures.py`; `test-step5`, `cooler-late-step5`, and `step5-late-bf16-served` set `MLX_ENABLE_TF32=0` via `step5_tf32_off` in `build.zig`), `MISTRAL5_TINY` (a tiny random Mistral 5 raw consolidated checkpoint at the geometry the Mistral 5 loader serves, `${SUSHI_MODELS_DIR}/tiny-models/mistral5-tiny`; `tests/dump_mistral5_tiny.py`; read by the Cooler contract and `cooler-late-mistral5`; `fixture_envs.sh` does not set it, so a run exports it by hand), `DSV41_TINY` (the default-geometry dump WITH DSpark stages, `${SUSHI_MODELS_DIR}/tiny-models/dsv41-dspark-tiny`), `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM` (its pair-major copy), `DSV41_STQ_TINY_ADAPTIVE` (the four-group DSpark pack in `dsv41-stq-tiny-adaptive`, required by the gate for adaptive TP arena tests), `DSV41_EPI_TINY` (tiny DeepSeek fixtures), `DSV41_INDEX_SCANS` (a
+- The pack tier's envs: `STEP5_BF16_TINY`, `STEP5_BF16_TINY_MTP`, `STEP5_BF16_TINY_STQ`, `STEP5_STQ_TINY` (the Step-5 tiny BF16 oracle, MTP-3, STQ-source, and converted STQ packs under `${SUSHI_MODELS_DIR}/tiny-models/step5-*`; `tests/dump_step5_fixtures.py`; `test-step5`, `cooler-late-step5`, and `step5-late-bf16-served` set `MLX_ENABLE_TF32=0` via `step5_tf32_off` in `build.zig`), `MISTRAL5_TINY` (a tiny random Mistral 5 raw consolidated checkpoint at the geometry the Mistral 5 loader serves, `${SUSHI_MODELS_DIR}/tiny-models/mistral5-tiny`; `tests/dump_mistral5_tiny.py`; read by the Cooler contract and `cooler-late-mistral5`; `fixture_envs.sh` does not set it, so a run exports it by hand), `DSV41_TINY` (the default-geometry dump WITH DSpark stages, `${SUSHI_MODELS_DIR}/tiny-models/dsv41-dspark-tiny`), `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM` (its pair-major copy), `DSV41_STQ_TINY_ADAPTIVE` (the four-group DSpark pack in `dsv41-stq-tiny-adaptive`, required by the gate for adaptive TP arena tests), `DSV41_EPI_TINY` (tiny DeepSeek fixtures), `DSV41_INDEX_SCANS` (a
   folder of `L<layer>-pos<n>.safetensors` one-row index scans saved from a live decode: `q`, `w`, `codes`, `scales`, `meta`
   `{p0, ratio, keys, group}`, `wscale` and the kernel's `scores`; the test skips without it), `QWEN4_TEST_MODEL`,
   `MIMO_V2_MODEL`, `SUSHI_MODELS_DIR`, `SUSHI_DSV41_REAL_PACK` (the DeepSeek width probe: every row of a verify is its one-row round's bits on the real pack;
@@ -245,7 +245,7 @@ a test that skips only inside a helper counts as gpu or cpu.
 |---|---|---|---|---|---|---|---|
 | `src/` | shared (every model) | 216 | 1735 | 274 | 205 | 2335 | 4549 |
 | `src/exl3/` | shared (the sushi_exl3 module) | 19 | 0 | 48 | 79 | 166 | 293 |
-| `src/encoder/` | shared (the encoder, `-Dmodel=enc`) | 29 | 0 | 24 | 23 | 148 | 195 |
+| `src/bento/` | shared (the encoder, `-Dmodel=enc`) | 29 | 0 | 24 | 23 | 148 | 195 |
 | `src/qwen4/` | qwen4 | 39 | 83 | 183 | 93 | 254 | 613 |
 | `src/mimo2/` | mimo2 | 19 | 5 | 19 | 24 | 80 | 128 |
 | `src/glm5/` | glm5 | 59 | 16 | 146 | 60 | 140 | 362 |
@@ -256,7 +256,7 @@ A Zig AST lint rule (`scripts/lint/arch_test_scope.zig`, run by `zig build lint`
 
 - **Arch-test guard (`arch-test-scope`).** A test whose name mentions an architecture (`qwen`, `mimo`, `glm`, `dsv41`/`deepseek`, `hy4`/`hy_v4`, `step5`/`Step-5`, or any dynamically discovered `src/<arch>/` folder) must sit in a
   folder of a model it names, or be allowlisted in `tests/guards/lint.allow` as shared code tested at that model's
-  geometry (`src/encoder/` is exempt as the offline converter module). To clear a failure, move the test into
+  geometry (`src/bento/` is exempt as the offline converter module). To clear a failure, move the test into
   `src/<model>/`, rename it for the shared code it tests, or add an allowlist entry in `tests/guards/lint.allow`.
 - **Shell guard.** `python3 tests/shell_guards.py` (checked by `python3 tests/test_shell_guards.py`) refuses a pipe into
   a reader that can exit before its input ends (`grep -q`/`-m N`, `head`, `sed` with `q`, `awk` with `exit`) in every
@@ -471,7 +471,7 @@ Timing code still inside a `SUSHI_*_UBENCH` test block moves there.
 | host files only (chat, parsers, grammar, tokenizer, pure planners) | `zig build test-host` |
 | one arch's files only | `zig build test -Dmodel=<qwen4\|mimo2\|glm5\|dsv41\|hy4flash\|step5>`, plus `tests/run.sh --tier live --model <arch>` for the scripts it touches (`--only <glob>` narrows): the shared steps load the arch's fixtures, so its product code reaches them |
 | one arch's test files only (no product code) | its folder's step alone: `zig build test -Dmodel=<arch> -Dtest-step=test-<step>` (`test-deepseek` for `dsv41`); a single test, `-Dtest-filter=` beside it |
-| `src/exl3` or `src/encoder` only | `zig build test -Dmodel=exl3` or `-Dmodel=enc` |
+| `src/exl3` or `src/bento` only | `zig build test -Dmodel=exl3` or `-Dmodel=enc` |
 | a broad area | `-Dmodel=` (above); a narrow check names its tests with `-Dtest-filter=`, which stays parallel |
 | docs only, or test scripts only | nothing in Zig; `tests/run.sh --check` and the scripts it touched |
 | a landing on main | the row above that fits its change, with the tiny-fixture envs set, plus `zig build -Doptimize=ReleaseFast` (code only the binary reaches, such as the in-process bench, is analysed by no test binary), `python3 tests/suite_guards.py` and the touched area's scripts |
@@ -507,7 +507,7 @@ every failed test with the error block the build runner printed for it.
 `--continue <prior-ref>` reruns only what changed: every run step is keyed (`tests/lib/test_keys.py`) by its test
 binary's code and data (not its UUID, signature or symbol tables, which every build changes), its env, `sushi.metallib`
 and `src/tensor/metallib/*.h` when the step uses metallib, the box, `lib/mlx`, tracked runtime test fixtures
-(`src/**/fixtures/**`, `src/encoder/calib/**`, `tests/fixtures/**`), the SUSHI_/MLX_/fixture env and every fixture
+(`src/**/fixtures/**`, `src/bento/calib/**`, `tests/fixtures/**`), the SUSHI_/MLX_/fixture env and every fixture
 folder's contents; a step whose key is the prior gate's and whose run there ended whole is left out (`-Dtest-skip-step`)
 and its prior lines go into the log, and the record names the reuse (`reused.from`, `reused.steps`). Build version
 metadata lives in its own `version_options` module (imported only by `src/version.zig` and wired only into `sushi`,

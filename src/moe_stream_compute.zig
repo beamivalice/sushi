@@ -1,4 +1,5 @@
 const mlx_util = @import("mlx_util.zig");
+const shared_msl = @import("kernels/shared_msl.zig");
 const trunk = @import("trunk.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const std = @import("std");
@@ -85,74 +86,7 @@ pub fn routerSwapLogits(out: *mlx.mlx_array, router_logits: mlx.mlx_array, kind:
 /// selected within `gap` (lowest index on ties) unless it is starved. Writes the
 /// picked ids and their slots. The host still runs its own pick and keeps the
 /// GPU result only when both agree.
-pub const EXPERT_PICK_SOURCE =
-    \\uint t = thread_position_in_threadgroup.x;
-    \\uint T = threads_per_threadgroup.x;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\threadgroup bool taken[1024];
-    \\threadgroup int sel[32];
-    \\threadgroup int order[32];
-    \\threadgroup int nmiss;
-    \\threadgroup float red_v[32];
-    \\threadgroup int red_i[32];
-    \\for (uint e = t; e < uint(E); e += T) taken[e] = false;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (t == 0) {
-    \\  int n = 0;
-    \\  for (int p = 0; p < K; ++p) {
-    \\    int e = ids[p];
-    \\    sel[p] = e;
-    \\    taken[e] = true;
-    \\    if (map[e] >= 0) continue;
-    \\    int at = n;
-    \\    while (at > 0 && logits[ids[order[at - 1]]] < logits[e]) { order[at] = order[at - 1]; at -= 1; }
-    \\    order[at] = p;
-    \\    n += 1;
-    \\  }
-    \\  nmiss = n;
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\float g = gap[0];
-    \\for (int i = 0; i < nmiss; ++i) {
-    \\  int pos = order[i];
-    \\  int missed = sel[pos];
-    \\  if (int(starved[missed]) >= LIMIT) continue;
-    \\  float lm = logits[missed];
-    \\  float best_v = -INFINITY;
-    \\  int best_i = -1;
-    \\  for (uint e = t; e < uint(E); e += T) {
-    \\    if (taken[e] || map[e] < 0) continue;
-    \\    float v = logits[e];
-    \\    if (!(v - lm >= g) || !(v > best_v)) continue;
-    \\    best_v = v;
-    \\    best_i = int(e);
-    \\  }
-    \\  for (uint off = 16; off > 0; off >>= 1) {
-    \\    float ov = simd_shuffle_down(best_v, off);
-    \\    int oi = simd_shuffle_down(best_i, off);
-    \\    if (lane + off < 32 && oi >= 0 && (best_i < 0 || ov > best_v || (ov == best_v && oi < best_i))) { best_v = ov; best_i = oi; }
-    \\  }
-    \\  if (lane == 0) { red_v[sg] = best_v; red_i[sg] = best_i; }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  if (t == 0) {
-    \\    float bv = -INFINITY;
-    \\    int bi = -1;
-    \\    for (uint s2 = 0; s2 < (T + 31) / 32; ++s2) {
-    \\      int oi = red_i[s2];
-    \\      float ov = red_v[s2];
-    \\      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
-    \\    }
-    \\    if (bi >= 0) { sel[pos] = bi; taken[bi] = true; }
-    \\  }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\if (t < uint(K)) {
-    \\  int e = sel[t];
-    \\  picked[t] = e;
-    \\  slots[t] = max(map[e], 0);
-    \\}
-;
+pub const EXPERT_PICK_SOURCE = shared_msl.stream_compute.EXPERT_PICK_SOURCE;
 
 var expert_pick_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -559,7 +493,7 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
                 try mlx.check(mlx.mlx_array_set(res, gy));
                 return;
             }
-        } else if (!@import("fp8_block.zig").reference_route and sorted and lhs_idx.ctx == null and isMxfp8Compat(mode, bi, bits, group_size)) {
+        } else if (!@import("fp8_block.zig").shared().reference_route and sorted and lhs_idx.ctx == null and isMxfp8Compat(mode, bi, bits, group_size)) {
             if (try @import("fp8_int8_nax.zig").gatherMxfp8Matmul(s, x, w, sc, lhs_idx, rhs_idx, sorted)) |out| {
                 res.* = out;
                 return;
@@ -601,7 +535,7 @@ pub fn gatherPairExpertMm(
             try mlx.check(mlx.mlx_array_set(res1, pair[1]));
             return;
         }
-    } else if (!@import("fp8_block.zig").reference_route and sorted and lhs_idx.ctx == null and sc0.ctx != null and sc1.ctx != null and
+    } else if (!@import("fp8_block.zig").shared().reference_route and sorted and lhs_idx.ctx == null and sc0.ctx != null and sc1.ctx != null and
         isMxfp8Compat(mode0, bi0, bits0, gs0) and isMxfp8Compat(mode1, bi1, bits1, gs1))
     {
         var pair: [2]mlx.mlx_array = .{ .{}, .{} };
@@ -738,7 +672,7 @@ fn seSlots(alloc: std.mem.Allocator, rows: usize, topk: usize, u: usize) ![]i32 
 }
 
 fn gpuPickMatchesHost(comptime E: usize, comptime K: usize, seed: u64, log_sigmoid: bool) !void {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
@@ -832,7 +766,7 @@ test "expert swap reads softmax logits raw and a biased sigmoid router through l
 }
 
 test "a sigmoid router's swap logits make the pick test its sigmoid probability ratio" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     // (missed logit, cached candidate logit, tolerance): near saturation a raw logit gap would refuse a
     // substitute the sigmoid ratio accepts, and -120 must stay finite.
@@ -1411,7 +1345,7 @@ test "the GPU expert pick matches the host on a sigmoid router's log-sigmoid log
 }
 
 test "the GPU expert pick declines a shape its threadgroup cannot hold" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     var ids = [_]i32{ 0, 1 };
     var logits: [2048]f32 = @splat(0);
@@ -1497,9 +1431,9 @@ test "gatherPairExpertMm reuses INT8 NAX when both projections qualify and falls
     defer _ = mlx.mlx_array_free(p0);
     var p1 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(p1);
-    const before_pair = affine_int8_nax.gather_engaged;
+    const before_pair = affine_int8_nax.shared().gather_engaged;
     try gatherPairExpertMm(&p0, &p1, x, w0, sc0, bi0, 4, 64, .affine, w1, sc1, bi1, 8, 64, .affine, .{}, rhs, true, s);
-    try testing.expectEqual(before_pair + 2, affine_int8_nax.gather_engaged);
+    try testing.expectEqual(before_pair + 2, affine_int8_nax.shared().gather_engaged);
 
     var r0 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(r0);
@@ -1516,9 +1450,9 @@ test "gatherPairExpertMm reuses INT8 NAX when both projections qualify and falls
     defer _ = mlx.mlx_array_free(f0);
     var f1 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f1);
-    const before_fb = affine_int8_nax.gather_engaged;
+    const before_fb = affine_int8_nax.shared().gather_engaged;
     try gatherPairExpertMm(&f0, &f1, x, w0, sc0, bi0, 4, 64, .affine, w2, sc2, bi2, 2, 64, .affine, .{}, rhs, true, s);
-    try testing.expectEqual(before_fb + 1, affine_int8_nax.gather_engaged);
+    try testing.expectEqual(before_fb + 1, affine_int8_nax.shared().gather_engaged);
     var r2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(r2);
     try gatherExpertMm(&r2, x, w2, sc2, bi2, .{}, rhs, 2, 64, .affine, true, s);

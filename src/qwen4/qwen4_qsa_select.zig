@@ -2,7 +2,9 @@
 //! and pooled-key norm/RoPE kernels. Inside `src/qwen4/`, imports ONLY `qwen4_qsa_state.zig`.
 
 const trunk_mod = @import("../trunk.zig");
+const arch_msl = @import("msl.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
@@ -47,36 +49,7 @@ const yarnSpec = trunk_mod.yarnSpec;
 // `qsaChunkSelect`'s: top-K visible blocks per row, ties to the LOWER index (torch.topk),
 // emitted ascending, INT_MAX past the row's count. The tie rule is exact where the composed
 // arm's `b * 1e-7` bias only approximates it.
-pub const QSA_SELECT_KERNEL_HEADER =
-    \\// Monotone f32 -> uint32: ascending order preserved, NaN above every
-    \\// number, -0.0 and +0.0 the SAME key (torch compares them equal, and a
-    \\// relu sum can produce either).
-    \\inline uint sushi_qsa_ord(float v) {
-    \\  if (metal::isnan(v)) { return 0xFFFFFFFFu; }
-    \\  if (v == 0.0f) { return 0x80000000u; }
-    \\  uint u = as_type<uint>(v);
-    \\  return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
-    \\}
-    \\
-    \\inline float4 sushi_qsa_load4(const device float* p) { return *(const device float4*)p; }
-    \\inline float4 sushi_qsa_load4(const constant float* p) { return *(const constant float4*)p; }
-    \\
-    \\// One element's run-length histogram push (shared by scalar, float4, and indirect walks).
-    \\inline void sushi_qsa_hist_push(
-    \\    uint u, uint fixed, uint hi_b, uint pref, uint shift, uint nbins,
-    \\    thread uint& last_d, thread uint& run, threadgroup metal::atomic_uint* hist) {
-    \\  if (fixed != 0u && (u >> hi_b) != pref) return;
-    \\  const uint d = (u >> shift) & (nbins - 1u);
-    \\  if (d == last_d) {
-    \\    run += 1u;
-    \\  } else {
-    \\    if (run != 0u) metal::atomic_fetch_add_explicit(&hist[last_d], run, metal::memory_order_relaxed);
-    \\    last_d = d;
-    \\    run = 1u;
-    \\  }
-    \\}
-    \\
-;
+pub const QSA_SELECT_KERNEL_HEADER = arch_msl.qsel.QSA_SELECT_KERNEL_HEADER;
 
 /// One threadgroup per query row. 1. MSD radix select over the 32-bit ordinal (the DIGITS
 /// template picks 11/11/10-bit digits at prefill widths or four 8-bit digits at decode widths,
@@ -86,328 +59,26 @@ pub const QSA_SELECT_KERNEL_HEADER =
 /// selected elements with a smaller index (a simd prefix scan per chunk), so the output is
 /// born sorted. 3. Rows with `bounds[row] <= K` are `0 .. bounds-1` then INT_MAX.
 /// Threadgroup memory ~8.3 KiB at 2048 bins, ~1.3 KiB at 256.
-pub const QSA_SELECT_SHARED =
-    \\const uint TGN   = (uint)TGS;
-    \\constexpr uint SIMDW = 32u;
-    \\const uint NSIMD = TGN / SIMDW;
-    \\const uint NLEV  = (DIGITS == 8) ? 4u : 3u;
-    \\const uint KTOP  = (uint)K;
-    \\constexpr int  SENTINEL = 2147483647;
-    \\#ifndef SUSHI_METALLIB
-    \\static_assert(NSIMD <= SIMDW);
-    \\#endif
-    \\
-    \\#ifdef SUSHI_METALLIB
-    \\threadgroup metal::atomic_uint hist8[256];
-    \\threadgroup metal::atomic_uint hist11[2048];
-    \\threadgroup metal::atomic_uint* hist = (DIGITS == 8) ? hist8 : hist11;
-    \\threadgroup uint sgs[64];
-    \\#else
-    \\constexpr uint BINS = (DIGITS == 8) ? 256u : 2048u;
-    \\threadgroup metal::atomic_uint hist[BINS];
-    \\threadgroup uint sgs[2u * NSIMD];
-    \\#endif
-    \\threadgroup uint sh[4];
-    \\
-    \\const uint row  = threadgroup_position_in_grid.y;
-    \\const uint tid  = thread_position_in_threadgroup.x;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint sg   = simdgroup_index_in_threadgroup;
-    \\
-;
+pub const QSA_SELECT_SHARED = arch_msl.qsel.QSA_SELECT_SHARED;
 
 // One radix-select body composed into three kernels (single row, row slice, merge) so a
 // fix to the digit walk or the tie rule lands once; the kernels differ only in setup.
-pub const QSA_SELECT_RADIX_BODY =
-    \\uint pref = 0u;
-    \\uint fixed = 0u;
-    \\uint need = KTOP;
-    \\uint T = 0u;
-    \\uint need_eq = 0u;
-    \\
-    \\for (uint lv = 0u; lv < NLEV; ++lv) {
-    \\  const uint width = (DIGITS == 8) ? 8u : ((lv == 2u) ? 10u : 11u);
-    \\  const uint nbins = 1u << width;
-    \\  const uint shift = 32u - fixed - width;
-    \\  const uint hi_b  = (fixed == 0u) ? 31u : (32u - fixed);
-    \\
-    \\  for (uint b = tid; b < nbins; b += TGN) metal::atomic_store_explicit(&hist[b], 0u, metal::memory_order_relaxed);
-    \\  if (tid == 0u) { sh[0] = 0u; sh[1] = 0u; sh[2] = 0u; }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-    \\  uint last_d = 0xFFFFFFFFu;
-    \\  uint run = 0u;
-    \\#if SEL_CONTIG
-    \\  // Vectorized float4 walk over contiguous scores (4x fewer load ops; exact alignment handling).
-    \\  const ulong row_el0 = (ulong)row * (ulong)nb;
-    \\  const uint rem0 = (uint)((4ul - ((row_el0 + SEL_LO) & 3ul)) & 3ul);
-    \\  const uint vec_lo = metal::min(SEL_LO + rem0, SEL_HI);
-    \\  const uint vec_hi = vec_lo + ((SEL_HI - vec_lo) & ~3u);
-    \\  if (SEL_LO + tid < vec_lo) {
-    \\    sushi_qsa_hist_push(sushi_qsa_ord(sc[SEL_LO + tid]), fixed, hi_b, pref, shift, nbins, last_d, run, hist);
-    \\  }
-    \\  const auto sc4_base = scores + row_el0 + vec_lo;
-    \\  const uint nvec = (vec_hi - vec_lo) >> 2;
-    \\  for (uint v = tid; v < nvec; v += TGN) {
-    \\    const float4 fv = sushi_qsa_load4(sc4_base + (ulong)v * 4ul);
-    \\    const float arr[4] = { fv.x, fv.y, fv.z, fv.w };
-    \\    #pragma unroll
-    \\    for (int e = 0; e < 4; ++e) {
-    \\      sushi_qsa_hist_push(sushi_qsa_ord(arr[e]), fixed, hi_b, pref, shift, nbins, last_d, run, hist);
-    \\    }
-    \\  }
-    \\  if (vec_hi + tid < SEL_HI) {
-    \\    sushi_qsa_hist_push(sushi_qsa_ord(sc[vec_hi + tid]), fixed, hi_b, pref, shift, nbins, last_d, run, hist);
-    \\  }
-    \\#else
-    \\  for (uint base = SEL_LO; base < SEL_HI; base += TGN) {
-    \\    const uint i = base + tid;
-    \\    uint u = 0u;
-    \\    int out_idx = SENTINEL;
-    \\    uint ok = 0u;
-    \\    SEL_LOAD(i, u, out_idx, ok)
-    \\    if (ok != 0u) {
-    \\      sushi_qsa_hist_push(u, fixed, hi_b, pref, shift, nbins, last_d, run, hist);
-    \\    }
-    \\  }
-    \\#endif
-    \\  if (run != 0u) metal::atomic_fetch_add_explicit(&hist[last_d], run, metal::memory_order_relaxed);
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-    \\  if (sg == 0u) {
-    \\    const uint chunk = nbins / SIMDW;
-    \\    const uint base  = nbins - (lane + 1u) * chunk;
-    \\    uint tot = 0u;
-    \\    for (uint j = 0u; j < chunk; ++j) tot += metal::atomic_load_explicit(&hist[base + j], metal::memory_order_relaxed);
-    \\    const uint pre = metal::simd_prefix_exclusive_sum(tot);
-    \\    if (pre < need && need <= pre + tot) {
-    \\      uint acc = pre;
-    \\      for (uint jj = chunk; jj > 0u; --jj) {
-    \\        const uint bidx = base + jj - 1u;
-    \\        const uint c = metal::atomic_load_explicit(&hist[bidx], metal::memory_order_relaxed);
-    \\        if (acc + c >= need) { sh[0] = bidx; sh[1] = acc; sh[2] = c; break; }
-    \\        acc += c;
-    \\      }
-    \\    }
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  const uint d_sel   = sh[0];
-    \\  const uint above_w = sh[1];
-    \\  const uint cnt_d   = sh[2];
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-    \\  need = need - above_w;
-    \\  pref = (pref << width) | d_sel;
-    \\  fixed += width;
-    \\  if (cnt_d == need || fixed >= 32u) {
-    \\    T = (fixed >= 32u) ? pref : (pref << (32u - fixed));
-    \\    need_eq = need;
-    \\    break;
-    \\  }
-    \\}
-    \\
-    \\for (uint base = 0u; base < KTOP; base += TGN) {
-    \\  const uint i = base + tid;
-    \\  if (i < KTOP) outp[i] = SENTINEL;
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_device);
-    \\
-    \\constexpr uint EPT = SEL_CONTIG ? 4u : 1u;
-    \\uint run_gt = 0u;
-    \\uint run_eq = 0u;
-    \\#if SEL_CONTIG
-    \\const ulong c_row_el0 = (ulong)row * (ulong)nb;
-    \\#endif
-    \\for (uint base = SEL_LO; base < SEL_HI; base += TGN * EPT) {
-    \\  const uint i0 = base + tid * EPT;
-    \\  uint gmask = 0u;
-    \\  uint emask = 0u;
-    \\  int out_ids[EPT];
-    \\#if SEL_CONTIG
-    \\  if (i0 + 4u <= SEL_HI && ((c_row_el0 + i0) & 3ul) == 0ul) {
-    \\    const float4 fv = sushi_qsa_load4(scores + c_row_el0 + i0);
-    \\    const float arr[4] = { fv.x, fv.y, fv.z, fv.w };
-    \\    #pragma unroll
-    \\    for (uint e = 0u; e < 4u; ++e) {
-    \\      const uint u = sushi_qsa_ord(arr[e]);
-    \\      out_ids[e] = int(i0 + e);
-    \\      if (u > T) gmask |= (1u << e);
-    \\      else if (u == T) emask |= (1u << e);
-    \\    }
-    \\  } else {
-    \\    #pragma unroll
-    \\    for (uint e = 0u; e < 4u; ++e) {
-    \\      out_ids[e] = int(i0 + e);
-    \\      if (i0 + e < SEL_HI) {
-    \\        const uint u = sushi_qsa_ord(sc[i0 + e]);
-    \\        if (u > T) gmask |= (1u << e);
-    \\        else if (u == T) emask |= (1u << e);
-    \\      }
-    \\    }
-    \\  }
-    \\#else
-    \\  {
-    \\    uint u = 0u;
-    \\    int out_idx = SENTINEL;
-    \\    uint ok = 0u;
-    \\    SEL_LOAD(i0, u, out_idx, ok)
-    \\    out_ids[0] = out_idx;
-    \\    if (ok != 0u) {
-    \\      if (u > T) gmask = 1u;
-    \\      else if (u == T) emask = 1u;
-    \\    }
-    \\  }
-    \\#endif
-    \\  const uint gtf = metal::popcount(gmask);
-    \\  const uint ec  = metal::popcount(emask);
-    \\  const uint pg = metal::simd_prefix_exclusive_sum(gtf);
-    \\  const uint pe = metal::simd_prefix_exclusive_sum(ec);
-    \\  const uint sg_g = metal::simd_sum(gtf);
-    \\  const uint sg_e = metal::simd_sum(ec);
-    \\  if (lane == 0u) { sgs[sg] = sg_g; sgs[NSIMD + sg] = sg_e; }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  uint off_g = 0u, off_e = 0u, tot_g = 0u, tot_e = 0u;
-    \\  {
-    \\    const uint a = (lane < NSIMD) ? sgs[lane] : 0u;
-    \\    const uint b = (lane < NSIMD) ? sgs[NSIMD + lane] : 0u;
-    \\    const uint pa = metal::simd_prefix_exclusive_sum(a);
-    \\    const uint pb = metal::simd_prefix_exclusive_sum(b);
-    \\    off_g = metal::simd_shuffle(pa, sg);
-    \\    off_e = metal::simd_shuffle(pb, sg);
-    \\    tot_g = metal::simd_sum(a);
-    \\    tot_e = metal::simd_sum(b);
-    \\  }
-    \\  if ((gmask | emask) != 0u) {
-    \\    uint gb = run_gt + off_g + pg;
-    \\    uint eb = run_eq + off_e + pe;
-    \\    #pragma unroll
-    \\    for (uint e = 0u; e < EPT; ++e) {
-    \\      if ((gmask & (1u << e)) != 0u) {
-    \\        const uint pos = gb + metal::min(eb, need_eq);
-    \\        if (pos < KTOP) outp[pos] = out_ids[e];
-    \\        gb += 1u;
-    \\      } else if ((emask & (1u << e)) != 0u) {
-    \\        if (eb < need_eq) {
-    \\          const uint pos = gb + eb;
-    \\          if (pos < KTOP) outp[pos] = out_ids[e];
-    \\        }
-    \\        eb += 1u;
-    \\      }
-    \\    }
-    \\  }
-    \\  run_gt += tot_g;
-    \\  run_eq += tot_e;
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
-    \\}
-;
+pub const QSA_SELECT_RADIX_BODY = arch_msl.qsel.QSA_SELECT_RADIX_BODY;
 
-pub const QSA_SELECT_SINGLE_SETUP =
-    \\const uint nb = (uint)scores_shape[2];
-    \\const int  vbi = bounds[row];
-    \\const uint vb  = (vbi > 0) ? (uint)vbi : 0u;
-    \\const auto sc = scores + (ulong)row * (ulong)nb;
-    \\device int* outp = ids + (ulong)row * (ulong)KTOP;
-    \\if (vb <= KTOP) {
-    \\  for (uint i = tid; i < KTOP; i += TGN) outp[i] = (i < vb) ? int(i) : SENTINEL;
-    \\  return;
-    \\}
-    \\#define SEL_LO 0u
-    \\#define SEL_HI vb
-    \\#define SEL_CONTIG 1
-    \\#define SEL_LOAD(i, u, out_idx, ok) { ok = 0u; out_idx = SENTINEL; if ((i) < SEL_HI) { out_idx = int(i); u = sushi_qsa_ord(sc[i]); ok = 1u; } }
-    \\
-;
+pub const QSA_SELECT_SINGLE_SETUP = arch_msl.qsel.QSA_SELECT_SINGLE_SETUP;
 
-pub const QSA_SELECT_SLICE_SETUP =
-    \\const uint g    = threadgroup_position_in_grid.x;
-    \\const uint G    = threadgroups_per_grid.x;
-    \\const uint nb = (uint)scores_shape[2];
-    \\const int  vbi = bounds[row];
-    \\const uint vb  = (vbi > 0) ? (uint)vbi : 0u;
-    \\const uint lo  = (uint)(((ulong)g * (ulong)vb) / (ulong)G);
-    \\const uint hi  = (uint)(((ulong)(g + 1u) * (ulong)vb) / (ulong)G);
-    \\const uint nsl = hi - lo;
-    \\const auto sc = scores + (ulong)row * (ulong)nb;
-    \\device int* outp = ids + (((ulong)row * (ulong)G) + (ulong)g) * (ulong)KTOP;
-    \\if (nsl <= KTOP) {
-    \\  for (uint i = tid; i < KTOP; i += TGN) outp[i] = (i < nsl) ? int(lo + i) : SENTINEL;
-    \\  return;
-    \\}
-    \\#define SEL_LO lo
-    \\#define SEL_HI hi
-    \\#define SEL_CONTIG 1
-    \\#define SEL_LOAD(i, u, out_idx, ok) { ok = 0u; out_idx = SENTINEL; if ((i) < SEL_HI) { out_idx = int(i); u = sushi_qsa_ord(sc[i]); ok = 1u; } }
-    \\
-;
+pub const QSA_SELECT_SLICE_SETUP = arch_msl.qsel.QSA_SELECT_SLICE_SETUP;
 
 // Candidates arrive ascending by ORIGINAL index with SENTINEL slots skipped, never sorted
 // in; that is what resolves a cross-slice tie at the K-th ordinal to the lowest index. Every
 // simd reduction below runs in a uniform base-stepped loop: a divergent simd_sum is undefined.
-pub const QSA_SELECT_MERGE_SETUP =
-    \\const uint nb = (uint)scores_shape[2];
-    \\const uint nc = (uint)local_ids_shape[2];
-    \\const auto sc = scores + (ulong)row * (ulong)nb;
-    \\const auto loc = local_ids + (ulong)row * (ulong)nc;
-    \\device int* outp = ids + (ulong)row * (ulong)KTOP;
-    \\
-    \\uint nvalid = 0u;
-    \\for (uint base = 0u; base < nc; base += TGN) {
-    \\  const uint i = base + tid;
-    \\  uint v = 0u;
-    \\  if (i < nc) v = (loc[i] != SENTINEL) ? 1u : 0u;
-    \\  nvalid += metal::simd_sum(v);
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (lane == 0u) sgs[sg] = nvalid;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\{
-    \\  const uint a = (lane < NSIMD) ? sgs[lane] : 0u;
-    \\  nvalid = metal::simd_sum(a);
-    \\}
-    \\
-    \\if (nvalid <= KTOP) {
-    \\  for (uint i = tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
-    \\  threadgroup_barrier(metal::mem_flags::mem_device);
-    \\  uint run = 0u;
-    \\  for (uint base = 0u; base < nc; base += TGN) {
-    \\    const uint i = base + tid;
-    \\    uint gtf = 0u;
-    \\    int idx = SENTINEL;
-    \\    if (i < nc) {
-    \\      idx = loc[i];
-    \\      gtf = (idx != SENTINEL) ? 1u : 0u;
-    \\    }
-    \\    const uint pg = metal::simd_prefix_exclusive_sum(gtf);
-    \\    const uint sg_g = metal::simd_sum(gtf);
-    \\    if (lane == 0u) sgs[sg] = sg_g;
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    uint off_g = 0u, tot_g = 0u;
-    \\    {
-    \\      const uint a = (lane < NSIMD) ? sgs[lane] : 0u;
-    \\      const uint pa = metal::simd_prefix_exclusive_sum(a);
-    \\      off_g = metal::simd_shuffle(pa, sg);
-    \\      tot_g = metal::simd_sum(a);
-    \\    }
-    \\    const uint pos = run + off_g + pg;
-    \\    if (gtf != 0u && pos < KTOP) outp[pos] = idx;
-    \\    run += tot_g;
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  }
-    \\  return;
-    \\}
-    \\#define SEL_LO 0u
-    \\#define SEL_HI nc
-    \\#define SEL_CONTIG 0
-    \\#define SEL_LOAD(i, u, out_idx, ok) { ok = 0u; out_idx = SENTINEL; if ((i) < SEL_HI) { out_idx = loc[i]; if (out_idx != SENTINEL) { u = sushi_qsa_ord(sc[out_idx]); ok = 1u; } } }
-    \\
-;
+pub const QSA_SELECT_MERGE_SETUP = arch_msl.qsel.QSA_SELECT_MERGE_SETUP;
 
-pub const QSA_SELECT_KERNEL_SOURCE = std.fmt.comptimePrint("{s}{s}{s}", .{ QSA_SELECT_SHARED, QSA_SELECT_SINGLE_SETUP, QSA_SELECT_RADIX_BODY });
+pub const QSA_SELECT_KERNEL_SOURCE = arch_msl.qsel.QSA_SELECT_KERNEL_SOURCE;
 
-pub const QSA_SELECT_SPLIT_LOCAL_SOURCE = std.fmt.comptimePrint("{s}{s}{s}", .{ QSA_SELECT_SHARED, QSA_SELECT_SLICE_SETUP, QSA_SELECT_RADIX_BODY });
+pub const QSA_SELECT_SPLIT_LOCAL_SOURCE = arch_msl.qsel.QSA_SELECT_SPLIT_LOCAL_SOURCE;
 
-pub const QSA_SELECT_SPLIT_MERGE_SOURCE = std.fmt.comptimePrint("{s}{s}{s}", .{ QSA_SELECT_SHARED, QSA_SELECT_MERGE_SETUP, QSA_SELECT_RADIX_BODY });
+pub const QSA_SELECT_SPLIT_MERGE_SOURCE = arch_msl.qsel.QSA_SELECT_SPLIT_MERGE_SOURCE;
 
 /// Threads per row-threadgroup.
 pub const QSA_SELECT_TG_DEFAULT: c_int = 1024;
@@ -634,7 +305,7 @@ var split_made: [8]c_int = @splat(0);
 /// pick (`qsaSelectTgFor`, `qsaSelectDigitBits`): a forward's rows, a chunk's remainder among them, take any count.
 pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
     if (!qsaSelectKernelEnabled() or mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
-    if (@import("../tensor/plan/plan_api.zig").session.mode == .dry) return;
+    if (@import("../tensor/plan/plan_api.zig").current().mode == .dry) return;
     const slot = for (&select_made) |*k| {
         if (k.* == kb) return;
         if (k.* == 0) break k;
@@ -671,7 +342,7 @@ var select_made: [8]c_int = @splat(0);
 
 fn makeSplitAhead(s: mlx.mlx_stream, kb: c_int) !void {
     if (!qsaSelectSplitEnabled() or mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
-    if (@import("../tensor/plan/plan_api.zig").session.mode == .dry) return;
+    if (@import("../tensor/plan/plan_api.zig").current().mode == .dry) return;
     const slot = for (&split_made) |*k| {
         if (k.* == kb) return;
         if (k.* == 0) break k;
@@ -1284,7 +955,7 @@ fn qsaScoreRowsPerTg(layout: QsaScoreLayout, nsg: c_int) c_int {
     return nsg * (if (layout == .h4) @as(c_int, 16) else 4);
 }
 
-pub const QSA_SCORE_SLAB_BLOCKS: c_int = 64;
+pub const QSA_SCORE_SLAB_BLOCKS = arch_msl.qsel.QSA_SCORE_SLAB_BLOCKS;
 /// The bf16 pooled-key tile of the pre-`3195a72f` score kernel: no longer read (the kernel now
 /// stages Q and POOL as direct cooperative tensors), kept for the kernel contract's TG accounting.
 pub const QSA_SCORE_TILE_STRIDE: c_int = QSA_SCORE_SLAB_BLOCKS + 4;
@@ -1297,81 +968,7 @@ pub fn qsaScoreNsh(nslab: u32) u32 {
     return @max(@as(u32, 1), nslab);
 }
 
-pub const QSA_SCORE_KERNEL_SOURCE =
-    \\constexpr uint NSG = (uint)NSGVAL;
-    \\constexpr uint SLAB = (uint)SLABVAL;
-    \\constexpr uint USEH4 = (uint)USEH4VAL;
-    \\constexpr uint KDIM = (uint)KDIMVAL;
-    \\// Rows of Q a threadgroup scores: the h4 layout packs four heads a row, so 16 rows a simdgroup
-    \\// there and 4 in the base layout.
-    \\constexpr uint R_TG = (USEH4 != 0u) ? (NSG * 16u) : (NSG * 4u);
-    \\static_assert(SLAB == 64u);
-    \\
-    \\// Cooperative multi-simdgroup MPP matmul2d reading Q and POOL directly via tensor views (zero
-    \\// threadgroup memory, zero barriers, zero register tile). K stays KDIM/16 ascending 16-deep
-    \\// `op.run` calls to preserve exact bit-identity with the stock tf32 GEMM (`qsaScoreSheetComposed`).
-    \\constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-    \\    (int)R_TG, (int)SLAB, 16, false, true, true,
-    \\    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    \\mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<NSG>> op;
-    \\
-    \\const uint nb   = (uint)POOL_shape[1];
-    \\const uint rows = (uint)Q_shape[2];
-    \\const uint rg   = threadgroup_position_in_grid.y;
-    \\const uint gsh  = threadgroup_position_in_grid.x;
-    \\const uint NSH  = (uint)threadgroups_per_grid.x;
-    \\const uint nslab = (nb + SLAB - 1u) / SLAB;
-    \\const uint qrow0 = rg * R_TG;
-    \\
-    \\auto tp   = metal::tensor((device bfloat*)POOL, metal::dextents<int, 2>((int)KDIM, (int)nb));
-    \\auto tq0  = metal::tensor((device bfloat*)Q,    metal::dextents<int, 2>((int)KDIM, (int)rows));
-    \\auto tout = metal::tensor(OUT, metal::dextents<int, 2>((int)nb, (int)rows));
-    \\auto ct_c   = op.template get_destination_cooperative_tensor<decltype(tq0), decltype(tp), float>();
-    \\auto ct_acc = op.template get_destination_cooperative_tensor<decltype(tq0), decltype(tp), float>();
-    \\
-    \\for (uint sl = gsh; sl < nslab; sl += NSH) {
-    \\  const uint n0 = sl * SLAB;
-    \\  const bool full_tile = (qrow0 + R_TG <= rows) && (n0 + SLAB <= nb);
-    \\  #pragma unroll
-    \\  for (ushort e = 0; e < ct_acc.get_capacity(); e++) ct_acc[e] = 0.0f;
-    \\  #pragma unroll
-    \\  for (short h = 0; h < 4; h++) {
-    \\    auto tqh = metal::tensor(
-    \\        (device bfloat*)(Q + (ulong)h * (ulong)rows * (ulong)KDIM),
-    \\        metal::dextents<int, 2>((int)KDIM, (int)rows));
-    \\    #pragma unroll
-    \\    for (ushort e = 0; e < ct_c.get_capacity(); e++) ct_c[e] = 0.0f;
-    \\    if (full_tile) {
-    \\      #pragma unroll
-    \\      for (int ks = 0; ks < (int)(KDIM / 16u); ks++) {
-    \\        auto sa = tqh.template slice<16, (int)R_TG>(ks * 16, (int)qrow0);
-    \\        auto sb = tp.template slice<16, (int)SLAB>(ks * 16, (int)n0);
-    \\        op.run(sa, sb, ct_c);
-    \\      }
-    \\    } else {
-    \\      #pragma unroll
-    \\      for (int ks = 0; ks < (int)(KDIM / 16u); ks++) {
-    \\        auto sa = tqh.slice(ks * 16, (int)qrow0);
-    \\        auto sb = tp.slice(ks * 16, (int)n0);
-    \\        op.run(sa, sb, ct_c);
-    \\      }
-    \\    }
-    \\    #pragma unroll
-    \\    // heads accumulate ascending in f32: mlx_sum_axis reduces a length-4 axis sequentially
-    \\    for (ushort e = 0; e < ct_acc.get_capacity(); e++) {
-    \\      ct_acc[e] += metal::max(ct_c[e], 0.0f);
-    \\    }
-    \\  }
-    \\  if (full_tile) {
-    \\    auto sout = tout.template slice<(int)SLAB, (int)R_TG>((int)n0, (int)qrow0);
-    \\    ct_acc.store(sout);
-    \\  } else {
-    \\    auto sout = tout.slice((int)n0, (int)qrow0);
-    \\    ct_acc.store(sout);
-    \\  }
-    \\}
-    \\
-;
+pub const QSA_SCORE_KERNEL_SOURCE = arch_msl.qsel.QSA_SCORE_KERNEL_SOURCE;
 
 pub const QSA_SCORE_SIMD_TILED_MIN_ROWS: c_int = 16;
 
@@ -1419,78 +1016,7 @@ fn qsaScoreNaxNarrowProbe(s: mlx.mlx_stream) bool {
 /// Pure-Metal SIMD helpers for `sushi_qsa_score_simd` (zero MPP/NAX dependency):
 /// Apple Silicon `simdgroup_float8x8` lane coordinates, exact bitwise BF16->F32 unpack,
 /// register-resident 8x8 FP32 MMA, vectorized warp dots, and bank-conflict-free TG staging.
-pub const QSA_SCORE_SIMD_KERNEL_HEADER =
-    \\#include <metal_simdgroup_matrix>
-    \\
-    \\inline short2 sushi_qsa_score_simd_coord(ushort lane) {
-    \\  const short qid = short(lane / 4u);
-    \\  const short fm = (qid & 4) + ((short(lane) / 2) % 4);
-    \\  const short fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
-    \\  return short2(fn, fm);
-    \\}
-    \\inline float2 sushi_qsa_score_simd_bf16_f2(uint w) {
-    \\  return float2(as_type<float>(w << 16u), as_type<float>(w & 0xFFFF0000u));
-    \\}
-    \\inline void sushi_qsa_score_simd_mma(thread float2 &d, float2 a, float2 b) {
-    \\  metal::simdgroup_float8x8 D, A, B, C;
-    \\  A.thread_elements()[0] = a.x;
-    \\  A.thread_elements()[1] = a.y;
-    \\  B.thread_elements()[0] = b.x;
-    \\  B.thread_elements()[1] = b.y;
-    \\  C.thread_elements()[0] = d.x;
-    \\  C.thread_elements()[1] = d.y;
-    \\  metal::simdgroup_multiply_accumulate(D, A, B, C);
-    \\  d.x = D.thread_elements()[0];
-    \\  d.y = D.thread_elements()[1];
-    \\}
-    \\inline float sushi_qsa_score_simd_dot4(uint2 qw, float2 k0, float2 k1) {
-    \\  const float2 a0 = sushi_qsa_score_simd_bf16_f2(qw.x);
-    \\  const float2 a1 = sushi_qsa_score_simd_bf16_f2(qw.y);
-    \\  return metal::fma(a0.x, k0.x, metal::fma(a0.y, k0.y, metal::fma(a1.x, k1.x, a1.y * k1.y)));
-    \\}
-    \\inline float sushi_qsa_score_simd_dot8(uint4 qw, float2 k0, float2 k1, float2 k2, float2 k3) {
-    \\  const float2 a0 = sushi_qsa_score_simd_bf16_f2(qw.x);
-    \\  const float2 a1 = sushi_qsa_score_simd_bf16_f2(qw.y);
-    \\  const float2 a2 = sushi_qsa_score_simd_bf16_f2(qw.z);
-    \\  const float2 a3 = sushi_qsa_score_simd_bf16_f2(qw.w);
-    \\  return metal::fma(a0.x, k0.x, metal::fma(a0.y, k0.y,
-    \\         metal::fma(a1.x, k1.x, metal::fma(a1.y, k1.y,
-    \\         metal::fma(a2.x, k2.x, metal::fma(a2.y, k2.y,
-    \\         metal::fma(a3.x, k3.x, a3.y * k3.y)))))));
-    \\}
-    \\inline void sushi_qsa_score_simd_stage16(
-    \\    threadgroup ushort* ktile,
-    \\    const device bfloat* k_src,
-    \\    uint c16,
-    \\    uint n_local,
-    \\    bool key_ok) {
-    \\  if (key_ok) {
-    \\    const device uint4* src = (const device uint4*)k_src;
-    \\    const uint4 v0 = src[0];
-    \\    const uint4 v1 = src[1];
-    \\    ktile[(c16 + 0u) * 72u + n_local] = ushort(v0.x & 0xFFFFu);
-    \\    ktile[(c16 + 1u) * 72u + n_local] = ushort(v0.x >> 16u);
-    \\    ktile[(c16 + 2u) * 72u + n_local] = ushort(v0.y & 0xFFFFu);
-    \\    ktile[(c16 + 3u) * 72u + n_local] = ushort(v0.y >> 16u);
-    \\    ktile[(c16 + 4u) * 72u + n_local] = ushort(v0.z & 0xFFFFu);
-    \\    ktile[(c16 + 5u) * 72u + n_local] = ushort(v0.z >> 16u);
-    \\    ktile[(c16 + 6u) * 72u + n_local] = ushort(v0.w & 0xFFFFu);
-    \\    ktile[(c16 + 7u) * 72u + n_local] = ushort(v0.w >> 16u);
-    \\    ktile[(c16 + 8u) * 72u + n_local] = ushort(v1.x & 0xFFFFu);
-    \\    ktile[(c16 + 9u) * 72u + n_local] = ushort(v1.x >> 16u);
-    \\    ktile[(c16 + 10u) * 72u + n_local] = ushort(v1.y & 0xFFFFu);
-    \\    ktile[(c16 + 11u) * 72u + n_local] = ushort(v1.y >> 16u);
-    \\    ktile[(c16 + 12u) * 72u + n_local] = ushort(v1.z & 0xFFFFu);
-    \\    ktile[(c16 + 13u) * 72u + n_local] = ushort(v1.z >> 16u);
-    \\    ktile[(c16 + 14u) * 72u + n_local] = ushort(v1.w & 0xFFFFu);
-    \\    ktile[(c16 + 15u) * 72u + n_local] = ushort(v1.w >> 16u);
-    \\  } else {
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint j = 0u; j < 16u; ++j) ktile[(c16 + j) * 72u + n_local] = 0u;
-    \\  }
-    \\}
-    \\
-;
+pub const QSA_SCORE_SIMD_KERNEL_HEADER = arch_msl.qsel.QSA_SCORE_SIMD_KERNEL_HEADER;
 
 /// Pure-SIMD fused QSA block scorer for non-NAX Apple Silicon (M1-M4 / fallback), supporting
 /// `KDIMVAL in {128, 256}` and arbitrary `NHVAL >= 1` (`NHVAL == 4` register-resident fast path).
@@ -1499,205 +1025,7 @@ pub const QSA_SCORE_SIMD_KERNEL_HEADER =
 /// - `ARM == 1` (`S >= 16` prefill): 8 simdgroups (256t, 4x2 grid) over `32 x 64` output tile,
 ///   `9.0 KiB` bank-conflict-free transposed BF16 `ktile[64 * 72]`, bitwise BF16->F32 unpack into
 ///   `simdgroup_float8x8` FP32 MMA, zero TG epilogue scratch.
-pub const QSA_SCORE_SIMD_KERNEL_SOURCE =
-    \\alignas(16) threadgroup ushort ktile[64u * 72u];
-    \\const uint tid = thread_position_in_threadgroup.x;
-    \\const uint sg = tid / 32u;
-    \\const uint lane = tid % 32u;
-    \\const uint nb = (uint)POOL_shape[1];
-    \\const uint rows = (uint)Q_shape[2];
-    \\const uint nh = (uint)NHVAL;
-    \\const uint kdim = (uint)KDIMVAL;
-    \\
-    \\if (ARM == 0) {
-    \\  const uint n = threadgroup_position_in_grid.x * 4u + sg;
-    \\  if (n >= nb) return;
-    \\  if (KDIMVAL == 128) {
-    \\    const uint2 kw = *(const device uint2*)(POOL + (ulong)n * 128ul + (ulong)(lane * 4u));
-    \\    const float2 k0 = sushi_qsa_score_simd_bf16_f2(kw.x);
-    \\    const float2 k1 = sushi_qsa_score_simd_bf16_f2(kw.y);
-    \\    const ulong hstep = (ulong)rows * 128ul;
-    \\    for (uint r = 0u; r < rows; ++r) {
-    \\      float score = 0.0f;
-    \\      if (NHVAL == 4) {
-    \\        const ulong base0 = (ulong)r * 128ul + (ulong)(lane * 4u);
-    \\        const float p0 = sushi_qsa_score_simd_dot4(*(const device uint2*)(Q + base0), k0, k1);
-    \\        const float p1 = sushi_qsa_score_simd_dot4(*(const device uint2*)(Q + base0 + hstep), k0, k1);
-    \\        const float p2 = sushi_qsa_score_simd_dot4(*(const device uint2*)(Q + base0 + 2ul * hstep), k0, k1);
-    \\        const float p3 = sushi_qsa_score_simd_dot4(*(const device uint2*)(Q + base0 + 3ul * hstep), k0, k1);
-    \\        score = metal::max(metal::simd_sum(p0), 0.0f);
-    \\        score += metal::max(metal::simd_sum(p1), 0.0f);
-    \\        score += metal::max(metal::simd_sum(p2), 0.0f);
-    \\        score += metal::max(metal::simd_sum(p3), 0.0f);
-    \\      } else {
-    \\        for (uint h = 0u; h < nh; ++h) {
-    \\          const uint2 qw = *(const device uint2*)(Q + ((ulong)h * (ulong)rows + (ulong)r) * 128ul + (ulong)(lane * 4u));
-    \\          score += metal::max(metal::simd_sum(sushi_qsa_score_simd_dot4(qw, k0, k1)), 0.0f);
-    \\        }
-    \\      }
-    \\      if (lane == 0u) OUT[(ulong)r * (ulong)nb + (ulong)n] = score;
-    \\    }
-    \\  } else {
-    \\    const uint4 kw = *(const device uint4*)(POOL + (ulong)n * 256ul + (ulong)(lane * 8u));
-    \\    const float2 k0 = sushi_qsa_score_simd_bf16_f2(kw.x);
-    \\    const float2 k1 = sushi_qsa_score_simd_bf16_f2(kw.y);
-    \\    const float2 k2 = sushi_qsa_score_simd_bf16_f2(kw.z);
-    \\    const float2 k3 = sushi_qsa_score_simd_bf16_f2(kw.w);
-    \\    const ulong hstep = (ulong)rows * 256ul;
-    \\    for (uint r = 0u; r < rows; ++r) {
-    \\      float score = 0.0f;
-    \\      if (NHVAL == 4) {
-    \\        const ulong base0 = (ulong)r * 256ul + (ulong)(lane * 8u);
-    \\        const float p0 = sushi_qsa_score_simd_dot8(*(const device uint4*)(Q + base0), k0, k1, k2, k3);
-    \\        const float p1 = sushi_qsa_score_simd_dot8(*(const device uint4*)(Q + base0 + hstep), k0, k1, k2, k3);
-    \\        const float p2 = sushi_qsa_score_simd_dot8(*(const device uint4*)(Q + base0 + 2ul * hstep), k0, k1, k2, k3);
-    \\        const float p3 = sushi_qsa_score_simd_dot8(*(const device uint4*)(Q + base0 + 3ul * hstep), k0, k1, k2, k3);
-    \\        score = metal::max(metal::simd_sum(p0), 0.0f);
-    \\        score += metal::max(metal::simd_sum(p1), 0.0f);
-    \\        score += metal::max(metal::simd_sum(p2), 0.0f);
-    \\        score += metal::max(metal::simd_sum(p3), 0.0f);
-    \\      } else {
-    \\        for (uint h = 0u; h < nh; ++h) {
-    \\          const uint4 qw = *(const device uint4*)(Q + ((ulong)h * (ulong)rows + (ulong)r) * 256ul + (ulong)(lane * 8u));
-    \\          score += metal::max(metal::simd_sum(sushi_qsa_score_simd_dot8(qw, k0, k1, k2, k3)), 0.0f);
-    \\        }
-    \\      }
-    \\      if (lane == 0u) OUT[(ulong)r * (ulong)nb + (ulong)n] = score;
-    \\    }
-    \\  }
-    \\  return;
-    \\}
-    \\
-    \\const uint ng = threadgroup_position_in_grid.x;
-    \\const uint rg = threadgroup_position_in_grid.y;
-    \\const uint sg_m = sg >> 1;
-    \\const uint sg_n = sg & 1u;
-    \\const short2 sc = sushi_qsa_score_simd_coord(ushort(lane));
-    \\const uint fn = uint(sc.x);
-    \\const uint fm = uint(sc.y);
-    \\const uint row = rg * 32u + sg_m * 8u + fm;
-    \\const bool row_ok = (row < rows);
-    \\const uint n0 = ng * 64u + sg_n * 32u;
-    \\const uint n_local = tid >> 2;
-    \\const uint c16 = (tid & 3u) * 16u;
-    \\const uint key_idx = ng * 64u + n_local;
-    \\const bool key_ok = (key_idx < nb);
-    \\const device bfloat* k_base = key_ok ? (POOL + (ulong)key_idx * (ulong)kdim + (ulong)c16) : POOL;
-    \\
-    \\if (NHVAL == 4) {
-    \\  float2 acc[4][4];
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint h = 0u; h < 4u; ++h) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint tn = 0u; tn < 4u; ++tn) acc[h][tn] = float2(0.0f);
-    \\  }
-    \\  const ulong hstep = (ulong)rows * (ulong)kdim;
-    \\  const device bfloat* q0 = row_ok ? (Q + (ulong)row * (ulong)kdim + (ulong)fn) : Q;
-    \\  const device bfloat* q1 = row_ok ? (q0 + hstep) : Q;
-    \\  const device bfloat* q2 = row_ok ? (q0 + 2ul * hstep) : Q;
-    \\  const device bfloat* q3 = row_ok ? (q0 + 3ul * hstep) : Q;
-    \\  for (uint k0 = 0u; k0 < kdim; k0 += 64u) {
-    \\    sushi_qsa_score_simd_stage16(ktile, k_base + k0, c16, n_local, key_ok);
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint kk = 0u; kk < 64u; kk += 8u) {
-    \\      const uint k_row = kk + fm;
-    \\      const threadgroup uint* kp = (const threadgroup uint*)(ktile + k_row * 72u + sg_n * 32u + fn);
-    \\      const float2 b0 = sushi_qsa_score_simd_bf16_f2(kp[0]);
-    \\      const float2 b1 = sushi_qsa_score_simd_bf16_f2(kp[4]);
-    \\      const float2 b2 = sushi_qsa_score_simd_bf16_f2(kp[8]);
-    \\      const float2 b3 = sushi_qsa_score_simd_bf16_f2(kp[12]);
-    \\      const uint qoff = k0 + kk;
-    \\      const float2 a0 = row_ok ? sushi_qsa_score_simd_bf16_f2(*(const device uint*)(q0 + qoff)) : float2(0.0f);
-    \\      const float2 a1 = row_ok ? sushi_qsa_score_simd_bf16_f2(*(const device uint*)(q1 + qoff)) : float2(0.0f);
-    \\      const float2 a2 = row_ok ? sushi_qsa_score_simd_bf16_f2(*(const device uint*)(q2 + qoff)) : float2(0.0f);
-    \\      const float2 a3 = row_ok ? sushi_qsa_score_simd_bf16_f2(*(const device uint*)(q3 + qoff)) : float2(0.0f);
-    \\      sushi_qsa_score_simd_mma(acc[0][0], a0, b0);
-    \\      sushi_qsa_score_simd_mma(acc[0][1], a0, b1);
-    \\      sushi_qsa_score_simd_mma(acc[0][2], a0, b2);
-    \\      sushi_qsa_score_simd_mma(acc[0][3], a0, b3);
-    \\      sushi_qsa_score_simd_mma(acc[1][0], a1, b0);
-    \\      sushi_qsa_score_simd_mma(acc[1][1], a1, b1);
-    \\      sushi_qsa_score_simd_mma(acc[1][2], a1, b2);
-    \\      sushi_qsa_score_simd_mma(acc[1][3], a1, b3);
-    \\      sushi_qsa_score_simd_mma(acc[2][0], a2, b0);
-    \\      sushi_qsa_score_simd_mma(acc[2][1], a2, b1);
-    \\      sushi_qsa_score_simd_mma(acc[2][2], a2, b2);
-    \\      sushi_qsa_score_simd_mma(acc[2][3], a2, b3);
-    \\      sushi_qsa_score_simd_mma(acc[3][0], a3, b0);
-    \\      sushi_qsa_score_simd_mma(acc[3][1], a3, b1);
-    \\      sushi_qsa_score_simd_mma(acc[3][2], a3, b2);
-    \\      sushi_qsa_score_simd_mma(acc[3][3], a3, b3);
-    \\    }
-    \\    if (k0 + 64u < kdim) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  }
-    \\  if (row_ok) {
-    \\    device float* dst = OUT + (ulong)row * (ulong)nb + (ulong)n0 + (ulong)fn;
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint tn = 0u; tn < 4u; ++tn) {
-    \\      float2 v = metal::max(acc[0][tn], float2(0.0f));
-    \\      v += metal::max(acc[1][tn], float2(0.0f));
-    \\      v += metal::max(acc[2][tn], float2(0.0f));
-    \\      v += metal::max(acc[3][tn], float2(0.0f));
-    \\      const uint c0 = n0 + tn * 8u + fn;
-    \\      if (c0 < nb) dst[tn * 8u] = v.x;
-    \\      if (c0 + 1u < nb) dst[tn * 8u + 1u] = v.y;
-    \\    }
-    \\  }
-    \\} else {
-    \\  float2 sum_acc[4] = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
-    \\  for (uint h0 = 0u; h0 < nh; h0 += 4u) {
-    \\    float2 acc[4][4];
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint h = 0u; h < 4u; ++h) {
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint tn = 0u; tn < 4u; ++tn) acc[h][tn] = float2(0.0f);
-    \\    }
-    \\    for (uint k0 = 0u; k0 < kdim; k0 += 64u) {
-    \\      sushi_qsa_score_simd_stage16(ktile, k_base + k0, c16, n_local, key_ok);
-    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint kk = 0u; kk < 64u; kk += 8u) {
-    \\        const uint k_row = kk + fm;
-    \\        const threadgroup uint* kp = (const threadgroup uint*)(ktile + k_row * 72u + sg_n * 32u + fn);
-    \\        const float2 b0 = sushi_qsa_score_simd_bf16_f2(kp[0]);
-    \\        const float2 b1 = sushi_qsa_score_simd_bf16_f2(kp[4]);
-    \\        const float2 b2 = sushi_qsa_score_simd_bf16_f2(kp[8]);
-    \\        const float2 b3 = sushi_qsa_score_simd_bf16_f2(kp[12]);
-    \\        const uint qoff = k0 + kk;
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint h = 0u; h < 4u; ++h) {
-    \\          const uint hh = h0 + h;
-    \\          const bool ok = row_ok && (hh < nh);
-    \\          const float2 a = ok ? sushi_qsa_score_simd_bf16_f2(*(const device uint*)(Q + ((ulong)hh * (ulong)rows + (ulong)row) * (ulong)kdim + (ulong)(qoff + fn))) : float2(0.0f);
-    \\          sushi_qsa_score_simd_mma(acc[h][0], a, b0);
-    \\          sushi_qsa_score_simd_mma(acc[h][1], a, b1);
-    \\          sushi_qsa_score_simd_mma(acc[h][2], a, b2);
-    \\          sushi_qsa_score_simd_mma(acc[h][3], a, b3);
-    \\        }
-    \\      }
-    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint h = 0u; h < 4u; ++h) {
-    \\      if (h0 + h < nh) {
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint tn = 0u; tn < 4u; ++tn) sum_acc[tn] += metal::max(acc[h][tn], float2(0.0f));
-    \\      }
-    \\    }
-    \\  }
-    \\  if (row_ok) {
-    \\    device float* dst = OUT + (ulong)row * (ulong)nb + (ulong)n0 + (ulong)fn;
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint tn = 0u; tn < 4u; ++tn) {
-    \\      const uint c0 = n0 + tn * 8u + fn;
-    \\      if (c0 < nb) dst[tn * 8u] = sum_acc[tn].x;
-    \\      if (c0 + 1u < nb) dst[tn * 8u + 1u] = sum_acc[tn].y;
-    \\    }
-    \\  }
-    \\}
-    \\
-;
+pub const QSA_SCORE_SIMD_KERNEL_SOURCE = arch_msl.qsel.QSA_SCORE_SIMD_KERNEL_SOURCE;
 
 const QsaScoreCfgKey = struct { nsg: c_int, rows: c_int, nb: c_int, layout: u8, idx_hd: c_int };
 var qsa_score_cfgs = QsaCfgCache(QsaScoreCfgKey, 1){};
@@ -2146,79 +1474,7 @@ var qsa_pool_rope_tpl_switches: usize = 0;
 // One simdgroup per pooled row. For D=128 lane l owns 4l..4l+3; for D=256 lane l owns both halves
 // (4l..4l+3 and 128+4l..128+4l+3) and adds `simd_sum(s0) + simd_sum(s1)` so the f32 reduction tree
 // matches MLX's and Cooler's 64-thread `rms_single_row` bit-for-bit on every input.
-pub const QSA_POOL_ROPE_SOURCE =
-    \\uint lane = thread_position_in_threadgroup.x;
-    \\uint row = threadgroup_position_in_grid.y;
-    \\uint blk = row % uint(nblk);
-    \\ulong kbase = ulong(row) * ulong(R) * ulong(D) + ulong(lane * 4u);
-    \\float xs0[4];
-    \\float sumsq0 = 0.0f;
-    \\for (uint j = 0; j < 4; ++j) {
-    \\    float acc = 0.0f;
-    \\    for (uint r = 0; r < uint(R); ++r) acc = float(kb[kbase + ulong(r) * ulong(D) + j]) + acc;
-    \\    const T pooled = T(acc * inv_r);
-    \\    xs0[j] = float(pooled);
-    \\    sumsq0 += xs0[j] * xs0[j];
-    \\}
-    \\float sumsq = simd_sum(sumsq0);
-    \\float xs1[4];
-    \\if constexpr (D == 256) {
-    \\    float sumsq1 = 0.0f;
-    \\    for (uint j = 0; j < 4; ++j) {
-    \\        float acc = 0.0f;
-    \\        for (uint r = 0; r < uint(R); ++r) acc = float(kb[kbase + 128ul + ulong(r) * ulong(D) + j]) + acc;
-    \\        const T pooled = T(acc * inv_r);
-    \\        xs1[j] = float(pooled);
-    \\        sumsq1 += xs1[j] * xs1[j];
-    \\    }
-    \\    sumsq += simd_sum(sumsq1);
-    \\}
-    \\float inv = metal::precise::rsqrt(sumsq / float(D) + eps);
-    \\const ulong obase = ulong(row) * ulong(D);
-    \\const ulong cbase = ulong(blk) * ulong(RD);
-    \\for (uint j = 0; j < 4; ++j) {
-    \\    const uint d0 = lane * 4u + j;
-    \\    const T nv0 = norm_w[d0] * T(xs0[j] * inv);
-    \\    const float nf0 = float(nv0);
-    \\    if constexpr (D == 256) {
-    \\        const uint d1 = 128u + d0;
-    \\        const T nv1 = norm_w[d1] * T(xs1[j] * inv);
-    \\        const float nf1 = float(nv1);
-    \\        T o0 = nv0;
-    \\        T o1 = nv1;
-    \\        if (uint(RD) == 256u) {
-    \\            const T a0 = T(nf0 * float(cosv[cbase + d0]));
-    \\            const T b0 = T(float(T(-nf1)) * float(sinv[cbase + d0]));
-    \\            o0 = T(float(a0) + float(b0));
-    \\            const T a1 = T(nf1 * float(cosv[cbase + d1]));
-    \\            const T b1 = T(float(T(nf0)) * float(sinv[cbase + d1]));
-    \\            o1 = T(float(a1) + float(b1));
-    \\        } else {
-    \\            const float up = simd_shuffle_down(nf0, ushort(HALF / 4));
-    \\            const float dn = simd_shuffle_up(nf0, ushort(HALF / 4));
-    \\            if (d0 < uint(RD)) {
-    \\                const T rot = d0 < uint(HALF) ? T(-up) : T(dn);
-    \\                const T a = T(nf0 * float(cosv[cbase + d0]));
-    \\                const T b = T(float(rot) * float(sinv[cbase + d0]));
-    \\                o0 = T(float(a) + float(b));
-    \\            }
-    \\        }
-    \\        out[obase + d0] = o0;
-    \\        out[obase + d1] = o1;
-    \\    } else {
-    \\        const float up = simd_shuffle_down(nf0, ushort(HALF / 4));
-    \\        const float dn = simd_shuffle_up(nf0, ushort(HALF / 4));
-    \\        T o = nv0;
-    \\        if (d0 < uint(RD)) {
-    \\            const T rot = d0 < uint(HALF) ? T(-up) : T(dn);
-    \\            const T a = T(nf0 * float(cosv[cbase + d0]));
-    \\            const T b = T(float(rot) * float(sinv[cbase + d0]));
-    \\            o = T(float(a) + float(b));
-    \\        }
-    \\        out[obase + d0] = o;
-    \\    }
-    \\}
-;
+pub const QSA_POOL_ROPE_SOURCE = arch_msl.qsel.QSA_POOL_ROPE_SOURCE;
 
 /// Largest block ratio whose f32 block sum MLX folds in row order 0..R-1. The mean over axis 2 of
 /// `[B, nb, R, D]` is `col_reduce_small` with threadgroup_y = min(8, R): up to 8 rows each y-thread
@@ -2318,86 +1574,7 @@ pub fn qsaPoolNormRopeFused(
 /// (with YaRN mscale already folded into `angles`). Single 32-thread simdgroup per (head, seq).
 /// For HD=128 lane l owns 4l..4l+3; for HD=256 lane l owns both halves (4l..4l+3 and 128+4l..128+4l+3)
 /// and adds `simd_sum(acc0) + simd_sum(acc1)` so the f32 reduction matches 64-thread `rms_single_row` bit-for-bit.
-pub const IDX_Q_NORM_ROPE_SOURCE =
-    \\const uint half_rd = uint(RD) / 2;
-    \\uint S = uint(qk_shape[1]);
-    \\uint qk_stride = uint(qk_shape[2]);
-    \\uint row = threadgroup_position_in_grid.x;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint head = row / S;
-    \\uint seq = row % S;
-    \\const device T* src = qk + (size_t)seq * (size_t)qk_stride + (size_t)head * uint(HD);
-    \\device T* dst = oq + (size_t)row * uint(HD);
-    \\uint base = lane * 4;
-    \\float acc0 = 0.0f;
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    float v = float(src[base + i]);
-    \\    acc0 += v * v;
-    \\}
-    \\float acc = simd_sum(acc0);
-    \\if constexpr (HD == 256) {
-    \\    float acc1 = 0.0f;
-    \\    for (uint i = 0; i < 4; ++i) {
-    \\        float v = float(src[128u + base + i]);
-    \\        acc1 += v * v;
-    \\    }
-    \\    acc += simd_sum(acc1);
-    \\}
-    \\float inv = metal::precise::rsqrt(acc / float(HD) + float(eps));
-    \\T nrm0[4];
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    nrm0[i] = qw[base + i] * T(float(src[base + i]) * inv);
-    \\}
-    \\const device float* arow = angles + (size_t)seq * uint(RD);
-    \\if constexpr (HD == 256) {
-    \\    T nrm1[4];
-    \\    for (uint i = 0; i < 4; ++i) {
-    \\        nrm1[i] = qw[128u + base + i] * T(float(src[128u + base + i]) * inv);
-    \\    }
-    \\    if (uint(RD) == 256u) {
-    \\        for (uint i = 0; i < 4; ++i) {
-    \\            uint j = base + i;
-    \\            dst[j] = T(float(nrm0[i]) * arow[j] - float(nrm1[i]) * arow[128u + j]);
-    \\            dst[128u + j] = T(float(nrm0[i]) * arow[128u + j] + float(nrm1[i]) * arow[j]);
-    \\        }
-    \\    } else {
-    \\        float partner[4];
-    \\        for (uint i = 0; i < 4; ++i) {
-    \\            partner[i] = simd_shuffle(float(nrm0[i]), lane ^ (half_rd / 4));
-    \\        }
-    \\        for (uint i = 0; i < 4; ++i) {
-    \\            uint j = base + i;
-    \\            T r;
-    \\            if (j < half_rd) {
-    \\                r = T(float(nrm0[i]) * arow[j] - partner[i] * arow[half_rd + j]);
-    \\            } else if (j < uint(RD)) {
-    \\                r = T(partner[i] * arow[j] + float(nrm0[i]) * arow[j - half_rd]);
-    \\            } else {
-    \\                r = nrm0[i];
-    \\            }
-    \\            dst[j] = r;
-    \\            dst[128u + j] = nrm1[i];
-    \\        }
-    \\    }
-    \\} else {
-    \\    float partner[4];
-    \\    for (uint i = 0; i < 4; ++i) {
-    \\        partner[i] = simd_shuffle(float(nrm0[i]), lane ^ (half_rd / 4));
-    \\    }
-    \\    for (uint i = 0; i < 4; ++i) {
-    \\        uint j = base + i;
-    \\        T r;
-    \\        if (j < half_rd) {
-    \\            r = T(float(nrm0[i]) * arow[j] - partner[i] * arow[half_rd + j]);
-    \\        } else if (j < uint(RD)) {
-    \\            r = T(partner[i] * arow[j] + float(nrm0[i]) * arow[j - half_rd]);
-    \\        } else {
-    \\            r = nrm0[i];
-    \\        }
-    \\        dst[j] = r;
-    \\    }
-    \\}
-;
+pub const IDX_Q_NORM_ROPE_SOURCE = arch_msl.qsel.IDX_Q_NORM_ROPE_SOURCE;
 
 var idx_q_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var idx_q_fused_engaged: bool = false;
@@ -2594,7 +1771,7 @@ pub const QsaPoolTestTrunk = struct {
         t.yarn = .{};
         t.fwd_gen = 0;
         t.cells = .{};
-        t.arch_state.qwen4.qsa_pooled_rope = .{};
+        qwen4_state.of(t).qsa_pooled_rope = .{};
         self.freqs = .{ .ctx = null };
         if (!yarn) return;
         t.config.rope_yarn = true;
@@ -2610,7 +1787,7 @@ pub const QsaPoolTestTrunk = struct {
     }
 
     pub fn deinit(self: *QsaPoolTestTrunk) void {
-        self.t.arch_state.qwen4.qsa_pooled_rope.deinit();
+        qwen4_state.of(&self.t).qsa_pooled_rope.deinit();
         if (self.freqs.ctx != null) _ = mlx.mlx_array_free(self.freqs);
     }
 
@@ -3204,7 +2381,7 @@ test "qsa pooled keys: f16 and f32 operands, other head and rope widths, and a C
     try mlx.check(mlx.mlx_slice(&cos60, cs.cos, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 60 }, 2, &[_]c_int{ 1, 1 }, 2, s));
     try testing.expect((try qsaPoolNormRopeFused(s, kb4, w, 1e-6, cos60, cos60, 60)) == null);
 
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     const switches = qsa_pool_rope_tpl_switches;
     try testing.expect((try qsaPoolNormRopeFused(cpu, kb4, w, 1e-6, cs.cos, cs.sin, 64)) == null);
@@ -4540,7 +3717,7 @@ test "qsa score fused: no bank is built under the fused arm" {
     var xfm = testTrunk("qwen4_exp");
     xfm.s = s;
     xfm.allocator = testing.allocator;
-    xfm.arch_state.qwen4.qsa_score_bank_builds = 0;
+    qwen4_state.of(&xfm).qsa_score_bank_builds = 0;
     var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end, .reserve_rows = 256 }) };
     defer ssmFreeQsaState(&entry);
     entry.qsa_ratio = 4;

@@ -11,13 +11,21 @@ pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const io_util = @import("io_util.zig");
 pub const log = @import("log.zig");
+pub const engine_backend = @import("engine_backend.zig");
+pub const arch_registry_test = @import("arch/registry.zig");
 pub const report = @import("ubench_report.zig");
 const box = @import("bench_box.zig");
 const exl3_ubench = @import("sushi_exl3_ubench").ubench;
 const shared = @import("ubench_shared.zig");
-const encoder = @import("sushi_encoder");
+const encoder = @import("sushi_bento");
 const arch_registry = @import("arch/registry.zig");
 const metallib_path = @import("metallib_path.zig");
+
+comptime {
+    @import("engine_digest_root.zig").exportRoot(@This(), "");
+    @import("metallib_resolve_root.zig").exportRoot(@This());
+    @import("arch/registry.zig").exportRoot(@This());
+}
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
@@ -39,11 +47,25 @@ fn initUbenchMetallib() void {
     }
 }
 
-/// The microbenches the built archs declare (`ubench` in their `arch.zig`).
+/// The microbenches the built archs declare (`ubench` in `arch/registry.zig`).
 const arch_benches = blk: {
     var out: []const report.Bench = &.{};
     for (std.meta.tags(arch_registry.Tag)) |t| {
-        if (@hasDecl(arch_registry.Mod(t), "ubench")) out = out ++ arch_registry.Mod(t).ubench.benches;
+        const U = arch_registry.Ubench(t);
+        if (@hasDecl(U, "benches")) out = out ++ U.benches;
+    }
+    break :blk out[0..out.len].*;
+};
+
+/// Arch `sharedFold` callbacks registered into `ubench_shared` at startup so `ubench_shared.zig`
+/// stays free of `arch/registry.zig`.
+const arch_shared_folds = blk: {
+    var out: []const shared.SharedFoldEntry = &.{};
+    for (std.meta.tags(arch_registry.Tag)) |t| {
+        const U = arch_registry.Ubench(t);
+        if (@hasDecl(U, "sharedFold")) {
+            out = out ++ &[_]shared.SharedFoldEntry{.{ .name = @tagName(t), .run = U.sharedFold }};
+        }
     }
     break :blk out[0..out.len].*;
 };
@@ -63,7 +85,6 @@ const registry = [_]report.Bench{
     exl3_ubench.trunk_rows,
     exl3_ubench.wo_pair,
     exl3_ubench.trunk_launches,
-    exl3_ubench.trunk_hy4,
     exl3_ubench.routed_t1,
 } ++ [_]report.Bench{
     exl3_ubench.exl3_rate_groups,
@@ -122,6 +143,7 @@ fn fail(code: u8, comptime fmt: []const u8, args: anytype) noreturn {
 }
 
 pub fn main(init: std.process.Init) !void {
+    shared.shared_fold_entries = &arch_shared_folds;
     const io = init.io;
     var arena_state = std.heap.ArenaAllocator.init(init.gpa);
     const a = arena_state.allocator();

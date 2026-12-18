@@ -1104,10 +1104,10 @@ test "served templates: every role a request may carry reaches the prompt on eve
                 .{ .role = chat.canonicalRole(raw_role), .content = "FUNCRESULT", .tool_call_id = "c1" },
                 .{ .role = "user", .content = "next" },
             };
-            const before = chat.template_fallbacks.load(.monotonic);
+            const before = chat.shared().template_fallbacks.load(.monotonic);
             const out = try chat.renderChatTemplate(a, &m, &cfg, get_time_tools, null, true, null, false);
             defer a.free(out);
-            try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
+            try testing.expectEqual(before, chat.shared().template_fallbacks.load(.monotonic));
             try testing.expect(std.mem.indexOf(u8, out, "FUNCRESULT") != null);
         }
     }
@@ -1491,10 +1491,10 @@ test "served templates: ill-formed UTF-8 in any message field renders mended, wi
             .{ .role = "assistant", .content = "partial " ++ bad },
         };
         for ([_]bool{ false, true }) |cont| {
-            const before = chat.template_fallbacks.load(.monotonic);
+            const before = chat.shared().template_fallbacks.load(.monotonic);
             const text = try chat.renderChatTemplate(a, &m, &cfg, get_weather_tools, null, true, null, cont);
             defer a.free(text);
-            try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
+            try testing.expectEqual(before, chat.shared().template_fallbacks.load(.monotonic));
             try testing.expect(std.unicode.utf8ValidateSlice(text));
             if (tok) |t| {
                 const ids = try chat.formatChat(a, t, &m, &cfg, get_weather_tools, null, true, null, cont);

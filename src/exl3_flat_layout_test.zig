@@ -1091,11 +1091,11 @@ test "EXL3 streaming GPU the cache penalty reads each layer's map, grouped or un
         }
         try std.testing.expect(cached > 0 and cached < 6);
     }
-    const saved = expert_plan.pick_tolerance;
-    defer expert_plan.pick_tolerance = saved;
-    expert_plan.pick_tolerance = 0.3;
+    const saved = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = saved;
+    expert_plan.shared().pick_tolerance = 0.3;
     try std.testing.expect((try engine.cachePenalty(1)) == null);
-    expert_plan.pick_tolerance = 0;
+    expert_plan.shared().pick_tolerance = 0;
     engine.cache_bias = 0;
     try std.testing.expect((try engine.cachePenalty(1)) == null);
 }

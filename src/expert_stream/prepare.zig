@@ -6,6 +6,7 @@
 //! (`mlx`, `tensor/core`, `fill_marks`, `expert_io`, `expert_quant`, `sushi_exl3`). Never
 //! imports `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const fill_marks = @import("../fill_marks.zig");
 const timeline = @import("../timeline_trace.zig");
 const mlx = @import("../mlx.zig");
@@ -51,20 +52,21 @@ pub const FillWaitGuard = struct {
     prev: ?FillWaitHook,
 
     pub fn end(self: FillWaitGuard) void {
-        active_fill_wait_hook = self.prev;
+        active_fill_wait_hook_tls.get().* = self.prev;
     }
 };
 
-threadlocal var active_fill_wait_hook: ?FillWaitHook = null;
+pub const active_fill_wait_hook_tls = shared_cell.SharedThreadLocal(?FillWaitHook, "expert_stream_fill_wait_hook", null);
 
 pub fn armFillWaitHook(hook: FillWaitHook) FillWaitGuard {
-    const prev = active_fill_wait_hook;
-    active_fill_wait_hook = hook;
+    const slot = active_fill_wait_hook_tls.get();
+    const prev = slot.*;
+    slot.* = hook;
     return .{ .prev = prev };
 }
 
 pub fn activeFillWaitHook() ?FillWaitHook {
-    return active_fill_wait_hook;
+    return active_fill_wait_hook_tls.get().*;
 }
 
 pub fn noReady(_: *anyopaque, _: usize) anyerror!void {}
@@ -311,10 +313,10 @@ pub fn PrepareFor(comptime Deps: type) type {
             const saved_exec = core.suspendExecution() catch return 0;
             const saved_gemm = sushi_exl3.linear.GemmScope.suspendScope();
             const saved_decode = sushi_exl3.kernels.activeDecode();
-            const saved_hook = active_fill_wait_hook;
-            active_fill_wait_hook = null;
+            const saved_hook = active_fill_wait_hook_tls.get().*;
+            active_fill_wait_hook_tls.get().* = null;
             defer {
-                active_fill_wait_hook = saved_hook;
+                active_fill_wait_hook_tls.get().* = saved_hook;
                 if (core.hasOpenPass()) core.submit() catch core.close();
                 sushi_exl3.kernels.setDecodeParams(saved_decode);
                 sushi_exl3.linear.GemmScope.resumeScope(saved_gemm);
@@ -341,7 +343,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             var wait_clock = Clock.init();
             var yielded_hook: ?FillWaitHook = null;
             if (!task.done.load(.acquire)) {
-                if (active_fill_wait_hook) |hook| {
+                if (active_fill_wait_hook_tls.get().*) |hook| {
                     if (core.canSuspendExecution() and hook.has_ready(hook.ctx, hook.host_model)) {
                         if (yieldWhileTaskRuns(self, task, hook, layer_index) > 0) yielded_hook = hook;
                     }
@@ -430,7 +432,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             var bytes: u64 = 0;
             for (spans) |span_value| bytes += span_value.len;
             const can_yield = blk: {
-                const hook = active_fill_wait_hook orelse break :blk false;
+                const hook = active_fill_wait_hook_tls.get().* orelse break :blk false;
                 if (self.prefill_prep != null) break :blk false;
                 if (mlx.errorPending() or !core.canSuspendExecution()) break :blk false;
                 break :blk hook.has_ready(hook.ctx, hook.host_model);
@@ -599,7 +601,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             // Defer slab fill-locks and `fill_marks` until a miss, union spill, or active fill mark requires them,
             // so steady-state 0-miss non-speculative routes skip all `PageSlab.mu` locks and `fill_marks` traffic
             // while still rejecting currently `.filling` slabs with `error.SlabFilling`.
-            if (use_union or misses > 0 or fill_marks.live.load(.acquire) != 0) {
+            if (use_union or misses > 0 or fill_marks.liveCount() != 0) {
                 const read_set = if (use_union) self.grouped_union else layer.slabs;
                 const read_set_idx = try txn.beginSlabs(read_set, .all);
                 const cache_set_idx: ?usize = if (use_union) try txn.beginSlabs(layer.slabs, .all) else null;

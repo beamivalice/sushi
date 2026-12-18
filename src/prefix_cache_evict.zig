@@ -515,23 +515,20 @@ pub fn persistEntryToDisk(
         null
     else
         .{ .window = e.snapshot.swa_ring_window, .cps = e.ring_cps orelse &.{} };
-    const outcome = (if (e.rows) |*rows|
-        rows.persist(d, tokens, e.has_tools, media, e.ssm_checkpoints, dflash_spec, whole, s)
-    else
-        d.appendCommitWith(.{
-            .kv_entries = e.snapshot.entries,
-            .step = e.snapshot.step,
-            .config = e.snapshot.config,
-            .tokens = tokens,
-            .has_tools = e.has_tools,
-            .ssm_checkpoints = e.ssm_checkpoints,
-            .dflash_snap = dflash_spec,
-            .mtp_snap = mtp_spec,
-            .ring = ring_commit,
-            .vision_key = media.key,
-            .media_start = media.start,
-            .restored = e.disk_restored,
-        }, s, .{ .whole = whole })) catch |err| {
+    const outcome = d.appendCommitWith(.{
+        .kv_entries = e.snapshot.entries,
+        .step = e.snapshot.step,
+        .config = e.snapshot.config,
+        .tokens = tokens,
+        .has_tools = e.has_tools,
+        .ssm_checkpoints = e.ssm_checkpoints,
+        .dflash_snap = dflash_spec,
+        .mtp_snap = mtp_spec,
+        .ring = ring_commit,
+        .vision_key = media.key,
+        .media_start = media.start,
+        .restored = e.disk_restored,
+    }, s, .{ .whole = whole }) catch |err| {
         log.warn("  [disk-cache] lazy persist failed: {s}\n", .{@errorName(err)});
         return .failed;
     };
@@ -637,9 +634,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             for (self.entries.items) |*e| {
                 const c = if (e.checkout) |*taken| taken else continue;
                 if (c.slot != slot_id or c.donated != null) continue;
-                c.donated = snapshotBytes(&e.snapshot) + e.rows_bytes;
+                c.donated = snapshotBytes(&e.snapshot);
                 e.snapshot.releaseHandles();
-                if (e.rows) |*rows| rows.releaseHandles();
                 // The slot restored its draft-side history already; nothing reads a checked-out record's copy.
                 const draft = e.dflash_bytes + e.mtp_bytes;
                 if (e.dflash) |*d| d.deinit();
@@ -1064,7 +1060,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         /// An entry dropped for room (a budget, the entry cap, a prefill): a tier-counter eviction, which an SSD-first spill is not.
         pub fn evictForSpace(self: *HotPrefixCache, idx: usize, reason: []const u8) void {
-            cache_stats.process.recordEviction(.hot, self.entries.items[idx].kv_bytes);
+            cache_stats.shared().process.recordEviction(.hot, self.entries.items[idx].kv_bytes);
             evictAt(self, idx, reason);
         }
 
@@ -1220,7 +1216,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const i = lruIndexExcludingIds(self, protect, null) orelse break;
                 const held: u64 = self.entries.items[i].tokens.len;
                 if (defer_spill) {
-                    cache_stats.process.recordEviction(.hot, self.entries.items[i].kv_bytes);
+                    cache_stats.shared().process.recordEviction(.hot, self.entries.items[i].kv_bytes);
                     var evicted = self.entries.swapRemove(i);
                     const tokens_len = evicted.tokens.len;
                     const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);

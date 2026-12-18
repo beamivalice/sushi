@@ -14,6 +14,7 @@
 //! `HotPrefixCache.shouldUse(config)` returns false for those archs.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const trunk_mod = @import("trunk.zig");
 const model_mod = @import("model.zig");
@@ -64,17 +65,22 @@ pub const Entry = prefix_cache_types.Entry;
 pub const Checkout = prefix_cache_types.Checkout;
 pub const Recurrent = prefix_cache_types.Recurrent;
 pub const RamMatch = prefix_cache_types.RamMatch;
-pub const TierRows = prefix_cache_types.TierRows;
 pub const CHECKPOINT_HOT_KEPT = prefix_cache_types.CHECKPOINT_HOT_KEPT;
 pub const SpecAdopt = prefix_cache_types.SpecAdopt;
 pub const specAdoptPlan = prefix_cache_types.specAdoptPlan;
 
 /// Test seam: forces SSD-first mode off (or on); null = on, armed only where
 /// `ModelConfig.ssdFirstCapable()`.
-pub var ssd_first_override: ?bool = null;
+pub const SharedState = struct {
+    ssd_first_override: ?bool = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "prefix_cache_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn ssdFirstEnabled() bool {
-    return ssd_first_override orelse true;
+    return shared().ssd_first_override orelse true;
 }
 
 /// Test seam: forces the refcount share (false) whose first append copies the whole prefix;
@@ -470,7 +476,7 @@ pub const HotPrefixCache = struct {
     /// One step of the pending restore's reads (`PendingRestore.step`).
     pub fn stepRestore(self: *HotPrefixCache, max_bytes: u64) !bool {
         const p = self.pending_restore.?;
-        return p.step(p.ctx, max_bytes);
+        return p.step(p.ctx, max_bytes).unwrap();
     }
 
     /// Ends the pending restore (`PendingRestore.finish`): the result a lookup that restored whole would have
@@ -490,7 +496,8 @@ pub const HotPrefixCache = struct {
         self.pending_restore = null;
         // As the lookup that planned it left the record: other requests' commits ran since.
         self.setLastRestored(.{});
-        const res = p.finish(p.ctx, failed) orelse return null;
+        const status: @import("err_name.zig").Result(void) = if (failed) |e| .fail(e) else .of({});
+        const res = p.finish(p.ctx, status) orelse return null;
         target_moe_seq_offset.* = res.matched;
         return res;
     }
@@ -727,7 +734,7 @@ test "HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints" {
 
 test "HotPrefixCache: spillIdleEntries skips active session_floor entries and spills only past the floor" {
     const io = std.testing.io;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tokens: [5][600]u32 = undefined;
@@ -776,7 +783,7 @@ test "HotPrefixCache: spillIdleEntries skips active session_floor entries and sp
 
 test "HotPrefixCache: DiskTier prunes superseded diverged reply-tip held points on forked turns without touching siblings" {
     const io = std.testing.io;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -865,7 +872,7 @@ test "HotPrefixCache: DiskTier prunes superseded diverged reply-tip held points 
 }
 
 test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestCheckpoints skips released placeholders" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tokens: [600]u32 = undefined;
@@ -921,7 +928,7 @@ test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestChec
 }
 
 test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compaction" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tokens = [_]u32{ 10, 20, 30, 40, 50, 60 };
@@ -979,7 +986,7 @@ test "kvp budget: stepped restore hands eviction protection to the request pin" 
     d.enforceBudget();
     try testing.expect(d.budget_deferred);
     hc.pending_restore = .{ .ctx = d, .step = undefined, .finish = struct {
-        fn finish(raw: *anyopaque, _: ?anyerror) ?LookupResult {
+        fn finish(raw: *anyopaque, _: @import("err_name.zig").Result(void)) ?LookupResult {
             const disk: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
             disk.restoring = null;
             return .{ .matched = 128, .full_match = true, .disk_restore = .{ .id = 1, .rows = 128 } };

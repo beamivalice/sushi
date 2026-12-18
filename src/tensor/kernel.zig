@@ -6,7 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("../metal.zig");
 const log = @import("../log.zig");
-const catalog = @import("../metallib_catalog.zig");
+const resolve_abi = @import("../metallib_resolve_abi.zig");
 const custom = @import("metallib_custom.zig");
 const core = @import("core.zig");
 const ops = @import("ops.zig");
@@ -81,9 +81,9 @@ pub const Config = struct {
     }
 };
 
-const recent_slots = 16;
+pub const recent_slots = 16;
 /// A launch with more template arguments than a `Recent` holds takes the key every time.
-const recent_targs = 16;
+pub const recent_targs = 16;
 
 /// One instantiation as a launch states it, and its pipeline.
 const Recent = struct {
@@ -193,6 +193,7 @@ pub const Def = struct {
             .has_shape_infos = has_shape_infos,
         };
         next_def += 1;
+        _ = live_defs.fetchAdd(1, .monotonic);
         return d;
     }
 
@@ -227,8 +228,12 @@ pub const Def = struct {
         if (d.header.len > 0) gpa.free(d.header);
         gpa.free(d.shape_infos);
         gpa.destroy(d);
+        _ = live_defs.fetchSub(1, .monotonic);
     }
 };
+
+/// Count of live `Def` allocations (incremented in `Def.create`, decremented in `Def.destroy`).
+pub var live_defs: std.atomic.Value(usize) = .init(0);
 
 /// How an input reaches the kernel: a 0-d one by reference, any other as a device pointer. MLX also puts an array
 /// under 8 elements in the constant address space, a second pipeline for the same source that a request would
@@ -321,32 +326,32 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
         return error.MetalCompile;
     }
 
-    var rt_in: [max_inputs]catalog.RuntimeInput = undefined;
+    var rt_in: [max_inputs]custom.RuntimeInput = undefined;
     for (inputs, 0..) |in, i| {
         rt_in[i] = .{
             .name = def.inputs[i],
-            .dtype = catalog.Dtype.fromInt(@backingInt(in.dtype)) orelse return core.refusing("a custom kernel input dtype not supported on Cooler", error.TensorDtype),
+            .dtype = custom.Dtype.fromInt(@backingInt(in.dtype)) orelse return core.refusing("a custom kernel input dtype not supported on Cooler", error.TensorDtype),
             .scalar = in.ndim == 0,
         };
     }
-    var rt_out: [max_outputs]catalog.Dtype = undefined;
+    var rt_out: [max_outputs]custom.Dtype = undefined;
     for (cfg.out_dtypes[0..cfg.n_out], 0..) |d, i| {
-        rt_out[i] = catalog.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a custom kernel output dtype not supported on Cooler", error.TensorDtype);
+        rt_out[i] = custom.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a custom kernel output dtype not supported on Cooler", error.TensorDtype);
     }
-    var rt_targs: [max_template_args]catalog.RuntimeTarg = undefined;
+    var rt_targs: [max_template_args]custom.RuntimeTarg = undefined;
     for (cfg.targs[0..cfg.n_targs], 0..) |*arg, i| {
         rt_targs[i] = .{
             .name = arg.name[0..arg.name_len],
             .value = switch (arg.value) {
                 .int => |v| .{ .int = v },
                 .boolean => |v| .{ .boolean = v },
-                .dtype => |d| .{ .dtype = catalog.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a custom kernel template dtype not supported on Cooler", error.TensorDtype) },
+                .dtype => |d| .{ .dtype = custom.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a custom kernel template dtype not supported on Cooler", error.TensorDtype) },
             },
         };
     }
 
-    var resolved: catalog.Resolved = .{};
-    if (!catalog.resolve(def.name, rt_in[0..inputs.len], rt_out[0..cfg.n_out], rt_targs[0..cfg.n_targs], &resolved)) {
+    var resolved: custom.Resolved = .{};
+    if (!resolve_abi.resolve(def.name, rt_in[0..inputs.len], rt_out[0..cfg.n_out], rt_targs[0..cfg.n_targs], &resolved)) {
         var msg: [512]u8 = undefined;
         var w: std.ArrayList(u8) = .initBuffer(&msg);
         w.appendSliceBounded(def.name) catch {};
@@ -370,9 +375,9 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
     const pipeline = if (resolved.n_flags == 0 and resolved.n_ints == 0)
         try stock.kernelMade(resolved.fnName())
     else blk: {
-        var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+        var flags: [custom.max_fc_bools]metal.Flag = undefined;
         for (resolved.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
-        var ints_fc: [catalog.max_fc_ints]metal.IntConstant = undefined;
+        var ints_fc: [custom.max_fc_ints]metal.IntConstant = undefined;
         for (resolved.intSlice(), 0..) |c, i| ints_fc[i] = .{ .index = c.index, .value = c.value };
         break :blk try stock.kernelConstantsMade(resolved.fnName(), resolved.hashKey(), flags[0..resolved.n_flags], ints_fc[0..resolved.n_ints]);
     };
@@ -448,11 +453,11 @@ pub const Precompiled = struct {
     shape_infos: []const [3]bool = &.{},
     ensure_row_contiguous: bool = true,
 
-    /// Builds a `Precompiled` descriptor directly from a `catalog.Resolved` value using caller-owned FC buffers.
+    /// Builds a `Precompiled` descriptor directly from a `custom.Resolved` value using caller-owned FC buffers.
     pub fn fromResolved(
-        resolved: *const catalog.Resolved,
-        flags_buf: *[catalog.max_fc_bools]metal.Flag,
-        ints_buf: *[catalog.max_fc_ints]metal.IntConstant,
+        resolved: *const custom.Resolved,
+        flags_buf: *[custom.max_fc_bools]metal.Flag,
+        ints_buf: *[custom.max_fc_ints]metal.IntConstant,
         ensure_row_contiguous: bool,
     ) Precompiled {
         for (resolved.flagSlice(), 0..) |f, i| flags_buf[i] = .{ .index = f.index, .value = f.value };
@@ -474,13 +479,13 @@ pub const LaunchOpts = struct {
     outs: []const OutSpec = &.{},
 };
 
-fn canonicalizeFcs(
+pub fn canonicalizeFcs(
     flags: []const metal.Flag,
     ints_fc: []const metal.IntConstant,
-    flags_out: *[catalog.max_fc_bools]metal.Flag,
-    ints_out: *[catalog.max_fc_ints]metal.IntConstant,
+    flags_out: *[custom.max_fc_bools]metal.Flag,
+    ints_out: *[custom.max_fc_ints]metal.IntConstant,
 ) LaunchError!struct { flags: []const metal.Flag, ints: []const metal.IntConstant } {
-    if (flags.len > catalog.max_fc_bools or ints_fc.len > catalog.max_fc_ints) return error.TensorShape;
+    if (flags.len > custom.max_fc_bools or ints_fc.len > custom.max_fc_ints) return error.TensorShape;
     @memcpy(flags_out[0..flags.len], flags);
     @memcpy(ints_out[0..ints_fc.len], ints_fc);
     const f_slice = flags_out[0..flags.len];
@@ -518,8 +523,8 @@ pub fn precompiledPipeline(spec: Precompiled) LaunchError!metal.Pipeline {
         if (spec.flags.len == 0 and spec.ints.len == 0) {
             break :blk try stock.kernelMade(spec.fn_name);
         }
-        var flags_sorted: [catalog.max_fc_bools]metal.Flag = undefined;
-        var ints_sorted: [catalog.max_fc_ints]metal.IntConstant = undefined;
+        var flags_sorted: [custom.max_fc_bools]metal.Flag = undefined;
+        var ints_sorted: [custom.max_fc_ints]metal.IntConstant = undefined;
         const canon = try canonicalizeFcs(spec.flags, spec.ints, &flags_sorted, &ints_sorted);
         var key_storage: [1024]u8 = undefined;
         const hash_key = if (spec.hash_key.len > 0)
@@ -537,7 +542,7 @@ fn validateLaunchDims(grid: [3]c_int, group: [3]c_int) LaunchError!void {
     }
 }
 
-fn formatPrecompiledHashKey(buf: []u8, fn_name: []const u8, flags: []const metal.Flag, ints_fc: []const metal.IntConstant) error{OutOfMemory}![]const u8 {
+pub fn formatPrecompiledHashKey(buf: []u8, fn_name: []const u8, flags: []const metal.Flag, ints_fc: []const metal.IntConstant) error{OutOfMemory}![]const u8 {
     var w: std.ArrayList(u8) = .initBuffer(buf);
     try w.appendSliceBounded(fn_name);
     if (flags.len > 0 or ints_fc.len > 0) {

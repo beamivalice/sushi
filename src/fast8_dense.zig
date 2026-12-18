@@ -18,7 +18,6 @@
 //!   - `metallib_specs`: precompiled `sushi.metallib` catalog entries using postfix `[[function_constant(k)]]` slots.
 
 const std = @import("std");
-const custom = @import("tensor/metallib_custom.zig");
 const mlx = @import("mlx.zig");
 const nax_gate = @import("nax_gate.zig");
 const test_support = @import("test_support.zig");

@@ -107,7 +107,7 @@ pub const Stream = struct {
         const pin_hit = if (self.pinned) |*p| p.layer == layer else false;
         var fresh: ?stream.Prepared = null;
         if (!pin_hit) {
-            if (plan_api.session.mode == .dry) {
+            if (plan_api.current().mode == .dry) {
                 const may_ws = !self.engine.plan.resident and self.engine.layers[layer].slabs.len > 0 and self.engine.layers[layer].slabs[0].count < host.len and self.engine.union_slabs.len == self.engine.store.componentCount();
                 const use_ws = may_ws and plan_api.choose(@src(), bool, false);
                 fresh = try self.engine.prepareDry(@intCast(layer), host, use_ws);
@@ -600,7 +600,7 @@ pub const StqStream = struct {
 
     fn hasPenaltyOpaque(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (!(self.engine.cache_bias > 0) or expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
+        if (!(self.engine.cache_bias > 0) or expert_plan.shared().pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const st = &self.engine.layers[layer];
         return st.active and !st.borrowed and st.resident_map.ctx == null and !self.engine.plan.resident;
     }
@@ -632,7 +632,7 @@ pub const StqStream = struct {
 
     fn canQueue(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (self.mode_banks != null or expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
+        if (self.mode_banks != null or expert_plan.shared().pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const state = &self.engine.layers[layer];
         return state.grouped != null and state.active and !state.borrowed and state.resident_map.ctx == null;
     }
@@ -643,7 +643,7 @@ pub const StqStream = struct {
         var spec_slots: A = .{ .ctx = null };
         var spec_host: []const i32 = &.{};
         var spec_bank: *const exl3.Ragged = undefined;
-        if (plan_api.session.mode == .dry) {
+        if (plan_api.current().mode == .dry) {
             const st = &self.engine.layers[layer];
             const gl = st.grouped orelse return error.Dsv41StqLayerNotGrouped;
             if (st.spec_slots.ctx == null) return error.Dsv41StqSpecMapNotFixed;
@@ -674,7 +674,7 @@ pub const StqStream = struct {
         var clock = expert_metrics.Clock.init();
         const ids = try sc_mod.hostResultI32Async(idx, @intCast(self.cfg.experts));
         const host = try self.fillPicks(gpa, ids);
-        const dry = plan_api.session.mode == .dry;
+        const dry = plan_api.current().mode == .dry;
         var prepared = if (dry) blk: {
             const missed = plan_api.choose(@src(), bool, false);
             if (!missed) return null;
@@ -701,7 +701,7 @@ pub const StqStream = struct {
         const rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped;
         const slots = try self.fillSlots(gpa, prepared.remapped);
         _ = clock.lap();
-        if (!dry) moe_mod.spec_rebuilt_picks += host.len;
+        if (!dry) moe_mod.shared().spec_rebuilt_picks += host.len;
         // The picks that held keep the planes the queued chain made; only the ones that moved run again.
         const bad = try scratch(u32, &self.bad, gpa, host.len);
         var n_bad: usize = 0;
@@ -728,14 +728,14 @@ pub const StqStream = struct {
         if (can_redo) {
             if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, prepared.remapped, wts, shared, kept, bad[0..bounded])) |out| {
                 if (!dry) {
-                    moe_mod.spec_redone += 1;
-                    moe_mod.spec_redo_picks += bounded;
+                    moe_mod.shared().spec_redone += 1;
+                    moe_mod.shared().spec_redo_picks += bounded;
                     self.engine.noteExpertCompute(@intCast(layer), clock.lap());
                 }
                 return out;
             }
         }
-        if (!dry) moe_mod.spec_redo_picks += host.len;
+        if (!dry) moe_mod.shared().spec_redo_picks += host.len;
         const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared);
         if (!dry) self.engine.noteExpertCompute(@intCast(layer), clock.lap());
         return out;
@@ -769,7 +769,7 @@ pub const StqStream = struct {
     fn slotMapOpaque(ctx: *anyopaque, layer: usize, queued: bool) A {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         if (queued) {
-            if (plan_api.session.mode == .dry) {
+            if (plan_api.current().mode == .dry) {
                 if (layer >= self.engine.layers.len) return .{ .ctx = null };
                 const st = &self.engine.layers[layer];
                 return if (st.grouped != null and st.spec_slots.ctx != null) st.spec_slots else .{ .ctx = null };
@@ -803,7 +803,7 @@ pub const StqStream = struct {
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
         const wide = @as(usize, @intCast(mlx.getShape(x)[0])) > exl3.kernels.DECODE_ROWS_MAX;
-        const tolerance = expert_plan.pick_tolerance;
+        const tolerance = expert_plan.shared().pick_tolerance;
         // The pick compares sqrt-softplus scores, the weights' own scale: log of the score is half log softplus.
         const scores: ?A = if (tolerance > 0 and !wide and logits.ctx != null)
             try sc.op1(mlx.mlx_log, try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, logits, try sc.f(0))))
@@ -824,7 +824,7 @@ pub const StqStream = struct {
             break :blk try sc_mod.hostResultI32Async(idx32, @intCast(self.cfg.experts));
         };
         w_mod.readDone(.picks_sync, read_t0);
-        const dry = plan_api.session.mode == .dry;
+        const dry = plan_api.current().mode == .dry;
         if (!dry) self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
         const host = try self.fillPicks(gpa, ids);
         if (scores) |sv| {
@@ -977,6 +977,12 @@ pub const StqStream = struct {
                 r.held.* += mlx.engine.openDispatches();
                 try r.engine.stageGroup(r.prepared, g);
             }
+            fn scalesCb(ctx_: *anyopaque) exl3.rate_groups.CallbackResult(*const exl3.Ragged) {
+                return .from(scales(ctx_));
+            }
+            fn groupCb(ctx_: *anyopaque, g: usize) exl3.rate_groups.CallbackResult(void) {
+                return .from(group(ctx_, g));
+            }
         };
         var reads = Reads{
             .engine = self.engine,
@@ -994,7 +1000,7 @@ pub const StqStream = struct {
         else
             null;
         const out = if (ranged)
-            try moe_mod.stqRoutedStaged(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), x, local, wts, shared, .{ .ctx = &reads, .scales = Reads.scales, .group = Reads.group })
+            try moe_mod.stqRoutedStaged(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), x, local, wts, shared, .{ .ctx = &reads, .scales = Reads.scalesCb, .group = Reads.groupCb })
         else
             try moe_mod.stqRoutedEarly(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), staged_bank.?, x, local, wts, shared, if (staged) &early else null, null);
         if (ranged and !dry) try self.engine.stageEnd(&prepared);
@@ -1124,7 +1130,7 @@ test "dsv41 shell: the transformer serves the streamed model's logits through fo
     try testing.expect(arch_config.isOf(config, "dsv41") and config.expertStreamingRequired());
     try testing.expectEqual(@import("../expert_quant.zig").Layout.mxfp4_w123, config.expert_layout);
     config.expert_streaming = true;
-    config.expert_cache_bytes = 3 * config.num_hidden_layers * try expertBytes(&config.dsv41.?);
+    config.expert_cache_bytes = 3 * config.num_hidden_layers * try expertBytes(cfg_mod.ofPtr(&config).?);
     config.expert_source_dir = try testing.allocator.dupe(u8, dir);
     config.test_skip_warm = true;
 
@@ -1159,7 +1165,7 @@ test "dsv41 shell: the transformer serves the streamed model's logits through fo
 
 /// `DSV41_STQ_TINY`: the tiny STQ pack (PAIR1 experts in rate groups, SPEC1 trunk, affine embedding), with the FP4
 /// checkpoint it was made from under `source/`.
-fn stqDir() ![]const u8 {
+pub fn stqDir() ![]const u8 {
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     return std.mem.span(raw);
 }
@@ -1901,12 +1907,12 @@ test "dsv41 stq: queueing the routed chains from the cache map gives the waiting
         try eager.init(dir, .bfloat16, true, false, slots, s);
         defer eager.deinit();
         eager.m.route_spec_rebuilds = std.math.maxInt(u32);
-        const kept0 = moe_mod.spec_kept;
-        const rebuilt0 = moe_mod.spec_rebuilt;
-        const folded0 = moe_mod.expands_folded;
-        const redone0 = moe_mod.spec_redone;
-        const redo_picks0 = moe_mod.spec_redo_picks;
-        const rebuilt_picks0 = moe_mod.spec_rebuilt_picks;
+        const kept0 = moe_mod.shared().spec_kept;
+        const rebuilt0 = moe_mod.shared().spec_rebuilt;
+        const folded0 = moe_mod.shared().expands_folded;
+        const redone0 = moe_mod.shared().spec_redone;
+        const redo_picks0 = moe_mod.shared().spec_redo_picks;
+        const rebuilt_picks0 = moe_mod.shared().spec_rebuilt_picks;
         var at: usize = 0;
         for ([_]usize{ 20, 1, 3, 9, 3, 1 }) |n| {
             const take = @min(n, ids.len - at);
@@ -1918,13 +1924,13 @@ test "dsv41 stq: queueing the routed chains from the cache map gives the waiting
             at += take;
             try expectSameBits(&sc, b, d);
         }
-        const kept = moe_mod.spec_kept - kept0;
-        const rebuilt = moe_mod.spec_rebuilt - rebuilt0;
-        const redone = moe_mod.spec_redone - redone0;
-        if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq route-spec prepared {?} slots {d}: {d} layers kept, {d} rebuilt, {d} of them recomputing only the missed picks ({d} of {d} picks)\n", .{ prepared, slots, kept, rebuilt, redone, moe_mod.spec_redo_picks - redo_picks0, moe_mod.spec_rebuilt_picks - rebuilt_picks0 });
+        const kept = moe_mod.shared().spec_kept - kept0;
+        const rebuilt = moe_mod.shared().spec_rebuilt - rebuilt0;
+        const redone = moe_mod.shared().spec_redone - redone0;
+        if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq route-spec prepared {?} slots {d}: {d} layers kept, {d} rebuilt, {d} of them recomputing only the missed picks ({d} of {d} picks)\n", .{ prepared, slots, kept, rebuilt, redone, moe_mod.shared().spec_redo_picks - redo_picks0, moe_mod.shared().spec_rebuilt_picks - rebuilt_picks0 });
         // The decode layers write their stream in the reduce, queued from the cache map or resident (8 slots).
         // A GPU whose f32 matmul is true f32 fails the expand kernel's probe and keeps the chain, so no layer folds.
-        try testing.expectEqual(@import("dsv41_kernels.zig").hcExpandProbed(), moe_mod.expands_folded > folded0);
+        try testing.expectEqual(@import("dsv41_kernels.zig").hcExpandProbed(), moe_mod.shared().expands_folded > folded0);
         if (slots == 8) {
             try testing.expectEqual(@as(u64, 0), kept + rebuilt);
         } else {
@@ -1983,12 +1989,12 @@ test "dsv41 stq: a settle that recomputes only the picks off the map gives the w
         defer testing.allocator.free(forced);
         const n_off = if (off == 0) rows * k else off;
         for (picks[0..n_off]) |e| forced[@intCast(e)] = -1;
-        const redone0 = moe_mod.spec_redone;
+        const redone0 = moe_mod.shared().spec_redone;
         const part = (try StqStream.settleOpaque(h, &sc, layer, x, q.idx, wts, shared, forced, q.kept)) orelse return error.TestUnexpectedResult;
         const whole = (try StqStream.settleOpaque(h, &sc, layer, x, q.idx, wts, shared, forced, .{})) orelse return error.TestUnexpectedResult;
         try expectSameBits(&sc, part, whole);
         // Every pick that shares an expert with a forced one is off the map as well.
-        redone += moe_mod.spec_redone - redone0;
+        redone += moe_mod.shared().spec_redone - redone0;
     };
     try testing.expect(redone > 0);
 }
@@ -2024,17 +2030,17 @@ test "dsv41 stq: a queued decode layer is one command buffer, two where a prefet
         var at: usize = 20;
         // The DSpark stage rings' commit goes out once per step.
         const flush: u64 = @intFromBool(dspark);
-        const predicted_all = moe_mod.prefetch_predicted;
+        const predicted_all = moe_mod.shared().prefetch_predicted;
         for ([_]usize{ 1, 3, 1, 3, 1 }) |n| {
-            const q0 = w_mod.async_evals;
-            const rebuilt0 = moe_mod.spec_rebuilt;
-            const predicted0 = moe_mod.prefetch_predicted;
+            const q0 = w_mod.shared().async_evals;
+            const rebuilt0 = moe_mod.shared().spec_rebuilt;
+            const predicted0 = moe_mod.shared().prefetch_predicted;
             const lg = try model.extend(pack.m, ids[at..][0..n], .all);
             _ = mlx.mlx_array_free(lg);
             at += n;
-            const submits = w_mod.async_evals - q0;
-            const rebuilt = moe_mod.spec_rebuilt - rebuilt0;
-            const predicted = moe_mod.prefetch_predicted - predicted0;
+            const submits = w_mod.shared().async_evals - q0;
+            const rebuilt = moe_mod.shared().spec_rebuilt - rebuilt0;
+            const predicted = moe_mod.shared().prefetch_predicted - predicted0;
             if (slots == 8) {
                 // The picks with the hc split, then the layer's graph with the routed chain, which the shared expert
                 // rides when every pick is resident.
@@ -2048,7 +2054,7 @@ test "dsv41 stq: a queued decode layer is one command buffer, two where a prefet
             const last_missed = with_all - 2;
             try testing.expect(submits == with_all or submits == last_missed);
         }
-        if (prefetch and slots == 4) try testing.expect(moe_mod.prefetch_predicted > predicted_all);
+        if (prefetch and slots == 4) try testing.expect(moe_mod.shared().prefetch_predicted > predicted_all);
     }
 }
 
@@ -2074,12 +2080,12 @@ test "dsv41 stq: a pass queues its routed chains up to the queue's row limit and
     _ = mlx.mlx_array_free(try model.extend(queued.m, ids[0..prompt], .last));
     var at: usize = prompt;
     for ([_]struct { rows: usize, queues: bool }{ .{ .rows = 1, .queues = true }, .{ .rows = limit, .queues = true }, .{ .rows = limit + 1, .queues = false }, .{ .rows = 1, .queues = true } }) |pass| {
-        const settled = moe_mod.spec_kept + moe_mod.spec_rebuilt;
+        const settled = moe_mod.shared().spec_kept + moe_mod.shared().spec_rebuilt;
         const out = try model.extend(queued.m, ids[at..][0..pass.rows], .all);
         defer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_eval(out));
         at += pass.rows;
-        try testing.expectEqual(pass.queues, moe_mod.spec_kept + moe_mod.spec_rebuilt > settled);
+        try testing.expectEqual(pass.queues, moe_mod.shared().spec_kept + moe_mod.shared().spec_rebuilt > settled);
     }
 }
 
@@ -2383,7 +2389,7 @@ test "dsv41 prefetch: a layer that cannot be prefetched is not predicted (DSV41_
     try enablePrefetch(&armed, 2, 8, 2);
     armed.engine.borrow_from = 2;
     for (2..armed.m.cfg.layers) |li| _ = try armed.engine.borrowLayer(@intCast(li));
-    const before = moe_mod.prefetch_predicted;
+    const before = moe_mod.shared().prefetch_predicted;
     const b = try model.extend(armed.m, ids[0..20], .last);
     defer _ = mlx.mlx_array_free(b);
     for ([_]usize{ 3, 3 }) |rows| {
@@ -2391,7 +2397,7 @@ test "dsv41 prefetch: a layer that cannot be prefetched is not predicted (DSV41_
         defer _ = mlx.mlx_array_free(y);
         try fwd_mod.finishVerify(armed.m, 1);
     }
-    try testing.expectEqual(before, moe_mod.prefetch_predicted);
+    try testing.expectEqual(before, moe_mod.shared().prefetch_predicted);
 }
 
 test "dsv41 prefetch: with no credit for one whole expert a round predicts nothing and queues nothing (DSV41_STQ_TINY)" {
@@ -2411,7 +2417,7 @@ test "dsv41 prefetch: with no credit for one whole expert a round predicts nothi
     // Demand alone fills the budget: the grant of every round is 0.
     starved.engine.prefetcher.?.credit = PrefetchCredit.init(65, 1e9, 4);
     starved.engine.prefetcher.?.credit.refill(std.time.ns_per_s, 1 << 40);
-    const before = moe_mod.prefetch_predicted;
+    const before = moe_mod.shared().prefetch_predicted;
     const b = try model.extend(starved.m, ids[0..20], .last);
     defer _ = mlx.mlx_array_free(b);
     for ([_]usize{ 3, 3 }) |rows| {
@@ -2419,7 +2425,7 @@ test "dsv41 prefetch: with no credit for one whole expert a round predicts nothi
         defer _ = mlx.mlx_array_free(y);
         try fwd_mod.finishVerify(starved.m, 1);
     }
-    try testing.expectEqual(before, moe_mod.prefetch_predicted);
+    try testing.expectEqual(before, moe_mod.shared().prefetch_predicted);
     try testing.expectEqual(@as(u64, 0), starved.engine.prefetcher.?.jobs_queued.load(.monotonic));
 }
 
@@ -2482,13 +2488,13 @@ test "dsv41 prefetch: a model that never started it predicts and queues nothing 
     defer _ = mlx.mlx_array_free(b);
     try expectSameBits(&sc, a, b);
     for ([_]usize{ 3, 3 }) |rows| {
-        const before = moe_mod.prefetch_predicted;
+        const before = moe_mod.shared().prefetch_predicted;
         const x = try fwd_mod.verify(off.m, ids[20..][0..rows]);
         defer _ = mlx.mlx_array_free(x);
-        try testing.expectEqual(before, moe_mod.prefetch_predicted);
+        try testing.expectEqual(before, moe_mod.shared().prefetch_predicted);
         const y = try fwd_mod.verify(on.m, ids[20..][0..rows]);
         defer _ = mlx.mlx_array_free(y);
-        try testing.expect(moe_mod.prefetch_predicted > before);
+        try testing.expect(moe_mod.shared().prefetch_predicted > before);
         try expectSameBits(&sc, x, y);
         try fwd_mod.finishVerify(off.m, 1);
         try fwd_mod.finishVerify(on.m, 1);
@@ -2869,7 +2875,7 @@ fn borrowCase(dir: []const u8, ids: []const u32, sc: *Scope, steps: []const usiz
     var xfm = try Trunk.init(io, testing.allocator, config, &weights);
     defer xfm.deinit();
     const engine = xfm.expert_stream.?;
-    const last: u16 = @intCast(config.dsv41.?.layers - 1);
+    const last: u16 = @intCast(cfg_mod.ofPtr(&config).?.layers - 1);
     try testing.expectEqual(@as(u16, @intCast(dsv41_state.modelOf(&xfm).?.ced_split.?)), engine.borrow_from);
 
     // The first chunk finds the need less one and a half of the last two pools: those two go, the rest stay.
@@ -2997,8 +3003,8 @@ test "dsv41 resident: a decode-width layer runs the shared expert on the routed 
     var resident: StqServed = undefined;
     try resident.initBytes(dir, .bfloat16, true, false, 1 << 40, s);
     defer resident.deinit();
-    const rides0 = moe_mod.shared_rides;
-    const folded0 = moe_mod.expands_folded;
+    const rides0 = moe_mod.shared().shared_rides;
+    const folded0 = moe_mod.shared().expands_folded;
     var at: usize = 0;
     for ([_]usize{ 20, 1, 1, 3, 1, 16, 1 }) |n| {
         const take = @min(n, ids.len - at);
@@ -3010,9 +3016,9 @@ test "dsv41 resident: a decode-width layer runs the shared expert on the routed 
         at += take;
         try expectSameBits(&sc, a, b);
     }
-    try testing.expect(moe_mod.shared_rides > rides0);
+    try testing.expect(moe_mod.shared().shared_rides > rides0);
     // A GPU whose f32 matmul is true f32 fails the expand kernel's probe and keeps the chain, so no layer folds.
-    try testing.expectEqual(@import("dsv41_kernels.zig").hcExpandProbed(), moe_mod.expands_folded > folded0);
+    try testing.expectEqual(@import("dsv41_kernels.zig").hcExpandProbed(), moe_mod.shared().expands_folded > folded0);
 }
 
 /// A resident pair, streamed and resident, of the tiny STQ pack, the resident one releasable from its CED split.
@@ -3130,7 +3136,7 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
     defer xfm.deinit();
     const engine = xfm.expert_stream.?;
     try testing.expect(engine.plan.resident);
-    const last: u16 = @intCast(config.dsv41.?.layers - 1);
+    const last: u16 = @intCast(cfg_mod.ofPtr(&config).?.layers - 1);
     const first = 25;
     const chunk = try sc.ints(@as([]const i32, @ptrCast(ids[0..first])), &.{ 1, first });
     const want = try model.extend(served.m, ids[0..first], .last);
@@ -3347,11 +3353,11 @@ test "dsv41 lossy pick: on rate-grouped layers a missed expert takes the best po
     }
 
     // Through the forward the pick engages at decode width; at 0 the counter never moves.
-    const saved = expert_plan.pick_tolerance;
-    defer expert_plan.pick_tolerance = saved;
+    const saved = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = saved;
     var at: usize = 20;
     for ([_]f32{ 0, 0.6 }) |tol| {
-        expert_plan.pick_tolerance = tol;
+        expert_plan.shared().pick_tolerance = tol;
         const seen = engine.swap_seen_ids;
         for (0..6) |_| {
             const out = try model.extend(served.m, ids[at..][0..1], .last);
@@ -3362,7 +3368,7 @@ test "dsv41 lossy pick: on rate-grouped layers a missed expert takes the best po
     }
 
     // A DSpark verify block (2..16 rows) picks too; a wider span (prefill) stays exact.
-    expert_plan.pick_tolerance = 0.6;
+    expert_plan.shared().pick_tolerance = 0.6;
     for ([_]struct { rows: usize, acts: bool }{ .{ .rows = 3, .acts = true }, .{ .rows = 17, .acts = false } }) |case| {
         const seen = engine.swap_seen_ids;
         // `.all` keeps a wide pass whole: the CED tail of a `.last` pass is a decode-width span on its own.
@@ -3401,12 +3407,12 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const gs = mlx.gpuStream();
-    const cs = mlx.mlx_default_cpu_stream_new();
+    const cs = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, gs);
     defer sc.deinit();
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    w_mod.exact_matmul = true;
+    w_mod.shared().exact_matmul = true;
     var truth_src: StqServed = undefined;
     try truth_src.init(dir, .float32, false, false, 8, cs);
     defer truth_src.deinit();
@@ -3418,7 +3424,7 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
     const tl = try model.extendSpan(truth_src.m, ids, .all, 64);
     truth_src.m.trace = null;
     defer _ = mlx.mlx_array_free(tl);
-    w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = false;
 
     var twin_src: StqServed = undefined;
     try twin_src.initOwned(dir, .float32, false, false, 8, gs);
@@ -3476,7 +3482,7 @@ test "dsv41 stq: default INT8 NAX prefill holds per-layer trace, streaming bit-i
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const gs = mlx.gpuStream();
-    const cs = mlx.mlx_default_cpu_stream_new();
+    const cs = mlx.engine.stream();
     var sc = Scope.plain(testing.allocator, gs);
     defer sc.deinit();
     const ids = try model_test.tokens(&sc, &fx);
@@ -3488,8 +3494,8 @@ test "dsv41 stq: default INT8 NAX prefill holds per-layer trace, streaming bit-i
     var tt: w_mod.Trace = .{ .gpa = testing.allocator };
     defer tt.deinit();
     const truth_logits = blk: {
-        w_mod.exact_matmul = true;
-        defer w_mod.exact_matmul = false;
+        w_mod.shared().exact_matmul = true;
+        defer w_mod.shared().exact_matmul = false;
         var truth_src: StqServed = undefined;
         try truth_src.init(dir, .float32, false, false, 8, cs);
         defer truth_src.deinit();
@@ -3930,7 +3936,7 @@ fn pmReference(dir: []const u8, ids: []const u32, sc: *Scope, slots: u64, s: mlx
 }
 
 /// `direct_bytes`: at least this many fill bytes of the resident load (every expert read once) skip the bounce buffer.
-fn expectPmParity(dir: []const u8, pm_path: []const u8, direct_bytes: u64, budgets: []const u64) !void {
+pub fn expectPmParity(dir: []const u8, pm_path: []const u8, direct_bytes: u64, budgets: []const u64) !void {
     try mlx.requireGpu();
     @import("../test_rest.zig").releaseHeld();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
@@ -4007,28 +4013,6 @@ test "dsv41 pair-major: the resident bill and load of a padded pair-major pack e
     try testing.expectEqual(try source.dsparkBytes(io, testing.allocator, dir, false), try source.dsparkBytes(io, testing.allocator, pm.path, false));
 }
 
-test "dsv41 pair-major: `sushi repack` of a copy of the tiny pack gives a pack that serves the pack-order pack's bytes (DSV41_STQ_TINY)" {
-    const dir = try stqDir();
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = try tmp.dir.realPath(io, &buf);
-    const copy = buf[0..n];
-    var src = try std.Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true });
-    defer src.close(io);
-    var it = src.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        const bytes = try src.readFileAlloc(io, entry.name, testing.allocator, .limited(64 << 20));
-        defer testing.allocator.free(bytes);
-        try tmp.dir.writeFile(io, .{ .sub_path = entry.name, .data = bytes });
-    }
-    try testing.expectEqual(@import("../repack.zig").Outcome.repacked, try @import("../repack.zig").repackPack(testing.allocator, io, copy, .{ .workers = 2 }));
-    // At the budget alone: an evicting budget is the plain pair-major pack's.
-    try expectPmParity(dir, copy, 0, &.{8});
-}
-
 test "dsv41 pair-major: a pack-order pool cannot take pair-major tiles, and a uniform layer cannot be pair-major (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
@@ -4042,7 +4026,7 @@ test "dsv41 pair-major: a pack-order pool cannot take pair-major tiles, and a un
 }
 
 test "dsv41 pair-major: a pack whose order the config, the index, the shapes or the shard stamps disagree on is refused by name before a weight loads (DSV41_STQ_TINY)" {
-    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    if (@import("../arch/meta.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     const dir = try stqDir();
     const io = std.Io.Threaded.global_single_threaded.io();
     const model_parse = @import("../model_parse.zig");

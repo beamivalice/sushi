@@ -2,15 +2,11 @@
 //! scheduler read. Written before `serve` accepts a connection unless a field says otherwise.
 const std = @import("std");
 const io_util = @import("io_util.zig");
-const setting_source = @import("setting_source.zig");
+const runtime_state = @import("runtime_state.zig");
 const model_settings = @import("model_settings.zig");
-const trunk = @import("trunk.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const model_registry_mod = @import("model_registry.zig");
 const vision_queue = @import("vision_queue.zig");
-const kv_disk_writer = @import("kv_disk_writer.zig");
-const prefix_policy = @import("prefix_policy.zig");
-const loop_spec = @import("loop_spec.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
 const script_ban = @import("text/script_ban.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
@@ -18,70 +14,45 @@ const expectError = @import("test_expect.zig").expectError;
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
-/// Global flag set by signal handler for graceful shutdown.
-pub var shutdown_requested: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false);
+// Re-export pure types/constants/functions from `runtime_state.zig` for host callers;
+// mutable `pub var`s live exclusively in `runtime_state.zig`.
+pub const default_host = runtime_state.default_host;
+pub const ServerConfig = runtime_state.ServerConfig;
+pub const ensureShutdownWake = runtime_state.ensureShutdownWake;
+pub const shutdownWakeReadFd = runtime_state.shutdownWakeReadFd;
+pub const wakeShutdown = runtime_state.wakeShutdown;
+pub const requestShutdown = runtime_state.requestShutdown;
+pub const drainShutdownWakeIfNotRequested = runtime_state.drainShutdownWakeIfNotRequested;
+pub const PREFIX_CACHE_MEM_DEFAULT = runtime_state.PREFIX_CACHE_MEM_DEFAULT;
+pub const setServerDiskCacheGb = runtime_state.setServerDiskCacheGb;
+pub const serverDiskCacheGb = runtime_state.serverDiskCacheGb;
+pub const setServerRamCacheTenths = runtime_state.setServerRamCacheTenths;
+pub const serverRamCacheTenths = runtime_state.serverRamCacheTenths;
+pub const SSM_CHECKPOINT_STRIDE_DEFAULT = runtime_state.SSM_CHECKPOINT_STRIDE_DEFAULT;
+pub const setMaxConcurrentFile = runtime_state.setMaxConcurrentFile;
+pub const maxConcurrentFile = runtime_state.maxConcurrentFile;
+pub const setBanScriptFile = runtime_state.setBanScriptFile;
+pub const banScriptFile = runtime_state.banScriptFile;
+pub const activeBanScript = runtime_state.activeBanScript;
+pub const setKvOffloadFile = runtime_state.setKvOffloadFile;
+pub const kvOffloadFile = runtime_state.kvOffloadFile;
+pub const setKvOffloadDirFile = runtime_state.setKvOffloadDirFile;
+pub const kvOffloadDirFile = runtime_state.kvOffloadDirFile;
+pub const activeKvOffloadMode = runtime_state.activeKvOffloadMode;
+pub const kvOffloadRamOverrideBytes = runtime_state.kvOffloadRamOverrideBytes;
+pub const activeKvOffloadRamTenths = runtime_state.activeKvOffloadRamTenths;
+pub const activeKvOffloadDir = runtime_state.activeKvOffloadDir;
+pub const activeKvOffloadConfig = runtime_state.activeKvOffloadConfig;
+pub const WIRED_LIMIT_MARGIN_BYTES = runtime_state.WIRED_LIMIT_MARGIN_BYTES;
+pub const STATIC_WIRED_LIMIT_MARGIN_BYTES = runtime_state.STATIC_WIRED_LIMIT_MARGIN_BYTES;
+pub const setWiredMarginFile = runtime_state.setWiredMarginFile;
+pub const wiredMarginBytes = runtime_state.wiredMarginBytes;
+pub const staticWiredMarginBytes = runtime_state.staticWiredMarginBytes;
 
-var shutdown_wake_state = std.atomic.Value(u8).init(0);
-var shutdown_wake_read = std.atomic.Value(std.posix.fd_t).init(-1);
-var shutdown_wake_write = std.atomic.Value(std.posix.fd_t).init(-1);
-
-/// A self-pipe that a shutdown writes so the accept loop and connection waits wake at once instead of at their poll
-/// timeout; the write end is safe to use from the signal handler.
-pub fn ensureShutdownWake() std.posix.fd_t {
-    while (true) {
-        switch (shutdown_wake_state.load(.acquire)) {
-            2 => return shutdown_wake_read.load(.acquire),
-            3 => return -1,
-            1 => std.atomic.spinLoopHint(),
-            else => {
-                if (shutdown_wake_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
-                var fds: [2]std.posix.fd_t = undefined;
-                if (std.c.pipe(&fds) != 0) {
-                    shutdown_wake_state.store(3, .release);
-                    return -1;
-                }
-                const nonblock: usize = @as(u32, @bitCast(std.c.O{ .NONBLOCK = true }));
-                for (fds) |fd| {
-                    _ = std.posix.system.fcntl(fd, std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
-                    const fl = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
-                    if (fl >= 0) _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(usize, @intCast(fl)) | nonblock);
-                }
-                shutdown_wake_read.store(fds[0], .release);
-                shutdown_wake_write.store(fds[1], .release);
-                shutdown_wake_state.store(2, .release);
-                return fds[0];
-            },
-        }
-    }
-}
-
-pub fn shutdownWakeReadFd() std.posix.fd_t {
-    return shutdown_wake_read.load(.acquire);
-}
-
-pub fn wakeShutdown() void {
-    const wfd = shutdown_wake_write.load(.acquire);
-    if (wfd < 0) return;
-    const b = [_]u8{1};
-    _ = std.posix.system.write(wfd, &b, 1);
-}
-
-/// Marks shutdown requested and wakes the accept loop and connection waits via the self-pipe.
-/// Safe to call from any thread or from a POSIX signal handler.
-pub fn requestShutdown() void {
-    shutdown_requested.store(true, .release);
-    wakeShutdown();
-}
-
-pub fn drainShutdownWakeIfNotRequested() void {
-    const rfd = shutdown_wake_read.load(.acquire);
-    if (rfd < 0) return;
-    var buf: [64]u8 = undefined;
-    while (!shutdown_requested.load(.acquire)) {
-        const rc = std.posix.system.read(rfd, &buf, buf.len);
-        if (rc <= 0) break;
-    }
-    if (shutdown_requested.load(.acquire)) wakeShutdown();
+pub fn liveSchedulerLaunch(out: *runtime_state.LiveSchedulerLaunch) callconv(.c) bool {
+    const sch = global_scheduler orelse return false;
+    out.* = .{ .mtp = sch.mtp, .kv_quant = sch.kv_quant, .io = sch.io };
+    return true;
 }
 
 /// Contended cross-connection completion ID counter isolated from read-mostly server globals.
@@ -137,8 +108,6 @@ pub var g_api_key_strict: bool = false;
 /// key while admin routes require `--admin-key`.
 pub var g_admin_key: ?[]const u8 = null;
 
-pub var adaptive_tp = false;
-
 /// Tool-call ARGUMENT auto-correct. When true (default), parsed tool-call
 /// arguments are coerced to the types the request's tool schema declares
 /// (`tool_schema.coerceToolArgsToSchema` — e.g. Python's `False` → JSON `false`, an
@@ -153,7 +122,6 @@ pub var g_tool_autocorrect: bool = true;
 pub var listen_host: []const u8 = default_host;
 pub var listen_port: u16 = default_port;
 
-pub const default_host: []const u8 = "127.0.0.1";
 pub const default_port: u16 = @import("default_port.zig").port;
 
 /// Normalizes a raw host name (from `gethostname`) into this machine's lowercase
@@ -216,71 +184,11 @@ pub fn ownLocalHost() ?[]const u8 {
     }
 }
 
-/// Server-level configuration. Single source of truth for all process-wide
-/// defaults that handlers might consult. Populated once by `serve()` from
-/// its CLI args; read-only afterwards (no synchronization required, the
-/// values don't change for the server's lifetime).
-pub const ServerConfig = struct {
-    /// Starts an embedded client only after this process owns its listening socket.
-    on_ready: ?*const fn (u16) anyerror!std.Thread = null,
-    /// Starts a client that submits to the scheduler directly, once the model is loaded and the context is
-    /// pinned. The server binds no socket; the client ends the run with `requestShutdown`.
-    embedded_client: ?*const fn () anyerror!std.Thread = null,
-    /// Serving inside a host process (the engine dylib): its SIGINT and SIGTERM stay the host's.
-    hosted: bool = false,
-    /// A test build's server names the side its loads run on (`cooler_side.forTest`); null keeps a test's MLX.
-    test_on_cooler: ?bool = null,
-    /// A test build's cold loads skip the served warm sweep (`cooler_warm.warmServed`); a release build ignores it.
-    test_skip_warm: bool = false,
-    /// Maximum context size (0 = unlimited). `--ctx-size N`.
-    max_context_size: u32 = 0,
-    /// Request timeout in seconds (0 = no timeout). `--timeout N`.
-    request_timeout_sec: u32 = 300,
-    /// Default reasoning budget in tokens (-1 = unlimited).
-    /// Defaults for sampling fields the request OMITS, set by `--temp` /
-    /// `--top-p` / `--top-k` in serve mode (the macOS app passes its Settings
-    /// values so external clients like Claude Code — which send no sampling
-    /// params at all — inherit them). null = flag not given; resolution falls
-    /// through to the model's generation_config.json recommendation, then the
-    /// hardcoded fallback. Explicit request body fields always win. See
-    /// `resolveSamplingDefault`.
-    default_temperature: ?f32 = null,
-    default_top_p: ?f32 = null,
-    default_top_k: ?u32 = null,
-    /// Default `max_tokens` for a request that omits the field (`--max-tokens N` in serve mode;
-    /// 0 = flag not given, the model's default then the engine's apply). Read through `launchMaxTokensDefault`.
-    default_max_tokens: u32 = 0,
-    /// `--mtp`: force the native MTP head ON for MoE targets too. The
-    /// per-request default is otherwise `sidecar loaded and !isMoe()` (the
-    /// verify-forward expert-routing caution the drafter shares), which makes
-    /// a MoE MTP checkpoint unreachable from any client that doesn't send
-    /// `enable_mtp:true` in the body. Per-request `enable_mtp` still wins.
-    default_force_mtp: bool = false,
-};
-
-/// Explicit launch choice, for the bills a load runs before `global_scheduler` is published.
-pub var configured_mtp: ?bool = null;
-
-/// Launch-level looped-decoder options (`--loop`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`).
-/// Default-initialized means no launch loop flags were passed (strict default-off unless a model's settings opt in).
-pub var loop_flag: loop_spec.LoopSpec = .{};
-
-/// Live process-wide config. Mutated by `serve()` at startup from its
-/// parameters; never written from a handler after that. Public so main.zig
-/// can supply defaults (notably the per-request override CLI flags don't
-/// flow through `serve()` arguments).
-pub var server_config: ServerConfig = .{};
-
 /// Plan 01 Phase 2 — continuous-batching scheduler. Always non-null in
 /// serve mode (set by `serve()`); null only before `serve()` runs. Every
 /// inference request handler routes through this; the scheduler's
 /// inference thread is the single mlx-call site.
 pub var global_scheduler: ?*scheduler_mod.Scheduler = null;
-
-/// The boot's explicit `--kv-quant`, published by `serve()` before `Scheduler.init` so a
-/// load-time bill sees it (the scheduler does not exist yet during the load; asking it billed
-/// the SSD-first session at bf16, ~8.6 GB of idle allowance lost at 786k). Null = unflagged.
-pub var configured_kv_quant: ?trunk.KVQuantConfig = null;
 
 /// Plan 05 — model registry. Always non-null in serve mode (set by
 /// `serve()`); handleConnection resolves `model` body fields against this
@@ -404,227 +312,6 @@ pub fn applyBoardSettings(io: std.Io, board: model_settings.Board) void {
 /// `--edit on|off`: whether a new chat on the page starts with its write tools on. Each chat's
 /// Edit chip then switches them for itself.
 pub var g_web_edit: bool = false;
-
-/// `--prefix-cache-disk` as given at launch; null = unflagged (`<model>.prefix_cache_disk_gb`, else
-/// `server.prefix_cache_disk_gb`, else automatic per-model sizing capped at 20 GiB).
-pub var prefix_cache_disk_flag: ?prefix_policy.DiskCacheAsk = null;
-
-/// `--prefix-cache-mem` as given at launch; null = unflagged (`<model>.prefix_cache_mem_gb`, else
-/// `server.prefix_cache_mem_gb`, else off).
-pub var prefix_cache_mem_flag: ?prefix_policy.RamCacheAsk = null;
-
-pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
-
-const no_server_cache_file = std.math.maxInt(u32);
-var server_disk_cache_gb = std.atomic.Value(u32).init(no_server_cache_file);
-var server_ram_cache_tenths = std.atomic.Value(u32).init(no_server_cache_file);
-
-/// Saved `server.prefix_cache_disk_gb` (whole GiB; `0` = off, `null` = auto 20 GiB cap).
-/// Initialized at startup from `model-settings.json` and updated live by `POST /v1/settings`.
-pub fn setServerDiskCacheGb(gb: ?u32) void {
-    server_disk_cache_gb.store(gb orelse no_server_cache_file, .monotonic);
-}
-
-pub fn serverDiskCacheGb() ?u32 {
-    const v = server_disk_cache_gb.load(.monotonic);
-    return if (v == no_server_cache_file) null else v;
-}
-
-/// Saved `server.prefix_cache_mem_gb` in tenths of GiB (`0` = off, `null` = default off).
-/// Initialized at startup from `model-settings.json` and updated live by `POST /v1/settings`.
-pub fn setServerRamCacheTenths(tenths: ?u32) void {
-    server_ram_cache_tenths.store(tenths orelse no_server_cache_file, .monotonic);
-}
-
-pub fn serverRamCacheTenths() ?u32 {
-    const v = server_ram_cache_tenths.load(.monotonic);
-    return if (v == no_server_cache_file) null else v;
-}
-
-/// The SSD writer's permit, sized once from host RAM at startup (`kv_disk_writer.permitForRam`); the
-/// scheduler arms every writer with it.
-pub var disk_writer_permit_bytes: u64 = kv_disk_writer.DEFAULT_PERMIT_BYTES;
-
-/// Phase 1 (performance-plan): SSM/conv state snapshot stride during prefill,
-/// in tokens. Non-zero values enable multi-turn warm reuse on hybrid SSM
-/// architectures (Flash-Next GatedDeltaNet). Set to 0 to disable (fall back to pre-Phase-1 behavior:
-/// hybrid models bypass the hot prefix cache entirely). Override via
-/// `--ssm-checkpoint-stride N`.
-///
-/// Default 256. The stride forces a prefill CHUNK boundary at every multiple
-/// (to snapshot SSM/sliding-window state mid-prompt). On dense / non-MoE-hybrid
-/// models prefill is compute-bound, so a fine 256 stride is ~free and buys
-/// finer warm mid-prompt reuse. **MoE models are different**: their prefill is
-/// memory-bound on the per-expert weights, and every extra chunk re-streams
-/// ~all expert weights from HBM, so a fine stride silently costs cold prefill
-/// on a MoE (an 850-token prompt = 4 chunks = ~4x expert-weight traffic). To
-/// avoid that, the prefill loop
-/// **coarsens this stride to >= PREFILL_CHUNK for MoE models only** (see
-/// `generate.effectiveSsmCheckpointStride`), so MoE prefill is never
-/// over-chunked at any prompt length while non-MoE keeps the fine stride.
-/// The always-on end-of-prompt snapshot preserves append-growth multi-turn
-/// reuse for MoE regardless. 0 disables (hybrid models then bypass the hot cache);
-/// only tests move it off the default.
-pub const SSM_CHECKPOINT_STRIDE_DEFAULT: u32 = 256;
-pub var ssm_checkpoint_stride: u32 = SSM_CHECKPOINT_STRIDE_DEFAULT;
-
-/// Phase 1: cap on the number of checkpoints retained per request. Snapshots
-/// past this drop the oldest (front of list) to keep memory bounded on very
-/// long prompts. 0 = unlimited (rely on the prefix-cache byte budget alone).
-pub var ssm_checkpoint_max: u32 = 16;
-
-/// Plan 01 — continuous batching: maximum concurrent in-flight requests sharing
-/// the inference thread's batched-decode pass. Set via `--max-concurrent N`.
-/// Default 1 = legacy single-slot behavior (no scheduler engagement, every
-/// existing test bit-identical). Values >1 require Phase 2's scheduler wiring
-/// (handler refactor + per-connection threads), which the `serve()` startup
-/// guard checks before enabling.
-pub var max_concurrent: u32 = 1;
-/// `--max-concurrent` as given; null = the flag was not passed, so a model's own key, else the saved
-/// `server.max_concurrent`, else 1 decides.
-pub var max_concurrent_flag: ?u32 = null;
-
-const no_max_concurrent_file = std.math.maxInt(u32);
-var max_concurrent_file = std.atomic.Value(u32).init(no_max_concurrent_file);
-
-/// The saved `server.max_concurrent`, the default of every model without a key of its own; the settings API sets it
-/// while serving, and a load reads it.
-pub fn setMaxConcurrentFile(n: ?u32) void {
-    max_concurrent_file.store(n orelse no_max_concurrent_file, .monotonic);
-}
-
-pub fn maxConcurrentFile() ?u32 {
-    const n = max_concurrent_file.load(.monotonic);
-    return if (n == no_max_concurrent_file) null else n;
-}
-
-/// `--ban-script` as given; null = not passed, so `server.ban_script`, else `.off` decides.
-pub var ban_script_flag: ?script_ban.Script = null;
-
-const no_ban_script_file: u8 = std.math.maxInt(u8);
-var ban_script_file = std.atomic.Value(u8).init(no_ban_script_file);
-
-/// The saved `server.ban_script`, read at each model load; the settings API updates it while serving.
-pub fn setBanScriptFile(s: ?script_ban.Script) void {
-    ban_script_file.store(if (s) |v| @backingInt(v) else no_ban_script_file, .monotonic);
-}
-
-pub fn banScriptFile() ?script_ban.Script {
-    const raw = ban_script_file.load(.monotonic);
-    if (raw == no_ban_script_file) return null;
-    return std.enums.fromInt(script_ban.Script, raw);
-}
-
-pub fn activeBanScript() setting_source.Setting(script_ban.Script) {
-    return model_settings.banScript(ban_script_flag, banScriptFile());
-}
-
-/// `--kv-offload` as given; null = not passed, so `server.kv_offload`, else `off` decides.
-pub var kv_offload_flag: ?kv_offload_types.Mode = null;
-/// `--kv-offload-dir` as given (borrows argv); null = not passed.
-pub var kv_offload_dir_flag: ?[]const u8 = null;
-
-const no_kv_offload_file: u8 = std.math.maxInt(u8);
-var kv_offload_file = std.atomic.Value(u8).init(no_kv_offload_file);
-var kv_offload_dir_mu: std.Io.Mutex = .init;
-var kv_offload_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-var kv_offload_dir_len: usize = 0;
-
-/// The saved `server.kv_offload`, read at each model load; the settings API updates it while serving.
-pub fn setKvOffloadFile(m: ?kv_offload_types.Mode) void {
-    kv_offload_file.store(if (m) |v| @backingInt(v) else no_kv_offload_file, .monotonic);
-}
-
-pub fn kvOffloadFile() ?kv_offload_types.Mode {
-    const raw = kv_offload_file.load(.monotonic);
-    if (raw == no_kv_offload_file) return null;
-    return std.enums.fromInt(kv_offload_types.Mode, raw);
-}
-
-/// The saved `server.kv_offload_dir` (absolute path); null clears it. Paths past `max_path_bytes` are dropped.
-pub fn setKvOffloadDirFile(io: std.Io, dir: ?[]const u8) void {
-    kv_offload_dir_mu.lockUncancelable(io);
-    defer kv_offload_dir_mu.unlock(io);
-    kv_offload_dir_len = 0;
-    if (dir) |d| if (d.len <= kv_offload_dir_buf.len) {
-        @memcpy(kv_offload_dir_buf[0..d.len], d);
-        kv_offload_dir_len = d.len;
-    };
-}
-
-/// Copies the saved `server.kv_offload_dir` into `out_buf`; null when unset.
-pub fn kvOffloadDirFile(io: std.Io, out_buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
-    kv_offload_dir_mu.lockUncancelable(io);
-    defer kv_offload_dir_mu.unlock(io);
-    if (kv_offload_dir_len == 0) return null;
-    @memcpy(out_buf[0..kv_offload_dir_len], kv_offload_dir_buf[0..kv_offload_dir_len]);
-    return out_buf[0..kv_offload_dir_len];
-}
-
-pub fn activeKvOffloadMode() setting_source.Setting(kv_offload_types.Mode) {
-    return model_settings.kvOffloadMode(kv_offload_flag, kvOffloadFile());
-}
-
-/// Internal benchmark knob, never a user flag: `SUSHI_KV_OFFLOAD_RAM_MB=<n>` pins the offload slab pool to `n` MiB
-/// (still raised to the static admission minimum). 0 = unset: D97 sizes the pool (`kv_offload_types.autoSlabPoolBytes`).
-pub fn kvOffloadRamOverrideBytes() u64 {
-    const raw = std.c.getenv("SUSHI_KV_OFFLOAD_RAM_MB") orelse return 0;
-    const mb = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch return 0;
-    return @as(u64, mb) << 20;
-}
-
-/// `kvOffloadRamOverrideBytes` in tenths of GiB, for callers that still ask in that unit (0 = unset).
-pub fn activeKvOffloadRamTenths() setting_source.Setting(u32) {
-    const bytes = kvOffloadRamOverrideBytes();
-    const tenths: u32 = @intCast(@min(bytes * 10 / (1 << 30), std.math.maxInt(u32)));
-    return .{ .value = tenths, .source = if (bytes != 0) .flag else .default };
-}
-
-/// Effective offload directory (`--kv-offload-dir` > `server.kv_offload_dir`); null = default placement.
-pub fn activeKvOffloadDir(io: std.Io, out_buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
-    if (kv_offload_dir_flag) |d| return d;
-    return kvOffloadDirFile(io, out_buf);
-}
-
-/// The resolved offload `Config` for a load; `dir` borrows from `dir_buf` or argv.
-pub fn activeKvOffloadConfig(io: std.Io, dir_buf: *[std.fs.max_path_bytes]u8) kv_offload_types.Config {
-    return model_settings.kvOffloadConfig(activeKvOffloadMode().value, activeKvOffloadDir(io, dir_buf));
-}
-
-/// Extra headroom kept unplanned under the enforced wired limit (default `0 GiB` = auto: leave `GPU_FLOOR_SLACK_BYTES`
-/// + `gpu_floor` unplanned under a declared limit unless `--wired-margin-gib` or `server.wired_margin_gib` overrides).
-pub const WIRED_LIMIT_MARGIN_BYTES: u64 = @as(u64, model_settings.default_wired_margin_gib) << 30;
-pub const STATIC_WIRED_LIMIT_MARGIN_BYTES: u64 = @as(u64, model_settings.default_static_wired_margin_gib) << 30;
-
-/// `--wired-margin-gib` in bytes; null = not given. It outranks the saved `server.wired_margin_gib`.
-pub var wired_margin_flag_bytes: ?u64 = null;
-
-/// The saved `server.wired_margin_gib`, `no_wired_margin_file` = none (0 is a margin). The settings API sets it while
-/// serving.
-const no_wired_margin_file = std.math.maxInt(u32);
-var wired_margin_file_gib = std.atomic.Value(u32).init(no_wired_margin_file);
-
-pub fn setWiredMarginFile(gib: ?u32) void {
-    wired_margin_file_gib.store(gib orelse no_wired_margin_file, .monotonic);
-}
-
-fn wiredMarginBytesWithDefault(default_bytes: u64) u64 {
-    const file = wired_margin_file_gib.load(.monotonic);
-    return setting_source.resolve(u64, wired_margin_flag_bytes, if (file != no_wired_margin_file) @as(u64, file) << 30 else null, default_bytes).value;
-}
-
-/// What stays unplanned under a raised wired limit: flag, else the saved value, else the default. Every reader asks at
-/// the moment it plans, so a save reaches the next request and the next load.
-pub fn wiredMarginBytes() u64 {
-    return wiredMarginBytesWithDefault(WIRED_LIMIT_MARGIN_BYTES);
-}
-
-/// Default wired margin for static-bill loads (`0 GiB` = auto, matching `wiredMarginBytes()`): static loads measure
-/// their weights, slabs, static pool, pipelines, and arena on the ledger and add `BILL_MARGIN_BYTES`, leaving
-/// `GPU_FLOOR_SLACK_BYTES` + `gpu_floor` under the declared limit unless `--wired-margin-gib` or `server.wired_margin_gib` overrides.
-pub fn staticWiredMarginBytes() u64 {
-    return wiredMarginBytesWithDefault(STATIC_WIRED_LIMIT_MARGIN_BYTES);
-}
 
 // Numeric slot diagnostics cross to error mapping only on this connection's thread.
 pub threadlocal var slot_memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null;
@@ -1008,7 +695,7 @@ test "server_state isolates completion_id_counter from read-mostly server global
     const cl = std.atomic.cache_line;
 
     const cid_addr = @intFromPtr(&completion_id_counter);
-    const shut_addr = @intFromPtr(&shutdown_requested);
+    const shut_addr = @intFromPtr(&runtime_state.shared().shutdown_requested);
     const max_req_addr = @intFromPtr(&max_request_bytes);
 
     try t.expectEqual(@as(usize, 0), cid_addr % cl);
@@ -1169,9 +856,10 @@ test "board settings: validate and apply the live thinking watchdog" {
 
 test "requestShutdown sets shutdown_requested and leaves the wake pipe readable across drain checks" {
     const t = std.testing;
-    const prev = shutdown_requested.swap(false, .acq_rel);
+    const shut = &runtime_state.shared().shutdown_requested;
+    const prev = shut.swap(false, .acq_rel);
     defer {
-        shutdown_requested.store(prev, .release);
+        shut.store(prev, .release);
         drainShutdownWakeIfNotRequested();
     }
 
@@ -1184,11 +872,11 @@ test "requestShutdown sets shutdown_requested and leaves the wake pipe readable 
     drainShutdownWakeIfNotRequested();
     var pfd = [_]std.posix.pollfd{.{ .fd = rfd, .events = std.posix.POLL.IN, .revents = 0 }};
     try t.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 0));
-    try t.expect(!shutdown_requested.load(.acquire));
+    try t.expect(!shut.load(.acquire));
 
     // requestShutdown() sets shutdown_requested = true AND wakes the pipe so drainShutdownWakeIfNotRequested preserves it.
     requestShutdown();
-    try t.expect(shutdown_requested.load(.acquire));
+    try t.expect(shut.load(.acquire));
     drainShutdownWakeIfNotRequested();
     pfd[0].revents = 0;
     try t.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 0));

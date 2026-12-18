@@ -2,6 +2,7 @@
 //! (`act_quant` / `fp4_act_quant` in DeepSeek's `inference/kernel.py`), the hyper-connection split,
 //! and rotary tables (`precompute_freqs_cis`) with the rotation itself.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const mlx = @import("../mlx.zig");
 const metal_def = @import("../metal_def.zig");
 const sc_mod = @import("dsv41_scope.zig");
@@ -17,42 +18,7 @@ const evalAll = sc_mod.evalAll;
 /// e4m3 scale (the compressed KV, groups of 16).
 pub const Qat = enum(c_int) { fp8_ue8m0 = 0, fp4_ue8m0 = 1, fp4_e4m3 = 2 };
 
-pub const QAT_HEADER: [:0]const u8 =
-    \\#include <metal_stdlib>
-    \\using namespace metal;
-    \\inline float round_scale(float v) {
-    \\  uint b = as_type<uint>(v);
-    \\  int e = int((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0);
-    \\  return as_type<float>(uint(clamp(e + 127, 1, 254)) << 23);
-    \\}
-    \\inline float round_e4m3(float v) {
-    \\  if (v == 0.0f) return 0.0f;
-    \\  int e = max(int((as_type<uint>(v) >> 23) & 0xFFu) - 127, -6);
-    \\  float step = as_type<float>(uint(e - 3 + 127) << 23);
-    \\  return min(rint(v / step) * step, 448.0f);
-    \\}
-    \\inline float round_e2m1(float a) {
-    \\  float step = a < 2.0f ? 0.5f : (a < 4.0f ? 1.0f : 2.0f);
-    \\  return min(rint(a / step) * step, 6.0f);
-    \\}
-    \\inline float qat_scale_m(float amax, int mode) {
-    \\  if (mode == 0) return round_scale(max(amax, 1e-4f) * (1.0f / 448.0f));
-    \\  if (mode == 1) return round_scale(max(amax, 6.0f * 1.1754943508222875e-38f) * (1.0f / 6.0f));
-    \\  return round_e4m3(max(amax, 6.0f * 0.001953125f) / 6.0f);
-    \\}
-    \\template <int MODE>
-    \\inline float qat_scale(float amax) { return qat_scale_m(amax, MODE); }
-    \\inline float qat_round_m(float v, float s, int mode) {
-    \\  if (mode == 0) {
-    \\    const float t = clamp(precise::divide(v, s), -448.0f, 448.0f);
-    \\    return copysign(round_e4m3(fabs(t)), t) * s;
-    \\  }
-    \\  const float t = clamp(precise::divide(v, s), -6.0f, 6.0f);
-    \\  return copysign(round_e2m1(fabs(t)), t) * s;
-    \\}
-    \\template <int MODE>
-    \\inline float qat_round(float v, float s) { return qat_round_m(v, s, MODE); }
-;
+pub const QAT_HEADER = arch_msl.qat.QAT_HEADER;
 
 pub const QAT_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
@@ -93,11 +59,8 @@ pub fn applyKernelInto(sc: *Scope, k: mlx.mlx_fast_metal_kernel, inputs: []const
     // A Metal kernel runs on the GPU stream even when the scope's ops run on the CPU stream (the tests' exact one).
     if (into) |dst| {
         try mlx.check(mlx.kernelApplyInto(&ov, k, iv, cfg, sc.s, dst) orelse return error.TensorUnsupported);
-    } else if (mlx.streamIsGpu(sc.s)) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, sc.s));
     } else {
-        const gpu = mlx.mlx_default_gpu_stream_new();
-        defer _ = mlx.mlx_stream_free(gpu);
+        const gpu = if (mlx.streamIsGpu(sc.s)) sc.s else mlx.engine.stream();
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, gpu));
     }
     for (outs, 0..) |*o, i| {
@@ -134,35 +97,7 @@ pub fn qat(sc: *Scope, x: A, mode: Qat, group: usize) !A {
 /// bit: each is a code times its group's scale, which f32 holds exactly and the activation dtype too.
 pub const Packed = struct { codes: A, scales: A };
 
-pub const PACK_HEADER: [:0]const u8 =
-    \\#include <metal_stdlib>
-    \\using namespace metal;
-    \\constant float E2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    \\inline float scale_of(uint b, int MODE) {
-    \\  if (MODE == 1) return as_type<float>(clamp(b, 1u, 254u) << 23);
-    \\  const uint e = (b >> 3) & 15u, m = b & 7u;
-    \\  return e == 0u ? float(m) * 0.001953125f : as_type<float>((e + 120u) << 23 | m << 20);
-    \\}
-    \\// The scale byte that holds `s` exactly, or 256.
-    \\inline uint scale_byte(float s, int MODE) {
-    \\  const uint bits = as_type<uint>(s);
-    \\  const int e = int((bits >> 23) & 0xFFu) - 127;
-    \\  if (MODE == 1) return ((bits & 0x807FFFFFu) == 0u && e >= -126 && e <= 127) ? uint(e + 127) : 256u;
-    \\  if (s <= 0.0f || s > 448.0f) return 256u;
-    \\  if (e >= -6) {
-    \\    if ((bits & 0xFFFFFu) != 0u) return 256u;
-    \\    return uint(e + 7) << 3 | ((bits >> 20) & 7u);
-    \\  }
-    \\  const float k = s * 512.0f;
-    \\  return (k == rint(k) && k >= 1.0f && k <= 7.0f) ? uint(k) : 256u;
-    \\}
-    \\// The E2M1 code of `t`, or 16 when `t` is not one.
-    \\inline uint code_of(float t) {
-    \\  const float a = fabs(t);
-    \\  for (uint i = 0; i < 8u; ++i) if (a == E2M1[i]) return i | (signbit(t) ? 8u : 0u);
-    \\  return 16u;
-    \\}
-;
+pub const PACK_HEADER = arch_msl.qat.PACK_HEADER;
 
 pub const PACK_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
@@ -366,45 +301,7 @@ pub fn unpackPicks(sc: *Scope, codes: A, scales: A, topk: A, mode: Qat, group: u
 
 // ── hyper-connection split ───────────────────────────────────────────────
 
-pub const HC_SPLIT_SOURCE: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\#pragma clang fp reassociate(off)
-    \\const uint row = thread_position_in_grid.x;
-    \\if (row >= threads_per_grid.x) return;
-    \\const float e = eps[0];
-    \\float m[16];
-    \\for (uint j = 0; j < 4; ++j) {
-    \\  float z = mixes[row * 24 + j] * scale[0] + base[j];
-    \\  pre[row * 4 + j] = 1.0f / (1.0f + precise::exp(-z)) + e;
-    \\  z = mixes[row * 24 + 4 + j] * scale[1] + base[4 + j];
-    \\  post[row * 4 + j] = 2.0f / (1.0f + precise::exp(-z));
-    \\}
-    \\for (uint j = 0; j < 4; ++j) {
-    \\  float mx = -INFINITY;
-    \\  for (uint k = 0; k < 4; ++k) {
-    \\    m[j * 4 + k] = mixes[row * 24 + 8 + j * 4 + k] * scale[2] + base[8 + j * 4 + k];
-    \\    mx = max(mx, m[j * 4 + k]);
-    \\  }
-    \\  float sum = 0.0f;
-    \\  for (uint k = 0; k < 4; ++k) { m[j * 4 + k] = precise::exp(m[j * 4 + k] - mx); sum += m[j * 4 + k]; }
-    \\  for (uint k = 0; k < 4; ++k) m[j * 4 + k] = m[j * 4 + k] / sum + e;
-    \\}
-    \\for (uint it = 0; it < uint(ITERS); ++it) {
-    \\  if (it != 0) {
-    \\    for (uint j = 0; j < 4; ++j) {
-    \\      float sum = 0.0f;
-    \\      for (uint k = 0; k < 4; ++k) sum += m[j * 4 + k];
-    \\      for (uint k = 0; k < 4; ++k) m[j * 4 + k] /= sum + e;
-    \\    }
-    \\  }
-    \\  for (uint k = 0; k < 4; ++k) {
-    \\    float sum = 0.0f;
-    \\    for (uint j = 0; j < 4; ++j) sum += m[j * 4 + k];
-    \\    for (uint j = 0; j < 4; ++j) m[j * 4 + k] /= sum + e;
-    \\  }
-    \\}
-    \\for (uint i = 0; i < 16; ++i) comb[row * 16 + i] = m[i];
-;
+pub const HC_SPLIT_SOURCE = arch_msl.qat.HC_SPLIT_SOURCE;
 
 var hc_split_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var hc_split_cfgs: metal_def.CfgCache = .{};
@@ -541,7 +438,7 @@ fn loadFixture(dir: []const u8, name: []const u8) !model_weights.Weights {
     defer testing.allocator.free(path);
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;

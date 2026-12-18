@@ -11,6 +11,7 @@ const sushi_exl3 = @import("sushi_exl3");
 const Linear = @import("../linear.zig").Linear;
 const kv_quant = @import("../kv_quant.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
+const qwen4_state = @import("qwen4_state.zig");
 
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -80,7 +81,7 @@ pub fn qwen4DecodeLadderStride(raw: ?[]const u8) u32 {
 
 pub fn mtpHeadKvQuantEnabled() bool {
     if (Trunk.mtp_head_kv_quant_override) |v| return v;
-    return Trunk.mtp_head_kv_quant_flag;
+    return Trunk.mtpHeadKvQuantFlag().*;
 }
 
 /// The head's KV scheme: dense unless `--mtp-head-kv-quant` is set, then the trunk's.
@@ -99,36 +100,13 @@ pub fn closureIn(input: mlx.mlx_vector_array, i: usize) ?mlx.mlx_array {
     return a;
 }
 
-pub fn closureOut(res: *mlx.mlx_vector_array, a: mlx.mlx_array) c_int {
-    const arr = [_]mlx.mlx_array{a};
-    res.* = mlx.mlx_vector_array_new_data(&arr, 1);
-    _ = mlx.mlx_array_free(a);
-    return 0;
-}
-
-pub fn applyClosure(compiled: ?mlx.mlx_closure, inputs: []const mlx.mlx_array) !?mlx.mlx_array {
-    const c = compiled orelse return null;
-    const in_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(in_vec);
-    var out_vec = mlx.mlx_vector_array{ .ctx = null };
-    defer if (out_vec.ctx != null) {
-        _ = mlx.mlx_vector_array_free(out_vec);
-    };
-    try mlx.check(mlx.mlx_closure_apply(&out_vec, c, in_vec));
-    if (mlx.mlx_vector_array_size(out_vec) != 1) return null;
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, out_vec, 0));
-    return out;
-}
-
 // ── M-RoPE / YaRN / RoPE & stream helpers ──
 
 /// Per-prefill-chunk M-RoPE cos/sin on the ctx, built once per forward (freed by `endMropeChunk`). Forwards past
 /// the explicit position table (decode, multi-token spec verify) leave them null and take the scalar
 /// `offset + delta` path.
 pub fn beginMropeChunk(self: *Trunk, ctx: *ForwardCtx, offset: usize, seq_len: usize, dtype: mlx.mlx_dtype) !void {
-    const q = &ctx.arch_ctx.qwen4;
+    const q = qwen4_state.ctxOf(ctx);
     const positions = q.mrope() orelse return;
     if (seq_len <= 1 or positions.base + offset + seq_len > positions.total) return;
     const cs = try self.mropeCosSinAt(positions, offset, 1, seq_len, dtype);
@@ -137,7 +115,7 @@ pub fn beginMropeChunk(self: *Trunk, ctx: *ForwardCtx, offset: usize, seq_len: u
 }
 
 pub fn endMropeChunk(ctx: *ForwardCtx) void {
-    const q = &ctx.arch_ctx.qwen4;
+    const q = qwen4_state.ctxOf(ctx);
     if (q.mrope_cos_cur) |c| _ = mlx.mlx_array_free(c);
     if (q.mrope_sin_cur) |sn| _ = mlx.mlx_array_free(sn);
     q.mrope_cos_cur = null;

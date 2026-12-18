@@ -1,9 +1,10 @@
-//! Step-5-Preview image encode on the D97 static bill, backed by shared `plan.encode_media`.
+//! Step-5-Preview image encode on the D97 static bill, backed by shared `plan_host.encode_media`.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
+const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
-const encode_media = plan.encode_media;
+const encode_media = plan_host.encode_media;
 const Ops = @import("../mlx_ops.zig").Ops;
 const step5_config = @import("step5_config.zig");
 const step5_vision = @import("step5_vision.zig");

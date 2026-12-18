@@ -1453,7 +1453,7 @@ test "ModelRegistry: rescan roots: the settings file's models directory is walke
 }
 
 test "ModelRegistry: a rescan drops a model whose folder is gone, keeps one a load holds, and finds it again when it returns" {
-    try test_note.needArchs(&.{"glm5"});
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1462,7 +1462,7 @@ test "ModelRegistry: a rescan drops a model whose folder is gone, keeps one a lo
     for ([_][]const u8{ "org/kept", "org/gone", "org/held", "org/unconfigured" }) |dir| {
         try tmp.dir.createDirPath(io, dir);
         var cb: [64]u8 = undefined;
-        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&cb, "{s}/config.json", .{dir}), .data = "{\"model_type\":\"glm5_next\"}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&cb, "{s}/config.json", .{dir}), .data = "{\"model_type\":\"qwen4_exp\"}" });
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&cb, "{s}/model.safetensors", .{dir}), .data = "0123" });
     }
     const discovery = try model_discovery.discoverModelsMany(io, testing.allocator, &.{root});
@@ -1488,14 +1488,14 @@ test "ModelRegistry: a rescan drops a model whose folder is gone, keeps one a lo
 
     // The folder comes back: the next rescan lists it again.
     try tmp.dir.createDirPath(io, "org/gone");
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/gone/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/gone/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "org/gone/model.safetensors", .data = "0123" });
     try testing.expectEqual(ModelRegistry.Rescanned{ .added = 1, .removed = 0 }, try reg.rescanWithSettings(no_settings));
     try testing.expect(reg.peek("org/gone") != null);
 }
 
 test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, idempotent)" {
-    try test_note.needArchs(&.{ "mimo2", "glm5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1505,7 +1505,7 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
 
     // One model present at boot.
     try tmp.dir.createDirPath(io, "org/first");
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/first/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/first/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "org/first/model.safetensors", .data = "0123" });
 
     const discovery = try model_discovery.discoverModelsMany(io, testing.allocator, &.{root});
@@ -1515,12 +1515,12 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
 
     // A second model lands on disk AFTER boot (the Model Browser download).
     try tmp.dir.createDirPath(io, "org/second");
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/second/config.json", .data = "{\"model_type\":\"mimo_v2\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/second/config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "org/second/model.safetensors", .data = "0123" });
 
     try testing.expectEqual(@as(u32, 1), (try reg.rescanWithSettings(no_settings)).added);
     const stub = reg.peek("org/second") orelse return error.TestExpectedResult;
-    try testing.expectEqualStrings("mimo_v2", stub.archHint());
+    try testing.expectEqualStrings("deepseek_v41", stub.archHint());
     try testing.expectEqual(LoadState.unloaded, stub.state);
     // Idempotent: nothing new on disk, nothing added, the boot entry untouched.
     try testing.expectEqual(@as(u32, 0), (try reg.rescanWithSettings(no_settings)).added);
@@ -1552,14 +1552,14 @@ test "ModelRegistry: a --model-only server lists the pack it downloaded outside 
 }
 
 test "ModelRegistry: rescan reads the settings file the registry names instead of the home one" {
-    try test_note.needArchs(&.{"glm5"});
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
     try tmp.dir.createDirPath(io, "models/org/m");
-    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/m/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/m/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "models/org/m/model.safetensors", .data = "0123" });
     const settings_json = try std.fmt.allocPrint(testing.allocator, "{{\"server\":{{\"models_dir\":\"{s}/models\"}}}}", .{root});
     defer testing.allocator.free(settings_json);
@@ -1577,6 +1577,7 @@ test "ModelRegistry: rescan reads the settings file the registry names instead o
 }
 
 test "ModelRegistry: rescan under a models root never absorbs tiny-models, test-fixtures or dot folders" {
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1585,7 +1586,7 @@ test "ModelRegistry: rescan under a models root never absorbs tiny-models, test-
     const root = root_buf[0..root_len];
 
     try tmp.dir.createDirPath(io, "org/first");
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/first/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/first/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "org/first/model.safetensors", .data = "x" });
     const discovery = try model_discovery.discoverModelsMany(io, testing.allocator, &.{root});
     var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
@@ -1772,19 +1773,19 @@ test "LoadedModel: an unload drops the kept tokenizer's segment cache, and the t
     defer reg.deinit();
     const entry = try makeReadyStub(reg, "m", 1024);
     try attachTestTokenizer(entry, &.{.{ 0, "a" }});
-    const before = cache_stats.process.snapshot().token_bytes;
+    const before = cache_stats.shared().process.snapshot().token_bytes;
     try entry.tokenizer.?.enableSegmentCache(64 << 20);
     try entry.tokenizer.?.segment_cache.?.put("a segment long enough to be kept by the cache", &.{ 1, 2, 3 });
     try entry.tokenizer.?.enablePromptTokCache(4 << 20);
     try entry.tokenizer.?.prompt_tok_cache.?.put(1, .{ .bytes = "a cached prompt long enough to be stored" }, &.{ 1, 2, 3 }, &.{}, null);
     try testing.expect(entry.tokenizer.?.prompt_tok_cache.?.bytes() > 0);
-    try testing.expect(cache_stats.process.snapshot().token_bytes > before);
+    try testing.expect(cache_stats.shared().process.snapshot().token_bytes > before);
     entry.unloadResident();
     // The tokenizer stays for listing and reload; what it remembered of prompts does not.
     try testing.expect(entry.tokenizer != null);
     try testing.expectEqual(@as(usize, 0), entry.tokenizer.?.segment_cache.?.bytes());
     try testing.expectEqual(@as(usize, 0), entry.tokenizer.?.prompt_tok_cache.?.bytes());
-    try testing.expectEqual(before, cache_stats.process.snapshot().token_bytes);
+    try testing.expectEqual(before, cache_stats.shared().process.snapshot().token_bytes);
 }
 
 test "LoadedModel: prompts encoded while the model unloads get the ids a quiet encode gives" {
@@ -1802,7 +1803,7 @@ test "LoadedModel: prompts encoded while the model unloads get the ids a quiet e
         tokenizer_mod.deinitTestTokenizer(tok);
         testing.allocator.destroy(tok);
     }
-    const before = cache_stats.process.snapshot().token_bytes;
+    const before = cache_stats.shared().process.snapshot().token_bytes;
     try tok.enableSegmentCache(1 << 20);
     const texts = [_][]const u8{
         "the quick brown fox jumps over the lazy dog, twice over",
@@ -1850,7 +1851,7 @@ test "LoadedModel: prompts encoded while the model unloads get the ids a quiet e
     for (&threads) |th| th.join();
     for (&readers) |*r| try testing.expectEqual(@as(u32, 0), r.wrong.load(.monotonic));
     entry.unloadResident();
-    try testing.expectEqual(before, cache_stats.process.snapshot().token_bytes);
+    try testing.expectEqual(before, cache_stats.shared().process.snapshot().token_bytes);
 }
 
 test "a pack discovery skips while its pull is partial is listed with its full bytes once the pull finishes" {
@@ -2618,7 +2619,7 @@ test "ModelRegistry: a load a memory budget refuses at its chunk or seal is a re
 }
 
 test "ModelRegistry: server.hf_cache toggles HF Hub cache discovery live without affecting held or regular models" {
-    try test_note.needArchs(&.{"glm5"});
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2626,25 +2627,25 @@ test "ModelRegistry: server.hf_cache toggles HF Hub cache discovery live without
     const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
     try tmp.dir.createDirPath(io, "models/org/regular");
-    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/regular/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/regular/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "models/org/regular/model.safetensors", .data = "0123" });
 
     try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Cached-A/snapshots/rev1");
     try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Cached-A/refs");
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-A/refs/main", .data = "rev1\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-A/snapshots/rev1/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-A/snapshots/rev1/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-A/snapshots/rev1/model.safetensors", .data = "0123" });
 
     try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2");
     try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Cached-Held/refs");
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/refs/main", .data = "rev2\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2/model.safetensors", .data = "0123" });
 
     try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Explicit-Model/snapshots/rev3");
     try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Explicit-Model/refs");
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Explicit-Model/refs/main", .data = "rev3\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Explicit-Model/snapshots/rev3/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Explicit-Model/snapshots/rev3/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Explicit-Model/snapshots/rev3/model.safetensors", .data = "0123" });
 
     const models_dir = try std.fmt.allocPrint(testing.allocator, "{s}/models", .{base});
@@ -2687,7 +2688,7 @@ test "ModelRegistry: server.hf_cache toggles HF Hub cache discovery live without
 }
 
 test "ModelRegistry: rescan replaces superseded unheld HF cache stubs when shadowed by models_dir or updated snapshot" {
-    try test_note.needArchs(&.{"glm5"});
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2698,13 +2699,13 @@ test "ModelRegistry: rescan replaces superseded unheld HF cache stubs when shado
     try tmp.dir.createDirPath(io, "hf_hub/models--org--Alpha/snapshots/rev1");
     try tmp.dir.createDirPath(io, "hf_hub/models--org--Alpha/refs");
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Alpha/refs/main", .data = "rev1\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Alpha/snapshots/rev1/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Alpha/snapshots/rev1/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Alpha/snapshots/rev1/model.safetensors", .data = "0123" });
 
     try tmp.dir.createDirPath(io, "hf_hub/models--org--Beta/snapshots/rev1");
     try tmp.dir.createDirPath(io, "hf_hub/models--org--Beta/refs");
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/refs/main", .data = "rev1\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev1/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev1/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev1/model.safetensors", .data = "0123" });
 
     try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"server\":{\"hf_cache\":true}}" });
@@ -2728,14 +2729,14 @@ test "ModelRegistry: rescan replaces superseded unheld HF cache stubs when shado
 
     // 1. User pulls/copies org/Alpha into models_dir while HF cache snapshot remains on disk.
     try tmp.dir.createDirPath(io, "models/org/Alpha");
-    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/Alpha/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/Alpha/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "models/org/Alpha/model.safetensors", .data = "01234567" });
     const alpha_models_path = try std.fmt.allocPrint(testing.allocator, "{s}/org/Alpha", .{models_dir});
     defer testing.allocator.free(alpha_models_path);
 
     // 2. HF cache updates refs/main for org/Beta from rev1 -> rev2 while rev1 remains on disk.
     try tmp.dir.createDirPath(io, "hf_hub/models--org--Beta/snapshots/rev2");
-    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev2/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev2/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev2/model.safetensors", .data = "0123456789" });
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/refs/main", .data = "rev2\n" });
     const beta_rev2_path = try std.fmt.allocPrint(testing.allocator, "{s}/models--org--Beta/snapshots/rev2", .{hf_hub});

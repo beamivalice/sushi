@@ -1,10 +1,7 @@
 //! Host-only adaptive serving contracts.
 const expectError = @import("test_expect.zig").expectError;
 test {
-    _ = @import("dsv41/dsv41_transfer_meta.zig");
-    _ = @import("dsv41/dsv41_ablation_test.zig");
     _ = @import("adaptive_config.zig");
-    _ = @import("dsv41/dsv41_tp_row.zig");
 }
 
 test "RDMA storage marks belong to one queue even when the replacement starts at the same sequence" {

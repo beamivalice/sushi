@@ -1,6 +1,6 @@
 /* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
 const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
-const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", glm5_next: "GLM", hy_v4_flash: "Hy4 Flash", step5_vl: "Step-5", mistral5: "Mistral 5" };
+const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", step5_vl: "Step-5", mistral5: "Mistral 5" };
 // A word the family has no level for (Qwen high/max, GLM medium/xhigh) that still uses a near one: accepted, served
 // as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
 function effortIsFold(row, d) {
@@ -397,7 +397,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Setting it makes the model run partly from the SSD within this total RAM cap, so it fits in less memory at some cost in speed. Leave it empty if the model fits in memory.", "total memory budget"],
     ssd_budget_gb: ["Memory for SSD streaming (GiB, deprecated)", "Deprecated (removed in Sushi 2.0): weights-only SSD streaming budget. Clear this and use Memory budget (GiB) instead.", "--ssd-budget-gb",
       "Deprecated: budgets weights only (KV and serving sit beside it). Clear this and use Memory budget (GiB) (--memory-budget-gb) instead.", "expert streaming budget (deprecated)"],
-    engram_cache_rows: ["Engram rows per table", "Auto uses 1M rows on DeepSeek (0.57 GB) and Hy4 (0.84 GB, off below 48 GiB). Qwen follows available RAM.", "--engram-cache-rows",
+    engram_cache_rows: ["Engram rows per table", "Auto uses 1M rows on DeepSeek (0.57 GB). Qwen follows available RAM.", "--engram-cache-rows",
       "More rows reduce SSD reads. Mapped tables use the OS cache. Reload to apply.", "Engram row cache"],
     engram_resident_scales: ["Keep Engram scales in RAM", "Auto and Off read scales from SSD. On keeps losslessly compressed scales in RAM.", "--engram-resident-scales",
       "On adds a separate scale buffer and removes inline scales from cached rows. Reload to apply.", "Engram e8m0 scales"],
@@ -407,10 +407,6 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Can help long, multi-step tasks, but fills the context faster. The default follows the model's own chat format.", ""],
     vision: ["Vision (image input)", "Loads the part of the model that reads images. Off saves its memory.", "--vision",
       "Turn it off if you only chat in text and want the memory back.", ""],
-    ds41_cooler: ["Use Sushi's Cooler Engine instead of MLX", "Generates DeepSeek 4.1 text on Sushi Cooler, the engine built for this Mac, which uses less processor power than MLX. Untick it to go back to MLX if something breaks, and please report the problem.", "--ds41-mlx-engine",
-      "Ticked is the default and the better choice. Untick it only if DeepSeek 4.1 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
-    qwen_cooler: ["Use Sushi's Cooler Engine instead of MLX", "Generates Qwen3.8 text on Sushi Cooler, the engine built for this Mac, which uses less processor power than MLX. Untick it to go back to MLX if something breaks, and please report the problem.", "--qwen-mlx-engine",
-      "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
     temperature: ["Temperature", "How much randomness sampling has when an app sets no temperature of its own. 0 is greedy (always the most likely next token); higher is more varied. An app's own value wins, then the --temp launch flag.", "--temp",
@@ -419,7 +415,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "0.95 keeps 95% of the probability mass. Lower values cut the long tail and make output steadier. Applies at once.", ""],
     top_k: ["Top-k", "Only the k most likely next tokens are considered, when an app sets no top_k of its own. 0 turns top-k off. An app's own value wins, then the --top-k launch flag.", "--top-k",
       "20–40 is a common cap. 0 (off) leaves the choice to temperature and top-p alone. Applies at once.", ""],
-    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5, Hy4-Flash, Step-5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5, Step-5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
       "Only useful when generation is slow because routed experts stream from SSD. Each active level (Low, Medium, High, Max) automatically calibrates per layer from router confidence on supported models (DeepSeek, Qwen, Mistral 5); switching levels reuses the cached ratios instantaneously. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
       "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise, or pick Off (native) to turn off a pack's built-in YaRN.", "YaRN rope scaling"],
@@ -512,8 +508,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     if (factor) return `RoPE: yarn, factor ${factor}, original ${n(r.native)} · up to ${n(r.native * factor)} tokens`;
     return r.method === "yarn" ? `Model default: yarn, factor ${r.factor}, original ${n(r.native)} · up to ${n(r.window)} tokens` : `Model default: no extension · up to ${n(r.window)} tokens`;
   };
-  const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
-  // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
+  const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || /^--no-/.test(flag);
+  // The server may send a flag's whole spelling ("--loop off") or just its value ("8").
   const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script", kv_offload: "--kv-offload" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
@@ -1060,7 +1056,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     return { row, badge: badgeEl, help, ctl, hint, bad };
   }
   // Keys whose bool control is a checkbox, ticked by default, rather than the Default/On/Off segments.
-  const CHECKBOX_KEYS = ["ds41_cooler", "qwen_cooler"];
+  const CHECKBOX_KEYS = [];
   // Keys whose choice control is a horizontal segmented button bar rather than a dropdown.
   const SEGMENTED_KEYS = ["expert_cache_bias"];
   // The page that takes a report of a breaking bug.
@@ -1642,8 +1638,6 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const stateTone = pend || m.state === "loading" ? "info" : m.state === "ready" ? "ok" : m.state === "error" ? "err" : "neutral";
     const lMeta = loopMeta(m);
     const hasVision = (m.input_modalities ?? []).includes("image");
-    const coolerKey = (m.keys ?? []).includes("ds41_cooler") ? "ds41_cooler" : (m.keys ?? []).includes("qwen_cooler") ? "qwen_cooler" : null;
-    const coolerOn = coolerKey ? SM.effectiveBool(m, coolerKey, P.texts, true) : false;
     const loopReady = Boolean(lMeta?.supported && (lMeta.baked_available || lMeta.active));
     const loopOn = Boolean(loopReady && SM.effectiveBool(m, "loop", P.texts, Boolean(lMeta.active)));
     const loopDepthLabel = SM.effectiveRaw(m, "loop_depth", P.texts) || lMeta?.default_depth || lMeta?.trained_passes || lMeta?.depth || "";
@@ -1652,7 +1646,6 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       hasVision ? ["Vision", "info", null] : null,
       streamsExperts(m) ? ["SSD Streaming", "warn", null] : m.streaming ? ["Streaming-capable", "neutral", null] : null,
       loopReady ? [loopOn ? `Looped${loopDepthLabel ? ` · T=${loopDepthLabel}` : ""}` : "Looped-ready", loopOn ? "accent" : "neutral", null] : null,
-      coolerKey ? [coolerOn ? "Sushi Cooler" : "MLX fallback", coolerOn ? "ok" : "warn", null] : null,
     ].filter(Boolean);
     fill(F.caps, JSON.stringify(capsSpec), () => capsSpec.map(([lbl, tone, dot]) => UI.StatusPill.create({ label: lbl, tone, dot }).el));
 

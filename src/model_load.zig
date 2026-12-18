@@ -12,7 +12,7 @@ const prefix_attach = @import("model_load/prefix_attach.zig");
 const cooler_lifecycle = @import("model_load/cooler_lifecycle.zig");
 const warmup_mod = @import("model_load/warmup.zig");
 const settings_resolve = @import("settings_resolve.zig");
-const server_state = @import("server_state.zig");
+const server_state = @import("runtime_state.zig");
 const arch_config = @import("arch/config.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const arch_handle = @import("arch/handle.zig");
@@ -31,19 +31,17 @@ const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_weights = @import("model_weights.zig");
 const chat_mod = @import("chat.zig");
-const metrics_mod = @import("metrics.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
-const catalog_mod = @import("checkpoint_catalog.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const disk_placement = @import("disk_placement.zig");
+const err_name = @import("err_name.zig");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
-const dflash_mod = @import("dflash.zig");
 const arch_state = @import("arch/handle.zig");
 const tp = @import("tp.zig");
 const bills = @import("billing/root.zig");
@@ -56,58 +54,20 @@ const streaming_budget_mod = @import("billing/budget.zig");
 const static_bill = @import("billing/static_bill.zig");
 const slot_admission = @import("slot_admission.zig");
 const scheduler_mod = @import("scheduler.zig");
-const services_mod = @import("scheduler/services.zig");
-const control_plane = @import("scheduler/control_plane.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const Trunk = trunk.Trunk;
 const ModelConfig = model_mod.ModelConfig;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
-const BudgetRevise = control_plane.BudgetRevise;
 const LoadRequest = scheduler_mod.LoadRequest;
 const Scheduler = scheduler_mod.Scheduler;
 const UnloadRequest = scheduler_mod.UnloadRequest;
 const testing = std.testing;
 
-/// Model-load plan executed on the scheduler's inference thread.
-///
-/// Legacy MLX binds GPU streams per thread, and Sushi Cooler owns its execution on the inference
-/// thread as well. CPU-only state (parsed config, tokenizer, chat config) is loaded by the caller
-/// and passed in by reference; weight tensors, Trunk, vision encoder, drafter, JIT compile, and
-/// warmup all run on the inference thread before `init()` returns.
-pub const LoadParams = struct {
-    registry: *ModelRegistry,
-    entry: *LoadedModel,
-    config: *ModelConfig,
-    tok: *Tokenizer,
-    chat_config: *ChatConfig,
-    model_dir: []const u8,
-    catalog: ?*const CheckpointCatalog = null,
-    drafter_dir: []const u8 = "",
-    no_drafter: bool = false,
-    mtp: ?bool = null,
-    mtp_head_kv_quant: bool = false,
-    mtp_depth: u32 = 0,
-    load_vision: bool = false,
-    warmup_eager: bool = true,
-    kv_quant: ?trunk.KVQuantConfig = null,
-    prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
-    prefix_cache_disk_resolver: ?prefix_attach.DiskResolver = null,
-    memory_budget_tenths: u32 = 0,
-    ssd_budget_bytes: u64 = 0,
-    expert_cache_fit_resolver: ?streaming_budget_mod.FitResolver = null,
-    ssm_checkpoint_stride: u32 = 0,
-    ssm_checkpoint_max: u32 = 16,
-    tokenize_cache_entries: u32 = 4,
-    no_initial_load: bool = false,
-    metrics: ?*metrics_mod.Metrics = null,
-    ctx_size: u32 = 0,
-    services: services_mod.Services = .{},
-};
+pub const LoadParams = @import("model_load/params.zig").LoadParams;
 
 // ── Top-level coordinator entrypoints kept for HTTP/bill callers ──
 
@@ -151,12 +111,11 @@ pub fn gateEstimateBytes(bytes_on_disk: ?u64, num_layers: u32, hidden_size: u32)
     return bills_policy.gateEstimateBytes(bytes_on_disk, num_layers, hidden_size);
 }
 
-/// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, MiMo's heads, DeepSeek's DSpark stages?
+/// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, DeepSeek's DSpark stages, HY4's DFly2?
 pub fn packShipsMtpHead(io: std.Io, allocator: std.mem.Allocator, model_type: []const u8, model_dir: []const u8) bool {
     const probe = ModelConfig{ .model_type = model_type };
-    if (arch_config.fact(&probe, "dflash_by_flag")) return model_discovery.readStubMeta(io, allocator, model_dir).has_mtp;
     if (arch_load.shipsHead(io, allocator, &probe, model_dir)) |ships| return ships;
-    return false;
+    return model_discovery.readStubMeta(io, allocator, model_dir).has_mtp;
 }
 
 // ── Startup / load signaling & CPU state ──
@@ -186,19 +145,15 @@ fn startupLoadDelayMs() u64 {
 
 /// Set the load_error_name + flip load_failed. Best-effort dupe; on OOM the
 /// parent still sees `load_failed=true` and surfaces "unknown".
-pub fn recordLoadError(sch: *Scheduler, err_name: []const u8) void {
+pub fn recordLoadError(sch: *Scheduler, name: []const u8) void {
     if (sch.startup.load_error_name) |old| sch.allocator.free(old);
-    sch.startup.load_error_name = sch.allocator.dupe(u8, err_name) catch null;
+    sch.startup.load_error_name = sch.allocator.dupe(u8, name) catch null;
     sch.startup.load_failed.store(true, .release);
 }
 
 /// Pre-loaded CPU state bundle built on a connection thread (file I/O + parse, no GPU) ahead of posting a LoadRequest.
 /// Ownership transfers to the entry on successful load; on failure the caller frees via `freeCpuState`.
-pub const CpuState = struct {
-    config: *ModelConfig,
-    tok: *Tokenizer,
-    chat_config: *ChatConfig,
-};
+pub const CpuState = @import("model_load/params.zig").CpuState;
 
 /// Merges chat-template EOS, `<|endoftext|>`, and non-zero `<pad>` stop IDs from `tok`/`cc` into `config`.
 pub fn mergeTokenizerEos(config: *ModelConfig, tok: *const Tokenizer, cc: *const ChatConfig) void {
@@ -233,6 +188,7 @@ pub const AsyncCpuPreload = struct {
     chat_ready: bool = false,
     worker_done: std.atomic.Value(bool) = .init(false),
     err: ?anyerror = null,
+    err_name: model_registry_mod.FailureName = .{},
     elapsed_ns: u64 = 0,
     thread: ?std.Thread = null,
     committed: bool = false,
@@ -290,11 +246,13 @@ pub const AsyncCpuPreload = struct {
         }
         p.tok.* = tokenizer_mod.loadTokenizer(p.io, p.allocator, p.model_dir) catch |e| {
             p.err = e;
+            p.err_name.set(err_name.format(e));
             return;
         };
         p.tok_ready = true;
         p.chat_config.* = chat_mod.loadChatConfig(p.io, p.allocator, p.model_dir, p.model_type) catch |e| {
             p.err = e;
+            p.err_name.set(err_name.format(e));
             return;
         };
         p.chat_ready = true;
@@ -305,6 +263,11 @@ pub const AsyncCpuPreload = struct {
     pub fn pollEarlyError(p: *const AsyncCpuPreload) ?anyerror {
         if (!p.worker_done.load(.acquire)) return null;
         return p.err;
+    }
+
+    pub fn earlyErrorName(p: *const AsyncCpuPreload) ?[]const u8 {
+        if (!p.worker_done.load(.acquire)) return null;
+        return p.err_name.get();
     }
 
     pub fn join(p: *AsyncCpuPreload) void {
@@ -318,7 +281,12 @@ pub const AsyncCpuPreload = struct {
     /// into `config_a` (and optional trunk copy `config_b`) exactly once.
     pub fn awaitAndMerge(p: *AsyncCpuPreload, config_a: *ModelConfig, config_b: ?*ModelConfig) !void {
         p.join();
-        if (p.err) |e| return e;
+        if (p.err) |e| {
+            if (e == error.EngineFailed) {
+                if (p.err_name.get()) |n| err_name.setLast(n);
+            }
+            return e;
+        }
         if (!p.merged) {
             mergeTokenizerEos(config_a, p.tok, p.chat_config);
             if (config_b) |cb| mergeTokenizerEos(cb, p.tok, p.chat_config);
@@ -400,66 +368,8 @@ pub fn preloadCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
     return .{ .config = config, .tok = tok, .chat_config = cc };
 }
 
-/// Frees the three CPU-state pointers.
-pub fn freeCpuState(allocator: std.mem.Allocator, s: *CpuState) void {
-    s.config.deinit(allocator);
-    allocator.destroy(s.config);
-    s.tok.deinit();
-    allocator.destroy(s.tok);
-    s.chat_config.deinit();
-    allocator.destroy(s.chat_config);
-}
-
-/// The scheduler's borrowed-view seed for a headless boot (`no_initial_load`):
-/// never installed on an entry and never loaded.
-pub fn headlessStubCpuState(allocator: std.mem.Allocator) !CpuState {
-    return stubCpuState(allocator, .{
-        .model_type = "headless",
-        .weight_prefix = "model",
-        .num_hidden_layers = 1,
-        .hidden_size = 1,
-        .head_dim = 1,
-        .num_attention_heads = 1,
-        .num_key_value_heads = 1,
-        .max_position_embeddings = 4096,
-    });
-}
-
-fn stubCpuState(allocator: std.mem.Allocator, config_value: ModelConfig) !CpuState {
-    const config = try allocator.create(ModelConfig);
-    errdefer allocator.destroy(config);
-    config.* = config_value;
-
-    const tok = try allocator.create(Tokenizer);
-    errdefer allocator.destroy(tok);
-    var byte_map: [256]u21 = undefined;
-    for (0..256) |b| byte_map[b] = @intCast(b);
-    tok.* = .{
-        .vocab = std.StringHashMap(u32).init(allocator),
-        .id_to_token = std.AutoHashMap(u32, []const u8).init(allocator),
-        .merge_ranks = @TypeOf(tok.merge_ranks).init(allocator),
-        .allocator = allocator,
-        .special_tokens = std.StringHashMap(u32).init(allocator),
-        .byte_to_unicode = byte_map,
-        .unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator),
-        .bos_id = null,
-        .eos_id = null,
-        .parsed_json = null,
-    };
-    errdefer tok.deinit();
-
-    const cc = try allocator.create(ChatConfig);
-    errdefer allocator.destroy(cc);
-    cc.* = .{
-        .chat_template = try allocator.dupe(u8, ""),
-        .bos_token = null,
-        .eos_token = null,
-        .add_bos_token = false,
-        .allocator = allocator,
-    };
-
-    return .{ .config = config, .tok = tok, .chat_config = cc };
-}
+pub const freeCpuState = @import("model_load/params.zig").freeCpuState;
+pub const headlessStubCpuState = @import("model_load/params.zig").headlessStubCpuState;
 
 // ── Inference-thread load orchestration ──
 
@@ -514,7 +424,7 @@ fn failExpertCacheRefusal(
 }
 
 fn warnLiveKvOffload(config: *const ModelConfig) void {
-    if (config.kv_offload_active and server_state.kv_offload_flag != .on)
+    if (config.kv_offload_active and server_state.shared().kv_offload_flag != .on)
         log.warnYellow("warning: SSD KV offload is an experimental feature");
 }
 
@@ -525,7 +435,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     defer generate_mod.logMlxCalls();
     const had_error_at_start = mlx.errorPending();
     try model_mod.archGate(params.config);
-    params.config.adaptive_tp = @import("server_state.zig").adaptive_tp;
+    params.config.adaptive_tp = @import("runtime_state.zig").shared().adaptive_tp;
     _ = try params.config.tpSlicePlan();
     _ = try tp.validateConfig(.{
         .rank = params.config.tp.rank,
@@ -558,7 +468,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var streaming_resident_bytes: ?u64 = null;
     var settle_budget: bills_machine.SettleBudget = .{};
     var launch_buf: [384]u8 = undefined;
-    if (settings.launchRefusal(&launch_buf, params.config, params.kv_quant, sch.ctx_size_flag, Trunk.mtp_head_kv_quant_flag)) |r| {
+    if (settings.launchRefusal(&launch_buf, params.config, params.kv_quant, sch.ctx_size_flag, Trunk.mtpHeadKvQuantFlag().*)) |r| {
         log.err("{s}\n", .{r.line});
         return r.err;
     }
@@ -636,8 +546,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             .budget = streaming_budget,
             .mtp_flag = params.mtp,
             .load_vision = load_vision,
-            .no_drafter = params.no_drafter,
-            .drafter_dir = params.drafter_dir,
             .settle_budget = &settle_budget,
             .cedable_bytes = sch.registry.cedableLedgerBytes(params.entry.id),
             .refusal_buf = &refusal_buf,
@@ -692,26 +600,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     if (params.config.has_vision) {
         var line_buf: [256]u8 = undefined;
         log.info("{s}\n", .{streaming_budget_mod.visionLoadLine(&line_buf, vision_choice, streamed, vision_cost)});
-    } else if (model_settings.vision_flag == true) log.warn("[vision] --vision ignored: this checkpoint has no vision tower\n", .{});
-
-    const drafter = streaming.LoadDrafterDir.resolve(sch.io, sch.allocator, params.config, params.no_drafter or try arch_load.drafterOff(params.config, params.drafter_dir), params.drafter_dir, params.model_dir);
-    defer drafter.deinit(sch.allocator);
-    var drafter_dir = drafter.dir;
-    var prepared_drafter_path: ?[]u8 = null;
-    defer if (prepared_drafter_path) |path| sch.allocator.free(path);
-    if (drafter.owned != null) log.info("[dflash] auto-detected assistant: {s}\n", .{drafter_dir});
-    if (dflash_mod.drafterDepthExplicit() and drafter_dir.len == 0) log.warn("[dflash] --drafter-min-depth/--drafter-max-depth ignored: no drafter is loaded for this model\n", .{});
-    if (drafter_dir.len > 0 and !streamed and (model_weights.usesSushiQuantMemoryBill(params.config) or arch_config.fact(params.config, "dflash_by_flag"))) {
-        const assistant_bytes = try streaming.sushiAssistantLoadBytes(sch.io, sch.allocator, drafter_dir);
-        streaming_resident_bytes = (streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir)) +| assistant_bytes;
-    }
-    try arch_load.drafterChosen(sch.io, sch.allocator, params.config, drafter_dir, params.no_drafter, settings.mtpChoiceFor(params.mtp, params.config).on);
-    if (blk: {
-        const catalog = load_clock.beginCatalog();
-        defer catalog.end();
-        break :blk try arch_load.stageDrafter(sch.io, sch.allocator, params.config, params.model_dir, drafter_dir, params.no_drafter);
-    }) |assistant_bytes|
-        streaming_resident_bytes = streaming_resident_bytes.? +| assistant_bytes;
+    } else if (model_settings.shared().vision_flag == true) log.warn("[vision] --vision ignored: this checkpoint has no vision tower\n", .{});
 
     params.config.keeps_tower = load_vision and params.config.has_vision;
 
@@ -798,11 +687,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 refusal.knob = .{ .ssd_budget = .{ .gb = budget >> 30, .fits_gb = streaming_budget_mod.streamedBudgetThatFits(budget, 0, streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings }), .from_flag = streaming_budget.origin == .flag } };
             }
             if (!params.config.expert_streaming and params.config.supportsExpertStreaming()) {
-                const assistant = try streaming.streamedAssistantBytes(sch.io, sch.allocator, params.config, params.no_drafter, params.drafter_dir, params.model_dir);
                 const pack_res = if (load_catalog) |c|
-                    streaming.inspectStreamingPackFromCatalog(sch.io, sch.allocator, c, params.config, assistant)
+                    streaming.inspectStreamingPackFromCatalog(sch.io, sch.allocator, c, params.config, 0)
                 else
-                    streaming.inspectStreamingPack(sch.io, sch.allocator, params.config, params.model_dir, assistant);
+                    streaming.inspectStreamingPack(sch.io, sch.allocator, params.config, params.model_dir, 0);
                 if (pack_res) |pack| {
                     refusal.stream_fits_tenths = streaming_budget_mod.memoryBudgetThatFits(bills_refusal.memory_budget_max_tenths + 1, &pack, load_vision, 0, mtp_on, ref_readings);
                 } else |_| {}
@@ -853,16 +741,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         var line_buf: [384]u8 = undefined;
         const line = bills_refusal.kvOffloadDiskLine(&line_buf, ssd_bill, offload_dir, auto_capped_to);
         if (line.len > 0) log.info("[kv-offload] {s}\n", .{line});
-    }
-
-    if (try arch_load.prepareDrafter(sch.io, sch.allocator, params.config, params.model_dir, drafter_dir, streaming_resident_bytes)) |prepared| {
-        prepared_drafter_path = prepared.path;
-        streaming_resident_bytes = prepared.resident_bytes;
-        drafter_dir = prepared.path;
-    }
-
-    if (params.drafter_dir.len > 0) {
-        txn.drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
     }
 
     if (@TypeOf(params) == LoadParams) {
@@ -919,7 +797,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var rows_buf: [320]u8 = undefined;
     if (arch_sched.coolerRowsLine(&rows_buf, params.config)) |line| log.info("{s}\n", .{line});
     if (chat_mod.templateTakesPreserveThinking(params.chat_config)) {
-        const keep = settings_resolve.resolve(bool, model_settings.preserve_thinking_flag, params.config.overrides.preserve_thinking, model_settings.default_preserve_thinking);
+        const keep = settings_resolve.resolve(bool, model_settings.shared().preserve_thinking_flag, params.config.overrides.preserve_thinking, model_settings.default_preserve_thinking);
         log.info("[chat] preserve_thinking {s} ({s})\n", .{ if (keep.value) "on" else "off", settings_resolve.sourceLabel(keep.source, "--preserve-thinking") });
     }
     try weights_mod.applyRuntimeSetup(.{
@@ -937,7 +815,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     txn.vision_ptr = try weights_mod.loadVisionEncoder(sch.allocator, params.config, xfm_ptr, weights_ptr, load_vision);
     weights_mod.restoreRoundCostTable(sch.allocator, sch.io, params.config, params.model_dir, xfm_ptr);
     sch.drafter_block_size = 0;
-    txn.dflash_ptr = try weights_mod.loadAndBindDflash(sch.io, sch.allocator, params.config, xfm_ptr, drafter_dir, kv_quant_config, params.tok, &sch.drafter_block_size);
 
     const mtp_cost_surface: spec_kind.MtpCostSurface = .generic;
     txn.aux_head = arch_load.loadHead(sch.io, sch.allocator, params.model_dir, params.config, xfm_ptr, mtp_enabled);
@@ -972,7 +849,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const local_chunk = xfm_ptr.config.static_prefill_chunk;
         const synced_chunk = try tp.minU32(local_chunk);
         if (synced_chunk > 0 and synced_chunk != local_chunk) {
-            log.info("[tp] synchronized static_prefill_chunk {d} -> {d} across {d} ranks\n", .{ local_chunk, synced_chunk, tp.size });
+            log.info("[tp] synchronized static_prefill_chunk {d} -> {d} across {d} ranks\n", .{ local_chunk, synced_chunk, tp.shared().size });
             applySyncedPrefillChunk(params.config, &xfm_ptr.config, synced_chunk);
             try arch_cooler.planLoad(xfm_ptr);
         }
@@ -993,10 +870,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         try weights_mod.settleWiredPin();
         weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
         load_clock.wiredDone(wired_t0);
-    }
-
-    if (txn.drafter_path_owned.len == 0 and drafter_dir.len > 0 and txn.dflash_ptr != null) {
-        txn.drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
     }
 
     const entry = params.entry;
@@ -1056,7 +929,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.end();
     {
         var line_buf: [512]u8 = undefined;
-        log.info("{s}\n", .{load_clock.line(&line_buf, &load_clock.load)});
+        log.info("{s}\n", .{load_clock.line(&line_buf, &load_clock.shared().load)});
     }
 }
 
@@ -1065,7 +938,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 /// Attaches active adaptive ablation profiles to `xfm_ptr` and, on startup loads (`verify_tp`),
 /// verifies profile-registry fingerprint parity across all TP ranks before committing residency.
 pub fn attachLoadedProfiles(xfm_ptr: *Trunk, verify_tp: bool) !void {
-    const profiles = @import("adaptive_config.zig").active_profiles.load(.acquire);
+    const profiles = @import("adaptive_config.zig").activeProfiles().load(.acquire);
     arch_handle.attachProfiles(xfm_ptr, profiles);
     if (!verify_tp) return;
     if (!tp.configured() or tp.isLost()) return;
@@ -1109,7 +982,7 @@ fn retire(entry: *LoadedModel, why: []const u8) void {
     const on_mlx = !arch_handle.onEngine(entry.handle, entry.config);
     scheduler_mod.flushLiveState(entry, why);
     if (std.mem.eql(u8, why, "unload") or std.mem.eql(u8, why, "evict")) {
-        if (@import("adaptive_serving.zig").current) |rt| rt.parkExportsForUnload(entry);
+        if (@import("adaptive_serving.zig").currentPtr().*) |rt| rt.parkExportsForUnload(entry);
     }
     entry.unloadResident();
     if (entry.config) |c| arch_serve.unloadModel(c);
@@ -1177,15 +1050,17 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         req.entry.id,
         @as(f64, @floatFromInt(req.entry.bytes_resident)) / 1_073_741_824.0,
     });
-    if (@import("adaptive_serving.zig").current) |rt| rt.onModelReady(req.entry);
+    if (@import("adaptive_serving.zig").currentPtr().*) |rt| rt.onModelReady(req.entry);
     _ = mlx.applyWiredPolicy();
     finishLoadRequest(sch, req, .ok);
     return true;
 }
 
 fn failLoadRequest(sch: *Scheduler, req: *LoadRequest, err: anyerror, had_error: bool) void {
-    log.err("[registry] load failed for model id={s}: {s}\n", .{ req.entry.id, @errorName(err) });
+    const ename = err_name.format(err);
+    log.err("[registry] load failed for model id={s}: {s}\n", .{ req.entry.id, ename });
     mlx.dropLatchedErrorUnless(had_error);
+    req.failed_name.set(ename);
     finishLoadRequest(sch, req, .{ .failed = err });
 }
 
@@ -1234,7 +1109,7 @@ fn waitForUnwire(io: std.Io, wired_before: u64, freed: u64) void {
     if (wired_before == 0 or freed == 0) return;
     var waited_ms: u32 = 0;
     const deadline = unwireDeadline(freed);
-    while (!server_state.shutdown_requested.load(.acquire)) : (waited_ms += 50) {
+    while (!server_state.shared().shutdown_requested.load(.acquire)) : (waited_ms += 50) {
         const now = status.getWiredMemBytes();
         if (settings.unwireSettled(wired_before, now, freed)) break;
         if (waited_ms >= deadline) {
@@ -1276,8 +1151,8 @@ test "waitForUnwire returns at once when shutdown_requested is set" {
     const prev_max = unwire_wait_max_ms;
     unwire_wait_max_ms = 500;
     defer unwire_wait_max_ms = prev_max;
-    const prev_shutdown = server_state.shutdown_requested.swap(true, .acq_rel);
-    defer server_state.shutdown_requested.store(prev_shutdown, .release);
+    const prev_shutdown = server_state.shared().shutdown_requested.swap(true, .acq_rel);
+    defer server_state.shared().shutdown_requested.store(prev_shutdown, .release);
     unwire_polls_for_test.store(0, .release);
     const tio = std.Io.Threaded.global_single_threaded.io();
     waitForUnwire(tio, 1, 10 << 30);
@@ -1299,7 +1174,7 @@ test "preloadCpuState refuses an unsupported checkpoint format by name" {
 
 test "preloadCpuState frees the parsed config when the tokenizer then fails to read" {
     const io = std.testing.io;
-    if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+    if (@import("arch/meta.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
@@ -1382,7 +1257,7 @@ test "applySyncedPrefillChunk updates both load config and trunk config includin
 
 test "L6 differential parity: AsyncCpuPreload produces identical CpuState and EOS merge as preloadCpuState and cleans up on error" {
     const io = std.testing.io;
-    if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+    if (@import("arch/meta.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1486,7 +1361,7 @@ test "Cooler eviction commits even when unhealthy and recovers a stalled queue b
 test "Cooler eviction drains retired mappings and the free pool during a JobTurn" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
-    const cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+    const cfg: ModelConfig = .{ .model_type = "step5_vl" };
     if (!arch_handle.onEngine(null, &cfg)) return error.SkipZigTest;
     const enabled = mlx.engine.enabled;
     defer @import("test_support.zig").restoreEngine(enabled);
@@ -1529,16 +1404,16 @@ test "live KV offload warns only for active loads without the launch flag" {
     const level = log.getLevel();
     defer log.setLevel(level);
     log.setLevel(.warn);
-    const flag = server_state.kv_offload_flag;
-    defer server_state.kv_offload_flag = flag;
-    server_state.kv_offload_flag = null;
+    const flag = server_state.shared().kv_offload_flag;
+    defer server_state.shared().kv_offload_flag = flag;
+    server_state.shared().kv_offload_flag = null;
     var config = ModelConfig{};
     warnLiveKvOffload(&config);
     config.kv_offload_active = true;
-    server_state.kv_offload_flag = .on;
+    server_state.shared().kv_offload_flag = .on;
     warnLiveKvOffload(&config);
     try testing.expectEqual(0, (try tmp.dir.statFile(testing.io, "offload.log", .{})).size);
-    server_state.kv_offload_flag = null;
+    server_state.shared().kv_offload_flag = null;
     warnLiveKvOffload(&config);
     const lines = try tmp.dir.readFileAlloc(testing.io, "offload.log", testing.allocator, .limited(4096));
     defer testing.allocator.free(lines);

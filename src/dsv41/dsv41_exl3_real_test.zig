@@ -36,7 +36,7 @@ const Shard = struct {
     fn open(alloc: std.mem.Allocator, dir: []const u8, kind: []const u8, layer: usize) !Shard {
         const path = try std.fmt.allocPrint(alloc, "{s}/model-{s}-{d:0>2}.safetensors", .{ dir, kind, layer });
         defer alloc.free(path);
-        const cpu = mlx.mlx_default_cpu_stream_new();
+        const cpu = mlx.engine.stream();
         defer _ = mlx.mlx_stream_free(cpu);
         return .{ .loaded = try safetensors.loadFile(alloc, std.testing.io, path, cpu) };
     }

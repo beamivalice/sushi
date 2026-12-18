@@ -112,7 +112,7 @@ fn qwen4MixedPackMatches(w: mlx.mlx_array, s: mlx.mlx_array, b: mlx.mlx_array, l
 }
 
 test "Qwen4 mixed pack matcher pins actual quantization geometry" {
-    const stream = mlx.mlx_default_cpu_stream_new();
+    const stream = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(stream);
     for ([_]u32{ 4, 8 }) |bits| for ([_]bool{ false, true }) |stacked| {
         const words: c_int = @intCast(bits * 2);
@@ -168,9 +168,9 @@ test "Qwen4 mixed MTP profile validates the live checkpoint (QWEN4_TEST_MODEL)" 
     model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
-    const old_kv_flag = Trunk.mtp_head_kv_quant_flag;
-    defer Trunk.mtp_head_kv_quant_flag = old_kv_flag;
-    Trunk.mtp_head_kv_quant_flag = true;
+    const old_kv_flag = Trunk.mtpHeadKvQuantFlag().*;
+    defer Trunk.mtpHeadKvQuantFlag().* = old_kv_flag;
+    Trunk.mtpHeadKvQuantFlag().* = true;
     try xfm.cache.reinit(config.num_hidden_layers, trunk_mod.KVQuantConfig.affine(8));
     try arch_state.applyHeadKvQuant(&xfm, trunk_mod.KVQuantConfig.affine(8));
     // The mixed surface's costs were measured on the served geometry over the 8-bit group-64 trunk; any other pack
@@ -283,7 +283,7 @@ pub fn scaleSurfaceForLoop(surface: MtpCostSurface, base_layers: u32, loop_visit
 fn activeLoopVisits(target: *const Trunk) u32 {
     const base = target.config.num_hidden_layers;
     if (base == 0) return 0;
-    if (target.arch_state.qwen4.loop) |lp| {
+    if (qwen4_state.ofConst(target).loop) |lp| {
         return if (lp.isActive()) @intCast(qwen4_loop.visits(lp.meta, base, lp.depth)) else base;
     }
     const lc = target.config.loop;
@@ -623,7 +623,7 @@ test "qwen4 STQ MTP cost surface covers NAX and non-NAX, reranked and unreranked
         }) |spec| {
             var xfm: Trunk = undefined;
             xfm.arch_state = .{};
-            xfm.arch_state.qwen4.mtp = mtp_stub;
+            qwen4_state.of(&xfm).mtp = mtp_stub;
             xfm.s = s;
             xfm.config = .{
                 .model_type = spec.mt,
@@ -667,7 +667,7 @@ test "qwen4 loop-aware cost prior scales draft and sync by base_layers / loop_vi
         };
         var xfm: Trunk = undefined;
         xfm.arch_state = .{};
-        xfm.arch_state.qwen4.mtp = mtp_stub;
+        qwen4_state.of(&xfm).mtp = mtp_stub;
         xfm.s = s;
         xfm.config = .{
             .model_type = "qwen4_exp",
@@ -689,10 +689,10 @@ test "qwen4 loop-aware cost prior scales draft and sync by base_layers / loop_vi
         // Runtime loop disabled (`depth = 1`) must override `config.loop` and remain a 100% no-op.
         var inactive_lp: @import("qwen4_loop_rt.zig").LoopRuntime = undefined;
         inactive_lp.depth = 1;
-        xfm.arch_state.qwen4.loop = &inactive_lp;
+        qwen4_state.of(&xfm).loop = &inactive_lp;
         try testing.expectEqual(@as(u32, 48), activeLoopVisits(&xfm));
         try testing.expectEqual(base, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8)));
-        xfm.arch_state.qwen4.loop = null;
+        qwen4_state.of(&xfm).loop = null;
 
         // `base_layers == 0` / `loop == null` + `config.loop.active == false` are 100% no-op.
         xfm.config.loop.active = false;

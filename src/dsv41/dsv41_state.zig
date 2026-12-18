@@ -2,7 +2,6 @@
 //! requests, and the streams its routed experts come through. They live in `Trunk.arch_state.dsv41` (`arch/arch_state.zig`).
 const std = @import("std");
 const trunk = @import("../trunk.zig");
-const arch_state = @import("../arch/handle.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_stream = @import("dsv41_stream.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
@@ -81,29 +80,48 @@ pub const Ctx = struct {
     request: ?*dsv41_model.Request = null,
 };
 
-/// The slot request a forward context carries; null when it carries none or the build has no dsv41.
+const empty_state: State = .{};
+const empty_ctx: Ctx = .{};
+
+pub fn of(t: *Trunk) *State {
+    return t.arch_state.ensure(.dsv41, State);
+}
+
+pub fn ofConst(t: *const Trunk) *const State {
+    return t.arch_state.get(State) orelse &empty_state;
+}
+
+pub fn ctxOf(c: *trunk.ForwardCtx) *Ctx {
+    return c.arch_ctx.ensure(.dsv41, Ctx);
+}
+
+pub fn ctxOfConst(c: *const trunk.ForwardCtx) *const Ctx {
+    return c.arch_ctx.get(Ctx) orelse &empty_ctx;
+}
+
+/// The slot request a forward context carries; null when it carries none.
 pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*dsv41_model.Request {
-    return if (comptime @hasField(arch_state.Ctx, "dsv41")) ctx.arch_ctx.dsv41.request else null;
+    return if (ctx.arch_ctx.get(Ctx)) |c| c.request else null;
 }
 
-/// DeepSeek's state on `t`; null in a build without dsv41.
+/// DeepSeek's state on `t`.
 pub fn stateOf(t: *Trunk) ?*State {
-    return if (comptime @hasField(arch_state.State, "dsv41")) &t.arch_state.dsv41 else null;
+    return of(t);
 }
 
-/// DeepSeek's native model on `t`: null when the model is not DeepSeek or the build has no dsv41.
+/// DeepSeek's native model on `t`: null when the model is not DeepSeek.
 pub fn modelOf(t: *const Trunk) ?*dsv41_model.Model {
-    return if (comptime @hasField(arch_state.State, "dsv41")) t.arch_state.dsv41.model else null;
+    return if (t.arch_state.get(State)) |s| s.model else null;
 }
 
-/// The mxfp4 expert stream on `t`; null on an STQ pack, a non-DeepSeek model or a build without dsv41.
+/// The mxfp4 expert stream on `t`; null on an STQ pack or a non-DeepSeek model.
 pub fn expertsOf(t: *const Trunk) ?*dsv41_stream.Stream {
-    return if (comptime @hasField(arch_state.State, "dsv41")) t.arch_state.dsv41.experts else null;
+    return if (t.arch_state.get(State)) |s| s.experts else null;
 }
 
-/// The STQ expert stream on `t`; null on an mxfp4 pack, a non-DeepSeek model or a build without dsv41.
+/// The STQ expert stream on `t`; null on an mxfp4 pack or a non-DeepSeek model.
 pub fn stqExpertsOf(t: *const Trunk) ?*dsv41_stream.StqStream {
-    return if (comptime @hasField(arch_state.State, "dsv41")) t.arch_state.dsv41.stq_experts else null;
+    return if (t.arch_state.get(State)) |s| s.stq_experts else null;
 }
 
 test "DeepSeek state: an empty state releases and resets as a no-op, twice" {

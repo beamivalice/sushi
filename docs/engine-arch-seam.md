@@ -14,7 +14,7 @@ without it. An arch added later joins the list in the landing that adds it.
   `// arch:<name>`. Test roots (`src/tests_host.zig`, `src/tests_cooler.zig`, `src/tests_prefix_cache.zig`) also hold
   `// arch:<name>` lines stripped by `tests/test_arch_drop.sh`; `build.zig` lists the arch folders in `test_domains`,
   `test_dirs`, `TestModel`, and explicit `AloneTest` / `TestRef` entries; and `src/tests_server.zig` and
-  `src/tests_encoder_host.zig` import `dsv41/...` and `hy4flash/...` test helpers directly.
+  `src/tests_bento_host.zig` import `dsv41/...` and `hy4flash/...` test helpers directly.
 - `src/<arch>/arch.zig` is the arch's only public face. It declares `model_types`, `Config`, `Model`, the operations
   the dispatch files call (`init`, `deinit`, `resetCache`, `warmup`, `forward`, ...), the slot `bill` (its
   `<arch>_bill.zig`), the slot `sched` (its `<arch>_sched.zig`), and the slots `packs` and `flags`.
@@ -324,7 +324,7 @@ A drop is one commit that removes:
   never names an arch's own types: one that does belongs in `src/<arch>/`;
 - what `build.zig` still names for the arch (`test_domains`, `test_dirs`, `TestModel`, and any `AloneTest`/`TestRef`
   entries), its `// arch:<name>` lines in `src/tests_host.zig`, `src/tests_cooler.zig`, and `src/tests_prefix_cache.zig`
-  (plus its `src/tests_<arch>.zig` root and any direct test imports in `src/tests_server.zig` / `src/tests_encoder_host.zig`);
+  (plus its `src/tests_<arch>.zig` root and any direct test imports in `src/tests_server.zig` / `src/tests_bento_host.zig`);
 - its sections of `src/fixtures/model-configs/parsed.pins`: the pins test skips a case whose arch is not built, so they
   stay behind as dead entries;
 - `tests/<arch>/`, its rows in `tests/AGENTS.md`, its pack-tier env in [testsuite](testsuite.md);

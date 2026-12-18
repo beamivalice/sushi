@@ -17,7 +17,7 @@ const model_mod = @import("model.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
 const responses_mod = @import("responses.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const generation_stream = @import("generation_stream.zig");
@@ -37,6 +37,7 @@ const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
 const server_state = @import("server_state.zig");
 const expectError = @import("test_expect.zig").expectError;
+const runtime_state = @import("runtime_state.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
 const Conn = http_conn.Conn;
@@ -653,6 +654,15 @@ const ResponsesPrompt = struct {
     }
 };
 
+fn responsesMediaRefusal(pi: *const responses_mod.ParsedInput) ?request_media.MediaFault {
+    if (pi.n_images > chat_mod.MAX_REQUEST_IMAGES) return request_media.imageCountFault(pi.n_images);
+    const f = pi.media_fault orelse return null;
+    return switch (f.kind) {
+        .undecodable_image => request_media.imageDecodeFault(.{ .list = "input", .index = f.item }, f.reason),
+        .unsupported_audio => request_media.MediaFault.init(false, "input[{d}]: input_audio is not supported by this model", .{f.item}),
+    };
+}
+
 fn prepareResponsesPrompt(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -694,7 +704,7 @@ fn prepareResponsesPrompt(
     out.pi_init = true;
     chat_mod.orderMessages(config.model_type, out.pi.messages.items);
 
-    if (request_media.responsesMediaRefusal(&out.pi)) |fault| {
+    if (responsesMediaRefusal(&out.pi)) |fault| {
         log.warn("POST /v1/responses -> 400 ({s})\n", .{fault.text()});
         try http_conn.sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
         return false;
@@ -721,7 +731,7 @@ fn prepareResponsesPrompt(
     // Format chat template. Responses sees the same tokenize LRU as chat/messages
     // because they hash the same canonical (messages, tools, flags) tuple.
     var tokenize_sw = Stopwatch.init(stream.io);
-    out.render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    out.render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.shared().preserve_thinking_flag, config.overrides.preserve_thinking);
     try request_ingress.renderPromptWithSchema(allocator, stream.io, .{
         .lm = lm,
         .tok = tok,
@@ -3101,7 +3111,6 @@ fn initResponsesTestModel(
     lm.chat_config = chat_cfg;
     lm.handle = null;
     lm.vision_encoder = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -4853,7 +4862,7 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
 
     while (true) {
         if (stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
-        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+        if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
         const msg = try ws_conn.readMessage(allocator);
         defer allocator.free(msg.payload);
 
@@ -5355,7 +5364,6 @@ test "M-56: handleResponses returns 400 when tool_choice forces a tool with no t
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -5540,7 +5548,6 @@ test "WS /v1/responses exits immediately with code=null and zero follow-up write
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.vision_encoder = null;
-    lm.dflash = null;
     lm.drafter_path = "";
     lm.drafter_block_size = 0;
     lm.mtp = null;

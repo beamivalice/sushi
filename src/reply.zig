@@ -1727,10 +1727,10 @@ const settle_work_per_byte = 140;
 /// The reading work of one `settle` of `text`: every byte a reading search covered (`reply_tags.work`).
 fn settleWork(allocator: std.mem.Allocator, text: []const u8, finish: []const u8) !usize {
     const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = test_tools, .allow_parallel = true, .dialect = null, .opens_think = false };
-    const before = reply_tags.work;
+    const before = reply_tags.workPtr().*;
     const s = try settle(allocator, .{ .text = text, .source = .whole, .finish_reason = finish, .finish_details = null }, ask);
     defer s.deinit(allocator);
-    return reply_tags.work - before;
+    return reply_tags.workPtr().* - before;
 }
 
 test "r173-f-settle-linear: settling k whole calls and a think tag reads the text a bounded number of times, however many calls" {

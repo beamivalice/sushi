@@ -8,6 +8,39 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const expectError = @import("test_expect.zig").expectError;
+const shared_cell = @import("shared_cell.zig");
+
+/// Rebinds `io` onto this compile unit's own `std.Io.Threaded` vtable when `-Dunits=true`.
+///
+/// Under `-Dunits`, every `.o` unit assigns its own `u16` error IDs to `anyerror` values, and a
+/// `std.Io` vtable returns the error numbers of the unit that built it. Calling `local(io)` at
+/// cross-unit entrypoints (including inside `host.o`, which has no `sushi_unit` decl) guarantees
+/// I/O errors (`FileNotFound`, `NotDir`, etc.) match this unit's error table.
+pub inline fn local(io: std.Io) std.Io {
+    return localIf(comptime unitsEnabled(), io);
+}
+
+/// Conditional `rebindThreaded(io)` gated on a comptime `enabled` flag. Used by `local(io)` and
+/// directly tested so unit tests exercise the `units_enabled == true` rebinding path.
+pub inline fn localIf(comptime enabled: bool, io: std.Io) std.Io {
+    if (comptime !enabled) return io;
+    return rebindThreaded(io);
+}
+
+/// True when the active root is compiled under `-Dunits=true` (non-test).
+pub fn unitsEnabled() bool {
+    const root = @import("root");
+    if (@hasDecl(root, "unit_split")) return root.unit_split.units_enabled;
+    return @hasDecl(root, "sushi_unit");
+}
+
+/// Unconditionally rebinds a `std.Io.Threaded`-backed `std.Io` onto this compile unit's vtable.
+/// Used by `local(io)` inside consumer units and directly by unit tests.
+pub inline fn rebindThreaded(io: std.Io) std.Io {
+    const userdata = io.userdata orelse return io;
+    const t: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+    return t.io();
+}
 
 extern "c" fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) c_int;
 const QOS_CLASS_BACKGROUND: u32 = 0x09;
@@ -98,14 +131,14 @@ pub fn nextCompletionId(counter: *std.atomic.Value(i64), now_ms: i64) i64 {
     }
 }
 
-var call_id_seq = std.atomic.Value(u64).init(0);
+pub const call_id_seq_cell = shared_cell.Shared(std.atomic.Value(u64), "io_util_call_id_seq", .init(0));
 
 /// A tool call's id, `<prefix>_<16 random hex digits>_<per-process count>`: unique across the requests running
 /// together, and across restarts, where a clock tick (the id's old part) repeats. The one maker of every surface's call id.
 pub fn callId(io: std.Io, allocator: std.mem.Allocator, prefix: []const u8) std.mem.Allocator.Error![]u8 {
     var random: [8]u8 = undefined;
     io.random(&random);
-    const seq = call_id_seq.fetchAdd(1, .monotonic);
+    const seq = call_id_seq_cell.get().fetchAdd(1, .monotonic);
     return std.fmt.allocPrint(allocator, "{s}_{x:0>16}_{x}", .{ prefix, std.mem.readInt(u64, &random, .little), seq });
 }
 
@@ -284,4 +317,40 @@ test "fastCopy matches @memcpy across unaligned sizes 0..515" {
         try std.testing.expectEqual(@as(u8, 0xAA), dst_buf[0]);
         try std.testing.expectEqual(@as(u8, 0xAA), dst_buf[1 + n]);
     }
+}
+
+test "io_util.local and rebindThreaded preserve Threaded Io functionality and error table" {
+    const io = std.testing.io;
+    const rebound_local = local(io);
+    const rebound_explicit = rebindThreaded(io);
+
+    // Same backing Threaded userdata, valid local vtable.
+    try std.testing.expectEqual(io.userdata, rebound_local.userdata);
+    try std.testing.expectEqual(io.userdata, rebound_explicit.userdata);
+    try std.testing.expectEqual(io.vtable, rebound_explicit.vtable);
+
+    // Clocks and filesystem error semantics work through the rebound Io.
+    try std.testing.expect(nowMsMonotonic(rebound_explicit) >= 0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(rebound_explicit, "definitely_missing_file", .{}));
+
+    // Also works on global_single_threaded.
+    const g_io = std.Io.Threaded.global_single_threaded.io();
+    const g_rebound = rebindThreaded(g_io);
+    try std.testing.expectEqual(g_io.userdata, g_rebound.userdata);
+    try std.testing.expect(nowMsMonotonic(g_rebound) >= 0);
+
+    // Simulate a foreign `.o` unit's `std.Io` vtable backed by a real `std.Io.Threaded` userdata:
+    // `localIf(true, ...)` MUST rebind onto this unit's vtable, while `localIf(false, ...)` leaves it untouched.
+    var foreign_vtable: std.Io.VTable = io.vtable.*;
+    const foreign_io: std.Io = .{ .userdata = io.userdata, .vtable = &foreign_vtable };
+    try std.testing.expect(foreign_io.vtable != io.vtable);
+    const not_rebound = localIf(false, foreign_io);
+    try std.testing.expectEqual(@as(*const std.Io.VTable, &foreign_vtable), not_rebound.vtable);
+    const rebound_units = localIf(true, foreign_io);
+    try std.testing.expectEqual(io.userdata, rebound_units.userdata);
+    try std.testing.expectEqual(io.vtable, rebound_units.vtable);
+    try std.testing.expect(rebound_units.vtable != &foreign_vtable);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(rebound_units, "definitely_missing_file", .{}));
 }

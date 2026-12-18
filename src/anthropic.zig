@@ -16,7 +16,7 @@ const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
 const responses_mod = @import("responses.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
@@ -770,7 +770,7 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
     // sent as text), is refused by name as on the chat route.
     p.continue_final = chat_mod.continuationRequested(messages.items);
     var tokenize_sw = Stopwatch.init(stream.io);
-    const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.shared().preserve_thinking_flag, config.overrides.preserve_thinking);
     request_ingress.renderPromptWithSchema(allocator, stream.io, .{
         .lm = lm,
         .tok = tok,
@@ -1682,7 +1682,6 @@ test "Anthropic usage uses post-respell prompt_tokens so input_tokens does not c
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1794,7 +1793,6 @@ pub const CountTokensFixture = struct {
         f.lm.chat_config = &f.chat_cfg;
         f.lm.handle = null;
         f.lm.vision_encoder = null;
-        f.lm.dflash = null;
         f.lm.mtp = null;
         f.lm.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(a, 4);
     }
@@ -2450,7 +2448,6 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -2598,7 +2595,6 @@ test "anthropic stream flushes unstreamed preamble before tool_use blocks (Bug #
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -2770,7 +2766,6 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3009,7 +3004,6 @@ test "anthropic stream emits zero empty thinking blocks on pre-delta budget exha
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3135,7 +3129,6 @@ test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3271,7 +3264,6 @@ test "M-56: handleAnthropicMessages returns 400 when tool_choice forces a tool w
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3325,7 +3317,6 @@ test "R3A-06: handleAnthropicMessages checkMtpAllowed returns Anthropic error en
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;

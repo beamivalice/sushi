@@ -50,43 +50,11 @@ const trunk = @import("trunk.zig");
 const Trunk = trunk.Trunk;
 const trunk_kernels = @import("trunk_kernels.zig");
 
-/// Compile GELU activation for kernel fusion.
-/// Fuses 8 separate ops into 1 GPU kernel, matching mlx-lm's @mx.compile behavior.
-pub fn compileGelu(self: *Trunk) void {
-    const raw_closure = mlx.mlx_closure_new_func_payload(
-        &geluClosureCallback,
-        @ptrCast(self),
-        null,
-    );
-    var compiled = mlx.mlx_closure{ .ctx = null };
-    const rc = mlx.mlx_compile(&compiled, raw_closure, true); // shapeless=true
-    _ = mlx.mlx_closure_free(raw_closure);
-    if (rc == 0 and compiled.ctx != null) {
-        self.closures.gelu = compiled;
-        log.info("GELU compiled (kernel fusion enabled)\n", .{});
-    } else {
-        log.warn("GELU compilation failed, using uncompiled path\n", .{});
-    }
-}
+/// No-op on Sushi Cooler (zero MLX JIT closures).
+pub fn compileGelu(_: *Trunk) void {}
 
-/// Compile GeGLU: gelu(gate) * up → single fused kernel. The silu arm is
-/// NOT routed here — mlx_compile's elementwise fusion does not reproduce
-/// the op chain's intermediate rounding (a same-binary greedy A/B diverged
-/// at token ~55), so silu gets the bit-exact `trunk_kernels.fusedSwiGLU` kernel instead.
-pub fn compileGeglu(self: *Trunk) void {
-    const raw_closure = mlx.mlx_closure_new_func_payload(
-        &gegluClosureCallback,
-        @ptrCast(self),
-        null,
-    );
-    var compiled = mlx.mlx_closure{ .ctx = null };
-    const rc = mlx.mlx_compile(&compiled, raw_closure, true);
-    _ = mlx.mlx_closure_free(raw_closure);
-    if (rc == 0 and compiled.ctx != null) {
-        self.closures.geglu = compiled;
-        log.info("GeGLU compiled (kernel fusion enabled)\n", .{});
-    }
-}
+/// No-op on Sushi Cooler (zero MLX JIT closures).
+pub fn compileGeglu(_: *Trunk) void {}
 
 fn gegluClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
@@ -134,17 +102,17 @@ pub inline fn linearCtx(self: *const Trunk) linear_mod.Ctx {
 }
 
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
-    if (trunk.linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
+    if (trunk.shared().linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
     return lin.apply(self.linearCtx(), x);
 }
 
 pub inline fn qmatmulJoinedTrellis(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
-    if (trunk.linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
+    if (trunk.shared().linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
     return lin.applyJoinedTrellis(self.linearCtx(), x);
 }
 
 pub inline fn qmatmulShared(self: *const Trunk, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !void {
-    if (trunk.linear_tap) |tap| {
+    if (trunk.shared().linear_tap) |tap| {
         for (linears) |lin| tap.record(tap.ctx, lin.weight(), x);
     }
     return Linear.applyShared(self.linearCtx(), x, linears, outs);
@@ -457,20 +425,8 @@ pub fn applyVisionEmbeddingsWith(self: *Trunk, ctx: *ForwardCtx, h: mlx.mlx_arra
 
 // ── Activation functions ──
 
-/// GELU approximate: dispatches to compiled (fused kernel) when available.
+/// GELU approximate.
 fn gelu(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    if (self.closures.gelu) |compiled| {
-        const in_arr = [_]mlx.mlx_array{x};
-        const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 1);
-        defer _ = mlx.mlx_vector_array_free(in_vec);
-        var out_vec = mlx.mlx_vector_array{ .ctx = null };
-        try mlx.check(mlx.mlx_closure_apply(&out_vec, compiled, in_vec));
-        defer _ = mlx.mlx_vector_array_free(out_vec);
-        var result = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_vector_array_get(&result, out_vec, 0));
-        return result;
-    }
     return geluUncompiled(self, x);
 }
 
@@ -586,21 +542,8 @@ fn reluSquared(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
 
 // ── Conv1d with cache (GatedDeltaNet) ──
 
-/// Fused GeGLU: gelu(gate) * up in a single compiled kernel.
-/// Falls back to separate ops if not compiled.
+/// Fused GeGLU / SwiGLU.
 pub fn computeGeglu(self: *const Trunk, gate: mlx.mlx_array, up: mlx.mlx_array) !mlx.mlx_array {
-    if (self.closures.geglu) |compiled| {
-        const in_arr = [_]mlx.mlx_array{ gate, up };
-        const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 2);
-        defer _ = mlx.mlx_vector_array_free(in_vec);
-        var out_vec = mlx.mlx_vector_array{ .ctx = null };
-        try mlx.check(mlx.mlx_closure_apply(&out_vec, compiled, in_vec));
-        defer _ = mlx.mlx_vector_array_free(out_vec);
-        var result = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_vector_array_get(&result, out_vec, 0));
-        return result;
-    }
     // silu: one bit-exact fused kernel (see trunk_kernels.fusedSwiGLU).
     if (self.config.hidden_act == .silu) {
         if (try trunk_kernels.fusedSwiGLU(self.s, gate, up)) |fused| return fused;
@@ -812,8 +755,8 @@ pub fn bindOwnRows(self: *Trunk, rows: usize) void {
 /// then resets the cache so the first real request starts from clean state.
 /// Idempotent — calling twice is wasted work but not incorrect.
 pub fn warmupTrunk(self: *Trunk) !void {
-    forward_diag.moe_dump_warmup_depth += 1;
-    defer forward_diag.moe_dump_warmup_depth -= 1;
+    forward_diag.shared().moe_dump_warmup_depth += 1;
+    defer forward_diag.shared().moe_dump_warmup_depth -= 1;
     const dummy_id: i32 = 0; // BOS-ish placeholder; the actual id doesn't matter for warmup
     const decode_shape = [_]c_int{ 1, 1 };
     const decode_input = try mlx.newData(&dummy_id, &decode_shape, .int32);
@@ -1079,7 +1022,7 @@ pub const VerifyRollback = struct {
             xfm.allocator.free(states);
         }
         for (entries, states) |*entry, *saved| {
-            var snap = try ssm_cache.ssmSnapshotExactWith(entry, xfm.s, prefix_arch.aux.ssm_hooks);
+            var snap = try ssm_cache.ssmSnapshotExactWith(entry, xfm.s, prefix_arch.aux.ssmHooks());
             errdefer ssmSnapshotDeinit(&snap);
             const qsa = try prefix_arch.aux.verifyQsaCapture(xfm.allocator, entry, &snap, xfm.s);
             saved.* = .{
@@ -1157,8 +1100,8 @@ pub fn forwardRowAxisVerify(
         kv_cache.row_axis_verify_logged = true;
         log.info("[batched] row-axis mtp verify engaged (slots={d}, width={d})\n", .{ token_rows.len, mlx.getShape(token_rows[0])[1] });
     }
-    verify_moe.group_rows = token_rows.len;
-    defer verify_moe.group_rows = 1;
+    verify_moe.shared().group_rows = token_rows.len;
+    defer verify_moe.shared().group_rows = 1;
     if (row_ns) |ns| @memset(ns[0..token_rows.len], 0);
     self.spec.verify_laps = .{};
     self.releaseJoinedVerifyLogits();
@@ -1440,7 +1383,7 @@ pub fn ropeInvFreq(self: *Trunk, rope_dims: c_int, theta: f32) !mlx.mlx_array {
     var inv_freq = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(inv_freq);
     try mlx.check(mlx.mlx_exp(&inv_freq, jl, self.s)); // [half]
-    if (@import("tensor/plan/plan_api.zig").session.mode == .off) {
+    if (@import("tensor/plan/plan_api.zig").current().mode == .off) {
         if (self.cells.consts) |c| for (&c.rope_inv) |*slot| if (slot.* == null) {
             var kept = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_array_set(&kept, inv_freq));
@@ -1820,7 +1763,7 @@ pub const GdnVerifyInputs = struct {
 /// INT8 NAX directly. Frees `*gate` and `*up` immediately after quantization (setting both to null-ctx)
 /// BEFORE launching `down`, eliminating both the intermediate BF16 activation buffer and live overlap.
 pub fn swigluDownPreQuant(self: *Trunk, gate: *mlx.mlx_array, up: *mlx.mlx_array, down: *const Linear) !?mlx.mlx_array {
-    if (self.config.hidden_act != .silu or self.closures.geglu != null or trunk.linear_tap != null) return null;
+    if (self.config.hidden_act != .silu or trunk.shared().linear_tap != null) return null;
     if (gate.ctx == null or up.ctx == null) return null;
     const gsh = mlx.getShape(gate.*);
     if (gsh.len < 2 or gsh.len > 8) return null;

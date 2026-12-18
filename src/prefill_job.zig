@@ -15,7 +15,6 @@ const io_util = @import("io_util.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const arch_state = @import("arch/handle.zig");
-const dflash_mod = @import("dflash.zig");
 const drafter_rows = @import("drafter_rows.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const arch_config = @import("arch/config.zig");
@@ -27,7 +26,7 @@ const mtp_policy = @import("mtp_policy.zig");
 const drafter = @import("arch/drafter.zig");
 const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
-const registry = @import("arch/registry.zig");
+const arch_vtable = @import("arch/vtable.zig");
 const generate_mod = @import("generate.zig");
 const exl3 = @import("sushi_exl3");
 const expectError = @import("test_expect.zig").expectError;
@@ -39,7 +38,6 @@ const SSMCheckpoint = trunk.SSMCheckpoint;
 const KVCache = trunk.KVCache;
 const Generator = generate_mod.Generator;
 const MtpCacheRef = generate_mod.MtpCacheRef;
-const SpecWindow = generate_mod.SpecWindow;
 const TokenLogprob = generate_mod.TokenLogprob;
 const GenerationResult = generate_mod.GenerationResult;
 const testing = std.testing;
@@ -209,7 +207,6 @@ pub const PackedGroup = struct {
 
     /// One joint forward over every row's chunk (or tail) span.
     fn forwardSpans(group: *PackedGroup, xfm: *Trunk, is_chunk: bool) !void {
-        const arch_sched = @import("arch/sched.zig");
         var spans: [PACKED_GROUP_MAX_ROWS][]const i32 = undefined;
         var ctxs: [PACKED_GROUP_MAX_ROWS]*ForwardCtx = undefined;
         var rows: [PACKED_GROUP_MAX_ROWS]*model_handle.PrefilledRow = undefined;
@@ -256,7 +253,9 @@ pub const PackedGroup = struct {
         defer if (is_chunk) for (ctxs[0..m]) |c| {
             c.skip_lm_head = false;
         };
-        try arch_sched.forwardPrefillRows(xfm, tokens[0..m], ctxs[0..m], rows[0..m]);
+        const vt = arch_vtable.ofModelType(xfm.config.model_type) orelse return error.PackedPrefillUnsupported;
+        const f = vt.sched.forward_prefill_rows orelse return error.PackedPrefillUnsupported;
+        try f(xfm, tokens[0..m], ctxs[0..m], rows[0..m]).unwrap();
     }
 
     pub fn deinit(group: *PackedGroup) void {
@@ -318,7 +317,6 @@ pub const PrefillJob = struct {
     round_opts: spec_types.RoundOpts,
     sampling: sampler.SamplingParams,
     options: Generator.InitOptions,
-    native_dflash: bool,
     ctx: ForwardCtx,
     ids_i32: []i32,
     /// The Generator's from `finish` on.
@@ -334,7 +332,6 @@ pub const PrefillJob = struct {
     ssm_cp_offset: usize,
     cp_thin: trunk.ThinPolicy,
     mtp_active: bool,
-    dflash_active: bool,
     adapt_chunked: bool,
     width_is_adaptive: bool,
     cap_adapt: u32,
@@ -358,9 +355,6 @@ pub const PrefillJob = struct {
     mtp_position_base: usize,
     mtp_start_pos: usize,
     mtp_history_started: bool,
-    dflash_ctx: ?dflash_mod.DflashCtx,
-    dfl_out_buf: []mlx.mlx_array,
-    dfl_cl: model_handle.CaptureLayers,
 
     /// This prompt's row in the packed group it joined, if any (its spans/checkpoint are read in place of forwarding).
     packed_row: ?*PackedRow = null,
@@ -391,13 +385,11 @@ pub const PrefillJob = struct {
         // its mode is disabled.
         var mtp_given = options_in.mtp_cache_restored;
         defer if (mtp_given) |*r| r.cache.deinit();
-        var dflash_given = options_in.dflash_ctx_restored;
-        defer if (dflash_given) |*dc| dc.deinit();
         // The logits forward starts at the prompt's last token; there is none to index.
         if (prompt_ids.len == 0) return error.EmptyPrompt;
         // The embedding gather reads past its table for an id outside the vocabulary; the server refuses one at parse.
         for (prompt_ids) |id| if (id >= xfm.config.vocab_size) return error.PromptTokenOutOfVocab;
-        const round_opts: spec_types.RoundOpts = .{ .lookup_disabled = generate_mod.mtp_lookup_disabled, .max_mtp_ctx = generate_mod.max_mtp_ctx };
+        const round_opts: spec_types.RoundOpts = .{ .lookup_disabled = generate_mod.shared().mtp_lookup_disabled, .max_mtp_ctx = generate_mod.shared().max_mtp_ctx };
         // Reserved-token suppression rides the sampling params from HERE —
         // the one chokepoint every init site funnels through — so every
         // sampling path (serial, DFlash/MTP corrections, draft heads,
@@ -408,17 +400,13 @@ pub const PrefillJob = struct {
         if (mlx.engine.isStream(xfm.outStream())) sampling.draw_root = try generate_mod.drawRoot(io, sampling.seed);
         var options = options_in;
         options.mtp_cache_restored = null;
-        options.dflash_ctx_restored = null;
         if (options.top_logprobs != null) {
             options.drafter_enabled = false;
-            options.dflash_enabled = false;
             options.mtp_enabled = false;
             options.skip_lazy_preforward = true;
         }
-        const native_dflash = options.dflash_enabled and options.dflash != null and drafter.nativeDflashEligible(xfm, sampling);
         if (arch_state.runsOwnModel(&xfm.arch_state)) {
             options.mtp_enabled = false;
-            options.dflash_enabled = native_dflash;
         }
         const s = xfm.s;
         // Per-slot ForwardCtx (Phase 2). Stored by value on the Generator;
@@ -577,33 +565,6 @@ pub const PrefillJob = struct {
         }
         errdefer if (mtp_cache) |*mc| mc.deinit();
 
-        // DFlash: build the assistant's context cache during prefill — every
-        // chunk's target_layer_ids captures project through the encoder and
-        // append immediately (the chunk's activation graph then frees with
-        // the chunk eval). On KV-prefix reuse the context covers only the
-        // freshly forwarded tail (`base_pos = ssm_cp_offset`) — sliding-
-        // window semantics, same rule as the MTP history.
-        const dflash_active = options.dflash_enabled and options.dflash != null;
-        var dflash_ctx: ?dflash_mod.DflashCtx = if (!dflash_active) blk: {
-            if (dflash_given) |*dc| {
-                dc.deinit();
-                dflash_given = null;
-            }
-            break :blk null;
-        } else if (dflash_given) |restored| blk: {
-            std.debug.assert(restored.absLen() == ssm_cp_offset);
-            dflash_given = null;
-            break :blk restored;
-        } else try dflash_mod.DflashCtx.init(allocator, options.dflash.?, ssm_cp_offset);
-        errdefer if (dflash_ctx) |*dc| dc.deinit();
-        var dfl_out_buf: []mlx.mlx_array = &.{};
-        errdefer if (dfl_out_buf.len > 0) allocator.free(dfl_out_buf);
-        var dfl_cl: model_handle.CaptureLayers = .{ .ids = &.{}, .out = &.{} };
-        if (dflash_active) {
-            dfl_out_buf = try allocator.alloc(mlx.mlx_array, options.dflash.?.config.target_layer_ids.len);
-            dfl_cl = .{ .ids = options.dflash.?.config.target_layer_ids, .out = dfl_out_buf, .hc_mean = xfm.config.hc_count };
-        }
-
         // Start of the final (logits) forward's token span. Without SSM
         // checkpointing this is the last prompt token (the classic 1-token
         // logits forward); with checkpointing the chunk loop stops
@@ -714,7 +675,6 @@ pub const PrefillJob = struct {
             .round_opts = round_opts,
             .sampling = sampling,
             .options = options,
-            .native_dflash = native_dflash,
             .ctx = ctx,
             .ids_i32 = ids_i32,
             .prompt_owned = prompt_owned,
@@ -728,7 +688,6 @@ pub const PrefillJob = struct {
             .ssm_cp_offset = ssm_cp_offset,
             .cp_thin = cp_thin,
             .mtp_active = mtp_active,
-            .dflash_active = dflash_active,
             .adapt_chunked = adapt_chunked,
             .width_is_adaptive = width_is_adaptive,
             .cap_adapt = cap_adapt,
@@ -742,9 +701,6 @@ pub const PrefillJob = struct {
             .mtp_position_base = mtp_position_base,
             .mtp_start_pos = mtp_start_pos,
             .mtp_history_started = mtp_history_started,
-            .dflash_ctx = dflash_ctx,
-            .dfl_out_buf = dfl_out_buf,
-            .dfl_cl = dfl_cl,
             .trace_enabled = trace_enabled,
             .chunk_peak = chunk_peak,
             .prefill_sw = prefill_sw,
@@ -867,7 +823,7 @@ pub const PrefillJob = struct {
             _ = mlx.mlx_synchronize(xfm.s);
             var active: usize = 0;
             _ = mlx.mlx_get_active_memory(&active);
-            generate_mod.held_between_chunks_for_test = @max(generate_mod.held_between_chunks_for_test, active);
+            generate_mod.shared().held_between_chunks_for_test = @max(generate_mod.shared().held_between_chunks_for_test, active);
         }
         // Pick this chunk's end. Normal path: hit the configured chunk
         // size. Phase 1 path: if a checkpoint stride boundary lands
@@ -885,7 +841,7 @@ pub const PrefillJob = struct {
         const pack_end: ?usize = if (self.packed_row != null and self.ctx.prefilled != null) self.loop_end else null;
         // The macro chunk reads the splice offset the chunk starts at, and only a chunked vision prefill tracks it.
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
-        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and !self.mtp_active and !self.dflash_active)
+        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and !self.mtp_active)
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
@@ -933,16 +889,6 @@ pub const PrefillJob = struct {
         const chunk_start_ns = if (self.trace_enabled) self.prefill_sw.read() else 0;
         var chunk_hidden_all = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(chunk_hidden_all);
-        if (self.dflash_active) {
-            for (self.dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
-            ctx.capture_layers = &self.dfl_cl;
-        }
-        defer if (self.dflash_active) {
-            ctx.capture_layers = null;
-        };
-        errdefer if (self.dflash_active) {
-            for (self.dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
-        };
         // No row of a chunk before the tail is sampled: MLX never evaluates its logits, an eager engine would.
         timeline.registerMainThread();
         const prev_pp = mlx.engine.setPassPhase(.{
@@ -962,14 +908,6 @@ pub const PrefillJob = struct {
             break :blk try xfm.forwardWithCaptureAll(ctx, chunk_input, &last_unused, &chunk_hidden_all);
         } else try xfm.forwardWith(ctx, chunk_input);
         _ = mlx.mlx_array_free(chunk_logits);
-        if (self.dflash_active) {
-            ctx.capture_layers = null;
-            try dflash_mod.appendContext(options.dflash.?, &self.dflash_ctx.?, self.dfl_out_buf, self.ssm_cp_offset + self.pos);
-            for (self.dfl_out_buf) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-        }
         if (self.trace_enabled) {
             const dt = self.prefill_sw.read() - chunk_start_ns;
             self.chunked_ns += dt;
@@ -1042,8 +980,6 @@ pub const PrefillJob = struct {
             // MiMo's last chunk leaves its heads' catch-up to the first draft chain,
             // which runs after the scheduler streams t1.
             if (chunk_mtp) if (self.mtp_cache) |*mc| if (!mc.rebuiltFromTail() or end < self.loop_end) mc.appendEvalArrays(eval_vec);
-            // Same discipline for the DFlash context appended above.
-            if (self.dflash_ctx) |*dc| dc.appendEvalArrays(eval_vec);
             // Every chunk materializes the state it wrote, checkpointing or not: a snapshot then holds a concrete
             // tensor (a lazy one re-ran the last chunk's GDN scan, -4% on an 8K 27B prefill), and no state keeps
             // the chunk's graph and inputs alive into the next.
@@ -1238,19 +1174,6 @@ pub const PrefillJob = struct {
         const tail_mtp_capture = self.mtp_active and tail_len > 1 and (self.prompt_ids.len - 1) > self.mtp_start_pos;
         var tail_hidden_all = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(tail_hidden_all);
-        // DFlash context for the tail span (rides ctx into all three forward
-        // arms below; the forwardWithCapture* wrappers only override
-        // capture_hidden/_all).
-        if (self.dflash_active) {
-            for (self.dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
-            ctx.capture_layers = &self.dfl_cl;
-        }
-        defer if (self.dflash_active) {
-            ctx.capture_layers = null;
-        };
-        errdefer if (self.dflash_active) {
-            for (self.dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
-        };
         // When packed prefill already ran the tail span, `forwardWithCaptureAll`/`forwardWithCapture`
         // set `ctx.capture_hidden`/`ctx.capture_hidden_all` and `forwardWith` reads them from `ctx.prefilled`.
         timeline.registerMainThread();
@@ -1309,14 +1232,6 @@ pub const PrefillJob = struct {
             const abs_after_prefill = @max(self.ssm_cp_offset + self.prompt_ids.len, ctx.moe_seq_offset.*);
             self.mtp_position_base = abs_after_prefill -| 1;
         }
-        if (self.dflash_active) {
-            ctx.capture_layers = null;
-            try dflash_mod.appendContext(options.dflash.?, &self.dflash_ctx.?, self.dfl_out_buf, self.ssm_cp_offset + self.final_start);
-            for (self.dfl_out_buf) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-        }
         // Slice to the last position when the returned logits span more than one row,
         // copying into a decode-sized fixed ring so wide/final-span logits buffers release immediately.
         const lshape = mlx.getShape(raw_logits);
@@ -1371,10 +1286,6 @@ pub const PrefillJob = struct {
                 mc.deinit();
                 self.mtp_cache = null;
             }
-            if (self.dflash_ctx) |*dc| {
-                dc.deinit();
-                self.dflash_ctx = null;
-            }
             var gen = Generator{
                 .opts = self.round_opts,
                 .xfm = xfm,
@@ -1400,7 +1311,7 @@ pub const PrefillJob = struct {
                 .prng = std.Random.DefaultPrng.init(self.sampling.seed orelse @intCast(std.Io.Timestamp.now(self.io, .real).toMilliseconds())),
                 .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
                 .drafter_diag = drafter.drafterDiag(xfm),
-                .drafter_policy = drafter_rows.Policy.initWithPriors(depth_bounds.active, drafter.stageBlock(xfm), drafter.soloCostPriors(xfm)),
+                .drafter_policy = drafter_rows.Policy.initWithPriors(depth_bounds.shared().active, drafter.stageBlock(xfm), drafter.soloCostPriors(xfm)),
             };
             gen.pending = .{ .logits = logits };
             held = .{ .ctx = null };
@@ -1415,19 +1326,12 @@ pub const PrefillJob = struct {
                 mc.deinit();
                 self.mtp_cache = null;
             }
-            if (self.dflash_ctx) |*dc| {
-                dc.deinit();
-                self.dflash_ctx = null;
-            }
         }
 
-        // DFlash / MTP path: sample synchronously and DO NOT
-        // pre-forward the sampled token. The first nextDflash /
-        // nextMtp call needs the cache at exactly prompt_len (last prompt
-        // token forwarded; first sampled token deferred). The lazy
-        // pre-forward path below would over-advance the cache and corrupt
-        // every verify forward.
-        if (self.sampling.call_force == null and (self.mtp_active or self.dflash_active)) {
+        // MTP path: sample synchronously and DO NOT pre-forward the sampled token.
+        // The first nextMtp call needs the cache at exactly prompt_len (last prompt
+        // token forwarded; first sampled token deferred).
+        if (self.sampling.call_force == null and self.mtp_active) {
             const sample_lazy = try generate_mod.firstSample(xfm, logits, self.sampling);
             defer _ = mlx.mlx_array_free(sample_lazy);
             _ = mlx.mlx_array_free(logits);
@@ -1436,19 +1340,7 @@ pub const PrefillJob = struct {
             var first_val: i32 = 0;
             try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
 
-            if (self.native_dflash) try drafter.reserveNativeDflash(&xfm.config, ctx.*, &self.dflash_ctx.?.cache, self.max_tokens, xfm.s);
-            var native_window: ?SpecWindow = if (self.native_dflash and self.want_ssm_cp) .{ .snapshot = try self.dflash_ctx.?.cache.snapshot(), .base_pos = self.dflash_ctx.?.base_pos } else null;
-            errdefer if (native_window) |*w| w.snapshot.deinit();
-            const mtp_cost_surface: spec_kind.MtpCostSurface = if (self.mtp_active)
-                options.mtp.?.costSurface(xfm, ctx.cache.config)
-            else
-                .generic;
-            const dflash_bs: u32 = if (self.dflash_active)
-                (if (options.dflash_block_size > 0) options.dflash_block_size else options.dflash.?.config.block_size)
-            else if (options.dflash_block_size > 0)
-                options.dflash_block_size
-            else
-                0;
+            const mtp_cost_surface: spec_kind.MtpCostSurface = options.mtp.?.costSurface(xfm, ctx.cache.config);
             const mtp_cap = mtp_policy.resolveMtpDepthCapForSurface(options.mtp_depth, mtp_cost_surface);
             var gen = Generator{
                 .opts = self.round_opts,
@@ -1478,14 +1370,7 @@ pub const PrefillJob = struct {
                 .prompt_ids_owned = self.prompt_owned.?,
                 .prompt_ids_alloc = allocator,
                 .drafter_block_size = options.drafter_block_size,
-                .dflash = if (self.dflash_active) options.dflash else null,
-                .dflash_ctx = self.dflash_ctx,
-                .native_dflash = .{
-                    .enabled = self.native_dflash,
-                    .prefill_window = native_window,
-                },
-                .dflash_block_size = dflash_bs,
-                .mtp = if (self.mtp_active) options.mtp else null,
+                .mtp = options.mtp,
                 .mtp_cache = self.mtp_cache,
                 .mtp_position_base = self.mtp_position_base,
                 .mtp_depth = mtp_cap,
@@ -1494,11 +1379,9 @@ pub const PrefillJob = struct {
                 // Start at the floor (depth 1 by default) and climb with evidence:
                 // the cheap depth is the safe default (1.11x on cold/creative
                 // content), and hot workloads promote within ~8 rounds.
-                .mtp_depth_current = depth_bounds.floorFor(depth_bounds.active, mtp_cap),
+                .mtp_depth_current = depth_bounds.floorFor(depth_bounds.shared().active, mtp_cap),
             };
             self.mtp_cache = null; // ownership transferred to the Generator
-            self.dflash_ctx = null; // ownership transferred to the Generator
-            native_window = null;
             // `pending` left empty — the lazy pipeline is
             // skipped under drafter / MTP. The speculative `next*` paths
             // drive every subsequent step with predictable cache offset.
@@ -1554,7 +1437,7 @@ pub const PrefillJob = struct {
                 .prompt_ids_alloc = allocator,
                 .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
                 .drafter_diag = drafter.drafterDiag(xfm),
-                .drafter_policy = drafter_rows.Policy.initWithPriors(depth_bounds.active, drafter.stageBlock(xfm), drafter.soloCostPriors(xfm)),
+                .drafter_policy = drafter_rows.Policy.initWithPriors(depth_bounds.shared().active, drafter.stageBlock(xfm), drafter.soloCostPriors(xfm)),
                 .top_logprobs = options.top_logprobs,
                 .pending_logprob = pending_lp,
             };
@@ -1647,15 +1530,6 @@ pub const PrefillJob = struct {
                 }
             }
             self.packed_row = null;
-        }
-        if (self.dfl_out_buf.len > 0) {
-            allocator.free(self.dfl_out_buf);
-            self.dfl_out_buf = &.{};
-            self.dfl_cl = .{ .ids = &.{}, .out = &.{} };
-        }
-        if (self.dflash_ctx) |*dc| {
-            dc.deinit();
-            self.dflash_ctx = null;
         }
         if (self.mtp_cache) |*mc| {
             mc.deinit();
@@ -2017,8 +1891,9 @@ test "PrefillJob transitions to .failed on error in step and allows idempotent d
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const s = mlx.gpuStream();
-    const tag: registry.Tag = @fromBackingInt(@intCast(0));
-    const model_type = registry.Mod(tag).model_types[0];
+    const first = arch_vtable.all()[0];
+    const tag = first.tag;
+    const model_type = first.model_types[0];
     var xfm = @import("test_support.zig").testTrunk(model_type);
     xfm.arch = tag;
     xfm.config.vocab_size = 1024;

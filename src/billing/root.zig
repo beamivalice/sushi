@@ -7,7 +7,6 @@
 //!   Rank 3: `bills_ledger.zig`   (static-bill ledger sizing & chunk planner; MLX-free)
 //!   Rank 4: `bills_mlx.zig`      (isolated legacy dynamic / off-ledger MLX estimator)
 const std = @import("std");
-const arch_config = @import("../arch/config.zig");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
@@ -20,40 +19,21 @@ const model_registry_mod = @import("../model_registry.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const gpu_mem = @import("../gpu_mem.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const bills_machine = @import("machine.zig");
 const bills_refusal = @import("refusal.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
 const bills_mlx = @import("legacy_mlx.zig");
+const bills_warm = @import("warm.zig");
 const ledger_mod = @import("ledger.zig");
+const billing_types = @import("types.zig");
+const split = @import("../unit_split.zig");
+const engine_call = @import("../engine_call.zig");
 
-/// What the served warm's request (`cooler_warm`) needs at `chunk`: the static-bill ledger's
-/// pre-load bill when on the ledger, or the off-ledger MLX estimator otherwise.
-pub fn warmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, mtp_on: bool) u64 {
-    return bills_ledger.ledgerWarmRequestBill(config, kv_bits, chunk) orelse
-        bills_mlx.offLedgerWarmRequestBill(config, kv_bits, chunk, mtp_on);
-}
-
-pub const WarmChunkPick = struct {
-    chunk: u32,
-    headroom: u64,
-    floor_peak: u64,
-};
-
-/// Resolves the warm prefill chunk for `cooler_warm`: a static-bill load uses the chunk fixed on
-/// its ledger (`static_prefill_chunk`) without touching the legacy MLX estimator; off-ledger loads
-/// pick the widest ladder rung up to `top` that fits live headroom.
-pub fn resolveWarmChunk(config: *const model_mod.ModelConfig, kv_bits: u64, top: u32) WarmChunkPick {
-    if (config.static_prefill_chunk != 0) {
-        return .{ .chunk = config.static_prefill_chunk, .headroom = 0, .floor_peak = 0 };
-    }
-    const headroom = prefillHeadroomNow(config, 0);
-    const chunk = bills_mlx.warmChunkAdmitted(config, kv_bits, top, headroom);
-    const floor = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
-    const floor_peak = if (chunk == 0) bills_mlx.warmChunkPeakBytes(config, kv_bits, floor) else 0;
-    return .{ .chunk = chunk, .headroom = headroom, .floor_peak = floor_peak };
-}
+pub const warmRequestBill = bills_warm.warmRequestBill;
+pub const WarmChunkPick = bills_warm.WarmChunkPick;
+pub const resolveWarmChunk = bills_warm.resolveWarmChunk;
 
 /// Freeze this model's auto-context at load time. Idempotent; a no-op (and
 /// never a write) when `--ctx-size` pinned it explicitly. Returns the value
@@ -64,6 +44,11 @@ pub fn resolveWarmChunk(config: *const model_mod.ModelConfig, kv_bits: u64, top:
 /// once (pi/opencode never re-read `/v1/models`) and budget their own
 /// `max_tokens` against it for the rest of the session.
 pub fn pinAutoContext(config: *model_mod.ModelConfig) u32 {
+    if (comptime split.call_engine_extern) return engine_call.billingPinAutoContext(config);
+    return pinAutoContextImpl(config);
+}
+
+pub fn pinAutoContextImpl(config: *model_mod.ModelConfig) u32 {
     // Order is load-bearing: the sizer bills THIS chunk's transient reserve and
     // the admission guard bills the same frozen value, so the width has to be
     // resolved before any context is computed from it. Pinned even under an
@@ -103,6 +88,11 @@ pub fn archBillsRequest(config: *const model_mod.ModelConfig) bool {
 }
 
 pub fn requestContextRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv: trunk.KVQuantConfig, bill: AdmissionBill, warm: bills_policy.WarmPrefix) ?model_registry_mod.MemoryContextRefusal {
+    if (comptime split.call_engine_extern) return engine_call.billingRequestContextRefusal(config, prompt_len, max_tokens, kv, bill, warm);
+    return requestContextRefusalImpl(config, prompt_len, max_tokens, kv, bill, warm);
+}
+
+pub fn requestContextRefusalImpl(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv: trunk.KVQuantConfig, bill: AdmissionBill, warm: bills_policy.WarmPrefix) ?model_registry_mod.MemoryContextRefusal {
     if (!refusalNamesFigures(config)) return null;
     const bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
     const budget = bill.available +| bill.evictionCredit();
@@ -141,7 +131,12 @@ fn fittingMaxTokens(config: *const model_mod.ModelConfig, prompt_len: usize, ask
 }
 
 /// The refusal's text, whole: the caller frees it.
-pub fn memoryContextRefusalMessage(allocator: std.mem.Allocator, refusal: model_registry_mod.MemoryContextRefusal) ![]u8 {
+pub fn memoryContextRefusalMessage(allocator: std.mem.Allocator, refusal: model_registry_mod.MemoryContextRefusal) anyerror![]u8 {
+    if (comptime split.call_engine_extern) return engine_call.billingMemoryContextRefusalMessage(allocator, refusal);
+    return memoryContextRefusalMessageImpl(allocator, refusal);
+}
+
+pub fn memoryContextRefusalMessageImpl(allocator: std.mem.Allocator, refusal: model_registry_mod.MemoryContextRefusal) anyerror![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     try writeMemoryContextRefusal(&out.writer, refusal);
@@ -179,91 +174,11 @@ pub fn refuseLoadChunkBelowMin(config: *const model_mod.ModelConfig) anyerror!vo
     }
 }
 
-/// The arena a load on the ledger holds with prefill chunks of a candidate's rows, measured from its recorded plans and
-/// the region the chunk asks (D98, `arch/cooler.zig` `planArena`).
-pub const ArenaAt = struct {
-    ctx: *anyopaque,
-    at: *const fn (ctx: *anyopaque, chunk: u32) anyerror!u64,
-
-    pub fn of(a: ArenaAt, chunk: u32) anyerror!u64 {
-        return a.at(a.ctx, chunk);
-    }
-};
-
-/// A load on the ledger's choice: the room it is made in (`static_bill.open`) and its arena at each candidate.
-/// `kv_slab`: the SSD KV-offload slab pool the load will hold (`kv_offload` pinned-tail + LRU frames) when it is not yet
-/// in `room`'s `held` count; deducted once, whatever the chunk, so the choice stays monotonic in `room`.
-pub const LedgerChoice = struct { room: u64, arena: ArenaAt, kv_slab: u64 = 0 };
-
-/// A static-bill load whose room holds no chunk even with no arena is refused by name before it records its plans
-/// (`refusedBeforePlans`); any other load goes on to record them.
-pub fn refuseStaticChunkBeforePlans(config: *const model_mod.ModelConfig, room: u64) anyerror!void {
-    var buf: [256]u8 = undefined;
-    const b = switch (bills_ledger.prefillChunkBounds(&buf, config)) {
-        .bounds => |b| b,
-        .refused => return,
-    };
-    const r = try bills_ledger.refusedBeforePlans(config, b, room) orelse return;
-    log.err("{s}\n", .{bills_ledger.staticChunkRefusalLine(&buf, r.min, r.needed, r.free, r.context, .at_least)});
-    return error.PrefillChunkDoesNotFit;
-}
-
-/// Formats the `[prefill]` load line for `fixStaticPrefillChunk`, appending the interleave width and (on a
-/// streamed load that landed below `b.max`) the reduced slot count that would fit the next wider rung (#1156).
-pub fn staticPrefillChunkLoadLine(
-    buf: []u8,
-    chunk: u32,
-    b: bills_ledger.ChunkBounds,
-    beside: u32,
-    hint: ?bills_ledger.StreamedWiderHint,
-) []const u8 {
-    const max_note = if (!b.max_given) ", the default; --prefill-chunk-max sets it" else "";
-    var hint_buf: [64]u8 = undefined;
-    const hint_note: []const u8 = if (hint) |h|
-        std.fmt.bufPrint(&hint_buf, "; {d} would fit with {d} slots/layer", .{ h.wider_chunk, h.fits_slots }) catch ""
-    else
-        "";
-    if (beside != 0 and beside < chunk)
-        return std.fmt.bufPrint(buf, "[prefill] chunk {d} fixed at load (min {d}, max {d}{s}{s}), {d} beside a decoding request", .{ chunk, b.min, b.max, max_note, hint_note, beside }) catch "[prefill] chunk fixed at load"
-    else
-        return std.fmt.bufPrint(buf, "[prefill] chunk {d} fixed at load (min {d}, max {d}{s}{s})", .{ chunk, b.min, b.max, max_note, hint_note }) catch "[prefill] chunk fixed at load";
-}
-
-/// Fixes a static-bill load's prefill chunk once, before its warm (D4): every prefill then runs chunks of it, and
-/// nothing re-sizes it. `ledger` is the load's (`static_bill.open`): the chunk is chosen on it, and a static-bill load
-/// with none (it does not warm) is refused by name. 0 for a load off the static bill.
-pub fn fixStaticPrefillChunk(config: *model_mod.ModelConfig, ledger: ?LedgerChoice) anyerror!u32 {
-    if (!bills_ledger.ledgerArch(config) or arch_config.staticChunkMax(config) == 0) return 0;
-    var buf: [256]u8 = undefined;
-    const b = switch (bills_ledger.prefillChunkBounds(&buf, config)) {
-        .refused => |line| {
-            log.err("{s}\n", .{line});
-            return error.LaunchFlagUnsupported;
-        },
-        .bounds => |b| b,
-    };
-    // The ledger a load joins at its warm prices the chunk: a load that does not warm has none to fix it on.
-    const l = ledger orelse {
-        log.err("[prefill] this model fixes its prefill chunk on the ledger a load joins at its warm, and this load does not warm\n", .{});
-        return error.StaticBillLoadDoesNotWarm;
-    };
-    const choice = try bills_ledger.chooseLedgerPrefillChunk(config, b, l);
-    switch (choice) {
-        .chunk => |c| {
-            config.static_prefill_chunk = c;
-            config.pinned_prefill_chunk = c;
-            const beside = bills_ledger.fixInterleaveChunk(config, c);
-            const hint = bills_ledger.streamedWiderChunkHint(config, b, c, l) catch null;
-            var line_buf: [320]u8 = undefined;
-            log.info("{s}\n", .{staticPrefillChunkLoadLine(&line_buf, c, b, beside, hint)});
-            return c;
-        },
-        .refused => |r| {
-            log.err("{s}\n", .{bills_ledger.staticChunkRefusalLine(&buf, r.min, r.needed, r.free, r.context, .measured)});
-            return error.PrefillChunkDoesNotFit;
-        },
-    }
-}
+pub const ArenaAt = bills_warm.ArenaAt;
+pub const LedgerChoice = bills_warm.LedgerChoice;
+pub const refuseStaticChunkBeforePlans = bills_warm.refuseStaticChunkBeforePlans;
+pub const staticPrefillChunkLoadLine = bills_warm.staticPrefillChunkLoadLine;
+pub const fixStaticPrefillChunk = bills_warm.fixStaticPrefillChunk;
 
 /// `budget`: the room a request has beside the weights once they are resident (`model_load.preflightServing`).
 pub fn loadServingBill(config: *const model_mod.ModelConfig, budget: u64) ?services_mod.LoadServingBill {
@@ -478,7 +393,19 @@ pub fn memoryRefusalMessage(
     fitting_max_tokens: u32,
     bill: AdmissionBill,
     carries_cache: bool,
-) ![]u8 {
+) anyerror![]u8 {
+    if (comptime split.call_engine_extern) return engine_call.billingMemoryRefusalMessage(allocator, prompt_len, max_tokens, fitting_max_tokens, bill, carries_cache);
+    return memoryRefusalMessageImpl(allocator, prompt_len, max_tokens, fitting_max_tokens, bill, carries_cache);
+}
+
+pub fn memoryRefusalMessageImpl(
+    allocator: std.mem.Allocator,
+    prompt_len: usize,
+    max_tokens: u32,
+    fitting_max_tokens: u32,
+    bill: AdmissionBill,
+    carries_cache: bool,
+) anyerror![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
@@ -507,46 +434,7 @@ pub fn fittingMaxTokensBy(asked: u32, budget: u64, need_at: anytype) u32 {
     return low;
 }
 
-/// The admission bill and the headroom it is compared against, so the connection thread's
-/// guard and the inference thread's evict-or-refuse decision cannot compute them differently.
-pub const AdmissionBill = struct {
-    needed: u64 = 0,
-    available: u64 = 0,
-    /// Bytes the hot prefix cache is holding. Reported in a refusal, never credited (see `reclaimable`).
-    evictable: u64 = 0,
-    /// The part of `evictable` an eviction can prove it will return: residency minus the
-    /// largest entry (a restore pins at most one).
-    reclaimable: u64 = 0,
-    /// The prefill width this bill was taken at, so a refusal can name it.
-    chunk: u64 = 0,
-    /// A published pack of the model is smaller (`ModelConfig.smaller_pack`), which a refusal may offer.
-    smaller_pack: bool = false,
-    /// What `needed` nets out because the prefill takes it from the decoder pools (`lendableBytes`): a resident prefill
-    /// holds up to `needed + lendable`, which the admission line names beside `needed`.
-    lendable: u64 = 0,
-
-    pub fn fits(self: AdmissionBill) bool {
-        return self.needed <= self.available;
-    }
-
-    /// The one credit the decision and both sentences read: `reclaimable`, never `evictable`
-    /// (a refusal once quoted the slot's own checked-out prefix as "evicted").
-    pub fn evictionCredit(self: AdmissionBill) u64 {
-        return self.reclaimable;
-    }
-
-    /// Fits once the cache has given back what it provably can. Credits `reclaimable`, not
-    /// `evictable`: a 383k prompt was admitted on one entry it then restored from and refused
-    /// after the eviction pass returned nothing.
-    pub fn fitsAfterEviction(self: AdmissionBill) bool {
-        return self.needed <= self.available +| self.evictionCredit();
-    }
-
-    /// Fits once the running requests are gone too: `live_held` is what their bills priced them to hold.
-    pub fn fitsOnceAlone(self: AdmissionBill, live_held: u64) bool {
-        return self.needed <= self.available +| self.evictionCredit() +| live_held;
-    }
-};
+pub const AdmissionBill = billing_types.AdmissionBill;
 
 /// Unloads idle resident models, least recently used first, until `bill` fits after its eviction (`unloadOne` bills
 /// it again after each); false when nothing idle is left. An idle model is memory its next request reloads.
@@ -655,6 +543,11 @@ pub fn adaptivePrefillWidthNow(
 /// The hot cache is read once, as the published evictable atomic, never billed on top.
 /// `model` is the requested model, whose own hot cache alone is credited; null credits none.
 pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, model: ?*model_registry_mod.LoadedModel, prompt_len: usize, max_tokens: u32, kv_override: ?trunk.KVQuantConfig, unchunked_prefill: bool, prompt_tokens: ?[]const u32, warm: bills_policy.WarmPrefix) AdmissionBill {
+    if (comptime split.call_engine_extern) return engine_call.billingPrefillAdmissionBill(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_tokens, warm);
+    return prefillAdmissionBillImpl(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_tokens, warm);
+}
+
+pub fn prefillAdmissionBillImpl(config: *const model_mod.ModelConfig, model: ?*model_registry_mod.LoadedModel, prompt_len: usize, max_tokens: u32, kv_override: ?trunk.KVQuantConfig, unchunked_prefill: bool, prompt_tokens: ?[]const u32, warm: bills_policy.WarmPrefix) AdmissionBill {
     // A load on the ledger prices a request by `static_bill.reservation`, never here.
     std.debug.assert(config.static_ledger == null);
     const heads = config.num_attention_heads;
@@ -689,13 +582,13 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, model: ?*model
     const needed: u64 = bills_mlx.prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
     // The requested model's published gauge, never the cache: that is inference-thread state. Stale by at most one
     // entry, which is all a hint has to be. A prefill evicts only its own model's cache, so no other is credited.
-    const sch = launch_state.global_scheduler;
-    const gauge: ?*prefix_cache_mod.HotCacheGauge = if (sch == null) null else if (model) |m| &m.hot_gauge else null;
+    const sch_live = launch_state.liveSchedulerLaunch();
+    const gauge: ?*prefix_cache_mod.HotCacheGauge = if (sch_live == null) null else if (model) |m| &m.hot_gauge else null;
     const evictable: u64 = if (gauge) |g| g.resident.load(.monotonic) else 0;
     // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
     // genuinely evictable.
     const reclaimable: u64 = if (gauge) |g|
-        if (prompt_tokens) |toks| g.reclaimableFor(sch.?.io, toks) else g.reclaimable.load(.monotonic)
+        if (prompt_tokens) |toks| g.reclaimableFor(sch_live.?.io, toks) else g.reclaimable.load(.monotonic)
     else
         0;
     return creditedAdmissionBill(config, needed, available, evictable, reclaimable, chunk);
@@ -764,6 +657,11 @@ pub fn admissionLogLevel(needed: u64, available: u64, first_after_load: bool) lo
 /// One line per request at the admission decision, on admitted requests too. Every field comes
 /// off the same `bill` the arms act on. The level check runs first.
 pub fn logAdmissionDecision(bill: AdmissionBill) void {
+    if (comptime split.call_engine_extern) return engine_call.billingLogAdmissionDecision(bill);
+    return logAdmissionDecisionImpl(bill);
+}
+
+pub fn logAdmissionDecisionImpl(bill: AdmissionBill) void {
     // `info` is the loudest level this line is emitted at, and `firstRequestAfterLoad` consumes its token.
     if (!log.enabled(.info)) return;
     const level = admissionLogLevel(bill.needed, bill.available, firstRequestAfterLoad());

@@ -1,8 +1,8 @@
 //! Step-5 samples on the D97 narrow arena, backed by `sample_binding`.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const plan = @import("../tensor/plan/plan_api.zig");
-const sample_arena = plan.sample_arena;
+const plan_host = @import("../tensor/plan/plan_host.zig");
+const sample_arena = plan_host.sample_arena;
 const sample_binding = @import("../tensor/plan/sample_binding.zig");
 const step5_model = @import("step5_model.zig");
 const fwd = @import("step5_forward.zig");

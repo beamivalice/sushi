@@ -228,7 +228,7 @@ fn isLoopExtraQsaPointLayer(l: *const trunk.SSMCacheEntrySnapshot) bool {
 pub fn checkpointFileBytes(cp: *const trunk.SSMCheckpoint) u64 {
     var n: u64 = FILE_OVERHEAD_BYTES + cp.released_bytes;
     for (cp.layers) |*l| {
-        const skip_loop_xkv = isLoopExtraQsaPointLayer(l) and !disk_placement.test_ssm_write_qsa_aux;
+        const skip_loop_xkv = isLoopExtraQsaPointLayer(l) and !disk_placement.shared().test_ssm_write_qsa_aux;
         if (!skip_loop_xkv) {
             if (l.conv_state.ctx != null) n += nbytesOf(l.conv_state) + TENSOR_OVERHEAD_BYTES;
             if (l.ssm_state.ctx != null) n += nbytesOf(l.ssm_state) + TENSOR_OVERHEAD_BYTES;
@@ -1957,7 +1957,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             if (self.store_declined) return .skipped;
             if (ssm_only_idx) |i| return appendSsmOnlyImpl(self, i, ssm_checkpoints, qsa_pooled_stripped, dflash_snap, mtp_snap, ring_srcs, s);
 
-            const sw = io_util.Stopwatch.init(self.io);
+            const sw = io_util.Stopwatch.init(io_util.local(self.io));
 
             const id: u64 = if (extend_idx) |i| self.entries.items[i].id else try index.claimEntryId(self);
             var committed_new = false;
@@ -2810,11 +2810,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }
             for (cp.layers, 0..) |l, li| {
                 const qsa_hist = prefix_arch.aux.snapshotHasQsaHistory(&l);
-                const skip_loop_xkv_layer = prefix_arch.aux.snapshotHasLoopExtraKv(&l) and !disk_placement.test_ssm_write_qsa_aux;
+                const skip_loop_xkv_layer = prefix_arch.aux.snapshotHasLoopExtraKv(&l) and !disk_placement.shared().test_ssm_write_qsa_aux;
                 const names = .{ "conv", "ssm", "aux", "pooled" };
                 const arrs = .{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled };
                 inline for (names, arrs) |name, arr| {
-                    const skip_qsa = qsa_hist and !disk_placement.test_ssm_write_qsa_aux and (comptime std.mem.eql(u8, name, "pooled"));
+                    const skip_qsa = qsa_hist and !disk_placement.shared().test_ssm_write_qsa_aux and (comptime std.mem.eql(u8, name, "pooled"));
                     const skip_loop_xkv = skip_loop_xkv_layer and (comptime std.mem.eql(u8, name, "conv") or std.mem.eql(u8, name, "ssm"));
                     const grows = mod.growable(divs, span, li, arr);
                     const cut = grown_k > 0 and grows;

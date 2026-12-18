@@ -2,6 +2,7 @@
 //! credential and dispatches snapshot/attach callbacks to the inference thread.
 const std = @import("std");
 const http_head = @import("http_head.zig");
+const err_name = @import("err_name.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -162,7 +163,7 @@ pub fn failure(a: Allocator, err: anyerror) !Response {
         error.Timeout => .{ 408, "deadline_exceeded" },
         else => .{ 500, "internal_error" },
     };
-    return json(a, info[0], .{ .@"error" = .{ .reason = info[1], .message = @errorName(err) } });
+    return json(a, info[0], .{ .@"error" = .{ .reason = info[1], .message = err_name.format(err) } });
 }
 
 /// Both slices transfer to the caller and must use the allocator passed to export_session.
@@ -323,11 +324,11 @@ pub const ParkedExportStore = struct {
 /// In production these hooks charge the shared byte ledger before allocation.
 pub const Budget = struct {
     ctx: *anyopaque,
-    acquire: *const fn (*anyopaque, u64) anyerror!void,
+    acquire: *const fn (*anyopaque, u64) err_name.Result(void),
     relinquish: *const fn (*anyopaque, u64) void,
 
     pub fn reserve(self: Budget, bytes: u64) !Lease {
-        try self.acquire(self.ctx, bytes);
+        try self.acquire(self.ctx, bytes).unwrap();
         return .{ .budget = self, .bytes = bytes };
     }
 };
@@ -364,14 +365,14 @@ pub const Service = struct {
     session_variants: bool = false,
     key: ?TransferKey,
     budget: ?Budget = null,
-    identity: *const fn (*anyopaque) anyerror!Identity,
+    identity: *const fn (*anyopaque) err_name.Result(Identity),
     /// Optional export-specific identity hook; falls back to `identity` when null.
-    export_identity: ?*const fn (*anyopaque) anyerror!Identity = null,
-    headroom: *const fn (*anyopaque, u64) anyerror!void,
-    export_session: *const fn (*anyopaque, Allocator, []const u8, ?u64) anyerror!Snapshot,
+    export_identity: ?*const fn (*anyopaque) err_name.Result(Identity) = null,
+    headroom: *const fn (*anyopaque, u64) err_name.Result(void),
+    export_session: *const fn (*anyopaque, Allocator, []const u8, ?u64) err_name.Result(Snapshot),
     /// On the inference thread, recheck identity, reserve actual peak bytes and
     /// validate the architecture payload before publishing any cache entry.
-    import_session: *const fn (*anyopaque, []const u8, Decoded, ?u64) anyerror!void,
+    import_session: *const fn (*anyopaque, []const u8, Decoded, ?u64) err_name.Result(void),
 
     pub fn authorizedHeader(self: *const Service, authorization: ?[]const u8) bool {
         const header = authorization orelse return false;
@@ -388,16 +389,16 @@ pub const Service = struct {
     }
 
     pub fn ready(self: *const Service) !void {
-        _ = try self.identity(self.ctx);
+        _ = try self.identity(self.ctx).unwrap();
     }
 
     pub fn readyForExport(self: *const Service) !void {
         const id_fn = self.export_identity orelse self.identity;
-        _ = try id_fn(self.ctx);
+        _ = try id_fn(self.ctx).unwrap();
     }
 
     pub fn admit(self: *const Service, peak: u64) !void {
-        try self.headroom(self.ctx, peak);
+        try self.headroom(self.ctx, peak).unwrap();
     }
 
     pub fn reserve(self: *const Service, bytes: u64) !Lease {
@@ -405,7 +406,7 @@ pub const Service = struct {
     }
 
     pub fn renderPropsFragment(self: *const Service, a: Allocator, rdma: bool) ![]u8 {
-        return self.renderPropsFor(a, rdma, self.identity(self.ctx) catch null);
+        return self.renderPropsFor(a, rdma, self.identity(self.ctx).unwrap() catch null);
     }
 
     pub fn renderPropsFor(self: *const Service, a: Allocator, rdma: bool, id: ?Identity) ![]u8 {
@@ -420,11 +421,11 @@ pub const Service = struct {
         }, .{});
     }
 
-    fn preflight(self: *const Service, req: Request, id_fn: *const fn (*anyopaque) anyerror!Identity) !Identity {
+    fn preflight(self: *const Service, req: Request, id_fn: *const fn (*anyopaque) err_name.Result(Identity)) !Identity {
         if (self.key == null) return error.TransferDisabled;
         if (!self.authorized(req)) return error.Unauthorized;
         if (!std.mem.eql(u8, req.method, "POST")) return error.MethodNotAllowed;
-        return id_fn(self.ctx);
+        return id_fn(self.ctx).unwrap();
     }
 
     pub fn handleHttpExport(self: *const Service, a: Allocator, req: Request) !Response {
@@ -435,7 +436,7 @@ pub const Service = struct {
         defer parsed.deinit();
         const args = parsed.value;
         if (args.session_key.len == 0 or args.deadline_ms == 0) return failure(a, error.BadRequest);
-        const snap = self.export_session(self.ctx, a, args.session_key, args.deadline_ms) catch |err| return failure(a, err);
+        const snap = self.export_session(self.ctx, a, args.session_key, args.deadline_ms).unwrap() catch |err| return failure(a, err);
         defer snap.lease.release();
         defer a.free(snap.ids);
         defer a.free(snap.payload);
@@ -461,10 +462,37 @@ pub const Service = struct {
         // Prepare the reply before committing an import, so an allocation
         // failure after attach cannot turn a successful import into a retry.
         const result = try json(a, 200, .{ .status = "imported", .bytes = req.body.len, .tokens = view.token_bytes.len / 4 });
-        self.import_session(self.ctx, session, view, req.deadline_ms) catch |err| {
+        self.import_session(self.ctx, session, view, req.deadline_ms).unwrap() catch |err| {
             result.deinit(a);
             return failure(a, err);
         };
         return result;
     }
 };
+
+comptime {
+    err_name.assertNoRawErrors(Budget);
+    err_name.assertNoRawErrors(Service);
+    err_name.assertKnown(error{
+        Unauthorized,
+        MethodNotAllowed,
+        BadRequest,
+        NotFound,
+        TransferDisabled,
+        IdentityPending,
+        Duplicate,
+        CommitDeclined,
+        UnsupportedModel,
+        IdentityMismatch,
+        BadChecksum,
+        InvalidEnvelope,
+        NoHeadroom,
+        TooLarge,
+        Overflow,
+        OutOfMemory,
+        Draining,
+        Follower,
+        Unavailable,
+        Timeout,
+    });
+}

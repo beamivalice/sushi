@@ -3,11 +3,11 @@ const std = @import("std");
 const deps = @import("deps_check.zig");
 
 /// Compile Sushi Cooler's Metal library (`sushi.metallib`) from our lean MLX stock
-/// instantiation files under `src/tensor/metallib/`, the small whole-file MLX
-/// kernels in `lib/mlx-src`, and the generated Sushi Cooler kernel units emitted by
-/// `src/metallib_gen_main.zig`. Stock MLX units use MLX's exact `-fno-fast-math`
-/// flags; generated custom units use `-fmetal-math-mode=safe` so their math mode
-/// and FP32 transcendental functions match `MTLCompileOptions.mathMode = Safe`
+/// instantiation files under `src/tensor/metallib/`, the vendored MIT MSL kernel
+/// headers and `fence.metal` under `src/tensor/metallib/mlx/`, and the generated
+/// Sushi Cooler kernel units emitted by `src/metallib_gen_main.zig`. Stock MLX units
+/// use MLX's exact `-fno-fast-math` flags; generated custom units use `-fmetal-math-mode=safe`
+/// so their math mode and FP32 transcendental functions match `MTLCompileOptions.mathMode = Safe`
 /// (used by MLX's `fast::metal_kernel`) byte for byte.
 pub const SushiMetallibs = struct {
     /// Shipping library installed to `zig-out/lib/sushi.metallib` (excludes test & ubench-only kernels).
@@ -119,6 +119,7 @@ pub fn addSushiMetallib(
         }
     }
     for (folders) |folder| {
+        if (std.mem.eql(u8, folder, "mistral5")) continue;
         if (built_archs.len > 0) {
             var included = false;
             for (built_archs) |a| included = included or std.mem.eql(u8, a, folder);
@@ -140,6 +141,11 @@ pub fn addSushiMetallib(
         .target = host,
         .optimize = .Debug,
     });
+    const gen_exl3_spec_mod = b.createModule(.{
+        .root_source_file = b.path("src/exl3_spec.zig"),
+        .target = host,
+        .optimize = .Debug,
+    });
     const exl3_gen_mod = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
         .target = host,
@@ -147,6 +153,7 @@ pub fn addSushiMetallib(
         .imports = &.{
             .{ .name = "mlx_host", .module = exl3_host_stub },
             .{ .name = "sushi_device", .module = gen_device_mod },
+            .{ .name = "sushi_exl3_spec", .module = gen_exl3_spec_mod },
         },
     });
     const gen_options = b.addOptions();
@@ -182,7 +189,7 @@ pub fn addSushiMetallib(
         compile.addArg("-MF");
         _ = compile.addDepFileOutputArg2(b.fmt("sushi_{s}.d", .{stem}), .{});
         compile.addFileArg2(b.path(b.fmt("src/tensor/metallib/{s}.metal", .{stem})), .{});
-        compile.addDirectoryArg2(b.path("lib/mlx-src"), .{ .prefix = "-I" });
+        compile.addDirectoryArg2(b.path("src/tensor/metallib"), .{ .prefix = "-I" });
         compile.addArg("-o");
         const part = compile.addOutputFileArg2(b.fmt("sushi_{s}.metallib", .{stem}), .{});
         link.addFileArg2(part, .{});
@@ -209,8 +216,8 @@ pub fn addSushiMetallib(
         compile.addArg("-MMD");
         compile.addArg("-MF");
         _ = compile.addDepFileOutputArg2(b.fmt("mlx_{s}.d", .{stem}), .{});
-        compile.addFileArg2(b.path(b.fmt("lib/mlx-src/mlx/backend/metal/kernels/{s}.metal", .{stem})), .{});
-        compile.addDirectoryArg2(b.path("lib/mlx-src"), .{ .prefix = "-I" });
+        compile.addFileArg2(b.path(b.fmt("src/tensor/metallib/mlx/backend/metal/kernels/{s}.metal", .{stem})), .{});
+        compile.addDirectoryArg2(b.path("src/tensor/metallib"), .{ .prefix = "-I" });
         compile.addArg("-o");
         const part = compile.addOutputFileArg2(b.fmt("mlx_{s}.metallib", .{stem}), .{});
         link.addFileArg2(part, .{});

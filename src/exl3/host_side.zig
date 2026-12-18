@@ -15,6 +15,7 @@ pub fn enter(s: mlx.mlx_stream) Scope {
 
 /// The side of stream `s`: 1 the engine's, 0 MLX's.
 pub fn of(s: mlx.mlx_stream) u1 {
+    if (comptime two and @hasDecl(mlx, "enable_mlx") and !mlx.enable_mlx) return 1;
     return if (two) @intFromBool(mlx.engine.isStream(s)) else 0;
 }
 
@@ -32,7 +33,8 @@ pub fn arenaActive() bool {
 
 /// The side an array made now, with no stream to say, belongs to.
 pub fn making() u1 {
-    return if (two) @intFromBool(mlx.engine.active) else 0;
+    if (comptime two and @hasDecl(mlx, "enable_mlx") and !mlx.enable_mlx) return 1;
+    return if (two) @intFromBool(mlx.engine.isActive()) else 0;
 }
 
 /// A host array just made, or the error of a host that could not make it: MLX's maker never fails, an engine's may
@@ -51,7 +53,7 @@ pub const counter_words: usize = if (counted) mlx.engine.counter_words else 0;
 
 /// The counters a counted launch on stream `s` may use: the host engine's page's on its own stream, else none.
 pub fn counters(s: mlx.mlx_stream) usize {
-    return if (counted) (if (mlx.engine.enabled and mlx.engine.isStream(s)) counter_words else 0) else 0;
+    return if (counted) (if (mlx.engine.isEnabled() and mlx.engine.isStream(s)) counter_words else 0) else 0;
 }
 
 /// A launch whose last output is the host engine's counter page (`mlx.kernelApplyCounted`); null where the stream has none.

@@ -66,7 +66,7 @@ pub fn freeTokens(tokens: *[token_slots]?Arr) void {
 pub fn begin(st: *State, host: *const ArenaHost, s: mlx.mlx_stream, mix: Mix) !bool {
     if (!st.planned) return false;
     // An arena execution is already open: a sample cannot remake its token ring in arena scratch.
-    if (plan.session.mode != .off) return false;
+    if (plan.current().mode != .off) return false;
     try remakeTokens(st, s);
     if (mix.rows > @max(st.rows_max, 1)) {
         st.wide = core.widePhase();
@@ -112,7 +112,7 @@ pub fn token(st: *State, s: mlx.mlx_stream, lazy: Arr) !Arr {
 pub fn forced(st: *State, s: mlx.mlx_stream, id: u32) !?Arr {
     if (!st.planned) return null;
     // A fixed token ring slot cannot be remade inside an open arena execution: the caller's `tokenArray(id)` serves.
-    if (plan.session.mode != .off and needsRemake(st)) return null;
+    if (plan.current().mode != .off and needsRemake(st)) return null;
     try remakeTokens(st, s);
     const turn = try freeToken(st);
     const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(st.tokens[turn].?));

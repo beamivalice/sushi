@@ -784,6 +784,27 @@ fn parseVision(obj: std.json.ObjectMap) !Vision {
     return v;
 }
 
+fn unwrapConfigPtr(c: anytype) @TypeOf(if (@typeInfo(@TypeOf(c)) == .pointer and @typeInfo(@typeInfo(@TypeOf(c)).pointer.child) == .pointer) c.* else c) {
+    return if (@typeInfo(@TypeOf(c)) == .pointer and @typeInfo(@typeInfo(@TypeOf(c)).pointer.child) == .pointer) c.* else c;
+}
+
+pub fn of(c: anytype) ?Config {
+    return if (unwrapConfigPtr(c).ownConfig(Config)) |p| p.* else null;
+}
+
+pub fn ofPtr(c: anytype) ?*const Config {
+    return unwrapConfigPtr(c).ownConfig(Config);
+}
+
+pub fn ofMut(c: anytype) ?*Config {
+    return unwrapConfigPtr(c).ownConfigMut(Config);
+}
+
+pub fn set(c: anytype, v: ?Config) void {
+    const p = unwrapConfigPtr(c);
+    if (v) |val| p.setOwnConfig(val) else p.clearOwnConfig();
+}
+
 /// The DeepSeek part of the parse, onto the shared `ModelConfig` (taken as `anytype`: this file stays free of `model.zig`).
 pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     var c = try parse(cfg_obj, root);
@@ -812,7 +833,7 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
         config.qv_temporal_patch = 1;
     }
     if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try sushi_exl3.parseQuantBlock(b)).rate;
-    config.dsv41 = c;
+    config.setOwnConfig(c);
     config.serve_defaults = Config.serveDefaults(@TypeOf(config.serve_defaults));
 }
 

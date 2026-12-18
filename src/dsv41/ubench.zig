@@ -3,6 +3,7 @@
 //! indexer's and the row stores' working set, the attention span arms, and the decode top-k. Run by `sushi-ubench`,
 //! never by a test.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const mlx = @import("../mlx.zig");
 const io_util = @import("../io_util.zig");
 const report = @import("../ubench_report.zig");
@@ -675,13 +676,7 @@ pub const picks_glue: report.Bench = .{
     .run = runPicksGlue,
 };
 
-pub const LINK_SOURCE: [:0]const u8 =
-    \\const uint i = thread_position_in_grid.x;
-    \\if (i >= uint(topk_shape[0]) * uint(topk_shape[1])) return;
-    \\out[i] = topk[i];
-    \\if (i == 0u && float(rows[0]) == 1.5e30f) out[0] = ids[0];
-    \\if (i == 0u && ids[0] == -7) out[0] = topk[1];
-;
+pub const LINK_SOURCE = arch_msl.ub.LINK_SOURCE;
 
 var link_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -1116,13 +1111,7 @@ pub const launch_fusions: report.Bench = .{
     .run = runLaunchFusions,
 };
 
-pub const FUSION_LINK_SOURCE: [:0]const u8 =
-    \\const uint i = thread_position_in_grid.x;
-    \\if (i >= uint(N)) return;
-    \\out[i] = base[i];
-    \\if (i == 0u && float(dep_a[0]) == 1.5e30f) out[0] = T(float(dep_b[0]));
-    \\if (i == 0u && float(dep_b[1]) == 1.5e30f) out[0] = T(float(dep_a[1]));
-;
+pub const FUSION_LINK_SOURCE = arch_msl.ub.FUSION_LINK_SOURCE;
 
 var fusion_link_kernel: ?mlx.mlx_fast_metal_kernel = null;
 

@@ -97,53 +97,8 @@ const Trunk = trunk.Trunk;
 const trunk_kernels = @import("trunk_kernels.zig");
 const trunk_ops = @import("trunk_ops.zig");
 
-/// Compile MoE routing (negate→argpartition→slice→softmax→take_along_axis→sum→expand→divide)
-/// into a single fused kernel. Input: router_logits. Outputs: inds, norm_scores.
-/// shapeless=false: slice bounds derive from input ndim, so the closure must
-/// re-trace per input shape. MoE inference only sees two shapes in practice
-/// (decode seq_len=1, prefill seq_len=N), so the trace cost amortizes after
-/// the first prefill + first decode.
-pub fn compileMoeRouting(self: *Trunk) void {
-    // MiMo's sigmoid chain takes the per-layer expert_bias as a second input and runs uncompiled.
-    if (self.config.moe_sigmoid_router) return;
-    const raw_closure = mlx.mlx_closure_new_func_payload(
-        &moeRoutingClosureCallback,
-        @ptrCast(self),
-        null,
-    );
-    var compiled = mlx.mlx_closure{ .ctx = null };
-    const rc = mlx.mlx_compile(&compiled, raw_closure, false);
-    _ = mlx.mlx_closure_free(raw_closure);
-    if (rc == 0 and compiled.ctx != null) {
-        self.closures.moe_routing = compiled;
-        log.info("MoE routing compiled (kernel fusion enabled)\n", .{});
-    }
-}
-
-/// Pure subgraph for MoE routing. Inputs:
-///   [0] router_logits — shape [..., num_experts]
-/// Outputs:
-///   [0] inds         — shape [..., K], int32 expert indices (top-K)
-///   [1] norm_scores  — shape [..., K], renormalized top-K softmax weights
-///
-/// The sigma-MoE per-expert-scale path stays outside the closure because it
-/// branches on per-layer weights at model-load time.
-fn moeRoutingClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-    const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const k: c_int = @intCast(self.config.num_experts_per_tok);
-
-    var router_logits = mlx.mlx_array_new();
-    if (mlx.mlx_vector_array_get(&router_logits, input, 0) != 0) return -1;
-    defer _ = mlx.mlx_array_free(router_logits);
-
-    const inds_norm = self.moeRoutingUncompiled(router_logits, k) catch return -1;
-    defer _ = mlx.mlx_array_free(inds_norm.inds);
-    defer _ = mlx.mlx_array_free(inds_norm.norm_scores);
-
-    const out_arr = [_]mlx.mlx_array{ inds_norm.inds, inds_norm.norm_scores };
-    res.* = mlx.mlx_vector_array_new_data(&out_arr, 2);
-    return 0;
-}
+/// No-op on Sushi Cooler (zero MLX JIT closures).
+pub fn compileMoeRouting(_: *Trunk) void {}
 /// Result type for the MoE routing helpers. Both fields are owned arrays —
 /// caller is responsible for freeing them.
 pub const MoeRouting = struct { inds: mlx.mlx_array, norm_scores: mlx.mlx_array, gate_logit: mlx.mlx_array = .{ .ctx = null } };
@@ -274,22 +229,6 @@ fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?Ro
             null,
         )) |fused| return fused;
     }
-    if (self.closures.moe_routing) |compiled| {
-        const in_arr = [_]mlx.mlx_array{router_logits};
-        const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 1);
-        defer _ = mlx.mlx_vector_array_free(in_vec);
-        var out_vec = mlx.mlx_vector_array{ .ctx = null };
-        try mlx.check(mlx.mlx_closure_apply(&out_vec, compiled, in_vec));
-        defer _ = mlx.mlx_vector_array_free(out_vec);
-
-        var inds = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(inds);
-        try mlx.check(mlx.mlx_vector_array_get(&inds, out_vec, 0));
-        var norm_scores = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(norm_scores);
-        try mlx.check(mlx.mlx_vector_array_get(&norm_scores, out_vec, 1));
-        return .{ .inds = inds, .norm_scores = norm_scores };
-    }
     return self.moeRoutingUncompiled(router_logits, k);
 }
 // ── Sparse MoE MLP ──
@@ -364,7 +303,7 @@ fn fusedSortedExpertDown(
     }
 
     const is_mxfp8 = down_qp.mode == .mxfp8 or (down_qp.mode == .affine and down_qp.bits == 8 and down_qp.group_size == 32 and bi.ctx == null);
-    if (!fp8_block.reference_route and is_mxfp8) {
+    if (!fp8_block.shared().reference_route and is_mxfp8) {
         if (!fp8_int8_nax.canGatherMxfp8(@intCast(rows), experts, inter, dt, w, sc, true)) return null;
         const qa = (try fp8_int8_nax.quantizeSwigluRowsGs(s, gate_3d.*, up_3d.*, true, 32, null)) orelse return null;
         defer qa.deinit();
@@ -705,7 +644,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         _ = mlx.mlx_array_free(value);
     };
     const shared_eligible = streamSharedEarlyApplies(self.config.expert_layout == .exl3_k4 and mw.shared_expert_gate != .absent and !arch_kernels.moeStandin().moe_shared, mlx.getShape(inds));
-    const swap_tolerance = expert_plan.pick_tolerance;
+    const swap_tolerance = expert_plan.shared().pick_tolerance;
     var swap_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(swap_logits);
     if (expertSwapKind(swap_tolerance, mw.expert_bias != null, self.config.moe_sigmoid_router, self.imatrix != null, mlx.getShape(inds))) |kind| if (router_logits.ctx != null) {
@@ -844,7 +783,7 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
     }
     const routed_ids = if (!dry and spec_host != null) try self.allocator.dupe(u16, occurrences) else &[_]u16{};
     defer if (routed_ids.len > 0) self.allocator.free(routed_ids);
-    if (!dry and swap_logits.ctx != null) try swapMissedExperts(self, engine, stream_ctx.layer, occurrences, swap_logits, expert_plan.pick_tolerance);
+    if (!dry and swap_logits.ctx != null) try swapMissedExperts(self, engine, stream_ctx.layer, occurrences, swap_logits, expert_plan.shared().pick_tolerance);
     detail.read_ns = sync_clock.lap();
     if (!dry) engine.noteRoute(stream_ctx.layer, self.moe_layers.?[stream_ctx.layer].attn == .full, detail);
     var prepared = if (dry) blk: {
@@ -1462,7 +1401,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
     if (moe_prof) {
         try mlx.check(mlx.mlx_array_eval(inds));
         try mlx.check(mlx.mlx_array_eval(norm_scores));
-        forward_diag.decode_prof.moe_router_ns += mclk.lap();
+        forward_diag.shared().decode_prof.moe_router_ns += mclk.lap();
     }
 
     const x_shape = mlx.getShape(expert_x);
@@ -1498,7 +1437,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
         if (grouped_rows) trunk.mtp_verify_expert_rows_calls +%= 1;
         cost_arm = 1;
     } else if (imx == null and self.expert_bf16_kernels and
-        self.config.hidden_act == .silu and self.closures.geglu == null and
+        self.config.hidden_act == .silu and
         !arch_kernels.moeStandin().moe_gateup and !arch_kernels.moeStandin().moe_down and
         mw.switch_gate_s.ctx == null and mw.switch_up_s.ctx == null and mw.switch_down_s.ctx == null and
         B * S >= 1 and B * S <= expert_bf16.RESIDENT_MAX_ROWS and
@@ -1614,7 +1553,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
                 self.s,
             );
 
-            const fused_down = if (imx == null and self.config.hidden_act == .silu and self.closures.geglu == null and
+            const fused_down = if (imx == null and self.config.hidden_act == .silu and
                 !self.verifyFeatureEnabled(.down_reduce, verify_rows, B, S) and
                 mw.switch_down_s.ctx != null and mlx.streamIsGpu(self.s))
                 try fusedSortedExpertDown(self.s, &gate_out_3d, &up_out_3d, sorted_inds, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, down_qp)
@@ -1740,7 +1679,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
 
     if (moe_prof) {
         try mlx.check(mlx.mlx_array_eval(down_out));
-        forward_diag.decode_prof.moe_experts_ns += mclk.lap();
+        forward_diag.shared().decode_prof.moe_experts_ns += mclk.lap();
     }
 
     // Weight by scores: down_out * norm_scores[..., None] → sum over K.

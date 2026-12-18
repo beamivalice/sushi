@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const cost = @import("mtp_group_cost.zig");
 const testing = std.testing;
@@ -788,11 +789,17 @@ test "sustained speculation ends a recovery burst and restarts the idle requirem
     try testing.expectEqual(@as(u8, 1), recovery.rounds);
 }
 
-/// Test seam: `false` runs the solo-slot path the planner does not own.
-pub var enabled_override: ?bool = null;
+pub const SharedState = struct {
+    /// Test seam: `false` runs the solo-slot path the planner does not own.
+    enabled_override: ?bool = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "mtp_group_planner_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn enabled() bool {
-    return enabled_override orelse true;
+    return shared().enabled_override orelse true;
 }
 
 pub const Execution = struct {

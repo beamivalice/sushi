@@ -3,8 +3,11 @@
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const tokenizer = @import("text/tokenizer.zig");
+pub const arch_registry_test = @import("arch/registry.zig");
 
 comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    @import("arch/registry.zig").exportChatAlways();
     _ = @import("test_note.zig");
 }
 

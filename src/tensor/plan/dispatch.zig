@@ -148,7 +148,7 @@ pub fn formatArenaRefusal(
 
 /// Logs a narrow or wide arena overflow refusal when `core.refused_wide` is latched and returns `true`.
 pub fn logArenaRefusal(log_tag: []const u8, rows: usize, at: usize, region_rows: usize) bool {
-    const r = core.refused_wide orelse return false;
+    const r = core.refusedWide() orelse return false;
     var buf: [384]u8 = undefined;
     if (formatArenaRefusal(&buf, log_tag, rows, at, region_rows, r)) |line| {
         log.err("{s}\n", .{line});

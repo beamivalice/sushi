@@ -1,44 +1,54 @@
 //! Host memory a fill is writing. A pass of the engine that reads any of it is refused at its commit: the GPU would
 //! read bytes the host has not finished.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 
 const max_marks = 2048;
-var mu: std.Io.Mutex = .init;
-var begin: [max_marks]usize = @splat(0);
-var end: [max_marks]usize = @splat(0);
-var count: usize = 0;
-/// Nonzero while any fill is in flight: the commit of a pass costs this one compare when none is.
-pub var live: std.atomic.Value(u32) = .init(0);
+const State = struct {
+    mu: std.Io.Mutex = .init,
+    begin: [max_marks]usize = @splat(0),
+    end: [max_marks]usize = @splat(0),
+    count: usize = 0,
+    live: std.atomic.Value(u32) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(State, "fill_marks_state", .{});
 
-fn lock() std.Io {
+/// Nonzero while any fill is in flight: the commit of a pass costs this one compare when none is.
+pub inline fn liveCount() u32 {
+    return state_cell.get().live.load(.acquire);
+}
+
+fn lock(st: *State) std.Io {
     const io = std.Io.Threaded.global_single_threaded.io();
-    mu.lockUncancelable(io);
+    st.mu.lockUncancelable(io);
     return io;
 }
 
 /// A fill of `[base, base + len)` has begun. More marks than `max_marks` is a programming error, not a quiet drop.
 pub fn add(base: usize, len: usize) void {
-    const io = lock();
-    defer mu.unlock(io);
-    if (count == max_marks) @panic("fill_marks: too many fills in flight");
-    begin[count] = base;
-    end[count] = base + len;
-    count += 1;
-    _ = live.fetchAdd(1, .release);
+    const st = state_cell.get();
+    const io = lock(st);
+    defer st.mu.unlock(io);
+    if (st.count == max_marks) @panic("fill_marks: too many fills in flight");
+    st.begin[st.count] = base;
+    st.end[st.count] = base + len;
+    st.count += 1;
+    _ = st.live.fetchAdd(1, .release);
 }
 
 /// The fill that began at `base` is over.
 pub fn remove(base: usize) void {
-    const io = lock();
-    defer mu.unlock(io);
-    for (0..count) |i| {
-        if (begin[i] != base) continue;
-        count -= 1;
-        begin[i] = begin[count];
-        end[i] = end[count];
-        begin[count] = 0;
-        end[count] = 0;
-        _ = live.fetchSub(1, .release);
+    const st = state_cell.get();
+    const io = lock(st);
+    defer st.mu.unlock(io);
+    for (0..st.count) |i| {
+        if (st.begin[i] != base) continue;
+        st.count -= 1;
+        st.begin[i] = st.begin[st.count];
+        st.end[i] = st.end[st.count];
+        st.begin[st.count] = 0;
+        st.end[st.count] = 0;
+        _ = st.live.fetchSub(1, .release);
         return;
     }
 }
@@ -61,12 +71,13 @@ pub const Snapshot = struct {
 };
 
 pub fn snapshot() Snapshot {
-    const io = lock();
-    defer mu.unlock(io);
+    const st = state_cell.get();
+    const io = lock(st);
+    defer st.mu.unlock(io);
     var out: Snapshot = .{};
-    @memcpy(out.begin[0..count], begin[0..count]);
-    @memcpy(out.end[0..count], end[0..count]);
-    out.n = count;
+    @memcpy(out.begin[0..st.count], st.begin[0..st.count]);
+    @memcpy(out.end[0..st.count], st.end[0..st.count]);
+    out.n = st.count;
     return out;
 }
 
@@ -82,5 +93,5 @@ test "fill marks: a range meets a fill in flight only between its add and remove
     try testing.expect(!held.meets(1100, 10));
     remove(1000);
     try testing.expect(!snapshot().meets(1050, 10));
-    try testing.expectEqual(@as(u32, 0), live.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), liveCount());
 }

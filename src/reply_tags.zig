@@ -5,17 +5,22 @@
 //! and `tokenizer.zig` so `tool_syntax`, `tool_reading`, `stop_sequences`,
 //! `think_tags`, `tool_calls`, `tool_schema`, and `chat` layer strictly above it.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const testing = std.testing;
 const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
+const reply_lead = @import("text/tag_lead.zig");
 
 /// Bytes every reading search has covered on this thread (the tool-call reading and the think-tag passes beside it): a
 /// test holds the work of a whole reply to a multiple of its text, so a pass that rereads the text per call shows.
-pub threadlocal var work: usize = 0;
+pub const work_tls = shared_cell.SharedThreadLocal(usize, "reply_tags_work_tls", 0);
+pub inline fn workPtr() *usize {
+    return work_tls.get();
+}
 
 /// Records that a reading search covered `n` bytes.
 pub fn charge(n: usize) void {
-    work +|= n;
+    work_tls.get().* +|= n;
 }
 
 /// The first place a needle stands at or after a byte, asked for rising bytes: an answer stays valid for every byte
@@ -216,7 +221,7 @@ pub fn lastRenderedCloseBefore(text: []const u8, end: usize) ?TagAt {
 
 /// The bytes a reply's text carries before a think tag the model wrote as its own special token
 /// (`decodeReply`); a Unicode noncharacter, so a plain piece never spells it.
-pub const tag_lead = "\u{fdd1}";
+pub const tag_lead = reply_lead.tag_lead;
 
 /// How a reply's text tells the model's structure from text that spells it: resolved once for a model from its
 /// tokenizer (`readingOf`), and the one value every reading of a reply takes.
@@ -490,14 +495,10 @@ pub const ReplyDecoder = struct {
 };
 
 /// Bytes of `tag_lead` that end right before `at` (0 or its length).
-pub fn leadLenBefore(text: []const u8, at: usize) usize {
-    return if (std.mem.endsWith(u8, text[0..at], tag_lead)) tag_lead.len else 0;
-}
+pub const leadLenBefore = reply_lead.leadLenBefore;
 
 /// Bytes of `tag_lead` that start at `at` (0 or its length).
-pub fn leadLenAt(text: []const u8, at: usize) usize {
-    return if (std.mem.startsWith(u8, text[at..], tag_lead)) tag_lead.len else 0;
-}
+pub const leadLenAt = reply_lead.leadLenAt;
 
 /// `text` as a reader that knows no call lead takes it, owned, or null when it is the same bytes: a call opener the
 /// model wrote as its token stands bare, and `<tool_call` / `[TOOL_CALLS]` spelled by plain pieces carries `tag_lead`
@@ -534,29 +535,13 @@ fn nextTokenOpener(text: []const u8, from: usize) ?usize {
 /// `text` without any `tag_lead`, owned, or null when it holds none. The one exit of the lead: every JSON string the server
 /// writes (`json_text.jsonEscape`) and every parsed call (`tool_calls.parseToolCallsOpen`) takes this,
 /// so a tag no scan consumed reaches a client as the tag the model wrote and never with its lead.
-pub fn withoutLead(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
-    if (std.mem.indexOf(u8, text, tag_lead) == null) return null;
-    const out = try allocator.alloc(u8, text.len - std.mem.count(u8, text, tag_lead) * tag_lead.len);
-    var n: usize = 0;
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, text, from, tag_lead)) |at| {
-        @memcpy(out[n..][0 .. at - from], text[from..at]);
-        n += at - from;
-        from = at + tag_lead.len;
-    }
-    @memcpy(out[n..], text[from..]);
-    return out;
-}
+pub const withoutLead = reply_lead.withoutLead;
 
 /// Byte length of `text` with every `tag_lead` removed (zero allocation).
-pub fn bareLen(text: []const u8) usize {
-    return text.len - std.mem.count(u8, text, tag_lead) * tag_lead.len;
-}
+pub const bareLen = reply_lead.bareLen;
 
 /// Whether `text` contains any `tag_lead` marker (zero allocation).
-pub fn hasLead(text: []const u8) bool {
-    return std.mem.indexOf(u8, text, tag_lead) != null;
-}
+pub const hasLead = reply_lead.hasLead;
 
 /// Length of the think opener that STARTS `text` in this reading (its lead included).
 pub fn thinkOpenLenAt(reading: Reading, text: []const u8) ?usize {

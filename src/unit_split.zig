@@ -1,0 +1,58 @@
+//! Compile-unit identity for `-Dunits` builds.
+//!
+//! Each `.o` compile unit sets `pub const sushi_unit = .<name>;` on its root file
+//! (`src/cooler_unit.zig` -> `.cooler`, `src/exl3/unit.zig` -> `.exl3`). The host/link
+//! unit omits `sushi_unit` so `shared_cell.in_unit == false` and it owns all process-wide
+//! `Shared(T)` / `SharedThreadLocal(T)` cells.
+//!
+//! When `-Dunits=false` or `builtin.is_test`, all flags are `false` and every cross-unit
+//! wrapper compiles to a direct local call with zero overhead.
+const root = @import("root");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+
+pub const Unit = enum {
+    monolithic,
+    host,
+    engine,
+    cooler,
+    exl3,
+    qwen4,
+    dsv41,
+    step5,
+    bento,
+    metallib_resolve,
+    link,
+};
+
+pub const units_enabled: bool = @hasDecl(build_options, "units") and build_options.units and !builtin.is_test;
+
+pub const current: Unit = if (!units_enabled)
+    .monolithic
+else if (@hasDecl(root, "sushi_unit"))
+    @as(Unit, root.sushi_unit)
+else
+    .host;
+
+pub const is_bento: bool = units_enabled and current == .bento;
+
+/// True when this compile unit calls Cooler via C-ABI `extern` symbols (`sushi_cooler_*`)
+/// instead of compiling Cooler implementation bodies locally.
+pub const call_cooler_extern: bool = units_enabled and current != .cooler;
+
+/// True when this compile unit exports Cooler C-ABI symbols (`sushi_cooler_*`).
+pub const export_cooler: bool = units_enabled and current == .cooler;
+
+/// True when this compile unit calls EXL3 via C-ABI `extern` symbols (`sushi_exl3_*`)
+/// instead of compiling EXL3 implementation bodies locally.
+pub const call_exl3_extern: bool = units_enabled and current != .exl3;
+
+/// True when this compile unit exports EXL3 C-ABI symbols (`sushi_exl3_*`).
+pub const export_exl3: bool = units_enabled and current == .exl3;
+
+/// True when this compile unit (`host.o`) calls the arch-agnostic engine via C-ABI `extern`
+/// symbols (`sushi_engine_*`) instead of compiling engine bodies locally.
+pub const call_engine_extern: bool = units_enabled and current == .host;
+
+/// True when this compile unit (`engine.o`) exports engine C-ABI symbols (`sushi_engine_*`).
+pub const export_engine: bool = units_enabled and current == .engine;

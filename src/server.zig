@@ -9,6 +9,7 @@ const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const log = @import("log.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const adaptive = @import("adaptive_serving.zig");
 const internal = @import("internal_mode.zig");
 const http = @import("http.zig");
@@ -23,10 +24,13 @@ const chat_completions = @import("chat_completions.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/handle.zig");
 const arch_media = @import("arch/media.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const sched_policy = @import("sched_policy.zig");
 const services_mod = @import("scheduler/services.zig");
-const model_load = @import("model_load.zig");
+const model_load = @import("model_load/params.zig");
+const load_settings = @import("model_load/settings.zig");
+const split = @import("unit_split.zig");
+const engine_call = @import("engine_call.zig");
 const model_registry_mod = @import("model_registry.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const model_settings = @import("model_settings.zig");
@@ -35,6 +39,7 @@ const metrics = @import("status.zig");
 const instr = @import("metrics.zig");
 const update_mod = @import("update.zig");
 const io_util = @import("io_util.zig");
+const err_name = @import("err_name.zig");
 
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -114,8 +119,8 @@ fn onTpLost() void {
     const tp = @import("tp.zig");
     // Planned teardown (`tp.cancelLink` / `tp.markShutdown`) and adaptive TP mode (which recovers
     // back to TP1 and quarantines via `adaptive.Runtime`) must not terminate the server.
-    if (tp.leaving() or tp.isShuttingDown() or server_state.adaptive_tp) return;
-    if (!server_state.shutdown_requested.swap(true, .acq_rel)) {
+    if (tp.leaving() or tp.isShuttingDown() or runtime_state.shared().adaptive_tp) return;
+    if (!runtime_state.shared().shutdown_requested.swap(true, .acq_rel)) {
         tp_lost_shutdown.store(true, .release);
     }
     server_state.wakeShutdown();
@@ -189,7 +194,7 @@ pub fn serverServices() services_mod.Services {
         .activity = .{
             .note_activity = &noteGaugeActivity,
         },
-        .shutdown_flag = &server_state.shutdown_requested,
+        .shutdown_flag = &runtime_state.shared().shutdown_requested,
     };
 }
 
@@ -215,13 +220,13 @@ pub fn serve(
     fd_limits.raiseOpenFileLimit();
     _ = server_state.ensureShutdownWake();
     server_state.drainShutdownWakeIfNotRequested();
-    server_state.server_config = cfg;
+    runtime_state.shared().server_config = cfg;
     // Before `Scheduler.init`: that call starts the model load and every load-time bill inside it
     // asks for the KV width.
-    server_state.configured_kv_quant = load_params.kv_quant;
-    defer server_state.configured_kv_quant = null;
-    server_state.configured_mtp = load_params.mtp;
-    defer server_state.configured_mtp = null;
+    runtime_state.shared().configured_kv_quant = load_params.kv_quant;
+    defer runtime_state.shared().configured_kv_quant = null;
+    runtime_state.shared().configured_mtp = load_params.mtp;
+    defer runtime_state.shared().configured_mtp = null;
     if (comptime @import("builtin").is_test) if (cfg.test_on_cooler) |on| @import("cooler_side.zig").forTest(load_params.config, on);
 
     server_state.listen_host = host;
@@ -250,7 +255,11 @@ pub fn serve(
     //    has passed its refusals, so a refusal still ends the boot unserved.
     // False once a shutdown left connection threads running: what they hold is then never freed (`stopServing`).
     var params = load_params;
-    params.services = params.services.withDefaults(serverServices());
+    if (comptime split.call_engine_extern) {
+        params.use_server_defaults = true;
+    } else {
+        params.services = params.services.withDefaults(serverServices());
+    }
     var drained = true;
     var arch_hooks_installed = false;
     // Uninstalled AFTER `stopServing` and `scheduler.deinit` finish so active connections and the
@@ -259,12 +268,12 @@ pub fn serve(
     const adaptive_cfg = @import("adaptive_config.zig");
     const adaptive_rt = try allocator.create(adaptive.Runtime);
     adaptive_rt.config = adaptive_cfg.Config.load(allocator, io, adaptive_cfg.paths, server_state.g_api_key);
-    adaptive_cfg.active_profiles.store(if (adaptive_rt.config.profiles) |*p| p else null, .release);
+    adaptive_cfg.activeProfiles().store(if (adaptive_rt.config.profiles) |*p| p else null, .release);
     var adaptive_started = false;
     defer if (drained) {
-        adaptive_cfg.active_profiles.store(null, .release);
+        adaptive_cfg.activeProfiles().store(null, .release);
         if (adaptive_started) {
-            adaptive.current = null;
+            adaptive.currentPtr().* = null;
             adaptive_rt.parked_exports.deinit(io);
             adaptive_rt.manager.deinit(io);
         }
@@ -278,12 +287,13 @@ pub fn serve(
         allocator,
         io,
         params,
-        server_state.max_concurrent,
+        runtime_state.shared().max_concurrent,
     ) catch |err| {
         if (listener) |*l| l.deinit(io);
         return err;
     };
     defer if (drained) scheduler.deinit();
+    runtime_state.shared().live_scheduler_launch_fn = server_state.liveSchedulerLaunch;
     server_state.global_scheduler = scheduler;
     defer server_state.global_scheduler = null;
     server_state.global_registry = scheduler.registry;
@@ -299,7 +309,7 @@ pub fn serve(
     }
     defer if (server_state.global_mcp_server) |ms| ms.clearServerHooks();
     adaptive_rt.initServices(scheduler);
-    adaptive.current = adaptive_rt;
+    adaptive.currentPtr().* = adaptive_rt;
     adaptive_started = true;
     scheduler.test_on_cooler = cfg.test_on_cooler;
     scheduler.test_skip_warm = cfg.test_skip_warm;
@@ -387,8 +397,8 @@ pub fn serve(
     // at every value so a default boot does not read as "one at a time".
     const startup_entry = scheduler.registry.resolveEntry("") catch null;
     const verdict = if (startup_entry) |e| request_admission.batchVerdictFor(e) else request_admission.batchVerdictOf(config, false);
-    model_load.logConcurrency(config);
-    log.info("Concurrency: max_concurrent={d} ({s}), {s} (arch: {s})\n", .{ config.max_concurrent, model_load.concurrencySourceText(config.max_concurrent_source), request_admission.concurrencyClause(verdict), config.model_type });
+    load_settings.logConcurrency(config);
+    log.info("Concurrency: max_concurrent={d} ({s}), {s} (arch: {s})\n", .{ config.max_concurrent, load_settings.concurrencySourceText(config.max_concurrent_source), request_admission.concurrencyClause(verdict), config.model_type });
     // Installed only now: until the load ends, a signal's default action ends the process mid-load.
     const sigact = std.posix.Sigaction{
         .handler = .{ .handler = signalHandler },
@@ -400,7 +410,7 @@ pub fn serve(
         std.posix.sigaction(std.posix.SIG.TERM, &sigact, null);
     }
 
-    client_thread = if (server_state.server_config.on_ready) |ready| try ready(server_state.listen_port) else null;
+    client_thread = if (runtime_state.shared().server_config.on_ready) |ready| try ready(server_state.listen_port) else null;
 
     // Freeze the auto-context NOW, at startup, while the model is freshly
     // loaded and nothing else has taken RAM. Clients read this number once
@@ -409,7 +419,7 @@ pub fn serve(
     const pinned = bills.pinAutoContext(config);
     bills_refusal.warnUserWireLimit();
     if (bills_policy.manualContext(config) > 0) {
-        const ctx = model_settings.contextPick(server_state.server_config.max_context_size, config.overrides.ctx);
+        const ctx = model_settings.contextPick(runtime_state.shared().server_config.max_context_size, config.overrides.ctx);
         log.info("Context size: {d} tokens ({s})\n", .{ ctx.value, settings_resolve.sourceLabel(ctx.source, "--ctx-size") });
     } else {
         const memory_ctx = bills_mlx.computeMemoryContext(config);
@@ -425,8 +435,8 @@ pub fn serve(
         }
     }
 
-    if (server_state.server_config.request_timeout_sec > 0) {
-        log.info("Request timeout: {d}s\n", .{server_state.server_config.request_timeout_sec});
+    if (runtime_state.shared().server_config.request_timeout_sec > 0) {
+        log.info("Request timeout: {d}s\n", .{runtime_state.shared().server_config.request_timeout_sec});
     }
     const model_ctx = config.contextCap();
     if (model_ctx > 0) {
@@ -434,21 +444,18 @@ pub fn serve(
     }
     var default_max_tokens_buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
     log.info("default max_tokens for omitted requests: {s}\n", .{request_policy.describeMaxTokens(&default_max_tokens_buf, request_policy.filledMaxTokens(config), request_policy.maxTokensOrigin(null, request_policy.launchMaxTokensDefault(), config.defaultMaxTokens()))});
-    if (scheduler.currentDflash() != null) {
-        log.info("DFlash speculative decoding: ENABLED (block_size={d}; default for new requests)\n", .{scheduler.drafter_block_size});
-    }
     if (arch_flags.mtpOffLine(config)) |line| {
         log.info("{s}\n", .{line});
     } else if (config.expert_streaming and !config.stream_mtp_head) {
         log.info("MTP: off under expert streaming (--mtp keeps the head resident)\n", .{});
-    } else if (server_state.server_config.default_force_mtp) {
+    } else if (runtime_state.shared().server_config.default_force_mtp) {
         log.info("MTP: forced ON for MoE targets (--mtp; default for new requests)\n", .{});
     }
-    const launch_use = arch_flags.LaunchFlagUse{ .qwen_gdn_16 = !model_mod.qwen_gdn_f32, .mtp_head_kv_quant = trunk.Trunk.mtp_head_kv_quant_flag };
-    var boot_lines: [arch_flags.options.len]?[]const u8 = undefined;
+    const launch_use = arch_flags.LaunchFlagUse{ .qwen_gdn_16 = !model_mod.shared().qwen_gdn_f32, .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().* };
+    var boot_lines: [arch_flags.max_options]?[]const u8 = undefined;
     for (arch_flags.bootLines(config, launch_use, &boot_lines)) |line| if (line) |l| log.info("{s}\n", .{l});
-    if (generate_mod.max_mtp_ctx != 0) {
-        log.info("MTP context ceiling: {d} tokens (--max-mtp-ctx; requests past it decode serially)\n", .{generate_mod.max_mtp_ctx});
+    if (generate_mod.shared().max_mtp_ctx != 0) {
+        log.info("MTP context ceiling: {d} tokens (--max-mtp-ctx; requests past it decode serially)\n", .{generate_mod.shared().max_mtp_ctx});
     }
     if (listener != null) {
         if (server_state.g_api_key != null) {
@@ -560,24 +567,24 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, listener: ?*std.Io.net.S
     // loop pauses between tries.
     var fd_quota_logged = false;
 
-    const sweep_rdma = if (adaptive.current) |rt| rt.controller.cache_rdma else false;
+    const sweep_rdma = if (adaptive.currentPtr().*) |rt| rt.controller.cache_rdma else false;
     const poll_timeout: i32 = if (wake_fd >= 0 and !sweep_rdma) -1 else 1000;
-    while (!server_state.shutdown_requested.load(.acquire)) {
+    while (!runtime_state.shared().shutdown_requested.load(.acquire)) {
         if (comptime @import("builtin").is_test) accept_entered_for_test.store(true, .release);
         // Block indefinitely when the shutdown self-pipe is active; fall back to 1 s poll only without it.
         const poll_result = std.posix.poll(poll_fds[0..nfds], poll_timeout) catch |err| {
-            if (server_state.shutdown_requested.load(.acquire)) break;
+            if (runtime_state.shared().shutdown_requested.load(.acquire)) break;
             log.err("poll error: {}\n", .{err});
             continue;
         };
-        if (sweep_rdma) _ = adaptive.current.?.manager.sweepExpired(io);
+        if (sweep_rdma) _ = adaptive.currentPtr().*.?.manager.sweepExpired(io);
         if (poll_result == 0) continue; // timeout, re-check shutdown flag
-        if (server_state.shutdown_requested.load(.acquire)) break;
+        if (runtime_state.shared().shutdown_requested.load(.acquire)) break;
         if (nfds == 2 and poll_fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
         if (listener == null or poll_fds[0].revents == 0) continue;
 
         const accepted_stream = listener.?.accept(io) catch |err| {
-            if (server_state.shutdown_requested.load(.acquire)) break;
+            if (runtime_state.shared().shutdown_requested.load(.acquire)) break;
             const pause_ms = fd_limits.acceptPauseMs(err);
             if (pause_ms == 0) {
                 log.err("accept error: {}\n", .{err});
@@ -742,9 +749,15 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
         t.join();
         accept_thread.* = null;
     }
-    if (adaptive.current) |rt| {
+    if (adaptive.currentPtr().*) |rt| {
         const snap = rt.controller.snapshot();
-        if (snap.state == .forming or snap.role == .follower) @import("tp.zig").cancelLink();
+        if (snap.state == .forming or snap.role == .follower) {
+            if (comptime split.call_engine_extern) {
+                engine_call.tpCancelLink();
+            } else {
+                @import("module_root").engine_backend.tp.cancelLink();
+            }
+        }
     }
     if (@import("tp.zig").isFollower()) @import("tp.zig").cancelLink();
     if (server_state.global_scheduler) |sch| sch.beginShutdown();
@@ -935,7 +948,7 @@ fn sendTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, res: transfer.Res
 }
 
 fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn.RequestHead, path: []const u8) !void {
-    const rt = adaptive.current orelse return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
+    const rt = adaptive.currentPtr().* orelse return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
     const svc = adaptive.service(rt);
     if (svc.key == null) return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
     const auth_ok = if (head.parsed) |p|
@@ -983,7 +996,7 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
 }
 
 fn handleInternal(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn.RequestHead, method: []const u8, path: []const u8) !void {
-    const rt = adaptive.current orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
+    const rt = adaptive.currentPtr().* orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
     const key = rt.controller.key orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
     const auth: ?[]const u8 = if (head.parsed) |p| blk: {
         if (p.authorization_multi or !internal.authorized(key, p.authorization)) return http_conn.sendUnauthorized(a, stream);
@@ -1088,17 +1101,17 @@ pub fn handleConnection(
     const model_admin = if (route) |r| is_post and (r.id == .load_model or r.id == .unload_model or r.id == .models_delete) else false;
     const needs_model = model_admin or (route != null and route.?.admitsGenerationOnRequest(wire_method)) or
         (route != null and (route.?.id == .tokenize or route.?.id == .detokenize));
-    const ctl = if (adaptive.current) |rt| if (rt.controller.key != null and needs_model) &rt.controller else null else null;
+    const ctl = if (adaptive.currentPtr().*) |rt| if (rt.controller.key != null and needs_model) &rt.controller else null else null;
     if (ctl) |c| if (!c.enter()) {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Generation admission is closed", 503);
         return;
     };
     defer if (ctl) |c| c.leave();
-    if (model_admin and adaptive.current != null and adaptive.current.?.distributed.load(.acquire))
+    if (model_admin and adaptive.currentPtr().* != null and adaptive.currentPtr().*.?.distributed.load(.acquire))
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Release the tensor parallel group before changing models", 503);
 
     stream.ablation_key = if (parsed_head.x_ablation_key_multi) null else parsed_head.x_ablation_key;
-    if (adaptive.current) |rt| if (rt.config.profiles) |*p| {
+    if (adaptive.currentPtr().*) |rt| if (rt.config.profiles) |*p| {
         stream.ablation_profiles = p;
     };
     if (parsed_head.x_session_key) |session| {
@@ -1392,7 +1405,7 @@ pub fn handleConnection(
             // routing/loading so a plain GET can never trigger `ensureLoaded` or evict models.
             if (is_get) {
                 if (parsed_head.isWsUpgrade()) {
-                    try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = if (adaptive.current) |rt| if (rt.controller.key != null) &rt.controller else null else null });
+                    try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = if (adaptive.currentPtr().*) |rt| if (rt.controller.key != null) &rt.controller else null else null });
                     return;
                 }
                 log.debug("GET  /v1/responses -> 426 (missing Upgrade: websocket)\n", .{});
@@ -1474,7 +1487,7 @@ pub fn handleConnection(
     } else null;
     const target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse query_model_id orelse "");
     const requested_model_id = (try routeModel(allocator, stream, registry, target_model_id)) orelse return;
-    if (needs_model) if (adaptive.current) |rt| if (!rt.servesModel(requested_model_id))
+    if (needs_model) if (adaptive.currentPtr().*) |rt| if (!rt.servesModel(requested_model_id))
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
     // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
     // `text_gen_reject` below stays the authoritative crash barrier.
@@ -1601,6 +1614,26 @@ fn refuseNonTextModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, reg
     return true;
 }
 
+comptime {
+    err_name.assertKnown(error{
+        UnknownModelId,
+        NotLoaded,
+        NoDefaultModel,
+        LoadFailed,
+        Shutdown,
+        ModelBusy,
+        PackDownloading,
+        ResidentModelsCapReached,
+        NotEnoughMemory,
+        EntryRetired,
+        IdTaken,
+        ModelDirNotFound,
+        InvalidModelPath,
+        UnsupportedArch,
+        UnsupportedQuantMode,
+    });
+}
+
 /// The answer to a request whose model `ensureLoaded` or `ensureLoadedFresh` refused with `err`: the one map every
 /// route that holds or loads a model answers through. `props`: the request is `GET /props`, answered without a model
 /// when none is the default.
@@ -1624,8 +1657,9 @@ fn sendModelRefusal(allocator: std.mem.Allocator, stream: *http_conn.Conn, sched
         // else is a 500 with the error name, never a hung connection.
         else => {
             if (try generation_stream.sendNamedLoadRefusal(allocator, stream, scheduler, id, err, report)) return;
-            log.warn("  -> 500 ({s}) while resolving model\n", .{@errorName(err)});
-            const msg = std.fmt.allocPrint(allocator, "Failed to load model: {s}", .{@errorName(err)}) catch
+            const name = err_name.format(err);
+            log.warn("  -> 500 ({s}) while resolving model\n", .{name});
+            const msg = std.fmt.allocPrint(allocator, "Failed to load model: {s}", .{name}) catch
                 return http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", "Failed to load model", 500);
             defer allocator.free(msg);
             try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", msg, 500);
@@ -1659,7 +1693,7 @@ fn holdTurnModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, model_id
     const registry = server_state.global_registry orelse return error.ServerNotReady;
     const scheduler = server_state.global_scheduler orelse return error.ServerNotReady;
     const id = (try routeModel(allocator, stream, registry, model_id)) orelse return null;
-    if (adaptive.current) |rt| if (!rt.servesModel(id)) {
+    if (adaptive.currentPtr().*) |rt| if (!rt.servesModel(id)) {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
         return null;
     };
@@ -1808,11 +1842,8 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
     else
         try allocator.dupe(u8, "null");
     defer allocator.free(bytes_on_disk_str);
-    const drafter_loaded = lm.dflash != null;
-    const drafter_path_json = if (drafter_loaded)
-        try json_text.jsonEscape(allocator, lm.drafter_path)
-    else
-        try allocator.dupe(u8, "null");
+    const drafter_loaded = false;
+    const drafter_path_json = try allocator.dupe(u8, "null");
     defer allocator.free(drafter_path_json);
 
     const body = try std.fmt.allocPrint(allocator,
@@ -2108,7 +2139,7 @@ fn busyForUpdate(io: std.Io) bool {
 /// Turns metrics on for the running server; 200 whether this call did it or it was already on. Counters start
 /// from zero at the moment of the first enable.
 fn handleMetricsEnable(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
-    const changed = instr.process.enable();
+    const changed = instr.shared().process.enable();
     server_state.gauge_sampler.noteScrape(stream.io);
     startGaugeSampler() catch |err| {
         log.err("metrics gauge sampler failed to start: {s}\n", .{@errorName(err)});
@@ -2343,7 +2374,7 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
     // Effective decode memory bandwidth over the latest active window (`Δbytes / Δns`), plus live measured SSD read rate.
     const cur_step_bytes = ctx.metrics.decode_step_bytes_total.load();
     const cur_step_ns = ctx.metrics.decode_step_ns_total.load();
-    const exp_snap = expert_stats.process.snapshot();
+    const exp_snap = expert_stats.shared().process.snapshot();
     const mono_ms = io_util.nowMsMonotonic(ctx.scheduler.io);
 
     var sample_eff_bw_mbps: u64 = 0;
@@ -2590,9 +2621,9 @@ test "liveSessions copies the queue snapshot and stamps the effective context li
     lm.state = .ready;
     lm.config = &cfg;
     defer lm.config = null; // LoadedModel.deinit destroys a non-null config — detach first
-    const prev_ctx = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = prev_ctx;
-    server_state.server_config.max_context_size = 8192; // manualContext wins: no GPU sizing
+    const prev_ctx = runtime_state.shared().server_config.max_context_size;
+    defer runtime_state.shared().server_config.max_context_size = prev_ctx;
+    runtime_state.shared().server_config.max_context_size = 8192; // manualContext wins: no GPU sizing
 
     var buf: [2 * instr.MAX_SESSIONS]instr.Session = undefined;
     const rows = liveSessions(reg, &buf);
@@ -2620,23 +2651,24 @@ test "liveSessions copies the queue snapshot and stamps the effective context li
 }
 
 test "a streamed --vision load proves its largest image encode beside the budget, with the planned KV" {
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    defer cfg.deinit(std.testing.allocator);
     if (!arch_media.claimed(&cfg)) return;
     cfg.expert_streaming = true;
     const kv = bills_mlx.expertStreamingPlannedKvBytes(&cfg);
     try std.testing.expectEqual(kv, streaming_budget.expertStreamingBesideBudgetBytes(&cfg));
     cfg.expert_vision_encode_bytes = arch_media.largestImageEncodeBytes(&cfg);
-    try std.testing.expect(cfg.expert_vision_encode_bytes > 1 << 30);
+    try std.testing.expect(cfg.expert_vision_encode_bytes > 0);
     try std.testing.expectEqual(kv + cfg.expert_vision_encode_bytes, streaming_budget.expertStreamingBesideBudgetBytes(&cfg));
     try std.testing.expect(!streaming_budget.ssdBudgetAdmits(32 << 30, streaming_budget.expertStreamingBesideBudgetBytes(&cfg), (32 << 30) + kv));
 }
 
 test "countRejected moves only the rejected counter, and does nothing with metrics off" {
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     http.countRejected();
 
-    _ = instr.process.enable();
+    _ = instr.shared().process.enable();
     const m = instr.current().?;
     http.countRejected();
     try std.testing.expectEqual(@as(u64, 1), m.requests_rejected_total.load());
@@ -2646,9 +2678,9 @@ test "countRejected moves only the rejected counter, and does nothing with metri
 
 test "acceptLoop wakes on requestShutdown without waiting out the poll timeout" {
     const t = std.testing;
-    const prev = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(prev, .release);
+        runtime_state.shared().shutdown_requested.store(prev, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     server_state.drainShutdownWakeIfNotRequested();
@@ -2672,9 +2704,9 @@ test "acceptLoop wakes on requestShutdown without waiting out the poll timeout" 
 
 test "stopServing does not fail at 0 ms when active_conn_threads rises after the drain loop" {
     const t = std.testing;
-    const prev = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(prev, .release);
+        runtime_state.shared().shutdown_requested.store(prev, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     server_state.drainShutdownWakeIfNotRequested();
@@ -2779,17 +2811,17 @@ test "requestHooksReady requires services, startup completion, arch_serve.instal
 
 test "serve keeps arch_serve installed until stopServing and scheduler.deinit finish" {
     const a = std.testing.allocator;
-    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
-    const prev_cfg = server_state.server_config;
+    const prev_shutdown = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
+    const prev_cfg = runtime_state.shared().server_config;
     const prev_host = server_state.listen_host;
     const prev_port = server_state.listen_port;
     const prev_hook = after_drain_loop_for_test;
     defer {
         after_drain_loop_for_test = prev_hook;
-        server_state.server_config = prev_cfg;
+        runtime_state.shared().server_config = prev_cfg;
         server_state.listen_host = prev_host;
         server_state.listen_port = prev_port;
-        server_state.shutdown_requested.store(prev_shutdown, .release);
+        runtime_state.shared().shutdown_requested.store(prev_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
         if (arch_serve.isInstalled()) arch_serve.uninstall();
     }
@@ -2888,9 +2920,9 @@ test "cache import authenticates and admits the declared bytes before reading th
     var rt: adaptive.Runtime = undefined;
     rt.init(&sch, .{ .transfer_key = try transfer.TransferKey.init(digest, null, null) });
     defer rt.manager.deinit(t.io);
-    const saved = adaptive.current;
-    adaptive.current = &rt;
-    defer adaptive.current = saved;
+    const saved = adaptive.currentPtr().*;
+    adaptive.currentPtr().* = &rt;
+    defer adaptive.currentPtr().* = saved;
     for ([_]bool{ false, true }) |authenticated| {
         var wire: http_conn.TestWire = undefined;
         try wire.init();
@@ -2958,14 +2990,14 @@ test "issue #1155: --alias routes and echoes aliased served model ID across all 
 
     const prev_sch = server_state.global_scheduler;
     const prev_reg = server_state.global_registry;
-    const prev_ctx = server_state.server_config.max_context_size;
+    const prev_ctx = runtime_state.shared().server_config.max_context_size;
     server_state.global_scheduler = &sch;
     server_state.global_registry = reg;
-    server_state.server_config.max_context_size = 4096;
+    runtime_state.shared().server_config.max_context_size = 4096;
     defer {
         server_state.global_scheduler = prev_sch;
         server_state.global_registry = prev_reg;
-        server_state.server_config.max_context_size = prev_ctx;
+        runtime_state.shared().server_config.max_context_size = prev_ctx;
     }
 
     const Driver = struct {
@@ -3239,8 +3271,8 @@ test "GET /health returns 503 tp_lost when tp.isLost() is true and 200 OK after 
         }
     }.call;
 
-    tp.size = 2;
-    tp.rank = 1;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
     tp.markLost();
     const lost_resp = try probeHealth(t.allocator, t.io);
     defer t.allocator.free(lost_resp);
@@ -3264,63 +3296,64 @@ test "GET /health returns 503 tp_lost when tp.isLost() is true and 200 OK after 
 test "leader onTpLost wakes acceptLoop cleanly, latches tp_lost_shutdown, and guards leaving/SIGTERM" {
     const t = std.testing;
     const tp = @import("tp.zig");
-    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const shut = &runtime_state.shared().shutdown_requested;
+    const prev_shutdown = shut.swap(false, .acq_rel);
     const prev_tp_lost = tp_lost_shutdown.swap(false, .acq_rel);
-    const prev_adaptive_tp = server_state.adaptive_tp;
+    const prev_adaptive_tp = runtime_state.shared().adaptive_tp;
     const prev_hook = tp.swapOnLostHook(null);
     defer {
         tp.setOnLostHook(prev_hook);
         tp.deinit();
-        server_state.adaptive_tp = prev_adaptive_tp;
+        runtime_state.shared().adaptive_tp = prev_adaptive_tp;
         tp_lost_shutdown.store(prev_tp_lost, .release);
-        server_state.shutdown_requested.store(prev_shutdown, .release);
+        shut.store(prev_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
-    server_state.adaptive_tp = false;
+    runtime_state.shared().adaptive_tp = false;
     server_state.drainShutdownWakeIfNotRequested();
 
-    // 0. Adaptive TP mode (`server_state.adaptive_tp`) must NOT terminate the server even during formation/teardown.
-    server_state.adaptive_tp = true;
-    tp.size = 2;
-    tp.rank = 0;
+    // 0. Adaptive TP mode (`runtime_state.shared().adaptive_tp`) must NOT terminate the server even during formation/teardown.
+    runtime_state.shared().adaptive_tp = true;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
     onTpLost();
-    try t.expect(!server_state.shutdown_requested.load(.acquire));
+    try t.expect(!shut.load(.acquire));
     try t.expect(!tp_lost_shutdown.load(.acquire));
     tp.deinit();
-    server_state.adaptive_tp = false;
+    runtime_state.shared().adaptive_tp = false;
 
     // 1. Planned leave (`tp.cancelLink`) must NOT trigger shutdown or tp_lost_shutdown.
-    tp.size = 2;
-    tp.rank = 0;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
     tp.cancelLink();
     onTpLost();
-    try t.expect(!server_state.shutdown_requested.load(.acquire));
+    try t.expect(!shut.load(.acquire));
     try t.expect(!tp_lost_shutdown.load(.acquire));
     tp.deinit();
 
     // 2. Planned shutdown (`tp.markShutdown`) must NOT trigger tp_lost_shutdown.
-    tp.size = 2;
-    tp.rank = 0;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
     tp.markShutdown();
     onTpLost();
-    try t.expect(!server_state.shutdown_requested.load(.acquire));
+    try t.expect(!shut.load(.acquire));
     try t.expect(!tp_lost_shutdown.load(.acquire));
     tp.deinit();
 
     // 3. SIGTERM already set shutdown_requested: onTpLost must NOT flip tp_lost_shutdown.
-    server_state.shutdown_requested.store(true, .release);
-    tp.size = 2;
-    tp.rank = 0;
+    shut.store(true, .release);
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
     onTpLost();
     try t.expect(!tp_lost_shutdown.load(.acquire));
     tp.deinit();
-    server_state.shutdown_requested.store(false, .release);
+    shut.store(false, .release);
     server_state.drainShutdownWakeIfNotRequested();
 
     // 4. Live leader link loss wakes acceptLoop promptly and latches tp_lost_shutdown.
     tp.setOnLostHook(&onTpLost);
-    tp.size = 2;
-    tp.rank = 0;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
     accept_entered_for_test.store(false, .release);
     const t0 = blk: {
         const th = try std.Thread.spawn(.{}, acceptLoop, .{ t.allocator, t.io, @as(?*std.Io.net.Server, null) });
@@ -3337,7 +3370,7 @@ test "leader onTpLost wakes acceptLoop cleanly, latches tp_lost_shutdown, and gu
     };
     const elapsed = io_util.nowMsMonotonic(t.io) - t0;
     try t.expect(elapsed < 500);
-    try t.expect(server_state.shutdown_requested.load(.acquire));
+    try t.expect(shut.load(.acquire));
     try t.expect(tp_lost_shutdown.load(.acquire));
     try t.expectEqual(@as(?anyerror, error.JacclQpErrorState), tp.firstLostError());
 }

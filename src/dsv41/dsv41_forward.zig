@@ -63,8 +63,8 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     const cap = m.servedJoinedRows();
     if (n == 0 or n > store_mod.max_joined_slots or n > store_mod.joinedSlotsCap() or n > cap) return error.Dsv41RowsWidth;
     var variants: [store_mod.max_joined_slots]projection.Span = undefined;
-    const previous = projection.spans;
-    defer projection.spans = previous;
+    const previous = projection.shared().spans;
+    defer projection.shared().spans = previous;
     var total_rows: usize = 0;
     for (segs, 0..) |sg, i| {
         if (sg.ids.len == 0 or sg.ids.len > cfg_mod.ring_slack) return error.Dsv41RowsWidth;
@@ -74,7 +74,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         sg.request.state.?.ablation = sg.request.ablation;
         for (segs[0..i]) |other| if (other.request == sg.request) return error.Dsv41RowsSameRequest;
     }
-    projection.spans = variants[0..n];
+    projection.shared().spans = variants[0..n];
     if (total_rows == 0 or total_rows > cap) return error.Dsv41RowsWidth;
     const gpa = m.gpa;
     errdefer m.dropAhead();
@@ -106,7 +106,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     prefetchJoinedEngram(m, passes, &rows, total_rows);
     try runLayersRows(m, passes, segs, &joined, &rows, total_rows, 0);
     // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
-    if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.width_probe == null) {
+    if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.shared().width_probe == null) {
         if (rows.spec_ring.len > 1) try drainSpecRingRowsTo(m, passes, &joined, &rows, total_rows, 1);
         // Mirror solo `preparePassHead`: queue `projectHead` (+ `allGatherVocab`) and submit BEFORE settling the
         // last speculative layer so the GPU never drains before the LM head; discard and re-project on miss.
@@ -123,7 +123,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
             try w_mod.submit(spec_out);
         }
         const missed = try settleLastRows(m, passes, &joined, &rows, total_rows);
-        if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+        if (plan_api.current().mode != .dry and moe_mod.streamsExperts(&m.experts)) {
             m.spec_history.record(&rows.spec_gate);
         }
         if (missed and queued) w_mod.freeHandle(&spec_out);
@@ -150,7 +150,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         return sc.out(out);
     }
     _ = try settleLastRows(m, passes, &joined, &rows, total_rows);
-    if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+    if (plan_api.current().mode != .dry and moe_mod.streamsExperts(&m.experts)) {
         m.spec_history.record(&rows.spec_gate);
     }
     try rows.split(m, passes);
@@ -299,7 +299,7 @@ pub const JoinedRows = struct {
 /// Engram row misses `RowCache`, hiding SSD reads behind layer 0 (for layer 1) and layers 0..13 (for layer 14).
 fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_rows: usize) void {
     if (rows.engram_pf != null) return; // `prefetchJoinedEngramEarly` already started it.
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
@@ -335,7 +335,7 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
 /// host work of every pass instead of only behind layer 0. Null-gated like
 /// `prefetchJoinedEngram`; `expect_rows` must match what `beginPassWith` will store.
 fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, total_rows: usize) void {
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or segs.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
@@ -389,7 +389,7 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
         }
         const rt = w_mod.readStart();
         defer w_mod.readDone(.engram, rt);
-        const raw_eng = if (plan_api.session.mode == .dry)
+        const raw_eng = if (plan_api.current().mode == .dry)
             try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
         else if (rows.engram_pf) |pf| blk: {
             // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
@@ -444,8 +444,8 @@ fn specEligibleRows(m: *const Model, total_rows: usize, li: usize) bool {
 /// Settles all remaining unresolved speculative routed layers of a joined forward until `rows.spec_ring` is empty.
 fn settleLastRows(m: *Model, ps: []Pass, joined: *Shared, rows: *JoinedRows, total_rows: usize) !bool {
     if (rows.spec_ring.isEmpty()) return false;
-    w_mod.settle_site = .settle_last;
-    defer w_mod.settle_site = .settle;
+    w_mod.shared().settle_site = .settle_last;
+    defer w_mod.shared().settle_site = .settle;
     var any_missed = false;
     while (!rows.spec_ring.isEmpty()) {
         if (try settleOldestRows(m, ps, joined, rows, total_rows, false)) any_missed = true;
@@ -1709,9 +1709,9 @@ pub fn draftBatch(
     }
     var variants: [store_mod.max_joined_slots]projection.Span = undefined;
     for (reqs, widths, 0..) |r, width, i| variants[i] = .{ .active = r.ablation, .rows = width };
-    const previous = projection.spans;
-    projection.spans = variants[0..reqs.len];
-    defer projection.spans = previous;
+    const previous = projection.shared().spans;
+    projection.shared().spans = variants[0..reqs.len];
+    defer projection.shared().spans = previous;
     if (total_b == 0 or total_b > cap or total_b > JOINED_NARROW_ROWS) return error.Dsv41RowsWidth;
 
     const gpa = m.gpa;
@@ -2242,7 +2242,7 @@ pub fn cedFork(m: *const Model, p: *const Pass, want: Want) !?Pass {
 /// Start one whole-chunk job in table order (L1, then L14) before embedding. Leave
 /// carried jobs and TP's microbatch-dependent row selection to prefetchEngram.
 fn prefetchStateEngram(m: *Model, st: *const State, ids: []const u32) !?*engram.Prefetch {
-    if (ids.len <= w_mod.NARROW_ROWS or plan_api.session.mode == .dry or
+    if (ids.len <= w_mod.NARROW_ROWS or plan_api.current().mode == .dry or
         m.engram_ahead != null or m.engrams.len == 0 or tp.on()) return null;
     const hs = &(m.hash orelse return null);
     const rows = try m.gpa.alloc(u32, ids.len * hs.n_layers * hs.cols());

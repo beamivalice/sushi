@@ -1,6 +1,7 @@
 // Kernels, scalar/table helpers, and dispatch telemetry extracted from trunk.zig.
 
 const std = @import("std");
+const shared_msl = @import("kernels/shared_msl.zig");
 const mtp_mod = @import("mtp.zig");
 const mlx = @import("mlx.zig");
 const mrope = @import("mrope.zig");
@@ -46,181 +47,7 @@ const ModelConfig = model_mod.ModelConfig;
 //     written — a partial accept reads index `accepted <= T-2` (index `T-1` would
 //     be a full accept, which keeps `state_out` via the normal flow), saving one
 //     full recurrent state matrix per layer and avoiding a redundant global write.
-pub fn gdnKernelSource(comptime vectorized: bool, comptime capture_seq: bool) [:0]const u8 {
-    const g_setup = if (vectorized)
-        "auto g_ = g + (b_idx * T * Hv + hv_idx) * Dk;"
-    else
-        "auto g_ = g + b_idx * T * Hv;";
-    const g_off = if (vectorized)
-        "((size_t(b_idx) * T * Hv + hv_idx) * Dk)"
-    else
-        "(size_t(b_idx) * T * Hv)";
-    const g_access = if (vectorized) "g_[s_idx]" else "g_[hv_idx]";
-    const g_fc_access = if (vectorized) "sushi_fc_ld(g, g_off + s_idx, GT_DT)" else "sushi_fc_ld(g, g_off + hv_idx, GT_DT)";
-    const g_advance = if (vectorized) "  g_ += Hv * Dk;" else "  g_ += Hv;";
-    const g_fc_advance = if (vectorized) "  g_off += Hv * Dk;" else "  g_off += Hv;";
-    const seq_base = if (capture_seq)
-        \\#ifdef SUSHI_METALLIB
-        \\  const size_t seq_base_off = (size_t(n) * Dv + dv_idx) * Dk;
-        \\#else
-        \\  auto seq_base = (n * Dv + dv_idx) * Dk;
-        \\#endif
-        \\
-    else
-        "";
-    const seq_write = if (capture_seq)
-        \\  if (t + 1 < T) {
-        \\#ifdef SUSHI_METALLIB
-        \\    const size_t seq_off = size_t(t) * size_t(seq_stride) + seq_base_off;
-        \\    #pragma clang loop unroll(full)
-        \\    for (int i = 0; i < N_PER_T_CAP; ++i) {
-        \\      if (i >= n_per_t) break;
-        \\      auto s_idx = n_per_t * dk_idx + i;
-        \\      sushi_fc_st(state_seq, seq_off + s_idx, state[i], StT_DT);
-        \\      state[i] = sushi_fc_round(state[i], StT_DT);
-        \\    }
-        \\#else
-        \\    auto t_state = state_seq + t * seq_stride + seq_base;
-        \\    #pragma clang loop unroll(full)
-        \\    for (int i = 0; i < N_PER_T_CAP; ++i) {
-        \\      if (i >= n_per_t) break;
-        \\      auto s_idx = n_per_t * dk_idx + i;
-        \\      t_state[s_idx] = static_cast<StT>(state[i]);
-        \\      state[i] = static_cast<float>(t_state[s_idx]);
-        \\    }
-        \\#endif
-        \\  }
-        \\
-    else
-        "";
-    // comptimePrint re-terminates the concatenation: the `if` expressions above
-    // are slices, so `++` alone would drop the NUL the mlx-c entry point needs.
-    const body = "auto n = thread_position_in_grid.z;\n" ++
-        "auto b_idx = n / Hv;\n" ++
-        "auto hv_idx = n % Hv;\n" ++
-        "auto hk_idx = hv_idx / (Hv / Hk);\n" ++
-        "const int n_per_t = Dk / 32;\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "constexpr int N_PER_T_CAP = 8;\n" ++
-        "#else\n" ++
-        "constexpr int N_PER_T_CAP = Dk / 32;\n" ++
-        "#endif\n" ++
-        "\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "size_t q_off = (size_t(b_idx) * T * Hk * Dk) + size_t(hk_idx) * Dk;\n" ++
-        "size_t k_off = q_off;\n" ++
-        "size_t v_off = (size_t(b_idx) * T * Hv * Dv) + size_t(hv_idx) * Dv;\n" ++
-        "size_t y_off = v_off;\n" ++
-        "size_t g_off = " ++ g_off ++ ";\n" ++
-        "size_t beta_off = size_t(b_idx) * T * Hv;\n" ++
-        "#else\n" ++
-        "auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;\n" ++
-        "auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;\n" ++
-        "auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;\n" ++
-        "y += b_idx * T * Hv * Dv + hv_idx * Dv;\n" ++
-        "#endif\n" ++
-        "auto dk_idx = thread_position_in_threadgroup.x;\n" ++
-        "auto dv_idx = thread_position_in_grid.y;\n" ++
-        "\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "const size_t i_state_off = (size_t(n) * Dv + dv_idx) * Dk;\n" ++
-        "const size_t o_state_off = (size_t(n) * Dv + dv_idx) * Dk;\n" ++
-        "#else\n" ++
-        "auto i_state = state_in + (n * Dv + dv_idx) * Dk;\n" ++
-        "auto o_state = state_out + (n * Dv + dv_idx) * Dk;\n" ++
-        "#endif\n" ++
-        seq_base ++
-        "\n" ++
-        "float state[N_PER_T_CAP];\n" ++
-        "#pragma clang loop unroll(full)\n" ++
-        "for (int i = 0; i < N_PER_T_CAP; ++i) {\n" ++
-        "  if (i >= n_per_t) break;\n" ++
-        "  auto s_idx = n_per_t * dk_idx + i;\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "  state[i] = sushi_fc_ld(state_in, i_state_off + s_idx, StT_DT);\n" ++
-        "#else\n" ++
-        "  state[i] = static_cast<float>(i_state[s_idx]);\n" ++
-        "#endif\n" ++
-        "}\n" ++
-        "\n" ++
-        "#ifndef SUSHI_METALLIB\n" ++
-        g_setup ++ "\n" ++
-        "auto beta_ = beta + b_idx * T * Hv;\n" ++
-        "#endif\n" ++
-        "\n" ++
-        "for (int t = 0; t < T; ++t) {\n" ++
-        "  float kv_mem = 0.0f;\n" ++
-        "  #pragma clang loop unroll(full)\n" ++
-        "  for (int i = 0; i < N_PER_T_CAP; ++i) {\n" ++
-        "    if (i >= n_per_t) break;\n" ++
-        "    auto s_idx = n_per_t * dk_idx + i;\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "    state[i] = state[i] * " ++ g_fc_access ++ ";\n" ++
-        "    kv_mem += state[i] * sushi_fc_ld(k, k_off + s_idx, InT_DT);\n" ++
-        "#else\n" ++
-        "    state[i] = state[i] * " ++ g_access ++ ";\n" ++
-        "    kv_mem += state[i] * k_[s_idx];\n" ++
-        "#endif\n" ++
-        "  }\n" ++
-        "  kv_mem = simd_sum(kv_mem);\n" ++
-        "\n" ++
-        "  auto delta =\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "      (sushi_fc_ld(v, v_off + dv_idx, InT_DT) - kv_mem) * sushi_fc_ld(beta, beta_off + hv_idx, BT_DT);\n" ++
-        "#else\n" ++
-        "      (v_[dv_idx] - kv_mem) * beta_[hv_idx];\n" ++
-        "#endif\n" ++
-        "\n" ++
-        "  float out = 0.0f;\n" ++
-        "  #pragma clang loop unroll(full)\n" ++
-        "  for (int i = 0; i < N_PER_T_CAP; ++i) {\n" ++
-        "    if (i >= n_per_t) break;\n" ++
-        "    auto s_idx = n_per_t * dk_idx + i;\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "    state[i] = state[i] + sushi_fc_ld(k, k_off + s_idx, InT_DT) * delta;\n" ++
-        "    out += state[i] * sushi_fc_ld(q, q_off + s_idx, InT_DT);\n" ++
-        "#else\n" ++
-        "    state[i] = state[i] + k_[s_idx] * delta;\n" ++
-        "    out += state[i] * q_[s_idx];\n" ++
-        "#endif\n" ++
-        "  }\n" ++
-        "  out = simd_sum(out);\n" ++
-        "  if (thread_index_in_simdgroup == 0) {\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "    sushi_fc_st(y, y_off + dv_idx, out, OutT_DT);\n" ++
-        "#else\n" ++
-        "    y[dv_idx] = static_cast<OutT>(out);\n" ++
-        "#endif\n" ++
-        "  }\n" ++
-        seq_write ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "  q_off += Hk * Dk;\n" ++
-        "  k_off += Hk * Dk;\n" ++
-        "  v_off += Hv * Dv;\n" ++
-        "  y_off += Hv * Dv;\n" ++
-        g_fc_advance ++ "\n" ++
-        "  beta_off += Hv;\n" ++
-        "#else\n" ++
-        "  q_ += Hk * Dk;\n" ++
-        "  k_ += Hk * Dk;\n" ++
-        "  v_ += Hv * Dv;\n" ++
-        "  y += Hv * Dv;\n" ++
-        g_advance ++ "\n" ++
-        "  beta_ += Hv;\n" ++
-        "#endif\n" ++
-        "}\n" ++
-        "#pragma clang loop unroll(full)\n" ++
-        "for (int i = 0; i < N_PER_T_CAP; ++i) {\n" ++
-        "  if (i >= n_per_t) break;\n" ++
-        "  auto s_idx = n_per_t * dk_idx + i;\n" ++
-        "#ifdef SUSHI_METALLIB\n" ++
-        "  sushi_fc_st(state_out, o_state_off + s_idx, state[i], StT_DT);\n" ++
-        "#else\n" ++
-        "  o_state[s_idx] = static_cast<StT>(state[i]);\n" ++
-        "#endif\n" ++
-        "}\n";
-    return std.fmt.comptimePrint("{s}", .{body});
-}
+pub const gdnKernelSource = shared_msl.trunk.gdnKernelSource;
 
 /// One compiled kernel per (vectorized, capture_seq) pair. Each comptime
 /// instantiation gets its own cache slot; the Metal name must differ per
@@ -541,14 +368,7 @@ pub fn ropeAngleRows(
 // the composed chain is the acceptance bar. Test seams `gdn_prework_override` (whole kernel)
 // and `gdn_decode_fused_override` (S < 3, in-kernel gate, norm-gate: the pre-fusion decode
 // path) select the composed chain.
-pub const GDN_KERNEL_HEADER =
-    \\inline float sushi_log1p(float x) {
-    \\    float xp1 = 1.0f + x;
-    \\    if (xp1 == metal::numeric_limits<float>::max()) { return metal::numeric_limits<float>::max(); }
-    \\    if (xp1 == 1.0f) { return x; }
-    \\    return x * (metal::log(xp1) / (xp1 - 1.0f));
-    \\}
-;
+pub const GDN_KERNEL_HEADER = shared_msl.trunk.GDN_KERNEL_HEADER;
 
 // ── Fused QSA pooled-key upkeep ──
 
@@ -614,15 +434,7 @@ pub const GDN_KERNEL_HEADER =
 // in the hot loop, 128 KB resident. The two multiplies need no such care: a
 // bf16/f16 product is exact in float, so one rounding is one rounding on any
 // compiler.
-pub const SWIGLU_SOURCE =
-    \\uint i = thread_position_in_grid.x;
-    \\if (i >= uint(N_size)) return;
-    \\T g = gate[i];
-    \\T sig = sigtab[as_type<ushort>(g)];
-    \\// mlx Multiply (binary_ops.h), twice: silu(g) = g * sigmoid(g), then * up.
-    \\T act = g * sig;
-    \\y[i] = act * up[i];
-;
+pub const SWIGLU_SOURCE = shared_msl.trunk.SWIGLU_SOURCE;
 
 /// The sigmoid of every 16-bit pattern of `dt`, made once a process on each side: an array belongs to the side that
 /// made it (MLX's streams or the engine's). Shares one `SideCache` with `affine_int8_nax` so Cooler pre-warm and
@@ -745,22 +557,22 @@ pub fn dispatchProbeCount() usize {
 }
 
 pub fn decodeProfReport() void {
-    const n = forward_diag.decode_prof.calls;
+    const n = forward_diag.shared().decode_prof.calls;
     if (n == 0) return;
     const per = struct {
         fn ms(ns: u64, calls: u64) f64 {
             return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(calls)) / 1.0e6;
         }
     };
-    const e = per.ms(forward_diag.decode_prof.embed_ns, n);
-    const a = per.ms(forward_diag.decode_prof.attn_ns, n);
-    const m = per.ms(forward_diag.decode_prof.mlp_ns, n);
-    const l = per.ms(forward_diag.decode_prof.lmhead_ns, n);
-    const mr = per.ms(forward_diag.decode_prof.moe_router_ns, n);
-    const mx_ = per.ms(forward_diag.decode_prof.moe_experts_ns, n);
-    const ms_ = per.ms(forward_diag.decode_prof.moe_shared_ns, n);
+    const e = per.ms(forward_diag.shared().decode_prof.embed_ns, n);
+    const a = per.ms(forward_diag.shared().decode_prof.attn_ns, n);
+    const m = per.ms(forward_diag.shared().decode_prof.mlp_ns, n);
+    const l = per.ms(forward_diag.shared().decode_prof.lmhead_ns, n);
+    const mr = per.ms(forward_diag.shared().decode_prof.moe_router_ns, n);
+    const mx_ = per.ms(forward_diag.shared().decode_prof.moe_experts_ns, n);
+    const ms_ = per.ms(forward_diag.shared().decode_prof.moe_shared_ns, n);
     log.info("[decode-prof] n={d} serial/tok={d:.2}ms  embed={d:.2} attn={d:.2} mlp={d:.2} lmhead={d:.2} ms | moe: router={d:.2} experts={d:.2} shared={d:.2} ms\n", .{ n, e + a + m + l, e, a, m, l, mr, mx_, ms_ });
-    forward_diag.decode_prof = .{};
+    forward_diag.shared().decode_prof = .{};
 }
 
 // ── MoE decode gather-qmv kernel ──

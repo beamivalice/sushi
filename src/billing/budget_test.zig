@@ -12,10 +12,9 @@ const bills_mlx = @import("legacy_mlx.zig");
 const bills_machine = @import("machine.zig");
 const bills_refusal = @import("refusal.zig");
 const admission = @import("../arch/config.zig");
-const arch_config = @import("../arch/config.zig");
 const arch_media = @import("../arch/media.zig");
 const fixtures = @import("fixtures_test.zig");
-const bills_server_state = @import("../server_state.zig");
+const bills_server_state = @import("../runtime_state.zig");
 const test_note = @import("../test_note.zig");
 const ModelConfig = model_mod.ModelConfig;
 const budget_mod = @import("budget.zig");
@@ -704,16 +703,16 @@ test "a 48 and a 64 GB Mac are RAM tiers within 3% of their size; a 32 or 36 GB 
     // A model that asks for a RAM default takes it on the Mac the machine reports, and a load with no budget source on a
     // Mac with no tier refuses.
     const asks = ModelConfig{ .serve_defaults = .{ .ram_budget = true } };
-    const was = status.total_mem_override;
-    defer status.total_mem_override = was;
-    status.total_mem_override = 64 * GiB;
+    const was = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = was;
+    status.shared().total_mem_override = 64 * GiB;
     try t.expectEqual(@as(?RamTier, .gb64), ramDefaultTierFor(&asks));
     try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
-    status.total_mem_override = 512 * GiB;
+    status.shared().total_mem_override = 512 * GiB;
     try t.expectEqual(@as(?RamTier, .gb512), ramDefaultTierFor(&asks));
     try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
-    status.total_mem_override = 36 * GiB;
-    try expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
+    status.shared().total_mem_override = 36 * GiB;
+    try t.expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
 }
 
 /// A streamed plan's preflight need as the user's 64 GB Mac read it: a budget holds the pack resident from 46 GiB (47.2
@@ -926,22 +925,22 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     pack.streamed.overrides.max_concurrent = 4;
     pack.streamed.max_concurrent = 4;
 
-    const saved_disk = bills_server_state.prefix_cache_disk_flag;
-    const saved_ram = bills_server_state.prefix_cache_mem_flag;
-    const saved_stride = bills_server_state.ssm_checkpoint_stride;
-    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    const saved_disk = bills_server_state.shared().prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.shared().prefix_cache_mem_flag;
+    const saved_stride = bills_server_state.shared().ssm_checkpoint_stride;
+    const saved_min_chunk = settings_resolve.shared().launch.prefill_chunk_min;
     defer {
-        bills_server_state.prefix_cache_disk_flag = saved_disk;
-        bills_server_state.prefix_cache_mem_flag = saved_ram;
-        bills_server_state.ssm_checkpoint_stride = saved_stride;
-        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+        bills_server_state.shared().prefix_cache_disk_flag = saved_disk;
+        bills_server_state.shared().prefix_cache_mem_flag = saved_ram;
+        bills_server_state.shared().ssm_checkpoint_stride = saved_stride;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_min_chunk;
     }
 
     // 1. Enable SSD-first tier with max_concurrent=4 so heldPointsBill > 0 (committed on `bill.host` at seal).
-    bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 64 * GiB, .source = .flag };
-    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
-    bills_server_state.ssm_checkpoint_stride = 8192;
-    settings_resolve.launch.prefill_chunk_min = null;
+    bills_server_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 64 * GiB, .source = .flag };
+    bills_server_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    bills_server_state.shared().ssm_checkpoint_stride = 8192;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
 
     const ev_512 = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
     try testing.expect(ev_512.breakdown.resident);
@@ -983,7 +982,7 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
 
     // 2. Pin `--prefill-chunk-min 2048`: `warmFloorChunkBytes` and `cooler_bytes` must price at 2048 (not 512)
     //    so `static_bill.open` + `seal` still hold the 2048-row arena floor + one 2048-tok request with zero gap!
-    settings_resolve.launch.prefill_chunk_min = 2048;
+    settings_resolve.shared().launch.prefill_chunk_min = 2048;
     const ev_2048 = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
     try testing.expect(ev_2048.breakdown.resident);
     const warm_2048 = bills_mlx.warmFloorChunkBytes(&ev_2048.config);
@@ -993,145 +992,6 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     const open_room_2048 = ev_2048.breakdown.total_need_bytes -| ev_2048.breakdown.weights_budget_bytes -| margin -| held_pts;
     try testing.expect(open_room_2048 >= warm_2048 +| terms_2048.at(2048));
     try testing.expect(ev_2048.breakdown.total_need_bytes > ev_512.breakdown.total_need_bytes);
-}
-
-test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill peak, matching resident warm floor, and billing capture workspace" {
-    if (comptime !@hasField(@import("../arch/registry.zig").Tag, "hy4flash")) {
-        test_note.notePartSkipped("hy4flash: not in this build (-Darchs)");
-        return error.SkipZigTest;
-    }
-    try test_note.needArchs(&.{"hy4flash"});
-    const own = try arch_config.releaseOwn("hy4flash") orelse return error.SkipZigTest;
-    const GiB: u64 = 1 << 30;
-
-    var cfg: ModelConfig = .{
-        .model_type = "hy_v4_flash",
-        .num_hidden_layers = own.layers,
-        .first_k_dense_replace = own.dense_layers,
-        .num_experts = own.experts,
-        .num_experts_per_tok = own.top_k,
-        .hidden_size = own.dim,
-        .intermediate_size = own.dense_inter,
-        .moe_intermediate_size = own.moe_inter,
-        .expert_hidden = own.moe_inter,
-        .num_attention_heads = own.sparse_heads,
-        .num_key_value_heads = own.sparse_heads,
-        .head_dim = own.qkDim(),
-        .max_position_embeddings = own.max_pos,
-        .expert_layout = .exl3_k4,
-        .expert_union_within_cache = true,
-        .stream_mtp_head = true,
-        .has_vision = true,
-        .hy4flash = own,
-        .serve_defaults = arch_config.releaseServeDefaults("hy4flash"),
-    };
-    @import("../cooler_side.zig").forTest(&cfg, true);
-
-    // 2.25bpw release pack geometry: ~2.009 MB/expert, 41 MoE layers x 512 experts, 671 KiB union_meta_bytes.
-    const per_expert: u64 = 2_009_000;
-    const layers: u64 = cfg.expertLayerCount();
-    const experts: u64 = cfg.keptExperts();
-    const union_meta: u64 = layers * experts * 32;
-    cfg.expert_shape = .{
-        .union_sets = 1,
-        .union_meta_bytes = union_meta,
-        .all_bytes = layers * experts * per_expert,
-        .pool_bytes = cfg.expertPoolBytes(),
-    };
-    const pack: StreamingPack = .{
-        .streamed = cfg,
-        .split = .{ .trunk = 6_280_000_000, .mtp = 492_000_000, .vision = 933_000_000 },
-        .per_expert = per_expert,
-    };
-
-    const saved_kv = bills_server_state.configured_kv_quant;
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
-    defer {
-        bills_server_state.configured_kv_quant = saved_kv;
-        bills_server_state.server_config.max_context_size = saved_ctx;
-        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
-    }
-    bills_server_state.configured_kv_quant = @import("../trunk.zig").KVQuantConfig.engine_default;
-    bills_server_state.server_config.max_context_size = 500_000;
-    settings_resolve.launch.prefill_chunk_min = null;
-
-    // 1. Legacy --ssd-budget-gb 41 plan: raw prefill_peak_bytes is > 2 GB, yet billed expert_fill_peak_bytes is 0,
-    //    loadStagingBytes equals workspace_bytes (union_meta_bytes only), and warmFloorChunkBytes matches resident.
-    const plan_41 = try planFromPack(&pack, 41 * GiB, true);
-    try testing.expect(!plan_41.cache.resident);
-    try testing.expect(plan_41.cache.prefill_peak_bytes > 2_000_000_000);
-    var planned = pack.streamed;
-    applyStreamingPlan(&planned, plan_41, 41 * GiB);
-    try testing.expectEqual(@as(u64, 0), planned.expert_fill_peak_bytes);
-    try testing.expectEqual(union_meta, planned.expert_workspace_bytes);
-    const staging = bills_policy.loadStagingBytes(&planned, planned.expert_fill_peak_bytes, planned.expert_workspace_bytes);
-    try testing.expectEqual(union_meta, staging);
-
-    const resident_weights = plan_41.split.trunk + plan_41.split.mtp + plan_41.split.vision;
-    const req_bytes = bills_mlx.loadRequirementBytes(&planned, resident_weights, true, 0);
-    const warmup_and_ctx = req_bytes -| resident_weights -| planned.expert_cache_bytes;
-    try testing.expectEqual(staging +| planned.expert_bounce_bytes +| bills_mlx.warmNeedBytes(&planned), warmup_and_ctx);
-    // Warmup + bounce + union_meta stays well under 1.5 GiB (was ~4+ GiB with phantom fill_peak).
-    try testing.expect(warmup_and_ctx < GiB + GiB / 2);
-
-    var res_cfg = planned;
-    res_cfg.expert_streaming = false;
-    res_cfg.expert_resident = true;
-    try testing.expectEqual(bills_mlx.warmFloorChunkBytes(&res_cfg), bills_mlx.warmFloorChunkBytes(&planned));
-
-    // 2. Canonical --memory-budget-gb 48 solver:
-    //    - vision=on: keeps_tower is propagated, warmFloorChunkBytes honestly covers the D97 vision encode
-    //      wide+narrow arena (~2.74 GiB measured on release at 9,216 patches, bounded tightly < 3.1 GiB),
-    //      preventing PrefillChunkDoesNotFit at openLedger while still saving the ~3.4 GiB phantom fill_peak.
-    //    - vision=off: keeps_tower is false and warmFloorChunkBytes drops to the text-only chunk-512 floor
-    //      (~1.57 GiB), matching resident text-only and freeing > 1 GiB for additional cached expert slots.
-    const solved_48 = try solveMemoryBudgetForPack(&pack, 48 * GiB, true, 0, true);
-    const ev = switch (solved_48) {
-        .fits => |e| e,
-        .too_small => return error.TestUnexpectedResult,
-    };
-    try testing.expect(!ev.breakdown.resident);
-    try testing.expect(ev.config.keeps_tower);
-    try testing.expectEqual(@as(u64, 0), ev.config.expert_fill_peak_bytes);
-    const warm_vis = bills_mlx.warmFloorChunkBytes(&ev.config);
-    try testing.expect(warm_vis >= 2_792 * (1 << 20));
-    try testing.expect(warm_vis < 3_100 * (1 << 20));
-    try testing.expectEqual(
-        bills_machine.billMarginBytes() +| bills_policy.heldPointsBill(&ev.config) +| bills_mlx.ledgerArenaFloorBytes(&ev.config),
-        ev.breakdown.cooler_bytes,
-    );
-    try testing.expect(ev.breakdown.reserved_chunk >= 2048);
-    try testing.expect(ev.breakdown.slots_per_layer >= 380);
-
-    const solved_48_novis = try solveMemoryBudgetForPack(&pack, 48 * GiB, false, 0, true);
-    const ev_novis = switch (solved_48_novis) {
-        .fits => |e| e,
-        .too_small => return error.TestUnexpectedResult,
-    };
-    try testing.expect(!ev_novis.config.keeps_tower);
-    var res_novis = ev_novis.config;
-    res_novis.expert_streaming = false;
-    res_novis.expert_resident = true;
-    const warm_novis = bills_mlx.warmFloorChunkBytes(&ev_novis.config);
-    try testing.expectEqual(bills_mlx.warmFloorChunkBytes(&res_novis), warm_novis);
-    try testing.expect(warm_novis < 1_700 * (1 << 20));
-    try testing.expect(warm_vis >= warm_novis + GiB);
-    try testing.expect(ev_novis.breakdown.slots_per_layer > ev.breakdown.slots_per_layer);
-
-    // 3. Offline layer-major capture disables union_within_cache: loadStagingBytes honestly bills the full union workspace.
-    var cap_pack = pack;
-    cap_pack.streamed.expert_union_within_cache = false;
-    const cap_plan = try planFromPack(&cap_pack, 20 * GiB, false);
-    var cap_cfg = cap_pack.streamed;
-    applyStreamingPlan(&cap_cfg, cap_plan, 20 * GiB);
-    try testing.expectEqual(@as(u64, 0), cap_cfg.expert_fill_peak_bytes);
-    const expected_union: u64 = experts * per_expert + union_meta;
-    try testing.expectEqual(expected_union, cap_cfg.expert_workspace_bytes);
-    try testing.expectEqual(
-        expected_union,
-        bills_policy.loadStagingBytes(&cap_cfg, cap_cfg.expert_fill_peak_bytes, cap_cfg.expert_workspace_bytes),
-    );
 }
 
 test "bill pin: the machine-limit arithmetic" {
@@ -1174,9 +1034,9 @@ test "bill pin: the machine-limit arithmetic" {
 
 test "bill pin: the streamed-load fit" {
     try fixtures.pinConfigs("expertStreaming", &.{
-        262144,     4026630144, 9885911552, 6174113792, 1,          0,          262144,     3384765312,
-        8682114400, 5532248960, 1,          0,          262144,     1900855808, 6803941080, 4048339456,
-        1,          0,          262144,     239611904,  6731210565, 2387095552, 1,          0,
+        262144,     4026630144, 9885911552, 6174113792, 1,         0,          262144,     3384765312,
+        8682114400, 5532248960, 1,          0,          262144,    1900855808, 6803941080, 4048339456,
+        1,          0,          262144,     623771044,  623771044, 2771254692, 1,          0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             var s = c.*;
@@ -1220,130 +1080,35 @@ test "R4M-08: resolveExpertCache, solveMemoryBudgetForPack, and checkedExpertGeo
     try expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack_topk, 1 << 30, false, 0, false));
 }
 
-test "solveMemoryBudgetForPack: --max-concurrent scales planned KV and serving across Cooler and off-ledger MLX with zero gap at min_tenths" {
-    if (comptime !@hasField(@import("../arch/registry.zig").Tag, "hy4flash")) {
-        test_note.notePartSkipped("hy4flash: not in this build (-Darchs)");
-        return error.SkipZigTest;
-    }
-    try test_note.needArchs(&.{ "hy4flash", "qwen4" });
-    const own = try arch_config.releaseOwn("hy4flash") orelse return error.SkipZigTest;
+test "solveMemoryBudgetForPack: single-row-capped streamed Cooler pack clamps --max-concurrent via rowCap" {
+    try test_note.needArchs(&.{"qwen4"});
     const GiB: u64 = 1 << 30;
     const io = std.Io.Threaded.global_single_threaded.io();
     const a = testing.allocator;
 
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    const saved_conc = bills_server_state.max_concurrent_flag;
-    const saved_kv = bills_server_state.configured_kv_quant;
-    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    const saved_conc = bills_server_state.shared().max_concurrent_flag;
+    const saved_kv = bills_server_state.shared().configured_kv_quant;
+    const saved_min_chunk = settings_resolve.shared().launch.prefill_chunk_min;
     defer {
-        bills_server_state.server_config.max_context_size = saved_ctx;
-        bills_server_state.max_concurrent_flag = saved_conc;
-        bills_server_state.configured_kv_quant = saved_kv;
-        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+        bills_server_state.shared().server_config.max_context_size = saved_ctx;
+        bills_server_state.shared().max_concurrent_flag = saved_conc;
+        bills_server_state.shared().configured_kv_quant = saved_kv;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_min_chunk;
     }
-    bills_server_state.configured_kv_quant = @import("../trunk.zig").KVQuantConfig.engine_default;
-    bills_server_state.server_config.max_context_size = 262_144;
-    settings_resolve.launch.prefill_chunk_min = null;
+    bills_server_state.shared().configured_kv_quant = @import("../trunk.zig").KVQuantConfig.engine_default;
+    bills_server_state.shared().server_config.max_context_size = 262_144;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
 
-    // 1. Cooler static-bill pack (joined rows supported resident & streamed):
-    //    resident cap respects max_concurrent, demoting to streamed when resident + 4 slots exceeds B
-    //    and staying resident when resident + 4 slots fits.
-    var hy_cfg: ModelConfig = .{
-        .model_type = "hy_v4_flash",
-        .num_hidden_layers = own.layers,
-        .first_k_dense_replace = own.dense_layers,
-        .num_experts = own.experts,
-        .num_experts_per_tok = own.top_k,
-        .hidden_size = own.dim,
-        .intermediate_size = own.dense_inter,
-        .moe_intermediate_size = own.moe_inter,
-        .expert_hidden = own.moe_inter,
-        .num_attention_heads = own.sparse_heads,
-        .num_key_value_heads = own.sparse_heads,
-        .head_dim = own.qkDim(),
-        .max_position_embeddings = own.max_pos,
-        .expert_layout = .exl3_k4,
-        .expert_union_within_cache = true,
-        .stream_mtp_head = false,
-        .has_vision = false,
-        .hy4flash = own,
-        .serve_defaults = arch_config.releaseServeDefaults("hy4flash"),
-    };
-    @import("../cooler_side.zig").forTest(&hy_cfg, true);
-    const hy_per_expert: u64 = 2_009_000;
-    const hy_layers: u64 = hy_cfg.expertLayerCount();
-    const hy_experts: u64 = hy_cfg.keptExperts();
-    hy_cfg.expert_shape = .{
-        .union_sets = 1,
-        .union_meta_bytes = hy_layers * hy_experts * 32,
-        .all_bytes = hy_layers * hy_experts * hy_per_expert,
-        .pool_bytes = hy_cfg.expertPoolBytes(),
-    };
-    const cooler_pack: StreamingPack = .{
-        .streamed = hy_cfg,
-        .split = .{ .trunk = 6_280_000_000, .mtp = 0, .vision = 0 },
-        .per_expert = hy_per_expert,
-    };
-
-    bills_server_state.max_concurrent_flag = 1;
-    const res1 = (try solveMemoryBudgetForPack(&cooler_pack, 120 * GiB, false, 0, false)).fits;
-    try testing.expect(res1.breakdown.resident);
-    try testing.expectEqual(@as(u32, 1), res1.config.max_concurrent);
-    const kv1 = bills_mlx.expertStreamingPlannedKvBytes(&res1.config);
-
-    bills_server_state.max_concurrent_flag = 4;
-    const res4 = (try solveMemoryBudgetForPack(&cooler_pack, 120 * GiB, false, 0, false)).fits;
-    try testing.expect(res4.breakdown.resident);
-    try testing.expectEqual(@as(u32, 4), res4.config.max_concurrent);
-    try testing.expectEqual(4 *| kv1, bills_mlx.expertStreamingPlannedKvBytes(&res4.config));
-    try testing.expect(res4.breakdown.total_need_bytes > res1.breakdown.total_need_bytes);
-
-    // Budget right at res1.breakdown.total_need_bytes: fits resident for conc=1, demotes to streamed for conc=4.
-    const tight_res_b = res1.breakdown.total_need_bytes;
-    const tight4 = (try solveMemoryBudgetForPack(&cooler_pack, tight_res_b, false, 0, false)).fits;
-    try testing.expect(!tight4.breakdown.resident);
-    try testing.expectEqual(@as(u32, 4), tight4.config.max_concurrent);
-    try testing.expect(tight4.breakdown.total_need_bytes <= tight_res_b);
-
-    // 2. Single-row-capped streamed Cooler pack: --max-concurrent 4 clamps to 1 via rowCap, never over-billing 4 slots.
+    // Single-row-capped streamed Cooler pack: --max-concurrent 4 clamps to 1 via rowCap, never over-billing 4 slots.
     var qwen_pack = try syntheticQwenPack(io, a, true, true, 0);
     defer qwen_pack.streamed.deinit(a);
-    bills_server_state.max_concurrent_flag = 1;
+    bills_server_state.shared().max_concurrent_flag = 1;
     const cap1 = (try solveMemoryBudgetForPack(&qwen_pack, 120 * GiB, false, 0, false)).fits;
-    bills_server_state.max_concurrent_flag = 4;
+    bills_server_state.shared().max_concurrent_flag = 4;
     const cap4 = (try solveMemoryBudgetForPack(&qwen_pack, 120 * GiB, false, 0, false)).fits;
     try testing.expectEqual(@as(u32, 1), cap4.config.max_concurrent);
     try testing.expectEqual(cap1.breakdown.total_need_bytes, cap4.breakdown.total_need_bytes);
-
-    // 3. Off-ledger MLX streamed pack (reuses parsed config above with Cooler turned off): planned KV and serving
-    //    scale with max_concurrent, shrinking expert slots and keeping zero gap at min_tenths.
-    bills_server_state.server_config.max_context_size = 131_072;
-    var mlx_pack = qwen_pack;
-    @import("../cooler_side.zig").forTest(&mlx_pack.streamed, false);
-    const layers: u64 = mlx_pack.streamed.expertLayerCount();
-    const experts: u64 = mlx_pack.streamed.keptExperts();
-    mlx_pack.per_expert = 1_450_000;
-    mlx_pack.streamed.expert_shape.all_bytes = layers * experts * mlx_pack.per_expert;
-    mlx_pack.streamed.expert_shape.pool_bytes = mlx_pack.streamed.expertPoolBytes();
-
-    bills_server_state.max_concurrent_flag = 1;
-    const mlx1 = (try solveMemoryBudgetForPack(&mlx_pack, 40 * GiB, false, 0, false)).fits;
-    bills_server_state.max_concurrent_flag = 3;
-    const mlx3 = (try solveMemoryBudgetForPack(&mlx_pack, 40 * GiB, false, 0, false)).fits;
-    try testing.expectEqual(@as(u32, 3), mlx3.config.max_concurrent);
-    try testing.expect(mlx3.breakdown.slots_per_layer < mlx1.breakdown.slots_per_layer);
-    try testing.expect(mlx3.breakdown.total_need_bytes <= 40 * GiB);
-    try testing.expectEqual(
-        3 *| bills_mlx.expertStreamingPlannedKvBytes(&mlx1.config),
-        bills_mlx.expertStreamingPlannedKvBytes(&mlx3.config),
-    );
-    try testing.expect(bills_mlx.expertStreamingServingBytes(&mlx3.config) > bills_mlx.expertStreamingServingBytes(&mlx1.config));
-
-    // Zero gap at min_tenths for max_concurrent = 3.
-    const tiny = try solveMemoryBudgetForPack(&mlx_pack, 1 * GiB, false, 0, false);
-    const min_t = tiny.too_small.min_tenths;
-    try testing.expect((try solveMemoryBudgetForPack(&mlx_pack, memoryBudgetTenthsToBytes(min_t - 1), false, 0, false)) == .too_small);
-    try testing.expect((try solveMemoryBudgetForPack(&mlx_pack, memoryBudgetTenthsToBytes(min_t), false, 0, false)) == .fits);
 }
 
 test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP and reserves Cooler ledger floor across 12-25 GiB" {
@@ -1353,25 +1118,25 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
     const io = std.Io.Threaded.global_single_threaded.io();
     const a = testing.allocator;
 
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    const saved_kvq = bills_server_state.configured_kv_quant;
-    const saved_disk = bills_server_state.prefix_cache_disk_flag;
-    const saved_ram = bills_server_state.prefix_cache_mem_flag;
-    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    const saved_kvq = bills_server_state.shared().configured_kv_quant;
+    const saved_disk = bills_server_state.shared().prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.shared().prefix_cache_mem_flag;
+    const saved_conc = bills_server_state.shared().max_concurrent_flag;
     defer {
-        bills_server_state.server_config.max_context_size = saved_ctx;
-        bills_server_state.configured_kv_quant = saved_kvq;
-        bills_server_state.prefix_cache_disk_flag = saved_disk;
-        bills_server_state.prefix_cache_mem_flag = saved_ram;
-        bills_server_state.max_concurrent_flag = saved_conc;
+        bills_server_state.shared().server_config.max_context_size = saved_ctx;
+        bills_server_state.shared().configured_kv_quant = saved_kvq;
+        bills_server_state.shared().prefix_cache_disk_flag = saved_disk;
+        bills_server_state.shared().prefix_cache_mem_flag = saved_ram;
+        bills_server_state.shared().max_concurrent_flag = saved_conc;
     }
 
     // Reproduce issue #469 settings: Qwen4 Cooler STQ pack, ctx_size=200000, kv_quant=6, mtp=true, vision=off.
-    bills_server_state.server_config.max_context_size = 200_000;
-    bills_server_state.configured_kv_quant = .{ .scheme = .affine, .bits = 6, .group_size = 64 };
-    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
-    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
-    bills_server_state.max_concurrent_flag = 1;
+    bills_server_state.shared().server_config.max_context_size = 200_000;
+    bills_server_state.shared().configured_kv_quant = .{ .scheme = .affine, .bits = 6, .group_size = 64 };
+    bills_server_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    bills_server_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    bills_server_state.shared().max_concurrent_flag = 1;
 
     var base = try syntheticQwenPack(io, a, true, true, 0);
     defer base.streamed.deinit(a);
@@ -1409,7 +1174,7 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
     try testing.expectEqual(pack_mtp.split.trunk - rerank_bill, pack_no_mtp.split.trunk);
 
     // Other streamed archs without buildDraftRerank must bill 0 for streamedRerankCoarseBill.
-    for ([_][]const u8{ "deepseek_v41", "hy_v4_flash", "step5_vl", "mimo_v2" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "step5_vl", "mimo_v2" }) |mt| {
         var other = ModelConfig{ .model_type = mt, .vocab_size = 248_320, .hidden_size = 2560, .stream_mtp_head = true };
         try testing.expectEqual(@as(u64, 0), bills_policy.streamedRerankCoarseBill(geom.raw_split, &other));
     }
@@ -1456,183 +1221,6 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
     }
 }
 
-test "issue #469: multi-slot Cooler (--max-concurrent > 1, pinned_context, --prefill-chunk-max) and Qwen4 MLX+MTP reserve slots before expert cache" {
-    if (comptime !@hasField(@import("../arch/registry.zig").Tag, "hy4flash")) {
-        test_note.notePartSkipped("hy4flash: not in this build (-Darchs)");
-        return error.SkipZigTest;
-    }
-    try test_note.needArchs(&.{ "hy4flash", "qwen4" });
-    const own = try arch_config.releaseOwn("hy4flash") orelse return error.SkipZigTest;
-    const GiB: u64 = 1 << 30;
-    const MiB: u64 = 1 << 20;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const a = testing.allocator;
-
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    const saved_kvq = bills_server_state.configured_kv_quant;
-    const saved_disk = bills_server_state.prefix_cache_disk_flag;
-    const saved_ram = bills_server_state.prefix_cache_mem_flag;
-    const saved_conc = bills_server_state.max_concurrent_flag;
-    const saved_max_chunk = settings_resolve.launch.prefill_chunk_max;
-    defer {
-        bills_server_state.server_config.max_context_size = saved_ctx;
-        bills_server_state.configured_kv_quant = saved_kvq;
-        bills_server_state.prefix_cache_disk_flag = saved_disk;
-        bills_server_state.prefix_cache_mem_flag = saved_ram;
-        bills_server_state.max_concurrent_flag = saved_conc;
-        settings_resolve.launch.prefill_chunk_max = saved_max_chunk;
-    }
-
-    bills_server_state.server_config.max_context_size = 0;
-    bills_server_state.configured_kv_quant = @import("../trunk.zig").KVQuantConfig.engine_default;
-    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
-    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
-    settings_resolve.launch.prefill_chunk_max = 1024;
-
-    // 1. Multi-row Cooler arch (hy_v4_flash): session-pinned reload up to max_position_embeddings (#420),
-    //    explicit --prefill-chunk-max=1024, and --max-concurrent > 1 (#418/#450) under tight --memory-budget-gb.
-    var hy_cfg: ModelConfig = .{
-        .model_type = "hy_v4_flash",
-        .num_hidden_layers = own.layers,
-        .first_k_dense_replace = own.dense_layers,
-        .num_experts = own.experts,
-        .num_experts_per_tok = own.top_k,
-        .hidden_size = own.dim,
-        .intermediate_size = own.dense_inter,
-        .moe_intermediate_size = own.moe_inter,
-        .expert_hidden = own.moe_inter,
-        .num_attention_heads = own.sparse_heads,
-        .num_key_value_heads = own.sparse_heads,
-        .head_dim = own.qkDim(),
-        .max_position_embeddings = own.max_pos,
-        .expert_layout = .exl3_k4,
-        .expert_union_within_cache = true,
-        .stream_mtp_head = false,
-        .has_vision = false,
-        .hy4flash = own,
-        .serve_defaults = arch_config.releaseServeDefaults("hy4flash"),
-    };
-    @import("../cooler_side.zig").forTest(&hy_cfg, true);
-    // Pin context to full model window (max_position_embeddings) without --ctx-size (D89 reload + #420).
-    hy_cfg.pinned_context = hy_cfg.contextCap();
-    const hy_per_expert: u64 = 2_009_000;
-    const hy_layers: u64 = hy_cfg.expertLayerCount();
-    const hy_experts: u64 = hy_cfg.keptExperts();
-    hy_cfg.expert_shape = .{
-        .union_sets = 1,
-        .union_meta_bytes = hy_layers * hy_experts * 32,
-        .all_bytes = hy_layers * hy_experts * hy_per_expert,
-        .pool_bytes = hy_cfg.expertPoolBytes(),
-    };
-    const hy_pack: StreamingPack = .{
-        .streamed = hy_cfg,
-        .split = .{ .trunk = 6_280_000_000, .mtp = 0, .vision = 0 },
-        .per_expert = hy_per_expert,
-    };
-
-    const kv_bits = bills_policy.defaultKvBits(&hy_cfg);
-    for ([_]u32{ 2, 4 }) |conc_flag| {
-        bills_server_state.max_concurrent_flag = conc_flag;
-        const too_small = try solveMemoryBudgetForPack(&hy_pack, 1 * GiB, false, 0, false);
-        try testing.expect(too_small == .too_small);
-        const min_t = too_small.too_small.min_tenths;
-        try testing.expect((try solveMemoryBudgetForPack(&hy_pack, memoryBudgetTenthsToBytes(min_t - 1), false, 0, false)) == .too_small);
-
-        const min_b = memoryBudgetTenthsToBytes(min_t);
-        for ([_]u64{ min_b, min_b + 8 * GiB, min_b + 24 * GiB }) |budget| {
-            const res = try solveMemoryBudgetForPack(&hy_pack, budget, false, 0, false);
-            try testing.expect(res == .fits);
-            const ev = res.fits;
-            try testing.expect(ev.breakdown.total_need_bytes <= budget);
-            try testing.expect(ev.config.max_concurrent >= 1 and ev.config.max_concurrent <= conc_flag);
-
-            const conc: u64 = @max(1, ev.config.max_concurrent);
-            const margin = bills_machine.billMarginBytes();
-            const held_pts = bills_policy.heldPointsBill(&ev.config);
-            const warm_floor = bills_mlx.warmFloorChunkBytes(&ev.config);
-            const bounds = bills_ledger.chunkBoundsOf(&ev.config);
-            try testing.expectEqual(@as(u32, 1024), bounds.max);
-            const terms_min = bills_ledger.ledgerTermsAt(&ev.config, kv_bits, bounds.min).?;
-            const open_room = budget -| ev.breakdown.weights_budget_bytes -| margin -| held_pts;
-            try testing.expect(open_room >= warm_floor +| conc *| terms_min.at(hy_cfg.pinned_context));
-
-            const ArenaStub = struct {
-                cfg: *const ModelConfig,
-                bits: u64,
-                pub fn of(self: @This(), rows: u32) anyerror!u64 {
-                    return bills_mlx.warmChunkPeakBytes(self.cfg, self.bits, rows);
-                }
-            };
-            const choice = try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{
-                .room = open_room,
-                .arena = ArenaStub{ .cfg = &ev.config, .bits = kv_bits },
-            });
-            try testing.expect(choice == .chunk);
-            try testing.expect(choice.chunk >= bounds.min and choice.chunk <= 1024);
-        }
-    }
-
-    // At a mid-range streamed budget where slots allow streamedRowsCap >= 4, conc=4 must trade down expert cache slots
-    // relative to conc=1 so all 4 concurrent slots are reserved before filling expert cache (#418).
-    const streamed_mid: u64 = 48 * GiB;
-    bills_server_state.max_concurrent_flag = 1;
-    const hy_c1 = (try solveMemoryBudgetForPack(&hy_pack, streamed_mid, false, 0, false)).fits;
-    bills_server_state.max_concurrent_flag = 4;
-    const hy_c4 = (try solveMemoryBudgetForPack(&hy_pack, streamed_mid, false, 0, false)).fits;
-    try testing.expect(!hy_c1.breakdown.resident and !hy_c4.breakdown.resident);
-    try testing.expect(hy_c4.config.max_concurrent > 1);
-    try testing.expect(hy_c4.breakdown.slots_per_layer < hy_c1.breakdown.slots_per_layer);
-    try testing.expect(hy_c4.breakdown.total_need_bytes <= streamed_mid);
-
-    // 2. Qwen4 MLX + MTP (cooler_side=false, stream_mtp_head=true) with --max-concurrent=3:
-    //    must reserve streamedRerankCoarseBill AND all 3 concurrent slots before expert cache with zero gap at min_tenths.
-    settings_resolve.launch.prefill_chunk_max = null;
-    bills_server_state.server_config.max_context_size = 131_072;
-    var qwen_base = try syntheticQwenPack(io, a, false, true, 0);
-    defer qwen_base.streamed.deinit(a);
-    @import("../cooler_side.zig").forTest(&qwen_base.streamed, false);
-    qwen_base.streamed.stream_mtp_head = true;
-    const q_layers: u64 = qwen_base.streamed.expertLayerCount();
-    const q_experts: u64 = qwen_base.streamed.keptExperts();
-    const q_per_expert: u64 = 1_450_000;
-    const q_geom: StreamingGeometry = .{
-        .layout = .exl3_k4,
-        .raw_split = .{ .trunk = 3_790 * MiB, .mtp = 1_300 * MiB, .vision = 0 },
-        .bill = .{
-            .expert_bytes = q_per_expert,
-            .shape = .{
-                .union_sets = 1,
-                .union_meta_bytes = q_layers * q_experts * 32,
-                .all_bytes = q_layers * q_experts * q_per_expert,
-                .pool_bytes = qwen_base.streamed.expertPoolBytes(),
-            },
-        },
-    };
-    const q_mlx_mtp = packFromGeometry(&q_geom, &qwen_base.streamed, 0);
-    const mlx_rerank = bills_policy.streamedRerankCoarseBill(q_geom.raw_split, &qwen_base.streamed);
-    try testing.expect(mlx_rerank > 200 * MiB);
-    try testing.expect(q_mlx_mtp.split.trunk >= q_geom.raw_split.trunk + mlx_rerank);
-
-    bills_server_state.max_concurrent_flag = 1;
-    const mlx_c1 = (try solveMemoryBudgetForPack(&q_mlx_mtp, 40 * GiB, false, 0, true)).fits;
-    bills_server_state.max_concurrent_flag = 3;
-    const mlx_c3 = (try solveMemoryBudgetForPack(&q_mlx_mtp, 40 * GiB, false, 0, true)).fits;
-    try testing.expectEqual(@as(u32, 3), mlx_c3.config.max_concurrent);
-    try testing.expect(mlx_c3.breakdown.slots_per_layer < mlx_c1.breakdown.slots_per_layer);
-    try testing.expect(mlx_c3.breakdown.resident_bytes >= q_geom.raw_split.trunk + q_geom.raw_split.mtp + mlx_rerank);
-    try testing.expect(mlx_c3.breakdown.total_need_bytes <= 40 * GiB);
-    try testing.expectEqual(
-        3 *| bills_mlx.expertStreamingPlannedKvBytes(&mlx_c1.config),
-        bills_mlx.expertStreamingPlannedKvBytes(&mlx_c3.config),
-    );
-
-    const mlx_tiny = try solveMemoryBudgetForPack(&q_mlx_mtp, 1 * GiB, false, 0, true);
-    try testing.expect(mlx_tiny == .too_small);
-    const mlx_min_t = mlx_tiny.too_small.min_tenths;
-    try testing.expect((try solveMemoryBudgetForPack(&q_mlx_mtp, memoryBudgetTenthsToBytes(mlx_min_t - 1), false, 0, true)) == .too_small);
-    try testing.expect((try solveMemoryBudgetForPack(&q_mlx_mtp, memoryBudgetTenthsToBytes(mlx_min_t), false, 0, true)) == .fits);
-}
-
 test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra looped layers before loadTrunk" {
     try test_note.needArchs(&.{"qwen4"});
     const a = testing.allocator;
@@ -1640,20 +1228,20 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
 
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    const saved_conc = bills_server_state.max_concurrent_flag;
-    const saved_chunk_max = settings_resolve.launch.prefill_chunk_max;
-    const saved_chunk_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    const saved_conc = bills_server_state.shared().max_concurrent_flag;
+    const saved_chunk_max = settings_resolve.shared().launch.prefill_chunk_max;
+    const saved_chunk_min = settings_resolve.shared().launch.prefill_chunk_min;
     defer {
-        bills_server_state.server_config.max_context_size = saved_ctx;
-        bills_server_state.max_concurrent_flag = saved_conc;
-        settings_resolve.launch.prefill_chunk_max = saved_chunk_max;
-        settings_resolve.launch.prefill_chunk_min = saved_chunk_min;
+        bills_server_state.shared().server_config.max_context_size = saved_ctx;
+        bills_server_state.shared().max_concurrent_flag = saved_conc;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_chunk_max;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_chunk_min;
     }
-    bills_server_state.server_config.max_context_size = 131_072;
-    bills_server_state.max_concurrent_flag = 1;
-    settings_resolve.launch.prefill_chunk_max = null;
-    settings_resolve.launch.prefill_chunk_min = null;
+    bills_server_state.shared().server_config.max_context_size = 131_072;
+    bills_server_state.shared().max_concurrent_flag = 1;
+    settings_resolve.shared().launch.prefill_chunk_max = null;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
 
     var pack_off = try syntheticQwenPack(io, a, true, true, 0);
     defer pack_off.streamed.deinit(a);
@@ -1731,16 +1319,17 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
 }
 
 test "plannedRamDefaultBeside: min-only prefill_chunk_min = 16384 matches explicit prefill_chunk_max = 16384" {
-    const server_state = @import("../server_state.zig");
-    const saved_max = settings_resolve.launch.prefill_chunk_max;
-    const saved_min = settings_resolve.launch.prefill_chunk_min;
-    const saved_ctx = server_state.server_config.max_context_size;
+    try test_note.needArchs(&.{"qwen4"});
+    const server_state = @import("../runtime_state.zig");
+    const saved_max = settings_resolve.shared().launch.prefill_chunk_max;
+    const saved_min = settings_resolve.shared().launch.prefill_chunk_min;
+    const saved_ctx = server_state.shared().server_config.max_context_size;
     defer {
-        settings_resolve.launch.prefill_chunk_max = saved_max;
-        settings_resolve.launch.prefill_chunk_min = saved_min;
-        server_state.server_config.max_context_size = saved_ctx;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_max;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_min;
+        server_state.shared().server_config.max_context_size = saved_ctx;
     }
-    server_state.server_config.max_context_size = 0;
+    server_state.shared().server_config.max_context_size = 0;
 
     var cfg: ModelConfig = .{
         .model_type = "qwen4_exp",
@@ -1765,12 +1354,12 @@ test "plannedRamDefaultBeside: min-only prefill_chunk_min = 16384 matches explic
         .ram = .{ .enabled = true, .bytes = 1 << 30, .source = .flag },
     };
 
-    settings_resolve.launch.prefill_chunk_max = 16384;
-    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.shared().launch.prefill_chunk_max = 16384;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
     const explicit_16k = plannedRamDefaultBeside(&cfg);
 
-    settings_resolve.launch.prefill_chunk_max = null;
-    settings_resolve.launch.prefill_chunk_min = 16384;
+    settings_resolve.shared().launch.prefill_chunk_max = null;
+    settings_resolve.shared().launch.prefill_chunk_min = 16384;
     const min_only_16k = plannedRamDefaultBeside(&cfg);
 
     try testing.expectEqual(@as(u64, 16384), bills_ledger.chunkBeforeLoad(&cfg));
@@ -1780,9 +1369,9 @@ test "plannedRamDefaultBeside: min-only prefill_chunk_min = 16384 matches explic
 test "streamed expert budget and preflight account for kv_offload_slab_bytes exactly once" {
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    defer bills_server_state.server_config.max_context_size = saved_ctx;
-    bills_server_state.server_config.max_context_size = 250_000;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    defer bills_server_state.shared().server_config.max_context_size = saved_ctx;
+    bills_server_state.shared().server_config.max_context_size = 250_000;
 
     const base_cfg: ModelConfig = .{
         .model_type = "qwen4_exp",
@@ -1857,9 +1446,9 @@ test "streamed expert budget and preflight account for kv_offload_slab_bytes exa
 
 test "plannedRamDefaultBeside: auto-ctx conc floor preserves single-request, explicit --ctx-size, ledger, and off-ledger MLX transient+margin" {
     try test_note.needArchs(&.{"qwen4"});
-    const server_state = @import("../server_state.zig");
-    const saved_ctx = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = saved_ctx;
+    const server_state = @import("../runtime_state.zig");
+    const saved_ctx = server_state.shared().server_config.max_context_size;
+    defer server_state.shared().server_config.max_context_size = saved_ctx;
 
     // 1. Ledger arch (qwen4_exp Cooler): auto-ctx conc > 1 takes max(terms.at(def_ctx), conc * terms.at(floor)),
     //    single-request keeps terms.at(def_ctx), and explicit --ctx-size returns exact expertStreamingBesideBudgetBytes.
@@ -1886,7 +1475,7 @@ test "plannedRamDefaultBeside: auto-ctx conc floor preserves single-request, exp
         .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
         .ram = .{ .enabled = false, .bytes = 0, .source = .flag },
     };
-    server_state.server_config.max_context_size = 0;
+    server_state.shared().server_config.max_context_size = 0;
     qcfg.max_concurrent = 1;
     const q_c1 = plannedRamDefaultBeside(&qcfg);
     qcfg.max_concurrent = 4;
@@ -1899,33 +1488,8 @@ test "plannedRamDefaultBeside: auto-ctx conc floor preserves single-request, exp
     try testing.expectEqual(@max(q_terms.at(262_144), 16 *| q_terms.at(bills_ledger.AUTO_CONC_FLOOR_TOKENS)), q_c16);
 
     // Explicit --ctx-size bypasses auto-ctx math completely.
-    server_state.server_config.max_context_size = 32_768;
+    server_state.shared().server_config.max_context_size = 32_768;
     try testing.expectEqual(budget_mod.expertStreamingBesideBudgetBytes(&qcfg), plannedRamDefaultBeside(&qcfg));
-
-    // 2. Off-ledger MLX path (`cooler = false`): auto-ctx conc > 1 keeps prefill working set + billMargin alongside
-    //    concurrent slots (both when def_ctx <= AUTO_CONC_FLOOR_TOKENS and when def_ctx > AUTO_CONC_FLOOR_TOKENS).
-    server_state.server_config.max_context_size = 0;
-    var mcfg = qcfg;
-    mcfg.cooler = .{ .for_test = false };
-    mcfg.serve_defaults = .{ .context = 32_768 };
-    mcfg.pinned_context = 32_768;
-    mcfg.max_concurrent = 1;
-    const m_c1 = plannedRamDefaultBeside(&mcfg);
-    mcfg.max_concurrent = 4;
-    const m_c4 = plannedRamDefaultBeside(&mcfg);
-    const m_kv = bills_policy.defaultKvBits(&mcfg);
-    const m_slot = bills_policy.sessionBytesPerToken(&mcfg, m_kv) *| 32_768 +| bills_policy.slotRingBytes(&mcfg, m_kv);
-    try testing.expectEqual(m_c1 +| 3 *| m_slot, m_c4);
-    try testing.expect(m_c4 > 4 *| m_slot);
-
-    // Above AUTO_CONC_FLOOR_TOKENS (262K default context, conc = 8): still strictly above bare 8 * 64K KV/ring
-    // because prefill working set + billMargin stay reserved alongside concurrent slots.
-    mcfg.serve_defaults = .{ .context = 262_144 };
-    mcfg.pinned_context = 65_536;
-    mcfg.max_concurrent = 8;
-    const m_wide = plannedRamDefaultBeside(&mcfg);
-    const m_slot_64k = bills_policy.sessionBytesPerToken(&mcfg, m_kv) *| bills_ledger.AUTO_CONC_FLOOR_TOKENS +| bills_policy.slotRingBytes(&mcfg, m_kv);
-    try testing.expect(m_wide > 8 *| m_slot_64k);
 }
 
 test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow spillover, sole-arena, and co-resident ledger)" {

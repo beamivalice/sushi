@@ -1958,7 +1958,7 @@ fn readFlat(allocator: std.mem.Allocator, arr: mlx.mlx_array, n: usize, s: mlx.m
 
 test "sampleStep: counted penalties and pre-sized padded grammar mask match uncounted/unpadded with zero per-token alloc" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const defined_vocab: usize = 24;
@@ -2047,7 +2047,7 @@ test "sampleStep: counted penalties and pre-sized padded grammar mask match unco
 
 test "sampleStep: counted penalties under rollback/truncation/rewind/vocab-change and short/equal/long grammar masks" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var counter: seen_penalty.Counter = .{};

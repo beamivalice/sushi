@@ -13,7 +13,6 @@ const arch_config = @import("arch/config.zig");
 const registry = @import("arch/registry.zig");
 const testing = std.testing;
 const expectError = @import("test_expect.zig").expectError;
-const arch_chat = @import("arch/chat.zig");
 const model = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_weights_mod = @import("model_weights.zig");
@@ -26,7 +25,6 @@ const defaultThinkBudget = model.defaultThinkBudget;
 const defaultEffortWord = model.defaultEffortWord;
 const defaultTemplateEffort = model.defaultTemplateEffort;
 const defaultReasoningEffort = model.defaultReasoningEffort;
-const isServedArch = model.isServedArch;
 const parseConfig = model_parse.parseConfig;
 const parseVisionProcessorDefaultsFromJson = model_parse.parseVisionProcessorDefaultsFromJson;
 const parseGenerationDefaultsFromJson = model_parse.parseGenerationDefaultsFromJson;
@@ -421,23 +419,24 @@ test "defaultEnableThinking: opt-in per arch, and every existing arch stays off"
 }
 
 test "effortArms: every engine word on each served arch" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const Budget = struct { on: bool, cap: ?i32 };
-    const Want = struct { word: []const u8, qwen: ?Budget, mimo: ?Budget };
+    const Want = struct { word: []const u8, qwen: ?Budget, dsv41: ?Budget };
     const off: Budget = .{ .on = false, .cap = null };
+    const uncapped: Budget = .{ .on = true, .cap = null };
     const cases = [_]Want{
-        .{ .word = "off", .qwen = off, .mimo = off },
-        .{ .word = "on", .qwen = null, .mimo = .{ .on = true, .cap = null } },
-        .{ .word = "none", .qwen = off, .mimo = off },
-        .{ .word = "low", .qwen = .{ .on = true, .cap = 2048 }, .mimo = null },
-        .{ .word = "medium", .qwen = .{ .on = true, .cap = 8192 }, .mimo = null },
-        .{ .word = "high", .qwen = null, .mimo = null },
-        .{ .word = "xhigh", .qwen = .{ .on = true, .cap = null }, .mimo = null },
-        .{ .word = "max", .qwen = null, .mimo = null },
+        .{ .word = "off", .qwen = off, .dsv41 = off },
+        .{ .word = "on", .qwen = null, .dsv41 = null },
+        .{ .word = "none", .qwen = off, .dsv41 = off },
+        .{ .word = "low", .qwen = .{ .on = true, .cap = 2048 }, .dsv41 = uncapped },
+        .{ .word = "medium", .qwen = .{ .on = true, .cap = 8192 }, .dsv41 = uncapped },
+        .{ .word = "high", .qwen = null, .dsv41 = uncapped },
+        .{ .word = "xhigh", .qwen = uncapped, .dsv41 = uncapped },
+        .{ .word = "max", .qwen = null, .dsv41 = uncapped },
     };
     for (cases) |c| {
         const e = effort_mod.parseEffort(c.word).?;
-        for ([_]struct { arch: []const u8, want: ?Budget }{ .{ .arch = "qwen4_exp", .want = c.qwen }, .{ .arch = "mimo_v2", .want = c.mimo } }) |a| {
+        for ([_]struct { arch: []const u8, want: ?Budget }{ .{ .arch = "qwen4_exp", .want = c.qwen }, .{ .arch = "deepseek_v41", .want = c.dsv41 } }) |a| {
             const found = effort_mod.findEffortArm(effort_mod.effortArms(a.arch).?, e);
             // A fold arm (Qwen high, max) is served as another word, so it is not this word's own arm.
             const got = if (found) |f| (if (f.fold_to == null) f else null) else null;
@@ -994,8 +993,8 @@ test "qwen resident bill: the tower bills as affine 8-bit codes, and as stored u
     const common = @import("vision_common.zig");
     const quantized = try streamingResidentSplit(io, t.allocator, dir, &.{ .expert_layout = .bf16_fused });
     try t.expectEqual(common.quantizedBytes(384, 128, 128), quantized.vision);
-    common.vision_bf16 = true;
-    defer common.vision_bf16 = false;
+    common.shared().vision_bf16 = true;
+    defer common.shared().vision_bf16 = false;
     const kept = try streamingResidentSplit(io, t.allocator, dir, &.{ .expert_layout = .bf16_fused });
     try t.expectEqual(@as(u64, 98304), kept.vision);
 }
@@ -1011,7 +1010,7 @@ test "real qwen streaming resident estimate is trunk plus MTP only" {
 }
 
 test "ModelConfig.contextCap: the rope-derived window binds what the server advertises" {
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (!@hasDecl(fx, "yarn")) return error.SkipZigTest;
     const scaled = try parseConfigFromJson(testing.allocator, fx.yarn);
     // Over-advertised: a config claiming 2M tokens on a factor-4 ramp out of
@@ -1033,7 +1032,7 @@ test "ModelConfig.contextCap: the rope-derived window binds what the server adve
 }
 
 test "parseConfigFromJson: --config-overrides deep-merges a nested block without clobbering siblings" {
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (!@hasDecl(fx, "yarn")) return error.SkipZigTest;
     if (registry.ofModelType("qwen4_exp") == null) return error.SkipZigTest;
     // The merge is what makes the flag usable for rope at all: `rope_parameters`
@@ -1068,7 +1067,7 @@ test "parseConfigFromJson: --config-overrides deep-merges a nested block without
 }
 
 test "parseConfigFromJson: --config-overrides replaces scalars and arrays, creates new keys, rejects junk" {
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (!@hasDecl(fx, "yarn")) return error.SkipZigTest;
     if (registry.ofModelType("qwen4_exp") == null) return error.SkipZigTest;
     defer setConfigOverrides(null);
@@ -1123,19 +1122,13 @@ test "ModelConfig.longCtxGated: the long-context blast radius is ONE predicate, 
         try t.expect(!cfg.longCtxGated());
         try t.expect(!cfg.ssdFirstCapable());
     }
-    if (@import("arch/registry.zig").ofModelType("hy_v4_flash") != null) {
-        const hy4 = ModelConfig{ .model_type = "hy_v4_flash" };
-        try t.expect(!hy4.longCtxGated());
-        try t.expect(hy4.ssdFirstCapable());
-    }
 }
 
 test "isExpertStreamingArch admits only implemented streaming families" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     try t.expect(expert_quant.isExpertStreamingArch("qwen4_exp"));
-    try t.expect(expert_quant.isExpertStreamingArch("mimo_v2"));
-    for ([_][]const u8{ "qwen4_exp_text", "mimo_v2_text", "not_a_served_arch", "gguf", "" }) |mt| {
+    for ([_][]const u8{ "qwen4_exp_text", "mimo_v2", "not_a_served_arch", "gguf", "" }) |mt| {
         try t.expect(!expert_quant.isExpertStreamingArch(mt));
         var c = ModelConfig{
             .model_type = mt,
@@ -1161,11 +1154,6 @@ test "isExpertStreamingArch admits only implemented streaming families" {
     try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
     q4.model_type = "qwen4_moe";
     try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
-    q4.model_type = "mimo_v2";
-    q4.first_k_dense_replace = 1;
-    try t.expect(q4.supportsExpertStreaming() and q4.expertStreamingRequired());
-    q4.quant_bits = 4;
-    try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
     q4.first_k_dense_replace = q4.num_hidden_layers;
     try t.expect(!q4.supportsExpertStreaming());
 }
@@ -1173,7 +1161,7 @@ test "isExpertStreamingArch admits only implemented streaming families" {
 test "splitFusedGateUpDirect splits multi-expert 3D BF16 bank bit-exactly into owned regions with zero leaks" {
     const t = std.testing;
     const regions0 = model_weights_mod.ownedRegionCount();
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
 
     // 3 experts, 2*inter=4, hidden=2 => 24 bf16 values = 48 bytes.
     var raw: [24]u16 = undefined;
@@ -1195,7 +1183,7 @@ test "splitFusedGateUpDirect splits multi-expert 3D BF16 bank bit-exactly into o
         }
     }
     try t.expectEqual(regions0, model_weights_mod.ownedRegionCount());
-    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
 
     // Threshold skips direct split for small banks; odd or non-positive middle dim refuses by name.
     try t.expect((try model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &shape, .bfloat16, 1 << 20)) == null);
@@ -1236,7 +1224,7 @@ test "a non-ringing sliding arch keeps the uniform KV bill" {
     try testing.expectEqual(@as(u64, 48 * 8 * 2 * 256 * 2), g.kvBytesPerToken());
 
     // qwen4_exp: 12 caching layers of 48, uniform geometry, no ring.
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (@hasDecl(fx, "yarn")) {
         const q = try parseConfigFromJson(testing.allocator, fx.yarn);
         try testing.expectEqual(@as(u64, 0), q.swaRingTokens());
@@ -1245,7 +1233,7 @@ test "a non-ringing sliding arch keeps the uniform KV bill" {
 }
 
 test "the loader refuses a mixed-revision pack by name before reading any weight" {
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (!@hasDecl(fx, "yarn")) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1263,12 +1251,17 @@ test "the loader refuses a mixed-revision pack by name before reading any weight
 }
 
 test "the loader refuses a model_type this build does not serve, by name, before reading the checkpoint" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const missing = "/nonexistent/sushi-arch-gate";
     const unserved = ModelConfig{ .model_type = "not_a_served_arch" };
-    try expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &unserved, false));
+    try std.testing.expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &unserved, false));
+    // Retired archs are also refused cleanly.
+    for ([_][]const u8{ "glm5_next", "mimo_v2" }) |retired| {
+        const cfg = ModelConfig{ .model_type = retired };
+        try std.testing.expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &cfg, false));
+    }
     // The served archs pass the gate and fail on the missing directory instead.
-    for ([_][]const u8{ "qwen4_exp", "mimo_v2" }) |mt| {
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41" }) |mt| {
         const cfg = ModelConfig{ .model_type = mt };
         if (loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &cfg, false)) |w| {
             var owned = w;
@@ -1279,7 +1272,7 @@ test "the loader refuses a model_type this build does not serve, by name, before
 }
 
 test "parseConfig releases owned paths when an EXL3 pack is refused" {
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (!@hasDecl(fx, "goodJson")) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1305,19 +1298,6 @@ test "parseConfig releases owned paths when an EXL3 pack is refused" {
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(testing.io, &path);
     try expectError(error.ExpertLayoutUnsupported, parseConfig(testing.io, testing.allocator, path[0..len]));
-}
-
-test "MiMo EXL3 streaming CPU accepts budgets and preserves the resident default" {
-    try test_note.needArchs(&.{"mimo2"});
-    const plan = @import("expert_plan.zig");
-    const c = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 48, .first_k_dense_replace = 1, .num_experts = 256, .num_experts_per_tok = 8, .hidden_size = 4096, .moe_intermediate_size = 2048, .expert_layout = .exl3_k4 };
-    try testing.expect(c.supportsExpertStreaming());
-    try testing.expectEqual(@as(u32, 47), c.expertLayerCount());
-    try testing.expect(!plan.expertStreamingEngaged(c.supportsExpertStreaming(), c.expertStreamingRequired(), 0));
-    try testing.expect(plan.expertStreamingEngaged(c.supportsExpertStreaming(), c.expertStreamingRequired(), 20 << 30));
-    try testing.expectEqual(plan.MtpUnderStreaming.refuse, plan.mtpUnderStreaming(true, false, false, false));
-    try testing.expectEqual(plan.MtpUnderStreaming.drop_settings, plan.mtpUnderStreaming(true, true, false, false));
-    try testing.expectEqual(plan.MtpUnderStreaming.drop_default, plan.mtpUnderStreaming(true, false, true, false));
 }
 
 test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error, never a bare read" {
@@ -1347,7 +1327,7 @@ test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error,
     }) |doc| {
         try expectError(error.InvalidConfigField, parseConfigFromJson(t.allocator, doc));
     }
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (@hasDecl(fx, "goodJson")) {
         for ([_][]const u8{
             fx.goodJson(",\"vision_config\":{\"depth\":-1}"),
@@ -1377,7 +1357,7 @@ test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error,
 }
 
 test "parseConfigFromJson: an optional field set to null keeps its default; sliding_window null still disables" {
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (!@hasDecl(fx, "goodJson")) return error.SkipZigTest;
     const t = testing;
     const c = try parseConfigFromJson(t.allocator, fx.goodJson(",\"max_position_embeddings\":null,\"bos_token_id\":null,\"sliding_window\":null,\"image_token_id\":null"));
@@ -1390,9 +1370,6 @@ test "parseConfigFromJson: an optional field set to null keeps its default; slid
 
 test "the shipped packs' configs parse to the geometry they serve (src/fixtures/model-configs)" {
     if (registry.ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    const mimo_doc = arch_config.fixtureConfig("mimo2") orelse return error.SkipZigTest;
-    // Cut from Qwen3.8-Flash-Next-Sushi-3bpw and MiMo-V2.6-Flash-Sushi-2.3bpw. MiMo's `expert_quant.k` 4 is the
-    // widest rate a layer packs, the one the engine bills: its last MoE layer is K4, the rest K2.25.
     const t = testing;
     const q = try parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     try t.expectEqualStrings("qwen4_exp", q.model_type);
@@ -1432,33 +1409,10 @@ test "the shipped packs' configs parse to the geometry they serve (src/fixtures/
     try t.expectEqual(@as(i32, 1), q.ple_layer_idx);
     try t.expectEqual(@as(u32, 248044), q.ngram_eos);
 
-    const m = try parseConfigFromJson(t.allocator, mimo_doc);
-    try t.expectEqualStrings("mimo_v2", m.model_type);
-    try t.expectEqual(@as(u32, 152576), m.vocab_size);
-    try t.expectEqual(@as(u32, 4096), m.hidden_size);
-    try t.expectEqual(@as(u32, 48), m.num_hidden_layers);
-    try t.expectEqual(@as(u32, 64), m.num_attention_heads);
-    try t.expectEqual(@as(u32, 192), m.head_dim);
-    try t.expectEqual(@as(u32, 128), m.v_head_dim);
-    try t.expectEqual(@as(u32, 1048576), m.max_position_embeddings);
-    try t.expectEqual(@as(u32, 128), m.sliding_window);
-    try t.expectEqual(@as(u32, 256), m.num_experts);
-    try t.expectEqual(@as(u32, 8), m.num_experts_per_tok);
-    try t.expectEqual(@as(u32, 2048), m.moe_intermediate_size);
-    try t.expectEqual(@as(u32, 1), m.first_k_dense_replace);
-    try t.expectEqual(@as(f32, 0.334), m.partial_rotary_factor);
-    try t.expectEqual(@as(?u32, null), m.bos_token_id);
-    try t.expectEqualSlices(u32, &.{151645}, m.eosTokenSlice());
-
-    for ([_]struct { doc: []const u8, rate_n: u32 }{
-        .{ .doc = @embedFile("fixtures/model-configs/qwen4_exp.json"), .rate_n = 3 * 16 },
-        .{ .doc = mimo_doc, .rate_n = 4 * 16 },
-    }) |c| {
-        const meta = model_discovery.parseStubMeta(t.allocator, c.doc, true);
-        try t.expect(meta.found and meta.quantized_experts);
-        try t.expectEqual(c.rate_n, meta.expert_quant_rate.?.n);
-        try t.expectEqual(@as(u32, 48), meta.num_hidden_layers);
-    }
+    const meta = model_discovery.parseStubMeta(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"), true);
+    try t.expect(meta.found and meta.quantized_experts);
+    try t.expectEqual(@as(u32, 3 * 16), meta.expert_quant_rate.?.n);
+    try t.expectEqual(@as(u32, 48), meta.num_hidden_layers);
 }
 
 test "--ssd-prefetch is an integer 0..100, the flag outranks the model setting and that the default" {
@@ -1492,116 +1446,81 @@ test "--qwen-gdn takes 16 or 32 and nothing else" {
     for ([_][]const u8{ "fp32", "bf16", "f32", "8", "64", "" }) |bad| try testing.expectEqual(@as(?bool, null), parseQwenGdn(bad));
 }
 
-test "--qwen-gdn is what parseConfig reads, on a loaded config; the f32 state is the default; GLM keeps its own gate" {
-    if (registry.ofModelType("glm5_next") == null or registry.ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+test "--qwen-gdn is what parseConfig reads, on a loaded config; the f32 state is the default" {
+    if (registry.ofModelType("qwen4_exp") == null) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
-    try tmp.dir.createDirPath(t.io, "glm");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "glm/config.json", .data = @embedFile("fixtures/glm5_config.json") });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(t.io, &path_buf);
     const path = path_buf[0..n];
-    var glm_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const glm_path = try std.fmt.bufPrint(&glm_buf, "{s}/glm", .{path});
 
-    const saved = model.qwen_gdn_f32;
-    defer model.qwen_gdn_f32 = saved;
+    const saved = model.shared().qwen_gdn_f32;
+    defer model.shared().qwen_gdn_f32 = saved;
 
-    try t.expect(model.qwen_gdn_f32);
+    try t.expect(model.shared().qwen_gdn_f32);
     var wide = try parseConfig(t.io, t.allocator, path);
     defer wide.deinit(t.allocator);
     try t.expectEqual(@as(mlx.mlx_dtype, .float32), wide.gdnStateDtype());
     try t.expectEqual(@as(mlx.mlx_dtype, .float32), wide.gdnGateDtype());
     try t.expectEqualStrings("gdn-f32-state-v1", wide.cacheLayoutNamespace().?);
 
-    model.qwen_gdn_f32 = false;
+    model.shared().qwen_gdn_f32 = false;
     var narrow = try parseConfig(t.io, t.allocator, path);
     defer narrow.deinit(t.allocator);
     try t.expectEqual(@as(mlx.mlx_dtype, .bfloat16), narrow.gdnStateDtype());
     // The gate is f32 at either width: only the state narrows.
     try t.expectEqual(@as(mlx.mlx_dtype, .float32), narrow.gdnGateDtype());
     try t.expectEqualStrings("gdn-gate-f32-v1", narrow.cacheLayoutNamespace().?);
-
-    var glm = try parseConfig(t.io, t.allocator, glm_path);
-    defer glm.deinit(t.allocator);
-    try t.expectEqual(@as(mlx.mlx_dtype, .bfloat16), glm.gdnGateDtype());
-    try t.expectEqual(@as(?[]const u8, null), glm.cacheLayoutNamespace());
 }
 
-test "the GDN state checkpoint bills four bytes per element at f32 and two at bf16; GLM's KDA state is f32 always" {
-    try test_note.needArchs(&.{"glm5"});
+test "the GDN state checkpoint bills four bytes per element at f32 and two at bf16" {
     const t = std.testing;
     var c = ModelConfig{ .num_hidden_layers = 48, .full_attention_interval = 4, .linear_num_key_heads = 16, .linear_num_value_heads = 48 };
     const conv: u64 = 3 * (2 * 16 * 128 + 48 * 128) * 2;
     try t.expectEqual(@as(u64, 36 * (48 * 128 * 128 * 4 + conv)), c.ssmCheckpointBytes());
     c.gdn_state_f32 = false;
     try t.expectEqual(@as(u64, 36 * (48 * 128 * 128 * 2 + conv)), c.ssmCheckpointBytes());
-    c.model_type = "glm5_next";
-    try t.expectEqual(@as(u64, 36 * (48 * 128 * 128 * 4 + conv)), c.ssmCheckpointBytes());
 }
 
-test "GLM serving accepts native effort levels and thinks by default" {
-    try test_note.needArchs(&.{"glm5"});
-    const cfg = ModelConfig{ .model_type = "glm5_next" };
-    try testing.expect(isServedArch(cfg.model_type));
-    try testing.expect(cfg.defaultEnableThinking());
-    try testing.expect(!cfg.needsSsmEntries());
-    for ([_]effort_mod.Effort{ .low, .high, .max }) |effort| {
-        try testing.expectEqual(@as(?i32, null), effort_mod.findEffortArm(effort_mod.effortArms(cfg.model_type).?, effort).?.budget);
-    }
-    try testing.expectEqual(effort_mod.Effort.high, effort_mod.findEffortArm(effort_mod.effortArms(cfg.model_type).?, .medium).?.fold_to.?);
-    try testing.expectEqual(effort_mod.Effort.max, effort_mod.findEffortArm(effort_mod.effortArms(cfg.model_type).?, .xhigh).?.fold_to.?);
-    try testing.expect(effort_mod.findEffortArm(effort_mod.effortArms(cfg.model_type).?, .off) == null);
-    try testing.expectEqualStrings("high", defaultEffortWord(&cfg).?);
-}
-
-test "thinking policy launch defaults are model-specific and preserve GLM high" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
+test "thinking policy launch defaults are model-specific and preserve Step-5 high" {
+    try test_note.needArchs(&.{ "qwen4", "dsv41", "step5" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
-    const glm = ModelConfig{ .model_type = "glm5_next" };
-    const mimo = ModelConfig{ .model_type = "mimo_v2" };
+    const s5 = ModelConfig{ .model_type = "step5_vl" };
+    const dsv = ModelConfig{ .model_type = "deepseek_v41" };
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     effort_mod.think_effort_flag = null;
-    try testing.expectEqualStrings("high", defaultEffortWord(&glm).?);
+    try testing.expectEqualStrings("high", defaultEffortWord(&dsv).?);
     effort_mod.think_effort_flag = .low;
-    try testing.expectEqualStrings("low", defaultEffortWord(&glm).?);
+    try testing.expectEqualStrings("low", defaultEffortWord(&dsv).?);
     try testing.expectEqualStrings("low", defaultEffortWord(&qwen).?);
-    try testing.expectEqualStrings("on", defaultEffortWord(&mimo).?);
     effort_mod.think_effort_flag = .off;
     try testing.expect(!qwen.defaultEnableThinking());
-    try testing.expect(!mimo.defaultEnableThinking());
-    try testing.expect(glm.defaultEnableThinking());
+    try testing.expect(!dsv.defaultEnableThinking());
+    try testing.expect(s5.defaultEnableThinking());
 }
 
 test "thinking policy: --think binds the models that take it, the rest keep their own default" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41", "step5" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
-    const glm = ModelConfig{ .model_type = "glm5_next" };
-    const mimo = ModelConfig{ .model_type = "mimo_v2" };
+    const dsv = ModelConfig{ .model_type = "deepseek_v41" };
+    const s5 = ModelConfig{ .model_type = "step5_vl" };
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     effort_mod.think_effort_flag = .on;
     // Qwen has no `on` arm, so the flag does not bind it and it keeps its own default.
     try testing.expect(qwen.defaultEnableThinking());
     try testing.expectEqualStrings("medium", defaultEffortWord(&qwen).?);
-    try testing.expectEqualStrings("high", defaultEffortWord(&glm).?);
-    for ([_]effort_mod.Effort{ .low, .medium, .high, .xhigh, .max }) |e| {
-        effort_mod.think_effort_flag = e;
-        try testing.expectEqualStrings("on", defaultEffortWord(&mimo).?);
-        try testing.expect(mimo.defaultEnableThinking());
-    }
+    try testing.expectEqualStrings("high", defaultEffortWord(&dsv).?);
     effort_mod.think_effort_flag = .minimal;
-    try testing.expectEqualStrings("on", defaultEffortWord(&mimo).?);
     try testing.expectEqualStrings("medium", defaultEffortWord(&qwen).?);
     effort_mod.think_effort_flag = .off;
-    try testing.expectEqualStrings("off", defaultEffortWord(&mimo).?);
-    try testing.expectEqualStrings("high", defaultEffortWord(&glm).?);
-    try testing.expectEqual(@as(?effort_mod.Effort, .on), effort_mod.selectEffort(effort_mod.effortArms("mimo_v2").?, .max));
-    try testing.expectEqual(@as(?effort_mod.Effort, .off), effort_mod.selectEffort(effort_mod.effortArms("mimo_v2").?, .off));
-    try testing.expectEqual(@as(?effort_mod.Effort, null), effort_mod.selectEffort(effort_mod.effortArms("glm5_next").?, .off));
+    try testing.expect(!qwen.defaultEnableThinking());
+    try testing.expect(!dsv.defaultEnableThinking());
+    try testing.expect(s5.defaultEnableThinking());
+    try testing.expectEqual(@as(?effort_mod.Effort, null), effort_mod.selectEffort(effort_mod.effortArms("step5_vl").?, .off));
     try testing.expectEqual(@as(?effort_mod.Effort, null), effort_mod.selectEffort(effort_mod.effortArms("qwen4_exp").?, .minimal));
     // A model loaded on demand never fails its load over the flag.
     effort_mod.think_effort_flag = .on;
@@ -1613,39 +1532,33 @@ test "thinking policy: --think binds the models that take it, the rest keep thei
 }
 
 test "thinking policy: default_reasoning_effort is the word a request naming none runs at" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
-    const glm = ModelConfig{ .model_type = "glm5_next" };
-    const mimo = ModelConfig{ .model_type = "mimo_v2" };
-    const mimo_off = ModelConfig{ .model_type = "mimo_v2", .gen_enable_thinking = false };
+    const dsv = ModelConfig{ .model_type = "deepseek_v41" };
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     const qwen_on = ModelConfig{ .model_type = "qwen4_exp", .gen_enable_thinking = true };
     const qwen_off = ModelConfig{ .model_type = "qwen4_exp", .gen_enable_thinking = false };
     effort_mod.think_effort_flag = null;
-    try testing.expectEqualStrings("high", defaultReasoningEffort(&glm).?);
-    try testing.expectEqualStrings("on", defaultReasoningEffort(&mimo).?);
-    try testing.expectEqualStrings("off", defaultReasoningEffort(&mimo_off).?);
+    try testing.expectEqualStrings("high", defaultReasoningEffort(&dsv).?);
     try testing.expectEqualStrings("medium", defaultReasoningEffort(&qwen).?);
     try testing.expectEqualStrings("medium", defaultReasoningEffort(&qwen_on).?);
     try testing.expectEqualStrings("off", defaultReasoningEffort(&qwen_off).?);
     try testing.expect(defaultReasoningEffort(&ModelConfig{ .model_type = "not_a_served_arch" }) == null);
     effort_mod.think_effort_flag = .medium;
-    try testing.expectEqualStrings("high", defaultReasoningEffort(&glm).?);
+    try testing.expectEqualStrings("medium", defaultReasoningEffort(&dsv).?);
     effort_mod.think_effort_flag = .xhigh;
-    try testing.expectEqualStrings("max", defaultReasoningEffort(&glm).?);
-    try testing.expectEqualStrings("on", defaultReasoningEffort(&mimo_off).?);
+    try testing.expectEqualStrings("xhigh", defaultReasoningEffort(&dsv).?);
     try testing.expectEqualStrings("xhigh", defaultReasoningEffort(&qwen).?);
 }
 
 test "Qwen3.8-Flash-Next thinks at medium effort by default, under the launch flag and the checkpoint's own word" {
-    try test_note.needArchs(&.{ "qwen4", "glm5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     const qwen_off = ModelConfig{ .model_type = "qwen4_exp", .gen_enable_thinking = false };
-    const mimo = ModelConfig{ .model_type = "mimo_v2" };
-    const glm = ModelConfig{ .model_type = "glm5_next" };
+    const dsv = ModelConfig{ .model_type = "deepseek_v41" };
     effort_mod.think_effort_flag = null;
     try testing.expect(qwen.defaultEnableThinking());
     try testing.expectEqualStrings("medium", defaultEffortWord(&qwen).?);
@@ -1664,12 +1577,10 @@ test "Qwen3.8-Flash-Next thinks at medium effort by default, under the launch fl
     effort_mod.think_effort_flag = .xhigh;
     try testing.expectEqualStrings("xhigh", defaultEffortWord(&qwen).?);
     try testing.expectEqual(@as(i32, -1), defaultThinkBudget(&qwen));
-    // MiMo and GLM keep their own defaults and budgets.
+    // DeepSeek keeps its own default and uncapped budget.
     effort_mod.think_effort_flag = null;
-    try testing.expectEqual(@as(i32, -1), defaultThinkBudget(&mimo));
-    try testing.expectEqual(@as(i32, -1), defaultThinkBudget(&glm));
-    try testing.expect(defaultEffortWord(&mimo) == null);
-    try testing.expectEqualStrings("high", defaultEffortWord(&glm).?);
+    try testing.expectEqual(@as(i32, -1), defaultThinkBudget(&dsv));
+    try testing.expectEqualStrings("high", defaultEffortWord(&dsv).?);
 }
 
 test "loadSafetensorsFile returns what MLX's own safetensors loader returns, dtype, shape and bytes" {
@@ -1717,7 +1628,7 @@ test "loadSafetensorsFile returns what MLX's own safetensors loader returns, dty
     const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{path_buf[0..path_len]}, 0);
     defer a.free(path);
 
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var weights = Weights.init(a);
     defer weights.deinit();
@@ -1764,7 +1675,7 @@ test "readTensorArray returns the file's tensor, imported without a copy when la
     defer _ = std.c.close(fd);
     var io_pool = expert_io.IoPool.initWithChunk(a, 3, page);
     defer io_pool.deinit();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     const Case = struct { offset: usize, shape: []const c_int, dtype: mlx.mlx_dtype, item: usize, imported: bool };
     for ([_]Case{
@@ -1857,8 +1768,8 @@ test "a shard loads only when one of its tensors survives the filter" {
 
 test "wrapOwned: an empty region is refused as OwnedImportCopied and the owned bytes return" {
     try mlx.requireGpu();
-    const start = model.owned_bytes.load(.monotonic);
-    const refused = model.refused_imports.load(.monotonic);
+    const start = model.shared().owned_bytes.load(.monotonic);
+    const refused = model.shared().refused_imports.load(.monotonic);
     const spans_start = ownedRegionCount();
 
     // The control: a page-aligned region is imported as it is.
@@ -1866,17 +1777,17 @@ test "wrapOwned: an empty region is refused as OwnedImportCopied and the owned b
     const kept = try wrapOwned(&good, &.{100}, .uint8);
     try testing.expect(good == null);
     try testing.expect(ownsPointer(mlx.mlx_array_data_uint8(kept)));
-    try testing.expectEqual(start + expert_io.pageRoundUp(100), model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(start + expert_io.pageRoundUp(100), model.shared().owned_bytes.load(.monotonic));
     _ = mlx.mlx_array_free(kept);
-    try testing.expectEqual(start, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(start, model.shared().owned_bytes.load(.monotonic));
     try testing.expectEqual(spans_start, ownedRegionCount());
 
     // Empty.
     var empty: ?*MappedRegion = try ownedRegion(1);
     try expectError(error.OwnedImportCopied, wrapOwned(&empty, &.{0}, .uint8));
     try testing.expect(empty == null);
-    try testing.expectEqual(start, model.owned_bytes.load(.monotonic));
-    try testing.expectEqual(refused + 1, model.refused_imports.load(.monotonic));
+    try testing.expectEqual(start, model.shared().owned_bytes.load(.monotonic));
+    try testing.expectEqual(refused + 1, model.shared().refused_imports.load(.monotonic));
 }
 
 test "ownInPlace: a weight built in the engine's pool moves into an owned region, its views read the same bytes, and the pool takes its buffer back" {
@@ -1903,11 +1814,11 @@ test "ownInPlace: a weight built in the engine's pool moves into an owned region
     try mlx.check(mlx.mlx_array_eval(before));
     mlx.engine.close();
     const pool0 = mlx.engine.stats();
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     try ownInPlace(built);
     try testing.expect(ownsPointer(mlx.engine.storePointer(built)));
     try testing.expect(ownsPointer(mlx.engine.storePointer(view)));
-    try testing.expect(model.owned_bytes.load(.monotonic) > owned0);
+    try testing.expect(model.shared().owned_bytes.load(.monotonic) > owned0);
     mlx.engine.close();
     const pool1 = mlx.engine.stats();
     try testing.expectEqual(pool0.pool_asked - 64 * 64 * 4, pool1.pool_asked);
@@ -1936,7 +1847,7 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
     mlx.engine.close();
 
     const regions0 = ownedRegionCount();
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const mapped0 = mlx.engine.stats().mapped_bytes;
 
     // 1. Tight slab sizing: a single 100-byte tensor maps exactly 1 page (16 KiB), never 64 MiB.
@@ -1950,13 +1861,13 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
         const t = try tiny_arena.wrapSlot(slot, 100, &.{100}, .uint8);
         defer _ = mlx.mlx_array_free(t.array);
         try testing.expectEqual(regions0 + 1, ownedRegionCount());
-        try testing.expectEqual(owned0 + expert_io.pageRoundUp(model_weights_mod.WeightArena.alignSize(100)), model.owned_bytes.load(.monotonic));
+        try testing.expectEqual(owned0 + expert_io.pageRoundUp(model_weights_mod.WeightArena.alignSize(100)), model.shared().owned_bytes.load(.monotonic));
         try testing.expect(ownsPointer(mlx.engine.storePointer(t.array)));
         try testing.expect(ownsPointer(mlx.mlx_array_data_uint8(t.array)));
     }
     mlx.engine.close();
     try testing.expectEqual(regions0, ownedRegionCount());
-    try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 
     // 2. Pack 200 small tensors of varying sizes into ONE slab; verify GPU ops, sorted spans, and arbitrary-order free.
@@ -2000,7 +1911,7 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
     }
     // Arena builder ref is already dropped; all 200 tensors share 1 single region/slab!
     try testing.expectEqual(regions0 + 1, ownedRegionCount());
-    const slab_bytes = model.owned_bytes.load(.monotonic) - owned0;
+    const slab_bytes = model.shared().owned_bytes.load(.monotonic) - owned0;
     try testing.expect(slab_bytes > 0 and slab_bytes < 512 * 1024);
     try testing.expectEqual(mapped0 + slab_bytes, mlx.engine.stats().mapped_bytes);
 
@@ -2032,7 +1943,7 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
     }
     mlx.engine.close();
     try testing.expectEqual(regions0 + 1, ownedRegionCount());
-    try testing.expectEqual(owned0 + slab_bytes, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(owned0 + slab_bytes, model.shared().owned_bytes.load(.monotonic));
     // Remaining last tensor is still readable and bit-exact!
     const last_idx = order[N - 1];
     try testing.expectEqualSlices(u8, expected[last_idx], mlx.mlx_array_data_uint8(arrays[last_idx]).?[0..lens[last_idx]]);
@@ -2042,7 +1953,7 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
     arrays[last_idx] = .{};
     mlx.engine.close();
     try testing.expectEqual(regions0, ownedRegionCount());
-    try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
 
@@ -2056,7 +1967,7 @@ test "ownInPlaceBatch moves multiple Cooler pool weights and views into 1 slab w
     mlx.engine.close();
 
     const regions0 = ownedRegionCount();
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const mapped0 = mlx.engine.stats().mapped_bytes;
 
     const K = 12;
@@ -2122,7 +2033,7 @@ test "ownInPlaceBatch moves multiple Cooler pool weights and views into 1 slab w
     }
     mlx.engine.close();
     try testing.expectEqual(regions0, ownedRegionCount());
-    try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
 
@@ -2143,11 +2054,10 @@ test "WeightArena overflow guards, sorted spans boundary probes, and ownInPlaceB
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("test_support.zig").restoreEngine(was);
-    const s = mlx.engine.stream();
     mlx.engine.close();
 
     const regions0 = ownedRegionCount();
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const mapped0 = mlx.engine.stats().mapped_bytes;
     {
         const R = 6;
@@ -2187,35 +2097,8 @@ test "WeightArena overflow guards, sorted spans boundary probes, and ownInPlaceB
         }
     }
     try testing.expectEqual(regions0, ownedRegionCount());
-    try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
-
-    // 3. ownInPlaceBatch refuses atomically when ANY handle in the batch is lent to MLX (no partial slab move).
-    {
-        const two = mlx.engine.mlx_array_new_data(&[_]f32{2.0}, &[_]c_int{1}, 1, .float32);
-        defer _ = mlx.mlx_array_free(two);
-        const h0 = mlx.engine.mlx_array_new_data(&[_]f32{ 1, 2, 3, 4 }, &[_]c_int{4}, 1, .float32);
-        defer _ = mlx.mlx_array_free(h0);
-        const h1 = mlx.engine.mlx_array_new_data(&[_]f32{ 5, 6, 7, 8 }, &[_]c_int{4}, 1, .float32);
-        defer _ = mlx.mlx_array_free(h1);
-        var b0 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(b0);
-        var b1 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(b1);
-        try mlx.check(mlx.mlx_multiply(&b0, h0, two, s));
-        try mlx.check(mlx.mlx_multiply(&b1, h1, two, s));
-        // Lend `b1` to MLX; batch `[b0, b1]` must refuse without moving `b0` or allocating any slab!
-        const lent = mlx.engine.lend(b1).?;
-        var holder = mlx.raw.mlx_array_new();
-        defer _ = mlx.raw.mlx_array_free(holder);
-        try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-        try expectError(error.EngineWeightWrap, model_weights_mod.ownInPlaceBatch(a, &.{ b0, b1 }));
-        try testing.expect(!mlx.engine.isMapped(b0));
-        try testing.expect(!mlx.engine.isMapped(b1));
-        try testing.expectEqual(regions0, ownedRegionCount());
-        try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
-        try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
-    }
 }
 
 test "a text prompt's BOS comes from the release config, whose bos_token_id sits outside text_config" {
@@ -2226,16 +2109,13 @@ test "a text prompt's BOS comes from the release config, whose bos_token_id sits
 }
 
 test "a pair-major pack is refused by name by an architecture that reads only the pack order" {
-    try test_note.needArchs(&.{"mimo2"});
-    const fx = arch_chat.Fixtures("qwen4");
+    try test_note.needArchs(&.{"qwen4"});
+    const fx = registry.Fixtures("qwen4");
     if (!@hasDecl(fx, "goodJson")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     const order = ",\"expert_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"tile_order\":\"pair_major\"}";
     for ([_]struct { config: []const u8, first: usize, layers: usize, prefix: []const u8 }{
         .{ .config = fx.goodJson(order), .first = 0, .layers = 48, .prefix = "language_model.model.layers." },
-        .{ .config = "{\"model_type\":\"mimo_v2\",\"hidden_size\":384,\"vocab_size\":128,\"num_hidden_layers\":4,\"intermediate_size\":1536," ++
-            "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":192,\"v_head_dim\":128,\"hybrid_layer_pattern\":[0,1,1,0],\"sliding_window\":128," ++
-            "\"n_routed_experts\":16,\"num_experts_per_tok\":4,\"moe_intermediate_size\":192,\"moe_layer_freq\":[0,1,1,1],\"eos_token_id\":17" ++ order ++ "}", .first = 1, .layers = 4, .prefix = "model.layers." },
     }) |c| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -2441,13 +2321,6 @@ test "config pins: every committed config parses to the field values it had befo
     }
 }
 
-test "a GLM raw FP8 config with another block size is refused by name" {
-    if (registry.ofModelType("glm5_next") == null) return;
-    const bad = try std.mem.replaceOwned(u8, testing.allocator, @embedFile("fixtures/glm5_config.json"), "{\n  \"architectures\"", "{\"quantization_config\":{\"quant_method\":\"fp8\",\"weight_block_size\":[64,64]},\n  \"architectures\"");
-    defer testing.allocator.free(bad);
-    try expectError(error.UnsupportedGlmConfig, parseConfigFromJson(testing.allocator, bad));
-}
-
 test "a parsed config carries its arch tag; a hand-built one resolves it from model_type; an unserved one has none" {
     for (config_pin_corpus) |c| {
         var config = try parseConfigFromJson(testing.allocator, c.json);
@@ -2457,7 +2330,7 @@ test "a parsed config carries its arch tag; a hand-built one resolves it from mo
     const glm = ModelConfig{ .model_type = "glm5_next" };
     try testing.expectEqual(registry.ofModelType("glm5_next") != null, arch_config.isOf(glm, "glm5"));
     try testing.expect(!arch_config.isOf(glm, "qwen4") and !arch_config.isOf(glm, "dsv41") and !arch_config.isOf(glm, "mimo2"));
-    const fx = arch_chat.Fixtures("qwen4");
+    const fx = registry.Fixtures("qwen4");
     if (@hasDecl(fx, "shipped")) {
         var parsed = try parseConfigFromJson(testing.allocator, fx.shipped);
         defer parsed.deinit(testing.allocator);
@@ -2532,15 +2405,8 @@ test "yarn_factor: a config that already declares YaRN is re-scaled from its ori
     try testing.expectEqual(@as(?u8, 2), c.overrides.yarn_factor);
 }
 
-test "yarn_factor: an arch whose RoPE does not read YaRN parses as if unset; --config-overrides outranks the setting" {
-    if (registry.ofModelType("qwen4_exp") == null or registry.ofModelType("glm5_next") == null) return error.SkipZigTest;
-    var glm = try parseConfigFromJsonFor(testing.allocator, @embedFile("fixtures/glm5_config.json"), 4);
-    defer glm.deinit(testing.allocator);
-    var glm_plain = try parseConfigFromJson(testing.allocator, @embedFile("fixtures/glm5_config.json"));
-    defer glm_plain.deinit(testing.allocator);
-    try testing.expectEqual(@as(?u8, null), glm.overrides.yarn_factor);
-    try testing.expectEqual(glm_plain.max_position_embeddings, glm.max_position_embeddings);
-
+test "yarn_factor: --config-overrides outranks the setting" {
+    if (registry.ofModelType("qwen4_exp") == null) return error.SkipZigTest;
     defer setConfigOverrides(null);
     setConfigOverrides("{\"text_config\":{\"rope_parameters\":{\"factor\":4}}}");
     const doc = try nativeQwen4Doc(testing.allocator);
@@ -2585,51 +2451,41 @@ test "configOverridesSetRope: only an override that names the RoPE or the window
 
 test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else 0, translating presets per architecture" {
     const t = std.testing;
-    const saved = model_settings_mod.expert_cache_bias_flag;
-    defer model_settings_mod.expert_cache_bias_flag = saved;
+    const saved = model_settings_mod.shared().expert_cache_bias_flag;
+    defer model_settings_mod.shared().expert_cache_bias_flag = saved;
     var c: ModelConfig = .{ .model_type = "deepseek_v41" };
-    model_settings_mod.expert_cache_bias_flag = null;
+    model_settings_mod.shared().expert_cache_bias_flag = null;
     try t.expectEqual(@as(f32, 0), c.expertCacheBias());
     c.overrides.expert_cache_bias = .{ .raw = 0.2 };
     try t.expectEqual(@as(f32, 0.2), c.expertCacheBias());
-    model_settings_mod.expert_cache_bias_flag = .off;
+    model_settings_mod.shared().expert_cache_bias_flag = .off;
     try t.expectEqual(@as(f32, 0), c.expertCacheBias());
-    model_settings_mod.expert_cache_bias_flag = .{ .raw = 0.5 };
+    model_settings_mod.shared().expert_cache_bias_flag = .{ .raw = 0.5 };
     try t.expectEqual(@as(f32, 0.5), c.expertCacheBias());
     if (registry.ofModelType("deepseek_v41") != null) {
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
         try t.expectEqual(@as(f32, 0.70), c.expertCacheBias());
         const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
         const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
         try t.expectEqual(@as(f32, 0.70), dsv_stq.effectiveExpertCacheBias());
         try t.expectEqual(@as(f32, 0), dsv_mxfp4.effectiveExpertCacheBias());
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .high };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .high };
         try t.expectEqual(@as(f32, 1.10), c.expertCacheBias());
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .max };
         try t.expectEqual(@as(f32, 1.50), c.expertCacheBias());
-    }
-    if (registry.ofModelType("hy_v4_flash") != null) {
-        const hy_stq: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .exl3_k4 };
-        const hy_bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
-        try t.expectEqual(@as(f32, 0.15), hy_stq.expertCacheBias());
-        try t.expectEqual(@as(f32, 0.15), hy_stq.effectiveExpertCacheBias());
-        try t.expectEqual(@as(f32, 0), hy_bf16.effectiveExpertCacheBias());
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
-        try t.expectEqual(@as(f32, 1.00), hy_stq.expertCacheBias());
     }
     if (registry.ofModelType("qwen4_exp") != null) {
         const qw: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused };
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
         try t.expectEqual(@as(f32, 0.50), qw.effectiveExpertCacheBias());
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .max };
         try t.expectEqual(@as(f32, 2.00), qw.expertCacheBias());
     }
     if (registry.ofModelType("step5_vl") != null) {
         const s5: ModelConfig = .{ .model_type = "step5_vl", .expert_layout = .bf16_split };
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
         try t.expectEqual(@as(f32, 0.15), s5.effectiveExpertCacheBias());
-        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .max };
         try t.expectEqual(@as(f32, 1.00), s5.effectiveExpertCacheBias());
     }
     // Every active preset (`low|medium|high|max`) on auto-calibrating arches (`dsv41` STQ, `qwen4`, `mistral5`)
@@ -2771,16 +2627,16 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
     var cat = try catalog_mod.CheckpointCatalog.open(a, io, root);
     defer cat.deinit();
 
-    const opens0 = catalog_mod.open_count.load(.monotonic);
-    const parses0 = catalog_mod.shard_parse_count.load(.monotonic);
+    const opens0 = catalog_mod.shared().open_count.load(.monotonic);
+    const parses0 = catalog_mod.shared().shard_parse_count.load(.monotonic);
 
     // 1. pack_index.sourceIndexFromCatalog
     var idx_arena = std.heap.ArenaAllocator.init(a);
     defer idx_arena.deinit();
     const src_cat = try pack_index.sourceIndexFromCatalog(idx_arena.allocator(), &cat);
     try t.expectEqual(@as(usize, 3), src_cat.tensors.count());
-    try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
-    try t.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+    try t.expectEqual(opens0, catalog_mod.shared().open_count.load(.monotonic));
+    try t.expectEqual(parses0, catalog_mod.shared().shard_parse_count.load(.monotonic));
 
     // 2. weights_where.loadWhereFromCatalog
     const wantNorm = struct {
@@ -2791,8 +2647,8 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
     var w_cat = try weights_where.loadWhereFromCatalog("test", a, &cat, {}, wantNorm);
     defer w_cat.deinit();
     try t.expectEqual(@as(u32, 1), w_cat.count());
-    try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
-    try t.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+    try t.expectEqual(opens0, catalog_mod.shared().open_count.load(.monotonic));
+    try t.expectEqual(parses0, catalog_mod.shared().shard_parse_count.load(.monotonic));
 
     // 3. ExpertStore.openFromCatalog + expertBillFromCatalog (zero extra opens/parses!)
     const geom = expert_quant.Geometry{
@@ -2806,14 +2662,14 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
     var store_cat = try expert_stream_store.ExpertStore.openFromCatalog(a, &cat, geom);
     defer store_cat.deinit();
     try t.expectEqual(bill_cat.expert_bytes, store_cat.span(0, 0, .gate_up).len + store_cat.span(0, 0, .down).len);
-    try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
-    try t.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+    try t.expectEqual(opens0, catalog_mod.shared().open_count.load(.monotonic));
+    try t.expectEqual(parses0, catalog_mod.shared().shard_parse_count.load(.monotonic));
     // 4. Verify QuantStore catalog layout matches identically when qwen4 arch is enabled (still zero extra opens/parses!).
     if (registry.ofModelType("qwen4_exp") != null) {
         const layout_cat = try expert_store.streamingLayoutOfCatalog(&cat, "qwen4_exp", 1, 0);
         try t.expectEqual(expert_quant.Layout.bf16_fused, layout_cat);
-        try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
-        try t.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+        try t.expectEqual(opens0, catalog_mod.shared().open_count.load(.monotonic));
+        try t.expectEqual(parses0, catalog_mod.shared().shard_parse_count.load(.monotonic));
     }
 
     // 5. Verify span parity against path-based ExpertStore.open.
@@ -2824,7 +2680,7 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
 
 test "Weights.drop evicts present tensors and no-ops when absent" {
     const t = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var w = Weights.init(t.allocator);
@@ -2859,7 +2715,7 @@ test "1-D F16 narrowing increments and atomically drains narrowed_1d without lea
     const t = std.testing;
     const io = t.io;
     const alloc = t.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var tmp = t.tmpDir(.{});
@@ -2914,7 +2770,7 @@ test "Weights.drop safely retires WeightArena and dedicated ownedRegion Cooler t
     mlx.engine.close();
 
     const regions0 = ownedRegionCount();
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const mapped0 = mlx.engine.stats().mapped_bytes;
 
     {
@@ -2991,7 +2847,7 @@ test "Weights.drop safely retires WeightArena and dedicated ownedRegion Cooler t
     }
     mlx.engine.close();
     try t.expectEqual(regions0, ownedRegionCount());
-    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
 
@@ -3202,7 +3058,7 @@ test "issue #469: isStackedStqProjection keeps fused STQ trunk weights out of sh
     const full = try std.fmt.bufPrint(&path_z, "{s}/stq_drop.safetensors", .{pbuf[0..plen]});
     path_z[full.len] = 0;
 
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const regions0 = ownedRegionCount();
     {
         var w = Weights.init(alloc);
@@ -3210,17 +3066,17 @@ test "issue #469: isStackedStqProjection keeps fused STQ trunk weights out of sh
         try model_weights_mod.loadSafetensorsFile(alloc, &w, @ptrCast(path_z[0..full.len :0].ptr), s, false);
         // Permanent tensor went into WeightArena (1 region), stacked STQ got a dedicated region (1 region).
         try t.expectEqual(regions0 + 2, ownedRegionCount());
-        const owned_both = model.owned_bytes.load(.monotonic);
+        const owned_both = model.shared().owned_bytes.load(.monotonic);
         try t.expect(owned_both >= owned0 + 2 * nbytes);
 
         // Dropping the stacked STQ tensor must immediately unmap its dedicated region without being pinned by out_proj.
         w.drop("model.layers.0.linear_attn.in_proj_qkv.trellis");
         mlx.engine.close();
         try t.expectEqual(regions0 + 1, ownedRegionCount());
-        try t.expect(model.owned_bytes.load(.monotonic) <= owned_both - nbytes);
+        try t.expect(model.shared().owned_bytes.load(.monotonic) <= owned_both - nbytes);
     }
     mlx.engine.close();
     mlx.engine.trim();
-    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try t.expectEqual(regions0, ownedRegionCount());
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("shared_cell.zig");
 const media_mode = @import("arch/chat.zig");
 const effort_mod = @import("effort.zig");
 const arch_chat = @import("arch/chat.zig");
@@ -180,6 +181,13 @@ pub const MediaPart = struct {
     kind: Kind,
 
     pub const Kind = enum { image, video };
+};
+
+pub const PlacedMedia = struct {
+    kind: MediaPart.Kind,
+    start: usize,
+    rows: usize,
+    token_len: usize = 0,
 };
 
 pub const JoinedText = struct { text: []const u8, owned: bool };
@@ -379,7 +387,7 @@ const Tpl = struct {
         const tree = template_engine.Template.compile(allocator, text, &failure.diag) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                failure.err = e;
+                failure.err = EngineFailure.Kind.fromError(e);
                 return .{ .text = text, .tree = .{ .bad = failure }, .at_load = at_load, .memo = memo };
             },
         };
@@ -865,7 +873,13 @@ pub fn formatChat(
 }
 
 /// Renders whose shipped template raised and fell to the generic format; `/props` reports it.
-pub var template_fallbacks = std.atomic.Value(u64).init(0);
+pub const SharedState = struct {
+    template_fallbacks: std.atomic.Value(u64) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "chat_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Render the Jinja chat template with the given messages: `renderChatSpans`'s text.
 pub fn renderChatTemplate(
@@ -1102,8 +1116,8 @@ pub fn renderChatSpans(
         return refuseTemplate(reason);
     }
     // The template says the conversation has nothing to answer: a request defect, not a render fault.
-    if (failure.err == error.TemplateRaised and failure.diag.messageIs(NO_USER_QUERY_RAISE)) return error.ChatNeedsUserTurn;
-    _ = template_fallbacks.fetchAdd(1, .monotonic);
+    if (failure.err == .raised and failure.diag.messageIs(NO_USER_QUERY_RAISE)) return error.ChatNeedsUserTurn;
+    _ = shared().template_fallbacks.fetchAdd(1, .monotonic);
     log.warn("jinja render failed ({s}), falling back to generic chat format\n", .{reason});
     if (thought_only) return error.ContinuationDropsThought;
     const base = try fallbackFormatChat(allocator, msgs, chat_config, tools_json, tool_choice_instruction, enable_thinking);
@@ -1366,7 +1380,23 @@ pub var engine_spy: ?EngineSpy = null;
 
 /// Why a render failed: the engine's error and its diagnostic (for a raise, the template's own text).
 const EngineFailure = struct {
-    err: template_engine.Error = error.TemplateRuntime,
+    pub const Kind = enum {
+        syntax,
+        raised,
+        runtime,
+        oom,
+
+        pub fn fromError(e: template_engine.Error) Kind {
+            return switch (e) {
+                error.TemplateSyntax => .syntax,
+                error.TemplateRaised => .raised,
+                error.TemplateRuntime => .runtime,
+                error.OutOfMemory => .oom,
+            };
+        }
+    };
+
+    err: Kind = .runtime,
     diag: template_engine.Diagnostic = .{},
 
     /// `line L column C: message`, or the message alone when it has no place in the template.
@@ -1392,7 +1422,7 @@ fn renderEngine(allocator: std.mem.Allocator, tmpl: *const Tpl, context: *const 
         .ok => |*t| if (t.renderSpans(arena.allocator(), in, &failure.diag)) |out| try dupeSpans(allocator, out) else |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => blk: {
-                failure.err = e;
+                failure.err = EngineFailure.Kind.fromError(e);
                 break :blk null;
             },
         },
@@ -2322,51 +2352,61 @@ comptime {
     std.debug.assert(NO_USER_QUERY_RAISE.len <= @typeInfo(@FieldType(template_engine.Diagnostic, "buf")).array.len);
 }
 
-threadlocal var template_refusal_buf: [160]u8 = undefined;
-threadlocal var template_refusal_len: usize = 0;
+pub const RefusalTls = struct {
+    template_buf: [160]u8 = undefined,
+    template_len: usize = 0,
+    role_buf: [32]u8 = undefined,
+    role_len: usize = 0,
+    task_buf: [192]u8 = undefined,
+    task_len: usize = 0,
+};
+pub const refusal_tls = shared_cell.SharedThreadLocal(RefusalTls, "chat_refusal_tls", .{});
+inline fn refusalTls() *RefusalTls {
+    return refusal_tls.get();
+}
 
 /// Why the last render on this thread was refused; the HTTP error names it.
 pub fn templateRefusal() []const u8 {
-    return template_refusal_buf[0..template_refusal_len];
+    const t = refusalTls();
+    return t.template_buf[0..t.template_len];
 }
-
-threadlocal var role_refusal_buf: [32]u8 = undefined;
-threadlocal var role_refusal_len: usize = 0;
 
 /// The start of the role the last refused render on this thread named (`ChatRoleUnknown`).
 pub fn roleRefusal() []const u8 {
-    return role_refusal_buf[0..role_refusal_len];
+    const t = refusalTls();
+    return t.role_buf[0..t.role_len];
 }
 
 fn refuseRole(role: []const u8) error{ChatRoleUnknown} {
-    role_refusal_len = @min(role.len, role_refusal_buf.len);
-    @memcpy(role_refusal_buf[0..role_refusal_len], role[0..role_refusal_len]);
+    const t = refusalTls();
+    t.role_len = @min(role.len, t.role_buf.len);
+    @memcpy(t.role_buf[0..t.role_len], role[0..t.role_len]);
     return error.ChatRoleUnknown;
 }
-
-threadlocal var task_refusal_buf: [192]u8 = undefined;
-threadlocal var task_refusal_len: usize = 0;
 
 /// Why the last refused render on this thread refused a message's `task` (`ChatTaskUnsupported`): the field an arch
 /// without one does not render, or a role the encoder never reads it on.
 pub fn taskRefusal() []const u8 {
-    return task_refusal_buf[0..task_refusal_len];
+    const t = refusalTls();
+    return t.task_buf[0..t.task_len];
 }
 
 fn refuseTask(comptime fmt: []const u8, args: anytype) error{ChatTaskUnsupported} {
-    const s = std.fmt.bufPrint(&task_refusal_buf, fmt, args) catch blk: {
+    const t = refusalTls();
+    const s = std.fmt.bufPrint(&t.task_buf, fmt, args) catch blk: {
         const fixed = "a message task is not rendered by this model's chat template";
-        @memcpy(task_refusal_buf[0..fixed.len], fixed);
-        break :blk task_refusal_buf[0..fixed.len];
+        @memcpy(t.task_buf[0..fixed.len], fixed);
+        break :blk t.task_buf[0..fixed.len];
     };
-    task_refusal_len = s.len;
+    t.task_len = s.len;
     return error.ChatTaskUnsupported;
 }
 
 fn refuseTemplate(reason: []const u8) error{ChatTemplateUnusable} {
-    if (reason.len > template_refusal_buf.len) log.warn("[template] a refusal of {d} bytes is past its {d}-byte store: the client reads its start\n", .{ reason.len, template_refusal_buf.len });
-    template_refusal_len = @min(reason.len, template_refusal_buf.len);
-    @memcpy(template_refusal_buf[0..template_refusal_len], reason[0..template_refusal_len]);
+    const t = refusalTls();
+    if (reason.len > t.template_buf.len) log.warn("[template] a refusal of {d} bytes is past its {d}-byte store: the client reads its start\n", .{ reason.len, t.template_buf.len });
+    t.template_len = @min(reason.len, t.template_buf.len);
+    @memcpy(t.template_buf[0..t.template_len], reason[0..t.template_len]);
     return error.ChatTemplateUnusable;
 }
 

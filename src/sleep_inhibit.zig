@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("log.zig");
+const shared_cell = @import("shared_cell.zig");
 
 const is_macos = builtin.os.tag == .macos;
 
@@ -22,11 +23,16 @@ const level_on: u32 = 255;
 const assertion_type: [*:0]const u8 = "PreventUserIdleSystemSleep";
 const assertion_name: [*:0]const u8 = "sushi is generating";
 
-var enabled = true;
-var held = false;
-var assertion_id: u32 = 0;
-// Stop retrying after powerd rejects the assertion.
-var broken = false;
+pub const SharedState = struct {
+    enabled: bool = true,
+    held: bool = false,
+    assertion_id: u32 = 0,
+    broken: bool = false,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "sleep_inhibit_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub const Action = enum { none, acquire, release };
 
@@ -39,18 +45,19 @@ pub fn actionFor(want: bool, enabled_: bool, held_: bool, broken_: bool) Action 
 }
 
 pub fn setEnabled(on: bool) void {
-    enabled = on;
+    shared().enabled = on;
     if (!on) release();
 }
 
 pub fn isEnabled() bool {
-    return enabled;
+    return shared().enabled;
 }
 
 /// Inference-thread only.
 pub fn setActive(want: bool) void {
     if (comptime !is_macos) return;
-    switch (actionFor(want, enabled, held, broken)) {
+    const st = shared();
+    switch (actionFor(want, st.enabled, st.held, st.broken)) {
         .none => return,
         .acquire => acquire(),
         .release => release(),
@@ -59,14 +66,16 @@ pub fn setActive(want: bool) void {
 
 /// Idempotent.
 pub fn release() void {
-    if (!held) return;
-    held = false;
-    if (comptime is_macos) _ = IOPMAssertionRelease(assertion_id);
-    assertion_id = 0;
+    const st = shared();
+    if (!st.held) return;
+    st.held = false;
+    if (comptime is_macos) _ = IOPMAssertionRelease(st.assertion_id);
+    st.assertion_id = 0;
     log.debug("[sleep] idle-sleep assertion released\n", .{});
 }
 
 fn acquire() void {
+    const st = shared();
     if (comptime !is_macos) return;
     const typ = CFStringCreateWithCString(null, assertion_type, utf8_encoding) orelse return;
     defer CFRelease(typ);
@@ -74,12 +83,12 @@ fn acquire() void {
     defer CFRelease(name);
     var id: u32 = 0;
     if (IOPMAssertionCreateWithName(typ, level_on, name, &id) != 0) {
-        broken = true;
+        st.broken = true;
         log.warn("[sleep] idle-sleep prevention unavailable; continuing without it\n", .{});
         return;
     }
-    assertion_id = id;
-    held = true;
+    st.assertion_id = id;
+    st.held = true;
     log.debug("[sleep] idle-sleep assertion held\n", .{});
 }
 

@@ -5,6 +5,7 @@
 //! `kv_disk_persist.zig`, `mlx.zig`, `trunk.zig`, or `arch/prefix.zig`.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const builtin = @import("builtin");
 const cache_stats = @import("cache_stats.zig");
 const io_util = @import("io_util.zig");
@@ -32,11 +33,11 @@ pub const BUDGET_PROBE_TTL_MS: i64 = 30 * 1000;
 pub const BUDGET_PROBE_NEAR_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const metaVersionFor = disk_format.metaVersionFor;
 
-var cut_write_failures: std.atomic.Value(u64) = .init(0);
+pub const cut_write_failures_cell = shared_cell.Shared(std.atomic.Value(u64), "kv_disk_index_cut_write_failures", .init(0));
 
 /// Number of `cutEntryTo` persistence failures (`tokens.bin` or `meta.json`) that triggered entry removal.
 pub fn cutWriteFailures() u64 {
-    return cut_write_failures.load(.monotonic);
+    return cut_write_failures_cell.get().load(.monotonic);
 }
 
 /// Rate-limit failure warnings: log on the first failure, powers of two up to 1024, then every 1024th.
@@ -1532,7 +1533,7 @@ pub fn Ops(comptime DiskTier: type) type {
         }
 
         pub fn dropPlainRecords(self: *DiskTier) void {
-            dropPlainRecordsAt(self.io, self.allocator, self.root);
+            dropPlainRecordsAt(io_util.local(self.io), self.allocator, self.root);
         }
 
         /// Attribute the writer's failed blobs to the entries that staged them and poison those
@@ -1545,14 +1546,14 @@ pub fn Ops(comptime DiskTier: type) type {
                 self.allocator.free(fails);
             }
             var poisoned: usize = 0;
-            for (fails) |f| {
+            for (fails) |*f| {
                 const id = entryIdFromPath(self, f.path) orelse {
-                    poisoned += poisonAll(self, f.err_name);
+                    poisoned += poisonAll(self, f.errName());
                     continue;
                 };
                 for (self.entries.items) |*e| {
                     if (e.id != id or e.poisoned) continue;
-                    poisonEntry(self, e, f.err_name);
+                    poisonEntry(self, e, f.errName());
                     poisoned += 1;
                 }
             }
@@ -1649,7 +1650,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 if (self.budget_deferred and self.max_bytes != 0 and budgetBytes(self) > self.max_bytes) enforceBudget(self);
                 return;
             };
-            self.budget_probe_ms = io_util.nowMsMonotonic(self.io);
+            self.budget_probe_ms = io_util.nowMsMonotonic(io_util.local(self.io));
             self.budget_probe_cap = self.operator_cap;
             self.budget_probe_fn = self.space_probe;
             // The tier's own bytes are in the volume's `used`: what it may hold is what is free plus what it holds.
@@ -1675,7 +1676,7 @@ pub fn Ops(comptime DiskTier: type) type {
         /// Returns true when a fresh probe ran, false when the cached budget was reused.
         pub fn refreshDiskBudgetIfDue(self: *DiskTier) bool {
             if (self.budget_probe_ms) |last_ms| {
-                const now_ms = io_util.nowMsMonotonic(self.io);
+                const now_ms = io_util.nowMsMonotonic(io_util.local(self.io));
                 if (!self.store_declined and
                     !self.budget_deferred and
                     self.max_bytes != 0 and
@@ -1698,7 +1699,7 @@ pub fn Ops(comptime DiskTier: type) type {
             if (!self.ssd_first) return;
             const base = self.base_dir orelse return;
             refreshDiskBudget(self);
-            disk_placement.sweepBase(self.allocator, self.io, base, self.root, self.max_bytes);
+            disk_placement.sweepBase(self.allocator, io_util.local(self.io), base, self.root, self.max_bytes);
         }
 
         // ── Page-offload sidecar (`<root>/kvp/`, see `kv_offload/store.zig`) ──
@@ -2146,7 +2147,7 @@ pub fn Ops(comptime DiskTier: type) type {
             // Cutting discards the sidecar, making a required-sidecar entry unusable.
             const target = (if (self.kvp_required) null else entryCutTarget(self, e)) orelse {
                 log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; no restore point fits)\n", .{mib(self.total_bytes)});
-                cache_stats.process.recordEviction(.ssd, e.bytes);
+                cache_stats.shared().process.recordEviction(.ssd, e.bytes);
                 removeAt(self, 0);
                 self.budget_deferred = false;
                 return;
@@ -2158,7 +2159,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 return;
             }
             log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; the cut left it over)\n", .{mib(self.total_bytes)});
-            cache_stats.process.recordEviction(.ssd, self.entries.items[0].bytes);
+            cache_stats.shared().process.recordEviction(.ssd, self.entries.items[0].bytes);
             removeAt(self, 0);
             self.budget_deferred = false;
         }
@@ -2297,7 +2298,7 @@ pub fn Ops(comptime DiskTier: type) type {
         }
 
         fn handleCutWriteFailure(self: *DiskTier, idx: usize, id: u64, file_name: []const u8, err: anyerror) void {
-            const n = cut_write_failures.fetchAdd(1, .monotonic) + 1;
+            const n = cut_write_failures_cell.get().fetchAdd(1, .monotonic) + 1;
             if (shouldWarnFailure(n)) {
                 log.warn("  [disk-cache] e{d}: writing cut {s} failed ({s}, failures={d}) — removing inconsistent entry\n", .{
                     id,
@@ -2402,7 +2403,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 const idx = evictionVictim(self, held - self.max_bytes) orelse break;
                 const e = &self.entries.items[idx];
                 log.info("  [disk-cache] evicted e{d} (byte budget; {d:.1} MB of {d:.1} MB over)\n", .{ e.id, mib(diskBytesFreedAndLogicalAt(&self.fs, self.root, self.held.items, e).freed), mib(held - self.max_bytes) });
-                cache_stats.process.recordEviction(.ssd, e.bytes);
+                cache_stats.shared().process.recordEviction(.ssd, e.bytes);
                 bequeathPoint(self, idx);
                 removeAt(self, idx);
             }

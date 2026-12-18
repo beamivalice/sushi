@@ -91,7 +91,7 @@ const shared_subdirs = [_][]const u8{
     "tensor",
     "exl3",
     "exl3_ubench",
-    "encoder",
+    "bento",
     "kernels",
     "template",
     "text",
@@ -261,6 +261,7 @@ fn checkLeaf(
     switch (lk) {
         .none => return false,
         .std_only => {
+            if (std.mem.eql(u8, resolved, "src/shared_cell.zig")) return false;
             try report.add(tree, tok, key, "forbidden @import(\"{s}\"): {s} must remain a std-only leaf", .{ target, report.file });
             return true;
         },

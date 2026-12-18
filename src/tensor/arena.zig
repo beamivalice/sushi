@@ -224,7 +224,7 @@ pub const GuardCheck = struct {
         const pending_rdma = @max(@max(sched.rdma.rdma_pending_src_rdma_seq, ar.rdma.get().scratch), ar.rdma_freed.get().highest());
         if (ran and pending_rdma > 0) if (env.rdma_cfg) |rs| {
             try sched.commitOpenRdmaPass(env);
-            try rs.wait_fn(rs.ctx, pending_rdma);
+            try rs.wait(pending_rdma);
         };
         var i: usize = 0;
         while (i < self.guards.items.len) {
@@ -606,7 +606,7 @@ pub const Manager = struct {
             return refusal.refusing("a tail lease taken inside an execution", error.TensorUnsupported);
         if (ar.tail_leased) return;
         if (self.arenaTail()) |tail| {
-            if (fill_marks.live.load(.acquire) != 0 and fill_marks.snapshot().met(@intFromPtr(tail.ptr), tail.len) != null)
+            if (fill_marks.liveCount() != 0 and fill_marks.snapshot().met(@intFromPtr(tail.ptr), tail.len) != null)
                 return error.ReadsFillingSlab;
         }
         ar.tail_leased = true;
@@ -829,14 +829,14 @@ pub const Manager = struct {
                 const seq = ar.ring_seq[next_rep];
                 if (seq > sched.done) try sched.waitFor(seq, env);
                 const rseq = ar.rdma.get().ring[next_rep];
-                if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
+                if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait(rseq);
                 ar.host_replica = next_rep;
                 ar.host_top = next_top;
             } else if (ar.host_top == 0 and (self.region.host_replicas_used & (@as(u8, 1) << @intCast(ar.host_replica))) == 0) {
                 const seq = ar.ring_seq[ar.host_replica];
                 if (seq > sched.done) try sched.waitFor(seq, env);
                 const rseq = ar.rdma.get().ring[ar.host_replica];
-                if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
+                if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait(rseq);
             }
             at = ar.host_replica * ar.layout.h + ar.host_top;
         } else {
@@ -1224,7 +1224,9 @@ test "arena: scratch reuse waits only for the RDMA collective that read those by
         fn f() void {}
     }.f;
     const noWait = struct {
-        fn f(_: *anyopaque, _: u64) Error!void {}
+        fn f(_: *anyopaque, _: u64) @import("../err_name.zig").Result(void) {
+            return .of({});
+        }
     }.f;
 
     var backing: [2048]u8 align(256) = @splat(0);
@@ -1363,10 +1365,11 @@ test "arena: GuardCheck.handOut waits on ar.rdma_freed after flushWait clears rd
     const WaitTracker = struct {
         waited_seq: u64 = 0,
         calls: usize = 0,
-        fn wait(ctx: *anyopaque, seq: u64) Error!void {
+        fn wait(ctx: *anyopaque, seq: u64) @import("../err_name.zig").Result(void) {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
             self.waited_seq = @max(self.waited_seq, seq);
+            return .of({});
         }
     };
 

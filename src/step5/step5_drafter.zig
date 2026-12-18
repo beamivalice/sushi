@@ -72,24 +72,24 @@ const Spec = struct {
     }
 
     pub fn widthExact(xfm: *Trunk) bool {
-        const m = xfm.arch_state.step5.model orelse return false;
+        const m = step5_state.ofConst(xfm).model orelse return false;
         if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
         if (m.quant.trunk == null or m.quant.expert == null) return false;
         return true;
     }
 
     pub fn vocab(xfm: *Trunk) usize {
-        return if (xfm.arch_state.step5.model) |m| m.config.vocab_size else 0;
+        return if (step5_state.ofConst(xfm).model) |m| m.config.vocab_size else 0;
     }
 
     pub fn copyArm(xfm: *Trunk, exact: bool) ?drafter_round.CopyArm {
-        const d = xfm.arch_state.step5.drafter orelse return null;
+        const d = step5_state.ofConst(xfm).drafter orelse return null;
         if (!exact) return null;
         return .{ .exact_rows = step5_drafter_head.max_rows, .block = d.num_layers };
     }
 
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
-        const st = &xfm.arch_state.step5;
+        const st = step5_state.ofConst(xfm);
         const m = st.model orelse return null;
         if (m.plans == null) return null;
         return if (st.drafter != null) step5_drafter_head.max_rows else 1;
@@ -115,7 +115,7 @@ pub const drafterResumeAfterForced = Kit.drafterResumeAfterForced;
 /// How many trailing tokens of the current forward (`ids.len == n`) should be primed into `MtpRequestState`,
 /// skipping early prefill chunks strictly before the final `step5_mtp.prime_tail_max` (512) prompt tokens.
 pub fn primeTailWant(xfm: *const Trunk, m: *const step5_model.Model, n: usize, prefill_rest: usize, spliced: bool) usize {
-    if (n == 0 or spliced or !m.keep_hidden or xfm.arch_state.step5.drafter == null or api.engine.dryOn()) return 0;
+    if (n == 0 or spliced or !m.keep_hidden or step5_state.ofConst(xfm).drafter == null or api.engine.dryOn()) return 0;
     return @min(n, step5_mtp.prime_tail_max -| prefill_rest);
 }
 
@@ -130,7 +130,7 @@ pub fn primeTail(
     h_tail: []const f32,
     tail_rows: usize,
 ) !void {
-    const d = &(xfm.arch_state.step5.drafter orelse return);
+    const d = if (step5_state.ofConst(xfm).drafter) |*dr| dr else return;
     const n_rows = @min(tail_rows, ids.len);
     if (n_rows == 0) return;
     const h_dim: usize = m.config.hidden_size;
@@ -170,7 +170,7 @@ pub fn primeAfterForward(
     ids: []const u32,
     want_prime: usize,
 ) !void {
-    const d = &(xfm.arch_state.step5.drafter orelse return);
+    const d = if (step5_state.ofConst(xfm).drafter) |*dr| dr else return;
     const tail_n = @min(want_prime, ids.len);
     if (tail_n == 0) return;
 

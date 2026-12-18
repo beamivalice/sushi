@@ -34,6 +34,7 @@ pub const reason = "ssm_cache, qwen4_qsa*, qwen4_plan_exec, qwen4_forward, and e
 
 const Role = enum {
     ssm_cache,
+    msl,
     common,
     attn_kernels,
     qsa_state,
@@ -52,6 +53,7 @@ const Role = enum {
 
 fn roleOf(file: []const u8) ?Role {
     if (std.mem.eql(u8, file, "src/ssm_cache.zig")) return .ssm_cache;
+    if (std.mem.eql(u8, file, "src/qwen4/msl.zig")) return .msl;
     if (std.mem.eql(u8, file, "src/qwen4/qwen4_common.zig")) return .common;
     if (std.mem.eql(u8, file, "src/qwen4/qwen4_attn_kernels.zig")) return .attn_kernels;
     if (std.mem.eql(u8, file, "src/qwen4/qwen4_qsa_state.zig")) return .qsa_state;
@@ -70,6 +72,8 @@ fn roleOf(file: []const u8) ?Role {
 }
 
 const allowed_ssm_cache = [_][]const u8{
+    "src/err_name.zig",
+    "src/shared_cell.zig",
     "src/mlx.zig",
     "src/mlx_util.zig",
     "src/tensor/plan/fixed_ring.zig",
@@ -149,7 +153,6 @@ const forbidden_upper_shared = [_][]const u8{
 const forbidden_upward_qwen4_low = [_][]const u8{
     "src/qwen4/qwen4_forward.zig",
     "src/qwen4/qwen4_plan.zig",
-    "src/qwen4/qwen4_state.zig",
     "src/qwen4/qwen4_attn.zig",
     "src/qwen4/qwen4_moe.zig",
     "src/qwen4/qwen4_mtp.zig",
@@ -169,7 +172,7 @@ const shared_subdirs = [_][]const u8{
     "tensor",
     "exl3",
     "exl3_ubench",
-    "encoder",
+    "bento",
     "kernels",
     "template",
     "text",
@@ -224,16 +227,18 @@ fn isForbiddenImport(arena: std.mem.Allocator, role: Role, self_file: []const u8
     if (role != .vision_no_plan and contains(&forbidden_upper_shared, resolved)) return true;
 
     const in_qwen4 = std.mem.startsWith(u8, resolved, "src/qwen4/");
+    const is_msl = std.mem.eql(u8, resolved, "src/qwen4/msl.zig") or std.mem.eql(u8, resolved, "src/qwen4/qwen4_state.zig");
     return switch (role) {
         .ssm_cache => unreachable,
-        .common, .attn_kernels, .qsa_state => in_qwen4,
-        .qsa_select, .qsa_gather => in_qwen4 and !contains(&allowed_qsa_tier1, resolved),
-        .qsa_attn => in_qwen4 and !contains(&allowed_qsa_attn_qwen4, resolved),
-        .qsa => in_qwen4 and !contains(&allowed_qsa_qwen4, resolved),
-        .plan_exec => in_qwen4 and !contains(&allowed_plan_exec_qwen4, resolved),
-        .attn => in_qwen4 and !contains(&allowed_attn_qwen4, resolved),
-        .moe => in_qwen4 and !contains(&allowed_moe_qwen4, resolved),
-        .mtp => in_qwen4 and !contains(&allowed_mtp_qwen4, resolved),
+        .msl => in_qwen4,
+        .common, .attn_kernels, .qsa_state => in_qwen4 and !is_msl,
+        .qsa_select, .qsa_gather => in_qwen4 and !is_msl and !contains(&allowed_qsa_tier1, resolved),
+        .qsa_attn => in_qwen4 and !is_msl and !contains(&allowed_qsa_attn_qwen4, resolved),
+        .qsa => in_qwen4 and !is_msl and !contains(&allowed_qsa_qwen4, resolved),
+        .plan_exec => in_qwen4 and !is_msl and !contains(&allowed_plan_exec_qwen4, resolved),
+        .attn => in_qwen4 and !is_msl and !contains(&allowed_attn_qwen4, resolved),
+        .moe => in_qwen4 and !is_msl and !contains(&allowed_moe_qwen4, resolved),
+        .mtp => in_qwen4 and !is_msl and !contains(&allowed_mtp_qwen4, resolved),
         .forward_no_plan, .vision_no_plan => std.mem.eql(u8, resolved, "src/qwen4/qwen4_plan.zig"),
         .decoupled_low => contains(&forbidden_upward_qwen4_low, resolved),
     };

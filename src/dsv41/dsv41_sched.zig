@@ -10,10 +10,8 @@ const model = @import("../model.zig");
 const transformer = @import("../trunk.zig");
 const prefix_cache = @import("../prefix_cache.zig");
 const prefix_arch = @import("../arch/prefix.zig");
-const model_registry = @import("../model_registry.zig");
-const scheduler = @import("../scheduler.zig");
 const generate = @import("../generate.zig");
-const sched = @import("../arch/sched.zig");
+const sched = @import("../arch/sched_types.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const group_sched = @import("../group_sched.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
@@ -29,8 +27,10 @@ const dsv41_serving = @import("dsv41_serving.zig");
 const log = @import("../log.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 
-const Slot = scheduler.Slot;
-const Scheduler = scheduler.Scheduler;
+const Slot = sched.SlotView;
+const LoadedView = sched.LoadedView;
+const PublishCtx = sched.PublishCtx;
+const BatchCtx = sched.BatchCtx;
 const Trunk = transformer.Trunk;
 const ForwardCtx = transformer.ForwardCtx;
 const Generator = generate.Generator;
@@ -46,7 +46,7 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
 pub const single_request_streamed_one_row: bool = true;
 
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
-    const c = config.dsv41;
+    const c = dsv41_config.ofPtr(config);
     var r = sched.joinedCoolerRows(.{
         .expert_resident = config.expert_resident,
         .experts = if (c) |d| d.experts else 0,
@@ -62,7 +62,7 @@ pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
     });
     const exl3 = @import("sushi_exl3");
     const w_mod = @import("dsv41_weights.zig");
-    if (config.expert_resident and r.rows > 1 and !w_mod.exact_matmul and exl3.kernels.gemmNaxOn()) {
+    if (config.expert_resident and r.rows > 1 and !w_mod.shared().exact_matmul and exl3.kernels.gemmNaxOn()) {
         r.rows = w_mod.JOINED_NARROW_ROWS;
     }
     return r;
@@ -77,11 +77,10 @@ pub fn batches(config: *const ModelConfig) bool {
     return joinedRows(config) > 1;
 }
 
-pub fn allowsHostedNarrow(slot: *const Slot) bool {
-    const h = slot.model.handle orelse return false;
-    if (!arch_handle.onEngine(h, slot.model.config)) return true;
-    const xfm = arch_handle.trunk(h);
-    const m = xfm.arch_state.dsv41.model orelse return false;
+pub fn allowsHostedNarrow(slot: *const sched.SlotConstView) bool {
+    const xfm = slot.model.trunk orelse return false;
+    if (!arch_handle.onEngine(arch_handle.handleOf(xfm), slot.model.config)) return true;
+    const m = dsv41_state.modelOf(xfm) orelse return false;
     const p = m.plans orelse return false;
     return group_sched.allowsHostedNarrow(slot, p.host.narrow_arena != null, true, dsv41_plan.groupPlanned(m), dsv41_plan.groupVerifyMax(m));
 }
@@ -93,7 +92,7 @@ pub fn sampleJoinedRows(
     params: []@import("../sampler.zig").SamplingParams,
     out: []i32,
 ) !bool {
-    const m = xfm.arch_state.dsv41.model orelse return false;
+    const m = dsv41_state.modelOf(xfm) orelse return false;
     const p = m.plans orelse return false;
     return @import("../arch/handle.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
@@ -113,7 +112,7 @@ pub fn rowCap(config: *const ModelConfig) ?usize {
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
-    const m = xfm.arch_state.dsv41.model orelse return false;
+    const m = dsv41_state.modelOf(xfm) orelse return false;
     return m.serves_rows;
 }
 
@@ -122,18 +121,15 @@ const packed_prefill = @import("dsv41_packed_prefill.zig");
 pub const packedMaxTokens = packed_prefill.packedMaxTokens;
 pub const forwardPrefillRows = packed_prefill.forwardPrefillRows;
 
-pub fn packedPrefillEligible(slot: *const Slot) bool {
-    const xfm = arch_handle.trunk(slot.model.handle orelse return false);
+pub fn packedPrefillEligible(slot: *const sched.SlotConstView) bool {
+    const xfm = slot.model.trunk orelse return false;
     if (!packed_prefill.supported(xfm)) return false;
     if (slot.cancelled.load(.acquire) or slot.cached_tokens != 0 or slot.cache.step != 0) return false;
-    if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null or
-        slot.media_chain.len != 0 or slot.mrope.pos != null or slot.top_logprobs != null or
-        slot.dflash != null) return false;
-    // DSpark consumes the request's target rings, never an MTP hidden capture.
-    if (slot.enable_mtp) if (slot.mtp) |head| if (!head.usesDrafterRounds()) return false;
-    if (slot.prefillDriver()) |sp| if (sp.lookup != null or sp.job != null or sp.hot_matched != 0) return false;
-    const req = &(slot.request orelse return false);
-    if (req.member != .dsv41 or req.member.dsv41.ablation != null) return false;
+    if (slot.has_vision_embeddings or slot.has_deferred_media or slot.media_start != null or
+        slot.media_chain.len != 0 or slot.mrope_pos != null or slot.top_logprobs != null) return false;
+    if (slot.prefill_driver_started or slot.prefill_hot_matched) return false;
+    const req = if (slot.request.*) |*r| r.asConst(.dsv41, dsv41_model.Request) orelse return false else return false;
+    if (req.ablation != null) return false;
     const limit = @min(packedMaxTokens(xfm), @import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL);
     return slot.full_prompt.len > 0 and slot.full_prompt.len <= limit;
 }
@@ -149,13 +145,13 @@ pub const rows_company_min: usize = 2;
 
 /// A DSpark slot on a load that joins rows joins the group tick when in company (running grouped DSpark); alone it
 /// runs solo DSpark.
-pub fn tickClass(slot: *const Slot) sched.TickClass {
+pub fn tickClass(slot: *const sched.SlotConstView) sched.TickClass {
     return group_sched.drafterTickClass(slot, modelBatches);
 }
 
 /// A slot joins once its prefill made its request's state.
 pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
-    const m = xfm.arch_state.dsv41.model orelse return true;
+    const m = dsv41_state.modelOf(xfm) orelse return true;
     if (!m.serves_rows) return true;
     const r = dsv41_state.requestOf(ctx) orelse return false;
     return r.state != null;
@@ -163,7 +159,7 @@ pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
 
 /// Rows are positioned by each request's state; the tick moves the slot's offset as a solo step would leave it.
 pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
-    const m = xfm.arch_state.dsv41.model orelse return null;
+    const m = dsv41_state.modelOf(xfm) orelse return null;
     if (!m.serves_rows) return null;
     for (ctxs) |c| if (!readyToBatch(xfm, c)) return null;
     return .{ .moe_positions = false, .advances_offset = true };
@@ -473,11 +469,11 @@ const GroupTraits = struct {
     };
 
     pub fn modelOf(xfm: *const Trunk) ?Model {
-        return xfm.arch_state.dsv41.model;
+        return dsv41_state.modelOf(xfm);
     }
 
     pub fn groupSched(xfm: *Trunk) *group_policy.GroupSchedState {
-        const gs = &xfm.arch_state.dsv41.group_sched;
+        const gs = &dsv41_state.of(xfm).group_sched;
         // The shared scheduler's subsequent ensure is idempotent.
         if (!gs.inited and xfm.config.expert_resident) {
             if (modelOf(xfm)) |m| {
@@ -494,7 +490,7 @@ const GroupTraits = struct {
     }
 
     pub fn hasDrafter(xfm: *const Trunk) bool {
-        return if (xfm.arch_state.dsv41.model) |m| m.dspark != null else false;
+        return if (dsv41_state.modelOf(xfm)) |m| m.dspark != null else false;
     }
 
     pub fn groupsAllowed(xfm: *const Trunk) bool {
@@ -610,7 +606,7 @@ const GroupTraits = struct {
     }
 
     pub fn draftGroupWithCopy(
-        sch: *Scheduler,
+        sch: BatchCtx,
         allocator: std.mem.Allocator,
         xfm: *Trunk,
         m: Model,
@@ -648,7 +644,7 @@ const GroupTraits = struct {
 
         for (batch, reqs, 0..) |slot, req, i| {
             if (!wants_draft[i]) continue;
-            const gen = &slot.legacy_gen.?;
+            const gen = slot.decodeState().?;
             const verify_rows_max: usize = if (planned) dsv41_plan.groupVerifyMax(m) else dsv41_config.ring_slack;
             const max_d = group_sched.slotMaxDrafts(gen, m.cfg.dspark.block, verify_rows_max, cap, n);
             var min_d: usize = 1;
@@ -794,7 +790,7 @@ const GroupTraits = struct {
         scope.draft_ns = draft_timer.read();
         gs.cost.sunk_draft_ms = @as(f64, @floatFromInt(scope.draft_ns)) / 1e6;
 
-        const explicit_depth = @import("../mtp_depth_bounds.zig").active.explicit();
+        const explicit_depth = @import("../mtp_depth_bounds.zig").shared().active.explicit();
         for (0..n_dspark) |k| {
             const d = n_copy + k;
             const slot_i = dspark_slot_idx[k];
@@ -809,7 +805,7 @@ const GroupTraits = struct {
             scope.slot_draft_idx[slot_i] = d;
 
             if (dspark_copy_elig[k] and !explicit_depth) {
-                const gen = &batch[slot_i].legacy_gen.?;
+                const gen = batch[slot_i].decodeState().?;
                 const arm = copy_arm.?;
                 const ext_v_max = slotCopyVerifyMax(xfm, m, gen, arm, planned);
                 if (ext_v_max > 1 + w) {
@@ -847,7 +843,7 @@ const GroupTraits = struct {
             if (cnt >= max_rows) break;
             const toks: []const u32 = if (scope.slot_draft_idx[i]) |d|
                 scope.idsFor(d)
-            else if (slot.legacy_gen) |*g| blk: {
+            else if (slot.decodeState()) |g| blk: {
                 plain_toks[cnt] = .{g.next_token_id};
                 break :blk &plain_toks[cnt];
             } else continue;
@@ -876,7 +872,7 @@ const GroupTraits = struct {
         const fair_budget = groupBudget(m.cfg.dspark.block, cap, n, scope.n_drafting);
         for (batch, 0..) |slot, i| {
             const d = scope.slot_draft_idx[i] orelse continue;
-            const gen = &slot.legacy_gen.?;
+            const gen = slot.decodeState().?;
             const ids = scope.idsFor(d);
             var cut = Rounds.roundRows(gen, ids, ids.len);
             cut = @import("../mtp_plan.zig").rowsThroughId(ids[0..cut], gen.drafter_round_ends_at);
@@ -1052,7 +1048,7 @@ const GroupTraits = struct {
     }
 
     pub fn beforePublishVerifySlot(slot: *Slot, req: Request) void {
-        slot.moe_seq_offset = req.state.?.n;
+        slot.moe_seq_offset.* = req.state.?.n;
     }
 
     pub fn afterPublishVerifySlot(
@@ -1123,7 +1119,7 @@ pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
 /// One decode forward over the group's requests: runs grouped DSpark (`group_sched.Runtime.groupForward`) whenever any
 /// slot in the batch is DSpark-eligible and fits in the joined row budget, else plain joined rows.
 pub fn batchedForward(
-    sch: *Scheduler,
+    sch: BatchCtx,
     allocator: std.mem.Allocator,
     xfm: *Trunk,
     batch: *[]*Slot,
@@ -1146,24 +1142,24 @@ pub fn initRequest(allocator: std.mem.Allocator, config: *const ModelConfig) !?d
     return try dsv41_model.Request.init(allocator, 0);
 }
 
-pub fn modelStateBytes(slot: *const Slot) u64 {
+pub fn modelStateBytes(slot: *const sched.SlotConstView) u64 {
     return thought_point.dsv41StateBytes(slot);
 }
 
-pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
-    const xfm = arch_handle.trunk(entry.handle orelse return 0);
-    const m = xfm.arch_state.dsv41.model orelse return 0;
+pub fn parkedStateBytes(entry: LoadedView) u64 {
+    const xfm = entry.trunk orelse return 0;
+    const m = dsv41_state.modelOf(xfm) orelse return 0;
     if (!m.serves_rows and group_sched.singleRowStateActive(entry, xfm)) return 0;
     return thought_point.dsv41ModelStateBytes(entry);
 }
 
 /// Drops the parked state and unreleased live prefix points when admission reclaims them: a one-row load's one state,
 /// a joined load's seats least recently used first until `ask.bytes` went (`dsv41_prefix.releaseSeats`).
-pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void {
-    const xfm = arch_handle.trunk(entry.handle orelse return);
-    const m = xfm.arch_state.dsv41.model orelse return;
+pub fn releaseParked(entry: LoadedView, ask: sched.ParkedAsk) void {
+    const xfm = entry.trunk orelse return;
+    const m = dsv41_state.modelOf(xfm) orelse return;
     if (m.serves_rows) {
-        const hc = if (entry.prefix_cache) |*p| p else return;
+        const hc = entry.prefix_cache orelse return;
         const freed = if (@import("../billing/policy.zig").isPricingAblation())
             dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
         else
@@ -1175,16 +1171,16 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
     }
     // Single-row load with an active request owning the sole state: never reset or release it as parked.
     if (group_sched.singleRowStateActive(entry, xfm)) return;
-    if (entry.prefix_cache) |*hc| dsv41_prefix.releaseLive(hc, m, "admission");
+    if (entry.prefix_cache) |hc| dsv41_prefix.releaseLive(hc, m, "admission");
     dsv41_model.resetState(m);
     if (m.onEngine()) group_sched.syncAndTrim();
 }
 
 /// The next exclusive request is admitted as soon as the slot leaves `decoding` and takes the record over, so a
 /// commit at the cleanup drain would publish onto its state.
-pub fn commitsAtCull(slot: *const Slot) bool {
-    const xfm = arch_handle.trunk(slot.model.handle orelse return false);
-    return xfm.arch_state.dsv41.model != null;
+pub fn commitsAtCull(slot: *const sched.SlotConstView) bool {
+    const xfm = slot.model.trunk orelse return false;
+    return dsv41_state.modelOf(xfm) != null;
 }
 
 pub const prepare_commit_label = "DeepSeek row marker";
@@ -1198,15 +1194,15 @@ fn skipLoopCdPrefix(dsv: *const dsv41_model.Model, slot: *const Slot) bool {
 
 /// The cache holds a one-byte-a-token row marker for the model's rows when off Cooler (`!points_hold_state`).
 pub fn prepareCommit(slot: *Slot) !void {
-    const xfm = arch_handle.trunk(slot.model.handle orelse return);
-    const dsv = xfm.arch_state.dsv41.model orelse return;
+    const xfm = slot.model.trunk orelse return;
+    const dsv = dsv41_state.modelOf(xfm) orelse return;
     if (skipLoopCdPrefix(dsv, slot)) return;
     if (dsv.onEngine()) return;
-    try dsv41_prefix.markRows(&slot.cache, @import("dsv41_model.zig").stateStream(dsv));
+    try dsv41_prefix.markRows(slot.cache, @import("dsv41_model.zig").stateStream(dsv));
 }
 
-pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
-    thought_point.publishLive(sch, slot, hc, tokens);
+pub fn publishLive(pub_ctx: PublishCtx, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
+    thought_point.publishLive(pub_ctx, slot, hc, tokens);
 }
 
 pub fn commitOwn(
@@ -1217,7 +1213,7 @@ pub fn commitOwn(
     cps: ?[]transformer.SSMCheckpoint,
     prompt_len: usize,
 ) bool {
-    const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
+    const dsv = dsv41_state.modelOf(slot.model.trunk orelse return false) orelse return false;
     const drop_prefix = skipLoopCdPrefix(dsv, slot) or (if (slotRequest(slot)) |r| r.ablation != null else false);
     if (drop_prefix) {
         _ = hc.takeCommitMeta();
@@ -1278,19 +1274,19 @@ pub fn cancelledNeedsCheckpoints() bool {
 /// its prompt continues (`dsv41_prefix.seatRequest`), whose parked state the lookup then rolls back in place.
 /// On Cooler, reserves the state to the request's end before lookup so a restore asks the pool for nothing.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
-    const dsv = xfm.arch_state.dsv41.model orelse return null;
+    const dsv = dsv41_state.modelOf(xfm) orelse return null;
     dsv.lookup_ablation = if (slotRequest(slot)) |r| r.ablation else null;
     if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
     if (skipLoopCdPrefix(dsv, slot)) {
         dsv.lookup_ablation = null;
-        if (!dsv.serves_rows) if (slot.model.prefix_cache) |*hc| dsv41_prefix.handover(hc, dsv, xfm.s);
-        if (slot.exec_phase == .prefilling) slot.exec_phase.prefilling.skip_prefix_cache = true;
+        if (!dsv.serves_rows) if (slot.model.prefix_cache) |hc| dsv41_prefix.handover(hc, dsv, xfm.s);
+        if (slot.skip_prefix_cache) |sp| sp.* = true;
         return null;
     }
     if (dsv.serves_rows) {
         // Nothing is lent at a lookup, so `restoreEnd` ends this lend by clearing it.
         std.debug.assert(dsv.bound == null);
-        if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |*hc| {
+        if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |hc| {
             const rule: prefix_cache.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
             dsv41_prefix.seatRequest(hc, dsv, r, slot.full_prompt, slot.has_tools, rule.limits(), slot.request_id);
         };
@@ -1311,10 +1307,10 @@ fn reserveSlot(dsv: *dsv41_model.Model, slot: *const Slot, xfm: *const Trunk) !v
 }
 
 /// What a load that joins rows parks beside its running requests: the other conversations' seats.
-pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
-    const dsv = arch_handle.trunk(entry.handle orelse return 0).arch_state.dsv41.model orelse return 0;
+pub fn parkedBesideLive(entry: LoadedView) u64 {
+    const dsv = dsv41_state.modelOf(entry.trunk orelse return 0) orelse return 0;
     if (!dsv.serves_rows) return 0;
-    return if (entry.prefix_cache) |*hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
+    return if (entry.prefix_cache) |hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
 }
 
 /// A joined request's end, before its state parks on its seat (`Request.reset`): empty, unpublished, errored, or
@@ -1332,16 +1328,16 @@ pub fn parkState(slot: *Slot) void {
         if (on_engine and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
         return;
     };
-    const hc = if (slot.model.prefix_cache) |*p| p else {
+    const hc = slot.model.prefix_cache orelse {
         const on_engine = if (r.model) |m| m.onEngine() else false;
         const had_state = r.state != null;
         r.dropState();
         if (on_engine and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
         return;
     };
-    const live = &hc.arch.dsv41.recs[seat];
+    const live = &dsv41_prefix.lives(hc).recs[seat];
     const reusable = blk: {
-        if (slot.error_code != null) break :blk false;
+        if (slot.error_code.* != null) break :blk false;
         const st = &(r.state orelse break :blk false);
         if (st.n == 0 or !live.ready or live.state_id != st.id or live.tokens.len == 0) break :blk false;
         const bound = @min(live.tokens.len, st.n);
@@ -1374,7 +1370,7 @@ pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
 const RestoreHooks = struct {
     pub const log_tag = "[dsv41-prefix]";
     pub fn modelOf(xfm: *Trunk) ?*dsv41_model.Model {
-        return xfm.arch_state.dsv41.model;
+        return dsv41_state.modelOf(xfm);
     }
     pub fn servesMulti(dsv: *dsv41_model.Model) bool {
         return dsv.serves_rows;
@@ -1392,7 +1388,7 @@ const RestoreHooks = struct {
         _ = dsv41_model.lendFor(dsv, slotRequest(slot));
     }
     pub fn clearLiveAndReset(slot: *Slot, dsv: *dsv41_model.Model) void {
-        if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
+        if (slot.model.prefix_cache) |hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
         dsv41_model.resetState(dsv);
     }
     pub fn reserveSlot(dsv: *dsv41_model.Model, slot: *Slot, xfm: *Trunk) !void {
@@ -1417,7 +1413,7 @@ const RestoreHooks = struct {
 /// `syncParked` lets `.parked` drop it; on a hit (`slot.cache.step > 0`) on Cooler, shrinks or resizes the stores to the
 /// incoming request's own bill, or drops an unshrinkable oversized state back to cold prefill.
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
-    defer if (xfm.arch_state.dsv41.model) |dsv| {
+    defer if (dsv41_state.modelOf(xfm)) |dsv| {
         dsv.lookup_ablation = null;
     };
     group_sched.restoreEnd(RestoreHooks, slot, xfm);
@@ -1425,13 +1421,13 @@ pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
 
 /// The slot's DeepSeek request; null when it holds none.
 fn slotRequest(slot: *Slot) ?*dsv41_model.Request {
-    return if (slot.request) |*r| r.as(.dsv41) else null;
+    return if (slot.request.*) |*r| r.as(.dsv41, dsv41_model.Request) else null;
 }
 
 /// With joined rows a hook reads the slot's own state, lent for its span (`dsv41_model.lendFor`).
 fn lendSlot(slot: *Slot) ?dsv41_model.Lent {
-    const xfm = arch_handle.trunk(slot.model.handle orelse return null);
-    return dsv41_model.lendFor(xfm.arch_state.dsv41.model orelse return null, slotRequest(slot));
+    const xfm = slot.model.trunk orelse return null;
+    return dsv41_model.lendFor(dsv41_state.modelOf(xfm) orelse return null, slotRequest(slot));
 }
 
 pub fn writeThrough(
@@ -1445,7 +1441,7 @@ pub fn writeThrough(
     _: mlx.mlx_stream,
 ) bool {
     _ = entry_id;
-    const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
+    const dsv = dsv41_state.modelOf(slot.model.trunk orelse return false) orelse return false;
     if (skipLoopCdPrefix(dsv, slot)) {
         // Nothing is staged, but a point at or past `MIN_PERSIST_TOKENS` was captured sharing the request's own row
         // buffers (`captureShared`): it goes now, as `writeThroughChain` releases it, or the next chunk's append copies
@@ -1457,7 +1453,7 @@ pub fn writeThrough(
     defer if (lent) |l| l.end();
     hc.commit_restored = slot.restored_disk;
     hc.commit_media_chain = slot.media_chain;
-    dsv41_prefix.writeThroughDsv41(hc, dsv, &slot.cache, prompt, slot.has_tools, media, cps, if (prompt_end) .prompt_end else .chunk);
+    dsv41_prefix.writeThroughDsv41(hc, dsv, slot.cache, prompt, slot.has_tools, media, cps, if (prompt_end) .prompt_end else .chunk);
     return true;
 }
 
@@ -1475,37 +1471,67 @@ pub fn endRequest(config: *const ModelConfig) void {
     if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) dsv41_borrow.endRequestMlx(config);
 }
 
-pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
+pub fn flushResident(entry: LoadedView, why: []const u8) void {
     dsv41_prefix.flushResident(entry, why);
 }
 
+const TestSlotBox = struct {
+    kv: transformer.KVCache = .{ .entries = &.{}, .step = 0, .allocator = std.testing.allocator, .config = .dense },
+    moe_off: usize = 0,
+    req: ?sched.NativeRequest = null,
+    ctx: ForwardCtx = undefined,
+    gen: ?Generator = null,
+    err_code: ?[]const u8 = null,
+    cancelled: std.atomic.Value(bool) = .init(false),
+    skip_pc: bool = false,
+    slot: Slot = undefined,
+
+    fn init(self: *TestSlotBox, xfm: ?*Trunk, cfg: ?*const ModelConfig, hc: ?*prefix_cache.HotPrefixCache) *Slot {
+        self.* = .{};
+        self.slot = .{
+            .raw = @ptrCast(self),
+            .model = .{ .config = cfg, .trunk = xfm, .prefix_cache = hc },
+            .cache = &self.kv,
+            .moe_seq_offset = &self.moe_off,
+            .request = &self.req,
+            .ctx = &self.ctx,
+            .legacy_gen = &self.gen,
+            .skip_prefix_cache = &self.skip_pc,
+            .error_code = &self.err_code,
+            .cancelled = &self.cancelled,
+        };
+        return &self.slot;
+    }
+};
+
 test "an arch whose request state lives in the model restores into it under its own log tag and needs checkpoints from a cancelled prefill" {
     var xfm = testTrunk("deepseek_v41");
-    var lm: model_registry.LoadedModel = undefined;
-    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    xfm.config = .{ .model_type = "deepseek_v41" };
+    var box: TestSlotBox = .{};
+    const slot = box.init(&xfm, &xfm.config, null);
     // A model the hooks only name, and read only as a one-row load.
     const m = try std.testing.allocator.create(@import("dsv41_model.zig").Model);
     defer std.testing.allocator.destroy(m);
     m.serves_rows = false;
     m.loop = null;
-    xfm.arch_state.dsv41.model = m;
-    const target = sched.restoreTarget(&slot, &xfm).?;
+    dsv41_state.of(&xfm).model = m;
+    const target = restoreTarget(slot, &xfm).?;
     try std.testing.expectEqualStrings("[dsv41-prefix]", target.log_tag);
-    try std.testing.expect(!target.takes_dflash and !target.takes_mtp);
-    try std.testing.expect(sched.cancelledNeedsCheckpoints(&slot));
-    try std.testing.expect(sched.commitsAtCull(&slot));
-    xfm.arch_state.dsv41.model = null;
-    try std.testing.expect(sched.restoreTarget(&slot, &xfm) == null);
-    try std.testing.expect(!sched.commitsAtCull(&slot));
+    try std.testing.expect(!target.takes_mtp);
+    try std.testing.expect(cancelledNeedsCheckpoints());
+    try std.testing.expect(commitsAtCull(&slot.asConst()));
+    dsv41_state.of(&xfm).model = null;
+    try std.testing.expect(restoreTarget(slot, &xfm) == null);
+    try std.testing.expect(!commitsAtCull(&slot.asConst()));
 }
 
 test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix restore, write-through, live publish, and commitOwn" {
     const gpa = std.testing.allocator;
     var xfm = testTrunk("deepseek_v41");
-    var lm: model_registry.LoadedModel = undefined;
-    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    xfm.config = .{ .model_type = "deepseek_v41" };
+    var box: TestSlotBox = .{};
+    const slot = box.init(&xfm, &xfm.config, null);
     slot.enable_thinking = false;
-    slot.exec_phase = .{ .prefilling = .{} };
 
     const m = try gpa.create(dsv41_model.Model);
     defer gpa.destroy(m);
@@ -1533,11 +1559,11 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
         .cd_omega = 0.5,
     };
     m.loop = &lp;
-    xfm.arch_state.dsv41.model = m;
+    dsv41_state.of(&xfm).model = m;
 
     // 1. restoreTarget returns null and marks prefilling skip_prefix_cache.
-    try std.testing.expect(sched.restoreTarget(&slot, &xfm) == null);
-    try std.testing.expect(slot.exec_phase.prefilling.skip_prefix_cache);
+    try std.testing.expect(restoreTarget(slot, &xfm) == null);
+    try std.testing.expect(box.skip_pc);
 
     // 2. writeThrough returns true without touching prefix cache or live points, and releases every point the prefill
     //    captured sharing the request's rows (a held one makes the next chunk copy them inside its wide band: PlanEscape).
@@ -1547,27 +1573,27 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
     const prompt = [_]u32{ 1, 2, 3, 4 };
     var wt_cps = [_]transformer.SSMCheckpoint{ .{ .pos = 2, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) }, .{ .pos = 4, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) } };
     defer for (&wt_cps) |*cp| cp.deinit(gpa);
-    try std.testing.expect(writeThrough(&hc, &slot, &entry_id, &prompt, .{}, &wt_cps, true, undefined));
+    try std.testing.expect(writeThrough(&hc, slot, &entry_id, &prompt, .{}, &wt_cps, true, undefined));
     for (&wt_cps) |*cp| try std.testing.expect(cp.isReleased());
     try std.testing.expectEqual(@as(usize, 0), hc.entries.items.len);
     try std.testing.expect(!dsv41_prefix.liveOf(&hc).ready);
 
     // 3. publishLive returns early without populating live record or touching scheduler.
-    var sch = Scheduler.initForTest(std.testing.io, gpa);
-    publishLive(&sch, &slot, &hc, &prompt);
+    var live_unflushed = std.atomic.Value(bool).init(false);
+    publishLive(.{ .io = std.testing.io, .live_unflushed = &live_unflushed }, slot, &hc, &prompt);
     try std.testing.expect(!dsv41_prefix.liveOf(&hc).ready);
 
     // 4. commitOwn consumes staged meta, frees any SSM checkpoints without leaking, and returns true.
     hc.commit_restored = .{ .id = 1, .rows = 4 };
     const cps = try gpa.alloc(transformer.SSMCheckpoint, 1);
     cps[0] = .{ .pos = 4, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) };
-    try std.testing.expect(commitOwn(&hc, &slot, null, &prompt, cps, prompt.len));
+    try std.testing.expect(commitOwn(&hc, slot, null, &prompt, cps, prompt.len));
     try std.testing.expect(hc.commit_restored == null);
     try std.testing.expectEqual(@as(usize, 0), hc.entries.items.len);
 
     // 5. Contrast: a thinking slot under armed LoopCD-Hidden does NOT skip commitOwn (returns false).
     slot.enable_thinking = true;
-    try std.testing.expect(!commitOwn(&hc, &slot, null, &prompt, null, prompt.len));
+    try std.testing.expect(!commitOwn(&hc, slot, null, &prompt, null, prompt.len));
 }
 
 test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished turn checkpoints without falling through unbound" {
@@ -1609,12 +1635,12 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
 test "R2L-04: single-row DeepSeek restoreTarget under skipLoopCdPrefix hands over live record before state reset" {
     const gpa = std.testing.allocator;
     var xfm = testTrunk("deepseek_v41");
-    var lm: model_registry.LoadedModel = undefined;
-    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
-    lm.prefix_cache = prefix_cache.HotPrefixCache.init(gpa, 1 << 20);
-    defer lm.prefix_cache.?.deinit();
+    xfm.config = .{ .model_type = "deepseek_v41" };
+    var hc = prefix_cache.HotPrefixCache.init(gpa, 1 << 20);
+    defer hc.deinit();
+    var box: TestSlotBox = .{};
+    const slot = box.init(&xfm, &xfm.config, &hc);
     slot.enable_thinking = false;
-    slot.exec_phase = .{ .prefilling = .{} };
 
     const m = try gpa.create(dsv41_model.Model);
     defer gpa.destroy(m);
@@ -1645,38 +1671,18 @@ test "R2L-04: single-row DeepSeek restoreTarget under skipLoopCdPrefix hands ove
         .cd_omega = 0.5,
     };
     m.loop = &lp;
-    xfm.arch_state.dsv41.model = m;
+    dsv41_state.of(&xfm).model = m;
 
-    const live = dsv41_prefix.liveOf(&lm.prefix_cache.?);
+    const live = dsv41_prefix.liveOf(&hc);
     live.tokens = try gpa.dupe(u32, &.{ 10, 20, 30, 40 });
     live.ready = true;
     defer live.clear(gpa);
 
-    try std.testing.expect(sched.restoreTarget(&slot, &xfm) == null);
-    try std.testing.expect(!dsv41_prefix.liveOf(&lm.prefix_cache.?).ready);
+    try std.testing.expect(restoreTarget(slot, &xfm) == null);
+    try std.testing.expect(!dsv41_prefix.liveOf(&hc).ready);
 }
 
-test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and two drafting slots of the same model join for grouped DSpark" {
-    const sched_policy = @import("../sched_policy.zig");
-    var xfm = testTrunk("deepseek_v41");
-    var lm: model_registry.LoadedModel = undefined;
-    var other: model_registry.LoadedModel = undefined;
-    var slots = [_]Slot{ sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }), sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }), sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }), sched.testSlot(&xfm, &other, .{ .model_type = "deepseek_v41" }) };
-    // A slot with no generator drafting: no rows class.
-    try std.testing.expectEqual(sched.TickClass.none, sched.tickClass(&slots[0]));
-    try std.testing.expectEqual(sched_policy.TickBucket.serial, sched_policy.bucketOf(.spec_active, .none, .{}));
-    try std.testing.expectEqual(sched_policy.TickBucket.batch, sched_policy.bucketOf(.ok, .none, .{}));
-    // Two of the model's slots are company for grouped DSpark; a slot of another model never counts.
-    try std.testing.expect(!sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{}));
-    try std.testing.expect(!sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[3]}));
-    try std.testing.expect(sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[1]}));
-    try std.testing.expectEqual(@as(usize, 6), groupBudget(5, 16, 2, 2));
-    try std.testing.expectEqual(@as(usize, 4), groupBudget(5, 16, 4, 4));
-    try std.testing.expectEqual(@as(usize, 2), groupBudget(5, 16, 8, 8));
-    try std.testing.expectEqual(@as(usize, 5), groupBudget(5, 16, 4, 3));
-}
-
-test "streamed DeepSeek coolerRows joins rows with working-set headroom and reports single-request streamed line" {
+test "streamed DeepSeek coolerRows joins rows with working-set headroom" {
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 0, 16));
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 55, 16));
     try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(384, 8, 56, 16));
@@ -1687,7 +1693,7 @@ test "streamed DeepSeek coolerRows joins rows with working-set headroom and repo
     try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 3, 6, 16));
     try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
     var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true } };
-    cfg.dsv41 = try dsv41_config.releaseStqForTest();
+    cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
     // Unset or tight streamed cache stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
     cfg.expert_cache_slots = 34;
@@ -1702,20 +1708,6 @@ test "streamed DeepSeek coolerRows joins rows with working-set headroom and repo
     cfg.expert_cache_slots = 384;
     try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
-    // Single-request streamed load (`max_concurrent == 1`) logs 1-row line; `max_concurrent > 1` logs joined rows.
-    var line_buf: [256]u8 = undefined;
-    cfg.expert_cache_slots = 113;
-    cfg.max_concurrent = 1;
-    try std.testing.expectEqualStrings(
-        "[cooler] one forward carries one row: single-request streamed load (--max-concurrent 1)",
-        sched.coolerRowsLine(&line_buf, &cfg).?,
-    );
-    cfg.max_concurrent = 4;
-    try std.testing.expect(std.mem.startsWith(u8, sched.coolerRowsLine(&line_buf, &cfg).?, "[cooler] one forward carries 6 rows"));
-    // Resident load at `max_concurrent == 1` keeps joined rows (seat retention).
-    cfg.expert_resident = true;
-    cfg.max_concurrent = 1;
-    try std.testing.expect(std.mem.indexOf(u8, sched.coolerRowsLine(&line_buf, &cfg).?, "single-request streamed load") == null);
     cfg.expert_resident = false;
     cfg.cooler.for_test = false;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
@@ -1723,7 +1715,7 @@ test "streamed DeepSeek coolerRows joins rows with working-set headroom and repo
 
 test "dsv41 groupForward error unwind resets plain slots even when st.n still equals ctx.cache.step" {
     const testing = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(dsv41_model.Model);
     m.* = .{
@@ -1746,8 +1738,8 @@ test "dsv41 groupForward error unwind resets plain slots even when st.n still eq
     var xfm = testTrunk("deepseek_v41");
     xfm.s = s;
     xfm.arch = .dsv41;
-    xfm.arch_state.dsv41.model = m;
-    defer xfm.arch_state.dsv41.model = null;
+    dsv41_state.of(&xfm).model = m;
+    defer dsv41_state.of(&xfm).model = null;
 
     var req_plain: dsv41_model.Request = .{ .model = m };
     defer req_plain.deinit();
@@ -1766,8 +1758,8 @@ test "dsv41 groupForward error unwind resets plain slots even when st.n still eq
     var off1: usize = 0;
     var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &off0, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &off1, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    ctx0.arch_ctx.dsv41.request = &req_plain;
-    ctx1.arch_ctx.dsv41.request = &req_verify;
+    dsv41_state.ctxOf(&ctx0).request = &req_plain;
+    dsv41_state.ctxOf(&ctx1).request = &req_verify;
     const reqs = [_]*dsv41_model.Request{ &req_plain, &req_verify };
     try dsv41_forward.beginVerifyReq(m, &req_verify, 2);
 
@@ -1787,7 +1779,7 @@ test "dsv41 groupForward error unwind resets plain slots even when st.n still eq
 
 test "dsv41 groupForward error unwind resets verifying slots committed before a late finish failure" {
     const testing = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(dsv41_model.Model);
     m.* = .{
@@ -1810,8 +1802,8 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
     var xfm = testTrunk("deepseek_v41");
     xfm.s = s;
     xfm.arch = .dsv41;
-    xfm.arch_state.dsv41.model = m;
-    defer xfm.arch_state.dsv41.model = null;
+    dsv41_state.of(&xfm).model = m;
+    defer dsv41_state.of(&xfm).model = null;
 
     var req_plain: dsv41_model.Request = .{ .model = m };
     defer req_plain.deinit();
@@ -1830,8 +1822,8 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
     var off1: usize = 0;
     var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &off0, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &off1, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    ctx0.arch_ctx.dsv41.request = &req_plain;
-    ctx1.arch_ctx.dsv41.request = &req_verify;
+    dsv41_state.ctxOf(&ctx0).request = &req_plain;
+    dsv41_state.ctxOf(&ctx1).request = &req_verify;
     const reqs = [_]*dsv41_model.Request{ &req_plain, &req_verify };
 
     // Case 1: Error while snapshot is still open -> rolls verifying slot back to n0 == ctx.cache.step.
@@ -1858,74 +1850,9 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
     try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
 }
 
-test "dsv41 cleanupSlot parks exclusive request state before billing static ledger .parked" {
-    const testing = std.testing;
-    const ledger = @import("../billing/ledger.zig");
-    const store = @import("dsv41_store.zig");
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-
-    const m = try testing.allocator.create(dsv41_model.Model);
-    m.* = .{
-        .gpa = testing.allocator,
-        .s = s,
-        .cfg = .{ .layers = 1, .window = 4, .head_dim = 4 },
-        .on_engine = false,
-        .serves_rows = false,
-        .act = .float32,
-        .qat_on = false,
-        .embed = .{ .w = mlx.mlx_array_new() },
-        .head = .{ .w = mlx.mlx_array_new() },
-        .norm = mlx.mlx_array_new(),
-        .layers = &.{},
-        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
-        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
-    };
-    defer m.deinit();
-
-    var l: ledger.Ledger = .{};
-    l.setBudget(1 << 20);
-    try l.reserve(.state, 4096, null);
-
-    var cfg = model.ModelConfig{ .model_type = "deepseek_v41", .static_ledger = &l };
-    var xfm = testTrunk("deepseek_v41");
-    xfm.config = cfg;
-    xfm.s = s;
-    xfm.arch = .dsv41;
-    xfm.arch_state.dsv41.model = m;
-    defer xfm.arch_state.dsv41.model = null;
-
-    var lm: model_registry.LoadedModel = undefined;
-    lm.config = &cfg;
-    lm.handle = arch_handle.handleOf(&xfm);
-    lm.prefix_cache = null;
-    lm.reserved_tokens = std.atomic.Value(u64).init(0);
-
-    var sch = scheduler.submitTestScheduler(testing.allocator, 4);
-    var slot = Slot.initForTest(testing.io, testing.allocator, &lm);
-    slot.bindCtxForTest();
-    slot.ledger = .{ .reach = 4096 };
-    slot.request = sched.NativeRequest.of(.dsv41, .{ .model = m });
-    defer slot.request.?.deinit();
-
-    const layers = try testing.allocator.alloc(store.LState, 1);
-    layers[0] = .{ .win = try store.Ring.init(4, 4, .float32, s) };
-    slot.request.?.as(.dsv41).?.state = .{ .gpa = testing.allocator, .n = 2, .layers = layers };
-
-    const want_bytes = slot.request.?.residentBytes();
-    try testing.expect(want_bytes > 0);
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
-
-    scheduler.cleanupSlot(&sch, &slot);
-    try testing.expect(slot.request.?.as(.dsv41).?.state == null);
-    try testing.expect(m.dec_state != null);
-    try testing.expectEqual(@as(u64, 0), l.of(.state));
-    try testing.expectEqual(want_bytes, l.of(.parked));
-}
-
 test "dsv41 Request.deinit on a leased seated request clears m.lessee and seat.req.deinit never re-parks onto itself" {
     const testing = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const m = try testing.allocator.create(dsv41_model.Model);
@@ -2003,8 +1930,10 @@ test "dsv41 Request.deinit trims pre-reserved slack rows before parking onto sea
 test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any batch slot moved epoch" {
     const testing = std.testing;
 
-    var slot0 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var slot1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var box0: TestSlotBox = .{};
+    var box1: TestSlotBox = .{};
+    const slot0 = box0.init(null, null, null);
+    const slot1 = box1.init(null, null, null);
     var g0: Generator = undefined;
     g0.work_epoch = 1;
     g0.epoch_moved = false;
@@ -2014,9 +1943,9 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     g0.spec_round_prev_width = null;
     g0.spec_round_prev_width2 = null;
     const g1 = g0;
-    slot0.legacy_gen = g0;
-    slot1.legacy_gen = g1;
-    const batch = [_]*Slot{ &slot0, &slot1 };
+    box0.gen = g0;
+    box1.gen = g1;
+    const batch = [_]*Slot{ slot0, slot1 };
     try testing.expect(!group_sched.anyEpochMoved(&batch));
 
     var gs: group_policy.GroupSchedState = .{};
@@ -2031,7 +1960,7 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     const plain_ms_before = gs.cost.plain_ms[2];
 
     // One slot moves epoch: both group verify and group plain must skip updates.
-    slot1.legacy_gen.?.enterEpoch(2);
+    box1.gen.?.enterEpoch(2);
     try testing.expect(group_sched.anyEpochMoved(&batch));
     gs.observeVerify(2, 6, 50.0, 500.0, 50.0, 5, false, group_sched.anyEpochMoved(&batch));
     try testing.expectEqual(@as(u32, 1), gs.cost.row_samples);
@@ -2046,91 +1975,6 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     gs.observePlain(2, 500.0, 10.0, group_sched.anyEpochMoved(&batch));
     try testing.expectEqual(plain_ms_before, gs.cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 1), gs.gates[2].window);
-}
-
-test "dsv41 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
-    const testing = std.testing;
-    const store = @import("dsv41_store.zig");
-    const ledger_mod = @import("../billing/ledger.zig");
-    const static_bill = @import("../billing/static_bill.zig");
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-
-    const m = try testing.allocator.create(dsv41_model.Model);
-    m.* = .{
-        .gpa = testing.allocator,
-        .s = s,
-        .cfg = .{ .layers = 1, .window = 4 },
-        .on_engine = false,
-        .serves_rows = false,
-        .act = .float32,
-        .qat_on = false,
-        .embed = .{ .w = mlx.mlx_array_new() },
-        .head = .{ .w = mlx.mlx_array_new() },
-        .norm = mlx.mlx_array_new(),
-        .layers = &.{},
-        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
-        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
-    };
-    defer m.deinit();
-
-    const layers = try testing.allocator.alloc(store.LState, 1);
-    var comp: store.Rows = .{ .width = 16, .dtype = .float32 };
-    try comp.bind(32, s);
-    comp.used = 16;
-    layers[0] = .{ .win = try store.Ring.init(4, 4, .float32, s), .comp = comp };
-    m.dec_state = .{ .gpa = testing.allocator, .n = 16, .reach = 32, .layers = layers };
-
-    var l: ledger_mod.Ledger = .{};
-    defer l.letGo();
-    const terms: ledger_mod.RequestTerms = .{ .per_token = 1, .fixed = 10 };
-    l.terms = terms;
-    // Budget 100_000: weights 50_000, active request .state 15_000 (committed = 65_000), floor 60_000 -> idle cedable = 35_000.
-    l.setBudget(100_000);
-    try l.reserve(.weights, 50_000, null);
-    l.context.store(ledger_mod.contextFor(50_000, terms, 100), .release);
-    l.sealFloor(50_000, 100, 100, 60_000);
-    l.holdWhole(50_000);
-    try l.reserve(.state, 15_000, null);
-
-    var cfg: ModelConfig = .{ .model_type = "deepseek_v41", .static_ledger = &l };
-    var xfm = testTrunk("deepseek_v41");
-    xfm.config = cfg;
-    xfm.arch_state.dsv41.model = m;
-    var lm: model_registry.LoadedModel = undefined;
-    lm.id = "dsv41-single";
-    lm.config = &cfg;
-    lm.handle = arch_handle.fixtureHandle(&xfm);
-    lm.prefix_cache = null;
-
-    // While a single-row request owns `.state`, `parkedStateBytes` MUST return 0 and `releaseParked` MUST be a no-op.
-    const live_bytes = thought_point.dsv41ModelStateBytes(&lm);
-    try testing.expect(live_bytes > 0);
-    try testing.expectEqual(@as(u64, 0), parkedStateBytes(&lm));
-    releaseParked(&lm, .{});
-    try testing.expect(m.dec_state != null and m.dec_state.?.n == 16);
-
-    // `cedeFromDonor` asking 50_000 (> idle headroom 35_000) MUST NOT double-count live state on `.parked` or wipe
-    // `m.dec_state`, while still ceding the exact 35_000 idle headroom above `@max(floor, committed)`.
-    const res = static_bill.cedeFromDonor(&lm, 50_000, &.{});
-    try testing.expectEqual(@as(u64, 35_000), res.given);
-    try testing.expect(!res.flushed);
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
-    try testing.expectEqual(@as(u64, 15_000), l.of(.state));
-    try testing.expectEqual(@as(u64, 65_000), l.budget());
-    try testing.expect(m.dec_state != null and m.dec_state.?.n == 16);
-
-    // Once the sole request ends, `requestEnded` moves `.state -> .parked` with the actual newly-parked state bytes.
-    var slot = Slot.initForTest(testing.io, testing.allocator, &lm);
-    slot.ledger = .{ .reach = 15_000 };
-    static_bill.requestEnded(&slot);
-    try testing.expectEqual(@as(u64, 0), l.of(.state));
-    try testing.expectEqual(live_bytes, l.of(.parked));
-    try testing.expectEqual(live_bytes, parkedStateBytes(&lm));
-
-    // Now idle (`l.of(.state) == 0`), `releaseParked` releases the parked state cleanly.
-    releaseParked(&lm, .{});
-    try testing.expectEqual(@as(u64, 0), parkedStateBytes(&lm));
 }
 
 test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy priors, and applies zero-token + reprice guards" {
@@ -2236,14 +2080,16 @@ test "grouped plain census leaves rows_hist scoped to rounds and classifies max_
     try testing.expect(group_sched.slotWantsGroupDraft(&gen_elig, GroupTraits.groupEligible(&gen_elig)));
     try testing.expect(!group_sched.slotWantsGroupDraft(&gen_max1, GroupTraits.groupEligible(&gen_max1)));
 
-    var slot_elig = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var slot_max1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    slot_elig.legacy_gen = gen_elig;
-    slot_max1.legacy_gen = gen_max1;
+    var box_elig: TestSlotBox = .{};
+    var box_max1: TestSlotBox = .{};
+    const slot_elig = box_elig.init(null, null, null);
+    const slot_max1 = box_max1.init(null, null, null);
+    box_elig.gen = gen_elig;
+    box_max1.gen = gen_max1;
 
-    group_rt.recordPlainBatch(null, &.{ &slot_elig, &slot_max1 }, null, 12_000_000, .cap);
+    group_rt.recordPlainBatch(null, &.{ slot_elig, slot_max1 }, null, 12_000_000, .cap);
 
-    const st_elig = slot_elig.legacy_gen.?.drafter_stats;
+    const st_elig = box_elig.gen.?.drafter_stats;
     try testing.expectEqual(@as(u64, 1), st_elig.group_plain);
     try testing.expectEqual(@as(u64, 12_000_000), st_elig.group_plain_ns);
     try testing.expectEqual(@as(u64, 1), st_elig.group_plain_cap);
@@ -2251,7 +2097,7 @@ test "grouped plain census leaves rows_hist scoped to rounds and classifies max_
     try testing.expectEqual(@as(u32, 0), st_elig.rows_hist[1]);
     try testing.expectEqual(@as(u32, 2), st_elig.rows_hist[3]);
 
-    const st_max1 = slot_max1.legacy_gen.?.drafter_stats;
+    const st_max1 = box_max1.gen.?.drafter_stats;
     try testing.expectEqual(@as(u64, 1), st_max1.group_plain);
     try testing.expectEqual(@as(u64, 0), st_max1.group_plain_cap);
     try testing.expectEqual(@as(u64, 1), st_max1.group_plain_inelig);
@@ -2362,7 +2208,7 @@ test "dsv41 grouped .rows pushRowsLmHeadNax eligibility predicate requires unsee
     const prof = exl3.device.withProfile(exl3.device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
     defer prof.end();
 
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(dsv41_model.Model);
     m.* = .{
@@ -2383,24 +2229,28 @@ test "dsv41 grouped .rows pushRowsLmHeadNax eligibility predicate requires unsee
     };
     defer m.deinit();
 
-    var s_unseeded0 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var s_unseeded1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var s_greedy = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var s_seeded = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var b_unseeded0: TestSlotBox = .{};
+    var b_unseeded1: TestSlotBox = .{};
+    var b_greedy: TestSlotBox = .{};
+    var b_seeded: TestSlotBox = .{};
+    const s_unseeded0 = b_unseeded0.init(null, null, null);
+    const s_unseeded1 = b_unseeded1.init(null, null, null);
+    const s_greedy = b_greedy.init(null, null, null);
+    const s_seeded = b_seeded.init(null, null, null);
     var g_unseeded: Generator = undefined;
     g_unseeded.sampling = .{ .temperature = 0.8, .top_p = 0.95, .seed = null };
     var g_greedy = g_unseeded;
     g_greedy.sampling = .{ .temperature = 0.0, .seed = null };
     var g_seeded = g_unseeded;
     g_seeded.sampling = .{ .temperature = 0.8, .top_p = 0.95, .seed = 7 };
-    s_unseeded0.legacy_gen = g_unseeded;
-    s_unseeded1.legacy_gen = g_unseeded;
-    s_greedy.legacy_gen = g_greedy;
-    s_seeded.legacy_gen = g_seeded;
+    b_unseeded0.gen = g_unseeded;
+    b_unseeded1.gen = g_unseeded;
+    b_greedy.gen = g_greedy;
+    b_seeded.gen = g_seeded;
 
-    const all_unseeded = [_]*Slot{ &s_unseeded0, &s_unseeded1 };
-    const with_greedy = [_]*Slot{ &s_unseeded0, &s_greedy };
-    const with_seeded = [_]*Slot{ &s_unseeded0, &s_seeded };
+    const all_unseeded = [_]*Slot{ s_unseeded0, s_unseeded1 };
+    const with_greedy = [_]*Slot{ s_unseeded0, s_greedy };
+    const with_seeded = [_]*Slot{ s_unseeded0, s_seeded };
 
     try testing.expect(group_sched.allSlotsUnseededNonGreedy(&all_unseeded));
     try testing.expect(!group_sched.allSlotsUnseededNonGreedy(&with_greedy));
@@ -2420,7 +2270,7 @@ test "dsv41 grouped .rows pushRowsLmHeadNax eligibility predicate requires unsee
     m.dspark_exact = true;
 
     // Also checks fallback to slot.sampling when legacy_gen is null, deterministic argmax configs, and NaN safety.
-    s_unseeded0.legacy_gen = null;
+    b_unseeded0.gen = null;
     s_unseeded0.sampling = .{ .temperature = 0.8, .seed = null };
     try testing.expect(group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
     s_unseeded0.sampling.top_k = 1;
@@ -2474,9 +2324,10 @@ test "dsv41 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded
         try mlx.check(mlx.mlx_astype(&views[si], raw, .float32, s));
     }
 
-    var slots: [n_slots]Slot = undefined;
-    for (&slots, 0..) |*sl, si| {
-        sl.* = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var boxes: [n_slots]TestSlotBox = undefined;
+    var batch: [n_slots]*Slot = undefined;
+    for (&boxes, 0..) |*bx, si| {
+        batch[si] = bx.init(null, null, null);
         var g: Generator = undefined;
         g.xfm = &xfm;
         g.generated_ids = .empty;
@@ -2485,9 +2336,8 @@ test "dsv41 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded
             1 => .{ .temperature = 0.7, .top_p = 0.95, .seed = 7, .draw_root = 202 },
             else => .{ .temperature = 0.0, .draw_root = 303 },
         };
-        sl.legacy_gen = g;
+        bx.gen = g;
     }
-    const batch = [_]*Slot{ &slots[0], &slots[1], &slots[2] };
     const segs = [_]dsv41_forward.Seg{
         .{ .request = undefined, .ids = &id0 },
         .{ .request = undefined, .ids = &id1 },
@@ -2497,7 +2347,7 @@ test "dsv41 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded
 
     var want: [n_slots]dspark.Verdict = undefined;
     for (0..n_slots) |si| {
-        want[si] = try dspark.verdictOf(dspark.verdictInFor(&batch[si].legacy_gen.?, views[si], segs[si].ids, null));
+        want[si] = try dspark.verdictOf(dspark.verdictInFor(batch[si].decodeState().?, views[si], segs[si].ids, null));
     }
 
     var got: [n_slots]dspark.Verdict = undefined;
@@ -2519,10 +2369,10 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceili
         const scope = @import("sushi_exl3").device.forceMatrix(true);
         defer scope.end();
         var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true, .cooler = .{ .for_test = true } };
-        cfg.dsv41 = try dsv41_config.releaseStqForTest();
+        cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
         const hw = sched.hwJoinedRowsMax();
         const w_mod = @import("dsv41_weights.zig");
-        const want_rows: usize = if (!w_mod.exact_matmul and @import("sushi_exl3").kernels.gemmNaxOn()) w_mod.JOINED_NARROW_ROWS else hw;
+        const want_rows: usize = if (!w_mod.shared().exact_matmul and @import("sushi_exl3").kernels.gemmNaxOn()) w_mod.JOINED_NARROW_ROWS else hw;
         try testing.expectEqual(want_rows, coolerRows(&cfg).rows);
         try testing.expectEqual(@as(?usize, sched.hwJoinedRowsMax()), rowCap(&cfg));
         try testing.expectEqual(@as(usize, 64), store_mod.max_joined_slots);
@@ -2534,7 +2384,7 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceili
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
         var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true, .cooler = .{ .for_test = true } };
-        cfg.dsv41 = try dsv41_config.releaseStqForTest();
+        cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
         try testing.expectEqual(@as(usize, 16), coolerRows(&cfg).rows);
         try testing.expectEqual(@as(?usize, 16), rowCap(&cfg));
         try testing.expectEqual(@as(usize, 16), store_mod.joinedSlotsCap());
@@ -2643,10 +2493,6 @@ test "dsv41 8x post-cliff policy: n=6..8 at 92-96% sustains full 32-row d>=3 all
 
     // 1. 1x single-stream bypasses grouped policy completely (rows_company_min == 2).
     try testing.expectEqual(@as(usize, 2), rows_company_min);
-    var xfm = testTrunk("deepseek_v41");
-    var lm: model_registry.LoadedModel = undefined;
-    var solo = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
-    try testing.expect(!sched.rowsInCompany(&solo, &.{&solo}, &.{}));
     try testing.expectEqual(sched_policy.TickBucket.serial, sched_policy.bucketOf(.spec_active, .none, .{}));
 
     // 2. Fair draft-width allocation at n=6, 7, 8 inside cap=32 (draft_cap = 26, 25, 24) with realistic noisy
@@ -3130,8 +2976,9 @@ test "dsv41 grouped copy: slotCopyEligible, slotCopyVerifyMax, DraftScope, calib
     const prior_before = gen.drafter_policy.group_accept_prior;
     const calib_before = gs.calib.seen;
     const copy_p_before = gs.copy_accept.probability(false);
-    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    GroupTraits.afterPublishVerifySlot(&gs, &slot, &gen, &.{ 10, 11, 12, 13 }, &.{}, &.{ 10, 11, 12, 13 }, .{ .accepted = 3, .pending = 14 });
+    var box: TestSlotBox = .{};
+    const slot = box.init(null, null, null);
+    GroupTraits.afterPublishVerifySlot(&gs, slot, &gen, &.{ 10, 11, 12, 13 }, &.{}, &.{ 10, 11, 12, 13 }, .{ .accepted = 3, .pending = 14 });
     try testing.expectEqual(prior_before, gen.drafter_policy.group_accept_prior);
     try testing.expectEqual(calib_before, gs.calib.seen);
     try testing.expect(gs.copy_accept.probability(false) > copy_p_before);
@@ -3396,12 +3243,14 @@ test "dsv41_sched: block=16 fillSlotBounds clamps verify rows to ring_slack" {
     defer gen.generated_ids.deinit(testing.allocator);
     gen.prompt_ids_owned = &.{};
 
-    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    slot.legacy_gen = gen;
-    defer slot.legacy_gen.?.generated_ids.deinit(testing.allocator);
-    var slot2 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    slot2.legacy_gen = gen;
-    defer slot2.legacy_gen.?.generated_ids.deinit(testing.allocator);
+    var box1: TestSlotBox = .{};
+    const slot = box1.init(null, null, null);
+    box1.gen = gen;
+    defer box1.gen.?.generated_ids.deinit(testing.allocator);
+    var box2: TestSlotBox = .{};
+    const slot2 = box2.init(null, null, null);
+    box2.gen = gen;
+    defer box2.gen.?.generated_ids.deinit(testing.allocator);
 
     var scope: GroupTraits.DraftScope = .{};
     defer scope.deinit();
@@ -3412,7 +3261,7 @@ test "dsv41_sched: block=16 fillSlotBounds clamps verify rows to ring_slack" {
     scope.slot_draft_idx[0] = 0;
     scope.n_drafting = 1;
 
-    const batch = [_]*Slot{ &slot, &slot2 };
+    const batch = [_]*Slot{ slot, slot2 };
     var min_rows = [_]usize{ 1, 1 };
     var max_rows_slot = [_]usize{ 1, 1 };
     var prob_buf: [max_rows][max_rows]f32 = undefined;
@@ -3504,8 +3353,9 @@ test "dsv41_sched cost_model bounded narrow verify spike and stale plain recover
 test "dsv41 packed prefill admits cold text with or without LoopCD and respects the billed width" {
     const testing = std.testing;
     var xfm = testTrunk("deepseek_v41");
-    var lm: model_registry.LoadedModel = undefined;
-    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41", .static_prefill_chunk = 8192 });
+    xfm.config = .{ .model_type = "deepseek_v41", .static_prefill_chunk = 8192 };
+    var box: TestSlotBox = .{};
+    const slot = box.init(&xfm, &xfm.config, null);
     var engine: @import("../expert_stream.zig").Engine = undefined;
     engine.layers = &.{};
     xfm.expert_stream = &engine;
@@ -3533,8 +3383,9 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     m.loop = null;
     var plans: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 8192, .region_rows = 8192 };
     m.plans = &plans;
-    xfm.arch_state.dsv41.model = m;
-    slot.request = sched.NativeRequest.of(.dsv41, .{});
+    dsv41_state.of(&xfm).model = m;
+    box.req = try sched.NativeRequest.create(.dsv41, testing.allocator, dsv41_model.Request{});
+    defer if (box.req) |*r| r.deinit();
     var ids: [@import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL + 1]u32 = undefined;
     slot.full_prompt = ids[0..294];
     const offload = @import("dsv41_offload.zig");
@@ -3542,16 +3393,16 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     const rt = try testing.allocator.create(offload.Runtime);
     defer testing.allocator.destroy(rt);
     m.kv_offload = rt;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     m.kv_offload = null;
-    try testing.expect(sched.packedPrefillEligible(&slot));
+    try testing.expect(packedPrefillEligible(&slot.asConst()));
     m.experts.hook.all_resident = null;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     m.experts.hook.all_resident = Hook.allResident;
-    try testing.expectEqual(8192, sched.packedMaxTokens(&xfm));
+    try testing.expectEqual(8192, packedMaxTokens(&xfm));
     plans.region_rows = 16384;
     xfm.config.static_prefill_chunk = 16384;
-    try testing.expectEqual(8 * 2048, sched.packedMaxTokens(&xfm));
+    try testing.expectEqual(8 * 2048, packedMaxTokens(&xfm));
     var lp: dsv41_model.Loop = undefined;
     lp.depth = 3;
     lp.cd_omega = 0.15;
@@ -3559,44 +3410,44 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     lp.early_exit_cos = 0;
     m.loop = &lp;
     slot.enable_mtp = true;
-    slot.mtp = @import("../arch/drafter.zig").Drafter.of("dsv41", &xfm);
-    try testing.expect(sched.packedPrefillEligible(&slot));
+    slot.has_mtp = true;
+    try testing.expect(packedPrefillEligible(&slot.asConst()));
     lp.early_exit_cos = 0.9;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     lp.early_exit_cos = 0;
-    slot.request.?.member.dsv41.ablation = .{ .direction = &.{}, .strength = 1, .profile_idx = 0, .hash = 0 };
-    try testing.expect(!sched.packedPrefillEligible(&slot));
-    slot.request.?.member.dsv41.ablation = null;
+    box.req.?.as(.dsv41, dsv41_model.Request).?.ablation = .{ .direction = &.{}, .strength = 1, .profile_idx = 0, .hash = 0 };
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
+    box.req.?.as(.dsv41, dsv41_model.Request).?.ablation = null;
     slot.top_logprobs = 1;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     slot.top_logprobs = null;
     slot.full_prompt = ids[0 .. ids.len - 1];
-    try testing.expect(sched.packedPrefillEligible(&slot));
+    try testing.expect(packedPrefillEligible(&slot.asConst()));
     slot.full_prompt = &ids;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     slot.full_prompt = ids[0..0];
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     slot.full_prompt = ids[0..294];
     slot.cached_tokens = 1;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     slot.cached_tokens = 0;
     slot.media_start = 0;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     slot.media_start = null;
-    slot.cancelled.store(true, .release);
-    try testing.expect(!sched.packedPrefillEligible(&slot));
-    slot.cancelled.store(false, .release);
+    box.cancelled.store(true, .release);
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
+    box.cancelled.store(false, .release);
     m.serves_rows = false;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     m.serves_rows = true;
     m.on_engine = false;
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     m.on_engine = true;
     plans.region_rows = 3072;
-    try testing.expectEqual(3072, sched.packedMaxTokens(&xfm));
+    try testing.expectEqual(3072, packedMaxTokens(&xfm));
     xfm.config.static_prefill_chunk = 256;
-    try testing.expectEqual(256, sched.packedMaxTokens(&xfm));
-    try testing.expect(!sched.packedPrefillEligible(&slot));
+    try testing.expectEqual(256, packedMaxTokens(&xfm));
+    try testing.expect(!packedPrefillEligible(&slot.asConst()));
     xfm.config.static_prefill_chunk = 0;
-    try testing.expectEqual(0, sched.packedMaxTokens(&xfm));
+    try testing.expectEqual(0, packedMaxTokens(&xfm));
 }

@@ -6,7 +6,7 @@ const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_machine = @import("../billing/machine.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const fixtures = @import("../billing/fixtures_test.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_load_settings = @import("../model_load/settings.zig");
@@ -124,9 +124,9 @@ test "chooseRequestPrefillChunk: the rung the gate widened clears its bill by th
     const with_margin = wide_bill * (100 + bills_mlx.PREFILL_WIDE_RUNG_MARGIN_PCT) / 100;
     try t.expectEqual(@as(u32, 4096), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, with_margin, pin, .{}));
     const sr = @import("../settings_resolve.zig");
-    const saved = sr.launch;
-    defer sr.launch = saved;
-    sr.launch = .{ .prefill_chunk_max = 8192 };
+    const saved = sr.shared().launch;
+    defer sr.shared().launch = saved;
+    sr.shared().launch = .{ .prefill_chunk_max = 8192 };
     try t.expectEqual(@as(u32, 4096), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, wide_bill, pin, .{}));
     try t.expectEqual(@as(u32, 4096), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, with_margin - 1, pin, .{}));
     try t.expectEqual(@as(u32, 8192), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, with_margin, pin, .{}));
@@ -163,28 +163,28 @@ test "chooseRequestPrefillChunk: the explicit flag caps it, the gate outranks it
 
     // `--prefill-chunk-max` sets the ladder's top: never wider however roomy, the floor when nothing fits.
     const sr = @import("../settings_resolve.zig");
-    const saved = sr.launch;
-    defer sr.launch = saved;
+    const saved = sr.shared().launch;
+    defer sr.shared().launch = saved;
     try t.expectEqual(@as(u32, 4096), bills_mlx.chooseRequestPrefillChunk(&cfg, 300_000, 2048, kv_bits, roomy, pin, .{}));
-    sr.launch = .{ .prefill_chunk_max = 8192 };
+    sr.shared().launch = .{ .prefill_chunk_max = 8192 };
     try t.expectEqual(@as(u32, 8192), bills_mlx.chooseRequestPrefillChunk(&cfg, 300_000, 2048, kv_bits, roomy, pin, .{}));
-    sr.launch = .{ .prefill_chunk_max = 4096 };
+    sr.shared().launch = .{ .prefill_chunk_max = 4096 };
     try t.expectEqual(@as(u32, 4096), bills_mlx.chooseRequestPrefillChunk(&cfg, 300_000, 2048, kv_bits, roomy, pin, .{}));
     // A given min is the floor a prompt that fits nothing runs at.
-    sr.launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 2048 };
+    sr.shared().launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 2048 };
     try t.expectEqual(@as(u32, 2048), bills_mlx.chooseRequestPrefillChunk(&cfg, 300_000, 2048, kv_bits, 0, pin, .{}));
-    sr.launch = .{};
+    sr.shared().launch = .{};
 
     // Kill switch: the load-time pin for every request.
-    bills_ledger.per_request_chunk_override = false;
-    defer bills_ledger.per_request_chunk_override = null;
+    bills_ledger.shared().per_request_chunk_override = false;
+    defer bills_ledger.shared().per_request_chunk_override = null;
     try t.expectEqual(pin, bills_mlx.chooseRequestPrefillChunk(&cfg, 300_000, 2048, kv_bits, roomy, pin, .{}));
-    bills_ledger.per_request_chunk_override = null;
+    bills_ledger.shared().per_request_chunk_override = null;
 
     // Another arch keeps the load-time pin exactly.
     var other = fixtures.qwen4RequestTestConfig();
     other.model_type = "not_a_served_arch";
-    sr.launch = .{};
+    sr.shared().launch = .{};
     try t.expect(!other.perRequestPrefillChunk());
     try t.expectEqual(pin, bills_mlx.chooseRequestPrefillChunk(&other, 300_000, 2048, kv_bits, roomy, pin, .{}));
     try t.expect(cfg.perRequestPrefillChunk());
@@ -215,16 +215,16 @@ test "admission tries the ladder DOWN before refusing: a prompt that fits only a
     try t.expect(bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, floor_width, .{}) <= available);
 
     // Gate off: the load-time pin does not fit.
-    bills_ledger.per_request_chunk_override = false;
-    defer bills_ledger.per_request_chunk_override = null;
+    bills_ledger.shared().per_request_chunk_override = false;
+    defer bills_ledger.shared().per_request_chunk_override = null;
     try t.expectEqual(pin, bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, available, pin, .{}));
     try t.expect(bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, pin_width, .{}) > available);
-    bills_ledger.per_request_chunk_override = null;
+    bills_ledger.shared().per_request_chunk_override = null;
 
     // A given min == max pins the ladder to one width, which turns the per-chunk widening off: the pick is the floor.
-    const saved_launch = settings_resolve.launch;
-    defer settings_resolve.launch = saved_launch;
-    settings_resolve.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+    const saved_launch = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved_launch;
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
     const available_flag = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, floor_width, .{});
     try t.expect(available_flag > available);
     const capped = bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, available_flag, pin, .{});
@@ -268,8 +268,8 @@ test "the post-eviction re-ask never exceeds what live memory affords, and never
     try t.expectEqual(pin, other_post);
     try t.expectEqual(pin, slot_admission.postEvictionPrefillChunk(other_pre, other_post).width);
 
-    bills_ledger.per_request_chunk_override = false;
-    defer bills_ledger.per_request_chunk_override = null;
+    bills_ledger.shared().per_request_chunk_override = false;
+    defer bills_ledger.shared().per_request_chunk_override = null;
     const off_pre = bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 0, pin, .{});
     const off_post = bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, roomy, pin, .{});
     try t.expectEqual(pin, slot_admission.postEvictionPrefillChunk(off_pre, off_post).width);
@@ -282,16 +282,16 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     const t = std.testing;
     var cfg = fixtures.qwen4RequestTestConfig();
 
-    const orig_disk = launch_state.prefix_cache_disk_flag;
-    defer launch_state.prefix_cache_disk_flag = orig_disk;
+    const orig_disk = launch_state.shared().prefix_cache_disk_flag;
+    defer launch_state.shared().prefix_cache_disk_flag = orig_disk;
     defer cfg.prefix_cache.clearResolvedRamBytes();
-    const orig_over = prefix_cache_mod.ssd_first_override;
-    defer prefix_cache_mod.ssd_first_override = orig_over;
-    prefix_cache_mod.ssd_first_override = true; // the env switch is not what is on trial
+    const orig_over = prefix_cache_mod.shared().ssd_first_override;
+    defer prefix_cache_mod.shared().ssd_first_override = orig_over;
+    prefix_cache_mod.shared().ssd_first_override = true; // the env switch is not what is on trial
     // The budget is a property of the machine; the test's machine is a 128 GB one, not the runner.
-    const orig_ceiling = bills_machine.static_ceiling_override.*;
-    defer bills_machine.static_ceiling_override.* = orig_ceiling;
-    bills_machine.static_ceiling_override.* = 109_395 * (1 << 20);
+    const orig_ceiling = bills_machine.staticCeilingOverride().*;
+    defer bills_machine.staticCeilingOverride().* = orig_ceiling;
+    bills_machine.staticCeilingOverride().* = 109_395 * (1 << 20);
 
     try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, false, true));
     try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
@@ -299,24 +299,24 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     dense.model_type = "not_a_served_arch";
     try t.expect(!prefix_cache_mod.ssdFirstActive(&dense, true, true));
     try t.expect(prefix_cache_mod.ssdFirstActive(&dense, true, false));
-    prefix_cache_mod.ssd_first_override = false;
+    prefix_cache_mod.shared().ssd_first_override = false;
     try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, true, true));
-    prefix_cache_mod.ssd_first_override = true;
+    prefix_cache_mod.shared().ssd_first_override = true;
 
     // The SSD arm floors at one session's KV, the RAM arm is a residual bounded by the ask.
-    const orig_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = orig_ctx;
-    launch_state.server_config.max_context_size = 1_048_576; // explicit: no auto-sizing in the way
+    const orig_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = orig_ctx;
+    launch_state.shared().server_config.max_context_size = 1_048_576; // explicit: no auto-sizing in the way
     cfg.pinned_context = 0;
     const ask: u64 = 4 * 1024 * 1024 * 1024;
 
-    launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     var idle_off: u64 = 12345;
     const ram_arm = bills.prefixCacheMemForLoad(&cfg, ask, .{}, &idle_off);
     try t.expectEqual(@as(u64, 0), idle_off);
     try t.expect(ram_arm <= ask);
 
-    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 64 * 1024 * 1024 * 1024, .source = .flag };
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 64 * 1024 * 1024 * 1024, .source = .flag };
     var idle_on: u64 = 0;
     const ssd_arm = bills.prefixCacheMemForLoad(&cfg, ask, .{}, &idle_on);
     try t.expect(ssd_arm > ask);
@@ -336,9 +336,9 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     const mb: u64 = 1024 * 1024;
     const total_ram: u64 = 131_072 * mb;
     const working_set: u64 = 120_000 * mb;
-    const saved = bills_machine.wired_limit_mb_override.*;
-    defer bills_machine.wired_limit_mb_override.* = saved;
-    bills_machine.wired_limit_mb_override.* = 120_000;
+    const saved = bills_machine.wiredLimitMbOverride().*;
+    defer bills_machine.wiredLimitMbOverride().* = saved;
+    bills_machine.wiredLimitMbOverride().* = 120_000;
 
     const one_gib: u64 = 1 << 30;
     try t.expectEqual(@as(u64, 0), launch_state.WIRED_LIMIT_MARGIN_BYTES);
@@ -375,9 +375,9 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     const shared = bills_policy.WarmPrefix{ .matched_tokens = 448_531, .capacity_tokens = 448_531, .will_donate = false };
     const affine_int8 = @import("../affine_int8_nax.zig");
     const nax_gate = @import("../nax_gate.zig");
-    const saved_nax = affine_int8.override;
-    affine_int8.override = false;
-    defer affine_int8.override = saved_nax;
+    const saved_nax = affine_int8.shared().override;
+    affine_int8.shared().override = false;
+    defer affine_int8.shared().override = saved_nax;
 
     const needed = bills_mlx.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
     try t.expectEqual(@as(u64, 17_504), needed / mb);
@@ -387,7 +387,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     try t.expect(needed <= lifted -| footprint);
 
     if (nax_gate.verifyQmmNaxAvailable()) {
-        affine_int8.override = true;
+        affine_int8.shared().override = true;
         const nax_needed = bills_mlx.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
         try t.expectEqual(needed + bills_policy.affineInt8ScratchBytes(&cfg, 512), nax_needed);
         try t.expectEqual(@as(u64, 17_508), nax_needed / mb);
@@ -451,15 +451,15 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     const t = std.testing;
     const a = t.allocator;
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    const saved_mtp = launch_state.configured_mtp;
-    defer launch_state.configured_mtp = saved_mtp;
-    launch_state.configured_mtp = null;
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    const saved_mtp = launch_state.shared().configured_mtp;
+    defer launch_state.shared().configured_mtp = saved_mtp;
+    launch_state.shared().configured_mtp = null;
     var config = try model_parse.parseConfig(t.io, a, dir);
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
-    launch_state.server_config.max_context_size = config.contextCap();
+    launch_state.shared().server_config.max_context_size = config.contextCap();
     // The smallest budget the tiny pack plans: a streamed load, its experts read from the SSD.
     var budget: u64 = 1 << 30;
     const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
@@ -469,10 +469,10 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     try t.expect(config.expert_streaming and !config.expert_resident);
     // A declared GPU limit whose floor is `room` past what the process holds: the streamed load's ceiling.
     const ram = @import("../status.zig").getTotalMemBytes();
-    const saved_margin = launch_state.wired_margin_flag_bytes;
-    defer launch_state.wired_margin_flag_bytes = saved_margin;
-    bills_machine.wired_limit_mb_override.* = ram >> 20;
-    defer bills_machine.wired_limit_mb_override.* = null;
+    const saved_margin = launch_state.shared().wired_margin_flag_bytes;
+    defer launch_state.shared().wired_margin_flag_bytes = saved_margin;
+    bills_machine.wiredLimitMbOverride().* = ram >> 20;
+    defer bills_machine.wiredLimitMbOverride().* = null;
     var prompt: [15]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
     const asked: u32 = @intCast(config.contextCap() - prompt.len);
@@ -496,10 +496,10 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     var hi: u64 = 4 << 30;
     while (hi - lo > 1 << 20) {
         const mid = lo + (hi - lo) / 2;
-        launch_state.wired_margin_flag_bytes = (ram -| mid) -| active;
+        launch_state.shared().wired_margin_flag_bytes = (ram -| mid) -| active;
         if ((try Ask.at(1, &config, &prompt, &buf)).admitted) hi = mid else lo = mid;
     }
-    launch_state.wired_margin_flag_bytes = (ram -| hi) -| active;
+    launch_state.shared().wired_margin_flag_bytes = (ram -| hi) -| active;
     const got = try Ask.at(asked, &config, &prompt, &buf);
     errdefer std.debug.print("the streamed load's refusal at {d} MB of room: {s}\n", .{ hi >> 20, got.body });
     try t.expect(!got.admitted);
@@ -608,13 +608,13 @@ test "Flash-Next: the ssd budget a resident or streamed preflight refusal names 
     try t.expect(config.supportsExpertStreaming());
     const gib: u64 = 1 << 30;
     const mib: u64 = 1 << 20;
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
     const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     var named: u32 = 0;
     // A 32 GB Mac at macOS's default and at iogpu.wired_limit_mb 28000, the planned context automatic and the window's.
     for ([_]u32{ 0, 262_144 }) |ctx| for ([_]u64{ 0, 28000 }) |wired_mb| for ([_]u64{ 4, 8, 12, 16 }) |free_gib| {
-        launch_state.server_config.max_context_size = @min(ctx, config.contextCap());
+        launch_state.shared().server_config.max_context_size = @min(ctx, config.contextCap());
         const ws: u64 = if (wired_mb > 0) wired_mb * mib else 21 * gib;
         const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = if (wired_mb > 0) wired_mb * mib else null, .working_set = ws, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
         const fits = streaming_budget.streamedBudgetThatFits(512 << 30, 0, model_load_streaming.LoadPlanner{ .plan = plan_at, .readings = readings });
@@ -648,14 +648,14 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     const gib: u64 = 1 << 30;
     const mib: u64 = 1 << 20;
     const status_mod = @import("../status.zig");
-    const saved_mem = status_mod.total_mem_override;
-    status_mod.total_mem_override = 32 * gib;
-    defer status_mod.total_mem_override = saved_mem;
+    const saved_mem = status_mod.shared().total_mem_override;
+    status_mod.shared().total_mem_override = 32 * gib;
+    defer status_mod.shared().total_mem_override = saved_mem;
     const affine_int8 = @import("../affine_int8_nax.zig");
     const nax_gate = @import("../nax_gate.zig");
-    const saved_affine_i8 = affine_int8.override;
-    affine_int8.override = false;
-    defer affine_int8.override = saved_affine_i8;
+    const saved_affine_i8 = affine_int8.shared().override;
+    affine_int8.shared().override = false;
+    defer affine_int8.shared().override = saved_affine_i8;
     const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // Every arm includes one 7_281_856 B PLE cache for qwen4-stq-cut: 66_816 × (100 B row + 8 B key/age),
     // a 65_536 B doorkeeper and the 192 B RowCache owner. The M1 has no NAX and uses FP16.
@@ -692,12 +692,12 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         try t.expectEqual(int8_moe_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(int8_moe_bill, plan_at.needAt(18 * gib).?);
         if (nax_gate.verifyQmmNaxAvailable()) {
-            affine_int8.override = true;
+            affine_int8.shared().override = true;
             // Producer -> int8 fusion reduces dense INT8 scratch on `QWEN4_TEST_MODEL` from 10240-wide
             // (`+10_027_008` B) to residual 2560-wide (`+2_506_752` B), saving `7_520_256` B.
             try t.expectEqual(int8_moe_bill + 2_506_752, plan_at.needAt(17 * gib).?);
             try t.expectEqual(int8_moe_bill + 2_506_752, plan_at.needAt(18 * gib).?);
-            affine_int8.override = false;
+            affine_int8.shared().override = false;
         }
         sushi_exl3.kernels.int8_prefill_force = false;
         try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
@@ -810,34 +810,34 @@ test "under a declared wired limit the RAM hot-cache budget leaves the unplanned
     const GiB: u64 = 1 << 30;
     var cfg = fixtures.qwen4RequestTestConfig();
     defer cfg.prefix_cache.clearResolvedRamBytes();
-    const orig_disk = launch_state.prefix_cache_disk_flag;
-    defer launch_state.prefix_cache_disk_flag = orig_disk;
-    launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag }; // the RAM arm
-    const orig_mem = launch_state.prefix_cache_mem_flag;
-    defer launch_state.prefix_cache_mem_flag = orig_mem;
-    launch_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = 64 * GiB, .source = .flag }; // `--prefix-cache-mem 64GB`
-    const orig_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = orig_ctx;
-    launch_state.server_config.max_context_size = 262_144;
+    const orig_disk = launch_state.shared().prefix_cache_disk_flag;
+    defer launch_state.shared().prefix_cache_disk_flag = orig_disk;
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag }; // the RAM arm
+    const orig_mem = launch_state.shared().prefix_cache_mem_flag;
+    defer launch_state.shared().prefix_cache_mem_flag = orig_mem;
+    launch_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = 64 * GiB, .source = .flag }; // `--prefix-cache-mem 64GB`
+    const orig_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = orig_ctx;
+    launch_state.shared().server_config.max_context_size = 262_144;
     cfg.pinned_context = 0;
     // #110's box: 64 GB, iogpu.wired_limit_mb=59392, --wired-margin-gib 4; the working set tracks the sysctl.
-    const saved_total = status.total_mem_override;
-    const saved_wired = bills_machine.wired_limit_mb_override.*;
-    const saved_margin = launch_state.wired_margin_flag_bytes;
-    const saved_avail = status.available_mem_override;
-    const saved_static = bills_machine.static_ceiling_override.*;
+    const saved_total = status.shared().total_mem_override;
+    const saved_wired = bills_machine.wiredLimitMbOverride().*;
+    const saved_margin = launch_state.shared().wired_margin_flag_bytes;
+    const saved_avail = status.shared().available_mem_override;
+    const saved_static = bills_machine.staticCeilingOverride().*;
     defer {
-        status.total_mem_override = saved_total;
-        bills_machine.wired_limit_mb_override.* = saved_wired;
-        launch_state.wired_margin_flag_bytes = saved_margin;
-        status.available_mem_override = saved_avail;
-        bills_machine.static_ceiling_override.* = saved_static;
+        status.shared().total_mem_override = saved_total;
+        bills_machine.wiredLimitMbOverride().* = saved_wired;
+        launch_state.shared().wired_margin_flag_bytes = saved_margin;
+        status.shared().available_mem_override = saved_avail;
+        bills_machine.staticCeilingOverride().* = saved_static;
     }
-    status.total_mem_override = 64 * GiB;
-    bills_machine.wired_limit_mb_override.* = 59_392;
-    launch_state.wired_margin_flag_bytes = 4 * GiB;
-    status.available_mem_override = 3_501 * MiB;
-    bills_machine.static_ceiling_override.* = 59_392 * MiB;
+    status.shared().total_mem_override = 64 * GiB;
+    bills_machine.wiredLimitMbOverride().* = 59_392;
+    launch_state.shared().wired_margin_flag_bytes = 4 * GiB;
+    status.shared().available_mem_override = 3_501 * MiB;
+    bills_machine.staticCeilingOverride().* = 59_392 * MiB;
 
     var idle: u64 = 0;
     const budget = bills.prefixCacheMemForLoad(&cfg, 64 * GiB, .{}, &idle);
@@ -858,11 +858,11 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
     const fp8_int8 = @import("../fp8_int8_nax.zig");
     const nax_gate = @import("../nax_gate.zig");
 
-    const saved_affine = affine_int8.override;
-    const saved_fp8 = fp8_int8.block_override;
+    const saved_affine = affine_int8.shared().override;
+    const saved_fp8 = fp8_int8.shared().block_override;
     defer {
-        affine_int8.override = saved_affine;
-        fp8_int8.block_override = saved_fp8;
+        affine_int8.shared().override = saved_affine;
+        fp8_int8.shared().block_override = saved_fp8;
     }
 
     var cfg = fixtures.qwen4MeasuredTestConfig();
@@ -888,7 +888,7 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
     {
         const no_nax = sushi_exl3.device.forceMatrix(false);
         defer no_nax.end();
-        affine_int8.override = true;
+        affine_int8.shared().override = true;
         try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024));
         try t.expect(qwen4_bill.transientReserveCredit(&cfg, 1024) == null);
     }
@@ -901,17 +901,17 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
         const nax = sushi_exl3.device.forceMatrix(true);
         defer nax.end();
 
-        affine_int8.override = true;
+        affine_int8.shared().override = true;
         var cfg_mtp = cfg;
         cfg_mtp.overrides.mtp = true;
         try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg_mtp, 1024));
         try t.expect(qwen4_bill.transientReserveCredit(&cfg_mtp, 1024) == null);
 
-        affine_int8.override = false;
+        affine_int8.shared().override = false;
         const off_res = bills_mlx.prefillTransientReserveAtKv(&cfg, kv_bits, 1024, 4096);
         try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024));
 
-        affine_int8.override = true;
+        affine_int8.shared().override = true;
         const saved = qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024);
         const unfused_i8 = bills_policy.affineInt8ScratchBytes(&cfg, 1024);
         try t.expect(saved > 0 and saved < unfused_i8);
@@ -941,9 +941,9 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
         fp8_cfg.fp8_block128_trunk = true;
         fp8_cfg.quant_bits = 8;
         fp8_cfg.affine_prefill = .{};
-        fp8_int8.block_override = false;
+        fp8_int8.shared().block_override = false;
         const fp8_off = qwen4_bill.fp8Scratch(&fp8_cfg, 1024).?;
-        fp8_int8.block_override = true;
+        fp8_int8.shared().block_override = true;
         const fp8_on = qwen4_bill.fp8Scratch(&fp8_cfg, 1024).?;
         try t.expect(fp8_on > 0 and fp8_on < fp8_off);
     }
@@ -951,17 +951,17 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
 
 test "a thought point is one more checkpoint state in the bill: every Qwen request" {
     const t = std.testing;
-    const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max, launch_state.prefix_cache_disk_flag, launch_state.prefix_cache_mem_flag };
+    const saved = .{ launch_state.shared().ssm_checkpoint_stride, launch_state.shared().ssm_checkpoint_max, launch_state.shared().prefix_cache_disk_flag, launch_state.shared().prefix_cache_mem_flag };
     defer {
-        launch_state.ssm_checkpoint_stride = saved[0];
-        launch_state.ssm_checkpoint_max = saved[1];
-        launch_state.prefix_cache_disk_flag = saved[2];
-        launch_state.prefix_cache_mem_flag = saved[3];
+        launch_state.shared().ssm_checkpoint_stride = saved[0];
+        launch_state.shared().ssm_checkpoint_max = saved[1];
+        launch_state.shared().prefix_cache_disk_flag = saved[2];
+        launch_state.shared().prefix_cache_mem_flag = saved[3];
     }
-    launch_state.ssm_checkpoint_stride = 256;
-    launch_state.ssm_checkpoint_max = 16;
-    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
-    launch_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    launch_state.shared().ssm_checkpoint_stride = 256;
+    launch_state.shared().ssm_checkpoint_max = 16;
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
+    launch_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
 
     var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
@@ -973,6 +973,6 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
     const q_terms = prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{ .thought = true });
     try t.expectEqual(bills_ledger.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512) + q_per, q_terms.checkpoint_bytes);
     try t.expectEqual(bills_ledger.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512), prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{}).checkpoint_bytes);
-    launch_state.ssm_checkpoint_stride = 0;
+    launch_state.shared().ssm_checkpoint_stride = 0;
     try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
 }

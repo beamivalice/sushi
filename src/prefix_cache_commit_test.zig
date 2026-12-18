@@ -1462,7 +1462,7 @@ test "SSD-first companion: a restore adopts the entry's buffer when its capacity
     // A grow is not in place, so a restore must land in the donor's buffer (which already
     // carries the previous turn's reservation) rather than allocate the entry's whole size.
     const s = mlx.gpuStream();
-    const Grows = &trunk_mod.KVCache.kv_cap_buf_grows;
+    const Grows = trunk_mod.KVCache.kvCapBufGrows();
 
     // Turn 1: a reserved cache grows once, to the reservation.
     var donor = try KVCache.init(testing.allocator, 1);
@@ -1779,7 +1779,7 @@ test "SSD-first: the allowance is a HARD cap, shed in two tiers (durable first)"
             if (std.mem.eql(u32, e.tokens, &tok_a)) e.snapshot.entries[0].offset = 300;
         }
         hc.ssd_idle_mem = hc.entries.items[0].kv_bytes;
-        const before = cache_stats.process.snapshot();
+        const before = cache_stats.shared().process.snapshot();
         hc.spillIdleEntries(s);
 
         // Tier 1 shed B, the durable one, even though A is older.
@@ -1795,14 +1795,14 @@ test "SSD-first: the allowance is a HARD cap, shed in two tiers (durable first)"
         }
         try testing.expect(saw_a);
         // B's copy is on the SSD: a spill, not an eviction.
-        try testing.expectEqual(before.evictions[0], cache_stats.process.snapshot().evictions[0]);
+        try testing.expectEqual(before.evictions[0], cache_stats.shared().process.snapshot().evictions[0]);
 
         // Allowance zero: A has nowhere to go and the cap is hard, so tier 2 drops it.
         hc.ssd_idle_mem = 0;
         hc.spillIdleEntries(s);
         try testing.expectEqual(@as(usize, 1), hc.entryCount());
-        try testing.expectEqual(before.evictions[0] + 1, cache_stats.process.snapshot().evictions[0]);
-        try testing.expectEqual(before.evicted_bytes[0] + a_bytes, cache_stats.process.snapshot().evicted_bytes[0]);
+        try testing.expectEqual(before.evictions[0] + 1, cache_stats.shared().process.snapshot().evictions[0]);
+        try testing.expectEqual(before.evicted_bytes[0] + a_bytes, cache_stats.shared().process.snapshot().evicted_bytes[0]);
         try testing.expectEqualSlices(u32, &tok_c, hc.entries.items[0].tokens);
     }
 
@@ -3103,7 +3103,7 @@ test "prefix_cache_commit: spillIdleEntries excludes vision entries from idle bu
 }
 
 test "prefix_cache_commit: commit declines step > 0 cache whose shared views were released" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);

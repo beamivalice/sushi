@@ -5,16 +5,18 @@
 //! so tiny, STQ-tiny, and release geometries share the exact same precompiled metallib functions.
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
-const sparse = @import("../sparse_select.zig");
+const shared_msl = @import("../kernels/shared_msl.zig");
+const msl = @import("msl.zig");
+const sparse = shared_msl.sparse;
 
-const step5_norm = @import("step5_norm.zig");
-const step5_rope = @import("step5_rope.zig");
-const step5_route = @import("step5_route.zig");
-const step5_index = @import("step5_index.zig");
-const step5_kv = @import("step5_kv.zig");
-const step5_attn = @import("step5_attn.zig");
-const step5_expert_mv = @import("step5_expert_mv.zig");
-const step5_vision = @import("step5_vision.zig");
+const step5_norm = msl.step5_norm;
+const step5_rope = msl.step5_rope;
+const step5_route = msl.step5_route;
+const step5_index = msl.step5_index;
+const step5_kv = msl.step5_kv;
+const step5_attn = msl.step5_attn;
+const step5_expert_mv = msl.step5_expert_mv;
+const step5_vision = msl.step5_vision;
 
 const KernelSpec = custom.KernelSpec;
 const Dtype = custom.Dtype;

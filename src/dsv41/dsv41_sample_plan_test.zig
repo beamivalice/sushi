@@ -5,6 +5,7 @@ const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
+const plan_host = @import("../tensor/plan/plan_host.zig");
 const contract = @import("../cooler_contract_test.zig");
 const sampler = @import("../sampler.zig");
 const scheduler = @import("../scheduler.zig");
@@ -252,7 +253,7 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
     }
 
     // Case 2: strictly ascending widths [2, 3, 4, ...] up to v_max.
-    const n_asc = plan.sample_arena.fillAscendingCuts(joined, v_max, &cases[n_cases].cuts);
+    const n_asc = plan_host.sample_arena.fillAscendingCuts(joined, v_max, &cases[n_cases].cuts);
     if (n_asc >= 2) {
         cases[n_cases].n = n_asc;
         n_cases += 1;
@@ -271,9 +272,11 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
         defer for (views[0..cs.n]) |v| if (v.ctx != null) {
             _ = mlx.mlx_array_free(v);
         };
+        const arch_sched = @import("../arch/sched.zig");
         const slots = try a.alloc(scheduler.Slot, cs.n);
         defer a.free(slots);
-        var batch: [max_slots]*scheduler.Slot = undefined;
+        var slot_views: [max_slots]arch_sched.SlotView = undefined;
+        var batch: [max_slots]*arch_sched.SlotView = undefined;
         var segs: [max_slots]dsv41_forward.Seg = undefined;
         var verify_idx: [max_slots]usize = undefined;
         var row_off: usize = 0;
@@ -290,7 +293,8 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
             else
                 .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .min_p = 0.05, .seed = 7, .suppress_mask = suppress, .draw_root = 200 + si };
             slots[si].legacy_gen = g;
-            batch[si] = &slots[si];
+            slot_views[si] = arch_sched.slotView(&slots[si], @intCast(si));
+            batch[si] = &slot_views[si];
             segs[si] = .{ .request = undefined, .ids = ids_buf[0..cut] };
             verify_idx[si] = si;
         }
@@ -369,8 +373,10 @@ test "dsv41 sample plan: batched verdict error before run.end cleans LazyVerdict
     defer for (&views) |v| if (v.ctx != null) {
         _ = mlx.mlx_array_free(v);
     };
+    const arch_sched = @import("../arch/sched.zig");
     var slots: [3]scheduler.Slot = undefined;
-    var batch: [3]*scheduler.Slot = undefined;
+    var slot_views: [3]arch_sched.SlotView = undefined;
+    var batch: [3]*arch_sched.SlotView = undefined;
     var segs: [3]dsv41_forward.Seg = undefined;
     const verify_idx = [_]usize{ 0, 1, 2 };
     const ids = [_]u32{ 1, 2 };
@@ -388,7 +394,8 @@ test "dsv41 sample plan: batched verdict error before run.end cleans LazyVerdict
             else => .{ .temperature = 0.8, .top_p = 0.95, .suppress_mask = suppress, .draw_root = 30 },
         };
         slots[si].legacy_gen = g;
-        batch[si] = &slots[si];
+        slot_views[si] = arch_sched.slotView(&slots[si], @intCast(si));
+        batch[si] = &slot_views[si];
         segs[si] = .{ .request = undefined, .ids = &ids };
     }
 

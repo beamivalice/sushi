@@ -3,6 +3,7 @@
 const std = @import("std");
 const trace = @import("plan_trace.zig");
 const expectError = @import("../../test_expect.zig").expectError;
+const shared_cell = @import("../../shared_cell.zig");
 
 pub const Site = u64;
 pub const Recorder = trace.Recorder;
@@ -15,12 +16,6 @@ pub const DryStage = probe.DryStage;
 pub const runDryPasses = probe.runDryPasses;
 pub const dryWarmEligible = probe.dryWarmEligible;
 pub const dryWarmEligibleNow = probe.dryWarmEligibleNow;
-pub const arena_host = @import("arena_host.zig");
-pub const dispatch = @import("dispatch.zig");
-pub const cliffs = @import("cliffs.zig");
-pub const fixed_ring = @import("fixed_ring.zig");
-pub const sample_arena = @import("sample_arena.zig");
-pub const encode_media = @import("encode_media.zig");
 
 pub const Error = error{ OutOfMemory, PlanNeedsLease, PlanEscape };
 
@@ -53,22 +48,28 @@ pub const Session = struct {
     driver: ?*Driver = null,
 };
 
-/// The inference thread's session. The engine sets it when a recording or planned execution begins.
-pub var session: Session = .{};
+/// The inference thread's session, shared across compile units (`host.o` owns storage).
+pub const session_cell = shared_cell.Shared(Session, "plan_api_session", .{});
+
+pub inline fn current() *Session {
+    return session_cell.get();
+}
 
 /// True while recording (dry or real).
 pub fn recording() bool {
-    return session.mode == .real or session.mode == .dry;
+    const m = session_cell.get().mode;
+    return m == .real or m == .dry;
 }
 
 /// True under any planned mode (recording or arena region execution).
 pub fn planned() bool {
-    return session.mode != .off;
+    return session_cell.get().mode != .off;
 }
 
 /// True while executing on `core`'s first-fit arena region (`.narrow` or `.wide`).
 pub fn arenaActive() bool {
-    return session.mode == .narrow or session.mode == .wide;
+    const m = session_cell.get().mode;
+    return m == .narrow or m == .wide;
 }
 
 /// Decision for writing into a persistent fixed-ring owner slot (`fixed_ring.writeFixed` / `storeFixed` /
@@ -100,15 +101,16 @@ pub fn fixedRingAllowsNull(pool_open: bool, arena_active: bool, refuse_when_held
 
 /// A structure branch that data decides: `real` during serving/wide/real-record, and the driver's value in dry probes.
 pub fn choose(comptime src: std.builtin.SourceLocation, comptime T: type, real: T) T {
-    if (session.mode != .dry) return real;
+    const sess = session_cell.get();
+    if (sess.mode != .dry) return real;
     const site = comptime siteOf(src);
-    const driver = session.driver.?;
+    const driver = sess.driver.?;
     return if (T == bool) driver.pick(site, 2) == 1 else (comptime std.enums.values(T))[driver.pick(site, std.enums.values(T).len)];
 }
 
 /// Upper bound hint for dry probes: returns `max` in dry mode and `real` everywhere else.
 pub fn bound(real: usize, max: usize) usize {
-    return if (session.mode == .dry) max else real;
+    return if (session_cell.get().mode == .dry) max else real;
 }
 
 /// Drives dry probe passes so every reachable `choose` value is explored.
@@ -175,7 +177,7 @@ pub const Driver = struct {
 test "outside an execution choose and bound are identity" {
     const t = std.testing;
     const Route = enum { cache, pool_union, spill };
-    try t.expectEqual(Mode.off, session.mode);
+    try t.expectEqual(Mode.off, current().mode);
     try t.expect(!arenaActive());
     try t.expectEqual(Route.pool_union, choose(@src(), Route, .pool_union));
     try t.expectEqual(@as(usize, 900), bound(900, 16));
@@ -183,10 +185,10 @@ test "outside an execution choose and bound are identity" {
 
 test "dry mode returns bound max while real and arena modes return real size" {
     const t = std.testing;
-    session = .{ .mode = .dry };
-    defer session = .{};
+    current().* = .{ .mode = .dry };
+    defer current().* = .{};
     try t.expectEqual(@as(usize, 48), bound(3, 48));
-    session = .{ .mode = .narrow };
+    current().* = .{ .mode = .narrow };
     try t.expect(arenaActive());
     try t.expectEqual(@as(usize, 3), bound(3, 48));
     try t.expectEqual(@as(usize, 49), bound(49, 48));
@@ -198,8 +200,8 @@ test "the driver explores every reachable arm across nested choices" {
     const B = enum { cache, pool_union, spill };
     var driver: Driver = .{ .gpa = t.allocator };
     defer driver.deinit();
-    session = .{ .mode = .dry, .driver = &driver };
-    defer session = .{};
+    current().* = .{ .mode = .dry, .driver = &driver };
+    defer current().* = .{};
     var seen: std.AutoHashMapUnmanaged([3]u8, void) = .empty;
     defer seen.deinit(t.allocator);
     var passes: usize = 0;

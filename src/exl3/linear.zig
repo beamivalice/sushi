@@ -3,6 +3,7 @@
 //! dispatches, each weight decoded once for every row); wider chunks the sorted GEMM over a window table built on the
 //! host from the known row order, so no GPU drain.
 const std = @import("std");
+const exl3_call = @import("call.zig");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const device = @import("sushi_device");
@@ -28,21 +29,25 @@ pub const Opts = struct {
 };
 
 /// `x` [rows, in] through the one-bank projection `p` (trellis [1, in/16, out/16, n]): [rows, out] in x's dtype.
-pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode) !mlx.mlx_array {
+pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linear", .{s, x, p, dec});
     return linearWith(s, x, p, dec, .{});
 }
 
-pub fn linearWith(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) !mlx.mlx_array {
+pub fn linearWith(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearWith", .{s, x, p, dec, opts});
     const rows: usize = @intCast(mlx.getShape(x)[0]);
     return run(s, x, p, dec, 1, rows, opts);
 }
 
 /// `x` [G, rows, in] through the G-bank projection `p` (bank g serves x[g]): [G, rows, out] in x's dtype.
-pub fn linearGrouped(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode) !mlx.mlx_array {
+pub fn linearGrouped(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearGrouped", .{s, x, p, dec});
     return linearGroupedWith(s, x, p, dec, .{});
 }
 
-pub fn linearGroupedWith(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) !mlx.mlx_array {
+pub fn linearGroupedWith(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearGroupedWith", .{s, x, p, dec, opts});
     const sh = mlx.getShape(x);
     if (sh.len != 3) return error.BadExl3Shape;
     var flat = mlx.mlx_array_new();
@@ -61,7 +66,8 @@ pub fn linearGroupedWith(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
 /// partials where it reads its input. Null, with nothing made, when the two are not launches this serves: a row count
 /// past one multi-row launch, an `a` whose launch has no finish, a forced arm. With `expand` the result is `b`'s rows
 /// expanded into it (`linearExpanded`), or null where `b`'s finish cannot.
-pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Proj, dec_a: exl3.Decode, dec_b: exl3.Decode, opts: Opts, expand: ?project_rows.Expand) !?mlx.mlx_array {
+pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Proj, dec_a: exl3.Decode, dec_b: exl3.Decode, opts: Opts, expand: ?project_rows.Expand) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearPair", .{s, x, a, b, dec_a, dec_b, opts, expand});
     if (force_arm != null or dec_b.codebook == .pair1) return null;
     const xs = mlx.getShape(x);
     const ta = mlx.getShape(a.trellis);
@@ -109,7 +115,8 @@ pub const Parts = struct { part: mlx.mlx_array, nsplit: c_int, out: c_int };
 /// reader that finishes them as `rows_finish_thru` does: the parts summed in order, H128, `psc · svh`, the bf16
 /// rounding. The caller frees `part`. Null, with nothing made, where the launch folds its finish or does not serve the
 /// rows (a forced arm, rows past one multi-row launch, a bank of another shape).
-pub fn linearParts(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) !?Parts {
+pub fn linearParts(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) anyerror!?Parts {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearParts", .{s, x, p, dec, opts});
     if (p.columns != null or force_arm != null or !opts.rows.thru_bf16 or dec.codebook == .pair1) return null;
     const xs = mlx.getShape(x);
     const t = mlx.getShape(p.trellis);
@@ -143,7 +150,8 @@ fn countedLaunch(x: mlx.mlx_array, p: root.Proj, opts: Opts) !?struct { l: proje
 /// `linearParts`' launch finishing its own partials where the stream has a counter page (`project_rows.launchRowsCounted`):
 /// the rows `[rows, out]` that `linearWith` through bf16 gives (f32; bf16 when `c` is `stored`; rms-normed when
 /// `normed`), one dispatch. Null, with nothing launched, where `linearParts` is null or the stream has no page.
-pub fn linearCounted(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, c: project_rows.Counted) !?mlx.mlx_array {
+pub fn linearCounted(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, c: project_rows.Counted) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearCounted", .{s, x, p, dec, opts, c});
     if (dec.codebook == .pair1) return null;
     const k = (try countedLaunch(x, p, opts)) orelse return null;
     try dec.requireTable();
@@ -155,7 +163,8 @@ pub fn linearCounted(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl
 /// `silu(linearWith(x, gate)) · linearWith(x, up)` through bf16 of f32 rows `x` [rows, in], two banks of one shape, in
 /// one counted launch (`project_rows.launchRowsPair`): `[rows, out]` f32, the bytes of the two launches, their finishes
 /// and an f32 SwiGLU as MLX's Sigmoid and Multiply give it. Null, with nothing launched, where no counted launch serves.
-pub fn linearPairCounted(s: mlx.mlx_stream, x: mlx.mlx_array, gate: root.Proj, up: root.Proj, dec: exl3.Decode, opts: Opts) !?mlx.mlx_array {
+pub fn linearPairCounted(s: mlx.mlx_stream, x: mlx.mlx_array, gate: root.Proj, up: root.Proj, dec: exl3.Decode, opts: Opts) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearPairCounted", .{s, x, gate, up, dec, opts});
     if (dec.codebook == .pair1) return null;
     const k = (try countedLaunch(x, gate, opts)) orelse return null;
     if (!std.mem.eql(c_int, mlx.getShape(gate.trellis), mlx.getShape(up.trellis))) return null;
@@ -181,7 +190,8 @@ fn denseI8FastServesOpts(s: mlx.mlx_stream, rows: usize, in_dim: c_int, out_dim:
 /// `linearGroupedWith` whose result leaves as `[rows, G * out]`, bank g's columns from `g * out`: what a transpose and
 /// a reshape of it give, without their copy, because the launch's finish writes the rows that way. Null, with nothing
 /// made, where no such finish serves: a row count past one multi-row launch, a launch that folds its finish, a forced arm.
-pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) !?mlx.mlx_array {
+pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearGroupedRows", .{s, x, p, dec, opts});
     if (force_arm != null) return null;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(p.trellis);
@@ -245,7 +255,8 @@ pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
 /// `fma(post[i], y, sum over j of fma(comb[j][i], x[j], acc))` in x's dtype, y rounded to it first. The launch's finish
 /// does it, so the expand costs no dispatch. Null, with nothing made, where no such finish serves: a row count past
 /// one multi-row launch, a launch that folds its finish, a forced arm, streams of another dtype or shape.
-pub fn linearExpanded(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, expand: project_rows.Expand) !?mlx.mlx_array {
+pub fn linearExpanded(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, expand: project_rows.Expand) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearExpanded", .{s, x, p, dec, opts, expand});
     if (force_arm != null) return null;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(p.trellis);
@@ -285,7 +296,8 @@ pub fn linearExpanded(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: ex
 /// Projects `x` `[rows, in]` (`17..32` rows) through two independent one-bank STQ linears `(a, b)` sharing `dec`,
 /// deduplicating `prepareIndexedI8(x)` into one `sushi_exl3_token_pair_unsorted_i8` dispatch.
 /// Returns null, with nothing launched, when the row-32 INT8 pair path does not serve `(a, b)`.
-pub fn linearPairSharedI8(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Proj, dec_a: exl3.Decode, dec_b: exl3.Decode, opts: Opts) !?[2]mlx.mlx_array {
+pub fn linearPairSharedI8(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Proj, dec_a: exl3.Decode, dec_b: exl3.Decode, opts: Opts) anyerror!?[2]mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearPairSharedI8", .{s, x, a, b, dec_a, dec_b, opts});
     if (force_arm != null or !std.meta.eql(dec_a, dec_b)) return null;
     const xs = mlx.getShape(x);
     if (xs.len != 2) return null;
@@ -330,7 +342,8 @@ pub const Geo = struct {
     /// `trellis` is `[1, in/16, out/16, n]`; `bounds` are the segment bounds of a stacked bank. `mode.exact` picks the
     /// arm a row count runs on, so the geo serves only launches of that `exact` (`linearGeo` declines the others). A
     /// weight the multi-row kernels do not take gets an empty geo.
-    pub fn init(trellis: mlx.mlx_array, bounds: ?[3]c_int, mode: project_rows.Mode) !Geo {
+    pub fn init(trellis: mlx.mlx_array, bounds: ?[3]c_int, mode: project_rows.Mode) anyerror!Geo {
+        if (comptime exl3_call.remote) return exl3_call.call("linear_Geo_init", .{trellis, bounds, mode});
         var geo: Geo = .{ .in = 0, .out = 0, .n = 0 };
         const ts = mlx.getShape(trellis);
         if (ts.len == 4) geo.key = .{ .shape = ts[0..4].*, .dtype = mlx.mlx_array_dtype(trellis), .bounds = bounds, .nax = kernels.gemmNaxOn(), .exact = mode.exact, .smat_force = project_rows.smat_force };
@@ -357,7 +370,8 @@ pub const Geo = struct {
 
     /// The geo of a bank of `trellis`'s shape, made on first ask and kept for the process beside the configs it pins
     /// (banks of one shape share it), so a `Linear` holds a pointer. Not locked: ask on the MLX-owning thread.
-    pub fn get(trellis: mlx.mlx_array, bounds: ?[3]c_int, mode: project_rows.Mode) !*const Geo {
+    pub fn get(trellis: mlx.mlx_array, bounds: ?[3]c_int, mode: project_rows.Mode) anyerror!*const Geo {
+        if (comptime exl3_call.remote) return exl3_call.call("linear_Geo_get", .{trellis, bounds, mode});
         const ts = mlx.getShape(trellis);
         if (ts.len != 4) return &empty_geo;
         const key: Key = .{ .shape = ts[0..4].*, .dtype = mlx.mlx_array_dtype(trellis), .bounds = bounds, .nax = kernels.gemmNaxOn(), .exact = mode.exact, .smat_force = project_rows.smat_force };
@@ -386,7 +400,8 @@ const empty_geo: Geo = .{ .in = 0, .out = 0, .n = 0 };
 /// `x` [rows, in] in bf16 through the one-bank projection `p` whose `geo` holds the launch, or null when it does not:
 /// the rows past the multi-row arm, a `force_arm` seam, a weight `geo` is empty for, a NAX launch after the NAX latch
 /// set (the shape-reading path then picks the SIMD arm). [rows, out] otherwise, as `linearWith`.
-pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj, geo: *const Geo, dec: exl3.Decode, opts: Opts) !?mlx.mlx_array {
+pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj, geo: *const Geo, dec: exl3.Decode, opts: Opts) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearGeo", .{s, x, rows, p, geo, dec, opts});
     if (p.columns != null or force_arm != null or opts.rows.thru_bf16 or opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows)) return null;
     const r = geo.row(rows) orelse return null;
     if (r.g.nax and !kernels.gemmNaxOn()) return null;
@@ -409,11 +424,13 @@ pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj,
 /// `x` [rows, in] (rows <= `project_rows.rowsMax(opts.rows)`) through every linear of `sh` in one multi-row launch: `outs[s]` is
 /// linear s's [rows, width] in x's dtype (the caller frees each). A row holds the bar of its own linear's launch; the
 /// sum order may differ from it, since the launch splits k for the stacked width.
-pub fn linearShared(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array) !void {
+pub fn linearShared(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array) anyerror!void {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearShared", .{s, x, sh, dec, outs});
     return linearSharedWith(s, x, sh, dec, outs, .{});
 }
 
-pub fn linearSharedWith(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array, opts: Opts) !void {
+pub fn linearSharedWith(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array, opts: Opts) anyerror!void {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearSharedWith", .{s, x, sh, dec, outs, opts});
     try dec.requireTable();
     if (outs.len != sh.count) return error.BadExl3Shape;
     const rows: c_int = mlx.getShape(x)[0];
@@ -434,7 +451,8 @@ pub fn linearSharedWith(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: ex
 }
 
 /// `linearSharedWith` for bf16 `x` [rows, in] whose `sh.geo` holds the launch; false, with nothing made, when it does not.
-pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array, opts: Opts) !bool {
+pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array, opts: Opts) anyerror!bool {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearSharedGeo", .{s, x, rows, sh, dec, outs, opts});
     const geo = sh.geo orelse return false;
     if (force_arm != null or opts.rows.thru_bf16 or opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows)) return false;
     const r = geo.row(rows) orelse return false;
@@ -465,7 +483,8 @@ pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Sha
 
 /// `linearSharedWith` whose first linear's output leaves as `mlx_fast_rms_norm(it, norm.w, eps)`: the same bytes, the
 /// finish and the norm in one dispatch. False, with nothing made, when the launch is not one this serves.
-pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array, opts: Opts, norm: project_rows.Norm) !bool {
+pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array, opts: Opts, norm: project_rows.Norm) anyerror!bool {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearSharedNormed", .{s, x, sh, dec, outs, opts, norm});
     if (outs.len != sh.count) return error.BadExl3Shape;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(sh.p.trellis);
@@ -538,7 +557,8 @@ fn prepareNormedRing(x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts,
 
 /// `linearSharedNormed` for a 2-segment `[q_lora, kv_row]` attention input that writes normed `q_lora` `[rows, norm.cols]`
 /// and the updated KV ring `[cap, kv_dim]` in one finish dispatch, eliminating `ropeKvRing`.
-pub fn linearSharedNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts, norm: project_rows.Norm, kr: project_rows.KvRing) !?project_rows.NormedRingOut {
+pub fn linearSharedNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts, norm: project_rows.Norm, kr: project_rows.KvRing) anyerror!?project_rows.NormedRingOut {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearSharedNormedRing", .{s, x, sh, dec, opts, norm, kr});
     const plan = try prepareNormedRing(x, sh, dec, opts, norm, kr) orelse return null;
     const eff = dec.effectiveForRate(.{ .n = plan.l.n });
     return try project_rows.launchRowsNormedRing(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, plan.l, plan.g, try project_rows.rowsKernelFor(plan.g, eff), plan.bounds, plan.pin, norm, kr);
@@ -546,7 +566,8 @@ pub fn linearSharedNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, d
 
 /// `linearWith` for a one-bank query projection whose `rp.hd`-channel heads leave tail-rotated by `rp.rd` in-register,
 /// returning null when the launch does not serve it.
-pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, rp: project_rows.Rope) !?mlx.mlx_array {
+pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, rp: project_rows.Rope) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_linearRope", .{s, x, p, dec, opts, rp});
     if (force_arm != null) return null;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(p.trellis);
@@ -615,6 +636,14 @@ fn splitShared(s: mlx.mlx_stream, flat: mlx.mlx_array, rows: c_int, sh: Shared, 
 }
 
 pub var force_arm: ?Arm = null;
+pub fn setForceArm(v: ?Arm) void {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_setForceArm", .{v});
+    force_arm = v;
+}
+pub fn isForceArmSet() bool {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_isForceArmSet", .{});
+    return force_arm != null;
+}
 
 pub const TrellisSliceBounds = struct {
     reshape_in: ?[4]c_int = null,
@@ -758,6 +787,7 @@ var gemm_cache: [2]GemmRing = .{ .{}, .{} };
 
 /// Frees the inputs side `side` cached (`host_side.of`): a host whose engine no model holds any more gives them back.
 pub fn dropGemmInputs(side: u1) void {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_dropGemmInputs", .{side});
     const ring = &gemm_cache[side];
     for (&ring.entries) |*e| {
         if (e.*) |old| for ([_]mlx.mlx_array{ old.inputs.slots, old.inputs.tab.starts, old.inputs.tab.nlives }) |a| {
@@ -782,13 +812,15 @@ pub const GemmScope = struct {
     };
 
     pub fn begin() error{GemmScopeOpen}!GemmScope {
+        if (comptime exl3_call.remote) return exl3_call.call("linear_GemmScope_begin", .{});
         if (gemm_scope != null) return error.GemmScopeOpen;
         gemm_scope = .empty;
         project_rows.beginRow32Scope();
         return .{};
     }
 
-    pub fn end(_: GemmScope) void {
+    pub fn end(self: GemmScope) void {
+        if (comptime exl3_call.remote) return exl3_call.call("linear_GemmScope_end", .{self});
         project_rows.endRow32Scope();
         var list = gemm_scope.?;
         for (list.items) |e| for ([_]mlx.mlx_array{ e.inputs.slots, e.inputs.tab.starts, e.inputs.tab.nlives }) |a| {
@@ -800,6 +832,7 @@ pub const GemmScope = struct {
 
     /// Detaches any open scope while a forward is suspended so a hosted execution can open its own scope cleanly.
     pub fn suspendScope() Saved {
+        if (comptime exl3_call.remote) return exl3_call.call("linear_GemmScope_suspendScope", .{});
         const saved = gemm_scope;
         gemm_scope = null;
         return .{ .gemm = saved, .row32 = project_rows.suspendRow32Scope() };
@@ -807,6 +840,7 @@ pub const GemmScope = struct {
 
     /// Restores the suspended forward's scope once the hosted execution has ended.
     pub fn resumeScope(saved: Saved) void {
+        if (comptime exl3_call.remote) return exl3_call.call("linear_GemmScope_resumeScope", .{saved});
         std.debug.assert(gemm_scope == null);
         gemm_scope = saved.gemm;
         project_rows.resumeRow32Scope(saved.row32);
@@ -816,7 +850,8 @@ pub const GemmScope = struct {
 /// The inputs depend on `(groups, rows, win)` alone, and a prefill chunk's trellis linears all share them, so they are
 /// built and uploaded once. The handles are the cache's (or the open `GemmScope`'s): valid until a later call evicts them
 /// or the scope ends, never freed by the caller.
-pub fn gemmInputs(groups: usize, rows: usize, win: c_int) !GemmInputs {
+pub fn gemmInputs(groups: usize, rows: usize, win: c_int) anyerror!GemmInputs {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_gemmInputs", .{groups, rows, win});
     const key = GemmKey{ .groups = groups, .rows = rows, .win = win };
     if (gemm_scope) |*list| {
         for (list.items) |e| if (std.meta.eql(e.key, key)) return e.inputs;
@@ -851,7 +886,8 @@ fn buildGemmInputs(groups: usize, rows: usize, win: c_int) !GemmInputs {
 }
 
 /// Windows of at most `win` rows that never straddle two banks.
-pub fn windowTable(groups: usize, rows: usize, win: c_int) !kernels.WindowTable {
+pub fn windowTable(groups: usize, rows: usize, win: c_int) anyerror!kernels.WindowTable {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_windowTable", .{groups, rows, win});
     const w: usize = @intCast(win);
     const per = (rows + w - 1) / w;
     const alloc = std.heap.page_allocator;
@@ -919,7 +955,8 @@ fn stripWorker(words: []const u16, suh: []const u16, sv_f32: []const f32, out: u
     runStrip(words, suh, sv_f32, out, n, dec, dst, b_start, b_end);
 }
 
-pub fn decodeDense(alloc: std.mem.Allocator, words: []const u16, suh: []const u16, svh: []const u16, in: usize, out: usize, n: u32, dec: exl3.Decode, dst: []f32) !void {
+pub fn decodeDense(alloc: std.mem.Allocator, words: []const u16, suh: []const u16, svh: []const u16, in: usize, out: usize, n: u32, dec: exl3.Decode, dst: []f32) anyerror!void {
+    if (comptime exl3_call.remote) return exl3_call.call("linear_decodeDense", .{alloc, words, suh, svh, in, out, n, dec, dst});
     if (dst.len != in * out or words.len != (in / 16) * (out / 16) * n) return error.BadExl3Shape;
     const sv_f32 = try alloc.alloc(f32, out);
     defer alloc.free(sv_f32);

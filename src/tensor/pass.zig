@@ -12,6 +12,7 @@ const io_util = @import("../io_util.zig");
 const fill_marks = @import("../fill_marks.zig");
 const timeline = @import("../timeline_trace.zig");
 const log = @import("../log.zig");
+const err_name = @import("../err_name.zig");
 const storage = @import("storage.zig");
 
 const Error = storage.Error;
@@ -77,12 +78,20 @@ pub const RdmaSync = struct {
     stage_ptr: ?[*]u8 = null,
     stage_slots: u32 = 0,
     stage_slot_bytes: usize = 0,
-    wait_fn: *const fn (ctx: *anyopaque, seq: u64) Error!void,
+    wait_fn: *const fn (ctx: *anyopaque, seq: u64) err_name.Result(void),
     /// Optional hook invoked by `discardOpenPass` and failed-pass `waitFor` before advancing
     /// completion fences when an open or earlier pass fails with queued RDMA jobs, so the RDMA
     /// worker aborts them instead of transmitting stale or unproduced bytes.
     discard_fn: ?*const fn (ctx: *anyopaque, up_to_seq: u64) void = null,
     ctx: *anyopaque,
+
+    pub fn wait(self: RdmaSync, seq: u64) Error!void {
+        return self.wait_fn(self.ctx, seq).unwrapExact(Error);
+    }
+
+    comptime {
+        err_name.assertNoRawErrors(RdmaSync);
+    }
 
     pub const max_stage_slots: usize = 16;
 
@@ -1462,7 +1471,7 @@ pub const Scheduler = struct {
     }
 
     fn flushPassForRdma(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: *const Tensor, rdma_sig: u64) Error!metal.Pass {
-        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
+        if (fill_marks.liveCount() != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
         var open_pass = open;
         const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
@@ -1480,7 +1489,7 @@ pub const Scheduler = struct {
     }
 
     pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: u64, ext_sig: ?metal.EventPoint) Error!void {
-        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
+        if (fill_marks.liveCount() != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
         const was_committing = self.committing_open;
         defer if (!was_committing and self.deferred_take_back) {
             self.deferred_take_back = false;
@@ -1606,7 +1615,7 @@ pub const Scheduler = struct {
         }
 
         self.pass = null;
-        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open_pass, env.refused_fill, env.rdma_cfg, env.ext_abort);
+        if (fill_marks.liveCount() != 0) try self.refuseFillingReads(open_pass, env.refused_fill, env.rdma_cfg, env.ext_abort);
         errdefer self.discardOpenPassInner(open_pass, env.rdma_cfg, env.ext_abort);
 
         const mid_fence = try self.acquireFence(env.dev);
@@ -1804,7 +1813,7 @@ pub const Scheduler = struct {
 
     pub fn syncState(self: *Scheduler, env: ExecEnv) Error!void {
         try self.waitFor(self.seq, env);
-        if (self.rdma.rdma_seq_submitted > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, self.rdma.rdma_seq_submitted);
+        if (self.rdma.rdma_seq_submitted > 0) if (env.rdma_cfg) |rs| try rs.wait(self.rdma.rdma_seq_submitted);
         self.drainRetired(env);
     }
 
@@ -1907,7 +1916,7 @@ pub const Scheduler = struct {
             }
             for (self.flying.items) |f| f.cmd.waitDone();
             if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > 0) {
-                rs.wait_fn(rs.ctx, self.rdma.rdma_seq_submitted) catch {};
+                rs.wait(self.rdma.rdma_seq_submitted) catch {};
             };
         }
         // A pass that failed may have stopped a counted launch part way: its counters start again from zero,
@@ -1985,7 +1994,7 @@ pub const Scheduler = struct {
             try self.commitPass(open, env);
             env.stats.handovers += 1;
         }
-        try rs.wait_fn(rs.ctx, rseq);
+        try rs.wait(rseq);
     }
 
     /// `t`'s bytes for the host to read once the pass that last wrote them has run: a queued pass that only reads them
@@ -2977,9 +2986,10 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.discard_calls += 1;
         }
-        fn wait(raw: *anyopaque, _: u64) Error!void {
+        fn wait(raw: *anyopaque, _: u64) err_name.Result(void) {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.wait_calls += 1;
+            return .of({});
         }
     };
     var ctx: Ctx = .{};
@@ -3072,7 +3082,9 @@ test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHos
     var dummy_gpu: std.atomic.Value(u32) = .init(0);
     var dummy_rdma: std.atomic.Value(u32) = .init(0);
     const noopWait = struct {
-        fn f(_: *anyopaque, _: u64) Error!void {}
+        fn f(_: *anyopaque, _: u64) err_name.Result(void) {
+            return .of({});
+        }
     }.f;
     var dummy_ctx: u8 = 0;
 

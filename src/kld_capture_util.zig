@@ -99,10 +99,25 @@ pub fn inputsSha(prompts: []const fixture.Prompt, inputs: []const []u32) [64]u8 
     return std.fmt.bytesToHex(h.finalResult(), .lower);
 }
 
+fn fileSha256Hex(io: std.Io, path: []const u8) ![64]u8 {
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    var rbuf: [64 * 1024]u8 = undefined;
+    var fr = f.reader(io, &rbuf);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = try fr.interface.readSliceShort(&chunk);
+        if (n == 0) break;
+        h.update(chunk[0..n]);
+    }
+    return std.fmt.bytesToHex(h.finalResult(), .lower);
+}
+
 pub fn engineSha(a: std.mem.Allocator, io: std.Io) ![64]u8 {
     const path = try std.process.executablePathAlloc(io, a);
     defer a.free(path);
-    return @import("update.zig").fileSha256Hex(io, path);
+    return fileSha256Hex(io, path);
 }
 
 pub fn fsyncPath(path: []const u8) !void {
@@ -361,10 +376,9 @@ test "kld capture mode: head_rows is on by default, explicit opt-outs disable it
         try t.expect(!envOptInValue(v));
     }
 
-    // Test fromEnvAndOpts across all three arch env-var pairs.
+    // Test fromEnvAndOpts across both arch env-var pairs.
     const pairs = [_]struct { head: [*:0]const u8, lean: [*:0]const u8 }{
         .{ .head = "SUSHI_DSV41_HEAD_ROWS", .lean = "SUSHI_DSV41_CAPTURE_LEAN" },
-        .{ .head = "SUSHI_HY4_HEAD_ROWS", .lean = "SUSHI_HY4_CAPTURE_LEAN" },
         .{ .head = "SUSHI_STEP5_HEAD_ROWS", .lean = "SUSHI_STEP5_CAPTURE_LEAN" },
     };
     const a = t.allocator;
@@ -421,7 +435,6 @@ test "kld capture mode: head_rows is on by default, explicit opt-outs disable it
     }
 
     // CLI --no-head-rows parsing and refusal rules.
-    const cli_error = @import("cli_error.zig");
     const cap_default = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--layer-major", "--tokens", "1" });
     try t.expect(!cap_default.no_head_rows);
     const cap_opt_out = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--layer-major", "--tokens", "1", "--no-head-rows" });
@@ -429,7 +442,6 @@ test "kld capture mode: head_rows is on by default, explicit opt-outs disable it
     try expectError(error.LayerMajorFlagWithoutLayerMajor, kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--no-head-rows" }));
     try expectError(error.ConflictingFlags, kld.parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--layer-major", "--no-head-rows" }));
     try t.expect(std.mem.indexOf(u8, kld.USAGE, "--no-head-rows") != null);
-    try t.expect(std.mem.indexOf(u8, cli_error.describe(error.LayerMajorFlagWithoutLayerMajor), "--no-head-rows") != null);
 }
 
 test "kld layer-major CalibFiles: default opens head-in.f32, opt-out omits it, lean opens only head-in.f32" {

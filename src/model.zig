@@ -1,10 +1,11 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const expert_quant = @import("expert_quant.zig");
 const pack_revision_mod = @import("pack_stamp.zig");
-const sushi_exl3 = @import("sushi_exl3");
-const expert_exl3 = sushi_exl3.format;
+const exl3_spec = @import("sushi_exl3_spec");
+const expert_exl3 = exl3_spec;
 const tokenizer_mod = @import("text/tokenizer.zig");
 const kv_quant_mod = @import("kv_quant.zig");
 const engram_store = @import("engram_store.zig");
@@ -14,9 +15,22 @@ const effort_mod = @import("effort.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const loop_spec = @import("loop_spec.zig");
 const arch_config = @import("arch/config.zig");
-const registry = @import("arch/registry.zig");
+const arch_handles = @import("arch/handles.zig");
+const arch_meta = @import("arch/meta.zig");
 
-pub var qwen_gdn_f32: bool = true;
+pub const SharedState = struct {
+    qwen_gdn_f32: bool = true,
+    drop_expert: u16 = 0,
+    ssd_prefetch: ?u8 = null,
+    engram_flags: flag_value.TableCacheFlags = .{},
+    import_min_bytes: usize = 1 << 20,
+    owned_bytes: std.atomic.Value(u64) = .init(0),
+    refused_imports: std.atomic.Value(u64) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "model_globals", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// The `--qwen-gdn` value: `32` stores the state f32, `16` bf16; anything else is a usage error the
 /// caller reports by name.
@@ -26,18 +40,7 @@ pub fn parseQwenGdn(value: []const u8) ?bool {
     return null;
 }
 
-/// `--drop-expert`: routed experts a layer left unloaded by usage (0 = off). A launch decision like `--qwen-gdn`:
-/// `parseConfig` copies it into every load's config.
-pub var drop_expert: u16 = 0;
-
-/// `--ssd-prefetch`: the percent of the SSD's read rate the expert prefetch may spend; null = not given.
-pub var ssd_prefetch: ?u8 = null;
-pub var engram_flags: flag_value.TableCacheFlags = .{};
-
 pub const default_ssd_prefetch: u8 = 0;
-
-/// The archs whose Sushi Cooler opt-out flag was given (`arch_config.CoolerOptOut.flag`).
-pub var cooler_off: std.EnumSet(arch_config.Tag) = .empty;
 
 /// The `--ssd-prefetch` value: an integer 0..100, else null.
 pub fn parseSsdPrefetch(value: []const u8) ?u8 {
@@ -59,10 +62,6 @@ pub const ConcurrencySource = enum { flag, model_key, server_key, default };
 /// the mlx quantized ops. Tag names match the mlx-c mode strings exactly.
 /// Upper bound on a vision tower's per-layer type table.
 pub const MAX_VISION_LAYERS = 64;
-
-/// A MiMo-ViT block's attention: all patches, or a band over the image's
-/// patches in row-major or column-major merge-unit order.
-pub const MimoVitAttn = enum { full, row, col };
 
 pub const QuantMode = enum {
     affine,
@@ -94,15 +93,6 @@ pub const ServeDefaults = struct {
     max_tokens: u32 = 0,
     /// Takes its `--ssd-budget-gb` from the Mac's RAM tier.
     ram_budget: bool = false,
-};
-
-/// DFlash2 request terms (GLM, Qwen3.8-Flash-Next), stamped from the selected
-/// assistant's config before load. Its stored weights are in the resident load bill.
-pub const DFlashLoad = struct {
-    loaded: bool = false,
-    window_bytes: u64 = 0,
-    load_transient_bytes: u64 = 0,
-    capture_bytes_per_token: u64 = 0,
 };
 
 /// Per-model settings from `model-settings.json`, set at the load construction
@@ -146,8 +136,6 @@ pub const LoadOverrides = struct {
     ssd_prefetch: ?u8 = null,
     engram_cache_rows: ?flag_value.EngramRows = null,
     engram_resident_scales: ?bool = null,
-    /// model-settings.json arch Cooler setting (`ds41_cooler`, `qwen_cooler`, ...); the flag wins (`coolerChoice`).
-    cooler: ?bool = null,
     /// Per-model `loop` setting from `model-settings.json` (`null` = unset/default off, `true` = enable baked `<model-dir>/loop/`, `false` = force off).
     loop: ?bool = null,
     /// Per-model `loop_depth` (`1..loop_spec.max_depth`); null = export's trained passes.
@@ -229,16 +217,8 @@ pub const LoopConfig = struct {
     }
 };
 
-/// Sushi Cooler side policy and lifecycle state: launch opt-out flag, stray setting
-/// warning carrier, stamped side ask, and test-only side selector. The per-model
-/// `model-settings.json` Cooler setting lives in `LoadOverrides.cooler`.
+/// Sushi Cooler side policy: test-only side selector (temporary Wave 1B compatibility for Wave 1C MLX tests).
 pub const CoolerPolicy = struct {
-    /// Launch opt-out flag as given (false = off, null = not given); the flag wins (`coolerChoice`).
-    flag: ?bool = null,
-    /// A Cooler setting of another arch the model's settings carry, which its load names as ignored.
-    setting_stray: ?[]const u8 = null,
-    /// Who kept a Sushi Cooler load on MLX, stamped from `coolerChoice` (`cooler_side.stamp`).
-    ask: arch_config.CoolerAsk = .none,
     /// A test names the side its load runs on, before the load; a served load never sets it.
     for_test: ?bool = null,
 };
@@ -392,7 +372,7 @@ pub const ModelConfig = struct {
     trunk_quant_rate: ?expert_exl3.Rate = null,
     /// Optional routed-expert quantization spec for the MTP head when its banks differ from `expert_quant`
     /// (e.g. a K=4 `spec1` MTP head beside K=2.5 `pair1` trunk experts); null inherits `expert_quant`.
-    mtp_expert_quant: ?sushi_exl3.Spec = null,
+    mtp_expert_quant: ?exl3_spec.Spec = null,
     expert_source_dir: ?[]u8 = null,
     /// `SUSHI_NGRAM_BF16_DIR`: serve the PLE n-gram table from the ORIGINAL bf16
     /// shards in this HF checkpoint dir instead of the pack's quantized `ngram_table.bin`
@@ -497,11 +477,8 @@ pub const ModelConfig = struct {
     swiglu_limit: f32 = 10,
     mtp_layers: u32 = 0,
     fp8_block128_trunk: bool = false,
-    /// deepseek_v41's own geometry, parsed once from config.json.
-    dsv41: ?arch_config.OwnConfig("dsv41") = null,
-    hy4flash: ?arch_config.OwnConfig("hy4flash") = null,
-    step5: ?arch_config.OwnConfig("step5") = null,
-    mistral5: ?arch_config.OwnConfig("mistral5") = null,
+    /// Type-erased per-arch own geometry config, parsed once from config.json.
+    own_cfg: arch_handles.OwnConfigBox = .{},
     serve_defaults: ServeDefaults = .{},
 
     // Multi-head Latent Attention (GLM's full-attention layers,
@@ -665,10 +642,6 @@ pub const ModelConfig = struct {
     // thinking preference; an explicit request value still outranks it.
     gen_enable_thinking: ?bool = null,
 
-    /// DFlash2 request terms (GLM, Qwen3.8-Flash-Next), stamped from the selected
-    /// assistant's config before load. Its stored weights are in the resident load bill.
-    dflash: DFlashLoad = .{},
-
     /// Per-model prefix-cache policy and runtime state (plan, SSD decline flag, resolved RAM cap,
     /// and active RAM backing status). Stamped at load so concurrent models never cross-talk.
     prefix_cache: prefix_policy.PrefixCacheState = .{},
@@ -704,23 +677,6 @@ pub const ModelConfig = struct {
     // 0 means absent: the Qwen processor defaults remain the fallback.
     qv_min_pixels: u32 = 0,
     qv_max_pixels: u32 = 0,
-    // GLM-5.3 shares patch-grid geometry, with a separate RMSNorm ViT and padded CLIP processor.
-    glm5_vision: bool = false,
-    vision_proj_intermediate: u32 = 10240,
-    vision_eps: f32 = 1e-5,
-    vision_swiglu_limit: f32 = 10,
-    vision_rope_theta: f32 = 10000,
-    vision_min_image_tokens: u32 = 16,
-    vision_max_image_tokens: u32 = 8000,
-    vision_max_video_tokens: u32 = 240000,
-    // MiMo-ViT (src/mimo_vision.zig). Shares the qv_* geometry; attention is
-    // GQA, and every block is full, or a ±window band over row-major or
-    // column-major merge-unit order, with a per-head sink on the band blocks.
-    mimo_vision: bool = false,
-    mvit_kv_heads: u32 = 0,
-    mvit_window: u32 = 0,
-    mvit_sinks: bool = false,
-    mvit_attn: [MAX_VISION_LAYERS]MimoVitAttn = @splat(.full),
     // Interleaved M-RoPE sections [t, h, w]; sum = rotary_dim/2 (e.g. [11,11,10]).
     mrope_section: [3]u32 = .{ 0, 0, 0 },
     mrope_interleaved: bool = false,
@@ -1165,7 +1121,7 @@ pub const ModelConfig = struct {
 
     /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.
     pub fn expertCacheBiasSetting(self: *const ModelConfig) model_settings_mod.ExpertCacheBias {
-        return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
+        return model_settings_mod.shared().expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
     }
 
     /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
@@ -1206,17 +1162,6 @@ pub const ModelConfig = struct {
         return self.expertCacheBias();
     }
 
-    /// Whether DeepSeek-V4.1 decodes on Sushi Cooler: the launch flag, else the model setting, else on.
-    pub fn coolerChoice(self: *const ModelConfig) model_settings_mod.CoolerChoice {
-        return model_settings_mod.CoolerChoice.resolve(self.cooler.flag != null, self.overrides.cooler);
-    }
-
-    /// Records who kept the load on MLX, which the one side decision reads (`cooler_side`).
-    pub fn stampCooler(self: *ModelConfig) void {
-        const choice = self.coolerChoice();
-        @import("cooler_side.zig").stamp(self, choice.on, choice.source == .flag);
-    }
-
     /// The context an auto boot serves when memory admits it, ahead of the margined memory ceiling; 0 = none.
     pub fn defaultContext(self: *const ModelConfig) u32 {
         const want = self.serve_defaults.context;
@@ -1244,17 +1189,39 @@ pub const ModelConfig = struct {
             self.num_experts_per_tok > 0 and self.hidden_size > 0 and self.moe_intermediate_size > 0;
     }
 
+    pub fn ownConfig(self: *const ModelConfig, comptime T: type) ?*const T {
+        return self.own_cfg.get(T);
+    }
+
+    pub fn ownConfigMut(self: *ModelConfig, comptime T: type) ?*T {
+        return self.own_cfg.getMut(T);
+    }
+
+    pub fn setOwnConfig(self: *ModelConfig, val: anytype) void {
+        self.own_cfg.set(val);
+    }
+
+    pub fn clearOwnConfig(self: *ModelConfig) void {
+        self.own_cfg.clear();
+    }
+
+    pub fn withOwnConfig(self: ModelConfig, val: anytype) ModelConfig {
+        var copy = self;
+        copy.own_cfg.set(val);
+        return copy;
+    }
+
     pub fn tpSlicePlan(self: *const ModelConfig) !?@import("tp/slice_plan.zig").SlicePlan {
         const tp_slice = @import("tp/slice_plan.zig");
         const rs = try tp_slice.resolveRankSize(self.tp.rank, self.tp.size, self.tp.ibv_devices);
         if (rs.size <= 1) return null;
-        if (comptime !@hasField(arch_config.Tag, "dsv41")) return error.SushiTpUnsupportedArch;
-        const d = self.dsv41 orelse return error.SushiTpUnsupportedArch;
-        return try tp_slice.SlicePlan.initWithVocab(rs.rank, rs.size, d.o_groups, d.moe_inter, d.vocab);
+        const tag = arch_config.tagOf(self) orelse return error.SushiTpUnsupportedArch;
+        const f = @import("arch/vtable.zig").get(tag).config.tp_slice_plan orelse return error.SushiTpUnsupportedArch;
+        return try f(self, rs.rank, rs.size).unwrap();
     }
 
     /// Test-only override for TP collective-shaping env vars hashed by `tpConfigDigest`.
-    pub var tp_digest_env_for_test: ?struct {
+    pub const TpDigestEnvForTest = struct {
         mb: ?[]const u8 = null,
         sp: ?[]const u8 = null,
         prof: ?[]const u8 = null,
@@ -1268,7 +1235,9 @@ pub const ModelConfig = struct {
         wired_limit_mb: ?u64 = null,
         wired_margin_gib: ?u64 = null,
         loop_ring_window: ?[]const u8 = null,
-    } = null;
+    };
+
+    pub var tp_digest_env_for_test: ?TpDigestEnvForTest = null;
 
     /// 128-bit digest of model architecture, quantization, and TP-relevant serving options exchanged
     /// in the TP startup handshake so mismatched checkpoints or flags fail loudly at connect time.
@@ -1294,11 +1263,11 @@ pub const ModelConfig = struct {
             break :blk @intFromBool(r1 or r2);
         };
         const bills_machine = @import("billing/machine.zig");
-        const server_state = @import("server_state.zig");
+        const server_state = @import("runtime_state.zig");
         const wired_limit_mb: u64 = if (ov) |o|
-            (o.wired_limit_mb orelse (bills_machine.wired_limit_mb_override.* orelse bills_machine.wireLimitsNow().iogpu_mb))
+            (o.wired_limit_mb orelse (bills_machine.wiredLimitMbOverride().* orelse bills_machine.wireLimitsNow().iogpu_mb))
         else
-            (bills_machine.wired_limit_mb_override.* orelse bills_machine.wireLimitsNow().iogpu_mb);
+            (bills_machine.wiredLimitMbOverride().* orelse bills_machine.wireLimitsNow().iogpu_mb);
         const wired_limit_bytes: u64 = wired_limit_mb *| (1024 * 1024);
         const wired_margin_bytes: u64 = if (ov) |o|
             (if (o.wired_margin_gib) |gib| gib *| (1024 * 1024 * 1024) else server_state.staticWiredMarginBytes())
@@ -1362,60 +1331,9 @@ pub const ModelConfig = struct {
             loop_ring_window,
         };
         for (fields) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
-        if (comptime @hasField(arch_config.Tag, "dsv41")) {
-            if (self.dsv41) |d| {
-                const mb_raw = if (ov) |o| o.mb else if (std.c.getenv("SUSHI_DSV41_TP_MICROBATCH")) |p| std.mem.sliceTo(p, 0) else null;
-                const sp_raw = if (ov) |o| o.sp else if (std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER")) |p| std.mem.sliceTo(p, 0) else null;
-                const ced_raw = if (ov) |o| o.ced else if (std.c.getenv("SUSHI_DSV41_CED_CP_STRIDE")) |p| std.mem.sliceTo(p, 0) else null;
-                const logits_dt_raw = if (ov) |o| o.logits_dtype else if (std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE")) |p| std.mem.sliceTo(p, 0) else null;
-                const composed_raw = if (ov) |o| o.composed else if (std.c.getenv("SUSHI_DSV41_COMPOSED")) |p| std.mem.sliceTo(p, 0) else null;
-                const p_raw = if (ov) |o| o.prof else if (std.c.getenv("SUSHI_DSV41_PREFILL_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
-                const v_raw = if (ov) |o| o.vprof else if (std.c.getenv("SUSHI_DSV41_VERIFY_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
-                const p_on = if (p_raw) |raw| (raw.len > 0 and raw[0] != '0') else false;
-                const v_on = if (v_raw) |raw| (raw.len > 0 and raw[0] != '0') else false;
-                const prof_bits: u64 = @as(u64, @intFromBool(p_on)) | (@as(u64, @intFromBool(v_on)) << 1);
-                const logits_dt_code: u64 = if (logits_dt_raw) |s| blk: {
-                    if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "bfloat16")) break :blk 2;
-                    if (std.mem.eql(u8, s, "f16") or std.mem.eql(u8, s, "float16")) break :blk 3;
-                    break :blk 1;
-                } else 1;
-                const composed_on: u64 = if (composed_raw) |raw| @intFromBool(raw.len > 0 and raw[0] != '0') else 0;
-                const mb_on: u64 = if (mb_raw) |raw| blk: {
-                    const s = std.mem.trim(u8, raw, " \t\r\n");
-                    break :blk @intFromBool(!(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")));
-                } else 1;
-                const sp_mode: u64 = if (sp_raw) |raw| blk: {
-                    const s = std.mem.trim(u8, raw, " \t\r\n");
-                    if (s.len == 0) break :blk 2;
-                    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true")) break :blk 1;
-                    break :blk 0;
-                } else 2;
-                const ced_split_enc: u64 = if (d.cedSplit()) |sp| @as(u64, sp) + 1 else 0;
-                const ced_stride: u64 = d.cedCheckpointStrideWith(ced_raw);
-                const df = [_]u64{
-                    d.layers,
-                    d.dim,
-                    d.heads,
-                    d.o_groups,
-                    d.moe_inter,
-                    d.experts,
-                    d.top_k,
-                    d.vocab,
-                    d.n_mtp,
-                    d.engram.n,
-                    d.dspark.block,
-                    d.dspark.n_targets,
-                    @intFromBool(self.expert_resident),
-                    @intFromBool(self.static_ledger != null),
-                    mb_on,
-                    sp_mode,
-                    prof_bits,
-                    ced_split_enc,
-                    ced_stride,
-                    logits_dt_code,
-                    composed_on,
-                };
-                for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
+        if (arch_config.tagOf(self)) |tag| {
+            if (@import("arch/vtable.zig").get(tag).config.tp_config_digest) |f| {
+                f(self, &h, if (ov) |*o| o else null);
             }
         }
         var full: [32]u8 = undefined;
@@ -1741,7 +1659,7 @@ pub const ModelConfig = struct {
 
 /// The architectures this build serves. Every other `model_type` is refused
 /// by name at the loader, so the inherited forwards behind it are unreachable.
-pub const served_model_types = registry.registered_model_types;
+pub const served_model_types = arch_meta.registered_model_types;
 
 /// The arm a request naming no effort takes when `--think` is not given: its family table's default word. A Qwen
 /// checkpoint that declares thinking off keeps no default word unless the file names one.
@@ -1827,11 +1745,3 @@ pub fn archGateLine(buf: []u8, config: *const ModelConfig) ?[]const u8 {
     if (arch_config.tagOf(config) != null) return null;
     return std.fmt.bufPrint(buf, "model_type \"{s}\" is not served by this build (" ++ arch_config.gate_text ++ " only)", .{config.model_type}) catch "this model_type is not served by this build (" ++ arch_config.gate_text ++ " only)";
 }
-
-/// From this size a tensor is read into its own mapping that MLX imports without a copy;
-/// below it, the scratch copy into a fresh MLX buffer costs less than a page per tensor.
-pub var import_min_bytes: usize = 1 << 20;
-
-pub var owned_bytes: std.atomic.Value(u64) = .init(0);
-
-pub var refused_imports: std.atomic.Value(u64) = .init(0);

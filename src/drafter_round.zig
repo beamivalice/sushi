@@ -173,7 +173,7 @@ pub fn Rounds(comptime A: type) type {
             backoff_skipped: bool,
         ) !BlindAssist {
             const unchanged: BlindAssist = .{ .rows = stage_rows, .neural_drafts = block_len -| 1 };
-            if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return unchanged;
+            if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").shared().active.explicit()) return unchanged;
             if (block_len < 2 or conf.len == 0 or ids.len < 3) return unchanged;
             const arm = A.copyArm(self.xfm) orelse return unchanged;
             const window = drafterWindow(self.xfm) orelse return unchanged;
@@ -241,7 +241,7 @@ pub fn Rounds(comptime A: type) type {
         }
 
         fn extendStageWithRoom(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize, block_len: usize, think_room: ?u32) !usize {
-            if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return rows;
+            if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").shared().active.explicit()) return rows;
             const arm = A.copyArm(self.xfm) orelse return rows;
             const window = drafterWindow(self.xfm);
             const full_block_ok = (rows == block_len or rows >= drafter_rows.default_block + 1) and rows > mtp_lookup.NGRAM;
@@ -1130,7 +1130,7 @@ pub fn Rounds(comptime A: type) type {
 const testing = std.testing;
 
 test "epoch-move suppression: drafter_round skips timing updates on epoch_moved across measuredRound, pipelined plain, and commitVerdict" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const StubAdapter = struct {
@@ -1494,7 +1494,7 @@ test "drafter_round: block=15 keeps prompt-copy drafts active above default_bloc
 }
 
 test "drafter_round: extendStage on pruned wide block isolates calib and clamps draft ladder" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const WidePrunedAdapter = struct {
@@ -1642,7 +1642,7 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
 }
 
 test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-depth while leaving .rows/.sweep unclamped" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const State = struct {
@@ -1851,7 +1851,7 @@ test "RoundMeter: neutral default env and tag, plus per-arch env alias and tag f
 }
 
 test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and honor opt-in gate_non_exact cost gate" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const makeAdapter = struct {
@@ -2169,7 +2169,7 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
 }
 
 test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read validation and measuredRound argmax_only gates" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const State = struct {
@@ -2825,7 +2825,7 @@ test "drafter_round: blind-zone bridge extends rows=2 and rows=3 only past draft
 }
 
 test "drafter_round: measuredRound blind-zone assist isolates calibration and updates copy backoff" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const BlindRoundAdapter = struct {
@@ -3207,7 +3207,7 @@ test "drafter_round: blind-zone assist and bridge clamp to narrowVerifyMax while
 }
 
 test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P and leaves greedy untouched" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const State = struct {
@@ -3389,7 +3389,7 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
 
 test "drafter_round: resident drafter-round arches provide non-streamed SoloPolicy priors while streamed loads keep defaults" {
     const drafter_arch = @import("arch/drafter.zig");
-    const registry = @import("arch/registry.zig");
+    const arch_vtable = @import("arch/vtable.zig");
     const logit = struct {
         fn f(p: f32) f32 {
             return @log(p / (1.0 - p));
@@ -3397,17 +3397,11 @@ test "drafter_round: resident drafter-round arches provide non-streamed SoloPoli
     }.f;
 
     const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
-    inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
-        const uses_rounds = comptime blk: {
-            const Mod = registry.Mod(arch_tag);
-            if (!@hasDecl(Mod, "spec_traits")) break :blk false;
-            const st = Mod.spec_traits;
-            const hk = st.head_kind orelse break :blk false;
-            break :blk hk.blockDrafter() or st.uses_drafter_rounds;
-        };
-        if (comptime uses_rounds) {
+    for (arch_vtable.all()) |vt| {
+        const uses_rounds = if (vt.drafter.head_kind) |hk| hk.blockDrafter() or vt.drafter.uses_drafter_rounds else false;
+        if (uses_rounds) {
             var xfm: Trunk = undefined;
-            xfm.arch = arch_tag;
+            xfm.arch = vt.tag;
             xfm.arch_state = .{};
 
             xfm.config = .{ .expert_resident = true };
@@ -3434,10 +3428,9 @@ test "drafter_round: resident drafter-round arches provide non-streamed SoloPoli
 }
 
 test "drafter planner: resident loop priors scale with visits" {
-    const registry = @import("arch/registry.zig");
-    inline for (comptime std.meta.tags(registry.Tag)) |tag| {
-        const D = registry.Mod(tag).drafter;
-        if (@hasDecl(D, "testLoopCostPriors")) try D.testLoopCostPriors();
+    const arch_vtable = @import("arch/vtable.zig");
+    for (arch_vtable.all()) |vt| {
+        if (vt.drafter.test_loop_cost_priors) |f| try f().unwrap();
     }
 }
 

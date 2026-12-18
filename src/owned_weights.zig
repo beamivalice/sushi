@@ -107,7 +107,7 @@ pub fn widenBf16ToF32Bits(dst: []align(1) u32, src: []align(1) const u16) void {
 pub fn widenF32(x: A) !?A {
     if (mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const n = mlx.mlx_array_size(x);
-    if (n * 4 < model_weights.importFloor(mlx.engine.own_weights)) return null;
+    if (n * 4 < model_weights.importFloor(mlx.engine.ownWeights())) return null;
     const src = std.mem.bytesAsSlice(u16, try hostBytes(x, n * 2));
     var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(n * 4);
     errdefer if (region) |r| model_weights.destroyRegion(r);
@@ -130,7 +130,7 @@ pub fn repeatRows(scales: A, out: usize) !?A {
     const cols: usize = @intCast(sh[1]);
     if (out > blocks * 32) return error.OwnedSourceLayout;
     const total = blocks * 32 * cols;
-    if (total < model_weights.importFloor(mlx.engine.own_weights)) return null;
+    if (total < model_weights.importFloor(mlx.engine.ownWeights())) return null;
     const src = try hostBytes(scales, blocks * cols);
     var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(total);
     errdefer if (region) |r| model_weights.destroyRegion(r);
@@ -173,7 +173,7 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
     const dtype = mlx.mlx_array_dtype(first);
     var total: usize = 0;
     for (parts) |p| total += mlx.mlx_array_size(p) * item;
-    if (total < model_weights.importFloor(mlx.engine.own_weights)) return null;
+    if (total < model_weights.importFloor(mlx.engine.ownWeights())) return null;
     const sh0 = mlx.getShape(first);
     if (kind == .trellis and sh0.len != 4) return error.OwnedSourceLayout;
     const ndim = sh0.len + @intFromBool(kind == .experts);
@@ -378,7 +378,7 @@ pub fn audit(gpa: std.mem.Allocator, arrays: []const A) !Audit {
         }
         out.mlx_arrays += 1;
         out.mlx_bytes += bytes;
-        if (bytes >= model.import_min_bytes) out.mlx_large += 1;
+        if (bytes >= model.shared().import_min_bytes) out.mlx_large += 1;
     }
     return out;
 }
@@ -408,7 +408,7 @@ fn expectSameBytes(want: A, got: A) !void {
 
 test "owned weights: the owned ragged bank is exl3.Ragged.init's storage, meta, views and offsets" {
     try mlx.requireGpu();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var rng = std.Random.DefaultPrng.init(7);
     // Three groups of different sizes and rates over hidden 128, inter 64.
@@ -485,11 +485,11 @@ test "owned weights: the owned ragged bank is exl3.Ragged.init's storage, meta, 
 
 test "owned weights: the stacks are mlx_concatenate_axis's bytes on each axis" {
     try mlx.requireGpu();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
-    const min = model.import_min_bytes;
-    model.import_min_bytes = 1;
-    defer model.import_min_bytes = min;
+    const min = model.shared().import_min_bytes;
+    model.shared().import_min_bytes = 1;
+    defer model.shared().import_min_bytes = min;
     var rng = std.Random.DefaultPrng.init(11);
     const cases = [_]struct { kind: StackKind, axis: c_int, shapes: [3][4]c_int, dtype: mlx.mlx_dtype }{
         .{ .kind = .trellis, .axis = 2, .shapes = .{ .{ 1, 8, 6, 32 }, .{ 1, 8, 4, 32 }, .{ 1, 8, 2, 32 } }, .dtype = .uint16 },
@@ -513,7 +513,7 @@ test "owned weights: the stacks are mlx_concatenate_axis's bytes on each axis" {
         try expectSameBytes(want, got);
         try testing.expect(model_weights.ownsPointer(mlx.mlx_array_data_uint8(got)));
     }
-    model.import_min_bytes = 1 << 20;
+    model.shared().import_min_bytes = 1 << 20;
     const tiny = try randomArray(&rng, &.{ 1, 8 }, .float16);
     defer _ = mlx.mlx_array_free(tiny);
     try testing.expect((try stack(&.{ tiny, tiny }, .rows)) == null);
@@ -521,11 +521,11 @@ test "owned weights: the stacks are mlx_concatenate_axis's bytes on each axis" {
 
 test "owned weights: a bf16 tensor widens to MLX's astype f32 bits, NaN, Inf and denormals included" {
     try mlx.requireGpu();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
-    const min = model.import_min_bytes;
-    model.import_min_bytes = 1;
-    defer model.import_min_bytes = min;
+    const min = model.shared().import_min_bytes;
+    model.shared().import_min_bytes = 1;
+    defer model.shared().import_min_bytes = min;
     var bits: [4096]u16 = undefined;
     var rng = std.Random.DefaultPrng.init(3);
     rng.random().bytes(std.mem.sliceAsBytes(&bits));
@@ -548,15 +548,15 @@ test "owned weights: a bf16 tensor widens to MLX's astype f32 bits, NaN, Inf and
     const wide = mlx.mlx_array_new_data(&bits, &[_]c_int{4096}, 1, .float16);
     defer _ = mlx.mlx_array_free(wide);
     try testing.expect((try widenF32(wide)) == null);
-    model.import_min_bytes = 1 << 20;
+    model.shared().import_min_bytes = 1 << 20;
     try testing.expect((try widenF32(x)) == null);
 }
 
 test "owned weights: a stack whose wrap fails gives its region back once, on MLX's side and the engine's" {
     try mlx.requireGpu();
-    const min = model.import_min_bytes;
-    model.import_min_bytes = 1;
-    defer model.import_min_bytes = min;
+    const min = model.shared().import_min_bytes;
+    model.shared().import_min_bytes = 1;
+    defer model.shared().import_min_bytes = min;
     var bytes: [4096]u8 = undefined;
     for (&bytes, 0..) |*b, i| b.* = @truncate(i);
     var parts: [2]A = undefined;
@@ -564,13 +564,13 @@ test "owned weights: a stack whose wrap fails gives its region back once, on MLX
     defer for (parts) |p| {
         _ = mlx.mlx_array_free(p);
     };
-    const was_enabled = mlx.engine.enabled;
+    const was_enabled = mlx.engine.isEnabled();
     defer @import("test_support.zig").restoreEngine(was_enabled);
     for ([_]bool{ false, true }) |engine_side| {
         mlx.engine.enabled = engine_side;
-        mlx.engine.own_weights = engine_side;
-        defer mlx.engine.own_weights = false;
-        const owned0 = model.owned_bytes.load(.monotonic);
+        mlx.engine.setOwnWeights(engine_side);
+        defer mlx.engine.setOwnWeights(false);
+        const owned0 = model.shared().owned_bytes.load(.monotonic);
         const regions0 = model_weights.ownedRegionCount();
         // Each part's host read is one checked call; the next is the wrap's evaluation.
         mlx.fault.arm(parts.len + 1);
@@ -579,14 +579,14 @@ test "owned weights: a stack whose wrap fails gives its region back once, on MLX
         try testing.expect(mlx.fault.didFire());
         try expectError(error.MlxError, got);
         mlx.engine.close();
-        try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+        try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
         try testing.expectEqual(regions0, model_weights.ownedRegionCount());
     }
 }
 
 /// `stack` of parts that disagree off the joined axis is refused, as `mlx_concatenate_axis` refuses them.
 fn expectStackRefused(rng: *std.Random.DefaultPrng, kind: StackKind, axis: c_int, shapes: []const []const c_int, dtype: mlx.mlx_dtype) !void {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var parts: [4]A = undefined;
     for (shapes, 0..) |sh, i| parts[i] = try randomArray(rng, sh, dtype);
@@ -608,9 +608,9 @@ test "owned weights: a stack whose parts disagree off the joined axis is refused
     // The GPU stream installs the latching error handler that MLX's refusal below needs.
     const g = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(g);
-    const min = model.import_min_bytes;
-    model.import_min_bytes = 1;
-    defer model.import_min_bytes = min;
+    const min = model.shared().import_min_bytes;
+    model.shared().import_min_bytes = 1;
+    defer model.shared().import_min_bytes = min;
     var rng = std.Random.DefaultPrng.init(5);
     try expectStackRefused(&rng, .rows, 0, &.{ &.{ 1, 128 }, &.{ 1, 64 } }, .float16);
     try expectStackRefused(&rng, .cols, 1, &.{ &.{ 1, 96 }, &.{ 2, 64 } }, .float16);
@@ -620,11 +620,11 @@ test "owned weights: a stack whose parts disagree off the joined axis is refused
 
 test "owned weights: stack rejects empty parts and 3D trellis, and matches mlx_concatenate_axis for multi-row cols and multi-batch trellis" {
     try mlx.requireGpu();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
-    const min = model.import_min_bytes;
-    model.import_min_bytes = 1;
-    defer model.import_min_bytes = min;
+    const min = model.shared().import_min_bytes;
+    model.shared().import_min_bytes = 1;
+    defer model.shared().import_min_bytes = min;
 
     try expectError(error.OwnedSourceLayout, stack(&.{}, .rows));
 

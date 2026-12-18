@@ -3,6 +3,7 @@
 //! refused by name so a checkpoint outside the served contract never loads silently with wrong geometry.
 const std = @import("std");
 const log = @import("../log.zig");
+const ModelConfig = @import("../model.zig").ModelConfig;
 const census = @import("step5_census.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -449,7 +450,7 @@ pub fn parseText(json: []const u8) !Config {
     return parseSlice(std.testing.allocator, json);
 }
 
-/// Populates the shared `ModelConfig` fields from a Step-5 config JSON; the Cooler forward reads `config.step5`.
+/// Populates the shared `ModelConfig` fields from a Step-5 config JSON; the Cooler forward reads `step5_config.of(config)`.
 pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     const c = try parse(cfg_obj, root);
     config.model_type = "step5_vl";
@@ -491,10 +492,26 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     if (c.vision_config != null and @hasField(@TypeOf(config.*), "image_token_id")) {
         config.image_token_id = c.image_token_id;
     }
-    if (@hasField(@TypeOf(config.*), "step5")) {
-        config.step5 = c;
+    if (@hasDecl(@TypeOf(config.*), "setOwnConfig")) {
+        config.setOwnConfig(c);
     }
     config.serve_defaults = Config.serveDefaults(@TypeOf(config.serve_defaults));
+}
+
+pub fn of(c: *const ModelConfig) ?Config {
+    return if (c.ownConfig(Config)) |p| p.* else null;
+}
+
+pub fn ofPtr(c: *const ModelConfig) ?*const Config {
+    return c.ownConfig(Config);
+}
+
+pub fn ofMut(c: *ModelConfig) ?*Config {
+    return c.ownConfigMut(Config);
+}
+
+pub fn set(c: *ModelConfig, v: ?Config) void {
+    if (v) |val| c.setOwnConfig(val) else c.clearOwnConfig();
 }
 
 /// Step-5 recommended sampling defaults (`README.md`: temperature 1.0, top_p 0.95, top_k 0) when a pack ships none.
@@ -1070,11 +1087,15 @@ test "step5 config: samplingDefaults and parseFamily populate shared config fiel
         qv_patch: u32 = 0,
         qv_merge: u32 = 0,
         qv_temporal_patch: u32 = 0,
-        step5: ?Config = null,
+        own: ?Config = null,
         serve_defaults: MockServe = .{},
         gen_temperature: ?f32 = null,
         gen_top_p: ?f32 = null,
         gen_top_k: ?u32 = null,
+
+        pub fn setOwnConfig(self: *@This(), v: Config) void {
+            self.own = v;
+        }
     };
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, tiny_oracle_config, .{});
     defer parsed.deinit();

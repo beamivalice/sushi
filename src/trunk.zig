@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const imatrix_capture = @import("imatrix.zig");
 const fp8_block = @import("fp8_block.zig");
@@ -32,7 +33,7 @@ const Linear = linear_mod.Linear;
 const forward_diag = @import("forward_diag.zig");
 const arch_life = @import("arch/handle.zig");
 const arch_host = @import("arch/host.zig");
-const arch_registry = @import("arch/registry.zig");
+const arch_meta = @import("arch/meta.zig");
 const arch_state_mod = @import("arch/handle.zig");
 pub const DenseKVView = kv_cache.DenseKVView;
 pub const KVCache = kv_cache.KVCache;
@@ -93,10 +94,10 @@ pub const capBufAppend = prefix_arch.aux.capBufAppend;
 pub const capturePrefillHidden = ssm_cache.capturePrefillHidden;
 pub const capturePrefillHiddenLast = ssm_cache.capturePrefillHiddenLast;
 pub fn captureSsmCheckpoint(allocator: std.mem.Allocator, ssm_entries: []const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
-    return ssm_cache.captureSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.captureSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssmHooks());
 }
 pub fn handOverSsmCheckpoint(allocator: std.mem.Allocator, ssm_entries: []SSMCacheEntry, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
-    return ssm_cache.handOverSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.handOverSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssmHooks());
 }
 pub const attn256Base16Aligned = attn_kernels.attn256Base16Aligned;
 pub const bf16Scalar = mlx_util.bf16Scalar;
@@ -149,7 +150,7 @@ pub const qsaProbeLcgBf16 = nax_gate.qsaProbeLcgBf16;
 pub const qsaProbeMaxAbsDiff = nax_gate.qsaProbeMaxAbsDiff;
 pub const resetKVEntry = kv_cache.resetKVEntry;
 pub fn restoreSsmCheckpoint(ssm_entries: []SSMCacheEntry, cp: *const SSMCheckpoint, s: mlx.mlx_stream) !void {
-    return ssm_cache.restoreSsmCheckpointWith(ssm_entries, cp, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.restoreSsmCheckpointWith(ssm_entries, cp, s, prefix_arch.aux.ssmHooks());
 }
 pub const seedCapBuf = prefix_arch.aux.seedCapBuf;
 pub const shareSsmCheckpoint = ssm_cache.shareSsmCheckpoint;
@@ -164,7 +165,7 @@ pub const splitSpecCaptures = ssm_cache.splitSpecCaptures;
 pub const ssmCheckpointBytes = ssm_cache.ssmCheckpointBytes;
 pub const ssmCheckpointDropIndex = ssm_cache.ssmCheckpointDropIndex;
 pub fn ssmEntryBytes(e: *const SSMCacheEntry) u64 {
-    return ssm_cache.ssmEntryBytesWith(e, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.ssmEntryBytesWith(e, prefix_arch.aux.ssmHooks());
 }
 pub const ssmEvalHandles = ssm_cache.ssmEvalHandles;
 pub const ssmFreeMergedLayer = ssm_cache.ssmFreeMergedLayer;
@@ -174,14 +175,14 @@ pub const ssmHasSpecCapture = ssm_cache.ssmHasSpecCapture;
 pub const ssmLiveAux = ssm_cache.ssmLiveAux;
 pub const ssmMaterializeLive = ssm_cache.ssmMaterializeLive;
 pub fn ssmRestore(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s: mlx.mlx_stream) !void {
-    return ssm_cache.ssmRestoreWith(dst, snap, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.ssmRestoreWith(dst, snap, s, prefix_arch.aux.ssmHooks());
 }
 pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
-    return ssm_cache.ssmRollbackFromCaptureWith(entry, accepted, verify_len, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.ssmRollbackFromCaptureWith(entry, accepted, verify_len, s, prefix_arch.aux.ssmHooks());
 }
 pub const ssmRowView = ssm_cache.ssmRowView;
 pub fn ssmSnapshot(src: *const SSMCacheEntry, s: mlx.mlx_stream) SSMCacheEntrySnapshot {
-    return ssm_cache.ssmSnapshotWith(src, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.ssmSnapshotWith(src, s, prefix_arch.aux.ssmHooks());
 }
 pub const ssmSnapshotDeinit = ssm_cache.ssmSnapshotDeinit;
 pub const ssmUnbindAll = ssm_cache.ssmUnbindAll;
@@ -259,7 +260,14 @@ pub var mtp_verify_expert_reduce_calls: u64 = 0;
 pub var mtp_verify_expert_pairs_calls: u64 = 0;
 pub var mtp_verify_expert_rows_calls: u64 = 0;
 pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
-pub var linear_tap: ?LinearTap = null;
+pub const SharedState = struct {
+    linear_tap: ?LinearTap = null,
+    mtp_head_kv_quant_flag: bool = false,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "trunk_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 pub const LinearTap = trunk_kernels.LinearTap;
 const QkAngleSlot = trunk_kernels.QkAngleSlot;
 
@@ -353,30 +361,10 @@ pub const fusedSwiGLU = trunk_kernels.fusedSwiGLU;
 pub const decodeProfReport = trunk_kernels.decodeProfReport;
 pub const initMoeLayers = trunk_moe.initMoeLayers;
 
-/// Compiled JIT closures (fuse ops into single kernels, matching mlx-lm's @mx.compile).
+/// Legacy compiled closure container (no-op on Sushi Cooler; zero MLX).
 pub const CompiledClosures = struct {
-    gelu: ?mlx.mlx_closure = null,
-    geglu: ?mlx.mlx_closure = null, // gelu(gate) * up → 1 kernel
-    moe_routing: ?mlx.mlx_closure = null, // negate→argpartition→slice→softmax→take→sum→expand→divide → 1 kernel
-
-    pub fn deinit(self: *CompiledClosures) void {
-        self.clear();
-    }
-
-    pub fn clear(self: *CompiledClosures) void {
-        if (self.gelu) |c| {
-            _ = mlx.mlx_closure_free(c);
-            self.gelu = null;
-        }
-        if (self.geglu) |c| {
-            _ = mlx.mlx_closure_free(c);
-            self.geglu = null;
-        }
-        if (self.moe_routing) |c| {
-            _ = mlx.mlx_closure_free(c);
-            self.moe_routing = null;
-        }
-    }
+    pub fn deinit(_: *CompiledClosures) void {}
+    pub fn clear(_: *CompiledClosures) void {}
 };
 
 /// Persistence key of `round_cost` (empty = not persisted).
@@ -452,7 +440,7 @@ pub const SpecState = struct {
 
 pub const Trunk = struct {
     /// The arch this model was loaded as, stamped once by `life.init`; every dispatch reads it.
-    arch: arch_registry.Tag = undefined,
+    arch: arch_meta.Tag = undefined,
     /// The arch's own model-lifetime state (`arch/arch_state.zig`): a field per enabled arch.
     arch_state: arch_state_mod.State = .{},
     /// The seal its Cooler build lifted (`arch_cooler.LoadScope.build`): its warm's end takes it (`warmEnded`), and a
@@ -556,7 +544,7 @@ pub const Trunk = struct {
     pub fn init(io: std.Io, allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !Trunk {
         // The thread's default GPU stream, not a dedicated one: mlx streams are thread-local.
         const s = arch_life.ownStream(&config) orelse mlx.gpuStream();
-        fp8_block.tile_nax = verifyQmmNaxAvailable();
+        fp8_block.shared().tile_nax = verifyQmmNaxAvailable();
         return arch_life.init(io, allocator, config, weights, s);
     }
 
@@ -1129,7 +1117,9 @@ pub const Trunk = struct {
     /// stays dense bf16 (the head is a lossy draft and short prompts dequantize under the
     /// fused-kernel floor). Set once at parse; the override is a test seam.
     pub var mtp_head_kv_quant_override: ?bool = null;
-    pub var mtp_head_kv_quant_flag: bool = false;
+    pub inline fn mtpHeadKvQuantFlag() *bool {
+        return &shared().mtp_head_kv_quant_flag;
+    }
     // ── Forward ops delegations (trunk_ops.zig) ──
     pub const compileGelu = trunk_ops.compileGelu;
     pub const compileGeglu = trunk_ops.compileGeglu;

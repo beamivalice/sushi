@@ -22,11 +22,13 @@ const depth_bounds = @import("mtp_depth_bounds.zig");
 const chat_mod = @import("chat.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const streaming_budget = @import("billing/budget.zig");
 const loop_spec = @import("loop_spec.zig");
-const scheduler_mod = @import("scheduler.zig");
-const model_load = @import("model_load.zig");
+const scheduler_mod = @import("scheduler/state.zig");
+const model_load = @import("model_load/params.zig");
 const load_settings = @import("model_load/settings.zig");
+const split = @import("unit_split.zig");
 const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli.zig");
 const cli_error = @import("cli_error.zig");
@@ -148,10 +150,10 @@ fn resolveDefaultModelsRoot(
     const srv = model_settings_mod.server(&file);
     server_state.setServerDiskCacheGb(srv.prefix_cache_disk_gb);
     server_state.setServerRamCacheTenths(srv.prefix_cache_mem_tenths);
-    if (server_state.prefix_cache_disk_flag == null) if (srv.prefix_cache_disk_gb) |gb| {
+    if (runtime_state.shared().prefix_cache_disk_flag == null) if (srv.prefix_cache_disk_gb) |gb| {
         log.info("[model-settings] server.prefix_cache_disk_gb {d} sets the SSD prefix cache budget\n", .{gb});
     };
-    if (server_state.prefix_cache_mem_flag == null) if (srv.prefix_cache_mem_tenths) |t| {
+    if (runtime_state.shared().prefix_cache_mem_flag == null) if (srv.prefix_cache_mem_tenths) |t| {
         log.info("[model-settings] server.prefix_cache_mem_gb {d}.{d} sets the RAM prefix cache budget\n", .{ t / 10, t % 10 });
     };
 }
@@ -392,7 +394,7 @@ pub fn prepareServeEnv(
         launch.serve_mode = true;
         repl_after_serve.* = false;
     }
-    server_state.loop_flag = launch.loop;
+    runtime_state.shared().loop_flag = launch.loop;
     effort_mod.think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
     if (!hosted) model_settings_mod.loadEffortTables(allocator, io);
     if (launch.prompt) |text| {
@@ -466,7 +468,7 @@ pub fn prepareServeEnv(
 
     // Observability: the process-wide core is on before serving; `--no-metrics` keeps it off
     // until POST /metrics/enable. Every LoadParams builder reads it back as the scheduler's initial sink.
-    if (launch.metrics_enabled and !hosted) _ = metrics_mod.process.enable();
+    if (launch.metrics_enabled and !hosted) _ = metrics_mod.shared().process.enable();
 
     // An unsupported file format is refused by name before any config.json read.
     if (isGgufPath(io, launch.model_dir)) {
@@ -478,12 +480,8 @@ pub fn prepareServeEnv(
 /// Prints version/launch args, initializes Metal GPU default device and RNG seed, and settles
 /// the MLX allocator and SSD disk-writer permit before loading weights or entering headless serve.
 pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_version: []const u8) !void {
-    if (comptime mlx.enable_mlx) {
-        var ver = mlx.mlx_string_new();
-        defer _ = mlx.mlx_string_free(ver);
-        try mlx.check(mlx.mlx_version(&ver));
-        log.info("sushi {s} (MLX {s})\n", .{ app_version, mlx.mlx_string_data(ver) });
-    } else log.info("sushi {s} (no MLX)\n", .{app_version});
+    _ = io;
+    log.info("sushi {s} (Cooler)\n", .{app_version});
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
     // from the log without having to scroll through the whole launch line in
@@ -491,11 +489,6 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     log.info("[args] model: {s}\n", .{launch.model_dir});
     if (launch.alias_flag) |alias| {
         log.info("[args] alias: {s}\n", .{alias});
-    }
-    if (launch.drafter_dir) |dir| {
-        log.info("[args] drafter: {s}\n", .{dir});
-    } else {
-        log.debug("[args] drafter: <none>\n", .{});
     }
     if (launch.serve_mode) {
         log.info("[args] serve: {s}:{d}, ctx-size={d}, vision={s}, prevent-sleep={}\n", .{
@@ -513,29 +506,8 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
         log.info("[args] kv-quant: model default (resolved at load)\n", .{});
     }
 
-    if (comptime mlx.enable_mlx) try initMlxDevice(io) else log.info("Metal GPU: {}\n", .{!mlx.noGpuBackend()});
-    server_state.disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
-}
-
-fn initMlxDevice(io: std.Io) !void {
-    // Set GPU as default
-    var metal_avail: bool = false;
-    try mlx.check(mlx.mlx_metal_is_available(&metal_avail));
-    log.info("Metal GPU: {}\n", .{metal_avail});
-
-    if (metal_avail) {
-        const gpu_dev = mlx.mlx_device_new_type(.gpu, 0);
-        defer _ = mlx.mlx_device_free(gpu_dev);
-        try mlx.check(mlx.mlx_set_default_device(gpu_dev));
-    }
-
-    // Seed MLX RNG with current wall-clock time for non-deterministic sampling
-    _ = mlx.mlx_random_seed(@intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
-    // The process's MLX setup ends here: MLX's allocator is read, so a load that is the engine's finds it known and
-    // asks MLX nothing (the device was asked above every command, `settleDeviceReads`).
-    if (metal_avail) {
-        mlx.noteAllocator();
-    }
+    log.info("Metal GPU: {}\n", .{!mlx.noGpuBackend()});
+    runtime_state.shared().disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
 }
 
 /// Heap-allocated primary model CPU state (`ModelConfig`, `Tokenizer`, `ChatConfig`).
@@ -586,7 +558,7 @@ pub fn loadPrimaryCpuState(
         .coord = launch.tp_coord_flag,
         .ibv_devices = launch.ibv_devices_flag,
     };
-    server_state.loop_flag = launch.loop;
+    runtime_state.shared().loop_flag = launch.loop;
     const model_override: model_settings_mod.Override = if (hosted) .{} else model_settings_mod.overrideFor(allocator, io, model_dir);
     load_settings.applyModelSettings(config, model_override);
     load_settings.stampLoopAvailability(io, config, model_dir);
@@ -761,22 +733,21 @@ pub fn runModelServe(
         .chat_config = cpu.chat_config,
         .model_dir = launch.model_dir,
         .ctx_size = launch.ctx_size,
-        .drafter_dir = launch.drafter_dir orelse "",
-        .no_drafter = launch.no_drafter,
         .mtp = launch.mtp_flag,
-        .mtp_head_kv_quant = trunk.Trunk.mtp_head_kv_quant_flag,
-        .mtp_depth = depth_bounds.active.max,
+        .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().*,
+        .mtp_depth = depth_bounds.shared().active.max,
         .load_vision = load_vision,
         .kv_quant = launch.kv_quant_flag,
-        .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-        .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
+        .prefix_cache_mem_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheDiskForLoad,
         .memory_budget_tenths = launch.memory_budget_tenths,
         .ssd_budget_bytes = launch.ssd_budget_bytes,
-        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-        .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        .expert_cache_fit_resolver = if (comptime split.call_engine_extern) null else streaming_budget.expertCacheFitForLoad,
+        .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
+        .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         .tokenize_cache_entries = request_policy.tokenize_cache_entries,
         .metrics = metrics_mod.current(),
+        .use_server_defaults = split.call_engine_extern,
     };
     const launch_serve = launch.launchServe();
     var serve_cfg = launch_serve.serverConfig();
@@ -870,23 +841,22 @@ pub fn runHeadlessServe(
         .chat_config = stub.chat_config,
         .model_dir = "",
         .ctx_size = launch_serve.ctx_size,
-        .drafter_dir = launch.drafter_dir orelse "",
-        .no_drafter = launch.no_drafter,
         .no_initial_load = true,
         .load_vision = false,
         .warmup_eager = false,
         .kv_quant = launch.kv_quant_flag,
         .mtp = launch.mtp_flag,
-        .mtp_head_kv_quant = trunk.Trunk.mtp_head_kv_quant_flag,
-        .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-        .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
+        .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().*,
+        .prefix_cache_mem_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheDiskForLoad,
         .memory_budget_tenths = launch.memory_budget_tenths,
         .ssd_budget_bytes = launch.ssd_budget_bytes,
-        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-        .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        .expert_cache_fit_resolver = if (comptime split.call_engine_extern) null else streaming_budget.expertCacheFitForLoad,
+        .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
+        .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         .tokenize_cache_entries = request_policy.tokenize_cache_entries,
         .metrics = metrics_mod.current(),
+        .use_server_defaults = split.call_engine_extern,
     };
 
     var serve_cfg = launch_serve.serverConfig();

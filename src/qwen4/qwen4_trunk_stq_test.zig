@@ -2,6 +2,7 @@
 //! dense tensors, stacking, the head, and each layer against its dense twin (the bank decoded on the host).
 const std = @import("std");
 const qwen4_gdn = @import("qwen4_gdn.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
@@ -171,7 +172,7 @@ fn writeBankShard(dir: std.Io.Dir, bank: *const trunk_stq.TestBank) !void {
 }
 
 test "trunk STQ: the 1-D F16 scales of a bank survive the safetensors loader as F16 while a norm still narrows" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -538,7 +539,7 @@ fn gdnTwinCase(stacked: bool) !void {
     defer cache.deinit();
     cache.bound(test_request_end);
     var xfm = bareTransformer(s, cache);
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps }) |p| {
+    defer inline for (.{ &qwen4_state.of(&xfm).gdn_q_scale, &qwen4_state.of(&xfm).gdn_k_scale, &qwen4_state.of(&xfm).gdn_eps }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     const dec = expert_exl3.Decode.tabled(.spec1, .w15);
@@ -839,8 +840,8 @@ test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via project
 test "verify_moe: Cooler affine joined projections scale to 32 rows while legacy MLX stays capped at 16" {
     try mlx.requireGpu();
     const verify_moe = @import("../verify_moe.zig");
-    verify_moe.group_rows = 8;
-    defer verify_moe.group_rows = 1;
+    verify_moe.shared().group_rows = 8;
+    defer verify_moe.shared().group_rows = 1;
     if (!verify_moe.verifySharedHardware()) return error.SkipZigTest;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;

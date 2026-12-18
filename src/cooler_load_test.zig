@@ -198,8 +198,8 @@ test "cooler contract: a Cooler load whose widest served request holds more than
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
             // A fresh manifest, so the load runs its served warm.
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
+            shared.shared().root_hook = tmp.dir;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
             cooler_warm.bill_for_test = 1 << 20;
             defer cooler_warm.bill_for_test = null;
@@ -330,7 +330,7 @@ test "cooler contract: the first served DeepSeek request after a Cooler load's w
             const state = &arch_handle.trunk(sv.entry.handle.?).arch_state;
             // A build without DeepSeek (`-Darchs`) has no streamed decoder that lends.
             const is_ledger = @import("billing/ledger_plan.zig").ledgerArch(&ld.config);
-            const lends = if (comptime @hasField(@TypeOf(state.*), "dsv41")) (!is_ledger and if (state.dsv41.stq_experts) |x| x.engine.borrow_from < x.engine.layers.len else false) else false;
+            const lends = if (comptime @hasField(registry.Tag, "dsv41")) (!is_ledger and if (state.get(registry.Mod(.dsv41).State)) |ds| if (ds.stq_experts) |x| x.engine.borrow_from < x.engine.layers.len else false else false) else false;
             try testing.expectEqual(lends, LateUnwireHeadroom.borrowed);
             // A headroom read counts MLX's cache and the pool's free buffers as free: the first request starts as the second.
             try testing.expectEqual(starts[1].mlx_cache, starts[0].mlx_cache);
@@ -350,7 +350,7 @@ test "cooler contract: a resident load beside buffers already past a declared wi
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
-    const bills_server_state = @import("server_state.zig");
+    const bills_server_state = @import("runtime_state.zig");
     const bills_machine = @import("billing/machine.zig");
     const status = @import("status.zig");
     const registry_mod = @import("model_registry.zig");
@@ -362,14 +362,14 @@ test "cooler contract: a resident load beside buffers already past a declared wi
 
     // A declared iogpu.wired_limit_mb (above 75% of RAM) whose floor, less the unplanned margin, is 1 GiB.
     const total = status.getTotalMemBytes();
-    const mb_was = bills_machine.wired_limit_mb_override.*;
-    defer bills_machine.wired_limit_mb_override.* = mb_was;
-    bills_machine.wired_limit_mb_override.* = (total - (1 << 30)) >> 20;
-    const margin_was = bills_server_state.wired_margin_flag_bytes;
-    defer bills_server_state.wired_margin_flag_bytes = margin_was;
-    bills_server_state.wired_margin_flag_bytes = total - (2 << 30);
-    const floor_was = bills_machine.gpu_floor_bytes.load(.monotonic);
-    defer bills_machine.gpu_floor_bytes.store(floor_was, .monotonic);
+    const mb_was = bills_machine.wiredLimitMbOverride().*;
+    defer bills_machine.wiredLimitMbOverride().* = mb_was;
+    bills_machine.wiredLimitMbOverride().* = (total - (1 << 30)) >> 20;
+    const margin_was = bills_server_state.shared().wired_margin_flag_bytes;
+    defer bills_server_state.shared().wired_margin_flag_bytes = margin_was;
+    bills_server_state.shared().wired_margin_flag_bytes = total - (2 << 30);
+    const floor_was = bills_machine.gpuFloorBytes().load(.monotonic);
+    defer bills_machine.gpuFloorBytes().store(floor_was, .monotonic);
 
     var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
@@ -441,18 +441,13 @@ fn evictMlxModel(new_on_engine: bool) !usize {
 
     const reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
     defer reg.deinit();
-    // The victim: the same pack loaded on MLX (the user's opt-out), as a served load leaves it on the heap.
+    // The victim: the same pack loaded on MLX (Wave 1C test side), as a served load leaves it on the heap.
     const victim = try reg.registerStub("victim", dir, 0);
     const config = try a.create(model_mod.ModelConfig);
     victim.config = config;
-    {
-        const off = model_mod.cooler_off;
-        defer model_mod.cooler_off = off;
-        model_mod.cooler_off = .full;
-        config.* = try model_parse.parseConfig(io, a, dir);
-        load_settings.applyModelSettings(config, .{});
-    }
-    @import("cooler_side.zig").forTest(config, true);
+    config.* = try model_parse.parseConfig(io, a, dir);
+    load_settings.applyModelSettings(config, .{});
+    @import("cooler_side.zig").forTest(config, false);
     try testing.expect(!arch_handle.onEngine(null, config));
     const weights = try a.create(model_weights.Weights);
     weights.* = try model_weights.loadWeightsForConfig(io, a, dir, config, false);
@@ -475,16 +470,10 @@ fn evictMlxModel(new_on_engine: bool) !usize {
     reg.mutex.lockUncancelable(io);
     try testing.expect(reg.tryBeginLoadLocked(other));
     reg.mutex.unlock(io);
-    var other_config = blk: {
-        const off = model_mod.cooler_off;
-        defer model_mod.cooler_off = off;
-        if (!new_on_engine) model_mod.cooler_off = .full;
-        var c = try model_parse.parseConfig(io, a, dir);
-        load_settings.applyModelSettings(&c, .{});
-        break :blk c;
-    };
+    var other_config = try model_parse.parseConfig(io, a, dir);
     defer other_config.deinit(a);
-    @import("cooler_side.zig").forTest(&other_config, true);
+    load_settings.applyModelSettings(&other_config, .{});
+    @import("cooler_side.zig").forTest(&other_config, new_on_engine);
     try testing.expectEqual(new_on_engine, arch_handle.onEngine(null, &other_config));
     var victims = [_]*registry_mod.LoadedModel{victim};
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
@@ -628,12 +617,12 @@ test "cooler contract: a load that evicts a model on MLX reads its preflight wit
 }
 
 test "cooler contract: two co-resident planned Cooler loads keep disjoint narrow arenas, bill exact arena bytes, and unload independently" {
-    if (comptime !@hasField(registry.Tag, "hy4flash") or !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
+    if (comptime !@hasField(registry.Tag, "dsv41") or !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
     try mlx.requireGpu();
-    const hy4_dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    const dsv_dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const qwen_dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     const gpu_mem = @import("gpu_mem.zig");
-    const Hy4C = registry.Mod(.hy4flash).cooler_contract;
+    const DsvC = registry.Mod(.dsv41).cooler_contract;
     const QwenC = registry.Mod(.qwen4).cooler_contract;
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -642,21 +631,21 @@ test "cooler contract: two co-resident planned Cooler loads keep disjoint narrow
     const base_arena = gpu_mem.engineHeld().arena;
     try testing.expectEqual(@as(u64, 0), mlx.engine.narrowArenaTotal());
 
-    var hy4: Load = undefined;
-    try hy4.prepare(Hy4C, hy4_dir, true);
-    hy4.config.expert_memory_budget_tenths = 20;
-    try hy4.loadLight(hy4_dir);
-    var hy4_open = true;
-    defer if (hy4_open) {
-        _ = hy4.close();
+    var dsv: Load = undefined;
+    try dsv.prepare(DsvC, dsv_dir, true);
+    dsv.config.expert_memory_budget_tenths = 20;
+    try dsv.loadLight(dsv_dir);
+    var dsv_open = true;
+    defer if (dsv_open) {
+        _ = dsv.close();
     };
 
-    const hy4_plans = hy4.xfm.arch_state.hy4flash.model.?.plans orelse return error.TestUnexpectedResult;
-    const hy4_narrow = hy4_plans.host.narrowBytes();
-    const hy4_billed = hy4.config.static_ledger.?.snapshot().of(.arena);
-    try testing.expect(hy4_narrow > 0);
-    try testing.expectEqual(hy4_narrow, mlx.engine.narrowArenaTotal());
-    try testing.expectEqual(base_arena + hy4_billed, gpu_mem.engineHeld().arena);
+    const dsv_plans = dsv.xfm.arch_state.get(registry.Mod(.dsv41).State).?.model.?.plans orelse return error.TestUnexpectedResult;
+    const dsv_narrow = dsv_plans.host.narrowBytes();
+    const dsv_billed = dsv.config.static_ledger.?.snapshot().of(.arena);
+    try testing.expect(dsv_narrow > 0);
+    try testing.expectEqual(dsv_narrow, mlx.engine.narrowArenaTotal());
+    try testing.expectEqual(base_arena + dsv_billed, gpu_mem.engineHeld().arena);
     try testing.expectEqual(mlx.engine.wideArenaTotal() + mlx.engine.narrowArenaTotal(), gpu_mem.engineHeld().arena);
 
     var qwen: Load = undefined;
@@ -668,25 +657,25 @@ test "cooler contract: two co-resident planned Cooler loads keep disjoint narrow
         _ = qwen.close();
     };
 
-    const qwen_plans = qwen.xfm.arch_state.qwen4.plans orelse return error.TestUnexpectedResult;
+    const qwen_plans = qwen.xfm.arch_state.get(registry.Mod(.qwen4).State).?.plans orelse return error.TestUnexpectedResult;
     const qwen_narrow = qwen_plans.host.narrowBytes();
     const qwen_billed = qwen.config.static_ledger.?.snapshot().of(.arena);
     try testing.expect(qwen_narrow > 0);
-    try testing.expectEqual(hy4_narrow + qwen_narrow, mlx.engine.narrowArenaTotal());
-    try testing.expectEqual(base_arena + hy4_billed + qwen_billed, gpu_mem.engineHeld().arena);
+    try testing.expectEqual(dsv_narrow + qwen_narrow, mlx.engine.narrowArenaTotal());
+    try testing.expectEqual(base_arena + dsv_billed + qwen_billed, gpu_mem.engineHeld().arena);
     try testing.expectEqual(mlx.engine.wideArenaTotal() + mlx.engine.narrowArenaTotal(), gpu_mem.engineHeld().arena);
 
-    // Unloading Qwen4 frees only Qwen4's narrow arena, leaving Hy4's narrow arena and shared wide arena intact.
+    // Unloading Qwen4 frees only Qwen4's narrow arena, leaving DSv41's narrow arena and shared wide arena intact.
     const wide_both = mlx.engine.wideArenaTotal();
     _ = qwen.close();
     qwen_open = false;
-    try testing.expectEqual(hy4_narrow, mlx.engine.narrowArenaTotal());
+    try testing.expectEqual(dsv_narrow, mlx.engine.narrowArenaTotal());
     try testing.expectEqual(wide_both, mlx.engine.wideArenaTotal());
-    try testing.expectEqual(wide_both + hy4_narrow, gpu_mem.engineHeld().arena);
+    try testing.expectEqual(wide_both + dsv_narrow, gpu_mem.engineHeld().arena);
 
-    // Unloading Hy4 returns the remaining narrow arena and shared wide arena cleanly.
-    _ = hy4.close();
-    hy4_open = false;
+    // Unloading DSv41 returns the remaining narrow arena and shared wide arena cleanly.
+    _ = dsv.close();
+    dsv_open = false;
     try testing.expectEqual(@as(u64, 0), mlx.engine.narrowArenaTotal());
     try testing.expectEqual(@as(u64, 0), mlx.engine.wideArenaTotal());
     try testing.expectEqual(base_arena, gpu_mem.engineHeld().arena);

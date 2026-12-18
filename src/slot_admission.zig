@@ -12,12 +12,13 @@ const ModelConfig = model_mod.ModelConfig;
 const LoadedModel = model_registry_mod.LoadedModel;
 const prefill_plan = @import("prefill_plan.zig");
 const testing = std.testing;
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_state = @import("scheduler/state.zig");
+const scheduler_mod = @import("module_root").engine_backend.scheduler;
 const mtp_policy = @import("mtp_policy.zig");
 const services_mod = @import("scheduler/services.zig");
-const Scheduler = scheduler_mod.Scheduler;
-const Slot = scheduler_mod.Slot;
-const submitTestScheduler = scheduler_mod.submitTestScheduler;
+const Scheduler = scheduler_state.Scheduler;
+const Slot = scheduler_state.Slot;
+const submitTestScheduler = scheduler_state.submitTestScheduler;
 const sched = @import("arch/sched.zig");
 const sched_policy = @import("sched_policy.zig");
 const static_bill = @import("billing/static_bill.zig");
@@ -172,7 +173,7 @@ pub fn slotExclusiveDecode(slot: *const Slot) bool {
     return sched_policy.headExclusiveFor(
         modelExclusiveDecode(slot.model),
         if (head) |h| h.moduleOwned() else false,
-        sched_policy.slotDrivesHead(slot.enable_mtp, slot.enable_drafter, slot.dflash != null),
+        slot.enable_mtp,
         if (slot.legacy_gen) |*g| mtp_policy.mtpModuleHeadReleased(g) else false,
     );
 }
@@ -1130,28 +1131,12 @@ test "admitsWithinMemory: siblings are billed together, a lone request always pr
 }
 
 test "admissionPassArmed: the evict-to-admit pass runs for every served arch, never an unserved one" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
-    const mimo = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 1, .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
+    try test_note.needArchs(&.{"qwen4"});
     const qwen4 = ModelConfig{ .model_type = "qwen4_exp" };
-    const glm = ModelConfig{ .model_type = "glm5_next" };
     const unserved = ModelConfig{ .model_type = "not_a_served_arch", .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
-    try testing.expect(admissionPassArmed(&mimo));
     try testing.expect(admissionPassArmed(&qwen4));
-    try testing.expect(admissionPassArmed(&glm));
     try testing.expect(!admissionPassArmed(&unserved));
     try testing.expect(!admissionPassArmed(null));
-}
-
-test "a resident MiMo batches decode in groups of the FP8 GEMV's row-identical width; a streamed one stays serial" {
-    try test_note.needArchs(&.{"mimo2"});
-    var cfg = std.mem.zeroes(model_mod.ModelConfig);
-    cfg.model_type = "mimo_v2";
-    cfg.num_experts = 256;
-    try testing.expect(configBatchesDecode(&cfg));
-    try testing.expectEqual(@as(usize, 4), batchGroupCap(&cfg));
-    cfg.expert_streaming = true;
-    try testing.expect(!configBatchesDecode(&cfg));
-    try testing.expectEqual(sched_policy.MAX_BATCH_GROUP, batchGroupCap(&cfg));
 }
 
 test "the batched group is capped by padding waste: the longest slot sorts last and falls out" {
@@ -1706,7 +1691,6 @@ fn kvCapSlot(model: *model_registry_mod.LoadedModel, prompt: []u32, max_tokens: 
     s.deferred_media = null;
     s.enable_mtp = false;
     s.enable_drafter = false;
-    s.dflash = null;
     s.legacy_gen = null;
     s.setMemoryHoldLogged(true);
     s.setQueueLogged(true);
@@ -2495,9 +2479,9 @@ test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GP
     const saved_wt = prefix_cache.disk_write_through_override;
     defer prefix_cache.disk_write_through_override = saved_wt;
     prefix_cache.disk_write_through_override = false;
-    const saved_override = gpu_mem.active_bytes_override;
-    defer gpu_mem.active_bytes_override = saved_override;
-    gpu_mem.active_bytes_override = null;
+    const saved_override = gpu_mem.shared().active_bytes_override;
+    defer gpu_mem.shared().active_bytes_override = saved_override;
+    gpu_mem.shared().active_bytes_override = null;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

@@ -11,7 +11,6 @@ const random = @import("tensor/random.zig");
 const sampler_draw = @import("sampler_draw.zig");
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
-const dflash_mod = @import("dflash.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const spec_types = @import("spec_types.zig");
 pub const CallForce = decode_constraints.CallForce;
@@ -515,27 +514,6 @@ pub fn pldOneHotRow(index: u32, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array 
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, mask_f32, &out_shape, 2, s));
-    return out;
-}
-
-/// The DFlash2 selector's proposal density for one step as a `[1, V]` row:
-/// its per-candidate softmax scattered into zeros — q is zero off the
-/// candidate set by construction, so this is the exact density the draft was
-/// drawn from (the residual-correction contract).
-pub fn selectorQRow(sp: *const dflash_mod.SelectedPath, step: usize, m: u32, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    const kk = sp.cand_ids.len / @as(usize, m);
-    var zeros = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(zeros);
-    const z_shape = [_]c_int{ 1, vocab };
-    try mlx.check(mlx.mlx_zeros(&zeros, &z_shape, 2, .float32, s));
-    const row_shape = [_]c_int{ 1, @intCast(kk) };
-    const ids_arr = try mlx.newData(sp.cand_ids.ptr + step * kk, &row_shape, .int32);
-    defer _ = mlx.mlx_array_free(ids_arr);
-    const vals_arr = try mlx.newData(sp.q.?.ptr + step * kk, &row_shape, .float32);
-    defer _ = mlx.mlx_array_free(vals_arr);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_put_along_axis(&out, zeros, ids_arr, vals_arr, 1, s));
     return out;
 }
 

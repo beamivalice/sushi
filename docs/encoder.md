@@ -215,7 +215,7 @@ Fisher weighting and target compensation are off by default. Use the same calibr
 - `--target-boundaries`: `boundary-LL.u16` holds the BF16 model's input to layer L for every calibration token (all
   hyper-connection streams, bf16), stored by another tool. The capture forwards it through the staged layer next to the quantized path's state.
   That gives X, each routed row's MLP input on the BF16 path, routed as the quantized path routes. Each expert then
-  rounds W* = W + a (M W - W), M = (X~'X~ + 0.01 mean diag)^-1 X~'X (`src/encoder/target.zig`, float64 solves). a is
+  rounds W* = W + a (M W - W), M = (X~'X~ + 0.01 mean diag)^-1 X~'X (`src/bento/target.zig`, float64 solves). a is
   0.2 from four times the input width in routed rows and 0 at 2560 rows or fewer, linear in between. Down's X~ runs
   through the expert's rounded gate/up, so every gate/up bank of a layer rounds before its down banks. The staged
   layer's attention half uses the pack's trunk, so X carries that trunk's rounding.
@@ -237,7 +237,7 @@ Fisher weighting and target compensation are off by default. Use the same calibr
 `--trunk stq --trunk-from <pack>` rounds the dense trunk of a Qwen3.8-Flash-Next pack made with `--trunk gptq` onto the
 trellis and keeps everything else of it: the routed-expert shards, routers, embedding, n-gram table, MTP head and vision
 tower are cloned (copy on write). `--model` is the BF16 checkpoint, `--calib-ids`/`--calib-windows` the calibration.
-`src/encoder/trunk_stq.zig` drives it; the rounding is `trunk.zig`'s `Rounding` with a third mode beside GPTQ.
+`src/bento/trunk_stq.zig` drives it; the rounding is `trunk.zig`'s `Rounding` with a third mode beside GPTQ.
 
 - **Recipe**: `--trunk-codebook spec1 --trunk-codebook-table spec1-w15` (the defaults), the codec of the DeepSeek-V4.1 trunk and of the experts of the pack it starts from. The experts' own codec is whatever `--trunk-from` holds, and `--expert-codebook` does not touch them. Either trunk flag without `--trunk stq` is refused (`TrunkCodebookNeedsStq`). Any codec other than `spec1` is refused (`TrunkCodebookUnsupported` / `BadFlagValue`), another table is refused (`TrunkCodebookTableUnsupported`), and a table of another codec is `CodebookTableMismatch`. `config.json`'s `trunk_quant` names the trunk's table apart from `expert_quant`'s.
 - **Banks**: every linear of the
@@ -270,12 +270,12 @@ tower are cloned (copy on write). `--model` is the BF16 checkpoint, `--calib-ids
 ## Re-rounded trunk (`--trunk gptq`)
 
 The trunk starts as `--trunk-from`'s (or, without it, round-to-nearest at `--trunk-bits`/`--trunk-group`), and every
-trunk linear a layer runs is then rounded again by GPTQ in that tensor's own affine format (`src/encoder/gptq.zig`): per
+trunk linear a layer runs is then rounded again by GPTQ in that tensor's own affine format (`src/bento/gptq.zig`): per
 output row and input group a bf16 scale and bias, columns rounded left to right with the error fed forward through the
 upper Cholesky factor of the damped inverse input Gram (damp 0.01 mean diag, blocks of 128). A test pins the codes, scales,
 biases and packed words against a reference implementation.
 
-- The Grams are the inputs the quantized model computes (`src/encoder/trunk.zig`), summed over every fourth forward
+- The Grams are the inputs the quantized model computes (`src/bento/trunk.zig`), summed over every fourth forward
   batch. A layer rounds in the order it runs, each pass staging the layer through the linears rounded so far and the
   source weights of the rest:
   - pass A: the attention half (PLE key/value, the attention hyper-connection's down/up, the attention projections and
@@ -330,9 +330,9 @@ written in 1 GiB pieces: macOS refuses one read or write of 2 GiB or more.
 ## Calibration
 
 The default is 64k tokens as 2048-token windows with no chat template: half WikiText-103 raw, half a frozen slice of
-sushi's own `src/` (`src/encoder/calib/code.txt`). The code slice is 128 KiB; when `--calib-tokens` asks for more code than it
+sushi's own `src/` (`src/bento/calib/code.txt`). The code slice is 128 KiB; when `--calib-tokens` asks for more code than it
 holds, the rest comes from WikiText. WikiText-103 is not vendored (CC BY-SA 3.0): the first run downloads
-`wikitext-103-raw-v1.zip` from the pinned URL in `src/encoder/calib.zig` into `~/.sushi/cache`, checks its SHA-256 and
+`wikitext-103-raw-v1.zip` from the pinned URL in `src/bento/calib.zig` into `~/.sushi/cache`, checks its SHA-256 and
 reads only the first part of `wiki.train.raw` out of the archive. A wrong checksum deletes the download and stops. `--calib`
 tokenizes your own text file instead and takes its first `--calib-tokens` tokens.
 
@@ -348,7 +348,7 @@ The capture is the standard GPTQ loop, one layer at a time, and the whole model 
    hidden state from a fresh recurrent state, and the MoE tap in `imatrix.Collector` keeps layer L's MLP input rows and
    routing ids (`ForwardCtx.stream_in` starts a forward from a given stream, `ForwardCtx.skip_ple` leaves PLE out of every
    layer but its own).
-3. `src/encoder/hessians.zig` turns those rows into each expert's gate/up Hessian (`X^T X`) and down Hessian (over the SwiGLU
+3. `src/bento/hessians.zig` turns those rows into each expert's gate/up Hessian (`X^T X`) and down Hessian (over the SwiGLU
    activation, using the source weights). An expert that saw fewer than `hessian_min_rows` (64) rows falls back to the
    identity matrix, and the summary names how many experts did, per layer. The matrix is rotated into the Hadamard basis,
    damped by `0.025 * mean(diag)` and factored by a blocked Cholesky in Zig (Accelerate's `dpotrf_` corrupted heap and Metal driver memory at random during long conversions, so the encoder does not call it).
@@ -447,8 +447,8 @@ Status: the pack-tier test `capture (real Qwen checkpoint, ...)` (`SUSHI_ENCODER
 
 ## Search
 
-The trellis search is the plain Viterbi with tail-biting pinning. `src/encoder/encode.zig` is the CPU oracle and
-`src/encoder/metal_search.zig` is the Metal kernel; a test proves the two choose the same codes at every admitted rate and
+The trellis search is the plain Viterbi with tail-biting pinning. `src/bento/encode.zig` is the CPU oracle and
+`src/bento/metal_search.zig` is the Metal kernel; a test proves the two choose the same codes at every admitted rate and
 window, and another that every written tile decodes to the values the search chose. The oracle follows the kernel's
 arithmetic (float32 squared error, float16 path costs), which is the reference the fixtures come from. One global scale per
 tensor is a golden-section search, folded into `suh`.
@@ -566,8 +566,7 @@ otherwise):
   `CaptureRowsMismatch`, `CaptureSumMissing`, `CaptureSumShape`), so a short capture fails in seconds, not after the
   experts. The embedding and the DFly2 drafter have no tap and round against the identity; so does an expert projection or
   sum under 64 rows; the indexer's f32 pooling projections have no tap and are kept as stored. The summary names both
-  identity counts: banks with no tap, and banks under 64 rows. `tests/test_hy4_capture_convert.sh` runs the CLI capture and
-  convert on the tiny end to end;
+  identity counts: banks with no tap, and banks under 64 rows;
 - `--synthetic-codes`: random codes, each bank's `suh` the source tensor's RMS over the RMS random codes decode to at unit
   scales (experts: expert 0's rows per projection; trunk: the whole tensor), `svh` 1, no search;
 - `--identity-hessian`: each bank rounded by LDLQ and the Metal trellis search against an identity Hessian (no capture), the
@@ -613,7 +612,7 @@ Code sources are selected with exactly one of `--capture <calib dir>` (reading `
 
 ## Generic tensor quantization (`bento quant`, `dequant`, `verify`) & adapter folding (`bento fold`)
 
-`bento quant` / `bento dequant` / `bento verify` (`src/encoder/stq_tensor.zig`) quantize, dequantize, or verify any `.safetensors` file or sharded directory with zero model-architecture assumptions (and `bento fold loop` / `bento fold dspark` fold LoRA loop and DSpark adapters into STQ weights):
+`bento quant` / `bento dequant` / `bento verify` (`src/bento/stq_tensor.zig`) quantize, dequantize, or verify any `.safetensors` file or sharded directory with zero model-architecture assumptions (and `bento fold loop` / `bento fold dspark` fold LoRA loop and DSpark adapters into STQ weights):
 
 - **Subcommands:** `bento quant` (`--in`, `--out`), `bento dequant` (`--in`, `--out`, `--dtype bf16|f16|f32`), and `bento verify` (`--in`, `--stq`, prints per-tensor and weighted NMSE + compression ratio).
 - **Layout:** writes **pair-major** (`.trellis_pm`, shape `[..., OT/2, IT, 2, n]`, 16 KiB page-aligned with `__sushi_pad__*` alignment entries and `"tile_order":"pair_major"` in `__metadata__`) by default, or `--tile-order pack` (`.trellis`, `[..., IT, OT, n]`). All non-quantized tensors pass through untouched.

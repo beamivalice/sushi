@@ -5,6 +5,7 @@ const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const contract = @import("../cooler_contract_test.zig");
+const step5_config = @import("step5_config.zig");
 const step5_contract = @import("step5_contract.zig");
 const step5_vision = @import("step5_vision.zig");
 const step5_plan = @import("step5_plan.zig");
@@ -56,7 +57,7 @@ test "step5 late: after a Cooler load's served warm, image encode + splice and j
     mlx.engine.late_names.clear();
 
     // 1. Vision encode + splice at overview and crop grids.
-    const v = cooler.config.step5.?.vision_config.?;
+    const v = step5_config.ofPtr(&cooler.config).?.vision_config.?;
     const base = v.baseGrid();
     const crop: u32 = if (base >= 52) 36 else if (base >= 4) base / 2 else base;
     const grids = [_]u32{ base, crop };

@@ -3,13 +3,12 @@
 const std = @import("std");
 const settings = @import("settings.zig");
 const test_note = @import("../test_note.zig");
-const server_state = @import("../server_state.zig");
+const server_state = @import("../runtime_state.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const model_settings = @import("../model_settings.zig");
-const model_discovery = @import("../model_discovery.zig");
-const dflash_mod = @import("../dflash.zig");
+const disk_placement = @import("../disk_placement.zig");
 const mtp_mod = @import("../mtp.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_store_mod = @import("../expert_store.zig");
@@ -22,14 +21,11 @@ const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_machine = @import("../billing/machine.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const streaming_budget_mod = @import("../billing/budget.zig");
-const services_mod = @import("../scheduler/services.zig");
-const arch_config = @import("../arch/config.zig");
+const services_mod = @import("../arch/sched_types.zig");
 const arch_load = @import("../arch/handle.zig");
-const arch_sched = @import("../arch/sched.zig");
 const admission = @import("../arch/config.zig");
 const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model_mod.ModelConfig;
@@ -85,7 +81,7 @@ pub const PreflightReader = struct {
         return r.last.?.bound() == .free_ram;
     }
     pub fn shutdownAsked(_: *PreflightReader) bool {
-        return server_state.shutdown_requested.load(.acquire);
+        return server_state.shared().shutdown_requested.load(.acquire);
     }
 };
 
@@ -365,8 +361,8 @@ pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
     defer dir.close(io);
     // A pack's index names the shards the loader reads; a stray shard beside
     // them (issue #274) is dead weight and must not be billed.
-    var referenced: ?std.StringHashMapUnmanaged(void) = model_discovery.indexShardSet(io, dir);
-    defer if (referenced) |*r| model_discovery.freeShardSet(r);
+    var referenced: ?std.StringHashMapUnmanaged(void) = disk_placement.indexShardSet(io, dir);
+    defer if (referenced) |*r| disk_placement.freeShardSet(r);
     var it = dir.iterate();
     var total: u64 = 0;
     while (it.next(io) catch null) |entry| {
@@ -378,14 +374,6 @@ pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
         total += @intCast(st.size);
     }
     return total;
-}
-
-/// The drafter is quantized at load, so it stays resident at its quantized bytes, not its file bytes.
-pub fn sushiAssistantLoadBytes(io: std.Io, allocator: std.mem.Allocator, directory: []const u8) !u64 {
-    if (directory.len == 0) return 0;
-    const catalog = load_clock.beginCatalog();
-    defer catalog.end();
-    return (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).resident;
 }
 
 pub fn sushiResidentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
@@ -403,84 +391,22 @@ pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_di
     return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
-/// The drafter a load binds: `--no-drafter` wins, then an explicit dir, then one shipped in the model dir.
-/// Flash-Next keeps MTP unless `--drafter` asks for DFlash2, so a drafter beside its pack is never loaded.
-pub const LoadDrafterDir = struct {
-    dir: []const u8,
-    owned: ?[]u8 = null,
-
-    pub fn resolve(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, no_drafter: bool, drafter_dir: []const u8, model_dir: []const u8) LoadDrafterDir {
-        if (no_drafter) return .{ .dir = "" };
-        if (drafter_dir.len > 0) return .{ .dir = drafter_dir };
-        if (arch_config.fact(config, "dflash_by_flag")) return .{ .dir = "" };
-        const in_dir = dflash_mod.resolveInDirDrafter(io, allocator, model_dir) orelse return .{ .dir = "" };
-        return .{ .dir = in_dir, .owned = in_dir };
-    }
-
-    pub fn deinit(self: LoadDrafterDir, allocator: std.mem.Allocator) void {
-        if (self.owned) |p| allocator.free(p);
-    }
-};
-
-/// A streamed Flash-Next load keeps the found DFlash2 drafter resident beside the trunk.
-pub fn streamedAssistantBytes(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, no_drafter: bool, drafter_dir: []const u8, model_dir: []const u8) !u64 {
-    if (!arch_config.fact(config, "dflash_by_flag")) return 0;
-    const found = LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
-    defer found.deinit(allocator);
-    return sushiAssistantLoadBytes(io, allocator, found.dir);
-}
-
-/// Computes per-request DFlash2 window and capture byte bills using saturating arithmetic.
-fn dflashRequestTerms(cfg: *const dflash_mod.DflashConfig) struct { window_bytes: u64, capture_bytes_per_token: u64 } {
-    const per_token = @as(u64, cfg.num_hidden_layers) *| cfg.num_key_value_heads *| cfg.head_dim *| 4;
-    // A draft block grows a 2047-row window to the next 256-row allocation, where its cache is bound (`DflashCtx.init`).
-    const window_rows = ((@as(u64, dflash_mod.contextRows(cfg)) +| 255) / 256) *| 256;
-    return .{
-        .window_bytes = per_token *| window_rows,
-        .capture_bytes_per_token = (@as(u64, cfg.target_layer_ids.len) *| cfg.hidden_size +| @as(u64, cfg.hidden_size) *| 2) *| 2 +| per_token,
-    };
-}
-
-/// Stamp the per-request terms of a sliding DFlash2 assistant on the target's config.
-pub fn stampDflashRequestTerms(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, directory: []const u8) !void {
-    if (!dflash_mod.probeIsDflash(io, allocator, directory)) return error.DflashAssistantRequired;
-    var cfg = try dflash_mod.parseConfig(io, allocator, directory);
-    defer cfg.deinit(allocator);
-    if (!cfg.isDflash2() or cfg.hidden_size != config.hidden_size or cfg.sliding_window < 2) return error.DflashTargetMismatch;
-    for (cfg.layer_types) |kind| if (kind != .sliding_attention) return error.DflashWindowUnsupported;
-    config.dflash.loaded = true;
-    if (arch_config.fact(config, "dflash_by_flag")) config.dflash.load_transient_bytes = (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).transient;
-    const terms = dflashRequestTerms(&cfg);
-    config.dflash.window_bytes = terms.window_bytes;
-    config.dflash.capture_bytes_per_token = terms.capture_bytes_per_token;
-}
-
-/// The serving bill a cold load reserves, read on the config the load will stamp with the drafter's request terms.
-fn coldServingBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, drafter_dir: []const u8, bill_fn: ?services_mod.LoadServingBillFn) u64 {
+/// The serving bill a cold load reserves.
+fn coldServingBillBytes(config: *const ModelConfig, bill_fn: ?services_mod.LoadServingBillFn) u64 {
     const bill = bill_fn orelse return 0;
-    var stamped = config.*;
-    if (!stamped.dflash.loaded and arch_config.fact(config, "dflash_by_flag") and drafter_dir.len > 0)
-        stampDflashRequestTerms(io, allocator, &stamped, drafter_dir) catch {};
-    return if (bill(&stamped, std.math.maxInt(u64))) |b| b.needed else 0;
+    return if (bill(config, std.math.maxInt(u64))) |b| b.needed else 0;
 }
 
 /// What a resident cold load reserves in the registry: the requirement its load preflight
 /// compares with free memory, so the gate and the preflight read one bill.
-pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, load_vision: bool, mtp_on: bool, no_drafter: bool, drafter_dir: []const u8, bill_fn: ?services_mod.LoadServingBillFn) !u64 {
-    var weights = (try arch_load.residentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on)) orelse
+pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, load_vision: bool, mtp_on: bool, bill_fn: ?services_mod.LoadServingBillFn) !u64 {
+    const weights = (try arch_load.residentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on)) orelse
         try sushiResidentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on);
-    const drafter = LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
-    defer drafter.deinit(allocator);
-    const is_sushi_quant = model_weights.usesSushiQuantMemoryBill(config);
-    const has_flag_drafter = arch_config.fact(config, "dflash_by_flag") and drafter.dir.len > 0;
-    var stamped = config.*;
-    if (has_flag_drafter) stampDflashRequestTerms(io, allocator, &stamped, drafter.dir) catch {};
-    var context: u64 = 0;
-    if (is_sushi_quant or has_flag_drafter) {
-        weights +|= try sushiAssistantLoadBytes(io, allocator, drafter.dir);
-        context = coldServingBillBytes(io, allocator, &stamped, drafter.dir, bill_fn);
-    }
-    return bills_mlx.loadRequirementBytes(&stamped, weights, mtp_on, context);
+    const context: u64 = if (model_weights.usesSushiQuantMemoryBill(config))
+        coldServingBillBytes(config, bill_fn)
+    else
+        0;
+    return bills_mlx.loadRequirementBytes(config, weights, mtp_on, context);
 }
 
 pub const StreamingBudgetRequest = struct {
@@ -491,8 +417,6 @@ pub const StreamingBudgetRequest = struct {
     budget: streaming_budget_mod.SsdBudgetChoice,
     mtp_flag: ?bool = null,
     load_vision: bool = false,
-    no_drafter: bool = true,
-    drafter_dir: []const u8 = "",
     settle_budget: *bills_machine.SettleBudget,
     /// Bytes ready ledger donors can cede above their seal floors (D90 amendment), credited to RAM-default sizing.
     cedable_bytes: u64 = 0,
@@ -560,10 +484,7 @@ pub fn resolveStreamingBudgetPlan(
         }
     }
 
-    const assistant_bytes: u64 = if (req.profile == .serve)
-        try streamedAssistantBytes(io, allocator, req.config, req.no_drafter, req.drafter_dir, req.model_dir)
-    else
-        0;
+    const assistant_bytes: u64 = 0;
     const geom = blk: {
         const span = load_clock.beginCatalog();
         defer span.end();
@@ -740,78 +661,7 @@ test "Sushi quant memory production pack CPU header audit" {
     const all = try sushiResidentLoadBytes(io, a, path, &cfg, true, true);
     try testing.expect(all > vision);
     try testing.expect(vision > text);
-    try testing.expectEqual(bills_mlx.loadRequirementBytes(&cfg, all, true, 0), try residentColdLoadBillBytes(io, a, &cfg, path, true, true, true, "", null));
-}
-
-test "the drafter is billed at its quantized resident bytes and its load transient joins the warmup" {
-    const io = std.testing.io;
-    const a = std.testing.allocator;
-    const gib: u64 = 1 << 30;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    // fc [1024, 2048] bf16 quantizes at gs 64; the codebook and the norm stay dense.
-    const header =
-        \\{"fc.weight":{"dtype":"BF16","shape":[1024,2048],"data_offsets":[0,4194304]},
-        \\"candidate_selector.predecessor_codebook":{"dtype":"BF16","shape":[256,128],"data_offsets":[4194304,4259840]},
-        \\"norm.weight":{"dtype":"BF16","shape":[2048],"data_offsets":[4259840,4263936]}}
-    ;
-    // Data bytes the header declares: the fc matrix, the codebook and the norm, all bf16.
-    const stored: u64 = (1024 * 2048 + 256 * 128 + 2048) * 2;
-    const body = try a.alloc(u8, 8 + header.len + stored);
-    defer a.free(body);
-    @memset(body, 0);
-    std.mem.writeInt(u64, body[0..8], header.len, .little);
-    @memcpy(body[8 .. 8 + header.len], header);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = body });
-    var path_buf: [512]u8 = undefined;
-    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-
-    const billed = try sushiAssistantLoadBytes(io, a, dir);
-    try testing.expect(billed < stored);
-    try testing.expectEqual((try dflash_mod.assistantLoadBytes(io, a, dir, dflash_mod.quantBitsFromEnv())).resident, billed);
-
-    var f = try @import("../billing/fixtures_test.zig").LoadBillFixtures.init();
-    defer f.deinit();
-    const bare = bills_mlx.loadRequirementBytes(&f.qwen, 44 * gib, false, 0);
-    f.qwen.dflash.load_transient_bytes = gib / 2;
-    try testing.expectEqual(bare + gib / 2, bills_mlx.loadRequirementBytes(&f.qwen, 44 * gib, false, 0));
-    // An MTP-on load pays both peaks, and a context bill still replaces them.
-    try testing.expectEqual(44 * gib + gib * 5 / 4 + gib / 2, bills_mlx.loadRequirementBytes(&f.qwen, 44 * gib, true, 0));
-    try testing.expectEqual(44 * gib + 6 * gib, bills_mlx.loadRequirementBytes(&f.qwen, 44 * gib, true, 6 * gib));
-}
-
-test "a cold load reads the serving bill on the config the load stamps with the drafter's request terms" {
-    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    const io = std.testing.io;
-    const a = std.testing.allocator;
-    const gib: u64 = 1 << 30;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var f = try @import("../billing/fixtures_test.zig").LoadBillFixtures.init();
-    defer f.deinit();
-    const Hook = struct {
-        fn bill(config: *const ModelConfig, _: u64) ?services_mod.LoadServingBill {
-            return .{ .requested_context = 0, .needed = if (config.dflash.loaded) 9 * (1 << 30) else 8 * (1 << 30), .max_context = 0, .kv_bits = 8, .chunk = 0 };
-        }
-    };
-    var cfg = f.qwen;
-    cfg.hidden_size = 64;
-    try testing.expectEqual(8 * gib, coldServingBillBytes(io, a, &cfg, "", Hook.bill));
-
-    try tmp.dir.createDirPath(io, "drafter");
-    var dd = try tmp.dir.openDir(io, "drafter", .{});
-    defer dd.close(io);
-    var path_buf: [512]u8 = undefined;
-    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const drafter = try std.fmt.allocPrint(a, "{s}/drafter", .{root});
-    defer a.free(drafter);
-    try dflash_mod.TinyFix.writeAssistant2(io, dd, drafter, mlx.gpuStream());
-    // The stamp refuses a full-attention layer; the fixture's config ships one.
-    const sliding = try std.mem.replaceOwned(u8, a, dflash_mod.TinyFix.ASSISTANT2_CONFIG, "\"full_attention\"", "\"sliding_attention\"");
-    defer a.free(sliding);
-    try dd.writeFile(io, .{ .sub_path = "config.json", .data = sliding });
-    try testing.expectEqual(9 * gib, coldServingBillBytes(io, a, &cfg, drafter, Hook.bill));
-    try testing.expect(!cfg.dflash.loaded);
+    try testing.expectEqual(bills_mlx.loadRequirementBytes(&cfg, all, true, 0), try residentColdLoadBillBytes(io, a, &cfg, path, true, true, null));
 }
 
 test "every real streamed pack and source on this box plans a streamed load" {
@@ -823,11 +673,6 @@ test "every real streamed pack and source on this box plans a streamed load" {
         .{ .name = "Qwen3.8-Flash-Next-Sushi-2.6bpw", .layout = .exl3_k4, .tower = 597_327_776 },
         .{ .name = "Qwen3.8-Flash-Next-Sushi-4bpw", .layout = .exl3_k4, .tower = 597_327_776 },
         .{ .name = "Qwen/Qwen3.8-Flash-Next", .layout = .bf16_fused, .tower = 597_327_776 },
-        .{ .name = "MiMo-V2.6-Flash-Sushi-2.3bpw", .layout = .exl3_k4, .tower = 1_457_188_864 },
-        .{ .name = "GLM-5.3-Flash-Sushi-2.3bpw", .layout = .exl3_k4, .tower = 493_389_824 },
-        .{ .name = "GLM-5.3-Flash-Sushi-2.5bpw", .layout = .exl3_k4, .tower = 493_389_824 },
-        .{ .name = "GLM-5.3-Flash-BF16", .layout = .bf16_individual, .tower = 1_127_254_016 },
-        .{ .name = "GLM-5.3-Flash-FP8", .layout = .fp8_individual, .tower = 1_127_254_016 },
     }) |case| {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try @import("../test_models.zig").packPath(&path_buf, case.name);
@@ -861,25 +706,6 @@ test "planExpertStreamingWith takes a resident drafter out of the expert cache" 
     try t.expectEqual(without.split.trunk + drafter, with.split.trunk);
     try t.expect(with.cache.slots_per_layer < without.cache.slots_per_layer);
     try t.expect(without.cache.cache_bytes - with.cache.cache_bytes >= drafter - drafter / 8);
-}
-
-test "max_concurrent resolves where the streaming plan decides residency: a resident Hy4 load joins up to its rows, not one request at a time (HY4_STQ_TINY)" {
-    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_parse.parseConfig(io, a, dir);
-    defer config.deinit(a);
-    config.has_vision = false;
-    const saved = server_state.max_concurrent_flag;
-    defer server_state.max_concurrent_flag = saved;
-    server_state.max_concurrent_flag = 8;
-    settings.applyModelSettings(&config, .{});
-    const budget: u64 = 64 << 30;
-    const plan = try planExpertStreamingWith(io, a, &config, dir, budget, false, 0);
-    streaming_budget_mod.applyStreamingPlan(&config, plan, budget);
-    try testing.expect(config.expert_resident);
-    const rows: u32 = @intCast(arch_sched.rowCap(&config) orelse return error.SkipZigTest);
-    try testing.expectEqual(@min(@as(u32, 8), rows), config.max_concurrent);
 }
 
 test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memory with zero shard re-opens and bit-identical results" {
@@ -945,19 +771,19 @@ test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memo
         .vocab_size = 512,
     };
 
-    const opens0 = catalog_mod.open_count.load(.monotonic);
-    const parses0 = catalog_mod.shard_parse_count.load(.monotonic);
+    const opens0 = catalog_mod.shared().open_count.load(.monotonic);
+    const parses0 = catalog_mod.shared().shard_parse_count.load(.monotonic);
     var cat = try CheckpointCatalog.open(a, io, root);
     defer cat.deinit();
-    try testing.expectEqual(opens0 + 1, catalog_mod.open_count.load(.monotonic));
-    try testing.expectEqual(parses0 + 2, catalog_mod.shard_parse_count.load(.monotonic));
+    try testing.expectEqual(opens0 + 1, catalog_mod.shared().open_count.load(.monotonic));
+    try testing.expectEqual(parses0 + 2, catalog_mod.shared().shard_parse_count.load(.monotonic));
 
     const geom = try computeStreamingGeometry(io, a, &cat, &cfg);
-    try testing.expectEqual(opens0 + 1, catalog_mod.open_count.load(.monotonic));
-    try testing.expectEqual(parses0 + 2, catalog_mod.shard_parse_count.load(.monotonic));
+    try testing.expectEqual(opens0 + 1, catalog_mod.shared().open_count.load(.monotonic));
+    try testing.expectEqual(parses0 + 2, catalog_mod.shared().shard_parse_count.load(.monotonic));
 
-    const opens_before_bisect = catalog_mod.open_count.load(.monotonic);
-    const parses_before_bisect = catalog_mod.shard_parse_count.load(.monotonic);
+    const opens_before_bisect = catalog_mod.shared().open_count.load(.monotonic);
+    const parses_before_bisect = catalog_mod.shared().shard_parse_count.load(.monotonic);
 
     const planner_fast = BudgetPlanner{
         .io = io,
@@ -992,8 +818,8 @@ test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memo
     const mem_fits_tenths = streaming_budget_mod.memoryBudgetThatFits(320, &pack_from_geom, false, 0, false, mem_readings);
     try testing.expect(mem_fits_tenths > 0);
 
-    try testing.expectEqual(opens_before_bisect, catalog_mod.open_count.load(.monotonic));
-    try testing.expectEqual(parses_before_bisect, catalog_mod.shard_parse_count.load(.monotonic));
+    try testing.expectEqual(opens_before_bisect, catalog_mod.shared().open_count.load(.monotonic));
+    try testing.expectEqual(parses_before_bisect, catalog_mod.shared().shard_parse_count.load(.monotonic));
     try testing.expect(fits_fast > 0);
     try testing.expect(floor_fast != null);
 
@@ -1007,11 +833,11 @@ test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memo
         .beside = 0,
         .mtp_on = false,
     };
-    const opens_u0 = catalog_mod.open_count.load(.monotonic);
-    const parses_u0 = catalog_mod.shard_parse_count.load(.monotonic);
+    const opens_u0 = catalog_mod.shared().open_count.load(.monotonic);
+    const parses_u0 = catalog_mod.shared().shard_parse_count.load(.monotonic);
     const fits_unprepared = streaming_budget_mod.streamedBudgetThatFits(top_budget, need_16, planner_unprepared);
-    try testing.expectEqual(opens_u0 + 1, catalog_mod.open_count.load(.monotonic));
-    try testing.expectEqual(parses_u0 + 2, catalog_mod.shard_parse_count.load(.monotonic));
+    try testing.expectEqual(opens_u0 + 1, catalog_mod.shared().open_count.load(.monotonic));
+    try testing.expectEqual(parses_u0 + 2, catalog_mod.shared().shard_parse_count.load(.monotonic));
     try testing.expectEqual(fits_fast, fits_unprepared);
 
     const plan_direct = try planExpertStreamingWith(io, a, &cfg, root, 16 << 30, false, 0);
@@ -1089,8 +915,8 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
     cat_scope.enter(io, a, root, &base_cfg, null);
     defer cat_scope.deinit();
     try testing.expect(cat_scope.active != null);
-    const opens0 = catalog_mod.open_count.load(.monotonic);
-    const parses0 = catalog_mod.shard_parse_count.load(.monotonic);
+    const opens0 = catalog_mod.shared().open_count.load(.monotonic);
+    const parses0 = catalog_mod.shared().shard_parse_count.load(.monotonic);
 
     {
         var cfg = base_cfg;
@@ -1144,8 +970,8 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
         try testing.expect(rs.resident_bytes > 0);
         try testing.expect(rs.expert_source_assigned);
     }
-    try testing.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
-    try testing.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+    try testing.expectEqual(opens0, catalog_mod.shared().open_count.load(.monotonic));
+    try testing.expectEqual(parses0, catalog_mod.shared().shard_parse_count.load(.monotonic));
 }
 
 fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, on_cooler: bool, with_all_bytes: bool, vision_bytes: u64) !streaming_budget_mod.StreamingPack {
@@ -1414,245 +1240,13 @@ test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tig
         const pinned_tight = (try streaming_budget_mod.solveMemoryBudgetForPack(&pinned_pack, tight_B, false, 0, false)).fits;
         try testing.expect(!pinned_tight.breakdown.resident);
 
-        const saved_ctx = server_state.server_config.max_context_size;
-        server_state.server_config.max_context_size = 262_144;
-        defer server_state.server_config.max_context_size = saved_ctx;
+        const saved_ctx = server_state.shared().server_config.max_context_size;
+        server_state.shared().server_config.max_context_size = 262_144;
+        defer server_state.shared().server_config.max_context_size = saved_ctx;
         const flag_res = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
         try testing.expect(flag_res.breakdown.resident);
         try testing.expectEqual(setting_res.breakdown.serving_bytes, flag_res.breakdown.serving_bytes);
         const flag_tight = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
         try testing.expect(!flag_tight.breakdown.resident);
-    }
-}
-
-test "LoadDrafterDir: Flash-Next loads a drafter only when --drafter names it, every other model also finds the pack's own" {
-    try test_note.needArchs(&.{ "qwen4", "glm5" });
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &path_buf);
-    const model_dir = path_buf[0..root_len];
-    try tmp.dir.createDirPath(io, "dflash2");
-    var beside = try tmp.dir.openDir(io, "dflash2", .{});
-    defer beside.close(io);
-    try beside.writeFile(io, .{ .sub_path = "config.json", .data = "{\"architectures\":[\"DFlash2DraftModel\"],\"dflash_config\":{\"block_size\":8,\"mask_token_id\":7,\"target_layer_ids\":[1,3]}}" });
-    const qwen = ModelConfig{ .model_type = "qwen4_exp" };
-    const other = ModelConfig{ .model_type = "not_a_served_arch" };
-    const beside_qwen = LoadDrafterDir.resolve(io, a, &qwen, false, "", model_dir);
-    defer beside_qwen.deinit(a);
-    try testing.expectEqualStrings("", beside_qwen.dir);
-    const beside_other = LoadDrafterDir.resolve(io, a, &other, false, "", model_dir);
-    defer beside_other.deinit(a);
-    try testing.expect(std.mem.endsWith(u8, beside_other.dir, "/dflash2"));
-    const named = LoadDrafterDir.resolve(io, a, &qwen, false, "/elsewhere/drafter", model_dir);
-    try testing.expectEqualStrings("/elsewhere/drafter", named.dir);
-    const refused = LoadDrafterDir.resolve(io, a, &qwen, true, "/elsewhere/drafter", model_dir);
-    try testing.expectEqualStrings("", refused.dir);
-}
-
-test "dflashRequestTerms saturates extreme geometry without integer overflow" {
-    var layers = [_]u32{ 1, 3 };
-    var cfg = dflash_mod.DflashConfig{
-        .num_hidden_layers = std.math.maxInt(u32),
-        .num_attention_heads = 1,
-        .num_key_value_heads = std.math.maxInt(u32),
-        .head_dim = std.math.maxInt(u32),
-        .hidden_size = std.math.maxInt(u32),
-        .intermediate_size = 1,
-        .rms_norm_eps = 1e-6,
-        .rope_theta = 10_000.0,
-        .sliding_window = std.math.maxInt(u32),
-        .layer_types = &.{},
-        .block_size = 8,
-        .mask_token_id = 0,
-        .target_layer_ids = &layers,
-    };
-    const terms = dflashRequestTerms(&cfg);
-    try testing.expectEqual(std.math.maxInt(u64), terms.window_bytes);
-    try testing.expectEqual(std.math.maxInt(u64), terms.capture_bytes_per_token);
-}
-
-test "issue #483: residentColdLoadBillBytes includes drafter assistant weights on resident BF16 dflash_by_flag packs" {
-    try @import("../test_note.zig").needArchs(&.{"qwen4"});
-    const io = std.testing.io;
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    // Minimal valid BF16 model pack (non-STQ: `quant_bits == 0`, `expert_layout == .bf16_fused`).
-    const model_hdr = "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[0,8192]}}";
-    const model_stored: usize = 64 * 64 * 2;
-    const model_body = try a.alloc(u8, 8 + model_hdr.len + model_stored);
-    defer a.free(model_body);
-    @memset(model_body, 0);
-    std.mem.writeInt(u64, model_body[0..8], model_hdr.len, .little);
-    @memcpy(model_body[8 .. 8 + model_hdr.len], model_hdr);
-    try tmp.dir.createDirPath(io, "model");
-    try tmp.dir.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = model_body });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "model/model.safetensors.index.json",
-        .data = "{\"weight_map\":{\"language_model.model.embed_tokens.weight\":\"model.safetensors\"}}",
-    });
-
-    // Minimal valid DFlash2 assistant dir beside it (matching `qwen4_exp.json` `hidden_size = 2560`).
-    const dr_hdr = "{\"fc.weight\":{\"dtype\":\"BF16\",\"shape\":[1024,2048],\"data_offsets\":[0,4194304]}}";
-    const dr_stored: usize = 1024 * 2048 * 2;
-    const dr_body = try a.alloc(u8, 8 + dr_hdr.len + dr_stored);
-    defer a.free(dr_body);
-    @memset(dr_body, 0);
-    std.mem.writeInt(u64, dr_body[0..8], dr_hdr.len, .little);
-    @memcpy(dr_body[8 .. 8 + dr_hdr.len], dr_hdr);
-    try tmp.dir.createDirPath(io, "drafter");
-    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/model.safetensors", .data = dr_body });
-    const dr_cfg =
-        \\{"model_type":"qwen3","is_causal":false,
-        \\ "dflash_config":{"block_size":8,"mask_token_id":1,"target_layer_ids":[1,3],
-        \\   "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16},
-        \\ "hidden_size":2560,"num_hidden_layers":1,"num_attention_heads":16,"num_key_value_heads":4,"head_dim":128,
-        \\ "intermediate_size":4096,"rms_norm_eps":1e-6,"sliding_window":2048,
-        \\ "rope_parameters":{"rope_theta":10000.0,"rope_type":"default"},
-        \\ "layer_types":["sliding_attention"]}
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/config.json", .data = dr_cfg });
-
-    var root_buf: [512]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    const model_dir = try std.fs.path.join(a, &.{ root, "model" });
-    defer a.free(model_dir);
-    const drafter_dir = try std.fs.path.join(a, &.{ root, "drafter" });
-    defer a.free(drafter_dir);
-
-    var cfg = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
-    defer cfg.deinit(a);
-    cfg.quant_bits = 0;
-    cfg.expert_layout = .bf16_fused;
-    cfg.expert_streaming = false;
-    try testing.expect(!model_weights.usesSushiQuantMemoryBill(&cfg));
-    try testing.expect(arch_config.fact(&cfg, "dflash_by_flag"));
-
-    const assistant_bytes = try sushiAssistantLoadBytes(io, a, drafter_dir);
-    try testing.expect(assistant_bytes > 0);
-    const bill_no_drafter = try residentColdLoadBillBytes(io, a, &cfg, model_dir, false, false, true, "", null);
-    const bill_with_drafter = try residentColdLoadBillBytes(io, a, &cfg, model_dir, false, false, false, drafter_dir, null);
-    try testing.expect(bill_with_drafter >= bill_no_drafter + assistant_bytes);
-
-    // Passing a `bill_fn` must receive the stamped DFlash2 config (`dflash.loaded == true`, `load_transient_bytes > 0`)
-    // and add its serving `context` onto the cold-load bill.
-    const StubBill = struct {
-        var saw_loaded: bool = false;
-        var saw_transient: u64 = 0;
-        const stub_ctx: u64 = 8 << 30;
-        fn bill(c: *const ModelConfig, _: u64) ?services_mod.LoadServingBill {
-            saw_loaded = c.dflash.loaded;
-            saw_transient = c.dflash.load_transient_bytes;
-            return .{ .needed = stub_ctx, .requested_context = 4096, .max_context = 4096, .kv_bits = 8, .chunk = 512 };
-        }
-    };
-    StubBill.saw_loaded = false;
-    StubBill.saw_transient = 0;
-    const bill_with_ctx = try residentColdLoadBillBytes(io, a, &cfg, model_dir, false, false, false, drafter_dir, &StubBill.bill);
-    try testing.expect(StubBill.saw_loaded);
-    try testing.expect(StubBill.saw_transient > 0);
-    try testing.expect(bill_with_ctx > bill_with_drafter);
-}
-
-test "resolveStreamingBudgetPlan: total-memory budget stamps expert_memory_budget_tenths before packFromGeometry so extra resident bytes match runtime" {
-    try test_note.needArchs(&.{"hy4flash"});
-    const a = testing.allocator;
-    const io = testing.io;
-    const status_mod = @import("../status.zig");
-    const gib: u64 = 1 << 30;
-    const mib: u64 = 1 << 20;
-
-    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, "src/hy4flash/fixtures/hy_v4_flash.json", a, .limited(1 << 20));
-    defer a.free(cfg_json);
-
-    // Minimal sparse BF16 fused-bank fixture (trunk + 41 routed layers of tiny 512x16x16 banks) so
-    // resolveStreamingBudgetPlan exercises the full total-memory solver without large files on disk.
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-
-    const trunk_bytes: u64 = 16 * mib;
-    const bank_bytes: u64 = 512 * 16 * 16 * 2; // 256 KiB per bank
-    var hdr: std.Io.Writer.Allocating = .init(a);
-    defer hdr.deinit();
-    var idx: std.Io.Writer.Allocating = .init(a);
-    defer idx.deinit();
-    var off: u64 = 0;
-    try hdr.writer.writeAll("{");
-    try idx.writer.writeAll("{\"weight_map\":{");
-    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
-    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
-    off += trunk_bytes;
-    for (1..42) |l| {
-        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
-        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{l});
-        off += bank_bytes;
-        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
-        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{l});
-        off += bank_bytes;
-    }
-    try hdr.writer.writeAll("}");
-    try idx.writer.writeAll("}}");
-    {
-        var f = try tmp.dir.createFile(io, "model-00001-of-00001.safetensors", .{ .truncate = true });
-        defer f.close(io);
-        var len_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &len_buf, hdr.written().len, .little);
-        try f.writePositionalAll(io, &len_buf, 0);
-        try f.writePositionalAll(io, hdr.written(), 8);
-        try f.setLength(io, 8 + hdr.written().len + off);
-    }
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const model_dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-
-    const saved_mem = status_mod.total_mem_override;
-    defer status_mod.total_mem_override = saved_mem;
-    status_mod.total_mem_override = 256 * gib;
-
-    // Case 1: --memory-budget-gb 32 on a 256 GiB Mac with no overrides -> must bill 0 RowCache bytes.
-    {
-        var cfg = try model_parse.parseConfigFromJson(a, cfg_json);
-        defer cfg.deinit(a);
-        var settle: bills_machine.SettleBudget = .{};
-        const rs = try resolveStreamingBudgetPlan(io, a, .{
-            .profile = .serve,
-            .model_dir = model_dir,
-            .config = &cfg,
-            .budget = .{ .bytes = 32 * gib, .tenths = 320, .mode = .total_memory, .origin = .flag, .setting_ignored = false },
-            .mtp_flag = false,
-            .load_vision = false,
-            .settle_budget = &settle,
-        });
-        try testing.expectEqual(@as(u32, 320), cfg.expert_memory_budget_tenths);
-        try testing.expectEqual(@as(u64, 0), admission.residentExtra(&cfg));
-        try testing.expectEqual(rs.geom.raw_split.trunk, rs.pack.?.split.trunk);
-    }
-
-    // Case 2: model-settings memory_budget_gb=32 overridden by CLI --memory-budget-gb 192 on a 256 GiB Mac ->
-    // packFromGeometry must see 1920 tenths and bill the full 802 MiB (1M rows/table + doorkeepers) matching runtime.
-    {
-        var cfg = try model_parse.parseConfigFromJson(a, cfg_json);
-        defer cfg.deinit(a);
-        cfg.overrides.memory_budget_tenths = 320;
-        var settle: bills_machine.SettleBudget = .{};
-        const rs = try resolveStreamingBudgetPlan(io, a, .{
-            .profile = .serve,
-            .model_dir = model_dir,
-            .config = &cfg,
-            .budget = .{ .bytes = 192 * gib, .tenths = 1920, .mode = .total_memory, .origin = .flag, .setting_ignored = false },
-            .mtp_flag = false,
-            .load_vision = false,
-            .settle_budget = &settle,
-        });
-        try testing.expectEqual(@as(u32, 1920), cfg.expert_memory_budget_tenths);
-        const expected_extra: u64 = 802 * mib + 4 * @sizeOf(@import("../engram_store.zig").RowCache);
-        try testing.expectEqual(expected_extra, admission.residentExtra(&cfg));
-        try testing.expectEqual(rs.geom.raw_split.trunk + expected_extra, rs.pack.?.split.trunk);
     }
 }

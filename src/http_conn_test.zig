@@ -6,6 +6,7 @@ const ws_mod = @import("ws.zig");
 const http_routes = @import("http_routes.zig");
 const ByteBudget = @import("byte_budget.zig").ByteBudget;
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const sut = @import("http_conn.zig");
 const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
@@ -516,9 +517,9 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
 fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     Conn.linger_ms = 20;
     defer Conn.linger_ms = Conn.LINGER_MS;
-    const was_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const was_shutdown = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(was_shutdown, .release);
+        runtime_state.shared().shutdown_requested.store(was_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     server_state.drainShutdownWakeIfNotRequested();
@@ -571,7 +572,7 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     try testing.expectEqual(!close_delimited, closed.load(.acquire));
 
     if (stop_server) {
-        server_state.shutdown_requested.store(true, .release);
+        runtime_state.shared().shutdown_requested.store(true, .release);
         server_state.wakeShutdown();
         // A stray byte wakes the close's poll when no wake pipe is open yet.
         _ = std.c.send(sv[1], "x", 1, 0);
@@ -1174,7 +1175,7 @@ fn readAgainst(o: ReadOpts) !ReadResult {
     var st: State = .{};
     if (o.shutdown_first) {
         _ = std.c.send(sv[1], o.sent.ptr, o.sent.len, 0);
-        server_state.shutdown_requested.store(true, .release);
+        runtime_state.shared().shutdown_requested.store(true, .release);
     }
     const t0 = nowMsMonotonic(t.io);
     const reader = try std.Thread.spawn(.{}, struct {
@@ -1197,7 +1198,7 @@ fn readAgainst(o: ReadOpts) !ReadResult {
     while (!st.done.load(.acquire) and waited < o.wait_ms) : (waited += 5) {
         std.Io.sleep(t.io, .fromMilliseconds(5), .real) catch {};
         if (o.shutdown_after_ms) |s| if (waited >= s and shut_at == 0) {
-            server_state.shutdown_requested.store(true, .release);
+            runtime_state.shared().shutdown_requested.store(true, .release);
             server_state.wakeShutdown();
             shut_at = nowMsMonotonic(t.io) - t0;
         };
@@ -1208,7 +1209,7 @@ fn readAgainst(o: ReadOpts) !ReadResult {
     const reply = try drainReply(t.allocator, sv[1]);
     _ = std.c.close(sv[1]);
     reader.join();
-    server_state.shutdown_requested.store(false, .release);
+    runtime_state.shared().shutdown_requested.store(false, .release);
     server_state.drainShutdownWakeIfNotRequested();
     conn.close();
     return .{ .returned = returned, .ms = if (returned) st.ms - shut_at else -1, .outcome = if (st.outcome) |x| std.meta.activeTag(x) else null, .len = st.len, .reply = reply, .body = st.body };
@@ -1236,7 +1237,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
     var limit = std.atomic.Value(usize).init(o.ws_limit);
     if (o.shutdown_first) {
         _ = std.c.send(sv[1], o.sent.ptr, o.sent.len, 0);
-        server_state.shutdown_requested.store(true, .release);
+        runtime_state.shared().shutdown_requested.store(true, .release);
     }
     const t0 = nowMsMonotonic(t.io);
     const use_arena = o.sent.len >= (2 << 20);
@@ -1268,7 +1269,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
     while (!st.done.load(.acquire) and waited < o.wait_ms) : (waited += 5) {
         std.Io.sleep(t.io, .fromMilliseconds(5), .real) catch {};
         if (o.shutdown_after_ms) |s| if (waited >= s and shut_at == 0) {
-            server_state.shutdown_requested.store(true, .release);
+            runtime_state.shared().shutdown_requested.store(true, .release);
             server_state.wakeShutdown();
             shut_at = nowMsMonotonic(t.io) - t0;
         };
@@ -1278,7 +1279,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
     sender.join();
     _ = std.c.close(sv[1]);
     reader.join();
-    server_state.shutdown_requested.store(false, .release);
+    runtime_state.shared().shutdown_requested.store(false, .release);
     server_state.drainShutdownWakeIfNotRequested();
     conn.close();
     return .{ .returned = returned, .ms = if (returned) st.ms - shut_at else -1, .err = st.err, .messages = st.messages };
@@ -1343,8 +1344,8 @@ test "Conn.read: a shutdown ends a read with bytes waiting, held by the reader o
     var buf: [8]u8 = undefined;
     try t.expectEqual(@as(usize, 8), try conn.read(&buf, null));
     try t.expect(conn.reader().bufferedLen() > 0);
-    server_state.shutdown_requested.store(true, .release);
-    defer server_state.shutdown_requested.store(false, .release);
+    runtime_state.shared().shutdown_requested.store(true, .release);
+    defer runtime_state.shared().shutdown_requested.store(false, .release);
     try expectError(error.Shutdown, conn.read(&buf, null));
     // Bytes in the socket and none held.
     conn.reader().tossBuffered();
@@ -1355,9 +1356,9 @@ test "Conn.read: a shutdown ends a read with bytes waiting, held by the reader o
 test "Conn.read: unbounded wait with wake pipe wakes immediately on shutdown" {
     const t = std.testing;
     try t.expect(server_state.ensureShutdownWake() >= 0);
-    const prev = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(prev, .release);
+        runtime_state.shared().shutdown_requested.store(prev, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     server_state.drainShutdownWakeIfNotRequested();
@@ -1381,7 +1382,7 @@ test "Conn.read: unbounded wait with wake pipe wakes immediately on shutdown" {
     }.run, .{ &conn, &st });
     var wait: @import("test_wait.zig").Bounded = .{ .what = "unbounded Conn.read to park" };
     while (Conn.awaitingReaders() <= before) try wait.tick();
-    server_state.shutdown_requested.store(true, .release);
+    runtime_state.shared().shutdown_requested.store(true, .release);
     server_state.wakeShutdown();
     reader.join();
     try t.expect(st.done.load(.acquire));
@@ -1807,9 +1808,9 @@ test "SocketWriter: a shutdown wakes a write blocked on a full socket buffer and
     const prev_limit = sut.send_limit_ms;
     sut.send_limit_ms = 2000;
     defer sut.send_limit_ms = prev_limit;
-    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev_shutdown = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(prev_shutdown, .release);
+        runtime_state.shared().shutdown_requested.store(prev_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     _ = server_state.ensureShutdownWake();
@@ -1855,7 +1856,7 @@ test "SocketWriter: a shutdown wakes a write blocked on a full socket buffer and
     const th = try std.Thread.spawn(.{}, State.run, .{&st});
     const wd = try std.Thread.spawn(.{}, State.watch, .{&st});
     st.started.waitUncancelable(t.io);
-    server_state.shutdown_requested.store(true, .release);
+    runtime_state.shared().shutdown_requested.store(true, .release);
     server_state.wakeShutdown();
     th.join();
     wd.join();
@@ -2229,9 +2230,9 @@ test "import reader enforces its reserved length independently of the general re
 
 test "Conn.close closes immediately for silent/stalled sockets and errored streams, and lingers briefly on WebSocket sessions" {
     const t = std.testing;
-    const was_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const was_shutdown = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(was_shutdown, .release);
+        runtime_state.shared().shutdown_requested.store(was_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     server_state.drainShutdownWakeIfNotRequested();
@@ -2496,8 +2497,8 @@ test "readChunkedRequest: read error mid-chunked body does not double-free out b
         // The write fails only once the RST is in.
         try t.expect(waitUntilReadableForTest(pair.server_fd, 2_000));
 
-        const prev_shutdown = server_state.shutdown_requested.swap(true, .acq_rel);
-        defer server_state.shutdown_requested.store(prev_shutdown, .release);
+        const prev_shutdown = runtime_state.shared().shutdown_requested.swap(true, .acq_rel);
+        defer runtime_state.shared().shutdown_requested.store(prev_shutdown, .release);
 
         try expectError(error.WriteFailed, readChunkedRequest(t.allocator, &conn, 2_000, head, "10\r\nabc", 64 * 1024));
     }

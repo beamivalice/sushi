@@ -21,9 +21,9 @@ pub fn dryWarmEligible(is_stream: bool, has_plan: bool, sealed: bool, tp_on: boo
     return is_stream and has_plan and !sealed and !tp_on and session_off;
 }
 
-/// Convenience wrapper over `dryWarmEligible` reading `core.sealed` and `plan.session.mode == .off`.
+/// Convenience wrapper over `dryWarmEligible` reading `core.sealed` and `plan.current().mode == .off`.
 pub fn dryWarmEligibleNow(is_stream: bool, has_plan: bool, tp_on: bool) bool {
-    return dryWarmEligible(is_stream, has_plan, core.sealed, tp_on, plan.session.mode == .off);
+    return dryWarmEligible(is_stream, has_plan, core.isSealed(), tp_on, plan.current().mode == .off);
 }
 
 /// Parameterized RAII guard enabling `Core.dry_makes = true` and restoring the prior value on `end()`.
@@ -33,13 +33,20 @@ pub fn DryMakesGuardFor(comptime Core: type) type {
         prev: bool,
 
         pub fn begin() @This() {
-            const prev = Core.dry_makes;
-            Core.dry_makes = true;
+            const prev = if (@hasDecl(Core, "setDryMakes")) Core.setDryMakes(true) else blk: {
+                const p = Core.dry_makes;
+                Core.dry_makes = true;
+                break :blk p;
+            };
             return .{ .prev = prev };
         }
 
         pub fn end(self: @This()) void {
-            Core.dry_makes = self.prev;
+            if (@hasDecl(Core, "setDryMakes")) {
+                _ = Core.setDryMakes(self.prev);
+            } else {
+                Core.dry_makes = self.prev;
+            }
         }
     };
 }
@@ -323,9 +330,9 @@ test "probe_driver: recordPasses explores all driver branches and cleans up on e
             if (ctx.fail_on) |fo| if (call_idx == fo) return error.OutOfMemory;
             var rec = plan.Recorder.begin(gpa);
             defer rec.deinit();
-            const prev = plan.session;
-            plan.session = .{ .mode = .dry, .recorder = &rec, .driver = driver };
-            defer plan.session = prev;
+            const prev = plan.current().*;
+            plan.current().* = .{ .mode = .dry, .recorder = &rec, .driver = driver };
+            defer plan.current().* = prev;
             const take_big = plan.choose(@src(), bool, false);
             const r = try rec.ask(if (take_big) 4096 else 1024, false, false);
             rec.free(r);
@@ -359,9 +366,9 @@ test "probe_driver: recordChecked passes identical fills and reports pass_count 
         fn f(mode: Mode, gpa: std.mem.Allocator, seed: Seed, driver: *plan.Driver) !plan_trace.Trace {
             var rec = plan.Recorder.begin(gpa);
             defer rec.deinit();
-            const prev = plan.session;
-            plan.session = .{ .mode = .dry, .recorder = &rec, .driver = driver };
-            defer plan.session = prev;
+            const prev = plan.current().*;
+            plan.current().* = .{ .mode = .dry, .recorder = &rec, .driver = driver };
+            defer plan.current().* = prev;
 
             const arm = plan.choose(@src(), bool, false);
             if (mode == .branch_steers and seed == .ramp and arm) {
@@ -479,17 +486,17 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
         pub fn beginRecording(how: How, rec: *plan.Recorder) !void {
             begin_calls += 1;
             switch (how) {
-                .real => plan.session = .{ .mode = .real, .recorder = rec },
+                .real => plan.current().* = .{ .mode = .real, .recorder = rec },
                 .dry => |d| {
                     last_fill = d.fill;
-                    plan.session = .{ .mode = .dry, .recorder = rec, .driver = d.driver };
+                    plan.current().* = .{ .mode = .dry, .recorder = rec, .driver = d.driver };
                 },
             }
         }
 
         pub fn endRecording() !void {
             end_calls += 1;
-            plan.session = .{};
+            plan.current().* = .{};
         }
     };
 
@@ -515,7 +522,7 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
             if (!MockCore.dry_makes) return error.TestUnexpectedResult;
             c.calls.* += 1;
             // Intentionally allocate without freeing to prove no PlanEscape validation overhead runs.
-            _ = try plan.session.recorder.?.ask(1024, false, false);
+            _ = try plan.current().recorder.?.ask(1024, false, false);
             const arm = plan.choose(@src(), bool, false);
             const r: u8 = if (arm) @backingInt(plan.choose(@src(), Route, .hit)) else 9;
             try c.seen.put(t.allocator, .{ @intFromBool(arm), r }, {});
@@ -527,7 +534,7 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
     try t.expectEqual(@as(usize, 4), MockCore.begin_calls);
     try t.expectEqual(@as(usize, 4), MockCore.end_calls);
     try t.expect(!MockCore.dry_makes);
-    try t.expectEqual(plan.Mode.off, plan.session.mode);
+    try t.expectEqual(plan.Mode.off, plan.current().mode);
     for ([_][2]u8{ .{ 0, 9 }, .{ 1, 0 }, .{ 1, 1 }, .{ 1, 2 } }) |want| {
         try t.expect(seen.contains(want));
     }
@@ -549,7 +556,7 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
     try t.expectEqual(@as(usize, 2), err_calls);
     try t.expectEqual(MockCore.begin_calls, MockCore.end_calls);
     try t.expect(!MockCore.dry_makes);
-    try t.expectEqual(plan.Mode.off, plan.session.mode);
+    try t.expectEqual(plan.Mode.off, plan.current().mode);
 
     // 3. Recorder OOM flag propagates as error.OutOfMemory and restores dry_makes.
     var oom_calls: usize = 0;
@@ -560,7 +567,7 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
     }, struct {
         fn run(c: Ctx) !void {
             c.calls.* += 1;
-            plan.session.recorder.?.oom = true;
+            plan.current().recorder.?.oom = true;
         }
     }.run));
     try t.expectEqual(@as(usize, 1), oom_calls);
@@ -585,7 +592,7 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
     try t.expectEqual(@as(usize, 2), prep_count);
     try t.expectEqual(MockCore.Fill.ramp, MockCore.last_fill);
     try t.expect(!MockCore.dry_makes);
-    try t.expectEqual(plan.Mode.off, plan.session.mode);
+    try t.expectEqual(plan.Mode.off, plan.current().mode);
 }
 
 test "probe_driver: dryWarmEligible requires stream, plan, unsealed, non-TP, and off session" {
@@ -598,13 +605,13 @@ test "probe_driver: dryWarmEligible requires stream, plan, unsealed, non-TP, and
     try t.expect(!dryWarmEligible(true, true, false, false, false));
 
     const was_sealed = core.sealed;
-    const prev_session = plan.session;
+    const prev_session = plan.current().*;
     defer {
         core.sealed = was_sealed;
-        plan.session = prev_session;
+        plan.current().* = prev_session;
     }
     core.sealed = false;
-    plan.session = .{ .mode = .off };
+    plan.current().* = .{ .mode = .off };
     try t.expect(dryWarmEligibleNow(true, true, false));
     try t.expect(!dryWarmEligibleNow(false, true, false));
     try t.expect(!dryWarmEligibleNow(true, false, false));
@@ -614,8 +621,8 @@ test "probe_driver: dryWarmEligible requires stream, plan, unsealed, non-TP, and
     try t.expect(!dryWarmEligibleNow(true, true, false));
     core.sealed = false;
 
-    plan.session = .{ .mode = .dry };
+    plan.current().* = .{ .mode = .dry };
     try t.expect(!dryWarmEligibleNow(true, true, false));
-    plan.session = .{ .mode = .narrow };
+    plan.current().* = .{ .mode = .narrow };
     try t.expect(!dryWarmEligibleNow(true, true, false));
 }

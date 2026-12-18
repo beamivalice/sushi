@@ -121,7 +121,7 @@ fn classifyKernel(k: core.KernelStat, prof_steps: usize, total_rows: usize) Stag
 
 fn solo(xfm: *Trunk, req: *dsv.Request, ids: []const u32) !mlx.mlx_array {
     var ctx = xfm.defaultCtx();
-    ctx.arch_ctx.dsv41.request = req;
+    @import("dsv41_state.zig").ctxOf(&ctx).request = req;
     ctx.cache.step = req.position();
     const input = blk: {
         const side = mlx.engine.enter(xfm.outStream());
@@ -287,9 +287,8 @@ fn profileStages(s: *Sample, label: []const u8) !StageStats {
     var ids: [max_total_rows]u32 = undefined;
     const total_rows = s.totalRows();
     try core.sync();
-    const old_prof = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = old_prof;
+    const old_prof = core.setKernelProfHook(true);
+    defer _ = core.setKernelProfHook(old_prof);
     core.resetKernelProfile();
     defer core.resetKernelProfile();
     for (0..prof_steps) |_| {
@@ -483,8 +482,9 @@ fn withLoadedModel(run: *report.Run, comptime body: fn (*report.Run, *Trunk, *ds
     const opts = try parseOpts(run);
     var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
-    if (cfg.dsv41 == null or !cfg.dsv41.?.widthExactLayout()) return error.Dsv41RowsNotWidthExact;
-    cfg.stream_mtp_head = cfg.dsv41.?.dspark.block > 0;
+    const dsv_cfg = @import("dsv41_config.zig");
+    if (dsv_cfg.ofPtr(&cfg) == null or !dsv_cfg.ofPtr(&cfg).?.widthExactLayout()) return error.Dsv41RowsNotWidthExact;
+    cfg.stream_mtp_head = dsv_cfg.ofPtr(&cfg).?.dspark.block > 0;
     const job = load_cooler.JobTurn.begin(null, &cfg);
     defer job.end();
     const tier = streaming_budget.ramDefaultTierFor(&cfg) orelse return error.Dsv41RowsStreamed;

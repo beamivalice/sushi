@@ -1329,11 +1329,12 @@ pub fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, 
 
 test "initHost names its arch from birth without GPU scalar allocations or cells" {
     try mlx.requireGpu();
-    const registry = @import("arch/registry.zig");
-    const tag = registry.ofModelType("deepseek_v41") orelse return error.SkipZigTest;
+    const arch_meta = @import("arch/meta.zig");
+    const arch_handle = @import("arch/handle.zig");
+    const tag = arch_meta.ofModelType("deepseek_v41") orelse return error.SkipZigTest;
     var shell = try Trunk.initHost(std.testing.allocator, .{ .model_type = "deepseek_v41" }, mlx.gpuStream());
     defer shell.deinit();
-    try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&shell)));
+    try std.testing.expectEqual(tag, arch_handle.handleOf(&shell).tag);
     try std.testing.expect(shell.scalars.half.ctx == null);
     try std.testing.expect(shell.scalars.one.ctx == null);
     try std.testing.expect(shell.cells.bits_cache == null);
@@ -1381,7 +1382,7 @@ test "a missing weight is a load ERROR, not a process exit (issue #217)" {
 }
 
 test "layer_weights: oversized weight names return NameTooLong or null instead of panicking" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const alloc = testing.allocator;
     var w = model_weights.Weights.init(alloc);
@@ -2127,7 +2128,7 @@ test "mimo v2 fused qkv split keeps asymmetric value rows" {
 
 test "sushi coder uniform qwen4 and mimo banks preserve stored handles" {
     const t = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     for ([_][]const u8{ "language_model.model", "model", "language_model.mtp" }) |prefix| {
         var w = Weights.init(t.allocator);
@@ -2476,7 +2477,7 @@ test "a streamed layer holds no routed bank, so it has no routed shape and raise
 }
 
 test "maybeTransposeForBf16 leaves weight untouched and frees transposed array on OOM" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     var w = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(w);
@@ -2495,7 +2496,7 @@ test "maybeTransposeForBf16 leaves weight untouched and frees transposed array o
 }
 
 test "scaleTriple leaves arrays untouched on OOM and transfers cleanly on success" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const k = try mlx.newFloat(0.25);
     defer _ = mlx.mlx_array_free(k);
@@ -2559,7 +2560,7 @@ test "scaleTriple leaves arrays untouched on OOM and transfers cleanly on succes
 }
 
 test "splitFusedQkvAsymRows frees current split cleanly on OOM without double-free" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     var fused = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(fused);
@@ -2592,7 +2593,7 @@ test "splitFusedQkvAsymRows frees current split cleanly on OOM without double-fr
 }
 
 test "computeQuantParams and detectQuantBits reject corrupt geometry instead of silently guessing" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const mk = struct {
         fn arr(shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
@@ -2744,7 +2745,7 @@ test "computeQuantParams and detectQuantBits reject corrupt geometry instead of 
 }
 
 test "loadHcWeights drops consumed scaled sources from Weights while preserving aliased weights" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const alloc = testing.allocator;
     const hc: u32 = 4;
@@ -2843,7 +2844,7 @@ test "loadHcWeights drops consumed scaled sources from Weights while preserving 
 test "L7 differential parity: Exl3LayerIndex + loadSwitchMlpBankIndexed matches unindexed loadSwitchMlpBank" {
     const t = std.testing;
     const alloc = t.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var cfg = exl3SwitchBankConfig(.{ .n = 64 });

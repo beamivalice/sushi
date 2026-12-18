@@ -5,6 +5,7 @@
 const std = @import("std");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
+const runtime_state = @import("runtime_state.zig");
 const hf_pull = @import("hf_pull.zig");
 const update = @import("update.zig");
 const download_progress = @import("download_progress.zig");
@@ -429,6 +430,10 @@ const max_sleep_s: i64 = 60 * 60;
 
 /// Called once at serve start: `on` is false under `--no-update-check`, `auto` is the settings file's choice;
 /// `known` outlives the process.
+fn watchAbi(ptr: [*]const u8, len: usize) callconv(.c) void {
+    watch(ptr[0..len]);
+}
+
 pub fn configure(io: std.Io, on: bool, auto: bool, known: []const Known) void {
     _ = std.c.pthread_mutex_lock(&mu);
     server_io = io;
@@ -437,6 +442,7 @@ pub fn configure(io: std.Io, on: bool, auto: bool, known: []const Known) void {
     _ = std.c.pthread_mutex_unlock(&mu);
     wake_io = io;
     wake_ready.store(true, .release);
+    runtime_state.shared().pack_watch_fn = if (on) watchAbi else null;
     setAuto(auto);
 }
 

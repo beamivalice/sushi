@@ -1,4 +1,4 @@
-//! Configure-time dependency, SDK, MLX stage, git metadata, and arch build_roots.zon checks.
+//! Configure-time dependency, SDK, git metadata, and arch build_roots.zon checks.
 const std = @import("std");
 
 pub fn buildRootHandle(b: *std.Build) std.Io.Dir {
@@ -30,25 +30,6 @@ pub fn resolveMacosSdk(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const
     return b.dupe(sdk);
 }
 
-/// Fail before linking if the local MLX stage or kernel headers are missing.
-pub fn verifyMlxStage(b: *std.Build) void {
-    const stage_ok = blk: {
-        buildRootHandle(b).access(b.graph.io, "lib/mlx/lib/libmlxc.dylib", .{}) catch break :blk false;
-        buildRootHandle(b).access(b.graph.io, "lib/mlx/lib/mlx.metallib", .{}) catch break :blk false;
-        buildRootHandle(b).access(b.graph.io, "lib/mlx/.version", .{}) catch break :blk false;
-        buildRootHandle(b).access(b.graph.io, "lib/mlx-src/mlx/backend/metal/kernels/utils.h", .{}) catch break :blk false;
-        break :blk true;
-    };
-    if (!stage_ok) {
-        std.debug.print(
-            "\n[sushi] lib/mlx is not staged (self-built mlx + mlx-c). Run:\n" ++
-                "  git submodule update --init lib/mlx-src lib/mlxc-src && ./scripts/build-mlx.sh\n\n",
-            .{},
-        );
-        std.process.exit(1);
-    }
-}
-
 /// Build-time `git describe --tags --always --dirty` output in the repo root.
 /// Returns `""` (rendered as `unknown` by `--version`) when `.git` or `git` is unavailable.
 pub fn readGitDescribe(b: *std.Build) []const u8 {
@@ -63,23 +44,6 @@ pub fn readGitDescribe(b: *std.Build) []const u8 {
     return if (trimmed.len == 0) "" else b.dupe(trimmed);
 }
 
-/// A pinned revision (`key` "mlx=" or "mlxc=") from lib/mlx/.version, written
-/// by scripts/build-mlx.sh as "mlx=<sha> mlxc=<sha> target=<ver>". Returns
-/// null when not staged yet.
-pub fn readMlxPin(b: *std.Build, key: []const u8) ?[]const u8 {
-    const bytes = buildRootHandle(b).readFileAlloc(
-        b.graph.io,
-        "lib/mlx/.version",
-        b.allocator,
-        .limited(256),
-    ) catch return null;
-    b.dependOnFileContents(b.path("lib/mlx/.version"));
-    var it = std.mem.tokenizeScalar(u8, std.mem.trim(u8, bytes, " \t\r\n"), ' ');
-    while (it.next()) |tok| {
-        if (std.mem.startsWith(u8, tok, key)) return b.dupe(tok[key.len..]);
-    }
-    return null;
-}
 
 /// What an arch folder declares to the build in `src/<arch>/build_roots.zon`, so the shared build names no arch: an
 /// offline tool built in place of the server by `-D<option>=true` (the tool itself is in the arch's `tools`), and the

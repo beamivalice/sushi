@@ -78,12 +78,12 @@ pub const SegmentCache = struct {
         const io = self.lock();
         defer self.mu.unlock(io);
         const node = self.map.get(segment) orelse {
-            cache_stats.process.recordTokenLookup(false);
+            cache_stats.shared().process.recordTokenLookup(false);
             return false;
         };
         try out.appendSlice(out_gpa, node.ids);
         self.touchHitLocked(node);
-        cache_stats.process.recordTokenLookup(true);
+        cache_stats.shared().process.recordTokenLookup(true);
         return true;
     }
 
@@ -147,7 +147,7 @@ pub const SegmentCache = struct {
 
     fn grow(self: *SegmentCache, n: usize) void {
         self.used += n;
-        cache_stats.process.addTokenBytes(@intCast(n));
+        cache_stats.shared().process.addTokenBytes(@intCast(n));
     }
 
     fn touchHitLocked(self: *SegmentCache, node: *Node) void {
@@ -192,8 +192,8 @@ pub const SegmentCache = struct {
             self.prob_used -= n;
         }
         self.used -= n;
-        cache_stats.process.addTokenBytes(-@as(i64, @intCast(n)));
-        if (evicted) cache_stats.process.recordTokenEviction();
+        cache_stats.shared().process.addTokenBytes(-@as(i64, @intCast(n)));
+        if (evicted) cache_stats.shared().process.recordTokenEviction();
         self.gpa.free(node.key);
         self.gpa.free(node.ids);
         self.gpa.destroy(node);
@@ -277,13 +277,13 @@ test "segment cache: a full cache drops the segment used least recently, and a h
 }
 
 test "segment cache: clear drops everything and gives the bytes back to the gauge" {
-    const before = cache_stats.process.snapshot().token_bytes;
+    const before = cache_stats.shared().process.snapshot().token_bytes;
     var c = SegmentCache.init(testing.allocator, 1 << 20);
     try c.put("segment one", &.{ 1, 2 });
     try c.put("segment two", &.{3});
-    try testing.expect(cache_stats.process.snapshot().token_bytes > before);
+    try testing.expect(cache_stats.shared().process.snapshot().token_bytes > before);
     c.deinit();
-    try testing.expectEqual(before, cache_stats.process.snapshot().token_bytes);
+    try testing.expectEqual(before, cache_stats.shared().process.snapshot().token_bytes);
 }
 
 test "segment cache: a miss stays a short probe after the cache has turned over many times" {
@@ -434,7 +434,7 @@ fn expectConsistent(c: *SegmentCache) !void {
 
 test "segment cache: under random allocation failure its list, map, bytes and gauge stay in step" {
     var fa = RandomFail{ .child = testing.allocator, .rng = .init(42) };
-    const gauge0 = cache_stats.process.snapshot().token_bytes;
+    const gauge0 = cache_stats.shared().process.snapshot().token_bytes;
     var c = SegmentCache.init(fa.allocator(), SegmentCache.cost(40, 8) * 64);
     var prng = std.Random.DefaultPrng.init(7);
     const rnd = prng.random();
@@ -456,11 +456,11 @@ test "segment cache: under random allocation failure its list, map, bytes and ga
             } else |_| {}
         }
         if (i % 97 == 0) try expectConsistent(&c);
-        try testing.expectEqual(@as(u64, c.used), cache_stats.process.snapshot().token_bytes - gauge0);
+        try testing.expectEqual(@as(u64, c.used), cache_stats.shared().process.snapshot().token_bytes - gauge0);
     }
     fa.rate = 0;
     c.deinit();
-    try testing.expectEqual(gauge0, cache_stats.process.snapshot().token_bytes);
+    try testing.expectEqual(gauge0, cache_stats.shared().process.snapshot().token_bytes);
 }
 
 test "C7: SegmentCache accepts up to budget/4 (large repo segments) and SLRU protects 2-hit segments from 1-shot bursts" {

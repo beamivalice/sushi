@@ -5,6 +5,7 @@ const std = @import("std");
 const model = @import("../model.zig");
 const api = @import("../tensor/api.zig");
 const kv_quant = @import("../kv_quant.zig");
+const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
 const step5_prefix = @import("step5_prefix.zig");
 const step5_plan = @import("step5_plan.zig");
@@ -13,8 +14,8 @@ const step5_state = @import("step5_state.zig");
 const step5_forward = @import("step5_forward.zig");
 const step5_mtp = @import("step5_mtp.zig");
 const step5_drafter = @import("step5_drafter.zig");
-const Slot = @import("../scheduler.zig").Slot;
-const sched = @import("../arch/sched.zig");
+const arch_sched = @import("../arch/sched_types.zig");
+const Slot = arch_sched.SlotView;
 const group_policy = @import("../group_spec_policy.zig");
 const group_sched = @import("../group_sched.zig");
 const cooler_kit = @import("../arch/cooler_kit.zig");
@@ -22,11 +23,11 @@ const cooler_kit = @import("../arch/cooler_kit.zig");
 var groups_on_for_test: bool = true;
 
 pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfig) !?step5_model.Request {
-    if (config.step5) |c| return step5_model.Request.initServed(allocator, c, @import("../billing/policy.zig").configuredKvQuantFor(config));
+    if (step5_config.of(config)) |c| return step5_model.Request.initServed(allocator, c, @import("../billing/policy.zig").configuredKvQuantFor(config));
     return try step5_model.Request.init(allocator, 0);
 }
 
-pub fn checkKvQuant(kv: kv_quant.KVQuantConfig) !void {
+pub fn checkKvQuant(_: *const model.ModelConfig, kv: kv_quant.KVQuantConfig) !void {
     if (step5_flags.storesKv(kv)) return;
     @import("../log.zig").err("step5_vl: KV at {s} {d} bits is not served: BF16, kv8, kv6, or kv4 affine\n", .{ @tagName(kv.scheme), kv.bits });
     return error.Step5KvWidthUnsupported;
@@ -65,7 +66,7 @@ const SchedSpec = struct {
     };
 
     pub fn expertCounts(config: *const model.ModelConfig) struct { experts: usize, top_k: usize } {
-        return if (config.step5) |s| .{ .experts = s.moe_num_experts, .top_k = s.moe_top_k } else .{ .experts = 0, .top_k = 0 };
+        return if (step5_config.ofPtr(config)) |s| .{ .experts = s.moe_num_experts, .top_k = s.moe_top_k } else .{ .experts = 0, .top_k = 0 };
     }
 
     pub fn defaultJoinedCap() usize {
@@ -166,7 +167,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
     try std.testing.expect(!padsBatch(&config));
 
     config.expert_resident = false;
-    config.step5 = try @import("step5_config.zig").parseText(@import("step5_fixtures.zig").config);
+    config.setOwnConfig(try step5_config.parseText(@import("step5_fixtures.zig").config));
     config.expert_cache_slots = 53;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
     try std.testing.expect(!batches(&config));
@@ -185,7 +186,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
         const scope = @import("sushi_exl3").device.forceMatrix(true);
         defer scope.end();
         var na_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
-        try std.testing.expectEqual(@as(usize, 64), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 64), arch_sched.hwJoinedRowsMax());
         try std.testing.expectEqual(@as(usize, 64), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, max_concurrent_slots), rowCap(&na_cfg));
         try std.testing.expectEqual(@as(usize, 16), max_concurrent_slots);
@@ -194,7 +195,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
         try std.testing.expectEqual(@as(usize, 2), step5_forward.groupRows(3, 32, 16));
         try std.testing.expectEqual(@as(usize, 1), step5_forward.groupRows(3, 32, 17));
         na_cfg.expert_resident = false;
-        na_cfg.step5 = config.step5;
+        step5_config.set(&na_cfg, step5_config.of(&config));
         na_cfg.expert_cache_slots = 128;
         try std.testing.expectEqual(@as(usize, 5), coolerRows(&na_cfg).rows);
         na_cfg.expert_cache_slots = 256;
@@ -210,7 +211,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
         var simd_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
-        try std.testing.expectEqual(@as(usize, 16), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 16), arch_sched.hwJoinedRowsMax());
         try std.testing.expectEqual(@as(usize, 16), coolerRows(&simd_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&simd_cfg));
         try std.testing.expectEqual(@as(c_int, 16), step5_forward.joinedRowsMax());

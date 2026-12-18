@@ -1,7 +1,7 @@
 // sushi-test: tier=hermetic needs=node
 // Pure-Node headless contract tests for the 1.10 Models Page Redesign
 // (`src/webui/js/models.js` + `src/webui/js/admin.js` + `src/webui/body.html` + `src/webui/styles.css`):
-// 100% 29/29 key coverage from `src/settings_schema.zig` across 6 mutually exclusive domains,
+// 100% 27/27 key coverage from `src/settings_schema.zig` across 6 mutually exclusive domains,
 // arch gating, customized/unsaved/locked counts, All vs Customized filter, live SSD resize vs
 // reload Savebar, deprecated `ssd_budget_gb` 1-click remove & migrate, Model Hero meters & preview
 // banner tones, Available catalog filters, and CSS/XSS hygiene.
@@ -38,8 +38,6 @@ const ALL_SPECS = [
   { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' },
   { name: 'vision', type: 'bool' },
-  { name: 'ds41_cooler', type: 'bool' },
-  { name: 'qwen_cooler', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
   { name: 'temperature', type: 'number', min: 0, max: 2 },
   { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true },
@@ -321,20 +319,20 @@ function bootModelsHarness({ models = [], settingsModels = [], previews = [], ca
 }
 
 async function main() {
-  // 1. 100% 29/29 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
+  // 1. 100% 27/27 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
   {
     const block = schemaZig.match(/pub const model_keys = \[_\]KeySpec\{([\s\S]*?)\n\};/);
     assert.ok(block, 'src/settings_schema.zig must define pub const model_keys');
     const schemaKeys = [...block[1].matchAll(/\.name\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
-    assert.equal(schemaKeys.length, 29, `expected 29 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
+    assert.equal(schemaKeys.length, 27, `expected 27 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
 
     const ctx = vm.createContext({});
     vm.runInContext(modelsCode, ctx);
     const SM = ctx.SushiModels;
     assert.equal(SM.DOMAINS.length, 6, 'Models page must define exactly 6 domains');
     assert.deepEqual([...SM.DOMAINS.map((d) => d.id)], ['context', 'generation', 'memory', 'prompt-cache', 'loop', 'runtime']);
-    assert.equal(SM.ALL_DOMAIN_KEYS.length, 29, '6 domains must cover exactly 29 keys');
-    assert.equal(new Set(SM.ALL_DOMAIN_KEYS).size, 29, 'domains must be mutually exclusive (zero duplicates)');
+    assert.equal(SM.ALL_DOMAIN_KEYS.length, 27, '6 domains must cover exactly 27 keys');
+    assert.equal(new Set(SM.ALL_DOMAIN_KEYS).size, 27, 'domains must be mutually exclusive (zero duplicates)');
     assert.deepEqual([...SM.ALL_DOMAIN_KEYS].sort(), [...schemaKeys].sort(), '100% 1:1 coverage of settings_schema.zig model_keys');
   }
 
@@ -380,7 +378,7 @@ async function main() {
     // Flagship DS4.1 with all 6 domains
     const ds41 = {
       id: 'DS41-Flash', state: 'ready', streaming: true, streaming_required: true,
-      keys: ALL_SPECS.map((s) => s.name).filter((k) => k !== 'qwen_cooler' && k !== 'yarn_factor'),
+      keys: ALL_SPECS.map((s) => s.name).filter((k) => k !== 'yarn_factor'),
       settings: allSettings({ ctx_size: keyState({ file: 131072, source: 'file' }), kv_quant: keyState({ flag: '8', locked: true, source: 'flag' }) }),
     };
     const dsSpecs = SM.filterVisibleSpecs(ALL_SPECS, ds41, { loopControlsVisible: true, loopMeta: { supported: true, baked_available: true, exit_supported: true } });
@@ -462,7 +460,7 @@ async function main() {
     };
     const dsSettings = {
       id: 'DeepSeek-V4.1-Flash', path: '/models/DeepSeek-V4.1-Flash', state: 'ready', bytes_on_disk: 96 * GiB,
-      keys: ALL_SPECS.map((s) => s.name).filter((k) => k !== 'qwen_cooler' && k !== 'yarn_factor' && k !== 'vision'),
+      keys: ALL_SPECS.map((s) => s.name).filter((k) => k !== 'yarn_factor'),
       defaults: { kv_quant: '8', mtp: true, max_concurrent: 1, prefix_cache_disk_gb: 20, prefix_cache_mem_gb: 0 },
       loaded_with: { ctx_size: 131072, kv_quant: null, prefix_cache_disk_gb: 20 },
       loop: { supported: true, baked_available: true, exit_supported: true, active: true, depth: 3, trained_passes: 3, cd_omega: 0.15, cd_ref: 'prev', installed_version: 'v41-000120' },
@@ -1378,10 +1376,10 @@ async function main() {
         { id: 'QFN-Active', state: 'ready', bytes_on_disk: 40 * GiB, bytes_resident: 42 * GiB },
       ],
       settingsModels: [
-        { id: 'DS41-1214', path: '/m/1214', keys: ['ctx_size', 'ds41_cooler'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop } },
-        { id: 'DS41-1017-NoLoop', path: '/m/1017-no', keys: ['ctx_size', 'ds41_cooler'], settings: allSettings(), loop: { ...baseLoop, download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, latest_version: 'v41-000060' } },
-        { id: 'DS41-1017-Baked', path: '/m/1017-baked', keys: ['ctx_size', 'ds41_cooler', 'loop', 'loop_depth'], settings: allSettings(), loop: { ...baseLoop, baked_available: true, trained_passes: 3, installed_version: 'v41-000060', latest_version: 'v41-000060', download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash' } },
-        { id: 'QFN-Active', path: '/m/qfn', keys: ['ctx_size', 'qwen_cooler', 'loop', 'loop_depth'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop, exit_supported: false, baked_available: true, active: true, depth: 2, trained_passes: 3, default_depth: 2, cd_omega: 0.25, default_cd_omega: 0.25, source: 'model', download_repo: 'sliderforthewin/Looped-Qwen3.8-Flash-Next' } },
+        { id: 'DS41-1214', path: '/m/1214', keys: ['ctx_size'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop } },
+        { id: 'DS41-1017-NoLoop', path: '/m/1017-no', keys: ['ctx_size'], settings: allSettings(), loop: { ...baseLoop, download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, latest_version: 'v41-000060' } },
+        { id: 'DS41-1017-Baked', path: '/m/1017-baked', keys: ['ctx_size', 'loop', 'loop_depth'], settings: allSettings(), loop: { ...baseLoop, baked_available: true, trained_passes: 3, installed_version: 'v41-000060', latest_version: 'v41-000060', download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash' } },
+        { id: 'QFN-Active', path: '/m/qfn', keys: ['ctx_size', 'loop', 'loop_depth'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop, exit_supported: false, baked_available: true, active: true, depth: 2, trained_passes: 3, default_depth: 2, cd_omega: 0.25, default_cd_omega: 0.25, source: 'model', download_repo: 'sliderforthewin/Looped-Qwen3.8-Flash-Next' } },
       ],
     });
     const pillsOf = () => [...(h.document.querySelector('.model-hero-caps')?.querySelectorAll('.ui-pill') ?? [])]
@@ -1439,7 +1437,7 @@ async function main() {
     assert.doesNotMatch(redesignCss, /font-size:\s*\d+px/, 'Models 1.10 CSS must use --fs-* type scale tokens only');
   }
 
-  console.log('Web UI models (headless Node): passed (29/29 schema keys, 6 domains, cli_flags locks, live-resize/meter isolation, refusal auto-open, customized collapse persistence, installed & catalog filters, weird IDs, ARIA, hygiene)');
+  console.log('Web UI models (headless Node): passed (27/27 schema keys, 6 domains, cli_flags locks, live-resize/meter isolation, refusal auto-open, customized collapse persistence, installed & catalog filters, weird IDs, ARIA, hygiene)');
 }
 
 main().catch((err) => {

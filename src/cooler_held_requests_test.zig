@@ -155,9 +155,9 @@ test "cooler contract: a Cooler request refused at any pool buffer site fails as
             // with it, change from request to request; pinned (as --mtp-min-depth 3 --mtp-max-depth 3) every request
             // makes the same asks and the sweep proves each one.
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const bounds = depth_bounds.active;
-            defer depth_bounds.active = bounds;
-            depth_bounds.active = .{ .min = 3, .max = 3 };
+            const bounds = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = bounds;
+            depth_bounds.shared().active = .{ .min = 3, .max = 3 };
             for ([_]usize{ 1, 9 }) |plen| for ([_]bool{ false, true }) |spec| {
                 if (spec and !@hasDecl(C, "specTokens")) continue;
                 const prompt = ids[0..@min(ids.len, plen)];
@@ -226,9 +226,9 @@ test "cooler contract: a served speculative request refused at any pool buffer s
             try sv.init(ld, dir);
             defer sv.deinit();
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
-            depth_bounds.active = .{ .min = 3, .max = 3 };
+            const saved = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = saved;
+            depth_bounds.shared().active = .{ .min = 3, .max = 3 };
             var p: [40]u32 = undefined;
             for (&p, 0..) |*t, i| t.* = ids[(i * 5 + 1) % ids.len];
             var from: u32 = 0;
@@ -288,14 +288,15 @@ test "cooler contract: a prompt token id outside the model's vocabulary is refus
 }
 
 test "cooler contract held loads: a held load on the ledger holds its whole budget, so the next held load of any fixture opens once it is unloaded" {
-    const H = ContractOf("hy4flash");
+    const D = ContractOf("dsv41");
     const Q = ContractOf("qwen4");
-    if (comptime !@hasDecl(H, "prompt") or !@hasDecl(Q, "prompt")) return error.SkipZigTest;
+    const S = ContractOf("step5");
+    if (comptime !@hasDecl(D, "prompt") or !@hasDecl(Q, "prompt") or !@hasDecl(S, "prompt")) return error.SkipZigTest;
     try mlx.requireGpu();
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was_enabled);
-    const envs = [_][:0]const u8{ "HY4_BF16_TINY", "HY4_STQ_TINY", "QWEN4_STQ_TINY" };
+    const envs = [_][:0]const u8{ "DSV41_STQ_TINY", "STEP5_BF16_TINY", "QWEN4_STQ_TINY" };
     var dirs: [envs.len][]const u8 = undefined;
     for (envs, &dirs) |env, *dir| {
         if (!contract.fixtureChosen(contract.selection(), env)) return error.SkipZigTest;
@@ -314,357 +315,9 @@ test "cooler contract held loads: a held load on the ledger holds its whole budg
             got.deinit(testing.allocator);
         }
     };
-    try Open.serves(H, dirs[0]);
-    try Open.serves(H, dirs[1]);
+    try Open.serves(D, dirs[0]);
+    try Open.serves(S, dirs[1]);
     try Open.serves(Q, dirs[2]);
-}
-
-test "cooler contract held loads: 3-model co-residence donor cede, rollback, NarrowArena suspend/resume, and staggered unload/reload preserve bit-exact tokens and zero leaks" {
-    const arch_reg = @import("arch/registry.zig");
-    if (comptime !@hasField(arch_reg.Tag, "hy4flash") or !@hasField(arch_reg.Tag, "qwen4") or !@hasField(arch_reg.Tag, "dsv41")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    const envs = [_][:0]const u8{ "HY4_STQ_TINY", "QWEN4_STQ_TINY", "DSV41_STQ_TINY" };
-    var dirs: [envs.len][]const u8 = undefined;
-    for (envs, &dirs) |env, *dir| {
-        if (!contract.fixtureChosen(contract.selection(), env)) return error.SkipZigTest;
-        dir.* = std.mem.span(std.c.getenv(env) orelse return error.SkipZigTest);
-    }
-
-    const gpu_mem = @import("gpu_mem.zig");
-    const ledger_mod = @import("billing/ledger.zig");
-    const registry_mod = @import("model_registry.zig");
-    const scheduler = @import("scheduler.zig");
-    const static_bill = @import("billing/static_bill.zig");
-    const expert_io = @import("expert_io.zig");
-    const Hy4C = arch_reg.Mod(.hy4flash).cooler_contract;
-    const QwenC = arch_reg.Mod(.qwen4).cooler_contract;
-    const DsC = arch_reg.Mod(.dsv41).cooler_contract;
-
-    contract.unloadHeldOnLedger();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-
-    const a = testing.allocator;
-    const base_narrow = mlx.engine.narrowArenaTotal();
-    const base_wide = mlx.engine.wideArenaTotal();
-    const base_arena = gpu_mem.engineHeld().arena;
-    const base_unseen = ledger_mod.unseenBeside(null);
-
-    const hy4_ids = try Hy4C.prompt(a, dirs[0]);
-    defer a.free(hy4_ids);
-    const qwen_ids = try QwenC.prompt(a, dirs[1]);
-    defer a.free(qwen_ids);
-    const ds_ids = try DsC.prompt(a, dirs[2]);
-    defer a.free(ds_ids);
-
-    const hy4_prompt = hy4_ids[0..@min(hy4_ids.len, 24)];
-    const qwen_prompt = qwen_ids[0..@min(qwen_ids.len, 16)];
-    const ds_prompt = ds_ids[0..@min(ds_ids.len, 20)];
-    const hy4_max: u32 = 6;
-    const qwen_max: u32 = 12;
-    const ds_max: u32 = 6;
-
-    // ── Phase 1: Unbudgeted streamed Model A (takes full machine ceiling) + preview + cede/rollback parity.
-    var mod_a: Load = undefined;
-    try mod_a.prepare(Hy4C, dirs[0], true);
-    mod_a.config.stream_mtp_head = false;
-    mod_a.config.expert_cache_bytes = 200_000;
-    mod_a.config.expert_memory_budget_tenths = 0; // unbudgeted donor holding full ceiling
-    try mod_a.loadLight(dirs[0]);
-    var a_open = true;
-    defer if (a_open) {
-        _ = mod_a.close();
-    };
-
-    const a_eng = mod_a.xfm.expert_stream orelse return error.TestExpectedExpertStream;
-    try testing.expect(!a_eng.allResident());
-    const a_ledger = mod_a.config.static_ledger orelse return error.TestUnexpectedResult;
-    const narrow_a = mod_a.xfm.arch_state.hy4flash.model.?.plans.?.host.narrowBytes();
-    try testing.expect(narrow_a > 0);
-    try testing.expectEqual(base_narrow + narrow_a, mlx.engine.narrowArenaTotal());
-
-    // Capture solo baseline for Model A.
-    var a_want = try greedy(&mod_a, hy4_prompt, hy4_max);
-    defer a_want.deinit(a);
-
-    // Wire ModelRegistry with 3 slots under auto-cap + static ceiling matching A's unbudgeted ceiling.
-    const a_budget_init = a_ledger.budget();
-    const a_floor = a_ledger.floorBytes();
-    const a_bill = a_ledger.snapshot().modelBill();
-    try testing.expect(a_budget_init > a_floor);
-    try testing.expect(a_ledger.cedableAfterParked() > 0);
-
-    const reg = try registry_mod.ModelRegistry.init(a, io, null, 3, a_budget_init * 4 / 5, null);
-    defer reg.deinit();
-    reg.mem_cap_binds_alone = false;
-    reg.static_ceiling_bytes = a_budget_init;
-
-    const entry_a = try reg.registerStub("model-a", dirs[0], a_bill);
-    const entry_b = try reg.registerStub("model-b", dirs[1], 2 << 30);
-    const entry_c = try reg.registerStub("model-c", dirs[2], 2 << 30);
-    var tok_a = Tokenizer.initEmpty(a);
-    defer tok_a.deinit();
-    var tok_b = Tokenizer.initEmpty(a);
-    defer tok_b.deinit();
-    var tok_c = Tokenizer.initEmpty(a);
-    defer tok_c.deinit();
-
-    entry_a.config = &mod_a.config;
-    entry_a.handle = mod_a.h;
-    entry_a.tokenizer = &tok_a;
-    defer {
-        entry_a.config = null;
-        entry_a.handle = null;
-        entry_a.tokenizer = null;
-        entry_b.config = null;
-        entry_b.handle = null;
-        entry_b.tokenizer = null;
-        entry_c.config = null;
-        entry_c.handle = null;
-        entry_c.tokenizer = null;
-    }
-    reg.mutex.lockUncancelable(io);
-    reg.markReadyLocked(entry_a, a_bill);
-    {
-        // Pre-load preview for loading Model B (2 GiB) beside unbudgeted Model A: 0 unloads, donor A cedes 2 GiB!
-        var un_buf: [4]*registry_mod.LoadedModel = undefined;
-        var cd_buf: [4]registry_mod.ModelRegistry.PreviewDonor = undefined;
-        var pn_buf: [4]*registry_mod.LoadedModel = undefined;
-        const pv = reg.previewLoadLocked(entry_b, 2 << 30, true, 0, &un_buf, &cd_buf, &pn_buf);
-        try testing.expect(pv.fits);
-        try testing.expectEqual(@as(usize, 0), pv.unload_len);
-        try testing.expectEqual(@as(usize, 1), pv.cede_len);
-        try testing.expectEqualStrings("model-a", cd_buf[0].entry.id);
-        try testing.expectEqual(@as(u64, 2 << 30), cd_buf[0].total_bytes);
-    }
-    reg.mutex.unlock(io);
-
-    // Donor cede + rollback round-trip: budget, served context, and unseenBeside restore bit-exactly.
-    const ctx_init = a_ledger.context.load(.acquire);
-    const unseen_init = ledger_mod.unseenBeside(null);
-    const half_cede = a_ledger.cedableNow() / 2;
-    try testing.expect(half_cede > 0);
-    const given_rb = a_ledger.cede(half_cede);
-    try testing.expectEqual(half_cede, given_rb);
-    try testing.expectEqual(a_budget_init - given_rb, a_ledger.budget());
-    try testing.expect(a_ledger.budget() >= a_floor);
-    try testing.expect(a_ledger.context.load(.acquire) >= a_ledger.served_context.load(.acquire));
-    a_ledger.restoreCeded(given_rb);
-    try testing.expectEqual(a_budget_init, a_ledger.budget());
-    try testing.expectEqual(ctx_init, a_ledger.context.load(.acquire));
-    try testing.expectEqual(unseen_init, ledger_mod.unseenBeside(null));
-    var a_after_rb = try greedy(&mod_a, hy4_prompt, hy4_max);
-    defer a_after_rb.deinit(a);
-    try testing.expectEqualSlices(u32, a_want.items, a_after_rb.items);
-
-    // ── Phase 2: Cede unbudgeted Model A down to seal floor (exercising static_bill.cedeFromDonor) and co-load B + C.
-    const want_room = a_ledger.cedableAfterParked();
-    const cede_res = static_bill.cedeFromDonor(entry_a, want_room, &.{});
-    try testing.expect(cede_res.given > 0);
-    try testing.expect(a_ledger.budget() >= a_floor);
-    try testing.expect(a_ledger.context.load(.acquire) >= a_ledger.served_context.load(.acquire));
-
-    var mod_b: Load = undefined;
-    try mod_b.prepare(QwenC, dirs[1], true);
-    mod_b.config.overrides.mtp = false;
-    mod_b.config.expert_memory_budget_tenths = 20;
-    mod_b.config.max_concurrent = 2;
-    try mod_b.loadLight(dirs[1]);
-    var b_open = true;
-    defer if (b_open) {
-        _ = mod_b.close();
-    };
-
-    var mod_c: Load = undefined;
-    try mod_c.prepare(DsC, dirs[2], true);
-    mod_c.config.stream_mtp_head = false;
-    mod_c.config.expert_memory_budget_tenths = 20;
-    try mod_c.loadLight(dirs[2]);
-    var c_open = true;
-    defer if (c_open) {
-        _ = mod_c.close();
-    };
-
-    const narrow_b = mod_b.xfm.arch_state.qwen4.plans.?.host.narrowBytes();
-    const narrow_c = mod_c.xfm.arch_state.dsv41.model.?.plans.?.host.narrowBytes();
-    try testing.expect(narrow_b > 0 and narrow_c > 0);
-    try testing.expectEqual(base_narrow + narrow_a + narrow_b + narrow_c, mlx.engine.narrowArenaTotal());
-    try testing.expectEqual(mlx.engine.wideArenaTotal() + mlx.engine.narrowArenaTotal(), gpu_mem.engineHeld().arena);
-
-    var b_want = try greedy(&mod_b, qwen_prompt, qwen_max);
-    defer b_want.deinit(a);
-    var c_want = try greedy(&mod_c, ds_prompt, ds_max);
-    defer c_want.deinit(a);
-
-    entry_b.config = &mod_b.config;
-    entry_b.handle = mod_b.h;
-    entry_b.tokenizer = &tok_b;
-    entry_c.config = &mod_c.config;
-    entry_c.handle = mod_c.h;
-    entry_c.tokenizer = &tok_c;
-    reg.mutex.lockUncancelable(io);
-    reg.markReadyLocked(entry_b, mod_b.config.static_ledger.?.snapshot().modelBill());
-    reg.markReadyLocked(entry_c, mod_c.config.static_ledger.?.snapshot().modelBill());
-    reg.mutex.unlock(io);
-
-    // ── Phase 3: 2-round 3-model concurrent interleaved stress + NarrowArena suspend/resume hosting.
-    var sch = scheduler.submitTestScheduler(a, 6);
-    sch.kv_quant = null;
-    sch.metrics = null;
-    sch.inflight_prefill_tokens = .init(0);
-    sch.inflight_prefill_expected = .init(0);
-    sch.resident_live_kv_bytes = .init(0);
-    sch.live_session_count = 0;
-    sch.registry = reg;
-    sch.digest_mu = .init;
-    sch.tiers_declined = .init(0);
-    sch.force_batched = false;
-    defer {
-        sch.pending.deinit(a);
-        sch.prefilling.deinit(a);
-        sch.decoding.deinit(a);
-    }
-
-    const Hold = struct {
-        var eng: ?*@import("expert_stream.zig").Engine = null;
-        var target_ticks: std.atomic.Value(u64) = .init(0);
-        fn jobHook(_: *expert_io.FillPool, idx: usize) void {
-            if (idx != 0) return;
-            const e = eng orelse return;
-            const goal = target_ticks.load(.acquire);
-            if (goal == 0) return;
-            var spins: usize = 0;
-            while (e.hosted_ticks_total.load(.acquire) < goal and spins < 200) : (spins += 1) {
-                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-                _ = std.c.nanosleep(&ts, null);
-            }
-        }
-    };
-    Hold.eng = a_eng;
-    Hold.target_ticks.store(0, .release);
-    a_eng.io_pool.?.job_hook = Hold.jobHook;
-    defer {
-        if (a_open) a_eng.io_pool.?.job_hook = null;
-        Hold.eng = null;
-    }
-
-    const late_before = mlx.engine.latePipelines();
-    mlx.engine.late_names.clear();
-    var total_hosted: u64 = 0;
-
-    for (0..2) |round| {
-        var loop: scheduler.LoopState = .{};
-        defer loop.active.deinit(a);
-        var slots: [3]?*scheduler.Slot = .{ null, null, null };
-        defer {
-            scheduler.endPrefilling(&sch);
-            for (slots) |s| if (s) |x| sch.complete(x);
-            sch.drainCleanupQueue();
-        }
-
-        // Prefill Model B and Model C first so both are actively decoding when streamed Model A starts fill waits.
-        slots[1] = try sch.submit(.{ .model = entry_b, .prompt_ids = qwen_prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = qwen_max, .enable_mtp = false });
-        var iters: usize = 0;
-        while (slots[1].?.state == .pending_prefill and iters < 64) : (iters += 1) {
-            _ = scheduler.admitPending(&sch);
-            if (!scheduler.loopUnit(&sch, &loop)) break;
-        }
-        loop.share = .{};
-        slots[2] = try sch.submit(.{ .model = entry_c, .prompt_ids = ds_prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = ds_max, .enable_mtp = false });
-        iters = 0;
-        while (slots[2].?.state == .pending_prefill and iters < 64) : (iters += 1) {
-            _ = scheduler.admitPending(&sch);
-            if (!scheduler.loopUnit(&sch, &loop)) break;
-        }
-        loop.share = .{};
-        try testing.expect(slots[1].?.state == .decoding and slots[2].?.state == .decoding);
-
-        // Submit streamed Model A and arm fill-wait hosting so B and C run hosted NarrowArena ticks while A suspends.
-        const hosted_start = a_eng.hosted_ticks_total.load(.acquire);
-        Hold.target_ticks.store(hosted_start + 2, .release);
-        slots[0] = try sch.submit(.{ .model = entry_a, .prompt_ids = hy4_prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = hy4_max, .enable_mtp = false });
-        iters = 0;
-        while (((slots[0].?.state == .pending_prefill or slots[0].?.joinsTick()) or
-            slots[1].?.joinsTick() or slots[2].?.joinsTick()) and iters < 4096) : (iters += 1)
-        {
-            _ = scheduler.admitPending(&sch);
-            if (!scheduler.loopUnit(&sch, &loop)) break;
-        }
-        Hold.target_ticks.store(0, .release);
-
-        const round_hosted = a_eng.hosted_ticks_total.load(.acquire) - hosted_start;
-        errdefer std.debug.print("3-model stress round {d}: a={s}/{?s} b={s}/{?s} c={s}/{?s} hosted={d}\n", .{
-            round,
-            @tagName(slots[0].?.state),
-            slots[0].?.error_code,
-            @tagName(slots[1].?.state),
-            slots[1].?.error_code,
-            @tagName(slots[2].?.state),
-            slots[2].?.error_code,
-            round_hosted,
-        });
-        try testing.expect(round_hosted >= 2);
-        total_hosted += round_hosted;
-        for (slots) |s| {
-            try testing.expectEqual(@as(?[]const u8, null), s.?.error_code);
-            try testing.expect(s.?.finished);
-        }
-        try testing.expectEqualSlices(u32, a_want.items, slots[0].?.legacy_gen.?.generated_ids.items);
-        try testing.expectEqualSlices(u32, b_want.items, slots[1].?.legacy_gen.?.generated_ids.items);
-        try testing.expectEqualSlices(u32, c_want.items, slots[2].?.legacy_gen.?.generated_ids.items);
-    }
-    try testing.expect(total_hosted >= 4);
-    try testing.expectEqual(late_before, mlx.engine.latePipelines());
-
-    // ── Phase 4: Staggered unload of middle Model B -> surviving A+C stay bit-exact -> reload B -> unload all -> 0 leak.
-    entry_b.config = null;
-    entry_b.handle = null;
-    entry_b.tokenizer = null;
-    _ = mod_b.close();
-    b_open = false;
-    try testing.expectEqual(base_narrow + narrow_a + narrow_c, mlx.engine.narrowArenaTotal());
-
-    var a_surv = try greedy(&mod_a, hy4_prompt, hy4_max);
-    defer a_surv.deinit(a);
-    try testing.expectEqualSlices(u32, a_want.items, a_surv.items);
-    var c_surv = try greedy(&mod_c, ds_prompt, ds_max);
-    defer c_surv.deinit(a);
-    try testing.expectEqualSlices(u32, c_want.items, c_surv.items);
-
-    // Reload Model B beside surviving A and C.
-    try mod_b.prepare(QwenC, dirs[1], true);
-    mod_b.config.overrides.mtp = false;
-    mod_b.config.expert_memory_budget_tenths = 20;
-    try mod_b.loadLight(dirs[1]);
-    b_open = true;
-    try testing.expectEqual(base_narrow + narrow_a + narrow_b + narrow_c, mlx.engine.narrowArenaTotal());
-    var b_reloaded = try greedy(&mod_b, qwen_prompt, qwen_max);
-    defer b_reloaded.deinit(a);
-    try testing.expectEqualSlices(u32, b_want.items, b_reloaded.items);
-
-    // Teardown all 3 models cleanly and verify zero arena or ledger leaks.
-    a_eng.io_pool.?.job_hook = null;
-    Hold.eng = null;
-    entry_a.config = null;
-    entry_a.handle = null;
-    entry_a.tokenizer = null;
-    entry_c.config = null;
-    entry_c.handle = null;
-    entry_c.tokenizer = null;
-    _ = mod_b.close();
-    b_open = false;
-    _ = mod_c.close();
-    c_open = false;
-    _ = mod_a.close();
-    a_open = false;
-    mlx.engine.close();
-    mlx.engine.trim();
-
-    try testing.expectEqual(base_narrow, mlx.engine.narrowArenaTotal());
-    try testing.expectEqual(base_wide, mlx.engine.wideArenaTotal());
-    try testing.expectEqual(base_arena, gpu_mem.engineHeld().arena);
-    try testing.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
 }
 
 test "cooler contract: a Cooler image request refused at any pool buffer site a text request lacks frees what it made, the embedding its rows splice into too" {
@@ -883,8 +536,8 @@ test "cooler contract: a seeded sampled speculative request says the seeded seri
             }
             const ld = try heldLoad(C, dir);
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
+            const saved = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = saved;
             var long: [128]u32 = undefined;
             for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
             const cases = [_]SamplingParams{
@@ -910,8 +563,8 @@ test "cooler contract: a seeded sampled speculative request says the seeded seri
                     if (differs("the speculative request after another against the first", 0, sampling, len, first.items, again.items)) bad += 1;
                 }
                 for ([_]u32{ 1, 3, 6 }) |depth| {
-                    depth_bounds.active = .{ .min = depth, .max = depth };
-                    defer depth_bounds.active = saved;
+                    depth_bounds.shared().active = .{ .min = depth, .max = depth };
+                    defer depth_bounds.shared().active = saved;
                     var pinned = try spec(ld, C, prompt, 20, sampling, depth);
                     defer pinned.deinit(a);
                     if (differs("the speculative request against the first", depth, sampling, len, first.items, pinned.items)) bad += 1;
@@ -934,8 +587,8 @@ test "cooler contract: a greedy request's thought closed by its budget says the 
             }
             const ld = try heldLoad(C, dir);
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
+            const saved = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = saved;
             // As wide as a served close (an early-stop line, the closer, a separator), past the verify rows.
             var forced: [24]u32 = undefined;
             for (&forced, 0..) |*t, i| t.* = ids[(i * 5 + 3) % ids.len];
@@ -948,8 +601,8 @@ test "cooler contract: a greedy request's thought closed by its budget says the 
                 try testing.expect(!want.at_exit);
                 const modes = [_]BoundRun.Mode{ .drained, .{ .mtp = 1 }, .{ .mtp = 3 }, .{ .mtp = 6 } };
                 for (modes) |mode| {
-                    if (mode == .mtp) depth_bounds.active = .{ .min = mode.mtp, .max = mode.mtp };
-                    defer depth_bounds.active = saved;
+                    if (mode == .mtp) depth_bounds.shared().active = .{ .min = mode.mtp, .max = mode.mtp };
+                    defer depth_bounds.shared().active = saved;
                     var got = try BoundRun.run(ld, C, ids, n, budget, &forced, mode);
                     defer got.deinit(a);
                     if (mode == .drained) try testing.expect(got.at_exit);
@@ -1003,7 +656,8 @@ test "cooler contract: commitForcedTokens past verify_max releases final_span_lo
             defer a.free(r.emitted);
             try testing.expect(!r.stopped);
             try testing.expect(gen_a.pending != null);
-            const p = ld.xfm.arch_state.qwen4.plans orelse return error.MissingPlans;
+            const QwenState = @import("arch/registry.zig").Mod(.qwen4).State;
+            const p = ld.xfm.arch_state.get(QwenState).?.plans orelse return error.MissingPlans;
             const fs = p.final_span_logits_fixed orelse return error.MissingFinalSpanLogitsFixed;
             try testing.expect(try mlx.engine.sole(fs));
 
@@ -1363,13 +1017,14 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
             // Room for all three, one tick of the streams decoding per prefill unit, and a long prompt of eight of the
             // load's chunks beside two short ones of a chunk. Every chunk keeps the load's width: where a load's bytes
             // follow the chunk width (the BF16 Qwen tiny), a request capped beside a stream says other tokens than alone.
-            const was = .{ ld.config.max_concurrent, scheduler.prefill_decode_share, ld.config.interleave_prefill_chunk };
+            const rt = @import("runtime_state.zig").shared();
+            const was = .{ ld.config.max_concurrent, rt.prefill_decode_share, ld.config.interleave_prefill_chunk };
             ld.config.max_concurrent = 4;
-            scheduler.prefill_decode_share = 0;
+            rt.prefill_decode_share = 0;
             ld.config.interleave_prefill_chunk = 0;
             defer {
                 ld.config.max_concurrent = was[0];
-                scheduler.prefill_decode_share = was[1];
+                rt.prefill_decode_share = was[1];
                 ld.config.interleave_prefill_chunk = was[2];
             }
             const width = @import("prefill_plan.zig").prefillWidth(&ld.xfm.config, 0, ld.config.pinned_prefill_chunk);
@@ -1466,12 +1121,16 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
 fn expectModelsUnbound(xfm: anytype) !void {
     const registry = @import("arch/registry.zig");
     inline for (std.enums.values(registry.Tag)) |t| {
-        const st = @field(xfm.arch_state, @tagName(t));
-        const T = @TypeOf(st);
-        if (comptime @typeInfo(T) == .@"struct" and @hasField(T, "model")) {
-            if (st.model) |m| if (comptime @hasField(@TypeOf(m.*), "bound")) {
-                try testing.expect(m.bound == null);
-            };
+        const M = registry.Mod(t);
+        if (comptime @hasDecl(M, "State")) {
+            const StateT = M.State;
+            if (comptime @typeInfo(StateT) == .@"struct" and @hasField(StateT, "model")) {
+                if (xfm.arch_state.get(StateT)) |st| {
+                    if (st.model) |m| if (comptime @hasField(@TypeOf(m.*), "bound")) {
+                        try testing.expect(m.bound == null);
+                    };
+                }
+            }
         }
     }
 }
@@ -1482,12 +1141,13 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
             const a = testing.allocator;
             const ld = try heldLoad(C, dir);
             const scheduler = Served.scheduler;
-            const was = .{ ld.config.max_concurrent, scheduler.prefill_decode_share };
+            const rt = @import("runtime_state.zig").shared();
+            const was = .{ ld.config.max_concurrent, rt.prefill_decode_share };
             ld.config.max_concurrent = 4;
-            scheduler.prefill_decode_share = 0;
+            rt.prefill_decode_share = 0;
             defer {
                 ld.config.max_concurrent = was[0];
-                scheduler.prefill_decode_share = was[1];
+                rt.prefill_decode_share = was[1];
             }
             var first: [1500]u32 = undefined;
             for (&first, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
@@ -1665,12 +1325,13 @@ test "cooler contract: a prefill chunk runs the load's interleave width beside a
             const a = testing.allocator;
             const ld = try heldLoad(Q, dir);
             const scheduler = Served.scheduler;
-            const was = .{ ld.config.max_concurrent, scheduler.prefill_decode_share };
+            const rt = @import("runtime_state.zig").shared();
+            const was = .{ ld.config.max_concurrent, rt.prefill_decode_share };
             ld.config.max_concurrent = 4;
-            scheduler.prefill_decode_share = 0;
+            rt.prefill_decode_share = 0;
             defer {
                 ld.config.max_concurrent = was[0];
-                scheduler.prefill_decode_share = was[1];
+                rt.prefill_decode_share = was[1];
             }
             const width = @import("prefill_plan.zig").prefillWidth(&ld.xfm.config, 0, ld.config.pinned_prefill_chunk);
             // Fixed with the load's chunk, from the arch's fact, and narrower than this load's chunk.
@@ -1885,7 +1546,7 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
 }
 
 test "cooler contract: a prefill whose first token reads no tail logits (a grammar constraint, a forced call token) returns with its passes run, so the prefill unit's clock holds its last span" {
-    try servedOn("hy4flash", &.{"HY4_STQ_TINY"}, struct {
+    try servedOn("dsv41", &.{"DSV41_STQ_TINY"}, struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const ld = try heldLoad(C, dir);
             const a = testing.allocator;
@@ -2528,9 +2189,9 @@ fn joinedAfterPrefill(sv: *Served, prompts: []const []const u32, mtp: []const bo
     const scheduler = Served.scheduler;
     const sch = &sv.sch;
     const depth_bounds = @import("mtp_depth_bounds.zig");
-    const saved = depth_bounds.active;
-    defer depth_bounds.active = saved;
-    depth_bounds.active = .{ .min = 2, .max = 2 };
+    const saved = depth_bounds.shared().active;
+    defer depth_bounds.shared().active = saved;
+    depth_bounds.shared().active = .{ .min = 2, .max = 2 };
     const head = @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null);
     var slots: [4]*scheduler.Slot = undefined;
     var made: usize = 0;

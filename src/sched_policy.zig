@@ -279,11 +279,6 @@ pub fn headExclusiveFor(
     return !head_released;
 }
 
-/// A slot whose drafter outranks the head (`specTickMode`) never touches the module-owned head.
-pub fn slotDrivesHead(enable_mtp: bool, enable_drafter: bool, has_dflash: bool) bool {
-    return enable_mtp and !(enable_drafter and has_dflash);
-}
-
 /// One pending-drain candidate (or live decoding slot), reduced to what
 /// admission needs: an opaque model identity, the exclusive-decode bit, and
 /// the model's concurrency and KV-token facts.
@@ -555,7 +550,6 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
 /// modes `runPrefill` arms in its Generator init options.
 pub const SpecInitWiring = struct {
     use_mtp: bool,
-    use_dflash: bool,
 };
 
 /// Per-site spec gating for one slot, as a pure function.
@@ -564,41 +558,22 @@ pub const SpecInitWiring = struct {
 /// rolls back what it owns: the slot's KVCache and ssm_entries. A MODULE-OWNED
 /// arch uses neither — by the time a verify forward returns, its own state has
 /// already absorbed every draft token, and the shell's snapshot/truncate run
-/// over an empty entries array. So every shell-driven spec mode is off there.
+/// over an empty entries array. So every shell-driven spec mode is off there
+/// unless the arch declares rollback capability (`module_spec_rollback`).
 pub fn specInitWiring(
     owns_module_state: bool,
     module_spec_rollback: bool,
     enable_mtp: bool,
     has_mtp: bool,
-    enable_drafter: bool,
-    has_dflash: bool,
 ) SpecInitWiring {
     if (owns_module_state) {
-        // A module-owned arch that CAN rewind its state across a verify runs
-        // a DFlash2 drafter or its own MTP head like any other target. Without
-        // rollback every spec mode stays off.
-        const use_dflash = module_spec_rollback and enable_drafter and has_dflash;
-        return .{
-            .use_mtp = !use_dflash and module_spec_rollback and enable_mtp and has_mtp,
-            .use_dflash = use_dflash,
-        };
+        return .{ .use_mtp = module_spec_rollback and enable_mtp and has_mtp };
     }
-    // enable_drafter is the request-level "assistant sidecar" switch for BOTH
-    // sidecar kinds; the loader guarantees at most one of drafter/dflash is
-    // loaded per model. Priority: dflash > MTP — a
-    // loaded DFlash sidecar is an explicit choice (`--drafter` or the pack's
-    // own `drafter/`) while the MTP head ships with the checkpoint;
-    // `--no-drafter` (or `enable_drafter:false`) hands the round back to MTP.
-    const use_dflash = enable_drafter and has_dflash;
-    const use_mtp = !use_dflash and enable_mtp and has_mtp;
-    return .{
-        .use_mtp = use_mtp,
-        .use_dflash = use_dflash,
-    };
+    return .{ .use_mtp = enable_mtp and has_mtp };
 }
 
-/// Authoritative decode-tick speculation paradigm. Keeps autoregressive MTP heads,
-/// parallel block drafters, and legacy 1.x DFlash2 strictly distinct.
+/// Authoritative decode-tick speculation paradigm. Keeps autoregressive MTP heads
+/// and parallel block drafters strictly distinct.
 pub const SpecParadigm = spec_kind.SpecParadigm;
 
 /// Pure decode-tick dispatch decision. The slot flags carry the REQUEST's wish; the
@@ -607,28 +582,22 @@ pub fn specParadigm(
     slot_enable_mtp: bool,
     gen_has_mtp: bool,
     gen_has_block_drafter: bool,
-    slot_enable_drafter: bool,
-    gen_has_dflash: bool,
 ) SpecParadigm {
-    if (slot_enable_drafter and gen_has_dflash) return .legacy_dflash;
     if (slot_enable_mtp and gen_has_block_drafter) return .parallel_block;
     if (slot_enable_mtp and gen_has_mtp) return .autoregressive_mtp;
     return .none;
 }
 
-/// Compatibility projection for arch schedulers outside Track F.2's edit scope;
+/// Compatibility projection for arch schedulers;
 /// shared scheduler/outcome/tick callers use `specParadigm` (`spec_kind.SpecParadigm`).
-pub const SpecTickMode = enum { mtp, dflash, regular };
+pub const SpecTickMode = enum { mtp, regular };
 
 pub fn specTickMode(
     slot_enable_mtp: bool,
     gen_has_mtp: bool,
-    slot_enable_drafter: bool,
-    gen_has_dflash: bool,
 ) SpecTickMode {
-    return switch (specParadigm(slot_enable_mtp, gen_has_mtp, false, slot_enable_drafter, gen_has_dflash)) {
+    return switch (specParadigm(slot_enable_mtp, gen_has_mtp, false)) {
         .autoregressive_mtp, .parallel_block => .mtp,
-        .legacy_dflash => .dflash,
         .none => .regular,
     };
 }
@@ -1225,13 +1194,6 @@ test "groupKeepCount: the small-pad floor keeps a group whole only at long conte
     try testing.expectEqual(@as(usize, 0), groupKeepCount(&[_]u32{2052}, 300_000));
 }
 
-test "a slot running a DFlash drafter does not hold the module-owned MTP head" {
-    try testing.expect(slotDrivesHead(true, false, true));
-    try testing.expect(slotDrivesHead(true, true, false));
-    try testing.expect(!slotDrivesHead(true, true, true));
-    try testing.expect(!slotDrivesHead(false, false, false));
-}
-
 test "S21: a released module head drops the slot's exclusivity, and the MODEL bit is untouched" {
     try testing.expect(headExclusiveFor(false, true, true, false));
     try testing.expect(!headExclusiveFor(false, true, true, true));
@@ -1521,120 +1483,32 @@ test "gpu warm: ticks every half second inside the window after work, never past
 }
 
 test "specInitWiring: a module-owned arch only gets the spec modes it can roll back" {
-    // Spec decode must be able to ROLL BACK a rejected tail. The shell rolls
-    // back its KVCache/ssm_entries — which a module-owned arch does not use, so
-    // by the time the verify returns, the module has already absorbed every
-    // draft and the shell's snapshot/truncate run over an EMPTY entries array.
-    // The predicate is per-ARCH CAPABILITY (`moduleStateSpecRollback`), not ownership.
-    // Args: (owns_module_state, module_spec_rollback,
-    //        enable_mtp, has_mtp, enable_drafter, has_dflash)
-
-    // Plain arch: MTP wins over a missing sidecar.
-    {
-        const w = specInitWiring(false, false, true, true, true, false);
-        try testing.expect(w.use_mtp and !w.use_dflash);
-    }
-    // A flag with no loaded handle never arms.
-    {
-        const w = specInitWiring(false, false, true, false, false, false);
-        try testing.expect(!w.use_mtp and !w.use_dflash);
-    }
-
-    // DFlash rides the enable_drafter switch: dflash > MTP.
-    {
-        const w = specInitWiring(false, false, false, false, true, true);
-        try testing.expect(!w.use_mtp and w.use_dflash);
-    }
-    // A loaded drafter outranks the checkpoint's own MTP head: the sidecar
-    // is an explicit choice (`--drafter` or the in-dir `drafter/`), the head
-    // ships with every pack; `--no-drafter` restores MTP by not loading it.
-    {
-        const w = specInitWiring(false, false, true, true, true, true);
-        try testing.expect(w.use_dflash and !w.use_mtp);
-    }
-    // enable_drafter:false on the request hands the round back to MTP.
-    {
-        const w = specInitWiring(false, false, true, true, false, true);
-        try testing.expect(w.use_mtp and !w.use_dflash);
-    }
-    // enable_drafter:false opts the sidecar out.
-    {
-        const w = specInitWiring(false, false, false, false, false, true);
-        try testing.expect(!w.use_dflash);
-    }
-
+    // Args: (owns_module_state, module_spec_rollback, enable_mtp, has_mtp)
+    try testing.expect(specInitWiring(false, false, true, true).use_mtp);
+    try testing.expect(!specInitWiring(false, false, true, false).use_mtp);
+    try testing.expect(!specInitWiring(false, false, false, true).use_mtp);
     // Module-owned with NO rollback: everything off.
-    {
-        const w = specInitWiring(true, false, true, true, true, true);
-        try testing.expect(!w.use_mtp and !w.use_dflash);
-    }
-
-    // Module-owned WITH rollback: a loaded, requested drafter outranks the head;
-    // without one the head arms.
-    {
-        const w = specInitWiring(true, true, true, true, true, true);
-        try testing.expect(w.use_dflash and !w.use_mtp);
-    }
-    {
-        const w = specInitWiring(true, true, true, true, false, true);
-        try testing.expect(w.use_mtp and !w.use_dflash);
-    }
-    {
-        const w = specInitWiring(true, false, false, false, true, true);
-        try testing.expect(!w.use_mtp and !w.use_dflash);
-    }
-    // Rollback capability alone never arms a head or a drafter that is not loaded.
-    {
-        const w = specInitWiring(true, true, true, false, true, false);
-        try testing.expect(!w.use_mtp and !w.use_dflash);
-    }
-    // ...nor one the request opted out of.
-    {
-        const w = specInitWiring(true, true, false, true, true, false);
-        try testing.expect(!w.use_mtp);
-    }
-    // An image request keeps the head when the drafter is off for it.
-    {
-        const w = specInitWiring(true, true, true, true, false, true);
-        try testing.expect(w.use_mtp and !w.use_dflash);
-    }
+    try testing.expect(!specInitWiring(true, false, true, true).use_mtp);
+    // Module-owned WITH rollback: head arms when loaded and requested.
+    try testing.expect(specInitWiring(true, true, true, true).use_mtp);
+    try testing.expect(!specInitWiring(true, true, true, false).use_mtp);
+    try testing.expect(!specInitWiring(true, true, false, true).use_mtp);
 }
 
-test "specParadigm: separates autoregressive MTP, parallel block drafters, and legacy DFlash2" {
-    // Each paradigm requires both the slot's wish AND the generator's armed state.
-    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, true, false, false, false));
-    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, false, true, false, false));
-    try testing.expectEqual(SpecParadigm.none, specParadigm(true, false, false, false, false));
-    try testing.expectEqual(SpecParadigm.none, specParadigm(false, true, false, false, false));
-    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, true, false, false));
-    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, true, false));
-    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, false, false));
-
-    // Legacy DFlash2 outranks MTP/block when explicitly armed; dropping enable_drafter falls back.
-    try testing.expectEqual(SpecParadigm.legacy_dflash, specParadigm(false, false, false, true, true));
-    try testing.expectEqual(SpecParadigm.legacy_dflash, specParadigm(true, true, false, true, true));
-    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, true, false, false, true));
-    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, false, true, false, true));
-    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, false, true));
+test "specParadigm: separates autoregressive MTP and parallel block drafters" {
+    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, true, false));
+    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, false, true));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(true, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, true, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, true));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false));
 }
 
 test "specTickMode: every spec arm requires the GENERATOR's armed state, not the slot flag alone" {
-    // mtp and dflash each need the slot's wish AND the generator's handle.
-    try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, true, false, false));
-    try testing.expectEqual(SpecTickMode.regular, specTickMode(true, false, false, false));
-    try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false, true, false));
-    // Generator armed but the request opted enable_mtp off → serial.
-    try testing.expectEqual(SpecTickMode.regular, specTickMode(false, true, false, false));
-    try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false, false, false));
-
-    // DFlash: slot's enable_drafter + generator's dflash handle; outranks the MTP
-    // head (a loaded sidecar is the explicit choice). A generator handle alone never
-    // resurrects it, and a dflash generator with the slot flag off stays regular, or
-    // MTP when that is armed.
-    try testing.expectEqual(SpecTickMode.dflash, specTickMode(false, false, true, true));
-    try testing.expectEqual(SpecTickMode.dflash, specTickMode(true, true, true, true));
-    try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, true, false, true));
-    try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false, false, true));
+    try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, true));
+    try testing.expectEqual(SpecTickMode.regular, specTickMode(true, false));
+    try testing.expectEqual(SpecTickMode.regular, specTickMode(false, true));
+    try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false));
 }
 
 test "decode share: parse takes 0 to 0.9 and rejects anything else" {

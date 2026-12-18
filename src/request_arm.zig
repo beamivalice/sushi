@@ -564,16 +564,6 @@ test "a reasoning budget closes a thought with the :opensource closer token the 
     const bridge = try tok.encode(a, think_tags.BARE_THINK_CLOSER);
     defer a.free(bridge);
     try std.testing.expectEqualSlices(u32, &.{closer_id}, bridge);
-
-    var cc = chat_mod.ChatConfig{ .chat_template = @import("hy4flash/hy4_chat.zig").release_template, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .model_type = "hy_v4_flash" };
-    try cc.compile();
-    defer cc.dropCompiled();
-    const forced = (try thinkBoundForced(a, &tok, &cc, closer_id)) orelse return error.BudgetIsDeliveryCapOnly;
-    defer a.free(forced);
-    const early = try tok.encode(a, THINK_BOUND_EARLY_STOP);
-    defer a.free(early);
-    try std.testing.expectEqualSlices(u32, early, forced[0..early.len]);
-    try std.testing.expectEqualSlices(u32, &.{closer_id}, forced[early.len..]);
 }
 
 test "chat completions: a forced tool_choice is committed at the answer boundary on every family" {

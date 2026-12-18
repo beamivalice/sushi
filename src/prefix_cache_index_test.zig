@@ -258,18 +258,20 @@ test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk qua
 
     // (d) Arch live record: unready dsv41 record is skipped and flipping ready moves recordsStamp.
     if (comptime prefix_arch.has("dsv41")) {
+        const Lives = @import("arch/registry.zig").Mod(.dsv41).PrefixTypes.CacheState;
+        const lives = try cache.arch.ensure(.dsv41, Lives, a);
         cache.entries.items[0].quant_config = q4; // exclude RAM entry so only live record can serve
-        cache.arch.dsv41.recs[0].tokens = try a.dupe(u32, &record);
-        cache.arch.dsv41.recs[0].has_tools = false;
-        cache.arch.dsv41.recs[0].quant = dense;
-        cache.arch.dsv41.recs[0].ready = false;
+        lives.recs[0].tokens = try a.dupe(u32, &record);
+        lives.recs[0].has_tools = false;
+        lives.recs[0].quant = dense;
+        lives.recs[0].ready = false;
         const s_unready = cache.recordsStamp();
         try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
-        cache.arch.dsv41.recs[0].ready = true;
+        lives.recs[0].ready = true;
         try testing.expect(s_unready != cache.recordsStamp());
         const live_hit = (try cache.respelledPrompt(a, &prompt, false, dense, tok.speller())) orelse return error.TestExpectedRespell;
         a.free(live_hit);
-        cache.arch.dsv41.recs[0].quant = q4;
+        lives.recs[0].quant = q4;
         try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
     }
 }
@@ -2418,15 +2420,15 @@ test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while r
         point: *kv_disk_cache.DiskTier.PointJob,
         stream: mlx.mlx_stream,
 
-        fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+        fn step(ctx: *anyopaque, max_bytes: u64) @import("err_name.zig").Result(bool) {
             const j: *@This() = @ptrCast(@alignCast(ctx));
-            return j.point.step(max_bytes);
+            return .from(j.point.step(max_bytes));
         }
 
-        fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+        fn finish(ctx: *anyopaque, failed: @import("err_name.zig").Result(void)) ?pc.LookupResult {
             const j: *@This() = @ptrCast(@alignCast(ctx));
             defer j.point.deinit();
-            if (failed != null) return null;
+            if (!failed.ok) return null;
             j.d.endPoint(j.point, j.cache, j.stream) catch return null;
             return .{ .matched = j.point.pos, .full_match = false, .slot_owned = true };
         }
@@ -2557,10 +2559,10 @@ test "HotPrefixCache: lookupImpl returns error.RestoreBusy while pending_restore
 
     var dummy: u8 = 0;
     const Hooks = struct {
-        fn step(_: *anyopaque, _: u64) anyerror!bool {
-            return false;
+        fn step(_: *anyopaque, _: u64) @import("err_name.zig").Result(bool) {
+            return .of(false);
         }
-        fn finish(_: *anyopaque, _: ?anyerror) ?pc.LookupResult {
+        fn finish(_: *anyopaque, _: @import("err_name.zig").Result(void)) ?pc.LookupResult {
             return null;
         }
     };

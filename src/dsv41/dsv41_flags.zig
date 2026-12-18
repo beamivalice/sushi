@@ -5,6 +5,7 @@ const model = @import("../model.zig");
 const flags = @import("../arch/flags.zig");
 const borrow = @import("dsv41_borrow.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
+const dsv41_config = @import("dsv41_config.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const drafter_rows = @import("../drafter_rows.zig");
@@ -14,7 +15,7 @@ const depth_bounds = @import("../mtp_depth_bounds.zig");
 const log = @import("../log.zig");
 
 pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
-    const c = config.dsv41 orelse return .{};
+    const c = dsv41_config.ofPtr(config) orelse return .{};
     const store = @import("../engram_store.zig");
     const headroom = dsv41_bill.engramHeadroomBytes(config);
     const plan = store.hostPlanWith(c.engram, headroom, .{});
@@ -22,7 +23,7 @@ pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
 }
 
 pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
-    const c = config.dsv41 orelse return .none;
+    const c = dsv41_config.ofPtr(config) orelse return .none;
     return if (c.engram.n > 0) .scaled else .none;
 }
 
@@ -33,17 +34,7 @@ pub const supports_loop_exit = true;
 pub const default_loop_depth: u32 = dsv41_loop.default_depth;
 pub const default_loop_cd_omega: f32 = dsv41_loop.default_cd_omega;
 
-pub const help = [_]flags.HelpChunk{
-    .{ .before = "  --kv-quant", .text =
-    \\  --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
-    \\                      the engine of our own (the default on an STQ pack
-    \\                      with a matrix-unit GPU). An opt-out if Sushi Cooler
-    \\                      misbehaves; report it at
-    \\                      https://github.com/beamivalice/sushi/issues/new.
-    \\                      Outranks the model's ds41_cooler setting.
-    \\
-    },
-};
+pub const help = [_]flags.HelpChunk{};
 
 pub const settings_kv_quant_ignored = "model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)";
 
@@ -70,16 +61,16 @@ pub const serve = struct {
         if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.leaveVisionMlx(config);
     }
     pub fn plannedBorrowBytes(config: *const model.ModelConfig, exl3: bool, cache_bytes: u64) u64 {
-        const c = config.dsv41 orelse return 0;
-        return borrow.plannedBytes(&c, exl3, cache_bytes);
+        const c = dsv41_config.ofPtr(config) orelse return 0;
+        return borrow.plannedBytes(c, exl3, cache_bytes);
     }
     pub fn loadLines(config: *const model.ModelConfig, ctx: arch_serve.LoadLog) void {
-        const c = config.dsv41 orelse return;
+        const c = dsv41_config.ofPtr(config) orelse return;
         log.info("[dsv41] {d} bytes/token of compressed state\n", .{config.kvBytesPerToken()});
         if (config.drafterOn()) {
             log.info("[spec] DeepSeek-V4.1-Flash decodes with DSpark ({d} stages, block {d}, resident; {s}{s})\n", .{ c.n_mtp, c.dspark.block, ctx.mtp_source, if (c.widthExactLayout()) "" else "; fixed width: this layout is not width-exact" });
-            if (depth_bounds.active.explicit()) {
-                const range = drafter_rows.Range.of(depth_bounds.active, c.dspark.block);
+            if (depth_bounds.shared().active.explicit()) {
+                const range = drafter_rows.Range.of(depth_bounds.shared().active, c.dspark.block);
                 log.info("[spec] DSpark verifies {d}..{d} rows a round (--mtp-min-depth/--mtp-max-depth)\n", .{ range.min_rows, range.max_rows });
             }
         } else {
@@ -113,7 +104,7 @@ pub const serve = struct {
 /// Formats the `[dsv41] loop:` boot log line for a DeepSeek-V4.1 load; returns null for any non-DeepSeek config
 /// or whenever looping is off.
 pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, meta_opt: ?dsv41_loop.Meta, buf: []u8) ?[]const u8 {
-    if (config.dsv41 == null or !use.loop.isRequested()) return null;
+    if (dsv41_config.ofPtr(config) == null or !use.loop.isRequested()) return null;
     const mt = meta_opt orelse return null;
     const eff_depth = mt.effectiveDepth(use.loop);
     return std.fmt.bufPrint(
@@ -141,7 +132,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.folded_dspark_has_extras = false;
     config.loop.folded_dspark_block_size = 0;
     config.loop.delta_rms_match = false;
-    if (config.dsv41) |*c| c.setLoopStats(0, 0);
+    if (dsv41_config.ofMut(config)) |c| c.setLoopStats(0, 0);
     if (!enabled or !config.loop.spec.isRequested()) return;
     const gpa = std.heap.c_allocator;
     const dir_opt = dsv41_loop.resolveDirForSpec(gpa, io, model_dir, config.loop.spec) catch return;
@@ -156,7 +147,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     var folded_dspark_has_extras = false;
     var folded_dspark_block_size: u32 = 0;
     const resident = if (planned) blk: {
-        if (config.dsv41) |*c| {
+        if (dsv41_config.ofMut(config)) |c| {
             const est = dsv41_loop.estimateResidentBytesForLoad(
                 gpa,
                 io,
@@ -192,7 +183,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.delta_rms_match = mt.delta_rms_match;
     config.loop.cd_omega = mt.effectiveCdOmega(config.loop.spec, eff_depth);
     config.loop.cd_ref = mt.effectiveCdRef(config.loop.spec);
-    if (config.dsv41) |*c| c.setLoopStats(extra_layers, resident);
+    if (dsv41_config.ofMut(config)) |c| c.setLoopStats(extra_layers, resident);
 }
 
 /// A launch flag with nothing to act on here; null when every flag given applies.
@@ -200,16 +191,14 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
     if (use.kv_quant) return "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag";
     if (use.qwen_gdn_16) return "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag";
     if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag";
-    if (dsv41_loop.refusal(use.loop, null, if (config.dsv41) |c| c.layers else 0)) |why| return why;
+    if (dsv41_loop.refusal(use.loop, null, if (dsv41_config.ofPtr(config)) |c| c.layers else 0)) |why| return why;
     if (use.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos) if (use.loop.depth) |d| if (d < 3) {
         return "--loop-exit-cos acts after pass 1: it needs --loop-depth 3 or more";
     };
     if (use.loop.isRequested()) {
         switch (@import("../cooler_side.zig").sideOf(config)) {
-            .mlx_by_flag => return "--loop requires Sushi Cooler on deepseek_v41: drop --ds41-mlx-engine or drop --loop",
-            .mlx_by_setting => return "--loop requires Sushi Cooler on deepseek_v41: enable ds41_cooler in model-settings.json or drop --loop",
             .mlx_gap => return "--loop requires Sushi Cooler on deepseek_v41; drop --loop",
-            .engine, .mlx_in_test, .mlx_no_engine => {},
+            .engine, .mlx_no_engine => {},
         }
     }
     return null;
@@ -217,7 +206,7 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
 
 /// Maximum DSpark draft count supported on this checkpoint; null when DSpark is absent.
 pub fn mtpDepthCap(config: *const model.ModelConfig) ?flags.MtpDepthCap {
-    const c = config.dsv41 orelse return null;
+    const c = dsv41_config.ofPtr(config) orelse return null;
     if (c.dspark.block == 0) return null;
     const raw_block = if (config.loop.folded_dspark_block_size > 0) config.loop.folded_dspark_block_size else c.dspark.block;
     const eff_block = @min(raw_block, @import("dsv41_config.zig").max_block);

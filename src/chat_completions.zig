@@ -26,7 +26,7 @@ const model_mod = @import("model.zig");
 const model_settings = @import("model_settings.zig");
 const model_registry_mod = @import("model_registry.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const json_text = @import("text/json_text.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
@@ -315,7 +315,7 @@ pub fn handleChatCompletions(
     // Continuation is explicit on chat (`continue_final_message`).
     const continue_final = continueFinalMessageRequested(req, messages.items);
     var tokenize_sw = Stopwatch.init(stream.io);
-    const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.shared().preserve_thinking_flag, config.overrides.preserve_thinking);
     var rendered: request_ingress.RenderedPrompt = .{};
     defer rendered.deinit(allocator);
     request_ingress.renderPromptWithSchema(allocator, stream.io, .{
@@ -936,7 +936,6 @@ test "return_progress keeps cache <= processed <= total and stays monotonic when
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1146,7 +1145,6 @@ test "chat SSE characterization: reasoning, content, usage, and tool_calls wire 
     lm.config = &cfg;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1323,7 +1321,6 @@ test "chat stream flushes unstreamed preamble before tool_calls (Bug #1)" {
     lm.config = &cfg;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1452,7 +1449,6 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
     lm.config = &cfg;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1601,7 +1597,6 @@ test "chat non-stream omits reasoning_content on budget=0" {
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1694,7 +1689,6 @@ test "M-56: handleChatCompletions returns 400 when tool_choice forces a tool wit
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;

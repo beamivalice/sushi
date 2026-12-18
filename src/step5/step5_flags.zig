@@ -8,6 +8,7 @@ const drafter_rows = @import("../drafter_rows.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const arch_serve = @import("../arch/handle.zig");
 const log = @import("../log.zig");
+const step5_config = @import("step5_config.zig");
 
 pub const think_rank = 1;
 pub const think_help = "Step-5 low|medium|high|xhigh|max;\n";
@@ -32,7 +33,7 @@ pub fn kvQuantRequestRefusal(kv: kv_quant.KVQuantConfig) ?[]const u8 {
 
 /// Maximum MTP draft count supported on this Step-5 config, bounded by `num_nextn_predict_layers` and the verify window.
 pub fn mtpDepthCap(config: *const model.ModelConfig) ?flags.MtpDepthCap {
-    const c = config.step5 orelse return null;
+    const c = step5_config.ofPtr(config) orelse return null;
     if (c.num_nextn_predict_layers == 0) return null;
     if (c.num_nextn_predict_layers > max_verify_drafts) {
         return .{ .max_depth = max_verify_drafts, .label = "step5_vl's verify window" };
@@ -43,8 +44,8 @@ pub fn mtpDepthCap(config: *const model.ModelConfig) ?flags.MtpDepthCap {
 pub const serve = struct {
     pub fn loadLines(config: *const model.ModelConfig, _: arch_serve.LoadLog) void {
         const cap = mtpDepthCap(config) orelse return;
-        if (config.drafterOn() and depth_bounds.active.explicit()) {
-            const range = drafter_rows.Range.of(depth_bounds.active, cap.max_depth);
+        if (config.drafterOn() and depth_bounds.shared().active.explicit()) {
+            const range = drafter_rows.Range.of(depth_bounds.shared().active, cap.max_depth);
             log.info("[spec] Step-5 MTP verifies {d}..{d} rows a round (--mtp-min-depth/--mtp-max-depth)\n", .{ range.min_rows, range.max_rows });
         }
     }
@@ -80,10 +81,10 @@ test "step5 flags: mtpDepthCap honors num_nextn_predict_layers and caps above th
     var cfg: model.ModelConfig = .{ .model_type = "step5_vl" };
     try std.testing.expect(mtpDepthCap(&cfg) == null);
 
-    cfg.step5 = .{ .num_nextn_predict_layers = 0 };
+    step5_config.set(&cfg, .{ .num_nextn_predict_layers = 0 });
     try std.testing.expect(mtpDepthCap(&cfg) == null);
 
-    cfg.step5 = .{ .num_nextn_predict_layers = 3 };
+    step5_config.set(&cfg, .{ .num_nextn_predict_layers = 3 });
     const rel = mtpDepthCap(&cfg).?;
     try std.testing.expectEqual(@as(u32, 3), rel.max_depth);
     try std.testing.expectEqualStrings("step5_vl's MTP head", rel.label);
@@ -91,7 +92,7 @@ test "step5 flags: mtpDepthCap honors num_nextn_predict_layers and caps above th
     try std.testing.expectEqualStrings("--mtp-min-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", flags.archFlagRefusal(&cfg, .{ .mtp_min_depth = 4 }).?);
     try std.testing.expect(flags.archFlagRefusal(&cfg, .{ .mtp_min_depth = 1, .mtp_max_depth = 3 }) == null);
 
-    cfg.step5 = .{ .num_nextn_predict_layers = 5 };
+    step5_config.set(&cfg, .{ .num_nextn_predict_layers = 5 });
     const capped = mtpDepthCap(&cfg).?;
     try std.testing.expectEqual(@as(u32, 3), capped.max_depth);
     try std.testing.expectEqualStrings("step5_vl's verify window", capped.label);

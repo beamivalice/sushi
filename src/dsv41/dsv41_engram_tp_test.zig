@@ -207,3 +207,7 @@ pub fn run(comptime writeShard: anytype) !void {
     try exerciseWorld(2, .evicted, table, want);
     try exerciseWorld(2, .failed_deferred, table, want);
 }
+
+test "engram: TP shard reads, exchange, cache and cancellation" {
+    try run(engram.writePatternShard);
+}

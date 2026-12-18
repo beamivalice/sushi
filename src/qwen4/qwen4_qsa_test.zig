@@ -13,6 +13,7 @@ const qwen4_common = @import("qwen4_common.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_store = @import("qwen4_store.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const qwen4_test_support = @import("qwen4_test_support.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
@@ -154,8 +155,8 @@ test "qwen4 MTP head: a clamp below the raw ring is named, not an emptied histor
     head.qsa_marks = .{};
     head.seq_offset = 0;
     head.pos_base = 0;
-    xfm.arch_state.qwen4.mtp = head;
-    const m = &xfm.arch_state.qwen4.mtp.?;
+    qwen4_state.of(&xfm).mtp = head;
+    const m = &qwen4_state.of(&xfm).mtp.?;
     defer {
         ssmFreeQsaState(&m.entry);
         m.qsa_marks.deinit();
@@ -221,8 +222,8 @@ test "qwen4 MTP head: a warm clamp restores exactly from the leftover marked at 
     head.qsa_marks = .{};
     head.seq_offset = 0;
     head.pos_base = 0;
-    xfm.arch_state.qwen4.mtp = head;
-    const m = &xfm.arch_state.qwen4.mtp.?;
+    qwen4_state.of(&xfm).mtp = head;
+    const m = &qwen4_state.of(&xfm).mtp.?;
     defer {
         ssmFreeQsaState(&m.entry);
         m.qsa_marks.deinit();
@@ -328,8 +329,8 @@ test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept lefto
             head.qsa_marks = .{};
             head.seq_offset = 0;
             head.pos_base = 0;
-            xfm.arch_state.qwen4.mtp = head;
-            const m = &xfm.arch_state.qwen4.mtp.?;
+            qwen4_state.of(&xfm).mtp = head;
+            const m = &qwen4_state.of(&xfm).mtp.?;
             defer {
                 ssmFreeQsaState(&m.entry);
                 m.qsa_marks.deinit();
@@ -379,7 +380,7 @@ test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept lefto
 
 test "rollback fixture preserves the separate final state at full acceptance" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     for ([_]u32{ 0, 1, 2 }) |accepted| {
         const slot = try Qwen4TestSlot.init(allocator, 1);
@@ -581,8 +582,8 @@ test "qsa visibility skip: bit-identical selection where it is an identity, and 
     var t = testTrunk("qwen4_exp");
     t.s = s;
     t.allocator = testing.allocator;
-    t.arch_state.qwen4.qsa_consts = .{};
-    defer t.arch_state.qwen4.qsa_consts.deinit();
+    qwen4_state.of(&t).qsa_consts = .{};
+    defer qwen4_state.of(&t).qsa_consts.deinit();
 
     const ratio: c_int = 4;
     const nb: c_int = 24;
@@ -631,8 +632,8 @@ test "qsa visibility skip: bit-identical selection where it is an identity, and 
 test "fusedSdpa256Masked: QSA bool-mask parity vs composed 'array' SDPA (GQA, ragged tiles, kv chunking)" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     var prng = std.Random.DefaultPrng.init(0x45a45a);
     const rnd = prng.random();
 
@@ -664,8 +665,8 @@ test "fusedSdpa256Masked: QSA bool-mask parity vs composed 'array' SDPA (GQA, ra
 test "fusedSdpa256Masked: an unaligned last-axis slice declines and the fallback reads exactly; aligned is bit-identical to a contiguous copy" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     var prng = std.Random.DefaultPrng.init(0x5E7_5E7);
     const rnd = prng.random();
 
@@ -1053,7 +1054,7 @@ test "qsaBatchedAttn: the kill switch refuses the gather arm" {
     const xfm: *Trunk = @ptrCast(&xfm_bytes);
     xfm.allocator = std.testing.allocator;
     var q4_bytes: [@sizeOf(qwen4_mod.Qwen4State)]u8 align(@alignOf(qwen4_mod.Qwen4State)) = @splat(0);
-    xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+    qwen4_state.of(xfm).model = @ptrCast(&q4_bytes);
     var cache_bytes: [@sizeOf(KVCache)]u8 align(@alignOf(KVCache)) = @splat(0);
     const cache: *KVCache = @ptrCast(&cache_bytes);
     var off: usize = 0;
@@ -1094,7 +1095,7 @@ test "qsaBatchedAttn: an M-RoPE slot takes the gather arm, byte-identical to the
     xfm.s = s;
     xfm.config.indexer_compress_ratio = @intCast(ratio);
     var q4_bytes: [@sizeOf(qwen4_mod.Qwen4State)]u8 align(@alignOf(qwen4_mod.Qwen4State)) = @splat(0);
-    xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+    qwen4_state.of(xfm).model = @ptrCast(&q4_bytes);
 
     var caches: [2]KVCache = undefined;
     var fxs: [2]QsaBlockFixture = undefined;
@@ -1113,7 +1114,7 @@ test "qsaBatchedAttn: an M-RoPE slot takes the gather arm, byte-identical to the
         fxs[i] = try QsaBlockFixture.build(rnd, 1, kls[i], kb, ratio);
         offs[i] = @intCast(kls[i]);
         ctxs[i] = .{ .cache = &caches[i], .moe_seq_offset = &offs[i], .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-        ctxs[i].arch_ctx.qwen4.qsa_blocks = fxs[i].blocks;
+        qwen4_state.ctxOf(&ctxs[i]).qsa_blocks = fxs[i].blocks;
         qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
     }
     defer for (0..2) |i| {
@@ -1131,7 +1132,7 @@ test "qsaBatchedAttn: an M-RoPE slot takes the gather arm, byte-identical to the
     const plain = (try qwen4_qsa.qsaBatchedAttn(xfm, &ctxs[0], &slots, q_n2, 0, 1, 0.125)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(plain);
     const pos = [_]i32{ 0, 1, 2 };
-    ctxs[1].arch_ctx.qwen4.mrope_pos = &pos;
+    qwen4_state.ctxOf(&ctxs[1]).mrope_pos = &pos;
     const with_pos = (try qwen4_qsa.qsaBatchedAttn(xfm, &ctxs[0], &slots, q_n2, 0, 1, 0.125)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(with_pos);
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(with_pos, plain, s));
@@ -1383,7 +1384,7 @@ test "qsaBatchedAttn: allocation failure after views does not deinit uninitializ
     xfm.config.indexer_compress_ratio = 4;
     xfm.allocator = .{ .ptr = &pf, .vtable = &PoisonFailAlloc.vtable };
     var q4_bytes: [@sizeOf(@import("qwen4_exp.zig").Qwen4State)]u8 align(@alignOf(@import("qwen4_exp.zig").Qwen4State)) = @splat(0);
-    xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+    qwen4_state.of(xfm).model = @ptrCast(&q4_bytes);
     var cache_bytes: [@sizeOf(KVCache)]u8 align(@alignOf(KVCache)) = @splat(0);
     const cache: *KVCache = @ptrCast(&cache_bytes);
     var off: usize = 0;
@@ -1392,7 +1393,7 @@ test "qsaBatchedAttn: allocation failure after views does not deinit uninitializ
     var dummy = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dummy);
     try mlx.check(mlx.mlx_zeros(&dummy, &[_]c_int{1}, 1, .int32, s));
-    slot.arch_ctx.qwen4.qsa_blocks = dummy;
+    qwen4_state.ctxOf(&slot).qsa_blocks = dummy;
     const slots = [_]*ForwardCtx{&slot};
 
     try expectError(error.OutOfMemory, qwen4_qsa.qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 1, 1.0));
@@ -1680,7 +1681,7 @@ test "qwen4AttnWith: Cooler batched unpadded per-slot SDPA matches solo across r
         xfm.config.rms_norm_eps = 1e-6;
         xfm.config.attn_output_gate = true;
         var q4_bytes: [@sizeOf(qwen4_exp.Qwen4State)]u8 align(@alignOf(qwen4_exp.Qwen4State)) = @splat(0);
-        xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+        qwen4_state.of(&xfm).model = @ptrCast(&q4_bytes);
 
         const q_w = try testRandWeightBf16(rnd, &[_]c_int{ hidden, hq * hd * 2 }, s);
         defer _ = mlx.mlx_array_free(q_w);
@@ -1804,11 +1805,11 @@ test "qwen4AttnWith: Cooler batched unpadded per-slot SDPA matches solo across r
             defer _ = mlx.mlx_array_free(bat_out);
             for (0..N) |i| {
                 bat_offs[i] += @intCast(seq_len);
-                try testing.expect(slot_ctxs[i].arch_ctx.qwen4.qsa_mask.ctx == null);
-                try testing.expect(slot_ctxs[i].arch_ctx.qwen4.qsa_blocks.ctx == null);
+                try testing.expect(qwen4_state.ctxOfConst(&slot_ctxs[i]).qsa_mask.ctx == null);
+                try testing.expect(qwen4_state.ctxOfConst(&slot_ctxs[i]).qsa_blocks.ctx == null);
             }
-            try testing.expect(bctx.arch_ctx.qwen4.qsa_mask.ctx == null);
-            try testing.expect(bctx.arch_ctx.qwen4.qsa_blocks.ctx == null);
+            try testing.expect(qwen4_state.ctxOfConst(&bctx).qsa_mask.ctx == null);
+            try testing.expect(qwen4_state.ctxOfConst(&bctx).qsa_blocks.ctx == null);
 
             const want = try Trunk.concatAxis0(s, &solo_outs);
             defer _ = mlx.mlx_array_free(want);

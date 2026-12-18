@@ -2,8 +2,8 @@
 //! Pillow-compatible resampling and the Qwen2-VL patch layout.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
-const dflash = @import("dflash.zig");
 
 /// Qwen3VLImageProcessor fallbacks (processing_qwen3_vl.py:96-98). Checkpoint
 /// processor metadata overrides these when present.
@@ -1259,7 +1259,13 @@ pub fn rmsRatio(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f32 {
 pub const QUANT_BITS: u32 = 8;
 
 /// `--vision-bf16`: a tower stored bf16 stays bf16 at load instead of becoming affine 8-bit codes.
-pub var vision_bf16: bool = false;
+pub const SharedState = struct {
+    vision_bf16: bool = false,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "vision_common_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Bytes a requantized `[out, in]` weight holds: the codes and a bf16 scale and bias per `group`.
 pub fn quantizedBytes(out: u64, in: u64, group: u64) u64 {
@@ -1274,16 +1280,64 @@ pub fn quantizedHeldBytes(out: u64, in: u64, group: u64, engine: bool) u64 {
     return mlx.engine.poolBytes(out * in * QUANT_BITS / 8) + 2 * mlx.engine.poolBytes(side);
 }
 
+/// Affine-quantized linear weight (packed codes, scales, biases) for vision towers.
+pub const AffineLinear = struct {
+    w: mlx.mlx_array,
+    scales: mlx.mlx_array,
+    biases: mlx.mlx_array,
+    bits: u32 = 0,
+    group_size: u32 = 0,
+
+    pub fn isQuantized(self: *const AffineLinear) bool {
+        return self.bits != 0;
+    }
+
+    pub fn deinit(self: *AffineLinear) void {
+        _ = mlx.mlx_array_free(self.w);
+        _ = mlx.mlx_array_free(self.scales);
+        _ = mlx.mlx_array_free(self.biases);
+    }
+};
+
+pub fn quantizeDense(raw: mlx.mlx_array, bits: u32, group: u32, s: mlx.mlx_stream) !AffineLinear {
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(
+        &triple,
+        raw,
+        mlx.mlx_optional_int.some(@intCast(group)),
+        mlx.mlx_optional_int.some(@intCast(bits)),
+        "affine",
+        .{}, // global_scale
+        s,
+    ));
+    if (mlx.mlx_vector_array_size(triple) != 3) return error.UnexpectedQuantizeOutput;
+    var out = AffineLinear{
+        .w = mlx.mlx_array_new(),
+        .scales = mlx.mlx_array_new(),
+        .biases = mlx.mlx_array_new(),
+        .bits = bits,
+        .group_size = group,
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.w, triple, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.scales, triple, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.biases, triple, 2));
+    return out;
+}
+
 /// `raw` (a bf16 `[out, in]` matrix) as evaluated affine 8-bit codes of `group`; the caller owns `raw` and the result.
-pub fn requantize(raw: mlx.mlx_array, group: u32, s: mlx.mlx_stream) !dflash.DflashLinear {
-    var q = try dflash.quantizeDense(raw, QUANT_BITS, group, s);
+pub fn requantize(raw: mlx.mlx_array, group: u32, s: mlx.mlx_stream) !AffineLinear {
+    var q = try quantizeDense(raw, QUANT_BITS, group, s);
     errdefer q.deinit();
     for ([_]mlx.mlx_array{ q.w, q.scales, q.biases }) |a| try mlx.check(mlx.mlx_array_eval(a));
     return q;
 }
 
 /// `x` through the transposed codes of `q`.
-pub fn quantizedMatmul(out: *mlx.mlx_array, x: mlx.mlx_array, q: dflash.DflashLinear, s: mlx.mlx_stream) c_int {
+pub fn quantizedMatmul(out: *mlx.mlx_array, x: mlx.mlx_array, q: AffineLinear, s: mlx.mlx_stream) c_int {
     return mlx.mlx_quantized_matmul(out, x, q.w, q.scales, q.biases, true, mlx.mlx_optional_int.some(@intCast(q.group_size)), mlx.mlx_optional_int.some(@intCast(q.bits)), "affine", s);
 }
 
@@ -1316,7 +1370,7 @@ pub fn putRandomBf16(allocator: std.mem.Allocator, map: *std.StringHashMap(mlx.m
     defer _ = mlx.mlx_array_free(f);
     var b = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(b);
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     try mlx.check(mlx.mlx_astype(&b, f, .bfloat16, cpu));
     try mlx.check(mlx.mlx_array_eval(b));

@@ -451,8 +451,8 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
         var srv = try TinyServed.open(gpa, .{}, false, true);
         defer srv.deinit();
         try testing.expect(!srv.config.loop.active);
-        try testing.expectEqual(@as(u32, 0), srv.config.dsv41.?.loopExtraLayers());
-        try testing.expectEqual(@as(u64, 0), srv.config.dsv41.?.loopResidentBytes());
+        try testing.expectEqual(@as(u32, 0), dsv41_config.ofPtr(&srv.config).?.loopExtraLayers());
+        try testing.expectEqual(@as(u64, 0), dsv41_config.ofPtr(&srv.config).?.loopResidentBytes());
         const m = srv.model();
         try testing.expect(m.loop == null);
         const own = dsv41_model.ownBegin(m);
@@ -477,10 +477,10 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
         defer srv.deinit();
         try testing.expect(srv.config.loop.active);
         try testing.expectEqual(@as(u32, 1), srv.config.loop.depth);
-        try testing.expectEqual(@as(u32, 0), srv.config.dsv41.?.loopExtraLayers());
+        try testing.expectEqual(@as(u32, 0), dsv41_config.ofPtr(&srv.config).?.loopExtraLayers());
         const m = srv.model();
         // T=1 (!control) never binds entries or core/coda LoRAs: 0 resident bytes and no shared_gu banks allocated.
-        try testing.expectEqual(@as(u64, 0), srv.config.dsv41.?.loopResidentBytes());
+        try testing.expectEqual(@as(u64, 0), dsv41_config.ofPtr(&srv.config).?.loopResidentBytes());
         try testing.expectEqual(@as(u64, 0), m.loop.?.resident_bytes);
         for (m.layers[0..m.cfg.layers]) |ly| try testing.expect(ly.shared_gu == null);
         const own = dsv41_model.ownBegin(m);
@@ -513,8 +513,8 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
         try testing.expect(srv2.config.loop.active);
         try testing.expectEqual(@as(u32, 2), srv2.config.loop.depth);
         try testing.expectEqual(@as(u32, 3), srv2.config.loop.trained_passes);
-        try testing.expectEqual(@as(u32, 1), srv2.config.dsv41.?.loopExtraLayers());
-        try testing.expect(srv2.config.dsv41.?.loopResidentBytes() > 0);
+        try testing.expectEqual(@as(u32, 1), dsv41_config.ofPtr(&srv2.config).?.loopExtraLayers());
+        try testing.expect(dsv41_config.ofPtr(&srv2.config).?.loopResidentBytes() > 0);
         // Visit schedule installed on expert_stream: 8 layers + 1 extra core visit = 9 visits.
         const eng = srv2.xfm.expert_stream.?;
         try testing.expectEqual(@as(usize, 9), eng.visitCount());
@@ -581,7 +581,7 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
         if (case[1] == .trainer) {
             var srv3 = try TinyServed.open(gpa, .{ .enabled = true, .dir = case[0], .depth = 3 }, false, true);
             defer srv3.deinit();
-            try testing.expectEqual(@as(u32, 2), srv3.config.dsv41.?.loopExtraLayers());
+            try testing.expectEqual(@as(u32, 2), dsv41_config.ofPtr(&srv3.config).?.loopExtraLayers());
             try testing.expectEqual(@as(usize, 10), srv3.xfm.expert_stream.?.visitCount());
             const m3 = srv3.model();
             const own3 = dsv41_model.ownBegin(m3);
@@ -735,7 +735,7 @@ test "dsv41 loop wire: joined multi-row decode with mixed thinking_mask is bit-e
             .vision_embeddings = null,
             .enable_thinking = false,
         };
-        ctx.arch_ctx.dsv41.request = &req;
+        dsv41_state.ctxOf(&ctx).request = &req;
         const p_arr = mlx.mlx_array_new_data(&prompt, &[_]c_int{ 1, prompt.len }, 2, .uint32);
         defer _ = mlx.mlx_array_free(p_arr);
         const p_lg = try dsv41_serving.forwardDsv41With(&srv.xfm, &ctx, p_arr, m);
@@ -917,8 +917,8 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     const env_tr = dsv41_plan.envelopeKeyFor(mk, srv_t2.model(), srv_t2.xfm.expert_stream, 64, 16, 1, false, false, 0, false);
     const env_su = dsv41_plan.envelopeKeyFor(mk, srv_sushi.model(), srv_sushi.xfm.expert_stream, 64, 16, 1, false, false, 0, false);
     try testing.expect(!std.mem.eql(u8, &env_tr, &env_su));
-    const wm_tr = arch.archWarmMarker(mk.scope, &srv_t2.config, srv_t2.model(), srv_t2.xfm.expert_stream, srv_t2.xfm.arch_state.dsv41.stq_experts, 16);
-    const wm_su = arch.archWarmMarker(mk.scope, &srv_sushi.config, srv_sushi.model(), srv_sushi.xfm.expert_stream, srv_sushi.xfm.arch_state.dsv41.stq_experts, 16);
+    const wm_tr = arch.archWarmMarker(mk.scope, &srv_t2.config, srv_t2.model(), srv_t2.xfm.expert_stream, dsv41_state.stqExpertsOf(&srv_t2.xfm), 16);
+    const wm_su = arch.archWarmMarker(mk.scope, &srv_sushi.config, srv_sushi.model(), srv_sushi.xfm.expert_stream, dsv41_state.stqExpertsOf(&srv_sushi.xfm), 16);
     try testing.expect(!std.mem.eql(u8, &wm_tr, &wm_su));
     const sk_tr = dsv41_pipelines.scopeKey(&srv_t2.config);
     const sk_su = dsv41_pipelines.scopeKey(&srv_sushi.config);
@@ -928,7 +928,7 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     // 3. Billing: active loop bills loopResidentBytes + loopExtraRingBytes; stock stays strictly lower and byte-identical.
     try testing.expect(arch.residentExtra(&srv_t2.config) > arch.residentExtra(&srv_stock.config));
     try testing.expectEqual(
-        arch.residentExtra(&srv_stock.config) + srv_t2.config.dsv41.?.loopResidentBytes(),
+        arch.residentExtra(&srv_stock.config) + dsv41_config.ofPtr(&srv_t2.config).?.loopResidentBytes(),
         arch.residentExtra(&srv_t2.config),
     );
     const t_stock = dsv41_bill.ledgerTerms(&srv_stock.config, 0, 64).?;
@@ -1113,11 +1113,12 @@ test "dsv41 loop wire: a non-thinking request under armed LoopCD releases its sh
     var lm: model_registry.LoadedModel = undefined;
     var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
     slot.enable_thinking = false;
-    xfm.arch_state.dsv41.model = m;
+    dsv41_state.of(&xfm).model = m;
     var hc = prefix_cache.HotPrefixCache.init(gpa, 1 << 20);
     defer hc.deinit();
     var entry_id: ?u64 = null;
-    try testing.expect(dsv41_sched.writeThrough(&hc, &slot, &entry_id, ids[0..20], .{}, &cps, false, dsv41_model.stateStream(m)));
+    var slot_view = sched.slotView(&slot, 0);
+    try testing.expect(dsv41_sched.writeThrough(&hc, &slot_view, &entry_id, ids[0..20], .{}, &cps, false, dsv41_model.stateStream(m)));
     try testing.expect(cps[0].isReleased());
     try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
 
@@ -1770,9 +1771,9 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
             core.sealed = true;
             defer core.sealed = false;
             const p0 = core.pipelines;
-            const submits0 = dsv41_weights.async_evals;
+            const submits0 = dsv41_weights.shared().async_evals;
             const out = try dsv41_moe.moe(&sc, mctx, li, h, &sh_res, r, &.{ post, comb }, expand);
-            try testing.expectEqual(submits0, dsv41_weights.async_evals);
+            try testing.expectEqual(submits0, dsv41_weights.shared().async_evals);
             late_psos += core.pipelines - p0;
             break :blk out;
         };
@@ -1789,7 +1790,7 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
 
     // 4. End-to-end sealed decode across L=1..4 exercises folded expand on adapted layers with 0 late PSOs.
     dsv41_model.resetState(m);
-    const folded_before = dsv41_moe.expands_folded;
+    const folded_before = dsv41_moe.shared().expands_folded;
     core.sealed = true;
     const p_e2e = core.pipelines;
     const toks = [_]u32{ 5, 11, 23, 47 };
@@ -1803,7 +1804,7 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
 
     try testing.expectEqual(@as(u64, 0), late_psos);
     if (dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32()) {
-        try testing.expect(dsv41_moe.expands_folded > folded_before);
+        try testing.expect(dsv41_moe.shared().expands_folded > folded_before);
     }
 }
 
@@ -1867,7 +1868,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
         defer core.sealed = was_sealed;
 
         var late_psos: u64 = 0;
-        const rides_before = dsv41_moe.shared_rides;
+        const rides_before = dsv41_moe.shared().shared_rides;
         for ([_]usize{ 1, 2, 4 }) |L| {
             var sc: dsv41_scope.Scope = .{ .a = gpa, .s = m.s, .rows = m.rows };
             defer sc.deinit();
@@ -1897,7 +1898,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
             const expand: ?dsv41_weights.Expand = if (expect_fold) .{ .x = x1, .post = post, .comb = comb } else null;
 
             // 1. Shared-folded LoRA path under core.sealed -> increments shared_rides and compiles 0 late PSOs.
-            const r0 = dsv41_moe.shared_rides;
+            const r0 = dsv41_moe.shared().shared_rides;
             const y_folded = blk: {
                 core.sealed = true;
                 defer core.sealed = false;
@@ -1906,7 +1907,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
                 late_psos += core.pipelines - p0;
                 break :blk out;
             };
-            try testing.expectEqual(r0 + 1, dsv41_moe.shared_rides);
+            try testing.expectEqual(r0 + 1, dsv41_moe.shared().shared_rides);
             const got_folded = try gpa.dupe(f32, try evalSlice(try sc.astype(y_folded, .float32)));
             defer gpa.free(got_folded);
 
@@ -1945,7 +1946,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
             for (want) |v| max_ref = @max(max_ref, @abs(v));
             try testing.expect(maxAbsDiff(want, got_folded) <= @max(@as(f32, 3e-2), max_ref * 1e-2));
         }
-        try testing.expect(dsv41_moe.shared_rides >= rides_before + 6);
+        try testing.expect(dsv41_moe.shared().shared_rides >= rides_before + 6);
         try testing.expectEqual(@as(u64, 0), late_psos);
     }
 }
@@ -1958,7 +1959,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+    const loop_fold = @import("sushi_bento").dsv41_loop_fold;
 
     // Ensure clean env before and after test.
     _ = unsetenv("SUSHI_LOOP_LIVE");
@@ -2177,7 +2178,7 @@ test "dsv41 loop wire: calibrated LDLQ folded_trunk seals D97 plans with 0 late 
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+    const loop_fold = @import("sushi_bento").dsv41_loop_fold;
 
     _ = unsetenv("SUSHI_LOOP_LIVE");
     defer _ = unsetenv("SUSHI_LOOP_LIVE");
@@ -2735,18 +2736,18 @@ test "dsv41 loop early-exit: D97 sealed plans warm with 0 late pipelines, 0 Plan
     const mk: @import("../pipeline_manifest.zig").Key = .{ .build = "0123456789abcdef".*, .scope = "fedcba9876543210".* };
     m.loop.?.early_exit_cos = 0.0;
     const key_off = dsv41_plan.envelopeKeyFor(mk, m, srv.xfm.expert_stream, reach, 24, 1, false, false, 0, false);
-    const wm_off = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const wm_off = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, dsv41_state.stqExpertsOf(&srv.xfm), 16);
     const dk_off = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
     defer gpa.free(dk_off);
 
     m.loop.?.early_exit_cos = 0.985;
-    const wm_985 = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const wm_985 = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, dsv41_state.stqExpertsOf(&srv.xfm), 16);
     const dk_985 = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
     defer gpa.free(dk_985);
 
     m.loop.?.early_exit_cos = 0.01;
     const key_on = dsv41_plan.envelopeKeyFor(mk, m, srv.xfm.expert_stream, reach, 24, 1, false, false, 0, false);
-    const wm_001 = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const wm_001 = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, dsv41_state.stqExpertsOf(&srv.xfm), 16);
     const dk_001 = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
     defer gpa.free(dk_001);
 
@@ -2846,7 +2847,7 @@ test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selec
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+    const loop_fold = @import("sushi_bento").dsv41_loop_fold;
 
     _ = unsetenv("SUSHI_LOOP_LIVE");
     defer _ = unsetenv("SUSHI_LOOP_LIVE");
@@ -3252,7 +3253,7 @@ test "dsv41 loop wire: batched concurrency batch=2,4 folded-loop + mixed loop_cd
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+    const loop_fold = @import("sushi_bento").dsv41_loop_fold;
 
     _ = unsetenv("SUSHI_LOOP_LIVE");
     _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
@@ -3430,7 +3431,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+    const loop_fold = @import("sushi_bento").dsv41_loop_fold;
 
     _ = unsetenv("SUSHI_LOOP_LIVE");
     _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
@@ -4020,7 +4021,7 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
 
     var base_cfg = try model_parse.parseConfig(io, gpa, model_dir);
     defer base_cfg.deinit(gpa);
-    const c = &base_cfg.dsv41.?;
+    const c = dsv41_config.ofPtr(&base_cfg).?;
     const D: usize = c.dim;
     const hc: usize = c.hc_mult;
 
@@ -4343,8 +4344,8 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const dspark_fold = @import("sushi_encoder").dsv41_dspark_fold;
-    const enc_pack = @import("sushi_encoder").pack;
+    const dspark_fold = @import("sushi_bento").dsv41_dspark_fold;
+    const enc_pack = @import("sushi_bento").pack;
 
     _ = unsetenv("SUSHI_LOOP_LIVE");
     _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");

@@ -5,6 +5,8 @@
 pub const mlx = @import("mlx.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const engine_backend = @import("engine_backend.zig");
+pub const arch_registry_test = @import("arch/registry.zig");
 pub const tokenizer = @import("text/tokenizer.zig");
 pub const kld = @import("kld.zig");
 pub const imatrix = @import("imatrix.zig");
@@ -13,6 +15,9 @@ pub const model_handle = @import("model_handle.zig");
 const registry = @import("arch/registry.zig");
 
 comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    @import("metallib_resolve_root.zig").exportAlways();
+    @import("arch/registry.zig").exportHostAlways();
     _ = @import("test_note.zig");
 }
 
@@ -25,15 +30,12 @@ test {
     // Each arch's `host_tests` read nothing of MLX; kept here instead of `src/arch/registry.zig`
     // so non-test binaries and other test domains do not AstGen-scan every arch's `arch_tests.zig`.
     if (comptime @hasField(registry.Tag, "dsv41")) refHostTests(@import("dsv41/arch_tests.zig").host_tests); // arch:dsv41
-    if (comptime @hasField(registry.Tag, "glm5")) refHostTests(@import("glm5/arch_tests.zig").host_tests); // arch:glm5
-    if (comptime @hasField(registry.Tag, "hy4flash")) refHostTests(@import("hy4flash/arch_tests.zig").host_tests); // arch:hy4flash
-    if (comptime @hasField(registry.Tag, "mimo2")) refHostTests(@import("mimo2/arch_tests.zig").host_tests); // arch:mimo2
     if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
     if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
     if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
-    _ = @import("encoder/mistral5_lossless_pack.zig");
-    _ = @import("encoder/mistral5_stq_plan.zig");
-    _ = @import("encoder/mistral5_mxfp8.zig");
+    _ = @import("bento/mistral5_lossless_pack.zig");
+    _ = @import("bento/mistral5_stq_plan.zig");
+    _ = @import("bento/mistral5_mxfp8.zig");
     _ = @import("metallib_path.zig");
     _ = @import("tensor/metallib_shared.zig");
     _ = @import("round_cost.zig");
@@ -70,7 +72,6 @@ test {
     _ = @import("spec_cost_gate.zig");
     _ = @import("group_spec_policy.zig");
     _ = @import("drafter_rows.zig");
-    _ = @import("dflash_policy.zig");
     _ = @import("prefix_policy.zig");
     _ = @import("billing/residency_test.zig");
     _ = @import("sched_policy.zig");
@@ -88,6 +89,7 @@ test {
     _ = @import("tensor/plan/plan_trace.zig");
     _ = @import("tensor/plan/plan_region.zig");
     _ = @import("tensor/plan/plan_api.zig");
+    _ = @import("tensor/plan/plan_host_test.zig");
     _ = @import("tensor/plan/dispatch.zig");
     _ = @import("tensor/plan/cliffs.zig");
     _ = @import("tensor/plan/probe_driver.zig");

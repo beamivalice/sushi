@@ -10,7 +10,6 @@ const mlx = @import("mlx.zig");
 const io_util = @import("io_util.zig");
 const report = @import("ubench_report.zig");
 const api = @import("sushi_exl3");
-const arch_registry = @import("arch/registry.zig");
 const fp8_block = @import("fp8_block.zig");
 const fp8_int8_nax = @import("fp8_int8_nax.zig");
 const affine_int8_nax = @import("affine_int8_nax.zig");
@@ -58,16 +57,20 @@ pub fn eval(a: Arr) !void {
     try mlx.check(mlx.mlx_array_eval(a));
 }
 
+pub const SharedFoldEntry = struct {
+    name: []const u8,
+    run: *const fn (*report.Run, mlx.mlx_stream, []const []const u8) anyerror!void,
+};
+
+pub var shared_fold_entries: []const SharedFoldEntry = &.{};
+
 fn runFold(run: *report.Run) anyerror!void {
     const s = mlx.gpuStream();
     const models = run.axis("model");
     const layouts = run.axis("layout");
     // The bench's own model order, so the rungs run in one order whatever the registry's.
-    for (shared_expert_fold.axes[0].values) |model| if (listed(models, model)) inline for (comptime std.meta.tags(arch_registry.Tag)) |t| {
-        const M = arch_registry.Mod(t);
-        if (comptime @hasDecl(M, "ubench") and @hasDecl(M.ubench, "sharedFold")) {
-            if (std.mem.eql(u8, model, @tagName(t))) try M.ubench.sharedFold(run, s, layouts);
-        }
+    for (shared_expert_fold.axes[0].values) |model| if (listed(models, model)) for (shared_fold_entries) |e| {
+        if (std.mem.eql(u8, model, e.name)) try e.run(run, s, layouts);
     };
     if (listed(run.axis("shared"), "affine") and listed(models, "dsv41") and listed(layouts, "grouped")) try exl3_ubench.ubench.sharedFoldDsv41(run);
 }
@@ -632,14 +635,14 @@ fn fp8PrefillStep(ca: Fp8PrefillArm, s: mlx.mlx_stream, _: usize, x: Arr) anyerr
 }
 
 fn fp8PrefillSample(smp: Fp8PrefillSample, arm: usize) anyerror!f64 {
-    const prev_bov = fp8_int8_nax.block_override;
-    const prev_mov = fp8_int8_nax.mxfp8_override;
+    const prev_bov = fp8_int8_nax.shared().block_override;
+    const prev_mov = fp8_int8_nax.shared().mxfp8_override;
     defer {
-        fp8_int8_nax.block_override = prev_bov;
-        fp8_int8_nax.mxfp8_override = prev_mov;
+        fp8_int8_nax.shared().block_override = prev_bov;
+        fp8_int8_nax.shared().mxfp8_override = prev_mov;
     }
-    fp8_int8_nax.block_override = (arm == 1);
-    fp8_int8_nax.mxfp8_override = (arm == 1);
+    fp8_int8_nax.shared().block_override = (arm == 1);
+    fp8_int8_nax.shared().mxfp8_override = (arm == 1);
     const ns = try bench.chainNs(mlx.gpuStream(), smp.c.x0, smp.steps, Fp8PrefillArm{ .c = smp.c, .int8 = arm == 1 }, fp8PrefillStep);
     return (@as(f64, @floatFromInt(ns)) - smp.c.link_ns) / @as(f64, @floatFromInt(smp.steps));
 }
@@ -716,45 +719,45 @@ fn makeBenchMxfp8Weights(s: mlx.mlx_stream, shape: []const c_int) !WeightPair {
 
 fn runFp8Int8Prefill(run: *report.Run) anyerror!void {
     const s = mlx.gpuStream();
-    const prev_bmin = fp8_int8_nax.block_min_m;
-    const prev_bmax = fp8_int8_nax.block_max_m;
-    const prev_bgmin = fp8_int8_nax.block_gather_min_avg_rows;
-    const prev_mmin = fp8_int8_nax.mxfp8_min_m;
-    const prev_mmax = fp8_int8_nax.mxfp8_max_m;
-    const prev_mk = fp8_int8_nax.mxfp8_min_k;
-    const prev_mbmin = fp8_int8_nax.mxfp8_batched_min_m;
-    const prev_wnmax = fp8_int8_nax.mxfp8_wide_n_max_m;
-    const prev_gmin = fp8_int8_nax.mxfp8_gather_min_avg_rows;
-    const prev_gmax = fp8_int8_nax.mxfp8_gather_max_avg_rows;
-    const prev_bov = fp8_int8_nax.block_override;
-    const prev_mov = fp8_int8_nax.mxfp8_override;
-    const prev_tile = fp8_block.tile_nax;
+    const prev_bmin = fp8_int8_nax.shared().block_min_m;
+    const prev_bmax = fp8_int8_nax.shared().block_max_m;
+    const prev_bgmin = fp8_int8_nax.shared().block_gather_min_avg_rows;
+    const prev_mmin = fp8_int8_nax.shared().mxfp8_min_m;
+    const prev_mmax = fp8_int8_nax.shared().mxfp8_max_m;
+    const prev_mk = fp8_int8_nax.shared().mxfp8_min_k;
+    const prev_mbmin = fp8_int8_nax.shared().mxfp8_batched_min_m;
+    const prev_wnmax = fp8_int8_nax.shared().mxfp8_wide_n_max_m;
+    const prev_gmin = fp8_int8_nax.shared().mxfp8_gather_min_avg_rows;
+    const prev_gmax = fp8_int8_nax.shared().mxfp8_gather_max_avg_rows;
+    const prev_bov = fp8_int8_nax.shared().block_override;
+    const prev_mov = fp8_int8_nax.shared().mxfp8_override;
+    const prev_tile = fp8_block.shared().tile_nax;
     defer {
-        fp8_int8_nax.block_min_m = prev_bmin;
-        fp8_int8_nax.block_max_m = prev_bmax;
-        fp8_int8_nax.block_gather_min_avg_rows = prev_bgmin;
-        fp8_int8_nax.mxfp8_min_m = prev_mmin;
-        fp8_int8_nax.mxfp8_max_m = prev_mmax;
-        fp8_int8_nax.mxfp8_min_k = prev_mk;
-        fp8_int8_nax.mxfp8_batched_min_m = prev_mbmin;
-        fp8_int8_nax.mxfp8_wide_n_max_m = prev_wnmax;
-        fp8_int8_nax.mxfp8_gather_min_avg_rows = prev_gmin;
-        fp8_int8_nax.mxfp8_gather_max_avg_rows = prev_gmax;
-        fp8_int8_nax.block_override = prev_bov;
-        fp8_int8_nax.mxfp8_override = prev_mov;
-        fp8_block.tile_nax = prev_tile;
+        fp8_int8_nax.shared().block_min_m = prev_bmin;
+        fp8_int8_nax.shared().block_max_m = prev_bmax;
+        fp8_int8_nax.shared().block_gather_min_avg_rows = prev_bgmin;
+        fp8_int8_nax.shared().mxfp8_min_m = prev_mmin;
+        fp8_int8_nax.shared().mxfp8_max_m = prev_mmax;
+        fp8_int8_nax.shared().mxfp8_min_k = prev_mk;
+        fp8_int8_nax.shared().mxfp8_batched_min_m = prev_mbmin;
+        fp8_int8_nax.shared().mxfp8_wide_n_max_m = prev_wnmax;
+        fp8_int8_nax.shared().mxfp8_gather_min_avg_rows = prev_gmin;
+        fp8_int8_nax.shared().mxfp8_gather_max_avg_rows = prev_gmax;
+        fp8_int8_nax.shared().block_override = prev_bov;
+        fp8_int8_nax.shared().mxfp8_override = prev_mov;
+        fp8_block.shared().tile_nax = prev_tile;
     }
-    fp8_int8_nax.block_min_m = 1;
-    fp8_int8_nax.block_max_m = std.math.maxInt(usize);
-    fp8_int8_nax.block_gather_min_avg_rows = 1;
-    fp8_int8_nax.mxfp8_min_m = 1;
-    fp8_int8_nax.mxfp8_max_m = std.math.maxInt(usize);
-    fp8_int8_nax.mxfp8_min_k = 64;
-    fp8_int8_nax.mxfp8_batched_min_m = 1;
-    fp8_int8_nax.mxfp8_wide_n_max_m = std.math.maxInt(usize);
-    fp8_int8_nax.mxfp8_gather_min_avg_rows = 1;
-    fp8_int8_nax.mxfp8_gather_max_avg_rows = std.math.maxInt(usize);
-    fp8_block.tile_nax = true;
+    fp8_int8_nax.shared().block_min_m = 1;
+    fp8_int8_nax.shared().block_max_m = std.math.maxInt(usize);
+    fp8_int8_nax.shared().block_gather_min_avg_rows = 1;
+    fp8_int8_nax.shared().mxfp8_min_m = 1;
+    fp8_int8_nax.shared().mxfp8_max_m = std.math.maxInt(usize);
+    fp8_int8_nax.shared().mxfp8_min_k = 64;
+    fp8_int8_nax.shared().mxfp8_batched_min_m = 1;
+    fp8_int8_nax.shared().mxfp8_wide_n_max_m = std.math.maxInt(usize);
+    fp8_int8_nax.shared().mxfp8_gather_min_avg_rows = 1;
+    fp8_int8_nax.shared().mxfp8_gather_max_avg_rows = std.math.maxInt(usize);
+    fp8_block.shared().tile_nax = true;
 
     const CaseSpec = struct { name: []const u8, kind: Fp8CaseKind, b: c_int, n: c_int, k: c_int, split: fp8_block.RowSplit };
     const specs = [_]CaseSpec{

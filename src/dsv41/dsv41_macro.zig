@@ -228,10 +228,10 @@ pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     const split = m.ced_split orelse return false;
     if (split == 0 or split >= m.cfg.layers) return false;
     if (m.dspark != null) return false;
-    if (tp.on() or !m.onEngine() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or w_mod.width_probe != null or m.profile != null) return false;
+    if (tp.on() or !m.onEngine() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or m.profile != null) return false;
     if (m.experts != .hook or eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) return false;
     if (eng.geometry.drop != null or eng.warm_cache_only) return false;
-    if (m.cfg.expert_dec == null or projection.spans.len != 0) return false;
+    if (m.cfg.expert_dec == null or projection.shared().spans.len != 0) return false;
     if (m.cfg.index_topk > 0 and !m.cfg.isIndexSource(split)) return false;
     if (m.cfg.cand_source >= 0 and @as(usize, @intCast(m.cfg.cand_source)) < split) return false;
     if (m.cfg.engram.n > 0 and (m.hash == null or m.engrams.len < m.cfg.engram.n)) return false;

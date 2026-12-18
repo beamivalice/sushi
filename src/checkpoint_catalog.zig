@@ -7,11 +7,13 @@
 //! Pure Zig with zero MLX C calls — safe for host-tier tests (`test-host`).
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const safetensors = @import("safetensors.zig");
 const io_util = @import("io_util.zig");
 const load_clock = @import("load_clock.zig");
 const expectError = @import("test_expect.zig").expectError;
+const pipeline_manifest = @import("pipeline_manifest.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -20,8 +22,15 @@ pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PARSE_WORKERS: usize = 8;
 
 /// Instrumentation counters for regression tests proving zero redundant opens/header parses.
-pub var open_count: std.atomic.Value(u64) = .init(0);
-pub var shard_parse_count: std.atomic.Value(u64) = .init(0);
+pub const SharedState = struct {
+    open_count: std.atomic.Value(u64) = .init(0),
+    shard_parse_count: std.atomic.Value(u64) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "checkpoint_catalog_state", .{});
+pub const active_catalog_tls = shared_cell.SharedThreadLocal(?*const CheckpointCatalog, "checkpoint_catalog_active", null);
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub const ShardMeta = struct {
     /// Pack-relative shard path (e.g. `"model-00001-of-00004.safetensors"` or `"mtp/weights.safetensors"`).
@@ -112,20 +121,42 @@ pub const CheckpointCatalog = struct {
     /// reuse the load's single catalog automatically without re-opening disk shards.
     pub const Scope = struct {
         prev: ?*const CheckpointCatalog,
+        manifest_scope: pipeline_manifest.PackCatalogScope,
 
         pub fn end(self: Scope) void {
-            active_catalog = self.prev;
+            self.manifest_scope.end();
+            active_catalog_tls.get().* = self.prev;
         }
     };
 
+    pub fn packCatalogView(self: *const CheckpointCatalog) pipeline_manifest.PackCatalogView {
+        return .{
+            .ctx = @ptrCast(self),
+            .dir_path = self.dir_path,
+            .index_raw = self.index_raw,
+            .shardSizeFn = &shardSizeForView,
+        };
+    }
+
+    fn shardSizeForView(ctx: *const anyopaque, rel_name: []const u8) ?u64 {
+        const self: *const CheckpointCatalog = @ptrCast(@alignCast(ctx));
+        if (self.shardByName(rel_name)) |s| return s.file_size;
+        for (self.subdir_shards) |s| if (std.mem.eql(u8, s.name, rel_name)) return s.file_size;
+        return null;
+    }
+
     pub fn enter(self: *const CheckpointCatalog) Scope {
-        const prev = active_catalog;
-        active_catalog = self;
-        return .{ .prev = prev };
+        const slot = active_catalog_tls.get();
+        const prev = slot.*;
+        slot.* = self;
+        return .{
+            .prev = prev,
+            .manifest_scope = pipeline_manifest.enterPackCatalog(self.packCatalogView()),
+        };
     }
 
     pub fn currentFor(dir_path: []const u8) ?*const CheckpointCatalog {
-        const cat = active_catalog orelse return null;
+        const cat = active_catalog_tls.get().* orelse return null;
         if (std.mem.eql(u8, trimTrailingSlashes(cat.dir_path), trimTrailingSlashes(dir_path))) return cat;
         return null;
     }
@@ -223,7 +254,7 @@ pub const CheckpointCatalog = struct {
     }
 };
 
-threadlocal var active_catalog: ?*const CheckpointCatalog = null;
+
 
 const KeyFilterFn = *const fn ([]const u8, *const anyopaque) bool;
 
@@ -266,7 +297,7 @@ fn parseShardsParallel(
         fn parseOne(self: *@This(), idx: usize) !void {
             const aa = self.results[idx].arena.allocator();
             const path = try std.fmt.allocPrintSentinel(aa, "{s}/{s}", .{ self.dir_path, self.shard_names[idx] }, 0);
-            _ = shard_parse_count.fetchAdd(1, .monotonic);
+            _ = shared().shard_parse_count.fetchAdd(1, .monotonic);
             self.results[idx].parsed = try safetensors.readHeaderPathWithOptions(aa, path, self.strict_file_bounds);
             self.results[idx].ok = true;
         }
@@ -339,7 +370,7 @@ fn openFilteredDirImpl(
 ) !CheckpointCatalog {
     const span = load_clock.beginCatalog();
     defer span.end();
-    _ = open_count.fetchAdd(1, .monotonic);
+    _ = shared().open_count.fetchAdd(1, .monotonic);
 
     var cat = CheckpointCatalog{
         .arena = std.heap.ArenaAllocator.init(allocator),
@@ -653,13 +684,13 @@ test "checkpoint catalog: opens single-shard and multi-shard checkpoints once, p
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
 
-        const opens_before = open_count.load(.monotonic);
-        const parses_before = shard_parse_count.load(.monotonic);
+        const opens_before = shared().open_count.load(.monotonic);
+        const parses_before = shared().shard_parse_count.load(.monotonic);
         var cat = try CheckpointCatalog.open(a, io, root);
         defer cat.deinit();
 
-        try testing.expectEqual(opens_before + 1, open_count.load(.monotonic));
-        try testing.expectEqual(parses_before + 1, shard_parse_count.load(.monotonic));
+        try testing.expectEqual(opens_before + 1, shared().open_count.load(.monotonic));
+        try testing.expectEqual(parses_before + 1, shared().shard_parse_count.load(.monotonic));
         try testing.expect(!cat.has_index);
         try testing.expectEqual(@as(usize, 1), cat.shards.len);
         try testing.expectEqualStrings("2.0", cat.shards[0].metaValue("pack_revision").?);
@@ -706,19 +737,19 @@ test "checkpoint catalog: opens single-shard and multi-shard checkpoints once, p
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
 
-        const parses_before = shard_parse_count.load(.monotonic);
+        const parses_before = shared().shard_parse_count.load(.monotonic);
         var cat = try CheckpointCatalog.open(a, io, root);
         defer cat.deinit();
 
-        try testing.expectEqual(parses_before + 2, shard_parse_count.load(.monotonic));
+        try testing.expectEqual(parses_before + 2, shared().shard_parse_count.load(.monotonic));
         try testing.expect(cat.uses_index);
         try testing.expectEqual(@as(usize, 2), cat.shards.len);
         try testing.expectEqual(@as(usize, 3), cat.tensors.len);
         // `shared` belongs to shard-b (F32, 8 bytes), NOT shard-a's shadowed BF16 copy.
-        const shared = cat.get("shared").?;
-        try testing.expectEqualStrings("shard-b.safetensors", cat.shardOf(shared).name);
-        try testing.expectEqual(safetensors.WireDtype.f32, shared.wire_dtype);
-        try testing.expectEqual(@as(u64, 8), shared.nbytes);
+        const sh = cat.get("shared").?;
+        try testing.expectEqualStrings("shard-b.safetensors", cat.shardOf(sh).name);
+        try testing.expectEqual(safetensors.WireDtype.f32, sh.wire_dtype);
+        try testing.expectEqual(@as(u64, 8), sh.nbytes);
     }
 }
 
@@ -836,14 +867,14 @@ test "checkpoint catalog: scan_subdirs keeps subdir_shards separate from main te
     try testing.expectEqual(@as(u64, 8), cat.get("model.w").?.nbytes);
 
     const pack_stamp = @import("pack_stamp.zig");
-    const opens_before = open_count.load(.monotonic);
-    const parses_before = shard_parse_count.load(.monotonic);
+    const opens_before = shared().open_count.load(.monotonic);
+    const parses_before = shared().shard_parse_count.load(.monotonic);
     const rev_ok = pack_stamp.Revision{ .id = @constCast("2.0"), .unstamped = &.{} };
     try pack_stamp.verifyCatalog(&cat, rev_ok);
     const rev_bad = pack_stamp.Revision{ .id = @constCast("3.0"), .unstamped = &.{} };
     try expectError(error.PackRevisionMixed, pack_stamp.verifyCatalog(&cat, rev_bad));
-    try testing.expectEqual(opens_before, open_count.load(.monotonic));
-    try testing.expectEqual(parses_before, shard_parse_count.load(.monotonic));
+    try testing.expectEqual(opens_before, shared().open_count.load(.monotonic));
+    try testing.expectEqual(parses_before, shared().shard_parse_count.load(.monotonic));
 }
 
 test "checkpoint catalog: Scope nests cleanly and currentFor normalizes trailing slashes without false matches" {
@@ -1142,4 +1173,105 @@ test "R4M-03: CheckpointCatalog.open rejects traversal, absolute, backslash, and
     try testing.expectEqual(@as(usize, 1), ok_cat.shards.len);
     try testing.expectEqualStrings("mtp/weights.safetensors", ok_cat.shards[0].name);
     try testing.expect(ok_cat.get("secret") != null);
+}
+
+test "pipeline manifest: plan pack tracks dtype, addPackFromCatalog and scoped addPack match addPack bit-for-bit across subdirs, stray shards, and symlinks" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const writeShard = struct {
+        fn w(dir: std.Io.Dir, name: []const u8, payload_len: usize) !void {
+            const hdr = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+            const total = 8 + hdr.len + payload_len;
+            const buf = try a.alloc(u8, total);
+            defer a.free(buf);
+            @memset(buf, 0);
+            std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+            @memcpy(buf[8..][0..hdr.len], hdr);
+            try dir.writeFile(io, .{ .sub_path = name, .data = buf });
+        }
+    }.w;
+    const packHex = struct {
+        fn h(dir: []const u8) ![16]u8 {
+            var d: pipeline_manifest.Digest = .{};
+            try pipeline_manifest.addPack(&d, a, io, dir);
+            return d.hex();
+        }
+    }.h;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"dsv41\"}" });
+    try writeShard(tmp.dir, "model-01.safetensors", 16);
+    try writeShard(tmp.dir, "stray.safetensors", 32);
+    try tmp.dir.createDirPath(io, "dflash2");
+    try writeShard(tmp.dir, "dflash2/model.safetensors", 24);
+    try tmp.dir.symLink(io, "model-01.safetensors", "link.safetensors", .{});
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"w\":\"model-01.safetensors\"}}",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const direct = try packHex(root);
+
+    var cat = try CheckpointCatalog.open(a, io, root);
+    defer cat.deinit();
+    const original = try pipeline_manifest.planPack(a, io, &cat);
+    var changed = cat;
+    var entries = [_]@TypeOf(cat.tensors[0]){cat.tensors[0]};
+    changed.tensors = &entries;
+    try testing.expectEqual(original, try pipeline_manifest.planPack(a, io, &changed));
+    entries[0].wire_dtype = .i8;
+    try testing.expect(!std.mem.eql(u8, &original, &try pipeline_manifest.planPack(a, io, &changed)));
+    var d_cat: pipeline_manifest.Digest = .{};
+    try pipeline_manifest.addPackFromCatalog(&d_cat, a, io, &cat);
+    try testing.expectEqualSlices(u8, &direct, &d_cat.hex());
+
+    const opens0 = shared().open_count.load(.monotonic);
+    const parses0 = shared().shard_parse_count.load(.monotonic);
+    const sc = cat.enter();
+    defer sc.end();
+    const scoped = try packHex(root);
+    try testing.expectEqualSlices(u8, &direct, &scoped);
+    try testing.expectEqual(opens0, shared().open_count.load(.monotonic));
+    try testing.expectEqual(parses0, shared().shard_parse_count.load(.monotonic));
+}
+
+test "pipeline manifest: addPackFromCatalog matches packKey bit-for-bit across symlinked shards" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "blobs");
+    try tmp.dir.createDirPath(io, "extdir");
+    try tmp.dir.createDirPath(io, "snap/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "snap/config.json", .data = "{\"a\":1}" });
+    const hdr = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+    var st_buf: [8 + hdr.len + 1]u8 = undefined;
+    std.mem.writeInt(u64, st_buf[0..8], hdr.len, .little);
+    @memcpy(st_buf[8..][0..hdr.len], hdr);
+    st_buf[8 + hdr.len] = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w1", .data = &st_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w2", .data = &st_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "extdir/ext-1.safetensors", .data = &st_buf });
+    try tmp.dir.symLink(io, "../blobs/w1", "snap/model-1.safetensors", .{});
+    try tmp.dir.symLink(io, "../../blobs/w2", "snap/sub/sub-1.safetensors", .{});
+    try tmp.dir.symLink(io, "../extdir", "snap/linkdir", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root_buf);
+    var snap_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const snap = try std.fmt.bufPrint(&snap_buf, "{s}/snap", .{root_buf[0..n]});
+
+    var d_direct: pipeline_manifest.Digest = .{};
+    try pipeline_manifest.addPack(&d_direct, a, io, snap);
+    const direct = d_direct.hex();
+
+    var cat = try CheckpointCatalog.open(a, io, snap);
+    defer cat.deinit();
+    var d_cat: pipeline_manifest.Digest = .{};
+    try pipeline_manifest.addPackFromCatalog(&d_cat, a, io, &cat);
+    try testing.expectEqualSlices(u8, &direct, &d_cat.hex());
 }

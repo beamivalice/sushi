@@ -128,7 +128,7 @@ pub fn runInto(
     defer wide.deinit();
     encode_fn(tower, media, row0, pixels, grid_h, grid_w) catch |e| {
         wide.deinit();
-        if (core.refused_wide) |r| {
+        if (core.refusedWide()) |r| {
             log.err("{s} an encode of {d} x {d} patches asked {d} KB of the region's {s}, past the {d} KB the load holds\n", .{
                 log_tag,
                 grid_h,

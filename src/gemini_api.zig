@@ -235,7 +235,7 @@ fn prepareGeminiPrompt(
 
     const effective_tools_json: ?[]const u8 = if (out.has_tools) out.req.tools_json else null;
     var tokenize_sw = Stopwatch.init(stream.io);
-    const render_config = request_policy.renderConfigFor(chat_config, null, model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    const render_config = request_policy.renderConfigFor(chat_config, null, model_settings.shared().preserve_thinking_flag, config.overrides.preserve_thinking);
     request_ingress.renderPromptWithSchema(allocator, stream.io, .{
         .lm = lm,
         .tok = tok,
@@ -774,7 +774,7 @@ const GeminiSink = struct {
 // ── Tests (server tier) ──────────────────────────────────────────────────────
 
 const testing = std.testing;
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 
 const GeminiFixture = struct {
@@ -822,7 +822,6 @@ const GeminiFixture = struct {
         f.lm.chat_config = &f.chat_cfg;
         f.lm.handle = null;
         f.lm.vision_encoder = null;
-        f.lm.dflash = null;
         f.lm.drafter_block_size = 0;
         f.lm.mtp = null;
         f.lm.mtp_depth = 0;

@@ -1,6 +1,7 @@
 //! Machine limits, declared wired ceiling, GPU floor, command-buffer cadence, raw/fit memory readings,
 //! promised active bytes, available bytes, and settle waits (MLX-free, host tier).
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const device = @import("sushi_device");
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
@@ -8,7 +9,7 @@ const model_settings = @import("../model_settings.zig");
 const metrics = @import("../status.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const ledger_mod = @import("ledger.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 
 /// PURE (unit-testable): the real ceiling a NEW MLX allocation must fit under.
 ///
@@ -75,15 +76,40 @@ pub fn parseWiredMarginGib(raw: []const u8) error{InvalidWiredMargin}!u64 {
 /// startup before MLX holds a model (`measureGpuFloor`), and lowered at a load with no model
 /// resident (`refreshIdleGpuFloor`). A command buffer fails once MLX's peak
 /// passes the wired limit less this floor; above it the counter is elastic.
-var gpu_floor_bytes_storage = std.atomic.Value(u64).init(0);
-pub const gpu_floor_bytes: *std.atomic.Value(u64) = &gpu_floor_bytes_storage;
+pub const SharedState = struct {
+    gpu_floor_bytes: std.atomic.Value(u64) = .init(0),
+    transfer_bytes: std.atomic.Value(u64) = .init(0),
+    mlx_mb_per_buffer: u64 = BILL_FIT_MB_PER_BUFFER,
+    wired_limit_mb_override: ?u64 = null,
+    wired_limit_bytes_cached: u64 = 0,
+    wired_limit_read: bool = false,
+    bill_margin_override: ?u64 = null,
+    static_ceiling_override: ?u64 = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "billing_machine_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
-/// Bytes reserved for active cache-transfer staging outside any model's static ledger.
-/// Hosted here (rank 1) so `RawMemoryReadings`/`FitReadings`/`preflightAvailableNow`,
-/// `policy.transferHeadroomNow`/`admissionAvailableFor`, and `static_bill.othersBytes`
-/// all deduct the exact same reservation counter without double-lending or DAG cycles.
-var transfer_bytes_storage: std.atomic.Value(u64) = .init(0);
-pub const transfer_bytes: *std.atomic.Value(u64) = &transfer_bytes_storage;
+pub inline fn gpuFloorBytes() *std.atomic.Value(u64) {
+    return &shared().gpu_floor_bytes;
+}
+
+pub inline fn transferBytes() *std.atomic.Value(u64) {
+    return &shared().transfer_bytes;
+}
+
+pub inline fn wiredLimitMbOverride() *?u64 {
+    return &shared().wired_limit_mb_override;
+}
+
+pub inline fn billMarginOverride() *?u64 {
+    return &shared().bill_margin_override;
+}
+
+pub inline fn staticCeilingOverride() *?u64 {
+    return &shared().static_ceiling_override;
+}
 
 /// What the bill may still be wrong by once the floor is planned, including sushi's own non-MLX
 /// Metal objects that arrive after the startup reading.
@@ -145,8 +171,7 @@ pub fn cadenceInflightBytes(mb_per_buffer: u64) u64 {
     return (mb_per_buffer -| BILL_FIT_MB_PER_BUFFER) *| (1 << 20) *| 9 / 8;
 }
 
-/// The effective `MLX_MAX_MB_PER_BUFFER`, resolved once at startup.
-pub var mlx_mb_per_buffer: u64 = BILL_FIT_MB_PER_BUFFER;
+
 
 /// PURE: the ceiling with the wired-limit floor applied. No floor (null) returns
 /// `physicalMemoryCeiling` byte for byte. A declared limit IS the ceiling, its margin included:
@@ -161,27 +186,20 @@ pub fn gpuCeilingWithWiredFloor(
     return physicalMemoryCeiling(working_set_limit, mlx_footprint, free_system);
 }
 
-/// Test seam: `iogpu.wired_limit_mb` in MB; `null` reads the machine.
-var wired_limit_mb_override_storage: ?u64 = null;
-pub const wired_limit_mb_override: *?u64 = &wired_limit_mb_override_storage;
-
-var wired_limit_bytes_cached: u64 = 0;
-
-var wired_limit_read: bool = false;
-
 /// `iogpu.wired_limit_mb` in bytes, read ONCE per process: re-reading it per admission would
 /// let the ceiling move under a live request. 0 when the OID is absent. Read through `ceilingNow`.
 pub fn wiredLimitBytes() u64 {
-    if (wired_limit_mb_override.*) |mb| return mb *| (1024 * 1024);
-    if (wired_limit_read) return wired_limit_bytes_cached;
+    const st = shared();
+    if (st.wired_limit_mb_override) |mb| return mb *| (1024 * 1024);
+    if (st.wired_limit_read) return st.wired_limit_bytes_cached;
     var v: u32 = 0;
     var len: usize = @sizeOf(u32);
-    wired_limit_bytes_cached = if (sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&v), &len, null, 0) == 0)
+    st.wired_limit_bytes_cached = if (sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&v), &len, null, 0) == 0)
         @as(u64, v) * 1024 * 1024
     else
         0;
-    wired_limit_read = true;
-    return wired_limit_bytes_cached;
+    st.wired_limit_read = true;
+    return st.wired_limit_bytes_cached;
 }
 
 /// `iogpu.wired_limit_mb` as declared, in bytes; null when it is unset (the sysctl reads 0). Read through `ceilingNow`.
@@ -249,7 +267,7 @@ pub const Ceiling = struct {
 /// The ceiling at this reading; the first reading under a declared limit logs it.
 pub fn ceilingNow() Ceiling {
     const margin = launch_state.wiredMarginBytes();
-    const gpu_floor = gpu_floor_bytes.load(.monotonic);
+    const gpu_floor = shared().gpu_floor_bytes.load(.monotonic);
     const c: Ceiling = .{
         .declared = declaredWiredLimit(),
         .total_ram = metrics.getTotalMemBytes(),
@@ -351,13 +369,9 @@ pub fn billMarginFor(profile: device.Profile, total_ram: u64) BillMargin {
     return .{ .bytes = DEFAULT_BILL_MARGIN_BYTES, .source = .conservative_unmeasured };
 }
 
-/// Test seam: override `billMarginNow()` / `billMarginBytes()`; `null` uses the host GPU profile and RAM.
-var bill_margin_override_storage: ?u64 = null;
-pub const bill_margin_override: *?u64 = &bill_margin_override_storage;
-
 /// Current host's S6 static-bill margin and its provenance (MLX-free, host-tier safe).
 pub fn billMarginNow() BillMargin {
-    if (bill_margin_override.*) |v| return .{ .bytes = v, .source = .override };
+    if (shared().bill_margin_override) |v| return .{ .bytes = v, .source = .override };
     return billMarginFor(device.current(), metrics.getTotalMemBytes());
 }
 
@@ -503,11 +517,8 @@ pub fn mlxCacheLimitBytes(total_ram: u64) u64 {
 
 /// Metal's recommended working set, the ceiling's term that does not move with free RAM.
 /// Tests only: stand in for the machine's working-set limit (CI runners have 7 GB).
-var static_ceiling_override_storage: ?u64 = null;
-pub const static_ceiling_override: *?u64 = &static_ceiling_override_storage;
-
 fn staticGpuMemoryCeiling() u64 {
-    return static_ceiling_override.* orelse gpu_mem.getGpuWorkingSetLimit();
+    return shared().static_ceiling_override orelse gpu_mem.getGpuWorkingSetLimit();
 }
 
 /// The user's declared wired limit is the ceiling, not instantaneous free RAM: room for other apps is the user's call
@@ -541,7 +552,7 @@ pub const RawMemoryReadings = struct {
             .cache = gpu_mem.cacheBytes(),
             .unseen = ledger_mod.unseenBeside(null),
             .lent = gpu_mem.lentBytes(),
-            .transfer = transfer_bytes.load(.acquire),
+            .transfer = shared().transfer_bytes.load(.acquire),
             .os_free = metrics.getAvailableMemBytes(),
             .proc_free = metrics.getProcAvailableMemBytes(),
         };
@@ -653,7 +664,7 @@ pub const FitReadings = struct {
 /// (D90: `ledger.unseenBeside`). Only the lessee's own reading (`leaseHolderHeadroomNow`) counts the lent pools free.
 /// The ceiling is read from the active bytes alone: the lent pages are the system's until the read-back.
 pub fn promisedActive(active: u64, reader: ?*const model_mod.ModelConfig) u64 {
-    const lent: u64 = if (gpu_mem.active_bytes_override != null) 0 else gpu_mem.lentBytes();
+    const lent: u64 = if (gpu_mem.shared().active_bytes_override != null) 0 else gpu_mem.lentBytes();
     return active +| lent +| ledger_mod.unseenBeside(if (reader) |c| c.static_ledger else null);
 }
 

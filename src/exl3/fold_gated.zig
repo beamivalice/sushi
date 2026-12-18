@@ -3,6 +3,7 @@
 //! the finish reduce, so a layer's shared gate/up, SwiGLU, down, gate logit, pair, down, reduce and sigmoid tail
 //! become three launches. Every part keeps its own statements, so the output is the bytes of the separate chain.
 const std = @import("std");
+const exl3_call = @import("call.zig");
 const mlx = @import("mlx_host").mlx;
 const exl3 = @import("expert_exl3.zig");
 const kernels = @import("expert_exl3_kernels.zig");
@@ -45,9 +46,11 @@ var folded_layers: usize = 0;
 var folded_launches: usize = 0;
 /// Layers run folded, and the GPU launches they issued; test seams.
 pub fn foldedCount() usize {
+    if (comptime exl3_call.remote) return exl3_call.call("fold_gated_foldedCount", .{});
     return folded_layers;
 }
 pub fn launchCount() usize {
+    if (comptime exl3_call.remote) return exl3_call.call("fold_gated_launchCount", .{});
     return folded_launches;
 }
 
@@ -136,7 +139,8 @@ fn get(v: mlx.mlx_vector_array, i: usize) !mlx.mlx_array {
 /// routed chain's launches, for one to sixteen rows of `x` [1, rows, hidden]: bf16, in `x`'s shape. `gate` [rows] is the
 /// shared-expert gate's bf16 logit unless `sh.logit` names its bank. Null where the chain or the riders do not serve
 /// the inputs; nothing has run then.
-pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array) !?mlx.mlx_array {
+pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("fold_gated_moeGatedSharedFolded", .{s, x, bank, inds, scores, dec, sh, gate});
     if (!mlx.streamIsGpu(s)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
     const hidden = mlx.getShape(x)[2];
@@ -165,7 +169,8 @@ pub fn bankShape(bank: root.Bank, hidden: c_int) ?BankShape {
 
 /// `moeGatedSharedFolded` with the shared expert's geometry given: `geo` is `riders_gated.geometry(sh, hidden, rows)`
 /// for this `sh`, hidden width and row count, read once at load. One that does not fit `x` or `sh` gives null.
-pub fn moeGatedSharedFoldedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) !?mlx.mlx_array {
+pub fn moeGatedSharedFoldedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("fold_gated_moeGatedSharedFoldedGeo", .{s, x, bank, inds, scores, dec, sh, gate, geo});
     if (!mlx.streamIsGpu(s)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
     if (!riders.geometryFits(geo.*, sh)) return null;
@@ -174,7 +179,8 @@ pub fn moeGatedSharedFoldedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.B
 
 /// `moeGatedSharedFoldedGeo` with the routed bank's shape given too: `shape` is `bankShape(bank, hidden)` for these
 /// arrays, read once at load.
-pub fn moeGatedSharedFoldedBound(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: *const BankShape, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) !?mlx.mlx_array {
+pub fn moeGatedSharedFoldedBound(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: *const BankShape, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) anyerror!?mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("fold_gated_moeGatedSharedFoldedBound", .{s, x, bank, shape, inds, scores, dec, sh, gate, geo});
     if (!mlx.streamIsGpu(s)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
     if (!riders.geometryFits(geo.*, sh)) return null;

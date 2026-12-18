@@ -13,7 +13,7 @@ const disk_placement = @import("../disk_placement.zig");
 const bills_policy = @import("../billing/policy.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const static_bill = @import("../billing/static_bill.zig");
-const server_state = @import("../server_state.zig");
+const server_state = @import("../runtime_state.zig");
 const control_plane = @import("../scheduler/control_plane.zig");
 const log = @import("../log.zig");
 
@@ -25,7 +25,7 @@ const testing = std.testing;
 
 /// Sizes the SSD budget for a model under a cache directory, null when the tier is off. `quiet` keeps the sizing
 /// and refusal lines for a load: a re-arm check logs only when it arms.
-pub const DiskResolver = *const fn (*ModelConfig, []const u8, u64, bool) ?disk_placement.DefaultDiskBudget;
+pub const DiskResolver = @import("params.zig").DiskResolver;
 
 /// What a model's prefix-cache attach is sized from: the resolvers and checkpoint limits, read alike
 /// by the load and by a later re-arm of a tier the load declined. Per-model disk and RAM budgets live
@@ -238,18 +238,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
                 if (e.disk_restored) |r| if (e.tokens.len <= r.rows) continue;
                 const stamp = prefix_cache_mod.MediaStamp.of(e.vision_key, e.media_start);
                 const media: kv_disk_cache.DiskTier.CommitMedia = .{ .key = stamp.key, .start = stamp.start };
-                const covered_on_disk = if (e.rows == null)
-                    d.fullPrefixEntryIdMedia(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config, media) != null
-                else blk: {
-                    for (d.entries.items) |*de| {
-                        if (!de.poisoned and std.meta.eql(de.quant, e.quant_config) and
-                            de.tokens.len >= text_len and std.mem.eql(u32, de.tokens[0..text_len], e.tokens[0..text_len]) and
-                            kv_disk_cache.DiskTier.commitShares(de, media) >= text_len and
-                            de.kv_len >= e.rows.?.len())
-                            break :blk true;
-                    }
-                    break :blk false;
-                };
+                const covered_on_disk = d.fullPrefixEntryIdMedia(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config, media) != null;
                 if (covered_on_disk) continue;
                 e.disk_dirty = true;
                 hc.lazy_deferred_commits += 1;
@@ -257,7 +246,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         }
         // Every tier writes off the inference thread, so a commit lands whole after the response.
         if (entry.prefix_cache.?.disk) |*d| {
-            d.writer_permit_bytes = server_state.disk_writer_permit_bytes;
+            d.writer_permit_bytes = server_state.shared().disk_writer_permit_bytes;
             d.enableBackgroundWriter();
         }
         if (entry.prefix_cache.?.ssd_first) {
@@ -397,7 +386,7 @@ test "attachPrefixCache: SSD-only builds a tier-only cache with the tier's polic
     try testing.expectEqual(prefix_cache_mod.ssdFirstActive(&f.config, true, false), hc.ssd_first);
     try testing.expectEqual(hc.ssd_first, disk.ssd_first);
     try testing.expect(disk.writer != null);
-    try testing.expectEqual(server_state.disk_writer_permit_bytes, disk.writer_permit_bytes);
+    try testing.expectEqual(server_state.shared().disk_writer_permit_bytes, disk.writer_permit_bytes);
     try testing.expectEqual(@as(usize, kv_disk_cache.SSM_DISK_MAX_PER_ENTRY), disk.ssm_max_per_entry);
     try testing.expectEqual(trunk.ThinPolicy.min_span_recency, disk.cp_thin);
     try testing.expectEqual(trunk.ThinPolicy.min_span, hc.cp_thin);
@@ -406,14 +395,14 @@ test "attachPrefixCache: SSD-only builds a tier-only cache with the tier's polic
 }
 
 test "attachPrefixCache: at a load, an allocation that fails in the tier's grown-state spec leaves the tier declined, never an error after the load published its pointers" {
-    const own = try arch_config.releaseOwn("dsv41") orelse return error.SkipZigTest;
+    if (!@import("../arch/meta.zig").has("dsv41")) return error.SkipZigTest;
     var induced: usize = 0;
     for (0..256) |fail_at| {
         var f: AttachFixture = undefined;
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        f.config.dsv41 = own;
+        try arch_config.populateReleaseOwn(&f.config, "dsv41");
         f.setPlan(false, 0, 1 << 30);
         var s = AttachFixture.settings();
         s.ssm_checkpoint_stride = 512;
@@ -614,13 +603,13 @@ fn declinedFixture(f: *AttachFixture, ram: bool, ram_bytes: u64, free: u64) !Cac
 }
 
 test "rearmDiskTier: a declined SSD tier stays off without room above the reserve and arms when it returns" {
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
-    server_state.prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
     var f: AttachFixture = undefined;
@@ -649,13 +638,13 @@ test "rearmDiskTier: a declined SSD tier stays off without room above the reserv
 }
 
 test "rearmDiskTier: an SSD size named in settings arms a declined tier on a full volume, a size of zero clears decline without arming" {
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
-    server_state.prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
     {
@@ -687,13 +676,13 @@ test "rearmDiskTier: an SSD size named in settings arms a declined tier on a ful
 }
 
 test "rearmDiskTier: a RAM cache the load built keeps its object and entries when the tier joins it" {
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
-    server_state.prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
     var f: AttachFixture = undefined;
@@ -711,13 +700,13 @@ test "rearmDiskTier: a RAM cache the load built keeps its object and entries whe
 }
 
 test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existing RAM cache" {
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
-    server_state.prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
     const Resolver = struct {
@@ -730,8 +719,8 @@ test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existi
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    if (@import("../arch/registry.zig").ofModelType("hy_v4_flash") != null) {
-        f.config.model_type = "hy_v4_flash";
+    if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
+        f.config.model_type = "step5_vl";
     }
     f.config.prefix_cache.plan = .{
         .disk = .{ .mode = .auto, .bytes = 1 << 30, .source = .default },
@@ -754,31 +743,14 @@ test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existi
     try testing.expectEqual(@as(u64, 256 << 20), f.entry.prefix_cache.?.ssd_idle_mem);
 }
 
-test "attachPrefixCache: hy4flash keeps disk_checkpoint_cap 160, min_span_recency, and ssd_first under --prefix-cache-mem > 0" {
-    if (@import("../arch/registry.zig").ofModelType("hy_v4_flash") == null) return error.SkipZigTest;
-    var f: AttachFixture = undefined;
-    try f.init();
-    defer f.deinit();
-    f.config.model_type = "hy_v4_flash";
-    f.setPlan(true, 1 << 30, 1 << 30);
-    var s = AttachFixture.settings();
-    s.ssm_checkpoint_stride = 256;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
-    const hc = &f.entry.prefix_cache.?;
-    try testing.expect(hc.ssd_first);
-    try testing.expectEqual(trunk.ThinPolicy.min_span_recency, hc.cp_thin);
-    try testing.expectEqual(trunk.ThinPolicy.min_span_recency, hc.disk.?.cp_thin);
-    try testing.expectEqual(@as(usize, 160), hc.disk.?.ssm_max_per_entry);
-}
-
 test "rearmDiskTier: per-model prefix_cache_disk_gb arms a declined auto tier on a full volume, and lowering or disabling a declined explicit cap stops retrying the old cap" {
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
-    server_state.prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
     // (a) Declined .auto model on a full volume given explicit per-model 4 GiB now arms cleanly.
@@ -907,15 +879,15 @@ test "attachPrefixCache: lazy_disk_persist arms for RAM+SSD non-SSD-first, disab
 test "rearmDiskTier: marks pre-existing eligible RAM entries disk_dirty when arming lazy_disk_persist" {
     const mlx = @import("../mlx.zig");
     const saved_wt = prefix_cache_mod.disk_write_through_override;
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
         prefix_cache_mod.disk_write_through_override = saved_wt;
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
     prefix_cache_mod.disk_write_through_override = false;
-    server_state.prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
     const cpu = mlx.gpuStream();
@@ -948,17 +920,17 @@ test "rearmDiskTier: marks pre-existing eligible RAM entries disk_dirty when arm
 }
 
 test "attachPrefixCache: static-ledger SSD-first load preserves requested ssd_idle_mem and re-arms cleanly" {
-    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    const saved_over = prefix_cache_mod.ssd_first_override;
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    if (@import("../arch/meta.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+    const saved_over = prefix_cache_mod.shared().ssd_first_override;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
-        prefix_cache_mod.ssd_first_override = saved_over;
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        prefix_cache_mod.shared().ssd_first_override = saved_over;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
-    prefix_cache_mod.ssd_first_override = true;
-    server_state.prefix_cache_disk_flag = null;
+    prefix_cache_mod.shared().ssd_first_override = true;
+    server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
     const LedgerResolver = struct {
@@ -1051,15 +1023,15 @@ test "rearmDiskTier: media identity distinguishes foreign vision disk entries fr
     const mlx = @import("../mlx.zig");
     try mlx.requireGpu();
     const saved_wt = prefix_cache_mod.disk_write_through_override;
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
         prefix_cache_mod.disk_write_through_override = saved_wt;
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
     }
     prefix_cache_mod.disk_write_through_override = false;
-    server_state.prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
     const s_gpu = mlx.gpuStream();

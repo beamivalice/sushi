@@ -3,6 +3,7 @@
 //! the process total. Counting does not depend on `--metrics`: the totals run from process start.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 
 /// What a written file holds. A new file kind is a new variant here, never a filename test.
 pub const Kind = enum {
@@ -74,7 +75,13 @@ pub const Stats = struct {
 };
 
 /// Every tier of this process.
-pub var process: Stats = .{};
+pub const SharedState = struct {
+    process: Stats = .{},
+};
+pub const state_cell = shared_cell.Shared(SharedState, "disk_write_stats_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn writePrometheus(snap: Snapshot, w: *std.Io.Writer) !void {
     try w.print("# HELP sushi:prefix_cache_write_bytes_total Bytes the SSD prefix cache wrote to the filesystem since process start, by file kind\n# TYPE sushi:prefix_cache_write_bytes_total counter\n", .{});

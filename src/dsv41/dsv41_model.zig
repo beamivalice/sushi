@@ -7,6 +7,7 @@
 //! MoE/router/Engram/pipeline/settle to `dsv41_moe.zig` (Tier 1). Higher orchestrators live in
 //! `dsv41_forward.zig`, `dsv41_snapshot.zig`, and `dsv41_warm.zig` (Tier 3) with zero facade re-exports.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../mlx.zig");
 const arm_trial = @import("../arm_trial.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
@@ -31,7 +32,8 @@ pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const fixed_ring = plan_api.fixed_ring;
+const plan_host = @import("../tensor/plan/plan_host.zig");
+const fixed_ring = plan_host.fixed_ring;
 const tp = @import("../tp.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
@@ -462,7 +464,7 @@ pub const Model = struct {
                 .wide = true,
                 .lm_head_nax = self.rows_lm_head_nax orelse !self.dspark_exact,
                 .lm_head_nax_all = self.dspark != null,
-                .i8_row32 = !w_mod.exact_matmul,
+                .i8_row32 = !w_mod.shared().exact_matmul,
             },
         };
     }
@@ -803,7 +805,7 @@ pub const Model = struct {
     }
 
     pub fn activePassFixed(self: *const Model) ?*store_mod.PassFixed {
-        if (plan_api.session.mode == .wide) return null;
+        if (plan_api.current().mode == .wide) return null;
         return self.pass_fixed;
     }
 
@@ -1029,7 +1031,7 @@ pub const Model = struct {
             .resident => {},
             .hook => |hk| {
                 const streamed = if (hk.all_resident) |ar| !ar(hk.ctx) else true;
-                if (streamed and @import("../expert_plan.zig").pick_tolerance > 0) return false;
+                if (streamed and @import("../expert_plan.zig").shared().pick_tolerance > 0) return false;
             },
         }
         return true;
@@ -1218,7 +1220,7 @@ pub fn stateStream(m: *const Model) S {
 }
 
 /// The last id a made state took (inference thread).
-var state_ids: u64 = 0;
+pub const state_ids_cell = shared_cell.SharedOwned(.dsv41, u64, "dsv41_model_state_ids", 0);
 
 pub fn newState(m: *const Model) !State {
     const c = &m.cfg;
@@ -1257,8 +1259,8 @@ pub fn newState(m: *const Model) !State {
             rings += 1;
         }
     }
-    state_ids += 1;
-    var st: State = .{ .gpa = m.gpa, .id = state_ids, .layers = layers, .ds = ds, .offload_rt = m.kv_offload };
+    state_ids_cell.get().* += 1;
+    var st: State = .{ .gpa = m.gpa, .id = state_ids_cell.get().*, .layers = layers, .ds = ds, .offload_rt = m.kv_offload };
     errdefer st.deinit();
     if (m.loop) |lp| {
         const extra = lp.extraLayers();
@@ -1310,7 +1312,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         try p.mark(.hc_attn, &.{ h, s.pre, s.post, s.comb });
     }
     try tapInput(m, li, .attn_in, h);
-    if (w_mod.width_probe) |t| try t.put("attn_in_{d}", .{li}, h);
+    if (w_mod.shared().width_probe) |t| try t.put("attn_in_{d}", .{li}, h);
     if (m.trace) |t| {
         const sa = try pa.mix.split(sc, c);
         try t.put("hc_pre_{d}", .{li}, sa.pre);
@@ -1339,15 +1341,15 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         break :blk try sc.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
     };
     if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
-    if (w_mod.width_probe) |t| try t.put("attn_{d}", .{li}, a);
+    if (w_mod.shared().width_probe) |t| try t.put("attn_{d}", .{li}, a);
     const rows = dim(x_attn, 0);
     const K = ly.top_k;
     const mctx = m.moeCtx();
     const seg_max_rows: usize = 8;
-    const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
+    const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").shared().pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
     const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and !moe_mod.needsRowBias(ly, sh.bos.kind) and rows <= seg_max_rows and
         c.dim >= 512 and c.dim % 512 == 0 and
-        m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
+        m.trace == null and m.tap == null and w_mod.shared().width_probe == null and prof(m, rows) == null and
         pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li) or tp1_stream_seg) and
         kernels.segFfnInServes(sc.s, rows, c.dim, dim(ly.gate_w, 0), K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
     const ffn_in: moe_mod.SegFfnIn = if (seg_ok)
@@ -1366,7 +1368,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         }
         try tapInput(m, li, .ffn_in, h2_p);
         if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
-        if (w_mod.width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
+        if (w_mod.shared().width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
         if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, sh.bos, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
         const r_p = try moe_mod.router(sc, mctx, li, h2_p, sh.img, sh.bos, &mix, sh.spec_on);
         const sf_p = try mix.splitOnce(sc, c);
@@ -1379,12 +1381,12 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         if (route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
     }
     if (m.route_stats) |stats| {
-        if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.session.mode != .dry)
+        if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.current().mode != .dry)
             try stats.record(rows, r.idx);
     }
     const sf = ffn_in.sf;
     const folded = !project and moe_mod.foldsExpand(mctx, sh, li, x1);
-    moe_mod.expands_folded += @intFromBool(folded);
+    moe_mod.shared().expands_folded += @intFromBool(folded);
     const y = blk: {
         var fsc = sc.child();
         defer fsc.deinit();
@@ -1400,7 +1402,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         u.pre = sc.out(sf.pre);
     }
     if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
-    if (w_mod.width_probe) |t| try t.put("ffn_{d}", .{li}, y);
+    if (w_mod.shared().width_probe) |t| try t.put("ffn_{d}", .{li}, y);
     if (project) {
         var sub = sc.child();
         defer sub.deinit();
@@ -1738,14 +1740,14 @@ pub fn prepareUnboundForward(m: *Model, n: usize) !void {
         // `ls.comp` (its buffer is `.none`); only grow the index-key store.
         if (st.offload_rt == null) if (ls.comp) |*rows| {
             if (rows.used + add > rows.cap) {
-                store_mod.store_grows += 1;
+                store_mod.shared().store_grows += 1;
                 const cap = rows.pagedCap(cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal), s);
                 try rows.growTo(cap, s, true);
             }
         };
         if (ls.idx_k) |*rows| {
             if (rows.used + add > rows.cap) {
-                store_mod.store_grows += 1;
+                store_mod.shared().store_grows += 1;
                 const cap = rows.pagedCap(cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal), s);
                 try rows.growTo(cap, s, true);
             }
@@ -2160,8 +2162,8 @@ pub fn ensureFrontSubmitted(m: *const Model, ring: anytype) !void {
 /// Checks all unresolved speculative layers on `p` (if any), rolling back and replaying on miss until the ring is empty.
 pub fn settleLast(m: *Model, p: *Pass) !bool {
     if (p.spec_ring.isEmpty()) return false;
-    w_mod.settle_site = .settle_last;
-    defer w_mod.settle_site = .settle;
+    w_mod.shared().settle_site = .settle_last;
+    defer w_mod.shared().settle_site = .settle;
     var any_missed = false;
     while (!p.spec_ring.isEmpty()) {
         if (try settleOldest(m, p, false)) any_missed = true;
@@ -3012,7 +3014,7 @@ pub fn attachLoopWithFolded(
             };
             if (tp.on()) {
                 log.info("[dsv41] loop: {s}={d:.4} ignored under tensor parallel (tp={d})\n", .{
-                    label, thr, tp.size,
+                    label, thr, tp.shared().size,
                 });
                 break :blk 0;
             }
@@ -3312,7 +3314,7 @@ pub fn convergedRows(cur: A, prev: A, threshold: f32, s: S) !bool {
     }
 
     try evalAll(&.{ dot_s, nu_s, nv_s });
-    if (plan_api.session.mode == .dry) return plan_api.choose(@src(), bool, false);
+    if (plan_api.current().mode == .dry) return plan_api.choose(@src(), bool, false);
 
     const dots = (mlx.mlx_array_data_float32(dot_s) orelse return error.HostRead)[0..L];
     const nus = (mlx.mlx_array_data_float32(nu_s) orelse return error.HostRead)[0..L];
@@ -3561,7 +3563,7 @@ pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize)
     if (!tp.on() and !forced) return null;
     const min_rows: usize = if (comptime builtin.is_test) (tp_microbatch_min_rows_for_test orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
     if (L < min_rows) return null;
-    if (m.loop != null or m.tap != null or m.trace != null or w_mod.width_probe != null or prof(m, L) != null) return null;
+    if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null) return null;
     if (m.borrowable_pools or moe_mod.streamsExperts(&m.experts)) return null;
     const split = m.ced_split orelse return null;
     if (end_layer == 0 or end_layer != split or split > m.cfg.layers) return null;
@@ -3582,7 +3584,7 @@ pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize)
 }
 
 fn microEligible(p: *const Pass) bool {
-    return projection.spans.len == 0 and p.img.ctx == null and p.st.verify == null and p.spec_ring.isEmpty() and p.pend_ex == null;
+    return projection.shared().spans.len == 0 and p.img.ctx == null and p.st.verify == null and p.spec_ring.isEmpty() and p.pend_ex == null;
 }
 
 /// Returns the aligned microbatch split point `half` if `p` can execute layers `0..end_layer` with
@@ -3632,7 +3634,7 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
     if (p.engram_rows[ei].ctx == null) {
         const rt = w_mod.readStart();
         defer w_mod.readDone(.engram, rt);
-        const raw_eng = if (plan_api.session.mode == .dry)
+        const raw_eng = if (plan_api.current().mode == .dry)
             try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
         else if (p.engram_pf) |pf|
             try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
@@ -3648,7 +3650,7 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
         };
         p.engram_rows[ei] = raw_eng;
     }
-    if (ei + 1 == m.engrams.len and plan_api.session.mode != .dry) aheadEngram(m, p) catch {};
+    if (ei + 1 == m.engrams.len and plan_api.current().mode != .dry) aheadEngram(m, p) catch {};
     return p.engram_rows[ei];
 }
 
@@ -3657,14 +3659,14 @@ fn spIndexRows() ?mla.SpRows {
     if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on() or !tpSpIndexerEnabled()) return null;
     const size = tp.effSize();
-    return if (size > 1) .{ .rank = tp.rank, .size = size } else null;
+    return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
 }
 
 fn engramShard() ?moe_mod.EngramShard {
     if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on()) return null;
     const size = tp.effSize();
-    return if (size > 1) .{ .rank = tp.rank, .size = size } else null;
+    return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
 }
 
 /// The `[lo, hi)` token ranges of an `L`-row wide chunk whose Engram rows this rank needs: with `wkv` row-sharded, a rank
@@ -4420,7 +4422,7 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
         if (p.engram_rows[ei].ctx == null) {
             const rt = w_mod.readStart();
             defer w_mod.readDone(.engram, rt);
-            const raw_eng = if (plan_api.session.mode == .dry)
+            const raw_eng = if (plan_api.current().mode == .dry)
                 try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
             else if (p.engram_pf) |pf|
                 try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
@@ -4471,7 +4473,7 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
         const mean = try sc.mean(p.x, 1, false);
         try tapInput(m, li, .dspark_in, try sc.astype(mean, m.act));
     }
-    if (m.cfg.engram.layerAt(li)) |ei| if (ei + 1 == m.engrams.len and plan_api.session.mode != .dry) aheadEngram(m, p) catch {};
+    if (m.cfg.engram.layerAt(li)) |ei| if (ei + 1 == m.engrams.len and plan_api.current().mode != .dry) aheadEngram(m, p) catch {};
     const c = &m.cfg;
     if (p.st.ds.len > 0) for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) {
         if (p.targets[t].ctx != null) {
@@ -4573,10 +4575,10 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         defer sc.deinit();
         try layerInput(m, p, li, &sc, &ev, wait);
         p.sh.img = p.img;
-        if (w_mod.width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
+        if (w_mod.shared().width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
         const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
         const can_defer = tp.on() and m.loop == null and li + 1 < m.cfg.layers and !p.sh.spec_on and L >= 2 and L <= NARROW_ROWS and m.activePassFixed() == null and
-            mlx.engine.isStream(m.s) and !piped and !wait and m.trace == null and m.tap == null and w_mod.width_probe == null and
+            mlx.engine.isStream(m.s) and !piped and !wait and m.trace == null and m.tap == null and w_mod.shared().width_probe == null and
             prof(m, L) == null and p.img.ctx == null and m.cfg.engram.layerAt(li + 1) == null and
             !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
             m.fused and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult and dim(p.x, 2) % 32 == 0 and
@@ -4668,7 +4670,7 @@ fn preparePassHead(m: *Model, p: *Pass, want: Want) !A {
         _ = mlx.mlx_array_free(res);
         res = none;
     }
-    if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+    if (plan_api.current().mode != .dry and moe_mod.streamsExperts(&m.experts)) {
         m.spec_history.record(&p.spec_gate);
     }
     try advancePass(m, p);
@@ -4711,7 +4713,7 @@ fn finishPassHead(m: *Model, p: *Pass, want: Want, queued: A) !A {
         try t.input(t.ctx, c.layers, .head_in, try tsc.rms(try w_mod.hcCollapse(&tsc, p.x, p.cpre), m.norm, c.eps));
     }
     if (res.ctx == null) res = try headLogits(m, p, want);
-    if (w_mod.width_probe) |t| try t.put("logits", .{}, res);
+    if (w_mod.shared().width_probe) |t| try t.put("logits", .{}, res);
     if (prof(m, L)) |pf| {
         pf.restart();
         try pf.mark(.head, &.{res});
@@ -4748,9 +4750,9 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const rows: usize = if (want == .last) 1 else L;
     const greedy = m.greedy_head and !m.want_logprobs;
     if (m.vocabSharded() and (want == .last or L == 1 or (m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows)))) and
-        (if (m.adaptive_tp) plan_api.choose(@src(), bool, greedy) else greedy and plan_api.session.mode != .dry))
+        (if (m.adaptive_tp) plan_api.choose(@src(), bool, greedy) else greedy and plan_api.current().mode != .dry))
     {
-        if (@import("builtin").is_test and plan_api.session.mode == .dry) dry_greedy_heads_for_test += 1;
+        if (@import("builtin").is_test and plan_api.current().mode == .dry) dry_greedy_heads_for_test += 1;
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);
@@ -4850,7 +4852,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
     var slice_buf: [2][2]usize = undefined;
     const slices = engramLocalSlices(m, p, p.ids.len, p.span, &slice_buf);
     p.engram_local_tokens = if (slices) |sl| sliceTokens(sl) else 0;
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     const carried = m.engram_ahead;
     m.engram_ahead = null;
     var adopted = false;
@@ -4912,7 +4914,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
 /// cancel or wait on it before Layer 0 submits; joined/freed after verify or on next draft/reset/deinit.
 pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
     m.dropDraftEngramWarm();
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     const pool = m.engram_pool orelse return;
     if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return;
     const hs = &(m.hash orelse return);
@@ -4937,7 +4939,7 @@ pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
 /// arrive while its layers run and the SSD is not shared. Host memory: one chunk's rows, 264 B for each of the
 /// 24 row ids of 2 tables a token. A failure leaves the next pass to read its own.
 fn aheadEngram(m: *Model, p: *Pass) !void {
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     if (p.ahead_started or p.ahead.len == 0) return;
     p.ahead_started = true;
     const hs = &(m.hash orelse return);

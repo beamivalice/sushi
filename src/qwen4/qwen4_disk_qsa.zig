@@ -200,7 +200,7 @@ fn writeQsaHistory(self: *DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SS
                 }
             }
         }
-        if (has_loop_kv and !disk_placement.test_ssm_write_qsa_aux) {
+        if (has_loop_kv and !disk_placement.shared().test_ssm_write_qsa_aux) {
             var xkv = try qwen4_qsa_state.splitExtraKvForDisk(self.allocator, l.conv_state, l.ssm_state, s);
             errdefer xkv.deinit();
             const xnames = .{ "xk", "xv", "xks", "xkb", "xvs", "xvb" };
@@ -935,8 +935,8 @@ test "DiskTier: a pre-v7 interior restore overlays QSA history from the latest s
     var interior = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src128, 128, s);
     defer interior.deinit(testing.allocator);
     _ = try tier.writeSsmFile(dir_rel, &interior, s);
-    disk_placement.test_ssm_write_qsa_aux = true;
-    defer disk_placement.test_ssm_write_qsa_aux = false;
+    disk_placement.shared().test_ssm_write_qsa_aux = true;
+    defer disk_placement.shared().test_ssm_write_qsa_aux = false;
     _ = try tier.writeSsmFile(dir_rel, &latest, s);
     const qsa_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/qsa.safetensors", .{ tier.root, id });
     defer testing.allocator.free(qsa_path);
@@ -1016,8 +1016,8 @@ test "DiskTier: a pre-v7 interior restore misses when the latest s* file is gone
     var interior = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src128, 128, s);
     defer interior.deinit(testing.allocator);
     _ = try tier.writeSsmFile(dir_rel, &interior, s);
-    disk_placement.test_ssm_write_qsa_aux = true;
-    defer disk_placement.test_ssm_write_qsa_aux = false;
+    disk_placement.shared().test_ssm_write_qsa_aux = true;
+    defer disk_placement.shared().test_ssm_write_qsa_aux = false;
     _ = try tier.writeSsmFile(dir_rel, &latest, s);
     const qsa_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/qsa.safetensors", .{ tier.root, id });
     defer testing.allocator.free(qsa_path);
@@ -1391,7 +1391,7 @@ test "DiskTier: an inherited QSA history is dropped on extend past the common pr
 }
 
 test "modelFingerprint: the f32 and the --qwen-gdn 16 GDN layouts each get their own SSD namespace" {
-    try test_note.needArchs(&.{"glm5"});
+    try test_note.needArchs(&.{"dsv41"});
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1405,9 +1405,9 @@ test "modelFingerprint: the f32 and the --qwen-gdn 16 GDN layouts each get their
     const wide = model.ModelConfig{ .linear_num_value_heads = 48 };
     var narrow = wide;
     narrow.gdn_state_f32 = false;
-    var glm = wide;
-    glm.model_type = "glm5_next";
-    const mimo = model.ModelConfig{ .model_type = "mimo_v2" };
+    const dsv = model.ModelConfig{ .model_type = "deepseek_v41" };
+    const dense_qwen = model.ModelConfig{ .model_type = "qwen4_exp", .linear_num_value_heads = 0 };
+    const other = model.ModelConfig{ .model_type = "not_a_served_arch" };
 
     const today = try disk_placement.modelFingerprint(testing.allocator, io, dir);
     defer testing.allocator.free(today);
@@ -1419,8 +1419,14 @@ test "modelFingerprint: the f32 and the --qwen-gdn 16 GDN layouts each get their
     defer testing.allocator.free(fp_f32);
     try testing.expect(!std.mem.eql(u8, today, fp_f32));
     try testing.expect(!std.mem.eql(u8, fp_narrow, fp_f32));
-    // GLM (KDA state, f32 always) and MiMo (no GDN layers) keep the historical namespace.
-    for ([_]*const model.ModelConfig{ &glm, &mimo }) |c| {
+    // DeepSeek-V4.1 uses its own arch layout namespace, distinct from both `today` and GDN namespaces.
+    const fp_dsv = try disk_placement.modelFingerprintWithLayout(testing.allocator, io, dir, dsv.cacheLayoutNamespace());
+    defer testing.allocator.free(fp_dsv);
+    try testing.expect(!std.mem.eql(u8, today, fp_dsv));
+    try testing.expect(!std.mem.eql(u8, fp_narrow, fp_dsv));
+    try testing.expect(!std.mem.eql(u8, fp_f32, fp_dsv));
+    // Non-GDN architectures without an arch-specific namespace keep the historical namespace.
+    for ([_]*const model.ModelConfig{ &dense_qwen, &other }) |c| {
         const fp = try disk_placement.modelFingerprintWithLayout(testing.allocator, io, dir, c.cacheLayoutNamespace());
         defer testing.allocator.free(fp);
         try testing.expectEqualStrings(today, fp);
@@ -3311,10 +3317,10 @@ test "DiskTier: loop extra-pass QSA KV edge cases (E=2 clamped donor, bank-less 
         // while attaching the pooled QSA bank onto `cps[1]` only.
         try qwen4_qsa_state.attachQsaHistoryToLatest(cps[1..], &live, s);
 
-        disk_placement.test_ssm_write_qsa_aux = true;
-        defer disk_placement.test_ssm_write_qsa_aux = false;
+        disk_placement.shared().test_ssm_write_qsa_aux = true;
+        defer disk_placement.shared().test_ssm_write_qsa_aux = false;
         _ = try tier.appendCommit(cache.entries, 512, cache.config, &tokens, false, &cps, s);
-        disk_placement.test_ssm_write_qsa_aux = false;
+        disk_placement.shared().test_ssm_write_qsa_aux = false;
 
         // Legacy `qsa.safetensors` must contain `l2.pooled` without `l2.xk`.
         const lid = tier.entries.items[0].id;

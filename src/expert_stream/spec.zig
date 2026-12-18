@@ -126,7 +126,7 @@ pub fn SpecFor(comptime Engine: type) type {
             const layer = &self.layers[layer_index];
             if (!layer.active) return false;
             self.prefetchClaimSpec(layer_index, occurrences, map);
-            if (fill_marks.live.load(.acquire) != 0) return false;
+            if (fill_marks.liveCount() != 0) return false;
             if (layer.borrowed or (self.warm_cache_only and !self.plan.resident)) return false;
             const gl = layer.grouped orelse return false;
             if (layer.slabs.len != quant.component_count) return false;
@@ -245,7 +245,7 @@ pub fn SpecFor(comptime Engine: type) type {
         /// cache map (`groupedLayer` for rate-grouped layers, `uniformLayer` for uniform layers of any layout).
         fn biasedLayer(self: *Engine, layer_index: u16) ?*LayerState {
             if (!(self.cache_bias > 0) or self.plan.resident) return null;
-            if (plan_mod.pick_tolerance > 0) {
+            if (plan_mod.shared().pick_tolerance > 0) {
                 if (!self.bias_logged) log.warn("[expert-bias] --expert-cache-bias is ignored: --expert-pick-tolerance is set\n", .{});
                 self.bias_logged = true;
                 return null;

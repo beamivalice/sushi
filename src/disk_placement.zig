@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("shared_cell.zig");
 const testing = std.testing;
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
@@ -244,7 +245,13 @@ pub var test_space: ?VolumeSpace = null;
 
 pub var test_qsa_overlay_mismatch = false;
 
-pub var test_ssm_write_qsa_aux = false;
+pub const SharedState = struct {
+    test_ssm_write_qsa_aux: bool = false,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "disk_placement_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// How many free-space probes the test hook answered.
 pub var test_space_probes: usize = 0;
@@ -588,9 +595,9 @@ pub fn privateRootIsLive(io: std.Io, ns_abs: []const u8) bool {
 }
 
 /// Create and lock a private root `<shared>/p<pid>-<n>` for a tier whose shared root is owned.
-pub fn ownPrivateRoot(allocator: std.mem.Allocator, io: std.Io, shared: []const u8) !struct { root: []u8, lock: std.Io.File } {
+pub fn ownPrivateRoot(allocator: std.mem.Allocator, io: std.Io, shared_dir: []const u8) !struct { root: []u8, lock: std.Io.File } {
     for (0..8) |_| {
-        const root = try std.fmt.allocPrint(allocator, "{s}/p{d}-{d}", .{ shared, std.c.getpid(), private_root_seq.fetchAdd(1, .monotonic) });
+        const root = try std.fmt.allocPrint(allocator, "{s}/p{d}-{d}", .{ shared_dir, std.c.getpid(), private_root_seq.fetchAdd(1, .monotonic) });
         errdefer allocator.free(root);
         try io_util.makeDirPath(io, root);
         if (try lockRoot(io, root)) |lock| return .{ .root = root, .lock = lock };

@@ -17,7 +17,6 @@ const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
 const log = @import("../log.zig");
 const common = @import("../vision_common.zig");
-const dflash = @import("../dflash.zig");
 const io_util = @import("../io_util.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -111,13 +110,13 @@ const QBlock = struct {
     fc2_w: mlx.mlx_array,
     fc2_b: mlx.mlx_array,
     /// A matrix the load requantized: its codes, and `*_w` is then an empty handle.
-    qkv_q: ?dflash.DflashLinear = null,
-    proj_q: ?dflash.DflashLinear = null,
-    fc1_q: ?dflash.DflashLinear = null,
-    fc2_q: ?dflash.DflashLinear = null,
+    qkv_q: ?common.AffineLinear = null,
+    proj_q: ?common.AffineLinear = null,
+    fc1_q: ?common.AffineLinear = null,
+    fc2_q: ?common.AffineLinear = null,
 
     fn release(self: *QBlock) void {
-        for ([_]*?dflash.DflashLinear{ &self.qkv_q, &self.proj_q, &self.fc1_q, &self.fc2_q }) |q| {
+        for ([_]*?common.AffineLinear{ &self.qkv_q, &self.proj_q, &self.fc1_q, &self.fc2_q }) |q| {
             if (q.*) |*codes| codes.deinit();
             q.* = null;
         }
@@ -159,7 +158,7 @@ const Load = struct {
     keep: bool = false,
 
     /// Requantizes the bf16 matrix `w` (pack key `key`) when the rule asks, frees its copy from `weights`.
-    fn requantize(self: *Load, weights: *Weights, key: []const u8, w: *mlx.mlx_array, q: *?dflash.DflashLinear) !void {
+    fn requantize(self: *Load, weights: *Weights, key: []const u8, w: *mlx.mlx_array, q: *?common.AffineLinear) !void {
         const shape = mlx.getShape(w.*);
         if (shape.len != 2 or mlx.mlx_array_dtype(w.*) != .bfloat16) return;
         const dims = [2]u64{ @intCast(shape[0]), @intCast(shape[1]) };
@@ -220,26 +219,23 @@ pub const QwenVision = struct {
     merger_fc1_b: mlx.mlx_array,
     merger_fc2_w: mlx.mlx_array,
     merger_fc2_b: mlx.mlx_array,
-    merger_fc1_q: ?dflash.DflashLinear = null,
-    merger_fc2_q: ?dflash.DflashLinear = null,
+    merger_fc1_q: ?common.AffineLinear = null,
+    merger_fc2_q: ?common.AffineLinear = null,
 
     /// The serving tower: its big bf16 matrices are requantized to affine 8-bit and their copies leave `weights`.
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !QwenVision {
-        return initWith(allocator, config, weights, !common.vision_bf16);
+        return initWith(allocator, config, weights, !common.shared().vision_bf16);
     }
 
     /// `quantize` false keeps every matrix bf16 (parity tests against the reference).
     pub fn initWith(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, quantize: bool) !QwenVision {
         // A Cooler load runs its tower on the engine too, never split: every op below takes the engine's stream.
         const own = @import("../cooler_side.zig").onEngine(&config);
-        if (own and !mlx.engine.enabled) return error.EngineNotEnabled;
+        if (own and !mlx.engine.isEnabled()) return error.EngineNotEnabled;
         // The requantization's kernels are this load's to make, as the warm's are.
         const making = @import("../arch/handle.zig").making(own);
         defer if (making) |seal| seal.end();
-        const s = if (own) mlx.engine.stream() else mlx.mlx_default_gpu_stream_new();
-        errdefer if (!own) {
-            _ = mlx.mlx_stream_free(s);
-        };
+        const s = mlx.engine.stream();
         var buf: [256]u8 = undefined;
         var kbuf: [256]u8 = undefined;
 
@@ -338,7 +334,7 @@ pub const QwenVision = struct {
             .merger_fc2_w = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc2.weight")),
             .merger_fc2_b = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc2.bias")),
         };
-        if (!quantize and !common.vision_bf16) return self;
+        if (!quantize and !common.shared().vision_bf16) return self;
         errdefer self.release();
         var ld: Load = .{ .s = s, .keep = !quantize };
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
@@ -364,7 +360,7 @@ pub const QwenVision = struct {
 
     fn release(self: *QwenVision) void {
         for (self.blocks) |*blk| blk.release();
-        for ([_]*?dflash.DflashLinear{ &self.merger_fc1_q, &self.merger_fc2_q }) |q| {
+        for ([_]*?common.AffineLinear{ &self.merger_fc1_q, &self.merger_fc2_q }) |q| {
             if (q.*) |*codes| codes.deinit();
             q.* = null;
         }
@@ -387,7 +383,7 @@ pub const QwenVision = struct {
     }
 
     /// y = x · Wᵀ (+ bias). W is [out, in] (bf16 `w`, or the affine codes `q` when the load requantized it), x is [..., in].
-    fn denseLinear(self: *QwenVision, x: mlx.mlx_array, w: mlx.mlx_array, b: ?mlx.mlx_array, q: ?dflash.DflashLinear) !mlx.mlx_array {
+    fn denseLinear(self: *QwenVision, x: mlx.mlx_array, w: mlx.mlx_array, b: ?mlx.mlx_array, q: ?common.AffineLinear) !mlx.mlx_array {
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
         if (q) |codes| {
@@ -966,7 +962,7 @@ pub const QwenVision = struct {
     }
 
     pub fn encodeInto(self: *QwenVision, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-        return @import("qwen4_encode_plan.zig").run(xfm.arch_state.qwen4.plans, self, media, row0, pixels, grid_h, grid_w);
+        return @import("qwen4_encode_plan.zig").run(@import("qwen4_state.zig").ofConst(xfm).plans, self, media, row0, pixels, grid_h, grid_w);
     }
 
     pub fn forward(self: *QwenVision, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
@@ -976,7 +972,7 @@ pub const QwenVision = struct {
         const n: c_int = @intCast(grid_h * grid_w);
         // On the engine the encode runs inside its bill: an over-run is a named refusal, never a Metal OOM. An encode
         // the vision queue billed (`encode_billed`) is under that bill already, or on the static arena when planned.
-        const planned = @import("../tensor/plan/plan_api.zig").session.mode != .off;
+        const planned = @import("../tensor/plan/plan_api.zig").current().mode != .off;
         const capped = self.own and !encode_billed and !planned;
         if (capped) try mlx.engine.budget(scratchOf(.{ .heads = self.heads, .head_dim = self.head_dim, .hidden = self.hidden, .intermediate = self.intermediate }, true, self.attn_rows, @intCast(n)));
         defer if (capped) mlx.engine.budget(std.math.maxInt(u64)) catch {};
@@ -1406,7 +1402,7 @@ test "qwen forwardVideo == per-group forward()+concat (self-consistency)" {
     // each group and concatenating — the exact operation forwardVideo performs
     // internally, so any slicing/indexing bug in the wrapper shows up here.
     const a = std.testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
 
     const mkArr = struct {
         fn f(shape: []const c_int, val_base: f32) mlx.mlx_array {
@@ -1597,7 +1593,7 @@ test "qwen vision: the load requantizes the blocks' and merger's matrices to the
 const tiny_hidden: c_int = 128;
 const tiny_inter: c_int = 192;
 
-fn tinyConfig() ModelConfig {
+pub fn tinyConfig() ModelConfig {
     var cfg: ModelConfig = .{};
     cfg.qv_depth = 1;
     cfg.qv_hidden = 128;
@@ -1613,7 +1609,7 @@ fn tinyConfig() ModelConfig {
 }
 
 /// A synthetic Qwen3-VL tower (channels-first Conv3d, one block, merge 2): fc2 reads 192 wide, so it takes group 64.
-fn tinyTower() !Weights {
+pub fn tinyTower() !Weights {
     var w = Weights.init(std.testing.allocator);
     errdefer w.deinit();
     const h = tiny_hidden;
@@ -1781,7 +1777,7 @@ test "qwen vision: requantized tower holds affine 8-bit codes, frees the bf16 co
     try std.testing.expect(wq.get("vision_tower.patch_embed.proj.weight") != null and wq.get("vision_tower.blocks.0.attn.qkv.bias") != null);
 
     const blk = qq.blocks[0];
-    const want = [_]struct { q: dflash.DflashLinear, out: u64, in: u64, group: u32 }{
+    const want = [_]struct { q: common.AffineLinear, out: u64, in: u64, group: u32 }{
         .{ .q = blk.qkv_q.?, .out = 384, .in = 128, .group = 128 },
         .{ .q = blk.fc2_q.?, .out = 128, .in = 192, .group = 64 },
         .{ .q = qq.merger_fc1_q.?, .out = 512, .in = 512, .group = 128 },
@@ -1818,8 +1814,8 @@ test "qwen vision: --vision-bf16 keeps bf16 matrices and matches the bf16 arm by
     var wb = try tinyTower();
     defer wb.deinit();
     const before = wk.count();
-    common.vision_bf16 = true;
-    defer common.vision_bf16 = false;
+    common.shared().vision_bf16 = true;
+    defer common.shared().vision_bf16 = false;
     var qk = try QwenVision.init(a, tinyConfig(), &wk);
     defer qk.deinit();
     var qb = try QwenVision.initWith(a, tinyConfig(), &wb, false);
@@ -1894,7 +1890,7 @@ test "qwen vision: the requantized tower stays within bf16's drift of the bf16 t
 test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing of MLX" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was_enabled = mlx.engine.enabled;
+    const was_enabled = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was_enabled);
     for ([_]bool{ true, false }) |quantize| {
@@ -1916,12 +1912,12 @@ test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing
             for (px) |*x| x.* = prng.random().float(f32) * 2 - 1;
             const patches = mlx.mlx_array_new_data(px.ptr, &[_]c_int{ @intCast(n), 96 }, 2, .float32);
             defer _ = mlx.mlx_array_free(patches);
-            const ops_before = mlx.engine.mlx_ops;
+            const ops_before = mlx.engine.mlxOps();
             const lends_before = mlx.engine.stats().lends;
             const got = try on_engine.forward(patches, grid[0], grid[1]);
             defer _ = mlx.mlx_array_free(got);
             try mlx.check(mlx.mlx_array_eval(got));
-            try std.testing.expectEqual(ops_before, mlx.engine.mlx_ops);
+            try std.testing.expectEqual(ops_before, mlx.engine.mlxOps());
             try std.testing.expectEqual(lends_before, mlx.engine.stats().lends);
         }
     }
@@ -1930,7 +1926,7 @@ test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing
 test "qwen vision: an encode on the engine, image or video, refused at a checked call or a pool buffer fails, frees each array once and leaves the pool as it was" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     defer mlx.fault.disarm();
@@ -2056,7 +2052,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
 test "qwen vision: a tower load on the engine refused at a checked call or a pool buffer, or missing a tensor, leaves the pool as it was" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     defer mlx.fault.disarm();
@@ -2131,7 +2127,7 @@ test "qwen vision: a tower load on the engine refused at a checked call or a poo
 test "qwen vision: on the engine an encode's bill is what the pool keeps for it at the served widths, and the margin" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     var cfg = servedTowerConfig(2, 1152, 16, 4304, 2560, 2304);
@@ -2167,7 +2163,7 @@ test "qwen vision: on the engine an encode's bill is what the pool keeps for it 
 test "qwen vision: a Cooler load's tower warms before the seal, so images and videos of any grid compile nothing inside a request" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     var cfg = servedTowerConfig(1, 1152, 16, 4304, 2560, 2304);
@@ -2236,59 +2232,6 @@ test "qwen vision: a channels-last patch embedding is held once, flattened, and 
     try mlx.check(mlx.mlx_array_eval(ol));
     const n = mlx.mlx_array_size(of) * mlx.mlx_array_itemsize(of);
     try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(of).?[0..n], mlx.mlx_array_data_uint8(ol).?[0..n]);
-}
-
-test "qwen vision: a video the scheduler encodes a frame group a step gives forwardVideo's bytes" {
-    try mlx.requireGpu();
-    const a = std.testing.allocator;
-    const vision_queue = @import("../vision_queue.zig");
-    var cfg = tinyConfig();
-    cfg.qwen_vision = true;
-    var w = try tinyTower();
-    defer w.deinit();
-    var enc = try @import("../vision.zig").VisionEncoder.init(a, cfg, &w);
-    defer enc.deinit();
-    const grid_t: u32 = 3;
-    const feat: usize = 3 * 2 * 4 * 4;
-    const px = try a.alloc(f32, grid_t * 16 * feat);
-    defer a.free(px);
-    var prng = std.Random.DefaultPrng.init(11);
-    for (px) |*x| x.* = prng.random().float(f32) * 2 - 1;
-
-    const whole = blk: {
-        const p = try mlx.newData(px.ptr, &[_]c_int{ @intCast(grid_t * 16), @intCast(feat) }, .float32);
-        defer _ = mlx.mlx_array_free(p);
-        break :blk try enc.forwardVideoPatches(p, grid_t, 4, 4);
-    };
-    defer _ = mlx.mlx_array_free(whole);
-    try mlx.check(mlx.mlx_array_eval(whole));
-
-    var sch = @import("../scheduler.zig").Scheduler.initForTest(std.testing.io, a);
-    sch.io = std.testing.io;
-    sch.allocator = a;
-    var model: @import("../model_registry.zig").LoadedModel = undefined;
-    model.config = &cfg;
-    model.handle = null;
-    model.vision_encoder = &enc;
-    var steps: usize = 1;
-    const videos = [_]vision_queue.VisionVideoPixels{.{ .pixels = std.mem.sliceAsBytes(px), .grid_t = grid_t, .grid_h = 4, .grid_w = 4 }};
-    var req = vision_queue.VisionEncodeRequest{ .model = &model, .images = &.{}, .videos = &videos, .allocator = a };
-    var run = vision_queue.EncodeRun.begin(&sch, &req);
-    defer run.end();
-    while (run.step() == .more) steps += 1;
-    if (req.error_name) |name| {
-        defer a.free(name);
-        std.debug.print("qwen vision: the stepped encode failed: {s}\n", .{name});
-        return error.TestUnexpectedResult;
-    }
-    const stepped = req.result.?;
-    defer _ = mlx.mlx_array_free(stepped);
-    try mlx.check(mlx.mlx_array_eval(stepped));
-    try std.testing.expectEqual(@as(usize, grid_t), steps);
-    try std.testing.expectEqual(@as(usize, grid_t * 4), req.n_video_tokens);
-    try std.testing.expectEqualSlices(c_int, mlx.getShape(whole), mlx.getShape(stepped));
-    const n = mlx.mlx_array_size(whole) * mlx.mlx_array_itemsize(whole);
-    try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(whole).?[0..n], mlx.mlx_array_data_uint8(stepped).?[0..n]);
 }
 
 /// The tower's attention before its queries went by chunks, whole [heads, N, N] sheets: the parity test's reference.
@@ -2393,7 +2336,7 @@ fn dropWhole(sheet: *mlx.mlx_array) void {
 test "qwen vision: attention by chunks of query rows gives the whole-sheet attention's bytes, and so the tower's, on MLX and the engine" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was_enabled = mlx.engine.enabled;
+    const was_enabled = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was_enabled);
     for ([_]bool{ false, true }) |on_engine| {
@@ -2448,7 +2391,7 @@ fn expectSameBytes(want: mlx.mlx_array, got: mlx.mlx_array) !void {
 test "a Qwen encode on the engine admitted at its bill, with a request's rest of free buffers in the pool, holds no more than in use and the bill" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     var cfg = servedTowerConfig(2, 1152, 16, 4304, 2560, 2304);
@@ -2512,7 +2455,7 @@ test "a Qwen encode on the engine admitted at its bill, with a request's rest of
 test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when encoding past Layout.keep" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    const was_enabled = mlx.engine.enabled;
+    const was_enabled = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was_enabled);
     const core = @import("../tensor/core.zig");

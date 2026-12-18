@@ -3,6 +3,7 @@
 //! calls. Header encoding reuses `disk_format.encodeHeader`.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const disk_format = @import("disk_format.zig");
 const io_util = @import("io_util.zig");
@@ -535,7 +536,13 @@ pub fn makeArrayFilled(
 }
 
 /// Batched `mlx_eval` calls performed by `materialize`, for regression tests.
-pub var eval_count: std.atomic.Value(u64) = .init(0);
+pub const SharedState = struct {
+    eval_count: std.atomic.Value(u64) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "safetensors_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Makes every tensor row-contiguous and evaluates the batch in one `mlx_eval`. Caller frees each element and the slice.
 pub fn materialize(allocator: Allocator, tensors: []const Tensor, s: mlx.mlx_stream) ![]mlx.mlx_array {
@@ -556,7 +563,7 @@ pub fn materialize(allocator: Allocator, tensors: []const Tensor, s: mlx.mlx_str
         try mlx.check(mlx.mlx_vector_array_append_value(vec, slot.*));
     }
     if (tensors.len > 0) {
-        _ = eval_count.fetchAdd(1, .monotonic);
+        _ = shared().eval_count.fetchAdd(1, .monotonic);
         try mlx.check(mlx.mlx_eval(vec));
     }
     return out;
@@ -855,11 +862,11 @@ test "safetensors: native save/load round-trips all dtypes on both MLX and Sushi
 
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enable();
-    defer @import("test_support.zig").restoreEngine(was_enabled);
+    defer mlx.engine.enabled = was_enabled;
     try roundTripOnStream(mlx.engine.stream());
 
     // An MLX stream must still allocate MLX arrays even when called inside a Cooler scope.
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     const hdr_w = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
     var img: [8 + hdr_w.len + 8]u8 = undefined;
@@ -891,7 +898,7 @@ test "safetensors: a tensor whose name needs JSON escaping is read back under th
 
 test "safetensors: malformed headers, bad offsets, and truncated payloads are refused" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     try expectError(error.SafetensorsCorrupt, loadBytes(a, "short", s));

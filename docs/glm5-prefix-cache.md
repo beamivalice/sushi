@@ -26,8 +26,8 @@ pooled index (`src/glm5/glm5_prefix.zig`; [glm5-arch](glm5-arch.md)).
 - **A restore on the grid is bit-identical to cold when both run the same chunk widths from that point on.** That
   holds at the 2048 default. The suffix runs the same absolute chunks, tail merge, backoff and final span.
   - A request stepped down to narrower tail chunks near 1M matches only a cold run that steps down the same way.
-  - Guards: the generator fixture tests (including a mid-request step-down), the hot-cache fixture tests, and
-    `tests/glm5/test_glm_prefix_reuse.sh`.
+  - Historical guards (retired with GLM-5.3 in Sushi 2.0): the generator fixture tests, hot-cache fixture tests, and
+    prefix-reuse harness.
 - **A thinking request with tools takes one more point mid-decode, at the pool position at or below its `</think>`**
   ([engine-prefix-cache](engine-prefix-cache.md#thought-points)): the DFlash2 round carrying the closer commits only up to
   that multiple of 4 (no file-format change), the KDA state there is the newest checkpoint and the commit's rows run

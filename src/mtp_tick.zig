@@ -1,5 +1,5 @@
 const std = @import("std");
-const registry = @import("arch/registry.zig");
+const registry = @import("arch/meta.zig");
 const arch_handle = @import("arch/handle.zig");
 const sched_policy = @import("sched_policy.zig");
 const trunk = @import("trunk.zig");
@@ -1151,8 +1151,8 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     var recovering = planned.recovering;
     // A width the range moves no longer matches what a probe was meant to price.
     for (rows[0..active.len], 0..) |row, i| {
-        const width: u8 = @intCast(depth_bounds.plannerWidth(decision.widths[i], row.cap, depth_bounds.active));
-        if (width != decision.widths[i] or depth_bounds.active.pinned() != null) {
+        const width: u8 = @intCast(depth_bounds.plannerWidth(decision.widths[i], row.cap, depth_bounds.shared().active));
+        if (width != decision.widths[i] or depth_bounds.shared().active.pinned() != null) {
             decision.widths[i] = width;
             probe = false;
             recovering = false;
@@ -1287,7 +1287,7 @@ fn groupLookupDraftMax(
     if (gen.opts.lookup_disabled or gen.mtp == null or gen.mtp_planner_probe) return 0;
     const rem: u32 = @intCast(gen.max_tokens -| gen.completion_tokens -| 1);
     if (rem == 0) return 0;
-    const lookup_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&xfm.config), depth_bounds.active);
+    const lookup_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&xfm.config), depth_bounds.shared().active);
     const row_cap: u32 = if (sched.rowCap(&xfm.config)) |rc| @intCast(rc) else 16;
     const avail_for_pos: u32 = row_cap -| @as(u32, @intCast(n_plain));
     const fair_drafts: u32 = if (n_pos <= 1) lookup_cap else (@max(@as(u32, 1), avail_for_pos / @as(u32, @intCast(n_pos)))) -| 1;
@@ -1316,7 +1316,7 @@ pub fn mtpCrowdThresholdFor(_: *const Slot) usize {
 fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot) !void {
     const cost_xfm = arch_handle.trunk(group[0].model.handle.?);
     cost_xfm.spec.cost_trace = .{ .active = arch_state.rowVerify(&cost_xfm.arch_state) };
-    const head_calls_before = moe_gqmv.mtp_head_row_dispatches;
+    const head_calls_before = moe_gqmv.shared().mtp_head_row_dispatches;
     defer cost_xfm.spec.cost_trace.active = false;
     defer for (group) |slot| {
         if (slot.decodeState()) |gen| gen.mtp_batch_head = false;
@@ -1583,19 +1583,7 @@ fn cacheCostFormat(config: trunk.KVQuantConfig) u64 {
 /// as a cold-warmup P0-miss outlier (so `observeGroupRound` skips folding that outlier wall
 /// time into `mtp_group_cost`). Zero-cost nullable pointer check when offload is inactive.
 fn consumeKvOffloadColdRound(s: *arch_state.State) bool {
-    var cold = false;
-    inline for (std.enums.values(registry.Tag)) |t| {
-        const field = &@field(s, @tagName(t));
-        const F = @TypeOf(field.*);
-        if (comptime F != void and @hasField(F, "kv_offload")) {
-            if (field.kv_offload) |rt| {
-                if (comptime @hasDecl(@TypeOf(rt.*), "consumeColdRoundFlag")) {
-                    if (rt.consumeColdRoundFlag()) cold = true;
-                }
-            }
-        }
-    }
-    return cold;
+    return arch_state.consumeKvOffloadColdRound(s);
 }
 
 /// One wall for the group grid: from the tick's first round-begin to its last publish.
@@ -1634,7 +1622,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         .head_format = if (arch_state.headCache(&xfm.arch_state)) |head| cacheCostFormat(head.config) else 0,
         .attention = xfm.spec.cost_trace.attention,
         .moe = xfm.spec.cost_trace.moe,
-        .head_calls = @intCast(@min(std.math.maxInt(u16), moe_gqmv.mtp_head_row_dispatches -% head_calls_before)),
+        .head_calls = @intCast(@min(std.math.maxInt(u16), moe_gqmv.shared().mtp_head_row_dispatches -% head_calls_before)),
     };
     var probe_rows: [group_cost_mod.MAX_GROUP_ROWS]*Slot = undefined;
     var probe_n: usize = 0;
@@ -1771,14 +1759,13 @@ test "a fired thinking bound keeps an MTP slot speculating and the answer in MTP
     var gen: Generator = undefined;
     gen.sampling = .{ .think_bound = &tb };
     gen.think_closed_by_loop = false;
-    gen.mtp = MtpHeadRef.of("qwen4", &t);
+    gen.mtp = MtpHeadRef.ofName("qwen4", &t);
     gen.drafter_on = false;
-    gen.dflash = null;
     // What commitThoughtClose leaves behind after a head resumed.
     gen.spec_disabled_runtime = false;
     gen.spec_disable_reason = .none;
     try testing.expect(!thinkBoundForcesPlain(&gen));
-    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, gen.mtp != null, gen.drafter_on, false, false));
+    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, gen.mtp != null, gen.drafter_on));
     // A head that may not resume leaves `.think_bound`: plain, as before.
     gen.spec_disable_reason = .think_bound;
     try testing.expect(thinkBoundForcesPlain(&gen));
@@ -2439,7 +2426,7 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
     var gen: Generator = undefined;
     gen.work_epoch = 1;
     gen.epoch_moved = false;
-    gen.mtp = generate_mod.MtpHeadRef.of("dsv41", undefined);
+    gen.mtp = generate_mod.MtpHeadRef.ofName("dsv41", undefined);
     gen.sampling = .{ .temperature = 0 };
     gen.mtp_planner_probe = true;
     gen.mtp_planner_recovering = false;
@@ -2469,13 +2456,13 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
 
     // Epoch moved before this tick: observeGroupRound must treat it as a transition and record nothing.
     slot.decodeState().?.enterEpoch(2);
-    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.shared().mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 0), xfm.spec.mtp_group_cost.shapes[0].cell.n);
     try testing.expectEqual(@as(u8, 0), slot.decodeState().?.mtp_planner_probes);
 
     // Same epoch on the next tick: resumes recording cleanly.
     slot.decodeState().?.enterEpoch(2);
-    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.shared().mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
     try testing.expectEqual(@as(u8, 1), slot.decodeState().?.mtp_planner_probes);
 }
@@ -2497,7 +2484,7 @@ test "observeGroupRound preserves GroupShape head/base width after st.releaseFin
     var gen: Generator = undefined;
     gen.work_epoch = 1;
     gen.epoch_moved = false;
-    gen.mtp = generate_mod.MtpHeadRef.of("dsv41", undefined);
+    gen.mtp = generate_mod.MtpHeadRef.ofName("dsv41", undefined);
     gen.sampling = .{ .temperature = 0 };
     gen.mtp_planner_probe = true;
     gen.mtp_planner_recovering = false;
@@ -2545,7 +2532,7 @@ test "observeGroupRound preserves GroupShape head/base width after st.releaseFin
     while (sw.read() == 0) {}
     var live = [_]*Slot{&slot};
     const states = [_]mtp_round.MtpRoundState{st};
-    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.shared().mtp_head_row_dispatches);
 
     try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
     const recorded_row = xfm.spec.mtp_group_cost.shapes[0].shape.rows[0];
@@ -2679,7 +2666,7 @@ test "observeGroupRound records fused plain-rider shapes and skips lookup rounds
     var g0: Generator = undefined;
     g0.work_epoch = 1;
     g0.epoch_moved = false;
-    g0.mtp = generate_mod.MtpHeadRef.of("qwen4", &xfm);
+    g0.mtp = generate_mod.MtpHeadRef.ofName("qwen4", &xfm);
     g0.sampling = .{ .temperature = 0 };
     g0.mtp_planner_probe = false;
     g0.mtp_planner_recovering = false;
@@ -2720,13 +2707,13 @@ test "observeGroupRound records fused plain-rider shapes and skips lookup rounds
 
     // Lookup round must be skipped so zero-head-cost lookup timings do not skew MTP cost cells.
     st0.chain.lookup = true;
-    observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.mtp_head_row_dispatches);
+    observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.shared().mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 0), xfm.spec.mtp_group_cost.shapes[0].cell.n);
 
     // Plain rider with `planner_plain_transition = true` skips recording and clears the flag.
     st0.chain.lookup = false;
     s1.ensureDecoding().planner_plain_transition = true;
-    observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.mtp_head_row_dispatches);
+    observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.shared().mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 0), xfm.spec.mtp_group_cost.shapes[0].cell.n);
     try testing.expect(!s1.ensureDecoding().planner_plain_transition);
 
@@ -2734,7 +2721,7 @@ test "observeGroupRound records fused plain-rider shapes and skips lookup rounds
     // and never increments `mtp_planner_probes` on a plain rider even if `mtp_planner_probe` were set.
     s0.decodeState().?.mtp_planner_probe = true;
     s1.decodeState().?.mtp_planner_probe = true;
-    observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.mtp_head_row_dispatches);
+    observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.shared().mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
     try testing.expectEqual(@as(u8, 2), xfm.spec.mtp_group_cost.shapes[0].shape.n);
     try testing.expectEqual(@as(u8, 1), s0.decodeState().?.mtp_planner_probes);
@@ -2788,7 +2775,7 @@ test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and
 
     var gen: Generator = undefined;
     gen.opts = .{};
-    gen.mtp = MtpHeadRef.of("qwen4", &xfm);
+    gen.mtp = MtpHeadRef.ofName("qwen4", &xfm);
     gen.mtp_planner_probe = false;
     gen.max_tokens = 256;
     gen.completion_tokens = 10;
@@ -2848,7 +2835,6 @@ test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_P
     base_gen.mtp = null;
     base_gen.mtp_cache = null;
     base_gen.drafter_on = false;
-    base_gen.dflash = null;
     base_gen.spec_disabled_runtime = false;
     base_gen.spec_disable_reason = .none;
     base_gen.think_closed_by_loop = false;
@@ -2946,8 +2932,8 @@ test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_P
     var dummy_ssm: [1]trunk.SSMCacheEntry = undefined;
     for (dense_ptrs[2..4]) |slot| {
         slot.enable_mtp = true;
-        slot.decodeState().?.mtp = MtpHeadRef.of("qwen4", &dense_xfm);
-        slot.decodeState().?.mtp_cache = MtpHeadRef.Cache.of("qwen4", undefined);
+        slot.decodeState().?.mtp = MtpHeadRef.of(.qwen4, &dense_xfm);
+        slot.decodeState().?.mtp_cache = MtpHeadRef.Cache.empty(.qwen4);
         slot.decodeState().?.has_last_hidden = true;
         slot.decodeState().?.ctx.ssm_entries = &dummy_ssm;
         slot.decodeState().?.mtp_planner_owned = true;
@@ -3052,7 +3038,7 @@ test "detached-to-prime-to-attached transitions price identically and cannot pin
     // PlannerPrices.init on a detached slot (gen.mtp == null, slot.model.mtp != null) must match attached geometry.
     if (comptime @import("arch/drafter.zig").Drafter.has("qwen4")) {
         r.xfm.config = .{ .model_type = "qwen4_exp" };
-        r.model.mtp = MtpHeadRef.of("qwen4", &r.xfm);
+        r.model.mtp = MtpHeadRef.ofName("qwen4", &r.xfm);
         for (active) |slot| {
             slot.enable_mtp = true;
             slot.moe_seq_offset = 4096;
@@ -3060,7 +3046,7 @@ test "detached-to-prime-to-attached transitions price identically and cannot pin
             slot.decodeState().?.sampling = .{ .temperature = 0 };
             slot.decodeState().?.mtp_hist_stash = null;
             slot.decodeState().?.mtp_cache = null;
-            slot.decodeState().?.mtp = MtpHeadRef.of("qwen4", &r.xfm);
+            slot.decodeState().?.mtp = MtpHeadRef.ofName("qwen4", &r.xfm);
         }
         const attached = PlannerPrices.init(active);
         active[1].decodeState().?.mtp = null;
@@ -3293,11 +3279,9 @@ test "observeGroupRound records only verified chain.m depths in mtp_pooled_accep
     xfm.arch_state = .{};
     xfm.spec = .{ .round_cost = .{ .layout = .long } };
     const head_ref: generate_mod.MtpHeadRef = if (comptime drafter_arch.Drafter.has("qwen4"))
-        generate_mod.MtpHeadRef.of("qwen4", &xfm)
+        generate_mod.MtpHeadRef.ofName("qwen4", &xfm)
     else if (comptime drafter_arch.Drafter.has("dsv41"))
         generate_mod.MtpHeadRef.of("dsv41", &xfm)
-    else if (comptime drafter_arch.Drafter.has("hy4flash"))
-        generate_mod.MtpHeadRef.of("hy4flash", &xfm)
     else if (comptime drafter_arch.Drafter.has("step5"))
         generate_mod.MtpHeadRef.of("step5", &xfm)
     else
@@ -3344,7 +3328,7 @@ test "observeGroupRound records only verified chain.m depths in mtp_pooled_accep
     while (sw.read() == 0) {}
     var live = [_]*Slot{&slot};
     const states = [_]mtp_round.MtpRoundState{st};
-    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.shared().mtp_head_row_dispatches);
 
     try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[0]);
     try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.accepted[0]);

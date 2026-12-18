@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const generate_mod = @import("generate.zig");
 const spec_commit = @import("spec_commit.zig");
@@ -233,7 +234,7 @@ fn mtpBuildLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: Mtp
     const idx = try mtpLookupIndex(self, allocator);
     const remaining: u32 = @intCast(self.max_tokens -| self.completion_tokens -| 1);
     if (remaining == 0) return null;
-    const base_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&self.xfm.config), depth_bounds.active);
+    const base_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&self.xfm.config), depth_bounds.shared().active);
     const lookup_cap = if (group_max_width) |w| @min(base_cap, w) else base_cap;
     if (lookup_cap == 0) return null;
     const got = idx.matchBest(t1, lookup_cap);
@@ -241,7 +242,7 @@ fn mtpBuildLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: Mtp
     const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
     const price_width = if (group_max_width != null) plan.m_lo else mtpLookupPriceWidth(plan, self.mtp_lookup.round_drafted_ema);
     const k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, price_width));
-    if (k == 0 or k < depth_bounds.floorFor(depth_bounds.active, lookup_cap)) return null;
+    if (k == 0 or k < depth_bounds.floorFor(depth_bounds.shared().active, lookup_cap)) return null;
     const Once = struct {
         var logged = false;
     };
@@ -930,8 +931,14 @@ pub fn mtpPreDraftOpenAllows(completion_tokens: u32, max_tokens: u32, pending_is
     return completion_tokens < max_tokens and !pending_is_eos;
 }
 
-/// Test seam: `false` leaves a completed round's stash unconsumed by a successor pre-draft.
-pub var mtp_predraft_enabled: bool = true;
+pub const SharedState = struct {
+    /// Test seam: `false` leaves a completed round's stash unconsumed by a successor pre-draft.
+    mtp_predraft_enabled: bool = true,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "mtp_round_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Cross-round pre-draft (round pipelining): at the round's tail — the
 /// accept decision made, trunk committed/rolled back, EV updated,
@@ -947,7 +954,7 @@ pub fn mtpMaybePreDraft(self: *Generator, allocator: std.mem.Allocator) !void {
     const pending_stops = isEosId(self.next_token_id, self.eos_token_ids) or
         (self.next_token_id == 0 and self.consecutive_pad +| 1 >= spec_commit_core.CONSECUTIVE_PAD_LIMIT);
     if (!mtpPreDraftOpenAllows(self.completion_tokens, self.max_tokens, pending_stops)) return;
-    if (!mtp_predraft_enabled or self.spec_disabled_runtime or self.mtp_batch_head or self.mtp_planner_pending) return;
+    if (!shared().mtp_predraft_enabled or self.spec_disabled_runtime or self.mtp_batch_head or self.mtp_planner_pending) return;
     std.debug.assert(self.mtp_pre_draft == null);
     const plan = mtp_policy.mtpRoundPlan(self);
     // The plan itself can end speculation or park the request on a serial probe.
@@ -2815,12 +2822,12 @@ test "MTP commit stops before an accepted EOS and keeps EOS pending" {
 test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and end_point_armed are false" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2")) return error.SkipZigTest;
     const a = testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var xfm: Trunk = undefined;
     xfm.config = .{ .model_type = "mimo_v2" };
-    xfm.arch = @import("arch/registry.zig").ofModelType("mimo_v2").?;
+    xfm.arch = @import("arch/meta.zig").ofModelType("mimo_v2").?;
     xfm.s = cpu;
     xfm.spec = .{};
     xfm.cooler_budget = .{};
@@ -2984,14 +2991,14 @@ test "cold grouped MTP head seeds the solo position and preserves valid origins"
 
 test "mtpLookupAllowed: allows solo qwen4 and MiMo heads even after planner ownership, skips active batched head or disabled lookup" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2") or !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
-    const bounds_before = depth_bounds.active;
-    const planner = group_planner.enabled_override;
+    const bounds_before = depth_bounds.shared().active;
+    const planner = group_planner.shared().enabled_override;
     defer {
-        depth_bounds.active = bounds_before;
-        group_planner.enabled_override = planner;
+        depth_bounds.shared().active = bounds_before;
+        group_planner.shared().enabled_override = planner;
     }
-    depth_bounds.active = .{};
-    group_planner.enabled_override = true;
+    depth_bounds.shared().active = .{};
+    group_planner.shared().enabled_override = true;
     var g: Generator = undefined;
     g.opts = .{};
     g.mtp = MtpHeadRef.of("qwen4", undefined);
@@ -3005,9 +3012,9 @@ test "mtpLookupAllowed: allows solo qwen4 and MiMo heads even after planner owne
     try testing.expect(!mtpLookupAllowed(&g));
     g.mtp = MtpHeadRef.of("qwen4", undefined);
 
-    depth_bounds.active = .{ .min = 3, .max = 3 };
+    depth_bounds.shared().active = .{ .min = 3, .max = 3 };
     try testing.expect(mtpLookupAllowed(&g));
-    depth_bounds.active = .{};
+    depth_bounds.shared().active = .{};
 
     g.mtp_batch_head = true;
     try testing.expect(!mtpLookupAllowed(&g));
@@ -3016,7 +3023,7 @@ test "mtpLookupAllowed: allows solo qwen4 and MiMo heads even after planner owne
     // Returning to solo after planner ownership re-enables lookup cleanly.
     g.mtp_planner_owned = true;
     try testing.expect(mtpLookupAllowed(&g));
-    group_planner.enabled_override = false;
+    group_planner.shared().enabled_override = false;
     try testing.expect(mtpLookupAllowed(&g));
 
     g.opts.lookup_disabled = true;
@@ -3062,12 +3069,12 @@ test "mtpDraftActiveRows skips lookup chains and already-drafted steps while kee
 
 test "mtpPlainRiderFinish commits one token, refreshes hidden without touching MTP stats, and releases handles cleanly" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var xfm: Trunk = undefined;
     xfm.config = .{ .model_type = "qwen4_exp" };
-    xfm.arch = @import("arch/registry.zig").ofModelType("qwen4_exp").?;
+    xfm.arch = @import("arch/meta.zig").ofModelType("qwen4_exp").?;
     xfm.arch_state = .{};
     xfm.s = cpu;
     xfm.spec = .{};
@@ -3098,7 +3105,7 @@ test "mtpPlainRiderFinish commits one token, refreshes hidden without touching M
     gen.completion_tokens = 0;
     gen.max_tokens = 32;
     gen.eos_token_ids = &.{2};
-    gen.mtp = MtpHeadRef.of("qwen4", &xfm);
+    gen.mtp = MtpHeadRef.ofName("qwen4", &xfm);
     gen.mtp_hist_stash = null;
     gen.mtp_attempted = 7;
     gen.mtp_drafted_tokens = 21;
@@ -3418,12 +3425,12 @@ test "the group accept block declines a mixed sampler and any seeded row" {
 test "argmaxDraftIntoChain consumes id once and populates one-hot q_probs without double-free" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2")) return error.SkipZigTest;
     const a = testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var xfm: Trunk = undefined;
     xfm.config = .{ .model_type = "mimo_v2" };
-    xfm.arch = @import("arch/registry.zig").ofModelType("mimo_v2").?;
+    xfm.arch = @import("arch/meta.zig").ofModelType("mimo_v2").?;
     xfm.arch_state = .{};
     xfm.s = cpu;
     xfm.spec = .{};
@@ -3572,7 +3579,7 @@ test "mtpLookupCostsFor floors unmeasured lookup cost at 1.0 under clock drift" 
 test "mtpSerialCaptureTick updates trunk_stands_at so endPointStands holds on EOS" {
     try @import("test_note.zig").needArchs(&.{"qwen4"});
     const a = testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     const model_weights = @import("model_weights.zig");
     const model_mod = @import("model.zig");
@@ -3697,7 +3704,7 @@ fn recordChainProposal(
 
 test "recordChainProposal tracks draft_arrs[i] before glue.keep error so deinit frees both prop.id and prop.q" {
     const a = testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const FailingGlue = struct {
@@ -3789,7 +3796,7 @@ test "MTP proof-anchored: third_pad_bypassed, missing_reset, and safe zero-resid
     // Row 0: P == Q == point mass at token 3 (all-zero residual) must fall back to P (token 3),
     // never submitting all `-inf` log-probs to categorical sampling.
     // Row 1: P = [0, 0.5, 0.5, 0], Q = one-hot(2) -> exact residual selects token 1.
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const p_data = [_]f32{
         0, 0, 0, 1, // row 0: matches draft=3 exactly -> zero residual

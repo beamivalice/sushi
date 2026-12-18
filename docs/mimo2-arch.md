@@ -222,8 +222,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
   go through the verify-row path, whose every op but attention already computes a row as its decode tick does;
   row i attends and appends on slot i's own cache at its own position through the solo core (`mimoAttnCore`,
   `mimo2_state.Ctx.batch_rows`), so ring compaction and marks happen per slot as in a solo tick, and each row is read out
-  as its tick reads it (the shortlist under `argmax_only`). Byte-identical to the solo ticks (`mimo batched decode
-  rows` on the real pack; `tests/mimo2/test_mimo_batched_equivalence.sh`).
+  as its tick reads it (the shortlist under `argmax_only`). Byte-identical to the solo ticks (historical; retired in Sushi 2.0).
 - A group holds at most four slots (`mimo2_sched.rowCap` / `batchGroupCap`, independently of the MTP verify width); the rest decode serial by name
   (`.row_cap`). Nothing pads: rows never share a key tensor. `mimo2_sched.tickClass` returns `.mtp_group` for eligible MTP slots,
   so `scheduler.zig` / `mtp_tick.runMtpGroups` drops groups at or above `mtp_tick.mtpCrowdThresholdFor` (3 or 4 slots) to plain batched
@@ -316,7 +315,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
 
 ## Evidence
 
-- `tests/mimo2/dump_mimo_v2_fixtures.py` supplies the independent HF oracle; `MIMO_V2_SOURCE` tests the downloaded Flash
+- Historical oracle notes (retired with MiMo-V2.6 in Sushi 2.0); `MIMO_V2_SOURCE` tested the downloaded Flash
   config/template. Native-byte preservation, forward parity, and live serving are separate gates; a header audit
   proves neither numerical parity nor generation. Test commands: [tests/AGENTS.md](../tests/AGENTS.md).
 - Quality: KLD through EOS on the 16x512 teacher, recorded in [quality-kld](mimo2-kld.md#mimo).

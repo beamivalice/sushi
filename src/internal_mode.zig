@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const log = @import("log.zig");
+const err_name = @import("err_name.zig");
 
 pub const prefix = "/v1/internal/";
 pub const default_formation_ms: i64 = 1900;
@@ -364,15 +365,15 @@ pub const Callbacks = struct {
     /// Start forming as rank 0 and return once the listener is open. The router sends `join` to the followers
     /// only after this returns, so it must not wait for them: report through `formed` or `formationFailed`.
     /// Admission stays closed and a teardown is held back until a start callback has returned.
-    onForm: *const fn (ctx: *anyopaque, spec: FormSpec) StartError!void,
+    onForm: *const fn (ctx: *anyopaque, spec: FormSpec) err_name.Result(void),
     /// Start joining as a follower and return without waiting for the group; report through `formed` or
     /// `formationFailed`.
-    onJoin: *const fn (ctx: *anyopaque, spec: FormSpec) StartError!void,
+    onJoin: *const fn (ctx: *anyopaque, spec: FormSpec) err_name.Result(void),
     /// Tear the formed group down and return with the box serving TP1. Never runs beside a start callback.
-    onTp1: *const fn (ctx: *anyopaque, n: u64) TeardownError!void,
+    onTp1: *const fn (ctx: *anyopaque, n: u64) err_name.Result(void),
     /// Cancel a formation in progress, or leave a formed group as a follower, and return with the box in TP1.
     /// Never runs beside a start callback.
-    onAbort: *const fn (ctx: *anyopaque, n: u64) TeardownError!void,
+    onAbort: *const fn (ctx: *anyopaque, n: u64) err_name.Result(void),
     /// Requests the server counts itself, added to those admitted through `enter`.
     inFlight: ?*const fn (ctx: *anyopaque) u32 = null,
     /// Free plus inactive memory; null when the query failed.
@@ -381,6 +382,12 @@ pub const Callbacks = struct {
     /// A sum that moves while a held request makes progress; null when nothing reports one.
     progress: ?*const fn (ctx: *anyopaque) ?u64 = null,
 };
+
+comptime {
+    err_name.assertNoRawErrors(Callbacks);
+    err_name.assertKnown(StartError);
+    err_name.assertKnown(TeardownError);
+}
 
 pub const Snapshot = struct {
     mode: Mode,
@@ -654,7 +661,7 @@ pub const InternalModeController = struct {
                     .coordinator = p.coordinator,
                     .ibv_devices = p.ibv_devices,
                     .deadline_epoch_ms = deadline,
-                })) |_| null else |e| e;
+                }).unwrapExact(StartError)) |_| null else |e| e;
                 return self.startReturned(n, err);
             },
             .cancel_formation, .leave_group => return self.unwind(self.cb.onAbort, n, "abort_failed"),
@@ -690,13 +697,13 @@ pub const InternalModeController = struct {
         }
     }
 
-    const Teardown = *const fn (ctx: *anyopaque, n: u64) TeardownError!void;
+    const Teardown = *const fn (ctx: *anyopaque, n: u64) err_name.Result(void);
 
     /// Runs one teardown callback and ends the attempt. The box reopens only when it returned clean inside the
     /// unwind limit; anything else is quarantine.
     fn unwind(self: *InternalModeController, teardown: Teardown, n: u64, reason: []const u8) Reply {
         const ran = self.startSettled();
-        const clean = ran and if (teardown(self.cb.ctx, n)) |_| true else |_| false;
+        const clean = ran and if (teardown(self.cb.ctx, n).unwrapExact(TeardownError)) |_| true else |_| false;
         self.lock();
         const now_ms = self.now_fn(self.io);
         self.m.tick(now_ms);

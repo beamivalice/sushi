@@ -17,6 +17,7 @@
 //! snapshot — fine for metrics. No mutex anywhere on the write path.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const sched_policy = @import("sched_policy.zig");
 const write_stats = @import("disk_write_stats.zig");
 const request_log = @import("request_log.zig");
@@ -630,10 +631,10 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
         try w.print("sushi:decode_serial_total{{reason=\"{s}\"}} {d}\n", .{ name, m.decode_serial_total[i].load() });
     }
     try w.print("\n", .{});
-    try write_stats.writePrometheus(write_stats.process.snapshot(), w);
-    try cache_stats.writePrometheus(cache_stats.process.snapshot(), w);
-    try spec_stats.writePrometheus(spec_stats.process.snapshot(), w);
-    try expert_stats.writePrometheus(expert_stats.process.snapshot(), w);
+    try write_stats.writePrometheus(write_stats.shared().process.snapshot(), w);
+    try cache_stats.writePrometheus(cache_stats.shared().process.snapshot(), w);
+    try spec_stats.writePrometheus(spec_stats.shared().process.snapshot(), w);
+    try expert_stats.writePrometheus(expert_stats.shared().process.snapshot(), w);
 
     // --- Latency histograms (nanoseconds → seconds) ---
     try writeHistogram(w, "vllm:time_to_first_token_seconds", "Time to first token in seconds", &m.ttft_ns, ns_per_s);
@@ -673,10 +674,16 @@ pub const Switch = struct {
     }
 };
 
-pub var process: Switch = .{};
+pub const SharedState = struct {
+    process: Switch = .{},
+};
+pub const state_cell = shared_cell.Shared(SharedState, "metrics_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn current() ?*Metrics {
-    return process.get();
+    return shared().process.get();
 }
 
 /// The inference thread's view of the sink: a sink it already holds stays, otherwise it adopts the published one.
@@ -852,13 +859,13 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
         first = false;
     }
     try w.print("}},", .{});
-    try write_stats.writeJson(write_stats.process.snapshot(), w);
+    try write_stats.writeJson(write_stats.shared().process.snapshot(), w);
     try w.writeAll(",");
-    try cache_stats.writeJson(cache_stats.process.snapshot(), w);
+    try cache_stats.writeJson(cache_stats.shared().process.snapshot(), w);
     try w.writeAll(",");
-    try spec_stats.writeJson(spec_stats.process.snapshot(), w);
+    try spec_stats.writeJson(spec_stats.shared().process.snapshot(), w);
     try w.writeAll(",");
-    try expert_stats.writeJson(expert_stats.process.snapshot(), w);
+    try expert_stats.writeJson(expert_stats.shared().process.snapshot(), w);
     try w.print(",\"histograms\":{{", .{});
 
     try writeHistogramJson(w, "time_to_first_token_seconds", &m.ttft_ns, ns_per_s);
@@ -1394,10 +1401,10 @@ test "renderJson output parses as valid JSON via stdlib parser" {
 
 test "speculative and prefix cache tier counters are on both surfaces" {
     const testing = std.testing;
-    spec_stats.process.record(.mtp, .{ .rounds = 3, .drafted = 9, .accepted = 6 }, &.{});
-    cache_stats.process.recordHit(.ssd);
-    cache_stats.process.recordEviction(.hot, 64);
-    cache_stats.process.setHotBytes(4096);
+    spec_stats.shared().process.record(.mtp, .{ .rounds = 3, .drafted = 9, .accepted = 6 }, &.{});
+    cache_stats.shared().process.recordHit(.ssd);
+    cache_stats.shared().process.recordEviction(.hot, 64);
+    cache_stats.shared().process.setHotBytes(4096);
     var m = Metrics.init();
 
     var jbuf: [64 * 1024]u8 = undefined;
@@ -1423,7 +1430,7 @@ test "speculative and prefix cache tier counters are on both surfaces" {
 
 test "the streamed-expert counters are on both surfaces" {
     const testing = std.testing;
-    expert_stats.process.recordForward(.{ .wall_ns = 1, .routes = 8, .hits = 6, .fill_bytes = 2, .fill_ns = 1, .ssd_read_bytes = 3 });
+    expert_stats.shared().process.recordForward(.{ .wall_ns = 1, .routes = 8, .hits = 6, .fill_bytes = 2, .fill_ns = 1, .ssd_read_bytes = 3 });
     var m = Metrics.init();
 
     var jbuf: [64 * 1024]u8 = undefined;
@@ -1689,8 +1696,8 @@ test "the inference thread adopts a published sink once and never drops the one 
 
 test "both feeds carry the SSD prefix cache write counters, for every kind" {
     const testing = std.testing;
-    write_stats.process.recordWritten(.ring, 1);
-    write_stats.process.recordFailed(1);
+    write_stats.shared().process.recordWritten(.ring, 1);
+    write_stats.shared().process.recordFailed(1);
     var m = Metrics.init();
     var buf: [32 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);

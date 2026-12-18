@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const test_note = @import("test_note.zig");
 const mlx = @import("mlx.zig");
 const model_handle = @import("model_handle.zig");
@@ -25,11 +26,8 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const ForwardCtx = model_handle.ForwardCtx;
 const SSMCheckpoint = trunk.SSMCheckpoint;
 const captureSsmCheckpoint = trunk.captureSsmCheckpoint;
-const dflash_mod = @import("dflash.zig");
-const dflash_policy = @import("dflash_policy.zig");
 const drafter_rows = @import("drafter_rows.zig");
 const prefix_arch = @import("arch/prefix.zig");
-const DflashModel = dflash_mod.DflashModel;
 const KVCache = trunk.KVCache;
 const sampler = @import("sampler.zig");
 const prefill_plan = @import("prefill_plan.zig");
@@ -47,20 +45,24 @@ const forcedBoundaryCanContinue = decode_constraints.forcedBoundaryCanContinue;
 const Pending = spec_types.Pending;
 const isEosId = spec_types.isEosId;
 
-/// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds or GLM DFlash2 chains .
-pub var mtp_lookup_disabled: bool = false;
+pub const SharedState = struct {
+    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds or GLM DFlash2 chains .
+    mtp_lookup_disabled: bool = false,
+    /// `--max-mtp-ctx N`: MTP stays off past N context tokens (0 = unlimited). Read by the HTTP
+    /// admission gate and by `nextMtp` per round (`mtp.mtpCtxWithinLimit`).
+    max_mtp_ctx: u32 = 0,
+    /// In tests, the most MLX held as a prefill's chunk starts: the cache and the state the forward carries in, none of a
+    /// forward's transient.
+    held_between_chunks_for_test: usize = 0,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "generate_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub const tickUbenchN = spec_decode.tickUbenchN;
 pub const tickUbenchArmed = spec_decode.tickUbenchArmed;
 const TickProf = spec_decode.TickProf;
-
-/// `--max-mtp-ctx N`: MTP stays off past N context tokens (0 = unlimited). Read by the HTTP
-/// admission gate and by `nextMtp` per round (`mtp.mtpCtxWithinLimit`).
-pub var max_mtp_ctx: u32 = 0;
-
-/// In tests, the most MLX held as a prefill's chunk starts: the cache and the state the forward carries in, none of a
-/// forward's transient.
-pub var held_between_chunks_for_test: usize = 0;
 
 pub const MtpHeadRef = drafter.Drafter;
 pub const MtpCacheRef = MtpHeadRef.Cache;
@@ -238,22 +240,9 @@ pub const Generator = struct {
     /// owned slices are freed via the `allocator` argument to `deinit` for
     /// historical reasons; this one is set during `initWithOptions`.)
     prompt_ids_alloc: ?std.mem.Allocator = null,
-    /// Tokens proposed per round (the DFlash-resolved block size).
+    /// Tokens proposed per round.
     drafter_block_size: u32 = 4,
 
-    // ── DFlash block-drafter state ──
-    // External block-parallel assistant (src/dflash.zig). When
-    // `dflash != null`, callers use `nextDflash` instead of `next`. Weights
-    // are owned by the server (per-model); the per-request context cache
-    // (`dflash_ctx`) is OWNED by the Generator — built during prefill from
-    // the trunk's capture_layers hiddens, freed in `deinit`.
-    dflash: ?*DflashModel = null,
-    dflash_ctx: ?dflash_mod.DflashCtx = null,
-    native_dflash: NativeDflashState = .{},
-    /// Effective block size (assistant config, capped by the machine's verify lanes).
-    /// Drafts per round = dflash_block_size - 1.
-    dflash_block_size: u32 = 0,
-    dflash_state: DflashState = .{},
     /// This request drafts in drafter rounds (`nextDrafterRound`) over the model's own state (DeepSeek's DSpark,
     /// Hy4-Flash's DFly2).
     drafter_on: bool = false,
@@ -477,17 +466,9 @@ pub const Generator = struct {
     /// Inter-tick wall clock feeding the table's serial cell. Stopped = the next read seeds.
     mtp_serial_clock: sched_policy.EpochClock = .{},
 
-    pub const NativeDflashState = spec_decode.NativeDflashState;
-    pub const DflashState = spec_decode.DflashState;
     pub const MtpLookupState = spec_decode.MtpLookupState;
     pub const MtpDepthWindow = spec_decode.MtpDepthWindow;
     pub const MtpExtGate = spec_decode.MtpExtGate;
-
-    /// Verifier rows a round of this request carried on average: the block's until a round has run.
-    pub fn dflashMeanRows(self: *const Generator) f32 {
-        if (self.dflash_state.attempted == 0 or self.dflash_state.drafts_verified == 0) return @floatFromInt(self.dflash_block_size);
-        return 1 + @as(f32, @floatFromInt(self.dflash_state.drafts_verified)) / @as(f32, @floatFromInt(self.dflash_state.attempted));
-    }
 
     pub fn logArchMeters(self: *Generator) void {
         arch_state.logMeters(&self.ctx.arch_ctx);
@@ -499,12 +480,6 @@ pub const Generator = struct {
 
     /// Tagged view of this generator's active speculation runtime state.
     pub fn specState(self: *Generator) SpecState {
-        if (self.dflash) |df| return .{ .dflash = .{
-            .model = df,
-            .state = &self.dflash_state,
-            .native = &self.native_dflash,
-            .disabled = self.spec_disabled_runtime,
-        } };
         if (self.drafter_on) return .{ .drafter = .{
             .policy = &self.drafter_policy,
             .stats = &self.drafter_stats,
@@ -519,10 +494,9 @@ pub const Generator = struct {
         return .none;
     }
 
-    /// Runtime speculation paradigm armed on this Generator (keeps autoregressive MTP,
-    /// parallel block drafters, and legacy 1.x DFlash2 strictly split).
+    /// Runtime speculation paradigm armed on this Generator (keeps autoregressive MTP
+    /// and parallel block drafters strictly split).
     pub fn specParadigm(self: *const Generator) spec_kind.SpecParadigm {
-        if (self.dflash != null) return .legacy_dflash;
         if (self.drafter_on) return .parallel_block;
         if (self.mtp != null) return .autoregressive_mtp;
         return .none;
@@ -534,11 +508,9 @@ pub const Generator = struct {
     pub fn specMode(self: *const Generator) SpecMode {
         if (self.drafter_on and (self.drafter_stats.rounds > 0 or self.drafter_stats.group_plain > 0 or self.drafter_stats.group_refused_drafts > 0)) {
             const kind = drafter.Drafter.roundKindOf(self.xfm) orelse @panic("drafter rounds ran on an arch with no drafter_rounds");
-            if (kind == .dflash2) @panic("drafter rounds ran under a dflash2 drafter");
             return spec_stats.Mode.fromKind(kind);
         }
         if (self.mtp != null and (self.mtp_attempted > 0 or self.mtp_lookup.rounds > 0)) return .mtp;
-        if (self.dflash != null and self.dflash_state.attempted > 0) return .dflash;
         return .none;
     }
 
@@ -551,19 +523,13 @@ pub const Generator = struct {
         }
         return switch (mode) {
             .none => .{},
-            .dspark, .dfly2 => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain + self.drafter_stats.group_plain },
+            .dspark => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain + self.drafter_stats.group_plain },
             // A prompt-lookup round is a verify forward too; `[spec-stats]` prints it apart, as `lookup=`.
             .mtp => .{
                 .rounds = self.mtp_attempted + self.mtp_lookup.rounds,
                 .drafted = self.mtpHeadDrafted() + self.mtp_lookup.drafted,
                 .accepted = self.mtp_accepted_tokens + self.mtp_lookup.accepted,
                 .plain = self.mtp_planner_plain_ticks,
-            },
-            .dflash => .{
-                .rounds = self.dflash_state.attempted,
-                .drafted = if (self.native_dflash.enabled) self.native_dflash.round.drafted else spec_stats.proposed(self.dflash_state.drafts_verified, self.dflash_state.attempted, if (self.dflash_block_size >= 1) self.dflash_block_size - 1 else 0),
-                .accepted = self.dflash_state.accepted_tokens,
-                .plain = self.native_dflash.plain.ticks,
             },
         };
     }
@@ -678,43 +644,6 @@ pub const Generator = struct {
             });
             return;
         }
-        if (mode == .dflash) {
-            const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_state.accepted_tokens)) /
-                @as(f64, @floatFromInt(self.dflash_state.attempted));
-            const drafts_proposed = self.specTotals().drafted;
-            const per_draft_pct: f64 = if (drafts_proposed > 0)
-                100.0 * @as(f64, @floatFromInt(self.dflash_state.accepted_tokens)) /
-                    @as(f64, @floatFromInt(drafts_proposed))
-            else
-                0.0;
-            // GLM's native path keeps its historical line: it has no yield gate and prints the old generic bar.
-            var gate_buf: [16]u8 = undefined;
-            var serial_buf: [32]u8 = undefined;
-            const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash.enabled) 1.80 else dflash_policy.dflashBreakEvenAcceptedFor(drafter.dflashCostLadder(self.xfm), self.dflashMeanRows())}) catch "";
-            const serial_txt = if (self.native_dflash.enabled) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflash_policy.dflashSerialPrice(&self.xfm.spec.round_cost, table_bucket) orelse 0.0}) catch "";
-            log.info(
-                "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={s}{s} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} req={d}\n",
-                .{
-                    self.dflash_state.attempted,
-                    self.dflash_state.accepted_tokens,
-                    avg_per_round,
-                    gate_txt,
-                    serial_txt,
-                    per_draft_pct,
-                    self.dflash_block_size,
-                    self.partial_rounds,
-                    if (self.spec_disabled_runtime) "true" else "false",
-                    round_cost.bucketName(self.xfm.spec.round_cost.layout, table_bucket),
-                    self.xfm.spec.round_cost.formatBucket(table_bucket, &table_buf),
-                    self.xfm.spec.round_cost.dropped_transition,
-                    self.xfm.spec.round_cost.dropped_contended,
-                    self.xfm.spec.round_cost.dropped_bad,
-                    self.xfm.spec.round_cost.dropped_implausible,
-                    req,
-                },
-            );
-            return;
-        }
     }
 
     /// Receiver for SSM checkpoints salvaged out of a cancelled prefill.
@@ -759,17 +688,6 @@ pub const Generator = struct {
         /// Number of tokens per draft round. Default 4 (3 drafter steps +
         /// 1 t1 prepend → length-4 verify forward).
         drafter_block_size: u32 = 4,
-        /// Enable the DFlash block-drafter. When set, `dflash` must be
-        /// non-null and `bind()`-ed to `xfm`. Prefill captures the trunk's
-        /// target_layer_ids outputs chunk-by-chunk into the per-request
-        /// assistant context cache (`Generator.dflash_ctx`). Same
-        /// lazy-pre-forward skip semantics as drafter/MTP.
-        dflash_enabled: bool = false,
-        /// Non-owning pointer to the loaded DFlash assistant.
-        dflash: ?*DflashModel = null,
-        /// Effective DFlash block size (loader-resolved: assistant config
-        /// capped by the machine's verify lanes). 0 → the assistant config's value.
-        dflash_block_size: u32 = 0,
         /// Enable the Qwen native MTP head. When set, `mtp` must be non-null
         /// and `bind()`-ed to `xfm`. Prefill builds the head's committed-
         /// history KV cache chunk-by-chunk (full-hidden capture) and the
@@ -833,17 +751,10 @@ pub const Generator = struct {
         /// Placeholder rows inside a restored prefix (prefix-cache hit on an
         /// image prompt): the vision splice starts here, not at row 0.
         vision_rows_before: usize = 0,
-        /// A DFlash assistant context restored from the prefix cache, whose
-        /// `absLen()` already equals `ssm_checkpoint_pos_offset`. Ownership
-        /// transfers to the Generator. Null = start the assistant blind at
-        /// the offset (a restore forwards no trunk layers, so a cold context
-        /// is what a reused prefix would otherwise get).
-        dflash_ctx_restored: ?dflash_mod.DflashCtx = null,
         /// An MTP committed-history cache restored from the prefix cache,
         /// whose `base + cache.step()` already equals
         /// `ssm_checkpoint_pos_offset`. Ownership transfers to the
-        /// Generator. Null = start the history blind at the offset (same
-        /// contract as `dflash_ctx_restored`).
+        /// Generator. Null = start the history blind at the offset.
         mtp_cache_restored: ?MtpRestored = null,
         /// Cooperative abort for abandoned requests: checked between prefill
         /// chunks. The scheduler passes `&slot.cancelled`, set by the conn
@@ -1129,14 +1040,6 @@ pub const Generator = struct {
             self.mtp_released_history_end = self.mtp_position_base + self.mtpCommittedHistoryLen();
             mc.deinit();
             self.mtp_cache = null;
-        }
-        if (self.dflash_ctx) |*dc| {
-            dc.deinit();
-            self.dflash_ctx = null;
-        }
-        if (self.native_dflash.prefill_window) |*w| {
-            w.snapshot.deinit();
-            self.native_dflash.prefill_window = null;
         }
         if (self.mtp_hist_stash) |*st| {
             st.deinit();
@@ -1800,15 +1703,6 @@ pub const Generator = struct {
         return token;
     }
 
-    /// Serial decoding for the rest of the request: nothing resumes the drafter, so its window goes now.
-    pub fn stopDflash(self: *Generator) void {
-        self.spec_disabled_runtime = true;
-        if (self.dflash_ctx) |*dc| {
-            dc.deinit();
-            self.dflash_ctx = null;
-        }
-    }
-
     /// Committed history rows currently in the head KV cache (excluding any
     /// pending stash tail or cross-round pre-draft tail).
     pub fn mtpCommittedLen(cache_step: usize, pre_draft_off0: ?usize, stash_off0: ?usize) usize {
@@ -1911,11 +1805,6 @@ pub const Generator = struct {
         // A lookup round commits up to MAX_DRAFT_STRONG drafts into `MtpHistStash`.
         std.debug.assert(mtp_lookup.MAX_DRAFT_STRONG <= mtp_mod.MAX_DEPTH);
     }
-
-    /// Per-phase wall-time accumulator behind SUSHI_DFLASH_TRACE=1.
-    /// `nextDflash` stamps phases with a Stopwatch and emits one summary line
-    /// every LOG_EVERY rounds. Zero cost when the env is absent.
-    pub const DflashTrace = spec_decode.DflashTrace;
 
     // Adaptive serial: the EV controller picks the best depth but never compares a round with
     // the serial step it replaces, and the acceptance floor is a model fitted where a verify
@@ -2747,7 +2636,7 @@ test "Tokenizer.definedVocabSize: highest defined id + 1, 0 when nothing is defi
 }
 
 test "a warm prefill grows its restored layers to the reservation before the first chunk writes" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{"qwen4"});
     // seq <= C < R: left to the decode, the first step past C grows every layer inside one forward.
     try mlx.requireGpu();
     const t = std.testing;
@@ -2757,7 +2646,6 @@ test "a warm prefill grows its restored layers to the reservation before the fir
     const matched: c_int = 36_000;
     const capacity: usize = 40_960;
     const qwen4 = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 1_048_576 };
-    const mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .has_sliding_window = true, .sliding_window = 128, .head_dim = 192, .max_position_embeddings = 1_048_576 };
     var rows = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rows);
     try mlx.check(mlx.mlx_zeros(&rows, &[_]c_int{ 1, 2, matched, 64 }, 4, .bfloat16, s));
@@ -2767,7 +2655,7 @@ test "a warm prefill grows its restored layers to the reservation before the fir
     var one = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(one);
     try mlx.check(mlx.mlx_zeros(&one, &[_]c_int{ 1, 2, 1, 64 }, 4, .bfloat16, s));
-    for ([_]*const model_mod.ModelConfig{ &qwen4, &mimo }) |cfg| {
+    for ([_]*const model_mod.ModelConfig{&qwen4}) |cfg| {
         const ring: u32 = if (cfg.swaRingTokens() > 0) cfg.sliding_window else 0;
         for ([_]trunk.KVQuantConfig{ .dense, .affine(8), .affine(6) }) |kvq| {
             for ([_]bool{ true, false }) |donate| {
@@ -2802,12 +2690,12 @@ test "a warm prefill grows its restored layers to the reservation before the fir
                 if (ring > 0) try t.expectEqual(ring_cap, mlx.getShape(warm.entries[1].keys.array)[2]);
 
                 // The prefill's rows and the first decode step write in place: nothing grows.
-                const grows = KVC.kv_cap_buf_grows;
+                const grows = KVC.kvCapBufGrows().*;
                 var pv = try warm.update(0, tail, tail, s, 0);
                 pv.deinit();
                 var dv = try warm.update(0, one, one, s, 0);
                 dv.deinit();
-                try t.expectEqual(grows, KVC.kv_cap_buf_grows);
+                try t.expectEqual(grows, KVC.kvCapBufGrows().*);
             }
         }
     }
@@ -2843,8 +2731,7 @@ test "specTotals: the prompt-lookup rounds of an MTP request count beside its he
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     var g: Generator = undefined;
     g.drafter_on = false;
-    g.dflash = null;
-    g.mtp = MtpHeadRef.of("qwen4", undefined);
+    g.mtp = MtpHeadRef.ofName("qwen4", undefined);
     g.mtp_depth = 3;
     g.mtp_attempted = 0;
     g.mtp_drafted_tokens = 0;
@@ -2860,22 +2747,6 @@ test "specTotals: the prompt-lookup rounds of an MTP request count beside its he
     try testing.expectEqual(spec_stats.Totals{ .rounds = 7, .drafted = 28, .accepted = 18, .plain = 4 }, g.specTotals());
 }
 
-test "specTotals: a DFlash2 request reports the ticks it ran without a draft as plain rounds" {
-    var g: Generator = undefined;
-    var model: DflashModel = undefined;
-    g.drafter_on = false;
-    g.mtp = null;
-    g.dflash = &model;
-    g.native_dflash = .{
-        .enabled = true,
-        .round = .{ .drafted = 24 },
-        .plain = .{ .ticks = 3 },
-    };
-    g.dflash_state = .{ .attempted = 6, .accepted_tokens = 9 };
-    try testing.expectEqual(Generator.SpecMode.dflash, g.specMode());
-    try testing.expectEqual(spec_stats.Totals{ .rounds = 6, .drafted = 24, .accepted = 9, .plain = 3 }, g.specTotals());
-}
-
 test "specTotals: a grouped block-drafter request reports its grouped plain rounds beside the solo ones" {
     var xfm = @import("test_support.zig").testTrunk("deepseek_v41");
     const kind = @import("arch/drafter.zig").Drafter.roundKindOf(&xfm) orelse return error.SkipZigTest;
@@ -2884,7 +2755,6 @@ test "specTotals: a grouped block-drafter request reports its grouped plain roun
     g.xfm = &xfm;
     g.drafter_on = true;
     g.mtp = null;
-    g.dflash = null;
     g.drafter_stats = .{ .rounds = 10, .drafted = 20, .accepted = 15, .plain = 2, .group_plain = 5 };
     try testing.expectEqual(Generator.SpecMode.dspark, g.specMode());
     try testing.expectEqual(spec_stats.Totals{ .rounds = 10, .drafted = 20, .accepted = 15, .plain = 7 }, g.specTotals());
@@ -2954,7 +2824,6 @@ test "drafterSpecMetrics: folds group_plain honestly without double-counting sol
         g.xfm = &xfm;
         g.drafter_on = true;
         g.mtp = null;
-        g.dflash = null;
         g.drafter_stats = .{ .group_plain = 4, .group_plain_ns = 200_000_000 };
         try testing.expectEqual(Generator.SpecMode.dspark, g.specMode());
         g.drafter_stats = .{};

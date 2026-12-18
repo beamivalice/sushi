@@ -3,6 +3,7 @@
 //! bytes, and when the caller knows it the bill the phase was admitted under. A phase begun inside another is the outer
 //! one's.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
@@ -30,36 +31,38 @@ pub const Phase = enum {
     }
 };
 
-var enabled_cache: ?bool = null;
-var depth: u32 = 0;
+const State = struct {
+    enabled_cache: ?bool = null,
+    depth: u32 = 0,
+    in_use_at_begin: usize = 0,
+    held_at_begin: usize = 0,
+};
+pub const state_cell = shared_cell.Shared(State, "transient_peak_state", .{});
 
 pub fn enabled() bool {
-    return io_util.diagEnvOnCached(&enabled_cache, "SUSHI_TRANSIENT_PEAK");
+    return io_util.diagEnvOnCached(&state_cell.get().enabled_cache, "SUSHI_TRANSIENT_PEAK");
 }
 
 pub fn begin() void {
     if (!enabled()) return;
-    depth += 1;
-    if (depth > 1) return;
+    const st = state_cell.get();
+    st.depth += 1;
+    if (st.depth > 1) return;
     mlx.resetTransientPeak();
     mlx.engine.resetPoolPeak(.phase);
     // Both high-waters restart from what is in use (the KV cache, a slot's state): the phase's own bytes are past it.
-    in_use_at_begin = highWater();
-    held_at_begin = mlx.engine.poolHeldPeak(.phase);
+    st.in_use_at_begin = highWater();
+    st.held_at_begin = mlx.engine.poolHeldPeak(.phase);
 }
-
-var in_use_at_begin: usize = 0;
-var held_at_begin: usize = 0;
 
 /// `rows` is the phase's width: tokens of the pass, or patches of an image; `bill` what it was admitted under, if known.
 pub fn end(phase: Phase, rows: usize, bill: ?u64) void {
     if (!enabled()) return;
-    depth -= 1;
-    if (depth > 0) return;
-    var cache: usize = 0;
-    _ = mlx.mlx_get_cache_memory(&cache);
+    const st = state_cell.get();
+    st.depth -= 1;
+    if (st.depth > 0) return;
     var line: [192]u8 = undefined;
-    log.info("{s}", .{formatLine(&line, phase, rows, phaseBytes(), mlx.engine.poolHeldPeak(.phase) -| held_at_begin, cache + mlx.engine.poolFree(), bill)});
+    log.info("{s}", .{formatLine(&line, phase, rows, phaseBytes(), mlx.engine.poolHeldPeak(.phase) -| st.held_at_begin, @intCast(mlx.engine.poolFree()), bill)});
 }
 
 fn highWater() usize {
@@ -67,7 +70,7 @@ fn highWater() usize {
 }
 
 fn phaseBytes() usize {
-    return highWater() -| in_use_at_begin;
+    return highWater() -| state_cell.get().in_use_at_begin;
 }
 
 /// `held`: what the engine's pool grew to hold over the phase, its free buffers included (what Metal counts).
@@ -97,9 +100,10 @@ test "a transient-peak line names the phase, its rows, its peak in use, what the
 
 test "a phase's transient counts what it added past what was in use when it began, not what stayed resident" {
     try mlx.requireGpu();
-    const was = enabled_cache;
-    enabled_cache = true;
-    defer enabled_cache = was;
+    const st = state_cell.get();
+    const was = st.enabled_cache;
+    st.enabled_cache = true;
+    defer st.enabled_cache = was;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const mb: c_int = 1 << 20;
@@ -115,7 +119,7 @@ test "a phase's transient counts what it added past what was in use when it bega
         try mlx.check(mlx.mlx_array_eval(scratch));
     }
     const added = phaseBytes();
-    depth -= 1;
+    st.depth -= 1;
     try std.testing.expect(added >= 16 << 20);
     try std.testing.expect(added < 64 << 20);
 }

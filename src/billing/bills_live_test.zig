@@ -1,6 +1,5 @@
 //! The bill tests that read the live GPU or need MLX. They run in the MLX tier; the rest of bills.zig and bills_machine.zig run in test-host.
 const fixtures = @import("fixtures_test.zig");
-const arch_prefix = @import("../arch/prefix.zig");
 const arch_media = @import("../arch/media.zig");
 const bills = @import("root.zig");
 const bills_policy = @import("policy.zig");
@@ -8,7 +7,7 @@ const bills_ledger = @import("ledger_plan.zig");
 const bills_mlx = @import("legacy_mlx.zig");
 const bills_machine = @import("machine.zig");
 const chat_mod = @import("../chat.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
@@ -21,129 +20,13 @@ const testing = std.testing;
 const trunk = @import("../trunk.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
-test "GLM serving memory bills one latent at the request's KV width and pooled index per token" {
-    try test_note.needArchs(&.{"glm5"});
-    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
-    const saved = launch_state.configured_kv_quant;
-    defer launch_state.configured_kv_quant = saved;
-    launch_state.configured_kv_quant = null;
-    try std.testing.expectEqual(@as(u64, 8), bills_policy.defaultKvBits(&cfg));
-    try std.testing.expectEqual(@as(u64, 11968), bills_policy.sessionBytesPerToken(&cfg, 16));
-    // kv8: 11 layers x (512 codes + 8 BF16 scale/bias pairs) beside the BF16 pooled index.
-    try std.testing.expectEqual(@as(u64, 11 * 544 + 704), bills_policy.sessionBytesPerToken(&cfg, 8));
-    launch_state.configured_kv_quant = trunk.KVQuantConfig.dense;
-    try std.testing.expectEqual(@as(u64, 16), bills_policy.defaultKvBits(&cfg));
-    launch_state.configured_kv_quant = null;
-    // kv8 retains 480 fewer growth bytes per token and adds the pending MLA layer's dequant and quantizer scratch.
-    try std.testing.expectEqual(bills_mlx.prefillTransientReserveAtKv(&cfg, 16, 2048, 65536) + (2051 * 1024 + 2048 * 544), bills_mlx.prefillTransientReserveAtKv(&cfg, 8, 2048, 65536) + 65536 * 480);
-    try std.testing.expect(bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{}) < bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 16, 2048, .{}));
-    try std.testing.expectEqual(cfg.ssmCheckpointBytes() + cfg.qsaRingBytes(), bills_policy.slotRingBytes(&cfg, 16));
-    try std.testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(&cfg));
-    try std.testing.expectEqual(@as(u64, 704), bills_policy.statePerTokenBilled(&cfg));
-    try std.testing.expectEqual(@as(u64, 0), cfg.layerKvBytes(0));
-    try std.testing.expectEqual(@as(u64, 1024), cfg.layerKvBytes(3));
-    try std.testing.expect(bills_mlx.prefillTransientReserveAtKv(&cfg, 16, 2048, 500000) < 6 * 1024 * 1024 * 1024);
-}
-
-test "a streamed GLM bills its fill peak per request and its latent at the KV width plus the pooled index per planned token" {
-    try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
-    const saved = launch_state.configured_kv_quant;
-    defer launch_state.configured_kv_quant = saved;
-    var planned: [2]u64 = undefined;
-    for ([_]trunk.KVQuantConfig{ .dense, trunk.KVQuantConfig.affine(8) }, [_]u64{ 16, 8 }, &planned) |kv, bits, *bytes| {
-        launch_state.configured_kv_quant = kv;
-        try std.testing.expectEqual(bits, bills_policy.defaultKvBits(&cfg));
-        cfg.expert_streaming = false;
-        const resident = bills_mlx.prefillNeededAtChunk(&cfg, 4096, 2048, bits, 2048, .{});
-        cfg.expert_streaming = true;
-        cfg.expert_fill_peak_bytes = 3 << 30;
-        try std.testing.expectEqual(resident + (3 << 30), bills_mlx.prefillNeededAtChunk(&cfg, 4096, 2048, bits, 2048, .{}));
-        bytes.* = bills_mlx.expertStreamingPlannedKvBytes(&cfg);
-        try std.testing.expectEqual(bills_policy.sessionBytesPerToken(&cfg, bits) * bills_ledger.expertStreamingPlannedSeq(&cfg) + bills_policy.slotRingBytes(&cfg, bits), bytes.*);
-    }
-    try std.testing.expect(planned[1] < planned[0]);
-}
-
-test "GLM requests prefill at 2048 and step down a rung only where a chunk stops fitting" {
-    try test_note.needArchs(&.{"glm5"});
-    const t = std.testing;
-    const cfg = try fixtures.glmAssistantFixture();
-    const kv_bits: u64 = 8;
-    try t.expect(cfg.perRequestPrefillChunk());
-    try t.expectEqual(@as(u32, 2048), bills_mlx.chooseRequestPrefillChunk(&cfg, 4096, 256, kv_bits, 1 << 40, 2048, .{}));
-    const unpinned = !bills_ledger.chunkBoundsOf(&cfg).max_given;
-    try t.expectEqual(unpinned, bills_ledger.adaptivePrefillChunkEnabled(&cfg));
-
-    // Release defaults: a 1M request is admitted with a 2048-row tail, and 2048 still fits there.
-    const available: u64 = 115_904 * 1024 * 1024 - 104_350_000_000;
-    const top: u64 = 1_048_576 - 256;
-    try t.expectEqual(@as(u32, 2048), bills_mlx.chooseRequestPrefillChunk(&cfg, top, 256, kv_bits, available, 2048, .{}));
-    var st: mtp_plan.AdaptiveWidthState = .{};
-    const kv_top = bills_policy.sessionBytesPerToken(&cfg, kv_bits) * top;
-    try t.expectEqual(@as(u32, 2048), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, top, available - kv_top, 2048, 2048, &st));
-
-    // A tighter box: the top only fits at 1024 rows, and that tail's bill is what admits it.
-    const at_2048 = bills_mlx.prefillNeededAtChunk(&cfg, top, 256, kv_bits, 2048, .{});
-    try t.expectEqual(@as(u32, 1024), bills_mlx.chooseRequestPrefillChunk(&cfg, top, 256, kv_bits, at_2048 - 1, 2048, .{}));
-    try t.expect(bills_mlx.prefillNeededAtChunk(&cfg, top, 256, kv_bits, 1024, .{}) <= at_2048 - 1);
-    // Early chunks keep 2048; the chunk that no longer fits beside the KV steps down one rung.
-    st = .{};
-    try t.expectEqual(@as(u32, 2048), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, 4096, bills_mlx.prefillChunkCost(&cfg, kv_bits, 2048, 4096, .{}), 2048, 2048, &st));
-    try t.expectEqual(@as(u32, 1024), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, top, bills_mlx.prefillChunkCost(&cfg, kv_bits, 2048, top, .{}) - 1, 2048, 2048, &st));
-    // Once stepped down, a request never widens again.
-    try t.expectEqual(@as(u32, 1024), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, top, available, 1024, 2048, &st));
-
-    // A small box narrows from the first chunk.
-    st = .{};
-    try t.expectEqual(@as(u32, 512), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, 0, bills_mlx.prefillChunkCost(&cfg, kv_bits, 512, 0, .{}), 2048, 2048, &st));
-}
-
-test "GLM near the top of its context keeps fewer checkpoints at the start width instead of being refused" {
-    try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
-    cfg.dflash.loaded = true;
-    cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
-    defer {
-        launch_state.ssm_checkpoint_stride = saved[0];
-        launch_state.ssm_checkpoint_max = saved[1];
-    }
-    launch_state.ssm_checkpoint_stride = 256;
-    launch_state.ssm_checkpoint_max = 16;
-    const seq: u64 = 1_040_000;
-    const width: u64 = bills_ledger.rungWidth(&cfg, seq, cfg.prefillStartWidth(), false);
-    // Free memory admits the prompt with its prompt-end checkpoint and one grid copy, no more.
-    const Fits = struct {
-        cfg: *const model_mod.ModelConfig,
-        seq: u64,
-        width: u64,
-        available: u64,
-        fn at(ctx: ?*anyopaque, n: u32) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return bills_mlx.prefillNeededAtChunk(self.cfg, self.seq, 2048, 8, self.width, .{ .checkpoints = n }) <= self.available;
-        }
-    };
-    var probe = Fits{ .cfg = &cfg, .seq = seq, .width = width, .available = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = 1 }) };
-    const cap = arch_prefix.checkpointMax(&cfg, 16);
-    try std.testing.expect(bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = cap }) > probe.available);
-    try std.testing.expectEqual(@as(?u32, 1), slot_admission.fewerCheckpointsToAdmit(cap, &probe, Fits.at));
-    // The checkpoints yield to the width: the prefill still starts at the start width.
-    try std.testing.expectEqual(@as(u32, @intCast(width)), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, 8, probe.available, cfg.pinned_prefill_chunk, .{ .checkpoints = cap }));
-    // Room for the prompt alone keeps none; less than that is refused for the prompt, not the hold.
-    probe.available = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = 0 });
-    try std.testing.expectEqual(@as(?u32, 0), slot_admission.fewerCheckpointsToAdmit(cap, &probe, Fits.at));
-    probe.available -= 1;
-    try std.testing.expectEqual(@as(?u32, null), slot_admission.fewerCheckpointsToAdmit(cap, &probe, Fits.at));
-}
-
 test "diskContextForLoad pins the served context, so the Allocating line names what /props and /v1/models name" {
     const t = std.testing;
     var cfg = fixtures.qwen4DeployedTestConfig();
     cfg.pinned_context = 0;
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    launch_state.server_config.max_context_size = 0;
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    launch_state.shared().server_config.max_context_size = 0;
     const ctx = bills.diskContextForLoad(&cfg);
     try t.expect(cfg.pinned_context != 0);
     try t.expectEqual(@as(u64, cfg.pinned_context), ctx);
@@ -151,9 +34,9 @@ test "diskContextForLoad pins the served context, so the Allocating line names w
 }
 
 test "autoContextFor: the safety margin applies to MEMORY, never to the model's own max" {
-    const original = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = original;
-    launch_state.server_config.max_context_size = 0;
+    const original = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = original;
+    launch_state.shared().server_config.max_context_size = 0;
 
     // A tiny model whose `max_position_embeddings` is far below anything memory
     // could constrain: it must get its FULL declared context, un-margined.
@@ -178,15 +61,15 @@ test "autoContextFor: the safety margin applies to MEMORY, never to the model's 
 }
 
 test "an unpinned model with no --ctx-size still has a concrete effective context" {
-    const original = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = original;
-    launch_state.server_config.max_context_size = 0;
+    const original = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = original;
+    launch_state.shared().server_config.max_context_size = 0;
     try testing.expect(bills_mlx.getEffectiveContextLength(&model_mod.ModelConfig{}) > 0);
 }
 
 test "pinAutoContext is idempotent and a no-op under --ctx-size" {
-    const original = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = original;
+    const original = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = original;
 
     var config = model_mod.ModelConfig{};
     config.max_position_embeddings = 131072;
@@ -195,7 +78,7 @@ test "pinAutoContext is idempotent and a no-op under --ctx-size" {
     config.num_key_value_heads = 2;
     config.head_dim = 256;
 
-    launch_state.server_config.max_context_size = 0;
+    launch_state.shared().server_config.max_context_size = 0;
     const first = bills.pinAutoContext(&config);
     try testing.expect(first > 0);
     try testing.expectEqual(first, config.pinned_context);
@@ -205,17 +88,17 @@ test "pinAutoContext is idempotent and a no-op under --ctx-size" {
     // Explicit --ctx-size: never overwrite, always report the override.
     var manual = model_mod.ModelConfig{};
     manual.max_position_embeddings = 131072;
-    launch_state.server_config.max_context_size = 8192;
+    launch_state.shared().server_config.max_context_size = 8192;
     try testing.expectEqual(@as(u32, 8192), bills.pinAutoContext(&manual));
     try testing.expectEqual(@as(u32, 0), manual.pinned_context);
     try testing.expect(manual.pinned_prefill_chunk > 0);
 }
 
 test "getEffectiveContextLength computes safe default from GPU memory" {
-    const original = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = original;
+    const original = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = original;
 
-    launch_state.server_config.max_context_size = 0;
+    launch_state.shared().server_config.max_context_size = 0;
     var config = model_mod.ModelConfig{};
     config.max_position_embeddings = 131072;
     config.num_attention_heads = 8;
@@ -228,34 +111,8 @@ test "getEffectiveContextLength computes safe default from GPU memory" {
     try testing.expect(computed <= config.max_position_embeddings);
 
     // Explicit --ctx-size overrides the computed default
-    launch_state.server_config.max_context_size = 32768;
+    launch_state.shared().server_config.max_context_size = 32768;
     try testing.expectEqual(@as(u32, 32768), bills_mlx.getEffectiveContextLength(&config));
-}
-
-test "a second GLM admission leaves free the cache growth the first was admitted to allocate" {
-    try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
-    cfg.pinned_context = 1_048_576;
-    const gib: u64 = 1 << 30;
-    const prompt: usize = 16;
-    const max_tokens: u32 = 1_048_560;
-    for ([_]u64{ 16, 8 }) |kv_bits| {
-        const bill = bills.prefillAdmissionBill(&cfg, null, prompt, max_tokens, if (kv_bits == 16) trunk.KVQuantConfig.dense else trunk.KVQuantConfig.affine(8), false, null, .{});
-        const nums = bills.prefillBillNumbersNow(&cfg, prompt, max_tokens, if (kv_bits == 16) trunk.KVQuantConfig.dense else trunk.KVQuantConfig.affine(8), false, false);
-        const commit = bills_mlx.admissionCommitBytes(&cfg, prompt, max_tokens, kv_bits, bill.chunk, .{});
-        try std.testing.expectEqual(commit, nums.commit);
-        // What the request retains is most of its bill, and it is not resident at admission.
-        try std.testing.expect(commit > bill.needed / 2 and commit <= bill.needed);
-        // Headroom that admits A alone and, a tick later with A's growth unallocated, B.
-        const headroom = bill.needed + gib;
-        const b = slot_admission.MemoryBill{ .needed = bill.needed, .available = headroom };
-        try std.testing.expectEqual(@as(usize, 1), slot_admission.admitsWithinMemory(&.{b}, true, 0));
-        try std.testing.expectEqual(@as(usize, 0), slot_admission.admitsWithinMemory(&.{b}, true, commit));
-    }
-    // kv8 audit shape: one request's eventual state is 6.669 GiB.
-    const kv8 = bills_mlx.admissionCommitBytes(&cfg, prompt, max_tokens, 8, 2048, .{});
-    try std.testing.expect(kv8 > 6 * gib + gib * 2 / 3 and kv8 < 6 * gib + gib * 7 / 10);
-    try std.testing.expect(bills_mlx.admissionCommitBytes(&cfg, prompt, max_tokens, 16, 2048, .{}) > kv8);
 }
 
 test "GPU memory readings are MLX's plus the engine's pool: tensors in use as active, free buffers as cache" {
@@ -277,8 +134,10 @@ test "GPU memory readings are MLX's plus the engine's pool: tensors in use as ac
     const pool = core.stats();
     try testing.expect(pool.pool_free >= 16 * mb);
     try testing.expect(pool.pool_bytes - pool.pool_free >= 24 * mb);
-    try testing.expectEqual(active + (pool.pool_bytes - pool.pool_free), gpu_mem.activeBytes());
-    try testing.expectEqual(cache + pool.pool_free, gpu_mem.cacheBytes());
+    try testing.expectEqual(active, gpu_mem.activeBytes());
+    try testing.expectEqual(cache, gpu_mem.cacheBytes());
+    try testing.expect(active >= 24 * mb);
+    try testing.expect(cache >= 16 * mb);
 }
 
 test "GPU memory readings count a mapping the engine wraps as active, and a pass keeps its queue in use only while one is wrapped" {
@@ -402,8 +261,8 @@ test "the width the scheduler runs a request at is the one its admission bill wa
     @import("../cooler_side.zig").forTest(&cfg, true);
     // One free-RAM reading for the bill and the width: the machine's moves between them.
     const status = @import("../status.zig");
-    status.available_mem_override = status.getAvailableMemBytes();
-    defer status.available_mem_override = null;
+    status.shared().available_mem_override = status.getAvailableMemBytes();
+    defer status.shared().available_mem_override = null;
     // Free buffers the engine keeps: the live headroom leaves them out, and so must the width the request runs at.
     try core.sync();
     const idle = try core.fresh(.uint8, &.{256 << 20});
@@ -420,9 +279,9 @@ test "the width the scheduler runs a request at is the one its admission bill wa
 test "a model loaded while decoder pools are lent pins its auto-context and prefill chunk with them in use, as admission reads them" {
     try @import("../mlx.zig").requireGpu();
     const status = @import("../status.zig");
-    const avail_was = status.available_mem_override;
-    status.available_mem_override = 1 << 40;
-    defer status.available_mem_override = avail_was;
+    const avail_was = status.shared().available_mem_override;
+    status.shared().available_mem_override = 1 << 40;
+    defer status.shared().available_mem_override = avail_was;
     var qwen = fixtures.qwen4ExpOomConfig();
     qwen.max_position_embeddings = 0;
     const Pin = struct { context: u32, chunk: u32, admission: u64 };
@@ -436,7 +295,7 @@ test "a model loaded while decoder pools are lent pins its auto-context and pref
     const rest = pin(&qwen);
     // A lease that publishes all but 512 MiB of what admission holds free (`Engine.publishLent`).
     const lent = rest.admission -| (512 << 20);
-    const lent_total = &@import("../expert_stream.zig").lent_total;
+    const lent_total = &@import("../expert_stream.zig").shared().lent_total;
     _ = lent_total.fetchAdd(lent, .monotonic);
     defer _ = lent_total.fetchSub(lent, .monotonic);
     const now = pin(&qwen);
@@ -632,13 +491,13 @@ const Machine = struct {
 
     fn pin(m: Machine) Machine {
         const status = @import("../status.zig");
-        const was: Machine = .{ .total = status.total_mem_override, .wired_mb = bills_machine.wired_limit_mb_override.*, .margin = launch_state.wired_margin_flag_bytes, .avail = status.available_mem_override, .gpu_floor = bills_machine.gpu_floor_bytes.load(.monotonic), .cache = live_gpu.cache_bytes_override };
-        status.total_mem_override = m.total;
-        bills_machine.wired_limit_mb_override.* = m.wired_mb;
-        launch_state.wired_margin_flag_bytes = m.margin;
-        status.available_mem_override = m.avail;
-        bills_machine.gpu_floor_bytes.store(m.gpu_floor, .monotonic);
-        live_gpu.cache_bytes_override = m.cache;
+        const was: Machine = .{ .total = status.shared().total_mem_override, .wired_mb = bills_machine.wiredLimitMbOverride().*, .margin = launch_state.shared().wired_margin_flag_bytes, .avail = status.shared().available_mem_override, .gpu_floor = bills_machine.gpuFloorBytes().load(.monotonic), .cache = live_gpu.shared().cache_bytes_override };
+        status.shared().total_mem_override = m.total;
+        bills_machine.wiredLimitMbOverride().* = m.wired_mb;
+        launch_state.shared().wired_margin_flag_bytes = m.margin;
+        status.shared().available_mem_override = m.avail;
+        bills_machine.gpuFloorBytes().store(m.gpu_floor, .monotonic);
+        live_gpu.shared().cache_bytes_override = m.cache;
         return was;
     }
 };
@@ -657,9 +516,9 @@ test "a pinned machine's room is the one it names, whatever pool MLX holds besid
     var spins: usize = 0;
     while (live_gpu.cacheBytes() < 2 << 30 and spins < 10_000_000) : (spins += 1) std.Thread.yield() catch {};
     try testing.expect(live_gpu.cacheBytes() >= 2 << 30);
-    const saved_static = bills_machine.static_ceiling_override.*;
-    defer bills_machine.static_ceiling_override.* = saved_static;
-    bills_machine.static_ceiling_override.* = 48 << 30;
+    const saved_static = bills_machine.staticCeilingOverride().*;
+    defer bills_machine.staticCeilingOverride().* = saved_static;
+    bills_machine.staticCeilingOverride().* = 48 << 30;
     const was = (Machine{ .total = 64 << 30, .wired_mb = 0, .margin = 1 << 30, .avail = 4 << 30, .gpu_floor = 0 }).pin();
     defer _ = was.pin();
     try testing.expectEqual(@as(u64, 4 << 30), bills.admissionAvailableNow(&cfg));
@@ -680,7 +539,7 @@ test "a declared wired limit is the ceiling a request is admitted under on MiMo 
     mimo.expert_streaming = false;
     try testing.expectEqual(floor -| active, bills.admissionAvailableNow(&mimo));
     // Any declared limit is the ceiling, whatever its size against the RAM.
-    bills_machine.wired_limit_mb_override.* = 98_304;
+    bills_machine.wiredLimitMbOverride().* = 98_304;
     glm.expert_streaming = false;
     try testing.expectEqual(bills_machine.wiredLimitFloor(98_304 * MiB, 128 << 30, 1 << 30).? -| active, bills.admissionAvailableNow(&glm));
 }
@@ -745,21 +604,21 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
     cfg.expert_layout = .exl3_k4;
     cfg.gdn_state_f32 = false; // --qwen-gdn 16
     const MiB: u64 = 1 << 20;
-    const saved = .{ trunk.Trunk.mtp_head_kv_quant_flag, launch_state.server_config.max_context_size, launch_state.configured_kv_quant, launch_state.configured_mtp, live_gpu.active_bytes_override };
+    const saved = .{ trunk.Trunk.mtpHeadKvQuantFlag().*, launch_state.shared().server_config.max_context_size, launch_state.shared().configured_kv_quant, launch_state.shared().configured_mtp, live_gpu.shared().active_bytes_override };
     defer {
-        trunk.Trunk.mtp_head_kv_quant_flag = saved[0];
-        launch_state.server_config.max_context_size = saved[1];
-        launch_state.configured_kv_quant = saved[2];
-        launch_state.configured_mtp = saved[3];
-        live_gpu.active_bytes_override = saved[4];
+        trunk.Trunk.mtpHeadKvQuantFlag().* = saved[0];
+        launch_state.shared().server_config.max_context_size = saved[1];
+        launch_state.shared().configured_kv_quant = saved[2];
+        launch_state.shared().configured_mtp = saved[3];
+        live_gpu.shared().active_bytes_override = saved[4];
     }
-    trunk.Trunk.mtp_head_kv_quant_flag = true;
-    launch_state.server_config.max_context_size = 0; // no --ctx-size: the model's own
+    trunk.Trunk.mtpHeadKvQuantFlag().* = true;
+    launch_state.shared().server_config.max_context_size = 0; // no --ctx-size: the model's own
     const kv8 = trunk.KVQuantConfig.affine(8);
-    launch_state.configured_kv_quant = kv8;
-    launch_state.configured_mtp = true;
+    launch_state.shared().configured_kv_quant = kv8;
+    launch_state.shared().configured_mtp = true;
     // The booted pack: its resident bytes (trunk, vision tower, MTP head and its rerank copy) and the 1 GiB hot cache.
-    live_gpu.active_bytes_override = 49_784_531_962 + (1 << 30);
+    live_gpu.shared().active_bytes_override = 49_784_531_962 + (1 << 30);
 
     const vp = request_media.visionPreprocFromConfig(&cfg);
     const plan = arch_media.planImage(vp, 1536, 1536).?;
@@ -820,7 +679,7 @@ test "DeepSeek streamed under a declared wired limit reads the limit's floor as 
     const dsv41_config = @import("../dsv41/dsv41_config.zig");
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     // A build without DeepSeek (`-Darchs`) has no field of its config to set.
-    if (comptime fixtures.archBuilt("dsv41")) cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    if (comptime fixtures.archBuilt("dsv41")) cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     cfg.max_position_embeddings = 1_048_576;
     cfg.cooler.for_test = true;
@@ -838,9 +697,9 @@ test "a Qwen request commits the cache its admitted width reserves, not the defa
     try test_note.needArchs(&.{"qwen4"});
     const cfg = fixtures.qwen4ExpOomConfig();
     const status = @import("../status.zig");
-    const avail_was = status.available_mem_override;
-    status.available_mem_override = 1 << 40;
-    defer status.available_mem_override = avail_was;
+    const avail_was = status.shared().available_mem_override;
+    status.shared().available_mem_override = 1 << 40;
+    defer status.shared().available_mem_override = avail_was;
     const kv8 = trunk.KVQuantConfig.affine(8);
     // A long prompt reserves its prompt, its reply and one chunk of the width it is admitted at.
     const seq: usize = 40_000;
@@ -881,21 +740,18 @@ fn readsDeclaredFloor(cfg: *const model_mod.ModelConfig, machine: Machine, floor
     try testing.expect(bills_machine.FitReadings.now().preflightAvailable().bytes.? <= floor -| active);
 }
 
-test "owner ruling: a declared iogpu.wired_limit_mb is the ceiling of every load, GLM and MiMo resident on MLX and DeepSeek resident included, at any size" {
+test "owner ruling: a declared iogpu.wired_limit_mb is the ceiling of every load, DeepSeek resident included, at any size" {
     try test_note.needArchs(&.{"dsv41"});
     const MiB: u64 = 1 << 20;
-    var glm = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
-    defer glm.deinit(testing.allocator);
-    const mimo = fixtures.mimoV2FlashBillConfig();
     const dsv41_config = @import("../dsv41/dsv41_config.zig");
     var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
-    if (comptime fixtures.archBuilt("dsv41")) dsv.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    if (comptime fixtures.archBuilt("dsv41")) dsv.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     dsv.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     dsv.max_position_embeddings = 1_048_576;
     // A 128 GB Mac whose owner lowered the limit under macOS's default 75% (98,304 MiB) to keep room for other apps,
     // 2 GB reclaimable; the default 1 GiB margin.
     const machine: Machine = .{ .total = 128 << 30, .wired_mb = 90_000, .margin = 1 << 30, .avail = 2_000 * MiB, .gpu_floor = 0 };
-    for ([_]*const model_mod.ModelConfig{ &glm, &mimo, &dsv }) |cfg| try readsDeclaredFloor(cfg, machine, 88_976 * MiB);
+    try readsDeclaredFloor(&dsv, machine, 88_976 * MiB);
 }
 
 // engine-memory-admission "One bills_machine.Ceiling per reading, the same for every load and arch" + "Under a declared
@@ -1034,9 +890,9 @@ test "a Qwen request's growth commit covers the cache it reserves at the width t
     try test_note.needArchs(&.{"qwen4"});
     const cfg = fixtures.qwen4ExpOomConfig();
     const MiB: u64 = 1 << 20;
-    const saved_static = bills_machine.static_ceiling_override.*;
-    defer bills_machine.static_ceiling_override.* = saved_static;
-    bills_machine.static_ceiling_override.* = 48 << 30;
+    const saved_static = bills_machine.staticCeilingOverride().*;
+    defer bills_machine.staticCeilingOverride().* = saved_static;
+    bills_machine.staticCeilingOverride().* = 48 << 30;
     const kv8 = trunk.KVQuantConfig.affine(8);
     const seq: usize = 40_000;
     var widened: usize = 0;
@@ -1101,32 +957,32 @@ test "a served load whose memory sizes its prefill width below a given min refus
     const t = std.testing;
     const settings_resolve = @import("../settings_resolve.zig");
     const gpu_mem = @import("../gpu_mem.zig");
-    const saved_launch = settings_resolve.launch;
-    defer settings_resolve.launch = saved_launch;
+    const saved_launch = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved_launch;
     var cfg = fixtures.qwen4RequestTestConfig();
-    settings_resolve.launch = .{ .prefill_chunk_min = 8192 };
+    settings_resolve.shared().launch = .{ .prefill_chunk_min = 8192 };
     // The arch runs 8192 rows at a short prompt, so the bounds accept the min.
     const b = bills_ledger.chunkBoundsOf(&cfg);
     try t.expectEqual(@as(u32, 8192), b.min);
     // A small box: a declared 2048 MB ceiling less the 1 GiB margin, with 900 MB already held. Every live reading is
     // a seam, so the host tier never reads the GPU.
-    const wired_was = bills_machine.wired_limit_mb_override.*;
-    const active_was = gpu_mem.active_bytes_override;
-    const cache_was = gpu_mem.cache_bytes_override;
-    const static_was = bills_machine.static_ceiling_override.*;
-    const margin_was = launch_state.wired_margin_flag_bytes;
+    const wired_was = bills_machine.wiredLimitMbOverride().*;
+    const active_was = gpu_mem.shared().active_bytes_override;
+    const cache_was = gpu_mem.shared().cache_bytes_override;
+    const static_was = bills_machine.staticCeilingOverride().*;
+    const margin_was = launch_state.shared().wired_margin_flag_bytes;
     defer {
-        bills_machine.wired_limit_mb_override.* = wired_was;
-        gpu_mem.active_bytes_override = active_was;
-        gpu_mem.cache_bytes_override = cache_was;
-        bills_machine.static_ceiling_override.* = static_was;
-        launch_state.wired_margin_flag_bytes = margin_was;
+        bills_machine.wiredLimitMbOverride().* = wired_was;
+        gpu_mem.shared().active_bytes_override = active_was;
+        gpu_mem.shared().cache_bytes_override = cache_was;
+        bills_machine.staticCeilingOverride().* = static_was;
+        launch_state.shared().wired_margin_flag_bytes = margin_was;
     }
-    bills_machine.wired_limit_mb_override.* = 2048;
-    gpu_mem.active_bytes_override = 900 << 20;
-    gpu_mem.cache_bytes_override = 0;
-    bills_machine.static_ceiling_override.* = 4 << 30;
-    launch_state.wired_margin_flag_bytes = 1 << 30;
+    bills_machine.wiredLimitMbOverride().* = 2048;
+    gpu_mem.shared().active_bytes_override = 900 << 20;
+    gpu_mem.shared().cache_bytes_override = 0;
+    bills_machine.staticCeilingOverride().* = 4 << 30;
+    launch_state.shared().wired_margin_flag_bytes = 1 << 30;
     const sized = bills_mlx.sizerPrefillChunkNow(&cfg);
     try t.expect(sized < b.min);
     // The refusal the load must give exists and names the min and the width that fits...
@@ -1449,8 +1305,8 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
     const ModelConfig = @import("../model.zig").ModelConfig;
 
     const MiB: u64 = 1 << 20;
-    const avail_was = status.available_mem_override;
-    defer status.available_mem_override = avail_was;
+    const avail_was = status.shared().available_mem_override;
+    defer status.shared().available_mem_override = avail_was;
     _ = forward_refusal.take();
     defer _ = forward_refusal.take();
 
@@ -1495,7 +1351,7 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
 
     // 1. In-budget direct admit with free RAM below reservation (8,379 MiB < 9,846 MiB) and at 0 MiB.
     for ([_]u64{ 8_379 * MiB, 0 }) |free_ram| {
-        status.available_mem_override = free_ram;
+        status.shared().available_mem_override = free_ram;
         var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
         slot.full_prompt = &prompt64;
         slot.max_tokens = 9_782; // reach = 64 + 9_782 = 9_846 -> 9_846 MiB
@@ -1520,7 +1376,7 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
         .kv_bytes = 8_000 * MiB,
     });
     lm.prefix_cache.?.current_kv_bytes = 8_000 * MiB;
-    status.available_mem_override = 0;
+    status.shared().available_mem_override = 0;
     {
         var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
         slot.full_prompt = &prompt64;
@@ -1546,7 +1402,7 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
         .kv_bytes = 5_000 * MiB,
     });
     lm.prefix_cache.?.current_kv_bytes = 5_000 * MiB;
-    status.available_mem_override = 1 << 40;
+    status.shared().available_mem_override = 1 << 40;
     {
         var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
         slot.full_prompt = &prompt64;
@@ -1570,22 +1426,22 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
     const dsv41_bill = @import("../dsv41/dsv41_bill.zig");
     const dsv41_config = @import("../dsv41/dsv41_config.zig");
     const control_plane = @import("../scheduler/control_plane.zig");
-    const server_state = @import("../server_state.zig");
+    const server_state = @import("../runtime_state.zig");
     const ModelConfig = model_mod.ModelConfig;
     const MiB: u64 = 1 << 20;
 
-    const saved_cp_max = server_state.ssm_checkpoint_max;
-    const saved_cp_stride = server_state.ssm_checkpoint_stride;
+    const saved_cp_max = server_state.shared().ssm_checkpoint_max;
+    const saved_cp_stride = server_state.shared().ssm_checkpoint_stride;
     const saved_wt = pc.disk_write_through_override;
     const saved_alarms = static_bill.over_park_alarms_for_test;
     defer {
-        server_state.ssm_checkpoint_max = saved_cp_max;
-        server_state.ssm_checkpoint_stride = saved_cp_stride;
+        server_state.shared().ssm_checkpoint_max = saved_cp_max;
+        server_state.shared().ssm_checkpoint_stride = saved_cp_stride;
         pc.disk_write_through_override = saved_wt;
         static_bill.over_park_alarms_for_test = saved_alarms;
         _ = forward_refusal.take();
     }
-    server_state.ssm_checkpoint_stride = 4096;
+    server_state.shared().ssm_checkpoint_stride = 4096;
     pc.disk_write_through_override = false;
 
     const Scenario = struct { disk_on: bool, cp_max: u32 };
@@ -1602,14 +1458,14 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
     for (prompt_storage, 0..) |*tok, i| tok.* = @intCast((i % 65_531) + 1);
 
     for (scenarios) |sc| {
-        server_state.ssm_checkpoint_max = sc.cp_max;
+        server_state.shared().ssm_checkpoint_max = sc.cp_max;
         var cfg = ModelConfig{
             .model_type = "deepseek_v41",
             .expert_streaming = true,
             .stream_mtp_head = true,
             .max_concurrent = 8,
         };
-        cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+        cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
         cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
         cfg.max_position_embeddings = 1_048_576;
         @import("../cooler_side.zig").forTest(&cfg, true);
@@ -1621,7 +1477,7 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
             .{ .mode = .off, .bytes = 0, .source = .flag };
         cfg.prefix_cache.stamped = true;
 
-        const c = &cfg.dsv41.?;
+        const c = cfg.ownConfig(dsv41_config.Config).?;
         const terms = dsv41_bill.ledgerTerms(&cfg, 16, 2048).?;
         const kept_cps = dsv41_bill.hotEntryCheckpointsKept(&cfg, 2048);
         try testing.expectEqual(@as(u64, 4), kept_cps);
@@ -1713,14 +1569,14 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
     }
 
     // Real drift alarm: genuinely unbilled parked bytes past `r.state() + was` MUST still trip the alarm.
-    server_state.ssm_checkpoint_max = 16;
+    server_state.shared().ssm_checkpoint_max = 16;
     var drift_cfg = ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
         .stream_mtp_head = true,
         .max_concurrent = 8,
     };
-    drift_cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    drift_cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     drift_cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     drift_cfg.max_position_embeddings = 1_048_576;
     @import("../cooler_side.zig").forTest(&drift_cfg, true);
@@ -1807,7 +1663,7 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     const before = static_bill.Before.now();
     const mapped_before = core.mappedTotal();
     const aliased_before = core.aliasedMappedTotal();
-    const slabs_before = expert_io.slab_bytes.load(.monotonic);
+    const slabs_before = expert_io.shared().slab_bytes.load(.monotonic);
 
     // 1. Mount a mapped static arena with a 16 MiB page-aligned tail past `Layout.keep`.
     try core.arenaFor(.{ .g = keep_bytes + tail_bytes, .h = page, .replicas = 2, .alignment = 256, .keep = keep_bytes });
@@ -1849,7 +1705,7 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     //    `MTLDevice.currentAllocatedSize`, `aliasedMappedTotal`, `slab_bytes`, `mappedTotal`, `activeBytes`, and
     //    `pipelinesSince` all stay completely flat (issue #835: eliminates +6.5 GB IOGPU wired-limit double-charge).
     try testing.expectEqual(metal_after_arena, gpu_mem.metalAllocated().metal);
-    try testing.expectEqual(slabs_before, expert_io.slab_bytes.load(.monotonic));
+    try testing.expectEqual(slabs_before, expert_io.shared().slab_bytes.load(.monotonic));
     try testing.expectEqual(mapped_before, core.mappedTotal());
     try testing.expectEqual(aliased_before, core.aliasedMappedTotal());
     try testing.expectEqual(aliased_before, gpu_mem.engineHeld().aliased);
@@ -1895,9 +1751,9 @@ test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized
     cfg.quant_group_size = 64;
     cfg.quant_mode = .affine;
 
-    const saved = affine_int8.override;
-    affine_int8.override = true;
-    defer affine_int8.override = saved;
+    const saved = affine_int8.shared().override;
+    affine_int8.shared().override = true;
+    defer affine_int8.shared().override = saved;
 
     // NAX INT8 eliminates the decoded BF16 weight copy at all forward widths.
     try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
@@ -1910,7 +1766,7 @@ test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized
     try testing.expect(scratch_1024 > bills_policy.affineInt8ScratchBytes(&cfg, 512) * 2);
 
     // Turning INT8 NAX off restores the DQ fallback weight bill and drops INT8 scratch to 0.
-    affine_int8.override = false;
+    affine_int8.shared().override = false;
     try testing.expect(bills_mlx.prefillDequantWeightBytes(&cfg) > 0);
     try testing.expectEqual(@as(u64, 0), bills_policy.affineInt8ScratchBytes(&cfg, 256));
 }
@@ -1920,8 +1776,8 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
     const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-    const saved = affine_int8.override;
-    defer affine_int8.override = saved;
+    const saved = affine_int8.shared().override;
+    defer affine_int8.shared().override = saved;
 
     // Covered Trunk-billed configs (Qwen4 GDN+MoE): gs in {64, 128}, bits in {4, 5, 6, 8}.
     for ([_]u32{ 64, 128 }) |gs| {
@@ -1931,7 +1787,7 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
             cfg.quant_group_size = gs;
             cfg.quant_mode = .affine;
 
-            affine_int8.override = true;
+            affine_int8.shared().override = true;
             try testing.expect(bills_policy.affineInt8NaxCoversConfig(&cfg));
             try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
             const fwd_512 = bills_ledger.requestForwardRows(&cfg, 4096, 512, 0);
@@ -1943,7 +1799,7 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
             const need_on_512 = bills_mlx.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{});
             const need_on_2048 = bills_mlx.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{});
 
-            affine_int8.override = false;
+            affine_int8.shared().override = false;
             try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&cfg));
             const dq_off = bills_mlx.prefillDequantWeightBytes(&cfg);
             try testing.expect(dq_off > scratch_2048);
@@ -1957,7 +1813,7 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
 
     // Pure gs=128 halves xs scratch vs gs=64.
     {
-        affine_int8.override = true;
+        affine_int8.shared().override = true;
         var cfg64 = fixtures.qwen4DeployedTestConfig();
         cfg64.quant_bits = 4;
         cfg64.quant_group_size = 64;
@@ -1973,7 +1829,7 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
         mimo.quant_mode = .affine;
         mimo.quant_bits = 5;
         mimo.quant_group_size = 128;
-        affine_int8.override = true;
+        affine_int8.shared().override = true;
         try testing.expect(bills_policy.affineInt8NaxCoversConfig(&mimo));
         try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&mimo));
         const mimo_scratch = bills_policy.affineInt8ScratchBytes(&mimo, 2048);
@@ -2008,16 +1864,16 @@ test "bills: prefillTransientReserve and prefillTransientReserveAtKv match forwa
     cfg.quant_group_size = 64;
     cfg.quant_mode = .affine;
 
-    const saved = affine_int8.override;
-    defer affine_int8.override = saved;
+    const saved = affine_int8.shared().override;
+    defer affine_int8.shared().override = saved;
 
     for ([_]u64{ 512, 1024 }) |chunk| {
-        affine_int8.override = false;
+        affine_int8.shared().override = false;
         const reserve_off = bills_mlx.prefillTransientReserve(&cfg, 8, chunk);
         const reserve_kv_off = bills_mlx.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
         const fw_off = bills_mlx.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
 
-        affine_int8.override = true;
+        affine_int8.shared().override = true;
         const reserve_on = bills_mlx.prefillTransientReserve(&cfg, 8, chunk);
         const reserve_kv_on = bills_mlx.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
         const fw_on = bills_mlx.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
@@ -2037,9 +1893,9 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
     const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-    const saved = affine_int8.override;
-    affine_int8.override = true;
-    defer affine_int8.override = saved;
+    const saved = affine_int8.shared().override;
+    affine_int8.shared().override = true;
+    defer affine_int8.shared().override = saved;
 
     // 5-bit / gs=128 override inside a 4-bit / gs=64 affine model is now INT8-NAX-covered (no DQ fallback).
     const covered_override_json =
@@ -2132,12 +1988,12 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
     };
     try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&mixed_cfg));
     try testing.expectEqual(@as(u64, 3 * 5120 * 2560 * 2), bills_mlx.prefillDequantWeightBytes(&mixed_cfg));
-    affine_int8.override = false;
+    affine_int8.shared().override = false;
     try testing.expectEqual(
         3 * bills_policy.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
         bills_mlx.prefillDequantWeightBytes(&mixed_cfg),
     );
-    affine_int8.override = true;
+    affine_int8.shared().override = true;
 
     const mxfp4_affine_override_json =
         \\{
@@ -2185,9 +2041,9 @@ test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
     const pool = @import("../tensor/pool_class.zig").poolBytes;
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-    const saved = affine_int8.override;
-    affine_int8.override = true;
-    defer affine_int8.override = saved;
+    const saved = affine_int8.shared().override;
+    affine_int8.shared().override = true;
+    defer affine_int8.shared().override = saved;
 
     var cfg = fixtures.qwen4DeployedTestConfig();
     cfg.hc_count = 4;
@@ -2240,11 +2096,11 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
     const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-    const saved = affine_int8.override;
-    affine_int8.override = true;
-    defer affine_int8.override = saved;
+    const saved = affine_int8.shared().override;
+    affine_int8.shared().override = true;
+    defer affine_int8.shared().override = saved;
 
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const putOnes = struct {

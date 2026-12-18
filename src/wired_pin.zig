@@ -5,6 +5,7 @@
 //! Strictly acyclic Tier-0 host leaf (imports only `std` and `builtin`).
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("shared_cell.zig");
 
 const can_mlock = builtin.os.tag == .macos;
 
@@ -42,10 +43,13 @@ pub const Snapshot = struct {
     supported: bool,
 };
 
-var mode_raw: std.atomic.Value(u8) = .init(@intFromEnum(Mode.auto));
-var pinned_bytes_atomic: std.atomic.Value(u64) = .init(0);
-var unpinned_bytes_atomic: std.atomic.Value(u64) = .init(0);
-var last_errno_atomic: std.atomic.Value(i32) = .init(0);
+const PinGlobals = struct {
+    mode_raw: std.atomic.Value(u8) = .init(@intFromEnum(Mode.auto)),
+    pinned_bytes_atomic: std.atomic.Value(u64) = .init(0),
+    unpinned_bytes_atomic: std.atomic.Value(u64) = .init(0),
+    last_errno_atomic: std.atomic.Value(i32) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(PinGlobals, "wired_pin_state", .{});
 
 /// TEST-ONLY hooks to simulate `mlock`/`munlock` outcomes (e.g. `EAGAIN` / `ENOMEM`) deterministically.
 pub const LockFn = *const fn (ptr: [*]const u8, len: usize) i32;
@@ -79,11 +83,11 @@ pub fn errnoLabel(code: i32) []const u8 {
 }
 
 pub fn setMode(m: Mode) void {
-    mode_raw.store(@intFromEnum(m), .release);
+    state_cell.get().mode_raw.store(@intFromEnum(m), .release);
 }
 
 pub fn getMode() Mode {
-    return @enumFromInt(mode_raw.load(.acquire));
+    return @enumFromInt(state_cell.get().mode_raw.load(.acquire));
 }
 
 pub fn supported() bool {
@@ -91,15 +95,15 @@ pub fn supported() bool {
 }
 
 pub fn pinnedBytes() u64 {
-    return pinned_bytes_atomic.load(.acquire);
+    return state_cell.get().pinned_bytes_atomic.load(.acquire);
 }
 
 pub fn unpinnedBytes() u64 {
-    return unpinned_bytes_atomic.load(.acquire);
+    return state_cell.get().unpinned_bytes_atomic.load(.acquire);
 }
 
 pub fn lastErrno() i32 {
-    return last_errno_atomic.load(.acquire);
+    return state_cell.get().last_errno_atomic.load(.acquire);
 }
 
 pub fn snapshot() Snapshot {
@@ -142,23 +146,24 @@ fn doUnlock(ptr: [*]const u8, len: usize) void {
 /// or refuse (`on`).
 pub fn pin(ptr: [*]const u8, len: usize) PinState {
     if (len == 0) return .none;
+    const st = state_cell.get();
     const mode = getMode();
     switch (mode) {
         .off => return .none,
         .auto => if (!hasActiveBackend()) return .none,
         .on => if (!hasActiveBackend()) {
-            _ = unpinned_bytes_atomic.fetchAdd(len, .acq_rel);
-            last_errno_atomic.store(@intCast(@intFromEnum(std.c.E.NOSYS)), .release);
+            _ = st.unpinned_bytes_atomic.fetchAdd(len, .acq_rel);
+            st.last_errno_atomic.store(@intCast(@intFromEnum(std.c.E.NOSYS)), .release);
             return .failed;
         },
     }
     const err = doLock(ptr, len);
     if (err == 0) {
-        _ = pinned_bytes_atomic.fetchAdd(len, .acq_rel);
+        _ = st.pinned_bytes_atomic.fetchAdd(len, .acq_rel);
         return .pinned;
     }
-    _ = unpinned_bytes_atomic.fetchAdd(len, .acq_rel);
-    last_errno_atomic.store(err, .release);
+    _ = st.unpinned_bytes_atomic.fetchAdd(len, .acq_rel);
+    st.last_errno_atomic.store(err, .release);
     return .failed;
 }
 
@@ -171,21 +176,22 @@ pub fn retryPin(ptr: [*]const u8, len: usize, state: *PinState) bool {
         state.* = .none;
         return true;
     }
+    const st = state_cell.get();
     const mode = getMode();
     if (mode == .off or (mode == .auto and !hasActiveBackend())) {
-        _ = unpinned_bytes_atomic.fetchSub(len, .acq_rel);
+        _ = st.unpinned_bytes_atomic.fetchSub(len, .acq_rel);
         state.* = .none;
         return true;
     }
     if (!hasActiveBackend()) return false;
     const err = doLock(ptr, len);
     if (err == 0) {
-        _ = unpinned_bytes_atomic.fetchSub(len, .acq_rel);
-        _ = pinned_bytes_atomic.fetchAdd(len, .acq_rel);
+        _ = st.unpinned_bytes_atomic.fetchSub(len, .acq_rel);
+        _ = st.pinned_bytes_atomic.fetchAdd(len, .acq_rel);
         state.* = .pinned;
         return true;
     }
-    last_errno_atomic.store(err, .release);
+    st.last_errno_atomic.store(err, .release);
     return false;
 }
 
@@ -195,14 +201,15 @@ pub fn unpin(ptr: [*]const u8, len: usize, state: *PinState) void {
     const prev = state.*;
     state.* = .none;
     if (len == 0) return;
+    const st = state_cell.get();
     switch (prev) {
         .none => {},
         .pinned => {
             doUnlock(ptr, len);
-            _ = pinned_bytes_atomic.fetchSub(len, .acq_rel);
+            _ = st.pinned_bytes_atomic.fetchSub(len, .acq_rel);
         },
         .failed => {
-            _ = unpinned_bytes_atomic.fetchSub(len, .acq_rel);
+            _ = st.unpinned_bytes_atomic.fetchSub(len, .acq_rel);
         },
     }
 }

@@ -512,15 +512,15 @@ test "dsv41 topk: the picks do not depend on the threadgroup width" {
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
     try probeTopk(sc.s);
-    const widest = sel.topk_tg;
-    defer sel.topk_tg = widest;
+    const widest = sel.shared().topk_tg;
+    defer sel.shared().topk_tg = widest;
     const k = 100;
     const x = try randn(&sc, &.{ 3, 5000 }, .float32, 52, 1.0);
     const want = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
     defer testing.allocator.free(want);
     for ([_]usize{ 32, 64, 128, 256, 512, 1024 }) |w| {
         if (w > widest) continue;
-        sel.topk_tg = w;
+        sel.shared().topk_tg = w;
         try testing.expectEqualSlices(i32, want, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
         try testing.expectEqualSlices(i32, want, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 4)));
     }
@@ -1566,7 +1566,7 @@ test "dsv41 index scores: the integer matrix kernel gives the bits the scalar ke
     for ([_]u8{ 2, 8, 14, 20 }) |layer| for ([_]usize{ 4096, 32768, 131072, 262144, 524288 }) |pos| {
         const path = try std.fmt.allocPrint(testing.allocator, "{s}/L{d}-pos{d}.safetensors", .{ dir, layer, pos });
         defer testing.allocator.free(path);
-        const cpu = mlx.mlx_default_cpu_stream_new();
+        const cpu = mlx.engine.stream();
         defer _ = mlx.mlx_stream_free(cpu);
         var loaded = try safetensors.loadFile(testing.allocator, testing.io, path, cpu);
         defer loaded.deinit();
@@ -2121,12 +2121,12 @@ test "a scope on the engine's stream makes its scalars and host arrays there, ou
 
 test "dsv41 hc kernels: a halved or narrowed hc_tg is settled where the narrow stage and the wide pair give one row the same bits, whatever D" {
     try mlx.requireGpu();
-    const saved = hck.hc_tg;
-    defer hck.hc_tg = saved;
+    const saved = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = saved;
     for ([_]usize{ 512, 256 }) |tg| for ([_]usize{ 256, 384, 5120, 4096, 2048 }) |D| {
-        hck.hc_tg = tg;
+        hck.shared().hc_tg = tg;
         try probeHc(testing.allocator, mlx.gpuStream(), 4, D, 20);
-        try testing.expect(hck.hc_tg <= tg);
+        try testing.expect(hck.shared().hc_tg <= tg);
         try testing.expect(try hcStageAgrees(testing.allocator, mlx.gpuStream(), 4, D, 20));
     };
 }
@@ -2136,20 +2136,20 @@ test "dsv41 topk: the load's probe launches every top-k kernel, so one the GPU g
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const saved = sel.topk_tg;
+    const saved = sel.shared().topk_tg;
     defer {
-        sel.topk_tg = saved;
+        sel.shared().topk_tg = saved;
         mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
         mlx.engine.kernel.grant_cap_name = "";
     }
     for ([_][]const u8{ "sushi_topk_below", "sushi_topk_chunk", "sushi_topk_merge", "sushi_topk" }) |name| {
-        sel.topk_tg = 1024;
+        sel.shared().topk_tg = 1024;
         mlx.engine.kernel.grant_cap = 512;
         mlx.engine.kernel.grant_cap_name = name;
         const scope = mlx.engine.enter(mlx.engine.stream());
         defer scope.end();
         try probeTopk(mlx.engine.stream());
-        try testing.expectEqual(@as(usize, 512), sel.topk_tg);
+        try testing.expectEqual(@as(usize, 512), sel.shared().topk_tg);
     }
 }
 
@@ -4110,7 +4110,7 @@ test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and ML
         const was_enabled = mlx.engine.enabled;
         mlx.engine.enabled = false;
         defer @import("../test_support.zig").restoreEngine(was_enabled);
-        const s = mlx.mlx_default_gpu_stream_new();
+        const s = mlx.engine.stream();
         defer _ = mlx.mlx_stream_free(s);
         try runOnStream(s, .{ .v = 1024, .r = 256, .d = 128, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 4 } });
         try runOnStream(s, .{ .v = 1000, .r = 65, .d = 64, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 4 } });
@@ -4360,8 +4360,8 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was_enabled);
-    const saved = kernels.attn_qtile_override;
-    defer kernels.attn_qtile_override = saved;
+    const saved = kernels.shared().attn_qtile_override;
+    defer kernels.shared().attn_qtile_override = saved;
 
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -4406,7 +4406,7 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
             const ids_u = if (K == 0) sc_mod.none else if (K == 512) unp512.ids else unp128.ids;
 
             // 1. No epilogue: f32 output within attn_nax_bar of SIMD reference, and packed==unpacked bit-exact.
-            kernels.attn_qtile_override = true;
+            kernels.shared().attn_qtile_override = true;
             const ref_noepi = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .float32, null, false));
             const got_noepi = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .float32, null, true));
             try testing.expect(maxRelDiff(got_noepi, ref_noepi) <= attn_nax_bar);
@@ -4430,9 +4430,9 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
         }
 
         // 3. Kill switch (attn_qtile_override=false) agrees within attn_nax_bar.
-        kernels.attn_qtile_override = false;
+        kernels.shared().attn_qtile_override = false;
         const legacy = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk512, scale, .float32, null, true));
-        kernels.attn_qtile_override = true;
+        kernels.shared().attn_qtile_override = true;
         const fast = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk512, scale, .float32, null, true));
         try testing.expect(maxRelDiff(fast, legacy) <= attn_nax_bar);
 
@@ -4472,7 +4472,7 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
         for (tk_big_h, 0..) |*v, idx| v.* = if (idx % 31 == 0) -1 else @intCast(rand.uintLessThan(usize, nc));
         const tk_big = try sc.ints(tk_big_h, &.{ ci(max_L), 512 });
 
-        kernels.attn_qtile_override = true;
+        kernels.shared().attn_qtile_override = true;
         for ([_]usize{ 17, 65, 255, 256 }) |Lo| {
             var tsc = sc.child();
             defer tsc.deinit();
@@ -4523,13 +4523,13 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
 }
 
 test "dsv41 hoistFp4MaxNc: default cap and test override" {
-    const saved_hoist = kernels.hoist_fp4_max_nc_override;
-    defer kernels.hoist_fp4_max_nc_override = saved_hoist;
-    kernels.hoist_fp4_max_nc_override = null;
+    const saved_hoist = kernels.shared().hoist_fp4_max_nc_override;
+    defer kernels.shared().hoist_fp4_max_nc_override = saved_hoist;
+    kernels.shared().hoist_fp4_max_nc_override = null;
     try testing.expectEqual(@as(usize, 131072), kernels.default_hoist_fp4_max_nc);
-    kernels.hoist_fp4_max_nc_override = 0;
+    kernels.shared().hoist_fp4_max_nc_override = 0;
     try testing.expectEqual(@as(usize, 0), kernels.hoistFp4MaxNc());
-    kernels.hoist_fp4_max_nc_override = 131072;
+    kernels.shared().hoist_fp4_max_nc_override = 131072;
     try testing.expectEqual(@as(usize, 131072), kernels.hoistFp4MaxNc());
     try testing.expect(kernels.dequantCompFp4GroupFits(512, 8));
     try testing.expect(kernels.dequantCompFp4GroupFits(512, 16));
@@ -5034,11 +5034,11 @@ test "dsv41 deephunt: KT=32 inline vs hoisted FP4 edge shapes, gateLogitsNax, hc
     if (!mlx.engine.matrixUnits() or !nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const was_eng = mlx.engine.enabled;
     const was_poison = mlx.engine.poison.byte;
-    const was_hoist = kernels.hoist_fp4_max_nc_override;
+    const was_hoist = kernels.shared().hoist_fp4_max_nc_override;
     mlx.engine.enabled = true;
     mlx.engine.poison.byte = 0xFF;
     defer {
-        kernels.hoist_fp4_max_nc_override = was_hoist;
+        kernels.shared().hoist_fp4_max_nc_override = was_hoist;
         mlx.engine.poison.byte = was_poison;
         @import("../test_support.zig").restoreEngine(was_eng);
     }
@@ -5073,14 +5073,14 @@ test "dsv41 deephunt: KT=32 inline vs hoisted FP4 edge shapes, gateLogitsNax, hc
             const epi: ?kernels.Epilogue = if (cs.epi) .{ .freqs = freqs, .rd = 64, .pos0 = cs.wp, .qat = cs.qat, .og = 2 } else null;
             const out_dt: mlx.mlx_dtype = if (cs.epi) .bfloat16 else .float32;
 
-            kernels.hoist_fp4_max_nc_override = 0; // force inline FP4 KT=32
+            kernels.shared().hoist_fp4_max_nc_override = 0; // force inline FP4 KT=32
             const inline_out = try hostOf(&tsc, try kernels.attnFusedPacked(&tsc, sink, q, keys_w, cs.wp, cs.win, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, true));
-            kernels.hoist_fp4_max_nc_override = kernels.default_hoist_fp4_max_nc; // hoisted FP4 -> KT=32
+            kernels.shared().hoist_fp4_max_nc_override = kernels.default_hoist_fp4_max_nc; // hoisted FP4 -> KT=32
             const hoisted_out = try hostOf(&tsc, try kernels.attnFusedPacked(&tsc, sink, q, keys_w, cs.wp, cs.win, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, true));
             try expectBitEqual("KT=32 inline vs hoisted FP4", inline_out, hoisted_out);
         }
     }
-    kernels.hoist_fp4_max_nc_override = was_hoist;
+    kernels.shared().hoist_fp4_max_nc_override = was_hoist;
 
     // 2. gateLogitsNax edge dims (boundary + full tiles, D % 64 != 0)
     for ([_]struct { L: usize, E: usize, D: usize }{

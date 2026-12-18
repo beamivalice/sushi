@@ -13,7 +13,7 @@ const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
-const server_state = @import("server_state.zig");
+const server_state = @import("runtime_state.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -30,7 +30,6 @@ const keepOnlyLatestQsaHistory = prefix_arch.aux.keepOnlyLatestQsaHistory;
 
 const Entry = types.Entry;
 const RamMatch = types.RamMatch;
-const TierRows = types.TierRows;
 const MediaSpan = types.MediaSpan;
 const MediaRule = types.MediaRule;
 const MediaStamp = types.MediaStamp;
@@ -915,8 +914,8 @@ pub fn mergeCheckpointListsCapAlloc(
 pub const unlimited_cp_stride_floor: usize = 8192;
 
 fn unlimitedCheckpointBucketStride(ssm_checkpoint_max: u32) usize {
-    if (ssm_checkpoint_max != 0 or server_state.ssm_checkpoint_max != 0) return 0;
-    const base = server_state.ssm_checkpoint_stride;
+    if (ssm_checkpoint_max != 0 or server_state.shared().ssm_checkpoint_max != 0) return 0;
+    const base = server_state.shared().ssm_checkpoint_stride;
     if (base == 0) return 0;
     return @max(@as(usize, base), unlimited_cp_stride_floor);
 }
@@ -1177,7 +1176,6 @@ fn buildPendingDiskRecord(
     all_dflash: ?DflashCommit,
     all_mtp: ?DflashCommit,
     ring_cps: ?[]const KVCacheSnapshot,
-    rows: ?*const prefix_arch.Rows,
 ) ?PendingDiskFlush {
     const tokens = all_tokens[0..text_len];
     // The spec snapshots cover rows past a cut record.
@@ -1204,11 +1202,6 @@ fn buildPendingDiskRecord(
         .restored = restored,
     };
     if (ring_cps) |cps| rec.ring_cps = shareRingCpsUpTo(allocator, cps, std.math.maxInt(usize), null) catch null;
-    if (rows) |r| rec.rows = r.share() catch {
-        mlx.dropLatchedErrorUnless(had_error);
-        rec.deinit(allocator);
-        return null;
-    };
     if (ssm_cps) |cps| {
         rec.ssm_cps = cloneCheckpointsWithBank(allocator, cps, text_len, null, types.arraysStream(arrays_on)) catch blk: {
             mlx.dropLatchedErrorUnless(had_error);
@@ -1284,15 +1277,13 @@ fn entryPersistedDiskId(d: *const kv_disk_cache.DiskTier, e: *const Entry) ?u64 
     if (text_len == 0) return null;
     const tokens = e.tokens[0..text_len];
     const media = MediaStamp.of(e.vision_key, e.media_start);
-    const state_only = e.rows == null and d.points_hold_state and !kv_disk_cache.anyInitialized(e.snapshot.entries);
-    const kv_target: usize = if (e.rows) |*rows|
-        rows.len()
-    else if (state_only)
+    const state_only = d.points_hold_state and !kv_disk_cache.anyInitialized(e.snapshot.entries);
+    const kv_target: usize = if (state_only)
         @min(e.snapshot.step, tokens.len)
     else
         kv_disk_cache.persistTargetLen(e.snapshot.entries, e.snapshot.step, tokens.len);
     if (kv_target == 0) return null;
-    const is_ringed = e.rows == null and !state_only and e.snapshot.swa_ring_window > 0 and blk: {
+    const is_ringed = !state_only and e.snapshot.swa_ring_window > 0 and blk: {
         for (e.snapshot.entries) |*en| {
             if (en.initialized and en.ringed) break :blk true;
         }
@@ -1304,7 +1295,6 @@ fn entryPersistedDiskId(d: *const kv_disk_cache.DiskTier, e: *const Entry) ?u64 
         if (de.tokens.len < tokens.len or !std.mem.eql(u32, de.tokens[0..tokens.len], tokens)) continue;
         if (kv_disk_cache.DiskTier.commitShares(de, .{ .key = media.key, .start = media.start }) < tokens.len) continue;
         if (de.kv_len < kv_target) continue;
-        if (e.rows != null) return de.id;
         if (state_only) {
             if (de.ssm_positions.len > 0) return de.id;
             continue;
@@ -1331,23 +1321,20 @@ fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s:
     const specs = entrySpecCommits(e);
     const media = MediaStamp.of(e.vision_key, e.media_start);
     d.last_store_id = null;
-    const outcome = (if (e.rows) |*rows|
-        rows.persist(d, e.tokens, e.has_tools, media, e.ssm_checkpoints, specs.dflash, true, s)
-    else
-        d.appendCommitWith(.{
-            .kv_entries = e.snapshot.entries,
-            .step = e.snapshot.step,
-            .config = e.snapshot.config,
-            .tokens = e.tokens,
-            .has_tools = e.has_tools,
-            .ssm_checkpoints = e.ssm_checkpoints,
-            .dflash_snap = specs.dflash,
-            .mtp_snap = specs.mtp,
-            .ring = ringCommitOf(&e.snapshot, e.ring_cps),
-            .vision_key = media.key,
-            .media_start = media.start,
-            .restored = e.disk_restored,
-        }, s, .{})) catch |err| {
+    const outcome = d.appendCommitWith(.{
+        .kv_entries = e.snapshot.entries,
+        .step = e.snapshot.step,
+        .config = e.snapshot.config,
+        .tokens = e.tokens,
+        .has_tools = e.has_tools,
+        .ssm_checkpoints = e.ssm_checkpoints,
+        .dflash_snap = specs.dflash,
+        .mtp_snap = specs.mtp,
+        .ring = ringCommitOf(&e.snapshot, e.ring_cps),
+        .vision_key = media.key,
+        .media_start = media.start,
+        .restored = e.disk_restored,
+    }, s, .{}) catch |err| {
         log.warn("  [hot-cache] idle spill failed: {s} — entry stays resident\n", .{@errorName(err)});
         return false;
     };
@@ -1390,7 +1377,7 @@ fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDis
         .head_pos_base = mm.head_pos_base,
         .head_marks = mm.head_marks.slice(),
     } else null;
-    const outcome = (if (pending_ptr.rows) |*rows| rows.persist(d, pending_ptr.tokens, pending_ptr.has_tools, pending_ptr.media, pending_ptr.ssm_cps, p_dflash, true, s) else d.appendCommitWith(.{
+    const outcome = d.appendCommitWith(.{
         .kv_entries = pending_ptr.snapshot.entries,
         .step = pending_ptr.snapshot.step,
         .config = pending_ptr.snapshot.config,
@@ -1404,7 +1391,7 @@ fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDis
         .media_start = pending_ptr.media.start,
         .media_chain = pending_ptr.media_chain,
         .restored = pending_ptr.restored,
-    }, s, .{ .whole = true })) catch |err| {
+    }, s, .{ .whole = true }) catch |err| {
         log.warn("  [disk-cache] persist failed: {s}\n", .{@errorName(err)});
         return false;
     };
@@ -1519,14 +1506,6 @@ fn flushNewestEntryToDisk(
     const specs: EntrySpecs = if (text.cut) .{} else entrySpecCommits(newest);
     const dflash_spec = specs.dflash;
     const mtp_spec = specs.mtp;
-    if (newest.rows) |*rows| {
-        const done = rows.persist(d, tokens, newest.has_tools, media, text.list, dflash_spec, false, s) catch |err| {
-            log.warn("  [disk-cache] persist failed: {s}\n", .{@errorName(err)});
-            return false;
-        };
-        if (d.last_store_id) |sid| newest.disk_written_id = sid;
-        return !done.nothingPending();
-    }
     const complete = d.appendCommitWith(.{
         .kv_entries = newest.snapshot.entries,
         .step = newest.snapshot.step,
@@ -1634,7 +1613,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn commitWithRing(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, dflash: ?DflashCommit, mtp: ?DflashCommit, prompt_len: usize, ring_cps: SlotRingCps) !CommitStatus {
-            return commitImpl(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, dflash, mtp, prompt_len, ring_cps, .{});
+            return commitImpl(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, dflash, mtp, prompt_len, ring_cps);
         }
 
         pub fn commitImpl(
@@ -1650,7 +1629,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             mtp: ?DflashCommit,
             prompt_len: usize,
             ring_cps: SlotRingCps,
-            tier_rows: TierRows,
         ) !CommitStatus {
             const owned_wide = if (mlx.engine.isStream(types.arraysStream(self.arrays_on))) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
@@ -1662,20 +1640,15 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var new_rings = ownRingCps(self.allocator, ring_cps);
             defer if (new_rings) |r| freeRingCps(self.allocator, r);
             var new_ring_bytes = ringCpsBytes(new_rings);
-            var new_rows = tier_rows.ram;
-            defer if (new_rows) |*rows| rows.deinit();
-            var disk_rows = tier_rows.disk;
-            defer if (disk_rows) |*rows| rows.deinit();
-            var new_rows_bytes: u64 = if (new_rows) |*rows| rows.bytes() else 0;
             const quant_config = source_cache.config;
-            var ssm_cps = all_cps;
-            var ssm_cps_cap: usize = 0;
+            const ssm_cps = all_cps;
+            const ssm_cps_cap: usize = 0;
 
             // Never commit a cache whose shared KV views were already released (step > 0 with zero
-            // initialized layers, no split tier_rows, and no SSM/points_hold_state checkpoints):
+            // initialized layers and no SSM/points_hold_state checkpoints):
             // doing so would overwrite a valid prefix entry with an uninitialized 0-byte snapshot.
             const has_ssm_cps = if (ssm_cps) |cps| cps.len > 0 else false;
-            if (source_cache.step > 0 and source_cache.entries.len > 0 and new_rows == null and disk_rows == null and !has_ssm_cps) {
+            if (source_cache.step > 0 and source_cache.entries.len > 0 and !has_ssm_cps) {
                 const any_init = for (source_cache.entries) |e| {
                     if (e.initialized) break true;
                 } else false;
@@ -1699,19 +1672,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             const disk_len = diskTextLen(tokens.len, eff_vision_key, eff_media_start);
             const lazy_disk = self.lazyDiskPersist();
-            // Split-tier archs (e.g. GLM-5) pass pre-sized `tier_rows.disk` that may exceed `tier_rows.ram`
-            // (or have `ram == null` when oversized for RAM): capture `pending_disk` so the longer SSD rows
-            // are never dropped when lazy mode skips normal eager capture.
-            const split_disk_exceeds_ram = lazy_disk and disk_rows != null and
-                (new_rows == null or disk_rows.?.len() > new_rows.?.len());
             var record_taken = false;
             var oversized_pending = false;
-            if ((capturesLiveForDisk(self) or split_disk_exceeds_ram) and disk_len > 0) {
-                const rows: ?*const prefix_arch.Rows = if (disk_rows) |*r| r else if (new_rows) |*r| r else null;
-                capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, ssm_cps, dflash, mtp, new_rings, rows);
+            if (capturesLiveForDisk(self) and disk_len > 0) {
+                capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, ssm_cps, dflash, mtp, new_rings);
                 record_taken = self.pending_disk != null;
                 if (record_taken) self.disk_dirty = true;
-                if (split_disk_exceeds_ram and record_taken) oversized_pending = true;
             }
             errdefer if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
                 p.deinit(self.allocator);
@@ -1720,7 +1686,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             };
 
             const kvp_disk_only = if (self.disk) |*d| d.kvp_required else false;
-            if (!self.ram_enabled or kvp_disk_only or (tier_rows.disk != null and new_rows == null)) {
+            if (!self.ram_enabled or kvp_disk_only) {
                 self.disk_only_written_id = null;
                 self.disk_only_written_seq = 0;
                 if (ssm_cps) |cps| {
@@ -1731,12 +1697,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 self.disk_dirty = true;
                 return .{ .disk_only = tokens.len };
             }
-            if (new_rows) |*rows| if (ssm_cps) |cps| {
-                ssm_cps = rows.keepCheckpoints(self.allocator, cps);
-            };
-            const hot_keeps_newest = self.pending_disk != null and (new_rows != null or (tier_rows.ram == null and tier_rows.disk == null));
-            const record_text: usize = if (new_rows != null) std.math.maxInt(usize) else disk_len;
-            if (hot_keeps_newest and new_rows != null) keepNewestCheckpointsCap(self, &ssm_cps, &ssm_cps_cap, record_text);
+            const hot_keeps_newest = self.pending_disk != null;
+            const record_text: usize = disk_len;
 
             var replace_idx = findReplaceTarget(self.entries.items, tokens, has_tools, eff_vision_key, quant_config, commit_slot);
 
@@ -1759,7 +1721,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (ssm_cps) |cps| {
                 for (cps) |*cp| new_ssm_bytes += ssmCheckpointBytes(cp);
             }
-            var new_bytes = new_kv_bytes + new_ssm_bytes + new_dflash_bytes + new_mtp_bytes + new_ring_bytes + new_rows_bytes;
+            var new_bytes = new_kv_bytes + new_ssm_bytes + new_dflash_bytes + new_mtp_bytes + new_ring_bytes;
             var eff_tokens = tokens;
             var eff_cps = ssm_cps;
             var eff_cap = ssm_cps_cap;
@@ -1767,8 +1729,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
                 // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.
                 if (lazy_disk and !oversized_pending and disk_len >= kv_disk_cache.MIN_PERSIST_TOKENS) {
-                    const rows_opt: ?*const prefix_arch.Rows = if (disk_rows) |*r| r else if (new_rows) |*r| r else null;
-                    capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, eff_cps, dflash, mtp, new_rings, rows_opt);
+                    capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, eff_cps, dflash, mtp, new_rings);
                     if (self.pending_disk != null) {
                         self.disk_dirty = true;
                         oversized_pending = true;
@@ -1780,14 +1741,14 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 var limit = if (eff_media_start) |ms| @min(tokens.len, ms) else tokens.len;
                 var inputs_logged = false;
                 trim_blk: while (true) {
-                    const row_bytes = snapshotRowBytes(&new_snap) + (if (new_rows) |*rows| rows.rowBytes() else 0);
+                    const row_bytes = snapshotRowBytes(&new_snap);
                     const ring_bytes = ringedBytes(&new_snap);
                     var ring_cp: ?*const KVCacheSnapshot = null;
                     const tl_opt = if (ring_bytes > 0) blk: {
                         const rt = ringTrimLen(self.max_kv_bytes, limit, row_bytes, tokens.len, ring_bytes, new_rings orelse &.{}) orelse break :blk null;
                         if (rt.cp) |k| ring_cp = &new_rings.?[k];
                         break :blk rt.len;
-                    } else evict.trimLenForBudget(self, self.max_kv_bytes -| (if (new_rows != null) new_dflash_bytes else 0), limit, row_bytes, eff_cps);
+                    } else evict.trimLenForBudget(self, self.max_kv_bytes, limit, row_bytes, eff_cps);
                     if (!inputs_logged) {
                         inputs_logged = true;
                         logTrimInputs(tokens.len, row_bytes, self.max_kv_bytes, eff_cps, tl_opt, self.cp_thin != .min_span);
@@ -1797,7 +1758,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         if (self.entries.items[idx].checkout == null and self.entries.items[idx].tokens.len >= tl) {
                             self.disk_only_written_id = null;
                             self.disk_only_written_seq = 0;
-                            if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings, if (new_rows) |*rows| rows else null);
+                            if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings);
                             var discarded = new_snap;
                             discarded.deinit();
                             if (new_dflash) |*d| d.deinit();
@@ -1827,23 +1788,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         limit = tl - 1;
                         continue;
                     };
-                    var cand_rows: ?prefix_arch.Rows = null;
-                    if (new_rows) |*rows| if (tl < rows.len()) {
-                        cand_rows = rows.trimmedCopy(tl, types.arraysStream(self.arrays_on)) catch |err| {
-                            mlx.dropLatchedErrorUnless(had_trim_err);
-                            cand_snap.deinit();
-                            decline = .snapshot_copy_failed;
-                            decline_err = err;
-                            break :trim_blk;
-                        };
-                    };
                     var cand_cps = eff_cps;
                     var cand_cap = eff_cap;
                     if (eff_cps) |cps| {
                         cand_cps = truncateCheckpointsCap(self.allocator, cps, eff_cap, tl, types.arraysStream(self.arrays_on)) catch |err| {
                             mlx.dropLatchedErrorUnless(had_trim_err);
                             cand_snap.deinit();
-                            if (cand_rows) |*cr| cr.deinit();
                             decline = switch (err) {
                                 error.QsaHistorySliceFailed => .qsa_history_slice_failed,
                                 error.CheckpointListCopyFailed => .checkpoint_list_copy_failed,
@@ -1855,18 +1805,13 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     }
                     new_snap.deinit();
                     new_snap = cand_snap;
-                    if (cand_rows) |cr| {
-                        if (new_rows) |*rows| rows.deinit();
-                        new_rows = cr;
-                        new_rows_bytes = cr.bytes();
-                    }
                     eff_cps = cand_cps;
                     eff_cap = cand_cap;
-                    if (new_rows == null) if (new_dflash) |*d| {
+                    if (new_dflash) |*d| {
                         d.deinit();
                         new_dflash = null;
                         new_dflash_bytes = 0;
-                    };
+                    }
                     if (new_mtp) |*m3| {
                         m3.deinit();
                         new_mtp = null;
@@ -1889,7 +1834,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         new_rings = ringCpsUpTo(self.allocator, r, if (ring_cp != null) tl - 1 else tl);
                         new_ring_bytes = ringCpsBytes(new_rings);
                     }
-                    new_bytes = new_kv_bytes + new_ssm_bytes + new_ring_bytes + new_rows_bytes + new_dflash_bytes;
+                    new_bytes = new_kv_bytes + new_ssm_bytes + new_ring_bytes + new_dflash_bytes;
                     log.info("  [hot-cache] trimmed oversized entry to {d}/{d} tokens ({d:.2} MB before checkpoint shedding; {d:.2} MB budget)\n", .{
                         tl,
                         tokens.len,
@@ -1902,7 +1847,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 if (!trimmed_ok) {
                     self.disk_only_written_id = null;
                     self.disk_only_written_seq = 0;
-                    if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings, if (new_rows) |*rows| rows else null);
+                    if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings);
                     var discarded_snap = new_snap;
                     discarded_snap.deinit();
                     if (new_dflash) |*d| d.deinit();
@@ -2131,11 +2076,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.disk_dirty = entry_dirty;
                 e.disk_restored = restored orelse e.disk_restored;
                 e.disk_written_id = null;
-                e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes + ring_bytes + new_rows_bytes;
-                if (e.rows) |*rows| rows.deinit();
-                e.rows = new_rows;
-                e.rows_bytes = new_rows_bytes;
-                new_rows = null;
+                e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes + ring_bytes;
                 e.ssm_checkpoints = merged_cps;
                 e.ssm_checkpoints_cap = merged_cps_cap;
                 e.ssm_bytes = merged_ssm_bytes;
@@ -2235,11 +2176,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 .mtp = new_mtp,
                 .mtp_bytes = new_mtp_bytes,
                 .ring_cps = new_rings,
-                .rows = new_rows,
-                .rows_bytes = new_rows_bytes,
             };
             new_rings = null;
-            new_rows = null;
             if (!try evict.retainNewEntry(self, incoming)) return .declined;
             if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
                 p.ram_entry_id = incoming_id;
@@ -2264,7 +2202,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             media: MediaStamp,
             all_cps: ?[]SSMCheckpoint,
             ring_cps: ?[]const KVCacheSnapshot,
-            rows: ?*const prefix_arch.Rows,
         ) void {
             const d = if (self.disk) |*dd| dd else return;
             if (self.qsa_history_required) d.qsa_history_required = true;
@@ -2282,7 +2219,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             d.max_flush_bytes = @max(saved_cap, kv_disk_cache.DECLINE_SPILL_FLUSH_FLOOR);
             defer d.max_flush_bytes = saved_cap;
             d.last_store_id = null;
-            const outcome = (if (rows) |r| r.persist(d, tokens, has_tools, media, cps, null, false, types.arraysStream(self.arrays_on)) else d.appendCommitWith(.{
+            const outcome = d.appendCommitWith(.{
                 .kv_entries = snap.entries,
                 .step = snap.step,
                 .config = snap.config,
@@ -2292,7 +2229,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 .ring = ringCommitOf(snap, ring_cps),
                 .vision_key = media.key,
                 .media_start = media.start,
-            }, types.arraysStream(self.arrays_on), .{})) catch |err| {
+            }, types.arraysStream(self.arrays_on), .{}) catch |err| {
                 log.warn("  [disk-cache] declined-candidate spill failed: {s}\n", .{@errorName(err)});
                 return;
             };
@@ -2323,7 +2260,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             all_dflash: ?DflashCommit,
             all_mtp: ?DflashCommit,
             ring_cps: ?[]const KVCacheSnapshot,
-            rows: ?*const prefix_arch.Rows,
         ) void {
             const owned_wide = if (mlx.engine.isStream(types.arraysStream(self.arrays_on))) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
@@ -2361,7 +2297,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 all_dflash,
                 all_mtp,
                 ring_cps,
-                rows,
             );
             if (self.pending_disk) |*p| p.commit_seq = types.bumpCounter(&self.counter);
         }

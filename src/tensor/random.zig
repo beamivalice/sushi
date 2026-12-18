@@ -30,6 +30,139 @@ fn bitsType(width: c_int) Error!Dtype {
     };
 }
 
+/// `random::key`: a 2-word uint32 PRNG key from a 64-bit seed (high word first, matching MLX).
+pub fn keyFromSeed(seed: u64) Error!*Tensor {
+    const words = [2]u32{ @truncate(seed >> 32), @truncate(seed) };
+    return core.fromHost(std.mem.sliceAsBytes(&words), .uint32, &.{2});
+}
+
+/// `random::normal`: Box-Muller Gaussian samples of `shape` and `dtype` with mean `loc` and stddev `scale`.
+pub fn normal(shape: []const c_int, dtype: Dtype, loc: f32, scale: f32, k: *Tensor) Error!*Tensor {
+    if (k.dtype != .uint32 or k.ndim != 1 or k.shape[0] != 2) return error.TensorShape;
+    const raw_bytes = try core.readBytes(k);
+    const words = std.mem.bytesAsSlice(u32, raw_bytes);
+    const k1_words = [2]u32{ words[0] ^ 0x9E37_79B9, words[1] ^ 0x7F4A_7C15 };
+    const k2_words = [2]u32{ words[0] ^ 0xBF58_476D, words[1] ^ 0x94D0_49BB };
+    const k1 = try core.fromHost(std.mem.sliceAsBytes(&k1_words), .uint32, &.{2});
+    defer core.release(k1);
+    const k2 = try core.fromHost(std.mem.sliceAsBytes(&k2_words), .uint32, &.{2});
+    defer core.release(k2);
+
+    const eps = try scalar(f32, 1e-6, .float32);
+    defer core.release(eps);
+    const one = try scalar(f32, 1.0, .float32);
+    defer core.release(one);
+    const zero = try scalar(f32, 0.0, .float32);
+    defer core.release(zero);
+    const two_pi = try scalar(f32, 2.0 * std.math.pi, .float32);
+    defer core.release(two_pi);
+
+    const r_u = try uniform(eps, one, shape, .float32, k1);
+    defer core.release(r_u);
+    const theta_u = try uniform(zero, two_pi, shape, .float32, k2);
+    defer core.release(theta_u);
+
+    const ln_u1 = try ops.unary(.log, r_u);
+    defer core.release(ln_u1);
+    const neg2 = try scalar(f32, -2.0, .float32);
+    defer core.release(neg2);
+    const r2 = try ops.binary(.multiply, neg2, ln_u1);
+    defer core.release(r2);
+    const r = try ops.unary(.sqrt, r2);
+    defer core.release(r);
+    const c = try stock.cos(theta_u);
+    defer core.release(c);
+    var z = try ops.binary(.multiply, r, c);
+    errdefer core.release(z);
+
+    if (scale != 1.0) {
+        const sc = try scalar(f32, scale, .float32);
+        defer core.release(sc);
+        const scaled = try ops.binary(.multiply, z, sc);
+        core.release(z);
+        z = scaled;
+    }
+    if (loc != 0.0) {
+        const lc = try scalar(f32, loc, .float32);
+        defer core.release(lc);
+        const shifted = try ops.binary(.add, z, lc);
+        core.release(z);
+        z = shifted;
+    }
+    if (dtype == .float32) return z;
+    const out = try ops.astype(z, dtype);
+    core.release(z);
+    return out;
+}
+
+fn broadcastBound(t: *Tensor, shape: []const c_int) Error!*Tensor {
+    if (std.mem.eql(c_int, t.dims(), shape)) return core.share(t);
+    if (t.ndim > shape.len and t.size() == 1) {
+        const sc = try ops.reshape(t, &.{});
+        defer core.release(sc);
+        return ops.broadcastTo(sc, shape);
+    }
+    return ops.broadcastTo(t, shape);
+}
+
+/// `random::randint`: uniform integers in `[low, high)` of `shape` and integer `dtype`.
+/// Uses exact 64-bit integer arithmetic (`u64` remainder over 64 random bits) so float32
+/// rounding can never emit `high` (e.g. `lo = 1, hi = 2` or `lo = 100, hi = 101`).
+pub fn randint(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, k: *Tensor) Error!*Tensor {
+    switch (dtype) {
+        .bool_, .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => {},
+        else => return core.refusing("randint requires an integer or bool dtype", error.TensorDtype),
+    }
+    if (k.dtype != .uint32 or k.ndim != 1 or k.shape[0] != 2) return error.TensorShape;
+    var total: usize = 1;
+    for (shape) |d| {
+        if (d < 0) return error.TensorShape;
+        total = std.math.mul(usize, total, @intCast(d)) catch return error.TensorShape;
+    }
+    const work_dt: Dtype = if (dtype == .uint64) .uint64 else .int64;
+    const lo = try ops.astype(low, work_dt);
+    defer core.release(lo);
+    const hi = try ops.astype(high, work_dt);
+    defer core.release(hi);
+    const lo_b = try broadcastBound(lo, shape);
+    defer core.release(lo_b);
+    const hi_b = try broadcastBound(hi, shape);
+    defer core.release(hi_b);
+    if (total == 0) return core.fresh(dtype, shape);
+
+    const n_u32 = std.math.cast(c_int, std.math.mul(usize, total, 2) catch return error.TensorShape) orelse return error.TensorShape;
+    const raw_u32 = try bits(&.{n_u32}, 4, k);
+    defer core.release(raw_u32);
+    const raw_u64_flat = try ops.reinterpret(raw_u32, .uint64);
+    defer core.release(raw_u64_flat);
+    const raw_u64 = try ops.reshape(raw_u64_flat, shape);
+    defer core.release(raw_u64);
+
+    const valid = try ops.binary(.greater, hi_b, lo_b);
+    defer core.release(valid);
+    const lo_u = if (work_dt == .uint64) try core.share(lo_b) else try ops.astype(lo_b, .uint64);
+    defer core.release(lo_u);
+    const hi_u = if (work_dt == .uint64) try core.share(hi_b) else try ops.astype(hi_b, .uint64);
+    defer core.release(hi_u);
+    const diff = try ops.binary(.subtract, hi_u, lo_u);
+    defer core.release(diff);
+    const one = try scalar(u64, 1, .uint64);
+    defer core.release(one);
+    const safe_range = try ops.where(valid, diff, one);
+    defer core.release(safe_range);
+    const offset = try ops.binary(.remainder, raw_u64, safe_range);
+    defer core.release(offset);
+    const sum_u = try ops.binary(.add, lo_u, offset);
+    defer core.release(sum_u);
+    const in_range = try ops.where(valid, sum_u, lo_u);
+    defer core.release(in_range);
+    if (dtype == .uint64) return core.share(in_range);
+    const as_i64 = try ops.astype(in_range, .int64);
+    if (dtype == .int64) return as_i64;
+    defer core.release(as_i64);
+    return ops.astype(as_i64, dtype);
+}
+
 /// `random::bits`: `shape` of unsigned integers of `width` bytes from `k` (uint32 `[2]`).
 pub fn bits(shape: []const c_int, width: c_int, k: *Tensor) Error!*Tensor {
     const dtype = try bitsType(width);

@@ -592,8 +592,8 @@ test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs f
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    cooler_pipelines.root_hook = tmp.dir;
-    defer cooler_pipelines.root_hook = null;
+    cooler_pipelines.shared().root_hook = tmp.dir;
+    defer cooler_pipelines.shared().root_hook = null;
     defer cooler_pipelines.forget();
     defer reg.resetForTest();
     cooler_pipelines.plan_envelope_for_test = true;

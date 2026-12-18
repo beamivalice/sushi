@@ -7,6 +7,8 @@
 //! Zero cost when `SUSHI_TIMELINE_TRACE` is unset: every hook checks a single cached atomic byte.
 const std = @import("std");
 const builtin = @import("builtin");
+const split = @import("unit_split.zig");
+const cooler_call = @import("cooler_call.zig");
 
 extern "c" fn clock_gettime_nsec_np(clock_id: c_int) u64;
 extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
@@ -112,6 +114,7 @@ var dropped_records: std.atomic.Value(u64) = .init(0);
 
 /// Fast-path check: single acquire load once initialized.
 pub inline fn enabled() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_enabled", .{});
     const s = state.load(.acquire);
     if (s != 0) return s == 2;
     return initFromEnv();
@@ -120,6 +123,7 @@ pub inline fn enabled() bool {
 /// Optional Metal 4 per-dispatch timestamp granularity (`0 = relaxed`, `1 = precise`, `null = disabled`).
 /// Controlled by `SUSHI_TIMELINE_DISPATCH` (`1`/`true`/`precise` -> 1, `relaxed` -> 0) when `SUSHI_TIMELINE_TRACE` is set.
 pub inline fn dispatchGranularity() ?u8 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_dispatchGranularity", .{});
     if (!enabled()) return null;
     const d = dispatch_state.load(.acquire);
     if (d != 0) return switch (d) {
@@ -290,11 +294,18 @@ fn flushLocked() void {
 
 /// Number of dropped records/flushes due to buffer overflow or I/O errors since process/test start.
 pub fn droppedCount() u64 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_droppedCount", .{});
     return dropped_records.load(.acquire);
+}
+
+pub fn noteDropped() void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_noteDropped", .{});
+    _ = dropped_records.fetchAdd(1, .monotonic);
 }
 
 /// Flush any buffered JSONL records to disk. Safe to call when disabled.
 pub fn flush() void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_flush", .{});
     if (state.load(.acquire) != 2) return;
     _ = std.c.pthread_mutex_lock(&sample_mu);
     flushSamplesLocked();
@@ -306,6 +317,7 @@ pub fn flush() void {
 
 /// Append a pre-formatted batch of complete JSONL lines under a single mutex acquisition.
 pub fn appendBatch(chunk: []const u8) void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_appendBatch", .{chunk});
     if (chunk.len == 0 or state.load(.acquire) != 2) return;
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
@@ -314,7 +326,7 @@ pub fn appendBatch(chunk: []const u8) void {
     if (writer_stop or chunk.len > BUF_CAP) {
         flushLocked();
         if (!writeAllFd(fd, chunk)) {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
         }
         return;
     }
@@ -352,7 +364,7 @@ pub fn recordGpuPassWithPhase(start_s: f64, end_s: f64, phase: u8, pp: PassPhase
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.pass\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"phase\":{d}",
         .{ ts_ns, dur_ns, phase },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (pp.kind != .other) {
@@ -362,18 +374,18 @@ pub fn recordGpuPassWithPhase(start_s: f64, end_s: f64, phase: u8, pp: PassPhase
             ",\"req_phase\":\"{s}\",\"active_slots\":{d},\"total_rows\":{d},\"verify_rows\":{d}",
             .{ pp.kind.label(), pp.active_slots, pp.total_rows, pp.verify_rows },
         ) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     if (dropped_dispatches > 0) {
         appendFmt(&line_buf, &pos, ",\"dropped_dispatches\":{d}", .{dropped_dispatches}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -427,11 +439,11 @@ pub fn recordPsoDef(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"gpu\",\"event\":\"gpu.pso_def\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"pso_id\":{d},\"kernel\":\"",
         .{ ts_ns, pso_id },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendJsonEscaped(&line_buf, &pos, kernel) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendFmt(
@@ -440,51 +452,51 @@ pub fn recordPsoDef(
         "\",\"pso_max_threads\":{d},\"pso_tg_bytes\":{d}",
         .{ pso_max_threads, pso_tg_bytes },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (fc_flags.len > 0) {
         appendFmt(&line_buf, &pos, ",\"fc_flags\":{{", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         for (fc_flags, 0..) |f, i| {
             if (i > 0) appendFmt(&line_buf, &pos, ",", .{}) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
             appendFmt(&line_buf, &pos, "\"{d}\":{}", .{ f.index, f.value }) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
         }
         appendFmt(&line_buf, &pos, "}}", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     if (fc_ints.len > 0) {
         appendFmt(&line_buf, &pos, ",\"fc_ints\":{{", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         for (fc_ints, 0..) |ci, i| {
             if (i > 0) appendFmt(&line_buf, &pos, ",", .{}) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
             appendFmt(&line_buf, &pos, "\"{d}\":{d}", .{ ci.index, ci.value }) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
         }
         appendFmt(&line_buf, &pos, "}}", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -527,7 +539,7 @@ pub fn formatGpuDispatchRefWithPhase(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.dispatch\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":0,\"meta\":{{\"pso_id\":{d},\"phase\":{d},\"dag_level\":{d},\"granularity\":{d},\"grid\":[{d},{d},{d}],\"tg\":[{d},{d},{d}],\"groups\":{}",
         .{ ts_ns, dur_ns, pso_id, phase, dag_level, granularity, grid[0], grid[1], grid[2], tg[0], tg[1], tg[2], groups },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return null;
     };
     if (pp.kind != .other) {
@@ -537,12 +549,12 @@ pub fn formatGpuDispatchRefWithPhase(
             ",\"req_phase\":\"{s}\",\"active_slots\":{d},\"total_rows\":{d},\"verify_rows\":{d}",
             .{ pp.kind.label(), pp.active_slots, pp.total_rows, pp.verify_rows },
         ) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return null;
         };
     }
     appendFmt(buf, &pos, "}}}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return null;
     };
     return buf[0..pos];
@@ -623,6 +635,7 @@ var next_batch_id: std.atomic.Value(u64) = .init(1);
 
 /// Monotonic batch ID for correlating multi-worker FillPool `ssd.pread` spans.
 pub inline fn nextBatchId() u64 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_nextBatchId", .{});
     return next_batch_id.fetchAdd(1, .monotonic);
 }
 
@@ -668,31 +681,31 @@ pub fn recordSsdPreadEx(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.pread\",\"tid\":\"fill-{d}\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"direct\":{},\"issued\":{d}",
         .{ ts_ns, dur_ns, worker, layer, delivered, direct, issued },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (dev.len > 0) {
         appendFmt(&line_buf, &pos, ",\"dev\":\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendJsonEscaped(&line_buf, &pos, dev) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendFmt(&line_buf, &pos, "\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     if (batch_id) |bid| {
         appendFmt(&line_buf, &pos, ",\"batch_id\":{d}", .{bid}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -714,17 +727,17 @@ pub fn recordBounceCopyEx(worker: usize, ts_ns: u64, dur_ns: u64, layer: i32, by
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"cpu.bounce_copy\",\"tid\":\"fill-{d}\",\"layer\":{d},\"bytes\":{d}",
         .{ ts_ns, dur_ns, worker, layer, bytes },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (reshuffle_ns > 0) {
         appendFmt(&line_buf, &pos, ",\"meta\":{{\"reshuffle_ns\":{d}}}", .{reshuffle_ns}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -753,50 +766,50 @@ pub fn recordSlabWaitEx(layer: i32, dur_ns: u64, bytes: u64, hits: ?u64, misses:
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.wait_slab\",\"tid\":\"main\",\"layer\":{d},\"bytes\":{d}",
         .{ ts_ns, dur_ns, layer, bytes },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (hits != null or misses != null or overlap_mode.len > 0) {
         appendFmt(&line_buf, &pos, ",\"meta\":{{", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         var first = true;
         if (hits) |h| {
             appendFmt(&line_buf, &pos, "\"hits\":{d}", .{h}) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
             first = false;
         }
         if (misses) |m| {
             appendFmt(&line_buf, &pos, "{s}\"misses\":{d}", .{ if (first) "" else ",", m }) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
             first = false;
         }
         if (overlap_mode.len > 0) {
             appendFmt(&line_buf, &pos, "{s}\"overlap_mode\":\"", .{if (first) "" else ","}) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
             appendJsonEscaped(&line_buf, &pos, overlap_mode) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
             appendFmt(&line_buf, &pos, "\"", .{}) catch {
-                _ = dropped_records.fetchAdd(1, .monotonic);
+                noteDropped();
                 return;
             };
         }
         appendFmt(&line_buf, &pos, "}}", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -829,25 +842,25 @@ pub fn recordExpertRoute(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"cpu.expert_route\",\"tid\":\"main\",\"layer\":{d},\"bytes\":0,\"meta\":{{\"hits\":{d},\"misses\":{d},\"flips\":{d},\"mean_dlogit\":{d:.6},\"starved\":{d},\"evictions\":{d},\"pf_hit\":{d},\"pf_wasted\":{d},\"pf_late\":{d}",
         .{ ts_ns, dur_ns, layer, hits, misses, flips, safe_dlogit, starved, evictions, pf_hit, pf_wasted, pf_late },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (overlap_mode.len > 0) {
         appendFmt(&line_buf, &pos, ",\"overlap_mode\":\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendJsonEscaped(&line_buf, &pos, overlap_mode) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendFmt(&line_buf, &pos, "\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -896,25 +909,25 @@ pub fn recordKvP0Pread(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.kv_p0_pread\",\"tid\":\"kv-p0\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"pages\":{d},\"iovecs\":{d},\"gap_bytes\":{d},\"workers\":{d}",
         .{ ts_ns, dur_ns, layer, bytes, pages, iovecs, gap_bytes, workers },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (dev.len > 0) {
         appendFmt(&line_buf, &pos, ",\"dev\":\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendJsonEscaped(&line_buf, &pos, dev) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendFmt(&line_buf, &pos, "\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -941,39 +954,39 @@ pub fn recordKvP1Prefetch(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.kv_p1_prefetch\",\"tid\":\"kv-p1\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"pages\":{d}",
         .{ ts_ns, dur_ns, layer, bytes, pages },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (dev.len > 0) {
         appendFmt(&line_buf, &pos, ",\"dev\":\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendJsonEscaped(&line_buf, &pos, dev) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendFmt(&line_buf, &pos, "\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     if (skipped_reason.len > 0) {
         appendFmt(&line_buf, &pos, ",\"skipped_reason\":\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendJsonEscaped(&line_buf, &pos, skipped_reason) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendFmt(&line_buf, &pos, "\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -999,25 +1012,25 @@ pub fn recordKvP2Flush(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"ssd.kv_p2_flush\",\"tid\":\"kv-p2\",\"layer\":-1,\"bytes\":{d},\"meta\":{{\"pages\":{d},\"dirty_pct\":{d:.2},\"yielded_ns\":{d}",
         .{ ts_ns, dur_ns, bytes, pages, safe_dirty, yielded_ns },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (dev.len > 0) {
         appendFmt(&line_buf, &pos, ",\"dev\":\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendJsonEscaped(&line_buf, &pos, dev) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
         appendFmt(&line_buf, &pos, "\"", .{}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1042,7 +1055,7 @@ pub fn recordKvResolve(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"cpu.kv_resolve\",\"tid\":\"kv-resolve\",\"layer\":{d},\"bytes\":0,\"meta\":{{\"direct_lut\":{},\"hits\":{d},\"misses\":{d},\"signal_ts_ns\":{d}}}}}\n",
         .{ ts_ns, dur_ns, layer, direct_lut, hits, misses, signal_ts_ns },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1061,17 +1074,17 @@ pub fn recordKvWaitReady(ts_ns: u64, dur_ns: u64, layer: i32, signal_ts_ns: ?u64
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"gpu.kv_wait_ready\",\"tid\":\"main\",\"layer\":{d},\"bytes\":0",
         .{ ts_ns, dur_ns, layer },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     if (signal_ts_ns) |sig| {
         appendFmt(&line_buf, &pos, ",\"meta\":{{\"signal_ts_ns\":{d}}}", .{sig}) catch {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             return;
         };
     }
     appendFmt(&line_buf, &pos, "}}\n", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1110,7 +1123,7 @@ pub fn recordKvPoolSnapshot(layer: i32, snap: KvPoolTraceSnap) void {
             snap.spec_unaccepted_write_bytes,
         },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1129,15 +1142,15 @@ pub fn recordCpuSpan(event: []const u8, dur_ns: u64, layer: i32) void {
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"",
         .{ ts_ns, dur_ns },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendJsonEscaped(&line_buf, &pos, event) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendFmt(&line_buf, &pos, "\",\"tid\":\"main\",\"layer\":{d},\"bytes\":0}}\n", .{layer}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1156,15 +1169,15 @@ pub fn recordSsdSpan(event: []const u8, dur_ns: u64, layer: i32, bytes: u64) voi
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"ssd\",\"event\":\"",
         .{ ts_ns, dur_ns },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendJsonEscaped(&line_buf, &pos, event) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendFmt(&line_buf, &pos, "\",\"tid\":\"ssd\",\"layer\":{d},\"bytes\":{d}}}\n", .{ layer, bytes }) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1215,11 +1228,11 @@ pub fn recordMemSnapshot(tag: []const u8, metal_alloc: u64, ledger_committed: u6
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"mem\",\"event\":\"mem.snapshot\",\"tid\":\"mem\",\"layer\":-1,\"bytes\":{d},\"meta\":{{\"tag\":\"",
         .{ ts_ns, phys },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendJsonEscaped(&line_buf, &pos, tag) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendFmt(
@@ -1228,7 +1241,7 @@ pub fn recordMemSnapshot(tag: []const u8, metal_alloc: u64, ledger_committed: u6
         "\",\"phys_footprint\":{d},\"metal_alloc\":{d},\"ledger_committed\":{d},\"tail_leased\":{d},\"kv_bytes\":{d}}}}}\n",
         .{ phys, metal_alloc, ledger_committed, tail_leased, kv_bytes },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1262,6 +1275,7 @@ fn parseCpuSampleUs() u64 {
 /// Registers the calling inference thread for opt-in `CLOCK_UPTIME_RAW` frame-pointer sampling when
 /// `SUSHI_TIMELINE_TRACE` and `SUSHI_TIMELINE_CPU_SAMPLE_US` are set. Zero cost when unset.
 pub fn registerMainThread() void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_registerMainThread", .{});
     if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
     if (!enabled()) return;
     const us = parseCpuSampleUs();
@@ -1308,6 +1322,7 @@ fn stopSampler(exiting: bool) void {
 }
 
 pub fn stopCpuSampler() void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("tl_stopCpuSampler", .{});
     stopSampler(false);
 }
 
@@ -1372,7 +1387,7 @@ fn cpuSamplerLoop(target: mach_port_t, us: u64, bottom: usize, top: usize) void 
                 snap_len = @min(out_sz, want);
         }
         if (thread_resume(target) != 0) {
-            _ = dropped_records.fetchAdd(1, .monotonic);
+            noteDropped();
             break;
         }
 
@@ -1719,15 +1734,15 @@ pub fn recordBentoStage(stage: []const u8, layer: i32, ts_ns: u64, dur_ns: u64, 
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"bento.stage\",\"tid\":\"bento\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"stage\":\"",
         .{ ts_ns, dur_ns, layer, bytes },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendJsonEscaped(&line_buf, &pos, stage) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendFmt(&line_buf, &pos, "\",\"gpu_blocked_ns\":{d}}}}}\n", .{gpu_blocked_ns}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1752,7 +1767,7 @@ pub fn recordBentoLayer(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"bento.layer\",\"tid\":\"bento\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"factor_gate_up_ns\":{d},\"factor_down_ns\":{d},\"factor_retries\":{d},\"factor_fallbacks\":{d},\"advance_ns\":{d},\"gpu_peak_bytes\":{d}}}}}\n",
         .{ ts_ns, dur_ns, layer, gpu_peak_bytes, factor_gate_up_ns, factor_down_ns, factor_retries, factor_fallbacks, advance_ns, gpu_peak_bytes },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line);
@@ -1781,19 +1796,19 @@ pub fn recordBentoSearch(
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"gpu\",\"event\":\"bento.search\",\"tid\":\"gpu0\",\"layer\":{d},\"bytes\":0,\"meta\":{{\"kernel\":\"",
         .{ ts_ns, dur_ns, layer },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendJsonEscaped(&line_buf, &pos, kernel) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendFmt(&line_buf, &pos, "\",\"codebook\":\"", .{}) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendJsonEscaped(&line_buf, &pos, codebook) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendFmt(
@@ -1802,7 +1817,7 @@ pub fn recordBentoSearch(
         "\",\"rate_k\":{d},\"window\":{d},\"tensors\":{d},\"tiles\":{d},\"pin_pass\":{d}}}}}\n",
         .{ safe_k, window, tensors, tiles, pin_pass },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line_buf[0..pos]);
@@ -1817,7 +1832,7 @@ pub fn recordBentoPool(ts_ns: u64, layer: i32, live_bytes: u64, peak_bytes: u64,
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"mem\",\"event\":\"mem.bento_pool\",\"tid\":\"mem\",\"layer\":{d},\"bytes\":{d},\"meta\":{{\"live_bytes\":{d},\"peak_bytes\":{d},\"cached_bytes\":{d},\"quarantined_count\":{d}}}}}\n",
         .{ ts_ns, layer, live_bytes, live_bytes, peak_bytes, cached_bytes, quarantined_count },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line);
@@ -1832,7 +1847,7 @@ pub fn recordBentoCaptureAdvance(layer: i32, ts_ns: u64, dur_ns: u64, bytes: u64
         "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"cpu\",\"event\":\"bento.capture_advance\",\"tid\":\"bento\",\"layer\":{d},\"bytes\":{d}}}\n",
         .{ ts_ns, dur_ns, layer, bytes },
     ) catch {
-        _ = dropped_records.fetchAdd(1, .monotonic);
+        noteDropped();
         return;
     };
     appendLine(line);

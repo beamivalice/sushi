@@ -5,7 +5,7 @@ const qwen4_common = @import("qwen4_common.zig");
 const model_mod = @import("../model.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const bills_server_state = @import("../server_state.zig");
+const bills_server_state = @import("../runtime_state.zig");
 const affine_int8 = @import("../affine_int8_nax.zig");
 const fp8_block = @import("../fp8_block.zig");
 const fp8_int8 = @import("../fp8_int8_nax.zig");
@@ -177,19 +177,19 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const disk_on = stride > 0 and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
-    const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
+    const copy_cap: u64 = if (disk_on) bills_server_state.shared().disk_writer_permit_bytes else 0;
     // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
     // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.
     // Without a disk tier, `ssm_checkpoint_max == 0` means unlimited in the engine (`thinHeldCheckpoints` never drops),
     // so a request at `reach` tokens holds up to `reach / stride + 2` checkpoints (stride captures + end-of-prompt +
     // thought point): bill `divCeil(per_cp, stride)` per token plus 2 fixed checkpoints in `points`.
-    const unlimited_cp = per_cp > 0 and stride > 0 and residentCheckpointCap(config) == null and bills_server_state.ssm_checkpoint_max == 0;
+    const unlimited_cp = per_cp > 0 and stride > 0 and residentCheckpointCap(config) == null and bills_server_state.shared().ssm_checkpoint_max == 0;
     const cp_max: u64 = if (per_cp == 0 or stride == 0)
         0
     else if (residentCheckpointCap(config)) |cap|
         cap
-    else if (bills_server_state.ssm_checkpoint_max > 0)
-        @as(u64, bills_server_state.ssm_checkpoint_max) +| 1
+    else if (bills_server_state.shared().ssm_checkpoint_max > 0)
+        @as(u64, bills_server_state.shared().ssm_checkpoint_max) +| 1
     else
         2;
     const unlimited_stride: u64 = if (unlimited_cp)
@@ -223,7 +223,7 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const ple_width: u64 = @as(u64, config.hc_count) *| config.hidden_size;
     const ple_bytes: u64 = if (config.ple_layer_idx >= 0) ple_state_len *| ple_width *| 2 else 0;
     const ple_pairs: u64 = 2 *| ple_bytes;
-    const has_spec = has_mtp or config.dflash.loaded;
+    const has_spec = has_mtp;
     const max_verify: u64 = @intCast(qwen4_gdn.maxSpecVerifyRowsFor(config));
     const spec_state_slots: u64 = if (has_spec) qwen4_gdn.specStateSlotsFor(config) else 0;
     // `qwen4_store` allocates `spec_ab_fixed` (2*max_verify*hv) + `spec_b_fixed` (max_verify*hv) when `ab` is stacked
@@ -296,7 +296,7 @@ pub fn headStatePerToken(config: *const model_mod.ModelConfig) ?u64 {
 
 fn effectiveLoopCheckpointTokens(config: *const model_mod.ModelConfig) u64 {
     const win = bills_ledger.ledgerWindow(config);
-    const manual = @import("../model_settings.zig").contextPick(bills_server_state.server_config.max_context_size, config.overrides.ctx).value;
+    const manual = @import("../model_settings.zig").contextPick(bills_server_state.shared().server_config.max_context_size, config.overrides.ctx).value;
     if (manual > 0) return if (win > 0) @min(manual, win) else manual;
     if (config.pinned_context > 0) return if (win > 0) @min(config.pinned_context, win) else config.pinned_context;
     return if (win > 0) win else config.max_position_embeddings;
@@ -463,7 +463,7 @@ pub fn transientReserveCredit(config: *const model_mod.ModelConfig, fwd: u64) ?u
 pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     if (!config.fp8_block128_trunk or fwd <= @as(u64, @intCast(fp8_block.gemv_max_rows))) return 0;
     const fwd_usize = std.math.cast(usize, fwd) orelse std.math.maxInt(usize);
-    if (!fp8_block.reference_route and
+    if (!fp8_block.shared().reference_route and
         fp8_int8.takesBlock(fwd_usize) and
         fp8_int8.takesBlock(fwd_usize +| prefill_plan.TAIL_MERGE_MAX))
     {
@@ -614,14 +614,14 @@ pub fn ledgerTermsOffloaded(
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const disk_on = stride > 0 and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
-    const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
-    const unlimited_cp = per_cp > 0 and stride > 0 and residentCheckpointCap(config) == null and bills_server_state.ssm_checkpoint_max == 0;
+    const copy_cap: u64 = if (disk_on) bills_server_state.shared().disk_writer_permit_bytes else 0;
+    const unlimited_cp = per_cp > 0 and stride > 0 and residentCheckpointCap(config) == null and bills_server_state.shared().ssm_checkpoint_max == 0;
     const cp_max: u64 = if (per_cp == 0 or stride == 0)
         0
     else if (residentCheckpointCap(config)) |cap|
         cap
-    else if (bills_server_state.ssm_checkpoint_max > 0)
-        @as(u64, bills_server_state.ssm_checkpoint_max) +| 1
+    else if (bills_server_state.shared().ssm_checkpoint_max > 0)
+        @as(u64, bills_server_state.shared().ssm_checkpoint_max) +| 1
     else
         2;
     const unlimited_stride: u64 = if (unlimited_cp)
@@ -654,7 +654,7 @@ pub fn ledgerTermsOffloaded(
     const ple_width: u64 = @as(u64, config.hc_count) *| config.hidden_size;
     const ple_bytes: u64 = if (config.ple_layer_idx >= 0) ple_state_len *| ple_width *| 2 else 0;
     const ple_pairs: u64 = 2 *| ple_bytes;
-    const has_spec = has_mtp or config.dflash.loaded;
+    const has_spec = has_mtp;
     const max_verify: u64 = @intCast(qwen4_gdn.maxSpecVerifyRowsFor(config));
     const spec_state_slots: u64 = if (has_spec) qwen4_gdn.specStateSlotsFor(config) else 0;
     const spec_bytes: u64 = if (!has_spec) 0 else linear_layers *| (spec_state_slots *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 3 *| max_verify *| hv *| 2) +|

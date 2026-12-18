@@ -8,6 +8,7 @@
 //! - `topkGather` (`sushi_step5_topk_gather`): exact slot-order (`0..TOP_K-1`) FP32 weighted
 //!   accumulation -> BF16, matching `Step5MoE.forward` (`inference/model.py:2070-2077`).
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const api = @import("../tensor/api.zig");
 const Kcfg = @import("step5_norm.zig").Kcfg;
 const Arr = api.Arr;
@@ -15,118 +16,11 @@ const Arr = api.Arr;
 /// Output rows covered per threadgroup: 4 simdgroups × 4 rows per simdgroup.
 pub const tile_rows: c_int = 16;
 /// Maximum input vectors served per loaded matrix tile.
-pub const vectors: usize = 4;
+pub const vectors = arch_msl.step5_expert_mv.vectors;
 
 // ── Generic BF16 multi-vector expert GEMV (`sushi_step5_expert_mv`) ──────────────────────────────
 
-pub const mv_source: [:0]const u8 =
-    \\constexpr int TM = 4;
-    \\constexpr int TN = 4;
-    \\constexpr int BLOCK = 32 * TN;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint g = threadgroup_position_in_grid.x;
-    \\const uint row0 = (threadgroup_position_in_grid.y * 4u + sg) * uint(TM);
-    \\if (row0 >= uint(NDIM)) return;
-    \\const uint expert = groups[g * 3u];
-    \\const uint start = groups[g * 3u + 1u];
-    \\const uint count = groups[g * 3u + 2u];
-    \\if (count == 0u) return;
-    \\const device bfloat16_t* mat = bank + ((size_t)expert * (size_t)NDIM + (size_t)row0) * (size_t)KDIM;
-    \\int r_off[TM];
-    \\#pragma clang loop unroll(full)
-    \\for (int tm = 0; tm < TM; ++tm) r_off[tm] = (int(row0) + tm < NDIM) ? (tm * KDIM) : 0;
-    \\#ifdef SUSHI_METALLIB
-    \\size_t vec_off[NV];
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV; ++v) {
-    \\  const uint pick = start + (uint(v) < count ? uint(v) : 0u);
-    \\  vec_off[v] = (size_t)picks[pick * 2u] * (size_t)KDIM;
-    \\}
-    \\#else
-    \\const device T* vec[NV];
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV; ++v) {
-    \\  const uint pick = start + (uint(v) < count ? uint(v) : 0u);
-    \\  vec[v] = rows + (size_t)picks[pick * 2u] * (size_t)KDIM;
-    \\}
-    \\#endif
-    \\float result[NV][TM];
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV; ++v)
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; ++tm) result[v][tm] = 0.0f;
-    \\const int n_iter = KDIM / BLOCK;
-    \\int bn = int(lane) * TN;
-    \\for (int i = 0; i < n_iter; ++i) {
-    \\  float inter[TM][TN];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; ++tm)
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tn = 0; tn < TN; ++tn) inter[tm][tn] = static_cast<float>(mat[r_off[tm] + bn + tn]);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int v = 0; v < NV; ++v) {
-    \\    float coeff[TN];
-    \\    #pragma clang loop unroll(full)
-    \\#ifdef SUSHI_METALLIB
-    \\    for (int tn = 0; tn < TN; ++tn) coeff[tn] = sushi_fc_ld(rows, vec_off[v] + size_t(bn + tn), T_DT);
-    \\#else
-    \\    for (int tn = 0; tn < TN; ++tn) coeff[tn] = static_cast<float>(vec[v][bn + tn]);
-    \\#endif
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; ++tn) result[v][tm] += inter[tm][tn] * coeff[tn];
-    \\  }
-    \\  bn += BLOCK;
-    \\}
-    \\if (KDIM - n_iter * BLOCK > 0) {
-    \\  float inter[TM][TN];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; ++tm)
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tn = 0; tn < TN; ++tn) inter[tm][tn] = (bn + tn < KDIM) ? static_cast<float>(mat[r_off[tm] + bn + tn]) : 0.0f;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int v = 0; v < NV; ++v) {
-    \\    float coeff[TN];
-    \\    #pragma clang loop unroll(full)
-    \\#ifdef SUSHI_METALLIB
-    \\    for (int tn = 0; tn < TN; ++tn) coeff[tn] = (bn + tn < KDIM) ? sushi_fc_ld(rows, vec_off[v] + size_t(bn + tn), T_DT) : 0.0f;
-    \\#else
-    \\    for (int tn = 0; tn < TN; ++tn) coeff[tn] = (bn + tn < KDIM) ? static_cast<float>(vec[v][bn + tn]) : 0.0f;
-    \\#endif
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; ++tn) result[v][tm] += inter[tm][tn] * coeff[tn];
-    \\  }
-    \\}
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV; ++v)
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; ++tm) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (ushort sn = 16; sn >= 1; sn >>= 1) result[v][tm] += metal::simd_shuffle_down(result[v][tm], sn);
-    \\  }
-    \\if (lane == 0u) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int v = 0; v < NV; ++v) if (uint(v) < count) {
-    \\#ifdef SUSHI_METALLIB
-    \\    const size_t o_off = (size_t)picks[(start + uint(v)) * 2u + 1u] * (size_t)NDIM + (size_t)row0;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm) {
-    \\      if (int(row0) + tm < NDIM) sushi_fc_st(out, o_off + size_t(tm), result[v][tm], OT_DT);
-    \\    }
-    \\#else
-    \\    device OT* o = out + (size_t)picks[(start + uint(v)) * 2u + 1u] * (size_t)NDIM + (size_t)row0;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm) {
-    \\      if (int(row0) + tm < NDIM) o[tm] = static_cast<OT>(result[v][tm]);
-    \\    }
-    \\#endif
-    \\  }
-    \\}
-;
+pub const mv_source = arch_msl.step5_expert_mv.mv_source;
 
 var mv_kernel: ?api.Kernel = null;
 
@@ -139,158 +33,7 @@ fn getMvKernel() !api.Kernel {
 
 // ── Fused Gate + Up + Clamped SwiGLU (`sushi_step5_expert_gate_up_mv`) ───────────────────────────
 
-pub const gate_up_source: [:0]const u8 =
-    \\constexpr int TM = 4;
-    \\constexpr int TN = 4;
-    \\constexpr int BLOCK = 32 * TN;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint g = threadgroup_position_in_grid.x;
-    \\const uint row0 = (threadgroup_position_in_grid.y * 4u + sg) * uint(TM);
-    \\if (row0 >= uint(NDIM)) return;
-    \\const uint expert = groups[g * 3u];
-    \\const uint start = groups[g * 3u + 1u];
-    \\const uint count = groups[g * 3u + 2u];
-    \\if (count == 0u) return;
-    \\const size_t mat_off = ((size_t)expert * (size_t)NDIM + (size_t)row0) * (size_t)KDIM;
-    \\const device bfloat16_t* gmat = gate_bank + mat_off;
-    \\const device bfloat16_t* umat = up_bank + mat_off;
-    \\int r_off[TM];
-    \\#pragma clang loop unroll(full)
-    \\for (int tm = 0; tm < TM; ++tm) r_off[tm] = (int(row0) + tm < NDIM) ? (tm * KDIM) : 0;
-    \\#ifdef SUSHI_METALLIB
-    \\size_t vec_off[NV];
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV; ++v) {
-    \\  const uint pick = start + (uint(v) < count ? uint(v) : 0u);
-    \\  vec_off[v] = (size_t)picks[pick * 2u] * (size_t)KDIM;
-    \\}
-    \\#else
-    \\const device T* vec[NV];
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV; ++v) {
-    \\  const uint pick = start + (uint(v) < count ? uint(v) : 0u);
-    \\  vec[v] = rows + (size_t)picks[pick * 2u] * (size_t)KDIM;
-    \\}
-    \\#endif
-    \\float g_res[NV][TM];
-    \\float u_res[NV][TM];
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV; ++v)
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; ++tm) { g_res[v][tm] = 0.0f; u_res[v][tm] = 0.0f; }
-    \\const int n_iter = KDIM / BLOCK;
-    \\int bn = int(lane) * TN;
-    \\for (int i = 0; i < n_iter; ++i) {
-    \\  float coeff[NV][TN];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int v = 0; v < NV; ++v)
-    \\    #pragma clang loop unroll(full)
-    \\#ifdef SUSHI_METALLIB
-    \\    for (int tn = 0; tn < TN; ++tn) coeff[v][tn] = sushi_fc_ld(rows, vec_off[v] + size_t(bn + tn), T_DT);
-    \\#else
-    \\    for (int tn = 0; tn < TN; ++tn) coeff[v][tn] = static_cast<float>(vec[v][bn + tn]);
-    \\#endif
-    \\  {
-    \\    float inter[TM][TN];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; ++tn) inter[tm][tn] = static_cast<float>(gmat[r_off[tm] + bn + tn]);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int v = 0; v < NV; ++v)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tm = 0; tm < TM; ++tm)
-    \\        #pragma clang loop unroll(full)
-    \\        for (int tn = 0; tn < TN; ++tn) g_res[v][tm] += inter[tm][tn] * coeff[v][tn];
-    \\  }
-    \\  {
-    \\    float inter[TM][TN];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; ++tn) inter[tm][tn] = static_cast<float>(umat[r_off[tm] + bn + tn]);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int v = 0; v < NV; ++v)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tm = 0; tm < TM; ++tm)
-    \\        #pragma clang loop unroll(full)
-    \\        for (int tn = 0; tn < TN; ++tn) u_res[v][tm] += inter[tm][tn] * coeff[v][tn];
-    \\  }
-    \\  bn += BLOCK;
-    \\}
-    \\if (KDIM - n_iter * BLOCK > 0) {
-    \\  float coeff[NV][TN];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int v = 0; v < NV; ++v)
-    \\    #pragma clang loop unroll(full)
-    \\#ifdef SUSHI_METALLIB
-    \\    for (int tn = 0; tn < TN; ++tn) coeff[v][tn] = (bn + tn < KDIM) ? sushi_fc_ld(rows, vec_off[v] + size_t(bn + tn), T_DT) : 0.0f;
-    \\#else
-    \\    for (int tn = 0; tn < TN; ++tn) coeff[v][tn] = (bn + tn < KDIM) ? static_cast<float>(vec[v][bn + tn]) : 0.0f;
-    \\#endif
-    \\  {
-    \\    float inter[TM][TN];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; ++tn) inter[tm][tn] = (bn + tn < KDIM) ? static_cast<float>(gmat[r_off[tm] + bn + tn]) : 0.0f;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int v = 0; v < NV; ++v)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tm = 0; tm < TM; ++tm)
-    \\        #pragma clang loop unroll(full)
-    \\        for (int tn = 0; tn < TN; ++tn) g_res[v][tm] += inter[tm][tn] * coeff[v][tn];
-    \\  }
-    \\  {
-    \\    float inter[TM][TN];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tn = 0; tn < TN; ++tn) inter[tm][tn] = (bn + tn < KDIM) ? static_cast<float>(umat[r_off[tm] + bn + tn]) : 0.0f;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int v = 0; v < NV; ++v)
-    \\      #pragma clang loop unroll(full)
-    \\      for (int tm = 0; tm < TM; ++tm)
-    \\        #pragma clang loop unroll(full)
-    \\        for (int tn = 0; tn < TN; ++tn) u_res[v][tm] += inter[tm][tn] * coeff[v][tn];
-    \\  }
-    \\}
-    \\#pragma clang loop unroll(full)
-    \\for (int v = 0; v < NV; ++v)
-    \\  #pragma clang loop unroll(full)
-    \\  for (int tm = 0; tm < TM; ++tm) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (ushort sn = 16; sn >= 1; sn >>= 1) {
-    \\      g_res[v][tm] += metal::simd_shuffle_down(g_res[v][tm], sn);
-    \\      u_res[v][tm] += metal::simd_shuffle_down(u_res[v][tm], sn);
-    \\    }
-    \\  }
-    \\const float lim = as_type<float>(LIMIT_BITS);
-    \\if (lane == 0u) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int v = 0; v < NV; ++v) if (uint(v) < count) {
-    \\    device bfloat16_t* o = out + (size_t)picks[(start + uint(v)) * 2u + 1u] * (size_t)NDIM + (size_t)row0;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm) {
-    \\      if (int(row0) + tm < NDIM) {
-    \\        // Exact BF16 intermediate barrier matching PyTorch Step5MoE gate_proj/up_proj -> clamped_swiglu.
-    \\        const float gf = static_cast<float>(static_cast<bfloat16_t>(g_res[v][tm]));
-    \\        const float uf = static_cast<float>(static_cast<bfloat16_t>(u_res[v][tm]));
-    \\        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gf)));
-    \\        const float sig = (gf < 0.0f) ? y : (1.0f - y);
-    \\        float s = gf * sig;
-    \\        float u = uf;
-    \\        if (lim > 0.0f) {
-    \\          s = metal::min(s, lim);
-    \\          u = metal::clamp(u, -lim, lim);
-    \\        }
-    \\        o[tm] = static_cast<bfloat16_t>(s * u);
-    \\      }
-    \\    }
-    \\  }
-    \\}
-;
+pub const gate_up_source = arch_msl.step5_expert_mv.gate_up_source;
 
 var gate_up_kernel: ?api.Kernel = null;
 
@@ -303,26 +46,7 @@ fn getGateUpKernel() !api.Kernel {
 
 // ── Slot-order weighted top-k gather (`sushi_step5_topk_gather`) ─────────────────────────────────
 
-pub const gather_source: [:0]const u8 =
-    \\const uint col = thread_position_in_grid.x;
-    \\const uint row = thread_position_in_grid.y;
-    \\if (col >= uint(H)) return;
-    \\float acc = 0.0f;
-    \\const size_t base_off = (size_t)row * (size_t)TOP_K * (size_t)H + (size_t)col;
-    \\const size_t w_off = (size_t)row * (size_t)TOP_K;
-    \\for (int s = 0; s < TOP_K; ++s) {
-    \\#ifdef SUSHI_METALLIB
-    \\acc += sushi_fc_ld(slot_out, base_off + (size_t)s * (size_t)H, T_DT) * weights[w_off + (size_t)s];
-    \\#else
-    \\acc += static_cast<float>(slot_out[base_off + (size_t)s * (size_t)H]) * weights[w_off + (size_t)s];
-    \\#endif
-    \\}
-    \\#ifdef SUSHI_METALLIB
-    \\sushi_fc_st(out, (size_t)row * (size_t)H + (size_t)col, acc, OT_DT);
-    \\#else
-    \\out[(size_t)row * (size_t)H + (size_t)col] = static_cast<OT>(acc);
-    \\#endif
-;
+pub const gather_source = arch_msl.step5_expert_mv.gather_source;
 
 var gather_kernel: ?api.Kernel = null;
 

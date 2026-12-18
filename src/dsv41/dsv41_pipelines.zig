@@ -28,7 +28,7 @@ const recipe_env = [_][*:0]const u8{
 /// drafter state, and kernel-selecting env vars; the build part is `cooler_pipelines.buildKey`. Pure over `config` so
 /// `model_load.beginPipelinesAsync` can overlap Metal pipeline preloading with trunk weight I/O.
 pub fn scopeKey(config: *const ModelConfig) [16]u8 {
-    const c = config.dsv41 orelse return @splat('0');
+    const c = @import("dsv41_config.zig").ofPtr(config) orelse return @splat('0');
     const eff_dspark_block: u32 = if (config.drafterOn() and config.loop.folded_dspark_block_size > 0)
         config.loop.folded_dspark_block_size
     else
@@ -429,16 +429,15 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     const arch = @import("arch.zig");
     const cfg_file = @import("dsv41_config.zig");
     const base_own = try cfg_file.parseText(cfg_file.release_config);
-    const base: ModelConfig = .{
+    const base: ModelConfig = (ModelConfig{
         .model_type = "deepseek_v41",
-        .dsv41 = base_own,
         .expert_streaming = true,
         .expert_layout = .exl3_k4,
         .expert_tile_order = .pair_major,
         .expert_resident = true,
         .stream_mtp_head = true,
         .drop_expert = 0,
-    };
+    }).withOwnConfig(base_own);
     const s0 = arch.coolerPipelineScope(&base);
     try testing.expectEqualSlices(u8, &s0, &scopeKey(&base));
 
@@ -472,11 +471,11 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_rates)));
 
     var other_norm = base;
-    other_norm.dsv41.?.norm_topk = !base.dsv41.?.norm_topk;
+    cfg_file.ofMut(&other_norm).?.norm_topk = !cfg_file.ofPtr(&base).?.norm_topk;
     try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_norm)));
 
     var other_targets = base;
-    other_targets.dsv41.?.dspark.targets[0] ^= 1;
+    cfg_file.ofMut(&other_targets).?.dspark.targets[0] ^= 1;
     try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_targets)));
 
     // Loop early-exit salting activates at depth >= 3 via spec (< 1.0) and matches pre-load vs active; `1.0` stays unsalted.
@@ -514,14 +513,14 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     {
         const tp = @import("../tp.zig");
         const plan_api = @import("../tensor/plan/plan_api.zig");
-        const prev_mode = plan_api.session.mode;
-        const prev_planned = tp.planned_size;
+        const prev_mode = plan_api.current().mode;
+        const prev_planned = tp.shared().planned_size;
         defer {
-            plan_api.session.mode = prev_mode;
-            tp.planned_size = prev_planned;
+            plan_api.current().mode = prev_mode;
+            tp.shared().planned_size = prev_planned;
         }
-        plan_api.session.mode = .dry;
-        tp.planned_size = 2;
+        plan_api.current().mode = .dry;
+        tp.shared().planned_size = 2;
         try testing.expectEqualSlices(u8, &scopeKey(&loop_d3), &scopeKey(&loop_d3_exit));
         try testing.expectEqualSlices(u8, &scopeKey(&loop_d3), &scopeKey(&loop_d3_exit_active));
     }
@@ -553,8 +552,8 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     // Non-shader runtime knobs (`max_pos`, `yarn_factor`, `prefillStartWidth`, `loop.depth >= 2`, `loop.cd_omega`, `loop.spec.dir`)
     // share the exact same `coolerPipelineScope`.
     var runtime_tweak = loop_base;
-    runtime_tweak.dsv41.?.max_pos = base.dsv41.?.max_pos / 2;
-    runtime_tweak.dsv41.?.yarn_factor = 4.0;
+    cfg_file.ofMut(&runtime_tweak).?.max_pos = cfg_file.ofPtr(&base).?.max_pos / 2;
+    cfg_file.ofMut(&runtime_tweak).?.yarn_factor = 4.0;
     runtime_tweak.drop_expert = 8;
     runtime_tweak.loop.depth = 4;
     runtime_tweak.loop.spec.depth = 4;

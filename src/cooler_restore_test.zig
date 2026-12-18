@@ -357,7 +357,8 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
             // The gate: one row per forward, so no tick joins two requests and no group goes live.
             try testing.expectEqual(@as(?usize, 1), arch_sched.rowCap(&ld.config));
             try testing.expect(!arch_sched.modelBatches(ld.xfm));
-            const group = &ld.xfm.arch_state.qwen4.ssm_group;
+            const QwenState = @import("arch/registry.zig").Mod(.qwen4).State;
+            const group = &ld.xfm.arch_state.ensure(.qwen4, QwenState).ssm_group;
             var sv: Served = undefined;
             try sv.initTiers(&ld, dir, 1 << 30);
             defer sv.deinit();
@@ -546,7 +547,8 @@ test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurr
                     if (!scheduler.postPrefillTerminal(sch, slot)) try sch.decoding.append(testing.allocator, slot);
                 }
                 for (0..2) |_| try scheduler.runDecodeTick(sch, slots[0..2]);
-                try testing.expect(ld.xfm.arch_state.qwen4.ssm_group.live);
+                const QwenState = @import("arch/registry.zig").Mod(.qwen4).State;
+                try testing.expect(ld.xfm.arch_state.get(QwenState).?.ssm_group.live);
                 for (slots[0..made]) |slot| slot.cancelled.store(true, .release);
                 scheduler.cullDecoding(sch);
             }

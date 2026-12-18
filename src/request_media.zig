@@ -1,20 +1,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("shared_cell.zig");
 const test_note = @import("test_note.zig");
 const fx = @import("request_media_fixtures_test.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
-const model_parse = @import("model_parse.zig");
 const vision_common = @import("vision_common.zig");
 const arch_media = @import("arch/media.zig");
-const arch_registry = @import("arch/registry.zig");
 const log = @import("log.zig");
-const responses_mod = @import("responses.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 const vision_queue = @import("vision_queue.zig");
-const model_load = @import("model_load.zig");
+const model_load_settings = @import("model_load/settings.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const request_parse = @import("request_parse.zig");
@@ -312,14 +310,12 @@ pub fn testOpenAiWire(body: []const u8) !struct { parsed: std.json.Parsed(std.js
     return .{ .parsed = parsed, .wire = wire };
 }
 
-const Processors = struct { qwen: ?chat_mod.VisionPreproc, mimo: ?chat_mod.VisionPreproc, glm5: ?chat_mod.VisionPreproc, dsv41: ?chat_mod.VisionPreproc, step5: ?chat_mod.VisionPreproc };
+const Processors = struct { qwen: ?chat_mod.VisionPreproc, dsv41: ?chat_mod.VisionPreproc, step5: ?chat_mod.VisionPreproc };
 
 fn processors() Processors {
     const cfgs = fx.towerConfigs();
     return .{
         .qwen = if (cfgs[0]) |*c| visionPreprocFromConfig(c) else null,
-        .mimo = if (cfgs[1]) |*c| visionPreprocFromConfig(c) else null,
-        .glm5 = if (cfgs[2]) |*c| visionPreprocFromConfig(c) else null,
         .dsv41 = testVp("deepseek_v41"),
         .step5 = testVp("step5_vl"),
     };
@@ -665,7 +661,7 @@ test "a request whose image will not decode is refused naming it when it is keye
 /// model answered the text alone (a 200 with a hallucinated "Sky" for a house).
 /// A streamed load left its tower off only because nothing asked for it (not `--no-vision`).
 fn streamedTowerOffByDefault(config: *const model_mod.ModelConfig) bool {
-    const choice = model_load.visionChoiceFor(config, true);
+    const choice = model_load_settings.visionChoiceFor(config, true);
     return config.expert_streaming and config.has_vision and !choice.on and choice.source == .default;
 }
 
@@ -698,14 +694,14 @@ test "mediaRejectReason: media on a tower-less model is refused by name, text pa
 test "only a streamed load whose tower is off by default names --vision in its media refusal" {
     try test_note.needArchs(&.{"dsv41"});
     const t = std.testing;
-    const saved = model_settings.vision_flag;
-    defer model_settings.vision_flag = saved;
+    const saved = model_settings.shared().vision_flag;
+    defer model_settings.shared().vision_flag = saved;
     var cfg = model_mod.ModelConfig{ .has_vision = true, .expert_streaming = true };
-    model_settings.vision_flag = null;
+    model_settings.shared().vision_flag = null;
     try t.expect(streamedTowerOffByDefault(&cfg));
-    model_settings.vision_flag = false;
+    model_settings.shared().vision_flag = false;
     try t.expect(!streamedTowerOffByDefault(&cfg));
-    model_settings.vision_flag = null;
+    model_settings.shared().vision_flag = null;
     cfg.overrides.vision = false;
     try t.expect(!streamedTowerOffByDefault(&cfg));
     cfg.overrides.vision = null;
@@ -717,7 +713,7 @@ test "only a streamed load whose tower is off by default names --vision in its m
     // DeepSeek-V4.1 streams WITH its tower, so there is nothing to name.
     var ds = model_mod.ModelConfig{ .has_vision = true, .expert_streaming = true, .model_type = "deepseek_v41" };
     try t.expect(!streamedTowerOffByDefault(&ds));
-    model_settings.vision_flag = false;
+    model_settings.shared().vision_flag = false;
     try t.expect(!streamedTowerOffByDefault(&ds));
 }
 
@@ -725,11 +721,11 @@ test "only a streamed load whose tower is off by default names --vision in its m
 /// surface's error sender ships.
 pub const MediaFault = @import("scheduler/services.zig").MediaFault;
 
-fn imageDecodeFault(pos: WirePos, reason: []const u8) MediaFault {
+pub fn imageDecodeFault(pos: WirePos, reason: []const u8) MediaFault {
     return MediaFault.init(false, "{s}[{d}]: image could not be decoded: {s}", .{ pos.list, pos.index, reason });
 }
 
-fn imageCountFault(n_images: usize) MediaFault {
+pub fn imageCountFault(n_images: usize) MediaFault {
     return MediaFault.init(false, "the request carries {d} images; at most {d} are accepted", .{ n_images, chat_mod.MAX_REQUEST_IMAGES });
 }
 
@@ -790,15 +786,6 @@ fn imageRejectReason(url: []const u8) []const u8 {
     const sep = base64Marker(url) orelse return "the data URL is not base64 (data:image/jpeg|png|gif|bmp|webp;base64,...)";
     if (!isBase64PayloadValid(url[sep + 8 ..])) return "the base64 payload is malformed";
     return "the payload is not a readable JPEG, PNG, GIF, BMP or WebP image";
-}
-
-pub fn responsesMediaRefusal(pi: *const responses_mod.ParsedInput) ?MediaFault {
-    if (pi.n_images > chat_mod.MAX_REQUEST_IMAGES) return imageCountFault(pi.n_images);
-    const f = pi.media_fault orelse return null;
-    return switch (f.kind) {
-        .undecodable_image => imageDecodeFault(.{ .list = "input", .index = f.item }, f.reason),
-        .unsupported_audio => MediaFault.init(false, "input[{d}]: input_audio is not supported by this model", .{f.item}),
-    };
 }
 
 /// `responses.ImageUrlDecoder`: decode into `list`, or say why not.
@@ -961,7 +948,7 @@ pub fn visionEncodeAvailable(config: *const model_mod.ModelConfig) u64 {
 }
 
 /// One media block of the expanded prompt, in prompt order.
-const PlacedMedia = struct { kind: chat_mod.MediaPart.Kind, start: usize, rows: usize, token_len: usize = 0 };
+const PlacedMedia = chat_mod.PlacedMedia;
 
 const MediaPlacement = struct {
     ids: []u32,
@@ -1007,27 +994,11 @@ fn archExpandImage(
     im: chat_mod.ImageData,
     token: u32,
 ) !?usize {
-    inline for (comptime std.meta.tags(arch_registry.Tag)) |tag| {
-        const M = arch_registry.Mod(tag).media;
-        if (M.claims(config)) {
-            if (comptime @hasDecl(M, "expandImage")) {
-                return try M.expandImage(allocator, out, items, config, tokenizer, im, token);
-            }
-            return null;
-        }
-    }
-    return null;
+    return arch_media.expandImage(allocator, out, items, config, tokenizer, im, token);
 }
 
 fn archDecodeTilePayload(allocator: std.mem.Allocator, encoded: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
-    inline for (comptime std.meta.tags(arch_registry.Tag)) |tag| {
-        const M = arch_registry.Mod(tag).media;
-        if (M.mode == vp.mode) {
-            if (comptime @hasDecl(M, "decodeTilePayload")) return M.decodeTilePayload(allocator, encoded, vp);
-            return null;
-        }
-    }
-    return null;
+    return arch_media.decodeTilePayload(allocator, encoded, vp);
 }
 
 fn archExpandImageTiles(
@@ -1039,60 +1010,52 @@ fn archExpandImageTiles(
     user_idx_map: *std.ArrayList(usize),
     bad_image: *usize,
 ) !bool {
-    inline for (comptime std.meta.tags(arch_registry.Tag)) |tag| {
-        const M = arch_registry.Mod(tag).media;
-        if (M.claims(config)) {
-            if (comptime @hasDecl(M, "expandRgbToTileImages") and @hasDecl(M, "needsTileExpansion")) {
-                const vp = M.preproc(config);
-                // `needsTileExpansion` plans the image's patch grid, so its answer
-                // is kept for the second pass rather than recomputed per image.
-                const needs = allocator.alloc(bool, flat_images.len) catch return error.OutOfMemory;
-                defer allocator.free(needs);
-                var any_needs = false;
-                for (flat_images, 0..) |im, i| {
-                    needs[i] = M.needsTileExpansion(vp, im);
-                    any_needs = any_needs or needs[i];
-                }
-                if (!any_needs) return false;
-                for (flat_images, 0..) |im, ui| {
-                    if (!needs[ui]) {
-                        try out_images.append(allocator, im);
-                        try user_idx_map.append(allocator, ui);
-                        continue;
-                    }
-                    if (!im.undecoded) {
-                        bad_image.* = ui;
-                        return error.ImageUndecodable;
-                    }
-                    const started = monotonicNs();
-                    const rgb = decodeRgbOwned(allocator, im.pixels) orelse {
-                        media_decode_ns += monotonicNs() - started;
-                        bad_image.* = ui;
-                        return error.ImageUndecodable;
-                    };
-                    defer rgb.deinit(allocator);
-                    if (rgb.w != im.width or rgb.h != im.height) {
-                        media_decode_ns += monotonicNs() - started;
-                        bad_image.* = ui;
-                        return error.ImageUndecodable;
-                    }
-                    const n_tiles = M.expandRgbToTileImages(allocator, rgb.rgb, rgb.h, rgb.w, vp, out_images, owned_buffers) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => {
-                            media_decode_ns += monotonicNs() - started;
-                            bad_image.* = ui;
-                            return error.ImageUndecodable;
-                        },
-                    };
-                    media_decode_ns += monotonicNs() - started;
-                    try user_idx_map.appendNTimes(allocator, ui, n_tiles);
-                }
-                return true;
-            }
-            return false;
-        }
+    const hooks = arch_media.tileExpansionHooks(config) orelse return false;
+    const vp = hooks.vp;
+    // `needsTileExpansion` plans the image's patch grid, so its answer
+    // is kept for the second pass rather than recomputed per image.
+    const needs = allocator.alloc(bool, flat_images.len) catch return error.OutOfMemory;
+    defer allocator.free(needs);
+    var any_needs = false;
+    for (flat_images, 0..) |im, i| {
+        needs[i] = hooks.needs(vp, im);
+        any_needs = any_needs or needs[i];
     }
-    return false;
+    if (!any_needs) return false;
+    for (flat_images, 0..) |im, ui| {
+        if (!needs[ui]) {
+            try out_images.append(allocator, im);
+            try user_idx_map.append(allocator, ui);
+            continue;
+        }
+        if (!im.undecoded) {
+            bad_image.* = ui;
+            return error.ImageUndecodable;
+        }
+        const started = monotonicNs();
+        const rgb = decodeRgbOwned(allocator, im.pixels) orelse {
+            media_decode_ns += monotonicNs() - started;
+            bad_image.* = ui;
+            return error.ImageUndecodable;
+        };
+        defer rgb.deinit(allocator);
+        if (rgb.w != im.width or rgb.h != im.height) {
+            media_decode_ns += monotonicNs() - started;
+            bad_image.* = ui;
+            return error.ImageUndecodable;
+        }
+        const n_tiles = hooks.expand(allocator, rgb.rgb, rgb.h, rgb.w, vp, out_images, owned_buffers) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                media_decode_ns += monotonicNs() - started;
+                bad_image.* = ui;
+                return error.ImageUndecodable;
+            },
+        };
+        media_decode_ns += monotonicNs() - started;
+        try user_idx_map.appendNTimes(allocator, ui, n_tiles);
+    }
+    return true;
 }
 
 /// Expand each template placeholder to its block's run of pad tokens: the
@@ -1198,7 +1161,7 @@ fn mediaChain(
     const out = try allocator.alloc(prefix_cache_mod.MediaSpan, placed.len);
     errdefer allocator.free(out);
     // A bf16 tower and the requantized one give other rows for the same pixels.
-    var prev: u64 = if (vision_common.vision_bf16) 0x5ec0de_bf16 else 0x5ec0de_a8;
+    var prev: u64 = if (vision_common.shared().vision_bf16) 0x5ec0de_bf16 else 0x5ec0de_a8;
     var next_image: usize = 0;
     var next_video: usize = 0;
     for (placed, out) |p, *span| {
@@ -1258,8 +1221,8 @@ fn keyMedia(
         any_undecoded = any_undecoded or im.undecoded;
     }
     if (!any_undecoded) return mediaChain(allocator, placed, images, videos, null);
-    key_window_gate.acquire();
-    defer key_window_gate.release();
+    shared().key_window_gate.acquire();
+    defer shared().key_window_gate.release();
     var window = vision_queue.ImageDecodeWindow{ .allocator = allocator, .config = config, .decode = &decodeEncodedImage, .images = views };
     defer window.deinit();
     defer media_decode_ns += window.decode_ns;
@@ -1447,21 +1410,6 @@ test "visionPreprocFromConfig threads each tower's processor bounds" {
         try std.testing.expectEqual(@as(u32, 16777216), qwen.max_pixels);
     }
 
-    const mimo_config: model_mod.ModelConfig = .{
-        .mimo_vision = true,
-        .qv_patch = 16,
-        .qv_temporal_patch = 2,
-        .qv_merge = 2,
-        .qv_min_pixels = 8192,
-        .qv_max_pixels = 8388608,
-    };
-    if (arch_media.claimed(&mimo_config)) {
-        const mimo = visionPreprocFromConfig(&mimo_config);
-        try std.testing.expect(arch_media.modeNamed("mimo") == mimo.mode);
-        try std.testing.expectEqual(@as(u32, 8192), mimo.min_pixels);
-        try std.testing.expectEqual(@as(u32, 8388608), mimo.max_pixels);
-    }
-
     if (arch_media.testConfig("step5_vl")) |step5_config| {
         const step5 = visionPreprocFromConfig(&step5_config);
         try std.testing.expect(arch_media.modeNamed("step5") == step5.mode);
@@ -1636,8 +1584,14 @@ const KeyWindowGate = struct {
     }
 };
 
-var media_decode_gate: DecodeGate = .{};
-var key_window_gate: KeyWindowGate = .{};
+pub const SharedState = struct {
+    media_decode_gate: DecodeGate = .{},
+    key_window_gate: KeyWindowGate = .{},
+};
+pub const state_cell = shared_cell.Shared(SharedState, "request_media_state", .{});
+inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 const ImageCodec = enum { stb, webp };
 const ImageHeader = struct {
@@ -2742,8 +2696,8 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
     };
     const px_est: u64 = @as(u64, hdr.w) * @as(u64, hdr.h);
     const working_bytes: u64 = px_est * (if (hdr.codec == .stb or hdr.can_have_alpha) @as(u64, 7) else @as(u64, 6));
-    media_decode_gate.acquire(working_bytes);
-    defer media_decode_gate.release(working_bytes);
+    shared().media_decode_gate.acquire(working_bytes);
+    defer shared().media_decode_gate.release(working_bytes);
 
     switch (hdr.codec) {
         .stb => {
@@ -3006,8 +2960,8 @@ fn decodeVideoContainerChecked(
     // Gate concurrent transient video decode working sets against `H-01` using a decoded working-set floor
     // so small highly-compressed H.264/HEVC streams cannot bypass `MAX_CONCURRENT_DECODE_BYTES`.
     const gate_bytes = videoContainerGateBytes(container_bytes.len);
-    media_decode_gate.acquire(gate_bytes);
-    defer media_decode_gate.release(gate_bytes);
+    shared().media_decode_gate.acquire(gate_bytes);
+    defer shared().media_decode_gate.release(gate_bytes);
 
     var extracted: SushiVideoFrames = .{};
     const rc = sushi_extract_video_frames(
@@ -3363,15 +3317,13 @@ test "the largest-image encode bill covers any single image the tower's processo
     }
 }
 
-test "the largest-image reserve covers the rows the runtime bills of any image Hy4 and DeepSeek admit" {
-    var hy4 = try model_parse.parseConfigText(std.Io.Threaded.global_single_threaded.io(), std.testing.allocator, "", @import("hy4flash/hy4_config.zig").release_config);
-    defer hy4.deinit(std.testing.allocator);
+test "the largest-image reserve covers the rows the runtime bills of any image DeepSeek and Step-5 admit" {
     const dsv_full = arch_media.testConfig("deepseek_v41");
-    const dsv: ?model_mod.ModelConfig = if (dsv_full) |f| .{ .model_type = "deepseek_v41", .dsv41 = f.dsv41 } else null;
+    const dsv: ?model_mod.ModelConfig = if (dsv_full) |f| .{ .model_type = "deepseek_v41", .own_cfg = f.own_cfg } else null;
     const step5 = arch_media.testConfig("step5_vl");
     // The tall and wide extremes put the most newline rows beside the fewest cells.
     const sides = [_][2]u32{ .{ 73728, 32 }, .{ 32, 73728 }, .{ 20000, 20000 }, .{ 4321, 3210 }, .{ 30000, 64 }, .{ 64, 30000 } };
-    for ([_]?model_mod.ModelConfig{ hy4, dsv, step5 }) |row| {
+    for ([_]?model_mod.ModelConfig{ dsv, step5 }) |row| {
         const config = row orelse continue;
         const reserve = arch_media.largestImageEncodeBytes(&config);
         const vp = visionPreprocFromConfig(&config);
@@ -3409,24 +3361,6 @@ test "towerFitFault admits an image at the 1536^2 cap when 9 GB is free" {
     // Measured per-block peak at 96x96 patches: 6.1 GB (`qwen vision ubench`).
     const cap = [_]chat_mod.ImageData{testGridImage(96, 96, "")};
     try std.testing.expect(towerFitFault(&config, &cap, &.{}, 2304, 9_000_000_000) == null);
-}
-
-test "towerFitFault bills a MiMo image by the MiMo-ViT's measured scratch, not score sheets" {
-    var config = model_mod.ModelConfig{};
-    config.mimo_vision = true;
-    if (!arch_media.claimed(&config)) return;
-    config.qv_heads = 32;
-    config.mvit_kv_heads = 8;
-    config.qv_head_dim = 64;
-    config.qv_hidden = 1280;
-    config.qv_intermediate = 4608;
-    config.qv_out_hidden = 4096;
-    // The engine's 1536^2 cap: 96x96 patches. N^2 score sheets would bill ~33 GB.
-    const cap = [_]chat_mod.ImageData{testGridImage(96, 96, "")};
-    const need = arch_media.scratchBytes(&config, 9216);
-    try std.testing.expect(need < 3 * (1 << 30));
-    try std.testing.expect(towerFitFault(&config, &cap, &.{}, 2304, 3 * (1 << 30)) == null);
-    try std.testing.expect(towerFitFault(&config, &cap, &.{}, 2304, need / 2) != null);
 }
 
 test "towerFitFault refuses an encode whose scratch does not fit, naming both sizes" {
@@ -3633,13 +3567,13 @@ test "mediaChain keys every block by its content and the blocks before it (invar
 }
 
 test "mediaChain keys the same pixels apart under a bf16 tower and the requantized one" {
-    const saved = vision_common.vision_bf16;
-    defer vision_common.vision_bf16 = saved;
+    const saved = vision_common.shared().vision_bf16;
+    defer vision_common.shared().vision_bf16 = saved;
     const img = testGridImage(2, 2, "pixels-a");
     const placed = [_]PlacedMedia{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }};
     var keys: [2][2]u64 = undefined;
     for ([_]bool{ false, true }, &keys) |bf16, *pair| {
-        vision_common.vision_bf16 = bf16;
+        vision_common.shared().vision_bf16 = bf16;
         for (pair) |*k| {
             const chain = try mediaChain(std.testing.allocator, &placed, &.{img}, &.{}, null);
             defer std.testing.allocator.free(chain);
@@ -3766,8 +3700,8 @@ test "DeepSeek vision serving: the processor carries the release's budgets, a pl
     const bill = visionEncodeBill(&cfg, &images, &.{}, placed.rows);
     try std.testing.expectEqual(@as(u64, 1530), bill.largest_group_patches);
     const input_bytes: u64 = 1530 * 588 * 4;
-    const output_bytes: u64 = 194 * 5120 * 2;
-    try std.testing.expectEqual(arch_media.scratchBytes(&cfg, 1530) + input_bytes + 3 * output_bytes, bill.bytes);
+    const media_bytes: u64 = std.mem.alignForward(u64, 194 * 5120 * 2, std.heap.page_size_min);
+    try std.testing.expectEqual(media_bytes + input_bytes, bill.bytes);
 
     // The reserve a streamed load keeps covers the largest image the processor admits.
     const reserve = arch_media.largestImageEncodeBytes(&cfg);
@@ -3783,14 +3717,19 @@ test "DeepSeek vision serving: the processor carries the release's budgets, a pl
     try std.testing.expect(largest * 10 >= reserve * 8);
 }
 
-test "DeepSeek's image-encode bill, which is also its transient cap, covers a quarter over the measured peak" {
+test "DeepSeek's Cooler image-encode bill prices Media buffer plus host input pixels" {
     const cfg = arch_media.testConfig("deepseek_v41") orelse return;
-    // One 1031-token image of 8463 patches peaked at 1.111 GiB of MLX's own bytes (binary 26a28040, budget 108).
+    // Under D97 Cooler, ViT scratch lives in the pre-allocated static wide arena (`p.encode`), so per-request
+    // `visionEncodeBill` bills the page-aligned `[1, rows, 5120]` BF16 Media buffer plus host f32 patch bytes.
     const images = [_]chat_mod.ImageData{testGridImage(91, 93, "")};
-    // Less the 0.052 GiB a decode forward holds before the encode starts: the cap is over that level.
-    const added: u64 = 1_137_000_000;
-    try std.testing.expect(visionEncodeBill(&cfg, &images, &.{}, 1031).bytes >= added * 5 / 4);
-    try std.testing.expect(arch_media.largestImageEncodeBytes(&cfg) >= added * 5 / 4);
+    const patches: u64 = 91 * 93;
+    const input_bytes: u64 = patches * 588 * 4;
+    const media_bytes: u64 = std.mem.alignForward(u64, 1031 * 5120 * 2, std.heap.page_size_min);
+    try std.testing.expectEqual(media_bytes + input_bytes, visionEncodeBill(&cfg, &images, &.{}, 1031).bytes);
+    const vp = visionPreprocFromConfig(&cfg);
+    const max_patches: u64 = arch_media.maxImagePatches(vp);
+    const max_media: u64 = std.mem.alignForward(u64, @as(u64, arch_media.maxImageRows(vp)) * 5120 * 2, std.heap.page_size_min);
+    try std.testing.expectEqual(max_media + max_patches * 588 * 4, arch_media.largestImageEncodeBytes(&cfg));
 }
 
 const test_gif_2x2 = [_]u8{ 71, 73, 70, 56, 57, 97, 2, 0, 2, 0, 129, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 44, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 3, 68, 52, 5, 0, 59 };
@@ -3821,10 +3760,6 @@ test "an image decodes to the pixels, size and grid each processor has always ma
     const rows = [_]struct { vp: ?chat_mod.VisionPreproc, url: []const u8, want: [5]u64 }{
         .{ .vp = procs.qwen, .url = test_png_0, .want = .{ 96, 64, 4, 6, 4149077796133081678 } },
         .{ .vp = procs.qwen, .url = test_png_1, .want = .{ 64, 64, 4, 4, 2194103195719558942 } },
-        .{ .vp = procs.mimo, .url = test_png_0, .want = .{ 128, 96, 6, 8, 9862854407119173112 } },
-        .{ .vp = procs.mimo, .url = test_png_1, .want = .{ 128, 96, 6, 8, 4374061203260551084 } },
-        .{ .vp = procs.glm5, .url = test_png_0, .want = .{ 140, 112, 8, 10, 5397997143288389027 } },
-        .{ .vp = procs.glm5, .url = test_png_1, .want = .{ 140, 112, 8, 10, 6535369521751602873 } },
         .{ .vp = procs.dsv41, .url = test_png_0, .want = .{ 630, 476, 34, 45, 15322854265658043389 } },
         .{ .vp = procs.dsv41, .url = test_png_1, .want = .{ 630, 476, 34, 45, 811190763718401708 } },
     };
@@ -3841,8 +3776,6 @@ test "a video decodes to the temporal groups its processor has always made, and 
     const frames = [_][]const u8{ test_png_0, test_png_0, test_png_0 };
     const rows = [_]struct { vp: ?chat_mod.VisionPreproc, want: ?[4]u64 }{
         .{ .vp = procs.qwen, .want = .{ 2, 4, 6, 9758287172417293698 } },
-        .{ .vp = procs.mimo, .want = null },
-        .{ .vp = procs.glm5, .want = .{ 2, 6, 8, 14908883078156105200 } },
         .{ .vp = procs.dsv41, .want = null },
     };
     for (rows) |r| {
@@ -3891,23 +3824,18 @@ test "M-RoPE positions of a prompt's blocks exist only for a tower that declares
         try std.testing.expectEqual(@as(i32, -2), qwen.delta);
         try std.testing.expectEqual(@as(u64, 2718383550012186370), std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(qwen.pos.?)));
     }
-    if (cfgs[1]) |*cfg| {
-        cfg.image_token_id = 9;
-        const mimo = try arch_media.mropePositions(a, &ids, &images, &videos, cfg);
-        try std.testing.expectEqual(@as(?[]const i32, null), mimo.pos);
-    }
 }
 
 test "the reserve a streamed load keeps for the largest image is pinned per tower" {
     const cfgs = fx.towerConfigs();
-    const want = [_]u64{ 1770396672, 2256535552, 5814411264 };
+    const want = [_]u64{1770396672};
     for (cfgs, want) |row, bytes| {
         const cfg = row orelse continue;
         try std.testing.expectEqual(bytes, arch_media.largestImageEncodeBytes(&cfg));
     }
     const full = arch_media.testConfig("deepseek_v41") orelse return;
-    const dsv: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = full.dsv41 };
-    try std.testing.expectEqual(@as(u64, 123627520), arch_media.largestImageEncodeBytes(&dsv));
+    const dsv: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .own_cfg = full.own_cfg };
+    try std.testing.expectEqual(@as(u64, 66998272), arch_media.largestImageEncodeBytes(&dsv));
 }
 
 test "a chat history call whose arguments are a JSON object keeps them" {
@@ -4198,7 +4126,7 @@ test "H-01: WebP opaque decode stays straight RGB and transparent WebP composite
 test "H-01: oversized video frame count is refused with 400 before decoding frames" {
     const a = std.testing.allocator;
     const procs = processors();
-    const vp = procs.qwen orelse procs.glm5 orelse return;
+    const vp = procs.qwen orelse return;
     var body = std.ArrayList(u8).empty;
     defer body.deinit(a);
     try body.appendSlice(a, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"fps\":2,\"frames\":[");
@@ -4222,7 +4150,7 @@ test "H-01: oversized video frame count is refused with 400 before decoding fram
 test "H-01: video total pixel budget and oversized frame headers are refused before pixel decode" {
     const a = std.testing.allocator;
     const procs = processors();
-    const vp = procs.qwen orelse procs.glm5 orelse return;
+    const vp = procs.qwen orelse return;
     // 17 frames of 4096x4096 PNG headers = 272 MiPx > MAX_VIDEO_SOURCE_PIXELS (256 MiPx), refused in pass 1.
     const png_4k = try craftedPngHeaderBytes(a, 4096, 4096);
     defer a.free(png_4k);

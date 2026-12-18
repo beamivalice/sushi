@@ -8,6 +8,7 @@ const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const arch_media = @import("../arch/media.zig");
+const dsv41_config = @import("dsv41_config.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 
 pub const mode = .dsv41;
@@ -16,17 +17,17 @@ pub const scratchBytes = dsv41_vision.encodeScratchBytes;
 
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) ?u64 {
     if (!@import("../cooler_side.zig").onEngine(config)) return null;
-    const c = config.dsv41 orelse return null;
+    const c = dsv41_config.ofPtr(config) orelse return null;
     if (c.vision == null) return null;
     return @import("dsv41_encode_plan.zig").mediaBytes(c.dim, rows) +| input_bytes;
 }
 
 pub fn claims(config: *const model.ModelConfig) bool {
-    return arch_config.isOf(config, "dsv41") or config.dsv41 != null;
+    return arch_config.isOf(config, "dsv41") or dsv41_config.ofPtr(config) != null;
 }
 
 pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
-    const c = config.dsv41 orelse return .{};
+    const c = dsv41_config.ofPtr(config) orelse return .{};
     const v = c.vision orelse return .{};
     return .{
         .mode = .dsv41,

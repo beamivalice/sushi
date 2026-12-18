@@ -1,6 +1,7 @@
 //! The one place a command-line failure becomes a sentence a user can act on. MLX-free.
 //! A caller names the flag or path it was reading beside the sentence; the sentence says what to do.
 const std = @import("std");
+const err_name = @import("err_name.zig");
 
 /// What `err` means at the command line. Never empty: a site that returns an error without logging still exits with this
 /// line, so a short repeat of a line logged above is the price of never exiting silent.
@@ -44,7 +45,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.BadPromptJsonl => "a line of the prompt file is not a prompt",
         error.CalibFileMissing => "the --calib file does not exist",
         error.TpLost => "tensor-parallel peer link lost",
-        else => @errorName(err),
+        else => err_name.format(err),
     };
 }
 

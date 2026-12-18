@@ -44,7 +44,7 @@ pub fn oraclePrompt(
     defer a.free(path);
     const io = std.Io.Threaded.global_single_threaded.io();
     std.Io.Dir.cwd().access(io, path, .{}) catch return seededPrompt(a, dir, fallback_len, seed);
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var w = model_weights.Weights.init(a);
     defer w.deinit();

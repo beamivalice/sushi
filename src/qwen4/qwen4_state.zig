@@ -55,14 +55,6 @@ pub const State = struct {
     gdn_eps: ?mlx.mlx_array = null,
     gdn_zero_state: ?mlx.mlx_array = null,
     gdn_zero_conv: ?mlx.mlx_array = null,
-    /// exp(-exp(A_log)·softplus(a+dt_bias)) as one kernel.
-    compiled_gdn_gate: ?mlx.mlx_closure = null,
-    /// The hyper-connection elementwise tails, one kernel each: silu(down), mean(σ(up)·normed), 2σ(inject),
-    /// stream + out·inj.
-    compiled_hc_silu: ?mlx.mlx_closure = null,
-    compiled_hc_mix: ?mlx.mlx_closure = null,
-    compiled_hc_inj: ?mlx.mlx_closure = null,
-    compiled_hc_write: ?mlx.mlx_closure = null,
     ssm_group: trunk.PersistentSsmGroup = .{},
     /// The batched decode's async-eval layer stride (0 = off); serial decode uses the trunk's `decode_async_ladder`.
     decode_async_ladder: u32 = 0,
@@ -134,8 +126,8 @@ pub const State = struct {
     pub const draftShortlists = qwen4_mtp.qwen4DraftShortlistsBatched;
     pub const markHeadCheckpoint = qwen4_mtp.qwen4MtpMarkQsaLeftover;
 
-    pub fn logHeadCheckpointFailure(e: anyerror) void {
-        log.debug("[qwen4] MTP head leftover mark failed: {s}\n", .{@errorName(e)});
+    pub fn logHeadCheckpointFailure(err_str: []const u8) void {
+        log.debug("[qwen4] MTP head leftover mark failed: {s}\n", .{err_str});
     }
     pub const markTablesStale = qwen4_qsa.markQsaPooledRopeStale;
     pub const resetTables = qwen4_qsa.resetQsaPooledRope;
@@ -150,14 +142,8 @@ pub const State = struct {
         return load(self, args);
     }
 
-    /// Frees the compiled closures; the forward falls back to the unfused ops until they are compiled again.
-    pub fn clearCompiled(self: *State) void {
-        const closures = .{ &self.compiled_gdn_gate, &self.compiled_hc_silu, &self.compiled_hc_mix, &self.compiled_hc_inj, &self.compiled_hc_write };
-        inline for (closures) |c| {
-            if (c.*) |closure| _ = mlx.mlx_closure_free(closure);
-            c.* = null;
-        }
-    }
+    /// No-op on Sushi Cooler (zero MLX JIT closures).
+    pub fn clearCompiled(_: *State) void {}
 
     /// Frees what `init` made and what the forward grew beside it; safe to call twice.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
@@ -200,18 +186,41 @@ pub const State = struct {
     }
 };
 
+const empty_state: State = .{};
+const empty_ctx: Ctx = .{};
+
+/// Flash-Next's state on `t` (lazily initialized on first mutable access).
+pub fn of(t: *Trunk) *State {
+    return t.arch_state.ensure(.qwen4, State);
+}
+
+pub fn ofConst(t: *const Trunk) *const State {
+    return t.arch_state.get(State) orelse &empty_state;
+}
+
 /// Flash-Next's state on `t`.
 pub fn stateOf(t: *Trunk) *State {
-    return &t.arch_state.qwen4;
+    return of(t);
 }
 
 pub fn stateOfConst(t: *const Trunk) *const State {
-    return &t.arch_state.qwen4;
+    return ofConst(t);
 }
 
 /// Flash-Next's part of a forward context.
 pub fn ctxOf(c: *trunk.ForwardCtx) *Ctx {
-    return &c.arch_ctx.qwen4;
+    return c.arch_ctx.ensure(.qwen4, Ctx);
+}
+
+pub fn ctxOfConst(c: *const trunk.ForwardCtx) *const Ctx {
+    return c.arch_ctx.get(Ctx) orelse &empty_ctx;
+}
+
+/// Builds a `CtxBox` initialized with `val` for inline `ForwardCtx` struct literals.
+pub fn ctxBox(val: Ctx) arch_state.Ctx {
+    var box: arch_state.Ctx = .{};
+    box.set(.qwen4, val);
+    return box;
 }
 
 /// Whether `t` holds a loaded Flash-Next model.
@@ -483,9 +492,9 @@ test "Flash-Next state: a speculative verify marks the forward's context, and on
     cfg.model_type = "qwen4_exp"; // arch-scan-exempt: test fixture, not a gate
     var c: arch_state.Ctx = .{};
     arch_state.setVerifyRows(&cfg, &c, true);
-    try std.testing.expect(c.qwen4.verify_rows);
+    try std.testing.expect((c.get(Ctx) orelse &empty_ctx).verify_rows);
     arch_state.setVerifyRows(&cfg, &c, false);
-    try std.testing.expect(!c.qwen4.verify_rows);
+    try std.testing.expect(!(c.get(Ctx) orelse &empty_ctx).verify_rows);
 }
 
 test "Flash-Next state: M-RoPE context propagates mrope_base into PositionContext and scalar shift" {

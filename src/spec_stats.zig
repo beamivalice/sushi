@@ -4,19 +4,18 @@
 //! ends, so the decode loop pays nothing. One `process` for the server; counting does not need `--metrics`.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const spec_kind = @import("spec_kind.zig");
 
-/// What drafted for a request: block drafters (`dspark`, `dfly2`), MTP heads (`mtp`), or legacy DFlash2 (`dflash`).
+/// What drafted for a request: block drafters (`dspark`) or MTP heads (`mtp`).
 pub const Mode = enum {
     none,
     dspark,
     mtp,
-    dflash,
-    dfly2,
 
-    /// A block drafter's mode (DSpark, DFly2): its rounds keep the verifier rows they carried.
+    /// A block drafter's mode (DSpark): its rounds keep the verifier rows they carried.
     pub fn block(m: Mode) bool {
-        return m == .dspark or m == .dfly2;
+        return m == .dspark;
     }
 
     /// Maps a drafter `spec_kind.Kind` 1:1 to its telemetry/Prometheus mode label.
@@ -24,8 +23,6 @@ pub const Mode = enum {
         return switch (k) {
             .mtp => .mtp,
             .dspark => .dspark,
-            .dfly2 => .dfly2,
-            .dflash2 => .dflash,
         };
     }
 
@@ -34,8 +31,7 @@ pub const Mode = enum {
         return switch (m) {
             .none => .none,
             .mtp => .autoregressive_mtp,
-            .dspark, .dfly2 => .parallel_block,
-            .dflash => .legacy_dflash,
+            .dspark => .parallel_block,
         };
     }
 };
@@ -136,7 +132,13 @@ pub const Stats = struct {
     }
 };
 
-pub var process: Stats = .{};
+pub const SharedState = struct {
+    process: Stats = .{},
+};
+pub const state_cell = shared_cell.Shared(SharedState, "spec_stats_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn writePrometheus(snap: Snapshot, w: *std.Io.Writer) !void {
     inline for (.{
@@ -182,7 +184,6 @@ test "Stats: a request lands in its mode, and a request with no rounds and no pl
     s.record(.mtp, .{ .rounds = 4, .drafted = 8, .accepted = 5 }, &.{});
     s.record(.dspark, .{ .rounds = 3, .drafted = 12, .accepted = 6, .plain = 1 }, &.{ 0, 0, 1, 2 });
     s.record(.dspark, .{ .rounds = 2, .drafted = 8, .accepted = 7 }, &.{ 0, 0, 0, 2 });
-    s.record(.dflash, .{}, &.{});
     s.record(.none, .{ .rounds = 9 }, &.{});
     const snap = s.snapshot();
     const mtp = snap.modes[@backingInt(Mode.mtp) - 1];
@@ -195,22 +196,21 @@ test "Stats: a request lands in its mode, and a request with no rounds and no pl
     try testing.expectEqual(@as(u64, 2), dspark.requests);
     try testing.expectEqual(@as(u64, 1), dspark.rows[2]);
     try testing.expectEqual(@as(u64, 4), dspark.rows[3]);
-    try testing.expectEqual(@as(u64, 0), snap.modes[@backingInt(Mode.dflash) - 1].requests);
 }
 
 test "Stats: a grouped plain-only request is recorded, and one with nothing at all is not" {
     var s: Stats = .{};
     // A grouped block-drafter request that ticked plain slots and never ran a round.
     s.record(.dspark, .{ .plain = 5 }, &.{});
-    s.record(.dfly2, .{ .rounds = 0, .plain = 0 }, &.{});
+    s.record(.mtp, .{ .rounds = 0, .plain = 0 }, &.{});
     const snap = s.snapshot();
     const dspark = snap.modes[@backingInt(Mode.dspark) - 1];
     try testing.expectEqual(@as(u64, 1), dspark.requests);
     try testing.expectEqual(@as(u64, 0), dspark.rounds);
     try testing.expectEqual(@as(u64, 5), dspark.plain);
-    const dfly2 = snap.modes[@backingInt(Mode.dfly2) - 1];
-    try testing.expectEqual(@as(u64, 0), dfly2.requests);
-    try testing.expectEqual(@as(u64, 0), dfly2.plain);
+    const mtp = snap.modes[@backingInt(Mode.mtp) - 1];
+    try testing.expectEqual(@as(u64, 0), mtp.requests);
+    try testing.expectEqual(@as(u64, 0), mtp.plain);
     // The plain ticks reach both exported surfaces, not just `[spec-stats]`.
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -223,7 +223,6 @@ test "the Prometheus and JSON renderings carry every counter of every mode" {
     var snap: Snapshot = .{};
     for (&snap.modes, 1..) |*m, i| m.* = .{ .requests = i, .rounds = 10 * i, .drafted = 100 * i, .accepted = 1000 * i, .plain = 7 * i };
     snap.modes[@backingInt(Mode.dspark) - 1].rows[3] = 42;
-    snap.modes[@backingInt(Mode.dfly2) - 1].rows[5] = 9;
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writePrometheus(snap, &w);
@@ -231,13 +230,9 @@ test "the Prometheus and JSON renderings carry every counter of every mode" {
     for ([_][]const u8{
         "sushi:spec_requests_total{mode=\"dspark\"} 1\n",
         "sushi:spec_rounds_total{mode=\"mtp\"} 20\n",
-        "sushi:spec_drafted_tokens_total{mode=\"dflash\"} 300\n",
         "sushi:spec_accepted_tokens_total{mode=\"mtp\"} 2000\n",
         "sushi:spec_plain_rounds_total{mode=\"dspark\"} 7\n",
         "sushi:spec_rows_total{mode=\"dspark\",rows=\"3\"} 42\n",
-        // Hy4-Flash's DFly2 under its own mode, never DSpark's.
-        "sushi:spec_requests_total{mode=\"dfly2\"} 4\n",
-        "sushi:spec_rows_total{mode=\"dfly2\",rows=\"5\"} 9\n",
     }) |want| try testing.expect(std.mem.indexOf(u8, prom, want) != null);
     try testing.expect(std.mem.indexOf(u8, prom, "rows=\"2\"") == null);
     var json_buf: [4096]u8 = undefined;
@@ -255,18 +250,17 @@ test "the Prometheus and JSON renderings carry every counter of every mode" {
     try testing.expectEqual(@as(i64, 14), mtp.get("plain_rounds").?.integer);
     try testing.expect(mtp.get("rows") == null);
     try testing.expectEqual(@as(i64, 42), spec.get("dspark").?.object.get("rows").?.object.get("3").?.integer);
-    try testing.expectEqual(@as(i64, 9), spec.get("dfly2").?.object.get("rows").?.object.get("5").?.integer);
 }
 
-test "the rows metric's help names both block drafters" {
+test "the rows metric's help names the block drafter" {
     var snap: Snapshot = .{};
-    snap.modes[@backingInt(Mode.dfly2) - 1].rows[2] = 5;
+    snap.modes[@backingInt(Mode.dspark) - 1].rows[2] = 5;
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writePrometheus(snap, &w);
     const prom = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, prom, "sushi:spec_rows_total{mode=\"dfly2\",rows=\"2\"} 5") != null);
-    try testing.expect(std.mem.indexOf(u8, prom, "carried (dspark, dfly2)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, prom, "sushi:spec_rows_total{mode=\"dspark\",rows=\"2\"} 5") != null);
+    try testing.expect(std.mem.indexOf(u8, prom, "carried (dspark)\n") != null);
 }
 
 test "proposed: the counted drafts when there are any, else the rounds at their cap" {
@@ -282,11 +276,7 @@ test "Totals: acceptance is accepted over drafted, and zero with nothing drafted
 test "Mode maps 1:1 with spec_kind.Kind and SpecParadigm" {
     try testing.expectEqual(Mode.mtp, Mode.fromKind(.mtp));
     try testing.expectEqual(Mode.dspark, Mode.fromKind(.dspark));
-    try testing.expectEqual(Mode.dfly2, Mode.fromKind(.dfly2));
-    try testing.expectEqual(Mode.dflash, Mode.fromKind(.dflash2));
     try testing.expectEqual(spec_kind.SpecParadigm.none, Mode.none.paradigm());
     try testing.expectEqual(spec_kind.SpecParadigm.autoregressive_mtp, Mode.mtp.paradigm());
     try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, Mode.dspark.paradigm());
-    try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, Mode.dfly2.paradigm());
-    try testing.expectEqual(spec_kind.SpecParadigm.legacy_dflash, Mode.dflash.paradigm());
 }

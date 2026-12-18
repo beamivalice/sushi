@@ -8,15 +8,14 @@ const std = @import("std");
 const ablation = @import("../ablation.zig");
 const bills_policy = @import("../billing/policy.zig");
 const cache_transfer = @import("../cache_transfer.zig");
-const dflash_mod = @import("../dflash.zig");
-const dflash_policy = @import("../dflash_policy.zig");
 const drafter_rows = @import("../drafter_rows.zig");
+const err_name = @import("../err_name.zig");
+const io_util = @import("../io_util.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const kv_quant_config = @import("../kv_quant_config.zig");
 const ledger = @import("../billing/ledger.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
-const model_registry = @import("../model_registry.zig");
 const model_weights = @import("../model_weights.zig");
 const mtp_mod = @import("../mtp.zig");
 const pc = @import("../prefix_cache.zig");
@@ -25,8 +24,8 @@ const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
-const registry = @import("registry.zig");
 const expectError = @import("../test_expect.zig").expectError;
+const sched_types = @import("sched_types.zig");
 
 const ModelConfig = model.ModelConfig;
 const Trunk = trunk.Trunk;
@@ -55,12 +54,6 @@ pub const LoadLog = struct {
 pub const LoadLogInfo = struct {
     ssm_checkpoint_stride: u32,
     ssm_checkpoint_max: u32,
-};
-
-/// A drafter the load binds in place of the one it found: `path` is owned, `resident_bytes` the bill with it.
-pub const PreparedDrafter = struct {
-    path: []u8,
-    resident_bytes: ?u64,
 };
 
 /// Typed load-refusal overrides an arch may provide for shared HTTP refusal messages.
@@ -158,35 +151,35 @@ pub const KernelTraits = struct {
 /// Compile-time checked runtime, lifecycle, Cooler, load, serve, MoE, and adaptive hooks (`Mod(t).runtime_traits`).
 pub const RuntimeTraits = struct {
     // Required model lifecycle & forward operations (every architecture must provide these).
-    init: *const fn (std.Io, std.mem.Allocator, ModelConfig, *model_weights.Weights, mlx.mlx_stream) anyerror!Trunk,
+    init: *const fn (std.Io, std.mem.Allocator, ModelConfig, *model_weights.Weights, mlx.mlx_stream) err_name.Result(Trunk),
     deinit: *const fn (*Trunk) void,
-    reset_cache: *const fn (*Trunk) anyerror!void,
-    warmup: *const fn (*Trunk) anyerror!void,
-    forward: *const fn (*Trunk, *ForwardCtx, mlx.mlx_array) anyerror!mlx.mlx_array,
-    lm_head_for_draft: *const fn (*Trunk, mlx.mlx_array) anyerror!mlx.mlx_array,
+    reset_cache: *const fn (*Trunk) err_name.Result(void),
+    warmup: *const fn (*Trunk) err_name.Result(void),
+    forward: *const fn (*Trunk, *ForwardCtx, mlx.mlx_array) err_name.Result(mlx.mlx_array),
+    lm_head_for_draft: *const fn (*Trunk, mlx.mlx_array) err_name.Result(mlx.mlx_array),
     owns_module_decode_state: *const fn (*Trunk) bool,
 
     // Optional handle / host / TP / Cooler plan & sample hooks.
     host: ?*const fn (*Trunk) *Trunk = null,
     drop_host_arrays: ?*const fn (u1) void = null,
-    follow_loop: ?*const fn (*Trunk) anyerror!void = null,
-    warm_packed_gather: ?*const fn (*Trunk) anyerror!void = null,
-    warm_dry_pipelines: ?*const fn (*Trunk, u32, u32) anyerror!bool = null,
+    follow_loop: ?*const fn (*Trunk) err_name.Result(void) = null,
+    warm_packed_gather: ?*const fn (*Trunk) err_name.Result(void) = null,
+    warm_dry_pipelines: ?*const fn (*Trunk, u32, u32) err_name.Result(bool) = null,
     warm_logits_dtypes: ?[]const mlx.mlx_dtype = null,
-    plan_record: ?*const fn (*Trunk, ?*@import("media.zig").Tower) anyerror!void = null,
-    plan_arena: ?*const fn (*Trunk, u32) anyerror!?u64 = null,
-    plan_build: ?*const fn (*Trunk) anyerror!void = null,
-    sample_begin: ?*const fn (*Trunk, sampler.Mix) anyerror!bool = null,
-    sample_token: ?*const fn (*Trunk, mlx.mlx_array) anyerror!mlx.mlx_array = null,
-    sample_forced: ?*const fn (*Trunk, u32) anyerror!?mlx.mlx_array = null,
-    sample_end: ?*const fn (*Trunk) anyerror!void = null,
+    plan_record: ?*const fn (*Trunk, ?*@import("media.zig").Tower) err_name.Result(void) = null,
+    plan_arena: ?*const fn (*Trunk, u32) err_name.Result(?u64) = null,
+    plan_build: ?*const fn (*Trunk) err_name.Result(void) = null,
+    sample_begin: ?*const fn (*Trunk, sampler.Mix) err_name.Result(bool) = null,
+    sample_token: ?*const fn (*Trunk, mlx.mlx_array) err_name.Result(mlx.mlx_array) = null,
+    sample_forced: ?*const fn (*Trunk, u32) err_name.Result(?mlx.mlx_array) = null,
+    sample_end: ?*const fn (*Trunk) err_name.Result(void) = null,
     sample_fail: ?*const fn (*Trunk) void = null,
-    forward_ids: ?*const fn (*Trunk, []const i32) anyerror!?mlx.mlx_array = null,
+    forward_ids: ?*const fn (*Trunk, []const i32) err_name.Result(?mlx.mlx_array) = null,
     macro_prefill_chunk_max: ?*const fn (*Trunk, *const ForwardCtx, usize) usize = null,
-    forward_macro_prefill_ids: ?*const fn (*Trunk, *ForwardCtx, []const i32) anyerror!mlx.mlx_array = null,
-    glue_begin: ?*const fn (*Trunk) anyerror!bool = null,
-    glue_keep: ?*const fn (*Trunk, *mlx.mlx_array) anyerror!void = null,
-    glue_end: ?*const fn (*Trunk) anyerror!void = null,
+    forward_macro_prefill_ids: ?*const fn (*Trunk, *ForwardCtx, []const i32) err_name.Result(mlx.mlx_array) = null,
+    glue_begin: ?*const fn (*Trunk) err_name.Result(bool) = null,
+    glue_keep: ?*const fn (*Trunk, *mlx.mlx_array) err_name.Result(void) = null,
+    glue_end: ?*const fn (*Trunk) err_name.Result(void) = null,
     glue_abort: ?*const fn (*Trunk) void = null,
 
     // Optional serve / warm hooks.
@@ -201,48 +194,40 @@ pub const RuntimeTraits = struct {
     warm_total: ?*const fn (std.builtin.AtomicOrder) u64 = null,
 
     // Optional model-load & ubench hooks.
-    load_weights: ?*const fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool) anyerror!?model_weights.Weights = null,
-    load_individual_expert_weights: ?*const fn (std.Io, std.mem.Allocator, []const u8, bool) anyerror!?model_weights.Weights = null,
-    load_resident_bytes: ?*const fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool, bool) anyerror!?u64 = null,
-    load_warm_verify: ?*const fn (*const ModelConfig, *Trunk, u32, KVQuantConfig) anyerror!void = null,
-    load_check_ple_placement: ?*const fn (*const ModelConfig, []const bool) anyerror!void = null,
+    load_weights: ?*const fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool) err_name.Result(?model_weights.Weights) = null,
+    load_individual_expert_weights: ?*const fn (std.Io, std.mem.Allocator, []const u8, bool) err_name.Result(?model_weights.Weights) = null,
+    load_resident_bytes: ?*const fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool, bool) err_name.Result(?u64) = null,
+    load_warm_verify: ?*const fn (*const ModelConfig, *Trunk, u32, KVQuantConfig) err_name.Result(void) = null,
+    load_check_ple_placement: ?*const fn (*const ModelConfig, []const bool) err_name.Result(void) = null,
     load_head: ?*const fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, *Trunk, bool) ?*anyopaque = null,
     load_free_head: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
     load_head_depth_cap: ?*const fn (*const ModelConfig, *anyopaque) u32 = null,
     load_prepare: ?*const fn (*const ModelConfig, *Trunk) void = null,
     load_warm_spec: ?*const fn (std.Io, *const ModelConfig, *Trunk, ?*anyopaque, KVQuantConfig) void = null,
-    load_follow_until_warm_done: ?*const fn (*Trunk) anyerror!void = null,
-    load_drafter_off: ?*const fn (*const ModelConfig, []const u8) anyerror!bool = null,
-    load_stage_drafter: ?*const fn (std.Io, std.mem.Allocator, *ModelConfig, []const u8, []const u8, bool) anyerror!?u64 = null,
-    load_prepare_drafter: ?*const fn (std.Io, std.mem.Allocator, *const ModelConfig, []const u8, []const u8, ?u64) anyerror!?PreparedDrafter = null,
+    load_follow_until_warm_done: ?*const fn (*Trunk) err_name.Result(void) = null,
     load_refusals: LoadRefusals = .{},
-    load_drafter_chosen: ?*const fn (std.Io, std.mem.Allocator, *ModelConfig, []const u8, bool, bool) anyerror!void = null,
-    load_dflash: ?*const fn (std.Io, std.mem.Allocator, *Trunk, []const u8) anyerror!dflash_mod.DflashModel = null,
-    load_bind_dflash: ?*const fn (std.mem.Allocator, *Trunk, *dflash_mod.DflashModel, KVQuantConfig, *tokenizer_mod.Tokenizer) anyerror!bool = null,
-    load_dflash_row_bounds: ?*const fn (?u32, ?u32, u32) anyerror!?u32 = null,
     load_log_load: ?*const fn (*const ModelConfig, KVQuantConfig, bool, LoadLogInfo) void = null,
-    load_log_dflash_ready: ?*const fn (u32) void = null,
     load_warm_ubench: ?*const fn (std.mem.Allocator, *Trunk, KVQuantConfig, *tokenizer_mod.Tokenizer) void = null,
-    load_ubench_mark: ?*const fn (*Trunk) anyerror!bool = null,
-    load_ubench_rollback: ?*const fn (*Trunk, *ForwardCtx) anyerror!void = null,
+    load_ubench_mark: ?*const fn (*Trunk) err_name.Result(bool) = null,
+    load_ubench_rollback: ?*const fn (*Trunk, *ForwardCtx) err_name.Result(void) = null,
     load_ubench_drop_mark: ?*const fn (*Trunk) void = null,
 
     // Optional MoE routing hooks.
-    moe_router_logits: ?*const fn (*Trunk, mlx.mlx_array, *const trunk.MoeMlpWeights) anyerror!?mlx.mlx_array = null,
+    moe_router_logits: ?*const fn (*Trunk, mlx.mlx_array, *const trunk.MoeMlpWeights) err_name.Result(?mlx.mlx_array) = null,
     /// Optional live cache-bias hot-update hook for archs whose stream engine does not live on `Trunk.expert_stream`.
     apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool) bool = null,
-    moe_bias_routing: ?*const fn (*const Trunk, mlx.mlx_array, mlx.mlx_array) anyerror!Trunk.MoeRouting = null,
+    moe_bias_routing: ?*const fn (*const Trunk, mlx.mlx_array, mlx.mlx_array) err_name.Result(Trunk.MoeRouting) = null,
     moe_widens_router: ?*const fn (*const ModelConfig) bool = null,
 
     // Optional adaptive-serving hooks.
     adaptive_enabled: ?*const fn (*Trunk) bool = null,
     adaptive_attach_profiles: ?*const fn (*Trunk, ?*const ablation.Registry) void = null,
-    adaptive_rebind: ?*const fn (*Trunk, u32, u32) anyerror!void = null,
-    adaptive_follow: ?*const fn (*Trunk) anyerror!void = null,
+    adaptive_rebind: ?*const fn (*Trunk, u32, u32) err_name.Result(void) = null,
+    adaptive_follow: ?*const fn (*Trunk) err_name.Result(void) = null,
     adaptive_stamp_identity: ?*const fn (*ModelConfig, *Trunk, KVQuantConfig) void = null,
-    adaptive_capture: ?*const fn (*model_registry.LoadedModel, std.mem.Allocator, []const u8, cache_transfer.Budget) anyerror!cache_transfer.Snapshot = null,
-    adaptive_park_all: ?*const fn (*model_registry.LoadedModel, std.mem.Allocator, std.Io, *cache_transfer.ParkedExportStore, cache_transfer.Budget) usize = null,
-    adaptive_attach: ?*const fn (*model_registry.LoadedModel, []const u8, cache_transfer.Decoded, cache_transfer.Budget, ?*const ablation.Registry) anyerror!void = null,
+    adaptive_capture: ?*const fn (sched_types.LoadedView, std.mem.Allocator, []const u8, cache_transfer.Budget) err_name.Result(cache_transfer.Snapshot) = null,
+    adaptive_park_all: ?*const fn (sched_types.LoadedView, std.mem.Allocator, std.Io, *cache_transfer.ParkedExportStore, cache_transfer.Budget) usize = null,
+    adaptive_attach: ?*const fn (sched_types.LoadedView, []const u8, cache_transfer.Decoded, cache_transfer.Budget, ?*const ablation.Registry) err_name.Result(void) = null,
 
     // Optional live hot-reconfig hooks (zero-reload parameter updates on an idle ready model).
     reconfig_seats: ?*const fn (*Trunk, u32) bool = null,
@@ -251,45 +236,40 @@ pub const RuntimeTraits = struct {
 };
 
 /// Compile-time checked prefix-cache contract parameterized by the arch's associated types (`Mod(t).prefix_traits`).
-pub fn PrefixTraits(comptime StateT: type, comptime RowsT: type, comptime CacheStateT: type) type {
+pub fn PrefixTraits(comptime StateT: type, comptime CacheStateT: type) type {
     return struct {
         pub const State = StateT;
-        pub const Rows = RowsT;
         pub const CacheState = CacheStateT;
 
         restore_point_model: ?*const fn (*Trunk) bool = null,
         ram_backing: ?*const fn (*Trunk) RamBacking = null,
         parked_seat_bytes: ?*const fn (*Trunk, usize) ?u64 = null,
-        capture_checkpoint: ?*const fn (std.mem.Allocator, *Trunk, *const ForwardCtx, usize, bool) anyerror!?trunk.SSMCheckpoint = null,
-        row_caps: ?*const fn (*Trunk, *const ForwardCtx, *@FieldType(trunk.Room, "rows")) anyerror!void = null,
-        bind_rows: ?*const fn (*Trunk, *const ForwardCtx, usize) anyerror!void = null,
+        capture_checkpoint: ?*const fn (std.mem.Allocator, *Trunk, *const ForwardCtx, usize, bool) err_name.Result(?trunk.SSMCheckpoint) = null,
+        row_caps: ?*const fn (*Trunk, *const ForwardCtx, *@FieldType(trunk.Room, "rows")) err_name.Result(void) = null,
+        bind_rows: ?*const fn (*Trunk, *const ForwardCtx, usize) err_name.Result(void) = null,
         checkpoint_max: ?*const fn (u32) u32 = null,
         disk_checkpoint_cap: ?u32 = null,
-        set_disk_grown_spec: ?*const fn (std.mem.Allocator, *const ModelConfig, *kv_disk_cache.DiskTier) anyerror!void = null,
-        disk_layout_key: ?*const fn (std.mem.Allocator, *const ModelConfig, []const u8, *Trunk) anyerror!?[]u8 = null,
+        set_disk_grown_spec: ?*const fn (std.mem.Allocator, *const ModelConfig, *kv_disk_cache.DiskTier) err_name.Result(void) = null,
+        disk_layout_key: ?*const fn (std.mem.Allocator, *const ModelConfig, []const u8, *Trunk) err_name.Result(?[]u8) = null,
         adopt_spec_head: ?*const fn (*Trunk, pc.SpecAdopt, *const pc.DflashSnap, *usize) ?usize = null,
-        head_digest: ?*const fn (*Trunk, *std.crypto.hash.sha2.Sha256, mlx.mlx_stream) anyerror!void = null,
+        head_digest: ?*const fn (*Trunk, *std.crypto.hash.sha2.Sha256, mlx.mlx_stream) err_name.Result(void) = null,
 
         // State-typed hooks (non-null when StateT != void as required).
         reset: ?*const fn (StateT) void = null,
-        state_digest: ?*const fn (StateT, *std.crypto.hash.sha2.Sha256, mlx.mlx_stream) anyerror!void = null,
+        state_digest: ?*const fn (StateT, *std.crypto.hash.sha2.Sha256, mlx.mlx_stream) err_name.Result(void) = null,
         live_variant: ?*const fn (StateT) bool = null,
-        check_lent: ?*const fn (StateT) anyerror!void = null,
+        check_lent: ?*const fn (StateT) err_name.Result(void) = null,
         handover: ?*const fn (*pc.HotPrefixCache, StateT, mlx.mlx_stream) void = null,
         rollback_live: ?*const fn (*pc.HotPrefixCache, StateT, *KVCache, *usize, mlx.mlx_stream, []const u32, bool, kv_disk_cache.MediaLimits, ?pc.RamMatch) ?pc.LookupResult = null,
         plan_disk_restore: ?*const fn (*pc.HotPrefixCache, *kv_disk_cache.DiskTier, StateT, *KVCache, usize, []const u32, bool, kv_disk_cache.MediaLimits) ?pc.LookupResult = null,
         restore_disk: ?*const fn (*pc.HotPrefixCache, *kv_disk_cache.DiskTier, StateT, *KVCache, usize, []const u32, bool, kv_disk_cache.MediaLimits, ?pc.DflashTarget, mlx.mlx_stream) ?pc.LookupResult = null,
-        restore_entry: ?*const fn (*pc.HotPrefixCache, StateT, *pc.Entry, usize, []const u32) anyerror!usize = null,
+        restore_entry: ?*const fn (*pc.HotPrefixCache, StateT, *pc.Entry, usize, []const u32) err_name.Result(usize) = null,
 
         // CacheState-typed hooks.
         live_record: ?*const fn (*const CacheStateT, usize) ?LiveRecord = null,
 
-        // Rows-typed hooks.
-        keep_through: ?*const fn (std.mem.Allocator, []trunk.SSMCheckpoint, usize) []trunk.SSMCheckpoint = null,
-        persist_rows: ?*const fn (*kv_disk_cache.DiskTier, *const RowsT, []const u32, bool, pc.MediaStamp, ?[]trunk.SSMCheckpoint, ?kv_disk_cache.SpecCommit, bool, mlx.mlx_stream) anyerror!kv_disk_cache.PersistOutcome = null,
-
         // Slot-request prefill hooks.
-        capture_request: ?*const fn (std.mem.Allocator, StateT, usize, mlx.mlx_stream) anyerror!trunk.SSMCheckpoint = null,
+        capture_request: ?*const fn (std.mem.Allocator, StateT, usize, mlx.mlx_stream) err_name.Result(trunk.SSMCheckpoint) = null,
         restorable_at: ?*const fn (usize) bool = null,
         request_checkpoint_stride: ?*const fn () usize = null,
         request_capture_stride: ?*const fn () usize = null,
@@ -309,34 +289,28 @@ pub fn SpecTraits(comptime HeadT: type, comptime CacheT: type) type {
         head_kind: ?spec_types.Kind = null,
         uses_drafter_rounds: bool = false,
         batches_head_rows: bool = false,
-        dflash_adaptive_rows: bool = false,
-        dflash_cost_ladder: dflash_policy.CostLadder = dflash_policy.CostLadder.neutral,
-        shipped_subdir: ?[]const u8 = null,
 
         // Head-typed hooks.
         head_of: ?*const fn (*Trunk, bool, ?*anyopaque) ?HeadT = null,
         module_owned: ?*const fn (HeadT) bool = null,
         destroy_head: ?*const fn (HeadT, std.mem.Allocator) void = null,
-        make_cache: ?*const fn (HeadT, std.mem.Allocator) anyerror!CacheT = null,
-        forward: ?*const fn (HeadT, *Trunk, *CacheT, mlx.mlx_array, mlx.mlx_array, c_int, mtp_mod.StepWant, ?mtp_mod.MropeContext, ?[]const u32) anyerror!mtp_mod.StepOut = null,
-        append_history: ?*const fn (HeadT, *Trunk, *CacheT, []const u32, mlx.mlx_array, c_int, ?mtp_mod.MropeContext, std.mem.Allocator) anyerror!void = null,
-        forward_batched_step: ?*const fn (HeadT, *Trunk, []const *const CacheT, []const spec_types.MtpBatchRowView, u32, u32, mtp_mod.StepWant, []mtp_mod.StepOut) anyerror!void = null,
-        draft_select_batched: ?*const fn (HeadT, *Trunk, mlx.mlx_array, ?mlx.mlx_array) anyerror!mlx.mlx_array = null,
+        make_cache: ?*const fn (HeadT, std.mem.Allocator) err_name.Result(CacheT) = null,
+        forward: ?*const fn (HeadT, *Trunk, *CacheT, mlx.mlx_array, mlx.mlx_array, c_int, mtp_mod.StepWant, ?mtp_mod.MropeContext, ?[]const u32) err_name.Result(mtp_mod.StepOut) = null,
+        append_history: ?*const fn (HeadT, *Trunk, *CacheT, []const u32, mlx.mlx_array, c_int, ?mtp_mod.MropeContext, std.mem.Allocator) err_name.Result(void) = null,
+        forward_batched_step: ?*const fn (HeadT, *Trunk, []const *const CacheT, []const spec_types.MtpBatchRowView, u32, u32, mtp_mod.StepWant, []mtp_mod.StepOut) err_name.Result(void) = null,
+        draft_select_batched: ?*const fn (HeadT, *Trunk, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(mlx.mlx_array) = null,
         can_rerank_drafts: ?*const fn (HeadT) bool = null,
-        draft_select: ?*const fn (HeadT, *Trunk, mlx.mlx_array, ?mlx.mlx_array) anyerror!mlx.mlx_array = null,
-        draft_shortlist: ?*const fn (HeadT, *Trunk, mlx.mlx_array, ?mlx.mlx_array) anyerror!?mtp_mod.Shortlist = null,
+        draft_select: ?*const fn (HeadT, *Trunk, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(mlx.mlx_array) = null,
+        draft_shortlist: ?*const fn (HeadT, *Trunk, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(?mtp_mod.Shortlist) = null,
         cost_surface: ?*const fn (HeadT, *const Trunk, KVQuantConfig) spec_kind.MtpCostSurface = null,
         ev_seed: ?*const fn (HeadT) ?spec_types.EvSeed = null,
         set_ev_seed: ?*const fn (HeadT, [mtp_mod.MAX_DEPTH]f32, u32) void = null,
         local_history_window: ?*const fn (HeadT, *const Trunk) ?spec_types.LocalHistoryWindow = null,
 
-        // Arch-level speculation & DFlash2 hooks.
+        // Arch-level speculation hooks.
         drafter_diag: ?*const fn () drafter_rows.Diag = null,
         stage_block: ?*const fn (*const Trunk) u32 = null,
         solo_cost_priors: ?*const fn (*const Trunk) ?drafter_rows.CostPriors = null,
-        native_eligible: ?*const fn (*const Trunk, sampler.SamplingParams) bool = null,
-        reserve_native: ?*const fn (*const ModelConfig, ForwardCtx, *const KVCache, u32, mlx.mlx_stream) anyerror!void = null,
-        in_dir_cache_valid: ?*const fn (std.Io, std.mem.Allocator, []const u8, []const u8) bool = null,
     };
 }
 
@@ -345,10 +319,8 @@ pub fn SpecTraits(comptime HeadT: type, comptime CacheT: type) type {
 pub const SpecRoundTraits = struct {
     const Generator = @import("../generate.zig").Generator;
 
-    next_drafter_round: ?*const fn (*Generator, std.mem.Allocator) anyerror!?Generator.DrafterStepResult = null,
-    drafter_resume_after_forced: ?*const fn (*Generator, std.mem.Allocator) anyerror!drafter_rows.Resume = null,
-    next_dflash: ?*const fn (*Generator, std.mem.Allocator) anyerror!?Generator.DrafterStepResult = null,
-    log_native_round_stats: ?*const fn (*const Generator, u64) void = null,
+    next_drafter_round: ?*const fn (*Generator, std.mem.Allocator) err_name.Result(?Generator.DrafterStepResult) = null,
+    drafter_resume_after_forced: ?*const fn (*Generator, std.mem.Allocator) err_name.Result(drafter_rows.Resume) = null,
 };
 
 /// Constructs a strongly typed trait contract `T` from an anonymous struct literal `spec`.
@@ -406,7 +378,30 @@ fn coerceField(comptime Dst: type, comptime val: anytype) Dst {
     return val;
 }
 
-fn adaptFn(comptime FnPtr: type, comptime f_in: anytype) FnPtr {
+fn paramHasIo(comptime T: type) bool {
+    if (T == std.Io) return true;
+    return @typeInfo(T) == .@"struct" and @hasField(T, "io") and @FieldType(T, "io") == std.Io;
+}
+
+fn hasIoParams(comptime params: []const ?type) bool {
+    for (params) |pt_opt| {
+        if (pt_opt) |pt| if (paramHasIo(pt)) return true;
+    }
+    return false;
+}
+
+inline fn rebindIoArg(arg: anytype) @TypeOf(arg) {
+    const T = @TypeOf(arg);
+    if (comptime T == std.Io) return io_util.local(arg);
+    if (comptime @typeInfo(T) == .@"struct" and @hasField(T, "io") and @FieldType(T, "io") == std.Io) {
+        var copy = arg;
+        copy.io = io_util.local(copy.io);
+        return copy;
+    }
+    return arg;
+}
+
+pub fn adaptFn(comptime FnPtr: type, comptime f_in: anytype) FnPtr {
     const f = if (@typeInfo(@TypeOf(f_in)) == .pointer) f_in.* else f_in;
     const dst_fn = @typeInfo(@typeInfo(FnPtr).pointer.child).@"fn";
     const src_fn = @typeInfo(@TypeOf(f)).@"fn";
@@ -416,23 +411,39 @@ fn adaptFn(comptime FnPtr: type, comptime f_in: anytype) FnPtr {
             .{ dst_fn.param_types.len, @typeName(FnPtr), src_fn.param_types.len },
         ));
     }
-    // Direct zero-wrapper coercion when the function already has the exact target signature.
-    if (@TypeOf(&f) == FnPtr) return &f;
+    const p = dst_fn.param_types;
+    // Direct zero-wrapper coercion only when signature already matches AND no `std.Io` param needs rebinding.
+    if (@TypeOf(&f) == FnPtr and !hasIoParams(p)) return &f;
 
     const Ret = dst_fn.return_type.?;
+    const ret_is_result = err_name.isResultType(Ret);
     const ret_is_err = @typeInfo(Ret) == .error_union;
-    const Payload = if (ret_is_err) @typeInfo(Ret).error_union.payload else Ret;
+    const Payload = if (ret_is_result) Ret.Payload else if (ret_is_err) @typeInfo(Ret).error_union.payload else Ret;
     const ret_is_opt = @typeInfo(Payload) == .optional;
     const src_is_err = @typeInfo(src_fn.return_type.?) == .error_union;
-    if (src_is_err and !ret_is_err) {
+    if (src_is_err and !ret_is_err and !ret_is_result) {
         @compileError("fallible function cannot satisfy non-error trait hook " ++ @typeName(FnPtr));
     }
-    const p = dst_fn.param_types;
 
     const callWrap = struct {
-        inline fn invoke(args: anytype) Ret {
-            const raw = if (src_is_err) try @call(.auto, f, args) else @call(.auto, f, args);
-            return if (ret_is_opt and @typeInfo(@TypeOf(raw)) != .optional) @as(Payload, raw) else raw;
+        inline fn invoke(args_in: anytype) Ret {
+            var args = args_in;
+            inline for (0..args.len) |i| {
+                args[i] = rebindIoArg(args[i]);
+            }
+            if (comptime ret_is_result) {
+                if (comptime src_is_err) {
+                    const raw = @call(.auto, f, args) catch |e| return Ret.fail(e);
+                    const val: Payload = if (comptime ret_is_opt and @typeInfo(@TypeOf(raw)) != .optional) @as(Payload, raw) else raw;
+                    return Ret.of(val);
+                } else {
+                    const raw = @call(.auto, f, args);
+                    const val: Payload = if (comptime ret_is_opt and @typeInfo(@TypeOf(raw)) != .optional) @as(Payload, raw) else raw;
+                    return Ret.of(val);
+                }
+            }
+            const raw = if (comptime src_is_err) try @call(.auto, f, args) else @call(.auto, f, args);
+            return if (comptime ret_is_opt and @typeInfo(@TypeOf(raw)) != .optional) @as(Payload, raw) else raw;
         }
     }.invoke;
 
@@ -499,24 +510,19 @@ fn adaptFn(comptime FnPtr: type, comptime f_in: anytype) FnPtr {
 /// Returns the typed `BillingTraits` contract for `config`'s architecture, or an all-null default when unclaimed.
 pub fn billingFor(config: *const ModelConfig) BillingTraits {
     const tag = @import("config.zig").tagOf(config) orelse return .{};
-    return switch (tag) {
-        inline else => |t| registry.Mod(t).billing_traits,
-    };
+    return @import("vtable.zig").get(tag).billing;
 }
 
 /// Returns the typed `KernelTraits` contract for `config`'s architecture, or an all-null default when unclaimed.
 pub fn kernelsFor(config: *const ModelConfig) KernelTraits {
     const tag = @import("config.zig").tagOf(config) orelse return .{};
-    return switch (tag) {
-        inline else => |t| registry.Mod(t).kernel_traits,
-    };
+    return @import("vtable.zig").get(tag).kernels;
 }
 
 test "traits: every enabled architecture exposes MLX-free BillingTraits and KernelTraits" {
-    inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        const M = registry.Mod(t);
-        const bt: BillingTraits = M.billing_traits;
-        const kt: KernelTraits = M.kernel_traits;
+    for (@import("vtable.zig").all()) |vt| {
+        const bt: BillingTraits = vt.billing;
+        const kt: KernelTraits = vt.kernels;
         _ = .{ bt, kt };
     }
 }

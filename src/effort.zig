@@ -1,6 +1,7 @@
 const std = @import("std");
 const log = @import("log.zig");
 const arch_chat = @import("arch/chat.zig");
+const arch_meta = @import("arch/meta.zig");
 const testing = std.testing;
 
 /// The engine's thinking-effort vocabulary. Each served arch accepts a subset
@@ -46,10 +47,7 @@ pub const Family = enum {
     qwen4_exp,
     qwen4_moe,
     deepseek_v41,
-    glm5_next,
-    hy_v4_flash,
     step5_vl,
-    mistral5,
 
     pub fn of(model_type: []const u8) ?Family {
         const offer = arch_chat.effortOffer(model_type) orelse return null;
@@ -61,7 +59,7 @@ pub const Family = enum {
 
     pub fn built(f: Family) bool {
         return switch (f) {
-            inline else => |c| arch_chat.tableSpec(@tagName(c)) != null,
+            inline else => |c| arch_meta.hasEffortSection(@tagName(c)),
         };
     }
 
@@ -203,17 +201,22 @@ pub fn builtin(f: Family) Table {
     return f.spec().table;
 }
 
-const builtin_arms = blk: {
-    var out: [all_families.len]Arms = @splat(.{});
-    for (families) |f| out[@backingInt(f)] = builtin(f).offeredArms();
-    break :blk out;
-};
+var builtin_arms_buf: [all_families.len]Arms = @splat(.{});
+var builtin_arms_ready: std.atomic.Value(bool) = .init(false);
+
+fn builtinArms() *const [all_families.len]Arms {
+    if (!builtin_arms_ready.load(.acquire)) {
+        for (families) |f| builtin_arms_buf[@backingInt(f)] = builtin(f).offeredArms();
+        builtin_arms_ready.store(true, .release);
+    }
+    return &builtin_arms_buf;
+}
 
 /// The built-in offered arms; null = an inherited arch: its effort words keep `responses.effortBudget`.
 pub fn effortArms(model_type: []const u8) ?[]const EffortArm {
     const offer = arch_chat.effortOffer(model_type) orelse return null;
     return switch (offer.*) {
-        .table => builtin_arms[@backingInt(Family.of(model_type).?)].slice(),
+        .table => builtinArms()[@backingInt(Family.of(model_type).?)].slice(),
         .fixed => |arms| arms,
     };
 }
@@ -723,10 +726,8 @@ test "effort table: each family's template takes only its own values, on save an
     for ([_]Case{
         .{ .f = .qwen4_exp, .body = "{\"high\":{\"sends\":\"high\"}}", .field = "sends" },
         .{ .f = .qwen4_exp, .body = "{\"low\":{\"sends\":62}}", .field = "sends" },
-        .{ .f = .glm5_next, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
-        .{ .f = .glm5_next, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
-        .{ .f = .mistral5, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
-        .{ .f = .mistral5, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
+        .{ .f = .qwen4_moe, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
+        .{ .f = .step5_vl, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":0}}", .field = "sends" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":101}}", .field = "sends" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":\"high\"}}", .field = "sends" },
@@ -770,7 +771,7 @@ test "effort table: a load keeps the good fields of a row beside a bad one" {
 }
 
 test "effort table: the default word must be offered; a load that breaks it drops the edit that did" {
-    if (!Family.qwen4_exp.built() or !Family.glm5_next.built() or !Family.deepseek_v41.built()) return;
+    if (!Family.qwen4_exp.built() or !Family.step5_vl.built() or !Family.deepseek_v41.built()) return;
     var e: Edits = .{};
     e.rows[rowIndex(.medium).?].offered = false;
     try testing.expectEqualStrings("default", checkTable(merge(.qwen4_exp, e)).?.key);
@@ -782,8 +783,8 @@ test "effort table: the default word must be offered; a load that breaks it drop
     d.rows[rowIndex(.high).?].offered = true;
     try testing.expect(checkTable(merge(.qwen4_exp, d)) == null);
     try testing.expectEqual(@as(?Effort, .high), servable(.qwen4_exp, d).default);
-    // GLM offers no off, so off can never be its default.
-    try testing.expect(checkTable(merge(.glm5_next, .{ .default = .off })) != null);
+    // Step-5 offers no off, so off can never be its default.
+    try testing.expect(checkTable(merge(.step5_vl, .{ .default = .off })) != null);
     try testing.expect(checkTable(merge(.deepseek_v41, .{ .default = .off })) == null);
     // An unoffered non-off row with `sends == .none` (e.g. Mistral 5 medium/xhigh) must not be offered without a value.
     if (Family.mistral5.built()) {
@@ -822,14 +823,14 @@ test "effort table: the file keeps only the fields that differ from the built-in
 }
 
 test "effort table: a published table reaches the next lookup, and a reset brings the built-in one back" {
-    if (!Family.glm5_next.built()) return;
-    defer publish(.glm5_next, .{});
+    if (!Family.step5_vl.built()) return;
+    defer publish(.step5_vl, .{});
     var e: Edits = .{};
     e.rows[rowIndex(.low).?].cap = @as(?i32, 64);
-    publish(.glm5_next, e);
-    try testing.expectEqual(@as(?i32, 64), findEffortArm(servedArms("glm5_next").?.slice(), .low).?.budget);
-    publish(.glm5_next, .{});
-    try testing.expectEqual(@as(?i32, null), findEffortArm(servedArms("glm5_next").?.slice(), .low).?.budget);
+    publish(.step5_vl, e);
+    try testing.expectEqual(@as(?i32, 64), findEffortArm(servedArms("step5_vl").?.slice(), .low).?.budget);
+    publish(.step5_vl, .{});
+    try testing.expectEqual(@as(?i32, null), findEffortArm(servedArms("step5_vl").?.slice(), .low).?.budget);
 }
 
 test "effort table: --think picks its word from the served table" {
@@ -847,7 +848,7 @@ test "effort table: --think picks its word from the served table" {
 }
 
 test "effort table: only the built-in folds fold; a file's offered false refuses the word" {
-    if (!Family.qwen4_exp.built() or !Family.deepseek_v41.built() or effortArms("mimo_v2") == null) return;
+    if (!Family.qwen4_exp.built() or !Family.deepseek_v41.built()) return;
     const arms = builtin(.qwen4_exp).offeredArms();
     const high = resolve(arms.slice(), .high).?;
     try testing.expectEqual(Effort.xhigh, high.arm.effort);
@@ -869,10 +870,12 @@ test "effort table: only the built-in folds fold; a file's offered false refuses
     var d: Edits = .{};
     d.rows[rowIndex(.medium).?].offered = false;
     try testing.expect(resolve(merge(.deepseek_v41, d).offeredArms().slice(), .medium) == null);
-    // MiMo's on-fold stays quiet.
-    const mimo = resolve(effortArms("mimo_v2").?, .high).?;
-    try testing.expectEqual(Effort.on, mimo.arm.effort);
-    try testing.expect(mimo.rerouted_from == null);
+    // MiMo's on-fold stays quiet (when built).
+    if (effortArms("mimo_v2")) |mimo_arms| {
+        const mimo = resolve(mimo_arms, .high).?;
+        try testing.expectEqual(Effort.on, mimo.arm.effort);
+        try testing.expect(mimo.rerouted_from == null);
+    }
 }
 
 fn armsText(a: std.mem.Allocator, arms: []const EffortArm) ![]u8 {
@@ -898,11 +901,7 @@ test "every served model type offers the effort arms it always did" {
         .{ .model_type = "qwen4_exp", .arms = "off low:cap2048:=low medium:cap8192:=medium high:->xhigh xhigh:=xhigh max:->xhigh ", .section = "qwen4_exp" },
         .{ .model_type = "qwen4_moe", .arms = "off low:=low medium:->high high:=high xhigh:=xhigh max:->xhigh ", .section = "qwen4_moe" },
         .{ .model_type = "deepseek_v41", .arms = "off low:=50 medium:=62 high:=75 xhigh:=87 max:=100 ", .section = "deepseek_v41" },
-        .{ .model_type = "glm5_next", .arms = "low:=low medium:->high high:=high xhigh:->max max:=max ", .section = "glm5_next" },
-        .{ .model_type = "mimo_v2", .arms = "off on ", .section = null },
-        .{ .model_type = "hy_v4_flash", .arms = "off low:cap2048:=high medium:cap16384:=high high:=high xhigh:=max max:=max minimal:cap2048:=high on:=high ", .section = "hy_v4_flash" },
         .{ .model_type = "step5_vl", .arms = "low:=low medium:=medium high:=high xhigh:=xhigh max:=max ", .section = "step5_vl" },
-        .{ .model_type = "mistral5", .arms = "low:=low high:=high max:=max ", .section = "mistral5" },
     }) |c| {
         const arms = effortArms(c.model_type) orelse continue;
         const text = try armsText(testing.allocator, arms);
@@ -920,52 +919,10 @@ test "every served model type offers the effort arms it always did" {
     try testing.expect(Family.of("mistral") == null);
 }
 
-test "effort table: an alias on a graded table does not catch unoffered words" {
-    if (!Family.hy_v4_flash.built()) return;
-    var e: Edits = .{};
-    e.rows[rowIndex(.low).?].offered = false;
-    const arms = merge(.hy_v4_flash, e).offeredArms();
-    try testing.expect(resolve(arms.slice(), .low) == null);
-    try testing.expect(resolve(arms.slice(), .minimal) == null);
-    const on = resolve(arms.slice(), .on).?;
-    try testing.expectEqual(Effort.on, on.arm.effort);
-    try testing.expectEqualDeep(Sends{ .word = .high }, on.arm.sends);
-    try testing.expect(on.rerouted_from == null);
-}
-
-test "effort table: CLI effort selection matches resolve on edited Hy4 tables with on alias and unoffered words" {
-    if (!Family.hy_v4_flash.built()) return;
-    const cli = @import("cli.zig");
-    var e: Edits = .{};
-    e.rows[rowIndex(.low).?].offered = false;
-    const arms = merge(.hy_v4_flash, e).offeredArms();
-    var buf: [std.enums.values(Effort).len]Effort = undefined;
-    const listed = listedWords(arms.slice(), &buf);
-    const from_arch = armsForOffered("hy_v4_flash", listed);
-    const from_words = armsForOffered(null, listed);
-    for ([_][]const EffortArm{ arms.slice(), from_arch.slice(), from_words.slice() }) |a| {
-        try testing.expectEqual(@as(?Effort, null), cli.acceptedEffort(.low, a));
-        try testing.expectEqual(@as(?Effort, null), cli.acceptedEffort(.minimal, a));
-        try testing.expectEqual(@as(?Effort, .on), cli.acceptedEffort(.on, a));
+test "effort table: all_built is true when all served arches are built" {
+    if (arch_meta.has("qwen4") and arch_meta.has("dsv41") and arch_meta.has("step5")) {
+        try testing.expect(all_built);
     }
-    var e_hi: Edits = .{};
-    e_hi.rows[rowIndex(.high).?].offered = false;
-    e_hi.rows[rowIndex(.medium).?].offered = false;
-    const arms_hi = merge(.hy_v4_flash, e_hi).offeredArms();
-    const listed_hi = listedWords(arms_hi.slice(), &buf);
-    const from_hi = armsForOffered("hy_v4_flash", listed_hi);
-    try testing.expect(resolve(arms_hi.slice(), .high) == null);
-    try testing.expect(resolve(arms_hi.slice(), .medium) == null);
-    try testing.expectEqual(@as(?Effort, null), cli.acceptedEffort(.high, from_hi.slice()));
-    try testing.expectEqual(@as(?Effort, null), cli.acceptedEffort(.medium, from_hi.slice()));
-
-    const info = try cli.parseModelEfforts(testing.allocator,
-        \\{"object":"list","data":[{"id":"Hy4","reasoning_efforts":["off","medium","high","xhigh","max","on"],"meta":{"architecture":"hy_v4_flash"}}]}
-    );
-    defer info.deinit(testing.allocator);
-    try testing.expectEqual(@as(?Effort, null), cli.acceptedEffort(.low, info.arms.slice()));
-    try testing.expectEqual(@as(?Effort, null), cli.acceptedEffort(.minimal, info.arms.slice()));
-    try testing.expectEqual(@as(?Effort, .on), cli.acceptedEffort(.on, info.arms.slice()));
 }
 
 test "effort.servable guarantees checkTable passes for fold rows and sends=.none edits" {

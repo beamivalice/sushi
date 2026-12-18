@@ -4,6 +4,7 @@
 //! `expert_stream.Engine.finishForward`; counting does not depend on `--metrics`.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 
 pub const Snapshot = struct {
     /// Expert engines alive now (one per loaded model that streams experts) and the cache bytes they hold.
@@ -72,7 +73,13 @@ pub const Stats = struct {
     }
 };
 
-pub var process: Stats = .{};
+pub const SharedState = struct {
+    process: Stats = .{},
+};
+pub const state_cell = shared_cell.Shared(SharedState, "expert_stats_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 const counters = .{
     .{ "forwards", "sushi:expert_stream_forwards_total", "Forwards run by a model that streams experts from the SSD" },

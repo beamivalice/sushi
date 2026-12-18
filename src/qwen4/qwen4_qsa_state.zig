@@ -2,14 +2,14 @@
 //! head marks, and shared QSA arm/probe primitives. Imports ZERO sibling `src/qwen4/*.zig` files.
 
 const trunk_mod = @import("../trunk.zig");
+const arch_msl = @import("msl.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
-const disk_format = @import("../disk_format.zig");
-const prefix_policy = @import("../prefix_policy.zig");
-const round_cost_mod = @import("../round_cost.zig");
+const prefix_aux_types = @import("../arch/prefix_aux_types.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const log = @import("../log.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
@@ -34,112 +34,14 @@ const ssmEntryBytes = trunk_mod.ssmEntryBytes;
 const ssmFreeSpecCapture = ssm_cache.ssmFreeSpecCapture;
 const ssmRollbackFromCapture = trunk_mod.ssmRollbackFromCapture;
 
-/// Raw indexer-key rows kept per layer (tokens): verify width plus one block.
-pub const QSA_RING_ROWS: c_int = 32;
-
-/// Widest `indexer_compress_ratio` the ring serves; past it a checkpoint is refused at load.
-pub const QSA_MAX_COMPRESS_RATIO: c_int = 8;
-
-comptime {
-    // A partial-accept rollback re-slices the ring to `keep`, so the ring must still hold a
-    // whole verify width plus the partial block that width reopened.
-    std.debug.assert(QSA_RING_ROWS >= @as(c_int, @intCast(round_cost_mod.MAX_WIDTH)) + QSA_MAX_COMPRESS_RATIO + 1);
-}
-
-/// The `pos % ratio` raw indexer rows ending at MTP-head row `pos`, copied while the ring
-/// still held them. The trunk restores at one of its checkpoint positions and the head is
-/// clamped to that same row; by commit time the head's ring is a whole generated tail past
-/// it, so the rows the next append must re-pool are kept here instead.
-pub const QsaHeadMark = struct {
-    pos: c_int = 0,
-    rows: mlx.mlx_array = .{ .ctx = null },
-};
-
-/// Marks a head keeps. A prefill's checkpoints are capped at `ssm_checkpoint_max` (16) and a
-/// warm turn merges the donor's; past this the list thins like the checkpoints themselves.
-pub const QSA_HEAD_MARKS_MAX: usize = disk_format.HEAD_MARKS_MAX;
-
-/// One owner of a head's marks: the live head holds one, its committed snapshot a
-/// refcount-sharing copy. Positions ascend.
-pub const QsaHeadMarkSet = struct {
-    items: [QSA_HEAD_MARKS_MAX]QsaHeadMark = @splat(.{}),
-    len: usize = 0,
-
-    pub fn slice(self: *const QsaHeadMarkSet) []const QsaHeadMark {
-        return self.items[0..self.len];
-    }
-
-    /// A second owner for every mark; both sets then free independently.
-    pub fn share(src: []const QsaHeadMark) QsaHeadMarkSet {
-        var out: QsaHeadMarkSet = .{};
-        for (src) |m| {
-            if (m.rows.ctx == null or out.len == QSA_HEAD_MARKS_MAX) continue;
-            var arr = mlx.mlx_array_new();
-            _ = mlx.mlx_array_set(&arr, m.rows);
-            out.items[out.len] = .{ .pos = m.pos, .rows = arr };
-            out.len += 1;
-        }
-        return out;
-    }
-
-    pub fn deinit(self: *QsaHeadMarkSet) void {
-        for (self.items[0..self.len]) |*m| {
-            if (m.rows.ctx != null) _ = mlx.mlx_array_free(m.rows);
-            m.* = .{};
-        }
-        self.len = 0;
-    }
-
-    pub fn bytes(self: *const QsaHeadMarkSet) u64 {
-        var total: u64 = 0;
-        for (self.items[0..self.len]) |m| {
-            if (m.rows.ctx == null) continue;
-            total += @as(u64, mlx.mlx_array_size(m.rows)) * @as(u64, mlx.mlx_array_itemsize(m.rows));
-        }
-        return total;
-    }
-
-    pub fn find(self: *const QsaHeadMarkSet, pos: c_int) ?mlx.mlx_array {
-        for (self.items[0..self.len]) |m| {
-            if (m.pos == pos and m.rows.ctx != null) return m.rows;
-        }
-        return null;
-    }
-
-    /// Marks above `pos` describe rows a clamp just discarded — the next append writes
-    /// different tokens there.
-    pub fn dropAbove(self: *QsaHeadMarkSet, pos: c_int) void {
-        var i = self.len;
-        while (i > 0 and self.items[i - 1].pos > pos) : (i -= 1) {
-            if (self.items[i - 1].rows.ctx != null) _ = mlx.mlx_array_free(self.items[i - 1].rows);
-            self.items[i - 1] = .{};
-        }
-        self.len = i;
-    }
-
-    pub fn dropAt(self: *QsaHeadMarkSet, idx: usize) void {
-        if (self.items[idx].rows.ctx != null) _ = mlx.mlx_array_free(self.items[idx].rows);
-        var i = idx;
-        while (i + 1 < self.len) : (i += 1) self.items[i] = self.items[i + 1];
-        self.items[self.len - 1] = .{};
-        self.len -= 1;
-    }
-
-    /// Takes ownership of `rows`. A repeat at `pos` replaces; a full set thins its interior.
-    pub fn put(self: *QsaHeadMarkSet, pos: c_int, rows: mlx.mlx_array) void {
-        self.dropAbove(pos);
-        if (self.len > 0 and self.items[self.len - 1].pos == pos) self.dropAt(self.len - 1);
-        if (self.len == QSA_HEAD_MARKS_MAX) {
-            self.dropAt(prefix_policy.spanPreservingDropIndex(QsaHeadMark, self.slice(), markPosOf, .min_span_recency, null));
-        }
-        self.items[self.len] = .{ .pos = pos, .rows = rows };
-        self.len += 1;
-    }
-};
-
-pub fn markPosOf(m: *const QsaHeadMark) usize {
-    return @intCast(@max(m.pos, 0));
-}
+/// Re-exported canonical QSA head-mark constants and types from `arch/prefix_aux_types.zig`
+/// so `trunk.zig`, `arch/prefix.zig`, `arch/sched_types.zig`, and `qwen4` share one type identity.
+pub const QSA_RING_ROWS = prefix_aux_types.QSA_RING_ROWS;
+pub const QSA_MAX_COMPRESS_RATIO = prefix_aux_types.QSA_MAX_COMPRESS_RATIO;
+pub const QSA_HEAD_MARKS_MAX = prefix_aux_types.QSA_HEAD_MARKS_MAX;
+pub const QsaHeadMark = prefix_aux_types.QsaHeadMark;
+pub const QsaHeadMarkSet = prefix_aux_types.QsaHeadMarkSet;
+pub const markPosOf = prefix_aux_types.markPosOf;
 
 /// Callback table binding a live `QsaEntryAccel` to a `qwen4_offload.Runtime` layer slot
 /// without introducing a circular import between `qwen4_qsa_state` (Tier 0) and `qwen4_offload`.
@@ -1746,14 +1648,22 @@ fn captureQsaAuxHistory(src: *const SSMCacheEntry, pos: usize, s: mlx.mlx_stream
     return qsaLeftoverAt(src.aux_state, qsaHistoryRows(src), @intCast(pos), src.qsa_ratio, s);
 }
 
+fn rollbackQsaAuxResult(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) @import("../err_name.zig").Result(void) {
+    return .from(rollbackQsaAux(entry, accepted, verify_len, s));
+}
+
+fn captureQsaAuxHistoryResult(src: *const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) @import("../err_name.zig").Result(mlx.mlx_array) {
+    return .from(captureQsaAuxHistory(src, pos, s));
+}
+
 pub const ssm_hooks: ssm_cache.AuxHooks = .{
     .history_rows = qsaHistoryRows,
     .is_aux_history = ssmAuxIsQsaHistory,
     .free_aux_state = ssmFreeQsaState,
     .entry_aux_bytes = qsaEntryAuxBytes,
     .restore_aux = restoreQsaAux,
-    .rollback_aux = rollbackQsaAux,
-    .capture_aux_history = captureQsaAuxHistory,
+    .rollback_aux = rollbackQsaAuxResult,
+    .capture_aux_history = captureQsaAuxHistoryResult,
 };
 
 pub const VerifyQsaSaved = struct {
@@ -2364,7 +2274,7 @@ pub fn qsaScoreBank(self: *Trunk, entry: *SSMCacheEntry, batch: c_int, nb: c_int
             const cols = try qsaScoreCols(self, new_pooled, batch, n_new, idx_hd);
             defer _ = mlx.mlx_array_free(cols);
             try capBufAppend(self.s, &acc.score_buf, &acc.score_bank, &acc.score_blocks, cols, 3, hold, ratio);
-            self.arch_state.qwen4.qsa_score_bank_builds += 1;
+            qwen4_state.of(self).qsa_score_bank_builds += 1;
             qsa_score_incremental_appends += 1;
             return acc.score_bank;
         }
@@ -2388,7 +2298,7 @@ pub fn qsaScoreBank(self: *Trunk, entry: *SSMCacheEntry, batch: c_int, nb: c_int
     const cols = try qsaScoreCols(self, entry.qsa_pooled, batch, nb, idx_hd);
     defer _ = mlx.mlx_array_free(cols);
     try capBufAppend(self.s, &acc.score_buf, &acc.score_bank, &acc.score_blocks, cols, 3, hold, ratio);
-    self.arch_state.qwen4.qsa_score_bank_builds += 1;
+    qwen4_state.of(self).qsa_score_bank_builds += 1;
     return acc.score_bank;
 }
 
@@ -2447,7 +2357,7 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
             std.mem.swap(mlx_pages.InPlace, &acc.key_buf, &acc.key_alt);
         }
     }
-    const keep_fixed = @import("../tensor/plan/plan_api.zig").session.mode != .off or
+    const keep_fixed = @import("../tensor/plan/plan_api.zig").current().mode != .off or
         (mlx.engine.isStream(s) and @import("../tensor/core.zig").poolGate() != .open);
     const reuse_ring = is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and
         (keep_fixed or !(fresh and n == rows and rows == QSA_RING_ROWS));
@@ -2491,47 +2401,7 @@ const custom = @import("../tensor/metallib_custom.zig");
 
 // The custom launcher has twelve output slots. The direct encoder binds all
 // sixteen destinations as writes, including the eight V pointers in the input list.
-pub const scatter_kernel = custom.KernelSpec{
-    .name = "sushi_qwen4_scatter_append",
-    .inputs = &blk: {
-        var ins: [18]custom.InputSlot = undefined;
-        ins[0] = .{ .name = "meta", .ty = .{ .fixed = .uint32 } };
-        ins[1] = .{ .name = "values", .ty = .{ .fixed = .uint16 } };
-        for (0..8) |i| {
-            ins[2 + i] = .{ .name = std.fmt.comptimePrint("s{d}", .{i}), .ty = .{ .fixed = .uint16 } };
-            ins[10 + i] = .{ .name = std.fmt.comptimePrint("v{d}", .{i}), .ty = .{ .fixed = .uint16 } };
-        }
-        break :blk @as([18]custom.InputSlot, ins);
-    },
-    .outputs = &blk: {
-        var outs: [8]custom.OutputSlot = undefined;
-        for (&outs, 0..) |*o, i| o.* = .{ .name = std.fmt.comptimePrint("d{d}", .{i}), .ty = .{ .fixed = .uint16 } };
-        break :blk @as([8]custom.OutputSlot, outs);
-    },
-    .source =
-    \\uint3 g = thread_position_in_grid;
-    \\uint i = g.z;
-    \\const device uint *m = meta + 10*i;
-    \\const device ushort *sources[] = {s0,s1,s2,s3,s4,s5,s6,s7};
-    \\device ushort *keys[] = {d0,d1,d2,d3,d4,d5,d6,d7};
-    \\const device ushort *vs[] = {v0,v1,v2,v3,v4,v5,v6,v7};
-    \\uint col = g.x * 4;
-    \\uint width = m[0], at = m[1], drop = m[2], rows = m[3];
-    \\device ushort *dst = keys[i] + g.y*m[7] + col;
-    \\const device ushort *src = sources[i] + m[4] + g.y*m[6] + col;
-    \\// Each lane owns four columns across the whole ring, including the overlap.
-    \\if (drop) for (uint r=0; r<at; ++r)
-    \\    *reinterpret_cast<device ushort4*>(dst+r*width) = *reinterpret_cast<const device ushort4*>(dst+(r+drop)*width);
-    \\for (uint r=0; r<rows; ++r) {
-    \\    *reinterpret_cast<device ushort4*>(dst+(at+r)*width) = *reinterpret_cast<const device ushort4*>(src+r*m[5]);
-    \\    if (m[7]) {
-    \\        device ushort *vd = const_cast<device ushort*>(vs[i]) + g.y*m[7] + col;
-    \\        const device ushort *v = values + i*m[8] + g.y*m[9] + col;
-    \\        *reinterpret_cast<device ushort4*>(vd+(at+r)*width) = *reinterpret_cast<const device ushort4*>(v+r*meta[80]);
-    \\    }
-    \\}
-    ,
-};
+pub const scatter_kernel = arch_msl.qstate.scatter_kernel;
 
 const scatter_name = blk: {
     @setEvalBranchQuota(10000);
@@ -4456,7 +4326,7 @@ test "qsa rollback: a partial accept keeps the raw-key buffer and re-slices to k
     var xfm = testTrunk("qwen4_exp");
     xfm.s = s;
     xfm.allocator = t.allocator;
-    xfm.arch_state.qwen4.qsa_score_bank_builds = 0;
+    qwen4_state.of(&xfm).qsa_score_bank_builds = 0;
 
     var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qsaAccelSlot(.{ .reserve_rows = 64, .end_rows = test_request_end }) };
     defer ssmFreeQsaState(&entry);
@@ -5423,7 +5293,7 @@ test "qsa pooled bank: capacity append equals the concat, and the f32 score oper
     var t = testTrunk("qwen4_exp");
     t.s = s;
     t.allocator = testing.allocator;
-    t.arch_state.qwen4.qsa_score_bank_builds = 0;
+    qwen4_state.of(&t).qsa_score_bank_builds = 0;
 
     const hd: c_int = 16;
     var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qsaAccelSlot(.{ .end_rows = test_request_end }) };
@@ -5461,14 +5331,14 @@ test "qsa pooled bank: capacity append equals the concat, and the f32 score oper
     }
     try testing.expect(mlx.getShape(qsaAccelConst(&entry).pooled_buf.array)[1] > nb);
 
-    const before = t.arch_state.qwen4.qsa_score_bank_builds;
+    const before = qwen4_state.ofConst(&t).qsa_score_bank_builds;
     const bank = try qsaScoreBank(&t, &entry, 1, nb, hd);
-    try testing.expectEqual(before + 1, t.arch_state.qwen4.qsa_score_bank_builds);
+    try testing.expectEqual(before + 1, qwen4_state.ofConst(&t).qsa_score_bank_builds);
     for (0..11) |_| {
         const again = try qsaScoreBank(&t, &entry, 1, nb, hd);
         try testing.expect(again.ctx == bank.ctx);
     }
-    try testing.expectEqual(before + 1, t.arch_state.qwen4.qsa_score_bank_builds);
+    try testing.expectEqual(before + 1, qwen4_state.ofConst(&t).qsa_score_bank_builds);
     try testing.expectEqual(@as(c_int, hd), mlx.getShape(bank)[2]);
     try testing.expectEqual(nb, mlx.getShape(bank)[3]);
 
@@ -5489,7 +5359,7 @@ test "qsa pooled bank: capacity append equals the concat, and the f32 score oper
     defer _ = mlx.mlx_array_free(one);
     try qsaAppendPooled(&t, &entry, one, nb);
     _ = try qsaScoreBank(&t, &entry, 1, nb + 1, hd);
-    try testing.expectEqual(before + 2, t.arch_state.qwen4.qsa_score_bank_builds);
+    try testing.expectEqual(before + 2, qwen4_state.ofConst(&t).qsa_score_bank_builds);
     try testing.expectEqual(nb + 1, mlx.getShape(qsaAccelConst(&entry).score_bank)[3]);
 }
 
@@ -5500,7 +5370,7 @@ test "qsa score bank: incremental column append matches a from-scratch rebuild" 
     var t = testTrunk("qwen4_exp");
     t.s = s;
     t.allocator = testing.allocator;
-    t.arch_state.qwen4.qsa_score_bank_builds = 0;
+    qwen4_state.of(&t).qsa_score_bank_builds = 0;
 
     const hd: c_int = 16;
     const batch: c_int = 1;
@@ -5607,7 +5477,7 @@ test "qsa history: a restore-shaped re-seed lands AT the reservation, so the app
 }
 
 test "QSA checkpoint copy failure preserves the destination pooled bank" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const data = [_]f32{ 1, 2, 3, 4 };
     const shape = [_]c_int{ 1, 4, 1 };
@@ -6308,7 +6178,7 @@ test "lendQsaHistoryToLatest borrows reserved Cooler pooled bank zero-copy past 
 
 test "ssmFreeSpecCapture frees Qwen4 loop extra-pass GDN spec capture handles via AuxVTable" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
@@ -6342,7 +6212,7 @@ test "a PLE layer in the loop core keeps its conv window and round-trips the ext
     // `aux_state` on a PLE layer is the dilated-conv window, so `attachLoopExtraToCheckpoint` used
     // to skip the layer and drop `le.extra_ssm` (zero-initialized GDN state after a prefix restore).
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const pos: usize = 10;
 
@@ -6537,7 +6407,7 @@ test "a PLE layer in the loop core keeps its conv window and round-trips the ext
 
 test "unpackLoopGdnBlob rejects corrupt headers without trapping" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
@@ -6614,7 +6484,7 @@ test "unpackLoopGdnBlob rejects corrupt headers without trapping" {
 
 test "ensureLoopLayerExtra OOM leaves extra_kv null (no double-free) and frees pending handles on resize failure" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 1. OOM when replacing mismatched extra_kv must null le.extra_kv before initWithConfig so teardown never double-frees.
@@ -6651,7 +6521,7 @@ test "ensureLoopLayerExtra OOM leaves extra_kv null (no double-free) and frees p
 
 test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asymmetric extra-KV shapes/dtypes" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 1. Dense BF16 extra-pass QSA KV with E=2 unpacked into E=1 slot must return an error, not silently succeed.

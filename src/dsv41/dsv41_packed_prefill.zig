@@ -38,7 +38,7 @@ pub fn supported(xfm: *const trunk.Trunk) bool {
     // Offloaded compressed rows need per-request append and resolve windows.
     if (m.kv_offload != null or tp.on() or tp.isLost() or !m.serves_rows or !m.onEngine() or
         m.plans == null or m.vocabSharded() or m.tap != null or m.trace != null or m.profile != null or
-        weights.width_probe != null or moe.streamsExperts(&m.experts)) return false;
+        weights.shared().width_probe != null or moe.streamsExperts(&m.experts)) return false;
     // Convergence is a whole-batch decision and could change one prompt's depth.
     if (m.loop) |lp| if (lp.earlyExitActive()) return false;
     return true;

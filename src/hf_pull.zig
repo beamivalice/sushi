@@ -358,7 +358,7 @@ pub fn removeManifest(io: std.Io, dir_path: []const u8) void {
     dir.deleteFile(io, manifest_name) catch {};
 }
 
-pub const FileEvent = struct { index: usize, path: []const u8, size: u64, skip: bool };
+pub const FileEvent = @import("download_progress.zig").FileEvent;
 
 /// What a pull reports beside its lines, for a caller that draws progress (the web page's Available list).
 pub const PullEvent = union(enum) {

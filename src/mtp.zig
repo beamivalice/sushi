@@ -9,6 +9,7 @@
 //! `MtpHeadRef`.
 
 const arch_config = @import("arch/config.zig");
+const shared_msl = @import("kernels/shared_msl.zig");
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const mrope = @import("mrope.zig");
@@ -815,12 +816,13 @@ fn readDirFileAlloc(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, s
 
 /// Advertisement probe: does the checkpoint carry a head some built arch ships in its index.
 pub fn dirAdvertisesMtp(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
-    if (arch_config.mtp_head_markers.len == 0) return false;
+    const markers = arch_config.mtpHeadMarkers();
+    if (markers.len == 0) return false;
     const bytes = readDirFileAlloc(io, allocator, dir, "model.safetensors.index.json", checkpoint_header_limit) orelse
         readDirFileAlloc(io, allocator, dir, "consolidated.safetensors.index.json", checkpoint_header_limit) orelse
         return false;
     defer allocator.free(bytes);
-    inline for (arch_config.mtp_head_markers) |marker| {
+    for (markers) |marker| {
         if (std.mem.indexOf(u8, bytes, marker) != null) return true;
     }
     return false;
@@ -1142,174 +1144,18 @@ pub const MropeContext = mrope.PositionContext;
 // above every number, -0.0 == +0.0). Real values never map to 0, so the
 // zero-initialized empty slots below can never be selected while a
 // simdgroup still has real candidates (guaranteed by rows >= TILES*TG).
-pub const TOP32_ORDINAL_HEADER =
-    \\inline uint sushi_top32_ordinal(float v) {
-    \\    if (isnan(v))  { return 0xFFFFFFFFu; }
-    \\    if (v == 0.0f) { return 0x80000000u; }
-    \\    uint u = as_type<uint>(v);
-    \\    return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
-    \\}
-;
+pub const TOP32_ORDINAL_HEADER = shared_msl.mtp.TOP32_ORDINAL_HEADER;
 
 // Stage 1: TILES threadgroups partition [0, RC); each emits its local top 32
 // as (ordinal, index) pairs — TILES * 32 candidates. Selection is 32 rounds
 // of simd_max over per-thread slots with a `taken` bitmask (hence the
 // PER_THREAD <= 32 static_assert), then one simdgroup reduces the
 // threadgroup's per-simd lists the same way.
-pub const TOP32_PARTIAL_SRC =
-    \\const uint REAL_COUNT = (uint)RC;
-    \\constexpr uint TG_SIZE    = 256;
-    \\constexpr uint STRIDE     = 64u * 256u;
-    \\const uint PER_THREAD = (REAL_COUNT + STRIDE - 1u) / STRIDE;
-    \\constexpr uint TOPK       = 32;
-    \\constexpr uint SIMD_SIZE  = 32;
-    \\constexpr uint NSIMD      = TG_SIZE / SIMD_SIZE;
-    \\constexpr uint PB         = (NSIMD * TOPK) / SIMD_SIZE;
-    \\#ifndef SUSHI_METALLIB
-    \\static_assert(PB <= 32, "PB exceeds tk2-bitmask width");
-    \\#endif
-    \\
-    \\uint tile = threadgroup_position_in_grid.x;
-    \\uint tid  = thread_position_in_threadgroup.x;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg   = simdgroup_index_in_threadgroup;
-    \\
-    \\uint ord[32];
-    \\uint idx[32];
-    \\for (uint t = 0; t < PER_THREAD; ++t) { ord[t] = 0u; idx[t] = 0u; }
-    \\uint n = 0;
-    \\for (uint i = tile * TG_SIZE + tid; i < REAL_COUNT; i += STRIDE) {
-    \\    ord[n] = sushi_top32_ordinal(float(logits[i]));
-    \\    idx[n] = i;
-    \\    n++;
-    \\}
-    \\
-    \\threadgroup uint sc_ord[NSIMD * TOPK];
-    \\threadgroup uint sc_idx[NSIMD * TOPK];
-    \\
-    \\uint taken = 0u;
-    \\for (uint r = 0; r < TOPK; ++r) {
-    \\    uint bo = 0u, bi = 0u, bs = 0xFFFFFFFFu;
-    \\    for (uint t = 0; t < PER_THREAD; ++t) {
-    \\        if ((taken & (1u << t)) != 0u) { continue; }
-    \\        if (ord[t] > bo || (ord[t] == bo && idx[t] > bi)) {
-    \\            bo = ord[t]; bi = idx[t]; bs = t;
-    \\        }
-    \\    }
-    \\    uint mo = simd_max(bo);
-    \\    uint mi = simd_max((bo == mo) ? bi : 0u);
-    \\    if (bs != 0xFFFFFFFFu && bo == mo && bi == mi) {
-    \\        taken |= (1u << bs);
-    \\    }
-    \\    if (lane == 0) {
-    \\        sc_ord[sg * TOPK + r] = mo;
-    \\        sc_idx[sg * TOPK + r] = mi;
-    \\    }
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\
-    \\if (sg == 0) {
-    \\    uint o2[PB];
-    \\    uint i2[PB];
-    \\    for (uint t = 0; t < PB; ++t) {
-    \\        uint p = t * SIMD_SIZE + lane;
-    \\        o2[t] = sc_ord[p];
-    \\        i2[t] = sc_idx[p];
-    \\    }
-    \\    uint tk2 = 0u;
-    \\    for (uint r = 0; r < TOPK; ++r) {
-    \\        uint bo = 0u, bi = 0u, bs = 0xFFFFFFFFu;
-    \\        for (uint t = 0; t < PB; ++t) {
-    \\            if ((tk2 & (1u << t)) != 0u) { continue; }
-    \\            if (o2[t] > bo || (o2[t] == bo && i2[t] > bi)) {
-    \\                bo = o2[t]; bi = i2[t]; bs = t;
-    \\            }
-    \\        }
-    \\        uint mo = simd_max(bo);
-    \\        uint mi = simd_max((bo == mo) ? bi : 0u);
-    \\        if (bs != 0xFFFFFFFFu && bo == mo && bi == mi) {
-    \\            tk2 |= (1u << bs);
-    \\        }
-    \\        if (lane == 0) {
-    \\            cand_ord[tile * TOPK + r] = mo;
-    \\            cand_idx[tile * TOPK + r] = mi;
-    \\        }
-    \\    }
-    \\}
-;
+pub const TOP32_PARTIAL_SRC = shared_msl.mtp.TOP32_PARTIAL_SRC;
 
 // Stage 2: one threadgroup reduces the TILES*32 candidates to the final 32
 // ids (written ascending by (value, index) — consumers are order-blind).
-pub const TOP32_FINAL_SRC =
-    \\constexpr uint TG_SIZE    = 256;
-    \\constexpr uint PER_THREAD = 8;
-    \\constexpr uint TOPK       = 32;
-    \\constexpr uint SIMD_SIZE  = 32;
-    \\constexpr uint NSIMD      = TG_SIZE / SIMD_SIZE;
-    \\constexpr uint PB         = (NSIMD * TOPK) / SIMD_SIZE;
-    \\
-    \\uint tid  = thread_position_in_threadgroup.x;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint sg   = simdgroup_index_in_threadgroup;
-    \\
-    \\uint ord[PER_THREAD];
-    \\uint idx[PER_THREAD];
-    \\for (uint t = 0; t < PER_THREAD; ++t) {
-    \\    uint p = t * TG_SIZE + tid;
-    \\    ord[t] = cand_ord[p];
-    \\    idx[t] = cand_idx[p];
-    \\}
-    \\
-    \\threadgroup uint sc_ord[NSIMD * TOPK];
-    \\threadgroup uint sc_idx[NSIMD * TOPK];
-    \\
-    \\uint taken = 0u;
-    \\for (uint r = 0; r < TOPK; ++r) {
-    \\    uint bo = 0u, bi = 0u, bs = 0xFFFFFFFFu;
-    \\    for (uint t = 0; t < PER_THREAD; ++t) {
-    \\        if ((taken & (1u << t)) != 0u) { continue; }
-    \\        if (ord[t] > bo || (ord[t] == bo && idx[t] > bi)) {
-    \\            bo = ord[t]; bi = idx[t]; bs = t;
-    \\        }
-    \\    }
-    \\    uint mo = simd_max(bo);
-    \\    uint mi = simd_max((bo == mo) ? bi : 0u);
-    \\    if (bs != 0xFFFFFFFFu && bo == mo && bi == mi) {
-    \\        taken |= (1u << bs);
-    \\    }
-    \\    if (lane == 0) {
-    \\        sc_ord[sg * TOPK + r] = mo;
-    \\        sc_idx[sg * TOPK + r] = mi;
-    \\    }
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\
-    \\if (sg == 0) {
-    \\    uint o2[PB];
-    \\    uint i2[PB];
-    \\    for (uint t = 0; t < PB; ++t) {
-    \\        uint p = t * SIMD_SIZE + lane;
-    \\        o2[t] = sc_ord[p];
-    \\        i2[t] = sc_idx[p];
-    \\    }
-    \\    uint tk2 = 0u;
-    \\    for (uint r = 0; r < TOPK; ++r) {
-    \\        uint bo = 0u, bi = 0u, bs = 0xFFFFFFFFu;
-    \\        for (uint t = 0; t < PB; ++t) {
-    \\            if ((tk2 & (1u << t)) != 0u) { continue; }
-    \\            if (o2[t] > bo || (o2[t] == bo && i2[t] > bi)) {
-    \\                bo = o2[t]; bi = i2[t]; bs = t;
-    \\            }
-    \\        }
-    \\        uint mo = simd_max(bo);
-    \\        uint mi = simd_max((bo == mo) ? bi : 0u);
-    \\        if (bs != 0xFFFFFFFFu && bo == mo && bi == mi) {
-    \\            tk2 |= (1u << bs);
-    \\        }
-    \\        if (lane == 0) { token_ids[TOPK - 1u - r] = mi; }
-    \\    }
-    \\}
-;
+pub const TOP32_FINAL_SRC = shared_msl.mtp.TOP32_FINAL_SRC;
 
 const TOP32_K: c_int = 32;
 const TOP32_TG: c_int = 256;
@@ -2158,7 +2004,7 @@ test "mtp: rerankCoarseBytes prices the packed weights AND both bf16 group table
 
 test "mtp: draftTop32 matches a host top-32 reference (bf16, ties, -inf)" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
 
     // Two widths: the guard edge (just past TILES*TG with a ragged tail) and
     // the live qwen4 vocab.
@@ -2298,13 +2144,13 @@ test "mtp: row-axis coarse logits equal each solo readout" {
             var x = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x);
             try mlx.check(mlx.mlx_concatenate_axis(&x, vec, 0, s));
-            const before = moe_gqmv.mtp_head_row_dispatches;
+            const before = moe_gqmv.shared().mtp_head_row_dispatches;
             const nax_before = verify_qmm.mtp_coarse_nax_dispatches;
             const got = try rerankCoarseRows(s, x, &rc);
             defer _ = mlx.mlx_array_free(got);
             const expect_nax = use_nax and n >= 3 and n <= 64;
             try testing.expectEqual(@as(usize, if (expect_nax) 1 else 0), verify_qmm.mtp_coarse_nax_dispatches - nax_before);
-            try testing.expectEqual(@as(usize, if (!expect_nax and n <= 16) 1 else 0), moe_gqmv.mtp_head_row_dispatches - before);
+            try testing.expectEqual(@as(usize, if (!expect_nax and n <= 16) 1 else 0), moe_gqmv.shared().mtp_head_row_dispatches - before);
             for (parts[0..n], 0..) |input, i| {
                 var want = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(want);

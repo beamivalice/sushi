@@ -19,10 +19,6 @@ and the verbs transport in src/tp/ibv_shim.c follow mlx-serve. The internal mode
 controller in src/internal_mode.zig follows mlx-serve revision f3940738.
 Copyright (c) 2026 David Dalcu, under the MIT terms in LICENSE.
 
-The confidence calibration and row choice in src/dflash_policy.zig follow
-mlx-serve src/dflash_policy.zig (https://github.com/ddalcu/mlx-serve),
-Copyright (c) 2026 David Dalcu, under the MIT terms in LICENSE.
-
 The codex launch instructions in src/assets/codex_model_instructions.md follow
 mlx-serve src/assets/codex_model_instructions.md (https://github.com/ddalcu/mlx-serve),
 Copyright (c) 2026 David Dalcu, under the MIT terms in LICENSE; the tool list is
@@ -32,33 +28,6 @@ The DeepSeek-V4.1 image plan, letterbox box and aligner unfold in src/dsv41/dsv4
 follow mlx-serve's dsv41_vision.zig (https://github.com/ddalcu/mlx-serve),
 Copyright (c) 2026 David Dalcu, under the MIT terms in LICENSE; their numbers are
 re-derived against the release's inference/image_processor.py and vision.py.
-
-The lattice and best-first draft tree in src/glm5/glm5_dflash_tree.zig are adapted
-from mlx-serve src/dflash.zig (https://github.com/ddalcu/mlx-serve),
-Copyright (c) 2026 David Dalcu, under the MIT terms in LICENSE. Its tree policy
-was ported from TensorFold (https://github.com/ashhart/TensorFold):
-
-MIT License
-
-Copyright (c) 2026 TensorFold contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 ================================================================================
 MIT License
@@ -123,24 +92,6 @@ https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL
 Copyright 2026 Xiaomi Corporation.
 Copyright 2026 The HuggingFace Inc. team.
 Licensed under the Apache License, Version 2.0.
-
-The MiMo attention and routing implementation in src/trunk.zig follows
-the reference's partial rotary embedding, asymmetric K/V, attention-sink,
-value-scaling and sigmoid-routing contracts. It is implemented in Zig against
-mlx-c with SSD-streamed expert banks. tests/mimo2/dump_mimo_v2_fixtures.py loads the
-unmodified reference externally to generate independent numerical fixtures.
-
-The TP-aware FP8 QKV reconstruction in `src/mimo2/mimo_source.zig` follows
-`conversion/mimo.py`, reimplemented in Zig.
-
-The MiMo-ViT vision tower in `src/mimo2/mimo_vision.zig` is a port of the
-reference's `MiMoVisionTransformer` (`modeling_mimo_v2.py`), and its image
-preprocessing follows the vendor serving processors (`smart_resize`, bilinear
-resampling, ImageNet normalization). The three MTP heads in `src/mimo2/mimo_mtp.zig`
-follow the MiMo-V2 MTP layer as XiaomiMiMo's vLLM and SGLang integrations
-compose it (Apache-2.0). Both are reimplemented in Zig against mlx-c;
-tests/mimo2/dump_mimo_vision_fixtures.py and tests/mimo2/dump_mimo_v2_mtp_fixtures.py
-render their fixtures from the unmodified reference modules.
 
 `src/fixtures/mimo_v26_chat_template.jinja` is the checkpoint's
 `chat_template` from tokenizer_config.json, unmodified, used as a test
@@ -219,51 +170,6 @@ oMLX, by jundot
 Copyright oMLX contributors
 Licensed under the Apache License, Version 2.0.
 
-Used in sushi (`src/glm5/glm5_hc_prefill.zig`):
-
-  * The HC RMS reduction maps virtual MLX normalization threads
-    as in `hc_mix1` from `omlx/patches/mlx_vlm_glm5_next_compat/decode_kernels.py`
-    at 6745c39c. The following projection retains Sushi's own four-SIMD-group
-    reduction order. The MLX-derived normalization arithmetic is MIT licensed.
-
-Used in sushi (`src/glm5/glm5_decode.zig`):
-
-  * The copy-free three-bank affine QKV dispatch adapts `multi_qmv` from
-    `omlx/patches/mlx_vlm_glm5_next_compat/decode_kernels.py` at 6745c39c.
-    It is restricted to one BF16 input row, 5-, 6- and 8-bit weights and group128;
-    each bank keeps its original packed weights, scales and biases.
-    Its MLX-derived qmv-fast arithmetic retains the MIT attribution below.
-
-The affine row tile in `src/glm5/glm5_dflash_qmm.zig` adapts that arithmetic to
-reuse each weight group across up to four verification rows, retaining the
-per-row dot, scale/bias update and SIMD reduction order. Its 5- and 6-bit paths,
-and the coefficient hoist in `src/glm5/glm5_dflash_a6_hoist.zig`, also adapt MLX
-`load_vector` and `qdot` from `quantized.h`, including grouped activation sums
-and split-byte products, under the MIT attribution below.
-
-Used in sushi (`src/glm5/glm5_kda_fused.zig`):
-
-  * The one-token KDA body adapts `_KDA_SOURCE` from the same 6745c39c
-    GLM decode-kernel module. It uses externally projected BF16 gates,
-    prepared decay constants and runtime-matched unary math, while
-    retaining FP32 recurrent state. The sigmoid expressions derive from
-    MLX's MIT-licensed elementwise functors.
-
-Used in sushi (`src/glm5/glm5_kda_prework.zig`):
-
-  * Parallel token/head prework adapts the KDA decode arithmetic above and
-    `_PREWORK_SOURCE` in `omlx/patches/glm53_kda_prework.py` at 6745c39c.
-    It keeps BF16 convolution/SiLU boundaries, reuses qualified unary math,
-    adds vector decay and beta outputs, and preserves the compact tail's
-    existing bit semantics. MLX-derived sigmoid expressions remain MIT licensed.
-
-Used in sushi (`src/glm5/glm5_router.zig`):
-
-  * The FP32 router GEMV/sigmoid and stable top-k selection adapt
-    `_ROUTER_LOGITS_SOURCE` and `_ROUTER_SELECT_SOURCE` from the same
-    6745c39c GLM module. Storage checks and native fallback were added;
-    one-token FP32 score and tie-order parity is retained.
-
 Used in sushi (`src/trunk.zig`):
 
   * The GatedDeltaNet blocked-sequence prefill kernel, ported from
@@ -297,19 +203,6 @@ Behaviour and builtin set ported from jinja.cpp: the chat-template engine in
 serves, and the names only jinja.cpp has (the `strip` filter, `str.indent`,
 `list.append`) with jinja.cpp's result, read from its `value.cpp`. The engine
 is a fresh Zig design; no jinja.cpp source is vendored or linked.
-
---------------------------------------------------------------------------------
-AngelSpec
-https://github.com/Tencent/AngelSpec
-Copyright (C) 2026 Tencent. All rights reserved.
-Licensed under the Apache License, Version 2.0.
-
-Hy4-Flash's DFly2 drafter forward in src/hy4flash/hy4_dfly.zig follows the
-released drafter's training code at commit 0505773a
-(`angelspec/models/draft/dflash.py`, `hy4_mla.py`, `dspark.py`, and
-`angelspec/models/dflash.py`): the slot-0 MTP fusion, the block-causal mask,
-the hidden correction's served chain and the confidence head over its output.
-It is reimplemented in Zig on Sushi Cooler.
 
 --------------------------------------------------------------------------------
 vLLM
@@ -392,10 +285,6 @@ Ported after the 2026-09-17 detach; each site names its upstream pull request:
   * The DeepSeek-V4.1 fused attention kernel's matrix-unit arm (`dsv41_attn_nax` in `src/dsv41/dsv41_kernels.zig`: the
     `matmul2d` fragment helpers and the tiling of both products), from CommunityServe/plugins #6 by Samuel Reed (@STRML), MIT.
     Modifications: the epilogue store and the packed FP4 row load run on the fragment layout.
-  * The Hy4-Flash prefill attention core (`src/hy4flash/hy4_attn.zig`: the same fragment layout and tiling of both products,
-    keys the scores' left operand and the values' right operand, an f32 operand split into bf16 parts), after the
-    kernel above by Samuel Reed (@STRML), MIT. Modifications: Hy4's 576-wide key row whose first 512 channels are the
-    values, f32 queries split in three, row ranges and picks read where they lie, one simdgroup for the rope channels.
   * The DeepSeek-V4.1 DSpark copy round (`Index.matchBest`, `copyLen` and `CopyBackoff` in `src/mtp_lookup.zig`, the copy arm in
     `src/dsv41/dsv41_dspark.zig`), from CommunityServe/plugins #15 by Samuel Reed (@STRML), MIT. Modifications: the index and
     match code are the MTP lookup's, copies stop at eight verify rows, and the generator keeps the backoff per request.
@@ -464,12 +353,9 @@ Ported after the 2026-09-17 detach; each site names its upstream pull request:
 --------------------------------------------------------------------------------
 MLX
 https://github.com/ml-explore/mlx
-Copyright (c) 2023 Apple Inc.
+Copyright (c) 2023-2026 Apple Inc.
 
-Pinned submodule at `lib/mlx-src`, built by `scripts/build-mlx.sh` and linked
-into the sushi binary. Unmodified as a dependency.
-
-Separately, Metal source from MLX was ported into `src/trunk.zig`: the
+Metal source from MLX was ported into `src/trunk.zig`: the
 fused head-dim-256 prefill attention kernel (`sushi_attn_p256`) began as a
 self-contained port of MLX's steel attention (FA-2 online softmax, float32
 accumulation, exp2 softmax) specialized to head_dim 256, and its fragment
@@ -490,10 +376,11 @@ quantized.h, sharing each packed read across two input rows.
 
 The engine of our own in `src/tensor/` launches MLX's compiled kernels from
 `sushi.metallib` — compiled at build time from our lean instantiation units in
-`src/tensor/metallib/` and the pinned MLX Metal kernel headers and whole-file
-kernels in `lib/mlx-src/mlx/backend/metal/kernels/` (MIT License,
-Copyright (c) 2023-2026 Apple Inc.) — and ports the host code that picks and
-dispatches them, from MLX's Metal backend (Copyright (c) 2023-2026 Apple Inc.):
+`src/tensor/metallib/` and the vendored MIT MLX Metal kernel headers and
+`fence.metal` in `src/tensor/metallib/mlx/backend/metal/kernels/` (MIT License,
+`src/tensor/metallib/mlx/LICENSE`, Copyright (c) 2023-2026 Apple Inc.) — and
+ports the host code that picks and dispatches them, from MLX's Metal backend
+(Copyright (c) 2023-2026 Apple Inc.):
   * `stock.zig`: the dispatch of RMS norm (`fast::RMSNorm::eval_gpu`), layer norm (`fast::LayerNorm::eval_gpu`,
     with `fast::layer_norm`'s result type and its default weight and bias), softmax
     (`Softmax::eval_gpu`), dequantize (`fast::Dequantize::eval_gpu`,
@@ -557,58 +444,10 @@ The row-identical 8-bit projection kernel in `src/mtp_qmv.zig` adapts
 It shares packed weights across input rows while preserving each serial
 row's lane assignment, reduction order and output rounding.
 
-The eight-row DFlash FFN kernel and the fused gate/up/SiLU kernel in
-`src/dflash_qmv.zig` adapt `qmv_wide_impl` and affine four-bit `dequantize`
-from MLX `backend/metal/kernels/quantized.h`. They specialize the A4
-group-64 FFN geometries and share decoded weights across the input rows
-while retaining MLX's subchunk accumulation and lane-shuffle reduction order.
-
-The HC RMS kernel in `src/glm5/glm5_hc_prefill.zig` adapts the four-value-per-thread
-`rms_looped` reduction from MLX `backend/metal/kernels/rms_norm.metal`
-(Copyright 2024 Apple Inc.), also reflected in oMLX's HC normalization helper.
-It reads BF16 residuals directly and retains FP32 normalization before the mix.
-
-The affine QKV kernel in `src/glm5/glm5_decode.zig` also adapts `qmv_fast_impl`,
-`load_vector` and `qdot` from MLX quantized.h through oMLX's multi_qmv wrapper.
-It preserves each independent row's arithmetic while selecting three banks
-inside one dispatch; no concatenated weight buffer is created.
-
 The row-identical dense projection kernels in `src/mtp_dense_rows.zig`
 adapt MLX v0.32.2 `backend/metal/kernels/gemv.h` and `dot.h`.
 Modifications: independent activation rows share a dispatch, with the
 serial BF16 router and scalar-gate reduction trees preserved.
-
-The Hy4-Flash rope kernel in `src/hy4flash/hy4_rope.zig` adapts
-`rope_single_impl` and the frequency of `rope_single` and `rope` from MLX
-`backend/metal/kernels/rope.metal` (Copyright 2023-2024 Apple Inc.).
-Modifications: the rotation covers a row's trailing dims, the leading dims are
-copied beside it, the input is read through its strides and the output is
-written at the dtype the caller asks for. The indexer score kernel in
-`src/hy4flash/hy4_index.zig` adapts the same rotation, applied to the query's
-and the pooled keys' trailing dims as they are staged in threadgroup memory.
-The attention front kernel in `src/hy4flash/hy4_front.zig` adapts the same
-rotation and `rms_single_row` (below), the latent's norm and its key's rotation
-in one launch.
-
-The Hy4-Flash RMS norm kernel in `src/hy4flash/hy4_norm.zig` adapts
-`rms_single_row` from MLX `backend/metal/kernels/rms_norm.metal` (Copyright
-2024 Apple Inc.). Modifications: the weight is read at its own dtype and
-widened, the rows are read through their strides and may be the sum of two
-inputs, and the output is written at the dtype the caller asks for. The
-Engram head-norm kernel in `src/hy4flash/hy4_engram_gate.zig` adapts the same
-`rms_single_row`, one row per hash head with that head's weight. The
-layer-boundary form of the hyper-connection kernel in
-`src/hy4flash/hy4_hc.zig` adapts it too, its threads run as lanes of the mix's
-threadgroup and the normed row kept in threadgroup memory.
-
-The Hy4-Flash one-row BF16 product in `src/hy4flash/hy4_gemv.zig` adapts
-`GEMVKernel` from MLX `backend/metal/kernels/gemv.h` (Copyright 2023-2024
-Apple Inc.) at its 4 x 4 rows-a-simdgroup tile. Modifications: the f32 row is
-rounded to BF16 as it is read, and the sum is rounded to BF16 and written f32.
-The Hy4-Flash one-row f32 product in `src/hy4flash/hy4_row.zig` adapts the same
-`GEMVKernel` at its 4 x 4 rows-a-simdgroup tile and at its bm1 bn8 tile.
-Modifications: the BF16 weight is widened as it is read, and the first tile's
-rows are spread over more simdgroups.
 
 Several other kernels of ours deliberately reproduce the exact arithmetic of
 MLX ops (reduction order, accumulator dtype, `fast::exp`, the `precise::rsqrt`
@@ -655,15 +494,6 @@ Modifications by mlx-serve: reimplemented in Zig against mlx-c, and the GDN
 kernel is extended by a sequence variant (`capture_seq`) that records
 the recurrence state after every intermediate timestep so speculative decoding
 can roll back without re-running the prefix.
-
---------------------------------------------------------------------------------
-mlx-c
-https://github.com/ml-explore/mlx-c
-Copyright (c) 2023 ml-explore
-
-Pinned submodule at `lib/mlxc-src`, built by `scripts/build-mlx.sh` and linked
-into the sushi binary. Pinned to an upstream commit chosen for
-compatibility with the pinned MLX version. Unmodified.
 
 --------------------------------------------------------------------------------
 mlxfast-challenge
@@ -790,7 +620,7 @@ and they are listed because they made that work possible.
 
   * turboderp/exllamav3 (MIT), the EXL3 format. `src/exl3/` re-implements the
     16x16 trellis packing, the MCG and MUL1 decodes, the tensor-core permutation
-    and the suh/svh Hadamard from that reference. `src/encoder/` re-implements
+    and the suh/svh Hadamard from that reference. `src/bento/` re-implements
     the quantizer procedure in `modules/quant/exl3_lib/quantize.py`: block-RMS
     regularize, the 0.025 diagonal damping, 16-row block LDL, reverse LDLQ and
     the golden-section global scale folded into suh. The tile search is our own
@@ -816,26 +646,6 @@ Dual-licensed under Apache-2.0 OR MPL-2.0; used here under Apache-2.0.
 The minified production bundle is vendored in src/webui/vendor/dompurify.min.js
 (assembled into the Web UI by src/webui.zig; only the source-map comment removed). Full upstream license text:
 src/webui/DOMPurify.LICENSE.
-
-================================================================================
-Tencent Hy License, Version 1.0
-================================================================================
-
---------------------------------------------------------------------------------
-Hy4-Flash release files
-https://huggingface.co/tencent/Hy4-flash
-Copyright (c) Tencent
-Licensed under the Tencent Hy License, Version 1.0 (derived from the Apache
-License, Version 2.0), shipped with the release as LICENSE.
-
-src/hy4flash/fixtures/hy_v4_flash.json is the release's `config.json`, unmodified;
-src/hy4flash/fixtures/hy4_tensors.txt lists the release's tensor names, dtypes and
-shapes as its safetensors shard headers give them; hy4_chat_template.jinja is the
-release's `chat_template.jinja` and hy4_pre_tokenizer.json its tokenizer.json's
-`pre_tokenizer`, both unmodified. The
-Hy4-Flash forward in src/hy4flash/ follows the release's modeling code in
-huggingface/transformers (`models/hy_v4_flash`) and the llama.cpp graph of
-ggml-org/llama.cpp pull request 32517, implemented in Zig on Sushi Cooler.
 
 ================================================================================
 StepFun Model License 1.0

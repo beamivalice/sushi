@@ -36,13 +36,7 @@ pub const MemoryBill = struct {
 };
 
 /// Serving memory requirement summary computed during model preflight/load.
-pub const LoadServingBill = struct {
-    requested_context: u32,
-    needed: u64,
-    max_context: u32,
-    kv_bits: u64,
-    chunk: u64,
-};
+pub const LoadServingBill = @import("../arch/sched_types.zig").LoadServingBill;
 
 /// Client-facing or server-side failure from multimodal validation or encoding.
 pub const MediaFault = struct {
@@ -103,17 +97,7 @@ pub const AdmissionNumbersFn = *const fn (
     enable_mtp: bool,
 ) MemoryBill;
 
-pub const RequestChunkFn = *const fn (
-    config: *const model_mod.ModelConfig,
-    prompt_len: usize,
-    max_tokens: u32,
-    kv_cfg: trunk.KVQuantConfig,
-    unchunked_prefill: bool,
-    warm_matched: u64,
-    warm_capacity: u64,
-    warm_will_donate: bool,
-    enable_mtp: bool,
-) u32;
+pub const RequestChunkFn = @import("../arch/sched_types.zig").RequestChunkFn;
 
 pub const AdaptWidthFn = *const fn (
     config: *const model_mod.ModelConfig,
@@ -156,7 +140,7 @@ pub const VisionImageDecodeFn = *const fn (allocator: std.mem.Allocator, encoded
 pub const VisionEncodeBillFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat.ImageData, videos: []const chat.VideoData, rows: usize) u64;
 pub const VisionFitFaultFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat.ImageData, videos: []const chat.VideoData, rows: usize, available: u64) ?MediaRefusal;
 
-pub const LoadServingBillFn = *const fn (config: *const model_mod.ModelConfig, budget: u64) ?LoadServingBill;
+pub const LoadServingBillFn = @import("../arch/sched_types.zig").LoadServingBillFn;
 pub const DiskAskFn = *const fn (config: *const model_mod.ModelConfig) DiskAsk;
 pub const EffectiveSsmStrideFn = *const fn (raw_stride: u32, ram_enabled: bool, disk_bytes: u64) u32;
 

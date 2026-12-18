@@ -13,6 +13,7 @@
 //!   alias lease first when not suspended, and returns an RAII `NarrowGuard` that aborts on early exit.
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("../../shared_cell.zig");
 const log = @import("../../log.zig");
 const core = @import("../core.zig");
 const pool_class = @import("../pool_class.zig");
@@ -55,6 +56,14 @@ pub fn logArenaReady(log_tag: []const u8, layout: region.Layout, narrow_bytes: u
     });
 }
 
+/// Process-wide shared wide-arena tail-alias borrower state (type-erased so production `ArenaHost`
+/// shares one canonical slot across all architecture `.o` units).
+const SharedTailState = struct {
+    owner: ?*anyopaque = null,
+    host: ?*anyopaque = null,
+};
+pub const shared_tail_cell = shared_cell.Shared(SharedTailState, "arena_shared_tail", .{});
+
 /// Production `ArenaHost` wired to `tensor/core.zig`, `plan_api.zig`, and `expert_stream.Engine`.
 pub const ArenaHost = Host(core, plan_api, expert_stream.Engine);
 
@@ -63,25 +72,42 @@ pub const ArenaHost = Host(core, plan_api, expert_stream.Engine);
 pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type) type {
     return struct {
         const Self = @This();
-        /// Process-wide active tail-alias borrower on the shared wide arena, if any. When a co-resident unaliased
-        /// model shares a tail-aliased wide arena, its `beginWide` / `releaseAliasLease` automatically leases and
-        /// returns this owner's aliased expert tail so cached expert slabs are never overwritten.
-        var shared_tail_owner: ?*AliasEngine = null;
-        /// The owning `Host` instance that bound `shared_tail_owner`, cleared if a co-resident load unaliases the
-        /// shared wide arena to grow it.
-        var shared_tail_host: ?*Self = null;
+        const is_prod = (Core == core and Plan == plan_api and AliasEngine == expert_stream.Engine);
+        var test_tail_state: SharedTailState = .{};
+
+        inline fn tailState() *SharedTailState {
+            return if (comptime is_prod) shared_tail_cell.get() else &test_tail_state;
+        }
+
+        inline fn sharedTailOwner() ?*AliasEngine {
+            const p = tailState().owner orelse return null;
+            return @ptrCast(@alignCast(p));
+        }
+
+        inline fn setSharedTailOwner(v: ?*AliasEngine) void {
+            tailState().owner = if (v) |p| @ptrCast(p) else null;
+        }
+
+        inline fn sharedTailHost() ?*Self {
+            const p = tailState().host orelse return null;
+            return @ptrCast(@alignCast(p));
+        }
+
+        inline fn setSharedTailHost(v: ?*Self) void {
+            tailState().host = if (v) |p| @ptrCast(p) else null;
+        }
 
         fn unaliasSharedTail() !void {
-            const owner_eng = shared_tail_owner orelse return;
+            const owner_eng = sharedTailOwner() orelse return;
             // Migrate the live owner back onto owned pool slabs BEFORE clearing shared-tail bookkeeping or unbinding
             // the tail, so an OOM during owned-slab allocation leaves the owner cleanly aliased and untouched.
             try owner_eng.unaliasToOwnedPools();
-            shared_tail_owner = null;
-            if (shared_tail_host) |owner_host| {
+            setSharedTailOwner(null);
+            if (sharedTailHost()) |owner_host| {
                 owner_host.alias_engine = null;
                 owner_host.keep_g = null;
                 owner_host.alias_bytes = 0;
-                shared_tail_host = null;
+                setSharedTailHost(null);
             }
             Core.arenaUnbindTail();
         }
@@ -243,8 +269,8 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
                     };
                     if (installed > 0) {
                         self.alias_engine = eng;
-                        shared_tail_owner = eng;
-                        shared_tail_host = self;
+                        setSharedTailOwner(eng);
+                        setSharedTailHost(self);
                         return;
                     }
                     // No layer was aliased: unbind and drop the keep-mapped arena, then fall back to an unaliased
@@ -270,13 +296,13 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         /// Safe to call on an unmounted host and idempotent.
         pub fn deinit(self: *Self) void {
             if (self.alias_engine) |eng| {
-                if (shared_tail_owner == eng) shared_tail_owner = null;
-                if (shared_tail_host == self) shared_tail_host = null;
+                if (sharedTailOwner() == eng) setSharedTailOwner(null);
+                if (sharedTailHost() == self) setSharedTailHost(null);
                 eng.releaseAliasedLayers();
                 Core.arenaUnbindTail();
                 self.alias_engine = null;
-            } else if (shared_tail_host == self) {
-                shared_tail_host = null;
+            } else if (sharedTailHost() == self) {
+                setSharedTailHost(null);
             }
             if (self.narrow_arena) |na| {
                 Core.narrowArenaDestroy(na) catch |e| {
@@ -298,12 +324,12 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
 
         /// Acquires the wide-arena tail lease when aliased (either owned by this host or by a co-resident tail owner).
         pub fn acquireAliasLease(self: *const Self) !void {
-            if (self.alias_engine orelse shared_tail_owner) |eng| try eng.acquireAliasLease();
+            if (self.alias_engine orelse sharedTailOwner()) |eng| try eng.acquireAliasLease();
         }
 
         /// Returns the wide-arena tail lease and refills aliased expert layers when aliased; no-op when unaliased.
         pub fn releaseAliasLease(self: *const Self) !void {
-            if (self.alias_engine orelse shared_tail_owner) |eng| try eng.releaseAliasLease();
+            if (self.alias_engine orelse sharedTailOwner()) |eng| try eng.releaseAliasLease();
         }
 
         fn beginNarrowCore(self: *const Self) !void {
@@ -328,7 +354,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         /// the arena's `Layout.keep` ceiling so any ask past the unaliased prefix fails with `PlanNeedsLease`
         /// instead of touching borrowed expert slabs.
         pub fn beginWideBandWith(self: *const Self, band_limit: u64, lease: WideLease) !WideGuard {
-            if (Plan.session.mode != .off or Core.isSuspended()) {
+            if (Plan.current().mode != .off or Core.isSuspended()) {
                 try Core.beginWideBand(band_limit);
                 return Core.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
             }
@@ -352,7 +378,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         /// held tail alias lease first when no outer execution is suspended.
         /// Always pair with `defer narrow.deinit();` and call `try narrow.finish();` on the success path.
         pub fn beginNarrow(self: *const Self) !NarrowGuard {
-            if (Plan.session.mode != .off) {
+            if (Plan.current().mode != .off) {
                 try self.beginNarrowCore();
                 return Core.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
             }

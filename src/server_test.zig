@@ -7,6 +7,7 @@ const testing = std.testing;
 const mlx = @import("mlx.zig");
 const server = @import("server.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const downloads = @import("downloads.zig");
 const model_load = @import("model_load.zig");
 const registry = @import("arch/registry.zig");
@@ -343,32 +344,32 @@ const SharedServer = struct {
             .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
             .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
             .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-            .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-            .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+            .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
+            .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         };
 
         unwire_was = model_load.unwire_wait_max_ms;
         model_load.unwire_wait_max_ms = 0;
         errdefer model_load.unwire_wait_max_ms = unwire_was;
 
-        prev_gpu_warm_secs = scheduler_mod.control_plane.gpu_warm_secs;
-        scheduler_mod.control_plane.gpu_warm_secs = 0;
-        errdefer scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
+        prev_gpu_warm_secs = scheduler_mod.control_plane.shared().gpu_warm_secs;
+        scheduler_mod.control_plane.shared().gpu_warm_secs = 0;
+        errdefer scheduler_mod.control_plane.shared().gpu_warm_secs = prev_gpu_warm_secs;
 
-        const prev_max = server_state.max_concurrent;
-        const prev_flag = server_state.max_concurrent_flag;
+        const prev_max = runtime_state.shared().max_concurrent;
+        const prev_flag = runtime_state.shared().max_concurrent_flag;
         const prev_file = server_state.maxConcurrentFile();
-        server_state.max_concurrent = 4;
-        server_state.max_concurrent_flag = 4;
+        runtime_state.shared().max_concurrent = 4;
+        runtime_state.shared().max_concurrent_flag = 4;
         // Restore concurrency globals once boot+ready settle so subsequent non-server tests in test-server
         // (such as settings_api) do not observe a leaked launch flag while SharedServer sits idle.
         defer {
-            server_state.max_concurrent = prev_max;
-            server_state.max_concurrent_flag = prev_flag;
+            runtime_state.shared().max_concurrent = prev_max;
+            runtime_state.shared().max_concurrent_flag = prev_flag;
             server_state.setMaxConcurrentFile(prev_file);
         }
 
-        server_state.shutdown_requested.store(false, .release);
+        runtime_state.shared().shutdown_requested.store(false, .release);
         server.accept_spawned_with_hooks = false;
         ready_event.reset();
         stop_event.reset();
@@ -380,8 +381,8 @@ const SharedServer = struct {
             test_rest.held = .{};
             stop_event.set(shared_io);
             serve_thread.join();
-            server_state.shutdown_requested.store(false, .release);
-            instr.process = .{};
+            runtime_state.shared().shutdown_requested.store(false, .release);
+            instr.shared().process = .{};
         }
         ready_event.waitUncancelable(shared_io);
         if (serve_err) |e| return e;
@@ -429,19 +430,19 @@ const SharedServer = struct {
     }
 
     fn run(body: *const fn () anyerror!void, needs: Needs) !void {
-        const prev_max = server_state.max_concurrent;
-        const prev_flag = server_state.max_concurrent_flag;
+        const prev_max = runtime_state.shared().max_concurrent;
+        const prev_flag = runtime_state.shared().max_concurrent_flag;
         const prev_file = server_state.maxConcurrentFile();
-        server_state.max_concurrent = 4;
-        server_state.max_concurrent_flag = 4;
+        runtime_state.shared().max_concurrent = 4;
+        runtime_state.shared().max_concurrent_flag = 4;
         gpa = Poison.allocator();
         server_gpa = shared_alloc;
         scenario_limit_ms = if (needs.loads) load_limit_ms else if (needs.decodes) decode_limit_ms else read_limit_ms;
         failed = null;
         defer {
             drainQuiet();
-            server_state.max_concurrent = prev_max;
-            server_state.max_concurrent_flag = prev_flag;
+            runtime_state.shared().max_concurrent = prev_max;
+            runtime_state.shared().max_concurrent_flag = prev_flag;
             server_state.setMaxConcurrentFile(prev_file);
         }
         try body();
@@ -454,12 +455,12 @@ const SharedServer = struct {
         test_rest.held = .{};
         stop_event.set(shared_io);
         serve_thread.join();
-        server_state.shutdown_requested.store(false, .release);
-        instr.process = .{};
+        runtime_state.shared().shutdown_requested.store(false, .release);
+        instr.shared().process = .{};
         model_load.freeCpuState(shared_alloc, &stub);
         reg.deinit();
         model_load.unwire_wait_max_ms = unwire_was;
-        scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
+        scheduler_mod.control_plane.shared().gpu_warm_secs = prev_gpu_warm_secs;
         test_support.restoreEngine(was_enabled);
         _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
         if (old_home_len) |l| {
@@ -477,7 +478,7 @@ const SharedServer = struct {
             w.print(" {d} active HTTP connections left;", .{server.activeConnections()}) catch {};
             bad = true;
         }
-        if (server_state.shutdown_requested.load(.acquire)) {
+        if (runtime_state.shared().shutdown_requested.load(.acquire)) {
             w.writeAll(" server shutdown requested;") catch {};
             bad = true;
         }
@@ -669,8 +670,8 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
             .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
             .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
             .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-            .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-            .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+            .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
+            .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         };
         gpa = client_a;
         server_gpa = a;
@@ -682,15 +683,15 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
         model_load.unwire_wait_max_ms = 0;
         defer model_load.unwire_wait_max_ms = unwire_was;
         // As `--max-concurrent` sets it: the scheduler's rows and every model's count (`settings_resolve.resolveConcurrency`).
-        const prev_max = server_state.max_concurrent;
-        const prev_flag = server_state.max_concurrent_flag;
-        server_state.max_concurrent = max_concurrent;
-        server_state.max_concurrent_flag = max_concurrent;
+        const prev_max = runtime_state.shared().max_concurrent;
+        const prev_flag = runtime_state.shared().max_concurrent_flag;
+        runtime_state.shared().max_concurrent = max_concurrent;
+        runtime_state.shared().max_concurrent_flag = max_concurrent;
         defer {
-            server_state.max_concurrent = prev_max;
-            server_state.max_concurrent_flag = prev_flag;
+            runtime_state.shared().max_concurrent = prev_max;
+            runtime_state.shared().max_concurrent_flag = prev_flag;
         }
-        defer server_state.shutdown_requested.store(false, .release);
+        defer runtime_state.shared().shutdown_requested.store(false, .release);
         server.accept_spawned_with_hooks = false;
         server.serve(io, a, params, stub.config, "127.0.0.1", 0, .{
             .embedded_client = if (needs.listener) null else startClient,
@@ -1085,16 +1086,16 @@ fn readExact(fd: std.posix.fd_t, out: []u8) !void {
 fn setWiredFloor(floor: u64) !void {
     const total = @import("status.zig").getTotalMemBytes();
     const limit_mb: u64 = total >> 20;
-    bills_machine.wired_limit_mb_override.* = limit_mb;
-    server_state.wired_margin_flag_bytes = (limit_mb << 20) - floor;
+    bills_machine.wiredLimitMbOverride().* = limit_mb;
+    runtime_state.shared().wired_margin_flag_bytes = (limit_mb << 20) - floor;
     if (bills_machine.ceilingNow().floor() == floor) return;
     clearWiredFloor();
     return error.WiredFloorNotDeclared;
 }
 
 fn clearWiredFloor() void {
-    bills_machine.wired_limit_mb_override.* = null;
-    server_state.wired_margin_flag_bytes = null;
+    bills_machine.wiredLimitMbOverride().* = null;
+    runtime_state.shared().wired_margin_flag_bytes = null;
 }
 
 /// The body of an HTTP answer.
@@ -1747,10 +1748,10 @@ test "server test client: a descriptor past the table of connections it tracks i
 
 test "server: gpu_warm_tick_ns caps gpuWarmParkNs while keeping the served default" {
     const policy = @import("sched_policy.zig");
-    try testing.expectEqual(policy.GPU_WARM_TICK_NS, scheduler_mod.control_plane.gpu_warm_tick_ns);
-    const was = scheduler_mod.control_plane.gpu_warm_tick_ns;
-    scheduler_mod.control_plane.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
-    defer scheduler_mod.control_plane.gpu_warm_tick_ns = was;
+    try testing.expectEqual(policy.GPU_WARM_TICK_NS, scheduler_mod.control_plane.shared().gpu_warm_tick_ns);
+    const was = scheduler_mod.control_plane.shared().gpu_warm_tick_ns;
+    scheduler_mod.control_plane.shared().gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    defer scheduler_mod.control_plane.shared().gpu_warm_tick_ns = was;
     try testing.expectEqual(@as(?u64, 10 * std.time.ns_per_ms), scheduler_mod.effectiveGpuWarmParkNs(0, 60 * std.time.ns_per_s));
     try testing.expectEqual(@as(?u64, null), scheduler_mod.effectiveGpuWarmParkNs(null, 60 * std.time.ns_per_s));
 }
@@ -1779,13 +1780,13 @@ test "server: a Responses WebSocket turn refused before it runs ends in the erro
             const tiny_ledger = if (server_state.global_registry) |r| (if (r.entries.get("tiny")) |e| (if (e.config) |c| c.static_ledger else null) else null) else null;
             const ledger_budget_was = if (tiny_ledger) |l| l.budget() else 0;
             defer if (tiny_ledger) |l| l.setBudget(ledger_budget_was);
-            const ctx_was = server_state.server_config.max_context_size;
-            defer server_state.server_config.max_context_size = ctx_was;
+            const ctx_was = runtime_state.shared().server_config.max_context_size;
+            defer runtime_state.shared().server_config.max_context_size = ctx_was;
             for (cases) |c| {
                 if (std.mem.eql(u8, c.name, "memory admission")) {
                     if (tiny_ledger) |l| l.setBudget(0) else try setWiredFloor(1 << 20);
                 }
-                server_state.server_config.max_context_size = if (std.mem.eql(u8, c.name, "context overflow")) 64 else ctx_was;
+                runtime_state.shared().server_config.max_context_size = if (std.mem.eql(u8, c.name, "context overflow")) 64 else ctx_was;
                 try wsSend(fd, c.frame);
                 const frame = try wsReadFrame(fd);
                 defer gpa.free(frame);
@@ -3735,12 +3736,12 @@ test "server: a shutdown during an unload's drain ends the unload and the reques
 }
 
 test "server: a load that fails after evicting the model in use leaves no view of the evicted model, so its retry serves" {
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
     const Scenario = struct {
         var failed_loads: u32 = 0;
     };
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     try eachArch(4, .{ .tiny2 = true, .max_resident = 1 }, struct {
         var revise_before: u64 = 0;
         fn revisedAfterLoad() bool {
@@ -3782,9 +3783,9 @@ test "server: a load that fails after evicting the model in use leaves no view o
 }
 
 test "server: a model loaded beside the current one with no hot cache of its own leaves no view of the other's cache, which then unloads" {
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
-    server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     const Scenario = struct {
         var seen: u32 = 0;
     };
@@ -3827,9 +3828,9 @@ test "server: a model loaded beside the current one with no hot cache of its own
 test "server: a request for the model that is not current is credited only with its own model's hot cache" {
     // Of the served archs only Qwen's admission evicts its hot cache: a build without it has nothing to check.
     try @import("test_note.zig").needArchs(&.{"qwen4"});
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var seen: u32 = 0;
     };
@@ -3875,9 +3876,9 @@ test "server: a request for the model that is not current is credited only with 
 }
 
 test "server: a load that fails after a setting saved during it answers its own failure's name, and the next request loads" {
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var failed: u32 = 0;
     };
@@ -3929,9 +3930,9 @@ test "server: a load that fails after a setting saved during it answers its own 
 }
 
 test "server: a cold load asked while another model's load runs keeps --max-resident-models" {
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var held: u32 = 0;
     };
@@ -4310,9 +4311,9 @@ test "server: a second serve in one process takes downloads, as the first did: i
 
 test "server: the loaded model stays on the GPU before its first request" {
     const metal = @import("metal.zig");
-    const tick_was = scheduler_mod.control_plane.gpu_warm_tick_ns;
-    scheduler_mod.control_plane.gpu_warm_tick_ns = 2 * std.time.ns_per_ms;
-    defer scheduler_mod.control_plane.gpu_warm_tick_ns = tick_was;
+    const tick_was = scheduler_mod.control_plane.shared().gpu_warm_tick_ns;
+    scheduler_mod.control_plane.shared().gpu_warm_tick_ns = 2 * std.time.ns_per_ms;
+    defer scheduler_mod.control_plane.shared().gpu_warm_tick_ns = tick_was;
     const before = metal.touchesCount();
     try eachArch(1, .{}, struct {
         var arch_before: u64 = 0;
@@ -4587,8 +4588,8 @@ test "dashboard page: --api-key leaves the page open and keeps the metrics feed 
 
 test "metrics enable: any other method is a 405 and leaves metrics off" {
     const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     for ([_][]const u8{ "GET", "PUT", "DELETE" }) |method| {
         const raw_req = try std.fmt.allocPrint(t.allocator, "{s} /metrics/enable HTTP/1.1\r\n\r\n", .{method});
         defer t.allocator.free(raw_req);
@@ -4601,8 +4602,8 @@ test "metrics enable: any other method is a 405 and leaves metrics off" {
 
 test "metrics enable: --api-key binds the route, and a foreign Origin is refused before it acts" {
     const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     const prev_key = server_state.g_api_key;
     const prev_strict = server_state.g_api_key_strict;
     const old_host = server_state.listen_host;
@@ -4749,7 +4750,7 @@ test "self-update: /v1/update refuses by name over the wire and never shuts the 
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
     try t.expect(!update_mod.relaunch_requested.load(.acquire));
-    try t.expect(!server_state.shutdown_requested.load(.acquire));
+    try t.expect(!runtime_state.shared().shutdown_requested.load(.acquire));
 }
 
 test "cross-origin policy: the routes answer 403 over the wire before any model resolves" {
@@ -4994,9 +4995,9 @@ test "the 401 takes the error envelope every other error takes, and a HEAD's 401
 
 test "the metrics feed's refusal carries the error envelope the page reads error.message from" {
     const t = std.testing;
-    const was = instr.process;
-    defer instr.process = was;
-    instr.process = .{};
+    const was = instr.shared().process;
+    defer instr.shared().process = was;
+    instr.shared().process = .{};
     const response = try serveOneForTest("GET /metrics.json HTTP/1.1\r\n\r\n");
     defer t.allocator.free(response);
     try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 503 "));
@@ -5029,8 +5030,8 @@ test "serve: a request line the router cannot split, or one after a leading CRLF
 
 test "metrics off: /metrics answers its 503 in plain text for a scraper, /metrics.json in the error envelope" {
     const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     const text = try serveOneForTest("GET /metrics HTTP/1.1\r\n\r\n");
     defer t.allocator.free(text);
     try t.expect(std.mem.startsWith(u8, text, "HTTP/1.1 503 Service Unavailable\r\n"));
@@ -5047,8 +5048,8 @@ test "metrics off: /metrics answers its 503 in plain text for a scraper, /metric
 
 test "metrics enable: POST /metrics/enable turns the feeds on, idempotently" {
     const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     for ([_][]const u8{ "/metrics", "/metrics.json" }) |path| {
         const raw_req = try std.fmt.allocPrint(t.allocator, "GET {s} HTTP/1.1\r\n\r\n", .{path});
         defer t.allocator.free(raw_req);
@@ -5610,18 +5611,18 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
 }
 
 test "server: per-model prefix_cache_disk_gb and prefix_cache_mem_gb isolate co-loaded models and scope live SSD resizes" {
-    const disk_flag_was = server_state.prefix_cache_disk_flag;
-    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const disk_flag_was = runtime_state.shared().prefix_cache_disk_flag;
+    const mem_flag_was = runtime_state.shared().prefix_cache_mem_flag;
     const srv_disk_was = server_state.serverDiskCacheGb();
     const srv_mem_was = server_state.serverRamCacheTenths();
     defer {
-        server_state.prefix_cache_disk_flag = disk_flag_was;
-        server_state.prefix_cache_mem_flag = mem_flag_was;
+        runtime_state.shared().prefix_cache_disk_flag = disk_flag_was;
+        runtime_state.shared().prefix_cache_mem_flag = mem_flag_was;
         server_state.setServerDiskCacheGb(srv_disk_was);
         server_state.setServerRamCacheTenths(srv_mem_was);
     }
-    server_state.prefix_cache_disk_flag = null;
-    server_state.prefix_cache_mem_flag = null;
+    runtime_state.shared().prefix_cache_disk_flag = null;
+    runtime_state.shared().prefix_cache_mem_flag = null;
     server_state.setServerDiskCacheGb(null);
     server_state.setServerRamCacheTenths(null);
 
@@ -5745,18 +5746,18 @@ test "L-35: Web UI HTML responses emit X-Frame-Options: DENY and CSP frame-ances
 }
 
 test "server: clearing per-model prefix_cache_disk_gb defers under default auto and live-resizes under explicit server cap" {
-    const disk_flag_was = server_state.prefix_cache_disk_flag;
-    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const disk_flag_was = runtime_state.shared().prefix_cache_disk_flag;
+    const mem_flag_was = runtime_state.shared().prefix_cache_mem_flag;
     const srv_disk_was = server_state.serverDiskCacheGb();
     const srv_mem_was = server_state.serverRamCacheTenths();
     defer {
-        server_state.prefix_cache_disk_flag = disk_flag_was;
-        server_state.prefix_cache_mem_flag = mem_flag_was;
+        runtime_state.shared().prefix_cache_disk_flag = disk_flag_was;
+        runtime_state.shared().prefix_cache_mem_flag = mem_flag_was;
         server_state.setServerDiskCacheGb(srv_disk_was);
         server_state.setServerRamCacheTenths(srv_mem_was);
     }
-    server_state.prefix_cache_disk_flag = null;
-    server_state.prefix_cache_mem_flag = null;
+    runtime_state.shared().prefix_cache_disk_flag = null;
+    runtime_state.shared().prefix_cache_mem_flag = null;
     server_state.setServerDiskCacheGb(null);
     server_state.setServerRamCacheTenths(null);
 
@@ -5823,18 +5824,18 @@ test "server: clearing per-model prefix_cache_disk_gb defers under default auto 
 }
 
 test "server: declined SSD tier re-arms on per-model prefix_cache_disk_gb edit and clears decline on 0" {
-    const disk_flag_was = server_state.prefix_cache_disk_flag;
-    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const disk_flag_was = runtime_state.shared().prefix_cache_disk_flag;
+    const mem_flag_was = runtime_state.shared().prefix_cache_mem_flag;
     const srv_disk_was = server_state.serverDiskCacheGb();
     const srv_mem_was = server_state.serverRamCacheTenths();
     defer {
-        server_state.prefix_cache_disk_flag = disk_flag_was;
-        server_state.prefix_cache_mem_flag = mem_flag_was;
+        runtime_state.shared().prefix_cache_disk_flag = disk_flag_was;
+        runtime_state.shared().prefix_cache_mem_flag = mem_flag_was;
         server_state.setServerDiskCacheGb(srv_disk_was);
         server_state.setServerRamCacheTenths(srv_mem_was);
     }
-    server_state.prefix_cache_disk_flag = null;
-    server_state.prefix_cache_mem_flag = null;
+    runtime_state.shared().prefix_cache_disk_flag = null;
+    runtime_state.shared().prefix_cache_mem_flag = null;
     server_state.setServerDiskCacheGb(null);
     server_state.setServerRamCacheTenths(null);
 

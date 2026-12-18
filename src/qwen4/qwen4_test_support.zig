@@ -4,6 +4,7 @@ const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const std = @import("std");
 const gdn_decode = @import("gdn_decode.zig");
 const mlx = @import("../mlx.zig");
@@ -171,8 +172,8 @@ pub fn qwen4BatchedPleForward(
     defer _ = mlx.mlx_array_free(tarr);
     const logits = try qwen4_forward.forwardQwen4With(xfm, &bctx, tarr);
     errdefer _ = mlx.mlx_array_free(logits);
-    const pending = bctx.arch_ctx.qwen4.ple_pending != null;
-    if (do_flush) try qwen4_hc.flushDeferredPle(xfm, &bctx) else if (bctx.arch_ctx.qwen4.ple_pending != null) qwen4_hc.discardDeferredPle(xfm, &bctx);
+    const pending = qwen4_state.ctxOfConst(&bctx).ple_pending != null;
+    if (do_flush) try qwen4_hc.flushDeferredPle(xfm, &bctx) else if (qwen4_state.ctxOfConst(&bctx).ple_pending != null) qwen4_hc.discardDeferredPle(xfm, &bctx);
     for (merged, 0..) |*m, li| {
         if (!ml[li].is_linear and ml[li].ple == null) continue;
         try qwen4_ssm_group.splitSsmToSlots(xfm, m, ctxs, li);

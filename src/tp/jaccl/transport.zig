@@ -54,7 +54,7 @@ pub const SharedBuffer = struct {
             refused = refused or rc != 0;
         }
         // The device may still write into a region it did not release: those pages are kept, never reused.
-        if (refused) _ = root.pinned_bytes.fetchAdd(self.num_bytes, .monotonic) else std.c.free(self.data);
+        if (refused) _ = root.shared().pinned_bytes.fetchAdd(self.num_bytes, .monotonic) else std.c.free(self.data);
         self.* = undefined;
     }
 

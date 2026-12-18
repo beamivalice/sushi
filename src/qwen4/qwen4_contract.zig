@@ -7,6 +7,7 @@ const model_weights = @import("../model_weights.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const mtp_round = @import("../mtp_round.zig");
 const contract_util = @import("../arch/contract_util.zig");
+const qwen4_state = @import("qwen4_state.zig");
 
 /// One per format Sushi Cooler runs (`qwen4_cooler.formatOf`): the STQ toy, the served-geometry STQ cut a full-suite
 /// run names (`docs/testsuite.md`: only it reaches the served kernels' widths), and the BF16 tiny.
@@ -91,7 +92,7 @@ pub fn specTokensAt(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32,
 /// A speculative request's generator options with its draft depth cap at `depth` (0: the load's).
 pub fn specOptions(xfm: *Trunk, depth: u32) Generator.InitOptions {
     return .{
-        .mtp = generate.MtpHeadRef.of("qwen4", xfm),
+        .mtp = generate.MtpHeadRef.of(.qwen4, xfm),
         .mtp_enabled = true,
         .model_has_mtp = true,
         .mtp_depth = depth,
@@ -101,7 +102,7 @@ pub fn specOptions(xfm: *Trunk, depth: u32) Generator.InitOptions {
 
 /// The rows of KV the MTP head holds for the request whose half of the head is installed.
 pub fn headCacheTokens(xfm: *Trunk) usize {
-    return xfm.arch_state.qwen4.mtp.?.cache.residentCapacityTokens();
+    return qwen4_state.ofConst(xfm).mtp.?.cache.residentCapacityTokens();
 }
 
 /// The bytes a request holds past its trunk's KV: the trunk's recurrent and QSA history entries, and the KV and QSA
@@ -112,7 +113,7 @@ pub fn stateHeldBytes(xfm: *Trunk) u64 {
     if (xfm.ssm_entries) |entries| for (entries) |*e| {
         bytes += ssmEntryBytes(e);
     };
-    if (xfm.arch_state.qwen4.mtp) |*m| bytes += m.cache.residentBytes() + ssmEntryBytes(&m.entry);
+    if (qwen4_state.ofConst(xfm).mtp) |*m| bytes += m.cache.residentBytes() + ssmEntryBytes(&m.entry);
     return bytes;
 }
 
@@ -195,5 +196,5 @@ const Generator = generate.Generator;
 
 /// Whether the load holds the MTP head the fixture ships.
 pub fn headLoaded(xfm: *Trunk) bool {
-    return xfm.arch_state.qwen4.mtp != null;
+    return qwen4_state.ofConst(xfm).mtp != null;
 }

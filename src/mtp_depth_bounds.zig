@@ -1,6 +1,7 @@
 //! `--mtp-min-depth` / `--mtp-max-depth`: the range every MTP draft-depth decision stays inside.
 //! Re-exports canonical types and pure helpers from `src/spec/types.zig` alongside the process-wide `active` bounds.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const spec_types = @import("spec/types.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -8,7 +9,13 @@ pub const default_max_depth = spec_types.default_max_depth;
 pub const Bounds = spec_types.Bounds;
 
 /// Process-wide, set once from the launch flags before a model loads.
-pub var active: Bounds = .{};
+pub const SharedState = struct {
+    active: Bounds = .{},
+};
+pub const state_cell = shared_cell.Shared(SharedState, "mtp_depth_bounds_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub const parseDepth = spec_types.parseDepth;
 pub const validate = spec_types.validateBounds;

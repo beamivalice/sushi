@@ -12,6 +12,7 @@ const qwen4_common = @import("qwen4_common.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+const qwen4_state = @import("qwen4_state.zig");
 
 const KVCache = kv_cache.KVCache;
 const SSMCacheEntry = ssm_cache.SSMCacheEntry;
@@ -231,7 +232,8 @@ pub fn reserveFor(
     const cfg = &xfm.config;
     const s = xfm.s;
     const target_reach = @max(reach, 1);
-    const offload_rt = xfm.arch_state.qwen4.kv_offload;
+    const qs = qwen4_state.ofConst(xfm);
+    const offload_rt = qs.kv_offload;
     const offload_on = offload_rt != null;
     const qsa_res = @max(cache.reserve_tokens, target_reach);
     const qsa_end = @max(cache.end_tokens, target_reach);
@@ -271,7 +273,7 @@ pub fn reserveFor(
         }
     }
     if (offload_rt) |rt| if (rt.mtp_layer_ord != null) if (mtp_live) |mlv| {
-        const mtp_key = xfm.arch_state.qwen4.mtpCacheKey(mlv.cache);
+        const mtp_key = qs.mtpCacheKey(mlv.cache);
         rt.pairMtpKey(@intFromPtr(cache), mtp_key);
     };
 
@@ -286,8 +288,8 @@ pub fn reserveFor(
     const state_dtype = cfg.gdnStateDtype();
     const max_verify: usize = qwen4_gdn.maxSpecVerifyRowsFor(cfg);
     const spec_state_slots: usize = @intCast(qwen4_gdn.specStateSlotsFor(cfg));
-    const has_mtp = xfm.arch_state.qwen4.mtp != null;
-    const has_spec = has_mtp or cfg.dflash.loaded;
+    const has_mtp = qs.mtp != null;
+    const has_spec = has_mtp;
 
     const idx_hd: c_int = @intCast(cfg.indexer_head_dim);
     const idx_nh: c_int = @intCast(cfg.indexer_n_heads);
@@ -298,7 +300,7 @@ pub fn reserveFor(
     // copies pass-0 history into batch-1 fixed buffers, and pre-allocate extra-pass GDN + QSA slots
     // (`&.{}` = 0 B when off).
     if (entries) |es| {
-        if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) {
+        if (qs.loop) |lp| if (lp.isActive()) {
             const extra_passes = lp.extraPassCount();
             const cs: usize = @min(@as(usize, lp.meta.core_start), n_layers);
             const ce: usize = @min(@as(usize, lp.meta.core_end), n_layers);
@@ -432,7 +434,8 @@ pub fn reserveFor(
 /// Ensures heap-allocated extra-pass GDN & QSA slots exist and any restored snapshots are unpacked
 /// before a looped forward (safe under both planned static-bill and unplanned direct forwards).
 pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) !void {
-    const lp = xfm.arch_state.qwen4.loop orelse return;
+    const qs = qwen4_state.ofConst(xfm);
+    const lp = qs.loop orelse return;
     if (!lp.isActive()) return;
     const es = entries orelse return;
     const ml = xfm.moe_layers orelse return;
@@ -457,7 +460,7 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
         }
     }
     if (!needs_work) {
-        bindLoopExtraRows(ml, es, cs, ce, cache, xfm.arch_state.qwen4.kv_offload != null);
+        bindLoopExtraRows(ml, es, cs, ce, cache, qs.kv_offload != null);
         return;
     }
     const owned = if (mlx.engine.isStream(xfm.s)) mlx.engine.widePhase() else null;
@@ -472,7 +475,7 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
         _ = try qwen4_qsa_state.ensureLoopLayerExtra(&es[li], xfm.allocator, extra_passes, kv_opt);
         try qwen4_qsa_state.unpackPendingLoopExtra(&es[li], xfm.s);
     }
-    bindLoopExtraRows(ml, es, cs, ce, cache, xfm.arch_state.qwen4.kv_offload != null);
+    bindLoopExtraRows(ml, es, cs, ce, cache, qs.kv_offload != null);
     if (first_qsa) |fq| {
         try qwen4_qsa_state.linkLoopRollbackPeers(es, xfm.allocator, fq, cs, ce);
     }
@@ -537,9 +540,10 @@ pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usiz
     defer if (mlx.engine.isStream(xfm.s)) mlx.engine.trim();
 
     const cfg = &xfm.config;
-    const m = &(xfm.arch_state.qwen4.mtp orelse return);
+    const qs = qwen4_state.ofConst(xfm);
+    const m = &(qs.mtp orelse return);
     const target = @max(reach, 1);
-    const offload_rt = xfm.arch_state.qwen4.kv_offload;
+    const offload_rt = qs.kv_offload;
     const offload_on = offload_rt != null;
     const local_only = if (offload_rt) |rt| rt.mtp_layer_ord == null else false;
     const local_cap: usize = if (local_only)

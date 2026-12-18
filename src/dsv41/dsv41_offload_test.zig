@@ -1192,7 +1192,7 @@ test "DeepSeek unload detaches offload from a request that outlives its seat" {
         defer m.deinit();
         var xfm: @import("../trunk.zig").Trunk = undefined;
         xfm.arch_state = .{};
-        xfm.arch_state.dsv41.model = m;
+        @import("dsv41_state.zig").of(&xfm).model = m;
         m.kv_offload = rt;
         rt.max_slots = 1;
         rt.n_slabs = 1;

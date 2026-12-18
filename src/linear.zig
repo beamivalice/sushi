@@ -275,13 +275,13 @@ pub const Linear = union(enum) {
     }
 
     fn applySharedFp8(ctx: Ctx, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !bool {
-        if (fp8_block.reference_route or linears.len < 2 or outs.len < linears.len) return false;
+        if (fp8_block.shared().reference_route or linears.len < 2 or outs.len < linears.len) return false;
         if (!nax_gate.verifyQmmNaxAvailable() or x.ctx == null or !mlx.streamIsGpu(ctx.s)) return false;
         const xsh = mlx.getShape(x);
         if (xsh.len < 2 or xsh.len > 8 or xsh[xsh.len - 1] <= 0) return false;
         const k = xsh[xsh.len - 1];
         const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
-        if (rows < @min(fp8_int8_nax.block_min_m, fp8_int8_nax.mxfp8_min_m)) return false;
+        if (rows < @min(fp8_int8_nax.shared().block_min_m, fp8_int8_nax.shared().mxfp8_min_m)) return false;
         if (@mod(k, 64) != 0) return false;
         const dt = mlx.mlx_array_dtype(x);
         if (dt != .bfloat16 and dt != .float16) return false;
@@ -505,7 +505,7 @@ pub const Linear = union(enum) {
         if ((dt != .bfloat16 and dt != .float16) or k <= 0) return .none;
         return switch (self.*) {
             .fp8_block => |f| blk: {
-                if (fp8_block.reference_route or f.w.ctx == null) break :blk .none;
+                if (fp8_block.shared().reference_route or f.w.ctx == null) break :blk .none;
                 const wsh = mlx.getShape(f.w);
                 if (wsh.len != 2 or wsh[0] <= 0) break :blk .none;
                 break :blk if (fp8_int8_nax.canProjectBlock(rows, k, dt, f.w, f.s, fp8_block.RowSplit.dense(@intCast(wsh[0]))))
@@ -515,7 +515,7 @@ pub const Linear = union(enum) {
             },
             .affine => |*a| blk: {
                 const qp = a.solve(ctx.config, @intCast(k)) catch break :blk .none;
-                if (!fp8_block.reference_route and isMxfp8Compat(qp, a)) {
+                if (!fp8_block.shared().reference_route and isMxfp8Compat(qp, a)) {
                     break :blk if (fp8_int8_nax.canMatmulMxfp8(rows, k, dt, a.w, a.s)) .mxfp8_g32 else .none;
                 }
                 if (a.b.ctx != null and qp.mode == .affine and
@@ -549,7 +549,7 @@ pub const Linear = union(enum) {
         if (k <= 0) return null;
         return switch (self.*) {
             .fp8_block => |f| blk: {
-                if (fp8_block.reference_route or qa != .fp8 or f.w.ctx == null) break :blk null;
+                if (fp8_block.shared().reference_route or qa != .fp8 or f.w.ctx == null) break :blk null;
                 const wsh = mlx.getShape(f.w);
                 if (wsh.len != 2 or wsh[0] <= 0) break :blk null;
                 var one: [1]mlx.mlx_array = .{.{}};
@@ -560,7 +560,7 @@ pub const Linear = union(enum) {
             },
             .affine => |*a| blk: {
                 const qp = a.solve(ctx.config, @intCast(k)) catch break :blk null;
-                if (!fp8_block.reference_route and isMxfp8Compat(qp, a)) {
+                if (!fp8_block.shared().reference_route and isMxfp8Compat(qp, a)) {
                     if (qa != .fp8) break :blk null;
                     break :blk try fp8_int8_nax.mxfp8QmmPreQuant(ctx.s, qa.fp8, x_shape, a.w, a.s);
                 }
@@ -653,7 +653,7 @@ pub const Linear = union(enum) {
                     .none => {
                         const a = &self.affine;
                         const qp = a.solve(ctx.config, in_u32) catch break :blk 0;
-                        if (!fp8_block.reference_route and isMxfp8Compat(qp, a) and fp8_int8_nax.takesMxfp8Dims(rows, in, out)) {
+                        if (!fp8_block.shared().reference_route and isMxfp8Compat(qp, a) and fp8_int8_nax.takesMxfp8Dims(rows, in, out)) {
                             break :blk fp8_int8_nax.scratchBytes(rows, in);
                         }
                         break :blk 0;
@@ -669,7 +669,7 @@ pub const Linear = union(enum) {
                 const dq = verify_moe.prefillDqGemmTakes(rows, qp.bits);
                 break :blk if (dq) pool(in * out * 2) else 0;
             },
-            .fp8_block => if (!fp8_block.reference_route and fp8_int8_nax.takesBlock(rows)) fp8_int8_nax.scratchBytesBlock(rows, in) else 0,
+            .fp8_block => if (!fp8_block.shared().reference_route and fp8_int8_nax.takesBlock(rows)) fp8_int8_nax.scratchBytesBlock(rows, in) else 0,
             .absent, .dense => 0,
         };
     }
@@ -1008,11 +1008,11 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     try testing.expectEqual(affine_int8_nax.scratchBytes(rows, @intCast(in_dim)), int8_scratch);
     try testing.expect(int8_scratch < pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_a)) * 2));
 
-    const saved = affine_int8_nax.override;
-    affine_int8_nax.override = false;
-    defer affine_int8_nax.override = saved;
+    const saved = affine_int8_nax.shared().override;
+    affine_int8_nax.shared().override = false;
+    defer affine_int8_nax.shared().override = saved;
     try testing.expectEqual(pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_a)) * 2), lin_a.scratchBytes(ctx, rows, @intCast(in_dim), @intCast(out_a)));
-    affine_int8_nax.override = saved;
+    affine_int8_nax.shared().override = saved;
 
     const x = try randBf16(rnd, &.{ 1, 256, in_dim }, 1.0, s);
     defer _ = mlx.mlx_array_free(x);
@@ -1028,14 +1028,14 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     try testing.expectEqualSlices(c_int, &.{ 1, 256, out_b }, mlx.getShape(direct_b));
 
     var shared_outs: [2]mlx.mlx_array = undefined;
-    const before_pair = affine_int8_nax.engaged;
-    const before_pair_q = affine_int8_nax.quant_calls;
+    const before_pair = affine_int8_nax.shared().engaged;
+    const before_pair_q = affine_int8_nax.shared().quant_calls;
     try Linear.applyShared(ctx, x, &.{ &lin_a, &lin_b }, &shared_outs);
     defer for (shared_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(before_pair + 2, affine_int8_nax.engaged);
-    try testing.expectEqual(before_pair_q + 1, affine_int8_nax.quant_calls);
+    try testing.expectEqual(before_pair + 2, affine_int8_nax.shared().engaged);
+    try testing.expectEqual(before_pair_q + 1, affine_int8_nax.shared().quant_calls);
     try testing.expect(try bitsEqual(s, shared_outs[0], direct_a));
     try testing.expect(try bitsEqual(s, shared_outs[1], direct_b));
 
@@ -1047,12 +1047,12 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     const dense_lin = try Linear.bind(&config, w_dense, none, none);
 
     var mixed_outs: [3]mlx.mlx_array = undefined;
-    const before_engaged = affine_int8_nax.engaged;
+    const before_engaged = affine_int8_nax.shared().engaged;
     try Linear.applyShared(ctx, x, &.{ &lin_a, &lin_b, &dense_lin }, &mixed_outs);
     defer for (mixed_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(before_engaged + 2, affine_int8_nax.engaged);
+    try testing.expectEqual(before_engaged + 2, affine_int8_nax.shared().engaged);
     const dense_direct = try dense_lin.apply(ctx, x);
     defer _ = mlx.mlx_array_free(dense_direct);
     try testing.expect(try bitsEqual(s, mixed_outs[0], direct_a));
@@ -1061,14 +1061,14 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
 
     // Anchored 5-bit gs=64 projection rides the shared INT8 activation alongside 4-bit + 8-bit siblings.
     var shared_5_outs: [3]mlx.mlx_array = undefined;
-    const before_5 = affine_int8_nax.engaged;
-    const before_5_q = affine_int8_nax.quant_calls;
+    const before_5 = affine_int8_nax.shared().engaged;
+    const before_5_q = affine_int8_nax.shared().quant_calls;
     try Linear.applyShared(ctx, x, &.{ &lin_a, &lin_5, &lin_b }, &shared_5_outs);
     defer for (shared_5_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(before_5 + 3, affine_int8_nax.engaged);
-    try testing.expectEqual(before_5_q + 1, affine_int8_nax.quant_calls);
+    try testing.expectEqual(before_5 + 3, affine_int8_nax.shared().engaged);
+    try testing.expectEqual(before_5_q + 1, affine_int8_nax.shared().quant_calls);
     try testing.expect(try bitsEqual(s, shared_5_outs[0], direct_a));
     try testing.expect(try bitsEqual(s, shared_5_outs[2], direct_b));
     const rel5 = blk: {
@@ -1090,24 +1090,24 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
 
     // Interleaved ineligible 3-bit gs=64 projection falls back cleanly while 4-bit + 8-bit reuse qa.
     var mixed_quant_outs: [3]mlx.mlx_array = undefined;
-    const before_mq = affine_int8_nax.engaged;
+    const before_mq = affine_int8_nax.shared().engaged;
     try Linear.applyShared(ctx, x, &.{ &lin_a, &lin_3, &lin_b }, &mixed_quant_outs);
     defer for (mixed_quant_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(before_mq + 2, affine_int8_nax.engaged);
+    try testing.expectEqual(before_mq + 2, affine_int8_nax.shared().engaged);
     try testing.expect(try bitsEqual(s, mixed_quant_outs[0], direct_a));
     try testing.expect(try bitsEqual(s, mixed_quant_outs[1], direct_3));
     try testing.expect(try bitsEqual(s, mixed_quant_outs[2], direct_b));
 
     // < 2 affine linears: falls back cleanly without running quantizeRows.
     var pair_fallback: [2]mlx.mlx_array = undefined;
-    const before_fb = affine_int8_nax.engaged;
+    const before_fb = affine_int8_nax.shared().engaged;
     try Linear.applyShared(ctx, x, &.{ &lin_a, &dense_lin }, &pair_fallback);
     defer for (pair_fallback) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(before_fb + 1, affine_int8_nax.engaged);
+    try testing.expectEqual(before_fb + 1, affine_int8_nax.shared().engaged);
     try testing.expect(try bitsEqual(s, pair_fallback[0], direct_a));
     try testing.expect(try bitsEqual(s, pair_fallback[1], dense_direct));
 
@@ -1162,14 +1162,14 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     };
 
     var mix_gs_outs: [3]mlx.mlx_array = undefined;
-    const before_mix_gs = affine_int8_nax.engaged;
-    const before_mix_gs_q = affine_int8_nax.quant_calls;
+    const before_mix_gs = affine_int8_nax.shared().engaged;
+    const before_mix_gs_q = affine_int8_nax.shared().quant_calls;
     try Linear.applyShared(ctx, x, &.{ &gs_lins[0], &gs_lins[1], &gs_lins[2] }, &mix_gs_outs);
     defer for (mix_gs_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(before_mix_gs + 3, affine_int8_nax.engaged);
-    try testing.expectEqual(before_mix_gs_q + 2, affine_int8_nax.quant_calls);
+    try testing.expectEqual(before_mix_gs + 3, affine_int8_nax.shared().engaged);
+    try testing.expectEqual(before_mix_gs_q + 2, affine_int8_nax.shared().quant_calls);
     for (&gs_lins, mix_gs_outs) |*gl, mo| {
         const ref_out = try gl.apply(ctx, x);
         defer _ = mlx.mlx_array_free(ref_out);
@@ -1194,20 +1194,20 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     // Pure gs=128 pair (even with narrow N=64/192 < MIN_UNSHARED_N) shares one GS=128 QuantizedActivation,
     // while standalone apply on narrow N=192 declines INT8 NAX cleanly.
     {
-        const before_narrow = affine_int8_nax.engaged;
+        const before_narrow = affine_int8_nax.shared().engaged;
         const narrow_direct = try gs_lins[2].apply(ctx, x);
         defer _ = mlx.mlx_array_free(narrow_direct);
-        try testing.expectEqual(before_narrow, affine_int8_nax.engaged);
+        try testing.expectEqual(before_narrow, affine_int8_nax.shared().engaged);
 
         var gs128_outs: [2]mlx.mlx_array = undefined;
-        const before_gs128 = affine_int8_nax.engaged;
-        const before_gs128_q = affine_int8_nax.quant_calls;
+        const before_gs128 = affine_int8_nax.shared().engaged;
+        const before_gs128_q = affine_int8_nax.shared().quant_calls;
         try Linear.applyShared(ctx, x, &.{ &gs_lins[1], &gs_lins[2] }, &gs128_outs);
         defer for (gs128_outs) |o| {
             _ = mlx.mlx_array_free(o);
         };
-        try testing.expectEqual(before_gs128 + 2, affine_int8_nax.engaged);
-        try testing.expectEqual(before_gs128_q + 1, affine_int8_nax.quant_calls);
+        try testing.expectEqual(before_gs128 + 2, affine_int8_nax.shared().engaged);
+        try testing.expectEqual(before_gs128_q + 1, affine_int8_nax.shared().quant_calls);
         try testing.expect(try bitsEqual(s, gs128_outs[0], mix_gs_outs[1]));
         try testing.expect(try bitsEqual(s, gs128_outs[1], mix_gs_outs[2]));
     }
@@ -1245,13 +1245,13 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
         const gs32_lin = try Linear.bind(&config, qb_bad[0], qb_bad[1], qb_bad[2]);
 
         var mix_dt_outs: [2]mlx.mlx_array = undefined;
-        const before_dt = affine_int8_nax.engaged;
+        const before_dt = affine_int8_nax.shared().engaged;
         try Linear.applyShared(ctx, x, &.{ &lin_a, &gs32_lin }, &mix_dt_outs);
         defer for (mix_dt_outs) |o| {
             _ = mlx.mlx_array_free(o);
         };
         // Only lin_a takes matmulWithRows (1 dispatch); gs32_lin falls back to stock without wasting quantizeRows.
-        try testing.expectEqual(before_dt + 1, affine_int8_nax.engaged);
+        try testing.expectEqual(before_dt + 1, affine_int8_nax.shared().engaged);
         try testing.expect(try bitsEqual(s, mix_dt_outs[0], direct_a));
         try testing.expect(!affine_int8_nax.canMatmulQuantized(256, mlx.getShape(x), .bfloat16, qa[0], sc_f32, bi_f32, 4, 64));
     }
@@ -1439,17 +1439,17 @@ test "linear: applyShared shares one INT8 quant across 4-linear and mixed fp8_bl
     const none = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none);
 
-    const saved_ref = fp8_block.reference_route;
-    const saved_blk = fp8_int8_nax.block_override;
-    const saved_mx = fp8_int8_nax.mxfp8_override;
+    const saved_ref = fp8_block.shared().reference_route;
+    const saved_blk = fp8_int8_nax.shared().block_override;
+    const saved_mx = fp8_int8_nax.shared().mxfp8_override;
     defer {
-        fp8_block.reference_route = saved_ref;
-        fp8_int8_nax.block_override = saved_blk;
-        fp8_int8_nax.mxfp8_override = saved_mx;
+        fp8_block.shared().reference_route = saved_ref;
+        fp8_int8_nax.shared().block_override = saved_blk;
+        fp8_int8_nax.shared().mxfp8_override = saved_mx;
     }
-    fp8_block.reference_route = false;
-    fp8_int8_nax.block_override = true;
-    fp8_int8_nax.mxfp8_override = true;
+    fp8_block.shared().reference_route = false;
+    fp8_int8_nax.shared().block_override = true;
+    fp8_int8_nax.shared().mxfp8_override = true;
 
     const m: c_int = 256;
     const k: c_int = 1024;
@@ -1502,25 +1502,25 @@ test "linear: applyShared shares one INT8 quant across 4-linear and mixed fp8_bl
     try testing.expect(blk_scratch < fp8_int8_nax.scratchBytes(2048, 4096));
 
     var blk_outs4: [4]mlx.mlx_array = undefined;
-    const q_before_blk4 = fp8_int8_nax.quant_calls;
-    const e_before_blk4 = fp8_int8_nax.block_engaged;
+    const q_before_blk4 = fp8_int8_nax.shared().quant_calls;
+    const e_before_blk4 = fp8_int8_nax.shared().block_engaged;
     try Linear.applyShared(ctx_blk, x, &.{ &blk_lins[0], &blk_lins[1], &blk_lins[2], &blk_lins[3] }, &blk_outs4);
     defer for (blk_outs4) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(q_before_blk4 + 1, fp8_int8_nax.quant_calls);
-    try testing.expectEqual(e_before_blk4 + 4, fp8_int8_nax.block_engaged);
+    try testing.expectEqual(q_before_blk4 + 1, fp8_int8_nax.shared().quant_calls);
+    try testing.expectEqual(e_before_blk4 + 4, fp8_int8_nax.shared().block_engaged);
     for (0..4) |i| try testing.expect(try bitsEqual(s, blk_outs4[i], blk_refs[i]));
 
     var blk_mix_outs: [3]mlx.mlx_array = undefined;
-    const q_before_blkm = fp8_int8_nax.quant_calls;
-    const e_before_blkm = fp8_int8_nax.block_engaged;
+    const q_before_blkm = fp8_int8_nax.shared().quant_calls;
+    const e_before_blkm = fp8_int8_nax.shared().block_engaged;
     try Linear.applyShared(ctx_blk, x, &.{ &blk_lins[0], &blk_lins[1], &dense_lin }, &blk_mix_outs);
     defer for (blk_mix_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(q_before_blkm + 1, fp8_int8_nax.quant_calls);
-    try testing.expectEqual(e_before_blkm + 2, fp8_int8_nax.block_engaged);
+    try testing.expectEqual(q_before_blkm + 1, fp8_int8_nax.shared().quant_calls);
+    try testing.expectEqual(e_before_blkm + 2, fp8_int8_nax.shared().block_engaged);
     try testing.expect(try bitsEqual(s, blk_mix_outs[0], blk_refs[0]));
     try testing.expect(try bitsEqual(s, blk_mix_outs[1], blk_refs[1]));
     try testing.expect(try bitsEqual(s, blk_mix_outs[2], dense_ref));
@@ -1556,25 +1556,25 @@ test "linear: applyShared shares one INT8 quant across 4-linear and mixed fp8_bl
     }
 
     var mx_outs4: [4]mlx.mlx_array = undefined;
-    const q_before_mx4 = fp8_int8_nax.quant_calls;
-    const e_before_mx4 = fp8_int8_nax.mxfp8_engaged;
+    const q_before_mx4 = fp8_int8_nax.shared().quant_calls;
+    const e_before_mx4 = fp8_int8_nax.shared().mxfp8_engaged;
     try Linear.applyShared(ctx_mx, x, &.{ &mx_lins[0], &mx_lins[1], &mx_lins[2], &mx_lins[3] }, &mx_outs4);
     defer for (mx_outs4) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(q_before_mx4 + 1, fp8_int8_nax.quant_calls);
-    try testing.expectEqual(e_before_mx4 + 4, fp8_int8_nax.mxfp8_engaged);
+    try testing.expectEqual(q_before_mx4 + 1, fp8_int8_nax.shared().quant_calls);
+    try testing.expectEqual(e_before_mx4 + 4, fp8_int8_nax.shared().mxfp8_engaged);
     for (0..4) |i| try testing.expect(try bitsEqual(s, mx_outs4[i], mx_refs[i]));
 
     var mx_mix_outs: [3]mlx.mlx_array = undefined;
-    const q_before_mxm = fp8_int8_nax.quant_calls;
-    const e_before_mxm = fp8_int8_nax.mxfp8_engaged;
+    const q_before_mxm = fp8_int8_nax.shared().quant_calls;
+    const e_before_mxm = fp8_int8_nax.shared().mxfp8_engaged;
     try Linear.applyShared(ctx_mx, x, &.{ &mx_lins[0], &mx_lins[1], &dense_lin }, &mx_mix_outs);
     defer for (mx_mix_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    try testing.expectEqual(q_before_mxm + 1, fp8_int8_nax.quant_calls);
-    try testing.expectEqual(e_before_mxm + 2, fp8_int8_nax.mxfp8_engaged);
+    try testing.expectEqual(q_before_mxm + 1, fp8_int8_nax.shared().quant_calls);
+    try testing.expectEqual(e_before_mxm + 2, fp8_int8_nax.shared().mxfp8_engaged);
     try testing.expect(try bitsEqual(s, mx_mix_outs[0], mx_refs[0]));
     try testing.expect(try bitsEqual(s, mx_mix_outs[1], mx_refs[1]));
     try testing.expect(try bitsEqual(s, mx_mix_outs[2], dense_ref));

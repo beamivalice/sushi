@@ -13,6 +13,7 @@ const kv_quant = @import("kv_quant.zig");
 const kv_disk_types = @import("kv_disk_types.zig");
 const disk_format = @import("disk_format.zig");
 const log = @import("log.zig");
+const err_name = @import("err_name.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
 
@@ -142,10 +143,14 @@ pub const DiskArm = enum {
 pub const PendingRestore = struct {
     ctx: *anyopaque,
     /// Reads the next blocks: one whatever its size, then what fits in `max_bytes`. False once all are read.
-    step: *const fn (ctx: *anyopaque, max_bytes: u64) anyerror!bool,
+    step: *const fn (ctx: *anyopaque, max_bytes: u64) err_name.Result(bool),
     /// Ends the restore and frees `ctx`.
-    finish: *const fn (ctx: *anyopaque, failed: ?anyerror) ?LookupResult,
+    finish: *const fn (ctx: *anyopaque, failed: err_name.Result(void)) ?LookupResult,
 };
+
+comptime {
+    err_name.assertNoRawErrors(PendingRestore);
+}
 
 /// Result of a cache lookup.
 pub const LookupResult = struct {
@@ -318,8 +323,6 @@ pub const Entry = struct {
     dflash_bytes: u64 = 0,
     mtp: ?DflashSnap = null,
     mtp_bytes: u64 = 0,
-    rows: ?prefix_arch.Rows = null,
-    rows_bytes: u64 = 0,
     ring_cps: ?[]KVCacheSnapshot = null,
     checkout: ?Checkout = null,
 
@@ -355,12 +358,6 @@ pub const Recurrent = union(enum) {
 /// The RAM entry a lookup matched: its index and the tokens it shares with the prompt.
 pub const RamMatch = struct { idx: usize, shared: usize };
 
-/// The rows a commit hands each tier: the RAM tier's within its budget, the SSD tier's through the newest checkpoint.
-pub const TierRows = struct {
-    ram: ?prefix_arch.Rows = null,
-    disk: ?prefix_arch.Rows = null,
-};
-
 /// What the live cache held at commit time, captured before the RAM byte-budget trim.
 pub const PendingDiskFlush = struct {
     snapshot: KVCacheSnapshot,
@@ -373,7 +370,6 @@ pub const PendingDiskFlush = struct {
     ring_cps: ?[]KVCacheSnapshot = null,
     dflash: ?DflashSnap = null,
     mtp: ?DflashSnap = null,
-    rows: ?prefix_arch.Rows = null,
     restored: ?kv_disk_types.RestoredRows = null,
     /// RAM entry identity whose snapshot this pending record mirrors (`0` when `disk_only` or declined).
     ram_entry_id: u64 = 0,
@@ -383,7 +379,6 @@ pub const PendingDiskFlush = struct {
 
     pub fn deinit(self: *PendingDiskFlush, allocator: std.mem.Allocator) void {
         self.snapshot.deinit();
-        if (self.rows) |*rows| rows.deinit();
         allocator.free(self.tokens);
         allocator.free(self.media_chain);
         if (self.ssm_cps) |cps| {
@@ -590,8 +585,6 @@ pub fn thinRingCps(allocator: std.mem.Allocator, cps: []KVCacheSnapshot, max_len
 pub fn freeEntryOwnedState(allocator: std.mem.Allocator, e: *Entry) void {
     allocator.free(e.tokens);
     e.snapshot.deinit();
-    if (e.rows) |*rows| rows.deinit();
-    e.rows = null;
     if (e.ssm_checkpoints) |cps| {
         for (cps) |*cp| cp.deinit(allocator);
         const full = disk_format.fullSlice(SSMCheckpoint, cps, e.ssm_checkpoints_cap);

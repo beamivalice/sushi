@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # sushi-test: tier=tool
-"""Write src/encoder/fixtures/pair1_search_pin{64,32}.bin: sashimi's PAIR1 pair search (pin 64 and 32 pairs) of 4 N(0,1)
+"""Write src/bento/fixtures/pair1_search_pin{64,32}.bin: sashimi's PAIR1 pair search (pin 64 and 32 pairs) of 4 N(0,1)
 tiles per even n from 24 to 64, the first tile x8 (past the half-cost clamp). Each file holds, per rate in order, tiles f32
 [4,256], pair codewords u16 [4,128] and decoded f32 [4,256]. Needs the Metal GPU.
 
-    <sashimi>/.venv/bin/python tests/dump_pair1_search_fixtures.py src/encoder/fixtures
+    <sashimi>/.venv/bin/python tests/dump_pair1_search_fixtures.py src/bento/fixtures
 """
 import sys, os
 import numpy as np

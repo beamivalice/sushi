@@ -18,6 +18,7 @@ const http_conn = @import("http_conn.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const loop_spec = @import("loop_spec.zig");
+const loop_catalog = @import("loop_catalog.zig");
 const model_discovery = @import("model_discovery.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
@@ -140,7 +141,7 @@ const ProbeCacheEntry = struct {
 
 var mu: std.c.pthread_mutex_t = .{};
 var jobs: std.ArrayList(*Job) = .empty;
-const catalog_slots: usize = @max(1, loop_spec.official_catalog.len);
+const catalog_slots: usize = loop_catalog.max_catalog;
 var upstream_cache: [catalog_slots]UpstreamCacheEntry = @splat(.{});
 var manifest_pids: [catalog_slots]?std.posix.pid_t = @splat(null);
 var manifest_cancels: [catalog_slots]std.atomic.Value(bool) = blk: {
@@ -436,9 +437,10 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, ent
 
 /// Executes one upstream manifest fetch for `idx`. Caller MUST have already claimed `upstream_cache[idx].checking = true`.
 fn checkOneUpstreamBody(io: std.Io, idx: usize) bool {
-    if (comptime loop_spec.official_catalog.len == 0) return false;
-    const entry = &loop_spec.official_catalog[idx];
-    var remote = fetchRemoteManifest(gpa, io, idx, entry) catch null;
+    const cat = loop_catalog.officialCatalog();
+    if (idx >= cat.len) return false;
+    const entry = &cat[idx];
+    var remote = fetchRemoteManifest(gpa, io, entry) catch null;
     defer if (remote) |*r| r.deinit(gpa);
     const now = io_util.nowMsMonotonic(io);
     const ok = remote != null;
@@ -461,7 +463,7 @@ fn checkOneUpstreamThread(io: std.Io, idx: usize) void {
 /// Runs an explicit synchronous upstream check for `idx`, coordinating with `stopping` and any
 /// in-flight background/concurrent check so duplicate `curl`s are never spawned and `checking` never races.
 fn checkOneUpstreamSync(io: std.Io, idx: usize) error{ShuttingDown}!bool {
-    if (comptime loop_spec.official_catalog.len == 0) return false;
+    if (idx >= loop_catalog.officialCatalog().len) return false;
     lock();
     if (stopping) {
         unlock();
@@ -489,7 +491,7 @@ fn checkOneUpstreamSync(io: std.Io, idx: usize) error{ShuttingDown}!bool {
 }
 
 fn spawnUpstreamCheckLocked(io: std.Io, idx: usize) void {
-    if (comptime loop_spec.official_catalog.len == 0) return;
+    if (idx >= loop_catalog.officialCatalog().len) return;
     if (stopping or upstream_cache[idx].checking) return;
     upstream_cache[idx].checking = true;
     const t = std.Thread.spawn(.{}, checkOneUpstreamThread, .{ io, idx }) catch {
@@ -504,7 +506,7 @@ fn spawnUpstreamCheckLocked(io: std.Io, idx: usize) void {
 pub fn refreshUpstreamAll(io: std.Io) void {
     lock();
     defer unlock();
-    for (0..loop_spec.official_catalog.len) |idx| {
+    for (0..loop_catalog.officialCatalog().len) |idx| {
         spawnUpstreamCheckLocked(io, idx);
     }
 }
@@ -522,7 +524,7 @@ fn upstreamStale(c: *const UpstreamCacheEntry, now: i64) bool {
 /// `pack_update.autoChecksOn()` is enabled (neither `--no-update-check` nor `pack_update_check: false`),
 /// triggers a non-blocking daily background fetch if the cache entry is missing or stale.
 pub fn latestFor(io: std.Io, entry: *const loop_spec.CatalogEntry, allow_auto_refresh: bool) LatestInfo {
-    const idx = loop_spec.catalogIndexOf(entry) orelse return LatestInfo.init(entry.fingerprint, entry.version, false);
+    const idx = loop_catalog.catalogIndexOf(entry) orelse return LatestInfo.init(entry.fingerprint, entry.version, false);
     const now = io_util.nowMsMonotonic(io);
     const auto_on = allow_auto_refresh and pack_update.autoChecksOn();
 
@@ -703,7 +705,7 @@ fn catalogEntryForPath(
     hidden_size: u32,
     model_path: []const u8,
 ) ?*const loop_spec.CatalogEntry {
-    for (loop_spec.official_catalog, 0..) |*entry, idx| {
+    for (loop_catalog.officialCatalog(), 0..) |*entry, idx| {
         if (!entry.matchesModelType(model_type) or
             entry.num_hidden_layers != num_hidden_layers or
             entry.hidden_size != hidden_size) continue;
@@ -1061,7 +1063,7 @@ fn workerRun(io: std.Io, job: *Job) void {
         };
     }
 
-    loop_spec.installStagedDir(io, job.model_path, job.is_update) catch |err| {
+    loop_catalog.installStagedDir(io, job.model_path, job.is_update) catch |err| {
         var msg_buf: [192]u8 = undefined;
         const msg = std.fmt.bufPrint(&msg_buf, "failed to install loop adapter into /loop ({s})", .{@errorName(err)}) catch "failed to install loop adapter";
         log.warn("[loop-download] {s}: {s}\n", .{ job.model_id, msg });
@@ -1071,7 +1073,7 @@ fn workerRun(io: std.Io, job: *Job) void {
     installed = true;
 
     // Update the in-memory upstream cache with the verified manifest we just pulled so `update_available` clears immediately.
-    if (identity) |id| if (loop_spec.catalogIndexOf(job.entry)) |idx| {
+    if (identity) |id| if (loop_catalog.catalogIndexOf(job.entry)) |idx| {
         const now = io_util.nowMsMonotonic(io);
         lock();
         upstream_cache[idx].checked_at_ms = now;
@@ -1466,7 +1468,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
         const cat_entry = if (rm.supported) catalogEntryForPath(arena, stream.io, rm.arch, rm.num_layers, rm.hidden_size, rm.path) else null;
         if (cat_entry) |entry| {
             var checked_ok = false;
-            if (loop_spec.catalogIndexOf(entry)) |idx| {
+            if (loop_catalog.catalogIndexOf(entry)) |idx| {
                 checked_ok = checkOneUpstreamSync(stream.io, idx) catch |err| switch (err) {
                     error.ShuttingDown => return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
                 };
@@ -1640,8 +1642,8 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     const saved_auto = pack_update.autoOn();
     defer pack_update.setAuto(saved_auto);
     pack_update.setAuto(false);
-    const cat_ds = loop_spec.catalogEntryFor("deepseek_v41", 40, 5120).?;
-    const ds_idx = loop_spec.catalogIndexOf(cat_ds).?;
+    const cat_ds = loop_catalog.catalogEntryFor("deepseek_v41", 40, 5120).?;
+    const ds_idx = loop_catalog.catalogIndexOf(cat_ds).?;
     _ = latestFor(io, cat_ds, true);
     {
         lock();
@@ -1669,7 +1671,7 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sushi-loop-meta.json compatibility, and rollback-safe update" {
-    const entry = loop_spec.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
     resetForTest();
     defer resetForTest();
 
@@ -1866,7 +1868,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
 
     // 5. Explicit check reports `false` when remote is unreachable even if an earlier cached remote fetch exists,
     // and respects `stopping` (returns ShuttingDown).
-    const idx = loop_spec.catalogIndexOf(entry).?;
+    const idx = loop_catalog.catalogIndexOf(entry).?;
     try testing.expect(try checkOneUpstreamSync(io, idx));
     _ = setenv("SUSHI_HF_ENDPOINT", "http://127.0.0.1:1", 1);
     try testing.expect(!(try checkOneUpstreamSync(io, idx)));
@@ -1892,21 +1894,21 @@ test "loop_download: a Cooler opt-out saved under a symlinked model folder path 
     try testing.expect(!std.mem.eql(u8, canon, link_path));
 
     // Saved under the symlink path, as `/v1/settings` keys it by the registry's path.
-    const by_link = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"qwen_cooler\":false}}}}", .{link_path});
+    const by_link = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"loop\":false}}}}", .{link_path});
     var sfile = try model_settings.parse(testing.allocator, by_link);
     defer sfile.deinit();
-    try testing.expect(sfile.lookup(canon).qwen_cooler == null);
-    try testing.expectEqual(@as(?bool, false), savedOverride(&sfile, link_path, canon).qwen_cooler);
+    try testing.expect(sfile.lookup(canon).loop == null);
+    try testing.expectEqual(@as(?bool, false), savedOverride(&sfile, link_path, canon).loop);
 
     // Saved under the canonical path, it is found as well.
-    const by_canon = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"ds41_cooler\":false}}}}", .{canon});
+    const by_canon = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"loop\":true}}}}", .{canon});
     var cfile = try model_settings.parse(testing.allocator, by_canon);
     defer cfile.deinit();
-    try testing.expectEqual(@as(?bool, false), savedOverride(&cfile, link_path, canon).ds41_cooler);
+    try testing.expectEqual(@as(?bool, true), savedOverride(&cfile, link_path, canon).loop);
 }
 
 test "loop_download: an empty /loop manifest reads as not installed, and a stray manifest of the other format does not shadow the installed one" {
-    const entry = loop_spec.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
     if (entry.format != .single_bundle) return error.SkipZigTest;
     resetForTest();
     defer resetForTest();

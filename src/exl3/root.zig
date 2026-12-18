@@ -3,6 +3,7 @@
 //! `bento`, the engine dylib, `gen-metallib`) serves the same code through an
 //! `mlx_host` import whose root exposes `pub const mlx`, `log` and `io_util`.
 const std = @import("std");
+const exl3_call = @import("call.zig");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -58,6 +59,7 @@ pub const Bank = struct { gate: Proj, up: Proj, down: Proj };
 /// Frees the arrays cached for side `side` of the host (`host_side.of`): the GEMM inputs and every `side_cache`, the
 /// host's own included. For a side no model uses any more; the next model's first asks make them again.
 pub fn dropHostArrays(side: u1) void {
+    if (comptime exl3_call.remote) return exl3_call.call("root_dropHostArrays", .{side});
     linear.dropGemmInputs(side);
     side_cache.dropAll(side);
 }
@@ -65,7 +67,8 @@ pub fn dropHostArrays(side: u1) void {
 /// Routed SwiGLU experts over `x` [B, S, D] for the top-k `inds`/`scores` [B, S, K],
 /// returned in x's shape and dtype. Decode through 16 rows. Wider verify rows
 /// keep decode unless Cooler can run sorted NAX. Ordinary wider inputs use prefill.
-pub fn moe(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool) !mlx.mlx_array {
+pub fn moe(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moe", .{s, x, bank, inds, scores, dec, verify_rows});
     return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), null, null);
 }
 
@@ -85,7 +88,8 @@ fn sharedGateMatchesRows(gate: mlx.mlx_array, xsh: []const c_int, rows: c_int) b
 }
 
 /// Add an already gated shared expert, preserving the routed output's rounding.
-pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: mlx.mlx_array) !mlx.mlx_array {
+pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: mlx.mlx_array) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moeWithShared", .{s, x, bank, inds, scores, dec, verify_rows, shared});
     const xsh = mlx.getShape(x);
     const d = xsh[xsh.len - 1];
     const rows = xsh[0] * xsh[1];
@@ -105,7 +109,8 @@ pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.
 /// Decode rows (`1..DECODE_ROWS_MAX`) add `sigmoid(gate) * down` (the shared expert, bf16) in the finish reduce,
 /// bit-identical to the Sigmoid, Multiply and Add ops it replaces; any other shape (including scalar-broadcast gate on
 /// multi-row inputs) or dtype runs those ops.
-pub fn moeWithGatedShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, down: mlx.mlx_array, gate: mlx.mlx_array) !mlx.mlx_array {
+pub fn moeWithGatedShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, down: mlx.mlx_array, gate: mlx.mlx_array) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moeWithGatedShared", .{s, x, bank, inds, scores, dec, verify_rows, down, gate});
     const xsh = mlx.getShape(x);
     const d = xsh[xsh.len - 1];
     const rows = xsh[0] * xsh[1];
@@ -150,23 +155,27 @@ pub fn signedClampLimit(mode: ClampMode, limit: c_int) !c_int {
 
 /// Gate is upper-clamped before SiLU and up is symmetrically clamped (`silu(min(g, limit)) * clamp(u, -limit, limit)`).
 /// Packed expert rates remain 2–4 bpw.
-pub fn moeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) !mlx.mlx_array {
+pub fn moeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moeClamped", .{s, x, bank, inds, scores, dec, limit});
     return moeClampedWithShared(s, x, bank, inds, scores, dec, limit, null);
 }
 
 /// A decode row may fold an already computed shared expert (same dtype and size as the output) into the finish reduce.
-pub fn moeClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) !mlx.mlx_array {
+pub fn moeClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moeClampedWithShared", .{s, x, bank, inds, scores, dec, limit, shared});
     const signed = try signedClampLimit(.pre_silu, limit);
     return moeClampedValidated(s, x, bank, inds, scores, dec, signed, shared);
 }
 
 /// Gate is upper-clamped AFTER SiLU and up is symmetrically clamped (`min(silu(g), limit) * clamp(u, -limit, limit)`).
-pub fn moePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) !mlx.mlx_array {
+pub fn moePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moePostSiluClamped", .{s, x, bank, inds, scores, dec, limit});
     return moePostSiluClampedWithShared(s, x, bank, inds, scores, dec, limit, null);
 }
 
 /// `moePostSiluClamped` with an optional pre-computed shared expert folded into a decode row's finish reduce.
-pub fn moePostSiluClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) !mlx.mlx_array {
+pub fn moePostSiluClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moePostSiluClampedWithShared", .{s, x, bank, inds, scores, dec, limit, shared});
     const signed = try signedClampLimit(.post_silu, limit);
     return moeClampedValidated(s, x, bank, inds, scores, dec, signed, shared);
 }
@@ -265,18 +274,7 @@ fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.m
     return out;
 }
 
-pub const Spec = struct {
-    rate: format.Rate,
-    codebook: format.Codebook,
-    window: format.Window = .w16,
-    /// The bank rates the pack's codebook table has a row for (bit n/2); null admits every rate.
-    rates: ?u128 = null,
-    /// The pack's STD1 or SPEC1 table (`Decode.table`); null for every other codebook.
-    table: ?u8 = null,
-    /// `expert_quant.tile_order`: how the routed experts' trellis tiles lie. A host that reads only the pack order
-    /// refuses `pair_major`, whose tensors are named `trellis_pm`.
-    tile_order: format.TileOrder = .pack,
-};
+pub const Spec = @import("sushi_exl3_spec").Spec;
 
 /// `k` is a rate, integer or fractional: admitted only when 16k is an even
 /// whole number of halfwords per tile, which is what every reader indexes by.
@@ -724,7 +722,8 @@ test "sushi coder layouts refuse malformed missing mixed and unsupported groups"
 /// Routed SwiGLU of a rate-grouped layer, in `moe`'s shapes and dtype. Decode and verify rows fold
 /// `shared` (with `shared_gate`: the bf16 `sigmoid(gate) * shared`) into the finish reduce where the
 /// uniform chain does (`1..DECODE_ROWS_MAX` rows); otherwise the tail runs as separate ops.
-pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) !mlx.mlx_array {
+pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moeRagged", .{s, x, rb, inds, scores, dec, verify_rows, shared, shared_gate});
     try dec.requireTable();
     kernels.setDecodeParams(dec);
     const xsh = mlx.getShape(x);
@@ -790,7 +789,8 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
     return out;
 }
 
-pub fn moeGroups(s: mlx.mlx_stream, x: mlx.mlx_array, banks: []const Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool) !mlx.mlx_array {
+pub fn moeGroups(s: mlx.mlx_stream, x: mlx.mlx_array, banks: []const Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("root_moeGroups", .{s, x, banks, inds, scores, dec, verify_rows});
     if (banks.len == 0) return error.Exl3GroupMissing;
     if (banks.len == 1) return moe(s, x, banks[0], inds, scores, dec, verify_rows);
     var total = mlx.mlx_array{ .ctx = null };

@@ -696,7 +696,7 @@ test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors ou
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
 
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const regions0 = model_weights.ownedRegionCount();
     var w = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision = true });
     defer {
@@ -714,7 +714,7 @@ test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors ou
 
     const permanent_slab = model_weights.WeightArena.plannedMappedBytes(&.{ 8192, 128 });
     try testing.expectEqual(regions0 + 1, model_weights.ownedRegionCount());
-    try testing.expectEqual(owned0 + permanent_slab, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(owned0 + permanent_slab, model.shared().owned_bytes.load(.monotonic));
 
     // Cooler trunk bill = permanent slab + widened head.weight (page-rounded) + engram.qk (f32 in pool).
     const want_trunk = permanent_slab + expert_io.pageRoundUp(8192 * 2) + 2048 * 2;

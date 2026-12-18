@@ -167,7 +167,7 @@ Largest single win, zero production impact:
 
 1. **Removed synthetic `spec1-test-per-rate` (`tid == 4`, digest `a2f2fe40`)**
    - `emitMixedHashTables` in `src/tensor/metallib_exl3.zig` previously emitted a 57-case `if (tid == 4) { switch (n) { ... } }` inlined into every scalar mixed-rate EXL3 kernel (~8.5 MiB of scalar mixed-rate bitcode).
-   - **Landed:** Switched the GPU tests in `src/exl3/expert_exl3_kernels.zig:7491`, `src/exl3/rate_groups.zig:3705`, `src/exl3/prefill_grid.zig:263`, and `src/encoder/metal_search.zig:1862,2033` to shipping per-rate tables (`spec1-w15` or `spec1-w16`), and removed `tid == 4` from `src/tensor/metallib_exl3.zig` (asserted absent in `src/tensor/stock.zig:1329-1336`).
+   - **Landed:** Switched the GPU tests in `src/exl3/expert_exl3_kernels.zig:7491`, `src/exl3/rate_groups.zig:3705`, `src/exl3/prefill_grid.zig:263`, and `src/bento/metal_search.zig:1862,2033` to shipping per-rate tables (`spec1-w15` or `spec1-w16`), and removed `tid == 4` from `src/tensor/metallib_exl3.zig` (asserted absent in `src/tensor/stock.zig:1329-1336`).
 2. **Replaced 4 `sushi_test_*` / `sushi_engine_bfloat_math` specs in `src/tensor/metallib_shared.zig` (kept 6 tiny contract self-tests)**
    - **Replaced by existing shipping kernels (4 of 10 specs):**
      - `sushi_test_scale_f32` (`src/metal.zig:825`, `src/metal_mlx.zig:43`) → dispatches `sushi_ops_bin_same_v_f32` (`FC_OP=multiply`, `FC_B1=true`).

@@ -2371,16 +2371,16 @@ test "HotPrefixCache: SSD pending flush inherits donor QSA bank when limit < don
 // and DROPS the newest QSA bank (`10000`), regressing QSA coverage all the way back to `4000`!
 test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must not drop newest QSA bank when older bank exists" {
     const a = testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     const pcc = @import("../prefix_cache_commit.zig");
-    const server_state = @import("../server_state.zig");
+    const server_state = @import("../runtime_state.zig");
 
-    const saved_stride = server_state.ssm_checkpoint_stride;
-    const saved_max = server_state.ssm_checkpoint_max;
+    const saved_stride = server_state.shared().ssm_checkpoint_stride;
+    const saved_max = server_state.shared().ssm_checkpoint_max;
     defer {
-        server_state.ssm_checkpoint_stride = saved_stride;
-        server_state.ssm_checkpoint_max = saved_max;
+        server_state.shared().ssm_checkpoint_stride = saved_stride;
+        server_state.shared().ssm_checkpoint_max = saved_max;
     }
 
     const makeCp = struct {
@@ -2398,7 +2398,7 @@ test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must
                 const dummy = [_]f32{1.0};
                 var ones = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(ones);
-                const s = mlx.mlx_default_cpu_stream_new();
+                const s = mlx.engine.stream();
                 defer _ = mlx.mlx_stream_free(s);
                 try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, blocks, 4 }, 3, .float32, s));
                 snap.qsa_pooled = mlx.mlx_array_new();
@@ -2412,8 +2412,8 @@ test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must
 
     // 1. Unlimited mode (`#1118` `thinUnlimitedByStrideBuckets`, bucket_stride = 8192):
     // old = [4000(bank)], new = [10000(bank), 11000(no bank), 12000(no bank)].
-    server_state.ssm_checkpoint_stride = 4096;
-    server_state.ssm_checkpoint_max = 0;
+    server_state.shared().ssm_checkpoint_stride = 4096;
+    server_state.shared().ssm_checkpoint_max = 0;
     {
         const old = try a.alloc(SSMCheckpoint, 1);
         old[0] = try makeCp(a, 4000, true);
@@ -2437,8 +2437,8 @@ test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must
 
     // 2. Bounded mode (`ssm_checkpoint_max = 3`, sibling `thinCheckpointList`):
     // old = [4000(bank)], new = [10000(bank), 11000(no bank), 12000(no bank)].
-    server_state.ssm_checkpoint_stride = 4096;
-    server_state.ssm_checkpoint_max = 3;
+    server_state.shared().ssm_checkpoint_stride = 4096;
+    server_state.shared().ssm_checkpoint_max = 3;
     {
         const old = try a.alloc(SSMCheckpoint, 1);
         old[0] = try makeCp(a, 4000, true);

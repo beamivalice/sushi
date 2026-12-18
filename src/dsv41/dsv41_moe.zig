@@ -4,6 +4,8 @@
 //! Tier-1 leaf of the `src/dsv41/` model split: imports Tier-0 (`dsv41_weights.zig`) and existing leaves;
 //! never imports peer `dsv41_mla.zig`, `dsv41_model.zig`, Tier-3 orchestrators, or upper modules.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
+const arch_msl = @import("msl.zig");
 const builtin = @import("builtin");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
@@ -19,7 +21,7 @@ const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const w_mod = @import("dsv41_weights.zig");
-const catalog = @import("../metallib_catalog.zig");
+const catalog = @import("../metallib_resolve_abi.zig");
 const metal_def = @import("../metal_def.zig");
 const io_util = @import("../io_util.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -150,18 +152,21 @@ const TapSink = w_mod.TapSink;
 const NARROW_ROWS = w_mod.NARROW_ROWS;
 const JOINED_NARROW_ROWS = w_mod.JOINED_NARROW_ROWS;
 
-/// Layers whose queued or resident routed chain wrote the new stream itself (`foldsExpand`); a test counts a pass's.
-pub var expands_folded: u64 = 0;
-/// Decode-width layers whose shared expert ran on the routed chain's launches.
-pub var shared_rides: u64 = 0;
-pub var spec_kept: u64 = 0;
-pub var spec_rebuilt: u64 = 0;
-/// Rebuilt layers that recomputed only the picks that missed, and the picks of the rebuilt layers that were recomputed.
-pub var spec_redone: u64 = 0;
-pub var spec_redo_picks: u64 = 0;
-pub var spec_rebuilt_picks: u64 = 0;
-/// Prefetch predictions computed (`predictLogits`); a test reads it to see that unprefetchable targets cost none.
-pub var prefetch_predicted: u64 = 0;
+pub const SharedState = struct {
+    expands_folded: u64 = 0,
+    shared_rides: u64 = 0,
+    spec_kept: u64 = 0,
+    spec_rebuilt: u64 = 0,
+    spec_redone: u64 = 0,
+    spec_redo_picks: u64 = 0,
+    spec_rebuilt_picks: u64 = 0,
+    prefetch_predicted: u64 = 0,
+    engram_diag_last: std.Io.Timestamp = .{ .nanoseconds = 0 },
+};
+pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_moe_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub const EngramShard = struct {
     rank: usize,
@@ -273,18 +278,18 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     if (img.ctx == null and li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
         .hook => |hk| if (mlx.engine.isStream(sc.s)) {
             if (hk.penalty_host) |pen_host| {
-                const want = if (plan_api.session.mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
+                const want = if (plan_api.current().mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
                 if (want) {
                     const pen_buf = try sc.a.alloc(f32, c.experts);
                     defer sc.a.free(pen_buf);
-                    const applied = if (plan_api.session.mode == .dry) blk: {
+                    const applied = if (plan_api.current().mode == .dry) blk: {
                         @memset(pen_buf, 0);
                         break :blk true;
                     } else try pen_host(hk.ctx, li, pen_buf);
                     if (applied) bias = try bsc.add(bias, try bsc.floats(pen_buf, &.{ci(c.experts)}));
                 }
             } else if (hk.penalty) |pen_fn| {
-                if (plan_api.session.mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
+                if (plan_api.current().mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
                     bias = try bsc.add(bias, pen);
                 };
             }
@@ -472,18 +477,18 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
     var bias = pickBias(ly, bos.kind, false);
     if (li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
         .hook => |hk| if (hk.penalty_host) |pen_host| {
-            const want = if (plan_api.session.mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
+            const want = if (plan_api.current().mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
             if (want) {
                 const pen_buf = try sc.a.alloc(f32, c.experts);
                 defer sc.a.free(pen_buf);
-                const applied = if (plan_api.session.mode == .dry) pen: {
+                const applied = if (plan_api.current().mode == .dry) pen: {
                     @memset(pen_buf, 0);
                     break :pen true;
                 } else try pen_host(hk.ctx, li, pen_buf);
                 if (applied) bias = try sc.add(bias, try sc.floats(pen_buf, &.{ci(c.experts)}));
             }
         } else if (hk.penalty) |pen_fn| {
-            if (plan_api.session.mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
+            if (plan_api.current().mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
                 bias = try sc.add(bias, pen);
             };
         },
@@ -611,6 +616,10 @@ fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
     return rows.exact and !rows.wide and !exl3.kernels.gemmNaxOn();
 }
 
+fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A) exl3.rate_groups.CallbackResult(A) {
+    return .from(loop_ops.loraDown(s, x, a_t));
+}
+
 fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !?A {
     const ly = sl.ly;
     const has_lora = w_mod.sharedLora(ly);
@@ -622,7 +631,7 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
     defer msc.deinit();
     if (has_lora) {
         const l = ly.lora.?;
-        var cfg: exl3.rate_groups.SharedLora = .{ .down_fn = loop_ops.loraDown };
+        var cfg: exl3.rate_groups.SharedLora = .{ .down_fn = loraDownCb };
         if (l.ffn_in_stack) |stk| {
             const p0 = l.sh[0].?;
             const p1 = l.sh[1].?;
@@ -670,7 +679,7 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
         .routed_nax_off = sc.rows.exact and !allow_routed_nax,
         .shared_lora = shared_lora,
     }) orelse return null;
-    shared_rides += 1;
+    shared().shared_rides += 1;
     return try sc.keep(y);
 }
 
@@ -684,20 +693,20 @@ fn prefillWithShared(sc: *Scope, sl: SharedLayer, limit: c_int, rb: *const exl3.
 /// `x` `[L, dim]` through the trellis banks `rb` at the picks `slots` (`[L, k]` ids of `rb`) weighted `wts`: the clamped
 /// SwiGLU of each, summed, plus the shared expert's output (`[L, dim]`, f32). Decode-width chunks ride the
 /// one-dispatch-per-stage decode chain, whose reduce adds the shared expert, wider ones the grouped GEMM.
-pub fn stqRouted(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp) !A {
-    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, true, true);
+pub fn stqRouted(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, sh_op: SharedOp) !A {
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, sh_op, null, null, true, true);
 }
 
 /// `stqRouted` at decode width, keeping the down planes of the fused chain in `keep` where that chain runs.
-pub fn stqRoutedKept(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, keep: *exl3.rate_groups.Kept) !A {
-    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, keep, true, false);
+pub fn stqRoutedKept(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, sh_op: SharedOp, keep: *exl3.rate_groups.Kept) !A {
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, sh_op, null, keep, true, false);
 }
 
 /// `stqRouted` over the slots `host_slots` (flat, as `slots`), reusing the planes `kept` holds for every pick not in `bad`
 /// (flat positions): the same bytes, with only the picks that changed recomputed. Null where the chain keeps no planes.
-pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, host_slots: []const u16, wts: A, shared: SharedOp, kept: exl3.rate_groups.Kept, bad: []const u32) !?A {
-    if (shared != .layer or dim(x, 0) > exl3.kernels.DECODE_ROWS_MAX) return null;
-    const sl = shared.layer;
+pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, host_slots: []const u16, wts: A, sh_op: SharedOp, kept: exl3.rate_groups.Kept, bad: []const u32) !?A {
+    if (sh_op != .layer or dim(x, 0) > exl3.kernels.DECODE_ROWS_MAX) return null;
+    const sl = sh_op.layer;
     const se = w_mod.sharedBank(sl.ly) orelse return null;
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
@@ -712,13 +721,13 @@ pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
 
 /// `stqRouted` with shared-folded LoRA disabled (used by speculative settle on streamed layers so
 /// `route_spec=true` matches `route_spec=false` bit-for-bit on adapted non-resident layers).
-pub fn stqRoutedNoLora(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp) !A {
-    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, false, false);
+pub fn stqRoutedNoLora(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, sh_op: SharedOp) !A {
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, sh_op, null, null, false, false);
 }
 
 /// `stqRouted`, a wide chunk keeping each pool's gate and up planes in `early` (`rate_groups.EarlyPlanes`).
-pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept) !A {
-    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true, false);
+pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, sh_op: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept) !A {
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, sh_op, early, keep, true, false);
 }
 
 /// Adaptive banks need every served width plus a separate wide prefill probe.
@@ -774,24 +783,24 @@ pub fn joinedDecodeMoeDispatch(
     return .{ .dp = dp, .arm = arm };
 }
 
-fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool, allow_joined_decode: bool) !A {
+fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, sh_op: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool, allow_joined_decode: bool) !A {
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
     const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{ci(L) * k});
     const scores = try sc.reshape(try sc.astype(wts, .float32), &.{ci(L) * k});
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
-    // `shared.expandOf()`: the new stream rather than the sum, written directly by the finish reduce.
-    const expand: ?Expand = shared.expandOf();
+    // `sh_op.expandOf()`: the new stream rather than the sum, written directly by the finish reduce.
+    const expand: ?Expand = sh_op.expandOf();
     const joined_decode = allow_joined_decode and early == null and !rb.prefill_only and joinedDecodeMoeRow(L, @intCast(k), sc.rows);
     // The decode reduce returns one row as `[dim]`.
     if (L <= exl3.kernels.DECODE_ROWS_MAX or joined_decode) {
-        if (L <= exl3.kernels.DECODE_ROWS_MAX and shared == .layer) {
-            const sl = shared.layer;
+        if (L <= exl3.kernels.DECODE_ROWS_MAX and sh_op == .layer) {
+            const sl = sh_op.layer;
             const out_dt: mlx.mlx_dtype = if (tp.on()) sl.act else .float32;
             if (try routedWithShared(sc, sl, out_dt, limit, rb, x, flat, scores, k, expand, keep, allow_shared_lora)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
         }
-        const sy = try shared.value(sc, x);
+        const sy = try sh_op.value(sc, x);
         // The shared chain left its own codec active.
         exl3.kernels.setDecodeParams(dec);
         if (expand) |e| {
@@ -801,10 +810,10 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
         }
         return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClamped(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit)), &.{ ci(L), ci(dim(x, 1)) });
     }
-    if (shared == .layer) {
-        if (try prefillWithShared(sc, shared.layer, limit, rb, x, flat, scores, k, early)) |y| return y;
+    if (sh_op == .layer) {
+        if (try prefillWithShared(sc, sh_op.layer, limit, rb, x, flat, scores, k, early)) |y| return y;
     }
-    const sy = try shared.value(sc, x);
+    const sy = try sh_op.value(sc, x);
     exl3.kernels.setDecodeParams(dec);
     const y = try sc.astype(try sc.keep(try exl3.rate_groups.moePrefillEarly(sc.s, x, rb, flat, scores, k, limit, early)), .float32);
     return sc.add(y, try sc.astype(sy, .float32));
@@ -812,7 +821,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
 
 /// `stqRoutedEarly` for a wide chunk on the engine of our own, reading the route's experts group by group as the chain
 /// asks for them (`rate_groups.FillStages`), so each group's GEMMs run while the next is read.
-pub fn stqRoutedStaged(sc: *Scope, dec: exl3.format.Decode, limit: c_int, x: A, slots: A, wts: A, shared: SharedOp, stages: exl3.rate_groups.FillStages) !A {
+pub fn stqRoutedStaged(sc: *Scope, dec: exl3.format.Decode, limit: c_int, x: A, slots: A, wts: A, sh_op: SharedOp, stages: exl3.rate_groups.FillStages) !A {
     const L = dim(x, 0);
     std.debug.assert(L > exl3.kernels.DECODE_ROWS_MAX);
     const k: c_int = @intCast(dim(slots, 1));
@@ -820,13 +829,13 @@ pub fn stqRoutedStaged(sc: *Scope, dec: exl3.format.Decode, limit: c_int, x: A, 
     const scores = try sc.reshape(try sc.astype(wts, .float32), &.{ci(L) * k});
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
-    if (shared == .layer) {
-        if (w_mod.sharedBank(shared.layer.ly)) |se| {
-            const out_dt: mlx.mlx_dtype = if (shared.layer.act == .bfloat16) .bfloat16 else .float32;
+    if (sh_op == .layer) {
+        if (w_mod.sharedBank(sh_op.layer.ly)) |se| {
+            const out_dt: mlx.mlx_dtype = if (sh_op.layer.act == .bfloat16) .bfloat16 else .float32;
             if (try exl3.rate_groups.moePrefillSharedFusedStagedTo(sc.s, x, flat, scores, k, limit, se, stages, out_dt)) |y| return try sc.keep(y);
         }
     }
-    const sy = try shared.value(sc, x);
+    const sy = try sh_op.value(sc, x);
     exl3.kernels.setDecodeParams(dec);
     const y = try sc.astype(try sc.keep(try exl3.rate_groups.moePrefillStaged(sc.s, x, flat, scores, k, limit, stages)), .float32);
     return sc.add(y, try sc.astype(sy, .float32));
@@ -1088,7 +1097,7 @@ pub const SpecGate = struct {
 
     /// Pure query (side-effect-free): whether the current streamed layer may queue speculatively.
     pub fn canSpec(self: *const SpecGate, limit: usize) bool {
-        if (plan_api.session.mode == .dry) return true;
+        if (plan_api.current().mode == .dry) return true;
         if (limit == 0) return false;
         if (limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return true;
         return self.cooldown == 0;
@@ -1100,7 +1109,7 @@ pub const SpecGate = struct {
     /// - Warm streamed regime (`<= 20%` EMA, including soft decay after an isolated miss): `3` (`K = 1`).
     /// - Ultra-hot near-0-miss regime (`< 4%` EMA and `hit_streak >= 8`): `4` (`K = 2`).
     pub fn targetDepth(self: *const SpecGate) usize {
-        if (plan_api.session.mode == .dry) return max_spec_depth;
+        if (plan_api.current().mode == .dry) return max_spec_depth;
         if (self.cooldown > 0 or self.probing) return 1;
         if (self.samples < warm_min_samples) return 1;
         if (self.miss_streak >= burst_miss_streak) return 1;
@@ -1144,7 +1153,7 @@ pub const SpecGate = struct {
         self.hit_streak = 0;
         self.miss_streak +|= 1;
         self.updateEma(true);
-        if (plan_api.session.mode == .dry or limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return;
+        if (plan_api.current().mode == .dry or limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return;
         if (limit == 0) {
             self.cooldown = cooldown_max;
             return;
@@ -1208,7 +1217,7 @@ pub const SpecHistory = struct {
     }
 
     pub fn record(self: *SpecHistory, sg: *const SpecGate) void {
-        if (plan_api.session.mode == .dry) return;
+        if (plan_api.current().mode == .dry) return;
         if (sg.settled_hits == 0 and sg.rollbacks == 0) return;
         self.miss_ema = sg.miss_ema;
         self.samples = sg.samples;
@@ -1428,7 +1437,7 @@ pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?u
 /// Layer `j`'s router logits over `h`, the input of an earlier layer's router: the stream drifts slowly enough that
 /// its top picks are mostly the ones `j` will make.
 fn predictLogits(sc: *Scope, ctx: MoeCtx, h: A, j: usize) !A {
-    prefetch_predicted += 1;
+    shared().prefetch_predicted += 1;
     const w = ctx.layers[j].gate_w;
     if (ctx.fusedOn(sc) and ctx.cfg.dim % 8 == 0) return kernels.gateLogits(sc, h, w);
     return sc.matmul(try sc.astype(h, .float32), try sc.t2(try sc.astype(w, .float32)));
@@ -1442,7 +1451,7 @@ fn rankPicks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out:
 
 /// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `u.pred`.
 fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     const hk = ctx.experts.hook;
     const prefetch = hk.prefetch orelse return;
     const logits = try sc_mod.hostResultF32Async(u.pred);
@@ -1478,10 +1487,11 @@ pub fn settleRecordAt(ctx: MoeCtx, u: *const Unresolved, latest_visit: usize) !?
     defer sc.deinit();
     const t0 = w_mod.readStart();
     const sum = try hk.spec.?.settle(hk.ctx, &sc, u.li, u.h, u.idx, u.wts, .{ .layer = ctx.sharedLayer(u.li, null) }, u.map, u.kept);
-    w_mod.readDone(w_mod.settle_site, t0);
-    if (plan_api.session.mode != .dry) {
-        if (sum == null) spec_kept += 1 else spec_rebuilt += 1;
-        if ((spec_kept + spec_rebuilt) % 4096 == 0) log.info("[dsv41] route-spec: {d} layers kept, {d} rebuilt after a pick left the map ({d} of those {d} picks recomputed)\n", .{ spec_kept, spec_rebuilt, spec_redo_picks, spec_rebuilt_picks });
+    w_mod.readDone(w_mod.shared().settle_site, t0);
+    if (plan_api.current().mode != .dry) {
+        const st = shared();
+        if (sum == null) st.spec_kept += 1 else st.spec_rebuilt += 1;
+        if ((st.spec_kept + st.spec_rebuilt) % 4096 == 0) log.info("[dsv41] route-spec: {d} layers kept, {d} rebuilt after a pick left the map ({d} of those {d} picks recomputed)\n", .{ st.spec_kept, st.spec_rebuilt, st.spec_redo_picks, st.spec_rebuilt_picks });
     }
     if (sum == null) return null;
     var esc = sc.child();
@@ -1494,298 +1504,19 @@ pub fn settleRecordAt(ctx: MoeCtx, u: *const Unresolved, latest_visit: usize) !?
 /// Packed Engram shard kernel (plain): computes per-(row, copy) f32 gates in bit-exact
 /// `ENGRAM_SOURCE` reduction order and packs `[value[D], gate[HC] as f32 bits]` into one contiguous
 /// `[L_local, P_COLS]` `KT` tensor (`4x` smaller RDMA gather than `[L_local, HC, D]`).
-pub const ENGRAM_PACK_SOURCE =
-    \\#pragma clang fp contract(off)
-    \\const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    \\const int TG = int(threads_per_threadgroup.x), j = int(threadgroup_position_in_grid.y), l = int(threadgroup_position_in_grid.z);
-    \\const int HC = qk_shape[0], D = qk_shape[1];
-    \\const int W = (sizeof(KT) == 2) ? 2 : 1;
-    \\const int raw_cols = D + W * HC;
-    \\const int P_COLS = ((D & 3) == 0) ? ((raw_cols + 3) & ~3) : raw_cols;
-    \\const size_t xo = (size_t(l) * HC + j) * D;
-    \\const size_t ko = size_t(l) * (HC + 1) * D + size_t(j) * D;
-    \\const size_t vo = size_t(l) * (HC + 1) * D + size_t(HC) * D;
-    \\const size_t po = size_t(l) * size_t(P_COLS);
-    \\threadgroup float part[3][32];
-    \\float sh = 0.0f, sk = 0.0f, sd = 0.0f;
-    \\const int blocks = D / (TG * 4), extra = D - blocks * TG * 4;
-    \\for (int b = 0; b <= blocks; ++b) {
-    \\  const int c0 = b * TG * 4 + int(t) * 4;
-    \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
-    \\  if (n == 4 && (D & 3) == 0) {
-    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo + c0);
-    \\    const metal::vec<KT, 4> kv4 = dsv41_ld4(kv + ko + c0);
-    \\    const float4 qv = dsv41_ld4(qk + size_t(j) * D + c0);
-    \\    if (j == 0) {
-    \\      *(device metal::vec<KT, 4>*)(out + po + c0) = dsv41_ld4(kv + vo + c0);
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      const float hv = float(xv[i]), kk = float(kv4[i]);
-    \\      const float h2 = hv * hv, k2 = kk * kk, hq = hv * qv[i];
-    \\      const float p = hq * kk;
-    \\      sh = h2 + sh;
-    \\      sk = k2 + sk;
-    \\      sd = p + sd;
-    \\    }
-    \\  } else {
-    \\    for (int i = 0; i < n; ++i) {
-    \\      const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);
-    \\      if (j == 0) out[po + c0 + i] = kv[vo + c0 + i];
-    \\      const float h2 = hv * hv, k2 = kk * kk, hq = hv * qk[size_t(j) * D + c0 + i];
-    \\      const float p = hq * kk;
-    \\      sh = h2 + sh;
-    \\      sk = k2 + sk;
-    \\      sd = p + sd;
-    \\    }
-    \\  }
-    \\}
-    \\if (TG > 1) {
-    \\  sh = metal::simd_sum(sh);
-    \\  sk = metal::simd_sum(sk);
-    \\  sd = metal::simd_sum(sd);
-    \\}
-    \\if (TG > 32) {
-    \\  if (lane == 0u) { part[0][sg] = sh; part[1][sg] = sk; part[2][sg] = sd; }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  const bool own = int(t) < TG / 32;
-    \\  sh = metal::simd_sum(own ? part[0][t] : 0.0f);
-    \\  sk = metal::simd_sum(own ? part[1][t] : 0.0f);
-    \\  sd = metal::simd_sum(own ? part[2][t] : 0.0f);
-    \\}
-    \\if (t == 0u) {
-    \\  const float mh = sh * cst[0], mk = sk * cst[0];
-    \\  const float eh = mh + cst[1], ek = mk + cst[1];
-    \\  const float rh = metal::precise::rsqrt(eh), rk = metal::precise::rsqrt(ek);
-    \\  const float rr = rh * rk;
-    \\  const float d1 = sd * rr;
-    \\  const float dot = d1 * cst[2];
-    \\  const float ad = metal::abs(dot);
-    \\  const float mg = metal::precise::sqrt(metal::isnan(ad) || ad > 1e-6f ? ad : 1e-6f);
-    \\  const float s = dot < 0.0f ? -mg : mg;
-    \\  const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(s)));
-    \\  const float g = s < 0.0f ? y : 1.0f - y;
-    \\  if constexpr (sizeof(KT) == 2) {
-    \\    const uint bits = as_type<uint>(g);
-    \\    device ushort* dst = (device ushort*)(out + po + D) + size_t(j) * 2u;
-    \\    dst[0] = ushort(bits & 0xFFFFu);
-    \\    dst[1] = ushort(bits >> 16u);
-    \\  } else {
-    \\    out[po + D + j] = KT(g);
-    \\  }
-    \\  if (j == 0) {
-    \\    for (int p = raw_cols; p < P_COLS; ++p) out[po + p] = KT(0);
-    \\  }
-    \\}
-;
+pub const ENGRAM_PACK_SOURCE = arch_msl.moe.ENGRAM_PACK_SOURCE;
 
 /// Packed Engram shard kernel (ablated): bit-exact with `ENGRAM_ABL_SOURCE`, packing
 /// `[raw_value[D], gate[HC], dot(raw_value, dir) * strength]` so projection stays in f32 without rounding.
-pub const ENGRAM_PACK_ABL_SOURCE =
-    \\#pragma clang fp contract(off)
-    \\const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    \\const int TG = int(threads_per_threadgroup.x), j = int(threadgroup_position_in_grid.y), l = int(threadgroup_position_in_grid.z);
-    \\const int HC = qk_shape[0], D = qk_shape[1];
-    \\const int W = (sizeof(KT) == 2) ? 2 : 1;
-    \\const int raw_cols = D + W * (HC + 1);
-    \\const int P_COLS = ((D & 3) == 0) ? ((raw_cols + 3) & ~3) : raw_cols;
-    \\const size_t xo = (size_t(l) * HC + j) * D;
-    \\const size_t ko = size_t(l) * (HC + 1) * D + size_t(j) * D;
-    \\const size_t vo = size_t(l) * (HC + 1) * D + size_t(HC) * D;
-    \\const size_t po = size_t(l) * size_t(P_COLS);
-    \\threadgroup float part[4][32];
-    \\float sh = 0.0f, sk = 0.0f, sd = 0.0f, sv = 0.0f;
-    \\const int blocks = D / (TG * 4), extra = D - blocks * TG * 4;
-    \\for (int b = 0; b <= blocks; ++b) {
-    \\  const int c0 = b * TG * 4 + int(t) * 4;
-    \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
-    \\  if (n == 4 && (D & 3) == 0) {
-    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo + c0);
-    \\    const metal::vec<KT, 4> kv4 = dsv41_ld4(kv + ko + c0);
-    \\    const float4 qv = dsv41_ld4(qk + size_t(j) * D + c0);
-    \\    if (j == 0) {
-    \\      const metal::vec<KT, 4> vv4 = dsv41_ld4(kv + vo + c0);
-    \\      const float4 dv4 = dsv41_ld4(dir + c0);
-    \\      *(device metal::vec<KT, 4>*)(out + po + c0) = vv4;
-    \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 4; ++i) sv = float(vv4[i]) * dv4[i] + sv;
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      const float hv = float(xv[i]), kk = float(kv4[i]);
-    \\      sh = hv * hv + sh;
-    \\      sk = kk * kk + sk;
-    \\      sd = (hv * qv[i]) * kk + sd;
-    \\    }
-    \\  } else {
-    \\    for (int i = 0; i < n; ++i) {
-    \\      const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);
-    \\      if (j == 0) {
-    \\        const KT vv_raw = kv[vo + c0 + i];
-    \\        out[po + c0 + i] = vv_raw;
-    \\        sv = float(vv_raw) * dir[c0 + i] + sv;
-    \\      }
-    \\      sh = hv * hv + sh;
-    \\      sk = kk * kk + sk;
-    \\      sd = (hv * qk[size_t(j) * D + c0 + i]) * kk + sd;
-    \\    }
-    \\  }
-    \\}
-    \\if (TG > 1) {
-    \\  sh = metal::simd_sum(sh);
-    \\  sk = metal::simd_sum(sk);
-    \\  sd = metal::simd_sum(sd);
-    \\  if (j == 0) sv = metal::simd_sum(sv);
-    \\}
-    \\if (TG > 32) {
-    \\  if (lane == 0u) { part[0][sg] = sh; part[1][sg] = sk; part[2][sg] = sd; part[3][sg] = sv; }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  const bool own = int(t) < TG / 32;
-    \\  sh = metal::simd_sum(own ? part[0][t] : 0.0f);
-    \\  sk = metal::simd_sum(own ? part[1][t] : 0.0f);
-    \\  sd = metal::simd_sum(own ? part[2][t] : 0.0f);
-    \\  if (j == 0) sv = metal::simd_sum(own ? part[3][t] : 0.0f);
-    \\}
-    \\if (t == 0u) {
-    \\  const float mh = sh * cst[0], mk = sk * cst[0];
-    \\  const float eh = mh + cst[1], ek = mk + cst[1];
-    \\  const float rh = metal::precise::rsqrt(eh), rk = metal::precise::rsqrt(ek);
-    \\  const float rr = rh * rk;
-    \\  const float d1 = sd * rr;
-    \\  const float dot = d1 * cst[2];
-    \\  const float ad = metal::abs(dot);
-    \\  const float mg = metal::precise::sqrt(metal::isnan(ad) || ad > 1e-6f ? ad : 1e-6f);
-    \\  const float s = dot < 0.0f ? -mg : mg;
-    \\  const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(s)));
-    \\  const float g = s < 0.0f ? y : 1.0f - y;
-    \\  if constexpr (sizeof(KT) == 2) {
-    \\    const uint bits = as_type<uint>(g);
-    \\    device ushort* dst = (device ushort*)(out + po + D) + size_t(j) * 2u;
-    \\    dst[0] = ushort(bits & 0xFFFFu);
-    \\    dst[1] = ushort(bits >> 16u);
-    \\  } else {
-    \\    out[po + D + j] = KT(g);
-    \\  }
-    \\  if (j == 0) {
-    \\    const float ds = sv * cst[3];
-    \\    if constexpr (sizeof(KT) == 2) {
-    \\      const uint dbits = as_type<uint>(ds);
-    \\      device ushort* ddst = (device ushort*)(out + po + D) + size_t(HC) * 2u;
-    \\      ddst[0] = ushort(dbits & 0xFFFFu);
-    \\      ddst[1] = ushort(dbits >> 16u);
-    \\    } else {
-    \\      out[po + D + HC] = KT(ds);
-    \\    }
-    \\    for (int p = raw_cols; p < P_COLS; ++p) out[po + p] = KT(0);
-    \\  }
-    \\}
-;
+pub const ENGRAM_PACK_ABL_SOURCE = arch_msl.moe.ENGRAM_PACK_ABL_SOURCE;
 
 /// Local fused apply of gathered `[L, P_COLS]` packed Engram rows onto `x [L, HC, D]` (plain):
 /// reads each value element once across all `HC` copies, bit-exact with `ENGRAM_SOURCE`.
-pub const ENGRAM_APPLY_PACKED_SOURCE =
-    \\#pragma clang fp contract(off)
-    \\const int l = int(thread_position_in_grid.y);
-    \\const int c0 = int(thread_position_in_grid.x) * 4;
-    \\const int HC = x_shape[1], D = x_shape[2];
-    \\if (c0 >= D) return;
-    \\const int P_COLS = packed_shape[1];
-    \\const size_t po = size_t(l) * size_t(P_COLS);
-    \\const int n = metal::min(4, D - c0);
-    \\if (n == 4 && (D & 3) == 0) {
-    \\  const metal::vec<KT, 4> vv = dsv41_ld4(packed + po + c0);
-    \\  float vf[4];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 4; ++i) vf[i] = float(vv[i]);
-    \\  for (int j = 0; j < HC; ++j) {
-    \\    float g;
-    \\    if constexpr (sizeof(KT) == 2) {
-    \\      const size_t go = size_t(j) * 2u;
-    \\      g = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, go)) | (uint(dsv41_ld_u16_at(packed + po + D, go + 1u)) << 16u));
-    \\    } else {
-    \\      g = float(packed[po + D + j]);
-    \\    }
-    \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
-    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo);
-    \\    metal::vec<OT, 4> ov;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 4; ++i) ov[i] = OT(float(xv[i]) + g * vf[i]);
-    \\    *(device metal::vec<OT, 4>*)(out + xo) = ov;
-    \\  }
-    \\} else {
-    \\  for (int j = 0; j < HC; ++j) {
-    \\    float g;
-    \\    if constexpr (sizeof(KT) == 2) {
-    \\      const size_t go = size_t(j) * 2u;
-    \\      g = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, go)) | (uint(dsv41_ld_u16_at(packed + po + D, go + 1u)) << 16u));
-    \\    } else {
-    \\      g = float(packed[po + D + j]);
-    \\    }
-    \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
-    \\    for (int i = 0; i < n; ++i) {
-    \\      const float gv = g * float(packed[po + c0 + i]);
-    \\      out[xo + i] = OT(float(x[xo + i]) + gv);
-    \\    }
-    \\  }
-    \\}
-;
+pub const ENGRAM_APPLY_PACKED_SOURCE = arch_msl.moe.ENGRAM_APPLY_PACKED_SOURCE;
 
 /// Local fused apply of gathered `[L, P_COLS]` packed Engram rows onto `x [L, HC, D]` (ablated):
 /// reconstructs `v_proj = float(v) - ds * dir` in f32 once per row-chunk across all `HC` copies, bit-exact with `ENGRAM_ABL_SOURCE`.
-pub const ENGRAM_APPLY_PACKED_ABL_SOURCE =
-    \\#pragma clang fp contract(off)
-    \\const int l = int(thread_position_in_grid.y);
-    \\const int c0 = int(thread_position_in_grid.x) * 4;
-    \\const int HC = x_shape[1], D = x_shape[2];
-    \\if (c0 >= D) return;
-    \\const int P_COLS = packed_shape[1];
-    \\const size_t po = size_t(l) * size_t(P_COLS);
-    \\float ds;
-    \\if constexpr (sizeof(KT) == 2) {
-    \\  const size_t doff = size_t(HC) * 2u;
-    \\  ds = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, doff)) | (uint(dsv41_ld_u16_at(packed + po + D, doff + 1u)) << 16u));
-    \\} else {
-    \\  ds = float(packed[po + D + HC]);
-    \\}
-    \\const int n = metal::min(4, D - c0);
-    \\if (n == 4 && (D & 3) == 0) {
-    \\  const metal::vec<KT, 4> vv = dsv41_ld4(packed + po + c0);
-    \\  const float4 dv = dsv41_ld4(dir + c0);
-    \\  float vp[4];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 4; ++i) vp[i] = float(vv[i]) - ds * dv[i];
-    \\  for (int j = 0; j < HC; ++j) {
-    \\    float g;
-    \\    if constexpr (sizeof(KT) == 2) {
-    \\      const size_t go = size_t(j) * 2u;
-    \\      g = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, go)) | (uint(dsv41_ld_u16_at(packed + po + D, go + 1u)) << 16u));
-    \\    } else {
-    \\      g = float(packed[po + D + j]);
-    \\    }
-    \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
-    \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo);
-    \\    metal::vec<OT, 4> ov;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 4; ++i) ov[i] = OT(float(xv[i]) + g * vp[i]);
-    \\    *(device metal::vec<OT, 4>*)(out + xo) = ov;
-    \\  }
-    \\} else {
-    \\  for (int j = 0; j < HC; ++j) {
-    \\    float g;
-    \\    if constexpr (sizeof(KT) == 2) {
-    \\      const size_t go = size_t(j) * 2u;
-    \\      g = as_type<float>(uint(dsv41_ld_u16_at(packed + po + D, go)) | (uint(dsv41_ld_u16_at(packed + po + D, go + 1u)) << 16u));
-    \\    } else {
-    \\      g = float(packed[po + D + j]);
-    \\    }
-    \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
-    \\    for (int i = 0; i < n; ++i) {
-    \\      const float vp = float(packed[po + c0 + i]) - ds * dir[c0 + i];
-    \\      out[xo + i] = OT(float(x[xo + i]) + g * vp);
-    \\    }
-    \\  }
-    \\}
-;
+pub const ENGRAM_APPLY_PACKED_ABL_SOURCE = arch_msl.moe.ENGRAM_APPLY_PACKED_ABL_SOURCE;
 
 var engram_pack_def = metal_def.Def{ .name = "dsv41_engram_pack", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_PACK_SOURCE, .header = kernels.VEC_LOAD_HEADER };
 var engram_pack_abl_def = metal_def.Def{ .name = "dsv41_engram_pack_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir" }, .outs = &.{"out"}, .source = ENGRAM_PACK_ABL_SOURCE, .header = kernels.VEC_LOAD_HEADER };
@@ -1913,14 +1644,13 @@ pub fn engramApplyPacked(sc: *Scope, ctx: MoeCtx, x: A, packed_rows: A) !A {
 /// time it took, so a wide chunk's Engram time splits into inputs, `wkv`, gate or pack, gather and apply.
 const EngramDiag = struct {
     var env: ?bool = null;
-    var last: std.Io.Timestamp = undefined;
 
     fn on() bool {
-        return io_util.diagEnvOnCached(&env, "SUSHI_DSV41_ENGRAM_DIAG") and plan_api.session.mode != .dry;
+        return io_util.diagEnvOnCached(&env, "SUSHI_DSV41_ENGRAM_DIAG") and plan_api.current().mode != .dry;
     }
 
     fn begin() void {
-        if (on()) last = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .boot);
+        if (on()) shared().engram_diag_last = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .boot);
     }
 
     fn fence(label: []const u8, rows: usize, a: A) void {
@@ -1928,8 +1658,9 @@ const EngramDiag = struct {
         mlx.check(mlx.mlx_array_eval(a)) catch return;
         const io = std.Io.Threaded.global_single_threaded.io();
         const now = std.Io.Timestamp.now(io, .boot);
-        const ms = @as(f64, @floatFromInt(last.durationTo(now).nanoseconds)) / 1e6;
-        last = now;
+        const st = shared();
+        const ms = @as(f64, @floatFromInt(st.engram_diag_last.durationTo(now).nanoseconds)) / 1e6;
+        st.engram_diag_last = now;
         log.info("[dsv41-engram-diag] {s} rows={d} ms={d:.2}\n", .{ label, rows, ms });
     }
 };
@@ -2288,9 +2019,9 @@ test "dsv41 SpecGate: 3-tier miss-rate depth curve, soft decay, burst drop, and 
 
     // 9. `.dry` mode always reports max_spec_depth (4) even when cold, high-miss, or cooled down so D97 bills peak arena usage.
     var cold: SpecGate = .{ .cooldown = 8, .miss_ema = SpecGate.ema_scale, .samples = 1 };
-    const prev_session = plan_api.session;
-    defer plan_api.session = prev_session;
-    plan_api.session.mode = .dry;
+    const prev_session = plan_api.current().*;
+    defer plan_api.current().* = prev_session;
+    plan_api.current().mode = .dry;
     try t.expectEqual(SpecGate.max_spec_depth, cold.targetDepth());
     try t.expectEqual(SpecGate.deep_cb_stride, cold.cbStride(SpecGate.max_spec_depth));
     try t.expectEqual(@as(usize, 1), cold.cbStride(1));
@@ -2355,9 +2086,9 @@ test "dsv41 SpecHistory: cross-forward seeding, coda preservation after L21 miss
     // 5. `.dry` mode never mutates persisted history.
     {
         const before = hist;
-        const prev_session = plan_api.session;
-        defer plan_api.session = prev_session;
-        plan_api.session.mode = .dry;
+        const prev_session = plan_api.current().*;
+        defer plan_api.current().* = prev_session;
+        plan_api.current().mode = .dry;
         var dry_g = hist.seed();
         for (0..10) |_| dry_g.noteMiss(limit);
         hist.record(&dry_g);

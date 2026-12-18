@@ -1,6 +1,7 @@
 // Weight loading, safetensors reading, tensor memory mapping, and shard index filtering extracted from model.zig.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const core = @import("tensor/core.zig");
 const log = @import("log.zig");
@@ -13,7 +14,7 @@ const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const arch_config = @import("arch/config.zig");
-const registry = @import("arch/registry.zig");
+const arch_media = @import("arch/media.zig");
 const arch_load = @import("arch/handle.zig");
 const model = @import("model.zig");
 const ModelConfig = model.ModelConfig;
@@ -267,7 +268,7 @@ fn tryInstallDirectSplitGateUp(
     // On Cooler, keep tiny split banks (< large_threshold) in the pool so `ownBuiltWeights` packs them into
     // one shared slab; split big banks (>= large_threshold, e.g. 537 MiB/layer) directly into dedicated owned
     // regions so peak RAM never spikes by all layers' gate_up_proj at once.
-    const min_half_bytes = if (mlx.engine.own_weights) WeightArena.large_threshold else importFloor(false);
+    const min_half_bytes = if (mlx.engine.ownWeights()) WeightArena.large_threshold else importFloor(false);
     const pair = (try splitFusedGateUpDirect(src_bytes, shape, dtype, min_half_bytes)) orelse return false;
     try putSplitGateUp(allocator, weights, key_str, pair);
     return true;
@@ -326,11 +327,7 @@ pub fn usesSushiQuantMemoryBill(config: *const ModelConfig) bool {
 
 /// The quantization group a built arch's vision tower requantizes this matrix to at load; null keeps its stored bytes.
 pub fn towerQuantGroupAtLoad(key: []const u8, bf16: bool, dims: []const u64) ?u32 {
-    inline for (comptime std.enums.values(registry.Tag)) |t| {
-        const M = registry.Mod(t).media;
-        if (@hasDecl(M, "quantGroupAtLoad")) if (M.quantGroupAtLoad(key, bf16, dims)) |group| return group;
-    }
-    return null;
+    return arch_media.quantGroupAtLoad(key, bf16, dims);
 }
 
 /// Declarative role of a checkpoint tensor key for generic/index-driven loaders and byte bills.
@@ -448,7 +445,7 @@ pub fn indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, stream
             size += expert_quant.rateGroupMetaBytes(classified.canonical, entry.shape[0]);
         }
         // A tower its arch requantizes at load (`media.quantGroupAtLoad`) is billed as the codes.
-        if (classified.role == .vision and !@import("vision_common.zig").vision_bf16 and entry.ndim == 2) {
+        if (classified.role == .vision and !@import("vision_common.zig").shared().vision_bf16 and entry.ndim == 2) {
             const dims = [2]u64{ entry.shape[0], entry.shape[1] };
             if (towerQuantGroupAtLoad(classified.canonical, entry.wire_dtype == .bf16, &dims)) |group|
                 size = @import("vision_common.zig").quantizedHeldBytes(dims[0], dims[1], group, engine);
@@ -566,11 +563,7 @@ pub fn loadWeightsSingleFile(allocator: std.mem.Allocator, abs_path: []const u8)
     var weights = Weights.init(allocator);
     errdefer weights.deinit();
 
-    const use_engine_stream = mlx.engine.own_weights or comptime !mlx.enable_mlx;
-    const s = if (use_engine_stream) mlx.engine.stream() else mlx.mlx_default_cpu_stream_new();
-    defer if (!use_engine_stream) {
-        _ = mlx.mlx_stream_free(s);
-    };
+    const s = mlx.engine.stream();
 
     const pathz = try allocator.dupeSentinel(u8, abs_path, 0);
     defer allocator.free(pathz);
@@ -618,12 +611,7 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
 
     // A checkpoint's tensors are reshaped as they load (a norm's +1, a fused conv's axes): on a load whose weights are the
     // engine's own (`arch_cooler.LoadScope`), the engine does it, as it runs every op of that load.
-    const own = mlx.engine.own_weights;
-    const use_engine_stream = own or comptime !mlx.enable_mlx;
-    const s = if (use_engine_stream) mlx.engine.stream() else mlx.mlx_default_cpu_stream_new();
-    defer if (!use_engine_stream) {
-        _ = mlx.mlx_stream_free(s);
-    };
+    const s = mlx.engine.stream();
 
     const file_count: u32 = @intCast(catalog.shards.len);
     const fused_streaming = streaming != null and streaming.?.layout == .bf16_fused;
@@ -687,6 +675,7 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
         }
     }.lt);
 
+    const own = mlx.engine.ownWeights();
     const floor = importFloor(own);
     var arena = WeightArena.init(allocator);
     defer arena.deinit();
@@ -818,14 +807,24 @@ pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool
 /// declined normalization is nameable from the log instead of silently
 /// reading as "this checkpoint just isn't f16". Atomic so concurrent/parallel
 /// shard loads never race on increments or flush.
-var narrowed_1d: std.atomic.Value(usize) = .init(0);
+const WeightGlobals = struct {
+    narrowed_1d: std.atomic.Value(usize) = .init(0),
+    span_mu: std.c.pthread_mutex_t = .{},
+    spans: std.ArrayList(Span) = .empty,
+    bg_pin_mu: std.c.pthread_mutex_t = .{},
+    bg_pin_thread: ?std.Thread = null,
+    bg_pin_running: bool = false,
+    bg_pin_rescan: bool = false,
+    bg_pin_stop: std.atomic.Value(bool) = .init(false),
+};
+pub const state_cell = shared_cell.Shared(WeightGlobals, "model_weights_state", .{});
 
 pub fn narrowed1dCount() usize {
-    return narrowed_1d.load(.acquire);
+    return state_cell.get().narrowed_1d.load(.acquire);
 }
 
 pub fn reportF16Narrowing() void {
-    const count = narrowed_1d.swap(0, .acq_rel);
+    const count = state_cell.get().narrowed_1d.swap(0, .acq_rel);
     if (count == 0) return;
     log.info("[dtype] narrowed {d} 1-D f16 tables to bf16\n", .{count});
 }
@@ -919,13 +918,13 @@ pub const TensorArray = struct {
 /// The size from which the load maps a weight: every weight when the engine of our own holds the weights, since a
 /// weight in its pool would sit under every forward's cap; `model.import_min_bytes` when MLX does.
 pub fn importFloor(engine_weights: bool) usize {
-    return if (engine_weights) 1 else model.import_min_bytes;
+    return if (engine_weights) 1 else model.shared().import_min_bytes;
 }
 
 /// `len` bytes at `offset` as a `shape`/`dtype` array, read directly around the file cache via `expert_io.IoPool`
 /// (zero bounce copies, splitting huge tensors across persistent workers). Caller frees `array`.
 pub fn readTensorArray(pool: *expert_io.IoPool, fd: std.c.fd_t, offset: u64, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
-    if (len == 0 or len < importFloor(mlx.engine.own_weights)) {
+    if (len == 0 or len < importFloor(mlx.engine.ownWeights())) {
         const host = try pool.allocator.alloc(u8, @max(len, 1));
         defer pool.allocator.free(host);
         try pool.readOne(fd, host[0..len], offset);
@@ -958,23 +957,12 @@ pub const MappedRegion = struct {
 const Span = struct { lo: usize, hi: usize, region: *MappedRegion };
 /// `pthread_mutex_t` (not a busy-wait spinlock) so concurrent `unmapRegion` / `/props` callers sleep
 /// cleanly if `retryUnpinned` is mid-`mlock(2)`, and `retryUnpinned` releases the mutex between regions.
-var span_mu: std.c.pthread_mutex_t = .{};
-var spans: std.ArrayList(Span) = .empty;
-
-/// Single-threaded background `mlock(2)` worker state. Strictly 1 worker thread at a time because
-/// XNU `mlock(2)` serializes on the per-process `vm_map` write lock (multi-thread `mlock` regresses).
-var bg_pin_mu: std.c.pthread_mutex_t = .{};
-var bg_pin_thread: ?std.Thread = null;
-var bg_pin_running: bool = false;
-var bg_pin_rescan: bool = false;
-var bg_pin_stop: std.atomic.Value(bool) = .init(false);
-
 fn lockSpans() void {
-    _ = std.c.pthread_mutex_lock(&span_mu);
+    _ = std.c.pthread_mutex_lock(&state_cell.get().span_mu);
 }
 
 fn unlockSpans() void {
-    _ = std.c.pthread_mutex_unlock(&span_mu);
+    _ = std.c.pthread_mutex_unlock(&state_cell.get().span_mu);
 }
 
 fn spanLowerBound(items: []const Span, addr: usize) usize {
@@ -995,21 +983,23 @@ fn trackRegion(region: *MappedRegion) !void {
     const lo = @intFromPtr(region.ptr);
     const hi = lo + region.len;
     {
+        const st = state_cell.get();
         lockSpans();
         defer unlockSpans();
-        const idx = spanLowerBound(spans.items, lo);
-        try spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = region });
+        const idx = spanLowerBound(st.spans.items, lo);
+        try st.spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = region });
     }
-    _ = model.owned_bytes.fetchAdd(region.len, .monotonic);
+    _ = model.shared().owned_bytes.fetchAdd(region.len, .monotonic);
 }
 
 fn pinPendingSpans(check_stop: bool) void {
+    const st = state_cell.get();
     var next_lo: usize = 0;
-    while (!check_stop or !bg_pin_stop.load(.acquire)) {
+    while (!check_stop or !st.bg_pin_stop.load(.acquire)) {
         lockSpans();
-        const start = spanLowerBound(spans.items, next_lo);
+        const start = spanLowerBound(st.spans.items, next_lo);
         var found: ?Span = null;
-        for (spans.items[start..]) |sp| {
+        for (st.spans.items[start..]) |sp| {
             if (sp.region.wants_pin and sp.region.pin_state == .none and !sp.region.pin_busy and !sp.region.unmap_pending) {
                 sp.region.wants_pin = false;
                 sp.region.pin_busy = true;
@@ -1028,10 +1018,10 @@ fn pinPendingSpans(check_stop: bool) void {
 
         // Execute `mlock(2)` without holding `span_mu` so concurrent `trackRegion`/`unmapRegion`/
         // `ownsPointer` on other regions never stall behind a ~6 ms slab pin.
-        const st = wired_pin.pin(ptr, len);
+        const pin_res = wired_pin.pin(ptr, len);
 
         lockSpans();
-        sp.region.pin_state = st;
+        sp.region.pin_state = pin_res;
         sp.region.pin_busy = false;
         const destroy_now = sp.region.unmap_pending;
         unlockSpans();
@@ -1043,16 +1033,17 @@ fn pinPendingSpans(check_stop: bool) void {
 }
 
 fn bgPinWorker() void {
+    const st = state_cell.get();
     while (true) {
         pinPendingSpans(true);
-        _ = std.c.pthread_mutex_lock(&bg_pin_mu);
-        if (bg_pin_rescan and !bg_pin_stop.load(.acquire)) {
-            bg_pin_rescan = false;
-            _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+        _ = std.c.pthread_mutex_lock(&st.bg_pin_mu);
+        if (st.bg_pin_rescan and !st.bg_pin_stop.load(.acquire)) {
+            st.bg_pin_rescan = false;
+            _ = std.c.pthread_mutex_unlock(&st.bg_pin_mu);
             continue;
         }
-        bg_pin_running = false;
-        _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+        st.bg_pin_running = false;
+        _ = std.c.pthread_mutex_unlock(&st.bg_pin_mu);
         return;
     }
 }
@@ -1061,41 +1052,43 @@ fn bgPinWorker() void {
 /// weight pins overlap with `initTrunk` / post-read setup instead of stalling before NVMe I/O.
 pub fn scheduleAsyncPin() void {
     if (wired_pin.getMode() == .off) return;
-    _ = std.c.pthread_mutex_lock(&bg_pin_mu);
-    if (bg_pin_running) {
-        bg_pin_rescan = true;
-        _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+    const st = state_cell.get();
+    _ = std.c.pthread_mutex_lock(&st.bg_pin_mu);
+    if (st.bg_pin_running) {
+        st.bg_pin_rescan = true;
+        _ = std.c.pthread_mutex_unlock(&st.bg_pin_mu);
         return;
     }
-    const old_thread = bg_pin_thread;
-    bg_pin_thread = null;
-    _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+    const old_thread = st.bg_pin_thread;
+    st.bg_pin_thread = null;
+    _ = std.c.pthread_mutex_unlock(&st.bg_pin_mu);
 
     if (old_thread) |th| th.join();
 
-    _ = std.c.pthread_mutex_lock(&bg_pin_mu);
-    if (bg_pin_running) {
-        bg_pin_rescan = true;
-        _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+    _ = std.c.pthread_mutex_lock(&st.bg_pin_mu);
+    if (st.bg_pin_running) {
+        st.bg_pin_rescan = true;
+        _ = std.c.pthread_mutex_unlock(&st.bg_pin_mu);
         return;
     }
-    bg_pin_stop.store(false, .release);
-    bg_pin_rescan = false;
-    bg_pin_running = true;
-    bg_pin_thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, bgPinWorker, .{}) catch blk: {
-        bg_pin_running = false;
+    st.bg_pin_stop.store(false, .release);
+    st.bg_pin_rescan = false;
+    st.bg_pin_running = true;
+    st.bg_pin_thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, bgPinWorker, .{}) catch blk: {
+        st.bg_pin_running = false;
         break :blk null;
     };
-    _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+    _ = std.c.pthread_mutex_unlock(&st.bg_pin_mu);
 }
 
 /// Joins the background pin worker (if any) and finishes pinning any remaining deferred regions
 /// synchronously (called by `settleWiredPin` before retrying failed pins and checking `--wired on`).
 pub fn joinAndPinPending() void {
-    _ = std.c.pthread_mutex_lock(&bg_pin_mu);
-    const th = bg_pin_thread;
-    bg_pin_thread = null;
-    _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+    const st = state_cell.get();
+    _ = std.c.pthread_mutex_lock(&st.bg_pin_mu);
+    const th = st.bg_pin_thread;
+    st.bg_pin_thread = null;
+    _ = std.c.pthread_mutex_unlock(&st.bg_pin_mu);
     if (th) |t| t.join();
     pinPendingSpans(false);
 }
@@ -1103,13 +1096,14 @@ pub fn joinAndPinPending() void {
 /// Cancels any in-flight background pin sweep and joins the worker thread (used on load error
 /// teardown before unmapping weights so no worker races with shutdown or wastes `mlock` work).
 pub fn cancelAndJoinAsyncPin() void {
-    bg_pin_stop.store(true, .release);
-    _ = std.c.pthread_mutex_lock(&bg_pin_mu);
-    const th = bg_pin_thread;
-    bg_pin_thread = null;
-    _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+    const st = state_cell.get();
+    st.bg_pin_stop.store(true, .release);
+    _ = std.c.pthread_mutex_lock(&st.bg_pin_mu);
+    const th = st.bg_pin_thread;
+    st.bg_pin_thread = null;
+    _ = std.c.pthread_mutex_unlock(&st.bg_pin_mu);
     if (th) |t| t.join();
-    bg_pin_stop.store(false, .release);
+    st.bg_pin_stop.store(false, .release);
 }
 
 /// Retries `mlock` on any live tracked weight region that failed to pin during transient load-time peak.
@@ -1117,12 +1111,13 @@ pub fn cancelAndJoinAsyncPin() void {
 /// (which free dropped load-time weights and release wire quota) can interleave without starving or UAF.
 pub fn retryUnpinned() void {
     if (wired_pin.unpinnedBytes() == 0) return;
+    const st = state_cell.get();
     var next_lo: usize = 0;
     while (true) {
         lockSpans();
-        const start = spanLowerBound(spans.items, next_lo);
+        const start = spanLowerBound(st.spans.items, next_lo);
         var found: ?Span = null;
-        for (spans.items[start..]) |sp| {
+        for (st.spans.items[start..]) |sp| {
             if (sp.region.pin_state == .failed and !sp.region.pin_busy) {
                 found = sp;
                 break;
@@ -1143,33 +1138,35 @@ pub fn retryUnpinned() void {
 /// Does `ptr` lie inside a live owned region? A test helper and the load log's audit.
 /// Every byte sushi maps and MLX sees without a copy: weight regions plus the expert slab pools.
 pub fn ownedBytesTotal() u64 {
-    return model.owned_bytes.load(.monotonic) + expert_io.slab_bytes.load(.monotonic);
+    return model.shared().owned_bytes.load(.monotonic) + expert_io.shared().slab_bytes.load(.monotonic);
 }
 
 pub fn ownsPointer(ptr: ?*const anyopaque) bool {
     const at = @intFromPtr(ptr orelse return false);
+    const st = state_cell.get();
     lockSpans();
     defer unlockSpans();
     // Upper bound: first span with `lo > at`; candidate containing `at` is immediately before it.
     var lo: usize = 0;
-    var hi: usize = spans.items.len;
+    var hi: usize = st.spans.items.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (spans.items[mid].lo <= at) {
+        if (st.spans.items[mid].lo <= at) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
     if (lo == 0) return false;
-    const sp = spans.items[lo - 1];
+    const sp = st.spans.items[lo - 1];
     return at >= sp.lo and at < sp.hi;
 }
 
 pub fn ownedRegionCount() usize {
+    const st = state_cell.get();
     lockSpans();
     defer unlockSpans();
-    return spans.items.len;
+    return st.spans.items.len;
 }
 
 /// Packs many resident Cooler weight tensors into refcounted, page-aligned `core.MappedSlab`s
@@ -1469,17 +1466,9 @@ fn wrapRegion(region: *MappedRegion, shape: []const c_int, dtype: mlx.mlx_dtype)
         destroyRegion(region);
         return err;
     };
-    const array = if (mlx.engine.own_weights)
-        mlx.engine.wrapMapped(ptr, shape, dtype, region, unmapRegion)
-    else if (comptime !mlx.enable_mlx) {
-        unmapRegion(region);
-        return error.CoolerRequired;
-    } else mlx.mlx_array_new_data_managed_payload(ptr, shape.ptr, @intCast(shape.len), dtype, region, unmapRegion);
+    const array = mlx.engine.wrapMapped(ptr, shape, dtype, region, unmapRegion);
     if (array.ctx == null) {
-        // Neither maker has adopted the mapping when it fails (MLX throws before it does, and its copy branch runs
-        // the deleter last), so this is the region's only release.
         unmapRegion(region);
-        if (!mlx.engine.own_weights) return error.OutOfMemory;
         var said: [256]u8 = undefined;
         log.err("[load] the engine could not wrap a weight: {s}\n", .{mlx.takeError(&said) orelse "no reason given"});
         return error.EngineWeightWrap;
@@ -1498,22 +1487,23 @@ pub fn wrapOwned(held: *?*MappedRegion, shape: []const c_int, dtype: mlx.mlx_dty
     held.* = null;
     const wrapped = try wrapRegion(region, shape, dtype);
     if (wrapped.aliased) return wrapped.array;
-    _ = model.refused_imports.fetchAdd(1, .monotonic);
+    _ = model.shared().refused_imports.fetchAdd(1, .monotonic);
     _ = mlx.mlx_array_free(wrapped.array);
     return error.OwnedImportCopied;
 }
 
 pub fn unmapRegion(payload: ?*anyopaque) callconv(.c) void {
     const region: *MappedRegion = @ptrCast(@alignCast(payload.?));
-    _ = model.owned_bytes.fetchSub(region.len, .monotonic);
+    _ = model.shared().owned_bytes.fetchSub(region.len, .monotonic);
     const lo = @intFromPtr(region.ptr);
     var defer_destroy = false;
     {
         lockSpans();
         defer unlockSpans();
-        const idx = spanLowerBound(spans.items, lo);
-        if (idx < spans.items.len and spans.items[idx].lo == lo) {
-            _ = spans.orderedRemove(idx);
+        const st = state_cell.get();
+        const idx = spanLowerBound(st.spans.items, lo);
+        if (idx < st.spans.items.len and st.spans.items[idx].lo == lo) {
+            _ = st.spans.orderedRemove(idx);
         }
         if (region.pin_busy) {
             region.unmap_pending = true;
@@ -1532,10 +1522,8 @@ pub fn wrapFilledRegion(region: *MappedRegion, len: usize, shape: []const c_int,
 
 /// Wraps an already-filled host slice (`len < importFloor`) as a `TensorArray`.
 pub fn wrapSmallHostBytes(host: []const u8, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
-    const array = if (mlx.engine.own_weights)
+    const array = if (mlx.engine.ownWeights() or comptime !mlx.enable_mlx)
         mlx.made(mlx.engine.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), dtype)) catch return error.EngineWeightWrap
-    else if (comptime !mlx.enable_mlx)
-        return error.CoolerRequired
     else
         mlx.newData(host.ptr, shape, dtype) catch return error.OutOfMemory;
     errdefer _ = mlx.mlx_array_free(array);
@@ -1587,7 +1575,7 @@ fn installLoadedTensor(allocator: std.mem.Allocator, weights: *Weights, key_str:
         try mlx.check(mlx.mlx_astype(&cast, value, .bfloat16, s));
         _ = mlx.mlx_array_free(value);
         final_value = cast;
-        if (ndim == 1) _ = narrowed_1d.fetchAdd(1, .monotonic);
+        if (ndim == 1) _ = state_cell.get().narrowed_1d.fetchAdd(1, .monotonic);
     }
 
     if (fused_transforms and std.mem.endsWith(u8, key_str, ".mlp.experts.gate_up_proj")) {
@@ -1681,7 +1669,7 @@ fn loadSafetensorsFileMode(
         }
     }.lt);
 
-    const own = mlx.engine.own_weights;
+    const own = mlx.engine.ownWeights();
     const floor = importFloor(own);
     var arena = WeightArena.init(allocator);
     defer arena.deinit();

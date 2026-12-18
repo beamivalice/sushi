@@ -2112,11 +2112,11 @@ test "jaccl: an idle wait settles into sleeps under 1% CPU and ends on cancel" {
 }
 
 test "jaccl: only a refused release counts as a teardown failure" {
-    const before = sut.release_failures.load(.monotonic);
+    const before = sut.shared().release_failures.load(.monotonic);
     noteRelease(0);
-    try std.testing.expectEqual(before, sut.release_failures.load(.monotonic));
+    try std.testing.expectEqual(before, sut.shared().release_failures.load(.monotonic));
     noteRelease(-1);
-    try std.testing.expectEqual(before + 1, sut.release_failures.load(.monotonic));
+    try std.testing.expectEqual(before + 1, sut.shared().release_failures.load(.monotonic));
 }
 
 test "jaccl: repeated connection setup and teardown releases every queue, region and descriptor" {
@@ -2126,7 +2126,7 @@ test "jaccl: repeated connection setup and teardown releases every queue, region
     if (count < 1) return error.SkipZigTest;
     const name = std.mem.span(c.ibv_shim_get_device_name(list[0] orelse return error.SkipZigTest) orelse return error.SkipZigTest);
 
-    const refused = sut.release_failures.load(.monotonic);
+    const refused = sut.shared().release_failures.load(.monotonic);
     var first = try Connection.openReady(name);
     first.deinit();
     const fds = testOpenFds();
@@ -2135,7 +2135,7 @@ test "jaccl: repeated connection setup and teardown releases every queue, region
         cn.deinit();
     }
     try std.testing.expectEqual(fds, testOpenFds());
-    try std.testing.expectEqual(refused, sut.release_failures.load(.monotonic));
+    try std.testing.expectEqual(refused, sut.shared().release_failures.load(.monotonic));
 }
 
 /// A loopback port another socket already listens on, so a leader's bind to it fails.
@@ -2420,12 +2420,12 @@ test "jaccl: a formation that was cancelled or ran out is refused at its end" {
 
 test "jaccl: a buffer whose region the device will not release keeps its memory" {
     const t = std.testing;
-    const pinned = sut.pinned_bytes.load(.monotonic);
-    const refused = sut.release_failures.load(.monotonic);
+    const pinned = sut.shared().pinned_bytes.load(.monotonic);
+    const refused = sut.shared().release_failures.load(.monotonic);
 
     var clean = try SharedBuffer.init(4096);
     clean.deinit();
-    try t.expectEqual(pinned, sut.pinned_bytes.load(.monotonic));
+    try t.expectEqual(pinned, sut.shared().pinned_bytes.load(.monotonic));
 
     var held = try SharedBuffer.init(8192);
     const pages = held.data;
@@ -2433,8 +2433,8 @@ test "jaccl: a buffer whose region the device will not release keeps its memory"
     held.mrs[0] = .{ .pd = undefined, .mr = null, .lkey = 0 };
     held.mr_count = 1;
     held.deinit();
-    try t.expectEqual(pinned + 8192, sut.pinned_bytes.load(.monotonic));
-    try t.expectEqual(refused + 1, sut.release_failures.load(.monotonic));
+    try t.expectEqual(pinned + 8192, sut.shared().pinned_bytes.load(.monotonic));
+    try t.expectEqual(refused + 1, sut.shared().release_failures.load(.monotonic));
     std.c.free(pages);
 }
 

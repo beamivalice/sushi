@@ -16,7 +16,7 @@ const stop_seq_mod = @import("stop_sequences.zig");
 const expert_plan = @import("expert_plan.zig");
 const log = @import("log.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const streaming_budget = @import("billing/budget.zig");
 const vision_queue = @import("vision_queue.zig");
@@ -33,11 +33,13 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const http_conn = @import("http_conn.zig");
 const Conn = http_conn.Conn;
 const io_util = @import("io_util.zig");
+const err_name = @import("err_name.zig");
 const sampler = @import("sampler.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const reply_mod = @import("reply.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const arch_packs = @import("arch/config.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
@@ -320,7 +322,7 @@ pub fn mapGenerationError(allocator: std.mem.Allocator, err: anyerror) !GenError
             .openai_type = "server_error",
             .anthropic_type = "api_error",
             .message = blk: {
-                try said.writer.print("Internal server error: {s}", .{@errorName(err)});
+                try said.writer.print("Internal server error: {s}", .{err_name.format(err)});
                 break :blk said.written();
             },
         },
@@ -513,7 +515,7 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
         error.OutOfMemory => return err,
         error.ContinuationDropsThought => return keptThought(slot, .template_drops_thought),
         else => {
-            log.warn("  [thought] the continuation did not render ({s}) req={d}\n", .{ @errorName(err), slot.request_id });
+            log.warn("  [thought] the continuation did not render ({s}) req={d}\n", .{ err_name.format(err), slot.request_id });
             return keptThought(slot, .render_failed);
         },
     };
@@ -694,6 +696,7 @@ pub fn nonStreamingViaScheduler(
     /// The id the handler took for this request; null when no line named it before this call.
     request_id: ?u64,
 ) !generate_mod.GenerationResult {
+    _ = enable_drafter;
     const params: scheduler_mod.SubmitParams = .{
         .request_id = request_id,
         .model = lm,
@@ -707,8 +710,7 @@ pub fn nonStreamingViaScheduler(
         .eos_token_ids = eos_token_ids,
         .max_tokens = max_tokens,
         .timeout_ns = timeout_ns,
-        .enable_drafter = enable_drafter and (lm.dflash != null),
-        .dflash = if (enable_drafter) lm.dflash else null,
+        .enable_drafter = false,
         .drafter_block_size = lm.drafter_block_size,
         .allow_batch_mtp = allow_batch_mtp,
         .enable_mtp = enable_mtp and request_admission.mtpCapable(lm),
@@ -1203,23 +1205,7 @@ pub const StreamingTokenStream = struct {
                 self.finished = true;
                 return null;
             },
-            .drafter => {
-                // Mirror the MTP branch — `nextDflash` returns the same
-                // `{tokens, accepted_tokens}` shape (full accept yields
-                // `block_size` tokens, partial accept yields `1+j`). Walk the
-                // batch, stop at the first EOS, push the rest into pending.
-                const r = (try spec_dispatch.nextDflash(gen, allocator)) orelse return null;
-                defer allocator.free(r.tokens);
-                const taken = try takeSpecBatchTokens(allocator, r.tokens, self.eos_token_ids, &self.pending_buf);
-                if (taken.hit_eos) {
-                    gen.done = true;
-                    gen.finish_reason = "stop";
-                    self.finished = true;
-                }
-                if (taken.first) |tok| return tok;
-                self.finished = true;
-                return null;
-            },
+            .drafter => unreachable,
         }
     }
 };
@@ -1339,6 +1325,7 @@ pub fn preservedLoadRefusal(err: model_registry_mod.PreservedLoadError) LoadRefu
         error.PrefillChunkSettingRefused => .{ .type = "prefill_chunk_setting_refused", .message = "This model's saved prefill_chunk_min or prefill_chunk_max is one it cannot run. The server log names it; change it in the model's settings." },
         error.GlmKvQuantUnsupported => .{ .type = "kv_quant_unsupported", .message = "The KV-cache quantization in force (--kv-quant or the model's saved kv_quant) is not one this model stores. The server log names the accepted widths." },
         error.ArchitectureUnsupported => .{ .type = "architecture_unsupported", .message = "This checkpoint's model_type is not served by this build, which loads " ++ arch_packs.served_list ++ "." },
+        error.CoolerRequired => .{ .type = "cooler_format_unsupported", .message = "This checkpoint format is not supported by Sushi Cooler (pure affine / MXFP4 checkpoints are unsupported in Sushi 2.0; serve a Sushi STQ/EXL3 pack or the BF16 checkpoint)." },
         error.ModelFormatUnsupported => .{ .type = "model_format_unsupported", .message = "This checkpoint's file format is not supported. Serve an MLX safetensors checkpoint (" ++ arch_packs.served_types_or ++ ")." },
         error.ExpertCacheDoesNotFit => .{ .type = "expert_cache_does_not_fit", .message = "Not enough memory to load this model: its SSD streaming memory and what serving needs beside it do not fit under the GPU memory limit. Lower Memory budget (GiB) in its settings (--memory-budget-gb), or quit other apps or unload another model." },
         error.ExpertStreamingMtpUnsupported => .{ .type = "expert_streaming_mtp_unsupported", .message = expert_plan.MTP_UNSUPPORTED },
@@ -1362,7 +1349,7 @@ pub fn preservedLoadRefusal(err: model_registry_mod.PreservedLoadError) LoadRefu
         error.Exl3GateUpRateMismatch => .{ .type = "exl3_gate_up_rate_mismatch", .message = "The EXL3 gate and up trellises must use the same packed rate." },
         error.Exl3TrellisGeometry => .{ .type = "exl3_trellis_geometry", .message = "This EXL3 pack has a routed-expert trellis this build cannot decode, or one that disagrees with the expert count, shape or k its config.json names. Re-convert the pack." },
         error.Exl3WindowUnsupported => .{ .type = "exl3_window_unsupported", .message = "This EXL3 pack names a codeword window this build cannot decode: expert_quant.window must be an integer from 8 to 16, 18 or \"16+18\" (pair1 only), or absent for 16." },
-        error.Exl3TileOrderUnsupported => .{ .type = "exl3_tile_order_unsupported", .message = "This pack's routed experts are stored in a tile order this model does not read: pair_major is read by DeepSeek-V4.1-Flash and Hy4-Flash only, and Hy4-Flash reads nothing else, so a pack-order Hy4-Flash pack is migrated by `sushi repack <pack>` (docs/pack-format.md#tile-order)." },
+        error.Exl3TileOrderUnsupported => .{ .type = "exl3_tile_order_unsupported", .message = "This pack's routed experts are stored in a tile order this model does not read: pair_major is read by DeepSeek-V4.1-Flash only (docs/pack-format.md#tile-order)." },
         error.Exl3TileOrderMixed => .{ .type = "exl3_tile_order_mixed", .message = "This pack stores some routed trellis tensors as trellis and some as trellis_pm. Re-convert the pack." },
         error.Exl3TileOrderMismatch => .{ .type = "exl3_tile_order_mismatch", .message = "This pack's routed trellis tensor names do not match the tile_order its config.json names. Re-convert the pack, or fix expert_quant to match." },
         error.Exl3TileOrderNeedsGroups => .{ .type = "exl3_tile_order_needs_groups", .message = "A pair_major pack stores every routed layer as rate groups (gN); this layer is not." },
@@ -1385,6 +1372,30 @@ pub fn preservedLoadRefusal(err: model_registry_mod.PreservedLoadError) LoadRefu
     };
 }
 
+comptime {
+    err_name.assertKnown(model_registry_mod.PreservedLoadError || error{
+        MediaRefused,
+        GenerationOutOfMemory,
+        OutOfMemory,
+        PrefillChunkDoesNotFit,
+        TransientCapExceeded,
+        PrefillDoesNotFit,
+        EmptyPrompt,
+        ServerShutdown,
+        Shutdown,
+        GenerationFailed,
+        ChatNeedsUserTurn,
+        ChatRoleUnknown,
+        ChatTaskUnsupported,
+        ContinuationThoughtInContent,
+        ContinuationDropsThought,
+        ChatTemplateUnusable,
+        PackDownloading,
+        ResidentModelsCapReached,
+        NotEnoughMemory,
+    });
+}
+
 pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
     if (model_registry_mod.asPreservedLoadError(err)) |preserved| return preservedLoadRefusal(preserved);
     return switch (err) {
@@ -1394,93 +1405,56 @@ pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
     };
 }
 
-comptime {
-    @setEvalBranchQuota(100_000);
-    // Every PreservedLoadError round-trips through loadErrorFromName and carries a non-empty refusal.
-    for (@typeInfo(model_registry_mod.PreservedLoadError).error_set.error_names.?) |err_name| {
-        const err = @field(model_registry_mod.PreservedLoadError, err_name);
+test "preserved load refusals round-trip and obey wording contracts" {
+    const t = std.testing;
+    inline for (@typeInfo(model_registry_mod.PreservedLoadError).error_set.error_names.?) |ename| {
+        const err = @field(model_registry_mod.PreservedLoadError, ename);
         const refusal = preservedLoadRefusal(err);
-        if (refusal.type.len == 0 or refusal.message.len == 0) {
-            @compileError("PreservedLoadError '" ++ err_name ++ "' has an empty refusal type or message");
-        }
-        if (model_registry_mod.ModelRegistry.loadErrorFromName(err_name) != err) {
-            @compileError("PreservedLoadError '" ++ err_name ++ "' did not survive loadErrorFromName");
-        }
-        const via_any = loadRefusalFor(err) orelse @compileError("loadRefusalFor dropped PreservedLoadError '" ++ err_name ++ "'");
-        if (!std.mem.eql(u8, via_any.type, refusal.type) or !std.mem.eql(u8, via_any.message, refusal.message)) {
-            @compileError("loadRefusalFor disagreed with preservedLoadRefusal for '" ++ err_name ++ "'");
-        }
+        try t.expect(refusal.type.len > 0 and refusal.message.len > 0);
+        try t.expectEqual(err, model_registry_mod.ModelRegistry.loadErrorFromName(ename));
+        const via_any = loadRefusalFor(err) orelse return error.TestUnexpectedResult;
+        try t.expectEqualStrings(refusal.type, via_any.type);
+        try t.expectEqualStrings(refusal.message, via_any.message);
     }
     for (model_registry_mod.preserved_load_error_aliases) |alias| {
-        if (loadRefusalFor(model_registry_mod.ModelRegistry.loadErrorFromName(alias.name)) == null) {
-            @compileError("load error alias '" ++ alias.name ++ "' produced no named refusal");
-        }
+        try t.expect(loadRefusalFor(model_registry_mod.ModelRegistry.loadErrorFromName(alias.name)) != null);
     }
-    if (loadRefusalFor(error.LoadFailed) != null) @compileError("error.LoadFailed must not map to a named refusal");
-    if (loadRefusalFor(error.UnknownModelId) != null) @compileError("error.UnknownModelId must not map to a named refusal");
+    try t.expect(loadRefusalFor(error.LoadFailed) == null);
+    try t.expect(loadRefusalFor(error.UnknownModelId) == null);
 
-    // Static wording invariants checked at compile time for every arch subset.
-    if (std.mem.indexOf(u8, preservedLoadRefusal(error.SsdBudgetBelowVision).message, "--vision") == null) {
-        @compileError("SsdBudgetBelowVision refusal must name --vision");
-    }
-    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ExpertStreamingRequired).message, "--memory-budget-gb") == null) {
-        @compileError("ExpertStreamingRequired refusal must name --memory-budget-gb");
-    }
-    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ArchitectureUnsupported).message, arch_packs.served_list) == null) {
-        @compileError("ArchitectureUnsupported refusal must list served_list");
-    }
-    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ModelFormatUnsupported).message, arch_packs.served_types_or) == null) {
-        @compileError("ModelFormatUnsupported refusal must list served_types_or");
-    }
+    try t.expect(std.mem.indexOf(u8, preservedLoadRefusal(error.SsdBudgetBelowVision).message, "--vision") != null);
+    try t.expect(std.mem.indexOf(u8, preservedLoadRefusal(error.ExpertStreamingRequired).message, "--memory-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, preservedLoadRefusal(error.ArchitectureUnsupported).message, arch_packs.served_list) != null);
+    try t.expect(std.mem.indexOf(u8, preservedLoadRefusal(error.ModelFormatUnsupported).message, arch_packs.served_types_or) != null);
     for ([_][]const u8{
         PREFILL_NOFIT_MSG,
         preservedLoadRefusal(error.ExpertCacheDoesNotFit).message,
         preservedLoadRefusal(error.SsdBudgetExceedsWiredLimit).message,
     }) |fixed_msg| {
-        if (std.mem.indexOf(u8, fixed_msg, "smaller") != null) {
-            @compileError("fixed refusal text must not promise a smaller pack");
-        }
+        try t.expect(std.mem.indexOf(u8, fixed_msg, "smaller") == null);
     }
-    const not_enough = loadRefusalFor(error.NotEnoughMemory) orelse @compileError("NotEnoughMemory must map to a refusal");
-    if (!std.mem.eql(u8, not_enough.type, "out_of_memory") or
-        !std.mem.eql(u8, not_enough.message, http.not_enough_memory_message) or
-        not_enough.retry_after != null)
-    {
-        @compileError("NotEnoughMemory refusal contract violated");
-    }
-    if (std.mem.indexOf(u8, http.not_enough_memory_message, "--max-resident-mem") == null or
-        std.mem.indexOf(u8, http.not_enough_memory_message, "resident-model budget") == null or
-        std.mem.indexOf(u8, http.not_enough_memory_message, "retry after current requests") != null or
-        std.mem.indexOf(u8, http.not_enough_memory_message, "free memory") != null)
-    {
-        @compileError("http.not_enough_memory_message wording contract violated");
-    }
-    if (std.mem.indexOf(u8, http.insufficient_free_memory_message, "Skip the memory check before loading") == null or
-        std.mem.indexOf(u8, http.insufficient_free_memory_message, "--skip-mem-preflight") == null)
-    {
-        @compileError("http.insufficient_free_memory_message wording contract violated");
-    }
-    const cap = loadRefusalFor(error.ResidentModelsCapReached) orelse @compileError("ResidentModelsCapReached must map to a refusal");
-    if (std.mem.indexOf(u8, cap.message, "--max-resident-models") == null or
-        std.mem.indexOf(u8, cap.message, "--max-resident-mem") != null or
-        cap.retry_after == null)
-    {
-        @compileError("ResidentModelsCapReached refusal contract violated");
-    }
+    const not_enough = loadRefusalFor(error.NotEnoughMemory) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings("out_of_memory", not_enough.type);
+    try t.expectEqualStrings(http.not_enough_memory_message, not_enough.message);
+    try t.expect(not_enough.retry_after == null);
+    try t.expect(std.mem.indexOf(u8, http.not_enough_memory_message, "--max-resident-mem") != null);
+    try t.expect(std.mem.indexOf(u8, http.not_enough_memory_message, "resident-model budget") != null);
+    try t.expect(std.mem.indexOf(u8, http.not_enough_memory_message, "retry after current requests") == null);
+    try t.expect(std.mem.indexOf(u8, http.not_enough_memory_message, "free memory") == null);
+    try t.expect(std.mem.indexOf(u8, http.insufficient_free_memory_message, "Skip the memory check before loading") != null);
+    try t.expect(std.mem.indexOf(u8, http.insufficient_free_memory_message, "--skip-mem-preflight") != null);
+    const cap = loadRefusalFor(error.ResidentModelsCapReached) orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.indexOf(u8, cap.message, "--max-resident-models") != null);
+    try t.expect(std.mem.indexOf(u8, cap.message, "--max-resident-mem") == null);
+    try t.expect(cap.retry_after != null);
 }
 
 test "streaming layout refusal explains MiMo repacking without assuming Qwen" {
-    comptime {
-        if (@hasField(@import("arch/registry.zig").Tag, "mimo2")) {
-            const layout = preservedLoadRefusal(error.ExpertStreamingUnsupportedLayout);
-            if (std.mem.indexOf(u8, layout.message, "For MiMo, repack") == null) {
-                @compileError("ExpertStreamingUnsupportedLayout refusal must explain MiMo repacking");
-            }
-            const budget = preservedLoadRefusal(error.ExpertStreamingRequired);
-            if (std.mem.indexOf(u8, budget.message, "qwen4_exp") != null) {
-                @compileError("ExpertStreamingRequired refusal must not hardcode qwen4_exp");
-            }
-        }
+    if (comptime @hasField(@import("arch/meta.zig").Tag, "mimo2")) {
+        const layout = preservedLoadRefusal(error.ExpertStreamingUnsupportedLayout);
+        try std.testing.expect(std.mem.indexOf(u8, layout.message, "For MiMo, repack") != null);
+        const budget = preservedLoadRefusal(error.ExpertStreamingRequired);
+        try std.testing.expect(std.mem.indexOf(u8, budget.message, "qwen4_exp") == null);
     }
 }
 
@@ -1590,7 +1564,7 @@ test "a memory-refused load's 503 carries the check's whole text, its lines inta
 /// every on-demand load failure — the inference thread's error name was
 /// dropped at the thread boundary. The registry keeps it; echo it.
 pub fn sendLoadFailedResponse(allocator: std.mem.Allocator, stream: *Conn, report: *const scheduler_mod.LoadReport) !void {
-    if (report.failed) |err| return sendLoadFailedNamed(allocator, stream, @errorName(err));
+    if (report.failed.get()) |name| return sendLoadFailedNamed(allocator, stream, name);
     // No load of this request's own: the stored failure it was answered from fast, an earlier load's by design.
     if (report.stored.get()) |name| return sendLoadFailedNamed(allocator, stream, name);
     try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", "Model load failed", 500);
@@ -1836,7 +1810,7 @@ test "formatChatUsage: prompt_tokens_details.cached_tokens always present (llmpr
 
 test "a slot the transient cap failed answers a named 503, not the memory 503" {
     const t = std.testing;
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
     slot.bindCtxForTest();
     slot.io = t.io;
     slot.out_mu = .init;
@@ -2057,7 +2031,7 @@ fn expectSettledAfterEarlyStop(published: u32) !void {
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.io = io;
     sch.queue_mu = .init;
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
     slot.bindCtxForTest();
     slot.io = io;
     slot.allocator = a;
@@ -2099,7 +2073,7 @@ test "a streamed stop reports the tokens it delivered, not the speculative block
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.io = io;
     sch.queue_mu = .init;
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
     slot.bindCtxForTest();
     slot.io = io;
     slot.allocator = a;
@@ -2159,7 +2133,7 @@ test "a reply the cancel API ends mid-decode says cancelled and counts the token
         var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
         sch.io = io;
         sch.queue_mu = .init;
-        var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.testSlotModel());
+        var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
         slot.bindCtxForTest();
         slot.io = io;
         slot.allocator = a;
@@ -2220,7 +2194,7 @@ test "a non-stream early stop reads usage and timing only after the tick that pu
 test "StreamingTokenStream.finalize clears cached_tokens when a request ends mid-prefill before prompt_tokens is set" {
     const a = std.testing.allocator;
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, a);
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, scheduler_mod.testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, @import("scheduler/test_harness.zig").testSlotModel());
     slot.io = std.testing.io;
     slot.out_mu = .init;
     slot.out_cond = .init;
@@ -2255,7 +2229,6 @@ test "nonStreamingViaScheduler clears cached_tokens when cancelled mid-prefill b
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -2600,7 +2573,7 @@ test "a files read that ran out of memory is answered with its own refusal, not 
     const e = try reg.registerStub("b", "b", 10);
     // An earlier load of b was refused for its context, which the entry keeps.
     e.memory_context_refusal = .{ .requested = 500000, .maximum = 128000, .needed = 100, .available = 90, .kv_bits = 8, .chunk = 2048 };
-    const report: scheduler_mod.LoadReport = .{ .failed = error.OutOfMemory };
+    const report: scheduler_mod.LoadReport = .{ .failed = model_registry_mod.FailureName.of("OutOfMemory") };
     var buf: [4096]u8 = undefined;
     const raw = try answerOf("b", error.InsufficientMemory, &report, reg, &buf);
     try std.testing.expect(std.mem.indexOf(u8, raw, "500000") == null);
@@ -2686,7 +2659,7 @@ test "drainSlotTokens tags client-disconnect cancel lines with req=N" {
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
     _ = std.c.close(sv[1]); // peer disconnects after accept
 
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, scheduler_mod.testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, @import("scheduler/test_harness.zig").testSlotModel());
     defer slot.out_buf.deinit(a);
     slot.request_id = 42;
     slot.pushToken(7);
@@ -2722,7 +2695,6 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -2889,12 +2861,12 @@ test "a media encode refused after the restore reaches the client with the text 
 test "Sushi quant memory request refusal prices the actual KV width and MTP, and its maximum reaches the wire" {
     try test_note.needArchs(&.{"qwen4"});
     const fixtures = @import("billing/fixtures_test.zig");
-    const saved_ctx = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = saved_ctx;
-    const saved_mtp = server_state.configured_mtp;
-    defer server_state.configured_mtp = saved_mtp;
-    server_state.server_config.max_context_size = 500000;
-    server_state.configured_mtp = null;
+    const saved_ctx = runtime_state.shared().server_config.max_context_size;
+    defer runtime_state.shared().server_config.max_context_size = saved_ctx;
+    const saved_mtp = runtime_state.shared().configured_mtp;
+    defer runtime_state.shared().configured_mtp = saved_mtp;
+    runtime_state.shared().server_config.max_context_size = 500000;
+    runtime_state.shared().configured_mtp = null;
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
     const chunk: u64 = 1024;
@@ -2946,7 +2918,6 @@ test "M-17: 33 simultaneous thought-ending requests at max_concurrent=1 never de
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3161,7 +3132,6 @@ test "R3S-07: StreamingTokenStream.nextOrIdle preserves per-slot logprob alignme
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3343,7 +3313,6 @@ test "nonStreamingViaScheduler: preserves head and continuation logprobs across 
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;

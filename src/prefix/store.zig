@@ -17,6 +17,7 @@ const builtin = @import("builtin");
 const xxh3 = @import("../xxh3.zig");
 const write_stats = @import("../disk_write_stats.zig");
 const io_util = @import("../io_util.zig");
+const err_name = @import("../err_name.zig");
 const log = @import("../log.zig");
 
 const Allocator = std.mem.Allocator;
@@ -619,6 +620,12 @@ pub const Store = struct {
     fail_rollback_set_length: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     fail_write_substr: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {},
 
+    /// Rebinds `self.io` onto the caller compile unit's `std.Io.Threaded` vtable under `-Dunits=true`
+    /// so `engine.o` and arch `.o` units invoking `DiskTier`/`Store` always match their own error table.
+    inline fn localIo(self: *const Store) std.Io {
+        return io_util.local(self.io);
+    }
+
     pub fn open(allocator: Allocator, io: std.Io, root: []const u8, opts: Options) !*Store {
         if (!opts.read_only) {
             try io_util.makeDirPath(io, root);
@@ -671,8 +678,8 @@ pub const Store = struct {
     pub fn close(self: *Store) void {
         const allocator = self.allocator;
         self.freeState();
-        if (self.journal) |j| j.close(self.io);
-        self.vdir.close(self.io);
+        if (self.journal) |j| j.close(self.localIo());
+        self.vdir.close(self.localIo());
         allocator.destroy(self);
     }
 
@@ -689,7 +696,7 @@ pub const Store = struct {
         while (pit.next()) |p| p.dead.deinit(a);
         self.packs.deinit(a);
         for (&self.files.slots) |*s| if (s.*) |sl| {
-            sl.file.close(self.io);
+            sl.file.close(self.localIo());
             s.* = null;
         };
         self.holes.deinit(a);
@@ -738,12 +745,12 @@ pub const Store = struct {
         const want = formatHeaderBytes();
         var buf: [FORMAT_HEADER_BYTES + 4]u8 = undefined;
         const status: enum { valid, missing, mismatch } = blk: {
-            const f = self.vdir.openFile(self.io, "format", .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
+            const f = self.vdir.openFile(self.localIo(), "format", .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => break :blk .missing,
                 else => return err,
             };
-            defer f.close(self.io);
-            const n = f.readPositionalAll(self.io, &buf, 0) catch break :blk .mismatch;
+            defer f.close(self.localIo());
+            const n = f.readPositionalAll(self.localIo(), &buf, 0) catch break :blk .mismatch;
             if (n == want.len and std.mem.eql(u8, buf[0..want.len], &want)) break :blk .valid;
             break :blk .mismatch;
         };
@@ -764,20 +771,20 @@ pub const Store = struct {
 
     fn hasLegacyFiles(self: *Store) !bool {
         for ([_][]const u8{ "journal", "snapshot", "snapshot.tmp" }) |name| {
-            if (self.vdir.statFile(self.io, name, .{ .follow_symlinks = false })) |_| {
+            if (self.vdir.statFile(self.localIo(), name, .{ .follow_symlinks = false })) |_| {
                 return true;
             } else |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
             }
         }
-        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        var pdir = self.vdir.openDir(self.localIo(), "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
-        defer pdir.close(self.io);
+        defer pdir.close(self.localIo());
         var it = pdir.iterate();
-        while (try it.next(self.io)) |ent| {
+        while (try it.next(self.localIo())) |ent| {
             if (ent.kind == .file) return true;
         }
         return false;
@@ -785,30 +792,30 @@ pub const Store = struct {
 
     fn wipeDirectoryContents(self: *Store) !void {
         for ([_][]const u8{ "format", "format.tmp", "snapshot", "snapshot.tmp", "journal" }) |name| {
-            self.vdir.deleteFile(self.io, name) catch |err| switch (err) {
+            self.vdir.deleteFile(self.localIo(), name) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
             };
         }
-        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        var pdir = self.vdir.openDir(self.localIo(), "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
-        defer pdir.close(self.io);
+        defer pdir.close(self.localIo());
         var names: std.ArrayList([]u8) = .empty;
         defer {
             for (names.items) |nm| self.allocator.free(nm);
             names.deinit(self.allocator);
         }
         var it = pdir.iterate();
-        while (try it.next(self.io)) |ent| {
+        while (try it.next(self.localIo())) |ent| {
             if (ent.kind != .file) continue;
             const copy = try self.allocator.dupe(u8, ent.name);
             errdefer self.allocator.free(copy);
             try names.append(self.allocator, copy);
         }
         for (names.items) |nm| {
-            pdir.deleteFile(self.io, nm) catch |err| switch (err) {
+            pdir.deleteFile(self.localIo(), nm) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
             };
@@ -818,20 +825,20 @@ pub const Store = struct {
     fn writeFormatFile(self: *Store, header: *const [FORMAT_HEADER_BYTES]u8) !void {
         {
             const f = try createFileNoFollow(self.vdir, "format.tmp", true);
-            defer f.close(self.io);
-            errdefer self.vdir.deleteFile(self.io, "format.tmp") catch {};
-            try f.writePositionalAll(self.io, header, 0);
+            defer f.close(self.localIo());
+            errdefer self.vdir.deleteFile(self.localIo(), "format.tmp") catch {};
+            try f.writePositionalAll(self.localIo(), header, 0);
             if (self.opts.sync_journal) try fullSync(f.handle);
         }
-        try self.vdir.rename("format.tmp", self.vdir, "format", self.io);
+        try self.vdir.rename("format.tmp", self.vdir, "format", self.localIo());
         if (self.opts.sync_journal) try fullSync(self.vdir.handle);
     }
 
     pub fn lock(self: *Store) void {
-        self.mutex.lockUncancelable(self.io);
+        self.mutex.lockUncancelable(self.localIo());
     }
     pub fn unlock(self: *Store) void {
-        self.mutex.unlock(self.io);
+        self.mutex.unlock(self.localIo());
     }
 
     // ------------------------------------------------------------ public: blob staging & writes
@@ -1066,7 +1073,7 @@ pub const Store = struct {
                         break;
                     };
                 }
-                use.?.file.writePositionalAll(self.io, sg.bytes, at.off) catch |e| {
+                use.?.file.writePositionalAll(self.localIo(), sg.bytes, at.off) catch |e| {
                     failed = e;
                     break;
                 };
@@ -1257,17 +1264,17 @@ pub const Store = struct {
         kv.value.freeHeld(self.allocator);
     }
 
-    pub fn opHashBlocks(ctx: *anyopaque, ticket: u64) anyerror!void {
-        return @as(*Store, @ptrCast(@alignCast(ctx))).hashBlocks(ticket);
+    pub fn opHashBlocks(ctx: *anyopaque, ticket: u64) err_name.Result(void) {
+        return .from(@as(*Store, @ptrCast(@alignCast(ctx))).hashBlocks(ticket));
     }
-    pub fn opAppendBlocks(ctx: *anyopaque, ticket: u64) anyerror!u64 {
-        return @as(*Store, @ptrCast(@alignCast(ctx))).appendBlocks(ticket);
+    pub fn opAppendBlocks(ctx: *anyopaque, ticket: u64) err_name.Result(u64) {
+        return .from(@as(*Store, @ptrCast(@alignCast(ctx))).appendBlocks(ticket));
     }
-    pub fn opFillBlocks(ctx: *anyopaque, ticket: u64) anyerror!void {
-        return @as(*Store, @ptrCast(@alignCast(ctx))).fillBlocks(ticket);
+    pub fn opFillBlocks(ctx: *anyopaque, ticket: u64) err_name.Result(void) {
+        return .from(@as(*Store, @ptrCast(@alignCast(ctx))).fillBlocks(ticket));
     }
-    pub fn opJournalRecord(ctx: *anyopaque, ticket: u64) anyerror!u64 {
-        return @as(*Store, @ptrCast(@alignCast(ctx))).journalRecord(ticket);
+    pub fn opJournalRecord(ctx: *anyopaque, ticket: u64) err_name.Result(u64) {
+        return .from(@as(*Store, @ptrCast(@alignCast(ctx))).journalRecord(ticket));
     }
     pub fn opPublish(ctx: *anyopaque, ticket: u64) void {
         @as(*Store, @ptrCast(@alignCast(ctx))).publishTicket(ticket);
@@ -1341,7 +1348,7 @@ pub const Store = struct {
         const use = try self.usePack(pl.pack);
         defer self.releasePack(use);
         _ = self.pinned_reads.fetchAdd(1, .monotonic);
-        const got = try use.file.readPositionalAll(self.io, dst, file_off);
+        const got = try use.file.readPositionalAll(self.localIo(), dst, file_off);
         if (got != dst.len) return error.VfsCorrupt;
     }
 
@@ -1606,7 +1613,7 @@ pub const Store = struct {
     pub fn nowNs(self: *Store) i128 {
         self.lock();
         defer self.unlock();
-        return @max(std.Io.Timestamp.now(self.io, .real).nanoseconds, self.last_mtime + 1);
+        return @max(std.Io.Timestamp.now(self.localIo(), .real).nanoseconds, self.last_mtime + 1);
     }
 
     // ------------------------------------------------------------ public: accounting & reclaim
@@ -1666,7 +1673,7 @@ pub const Store = struct {
                 continue;
             }
             const use = self.usePack(h.pack) catch break;
-            const flen = use.file.length(self.io) catch {
+            const flen = use.file.length(self.localIo()) catch {
                 self.releasePack(use);
                 break;
             };
@@ -1725,8 +1732,8 @@ pub const Store = struct {
     // ------------------------------------------------------------ test seams
 
     pub fn testPackOpen(self: *Store, id: u32) bool {
-        self.files.mutex.lockUncancelable(self.io);
-        defer self.files.mutex.unlock(self.io);
+        self.files.mutex.lockUncancelable(self.localIo());
+        defer self.files.mutex.unlock(self.localIo());
         for (self.files.slots) |s| if (s) |sl| if (sl.id == id and !sl.dropped) return true;
         return false;
     }
@@ -1736,9 +1743,9 @@ pub const Store = struct {
         defer self.releasePack(use);
         var one: [1]u8 = undefined;
         const at = pl.off + pl.len / 2;
-        _ = try use.file.readPositionalAll(self.io, &one, at);
+        _ = try use.file.readPositionalAll(self.localIo(), &one, at);
         one[0] ^= 0x5a;
-        try use.file.writePositionalAll(self.io, &one, at);
+        try use.file.writePositionalAll(self.localIo(), &one, at);
     }
 
     pub fn testClearVerified(self: *Store) void {
@@ -1859,7 +1866,7 @@ pub const Store = struct {
         if (g.at != at) return;
         self.gate = null;
         g.entered.store(true, .release);
-        while (!g.open.load(.acquire)) std.Io.sleep(self.io, .fromMilliseconds(1), .real) catch {};
+        while (!g.open.load(.acquire)) std.Io.sleep(self.localIo(), .fromMilliseconds(1), .real) catch {};
     }
 
     fn checkInjectedWriteFail(self: *const Store, path: []const u8) !void {
@@ -1890,11 +1897,11 @@ pub const Store = struct {
         try self.packs.ensureUnusedCapacity(self.allocator, 1);
         {
             const fc = &self.files;
-            fc.mutex.lockUncancelable(self.io);
-            defer fc.mutex.unlock(self.io);
+            fc.mutex.lockUncancelable(self.localIo());
+            defer fc.mutex.unlock(self.localIo());
             const slot = self.freeSlot();
             const f = try self.openPackFile(id, true);
-            if (slot) |s| s.* = .{ .id = id, .file = f, .users = 0, .used = fc.clock } else f.close(self.io);
+            if (slot) |s| s.* = .{ .id = id, .file = f, .users = 0, .used = fc.clock } else f.close(self.localIo());
             fc.writing = id;
         }
         self.packs.putAssumeCapacity(id, .{ .on_disk = true });
@@ -1904,8 +1911,8 @@ pub const Store = struct {
 
     fn usePack(self: *Store, id: u32) !PackUse {
         const fc = &self.files;
-        fc.mutex.lockUncancelable(self.io);
-        defer fc.mutex.unlock(self.io);
+        fc.mutex.lockUncancelable(self.localIo());
+        defer fc.mutex.unlock(self.localIo());
         fc.clock += 1;
         for (&fc.slots) |*s| if (s.*) |*sl| if (sl.id == id and !sl.dropped) {
             sl.users += 1;
@@ -1920,14 +1927,14 @@ pub const Store = struct {
     }
 
     fn releasePack(self: *Store, use: PackUse) void {
-        if (!use.cached) return use.file.close(self.io);
+        if (!use.cached) return use.file.close(self.localIo());
         const fc = &self.files;
-        fc.mutex.lockUncancelable(self.io);
-        defer fc.mutex.unlock(self.io);
+        fc.mutex.lockUncancelable(self.localIo());
+        defer fc.mutex.unlock(self.localIo());
         for (&fc.slots) |*s| if (s.*) |*sl| if (sl.file.handle == use.file.handle) {
             sl.users -= 1;
             if (sl.dropped and sl.users == 0) {
-                sl.file.close(self.io);
+                sl.file.close(self.localIo());
                 s.* = null;
             }
             return;
@@ -1948,7 +1955,7 @@ pub const Store = struct {
             if (lru == null or sl.used < lru.?.*.?.used) lru = s;
         };
         const s = lru orelse return null;
-        s.*.?.file.close(self.io);
+        s.*.?.file.close(self.localIo());
         s.* = null;
         return s;
     }
@@ -1960,12 +1967,12 @@ pub const Store = struct {
         var retried = false;
         while (true) {
             const got = blk: {
-                var pdir = self.vdir.openDir(self.io, "packs", .{ .follow_symlinks = false }) catch |e| break :blk e;
-                defer pdir.close(self.io);
+                var pdir = self.vdir.openDir(self.localIo(), "packs", .{ .follow_symlinks = false }) catch |e| break :blk e;
+                defer pdir.close(self.localIo());
                 break :blk if (make)
                     createFileNoFollow(pdir, leaf, true)
                 else
-                    pdir.openFile(self.io, leaf, .{ .mode = if (self.opts.read_only) .read_only else .read_write, .follow_symlinks = false });
+                    pdir.openFile(self.localIo(), leaf, .{ .mode = if (self.opts.read_only) .read_only else .read_write, .follow_symlinks = false });
             };
             return got catch |e| {
                 if (e != error.ProcessFdQuotaExceeded or retried or self.closeLru() == null) return e;
@@ -2028,12 +2035,12 @@ pub const Store = struct {
         kv.value.dead.deinit(self.allocator);
         {
             const fc = &self.files;
-            fc.mutex.lockUncancelable(self.io);
-            defer fc.mutex.unlock(self.io);
+            fc.mutex.lockUncancelable(self.localIo());
+            defer fc.mutex.unlock(self.localIo());
             if (fc.writing == id) fc.writing = null;
             for (&fc.slots) |*s| if (s.*) |*sl| if (sl.id == id and !sl.dropped) {
                 if (sl.users == 0) {
-                    sl.file.close(self.io);
+                    sl.file.close(self.localIo());
                     s.* = null;
                 } else sl.dropped = true;
             };
@@ -2047,7 +2054,7 @@ pub const Store = struct {
         const name = packName(&name_buf, id);
         var leaf_buf: [24]u8 = undefined;
         const leaf = packLeafName(&leaf_buf, id);
-        var pdir = self.vdir.openDir(self.io, "packs", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        var pdir = self.vdir.openDir(self.localIo(), "packs", .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => {
                 const n = self.pack_delete_failures.fetchAdd(1, .monotonic) + 1;
@@ -2057,8 +2064,8 @@ pub const Store = struct {
                 return;
             },
         };
-        defer pdir.close(self.io);
-        pdir.deleteFile(self.io, leaf) catch |err| switch (err) {
+        defer pdir.close(self.localIo());
+        pdir.deleteFile(self.localIo(), leaf) catch |err| switch (err) {
             error.FileNotFound => {},
             else => {
                 const n = self.pack_delete_failures.fetchAdd(1, .monotonic) + 1;
@@ -2144,7 +2151,7 @@ pub const Store = struct {
         if (!p.on_disk) return error.VfsCorrupt;
         const use = try self.usePack(b.pack);
         defer self.releasePack(use);
-        const got = try use.file.readPositionalAll(self.io, dst, b.off);
+        const got = try use.file.readPositionalAll(self.localIo(), dst, b.off);
         if (got != dst.len) return error.VfsCorrupt;
         if (b.verified) return;
         self.verify_count += 1;
@@ -2186,14 +2193,14 @@ pub const Store = struct {
 
     fn tick(self: *Store) i128 {
         const next = if (self.last_mtime < std.math.maxInt(i64)) self.last_mtime + 1 else std.math.maxInt(i64);
-        const t = @min(@max(std.Io.Timestamp.now(self.io, .real).nanoseconds, next), @as(i128, std.math.maxInt(i64)));
+        const t = @min(@max(std.Io.Timestamp.now(self.localIo(), .real).nanoseconds, next), @as(i128, std.math.maxInt(i64)));
         self.last_mtime = t;
         return t;
     }
 
     fn rollbackJournalLength(self: *Store, prev_len: u64) !void {
         if (builtin.is_test and self.fail_rollback_set_length) return error.InputOutput;
-        try self.journal.?.setLength(self.io, prev_len);
+        try self.journal.?.setLength(self.localIo(), prev_len);
     }
 
     fn markBroken(self: *Store, rb_err: anyerror, apply_err: anyerror) void {
@@ -2250,7 +2257,7 @@ pub const Store = struct {
         }
         e.list.clearRetainingCapacity();
         try encodeRec(&e, self.seq + 1, rec);
-        try j.writePositionalAll(self.io, e.list.items, self.journal_len);
+        try j.writePositionalAll(self.localIo(), e.list.items, self.journal_len);
         if (self.opts.sync_journal) try fullSync(j.handle);
         const n: u64 = e.list.items.len;
         self.journal_len += n;
@@ -2439,15 +2446,15 @@ pub const Store = struct {
 
         {
             const f = try createFileNoFollow(self.vdir, "snapshot.tmp", true);
-            defer f.close(self.io);
-            errdefer self.vdir.deleteFile(self.io, "snapshot.tmp") catch {};
-            try f.writePositionalAll(self.io, e.list.items, 0);
+            defer f.close(self.localIo());
+            errdefer self.vdir.deleteFile(self.localIo(), "snapshot.tmp") catch {};
+            try f.writePositionalAll(self.localIo(), e.list.items, 0);
             if (self.opts.sync_journal) try fullSync(f.handle);
         }
-        try self.vdir.rename("snapshot.tmp", self.vdir, "snapshot", self.io);
+        try self.vdir.rename("snapshot.tmp", self.vdir, "snapshot", self.localIo());
         if (self.opts.sync_journal) try fullSync(self.vdir.handle);
         self.snapshot_len = e.list.items.len;
-        try j.setLength(self.io, 0);
+        try j.setLength(self.localIo(), 0);
         if (self.opts.sync_journal) try fullSync(j.handle);
         self.journal_len = 0;
     }
@@ -2495,12 +2502,12 @@ pub const Store = struct {
         self.replaying = true;
         defer self.replaying = false;
         const ro = self.opts.read_only;
-        if (!ro) self.vdir.deleteFile(self.io, "snapshot.tmp") catch {};
+        if (!ro) self.vdir.deleteFile(self.localIo(), "snapshot.tmp") catch {};
         var applied: u64 = 0;
         var spans: ?[]LiveSpan = null;
         errdefer if (spans) |sp| a.free(sp);
 
-        if (readFileNoFollowAlloc(self.vdir, self.io, "snapshot", a, 1 << 32)) |bytes| {
+        if (readFileNoFollowAlloc(self.vdir, self.localIo(), "snapshot", a, 1 << 32)) |bytes| {
             defer a.free(bytes);
             if (self.replayFramesStrict(bytes)) |r| {
                 self.snapshot_len = bytes.len;
@@ -2509,7 +2516,7 @@ pub const Store = struct {
             } else |err| {
                 if (err == error.OutOfMemory) return err;
                 self.recovered.snapshot_dropped = true;
-                if (!ro) self.vdir.deleteFile(self.io, "snapshot") catch |del_err| switch (del_err) {
+                if (!ro) self.vdir.deleteFile(self.localIo(), "snapshot") catch |del_err| switch (del_err) {
                     error.FileNotFound => {},
                     else => log.warn("  [prefix-store] deleting corrupt snapshot failed ({s})\n", .{@errorName(del_err)}),
                 };
@@ -2520,7 +2527,7 @@ pub const Store = struct {
             else => return err,
         }
 
-        const jbytes_opt: ?[]u8 = readFileNoFollowAlloc(self.vdir, self.io, "journal", a, 1 << 32) catch |err| switch (err) {
+        const jbytes_opt: ?[]u8 = readFileNoFollowAlloc(self.vdir, self.localIo(), "journal", a, 1 << 32) catch |err| switch (err) {
             error.FileNotFound => if (ro) null else return err,
             else => return err,
         };
@@ -2530,7 +2537,7 @@ pub const Store = struct {
             const r = try self.replayFramesLenient(jbytes, applied, false);
             if (r.valid < jbytes.len) {
                 self.recovered.journal_torn_bytes = jbytes.len - r.valid;
-                if (!ro) try self.journal.?.setLength(self.io, r.valid);
+                if (!ro) try self.journal.?.setLength(self.localIo(), r.valid);
             }
             self.journal_len = r.valid;
             self.seq = @max(applied, r.last_seq);
@@ -2649,31 +2656,31 @@ pub const Store = struct {
     fn attachPacks(self: *Store) !void {
         const a = self.allocator;
         const ro = self.opts.read_only;
-        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        var pdir = self.vdir.openDir(self.localIo(), "packs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => if (ro) return else return err,
             else => return err,
         };
-        defer pdir.close(self.io);
+        defer pdir.close(self.localIo());
         var stray: std.ArrayList(u32) = .empty;
         defer stray.deinit(a);
         var it = pdir.iterate();
-        while (try it.next(self.io)) |ent| {
+        while (try it.next(self.localIo())) |ent| {
             if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".pack")) continue;
             const id = std.fmt.parseInt(u32, ent.name[0 .. ent.name.len - ".pack".len], 10) catch continue;
             const p = self.packs.getPtr(id) orelse {
                 if (!ro) try stray.append(a, id);
                 continue;
             };
-            const f = pdir.openFile(self.io, ent.name, .{ .mode = if (ro) .read_only else .read_write, .follow_symlinks = false }) catch |err| switch (err) {
+            const f = pdir.openFile(self.localIo(), ent.name, .{ .mode = if (ro) .read_only else .read_write, .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => if (ro) continue else return err,
                 else => return err,
             };
-            defer f.close(self.io);
-            const size = try f.length(self.io);
+            defer f.close(self.localIo());
+            const size = try f.length(self.localIo());
             const refd = self.seen_end.get(id) orelse 0;
             if (!ro and size > refd) {
                 self.recovered.pack_tail_bytes += size - refd;
-                try f.setLength(self.io, refd);
+                try f.setLength(self.localIo(), refd);
             }
             p.on_disk = true;
             p.size = if (ro) size else @min(size, refd);

@@ -2,11 +2,23 @@
 //! can import it. Nothing here allocates or does I/O.
 
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 
 /// Process-wide bytes of live KV slab-pool backing, the figure D97 bills as `kv_slab` (symmetric with
 /// `expert_io.slab_bytes`). A host-allocated `Pool` adds its backing on init and subtracts it on deinit; whoever
 /// allocates an external `MTLBuffer` for a pool adds and subtracts that buffer's length the same way.
-pub var slab_bytes: std.atomic.Value(u64) = .init(0);
+pub const slab_bytes_cell = shared_cell.Shared(std.atomic.Value(u64), "kv_offload_slab_bytes", .init(0));
+pub const slab_bytes = struct {
+    pub inline fn load(order: std.builtin.AtomicOrder) u64 {
+        return slab_bytes_cell.get().load(order);
+    }
+    pub inline fn fetchAdd(delta: u64, order: std.builtin.AtomicOrder) u64 {
+        return slab_bytes_cell.get().fetchAdd(delta, order);
+    }
+    pub inline fn fetchSub(delta: u64, order: std.builtin.AtomicOrder) u64 {
+        return slab_bytes_cell.get().fetchSub(delta, order);
+    }
+};
 
 /// `--kv-offload on|off` (default `off`). With `on` the D97 plan sizes the slab pool itself (`autoSlabPoolBytes`);
 /// there is no user-facing pool size.

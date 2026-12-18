@@ -5,7 +5,6 @@ const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
-const model_weights = @import("model_weights.zig");
 const chat_mod = @import("chat.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const model_handle = @import("model_handle.zig");
@@ -19,7 +18,7 @@ const bills_machine = @import("billing/machine.zig");
 const model_settings_mod = @import("model_settings.zig");
 const arch_flags = @import("arch/flags.zig");
 const prefix_arch = @import("arch/prefix.zig");
-const server_state = @import("server_state.zig");
+const server_state = @import("runtime_state.zig");
 const hidden_capture = @import("hidden_capture.zig");
 const fp8_block = @import("fp8_block.zig");
 const offline = @import("arch/offline.zig");
@@ -30,85 +29,13 @@ const cli_error = @import("cli_error.zig");
 const loop_spec = @import("loop_spec.zig");
 const wired_pin = @import("wired_pin.zig");
 const expectError = @import("test_expect.zig").expectError;
+const kld_types = @import("kld_types.zig");
 const testing = std.testing;
 
-pub const Command = enum { capture, compare };
-
-pub const Options = struct {
-    command: Command = .capture,
-    help: bool = false,
-    model_dir: []const u8 = "",
-    prompts: []const u8 = "",
-    out_dir: []const u8 = "",
-    fixture: []const u8 = "",
-    json_out: []const u8 = "",
-    label: []const u8 = "sushi",
-    tokens: u32 = 64,
-    top_k: u32 = 10,
-    limit: u32 = 0,
-    no_template: bool = false,
-    ctx_size: u32 = 0,
-    /// Dense, not the serving default: the teacher adds no quantization of its own.
-    kv_quant_config: trunk.KVQuantConfig = trunk.KVQuantConfig.dense,
-    /// `--kv-quant` was given: the launch refusals judge a width the user asked for, never the dense default.
-    kv_quant_given: bool = false,
-    /// `--qwen-gdn 16` stores the GDN state in bf16, so a student arm can be scored against the f32 teacher.
-    qwen_gdn_f32: bool = true,
-    /// DeepSeek only, compare only: the student drops this many routed experts a layer by the pack's usage list.
-    drop_expert: u16 = 0,
-    memory_budget_tenths: u32 = 0,
-    memory_budget_bytes: u64 = 0,
-    ssd_budget_bytes: u64 = 0,
-    /// Host Engram memory-budget tier (tenths of GiB) for layer-major capture: the expert cache is pinned to `ssd_budget_bytes = floor`, so this carries the tier the host caches were sized against.
-    engram_memory_budget_tenths: u32 = 0,
-    /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
-    ngram_bf16_dir: []const u8 = "",
-    ssd_prefetch: ?u8 = null,
-    engram: @import("flag_value.zig").TableCacheFlags = .{},
-    pick_tolerance: f32 = 0,
-    cache_bias: ?model_settings_mod.ExpertCacheBias = null,
-    wired_mode: ?wired_pin.Mode = null,
-    wired_margin_bytes: ?u64 = null,
-    /// `--mtp` / `--no-mtp`; null = not given (the head stays off).
-    mtp: ?bool = null,
-    /// `SUSHI_HIDDEN_OUT`: capture appends each prompt forward's block boundaries here.
-    hidden_out: []const u8 = "",
-    /// `SUSHI_IMATRIX_OUT`: a native GLM capture also accumulates the experts' imatrix and writes it here.
-    imatrix_out: []const u8 = "",
-    /// Layer-major: the imatrix covers only the first N windows (0 = all); later windows still run for the boundaries.
-    imatrix_windows: u32 = 0,
-    /// Native GLM teacher capture: windows run in batches, layer by layer (resumable).
-    layer_major: bool = false,
-    resident_calibration: bool = false,
-    /// Windows per layer-major batch; 0 = chosen from the budget.
-    batch_windows: u32 = 0,
-    /// Layer-major: while this file exists the capture idles after its current batch.
-    pause_file: []const u8 = "",
-    /// `--no-head-rows` (layer-major capture only): omit `calib/head-in.{bf16,f32}` (default: enabled).
-    no_head_rows: bool = false,
-    /// Offline encoder capture opts out of Sushi Cooler when MLX linear taps (`trunk.Grams`) are armed.
-    disable_cooler: bool = false,
-    /// Force Sushi Cooler on supported architectures even in `builtin.is_test` builds (e.g. encoder capture).
-    force_cooler: bool = false,
-    /// Skip Cooler warmup probes in `builtin.is_test` builds (light throwaway loads in encoder tests).
-    test_skip_warm: bool = false,
-    /// Looped-reasoning launch flags (`--loop [<dir>|off]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`,
-    /// `--loopcd-ref`, `--loop-exit-cos`) shared with `sushi serve` (`cli_flags.LaunchArgs.loop`).
-    loop: loop_spec.LoopSpec = .{},
-    /// `--think` / `--no-think`: the thinking state both the rendered prompt and every scored forward carry.
-    /// Null = not given, which is `false` — the state every existing teacher fixture was captured in, so an
-    /// unflagged `kld` run stays bit-for-bit unchanged. `--think` turns it on so `--loopcd-omega > 0` fires.
-    think: ?bool = null,
-    /// `--no-logits` (capture only): skip writing `logits.f32` while still computing exact NLL, PPL, and entropy.
-    no_logits: bool = false,
-    /// Repeatable `--loop-sweep <spec>` specs (inline comma-separated arms or `@<file>`).
-    loop_sweep_buf: [64][]const u8 = undefined,
-    loop_sweep_len: usize = 0,
-
-    pub fn loopSweepSpecs(self: *const Options) []const []const u8 {
-        return self.loop_sweep_buf[0..self.loop_sweep_len];
-    }
-};
+pub const Command = kld_types.Command;
+pub const Options = kld_types.Options;
+pub const Loaded = kld_types.Loaded;
+pub const Out = kld_types.Out;
 
 pub const ArgError = error{
     MissingSubcommand,
@@ -345,12 +272,11 @@ pub const USAGE =
     \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
     \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
-    \\                        Hy4 auto uses 1M rows (~0.84 GB), off below 48 GiB.
     \\  --ssd-prefetch <n>    streamed-expert prefetch read cap: percent (0..100, default 0) of the SSD read rate; 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
-    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Mistral 5, Hy4-Flash and Step-5: preset (off|low|medium|high|max; legacy auto -> medium) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5, every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets)
+    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Mistral 5 and Step-5: preset (off|low|medium|high|max; legacy auto -> medium) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5, every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets)
     \\  --wired <auto|on|off>   keep loaded model weights, expert slabs, and arenas pinned in wired RAM via mlock on macOS (default: auto)
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
@@ -391,27 +317,6 @@ pub fn kvCacheFormat(cfg: trunk.KVQuantConfig) []const u8 {
         },
     };
 }
-
-pub const Loaded = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    config: model_mod.ModelConfig,
-    tok: tokenizer_mod.Tokenizer,
-    chat_config: chat_mod.ChatConfig,
-    weights: model_weights.Weights,
-    xfm: trunk.Trunk,
-
-    pub fn deinit(self: *Loaded) void {
-        const allocator = self.allocator;
-        self.xfm.deinit();
-        self.weights.deinit();
-        self.chat_config.deinit();
-        self.tok.deinit();
-        offline.afterUnload(&self.config);
-        self.config.deinit(allocator);
-        allocator.destroy(self);
-    }
-};
 
 /// The thinking state a `kld` run scores with: `--think` / `--no-think` when given, else `false` — the state every
 /// existing teacher fixture was captured in, so an unflagged run stays bit-for-bit identical. The same value is
@@ -483,18 +388,18 @@ fn sweepLoadOptions(opts: Options, sweep: *const loop_spec.SweepList) Options {
 /// (save/restore, like `model_load/settings.zig:985`) and restore it after, so CLI > model-settings.json > default-off
 /// holds without ever leaking a mutated `server_state.loop_flag` across calls or tests.
 fn applyKldModelSettings(io: std.Io, allocator: std.mem.Allocator, config: *model_mod.ModelConfig, opts: Options) void {
-    const saved_loop_flag = server_state.loop_flag;
-    defer server_state.loop_flag = saved_loop_flag;
-    server_state.loop_flag = opts.loop;
+    const saved_loop_flag = server_state.shared().loop_flag;
+    defer server_state.shared().loop_flag = saved_loop_flag;
+    server_state.shared().loop_flag = opts.loop;
     load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
 }
 
 pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Loaded {
     const self = try allocator.create(Loaded);
     errdefer allocator.destroy(self);
-    model_mod.qwen_gdn_f32 = opts.qwen_gdn_f32;
-    model_mod.drop_expert = opts.drop_expert;
-    model_mod.ssd_prefetch = opts.ssd_prefetch;
+    model_mod.shared().qwen_gdn_f32 = opts.qwen_gdn_f32;
+    model_mod.shared().drop_expert = opts.drop_expert;
+    model_mod.shared().ssd_prefetch = opts.ssd_prefetch;
     self.* = .{
         .allocator = allocator,
         .io = io,
@@ -516,9 +421,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         return error.LaunchFlagUnsupported;
     }
     applyKldModelSettings(io, allocator, &self.config, opts);
-    if (opts.disable_cooler) cooler_side.stamp(&self.config, false, true);
     if (opts.force_cooler) {
-        cooler_side.stamp(&self.config, true, false);
         cooler_side.forTest(&self.config, true);
     }
     if (opts.test_skip_warm) self.config.test_skip_warm = true;
@@ -530,7 +433,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     // `kld.afterLoad`) can activate the adapter, mirroring `cli_serve.zig`/`model_lifecycle.zig`.
     load_settings.stampLoopAvailability(io, &self.config, opts.model_dir);
     var launch_buf: [384]u8 = undefined;
-    if (load_settings.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtp_head_kv_quant_flag, .offline)) |r| {
+    if (load_settings.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
         log.err("{s}\n", .{r.line});
         return r.err;
     }
@@ -572,16 +475,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         });
     }
 
-    if (!cooler_side.onEngine(&self.config)) {
-        if (comptime !mlx.enable_mlx) return error.CoolerRequired;
-        var metal_available: bool = false;
-        try mlx.check(mlx.mlx_metal_is_available(&metal_available));
-        if (metal_available) {
-            const gpu = mlx.mlx_device_new_type(.gpu, 0);
-            defer _ = mlx.mlx_device_free(gpu);
-            try mlx.check(mlx.mlx_set_default_device(gpu));
-        }
-    }
+    if (!cooler_side.onEngine(&self.config)) return error.CoolerRequired;
 
     self.tok = try tokenizer_mod.loadTokenizer(io, allocator, opts.model_dir);
     errdefer self.tok.deinit();
@@ -651,17 +545,6 @@ pub fn readLastRow(xfm: *trunk.Trunk, logits: mlx.mlx_array, dst: []f32) !void {
     const data = mlx.mlx_array_data_float32(contiguous) orelse return error.KldLogitsUnreadable;
     @memcpy(dst, data[0..dst.len]);
 }
-
-pub const Out = struct {
-    silent: bool = false,
-
-    pub fn print(self: *Out, comptime fmt: []const u8, args: anytype) void {
-        if (self.silent) return;
-        var buf: [32 * 1024]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, fmt, args) catch return;
-        fixture_mod.writeAllFd(1, line) catch return;
-    }
-};
 
 fn promptIds(allocator: std.mem.Allocator, l: *Loaded, opts: Options, p: fixture_mod.Prompt) ![]u32 {
     if (p.ids) |ids| return allocator.dupe(u32, ids);
@@ -804,8 +687,8 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
 }
 
 pub fn runCaptureSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Options, out: *Out) !CaptureSummary {
-    fp8_block.reference_route = true;
-    defer fp8_block.reference_route = false;
+    fp8_block.shared().reference_route = true;
+    defer fp8_block.shared().reference_route = false;
     var prompts = try fixture_mod.loadPrompts(allocator, io, opts.prompts, opts.limit);
     defer prompts.deinit();
     if (prompts.items.len == 0) return error.NoPromptsFound;
@@ -1588,9 +1471,9 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     if (opts.wired_mode) |m| wired_pin.setMode(m);
     if (try offline.tryRun(allocator, io, opts, &out)) return;
     if (opts.layer_major) return error.LayerMajorNeedsNativeGlmTeacher;
-    expert_plan.pick_tolerance = opts.pick_tolerance;
-    if (opts.cache_bias) |b| @import("model_settings.zig").expert_cache_bias_flag = b;
-    if (opts.wired_margin_bytes) |b| server_state.wired_margin_flag_bytes = b;
+    expert_plan.shared().pick_tolerance = opts.pick_tolerance;
+    if (opts.cache_bias) |b| @import("model_settings.zig").shared().expert_cache_bias_flag = b;
+    if (opts.wired_margin_bytes) |b| server_state.shared().wired_margin_flag_bytes = b;
     var margin_buf: [@import("billing/machine.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
     if (@import("billing/machine.zig").wiredMarginRefusal(&margin_buf, @import("billing/machine.zig").ceilingNow())) |why| {
         log.err("sushi kld: {s}\n", .{why});
@@ -1617,9 +1500,9 @@ fn exactTeacherLine(command: Command, config: *model_mod.ModelConfig) ?[]const u
 }
 
 test "kld: a capture ignores the lossy pick a model's settings carry and says so, a compare keeps it" {
-    const saved = model_settings_mod.expert_cache_bias_flag;
-    defer model_settings_mod.expert_cache_bias_flag = saved;
-    model_settings_mod.expert_cache_bias_flag = null;
+    const saved = model_settings_mod.shared().expert_cache_bias_flag;
+    defer model_settings_mod.shared().expert_cache_bias_flag = saved;
+    model_settings_mod.shared().expert_cache_bias_flag = null;
     var config = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = .{ .raw = 0.5 } } };
     try testing.expectEqualStrings("[kld] capture routes exactly: model-settings expert_cache_bias is ignored", exactTeacherLine(.capture, &config).?);
     try testing.expectEqual(@as(f32, 0), config.expertCacheBias());
@@ -1799,10 +1682,10 @@ test "kld: the argument parser reads every flag and refuses an unknown one" {
     try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .off), explicit_zero.cache_bias);
     // Explicit `--expert-cache-bias off` sets the launch flag and overrides a saved model-settings preset.
     {
-        const saved = model_settings_mod.expert_cache_bias_flag;
-        defer model_settings_mod.expert_cache_bias_flag = saved;
-        model_settings_mod.expert_cache_bias_flag = null;
-        if (explicit_off.cache_bias) |b| model_settings_mod.expert_cache_bias_flag = b;
+        const saved = model_settings_mod.shared().expert_cache_bias_flag;
+        defer model_settings_mod.shared().expert_cache_bias_flag = saved;
+        model_settings_mod.shared().expert_cache_bias_flag = null;
+        if (explicit_off.cache_bias) |b| model_settings_mod.shared().expert_cache_bias_flag = b;
         const cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
         try testing.expectEqual(@as(f32, 0), cfg.effectiveExpertCacheBias());
     }
@@ -2230,9 +2113,9 @@ test "kld loopComboRefusal: the same incompatible combinations serve's load refu
 }
 
 test "kld archFlagRefusal: --loop on a non-loop arch, and --loop-exit-cos where the arch has no early exit" {
-    const glm = model_mod.ModelConfig{ .model_type = "glm5_next", .num_hidden_layers = 8 };
-    try testing.expect(std.mem.indexOf(u8, arch_flags.archFlagRefusal(&glm, .{ .loop = .{ .enabled = true, .loop_flag_given = true } }) orelse "", "does not support looped decoding") != null);
-    try testing.expect(arch_flags.archFlagRefusal(&glm, .{ .loop = .{} }) == null);
+    const step5 = model_mod.ModelConfig{ .model_type = "step5_vl", .num_hidden_layers = 8 };
+    try testing.expect(std.mem.indexOf(u8, arch_flags.archFlagRefusal(&step5, .{ .loop = .{ .enabled = true, .loop_flag_given = true } }) orelse "", "does not support looped decoding") != null);
+    try testing.expect(arch_flags.archFlagRefusal(&step5, .{ .loop = .{} }) == null);
     const dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
     try testing.expect(arch_flags.archFlagRefusal(&dsv, .{ .loop = .{ .enabled = true, .loop_flag_given = true, .exit_cos = 0.99, .exit_cos_given = true } }) == null);
 }
@@ -2242,18 +2125,18 @@ test "kld loadModel: --loop on an arch without looped decoding is refused before
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/glm5_config.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"step5_vl\",\"num_hidden_layers\":8,\"hidden_size\":256,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":64,\"vocab_size\":1024}" });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     // A loop flag an arch cannot act on fails cleanly, before `parseConfig`'s folder is opened for weights.
     const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out", .loop = .{ .enabled = true, .loop_flag_given = true } };
-    const saved = server_state.loop_flag;
-    defer server_state.loop_flag = saved;
-    server_state.loop_flag = .{};
+    const saved = server_state.shared().loop_flag;
+    defer server_state.shared().loop_flag = saved;
+    server_state.shared().loop_flag = .{};
     try expectError(error.LaunchFlagUnsupported, loadModel(io, t.allocator, opts));
     // The refusal left the process-global launch spec exactly as it found it.
-    try t.expect(!server_state.loop_flag.enabled);
-    try t.expect(!server_state.loop_flag.loop_flag_given);
+    try t.expect(!server_state.shared().loop_flag.enabled);
+    try t.expect(!server_state.shared().loop_flag.loop_flag_given);
 }
 
 test "kld scoringCtx: the forward's enable_thinking matches the rendered prompt's" {

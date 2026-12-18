@@ -14,7 +14,8 @@ const expert_stream = @import("../expert_stream.zig");
 const expert_quant = @import("../expert_quant.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const fixed_ring = plan_api.fixed_ring;
+const plan_host = @import("../tensor/plan/plan_host.zig");
+const fixed_ring = plan_host.fixed_ring;
 pub const plan = @import("step5_plan.zig");
 const exl3 = @import("sushi_exl3");
 const step5_config = @import("step5_config.zig");
@@ -888,7 +889,7 @@ pub const Model = struct {
 
     fn cacheBf16Owned(self: *Model, src: Arr, s: api.Stream) !Arr {
         const n = api.size(src);
-        if (n * 2 >= model_weights.importFloor(api.engine.own_weights)) {
+        if (n * 2 >= model_weights.importFloor(api.engine.ownWeights())) {
             const raw = (try api.data(f32, src))[0..n];
             var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(n * 2);
             errdefer if (region) |r| model_weights.destroyRegion(r);
@@ -2436,7 +2437,7 @@ pub const Model = struct {
             defer dry_guard.end();
             var stage = plan_api.DryStage.init(self.gpa);
             defer stage.deinit();
-            const made0 = core.pipelines;
+            const made0 = core.pipelineCount();
             const t0 = @import("../load_clock.zig").now();
             try self.runDryStage(&stage, self, struct {
                 fn run(m: *Model) !void {
@@ -2466,7 +2467,7 @@ pub const Model = struct {
                 }.run);
             }
             const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-            log.info("[step5-warm] dry arch warm: {d} pipelines in {d} ms\n", .{ core.pipelines - made0, ms });
+            log.info("[step5-warm] dry arch warm: {d} pipelines in {d} ms\n", .{ core.pipelineCount() - made0, ms });
             return;
         }
         try self.warmKernelsBody();
@@ -2943,7 +2944,7 @@ fn copyOf(src: ?Arr, _: api.Stream) !?Arr {
 }
 
 fn prepareRoute(engine: *expert_stream.Engine, layer: u16, occurrences: []const u16, distinct: usize) !expert_stream.Prepared {
-    if (plan_api.session.mode != .dry) return engine.prepareHost(layer, occurrences);
+    if (plan_api.current().mode != .dry) return engine.prepareHost(layer, occurrences);
     const workspace = engine.routeMayOverflow(layer, distinct) and plan_api.choose(@src(), bool, false);
     return engine.prepareDry(layer, occurrences, workspace);
 }

@@ -4,6 +4,7 @@
 //! The app edits the file; the server owns applying it. A malformed file is
 //! logged and treated as empty: a settings typo must never stop a load.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const kv_quant = @import("kv_quant_config.zig");
 const log = @import("log.zig");
@@ -19,9 +20,6 @@ const expectError = @import("test_expect.zig").expectError;
 
 const Source = setting_source.Source;
 
-/// `--preserve-thinking on|off`; null = not given. Read per render, where a
-/// request's `chat_template_kwargs.preserve_thinking` outranks it.
-pub var preserve_thinking_flag: ?bool = null;
 
 /// What a load picks for a key with no flag and no file value; the load sites and the settings API read these.
 pub const default_mtp = settings_schema.default_mtp;
@@ -164,7 +162,17 @@ pub const ExpertCacheBias = union(enum) {
 };
 
 /// `--expert-cache-bias <level|n>`; null = not given. It outranks a model's `expert_cache_bias`.
-pub var expert_cache_bias_flag: ?ExpertCacheBias = null;
+pub const SharedState = struct {
+    expert_cache_bias_flag: ?ExpertCacheBias = null,
+    /// `--preserve-thinking on|off`; null = not given.
+    preserve_thinking_flag: ?bool = null,
+    /// `--vision` (true) / `--no-vision` (false); null = neither given.
+    vision_flag: ?bool = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "model_settings_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 /// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
 pub const expert_cache_bias_max = settings_schema.expert_cache_bias_max;
 
@@ -198,8 +206,6 @@ pub const MtpChoice = struct {
     }
 };
 
-/// `--vision` (true) / `--no-vision` (false); null = neither given.
-pub var vision_flag: ?bool = null;
 
 /// A `--x` / `--no-x` pair: null when neither was given, an error when both were.
 pub fn onOffFlagFrom(on: bool, off: bool) error{FlagConflict}!?bool {
@@ -220,26 +226,6 @@ pub const VisionChoice = struct {
 
     pub fn sourceName(self: VisionChoice) []const u8 {
         return setting_source.sourceLabel(self.source, if (self.on) "--vision" else "--no-vision");
-    }
-};
-
-/// Whether the arch decodes on Sushi Cooler: the launch flag that turns it off > the model's `ds41_cooler` > on.
-pub const CoolerChoice = struct {
-    on: bool,
-    source: Source,
-
-    pub fn resolve(flag_given: bool, setting: ?bool) CoolerChoice {
-        const p = setting_source.resolve(bool, if (flag_given) false else null, setting, true);
-        return .{ .on = p.value, .source = p.source };
-    }
-
-    /// `opt` is the arch's own opt-out (`arch/config.CoolerOptOut`).
-    pub fn sourceName(self: CoolerChoice, comptime opt: anytype) []const u8 {
-        return switch (self.source) {
-            .flag => opt.flag,
-            .model_settings => "model-settings.json " ++ opt.setting,
-            .default => "default",
-        };
     }
 };
 
@@ -311,10 +297,6 @@ pub const Override = struct {
     engram_resident_scales: ?bool = null,
     preserve_thinking: ?bool = null,
     vision: ?bool = null,
-    /// Decode on Sushi Cooler (true, the default) or on MLX (false): one key per arch that has the engine, each read
-    /// only by its own arch (`arch_flags.coolerSettingOf`).
-    ds41_cooler: ?bool = null,
-    qwen_cooler: ?bool = null,
     /// The omitted-`max_tokens` budget.
     max_tokens: ?u32 = null,
     /// The omitted-`temperature` sampling default (`0` = greedy, stored as f64 to avoid f32->f64 JSON drift).
@@ -719,7 +701,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRemoved(model_path, obj);
     }
     var bias_buf: [32]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} engram_cache_rows={s} engram_resident_scales={?} preserve_thinking={s} vision={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -732,8 +714,6 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.engram_resident_scales,
         if (o.preserve_thinking) |p| (if (p) "on" else "off") else "default",
         if (o.vision) |v| (if (v) "on" else "off") else "default",
-        if (o.ds41_cooler) |v| (if (v) "on" else "off") else "default",
-        if (o.qwen_cooler) |v| (if (v) "on" else "off") else "default",
         o.max_tokens orelse 0,
         o.temperature,
         o.top_p,
@@ -829,8 +809,6 @@ pub const Fit = struct {
     /// 0 = unknown, which judges nothing.
     window_native: u32 = 0,
     window_default: u32 = 0,
-    /// The model setting that turns this arch's Sushi Cooler off; null for an arch without the engine.
-    cooler_setting: ?[]const u8 = null,
     /// The model serves one request at a time: `max_concurrent` is fixed at 1.
     exclusive_decode: bool = false,
     /// The rows one batched tick of this model carries, its own bound or the shared batch width.
@@ -902,10 +880,6 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         return if (fit.stq_experts) null else "This pack has no STQ experts, so there is no expert prefetcher.";
     }
     if (eql(u8, key, "vision")) return if (fit.has_vision) null else "This checkpoint has no vision tower.";
-    if (eql(u8, key, "ds41_cooler") or eql(u8, key, "qwen_cooler")) {
-        const own = fit.cooler_setting orelse return "This model has no Sushi Cooler engine to turn off.";
-        return if (eql(u8, own, key)) null else "This setting turns Sushi Cooler off for another architecture.";
-    }
     if (eql(u8, key, "kv_quant")) return if (special) "This model keeps no KV cache to quantize." else null;
     if (eql(u8, key, "mtp")) {
         if (!fit.serves_mtp) return "This model serves without a speculative head.";
@@ -1022,7 +996,6 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         if (max > 0 and v == .integer and v.integer > max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, max) };
         for (lim.unset) |other| if (stateOf(existing, edits, other) != null) return .{ .key = e.key, .why = lim.why };
     }
-    if (loopWithoutCooler(fit, existing, edits)) |r| return r;
     if (bothBudgetsSet(existing, edits)) |r| return r;
     if (chunkMinAboveMax(existing, edits, buf)) |r| return r;
     if (chunkMinAboveCeiling(fit, existing, edits, buf)) |r| return r;
@@ -1031,27 +1004,6 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
     if (flagAboveWindow(fit, existing, edits, buf)) |r| return r;
     if (ctxAboveKvTokens(existing, edits, buf)) |r| return r;
     return ctxAboveWindow(fit, existing, edits, buf);
-}
-
-/// A save that leaves looped reasoning on with this arch's Sushi Cooler off, judged on the merged post-edit state: `loop:
-/// true` with the Cooler setting false, or a loop knob the save sets while `loop` is not false. Turning both off, or both
-/// on, is allowed; a save that touches neither the Cooler setting nor a loop key judges nothing.
-fn loopWithoutCooler(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit) ?Refusal {
-    const cs = fit.cooler_setting orelse return null;
-    var touches_cooler = false;
-    var loop_edit: ?[]const u8 = null;
-    for (edits) |e| {
-        if (std.mem.eql(u8, e.key, cs)) touches_cooler = true;
-        if (loop_edit == null and isLoopKey(e.key) and e.value != null) loop_edit = e.key;
-    }
-    if (!touches_cooler and loop_edit == null) return null;
-    const cv = stateOf(existing, edits, cs) orelse return null;
-    if (cv != .bool or cv.bool) return null;
-    const lv = stateOf(existing, edits, "loop");
-    const loop_on = if (lv) |l| l == .bool and l.bool else false;
-    const loop_off = if (lv) |l| l == .bool and !l.bool else false;
-    if (loop_off or (!loop_on and loop_edit == null)) return null;
-    return .{ .key = loop_edit orelse cs, .why = "Looped reasoning requires Sushi Cooler." };
 }
 
 /// A save that leaves both `memory_budget_gb` and `ssd_budget_gb` set on the same model.
@@ -2403,47 +2355,22 @@ test "a removed key in a model section gets one warning naming it, and the rest 
     try t.expectEqual(@as(?u32, 4096), s.lookup("/m/a").ctx_size);
 }
 
-test "model_settings: ds41_cooler is a bool, anything else is unset, and the page offers it only where the arch has the engine" {
+test "model_settings: legacy cooler-toggle keys load cleanly as removed/ignored while preserving sibling settings" {
     const t = std.testing;
     var s = try parse(t.allocator,
-        \\{"/m/a": {"ds41_cooler": true}, "/m/b": {"ds41_cooler": false}, "/m/c": {"ds41_cooler": "off"}, "/m/d": {"qwen_cooler": false}}
+        \\{"/m/a": {"ds41_cooler": false, "ctx_size": 32768}, "/m/b": {"qwen_cooler": false, "mtp": false}, "/m/c": {"ds41_cooler": true, "qwen_cooler": "off"}}
     );
     defer s.deinit();
-    try t.expectEqual(@as(?bool, true), s.lookup("/m/a").ds41_cooler);
-    try t.expectEqual(@as(?bool, false), s.lookup("/m/b").ds41_cooler);
-    try t.expectEqual(@as(?bool, null), s.lookup("/m/c").ds41_cooler);
-    try t.expectEqual(@as(?bool, false), s.lookup("/m/d").qwen_cooler);
-    try t.expectEqual(@as(?bool, null), s.lookup("/m/d").ds41_cooler);
-    try t.expect(!(Override{ .ds41_cooler = false }).isEmpty());
-    try t.expect(!(Override{ .qwen_cooler = false }).isEmpty());
-    try t.expect(findKey(&model_keys, "ds41_cooler").?.kind == .bool);
-    try t.expect(findKey(&model_keys, "qwen_cooler").?.kind == .bool);
-    const ds: Fit = .{ .arch = "deepseek_v41", .streams_experts = true, .has_vision = true, .cooler_setting = "ds41_cooler" };
-    const qwen: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .cooler_setting = "qwen_cooler" };
-    const glm: Fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false };
-    try t.expect(applies("ds41_cooler", ds) and !applies("qwen_cooler", ds));
-    try t.expect(applies("qwen_cooler", qwen) and !applies("ds41_cooler", qwen));
-    try t.expect(!applies("ds41_cooler", glm) and !applies("qwen_cooler", glm));
-    try t.expectEqualStrings("This setting turns Sushi Cooler off for another architecture.", unavailable("ds41_cooler", qwen).?);
-    try t.expectEqualStrings("This model has no Sushi Cooler engine to turn off.", unavailable("qwen_cooler", glm).?);
-    try t.expect(limit("ds41_cooler", ds).isEmpty());
-}
-
-test "model_settings: Sushi Cooler is on unless the flag, else the model's ds41_cooler, turns it off" {
-    const t = std.testing;
-    const dflt = CoolerChoice.resolve(false, null);
-    try t.expect(dflt.on);
-    try t.expectEqual(setting_source.Source.default, dflt.source);
-    try t.expect(CoolerChoice.resolve(false, true).on);
-    const off = CoolerChoice.resolve(false, false);
-    try t.expect(!off.on);
-    try t.expectEqual(setting_source.Source.model_settings, off.source);
-    const flagged = CoolerChoice.resolve(true, true);
-    try t.expect(!flagged.on);
-    try t.expectEqual(setting_source.Source.flag, flagged.source);
-    const opt = .{ .flag = "--ds41-mlx-engine", .setting = "ds41_cooler" };
-    try t.expectEqualStrings("--ds41-mlx-engine", flagged.sourceName(opt));
-    try t.expectEqualStrings("model-settings.json ds41_cooler", off.sourceName(opt));
+    try t.expectEqual(@as(?u32, 32768), s.lookup("/m/a").ctx_size);
+    try t.expectEqual(@as(?bool, false), s.lookup("/m/b").mtp);
+    try t.expect(s.lookup("/m/c").isEmpty());
+    try t.expect(findKey(&model_keys, "ds41_cooler") == null);
+    try t.expect(findKey(&model_keys, "qwen_cooler") == null);
+    try t.expect(removedWhy("ds41_cooler") != null);
+    try t.expect(removedWhy("qwen_cooler") != null);
+    var line_buf: [256]u8 = undefined;
+    try t.expect(removedLine(&line_buf, "/m/a", "ds41_cooler") != null);
+    try t.expect(removedLine(&line_buf, "/m/b", "qwen_cooler") != null);
 }
 
 test "model_settings: prefill_chunk_max and prefill_chunk_min are one of 512, 1024, 2048, 4096, 8192 and 16384 rows on every model, and a save never leaves the min above the max" {
@@ -2813,42 +2740,12 @@ test "model_settings: loop keys round-trip, validate bounds, reject invalid valu
     // Fit gating: requires both supports_loop and loop_available.
     const unsupported: Fit = .{ .arch = "other", .streams_experts = false, .has_vision = false };
     const no_baked: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = false };
-    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true, .cooler_setting = "qwen_cooler" };
+    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true };
     for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |k| {
         try t.expect(!applies(k, unsupported));
         try t.expect(!applies(k, no_baked));
         try t.expect(applies(k, ready));
     }
-
-    // Contradictory Cooler-off + loop edits are refused (both single-request and against existing file state),
-    // while standalone Cooler-off and clearing loop keys remain allowed.
-    var why_buf: [192]u8 = undefined;
-    const both_bad = [_]Edit{
-        .{ .key = "qwen_cooler", .value = .{ .bool = false } },
-        .{ .key = "loop", .value = .{ .bool = true } },
-    };
-    const r_both = refuseEdits(ready, null, &both_bad, &why_buf) orelse return error.TestExpectedRefusal;
-    try t.expectEqualStrings("loop", r_both.key);
-    try t.expect(std.mem.indexOf(u8, r_both.why, "Sushi Cooler") != null);
-
-    var existing_off = try parse(t.allocator, "{\"qwen_cooler\": false}");
-    defer existing_off.deinit();
-    const existing_map = existing_off.parsed.?.value.object;
-    const set_depth = [_]Edit{.{ .key = "loop_depth", .value = .{ .integer = 3 } }};
-    const r_existing = refuseEdits(ready, existing_map, &set_depth, &why_buf) orelse return error.TestExpectedRefusal;
-    try t.expectEqualStrings("loop_depth", r_existing.key);
-
-    const only_cooler_off = [_]Edit{.{ .key = "qwen_cooler", .value = .{ .bool = false } }};
-    try t.expect(refuseEdits(ready, null, &only_cooler_off, &why_buf) == null);
-
-    const clear_loop = [_]Edit{.{ .key = "loop", .value = null }};
-    try t.expect(refuseEdits(ready, existing_map, &clear_loop, &why_buf) == null);
-
-    const reenable_both = [_]Edit{
-        .{ .key = "qwen_cooler", .value = null },
-        .{ .key = "loop", .value = .{ .bool = true } },
-    };
-    try t.expect(refuseEdits(ready, existing_map, &reenable_both, &why_buf) == null);
 }
 
 test "M-09: model_settings load and writeSectionsLocked handle empty or relative paths safely without writing .tmp to CWD" {
@@ -2865,46 +2762,6 @@ test "M-09: model_settings load and writeSectionsLocked handle empty or relative
     var tmp_name_buf: [64]u8 = undefined;
     const cwd_tmp = try std.fmt.bufPrint(&tmp_name_buf, ".tmp{d}", .{std.c.getpid()});
     try expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(t.io, cwd_tmp, .{}));
-}
-
-test "model_settings: Cooler and loop edits are judged on the merged post-edit state, symmetrically" {
-    const t = std.testing;
-    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const obj = struct {
-        fn of(a: std.mem.Allocator, body: []const u8) std.json.ObjectMap {
-            return (std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch unreachable).object;
-        }
-    }.of;
-    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true, .cooler_setting = "qwen_cooler" };
-    var buf: [192]u8 = undefined;
-
-    // Turning both off at once is allowed, over a file that has both on or loop on.
-    const both_off = [_]Edit{ .{ .key = "qwen_cooler", .value = .{ .bool = false } }, .{ .key = "loop", .value = .{ .bool = false } } };
-    try t.expect(refuseEdits(ready, null, &both_off, &buf) == null);
-    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":true}"), &both_off, &buf) == null);
-    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":true,\"loop_depth\":3}"), &both_off, &buf) == null);
-
-    // Turning both on at once over a file with the Cooler off is allowed.
-    const both_on = [_]Edit{ .{ .key = "qwen_cooler", .value = .{ .bool = true } }, .{ .key = "loop", .value = .{ .bool = true } } };
-    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false}"), &both_on, &buf) == null);
-
-    // Turning the Cooler off while the file keeps loop on is refused, naming the Cooler setting.
-    const cooler_off = [_]Edit{.{ .key = "qwen_cooler", .value = .{ .bool = false } }};
-    const kept = refuseEdits(ready, obj(arena, "{\"loop\":true}"), &cooler_off, &buf) orelse return error.TestExpectedRefusal;
-    try t.expectEqualStrings("qwen_cooler", kept.key);
-    try t.expectEqualStrings("Looped reasoning requires Sushi Cooler.", kept.why);
-    // ... but allowed with loop off or unset in the file.
-    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":false,\"loop_depth\":3}"), &cooler_off, &buf) == null);
-    try t.expect(refuseEdits(ready, obj(arena, "{\"loop_depth\":3}"), &cooler_off, &buf) == null);
-
-    // A loop knob set while loop is off stays allowed with the Cooler off; loop on is refused.
-    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false,\"loop\":false}"), &.{.{ .key = "loop_depth", .value = .{ .integer = 2 } }}, &buf) == null);
-    const loop_on = refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false}"), &.{.{ .key = "loop", .value = .{ .bool = true } }}, &buf) orelse return error.TestExpectedRefusal;
-    try t.expectEqualStrings("loop", loop_on.key);
-    // An unrelated edit does not judge a contradictory file it does not touch.
-    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false,\"loop\":true}"), &.{.{ .key = "max_tokens", .value = .{ .integer = 8 } }}, &buf) == null);
 }
 
 test "model_settings: max_tokens is bounded by the window the saved yarn_factor leaves" {

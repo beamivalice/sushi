@@ -1,0 +1,28 @@
+//! Thin linking executable root for `sushi` under `-Dunits=true`.
+//!
+//! `host.o`, `cooler.o`, `exl3.o`, and each selected architecture `.o` (`qwen4.o`, `dsv41.o`,
+//! `step5.o`) compile in parallel as independent objects. This tiny root wires
+//! per-build `-Darchs` registration (`sushi_arch_register_all`), `engine_digest`, and
+//! `metallib_resolve`, then hands `argc`/`argv`/`envp` to `sushi_host_main`.
+pub const sushi_unit = .link;
+
+const std = @import("std");
+const build_options = @import("build_options");
+const version_options = @import("version_options");
+
+// Keep frame-pointer unwinding active under `-Dstrip=true` (aarch64-macos ABI preserves x29).
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = true,
+};
+
+comptime {
+    @import("engine_digest_root.zig").exportRoot(@This(), version_options.git_sha);
+    @import("arch/units_link.zig").exportFor(build_options.archs);
+}
+
+extern fn sushi_host_main(argc: c_int, argv: [*]const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) callconv(.c) u8;
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const argv = init.args.vector;
+    return sushi_host_main(@intCast(argv.len), argv.ptr, init.environ.block.slice.ptr);
+}
