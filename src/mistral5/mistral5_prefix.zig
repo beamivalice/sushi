@@ -176,7 +176,10 @@ pub fn stateDigest(r: State, h: *Hash, s: api.Stream) !void {
             try feed(h, view, s);
         }
     }
-    if (r.mtp_enabled) try feed(h, r.hidden, s);
+    if (r.mtp_enabled) {
+        h.update(&.{@intFromBool(r.hidden.ctx != null)});
+        if (r.hidden.ctx != null) try feed(h, r.hidden, s);
+    }
 }
 
 test "mistral5 head cache trails the target by one token across prefix boundaries" {
@@ -186,4 +189,15 @@ test "mistral5 head cache trails the target by one token across prefix boundarie
     try std.testing.expectEqual(0, committed(1, 12, 12));
     try std.testing.expectEqual(4, committed(5, 12, 12));
     try std.testing.expectEqual(5, committed(5, 11, 12));
+}
+
+test "mistral5 prefix digest tags absent MTP history after plain decode" {
+    var r: model.Request = .{ .mtp_enabled = true, .plain_keep_hidden = false };
+    r.cache.spec = .{ .gdp_count = 0, .dsa_count = 0 };
+    r.cache.pos = 1;
+    var actual = Hash.init(.{});
+    try stateDigest(&r, &actual, api.stream());
+    var expected = Hash.init(.{});
+    expected.update(&.{ 1, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try std.testing.expectEqualSlices(u8, &expected.finalResult(), &actual.finalResult());
 }

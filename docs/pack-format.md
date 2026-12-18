@@ -611,7 +611,10 @@ Each `layers.{i}.experts` or `mtp_layers.0.experts` shard ends with U32
 the start of the shard payload. For height H and latent width L, each expert
 has U8 `w1.weight[H,L/2]` and `w2.weight[L,H/2]`. A zero height becomes a
 neutral 32-row block in memory. Both projections use 16-byte units for
-resident weight offsets.
+resident weight offsets. In SIMD decode and small groups, each lane loads
+one aligned `uint4` per row for a 32-weight block. A SIMD group handles
+two rows. At L = 1536, each half of the group takes the last 16 W1 blocks
+of one row. This requires no extra padding in the pack.
 
 For a projection with R rows and C blocks of 32 columns, U8
 `weight_scale.mode[1]` selects the inline UE8M0 decoder.

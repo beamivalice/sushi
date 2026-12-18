@@ -154,60 +154,85 @@ const grouped_source =
 ++ "\n" ++ projection_body;
 
 const projection_body =
-    \\uint lane=thread_index_in_simdgroup,tile=(width==1 && FUSE_ACT?8:16)*threadgroup_position_in_grid.x;
+    \\uint lane=thread_index_in_simdgroup,tile=(width==1 && FUSE_ACT?4:8)*threadgroup_position_in_grid.x;
     \\uint N=FUSE_ACT?expert_h[e]:uint(L),K=FUSE_ACT?uint(L):expert_h[e],blocks=K/32;
     \\if(tile>=N) return;
-    \\uint col=tile+4*simdgroup_index_in_threadgroup;
+    \\uint col=tile+2*simdgroup_index_in_threadgroup;
     \\size_t bank=size_t(offs16[e])*16;
     \\M5Meta meta=M5_META;
-    \\uint row=min(col+lane/8,N-1),padding=meta.mode==2?row*((4-blocks%4)%4):0;
-    \\uint origin=blocks && meta.mode==2?row_base[meta.roff+row]:0;
-    \\float4 sum[width]={};
-    \\// A dead expert executes one masked iteration and writes zero for W2.
-    \\uint b=0;
-    \\#pragma clang loop unroll_count(2)
-    \\do{
-    \\    uint live=min(8u,blocks-b);
-    \\    uint4 words=0;
-    \\    if(lane<live*4){
-    \\        #pragma unroll
-    \\        for(uint c=0;c<4;c++){
-    \\            size_t p=bank+size_t(min(col+c,N-1))*(K/2)+b*16;
-    \\            words[c]=reinterpret_cast<const device uint*>(w+p)[lane];
-    \\        }
-    \\    }
-    \\    // One exponent per lane covers four rows of eight blocks, including FoR padding.
-    \\    uint exp8=lane%8<live?M5_SCALE(row,b+lane%8):0;
-    \\    // Keep only one slot's activation vectors live across all four rows.
+    \\float2 sum[width]={};
+    \\#pragma clang loop unroll(disable)
+    \\for(uint b=lane;b<(FUSE_ACT && L==1536?32u:blocks);b+=32){
+    \\    uint4 words[2];
+    \\    float sw[2];
     \\    #pragma unroll
-    \\    for(uint s=0;s<width;s++) if(s<ns){
-    \\        size_t off=FUSE_ACT?size_t(slots[s]/uint(TOPK))*K:size_t(slots[s])*uint(PITCH);
-    \\        const device float4 *act=reinterpret_cast<const device float4*>(x+off);
-    \\        uint i4=b*8+lane*2;
-    \\        float4 a=lane<live*4?act[i4]:float4(0);
-    \\        float4 b4=lane<live*4?act[i4+1]:float4(0);
+    \\    for(uint c=0;c<2;c++){
+    \\        uint row=min(col+c,N-1);
+    \\        words[c]=reinterpret_cast<const device uint4*>(w+bank)[row*blocks+b];
+    \\        uint padding=meta.mode==2?row*((4-blocks%4)%4):0;
+    \\        uint origin=meta.mode==2?row_base[meta.roff+row]:0;
+    \\        sw[c]=m5_scale(M5_SCALE(row,b));
+    \\    }
+    \\    #pragma clang loop unroll(disable)
+    \\    for(uint j=0;j<4;j++){
+    \\        float4 lo[2],hi[2];
     \\        #pragma unroll
-    \\        for(uint c=0;c<4;c++){
-    \\            float sw=m5_scale(uchar(simd_shuffle(exp8,ushort(c*8+lane/4))));
-    \\            uint v=words[c];
-    \\            float4 lo,hi;
+    \\        for(uint c=0;c<2;c++){
+    \\            uint v=words[c].x;
+    \\            words[c]=words[c].yzwx;
     \\            #pragma unroll
     \\            for(uint i=0;i<4;i++){
-    \\                lo[i]=m5_fp4[(v>>(4*i))&15];
-    \\                hi[i]=m5_fp4[(v>>(16+4*i))&15];
+    \\                lo[c][i]=m5_fp4[(v>>(4*i))&15];
+    \\                hi[c][i]=m5_fp4[(v>>(16+4*i))&15];
     \\            }
-    \\            sum[s][c]=fma(dot(lo,a)+dot(hi,b4),sw,sum[s][c]);
+    \\        }
+    \\        #pragma unroll
+    \\        for(uint s=0;s<width;s++) if(s<ns){
+    \\            size_t off=FUSE_ACT?size_t(slots[s]/uint(TOPK))*K:size_t(slots[s])*uint(PITCH);
+    \\            const device float4 *act=reinterpret_cast<const device float4*>(x+off)+8*b+2*j;
+    \\            float4 a=act[0],d=act[1];
+    \\            #pragma unroll
+    \\            for(uint c=0;c<2;c++)
+    \\                sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
     \\        }
     \\    }
-    \\    b+=8;
-    \\}while(b<blocks);
+    \\}
+    \\// W1 has 16 blocks left per row at L=1536. Each half SIMD handles one row.
+    \\if(FUSE_ACT && L==1536){
+    \\    float partial[width]={};
+    \\    uint b=32+lane%16;
+    \\    uint row=min(col+lane/16,N-1);
+    \\    uint4 words=reinterpret_cast<const device uint4*>(w+bank)[row*blocks+b];
+    \\    uint padding=0; // 48 blocks need no FoR padding.
+    \\    uint origin=meta.mode==2?row_base[meta.roff+row]:0;
+    \\    float sw=m5_scale(M5_SCALE(row,b));
+    \\    #pragma clang loop unroll(disable)
+    \\    for(uint j=0;j<4;j++){
+    \\        float4 lo,hi;
+    \\        uint v=words.x;
+    \\        words=words.yzwx;
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++){
+    \\            lo[i]=m5_fp4[(v>>(4*i))&15];
+    \\            hi[i]=m5_fp4[(v>>(16+4*i))&15];
+    \\        }
+    \\        #pragma unroll
+    \\        for(uint s=0;s<width;s++) if(s<ns){
+    \\            size_t off=size_t(slots[s]/uint(TOPK))*K;
+    \\            const device float4 *act=reinterpret_cast<const device float4*>(x+off)+8*b+2*j;
+    \\            partial[s]=fma(dot(lo,act[0])+dot(hi,act[1]),sw,partial[s]);
+    \\        }
+    \\    }
+    \\    #pragma unroll
+    \\    for(uint s=0;s<width;s++) if(s<ns) sum[s]+=lane<16?float2(partial[s],0):float2(0,partial[s]);
+    \\}
     \\#pragma unroll
     \\for(uint s=0;s<width;s++) if(s<ns){
-    \\    float4 y=simd_sum(sum[s]);
+    \\    float2 y=simd_sum(sum[s]);
     \\    size_t dst=size_t(slots[s])*(FUSE_ACT?uint(PITCH):N);
     \\    if(lane==0){
     \\        #pragma unroll
-    \\        for(uint c=0;c<4;c++) if(col+c<N)
+    \\        for(uint c=0;c<2;c++) if(col+c<N)
     \\            out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
     \\    }
     \\}
@@ -401,7 +426,7 @@ pub const smat_source =
     \\M5Meta meta=M5_META;
     \\uint scale_row=tile+lane;
     \\uint padding=meta.mode==2?scale_row*((4-blocks%4)%4):0;
-    \\uint origin=meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
+    \\uint origin=blocks && meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
     \\for(uint k=0;k<blocks;k++){
     \\    float sw=m5_scale(M5_SCALE(tile+lane,k));
     \\    simdgroup_matrix<half,8,8> left[4];
@@ -561,7 +586,7 @@ const Plan = struct {
     fn config(p: Plan, up: bool, nax: bool) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
         const threads: c_int = if (p.routes != null) 256 else if (up and p.groups == null) 64 else 128;
-        const tile: c_int = if (nax) 64 else @divExact(threads, 8);
+        const tile: c_int = if (nax) 64 else if (p.routes != null) 32 else @divExact(threads, 16);
         const y = if (p.routes) |r| api.getShape(r[1])[0] else p.rows;
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
@@ -911,22 +936,42 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
         .ws1 = scales,
         .ws2 = scales,
     };
+    // Only the window count enters the sorted grid. Reuse the two-row shape.
+    const sorted = Plan{ .bank = bank, .ids = ids, .l = 96, .topk = 1, .rows = 2, .limit = 16, .routes = .{ ids, ids } };
+    try std.testing.expectEqual([3]c_int{ 3 * 256, 2, 1 }, (try sorted.config(false, false)).grid);
+    try std.testing.expectEqual([3]c_int{ 2 * 256, 2, 1 }, (try sorted.config(false, true)).grid);
     const y = try forwardRagged(x, ids, weights, bank, 16);
     defer api.free(y);
     for (try api.data(f32, y), 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i < 96) 0 else 0.5), v);
+
+    // Only the first and last tail blocks contribute, on opposite rows.
+    var tail_bank = bank;
+    var tail_w: [32 * 768]u8 = @splat(0);
+    tail_w[32 * 16] = 0x02;
+    tail_w[768 + 47 * 16 + 15] = 0x40;
+    tail_bank.w1_data = try api.newData(&tail_w, &.{tail_w.len}, .uint8);
+    defer api.free(tail_bank.w1_data);
+    tail_bank.ws1.raw = try api.newData(&@as([32 * 48]u8, @splat(127)), &.{32 * 48}, .uint8);
+    defer api.free(tail_bank.ws1.raw);
+    const ones = try api.newData(&@as([1536]f32, @splat(1)), &.{ 1, 1536 }, .float32);
+    defer api.free(ones);
+    const decode_plan = Plan{ .bank = tail_bank, .ids = ids, .l = 1536, .topk = 1, .rows = 1, .limit = 16 };
+    const h = try decode_plan.project(ones, true);
+    defer api.free(h);
+    try std.testing.expectEqualSlices(f32, &.{ activate(1), activate(2) }, (try api.data(f32, h))[0..2]);
 }
 
-test "mistral5 ragged decode tiles eight W1 rows and sixteen W2 rows" {
+test "mistral5 ragged decode tiles four W1 rows and eight W2 rows" {
     var p = Plan{ .bank = undefined, .ids = undefined, .l = 768, .topk = 10, .rows = 10, .limit = 16 };
     p.bank.max_h = 4096;
     for ([_]bool{ true, false }) |up| {
         const cfg = try p.config(up, false);
         try std.testing.expectEqual([3]c_int{ if (up) 64 else 128, 1, 1 }, cfg.group);
-        try std.testing.expectEqual([3]c_int{ if (up) 512 * 64 else 48 * 128, 10, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ if (up) 1024 * 64 else 96 * 128, 10, 1 }, cfg.grid);
     }
 }
 
-test "mistral5 ragged decode maps four rows and eight nibbles per lane through K and row tails" {
+test "mistral5 ragged decode maps two rows and one uint4 per lane through K and row tails" {
     const n = 19;
     const max_k = 7168;
     var gen = std.Random.DefaultPrng.init(122);
@@ -949,30 +994,28 @@ test "mistral5 ragged decode maps four rows and eight nibbles per lane through K
                 const j = if (mode == 2) idx + idx / blocks * ((4 - blocks % 4) % 4) else idx;
                 if (mode == 0) data[idx] = 118 + code else data[j / 4] |= code << @intCast(2 * (j % 4));
             }
-            for (0..(n + 3) / 4) |sg| {
-                var sums: [4][32]f32 = @splat(@splat(0));
+            for (0..(n + 1) / 2) |sg| {
                 rng.bytes(w[0 .. k / 2]);
-                var b: usize = 0;
-                while (b < blocks) : (b += 8) {
-                    const live: usize = @min(8, blocks - b);
-                    var exp: [32]u8 = @splat(0);
-                    for (&exp, 0..) |*v, lane| {
-                        const row = @min(4 * sg + lane / 8, n - 1);
-                        if (lane % 8 < live) v.* = s.read(row, row * blocks + b + lane % 8);
-                    }
-                    for (0..live * 4) |lane| {
-                        const word = std.mem.readInt(u32, w[b * 16 + lane * 4 ..][0..4], .little);
-                        var partial: f32 = 0;
-                        for (0..8) |i| partial = @mulAdd(f32, decode((word >> @intCast(4 * i)) & 15), x[b * 32 + lane * 8 + i], partial);
-                        for (&sums, 0..) |*acc, c| acc[lane] = @mulAdd(f32, partial, scale(exp[c * 8 + lane / 4]), acc[lane]);
-                    }
-                }
-                for (&sums, 0..) |*acc, c| {
-                    const row = 4 * sg + c;
+                for (0..2) |c| {
+                    const row = 2 * sg + c;
                     if (row >= n) break;
+                    var lanes: [32]f32 = @splat(0);
+                    for (0..blocks) |b| {
+                        const tail = k == 1536 and b >= 32;
+                        const lane = if (tail) 16 * c + b - 32 else b % 32;
+                        const sw = scale(s.read(row, row * blocks + b));
+                        var sum: f32 = if (tail) 0 else lanes[lane];
+                        for (0..4) |j| {
+                            const word = std.mem.readInt(u32, w[b * 16 + j * 4 ..][0..4], .little);
+                            var partial: f32 = 0;
+                            for (0..8) |i| partial = @mulAdd(f32, decode((word >> @intCast(4 * i)) & 15), x[b * 32 + j * 8 + i], partial);
+                            sum = @mulAdd(f32, partial, sw, sum);
+                        }
+                        if (tail) lanes[lane] += sum else lanes[lane] = sum;
+                    }
                     for (raw[0..blocks], 0..) |*v, j| v.* = s.read(row, row * blocks + j);
                     const ref = simdDot(x[0..k], w[0 .. k / 2], raw[0..blocks]);
-                    try std.testing.expectApproxEqAbs(ref, reduceLanes(acc), 1e-5);
+                    try std.testing.expectApproxEqAbs(ref, reduceLanes(&lanes), 1e-5);
                 }
             }
         }

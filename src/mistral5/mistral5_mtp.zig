@@ -133,9 +133,13 @@ fn normPair(e: Arr, h: Arr, we: Arr, wh: Arr, d: c_int, eps: f32) !Arr {
     return core.handle(out);
 }
 
+pub fn prime(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr) !Arr {
+    return predict(m, req, pos, embedding, hidden, true);
+}
+
 /// When `shortcut_moe_pre_norm` is present (Nano), the routed branch reads the pre-attention projection;
 /// otherwise (Flash) both branches read post-attention `ffn_norm(residual)` per `mtp.py`.
-pub fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr) !Arr {
+fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr, comptime prime_only: bool) !Arr {
     const w = &m.weights.mtp.?;
     const head_cfg = m.config.mtp.?;
     var o: Ops = .{ .s = m.s };
@@ -147,8 +151,12 @@ pub fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr
     else
         try o.concat(&.{ try o.rms(embedding, w.norm_e, eps), try o.rms(hidden, w.norm_h, eps) }, 1);
     const x = try fwd.linear(&o, joined, w.linear);
+    // Start the projection while the CPU encodes attention, experts and selection.
+    if (!prime_only) try api.asyncEval(&.{x});
     const attn_in = try o.rms(x, w.attention_norm, eps);
     const attn = try fwd.attention(&o, req, m.config.num_dsa_blocks, pos, attn_in, w.attention, head_cfg.dsa);
+    // Priming consumes only the index and KV writes. The handover uses target hidden.
+    if (prime_only) return api.none;
     const residual = try o.binary(.add, x, attn);
     const shared = try o.rms(residual, w.ffn_norm, eps);
     const routed = if (w.moe.shortcut_moe_pre_norm) |pre| try o.rms(x, pre, eps) else shared;
@@ -167,7 +175,7 @@ const Session = struct {
     fn step(self: *Session, id: u32, row: []f32, i: usize) !Pick {
         const emb = try self.m.embed(&.{id});
         defer api.free(emb);
-        const h = try predict(self.m, self.req, self.pos, emb, self.hidden);
+        const h = try predict(self.m, self.req, self.pos, emb, self.hidden, false);
         api.free(self.hidden);
         self.hidden = h;
         self.pos += 1;

@@ -59,10 +59,10 @@ fn restoreRow(comptime rank: usize, dst: Arr, seq: Arr, checkpoint: usize) !void
     defer api.free(row);
     const view = try api.reshape(row, shape);
     defer api.free(view);
-    // Verification normally reads back its decision before rollback. Never stall an
-    // in-flight pass or write planned scratch from the host.
+    // Keep small settled rows on the host. Queue bulk GDP copies with priming
+    // so rollback doesn't block the inference thread on memory bandwidth.
     const core = api.core_mod;
-    if (!core.planActive() and api.isAvailable(dst) and api.isAvailable(view)) {
+    if (bytes(dst) <= 64 * 1024 and !core.planActive() and api.isAvailable(dst) and api.isAvailable(view)) {
         const src = try core.hostRead(core.of(view));
         const out = try core.hostBytes(core.of(dst));
         if (src.len != out.len) return error.TensorShape;
@@ -376,7 +376,7 @@ pub const Model = struct {
         }
         const h = try fwd.forward(self, r, emb);
         defer api.free(h);
-        try self.updateHistory(r, emb, h, ids.len, rest, mtp.predict);
+        try self.updateHistory(r, emb, h, ids.len, rest, mtp.prime);
         try r.cache.advance(ids.len);
         const take = if (mode == .all) ids.len else 1;
         const selected = try rows(h, ids.len - take, ids.len);
@@ -389,7 +389,7 @@ pub const Model = struct {
 
     pub fn finishVerify(self: *Model, r: *Request, accepted: usize) !void {
         const v = if (r.verify) |*p| p else return error.Mistral5VerifyNotOpen;
-        if (v.recorded) return self.finishRecorded(r, accepted, mtp.predict);
+        if (v.recorded) return self.finishRecorded(r, accepted, mtp.prime);
         _ = try v.commitPos(accepted);
         if (accepted + 1 == v.n) return r.dropVerify();
         const ids = v.ids;
@@ -414,6 +414,11 @@ pub const Model = struct {
     }
 };
 
+fn primeRest(ctx: *const trunk.ForwardCtx) usize {
+    // A captured prefix can become the end of a later prompt.
+    return if (ctx.holds_point) 0 else ctx.prefill_rest;
+}
+
 pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     const m = try of(xfm);
     const r = m.request(ctx);
@@ -425,7 +430,6 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     const flat = try api.astype(ids, .uint32);
     defer api.free(flat);
-    try api.eval(flat);
     const tokens = try api.hostResult(u32, flat, m.config.vocab_size);
     if (ctx.cache.end_tokens > 0) try r.reserve(@min(r.limit, ctx.cache.end_tokens));
     const vision: ?media.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
@@ -435,7 +439,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
         .total_rows = @intCast(@min(tokens.len, std.math.maxInt(u16))),
     });
     defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-    const out = try m.forwardChunk(r, tokens, vision, if (ctx.skip_lm_head) .hidden else .last, ctx.prefill_rest);
+    const out = try m.forwardChunk(r, tokens, vision, if (ctx.skip_lm_head) .hidden else .last, primeRest(ctx));
     ctx.cache.step = r.cache.pos;
     if (vision != null) {
         ctx.vision_splice_offset += std.mem.count(u32, tokens, &.{vision_mod.image_id});
@@ -674,7 +678,18 @@ test "mistral5 deferred prime matches eager pairs and handover across verify wid
     try std.testing.expectEqualSlices(u8, &@as([9]u8, @splat(0)), (try api.data(u8, slot.kv))[1..10]);
     try std.testing.expectEqualSlices(u8, tokens[9..], (try api.data(u8, slot.kv))[10..13]);
     try std.testing.expectEqualSlices(u8, states[9..12], (try api.data(u8, slot.index))[10..13]);
-    try m.updateHistory(&r, e, h, 12, 512, recordPairs);
+    var ctx: trunk.ForwardCtx = undefined;
+    ctx.prefill_rest = prime_tail_max;
+    ctx.holds_point = true;
+    try m.updateHistory(&r, e, h, 12, primeRest(&ctx), recordPairs);
+    r.cache.pos = 14;
+    var cp = try @import("mistral5_prefix.zig").captureRequest(std.testing.allocator, &r, r.cache.pos, api.stream());
+    defer cp.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, &tokens, (try api.data(u8, cp.layers[0].conv_state))[1..]);
+    try std.testing.expectEqualSlices(u8, states[1..12], (try api.data(u8, cp.layers[0].ssm_state))[2..]);
+    r.cache.pos = 2;
+    ctx.holds_point = false;
+    try m.updateHistory(&r, e, h, 12, primeRest(&ctx), recordPairs);
     try std.testing.expectEqualSlices(u8, &@as([12]u8, @splat(0)), (try api.data(u8, slot.index))[1..13]);
     try std.testing.expectEqual(states[12], (try api.data(u8, r.hidden))[0]);
     try r.beginVerify(&.{1});
@@ -691,4 +706,26 @@ test "mistral5 deferred prime matches eager pairs and handover across verify wid
     try m.updateHistory(&r, e, h, 1, 0, recordPairs);
     try std.testing.expectEqual(states[1], (try api.data(u8, r.hidden))[0]);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0 }, (try api.data(u8, slot.kv))[1..3]);
+}
+
+test "mistral5 recorded verify queues large settled rollback rows on GPU" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const ch = comptime @import("mistral5_gdp.zig").Geometry.init(40).channels;
+    const hist = try api.zeros(&.{ 3, ch }, .float32);
+    defer api.free(hist);
+    const seq = try api.zeros(&.{ 2, 3, ch }, .float32);
+    defer api.free(seq);
+    try api.synchronize(api.stream());
+    const data = try api.core_mod.hostBytes(api.core_mod.of(seq));
+    std.mem.bytesAsSlice(f32, data)[6 * ch - 1] = 2;
+    const before = api.core_mod.stats().dispatches;
+    try restoreRow(2, hist, seq, 1);
+    try std.testing.expectEqual(before + 1, api.core_mod.stats().dispatches);
+    try std.testing.expectEqual(@as(f32, 2), (try api.data(f32, hist))[3 * ch - 1]);
 }

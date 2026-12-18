@@ -154,7 +154,24 @@ const LayerCache = struct {
     misses_total: u64 = 0,
     evictions_total: u64 = 0,
 
+    spec_host: [512]i32 = @splat(-1),
+    spec_map: Arr = api.none,
+    spec_offset: usize,
+    spec_ready: usize = 0,
+    pinned: bool = false,
+
+    fn refreshSpec(self: *LayerCache) void {
+        const host = self.spec_host[0..self.cache.expert_to_slot.len];
+        _ = cache_mod.refreshSpecMap(self.cache.expert_to_slot, self.cache.ready, host);
+        self.spec_ready = std.mem.countScalar(bool, self.cache.ready, true);
+        // Pre-clamp misses once per fill. Only the host mirror needs the negative sentinel.
+        const fallback = std.mem.findScalar(bool, self.cache.ready, true) orelse return;
+        const gpu = std.mem.bytesAsSlice(u32, self.slab.bytes()[self.spec_offset..][0 .. host.len * 4]);
+        for (gpu, host) |*dst, slot| dst.* = if (slot < 0) @intCast(fallback) else @intCast(slot);
+    }
+
     fn deinitViews(self: *LayerCache) void {
+        api.free(self.spec_map);
         switch (self.bank) {
             .dense => |*b| b.deinit(),
             .ragged => |*b| b.deinit(),
@@ -296,6 +313,9 @@ pub const StreamEngine = struct {
     slots_per_layer: u16,
     cache_bytes: u64,
     cache_bias: f32 = 0,
+    route_spec: bool = true,
+    spec_hits: u64 = 0,
+    spec_redos: u64 = 0,
     fds: []std.c.fd_t,
     io_pool: expert_io.IoPool,
     layers: []LayerCache,
@@ -611,7 +631,7 @@ pub const StreamEngine = struct {
             var count: usize = 0;
             for (0..self.num_experts) |i| {
                 const e: u16 = if (ranked) |order| order[order.len - 1 - i] else @intCast(i);
-                if (self.layout == .ragged and self.ragged_spans[li * self.num_experts + e].h == 0) continue;
+                if (lc.slots < self.num_experts and self.layout == .ragged and self.ragged_spans[li * self.num_experts + e].h == 0) continue;
                 ids[count] = e;
                 count += 1;
                 if (count == lc.slots) break;
@@ -651,6 +671,30 @@ pub const StreamEngine = struct {
         a.destroy(self);
     }
 
+    /// Preserve ranked residents and fill empty slots. A partial pin rejects out-of-set routes.
+    pub fn pinLayer(self: *StreamEngine, moe_idx: usize) !void {
+        if (moe_idx >= self.layers.len) return error.InvalidGeometry;
+        const lc = &self.layers[moe_idx];
+        if (lc.pinned) return;
+        if (lc.spec_ready < lc.slots) {
+            try api.synchronize(api.stream());
+            var ids: [512]u16 = undefined;
+            var n = lc.cache.collectReady(&ids).len;
+            for (0..self.num_experts) |e| {
+                if (n == lc.slots) break;
+                if (lc.cache.expert_to_slot[e] >= 0) continue;
+                ids[n] = @intCast(e);
+                n += 1;
+            }
+            _ = try self.resolveAndFillWave(moe_idx, ids[0..n], true);
+        }
+        lc.pinned = true;
+    }
+
+    pub fn unpinLayer(self: *StreamEngine, moe_idx: usize) void {
+        if (moe_idx < self.layers.len) self.layers[moe_idx].pinned = false;
+    }
+
     pub fn beginForward(self: *StreamEngine) void {
         self.fwd_start_ns = timeline.nowNs();
         self.fwd_routes = 0;
@@ -682,6 +726,35 @@ pub const StreamEngine = struct {
         };
     }
 
+    fn recordSpecHit(self: *StreamEngine, lc: *LayerCache, count: usize) void {
+        lc.hits_total += count;
+        self.fwd_routes += count;
+        self.fwd_hits += count;
+        self.total_routes += count;
+        self.total_hits += count;
+        self.total_waves += 1;
+        self.spec_hits += 1;
+    }
+
+    fn confirmSpec(self: *StreamEngine, lc: *LayerCache, ids: []const u32) bool {
+        // Validate the entire route before touching LRU. A redo resolves it exactly once.
+        for (ids) |e| {
+            if (e >= self.num_experts) return false;
+            const slot = lc.cache.expert_to_slot[e];
+            if (slot < 0 or !cache_mod.specPickHeld(&lc.spec_host, @intCast(e), @intCast(slot))) return false;
+        }
+        var seen: [512]bool = @splat(false);
+        var count: usize = 0;
+        for (ids) |e| {
+            if (seen[e]) continue;
+            seen[e] = true;
+            lc.cache.touchHit(@intCast(lc.spec_host[e]));
+            count += 1;
+        }
+        self.recordSpecHit(lc, count);
+        return true;
+    }
+
     /// Evaluates one streamed MoE layer's routed latent path (`router -> LRU fill -> expert GEMMs -> mixNorm`).
     /// Exact numerical parity with resident `mistral5_moe.routedLatent` across decode and prefill.
     pub fn routedLatent(
@@ -704,6 +777,7 @@ pub const StreamEngine = struct {
         const topk_i: c_int = @intCast(topk);
         const total_pairs = t * topk;
 
+        if (!std.mem.eql(c_int, api.getShape(logits), &.{ l_dims[0], self.num_experts })) return error.TensorShape;
         const lc = &self.layers[moe_idx];
         // Only shift selection keys. The router still weights picks from the original logits.
         const routes = if (self.cache_bias > 0) blk: {
@@ -719,10 +793,37 @@ pub const StreamEngine = struct {
         defer api.free(routes[0]);
         defer api.free(routes[1]);
 
-        // Synchronize stream up to router output so host can inspect IDs and previous forward's
-        // GPU reads of `self.layers[moe_idx].slab` are guaranteed complete.
-        try api.eval(routes[0]);
-        const host_ids = try api.data(u32, routes[0]);
+        const dense_use_nax = self.layout == .dense and mxfp4_nax.isAvailable(t) and
+            (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
+
+        const full = lc.spec_ready == self.num_experts;
+        const speculate = self.route_spec and self.cache_bias == 0 and lc.spec_ready >= topk and (full or t <= 7);
+        const host_ids = if (speculate) blk: {
+            // Separate the router writer from the speculative readers so only the former must retire on a hit.
+            if (!full) try api.asyncEval(&routes);
+            const local = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(lc.spec_map), api.core_mod.of(routes[0]), 0));
+            defer api.free(local);
+            const out = try self.singleWave(lc, latent, local, routes[1], norm, eps, opts.clamp_scale, dense_use_nax);
+            if (full) {
+                // Without readback count routed pairs, since distinct picks are unknown.
+                self.recordSpecHit(lc, total_pairs);
+                return out;
+            }
+            errdefer api.free(out);
+            try api.asyncEval(&.{out});
+            try api.engine.waitWritten(routes[0]);
+            const ids = try api.data(u32, routes[0]);
+            if (ids.len != total_pairs) return error.TensorShape;
+            if (self.confirmSpec(lc, ids)) return out;
+            // Even a clamped miss read a real slot. Retire all readers before any SSD overwrite.
+            try api.eval(out);
+            api.free(out);
+            if (!lc.pinned) self.spec_redos += 1;
+            break :blk ids;
+        } else blk: {
+            try api.eval(routes[0]);
+            break :blk try api.data(u32, routes[0]);
+        };
         if (host_ids.len != total_pairs) return error.TensorShape;
 
         var cached_mask: [512]bool = @splat(false);
@@ -738,11 +839,9 @@ pub const StreamEngine = struct {
         );
         const unique = unique_buf[0..unique_count];
 
-        const dense_use_nax = self.layout == .dense and mxfp4_nax.isAvailable(t) and
-            (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
-
         var hits: usize = 0;
         while (hits < unique_count and cached_mask[unique[hits]]) hits += 1;
+        if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
         // A full hit slab leaves no safe destination until its readers retire.
         const split = hits > 0 and hits < @min(unique_count, lc.slots);
         if (!split and unique_count <= lc.slots and lc.slots >= topk) {
@@ -759,20 +858,7 @@ pub const StreamEngine = struct {
             const remapped = try api.newData(remapped_host.ptr, &.{ @intCast(t), topk_i }, .uint32);
             defer api.free(remapped);
 
-            const values = switch (lc.bank) {
-                .ragged => |b| try lossless.forwardRagged(latent, remapped, routes[1], b.bank, opts.clamp_scale),
-                .dense => |b| if (dense_use_nax)
-                    try mxfp4_nax.forwardRoutedNax(latent, remapped, routes[1], b.w1, b.w1_scale, b.w2, b.w2_scale, opts.clamp_scale)
-                else blk: {
-                    const x = try api.astype(latent, .float32);
-                    defer api.free(x);
-                    const hidden = try moe_mod.project(x, b.w1, b.w1_scale, remapped, @intCast(lc.slots), topk_i, opts.clamp_scale, true);
-                    defer api.free(hidden);
-                    break :blk try moe_mod.project(hidden, b.w2, b.w2_scale, remapped, @intCast(lc.slots), topk_i, opts.clamp_scale, false);
-                },
-            };
-            defer api.free(values);
-            return moe_mod.mixNorm(values, routes[1], norm, eps, latent_dim, if (self.layout == .ragged or dense_use_nax) 0 else topk_i);
+            return self.singleWave(lc, latent, remapped, routes[1], norm, eps, opts.clamp_scale, dense_use_nax);
         }
 
         // Multi-wave path: partition unique experts into waves of <= lc.slots (hits first in wave 0).
@@ -855,6 +941,25 @@ pub const StreamEngine = struct {
         const pairs = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(stacked), api.core_mod.of(inv_idx), 0));
         defer api.free(pairs);
         return moe_mod.mixNorm(pairs, routes[1], norm, eps, latent_dim, topk_i);
+    }
+
+    fn singleWave(self: *const StreamEngine, lc: *const LayerCache, latent: Arr, remapped: Arr, weights: Arr, norm: Arr, eps: f32, clamp_scale: f32, dense_use_nax: bool) !Arr {
+        const topk_i = api.getShape(remapped)[1];
+        const latent_dim: c_int = @intCast(self.latent_dim);
+        const values = switch (lc.bank) {
+            .ragged => |b| try lossless.forwardRagged(latent, remapped, weights, b.bank, clamp_scale),
+            .dense => |b| if (dense_use_nax)
+                try mxfp4_nax.forwardRoutedNax(latent, remapped, weights, b.w1, b.w1_scale, b.w2, b.w2_scale, clamp_scale)
+            else blk: {
+                const x = try api.astype(latent, .float32);
+                defer api.free(x);
+                const hidden = try moe_mod.project(x, b.w1, b.w1_scale, remapped, @intCast(lc.slots), topk_i, clamp_scale, true);
+                defer api.free(hidden);
+                break :blk try moe_mod.project(hidden, b.w2, b.w2_scale, remapped, @intCast(lc.slots), topk_i, clamp_scale, false);
+            },
+        };
+        defer api.free(values);
+        return moe_mod.mixNorm(values, weights, norm, eps, latent_dim, if (self.layout == .ragged or dense_use_nax) 0 else topk_i);
     }
 
     fn runWave(
@@ -972,6 +1077,7 @@ pub const StreamEngine = struct {
             miss_buf[n_miss] = .{ .expert = b.expert, .slot = b.slot.? };
             n_miss += 1;
         }
+        defer lc.refreshSpec();
         errdefer lc.cache.invalidateUnready();
         const t0 = timeline.nowNs();
         const bytes = try self.fillMisses(moe_idx, miss_buf[0..n_miss]);
@@ -1206,7 +1312,8 @@ fn initLayerCache(
         const off_ws1 = alignUp(off_w1 + s_u * slot_w1, slab_align);
         const off_w2 = alignUp(off_ws1 + s_u * slot_ws1, slab_align);
         const off_ws2 = alignUp(off_w2 + s_u * slot_w2, slab_align);
-        const total = alignUp(off_ws2 + s_u * slot_ws2, page_align);
+        const spec_offset = alignUp(off_ws2 + s_u * slot_ws2, slab_align);
+        const total = alignUp(spec_offset + @as(usize, num_experts) * 4, page_align);
 
         const slab = try api.allocExternalSlab(total);
         errdefer api.freeExternalSlab(slab);
@@ -1233,6 +1340,8 @@ fn initLayerCache(
         return .{
             .cache = cache,
             .slots = slots,
+            .spec_offset = spec_offset,
+            .spec_map = try api.wrapExternalSlab(slab, spec_offset, &.{num_experts}, .uint32),
             .slab = slab,
             .bank = .{ .dense = b },
             .max_h = max_h,
@@ -1255,7 +1364,8 @@ fn initLayerCache(
     const off_esc_off = alignUp(off_row_off + s_u * 4, slab_align);
     const off_dummy_u32 = alignUp(off_esc_off + (s_u + 1) * 4, slab_align);
     const off_dummy_u8 = alignUp(off_dummy_u32 + 4, slab_align);
-    const total = alignUp(off_dummy_u8 + 16, page_align);
+    const spec_offset = alignUp(off_dummy_u8 + 16, slab_align);
+    const total = alignUp(spec_offset + @as(usize, num_experts) * 4, page_align);
 
     const slab = try api.allocExternalSlab(total);
     errdefer api.freeExternalSlab(slab);
@@ -1327,6 +1437,8 @@ fn initLayerCache(
     return .{
         .cache = cache,
         .slots = slots,
+        .spec_offset = spec_offset,
+        .spec_map = try api.wrapExternalSlab(slab, spec_offset, &.{num_experts}, .uint32),
         .slab = slab,
         .bank = .{ .ragged = rb },
         .max_h = max_h,
@@ -1688,12 +1800,19 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
     const res_bank = moe_mod.Bank{ .dense = .{ .w1 = res_w1, .w1_scale = res_ws1, .w2 = res_w2, .w2_scale = res_ws2 } };
 
     const c = synthConfig(E, top_k, L, H, false);
-    for ([_]u16{ 4, 2 }) |cache_slots| {
+    for ([_]u16{ 4, 2, E }) |cache_slots| {
         const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots);
         defer engine.deinit();
 
         for (0..cache_slots) |e| try std.testing.expect(engine.layers[0].cache.expert_to_slot[e] >= 0);
 
+        if (cache_slots == E) {
+            engine.layers[0].cache.reset();
+            engine.layers[0].refreshSpec();
+            try engine.pinLayer(0);
+            try std.testing.expectEqual(E, engine.layers[0].spec_ready);
+            try std.testing.expect(engine.layers[0].pinned);
+        }
         const cases = [_]struct { t: usize, forced: ?[]const usize }{
             .{ .t = 1, .forced = &.{ 0, 1, 2, 3 } },
             .{ .t = 1, .forced = &.{ 0, 3, 7, 11 } },
@@ -1709,9 +1828,25 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
             defer api.free(inp.bias);
             defer api.free(inp.norm);
 
+            if (cache_slots == top_k and ci == 1) {
+                try engine.pinLayer(0);
+                try std.testing.expectError(error.PinnedLayerMiss, engine.routedLatent(0, inp.latent, inp.logits, inp.bias, inp.norm, 1e-5, opts));
+                engine.unpinLayer(0);
+                try std.testing.expectEqual(0, engine.stats().evictions);
+            }
             const misses_before = engine.stats().misses;
             engine.beginForward();
-            const got = try engine.routedLatent(0, inp.latent, inp.logits, inp.bias, inp.norm, 1e-5, opts);
+            const got = blk: {
+                var rec = @import("../tensor/plan/plan_api.zig").Recorder.begin(allocator);
+                defer rec.deinit();
+                const check_reads = ci == 0 and cache_slots >= top_k;
+                if (check_reads) try api.core_mod.beginRecording(.real, &rec);
+                defer if (check_reads) api.core_mod.endRecording() catch {};
+                const out = try engine.routedLatent(0, inp.latent, inp.logits, inp.bias, inp.norm, 1e-5, opts);
+                errdefer api.free(out);
+                if (check_reads) try std.testing.expectEqual(@as(u32, if (cache_slots == E) 0 else 1), api.core_mod.recordingReadbacks().all);
+                break :blk out;
+            };
             defer api.free(got);
             const ref = try moe_mod.routedLatent(inp.latent, inp.logits, inp.bias, res_bank, inp.norm, 1e-5, opts);
             defer api.free(ref);
@@ -1719,6 +1854,10 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
             engine.finishForward();
 
             try std.testing.expect(diff < 1e-4);
+            if (cache_slots == top_k and ci <= 2) {
+                try std.testing.expectEqual(@as(u64, if (ci == 2) 2 else 1), engine.spec_hits);
+                try std.testing.expectEqual(@as(u64, if (ci == 0) 0 else 1), engine.spec_redos);
+            }
             if (cache_slots == 4 and ci == 1) {
                 try std.testing.expectEqual(@as(u64, 2), engine.fwd_hits);
                 try std.testing.expectEqual(@as(u64, 3), engine.total_waves);
@@ -1726,6 +1865,15 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
             if (cache_slots == 4 and (ci == 0 or ci == 2)) {
                 try std.testing.expectEqual(misses_before, engine.stats().misses);
             }
+        }
+        if (cache_slots == E) {
+            try std.testing.expectEqual(cases.len, engine.spec_hits);
+            try std.testing.expectEqual(0, engine.spec_redos);
+            try std.testing.expectEqual(0, engine.stats().fill_bytes);
+            try std.testing.expectEqual(0, engine.stats().evictions);
+            engine.unpinLayer(0);
+            try std.testing.expect(!engine.layers[0].pinned);
+            continue;
         }
         if (cache_slots == top_k) {
             const inp = try synthInputs(allocator, rng, 1, L, E, null);

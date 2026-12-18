@@ -33,6 +33,17 @@ pub fn linear(o: *Ops, x: Arr, w: W.DenseLin) !Arr {
     });
 }
 
+fn canFuseRotate(x: Arr, w: W.DenseLin) bool {
+    if (w.mode != .fast6_g1) return false;
+    const dims = api.getShape(x);
+    return dims.len >= 2 and dims[0] <= 8 and @rem(dims[dims.len - 1], 128) == 0;
+}
+
+fn linearMaybeRotated(o: *Ops, x: Arr, w: W.DenseLin, rotated: bool) !Arr {
+    if (rotated and w.mode == .fast6_g1) return o.own(try fast6.linearRotated(o.s, x, w.weight, w.scales));
+    return linear(o, x, w);
+}
+
 fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Arr {
     var weights: [n]Arr = undefined;
     var scales: [n]Arr = undefined;
@@ -76,14 +87,21 @@ const Block = struct {
         return .{ .logits = logits, .weight = weight, .eps = self.c.norm_eps };
     }
 
-    fn input(self: *Block, shortcut: ?wide.Read) !Arr {
+    fn mixRotates(self: *const Block) bool {
+        return switch (self.w.attention) {
+            .gdp => |w| if (w.in_proj) |p| canFuseRotate(self.streams, p) else false,
+            .dsa => false,
+        };
+    }
+
+    fn input(self: *Block, shortcut: ?wide.Read, rot_first: bool) !Arr {
         const first = self.reader(self.w.attention_connection.read_logit, self.w.attention_norm);
-        return self.o.own(try wide.read(self.streams, first, shortcut));
+        return self.o.own(try wide.readRotated(self.streams, first, shortcut, rot_first, false));
     }
 
     fn readShortcut(self: *Block) !Arr {
         const w = self.w.ffn.moe;
-        const pair = try self.input(self.reader(w.shortcut_read_logit.?, w.shortcut_moe_pre_norm.?));
+        const pair = try self.input(self.reader(w.shortcut_read_logit.?, w.shortcut_moe_pre_norm.?), self.mixRotates());
         const shape = api.getShape(pair);
         const flat = try self.o.reshape(pair, &.{ 2 * shape[1], shape[2] });
         self.mixer = try self.o.slice(flat, 0, 0, shape[1]);
@@ -95,28 +113,33 @@ const Block = struct {
     }
 
     fn mix(self: *Block) !void {
-        const x = self.mixer orelse try self.input(null);
+        const rot = self.mixRotates();
+        const x = self.mixer orelse try self.input(null, rot);
         const y = switch (self.w.attention) {
-            .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c),
+            .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot),
             .dsa => |w| try attention(self.o, self.r, self.slot, self.r.cache.pos, x, w, self.c.dsa),
         };
         try self.write(self.w.attention_connection, y, null);
     }
 
-    fn ffnInput(self: *Block) !Arr {
+    fn ffnInput(self: *Block, rot: bool) !Arr {
         const read = self.reader(self.w.ffn_connection.?.read_logit, self.w.ffn_norm.?);
-        return self.o.own(try wide.read(self.streams, read, null));
+        return self.o.own(try wide.readRotated(self.streams, read, null, rot, false));
     }
 
     fn dense(self: *Block) !void {
         const w = self.w.ffn.dense;
-        const up = try linear(self.o, try self.ffnInput(), w.w1);
-        const act = try self.o.own(try mlp.activateScaled(up, self.c.clamp_scale));
-        try self.write(self.w.ffn_connection.?, try linear(self.o, act, w.w2), null);
+        const rot1 = canFuseRotate(self.streams, w.w1);
+        const up = try linearMaybeRotated(self.o, try self.ffnInput(rot1), w.w1, rot1);
+        const rot2 = canFuseRotate(up, w.w2);
+        const act = try self.o.own(try mlp.activateScaledRotated(up, self.c.clamp_scale, rot2));
+        try self.write(self.w.ffn_connection.?, try linearMaybeRotated(self.o, act, w.w2, rot2), null);
     }
 
     fn moe(self: *Block, shortcut: Arr) !void {
-        const y = try experts(self.o, self.w.ffn.moe, try self.ffnInput(), shortcut, self.c, self.stream);
+        const w = self.w.ffn.moe;
+        const rot_shared = canFuseRotate(self.streams, w.shared_experts.w1);
+        const y = try expertsRotated(self.o, w, try self.ffnInput(rot_shared), shortcut, self.c, self.stream, rot_shared);
         try self.write(self.w.ffn_connection.?, y.routed, y.shared);
     }
 };
@@ -141,7 +164,7 @@ pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
     return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
 }
 
-fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config) !Arr {
+fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
     const gdp = @import("mistral5_gdp.zig");
     const cache = &req.cache.gdpSlice()[slot];
     const params: gdp.Params = .{
@@ -157,7 +180,7 @@ fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *
         v.gdp_count = @max(v.gdp_count, @as(u16, @intCast(slot + 1)));
     }
     const y = try o.own(if (w.in_proj) |proj| blk: {
-        const packed_in = try linear(o, x, proj);
+        const packed_in = try linearMaybeRotated(o, x, proj, rotated);
         if (req.verify) |*v| break :blk try trace.applyPackedTrace(cache, packed_in, params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
         break :blk try gdp.applyPacked(cache, packed_in, params, opts);
     } else blk: {
@@ -195,6 +218,10 @@ pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
 const moe_mod = @import("mistral5_moe.zig");
 
 pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine) !moe_mod.Result {
+    return expertsRotated(o, w, shared, shortcut, c, stream, false);
+}
+
+pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
     const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
     const latent = try linear(o, shortcut, w.routed_expert_down_proj);
     const route_opts: moe_mod.RouteOpts = .{
@@ -203,13 +230,22 @@ pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const c
         .top_k = c.moe.top_k,
         .clamp_scale = c.clamp_scale,
     };
+    const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
     const y = try o.own(switch (w.bank) {
         .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
-        .dense, .ragged => try moe_mod.routedLatent(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts),
+        .dense, .ragged => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
     });
-    const up = try linear(o, shared, w.shared_experts.w1);
-    const act = try o.own(try mlp.activateScaled(up, c.clamp_scale));
-    return .{ .routed = try linear(o, y, w.routed_expert_up_proj), .shared = try linear(o, act, w.shared_experts.w2) };
+    const up = try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
+    const rot_w2 = canFuseRotate(up, w.shared_experts.w2);
+    const act = try self_act(o, up, c.clamp_scale, rot_w2);
+    return .{
+        .routed = try linearMaybeRotated(o, y, w.routed_expert_up_proj, rot_up),
+        .shared = try linearMaybeRotated(o, act, w.shared_experts.w2, rot_w2),
+    };
+}
+
+fn self_act(o: *Ops, up: Arr, clamp_scale: f32, rot: bool) !Arr {
+    return o.own(try mlp.activateScaledRotated(up, clamp_scale, rot));
 }
 
 test "mistral5 shortcut precedes mixer write and shared expert sees updated streams" {

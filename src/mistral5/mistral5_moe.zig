@@ -145,6 +145,8 @@ pub const mix_source =
     \\const device bfloat4* scale=reinterpret_cast<const device bfloat4*>(norm);
     \\device bfloat4* dst=reinterpret_cast<device bfloat4*>(out);
     \\threadgroup float partial[8];
+    \\// Preserve the scalar RMS reduction order. Reuse its barrier to transpose for H128.
+    \\threadgroup bfloat4 ordered[512];
     \\bfloat4 v[2];
     \\uint base=sg*8+(lane%8)+(lane/8)*64;
     \\float ss=0;
@@ -160,6 +162,7 @@ pub const mix_source =
     \\        }
     \\    }
     \\    v[i]=bfloat4(sum);
+    \\    if (ROTATE && c<d) ordered[c]=v[i];
     \\    // Restore scalar columns in stride-256 order before the SIMD reduction.
     \\    #pragma unroll
     \\    for(uint j=0;j<4;j++){
@@ -174,8 +177,12 @@ pub const mix_source =
     \\float inv=precise::rsqrt(total/float(D)+eps[0]);
     \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<2;i++) {
-    \\    uint c=base+i*256;
-    \\    if(c<d) dst[t*d+c]=bfloat4(float4(bfloat4(float4(v[i])*inv))*float4(scale[c]));
+    \\    uint c=(ROTATE ? sg*32+lane : base)+i*256;
+    \\    if(c<d) {
+    \\        bfloat4 mixed=ROTATE ? ordered[c] : v[i];
+    \\        bfloat4 raw=bfloat4(float4(bfloat4(float4(mixed)*inv))*float4(scale[c]));
+    \\        dst[t*d+c]=ROTATE ? rotate_bf16(raw,c*4,lane) : raw;
+    \\    }
     \\}
 ;
 pub const specs: []const mlp.custom.KernelSpec = &.{
@@ -190,7 +197,8 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
         .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
         .{ .name = "UP", .kind = .fc_bool },
     } },
-    .{ .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16), input("eps", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
+    .{ .header = mlp.rotation_header, .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16), input("eps", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
+        .{ .name = "ROTATE", .kind = .fc_bool },
         .{ .name = "D", .kind = .fc_int },
         .{ .name = "TOPK", .kind = .fc_int },
     } },
@@ -248,18 +256,28 @@ pub fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_s
 }
 
 pub fn mixNorm(values: A, weights: A, norm: A, eps: f32, latent_dim: c_int, topk: c_int) !A {
+    return mixNormRotated(values, weights, norm, eps, latent_dim, topk, false);
+}
+
+pub fn mixNormRotated(values: A, weights: A, norm: A, eps: f32, latent_dim: c_int, topk: c_int, rotate: bool) !A {
+    if (rotate and (latent_dim <= 0 or latent_dim > max_latent_dim or @rem(latent_dim, 128) != 0)) return error.TensorShape;
     if (api.getShape(values)[1] != latent_dim) return error.TensorShape;
     const t = api.getShape(weights)[0];
     const epsilon = try api.newData(&eps, &.{1}, .float32);
     defer api.free(epsilon);
     var cfg: api.KernelConfig = .{ .grid = .{ 256, t, 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(&.{ t, latent_dim }, .bfloat16);
+    try cfg.addTemplate("ROTATE", .{ .boolean = rotate });
     try cfg.addTemplate("D", .{ .int = latent_dim });
     try cfg.addTemplate("TOPK", .{ .int = topk });
     return api.launch1(try mlp.kernel(specs[2]), &.{ values, weights, norm, epsilon }, &cfg);
 }
 
 pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts) !A {
+    return routedLatentRotated(latent, logits, bias, bank, norm, eps, opts, false);
+}
+
+pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
     const l_dims = api.getShape(latent);
     if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] <= 0 or l_dims[1] > max_latent_dim or @rem(l_dims[1], 32) != 0 or api.dtype(latent) != .bfloat16)
         return error.TensorShape;
@@ -293,7 +311,7 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
         break :blk try project(hidden, bank.dense.w2, bank.dense.w2_scale, ids, n_exp, topk, opts.clamp_scale, false);
     };
     defer api.free(values);
-    return mixNorm(values, routes[1], norm, eps, latent_dim, if (use_nax) 0 else topk);
+    return mixNormRotated(values, routes[1], norm, eps, latent_dim, if (use_nax) 0 else topk, rotate);
 }
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
@@ -627,4 +645,30 @@ test "mistral5 Flash mix norm includes the partial second vector pass in RMS" {
     defer api.free(out);
     for (try api.data(u16, out), 0..) |bits, i|
         try std.testing.expectEqual(@as(u16, if (i < 1024) 0x3f00 else 0x3f80), bits);
+}
+
+test "mistral5 mix H128 matches standalone Fast8 on Nano and Flash" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    inline for (.{ 768, 1536 }) |d| {
+        var data: [2 * d]f32 = undefined;
+        for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
+        const f = try api.newData(&data, &.{ 2, d }, .float32);
+        defer api.free(f);
+        const weights = try api.newData(&[_]f32{ 0.25, 0.75 }, &.{ 1, 2 }, .float32);
+        defer api.free(weights);
+        const norm = try api.newData(&@as([d]u16, @splat(0x3fa0)), &.{d}, .bfloat16);
+        defer api.free(norm);
+        for ([_]c_int{ 0, 2 }) |k| {
+            const plain = try mixNorm(f, weights, norm, 1e-5, d, k);
+            defer api.free(plain);
+            const fused = try mixNormRotated(f, weights, norm, 1e-5, d, k, true);
+            defer api.free(fused);
+            try mlp.expectRotation(plain, fused);
+        }
+    }
 }

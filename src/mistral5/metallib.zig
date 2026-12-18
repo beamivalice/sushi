@@ -132,7 +132,7 @@ test "mistral5 metallib catalog resolves all 41 Nano and Flash kernel specs" {
             .name = "sushi_mistral5_wide_read",
             .ins = &.{ .{ .name = "streams", .dtype = .float32 }, .{ .name = "logits", .dtype = .float32 }, .{ .name = "weight", .dtype = .bfloat16 }, .{ .name = "logits2", .dtype = .float32 }, .{ .name = "weight2", .dtype = .bfloat16 } },
             .outs = &.{.bfloat16},
-            .targs = &.{ .{ .name = "D", .value = .{ .int = 5632 } }, .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "EPS2", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "DUAL", .value = .{ .boolean = true } } },
+            .targs = &.{ .{ .name = "ROTATE0", .value = .{ .boolean = true } }, .{ .name = "ROTATE1", .value = .{ .boolean = true } }, .{ .name = "D", .value = .{ .int = 5632 } }, .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "EPS2", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } }, .{ .name = "DUAL", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_mistral5_gdp_conv",
@@ -234,7 +234,7 @@ test "mistral5 metallib catalog resolves all 41 Nano and Flash kernel specs" {
             .name = "sushi_m5_relu2",
             .ins = &.{.{ .name = "x", .dtype = .bfloat16 }},
             .outs = &.{.bfloat16},
-            .targs = &.{.{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } }},
+            .targs = &.{ .{ .name = "ROTATE", .value = .{ .boolean = true } }, .{ .name = "CLAMP", .value = .{ .int = @bitCast(@as(f32, 16.0)) } } },
         },
         .{
             .name = "sushi_m5_gate_logits",
@@ -264,7 +264,7 @@ test "mistral5 metallib catalog resolves all 41 Nano and Flash kernel specs" {
             .name = "sushi_m5_mix_norm",
             .ins = &.{ .{ .name = "values", .dtype = .float32 }, .{ .name = "weights", .dtype = .float32 }, .{ .name = "norm", .dtype = .bfloat16 }, .{ .name = "eps", .dtype = .float32 } },
             .outs = &.{.bfloat16},
-            .targs = &.{ .{ .name = "D", .value = .{ .int = 1536 } }, .{ .name = "TOPK", .value = .{ .int = 10 } } },
+            .targs = &.{ .{ .name = "ROTATE", .value = .{ .boolean = true } }, .{ .name = "D", .value = .{ .int = 1536 } }, .{ .name = "TOPK", .value = .{ .int = 10 } } },
         },
         .{
             .name = "sushi_m5_lm_head",

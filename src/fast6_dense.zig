@@ -803,6 +803,10 @@ pub const G1_QUANT_HEADER: [:0]const u8 =
     \\  }
     \\  return x * 0.08838834764831845f;
     \\}
+    \\static inline float4 fast6_g1_rotate(float4 x, uint col, ushort l) {
+    \\  return fwht128_f32(x * float4(sm64_sign_f32(col), sm64_sign_f32(col + 1),
+    \\                              sm64_sign_f32(col + 2), sm64_sign_f32(col + 3)), l);
+    \\}
 ;
 
 pub const G1_DEQUANT_HEADER: [:0]const u8 = G1_QUANT_HEADER ++ "\n" ++ G1_HEADER;
@@ -846,12 +850,7 @@ pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
     \\  for (int g = int(sg); g < G; g += 8) {
     \\    const int col = g * 128 + int(l) * 4;
     \\    const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\    const float4 v = float4(
-    \\        float(xv[0]) * sm64_sign_f32(uint(col + 0)),
-    \\        float(xv[1]) * sm64_sign_f32(uint(col + 1)),
-    \\        float(xv[2]) * sm64_sign_f32(uint(col + 2)),
-    \\        float(xv[3]) * sm64_sign_f32(uint(col + 3)));
-    \\    const float4 rot = fwht128_f32(v, l);
+    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), col, l);
     \\    rot_buf[count++] = rot;
     \\    const float4 ab = abs(rot);
     \\    local_max = max(local_max, max(max(ab.x, ab.y), max(ab.z, ab.w)));
@@ -877,12 +876,7 @@ pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
     \\  for (int g = int(sg); g < G; g += 8) {
     \\    const int col = g * 128 + int(l) * 4;
     \\    const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\    const float4 v = float4(
-    \\        float(xv[0]) * sm64_sign_f32(uint(col + 0)),
-    \\        float(xv[1]) * sm64_sign_f32(uint(col + 1)),
-    \\        float(xv[2]) * sm64_sign_f32(uint(col + 2)),
-    \\        float(xv[3]) * sm64_sign_f32(uint(col + 3)));
-    \\    const float4 rot = fwht128_f32(v, l);
+    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), col, l);
     \\    const float4 ab = abs(rot);
     \\    local_max = max(local_max, max(max(ab.x, ab.y), max(ab.z, ab.w)));
     \\  }
@@ -897,16 +891,57 @@ pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
     \\  for (int g = int(sg); g < G; g += 8) {
     \\    const int col = g * 128 + int(l) * 4;
     \\    const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\    const float4 v = float4(
-    \\        float(xv[0]) * sm64_sign_f32(uint(col + 0)),
-    \\        float(xv[1]) * sm64_sign_f32(uint(col + 1)),
-    \\        float(xv[2]) * sm64_sign_f32(uint(col + 2)),
-    \\        float(xv[3]) * sm64_sign_f32(uint(col + 3)));
-    \\    const float4 rot = fwht128_f32(v, l);
+    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), col, l);
     \\    const char4 q = (scale > 0.0f) ? char4(clamp(rint(rot * inv_s), -127.0f, 127.0f)) : char4(0);
     \\    *(device char4*)(xq_ptr + col) = q;
     \\  }
     \\  if (tid == 0u) xs[out_row] = scale;
+    \\}
+;
+
+pub const G1_SG8X8_W6A16_SOURCE: [:0]const u8 =
+    \\const int M = x_shape[0], K = x_shape[1], N = w_shape[0], stride = w_shape[1];
+    \\const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    \\const uint row = (lane & 16) / 4 + (lane & 6) / 2;
+    \\const uint col = (lane & 8) / 2 + (lane & 1) * 2;
+    \\const uint n = threadgroup_position_in_grid.x * 8 + row;
+    \\const device uint* wp = (const device uint*)w + int64_t(n) * stride;
+    \\const device ushort* meta = (const device ushort*)(wp + K / 128 * 24);
+    \\constexpr int splits = 12;
+    \\const uint sub = (sg % 2) * 4 + col / 2;
+    \\auto next = fast6_g1_load16(wp + sg / 2 * 24, meta[sg / 2], sub);
+    \\simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\for (uint k = sg * 64; k < uint(K); k += splits * 64) {
+    \\  const int g = k / 128;
+    \\  const auto cur = next;
+    \\  const int ahead = g + splits / 2;
+    \\  if (k + splits * 64 < uint(K)) next = fast6_g1_load16(wp + ahead * 24, meta[ahead], sub);
+    \\  bfloat4 q[4];
+    \\  fast6_g1_decode16(cur, FAST6_G1_BOOK_BF16, sub, q[0], q[1], q[2], q[3]);
+    \\
+    \\  // W * X^T: pair q[i] with q[i+8] so each X lane reads eight contiguous values.
+    \\  const device bfloat* xp = x + k + row * 8;
+    \\  const uint4 a = *(const device uint4*)(xp + int64_t(min(int(col), M - 1)) * K);
+    \\  const uint4 b = *(const device uint4*)(xp + int64_t(min(int(col + 1), M - 1)) * K);
+    \\  #pragma clang loop unroll(full)
+    \\  for (short i = 0; i < 8; i++) {
+    \\    simdgroup_bfloat8x8 weights, acts;
+    \\    weights.thread_elements()[0] = q[i / 4][i % 4];
+    \\    weights.thread_elements()[1] = q[i / 4 + 2][i % 4];
+    \\    acts.thread_elements()[0] = as_type<bfloat2>(a[i / 2])[i % 2];
+    \\    acts.thread_elements()[1] = as_type<bfloat2>(b[i / 2])[i % 2];
+    \\    simdgroup_multiply_accumulate(acc, weights, acts, acc);
+    \\  }
+    \\}
+    \\threadgroup float2 partial[32 * splits];
+    \\partial[sg * 32 + lane] = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0) {
+    \\  float2 sum = 0;
+    \\  for (short j = 0; j < splits; j++) sum += partial[j * 32 + lane];
+    \\  for (short i = 0; i < 2; i++) {
+    \\    if (col + i < M) y[int64_t(col + i) * N + n] = bfloat(sum[i] * sc[n]);
+    \\  }
     \\}
 ;
 
@@ -1348,7 +1383,14 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .source = if (custom.is_codegen) G1_QUANT_A8_SOURCE else "",
         .inputs = &.{ activation, m_size, .{ .name = "RPAD_size", .ty = .{ .fixed = .int32 }, .scalar = true } },
         .outputs = &.{ .{ .name = "xq", .ty = .{ .fixed = .int8 } }, .{ .name = "xs", .ty = .{ .fixed = .float32 } } },
-        .params = &.{act},
+        .params = &.{ act, .{ .name = "ROTATED", .kind = .fc_int, .ints = &.{ 0, 1 }, .default_int = 0 } },
+    },
+    .{
+        .name = "sushi_fast6_g1_sg8x8_w6a16",
+        .header = if (custom.is_codegen) fast6_g1_tables.MSL_SG8X8_HEADER else "",
+        .source = if (custom.is_codegen) G1_SG8X8_W6A16_SOURCE else "",
+        .inputs = &.{ .{ .name = "x", .ty = .{ .fixed = .bfloat16 } }, weight, row_scale },
+        .outputs = &.{.{ .name = "y", .ty = .{ .fixed = .bfloat16 } }},
     },
     .{
         .name = "sushi_fast6_g1_gemv_w6a16_splitk",
@@ -1468,6 +1510,7 @@ var dequant_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var score_shortlist_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var g1_quant_a8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g1_sg8x8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_w6a8_fallback_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1578,6 +1621,10 @@ const g1_regnax_max_rows = 64;
 /// Fused `H128` rotation + per-row `A_G1` INT8 quantization (`1` FP32 scale per row, 0 inner-K folds).
 /// Accepts `[M, K]` or `[B, M, K]` in `bfloat16`/`float16`/`float32`, `K % 128 == 0`.
 pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array) !QuantizedActivation {
+    return quantizeG1(s, x, false);
+}
+
+fn quantizeG1(s: mlx.mlx_stream, x: mlx.mlx_array, rotated: bool) !QuantizedActivation {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt)) return error.UnsupportedDtype;
@@ -1611,6 +1658,7 @@ pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array) !QuantizedActivation 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
 
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROTATED", @intFromBool(rotated)));
     const mk = try makeKernel(&g1_quant_a8_kernel, "sushi_fast6_g1_quant_a8", &.{ "x", "M_size", "RPAD_size" }, &.{ "xq", "xs" }, G1_QUANT_A8_SOURCE, G1_QUANT_HEADER);
     var outs = [_]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
     try applyKernel(mk, cfg, &.{ x3, m_arr, rpad_arr }, &outs, s);
@@ -1631,22 +1679,32 @@ fn gemvG1W6A16(
     const scc = try ensureContiguous(s, sc);
     defer _ = mlx.mlx_array_free(scc);
 
-    // Both G1 kernels omit the tail path for BM_V <= 7, so these tiles must be exact.
+    // Twelve SIMD groups each need a first K=64 slice. The tile has no N tail.
+    const sg8x8_min_m = 4;
+    const use_sg8x8 = out_dtype == .bfloat16 and rows >= sg8x8_min_m and rows <= 8 and
+        wi.k >= 12 * 64 and wi.n > 1024 and @mod(wi.n, 8) == 0 and nax_gate.verifyQmmNaxAvailable();
+    const threads: c_int = if (use_sg8x8) 12 * 32 else 128;
+
+    // Both G1 GEMV kernels omit the tail path for BM_V <= 7, so these tiles must be exact.
     const bm_v: c_int = @min(rows, 8);
     const use_splitk = wi.n <= 1024;
     const rows_per_tg: i64 = if (use_splitk) 4 else 8;
-    const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + rows_per_tg - 1, rows_per_tg) * 128) orelse return error.ShapeOverflow;
+    const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + rows_per_tg - 1, rows_per_tg) * threads) orelse return error.ShapeOverflow;
     const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + @as(i64, bm_v) - 1, @as(i64, bm_v))) orelse return error.ShapeOverflow;
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, wi.n }, 2, out_dtype));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out_dtype));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_V", bm_v));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
+    if (!use_sg8x8) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_V", bm_v));
+    }
 
-    const mk = if (use_splitk)
+    const mk = if (use_sg8x8)
+        try makeKernel(&g1_sg8x8_kernel, "sushi_fast6_g1_sg8x8_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SG8X8_W6A16_SOURCE, fast6_g1_tables.MSL_SG8X8_HEADER)
+    else if (use_splitk)
         try makeKernel(&g1_gemv_w6a16_splitk_kernel, "sushi_fast6_g1_gemv_w6a16_splitk", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SPLITK_SOURCE, G1_HEADER)
     else
         try makeKernel(&g1_gemv_w6a16_kernel, "sushi_fast6_g1_gemv_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER);
@@ -1701,6 +1759,18 @@ pub fn linearPreQuant(
         return error.InvalidQuantizedActivation;
     }
     const wi = try validateWeight(w, sc, qa.k);
+    const scale_shape = [_]c_int{ qa.batch, qa.rpad, @divExact(qa.k, 128) };
+    if (!std.mem.eql(c_int, mlx.getShape(qa.xq), &.{ qa.batch, qa.rpad, qa.k }) or
+        !std.mem.eql(c_int, mlx.getShape(qa.xs), if (wi.is_g1) scale_shape[0..2] else &scale_shape) or
+        mlx.mlx_array_dtype(qa.xq) != .int8 or mlx.mlx_array_dtype(qa.xs) != .float32)
+        return error.InvalidQuantizedActivation;
+
+    const nax = nax_gate.verifyQmmNaxAvailable();
+    if (nax) {
+        // NAX reads full row tiles even when the output stores are masked.
+        const tile: i64 = if (wi.is_g1) 32 else 16;
+        if (qa.rpad < @divTrunc(@as(i64, qa.rows) + tile - 1, tile) * tile) return error.InvalidQuantizedActivation;
+    }
 
     const wc = try ensureContiguous(s, w);
     defer _ = mlx.mlx_array_free(wc);
@@ -1718,7 +1788,7 @@ pub fn linearPreQuant(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, out_shape.ptr, out_shape.len, out_dtype));
 
     if (wi.is_g1) {
-        if (!nax_gate.verifyQmmNaxAvailable()) {
+        if (!nax) {
             const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 15, 16) * 128) orelse return error.ShapeOverflow;
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, qa.rows, qa.batch));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
@@ -1763,7 +1833,7 @@ pub fn linearPreQuant(
         return outs[0];
     }
 
-    if (!nax_gate.verifyQmmNaxAvailable()) {
+    if (!nax) {
         // Clean SIMD W6A8 fallback when NAX is unavailable.
         const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 3, 4) * 128) orelse return error.ShapeOverflow;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, qa.rows, qa.batch));
@@ -1825,6 +1895,16 @@ fn reshapeToLeading(s: mlx.mlx_stream, y2d: mlx.mlx_array, xsh: []const c_int, n
 /// Dense FAST6 linear projection: accepts arbitrary leading dims `[..., M, K]`,
 /// returns `[..., M, N]` in `x`'s dtype.
 pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
+    return linearImpl(s, x, w, sc, false);
+}
+
+/// FAST6-G1 projection of H128-rotated rows. For A8, quantization uses the
+/// supplied precision (the fused path keeps the rotation in f32).
+pub fn linearRotated(s: mlx.mlx_stream, x_rot: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
+    return linearImpl(s, x_rot, w, sc, true);
+}
+
+fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, rotated: bool) !mlx.mlx_array {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt)) return error.UnsupportedDtype;
@@ -1832,7 +1912,9 @@ pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
     const xsh = try readShape(x, &xb);
     if (xsh.len < 2) return error.InvalidShape;
     const k = xsh[xsh.len - 1];
+    if (k <= 0) return error.InvalidShape;
     const wi = try validateWeight(w, sc, k);
+    if (rotated and !wi.is_g1) return error.InvalidFast6Weight;
 
     const rows_usize = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
     if (rows_usize == 0) return error.InvalidShape;
@@ -1846,8 +1928,10 @@ pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
 
     const small_m_limit: c_int = if (wi.is_g1) 8 else 4;
     if (rows <= small_m_limit or !nax_gate.verifyQmmNaxAvailable()) {
-        const x_rot = try rotateA16Rows(s, x2);
-        defer _ = mlx.mlx_array_free(x_rot);
+        const x_rot = if (rotated) x2 else try rotateA16Rows(s, x2);
+        defer if (!rotated) {
+            _ = mlx.mlx_array_free(x_rot);
+        };
         const y2 = if (wi.is_g1)
             try gemvG1W6A16(s, x_rot, w, sc, wi, rows, dt)
         else
@@ -1855,7 +1939,7 @@ pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
         return try reshapeToLeading(s, y2, xsh, wi.n);
     }
 
-    const qa = if (wi.is_g1) try quantizeRowsG1(s, x2) else try quantizeRows(s, x2, false);
+    const qa = if (wi.is_g1) try quantizeG1(s, x2, rotated) else try quantizeRows(s, x2, false);
     defer qa.deinit();
     const y2 = try linearPreQuant(s, qa, w, sc, dt);
     return try reshapeToLeading(s, y2, xsh, wi.n);
@@ -3055,4 +3139,94 @@ test "fast6_dense: FAST6-G1 linearShared, dequantizeChunk, scoreShortlist, and n
         defer al.free(ref);
         try testing.expect(cpuRelL2(ref, got) < 3.0e-3);
     }
+}
+
+test "fast6_dense: linearPreQuant rejects tight NAX tiles and mismatched scale ranks" {
+    try @import("tensor/api.zig").requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const al = testing.allocator;
+    const g1 = try makeSyntheticFast6G1Weight(al, 32, 128, 71);
+    defer g1.deinit(al);
+    const v1 = try makeSyntheticFast6Weight(al, 32, 128, 72);
+    defer v1.deinit(al);
+    const bytes: [31 * 128]i8 = @splat(0);
+    const scales: [31]f32 = @splat(0);
+    for ([_]c_int{ 15, 31 }) |pad| {
+        const q = try mlx.newData(&bytes, &.{ 1, pad, 128 }, .int8);
+        defer _ = mlx.mlx_array_free(q);
+        const xs = try mlx.newData(&scales, &.{ 1, pad }, .float32);
+        defer _ = mlx.mlx_array_free(xs);
+        const grouped = try mlx.newData(&scales, &.{ 1, pad, 1 }, .float32);
+        defer _ = mlx.mlx_array_free(grouped);
+        var qa = QuantizedActivation{ .xq = q, .xs = xs, .batch = 1, .rows = 9, .rpad = pad, .k = 128 };
+        if (pad == 31) {
+            try testing.expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, g1.w_arr, g1.sc_arr, .bfloat16));
+            try testing.expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, v1.w_arr, v1.sc_arr, .bfloat16));
+        } else {
+            qa.xs = grouped;
+            try testing.expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, v1.w_arr, v1.sc_arr, .bfloat16));
+        }
+    }
+}
+
+test "fast6_dense: linearRotated matches FAST6-G1 linear byte for byte" {
+    try @import("tensor/api.zig").requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const al = testing.allocator;
+    const wt = try makeSyntheticFast6G1Weight(al, 1031, 128, 74);
+    defer wt.deinit(al);
+    for ([_]c_int{ 7, 9 }) |rows| {
+        const dt: mlx.mlx_dtype = if (rows == 7) .bfloat16 else .float32;
+        const input = try makeSyntheticInput(al, s, &.{ rows, 128 }, dt, 75);
+        defer al.free(input.f32_host);
+        defer _ = mlx.mlx_array_free(input.arr);
+        const rot = try rotateA16Rows(s, input.arr);
+        defer _ = mlx.mlx_array_free(rot);
+        const expected = try linear(s, input.arr, wt.w_arr, wt.sc_arr);
+        defer _ = mlx.mlx_array_free(expected);
+        const got = try linearRotated(s, rot, wt.w_arr, wt.sc_arr);
+        defer _ = mlx.mlx_array_free(got);
+        const count = @as(usize, @intCast(rows)) * 1031;
+        const a = try test_support.evalToF32(al, expected, count, s);
+        defer al.free(a);
+        const b = try test_support.evalToF32(al, got, count, s);
+        defer al.free(b);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+    }
+}
+
+test "fast6_dense: FAST6-G1 SG8x8 BF16 partial M and uneven K splits" {
+    try @import("tensor/api.zig").requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const al = testing.allocator;
+    const k = 7 * 128;
+    const n = 1032;
+    const wt = try makeSyntheticFast6G1Weight(al, n, k, 76);
+    defer wt.deinit(al);
+    const input = try makeSyntheticInput(al, s, &.{ 7, k }, .bfloat16, 77);
+    defer al.free(input.f32_host);
+    defer _ = mlx.mlx_array_free(input.arr);
+    const y = try linear(s, input.arr, wt.w_arr, wt.sc_arr);
+    defer _ = mlx.mlx_array_free(y);
+    const got = try test_support.evalToF32(al, y, 7 * n, s);
+    defer al.free(got);
+    const ref = try cpuFast6G1RefA16(al, input.f32_host, wt, 7);
+    defer al.free(ref);
+    try testing.expect(cpuRelL2(ref, got) < 8.0e-3);
 }

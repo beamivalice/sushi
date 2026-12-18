@@ -57,19 +57,38 @@ pub fn linear(x: A, w: A) !A {
     return core.handle(try mm.matmul(a, wt));
 }
 
+// Match the BF16 store/load boundary of the separate Fast8 dispatch.
+pub const rotation_header = if (custom.is_codegen) @import("../fast8_dense.zig").HAD128_HEADER ++ "\n" ++
+    \\static inline bfloat4 rotate_bf16(bfloat4 raw, uint col, ushort lane) {
+    \\  float4 v = float4(raw);
+    \\  #pragma unroll
+    \\  for (uint i=0; i<4; ++i) v[i] *= sm64_sign_f32(col+i);
+    \\  return bfloat4(fwht128_f32(v, lane));
+    \\}
+else "";
+
 pub const activation_source =
     \\const uint i = thread_position_in_grid.x;
     \\const float sc = as_type<float>(CLAMP);
-    \\const float c = sc * precise::tanh(float(x[i]) / sc);
-    \\out[i] = bfloat16_t(c < 0.0f ? 0.0f : c*c);
+    \\if (ROTATE) {
+    \\  const uint off = thread_position_in_grid.y * threads_per_grid.x + i;
+    \\  float4 v = float4(reinterpret_cast<const device bfloat4*>(x)[off]);
+    \\  float4 c = sc * precise::tanh(v / sc);
+    \\  bfloat4 raw = bfloat4(select(c*c, float4(0.f), c < 0.f));
+    \\  reinterpret_cast<device bfloat4*>(out)[off] = rotate_bf16(raw, i*4, thread_index_in_simdgroup);
+    \\} else {
+    \\  const float c = sc * precise::tanh(float(x[i]) / sc);
+    \\  out[i] = bfloat16_t(c < 0.0f ? 0.0f : c*c);
+    \\}
 ;
 pub const specs: []const custom.KernelSpec = &.{
     .{
+        .header = rotation_header,
         .name = "sushi_m5_relu2",
         .source = activation_source,
         .inputs = &.{input("x", .bfloat16)},
         .outputs = &.{output("out", .bfloat16)},
-        .params = &.{.{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) }},
+        .params = &.{ .{ .name = "ROTATE", .kind = .fc_bool }, .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) } },
     },
     .{
         .name = "sushi_m5_split_qkv",
@@ -106,10 +125,24 @@ pub fn activate(x: A) !A {
 }
 
 pub fn activateScaled(x: A, clamp_scale: f32) !A {
+    return activateScaledRotated(x, clamp_scale, false);
+}
+
+pub fn activateScaledRotated(x: A, clamp_scale: f32, rotate: bool) !A {
     if (api.dtype(x) != .bfloat16 or api.size(x) == 0 or api.size(x) > std.math.maxInt(c_int) or !(clamp_scale > 0) or !std.math.isFinite(clamp_scale)) return error.TensorShape;
     const n: c_int = @intCast(api.size(x));
     var cfg: api.KernelConfig = .{ .grid = .{ n, 1, 1 }, .group = .{ @min(n, 256), 1, 1 } };
+    if (rotate) {
+        const dims = api.getShape(x);
+        if (dims.len < 2) return error.TensorShape;
+        const d = dims[dims.len - 1];
+        if (d <= 0 or @rem(d, 128) != 0) return error.TensorShape;
+        const groups = @divExact(d, 4);
+        cfg.grid = .{ groups, @divExact(n, d), 1 };
+        cfg.group = .{ @min(groups, 256), 1, 1 };
+    }
     try cfg.addOutput(api.getShape(x), .bfloat16);
+    try cfg.addTemplate("ROTATE", .{ .boolean = rotate });
     try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
     return api.launch1(try kernel(specs[0]), &.{x}, &cfg);
 }
@@ -182,5 +215,33 @@ test "mistral5 FAST6 projection splits DSA rows bit exactly" {
     for (out, [_]usize{ 0, 512, 768 }, [_]usize{ 512, 256, 256 }) |a, start, width| {
         const values = try api.data(u16, a);
         for (&data, 0..) |*row, t| try std.testing.expectEqualSlices(u16, row[start..][0..width], values[t * width ..][0..width]);
+    }
+}
+
+pub fn expectRotation(plain: A, fused: A) !void {
+    const expected = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), plain);
+    defer api.free(expected);
+    try std.testing.expectEqualSlices(u16, try api.data(u16, expected), try api.data(u16, fused));
+}
+
+test "mistral5 activate H128 matches standalone Fast8 on Nano and Flash" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    inline for (.{ 3072, 5632 }) |d| {
+        var data: [2 * d]f32 = undefined;
+        for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
+        const f = try api.newData(&data, &.{ 2, d }, .float32);
+        defer api.free(f);
+        const x = try api.astype(f, .bfloat16);
+        defer api.free(x);
+        const plain = try activateScaled(x, 7.5);
+        defer api.free(plain);
+        const fused = try activateScaledRotated(x, 7.5, true);
+        defer api.free(fused);
+        try expectRotation(plain, fused);
     }
 }

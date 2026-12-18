@@ -153,10 +153,12 @@ pub const read_source =
     \\    if (i >= d4) continue;
     \\    float4 w = float4(DUAL ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
     \\    const size_t dst = row*d4+i;
-    \\    out4[DUAL ? uint(dst) : dst] = bfloat4(float4(mixed_x[j])*inv.x*w);
+    \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*w);
+    \\    out4[DUAL ? uint(dst) : dst] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
     \\    if (DUAL) {
     \\      float4 w2 = float4(wy[j]);
-    \\      out4[uint((row+size_t(streams_shape[0]))*d4+i)] = bfloat4(float4(mixed_y[j])*inv.y*w2);
+    \\      bfloat4 y = bfloat4(float4(mixed_y[j])*inv.y*w2);
+    \\      out4[uint((row+size_t(streams_shape[0]))*d4+i)] = ROTATE1 ? rotate_bf16(y, i*4, lane) : y;
     \\    }
     \\  }
     \\} else {
@@ -180,11 +182,11 @@ pub const specs = [_]custom.KernelSpec{
         .{ .name = "MAX_FORGET", .kind = .fc_int, .default_int = @bitCast(@as(f32, 0.1)) },
         .{ .name = "EXTRA", .kind = .fc_bool },
     } },
-    .{ .name = "sushi_mistral5_wide_read", .source = read_source, .inputs = &.{
+    .{ .header = mlp.rotation_header, .name = "sushi_mistral5_wide_read", .source = read_source, .inputs = &.{
         .{ .name = "streams", .ty = .{ .fixed = .float32 } },  .{ .name = "logits", .ty = .{ .fixed = .float32 } },
         .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },  .{ .name = "logits2", .ty = .{ .fixed = .float32 } },
         .{ .name = "weight2", .ty = .{ .fixed = .bfloat16 } },
-    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "D", .kind = .fc_int }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "EPS2", .kind = .fc_int }, .{ .name = "DUAL", .kind = .fc_bool } } },
+    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "ROTATE0", .kind = .fc_bool }, .{ .name = "ROTATE1", .kind = .fc_bool }, .{ .name = "D", .kind = .fc_int }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "EPS2", .kind = .fc_int }, .{ .name = "DUAL", .kind = .fc_bool } } },
 };
 
 fn shape(x: Arr) ![2]c_int {
@@ -227,7 +229,13 @@ pub const Read = struct { logits: Arr, weight: Arr, eps: f32 };
 
 /// Single/final read returns [rows,dim]. Dual returns [2,rows,dim] in mixer,shortcut order.
 pub fn read(streams: Arr, first: Read, shortcut: ?Read) !Arr {
+    return readRotated(streams, first, shortcut, false, false);
+}
+
+pub fn readRotated(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rotate_second: bool) !Arr {
     const rows, const d = try shape(streams);
+    if ((rotate_first or rotate_second) and @rem(d, 128) != 0) return error.TensorShape;
+    if (rotate_second and shortcut == null) return error.TensorShape;
     const second = shortcut orelse first;
     for ([_]Read{ first, second }) |r| {
         try mlp.check(r.logits, .float32, &.{3});
@@ -236,6 +244,8 @@ pub fn read(streams: Arr, first: Read, shortcut: ?Read) !Arr {
     }
     var cfg = readConfig(rows, d);
     try cfg.addOutput(if (shortcut != null) &.{ 2, rows, d } else &.{ rows, d }, .bfloat16);
+    try cfg.addTemplate("ROTATE0", .{ .boolean = rotate_first });
+    try cfg.addTemplate("ROTATE1", .{ .boolean = rotate_second });
     try cfg.addTemplate("D", .{ .int = d });
     try cfg.addTemplate("EPS", .{ .int = @bitCast(first.eps) });
     try cfg.addTemplate("EPS2", .{ .int = @bitCast(second.eps) });
@@ -331,5 +341,44 @@ test "mistral5 wide dual read keeps mixer and shortcut weights distinct through 
     for (try api.data(f32, yf), 0..) |v, i| {
         const weight: f32 = @floatFromInt(1 + 16 * (i / (2 * d)) + i % d % 13);
         try std.testing.expectEqual(if (i / d % 2 == 0) weight else -weight, v);
+    }
+}
+
+test "mistral5 wide H128 matches standalone Fast8 on Nano and Flash" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    inline for (.{ 3072, 5632 }) |d| {
+        var data: [2 * 3 * d]f32 = undefined;
+        for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
+        const f = try api.newData(&data, &.{ 2, 3 * d }, .float32);
+        defer api.free(f);
+        const logits = try api.zeros(&.{3}, .float32);
+        defer api.free(logits);
+        const norm = try api.newData(&@as([d]u16, @splat(0x3fa0)), &.{d}, .bfloat16);
+        defer api.free(norm);
+        const first: Read = .{ .logits = logits, .weight = norm, .eps = 1e-5 };
+        const second: Read = .{ .logits = logits, .weight = norm, .eps = 0.25 };
+        const plain = try read(f, first, null);
+        defer api.free(plain);
+        const fused = try readRotated(f, first, null, true, false);
+        defer api.free(fused);
+        try mlp.expectRotation(plain, fused);
+        const dual = try read(f, first, second);
+        defer api.free(dual);
+        const rotated = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), dual);
+        defer api.free(rotated);
+        for ([_][2]bool{ .{ false, true }, .{ true, false }, .{ true, true } }) |rotate| {
+            const result = try readRotated(f, first, second, rotate[0], rotate[1]);
+            defer api.free(result);
+            for (0..2) |s| {
+                const expected = if (rotate[s]) rotated else dual;
+                const start = s * 2 * d;
+                try std.testing.expectEqualSlices(u16, (try api.data(u16, expected))[start..][0 .. 2 * d], (try api.data(u16, result))[start..][0 .. 2 * d]);
+            }
+        }
     }
 }
