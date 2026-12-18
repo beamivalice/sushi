@@ -3053,7 +3053,7 @@ test "settings api: a saved value the loader ignores is reported on its key as i
     const bad = bias.get("invalid").?.object;
     try testing.expectEqualStrings("expert_cache_bias", bad.get("key").?.string);
     try testing.expectEqual(@as(i64, 3), bad.get("value").?.integer);
-    try testing.expectEqualStrings("one of off, low, medium, high, max, or a number from 0 to 2", bad.get("expected").?.string);
+    try testing.expectEqualStrings("one of off, low, medium, high, max, auto, or a number from 0 to 2", bad.get("expected").?.string);
     try testing.expect(settings.get("kv_quant").?.object.get("invalid") == null);
     try testing.expect(settings.get("ssd_budget_gb").?.object.get("invalid") == null);
 }

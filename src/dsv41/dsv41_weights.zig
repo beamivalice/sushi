@@ -610,6 +610,11 @@ pub const Experts = union(enum) {
         prefetch_penalty: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) bool = null,
         /// Fixes GPU cache maps in place at load before dry plan recording.
         fix_spec: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        /// `--expert-cache-bias auto` sampler: the router's raw logits of a decode-width text forward
+        /// (`rows * experts` f32, host-read by the caller). Null where auto calibration is off.
+        gap_sample: ?*const fn (ctx: *anyopaque, layer: usize, values: []const f32, experts: usize) void = null,
+        /// Whether `gap_sample` still wants logits (false once the per-layer profile is applied).
+        gap_sample_active: ?*const fn (ctx: *anyopaque) bool = null,
     };
 
     pub const ResidentViews = struct {

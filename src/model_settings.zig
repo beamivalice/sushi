@@ -92,6 +92,7 @@ pub const CacheBiasScale = struct {
 pub const ExpertCacheBias = union(enum) {
     preset: CacheBiasPreset,
     raw: f64,
+    auto,
 
     pub const off: ExpertCacheBias = .{ .preset = .off };
 
@@ -99,6 +100,7 @@ pub const ExpertCacheBias = union(enum) {
         return switch (self) {
             .preset => |p| p != .off,
             .raw => |r| r > 0,
+            .auto => true,
         };
     }
 
@@ -106,10 +108,14 @@ pub const ExpertCacheBias = union(enum) {
         return switch (self) {
             .preset => |p| if (p == .off) 0 else if (scale) |s| s.resolve(p) else 0,
             .raw => |r| if (r > 0) @floatCast(r) else 0,
+            // Until the per-layer profile is applied (and for layers it does not cover), `auto` routes
+            // like the `medium` preset; the calibrated values are what the profile was validated at.
+            .auto => if (scale) |s| s.resolve(.medium) else 0,
         };
     }
 
     pub fn parse(raw_str: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
+        if (std.mem.eql(u8, raw_str, "auto")) return .auto;
         if (CacheBiasPreset.parse(raw_str)) |p| return .{ .preset = p };
         const value = std.fmt.parseFloat(f64, raw_str) catch return error.InvalidCacheBias;
         if (!std.math.isFinite(value) or value < 0 or value > expert_cache_bias_max) return error.InvalidCacheBias;
@@ -119,7 +125,7 @@ pub const ExpertCacheBias = union(enum) {
 
     pub fn fromJsonValue(v: std.json.Value) ?ExpertCacheBias {
         return switch (v) {
-            .string => |s| if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
+            .string => |s| if (std.mem.eql(u8, s, "auto")) .auto else if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
             .integer => |i| blk: {
                 const f: f64 = @floatFromInt(i);
                 if (f < 0 or f > expert_cache_bias_max) break :blk null;
@@ -136,6 +142,7 @@ pub const ExpertCacheBias = union(enum) {
     pub fn toJsonValue(self: ExpertCacheBias) std.json.Value {
         return switch (self) {
             .preset => |p| .{ .string = p.wireName() },
+            .auto => .{ .string = "auto" },
             .raw => |r| if (r <= 0)
                 .{ .string = "off" }
             else if (@floor(r) == r and r <= expert_cache_bias_max)
@@ -149,6 +156,7 @@ pub const ExpertCacheBias = union(enum) {
         return switch (self) {
             .preset => |p| p.wireName(),
             .raw => |r| std.fmt.bufPrint(buf, "{d}", .{r}) catch "0",
+            .auto => "auto",
         };
     }
 
@@ -156,6 +164,7 @@ pub const ExpertCacheBias = union(enum) {
         return switch (self) {
             .preset => |p| p.wireName(),
             .raw => null,
+            .auto => "auto",
         };
     }
 };
@@ -1787,7 +1796,7 @@ test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) 
     // A value saved under the old 0 to 8 range is named when the model loads, and its row stays exact.
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, or a number from 0 to 2",
+        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, auto, or a number from 0 to 2",
         rejectionLine(&buf, "/m/g", findKey(&model_keys, "expert_cache_bias").?, .{ .integer = 8 }).?,
     );
     // Numeric 0 canonicalizes to "off", positive floats stay numeric.

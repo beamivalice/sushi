@@ -1165,6 +1165,12 @@ pub const ModelConfig = struct {
         return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
     }
 
+    /// Whether `--expert-cache-bias auto` was asked: per-layer calibration from the router's own gaps
+    /// (streamed packs whose router reports decode-width logits, currently DeepSeek-V4.1).
+    pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
+        return self.expertCacheBiasSetting() == .auto;
+    }
+
     /// The cache-favoring pick's native router penalty (`--expert-cache-bias`): presets resolve per architecture,
     /// raw floats pass through in router units, `off` / `0` is exact.
     pub fn expertCacheBias(self: *const ModelConfig) f32 {

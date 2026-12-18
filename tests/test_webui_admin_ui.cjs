@@ -1731,13 +1731,13 @@ async function main() {
     });
     await scenario('a saved Expert cache bias value the server ignores shows on its row, with Off pressed', { path: '/models#Deep-C', open: { mode: 'advanced' },
       setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' };
-        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'one of off, low, medium, high, max, or a number from 0 to 2' } }) }); } }, async ({ page }) => {
+        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'one of off, low, medium, high, max, auto, or a number from 0 to 2' } }) }); } }, async ({ page }) => {
       const seg = `${row('expert_cache_bias')} .seg`;
       await page.waitForSelector(seg);
       assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true', 'an ignored saved value loads exact, so Off is pressed');
       const bad = await page.textContent(`${row('expert_cache_bias')} .bad`);
       assert.match(bad, /3/);
-      assert.match(bad, /one of off, low, medium, high, max, or a number from 0 to 2/);
+      assert.match(bad, /one of off, low, medium, high, max, auto, or a number from 0 to 2/);
       assert.match(bad, /ignored/);
     });
     await scenario('turning Expert cache bias off from a saved preset or legacy float saves "off"', { path: '/models#Deep-C', open: { mode: 'advanced' },

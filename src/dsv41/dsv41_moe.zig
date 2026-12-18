@@ -300,6 +300,17 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
             try kernels.gateLogitsNax(sc, h, ly.gate_w)
         else
             try gateLogitsWide(sc, h, ly.gate_w);
+        // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator.
+        if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.session.mode != .dry) switch (ctx.experts.*) {
+            .hook => |hk| if (hk.gap_sample_active) |active| {
+                if (active(hk.ctx)) {
+                    if (sc_mod.hostResultF32Async(logits) catch null) |vals| {
+                        if (hk.gap_sample) |gs| gs(hk.ctx, li, vals, c.experts);
+                    }
+                }
+            },
+            else => {},
+        };
         var r = if (mix) |mx| blk: {
             if (mx.sp != null or mx.z.ctx == null) break :blk try kernels.route(sc, logits, bias, K, norm, c.route_scale);
             // The FFN stage's mixes are split in the router's launch, and a resident layer's slots are mapped in it.
@@ -321,6 +332,17 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
         return r;
     }
     const logits = try gateLogitsWide(sc, h, ly.gate_w); // [L, E]
+    // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator.
+    if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.session.mode != .dry) switch (ctx.experts.*) {
+        .hook => |hk| if (hk.gap_sample_active) |active| {
+            if (active(hk.ctx)) {
+                if (sc_mod.hostResultF32Async(logits) catch null) |vals| {
+                    if (hk.gap_sample) |gs| gs(hk.ctx, li, vals, c.experts);
+                }
+            }
+        },
+        else => {},
+    };
     const scores = try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, logits, try sc.f(0)));
     const idx = try w_mod.topkRows(sc, ctx.fused, try sc.add(scores, bias), K);
     var wts = try sc.takeAlong(scores, idx, -1);

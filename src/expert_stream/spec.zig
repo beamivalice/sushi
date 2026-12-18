@@ -278,10 +278,12 @@ pub fn SpecFor(comptime Engine: type) type {
         /// `cachePenalty`'s scores written into `out` (f32 `[experts]`) for a forward that makes its own array of them, a
         /// planned forward's host ask (D102); false where `biasedLayer` is null. No GPU map is made.
         pub fn cachePenaltyHost(self: *Engine, layer_index: u16, out: []f32) !bool {
+            self.applyBiasAuto();
             const layer = biasedLayer(self, layer_index) orelse return false;
             try layer.refreshSpecHost(self.allocator);
             if (out.len != layer.spec_host.len) return error.ExpertPenaltyWidth;
-            plan_mod.biasPenalty(layer.spec_host, self.cache_bias, out);
+            const bias = if (self.cache_bias_per_layer) |bl| if (layer_index < bl.len) bl[layer_index] else self.cache_bias else self.cache_bias;
+            plan_mod.biasPenalty(layer.spec_host, bias, out);
             biasEngaged(self);
             return true;
         }

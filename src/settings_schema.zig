@@ -37,7 +37,7 @@ pub const wired_margin_gib_max: u32 = 32;
 pub const expert_cache_bias_max: f32 = 2;
 
 /// Cross-model `--expert-cache-bias` preset names.
-pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max" };
+pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max", "auto" };
 /// The six prefill chunk widths a model's two bounds take, as the settings page offers them.
 pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192", "16384" };
 /// The LoopCD-Hidden reference pass choices.
