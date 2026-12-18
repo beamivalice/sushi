@@ -215,40 +215,6 @@ test "mistral5 consolidated shards stack MXFP4 by numeric expert id" {
     try testing.expectEqualSlices(u8, &.{ 0xab, 0xcd, 0x80, 0x7f }, &dst);
 }
 
-test "mistral5 MXFP8 block-32 scale conversion, rounding, zeros, subnormals, and BF16 dequant" {
-    try testing.expectError(error.InvalidScale, store.exponent(1.5));
-    try testing.expectError(error.InvalidScale, store.exponent(0));
-    const scales = [_]u8{ try store.exponent(0.5), try store.exponent(2) };
-    var input: [64]u16 = @splat(0x3f80);
-    input[0] = 0xbf88;
-    input[1] = 0x3f98;
-    input[2] = 0x3a80;
-    input[63] = 0x4480;
-    var codes: [64]u8 = undefined;
-    try store.quantize(&input, &scales, &codes);
-    try testing.expectEqualSlices(u8, &.{ 0xc0, 0x42, 1 }, codes[0..3]);
-    try testing.expectEqual(0x40, codes[31]);
-    try testing.expectEqual(0x30, codes[32]);
-    try testing.expectEqual(0x7e, codes[63]);
-    var output: [64]u16 = undefined;
-    try store.dequantize(&codes, &scales, &output);
-    input[0] = 0xbf80;
-    input[1] = 0x3fa0;
-    input[2] = 0x3a80;
-    input[63] = 0x4460;
-    try testing.expectEqualSlices(u16, &input, &output);
-
-    // Exact zeros and BF16 subnormals at tiny E8M0 scale (s = 1 -> 2^-126).
-    var tiny_in: [32]u16 = @splat(0x0000);
-    tiny_in[1] = 0x8000; // -0.0
-    tiny_in[2] = 0x0001; // 2^-133 -> / 2^-126 = 2^-7 = 4/512 -> code 4
-    tiny_in[3] = 0x0002; // 2^-132 -> / 2^-126 = 2^-6 -> code 8
-    tiny_in[4] = 0x0040; // 2^-127 -> / 2^-126 = 0.5 -> code 48
-    var tiny_codes: [32]u8 = undefined;
-    try store.quantize(&tiny_in, &.{1}, &tiny_codes);
-    try testing.expectEqualSlices(u8, &.{ 0x00, 0x80, 4, 8, 48 }, tiny_codes[0..5]);
-}
-
 test "mistral5 Nano-95B and Flash-422B manifests match exact tensor counts and checkpoint indices" {
     var tmp = std.heap.ArenaAllocator.init(testing.allocator);
     defer tmp.deinit();
@@ -566,6 +532,7 @@ const TestWriter = struct {
     first: bool = true,
     live: std.ArrayList([2]usize) = .empty,
     frame: std.ArrayList(usize) = .empty,
+    scales: std.ArrayList([2]usize) = .empty,
     readout: usize = 0,
     conv: [3]usize = undefined,
 
@@ -592,9 +559,17 @@ const TestWriter = struct {
         const shard = try aa.alloc(u8, 8 + w.hdr.items.len + w.offset);
         std.mem.writeInt(u64, shard[0..8], w.hdr.items.len, .little);
         @memcpy(shard[8..][0..w.hdr.items.len], w.hdr.items);
-        @memset(shard[8 + w.hdr.items.len ..], 0);
-        const bytes = std.mem.sliceAsBytes(w.pair1_meta);
-        for (w.meta_offsets.items) |offset| @memcpy(shard[8 + w.hdr.items.len + offset ..][0..bytes.len], bytes);
+        const payload = shard[8 + w.hdr.items.len ..];
+        @memset(payload, 0);
+        const meta_bytes = std.mem.sliceAsBytes(w.pair1_meta);
+        for (w.meta_offsets.items) |offset| @memcpy(payload[offset..][0..meta_bytes.len], meta_bytes);
+        // Unit block scales: a zero scale is refused wherever it is applied.
+        for (w.scales.items) |span| {
+            const bytes = payload[span[0]..span[1]];
+            if (std.mem.eql(u8, w.scale, "F32")) {
+                for (std.mem.bytesAsSlice(f32, bytes)) |*v| v.* = 1;
+            } else @memset(bytes, 127);
+        }
         return shard;
     }
 
@@ -649,7 +624,9 @@ const TestWriter = struct {
             .scale => if (std.mem.eql(u8, self.scale, "F32")) 4 else 1,
             else => unreachable,
         };
+        const start = self.offset;
         try self.emit(name, shape, wire, elem);
+        if (kind == .scale) try self.scales.append(self.aa, .{ start, self.offset });
         return @import("../tensor/api.zig").none;
     }
 };

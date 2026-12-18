@@ -596,8 +596,10 @@ In lossless-v1 packs, token embeddings default to FAST8 when
 K is a multiple of 128. Other widths for embeddings and trunk matrices
 retain the original dtype. Pixtral vision and adapters, routers, indexer
 `wk` and `weights_proj`, norms, convolutions, biases and vectors retain
-their source precision. Re-encoded BF16 matrices omit their paired F32
-`.qscale_weight`. Dry-run payload totals exclude headers and JSON.
+their source precision. A re-encoded BF16 matrix with a paired block-32
+`.qscale_weight` is first rounded to that FP8 E4M3 grid (nearest-even,
+saturating at ±448), the weights the raw checkpoint serves, and the pack
+omits the `.qscale_weight`. Dry-run payload totals exclude headers and JSON.
 
 ### Mistral 5 STQ
 

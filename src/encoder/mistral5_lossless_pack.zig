@@ -20,6 +20,7 @@ const Alloc = std.mem.Allocator;
 const Bytes = []const u8;
 const fmt = std.fmt.allocPrint;
 const Io = std.Io;
+const mxfp8 = @import("mistral5_mxfp8.zig");
 fn eq(x: Bytes, y: Bytes) bool {
     return std.mem.eql(u8, x, y);
 }
@@ -662,7 +663,7 @@ pub const Stats = struct {
     stored: usize = 0,
     fast6_matrices: usize = 0,
     fast8_matrices: usize = 0,
-    dropped_qscales: usize = 0,
+    applied_qscales: usize = 0,
     scale_modes: [3]usize = @splat(0),
     scale_bytes: usize = 0,
     encoded_scale_bytes: usize = 0,
@@ -924,11 +925,17 @@ const Matrix = struct {
             for (0..x.len / 32) |i| {
                 const scale: f32 = if (wide) @bitCast(std.mem.readInt(u32, scales[i * 4 ..][0..4], .little)) else @bitCast(@as(u32, scales[i]) << 23);
                 if (!(scale > 0) or !std.math.isFinite(scale)) return error.InvalidScale;
-                for (input[i * 32 ..][0..32], x[i * 32 ..][0..32]) |v, *dst|
+                // A BF16 weight is served on its FP8 E4M3 grid, as the raw-checkpoint loader rounds it.
+                var snapped: [32]u8 = undefined;
+                const codes = if (bf16) c: {
+                    const code = if (wide) try mxfp8.exponent(scale) else scales[i];
+                    try mxfp8.quantize(@alignCast(std.mem.bytesAsSlice(u16, input[i * 64 ..][0..64])), &.{code}, &snapped);
+                    break :c &snapped;
+                } else input[i * 32 ..][0..32];
+                for (codes, x[i * 32 ..][0..32]) |v, *dst|
                     dst.* = try decodeFp8E4m3Byte(v) * scale;
             }
-        }
-        if (bf16) for (std.mem.bytesAsSlice(u16, input), x) |v, *dst| {
+        } else if (bf16) for (std.mem.bytesAsSlice(u16, input), x) |v, *dst| {
             dst.* = fromBf(v);
         };
         switch (m.scales) {
@@ -1016,7 +1023,7 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
         const other = (src.entries.get(name) orelse return error.MissingWeight).desc;
         if (try denseCodec(name, other, opt) != null and (eq(other.dtype, "BF16") or other.fp8())) {
             try checkQscale(d, other);
-            w.stats.dropped_qscales += 1;
+            w.stats.applied_qscales += 1;
             return;
         }
     }
@@ -1030,8 +1037,9 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
     const six = codec == .fast6_g1;
     const a = std.heap.page_allocator;
     const m = Matrix{
-        .qscale = if (d.fp8()) q: {
-            const scale = src.entries.get(try fmt(w.a, "{s}.qscale_weight", .{stem})) orelse return error.MissingWeight;
+        .qscale = if (d.fp8() or eq(d.dtype, "BF16")) q: {
+            const scale = src.entries.get(try fmt(w.a, "{s}.qscale_weight", .{stem})) orelse
+                if (d.fp8()) return error.MissingWeight else break :q null;
             try checkQscale(scale.desc, d);
             break :q scale;
         } else null,
@@ -1340,7 +1348,7 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
             for (&codes, 0..) |*v, j| v.* = ([_]u8{ 0x30, 0x38, 0x3c, 0x40, 0x42, 0x44 })[j / 128];
             try sh.put("layers.1.ffn.ffn.w2.weight", "F8_E4M3", &.{ 3, 256 }, &codes);
             try sh.put("layers.1.ffn.ffn.w2.qscale_weight", "U8", &.{ 3, 8 }, &(@as([24]u8, @splat(128))));
-            try sh.put("layers.1.ffn.ffn.w1.qscale_weight", "F32", &.{ 3, 8 }, &(@as([96]u8, @splat(0))));
+            try sh.put("layers.1.ffn.ffn.w1.qscale_weight", "F32", &.{ 3, 8 }, std.mem.asBytes(&@as([24]f32, @splat(1))));
         }
         try sh.finish();
     }
@@ -1415,7 +1423,7 @@ test "streaming conversion, cross-shard expert, uniform and ragged heights" {
         try t.expectEqualSlices(usize, if (six) &.{ 1, 3 } else &.{ 2, 3 }, scales.shape);
         try t.expectEqual(if (six) @as(usize, 2) else 0, stats.fast6_matrices);
         try t.expectEqual(3, stats.fast8_matrices);
-        try t.expectEqual(2, stats.dropped_qscales);
+        try t.expectEqual(2, stats.applied_qscales);
         const embed = try result.read(a, "tok_embeddings.scales");
         const embedding_codes = try result.read(a, "tok_embeddings.weight");
         const trunk_codes = try result.read(a, stem ++ ".weight");
@@ -1701,4 +1709,80 @@ test "M5 atomic params publication cannot leave stale config shadowing pack meta
     try w.publishParams(params);
     const config = try tmp.dir.readFileAlloc(t.io, "config.json", arena.allocator(), .limited(128));
     try t.expectEqualStrings(params, config);
+}
+
+test "qscaled BF16 dense weights pack as their raw-loader FP8 grid and non-finite values are refused" {
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var vals: [256]u16 = undefined;
+    for (&vals, 0..) |*v, j| v.* = bf(@as(f32, @floatFromInt(j * 37 % 101)) * 0.0371 - 1.7);
+    vals[5] = bf(500);
+    var exps: [8]u8 = undefined;
+    var wide: [8]f32 = undefined;
+    for (&exps, &wide, 0..) |*e, *s, b| {
+        e.* = @intCast(127 - b % 4);
+        s.* = @bitCast(@as(u32, e.*) << 23);
+    }
+    var codes: [256]u8 = undefined;
+    try mxfp8.quantize(&vals, &exps, &codes);
+    var grid: [256]u16 = undefined;
+    try mxfp8.dequantize(&codes, &exps, &grid);
+    try t.expect(!std.mem.eql(u16, &vals, &grid));
+    for ([_]Bytes{ "ok", "nan" }) |case| {
+        const src = try tmp.dir.createDirPathOpen(io, case, .{});
+        defer src.close(io);
+        try src.writeFile(io, .{ .sub_path = "params.json", .data =
+            \\{"moe":{"num_experts":1,"expert_hidden_dim":64,"expert_latent_dim":32},"dim":64}
+        });
+        try src.writeFile(io, .{ .sub_path = "tekken.json", .data = "{}" });
+        var fixture = Writer{ .io = io, .dir = src, .a = a };
+        {
+            var sh = try fixture.start();
+            defer sh.close();
+            for (1..3) |i| {
+                const key = try fmt(a, "layers.1.experts.0.w{d}.weight", .{i});
+                try sh.put(key, "U8", if (i == 1) &.{ 64, 16 } else &.{ 32, 32 }, &(@as([1024]u8, @splat(0x23))));
+                try sh.put(try fmt(a, "{s}_scale", .{key}), "U8", if (i == 1) &.{ 64, 1 } else &.{ 32, 2 }, &(@as([64]u8, @splat(121))));
+            }
+            if (eq(case, "nan")) {
+                var bad = vals;
+                bad[9] = 0x7fc0;
+                try sh.put("layers.0.feed_forward.w1.weight", "BF16", &.{ 2, 128 }, std.mem.asBytes(&bad));
+                try sh.put("layers.0.feed_forward.w1.qscale_weight", "F32", &.{ 2, 4 }, std.mem.asBytes(&wide));
+            } else {
+                try sh.put("layers.0.feed_forward.w1.weight", "BF16", &.{ 2, 128 }, std.mem.asBytes(&vals));
+                try sh.put("layers.0.feed_forward.w1.qscale_weight", "F32", &.{ 2, 4 }, std.mem.asBytes(&wide));
+                try sh.put("layers.0.feed_forward.w2.weight", "F8_E4M3", &.{ 2, 128 }, &codes);
+                try sh.put("layers.0.feed_forward.w2.qscale_weight", "U8", &.{ 2, 4 }, &exps);
+                try sh.put("layers.0.feed_forward.w3.weight", "BF16", &.{ 2, 128 }, std.mem.asBytes(&vals));
+                try sh.put("layers.0.feed_forward.w3.qscale_weight", "F8_E8M0", &.{ 2, 4 }, &exps);
+                try sh.put("layers.0.feed_forward.w4.weight", "BF16", &.{ 2, 128 }, std.mem.asBytes(&vals));
+            }
+            try sh.finish();
+        }
+        try fixture.finish();
+        for ([_]DenseCodec{ .fast8, .fast6_g1 }) |codec| {
+            const dir = try src.createDirPathOpen(io, @tagName(codec), .{});
+            defer dir.close(io);
+            const opts = Options{ .trunk_codec = codec, .workers = 2 };
+            if (eq(case, "nan")) {
+                try t.expectError(error.NonFiniteSourceWeight, convert(t.allocator, io, src, dir, opts));
+                continue;
+            }
+            const stats = try convert(t.allocator, io, src, dir, opts);
+            try t.expectEqual(3, stats.applied_qscales);
+            var result = try Source.open(a, io, dir);
+            defer result.close();
+            for ([_]Bytes{ "weight", "scales" }) |leaf| {
+                const fp8 = try result.read(a, try fmt(a, "layers.0.feed_forward.w2.{s}", .{leaf}));
+                try t.expectEqualSlices(u8, fp8, try result.read(a, try fmt(a, "layers.0.feed_forward.w1.{s}", .{leaf})));
+                try t.expectEqualSlices(u8, fp8, try result.read(a, try fmt(a, "layers.0.feed_forward.w3.{s}", .{leaf})));
+            }
+            try t.expect(!std.mem.eql(u8, try result.read(a, "layers.0.feed_forward.w2.weight"), try result.read(a, "layers.0.feed_forward.w4.weight")));
+        }
+    }
 }
