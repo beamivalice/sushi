@@ -573,10 +573,13 @@ pub fn requestCaptureStride() usize {
     @panic("no arch keeps a slot request");
 }
 
-/// Tail tokens the chunk loop holds back for the final checkpoint, for a prompt of `prompt_len` starting at `offset`.
-pub fn requestCaptureBackoff(cap: u32, offset: usize, prompt_len: usize) usize {
-    inline for (tags) |t| {
-        if (comptime pt(t).request_capture_backoff) |f| return f(cap, offset, prompt_len);
+/// Tail tokens the chunk loop holds back for the final checkpoint, for a prompt of `prompt_len` starting at `offset`,
+/// as the request's own arch counts them.
+pub fn requestCaptureBackoff(request: arch_state.RequestRef, cap: u32, offset: usize, prompt_len: usize) usize {
+    switch (request.arch()) {
+        inline else => |t| {
+            if (comptime pt(t).request_capture_backoff) |f| return f(cap, offset, prompt_len);
+        },
     }
     @panic("no arch keeps a slot request");
 }
