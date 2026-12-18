@@ -320,7 +320,6 @@ pub const SIMD_TUNED = [_]SimdTuned{
     .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 1, .nsplit = 4 },
     // DeepSeek-V4.1 & Hy4-Flash head shapes.
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 1 },
-    .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 1, .nsplit = 1 },
     .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 1 },
 };
 
@@ -343,7 +342,7 @@ pub const SIMD_SCALAR_TUNED = [_]SimdTuned{
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1 },
-    .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 2, .nsplit = 1 },
+    .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 2, .nsplit = 2 },
     .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
 };
 
@@ -1566,7 +1565,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
             try t.expect(!g_sh.nax and g_sh.smat and g_sh.tgrp == 4 and g_sh.kph == 1 and g_sh.nsplit >= 2 and !rowsFolds(g_sh));
         }
         // Off-NAX DSv4.1 / Hy4 vocab heads engage folded ROWS_SMAT at 9..16; tuned 1..8 heads fold in scalar SIMD.
-        for ([_][2]c_int{ .{ 5120, 129280 }, .{ 5120, 64640 }, .{ 3072, 120832 } }) |vh| {
+        for ([_][2]c_int{ .{ 5120, 129280 }, .{ 3072, 120832 } }) |vh| {
             const g_vh9 = rowsGeometry(vh[0], vh[1], 9, 1, 96, exact_wide, p, null, null, .{});
             try t.expect(!g_vh9.nax and g_vh9.smat and g_vh9.tgrp == 4 and g_vh9.kph == 1 and g_vh9.nsplit == 1 and rowsFolds(g_vh9));
         }
