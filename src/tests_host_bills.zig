@@ -33,6 +33,7 @@ test {
     if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
     _ = @import("encoder/mistral5_lossless_pack.zig");
     _ = @import("encoder/mistral5_stq_plan.zig");
+    _ = @import("encoder/mistral5_mxfp8.zig");
     _ = @import("metallib_path.zig");
     _ = @import("tensor/metallib_shared.zig");
     _ = @import("round_cost.zig");
