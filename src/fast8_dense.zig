@@ -1276,14 +1276,14 @@ pub const SPLITK_REDUCE_SOURCE: [:0]const u8 =
 ;
 
 /// M1-safe non-NAX tiled `simdgroup_half8x8 -> simdgroup_float8x8` W8A16 prefill kernel
-/// (`BM=32, BN=64, BK=32`, 128 threads / 4 SGs, `7,808 B` TG, `G=128`).
+/// (`BM=64, BN=64, BK=32`, 256 threads / 8 SGs arranged 4x2, `10,368 B` TG, `G=128`).
 pub const SMAT_W8A16_SOURCE: [:0]const u8 =
     \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
     \\const int M = x_shape[0];
     \\const int K = x_shape[1];
     \\const int N = w_shape[0];
     \\const int G = K >> 7;
-    \\constexpr int BM = 32;
+    \\constexpr int BM = 64;
     \\constexpr int BN = 64;
     \\constexpr int BK = 32;
     \\constexpr int X_STRIDE = 40;
@@ -1302,7 +1302,7 @@ pub const SMAT_W8A16_SOURCE: [:0]const u8 =
     \\    half X[BM][X_STRIDE];
     \\    half W[BN][W_STRIDE];
     \\  } s;
-    \\  float out[4][8][36];
+    \\  float out[8][8][36];
     \\} tg;
     \\threadgroup half sc_tg[BN];
     \\
@@ -1327,11 +1327,12 @@ pub const SMAT_W8A16_SOURCE: [:0]const u8 =
     \\const uint w_r = tid >> 1u;
     \\const uint w_sub = tid & 1u;
     \\const int wn = tg_n + int(w_r);
-    \\const bool valid_n = wn < N;
+    \\const bool valid_n = (tid < 128u) && (wn < N);
     \\
     \\for (int g = 0; g < G; g++) {
-    \\  if (w_sub == 0u) {
-    \\    sc_tg[w_r] = valid_n ? sc[int64_t(g) * N + wn] : 0.0h;
+    \\  if (tid < 64u) {
+    \\    const int sn = tg_n + int(tid);
+    \\    sc_tg[tid] = (sn < N) ? sc[int64_t(g) * N + sn] : 0.0h;
     \\  }
     \\
     \\  simdgroup_float8x8 gacc[2][4];
@@ -1347,7 +1348,7 @@ pub const SMAT_W8A16_SOURCE: [:0]const u8 =
     \\  for (int sub = 0; sub < 4; sub++) {
     \\    const int k_base = g * 128 + sub * BK;
     \\
-    \\    // Cooperative load of X[32][32] (8 elements per thread).
+    \\    // Cooperative load of X[64][32] across all 256 threads (8 elements per thread).
     \\    threadgroup half4* x_dst = (threadgroup half4*)(&tg.s.X[x_r][x_c]);
     \\    if (valid_m) {
     \\      const device T* xp = x + int64_t(gm) * K + k_base + int(x_c);
@@ -1368,19 +1369,21 @@ pub const SMAT_W8A16_SOURCE: [:0]const u8 =
     \\      x_dst[1] = half4(0.0h);
     \\    }
     \\
-    \\    // Cooperative load of W[64][32] (16 int8 weights per thread via one uint4 load).
-    \\    threadgroup half4* w_dst = (threadgroup half4*)(&tg.s.W[w_r][w_sub * 16u]);
-    \\    if (valid_n) {
-    \\      const uint4 z = *(const device uint4*)(w + int64_t(wn) * K + k_base + int(w_sub * 16u));
-    \\      w_dst[0] = half4(as_type<char4>(z.x));
-    \\      w_dst[1] = half4(as_type<char4>(z.y));
-    \\      w_dst[2] = half4(as_type<char4>(z.z));
-    \\      w_dst[3] = half4(as_type<char4>(z.w));
-    \\    } else {
-    \\      w_dst[0] = half4(0.0h);
-    \\      w_dst[1] = half4(0.0h);
-    \\      w_dst[2] = half4(0.0h);
-    \\      w_dst[3] = half4(0.0h);
+    \\    // Cooperative load of W[64][32] across 128 threads (16 int8 weights per thread via one uint4 load).
+    \\    if (tid < 128u) {
+    \\      threadgroup half4* w_dst = (threadgroup half4*)(&tg.s.W[w_r][w_sub * 16u]);
+    \\      if (valid_n) {
+    \\        const uint4 z = *(const device uint4*)(w + int64_t(wn) * K + k_base + int(w_sub * 16u));
+    \\        w_dst[0] = half4(as_type<char4>(z.x));
+    \\        w_dst[1] = half4(as_type<char4>(z.y));
+    \\        w_dst[2] = half4(as_type<char4>(z.z));
+    \\        w_dst[3] = half4(as_type<char4>(z.w));
+    \\      } else {
+    \\        w_dst[0] = half4(0.0h);
+    \\        w_dst[1] = half4(0.0h);
+    \\        w_dst[2] = half4(0.0h);
+    \\        w_dst[3] = half4(0.0h);
+    \\      }
     \\    }
     \\
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2318,9 +2321,9 @@ fn smatW8A16(
     in_dtype: mlx.mlx_dtype,
     out_dtype: mlx.mlx_dtype,
 ) !mlx.mlx_array {
-    const threads: c_int = 128;
+    const threads: c_int = 256;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
-    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 31, 32)) orelse return error.ShapeOverflow;
+    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 63, 64)) orelse return error.ShapeOverflow;
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
