@@ -77,7 +77,7 @@ pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u
     const rows: u64 = if (active) max_verify_rows else 1;
     const rate = stateBytesPerToken(c, kv_bits) +| if (active) drafterBytesPerToken(c) else 0;
     const hidden = @as(u64, c.dim) *| @sizeOf(f32);
-    const rollback = if (active) gdpStateBytes(c) +| rate *| (rows - 1) +| hidden else 0;
+    const rollback = if (active) (rows + 1) *| gdpStateBytes(c) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
     return .{
         .per_token = rate,
         .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback,

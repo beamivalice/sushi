@@ -1,4 +1,4 @@
-//! Packed projection order [q,k,v,gate] and [decay,beta]. K, V and beta are head-major.
+//! Separate BF16 projections. K, V and beta are head-major.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const custom = @import("../tensor/metallib_custom.zig");
@@ -165,16 +165,20 @@ pub const conv_source =
     \\const uint q_dim = uint(HEADS) * 128u;
     \\const uint qk_dim = 4u * q_dim;
     \\const size_t ch = size_t(HEADS) * 704u;
-    \\const size_t proj = size_t(HEADS) * 768u;
+    \\const uint k_dim = 3u * q_dim;
+    \\const uint v_dim = uint(HEADS) * 192u;
+    \\const device bfloat16_t* src = c < q_dim ? q : (c < qk_dim ? k : v);
+    \\const size_t src_stride = c < q_dim ? q_dim : (c < qk_dim ? k_dim : v_dim);
+    \\const size_t src_col = c < q_dim ? c : (c < qk_dim ? c - q_dim : c - qk_dim);
     \\float4 p[3], w[4];
     \\for (uint j=0; j<4; ++j) {
     \\  for (uint r=0; r<3; ++r) p[r][j] = COLD ? 0.f : hist[size_t(r)*ch+c+j];
     \\  for (uint r=0; r<4; ++r) w[r][j] = float(filter[size_t(c+j)*4+r]);
     \\}
-    \\for (int t=0; t<qkv_gate_shape[0]; ++t) {
+    \\for (int t=0; t<q_shape[0]; ++t) {
     \\  float4 x;
-    \\  const size_t row_in = size_t(t)*proj + c;
-    \\  for (uint j=0; j<4; ++j) x[j] = float(qkv_gate[row_in+j]);
+    \\  const size_t row_in = size_t(t)*src_stride + src_col;
+    \\  for (uint j=0; j<4; ++j) x[j] = float(src[row_in+j]);
     \\  float4 y = fma(x,w[3],fma(p[2],w[2],fma(p[1],w[1],p[0]*w[0])));
     \\  p[0]=p[1]; p[1]=p[2]; p[2]=x;
     \\  y *= 1.f/(1.f+metal::precise::exp(-y));
@@ -200,14 +204,12 @@ pub const step_source =
     \\const size_t qk_dim = 4u * q_dim;
     \\const size_t ch = size_t(h_cnt) * 704u;
     \\const size_t out_dim = size_t(h_cnt) * 64u;
-    \\const size_t gate_dim = size_t(h_cnt) * 4u;
     \\float4 s;
     \\for (uint j=0; j<4; ++j) s[j]=COLD ? 0.f : state[size_t(i)*128+col+j];
     \\const float rate = -metal::precise::exp(alog[head]);
     \\for (int t=0; t<z_shape[0]; ++t) {
     \\  const size_t base = size_t(t)*ch;
-    \\  const size_t gbase = size_t(t)*gate_dim;
-    \\  float x = float(gates[gbase+head]) + bias[head];
+    \\  float x = float(decay[size_t(t)*h_cnt+head]) + bias[head];
     \\  float g = rate * (x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
     \\  if (BOUNDED) g = max(g,as_type<float>(LOWER));
     \\  s *= metal::precise::exp(g);
@@ -217,7 +219,7 @@ pub const step_source =
     \\    float4 key;
     \\    for (uint j=0; j<4; ++j) key[j]=z[base+q_dim+size_t(128u*u)+col+j];
     \\    float v = z[base+qk_dim+size_t(64u*u)+(i%64)];
-    \\    float b = 1.f/(1.f+metal::precise::exp(-float(gates[gbase+h_cnt+u])));
+    \\    float b = 1.f/(1.f+metal::precise::exp(-float(beta[size_t(t)*(3u*h_cnt)+u])));
     \\    float delta = (v-simd_sum(dot(s,key)))*b;
     \\    s = fma(key,float4(delta),s);
     \\  }
@@ -232,11 +234,8 @@ pub const step_source =
 pub const gate_source =
     \\const size_t i = size_t(thread_position_in_grid.x) * 2;
     \\const size_t out_dim = size_t(HEADS) * 64u;
-    \\const size_t ch = size_t(HEADS) * 704u;
-    \\const size_t proj = size_t(HEADS) * 768u;
     \\const size_t c = i % out_dim;
-    \\const size_t off = (i / out_dim) * proj + ch + c;
-    \\float2 g = float2(qkv_gate[off],qkv_gate[off+1]);
+    \\float2 g = float2(wo_gate[i],wo_gate[i+1]);
     \\g *= 1.f/(1.f+metal::precise::exp(-g));
     \\float2 y = float2(result[i],result[i+1]);
     \\if (!BEFORE) y *= g;
@@ -248,14 +247,15 @@ pub const gate_source =
 
 pub const specs = [_]custom.KernelSpec{
     .{ .name = "sushi_mistral5_gdp_conv", .source = conv_source, .inputs = &.{
-        .{ .name = "qkv_gate", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "filter", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "q", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "k", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "v", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "filter", .ty = .{ .fixed = .bfloat16 } },
     }, .outputs = &.{ .{ .name = "hist", .ty = .{ .fixed = .float32 } }, .{ .name = "z", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool } } },
     .{ .name = "sushi_mistral5_gdp_step", .source = step_source, .inputs = &.{
-        .{ .name = "z", .ty = .{ .fixed = .float32 } },    .{ .name = "gates", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "z", .ty = .{ .fixed = .float32 } },    .{ .name = "decay", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "beta", .ty = .{ .fixed = .bfloat16 } },
         .{ .name = "alog", .ty = .{ .fixed = .float32 } }, .{ .name = "bias", .ty = .{ .fixed = .float32 } },
     }, .outputs = &.{ .{ .name = "state", .ty = .{ .fixed = .float32 } }, .{ .name = "result", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int } } },
     .{ .name = "sushi_mistral5_gdp_gate", .source = gate_source, .inputs = &.{
-        .{ .name = "result", .ty = .{ .fixed = .float32 } },  .{ .name = "qkv_gate", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "result", .ty = .{ .fixed = .float32 } },  .{ .name = "wo_gate", .ty = .{ .fixed = .bfloat16 } },
         .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },
     }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int } } },
 };
@@ -273,27 +273,29 @@ pub const Cache = struct {
 };
 
 pub const Params = struct { conv: Arr, a_log: Arr, dt_bias: Arr, o_norm: Arr };
-pub const Weights = struct { wqkv_gate: Arr, w_decay_beta: Arr, params: Params, wo: Arr };
+pub const Weights = struct { wq: Arr, wk: Arr, wv: Arr, wo_gate: Arr, w_decay: Arr, w_beta: Arr, params: Params, wo: Arr };
 
 fn fresh(shape: []const c_int) !Arr {
     return api.core_mod.handle(try api.core_mod.fresh(.float32, shape));
 }
 
-/// For quantized callers, project externally and pass the two packed BF16 matrices.
+/// Each BF16 projection must have contiguous rows.
 /// Derives head count dynamically from `cache.state` (24 for Nano, 40 for Flash).
 /// On a failed launch discard the slot or restore its snapshot.
-pub fn applyProjected(cache: *Cache, qkv_gate: Arr, gates: Arr, p: Params, opts: Options) !Arr {
+pub fn applySeparate(cache: *Cache, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Arr {
     const state_shape = api.getShape(cache.state);
     if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != dv or state_shape[2] != dk) return error.TensorShape;
     const n_heads: c_int = state_shape[0];
     const g = Geometry.init(@intCast(n_heads));
-    const proj: c_int = @intCast(g.projected);
     const ch: c_int = @intCast(g.channels);
     const out_dim: c_int = @intCast(g.output_dim);
-    const g_dim: c_int = @intCast(g.gate_dim);
-    const rows = try mlp.rows(qkv_gate, proj);
+    const rows = try mlp.rows(q, @intCast(g.q_dim));
     if (rows > @divTrunc(@as(c_int, std.math.maxInt(c_int)), @divExact(out_dim, 2)) or !(opts.eps > 0)) return error.TensorShape;
-    try mlp.check(gates, .bfloat16, &.{ rows, g_dim });
+    try mlp.check(k, .bfloat16, &.{ rows, @intCast(g.k_dim) });
+    try mlp.check(v, .bfloat16, &.{ rows, updates * out_dim });
+    try mlp.check(wo_gate, .bfloat16, &.{ rows, out_dim });
+    try mlp.check(decay, .bfloat16, &.{ rows, n_heads });
+    try mlp.check(beta, .bfloat16, &.{ rows, updates * n_heads });
     try mlp.check(p.conv, .bfloat16, &.{ ch, 4 });
     try mlp.check(p.a_log, .float32, &.{n_heads});
     try mlp.check(p.dt_bias, .float32, &.{n_heads});
@@ -310,16 +312,18 @@ pub fn applyProjected(cache: *Cache, qkv_gate: Arr, gates: Arr, p: Params, opts:
     try conv.addOutput(&.{ rows, ch }, .float32);
     try conv.addTemplate("HEADS", .{ .int = n_heads });
     try conv.addTemplate("COLD", .{ .boolean = cache.cold });
-    try api.launchInPlace(try kernel(specs[0]), &.{ qkv_gate, p.conv }, &conv, &.{ cache.hist, z });
+    try api.launchInPlace(try kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z });
 
-    var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
+    const prefill = @import("mistral5_gdp_prefill.zig");
+    var step: api.KernelConfig = if (rows >= 16) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, dv, dk }, .float32);
     try step.addOutput(&.{ rows, out_dim }, .float32);
     try step.addTemplate("HEADS", .{ .int = n_heads });
     try step.addTemplate("COLD", .{ .boolean = cache.cold });
     try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
     try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
-    try api.launchInPlace(try kernel(specs[1]), &.{ z, gates, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
+    const step_k = if (rows >= 16) try kernel(prefill.specs[0]) else try kernel(specs[1]);
+    try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
 
     cache.cold = false;
     const gate_threads = rows * @divExact(out_dim, 2);
@@ -329,16 +333,24 @@ pub fn applyProjected(cache: *Cache, qkv_gate: Arr, gates: Arr, p: Params, opts:
     try gate.addTemplate("HEADS", .{ .int = n_heads });
     try gate.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
     try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
-    return api.launch1(try kernel(specs[2]), &.{ y, qkv_gate, p.o_norm }, &gate);
+    return api.launch1(try kernel(specs[2]), &.{ y, wo_gate, p.o_norm }, &gate);
 }
 
 /// Dense BF16 projections, checkpoint weights [out,in].
 pub fn forward(cache: *Cache, x: Arr, w: Weights, opts: Options) !Arr {
-    const qkv_gate = try mlp.linear(x, w.wqkv_gate);
-    defer api.free(qkv_gate);
-    const gates = try mlp.linear(x, w.w_decay_beta);
-    defer api.free(gates);
-    const y = try applyProjected(cache, qkv_gate, gates, w.params, opts);
+    const q = try mlp.linear(x, w.wq);
+    defer api.free(q);
+    const k = try mlp.linear(x, w.wk);
+    defer api.free(k);
+    const v = try mlp.linear(x, w.wv);
+    defer api.free(v);
+    const wo_gate = try mlp.linear(x, w.wo_gate);
+    defer api.free(wo_gate);
+    const decay = try mlp.linear(x, w.w_decay);
+    defer api.free(decay);
+    const beta = try mlp.linear(x, w.w_beta);
+    defer api.free(beta);
+    const y = try applySeparate(cache, q, k, v, wo_gate, decay, beta, w.params, opts);
     defer api.free(y);
     return mlp.linear(y, w.wo);
 }

@@ -139,14 +139,20 @@ pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
 
 fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config) !Arr {
     const inputs = try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta });
-    const qkv = try o.concat(inputs[0..4], 1);
-    const gates = try o.concat(inputs[4..], 1);
-    const y = try o.own(try @import("mistral5_gdp.zig").applyProjected(&req.cache.gdpSlice()[slot], qkv, gates, .{
+    const gdp = @import("mistral5_gdp.zig");
+    const cache = &req.cache.gdpSlice()[slot];
+    const params: gdp.Params = .{
         .conv = w.conv,
         .a_log = w.A_log,
         .dt_bias = w.dt_bias,
         .o_norm = w.o_norm,
-    }, .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound }));
+    };
+    const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
+    const y = try o.own(if (req.verify) |*v| blk: {
+        v.clearSlot(slot);
+        v.gdp_count = @max(v.gdp_count, @as(u16, @intCast(slot + 1)));
+        break :blk try @import("mistral5_gdp_trace.zig").applySeparateTrace(cache, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
+    } else try gdp.applySeparate(cache, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], params, opts));
     return linear(o, y, w.wo);
 }
 

@@ -1,0 +1,144 @@
+//! Per-token GDP checkpoints for speculative target verification.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const custom = @import("../tensor/metallib_custom.zig");
+const mlp = @import("mistral5_mlp.zig");
+const gdp = @import("mistral5_gdp.zig");
+const Arr = api.Arr;
+
+// The final outer block in both base kernels is the token loop. Insert the
+// checkpoint before its closing brace so all arithmetic stays shared.
+fn traced(comptime base: custom.KernelSpec, comptime name: []const u8, comptime store: []const u8) custom.KernelSpec {
+    @setEvalBranchQuota(20000);
+    const end = std.mem.lastIndexOf(u8, base.source, "\n}") orelse @compileError("missing GDP token loop");
+    var spec = base;
+    spec.name = base.name ++ "_trace";
+    spec.source = base.source[0..end] ++ "\n" ++ store ++ base.source[end..];
+    spec.outputs = base.outputs ++ &[_]custom.OutputSlot{mlp.output(name, .float32)};
+    return spec;
+}
+
+pub const specs = [_]custom.KernelSpec{
+    traced(gdp.specs[0], "hist_seq",
+        \\  for (uint r=0; r<3; ++r)
+        \\    for (uint j=0; j<4; ++j) hist_seq[(size_t(t)*3+r)*ch+c+j]=p[r][j];
+    ),
+    traced(gdp.specs[1], "state_seq",
+        \\  for (uint j=0; j<4; ++j) state_seq[(size_t(t)*out_dim+i)*128+col+j]=s[j];
+    ),
+};
+
+fn traceShape(t: c_int, heads: c_int) !struct { state: [4]c_int, hist: [3]c_int } {
+    if (t < 1 or t > @import("mistral5_mtp.zig").max_rows) return error.TensorShape;
+    const g = gdp.Geometry.init(@intCast(heads));
+    return .{ .state = .{ t, heads, gdp.dv, gdp.dk }, .hist = .{ t, 3, @intCast(g.channels) } };
+}
+
+fn fresh(shape: []const c_int) !Arr {
+    return api.core_mod.handle(try api.core_mod.fresh(.float32, shape));
+}
+
+/// Each BF16 projection must have contiguous rows.
+/// Derives head count dynamically from `cache.state` (24 for Nano, 40 for Flash).
+/// On a failed launch discard the slot or restore its snapshot.
+pub fn applySeparateTrace(cache: *gdp.Cache, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: gdp.Params, opts: gdp.Options, out_state_seq: *Arr, out_hist_seq: *Arr) !Arr {
+    const state_shape = api.getShape(cache.state);
+    if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != gdp.dv or state_shape[2] != gdp.dk) return error.TensorShape;
+    const n_heads: c_int = state_shape[0];
+    const g = gdp.Geometry.init(@intCast(n_heads));
+    const ch: c_int = @intCast(g.channels);
+    const out_dim: c_int = @intCast(g.output_dim);
+    const rows = try mlp.rows(q, @intCast(g.q_dim));
+    const shape = try traceShape(rows, n_heads);
+    if (!(opts.eps > 0)) return error.TensorShape;
+    try mlp.check(k, .bfloat16, &.{ rows, @intCast(g.k_dim) });
+    try mlp.check(v, .bfloat16, &.{ rows, gdp.updates * out_dim });
+    try mlp.check(wo_gate, .bfloat16, &.{ rows, out_dim });
+    try mlp.check(decay, .bfloat16, &.{ rows, n_heads });
+    try mlp.check(beta, .bfloat16, &.{ rows, gdp.updates * n_heads });
+    try mlp.check(p.conv, .bfloat16, &.{ ch, 4 });
+    try mlp.check(p.a_log, .float32, &.{n_heads});
+    try mlp.check(p.dt_bias, .float32, &.{n_heads});
+    try mlp.check(p.o_norm, .bfloat16, &.{out_dim});
+    try mlp.check(cache.hist, .float32, &.{ 3, ch });
+    const state_seq = try fresh(&shape.state);
+    errdefer api.free(state_seq);
+    const hist_seq = try fresh(&shape.hist);
+    errdefer api.free(hist_seq);
+    const z = try fresh(&.{ rows, ch });
+    defer api.free(z);
+    const y = try fresh(&.{ rows, out_dim });
+    defer api.free(y);
+    const conv_threads = @divExact(ch, 4);
+    const conv_tg: c_int = if (@rem(conv_threads, 128) == 0) 128 else 32;
+    var conv: api.KernelConfig = .{ .grid = .{ conv_threads, 1, 1 }, .group = .{ conv_tg, 1, 1 } };
+    try conv.addOutput(&.{ 3, ch }, .float32);
+    try conv.addOutput(&.{ rows, ch }, .float32);
+    try conv.addOutput(&shape.hist, .float32);
+    try conv.addTemplate("HEADS", .{ .int = n_heads });
+    try conv.addTemplate("COLD", .{ .boolean = cache.cold });
+    try api.launchInPlace(try mlp.kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z, hist_seq });
+
+    var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
+    try step.addOutput(&.{ n_heads, gdp.dv, gdp.dk }, .float32);
+    try step.addOutput(&.{ rows, out_dim }, .float32);
+    try step.addOutput(&shape.state, .float32);
+    try step.addTemplate("HEADS", .{ .int = n_heads });
+    try step.addTemplate("COLD", .{ .boolean = cache.cold });
+    try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
+    try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
+    try api.launchInPlace(try mlp.kernel(specs[1]), &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y, state_seq });
+
+    cache.cold = false;
+    const gate_threads = rows * @divExact(out_dim, 2);
+    const gate_tg: c_int = if (@rem(gate_threads, 128) == 0) 128 else 32;
+    var gate: api.KernelConfig = .{ .grid = .{ gate_threads, 1, 1 }, .group = .{ gate_tg, 1, 1 } };
+    try gate.addOutput(&.{ rows, out_dim }, .bfloat16);
+    try gate.addTemplate("HEADS", .{ .int = n_heads });
+    try gate.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
+    try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
+    const result = try api.launch1(try mlp.kernel(gdp.specs[2]), &.{ y, wo_gate, p.o_norm }, &gate);
+    out_state_seq.* = state_seq;
+    out_hist_seq.* = hist_seq;
+    return result;
+}
+
+pub fn checkTraceShapes() !void {
+    for ([_]c_int{ 24, 40 }) |heads| {
+        for (1..5) |n| {
+            const t: c_int = @intCast(n);
+            const shape = try traceShape(t, heads);
+            try std.testing.expectEqualSlices(c_int, &.{ t, heads, 64, 128 }, &shape.state);
+            try std.testing.expectEqualSlices(c_int, &.{ t, 3, heads * 704 }, &shape.hist);
+        }
+    }
+    try std.testing.expectError(error.TensorShape, traceShape(5, 24));
+    try std.testing.expectError(error.TensorShape, traceShape(0, 40));
+}
+
+pub fn checkCpuPrefixes() !void {
+    const Head = struct {
+        state: [gdp.dv][gdp.dk]f32 = @splat(@splat(0.125)),
+        hist: [3]f32 = .{ 1, -2, 3 },
+
+        fn append(self: *@This(), id: u32) void {
+            const z = gdp.convCpu(&self.hist, @floatFromInt(id), .{ 0.25, -0.5, 0.125, 1 });
+            const q: [gdp.dk]f32 = @splat(0.01);
+            const k: [3][gdp.dk]f32 = @splat(@splat(0.03));
+            const values: [3][gdp.dv]f32 = @splat(@splat(z));
+            _ = gdp.stepCpu(&self.state, &q, &k, &values, 0.9, .{ 0.2, 0.5, 0.8 });
+        }
+    };
+    const ids = [_]u32{ 2, 7, 1, 4 };
+    var trace: [ids.len]Head = undefined;
+    var live: Head = .{};
+    for (ids, &trace) |id, *checkpoint| {
+        live.append(id);
+        checkpoint.* = live;
+    }
+    for (0..ids.len) |accepted| {
+        var fresh_head: Head = .{};
+        for (ids[0 .. accepted + 1]) |id| fresh_head.append(id);
+        try std.testing.expectEqualDeep(fresh_head, trace[accepted]);
+    }
+}
