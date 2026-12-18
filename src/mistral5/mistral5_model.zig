@@ -59,6 +59,16 @@ fn restoreRow(comptime rank: usize, dst: Arr, seq: Arr, checkpoint: usize) !void
     defer api.free(row);
     const view = try api.reshape(row, shape);
     defer api.free(view);
+    // Verification normally reads back its decision before rollback. Never stall an
+    // in-flight pass or write planned scratch from the host.
+    const core = api.core_mod;
+    if (!core.planActive() and api.isAvailable(dst) and api.isAvailable(view)) {
+        const src = try core.hostRead(core.of(view));
+        const out = try core.hostBytes(core.of(dst));
+        if (src.len != out.len) return error.TensorShape;
+        @memcpy(out, src);
+        return;
+    }
     try api.copyInto(dst, view);
 }
 
@@ -173,6 +183,7 @@ pub const Request = struct {
 };
 
 pub fn rows(x: Arr, start: usize, end: usize) !Arr {
+    if (start == 0 and end == api.getShape(x)[0]) return api.retain(x);
     return api.slice(x, &.{ @intCast(start), 0 }, &.{ @intCast(end), api.getShape(x)[1] }, &.{ 1, 1 });
 }
 
@@ -316,22 +327,25 @@ pub const Model = struct {
                 defer api.free(e);
                 const prev = if (n > 1) try rows(h, first -| 1, n - 1) else api.none;
                 defer api.free(prev);
-                const history = if (first != 0) try api.retain(prev) else if (n == 1) try api.retain(r.hidden) else try api.concat(&.{ r.hidden, prev }, 0);
-                defer api.free(history);
+                const joined = if (first == 0 and n > 1) try api.concat(&.{ r.hidden, prev }, 0) else api.none;
+                defer api.free(joined);
+                const history = if (first != 0) prev else if (n == 1) r.hidden else joined;
                 api.free(try predict(self, r, pos, e, history));
             }
         }
         const last = try rows(h, n - 1, n);
         defer api.free(last);
-        const saved = try api.copyOwned(last);
+        // Keep a standalone row without pinning a full prefill or verify sequence.
+        const saved = if (api.core_mod.of(last).store.len == bytes(last)) try api.retain(last) else try api.copyOwned(last);
         api.free(r.hidden);
         r.hidden = saved;
     }
 
     fn updateHistory(self: *Model, r: *Request, emb: Arr, h: Arr, n: usize, rest: usize, comptime predict: anytype) !void {
         if (r.verify) |*v| {
-            if (r.mtp_enabled) v.emb_seq = try api.copyOwned(emb);
-            v.hidden_seq = try api.copyOwned(h);
+            // Both forward outputs are immutable through finish or abort.
+            if (r.mtp_enabled) v.emb_seq = try api.retain(emb);
+            v.hidden_seq = try api.retain(h);
             v.recorded = true;
         } else if (r.mtp_enabled) {
             if (n == 1 and !(self.plain_keep_hidden and r.plain_keep_hidden)) {
@@ -511,7 +525,7 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     };
     const y = try trace.applyPackedTrace(layer, packed_bf, params, .{}, &v.gdp_state_seq[0], &v.gdp_hist_seq[0]);
     defer api.free(y);
-    v.hidden_seq = try api.copyOwned(xf);
+    v.hidden_seq = try api.retain(xf);
     v.recorded = true;
     try r.cache.advance(ids.len);
     try std.testing.expectEqual(before + (ids.len + 1) * r.cache.fixedBytes() + @sizeOf(@TypeOf(x)), r.residentBytes());
@@ -524,7 +538,11 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
         gdp.rowCpuFor(1, &cpu, &hist, row, &@splat(0), &filter, .{0}, .{0}, &@splat(0), .{}, &out);
     }
     var m: Model = undefined;
+    try api.synchronize(api.stream());
+    const dispatches = api.core_mod.stats().dispatches;
     try m.finishVerify(&r, accepted);
+    // Only the compact hidden handover may dispatch.
+    try std.testing.expect(api.core_mod.stats().dispatches - dispatches <= 1);
     try std.testing.expect(r.verify == null and !layer.cold and layer.state.ctx == original);
     try std.testing.expectEqual(3 + accepted + 1, r.position());
     try std.testing.expectEqualSlices(f32, &x[accepted], try api.data(f32, r.hidden));
@@ -609,6 +627,7 @@ test "mistral5 deferred prime matches eager pairs and handover across verify wid
     defer scope.end();
 
     var m: Model = undefined;
+    m.plain_keep_hidden = true;
     var r: Request = .{ .limit = 14, .mtp_enabled = true, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
     defer r.deinit();
     r.cache.spec = r.spec;
@@ -635,6 +654,8 @@ test "mistral5 deferred prime matches eager pairs and handover across verify wid
             const seq = try rows(h, 0, n);
             defer api.free(seq);
             try m.updateHistory(&r, emb, seq, n, 0, recordPairs);
+            try std.testing.expectEqual(api.core_mod.storeKey(emb), api.core_mod.storeKey(r.verify.?.emb_seq));
+            try std.testing.expectEqual(api.core_mod.storeKey(seq), api.core_mod.storeKey(r.verify.?.hidden_seq));
             try r.cache.advance(n);
             try std.testing.expectEqual(states[0], (try api.data(u8, r.hidden))[0]);
             try m.finishRecorded(&r, accepted, recordPairs);

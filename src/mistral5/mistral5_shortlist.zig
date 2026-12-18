@@ -1,5 +1,5 @@
 //! Draft-only H128 shortlist. Each strided bucket contributes one FAST8 rerank candidate.
-//! For Gaussian weights, 1.23 times mean absolute weight is about 0.98 standard deviations.
+//! The coarse2 metallib entry points consume one weight sign bit and two activation planes.
 const std = @import("std");
 const mlp = @import("mistral5_mlp.zig");
 const api = @import("../tensor/api.zig");
@@ -15,23 +15,15 @@ pub const specs = [_]mlp.custom.KernelSpec{
         .source =
         \\const uint v=threadgroup_position_in_grid.x, l=thread_index_in_simdgroup;
         \\const uint d=w_shape[1], n=w_shape[0];
-        \\const device char4* row=(const device char4*)(w+v*d);
-        \\float sum=0;
-        \\for(uint j=l;j<d/4;j+=32)
-        \\    sum+=dot(abs(float4(row[j])),float4(float(sc[(j/32)*n+v])));
-        \\const float scale=simd_sum(sum)*(1.23f/float(d));
-        \\if(l==0) scales[v]=half(scale);
-        \\for(uint j=l;j<d/16;j+=32){
-        \\    const float g=float(sc[(j/8)*n+v]);
-        \\    uint word=0;
-        \\    #pragma unroll
-        \\    for(uint k=0;k<4;k++){
-        \\        float4 z=float4(row[4*j+k])*g;
-        \\        uint4 q=select(uint4(0),uint4(1),z>=-scale)+select(uint4(0),uint4(1),z>=0.f)+select(uint4(0),uint4(1),z>=scale);
-        \\        word|=(q.x|(q.y<<2)|(q.z<<4)|(q.w<<6))<<(8*k);
-        \\    }
-        \\    codes[v*(d/16)+j]=word;
+        \\float sum=0.f;
+        \\for(uint j=0;j<d/32;j++){
+        \\    float z=float(w[v*d+32*j+l])*float(sc[(j/4)*n+v]);
+        \\    sum+=abs(z);
+        \\    uint word=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
+        \\    if(l==0) codes[v*(d/32)+j]=word;
         \\}
+        \\float mean=simd_sum(sum)/float(d);
+        \\if(l==0) scales[v]=half(mean);
         ,
     },
     .{
@@ -42,50 +34,45 @@ pub const specs = [_]mlp.custom.KernelSpec{
         .source =
         \\const uint b=threadgroup_position_in_grid.x, l=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
         \\const uint width=codes_shape[1], stride=threadgroups_per_grid.x;
-        \\threadgroup uint4 x_s[768];
-        \\const device uint4* x4=(const device uint4*)x;
-        \\const bool cached=width<=384;
-        \\if(cached){
-        \\    for(uint i=sg*32+l;i<2*width;i+=128) x_s[i]=x4[i];
-        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\threadgroup uint4 signs[64], high[64];
+        \\threadgroup float peaks[4];
+        \\threadgroup uint winners[4];
+        \\float sum=0.f;
+        \\for(uint j=sg;j<width;j+=4) sum+=abs(float(x[32*j+l]));
+        \\sum=simd_sum(sum);
+        \\if(l==0) peaks[sg]=sum;
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\const float thr=(peaks[0]+peaks[1]+peaks[2]+peaks[3])*(0.7979f/float(32*width));
+        \\for(uint j=sg;j<width;j+=4){
+        \\    float z=float(x[32*j+l]);
+        \\    uint s=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
+        \\    uint h=uint(static_cast<simd_vote::vote_t>(simd_ballot(abs(z)>=thr)));
+        \\    if(l==0){
+        \\        ((threadgroup uint*)signs)[j]=s;
+        \\        ((threadgroup uint*)high)[j]=h;
+        \\    }
         \\}
-        \\// Reuse the last 16 BF16 slots for reduction. Only a full cache reads them.
-        \\threadgroup uint* peaks=(threadgroup uint*)(x_s+766);
-        \\threadgroup uint* winners=(threadgroup uint*)(x_s+767);
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\// Center before applying each row's scale, including an odd high-bit count.
+        \\uint extra=0;
+        \\for(uint j=l;j<width;j+=32) extra+=popcount(((threadgroup uint*)high)[j]);
+        \\const int bias=int(32*width+simd_sum(extra));
         \\float best=-INFINITY;
         \\uint id=0xffffffffu;
         \\for(uint v=b+sg*stride;v<uint(codes_shape[0]);v+=4*stride){
-        \\    float acc=0.f;
-        \\    for(uint j=l;j<width;j+=32){
-        \\        uint bits;
-        \\        if((width&3u)==0){
-        \\            // Route each word back to its original lane to preserve the FP32 reduction.
-        \\            const uint base=j-l;
-        \\            uint4 words=0;
-        \\            if(l<8 && base+4*l<width)
-        \\                words=((const device uint4*)(codes+v*width+base))[l];
-        \\            words=simd_shuffle(words,ushort(l>>2));
-        \\            bits=words[l&3];
-        \\        }else bits=codes[v*width+j];
-        \\        const uint4 lo=cached?x_s[2*j]:x4[2*j];
-        \\        const uint4 hi=cached?x_s[2*j+1]:x4[2*j+1];
-        \\        const bfloat4 a[4]={as_type<bfloat4>(lo.xy),as_type<bfloat4>(lo.zw),
-        \\                            as_type<bfloat4>(hi.xy),as_type<bfloat4>(hi.zw)};
-        \\        #pragma unroll
-        \\        for(uint k=0;k<4;k++){
-        \\            float4 q=float4((uint4(bits)>>uint4(0,2,4,6))&3u)-1.5f;
-        \\            acc+=dot(float4(a[k]),q);
-        \\            bits>>=8;
-        \\        }
+        \\    uint acc=0;
+        \\    for(uint j=l;j<width/4;j+=32){
+        \\        uint4 agree=~(((const device uint4*)codes)[v*(width/4)+j]^signs[j]);
+        \\        uint4 counts=popcount(agree)+popcount(agree&high[j]);
+        \\        acc+=counts.x+counts.y+counts.z+counts.w;
         \\    }
-        \\    float score=simd_sum(acc)*float(scales[v]);
+        \\    float score=float(2*int(simd_sum(acc))-bias)*float(scales[v]);
         \\    if(score>best){best=score;id=v;}
         \\}
-        \\if(width==384) threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if(l==0){peaks[sg]=as_type<uint>(best); winners[sg]=id;}
+        \\if(l==0){peaks[sg]=best; winners[sg]=id;}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\if(sg==0){
-        \\    float val=as_type<float>(peaks[l&3]);
+        \\    float val=peaks[l&3];
         \\    float peak=simd_max(val);
         \\    uint win=simd_min(val==peak?winners[l&3]:0xffffffffu);
         \\    if(l==0) ids[b]=win==0xffffffffu?b:win;
@@ -156,6 +143,13 @@ pub const specs = [_]mlp.custom.KernelSpec{
 };
 
 const buckets = 1024;
+
+// Limit collisions to two rows per bucket on small heads. Rerank uses four SIMD groups.
+fn candidateCount(v: c_int) c_int {
+    if (v > 4 * buckets) return buckets;
+    return @max(buckets, 4 * @divTrunc(v + 7, 8));
+}
+
 pub const Pick = struct { id: u32, conf: f32 };
 
 const Model = @import("mistral5_model.zig").Model;
@@ -174,7 +168,7 @@ fn coarse(m: *Model, d: c_int, v: c_int) !?[2]A {
     // Scratch recorded in a plan cannot escape into persistent storage.
     if (core.planActive() or core.poolGate() != .open) return null;
     if (core.poolLimit()) |limit| {
-        const bytes = @as(u64, @intCast(v)) * (@as(u64, @intCast(d)) / 4 + 2);
+        const bytes = @as(u64, @intCast(v)) * (@as(u64, @intCast(d)) / 8 + 2);
         if (bytes > limit -| (core.poolTotal() -| core.poolFree())) return null;
     }
     try store.map.ensureUnusedCapacity(2);
@@ -183,7 +177,7 @@ fn coarse(m: *Model, d: c_int, v: c_int) !?[2]A {
     const sk = try store.allocator.dupe(u8, scale_key);
     errdefer store.allocator.free(sk);
     var cfg: api.KernelConfig = .{ .grid = .{ 32 * v, 1, 1 }, .group = .{ 32, 1, 1 } };
-    try cfg.addOutput(&.{ v, @divExact(d, 16) }, .uint32);
+    try cfg.addOutput(&.{ v, @divExact(d, 32) }, .uint32);
     try cfg.addOutput(&.{v}, .float16);
     const pair = try api.launch2(try mlp.kernel(specs[0]), &.{ o.weight, o.scales }, &cfg);
     store.map.putAssumeCapacityNoClobber(k, pair[0]);
@@ -211,16 +205,17 @@ pub fn pickDraft(m: *Model, h: A) !Pick {
     const v: c_int = @intCast(m.config.vocab_size);
     const d: c_int = @intCast(m.config.dim);
     if (try mlp.rows(h, d) != 1) return error.TensorShape;
-    if (o.mode == .fast8 and v >= buckets and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
+    if (o.mode == .fast8 and v >= buckets and d <= 8192 and @mod(d, 128) == 0 and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
         if (try coarse(m, d, v)) |pair| {
             const x = try fast8.rotateA16Rows(m.s, h);
             defer api.free(x);
-            var cfg: api.KernelConfig = .{ .grid = .{ 128 * buckets, 1, 1 }, .group = .{ 128, 1, 1 } };
-            try cfg.addOutput(&.{buckets}, .uint32);
+            const groups = candidateCount(v);
+            var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+            try cfg.addOutput(&.{groups}, .uint32);
             const ids = try api.launch1(try mlp.kernel(specs[1]), &.{ x, pair[0], pair[1] }, &cfg);
             defer api.free(ids);
-            var rerank: api.KernelConfig = .{ .grid = .{ 32 * buckets, 1, 1 }, .group = .{ 128, 1, 1 } };
-            try rerank.addOutput(&.{buckets}, .float32);
+            var rerank: api.KernelConfig = .{ .grid = .{ 32 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+            try rerank.addOutput(&.{groups}, .float32);
             const scores = try api.launch1(try mlp.kernel(specs[2]), &.{ x, o.weight, o.scales, ids }, &rerank);
             defer api.free(scores);
             return pick(scores, ids, m.config.vocab_size);
@@ -233,17 +228,10 @@ pub fn pickDraft(m: *Model, h: A) !Pick {
     return pick(flat, null, m.config.vocab_size);
 }
 
-fn pack(row: [16]f32, s: f32) u32 {
+fn pack(row: [32]f32) u32 {
     var bits: u32 = 0;
-    for (row, 0..) |v, i| {
-        const code: u32 = if (v < -s) 0 else if (v < 0) 1 else if (v < s) 2 else 3;
-        bits |= code << @intCast(i * 2);
-    }
+    for (row, 0..) |v, i| bits |= @as(u32, @intFromBool(v >= 0)) << @intCast(i);
     return bits;
-}
-
-fn unpack(word: u32, j: usize) f32 {
-    return @as(f32, @floatFromInt((word >> @intCast(j * 2)) & 3)) - 1.5;
 }
 
 fn referencePick(scores: []const f32, ids: []const u32) Pick {
@@ -257,9 +245,9 @@ fn referencePick(scores: []const f32, ids: []const u32) Pick {
 }
 
 pub fn checkPacking() !void {
-    const row = [_]f32{ -2, -1, 0, 1, -2, -1, 0, 1, -2, -1, 0, 1, -2, -1, 0, 1 };
-    try std.testing.expectEqual(@as(u32, 0xe4e4e4e4), pack(row, 1));
-    for (0..16) |j| try std.testing.expectEqual(row[j] + 0.5, unpack(pack(row, 1), j));
+    var row: [32]f32 = undefined;
+    for (&row, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 4)) - 2;
+    try std.testing.expectEqual(@as(u32, 0xcccccccc), pack(row));
 }
 
 pub fn checkConfidence() !void {
@@ -282,29 +270,37 @@ pub fn checkRecall() !void {
         for (&a) |*f| f.* = rng.floatNorm(f32);
         vec.* = a;
     }
+    const quant = try std.testing.allocator.alloc(Batch, x.len);
+    defer std.testing.allocator.free(quant);
+    const zero: Batch = @splat(0);
+    const one: Batch = @splat(1);
+    var mean = zero;
+    for (x) |vec| mean += @abs(vec);
+    const threshold = mean * @as(Batch, @splat(0.7979 / 3072.0));
+    for (x, quant) |vec, *q| {
+        const mag = one + @select(f32, @abs(vec) >= threshold, one, zero);
+        q.* = @select(f32, vec >= zero, mag, -mag);
+    }
     const neg: Batch = @splat(-std.math.inf(f32));
     var peak = neg;
     var retained = neg;
-    for (0..buckets) |_| {
+    const groups: usize = comptime candidateCount(4096);
+    for (0..groups) |_| {
         var best = neg;
         var exact = neg;
-        for (0..4096 / buckets) |_| {
+        for (0..4096 / groups) |_| {
             var w: [3072]f32 = undefined;
             var sum: f32 = 0;
             for (&w) |*f| {
                 f.* = rng.floatNorm(f32);
                 sum += @abs(f.*);
             }
-            const scale = sum * (1.23 / 3072.0);
+            const scale = sum / 3072.0;
             var a: Batch = @splat(0);
             var b: Batch = @splat(0);
-            for (0..192) |i| {
-                const word = pack(w[i * 16 ..][0..16].*, scale);
-                for (0..16) |j| {
-                    const k = i * 16 + j;
-                    a = @mulAdd(Batch, x[k], @splat(w[k]), a);
-                    b = @mulAdd(Batch, x[k], @splat(unpack(word, j)), b);
-                }
+            for (w, 0..) |weight, k| {
+                a = @mulAdd(Batch, x[k], @splat(weight), a);
+                b += if (weight >= 0) quant[k] else -quant[k];
             }
             b *= @as(Batch, @splat(scale));
             peak = @max(peak, a);
@@ -319,6 +315,7 @@ pub fn checkRecall() !void {
 }
 
 pub fn checkGpu() !void {
+    try checkSpikedRecall();
     for ([_]f32{ 0, @log(19.0), 100 }, [_]f32{ 0, 2.944439, 12 }) |gap, expected| {
         const scores = try api.newData(&[2]f32{ gap, 0 }, &.{2}, .float32);
         defer api.free(scores);
@@ -360,6 +357,18 @@ pub fn checkGpu() !void {
     try std.testing.expectApproxEqAbs(@min(12, -@log((buckets - 1) * tail)), first.conf, 1e-4);
     try std.testing.expectEqual(first, try pickDraft(&m, x));
     try std.testing.expectEqual(2, m.storage.map.count());
+    const packed_rows = (try coarse(&m, 128, 2048)).?;
+    try std.testing.expectEqual(2048 * 4, api.size(packed_rows[0]));
+    const codes = try api.data(u32, packed_rows[0]);
+    const means = try api.data(f16, packed_rows[1]);
+    try std.testing.expectEqual(0, means[0]);
+    try std.testing.expectEqual(1, means[1573]);
+    try std.testing.expectEqual(std.math.maxInt(u32), codes[0]);
+    for (0..4) |j| {
+        var row: [32]f32 = undefined;
+        for (&row, 0..) |*a, i| a.* = @floatFromInt(w[1573 * 128 + 32 * j + i]);
+        try std.testing.expectEqual(pack(row), codes[1573 * 4 + j]);
+    }
 
     full = true;
     const all = try pickDraft(&m, x);
@@ -375,4 +384,59 @@ pub fn checkGpu() !void {
     const tied = try pickDraft(&m, x);
     try std.testing.expectEqual(0, tied.id);
     try std.testing.expectApproxEqAbs(@as(f32, -@log(2047.0)), tied.conf, 1e-6);
+}
+
+fn checkSpikedRecall() !void {
+    const d = 5632;
+    const v = 32768;
+    const trials = 100;
+    try std.testing.expectEqual(1024, candidateCount(v));
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(42);
+    const rng = prng.random();
+    const h = try alloc.alloc(u16, trials * d);
+    defer alloc.free(h);
+    for (h) |*a| a.* = @intCast(@as(u32, @bitCast(rng.floatNorm(f32))) >> 16);
+    const inputs = try api.newData(h.ptr, &.{ trials, d }, .bfloat16);
+    defer api.free(inputs);
+    var m: Model = undefined;
+    m.s = api.stream();
+    m.storage = @import("../trunk.zig").Weights.init(alloc);
+    defer m.storage.deinit();
+    m.config.dim = d;
+    m.config.vocab_size = v;
+    const rotated = try fast8.rotateA16Rows(m.s, inputs);
+    defer api.free(rotated);
+    const x = try api.data(u16, rotated);
+    const w = try alloc.alloc(i8, v * d);
+    defer alloc.free(w);
+    for (w) |*a| a.* = @intFromFloat(@round(std.math.clamp(rng.floatNorm(f32) * 24, -127, 127)));
+    // Add a correlated component to a different row for each query.
+    for (0..trials) |i| {
+        const id = (i * 7919 + 1573) % v;
+        for (w[id * d ..][0..d], x[i * d ..][0..d]) |*a, bits| {
+            const z: f32 = @bitCast(@as(u32, bits) << 16);
+            a.* +|= @intFromFloat(@round(6 * z));
+        }
+    }
+    const sc = try alloc.alloc(f16, v * (d / 128));
+    defer alloc.free(sc);
+    @memset(sc, 1.0 / 24.0);
+    m.weights.output = .{ .mode = .fast8, .weight = try api.newData(w.ptr, &.{ v, d }, .int8) };
+    defer api.free(m.weights.output.weight);
+    m.weights.output.scales = try api.newData(sc.ptr, &.{ d / 128, v }, .float16);
+    defer api.free(m.weights.output.scales);
+    const previous = full;
+    defer full = previous;
+    for (0..trials) |i| {
+        const row: c_int = @intCast(i);
+        const input_row = try api.slice(inputs, &.{ row, 0 }, &.{ row + 1, d }, &.{ 1, 1 });
+        defer api.free(input_row);
+        full = true;
+        const exact = try pickDraft(&m, input_row);
+        try std.testing.expectEqual((i * 7919 + 1573) % v, exact.id);
+        full = false;
+        try std.testing.expectEqual(exact.id, (try pickDraft(&m, input_row)).id);
+    }
+    try std.testing.expectEqual(2, m.storage.map.count());
 }

@@ -367,6 +367,31 @@ pub const MSL_HEADER: [:0]const u8 =
     \\  return char4(row[i0], row[i1], row[i2], row[i3]);
     \\}
     \\
+    \\struct Fast6G1Block16 {
+    \\  uint2 h2;
+    \\  uint l4;
+    \\  uint meta;
+    \\};
+    \\static inline Fast6G1Block16 fast6_g1_load16(const device uint* blk, uint meta, uint sub16) {
+    \\  return {((const device uint2*)blk)[sub16], blk[16u + sub16], meta};
+    \\}
+    \\__attribute__((always_inline)) static inline void fast6_g1_decode16(
+    \\    Fast6G1Block16 data,
+    \\    uint sub16,
+    \\    thread char4& q0,
+    \\    thread char4& q1,
+    \\    thread char4& q2,
+    \\    thread char4& q3
+    \\) {
+    \\  const uint2 h2 = data.h2;
+    \\  const uint l4 = data.l4, meta_u16 = data.meta;
+    \\  const constant int8_t* row = FAST6_G1_BOOK_I8 + ((meta_u16 & 15u) << 7u);
+    \\  const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
+    \\  q0 = fast6_g1_decode4(row, ushort(h2.x & 0xFFFFu), uchar( l4         & 0xFFu),  mask16         & 15u);
+    \\  q1 = fast6_g1_decode4(row, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
+    \\  q2 = fast6_g1_decode4(row, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
+    \\  q3 = fast6_g1_decode4(row, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
+    \\}
     \\__attribute__((always_inline)) static inline void fast6_g1_decode16(
     \\    const device uint* blk,
     \\    uint meta_u16,
@@ -376,14 +401,7 @@ pub const MSL_HEADER: [:0]const u8 =
     \\    thread char4& q2,
     \\    thread char4& q3
     \\) {
-    \\  const constant int8_t* row = FAST6_G1_BOOK_I8 + ((meta_u16 & 15u) << 7u);
-    \\  const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
-    \\  const uint2 h2 = ((const device uint2*)blk)[sub16];
-    \\  const uint l4 = blk[16u + sub16];
-    \\  q0 = fast6_g1_decode4(row, ushort(h2.x & 0xFFFFu), uchar( l4         & 0xFFu),  mask16         & 15u);
-    \\  q1 = fast6_g1_decode4(row, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
-    \\  q2 = fast6_g1_decode4(row, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
-    \\  q3 = fast6_g1_decode4(row, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
+    \\  fast6_g1_decode16(fast6_g1_load16(blk, meta_u16, sub16), sub16, q0, q1, q2, q3);
     \\}
     \\
     \\__attribute__((always_inline)) static inline float fast6_g1_dot16_a16(

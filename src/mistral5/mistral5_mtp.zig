@@ -30,9 +30,9 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
 
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
     return if (xfm.config.hidden_size <= 4096)
-        .{ .plain_ms = 11.0, .step_ms = 1.2, .draft_ms = 1.6 }
+        .{ .plain_ms = 9.0, .step_ms = 0.9, .draft_ms = 1.2 }
     else
-        .{ .plain_ms = 26.0, .step_ms = 3.0, .draft_ms = 2.8 };
+        .{ .plain_ms = 23.6, .step_ms = 2.8, .draft_ms = 2.0 };
 }
 
 pub fn stageBlock(_: *const Trunk) u32 {
@@ -43,7 +43,7 @@ const shortlist = @import("mistral5_shortlist.zig");
 const Pick = shortlist.Pick;
 const sampler = @import("../sampler.zig");
 const spec = @import("../spec_commit.zig");
-pub const early_stop_cum_p: f32 = 0.15;
+pub const early_stop_cum_p: f32 = 0.22;
 
 const Sample = struct {
     sampling: sampler.SamplingParams,
@@ -91,7 +91,7 @@ fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: us
         if (early_stop and k < n) {
             const p = 1 / (1 + @exp(-pick.conf));
             cum_p *= p;
-            if (cum_p < early_stop_cum_p or (i >= 1 and p < 0.20)) break;
+            if (cum_p < early_stop_cum_p or (i >= 1 and p < 0.30)) break;
         }
     }
     if (k < n and vocab != 0) logits = try allocator.realloc(logits, k * vocab);
@@ -221,13 +221,15 @@ test "mistral5 draft Gaussian 4096 x 3072 coarse2 bucket recall exceeds 99 perce
 test "mistral5 draft chain stops on cumulative confidence and preserves confident depth" {
     const Probe = struct {
         p: f32,
+        first: ?f32 = null,
         calls: usize = 0,
         fn step(self: *@This(), id: u32, _: []f32, _: usize) !Pick {
             self.calls += 1;
-            return .{ .id = id + 1, .conf = @log(self.p / (1 - self.p)) };
+            const p = if (self.calls == 1) self.first orelse self.p else self.p;
+            return .{ .id = id + 1, .conf = @log(p / (1 - p)) };
         }
     };
-    for ([_]f32{ 0.93, 0.45, 0.25, 0.1 }, [_]usize{ 6, 3, 2, 1 }) |p, k| {
+    for ([_]f32{ 0.90, 0.55, 0.45, 0.25, 0.20 }, [_]usize{ 6, 3, 2, 2, 1 }) |p, k| {
         var probe: Probe = .{ .p = p };
         var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
         defer d.deinit();
@@ -236,6 +238,10 @@ test "mistral5 draft chain stops on cumulative confidence and preserves confiden
         try std.testing.expectEqual(k + 1, d.ids.len);
         try std.testing.expectEqual(7 + k, d.ids[k]);
     }
+    var weak: Probe = .{ .first = 0.95, .p = 0.28 };
+    var d = try chain(std.testing.allocator, &weak, 7, depth, 0, true);
+    defer d.deinit();
+    try std.testing.expectEqual(2, weak.calls);
 }
 
 test "mistral5 draft chain keeps sampled rows paired through a stop and forced width" {
@@ -265,4 +271,13 @@ test "mistral5 draft chain keeps sampled rows paired through a stop and forced w
             try std.testing.expectApproxEqAbs(-@log(@as(f32, 2)), d.conf[i], 1e-6);
         }
     }
+}
+
+test "mistral5 draft solo priors split at Nano width" {
+    const Priors = @import("../drafter_rows.zig").CostPriors;
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .hidden_size = 4096 };
+    try std.testing.expectEqual(Priors{ .plain_ms = 9.0, .step_ms = 0.9, .draft_ms = 1.2 }, soloCostPriors(&xfm).?);
+    xfm.config.hidden_size = 4097;
+    try std.testing.expectEqual(Priors{ .plain_ms = 23.6, .step_ms = 2.8, .draft_ms = 2.0 }, soloCostPriors(&xfm).?);
 }

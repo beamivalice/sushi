@@ -290,42 +290,54 @@ pub const nax_source =
     \\uint a0=FUSE_ACT?slots[r0]/uint(TOPK):r0, a1=FUSE_ACT?slots[r1]/uint(TOPK):r1;
     \\if(tile>=N) return;
     \\size_t bank=size_t(offs16[e])*16;
-    \\alignas(8) threadgroup uint bT_tg[8][2][32];
-    \\alignas(4) threadgroup uchar exps[64];
+    \\alignas(8) threadgroup uint2 bT_tg[2][8][2][16];
+    \\alignas(4) threadgroup uchar exps[2][64];
     \\constexpr auto desc=matmul2d_descriptor(16,16,32,false,true,false,matmul2d_descriptor::mode::multiply);
     \\matmul2d<desc,execution_simdgroup> op;
     \\float4 acc[4]={};
     \\M5Meta meta=M5_META;
-    \\uint scale_row=tile+sg*32+lane;
+    \\uint scale_row=tile+(sg&1)*32+lane;
     \\uint padding=meta.mode==2?scale_row*((4-blocks%4)%4):0;
-    \\uint origin=blocks && meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
+    \\uint origin=sg<4 && blocks && meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
     \\uint wr=tile+sg*8+oy;
     \\uint dst=oy%4+(lane&1)*4+(oy&4)*2;
     \\uint part=(sg>>1)+((lane&8)>>1);
-    \\for(uint k=0;k<blocks;k++){
-    \\    size_t p=bank+size_t(wr)*(K/2)+k*16+ox;
-    \\    uint word=wr<N?*reinterpret_cast<const device uint*>(w+p):0;
-    \\    // Retire readers before reusing the single tile.
+    \\for(uint k=0;k<blocks;k+=2){
+    \\    // Adjacent lanes load the same eight bytes of successive blocks.
+    \\    uint block=k+(lane&1);
+    \\    size_t p=bank+size_t(wr)*(K/2)+block*16+(lane&8);
+    \\    uint2 pair=wr<N && block<blocks?*(const device uint2*)(w+p):uint2(0);
+    \\    // Exchange the inner words to keep both threadgroup stores contiguous.
+    \\    uint other=simd_shuffle_xor((lane&1)?pair.x:pair.y,1);
+    \\    uint2 words=(lane&1)?uint2(other,pair.y):uint2(pair.x,other);
     \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    *(threadgroup uint2*)&bT_tg[part][sg&1][2*dst]=uint2(unpack4(ushort(word)),unpack4(ushort(word>>16)));
-    \\    if(sg<2) exps[sg*32+lane]=scale_row<N?M5_SCALE(scale_row,k):0;
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint h=0;h<2;h++){
+    \\        uint word=words[h];
+    \\        bT_tg[h][part][sg&1][dst]=uint2(unpack4(ushort(word)),unpack4(ushort(word>>16)));
+    \\    }
+    \\    if(sg<4 && scale_row<N && k+(sg>>1)<blocks)
+    \\        exps[sg>>1][(sg&1)*32+lane]=M5_SCALE(scale_row,k+(sg>>1));
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(m<live && tile+(sg&1)*32<N){
+    \\    if(m>=live || tile+(sg&1)*32>=N) continue;
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint t=0;t<2;t++){
+    \\        if(k+t>=blocks) break;
     \\        auto left=op.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
     \\        auto right=op.get_right_input_cooperative_tensor<int8_t,int8_t,int32_t>();
     \\        auto c=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,metal::remove_addrspace_t<decltype(right)>,int32_t>();
     \\        thread uint *ap=(thread uint*)&left, *bp=(thread uint*)&right;
-    \\        const device int8_t *x0=x+size_t(a0)*stride+k*32+ox;
-    \\        const device int8_t *x1=x+size_t(a1)*stride+k*32+ox;
+    \\        const device int8_t *x0=x+size_t(a0)*stride+(k+t)*32+ox;
+    \\        const device int8_t *x1=x+size_t(a1)*stride+(k+t)*32+ox;
     \\        ap[0]=*(const device uint*)x0; ap[1]=*(const device uint*)x1;
     \\        ap[2]=*(const device uint*)(x0+16); ap[3]=*(const device uint*)(x1+16);
-    \\        float s0=0.5f*xs[size_t(a0)*(stride/32)+k], s1=0.5f*xs[size_t(a1)*(stride/32)+k];
+    \\        float s0=0.5f*xs[size_t(a0)*(stride/32)+k+t], s1=0.5f*xs[size_t(a1)*(stride/32)+k+t];
     \\        #pragma clang loop unroll(disable)
     \\        for(uint j=0;j<2;j++){
     \\            #pragma clang loop unroll(full)
-    \\            for(uint h=0;h<4;h++) bp[h]=bT_tg[(h>>1)*4+(sg&1)*2+j][h&1][lane];
+    \\            for(uint h=0;h<4;h++) bp[h]=bT_tg[t][(h>>1)*4+(sg&1)*2+j][h&1][lane>>1][lane&1];
     \\            op.run(left,right,c);
-    \\            float4 sw=weight_scale(*(threadgroup uchar4*)(exps+col+16*j));
+    \\            float4 sw=weight_scale(*(threadgroup uchar4*)(exps[t]+col+16*j));
     \\            #pragma clang loop unroll(full)
     \\            for(uint i=0;i<4;i++){
     \\                // Rotate twice per K block to keep both tiles in registers.
