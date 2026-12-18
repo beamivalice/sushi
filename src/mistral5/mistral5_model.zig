@@ -26,15 +26,15 @@ const Verify = struct {
     n: usize,
     emb_seq: Arr = api.none,
     hidden_seq: Arr = api.none,
-    gdp_state_seq: [state.max_gdp]Arr = @splat(api.none),
+    // The forward slot holds a single post-state and compact replay inputs.
+    gdp_state_seq: [state.max_gdp]@import("mistral5_gdp_trace.zig").Replay = @splat(.{}),
     gdp_hist_seq: [state.max_gdp]Arr = @splat(api.none),
     gdp_count: u16 = 0,
     recorded: bool = false,
 
     pub fn clearSlot(v: *Verify, slot: usize) void {
-        api.free(v.gdp_state_seq[slot]);
+        v.gdp_state_seq[slot].deinit();
         api.free(v.gdp_hist_seq[slot]);
-        v.gdp_state_seq[slot] = api.none;
         v.gdp_hist_seq[slot] = api.none;
     }
 
@@ -95,7 +95,10 @@ pub const Request = struct {
         if (self.verify) |*v| {
             total += bytes(v.hidden_seq) + bytes(v.emb_seq);
             if (v.hidden.ctx != null and (self.hidden.ctx == null or api.core_mod.storeKey(v.hidden) != api.core_mod.storeKey(self.hidden))) total += bytes(v.hidden);
-            for (0..v.gdp_count) |i| total += bytes(v.gdp_state_seq[i]) + bytes(v.gdp_hist_seq[i]);
+            for (0..v.gdp_count) |i| {
+                const saved = &v.gdp_state_seq[i];
+                total += bytes(saved.post) + bytes(saved.z) + bytes(saved.decay) + bytes(saved.beta) + bytes(v.gdp_hist_seq[i]);
+            }
         }
         return total;
     }
@@ -167,12 +170,6 @@ pub const Request = struct {
         const v = if (self.verify) |*p| p else return;
         for (self.cache.gdp[0..v.gdp_count], 0..) |*layer, i| {
             layer.cold = v.gdp_cold[i];
-            if (layer.cold) continue;
-            // Convolution may have run even if the recurrent step failed.
-            if (v.gdp_hist_seq[i].ctx != null)
-                restoreRow(2, layer.hist, v.gdp_hist_seq[i], 0) catch return self.reset();
-            if (v.gdp_state_seq[i].ctx != null)
-                restoreRow(3, layer.state, v.gdp_state_seq[i], 0) catch return self.reset();
         }
         self.cache.pos = v.mark_pos;
         api.free(self.hidden);
@@ -470,14 +467,13 @@ pub const Model = struct {
     fn finishRecorded(self: *Model, r: *Request, accepted: usize, comptime predict: anytype) !void {
         const v = &r.verify.?;
         const pos = try v.commitPos(accepted);
-        if (accepted + 1 != v.n) {
-            for (r.cache.gdpSlice(), 0..) |*layer, slot| {
-                try restoreRow(3, layer.state, v.gdp_state_seq[slot], accepted + 1);
-                try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
-                layer.cold = false;
-            }
-        }
         try self.primeAt(r, v.mark_pos, v.emb_seq, v.hidden_seq, accepted + 1, 0, predict);
+        // Once a prefix has been replayed in place, abort cannot undo it.
+        errdefer r.reset();
+        for (r.cache.gdpSlice(), 0..) |*layer, slot| {
+            try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
+            try v.gdp_state_seq[slot].commit(layer, accepted + 1, v.n);
+        }
         r.cache.pos = pos;
         r.dropVerify();
     }
@@ -601,7 +597,8 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     v.hidden_seq = try api.retain(xf);
     v.recorded = true;
     try r.cache.advance(ids.len);
-    try std.testing.expectEqual(before + (ids.len + 1) * r.cache.fixedBytes() + @sizeOf(@TypeOf(x)), r.residentBytes());
+    const trace_bytes = (64 * 128 + (ids.len + 1) * 3 * g.channels + ids.len * g.channels) * 4 + ids.len * 4 * 2;
+    try std.testing.expectEqual(before + trace_bytes + @sizeOf(@TypeOf(x)), r.residentBytes());
 
     var cpu: [1][64][128]f32 = @splat(@splat(@splat(0)));
     var hist: [3][g.channels]f32 = @splat(@splat(0));
@@ -614,8 +611,8 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
     try api.synchronize(api.stream());
     const dispatches = api.core_mod.stats().dispatches;
     try m.finishVerify(&r, accepted);
-    // Only the compact hidden handover may dispatch.
-    try std.testing.expect(api.core_mod.stats().dispatches - dispatches <= 1);
+    // One replay and at most one compact hidden handover.
+    try std.testing.expect(api.core_mod.stats().dispatches - dispatches <= 2);
     try std.testing.expect(r.verify == null and !layer.cold and layer.state.ctx == original);
     try std.testing.expectEqual(3 + accepted + 1, r.position());
     try std.testing.expectEqualSlices(f32, &x[accepted], try api.data(f32, r.hidden));
@@ -665,7 +662,7 @@ test "mistral5 recorded verify abort handles cold, convolution-only and untouche
     const ch = comptime @import("mistral5_gdp.zig").Geometry.init(1).channels;
     const history: [3][3 * ch]f32 = .{ @splat(1), @splat(2), @splat(3) };
     r.verify.?.gdp_hist_seq[1] = try api.newData(&history, &.{ 3, 3, ch }, .float32);
-    try restoreRow(2, layers[1].hist, r.verify.?.gdp_hist_seq[1], 1);
+    try restoreRow(2, layers[1].hist, r.verify.?.gdp_hist_seq[1], 0);
     r.abortVerify();
     try std.testing.expect(r.verify == null and layers[0].cold);
     try std.testing.expect(!layers[1].cold and layers[1].state.ctx == state_ctx);

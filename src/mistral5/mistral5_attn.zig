@@ -227,116 +227,123 @@ pub const mma_source =
     \\uint tid=thread_position_in_threadgroup.x, sg=tid/32, lane=tid%32;
     \\uint visible=uint(start[0])+t+1, n=min(visible,2048u);
     \\size_t base=(size_t(t)*N_HEADS+h0)*256;
-    \\uint r_sg=(sg>>2)*8, k_half=(sg>>1)&1, c_sg=(sg&1)*8;
-    \\threadgroup float B_s[16][65], S_s[2][16][17];
-    \\threadgroup float m_s[16], z_s[16], alpha_s[16];
-    \\threadgroup uint idx_s[16];
-    \\threadgroup uchar val_s[16];
+    \\uint r=((lane>>2)&4)|((lane>>1)&3), c=(((lane>>2)&2)|(lane&1))*4, d=sg*32;
+    \\uint h=tid/16, sub=tid%16;
+    \\alignas(16) threadgroup float scratch[2048];
+    \\auto row = [&](uint p) -> uint {
+    \\    if(p>=n) return visible;
+    \\    return visible<=2048u ? p : uint(ids[size_t(t)*2048+p]);
+    \\};
     \\
-    \\// Each lane owns two adjacent columns of one row in each 8x8 fragment.
-    \\uint h_lane=r_sg+((lane>>2)&4)+((lane>>1)&3);
-    \\uint col_lane=(sg&3)*64+((lane>>1)&4)+2*(lane&1);
-    \\uint b_row=tid/16, dk=(tid%16)*4;
-    \\// Q is invariant across sparse tiles. Keep the lane's BF16 pairs in registers.
-    \\bfloat2 query[16];
+    \\// Each group owns 32 channels of Q, K and O across all sixteen heads.
+    \\constexpr auto desc=mpp::tensor_ops::matmul2d_descriptor(16,32,32,false,true,true,
+    \\    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    \\mpp::tensor_ops::matmul2d<desc,metal::execution_simdgroup> op;
+    \\auto qa=op.get_left_input_cooperative_tensor<bfloat,bfloat,float>();
+    \\auto kb=op.get_right_input_cooperative_tensor<bfloat,bfloat,float>();
     \\#pragma clang loop unroll(full)
-    \\for(uint i=0;i<16;i++) {
-    \\    uint d=(i/4)*64+k_half*32+(i%4)*8+col_lane%8;
-    \\    query[i]=*reinterpret_cast<const device bfloat2*>(q+base+h_lane*256+d);
+    \\for(uint i=0;i<4;i++) {
+    \\    bfloat4 x=*reinterpret_cast<const device bfloat4*>(q+base+(r+8*(i&1))*256+d+c*2+4*(i/2));
+    \\    for(uint j=0;j<4;j++) qa[i*4+j]=x[j];
     \\}
-    \\simdgroup_float8x8 o_acc[8];
+    \\constexpr auto pv_desc=mpp::tensor_ops::matmul2d_descriptor(16,32,32,false,false,true,
+    \\    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    \\mpp::tensor_ops::matmul2d<pv_desc,metal::execution_simdgroup> pv;
+    \\auto pa=pv.get_left_input_cooperative_tensor<bfloat,bfloat,float>();
+    \\auto residual=pv.get_left_input_cooperative_tensor<bfloat,bfloat,float>();
+    \\auto vb=pv.get_right_input_cooperative_tensor<bfloat,bfloat,float>();
+    \\auto acc=pv.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(pa)>,metal::remove_addrspace_t<decltype(vb)>,float>();
     \\#pragma clang loop unroll(full)
-    \\for(uint j=0;j<8;j++) o_acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    \\if(tid<16) { m_s[tid]=-INFINITY; z_s[tid]=0.f; }
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for(uint b0=0;b0<n;b0+=16) {
-    \\    if(tid<16) {
-    \\        uint p=b0+tid;
-    \\        bool ok=p<n;
-    \\        uint j=ok ? (visible<=2048u ? p : uint(ids[size_t(t)*2048u+p])) : 0u;
-    \\        idx_s[tid]=j;
-    \\        val_s[tid]=ok && j<visible;
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\
-    \\    // Two SIMD groups per key tile split each 64-wide dot product in half.
-    \\    simdgroup_float8x8 s_acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\for(uint i=0;i<16;i++) acc[i]=0;
+    \\float peak=-INFINITY, z=0;
+    \\for(uint b=0;b<n;b+=32) {
+    \\    auto s=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qa)>,metal::remove_addrspace_t<decltype(kb)>,float>();
     \\    #pragma clang loop unroll(full)
-    \\    for(uint k0=0;k0<256;k0+=64) {
-    \\        float4 k=val_s[b_row] ? m5_kv4(cache,idx_s[b_row],k0+dk,FP8) : float4(0);
-    \\        for(uint u=0;u<4;u++) B_s[b_row][dk+u]=k[u];
+    \\    for(uint i=0;i<16;i++) s[i]=0;
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint i=0;i<4;i++) {
+    \\        uint k=row(b+r+8*i);
+    \\        for(uint a=0;a<2;a++) {
+    \\            bfloat4 x=k<visible ? bfloat4(m5_kv4(cache,k,d+c*2+a*4,FP8)) : bfloat4(0);
+    \\            for(uint j=0;j<4;j++) kb[a*16+i*4+j]=x[j];
+    \\        }
+    \\    }
+    \\    op.run(qa,kb,s);
+    \\
+    \\    // Reduce eight partial dots in two 16-key passes through the same 8 KiB.
+    \\    float score[2];
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint a=0;a<2;a++) {
+    \\        for(uint i=0;i<2;i++) {
+    \\            uint u=a*8+i*4;
+    \\            *reinterpret_cast<threadgroup float4*>(scratch+sg*256+(r+i*8)*16+c)=float4(s[u],s[u+1],s[u+2],s[u+3]);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        float dot=0;
+    \\        for(uint i=0;i<8;i++) dot+=scratch[i*256+tid];
+    \\        score[a]=row(b+a*16+sub)<visible ? dot*0.0625f : -INFINITY;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    float next=max(peak,max(score[0],score[1]));
+    \\    for(ushort step=8;step;step>>=1) next=max(next,simd_shuffle_xor(next,step));
+    \\    float alpha=z>0 ? precise::exp(peak-next) : 0;
+    \\    float sum=0;
+    \\    for(uint a=0;a<2;a++) {
+    \\        float p=score[a]>-INFINITY ? precise::exp(score[a]-next) : 0;
+    \\        scratch[a*256+tid]=p;
+    \\        sum+=p;
+    \\    }
+    \\    for(ushort step=8;step;step>>=1) sum+=simd_shuffle_xor(sum,step);
+    \\    z=z*alpha+sum;
+    \\    peak=next;
+    \\    if(sub==0) scratch[512+h]=alpha;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint i=0;i<16;i++) acc[i]*=scratch[512+r+8*((i/4)&1)];
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint i=0;i<4;i++) {
+    \\        float4 p=*reinterpret_cast<threadgroup float4*>(scratch+(i/2)*256+(r+8*(i&1))*16+c);
+    \\        for(uint j=0;j<4;j++) {
+    \\            pa[i*4+j]=bfloat(p[j]);
+    \\            residual[i*4+j]=bfloat(p[j]-float(bfloat(p[j])));
+    \\        }
+    \\    }
+    \\
+    \\    // Stage sixteen V rows once, swizzling the channel bands across banks.
+    \\    threadgroup bfloat4* vs=reinterpret_cast<threadgroup bfloat4*>(scratch);
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint a=0;a<2;a++) {
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        uint v=row(b+a*16+h);
+    \\        for(uint i=0;i<4;i++) {
+    \\            uint col=i*16+sub;
+    \\            vs[h*64+(col^((h&7)*8))]=v<visible ? bfloat4(m5_kv4(cache,v,256+col*4,FP8)) : bfloat4(0);
+    \\        }
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        #pragma clang loop unroll(full)
     \\        for(uint i=0;i<4;i++) {
-    \\            simdgroup_float8x8 qa,kb;
-    \\            for(uint u=0;u<2;u++) qa.thread_elements()[u]=float(query[k0/16+i][u]);
-    \\            simdgroup_load(kb,&B_s[c_sg][k_half*32+i*8],65,ulong2(0,0),true);
-    \\            simdgroup_multiply_accumulate(s_acc,qa,kb,s_acc);
+    \\            bfloat4 x=vs[(r+8*(i&1))*64+(((d+c)/4+4*(i/2))^(r*8))];
+    \\            for(uint j=0;j<4;j++) vb[a*16+i*4+j]=x[j];
     \\        }
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
-    \\    simdgroup_store(s_acc,&S_s[k_half][r_sg][c_sg],17);
+    \\    pv.run(residual,vb,acc);
+    \\    pv.run(pa,vb,acc);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\
-    \\    if(tid<16) {
-    \\        uint h=tid;
-    \\        float peak=-INFINITY;
-    \\        for(uint b=0;b<16;b++) {
-    \\            float s=val_s[b] ? (S_s[0][h][b]+S_s[1][h][b])*0.0625f : -INFINITY;
-    \\            S_s[0][h][b]=s;
-    \\            peak=max(peak,s);
-    \\        }
-    \\        float next=max(m_s[h],peak);
-    \\        float a=z_s[h]>0.f ? precise::exp(m_s[h]-next) : 0.f;
-    \\        float sum_p=0.f;
-    \\        for(uint b=0;b<16;b++) {
-    \\            float p=val_s[b] && next>-INFINITY ? precise::exp(S_s[0][h][b]-next) : 0.f;
-    \\            S_s[0][h][b]=p;
-    \\            sum_p+=p;
-    \\        }
-    \\        alpha_s[h]=a;
-    \\        z_s[h]=z_s[h]*a+sum_p;
-    \\        m_s[h]=next;
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    float alpha=alpha_s[h_lane];
-    \\    simdgroup_float8x8 pa0,pa1;
-    \\    simdgroup_load(pa0,&S_s[0][r_sg][0],17);
-    \\    simdgroup_load(pa1,&S_s[0][r_sg][8],17);
-    \\
-    \\    // Stage 16 columns from each 64-column band so all groups work on every slice.
-    \\    #pragma clang loop unroll(full)
-    \\    for(uint slice=0;slice<4;slice++) {
-    \\        uint d=256+(dk/16)*64+slice*16+dk%16;
-    \\        float4 v=val_s[b_row] ? m5_kv4(cache,idx_s[b_row],d,FP8) : float4(0);
-    \\        for(uint u=0;u<4;u++) B_s[b_row][dk+u]=v[u];
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint j=0;j<2;j++) {
-    \\            uint col=(sg&3)*16+j*8, tile=slice*2+j;
-    \\            simdgroup_float8x8 vb;
-    \\            o_acc[tile].thread_elements()[0]*=alpha;
-    \\            o_acc[tile].thread_elements()[1]*=alpha;
-    \\            simdgroup_load(vb,&B_s[0][col],65);
-    \\            simdgroup_multiply_accumulate(o_acc[tile],pa0,vb,o_acc[tile]);
-    \\            simdgroup_load(vb,&B_s[8][col],65);
-    \\            simdgroup_multiply_accumulate(o_acc[tile],pa1,vb,o_acc[tile]);
-    \\        }
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    }
     \\}
-    \\float z=z_s[h_lane];
+    \\if(sub==0) scratch[h]=z;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\#pragma clang loop unroll(full)
-    \\for(uint j=0;j<8;j++) {
-    \\    for(uint u=0;u<2;u++)
-    \\        out[base+h_lane*256+col_lane+j*8+u]=bfloat16_t(z>0.f ? o_acc[j].thread_elements()[u]/z : 0.f);
+    \\for(uint i=0;i<16;i++) {
+    \\    uint head=r+8*((i/4)&1);
+    \\    float denom=scratch[head];
+    \\    out[base+head*256+d+c+16*(i/8)+i%4]=bfloat(denom>0 ? acc[i]/denom : 0);
     \\}
 ;
 
 pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_kv_write", .source = store_source, .header = idx.fp8_header, .inputs = &.{ input("k", .bfloat16), input("v", .bfloat16), input("start", .int32) }, .outputs = &.{output("cache", .uint8)}, .params = &.{.{ .name = "FP8", .kind = .fc_bool }} },
     .{ .name = "sushi_m5_sparse_mqa", .source = attention_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
-    .{ .name = "sushi_m5_sparse_mqa_mma", .source = mma_source, .header = mma_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
+    .{ .name = "sushi_m5_sparse_mqa_mma", .source = mma_source, .nax = true, .header = mma_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_split", .source = split_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{ output("part_out", .float32), output("part_ml", .float32) }, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_reduce", .source = reduce_source, .inputs = &.{ input("part_out", .float32), input("part_ml", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "N_HEADS", .kind = .fc_int }} },
 };
@@ -357,6 +364,28 @@ pub fn attentionInto(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, out: A, r
     api.free(try attentionImpl(q, k, v, cache, p0, picks, dst));
 }
 
+pub fn writeKv(k: A, v: A, cache: A, p0: c_int) !void {
+    const dims = api.getShape(k);
+    if (dims.len != 2) return error.TensorShape;
+    api.free(try writeKvStart(k, v, cache, p0, dims[0]));
+}
+
+fn writeKvStart(k: A, v: A, cache: A, p0: c_int, t: c_int) !A {
+    try mlp.check(k, .bfloat16, &.{ t, 256 });
+    try mlp.check(v, .bfloat16, &.{ t, 256 });
+    const c_dims = api.getShape(cache);
+    if (c_dims.len != 2 or (c_dims[1] != fp8_row_bytes and c_dims[1] != bf16_row_bytes)) return error.TensorShape;
+    const fp8 = c_dims[1] == fp8_row_bytes;
+    try idx.capacity(cache, c_dims[1], p0, t);
+    const start = try api.newData(&p0, &.{1}, .int32);
+    errdefer api.free(start);
+    var cfg: api.KernelConfig = .{ .grid = .{ 128, t, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(c_dims, .uint8);
+    try cfg.addTemplate("FP8", .{ .boolean = fp8 });
+    try api.launchInPlace(try mlp.kernel(specs[0]), &.{ k, v, start }, &cfg, &.{cache});
+    return start;
+}
+
 fn attentionImpl(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, dst: A) !A {
     const q_dims = api.getShape(q);
     if (q_dims.len != 2 or q_dims[0] <= 0 or q_dims[1] <= 0 or @rem(q_dims[1], 256) != 0 or api.dtype(q) != .bfloat16) return error.TensorShape;
@@ -364,21 +393,13 @@ fn attentionImpl(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, dst: A) !A {
     const q_width = q_dims[1];
     const n_heads = @divExact(q_width, 256);
     if (n_heads > 128) return error.TensorShape;
-    try mlp.check(k, .bfloat16, &.{ t, 256 });
-    try mlp.check(v, .bfloat16, &.{ t, 256 });
-    const c_dims = api.getShape(cache);
-    if (c_dims.len != 2 or (c_dims[1] != fp8_row_bytes and c_dims[1] != bf16_row_bytes)) return error.TensorShape;
-    const fp8 = c_dims[1] == fp8_row_bytes;
-    try idx.capacity(cache, c_dims[1], p0, t);
-    if (picks) |ids| try mlp.check(ids, .int32, &.{ t, idx.topk }) else if (p0 + t > idx.topk) return error.MissingIndices;
-    const start = try api.newData(&p0, &.{1}, .int32);
+    if (picks) |ids| try mlp.check(ids, .int32, &.{ t, idx.topk }) else if (p0 > idx.topk - t) return error.MissingIndices;
+    const start = try writeKvStart(k, v, cache, p0, t);
     defer api.free(start);
-    var cfg: api.KernelConfig = .{ .grid = .{ 128, t, 1 }, .group = .{ 32, 1, 1 } };
-    try cfg.addOutput(c_dims, .uint8);
-    try cfg.addTemplate("FP8", .{ .boolean = fp8 });
-    try api.launchInPlace(try mlp.kernel(specs[0]), &.{ k, v, start }, &cfg, &.{cache});
+    const fp8 = api.getShape(cache)[1] == fp8_row_bytes;
+    var cfg: api.KernelConfig = .{};
     const inputs = [_]A{ q, cache, picks orelse start, start };
-    switch (try attentionConfig(&cfg, t, n_heads, fp8, p0)) {
+    switch (try attentionConfig(&cfg, t, n_heads, fp8, p0, @import("sushi_device").current().has(.matrix_g17))) {
         inline 1, 2 => |i| return api.launchInto(try mlp.kernel(specs[i]), &inputs, &cfg, dst),
         3 => {
             const parts = try api.launch2(try mlp.kernel(specs[3]), &inputs, &cfg);
@@ -396,8 +417,8 @@ fn reduceConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int) !void {
     try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
 }
 
-fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, p0: c_int) !usize {
-    const mma = @rem(n_heads, 16) == 0 and t >= 16;
+fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, p0: c_int, nax: bool) !usize {
+    const mma = nax and @rem(n_heads, 16) == 0 and t >= 16;
     const split = @rem(n_heads, 16) == 0 and t < 16 and p0 + t >= 256;
     if (split) {
         const splits: c_int = 8;
@@ -555,11 +576,15 @@ test "mistral5 NoPE FP8 and BF16 row scales, causal mask and sparse gather" {
 }
 
 test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
+    try std.testing.expect(specs[2].nax);
+    var scalar: api.KernelConfig = .{};
+    try std.testing.expectEqual(1, try attentionConfig(&scalar, 16, 32, true, 4096, false));
+    try std.testing.expectEqual([3]c_int{ 32 * 256, 16, 1 }, scalar.grid);
     for ([_]c_int{ 1, 2, 4, 8, 16, 32, 17 }) |heads| {
         for ([_]bool{ true, false }) |fp8| {
             for ([_]c_int{ 1, 2, 3, 5, 6, 7, 15, 16, 19 }) |t| {
                 var cfg: api.KernelConfig = .{};
-                const spec = specs[try attentionConfig(&cfg, t, heads, fp8, 255 - t)];
+                const spec = specs[try attentionConfig(&cfg, t, heads, fp8, 255 - t, true)];
                 const fallback = heads < 16 or heads == 17 or t < 16;
                 try std.testing.expectEqualStrings(if (fallback) "sushi_m5_sparse_mqa" else "sushi_m5_sparse_mqa_mma", spec.name);
                 try std.testing.expectEqual([3]c_int{ if (fallback) heads * 256 else @divExact(heads, 16) * 256, t, 1 }, cfg.grid);
@@ -572,7 +597,7 @@ test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
                 try std.testing.expectEqual(fp8, cfg.targs[1].value.boolean);
                 for ([_]c_int{ 256, 9216 }) |end| {
                     var long: api.KernelConfig = .{};
-                    const selected = specs[try attentionConfig(&long, t, heads, fp8, end - t)];
+                    const selected = specs[try attentionConfig(&long, t, heads, fp8, end - t, true)];
                     if (@rem(heads, 16) != 0 or t >= 16) {
                         try std.testing.expectEqualStrings(spec.name, selected.name);
                         continue;

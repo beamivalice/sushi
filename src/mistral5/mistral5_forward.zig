@@ -39,6 +39,24 @@ fn canFuseRotate(x: Arr, w: W.DenseLin) bool {
     return dims.len >= 2 and dims[0] <= 8 and @rem(dims[dims.len - 1], 128) == 0;
 }
 
+fn canFuseQuantDims(rows: c_int, d: c_int, w: W.DenseLin, nax: bool) bool {
+    return nax and w.mode == .fast6_g1 and rows > 8 and d > 0 and d <= 16896 and @rem(d, 128) == 0;
+}
+
+fn canFuseQuant(x: Arr, w: W.DenseLin) bool {
+    const dims = api.getShape(x);
+    return dims.len == 2 and canFuseQuantDims(dims[0], dims[1], w, @import("../nax_gate.zig").verifyQmmNaxAvailable());
+}
+
+fn canFuseQuantStreams(streams: Arr, w: W.DenseLin) bool {
+    const dims = api.getShape(streams);
+    return dims.len == 2 and @rem(dims[1], 3) == 0 and canFuseQuantDims(dims[0], @divExact(dims[1], 3), w, @import("../nax_gate.zig").verifyQmmNaxAvailable());
+}
+
+fn linearPreQuant(o: *Ops, qa: fast6.QuantizedActivation, w: W.DenseLin) !Arr {
+    return o.own(try fast6.linearPreQuant(o.s, qa, w.weight, w.scales, .bfloat16));
+}
+
 fn linearMaybeRotated(o: *Ops, x: Arr, w: W.DenseLin, rotated: bool) !Arr {
     if (rotated and w.mode == .fast6_g1) return o.own(try fast6.linearRotated(o.s, x, w.weight, w.scales));
     return linear(o, x, w);
@@ -114,6 +132,21 @@ const Block = struct {
     }
 
     fn mix(self: *Block) !void {
+        if (self.mixer == null and self.w.attention == .gdp) {
+            const w = self.w.attention.gdp;
+            if (w.in_proj) |proj| if (canFuseQuantStreams(self.streams, proj)) {
+                const first = self.reader(self.w.attention_connection.read_logit, self.w.attention_norm);
+                const qa = try wide.readQuantized(self.streams, first);
+                defer qa.deinit();
+                const packed_in = try linearPreQuant(self.o, qa, proj);
+                const y = if (self.batch) |reqs|
+                    try gdpBatchProjected(self.o, reqs, self.slot, packed_in, undefined, w, self.c)
+                else
+                    try linear(self.o, try self.o.own(try applyGdp(self.r, self.slot, w, self.c, packed_in, undefined)), w.wo);
+                try self.write(self.w.attention_connection, y, null);
+                return;
+            };
+        }
         const rot = self.mixRotates();
         const x = self.mixer orelse try self.input(null, rot);
         const y = if (self.batch) |reqs| switch (self.w.attention) {
@@ -131,19 +164,43 @@ const Block = struct {
         return self.o.own(try wide.readRotated(self.streams, read, null, rot, false));
     }
 
+    fn ffnInputQuantized(self: *Block) !fast6.QuantizedActivation {
+        const read = self.reader(self.w.ffn_connection.?.read_logit, self.w.ffn_norm.?);
+        return wide.readQuantized(self.streams, read);
+    }
+
     fn dense(self: *Block) !void {
         const w = self.w.ffn.dense;
-        const rot1 = canFuseRotate(self.streams, w.w1);
-        const up = try linearMaybeRotated(self.o, try self.ffnInput(rot1), w.w1, rot1);
-        const rot2 = canFuseRotate(up, w.w2);
-        const act = try self.o.own(try mlp.activateScaledRotated(up, self.c.clamp_scale, rot2));
-        try self.write(self.w.ffn_connection.?, try linearMaybeRotated(self.o, act, w.w2, rot2), null);
+        const up = if (canFuseQuantStreams(self.streams, w.w1)) blk: {
+            const qa = try self.ffnInputQuantized();
+            defer qa.deinit();
+            break :blk try linearPreQuant(self.o, qa, w.w1);
+        } else blk: {
+            const rot1 = canFuseRotate(self.streams, w.w1);
+            break :blk try linearMaybeRotated(self.o, try self.ffnInput(rot1), w.w1, rot1);
+        };
+        const out = if (canFuseQuant(up, w.w2)) blk: {
+            const qa = try mlp.activateScaledQuantized(up, self.c.clamp_scale);
+            defer qa.deinit();
+            break :blk try linearPreQuant(self.o, qa, w.w2);
+        } else blk: {
+            const rot2 = canFuseRotate(up, w.w2);
+            const act = try self.o.own(try mlp.activateScaledRotated(up, self.c.clamp_scale, rot2));
+            break :blk try linearMaybeRotated(self.o, act, w.w2, rot2);
+        };
+        try self.write(self.w.ffn_connection.?, out, null);
     }
 
     fn moe(self: *Block, shortcut: Arr) !void {
         const w = self.w.ffn.moe;
-        const rot_shared = canFuseRotate(self.streams, w.shared_experts.w1);
-        const y = try expertsRotated(self.o, w, try self.ffnInput(rot_shared), shortcut, self.c, self.stream, rot_shared);
+        const shared_qa: ?fast6.QuantizedActivation = if (canFuseQuantStreams(self.streams, w.shared_experts.w1))
+            try self.ffnInputQuantized()
+        else
+            null;
+        defer if (shared_qa) |qa| qa.deinit();
+        const rot_shared = shared_qa == null and canFuseRotate(self.streams, w.shared_experts.w1);
+        const shared_in = if (shared_qa == null) try self.ffnInput(rot_shared) else api.none;
+        const y = try expertsImpl(self.o, w, shared_in, shared_qa, shortcut, self.c, self.stream, rot_shared);
         try self.write(self.w.ffn_connection.?, y.routed, y.shared);
     }
 };
@@ -211,6 +268,10 @@ fn rowViews(o: *Ops, arrays: anytype, start: usize, end: usize) !@TypeOf(arrays)
 fn gdpBatch(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
     const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
     const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
+    return gdpBatchProjected(o, groups, slot, packed_in, parts, w, c);
+}
+
+fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Arr, parts: [6]Arr, w: W.GdpW, c: *const cfg.Config) !Arr {
     var ys: [model.max_batch]Arr = undefined;
     var n_ys: usize = 0;
     var off: usize = 0;
@@ -355,6 +416,10 @@ pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const c
 }
 
 pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
+    return expertsImpl(o, w, shared, null, shortcut, c, stream, shared_rotated);
+}
+
+fn expertsImpl(o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
     const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
     const latent = try linear(o, shortcut, w.routed_expert_down_proj);
     const route_opts: moe_mod.RouteOpts = .{
@@ -368,12 +433,22 @@ pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *
         .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
         .dense, .ragged => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
     });
-    const up = try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
-    const rot_w2 = canFuseRotate(up, w.shared_experts.w2);
-    const act = try self_act(o, up, c.clamp_scale, rot_w2);
+    const up = if (shared_qa) |qa|
+        try linearPreQuant(o, qa, w.shared_experts.w1)
+    else
+        try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
+    const shared_out = if (canFuseQuant(up, w.shared_experts.w2)) blk: {
+        const qa = try mlp.activateScaledQuantized(up, c.clamp_scale);
+        defer qa.deinit();
+        break :blk try linearPreQuant(o, qa, w.shared_experts.w2);
+    } else blk: {
+        const rot_w2 = canFuseRotate(up, w.shared_experts.w2);
+        const act = try self_act(o, up, c.clamp_scale, rot_w2);
+        break :blk try linearMaybeRotated(o, act, w.shared_experts.w2, rot_w2);
+    };
     return .{
         .routed = try linearMaybeRotated(o, y, w.routed_expert_up_proj, rot_up),
-        .shared = try linearMaybeRotated(o, act, w.shared_experts.w2, rot_w2),
+        .shared = shared_out,
     };
 }
 
@@ -411,4 +486,12 @@ test "mistral5 single-row requests must cover the joined attention output" {
     var req: model.Request = undefined;
     try std.testing.expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
     try std.testing.expectEqual(1, (try singleRows(&.{&req}, &buf, &.{ 1, 128 })).len);
+}
+
+test "mistral5 A8 fusion preserves the non-NAX dense path and Flash width fallback" {
+    const w: W.DenseLin = .{ .weight = api.none, .mode = .fast6_g1 };
+    try std.testing.expect(!canFuseQuantDims(9, 5632, w, false));
+    try std.testing.expect(!canFuseQuantDims(8, 5632, w, true));
+    try std.testing.expect(canFuseQuantDims(9, 16896, w, true));
+    try std.testing.expect(!canFuseQuantDims(9, 24576, w, true));
 }

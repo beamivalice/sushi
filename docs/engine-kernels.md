@@ -174,6 +174,11 @@ outputs up to 1024 channels. The NAX path uses register tiles through 64 rows an
 threadgroup tiles above that. The GEMV row count and NAX tile size specialize static
 array bounds and thread assignments.
 
+Mistral 5 fuses H128 rotation and INT8 row quantization into the residual read or
+MLP activation only on NAX above eight rows. The activation kernel covers widths
+through 16,896. Flash's 24,576-wide activation uses standalone quantization on
+NAX. Non-NAX devices keep BF16 activations for GEMV at every row count.
+
 ## Batched Qwen4 decode overlap
 
 - Qwen4 batched S=1 forwards submit the live residual and pending MLP output every fourth layer. An explicit

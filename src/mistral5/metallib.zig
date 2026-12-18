@@ -45,8 +45,8 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 47 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 47), specs.len);
+test "mistral5 metallib catalog resolves all 48 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 48), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -151,9 +151,9 @@ test "mistral5 metallib catalog resolves all 47 Nano and Flash kernel specs" {
         },
         .{
             .name = "sushi_m5_gdp_step1",
-            .ins = &.{ .{ .name = "packed_in", .dtype = .bfloat16 }, .{ .name = "filter", .dtype = .bfloat16 }, .{ .name = "hist", .dtype = .float32 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
-            .outs = &.{ .float32, .float32, .float32 },
-            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 24 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = false } }, .{ .name = "LOWER", .value = .{ .int = 0 } } },
+            .ins = &.{ .{ .name = "packed_in", .dtype = .bfloat16 }, .{ .name = "filter", .dtype = .bfloat16 }, .{ .name = "hist", .dtype = .float32 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 }, .{ .name = "weight", .dtype = .bfloat16 } },
+            .outs = &.{ .float32, .bfloat16, .float32 },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 24 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = false } }, .{ .name = "LOWER", .value = .{ .int = 0 } }, .{ .name = "BEFORE", .value = .{ .boolean = false } }, .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } } },
         },
         .{
             .name = "sushi_mistral5_gdp_gate",
@@ -241,6 +241,12 @@ test "mistral5 metallib catalog resolves all 47 Nano and Flash kernel specs" {
         },
         .{
             .name = "sushi_m5_score_mma",
+            .ins = &.{ .{ .name = "q", .dtype = .uint8 }, .{ .name = "keys", .dtype = .uint8 }, .{ .name = "weights", .dtype = .bfloat16 }, .{ .name = "start", .dtype = .int32 } },
+            .outs = &.{.float32},
+            .targs = &.{ .{ .name = "N_HEADS", .value = .{ .int = 8 } }, .{ .name = "WSCALE", .value = .{ .int = @bitCast(@as(f32, 0.03125)) } } },
+        },
+        .{
+            .name = "sushi_m5_score_nax",
             .ins = &.{ .{ .name = "q", .dtype = .uint8 }, .{ .name = "keys", .dtype = .uint8 }, .{ .name = "weights", .dtype = .bfloat16 }, .{ .name = "start", .dtype = .int32 } },
             .outs = &.{.float32},
             .targs = &.{ .{ .name = "N_HEADS", .value = .{ .int = 8 } }, .{ .name = "WSCALE", .value = .{ .int = @bitCast(@as(f32, 0.03125)) } } },
