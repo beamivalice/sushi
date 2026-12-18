@@ -105,18 +105,10 @@ pub const ModelWeights = struct {
     }
 
     pub fn deinit(self: *ModelWeights, allocator: std.mem.Allocator) void {
-        freeGroups(allocator, self.blocks);
-        if (self.mtp) |head| if (head.moe.bank == .pair1) allocator.free(head.moe.bank.pair1.groups);
         allocator.free(self.blocks);
         self.* = undefined;
     }
 };
-
-fn freeGroups(a: std.mem.Allocator, blocks: []const BlockW) void {
-    for (blocks) |*block| {
-        if (block.ffn == .moe and block.ffn.moe.bank == .pair1) a.free(block.ffn.moe.bank.pair1.groups);
-    }
-}
 
 pub const Kind = enum {
     bf16,
@@ -260,8 +252,6 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
     const streams = try dimCast(config.wide_res.num_streams);
     const blocks = try allocator.alloc(BlockW, layers.len);
     errdefer allocator.free(blocks);
-    var initialized: usize = 0;
-    errdefer freeGroups(allocator, blocks[0..initialized]);
     var result = ModelWeights{
         .blocks = blocks,
         .has_vision = has_vision,
@@ -282,7 +272,6 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
             .attention_norm = try r.get(p, "attention_norm.weight", &.{dim}, .bf16),
             .attention = if (layer.mixer == .full_attention) .{ .dsa = try dsa(r, p, config, config.dsa) } else .{ .gdp = try gdp(r, p, config) },
         };
-        initialized = i + 1;
         if (layer.ffn == .none) continue;
         const sub = layer.ffn_sublayer orelse return error.InvalidSublayer;
         if (sub >= sub_map.len or sub_map[sub] != i) return error.InvalidSublayer;
@@ -484,43 +473,86 @@ fn mlp(r: anytype, p: []const u8, comptime name: []const u8, dim: c_int, n: c_in
         .w2 = try linear(r, p, name ++ ".w2", dim, n, scaled, pack),
     };
 }
-fn pair1Matrix(r: anytype, p: []const u8, comptime name: []const u8, count: c_int, k: c_int, n: c_int, rate: c_int) !pair1_moe.Matrix {
-    return .{
-        .trellis_pm = try r.get(p, name ++ ".trellis_pm", &.{ count, @divExact(n, 32), @divExact(k, 16), 2, rate }, .u16),
-        .suh = try r.get(p, name ++ ".suh", &.{ count, k }, .f16),
-        .svh = try r.get(p, name ++ ".svh", &.{ count, n }, .f16),
-    };
+const columns = [_][]const u8{ "w1.trellis_pm", "w1.suh", "w1.svh", "w2.trellis_pm", "w2.suh", "w2.svh" };
+
+// Plan.get validates each on-disk shape. Fold its pieces before reservation so
+// reads land directly in the six final arena slots, without a second weight copy.
+fn coalesce(plan: *@import("mistral5_store.zig").Plan, p: []const u8, groups: usize, prefixes: []const u32) !void {
+    const a = plan.src.arena.allocator();
+    const start = plan.outputs.items.len - groups * columns.len;
+    const meta = &plan.outputs.items[start - 1];
+    meta.parts = &.{};
+    meta.initial = std.mem.sliceAsBytes(prefixes);
+    const fields = plan.outputs.items[start..];
+    for (columns, 0..) |name, j| {
+        const parts = try a.alloc(std.meta.Elem(@TypeOf(fields[j].parts)), groups);
+        var size: usize = 0;
+        for (parts, 0..) |*part, i| {
+            const out = fields[i * columns.len + j];
+            part.* = out.parts[0];
+            size += out.size;
+        }
+        fields[j] = .{ .name = try std.mem.concat(a, u8, &.{ p, "experts.", name }), .shape = try a.dupe(c_int, &.{@intCast(size / 2)}), .kind = fields[j].kind, .parts = parts, .size = size };
+    }
+    plan.outputs.shrinkRetainingCapacity(start + columns.len);
 }
 
 fn pair1Bank(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.MoeConfig, meta: Pair1Meta) !pair1_moe.Pair1MoeBank {
     if ((meta.stride != 3 and meta.stride != 4) or meta.words.len == 0 or meta.words.len % meta.stride != 0 or
-        meta.words.len / meta.stride > m.num_experts or m.num_experts > 512 or
-        m.latent_dim == 0 or m.latent_dim > 2048 or m.latent_dim % 128 != 0) return error.InvalidWeightShape;
-    const latent: c_int = @intCast(m.latent_dim);
-    const groups = try a.alloc(pair1_moe.Group, meta.words.len / meta.stride);
-    errdefer a.free(groups);
-    var left = m.num_experts;
-    for (groups, 0..) |*group, i| {
-        const row = meta.words[meta.stride * i ..][0..meta.stride];
-        const count, const hidden, const rate1 = row[0..3].*;
-        const rate2 = row[row.len - 1];
-        if (count == 0 or count > left or hidden == 0 or hidden > 7168 or hidden > std.mem.alignForward(u64, m.expert_hidden_dim, 128) or hidden % 128 != 0 or
-            std.mem.indexOfScalar(u32, &pair1_moe.rates, rate1) == null or std.mem.indexOfScalar(u32, &pair1_moe.rates, rate2) == null) return error.InvalidWeightShape;
-        left -= count;
-        var buf: [96]u8 = undefined;
-        const prefix = try std.fmt.bufPrint(&buf, "{s}experts.g{d}.", .{ p, i });
-        const h = try dimCast(hidden);
-        group.* = .{
-            .count = @intCast(count),
-            .hidden = h,
-            .rate_n1 = rate1,
-            .rate_n2 = rate2,
-            .w1 = try pair1Matrix(r, prefix, "w1", @intCast(count), latent, h, @intCast(rate1)),
-            .w2 = try pair1Matrix(r, prefix, "w2", @intCast(count), h, latent, @intCast(rate2)),
-        };
+        meta.words.len / meta.stride > m.num_experts or m.num_experts > 512) return error.InvalidWeightShape;
+    const binding = @TypeOf(r.*) == Reader;
+    const planning = @TypeOf(r.*) == @import("mistral5_store.zig").Plan;
+    const groups = meta.words.len / meta.stride;
+    const prefixes = if (planning) try a.alloc(u32, meta.words.len) else {};
+    var layout = pair1_moe.Layout{ .width = m.latent_dim };
+    for (0..groups) |i| {
+        const pos = i * meta.stride;
+        const row = meta.words[pos..][0..meta.stride];
+        const base = layout.experts;
+        const count = if (binding) blk: {
+            const end = if (i + 1 == groups) m.num_experts else meta.words[pos + meta.stride] & 511;
+            if (end <= base) return error.InvalidWeightShape;
+            break :blk end - base;
+        } else row[0];
+        const hidden = if (binding) ((row[0] >> 9) & 63) * 128 else row[1];
+        const n1 = if (binding) ((row[1] & 31) + 1) * 2 else row[2];
+        const n2 = if (binding) ((row[2] & 31) + 1) * 2 else row[row.len - 1];
+        if (hidden > std.mem.alignForward(u64, m.expert_hidden_dim, 128)) return error.InvalidWeightShape;
+        try layout.append(count, hidden, n1, n2);
+        const prefix = layout.entries[base].prefix(base);
+        if (binding) {
+            if (!std.mem.eql(u32, row[0..3], &prefix)) return error.InvalidWeightShape;
+        } else {
+            if (planning) {
+                prefixes[pos..][0..3].* = prefix;
+                if (meta.stride == 4) prefixes[pos + 3] = 0;
+            }
+            var buf: [96]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buf, "{s}experts.g{d}.", .{ p, i });
+            const c: c_int = @intCast(count);
+            const h: c_int = @intCast(hidden);
+            const l: c_int = @intCast(layout.width);
+            inline for (.{ n1, n2 }, 0..) |rate, side| {
+                const k = if (side == 0) l else h;
+                const n = if (side == 0) h else l;
+                _ = try r.get(key, columns[3 * side], &.{ c, @divExact(n, 32), @divExact(k, 16), 2, @intCast(rate) }, .u16);
+                _ = try r.get(key, columns[3 * side + 1], &.{ c, k }, .f16);
+                _ = try r.get(key, columns[3 * side + 2], &.{ c, n }, .f16);
+            }
+        }
     }
-    if (left != 0) return error.InvalidWeightShape;
-    return .{ .groups = groups };
+    if (layout.experts != m.num_experts) return error.InvalidWeightShape;
+    if (planning) try coalesce(r, p, groups, prefixes);
+    var bank = pair1_moe.Pair1MoeBank{ .width = @intCast(layout.width), .max_h = @intCast(layout.max_h), .experts = @intCast(layout.experts) };
+    if (binding) {
+        bank.meta = try r.field(p, "pair1_meta");
+        const l = layout.width * layout.experts;
+        const sizes = [_]u32{ layout.up_words * 2, l, layout.signs, layout.down_words * 2, layout.signs, l };
+        inline for (.{ &bank.w1.trellis_pm, &bank.w1.suh, &bank.w1.svh, &bank.w2.trellis_pm, &bank.w2.suh, &bank.w2.svh }, 0..) |field, j| {
+            field.* = try r.get(p, "experts." ++ columns[j], &.{@intCast(sizes[j])}, if (j % 3 == 0) .u16 else .f16);
+        }
+    }
+    return bank;
 }
 
 fn usesPair1(r: anytype, p: []const u8, pack: ?cfg.PackConfig) !bool {
@@ -650,7 +682,9 @@ test "mistral5 FAST6 projection fusion preserves Nano and Flash checkpoint order
 }
 
 test "mistral5 PAIR1 group plan validates both matrices and rejects invalid metadata" {
+    const store = @import("mistral5_store.zig");
     const ReaderProbe = struct {
+        src: *store.Source,
         bytes: usize = 0,
         pub fn get(self: *@This(), prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: Kind) !Arr {
             try std.testing.expect(std.mem.startsWith(u8, prefix, "mtp_layers.0.experts.g"));
@@ -662,17 +696,39 @@ test "mistral5 PAIR1 group plan validates both matrices and rejects invalid meta
             var bytes: usize = 2;
             for (shape) |dim| bytes *= @intCast(dim);
             self.bytes += bytes;
+            const a = self.src.arena.allocator();
+            const key = try std.mem.concat(a, u8, &.{ prefix, suffix });
+            try self.src.entries.put(a, key, .{ .fd = -1, .offset = 0, .entry = .{ .key = key, .shape = try a.dupe(c_int, shape), .wire_dtype = if (kind == .u16) .u16 else .f16, .dtype = kind.dtype(), .offset = 0, .nbytes = bytes } });
             return api.none;
         }
     };
-    var r: ReaderProbe = .{};
+    var src = store.Source{ .io = std.testing.io, .arena = .init(std.testing.allocator) };
+    defer src.deinit();
+    var r: ReaderProbe = .{ .src = &src };
     const m = cfg.MoeConfig{ .num_experts = 16 };
     const a = std.testing.allocator;
-    const bank = try pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &.{ 10, 128, 40, 24, 6, 256, 36, 28 }, .stride = 4 });
-    defer a.free(bank.groups);
-    try std.testing.expectEqual(2, bank.groups.len);
+    const meta = Pair1Meta{ .words = &.{ 10, 128, 40, 24, 6, 256, 36, 28 }, .stride = 4 };
+    const bank = try pair1Bank(a, &r, "mtp_layers.0.", m, meta);
+    try std.testing.expectEqual(16, bank.experts);
+    try std.testing.expectEqual(256, bank.max_h);
     try std.testing.expectEqual(10 * (768 * 128 * (40 + 24) / 128 + 4 * (768 + 128)) + 6 * (768 * 256 * (36 + 28) / 128 + 4 * (768 + 256)), r.bytes);
-    for ([_][3]u32{ .{ 16, 128, 42 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
+    var plan = store.Plan{ .src = &src };
+    const arena = src.arena.allocator();
+    try plan.outputs.append(arena, .{ .name = "mtp_layers.0.experts.pair1_meta", .shape = &.{ 2, 4 }, .kind = .u32, .size = 32 });
+    _ = try pair1Bank(arena, &plan, "mtp_layers.0.", m, meta);
+    try std.testing.expectEqual(7, plan.outputs.items.len);
+    try std.testing.expectEqual(32, plan.outputs.items[0].initial.len);
+    var total: usize = 0;
+    for (plan.outputs.items[1..], columns) |out, column| {
+        try std.testing.expectEqual(2, out.parts.len);
+        for (out.parts, 0..) |part, i| {
+            var buf: [96]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "mtp_layers.0.experts.g{d}.{s}", .{ i, column }), part.entry.key);
+            total += part.entry.nbytes;
+        }
+    }
+    try std.testing.expectEqual(r.bytes, total);
+    for ([_][3]u32{ .{ 16, 128, 43 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
         try std.testing.expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
 }
 

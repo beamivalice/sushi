@@ -290,6 +290,7 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
     const ids = routes[0];
     const topk: c_int = @intCast(opts.top_k);
     if (bank == .ragged and api.size(bank.ragged.expert_h) != n_exp) return error.TensorShape;
+    if (bank == .pair1 and bank.pair1.experts != n_exp) return error.TensorShape;
     const w1_dims = if (bank == .dense) api.getShape(bank.dense.w1) else &[_]c_int{};
 
     const use_nax = bank == .dense and mxfp4_nax.isAvailable(@intCast(t)) and

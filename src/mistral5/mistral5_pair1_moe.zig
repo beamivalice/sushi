@@ -1,19 +1,22 @@
-//! Resident W16 PAIR1. Router ids index contiguous groups in packed order.
-//! Each group can choose its own padded hidden width and independent projection rates.
+//! Resident W16 PAIR1. Six flat buffers retain packed expert order.
+//! One prefix per disk group expands to per-route offsets during input WHT.
 const std = @import("std");
 const format = @import("sushi_exl3").format;
-pub const rates = [_]u32{ 24, 28, 32, 36, 40, 44, 48, 56, 64 };
+pub const rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64 };
 
-/// Scalar counterpart of the SIMD funnel, with wrap confined to one tile.
 pub fn decodePair(tile: []const u16, j: usize) [2]u16 {
-    const n: u32 = @intCast(tile.len);
+    return format.decodePair(pairWindow(tile, j) & 0xffff, format.pair1Pair(.{ .n = @intCast(tile.len) }).?);
+}
+
+// The low 16 bits end at pair j. The previous two pairs end at most 16 bits earlier.
+fn pairWindow(tile: []const u16, j: usize) u32 {
     const end = (j + 1) * tile.len / 8;
     const last = (end - 1) / 32;
     const prev = if (last == 0) tile.len / 2 - 1 else last - 1;
     const lo = std.mem.readInt(u32, std.mem.sliceAsBytes(tile)[last * 4 ..][0..4], .little);
     const hi = std.mem.readInt(u32, std.mem.sliceAsBytes(tile)[prev * 4 ..][0..4], .little);
-    const cw: u16 = @truncate((@as(u64, hi) << 32 | lo) >> @intCast(32 * (last + 1) - end));
-    return format.decodePair(cw, format.pair1Pair(.{ .n = n }).?);
+    const shift: u5 = @intCast(32 * (last + 1) - end);
+    return (lo >> shift) | ((hi << ~shift) << 1);
 }
 
 fn bf(x: f32) f32 {
@@ -101,25 +104,36 @@ const wht =
     \\
 ;
 
-const route =
-    \\uint lane=thread_position_in_threadgroup.x;
-    \\uint row=threadgroup_position_in_grid.y;
-    \\uint slot=SORTED?order[row]:row;
-    \\uint e=ids[slot]-uint(BASE);
-    \\if(e>=uint(COUNT)) return;
+// Expand one group prefix per routed row, alongside the input transform.
+const prepare =
+    \\uint lane=thread_index_in_simdgroup,row=threadgroup_position_in_grid.y;
+    \\uint slot=ids_shape[0]>1?order[row]:row, L=x_shape[1], e=min(ids[slot],uint(suh_shape[0])/L-1);
     \\uint col=threadgroup_position_in_grid.x*128+4*lane;
-    \\size_t i=size_t(row)*uint(DIM)+col;
-    \\size_t s=size_t(e)*uint(DIM)+col;
+    \\if(threadgroup_position_in_grid.x==0) {
+    \\    uint g=0;
+    \\    for(uint j=lane;j<uint(meta_shape[0]);j+=32)
+    \\        if((meta[j*meta_shape[1]]&511u)<=e) g=j;
+    \\    uint i=simd_max(g)*meta_shape[1];
+    \\    if(lane==0) {
+    \\        uint tag=meta[i], h=((tag>>9)&63u)*128, local=e-(tag&511u);
+    \\        uint up=meta[i+1], down=meta[i+2], tiles=local*(L/16)*(h/16);
+    \\        desc[4*row]=h;
+    \\        desc[4*row+1]=(tag>>15)*128+local*h;
+    \\        desc[4*row+2]=up+tiles*((up&31u)+1);
+    \\        desc[4*row+3]=down+tiles*((down&31u)+1);
+    \\    }
+    \\}
+    \\size_t i=size_t(row)*L+col,s=size_t(e)*L+col;
+    \\float4 v=float4(*(const device bfloat4*)(x+size_t(slot/uint(ids_shape[1]))*L+col));
     \\
 ;
 
-const prepare = route ++
-    \\float4 v=float4(*(const device bfloat4*)(x+size_t(slot/uint(TOPK))*uint(DIM)+col));
-    \\
-;
-
-const mid = route ++
-    \\float4 v=m5_h128(*(const device float4*)(x+i),lane)*float4(*(const device half4*)(svh+s));
+const mid =
+    \\uint lane=thread_index_in_simdgroup,row=threadgroup_position_in_grid.y;
+    \\uint col=threadgroup_position_in_grid.x*128+4*lane;
+    \\if(col>=desc[4*row]) return;
+    \\size_t i=size_t(row)*threads_per_grid.x*4+col,s=desc[4*row+1]+col;
+    \\float4 v=m5_h128(*(const device float4*)(y+i),lane)*float4(*(const device half4*)(svh+s));
     \\float4 c=float4(bfloat4(16.f*precise::tanh(float4(bfloat4(v))/16.f)));
     \\c=max(c,0.f);
     \\v=float4(bfloat4(c*c));
@@ -139,118 +153,186 @@ const quant =
     \\bool tiny=peak>0.f && peak<0x1p-110f;
     \\if(tiny) { peak=ldexp(peak,64); v=ldexp(v,int4(64)); }
     \\float scale=peak/127.f;
-    \\if(lane==0) xs[i/128]=finite?(tiny?-scale:scale):NAN;
-    \\*(device char4*)(y+i)=finite && peak>0.f?char4(clamp(rint(v*(127.f/peak)),-127.f,127.f)):char4(0);
+    \\scale=finite?(tiny?-scale:scale):NAN;
+    \\char4 q=finite && peak>0.f?char4(clamp(rint(v*(127.f/peak)),-127.f,127.f)):char4(0);
+    \\
 ;
 
-const finish = route ++
-    \\float4 v=m5_h128(*(const device float4*)(x+i),lane);
-    \\*(device float4*)(y+size_t(slot)*uint(DIM)+col)=v*float4(*(const device half4*)(svh+s));
-;
-
-const mix =
-    \\size_t t=threadgroup_position_in_grid.y;
-    \\uint col=thread_position_in_grid.x*4;
+const finish =
+    \\uint lane=thread_index_in_simdgroup,t=threadgroup_position_in_grid.y;
+    \\uint col=threadgroup_position_in_grid.x*128+4*lane,L=x_shape[1];
+    \\uint count=MIX?uint(ids_shape[1]):1u;
     \\float4 sum=0;
-    \\for(uint j=0;j<uint(TOPK);j++) {
-    \\    size_t i=t*uint(TOPK)+j;
-    \\    sum=fma(*(const device float4*)(x+i*uint(DIM)+col),float4(weights[i]),sum);
+    \\for(uint j=0;j<count;j++) {
+    \\    uint slot=t*count+j;
+    \\    if(ids[slot]>=uint(svh_shape[0])/L) { if(MIX) sum=fma(float4(0),float4(weights[slot]),sum); continue; }
+    \\    float4 v=m5_h128(*(const device float4*)(x+size_t(slot)*L+col),lane);
+    \\    v*=float4(*(const device half4*)(svh+size_t(ids[slot])*L+col));
+    \\    sum=MIX?fma(v,float4(weights[slot]),sum):v;
     \\}
-    \\*(device float4*)(y+t*uint(DIM)+col)=sum;
+    \\*(device float4*)(y+size_t(t)*L+col)=sum;
 ;
 
-// One 32-bit load per participating lane. All lanes execute the shuffles,
-// including those above the rate's word count. Odd windows wrap at tile 0.
-const decoder =
-    \\struct M5Row {
-    \\    uint n,mult,rot,m0,m1;
-    \\    half2 pair(uint word,uint j) const thread {
+fn codebooks() []const u8 {
+    @setEvalBranchQuota(200000);
+    var rows: []const u8 = "constant uint m5_books[][5]={";
+    for (rates) |n| {
+        const rate: format.Rate = .{ .n = n };
+        const p = format.pair1Pair(rate).?;
+        const scale = format.int8WeightScale(.{ .codebook = .pair1 }, rate).?;
+        rows = rows ++ std.fmt.comptimePrint("{{{d}u,{d}u,{d}u,{d}u,{d}u}},", .{ p.mult, p.rot, p.mask0, p.mask1, scale.inv_sw_h_bits });
+    }
+    return rows ++ "};\n";
+}
+
+const gemm =
+    \\uint lane=thread_index_in_simdgroup;
+    \\uint col=(thread_position_in_grid.x-lane)/DIV;
+    \\uint win=threadgroup_position_in_grid.y,first=win,stop=win+1;
+    \\if(sorted) {
+    \\    uint count=windows[3*win+2];
+    \\    if(!count) return;
+    \\    first=windows[3*win+1];
+    \\    stop=first+count;
+    \\}
+    \\uint H=desc[4*first], pitch=x_shape[1], outPitch=threads_per_grid.x/DIV;
+    \\uint K=DOWN?H:pitch, N=DOWN?outPitch:H;
+    \\if(col>=N) return;
+    \\uint packed=desc[4*first+(DOWN?3:2)], W=(packed&31u)+1;
+    \\const device uint *tiles=(const device uint*)trellis+(packed&~31u)+(col/32)*(K/16)*2*W;
+    \\
+;
+
+// Each lane reads two words within the tile. Both offsets and the funnel shift
+// are invariant over K, including the wrap from the first word to the last.
+const window_header = codebooks() ++
+    \\struct M5Window {
+    \\    uint last,prev,shift,gap;
+    \\    M5Window(uint n,uint j,uint stride) thread {
     \\        uint end=((j+1)*n)>>3;
-    \\        uint last=(end-1)>>5;
-    \\        uint lo=simd_shuffle(word,ushort(last));
-    \\        uint hi=simd_shuffle(word,ushort(last?last-1:n/2-1));
-    \\        uint cw=uint(((ulong(hi)<<32)|lo) >> (32*(last+1)-end))&65535u;
-    \\        uint p=cw*mult;
-    \\        half4 h=as_type<half4>(uint2(p&m0,rotate(p,rot)&m1));
-    \\        return (h.xz+h.yw)*4096.h;
+    \\        last=(end-1)>>5;
+    \\        prev=last?last-1:n/2-1;
+    \\        shift=(-end)&31u;
+    \\        gap=end-(((j+1-stride)*n)>>3);
+    \\    }
+    \\    half4 read(const device uint* tile,constant uint* book) const thread {
+    \\        uint bits=(tile[last]>>shift)|((tile[prev]<<(31-shift))<<1);
+    \\        uint2 p=(uint2(bits>>gap,bits)&65535u)*book[0];
+    \\        half4 a=as_type<half4>(p&book[2]);
+    \\        half4 b=as_type<half4>(rotate(p,uint2(book[1]))&book[3]);
+    \\        return half4(a.x+a.y,b.x+b.y,a.z+a.w,b.z+b.w)*4096.h;
     \\    }
     \\};
     \\
 ;
 
-const gemm =
-    \\uint lane=thread_position_in_threadgroup.x;
-    \\uint col=threadgroup_position_in_grid.x*32;
-    \\uint K=uint(IDIM),N=uint(ODIM);
-    \\M5Row cb={uint(HW),uint(MULT),uint(ROT),uint(MASK0),uint(MASK1)};
-    \\uint W=cb.n/2;
-    \\uint first=threadgroup_position_in_grid.y*ROWS;
-    \\uint end=min(first+ROWS,uint(x_shape[0]));
-    \\while(first<end) {
-    \\    uint e=ids[ROWS==1?first:order[first]]-uint(BASE);
-    \\    uint stop=first+1;
-    \\    while(stop<end && ids[order[stop]]-uint(BASE)==e) stop++;
-    \\    if(e>=uint(COUNT)) { first=stop; continue; }
-    \\    const device uint *tiles=(const device uint*)trellis+((size_t(e)*(N/32)+col/32)*(K/16))*2*W;
-    \\
-;
-const tail =
-    \\
-    \\    first=stop;
-    \\}
-;
+// Dispatch once per expert window. N=0 covers every other supported rate.
+fn byRate(comptime call: []const u8) []const u8 {
+    @setEvalBranchQuota(10000);
+    var body: []const u8 = "switch(2*W) {\n";
+    for ([_]u32{ 24, 28, 32, 36, 40, 44, 48 }) |n| {
+        body = body ++ std.fmt.comptimePrint("case {d}: project<{d}>", .{ n, n }) ++ call ++ "; break;\n";
+    }
+    return body ++ "default: project<0>" ++ call ++ "; break;\n}\n";
+}
 
-const simd = "constexpr uint ROWS=1;\n" ++ gemm ++
+// Four SIMD groups split the 32 columns without splitting a dot product.
+const simd_header = window_header ++
+    \\template<uint N> inline void project(const device float* x,const device uint* tiles,const device uint* order,device float* y,
+    \\    uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,bool scatter) {
+    \\    uint W=N?N/2:words;
+    \\    constant uint* book=m5_books[W-12];
     \\    uint fm=lane/4,fn=2*(lane%4);
-    \\    float4 acc=0;
-    \\    for(uint k=0;k<K;k+=16) {
-    \\        const device float *a=x+size_t(first)*K+k+fn;
-    \\        float4 v=float4(a[0],a[1],a[8],a[9]);
-    \\        for(uint t=0;t<2;t++) {
-    \\            uint word=lane<W?tiles[lane]:0;
-    \\            tiles+=W;
-    \\            for(uint b=0;b<2;b++) {
-    \\                uint j=4*lane+2*b;
-    \\                acc[2*t+b]+=dot(v,float4(half4(cb.pair(word,j),cb.pair(word,j+1))));
+    \\    M5Window win(2*W,4*lane+2*((col/8)%2)+1,1);
+    \\    tiles+=((col/16)%2)*W;
+    \\    if(stop==first+1) {
+    \\        const device float2* a=(const device float2*)(x+size_t(first)*pitch+fn);
+    \\        float sum=0;
+    \\        #pragma clang loop unroll_count(4)
+    \\        for(uint k=0;k<K;k+=16) {
+    \\            float4 w=float4(win.read(tiles+(k/8)*W,book));
+    \\            sum+=dot(float4(a[k/2],a[k/2+4]),w);
+    \\        }
+    \\        sum+=simd_shuffle_xor(sum,1);
+    \\        sum+=simd_shuffle_xor(sum,2);
+    \\        if(fn==0) y[size_t(scatter?order[first]:first)*outPitch+col+fm]=sum;
+    \\        return;
+    \\    }
+    \\    for(uint row=first;row<stop;row+=4) {
+    \\        uint count=min(4u,stop-row);
+    \\        float4 acc=0;
+    \\        const device float2* a=(const device float2*)(x+size_t(row)*pitch+fn);
+    \\        for(uint k=0;k<K;k+=16) {
+    \\            float4 w=float4(win.read(tiles+(k/8)*W,book));
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint i=0;i<4;i++) if(i<count) {
+    \\                const device float2* v=a+(size_t(i)*pitch+k)/2;
+    \\                acc[i]+=dot(float4(v[0],v[4]),w);
     \\            }
+    \\        }
+    \\        acc+=simd_shuffle_xor(acc,1);
+    \\        acc+=simd_shuffle_xor(acc,2);
+    \\        if(fn==0) for(uint i=0;i<count;i++) {
+    \\            uint r=scatter?order[row+i]:row+i;
+    \\            y[size_t(r)*outPitch+col+fm]=acc[i];
     \\        }
     \\    }
-    \\    acc+=simd_shuffle_xor(acc,1);
-    \\    acc+=simd_shuffle_xor(acc,2);
-    \\    if(fn==0) for(uint b=0;b<4;b++) y[size_t(first)*N+col+8*b+fm]=acc[b];
-++ tail;
+    \\}
+    \\
+;
 
-// Keep one 8x8 accumulator live and skip empty row halves in short expert runs.
-const smat = "constexpr uint ROWS=16;\n" ++ gemm ++
+// Unsorted order aliases the single input row of ids. Sorted order has one
+// entry per route, hence at least two entries for a multi-token input.
+const simd = "constexpr uint DIV=4; bool sorted=order_shape[0]>1;\n" ++ gemm ++ byRate("(x,tiles,order,y,first,stop,pitch,outPitch,K,W,col,lane,DOWN&&sorted)");
+
+// Isolate the 8x8 accumulator from the outer loop's routing and scatter state.
+const matrix_header = window_header ++
+    \\[[clang::noinline]] float2 project8(const device half* x,const device uint* tiles,uint first,uint stop,uint pitch,uint K,uint W,uint lane,uint b,bool down) {
+    \\    constant uint* book=m5_books[W-12];
     \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=((lane>>2)&2)*2+(lane&1)*2;
-    \\    uint g=fm*4+fn/2;
-    \\    for(uint m=0;first+8*m<stop;m++) for(uint b=0;b<4;b++) {
-    \\        simdgroup_matrix<float,8,8> acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    \\        for(uint k=0;k<K;k+=16) {
-    \\            uint word=lane<W?tiles[(k/8+b/2)*W+lane]:0;
-    \\            for(uint d=0;d<2;d++) {
-    \\                simdgroup_matrix<half,8,8> a,v;
-    \\                half2 p=cb.pair(word,4*g+2*(b%2)+d);
-    \\                a.thread_elements()[0]=p.x;
-    \\                a.thread_elements()[1]=p.y;
-    \\                for(uint i=0;i<2;i++) {
-    \\                    uint r=min(first+8*m+fn+i,stop-1);
-    \\                    v.thread_elements()[i]=x[size_t(r)*K+k+8*d+fm];
-    \\                }
-    \\                simdgroup_multiply_accumulate(acc,a,v,acc);
+    \\    M5Window win(2*W,4*(fm*4+fn/2)+2*(b%2)+1,1);
+    \\    simdgroup_matrix<float,8,8> acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\    for(uint k=0;k<K;k+=16) {
+    \\        half4 weights=win.read(tiles+(k/8+b/2)*W,book);
+    \\        for(uint d=0;d<2;d++) {
+    \\            simdgroup_matrix<half,8,8> a,v;
+    \\            half2 p=d?weights.zw:weights.xy;
+    \\            a.thread_elements()[0]=p.x;
+    \\            a.thread_elements()[1]=p.y;
+    \\            for(uint i=0;i<2;i++) {
+    \\                uint r=min(first+fn+i,stop-1);
+    \\                v.thread_elements()[i]=x[(size_t(r)*pitch+(k&~127u))*(down?2:1)+(k%128)+8*d+fm];
     \\            }
+    \\            simdgroup_multiply_accumulate(acc,a,v,acc);
     \\        }
+    \\    }
+    \\    return float2(acc.thread_elements()[0],acc.thread_elements()[1]);
+    \\}
+    \\
+;
+
+const sorted_gemm = "constexpr uint DIV=1; constexpr bool sorted=true;\n" ++ gemm;
+const smat = sorted_gemm ++
+    \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=((lane>>2)&2)*2+(lane&1)*2;
+    \\    for(uint m=0;first+8*m<stop;m++) for(uint b=0;b<4;b++) {
+    \\        float2 acc=project8((const device half*)x,tiles,first+8*m,stop,pitch,K,W,lane,b,DOWN);
     \\        for(uint i=0;i<2;i++) {
     \\            uint r=first+8*m+fn+i;
-    \\            if(r<stop) y[size_t(r)*N+col+8*b+fm]=acc.thread_elements()[i];
+    \\            if(r<stop) y[size_t(DOWN?order[r]:r)*outPitch+col+8*b+fm]=acc[i];
     \\        }
     \\    }
-++ tail;
+;
 
-const nax = "using namespace mpp::tensor_ops;\nconstexpr uint ROWS=16;\n" ++ gemm ++
+const nax_header = window_header ++
+    \\template<uint N> inline void project(const device char* x,const device float* xs,const device uint* tiles,const device uint* order,
+    \\    device float* y,threadgroup uint* shared,uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,uint sg,bool down) {
+    \\    using namespace mpp::tensor_ops;
+    \\    uint W=N?N/2:words;
+    \\    constant uint* book=m5_books[W-12];
     \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=(((lane>>2)&2)+(lane&1))*4;
     \\    uint j=fm*16+(fn%8)*2+fn/8;
-    \\    half inv=as_type<half>(ushort(INV));
+    \\    M5Window w0(2*W,j+2,2),w1(2*W,j+6,2);
+    \\    half inv=as_type<half>(ushort(book[4]));
     \\    constexpr auto mul=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply);
     \\    constexpr auto mac=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
     \\    matmul2d<mul,execution_simdgroup> op;
@@ -261,20 +343,25 @@ const nax = "using namespace mpp::tensor_ops;\nconstexpr uint ROWS=16;\n" ++ gem
     \\    thread uint *ap=(thread uint*)&a,*bp=(thread uint*)&b;
     \\    float4 acc[4]={};
     \\    for(uint k=0;k<K;k+=128) {
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        for(uint d=0;d<2;d++) for(uint m=0;m<2;m++) {
+    \\            uint r=min(first+fm+8*m,stop-1);
+    \\            shared[sg*128+(2*d+m)*32+lane]=*(const device uint*)(x+(size_t(r)*pitch+k)*(down?4:1)+32*sg+16*d+fn);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        for(uint sub=0;sub<4;sub++) {
     \\            for(uint d=0;d<2;d++) {
-    \\                for(uint m=0;m<2;m++) {
-    \\                    uint r=min(first+fm+8*m,stop-1);
-    \\                    ap[2*d+m]=*(const device uint*)(x+size_t(r)*K+k+32*sub+16*d+fn);
-    \\                }
+    \\                for(uint m=0;m<2;m++) ap[2*d+m]=shared[sub*128+(2*d+m)*32+lane];
     \\                for(uint t=0;t<2;t++) {
-    \\                    uint word=lane<W?tiles[lane]:0;
-    \\                    tiles+=W;
+    \\                    uint2 frag;
     \\                    for(uint h=0;h<2;h++) {
-    \\                        half4 p=half4(cb.pair(word,j+2*h),cb.pair(word,j+2*h+4));
+    \\                        half4 p=h?w1.read(tiles,book):w0.read(tiles,book);
     \\                        half4 q=fma(p,half4(inv),half4(1536.h));
-    \\                        bp[4*d+2*t+h]=as_type<uint>(uchar4(as_type<ushort4>(q)&255u));
+    \\                        frag[h]=as_type<uint>(uchar4(as_type<ushort4>(q)&255u));
     \\                    }
+    \\                    bp[4*d+2*t]=(frag.x&65535u)|(frag.y<<16);
+    \\                    bp[4*d+2*t+1]=(frag.x>>16)|(frag.y&0xffff0000u);
+    \\                    tiles+=W;
     \\                }
     \\            }
     \\            if(sub==0) op.run(a,b,c); else add.run(a,b,c);
@@ -282,7 +369,7 @@ const nax = "using namespace mpp::tensor_ops;\nconstexpr uint ROWS=16;\n" ++ gem
     \\        #pragma clang loop unroll(full)
     \\        for(uint h=0;h<4;h++) {
     \\            uint r=min(first+fm+8*(h%2),stop-1);
-    \\            float scale=xs[size_t(r)*(K/128)+k/128];
+    \\            float scale=down?((const device float*)x)[size_t(r)*pitch+k+32]:xs[size_t(r)*(pitch/128)+k/128];
     \\            for(uint i=0;i<4;i++) {
     \\                float v=float(c[4*h+i]);
     \\                acc[h][i]=scale<0.f?acc[h][i]+ldexp(v*(-scale),-64):fma(v,scale,acc[h][i]);
@@ -292,9 +379,20 @@ const nax = "using namespace mpp::tensor_ops;\nconstexpr uint ROWS=16;\n" ++ gem
     \\    #pragma clang loop unroll(full)
     \\    for(uint h=0;h<4;h++) {
     \\        uint r=first+fm+8*(h%2);
-    \\        if(r<stop) *(device float4*)(y+size_t(r)*N+col+fn+16*(h/2))=acc[h]*(1.f/float(inv));
+    \\        if(r<stop) *(device float4*)(y+size_t(down?order[r]:r)*outPitch+col+fn+16*(h/2))=acc[h]*(1.f/float(inv));
     \\    }
-++ tail;
+    \\}
+    \\
+;
+
+// Two pairs at stride two fit a 32-bit window through rate 64. Interleave
+// their packed bytes after quantization to restore the NAX stride of four.
+// Each SIMD group stages one K=32 fragment for all four output tiles.
+// H and both projection widths are multiples of 128, so every exit is uniform.
+const nax = sorted_gemm ++
+    \\threadgroup uint shared[512];
+    \\
+++ byRate("((const device char*)x,xs,tiles,order,y,shared,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
 
 const input = mlp.input;
 const output = mlp.output;
@@ -302,51 +400,103 @@ fn fc(name: []const u8) custom.ParamSpec {
     return .{ .name = name, .kind = .fc_int };
 }
 
-const indices = [_]custom.InputSlot{ input("ids", .uint32), input("order", .uint32) };
-const route_params = [_]custom.ParamSpec{ fc("BASE"), fc("COUNT"), fc("DIM"), .{ .name = "SORTED", .kind = .fc_bool } };
-const Path = enum { decode, matrix, int8 };
+const buckets =
+    \\threadgroup atomic_uint cursor[512];
+    \\threadgroup uint2 totals[17];
+    \\uint e=thread_index_in_threadgroup, lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint count=uint(ids_shape[0])*uint(ids_shape[1]);
+    \\uint capacity=min(count,(count+15)/16+uint(EXPERTS)-1);
+    \\atomic_store_explicit(cursor+e,0u,memory_order_relaxed);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for(uint i=e;i<count;i+=512)
+    \\    atomic_fetch_add_explicit(cursor+min(ids[i],uint(EXPERTS)-1),1u,memory_order_relaxed);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\uint n=atomic_load_explicit(cursor+e,memory_order_relaxed);
+    \\uint2 size=uint2(n,(n+15)/16);
+    \\uint2 base=simd_prefix_exclusive_sum(size);
+    \\if(lane==31) totals[sg]=base+size;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for(uint i=0;i<sg;i++) base+=totals[i];
+    \\atomic_store_explicit(cursor+e,base.x,memory_order_relaxed);
+    \\for(uint j=0;j<size.y;j++){
+    \\    uint i=3*(base.y+j);
+    \\    windows[i]=e;
+    \\    windows[i+1]=base.x+16*j;
+    \\    windows[i+2]=min(16u,n-16*j);
+    \\}
+    \\if(e==511) totals[16]=base+size;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if(e+totals[16].y<capacity) windows[3*(e+totals[16].y)+2]=0;
+    \\for(uint i=e;i<count;i+=512){
+    \\    uint pos=atomic_fetch_add_explicit(cursor+min(ids[i],uint(EXPERTS)-1),1u,memory_order_relaxed);
+    \\    slots[pos]=i;
+    \\}
+;
 
-fn stageSpec(comptime hidden: bool, comptime path: Path) custom.KernelSpec {
-    const dt: custom.Dtype = switch (path) {
+const Path = enum { decode, matrix, int8 };
+const mlp = @import("mistral5_mlp.zig");
+const kernel = mlp.kernel;
+const check = mlp.check;
+fn flag(name: []const u8) custom.ParamSpec {
+    return .{ .name = name, .kind = .fc_bool };
+}
+
+fn dtype(comptime path: Path) @TypeOf(.float32) {
+    return switch (path) {
         .decode => .float32,
         .matrix => .float16,
         .int8 => .int8,
     };
-    const ins = if (hidden) [_]custom.InputSlot{ input("x", .float32), input("svh", .float16), input("suh", .float16) } else [_]custom.InputSlot{ input("x", .bfloat16), input("suh", .float16) };
+}
+
+// Each SIMD group owns a whole 128-float block. After WHT it can reuse
+// the first 256 bytes for half, or 128 bytes plus one scale for int8.
+fn stageSpec(comptime hidden: bool, comptime path: Path) custom.KernelSpec {
     const store = switch (path) {
         .decode => "*(device float4*)(y+i)=v;",
-        .matrix => "*(device half4*)(y+i)=half4(v);",
-        .int8 => quant,
+        .matrix => if (hidden)
+            "simdgroup_barrier(mem_flags::mem_device); *(device half4*)((device half*)(y+i/128*128)+4*lane)=half4(v);"
+        else
+            "*(device half4*)(y+i)=half4(v);",
+        .int8 => quant ++ (if (hidden)
+            \\simdgroup_barrier(mem_flags::mem_device);
+            \\device float *block=y+i/128*128;
+            \\block[lane]=as_type<float>(q);
+            \\if(lane==0) block[32]=scale;
+        else
+            \\if(lane==0) xs[i/128]=scale;
+            \\*(device char4*)(y+i)=q;
+        ),
     };
+    const outs = [_]custom.OutputSlot{output("y", dtype(path))} ++ (if (path == .int8) [_]custom.OutputSlot{output("xs", .float32)} else .{});
     return .{
         .name = "sushi_m5_p1_" ++ (if (hidden) "mid_" else "prep_") ++ @tagName(path),
         .header = wht,
         .source = (if (hidden) mid else prepare) ++ pre ++ store,
-        .inputs = &(ins ++ indices),
-        .outputs = if (path == .int8) &.{ output("y", dt), output("xs", .float32) } else &.{output("y", dt)},
-        .params = if (hidden) &route_params else &(route_params ++ [_]custom.ParamSpec{fc("TOPK")}),
+        .inputs = if (hidden) &.{ input("svh", .float16), input("suh", .float16), input("desc", .uint32) } else &.{ input("x", .bfloat16), input("suh", .float16), input("ids", .uint32), input("order", .uint32), input("meta", .uint32) },
+        .outputs = if (hidden) &.{output("y", .float32)} else &(outs ++ [_]custom.OutputSlot{output("desc", .uint32)}),
+        .params = &.{},
     };
 }
 
-fn projectSpec(comptime path: Path) custom.KernelSpec {
-    const ins = switch (path) {
-        .decode => [_]custom.InputSlot{input("x", .float32)},
-        .matrix => [_]custom.InputSlot{input("x", .float16)},
-        .int8 => [_]custom.InputSlot{ input("x", .int8), input("xs", .float32) },
-    };
-    const params = [_]custom.ParamSpec{ fc("BASE"), fc("COUNT"), fc("IDIM"), fc("ODIM"), fc("HW"), fc("MULT"), fc("ROT"), fc("MASK0"), fc("MASK1") };
+fn projectSpec(comptime path: Path, comptime down: bool) custom.KernelSpec {
+    const ins = [_]custom.InputSlot{input("x", if (down) .float32 else dtype(path))} ++ (if (path == .int8) [_]custom.InputSlot{input("xs", .float32)} else .{});
     return .{
-        .name = "sushi_m5_p1_" ++ @tagName(path),
-        .header = decoder,
+        .name = "sushi_m5_p1_" ++ @tagName(path) ++ (if (down and path != .decode) "_down" else ""),
+        .header = switch (path) {
+            .matrix => matrix_header,
+            .decode => simd_header,
+            .int8 => nax_header,
+        },
         .source = switch (path) {
             .decode => simd,
             .matrix => smat,
             .int8 => nax,
         },
         .nax = path == .int8,
-        .inputs = &(ins ++ [_]custom.InputSlot{input("trellis", .uint16)} ++ indices),
+        .inputs = &(ins ++ [_]custom.InputSlot{ input("trellis", .uint16), input("desc", .uint32), input("order", .uint32), input("windows", .uint32) }),
         .outputs = &.{output("y", .float32)},
-        .params = if (path == .int8) &(params ++ [_]custom.ParamSpec{fc("INV")}) else &params,
+        .params = &.{flag("DOWN")},
     };
 }
 
@@ -354,170 +504,190 @@ const finish_spec: custom.KernelSpec = .{
     .name = "sushi_m5_p1_finish",
     .header = wht,
     .source = finish,
-    .inputs = &([_]custom.InputSlot{ input("x", .float32), input("svh", .float16) } ++ indices),
+    .inputs = &.{ input("x", .float32), input("svh", .float16), input("ids", .uint32), input("weights", .float32) },
     .outputs = &.{output("y", .float32)},
-    .params = &route_params,
+    .params = &.{flag("MIX")},
 };
-const mix_spec: custom.KernelSpec = .{
-    .name = "sushi_m5_p1_mix",
-    .source = mix,
-    .inputs = &.{ input("x", .float32), input("weights", .float32) },
-    .outputs = &.{output("y", .float32)},
-    .params = &.{ fc("DIM"), fc("TOPK") },
+const sort_spec: custom.KernelSpec = .{
+    .name = "sushi_m5_p1_buckets",
+    .source = buckets,
+    .inputs = &.{input("ids", .uint32)},
+    .outputs = &.{ output("slots", .uint32), output("windows", .uint32) },
+    .params = &.{fc("EXPERTS")},
 };
-
 pub const specs: []const custom.KernelSpec = &.{
-    stageSpec(false, .decode), stageSpec(true, .decode), projectSpec(.decode),
-    stageSpec(false, .matrix), stageSpec(true, .matrix), projectSpec(.matrix),
-    stageSpec(false, .int8),   stageSpec(true, .int8),   projectSpec(.int8),
-    finish_spec,               mix_spec,
+    stageSpec(false, .decode),  stageSpec(true, .decode), projectSpec(.decode, false),
+    stageSpec(false, .matrix),  stageSpec(true, .matrix), projectSpec(.matrix, false),
+    projectSpec(.matrix, true), stageSpec(false, .int8),  stageSpec(true, .int8),
+    projectSpec(.int8, false),  projectSpec(.int8, true), finish_spec,
+    sort_spec,
 };
 
 pub const Matrix = struct { trellis_pm: A, suh: A, svh: A };
-pub const Group = struct {
-    count: c_int,
-    hidden: c_int,
-    rate_n1: u32,
-    rate_n2: u32,
-    w1: Matrix,
-    w2: Matrix,
+pub const Pair1MoeBank = struct {
+    experts: c_int,
+    width: c_int,
+    max_h: c_int,
+    meta: A = api.none,
+    w1: Matrix = undefined,
+    w2: Matrix = undefined,
 };
-pub const Pair1MoeBank = struct { groups: []const Group };
 
-const mlp = @import("mistral5_mlp.zig");
-const kernel = mlp.kernel;
-const check = mlp.check;
+// Offsets in uint words are multiples of 32 even at the smallest tile count.
+// The five spare bits hold words per tile minus one. Both metadata strides fit.
+pub const Layout = struct {
+    width: u32,
+    experts: u32 = 0,
+    max_h: u32 = 0,
+    up_words: u32 = 0,
+    down_words: u32 = 0,
+    signs: u32 = 0,
+    entries: [512]Entry = undefined,
 
-fn checkMatrix(w: Matrix, g: Group, k: c_int, n: c_int, rate: u32) !void {
-    if (std.mem.indexOfScalar(u32, &rates, rate) == null) return error.TensorShape;
-    try check(w.trellis_pm, .uint16, &.{ g.count, @divExact(n, 32), @divExact(k, 16), 2, @intCast(rate) });
-    try check(w.suh, .float16, &.{ g.count, k });
-    try check(w.svh, .float16, &.{ g.count, n });
+    const Entry = struct {
+        up: u32,
+        down: u32,
+        sign: u32,
+        h: u32,
+        n1: u32,
+        n2: u32,
+        pub fn prefix(self: Entry, base: u32) [3]u32 {
+            return .{ base | (self.h / 128) << 9 | (self.sign / 128) << 15, self.up | (self.n1 / 2 - 1), self.down | (self.n2 / 2 - 1) };
+        }
+    };
+
+    pub fn append(self: *Layout, count: u32, h: u32, n1: u32, n2: u32) !void {
+        if (count == 0 or count > 512 - self.experts or h == 0 or h > 7168 or h % 128 != 0 or self.width == 0 or self.width > 2048 or self.width % 128 != 0 or
+            format.pair1Pair(.{ .n = n1 }) == null or format.pair1Pair(.{ .n = n2 }) == null) return error.InvalidWeightShape;
+        const tiles = self.width * h / 256;
+        self.max_h = @max(self.max_h, h);
+        for (0..count) |_| {
+            self.entries[self.experts] = .{ .up = self.up_words, .down = self.down_words, .sign = self.signs, .h = h, .n1 = n1, .n2 = n2 };
+            self.up_words += tiles * (n1 / 2);
+            self.down_words += tiles * (n2 / 2);
+            self.signs += h;
+            self.experts += 1;
+        }
+    }
+};
+
+fn selectPath(m: c_int, has_g17: bool) Path {
+    if (m == 1) return .decode;
+    if (has_g17) return .int8;
+    return if (m >= 25) .matrix else .decode;
+}
+fn bucketCapacity(rows: c_int, experts: c_int) c_int {
+    return @min(rows, @divTrunc(rows + 15, 16) + experts - 1);
 }
 
 const Run = struct {
+    bank: Pair1MoeBank,
     ids: A,
     order: A,
+    windows: A,
     rows: c_int,
-    base: c_int,
-    group: Group,
+    capacity: c_int,
+    desc: A = api.none,
 
-    fn config(r: Run, width: c_int, comptime path: Path) !api.KernelConfig {
-        var cfg: api.KernelConfig = .{ .grid = .{ @divExact(width, 4), r.rows, 1 }, .group = .{ 32, 1, 1 } };
-        try cfg.addTemplate("BASE", .{ .int = r.base });
-        try cfg.addTemplate("COUNT", .{ .int = r.group.count });
-        try cfg.addTemplate("DIM", .{ .int = width });
-        try cfg.addTemplate("SORTED", .{ .boolean = path != .decode });
-        return cfg;
-    }
-
-    fn project(r: Run, x: A, k: c_int, n: c_int, comptime second: bool, comptime path: Path) !A {
-        const w = if (second) r.group.w2 else r.group.w1;
-        const args = if (second) [_]A{ x, r.group.w1.svh, w.suh, r.ids, r.order } else [_]A{ x, w.suh, r.ids, r.order };
-        var prep = try r.config(k, path);
-        if (!second) try prep.addTemplate("TOPK", .{ .int = api.getShape(r.ids)[1] });
-        try prep.addOutput(&.{ r.rows, k }, switch (path) {
-            .decode => .float32,
-            .matrix => .float16,
-            .int8 => .int8,
-        });
+    fn project(r: *Run, x: A, comptime second: bool, comptime path: Path) !A {
+        const w = if (second) r.bank.w2 else r.bank.w1;
+        const k = if (second) r.bank.max_h else r.bank.width;
+        const n = if (second) r.bank.width else r.bank.max_h;
+        var prep: api.KernelConfig = .{ .grid = .{ @divExact(k, 4), r.rows, 1 }, .group = .{ 32, 1, 1 } };
         const stage = try kernel(stageSpec(second, path));
-        var tmp: [2]A = undefined;
-        if (path == .int8) {
-            try prep.addOutput(&.{ r.rows, @divExact(k, 128) }, .float32);
-            tmp = try api.launch2(stage, &args, &prep);
-        } else tmp[0] = try api.launch1(stage, &args, &prep);
-        defer api.free(tmp[0]);
-        defer if (path == .int8) api.free(tmp[1]);
-
-        const windows = if (path == .decode) r.rows else @divTrunc(r.rows + 15, 16);
-        var cfg: api.KernelConfig = .{ .grid = .{ n, windows, 1 }, .group = .{ 32, 1, 1 } };
-        const rate: format.Rate = .{ .n = if (second) r.group.rate_n2 else r.group.rate_n1 };
-        const p = format.pair1Pair(rate).?;
-        try cfg.addTemplate("BASE", .{ .int = r.base });
-        try cfg.addTemplate("COUNT", .{ .int = r.group.count });
-        try cfg.addTemplate("IDIM", .{ .int = k });
-        try cfg.addTemplate("ODIM", .{ .int = n });
-        try cfg.addTemplate("HW", .{ .int = @intCast(rate.n) });
-        try cfg.addTemplate("MULT", .{ .int = @bitCast(p.mult) });
-        try cfg.addTemplate("ROT", .{ .int = p.rot });
-        try cfg.addTemplate("MASK0", .{ .int = @bitCast(p.mask0) });
-        try cfg.addTemplate("MASK1", .{ .int = @bitCast(p.mask1) });
-        try cfg.addOutput(&.{ r.rows, n }, .float32);
-        const op = try kernel(projectSpec(path));
-        if (path == .int8) {
-            const scale = format.int8WeightScale(.{ .codebook = .pair1 }, rate) orelse return error.TensorShape;
-            try cfg.addTemplate("INV", .{ .int = scale.inv_sw_h_bits });
-            return api.launch1(op, &.{ tmp[0], tmp[1], w.trellis_pm, r.ids, r.order }, &cfg);
+        var tmp: [3]A = undefined;
+        if (second) {
+            try prep.addOutput(&.{ r.rows, k }, .float32);
+            try api.launchInPlace(stage, &.{ r.bank.w1.svh, w.suh, r.desc }, &prep, &.{x});
+            tmp[0] = x;
+            tmp[1] = x;
+        } else {
+            try prep.addOutput(&.{ r.rows, k }, dtype(path));
+            if (path == .int8) try prep.addOutput(&.{ r.rows, @divExact(k, 128) }, .float32);
+            try prep.addOutput(&.{ r.rows, 4 }, .uint32);
+            try api.launch(stage, &.{ x, w.suh, r.ids, r.order, r.bank.meta }, &prep, tmp[0..prep.n_out]);
+            r.desc = tmp[prep.n_out - 1];
         }
-        return api.launch1(op, &.{ tmp[0], w.trellis_pm, r.ids, r.order }, &cfg);
+        defer if (!second) api.free(tmp[0]);
+        defer if (!second and path == .int8) api.free(tmp[1]);
+
+        var cfg: api.KernelConfig = .{
+            .grid = .{ if (path == .decode) n * 4 else n, r.capacity, 1 },
+            .group = .{ if (path == .matrix) 32 else 128, 1, 1 },
+        };
+        try cfg.addTemplate("DOWN", .{ .boolean = second });
+        try cfg.addOutput(&.{ r.rows, n }, .float32);
+        const tail = [_]A{ w.trellis_pm, r.desc, r.order, r.windows };
+        const inputs = if (path == .int8) tmp[0..2].* ++ tail else tmp[0..1].* ++ tail;
+        return api.launch1(try kernel(projectSpec(path, second)), &inputs, &cfg);
     }
 
-    fn apply(r: Run, latent: A, width: c_int, dst: A, comptime path: Path) !void {
+    fn apply(r: *Run, latent: A, weights: ?A, comptime path: Path) !A {
+        defer if (r.desc.ctx != null) api.free(r.desc);
         const inner = blk: {
-            const up = try r.project(latent, width, r.group.hidden, false, path);
+            const up = try r.project(latent, false, path);
             defer api.free(up);
-            break :blk try r.project(up, r.group.hidden, width, true, path);
+            break :blk try r.project(up, true, path);
         };
         defer api.free(inner);
-        var cfg = try r.config(width, path);
-        try cfg.addOutput(&.{ r.rows, width }, .float32);
-        try api.launchInPlace(try kernel(finish_spec), &.{ inner, r.group.w2.svh, r.ids, r.order }, &cfg, &.{dst});
+        const rows = if (weights != null) api.getShape(latent)[0] else r.rows;
+        var cfg: api.KernelConfig = .{ .grid = .{ @divExact(r.bank.width, 4), rows, 1 }, .group = .{ 32, 1, 1 } };
+        try cfg.addTemplate("MIX", .{ .boolean = weights != null });
+        try cfg.addOutput(&.{ rows, r.bank.width }, .float32);
+        return api.launch1(try kernel(finish_spec), &.{ inner, r.bank.w2.svh, r.ids, weights orelse inner }, &cfg);
     }
 };
 
-/// Calibration consumes each route before the weighted reduction.
-pub fn forwardPairs(latent: A, ids: A, bank: Pair1MoeBank, top_k: c_int) !A {
-    if (top_k <= 0 or top_k > 16) return error.TensorShape;
+fn forward(latent: A, ids: A, weights: ?A, bank: Pair1MoeBank, top_k: c_int) !A {
+    if (top_k <= 0 or top_k > 16 or top_k > bank.experts) return error.TensorShape;
     const shape = api.getShape(latent);
-    if (shape.len != 2 or api.dtype(latent) != .bfloat16 or shape[0] <= 0 or shape[0] > @divTrunc(std.math.maxInt(c_int) - 15, top_k)) return error.TensorShape;
+    if (shape.len != 2 or api.dtype(latent) != .bfloat16 or shape[0] <= 0 or shape[0] > @divTrunc(std.math.maxInt(c_int), 4 * top_k) or shape[1] != bank.width) return error.TensorShape;
     const m = shape[0];
-    const width = shape[1];
-    if (width <= 0 or width > 2048 or @rem(width, 128) != 0) return error.TensorShape;
     try check(ids, .uint32, &.{ m, top_k });
-    var total: c_int = 0;
-    for (bank.groups) |g| {
-        if (g.count <= 0 or g.count > 512 - total or g.hidden <= 0 or g.hidden > 7168 or @rem(g.hidden, 128) != 0) return error.TensorShape;
-        try checkMatrix(g.w1, g, width, g.hidden, g.rate_n1);
-        try checkMatrix(g.w2, g, g.hidden, width, g.rate_n2);
-        total += g.count;
-    }
-    if (total < top_k) return error.TensorShape;
+    if (weights) |w| try check(w, .float32, &.{ m, top_k });
     const rows = m * top_k;
-    const order = if (m < 16) ids else blk: {
-        const flat = try api.reshape(ids, &.{rows});
-        defer api.free(flat);
-        break :blk try api.argsortAxis(flat, 0);
+    var r = Run{ .bank = bank, .ids = ids, .order = ids, .windows = ids, .rows = rows, .capacity = rows };
+    if (m == 1) return r.apply(latent, weights, .decode);
+    r.capacity = bucketCapacity(rows, bank.experts);
+    var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
+    try cfg.addTemplate("EXPERTS", .{ .int = bank.experts });
+    try cfg.addOutput(&.{rows}, .uint32);
+    try cfg.addOutput(&.{ r.capacity, 3 }, .uint32);
+    const sorted = try api.launch2(try kernel(sort_spec), &.{ids}, &cfg);
+    defer for (sorted) |v| api.free(v);
+    r.order = sorted[0];
+    r.windows = sorted[1];
+    return switch (selectPath(m, @import("sushi_device").current().has(.matrix_g17))) {
+        .decode => r.apply(latent, weights, .decode),
+        .int8 => r.apply(latent, weights, .int8),
+        .matrix => r.apply(latent, weights, .matrix),
     };
-    defer if (m >= 16) api.free(order);
-    const pairs = try api.zerosOnGpu(&.{ rows, width }, .float32);
-    errdefer api.free(pairs);
-    const path: Path = if (m < 16) .decode else if (@import("sushi_device").current().has(.matrix_g17)) .int8 else .matrix;
-    var base: c_int = 0;
-    for (bank.groups) |g| {
-        const run: Run = .{ .ids = ids, .order = order, .rows = rows, .base = base, .group = g };
-        switch (path) {
-            inline else => |p| try run.apply(latent, width, pairs, p),
-        }
-        base += g.count;
-    }
-    return pairs;
 }
 
-/// BF16 latent [M,L], router ids/weights [M,top_k]. Returns FP32 [M,L]
-/// before the caller's BF16 round and latent RMS norm (mix_norm TOPK=0).
+/// Calibration consumes each route before the weighted reduction.
+pub fn forwardPairs(latent: A, ids: A, bank: Pair1MoeBank, top_k: c_int) !A {
+    return forward(latent, ids, null, bank, top_k);
+}
+
+/// FP32 weighted sum in original top-k order before latent RMS normalization.
 pub fn forwardPair1Moe(latent: A, ids: A, weights: A, bank: Pair1MoeBank, top_k: c_int) !A {
-    const pairs = try forwardPairs(latent, ids, bank, top_k);
-    defer api.free(pairs);
-    const shape = api.getShape(latent);
-    const m = shape[0];
-    const width = shape[1];
-    try check(weights, .float32, &.{ m, top_k });
-    var cfg: api.KernelConfig = .{ .grid = .{ @divExact(width, 4), m, 1 }, .group = .{ 32, 1, 1 } };
-    try cfg.addTemplate("DIM", .{ .int = width });
-    try cfg.addTemplate("TOPK", .{ .int = top_k });
-    try cfg.addOutput(&.{ m, width }, .float32);
-    return api.launch1(try kernel(mix_spec), &.{ pairs, weights }, &cfg);
+    return forward(latent, ids, weights, bank, top_k);
+}
+
+test "M5 PAIR1 shared windows recover adjacent and NAX pairs across tile wrap" {
+    var words: [64]u16 = undefined;
+    for (&words, 0..) |*v, i| v.* = @truncate((i + 7) * 0x7f4a);
+    for (rates) |n| {
+        for ([_]usize{ 1, 2 }) |stride| {
+            for (stride..128) |j| {
+                const bits = pairWindow(words[0..n], j);
+                const shift = (j + 1) * n / 8 - (j + 1 - stride) * n / 8;
+                const cw: u16 = @truncate(bits >> @intCast(shift));
+                const want: u16 = @truncate(pairWindow(words[0..n], j - stride));
+                try std.testing.expectEqual(want, cw);
+            }
+        }
+    }
 }
 
 test "M5 PAIR1 lane funnels match the canonical tile across all supported rates" {
@@ -587,6 +757,21 @@ test "M5 PAIR1 packed w1 and w2 agree exactly with independent dense inner matri
     try std.testing.expectEqualSlices(f32, &expected, &got);
 }
 
+test "M5 PAIR1 four decode groups cover one output stripe without changing K order" {
+    var perm: [256]usize = undefined;
+    format.tensorCorePerm(&perm);
+    for (0..4) |sg| {
+        for (0..32) |lane| {
+            const j = 4 * lane + 2 * (sg % 2);
+            for (0..4) |i| {
+                const k = 2 * (lane % 4) + i % 2 + 8 * (i / 2);
+                const col = 8 * sg + lane / 4;
+                try std.testing.expectEqual(k * 16 + col % 16, perm[2 * j + i]);
+            }
+        }
+    }
+}
+
 test "M5 PAIR1 NAX int8 fragments cover the canonical K by output tile" {
     var perm: [256]usize = undefined;
     format.tensorCorePerm(&perm);
@@ -597,7 +782,8 @@ test "M5 PAIR1 NAX int8 fragments cover the canonical K by output tile" {
         const j = fm * 16 + (fn_off % 8) * 2 + fn_off / 8;
         for (0..2) |h| {
             for (0..4) |i| {
-                const index = perm[2 * (j + 2 * h + 4 * (i / 2)) + i % 2];
+                const end_pair = j + 2 + 4 * (i / 2);
+                const index = perm[2 * (end_pair - 2 * (1 - h)) + i % 2];
                 try std.testing.expectEqual((fn_off + i) * 16 + fm + 8 * h, index);
                 try std.testing.expect(!seen[index]);
                 seen[index] = true;
@@ -616,25 +802,29 @@ test "M5 PAIR1 last route selects the correct token in decode and sorted prefill
     const l = 1536;
     const h = 128;
     const n = 44;
-    const words = try std.testing.allocator.alloc(u16, 8 * l * h / 256 * n);
+    const words = try std.testing.allocator.alloc(u16, 16 * l * h / 256 * n);
     defer std.testing.allocator.free(words);
     for (words, 0..) |*v, i| v.* = @truncate(i * 73 + 19);
-    const up = try api.newData(words.ptr, &.{ 8, h / 32, l / 16, 2, n }, .uint16);
+    const up = try api.newData(words.ptr, &.{ 16, h / 32, l / 16, 2, n }, .uint16);
     defer api.free(up);
-    const down = try api.newData(words.ptr, &.{ 8, l / 32, h / 16, 2, 24 }, .uint16);
+    const down = try api.newData(words.ptr, &.{ 16, l / 32, h / 16, 2, 24 }, .uint16);
     defer api.free(down);
-    const signs: [8 * l]f16 = @splat(0.125);
-    const sl = try api.newData(&signs, &.{ 8, l }, .float16);
+    const signs: [16 * l]f16 = @splat(0.125);
+    const sl = try api.newData(&signs, &.{16 * l}, .float16);
     defer api.free(sl);
-    const sh = try api.newData(&signs, &.{ 8, h }, .float16);
+    const sh = try api.newData(&signs, &.{ 16, h }, .float16);
     defer api.free(sh);
-    const group: Group = .{ .count = 8, .hidden = h, .rate_n1 = n, .rate_n2 = 24, .w1 = .{ .trellis_pm = up, .suh = sl, .svh = sh }, .w2 = .{ .trellis_pm = down, .suh = sh, .svh = sl } };
-    const bank: Pair1MoeBank = .{ .groups = &.{ group, group } };
-    for ([_]usize{ 10, 16 }, [_]usize{ 2, 17 }) |k, m| {
-        var x: [17 * l]u16 = @splat(0);
+    var layout = Layout{ .width = l };
+    try layout.append(16, h, n, 24);
+    const meta = try api.newData(&[_][3]u32{ layout.entries[0].prefix(0), layout.entries[8].prefix(8) }, &.{ 2, 3 }, .uint32);
+    defer api.free(meta);
+    const bank: Pair1MoeBank = .{ .experts = 16, .width = l, .max_h = h, .meta = meta, .w1 = .{ .trellis_pm = up, .suh = sl, .svh = sh }, .w2 = .{ .trellis_pm = down, .suh = sh, .svh = sl } };
+    var single: [l]f32 = undefined;
+    for ([_]usize{ 10, 10, 10, 16 }, [_]usize{ 1, 2, 5, 25 }) |k, m| {
+        var x: [25 * l]u16 = @splat(0);
         x[(m - 1) * l] = 0x3f80;
-        var ids: [17 * 16]u32 = undefined;
-        var weights: [17 * 16]f32 = @splat(0);
+        var ids: [25 * 16]u32 = undefined;
+        var weights: [25 * 16]f32 = @splat(0);
         for (0..m * k) |i| ids[i] = @intCast(i % k);
         for (0..m) |i| weights[i * k + k - 1] = 1;
         const shape = [_]c_int{ @intCast(m), @intCast(k) };
@@ -654,5 +844,76 @@ test "M5 PAIR1 last route selects the correct token in decode and sorted prefill
             peak = @max(peak, @abs(v));
         }
         try std.testing.expect(peak > 0);
+        const last = got[(m - 1) * l ..][0..l];
+        if (m == 1) {
+            single = last.*;
+        } else if (selectPath(shape[0], @import("sushi_device").current().has(.matrix_g17)) == .decode) {
+            try std.testing.expectEqualSlices(f32, &single, last);
+        } else {
+            for (single, last) |want, actual| try std.testing.expectApproxEqAbs(want, actual, @max(0.05 * peak, 1e-2));
+        }
     }
+}
+
+test "M5 PAIR1 ragged offsets span independent rates and maximum bank" {
+    var layout = Layout{ .width = 128 };
+    try layout.append(2, 128, 24, 40);
+    try layout.append(3, 256, 44, 28);
+    try std.testing.expectEqual(256, layout.max_h);
+    try std.testing.expectEqual(2 * 64 * 12 + 2 * 128 * 22, layout.entries[4].up);
+    try std.testing.expectEqual(2 * 64 * 20 + 2 * 128 * 14, layout.entries[4].down);
+    try std.testing.expectEqual(768, layout.entries[4].sign);
+    var large = Layout{ .width = 2048 };
+    try large.append(512, 7168, 64, 64);
+    try std.testing.expectEqual(939524096, large.up_words);
+    try std.testing.expectError(error.InvalidWeightShape, large.append(1, 128, 24, 24));
+}
+
+test "M5 PAIR1 ragged bucket bounds and decode cutover" {
+    try std.testing.expectEqual(Path.decode, selectPath(1, true));
+    try std.testing.expectEqual(Path.int8, selectPath(2, true));
+    try std.testing.expectEqual(Path.int8, selectPath(25, true));
+    try std.testing.expectEqual(Path.decode, selectPath(24, false));
+    try std.testing.expectEqual(Path.matrix, selectPath(25, false));
+    for ([_][4]c_int{ .{ 0, 1, 15, 17 }, .{ 16, 32, 0, 0 }, .{ 1, 1, 1, 33 } }) |counts| {
+        var rows: c_int = 0;
+        var tiles: c_int = 0;
+        for (counts) |n| {
+            rows += n;
+            tiles += @divTrunc(n + 15, 16);
+        }
+        const cap = bucketCapacity(rows, counts.len);
+        try std.testing.expect(cap >= tiles and cap - tiles < counts.len);
+    }
+}
+
+test "M5 PAIR1 ragged group prefix selects the same expert as separate matrices" {
+    var layout = Layout{ .width = 128 };
+    try layout.append(1, 128, 24, 64);
+    try layout.append(2, 256, 42, 26);
+    const tag = layout.entries[1].prefix(1);
+    const local = 2 - (tag[0] & 511);
+    const h = ((tag[0] >> 9) & 63) * 128;
+    const sign = (tag[0] >> 15) * 128 + local * h;
+    const n1 = ((tag[1] & 31) + 1) * 2;
+    const n2 = ((tag[2] & 31) + 1) * 2;
+    const up = (tag[1] & ~@as(u32, 31)) * 2 + local * (h / 2) * n1;
+    const down = (tag[2] & ~@as(u32, 31)) * 2 + local * (h / 2) * n2;
+    var a: [64 * 24 + 256 * 42]u16 = undefined;
+    var b: [64 * 64 + 256 * 26]u16 = undefined;
+    var signs: [128 + 512]f16 = undefined;
+    for (&a, 0..) |*v, i| v.* = @truncate(i * 73 + 19);
+    for (&b, 0..) |*v, i| v.* = @truncate(i * 97 + 11);
+    for (&signs, 0..) |*v, i| v.* = if (i % 5 == 0) -0.125 else 0.125;
+    var x: [128]f32 = @splat(0);
+    x[7] = 1;
+    var original = x;
+    var scratch: [256]f32 = undefined;
+    var expected: [128]f32 = undefined;
+    var got: [128]f32 = undefined;
+    const latent = signs[256..384];
+    expertRef(&original, .{ .trellis_pm = a[64 * 24 + 128 * 42 ..], .suh = latent, .svh = signs[384..], .n = 42 }, .{ .trellis_pm = b[64 * 64 + 128 * 26 ..], .suh = signs[384..], .svh = latent, .n = 26 }, &scratch, &expected);
+    expertRef(&x, .{ .trellis_pm = a[up..], .suh = latent, .svh = signs[sign..], .n = n1 }, .{ .trellis_pm = b[down..], .suh = signs[sign..], .svh = latent, .n = n2 }, scratch[0..h], &got);
+    try std.testing.expect(std.mem.max(f32, &expected) > 0);
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.asBytes(&expected)), std.mem.bytesAsSlice(u32, std.mem.asBytes(&got)));
 }
