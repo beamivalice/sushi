@@ -247,6 +247,7 @@ pub const Model = struct {
                 remaining.map.putAssumeCapacityNoClobber(kv.key, kv.value);
             }
         }
+        if (api.streamIsGpu(s)) try @import("../sparse_select.zig").probeTopk(s);
         m.* = .{
             .allocator = a,
             .config = c,
