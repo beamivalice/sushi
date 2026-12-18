@@ -307,11 +307,34 @@ pub const Model = struct {
         if (o.mode == .fast6_g1) return @import("../fast6_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
         if (o.mode == .fast8) return @import("../fast8_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
         const vocab: c_int = @intCast(self.config.vocab_size);
+        if (mlp.rowsShapeAny(x, o.weight)) return headRows(x, o.weight, t);
         var cfg: api.KernelConfig = .{ .grid = .{ 32 * vocab, t, 1 }, .group = .{ 32, 1, 1 } };
         try cfg.addOutput(&.{ t, vocab }, .float32);
         try cfg.addTemplate("D", .{ .int = @intCast(self.config.dim) });
         try cfg.addTemplate("V", .{ .int = vocab });
         return api.launch1(try mlp.kernel(@import("metallib.zig").head), &.{ x, o.weight }, &cfg);
+    }
+
+    /// `x [T, D]` against the BF16 head as FP32 logits, up to `rows_max` rows a launch.
+    fn headRows(x: Arr, w: Arr, t: c_int) !Arr {
+        const mlp = @import("mistral5_mlp.zig");
+        const max = mlp.rows_max;
+        const head = @import("metallib.zig").head_rows;
+        if (t <= max) return mlp.rowsLaunch(head, &.{ x, w }, .float32);
+        const gpa = std.heap.c_allocator;
+        const parts = try gpa.alloc(Arr, @intCast(@divTrunc(t + max - 1, max)));
+        defer gpa.free(parts);
+        var n: usize = 0;
+        defer for (parts[0..n]) |p| api.free(p);
+        var start: c_int = 0;
+        while (start < t) : (start += max) {
+            const rows_n = @min(max, t - start);
+            const xs = try rows(x, @intCast(start), @intCast(start + rows_n));
+            defer api.free(xs);
+            parts[n] = try mlp.rowsLaunch(head, &.{ xs, w }, .float32);
+            n += 1;
+        }
+        return api.concat(parts[0..n], 0);
     }
 
     pub fn setPlainKeepHidden(_: *Model, r: *Request, keep: bool) void {
@@ -562,6 +585,45 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
         ctx.vision_splice_offset += std.mem.count(u32, tokens, &.{vision_mod.image_id});
     }
     return out;
+}
+
+test "mistral5 multi-row head logits equal each row's own launch and the FP32 sum" {
+    const mlp = @import("mistral5_mlp.zig");
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const d = 264;
+    const v = 77;
+    const t = mlp.rows_max + 2;
+    var rng = std.Random.DefaultPrng.init(17);
+    const r = rng.random();
+    var xs: [t * d]u16 = undefined;
+    var ws: [v * d]u16 = undefined;
+    for (&xs) |*b| b.* = @truncate(@as(u32, @bitCast(@as(f32, @floatFromInt(r.int(i8))) / 32)) >> 16);
+    for (&ws) |*b| b.* = @truncate(@as(u32, @bitCast(@as(f32, @floatFromInt(r.int(i8))) / 64)) >> 16);
+    const x = try api.newData(&xs, &.{ t, d }, .bfloat16);
+    defer api.free(x);
+    const w = try api.newData(&ws, &.{ v, d }, .bfloat16);
+    defer api.free(w);
+    const all = try Model.headRows(x, w, t);
+    defer api.free(all);
+    const got = try api.data(f32, all);
+    for (0..t) |row| {
+        for (0..v) |col| {
+            var sum: f32 = 0;
+            for (xs[row * d ..][0..d], ws[col * d ..][0..d]) |a, b|
+                sum += @as(f32, @bitCast(@as(u32, a) << 16)) * @as(f32, @bitCast(@as(u32, b) << 16));
+            try std.testing.expectApproxEqAbs(sum, got[row * v + col], 1e-3);
+        }
+        const one = try rows(x, row, row + 1);
+        defer api.free(one);
+        const alone = try Model.headRows(one, w, 1);
+        defer api.free(alone);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[row * v ..][0..v]), std.mem.sliceAsBytes(try api.data(f32, alone)));
+    }
 }
 
 test "mistral5 refuses invalid verify widths and context overflow before allocation" {

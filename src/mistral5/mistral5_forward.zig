@@ -25,7 +25,7 @@ pub fn linear(o: *Ops, x: Arr, w: W.DenseLin) !Arr {
         .bf16 => try mlp.linear(x, w.weight),
         .fast6_g1 => try fast6.linear(o.s, x, w.weight, w.scales),
         .fast8 => try fast8.linear(o.s, x, w.weight, w.scales),
-        .mxfp8 => blk: {
+        .mxfp8 => if (mlp.mxfp8RowsFit(x, w.weight, w.scales)) try mlp.mxfp8Rows(x, w.weight, w.scales) else blk: {
             const words = try packedWords(w.weight);
             defer api.free(words);
             break :blk try api.quantizedMatmul(x, words, w.scales, api.none, true, 32, 8, .mxfp8);
