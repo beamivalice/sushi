@@ -1022,7 +1022,7 @@ pub const NAX_PREFILL_SOURCE: [:0]const u8 =
     \\const int rows = min(32, M - y_row - sg_m);
     \\const int col_base = y_col + sg_n;
     \\if (rows <= 0 || col_base >= N) return;
-    \\const int cols = ALIGNED_MN ? 32 : min(32, N - col_base);
+    \\const int cols = (HEAD || ALIGNED_MN) ? 32 : min(32, N - col_base);
     \\if (cols <= 0) return;
     \\
     \\const short qid = short(simd_lid) >> 2;
@@ -1032,7 +1032,7 @@ pub const NAX_PREFILL_SOURCE: [:0]const u8 =
     \\const int row_base = y_row + sg_m;
     \\const bool full_m = ALIGNED_MN || (row_base + 32 <= RPAD);
     \\const bool full_n = ALIGNED_MN || (cols == 32);
-    \\const bool aligned_sc = ALIGNED_MN || (cols == 32 && (N & 3) == 0);
+    \\const bool aligned_sc = HEAD || ALIGNED_MN || (cols == 32 && (N & 3) == 0);
     \\const int r_lim = min(32, RPAD - row_base);
     \\
     \\const int n_groups = (G == 64) ? (K >> 6) : KG128;
@@ -1070,10 +1070,19 @@ pub const NAX_PREFILL_SOURCE: [:0]const u8 =
     \\float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
     \\float4 a4 = float4(0.0f), a5 = float4(0.0f), a6 = float4(0.0f), a7 = float4(0.0f);
     \\
-    \\if (full_m && full_n) {
+    \\if (HEAD || (full_m && full_n)) {
     \\  #pragma clang loop unroll(disable)
     \\  for (int g = g_beg; g < g_end; g++) {
-    \\    if (G == 64) {
+    \\    if (HEAD) {
+    \\      // Keep a single K slice live alongside the 32x32 FP32 accumulator.
+    \\      #pragma clang loop unroll(disable)
+    \\      for (short s = 0; s < 4; s++) {
+    \\        dev_t tA((device int8_t*)(xq_ptr + 32 * int(s)), ext_t(), metal::array<int, 2>{1, K});
+    \\        dev_t tB((device int8_t*)(w_ptr  + 32 * int(s)), ext_t(), metal::array<int, 2>{1, K});
+    \\        if (s == 0) gemm_mul.run(tA, tB, ct_c);
+    \\        else gemm_acc.run(tA, tB, ct_c);
+    \\      }
+    \\    } else if (G == 64) {
     \\      #pragma clang loop unroll(full)
     \\      for (short s = 0; s < 2; s++) {
     \\        dev_t tA((device int8_t*)(xq_ptr + 32 * int(s)), ext_t(), metal::array<int, 2>{1, K});
@@ -1413,6 +1422,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "ALIGNED_MN", .kind = .fc_bool },
             .{ .name = "GROUPED", .kind = .fc_bool },
             .{ .name = "SPLIT_K", .kind = .fc_bool },
+            .{ .name = "HEAD", .kind = .fc_bool },
         },
     },
     .{
@@ -2061,12 +2071,13 @@ fn dispatchPreQuantCore(
         return outs[0];
     }
 
-    // Wide heads can cover 32 rows in one prefill tile. Keep the smaller
-    // accumulator for partial tiles and the extra parallelism for narrow grids.
+    // A padded 32-row tile avoids reading the entire wide head twice for M=17..31.
     const narrow = !wi.grouped and wi.n <= 512;
+    const head = !wi.grouped and wi.n >= 65536 and @mod(wi.n, 32) == 0 and wi.g == 128 and
+        qa.rows > 16 and qa.rows <= 32 and qa.rpad >= 32 and out_dtype == .float32;
     const verify = qa.rows <= 16 or
         (qa.rows <= 32 and narrow) or
-        (qa.rows < 32 and !wi.grouped and wi.n >= 65536) or
+        (qa.rows < 32 and !wi.grouped and wi.n >= 65536 and !head) or
         (narrow and qa.rows > 64 and qa.rows <= 256);
     const verify_tiles = @divTrunc(qa.rows - 1, 16) + 1;
     if (verify and @mod(wi.n, 32) == 0 and @divTrunc(qa.rpad, 16) >= verify_tiles) {
@@ -2151,6 +2162,7 @@ fn dispatchPreQuantCore(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BN", bn));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ALIGNED_MN", aligned_mn));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "HEAD", head));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "GROUPED", wi.grouped));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "SPLIT_K", split_k));
 
@@ -3065,7 +3077,7 @@ test "fast8_dense: production trunk shapes across M=1, 8, 64, 256 and bf16/f16/f
     }
 }
 
-test "fast8_dense: wide vocab head 129280x5120 across M=1, 8, 32, 64, 256 (bf16/f32 out)" {
+test "fast8_dense: wide vocab head 129280x5120 across M=1, 8, 24, 32, 64, 256 (bf16/f32 out)" {
     try @import("tensor/api.zig").requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -3076,7 +3088,7 @@ test "fast8_dense: wide vocab head 129280x5120 across M=1, 8, 32, 64, 256 (bf16/
     const wt = try makeSyntheticFast8Weight(al, n, k, 128, 0xD700);
     defer wt.deinit(al);
 
-    for ([_]usize{ 1, 8, 32, 64, 256 }) |m| {
+    for ([_]usize{ 1, 8, 24, 32, 64, 256 }) |m| {
         const inp = try makeSyntheticInput(al, s, &[_]c_int{ @intCast(m), @intCast(k) }, .bfloat16, 0xD710 + m);
         defer {
             _ = mlx.mlx_array_free(inp.arr);
@@ -3085,7 +3097,7 @@ test "fast8_dense: wide vocab head 129280x5120 across M=1, 8, 32, 64, 256 (bf16/
 
         const y_bf = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
         defer _ = mlx.mlx_array_free(y_bf);
-        const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
+        const y_f32 = try linearF32Out(s, inp.arr, wt.w_arr, wt.sc_arr);
         defer _ = mlx.mlx_array_free(y_f32);
 
         const got_f32 = try test_support.evalToF32(al, y_f32, m * n, s);

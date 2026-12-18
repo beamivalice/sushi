@@ -106,19 +106,25 @@ pub fn prefillScratchBytes(c: *const Config, chunk: u64) u64 {
     return raw +| raw / 4;
 }
 
+// Each slot pays for its own share of the joined activations, even on a short cache hit.
+fn scratchRows(c: *const Config, prefill: u64, mtp: bool) u64 {
+    return @max(prefill, if (mtp and c.mtp != null) max_verify_rows else 1);
+}
+
 pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = config.mistral5 orelse return null;
     var t = ledgerTermsForWithMtp(&c, kv_bits, 1, 0, config.stream_mtp_head);
-    t.fixed +|= prefillScratchBytes(&c, chunk);
+    t.fixed +|= prefillScratchBytes(&c, scratchRows(&c, chunk, config.stream_mtp_head));
     return t;
 }
 
 pub fn requestBill(config: *const ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: @import("../billing/policy.zig").WarmPrefix) ?u64 {
     const c = config.mistral5 orelse return null;
-    const t = ledgerTermsForWithMtp(&c, kv_bits, 1, 0, config.stream_mtp_head or warm.mtp_on);
+    const mtp = config.stream_mtp_head or warm.mtp_on;
+    const t = ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp);
     const total = seq +| max_tokens;
     const fwd = @min(chunk, total -| warm.matched_tokens);
-    return t.at(total) +| prefillScratchBytes(&c, @max(fwd, 1));
+    return t.at(total) +| prefillScratchBytes(&c, scratchRows(&c, fwd, mtp));
 }
 
 pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
@@ -191,12 +197,16 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     try std.testing.expectEqualDeep(base, ledgerTermsForWithMtp(&c, 8, 32, 0, true));
 }
 
-test "mistral5 joined decode bills one row per request at every concurrency" {
+test "mistral5 joined decode bills each request for its own maximum width" {
     var config: ModelConfig = .{ .model_type = "mistral5", .mistral5 = try Config.parseParamsJson(std.testing.allocator, fixtures.config) };
     defer config.mistral5.?.deinit(std.testing.allocator);
     for ([_]bool{ false, true }) |mtp_on| {
         config.stream_mtp_head = mtp_on;
         const one = ledgerTerms(&config, 8, 1).?;
+        const c = &config.mistral5.?;
+        const width: u64 = if (mtp_on) max_verify_rows else 1;
+        const base = ledgerTermsForWithMtp(c, 8, 1, 0, mtp_on);
+        try std.testing.expectEqual(base.fixed + prefillScratchBytes(c, width), one.fixed);
         for ([_]u32{ 1, 4, 8, 16 }) |n| {
             config.max_concurrent = @intCast(n);
             try std.testing.expectEqualDeep(one, ledgerTerms(&config, 8, 1).?);

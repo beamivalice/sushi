@@ -6,7 +6,39 @@ const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const input = mlp.input;
 const output = mlp.output;
-pub const specs = [_]mlp.custom.KernelSpec{
+const pickBody =
+    \\threadgroup float partial[8];
+    \\threadgroup uint winners[8];
+    \\float best=-INFINITY;
+    \\uint id=0xffffffffu;
+    \\for(uint i=t;i<n;i+=256){
+    \\    float z=scores[i];
+    \\    uint v=MAPPED?ids[i]:i;
+    \\    if(z>best || (z==best && v<id)){best=z;id=v;}
+    \\}
+    \\float high=simd_max(best);
+    \\uint win=simd_min(best==high?id:0xffffffffu);
+    \\if(l==0){partial[sg]=high;winners[sg]=win;}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float local=partial[l&7];
+    \\float peak=simd_max(local);
+    \\uint chosen=simd_min(local==peak?winners[l&7]:0xffffffffu);
+    \\float sum=0.f;
+    \\for(uint i=t;i<n;i+=256) sum+=exp(scores[i]-peak);
+    \\sum=simd_sum(sum);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if(l==0) partial[sg]=sum;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if(sg==0){
+    \\    float total=simd_sum(l<8?partial[l]:0.f);
+    \\    if(l==0){
+    \\        token[0]=chosen;
+    \\        float logit=clamp(-log(max(total-1.0f,1e-6f)),-12.0f,12.0f);
+    \\        confidence[0]=logit;
+    \\    }
+    \\}
+;
+const scalar = [_]mlp.custom.KernelSpec{
     .{
         .name = "sushi_m5_build_coarse2",
         .inputs = &.{ input("w", .int8), input("sc", .float16) },
@@ -131,40 +163,117 @@ pub const specs = [_]mlp.custom.KernelSpec{
         .source =
         \\const uint l=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup, t=sg*32+l;
         \\const uint n=scores_shape[0];
-        \\threadgroup float partial[8];
-        \\threadgroup uint winners[8];
-        \\float best=-INFINITY;
-        \\uint id=0xffffffffu;
-        \\for(uint i=t;i<n;i+=256){
-        \\    float z=scores[i];
-        \\    uint v=MAPPED?ids[i]:i;
-        \\    if(z>best || (z==best && v<id)){best=z;id=v;}
-        \\}
-        \\float high=simd_max(best);
-        \\uint win=simd_min(best==high?id:0xffffffffu);
-        \\if(l==0){partial[sg]=high;winners[sg]=win;}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\float local=partial[l&7];
-        \\float peak=simd_max(local);
-        \\uint chosen=simd_min(local==peak?winners[l&7]:0xffffffffu);
-        \\float sum=0.f;
-        \\for(uint i=t;i<n;i+=256) sum+=exp(scores[i]-peak);
-        \\sum=simd_sum(sum);
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if(l==0) partial[sg]=sum;
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if(sg==0){
-        \\    float total=simd_sum(l<8?partial[l]:0.f);
-        \\    if(l==0){
-        \\        token[0]=chosen;
-        \\        float logit=clamp(-log(max(total-1.0f,1e-6f)),-12.0f,12.0f);
-        \\        confidence[0]=logit;
-        \\    }
-        \\}
-        ,
+        ++ "\n" ++ pickBody,
     },
 };
 
+pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
+    .{
+        .name = "sushi_m5_coarse2_topk_batch",
+        .inputs = scalar[1].inputs,
+        .outputs = scalar[1].outputs,
+        .params = &.{
+            .{ .name = "CAP", .kind = .ct_int, .ints = &.{ 4, 8 } },
+            .{ .name = "WIDTH", .kind = .ct_int, .ints = &.{ 44, 64 } },
+            .{ .name = "ROWS", .kind = .fc_int },
+        },
+        .source =
+        \\const uint b=threadgroup_position_in_grid.x, l=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+        \\const uint width=codes_shape[1], stride=threadgroups_per_grid.x, k=width/4;
+        \\threadgroup uint4 signs[CAP][WIDTH], high[CAP][WIDTH];
+        \\threadgroup float peaks[CAP][4];
+        \\threadgroup uint winners[CAP][4];
+        \\for (uint r=0;r<ROWS;r++){
+        \\    float sum=0.f;
+        \\    for(uint j=sg;j<width;j+=4) sum+=abs(float(x[(r*width+j)*32+l]));
+        \\    sum=simd_sum(sum);
+        \\    if(l==0) peaks[r][sg]=sum;
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\for(uint r=0;r<ROWS;r++){
+        \\    float thr=(peaks[r][0]+peaks[r][1]+peaks[r][2]+peaks[r][3])*(0.7979f/float(32*width));
+        \\    for(uint j=sg;j<width;j+=4){
+        \\        float z=float(x[(r*width+j)*32+l]);
+        \\        uint s=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
+        \\        uint h=uint(static_cast<simd_vote::vote_t>(simd_ballot(abs(z)>=thr)));
+        \\        if(l==0){
+        \\            ((threadgroup uint*)signs[r])[j]=s;
+        \\            ((threadgroup uint*)high[r])[j]=h;
+        \\        }
+        \\    }
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\int bias[CAP];
+        \\float best[CAP];
+        \\uint id[CAP];
+        \\#pragma unroll
+        \\for(uint r=0;r<CAP;r++) if(r<ROWS){
+        \\    uint extra=0;
+        \\    for(uint j=l;j<width;j+=32) extra+=popcount(((threadgroup uint*)high[r])[j]);
+        \\    bias[r]=int(32*width+simd_sum(extra));
+        \\    best[r]=-INFINITY;
+        \\    id[r]=0xffffffffu;
+        \\}
+        \\const device uint4* W=(const device uint4*)codes;
+        \\for(uint v=b+sg*stride;v<uint(codes_shape[0]);v+=4*stride){
+        \\    uint totals[CAP]={};
+        \\    for(uint j=l;j<k;j+=32){
+        \\        uint4 a=W[v*k+j];
+        \\        #pragma unroll
+        \\        for(uint r=0;r<CAP;r++) if(r<ROWS){
+        \\            uint4 z=~(a^signs[r][j]);
+        \\            uint4 c=popcount(z)+popcount(z&high[r][j]);
+        \\            totals[r]+=c.x+c.y+c.z+c.w;
+        \\        }
+        \\    }
+        \\    float scale=float(scales[v]);
+        \\    #pragma unroll
+        \\    for(uint r=0;r<CAP;r++) if(r<ROWS){
+        \\        float score=float(2*int(simd_sum(totals[r]))-bias[r])*scale;
+        \\        if(score>best[r]){best[r]=score;id[r]=v;}
+        \\    }
+        \\}
+        \\#pragma unroll
+        \\for(uint r=0;r<CAP;r++) if(r<ROWS && l==0){peaks[r][sg]=best[r]; winners[r][sg]=id[r];}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\if(sg==0) for(uint r=0;r<ROWS;r++){
+        \\    float val=peaks[r][l&3];
+        \\    float peak=simd_max(val);
+        \\    uint win=simd_min(val==peak?winners[r][l&3]:0xffffffffu);
+        \\    if(l==0) ids[r*stride+b]=win==0xffffffffu?b:win;
+        \\}
+        ,
+    },
+    .{
+        .name = "sushi_m5_fast8_rerank_batch",
+        .inputs = scalar[2].inputs,
+        .outputs = scalar[2].outputs,
+        .params = &.{},
+        .source =
+        \\const uint row=threadgroup_position_in_grid.y;
+        \\x+=row*uint(w_shape[1]);
+        \\ids+=row*uint(ids_shape[1]);
+        \\scores+=row*uint(ids_shape[1]);
+        ++ "\n" ++ scalar[2].source,
+    },
+    .{
+        .name = "sushi_m5_draft_pick_batch",
+        .inputs = scalar[3].inputs,
+        .outputs = scalar[3].outputs,
+        .params = scalar[3].params,
+        .source =
+        \\const uint row=threadgroup_position_in_grid.y;
+        \\const uint l=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup, t=sg*32+l;
+        \\const uint n=scores_shape[1];
+        \\scores+=row*n;
+        \\if(MAPPED) ids+=row*n;
+        \\token+=row;
+        \\confidence+=row;
+        ++ "\n" ++ pickBody,
+    },
+};
+
+pub const max_slots = 8;
 const buckets = 1024;
 
 // Limit collisions to two rows per bucket on small heads. Rerank uses four SIMD groups.
@@ -249,6 +358,61 @@ pub fn pickDraft(m: *Model, h: A) !Pick {
     const flat = try api.reshape(logits, &.{v});
     defer api.free(flat);
     return pick(flat, null, m.config.vocab_size);
+}
+
+fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
+    var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+    try cfg.addOutput(&.{ n, groups }, .uint32);
+    try cfg.addTemplate("CAP", .{ .int = if (n <= 4) 4 else 8 });
+    try cfg.addTemplate("WIDTH", .{ .int = if (api.getShape(x)[1] <= 5632) 44 else 64 });
+    try cfg.addTemplate("ROWS", .{ .int = n });
+    return api.launch1(try mlp.kernel(specs[4]), &.{ x, pair[0], pair[1] }, &cfg);
+}
+
+fn pickRows(scores: A, ids: ?A, vocab: u32, out: []Pick) !void {
+    const n: c_int = @intCast(out.len);
+    var cfg: api.KernelConfig = .{ .grid = .{ 256, n, 1 }, .group = .{ 256, 1, 1 } };
+    try cfg.addOutput(&.{n}, .uint32);
+    try cfg.addOutput(&.{n}, .float32);
+    try cfg.addTemplate("MAPPED", .{ .boolean = ids != null });
+    const dummy = if (ids == null) try api.newData(&@as(u32, 0), &.{1}, .uint32) else api.none;
+    defer api.free(dummy);
+    const result = try api.launch2(try mlp.kernel(specs[6]), &.{ scores, ids orelse dummy }, &cfg);
+    defer api.free(result[0]);
+    defer api.free(result[1]);
+    try api.evalAll(&result);
+    const tokens = try api.hostResult(u32, result[0], vocab);
+    const conf = try api.hostResult(f32, result[1], null);
+    for (out, tokens, conf) |*p, id, c| p.* = .{ .id = id, .conf = c };
+}
+
+pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
+    if (out.len == 1) {
+        out[0] = try pickDraft(m, h);
+        return;
+    }
+    const o = m.weights.output;
+    const v: c_int = @intCast(m.config.vocab_size);
+    const d: c_int = @intCast(m.config.dim);
+    const n = try mlp.rows(h, d);
+    if (n != out.len or n > max_slots) return error.TensorShape;
+    if (o.mode == .fast8 and v >= buckets and d <= 8192 and @mod(d, 128) == 0 and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
+        if (try coarse(m, d, v)) |pair| {
+            const x = try fast8.rotateA16Rows(m.s, h);
+            defer api.free(x);
+            const groups = candidateCount(v);
+            const ids = try coarseBatch(x, pair, groups, n);
+            defer api.free(ids);
+            var rerank: api.KernelConfig = .{ .grid = .{ 32 * groups, n, 1 }, .group = .{ 128, 1, 1 } };
+            try rerank.addOutput(&.{ n, groups }, .float32);
+            const scores = try api.launch1(try mlp.kernel(specs[5]), &.{ x, o.weight, o.scales, ids }, &rerank);
+            defer api.free(scores);
+            return pickRows(scores, ids, m.config.vocab_size, out);
+        }
+    }
+    const logits = try m.lmHead(h);
+    defer api.free(logits);
+    return pickRows(logits, null, m.config.vocab_size, out);
 }
 
 fn pack(row: [32]f32) u32 {
@@ -381,6 +545,20 @@ pub fn checkGpu() !void {
     try std.testing.expectApproxEqAbs(@min(12, -@log((buckets - 1) * tail)), first.conf, 1e-4);
     try std.testing.expectEqual(first, try pickDraft(&m, x));
     try std.testing.expectEqual(2, m.storage.map.count());
+    // Vary the logit gap below saturation across both halves of the largest tile.
+    var batch_h: [8][128]u16 = @splat(@splat(0));
+    for (&batch_h, 0..) |*row, i| row[0] = @as(u16, 0x3e00) + @as(u16, @intCast(i)) * 32;
+    const many = try api.newData(&batch_h, &.{ 8, 128 }, .bfloat16);
+    defer api.free(many);
+    var picks: [8]Pick = undefined;
+    try pickDraftBatch(&m, many, &picks);
+    for (picks, 0..) |p, i| {
+        const row = try @import("mistral5_model.zig").rows(many, i, i + 1);
+        defer api.free(row);
+        const solo = try pickDraft(&m, row);
+        try std.testing.expectEqual(solo.id, p.id);
+        try std.testing.expect(@abs(solo.conf - p.conf) < 1e-4);
+    }
     const packed_rows = (try coarse(&m, 128, 2048)).?;
     try std.testing.expectEqual(2048 * 4, api.size(packed_rows[0]));
     const codes = try api.data(u32, packed_rows[0]);
@@ -452,6 +630,11 @@ fn checkSpikedRecall() !void {
     defer api.free(m.weights.output.scales);
     const previous = full;
     defer full = previous;
+    full = false;
+    var batch: [4]Pick = undefined;
+    const first_four = try @import("mistral5_model.zig").rows(inputs, 0, 4);
+    defer api.free(first_four);
+    try pickDraftBatch(&m, first_four, &batch);
     for (0..trials) |i| {
         const row: c_int = @intCast(i);
         const input_row = try api.slice(inputs, &.{ row, 0 }, &.{ row + 1, d }, &.{ 1, 1 });
@@ -460,7 +643,12 @@ fn checkSpikedRecall() !void {
         const exact = try pickDraft(&m, input_row);
         try std.testing.expectEqual((i * 7919 + 1573) % v, exact.id);
         full = false;
-        try std.testing.expectEqual(exact.id, (try pickDraft(&m, input_row)).id);
+        const solo = try pickDraft(&m, input_row);
+        try std.testing.expectEqual(exact.id, solo.id);
+        if (i < batch.len) {
+            try std.testing.expectEqual(solo.id, batch[i].id);
+            try std.testing.expect(@abs(solo.conf - batch[i].conf) < 1e-4);
+        }
     }
     try std.testing.expectEqual(2, m.storage.map.count());
 }

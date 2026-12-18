@@ -123,6 +123,8 @@ pub const Hooks = struct {
     pub fn abort(xfm: *Trunk, ctx: *Ctx) void {
         const m = model.of(xfm) catch return;
         const r = m.request(ctx);
+        const scope = api.enter(m.s);
+        defer scope.end();
         r.abortVerify();
         ctx.cache.step = r.cache.pos;
     }
@@ -148,6 +150,18 @@ pub const Hooks = struct {
         return sampler.engineDraws(flat, params, s);
     }
 };
+
+pub fn beginGroupVerify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !void {
+    const m = try model.of(xfm);
+    const r = m.request(ctx);
+    if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
+    const scope = api.enter(m.s);
+    defer scope.end();
+    try r.beginVerify(ids);
+}
+
+pub const finishGroupVerify = Hooks.finish;
+pub const abortGroupVerify = Hooks.abort;
 
 pub const rounds = dr.Rounds(Hooks);
 pub const nextDrafterRound = rounds.nextDrafterRound;

@@ -45,8 +45,8 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 42 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 42), specs.len);
+test "mistral5 metallib catalog resolves all 45 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 45), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -73,6 +73,9 @@ test "mistral5 metallib catalog resolves all 42 Nano and Flash kernel specs" {
         .{ .name = "sushi_m5_coarse2_topk", .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "codes", .dtype = .uint32 }, .{ .name = "scales", .dtype = .float16 } }, .outs = &.{.uint32}, .targs = &.{} },
         .{ .name = "sushi_m5_fast8_rerank", .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .int8 }, .{ .name = "sc", .dtype = .float16 }, .{ .name = "ids", .dtype = .uint32 } }, .outs = &.{.float32}, .targs = &.{} },
         .{ .name = "sushi_m5_draft_pick", .ins = &.{ .{ .name = "scores", .dtype = .float32 }, .{ .name = "ids", .dtype = .uint32 } }, .outs = &.{ .uint32, .float32 }, .targs = &.{.{ .name = "MAPPED", .value = .{ .boolean = true } }} },
+        .{ .name = "sushi_m5_coarse2_topk_batch", .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "codes", .dtype = .uint32 }, .{ .name = "scales", .dtype = .float16 } }, .outs = &.{.uint32}, .targs = &.{ .{ .name = "CAP", .value = .{ .int = 4 } }, .{ .name = "WIDTH", .value = .{ .int = 44 } }, .{ .name = "ROWS", .value = .{ .int = 4 } } } },
+        .{ .name = "sushi_m5_fast8_rerank_batch", .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .int8 }, .{ .name = "sc", .dtype = .float16 }, .{ .name = "ids", .dtype = .uint32 } }, .outs = &.{.float32}, .targs = &.{} },
+        .{ .name = "sushi_m5_draft_pick_batch", .ins = &.{ .{ .name = "scores", .dtype = .float32 }, .{ .name = "ids", .dtype = .uint32 } }, .outs = &.{ .uint32, .float32 }, .targs = &.{.{ .name = "MAPPED", .value = .{ .boolean = true } }} },
 
         .{
             .name = "m5_mxfp4_ragged_decode",

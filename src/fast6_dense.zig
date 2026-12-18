@@ -811,12 +811,14 @@ pub const G1_QUANT_HEADER: [:0]const u8 =
 
 pub const G1_DEQUANT_HEADER: [:0]const u8 = G1_QUANT_HEADER ++ "\n" ++ G1_HEADER;
 
-pub const G1_NAX_HEADER: [:0]const u8 =
+const g1_nax_includes =
     \\#include <metal_tensor>
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
     \\using namespace mpp::tensor_ops;
     \\
-++ G1_HEADER;
+;
+pub const G1_NAX_HEADER: [:0]const u8 = g1_nax_includes ++ G1_HEADER;
+const g1_regnax_header: [:0]const u8 = g1_nax_includes ++ fast6_g1_tables.MSL_GEMV_HEADER;
 
 // Fused H128 + per-row A_G1 INT8 quantization (1 FP32 scale per row, 1-pass for K <= 4096, 32B TG).
 pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
@@ -1115,8 +1117,7 @@ pub const G1_W6A8_FALLBACK_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// Direct-register Metal 4 NAX verify kernel (`regnax32`, 1 SG = 32 thr/TG, BM=32, BN=16, BK=32).
-// 0B TG, 0 barriers, 0 inner K folds, pure int32 accumulation across full K, ~50 GPRs (LOW).
+// Each SIMD group accumulates a 32x16 tile. Reduce integer partials before applying either scale.
 pub const G1_REGNAX32_SOURCE: [:0]const u8 =
     \\const int M = M_size;
     \\const int RPAD = xq_shape[1];
@@ -1149,7 +1150,9 @@ pub const G1_REGNAX32_SOURCE: [:0]const u8 =
     \\
     \\device int8_t* xq_base = const_cast<device int8_t*>(xq) + (int64_t(b_idx) * RPAD + int64_t(m0)) * K;
     \\
-    \\for (uint g = 0u; g < G; ++g) {
+    \\const uint splits = SPLITS;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\for (uint g = sg; g < G; g += splits) {
     \\  uint meta_h[4];
     \\  #pragma clang loop unroll(full)
     \\  for (int i = 0; i < 4; ++i) {
@@ -1186,6 +1189,18 @@ pub const G1_REGNAX32_SOURCE: [:0]const u8 =
     \\  }
     \\}
     \\
+    \\if (splits > 1) {
+    \\  threadgroup int partial[8 * 512];
+    \\  const uint lane = thread_index_in_simdgroup;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 16; ++i) partial[sg * 512 + i * 32 + lane] = c0[i];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (sg != 0) return;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 16; ++i) {
+    \\    for (uint j = 1; j < splits; ++j) c0[i] += partial[j * 512 + i * 32 + lane];
+    \\  }
+    \\}
     \\const device float* xs_b = xs + int64_t(b_idx) * RPAD;
     \\device T* y_b = y + int64_t(b_idx) * M * N;
     \\#pragma clang loop unroll(full)
@@ -1419,11 +1434,11 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
     .{
         .name = "sushi_fast6_g1_regnax32",
         .nax = true,
-        .header = if (custom.is_codegen) G1_NAX_HEADER else "",
+        .header = if (custom.is_codegen) g1_regnax_header else "",
         .source = if (custom.is_codegen) G1_REGNAX32_SOURCE else "",
         .inputs = &(quant_inputs ++ [_]custom.InputSlot{ row_scale, m_size }),
         .outputs = &y_out,
-        .params = &.{act},
+        .params = &.{ act, .{ .name = "SPLITS", .kind = .fc_int, .ints = &.{ 1, 8 }, .default_int = 1 } },
     },
     .{
         .name = "sushi_fast6_g1_tgnax",
@@ -1801,14 +1816,18 @@ pub fn linearPreQuant(
         }
 
         if (qa.rows <= g1_regnax_max_rows) {
-            // Direct-register Metal 4 NAX verify kernel (`regnax32`: 1 SG = 32 thr/TG, BM=32, BN=16, 0B TG, 0 barriers, 0 inner K folds).
-            const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 15, 16) * 32) orelse return error.ShapeOverflow;
+            // A single 32-row tile leaves too few independent SIMD groups for long K.
+            const split_k = qa.batch == 1 and qa.rows > 8 and qa.rows <= 32 and wi.k >= 1536 and wi.n > 1024 and out_dtype == .bfloat16;
+            const splits: c_int = if (split_k) 8 else 1;
+            const threads = splits * 32;
+            const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 15, 16) * threads) orelse return error.ShapeOverflow;
             const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, qa.rows) + 31, 32)) orelse return error.ShapeOverflow;
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, qa.batch));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out_dtype));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SPLITS", splits));
 
-            const mk = try makeKernel(&g1_regnax32_kernel, "sushi_fast6_g1_regnax32", &.{ "xq", "xs", "w", "sc", "M_size" }, &.{"y"}, G1_REGNAX32_SOURCE, G1_NAX_HEADER);
+            const mk = try makeKernel(&g1_regnax32_kernel, "sushi_fast6_g1_regnax32", &.{ "xq", "xs", "w", "sc", "M_size" }, &.{"y"}, G1_REGNAX32_SOURCE, g1_regnax_header);
             var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
             try applyKernel(mk, cfg, &.{ qa.xq, qa.xs, wc, scc, m_arr }, &outs, s);
             return outs[0];
@@ -3227,6 +3246,33 @@ test "fast6_dense: FAST6-G1 SG8x8 BF16 partial M and uneven K splits" {
     const got = try test_support.evalToF32(al, y, 7 * n, s);
     defer al.free(got);
     const ref = try cpuFast6G1RefA16(al, input.f32_host, wt, 7);
+    defer al.free(ref);
+    try testing.expect(cpuRelL2(ref, got) < 8.0e-3);
+}
+
+test "fast6_dense: FAST6-G1 split K partial row tile and uneven groups" {
+    try @import("tensor/api.zig").requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const al = testing.allocator;
+    const k = 13 * 128;
+    const n = 1040;
+    const m = 9;
+    const wt = try makeSyntheticFast6G1Weight(al, n, k, 78);
+    defer wt.deinit(al);
+    const input = try makeSyntheticInput(al, s, &.{ m, k }, .bfloat16, 79);
+    defer al.free(input.f32_host);
+    defer _ = mlx.mlx_array_free(input.arr);
+    const y = try linear(s, input.arr, wt.w_arr, wt.sc_arr);
+    defer _ = mlx.mlx_array_free(y);
+    const got = try test_support.evalToF32(al, y, m * n, s);
+    defer al.free(got);
+    const ref = try cpuFast6G1RefA8(al, input.f32_host, wt, m);
     defer al.free(ref);
     try testing.expect(cpuRelL2(ref, got) < 8.0e-3);
 }

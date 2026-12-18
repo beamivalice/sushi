@@ -64,7 +64,11 @@ pub const Ctx = struct {
     }
 };
 
+pub var joined_ticks_for_test: usize = 0;
+pub var group_ticks_for_test: usize = 0;
+
 pub const State = struct {
+    group_sched: @import("../group_spec_policy.zig").GroupSchedState = .{},
     model: ?*model_mod.Model = null,
     /// Borrowed from model.storage.
     weights: ?*@import("../model_weights.zig").Weights = null,

@@ -4,8 +4,10 @@ const fwd = @import("mistral5_forward.zig");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const Arr = api.Arr;
-const Model = @import("mistral5_model.zig").Model;
-const Request = @import("mistral5_model.zig").Request;
+const model_mod = @import("mistral5_model.zig");
+const Model = model_mod.Model;
+const Request = model_mod.Request;
+const max_slots = shortlist.max_slots;
 const Trunk = @import("../trunk.zig").Trunk;
 const kind = @import("../spec_kind.zig");
 pub const kinds = [_]kind.Kind{.mtp};
@@ -74,6 +76,12 @@ pub const Draft = struct {
     }
 };
 
+fn shouldStop(cum_p: *f32, conf: f32, i: usize) bool {
+    const p = 1 / (1 + @exp(-conf));
+    cum_p.* *= p;
+    return cum_p.* < early_stop_cum_p or (i >= 1 and p < 0.28);
+}
+
 fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: usize, vocab: usize, early_stop: bool) !Draft {
     const n: usize = @min(limit, depth);
     var ids: [max_rows]u32 = undefined;
@@ -88,11 +96,7 @@ fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: us
         k = i + 1;
         ids[k] = pick.id;
         conf[i] = pick.conf;
-        if (early_stop and k < n) {
-            const p = 1 / (1 + @exp(-pick.conf));
-            cum_p *= p;
-            if (cum_p < early_stop_cum_p or (i >= 1 and p < 0.28)) break;
-        }
+        if (early_stop and k < n and shouldStop(&cum_p, pick.conf, i)) break;
     }
     if (k < n and vocab != 0) logits = try allocator.realloc(logits, k * vocab);
     const tokens = try allocator.dupe(u32, ids[0 .. k + 1]);
@@ -140,6 +144,15 @@ pub fn prime(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr) 
 /// When `shortcut_moe_pre_norm` is present (Nano), the routed branch reads the pre-attention projection;
 /// otherwise (Flash) both branches read post-attention `ffn_norm(residual)` per `mtp.py`.
 fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr, comptime prime_only: bool) !Arr {
+    return predictRows(m, &.{req}, pos, embedding, hidden, prime_only, false);
+}
+
+fn predictBatch(m: *Model, reqs: []const *Request, step: usize, embedding: Arr, hidden: Arr) !Arr {
+    if (reqs.len == 1) return predict(m, reqs[0], reqs[0].cache.pos - 1 + step, embedding, hidden, false);
+    return predictRows(m, reqs, step, embedding, hidden, false, true);
+}
+
+fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding: Arr, hidden: Arr, comptime prime_only: bool, comptime batched: bool) !Arr {
     const w = &m.weights.mtp.?;
     const head_cfg = m.config.mtp.?;
     var o: Ops = .{ .s = m.s };
@@ -154,7 +167,10 @@ fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr, co
     // Start the projection while the CPU encodes attention, experts and selection.
     if (!prime_only) try api.asyncEval(&.{x});
     const attn_in = try o.rms(x, w.attention_norm, eps);
-    const attn = try fwd.attention(&o, req, m.config.num_dsa_blocks, pos, attn_in, w.attention, head_cfg.dsa);
+    const attn = if (batched)
+        try attentionBatch(&o, m, reqs, pos_or_step, attn_in)
+    else
+        try fwd.attention(&o, reqs[0], m.config.num_dsa_blocks, pos_or_step, attn_in, w.attention, head_cfg.dsa);
     // Priming consumes only the index and KV writes. The handover uses target hidden.
     if (prime_only) return api.none;
     const residual = try o.binary(.add, x, attn);
@@ -163,6 +179,50 @@ fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr, co
     const branches = try fwd.experts(&o, w.moe, shared, routed, &m.config, null);
     const update = try o.binary(.add, branches.routed, branches.shared);
     return api.retain(try o.rms(try o.binary(.add, residual, update), w.norm, eps));
+}
+
+fn projectQkv(o: *Ops, x: Arr, w: @import("mistral5_weights.zig").DsaW) ![3]Arr {
+    const fast6 = @import("../fast6_dense.zig");
+    const fast8 = @import("../fast8_dense.zig");
+    if (o.values.len - o.count < 3) return error.GraphTooLarge;
+    var qkv: [3]Arr = undefined;
+    if (w.qkv_proj) |proj| {
+        const joined = try fast6.linear(o.s, x, proj.weight, proj.scales);
+        defer api.free(joined);
+        qkv = try @import("mistral5_mlp.zig").splitQkv(joined);
+    } else if ((w.wq.mode == .fast6_g1 or w.wq.mode == .fast8) and w.wq.mode == w.wk.mode and w.wq.mode == w.wv.mode) {
+        const weights = [_]Arr{ w.wq.weight, w.wk.weight, w.wv.weight };
+        const scales = [_]Arr{ w.wq.scales, w.wk.scales, w.wv.scales };
+        if (w.wq.mode == .fast6_g1) try fast6.linearShared(o.s, x, &weights, &scales, &qkv) else try fast8.linearShared(o.s, x, &weights, &scales, &qkv);
+    } else return .{ try fwd.linear(o, x, w.wq), try fwd.linear(o, x, w.wk), try fwd.linear(o, x, w.wv) };
+    for (qkv) |v| _ = try o.own(v);
+    return qkv;
+}
+
+fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Arr) !Arr {
+    const w = m.weights.mtp.?.attention;
+    const idx = w.indexer;
+    const qkv = try projectQkv(o, x, w);
+    var ys: [max_slots]Arr = undefined;
+    for (reqs, 0..) |req, b| {
+        var tmp: Ops = .{ .s = o.s };
+        defer tmp.deinit();
+        const cache = &req.cache.dsaSlice()[m.config.num_dsa_blocks];
+        const pos: c_int = @intCast(req.cache.pos - 1 + step);
+        const row = try tmp.own(try model_mod.rows(x, b, b + 1));
+        const picks = try @import("mistral5_index.zig").forwardWithEps(o.s, row, .{
+            .q_input_norm = .{ .w = idx.q_input_norm, .bias = idx.q_input_norm_bias },
+            .k_norm = .{ .w = idx.k_norm, .bias = idx.k_norm_bias },
+            .wk = idx.wk.weight,
+            .weights_proj = idx.weights_proj.weight,
+            .wq_b = idx.wq_b,
+        }, cache.index, pos, m.config.mtp.?.dsa.norm_eps);
+        defer if (picks) |ids| api.free(ids);
+        var a: [3]Arr = undefined;
+        for (qkv, &a) |v, *dst| dst.* = try tmp.own(try model_mod.rows(v, b, b + 1));
+        ys[b] = try o.own(try @import("mistral5_attn.zig").attention(a[0], a[1], a[2], cache.kv, pos, picks));
+    }
+    return fwd.linear(o, try o.own(try api.concat(ys[0..reqs.len], 0)), w.wo);
 }
 
 const Session = struct {
@@ -208,17 +268,96 @@ pub fn draftSampled(m: *Model, req: *Request, pending: u32, limit: usize, sampli
     });
 }
 
-fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample) !Draft {
+fn draftCapacity(m: *Model, req: *Request, limit: usize) !usize {
     if (!m.mtp_enabled or req.cache.pos == 0 or req.hidden.ctx == null) return error.Mistral5MissingHistory;
     try req.reserve(@min(req.limit, req.cache.pos + @min(depth, limit) + 1));
-    var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample };
-    defer api.free(session.hidden);
-    const cap = @min(limit, req.cache.capacity -| (req.cache.pos + 1));
-    const early_stop = switch (drafterDiag()) {
+    return @min(depth, limit, req.cache.capacity -| (req.cache.pos + 1));
+}
+
+fn earlyStopEnabled() bool {
+    return switch (drafterDiag()) {
         .rows, .sweep => false,
         .off, .log => true,
     };
-    return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, early_stop);
+}
+
+/// Each live row advances by one position. Only the uncommitted head cache is written.
+pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limits: []const usize, drafts_out: []Draft) !void {
+    if (reqs.len == 0 or reqs.len > max_slots or reqs.len != pendings.len or reqs.len != limits.len or reqs.len != drafts_out.len) return error.InvalidMistral5Input;
+    if (reqs.len == 1) {
+        drafts_out[0] = try draft(m, reqs[0], pendings[0], limits[0]);
+        return;
+    }
+    const Slot = struct {
+        ids: [max_rows]u32 = undefined,
+        conf: [depth]f32 = undefined,
+        cum_p: f32 = 1,
+        count: usize = 0,
+        cap: usize,
+    };
+    var slots: [max_slots]Slot = undefined;
+    var active: [max_slots]usize = undefined;
+    var n: usize = 0;
+    for (reqs, pendings, limits, 0..) |r, id, limit, i| {
+        slots[i] = .{ .cap = try draftCapacity(m, r, limit) };
+        slots[i].ids[0] = id;
+        if (slots[i].cap == 0) continue;
+        active[n] = i;
+        n += 1;
+    }
+    const early = earlyStopEnabled();
+    var hidden = api.none;
+    defer api.free(hidden);
+    var step: usize = 0;
+    // A surviving slot's source is its row before compaction.
+    var source: [max_slots]usize = undefined;
+    while (n != 0) : (step += 1) {
+        var live: [max_slots]*Request = undefined;
+        var ids: [max_slots]u32 = undefined;
+        var rows: [max_slots]Arr = undefined;
+        var tmp: Ops = .{ .s = m.s };
+        defer tmp.deinit();
+        const reuse = step != 0 and api.getShape(hidden)[0] == n;
+        for (active[0..n], 0..) |i, b| {
+            live[b] = reqs[i];
+            ids[b] = slots[i].ids[step];
+            if (!reuse) rows[b] = if (step == 0) reqs[i].hidden else try tmp.own(try model_mod.rows(hidden, source[b], source[b] + 1));
+        }
+        const emb = try tmp.own(try m.embed(ids[0..n]));
+        const h = if (reuse) hidden else if (n == 1) rows[0] else try tmp.own(try api.concat(rows[0..n], 0));
+        const next = try predictBatch(m, live[0..n], step, emb, h);
+        api.free(hidden);
+        hidden = next;
+        var picks: [max_slots]Pick = undefined;
+        try shortlist.pickDraftBatch(m, hidden, picks[0..n]);
+        var kept: usize = 0;
+        for (active[0..n], picks[0..n], 0..) |i, pick, b| {
+            const slot = &slots[i];
+            slot.ids[step + 1] = pick.id;
+            slot.conf[step] = pick.conf;
+            slot.count = step + 1;
+            if (slot.count == slot.cap or (early and shouldStop(&slot.cum_p, pick.conf, step))) continue;
+            active[kept] = i;
+            source[kept] = b;
+            kept += 1;
+        }
+        n = kept;
+    }
+    var done: usize = 0;
+    errdefer for (drafts_out[0..done]) |*d| d.deinit();
+    for (slots[0..reqs.len], drafts_out) |slot, *out| {
+        const ids = try m.allocator.dupe(u32, slot.ids[0 .. slot.count + 1]);
+        errdefer m.allocator.free(ids);
+        out.* = .{ .allocator = m.allocator, .ids = ids, .conf = try m.allocator.dupe(f32, slot.conf[0..slot.count]) };
+        done += 1;
+    }
+}
+
+fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample) !Draft {
+    const cap = try draftCapacity(m, req, limit);
+    var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample };
+    defer api.free(session.hidden);
+    return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, earlyStopEnabled());
 }
 
 test "mistral5 draft feeds each chosen token and the previous hidden back through one layer" {
@@ -352,5 +491,117 @@ test "mistral5 draft paired norms preserve BF16 rounding and row order" {
         const joined = try o.concat(&.{ a, b }, 1);
         const pair = try o.own(try normPair(args[0], args[1], args[2], args[3], d, eps));
         try std.testing.expectEqualSlices(u16, try api.data(u16, joined), try api.data(u16, pair));
+    }
+}
+
+test "mistral5 draft batch matches independent mixed positions and limits" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const config = @import("mistral5_config.zig");
+    const schema = @import("mistral5_weights.zig");
+    const a = std.testing.allocator;
+    var c = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(a);
+    c.n_blocks = 0;
+    c.n_sublayers = 0;
+    c.num_gdp_blocks = 0;
+    c.num_dsa_blocks = 0;
+    c.n_heads = 2;
+    c.dim = 128;
+    c.hidden_dim = 256;
+    c.vocab_size = 64;
+    c.moe.num_experts = 4;
+    c.moe.top_k = 2;
+    c.moe.latent_dim = 128;
+    c.moe.expert_hidden_dim = 128;
+    c.fp8_trunk = false;
+
+    const Reader = struct {
+        o: @import("../mlx_ops.zig").Ops,
+        rng: std.Random.DefaultPrng = .init(42),
+
+        pub fn conv(self: *@This(), p: []const u8, dims: [3]c_int, k: c_int) !Arr {
+            return self.get(p, "conv", &.{ try schema.convRows(dims), k }, .bf16);
+        }
+
+        pub fn get(self: *@This(), _: []const u8, name: []const u8, shape: []const c_int, weight_kind: schema.Kind) !Arr {
+            const core = api.core_mod;
+            const t = try core.freshHost(weight_kind.dtype(), shape);
+            const result = try self.o.own(core.handle(t));
+            const buf = try core.hostBytes(t);
+            switch (weight_kind) {
+                .bf16 => {
+                    for (std.mem.bytesAsSlice(u16, buf)) |*v| {
+                        // Sharpen logits so confidence stopping cannot mask a compaction error.
+                        const f: f32 = if (std.mem.eql(u8, name, "mtp_norm.weight")) 128 else if (shape.len == 1) 1 else (self.rng.random().float(f32) - 0.5) / 8;
+                        v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+                    }
+                },
+                .experts => if (std.mem.endsWith(u8, name, "_scale")) @memset(buf, 120) else self.rng.random().bytes(buf),
+                .i32 => self.rng.random().bytes(buf),
+                .widen, .f32 => @memset(std.mem.bytesAsSlice(f32, buf), if (std.mem.eql(u8, name, "scales")) 0.002 else 0),
+                else => unreachable,
+            }
+            return result;
+        }
+    };
+    var reader: Reader = .{ .o = .{ .s = api.stream() } };
+    defer reader.o.deinit();
+    const empty: Request = .{ .spec = @import("mistral5_state.zig").Spec.fromConfig(&c), .dim = c.dim, .limit = 32, .mtp_enabled = true };
+    var m: Model = .{ .allocator = a, .config = c, .storage = @import("../trunk.zig").Weights.init(a), .weights = try schema.describe(a, &c, &reader, false), .s = api.stream(), .mtp_enabled = true, .own = empty };
+    defer m.storage.deinit();
+    defer m.weights.deinit(a);
+    const lengths = [_]usize{ 1, 5, 11, 19 };
+    const ids = [_]u32{ 3, 9, 12, 17 };
+    var slots: [4]Request = @splat(empty);
+    defer for (&slots) |*r| r.deinit();
+    var reqs: [4]*Request = undefined;
+
+    const limits = [_]usize{ 2, 4, 3, 5 };
+    for (&slots, lengths, ids, 0..) |*r, n, id, i| {
+        reqs[i] = r;
+        try r.reserve(n);
+        r.cache.pos = n;
+        r.hidden = try m.embed(&.{id + 1});
+        if (n > 1) {
+            const prompt: [18]u32 = @splat(id);
+            const emb = try m.embed(prompt[0 .. n - 1]);
+            defer api.free(emb);
+            api.free(try prime(&m, r, 0, emb, emb));
+        }
+    }
+    var copies: [4]Request = @splat(empty);
+    defer for (&copies) |*r| r.deinit();
+    for (&copies, reqs) |*copy, r| {
+        copy.cache = try r.cache.clone();
+        copy.hidden = try api.retain(r.hidden);
+    }
+    var got: [4]Draft = undefined;
+    try draftBatch(&m, &reqs, &ids, &limits, &got);
+    defer for (&got) |*g| g.deinit();
+    for (reqs, ids, limits, got, lengths, &copies) |r, id, limit, g, n, *copy| {
+        try std.testing.expectEqual(n, r.cache.pos);
+        var ref = try draft(&m, copy, id, limit);
+        defer ref.deinit();
+        try std.testing.expectEqualSlices(u32, ref.ids, g.ids);
+        try std.testing.expectEqual(limit, g.conf.len);
+        try std.testing.expectEqual(ref.conf.len, g.conf.len);
+        for (ref.conf, g.conf) |want, actual| try std.testing.expect(@abs(want - actual) < 1e-4);
+    }
+
+    if (earlyStopEnabled()) {
+        m.weights.mtp.?.norm = try api.zeros(&.{128}, .bfloat16);
+        defer api.free(m.weights.mtp.?.norm);
+        var stopped: [3]Draft = undefined;
+        try draftBatch(&m, reqs[0..3], ids[0..3], &.{ 3, 0, 4 }, &stopped);
+        defer for (&stopped) |*g| g.deinit();
+        for (stopped, ids[0..3], [_]usize{ 1, 0, 1 }) |g, pending, count| {
+            try std.testing.expectEqual(pending, g.ids[0]);
+            try std.testing.expectEqual(count, g.conf.len);
+        }
     }
 }

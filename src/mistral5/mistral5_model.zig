@@ -200,6 +200,8 @@ pub fn of(xfm: *const trunk.Trunk) !*Model {
 }
 
 pub const max_batch = 16;
+pub const max_group_rows: usize = 32;
+pub const GroupSpec = struct { req: *Request, ids: []const u32 };
 
 pub const Mistral5Model = Model;
 pub const Model = struct {
@@ -309,21 +311,62 @@ pub const Model = struct {
     }
 
     pub fn forwardBatch(self: *Model, reqs: []const *Request, ids: []const u32) !Arr {
+        return self.joinPlain(reqs, ids, false);
+    }
+
+    pub fn joinPlain(self: *Model, reqs: []const *Request, ids: []const u32, keep: bool) !Arr {
         if (reqs.len == 0 or reqs.len > max_batch or reqs.len != ids.len) return error.InvalidMistral5Input;
+        var groups: [max_batch]GroupSpec = undefined;
         for (reqs, 0..) |r, i| {
-            if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
             if (r.verify != null) return error.Mistral5VerifyOpen;
-            if (std.mem.indexOfScalar(*Request, reqs[0..i], r) != null) return error.InvalidMistral5Input;
+            groups[i] = .{ .req = r, .ids = ids[i..][0..1] };
         }
-        for (reqs) |r| try r.reserve(r.cache.pos + 1);
-        const emb = try self.embed(ids);
+        return self.join(groups[0..reqs.len], keep);
+    }
+
+    pub fn forwardGroups(self: *Model, groups: []const GroupSpec) !Arr {
+        return self.join(groups, true);
+    }
+
+    fn join(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
+        if (groups.len == 0 or groups.len > max_batch) return error.InvalidMistral5Input;
+        var ids: [max_group_rows]u32 = undefined;
+        var batch: [max_batch]fwd.Group = undefined;
+        var total: usize = 0;
+        for (groups, 0..) |g, i| {
+            const r = g.req;
+            const n = g.ids.len;
+            if (n == 0 or n > ids.len - total) return error.InvalidMistral5Input;
+            for (groups[0..i]) |prev| if (prev.req == r) return error.InvalidMistral5Input;
+            if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
+            if (r.verify) |*v| {
+                if (v.recorded or n > mtp.max_rows or n != v.n or !std.mem.eql(u32, g.ids, v.ids[0..v.n])) return error.SpecDecodeUnsupported;
+            } else if (n != 1) return error.InvalidMistral5Input;
+            @memcpy(ids[total..][0..n], g.ids);
+            batch[i] = .{ .req = r, .rows = n };
+            total += n;
+        }
+        for (groups) |g| try g.req.reserve(g.req.cache.pos + g.ids.len);
+        const emb = try self.embed(ids[0..total]);
         defer api.free(emb);
-        errdefer for (reqs) |r| r.reset();
-        const h = try fwd.forwardBatch(self, reqs, emb);
+        errdefer for (groups) |g| {
+            if (g.req.verify != null) g.req.abortVerify() else g.req.reset();
+        };
+        const h = try fwd.forwardGroups(self, batch[0..groups.len], emb);
         defer api.free(h);
-        for (reqs) |r| {
-            if (r.mtp_enabled) try discardHandover(r);
-            try r.cache.advance(1);
+        var off: usize = 0;
+        for (groups) |g| {
+            const r = g.req;
+            const end = off + g.ids.len;
+            if (r.verify != null or (r.mtp_enabled and keep_plain)) {
+                const e = try rows(emb, off, end);
+                defer api.free(e);
+                const y = try rows(h, off, end);
+                defer api.free(y);
+                try self.updateHistory(r, e, y, g.ids.len, 0, mtp.prime);
+            } else if (r.mtp_enabled) try discardHandover(r);
+            try r.cache.advance(g.ids.len);
+            off = end;
         }
         return self.lmHead(h);
     }
@@ -834,6 +877,8 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     var slots: [4]Request = @splat(empty);
     defer for (&slots) |*r| r.deinit();
     var reqs: [4]*Request = undefined;
+    var mixed: [4]Request = @splat(empty);
+    defer for (&mixed) |*item| item.deinit();
     var expected: [4][64]f32 = undefined;
     for (&slots, lengths, ids, 0..) |*r, n, id, i| {
         reqs[i] = r;
@@ -842,6 +887,8 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
         defer serial.deinit();
         try r.reserve(32);
         api.free(try m.forward(r, prompt[0..n], null, .last));
+        mixed[i].cache = try r.cache.clone();
+        mixed[i].hidden = try api.retain(r.hidden);
         serial.cache = try r.cache.clone();
         serial.hidden = try api.retain(r.hidden);
         const logits = try m.forwardPlain(&serial, id);
@@ -880,6 +927,52 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     try std.testing.expectEqual(22, r.cache.pos);
     try std.testing.expect(r.verify == null and r.hidden.ctx != null);
 
+    // Compare the same projections used for prefill. Packed FAST6 switches from A16 to A8 above eight rows.
+    {
+        const widths = [_]usize{ 3, 1, 4, 2 };
+        const accepted = [_]usize{ 1, 0, 0, 1 };
+        const tokens = [_]u32{ 3, 4, 5, 9, 12, 13, 14, 15, 17, 18 };
+        var groups: [4]GroupSpec = undefined;
+        var refs: [10 * 64]f32 = undefined;
+        var next_refs: [4][64]f32 = undefined;
+        var off: usize = 0;
+        for (&mixed, widths, accepted, &groups, &next_refs) |*item, n, keep, *group, *next_ref| {
+            const seq = tokens[off..][0..n];
+            group.* = .{ .req = item, .ids = seq };
+            var serial = empty;
+            defer serial.deinit();
+            serial.cache = try item.cache.clone();
+            serial.hidden = try api.retain(item.hidden);
+            if (n > 1) {
+                try serial.beginVerify(seq);
+                try item.beginVerify(seq);
+            }
+            const ref = if (n > 1) try m.forward(&serial, seq, null, .all) else try m.forwardPlain(&serial, seq[0]);
+            defer api.free(ref);
+            @memcpy(refs[off * 64 ..][0 .. n * 64], try api.hostResult(f32, ref, null));
+            if (n > 1) try m.finishVerify(&serial, keep);
+            const after = try m.forwardPlain(&serial, 6);
+            defer api.free(after);
+            @memcpy(next_ref, try api.hostResult(f32, after, null));
+            off += n;
+        }
+        const result = try m.forwardGroups(&groups);
+        defer api.free(result);
+        try std.testing.expectEqualSlices(c_int, &.{ 10, 64 }, api.getShape(result));
+        for (refs, try api.hostResult(f32, result, null)) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
+        for (&mixed, widths, accepted, lengths, next_refs) |*item, n, keep, pos, ref| {
+            try std.testing.expectEqual(pos + n, item.cache.pos);
+            if (n > 1) {
+                try std.testing.expect(item.verify.?.recorded);
+                try m.finishVerify(item, keep);
+            }
+            try std.testing.expect(item.hidden.ctx != null);
+            try std.testing.expectEqual(pos + keep + 1, item.cache.pos);
+            const after = try m.forwardPlain(item, 6);
+            defer api.free(after);
+            for (ref, try api.hostResult(f32, after, null)) |want, got| try std.testing.expect(@abs(want - got) < 1e-3);
+        }
+    }
     // Exercise the packed projections and the scheduler-to-sampler boundary at both widths.
     const g = @import("mistral5_gdp.zig").Geometry.init(c.gdp.n_v_heads);
     m.weights.blocks[0].attention.gdp.in_proj = try reader.fast6(@intCast(g.projected + g.gate_dim));
@@ -887,9 +980,10 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     const scheduler = @import("../scheduler.zig");
     const sched = @import("../arch/sched.zig");
     const sampler = @import("../sampler.zig");
-    var xfm: trunk.Trunk = undefined;
+    var xfm = @import("../test_support.zig").testTrunk("mistral5");
+    xfm.s = m.s;
+    xfm.expert_stream = null;
     xfm.config = .{ .model_type = "mistral5", .mistral5 = c };
-    xfm.arch_state = .{};
     xfm.arch_state.mistral5.model = &m;
     m.mtp_enabled = false;
     var copies: [max_batch]Request = @splat(.{ .spec = empty.spec, .dim = c.dim, .limit = 32 });
@@ -929,5 +1023,62 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
             try std.testing.expectEqual(@as(usize, if (n == 16 and i < 8) 3 else 2), ctxs[i].cache.step);
             try std.testing.expectEqual(std.mem.indexOfMax(f32, try api.data(f32, row)), @as(usize, @intCast(sampled[i])));
         }
+    }
+
+    // Greedy, sampled and lookup proposals share a ten-row packed verify.
+    m.mtp_enabled = true;
+    xfm.config.vocab_size = c.vocab_size;
+    const before = state.group_ticks_for_test;
+    for (live[0..3], 0..) |*slot, i| {
+        slot.cache.step = mixed[i].cache.pos;
+        slot.ctx.arch_ctx.mistral5.request = &mixed[i];
+        slot.max_tokens = 8;
+        slot.state = .decoding;
+        slot.legacy_gen = @import("../generate.zig").Generator.initForTest(&xfm, slot.ctx, &.{}, std.testing.io);
+        const gen = slot.decodeState().?;
+        gen.next_token_id = next[i];
+        gen.max_tokens = slot.max_tokens;
+        gen.sampling = .{ .temperature = if (i == 1) 0.8 else 0, .draw_root = 123 };
+        gen.drafter_on = true;
+        gen.drafter_copy = false;
+        gen.drafter_policy.range = .{ .min_rows = 2, .max_rows = 2 };
+    }
+    defer for (live[0..3]) |*slot| {
+        slot.decodeState().?.generated_ids.deinit(a);
+        slot.out_buf.deinit(a);
+    };
+    const Lines = struct {
+        pub fn hasNewline(_: @This(), _: u32) bool {
+            return false;
+        }
+    };
+    var history: [43]u32 = undefined;
+    for (history[0..25], 1..) |*token, i| token.* = @intCast(i);
+    @memcpy(history[25..], history[0..18]);
+    const lookup = live[2].decodeState().?;
+    lookup.drafter_copy = true;
+    lookup.drafter_policy.range = .{ .min_rows = 6, .max_rows = 6 };
+    lookup.next_token_id = 19;
+    next[2] = lookup.next_token_id;
+    lookup.prompt_ids_owned = &history;
+    lookup.mtp_lookup.idx = @import("../mtp_lookup.zig").Index.init(a);
+    defer lookup.mtp_lookup.idx.?.deinit();
+    try lookup.mtp_lookup.idx.?.extend(&history, Lines{});
+    var active: []*scheduler.Slot = batch[0..3];
+    const result = try sched.batchedForward(&sch, a, &xfm, &active, next[0..3], ctxs[0..3], &.{}, sched.batchArm(&xfm, ctxs[0..3]).?, null);
+    defer a.free(result);
+    defer for (result) |row| api.free(row);
+    try std.testing.expectEqual(before + 1, state.group_ticks_for_test);
+    try std.testing.expectEqual(0, active.len);
+    try std.testing.expectEqual(0, result.len);
+    try std.testing.expectEqual(5, lookup.drafter_stats.copy_drafted);
+    try std.testing.expectEqual(0, lookup.drafter_stats.draft_ns);
+    for (live[0..3], 0..) |*slot, i| {
+        const gen = slot.decodeState().?;
+        try std.testing.expectEqual(1, gen.drafter_stats.rounds);
+        try std.testing.expectEqual(next[i], slot.out_buf.items[0]);
+        try std.testing.expectEqual(mixed[i].cache.pos, slot.cache.step);
+        try std.testing.expect(mixed[i].verify == null);
+        if (i == 1) try std.testing.expectEqual(gen.completion_tokens, gen.sampling.draw);
     }
 }

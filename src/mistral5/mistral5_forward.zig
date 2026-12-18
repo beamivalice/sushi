@@ -76,7 +76,7 @@ fn block(b: anytype, ffn: cfg.FfnType) !void {
 const Block = struct {
     o: *Ops,
     r: *model.Request,
-    batch: ?[]const *model.Request = null,
+    batch: ?[]const Group = null,
     c: *const cfg.Config,
     stream: ?*stream_mod.StreamEngine = null,
     streams: Arr,
@@ -118,7 +118,7 @@ const Block = struct {
         const x = self.mixer orelse try self.input(null, rot);
         const y = if (self.batch) |reqs| switch (self.w.attention) {
             .gdp => |w| try gdpBatch(self.o, reqs, self.slot, x, w, self.c, rot),
-            .dsa => |w| try attentionBatch(self.o, reqs, self.slot, x, w, self.c.dsa),
+            .dsa => |w| try attentionGroups(self.o, reqs, self.slot, x, w, self.c.dsa),
         } else switch (self.w.attention) {
             .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot),
             .dsa => |w| try attention(self.o, self.r, self.slot, self.r.cache.pos, x, w, self.c.dsa),
@@ -149,29 +149,34 @@ const Block = struct {
 };
 
 pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
-    if (m.stream) |st| st.beginForward();
-    defer if (m.stream) |st| st.finishForward();
-    const x = try api.astype(embeddings, .float32);
-    defer api.free(x);
-    const streams = try api.concat(&.{ x, x, x }, 1);
-    defer api.free(streams);
-    var gdp_idx: usize = 0;
-    var dsa_idx: usize = 0;
-    for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
-        var o: Ops = .{ .s = m.s };
-        defer o.deinit();
-        const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
-        var b: Block = .{ .o = &o, .r = r, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
-        try block(&b, spec.ffn);
-        cursor.* += 1;
-    }
-    return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
+    return run(m, r, null, embeddings);
+}
+
+pub const Group = struct { req: *model.Request, rows: usize };
+
+fn singleRows(reqs: []const *model.Request, buf: *[model.max_batch]Group) ![]const Group {
+    if (reqs.len == 0 or reqs.len > buf.len) return error.InvalidMistral5Input;
+    for (reqs, 0..) |req, i| buf[i] = .{ .req = req, .rows = 1 };
+    return buf[0..reqs.len];
 }
 
 pub fn forwardBatch(m: *model.Model, reqs: []const *model.Request, embeddings: Arr) !Arr {
-    if (reqs.len == 0 or reqs.len > model.max_batch) return error.InvalidMistral5Input;
-    try mlp.check(embeddings, .bfloat16, &.{ @intCast(reqs.len), @intCast(m.config.dim) });
-    for (reqs) |r| std.debug.assert(r.verify == null);
+    var buf: [model.max_batch]Group = undefined;
+    return forwardGroups(m, try singleRows(reqs, &buf), embeddings);
+}
+
+pub fn forwardGroups(m: *model.Model, groups: []const Group, embeddings: Arr) !Arr {
+    if (groups.len == 0 or groups.len > model.max_batch) return error.InvalidMistral5Input;
+    var total: usize = 0;
+    for (groups) |g| {
+        if (g.rows == 0 or g.rows > model.max_group_rows - total) return error.InvalidMistral5Input;
+        total += g.rows;
+    }
+    try mlp.check(embeddings, .bfloat16, &.{ @intCast(total), @intCast(m.config.dim) });
+    return run(m, groups[0].req, groups, embeddings);
+}
+
+fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr) !Arr {
     if (m.stream) |st| st.beginForward();
     defer if (m.stream) |st| st.finishForward();
     const x = try api.astype(embeddings, .float32);
@@ -184,7 +189,7 @@ pub fn forwardBatch(m: *model.Model, reqs: []const *model.Request, embeddings: A
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
-        var b: Block = .{ .o = &o, .r = reqs[0], .batch = reqs, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
+        var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
         try block(&b, spec.ffn);
         cursor.* += 1;
     }
@@ -197,35 +202,36 @@ fn gdpParams(w: W.GdpW) gdp.Params {
     return .{ .conv = w.conv, .a_log = w.A_log, .dt_bias = w.dt_bias, .o_norm = w.o_norm };
 }
 
-fn rowViews(o: *Ops, arrays: anytype, b: usize) !@TypeOf(arrays) {
+fn rowViews(o: *Ops, arrays: anytype, start: usize, end: usize) !@TypeOf(arrays) {
     var views: @TypeOf(arrays) = undefined;
-    for (arrays, &views) |a, *v| v.* = try o.own(try model.rows(a, b, b + 1));
+    for (arrays, &views) |a, *v| v.* = try o.own(try model.rows(a, start, end));
     return views;
 }
 
-fn gdpBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
-    const params = gdpParams(w);
-    const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
+fn gdpBatch(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
     const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
     const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
     var ys: [model.max_batch]Arr = undefined;
-    for (reqs, 0..) |r, b| {
+    var off: usize = 0;
+    for (groups, 0..) |g, i| {
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
-        const cache = &r.cache.gdpSlice()[slot];
-        ys[b] = try o.own(if (packed_in) |joined| blk: {
-            const row = try model.rows(joined, b, b + 1);
-            defer api.free(row);
-            break :blk try gdp.applyPacked(cache, row, params, opts);
-        } else blk: {
-            const a = try rowViews(&tmp, parts, b);
-            break :blk try gdp.applySeparate(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts);
-        });
+        const end = off + g.rows;
+        const joined = if (packed_in) |a| try tmp.own(try model.rows(a, off, end)) else null;
+        const views = if (joined == null) try rowViews(&tmp, parts, off, end) else undefined;
+        ys[i] = try o.own(try applyGdp(g.req, slot, w, c, joined, views));
+        off = end;
     }
-    return linear(o, try o.own(try api.concat(ys[0..reqs.len], 0)), w.wo);
+    return linear(o, try o.own(try api.concat(ys[0..groups.len], 0)), w.wo);
 }
 
 fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
+    const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
+    const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
+    return linear(o, try o.own(try applyGdp(req, slot, w, c, packed_in, parts)), w.wo);
+}
+
+fn applyGdp(req: *model.Request, slot: usize, w: W.GdpW, c: *const cfg.Config, packed_in: ?Arr, a: [6]Arr) !Arr {
     const cache = &req.cache.gdpSlice()[slot];
     const params = gdpParams(w);
     const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
@@ -233,17 +239,11 @@ fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *
     if (req.verify) |*v| {
         v.clearSlot(slot);
         v.gdp_count = @max(v.gdp_count, @as(u16, @intCast(slot + 1)));
+        if (packed_in) |p| return trace.applyPackedTrace(cache, p, params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
+        return trace.applySeparateTrace(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
     }
-    const y = try o.own(if (w.in_proj) |proj| blk: {
-        const packed_in = try linearMaybeRotated(o, x, proj, rotated);
-        if (req.verify) |*v| break :blk try trace.applyPackedTrace(cache, packed_in, params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
-        break :blk try gdp.applyPacked(cache, packed_in, params, opts);
-    } else blk: {
-        const a = try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta });
-        if (req.verify) |*v| break :blk try trace.applySeparateTrace(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
-        break :blk try gdp.applySeparate(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts);
-    });
-    return linear(o, y, w.wo);
+    if (packed_in) |p| return gdp.applyPacked(cache, p, params, opts);
+    return gdp.applySeparate(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts);
 }
 
 fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.DsaConfig) !?Arr {
@@ -268,22 +268,31 @@ fn projectQkv(o: *Ops, x: Arr, w: W.DsaW) ![3]Arr {
     } else try projections(o, x, 3, .{ w.wq, w.wk, w.wv });
 }
 
-fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+pub fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+    var buf: [model.max_batch]Group = undefined;
+    return attentionGroups(o, try singleRows(reqs, &buf), slot, x, w, dsa_cfg);
+}
+
+fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
     const qkv = try projectQkv(o, x, w);
     var ys: [model.max_batch]Arr = undefined;
-    for (reqs, 0..) |r, b| {
+    var off: usize = 0;
+    for (groups, 0..) |g, b| {
+        const r = g.req;
+        const end = off + g.rows;
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
         const cache = &r.cache.dsaSlice()[slot];
         const p: c_int = @intCast(r.cache.pos);
-        const row = try model.rows(x, b, b + 1);
+        const row = try model.rows(x, off, end);
         defer api.free(row);
         const picks = try indexPicks(o, row, w, cache.index, p, dsa_cfg);
         defer if (picks) |ids| api.free(ids);
-        const a = try rowViews(&tmp, qkv, b);
+        const a = try rowViews(&tmp, qkv, off, end);
+        off = end;
         ys[b] = try o.own(try @import("mistral5_attn.zig").attention(a[0], a[1], a[2], cache.kv, p, picks));
     }
-    return linear(o, try o.own(try api.concat(ys[0..reqs.len], 0)), w.wo);
+    return linear(o, try o.own(try api.concat(ys[0..groups.len], 0)), w.wo);
 }
 
 pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
