@@ -129,6 +129,7 @@ pub const OutputCodec = enum { fast8, bf16, fast6_g1 };
 pub const ExpertFormat = enum { mxfp4, pair1 };
 pub const PackConfig = struct {
     expert_format: ExpertFormat = .mxfp4,
+    hybrid_probe: bool = false,
     trunk_codec: DenseCodec = .fast6_g1,
     output_codec: OutputCodec = .fast8,
     vision_codec: OutputCodec = .bf16,
@@ -144,6 +145,7 @@ const Params = struct {
         vision_codec: OutputCodec = .bf16,
         embedding_codec: OutputCodec = .fast8,
         expert_format: ExpertFormat = .mxfp4,
+        hybrid_probe: bool = false,
         codebook: []const u8 = "pair1",
         codebook_table: []const u8 = "pair1-w16-v1",
         window: u32 = 16,
@@ -312,14 +314,14 @@ pub const Config = struct {
         const p = parsed.value;
         const pack: ?PackConfig = if (p.sushi_mistral5_pack) |meta| blk: {
             const stq = meta.expert_format == .pair1;
-            if (meta.vision_codec == .fast6_g1 or meta.pack_version != 1 or
+            if ((meta.hybrid_probe and !stq) or meta.vision_codec == .fast6_g1 or meta.pack_version != 1 or
                 !std.mem.eql(u8, meta.format, if (stq) "mistral5_stq_v1" else "mistral5_lossless_v1"))
                 return error.InvalidMistral5Pack;
             if (stq and (p.squared_relu_tanh_clamp_scale != 16 or p.moe.num_experts_per_tok > 16 or
                 meta.window != 16 or !std.mem.eql(u8, meta.codebook, "pair1") or
                 !std.mem.eql(u8, meta.codebook_table, "pair1-w16-v1") or !std.mem.eql(u8, meta.tile_order, "pair_major")))
                 return error.InvalidMistral5Pack;
-            break :blk .{ .expert_format = meta.expert_format, .trunk_codec = meta.trunk_codec, .output_codec = meta.output_codec, .vision_codec = meta.vision_codec, .embedding_codec = meta.embedding_codec };
+            break :blk .{ .expert_format = meta.expert_format, .hybrid_probe = meta.hybrid_probe, .trunk_codec = meta.trunk_codec, .output_codec = meta.output_codec, .vision_codec = meta.vision_codec, .embedding_codec = meta.embedding_codec };
         } else null;
         const gp = p.gdp;
         const w = p.residual.wide_residual;
@@ -747,4 +749,11 @@ test "mistral5 PAIR1 rejects unsupported clamp and router width before loading" 
         defer a.free(bad);
         try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
     }
+}
+
+test "M5 hybrid probe marker requires STQ metadata" {
+    const json =
+        \\{"sushi_mistral5_pack":{"format":"mistral5_lossless_v1","pack_version":1,"expert_format":"mxfp4","hybrid_probe":true},
+    ++ fixture[1..];
+    try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(testing.allocator, json));
 }

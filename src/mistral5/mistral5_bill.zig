@@ -30,11 +30,13 @@ fn isWidenedKey(name: []const u8) bool {
 
 pub fn heldTensorBytes(catalog: *const CheckpointCatalog, entry: *const @import("../checkpoint_catalog.zig").TensorEntry, c: *const Config) u64 {
     const k = entry.name;
-    // Each PAIR1 trellis carries its own rate in the final extent. Charge both
-    // payloads and the actual three- or four-column metadata verbatim.
-    if (isPair1(c) and std.mem.indexOf(u8, k, ".experts.") != null) return entry.nbytes;
-    if (c.pack != null and c.pack.?.expert_format == .mxfp4 and std.mem.indexOf(u8, k, ".experts.") != null)
+    if (c.pack != null) if (std.mem.indexOf(u8, k, ".experts.")) |at| {
+        // A probe can mix PAIR1 groups with whole MXFP4 banks. Only the
+        // expert_h entry charges the expanded ragged bank and its tables.
+        const field = k[at + ".experts.".len ..];
+        if (isPair1(c) and (std.mem.eql(u8, field, "pair1_meta") or std.mem.startsWith(u8, field, "g"))) return entry.nbytes;
         return @import("../expert_store.zig").mxfp4RaggedResidentBytes(catalog, entry);
+    };
     if (isWidenedKey(k) and entry.wire_dtype == .bf16) return entry.nbytes * 2;
     if (c.fp8_trunk) {
         if (std.mem.endsWith(u8, k, ".qscale_weight") and entry.wire_dtype == .f32) return entry.nbytes / 4;
@@ -291,4 +293,31 @@ test "mistral5 replay storage charges one post-state and compact per-row buffers
         }
         try std.testing.expectEqual(std.math.maxInt(u64), gdpVerifyBytes(&c, std.math.maxInt(u64)));
     }
+}
+
+test "M5 hybrid probe charges ragged resident streams and PAIR1 payload separately" {
+    const t = std.testing;
+    var c = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer c.deinit(t.allocator);
+    c.pack = .{ .expert_format = .pair1, .hybrid_probe = true };
+    var cat = CheckpointCatalog{
+        .arena = .init(t.allocator),
+        .dir_path = "",
+        .shards = &.{.{ .name = "bank", .file_size = 12, .data_start = 0, .meta = &.{}, .tensor_count = 3 }},
+        .tensors = &.{
+            .{ .name = "layers.5.experts.expert_h", .shard_idx = 0, .nbytes = 4, .wire_dtype = .u32, .dtype = .uint32, .file_offset = 0, .rel_offset = 0 },
+            .{ .name = "layers.5.experts.0.w1.weight", .shard_idx = 0, .nbytes = 0, .wire_dtype = .u8, .dtype = .uint8, .shape = .{ 0, 64, 0, 0, 0, 0, 0, 0 }, .ndim = 2, .file_offset = 0, .rel_offset = 0 },
+            .{ .name = "layers.5.experts.0.w2.weight", .shard_idx = 0, .nbytes = 0, .wire_dtype = .u8, .dtype = .uint8, .shape = .{ 128, 0, 0, 0, 0, 0, 0, 0 }, .ndim = 2, .file_offset = 0, .rel_offset = 0 },
+        },
+    };
+    defer cat.arena.deinit();
+    const h = &cat.tensors[0];
+    for (cat.tensors, 0..) |entry, i| try cat.by_name.put(cat.arena.allocator(), entry.name, @intCast(i));
+    // Both empty projections expand to 32 neutral rows plus raw scales.
+    try t.expectEqual(4 + 2 * (21 + 4 + 128 * 16 + 128 + 7), heldTensorBytes(&cat, h, &c));
+    var tensor = h.*;
+    tensor.name = "layers.5.experts.offsets";
+    try t.expectEqual(0, heldTensorBytes(&cat, &tensor, &c));
+    tensor.name = "layers.2.experts.g0.w1.suh";
+    try t.expectEqual(4, heldTensorBytes(&cat, &tensor, &c));
 }

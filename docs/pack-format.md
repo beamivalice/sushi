@@ -622,6 +622,13 @@ candidates with F32 logits. With MTP enabled, the resident bill includes
 one sign bit per weight and one F16 mean per vocabulary row, rounded
 separately to the pool size classes. Verification uses the full head.
 
+Only temporary STQ packs with `hybrid_probe = true` may mix PAIR1 and
+MXFP4 banks. Each missing PAIR1 layer needs a complete ragged bank with
+`expert_h` and its original router rows. The probe links whole expert shards
+and copies the matching gate and bias tensors into `routers.safetensors`.
+Every linked shard must own every tensor in its header. The resident bill
+includes the expanded MXFP4 data and lookup tables for these layers.
+
 ### Mistral 5 resident layout
 
 Without `sushi_mistral5_pack` the loader reads the raw consolidated checkpoint.

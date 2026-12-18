@@ -53,6 +53,7 @@ pub const ArgError = error{
     FisherDirectoryRequired,
     MissingIn,
     MissingStq,
+    MissingProbeInputs,
 };
 
 const mistral5 = host.mistral5_pack;
@@ -69,6 +70,7 @@ pub const Subcommand = enum {
     vision,
     pack_mistral5,
     pack_mistral5_stq,
+    probe_mistral5_stq,
     vision_mistral5,
 };
 
@@ -76,6 +78,7 @@ pub const Options = struct {
     help: bool = false,
     subcommand: Subcommand = .pack,
     m5: mistral5.Options = .{},
+    probe: @import("mistral5_stq_probe.zig").Options = .{},
     m5_rates: @import("mistral5_stq_plan.zig").Options = .{},
     model: []const u8 = "",
     out: []const u8 = "",
@@ -208,6 +211,7 @@ pub const USAGE =
     \\  fold         Fold a LoRA loop or DSpark adapter into STQ weights (loop, dspark)
     \\  vision       Quantize a Hy4-Flash or Step-5 pack's vision tower to affine 8
     \\  pack-mistral5-stq  Pack Mistral 5 PAIR1 experts (default 2.00 bpw)
+    \\  probe-mistral5-stq  Estimate full-pack KLD from committed PAIR1 layers
     \\  pack-mistral5    Convert a Mistral 5 checkpoint
     \\  vision-mistral5  Quantize Mistral 5 vision matrices in place
     \\
@@ -486,6 +490,15 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         .fold_loop => USAGE_FOLD_LOOP,
         .fold_dspark => USAGE_FOLD_DSPARK,
         .vision => USAGE_VISION,
+        .probe_mistral5_stq =>
+        \\bento probe-mistral5-stq --partial <dir> --base <lossless-pack> --ref <teacher-dir>
+        \\  [--capture <Fisher-dir>] [--sushi <path>] [--baseline-kld <f64>]
+        \\  [--ctx-size <u32>] [--out-json <path>] [--keep-tmp]
+        \\Uses committed shards only. Defaults to sibling sushi or PATH, context 2048,
+        \\and trunk KLD 0.0052 (FAST6-G1 Nano). Runs a GPU comparison in sushi.
+        \\Status uses projected growth over baseline (WATCH above 1%, HIGH_DRIFT above 3%).
+        \\
+        ,
         .pack_mistral5_stq =>
         \\bento pack-mistral5-stq --model <source> --out <dir> --capture <calib-dir>
         \\  [--workers N] [--resume] [--embed-codec fast6_g1] [--output-codec fast6_g1]
@@ -524,6 +537,7 @@ fn subcommandLabel(sub: Subcommand) []const u8 {
         .vision => "vision",
         .pack_mistral5 => "pack-mistral5",
         .pack_mistral5_stq => "pack-mistral5-stq",
+        .probe_mistral5_stq => "probe-mistral5-stq",
         .vision_mistral5 => "vision-mistral5",
     };
 }
@@ -599,7 +613,42 @@ fn parseFactorPrecision(text: []const u8) ?gpu_factor.Precision {
     return null;
 }
 
-/// `vision`: `--pack <dir>` (alias `--model`) and `--out <dir>` only.
+fn parseProbe(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+    var o = Options{ .subcommand = .probe_mistral5_stq };
+    if (diag) |d| d.subcommand = o.subcommand;
+    const p = &o.probe;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const f = args[i];
+        if (diag) |d| d.flag = f;
+        if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) return .{ .subcommand = o.subcommand, .help = true };
+        if (std.mem.eql(u8, f, "--keep-tmp")) {
+            p.keep = true;
+        } else if (std.mem.eql(u8, f, "--ctx-size")) {
+            p.ctx = std.fmt.parseInt(u32, try nextValue(args, &i, f, diag), 10) catch return error.BadFlagValue;
+            if (p.ctx == 0) return error.BadFlagValue;
+        } else if (std.mem.eql(u8, f, "--baseline-kld")) {
+            p.baseline = std.fmt.parseFloat(f64, try nextValue(args, &i, f, diag)) catch return error.BadFlagValue;
+            if (!std.math.isFinite(p.baseline) or p.baseline < 0) return error.BadFlagValue;
+        } else if (std.mem.eql(u8, f, "--partial")) {
+            p.partial = try nextValue(args, &i, f, diag);
+        } else if (std.mem.eql(u8, f, "--base")) {
+            p.base_dir = try nextValue(args, &i, f, diag);
+        } else if (std.mem.eql(u8, f, "--ref")) {
+            p.ref = try nextValue(args, &i, f, diag);
+        } else if (std.mem.eql(u8, f, "--capture")) {
+            p.capture = try nextValue(args, &i, f, diag);
+        } else if (std.mem.eql(u8, f, "--sushi")) {
+            p.sushi = try nextValue(args, &i, f, diag);
+        } else if (std.mem.eql(u8, f, "--out-json")) {
+            p.out_json = try nextValue(args, &i, f, diag);
+        } else return error.UnknownFlag;
+    }
+    if (diag) |d| d.flag = "";
+    if (p.partial.len == 0 or p.base_dir.len == 0 or p.ref.len == 0) return error.MissingProbeInputs;
+    return o;
+}
+
 fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgError!Options {
     if (diag) |d| d.subcommand = sub;
     var o = Options{ .subcommand = sub };
@@ -1134,6 +1183,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (std.mem.eql(u8, args[0], "dequant")) return parseDequantArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "verify")) return parseVerifyArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "fold")) return parseFoldArgs(args[1..], diag);
+    if (std.mem.eql(u8, args[0], "probe-mistral5-stq")) return parseProbe(args[1..], diag);
     for ([_]Subcommand{ .pack_mistral5, .pack_mistral5_stq, .vision_mistral5 }) |sub| {
         if (std.mem.eql(u8, args[0], subcommandLabel(sub))) return parseMistral5(args[1..], diag, sub);
     }
@@ -1403,12 +1453,13 @@ fn missingFile(io: std.Io, cwd: std.Io.Dir, opts: Options) ?MissingFile {
 /// The sentence for an argument error. This module cannot import `src/cli_error.zig`, so it keeps its own.
 fn argMessage(err: ArgError) []const u8 {
     return switch (err) {
-        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `vision`, `pack-mistral5`, `pack-mistral5-stq`, or `vision-mistral5` (see `bento --help`)",
+        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `vision`, `pack-mistral5`, `pack-mistral5-stq`, `probe-mistral5-stq`, or `vision-mistral5` (see `bento --help`)",
         error.UnknownSubcommand => "unknown command (see `bento --help`)",
         error.UnknownFlag => "unrecognized flag",
         error.MissingFlagValue => "the flag is missing its value",
         error.BadFlagValue => "the flag has a value it cannot take",
         error.MissingModel => "--model / --pack <directory> is required",
+        error.MissingProbeInputs => "--partial, --base and --ref are required",
         error.MissingAdapter => "--adapter <adapter directory> is required",
         error.MissingM5Capture => "--capture <calib-dir> is required",
         error.MissingOut => "--out <output path> is required",
@@ -1448,7 +1499,7 @@ fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
 /// can exit cleanly without initializing Metal.
 pub fn skipsMetalBoot(args: []const []const u8) bool {
     const opts = parseArgs(args, null) catch return true;
-    return opts.help or opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5;
+    return opts.help or opts.subcommand == .probe_mistral5_stq or opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5;
 }
 
 pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -1476,6 +1527,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         printOut("{s}", .{usageFor(opts.subcommand)});
         return;
     }
+    if (opts.subcommand == .probe_mistral5_stq) return @import("mistral5_stq_probe.zig").run(allocator, io, opts.probe);
     if (opts.subcommand == .pack_mistral5 or opts.subcommand == .pack_mistral5_stq or opts.subcommand == .vision_mistral5) {
         const root = std.Io.Dir.cwd();
         const model = try root.openDir(io, opts.model, .{});
@@ -2935,4 +2987,13 @@ test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
     for ([_][]const u8{ "nan", "inf", "1.5", "4.1" }) |bad|
         try std.testing.expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", bad }), null));
     try std.testing.expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--w1-bonus", "-0.5" }), null));
+}
+
+test "M5 hybrid probe CLI skips Metal and validates inputs" {
+    const args = [_][]const u8{ "probe-mistral5-stq", "--partial", "p", "--base", "b", "--ref", "r", "--keep-tmp" };
+    const o = try expectParse(&args);
+    try std.testing.expect(skipsMetalBoot(&args) and o.probe.keep);
+    try std.testing.expectEqual(2048, o.probe.ctx);
+    try std.testing.expectError(error.MissingProbeInputs, parseArgs(args[0..5], null));
+    try std.testing.expectError(error.BadFlagValue, parseArgs(&.{ "probe-mistral5-stq", "--baseline-kld", "nan" }, null));
 }
