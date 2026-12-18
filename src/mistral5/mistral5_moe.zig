@@ -145,10 +145,8 @@ pub const mix_source =
     \\const device bfloat4* scale=reinterpret_cast<const device bfloat4*>(norm);
     \\device bfloat4* dst=reinterpret_cast<device bfloat4*>(out);
     \\threadgroup float partial[8];
-    \\// Preserve the scalar RMS reduction order. Reuse its barrier to transpose for H128.
-    \\threadgroup bfloat4 ordered[512];
     \\bfloat4 v[2];
-    \\uint base=sg*8+(lane%8)+(lane/8)*64;
+    \\uint base=sg*32+lane;
     \\float ss=0;
     \\#pragma unroll
     \\for(uint i=0;i<2;i++) {
@@ -162,13 +160,8 @@ pub const mix_source =
     \\        }
     \\    }
     \\    v[i]=bfloat4(sum);
-    \\    if (ROTATE && c<d) ordered[c]=v[i];
-    \\    // Restore scalar columns in stride-256 order before the SIMD reduction.
-    \\    #pragma unroll
-    \\    for(uint j=0;j<4;j++){
-    \\        float x=simd_shuffle(float4(v[i]),ushort(j*8+lane/4))[lane%4];
-    \\        ss+=x*x;
-    \\    }
+    \\    float4 x=float4(v[i]);
+    \\    ss+=dot(x,x);
     \\}
     \\float subtotal=simd_sum(ss);
     \\if(!lane) partial[sg]=subtotal;
@@ -177,10 +170,9 @@ pub const mix_source =
     \\float inv=precise::rsqrt(total/float(D)+eps[0]);
     \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<2;i++) {
-    \\    uint c=(ROTATE ? sg*32+lane : base)+i*256;
+    \\    uint c=base+i*256;
     \\    if(c<d) {
-    \\        bfloat4 mixed=ROTATE ? ordered[c] : v[i];
-    \\        bfloat4 raw=bfloat4(float4(bfloat4(float4(mixed)*inv))*float4(scale[c]));
+    \\        bfloat4 raw=bfloat4(float4(bfloat4(float4(v[i])*inv))*float4(scale[c]));
     \\        dst[t*d+c]=ROTATE ? rotate_bf16(raw,c*4,lane) : raw;
     \\    }
     \\}
@@ -654,21 +646,25 @@ test "mistral5 mix H128 matches standalone Fast8 on Nano and Flash" {
     defer @import("../test_support.zig").restoreEngine(was);
     const scope = api.enter(api.stream());
     defer scope.end();
-    inline for (.{ 768, 1536 }) |d| {
-        var data: [2 * d]f32 = undefined;
-        for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
-        const f = try api.newData(&data, &.{ 2, d }, .float32);
-        defer api.free(f);
-        const weights = try api.newData(&[_]f32{ 0.25, 0.75 }, &.{ 1, 2 }, .float32);
-        defer api.free(weights);
-        const norm = try api.newData(&@as([d]u16, @splat(0x3fa0)), &.{d}, .bfloat16);
-        defer api.free(norm);
-        for ([_]c_int{ 0, 2 }) |k| {
-            const plain = try mixNorm(f, weights, norm, 1e-5, d, k);
-            defer api.free(plain);
-            const fused = try mixNormRotated(f, weights, norm, 1e-5, d, k, true);
-            defer api.free(fused);
-            try mlp.expectRotation(plain, fused);
+    inline for (.{ 3, 7 }) |t| {
+        inline for (.{ 768, 1536 }) |d| {
+            var data: [t * 10 * d]f32 = undefined;
+            for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
+            const f = try api.newData(&data, &.{ t * 10, d }, .float32);
+            defer api.free(f);
+            const weights = try api.newData(&@as([t * 10]f32, @splat(0.1)), &.{ t, 10 }, .float32);
+            defer api.free(weights);
+            const norm = try api.newData(&@as([d]u16, @splat(0x3fa0)), &.{d}, .bfloat16);
+            defer api.free(norm);
+            for ([_]c_int{ 0, 10 }) |k| {
+                const mix_values = if (k == 0) try api.newData(data[0 .. t * d], &.{ t, d }, .float32) else f;
+                defer if (k == 0) api.free(mix_values);
+                const plain = try mixNorm(mix_values, weights, norm, 1e-5, d, k);
+                defer api.free(plain);
+                const fused = try mixNormRotated(mix_values, weights, norm, 1e-5, d, k, true);
+                defer api.free(fused);
+                try mlp.expectRotation(plain, fused);
+            }
         }
     }
 }

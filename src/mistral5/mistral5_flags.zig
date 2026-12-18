@@ -50,12 +50,12 @@ test "mistral5 flags admit only the engine kv8 setting" {
         try std.testing.expect(kvQuantRequestRefusal(kv) != null);
 }
 
-test "mistral5 shared MTP layer can draft up to max_verify_drafts tokens" {
+test "mistral5 flags cap the shared MTP layer at recurrent depth" {
     var config: ModelConfig = .{};
     try std.testing.expect(mtpDepthCap(&config) == null);
     config.mistral5 = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config);
     defer config.mistral5.?.deinit(std.testing.allocator);
-    try std.testing.expectEqual(max_verify_drafts, mtpDepthCap(&config).?.max_depth);
+    try std.testing.expectEqual(@import("mistral5_mtp.zig").depth, mtpDepthCap(&config).?.max_depth);
     config.mistral5.?.mtp.?.depth = 0;
     try std.testing.expect(mtpDepthCap(&config) == null);
     config.mistral5.?.mtp = null;

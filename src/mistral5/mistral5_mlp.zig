@@ -57,12 +57,34 @@ pub fn linear(x: A, w: A) !A {
     return core.handle(try mm.matmul(a, wt));
 }
 
+// Extend the packed Fast8 signs through the widest dense FFN.
+const extra_signs = blk: {
+    @setEvalBranchQuota(1000000);
+    var words: [(16896 - 8192) / 32 * 12]u8 = undefined;
+    for (0..words.len / 12) |i| {
+        var bits: u32 = 0;
+        for (0..32) |j| {
+            var rng = std.Random.SplitMix64.init(8192 + i * 32 + j);
+            bits |= @as(u32, @intCast(rng.next() & 1)) << @intCast(j);
+        }
+        _ = std.fmt.bufPrint(words[i * 12 ..][0..12], "0x{x:0>8}u,", .{bits}) catch unreachable;
+    }
+    break :blk words;
+};
+
 // Match the BF16 store/load boundary of the separate Fast8 dispatch.
-pub const rotation_header = if (custom.is_codegen) @import("../fast8_dense.zig").HAD128_HEADER ++ "\n" ++
+pub const rotation_header = if (custom.is_codegen) @import("../fast8_dense.zig").HAD128_HEADER ++ "\nconstant uint extra_signs[] = {" ++ extra_signs ++ "};\n" ++
     \\static inline bfloat4 rotate_bf16(bfloat4 raw, uint col, ushort lane) {
-    \\  float4 v = float4(raw);
-    \\  #pragma unroll
-    \\  for (uint i=0; i<4; ++i) v[i] *= sm64_sign_f32(col+i);
+    \\  float4 v;
+    \\  if (col < 16896u) {
+    \\    uint bits = (col < 8192u ? fast8_signs[col >> 5] : extra_signs[(col-8192u) >> 5]) >> (col & 31u);
+    \\    ushort4 signs = (ushort4(bits) << ushort4(15,14,13,12)) & ushort4(0x8000);
+    \\    v = float4(as_type<bfloat4>(as_type<ushort4>(raw) ^ signs));
+    \\  } else {
+    \\    v = float4(raw);
+    \\    #pragma unroll
+    \\    for (uint i=0; i<4; ++i) v[i] *= sm64_sign_f32(col+i);
+    \\  }
     \\  return bfloat4(fwht128_f32(v, lane));
     \\}
 else "";
@@ -231,17 +253,19 @@ test "mistral5 activate H128 matches standalone Fast8 on Nano and Flash" {
     defer @import("../test_support.zig").restoreEngine(was);
     const scope = api.enter(api.stream());
     defer scope.end();
-    inline for (.{ 3072, 5632 }) |d| {
-        var data: [2 * d]f32 = undefined;
-        for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
-        const f = try api.newData(&data, &.{ 2, d }, .float32);
-        defer api.free(f);
-        const x = try api.astype(f, .bfloat16);
-        defer api.free(x);
-        const plain = try activateScaled(x, 7.5);
-        defer api.free(plain);
-        const fused = try activateScaledRotated(x, 7.5, true);
-        defer api.free(fused);
-        try expectRotation(plain, fused);
+    inline for (.{ 3, 7 }) |t| {
+        inline for (.{ 2048, 3072, 5632, 16896, 17024 }) |d| {
+            var data: [t * d]f32 = undefined;
+            for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
+            const f = try api.newData(&data, &.{ t, d }, .float32);
+            defer api.free(f);
+            const x = try api.astype(f, .bfloat16);
+            defer api.free(x);
+            const plain = try activateScaled(x, 7.5);
+            defer api.free(plain);
+            const fused = try activateScaledRotated(x, 7.5, true);
+            defer api.free(fused);
+            try expectRotation(plain, fused);
+        }
     }
 }

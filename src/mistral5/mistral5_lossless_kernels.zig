@@ -154,15 +154,18 @@ const grouped_source =
 ++ "\n" ++ projection_body;
 
 const projection_body =
-    \\uint lane=thread_index_in_simdgroup,tile=(width==1 && FUSE_ACT?4:8)*threadgroup_position_in_grid.x;
+    \\uint lane=thread_index_in_simdgroup,tile=8*threadgroup_position_in_grid.x;
     \\uint N=FUSE_ACT?expert_h[e]:uint(L),K=FUSE_ACT?uint(L):expert_h[e],blocks=K/32;
     \\if(tile>=N) return;
-    \\uint col=tile+2*simdgroup_index_in_threadgroup;
+    \\// W1 shares each activation load across two rows per half SIMD.
+    \\uint lanes=FUSE_ACT?16:32;
+    \\uint col=tile+2*((32/lanes)*simdgroup_index_in_threadgroup+lane/lanes);
+    \\using X4 = metal::vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>,4>;
     \\size_t bank=size_t(offs16[e])*16;
     \\M5Meta meta=M5_META;
     \\float2 sum[width]={};
     \\#pragma clang loop unroll(disable)
-    \\for(uint b=lane;b<(FUSE_ACT && L==1536?32u:blocks);b+=32){
+    \\for(uint b=lane%lanes;b<blocks;b+=lanes){
     \\    uint4 words[2];
     \\    float sw[2];
     \\    #pragma unroll
@@ -189,48 +192,23 @@ const projection_body =
     \\        #pragma unroll
     \\        for(uint s=0;s<width;s++) if(s<ns){
     \\            size_t off=FUSE_ACT?size_t(slots[s]/uint(TOPK))*K:size_t(slots[s])*uint(PITCH);
-    \\            const device float4 *act=reinterpret_cast<const device float4*>(x+off)+8*b+2*j;
-    \\            float4 a=act[0],d=act[1];
+    \\            const device X4 *act=reinterpret_cast<const device X4*>(x+off)+8*b+2*j;
+    \\            float4 a=float4(act[0]),d=float4(act[1]);
     \\            #pragma unroll
     \\            for(uint c=0;c<2;c++)
     \\                sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
     \\        }
     \\    }
     \\}
-    \\// W1 has 16 blocks left per row at L=1536. Each half SIMD handles one row.
-    \\if(FUSE_ACT && L==1536){
-    \\    float partial[width]={};
-    \\    uint b=32+lane%16;
-    \\    uint row=min(col+lane/16,N-1);
-    \\    uint4 words=reinterpret_cast<const device uint4*>(w+bank)[row*blocks+b];
-    \\    uint padding=0; // 48 blocks need no FoR padding.
-    \\    uint origin=meta.mode==2?row_base[meta.roff+row]:0;
-    \\    float sw=m5_scale(M5_SCALE(row,b));
-    \\    #pragma clang loop unroll(disable)
-    \\    for(uint j=0;j<4;j++){
-    \\        float4 lo,hi;
-    \\        uint v=words.x;
-    \\        words=words.yzwx;
-    \\        #pragma unroll
-    \\        for(uint i=0;i<4;i++){
-    \\            lo[i]=m5_fp4[(v>>(4*i))&15];
-    \\            hi[i]=m5_fp4[(v>>(16+4*i))&15];
-    \\        }
-    \\        #pragma unroll
-    \\        for(uint s=0;s<width;s++) if(s<ns){
-    \\            size_t off=size_t(slots[s]/uint(TOPK))*K;
-    \\            const device float4 *act=reinterpret_cast<const device float4*>(x+off)+8*b+2*j;
-    \\            partial[s]=fma(dot(lo,act[0])+dot(hi,act[1]),sw,partial[s]);
-    \\        }
-    \\    }
-    \\    #pragma unroll
-    \\    for(uint s=0;s<width;s++) if(s<ns) sum[s]+=lane<16?float2(partial[s],0):float2(0,partial[s]);
-    \\}
     \\#pragma unroll
     \\for(uint s=0;s<width;s++) if(s<ns){
-    \\    float2 y=simd_sum(sum[s]);
+    \\    float2 y=sum[s];
+    \\    if(FUSE_ACT){
+    \\        #pragma unroll
+    \\        for(ushort i=8;i;i>>=1) y+=simd_shuffle_xor(y,i);
+    \\    } else y=simd_sum(y);
     \\    size_t dst=size_t(slots[s])*(FUSE_ACT?uint(PITCH):N);
-    \\    if(lane==0){
+    \\    if(lane%lanes==0){
     \\        #pragma unroll
     \\        for(uint c=0;c<2;c++) if(col+c<N)
     \\            out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
@@ -474,14 +452,17 @@ const params: @FieldType(custom.KernelSpec, "params") = &.{
     .{ .name = "L", .kind = .fc_int },    .{ .name = "PITCH", .kind = .fc_int },
 };
 
+const decode_x: custom.InputSlot = .{ .name = "x", .ty = .{ .param = "X" } };
+const decode_params = params ++ &[_]custom.ParamSpec{.{ .name = "X", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } }};
+
 pub const specs: []const custom.KernelSpec = &.{
     .{
         .name = "m5_mxfp4_ragged_decode",
         .header = scale_header,
         .source = decode_source,
-        .inputs = &(bank_inputs ++ .{ input("x", .float32), input("ids", .uint32) }),
+        .inputs = &(bank_inputs ++ .{ decode_x, input("ids", .uint32) }),
         .outputs = &.{output("out", .float32)},
-        .params = params,
+        .params = decode_params,
     },
     .{
         .name = "m5_mxfp4_ragged_nax_i8_gemm",
@@ -532,9 +513,9 @@ pub const specs: []const custom.KernelSpec = &.{
         .name = "m5_mxfp4_ragged_decode_grouped",
         .header = scale_header,
         .source = grouped_source,
-        .inputs = &(bank_inputs ++ .{ input("x", .float32), input("groups", .uint32) }),
+        .inputs = &(bank_inputs ++ .{ decode_x, input("groups", .uint32) }),
         .outputs = &.{output("out", .float32)},
-        .params = params,
+        .params = decode_params,
     },
 };
 
@@ -585,8 +566,8 @@ const Plan = struct {
 
     fn config(p: Plan, up: bool, nax: bool) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
-        const threads: c_int = if (p.routes != null) 256 else if (up and p.groups == null) 64 else 128;
-        const tile: c_int = if (nax) 64 else if (p.routes != null) 32 else @divExact(threads, 16);
+        const threads: c_int = if (p.routes != null) 256 else if (up) 64 else 128;
+        const tile: c_int = if (nax) 64 else if (p.routes != null) 32 else 8;
         const y = if (p.routes) |r| api.getShape(r[1])[0] else p.rows;
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
@@ -690,9 +671,11 @@ pub fn forwardRaggedPairs(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank,
         for (r) |v| api.free(v);
     };
     if (nax) return p.int8Pairs(latent, linearConfig(t * l));
-    const x = try api.astype(latent, .float32);
-    defer api.free(x);
-    const h = try p.project(x, true);
+    const h = if (p.routes != null) blk: {
+        const x = try api.astype(latent, .float32);
+        defer api.free(x);
+        break :blk try p.project(x, true);
+    } else try p.project(latent, true);
     defer api.free(h);
     return p.project(h, false);
 }
@@ -944,30 +927,30 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     defer api.free(y);
     for (try api.data(f32, y), 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i < 96) 0 else 0.5), v);
 
-    // Only the first and last tail blocks contribute, on opposite rows.
+    // Probe both ends of the third iteration in opposite SIMD halves.
     var tail_bank = bank;
     var tail_w: [32 * 768]u8 = @splat(0);
     tail_w[32 * 16] = 0x02;
-    tail_w[768 + 47 * 16 + 15] = 0x40;
+    tail_w[3 * 768 + 47 * 16 + 15] = 0x40;
     tail_bank.w1_data = try api.newData(&tail_w, &.{tail_w.len}, .uint8);
     defer api.free(tail_bank.w1_data);
     tail_bank.ws1.raw = try api.newData(&@as([32 * 48]u8, @splat(127)), &.{32 * 48}, .uint8);
     defer api.free(tail_bank.ws1.raw);
-    const ones = try api.newData(&@as([1536]f32, @splat(1)), &.{ 1, 1536 }, .float32);
+    const ones = try api.newData(&@as([1536]u16, @splat(0x3f80)), &.{ 1, 1536 }, .bfloat16);
     defer api.free(ones);
     const decode_plan = Plan{ .bank = tail_bank, .ids = ids, .l = 1536, .topk = 1, .rows = 1, .limit = 16 };
     const h = try decode_plan.project(ones, true);
     defer api.free(h);
-    try std.testing.expectEqualSlices(f32, &.{ activate(1), activate(2) }, (try api.data(f32, h))[0..2]);
+    try std.testing.expectEqualSlices(f32, &.{ activate(1), 0, 0, activate(2) }, (try api.data(f32, h))[0..4]);
 }
 
-test "mistral5 ragged decode tiles four W1 rows and eight W2 rows" {
+test "mistral5 ragged decode tiles eight rows for both projections" {
     var p = Plan{ .bank = undefined, .ids = undefined, .l = 768, .topk = 10, .rows = 10, .limit = 16 };
     p.bank.max_h = 4096;
     for ([_]bool{ true, false }) |up| {
         const cfg = try p.config(up, false);
         try std.testing.expectEqual([3]c_int{ if (up) 64 else 128, 1, 1 }, cfg.group);
-        try std.testing.expectEqual([3]c_int{ if (up) 1024 * 64 else 96 * 128, 10, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ if (up) 512 * 64 else 96 * 128, 10, 1 }, cfg.grid);
     }
 }
 
@@ -1001,17 +984,16 @@ test "mistral5 ragged decode maps two rows and one uint4 per lane through K and 
                     if (row >= n) break;
                     var lanes: [32]f32 = @splat(0);
                     for (0..blocks) |b| {
-                        const tail = k == 1536 and b >= 32;
-                        const lane = if (tail) 16 * c + b - 32 else b % 32;
+                        const lane = if (k <= 1536) 16 * (sg % 2) + b % 16 else b % 32;
                         const sw = scale(s.read(row, row * blocks + b));
-                        var sum: f32 = if (tail) 0 else lanes[lane];
+                        var sum = lanes[lane];
                         for (0..4) |j| {
                             const word = std.mem.readInt(u32, w[b * 16 + j * 4 ..][0..4], .little);
                             var partial: f32 = 0;
                             for (0..8) |i| partial = @mulAdd(f32, decode((word >> @intCast(4 * i)) & 15), x[b * 32 + j * 8 + i], partial);
                             sum = @mulAdd(f32, partial, sw, sum);
                         }
-                        if (tail) lanes[lane] += sum else lanes[lane] = sum;
+                        lanes[lane] = sum;
                     }
                     for (raw[0..blocks], 0..) |*v, j| v.* = s.read(row, row * blocks + j);
                     const ref = simdDot(x[0..k], w[0 .. k / 2], raw[0..blocks]);
@@ -1098,9 +1080,14 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
         var grouped = p;
         grouped.groups = try groupSmall(ids, p.rows);
         defer api.free(grouped.groups.?);
-        const h = try p.project(x, true);
+        // Compare four live slots against the former widened-input path.
+        const narrow = if (i == 4) try api.astype(x, .bfloat16) else null;
+        defer if (narrow) |a| api.free(a);
+        const wide = if (narrow) |a| try api.astype(a, .float32) else null;
+        defer if (wide) |a| api.free(a);
+        const h = try p.project(wide orelse x, true);
         defer api.free(h);
-        const gh = try grouped.project(x, true);
+        const gh = try grouped.project(narrow orelse x, true);
         defer api.free(gh);
         const y = try p.project(h, false);
         defer api.free(y);

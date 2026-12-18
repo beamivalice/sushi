@@ -105,15 +105,15 @@ pub const read_source =
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4) continue;
-    \\    if (DUAL) {
+    \\    if (DUAL || ROTATE0) {
     \\      wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
-    \\      wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
+    \\      if (DUAL) wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
     \\    }
     \\    float4 mx = 0.f, my = 0.f;
     \\    #pragma clang loop unroll(full)
     \\    for (uint s=0; s<3; ++s) {
     \\      const size_t idx = (3*row+s)*d4+i;
-    \\      float4 v = s4[DUAL ? uint(idx) : idx];
+    \\      float4 v = s4[uint(idx)];
     \\      mx = fma(float4(g[s].x),v,mx);
     \\      if (DUAL) my = fma(float4(g[s].y),v,my);
     \\    }
@@ -151,10 +151,10 @@ pub const read_source =
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4) continue;
-    \\    float4 w = float4(DUAL ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
+    \\    float4 w = float4((DUAL || ROTATE0) ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
     \\    const size_t dst = row*d4+i;
     \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*w);
-    \\    out4[DUAL ? uint(dst) : dst] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
+    \\    out4[uint(dst)] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
     \\    if (DUAL) {
     \\      float4 w2 = float4(wy[j]);
     \\      bfloat4 y = bfloat4(float4(mixed_y[j])*inv.y*w2);
@@ -351,33 +351,35 @@ test "mistral5 wide H128 matches standalone Fast8 on Nano and Flash" {
     defer @import("../test_support.zig").restoreEngine(was);
     const scope = api.enter(api.stream());
     defer scope.end();
-    inline for (.{ 3072, 5632 }) |d| {
-        var data: [2 * 3 * d]f32 = undefined;
-        for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
-        const f = try api.newData(&data, &.{ 2, 3 * d }, .float32);
-        defer api.free(f);
-        const logits = try api.zeros(&.{3}, .float32);
-        defer api.free(logits);
-        const norm = try api.newData(&@as([d]u16, @splat(0x3fa0)), &.{d}, .bfloat16);
-        defer api.free(norm);
-        const first: Read = .{ .logits = logits, .weight = norm, .eps = 1e-5 };
-        const second: Read = .{ .logits = logits, .weight = norm, .eps = 0.25 };
-        const plain = try read(f, first, null);
-        defer api.free(plain);
-        const fused = try readRotated(f, first, null, true, false);
-        defer api.free(fused);
-        try mlp.expectRotation(plain, fused);
-        const dual = try read(f, first, second);
-        defer api.free(dual);
-        const rotated = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), dual);
-        defer api.free(rotated);
-        for ([_][2]bool{ .{ false, true }, .{ true, false }, .{ true, true } }) |rotate| {
-            const result = try readRotated(f, first, second, rotate[0], rotate[1]);
-            defer api.free(result);
-            for (0..2) |s| {
-                const expected = if (rotate[s]) rotated else dual;
-                const start = s * 2 * d;
-                try std.testing.expectEqualSlices(u16, (try api.data(u16, expected))[start..][0 .. 2 * d], (try api.data(u16, result))[start..][0 .. 2 * d]);
+    inline for (.{ 3, 7 }) |t| {
+        inline for (.{ 3072, 5632 }) |d| {
+            var data: [t * 3 * d]f32 = undefined;
+            for (&data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i * 37 % 521)) - 260) / 31;
+            const f = try api.newData(&data, &.{ t, 3 * d }, .float32);
+            defer api.free(f);
+            const logits = try api.zeros(&.{3}, .float32);
+            defer api.free(logits);
+            const norm = try api.newData(&@as([d]u16, @splat(0x3fa0)), &.{d}, .bfloat16);
+            defer api.free(norm);
+            const first: Read = .{ .logits = logits, .weight = norm, .eps = 1e-5 };
+            const second: Read = .{ .logits = logits, .weight = norm, .eps = 0.25 };
+            const plain = try read(f, first, null);
+            defer api.free(plain);
+            const fused = try readRotated(f, first, null, true, false);
+            defer api.free(fused);
+            try mlp.expectRotation(plain, fused);
+            const dual = try read(f, first, second);
+            defer api.free(dual);
+            const rotated = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), dual);
+            defer api.free(rotated);
+            for ([_][2]bool{ .{ false, true }, .{ true, false }, .{ true, true } }) |rotate| {
+                const result = try readRotated(f, first, second, rotate[0], rotate[1]);
+                defer api.free(result);
+                for (0..2) |s| {
+                    const expected = if (rotate[s]) rotated else dual;
+                    const start = s * t * d;
+                    try std.testing.expectEqualSlices(u16, (try api.data(u16, expected))[start..][0 .. t * d], (try api.data(u16, result))[start..][0 .. t * d]);
+                }
             }
         }
     }

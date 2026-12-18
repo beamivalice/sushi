@@ -76,13 +76,13 @@ test "mistral5 metallib catalog resolves all 41 Nano and Flash kernel specs" {
 
         .{
             .name = "m5_mxfp4_ragged_decode",
-            .ins = &(bank ++ [_]custom.RuntimeInput{ .{ .name = "x", .dtype = .float32 }, .{ .name = "ids", .dtype = .uint32 } }),
+            .ins = &(bank ++ [_]custom.RuntimeInput{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "ids", .dtype = .uint32 } }),
             .outs = &.{.float32},
             .targs = &projection,
         },
         .{
             .name = "m5_mxfp4_ragged_decode_grouped",
-            .ins = &(bank ++ [_]custom.RuntimeInput{ .{ .name = "x", .dtype = .float32 }, .{ .name = "groups", .dtype = .uint32 } }),
+            .ins = &(bank ++ [_]custom.RuntimeInput{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "groups", .dtype = .uint32 } }),
             .outs = &.{.float32},
             .targs = &projection,
         },

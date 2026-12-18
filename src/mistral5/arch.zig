@@ -272,9 +272,10 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     var xfm: trunk.Trunk = undefined;
     xfm.config = config;
     const priors = spec_traits.solo_cost_priors.?(&xfm).?;
-    try std.testing.expectEqual(@as(f32, 0.9), priors.step_ms);
+    try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
     const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
-    try std.testing.expectEqual(7, policy.rows(&@as([drafter.depth]f32, @splat(12))));
+    try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
+    try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
     config.stream_mtp_head = true;
@@ -304,7 +305,7 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     try std.testing.expectEqual(@as(u32, 5632), config.qv_out_hidden);
     var xfm: trunk.Trunk = undefined;
     xfm.config = config;
-    try std.testing.expectEqual(@as(f32, 2.8), spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
+    try std.testing.expectEqual(@as(f32, 2.2), spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
 }
 
 test "mistral5 params.json stub meta and consolidated index MTP advertisement" {

@@ -19,7 +19,7 @@ pub const Hooks = struct {
     pub const diag_env = mtp.diag_env;
     pub const stageBlock = mtp.stageBlock;
 
-    // FAST6-G1, FAST8 and ragged MXFP4 keep the same per-row dot order through seven rows.
+    // FAST6-G1, FAST8 and ragged MXFP4 keep the same per-row dot order through eight rows.
     pub fn widthExact(_: *Trunk) bool {
         return true;
     }
@@ -153,10 +153,10 @@ pub const rounds = dr.Rounds(Hooks);
 pub const nextDrafterRound = rounds.nextDrafterRound;
 pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;
 
-test "mistral5 greedy verification keeps adaptive widths through seven rows" {
+test "mistral5 greedy verification keeps adaptive widths through eight rows" {
     var xfm: Trunk = undefined;
     const exact = Hooks.widthExact(&xfm);
-    try std.testing.expectEqual(7, Hooks.max_verify_rows);
+    try std.testing.expectEqual(8, Hooks.max_verify_rows);
     try std.testing.expectEqual(null, rounds.drafterFixedRows(.{ .temperature = 0 }, .{
         .min_rows = 1,
         .max_rows = Hooks.max_verify_rows,

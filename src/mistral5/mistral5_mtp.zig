@@ -13,8 +13,8 @@ pub const head_kind: kind.Kind = .mtp;
 pub const uses_drafter_rounds = true;
 pub const Head = *Trunk;
 pub const checkpoint_depth = 3;
-pub const depth = 6;
-pub const max_rows = depth + 1;
+pub const depth: usize = 7;
+pub const max_rows: usize = depth + 1;
 
 pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
     if (!enabled) return null;
@@ -30,9 +30,9 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
 
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
     return if (xfm.config.hidden_size <= 4096)
-        .{ .plain_ms = 9.0, .step_ms = 0.9, .draft_ms = 1.2 }
+        .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
     else
-        .{ .plain_ms = 23.6, .step_ms = 2.8, .draft_ms = 2.0 };
+        .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 };
 }
 
 pub fn stageBlock(_: *const Trunk) u32 {
@@ -43,7 +43,7 @@ const shortlist = @import("mistral5_shortlist.zig");
 const Pick = shortlist.Pick;
 const sampler = @import("../sampler.zig");
 const spec = @import("../spec_commit.zig");
-pub const early_stop_cum_p: f32 = 0.22;
+pub const early_stop_cum_p: f32 = 0.20;
 
 const Sample = struct {
     sampling: sampler.SamplingParams,
@@ -91,7 +91,7 @@ fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: us
         if (early_stop and k < n) {
             const p = 1 / (1 + @exp(-pick.conf));
             cum_p *= p;
-            if (cum_p < early_stop_cum_p or (i >= 1 and p < 0.30)) break;
+            if (cum_p < early_stop_cum_p or (i >= 1 and p < 0.28)) break;
         }
     }
     if (k < n and vocab != 0) logits = try allocator.realloc(logits, k * vocab);
@@ -230,13 +230,13 @@ test "mistral5 draft feeds each chosen token and the previous hidden back throug
         }
     };
     var probe: Probe = .{};
-    var d = try chain(std.testing.allocator, &probe, 3, 7, 0, false);
+    var d = try chain(std.testing.allocator, &probe, 3, max_rows, 0, false);
     defer d.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 3, 5, 10, 20, 40, 80, 160 }, d.ids);
-    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 }, d.conf);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 5, 10, 20, 40, 80, 160, 320 }, d.ids);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 }, d.conf);
     var short = try chain(std.testing.allocator, &probe, 1, 1, 0, true);
     defer short.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 1, 161 }, short.ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 321 }, short.ids);
 }
 
 test "mistral5 draft shortlist reranks strided buckets and reuses model storage" {
@@ -273,7 +273,7 @@ test "mistral5 draft chain stops on cumulative confidence and preserves confiden
             return .{ .id = id + 1, .conf = @log(p / (1 - p)) };
         }
     };
-    for ([_]f32{ 0.90, 0.55, 0.45, 0.25, 0.20 }, [_]usize{ 6, 3, 2, 2, 1 }) |p, k| {
+    for ([_]f32{ 0.85, 0.55, 0.45, 0.25, 0.19 }, [_]usize{ 7, 3, 3, 2, 1 }) |p, k| {
         var probe: Probe = .{ .p = p };
         var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
         defer d.deinit();
@@ -282,10 +282,12 @@ test "mistral5 draft chain stops on cumulative confidence and preserves confiden
         try std.testing.expectEqual(k + 1, d.ids.len);
         try std.testing.expectEqual(7 + k, d.ids[k]);
     }
-    var weak: Probe = .{ .first = 0.95, .p = 0.28 };
-    var d = try chain(std.testing.allocator, &weak, 7, depth, 0, true);
-    defer d.deinit();
-    try std.testing.expectEqual(2, weak.calls);
+    for ([_]f32{ 0.27, 0.29 }, [_]usize{ 2, 3 }) |p, k| {
+        var probe: Probe = .{ .first = 0.95, .p = p };
+        var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+        defer d.deinit();
+        try std.testing.expectEqual(k, probe.calls);
+    }
 }
 
 test "mistral5 draft chain keeps sampled rows paired through a stop and forced width" {
@@ -303,7 +305,7 @@ test "mistral5 draft chain keeps sampled rows paired through a stop and forced w
         .root = 91,
         .base = 17,
     } };
-    for ([_]bool{ true, false }, [_]usize{ 2, 6 }) |stop, k| {
+    for ([_]bool{ true, false }, [_]usize{ 2, depth }) |stop, k| {
         var d = try chain(std.testing.allocator, &probe, 7, depth, 4, stop);
         defer d.deinit();
         try std.testing.expectEqual(k * 4, d.logits.len);
@@ -321,9 +323,9 @@ test "mistral5 draft solo priors split at Nano width" {
     const Priors = @import("../drafter_rows.zig").CostPriors;
     var xfm: Trunk = undefined;
     xfm.config = .{ .hidden_size = 4096 };
-    try std.testing.expectEqual(Priors{ .plain_ms = 9.0, .step_ms = 0.9, .draft_ms = 1.2 }, soloCostPriors(&xfm).?);
+    try std.testing.expectEqual(Priors{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }, soloCostPriors(&xfm).?);
     xfm.config.hidden_size = 4097;
-    try std.testing.expectEqual(Priors{ .plain_ms = 23.6, .step_ms = 2.8, .draft_ms = 2.0 }, soloCostPriors(&xfm).?);
+    try std.testing.expectEqual(Priors{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 }, soloCostPriors(&xfm).?);
 }
 
 test "mistral5 draft paired norms preserve BF16 rounding and row order" {

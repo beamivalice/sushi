@@ -185,8 +185,8 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     try std.testing.expectEqual(6436, spec.per_token);
     try std.testing.expectEqual(spec.fixed + 4096 + 7 * 6436, spec.at(7));
     const hidden = @as(u64, c.dim) * @sizeOf(f32);
-    const rollback = 8 * gdpStateBytes(&c) + 6 * spec.per_token + 8 * hidden;
-    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, 7) + 7 * hidden + rollback, spec.fixed);
+    const rollback = (max_verify_rows + 1) * gdpStateBytes(&c) + (max_verify_rows - 1) * spec.per_token + (max_verify_rows + 1) * hidden;
+    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback, spec.fixed);
     c.mtp = null;
     try std.testing.expectEqualDeep(base, ledgerTermsForWithMtp(&c, 8, 32, 0, true));
 }
