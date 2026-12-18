@@ -1219,6 +1219,183 @@ test "dsv41 index scores: IH=32 IHD=128 bf16 tile NAX kernel matches f64 truth a
     }
 }
 
+test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler vs MLX JIT across odd shapes, seen <= 0, float16, and non-finite inputs" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const device = @import("sushi_device");
+    const simd_only = device.withProfile(device.simdOnly());
+    defer simd_only.end();
+    const was_eng = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+
+    var prng = std.Random.DefaultPrng.init(0x71e5);
+    const rnd = prng.random();
+    const Cases = [_]struct {
+        L: usize,
+        IH: usize,
+        IHD: usize,
+        nb: usize,
+        p0: usize,
+        r: usize,
+        key0: usize,
+        dt: mlx.mlx_dtype,
+        wdt: mlx.mlx_dtype,
+    }{
+        .{ .L = 1, .IH = 32, .IHD = 128, .nb = 13, .p0 = 64, .r = 1, .key0 = 0, .dt = .bfloat16, .wdt = .bfloat16 },
+        .{ .L = 7, .IH = 24, .IHD = 128, .nb = 131, .p0 = 150, .r = 1, .key0 = 0, .dt = .bfloat16, .wdt = .float32 },
+        .{ .L = 9, .IH = 40, .IHD = 128, .nb = 195, .p0 = 0, .r = 4, .key0 = 0, .dt = .bfloat16, .wdt = .bfloat16 },
+        .{ .L = 10, .IH = 32, .IHD = 128, .nb = 130, .p0 = 126, .r = 2, .key0 = 64, .dt = .float16, .wdt = .float32 },
+        .{ .L = 11, .IH = 16, .IHD = 8, .nb = 7, .p0 = 4, .r = 1, .key0 = 0, .dt = .float32, .wdt = .float32 },
+        .{ .L = 9, .IH = 8, .IHD = 8, .nb = 75, .p0 = 40, .r = 1, .key0 = 0, .dt = .float16, .wdt = .bfloat16 },
+    };
+
+    const fillNorm = struct {
+        fn call(a: std.mem.Allocator, r: std.Random, n: usize) ![]f32 {
+            const buf = try a.alloc(f32, n);
+            for (buf) |*v| v.* = r.floatNorm(f32);
+            return buf;
+        }
+    }.call;
+
+    for (Cases) |tc| {
+        const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(tc.IHD))) / @sqrt(@as(f32, @floatFromInt(tc.IH)));
+        const q_raw = try fillNorm(gpa, rnd, tc.L * tc.IH * tc.IHD);
+        defer gpa.free(q_raw);
+        const k_raw = try fillNorm(gpa, rnd, tc.nb * tc.IHD);
+        defer gpa.free(k_raw);
+        const w_raw = try fillNorm(gpa, rnd, tc.L * tc.IH);
+        defer gpa.free(w_raw);
+
+        mlx.engine.enabled = false;
+        var mlx_sc = Scope.plain(gpa, mlx.gpuStream());
+        defer mlx_sc.deinit();
+        const q_m = try mlx_sc.astype(try mlx_sc.floats(q_raw, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
+        const k_m = try mlx_sc.astype(try mlx_sc.floats(k_raw, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
+        const w_m = try mlx_sc.astype(try mlx_sc.floats(w_raw, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
+        const jit_out = try gpa.dupe(f32, try hostOf(&mlx_sc, try indexScoresTile(&mlx_sc, q_m, k_m, w_m, wscale, tc.p0, tc.r, tc.key0)));
+        defer gpa.free(jit_out);
+        const qh = try gpa.dupe(f32, try hostOf(&mlx_sc, q_m));
+        defer gpa.free(qh);
+        const kh = try gpa.dupe(f32, try hostOf(&mlx_sc, k_m));
+        defer gpa.free(kh);
+        const wh = try gpa.dupe(f32, try hostOf(&mlx_sc, w_m));
+        defer gpa.free(wh);
+
+        mlx.engine.enabled = true;
+        const cs = mlx.engine.stream();
+        const host = mlx.engine.enter(cs);
+        defer host.end();
+        var c_sc = Scope.plain(gpa, cs);
+        defer c_sc.deinit();
+        const q_c = try c_sc.astype(try c_sc.floats(qh, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
+        const k_c = try c_sc.astype(try c_sc.floats(kh, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
+        const w_c = try c_sc.astype(try c_sc.floats(wh, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
+        const cool_out = try gpa.dupe(f32, try hostOf(&c_sc, try indexScoresTile(&c_sc, q_c, k_c, w_c, wscale, tc.p0, tc.r, tc.key0)));
+        defer gpa.free(cool_out);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(jit_out), std.mem.sliceAsBytes(cool_out));
+
+        const kt = sel.indexKeyTile(tc.dt);
+        if (tc.key0 == 0 and tc.nb > kt) {
+            const part = try hostOf(&c_sc, try indexScoresTile(&c_sc, q_c, try c_sc.slice(k_c, 0, kt, tc.nb), w_c, wscale, tc.p0, tc.r, kt));
+            for (0..tc.L) |l| for (kt..tc.nb) |n| {
+                try testing.expectEqual(@as(u32, @bitCast(cool_out[l * tc.nb + n])), @as(u32, @bitCast(part[l * (tc.nb - kt) + (n - kt)])));
+            };
+        }
+
+        var gv: std.ArrayList(f32) = .empty;
+        defer gv.deinit(gpa);
+        var tv: std.ArrayList(f64) = .empty;
+        defer tv.deinit(gpa);
+        for (0..tc.L) |l| {
+            const seen_i: isize = @as(isize, @intCast((tc.p0 + l + 1) / tc.r)) - @as(isize, @intCast(tc.key0));
+            for (0..tc.nb) |n| {
+                const v = cool_out[l * tc.nb + n];
+                if (@as(isize, @intCast(n)) >= seen_i) {
+                    try testing.expect(std.math.isNegativeInf(v));
+                    continue;
+                }
+                var ref: f64 = 0.0;
+                for (0..tc.IH) |h| {
+                    var dot: f64 = 0.0;
+                    for (0..tc.IHD) |j| dot += @as(f64, qh[(l * tc.IH + h) * tc.IHD + j]) * kh[n * tc.IHD + j];
+                    ref += @as(f64, wh[l * tc.IH + h]) * wscale * @max(dot, 0.0);
+                }
+                try gv.append(gpa, v);
+                try tv.append(gpa, ref);
+            }
+        }
+        if (gv.items.len > 0) {
+            const tol: f64 = if (tc.dt == .float32) 1e-5 else 5e-3;
+            try expectLe("8-query index tile vs f64 truth", relErr(gv.items, tv.items), tol);
+        }
+    }
+
+    // Non-finite inputs (NaN / +-Inf in q, keys, w): masked-out positions stay -inf, unseen keys do not taint seen scores, and Cooler matches MLX JIT.
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        const L: usize = 9;
+        const IH: usize = 16;
+        const IHD: usize = 16;
+        const nb: usize = 70;
+        const p0: usize = 20;
+        const wscale: f32 = 1.0 / @sqrt(@as(f32, IHD)) / @sqrt(@as(f32, IH));
+        const q_buf = try fillNorm(gpa, rnd, L * IH * IHD);
+        defer gpa.free(q_buf);
+        const k_buf = try fillNorm(gpa, rnd, nb * IHD);
+        defer gpa.free(k_buf);
+        const w_buf = try fillNorm(gpa, rnd, L * IH);
+        defer gpa.free(w_buf);
+        // Inject non-finites into unseen keys (n >= 21 for l=0) and selected seen rows/weights.
+        k_buf[25 * IHD + 0] = std.math.nan(f32);
+        k_buf[26 * IHD + 1] = std.math.inf(f32);
+        k_buf[27 * IHD + 2] = -std.math.inf(f32);
+        q_buf[(1 * IH + 0) * IHD + 0] = std.math.nan(f32);
+        q_buf[(2 * IH + 1) * IHD + 0] = std.math.inf(f32);
+        q_buf[(3 * IH + 2) * IHD + 0] = -std.math.inf(f32);
+        w_buf[4 * IH + 0] = std.math.nan(f32);
+        w_buf[5 * IH + 1] = std.math.inf(f32);
+        w_buf[6 * IH + 2] = -std.math.inf(f32);
+
+        mlx.engine.enabled = false;
+        var mlx_sc = Scope.plain(gpa, mlx.gpuStream());
+        defer mlx_sc.deinit();
+        const q_m = try mlx_sc.astype(try mlx_sc.floats(q_buf, &.{ ci(L), ci(IH), ci(IHD) }), dt);
+        const k_m = try mlx_sc.astype(try mlx_sc.floats(k_buf, &.{ ci(nb), ci(IHD) }), dt);
+        const w_m = try mlx_sc.floats(w_buf, &.{ ci(L), ci(IH) });
+        const jit_nf = try gpa.dupe(f32, try hostOf(&mlx_sc, try indexScoresTile(&mlx_sc, q_m, k_m, w_m, wscale, p0, 1, 0)));
+        defer gpa.free(jit_nf);
+
+        mlx.engine.enabled = true;
+        const cs = mlx.engine.stream();
+        const host = mlx.engine.enter(cs);
+        defer host.end();
+        var c_sc = Scope.plain(gpa, cs);
+        defer c_sc.deinit();
+        const q_c = try c_sc.astype(try c_sc.floats(q_buf, &.{ ci(L), ci(IH), ci(IHD) }), dt);
+        const k_c = try c_sc.astype(try c_sc.floats(k_buf, &.{ ci(nb), ci(IHD) }), dt);
+        const w_c = try c_sc.floats(w_buf, &.{ ci(L), ci(IH) });
+        const cool_nf = try gpa.dupe(f32, try hostOf(&c_sc, try indexScoresTile(&c_sc, q_c, k_c, w_c, wscale, p0, 1, 0)));
+        defer gpa.free(cool_nf);
+
+        for (0..L) |l| {
+            const seen = p0 + l + 1;
+            for (0..nb) |n| {
+                const jv = jit_nf[l * nb + n];
+                const cv = cool_nf[l * nb + n];
+                if (n >= seen) {
+                    try testing.expect(std.math.isNegativeInf(jv) and std.math.isNegativeInf(cv));
+                } else {
+                    if (l == 0) try testing.expect(std.math.isFinite(cv));
+                    if (std.math.isNan(jv)) {
+                        try testing.expect(std.math.isNan(cv));
+                    } else {
+                        try testing.expectEqual(@as(u32, @bitCast(jv)), @as(u32, @bitCast(cv)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "dsv41 index scores: the scalar kernel over packed keys gives the unpacked keys' scores bit for bit" {
     try mlx.requireGpu();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
