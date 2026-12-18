@@ -26,12 +26,13 @@ fn eq(x: Bytes, y: Bytes) bool {
 
 pub const PruneMode = enum { per_expert, per_layer };
 pub const DenseCodec = enum { fast6_g1, fast8 };
-pub const OutputCodec = enum { fast8, bf16 };
+pub const OutputCodec = enum { fast8, bf16, fast6_g1 };
 pub const Options = struct {
     prune_mode: PruneMode = .per_expert,
     block32_only: bool = false,
     trunk_codec: DenseCodec = .fast6_g1,
     vision_codec: OutputCodec = .fast8,
+    embed_codec: DenseCodec = .fast8,
     output_codec: OutputCodec = .fast8,
     dry_run: bool = false,
     workers: usize = 4,
@@ -52,10 +53,10 @@ pub const Accuracy = struct {
     }
 };
 
-fn fromBf(x: u16) f32 {
+pub fn fromBf(x: u16) f32 {
     return @bitCast(@as(u32, x) << 16);
 }
-fn bf(x: f32) u16 {
+pub fn bf(x: f32) u16 {
     const bits: u32 = @bitCast(x);
     return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
 }
@@ -489,10 +490,13 @@ pub const Expert = struct {
         return .{ .alive = alive, .ids = ids[0..n] };
     }
 
-    fn value(e: Expert, r: usize, j: usize) f32 {
-        const byte = e.w2[r * (e.h / 2) + j / 2];
+    pub fn value(e: Expert, r: usize, j: usize) f32 {
+        return mxValue(e.w2, e.s2, e.h, r, j);
+    }
+    pub fn mxValue(weights: Bytes, scales_in: Bytes, width: usize, r: usize, j: usize) f32 {
+        const byte = weights[r * (width / 2) + j / 2];
         const nib = if (j % 2 == 0) byte & 15 else byte >> 4;
-        const v = levels[nib & 7] * exponent(e.s2[r * (e.h / 32) + j / 32]);
+        const v = levels[nib & 7] * exponent(scales_in[r * (width / 32) + j / 32]);
         return if (nib >= 8) -v else v;
     }
 
@@ -570,8 +574,8 @@ const Desc = struct {
         return eq(d.dtype, "F8_E4M3") or eq(d.dtype, "F8_E4M3FN");
     }
 
-    fn size(d: Desc) !usize {
-        var n: usize = if (d.fp8() or eq(d.dtype, "I8") or eq(d.dtype, "U8") or eq(d.dtype, "F8_E8M0")) 1 else if (eq(d.dtype, "BF16") or eq(d.dtype, "F16")) 2 else if (eq(d.dtype, "F32") or eq(d.dtype, "U32") or eq(d.dtype, "I32")) 4 else if (eq(d.dtype, "U64")) 8 else return error.UnsupportedDtype;
+    pub fn size(d: Desc) !usize {
+        var n: usize = if (d.fp8() or eq(d.dtype, "I8") or eq(d.dtype, "U8") or eq(d.dtype, "F8_E8M0")) 1 else if (eq(d.dtype, "BF16") or eq(d.dtype, "F16") or eq(d.dtype, "U16")) 2 else if (eq(d.dtype, "F32") or eq(d.dtype, "U32") or eq(d.dtype, "I32")) 4 else if (eq(d.dtype, "U64")) 8 else return error.UnsupportedDtype;
         for (d.shape) |dim| n = try std.math.mul(usize, n, dim);
         return n;
     }
@@ -580,16 +584,16 @@ const Entry = struct { desc: Desc, file: Io.File, pos: usize };
 fn readAt(f: Io.File, io: Io, pos: usize, dst: []u8) !void {
     if (try f.readPositionalAll(io, dst, pos) != dst.len) return error.TruncatedTensor;
 }
-fn jsonFile(comptime T: type, a: Alloc, io: Io, dir: Io.Dir, name: Bytes) !T {
+pub fn jsonFile(comptime T: type, a: Alloc, io: Io, dir: Io.Dir, name: Bytes) !T {
     const bytes = try dir.readFileAlloc(io, name, a, .limited(128 << 20));
     return std.json.parseFromSliceLeaky(T, a, bytes, .{ .ignore_unknown_fields = true });
 }
-const Source = struct {
+pub const Source = struct {
     io: Io,
     files: std.array_hash_map.String(Io.File) = .empty,
     entries: std.array_hash_map.String(Entry) = .empty,
 
-    fn open(a: Alloc, io: Io, dir: Io.Dir) !Source {
+    pub fn open(a: Alloc, io: Io, dir: Io.Dir) !Source {
         return openIndex(a, io, dir, try jsonFile(Index, a, io, dir, index_name));
     }
     fn openIndex(a: Alloc, io: Io, dir: Io.Dir, index: Index) !Source {
@@ -624,10 +628,22 @@ const Source = struct {
         if (src.entries.count() != index.weight_map.map.count()) return error.InvalidIndex;
         return src;
     }
-    fn close(src: *Source) void {
+    pub fn mxExpert(src: *const Source, a: Alloc, prefix: Bytes, id: usize, h: usize, l: usize) !Expert {
+        var parts: [4]Bytes = undefined;
+        for ([_]Bytes{ "w1.weight", "w1.weight_scale", "w2.weight", "w2.weight_scale" }, 0..) |suffix, i| {
+            const key = try fmt(a, "{s}.{d}.{s}", .{ prefix, id, suffix });
+            const d = (src.entries.get(key) orelse return error.MissingWeight).desc;
+            const rows = if (i < 2) h else l;
+            const cols = (if (i < 2) l else h) / @as(usize, if (i % 2 == 0) 2 else 32);
+            if (!std.mem.eql(usize, d.shape, &.{ rows, cols }) or !(eq(d.dtype, "U8") or (i % 2 == 1 and eq(d.dtype, "F8_E8M0")))) return error.BadShape;
+            parts[i] = try src.read(a, key);
+        }
+        return Expert{ .h = h, .l = l, .w1 = parts[0], .s1 = parts[1], .w2 = parts[2], .s2 = parts[3] };
+    }
+    pub fn close(src: *Source) void {
         for (src.files.values()) |f| f.close(src.io);
     }
-    fn read(src: *const Source, a: Alloc, key: Bytes) !Bytes {
+    pub fn read(src: *const Source, a: Alloc, key: Bytes) !Bytes {
         const entry = src.entries.get(key) orelse return error.MissingWeight;
         const data = try a.alloc(u8, try entry.desc.size());
         try readAt(entry.file, src.io, entry.pos, data);
@@ -652,36 +668,66 @@ pub const Stats = struct {
     encoded_scale_bytes: usize = 0,
     w2: Accuracy = .{},
 };
-const Writer = struct {
+pub const Writer = struct {
     io: Io,
     dir: ?Io.Dir,
     a: Alloc,
     index: Index = .{},
     stats: Stats = .{},
-    fn start(w: *Writer) !Shard {
+    atomic: bool = false,
+    resuming: bool = false,
+    pub fn start(w: *Writer) !Shard {
         w.stats.shards += 1;
         const name = try fmt(w.a, "consolidated-{d:0>5}.safetensors", .{w.stats.shards});
+        if (w.atomic) {
+            const dir = w.dir.?;
+            if (w.resuming) {
+                if (dir.openFile(w.io, name, .{})) |existing| {
+                    return .{ .owner = w, .name = name, .file = existing, .reused = true };
+                } else |err| if (err != error.FileNotFound) return err;
+            }
+            const tmp = try fmt(w.a, "{s}.partial", .{name});
+            return .{ .owner = w, .name = name, .tmp = tmp, .file = try dir.createFile(w.io, tmp, .{}) };
+        }
         const f = if (w.dir) |dir| try dir.createFile(w.io, name, .{ .exclusive = true }) else null;
         return .{ .owner = w, .name = name, .file = f };
     }
-    fn finish(w: *Writer) !void {
+    pub fn publish(w: *Writer, name: Bytes, data: Bytes) !void {
+        const tmp = try fmt(w.a, "{s}.partial", .{name});
+        const dir = w.dir.?;
+        try dir.writeFile(w.io, .{ .sub_path = tmp, .data = data });
+        try dir.rename(tmp, dir, name, w.io);
+    }
+    pub fn publishParams(w: *Writer, data: Bytes) !void {
+        try w.publish("params.json", data);
+        // The loader prefers config.json. A resumed output may already contain that alias.
+        w.dir.?.access(w.io, "config.json", .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        try w.publish("config.json", data);
+    }
+    pub fn finish(w: *Writer) !void {
         w.index.metadata.total_size = w.stats.output_bytes;
+        if (w.atomic) return w.publish(index_name, try std.json.Stringify.valueAlloc(w.a, w.index, .{}));
         if (w.dir) |dir| try dir.writeFile(w.io, .{ .sub_path = index_name, .flags = .{ .exclusive = true }, .data = try std.json.Stringify.valueAlloc(w.a, w.index, .{}) });
     }
 };
 
 // Reserve a padded header so no layer-sized staging buffer or second output copy is needed.
-const Shard = struct {
+pub const Shard = struct {
     const start_data = 1 << 20;
     owner: *Writer,
     name: Bytes,
     file: ?Io.File,
+    tmp: ?Bytes = null,
+    reused: bool = false,
     pos: usize = 0,
     header: std.json.ArrayHashMap(Desc) = .{},
-    fn close(sh: *Shard) void {
+    pub fn close(sh: *Shard) void {
         if (sh.file) |f| f.close(sh.owner.io);
     }
-    fn reserve(sh: *Shard, key: Bytes, dtype: Bytes, shape: []const usize) !usize {
+    pub fn reserve(sh: *Shard, key: Bytes, dtype: Bytes, shape: []const usize) !usize {
         const a = sh.owner.a;
         const name = try a.dupe(u8, key);
         var d = Desc{ .dtype = dtype, .shape = try a.dupe(usize, shape), .data_offsets = .{ sh.pos, 0 } };
@@ -692,15 +738,16 @@ const Shard = struct {
         try sh.header.map.put(a, name, d);
         return start;
     }
-    fn write(sh: *Shard, pos: usize, data: Bytes) !void {
+    pub fn write(sh: *Shard, pos: usize, data: Bytes) !void {
+        if (sh.reused) return;
         if (sh.file) |f| try f.writePositionalAll(sh.owner.io, data, start_data + pos);
     }
-    fn put(sh: *Shard, key: Bytes, dtype: Bytes, shape: []const usize, data: Bytes) !void {
+    pub fn put(sh: *Shard, key: Bytes, dtype: Bytes, shape: []const usize, data: Bytes) !void {
         const start = try sh.reserve(key, dtype, shape);
         if (sh.pos - start != data.len) return error.BadShape;
         try sh.write(start, data);
     }
-    fn finish(sh: *Shard) !void {
+    pub fn finish(sh: *Shard) !void {
         const a = std.heap.page_allocator;
         const raw = try std.json.Stringify.valueAlloc(a, sh.header, .{});
         defer a.free(raw);
@@ -712,7 +759,19 @@ const Shard = struct {
             std.mem.writeInt(u64, buf[0..8], start_data - 8, .little);
             @memcpy(buf[8..][0..raw.len], raw);
             @memset(buf[8 + raw.len ..], ' ');
+            if (sh.reused) {
+                if (try f.length(sh.owner.io) != start_data + sh.pos) return error.ResumeMismatch;
+                const got = try a.alloc(u8, start_data);
+                defer a.free(got);
+                try readAt(f, sh.owner.io, 0, got);
+                if (!eq(buf, got)) return error.ResumeMismatch;
+                return;
+            }
             try f.writePositionalAll(sh.owner.io, buf, 0);
+            if (sh.tmp) |tmp| {
+                const dir = sh.owner.dir.?;
+                try dir.rename(tmp, dir, sh.name, sh.owner.io);
+            }
         }
     }
     fn scales(sh: *Shard, a: Alloc, key: Bytes, s: Scales, r: usize, c: usize) !void {
@@ -756,16 +815,7 @@ const Job = struct {
         const a = j.arena.allocator();
         const h = cfg.moe.expert_hidden_dim;
         const l = cfg.moe.expert_latent_dim;
-        var parts: [4]Bytes = undefined;
-        for ([_]Bytes{ "w1.weight", "w1.weight_scale", "w2.weight", "w2.weight_scale" }, 0..) |suffix, i| {
-            const key = try fmt(a, "{s}.{d}.{s}", .{ prefix, id, suffix });
-            const d = (src.entries.get(key) orelse return error.MissingWeight).desc;
-            const rows = if (i < 2) h else l;
-            const cols = (if (i < 2) l else h) / @as(usize, if (i % 2 == 0) 2 else 32);
-            if (!std.mem.eql(usize, d.shape, &.{ rows, cols }) or !(eq(d.dtype, "U8") or (i % 2 == 1 and eq(d.dtype, "F8_E8M0")))) return error.BadShape;
-            parts[i] = try src.read(a, key);
-        }
-        const e = Expert{ .h = h, .l = l, .w1 = parts[0], .s1 = parts[1], .w2 = parts[2], .s2 = parts[3] };
+        const e = try src.mxExpert(a, prefix, id, h, l);
         const sel = try e.select(a, opt.block32_only);
         j.alive = sel.alive;
         j.height = uniform orelse padded(sel.ids.len);
@@ -925,15 +975,18 @@ fn denseCodec(key: Bytes, d: Desc, opt: Options) !?DenseCodec {
     if (d.shape[1] == 0 or d.shape[0] == 0) return error.BadShape;
     if (output and opt.output_codec == .bf16) return null;
     if (d.shape[1] % 128 != 0) {
-        if (output) return error.BadShape;
+        if (output or (embedding and opt.embed_codec == .fast6_g1)) return error.BadShape;
         return null;
     }
     if (isVisionKey(key)) return if (opt.vision_codec == .fast8) .fast8 else null;
-    return if (output or embedding) .fast8 else opt.trunk_codec;
+    if (embedding) return opt.embed_codec;
+    if (output) return if (opt.output_codec == .fast6_g1) .fast6_g1 else .fast8;
+    return opt.trunk_codec;
 }
 fn copyTensor(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, cast_output: bool, jobs: []Job) !void {
     const d = entry.desc;
     const start = try sh.reserve(key, if (cast_output) "BF16" else d.dtype, d.shape);
+    if (sh.reused) return;
     const size = try d.size();
     const a = jobs[0].arena.allocator();
     const buf = try a.alloc(u8, @min(size, 4 << 20));
@@ -992,7 +1045,7 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
     };
     const chunk_rows = @max(1, @min((1 << 20) / cols, (rows + jobs.len - 1) / jobs.len));
     var begin: usize = 0;
-    while (begin < rows) {
+    while (!sh.reused and begin < rows) {
         var group: Io.Group = .init;
         for (jobs) |*j| {
             if (begin == rows) break;
@@ -1017,24 +1070,14 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
     }
 }
 
-/// Pass a fresh output directory or null for a dry run. The consolidated index
-/// is written last. Stats count tensor payload bytes, excluding JSON and headers.
-pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Options) !Stats {
-    if (opt.workers == 0 or opt.workers > 128 or (!opt.dry_run and destination == null)) return error.InvalidOptions;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var params = try jsonFile(std.json.Value, a, io, source, "params.json");
-    if (params != .object or params.object.contains("sushi_mistral5_pack")) return error.InvalidParams;
-    const cfg = try std.json.parseFromValueLeaky(Config, a, params, .{ .ignore_unknown_fields = true });
-    if (cfg.moe.num_experts == 0 or cfg.moe.num_experts > 512 or cfg.moe.expert_hidden_dim > std.math.maxInt(u32)) return error.InvalidParams;
-    var src = try Source.open(a, io, source);
-    defer src.close();
-    var w = Writer{ .io = io, .dir = if (opt.dry_run) null else destination, .a = a };
+/// PAIR1 stores the permuted router alongside its grouped expert bank.
+pub fn nonExperts(w: *Writer, src: *const Source, opt: Options, routers_in_layers: bool) !std.array_hash_map.String(usize) {
+    const a = w.a;
+    var prefixes: std.array_hash_map.String(usize) = .empty;
     const jobs = try a.alloc(Job, opt.workers);
     for (jobs) |*j| j.* = .{};
     defer for (jobs) |*j| j.arena.deinit();
-    var prefixes: std.array_hash_map.String(usize) = .empty;
+
     var trunk: ?Shard = null;
     defer if (trunk) |*sh| sh.close();
     var it = src.entries.iterator();
@@ -1049,8 +1092,9 @@ pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Op
             slot.value_ptr.* += 1;
             continue;
         }
+        if (routers_in_layers and (std.mem.endsWith(u8, key, ".gate.weight") or std.mem.endsWith(u8, key, ".router_biases"))) continue;
         if (trunk == null) trunk = try w.start();
-        try dense(&trunk.?, &src, key, entry, opt, jobs);
+        try dense(&trunk.?, src, key, entry, opt, jobs);
         if (trunk.?.pos >= 4 << 30) {
             try trunk.?.finish();
             trunk.?.close();
@@ -1062,6 +1106,27 @@ pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Op
         sh.close();
         trunk = null;
     }
+    return prefixes;
+}
+
+/// Pass a fresh output directory or null for a dry run. The consolidated index
+/// is written last. Stats count tensor payload bytes, excluding JSON and headers.
+pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Options) !Stats {
+    if (opt.workers == 0 or opt.workers > 128 or (!opt.dry_run and destination == null)) return error.InvalidOptions;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var params = try jsonFile(std.json.Value, a, io, source, "params.json");
+    if (params != .object or params.object.contains("sushi_mistral5_pack")) return error.InvalidParams;
+    const cfg = try std.json.parseFromValueLeaky(Config, a, params, .{ .ignore_unknown_fields = true });
+    if (cfg.moe.num_experts == 0 or cfg.moe.num_experts > 512 or cfg.moe.expert_hidden_dim > std.math.maxInt(u32)) return error.InvalidParams;
+    var src = try Source.open(a, io, source);
+    defer src.close();
+    var w = Writer{ .io = io, .dir = if (opt.dry_run) null else destination, .a = a };
+    const prefixes = try nonExperts(&w, &src, opt, false);
+    const jobs = try a.alloc(Job, opt.workers);
+    for (jobs) |*j| j.* = .{};
+    defer for (jobs) |*j| j.arena.deinit();
     if (prefixes.count() == 0) return error.MissingWeight;
     for (prefixes.keys(), prefixes.values()) |prefix, count| {
         if (count != 4 * cfg.moe.num_experts) return error.IncompleteLayer;
@@ -1076,7 +1141,7 @@ pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Op
             .trunk_codec = opt.trunk_codec,
             .output_codec = opt.output_codec,
             .vision_codec = opt.vision_codec,
-            .embedding_codec = "fast8",
+            .embedding_codec = opt.embed_codec,
             .expert_format = "mxfp4",
         }, .{});
         try params.object.put(a, "sushi_mistral5_pack", try std.json.parseFromSliceLeaky(std.json.Value, a, meta, .{}));
@@ -1615,4 +1680,25 @@ test "dense routing selects vision codec and protects router, indexer, norms, co
     d.shape = &.{ 2, 64 };
     try t.expectEqual(null, try denseCodec("tok_embeddings.weight", d, .{}));
     try t.expectError(error.BadShape, denseCodec("output.weight", d, .{}));
+}
+
+test "M5 FAST6-G1 output and embedding selection" {
+    const d = Desc{ .shape = &.{ 2, 128 }, .dtype = "BF16", .data_offsets = .{ 0, 512 } };
+    for ([_]Bytes{ "output.weight", "tok_embeddings.weight" }) |key| {
+        try t.expectEqual(DenseCodec.fast8, (try denseCodec(key, d, .{})).?);
+        try t.expectEqual(DenseCodec.fast6_g1, (try denseCodec(key, d, .{ .output_codec = .fast6_g1, .embed_codec = .fast6_g1 })).?);
+    }
+}
+
+test "M5 atomic params publication cannot leave stale config shadowing pack metadata" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var w = Writer{ .a = arena.allocator(), .io = t.io, .dir = tmp.dir, .atomic = true };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = "{}" });
+    const params = "{\"sushi_mistral5_pack\":{}}";
+    try w.publishParams(params);
+    const config = try tmp.dir.readFileAlloc(t.io, "config.json", arena.allocator(), .limited(128));
+    try t.expectEqualStrings(params, config);
 }

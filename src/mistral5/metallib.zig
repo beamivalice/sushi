@@ -3,8 +3,10 @@ const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
 const KernelSpec = custom.KernelSpec;
 const ragged = @import("mistral5_lossless_kernels.zig");
+const pair1 = @import("mistral5_pair1_moe.zig");
 const modules = .{
     ragged,
+    pair1,
     @import("mistral5_shortlist.zig"),
     @import("mistral5_wide_res.zig"),
     @import("mistral5_gdp.zig"),
@@ -45,8 +47,8 @@ pub const head: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 48 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 48), specs.len);
+test "mistral5 metallib catalog resolves all 60 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 60), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -69,6 +71,7 @@ test "mistral5 metallib catalog resolves all 48 Nano and Flash kernel specs" {
         .{ .name = "PITCH", .value = .{ .int = 4096 } },
     };
     const cases = [_]Case{
+        .{ .name = "sushi_m5_build_coarse2_g1", .ins = &.{ .{ .name = "w", .dtype = .int32 }, .{ .name = "sc", .dtype = .float32 } }, .outs = &.{ .uint32, .float16 }, .targs = &.{.{ .name = "G", .value = .{ .int = 44 } }} },
         .{ .name = "sushi_m5_build_coarse2", .ins = &.{ .{ .name = "w", .dtype = .int8 }, .{ .name = "sc", .dtype = .float16 } }, .outs = &.{ .uint32, .float16 }, .targs = &.{} },
         .{ .name = "sushi_m5_coarse2_topk", .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "codes", .dtype = .uint32 }, .{ .name = "scales", .dtype = .float16 } }, .outs = &.{.uint32}, .targs = &.{} },
         .{ .name = "sushi_m5_fast8_rerank", .ins = &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .int8 }, .{ .name = "sc", .dtype = .float16 }, .{ .name = "ids", .dtype = .uint32 } }, .outs = &.{.float32}, .targs = &.{} },
@@ -324,7 +327,17 @@ test "mistral5 metallib catalog resolves all 48 Nano and Flash kernel specs" {
             .targs = &.{.{ .name = "TOPK", .value = .{ .int = 10 } }},
         },
     };
-    try std.testing.expectEqual(specs.len, cases.len);
+    try std.testing.expectEqual(specs.len, cases.len + pair1.specs.len);
+    for (pair1.specs) |spec| {
+        var ins: [5]custom.RuntimeInput = undefined;
+        var outs: [2]custom.Dtype = undefined;
+        var args: [10]custom.RuntimeTarg = undefined;
+        for (spec.inputs, 0..) |slot, i| ins[i] = .{ .name = slot.name, .dtype = slot.ty.fixed };
+        for (spec.outputs, 0..) |slot, i| outs[i] = slot.ty.fixed;
+        for (spec.params, 0..) |param, i| args[i] = .{ .name = param.name, .value = if (param.kind == .fc_bool) .{ .boolean = true } else .{ .int = 16 } };
+        var resolved: custom.Resolved = .{};
+        try std.testing.expect(custom.resolveSpecs(specs, spec.name, ins[0..spec.inputs.len], outs[0..spec.outputs.len], args[0..spec.params.len], &resolved));
+    }
     for (cases) |c| {
         var resolved: custom.Resolved = .{};
         try std.testing.expect(custom.resolveSpecs(specs, c.name, c.ins, c.outs, c.targs, &resolved));

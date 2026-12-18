@@ -34,6 +34,7 @@ pub const ArgError = error{
     MissingModel,
     MissingAdapter,
     MissingOut,
+    MissingM5Capture,
     CalibFileMissing,
     RatePlanFileMissing,
     TargetNoneWithBoundaries,
@@ -67,6 +68,7 @@ pub const Subcommand = enum {
     fold_dspark,
     vision,
     pack_mistral5,
+    pack_mistral5_stq,
     vision_mistral5,
 };
 
@@ -74,6 +76,7 @@ pub const Options = struct {
     help: bool = false,
     subcommand: Subcommand = .pack,
     m5: mistral5.Options = .{},
+    m5_rates: @import("mistral5_stq_plan.zig").Options = .{},
     model: []const u8 = "",
     out: []const u8 = "",
     experts_n: u32 = 40,
@@ -204,6 +207,7 @@ pub const USAGE =
     \\  verify       Measure per-tensor and weighted NMSE of STQ tensors against a source
     \\  fold         Fold a LoRA loop or DSpark adapter into STQ weights (loop, dspark)
     \\  vision       Quantize a Hy4-Flash or Step-5 pack's vision tower to affine 8
+    \\  pack-mistral5-stq  Pack Mistral 5 PAIR1 experts (default 2.00 bpw)
     \\  pack-mistral5    Convert a Mistral 5 checkpoint
     \\  vision-mistral5  Quantize Mistral 5 vision matrices in place
     \\
@@ -482,9 +486,20 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         .fold_loop => USAGE_FOLD_LOOP,
         .fold_dspark => USAGE_FOLD_DSPARK,
         .vision => USAGE_VISION,
+        .pack_mistral5_stq =>
+        \\bento pack-mistral5-stq --model <source> --out <dir> --capture <calib-dir>
+        \\  [--workers N] [--resume] [--embed-codec fast6_g1] [--output-codec fast6_g1]
+        \\  [--trunk-codec fast6_g1] [--vision-codec fast8]
+        \\  [--target-bpw <float>] [--w1-bonus <float>]
+        \\Target averages W1 and W2 over live weights (2.00–4.00, default 2.00).
+        \\W1 bonus requests the gap above W2 (0–2.5 in 0.25 steps, default 0.5).
+        \\Rates snap to the PAIR1 grid. Use 0 for symmetric banks.
+        \\Resume checks source, capture and rates before reusing completed shards.
+        \\
+        ,
         .pack_mistral5 =>
         \\bento pack-mistral5 --model <source> --out <empty-dir> [--workers N]
-        \\  [--trunk-codec fast6_g1|fast8] [--output-codec fast8|bf16] [--vision-codec fast8|bf16]
+        \\  [--trunk-codec fast6_g1|fast8] [--output-codec fast8|bf16|fast6_g1] [--embed-codec fast8|fast6_g1] [--vision-codec fast8|bf16]
         \\Defaults are fast6_g1 for trunk, fast8 for output and vision, and 4 workers (1–128).
         \\
         ,
@@ -508,6 +523,7 @@ fn subcommandLabel(sub: Subcommand) []const u8 {
         .fold_dspark => "fold dspark",
         .vision => "vision",
         .pack_mistral5 => "pack-mistral5",
+        .pack_mistral5_stq => "pack-mistral5-stq",
         .vision_mistral5 => "vision-mistral5",
     };
 }
@@ -587,6 +603,12 @@ fn parseFactorPrecision(text: []const u8) ?gpu_factor.Precision {
 fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgError!Options {
     if (diag) |d| d.subcommand = sub;
     var o = Options{ .subcommand = sub };
+    const stq = sub == .pack_mistral5_stq;
+    if (stq) {
+        o.m5.embed_codec = .fast6_g1;
+        o.m5.output_codec = .fast6_g1;
+        o.pair1_i8_aware = .blend;
+    }
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
@@ -597,18 +619,37 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
         } else if (std.mem.eql(u8, flag, "--workers")) {
             o.m5.workers = std.fmt.parseInt(usize, try nextValue(args, &i, flag, diag), 10) catch return error.BadFlagValue;
             if (o.m5.workers == 0 or o.m5.workers > 128) return error.BadFlagValue;
-        } else if (sub != .pack_mistral5) return error.UnknownFlag else if (std.mem.eql(u8, flag, "--out")) {
+        } else if (sub == .vision_mistral5) return error.UnknownFlag else if (stq and std.mem.eql(u8, flag, "--resume")) {
+            o.resuming = true;
+        } else if (stq and std.mem.eql(u8, flag, "--target-bpw")) {
+            const target = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
+            if (!(target >= 2 and target <= 4) or @round(target * 100) / 100 != target) return error.BadFlagValue;
+            o.m5_rates.target_tenths = @round(target * 100) / 10;
+        } else if (stq and std.mem.eql(u8, flag, "--w1-bonus")) {
+            const bonus = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
+            if (!(bonus >= 0 and bonus <= 2.5) or @round(bonus * 4) != bonus * 4) return error.BadFlagValue;
+            o.m5_rates.w1_bonus_n = @intFromFloat(bonus * 16);
+        } else if (stq and std.mem.eql(u8, flag, "--capture")) {
+            o.capture = try nextValue(args, &i, flag, diag);
+        } else if (std.mem.eql(u8, flag, "--embed-codec")) {
+            o.m5.embed_codec = std.meta.stringToEnum(mistral5.DenseCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
+        } else if (std.mem.eql(u8, flag, "--out")) {
             o.out = try nextValue(args, &i, flag, diag);
         } else if (std.mem.eql(u8, flag, "--trunk-codec")) {
             o.m5.trunk_codec = std.meta.stringToEnum(mistral5.DenseCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (std.mem.eql(u8, flag, "--vision-codec") or std.mem.eql(u8, flag, "--output-codec")) {
             const codec = std.meta.stringToEnum(mistral5.OutputCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
-            if (std.mem.eql(u8, flag, "--vision-codec")) o.m5.vision_codec = codec else o.m5.output_codec = codec;
+            if (std.mem.eql(u8, flag, "--vision-codec")) {
+                if (codec == .fast6_g1) return error.BadFlagValue;
+                o.m5.vision_codec = codec;
+            } else o.m5.output_codec = codec;
         } else return error.UnknownFlag;
         if (diag) |d| d.flag = "";
     }
     if (o.model.len == 0) return error.MissingModel;
-    if (sub == .pack_mistral5 and o.out.len == 0) return error.MissingOut;
+    if (sub != .vision_mistral5 and o.out.len == 0) return error.MissingOut;
+    if (stq and o.capture.len == 0) return error.MissingM5Capture;
+    if (stq and (o.m5.embed_codec != .fast6_g1 or o.m5.output_codec != .fast6_g1 or o.m5.trunk_codec != .fast6_g1 or o.m5.vision_codec != .fast8)) return error.BadFlagValue;
     return o;
 }
 
@@ -1093,7 +1134,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (std.mem.eql(u8, args[0], "dequant")) return parseDequantArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "verify")) return parseVerifyArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "fold")) return parseFoldArgs(args[1..], diag);
-    for ([_]Subcommand{ .pack_mistral5, .vision_mistral5 }) |sub| {
+    for ([_]Subcommand{ .pack_mistral5, .pack_mistral5_stq, .vision_mistral5 }) |sub| {
         if (std.mem.eql(u8, args[0], subcommandLabel(sub))) return parseMistral5(args[1..], diag, sub);
     }
     if (std.mem.eql(u8, args[0], "vision")) return parseVisionArgs(args[1..], diag);
@@ -1362,13 +1403,14 @@ fn missingFile(io: std.Io, cwd: std.Io.Dir, opts: Options) ?MissingFile {
 /// The sentence for an argument error. This module cannot import `src/cli_error.zig`, so it keeps its own.
 fn argMessage(err: ArgError) []const u8 {
     return switch (err) {
-        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `vision`, `pack-mistral5`, or `vision-mistral5` (see `bento --help`)",
+        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `vision`, `pack-mistral5`, `pack-mistral5-stq`, or `vision-mistral5` (see `bento --help`)",
         error.UnknownSubcommand => "unknown command (see `bento --help`)",
         error.UnknownFlag => "unrecognized flag",
         error.MissingFlagValue => "the flag is missing its value",
         error.BadFlagValue => "the flag has a value it cannot take",
         error.MissingModel => "--model / --pack <directory> is required",
         error.MissingAdapter => "--adapter <adapter directory> is required",
+        error.MissingM5Capture => "--capture <calib-dir> is required",
         error.MissingOut => "--out <output path> is required",
         error.MissingIn => "--in <source .safetensors file or folder> is required",
         error.MissingStq => "--stq <STQ .safetensors file or folder> is required",
@@ -1434,7 +1476,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         printOut("{s}", .{usageFor(opts.subcommand)});
         return;
     }
-    if (opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5) {
+    if (opts.subcommand == .pack_mistral5 or opts.subcommand == .pack_mistral5_stq or opts.subcommand == .vision_mistral5) {
         const root = std.Io.Dir.cwd();
         const model = try root.openDir(io, opts.model, .{});
         defer model.close(io);
@@ -1447,8 +1489,12 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         const out = try root.createDirPathOpen(io, opts.out, .{ .open_options = .{ .iterate = true } });
         defer out.close(io);
         var it = out.iterate();
-        if (try it.next(io) != null) return error.OutputNotEmpty;
-        const s = try mistral5.convert(allocator, io, model, out, opts.m5);
+        if (!opts.resuming and try it.next(io) != null) return error.OutputNotEmpty;
+        const s = if (opts.subcommand == .pack_mistral5_stq) blk: {
+            const cap = try root.openDir(io, opts.capture, .{});
+            defer cap.close(io);
+            break :blk try @import("mistral5_stq_pack.zig").pack(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates);
+        } else try mistral5.convert(allocator, io, model, out, opts.m5);
         printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
         return;
     }
@@ -2870,4 +2916,23 @@ test "convert cli: Mistral 5 codecs and in-place worker bounds" {
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "vision-mistral5", "--model", "m", "--workers", "0" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "vision-mistral5", "--model", "m", "--out", "o" }, null));
     try t.expectError(error.MissingOut, parseArgs(&.{ "pack-mistral5", "--model", "m" }, null));
+}
+
+test "M5 PAIR1 CLI locks dense codecs and requires capture" {
+    const o = try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--resume", "--embed-codec", "fast6_g1", "--output-codec", "fast6_g1" });
+    try std.testing.expect(o.resuming and o.m5.embed_codec == .fast6_g1 and o.m5.output_codec == .fast6_g1);
+    try std.testing.expectError(error.MissingM5Capture, parseArgs(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o" }, null));
+}
+
+test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
+    const args = [_][]const u8{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c" };
+    const defaults = (try expectParse(&args)).m5_rates;
+    try std.testing.expectEqual(20, defaults.target_tenths);
+    try std.testing.expectEqual(8, defaults.w1_bonus_n);
+    const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.25", "--w1-bonus", "0.25" }))).m5_rates;
+    try std.testing.expectEqual(22.5, set.target_tenths);
+    try std.testing.expectEqual(4, set.w1_bonus_n);
+    for ([_][]const u8{ "nan", "inf", "1.5", "4.1" }) |bad|
+        try std.testing.expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", bad }), null));
+    try std.testing.expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--w1-bonus", "-0.5" }), null));
 }

@@ -108,6 +108,7 @@ pub const Source = struct {
             .i32 => dt == .i32,
             .f16 => dt == .f16,
             .u32 => dt == .u32,
+            .u16 => dt == .u16,
             .u8 => dt == .u8,
             .f32 => dt == .f32,
             .experts => dt == .u8 or dt == .f8_e8m0,
@@ -202,6 +203,18 @@ pub const Plan = struct {
         return api.none;
     }
 
+    pub fn pair1Meta(self: *Plan, p: []const u8) !schema.Pair1Meta {
+        const a = self.src.arena.allocator();
+        const key = try std.mem.concat(a, u8, &.{ p, "experts.pair1_meta" });
+        const part = self.src.entries.get(key) orelse return error.MissingWeight;
+        const shape = part.entry.shape;
+        const len = try schema.Pair1Meta.length(shape);
+        _ = try self.get(p, "experts.pair1_meta", shape, .u32);
+        const meta = try a.alloc(u32, len);
+        try readExact(part.fd, std.mem.sliceAsBytes(meta), part.offset);
+        return .{ .words = meta, .stride = @intCast(shape[1]) };
+    }
+
     pub fn bank(self: *Plan, p: []const u8, m: @import("mistral5_config.zig").MoeConfig) !@import("mistral5_lossless_kernels.zig").RaggedBank {
         try planBank(self, p, m);
         return undefined;
@@ -219,7 +232,7 @@ pub const Plan = struct {
             break :blk single;
         };
         const elem: usize = switch (kind) {
-            .bf16, .f16 => 2,
+            .bf16, .f16, .u16 => 2,
             .f32, .widen, .i32, .u32 => 4,
             else => 1,
         };

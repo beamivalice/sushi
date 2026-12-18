@@ -81,13 +81,13 @@ fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Ar
     return out;
 }
 
-fn block(b: anytype, ffn: cfg.FfnType) !void {
+fn block(b: anytype, ffn: cfg.FfnType, sink: anytype) !void {
     const shortcut = if (ffn == .moe) try b.readShortcut() else null;
     try b.mix();
     switch (ffn) {
         .none => {},
         .dense => try b.dense(),
-        .moe => try b.moe(shortcut.?),
+        .moe => try b.moe(shortcut.?, sink),
     }
 }
 
@@ -191,7 +191,7 @@ const Block = struct {
         try self.write(self.w.ffn_connection.?, out, null);
     }
 
-    fn moe(self: *Block, shortcut: Arr) !void {
+    fn moe(self: *Block, shortcut: Arr, sink: anytype) !void {
         const w = self.w.ffn.moe;
         const shared_qa: ?fast6.QuantizedActivation = if (canFuseQuantStreams(self.streams, w.shared_experts.w1))
             try self.ffnInputQuantized()
@@ -200,13 +200,13 @@ const Block = struct {
         defer if (shared_qa) |qa| qa.deinit();
         const rot_shared = shared_qa == null and canFuseRotate(self.streams, w.shared_experts.w1);
         const shared_in = if (shared_qa == null) try self.ffnInput(rot_shared) else api.none;
-        const y = try expertsImpl(self.o, w, shared_in, shared_qa, shortcut, self.c, self.stream, rot_shared);
+        const y = try expertsImpl(sink, self.o, w, shared_in, shared_qa, shortcut, self.c, self.stream, rot_shared);
         try self.write(self.w.ffn_connection.?, y.routed, y.shared);
     }
 };
 
 pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
-    return run(m, r, null, embeddings);
+    return run(m, r, null, embeddings, null);
 }
 
 pub const Group = struct { req: *model.Request, rows: usize };
@@ -230,10 +230,15 @@ pub fn forwardGroups(m: *model.Model, groups: []const Group, embeddings: Arr) !A
         total += g.rows;
     }
     try mlp.check(embeddings, .bfloat16, &.{ @intCast(total), @intCast(m.config.dim) });
-    return run(m, groups[0].req, groups, embeddings);
+    return run(m, groups[0].req, groups, embeddings, null);
 }
 
-fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr) !Arr {
+/// A null sink specializes away the entire calibration path.
+pub fn forwardCapture(m: *model.Model, r: *model.Request, embeddings: Arr, sink: anytype) !Arr {
+    return run(m, r, null, embeddings, sink);
+}
+
+fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr, sink: anytype) !Arr {
     if (m.stream) |st| st.beginForward();
     defer if (m.stream) |st| st.finishForward();
     const x = try api.astype(embeddings, .float32);
@@ -247,7 +252,7 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
         defer o.deinit();
         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
         var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
-        try block(&b, spec.ffn);
+        try block(&b, spec.ffn, sink);
         cursor.* += 1;
     }
     return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
@@ -416,10 +421,10 @@ pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const c
 }
 
 pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
-    return expertsImpl(o, w, shared, null, shortcut, c, stream, shared_rotated);
+    return expertsImpl(null, o, w, shared, null, shortcut, c, stream, shared_rotated);
 }
 
-fn expertsImpl(o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
+fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
     const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
     const latent = try linear(o, shortcut, w.routed_expert_down_proj);
     const route_opts: moe_mod.RouteOpts = .{
@@ -429,9 +434,11 @@ fn expertsImpl(o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.Quantize
         .clamp_scale = c.clamp_scale,
     };
     const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
-    const y = try o.own(switch (w.bank) {
+    const y = try o.own(if (@TypeOf(sink) != @TypeOf(null))
+        try sink.routed(latent, logits, w, c.norm_eps, route_opts, rot_up)
+    else switch (w.bank) {
         .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
-        .dense, .ragged => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
+        .dense, .ragged, .pair1 => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
     });
     const up = if (shared_qa) |qa|
         try linearPreQuant(o, qa, w.shared_experts.w1)
@@ -465,7 +472,7 @@ test "mistral5 shortcut precedes mixer write and shared expert sees updated stre
         fn mix(self: *@This()) !void {
             self.x += 4;
         }
-        fn moe(self: *@This(), shortcut: u32) !void {
+        fn moe(self: *@This(), shortcut: u32, _: @TypeOf(null)) !void {
             self.x = 10 * shortcut + self.x;
         }
         fn dense(self: *@This()) !void {
@@ -473,11 +480,11 @@ test "mistral5 shortcut precedes mixer write and shared expert sees updated stre
         }
     };
     var p: Probe = .{};
-    try block(&p, .moe);
+    try block(&p, .moe, null);
     try std.testing.expectEqual(37, p.x);
-    try block(&p, .none);
+    try block(&p, .none, null);
     try std.testing.expectEqual(41, p.x);
-    try block(&p, .dense);
+    try block(&p, .dense, null);
     try std.testing.expectEqual(90, p.x);
 }
 

@@ -282,6 +282,7 @@ pub const Model = struct {
         const idx = try api.newData(ids.ptr, &.{@intCast(ids.len)}, .uint32);
         defer api.free(idx);
         const e = self.weights.tok_embeddings;
+        if (e.mode == .fast6_g1) return @import("../fast6_dense.zig").gatherDequantRows(self.s, idx, e.weight, e.scales);
         if (e.mode == .fast8) return @import("../fast8_dense.zig").gatherDequantRows(self.s, e.weight, e.scales, idx);
         return api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(e.weight), api.core_mod.of(idx), 0));
     }
@@ -290,6 +291,7 @@ pub const Model = struct {
         const mlp = @import("mistral5_mlp.zig");
         const t = try mlp.rows(x, @intCast(self.config.dim));
         const o = self.weights.output;
+        if (o.mode == .fast6_g1) return @import("../fast6_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
         if (o.mode == .fast8) return @import("../fast8_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
         const vocab: c_int = @intCast(self.config.vocab_size);
         var cfg: api.KernelConfig = .{ .grid = .{ 32 * vocab, t, 1 }, .group = .{ 32, 1, 1 } };

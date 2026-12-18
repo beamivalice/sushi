@@ -1365,7 +1365,12 @@ pub const G1_SCORE_SHORTLIST_SOURCE: [:0]const u8 =
     \\const int N = w_shape[0];
     \\const int K_words = w_shape[1];
     \\const int G = K >> 7;
-    \\const int S = ids_shape[0];
+    \\// One flat candidate list per activation row. Scalar callers use grid.y = 1.
+    \\const int S = ids_shape[0] / x_shape[0];
+    \\const int row = int(threadgroup_position_in_grid.y);
+    \\x += row * K;
+    \\ids += row * S;
+    \\y += row * S;
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint lk = lane & 7u;
@@ -1416,6 +1421,16 @@ const quant_inputs = [_]custom.InputSlot{
     .{ .name = "xq", .ty = .{ .fixed = .int8 } },
     .{ .name = "xs", .ty = .{ .fixed = .float32 } },
     weight,
+};
+
+pub const g1_score_spec: custom.KernelSpec = .{
+    .name = "sushi_fast6_g1_score_shortlist",
+    .header = if (custom.is_codegen) G1_HEADER else "",
+    // Direct Cooler launches discover x, w and ids shape bindings from the source.
+    .source = G1_SCORE_SHORTLIST_SOURCE,
+    .inputs = &.{ activation, weight, row_scale, .{ .name = "ids", .ty = .{ .param = "IT" } } },
+    .outputs = &y_out,
+    .params = &.{ act, .{ .name = "IT", .kind = .ct_dtype, .dtypes = &.{ .int32, .uint32 } } },
 };
 
 pub const metallib_specs: []const custom.KernelSpec = &.{
@@ -1503,14 +1518,7 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .outputs = &.{.{ .name = "y", .ty = .{ .fixed = .bfloat16 } }},
         .params = &.{.{ .name = "IT", .kind = .ct_dtype, .dtypes = &.{ .int32, .uint32 } }},
     },
-    .{
-        .name = "sushi_fast6_g1_score_shortlist",
-        .header = if (custom.is_codegen) G1_HEADER else "",
-        .source = if (custom.is_codegen) G1_SCORE_SHORTLIST_SOURCE else "",
-        .inputs = &.{ activation, weight, row_scale, .{ .name = "ids", .ty = .{ .param = "IT" } } },
-        .outputs = &y_out,
-        .params = &.{ act, .{ .name = "IT", .kind = .ct_dtype, .dtypes = &.{ .int32, .uint32 } } },
-    },
+    g1_score_spec,
     .{
         .name = "sushi_fast6_gemv_w6a16",
         .header = if (custom.is_codegen) FAST6_SWAR_HEADER else "",
