@@ -214,7 +214,8 @@ derivatives); the smaller copy sushi builds from it in `dflash2/` on first load 
 
 Both Apache 2.0 packs use a FAST6-G1 trunk, FAST8 embeddings, output head and 30-layer Pixtral vision encoder,
 and dead-pruned MXFP4 experts. Both support MTP and SSD expert streaming on Sushi Cooler.
-The default tag for each is `:fast6`.
+The default tag for each is `:fast6`. To score a checkpoint or pack against the release's reference model code, see
+[quality-kld](quality-kld.md#mistral5-kld).
 
 **Nano-95B, 64 GB+ Macs** (49.05 GiB / 52.67 GB on disk)
 

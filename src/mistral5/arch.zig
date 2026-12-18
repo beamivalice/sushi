@@ -22,6 +22,7 @@ pub const sched = @import("mistral5_sched.zig");
 pub const prefix = @import("mistral5_prefix.zig");
 pub const bill = @import("mistral5_bill.zig");
 pub const load = @import("mistral5_load.zig");
+pub const kld = @import("mistral5_kld.zig");
 pub const cooler: ac.Cooler = .{ .opt_out = null };
 pub const cooler_contract = @import("mistral5_contract.zig");
 pub const model_types = chat.model_types;

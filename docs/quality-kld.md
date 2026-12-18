@@ -195,6 +195,51 @@ Refused by name: a quantized latent,
 - `head-in.f32` (on by default, 16 KB a token / ~16 GB per 1M tokens at `hidden=4096`; opt out via `SUSHI_STEP5_HEAD_ROWS=0|false|off` or `--no-head-rows`, or set `SUSHI_STEP5_CAPTURE_LEAN=1` to write only tokens, windows, fixture, layout, and `head-in.f32` while skipping per-layer MLP rows, routes, and Grams; mode is bound into the manifest).
 - Refused by name (`step5_kld_capture.accepts`): quantized KV (`Step5LayerMajorNeedsBf16Kv`), `--tokens` other than 1 (`Step5LayerMajorNeedsOneRow`), `--hidden-out`, `--imatrix-windows`, `SUSHI_IMATRIX_OUT`, and template / `--mtp` / non-zero wired margin (`Step5CaptureNeedsLosslessStreaming`).
 
+<a id="mistral5-kld"></a>
+### Mistral 5
+
+`kld capture` and `compare` run `mistral5` through the generic path. The teacher is the original checkpoint (`params.json`
++ `consolidated*.safetensors`) through a PyTorch transcription of Mistral's release model code
+(`tests/mistral5_reference.py`, on the CPU): MXFP4 experts dequantized exactly, BF16 dense weights that carry an
+FP8 scale snapped to their FP8 grid, the checkpoint's FP8 sparse-attention cache, the three-stream wide residual, GDP,
+DSA with its indexer, and the latent MoE with its clamped ReLU² in f32. The reference has no KV cache, so it does not
+generate: capture Sushi's own greedy continuation first, then `tests/mistral5_kld_teacher.py` scores it with one
+reference forward per prompt and writes a fixture `kld compare` reads:
+
+```sh
+MODEL="$SUSHI_MODELS_DIR/NemoChonk-Nano-95B-A7B-Preview"
+sushi kld capture --model "$MODEL" --prompts standard4 --tokens 48 --out mistral5-sushi-self
+python3 tests/mistral5_kld_teacher.py --model "$MODEL" --capture mistral5-sushi-self --out mistral5-teacher
+sushi kld compare --model <checkpoint or pack> --fixture mistral5-teacher --json <out>.json
+```
+
+- The script needs `torch`, `safetensors` and `mistral_common`. It checks each prompt's ids against mistral_common's
+  own rendering of `prompt.txt` (the chat template at `low`, `high` or `max`, or the raw text of a `--no-template`
+  capture); ids that differ are printed with the first token where they part and scored as given, since the teacher
+  and the student read the same ids. standard4 x 48 tokens takes about 5 minutes and reruns skip finished prompts;
+  `--prompts <jsonl>` takes `prompt_ids` + `continuation_ids` lines instead of a capture, and `--bf16-kv` scores
+  against a BF16 cache.
+- The self-capture is a fixture too: score later engine changes (packs, MTP) against it to separate engine drift from
+  the reference gap.
+- Sushi keeps the checkpoint's FP8 cache in capture and compare alike. `--kv-quant` other than `8` is refused by name
+  before load; the fixture's `kv_cache_format` names the setting asked for (`bf16` without one), not the FP8 cache.
+  Refused by name before load (`mistral5_kld.refuse`): `--qwen-gdn 16` (`Mistral5HasNoQwenGdnState`),
+  `SUSHI_HIDDEN_OUT` (`Mistral5HiddenCaptureUnsupported`) and `SUSHI_IMATRIX_OUT`
+  (`Mistral5ImatrixCaptureUnsupported`).
+- `python3 tests/mistral5_kld_teacher.py selftest --tiny-dir <dir>` holds the script's batched expert evaluation to the
+  reference's per-token one on a tiny random checkpoint it writes there.
+
+The original checkpoint served by Sushi v1.11.0 (`36eadc3d`) against this teacher (standard4 x 48, FP8 cache,
+template at `high`, prompts rendered as mistral_common renders them):
+
+| model | mean KLD | worst position | NLL | continuation top-1 |
+|---|---|---|---|---|
+| NemoChonk-Nano-95B-A7B-Preview (original checkpoint) | 0.000843 | 0.0079 | 0.293 | 191/192 |
+
+v1.11.0's own capture renders the template's model settings as `{"reasoning_effort":"high"}` where mistral_common
+writes `{"reasoning_effort": "high"}`, one token fewer per prompt; the script names that token and scores the
+capture's ids as given.
+
 <a id="dsv41-capture"></a>
 ### DeepSeek-V4.1 calibration capture (layer-major)
 

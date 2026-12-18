@@ -323,6 +323,13 @@ Step-5's MTP-3 drafter (`src/step5/step5_mtp.zig`) and image-processor layout
 `vllm/transformers_utils/processors/step3_vl.py`), implemented in Zig and Metal
 on Sushi Cooler. No vLLM source is vendored or linked.
 
+The Mistral 5 reference forward in tests/mistral5_reference.py (used by
+tests/mistral5_kld_teacher.py) re-expresses, in eager PyTorch, the model code of
+Mistral's release repository (https://github.com/mistral/Mistral5-NemoChonk-Preview
+at 16916ca8, `vllm/models/mistral/mistral_large5/nvidia/{model,wide_residual,gdp,
+indexer,sparse_mqa,moe,mlp}.py`, in vLLM's tree and under its license) to
+generate independent numerical fixtures. No vLLM source is vendored or linked.
+
 
 ================================================================================
 MIT License
