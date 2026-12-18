@@ -503,10 +503,12 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         \\bento pack-mistral5-stq --model <source> --out <dir> --capture <calib-dir>
         \\  [--workers N] [--resume] [--embed-codec fast6_g1] [--output-codec fast6_g1]
         \\  [--trunk-codec fast6_g1] [--vision-codec fast8]
-        \\  [--target-bpw <float>] [--w1-bonus <float>]
+        \\  [--target-bpw <float>] [--w1-bonus <float>] [--scrub-floor auto|on|off]
         \\Target averages W1 and W2 over live weights (2.00–4.00, default 2.00).
         \\W1 bonus requests the gap above W2 (0–2.5 in 0.25 steps, default 0.5).
         \\Rates snap to the PAIR1 grid. Use 0 for symmetric banks.
+        \\Scrub floor defaults on for Flash 2.40 only. At >=50% or >=25% dead
+        \\channels, require the highest or second-highest layer rate respectively.
         \\Resume checks source, capture and rates before reusing completed shards.
         \\
         ,
@@ -674,6 +676,8 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
             const target = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!(target >= 2 and target <= 4) or @round(target * 100) / 100 != target) return error.BadFlagValue;
             o.m5_rates.target_tenths = @round(target * 100) / 10;
+        } else if (stq and std.mem.eql(u8, flag, "--scrub-floor")) {
+            o.m5_rates.scrub_floor = std.meta.stringToEnum(@import("mistral5_stq_plan.zig").ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (stq and std.mem.eql(u8, flag, "--w1-bonus")) {
             const bonus = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!(bonus >= 0 and bonus <= 2.5) or @round(bonus * 4) != bonus * 4) return error.BadFlagValue;
@@ -2981,6 +2985,10 @@ test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
     const defaults = (try expectParse(&args)).m5_rates;
     try std.testing.expectEqual(20, defaults.target_tenths);
     try std.testing.expectEqual(8, defaults.w1_bonus_n);
+    const flash = args ++ [_][]const u8{ "--target-bpw", "2.4", "--scrub-floor" };
+    try std.testing.expect(!(try expectParse(&(flash ++ [_][]const u8{"off"}))).m5_rates.config(true).scrub_floor);
+    try std.testing.expect((try expectParse(&(flash ++ [_][]const u8{"on"}))).m5_rates.config(true).scrub_floor);
+    try std.testing.expectError(error.BadFlagValue, parseArgs(&(flash ++ [_][]const u8{"yes"}), null));
     const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.25", "--w1-bonus", "0.25" }))).m5_rates;
     try std.testing.expectEqual(22.5, set.target_tenths);
     try std.testing.expectEqual(4, set.w1_bonus_n);

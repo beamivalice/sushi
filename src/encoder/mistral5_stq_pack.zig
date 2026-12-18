@@ -774,6 +774,12 @@ pub fn pack(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, worker
     hash.update(hess.gramTag());
     hash.update(std.mem.asBytes(&rates.target_tenths));
     hash.update(&.{rates.w1_bonus_n});
+    const cfg = rates.config(flash);
+    // Nano without pinning retains its original split grid and resume key.
+    if (flash or cfg.scrub_floor) {
+        hash.update(cfg.rates);
+        hash.update(&.{@intFromBool(cfg.scrub_floor)});
+    }
     for ([_]Bytes{ "params.json", "consolidated.safetensors.index.json" }) |name| stamp(&hash, name, try source.statFile(io, name, .{}));
     for (src.files.keys(), src.files.values()) |name, file| stamp(&hash, name, try file.stat(io));
     stamp(&hash, "fisher-experts.json", try cap.statFile(io, "fisher-experts.json", .{}));
@@ -792,7 +798,7 @@ pub fn pack(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, worker
     defer pair.i8_aware = previous;
     pair.i8_aware = .blend;
     _ = try base.nonExperts(&w, &src, .{ .workers = workers, .embed_codec = .fast6_g1, .output_codec = .fast6_g1 }, true);
-    try allocate(a, &src, c, layers, info, rates.config(flash), w.stats.output_bytes);
+    try allocate(a, &src, c, layers, info, cfg, w.stats.output_bytes);
     const pool = try Pool.init(gpa, @min(workers, max_batch) - 1);
     defer pool.deinit();
     var prior = try readMetrics(a, io, out);
@@ -973,7 +979,7 @@ test "M5 PAIR1 Fisher normalization excludes dead padding" {
 }
 
 test "M5 PAIR1 CPU rate table covers both banks" {
-    for ([_]u8{ 24, 28, 32, 36, 40, 44, 48, 56, 64 }) |n| try t.expect(format.pair1Pair(.{ .n = n }) != null);
+    for (plan.grid) |n| try t.expect(format.pair1Pair(.{ .n = n }) != null);
 }
 
 test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" {
@@ -1006,6 +1012,7 @@ test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" 
     try t.expectEqualSlices(u32, &.{ 2, 128, 36, 28 }, try readTyped(u32, &src, a, "mtp_layers.0.experts.pair1_meta"));
     try t.expectEqualSlices(usize, &.{ 2, 4, 8, 2, 40 }, src.entries.get("layers.2.experts.g0.w1.trellis_pm").?.desc.shape);
     try t.expectEqualSlices(usize, &.{ 2, 4, 8, 2, 24 }, src.entries.get("layers.2.experts.g0.w2.trellis_pm").?.desc.shape);
+    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .scrub_floor = .on, .w1_bonus_n = 16 }));
     try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .target_tenths = 24, .w1_bonus_n = 16 }));
     try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
 }

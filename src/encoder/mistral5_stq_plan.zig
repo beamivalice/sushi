@@ -13,6 +13,17 @@ pub const Config = struct {
     w1_bonus_n: u8 = 8,
     cap: u64,
     floor_max_frac: f64 = 0.30,
+    scrub_floor: bool = false,
+
+    fn minimumIndex(self: Config, layer: []const Expert) usize {
+        if (!self.scrub_floor) return 0;
+        var live: u64 = 0;
+        for (layer) |x| live += x.alive;
+        const full = layer.len * self.hidden;
+        if (2 * live <= full) return self.rates.len - 1;
+        if (4 * live <= 3 * full) return self.rates.len - 2;
+        return 0;
+    }
 
     fn hundredths(self: Config) u64 {
         return @intFromFloat(@round(self.target_tenths * 10));
@@ -23,16 +34,21 @@ pub const Config = struct {
     }
 };
 
+pub const ScrubFloor = enum { auto, on, off };
+
 pub const Options = struct {
+    scrub_floor: ScrubFloor = .auto,
     // Fractional tenths retain e.g. 2.25 bpw. Budget arithmetic uses hundredths.
     target_tenths: f64 = 20,
     w1_bonus_n: u8 = 8,
 
     pub fn config(self: Options, flash: bool) Config {
-        var cfg = if (flash) Recipe.flash20.config() else Recipe.nano20.config();
+        const flash24 = flash and self.target_tenths == 24;
+        var cfg = if (flash24) Recipe.flash24.config() else if (flash) Recipe.flash20.config() else Recipe.nano20.config();
+        if (self.scrub_floor != .auto) cfg.scrub_floor = self.scrub_floor == .on;
         cfg.w1_bonus_n = self.w1_bonus_n;
         cfg.target_tenths = self.target_tenths;
-        if (self.target_tenths > 20) {
+        if (!flash24 and self.target_tenths > 20) {
             cfg.rates = &.{ 28, 32, 36, 40, 44, 48, 56, 64 };
             // Keep the original fixed allowance and fund the extra bits on
             // both full-width projections, even before pruning is known.
@@ -48,12 +64,14 @@ pub const Recipe = enum {
     nano35,
     nano24,
     flash20,
+    flash24,
 
     pub fn config(self: Recipe) Config {
         return switch (self) {
             .nano20 => .{ .latent = 768, .hidden = 4096, .rates = &.{ 28, 32, 40, 44 }, .target_tenths = 20, .cap = 32_000_000_000 },
             .nano35 => .{ .latent = 768, .hidden = 4096, .rates = &.{ 48, 56, 64 }, .target_tenths = 35, .cap = 48_000_000_000 },
             .nano24 => .{ .latent = 768, .hidden = 4096, .rates = &.{ 32, 36, 40, 48 }, .target_tenths = 24, .cap = 35_000_000_000 },
+            .flash24 => .{ .latent = 1536, .hidden = 7168, .rates = &.{ 32, 36, 42, 48 }, .target_tenths = 24, .cap = 120_000_000_000, .scrub_floor = true },
             .flash20 => .{ .latent = 1536, .hidden = 7168, .rates = &.{ 28, 32, 36, 40, 48 }, .target_tenths = 20, .cap = 109_000_000_000 },
         };
     }
@@ -75,7 +93,9 @@ pub const Fixed = struct {
 };
 
 pub const Expert = struct { alive: u32, fisher: f32 };
-const grid = [_]u8{ 24, 28, 32, 36, 40, 44, 48, 56, 64 };
+pub const grid = [_]u8{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64 };
+// Preserve Nano's tie breaking and existing resume shards.
+const nano_grid = [_]u8{ 24, 28, 32, 36, 40, 44, 48, 56, 64 };
 
 pub const Entry = struct {
     hidden: u32,
@@ -89,16 +109,16 @@ pub const Entry = struct {
     // Only consider pairs with the original sum. Independent clamping
     // could silently increase the bill at the W2 floor.
     pub fn split(hidden: u32, n: u8, bonus: u8) Entry {
-        return nearest(hidden, n, bonus, true);
+        return nearest(hidden, n, bonus, true, &grid);
     }
 
-    fn nearest(hidden: u32, n: u8, bonus: u8, round_up: bool) Entry {
+    fn nearest(hidden: u32, n: u8, bonus: u8, round_up: bool, allowed: []const u8) Entry {
         var best = Entry{ .hidden = hidden, .n1 = n, .n2 = n };
         var distance = bonus;
-        for (grid[1..]) |up| {
+        for (allowed[1..]) |up| {
             if (up <= n or up + 24 > 2 * n) continue;
             const down = 2 * n - up;
-            if (std.mem.indexOfScalar(u8, &grid, down) == null) continue;
+            if (std.mem.indexOfScalar(u8, allowed, down) == null) continue;
             const diff = @abs(@as(i16, up - down) - bonus);
             if (diff < distance or (round_up and diff == distance)) {
                 best.n1 = up;
@@ -227,10 +247,16 @@ const Choice = struct {
     from: u8,
     to: u8,
 
-    fn widest(entries: []const Entry, x: Choice, y: Choice) bool {
-        const a = entries[x.id].hidden;
-        const b = entries[y.id].hidden;
-        return if (a != b) a > b else better({}, x, y);
+    const WidestCtx = struct { entries: []const Entry, inputs: []const Expert };
+
+    fn widest(ctx: WidestCtx, x: Choice, y: Choice) bool {
+        const a = ctx.entries[x.id].hidden;
+        const b = ctx.entries[y.id].hidden;
+        if (a != b) return a > b;
+        const la = ctx.inputs[x.id].alive;
+        const lb = ctx.inputs[y.id].alive;
+        if (la != lb) return la > lb;
+        return better({}, x, y);
     }
 
     fn better(_: void, x: Choice, y: Choice) bool {
@@ -259,7 +285,7 @@ pub fn allocateConfig(a: Allocator, cfg: Config, inputs: []const Expert, experts
     // not round to 0.50 across the whole model.
     var excess: i64 = 0;
     for (plan.entries, inputs) |*e, x| {
-        e.* = Entry.nearest(e.hidden, e.mean(), cfg.w1_bonus_n, excess <= 0);
+        e.* = Entry.nearest(e.hidden, e.mean(), cfg.w1_bonus_n, excess <= 0, if (cfg.latent == 768) &nano_grid else &grid);
         excess += (@as(i64, e.n1) - e.n2 - cfg.w1_bonus_n) * x.alive;
     }
     try finish(cfg, &plan, inputs);
@@ -272,6 +298,7 @@ fn assign(cfg: Config, plan: Plan, inputs: []const Expert, choices: []Choice, wi
     var count: usize = 0;
     var order: [512]Choice = undefined;
     for (0..inputs.len / experts) |layer| {
+        const minimum = cfg.minimumIndex(inputs[layer * experts ..][0..experts]);
         for (order[0..experts], 0..) |*o, j| {
             const id = layer * experts + j;
             const x = inputs[id];
@@ -279,12 +306,12 @@ fn assign(cfg: Config, plan: Plan, inputs: []const Expert, choices: []Choice, wi
             o.* = .{ .id = id, .value = -density, .from = 0, .to = 0 };
         }
         if (widest_first)
-            std.mem.sortUnstable(Choice, order[0..experts], @as([]const Entry, plan.entries), Choice.widest)
+            std.mem.sortUnstable(Choice, order[0..experts], Choice.WidestCtx{ .entries = plan.entries, .inputs = inputs }, Choice.widest)
         else
             std.mem.sortUnstable(Choice, order[0..experts], {}, Choice.better);
         for (order[0..experts], 0..) |o, j| {
             const e = &plan.entries[o.id];
-            const start: usize = @intFromBool(j >= cfg.floorLimit(experts));
+            const start = @max(minimum, @as(usize, @intFromBool(j >= cfg.floorLimit(experts))));
             e.n1 = cfg.rates[start];
             e.n2 = e.n1;
             if (!budget.take(cfg, inputs[o.id], e.*, e.mean())) return false;
@@ -339,10 +366,11 @@ pub fn parse(a: Allocator, recipe: Recipe, text: []const u8, layers: []const u32
         const w1 = row.object.get("gate_up") orelse return error.RatePlanInvalid;
         const w2 = row.object.get("down") orelse return error.RatePlanInvalid;
         if (w1 != .array or w2 != .array or w1.array.items.len != experts or w2.array.items.len != experts) return error.RatePlanInvalid;
+        const minimum = cfg.minimumIndex(inputs[i * experts ..][0..experts]);
         for (w1.array.items, w2.array.items, plan.entries[i * experts ..][0..experts]) |x, y, *e| {
             e.n1 = try rate(x, grid[1..]);
             e.n2 = try rate(y, &grid);
-            if (e.n1 < e.n2 or std.mem.indexOfScalar(u8, cfg.rates, e.mean()) == null) return error.RatePlanInvalid;
+            if (e.n1 < e.n2 or std.mem.indexOfScalar(u8, cfg.rates[minimum..], e.mean()) == null) return error.RatePlanInvalid;
         }
     }
     try finish(cfg, &plan, inputs);
@@ -507,4 +535,90 @@ test "M5 PAIR1 live average and bonus are independent on the rate grid" {
     }
     try std.testing.expectEqual(Entry{ .hidden = 128, .n1 = 40, .n2 = 24 }, Entry.split(128, 32, 16));
     try std.testing.expectEqual(Entry{ .hidden = 128, .n1 = 32, .n2 = 24 }, Entry.split(128, 28, 16));
+}
+
+test "M5 PAIR1 Flash 2.4 reserves scrubbed layers before Fisher upgrades" {
+    const t = std.testing;
+    const cfg = (Options{ .target_tenths = 24 }).config(true);
+    try t.expectEqualSlices(u8, &.{ 32, 36, 42, 48 }, cfg.rates);
+    try t.expectEqual(120_000_000_000, cfg.cap);
+    for (cfg.rates, [_]u8{ 36, 40, 46, 52 }, [_]u8{ 28, 32, 38, 44 }) |n, up, down|
+        try t.expectEqual(Entry{ .hidden = 7168, .n1 = up, .n2 = down }, Entry.split(7168, n, 8));
+
+    const inputs = try t.allocator.alloc(Expert, 36 * 512);
+    defer t.allocator.free(inputs);
+    // L5, L12, L16, both inclusive boundaries, then near-full late layers.
+    const survivors = [_]u32{ 3154, 2021, 1914, 3584, 4608, 5376 };
+    for (inputs, 0..) |*x, i| {
+        const layer = i / 512;
+        x.* = if (layer < survivors.len)
+            .{ .alive = survivors[layer] - 1 + @as(u32, @intCast(i % 2)) * 2, .fisher = 0 }
+        else
+            .{ .alive = 7120, .fisher = 1 };
+    }
+    const p = try allocateConfig(t.allocator, cfg, inputs, 512, .{});
+    defer p.deinit(t.allocator);
+    var bytes: u64 = 0;
+    var live: u64 = 0;
+    var spent: u64 = 0;
+    for (p.entries, inputs, 0..) |e, x, i| {
+        if (i < 4 * 512) try t.expectEqual(48, e.mean()) else if (i < 6 * 512) try t.expectEqual(42, e.mean());
+        bytes += @as(u64, e.hidden) * 1536 * (e.n1 + e.n2) / 128 + 4 * (1536 + e.hidden);
+        live += x.alive;
+        spent += x.alive * e.mean();
+    }
+    try t.expectEqual(bytes, p.bytes);
+    try t.expect(bytes <= cfg.cap and spent <= live * 384 / 10);
+    try t.expectError(error.OverBudget, allocateConfig(t.allocator, cfg, inputs[0..512], 512, .{}));
+}
+
+test "M5 PAIR1 Flash scrub floor uses live counts before padding and survives a tight cap" {
+    const t = std.testing;
+    var cfg = (Options{ .target_tenths = 24 }).config(true);
+    const inputs = [_]Expert{
+        .{ .alive = 0, .fisher = 0 }, .{ .alive = 7168, .fisher = 0 },
+        .{ .alive = 5376, .fisher = 0 }, .{ .alive = 5377, .fisher = 0 },
+    } ++ @as([6]Expert, @splat(.{ .alive = 7168, .fisher = 1 }));
+    cfg.floor_max_frac = 0.5;
+    cfg.cap = 4 * (10 * 1536 + 128 + 7 * 7168 + 5376 + 5504) +
+        24 * ((128 + 7168) * 48 + 5376 * 32 + 5504 * 36 + 3 * 7168 * (32 + 36));
+    const p = try allocateConfig(t.allocator, cfg, &inputs, 2, .{});
+    defer p.deinit(t.allocator);
+    try t.expectEqual(48, p.entries[0].mean());
+    try t.expectEqual(48, p.entries[1].mean());
+    try t.expectEqual(32, p.entries[2].mean());
+    try t.expectEqual(cfg.cap, p.bytes);
+    cfg.cap -= 24 * 128 * 4 + 1;
+    try t.expectError(error.OverBudget, allocateConfig(t.allocator, cfg, &inputs, 2, .{}));
+}
+
+test "M5 PAIR1 Nano keeps legacy splits with no scrubbed layers" {
+    const t = std.testing;
+    const inputs: [4]Expert = @splat(.{ .alive = 4050, .fisher = 1 });
+    const cfg = (Options{ .target_tenths = 30, .scrub_floor = .on }).config(false);
+    const p = try allocateConfig(t.allocator, cfg, &inputs, inputs.len, .{});
+    defer p.deinit(t.allocator);
+    for (p.entries, 0..) |e, i| {
+        try t.expectEqual(48, e.mean());
+        try t.expectEqual(@as(u8, if (i % 2 == 0) 56 else 48), e.n1);
+    }
+}
+
+test "M5 PAIR1 widest fallback breaks equal-padded ties by descending live channels" {
+    const t = std.testing;
+    const cfg = (Options{ .target_tenths = 24 }).config(true);
+    const inputs = [_]Expert{
+        .{ .alive = 2525, .fisher = 1 }, .{ .alive = 2525, .fisher = 1 },
+        .{ .alive = 2525, .fisher = 1 }, .{ .alive = 2525, .fisher = 1 },
+        .{ .alive = 7041, .fisher = 1 }, .{ .alive = 7168, .fisher = 1 },
+        .{ .alive = 7168, .fisher = 1 }, .{ .alive = 7168, .fisher = 1 },
+    };
+    const p = try allocateConfig(t.allocator, cfg, &inputs, 4, .{});
+    defer p.deinit(t.allocator);
+    for (p.entries[0..4]) |e| try t.expectEqual(48, e.mean());
+    var floored_full: usize = 0;
+    for (p.entries[4..8], inputs[4..8]) |e, x| {
+        if (e.mean() == 32 and x.alive == 7168) floored_full += 1;
+    }
+    try t.expectEqual(1, floored_full);
 }

@@ -609,8 +609,12 @@ MXFP4 streaming discovery even when a streaming budget is set. The
 squared-ReLU tanh clamp is 16 and the router selects at most 16 experts.
 Each row of `experts.pair1_meta` (U32, G × 4) gives the expert count, padded hidden
 width, W1 rate and W2 rate. A legacy G × 3 row uses its last value for
-both projections. Each rate is one of 24, 28, 32, 36, 40, 44, 48, 56 or 64
-in sixteenths of a bit per weight.
+both projections. Each rate is an even integer from 24 through 64 in
+sixteenths of a bit per weight (1.5 to 4.0 bpw in 0.125 steps).
+Flash banks can exceed 2 GiB per projection. Resident prefixes store
+offsets in 32-bit words, with the low five bits encoding words per tile
+minus one. The tag stores the first expert (9 bits), height in units of
+128 (6 bits) and hidden sign offset in units of 128 (17 bits).
 
 For a group of C experts, hidden width H and latent width L,
 `experts.g{i}.w1.trellis_pm` is U16 [C,H/32,L/16,2,rate_n1] and

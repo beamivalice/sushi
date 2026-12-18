@@ -810,3 +810,19 @@ test "mistral5 PAIR1 bypasses MXFP4 streaming discovery with and without a budge
     config.mistral5.?.pack.?.expert_format = .mxfp4;
     try testing.expect(config.supportsExpertStreaming() and config.expertStreamingRequired());
 }
+
+test "mistral5 PAIR1 group plan validates both matrices and rejects invalid metadata" {
+    try schema.testPair1GroupPlan();
+}
+
+test "M5 PAIR1 shared windows recover adjacent and NAX pairs across tile wrap" {
+    try @import("mistral5_pair1_moe.zig").testPairWindows();
+}
+
+test "M5 PAIR1 lane funnels match the canonical tile across all supported rates" {
+    try @import("mistral5_pair1_moe.zig").testPairDecode();
+}
+
+test "mistral5 calibration separates Flash trunk and MTP Fisher rows" {
+    try @import("mistral5_calib_capture.zig").testFlashCapture();
+}
