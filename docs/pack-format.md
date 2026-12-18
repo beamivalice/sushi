@@ -622,6 +622,15 @@ candidates with F32 logits. With MTP enabled, the resident bill includes
 one sign bit per weight and one F16 mean per vocabulary row, rounded
 separately to the pool size classes. Verification uses the full head.
 
+For a 262144-row FAST6-G1 or FAST8 head, lazy greedy decode can reduce
+FP32 scores directly to a token ID when MTP is disabled. Suppressed scores
+and NaNs count as negative infinity. Ties go to the lowest token ID.
+MTP keeps full logits even during temporary plain decoding.
+
+Resident NAX scheduling has a 128-row ceiling. Plain decode joins up to
+64 slots in one forward. Grouped MTP shares a 32-row verification budget
+across seeds and drafts, so at most 16 slots can draft together.
+
 Only temporary STQ packs with `hybrid_probe = true` may mix PAIR1 and
 MXFP4 banks. Each missing PAIR1 layer needs a complete ragged bank with
 `expert_h` and its original router rows. The probe links whole expert shards

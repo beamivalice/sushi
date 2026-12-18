@@ -13,7 +13,14 @@ const load_mod = @import("mistral5_load.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
-const Mode = enum { last, all, hidden };
+const Mode = enum { last, all, hidden, greedy };
+
+fn headMode(ctx: *const trunk.ForwardCtx, enabled: bool, masked: bool) Mode {
+    if (ctx.skip_lm_head) return .hidden;
+    // Only the lazy sampler accepts a pre-picked [1,1,1] token.
+    if (enabled and ctx.lazy_logits and ctx.argmax_only and !ctx.want_logprobs and (!masked or ctx.allow_suppress)) return .greedy;
+    return .last;
+}
 
 const verify_max = @max(12, mtp.max_rows);
 const prime_tail_max = 512;
@@ -196,8 +203,8 @@ pub fn of(xfm: *const trunk.Trunk) !*Model {
     return xfm.arch_state.mistral5.model orelse error.Mistral5ModelMissing;
 }
 
-pub const max_batch = 16;
-pub const max_group_rows: usize = 32;
+pub const max_batch = 64;
+pub const max_group_rows: usize = max_batch;
 pub const GroupSpec = struct { req: *Request, ids: []const u32 };
 
 pub const Mistral5Model = Model;
@@ -211,6 +218,7 @@ pub const Model = struct {
     mtp_enabled: bool,
     plain_keep_hidden: bool = true,
     own: Request,
+    greedy_head: bool = true,
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         var c = cfg.mistral5 orelse return error.Mistral5ConfigMissing;
@@ -252,6 +260,7 @@ pub const Model = struct {
             .weights = bound,
             .stream = expert_stream,
             .s = s,
+            .greedy_head = if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| @import("../io_util.zig").diagEnvValueOn(v) else true,
             .mtp_enabled = c.mtp != null,
             .own = .{
                 .spec = state.Spec.fromConfig(&c),
@@ -281,6 +290,10 @@ pub const Model = struct {
         for (ids) |id| if (id >= self.config.vocab_size) return error.InvalidMistral5Input;
         const idx = try api.newData(ids.ptr, &.{@intCast(ids.len)}, .uint32);
         defer api.free(idx);
+        return self.embedIndices(idx);
+    }
+
+    fn embedIndices(self: *Model, idx: Arr) !Arr {
         const e = self.weights.tok_embeddings;
         if (e.mode == .fast6_g1) return @import("../fast6_dense.zig").gatherDequantRows(self.s, idx, e.weight, e.scales);
         if (e.mode == .fast8) return @import("../fast8_dense.zig").gatherDequantRows(self.s, e.weight, e.scales, idx);
@@ -428,28 +441,52 @@ pub const Model = struct {
     }
 
     pub fn forward(self: *Model, r: *Request, ids: []const u32, vision: ?media.VisionRows, mode: Mode) !Arr {
-        return self.forwardChunk(r, ids, vision, mode, 0);
+        return self.forwardChunk(r, ids, vision, mode, 0, null);
     }
 
-    fn forwardChunk(self: *Model, r: *Request, ids: []const u32, vision: ?media.VisionRows, mode: Mode, rest: usize) !Arr {
+    fn greedyEnabled(self: *const Model) bool {
+        const mode = self.weights.output.mode;
+        // MTP can enter the lazy plain pipeline between verify rounds. Keep
+        // its handover on the full-logit path, including the embedding read.
+        return !self.mtp_enabled and self.greedy_head and self.config.vocab_size == 262144 and (mode == .fast6_g1 or mode == .fast8);
+    }
+
+    fn reserveForward(self: *Model, r: *Request, n: usize) !void {
         if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
-        try r.reserve(r.cache.pos + ids.len);
+        try r.reserve(r.cache.pos + n);
+    }
+
+    fn forwardChunk(self: *Model, r: *Request, ids: []const u32, vision: ?media.VisionRows, mode: Mode, rest: usize, suppress: ?Arr) !Arr {
+        try self.reserveForward(r, ids.len);
         const text_emb = try self.embed(ids);
         defer api.free(text_emb);
         const emb = if (vision) |v| try media.scatter(self.allocator, text_emb, ids, v) else try api.retain(text_emb);
         defer api.free(emb);
+        return self.forwardEmbedded(r, emb, ids.len, mode, rest, suppress);
+    }
+
+    fn forwardEmbedded(self: *Model, r: *Request, emb: Arr, n: usize, mode: Mode, rest: usize, suppress: ?Arr) !Arr {
         errdefer if (r.verify == null) r.reset();
         if (r.verify) |*v| {
-            if (v.recorded or ids.len != v.n) return error.SpecDecodeUnsupported;
+            if (v.recorded or n != v.n) return error.SpecDecodeUnsupported;
         }
         const h = try fwd.forward(self, r, emb);
         defer api.free(h);
-        try self.updateHistory(r, emb, h, ids.len, rest, mtp.prime);
-        try r.cache.advance(ids.len);
-        const take = if (mode == .all) ids.len else 1;
-        const selected = try rows(h, ids.len - take, ids.len);
+        try self.updateHistory(r, emb, h, n, rest, mtp.prime);
+        try r.cache.advance(n);
+        const take = if (mode == .all) n else 1;
+        const selected = try rows(h, n - take, n);
         defer api.free(selected);
         if (mode == .hidden) return api.copyOwned(selected);
+        const o = self.weights.output;
+        if (mode == .greedy and r.verify == null and self.greedyEnabled()) {
+            const pick = if (o.mode == .fast6_g1)
+                try @import("../fast6_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress)
+            else
+                try @import("../fast8_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress);
+            defer api.free(pick);
+            return api.reshape(pick, &.{ 1, 1, 1 });
+        }
         const logits = try self.lmHead(selected);
         defer api.free(logits);
         return api.reshape(logits, &.{ 1, @intCast(take), @intCast(self.config.vocab_size) });
@@ -497,16 +534,29 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     const flat = try api.astype(ids, .uint32);
     defer api.free(flat);
-    const tokens = try api.hostResult(u32, flat, m.config.vocab_size);
+    const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);
     if (ctx.cache.end_tokens > 0) try r.reserve(@min(r.limit, ctx.cache.end_tokens));
     const vision: ?media.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{
-        .kind = if (tokens.len > 1) .prefill else .decode,
+        .kind = if (shape[1] > 1) .prefill else .decode,
         .active_slots = 1,
-        .total_rows = @intCast(@min(tokens.len, std.math.maxInt(u16))),
+        .total_rows = @intCast(@min(shape[1], std.math.maxInt(u16))),
     });
     defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-    const out = try m.forwardChunk(r, tokens, vision, if (ctx.skip_lm_head) .hidden else .last, primeRest(ctx));
+    // A lazy sample is already a vocabulary index. Keep the gather dependent
+    // on its device buffer so the next forward need not wait for a host read.
+    if (mode == .greedy and ctx.lazy_ids and shape[1] == 1 and vision == null) {
+        try m.reserveForward(r, 1);
+        const idx = try api.reshape(flat, &.{1});
+        defer api.free(idx);
+        const emb = try m.embedIndices(idx);
+        defer api.free(emb);
+        const out = try m.forwardEmbedded(r, emb, 1, mode, primeRest(ctx), xfm.suppress_mask);
+        ctx.cache.step = r.cache.pos;
+        return out;
+    }
+    const tokens = try api.hostResult(u32, flat, m.config.vocab_size);
+    const out = try m.forwardChunk(r, tokens, vision, mode, primeRest(ctx), xfm.suppress_mask);
     ctx.cache.step = r.cache.pos;
     if (vision != null) {
         ctx.vision_splice_offset += std.mem.count(u32, tokens, &.{vision_mod.image_id});
@@ -1081,4 +1131,41 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
         try std.testing.expect(mixed[i].verify == null);
         if (i == 1) try std.testing.expectEqual(gen.completion_tokens, gen.sampling.draw);
     }
+}
+
+test "mistral5 greedy head CPU gate" {
+    var m: Model = undefined;
+    var cfg: config.Config = undefined;
+    cfg.vocab_size = 262144;
+    m.config = cfg;
+    m.greedy_head = true;
+    inline for (.{ .fast6_g1, .fast8 }) |mode| {
+        var weights: schema.ModelWeights = undefined;
+        weights.output = .{ .weight = api.none, .mode = mode };
+        m.weights = weights;
+        m.mtp_enabled = false;
+        try std.testing.expect(m.greedyEnabled());
+        m.mtp_enabled = true;
+        try std.testing.expect(!m.greedyEnabled());
+    }
+
+    var ctx: trunk.ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    try std.testing.expectEqual(Mode.last, headMode(&ctx, true, false));
+    ctx.argmax_only = true;
+    try std.testing.expectEqual(Mode.last, headMode(&ctx, true, false));
+    ctx.lazy_logits = true;
+    try std.testing.expectEqual(Mode.greedy, headMode(&ctx, true, false));
+    try std.testing.expectEqual(Mode.last, headMode(&ctx, false, false));
+    try std.testing.expectEqual(Mode.greedy, headMode(&ctx, true, true));
+    ctx.allow_suppress = false;
+    try std.testing.expectEqual(Mode.last, headMode(&ctx, true, true));
+    ctx.want_logprobs = true;
+    try std.testing.expectEqual(Mode.last, headMode(&ctx, true, false));
+    ctx.skip_lm_head = true;
+    try std.testing.expectEqual(Mode.hidden, headMode(&ctx, true, false));
+}
+
+test "mistral5 greedy head CPU plain batch capacity" {
+    try std.testing.expectEqual(64, max_batch);
+    try std.testing.expect(max_group_rows >= max_batch);
 }

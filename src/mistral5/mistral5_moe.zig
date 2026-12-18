@@ -22,17 +22,19 @@ pub const RouteOpts = struct {
 
 const lossless = @import("mistral5_lossless_kernels.zig");
 
+// Share each gate vector across a full verify block. Unroll to keep FP32 sums in registers.
 pub const gate_source =
     \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
-    \\uint e=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y*4;
-    \\uint n=min(4u,uint(shortcut_shape[0])-t), E=gate_shape[0], K=gate_shape[1];
+    \\uint e=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y*8;
+    \\uint n=min(8u,uint(shortcut_shape[0])-t), E=gate_shape[0], K=gate_shape[1];
     \\uint tid=sg*32+lane;
-    \\float a[4]={};
+    \\float a[8]={};
     \\if(!(K&7)) {
     \\    for(uint k=tid*8;k<K;k+=1024) {
     \\        uint4 w=*reinterpret_cast<const device uint4*>(gate+e*K+k);
     \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        for(uint r=0;r<4;r++) if(r<n) {
+    \\        #pragma unroll
+    \\        for(uint r=0;r<8;r++) if(r<n) {
     \\            uint4 x=*reinterpret_cast<const device uint4*>(shortcut+(t+r)*K+k);
     \\            a[r]+=dot(float4(as_type<bfloat4>(x.xy)),lo)+dot(float4(as_type<bfloat4>(x.zw)),hi);
     \\        }
@@ -40,12 +42,14 @@ pub const gate_source =
     \\} else {
     \\    for(uint k=tid*4;k<K;k+=512) {
     \\        float4 w=float4(*reinterpret_cast<const device bfloat4*>(gate+e*K+k));
-    \\        for(uint r=0;r<4;r++) if(r<n)
+    \\        #pragma unroll
+    \\        for(uint r=0;r<8;r++) if(r<n)
     \\            a[r]+=dot(float4(*reinterpret_cast<const device bfloat4*>(shortcut+(t+r)*K+k)),w);
     \\    }
     \\}
-    \\threadgroup float red[4][4];
-    \\for(uint r=0;r<4;r++) {
+    \\threadgroup float red[8][4];
+    \\#pragma unroll
+    \\for(uint r=0;r<8;r++) if(r<n) {
     \\    float v=simd_sum(a[r]);
     \\    if(!lane) red[r][sg]=v;
     \\}
@@ -312,7 +316,7 @@ const gate_mma_min_rows: c_int = 64;
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
     const cols: c_int = if (t >= gate_mma_min_rows) 32 else 1;
-    const rows: c_int = if (t >= gate_mma_min_rows) 16 else 4;
+    const rows: c_int = if (t >= gate_mma_min_rows) 16 else 8;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * 128, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ 128, 1, 1 } };
 }
 
@@ -568,10 +572,11 @@ test "mistral5 SIMD MXFP4 verify preserves nibble order block scales and tail" {
 }
 
 test "mistral5 gate tiles cover partial expert and token groups" {
+    for (1..9) |t| try std.testing.expectEqual(1, gateConfig(512, @intCast(t)).grid[1]);
     const decode = gateConfig(511, 63);
     try std.testing.expectEqual(128, decode.group[0]);
     try std.testing.expectEqual(511 * 128, decode.grid[0]);
-    try std.testing.expectEqual(16, decode.grid[1]);
+    try std.testing.expectEqual(8, decode.grid[1]);
     try std.testing.expectEqual(256, gateConfig(33, 64).grid[0]);
     const prefill = gateConfig(33, 65);
     try std.testing.expectEqual(128, prefill.group[0]);
