@@ -276,29 +276,37 @@ const nax_header = decoder_header ++ "\n" ++
     \\}
 ;
 
-// Each SIMD group computes two 16x16 MPP tiles. Each K=32 dot is bounded by
+// Each SIMD group computes one 16x32 MPP tile. Each K=32 dot is bounded by
 // 32*127*12 = 48768, exact in i32 and f32. Adjacent blocks have independent
 // activation scales, so combining their integer sums would lose precision.
 pub const nax_source =
-    \\uint win=threadgroup_position_in_grid.y*3, live=windows[win+2];
+    \\uint win=threadgroup_position_in_grid.y*3, live=simd_broadcast_first(windows[win+2]);
     \\if(!live) return;
-    \\uint start=windows[win+1], e=windows[win];
-    \\uint N=FUSE_ACT?expert_h[e]:uint(L), K=FUSE_ACT?uint(L):expert_h[e], blocks=K/32;
+    \\uint start=simd_broadcast_first(windows[win+1]), e=simd_broadcast_first(windows[win]);
+    \\uint width=simd_broadcast_first(expert_h[e]);
+    \\uint N=FUSE_ACT?width:uint(L), K=FUSE_ACT?uint(L):width, blocks=K/32;
     \\uint stride=FUSE_ACT?K:uint(PITCH);
     \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
     \\uint ox=((lane&1)+((lane>>2)&2))*4, oy=((lane>>1)&3)+((lane>>2)&4);
     \\uint tile=threadgroup_position_in_grid.x*64, col=(sg&1)*32+ox;
     \\uint m=(sg>>1)*16, row=m+oy;
-    \\uint r0=start+min(row,live-1), r1=start+min(row+8,live-1);
-    \\uint a0=FUSE_ACT?slots[r0]/uint(TOPK):r0, a1=FUSE_ACT?slots[r1]/uint(TOPK):r1;
     \\if(tile>=N) return;
-    \\size_t bank=size_t(offs16[e])*16;
-    \\alignas(8) threadgroup uint2 bT_tg[2][8][2][16];
-    \\alignas(4) threadgroup uchar exps[2][64];
-    \\constexpr auto desc=matmul2d_descriptor(16,16,32,false,true,false,matmul2d_descriptor::mode::multiply);
+    \\// Gather the sixteen source rows once per SIMD group.
+    \\uint route=start+min(m+(lane&15),live-1);
+    \\if(FUSE_ACT) route=slots[route]/uint(TOPK);
+    \\uint a0=simd_shuffle(route,oy), a1=simd_shuffle(route,oy+8);
+    \\const device uchar *bank=w+size_t(simd_broadcast_first(offs16[e]))*16;
+    \\alignas(8) threadgroup uint2 bT_tg[2][2][8][2][16];
+    \\alignas(4) threadgroup uchar exps[2][2][64];
+    \\constexpr auto desc=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply);
     \\matmul2d<desc,execution_simdgroup> op;
     \\float4 acc[4]={};
     \\M5Meta meta=M5_META;
+    \\const device uchar *scales=(meta.mode?codes:raw)+simd_broadcast_first(meta.base);
+    \\meta.base=0;
+    \\meta.roff=simd_broadcast_first(meta.roff);
+    \\meta.lo=simd_broadcast_first(meta.lo);
+    \\meta.hi=simd_broadcast_first(meta.hi);
     \\uint scale_row=tile+(sg&1)*32+lane;
     \\uint padding=meta.mode==2?scale_row*((4-blocks%4)%4):0;
     \\uint origin=sg<4 && blocks && meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
@@ -308,22 +316,22 @@ pub const nax_source =
     \\for(uint k=0;k<blocks;k+=2){
     \\    // Adjacent lanes load the same eight bytes of successive blocks.
     \\    uint block=k+(lane&1);
-    \\    size_t p=bank+size_t(wr)*(K/2)+block*16+(lane&8);
-    \\    uint2 pair=wr<N && block<blocks?*(const device uint2*)(w+p):uint2(0);
+    \\    uint buf=(k>>1)&1;
+    \\    size_t p=size_t(wr)*(K/2)+block*16+(lane&8);
+    \\    uint2 pair=wr<N && block<blocks?*(const device uint2*)(bank+p):uint2(0);
     \\    // Exchange the inner words to keep both threadgroup stores contiguous.
     \\    uint other=simd_shuffle_xor((lane&1)?pair.x:pair.y,1);
     \\    uint2 words=(lane&1)?uint2(other,pair.y):uint2(pair.x,other);
-    \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    #pragma clang loop unroll(full)
     \\    for(uint h=0;h<2;h++){
     \\        uint word=words[h];
-    \\        bT_tg[h][part][sg&1][dst]=uint2(unpack4(ushort(word)),unpack4(ushort(word>>16)));
+    \\        bT_tg[buf][h][part][sg&1][dst]=uint2(unpack4(ushort(word)),unpack4(ushort(word>>16)));
     \\    }
     \\    if(sg<4 && scale_row<N && k+(sg>>1)<blocks)
-    \\        exps[sg>>1][(sg&1)*32+lane]=M5_SCALE(scale_row,k+(sg>>1));
+    \\        exps[buf][sg>>1][(sg&1)*32+lane]=m5_decode_ue8m0_scale_hoisted(
+    \\            meta,scale_row*blocks+k+(sg>>1),padding,origin,scales,scales,esc_idx,esc_val);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(m>=live || tile+(sg&1)*32>=N) continue;
-    \\    #pragma clang loop unroll(full)
     \\    for(uint t=0;t<2;t++){
     \\        if(k+t>=blocks) break;
     \\        auto left=op.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
@@ -335,19 +343,16 @@ pub const nax_source =
     \\        ap[0]=*(const device uint*)x0; ap[1]=*(const device uint*)x1;
     \\        ap[2]=*(const device uint*)(x0+16); ap[3]=*(const device uint*)(x1+16);
     \\        float s0=0.5f*xs[size_t(a0)*(stride/32)+k+t], s1=0.5f*xs[size_t(a1)*(stride/32)+k+t];
-    \\        #pragma clang loop unroll(disable)
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint h=0;h<8;h++) bp[h]=bT_tg[buf][t][(h&4)+(sg&1)*2+((h>>1)&1)][h&1][lane>>1][lane&1];
+    \\        op.run(left,right,c);
+    \\        #pragma clang loop unroll(full)
     \\        for(uint j=0;j<2;j++){
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint h=0;h<4;h++) bp[h]=bT_tg[t][(h>>1)*4+(sg&1)*2+j][h&1][lane>>1][lane&1];
-    \\            op.run(left,right,c);
-    \\            float4 sw=weight_scale(*(threadgroup uchar4*)(exps[t]+col+16*j));
+    \\            float4 sw=weight_scale(*(threadgroup uchar4*)(exps[buf][t]+col+16*j));
     \\            #pragma clang loop unroll(full)
     \\            for(uint i=0;i<4;i++){
-    \\                // Rotate twice per K block to keep both tiles in registers.
-    \\                float u=fma(float(c[i]),s0*sw[i],acc[0][i]);
-    \\                float v=fma(float(c[4+i]),s1*sw[i],acc[1][i]);
-    \\                acc[0][i]=acc[2][i]; acc[1][i]=acc[3][i];
-    \\                acc[2][i]=u; acc[3][i]=v;
+    \\                acc[2*j][i]=fma(float(c[8*j+i]),s0*sw[i],acc[2*j][i]);
+    \\                acc[2*j+1][i]=fma(float(c[8*j+4+i]),s1*sw[i],acc[2*j+1][i]);
     \\            }
     \\        }
     \\    }

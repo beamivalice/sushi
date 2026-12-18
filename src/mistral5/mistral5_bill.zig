@@ -45,6 +45,19 @@ pub fn gdpStateBytes(c: *const Config) u64 {
     return (recurrent +| history) *| @sizeOf(f32) *| c.num_gdp_blocks;
 }
 
+/// Replay verify keeps one post-state, `(rows + 1)` conv histories, and `rows` compact inputs.
+pub fn gdpVerifyBytes(c: *const Config, rows: u64) u64 {
+    const g = c.gdp;
+    const qk = @as(u64, g.n_qk_heads) * g.qk_head_dim;
+    const v = @as(u64, g.n_v_heads) * g.v_head_dim;
+    const recurrent = v *| g.qk_head_dim;
+    const channels = qk +| @as(u64, g.num_householder) *| (qk +| v);
+    const history = channels *| (g.conv_kernel_size -| 1);
+    const gates = @as(u64, g.n_v_heads) *| (1 +| g.num_householder);
+    const f32_elems = recurrent +| (rows +| 1) *| history +| rows *| channels;
+    return (f32_elems *| @sizeOf(f32) +| rows *| gates *| @sizeOf(u16)) *| c.num_gdp_blocks;
+}
+
 pub fn stateBytesPerToken(c: *const Config, _: u64) u64 {
     return kvBytesPerToken(c);
 }
@@ -77,7 +90,7 @@ pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u
     const rows: u64 = if (active) max_verify_rows else 1;
     const rate = stateBytesPerToken(c, kv_bits) +| if (active) drafterBytesPerToken(c) else 0;
     const hidden = @as(u64, c.dim) *| @sizeOf(f32);
-    const rollback = if (active) (rows + 1) *| gdpStateBytes(c) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
+    const rollback = if (active) gdpVerifyBytes(c, rows) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
     return .{
         .per_token = rate,
         .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback,
@@ -191,7 +204,7 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     try std.testing.expectEqual(6436, spec.per_token);
     try std.testing.expectEqual(spec.fixed + 4096 + 7 * 6436, spec.at(7));
     const hidden = @as(u64, c.dim) * @sizeOf(f32);
-    const rollback = (max_verify_rows + 1) * gdpStateBytes(&c) + (max_verify_rows - 1) * spec.per_token + (max_verify_rows + 1) * hidden;
+    const rollback = gdpVerifyBytes(&c, max_verify_rows) + (max_verify_rows - 1) * spec.per_token + (max_verify_rows + 1) * hidden;
     try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback, spec.fixed);
     c.mtp = null;
     try std.testing.expectEqualDeep(base, ledgerTermsForWithMtp(&c, 8, 32, 0, true));
@@ -212,5 +225,19 @@ test "mistral5 joined decode bills each request for its own maximum width" {
             try std.testing.expectEqualDeep(one, ledgerTerms(&config, 8, 1).?);
             try std.testing.expectEqual(one.at(20), requestBill(&config, 19, 1, 8, 1, .{}).?);
         }
+    }
+}
+
+test "mistral5 replay storage charges one post-state and compact per-row buffers" {
+    inline for (.{ fixtures.config, fixtures.flash_config }, .{ 24, 40 }, .{ 32, 40 }) |json, heads, layers| {
+        var c = try Config.parseParamsJson(std.testing.allocator, json);
+        defer c.deinit(std.testing.allocator);
+        for ([_]u64{ 1, max_verify_rows }) |rows| {
+            const post = heads * 64 * 128 * @sizeOf(f32);
+            const histories = (rows + 1) * 3 * heads * 704 * @sizeOf(f32);
+            const inputs = rows * heads * (704 * @sizeOf(f32) + 4 * @sizeOf(u16));
+            try std.testing.expectEqual(layers * (post + histories + inputs), gdpVerifyBytes(&c, rows));
+        }
+        try std.testing.expectEqual(std.math.maxInt(u64), gdpVerifyBytes(&c, std.math.maxInt(u64)));
     }
 }

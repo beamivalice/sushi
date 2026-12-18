@@ -159,8 +159,22 @@ pub fn rowCpu(state: *[heads][dv][dk]f32, history: *[3][channels]f32, x: *const 
     rowCpuFor(heads, state, history, x, gates, conv, a, bias, weight, opts, out);
 }
 
-// Each SIMD group owns 128 contiguous channels, exactly one Q/K vector or two V vectors.
-pub const conv_source = conv_init ++ "\nfor (int t=0; t<q_shape[0]; ++t) {\n" ++ conv_row;
+fn convTiles(rows: c_int) c_int {
+    return if (rows < 64) 1 else 1 + @divTrunc(rows - 1, 32);
+}
+
+pub const conv_source =
+    \\const size_t t0 = size_t(threadgroup_position_in_grid.y)*32;
+    \\const size_t total = size_t(q_shape[0]);
+    \\const size_t count = threadgroups_per_grid.y == 1 ? total : min(size_t(32),total-t0);
+    ++ "\n" ++ conv_init ++ "\nfor (int t=0; size_t(t)<count; ++t) {\n" ++ conv_row ++ "\n" ++
+    // Tile zero owns in-place history so the final tile cannot overwrite its inputs.
+    \\if (t0 != 0) return;
+    \\if (count < total)
+    \\  for (uint r=0; r<3; ++r)
+    \\    p[r] = float4(*reinterpret_cast<const device bfloat4*>(src+(total-3+r)*src_stride+src_col));
+    ++ "\n" ++ conv_store;
+// Each SIMD group owns one Q/K vector or two V vectors.
 const conv_init =
     \\const uint c = thread_position_in_grid.x * 4;
     \\const uint q_dim = uint(HEADS) * 128u;
@@ -173,14 +187,16 @@ const conv_init =
     \\const size_t src_col = PACKED || c < q_dim ? c : (c < qk_dim ? c - q_dim : c - qk_dim);
     \\device float4* history = reinterpret_cast<device float4*>(hist);
     \\float4 p[3], w[4];
-    \\for (uint r=0; r<3; ++r) p[r] = COLD ? float4(0.f) : history[(r*ch+c)/4];
+    \\for (uint r=0; r<3; ++r) p[r] = t0 != 0
+    \\  ? float4(*reinterpret_cast<const device bfloat4*>(src+(t0-3+r)*src_stride+src_col))
+    \\  : COLD ? float4(0.f) : history[(r*ch+c)/4];
     \\for (uint j=0; j<4; ++j) {
     \\  float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[c+j]);
     \\  for (uint r=0; r<4; ++r) w[r][j] = taps[r];
     \\}
 ;
 const conv_row =
-    \\  const size_t row_in = size_t(t)*src_stride + src_col;
+    \\  const size_t row_in = (t0+t)*src_stride + src_col;
     \\  float4 x = float4(*reinterpret_cast<const device bfloat4*>(src+row_in));
     \\  float4 y = fma(x,w[3],fma(p[2],w[2],fma(p[1],w[1],p[0]*w[0])));
     \\  p[0]=p[1]; p[1]=p[2]; p[2]=x;
@@ -189,9 +205,11 @@ const conv_row =
     \\    float scale = c<q_dim ? 0.08838834764831845f : 1.f;
     \\    y *= scale * metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
     \\  }
-    \\  const size_t row_out = size_t(t)*ch + c;
+    \\  const size_t row_out = (t0+t)*ch + c;
     \\  *reinterpret_cast<device float4*>(z+row_out)=y;
     \\}
+;
+const conv_store =
     \\for (uint r=0; r<3; ++r)
     \\  history[(r*ch+c)/4]=p[r];
 ;
@@ -240,9 +258,12 @@ pub const gate_source =
     \\const size_t row = thread_position_in_grid.y;
     \\const size_t i = row*size_t(HEADS)*32u+c;
     \\const size_t off = PACKED ? (row*386u+352u)*size_t(HEADS)+c : i;
+    \\float2 y = reinterpret_cast<const device float2*>(result)[i];
+    ++ "\n" ++ gate_body;
+
+const gate_body =
     \\float2 g = float2(reinterpret_cast<const device bfloat2*>(wo_gate)[off]);
     \\g *= 1.f/(1.f+metal::precise::exp(-g));
-    \\float2 y = reinterpret_cast<const device float2*>(result)[i];
     \\if (!BEFORE) y *= g;
     \\y *= metal::precise::rsqrt(simd_sum(dot(y,y))/64.f + as_type<float>(EPS));
     \\y *= float2(reinterpret_cast<const device bfloat2*>(weight)[c]);
@@ -290,18 +311,17 @@ const serial_specs = [_]custom.KernelSpec{
         .{ .name = "result", .ty = .{ .fixed = .float32 } },  .{ .name = "wo_gate", .ty = .{ .fixed = .bfloat16 } },
         .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },
     }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } } },
-    // Eight SIMD groups share one head's normalized Q, three K and three V vectors.
-    // Only the first tile writes the next history. All tiles read the same old rows.
+    // One group owns a complete head for the gate's 32-lane float2 reduction.
     .{
         .name = "sushi_m5_gdp_step1",
-        .inputs = &.{ mlp.input("packed_in", .bfloat16), mlp.input("filter", .bfloat16), mlp.input("hist", .float32), mlp.input("alog", .float32), mlp.input("bias", .float32) },
-        .outputs = &.{ mlp.output("state", .float32), mlp.output("result", .float32), mlp.output("next_hist", .float32) },
-        .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int } },
+        .inputs = &.{ mlp.input("packed_in", .bfloat16), mlp.input("filter", .bfloat16), mlp.input("hist", .float32), mlp.input("alog", .float32), mlp.input("bias", .float32), mlp.input("weight", .bfloat16) },
+        .outputs = &.{ mlp.output("state", .float32), mlp.output("out", .bfloat16), mlp.output("next_hist", .float32) },
+        .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int } },
         .source =
         \\const uint tid = thread_position_in_threadgroup.x;
         \\const uint lane = tid%32, sg = tid/32;
-        \\const uint tg = threadgroup_position_in_grid.x;
-        \\const uint head = tg/8, row = (tg%8)*8+sg;
+        \\const uint head = threadgroup_position_in_grid.x;
+        \\threadgroup float2 values[32];
         \\const uint H = uint(HEADS), stride = H*176;
         \\threadgroup float4 vec[176];
         \\if (tid < 176) {
@@ -311,10 +331,8 @@ const serial_specs = [_]custom.KernelSpec{
         \\  float4 b = COLD ? float4(0) : old[c+stride];
         \\  float4 d = COLD ? float4(0) : old[c+2*stride];
         \\  float4 x = float4(reinterpret_cast<const device bfloat4*>(packed_in)[c]);
-        \\  if (tg%8==0) {
-        \\    device float4* dst = reinterpret_cast<device float4*>(next_hist);
-        \\    dst[c]=b; dst[c+stride]=d; dst[c+2*stride]=x;
-        \\  }
+        \\  device float4* dst = reinterpret_cast<device float4*>(next_hist);
+        \\  dst[c]=b; dst[c+stride]=d; dst[c+2*stride]=x;
         \\  float4 w[4];
         \\  for (uint j=0;j<4;++j) {
         \\    float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[4*c+j]);
@@ -325,31 +343,44 @@ const serial_specs = [_]custom.KernelSpec{
         \\  if (tid<128) y *= (tid<32 ? 0.08838834764831845f : 1.f)*metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
         \\  vec[tid]=y;
         \\}
-        \\const uint i = head*64+row;
-        \\device float4* state4 = reinterpret_cast<device float4*>(state);
-        \\float4 s = COLD ? float4(0.f) : state4[i*32+lane];
         \\float x = float(packed_in[768*H+head])+bias[head];
         \\float g = -metal::precise::exp(alog[head])*(x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
         \\if (BOUNDED) g = max(g,as_type<float>(LOWER));
-        \\s *= metal::precise::exp(g);
+        \\const float dec = metal::precise::exp(g);
+        \\device float4* state4 = reinterpret_cast<device float4*>(state);
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\#pragma clang loop unroll(full)
-        \\for (uint h=0;h<3;++h) {
-        \\  float4 key = vec[32*(h+1)+lane];
-        \\  float v = vec[128+16*h+row/4][row%4];
-        \\  float b = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+h])));
-        \\  float delta = (v-simd_sum(dot(s,key)))*b;
-        \\  s = fma(key,float4(delta),s);
+        \\for (uint idx=sg; idx<32; idx+=threads_per_threadgroup.x/32) {
+        \\  float2 pair;
+        \\  #pragma clang loop unroll(full)
+        \\  for (uint j=0; j<2; ++j) {
+        \\    const uint row = 2*idx+j, i = head*64+row;
+        \\    float4 s = COLD ? float4(0.f) : state4[i*32+lane];
+        \\    s *= dec;
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint h=0;h<3;++h) {
+        \\      float4 key = vec[32*(h+1)+lane];
+        \\      float v = vec[128+16*h+row/4][row%4];
+        \\      float b = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+h])));
+        \\      float delta = (v-simd_sum(dot(s,key)))*b;
+        \\      s = fma(key,float4(delta),s);
+        \\    }
+        \\    state4[i*32+lane]=s;
+        \\    pair[j] = simd_sum(dot(s,vec[lane]));
+        \\  }
+        \\  if (!lane) values[idx] = pair;
         \\}
-        \\state4[i*32+lane]=s;
-        \\float y = simd_sum(dot(s,vec[lane]));
-        \\if (!lane) result[i]=y;
-        ,
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\if (sg == 0) {
+        \\  const uint c = head*32+lane, i = c;
+        \\  const uint off = 352*H+c;
+        \\  const device bfloat16_t* wo_gate = packed_in;
+        \\  float2 y = values[lane];
+        ++ "\n" ++ gate_body ++ "\n}",
     },
 };
 
 pub const specs = serial_specs ++ [_]custom.KernelSpec{
-    batchSpec(serial_specs[0], conv_init, conv_row),
+    batchSpec(serial_specs[0], "const size_t t0 = 0;\n" ++ conv_init, conv_row ++ "\n" ++ conv_store),
     batchSpec(serial_specs[1], step_init, step_row),
 };
 
@@ -481,31 +512,50 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     const n_heads = dims.n_heads;
     const ch = dims.ch;
     const out_dim = dims.out_dim;
-    const y = try fresh(&.{ rows, out_dim });
-    defer api.free(y);
+    const fused = fuse and is_packed and rows == 1;
     const prefill = @import("mistral5_gdp_prefill.zig");
     var step: api.KernelConfig = if (rows >= 16) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, dv, dk }, .float32);
-    try step.addOutput(&.{ rows, out_dim }, .float32);
+    try step.addOutput(&.{ rows, out_dim }, if (fused) .bfloat16 else .float32);
     try step.addTemplate("HEADS", .{ .int = n_heads });
     try step.addTemplate("COLD", .{ .boolean = cache.cold });
     try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
     try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
 
-    if (fuse and is_packed and rows == 1) {
+    if (fused) {
+        const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ rows, out_dim }));
+        errdefer api.free(out);
         const next = try fresh(&.{ 3, ch });
         errdefer api.free(next);
-        step.group = .{ 256, 1, 1 };
+        try step.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
+        try step.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
         try step.addOutput(&.{ 3, ch }, .float32);
-        try api.launchInPlace(try kernel(specs[3]), &.{ q, p.conv, cache.hist, p.a_log, p.dt_bias }, &step, &.{ cache.state, y, next });
+        // A smaller pipeline grant processes multiple row pairs per SIMD group.
+        const k1 = try kernel(specs[3]);
+        var threads: c_int = 1024;
+        while (true) {
+            step.grid = .{ n_heads * threads, 1, 1 };
+            step.group = .{ threads, 1, 1 };
+            api.launchInPlace(k1, &.{ q, p.conv, cache.hist, p.a_log, p.dt_bias, p.o_norm }, &step, &.{ cache.state, out, next }) catch |err| {
+                if (err != error.ThreadGroupTooLarge or threads == 256) return err;
+                threads = @divExact(threads, 2);
+                continue;
+            };
+            break;
+        }
         api.free(cache.hist);
         cache.hist = next;
-    } else {
+        cache.cold = false;
+        return out;
+    }
+    const y = try fresh(&.{ rows, out_dim });
+    defer api.free(y);
+    {
         const z = try fresh(&.{ rows, ch });
         defer api.free(z);
         const conv_threads = @divExact(ch, 4);
         const conv_tg: c_int = if (@rem(conv_threads, 128) == 0) 128 else 32;
-        var conv: api.KernelConfig = .{ .grid = .{ conv_threads, 1, 1 }, .group = .{ conv_tg, 1, 1 } };
+        var conv: api.KernelConfig = .{ .grid = .{ conv_threads, convTiles(rows), 1 }, .group = .{ conv_tg, 1, 1 } };
         try conv.addOutput(&.{ 3, ch }, .float32);
         try conv.addOutput(&.{ rows, ch }, .float32);
         try conv.addTemplate("HEADS", .{ .int = n_heads });
@@ -658,10 +708,10 @@ test "mistral5 FAST6 projection packed GDP matches separate decode and prefill" 
     defer cache.deinit();
     cache.hist = try fresh(&.{ 3, g.channels });
     cache.state = try fresh(&.{ 2, dv, dk });
-    for ([_]c_int{ 2, 17 }) |t| {
+    for ([_]c_int{ 2, 65 }) |t| {
         var parts: [6]Arr = @splat(api.none);
         defer for (parts) |a| if (a.ctx != null) api.free(a);
-        var data: [17 * g.k_dim]u16 = undefined;
+        var data: [65 * g.k_dim]u16 = undefined;
         for (&parts, [_]c_int{ g.q_dim, g.k_dim, 3 * g.output_dim, g.output_dim, 2, 6 }, 0..) |*a, width, i| {
             for (data[0..@intCast(t * width)], 0..) |*v, j| v.* = @intCast(0x3d00 + (i * 97 + j * 37) % 640);
             a.* = try api.newData(&data, &.{ t, width }, .bfloat16);
@@ -674,7 +724,26 @@ test "mistral5 FAST6 projection packed GDP matches separate decode and prefill" 
         cache.cold = true;
         const fused = try applyPacked(&cache, joined, p, .{});
         defer api.free(fused);
-        try std.testing.expectEqualSlices(u16, try api.data(u16, separate), try api.data(u16, fused));
+        const got = try api.data(u16, fused);
+        try std.testing.expectEqualSlices(u16, try api.data(u16, separate), got);
+        if (t == 65) {
+            // Two serial windows cross the tiled boundaries with warm history.
+            const width = g.projected + g.gate_dim;
+            const history = try api.data(f32, cache.hist);
+            const input = try api.data(u16, joined);
+            for (history, 0..) |v, j| {
+                const idx = (62 + j / g.channels) * width + j % g.channels;
+                try std.testing.expectEqual(@as(f32, @bitCast(@as(u32, input[idx]) << 16)), v);
+            }
+            cache.cold = true;
+            for ([_]c_int{ 0, 33 }, [_]c_int{ 33, 65 }) |start, end| {
+                const chunk = try api.slice(joined, &.{ start, 0 }, &.{ end, width }, &.{ 1, 1 });
+                defer api.free(chunk);
+                const ref = try applyPacked(&cache, chunk, p, .{});
+                defer api.free(ref);
+                try std.testing.expectEqualSlices(u16, got[@intCast(start * @as(c_int, g.output_dim))..@intCast(end * @as(c_int, g.output_dim))], try api.data(u16, ref));
+            }
+        }
     }
 }
 
@@ -687,7 +756,7 @@ test "mistral5 gdp packed single token matches split kernels" {
     defer scope.end();
     inline for (.{ 24, 40 }) |nh| {
         const g = comptime Geometry.init(nh);
-        const opts = Options{ .lower_bound = if (nh == 40) -20 else null };
+        const opts = Options{ .norm_before_gate = nh == 40, .lower_bound = if (nh == 40) -20 else null };
         var data: [g.channels * 4]u16 = undefined;
         for (&data, 0..) |*v, j| v.* = @intCast(0x3d00 + j * 37 % 480 + (j % 7 % 2) * 32768);
         const conv = try api.newData(&data, &.{ g.channels, 4 }, .bfloat16);
@@ -788,4 +857,15 @@ test "mistral5_gdp plain decode waves match serial packed output and caches" {
             try std.testing.expectEqualSlices(f32, try api.data(f32, serial[i].state), try api.data(f32, batch[i].state));
         }
     }
+}
+
+test "GDP prefill grid covers each state row and convolution tail" {
+    const prefill = @import("mistral5_gdp_prefill.zig");
+    for ([_]c_int{ 24, 40 }) |nh| {
+        const step = prefill.launch(nh);
+        try std.testing.expectEqual(nh * dv * 32, step.grid[0]);
+        try std.testing.expectEqual(nh * 8, @divExact(step.grid[0], step.group[0]));
+    }
+    for ([_]c_int{ 63, 64, 65, 8192 }, [_]c_int{ 1, 2, 3, 256 }) |rows, tiles|
+        try std.testing.expectEqual(tiles, convTiles(rows));
 }

@@ -74,7 +74,7 @@ const extra_signs = blk: {
 
 // Match the BF16 store/load boundary of the separate Fast8 dispatch.
 pub const rotation_header = if (custom.is_codegen) @import("../fast8_dense.zig").HAD128_HEADER ++ "\nconstant uint extra_signs[] = {" ++ extra_signs ++ "};\n" ++
-    \\static inline bfloat4 rotate_bf16(bfloat4 raw, uint col, ushort lane) {
+    \\static inline float4 rotate_f32(bfloat4 raw, uint col, ushort lane) {
     \\  float4 v;
     \\  if (col < 16896u) {
     \\    uint bits = (col < 8192u ? fast8_signs[col >> 5] : extra_signs[(col-8192u) >> 5]) >> (col & 31u);
@@ -85,14 +85,94 @@ pub const rotation_header = if (custom.is_codegen) @import("../fast8_dense.zig")
     \\    #pragma unroll
     \\    for (uint i=0; i<4; ++i) v[i] *= sm64_sign_f32(col+i);
     \\  }
-    \\  return bfloat4(fwht128_f32(v, lane));
+    \\  return fwht128_f32(v, lane);
+    \\}
+    \\static inline bfloat4 rotate_bf16(bfloat4 raw, uint col, ushort lane) {
+    \\  return bfloat4(rotate_f32(raw, col, lane));
     \\}
 else "";
+
+pub const fast6 = @import("../fast6_dense.zig");
+pub const producer_out = [_]custom.OutputSlot{.{ .name = "out", .ty = .{ .param = "Out" } }};
+pub const producer_type = custom.ParamSpec{ .name = "Out", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .int8 } };
+
+// The single output stores padded INT8 rows followed by aligned FP32 scales.
+pub const producer_header = rotation_header ++ "\n" ++
+    \\template<int Count>
+    \\static inline void store_a8(thread float4 (&rot)[Count], device char* out, uint row,
+    \\    uint rpad, uint d, uint tid, uint threads, threadgroup float* maxima) {
+    \\  float4 peak = 0.f;
+    \\  #pragma unroll
+    \\  for (int j=0; j<Count; ++j) peak = max(peak, abs(rot[j]));
+    \\  float sm = simd_max(max(max(peak.x,peak.y),max(peak.z,peak.w)));
+    \\  uint lane = tid % 32;
+    \\  if (!lane) maxima[tid/32] = sm;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  float amax = simd_max(lane < threads/32 ? maxima[lane] : 0.f);
+    \\  float scale = amax > 0.f ? max(amax / 127.f, 1e-20f) : 0.f;
+    \\  float inv = scale > 0.f ? 1.f / scale : 0.f;
+    \\  if (!tid) reinterpret_cast<device float*>(out + rpad*d)[row] = scale;
+    \\  #pragma unroll
+    \\  for (int j=0; j<Count; ++j) {
+    \\    uint col = (tid + j*threads)*4;
+    \\    if (col < d) *(device char4*)(out + row*d + col) =
+    \\        scale > 0.f ? char4(clamp(rint(rot[j]*inv), -127.f, 127.f)) : char4(0);
+    \\  }
+    \\}
+;
+
+pub fn launchQuantized(k: api.Kernel, inputs: []const A, cfg: *api.KernelConfig, n: c_int, d: c_int) !fast6.QuantizedActivation {
+    if (n <= 8 or d <= 0 or @rem(d, 128) != 0 or d > 16896) return error.TensorShape;
+    const pad = try fast6.paddedRowsG1(n);
+    const bytes = std.math.cast(c_int, @as(i64, pad) * (d + 4)) orelse return error.TensorShape;
+    cfg.grid[0] = std.math.mul(c_int, pad, cfg.group[0]) catch return error.TensorShape;
+    try cfg.addOutput(&.{bytes}, .int8);
+    const buf = try api.launch1(k, inputs, cfg);
+    defer api.free(buf);
+    const q = try api.slice(buf, &.{0}, &.{pad * d}, &.{1});
+    defer api.free(q);
+    const scales = try api.slice(buf, &.{pad * d}, &.{bytes}, &.{1});
+    defer api.free(scales);
+    const t = try core.take(scales);
+    defer core.release(t);
+    const xs = core.handle(try api.ops_mod.reinterpret(t, .float32));
+    defer api.free(xs);
+    const xq = try api.reshape(q, &.{ 1, pad, d });
+    errdefer api.free(xq);
+    return .{ .xq = xq, .xs = try api.reshape(xs, &.{ 1, pad }), .batch = 1, .rows = n, .rpad = pad, .k = d };
+}
+
+pub fn activateScaledQuantized(x: A, clamp_scale: f32) !fast6.QuantizedActivation {
+    const dims = api.getShape(x);
+    if (dims.len != 2 or api.dtype(x) != .bfloat16 or !(clamp_scale > 0) or !std.math.isFinite(clamp_scale)) return error.TensorShape;
+    const d = dims[1];
+    const threads: c_int = if (d <= 4096) 256 else if (d <= 8192) 512 else 1024;
+    var cfg: api.KernelConfig = .{ .grid = .{ 1, 1, 1 }, .group = .{ threads, 1, 1 } };
+    try cfg.addTemplate("ROTATE", .{ .boolean = true });
+    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
+    try cfg.addTemplate("D", .{ .int = d });
+    return launchQuantized(try kernel(specs[0]), &.{x}, &cfg, dims[0], d);
+}
 
 pub const activation_source =
     \\const uint i = thread_position_in_grid.x;
     \\const float sc = as_type<float>(CLAMP);
-    \\if (ROTATE) {
+    \\if constexpr (sizeof(*out) == 1) {
+    \\  uint row = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x;
+    \\  uint threads = threads_per_threadgroup.x;
+    \\  threadgroup float maxima[32];
+    \\  float4 rot[5] = {};
+    \\  #pragma unroll
+    \\  for (uint j=0; j<5; ++j) {
+    \\    uint col = (tid + j*threads)*4;
+    \\    if (row >= uint(x_shape[0]) || col >= uint(D)) continue;
+    \\    float4 v = float4(*(const device bfloat4*)(x + row*D + col));
+    \\    float4 c = sc * precise::tanh(v / sc);
+    \\    bfloat4 raw = bfloat4(select(c*c, float4(0.f), c < 0.f));
+    \\    rot[j] = rotate_f32(raw, col, thread_index_in_simdgroup);
+    \\  }
+    \\  store_a8(rot, (device char*)out, row, threads_per_grid.x/threads, D, tid, threads, maxima);
+    \\} else if (ROTATE) {
     \\  const uint off = thread_position_in_grid.y * threads_per_grid.x + i;
     \\  float4 v = float4(reinterpret_cast<const device bfloat4*>(x)[off]);
     \\  float4 c = sc * precise::tanh(v / sc);
@@ -105,12 +185,12 @@ pub const activation_source =
 ;
 pub const specs: []const custom.KernelSpec = &.{
     .{
-        .header = rotation_header,
+        .header = producer_header,
         .name = "sushi_m5_relu2",
         .source = activation_source,
         .inputs = &.{input("x", .bfloat16)},
-        .outputs = &.{output("out", .bfloat16)},
-        .params = &.{ .{ .name = "ROTATE", .kind = .fc_bool }, .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) } },
+        .outputs = &producer_out,
+        .params = &.{ producer_type, .{ .name = "D", .kind = .fc_int, .default_int = 0 }, .{ .name = "ROTATE", .kind = .fc_bool }, .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) } },
     },
     .{
         .name = "sushi_m5_split_qkv",
@@ -268,4 +348,12 @@ test "mistral5 activate H128 matches standalone Fast8 on Nano and Flash" {
             try expectRotation(plain, fused);
         }
     }
+}
+
+test "Fast6 producer accepts packed A8 output with H128 width" {
+    var resolved: custom.Resolved = undefined;
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_m5_relu2", &.{.{ .name = "x", .dtype = .bfloat16 }}, &.{.int8}, &.{
+        .{ .name = "ROTATE", .value = .{ .boolean = true } },
+        .{ .name = "D", .value = .{ .int = 16896 } },
+    }, &resolved));
 }
