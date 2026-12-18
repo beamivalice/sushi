@@ -177,7 +177,17 @@ test "cooler contract: a served request restored from a shorter prompt's SSD rec
             var long: [1300]u32 = undefined;
             for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
             const ld = try heldLoad(C, dir);
+            var probe_req = try @import("arch/sched.zig").initRequest(a, &ld.config);
+            defer if (probe_req) |*r| r.deinit();
+            var probe_ctx = ld.xfm.defaultCtx();
+            probe_ctx.arch_ctx = arch_handle.ctxForSlot(if (probe_req) |*r| r else null);
+            const backoff: u32 = if (@import("arch/prefix.zig").prefillRequest(&probe_ctx)) |req_ref|
+                @intCast(@import("arch/prefix.zig").requestCaptureBackoff(req_ref, 0, 0, 1299))
+            else
+                @intCast(@import("prefill_plan.zig").SSM_SNAPSHOT_BACKOFF);
             var said: [2]std.ArrayList(u32) = undefined;
+            var made: usize = 0;
+            defer for (said[0..made]) |*got| got.deinit(a);
             for (&said) |*got| {
                 // A fresh tier each time: the shorter prompt's record is the only one the longer request can restore.
                 var sv: Served = undefined;
@@ -187,10 +197,10 @@ test "cooler contract: a served request restored from a shorter prompt's SSD rec
                 var shorter = try sv.request(long[0..1299], 24, &from);
                 shorter.deinit(a);
                 got.* = try sv.request(&long, 24, &from);
+                made += 1;
                 errdefer std.debug.print("cooler contract: the longer request reused {d} tokens of the shorter's\n", .{sv.reused});
-                try testing.expectEqual(@as(u32, 1299 - 31), sv.reused);
+                try testing.expectEqual(@as(u32, 1299 - 1 - backoff), sv.reused);
             }
-            defer for (&said) |*got| got.deinit(a);
             try testing.expectEqualSlices(u32, said[0].items, said[1].items);
         }
     }.run);

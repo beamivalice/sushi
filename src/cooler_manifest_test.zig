@@ -245,6 +245,7 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
             {
                 // A kernel no warm makes: a unary op over int16, made by a cell's own ops, which a served request on
                 // the ledger never asks of its closed pool.
+                mlx.engine.allowLatePipelines("this cell compiles a late int16 unary op to verify manifest rewrite");
                 const turn = test_support.openTurn(cooler.h, &cooler.config);
                 defer turn.end();
                 defer arch_sched.endRequest(&cooler.config);
@@ -262,7 +263,8 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
                 .same => |l| l.recipes,
                 else => return error.NoManifestWritten,
             };
-            for (recipes) |r| if (std.mem.indexOf(u8, r.function, "Abs") != null and std.mem.indexOf(u8, r.function, "int16") != null) return;
+            for (recipes) |r| if ((std.mem.indexOf(u8, r.function, "un_same") != null and std.mem.indexOf(u8, r.function, "i16") != null) or
+                (std.mem.indexOf(u8, r.function, "Abs") != null and std.mem.indexOf(u8, r.function, "int16") != null)) return;
             return error.LatePipelineNotWritten;
         }
     }.run);

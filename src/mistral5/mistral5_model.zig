@@ -252,7 +252,10 @@ pub const Model = struct {
                 remaining.map.putAssumeCapacityNoClobber(kv.key, kv.value);
             }
         }
-        if (api.streamIsGpu(s)) try @import("../sparse_select.zig").probeTopk(s);
+        if (api.streamIsGpu(s)) {
+            _ = @import("../tensor/matmul.zig").matrixUnits();
+            try @import("../sparse_select.zig").probeTopk(s);
+        }
         m.* = .{
             .allocator = a,
             .config = c,
@@ -584,6 +587,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     if (vision != null) {
         ctx.vision_splice_offset += std.mem.count(u32, tokens, &.{vision_mod.image_id});
     }
+    if (mode == .hidden) api.core_mod.close();
     return out;
 }
 

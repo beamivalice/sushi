@@ -89,8 +89,22 @@ test "cooler contract: a decode after a long Cooler prefill grows the engine's p
                     while (try gen.next(testing.allocator)) |_| steps += 1;
                     mlx.engine.close();
                     const grew = mlx.engine.poolHeldPeak(.process) -| in0;
-                    const cap = @import("arch/handle.zig").restCap(&ld.config);
-                    if (grew > cap) std.debug.print("cooler contract: {d} decode steps after a {d}-token prefill grew the pool {d} KB over its {d} KB resting cap\n", .{ steps, len, grew >> 10, cap >> 10 });
+                    const is_ledger = @import("billing/ledger_plan.zig").ledgerArch(&ld.config);
+                    const cap = if (is_ledger)
+                        @import("arch/handle.zig").restCap(&ld.config)
+                    else blk: {
+                        const bp = @import("billing/policy.zig");
+                        const step_scratch: u64 = if (bp.billingOf(&ld.config).request_bill) |f| sblk: {
+                            const kv_bits = bp.defaultKvBits(&ld.config);
+                            const warm = bp.WarmPrefix{ .matched_tokens = len };
+                            const with_step = f(&ld.config, len, @intCast(steps), kv_bits, 1, warm) orelse break :sblk 0;
+                            const state_only = f(&ld.config, len, @intCast(steps), kv_bits, 0, warm) orelse break :sblk 0;
+                            break :sblk with_step -| state_only;
+                        } else 0;
+                        break :blk bp.BILL_MARGIN_BYTES +| step_scratch;
+                    };
+                    if (!is_ledger) try testing.expect(Sheet.now().in_use <= in0);
+                    if (grew > cap) std.debug.print("cooler contract: {d} decode steps after a {d}-token prefill grew the pool {d} KB over its {d} KB {s}\n", .{ steps, len, grew >> 10, cap >> 10, if (is_ledger) "resting cap" else "decode cap" });
                     try testing.expect(grew <= cap);
                 }
             };
