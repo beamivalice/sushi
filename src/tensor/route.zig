@@ -2083,7 +2083,7 @@ fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, s
         const sk_b = try c.keep(mlx_broadcast_to(c.slot(), sk_r, &sk_bcast, rank, s));
         const pair = [_]A{ scores_f32, sk_b };
         const vec = mlx_vector_array_new_data(&pair, 2);
-        if (vec.ctx == null) return error.OutOfMemory;
+        if (vec.ctx == null) return error.Chain;
         defer _ = mlx_vector_array_free(vec);
         scores = try c.keep(mlx_concatenate_axis(c.slot(), vec, -1, s));
     }
