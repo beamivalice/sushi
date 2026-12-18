@@ -23,7 +23,7 @@ pub const max_rows: usize = depth + 1;
 
 pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
     if (!enabled) return null;
-    const model = xfm.arch_state.mistral5.model orelse return null;
+    const model = @import("mistral5_state.zig").ofConst(xfm).model orelse return null;
     return if (model.mtp_enabled) xfm else null;
 }
 

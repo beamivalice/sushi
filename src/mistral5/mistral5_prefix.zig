@@ -74,13 +74,13 @@ pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig")
 
 pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq: u64, _: u64) u64 {
     if (seq == 0 or @import("../billing/policy.zig").launchCheckpointStride(config) == 0) return 0;
-    const c = config.mistral5 orelse return 0;
+    const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return 0;
     const head = config.stream_mtp_head and c.mtp != null;
     const last: u64 = if (head) @as(u64, c.dim) * 2 else 0;
     const per_cp = if (config.kv_offload_active)
-        native.Spec.fromConfig(&c).offloadedBytesFor(seq, head)
+        native.Spec.fromConfig(c).offloadedBytesFor(seq, head)
     else
-        native.bytesForConfig(&c, seq, head);
+        native.bytesForConfig(c, seq, head);
     return 2 *| (per_cp +| last);
 }
 

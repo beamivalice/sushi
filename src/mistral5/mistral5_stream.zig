@@ -732,7 +732,7 @@ pub const StreamEngine = struct {
         errdefer self.io_pool.deinit();
         errdefer self.route_scratch.deinit(allocator);
         try self.warmCache(model_dir);
-        expert_stats.process.engine(true, total_cache_bytes);
+        expert_stats.shared().process.engine(true, total_cache_bytes);
         log.info("[mistral5-stream] layout={s} layers={d} experts={d} slots/layer={d} cache={d:.3} GB fds={d}\n", .{
             @tagName(layout),
             num_moe,
@@ -952,7 +952,7 @@ pub const StreamEngine = struct {
     }
 
     pub fn deinit(self: *StreamEngine) void {
-        expert_stats.process.engine(false, self.cache_bytes);
+        expert_stats.shared().process.engine(false, self.cache_bytes);
         if (self.cache_bias_per_layer) |bl| self.allocator.free(bl);
         self.cache_bias_per_layer = null;
         if (self.bias_auto_ratios) |r| self.allocator.free(r);
@@ -1014,7 +1014,7 @@ pub const StreamEngine = struct {
 
     pub fn finishForward(self: *StreamEngine) void {
         const wall_ns = timeline.nowNs() -| self.fwd_start_ns;
-        expert_stats.process.recordForward(.{
+        expert_stats.shared().process.recordForward(.{
             .wall_ns = wall_ns,
             .routes = self.fwd_routes,
             .hits = self.fwd_hits,

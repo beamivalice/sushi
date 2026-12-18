@@ -217,6 +217,6 @@ test "mistral5 drafter window uses the loaded context limit" {
     var m: model.Model = undefined;
     m.config = std.mem.zeroes(@TypeOf(m.config));
     m.config.max_pos = 8192;
-    xfm.arch_state.mistral5.model = &m;
+    @import("mistral5_state.zig").of(&xfm).model = &m;
     try std.testing.expectEqual(8192, Hooks.drafterWindow(&xfm));
 }

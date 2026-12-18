@@ -352,30 +352,30 @@ pub fn ledgerTermsOffloaded(c: *const Config, kv_bits: u64, _: u64, copy_cap: u6
 }
 
 pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
-    const c = config.mistral5 orelse return null;
-    var t = if (config.kv_offload_active and pageGeometryFor(&c, config.stream_mtp_head).offloaded_layers > 0)
-        ledgerTermsOffloaded(&c, kv_bits, 1, 0, config.stream_mtp_head)
+    const c = Config.ofPtr(config) orelse return null;
+    var t = if (config.kv_offload_active and pageGeometryFor(c, config.stream_mtp_head).offloaded_layers > 0)
+        ledgerTermsOffloaded(c, kv_bits, 1, 0, config.stream_mtp_head)
     else
-        ledgerTermsForWithMtp(&c, kv_bits, 1, 0, config.stream_mtp_head);
-    t.fixed +|= prefillScratchBytesFor(&c, scratchRows(&c, chunk, config.stream_mtp_head), isMultiWave(config, &c));
+        ledgerTermsForWithMtp(c, kv_bits, 1, 0, config.stream_mtp_head);
+    t.fixed +|= prefillScratchBytesFor(c, scratchRows(c, chunk, config.stream_mtp_head), isMultiWave(config, c));
     return t;
 }
 
 pub fn requestBill(config: *const ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: @import("../billing/policy.zig").WarmPrefix) ?u64 {
-    const c = config.mistral5 orelse return null;
+    const c = Config.ofPtr(config) orelse return null;
     const mtp = config.stream_mtp_head or warm.mtp_on;
-    const t = if (config.kv_offload_active and pageGeometryFor(&c, mtp).offloaded_layers > 0)
-        ledgerTermsOffloaded(&c, kv_bits, 1, 0, mtp)
+    const t = if (config.kv_offload_active and pageGeometryFor(c, mtp).offloaded_layers > 0)
+        ledgerTermsOffloaded(c, kv_bits, 1, 0, mtp)
     else
-        ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp);
+        ledgerTermsForWithMtp(c, kv_bits, 1, 0, mtp);
     const total = seq +| max_tokens;
     const fwd = @min(chunk, total -| warm.matched_tokens);
-    return t.at(total) +| prefillScratchBytesFor(&c, scratchRows(&c, fwd, mtp), isMultiWave(config, &c));
+    return t.at(total) +| prefillScratchBytesFor(c, scratchRows(c, fwd, mtp), isMultiWave(config, c));
 }
 
 pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
-    const c = config.mistral5 orelse return null;
-    return gdpStateBytes(&c) +| prefillScratchBytesFor(&c, 512, isMultiWave(config, &c));
+    const c = Config.ofPtr(config) orelse return null;
+    return gdpStateBytes(c) +| prefillScratchBytesFor(c, 512, isMultiWave(config, c));
 }
 
 /// Allow up to half of free headroom for one prefill chunk's transient scratch, while always
@@ -387,7 +387,7 @@ pub fn prefillChunkCap(
     ctx_kv_bytes: u64,
     hot_cache_ask: u64,
 ) ?u64 {
-    if (config.mistral5 == null) return null;
+    if (Config.ofPtr(config) == null) return null;
     const free: u64 = ceiling -| (active_mem +| hot_cache_ask);
     const share_bar: u64 = free / 2;
     const safety_floor: u64 = 512 << 20;
@@ -396,8 +396,8 @@ pub fn prefillChunkCap(
 }
 
 pub fn diskTokenBytes(config: *const ModelConfig, kv_bits: u64) ?u64 {
-    const c = config.mistral5 orelse return null;
-    return stateBytesPerToken(&c, kv_bits) +| if (config.stream_mtp_head) drafterBytesPerToken(&c) else 0;
+    const c = Config.ofPtr(config) orelse return null;
+    return stateBytesPerToken(c, kv_bits) +| if (config.stream_mtp_head) drafterBytesPerToken(c) else 0;
 }
 
 const fixtures = @import("mistral5_fixtures.zig");
@@ -461,12 +461,13 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
 }
 
 test "mistral5 joined decode bills each request for its own maximum width" {
-    var config: ModelConfig = .{ .model_type = "mistral5", .mistral5 = try Config.parseParamsJson(std.testing.allocator, fixtures.config) };
-    defer config.mistral5.?.deinit(std.testing.allocator);
+    var config: ModelConfig = .{ .model_type = "mistral5" };
+    Config.set(&config, try Config.parseParamsJson(std.testing.allocator, fixtures.config));
+    defer if (Config.ofMut(&config)) |c| c.deinit(std.testing.allocator);
     for ([_]bool{ false, true }) |mtp_on| {
         config.stream_mtp_head = mtp_on;
         const one = ledgerTerms(&config, 8, 1).?;
-        const c = &config.mistral5.?;
+        const c = Config.ofPtr(&config).?;
         const width: u64 = if (mtp_on) max_verify_rows else 1;
         const base = ledgerTermsForWithMtp(c, 8, 1, 0, mtp_on);
         try std.testing.expectEqual(base.fixed + prefillScratchBytes(c, width), one.fixed);

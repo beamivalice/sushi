@@ -375,7 +375,7 @@ pub fn build(b: *std.Build) void {
         null;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
-    const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, dsv41: test-deepseek, step5: test-step5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
+    const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, dsv41: test-deepseek, step5: test-step5, mistral5: test-mistral5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
     const qwen_preprocess_fixture = b.option([]const u8, "qwen-preprocess-fixture", "CPU reference fixture for the gated Qwen preprocessing parity test");
     const test_log = b.option([]const u8, "test-log", "Append a line per test (UTC, step, PASS/SKIP/FAIL, ms, name) and each step's DONE totals to this absolute path");
     const test_cache = b.option(bool, "test-cache", "Reuse local .zig-cache/test-results/ stamps for unchanged unit test runs (default: true; false passes --no-test-cache)") orelse true;
@@ -825,6 +825,7 @@ const SharedUnits = struct {
     qwen4: ?*std.Build.Step.Compile,
     dsv41: ?*std.Build.Step.Compile,
     step5: ?*std.Build.Step.Compile,
+    mistral5: ?*std.Build.Step.Compile,
     bento: ?*std.Build.Step.Compile,
 };
 
@@ -884,8 +885,8 @@ fn addArchUnit(
     return b.addObject(.{ .name = name, .root_module = mod });
 }
 
-/// Builds all 8 independent compilation units (`host.o`, `engine.o`, `cooler.o`, `exl3.o`,
-/// `qwen4.o`, `dsv41.o`, `step5.o`, `bento.o`) with zero inter-unit dependencies so Zig
+/// Builds all 9 independent compilation units (`host.o`, `engine.o`, `cooler.o`, `exl3.o`,
+/// `qwen4.o`, `dsv41.o`, `step5.o`, `mistral5.o`, `bento.o`) with zero inter-unit dependencies so Zig
 /// compiles them concurrently in parallel and shares the exact same `.o` objects across `sushi`,
 /// `bento`, and `libsushi_engine.dylib`. None attaches C/ObjC sources (linked once on the root).
 fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
@@ -991,6 +992,10 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         addArchUnit(b, "step5", "src/step5_unit.zig", unit_opts_mod, cfg)
     else
         null;
+    const mistral5_obj = if (hasFolder(cfg.folders, "mistral5"))
+        addArchUnit(b, "mistral5", "src/mistral5_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
 
     const bento_obj: ?*std.Build.Step.Compile = if (cfg.build_bento) blk: {
         const bento_host_mod = b.createModule(.{
@@ -1036,6 +1041,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .qwen4 = qwen4_obj,
         .dsv41 = dsv41_obj,
         .step5 = step5_obj,
+        .mistral5 = mistral5_obj,
         .bento = bento_obj,
     };
 }
@@ -1049,6 +1055,7 @@ fn addSelectedArchObjects(mod: *std.Build.Module, su: SharedUnits, archs: []cons
     if (want(archs, "qwen4")) if (su.qwen4) |o| mod.addObject(o);
     if (want(archs, "dsv41")) if (su.dsv41) |o| mod.addObject(o);
     if (want(archs, "step5")) if (su.step5) |o| mod.addObject(o);
+    if (want(archs, "mistral5")) if (su.mistral5) |o| mod.addObject(o);
 }
 
 fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
@@ -1059,6 +1066,7 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
     if (su.dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41.o").step);
     if (su.step5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/step5.o").step);
+    if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
     if (su.bento) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento.o").step);
 }
 
@@ -1070,6 +1078,7 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
     if (su.dsv41) |o| step.dependOn(&b.addObject(.{ .name = "dsv41", .root_module = o.root_module }).step);
     if (su.step5) |o| step.dependOn(&b.addObject(.{ .name = "step5", .root_module = o.root_module }).step);
+    if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
     if (su.bento) |o| step.dependOn(&b.addObject(.{ .name = "bento", .root_module = o.root_module }).step);
 }
 
@@ -1260,7 +1269,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,exl3,qwen4,dsv41,step5,bento,engine" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,exl3,qwen4,dsv41,step5,mistral5,bento,engine" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -1339,6 +1348,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.step5) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(dbg_mr.getEmittedBin());
     globals_run.setCwd(b.path("."));

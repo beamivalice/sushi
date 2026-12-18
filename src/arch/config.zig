@@ -456,8 +456,8 @@ test "a text-only config type keeps its arch through tagOf and factsOfType" {
 }
 
 test "the arch gate text keeps the order its refusal has always listed" {
-    if (meta.served_model_types.len != 4) return;
-    try std.testing.expectEqualStrings("qwen4_exp, qwen4_moe, deepseek_v41, step5_vl", gate_text);
+    if (meta.served_model_types.len != 6) return;
+    try std.testing.expectEqualStrings("qwen4_exp, qwen4_moe, deepseek_v41, step5_vl, mistral5, mistral_large5", gate_text);
 }
 
 test "every published pack's tag names its bits per weight" {

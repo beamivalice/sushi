@@ -10,6 +10,9 @@ pub const has_mistral5 = true;
 pub const mistral5_config = @import("mistral5/mistral5_config.zig");
 
 comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    @import("metallib_resolve_root.zig").exportAlways();
+    @import("arch/registry.zig").exportAlways();
     _ = @import("test_rest.zig");
     _ = @import("test_note.zig");
 }

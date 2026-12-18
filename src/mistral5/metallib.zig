@@ -1,22 +1,22 @@
 //! The same kernel descriptors drive offline compilation and runtime binding.
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
+const msl = @import("msl.zig");
 const KernelSpec = custom.KernelSpec;
-const ragged = @import("mistral5_lossless_kernels.zig");
 const pair1 = @import("mistral5_pair1_moe.zig");
 const modules = .{
-    ragged,
+    msl.lossless,
     pair1,
-    @import("mistral5_shortlist.zig"),
-    @import("mistral5_wide_res.zig"),
-    @import("mistral5_gdp.zig"),
-    @import("mistral5_gdp_prefill.zig"),
-    @import("mistral5_gdp_trace.zig"),
-    @import("mistral5_attn.zig"),
-    @import("mistral5_index.zig"),
-    @import("mistral5_mlp.zig"),
-    @import("mistral5_moe.zig"),
-    @import("mistral5_mxfp4_nax.zig"),
+    msl.shortlist,
+    msl.wide_res,
+    msl.gdp,
+    msl.gdp_prefill,
+    msl.gdp_trace,
+    msl.attn,
+    msl.idx,
+    msl.mlp,
+    msl.moe,
+    msl.mxfp4_nax,
 };
 
 pub const specs: []const KernelSpec = blk: {
@@ -25,13 +25,11 @@ pub const specs: []const KernelSpec = blk: {
     break :blk out ++ &[_]KernelSpec{ head, head_rows };
 };
 
-const mlp = @import("mistral5_mlp.zig");
-
 /// Preserve FP32 logits without widening the entire BF16 vocabulary table.
 pub const head: KernelSpec = .{
     .name = "sushi_m5_lm_head",
-    .inputs = &.{ mlp.input("x", .bfloat16), mlp.input("w", .bfloat16) },
-    .outputs = &.{mlp.output("logits", .float32)},
+    .inputs = &.{ msl.input("x", .bfloat16), msl.input("w", .bfloat16) },
+    .outputs = &.{msl.output("logits", .float32)},
     .params = &.{ .{ .name = "D", .kind = .fc_int }, .{ .name = "V", .kind = .fc_int } },
     .source =
     \\const uint lane = thread_index_in_simdgroup;

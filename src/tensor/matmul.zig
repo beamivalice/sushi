@@ -196,6 +196,7 @@ fn letter(yes: bool) u8 {
 /// `a @ b` as MLX's `matmul` gives it: a 1-D operand is a row or a column for the product, batch axes broadcast,
 /// and a batched `a` against one matrix is flattened into rows.
 pub fn matmul(a_in: *Tensor, b_in: *Tensor) Error!*Tensor {
+    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_matmul", .{ a_in, b_in });
     return matmulImpl(a_in, b_in, null);
 }
 

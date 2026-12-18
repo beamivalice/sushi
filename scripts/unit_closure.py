@@ -61,7 +61,7 @@ COMMON_LEAVES = (
     "src/http_head.zig",
 )
 
-ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5")
+ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5", "mistral5")
 ARCH_PREFIXES = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS)
 ARCH_KERNEL_PREFIXES = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS)
 
@@ -245,8 +245,8 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 70,
-        "target_note": "<= 70 files (Wave 2A)",
+        "max_files": 74,
+        "target_note": "<= 74 files (Wave 2A)",
     },
     "cooler": {
         "root": "src/cooler_unit.zig",
@@ -271,6 +271,11 @@ UNITS = {
     "step5": {
         "root": "src/step5/unit.zig",
         "allow": _make_arch_allow("step5"),
+        "target_note": "isolated arch unit (Wave 2C)",
+    },
+    "mistral5": {
+        "root": "src/mistral5/unit.zig",
+        "allow": _make_arch_allow("mistral5"),
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "bento": {
@@ -298,6 +303,7 @@ UNIT_ORDER = (
     "qwen4",
     "dsv41",
     "step5",
+    "mistral5",
     "bento",
     "engine",
     "host",

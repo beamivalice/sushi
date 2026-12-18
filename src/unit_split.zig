@@ -20,6 +20,7 @@ pub const Unit = enum {
     qwen4,
     dsv41,
     step5,
+    mistral5,
     bento,
     metallib_resolve,
     link,

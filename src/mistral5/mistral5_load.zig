@@ -56,7 +56,7 @@ pub fn isStreamingActive(config: *const ModelConfig) bool {
 }
 
 fn selected(config: *const ModelConfig, mtp_on: bool) !Config {
-    var c = config.mistral5 orelse return error.Mistral5ConfigMissing;
+    var c = Config.of(config) orelse return error.Mistral5ConfigMissing;
     if (!mtp_on) c.mtp = null;
     return c;
 }
@@ -156,7 +156,7 @@ pub fn catalogResidentSplit(
     mtp_on: bool,
     _: bool,
 ) !?ResidentSplit {
-    const c = config.mistral5 orelse return null;
+    const c = Config.of(config) orelse return null;
     if (weight_bill.isPair1(&c) and !c.hybridProbe()) {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -436,7 +436,6 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
 
         var mcfg = ModelConfig{
             .model_type = "mistral5",
-            .mistral5 = config,
             .num_hidden_layers = config.n_blocks,
             .num_experts = config.moe.num_experts,
             .num_experts_per_tok = config.moe.top_k,
@@ -446,6 +445,7 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
             .first_k_dense_replace = 1,
             .last_moe_layer_excl = 2,
         };
+        Config.set(&mcfg, config);
         const expert_store = @import("../expert_store.zig");
         const expert_plan = @import("../expert_plan.zig");
         const geom = mcfg.expertGeometry();
@@ -508,7 +508,6 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
     defer dense_cat.deinit();
     var dense_cfg = ModelConfig{
         .model_type = "mistral5",
-        .mistral5 = c_bf16,
         .num_hidden_layers = c_bf16.n_blocks,
         .num_experts = c_bf16.moe.num_experts,
         .num_experts_per_tok = c_bf16.moe.top_k,
@@ -518,6 +517,7 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
         .first_k_dense_replace = 1,
         .last_moe_layer_excl = 2,
     };
+    Config.set(&dense_cfg, c_bf16);
     const expert_store = @import("../expert_store.zig");
     const expert_plan = @import("../expert_plan.zig");
     const arch_cfg = @import("../arch/config.zig");
@@ -547,7 +547,6 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
         const flash_c = try Config.parseParamsJson(aa, fixtures.flash_config);
         var flash_cfg = ModelConfig{
             .model_type = "mistral5",
-            .mistral5 = flash_c,
             .num_hidden_layers = flash_c.n_blocks,
             .num_experts = flash_c.moe.num_experts,
             .num_experts_per_tok = flash_c.moe.top_k,
@@ -558,6 +557,7 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
             .last_moe_layer_excl = 50,
             .stream_mtp_head = false,
         };
+        Config.set(&flash_cfg, flash_c);
         const fg = flash_cfg.expertGeometry();
         try testing.expectEqual(@as(u16, 36), expert_store.moeLayerCount(fg));
         const per_exp = try expert_store.mxfp4W12ExpertBytes(fg.hidden, fg.intermediate);
@@ -771,7 +771,8 @@ fn checkPackedPayload(scale: []const u8, codec: @import("../bento/mistral5_lossl
     const dest_len = try dest.dir.realPath(io, &dest_path_buf);
     var cat = try CheckpointCatalog.open(a, io, dest_path_buf[0..dest_len]);
     defer cat.deinit();
-    const mcfg = ModelConfig{ .model_type = "mistral5", .mistral5 = packed_cfg };
+    var mcfg = ModelConfig{ .model_type = "mistral5" };
+    Config.set(&mcfg, packed_cfg);
     const split = (try catalogResidentSplit(a, &cat, &mcfg, false, false, false, true)).?;
 
     try testing.expect(split.trunk >= plan_payload);

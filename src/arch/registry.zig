@@ -19,6 +19,7 @@ const archs = struct {
     pub const dsv41 = struct { const name = "dsv41"; const mod = @import("../dsv41/arch.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); const ubench = @import("../dsv41/ubench.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
     pub const qwen4 = struct { const name = "qwen4"; const mod = @import("../qwen4/arch.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); const ubench = @import("../qwen4/ubench_qwen4.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
     pub const step5 = struct { const name = "step5"; const mod = @import("../step5/arch.zig"); const chat = @import("../step5/step5_chat.zig"); const ubench = @import("../step5/ubench.zig"); pub const config = @import("../step5/step5_config.zig"); pub const census = @import("../step5/step5_census.zig"); }; // arch:step5
+    pub const mistral5 = struct { const name = "mistral5"; const mod = @import("../mistral5/arch.zig"); const chat = @import("../mistral5/mistral5_chat.zig"); pub const config = @import("../mistral5/mistral5_config.zig"); }; // arch:mistral5
 };
 
 pub const registered_names = meta.registered_names;

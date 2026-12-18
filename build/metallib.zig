@@ -119,7 +119,6 @@ pub fn addSushiMetallib(
         }
     }
     for (folders) |folder| {
-        if (std.mem.eql(u8, folder, "mistral5")) continue;
         if (built_archs.len > 0) {
             var included = false;
             for (built_archs) |a| included = included or std.mem.eql(u8, a, folder);

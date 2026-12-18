@@ -9,6 +9,7 @@ const tables = struct {
     pub const dsv41 = struct { pub const metallib = @import("../dsv41/metallib.zig"); }; // arch:dsv41
     pub const qwen4 = struct { pub const metallib = @import("../qwen4/metallib.zig"); }; // arch:qwen4
     pub const step5 = struct { pub const metallib = @import("../step5/metallib.zig"); }; // arch:step5
+    pub const mistral5 = struct { pub const metallib = @import("../mistral5/metallib.zig"); }; // arch:mistral5
 };
 
 pub fn hasMetallib(comptime tag: Tag) bool {

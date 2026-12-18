@@ -248,6 +248,7 @@ pub const SlotView = struct {
     top_logprobs: ?u32 = null,
     error_code: *?[]const u8,
     cancelled: *const std.atomic.Value(bool),
+    is_decoding: bool = true,
     finished: bool = false,
     cached_tokens: usize = 0,
     /// `slot.ledger.?.state()` when a ledger reservation is attached, else 0.
@@ -304,6 +305,7 @@ pub const SlotView = struct {
             .restored_disk = self.restored_disk,
             .top_logprobs = self.top_logprobs,
             .cancelled = self.cancelled,
+            .is_decoding = self.is_decoding,
             .finished = self.finished,
             .cached_tokens = self.cached_tokens,
             .ledger_state_bytes = self.ledger_state_bytes,
@@ -340,6 +342,7 @@ pub const SlotConstView = struct {
     restored_disk: ?kv_disk_cache.RestoredRows = null,
     top_logprobs: ?u32 = null,
     cancelled: *const std.atomic.Value(bool),
+    is_decoding: bool = true,
     finished: bool = false,
     cached_tokens: usize = 0,
     ledger_state_bytes: u64 = 0,

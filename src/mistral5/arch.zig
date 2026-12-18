@@ -93,7 +93,7 @@ pub const memory_bill = struct {
     }
 
     pub fn disableDrafter(config: *Config) void {
-        if (config.mistral5) |*c| c.mtp = null;
+        if (OwnConfig.ofMut(config)) |c| c.mtp = null;
     }
 
     pub const catalogResidentSplit = load.catalogResidentSplit;
@@ -108,12 +108,12 @@ pub fn shipsHead(io: std.Io, a: std.mem.Allocator, dir: []const u8) bool {
 }
 
 pub fn kvBytesPerToken(config: *const Config) ?u64 {
-    const c = config.mistral5 orelse return null;
-    return bill.kvBytesPerToken(&c);
+    const c = OwnConfig.ofPtr(config) orelse return null;
+    return bill.kvBytesPerToken(c);
 }
 
 pub fn drafterOn(config: *const Config) bool {
-    const c = config.mistral5 orelse return false;
+    const c = OwnConfig.ofPtr(config) orelse return false;
     return config.stream_mtp_head and c.mtp != null;
 }
 
@@ -121,11 +121,11 @@ pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     // v2 isolates post-bias-upgrade caches from legacy v1 entries that mixed exact and biased runs.
     if (config.kv_offload_active) {
         if (!drafterOn(config)) return "mistral5-gdp-dsa-v2-kvoff1";
-        if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2-kvoff1";
+        if (OwnConfig.ofPtr(config)) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2-kvoff1";
         return "mistral5-gdp-dsa-mtp-v2-kvoff1";
     }
     if (!drafterOn(config)) return "mistral5-gdp-dsa-v2";
-    if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2";
+    if (OwnConfig.ofPtr(config)) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2";
     return "mistral5-gdp-dsa-mtp-v2";
 }
 
@@ -151,12 +151,13 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
             h.dsa.topk != 2048 or h.dsa.head_dim != 128 or !h.dsa.fp8_indexer)
             return error.Mistral5UnsupportedMtp;
     }
-    config.mistral5 = c;
-    if (bill.isPair1(&c) and !c.hybridProbe()) {
+    var own_c = c;
+    if (bill.isPair1(&own_c) and !own_c.hybridProbe()) {
         config.expert_layout = .pair1_w12;
         config.expert_tile_order = .pair_major;
     }
-    config.mistral5.?.applyRuntimeFlags(true);
+    own_c.applyRuntimeFlags(trunk.Trunk.mtpHeadKvQuantFlag().*);
+    OwnConfig.set(config, own_c);
     config.model_type = model_types[0];
     config.serve_defaults = serveDefaults(@TypeOf(config.serve_defaults));
     config.weight_prefix = "";
@@ -205,7 +206,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
             st.cache_bias_auto and config.expertCacheBiasAuto(),
         )) return error.OutOfMemory;
     }
-    shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
+    native.of(&shell).* = .{ .model = m, .weights = &m.storage };
     host.finishCoolerBoot(&config);
     return shell;
 }
@@ -222,7 +223,7 @@ pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, has
 }
 
 pub fn deinit(xfm: Model) void {
-    xfm.arch_state.mistral5.deinit(xfm.allocator);
+    native.of(xfm).deinit(xfm.allocator);
     host.deinitHost(xfm);
 }
 
@@ -400,7 +401,7 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .reconfig_seats = reconfigSeats,
     .apply_cache_bias = applyCacheBias,
 });
-pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, void);
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, void);
 pub const prefix_traits = traits.make(PrefixTypes, .{
     .restore_point_model = prefix.restorePointModel,
     .checkpoint_max = prefix.checkpointMax,
@@ -441,8 +442,8 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     try std.testing.expectEqual(3, config.first_k_dense_replace);
     try std.testing.expectEqual(@as(?u16, 38), config.last_moe_layer_excl);
     try std.testing.expectEqual(5280, kvBytesPerToken(&config).?);
-    try std.testing.expect(config.mistral5.?.fp8_trunk);
-    try std.testing.expect(config.mistral5.?.mtp.?.shortcut_moe);
+    try std.testing.expect(OwnConfig.ofPtr(&config).?.fp8_trunk);
+    try std.testing.expect(OwnConfig.ofPtr(&config).?.mtp.?.shortcut_moe);
     try std.testing.expect(config.has_vision);
     try std.testing.expect(media.claims(&config));
     try std.testing.expectEqual(@as(u32, 3072), config.qv_out_hidden);
@@ -486,7 +487,7 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     defer parsed.deinit();
     var config: Config = .{};
     try parseConfig(&config, parsed.value.object, parsed.value.object);
-    const c = config.mistral5.?;
+    const c = OwnConfig.ofPtr(&config).?;
     try std.testing.expectEqualSlices(u32, &.{2}, config.eosTokenSlice());
     try std.testing.expectEqual(@as(u32, 52), config.num_hidden_layers);
     try std.testing.expectEqual(@as(u32, 5632), config.hidden_size);

@@ -48,6 +48,7 @@ pub const Family = enum {
     qwen4_moe,
     deepseek_v41,
     step5_vl,
+    mistral5,
 
     pub fn of(model_type: []const u8) ?Family {
         const offer = arch_chat.effortOffer(model_type) orelse return null;
@@ -728,6 +729,8 @@ test "effort table: each family's template takes only its own values, on save an
         .{ .f = .qwen4_exp, .body = "{\"low\":{\"sends\":62}}", .field = "sends" },
         .{ .f = .qwen4_moe, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
         .{ .f = .step5_vl, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
+        .{ .f = .mistral5, .body = "{\"low\":{\"sends\":\"medium\"}}", .field = "sends" },
+        .{ .f = .mistral5, .body = "{\"off\":{\"offered\":true}}", .field = "offered" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":0}}", .field = "sends" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":101}}", .field = "sends" },
         .{ .f = .deepseek_v41, .body = "{\"medium\":{\"sends\":\"high\"}}", .field = "sends" },
@@ -902,6 +905,7 @@ test "every served model type offers the effort arms it always did" {
         .{ .model_type = "qwen4_moe", .arms = "off low:=low medium:->high high:=high xhigh:=xhigh max:->xhigh ", .section = "qwen4_moe" },
         .{ .model_type = "deepseek_v41", .arms = "off low:=50 medium:=62 high:=75 xhigh:=87 max:=100 ", .section = "deepseek_v41" },
         .{ .model_type = "step5_vl", .arms = "low:=low medium:=medium high:=high xhigh:=xhigh max:=max ", .section = "step5_vl" },
+        .{ .model_type = "mistral5", .arms = "low:=low high:=high max:=max ", .section = "mistral5" },
     }) |c| {
         const arms = effortArms(c.model_type) orelse continue;
         const text = try armsText(testing.allocator, arms);

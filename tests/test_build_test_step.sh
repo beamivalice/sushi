@@ -112,6 +112,7 @@ for args in \
   "-Dmodel=qwen4 -Dtest-step=test-qwen" \
   "-Dmodel=qwen4 -Dtest-step=test-qwen-core" \
   "-Dmodel=step5 -Dtest-step=test-step5" \
+  "-Dmodel=mistral5 -Dtest-step=test-mistral5" \
   "-Dtest-step=test-kernels" \
   "-Dmodel=exl3 -Dtest-step=test-exl3-experts" \
   "-Dmodel=exl3 -Dtest-step=test-exl3-experts-kernels" \

@@ -7,7 +7,6 @@ const mtp = @import("mistral5_mtp.zig");
 const drafter = @import("mistral5_drafter.zig");
 const generate = @import("../generate.zig");
 const Generator = generate.Generator;
-const Scheduler = @import("../scheduler.zig").Scheduler;
 const Stopwatch = @import("../io_util.zig").Stopwatch;
 const max_rows = group_policy.max_rows;
 pub const max_concurrent_slots = model.max_batch;
@@ -17,22 +16,25 @@ const mlx = @import("../mlx.zig");
 const ForwardCtx = @import("../trunk.zig").ForwardCtx;
 const model = @import("mistral5_model.zig");
 const Config = @import("../model.zig").ModelConfig;
-const sched = @import("../arch/sched.zig");
+const M5Config = @import("mistral5_config.zig").Config;
+const sched = @import("../arch/sched_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
-const Slot = @import("../scheduler.zig").Slot;
+const Slot = sched.SlotView;
+const SlotConst = sched.SlotConstView;
+const BatchCtx = sched.BatchCtx;
 const Trunk = @import("../trunk.zig").Trunk;
 
 pub fn initRequest(_: std.mem.Allocator, config: *const Config) !?model.Request {
-    const c = config.mistral5 orelse return error.Mistral5ConfigMissing;
+    const c = M5Config.ofPtr(config) orelse return error.Mistral5ConfigMissing;
     return .{
-        .spec = @import("mistral5_state.zig").Spec.fromConfig(&c),
+        .spec = @import("mistral5_state.zig").Spec.fromConfig(c),
         .dim = c.dim,
         .limit = c.max_pos,
         .mtp_enabled = config.stream_mtp_head and c.mtp != null,
     };
 }
 
-pub fn checkKvQuant(kv: @import("../kv_quant_config.zig").KVQuantConfig) !void {
+pub fn checkKvQuant(_: *const Config, kv: @import("../kv_quant_config.zig").KVQuantConfig) !void {
     if (!@import("mistral5_flags.zig").storesKv(kv)) return error.Mistral5KvWidthUnsupported;
 }
 
@@ -46,8 +48,8 @@ pub fn coolerRows(config: *const Config) sched.CoolerRows {
     const resident = !@import("mistral5_load.zig").isStreamingActive(config);
     var result = sched.joinedCoolerRows(.{
         .expert_resident = resident,
-        .experts = if (config.mistral5) |*c| c.moe.num_experts else 0,
-        .top_k = if (config.mistral5) |*c| c.moe.top_k else 0,
+        .experts = if (M5Config.ofPtr(config)) |c| c.moe.num_experts else 0,
+        .top_k = if (M5Config.ofPtr(config)) |c| c.moe.top_k else 0,
         .cache_slots = config.expert_cache_slots,
         .on_engine = true,
         .override = row_cap_override,
@@ -223,15 +225,15 @@ pub fn padsBatch(_: *const Config) bool {
     return false;
 }
 
-pub fn tickClass(slot: *const Slot) sched.TickClass {
-    if (slot.state != .decoding or slot.top_logprobs != null) return .none;
+pub fn tickClass(slot: *const SlotConst) sched.TickClass {
+    if (!slot.is_decoding or slot.top_logprobs != null) return .none;
     if (slot.sampling.call_force) |cf| if (cf.pending()) return .none;
     return group_sched.drafterTickClass(slot, modelBatches);
 }
 
 pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
-    if (xfm.arch_state.mistral5.model == null) return false;
-    const r = ctx.arch_ctx.mistral5.request orelse return false;
+    if (state.ofConst(xfm).model == null) return false;
+    const r = state.requestOf(ctx) orelse return false;
     return r.verify == null and r.cache.pos > 0 and r.cache.pos == ctx.cache.step;
 }
 
@@ -269,15 +271,15 @@ const GroupTraits = struct {
     };
 
     pub fn modelOf(xfm: *const Trunk) ?Model {
-        return xfm.arch_state.mistral5.model;
+        return state.ofConst(xfm).model;
     }
 
     pub fn groupSched(xfm: *Trunk) *group_policy.GroupSchedState {
-        return &xfm.arch_state.mistral5.group_sched;
+        return &state.of(xfm).group_sched;
     }
 
     pub fn requestOf(ctx: *const ForwardCtx) ?Request {
-        return ctx.arch_ctx.mistral5.request;
+        return state.requestOf(ctx);
     }
 
     pub fn hasDrafter(xfm: *const Trunk) bool {
@@ -400,7 +402,7 @@ const GroupTraits = struct {
     };
 
     pub fn draftGroupWithCopy(
-        sch: *Scheduler,
+        sch: BatchCtx,
         allocator: std.mem.Allocator,
         _: *Trunk,
         m: Model,
@@ -641,7 +643,7 @@ pub fn evalGroupVerdicts(
 }
 
 pub fn batchedForward(
-    sch: *Scheduler,
+    sch: BatchCtx,
     allocator: std.mem.Allocator,
     xfm: *Trunk,
     batch: *[]*Slot,
@@ -674,7 +676,7 @@ pub fn prepareCommit(slot: *Slot) !void {
 
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const m = model.of(xfm) catch return null;
-    const r = if (slot.request) |*req| req.as(.mistral5) orelse return null else &m.own;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse return null else &m.own;
     if (m.kv_offload) |rt| r.offload_rt = rt;
     r.last_kvp_restored_entry = 0;
     m.last_kvp_restored_entry = 0;
@@ -702,78 +704,97 @@ test "mistral5 joined decode resident and streamed row limits" {
     const matrix = @import("sushi_exl3").device.forceMatrix(true);
     defer matrix.end();
     for ([_][]const u8{ fixtures.config, fixtures.flash_config }, [_][]const u8{ "mistral5", "mistral_large5" }) |json, name| {
-        const c = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, json);
-        var config: Config = .{ .model_type = name, .mistral5 = c };
-        try std.testing.expect(sched.batches(&config));
-        try std.testing.expectEqual(64, sched.staticRowCap(&config).?);
-        try std.testing.expectEqual(64, sched.rowCap(&config).?);
-        try std.testing.expect(!sched.facts(&config).pads_batch);
-        try std.testing.expectEqual(128, coolerRows(&config).rows);
-        var buf: [128]u8 = undefined;
-        try std.testing.expectEqualStrings("[cooler] one forward carries 64 rows", sched.coolerRowsLine(&buf, &config).?);
+        const c = try M5Config.parseParamsJson(std.testing.allocator, json);
+        var config: Config = .{ .model_type = name };
+        M5Config.set(&config, c);
+        try std.testing.expect(batches(&config));
+        try std.testing.expectEqual(@as(usize, 64), max_concurrent_slots);
+        try std.testing.expectEqual(@as(?usize, 64), rowCap(&config));
+        try std.testing.expect(!padsBatch(&config));
+        try std.testing.expectEqual(@as(usize, 128), coolerRows(&config).rows);
         config.expert_streaming = true;
         config.expert_cache_slots = 2;
-        try std.testing.expectEqual(1, coolerRows(&config).rows);
+        try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
         config.expert_cache_slots = 128;
         try std.testing.expectEqual(sched.streamedRowsCap(c.moe.num_experts, c.moe.top_k, 128, sched.hwJoinedRowsMax()), coolerRows(&config).rows);
         config.expert_resident = true;
-        try std.testing.expectEqual(128, coolerRows(&config).rows);
+        try std.testing.expectEqual(@as(usize, 128), coolerRows(&config).rows);
         const simd = @import("sushi_exl3").device.forceMatrix(false);
         defer simd.end();
-        try std.testing.expectEqual(16, coolerRows(&config).rows);
-        try std.testing.expectEqual(16, sched.rowCap(&config).?);
+        try std.testing.expectEqual(@as(usize, 16), coolerRows(&config).rows);
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&config));
     }
 }
 
 test "mistral5 joined decode eligibility and per-slot cache positions" {
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
-    xfm.config = .{ .model_type = "mistral5", .mistral5 = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config) };
-    defer xfm.config.mistral5.?.deinit(std.testing.allocator);
-    var loaded: @import("../model_registry.zig").LoadedModel = undefined;
-    loaded.config = &xfm.config;
+    xfm.config = .{ .model_type = "mistral5" };
+    M5Config.set(&xfm.config, try M5Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config));
+    defer if (M5Config.ofMut(&xfm.config)) |c| c.deinit(std.testing.allocator);
     xfm.arch = .mistral5;
-    loaded.handle = @import("../arch/handle.zig").handleOf(&xfm);
-    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &loaded);
-    slot.ctx.cache = &slot.cache;
+    var cache: @import("../trunk.zig").KVCache = .{ .entries = &.{}, .step = 0, .allocator = std.testing.allocator, .config = .dense };
+    var moe_seq_offset: usize = 0;
+    var req_slot: ?sched.NativeRequest = null;
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &moe_seq_offset,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    var legacy_gen: ?Generator = null;
+    var err_code: ?[]const u8 = null;
+    var cancelled = std.atomic.Value(bool).init(false);
+    var slot: Slot = .{
+        .raw = @ptrCast(&ctx),
+        .model = .{ .config = &xfm.config, .trunk = &xfm },
+        .cache = &cache,
+        .moe_seq_offset = &moe_seq_offset,
+        .request = &req_slot,
+        .ctx = &ctx,
+        .legacy_gen = &legacy_gen,
+        .error_code = &err_code,
+        .cancelled = &cancelled,
+    };
     var r: model.Request = .{ .limit = 32 };
-    slot.ctx.arch_ctx.mistral5.request = &r;
-    const group = [_]*ForwardCtx{&slot.ctx};
+    state.ctxOf(&ctx).request = &r;
+    const group = [_]*ForwardCtx{&ctx};
     try std.testing.expect(!modelBatches(&xfm));
     try std.testing.expect(batchArm(&xfm, &group) == null);
     var m: model.Model = undefined;
-    xfm.arch_state.mistral5.model = &m;
+    state.of(&xfm).model = &m;
     for ([_]bool{ false, true }) |stream| {
         xfm.config.expert_streaming = stream;
         xfm.config.expert_cache_slots = 128;
         try std.testing.expect(modelBatches(&xfm));
         try std.testing.expect(!padsBatch(&xfm.config));
         try std.testing.expectEqual(@min(64, coolerRows(&xfm.config).rows), rowCap(&xfm.config).?);
-        slot.state = .decoding;
-        slot.legacy_gen = null;
+        slot.is_decoding = true;
+        legacy_gen = null;
         slot.enable_mtp = false;
-        try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot));
+        try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot.asConst()));
         slot.enable_mtp = true;
-        slot.legacy_gen = Generator.initForTest(&xfm, slot.ctx, &.{}, std.testing.io);
-        slot.legacy_gen.?.drafter_on = true;
-        slot.legacy_gen.?.done = true;
-        try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot));
-        slot.legacy_gen.?.done = false;
-        try std.testing.expectEqual(sched.TickClass.rows_company, sched.tickClass(&slot));
+        legacy_gen = Generator.initForTest(&xfm, ctx, &.{}, std.testing.io);
+        legacy_gen.?.drafter_on = true;
+        legacy_gen.?.done = true;
+        try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot.asConst()));
+        legacy_gen.?.done = false;
+        try std.testing.expectEqual(sched.TickClass.rows_company, tickClass(&slot.asConst()));
         const policy = @import("../sched_policy.zig");
-        try std.testing.expectEqual(policy.TickBucket.rows, policy.bucketOf(.spec_active, tickClass(&slot), .{}));
+        try std.testing.expectEqual(policy.TickBucket.rows, policy.bucketOf(.spec_active, tickClass(&slot.asConst()), .{}));
         try std.testing.expectEqual(policy.TickBucket.batch, policy.bucketOf(.ok, .none, .{}));
         slot.sampling.presence_penalty = 1;
-        try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot));
+        try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot.asConst()));
         slot.sampling.presence_penalty = 0;
-        slot.state = .finished;
-        try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot));
+        slot.is_decoding = false;
+        try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot.asConst()));
         r.cache.pos = 0;
-        slot.cache.step = 0;
+        cache.step = 0;
         try std.testing.expect(batchArm(&xfm, &group) == null);
         r.cache.pos = 5;
         try std.testing.expect(batchArm(&xfm, &group) == null);
-        slot.cache.step = 5;
+        cache.step = 5;
         const arm = batchArm(&xfm, &group).?;
         try std.testing.expect(!arm.moe_positions and !arm.advances_offset);
         try r.beginVerify(&.{1});
@@ -781,17 +802,17 @@ test "mistral5 joined decode eligibility and per-slot cache positions" {
         r.abortVerify();
     }
     xfm.config.expert_cache_slots = 2;
-    slot.state = .decoding;
+    slot.is_decoding = true;
     try std.testing.expect(!batches(&xfm.config) and rowCap(&xfm.config) == null);
     try std.testing.expect(batchArm(&xfm, &.{}) == null);
-    try std.testing.expect(batchArm(&xfm, &.{ &slot.ctx, &slot.ctx }) == null);
-    try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot));
+    try std.testing.expect(batchArm(&xfm, &.{ &ctx, &ctx }) == null);
+    try std.testing.expectEqual(sched.TickClass.none, tickClass(&slot.asConst()));
 }
 
 test "mistral5 grouped costs and deferred observations belong to the loaded model" {
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
-    const st = &xfm.arch_state.mistral5;
+    const st = state.of(&xfm);
     const gs = &st.group_sched;
     gs.ensure(GroupTraits.cost_policy, true);
     try std.testing.expectEqual(8.0, gs.cost.base_ms);
