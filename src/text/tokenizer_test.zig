@@ -2965,20 +2965,20 @@ test "loadTokenizer: falls back to tekken.json and populates special_tokens for 
     defer compiled.deinit();
 
     const outside = [_][]const u8{"<s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT][AVAILABLE_TOOLS][][/AVAILABLE_TOOLS][INST]hi[/INST]"};
-    const turns = [_][]const u8{"[THINK]hmm[/THINK][TOOL_CALLS]fn[CALL_ID]1[ARGS]{}</s>"};
+    const turns = [_][]const u8{"[THINK]hmm[/THINK][TOOL_CALLS]fn[ARGS]{}</s>"};
     try tok.bindTemplate(.{ .facts = &compiled.facts, .outside = &outside, .turns = &turns }, &.{2}, &.{10});
 
-    // Framing and unused control tokens are masked in reserved_ids.
+    // Framing and unused control tokens (including legacy [CALL_ID]) are masked in reserved_ids.
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 3) != null); // [INST]
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 4) != null); // [/INST]
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 10) != null); // [IMG]
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 11) != null); // [SYSTEM_PROMPT]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 14) != null); // [CALL_ID] (unused in v15)
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 17) != null); // <SPECIAL_20>
     // Stop token, think tokens, and in-turn tool call tokens stay unmasked.
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 2) == null); // </s>
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 9) == null); // [TOOL_CALLS]
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 13) == null); // [ARGS]
-    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 14) == null); // [CALL_ID]
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 15) == null); // [THINK]
     try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 16) == null); // [/THINK]
 }
