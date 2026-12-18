@@ -4,6 +4,16 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## v1.11.0 — Mistral 5 (Nano & Flash), FAST6/FAST8, Faster DSv4.1 & Parallel Pulls (2026-12-18)
+
+- **Native Mistral 5 / NemoChonk support (`Nano-95B` & `Flash-422B`)**: Full Apple Silicon Cooler support for both `NemoChonk-Nano-95B-A7B-Preview` (`49.05 GiB`, 64 GB Mac ready) and `NemoChonk-Flash-422B-A24B-Preview` (`179.77 GiB`, 256 GB Mac resident — 65.3 GB smaller than uncut), including hybrid GDP/DSA attention, dead-pruned ragged `MXFP4` routed experts with one-shot `MXFP4 → INT8 NAX`, `FAST6-G1` dense trunk, `FAST8` embeddings/head and Pixtral 30L Vision tower, native Tekken v15 tokenization (`low`/`high`/`max` reasoning effort and v15 tool calling), continuous batching (`c=1..16`), Grouped MTP speculative decoding (`180.2 tok/s` Nano / `88.9 tok/s` Flash solo, `361.7` / `155.1 tok/s` aggregate at `c=4` on M5 Ultra 80c), Cooler SSD expert streaming, and standalone `bento` packing.
+- **DeepSeek-V4.1-1214 stability & M5 verify speedups**: Adds a zero-runtime-tax non-BOS 22-expert guard fixing short-prompt output collapse on `DeepSeek-V4.1-Flash-1214` (both on config metadata and checkpoint fingerprint), cuts speculative verify latency with 1-load `PAIR1` MoE, 4-split NAX attention, BF16 NAX `lm_head`, and `NAX_K32` multi-row EXL3 kernels, runs DeepSeek image prompts through macro prefill, and raises joined NAX decode up to 192 rows.
+- **Parallel downloads & serving ergonomics**: `sushi pull` and the Web UI now download shards over multiple parallel connections (default 2), `sushi serve` adds `--alias` to override the served model ID, `/count_tokens` accelerates BPE tokenization with compiled integer-ID tables and lock-free memoization, and layer-major calibration captures `head_rows` by default.
+- **Bento v3 & speculative reliability**: Upgrades `bento` with hybrid M5 NAX Hessians, orthogonal clamped Fisher allocation, and 8-bit embedding support; fixes resident speculative `fast_backoff` spirals, PLD copy-backoff contamination, Qwen4 QSA wide-region sizing cliffs, streamed static prefill rung flips, and Tensor Parallel `TpLost` shutdown / `/health` 503 reporting.
+- **Thanks**: Outside contributions from `@STRML` (1-load `PAIR1` MoE, 4-split NAX attention, BF16 NAX `lm_head`, `NAX_K32` EXL3 kernels, resident speculative backoff fixes, 192-row DSv4.1 joined decode, and zero-spawn multi-wire JACCL all-reduce), `@jasontitus` (compiled integer-ID BPE and lock-free piece memo for `/count_tokens`), `@odokododok` (DeepSeek-V4.1 image macro prefill and test hardening), and `@avion23` (DSv4.1 non-finite decode softmax guard and drafter copy guard).
+
+---
+
 ## v1.10.0 — DeepSeek-V4.1-1214, Low-RAM Engram, Standalone Bento & M5 Speedups (2026-12-16)
 
 Includes everything from `v1.10.0-dev1` below (experimental SSD KV offload, packed multi-request prefill, 64-row concurrency, and M5 Ultra NAX kernels) plus DeepSeek-V4.1-1214 pack support, explicit low-RAM Engram controls, standalone zero-MLX `bento`, single-dylib `mlx-serve` integration, and broad M5/streaming speedups.
