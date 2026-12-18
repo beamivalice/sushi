@@ -223,7 +223,7 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
 }
 
-fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
+pub fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const t = api.getShape(ids)[0];
     const x_dims = api.getShape(x);
     const w_dims = api.getShape(w);
@@ -240,6 +240,18 @@ fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale
     try cfg.addTemplate("UP", .{ .boolean = up });
     try cfg.addOutput(&.{ t * topk, n }, .float32);
     return api.launch1(try mlp.kernel(specs[1]), &.{ x, w, scales, ids }, &cfg);
+}
+
+pub fn mixNorm(values: A, weights: A, norm: A, eps: f32, latent_dim: c_int, topk: c_int) !A {
+    if (api.getShape(values)[1] != latent_dim) return error.TensorShape;
+    const t = api.getShape(weights)[0];
+    const epsilon = try api.newData(&eps, &.{1}, .float32);
+    defer api.free(epsilon);
+    var cfg: api.KernelConfig = .{ .grid = .{ 64, t, 1 }, .group = .{ 64, 1, 1 } };
+    try cfg.addOutput(&.{ t, latent_dim }, .bfloat16);
+    try cfg.addTemplate("D", .{ .int = latent_dim });
+    try cfg.addTemplate("TOPK", .{ .int = topk });
+    return api.launch1(try mlp.kernel(specs[2]), &.{ values, weights, norm, epsilon }, &cfg);
 }
 
 pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts) !A {
@@ -276,14 +288,7 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
         break :blk try project(hidden, bank.dense.w2, bank.dense.w2_scale, ids, n_exp, topk, opts.clamp_scale, false);
     };
     defer api.free(values);
-    if (api.getShape(values)[1] != latent_dim) return error.TensorShape;
-    const epsilon = try api.newData(&eps, &.{1}, .float32);
-    defer api.free(epsilon);
-    var cfg: api.KernelConfig = .{ .grid = .{ 64, t, 1 }, .group = .{ 64, 1, 1 } };
-    try cfg.addOutput(&.{ t, latent_dim }, .bfloat16);
-    try cfg.addTemplate("D", .{ .int = latent_dim });
-    try cfg.addTemplate("TOPK", .{ .int = if (bank == .ragged or use_nax) 0 else topk });
-    return api.launch1(try mlp.kernel(specs[2]), &.{ values, routes[1], norm, epsilon }, &cfg);
+    return mixNorm(values, routes[1], norm, eps, latent_dim, if (bank == .ragged or use_nax) 0 else topk);
 }
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {

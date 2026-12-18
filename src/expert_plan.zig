@@ -99,6 +99,10 @@ pub const ExpertBill = struct { expert_bytes: u64, shape: quant.StoreShape = .{}
 pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
+        .mxfp4_w12, .mxfp4_w12_ragged => {
+            const b = try quant.mxfp4W12BillFromCatalog(catalog, geometry, layout);
+            return .{ .expert_bytes = b.expert_bytes, .shape = b.shape };
+        },
         .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
             var store = try quant.QuantStore.openForLayoutFromCatalogWithMode(allocator, catalog, geometry, layout, false);
             defer store.deinit();
@@ -111,6 +115,15 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
 pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
+        .mxfp4_w12, .mxfp4_w12_ragged => {
+            if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+                return expertBillFromCatalog(allocator, cat, geometry, layout);
+            }
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
+            defer cat.deinit();
+            return expertBillFromCatalog(allocator, &cat, geometry, layout);
+        },
         .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
             if (CheckpointCatalog.currentFor(model_dir)) |cat| {
                 return expertBillFromCatalog(allocator, cat, geometry, layout);

@@ -53,6 +53,7 @@ const ragged = @import("mistral5_lossless_kernels.zig");
 pub const Bank = union(enum) {
     dense: struct { w1: Arr, w1_scale: Arr, w2: Arr, w2_scale: Arr },
     ragged: ragged.RaggedBank,
+    streamed: u16,
 };
 pub const BlockW = struct {
     attention_connection: WideConnW,
@@ -83,7 +84,11 @@ pub const ModelWeights = struct {
     has_vision: bool,
 
     pub fn init(allocator: std.mem.Allocator, config: *const Config, weights: *const Weights, has_vision: bool) !ModelWeights {
-        var reader = Reader{ .weights = weights };
+        return initOpt(allocator, config, weights, has_vision, false);
+    }
+
+    pub fn initOpt(allocator: std.mem.Allocator, config: *const Config, weights: *const Weights, has_vision: bool, stream_experts: bool) !ModelWeights {
+        var reader = Reader{ .weights = weights, .stream_experts = stream_experts };
         return describe(allocator, config, &reader, has_vision);
     }
 
@@ -119,6 +124,11 @@ pub const Kind = enum {
 };
 const Reader = struct {
     weights: *const Weights,
+    stream_experts: bool = false,
+
+    pub fn skipTrunkExperts(self: *const Reader) bool {
+        return self.stream_experts;
+    }
     pub fn fusedFast6G1(self: *Reader, p: []const u8, comptime out_name: []const u8, _: []const []const u8, rows: []const c_int, k: c_int) !DenseLin {
         const n = try projectionRows(rows);
         return .{
@@ -185,6 +195,11 @@ const Reader = struct {
     }
 };
 
+pub fn bindRaggedBankForTest(weights: *const Weights, p: []const u8, m: cfg.MoeConfig) !@import("mistral5_lossless_kernels.zig").RaggedBank {
+    var reader = Reader{ .weights = weights };
+    return reader.bank(p, m);
+}
+
 fn dimCast(v: u64) !c_int {
     if (v == 0 or v > std.math.maxInt(c_int)) return error.InvalidGeometry;
     return @intCast(v);
@@ -217,6 +232,7 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
         .norm = try r.get("", "norm.weight", &.{dim}, .bf16),
         .read_logit = try r.get("", "wide_residual_readout.read_logit", &.{streams}, .widen),
     };
+    var moe_idx: u16 = 0;
     for (layers, 0..) |layer, i| {
         if (layer.mixer_sublayer >= sub_map.len or sub_map[layer.mixer_sublayer] != i) return error.InvalidSublayer;
         var buf: [32]u8 = undefined;
@@ -236,10 +252,11 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
         const f = if (layer.ffn == .moe) p else try std.fmt.bufPrint(&fbuf, "layers.{d}.", .{sub});
         b.ffn_connection = try conn(r, f, "ffn", streams);
         b.ffn_norm = try r.get(f, "ffn_norm.weight", &.{dim}, .bf16);
-        b.ffn = if (layer.ffn == .moe)
-            .{ .moe = try moe(r, f, config, false, config.moe.shortcut_moe) }
-        else
-            .{ .dense = try mlp(r, f, "ffn.ffn", dim, hidden_dim, config.fp8_trunk, config.pack) };
+        b.ffn = if (layer.ffn == .moe) blk: {
+            const idx = moe_idx;
+            moe_idx += 1;
+            break :blk .{ .moe = try moe(r, f, config, false, config.moe.shortcut_moe, idx) };
+        } else .{ .dense = try mlp(r, f, "ffn.ffn", dim, hidden_dim, config.fp8_trunk, config.pack) };
     }
     if (config.mtp) |head| {
         const p = "mtp_layers.0.";
@@ -252,7 +269,7 @@ pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype,
             .attention_norm = try r.get(p, "attention_norm.weight", &.{dim}, .bf16),
             .attention = try dsa(r, p, config, head.dsa),
             .ffn_norm = try r.get(p, "ffn_norm.weight", &.{dim}, .bf16),
-            .moe = try moe(r, p, config, true, head.shortcut_moe),
+            .moe = try moe(r, p, config, true, head.shortcut_moe, 0),
         };
     }
     return result;
@@ -413,7 +430,7 @@ fn mlp(r: anytype, p: []const u8, comptime name: []const u8, dim: c_int, n: c_in
         .w2 = try linear(r, p, name ++ ".w2", dim, n, scaled, pack),
     };
 }
-fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_shortcut: bool) !LatentMoeW {
+fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_shortcut: bool, moe_idx: u16) !LatentMoeW {
     const m = config.moe;
     const dim = try dimCast(config.dim);
     const streams = try dimCast(config.wide_res.num_streams);
@@ -421,6 +438,7 @@ fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_short
     const latent = try dimCast(m.latent_dim);
     const hidden = try dimCast(m.expert_hidden_dim);
     const shared_hidden = try mulDim(m.num_shared_experts, m.expert_hidden_dim);
+    const skip_bank = !is_mtp and @hasDecl(@TypeOf(r.*), "skipTrunkExperts") and r.skipTrunkExperts();
     return .{
         .shortcut_moe_pre_norm = if (has_shortcut) try r.get(p, "shortcut_moe_pre_norm.weight", &.{dim}, .bf16) else null,
         .shortcut_read_logit = if (!is_mtp and has_shortcut) try r.get(p, "shortcut_moe_reader.read_logit", &.{streams}, .widen) else null,
@@ -430,12 +448,17 @@ fn moe(r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_short
         .routed_expert_norm = try r.get(p, "routed_expert_norm.weight", &.{latent}, .bf16),
         .routed_expert_up_proj = try linear(r, p, "routed_expert_up_proj", dim, latent, false, config.pack),
         .shared_experts = try mlp(r, p, "shared_experts", dim, shared_hidden, config.fp8_trunk, config.pack),
-        .bank = if (config.pack != null) .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack } else .{ .dense = .{
-            .w1 = try r.get(p, "experts.w1.weight", &.{ e_cnt, hidden, try divDim(latent, 2) }, .experts),
-            .w1_scale = try r.get(p, "experts.w1.weight_scale", &.{ e_cnt, hidden, try divDim(latent, 32) }, .experts),
-            .w2 = try r.get(p, "experts.w2.weight", &.{ e_cnt, latent, try divDim(hidden, 2) }, .experts),
-            .w2_scale = try r.get(p, "experts.w2.weight_scale", &.{ e_cnt, latent, try divDim(hidden, 32) }, .experts),
-        } },
+        .bank = if (skip_bank)
+            .{ .streamed = moe_idx }
+        else if (config.pack != null)
+            .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack }
+        else
+            .{ .dense = .{
+                .w1 = try r.get(p, "experts.w1.weight", &.{ e_cnt, hidden, try divDim(latent, 2) }, .experts),
+                .w1_scale = try r.get(p, "experts.w1.weight_scale", &.{ e_cnt, hidden, try divDim(latent, 32) }, .experts),
+                .w2 = try r.get(p, "experts.w2.weight", &.{ e_cnt, latent, try divDim(hidden, 2) }, .experts),
+                .w2_scale = try r.get(p, "experts.w2.weight_scale", &.{ e_cnt, latent, try divDim(hidden, 32) }, .experts),
+            } },
     };
 }
 

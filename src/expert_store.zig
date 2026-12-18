@@ -50,6 +50,8 @@ pub const Geometry = struct {
     /// Exclusive upper bound on routed expert layers (`[first_moe_layer .. moeEnd())`);
     /// null defaults to `layers` (no trailing dense layers).
     last_moe_layer_excl: ?u16 = null,
+    /// Exact count of routed MoE layers when MoE blocks are non-contiguous inside `[first_moe_layer .. moeEnd())`.
+    moe_layer_count: ?u16 = null,
     /// The arch never asks one route for more distinct experts than a layer's cache holds (it routes in groups of at
     /// most the cache's slots): the store keeps no union workspace and the fill peak is the cache's.
     union_within_cache: bool = false,
@@ -125,7 +127,9 @@ pub fn isExpertStreamingArch(model_type: []const u8) bool {
 /// `bf16_split` holds three separate 3D BF16 banks (`model.layers.L.moe.{gate,up,down}_proj.weight`).
 /// `mxfp4_w123` is `mxfp4_individual` under DeepSeek's names (`layers.L.ffn.experts.E.w1|w3|w2`, `.scale`),
 /// with routed experts in every layer.
-pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, fp8_individual };
+/// `mxfp4_w12` and `mxfp4_w12_ragged` are two-matrix MXFP4 routed experts (`layers.S.experts.E.w{1,2}.weight`
+/// or compacted ragged `layers.S.experts.expert_h` + `.offsets`).
+pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual };
 
 pub const Component = pack.Component;
 pub const component_count = pack.component_count;
@@ -251,7 +255,10 @@ pub fn streamingLayoutOfDirRange(allocator: std.mem.Allocator, io: std.Io, model
     }
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
     defer dir.close(io);
-    const raw = try dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024));
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => try dir.readFileAlloc(io, "consolidated.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)),
+        else => return err,
+    };
     defer allocator.free(raw);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
@@ -561,6 +568,7 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
             std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
         .mxfp4_individual => parseMxfp4IndividualKey(key) == .valid,
         .mxfp4_w123 => parseW123Key(key) == .valid,
+        .mxfp4_w12, .mxfp4_w12_ragged => std.mem.startsWith(u8, key, "layers.") and std.mem.indexOf(u8, key, ".experts.") != null,
     };
 }
 
@@ -968,6 +976,9 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightM
         if (hasAnyExl3KeyAny(map)) return null;
         return .bf16_split;
     }
+    if (source == .mxfp4_w12) {
+        return detectMxfp4W12Layout(map);
+    }
     const mimo = source == .flat_banks;
     const layout = layoutFromWeightMapWithFirstMoe(map, moe_end, first_moe_layer, mimo) orelse return null;
     if (layout == .mxfp4_split or layout == .mxfp4_individual) {
@@ -1020,7 +1031,10 @@ pub fn layoutOfDirRange(
     }
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
     defer dir.close(io);
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null;
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => dir.readFileAlloc(io, "consolidated.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null,
+        else => return null,
+    };
     defer allocator.free(raw);
     return layoutFromIndexJsonRange(allocator, model_type, raw, layers, first_moe_layer, last_moe_layer_excl);
 }
@@ -1090,9 +1104,83 @@ pub fn loadDrop(allocator: std.mem.Allocator, model_dir: []const u8, geometry: G
 }
 
 pub fn moeLayerCount(geometry: Geometry) u16 {
+    if (geometry.moe_layer_count) |n| return n;
     const end = geometry.moeEnd();
     if (end > geometry.layers or geometry.first_moe_layer >= end) return 0;
     return end - geometry.first_moe_layer;
+}
+
+fn detectMxfp4W12Layout(map: WeightMap) ?Layout {
+    var has_ragged_h = false;
+    var has_ragged_off = false;
+    var has_dense_w1 = false;
+    var has_dense_w2 = false;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key;
+        if (!std.mem.startsWith(u8, key, "layers.")) continue;
+        if (std.mem.indexOf(u8, key, ".experts.") == null) continue;
+        if (entry.value == null) return null;
+        if (std.mem.endsWith(u8, key, ".experts.expert_h")) {
+            has_ragged_h = true;
+        } else if (std.mem.endsWith(u8, key, ".experts.offsets")) {
+            has_ragged_off = true;
+        } else if (std.mem.endsWith(u8, key, ".w1.weight")) {
+            has_dense_w1 = true;
+        } else if (std.mem.endsWith(u8, key, ".w2.weight")) {
+            has_dense_w2 = true;
+        }
+    }
+    if (has_ragged_h and has_ragged_off) return .mxfp4_w12_ragged;
+    if (has_ragged_h or has_ragged_off) return null;
+    if (has_dense_w1 and has_dense_w2) return .mxfp4_w12;
+    return null;
+}
+
+/// Exact two-matrix MXFP4 per-expert payload bytes (`w1`, `w1_scale`, `w2`, `w2_scale`) for latent dim `hidden`
+/// and expert width `intermediate`.
+pub fn mxfp4W12ExpertBytes(hidden: u32, intermediate: u32) !u64 {
+    if (hidden == 0 or intermediate == 0 or hidden % 32 != 0 or intermediate % 32 != 0)
+        return error.InvalidExpertGeometry;
+    const l: u64 = hidden;
+    const h: u64 = intermediate;
+    const w1 = try std.math.mul(u64, h, l / 2);
+    const s1 = try std.math.mul(u64, h, l / 32);
+    const w2 = try std.math.mul(u64, l, h / 2);
+    const s2 = try std.math.mul(u64, l, h / 32);
+    return try std.math.add(u64, try std.math.add(u64, w1, s1), try std.math.add(u64, w2, s2));
+}
+
+pub const Mxfp4W12Bill = struct {
+    expert_bytes: u64,
+    shape: StoreShape,
+};
+
+/// Pure O(N_tensors) catalog billing for two-matrix MXFP4 routed experts (dense or compacted ragged).
+/// Uses `union_sets = 0` because multi-wave execution streams directly through the per-layer cache slab.
+pub fn mxfp4W12BillFromCatalog(catalog: *const CheckpointCatalog, geometry: Geometry, layout: Layout) !Mxfp4W12Bill {
+    const layers: u64 = moeLayerCount(geometry);
+    const experts: u64 = geometry.kept();
+    if (layers == 0 or experts == 0) return error.InvalidExpertGeometry;
+    const dense_per = try mxfp4W12ExpertBytes(geometry.hidden, geometry.intermediate);
+    const dense_all = try std.math.mul(u64, try std.math.mul(u64, layers, experts), dense_per);
+    if (layout == .mxfp4_w12) {
+        return .{
+            .expert_bytes = dense_per,
+            .shape = .{ .union_sets = 0, .all_bytes = dense_all },
+        };
+    }
+    var ragged_all: u64 = 0;
+    for (catalog.tensors) |*entry| {
+        if (catalog.get(entry.name) != entry) continue;
+        if (isRoutedExpertKey(.mxfp4_w12_ragged, entry.name)) {
+            ragged_all +|= entry.nbytes;
+        }
+    }
+    return .{
+        .expert_bytes = dense_per,
+        .shape = .{ .union_sets = 0, .all_bytes = if (ragged_all > 0) ragged_all else dense_all },
+    };
 }
 
 /// The nine leading-index banks of a streamed quantized expert pack, resolved
@@ -1630,7 +1718,7 @@ fn populateExl3GroupedLayer(
                 var outer: u64 = 1;
                 for (1..ax) |di| outer *= region.shape[di];
                 var inner: u64 = 2; // u16 & f16 are both 2 bytes
-                for (ax + 1 .. region.rank) |di| inner *= region.shape[di];
+                for (ax + 1..region.rank) |di| inner *= region.shape[di];
                 const run_bytes = ax_dim * inner;
                 const grain_bytes = run_bytes / sl.grains;
                 lo_off = @as(u64, sl.lo) * grain_bytes;
@@ -1915,7 +2003,6 @@ test "quantized expert geometry solves bits and group size from packed shapes" {
 }
 
 test "routed expert layout is read off the weight map" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const fused =
@@ -1959,7 +2046,6 @@ test "an EXL3 index is the EXL3 layout when the codebook table is named in confi
 }
 
 test "layout resolution is qwen4_exp only: the same index declares nothing for another arch" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const fused =
@@ -1990,7 +2076,6 @@ test "mxfp4 geometry proves native U32/U8 biasless 4-bit group-32 storage" {
 }
 
 test "mxfp4 layout requires the complete converter bank and never claims the raw HF source" {
-
     try test_note.needArchs(&.{"mimo2"});
     const t = std.testing;
     const mxfp4_index =
@@ -2026,7 +2111,6 @@ test "mxfp4 layout requires the complete converter bank and never claims the raw
 }
 
 test "mxfp4 individual source detection requires every expert pair and rejects mixed families" {
-
     try test_note.needArchs(&.{"mimo2"});
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -2201,7 +2285,6 @@ fn stackedExl3IndexJson(allocator: std.mem.Allocator, layers: u16, first_moe: u1
 }
 
 test "mimo_v2 EXL3 stacked experts resolve as a layout and keep the dense prefix" {
-
     try test_note.needArchs(&.{"mimo2"});
     const t = std.testing;
     const index = try stackedExl3IndexJson(t.allocator, 3, 1);
@@ -2233,7 +2316,6 @@ test "mimo_v2 EXL3 beside an MXFP4 bank is a mixed pack and resolves to nothing"
 }
 
 test "mimo_v2 is the only additional expert streaming architecture" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     const t = std.testing;
     try t.expect(isExpertStreamingArch("qwen4_exp"));
@@ -2243,7 +2325,6 @@ test "mimo_v2 is the only additional expert streaming architecture" {
 }
 
 test "GLM BF16 individual index recognizes separate gate up down experts" {
-
     try test_note.needArchs(&.{"glm5"});
     const t = std.testing;
     const raw =
@@ -2277,7 +2358,6 @@ test "DeepSeek expert keys round trip and the layout claims only the trunk's exp
 }
 
 test "GLM EXL3 index uses native source nesting and refuses mixed expert formats" {
-
     try test_note.needArchs(&.{"glm5"});
     const raw =
         \\{"weight_map":{
@@ -2343,7 +2423,6 @@ test "a cached shard header types f16 and u16 tensors as the uncached read does"
 }
 
 test "streamingLayoutOfDir names the layout of a supported arch and refuses any other" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -2403,7 +2482,7 @@ pub fn writeTinyBf16SplitCheckpoint(
             const mapping = try std.fmt.allocPrint(allocator, "{s}\"{s}\":\"bf16-split.safetensors\"", .{ sep, key });
             defer allocator.free(mapping);
             try index.appendSlice(allocator, mapping);
-            try plans.append(allocator, .{ .offset = payload_len, .len = len, .tag = layer_usize * 11 + @as(usize, @intFromEnum(projection)) * 3 + 1 });
+            try plans.append(allocator, .{ .offset = payload_len, .len = len, .tag = layer_usize * 11 + @as(usize, @backingInt(projection)) * 3 + 1 });
             payload_len = std.math.add(u64, payload_len, len) catch return error.InvalidExpertGeometry;
             entry_count += 1;
         }

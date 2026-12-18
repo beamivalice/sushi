@@ -39,11 +39,13 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
 
 ## What streams
 
-One engine (`expert_stream.Engine`) streams every served model, keyed by the checkpoint's routed-expert layout, and
+The shared engine (`expert_stream.Engine`) streams the models in the table below, keyed by the checkpoint's routed-expert layout, and
 one plan (`model_load/streaming.planExpertStreaming`) sizes it for `serve`/`run`, the registry's cold-load gate and `sushi kld`.
 Each forward runs its own resident expert kernels on slab-local ids, so a streamed forward is bit-identical to the
 resident one; the ledger bills from the stored headers, a slot sized to the widest layer rate. The trunk (and MiMo's
 coarse lm_head) stays resident; with no budget a pack loads resident.
+
+Mistral 5 uses its own Cooler `StreamEngine` for dense and ragged MXFP4 trunk experts. The MTP head stays resident when enabled. Ragged waves pad or split routed pairs to preserve the original token batch’s choice of FP32 or NAX at the 16-row boundary.
 
 | Model | Checkpoint | Layout | `serve`, `run`, `kld compare` | `kld capture` |
 |---|---|---|---|---|

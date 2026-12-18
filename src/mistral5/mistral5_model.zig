@@ -9,6 +9,8 @@ const mtp = @import("mistral5_mtp.zig");
 const fwd = @import("mistral5_forward.zig");
 const media = @import("mistral5_media.zig");
 const vision_mod = @import("mistral5_vision.zig");
+const load_mod = @import("mistral5_load.zig");
+const stream_mod = @import("mistral5_stream.zig");
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
 const Mode = enum { last, all, hidden };
@@ -192,6 +194,7 @@ pub const Model = struct {
     config: config.Config,
     storage: trunk.Weights,
     weights: schema.ModelWeights,
+    stream: ?*stream_mod.StreamEngine = null,
     s: api.Stream,
     mtp_enabled: bool,
     plain_keep_hidden: bool = true,
@@ -200,6 +203,7 @@ pub const Model = struct {
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         var c = cfg.mistral5 orelse return error.Mistral5ConfigMissing;
         if (!cfg.stream_mtp_head) c.mtp = null;
+        const streaming = load_mod.isStreamingActive(cfg);
         const m = try a.create(Model);
         errdefer a.destroy(m);
         var vision_keys: std.ArrayList([]const u8) = .empty;
@@ -214,7 +218,14 @@ pub const Model = struct {
         var remaining = trunk.Weights.init(w.allocator);
         errdefer remaining.deinit();
         try remaining.map.ensureTotalCapacity(@intCast(vision_keys.items.len));
-        const bound = try schema.ModelWeights.init(a, &c, w, cfg.has_vision);
+        var bound = try schema.ModelWeights.initOpt(a, &c, w, cfg.has_vision, streaming);
+        errdefer bound.deinit(a);
+        const expert_stream: ?*stream_mod.StreamEngine = if (streaming) blk: {
+            const dir = cfg.expert_source_dir orelse return error.MissingExpertSourceDir;
+            const slots = if (cfg.expert_cache_slots > 0) cfg.expert_cache_slots else 2;
+            break :blk try stream_mod.StreamEngine.init(a, std.Io.Threaded.global_single_threaded.io(), dir, &c, slots);
+        } else null;
+        errdefer if (expert_stream) |es| es.deinit();
         var storage = w.*;
         for (vision_keys.items) |k| {
             if (storage.map.fetchRemove(k)) |kv| {
@@ -226,6 +237,7 @@ pub const Model = struct {
             .config = c,
             .storage = storage,
             .weights = bound,
+            .stream = expert_stream,
             .s = s,
             .mtp_enabled = c.mtp != null,
             .own = .{
@@ -241,6 +253,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         self.own.deinit();
+        if (self.stream) |st| st.deinit();
         self.weights.deinit(self.allocator);
         self.storage.deinit();
         self.allocator.destroy(self);

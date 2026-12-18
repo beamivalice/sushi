@@ -16,6 +16,10 @@ pub fn isVisionKey(name: []const u8) bool {
     return false;
 }
 
+pub fn isTrunkExpertKey(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "layers.") and std.mem.indexOf(u8, name, ".experts.") != null;
+}
+
 const Piece = struct {
     fd: std.c.fd_t,
     offset: u64,
@@ -163,6 +167,11 @@ pub const Plan = struct {
     outputs: std.ArrayList(Output) = .empty,
     consumed: usize = 0,
     checks: std.ArrayList(ScaleCheck) = .empty,
+    skip_trunk_experts: bool = false,
+
+    pub fn skipTrunkExperts(self: *const Plan) bool {
+        return self.skip_trunk_experts;
+    }
 
     pub fn fusedFast6G1(self: *Plan, p: []const u8, out_name: []const u8, names: []const []const u8, rows: []const c_int, k: c_int) !schema.DenseLin {
         const a = self.src.arena.allocator();
@@ -231,7 +240,11 @@ pub const Plan = struct {
     }
 
     pub fn init(src: *Source, config: *const Config, load_vision: bool) !Plan {
-        var self = Plan{ .src = src };
+        return initWithOptions(src, config, load_vision, false);
+    }
+
+    pub fn initWithOptions(src: *Source, config: *const Config, load_vision: bool, skip_trunk_experts: bool) !Plan {
+        var self = Plan{ .src = src, .skip_trunk_experts = skip_trunk_experts };
         const a = src.arena.allocator();
         _ = try schema.describe(a, config, &self, src.has_vision);
         if (load_vision and config.vision != null) {
@@ -240,6 +253,12 @@ pub const Plan = struct {
             var keys = src.entries.keyIterator();
             while (keys.next()) |key| {
                 if (isVisionKey(key.*)) self.consumed += 1;
+            }
+        }
+        if (skip_trunk_experts) {
+            var keys = src.entries.keyIterator();
+            while (keys.next()) |key| {
+                if (isTrunkExpertKey(key.*)) self.consumed += 1;
             }
         }
         if (config.mtp == null) {

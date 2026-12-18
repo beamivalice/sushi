@@ -1,0 +1,1827 @@
+//! Cooler-native SSD expert streaming for Mistral 5 (uncut dense MXFP4 and compacted ragged MXFP4).
+//! Strictly MLX-free (`cooler-no-mlx-import` compliant): allocates one contiguous `api.ExternalSlab`
+//! (`MTLStorageModeShared`, wired-pinned) per MoE layer, uses `expert_stream/cache.zig`'s pure LRU
+//! `GroupCache`, reads misses in parallel with `F_NOCACHE` via `expert_io.IoPool`, and dispatches
+//! straight into the existing `mistral5_moe`, `mistral5_mxfp4_nax`, and `mistral5_lossless_kernels`
+//! banks so Wave-4 kernel optimizations apply without duplicating kernel bodies.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const cache_mod = @import("../expert_stream/cache.zig");
+const expert_io = @import("../expert_io.zig");
+const expert_stats = @import("../expert_stats.zig");
+const io_util = @import("../io_util.zig");
+const log = @import("../log.zig");
+const timeline = @import("../timeline_trace.zig");
+const cfg = @import("mistral5_config.zig");
+const lossless = @import("mistral5_lossless_kernels.zig");
+const nax_min_rows = lossless.nax_min_rows;
+const moe_mod = @import("mistral5_moe.zig");
+const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
+const store = @import("mistral5_store.zig");
+
+const Allocator = std.mem.Allocator;
+const Arr = api.Arr;
+const GroupCache = cache_mod.GroupCache;
+const RouteScratch = cache_mod.RouteScratch;
+
+pub const LayoutKind = enum { dense, ragged };
+
+const slab_align: usize = 256;
+const page_align: usize = 4096;
+
+fn alignUp(n: usize, a: usize) usize {
+    return std.mem.alignForward(usize, n, a);
+}
+
+pub const FileSpan = struct {
+    file_idx: u16 = 0,
+    offset: u64 = 0,
+    len: u64 = 0,
+};
+
+pub const DenseExpertSpan = struct {
+    w1: FileSpan = .{},
+    ws1: FileSpan = .{},
+    w2: FileSpan = .{},
+    ws2: FileSpan = .{},
+};
+
+pub const RaggedScaleMeta = struct {
+    mode: u8 = 0,
+    mode_rel: u32 = 0,
+    /// Mode 0 raw scales or Mode 1/2 packed 2-bit codes (relative to expert `start`).
+    data_rel: u32 = 0,
+    data_len: u32 = 0,
+    /// Mode 1 LUT (4 bytes) or Mode 2 row_base (`rows` bytes), relative to expert `start`.
+    aux_rel: u32 = 0,
+    aux_len: u32 = 0,
+    esc_idx_rel: u32 = 0,
+    esc_val_rel: u32 = 0,
+    esc_count: u32 = 0,
+};
+
+pub const RaggedExpertSpan = struct {
+    file_idx: u16 = 0,
+    start: u64 = 0,
+    total_len: u32 = 0,
+    h: u32 = 0,
+    w1_rel: u32 = 0,
+    w1_len: u32 = 0,
+    w2_rel: u32 = 0,
+    w2_len: u32 = 0,
+    ws1: RaggedScaleMeta = .{},
+    ws2: RaggedScaleMeta = .{},
+};
+
+const DenseSlotBank = struct {
+    w1: Arr = api.none,
+    w1_scale: Arr = api.none,
+    w2: Arr = api.none,
+    w2_scale: Arr = api.none,
+    off_w1: usize = 0,
+    off_ws1: usize = 0,
+    off_w2: usize = 0,
+    off_ws2: usize = 0,
+    slot_w1: usize = 0,
+    slot_ws1: usize = 0,
+    slot_w2: usize = 0,
+    slot_ws2: usize = 0,
+
+    fn deinit(self: *DenseSlotBank) void {
+        api.free(self.w1);
+        api.free(self.w1_scale);
+        api.free(self.w2);
+        api.free(self.w2_scale);
+        self.* = .{};
+    }
+};
+
+const RaggedSlotBank = struct {
+    bank: lossless.RaggedBank = undefined,
+    initialized: bool = false,
+    max_h: u32 = 32,
+    off_w1: usize = 0,
+    off_w2: usize = 0,
+    off_ws1: usize = 0,
+    off_ws2: usize = 0,
+    off_expert_h: usize = 0,
+    slot_w1: usize = 0,
+    slot_w2: usize = 0,
+    slot_ws1: usize = 0,
+    slot_ws2: usize = 0,
+
+    fn freeScales(s: *lossless.Scales) void {
+        api.free(s.raw);
+        api.free(s.codes);
+        api.free(s.scale_mode);
+        api.free(s.lut);
+        api.free(s.row_base);
+        api.free(s.row_off);
+        api.free(s.esc_off);
+        api.free(s.esc_idx);
+        api.free(s.esc_val);
+    }
+
+    fn deinit(self: *RaggedSlotBank) void {
+        if (!self.initialized) return;
+        api.free(self.bank.expert_h);
+        api.free(self.bank.w1_data);
+        api.free(self.bank.w2_data);
+        api.free(self.bank.w1_offs16);
+        api.free(self.bank.w2_offs16);
+        api.free(self.bank.ws1_offs);
+        api.free(self.bank.ws2_offs);
+        freeScales(&self.bank.ws1);
+        freeScales(&self.bank.ws2);
+        self.initialized = false;
+    }
+};
+
+const SlotBank = union(LayoutKind) {
+    dense: DenseSlotBank,
+    ragged: RaggedSlotBank,
+};
+
+const LayerCache = struct {
+    cache: GroupCache,
+    slots: u16,
+    slab: *api.ExternalSlab,
+    bank: SlotBank,
+    max_h: u32,
+    hits_total: u64 = 0,
+    misses_total: u64 = 0,
+    evictions_total: u64 = 0,
+
+    fn deinitViews(self: *LayerCache) void {
+        switch (self.bank) {
+            .dense => |*b| b.deinit(),
+            .ragged => |*b| b.deinit(),
+        }
+    }
+};
+
+pub const MissEntry = struct {
+    expert: u16,
+    slot: u16,
+};
+
+pub const StatsSnapshot = struct {
+    routes: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    fill_bytes: u64 = 0,
+    fill_ns: u64 = 0,
+};
+
+fn readU32Le(bytes: []const u8, idx: usize) u32 {
+    return std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little);
+}
+
+/// Losslessly decodes a Mistral 5 Mode 0/1/2 UE8M0 scale payload into flat `[rows * cols]` raw bytes,
+/// validating mode, lengths, and strictly increasing escape indices.
+pub fn decodeRaggedScales(
+    mode: u8,
+    data: []const u8,
+    aux: []const u8,
+    esc_idx_bytes: []const u8,
+    esc_val: []const u8,
+    rows: usize,
+    cols: usize,
+    out_raw: []u8,
+) !void {
+    const total = rows * cols;
+    if (out_raw.len < total) return error.InvalidScale;
+    if (total == 0) return;
+    switch (mode) {
+        0 => {
+            if (data.len != total) return error.InvalidScale;
+            @memcpy(out_raw[0..total], data);
+        },
+        1 => {
+            if (aux.len != 4) return error.InvalidScale;
+            const need_codes = (total + 3) / 4;
+            if (data.len != need_codes) return error.InvalidScale;
+            const esc_count = esc_val.len;
+            if (esc_idx_bytes.len != esc_count * 4) return error.InvalidScale;
+            var esc_pos: usize = 0;
+            for (0..total) |idx| {
+                const code = (data[idx >> 2] >> @intCast(2 * (idx & 3))) & 3;
+                if (code != 3) {
+                    out_raw[idx] = aux[code];
+                } else {
+                    if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
+                    out_raw[idx] = esc_val[esc_pos];
+                    esc_pos += 1;
+                }
+            }
+            if (esc_pos != esc_count) return error.InvalidScale;
+        },
+        2 => {
+            if (aux.len != rows) return error.InvalidScale;
+            const row_stride = (cols + 3) / 4;
+            if (data.len != rows * row_stride) return error.InvalidScale;
+            const esc_count = esc_val.len;
+            if (esc_idx_bytes.len != esc_count * 4) return error.InvalidScale;
+            var esc_pos: usize = 0;
+            for (0..rows) |r| {
+                const base = aux[r];
+                const row_codes = data[r * row_stride ..][0..row_stride];
+                for (0..cols) |c| {
+                    const idx = r * cols + c;
+                    const code = (row_codes[c >> 2] >> @intCast(2 * (c & 3))) & 3;
+                    if (code != 3) {
+                        out_raw[idx] = base +% code;
+                    } else {
+                        if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
+                        out_raw[idx] = esc_val[esc_pos];
+                        esc_pos += 1;
+                    }
+                }
+            }
+            if (esc_pos != esc_count) return error.InvalidScale;
+        },
+        else => return error.InvalidScale,
+    }
+}
+
+/// Deduplicates `ids` into `out_unique` (cached hits first, then uncached misses) so multi-wave
+/// execution always consumes resident hits in wave 0 before any eviction occurs.
+pub fn collectHitsFirst(
+    ids: []const u32,
+    num_experts: usize,
+    cached_mask: []const bool,
+    seen: []bool,
+    out_unique: []u16,
+) !usize {
+    @memset(seen[0..num_experts], false);
+    var hits_n: usize = 0;
+    var misses_n: usize = 0;
+    // First pass: mark seen and place cached hits at the front.
+    for (ids) |raw_e| {
+        if (raw_e >= num_experts) return error.ExpertOutOfRange;
+        const e: usize = @intCast(raw_e);
+        if (seen[e]) continue;
+        seen[e] = true;
+        if (cached_mask[e]) {
+            out_unique[hits_n] = @intCast(e);
+            hits_n += 1;
+        } else {
+            misses_n += 1;
+        }
+    }
+    if (misses_n == 0) return hits_n;
+    // Second pass: append misses in deterministic first-seen order.
+    var pos = hits_n;
+    for (ids) |raw_e| {
+        const e: usize = @intCast(raw_e);
+        if (!seen[e]) continue;
+        seen[e] = false;
+        if (!cached_mask[e]) {
+            out_unique[pos] = @intCast(e);
+            pos += 1;
+        }
+    }
+    return pos;
+}
+
+pub const StreamEngine = struct {
+    allocator: Allocator,
+    layout: LayoutKind,
+    num_experts: u16,
+    latent_dim: u32,
+    max_hidden_dim: u32,
+    slots_per_layer: u16,
+    cache_bytes: u64,
+    fds: []std.c.fd_t,
+    io_pool: expert_io.IoPool,
+    layers: []LayerCache,
+    dense_spans: []DenseExpertSpan = &.{},
+    ragged_spans: []RaggedExpertSpan = &.{},
+    ragged_bounce: []u8 = &.{},
+    route_scratch: RouteScratch = .{},
+    // Per-forward telemetry accumulators (reset in `beginForward`, flushed in `finishForward`).
+    fwd_start_ns: u64 = 0,
+    fwd_routes: u64 = 0,
+    fwd_hits: u64 = 0,
+    fwd_fill_bytes: u64 = 0,
+    fwd_fill_ns: u64 = 0,
+    // Cumulative counters for diagnostics and tests.
+    total_routes: u64 = 0,
+    total_hits: u64 = 0,
+    total_misses: u64 = 0,
+    total_evictions: u64 = 0,
+    total_fill_bytes: u64 = 0,
+    total_fill_ns: u64 = 0,
+    total_waves: u64 = 0,
+
+    pub fn init(
+        allocator: Allocator,
+        io: std.Io,
+        model_dir: []const u8,
+        c: *const cfg.Config,
+        requested_slots: u16,
+    ) !*StreamEngine {
+        var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
+        defer dir.close(io);
+        var src = try store.Source.open(io, allocator, dir);
+        defer src.deinit();
+        return initFromSource(allocator, model_dir, &src, c, requested_slots);
+    }
+
+    pub fn initFromSource(
+        allocator: Allocator,
+        model_dir: []const u8,
+        src: *const store.Source,
+        c: *const cfg.Config,
+        requested_slots: u16,
+    ) !*StreamEngine {
+        const m = c.moe;
+        const num_experts: u16 = std.math.cast(u16, m.num_experts) orelse return error.InvalidGeometry;
+        const num_moe: usize = c.num_moe_blocks;
+        if (num_moe == 0 or num_experts == 0 or num_experts > 512) return error.InvalidGeometry;
+        const slots: u16 = @min(@max(@as(u16, 1), requested_slots), num_experts);
+        const layout: LayoutKind = if (c.pack != null) .ragged else .dense;
+
+        const self = try allocator.create(StreamEngine);
+        errdefer allocator.destroy(self);
+
+        // Collect all unique shard filenames referenced by trunk routed experts and open them with F_NOCACHE.
+        var shard_map: std.AutoHashMapUnmanaged(std.c.fd_t, u16) = .empty;
+        defer shard_map.deinit(allocator);
+        var fd_list: std.ArrayList(std.c.fd_t) = .empty;
+        errdefer {
+            for (fd_list.items) |fd| _ = std.c.close(fd);
+            fd_list.deinit(allocator);
+        }
+
+        // Map Source's open fds back to shard filenames by matching against index.json.
+        const ShardLookup = struct {
+            io_dir_path: []const u8,
+            allocator: Allocator,
+            src: *const store.Source,
+            fd_to_name: std.AutoHashMapUnmanaged(std.c.fd_t, []const u8) = .empty,
+            arena: std.heap.ArenaAllocator,
+
+            fn build(a: Allocator, dir_path: []const u8, s: *const store.Source) !@This() {
+                var out = @This(){
+                    .io_dir_path = dir_path,
+                    .allocator = a,
+                    .src = s,
+                    .arena = .init(a),
+                };
+                errdefer out.deinit();
+                const aa = out.arena.allocator();
+                const io = std.Io.Threaded.global_single_threaded.io();
+                var d = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+                defer d.close(io);
+                const raw = try d.readFileAlloc(io, store.index_name, aa, .limited(64 << 20));
+                const root = try std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{});
+                if (root != .object) return error.InvalidSafetensorsIndex;
+                const wm_val = root.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
+                if (wm_val != .object) return error.InvalidSafetensorsIndex;
+                const wm = wm_val.object;
+                var it = s.entries.iterator();
+                while (it.next()) |e| {
+                    if (out.fd_to_name.contains(e.value_ptr.fd)) continue;
+                    if (wm.get(e.key_ptr.*)) |val| {
+                        if (val == .string) {
+                            try out.fd_to_name.put(aa, e.value_ptr.fd, val.string);
+                        }
+                    }
+                }
+                return out;
+            }
+
+            fn openHintedIdx(this: *@This(), src_fd: std.c.fd_t, map: *std.AutoHashMapUnmanaged(std.c.fd_t, u16), fds: *std.ArrayList(std.c.fd_t)) !u16 {
+                if (map.get(src_fd)) |idx| return idx;
+                const rel = this.fd_to_name.get(src_fd) orelse return error.MissingWeight;
+                const full_path = try std.fmt.allocPrintSentinel(this.allocator, "{s}/{s}", .{ this.io_dir_path, rel }, 0);
+                defer this.allocator.free(full_path);
+                const fd = try expert_io.openHinted(full_path, .{ .nocache = true, .readahead_off = true });
+                errdefer _ = std.c.close(fd);
+                const idx: u16 = std.math.cast(u16, fds.items.len) orelse return error.Overflow;
+                try fds.append(this.allocator, fd);
+                try map.put(this.allocator, src_fd, idx);
+                return idx;
+            }
+
+            fn deinit(this: *@This()) void {
+                this.arena.deinit();
+            }
+        };
+
+        var lookup = try ShardLookup.build(allocator, model_dir, src);
+        defer lookup.deinit();
+
+        var dense_spans: []DenseExpertSpan = &.{};
+        var ragged_spans: []RaggedExpertSpan = &.{};
+        errdefer if (dense_spans.len != 0) allocator.free(dense_spans);
+        errdefer if (ragged_spans.len != 0) allocator.free(ragged_spans);
+
+        const layer_max_hs = try allocator.alloc(u32, num_moe);
+        defer allocator.free(layer_max_hs);
+        @memset(layer_max_hs, m.expert_hidden_dim);
+
+        var max_ragged_expert_bytes: usize = 0;
+
+        if (layout == .dense) {
+            dense_spans = try allocator.alloc(DenseExpertSpan, num_moe * num_experts);
+            @memset(dense_spans, .{});
+            const l_dim: c_int = @intCast(m.latent_dim);
+            const h_dim: c_int = @intCast(m.expert_hidden_dim);
+            const w1_shape = [2]c_int{ h_dim, @divExact(l_dim, 2) };
+            const ws1_shape = [2]c_int{ h_dim, @divExact(l_dim, 32) };
+            const w2_shape = [2]c_int{ l_dim, @divExact(h_dim, 2) };
+            const ws2_shape = [2]c_int{ l_dim, @divExact(h_dim, 32) };
+
+            var moe_idx: usize = 0;
+            for (c.layerSlice()) |spec| {
+                if (spec.ffn != .moe) continue;
+                var key_buf: [192]u8 = undefined;
+                for (0..num_experts) |e| {
+                    const dst = &dense_spans[moe_idx * num_experts + e];
+                    inline for (.{
+                        .{ "w1.weight", w1_shape, &dst.w1 },
+                        .{ "w1.weight_scale", ws1_shape, &dst.ws1 },
+                        .{ "w2.weight", w2_shape, &dst.w2 },
+                        .{ "w2.weight_scale", ws2_shape, &dst.ws2 },
+                    }) |item| {
+                        const key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.{s}", .{ spec.mixer_sublayer, e, item[0] });
+                        const part = src.entries.get(key) orelse return error.MissingWeight;
+                        if (part.entry.wire_dtype != .u8 and part.entry.wire_dtype != .f8_e8m0) return error.InvalidWeightDtype;
+                        if (!std.mem.eql(c_int, part.entry.shape, &item[1])) return error.InvalidWeightShape;
+                        const expect_bytes: usize = @intCast(@as(u64, @intCast(item[1][0])) * @as(u64, @intCast(item[1][1])));
+                        if (part.entry.nbytes != expect_bytes) return error.InvalidWeightShape;
+                        const file_idx = try lookup.openHintedIdx(part.fd, &shard_map, &fd_list);
+                        item[2].* = .{
+                            .file_idx = file_idx,
+                            .offset = part.offset,
+                            .len = part.entry.nbytes,
+                        };
+                    }
+                }
+                moe_idx += 1;
+            }
+        } else {
+            ragged_spans = try allocator.alloc(RaggedExpertSpan, num_moe * num_experts);
+            @memset(ragged_spans, .{});
+            const heights_buf = try allocator.alloc(u32, num_experts);
+            defer allocator.free(heights_buf);
+            const offsets_buf = try allocator.alloc(u64, num_experts + 1);
+            defer allocator.free(offsets_buf);
+
+            var moe_idx: usize = 0;
+            for (c.layerSlice()) |spec| {
+                if (spec.ffn != .moe) continue;
+                var key_buf: [192]u8 = undefined;
+                const h_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.expert_h", .{spec.mixer_sublayer});
+                const h_part = src.entries.get(h_key) orelse return error.MissingWeight;
+                if (h_part.entry.wire_dtype != .u32 or !std.mem.eql(c_int, h_part.entry.shape, &.{@as(c_int, num_experts)}))
+                    return error.InvalidWeightShape;
+                try io_util.readExact(h_part.fd, std.mem.sliceAsBytes(heights_buf), h_part.offset);
+
+                const off_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.offsets", .{spec.mixer_sublayer});
+                const off_part = src.entries.get(off_key) orelse return error.MissingWeight;
+                if (off_part.entry.wire_dtype != .u64 or !std.mem.eql(c_int, off_part.entry.shape, &.{@as(c_int, num_experts) + 1}))
+                    return error.InvalidWeightShape;
+                if (off_part.fd != h_part.fd) return error.InvalidExpertOffset;
+                try io_util.readExact(off_part.fd, std.mem.sliceAsBytes(offsets_buf), off_part.offset);
+
+                const file_idx = try lookup.openHintedIdx(h_part.fd, &shard_map, &fd_list);
+                // `h_part.offset - h_part.entry.offset` is this shard's `data_start`.
+                const shard_data_start = h_part.offset - h_part.entry.offset;
+                if (offsets_buf[0] != 0 or offsets_buf[num_experts] != h_part.entry.offset) return error.InvalidExpertOffset;
+
+                var max_h: u32 = 32;
+                for (0..num_experts) |e| {
+                    const h = heights_buf[e];
+                    if (h > 7168 or h > m.expert_hidden_dim or h % 32 != 0) return error.InvalidWeightShape;
+                    max_h = @max(max_h, h);
+                    const start_rel = offsets_buf[e];
+                    const end_rel = offsets_buf[e + 1];
+                    if (end_rel < start_rel) return error.InvalidExpertOffset;
+                    const total_len: u32 = std.math.cast(u32, end_rel - start_rel) orelse return error.Overflow;
+                    max_ragged_expert_bytes = @max(max_ragged_expert_bytes, total_len);
+
+                    const dst = &ragged_spans[moe_idx * num_experts + e];
+                    dst.file_idx = file_idx;
+                    dst.start = shard_data_start + start_rel;
+                    dst.total_len = total_len;
+                    dst.h = h;
+
+                    const w1_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w1.weight", .{ spec.mixer_sublayer, e });
+                    const w1_p = src.entries.get(w1_key) orelse return error.MissingWeight;
+                    if (w1_p.fd != h_part.fd or w1_p.entry.offset < start_rel or w1_p.entry.offset + w1_p.entry.nbytes > end_rel)
+                        return error.InvalidExpertOffset;
+                    dst.w1_rel = @intCast(w1_p.entry.offset - start_rel);
+                    dst.w1_len = @intCast(w1_p.entry.nbytes);
+                    dst.ws1 = try inspectRaggedScale(src, spec.mixer_sublayer, e, 1, h_part.fd, start_rel, end_rel);
+
+                    const w2_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w2.weight", .{ spec.mixer_sublayer, e });
+                    const w2_p = src.entries.get(w2_key) orelse return error.MissingWeight;
+                    if (w2_p.fd != h_part.fd or w2_p.entry.offset < start_rel or w2_p.entry.offset + w2_p.entry.nbytes > end_rel)
+                        return error.InvalidExpertOffset;
+                    dst.w2_rel = @intCast(w2_p.entry.offset - start_rel);
+                    dst.w2_len = @intCast(w2_p.entry.nbytes);
+                    dst.ws2 = try inspectRaggedScale(src, spec.mixer_sublayer, e, 2, h_part.fd, start_rel, end_rel);
+                }
+                layer_max_hs[moe_idx] = max_h;
+                moe_idx += 1;
+            }
+        }
+
+        const fds = try fd_list.toOwnedSlice(allocator);
+        errdefer {
+            for (fds) |fd| _ = std.c.close(fd);
+            allocator.free(fds);
+        }
+
+        const layers = try allocator.alloc(LayerCache, num_moe);
+        var built_layers: usize = 0;
+        errdefer {
+            for (layers[0..built_layers]) |*lc| {
+                lc.deinitViews();
+                api.freeExternalSlabNoSync(lc.slab);
+                lc.cache.deinit();
+            }
+            api.synchronize(api.stream()) catch {};
+            allocator.free(layers);
+        }
+
+        var total_cache_bytes: u64 = 0;
+        for (layers, 0..) |*lc, li| {
+            lc.* = try initLayerCache(allocator, layout, slots, num_experts, m.latent_dim, layer_max_hs[li]);
+            total_cache_bytes += lc.slab.allocated_bytes;
+            built_layers += 1;
+        }
+
+        const ragged_bounce: []u8 = if (layout == .ragged and max_ragged_expert_bytes > 0)
+            try allocator.alloc(u8, max_ragged_expert_bytes * @as(usize, @min(slots, @as(u16, 16))))
+        else
+            &.{};
+        errdefer if (ragged_bounce.len != 0) allocator.free(ragged_bounce);
+
+        self.* = .{
+            .allocator = allocator,
+            .layout = layout,
+            .num_experts = num_experts,
+            .latent_dim = m.latent_dim,
+            .max_hidden_dim = m.expert_hidden_dim,
+            .slots_per_layer = slots,
+            .cache_bytes = total_cache_bytes,
+            .fds = fds,
+            .io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
+            .layers = layers,
+            .dense_spans = dense_spans,
+            .ragged_spans = ragged_spans,
+            .ragged_bounce = ragged_bounce,
+        };
+        expert_stats.process.engine(true, total_cache_bytes);
+        log.info("[mistral5-stream] layout={s} layers={d} experts={d} slots/layer={d} cache={d:.3} GB fds={d}\n", .{
+            @tagName(layout),
+            num_moe,
+            num_experts,
+            slots,
+            @as(f64, @floatFromInt(total_cache_bytes)) / 1e9,
+            fds.len,
+        });
+        return self;
+    }
+
+    pub fn deinit(self: *StreamEngine) void {
+        expert_stats.process.engine(false, self.cache_bytes);
+        api.synchronize(api.stream()) catch {};
+        for (self.layers) |*lc| {
+            lc.deinitViews();
+            api.freeExternalSlabNoSync(lc.slab);
+            lc.cache.deinit();
+        }
+        api.synchronize(api.stream()) catch {};
+        self.allocator.free(self.layers);
+        self.io_pool.deinit();
+        for (self.fds) |fd| _ = std.c.close(fd);
+        self.allocator.free(self.fds);
+        if (self.dense_spans.len != 0) self.allocator.free(self.dense_spans);
+        if (self.ragged_spans.len != 0) self.allocator.free(self.ragged_spans);
+        if (self.ragged_bounce.len != 0) self.allocator.free(self.ragged_bounce);
+        self.route_scratch.deinit(self.allocator);
+        const a = self.allocator;
+        self.* = undefined;
+        a.destroy(self);
+    }
+
+    pub fn beginForward(self: *StreamEngine) void {
+        self.fwd_start_ns = timeline.nowNs();
+        self.fwd_routes = 0;
+        self.fwd_hits = 0;
+        self.fwd_fill_bytes = 0;
+        self.fwd_fill_ns = 0;
+    }
+
+    pub fn finishForward(self: *StreamEngine) void {
+        const wall_ns = timeline.nowNs() -| self.fwd_start_ns;
+        expert_stats.process.recordForward(.{
+            .wall_ns = wall_ns,
+            .routes = self.fwd_routes,
+            .hits = self.fwd_hits,
+            .fill_bytes = self.fwd_fill_bytes,
+            .fill_ns = self.fwd_fill_ns,
+            .ssd_read_bytes = self.fwd_fill_bytes,
+        });
+    }
+
+    pub fn stats(self: *const StreamEngine) StatsSnapshot {
+        return .{
+            .routes = self.total_routes,
+            .hits = self.total_hits,
+            .misses = self.total_misses,
+            .evictions = self.total_evictions,
+            .fill_bytes = self.total_fill_bytes,
+            .fill_ns = self.total_fill_ns,
+        };
+    }
+
+    /// Evaluates one streamed MoE layer's routed latent path (`router -> LRU fill -> expert GEMMs -> mixNorm`).
+    /// Exact numerical parity with resident `mistral5_moe.routedLatent` across decode and prefill.
+    pub fn routedLatent(
+        self: *StreamEngine,
+        moe_idx: usize,
+        latent: Arr,
+        logits: Arr,
+        bias: Arr,
+        norm: Arr,
+        eps: f32,
+        opts: moe_mod.RouteOpts,
+    ) !Arr {
+        if (moe_idx >= self.layers.len) return error.InvalidGeometry;
+        const l_dims = api.getShape(latent);
+        if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] != @as(c_int, @intCast(self.latent_dim)) or api.dtype(latent) != .bfloat16)
+            return error.TensorShape;
+        const t: usize = @intCast(l_dims[0]);
+        const latent_dim: c_int = l_dims[1];
+        const topk: usize = opts.top_k;
+        const topk_i: c_int = @intCast(topk);
+        const total_pairs = t * topk;
+
+        const routes = try moe_mod.router(logits, bias, opts);
+        defer api.free(routes[0]);
+        defer api.free(routes[1]);
+
+        // Synchronize stream up to router output so host can inspect IDs and previous forward's
+        // GPU reads of `self.layers[moe_idx].slab` are guaranteed complete.
+        try api.eval(routes[0]);
+        const host_ids = try api.data(u32, routes[0]);
+        if (host_ids.len != total_pairs) return error.TensorShape;
+
+        var cached_mask: [512]bool = @splat(false);
+        var seen_mask: [512]bool = @splat(false);
+        var unique_buf: [512]u16 = undefined;
+        const lc = &self.layers[moe_idx];
+        lc.cache.cachedMask(cached_mask[0..self.num_experts]);
+        const unique_count = try collectHitsFirst(
+            host_ids,
+            self.num_experts,
+            cached_mask[0..self.num_experts],
+            seen_mask[0..self.num_experts],
+            unique_buf[0..self.num_experts],
+        );
+        const unique = unique_buf[0..unique_count];
+
+        const dense_use_nax = self.layout == .dense and mxfp4_nax.isAvailable(t) and
+            (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
+
+        // Fast single-wave path: all unique experts fit inside the cache slab AND slab has >= top_k slots.
+        if (unique_count <= lc.slots and lc.slots >= topk) {
+            try self.resolveAndFillWave(moe_idx, unique);
+            self.total_waves += 1;
+
+            const remapped_host = try self.allocator.alloc(u32, total_pairs);
+            defer self.allocator.free(remapped_host);
+            for (host_ids, remapped_host) |e, *dst| {
+                const s = lc.cache.expert_to_slot[e];
+                std.debug.assert(s >= 0 and lc.cache.ready[@intCast(s)]);
+                dst.* = @intCast(s);
+            }
+            const remapped = try api.newData(remapped_host.ptr, &.{ @intCast(t), topk_i }, .uint32);
+            defer api.free(remapped);
+
+            const values = switch (lc.bank) {
+                .ragged => |b| try lossless.forwardRagged(latent, remapped, routes[1], b.bank, opts.clamp_scale),
+                .dense => |b| if (dense_use_nax)
+                    try mxfp4_nax.forwardRoutedNax(latent, remapped, routes[1], b.w1, b.w1_scale, b.w2, b.w2_scale, opts.clamp_scale)
+                else blk: {
+                    const x = try api.astype(latent, .float32);
+                    defer api.free(x);
+                    const hidden = try moe_mod.project(x, b.w1, b.w1_scale, remapped, @intCast(lc.slots), topk_i, opts.clamp_scale, true);
+                    defer api.free(hidden);
+                    break :blk try moe_mod.project(hidden, b.w2, b.w2_scale, remapped, @intCast(lc.slots), topk_i, opts.clamp_scale, false);
+                },
+            };
+            defer api.free(values);
+            return moe_mod.mixNorm(values, routes[1], norm, eps, latent_dim, if (self.layout == .ragged or dense_use_nax) 0 else topk_i);
+        }
+
+        // Multi-wave path: partition unique experts into waves of <= lc.slots (hits first in wave 0).
+        const num_waves = (unique_count + lc.slots - 1) / lc.slots;
+        const wave_outs = try self.allocator.alloc(Arr, num_waves);
+        @memset(wave_outs, api.none);
+        defer {
+            for (wave_outs) |w| api.free(w);
+            self.allocator.free(wave_outs);
+        }
+        const inv_perm = try self.allocator.alloc(u32, total_pairs);
+        defer self.allocator.free(inv_perm);
+        const wave_tokens = try self.allocator.alloc(u32, total_pairs);
+        defer self.allocator.free(wave_tokens);
+        const wave_slots = try self.allocator.alloc(u32, total_pairs);
+        defer self.allocator.free(wave_slots);
+        const wave_weights_one = try self.allocator.alloc(f32, @max(total_pairs, nax_min_rows));
+        defer self.allocator.free(wave_weights_one);
+        @memset(wave_weights_one, 1.0);
+
+        const ragged_want_nax = self.layout == .ragged and t >= nax_min_rows and @import("sushi_device").current().has(.matrix_g17);
+        var in_wave: [512]bool = @splat(false);
+        var out_cursor: u32 = 0;
+
+        for (0..num_waves) |w| {
+            const w_start = w * lc.slots;
+            const w_end = @min(w_start + lc.slots, unique_count);
+            const wave_experts = unique[w_start..w_end];
+            try self.resolveAndFillWave(moe_idx, wave_experts);
+            self.total_waves += 1;
+
+            for (wave_experts) |e| in_wave[e] = true;
+            defer for (wave_experts) |e| {
+                in_wave[e] = false;
+            };
+
+            var p_count: usize = 0;
+            for (host_ids, 0..) |raw_e, pair_idx| {
+                if (!in_wave[raw_e]) continue;
+                const slot = lc.cache.expert_to_slot[raw_e];
+                std.debug.assert(slot >= 0 and lc.cache.ready[@intCast(slot)]);
+                wave_tokens[p_count] = @intCast(pair_idx / topk);
+                wave_slots[p_count] = @intCast(slot);
+                inv_perm[pair_idx] = out_cursor;
+                out_cursor += 1;
+                p_count += 1;
+            }
+            std.debug.assert(p_count > 0);
+
+            wave_outs[w] = try self.runWave(
+                lc,
+                latent,
+                wave_tokens[0..p_count],
+                wave_slots[0..p_count],
+                wave_weights_one,
+                opts.clamp_scale,
+                dense_use_nax,
+                ragged_want_nax,
+            );
+            // Synchronize before the next wave overwrites slots in `lc.slab`.
+            if (w + 1 < num_waves) try api.eval(wave_outs[w]);
+        }
+        std.debug.assert(out_cursor == total_pairs);
+
+        const stacked = if (num_waves == 1)
+            try api.retain(wave_outs[0])
+        else
+            try api.concat(wave_outs, 0);
+        defer api.free(stacked);
+
+        const inv_idx = try api.newData(inv_perm.ptr, &.{@intCast(total_pairs)}, .uint32);
+        defer api.free(inv_idx);
+        const pairs = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(stacked), api.core_mod.of(inv_idx), 0));
+        defer api.free(pairs);
+        return moe_mod.mixNorm(pairs, routes[1], norm, eps, latent_dim, topk_i);
+    }
+
+    fn runWave(
+        self: *StreamEngine,
+        lc: *const LayerCache,
+        latent: Arr,
+        tokens: []const u32,
+        slots: []const u32,
+        ones_f32: []const f32,
+        clamp_scale: f32,
+        dense_use_nax: bool,
+        ragged_want_nax: bool,
+    ) !Arr {
+        const p = tokens.len;
+        const tok_idx = try api.newData(tokens.ptr, &.{@intCast(p)}, .uint32);
+        defer api.free(tok_idx);
+        const wave_latent = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(latent), api.core_mod.of(tok_idx), 0));
+        defer api.free(wave_latent);
+
+        switch (lc.bank) {
+            .dense => |b| {
+                const wave_ids = try api.newData(slots.ptr, &.{ @intCast(p), 1 }, .uint32);
+                defer api.free(wave_ids);
+                if (dense_use_nax) {
+                    const wave_w = try api.newData(ones_f32.ptr, &.{ @intCast(p), 1 }, .float32);
+                    defer api.free(wave_w);
+                    return mxfp4_nax.forwardRoutedNax(wave_latent, wave_ids, wave_w, b.w1, b.w1_scale, b.w2, b.w2_scale, clamp_scale);
+                }
+                const x_f32 = try api.astype(wave_latent, .float32);
+                defer api.free(x_f32);
+                const hidden = try moe_mod.project(x_f32, b.w1, b.w1_scale, wave_ids, @intCast(lc.slots), 1, clamp_scale, true);
+                defer api.free(hidden);
+                return moe_mod.project(hidden, b.w2, b.w2_scale, wave_ids, @intCast(lc.slots), 1, clamp_scale, false);
+            },
+            .ragged => |b| {
+                // Wave pair counts can cross the original token batch’s NAX threshold in either direction.
+                if (ragged_want_nax and p < nax_min_rows) {
+                    var pad_tok: [nax_min_rows]u32 = undefined;
+                    var pad_slot: [nax_min_rows]u32 = undefined;
+                    @memcpy(pad_tok[0..p], tokens);
+                    @memcpy(pad_slot[0..p], slots);
+                    for (p..nax_min_rows) |i| {
+                        pad_tok[i] = tokens[0];
+                        pad_slot[i] = slots[0];
+                    }
+                    const pad_tok_arr = try api.newData(&pad_tok, &.{nax_min_rows}, .uint32);
+                    defer api.free(pad_tok_arr);
+                    const pad_latent = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(latent), api.core_mod.of(pad_tok_arr), 0));
+                    defer api.free(pad_latent);
+                    const pad_ids = try api.newData(&pad_slot, &.{ nax_min_rows, 1 }, .uint32);
+                    defer api.free(pad_ids);
+                    const pad_w = try api.newData(ones_f32.ptr, &.{ nax_min_rows, 1 }, .float32);
+                    defer api.free(pad_w);
+                    const full = try lossless.forwardRagged(pad_latent, pad_ids, pad_w, b.bank, clamp_scale);
+                    defer api.free(full);
+                    return api.slice(full, &.{ 0, 0 }, &.{ @intCast(p), @intCast(self.latent_dim) }, &.{ 1, 1 });
+                }
+                if (!ragged_want_nax and p >= nax_min_rows) {
+                    const max_chunk: usize = 8;
+                    const n_chunks = (p + max_chunk - 1) / max_chunk;
+                    const parts = try self.allocator.alloc(Arr, n_chunks);
+                    @memset(parts, api.none);
+                    defer {
+                        for (parts) |part| api.free(part);
+                        self.allocator.free(parts);
+                    }
+                    for (0..n_chunks) |ci| {
+                        const lo = ci * max_chunk;
+                        const hi = @min(lo + max_chunk, p);
+                        const len = hi - lo;
+                        const sub_x = try api.slice(wave_latent, &.{ @intCast(lo), 0 }, &.{ @intCast(hi), @intCast(self.latent_dim) }, &.{ 1, 1 });
+                        defer api.free(sub_x);
+                        const sub_ids = try api.newData(slots[lo..hi].ptr, &.{ @intCast(len), 1 }, .uint32);
+                        defer api.free(sub_ids);
+                        const sub_w = try api.newData(ones_f32.ptr, &.{ @intCast(len), 1 }, .float32);
+                        defer api.free(sub_w);
+                        parts[ci] = try lossless.forwardRagged(sub_x, sub_ids, sub_w, b.bank, clamp_scale);
+                    }
+                    return api.concat(parts, 0);
+                }
+                const wave_ids = try api.newData(slots.ptr, &.{ @intCast(p), 1 }, .uint32);
+                defer api.free(wave_ids);
+                const wave_w = try api.newData(ones_f32.ptr, &.{ @intCast(p), 1 }, .float32);
+                defer api.free(wave_w);
+                return lossless.forwardRagged(wave_latent, wave_ids, wave_w, b.bank, clamp_scale);
+            },
+        }
+    }
+
+    fn resolveAndFillWave(self: *StreamEngine, moe_idx: usize, wave_experts: []const u16) !void {
+        const lc = &self.layers[moe_idx];
+        std.debug.assert(wave_experts.len <= lc.slots);
+        try self.route_scratch.begin(self.allocator, wave_experts.len, self.num_experts);
+        defer self.route_scratch.end();
+
+        const res = try lc.cache.resolveInto(&self.route_scratch, wave_experts, false);
+        std.debug.assert(!res.workspace);
+        lc.hits_total += res.hits;
+        lc.misses_total += res.misses;
+        lc.evictions_total += res.evictions;
+        self.fwd_routes += wave_experts.len;
+        self.fwd_hits += res.hits;
+        self.total_routes += wave_experts.len;
+        self.total_hits += res.hits;
+        self.total_misses += res.misses;
+        self.total_evictions += res.evictions;
+
+        if (res.misses == 0) return;
+
+        var miss_buf: [512]MissEntry = undefined;
+        var n_miss: usize = 0;
+        for (res.bindings) |b| {
+            if (b.hit) continue;
+            miss_buf[n_miss] = .{ .expert = b.expert, .slot = b.slot.? };
+            n_miss += 1;
+        }
+        errdefer lc.cache.invalidateUnready();
+        // Ensure any in-flight GPU command referencing `lc.slab` completes before overwriting slots.
+        try api.synchronize(api.stream());
+        const t0 = timeline.nowNs();
+        const bytes = try self.fillMisses(moe_idx, miss_buf[0..n_miss]);
+        const dur_ns = timeline.nowNs() -| t0;
+        for (miss_buf[0..n_miss]) |m_entry| lc.cache.markReady(m_entry.slot);
+        self.fwd_fill_bytes += bytes;
+        self.fwd_fill_ns += dur_ns;
+        self.total_fill_bytes += bytes;
+        self.total_fill_ns += dur_ns;
+        timeline.recordSlabWaitHits(@intCast(moe_idx), dur_ns, bytes, res.hits, res.misses);
+        timeline.recordSsdSpan("m5_expert_fill", dur_ns, @intCast(moe_idx), bytes);
+    }
+
+    fn fillMisses(self: *StreamEngine, moe_idx: usize, misses: []const MissEntry) !u64 {
+        const lc = &self.layers[moe_idx];
+        const slab_bytes = lc.slab.bytes();
+        switch (lc.bank) {
+            .dense => |b| {
+                const ops = try self.allocator.alloc(expert_io.ReadOp, misses.len * 4);
+                defer self.allocator.free(ops);
+                var n_ops: usize = 0;
+                var total_bytes: u64 = 0;
+                for (misses) |m_entry| {
+                    const span = self.dense_spans[moe_idx * self.num_experts + m_entry.expert];
+                    const s: usize = m_entry.slot;
+                    const parts = [_]struct { sp: FileSpan, off: usize, stride: usize }{
+                        .{ .sp = span.w1, .off = b.off_w1, .stride = b.slot_w1 },
+                        .{ .sp = span.ws1, .off = b.off_ws1, .stride = b.slot_ws1 },
+                        .{ .sp = span.w2, .off = b.off_w2, .stride = b.slot_w2 },
+                        .{ .sp = span.ws2, .off = b.off_ws2, .stride = b.slot_ws2 },
+                    };
+                    for (parts) |p| {
+                        const dst = slab_bytes[p.off + s * p.stride ..][0..@intCast(p.sp.len)];
+                        ops[n_ops] = .{ .fd = self.fds[p.sp.file_idx], .offset = p.sp.offset, .dst = dst };
+                        n_ops += 1;
+                        total_bytes += p.sp.len;
+                    }
+                }
+                std.mem.sort(expert_io.ReadOp, ops[0..n_ops], {}, struct {
+                    fn lt(_: void, a: expert_io.ReadOp, c: expert_io.ReadOp) bool {
+                        if (a.fd != c.fd) return a.fd < c.fd;
+                        return a.offset < c.offset;
+                    }
+                }.lt);
+                try self.io_pool.readBatch(ops[0..n_ops]);
+                return total_bytes;
+            },
+            .ragged => |b| {
+                // Chunk ragged misses so all parallel reads fit inside `self.ragged_bounce`.
+                var total_bytes: u64 = 0;
+                var i: usize = 0;
+                const ops = try self.allocator.alloc(expert_io.ReadOp, misses.len);
+                defer self.allocator.free(ops);
+                const bounce_offs = try self.allocator.alloc(usize, misses.len);
+                defer self.allocator.free(bounce_offs);
+
+                while (i < misses.len) {
+                    var chunk_end = i;
+                    var bounce_pos: usize = 0;
+                    while (chunk_end < misses.len) {
+                        const span = self.ragged_spans[moe_idx * self.num_experts + misses[chunk_end].expert];
+                        const need: usize = span.total_len;
+                        if (bounce_pos + need > self.ragged_bounce.len) {
+                            if (chunk_end == i) {
+                                // Grow bounce if a single expert somehow exceeded initial cap.
+                                const grown = try self.allocator.realloc(self.ragged_bounce, need);
+                                self.ragged_bounce = grown;
+                            } else break;
+                        }
+                        bounce_offs[chunk_end] = bounce_pos;
+                        bounce_pos += need;
+                        chunk_end += 1;
+                    }
+
+                    var n_ops: usize = 0;
+                    for (i..chunk_end) |k| {
+                        const span = self.ragged_spans[moe_idx * self.num_experts + misses[k].expert];
+                        if (span.total_len == 0) continue;
+                        ops[n_ops] = .{
+                            .fd = self.fds[span.file_idx],
+                            .offset = span.start,
+                            .dst = self.ragged_bounce[bounce_offs[k]..][0..span.total_len],
+                        };
+                        n_ops += 1;
+                        total_bytes += span.total_len;
+                    }
+                    if (n_ops > 0) {
+                        std.mem.sort(expert_io.ReadOp, ops[0..n_ops], {}, struct {
+                            fn lt(_: void, a: expert_io.ReadOp, c: expert_io.ReadOp) bool {
+                                if (a.fd != c.fd) return a.fd < c.fd;
+                                return a.offset < c.offset;
+                            }
+                        }.lt);
+                        try self.io_pool.readBatch(ops[0..n_ops]);
+                    }
+
+                    // Unpack weights and losslessly decode Mode 0/1/2 scales into Mode-0 slot storage.
+                    const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
+                    const l_dim: usize = self.latent_dim;
+                    for (i..chunk_end) |k| {
+                        const m_entry = misses[k];
+                        const s: usize = m_entry.slot;
+                        const span = self.ragged_spans[moe_idx * self.num_experts + m_entry.expert];
+                        const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
+                        const w1_dst = slab_bytes[b.off_w1 + s * b.slot_w1 ..][0..b.slot_w1];
+                        const w2_dst = slab_bytes[b.off_w2 + s * b.slot_w2 ..][0..b.slot_w2];
+                        const ws1_dst = slab_bytes[b.off_ws1 + s * b.slot_ws1 ..][0..b.slot_ws1];
+                        const ws2_dst = slab_bytes[b.off_ws2 + s * b.slot_ws2 ..][0..b.slot_ws2];
+                        if (span.h == 0) {
+                            // Dead ragged expert: install 1 neutral 32-row zero block with scale 127.
+                            expert_h_slice[s] = 32;
+                            @memset(w1_dst[0 .. 32 * (l_dim / 2)], 0);
+                            @memset(ws1_dst[0 .. 32 * (l_dim / 32)], 127);
+                            @memset(w2_dst[0 .. l_dim * 16], 0);
+                            @memset(ws2_dst[0..l_dim], 127);
+                            continue;
+                        }
+                        expert_h_slice[s] = span.h;
+                        const h: usize = span.h;
+                        @memcpy(w1_dst[0..span.w1_len], raw[span.w1_rel..][0..span.w1_len]);
+                        @memcpy(w2_dst[0..span.w2_len], raw[span.w2_rel..][0..span.w2_len]);
+                        try unpackRaggedScale(raw, span.ws1, h, l_dim / 32, ws1_dst);
+                        try unpackRaggedScale(raw, span.ws2, l_dim, h / 32, ws2_dst);
+                    }
+                    i = chunk_end;
+                }
+                return total_bytes;
+            },
+        }
+    }
+};
+
+fn unpackRaggedScale(raw: []const u8, meta: RaggedScaleMeta, rows: usize, cols: usize, out: []u8) !void {
+    if (meta.mode_rel >= raw.len) return error.InvalidScale;
+    const disk_mode = raw[meta.mode_rel];
+    if (disk_mode != meta.mode) return error.InvalidScale;
+    const data = raw[meta.data_rel..][0..meta.data_len];
+    const aux = if (meta.aux_len > 0) raw[meta.aux_rel..][0..meta.aux_len] else &[_]u8{};
+    const esc_idx = if (meta.esc_count > 0) raw[meta.esc_idx_rel..][0 .. @as(usize, meta.esc_count) * 4] else &[_]u8{};
+    const esc_val = if (meta.esc_count > 0) raw[meta.esc_val_rel..][0..meta.esc_count] else &[_]u8{};
+    try decodeRaggedScales(meta.mode, data, aux, esc_idx, esc_val, rows, cols, out);
+}
+
+fn inspectRaggedScale(
+    src: *const store.Source,
+    sublayer: u16,
+    expert: usize,
+    which: usize,
+    expected_fd: std.c.fd_t,
+    start_rel: u64,
+    end_rel: u64,
+) !RaggedScaleMeta {
+    var buf: [192]u8 = undefined;
+    const mode_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.mode", .{ sublayer, expert, which });
+    const mode_p = src.entries.get(mode_key) orelse return error.MissingWeight;
+    if (mode_p.fd != expected_fd or mode_p.entry.offset < start_rel or mode_p.entry.offset + mode_p.entry.nbytes > end_rel)
+        return error.InvalidExpertOffset;
+
+    var meta: RaggedScaleMeta = .{ .mode_rel = @intCast(mode_p.entry.offset - start_rel) };
+
+    const raw_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale", .{ sublayer, expert, which });
+    if (src.entries.get(raw_key)) |raw_p| {
+        if (raw_p.fd != expected_fd or raw_p.entry.offset < start_rel or raw_p.entry.offset + raw_p.entry.nbytes > end_rel)
+            return error.InvalidExpertOffset;
+        meta.mode = 0;
+        meta.data_rel = @intCast(raw_p.entry.offset - start_rel);
+        meta.data_len = @intCast(raw_p.entry.nbytes);
+        return meta;
+    }
+
+    const lut_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.lut", .{ sublayer, expert, which });
+    if (src.entries.get(lut_key)) |lut_p| {
+        if (lut_p.fd != expected_fd or lut_p.entry.offset < start_rel or lut_p.entry.offset + lut_p.entry.nbytes > end_rel)
+            return error.InvalidExpertOffset;
+        meta.mode = 1;
+        meta.aux_rel = @intCast(lut_p.entry.offset - start_rel);
+        meta.aux_len = @intCast(lut_p.entry.nbytes);
+    } else {
+        const row_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.row_base", .{ sublayer, expert, which });
+        if (src.entries.get(row_key)) |row_p| {
+            if (row_p.fd != expected_fd or row_p.entry.offset < start_rel or row_p.entry.offset + row_p.entry.nbytes > end_rel)
+                return error.InvalidExpertOffset;
+            meta.mode = 2;
+            meta.aux_rel = @intCast(row_p.entry.offset - start_rel);
+            meta.aux_len = @intCast(row_p.entry.nbytes);
+        } else return error.MissingWeight;
+    }
+
+    const codes_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.codes", .{ sublayer, expert, which });
+    const codes_p = src.entries.get(codes_key) orelse return error.MissingWeight;
+    const esc_idx_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_idx", .{ sublayer, expert, which });
+    const esc_idx_p = src.entries.get(esc_idx_key) orelse return error.MissingWeight;
+    const esc_val_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_val", .{ sublayer, expert, which });
+    const esc_val_p = src.entries.get(esc_val_key) orelse return error.MissingWeight;
+
+    for ([_]*const @TypeOf(codes_p){ &codes_p, &esc_idx_p, &esc_val_p }) |p| {
+        if (p.fd != expected_fd or p.entry.offset < start_rel or p.entry.offset + p.entry.nbytes > end_rel)
+            return error.InvalidExpertOffset;
+    }
+    if (esc_idx_p.entry.nbytes != esc_val_p.entry.nbytes * 4) return error.InvalidScale;
+    meta.data_rel = @intCast(codes_p.entry.offset - start_rel);
+    meta.data_len = @intCast(codes_p.entry.nbytes);
+    meta.esc_idx_rel = @intCast(esc_idx_p.entry.offset - start_rel);
+    meta.esc_val_rel = @intCast(esc_val_p.entry.offset - start_rel);
+    meta.esc_count = @intCast(esc_val_p.entry.nbytes);
+    return meta;
+}
+
+fn initLayerCache(
+    allocator: Allocator,
+    layout: LayoutKind,
+    slots: u16,
+    num_experts: u16,
+    latent_dim: u32,
+    max_h: u32,
+) !LayerCache {
+    var cache = try GroupCache.init(allocator, slots, num_experts);
+    errdefer cache.deinit();
+
+    const s_u: usize = slots;
+    const l_u: usize = latent_dim;
+    const h_u: usize = max_h;
+    const slot_w1 = h_u * (l_u / 2);
+    const slot_ws1 = h_u * (l_u / 32);
+    const slot_w2 = l_u * (h_u / 2);
+    const slot_ws2 = l_u * (h_u / 32);
+
+    if (layout == .dense) {
+        const off_w1: usize = 0;
+        const off_ws1 = alignUp(off_w1 + s_u * slot_w1, slab_align);
+        const off_w2 = alignUp(off_ws1 + s_u * slot_ws1, slab_align);
+        const off_ws2 = alignUp(off_w2 + s_u * slot_w2, slab_align);
+        const total = alignUp(off_ws2 + s_u * slot_ws2, page_align);
+
+        const slab = try api.allocExternalSlab(total);
+        errdefer api.freeExternalSlab(slab);
+        @memset(slab.bytes(), 0);
+
+        const s_i: c_int = @intCast(slots);
+        const h_i: c_int = @intCast(max_h);
+        const l_i: c_int = @intCast(latent_dim);
+        var b = DenseSlotBank{
+            .off_w1 = off_w1,
+            .off_ws1 = off_ws1,
+            .off_w2 = off_w2,
+            .off_ws2 = off_ws2,
+            .slot_w1 = slot_w1,
+            .slot_ws1 = slot_ws1,
+            .slot_w2 = slot_w2,
+            .slot_ws2 = slot_ws2,
+        };
+        errdefer b.deinit();
+        b.w1 = try api.wrapExternalSlab(slab, off_w1, &.{ s_i, h_i, @divExact(l_i, 2) }, .uint8);
+        b.w1_scale = try api.wrapExternalSlab(slab, off_ws1, &.{ s_i, h_i, @divExact(l_i, 32) }, .uint8);
+        b.w2 = try api.wrapExternalSlab(slab, off_w2, &.{ s_i, l_i, @divExact(h_i, 2) }, .uint8);
+        b.w2_scale = try api.wrapExternalSlab(slab, off_ws2, &.{ s_i, l_i, @divExact(h_i, 32) }, .uint8);
+        return .{
+            .cache = cache,
+            .slots = slots,
+            .slab = slab,
+            .bank = .{ .dense = b },
+            .max_h = max_h,
+        };
+    }
+
+    // Compacted ragged slot bank (Mode 0 decoded scales in slab; fixed per-slot stride).
+    const off_w1: usize = 0;
+    const off_w2 = alignUp(off_w1 + s_u * slot_w1, slab_align);
+    const off_ws1 = alignUp(off_w2 + s_u * slot_w2, slab_align);
+    const off_ws2 = alignUp(off_ws1 + s_u * slot_ws1, slab_align);
+    const off_expert_h = alignUp(off_ws2 + s_u * slot_ws2, slab_align);
+    const off_w1_offs = alignUp(off_expert_h + s_u * 4, slab_align);
+    const off_w2_offs = alignUp(off_w1_offs + s_u * 4, slab_align);
+    const off_ws1_offs = alignUp(off_w2_offs + s_u * 4, slab_align);
+    const off_ws2_offs = alignUp(off_ws1_offs + s_u * 4, slab_align);
+    const off_mode = alignUp(off_ws2_offs + s_u * 4, slab_align);
+    const off_lut = alignUp(off_mode + s_u, slab_align);
+    const off_row_off = alignUp(off_lut + s_u * 4, slab_align);
+    const off_esc_off = alignUp(off_row_off + s_u * 4, slab_align);
+    const off_dummy_u32 = alignUp(off_esc_off + (s_u + 1) * 4, slab_align);
+    const off_dummy_u8 = alignUp(off_dummy_u32 + 4, slab_align);
+    const total = alignUp(off_dummy_u8 + 16, page_align);
+
+    const slab = try api.allocExternalSlab(total);
+    errdefer api.freeExternalSlab(slab);
+    const bytes = slab.bytes();
+    @memset(bytes, 0);
+
+    // Initialize fixed slot tables once.
+    const expert_h_host = std.mem.bytesAsSlice(u32, bytes[off_expert_h..][0 .. s_u * 4]);
+    const w1_offs_host = std.mem.bytesAsSlice(u32, bytes[off_w1_offs..][0 .. s_u * 4]);
+    const w2_offs_host = std.mem.bytesAsSlice(u32, bytes[off_w2_offs..][0 .. s_u * 4]);
+    const ws1_offs_host = std.mem.bytesAsSlice(u32, bytes[off_ws1_offs..][0 .. s_u * 4]);
+    const ws2_offs_host = std.mem.bytesAsSlice(u32, bytes[off_ws2_offs..][0 .. s_u * 4]);
+    for (0..s_u) |s| {
+        expert_h_host[s] = 32;
+        w1_offs_host[s] = @intCast(s * (slot_w1 / 16));
+        w2_offs_host[s] = @intCast(s * (slot_w2 / 16));
+        ws1_offs_host[s] = @intCast(s * slot_ws1);
+        ws2_offs_host[s] = @intCast(s * slot_ws2);
+    }
+
+    const s_i: c_int = @intCast(slots);
+    var rb = RaggedSlotBank{
+        .max_h = max_h,
+        .off_w1 = off_w1,
+        .off_w2 = off_w2,
+        .off_ws1 = off_ws1,
+        .off_ws2 = off_ws2,
+        .off_expert_h = off_expert_h,
+        .slot_w1 = slot_w1,
+        .slot_w2 = slot_w2,
+        .slot_ws1 = slot_ws1,
+        .slot_ws2 = slot_ws2,
+        .bank = .{
+            .max_h = @intCast(max_h),
+            .expert_h = api.none,
+            .w1_data = api.none,
+            .w2_data = api.none,
+            .w1_offs16 = api.none,
+            .w2_offs16 = api.none,
+            .ws1_offs = api.none,
+            .ws2_offs = api.none,
+            .ws1 = .{ .raw = api.none, .codes = api.none, .scale_mode = api.none, .lut = api.none, .row_base = api.none, .row_off = api.none, .esc_off = api.none, .esc_idx = api.none, .esc_val = api.none },
+            .ws2 = .{ .raw = api.none, .codes = api.none, .scale_mode = api.none, .lut = api.none, .row_base = api.none, .row_off = api.none, .esc_off = api.none, .esc_idx = api.none, .esc_val = api.none },
+        },
+        .initialized = true,
+    };
+    errdefer rb.deinit();
+
+    rb.bank.expert_h = try api.wrapExternalSlab(slab, off_expert_h, &.{s_i}, .uint32);
+    rb.bank.w1_data = try api.wrapExternalSlab(slab, off_w1, &.{@intCast(s_u * slot_w1)}, .uint8);
+    rb.bank.w2_data = try api.wrapExternalSlab(slab, off_w2, &.{@intCast(s_u * slot_w2)}, .uint8);
+    rb.bank.w1_offs16 = try api.wrapExternalSlab(slab, off_w1_offs, &.{s_i}, .uint32);
+    rb.bank.w2_offs16 = try api.wrapExternalSlab(slab, off_w2_offs, &.{s_i}, .uint32);
+    rb.bank.ws1_offs = try api.wrapExternalSlab(slab, off_ws1_offs, &.{s_i}, .uint32);
+    rb.bank.ws2_offs = try api.wrapExternalSlab(slab, off_ws2_offs, &.{s_i}, .uint32);
+
+    inline for (.{ .{ &rb.bank.ws1, off_ws1, s_u * slot_ws1 }, .{ &rb.bank.ws2, off_ws2, s_u * slot_ws2 } }) |pair| {
+        pair[0].raw = try api.wrapExternalSlab(slab, pair[1], &.{@intCast(pair[2])}, .uint8);
+        pair[0].codes = try api.wrapExternalSlab(slab, off_dummy_u8, &.{1}, .uint8);
+        pair[0].scale_mode = try api.wrapExternalSlab(slab, off_mode, &.{s_i}, .uint8);
+        pair[0].lut = try api.wrapExternalSlab(slab, off_lut, &.{ s_i, 4 }, .uint8);
+        pair[0].row_base = try api.wrapExternalSlab(slab, off_dummy_u8, &.{1}, .uint8);
+        pair[0].row_off = try api.wrapExternalSlab(slab, off_row_off, &.{s_i}, .uint32);
+        pair[0].esc_off = try api.wrapExternalSlab(slab, off_esc_off, &.{s_i + 1}, .uint32);
+        pair[0].esc_idx = try api.wrapExternalSlab(slab, off_dummy_u32, &.{1}, .uint32);
+        pair[0].esc_val = try api.wrapExternalSlab(slab, off_dummy_u8, &.{1}, .uint8);
+    }
+
+    return .{
+        .cache = cache,
+        .slots = slots,
+        .slab = slab,
+        .bank = .{ .ragged = rb },
+        .max_h = max_h,
+    };
+}
+
+// ── Unit & Synthetic End-to-End Parity Tests ──
+
+test "mistral5_stream: decodeRaggedScales matches Mode 0, Mode 1 LUT, and Mode 2 FoR with escapes" {
+    const t = std.testing;
+    // Mode 0: raw passthrough
+    var out: [16]u8 = undefined;
+    const raw_in = [_]u8{ 120, 121, 122, 123, 124, 125, 126, 127 };
+    try decodeRaggedScales(0, &raw_in, &.{}, &.{}, &.{}, 2, 4, out[0..8]);
+    try t.expectEqualSlices(u8, &raw_in, out[0..8]);
+
+    // Mode 1: LUT [120, 127, 134, 0] + 2-bit codes + escapes at flat indices 0, 3, 7
+    const lut = [_]u8{ 120, 127, 134, 0 };
+    const m1_codes = [_]u8{ 0b11_10_01_11, 0b11_01_00_10 };
+    const m1_esc_idx = [_]u32{ 0, 3, 7 };
+    const m1_esc_val = [_]u8{ 254, 5, 131 };
+    try decodeRaggedScales(1, &m1_codes, &lut, std.mem.sliceAsBytes(&m1_esc_idx), &m1_esc_val, 2, 4, out[0..8]);
+    try t.expectEqualSlices(u8, &.{ 254, 127, 134, 5, 134, 120, 127, 131 }, out[0..8]);
+
+    // Mode 2: Row FoR with cols=3 (non-multiple of 4 -> byte-padded rows) and escapes
+    const row_base = [_]u8{ 0, 252 };
+    const m2_codes = [_]u8{ 0b00_10_01_11, 0b00_01_00_11 };
+    const m2_esc_idx = [_]u32{ 0, 3 };
+    const m2_esc_val = [_]u8{ 200, 77 };
+    try decodeRaggedScales(2, &m2_codes, &row_base, std.mem.sliceAsBytes(&m2_esc_idx), &m2_esc_val, 2, 3, out[0..6]);
+    try t.expectEqualSlices(u8, &.{ 200, 1, 2, 77, 252, 253 }, out[0..6]);
+
+    // Rejects unsorted / mismatched escape index
+    const bad_idx = [_]u32{ 1, 3 };
+    try t.expectError(error.InvalidScale, decodeRaggedScales(2, &m2_codes, &row_base, std.mem.sliceAsBytes(&bad_idx), &m2_esc_val, 2, 3, out[0..6]));
+}
+
+test "mistral5_stream: collectHitsFirst places cached experts before misses in deterministic order" {
+    const t = std.testing;
+    const ids = [_]u32{ 7, 2, 5, 2, 9, 1, 5, 7 };
+    var cached: [16]bool = @splat(false);
+    cached[2] = true;
+    cached[1] = true;
+    var seen: [16]bool = @splat(false);
+    var out: [16]u16 = undefined;
+    const n = try collectHitsFirst(&ids, 16, &cached, &seen, &out);
+    try t.expectEqual(@as(usize, 5), n);
+    // Hits first (2, 1), then misses in first-seen order (7, 5, 9).
+    try t.expectEqualSlices(u16, &.{ 2, 1, 7, 5, 9 }, out[0..n]);
+}
+
+const SynthShard = struct {
+    const Entry = struct {
+        key: []const u8,
+        dtype: []const u8,
+        shape: []const usize,
+        start: usize,
+        end: usize,
+    };
+
+    allocator: Allocator,
+    entries: std.ArrayList(Entry) = .empty,
+    data: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *SynthShard) void {
+        for (self.entries.items) |e| {
+            self.allocator.free(e.key);
+            self.allocator.free(e.shape);
+        }
+        self.entries.deinit(self.allocator);
+        self.data.deinit(self.allocator);
+    }
+
+    fn add(self: *SynthShard, key: []const u8, dtype: []const u8, shape: []const usize, bytes: []const u8) !void {
+        const start = self.data.items.len;
+        try self.data.appendSlice(self.allocator, bytes);
+        const end = self.data.items.len;
+        try self.entries.append(self.allocator, .{
+            .key = try self.allocator.dupe(u8, key),
+            .dtype = dtype,
+            .shape = try self.allocator.dupe(usize, shape),
+            .start = start,
+            .end = end,
+        });
+    }
+
+    fn write(self: *const SynthShard, io: std.Io, dir: std.Io.Dir, shard_name: []const u8) !void {
+        var hdr: std.ArrayList(u8) = .empty;
+        defer hdr.deinit(self.allocator);
+        var idx: std.ArrayList(u8) = .empty;
+        defer idx.deinit(self.allocator);
+
+        try hdr.append(self.allocator, '{');
+        try idx.appendSlice(self.allocator, "{\"weight_map\":{");
+        for (self.entries.items, 0..) |e, i| {
+            if (i > 0) {
+                try hdr.append(self.allocator, ',');
+                try idx.append(self.allocator, ',');
+            }
+            const h_prefix = try std.fmt.allocPrint(self.allocator, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ e.key, e.dtype });
+            defer self.allocator.free(h_prefix);
+            try hdr.appendSlice(self.allocator, h_prefix);
+            for (e.shape, 0..) |dim, di| {
+                if (di > 0) try hdr.append(self.allocator, ',');
+                const ds = try std.fmt.allocPrint(self.allocator, "{d}", .{dim});
+                defer self.allocator.free(ds);
+                try hdr.appendSlice(self.allocator, ds);
+            }
+            const h_suffix = try std.fmt.allocPrint(self.allocator, "],\"data_offsets\":[{d},{d}]}}", .{ e.start, e.end });
+            defer self.allocator.free(h_suffix);
+            try hdr.appendSlice(self.allocator, h_suffix);
+
+            const idx_item = try std.fmt.allocPrint(self.allocator, "\"{s}\":\"{s}\"", .{ e.key, shard_name });
+            defer self.allocator.free(idx_item);
+            try idx.appendSlice(self.allocator, idx_item);
+        }
+        try hdr.append(self.allocator, '}');
+        try idx.appendSlice(self.allocator, "}}");
+
+        var file_bytes: std.ArrayList(u8) = .empty;
+        defer file_bytes.deinit(self.allocator);
+        var hdr_len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &hdr_len, hdr.items.len, .little);
+        try file_bytes.appendSlice(self.allocator, &hdr_len);
+        try file_bytes.appendSlice(self.allocator, hdr.items);
+        try file_bytes.appendSlice(self.allocator, self.data.items);
+        try dir.writeFile(io, .{ .sub_path = shard_name, .data = file_bytes.items });
+        try dir.writeFile(io, .{ .sub_path = store.index_name, .data = idx.items });
+    }
+};
+
+fn synthConfig(num_experts: u32, top_k: u32, latent_dim: u32, hidden_dim: u32, ragged: bool) cfg.Config {
+    var c = cfg.Config{
+        .dim = latent_dim,
+        .n_sublayers = 1,
+        .n_blocks = 1,
+        .head_dim = 256,
+        .hidden_dim = hidden_dim,
+        .n_heads = 4,
+        .n_kv_heads = 1,
+        .norm_eps = 1e-5,
+        .vocab_size = 64,
+        .max_pos = 1024,
+        .clamp_scale = 16.0,
+        .unemb_fp32 = true,
+        .wide_res = .{},
+        .gdp = .{},
+        .dsa = .{},
+        .moe = .{
+            .num_experts = num_experts,
+            .top_k = top_k,
+            .expert_hidden_dim = hidden_dim,
+            .latent_dim = latent_dim,
+        },
+        .mtp = null,
+        .pack = if (ragged) .{} else null,
+        .num_dsa_blocks = 1,
+        .num_moe_blocks = 1,
+    };
+    c.layers_buf[0] = .{
+        .block_idx = 0,
+        .mixer = .full_attention,
+        .ffn = .moe,
+        .has_indexer = true,
+        .mixer_sublayer = 0,
+        .ffn_sublayer = 0,
+    };
+    return c;
+}
+
+fn bf16FromF32(v: f32) u16 {
+    const bits: u32 = @bitCast(v);
+    return @intCast((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+}
+
+fn f32FromBf16(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+fn maxAbsDiffBf16(a: Arr, b: Arr) !f32 {
+    try api.eval(a);
+    try api.eval(b);
+    const da = try api.data(u16, a);
+    const db = try api.data(u16, b);
+    try std.testing.expectEqual(da.len, db.len);
+    var worst: f32 = 0;
+    for (da, db) |xa, xb| {
+        const va = f32FromBf16(xa);
+        const vb = f32FromBf16(xb);
+        try std.testing.expect(std.math.isFinite(va) and std.math.isFinite(vb));
+        worst = @max(worst, @abs(va - vb));
+    }
+    return worst;
+}
+
+fn synthInputs(
+    allocator: Allocator,
+    rng: std.Random,
+    t_rows: usize,
+    latent_dim: usize,
+    num_experts: usize,
+    forced_top: ?[]const usize,
+) !struct { latent: Arr, logits: Arr, bias: Arr, norm: Arr } {
+    const lat = try allocator.alloc(u16, t_rows * latent_dim);
+    defer allocator.free(lat);
+    for (lat) |*v| v.* = bf16FromF32(rng.float(f32) * 1.5 - 0.75);
+
+    const log_v = try allocator.alloc(f32, t_rows * num_experts);
+    defer allocator.free(log_v);
+    for (log_v) |*v| v.* = rng.float(f32) * 2.0 - 1.0;
+    if (forced_top) |top| {
+        for (0..t_rows) |row| {
+            for (top, 0..) |e, rank| {
+                log_v[row * num_experts + e] = 10.0 - @as(f32, @floatFromInt(rank));
+            }
+        }
+    }
+
+    const bias_v = try allocator.alloc(f32, num_experts);
+    defer allocator.free(bias_v);
+    for (bias_v) |*v| v.* = rng.float(f32) * 0.2 - 0.1;
+
+    const norm_v = try allocator.alloc(u16, latent_dim);
+    defer allocator.free(norm_v);
+    for (norm_v) |*v| v.* = bf16FromF32(0.75 + rng.float(f32) * 0.5);
+
+    const latent = try api.newData(lat.ptr, &.{ @intCast(t_rows), @intCast(latent_dim) }, .bfloat16);
+    errdefer api.free(latent);
+    const logits = try api.newData(log_v.ptr, &.{ @intCast(t_rows), @intCast(num_experts) }, .float32);
+    errdefer api.free(logits);
+    const bias = try api.newData(bias_v.ptr, &.{@intCast(num_experts)}, .float32);
+    errdefer api.free(bias);
+    const norm = try api.newData(norm_v.ptr, &.{@intCast(latent_dim)}, .bfloat16);
+    return .{ .latent = latent, .logits = logits, .bias = bias, .norm = norm };
+}
+
+fn encodeMode1Scale(allocator: Allocator, raw: []const u8, lut: [4]u8) !struct { codes: []u8, esc_idx: []u32, esc_val: []u8 } {
+    const codes = try allocator.alloc(u8, (raw.len + 3) / 4);
+    @memset(codes, 0);
+    var esc_idx: std.ArrayList(u32) = .empty;
+    var esc_val: std.ArrayList(u8) = .empty;
+    for (raw, 0..) |v, i| {
+        var code: u8 = 3;
+        for (0..3) |ci| {
+            if (lut[ci] == v) {
+                code = @intCast(ci);
+                break;
+            }
+        }
+        codes[i >> 2] |= code << @intCast(2 * (i & 3));
+        if (code == 3) {
+            try esc_idx.append(allocator, @intCast(i));
+            try esc_val.append(allocator, v);
+        }
+    }
+    return .{
+        .codes = codes,
+        .esc_idx = try esc_idx.toOwnedSlice(allocator),
+        .esc_val = try esc_val.toOwnedSlice(allocator),
+    };
+}
+
+fn encodeMode2Scale(allocator: Allocator, raw: []const u8, rows: usize, cols: usize) !struct { row_base: []u8, codes: []u8, esc_idx: []u32, esc_val: []u8 } {
+    const row_base = try allocator.alloc(u8, rows);
+    const row_stride = (cols + 3) / 4;
+    const codes = try allocator.alloc(u8, rows * row_stride);
+    @memset(codes, 0);
+    var esc_idx: std.ArrayList(u32) = .empty;
+    var esc_val: std.ArrayList(u8) = .empty;
+    for (0..rows) |r| {
+        const base = raw[r * cols];
+        row_base[r] = base;
+        for (0..cols) |c| {
+            const idx = r * cols + c;
+            const v = raw[idx];
+            const diff = v -% base;
+            const code: u8 = if (diff < 3) diff else 3;
+            codes[r * row_stride + (c >> 2)] |= code << @intCast(2 * (c & 3));
+            if (code == 3) {
+                try esc_idx.append(allocator, @intCast(idx));
+                try esc_val.append(allocator, v);
+            }
+        }
+    }
+    return .{
+        .row_base = row_base,
+        .codes = codes,
+        .esc_idx = try esc_idx.toOwnedSlice(allocator),
+        .esc_val = try esc_val.toOwnedSlice(allocator),
+    };
+}
+
+test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced cache eviction (T=1, T=3, T=20)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const E: usize = 16;
+    const L: usize = 64;
+    const H: usize = 64;
+    const top_k: usize = 4;
+    const opts = moe_mod.RouteOpts{ .bias_on_score = true, .routed_scale = 2.5, .top_k = top_k, .clamp_scale = 16.0 };
+
+    var prng = std.Random.DefaultPrng.init(0x5150_D3E5);
+    const rng = prng.random();
+
+    // Create synthetic dense MXFP4 checkpoint on disk AND stacked resident arrays in memory.
+    var shard = SynthShard{ .allocator = allocator };
+    defer shard.deinit();
+
+    const all_w1 = try allocator.alloc(u8, E * H * (L / 2));
+    defer allocator.free(all_w1);
+    const all_ws1 = try allocator.alloc(u8, E * H * (L / 32));
+    defer allocator.free(all_ws1);
+    const all_w2 = try allocator.alloc(u8, E * L * (H / 2));
+    defer allocator.free(all_w2);
+    const all_ws2 = try allocator.alloc(u8, E * L * (H / 32));
+    defer allocator.free(all_ws2);
+
+    rng.bytes(all_w1);
+    rng.bytes(all_w2);
+    for (all_ws1) |*s| s.* = 124 + (rng.int(u8) % 5);
+    for (all_ws2) |*s| s.* = 124 + (rng.int(u8) % 5);
+
+    var key_buf: [128]u8 = undefined;
+    for (0..E) |e| {
+        const w1_slice = all_w1[e * H * (L / 2) ..][0 .. H * (L / 2)];
+        const ws1_slice = all_ws1[e * H * (L / 32) ..][0 .. H * (L / 32)];
+        const w2_slice = all_w2[e * L * (H / 2) ..][0 .. L * (H / 2)];
+        const ws2_slice = all_ws2[e * L * (H / 32) ..][0 .. L * (H / 32)];
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight", .{e}), "U8", &.{ H, L / 2 }, w1_slice);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale", .{e}), "U8", &.{ H, L / 32 }, ws1_slice);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight", .{e}), "U8", &.{ L, H / 2 }, w2_slice);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale", .{e}), "U8", &.{ L, H / 32 }, ws2_slice);
+    }
+    try shard.write(io, tmp.dir, "dense-00001.safetensors");
+
+    const model_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(model_dir);
+
+    const res_w1 = try api.newData(all_w1.ptr, &.{ @intCast(E), @intCast(H), @intCast(L / 2) }, .uint8);
+    defer api.free(res_w1);
+    const res_ws1 = try api.newData(all_ws1.ptr, &.{ @intCast(E), @intCast(H), @intCast(L / 32) }, .uint8);
+    defer api.free(res_ws1);
+    const res_w2 = try api.newData(all_w2.ptr, &.{ @intCast(E), @intCast(L), @intCast(H / 2) }, .uint8);
+    defer api.free(res_w2);
+    const res_ws2 = try api.newData(all_ws2.ptr, &.{ @intCast(E), @intCast(L), @intCast(H / 32) }, .uint8);
+    defer api.free(res_ws2);
+    const res_bank = moe_mod.Bank{ .dense = .{ .w1 = res_w1, .w1_scale = res_ws1, .w2 = res_w2, .w2_scale = res_ws2 } };
+
+    const c = synthConfig(E, top_k, L, H, false);
+    for ([_]u16{ 4, 2 }) |cache_slots| {
+        const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots);
+        defer engine.deinit();
+
+        // T=1 cold fill, T=1 cache hit (same experts), T=1 eviction (disjoint experts), T=3 verify, T=20 prefill.
+        const cases = [_]struct { t: usize, forced: ?[]const usize }{
+            .{ .t = 1, .forced = &.{ 0, 3, 7, 11 } },
+            .{ .t = 1, .forced = &.{ 0, 3, 7, 11 } },
+            .{ .t = 1, .forced = &.{ 2, 5, 9, 14 } },
+            .{ .t = 3, .forced = null },
+            .{ .t = 20, .forced = null },
+        };
+        for (cases, 0..) |tc, ci| {
+            const inp = try synthInputs(allocator, rng, tc.t, L, E, tc.forced);
+            defer api.free(inp.latent);
+            defer api.free(inp.logits);
+            defer api.free(inp.bias);
+            defer api.free(inp.norm);
+
+            const misses_before = engine.stats().misses;
+            engine.beginForward();
+            const got = try engine.routedLatent(0, inp.latent, inp.logits, inp.bias, inp.norm, 1e-5, opts);
+            defer api.free(got);
+            const ref = try moe_mod.routedLatent(inp.latent, inp.logits, inp.bias, res_bank, inp.norm, 1e-5, opts);
+            defer api.free(ref);
+            const diff = try maxAbsDiffBf16(ref, got);
+            engine.finishForward();
+
+            try std.testing.expect(diff < 1e-4);
+            // When cache_slots == 4, case 1 repeats exact same 4 experts -> 0 misses!
+            if (cache_slots == 4 and ci == 1) {
+                try std.testing.expectEqual(misses_before, engine.stats().misses);
+            }
+        }
+        const st = engine.stats();
+        try std.testing.expect(st.evictions > 0);
+        try std.testing.expect(st.fill_bytes > 0);
+        try std.testing.expect(st.hits > 0);
+        try std.testing.expect(st.misses > 0);
+    }
+}
+
+test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, dead expert, T=1, T=3, T=12, T=20)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const E: usize = 16;
+    const L: usize = 64;
+    const max_H: usize = 128;
+    const top_k: usize = 4;
+    const opts = moe_mod.RouteOpts{ .bias_on_score = false, .routed_scale = 3.16, .top_k = top_k, .clamp_scale = 16.0 };
+
+    // Mix dead (0) and varying live heights including 96 (cols=3 -> non-mul-4 Mode 2 padding!).
+    const heights = [E]u32{ 0, 32, 64, 96, 128, 32, 96, 64, 128, 32, 64, 96, 128, 32, 64, 96 };
+    var prng = std.Random.DefaultPrng.init(0x5150_A66D);
+    const rng = prng.random();
+
+    var shard = SynthShard{ .allocator = allocator };
+    defer shard.deinit();
+
+    var offsets: [E + 1]u64 = undefined;
+    var key_buf: [160]u8 = undefined;
+    for (0..E) |e| {
+        offsets[e] = shard.data.items.len;
+        const h: usize = heights[e];
+        const mode: u8 = if (h == 0) 0 else @intCast(e % 3);
+
+        // W1: [h, L/2], WS1: [h, L/32]
+        const w1 = try allocator.alloc(u8, h * (L / 2));
+        defer allocator.free(w1);
+        rng.bytes(w1);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight", .{e}), "U8", &.{ h, L / 2 }, w1);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.mode", .{e}), "U8", &.{1}, &.{mode});
+
+        const ws1_raw = try allocator.alloc(u8, h * (L / 32));
+        defer allocator.free(ws1_raw);
+        for (ws1_raw) |*v| v.* = if (rng.int(u8) % 9 == 0) 131 else (125 + (rng.int(u8) % 3));
+        if (mode == 0) {
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale", .{e}), "U8", &.{ h, L / 32 }, ws1_raw);
+        } else if (mode == 1) {
+            const lut = [4]u8{ 125, 126, 127, 0 };
+            const enc = try encodeMode1Scale(allocator, ws1_raw, lut);
+            defer allocator.free(enc.codes);
+            defer allocator.free(enc.esc_idx);
+            defer allocator.free(enc.esc_val);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.lut", .{e}), "U8", &.{4}, &lut);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.codes", .{e}), "U8", &.{enc.codes.len}, enc.codes);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.esc_idx", .{e}), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.esc_val", .{e}), "U8", &.{enc.esc_val.len}, enc.esc_val);
+        } else {
+            const cols = L / 32;
+            const enc = try encodeMode2Scale(allocator, ws1_raw, h, cols);
+            defer allocator.free(enc.row_base);
+            defer allocator.free(enc.codes);
+            defer allocator.free(enc.esc_idx);
+            defer allocator.free(enc.esc_val);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.row_base", .{e}), "U8", &.{h}, enc.row_base);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.codes", .{e}), "U8", &.{ h, (cols + 3) / 4 }, enc.codes);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.esc_idx", .{e}), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.esc_val", .{e}), "U8", &.{enc.esc_val.len}, enc.esc_val);
+        }
+
+        // W2: [L, h/2], WS2: [L, h/32]
+        const w2 = try allocator.alloc(u8, L * (h / 2));
+        defer allocator.free(w2);
+        rng.bytes(w2);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight", .{e}), "U8", &.{ L, h / 2 }, w2);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.mode", .{e}), "U8", &.{1}, &.{mode});
+
+        const cols2 = h / 32;
+        const ws2_raw = try allocator.alloc(u8, L * cols2);
+        defer allocator.free(ws2_raw);
+        for (ws2_raw) |*v| v.* = if (rng.int(u8) % 9 == 0) 131 else (125 + (rng.int(u8) % 3));
+        if (mode == 0) {
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale", .{e}), "U8", &.{ L, cols2 }, ws2_raw);
+        } else if (mode == 1) {
+            const lut = [4]u8{ 125, 126, 127, 0 };
+            const enc = try encodeMode1Scale(allocator, ws2_raw, lut);
+            defer allocator.free(enc.codes);
+            defer allocator.free(enc.esc_idx);
+            defer allocator.free(enc.esc_val);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.lut", .{e}), "U8", &.{4}, &lut);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.codes", .{e}), "U8", &.{enc.codes.len}, enc.codes);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.esc_idx", .{e}), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.esc_val", .{e}), "U8", &.{enc.esc_val.len}, enc.esc_val);
+        } else {
+            const enc = try encodeMode2Scale(allocator, ws2_raw, L, cols2);
+            defer allocator.free(enc.row_base);
+            defer allocator.free(enc.codes);
+            defer allocator.free(enc.esc_idx);
+            defer allocator.free(enc.esc_val);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.row_base", .{e}), "U8", &.{L}, enc.row_base);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.codes", .{e}), "U8", &.{ L, (cols2 + 3) / 4 }, enc.codes);
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.esc_idx", .{e}), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
+            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.esc_val", .{e}), "U8", &.{enc.esc_val.len}, enc.esc_val);
+        }
+    }
+    offsets[E] = shard.data.items.len;
+    try shard.add("layers.0.experts.expert_h", "U32", &.{E}, std.mem.sliceAsBytes(&heights));
+    try shard.add("layers.0.experts.offsets", "U64", &.{E + 1}, std.mem.sliceAsBytes(&offsets));
+    try shard.write(io, tmp.dir, "ragged-00001.safetensors");
+
+    const model_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(model_dir);
+
+    // Load the resident RaggedBank via the real `mistral5_store.Plan.bank` loader!
+    const c = synthConfig(E, top_k, L, max_H, true);
+    var src = try store.Source.open(io, allocator, tmp.dir);
+    defer src.deinit();
+    var plan = store.Plan{ .src = &src };
+    _ = try plan.bank("layers.0.", c.moe);
+    var res_storage = try plan.load(allocator);
+    defer res_storage.deinit();
+    const res_bank_val = try @import("mistral5_weights.zig").bindRaggedBankForTest(&res_storage, "layers.0.", c.moe);
+    const res_bank = moe_mod.Bank{ .ragged = res_bank_val };
+
+    for ([_]u16{ 4, 2 }) |cache_slots| {
+        const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots);
+        defer engine.deinit();
+
+        // Include dead expert 0 + Mode 0/1/2 experts, cache hit repeat, eviction, T=3, T=12 (FP32), T=20 (NAX on G17).
+        const cases = [_]struct { t: usize, forced: ?[]const usize }{
+            .{ .t = 1, .forced = &.{ 0, 1, 2, 3 } },
+            .{ .t = 1, .forced = &.{ 0, 1, 2, 3 } },
+            .{ .t = 1, .forced = &.{ 4, 6, 8, 11 } },
+            .{ .t = 3, .forced = null },
+            .{ .t = 12, .forced = null },
+            .{ .t = 20, .forced = null },
+        };
+        for (cases, 0..) |tc, ci| {
+            const inp = try synthInputs(allocator, rng, tc.t, L, E, tc.forced);
+            defer api.free(inp.latent);
+            defer api.free(inp.logits);
+            defer api.free(inp.bias);
+            defer api.free(inp.norm);
+
+            const misses_before = engine.stats().misses;
+            engine.beginForward();
+            const got = try engine.routedLatent(0, inp.latent, inp.logits, inp.bias, inp.norm, 1e-5, opts);
+            defer api.free(got);
+            const ref = try moe_mod.routedLatent(inp.latent, inp.logits, inp.bias, res_bank, inp.norm, 1e-5, opts);
+            defer api.free(ref);
+            const diff = try maxAbsDiffBf16(ref, got);
+            engine.finishForward();
+
+            try std.testing.expect(diff < 1e-4);
+            if (cache_slots == 4 and ci == 1) {
+                try std.testing.expectEqual(misses_before, engine.stats().misses);
+            }
+        }
+        const st = engine.stats();
+        try std.testing.expect(st.evictions > 0);
+        try std.testing.expect(st.fill_bytes > 0);
+        try std.testing.expect(st.hits > 0);
+        try std.testing.expect(st.misses > 0);
+    }
+}

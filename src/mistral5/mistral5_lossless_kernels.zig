@@ -596,6 +596,8 @@ const Plan = struct {
     }
 };
 
+pub const nax_min_rows = 16;
+
 /// [T,L] f32 or BF16, router IDs and weights [T,top_k]. Returns the
 /// deterministic FP32 mix before latent BF16 rounding and RMS norm.
 pub fn forwardRagged(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank, clamp_scale: f32) !Arr {
@@ -614,7 +616,6 @@ pub fn forwardRagged(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank, clam
     try validateBank(bank, e, @intCast(l));
     const count = t * topk;
     var p = Plan{ .bank = bank, .ids = ids, .l = l, .topk = topk, .rows = count, .limit = clamp_scale };
-    const nax_min_rows = 16;
     if (t >= 2 and t < nax_min_rows and count <= 128) p.groups = try groupSmall(ids, count);
     defer if (p.groups) |g| api.free(g);
     const nax = t >= nax_min_rows and @import("sushi_device").current().has(.matrix_g17);

@@ -8,6 +8,7 @@ const W = @import("mistral5_weights.zig");
 const wide = @import("mistral5_wide_res.zig");
 const mlp = @import("mistral5_mlp.zig");
 const model = @import("mistral5_model.zig");
+const stream_mod = @import("mistral5_stream.zig");
 const core = api.core_mod;
 
 fn packedWords(w: Arr) !Arr {
@@ -65,6 +66,7 @@ const Block = struct {
     o: *Ops,
     r: *model.Request,
     c: *const cfg.Config,
+    stream: ?*stream_mod.StreamEngine = null,
     streams: Arr,
     w: *const W.BlockW,
     slot: usize,
@@ -114,12 +116,14 @@ const Block = struct {
     }
 
     fn moe(self: *Block, shortcut: Arr) !void {
-        const y = try experts(self.o, self.w.ffn.moe, try self.ffnInput(), shortcut, self.c);
+        const y = try experts(self.o, self.w.ffn.moe, try self.ffnInput(), shortcut, self.c, self.stream);
         try self.write(self.w.ffn_connection.?, y.routed, y.shared);
     }
 };
 
 pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
+    if (m.stream) |st| st.beginForward();
+    defer if (m.stream) |st| st.finishForward();
     const x = try api.astype(embeddings, .float32);
     defer api.free(x);
     const streams = try api.concat(&.{ x, x, x }, 1);
@@ -130,7 +134,7 @@ pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
-        var b: Block = .{ .o = &o, .r = r, .c = &m.config, .streams = streams, .w = weights, .slot = cursor.* };
+        var b: Block = .{ .o = &o, .r = r, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
         try block(&b, spec.ffn);
         cursor.* += 1;
     }
@@ -190,15 +194,19 @@ pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
 
 const moe_mod = @import("mistral5_moe.zig");
 
-pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config) !moe_mod.Result {
+pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine) !moe_mod.Result {
     const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
     const latent = try linear(o, shortcut, w.routed_expert_down_proj);
-    const y = try o.own(try moe_mod.routedLatent(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, .{
+    const route_opts: moe_mod.RouteOpts = .{
         .bias_on_score = c.moe.bias_on_score,
         .routed_scale = c.moe.routed_scale,
         .top_k = c.moe.top_k,
         .clamp_scale = c.clamp_scale,
-    }));
+    };
+    const y = try o.own(switch (w.bank) {
+        .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
+        .dense, .ragged => try moe_mod.routedLatent(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts),
+    });
     const up = try linear(o, shared, w.shared_experts.w1);
     const act = try o.own(try mlp.activateScaled(up, c.clamp_scale));
     return .{ .routed = try linear(o, y, w.routed_expert_up_proj), .shared = try linear(o, act, w.shared_experts.w2) };

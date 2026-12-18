@@ -45,12 +45,45 @@ pub const config_facts: ac.Facts = .{
     .state_beside_kv = true,
     .scores_picked_keys = true,
     .skips_mtp_weights_when_off = true,
+    .streams_experts = true,
+    .resident_bf16 = true,
+    .vision_on_streamed = true,
+    .fills_slabs_in_place = true,
+    .expert_source = .mxfp4_w12,
     .mtp_head_markers = &.{"\"mtp_linear.weight\""},
 };
+
+pub fn serveDefaults(comptime D: type) D {
+    return .{ .ram_budget = true };
+}
+
+/// Mistral 5 MTP head (with its own 1 MoE layer) stays resident beside streamed trunk experts on both dense and ragged packs.
+pub const streamed_mtp_head = struct {
+    pub const phrase = "a Mistral 5 pack that ships MTP";
+    pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
+        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged;
+    }
+};
+
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
+    return try load.streamedSplit(io, allocator, model_dir, config);
+}
 
 pub fn expertStream(_: *const Config) ac.ExpertStreamTraits {
     return .{};
 }
+
+pub const memory_bill = struct {
+    pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
+        return catalog.hasWeight("mtp_linear.weight");
+    }
+
+    pub fn disableDrafter(config: *Config) void {
+        if (config.mistral5) |*c| c.mtp = null;
+    }
+
+    pub const catalogResidentSplit = load.catalogResidentSplit;
+};
 
 pub fn shipsHead(io: std.Io, a: std.mem.Allocator, dir: []const u8) bool {
     var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return false;
@@ -99,6 +132,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
     config.mistral5 = c;
     config.mistral5.?.applyRuntimeFlags(trunk.Trunk.mtp_head_kv_quant_flag);
     config.model_type = model_types[0];
+    config.serve_defaults = serveDefaults(@TypeOf(config.serve_defaults));
     config.weight_prefix = "";
     config.addEosToken(2);
     config.vocab_size = c.vocab_size;

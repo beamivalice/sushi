@@ -116,7 +116,7 @@ pub fn predict(m: *Model, req: *Request, pos: usize, embedding: Arr, hidden: Arr
     const residual = try o.binary(.add, x, attn);
     const shared = try o.rms(residual, w.ffn_norm, eps);
     const routed = if (w.moe.shortcut_moe_pre_norm) |pre| try o.rms(x, pre, eps) else shared;
-    const branches = try fwd.experts(&o, w.moe, shared, routed, &m.config);
+    const branches = try fwd.experts(&o, w.moe, shared, routed, &m.config, null);
     const update = try o.binary(.add, branches.routed, branches.shared);
     return api.retain(try o.rms(try o.binary(.add, residual, update), w.norm, eps));
 }
