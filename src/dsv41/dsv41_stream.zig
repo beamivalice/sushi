@@ -978,10 +978,14 @@ pub const StqStream = struct {
             .dry_kind = dry_bank_kind,
         };
         defer reads.deinit();
+        const staged_bank: ?*const exl3.Ragged = if (!ranged)
+            prepared.ragged orelse (if (staged and !dry) try self.engine.stageBank(&prepared) else return error.Dsv41StqLayerNotGrouped)
+        else
+            null;
         const out = if (ranged)
             try moe_mod.stqRoutedStaged(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), x, local, wts, shared, .{ .ctx = &reads, .scales = Reads.scales, .group = Reads.group })
         else
-            try moe_mod.stqRoutedEarly(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), prepared.ragged orelse return error.Dsv41StqLayerNotGrouped, x, local, wts, shared, if (staged) &early else null, null);
+            try moe_mod.stqRoutedEarly(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), staged_bank.?, x, local, wts, shared, if (staged) &early else null, null);
         if (ranged and !dry) try self.engine.stageEnd(&prepared);
         if (staged and !dry) {
             const Start = struct {
@@ -994,7 +998,7 @@ pub const StqStream = struct {
                     if (st.stall_ns != 0) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = @intCast(st.stall_ns) }, null);
                 }
             };
-            var start = Start{ .early = &early, .rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped, .stall_ns = self.stall_ns };
+            var start = Start{ .early = &early, .rb = staged_bank orelse prepared.ragged orelse return error.Dsv41StqLayerNotGrouped, .stall_ns = self.stall_ns };
             try self.engine.fillStaged(&prepared, &start, Start.ready);
         }
         // The staged fill and any hosted decode ticks run inside this span; `fill_wait_ns` records the exact
