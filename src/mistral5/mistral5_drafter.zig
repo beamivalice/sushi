@@ -1,0 +1,91 @@
+//! Generator-level rounds. The shared verifier owns sampling, grammar, EOS and budget decisions.
+const api = @import("../tensor/api.zig");
+const trunk = @import("../trunk.zig");
+const sampler = @import("../sampler.zig");
+const dr = @import("../drafter_round.zig");
+const mtp = @import("mistral5_mtp.zig");
+const model = @import("mistral5_model.zig");
+const Trunk = trunk.Trunk;
+const Ctx = trunk.ForwardCtx;
+
+pub const Hooks = struct {
+    pub const Draft = mtp.Draft;
+    pub const row_grammar = @import("../text/row_grammar.zig");
+    pub const max_verify_rows = mtp.max_rows;
+    pub const copy_narrow = mtp.depth;
+    pub const diag_env = mtp.diag_env;
+    pub const stageBlock = mtp.stageBlock;
+
+    pub fn copyArm(_: *Trunk) ?dr.CopyArm {
+        return null;
+    }
+    pub fn vocab(xfm: *Trunk) usize {
+        return xfm.config.vocab_size;
+    }
+    pub fn verdictStream(_: *Trunk, s: api.Stream) api.Stream {
+        return s;
+    }
+
+    pub fn hasHandover(xfm: *Trunk, ctx: *Ctx) bool {
+        const m = model.of(xfm) catch return false;
+        return m.request(ctx).hidden.ctx != null;
+    }
+
+    pub fn draft(xfm: *Trunk, ctx: *Ctx, t1: u32) !Draft {
+        return draftMeasured(xfm, ctx, t1, null, null);
+    }
+
+    pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, _: ?*dr.RoundMeter) !Draft {
+        const m = try model.of(xfm);
+        const r = m.request(ctx);
+        if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
+        const scope = api.enter(m.s);
+        defer scope.end();
+        return mtp.draft(m, r, t1, limit orelse mtp.depth);
+    }
+
+    pub fn verify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !api.Arr {
+        const m = try model.of(xfm);
+        const r = m.request(ctx);
+        if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
+        const scope = api.enter(m.s);
+        defer scope.end();
+        try r.beginVerify(ids);
+        errdefer r.abortVerify();
+        const logits = try m.forward(r, ids, null, .all);
+        ctx.cache.step = r.cache.pos;
+        return logits;
+    }
+
+    pub fn abort(xfm: *Trunk, ctx: *Ctx) void {
+        const m = model.of(xfm) catch return;
+        const r = m.request(ctx);
+        r.abortVerify();
+        ctx.cache.step = r.cache.pos;
+    }
+
+    pub fn finish(xfm: *Trunk, ctx: *Ctx, accepted: usize) !void {
+        const m = try model.of(xfm);
+        const r = m.request(ctx);
+        const scope = api.enter(m.s);
+        defer scope.end();
+        try m.finishVerify(r, accepted);
+        ctx.cache.step = r.cache.pos;
+    }
+
+    pub fn sampledDraws(params: sampler.SamplingParams, logits: api.Arr, rows: usize, s: api.Stream) !api.Arr {
+        const scope = api.enter(s);
+        defer scope.end();
+        if (!scope.own or rows == 0 or rows > max_verify_rows) return error.SpecDecodeUnsupported;
+        var masked = api.none;
+        defer api.free(masked);
+        if (params.suppress_mask) |mask| try sampler.applySuppressMask(&masked, logits, mask, s);
+        const flat = try @import("../spec_types.zig").verifyRows2d(if (params.suppress_mask != null) masked else logits, @intCast(rows - 1), s);
+        defer api.free(flat);
+        return sampler.engineDraws(flat, params, s);
+    }
+};
+
+pub const rounds = dr.Rounds(Hooks);
+pub const nextDrafterRound = rounds.nextDrafterRound;
+pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;

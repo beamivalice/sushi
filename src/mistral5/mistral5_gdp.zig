@@ -1,0 +1,432 @@
+//! Packed projection order [q,k,v,gate] and [decay,beta]. K, V and beta are head-major.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const custom = @import("../tensor/metallib_custom.zig");
+
+const Arr = api.Arr;
+const mlp = @import("mistral5_mlp.zig");
+const kernel = mlp.kernel;
+
+pub const dk = 128;
+pub const dv = 64;
+pub const updates = 3;
+pub const l2_eps: f32 = 1e-6;
+
+pub const Geometry = struct {
+    heads: u32,
+    q_dim: u32,
+    k_dim: u32,
+    output_dim: u32,
+    channels: u32,
+    projected: u32,
+    gate_dim: u32,
+
+    pub fn init(n_heads: u32) Geometry {
+        const q = n_heads * dk;
+        const k = updates * q;
+        const o = n_heads * dv;
+        const ch = q + k + updates * o;
+        return .{
+            .heads = n_heads,
+            .q_dim = q,
+            .k_dim = k,
+            .output_dim = o,
+            .channels = ch,
+            .projected = ch + o,
+            .gate_dim = n_heads * (1 + updates),
+        };
+    }
+};
+
+// Default Nano geometry kept for unit tests and reference helpers.
+pub const nano = Geometry.init(24);
+pub const flash = Geometry.init(40);
+pub const heads = nano.heads;
+pub const q_dim = nano.q_dim;
+pub const k_dim = nano.k_dim;
+pub const output_dim = nano.output_dim;
+pub const channels = nano.channels;
+pub const projected = nano.projected;
+pub const gate_dim = nano.gate_dim;
+
+pub const Options = struct {
+    eps: f32 = 1e-5,
+    lower_bound: ?f32 = null,
+    // The checkpoint's Mamba2 RMSNormGated sets norm_before_gate=False.
+    norm_before_gate: bool = false,
+};
+
+fn sigmoid(x: f32) f32 {
+    return 1 / (1 + @exp(-x));
+}
+fn silu(x: f32) f32 {
+    return x * sigmoid(x);
+}
+
+pub fn logDecay(decay: f32, a_log: f32, bias: f32, floor: ?f32) f32 {
+    const x = decay + bias;
+    const softplus = if (x > 20) x else @log(1 + @exp(x));
+    const g = -@exp(a_log) * softplus;
+    return if (floor) |f| @max(f, g) else g;
+}
+
+pub fn convCpu(history: *[3]f32, x: f32, w: [4]f32) f32 {
+    var y: f32 = 0;
+    for (history, w[0..3]) |h, c| y = @mulAdd(f32, h, c, y);
+    history.* = .{ history[1], history[2], x };
+    return silu(@mulAdd(f32, x, w[3], y));
+}
+
+pub fn normalize(x: *[dk]f32, scale: f32) void {
+    var sum: f32 = 0;
+    for (x) |v| sum += v * v;
+    const r = scale / @sqrt(sum + l2_eps);
+    for (x) |*v| v.* *= r;
+}
+
+/// One head, normalized Q (including 1/sqrt(dk)) and K, exponentiated decay, sigmoid beta.
+pub fn stepCpu(state: *[dv][dk]f32, q: *const [dk]f32, k: *const [updates][dk]f32, v: *const [updates][dv]f32, decay: f32, beta: [updates]f32) [dv]f32 {
+    var y: [dv]f32 = @splat(0);
+    for (state, 0..) |*row, i| {
+        for (row) |*x| x.* *= decay;
+        for (k, v, beta) |*key, *value, b| {
+            var p: f32 = 0;
+            for (row, key) |x, w| p += x * w;
+            const delta = b * (value[i] - p);
+            for (row, key) |*x, w| x.* += delta * w;
+        }
+        for (row, q) |x, w| y[i] += x * w;
+    }
+    return y;
+}
+
+pub fn gateCpu(y: *[dv]f32, gate: *const [dv]f32, weight: *const [dv]f32, opts: Options) void {
+    var ss: f32 = 0;
+    for (y, gate) |*x, g| {
+        if (!opts.norm_before_gate) x.* *= silu(g);
+        ss += x.* * x.*;
+    }
+    const inv = 1 / @sqrt(ss / dv + opts.eps);
+    for (y, gate, weight) |*x, g, w| {
+        x.* = x.* * inv * w;
+        if (opts.norm_before_gate) x.* *= silu(g);
+    }
+}
+
+/// FP32 oracle for one packed projected row of any head count.
+pub fn rowCpuFor(
+    comptime n_heads: u32,
+    state: *[n_heads][dv][dk]f32,
+    history: *[3][Geometry.init(n_heads).channels]f32,
+    x: *const [Geometry.init(n_heads).projected]f32,
+    gates: *const [Geometry.init(n_heads).gate_dim]f32,
+    conv: *const [Geometry.init(n_heads).channels][4]f32,
+    a: [n_heads]f32,
+    bias: [n_heads]f32,
+    weight: *const [Geometry.init(n_heads).output_dim]f32,
+    opts: Options,
+    out: *[Geometry.init(n_heads).output_dim]f32,
+) void {
+    const geom = comptime Geometry.init(n_heads);
+    var z: [geom.channels]f32 = undefined;
+    for (&z, conv, 0..) |*r, w, c| {
+        var h = [3]f32{ history[0][c], history[1][c], history[2][c] };
+        r.* = convCpu(&h, x[c], w);
+        for (h, 0..) |val, i| history[i][c] = val;
+    }
+    for (0..n_heads) |i| {
+        const q = z[i * dk ..][0..dk];
+        normalize(q, 1.0 / @sqrt(128.0));
+        var k: [updates][dk]f32 = undefined;
+        var v: [updates][dv]f32 = undefined;
+        var b: [updates]f32 = undefined;
+        for (0..updates) |h| {
+            const j = i * updates + h;
+            k[h] = z[geom.q_dim + j * dk ..][0..dk].*;
+            normalize(&k[h], 1);
+            v[h] = z[geom.q_dim + geom.k_dim + j * dv ..][0..dv].*;
+            b[h] = sigmoid(gates[n_heads + j]);
+        }
+        const d = @exp(logDecay(gates[i], a[i], bias[i], opts.lower_bound));
+        var y = stepCpu(&state[i], q, &k, &v, d, b);
+        gateCpu(&y, x[geom.channels + i * dv ..][0..dv], weight[i * dv ..][0..dv], opts);
+        out[i * dv ..][0..dv].* = y;
+    }
+}
+
+/// FP32 oracle for one Nano-geometry packed projected row.
+pub fn rowCpu(state: *[heads][dv][dk]f32, history: *[3][channels]f32, x: *const [projected]f32, gates: *const [gate_dim]f32, conv: *const [channels][4]f32, a: [heads]f32, bias: [heads]f32, weight: *const [output_dim]f32, opts: Options, out: *[output_dim]f32) void {
+    rowCpuFor(heads, state, history, x, gates, conv, a, bias, weight, opts, out);
+}
+
+// Each SIMD group owns 128 contiguous channels, exactly one Q/K vector or two V vectors.
+pub const conv_source =
+    \\const uint c = thread_position_in_grid.x * 4;
+    \\const uint q_dim = uint(HEADS) * 128u;
+    \\const uint qk_dim = 4u * q_dim;
+    \\const size_t ch = size_t(HEADS) * 704u;
+    \\const size_t proj = size_t(HEADS) * 768u;
+    \\float4 p[3], w[4];
+    \\for (uint j=0; j<4; ++j) {
+    \\  for (uint r=0; r<3; ++r) p[r][j] = COLD ? 0.f : hist[size_t(r)*ch+c+j];
+    \\  for (uint r=0; r<4; ++r) w[r][j] = float(filter[size_t(c+j)*4+r]);
+    \\}
+    \\for (int t=0; t<ROWS; ++t) {
+    \\  float4 x;
+    \\  const size_t row_in = size_t(t)*proj + c;
+    \\  for (uint j=0; j<4; ++j) x[j] = float(qkv_gate[row_in+j]);
+    \\  float4 y = fma(x,w[3],fma(p[2],w[2],fma(p[1],w[1],p[0]*w[0])));
+    \\  p[0]=p[1]; p[1]=p[2]; p[2]=x;
+    \\  y *= 1.f/(1.f+metal::precise::exp(-y));
+    \\  if (c<qk_dim) {
+    \\    float scale = c<q_dim ? 0.08838834764831845f : 1.f;
+    \\    y *= scale * metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
+    \\  }
+    \\  const size_t row_out = size_t(t)*ch + c;
+    \\  for (uint j=0; j<4; ++j) z[row_out+j]=y[j];
+    \\}
+    \\for (uint r=0; r<3; ++r)
+    \\  for (uint j=0; j<4; ++j) hist[size_t(r)*ch+c+j]=p[r][j];
+;
+
+// One SIMD group per state row. Decode specializes ROWS=1. Prefill keeps the row
+// in registers across the entire chunk, with no scratch for expanded GDN steps.
+pub const step_source =
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint i = thread_position_in_grid.x / 32;
+    \\const uint head = i/64, col = lane*4;
+    \\const uint h_cnt = uint(HEADS);
+    \\const size_t q_dim = size_t(h_cnt) * 128u;
+    \\const size_t qk_dim = 4u * q_dim;
+    \\const size_t ch = size_t(h_cnt) * 704u;
+    \\const size_t out_dim = size_t(h_cnt) * 64u;
+    \\const size_t gate_dim = size_t(h_cnt) * 4u;
+    \\float4 s;
+    \\for (uint j=0; j<4; ++j) s[j]=COLD ? 0.f : state[size_t(i)*128+col+j];
+    \\const float rate = -metal::precise::exp(alog[head]);
+    \\for (int t=0; t<ROWS; ++t) {
+    \\  const size_t base = size_t(t)*ch;
+    \\  const size_t gbase = size_t(t)*gate_dim;
+    \\  float x = float(gates[gbase+head]) + bias[head];
+    \\  float g = rate * (x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
+    \\  if (BOUNDED) g = max(g,as_type<float>(LOWER));
+    \\  s *= metal::precise::exp(g);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint h=0; h<3; ++h) {
+    \\    uint u = head*3+h;
+    \\    float4 key;
+    \\    for (uint j=0; j<4; ++j) key[j]=z[base+q_dim+size_t(128u*u)+col+j];
+    \\    float v = z[base+qk_dim+size_t(64u*u)+(i%64)];
+    \\    float b = 1.f/(1.f+metal::precise::exp(-float(gates[gbase+h_cnt+u])));
+    \\    float delta = (v-simd_sum(dot(s,key)))*b;
+    \\    s = fma(key,float4(delta),s);
+    \\  }
+    \\  float4 q;
+    \\  for (uint j=0; j<4; ++j) q[j]=z[base+size_t(128u*head)+col+j];
+    \\  float y = simd_sum(dot(s,q));
+    \\  if (!lane) result[size_t(t)*out_dim+i]=y;
+    \\}
+    \\for (uint j=0; j<4; ++j) state[size_t(i)*128+col+j]=s[j];
+;
+
+pub const gate_source =
+    \\const size_t i = size_t(thread_position_in_grid.x) * 2;
+    \\const size_t out_dim = size_t(HEADS) * 64u;
+    \\const size_t ch = size_t(HEADS) * 704u;
+    \\const size_t proj = size_t(HEADS) * 768u;
+    \\const size_t c = i % out_dim;
+    \\const size_t off = (i / out_dim) * proj + ch + c;
+    \\float2 g = float2(qkv_gate[off],qkv_gate[off+1]);
+    \\g *= 1.f/(1.f+metal::precise::exp(-g));
+    \\float2 y = float2(result[i],result[i+1]);
+    \\if (!BEFORE) y *= g;
+    \\y *= metal::precise::rsqrt(simd_sum(dot(y,y))/64.f + as_type<float>(EPS));
+    \\y *= float2(weight[c],weight[c+1]);
+    \\if (BEFORE) y *= g;
+    \\out[i]=bfloat16_t(y.x); out[i+1]=bfloat16_t(y.y);
+;
+
+pub const specs = [_]custom.KernelSpec{
+    .{ .name = "sushi_mistral5_gdp_conv", .source = conv_source, .inputs = &.{
+        .{ .name = "qkv_gate", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "filter", .ty = .{ .fixed = .bfloat16 } },
+    }, .outputs = &.{ .{ .name = "hist", .ty = .{ .fixed = .float32 } }, .{ .name = "z", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "ROWS", .kind = .fc_int }, .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool } } },
+    .{ .name = "sushi_mistral5_gdp_step", .source = step_source, .inputs = &.{
+        .{ .name = "z", .ty = .{ .fixed = .float32 } },    .{ .name = "gates", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "alog", .ty = .{ .fixed = .float32 } }, .{ .name = "bias", .ty = .{ .fixed = .float32 } },
+    }, .outputs = &.{ .{ .name = "state", .ty = .{ .fixed = .float32 } }, .{ .name = "result", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "ROWS", .kind = .fc_int }, .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int } } },
+    .{ .name = "sushi_mistral5_gdp_gate", .source = gate_source, .inputs = &.{
+        .{ .name = "result", .ty = .{ .fixed = .float32 } },  .{ .name = "qkv_gate", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },
+    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int } } },
+};
+
+pub const Cache = struct {
+    state: Arr = api.none,
+    hist: Arr = api.none,
+    cold: bool = false,
+
+    pub fn deinit(self: *Cache) void {
+        if (self.state.ctx != null) api.free(self.state);
+        if (self.hist.ctx != null) api.free(self.hist);
+        self.* = .{};
+    }
+};
+
+pub const Params = struct { conv: Arr, a_log: Arr, dt_bias: Arr, o_norm: Arr };
+pub const Weights = struct { wqkv_gate: Arr, w_decay_beta: Arr, params: Params, wo: Arr };
+
+fn fresh(shape: []const c_int) !Arr {
+    return api.core_mod.handle(try api.core_mod.fresh(.float32, shape));
+}
+
+/// For quantized callers, project externally and pass the two packed BF16 matrices.
+/// Derives head count dynamically from `cache.state` (24 for Nano, 40 for Flash).
+/// On a failed launch discard the slot or restore its snapshot.
+pub fn applyProjected(cache: *Cache, qkv_gate: Arr, gates: Arr, p: Params, opts: Options) !Arr {
+    const state_shape = api.getShape(cache.state);
+    if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != dv or state_shape[2] != dk) return error.TensorShape;
+    const n_heads: c_int = state_shape[0];
+    const g = Geometry.init(@intCast(n_heads));
+    const proj: c_int = @intCast(g.projected);
+    const ch: c_int = @intCast(g.channels);
+    const out_dim: c_int = @intCast(g.output_dim);
+    const g_dim: c_int = @intCast(g.gate_dim);
+    const rows = try mlp.rows(qkv_gate, proj);
+    if (rows > @divTrunc(@as(c_int, std.math.maxInt(c_int)), @divExact(out_dim, 2)) or !(opts.eps > 0)) return error.TensorShape;
+    try mlp.check(gates, .bfloat16, &.{ rows, g_dim });
+    try mlp.check(p.conv, .bfloat16, &.{ ch, 4 });
+    try mlp.check(p.a_log, .float32, &.{n_heads});
+    try mlp.check(p.dt_bias, .float32, &.{n_heads});
+    try mlp.check(p.o_norm, .bfloat16, &.{out_dim});
+    try mlp.check(cache.hist, .float32, &.{ 3, ch });
+    const z = try fresh(&.{ rows, ch });
+    defer api.free(z);
+    const y = try fresh(&.{ rows, out_dim });
+    defer api.free(y);
+    const conv_threads = @divExact(ch, 4);
+    const conv_tg: c_int = if (@rem(conv_threads, 128) == 0) 128 else 32;
+    var conv: api.KernelConfig = .{ .grid = .{ conv_threads, 1, 1 }, .group = .{ conv_tg, 1, 1 } };
+    try conv.addOutput(&.{ 3, ch }, .float32);
+    try conv.addOutput(&.{ rows, ch }, .float32);
+    try conv.addTemplate("ROWS", .{ .int = rows });
+    try conv.addTemplate("HEADS", .{ .int = n_heads });
+    try conv.addTemplate("COLD", .{ .boolean = cache.cold });
+    try api.launchInPlace(try kernel(specs[0]), &.{ qkv_gate, p.conv }, &conv, &.{ cache.hist, z });
+
+    var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
+    try step.addOutput(&.{ n_heads, dv, dk }, .float32);
+    try step.addOutput(&.{ rows, out_dim }, .float32);
+    try step.addTemplate("ROWS", .{ .int = rows });
+    try step.addTemplate("HEADS", .{ .int = n_heads });
+    try step.addTemplate("COLD", .{ .boolean = cache.cold });
+    try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
+    try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
+    try api.launchInPlace(try kernel(specs[1]), &.{ z, gates, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
+
+    cache.cold = false;
+    const gate_threads = rows * @divExact(out_dim, 2);
+    const gate_tg: c_int = if (@rem(gate_threads, 128) == 0) 128 else 32;
+    var gate: api.KernelConfig = .{ .grid = .{ gate_threads, 1, 1 }, .group = .{ gate_tg, 1, 1 } };
+    try gate.addOutput(&.{ rows, out_dim }, .bfloat16);
+    try gate.addTemplate("HEADS", .{ .int = n_heads });
+    try gate.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
+    try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
+    return api.launch1(try kernel(specs[2]), &.{ y, qkv_gate, p.o_norm }, &gate);
+}
+
+/// Dense BF16 projections, checkpoint weights [out,in].
+pub fn forward(cache: *Cache, x: Arr, w: Weights, opts: Options) !Arr {
+    const qkv_gate = try mlp.linear(x, w.wqkv_gate);
+    defer api.free(qkv_gate);
+    const gates = try mlp.linear(x, w.w_decay_beta);
+    defer api.free(gates);
+    const y = try applyProjected(cache, qkv_gate, gates, w.params, opts);
+    defer api.free(y);
+    return mlp.linear(y, w.wo);
+}
+
+test "GDP fused head matches three expanded GDN steps across token boundaries" {
+    var state: [dv][dk]f32 = @splat(@splat(0.125));
+    var expanded = state;
+    var q: [dk]f32 = undefined;
+    var k: [3][dk]f32 = undefined;
+    var v: [3][dv]f32 = undefined;
+    const b = [3]f32{ 0.25, 0.5, 0.875 };
+    for (0..2) |t| {
+        for (&q, 0..) |*x, i| x.* = @floatFromInt((i + t) % 7);
+        normalize(&q, 1.0 / @sqrt(128.0));
+        for (0..3) |h| {
+            for (&k[h], 0..) |*x, i| x.* = @floatFromInt((i + h + t) % 5);
+            normalize(&k[h], 1);
+            for (&v[h], 0..) |*x, i| x.* = @floatFromInt((i + h) % 9);
+            for (&expanded, 0..) |*row, i| {
+                if (h == 0) for (row) |*x| {
+                    x.* *= 0.75;
+                };
+                var p: f32 = 0;
+                for (row, k[h]) |x, w| p += x * w;
+                for (row, k[h]) |*x, w| x.* += (v[h][i] - p) * b[h] * w;
+            }
+        }
+        const y = stepCpu(&state, &q, &k, &v, 0.75, b);
+        for (expanded, state, y) |row, actual, o| {
+            var expected: f32 = 0;
+            for (row, actual, q) |x, a, w| {
+                try std.testing.expectApproxEqAbs(x, a, 1e-6);
+                expected += x * w;
+            }
+            try std.testing.expectApproxEqAbs(expected, o, 1e-6);
+        }
+    }
+}
+
+test "GDP causal window stores raw channels and clamps log decay" {
+    var hist = [3]f32{ 1, 2, 3 };
+    try std.testing.expectApproxEqAbs(silu(30), convCpu(&hist, 4, .{ 1, 2, 3, 4 }), 1e-6);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 3, 4 }, &hist);
+    try std.testing.expectEqual(@as(f32, -2), logDecay(21, 0, 1, -2));
+    try std.testing.expectEqual(@as(f32, -20), logDecay(50, 0, 1, -20));
+    try std.testing.expectApproxEqAbs(-@log(@as(f32, 2)), logDecay(1, 0, -1, null), 1e-6);
+}
+
+test "GDP packed row uses head-major values, unscaled sigmoid and per-head gate (Nano 24h & Flash 40h)" {
+    const alloc = std.testing.allocator;
+    inline for (.{ 24, 40 }) |nh| {
+        const g = comptime Geometry.init(nh);
+        const state = try alloc.create([nh][dv][dk]f32);
+        defer alloc.destroy(state);
+        @memset(std.mem.asBytes(state), 0);
+        const hist = try alloc.create([3][g.channels]f32);
+        defer alloc.destroy(hist);
+        @memset(std.mem.asBytes(hist), 0);
+        const x = try alloc.create([g.projected]f32);
+        defer alloc.destroy(x);
+        @memset(x, 0);
+        const i = nh - 1;
+        x[i * dk] = 1;
+        x[g.q_dim + (i * 3 + 1) * dk] = 1;
+        x[g.q_dim + g.k_dim + (i * 3 + 1) * dv] = 2;
+        x[g.channels + i * dv] = 1;
+        var out: [g.output_dim]f32 = undefined;
+        const weights: [g.output_dim]f32 = @splat(1);
+        const conv = try alloc.create([g.channels][4]f32);
+        defer alloc.destroy(conv);
+        @memset(conv, .{ 0, 0, 0, 1 });
+        const gates: [g.gate_dim]f32 = @splat(0);
+        rowCpuFor(nh, state, hist, x, &gates, conv, @splat(0), @splat(0), &weights, .{ .eps = 1, .lower_bound = if (nh == 40) -20.0 else null }, &out);
+        const k = silu(1) / @sqrt(silu(1) * silu(1) + l2_eps);
+        const value = silu(2) * 0.5 * k;
+        const y = value * k / @sqrt(@as(f32, 128)) * silu(1);
+        try std.testing.expectApproxEqAbs(value, state[i][0][0], 1e-6);
+        try std.testing.expectApproxEqAbs(y / @sqrt(1 + y * y / dv), out[i * dv], 1e-6);
+        for (out, 0..) |o, j| if (j != i * dv) try std.testing.expectEqual(@as(f32, 0), o);
+    }
+}
+
+test "GDP optional normalize-before-gate scales the normalized value" {
+    var y: [dv]f32 = @splat(2);
+    const gate: [dv]f32 = @splat(-1);
+    const weight: [dv]f32 = @splat(3);
+    gateCpu(&y, &gate, &weight, .{ .eps = 0.25, .norm_before_gate = true });
+    try std.testing.expectApproxEqAbs(6 * silu(-1) / @sqrt(@as(f32, 4.25)), y[0], 1e-6);
+}

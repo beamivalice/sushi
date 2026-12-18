@@ -1,0 +1,353 @@
+const std = @import("std");
+const store = @import("mistral5_store.zig");
+const schema = @import("mistral5_weights.zig");
+const fixtures = @import("mistral5_fixtures.zig");
+const testing = std.testing;
+const Config = @import("mistral5_config.zig").Config;
+const ModelConfig = @import("../model.zig").ModelConfig;
+const Weights = @import("../model_weights.zig").Weights;
+const ModelWeights = schema.ModelWeights;
+const Allocator = std.mem.Allocator;
+
+pub const Resident = struct {
+    storage: Weights,
+    model: ModelWeights,
+
+    pub fn deinit(self: *Resident) void {
+        self.model.deinit(self.storage.allocator);
+        self.storage.deinit();
+        self.* = undefined;
+    }
+};
+
+fn open(io: std.Io, allocator: Allocator, model_dir: []const u8) !store.Source {
+    var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
+    defer dir.close(io);
+    return store.Source.open(io, allocator, dir);
+}
+
+pub fn loadOpt(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const Config, load_vision: bool) !Resident {
+    var src = try open(io, allocator, model_dir);
+    defer src.deinit();
+    var plan = try store.Plan.init(&src, config, load_vision);
+    var storage = try plan.load(allocator);
+    errdefer storage.deinit();
+    return .{ .storage = storage, .model = try ModelWeights.init(allocator, config, &storage, src.has_vision and load_vision) };
+}
+
+pub fn load(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const Config) !Resident {
+    var src = try open(io, allocator, model_dir);
+    defer src.deinit();
+    const with_vision = config.vision != null and src.has_vision;
+    var plan = try store.Plan.init(&src, config, with_vision);
+    var storage = try plan.load(allocator);
+    errdefer storage.deinit();
+    return .{ .storage = storage, .model = try ModelWeights.init(allocator, config, &storage, with_vision) };
+}
+
+fn selected(config: *const ModelConfig, mtp_on: bool) !Config {
+    if (config.expert_streaming) return error.ExpertStreamingUnsupported;
+    var c = config.mistral5 orelse return error.Mistral5ConfigMissing;
+    if (!mtp_on) c.mtp = null;
+    return c;
+}
+
+pub fn weights(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?Weights {
+    const c = try selected(config, config.stream_mtp_head);
+    var src = try open(io, allocator, model_dir);
+    defer src.deinit();
+    var plan = try store.Plan.init(&src, &c, load_vision);
+    return try plan.load(allocator);
+}
+
+pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
+    const c = try selected(config, mtp_on);
+    var src = try open(io, allocator, model_dir);
+    defer src.deinit();
+    const plan = try store.Plan.init(&src, &c, load_vision);
+    return try plan.residentBytes();
+}
+
+const ManifestCollector = struct {
+    arena: Allocator,
+    keys: std.StringHashMapUnmanaged(void) = .empty,
+    qscales: usize = 0,
+    experts: usize = 0,
+    vision: usize = 0,
+
+    pub fn get(self: *ManifestCollector, prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !@import("../tensor/api.zig").Arr {
+        if (kind == .experts) {
+            const count: usize = @intCast(shape[0]);
+            const tail = suffix["experts.".len..];
+            for (0..count) |id| {
+                const name = try std.fmt.allocPrint(self.arena, "{s}experts.{d}.{s}", .{ prefix, id, tail });
+                const gop = try self.keys.getOrPut(self.arena, name);
+                if (gop.found_existing) return error.DuplicateWeight;
+                self.experts += 1;
+            }
+            return @import("../tensor/api.zig").none;
+        }
+        const name = try std.mem.concat(self.arena, u8, &.{ prefix, suffix });
+        const gop = try self.keys.getOrPut(self.arena, name);
+        if (gop.found_existing) return error.DuplicateWeight;
+        if (kind == .scale) self.qscales += 1;
+        if (store.isVisionKey(name)) self.vision += 1;
+        return @import("../tensor/api.zig").none;
+    }
+};
+
+fn collectManifest(a: Allocator, c: *const Config, with_vision: bool) !ManifestCollector {
+    var col = ManifestCollector{ .arena = a };
+    var mw = try schema.describe(a, c, &col, with_vision);
+    mw.deinit(a);
+    if (with_vision) try schema.describeVision(c, &col);
+    return col;
+}
+
+fn verifyRealIndexIfPresent(a: Allocator, dir_path: []const u8, c: *const Config, expected_total: usize) !void {
+    const io = testing.io;
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    var tmp = std.heap.ArenaAllocator.init(a);
+    defer tmp.deinit();
+    const aa = tmp.allocator();
+    const raw = dir.readFileAlloc(io, store.index_name, aa, .limited(64 << 20)) catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied => return,
+        else => return err,
+    };
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{});
+    const map = root.object.get("weight_map").?.object;
+    const col = try collectManifest(aa, c, true);
+    try testing.expectEqual(expected_total, map.count());
+    try testing.expectEqual(expected_total, col.keys.count());
+    for (map.keys()) |key| {
+        try testing.expect(col.keys.contains(key));
+    }
+}
+
+test "mistral5 consolidated shards stack MXFP4 by numeric expert id" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const index =
+        \\{"weight_map":{"layers.5.experts.1.w1.weight":"a.safetensors","layers.5.experts.0.w1.weight":"b.safetensors","pre_mm_projector_norm.weight":"a.safetensors"}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = store.index_name, .data = index });
+    const a =
+        \\{"layers.5.experts.1.w1.weight":{"dtype":"U8","shape":[1,2],"data_offsets":[0,2]},"pre_mm_projector_norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[2,4]}}
+    ;
+    const b =
+        \\{"layers.5.experts.0.w1.weight":{"dtype":"U8","shape":[1,2],"data_offsets":[0,2]}}
+    ;
+    inline for (.{ a, b }, .{ "a.safetensors", "b.safetensors" }, .{ "\x80\x7f\x00\x00", "\xab\xcd" }) |header, name, data| {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, header.len, .little);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &(len ++ header.* ++ data.*) });
+    }
+    var src = try store.Source.open(io, testing.allocator, tmp.dir);
+    defer src.deinit();
+    try testing.expect(src.has_vision);
+    try testing.expect(src.entries.contains("pre_mm_projector_norm.weight"));
+    var dst: [4]u8 = undefined;
+    var ops: [2]store.ReadOp = undefined;
+    try testing.expectError(error.InvalidWeightShape, src.stack("layers.5.", "w1.weight", &.{ 2, 2, 1 }));
+    try testing.expectError(error.MissingWeight, src.stack("layers.5.", "w1.weight", &.{ 3, 1, 2 }));
+    const parts = try src.stack("layers.5.", "w1.weight", &.{ 2, 1, 2 });
+    store.enqueue(parts, &dst, &ops);
+    try store.readBatch(testing.allocator, &ops);
+    try testing.expectEqualSlices(u8, &.{ 0xab, 0xcd, 0x80, 0x7f }, &dst);
+}
+
+test "mistral5 MXFP8 block-32 scale conversion, rounding, zeros, subnormals, and BF16 dequant" {
+    try testing.expectError(error.InvalidScale, store.exponent(1.5));
+    try testing.expectError(error.InvalidScale, store.exponent(0));
+    const scales = [_]u8{ try store.exponent(0.5), try store.exponent(2) };
+    var input: [64]u16 = @splat(0x3f80);
+    input[0] = 0xbf88;
+    input[1] = 0x3f98;
+    input[2] = 0x3a80;
+    input[63] = 0x4480;
+    var codes: [64]u8 = undefined;
+    try store.quantize(&input, &scales, &codes);
+    try testing.expectEqualSlices(u8, &.{ 0xc0, 0x42, 1 }, codes[0..3]);
+    try testing.expectEqual(0x40, codes[31]);
+    try testing.expectEqual(0x30, codes[32]);
+    try testing.expectEqual(0x7e, codes[63]);
+    var output: [64]u16 = undefined;
+    try store.dequantize(&codes, &scales, &output);
+    input[0] = 0xbf80;
+    input[1] = 0x3fa0;
+    input[2] = 0x3a80;
+    input[63] = 0x4460;
+    try testing.expectEqualSlices(u16, &input, &output);
+
+    // Exact zeros and BF16 subnormals at tiny E8M0 scale (s = 1 -> 2^-126).
+    var tiny_in: [32]u16 = @splat(0x0000);
+    tiny_in[1] = 0x8000; // -0.0
+    tiny_in[2] = 0x0001; // 2^-133 -> / 2^-126 = 2^-7 = 4/512 -> code 4
+    tiny_in[3] = 0x0002; // 2^-132 -> / 2^-126 = 2^-6 -> code 8
+    tiny_in[4] = 0x0040; // 2^-127 -> / 2^-126 = 0.5 -> code 48
+    var tiny_codes: [32]u8 = undefined;
+    try store.quantize(&tiny_in, &.{1}, &tiny_codes);
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x80, 4, 8, 48 }, tiny_codes[0..5]);
+}
+
+test "mistral5 Nano-95B and Flash-422B manifests match exact tensor counts and checkpoint indices" {
+    var tmp = std.heap.ArenaAllocator.init(testing.allocator);
+    defer tmp.deinit();
+    const aa = tmp.allocator();
+
+    const nano = try Config.parseParamsJson(aa, fixtures.config);
+    const nano_col = try collectManifest(aa, &nano, true);
+    try testing.expectEqual(60861, nano_col.keys.count());
+    try testing.expectEqual(112, nano_col.qscales);
+    try testing.expectEqual(276, nano_col.vision);
+    try testing.expect(nano_col.keys.contains("mtp_layers.0.shortcut_moe_pre_norm.weight"));
+    try testing.expect(nano_col.keys.contains("mtp_linear.qscale_weight"));
+
+    const nano_text = try collectManifest(aa, &nano, false);
+    try testing.expectEqual(60585, nano_text.keys.count());
+    try testing.expectEqual(0, nano_text.vision);
+
+    const flash = try Config.parseParamsJson(aa, fixtures.flash_config);
+    const flash_col = try collectManifest(aa, &flash, true);
+    try testing.expectEqual(77432, flash_col.keys.count());
+    try testing.expectEqual(0, flash_col.qscales);
+    try testing.expectEqual(276, flash_col.vision);
+    try testing.expect(!flash_col.keys.contains("mtp_layers.0.shortcut_moe_pre_norm.weight"));
+    try testing.expect(!flash_col.keys.contains("mtp_linear.qscale_weight"));
+    try testing.expect(flash_col.keys.contains("layers.5.shortcut_moe_pre_norm.weight"));
+
+    const flash_text = try collectManifest(aa, &flash, false);
+    try testing.expectEqual(77156, flash_text.keys.count());
+    try testing.expectEqual(0, flash_text.vision);
+
+    try verifyRealIndexIfPresent(
+        testing.allocator,
+        "/Users/beam/llm/models/NemoChonk-Nano-95B-A7B-Preview",
+        &nano,
+        60861,
+    );
+    try verifyRealIndexIfPresent(
+        testing.allocator,
+        "/Users/beam/llm/work/nemochonk_ref/flash_meta",
+        &flash,
+        77432,
+    );
+}
+
+test "mistral5 Plan handles BF16 vs FP8 trunk, vision toggle, MTP shortcut toggle, and rejects unknown/duplicate keys" {
+    const a = testing.allocator;
+    const io = testing.io;
+    // Build a minimal valid Mistral 5 config (dim=32, 2 blocks: M- and *E, 2 experts, 1 vision layer).
+    const tiny_bf16_json =
+        \\{
+        \\"dim": 32, "n_layers": 4, "head_dim": 32, "hidden_dim": 64,
+        \\"n_heads": 1, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 64,
+        \\"max_position_embeddings": 128, "nope": "nope",
+        \\"dsa": {"topk": 16, "n_heads": 1, "head_dim": 32, "norm_eps": 1e-6, "sharing": "off,off,full,off", "fp8_indexer": true, "fp8_kv_cache": true},
+        \\"moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 32, "num_shared_experts": 1, "expert_latent_dim": 32, "expert_latent_rms_norm": true, "shortcut_moe_pos1": true, "experts_fake_quant": "mxfp4", "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": true, "router_bias_space": "logit"},
+        \\"vision_encoder": {"image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13, "intermediate_size": 16, "num_hidden_layers": 1, "num_attention_heads": 1, "mm_projector_id": "patch_merge", "spatial_merge_size": 2, "hidden_size": 8, "num_channels": 3, "max_image_size": 28, "patch_size": 14, "rope_theta": 10000.0, "add_pre_mm_projector_layer_norm": true, "adapter_bias": false, "projector_gelu_tanh_approximate": true},
+        \\"mtp": {"n_layers": 1, "depth": 3, "is_moe": true, "dsa": {"topk": 16, "n_heads": 1, "head_dim": 32, "norm_eps": 1e-6, "fp8_indexer": true, "fp8_kv_cache": false}},
+        \\"hybrid_layer_pattern": "M-*E", "layer_naming_convention": "megatron",
+        \\"ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": 16.0, "unemb_logits_in_fp32": true,
+        \\"gdp": {"n_qk_heads": 1, "n_v_heads": 1, "qk_head_dim": 32, "v_head_dim": 32, "conv_kernel_size": 4, "decay": {"activation": "softplus", "lower_bound": -20.0}, "num_householder": 1},
+        \\"residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}}
+        \\}
+    ;
+    const c_bf16 = try Config.parseParamsJson(a, tiny_bf16_json);
+    try testing.expect(!c_bf16.fp8_trunk);
+    try testing.expect(!c_bf16.mtp.?.shortcut_moe);
+
+    // Emit a real safetensors shard + index from the schema itself.
+    const Writer = struct {
+        aa: Allocator,
+        hdr: std.ArrayList(u8) = .empty,
+        idx: std.ArrayList(u8) = .empty,
+        offset: usize = 0,
+        first: bool = true,
+
+        fn emit(self: *@This(), name: []const u8, shape: []const c_int, wire: []const u8, elem: usize) !void {
+            var nbytes: usize = elem;
+            for (shape) |d| nbytes *= @intCast(d);
+            if (!self.first) {
+                try self.hdr.append(self.aa, ',');
+                try self.idx.append(self.aa, ',');
+            }
+            self.first = false;
+            try self.idx.appendSlice(self.aa, try std.fmt.allocPrint(self.aa, "\"{s}\":\"s.safetensors\"", .{name}));
+            try self.hdr.appendSlice(self.aa, try std.fmt.allocPrint(self.aa, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ name, wire }));
+            for (shape, 0..) |d, i| {
+                if (i > 0) try self.hdr.append(self.aa, ',');
+                try self.hdr.appendSlice(self.aa, try std.fmt.allocPrint(self.aa, "{d}", .{d}));
+            }
+            try self.hdr.appendSlice(self.aa, try std.fmt.allocPrint(self.aa, "],\"data_offsets\":[{d},{d}]}}", .{ self.offset, self.offset + nbytes }));
+            self.offset += nbytes;
+        }
+
+        pub fn get(self: *@This(), prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !@import("../tensor/api.zig").Arr {
+            if (kind == .experts) {
+                const cnt: usize = @intCast(shape[0]);
+                const tail = suffix["experts.".len..];
+                for (0..cnt) |id| {
+                    const name = try std.fmt.allocPrint(self.aa, "{s}experts.{d}.{s}", .{ prefix, id, tail });
+                    try self.emit(name, shape[1..], "U8", 1);
+                }
+                return @import("../tensor/api.zig").none;
+            }
+            const name = try std.mem.concat(self.aa, u8, &.{ prefix, suffix });
+            const wire: []const u8 = switch (kind) {
+                .bf16, .fp8 => "BF16",
+                .f32, .scale => "F32",
+                .experts => unreachable,
+            };
+            const elem: usize = switch (kind) {
+                .bf16, .fp8 => 2,
+                .f32, .scale => 4,
+                .experts => unreachable,
+            };
+            try self.emit(name, shape, wire, elem);
+            return @import("../tensor/api.zig").none;
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var w = Writer{ .aa = aa };
+    try w.hdr.append(aa, '{');
+    try w.idx.appendSlice(aa, "{\"weight_map\":{");
+    var dummy = try schema.describe(aa, &c_bf16, &w, true);
+    dummy.deinit(aa);
+    try schema.describeVision(&c_bf16, &w);
+    try w.hdr.append(aa, '}');
+    try w.idx.appendSlice(aa, "}}");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = store.index_name, .data = w.idx.items });
+    const shard = try aa.alloc(u8, 8 + w.hdr.items.len + w.offset);
+    std.mem.writeInt(u64, shard[0..8], w.hdr.items.len, .little);
+    @memcpy(shard[8..][0..w.hdr.items.len], w.hdr.items);
+    @memset(shard[8 + w.hdr.items.len ..], 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.safetensors", .data = shard });
+
+    var src = try store.Source.open(io, a, tmp.dir);
+    defer src.deinit();
+    try testing.expect(src.has_vision);
+
+    const plan_no_vis = try store.Plan.init(&src, &c_bf16, false);
+    const plan_vis = try store.Plan.init(&src, &c_bf16, true);
+    try testing.expectEqual(plan_no_vis.outputs.items.len + 15, plan_vis.outputs.items.len);
+    const bytes_no_vis = try plan_no_vis.residentBytes();
+    const bytes_vis = try plan_vis.residentBytes();
+    try testing.expect(bytes_vis >= bytes_no_vis);
+
+    var c_no_mtp = c_bf16;
+    c_no_mtp.mtp = null;
+    const plan_no_mtp = try store.Plan.init(&src, &c_no_mtp, false);
+    try testing.expect(plan_no_mtp.outputs.items.len < plan_no_vis.outputs.items.len);
+}

@@ -30,6 +30,7 @@ test {
     if (comptime @hasField(registry.Tag, "mimo2")) refHostTests(@import("mimo2/arch_tests.zig").host_tests); // arch:mimo2
     if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
     if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
+    if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
     _ = @import("metallib_path.zig");
     _ = @import("round_cost.zig");
     _ = @import("billing/bills_test.zig");

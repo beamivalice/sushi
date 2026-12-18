@@ -815,7 +815,9 @@ fn readDirFileAlloc(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, s
 /// Advertisement probe: does the checkpoint carry a head some built arch ships in its index.
 pub fn dirAdvertisesMtp(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
     if (arch_config.mtp_head_markers.len == 0) return false;
-    const bytes = readDirFileAlloc(io, allocator, dir, "model.safetensors.index.json", checkpoint_header_limit) orelse return false;
+    const bytes = readDirFileAlloc(io, allocator, dir, "model.safetensors.index.json", checkpoint_header_limit) orelse
+        readDirFileAlloc(io, allocator, dir, "consolidated.safetensors.index.json", checkpoint_header_limit) orelse
+        return false;
     defer allocator.free(bytes);
     inline for (arch_config.mtp_head_markers) |marker| {
         if (std.mem.indexOf(u8, bytes, marker) != null) return true;

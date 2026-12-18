@@ -250,7 +250,7 @@ fn requestSampling(config: *const model_mod.ModelConfig, req: request_fields.Che
         .temperature = request_policy.samplingTemperature(config, req.number("temperature")),
         .top_p = request_policy.samplingTopP(config, req.number("top_p")),
         .top_k = request_policy.samplingTopK(config, req.topK()),
-        .min_p = req.minP(),
+        .min_p = request_policy.samplingMinP(config, req.number("min_p")),
         .repeat_penalty = req.repeatPenalty(),
         .presence_penalty = req.additivePenalty("presence_penalty"),
         .frequency_penalty = req.additivePenalty("frequency_penalty"),

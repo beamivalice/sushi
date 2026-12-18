@@ -2874,3 +2874,111 @@ test "integer-id BPE & lock-free piece memo: phantom symbols, maxInt rank, ignor
     defer near_max_tok.deinit();
     try testing.expect(!near_max_tok.hasCompiledIdBpe());
 }
+
+test "loadTokenizer: falls back to tekken.json and populates special_tokens for bindTemplate" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const tekken_mod = @import("tokenizer_tekken.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Minimal valid Tekken v15 JSON with 256 byte tokens + 1 CJK token + 18 specials.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a, "{\"config\":{\"version\":\"v15\",\"default_vocab_size\":275,\"default_num_special_tokens\":18,\"pattern\":\"");
+    for (tekken_mod.pattern) |ch| {
+        if (ch == '\\' or ch == '"') try buf.append(a, '\\');
+        try buf.append(a, ch);
+    }
+    try buf.appendSlice(a, "\"},\"special_tokens\":[");
+    const specials = [_]struct { rank: u32, s: []const u8, ctrl: bool }{
+        .{ .rank = 0, .s = "<unk>", .ctrl = true },
+        .{ .rank = 1, .s = "<s>", .ctrl = true },
+        .{ .rank = 2, .s = "</s>", .ctrl = true },
+        .{ .rank = 3, .s = "[INST]", .ctrl = true },
+        .{ .rank = 4, .s = "[/INST]", .ctrl = true },
+        .{ .rank = 5, .s = "[AVAILABLE_TOOLS]", .ctrl = true },
+        .{ .rank = 6, .s = "[/AVAILABLE_TOOLS]", .ctrl = true },
+        .{ .rank = 7, .s = "[TOOL_RESULTS]", .ctrl = true },
+        .{ .rank = 8, .s = "[/TOOL_RESULTS]", .ctrl = true },
+        .{ .rank = 9, .s = "[TOOL_CALLS]", .ctrl = true },
+        .{ .rank = 10, .s = "[IMG]", .ctrl = true },
+        .{ .rank = 11, .s = "[SYSTEM_PROMPT]", .ctrl = true },
+        .{ .rank = 12, .s = "[/SYSTEM_PROMPT]", .ctrl = true },
+        .{ .rank = 13, .s = "[ARGS]", .ctrl = true },
+        .{ .rank = 14, .s = "[CALL_ID]", .ctrl = true },
+        .{ .rank = 15, .s = "[THINK]", .ctrl = false },
+        .{ .rank = 16, .s = "[/THINK]", .ctrl = false },
+        .{ .rank = 17, .s = "<SPECIAL_20>", .ctrl = true },
+    };
+    for (specials, 0..) |sp, idx| {
+        if (idx > 0) try buf.append(a, ',');
+        const row = try std.fmt.allocPrint(a, "{{\"rank\":{d},\"token_str\":\"{s}\",\"is_control\":{}}}", .{ sp.rank, sp.s, sp.ctrl });
+        defer a.free(row);
+        try buf.appendSlice(a, row);
+    }
+    try buf.appendSlice(a, "],\"vocab\":[");
+    const encoder = std.base64.standard.Encoder;
+    var b64_buf: [8]u8 = undefined;
+    for (0..256) |b| {
+        if (b > 0) try buf.append(a, ',');
+        const one = [1]u8{@intCast(b)};
+        const enc = encoder.encode(&b64_buf, &one);
+        const row = try std.fmt.allocPrint(a, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, enc });
+        defer a.free(row);
+        try buf.appendSlice(a, row);
+    }
+    const cjk_enc = encoder.encode(&b64_buf, "中");
+    const cjk_row = try std.fmt.allocPrint(a, ",{{\"rank\":256,\"token_bytes\":\"{s}\"}}]", .{cjk_enc});
+    defer a.free(cjk_row);
+    try buf.appendSlice(a, cjk_row);
+    try buf.append(a, '}');
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = buf.items });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+
+    var tok = try loadTokenizer(io, a, dir_path);
+    defer tok.deinit();
+
+    try testing.expectEqual(@as(?u32, 1), tok.bos_id);
+    try testing.expectEqual(@as(?u32, 2), tok.eos_id);
+    try testing.expectEqual(@as(?u32, 3), tok.special_tokens.get("[INST]"));
+    try testing.expectEqual(@as(?u32, 9), tok.special_tokens.get("[TOOL_CALLS]"));
+    try testing.expectEqual(@as(?u32, 15), tok.special_tokens.get("[THINK]"));
+    try testing.expectEqual(@as(?u32, 16), tok.special_tokens.get("[/THINK]"));
+    try testing.expectEqualStrings("[INST]", tok.id_to_token.get(3).?);
+    try testing.expect(tok.added_ids.contains(9));
+
+    // script_ban.collectIds must scan Tekken's normal BPE tokens (not only special tokens in id_to_token).
+    const script_ban = @import("script_ban.zig");
+    const banned_cjk = try script_ban.collectIds(a, &tok, .cjk, &.{});
+    defer a.free(banned_cjk);
+    try testing.expect(std.mem.indexOfScalar(u32, banned_cjk, 18 + 256) != null);
+    try testing.expect(std.mem.indexOfScalar(u32, banned_cjk, 18 + 'a') == null);
+
+    const pin = arch_chat.pinOf("mistral5") orelse return error.SkipZigTest;
+    var diag: template_engine.Diagnostic = .{};
+    var compiled = try template_engine.Template.compile(a, pin.template, &diag);
+    defer compiled.deinit();
+
+    const outside = [_][]const u8{"<s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT][AVAILABLE_TOOLS][][/AVAILABLE_TOOLS][INST]hi[/INST]"};
+    const turns = [_][]const u8{"[THINK]hmm[/THINK][TOOL_CALLS]fn[CALL_ID]1[ARGS]{}</s>"};
+    try tok.bindTemplate(.{ .facts = &compiled.facts, .outside = &outside, .turns = &turns }, &.{2}, &.{10});
+
+    // Framing and unused control tokens are masked in reserved_ids.
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 3) != null); // [INST]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 4) != null); // [/INST]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 10) != null); // [IMG]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 11) != null); // [SYSTEM_PROMPT]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 17) != null); // <SPECIAL_20>
+    // Stop token, think tokens, and in-turn tool call tokens stay unmasked.
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 2) == null); // </s>
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 9) == null); // [TOOL_CALLS]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 13) == null); // [ARGS]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 14) == null); // [CALL_ID]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 15) == null); // [THINK]
+    try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, 16) == null); // [/THINK]
+}

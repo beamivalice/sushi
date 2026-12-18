@@ -912,6 +912,13 @@ const MarkupSendScan = struct {
                 else => {},
             }
         }
+        var mpos = from;
+        while (std.mem.indexOfPos(u8, unsent, mpos, tool_syntax.MISTRAL_CALL_OPEN)) |p| {
+            mpos = p + 1;
+            saw_lt = true;
+            self.has_markup_trigger = true;
+            self.last_trigger_pos = @max(self.last_trigger_pos, p);
+        }
         return .{ .saw_lt = saw_lt, .saw_span_char = saw_span_char, .saw_generic_char = saw_generic_char, .saw_invoke_attr = saw_invoke_attr };
     }
 
@@ -921,6 +928,11 @@ const MarkupSendScan = struct {
         const win_start = unsent.len -| 32;
         var pos = win_start;
         while (std.mem.indexOfScalarPos(u8, unsent, pos, '<')) |i| {
+            if (tool_reading.openerMayGrow(unsent[i..])) return true;
+            pos = i + 1;
+        }
+        pos = win_start;
+        while (std.mem.indexOfScalarPos(u8, unsent, pos, '[')) |i| {
             if (tool_reading.openerMayGrow(unsent[i..])) return true;
             pos = i + 1;
         }
@@ -984,7 +996,7 @@ pub const MarkupCut = struct {
         self.send_scan.scan_valid = true;
         switch (self.send_scan.last_scan) {
             .cut => |at| {
-                if (is_thought and std.mem.indexOfScalar(u8, unsent[0..at], '<') == null) {
+                if (is_thought and std.mem.indexOfScalar(u8, unsent[0..at], '<') == null and std.mem.indexOfScalar(u8, unsent[0..at], '[') == null) {
                     const end = openCodeSpanStart(unsent[0..at]) orelse at;
                     self.send_scan.cached_cut_ret = std.mem.trimEnd(u8, unsent[0..end], "\n\r\t ").len;
                 }

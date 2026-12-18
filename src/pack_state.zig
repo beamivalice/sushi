@@ -94,11 +94,11 @@ pub fn repoOf(arena: std.mem.Allocator, io: std.Io, dir_path: []const u8) ?[]con
 
 /// The state of the open folder `dir` (opened for iteration), which `name` calls in its reasons.
 pub fn ofDir(io: std.Io, dir: std.Io.Dir, name: []const u8) State {
-
     if (dir.statFile(io, pull_marker, .{})) |_| {
         return State.refuse(.pulling, "The last download or update of {s} did not finish, so its files are mixed: " ++ redo, .{name});
     } else |_| {}
-    const config = dir.statFile(io, "config.json", .{}) catch return State.refuse(.not_a_pack, "{s} has no config.json", .{name});
+    const config = dir.statFile(io, "config.json", .{}) catch
+        (dir.statFile(io, "params.json", .{}) catch return State.refuse(.not_a_pack, "{s} has no config.json", .{name}));
     if (config.kind != .file) return State.refuse(.not_a_pack, "{s} has no config.json", .{name});
 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);

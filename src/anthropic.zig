@@ -506,6 +506,7 @@ pub fn handleAnthropicMessages(
             .temperature = temperature,
             .top_p = top_p,
             .top_k = top_k,
+            .min_p = request_policy.samplingMinP(config, null),
             .repeat_penalty = 1.0,
             .presence_penalty = 0.0,
             .seed = seed,

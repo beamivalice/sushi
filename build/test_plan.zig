@@ -17,7 +17,7 @@ pub const TestProfile = enum { auto, @"32g", @"80g", @"200g", off };
 
 pub const SlotCaps = struct { gpu: u32 = 0, pso: u32 = 0 };
 
-pub const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, exl3, enc };
+pub const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, mistral5, exl3, enc };
 
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
 /// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
@@ -260,6 +260,17 @@ pub const test_domains = [_]TestDomain{
         .steps = &.{
             .{ .name = "test-step5-kv-offload", .files = &.{"step5/step5_offload_test"}, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-step5", .rest = true, .run_gib = 3, .weight = 10 },
+        },
+    },
+    .{
+        .name = "mistral5",
+        .root = "src/tests_mistral5.zig",
+        .scoped_arch = "mistral5",
+        .compile_gib = 8,
+        .run_gib = 3,
+        .weight = 10,
+        .steps = &.{
+            .{ .name = "test-mistral5", .rest = true, .run_gib = 3, .weight = 10 },
         },
     },
     .{
@@ -1056,6 +1067,8 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
             "hy4flash"
         else if (std.mem.eql(u8, d.name, "step5"))
             "step5"
+        else if (std.mem.eql(u8, d.name, "mistral5"))
+            "mistral5"
         else
             null;
         if (expected) |want| {

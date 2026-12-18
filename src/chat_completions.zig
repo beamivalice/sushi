@@ -361,7 +361,7 @@ pub fn handleChatCompletions(
             .temperature = temperature,
             .top_p = top_p,
             .top_k = top_k,
-            .min_p = req.minP(),
+            .min_p = request_policy.samplingMinP(config, req.number("min_p")),
             .repeat_penalty = repeat_penalty,
             .presence_penalty = presence_penalty,
             .frequency_penalty = frequency_penalty,

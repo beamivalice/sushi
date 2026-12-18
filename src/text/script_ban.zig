@@ -119,6 +119,19 @@ pub fn collectIds(
     var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(allocator);
 
+    if (comptime @hasField(@TypeOf(tok.*), "tekken")) {
+        if (tok.tekken) |*tk| {
+            for (tk.control.len..tk.tokens.len) |i| {
+                const id: u32 = @intCast(i);
+                if (std.mem.indexOfScalar(u32, exempt_ids, id) != null) continue;
+                if (matches(script, tk.tokens[i])) {
+                    try out.append(allocator, id);
+                }
+            }
+            return out.toOwnedSlice(allocator);
+        }
+    }
+
     var it = tok.id_to_token.keyIterator();
     while (it.next()) |id_ptr| {
         const id = id_ptr.*;

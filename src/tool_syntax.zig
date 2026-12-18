@@ -23,7 +23,47 @@ pub const Dialect = enum {
     arg_key,
     /// `<｜DSML｜ invoke name="NAME"><｜DSML｜ parameter name="K">V</｜DSML｜ parameter>` (DeepSeek).
     dsml,
+    /// `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` (Mistral 5 / Tekken v15).
+    mistral,
 };
+
+pub const MISTRAL_CALL_OPEN = "[TOOL_CALLS]";
+pub const MISTRAL_CALL_ID = "[CALL_ID]";
+pub const MISTRAL_ARGS_OPEN = "[ARGS]";
+
+pub const MistralCallSpan = struct {
+    name: []const u8,
+    args_start: usize,
+    end: ?usize,
+};
+
+/// Parse one `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` call at `at`.
+/// Returns null if `text[at..]` does not open with `[TOOL_CALLS]`, lacks `[ARGS]`, has an empty name,
+/// or crosses another `[TOOL_CALLS]` before `[ARGS]`. `end` is the byte offset just past the balanced `}`,
+/// or null if the JSON object is missing or incomplete.
+pub fn mistralCallSpan(text: []const u8, at: usize) ?MistralCallSpan {
+    if (!std.mem.startsWith(u8, text[at..], MISTRAL_CALL_OPEN)) return null;
+    const name_start = skipSpace(text, at + MISTRAL_CALL_OPEN.len);
+    const args_pos = std.mem.indexOfPos(u8, text, name_start, MISTRAL_ARGS_OPEN) orelse return null;
+    if (std.mem.indexOfPos(u8, text[0..args_pos], name_start, MISTRAL_CALL_OPEN) != null) return null;
+    const header = text[name_start..args_pos];
+    const name_raw = if (std.mem.indexOf(u8, header, MISTRAL_CALL_ID)) |cid| header[0..cid] else header;
+    const name = std.mem.trim(u8, name_raw, " \t\r\n");
+    if (name.len == 0) return null;
+    const json_start = skipSpace(text, args_pos + MISTRAL_ARGS_OPEN.len);
+    if (json_start >= text.len or text[json_start] != '{') {
+        return .{ .name = name, .args_start = json_start, .end = null };
+    }
+    const obj = balancedJsonObject(text[json_start..]) orelse {
+        return .{ .name = name, .args_start = json_start, .end = null };
+    };
+    return .{ .name = name, .args_start = json_start, .end = json_start + obj.len };
+}
+
+pub fn mistralCallEnd(text: []const u8, at: usize) ?usize {
+    const span = mistralCallSpan(text, at) orelse return null;
+    return span.end;
+}
 
 pub const ParsedToolCall = struct {
     name: []const u8,
@@ -491,6 +531,8 @@ pub const ValueSpans = enum {
     invoke,
     /// Bare `<function=…>` (Hermes).
     function_tag,
+    /// `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` JSON object body.
+    mistral,
 };
 
 /// The end of a value that never ends: the text stops inside it.
@@ -708,6 +750,16 @@ pub const CloserCursor = struct {
             .function_tag => {
                 cur.mode = .hermes;
             },
+            .mistral => {
+                if (mistralCallSpan(text, from)) |span| {
+                    const jc = JsonCloserCursor.initAt(text, span.args_start);
+                    if (jc.is_json) {
+                        cur.gt = span.args_start -| 1;
+                        cur.mode = .json;
+                        cur.json = jc;
+                    }
+                }
+            },
         }
         return cur;
     }
@@ -794,6 +846,11 @@ pub fn closerValueEnd(reading: reply_tags.Reading, spans: ValueSpans, text: []co
         .dsml => dsmlValueEndAt(text, from, at),
         .invoke => invokeValueEndAt(text, from, at),
         .function_tag => hermesValueEndAt(reading, text, from, at),
+        .mistral => blk: {
+            const span = mistralCallSpan(text, from) orelse break :blk null;
+            if (at <= span.args_start) break :blk null;
+            break :blk if (jsonBodyStringEnd(text[span.args_start..], at - span.args_start)) |e| span.args_start +| e else null;
+        },
     };
 }
 

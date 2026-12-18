@@ -738,7 +738,8 @@ fn fingerprintFile(h: *std.hash.XxHash64, io: std.Io, dir: std.Io.Dir, name: []c
 /// Free with `freeShardSet`.
 pub fn indexShardSet(io: std.Io, dir: std.Io.Dir) ?std.StringHashMapUnmanaged(void) {
     const a = std.heap.page_allocator;
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(16 * 1024 * 1024)) catch return null;
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 * 1024 * 1024)) catch
+        (dir.readFileAlloc(io, "consolidated.safetensors.index.json", a, .limited(64 * 1024 * 1024)) catch return null);
     defer a.free(raw);
     var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return null;
     defer parsed.deinit();

@@ -1,0 +1,266 @@
+//! Causal DSA. Each FP8 query head and cached key owns one 132-byte row.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const A = api.Arr;
+const mlp = @import("mistral5_mlp.zig");
+const input = mlp.input;
+const output = mlp.output;
+
+const sparse = @import("../sparse_select.zig");
+pub const topk = 2048;
+
+pub const fp8_header =
+    \\inline float m5_scale(float peak) {
+    \\    return as_type<float>((as_type<uint>(peak / 448.0f) + 0x7fffffu) & 0x7f800000u);
+    \\}
+    \\inline uchar m5_encode(float x) {
+    \\    uint b = as_type<uint>(x);
+    \\    const uint sign = (b >> 24) & 128u;
+    \\    b &= 0x7fffffffu;
+    \\    if (b > 0x7f800000u) return uchar(sign | 127u);
+    \\    if (b < (121u << 23)) return uchar(sign | uint(rint(abs(x)*512.0f)));
+    \\    uint code = ((b + 0x7ffffu + ((b >> 20) & 1u)) >> 20) - 960u;
+    \\    return uchar(sign | min(code,126u));
+    \\}
+    \\inline float m5_decode(uchar x) {
+    \\    uint m = uint(x & 127);
+    \\    if (m == 127u) return NAN;
+    \\    float v = m < 8 ? float(m) / 512.0f : as_type<float>((m + 960u) << 20);
+    \\    return (x & 128) ? -v : v;
+    \\}
+    \\
+;
+pub const norm_source =
+    \\uint lane = thread_position_in_threadgroup.x, t = threadgroup_position_in_grid.y;
+    \\uint n = x_shape[1];
+    \\size_t base = size_t(t)*size_t(n);
+    \\float sum = 0;
+    \\for(uint i=lane;i<n;i+=32) sum += float(x[base+i]);
+    \\float mean = simd_sum(sum)/float(n);
+    \\float sq = 0;
+    \\for(uint i=lane;i<n;i+=32) {
+    \\    float v = float(x[base+i])-mean;
+    \\    sq += v*v;
+    \\}
+    \\float inv = precise::rsqrt(simd_sum(sq)/float(n)+as_type<float>(EPS));
+    \\for(uint i=lane;i<n;i+=32)
+    \\    out[base+i] = bfloat16_t((float(x[base+i])-mean)*inv*float(w[i])+float(bias[i]));
+;
+pub const quant_source =
+    \\uint lane = thread_position_in_threadgroup.x, h = threadgroup_position_in_grid.y;
+    \\device uchar* dst = out + size_t(start[0]+h)*132;
+    \\float a[4], peak = 1e-10f;
+    \\for(uint i=0;i<4;i++) {
+    \\    a[i]=float(x[size_t(h)*128+lane+i*32]);
+    \\    peak=max(peak,abs(a[i]));
+    \\}
+    \\float scale=m5_scale(simd_max(peak));
+    \\if(lane==0) reinterpret_cast<device float*>(dst+128)[0]=scale;
+    \\for(uint i=0;i<4;i++) dst[lane+i*32]=m5_encode(a[i]/scale);
+;
+pub const score_source =
+    \\uint lane=thread_position_in_threadgroup.x, j=threadgroup_position_in_grid.x;
+    \\uint t=threadgroup_position_in_grid.y;
+    \\uint n_heads=uint(N_HEADS);
+    \\uint n=uint(start[0])+uint(q_shape[0])/n_heads;
+    \\float wscale=as_type<float>(WSCALE);
+    \\float score=0;
+    \\if(j<=uint(start[0])+t) {
+    \\    const device uchar* key=keys+size_t(j)*132;
+    \\    float ks=*reinterpret_cast<const device float*>(key+128);
+    \\    for(uint h=0;h<n_heads;h++) {
+    \\        size_t id=size_t(t)*n_heads+h;
+    \\        const device uchar* query=q+id*132;
+    \\        float qs=*reinterpret_cast<const device float*>(query+128);
+    \\        float dotp=0;
+    \\        for(uint c=lane;c<128;c+=32) dotp+=m5_decode(query[c])*m5_decode(key[c]);
+    \\        float weight=float(weights[id])*qs*wscale;
+    \\        score+=weight*max(simd_sum(dotp),0.0f);
+    \\    }
+    \\    score*=ks;
+    \\} else score=-INFINITY;
+    \\if(lane==0) scores[size_t(t)*size_t(n)+j]=score;
+;
+pub const specs: []const mlp.custom.KernelSpec = &.{
+    .{ .name = "sushi_m5_layer_norm", .source = norm_source, .inputs = &.{ input("x", .bfloat16), input("w", .bfloat16), input("bias", .bfloat16) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "EPS", .kind = .fc_int, .default_int = @bitCast(@as(f32, 1e-6)) }} },
+    .{ .name = "sushi_m5_quant", .source = quant_source, .header = fp8_header, .inputs = &.{ input("x", .bfloat16), input("start", .int32) }, .outputs = &.{output("out", .uint8)} },
+    .{ .name = "sushi_m5_score", .source = score_source, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys", .uint8), input("weights", .bfloat16), input("start", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
+};
+
+pub const Norm = struct { w: A, bias: A };
+pub const Weights = struct { q_input_norm: Norm, wq_b: A, wk: A, k_norm: Norm, weights_proj: A };
+
+fn norm(x: A, p: Norm, eps: f32) !A {
+    const dims = api.getShape(x);
+    try mlp.check(p.w, .bfloat16, dims[1..]);
+    try mlp.check(p.bias, .bfloat16, dims[1..]);
+    var cfg: api.KernelConfig = .{ .grid = .{ 32, dims[0], 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(dims, .bfloat16);
+    try cfg.addTemplate("EPS", .{ .int = @bitCast(eps) });
+    return api.launch1(try mlp.kernel(specs[0]), &.{ x, p.w, p.bias }, &cfg);
+}
+
+pub fn capacity(cache: A, width: c_int, p0: c_int, t: c_int) !void {
+    const dims = api.getShape(cache);
+    if (api.dtype(cache) != .uint8 or dims.len != 2 or dims[1] != width or p0 < 0 or t <= 0 or dims[0] - t < p0) return error.TensorShape;
+}
+
+/// A null result requests dense causal attention. The key cache still advances.
+/// Derives model dim (3072 Nano / 5632 Flash) and index head count (4 Nano / 8 Flash) from inputs.
+pub fn forward(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int) !?A {
+    return forwardWithEps(s, x, w, cache, p0, 1e-6);
+}
+
+pub fn forwardWithEps(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int, eps: f32) !?A {
+    const x_dims = api.getShape(x);
+    if (x_dims.len != 2 or x_dims[0] <= 0 or x_dims[1] <= 0 or api.dtype(x) != .bfloat16 or !(eps > 0)) return error.TensorShape;
+    const t = x_dims[0];
+    const dim = x_dims[1];
+    const wp_dims = api.getShape(w.weights_proj);
+    if (wp_dims.len != 2 or wp_dims[0] <= 0 or wp_dims[0] > 64 or wp_dims[1] != dim or api.dtype(w.weights_proj) != .bfloat16) return error.TensorShape;
+    const n_heads = wp_dims[0];
+    try capacity(cache, 132, p0, t);
+    const start = try api.newData(&p0, &.{1}, .int32);
+    defer api.free(start);
+    const k = try mlp.linear(x, w.wk);
+    defer api.free(k);
+    try mlp.check(k, .bfloat16, &.{ t, 128 });
+    const kn = try norm(k, w.k_norm, eps);
+    defer api.free(kn);
+    var cfg: api.KernelConfig = .{ .grid = .{ 32, t, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(api.getShape(cache), .uint8);
+    const quant = try mlp.kernel(specs[1]);
+    try api.launchInPlace(quant, &.{ kn, start }, &cfg, &.{cache});
+    const n = p0 + t;
+    if (n <= topk) return null;
+    const xn = try norm(x, w.q_input_norm, eps);
+    defer api.free(xn);
+    const q = try mlp.linear(xn, w.wq_b);
+    defer api.free(q);
+    try mlp.check(q, .bfloat16, &.{ t, n_heads * 128 });
+    const zero = try api.newData(&@as(i32, 0), &.{1}, .int32);
+    defer api.free(zero);
+    if (t > @divTrunc(@as(c_int, std.math.maxInt(c_int)), n_heads)) return error.TensorShape;
+    cfg = .{ .grid = .{ 32, t * n_heads, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(&.{ t * n_heads, 132 }, .uint8);
+    const fq = try api.launch1(quant, &.{ q, zero }, &cfg);
+    defer api.free(fq);
+    const weights = try mlp.linear(x, w.weights_proj);
+    defer api.free(weights);
+    try mlp.check(weights, .bfloat16, &.{ t, n_heads });
+    if (n > std.math.maxInt(c_int) / 32) return error.TensorShape;
+    const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(@as(u32, @intCast(n_heads)) * 128)));
+    cfg = .{ .grid = .{ n * 32, t, 1 }, .group = .{ 32, 1, 1 } };
+    try cfg.addOutput(&.{ t, n }, .float32);
+    try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+    try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });
+    const scores = try api.launch1(try mlp.kernel(specs[2]), &.{ fq, cache, weights, start }, &cfg);
+    defer api.free(scores);
+    if (p0 < topk - 1) {
+        const lens = try api.arange(@floatFromInt(p0 + 1), @floatFromInt(n + 1), 1, .int32);
+        defer api.free(lens);
+        return try sparse.topkIndicesBelow(s, scores, @intCast(t), topk, lens);
+    }
+    return try sparse.topkIndices(s, scores, topk);
+}
+
+pub const Block = extern struct { data: [128]u8, scale: f32 };
+pub fn encode(x: f32) u8 {
+    const bits: u32 = @bitCast(x);
+    const b = bits & 0x7fffffff;
+    const sign: u8 = @intCast((bits >> 24) & 128);
+    if (b > 0x7f800000) return sign | 127;
+    if (b < 121 << 23) {
+        const rounded: u32 = @bitCast(@abs(x) + @as(f32, 16384));
+        return sign | @as(u8, @truncate(rounded));
+    }
+    return sign | @as(u8, @intCast(@min(126, ((b + 0x7ffff + ((b >> 20) & 1)) >> 20) - 960)));
+}
+pub fn decode(x: u8) f32 {
+    const m: u32 = x & 127;
+    if (m == 127) return std.math.nan(f32);
+    const a: f32 = if (m < 8) @as(f32, @floatFromInt(m)) / 512 else @bitCast((m + 960) << 20);
+    return if (x & 128 != 0) -a else a;
+}
+pub fn quantRef(x: *const [128]f32, floor: f32) Block {
+    var peak = floor;
+    for (x) |v| peak = @max(peak, @abs(mlp.bf(v)));
+    const bits: u32 = @bitCast(peak / 448);
+    const scale: f32 = @bitCast((bits + 0x7fffff) & 0x7f800000);
+    var r: Block = .{ .data = undefined, .scale = scale };
+    for (x, &r.data) |v, *b| b.* = if (scale == 0) 0 else encode(mlp.bf(v) / scale);
+    return r;
+}
+pub fn normRef(x: []const f32, w: []const f32, b: []const f32, out: []f32) void {
+    const n: f32 = @floatFromInt(x.len);
+    var mean: f32 = 0;
+    for (x) |v| mean += mlp.bf(v);
+    mean /= n;
+    var sq: f32 = 0;
+    for (x) |v| {
+        const d = mlp.bf(v) - mean;
+        sq += d * d;
+    }
+    const inv = 1 / @sqrt(sq / n + 1e-6);
+    for (x, w, b, out) |v, g, z, *o| o.* = mlp.bf((mlp.bf(v) - mean) * inv * mlp.bf(g) + mlp.bf(z));
+}
+pub fn scoreRef(q: []const Block, k: *const Block, w: []const f32) f32 {
+    std.debug.assert(q.len == w.len and q.len > 0);
+    const wscale = 1 / @sqrt(@as(f32, @floatFromInt(128 * q.len)));
+    var sum: f32 = 0;
+    for (q, w) |*h, a| {
+        var dot: f32 = 0;
+        for (h.data, k.data) |u, v| dot += decode(u) * decode(v);
+        sum += mlp.bf(a) * h.scale * wscale * @max(dot, 0);
+    }
+    return sum * k.scale;
+}
+pub fn selectRef(scores: []const f32, visible: usize, out: *[topk]i32) usize {
+    const count = @min(visible, topk);
+    for (0..count) |i| out[i] = @intCast(i);
+    for (count..visible) |i| {
+        var worst: usize = 0;
+        for (1..count) |j| if (scores[@intCast(out[j])] <= scores[@intCast(out[worst])]) {
+            worst = j;
+        };
+        if (scores[i] > scores[@intCast(out[worst])]) {
+            std.mem.copyForwards(i32, out[worst .. count - 1], out[worst + 1 ..]);
+            out[count - 1] = @intCast(i);
+        }
+    }
+    return count;
+}
+
+test "mistral5 index signed head weights and causal topk (Nano 4h & Flash 8h)" {
+    var x: [128]f32 = @splat(0);
+    x[0] = 1;
+    var q4: [4]Block = @splat(quantRef(&x, 1e-10));
+    x[0] = -1;
+    q4[1] = quantRef(&x, 1e-10);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.044194174), scoreRef(&q4, &q4[0], &.{ 1, 10, -2, 0 }), 1e-7);
+    var q8: [8]Block = @splat(q4[0]);
+    q8[1] = q4[1];
+    try std.testing.expectApproxEqAbs(@as(f32, -0.03125), scoreRef(&q8, &q8[0], &.{ 1, 10, -2, 0, 0, 0, 0, 0 }), 1e-7);
+    var scores: [2049]f32 = @splat(-1);
+    scores[2048] = 1;
+    var ids: [2048]i32 = undefined;
+    try std.testing.expectEqual(2048, selectRef(&scores, 2048, &ids));
+    try std.testing.expectEqual(2047, ids[2047]);
+    _ = selectRef(&scores, 2049, &ids);
+    try std.testing.expectEqual(2046, ids[2046]);
+    try std.testing.expectEqual(2048, ids[2047]);
+    var y: [2]f32 = undefined;
+    normRef(&.{ 1, 3 }, &.{ 2, 3 }, &.{ 1, 2 }, &y);
+    try std.testing.expectEqualSlices(f32, &.{ -1, 5 }, &y);
+}
+
+test "mistral5 E4M3fn round-to-even, finite saturation and NaN" {
+    try std.testing.expectEqual(0x38, encode(1.0625));
+    try std.testing.expectEqual(0x3a, encode(1.1875));
+    try std.testing.expectEqual(2, encode(0x1.8p-9));
+    try std.testing.expectEqual(0xfe, encode(-512));
+    try std.testing.expect(std.math.isNan(decode(0x7f)));
+    try std.testing.expectEqual(0x7f, encode(std.math.nan(f32)));
+    const zeros: [128]f32 = @splat(0);
+    try std.testing.expectEqual(@as(f32, 0x1p-42), quantRef(&zeros, 1e-10).scale);
+}

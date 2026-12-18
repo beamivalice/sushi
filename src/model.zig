@@ -501,6 +501,7 @@ pub const ModelConfig = struct {
     dsv41: ?arch_config.OwnConfig("dsv41") = null,
     hy4flash: ?arch_config.OwnConfig("hy4flash") = null,
     step5: ?arch_config.OwnConfig("step5") = null,
+    mistral5: ?arch_config.OwnConfig("mistral5") = null,
     serve_defaults: ServeDefaults = .{},
 
     // Multi-head Latent Attention (GLM's full-attention layers,
@@ -652,6 +653,7 @@ pub const ModelConfig = struct {
     // well outside the model card's intended envelope.
     gen_temperature: ?f32 = null,
     gen_top_p: ?f32 = null,
+    gen_min_p: ?f32 = null,
     gen_top_k: ?u32 = null,
 
     // The checkpoint's OWN thinking default, from generation_config.json's
