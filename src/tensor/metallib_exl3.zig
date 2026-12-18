@@ -1573,7 +1573,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
     }.f;
 
     const Shape = struct { in_dim: c_int, out_dim: c_int, groups: c_int, n: c_int };
-    var shape_buf: [80]Shape = undefined;
+    var shape_buf: [pol.NAX_TUNED.len + pol.NAX_ULTRA_K5.len + pol.NAX_ULTRA_K6.len + pol.SIMD_TUNED.len + pol.SIMD_SCALAR_TUNED.len + 16]Shape = undefined;
     var n_shapes: usize = 0;
     for (pol.NAX_TUNED) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
