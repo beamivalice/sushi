@@ -2476,11 +2476,15 @@ pub const Ops = struct {
         for (x) |*v| v.* *= s;
     }
 
-    /// Zero a float slice on GPU when large (`>= 65536` floats = `256 KiB`), else CPU `@memset`.
+    fn shouldZeroOnGpu(self: *const Ops, len: usize) bool {
+        return self.ctx != null and (len >= 65536 or self.stream != null);
+    }
+
+    /// Zero a float slice on GPU when large (`>= 65536` floats = `256 KiB`) or a GPU stream is active, else CPU `@memset`.
     pub fn zeroF32(self: *Ops, x: []f32) !void {
         if (x.len == 0) return;
-        if (self.ctx) |ctx| {
-            if (x.len >= 65536) return self.runCommon1D(ctx, "zero", x.len, .{x.len}, .{write(x)});
+        if (self.shouldZeroOnGpu(x.len)) {
+            return self.runCommon1D(self.ctx.?, "zero", x.len, .{x.len}, .{write(x)});
         }
         @memset(x, 0);
     }
@@ -3717,97 +3721,10 @@ fn mqaGpu(ops: *Ops, ctx: *metal_ctx.Ctx, a: Mqa, params: Params, y: anytype, ls
     const rows = lse.len / params.groups;
     if (rows == 0) return;
     if (ops.stream != null) try ops.flush();
-    if (tune_nax.available(ctx)) {
-        const cfg = try tune_nax.MqaConfig.fromMqa(a, rows);
-        var b_ctx = ops.batch(ctx);
-        defer b_ctx.deinit();
-        if (comptime @TypeOf(back) == @TypeOf(null)) {
-            const sz = tune_nax.mqaFwdScratchSizes(cfg);
-            const b = try b_ctx.prepare(.{
-                read(a.q), // 0
-                read(a.kv), // 1
-                read(a.ckv), // 2
-                read(a.sel), // 3
-                read(a.sink), // 4
-                write(y), // 5
-                write(lse), // 6
-                Arg{ .size = sz.q_h_bytes }, // 7
-                Arg{ .size = sz.kv_h_bytes }, // 8
-                Arg{ .size = sz.ckv_h_bytes }, // 9
-            });
-            try tune_nax.encodeMqaAttnFwd(ctx, b_ctx.beginPass(), .{
-                .q = b[0],
-                .kv = b[1],
-                .ckv = b[2],
-                .sel = b[3],
-                .sink = b[4],
-                .y = b[5],
-                .lse = b[6],
-                .q_h = b[7],
-                .kv_h = b[8],
-                .ckv_h = b[9],
-            }, cfg);
-            return b_ctx.finish();
-        } else {
-            const g = back.g;
-            const sz = tune_nax.mqaBwdScratchSizes(cfg);
-            const b = try b_ctx.prepare(.{
-                read(a.q), // 0
-                read(a.kv), // 1
-                read(a.ckv), // 2
-                read(a.sel), // 3
-                read(a.sink), // 4
-                read(y), // 5
-                read(lse), // 6
-                read(back.dy), // 7
-                update(g.dq), // 8
-                update(g.dkv), // 9
-                update(g.dckv), // 10
-                update(g.dsink), // 11
-            });
-            const sc = try b_ctx.prepare(.{
-                Arg{ .size = sz.q_h_bytes }, // 0
-                Arg{ .size = sz.dy_h_bytes }, // 1
-                Arg{ .size = sz.kv_h_bytes }, // 2
-                Arg{ .size = sz.ckv_h_bytes }, // 3
-                Arg{ .size = sz.centers_bytes }, // 4
-                Arg{ .size = sz.dy_scale_bytes }, // 5
-                Arg{ .size = sz.dsink_partial_bytes }, // 6
-                Arg{ .size = sz.dy_block_max_bytes }, // 7
-                Arg{ .size = sz.g_scale_bytes }, // 8
-                Arg{ .size = sz.block_masks_bytes }, // 9
-                Arg{ .size = sz.dup_list_bytes }, // 10
-                Arg{ .size = sz.dup_count_bytes }, // 11
-            });
-            try tune_nax.encodeMqaAttnBwd(ctx, b_ctx.beginPass(), .{
-                .q = b[0],
-                .kv = b[1],
-                .ckv = b[2],
-                .sel = b[3],
-                .sink = b[4],
-                .y = b[5],
-                .lse = b[6],
-                .dy = b[7],
-                .dq = b[8],
-                .dkv = b[9],
-                .dckv = b[10],
-                .dsink = b[11],
-                .q_h = sc[0],
-                .dy_h = sc[1],
-                .kv_h = sc[2],
-                .ckv_h = sc[3],
-                .centers = sc[4],
-                .dy_scale = sc[5],
-                .dsink_partial = sc[6],
-                .dy_block_max = sc[7],
-                .g_scale = sc[8],
-                .block_masks = sc[9],
-                .dup_list = sc[10],
-                .dup_count = sc[11],
-            }, cfg);
-            return b_ctx.finish();
-        }
-    }
+    // Keep DSv4.1 sparse MQA on the FP32 Metal kernels (`mqa_attn_fwd` /
+    // `mqa_attn_bwd_dq` / `mqa_attn_bwd_dkv`) by default: the NAX MQA path
+    // narrows Q/K, softmax weights, and score gradients to FP16, which loses
+    // precision on near-tied scores and overflows finite FP32 values > 65504.
     var start: usize = 0;
     while (start < rows) : (start += Q_CHUNK) {
         const end = @min(rows, start + Q_CHUNK);
@@ -8358,4 +8275,146 @@ test "tune_gpu: MQA zero-dy tiny-gmax and router all-NaN safety" {
         try testing.expectEqualSlices(u32, ids_cpu[k..], ids_gpu[k..]);
         for (w_cpu[k..], w_gpu[k..]) |e, g| try testing.expectApproxEqAbs(e, g, 1e-5);
     }
+}
+
+test "tune_ops: sparseMqa FP32 precision contract (large >65504, sub-FP16, near-tied) and zeroF32 stream ordering (CPU-only)" {
+    // 1. Verify zeroF32 routes small slices to GPU whenever a stream is active.
+    var fake_ctx: metal_ctx.Ctx = undefined;
+    var ops_cpu = try Ops.init(testing.allocator, null);
+    defer ops_cpu.deinit();
+    try testing.expect(!ops_cpu.shouldZeroOnGpu(128));
+    try testing.expect(!ops_cpu.shouldZeroOnGpu(100_000));
+
+    var ops_gpu = Ops{ .allocator = testing.allocator, .ctx = &fake_ctx };
+    try testing.expect(!ops_gpu.shouldZeroOnGpu(128));
+    try testing.expect(ops_gpu.shouldZeroOnGpu(65536));
+    ops_gpu.stream = .{ .ctx = &fake_ctx, .ops = &ops_gpu };
+    try testing.expect(ops_gpu.shouldZeroOnGpu(128));
+    ops_gpu.stream = null;
+
+    // 2. Verify MQA FP32 contract on inputs that overflow/collapse under FP16:
+    //    - Large finite FP32 values > 65504 (100000.0) paired with sub-FP16 normal 1e-5 -> O(1) dot product.
+    //    - Near-tied scores differing by ~1e-4 where FP16 would collapse them to equal weights.
+    const rows: usize = 2;
+    const heads: usize = 2;
+    const dim: usize = 4;
+    const seq_len: usize = 2;
+    const q = [_]f32{
+        // row 0, head 0: pairs with kv[0]=1e5 -> score ~ 1.0 * scale; non-FP16-representable 1e-5
+        1e-5, 1.0 + 1e-4, 0.0, 0.0,
+        // row 0, head 1
+        2e-5, 1.0, 0.0, 0.0,
+        // row 1, head 0: near-tied scores between kv[0] and kv[1]
+        1e-5, 1.0002, 0.0, 0.0,
+        // row 1, head 1
+        1e-5, 1.0001, 0.0, 0.0,
+    };
+    const kv = [_]f32{
+        100_000.0, 1.0, 0.25, -0.5,
+        100_000.0, 1.0005, -0.25, 0.5,
+    };
+    const sink = [_]f32{ -10.0, -10.0 };
+    const mqa = Mqa{
+        .q = &q,
+        .kv = &kv,
+        .ckv = &.{},
+        .sel = &.{},
+        .sink = &sink,
+        .dim = dim,
+        .seq_len = seq_len,
+        .window = 2,
+    };
+    var y: [q.len]f32 = undefined;
+    var lse: [rows * heads]f32 = undefined;
+    try ops_cpu.sparseMqaAttnFwd(mqa, &y, &lse);
+    for (y) |v| try testing.expect(std.math.isFinite(v));
+    for (lse) |v| try testing.expect(std.math.isFinite(v));
+    // Row 1 head 0 has kv[1] score strictly higher than kv[0] by 1.0002 * 0.0005 * 0.5 > 0,
+    // so y[row1,h0,2] must shift strictly negative (toward kv[1][2] = -0.25 vs kv[0][2] = +0.25).
+    try testing.expect(y[2 * dim + 2] < 0.0);
+
+    var dy: [q.len]f32 = undefined;
+    for (&dy, 0..) |*v, i| v.* = if (i % 2 == 0) 0.125 else -0.25;
+    var dq: [q.len]f32 = @splat(0);
+    var dkv: [kv.len]f32 = @splat(0);
+    var dsink: [heads]f32 = @splat(0);
+    try ops_cpu.sparseMqaAttnBwd(mqa, &y, &dy, &lse, .{ .dq = &dq, .dkv = &dkv, .dckv = &.{}, .dsink = &dsink });
+    for (dq) |v| try testing.expect(std.math.isFinite(v));
+    for (dkv) |v| try testing.expect(std.math.isFinite(v));
+    for (dsink) |v| try testing.expect(std.math.isFinite(v));
+}
+
+test "tune_gpu: sparseMqa default FP32 Metal parity on >65504 and near-tied inputs + zeroF32 stream ordering" {
+    try metal_ctx.requireGpu();
+    var ctx = try metal_ctx.Ctx.init(testing.allocator);
+    defer ctx.deinit();
+    var cpu = try Ops.init(testing.allocator, null);
+    defer cpu.deinit();
+    var gpu = try Ops.init(testing.allocator, &ctx);
+    defer gpu.deinit();
+
+    // 1. MQA FP32 Metal parity on inputs that would overflow or collapse in FP16.
+    const rows: usize = 2;
+    const heads: usize = 2;
+    const dim: usize = 4;
+    const q = [_]f32{
+        1e-5, 1.0 + 1e-4, 0.0, 0.0,
+        2e-5, 1.0,        0.0, 0.0,
+        1e-5, 1.0002,     0.0, 0.0,
+        1e-5, 1.0001,     0.0, 0.0,
+    };
+    const kv = [_]f32{
+        100_000.0, 1.0,    0.25,  -0.5,
+        100_000.0, 1.0005, -0.25, 0.5,
+    };
+    const sink = [_]f32{ -10.0, -10.0 };
+    const mqa = Mqa{ .q = &q, .kv = &kv, .ckv = &.{}, .sel = &.{}, .sink = &sink, .dim = dim, .seq_len = 2, .window = 2 };
+    var y_cpu: [q.len]f32 = undefined;
+    var lse_cpu: [rows * heads]f32 = undefined;
+    var y_gpu: [q.len]f32 = undefined;
+    var lse_gpu: [rows * heads]f32 = undefined;
+    try cpu.sparseMqaAttnFwd(mqa, &y_cpu, &lse_cpu);
+    try gpu.sparseMqaAttnFwd(mqa, &y_gpu, &lse_gpu);
+    for (y_cpu, y_gpu) |e, g| {
+        try testing.expect(std.math.isFinite(g));
+        try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+    }
+    for (lse_cpu, lse_gpu) |e, g| {
+        try testing.expect(std.math.isFinite(g));
+        try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+    }
+    var dy: [q.len]f32 = undefined;
+    for (&dy, 0..) |*v, i| v.* = if (i % 2 == 0) 0.125 else -0.25;
+    var dq_cpu: [q.len]f32 = @splat(0);
+    var dkv_cpu: [kv.len]f32 = @splat(0);
+    var dsink_cpu: [heads]f32 = @splat(0);
+    var dq_gpu: [q.len]f32 = @splat(0);
+    var dkv_gpu: [kv.len]f32 = @splat(0);
+    var dsink_gpu: [heads]f32 = @splat(0);
+    try cpu.sparseMqaAttnBwd(mqa, &y_cpu, &dy, &lse_cpu, .{ .dq = &dq_cpu, .dkv = &dkv_cpu, .dckv = &.{}, .dsink = &dsink_cpu });
+    try gpu.sparseMqaAttnBwd(mqa, &y_gpu, &dy, &lse_gpu, .{ .dq = &dq_gpu, .dkv = &dkv_gpu, .dckv = &.{}, .dsink = &dsink_gpu });
+    for (dq_cpu, dq_gpu) |e, g| {
+        try testing.expect(std.math.isFinite(g));
+        try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+    }
+    for (dkv_cpu, dkv_gpu) |e, g| {
+        try testing.expect(std.math.isFinite(g));
+        try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+    }
+
+    // 2. zeroF32 inside an open stream must order after queued GPU writes even for <65536 floats.
+    var arena = metal_ctx.UnifiedArena.init(&ctx, 1 << 20);
+    defer arena.deinit();
+    gpu.registerArena(&arena);
+    defer gpu.clearArenas();
+    const dst = try arena.alloc(f32, 256);
+    const src = try arena.alloc(f32, 256);
+    @memset(dst, 1.0);
+    @memset(src, 3.0);
+    gpu.beginStream();
+    defer gpu.endStreamNoErr();
+    try gpu.axpyF32(dst, src, 2.0);
+    try gpu.zeroF32(dst);
+    try gpu.endStream();
+    for (dst) |v| try testing.expectEqual(@as(f32, 0.0), v);
 }

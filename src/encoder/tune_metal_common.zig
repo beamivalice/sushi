@@ -3,6 +3,7 @@
 //!
 //! Pure Zig + direct Metal (`metal_ctx.zig`), zero MLX dependencies.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const metal_ctx = @import("metal_ctx.zig");
 const exl3 = @import("sushi_exl3");
 const fmt = exl3.format;
@@ -841,6 +842,20 @@ pub fn reduceColGpu(stream: *CmdStream, a: GpuBuf, b: GpuBuf, dst: GpuBuf, num_r
     try stream.encodeCommon1D("reduce_col", dim, .{ dim, num_rows, @intFromBool(add_dst) }, &.{ a, b, dst });
 }
 
+fn validateHadamard128Scale(scale: ?GpuBuf, d_scale: ?GpuBuf, dim: usize, scale_is_f16: bool) !void {
+    if (scale) |sc| {
+        const elem_bytes: usize = if (scale_is_f16) @sizeOf(u16) else @sizeOf(f32);
+        const need_bytes = std.math.mul(usize, dim, elem_bytes) catch return error.InvalidShape;
+        if (sc.offset % elem_bytes != 0) return error.MisalignedBuffer;
+        if (sc.len_bytes < need_bytes) return error.InvalidShape;
+    }
+    if (d_scale) |ds| {
+        const need_bytes = std.math.mul(usize, dim, @sizeOf(f32)) catch return error.InvalidShape;
+        if (ds.offset % @alignOf(f32) != 0) return error.MisalignedBuffer;
+        if (ds.len_bytes < need_bytes) return error.InvalidShape;
+    }
+}
+
 pub fn hadamard128MulFwdGpu(
     stream: *CmdStream,
     x: GpuBuf,
@@ -854,8 +869,16 @@ pub fn hadamard128MulFwdGpu(
     round_bf16: bool,
 ) !void {
     if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
-    if (x.len_bytes < num_rows * dim * 4 or y.len_bytes < num_rows * dim * 4) return error.InvalidShape;
-    if (raw_out) |r| if (r.len_bytes < num_rows * dim * 4) return error.InvalidShape;
+    const n_elems = std.math.mul(usize, num_rows, dim) catch return error.InvalidShape;
+    const data_bytes = std.math.mul(usize, n_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    if (x.offset % 16 != 0) return error.MisalignedBuffer;
+    if (y.offset % @alignOf(f32) != 0) return error.MisalignedBuffer;
+    if (x.len_bytes < data_bytes or y.len_bytes < data_bytes) return error.InvalidShape;
+    if (raw_out) |r| {
+        if (r.offset % 16 != 0) return error.MisalignedBuffer;
+        if (r.len_bytes < data_bytes) return error.InvalidShape;
+    }
+    try validateHadamard128Scale(scale, null, dim, scale_is_f16);
     const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
     const threads = num_rows * (dim / 4);
     try stream.encodeCommon1D(
@@ -881,12 +904,17 @@ pub fn hadamard128MulBwdGpu(
     add_dscale: bool,
 ) !void {
     if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
-    if (x.len_bytes < num_rows * dim * 4 or dy.len_bytes < num_rows * dim * 4 or dx.len_bytes < num_rows * dim * 4) return error.InvalidShape;
+    const n_elems = std.math.mul(usize, num_rows, dim) catch return error.InvalidShape;
+    const data_bytes = std.math.mul(usize, n_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    if (x.offset % 16 != 0 or dy.offset % 16 != 0) return error.MisalignedBuffer;
+    if (dx.offset % @alignOf(f32) != 0) return error.MisalignedBuffer;
+    if (x.len_bytes < data_bytes or dy.len_bytes < data_bytes or dx.len_bytes < data_bytes) return error.InvalidShape;
+    try validateHadamard128Scale(scale, d_scale, dim, scale_is_f16);
     const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
     const threads = num_rows * (dim / 4);
     if (scale_before) {
         // Forward: y = H(x * s). Backward: raw = H(dy), dx (+)= raw * s, ds (+)= sum_r x * raw.
-        const raw = if (d_scale != null) try stream.allocScratch(f32, num_rows * dim) else dx;
+        const raw = if (d_scale != null) try stream.allocScratch(f32, n_elems) else dx;
         try stream.encodeCommon1D(
             "hadamard128",
             threads,
@@ -905,7 +933,7 @@ pub fn hadamard128MulBwdGpu(
             &.{ dy, dx, scale orelse dy, dx },
         );
         if (d_scale) |ds| {
-            const raw = try stream.allocScratch(f32, num_rows * dim);
+            const raw = try stream.allocScratch(f32, n_elems);
             try stream.encodeCommon1D("hadamard128", threads, .{ dim, 0, 3, 0, 0, 0 }, &.{ x, raw, x, raw });
             try reduceColGpu(stream, dy, raw, ds, num_rows, dim, add_dscale);
         }
@@ -927,7 +955,12 @@ pub fn hadamard128MulBwdWithRawGpu(
     add_dscale: bool,
 ) !void {
     if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
-    if (raw_hx.len_bytes < num_rows * dim * 4 or dy.len_bytes < num_rows * dim * 4 or dx.len_bytes < num_rows * dim * 4) return error.InvalidShape;
+    const n_elems = std.math.mul(usize, num_rows, dim) catch return error.InvalidShape;
+    const data_bytes = std.math.mul(usize, n_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    if (dy.offset % 16 != 0) return error.MisalignedBuffer;
+    if (raw_hx.offset % @alignOf(f32) != 0 or dx.offset % @alignOf(f32) != 0) return error.MisalignedBuffer;
+    if (raw_hx.len_bytes < data_bytes or dy.len_bytes < data_bytes or dx.len_bytes < data_bytes) return error.InvalidShape;
+    try validateHadamard128Scale(scale, d_scale, dim, scale_is_f16);
     const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
     const threads = num_rows * (dim / 4);
     try stream.encodeCommon1D(
@@ -1278,4 +1311,39 @@ test "tune_metal_common: CmdStream InflightRing FIFO, clear-before-wait, and err
         try testing.expectEqual(@as(usize, 1), mock.wait_counts[id]);
         try testing.expectEqual(id, mock.wait_order[id]);
     }
+}
+
+test "tune_metal_common: Hadamard launchers reject misaligned offsets and undersized scale buffers (CPU-only)" {
+    const fake_mtl: metal.Buffer = .{ .raw = null, .gpu_addr = 0x2000 };
+    const rows: usize = 2;
+    const dim: usize = 128;
+    const data_bytes = rows * dim * @sizeOf(f32);
+    const ok_data = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 64 }, data_bytes);
+    const mis_4 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 68 }, data_bytes);
+    const ok_sc_f16 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, dim * @sizeOf(u16));
+    const ok_sc_f32 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, dim * @sizeOf(f32));
+    const short_sc_f16 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, dim * @sizeOf(u16) - 2);
+    const short_sc_f32 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, dim * @sizeOf(f32) - 4);
+    const mis_sc_f32 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 2 }, dim * @sizeOf(f32));
+    const short_ds = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, dim * @sizeOf(f32) - 4);
+    var dummy_stream: CmdStream = undefined;
+
+    // 1. Misaligned x / raw_out / dy rejected before touching stream.
+    try expectError(error.MisalignedBuffer, hadamard128MulFwdGpu(&dummy_stream, mis_4, ok_sc_f16, ok_data, null, rows, dim, true, true, false));
+    try expectError(error.MisalignedBuffer, hadamard128MulFwdGpu(&dummy_stream, ok_data, ok_sc_f16, ok_data, mis_4, rows, dim, true, true, false));
+    try expectError(error.MisalignedBuffer, hadamard128MulBwdGpu(&dummy_stream, mis_4, ok_sc_f16, ok_data, ok_data, ok_sc_f32, rows, dim, true, true, false, false));
+    try expectError(error.MisalignedBuffer, hadamard128MulBwdGpu(&dummy_stream, ok_data, ok_sc_f16, mis_4, ok_data, ok_sc_f32, rows, dim, true, true, false, false));
+    try expectError(error.MisalignedBuffer, hadamard128MulBwdWithRawGpu(&dummy_stream, ok_data, ok_sc_f16, mis_4, ok_data, ok_sc_f32, rows, dim, true, false, false));
+
+    // 2. Undersized or misaligned scale / d_scale rejected across all 3 launchers.
+    try expectError(error.InvalidShape, hadamard128MulFwdGpu(&dummy_stream, ok_data, short_sc_f16, ok_data, null, rows, dim, true, true, false));
+    try expectError(error.InvalidShape, hadamard128MulFwdGpu(&dummy_stream, ok_data, short_sc_f32, ok_data, null, rows, dim, false, true, false));
+    try expectError(error.MisalignedBuffer, hadamard128MulFwdGpu(&dummy_stream, ok_data, mis_sc_f32, ok_data, null, rows, dim, false, true, false));
+    try expectError(error.InvalidShape, hadamard128MulBwdGpu(&dummy_stream, ok_data, short_sc_f16, ok_data, ok_data, ok_sc_f32, rows, dim, true, true, false, false));
+    try expectError(error.InvalidShape, hadamard128MulBwdGpu(&dummy_stream, ok_data, ok_sc_f16, ok_data, ok_data, short_ds, rows, dim, true, true, false, false));
+    try expectError(error.InvalidShape, hadamard128MulBwdWithRawGpu(&dummy_stream, ok_data, short_sc_f32, ok_data, ok_data, ok_sc_f32, rows, dim, false, false, false));
+    try expectError(error.InvalidShape, hadamard128MulBwdWithRawGpu(&dummy_stream, ok_data, ok_sc_f32, ok_data, ok_data, short_ds, rows, dim, false, false, false));
+
+    // 3. Checked multiplication overflow on num_rows * dim rejected cleanly.
+    try expectError(error.InvalidShape, hadamard128MulFwdGpu(&dummy_stream, ok_data, null, ok_data, null, std.math.maxInt(usize), dim, false, true, false));
 }

@@ -10,6 +10,7 @@
 //!
 //! All kernels use direct `execution_simdgroup` `16x32x16` cooperative NAX tensors (`Alloca=0` in AIR).
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const metal_ctx = @import("metal_ctx.zig");
 const common = @import("tune_metal_common.zig");
 const metal = metal_ctx.metal;
@@ -532,6 +533,16 @@ pub fn mqaFwdScratchSizes(cfg: MqaConfig) MqaFwdScratchSizes {
     };
 }
 
+/// Exact worst-case number of duplicate compressed-key entries across all rows.
+/// Each duplicate requires an earlier occurrence in the same row, so at most
+/// `rows * (topk - 1)` duplicates can ever be emitted (never capped at `1 << 20`).
+pub fn mqaBwdMaxDups(cfg: MqaConfig) !u32 {
+    if (cfg.rows == 0 or cfg.topk <= 1 or cfg.n_ckv == 0) return 0;
+    const dups = std.math.mul(usize, cfg.rows, cfg.topk - 1) catch return error.Overflow;
+    if (dups > std.math.maxInt(u32)) return error.Overflow;
+    return @intCast(dups);
+}
+
 /// Scratch buffer byte sizes required by `encodeMqaAttnBwd`.
 pub fn mqaBwdScratchSizes(cfg: MqaConfig) MqaBwdScratchSizes {
     const dp: usize = cfg.dimPad();
@@ -540,7 +551,10 @@ pub fn mqaBwdScratchSizes(cfg: MqaConfig) MqaBwdScratchSizes {
     const total_ckv: usize = batch_n * cfg.n_ckv;
     const q_rows: usize = @as(usize, cfg.rows) * cfg.heads;
     const n_blocks: usize = cfg.ckvBlocks();
-    const max_dups: usize = @min(@as(usize, cfg.rows) * cfg.topk, 1 << 20);
+    const max_dups: usize = if (cfg.rows > 0 and cfg.topk > 1 and cfg.n_ckv > 0)
+        @as(usize, cfg.rows) * @as(usize, cfg.topk - 1)
+    else
+        0;
     return .{
         .q_h_bytes = @max(@as(usize, cfg.rows) * hp * dp * @sizeOf(f16), 16),
         .dy_h_bytes = @max(@as(usize, cfg.rows) * hp * dp * @sizeOf(f16), 16),
@@ -637,7 +651,7 @@ pub fn encodeMqaAttnBwd(
     const batch_n = cfg.total_kv / cfg.seq_len;
     const total_ckv = batch_n * cfg.n_ckv;
     const n_blocks = cfg.ckvBlocks();
-    const max_dups: u32 = @intCast(@min(@as(usize, cfg.rows) * cfg.topk, 1 << 20));
+    const max_dups: u32 = try mqaBwdMaxDups(cfg);
     var p = MqaParams{
         .rows = cfg.rows,
         .heads = cfg.heads,
@@ -822,6 +836,8 @@ pub fn runMqaAttnFwd(ctx: *metal_ctx.Ctx, a: tune_ops.Mqa, y: []f32, lse: []f32)
     @memcpy(e_sink.buf.bytes()[0 .. a.sink.len * @sizeOf(f32)], std.mem.sliceAsBytes(a.sink));
 
     const pass = ctx.begin();
+    var committed = false;
+    errdefer if (!committed) pass.discard();
     try encodeMqaAttnFwd(ctx, pass, .{
         .q = .{ .buffer = e_q.buf, .offset = 0 },
         .kv = .{ .buffer = e_kv.buf, .offset = 0 },
@@ -834,7 +850,9 @@ pub fn runMqaAttnFwd(ctx: *metal_ctx.Ctx, a: tune_ops.Mqa, y: []f32, lse: []f32)
         .kv_h = .{ .buffer = e_kvh.buf, .offset = 0 },
         .ckv_h = .{ .buffer = e_ckvh.buf, .offset = 0 },
     }, cfg);
-    try pass.commit().wait();
+    const cmd = pass.commit();
+    committed = true;
+    try cmd.wait();
 
     @memcpy(std.mem.sliceAsBytes(y), e_y.buf.bytes()[0 .. y.len * @sizeOf(f32)]);
     @memcpy(std.mem.sliceAsBytes(lse), e_lse.buf.bytes()[0 .. lse.len * @sizeOf(f32)]);
@@ -848,6 +866,7 @@ pub fn runMqaAttnBwd(ctx: *metal_ctx.Ctx, a: tune_ops.Mqa, y: []const f32, dy: [
     if (y.len != a.q.len or dy.len != y.len or g.dq.len != y.len or
         g.dkv.len != a.kv.len or g.dckv.len != a.ckv.len or g.dsink.len != a.sink.len) return error.ShapeMismatch;
     const cfg = try MqaConfig.fromMqa(a, rows);
+    const max_dups = try mqaBwdMaxDups(cfg);
     const sz = mqaBwdScratchSizes(cfg);
 
     const e_q = try ctx.acquirePooled(a.q.len * @sizeOf(f32));
@@ -914,6 +933,8 @@ pub fn runMqaAttnBwd(ctx: *metal_ctx.Ctx, a: tune_ops.Mqa, y: []const f32, dy: [
     @memcpy(e_dsink.buf.bytes()[0 .. g.dsink.len * @sizeOf(f32)], std.mem.sliceAsBytes(g.dsink));
 
     const pass = ctx.begin();
+    var committed = false;
+    errdefer if (!committed) pass.discard();
     try encodeMqaAttnBwd(ctx, pass, .{
         .q = .{ .buffer = e_q.buf, .offset = 0 },
         .kv = .{ .buffer = e_kv.buf, .offset = 0 },
@@ -940,7 +961,13 @@ pub fn runMqaAttnBwd(ctx: *metal_ctx.Ctx, a: tune_ops.Mqa, y: []const f32, dy: [
         .dup_list = .{ .buffer = e_dl.buf, .offset = 0 },
         .dup_count = .{ .buffer = e_dc.buf, .offset = 0 },
     }, cfg);
-    try pass.commit().wait();
+    const cmd = pass.commit();
+    committed = true;
+    try cmd.wait();
+    if (cfg.topk > 0 and cfg.n_ckv > 0) {
+        const dup_cnt = std.mem.readInt(u32, e_dc.buf.bytes()[0..4], .little);
+        if (dup_cnt > max_dups) return error.DuplicateListOverflow;
+    }
 
     @memcpy(std.mem.sliceAsBytes(g.dq), e_dq.buf.bytes()[0 .. g.dq.len * @sizeOf(f32)]);
     @memcpy(std.mem.sliceAsBytes(g.dkv), e_dkv.buf.bytes()[0 .. g.dkv.len * @sizeOf(f32)]);
@@ -2537,6 +2564,7 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\        const int id = row_sel[j];
     \\        if (id < 0) continue;
     \\        const uint uid = uint(id);
+    \\        if (uid >= p.n_ckv) continue;
     \\        const uint blk = uid >> 5u;
     \\        const uint bit = 1u << (uid & 31u);
     \\        const uint old = atomic_fetch_or_explicit(row_masks + blk, bit, memory_order_relaxed);
@@ -3446,4 +3474,39 @@ test "bench_nax_gpu: M5 Ultra target workloads" {
 
         std.debug.print("[BENCH] nax_mqa_attn (seq=4096, H=32, D=512, W=512, topk=2048): fwd={d:.2}ms bwd={d:.2}ms\n", .{ mqa_fwd_ms, mqa_bwd_ms });
     }
+}
+
+test "tune_nax: MQA backward duplicate-list capacity scales dynamically without 1<<20 cap and detects overflow (CPU-only)" {
+    const cfg_large = MqaConfig{
+        .rows = 4096,
+        .heads = 32,
+        .dim = 512,
+        .seq_len = 4096,
+        .total_kv = 4096,
+        .n_ckv = 4096,
+        .window = 512,
+        .topk = 2048,
+        .row_offset = 0,
+        .scale = 1.0 / @sqrt(@as(f32, 512)),
+    };
+    const expected_dups: u32 = 4096 * 2047;
+    try std.testing.expect(expected_dups > (1 << 20));
+    try std.testing.expectEqual(expected_dups, try mqaBwdMaxDups(cfg_large));
+    const sz_large = mqaBwdScratchSizes(cfg_large);
+    try std.testing.expectEqual(@as(usize, expected_dups) * 2 * @sizeOf(u32), sz_large.dup_list_bytes);
+
+    // No duplicates possible when topk <= 1 or n_ckv == 0.
+    var cfg_no_dups = cfg_large;
+    cfg_no_dups.topk = 1;
+    try std.testing.expectEqual(@as(u32, 0), try mqaBwdMaxDups(cfg_no_dups));
+    try std.testing.expectEqual(@as(usize, 16), mqaBwdScratchSizes(cfg_no_dups).dup_list_bytes);
+    cfg_no_dups.topk = 2048;
+    cfg_no_dups.n_ckv = 0;
+    try std.testing.expectEqual(@as(u32, 0), try mqaBwdMaxDups(cfg_no_dups));
+
+    // Overflow beyond u32 max returns error.Overflow cleanly.
+    var cfg_ovf = cfg_large;
+    cfg_ovf.rows = 1_000_000;
+    cfg_ovf.topk = 10_000;
+    try expectError(error.Overflow, mqaBwdMaxDups(cfg_ovf));
 }

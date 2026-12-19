@@ -2,6 +2,7 @@
 //! pure host reference. F32 training is differentiable, inference storage modes
 //! use straight-through gradients at casts. No model or pipeline is opened on CPU.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const mc = @import("metal_ctx.zig");
 const common = @import("tune_metal_common.zig");
 const fmt = @import("sushi_exl3").format;
@@ -355,9 +356,14 @@ const batch_source = common.common_msl_prelude ++ "\n" ++
     \\    }
     \\}
     \\kernel void m5_mask(P,device const uint* indices [[buffer(1)]],device uint* mask [[buffer(2)]],ID){
-    \\    mask+=id*p[0];
-    \\    for(uint i=0;i<p[0];i++) mask[i]=0;
-    \\    for(uint i=0;i<min(p[2]+id+1,p[1]);i++) mask[indices[id*p[1]+i]]++;
+    \\    uint T=p[0],K=p[1];
+    \\    mask+=ulong(id)*T;
+    \\    for(uint i=0;i<T;i++) mask[i]=0;
+    \\    for(uint i=0;i<min(p[2]+id+1,p[1]);i++){
+    \\        uint idx=indices[ulong(id)*K+i];
+    \\        if(idx>=T||idx>p[2]+id) continue;
+    \\        mask[idx]++;
+    \\    }
     \\}
     \\kernel void m5_probs(P,OUT(1,s),OUT(2,dp),device const uint* mask [[buffer(3)]],ID){
     \\    uint r=id/32,l=id%32,T=p[0];
@@ -1685,22 +1691,25 @@ const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\                         OUT(14,db), OUT(15,dd), OUT(16,da), OUT(17,di), ID) {
     \\    uint T = p[0], H = p[1], V = p[3], R = p[4], h = id / 32u / V, l = id / 32u % V, lane = id % 32u;
     \\    float limit = as_type<float>(p[5]);
+    \\    const size_t step_stride = size_t(H) * size_t(V) * 32ul;
     \\    float4 ds = 0.f, prev = 0.f;
     \\    for (uint step = 0u; step < T; step++) {
-    \\        uint t = p[6] ? (T - 1u - step) : step, j = t * H + h, o = j * V + l;
-    \\        uint base = o * 32u + lane;
+    \\        uint t = p[6] ? (T - 1u - step) : step;
+    \\        size_t j = size_t(t) * H + h;
+    \\        size_t o = j * V + l;
+    \\        size_t base = o * 32ul + lane;
     \\        float u = decay[j] + bias[h], aexp = precise::exp(a[h]);
     \\        float logd = -aexp * (u > 20.f ? u : precise::log(1.f + precise::exp(u)));
     \\        float f = precise::exp(max(limit, logd));
     \\        float4 s[4], key[3];
     \\        float delta[3], res[3], kn[3];
-    \\        if (p[6]) prev = t ? ((device float4*)state)[base - H * V * 32u] : float4(0.f);
+    \\        if (p[6]) prev = t ? ((device float4*)state)[base - step_stride] : float4(0.f);
     \\        s[0] = prev * f;
-    \\        float4 qr = ((device const float4*)q)[j * 32u + lane];
+    \\        float4 qr = ((device const float4*)q)[j * 32ul + lane];
     \\        float qn = 0.08838834764831845f / precise::sqrt(simd_sum(dot(qr, qr)) + 1e-6f);
     \\        for (uint m = 0u; m < R; m++) {
-    \\            uint z = j * R + m;
-    \\            float4 raw = ((device const float4*)k)[z * 32u + lane];
+    \\            size_t z = j * R + m;
+    \\            float4 raw = ((device const float4*)k)[z * 32ul + lane];
     \\            kn[m] = 1.f / precise::sqrt(simd_sum(dot(raw, raw)) + 1e-6f);
     \\            key[m] = raw * kn[m];
     \\            res[m] = v[z * V + l] - simd_sum(dot(key[m], s[m]));
@@ -1716,9 +1725,9 @@ const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\        }
     \\        ds += dy[o] * (qr * qn);
     \\        float4 grad = dy[o] * qn * (prev - qr * qn * 128.f * outv);
-    \\        for (uint i = 0u; i < 4u; i++) atomic_add_f32(dq + j * 128u + lane * 4u + i, grad[i]);
+    \\        for (uint i = 0u; i < 4u; i++) atomic_add_f32(dq + j * 128ul + lane * 4u + i, grad[i]);
     \\        for (uint m = R; m-- > 0u;) {
-    \\            uint z = j * R + m;
+    \\            size_t z = j * R + m;
     \\            float b = sig(beta[z]), dv0 = b * simd_sum(dot(ds, key[m]));
     \\            if (!lane) {
     \\                dv[z * V + l] = dv0;
@@ -1726,7 +1735,7 @@ const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\            }
     \\            float4 g = delta[m] * ds - dv0 * s[m];
     \\            g = kn[m] * (g - key[m] * simd_sum(dot(key[m], g)));
-    \\            for (uint i = 0u; i < 4u; i++) atomic_add_f32(dk + z * 128u + lane * 4u + i, g[i]);
+    \\            for (uint i = 0u; i < 4u; i++) atomic_add_f32(dk + z * 128ul + lane * 4u + i, g[i]);
     \\            ds -= dv0 * key[m];
     \\        }
     \\        float df = simd_sum(dot(ds, s[0]));
@@ -1742,20 +1751,23 @@ const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\                         OUT(8,state), OUT(9,y), IN(10,dy), OUT(11,dq), OUT(12,dk), OUT(13,dv),
     \\                         OUT(14,db), OUT(15,dd), OUT(16,da), OUT(17,di), ID) {
     \\    uint T = p[0], H = p[1], D = p[2], V = p[3], R = p[4], h = id / V, l = id % V;
+    \\    const size_t step_stride = size_t(H) * size_t(V) * size_t(D);
     \\    float limit = as_type<float>(p[5]), ds[128] = {}, s[4][128], key[128], delta[3], res[3], kn[3];
     \\    for (uint step = 0u; step < T; step++) {
-    \\        uint t = p[6] ? (T - 1u - step) : step, j = t * H + h, o = j * V + l;
-    \\        size_t base = size_t(o) * D;
+    \\        uint t = p[6] ? (T - 1u - step) : step;
+    \\        size_t j = size_t(t) * H + h;
+    \\        size_t o = j * V + l;
+    \\        size_t base = o * D;
     \\        float u = decay[j] + bias[h], aexp = precise::exp(a[h]);
     \\        float logd = -aexp * (u > 20.f ? u : precise::log(1.f + precise::exp(u)));
     \\        float f = precise::exp(max(limit, logd)), ss = 0.f;
     \\        for (uint i = 0u; i < D; i++) {
-    \\            s[0][i] = t ? state[base - H * V * D + i] * f : 0.f;
+    \\            s[0][i] = t ? state[base - step_stride + i] * f : 0.f;
     \\            ss += q[j * D + i] * q[j * D + i];
     \\        }
     \\        float qn = (1.f / precise::sqrt(float(D))) / precise::sqrt(ss + 1e-6f);
     \\        for (uint m = 0u; m < R; m++) {
-    \\            uint z = j * R + m; float kk = 0.f, dp = 0.f;
+    \\            size_t z = j * R + m; float kk = 0.f, dp = 0.f;
     \\            for (uint i = 0u; i < D; i++) kk += k[z * D + i] * k[z * D + i];
     \\            kn[m] = 1.f / precise::sqrt(kk + 1e-6f);
     \\            for (uint i = 0u; i < D; i++) { key[i] = k[z * D + i] * kn[m]; dp += key[i] * s[m][i]; }
@@ -1773,7 +1785,7 @@ const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\        if (!p[6]) { y[o] = outv; continue; }
     \\        for (uint i = 0u; i < D; i++) atomic_add_f32(dq + j * D + i, dy[o] * qn * (s[R][i] - q[j * D + i] * qn * float(D) * outv));
     \\        for (uint m = R; m-- > 0u;) {
-    \\            uint z = j * R + m; float ddlt = 0.f, proj = 0.f;
+    \\            size_t z = j * R + m; float ddlt = 0.f, proj = 0.f;
     \\            for (uint i = 0u; i < D; i++) { key[i] = k[z * D + i] * kn[m]; ddlt += ds[i] * key[i]; }
     \\            float b = sig(beta[z]), dv0 = b * ddlt;
     \\            dv[z * V + l] = dv0;
@@ -1807,10 +1819,12 @@ const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\}
     \\// Interleaved RoPE on trailing 2*rd channels.
     \\kernel void m5g_rope(P, IN(1,x), OUT(2,y), IN(3,c), IN(4,s), ID) {
-    \\    uint i = id * p[0], start = i + p[0] - 2u * p[2];
+    \\    uint D = p[0], H = p[1], rd = p[2];
+    \\    if (2u * rd > D) return;
+    \\    ulong i = ulong(id) * D, start = i + (D - 2u * rd);
     \\    for (; i < start; i++) y[i] = x[i];
-    \\    for (uint j = 0u; j < p[2]; j++, i += 2u) {
-    \\        uint k = (id / p[1]) * p[2] + j;
+    \\    for (uint j = 0u; j < rd; j++, i += 2u) {
+    \\        ulong k = ulong(id / H) * rd + j;
     \\        float sn = p[3] ? -s[k] : s[k];
     \\        float a = x[i], b = x[i + 1u];
     \\        y[i] = a * c[k] - b * sn;
@@ -1840,12 +1854,15 @@ const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\
     \\kernel void m5g_attend(P, IN(1,q), IN(2,k), IN(3,v), device const uint* u_idx [[buffer(4)]],
     \\                       OUT(5,y), IN(6,dy), OUT(7,dq), OUT(8,dk), OUT(9,dv), ID) {
-    \\    uint t = id / p[0], D = p[1], n = p[2], o = id * D;
+    \\    uint t = id / p[0], D = p[1], n = p[2], T = p[6];
+    \\    ulong o = ulong(id) * D;
     \\    float scale = as_type<float>(p[3]), peak = -INFINITY, sum = 0.f, mean = 0.f;
     \\    if (!p[4]) { for (uint l = 0u; l < D; l++) y[o + l] = 0.f; }
     \\    else { for (uint l = 0u; l < D; l++) dq[o + l] = 0.f; }
     \\    for (uint j = 0u; j < min(n, t + 1u); j++) {
-    \\        uint b = u_idx[t * n + j] * D;
+    \\        uint idx = u_idx[ulong(t) * n + j];
+    \\        if (idx >= T || idx > t) continue;
+    \\        ulong b = ulong(idx) * D;
     \\        float z = 0.f, dp = 0.f;
     \\        for (uint l = 0u; l < D; l++) {
     \\            z += q[o + l] * k[b + l];
@@ -1858,15 +1875,18 @@ const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\        else for (uint l = 0u; l < D; l++) y[o + l] = y[o + l] * old + w * v[b + l];
     \\        peak = m;
     \\    }
+    \\    float inv_sum = sum > 0.f ? (1.f / sum) : 0.f;
     \\    if (!p[4]) {
-    \\        for (uint l = 0u; l < D; l++) y[o + l] = bf(y[o + l] / sum, p[5]);
+    \\        for (uint l = 0u; l < D; l++) y[o + l] = bf(y[o + l] * inv_sum, p[5]);
     \\        return;
     \\    }
     \\    for (uint j = 0u; j < min(n, t + 1u); j++) {
-    \\        uint b = u_idx[t * n + j] * D;
+    \\        uint idx = u_idx[ulong(t) * n + j];
+    \\        if (idx >= T || idx > t) continue;
+    \\        ulong b = ulong(idx) * D;
     \\        float z = 0.f, dp = 0.f;
     \\        for (uint l = 0u; l < D; l++) { z += q[o + l] * k[b + l]; dp += dy[o + l] * v[b + l]; }
-    \\        float w = precise::exp(z * scale - peak) / sum, g = w * (dp - mean / sum) * scale;
+    \\        float w = precise::exp(z * scale - peak) * inv_sum, g = w * (dp - mean * inv_sum) * scale;
     \\        for (uint l = 0u; l < D; l++) {
     \\            dq[o + l] += g * k[b + l];
     \\            atomic_add_f32(dk + b + l, g * q[o + l]);
@@ -2187,8 +2207,41 @@ pub const GdpGradGpu = struct {
     dt_bias: GpuBuf,
 };
 
-pub fn gdpRecurrenceFwdGpu(stream: *CmdStream, g: GdpGpu, y: GpuBuf, tape: GpuBuf) !void {
+fn validateGdpGpu(g: GdpGpu, tape: GpuBuf, y_or_dy: GpuBuf, grad: ?GdpGradGpu) !void {
     if (g.t == 0 or g.h == 0 or g.dk == 0 or g.dk > 128 or g.dv == 0 or g.rank == 0 or g.rank > 3) return error.InvalidShape;
+    const th = std.math.mul(usize, g.t, g.h) catch return error.InvalidShape;
+    const th_r = std.math.mul(usize, th, g.rank) catch return error.InvalidShape;
+    const q_elems = std.math.mul(usize, th, g.dk) catch return error.InvalidShape;
+    const k_elems = std.math.mul(usize, th_r, g.dk) catch return error.InvalidShape;
+    const v_elems = std.math.mul(usize, th_r, g.dv) catch return error.InvalidShape;
+    const y_elems = std.math.mul(usize, th, g.dv) catch return error.InvalidShape;
+    const tape_elems = std.math.mul(usize, y_elems, g.dk) catch return error.InvalidShape;
+
+    const q_bytes = std.math.mul(usize, q_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    const k_bytes = std.math.mul(usize, k_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    const v_bytes = std.math.mul(usize, v_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    const beta_bytes = std.math.mul(usize, th_r, @sizeOf(f32)) catch return error.InvalidShape;
+    const decay_bytes = std.math.mul(usize, th, @sizeOf(f32)) catch return error.InvalidShape;
+    const h_bytes = std.math.mul(usize, g.h, @sizeOf(f32)) catch return error.InvalidShape;
+    const y_bytes = std.math.mul(usize, y_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    const tape_bytes = std.math.mul(usize, tape_elems, @sizeOf(f32)) catch return error.InvalidShape;
+
+    if (g.q.len_bytes < q_bytes or g.k.len_bytes < k_bytes or g.v.len_bytes < v_bytes or
+        g.beta.len_bytes < beta_bytes or g.decay.len_bytes < decay_bytes or
+        g.a_log.len_bytes < h_bytes or g.dt_bias.len_bytes < h_bytes or
+        y_or_dy.len_bytes < y_bytes or tape.len_bytes < tape_bytes) return error.InvalidShape;
+    if (g.dk == 128) {
+        if (tape.offset % 16 != 0 or g.q.offset % 16 != 0 or g.k.offset % 16 != 0) return error.MisalignedBuffer;
+    }
+    if (grad) |gr| {
+        if (gr.q.len_bytes < q_bytes or gr.k.len_bytes < k_bytes or gr.v.len_bytes < v_bytes or
+            gr.beta.len_bytes < beta_bytes or gr.decay.len_bytes < decay_bytes or
+            gr.a_log.len_bytes < h_bytes or gr.dt_bias.len_bytes < h_bytes) return error.InvalidShape;
+    }
+}
+
+pub fn gdpRecurrenceFwdGpu(stream: *CmdStream, g: GdpGpu, y: GpuBuf, tape: GpuBuf) !void {
+    try validateGdpGpu(g, tape, y, null);
     const params = .{ g.t, g.h, g.dk, g.dv, g.rank, bits(g.lower_bound), 0 };
     const bufs = [_]GpuBuf{ g.q, g.k, g.v, g.beta, g.decay, g.a_log, g.dt_bias, tape, y, y, y, y, y, y, y, y, y };
     if (g.dk == 128) {
@@ -2199,7 +2252,7 @@ pub fn gdpRecurrenceFwdGpu(stream: *CmdStream, g: GdpGpu, y: GpuBuf, tape: GpuBu
 }
 
 pub fn gdpRecurrenceBwdGpu(stream: *CmdStream, g: GdpGpu, tape: GpuBuf, dy: GpuBuf, grad: GdpGradGpu) !void {
-    if (g.t == 0 or g.h == 0 or g.dk == 0 or g.dk > 128 or g.dv == 0 or g.rank == 0 or g.rank > 3) return error.InvalidShape;
+    try validateGdpGpu(g, tape, dy, grad);
     try zeroGpu(stream, grad.q, g.t * g.h * g.dk);
     try zeroGpu(stream, grad.k, g.t * g.h * g.rank * g.dk);
     try zeroGpu(stream, grad.v, g.t * g.h * g.rank * g.dv);
@@ -2249,28 +2302,119 @@ pub const MqaGpu = struct {
     storage: Storage = .fp32,
 };
 
-pub fn dsaSparseMqaFwdGpu(stream: *CmdStream, a: MqaGpu, y: GpuBuf) !void {
+fn validateMqaIndicesBytes(raw: []const u8, t: usize, top_k: usize) !void {
+    for (0..t) |i| {
+        const active = @min(top_k, i + 1);
+        const row_base = i * top_k;
+        for (0..active) |k_i| {
+            const byte_off = (row_base + k_i) * @sizeOf(u32);
+            const idx = std.mem.readInt(u32, raw[byte_off..][0..4], .little);
+            if (idx > i or idx >= t) return error.InvalidSelection;
+        }
+    }
+}
+
+fn validateMqaGpu(a: MqaGpu, y: ?GpuBuf, dy: ?GpuBuf, dq: ?GpuBuf, dk: ?GpuBuf, dv: ?GpuBuf) !bool {
     if (a.t == 0 or a.h == 0 or a.dim == 0 or a.top_k == 0) return error.InvalidShape;
+    const m = std.math.mul(usize, a.t, a.h) catch return error.InvalidShape;
+    const q_elems = std.math.mul(usize, m, a.dim) catch return error.InvalidShape;
+    const kv_elems = std.math.mul(usize, a.t, a.dim) catch return error.InvalidShape;
+    const idx_elems = std.math.mul(usize, a.t, a.top_k) catch return error.InvalidShape;
+    const q_bytes = std.math.mul(usize, q_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    const kv_bytes = std.math.mul(usize, kv_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    const idx_bytes = std.math.mul(usize, idx_elems, @sizeOf(u32)) catch return error.InvalidShape;
+
+    if (a.q.len_bytes < q_bytes or a.k.len_bytes < kv_bytes or a.v.len_bytes < kv_bytes or a.indices.len_bytes < idx_bytes) return error.InvalidShape;
+    if (a.indices.offset % @alignOf(u32) != 0) return error.MisalignedBuffer;
+    if (y) |yb| if (yb.len_bytes < q_bytes) return error.InvalidShape;
+    if (dy) |dyb| {
+        if (dyb.len_bytes < q_bytes or dq.?.len_bytes < q_bytes or dk.?.len_bytes < kv_bytes or dv.?.len_bytes < kv_bytes) return error.InvalidShape;
+    }
+
+    // Validate paired rotary tables and rope_dim <= dim / 2.
+    if ((a.cos != null) != (a.sin != null)) return error.InvalidShape;
+    if (a.rope_dim > a.dim / 2) return error.InvalidShape;
+    if (a.rope_dim > 0 and a.cos == null) return error.InvalidShape;
+    const has_rope = a.rope_dim > 0;
+    if (has_rope) {
+        const rope_elems = std.math.mul(usize, a.t, a.rope_dim) catch return error.InvalidShape;
+        const rope_bytes = std.math.mul(usize, rope_elems, @sizeOf(f32)) catch return error.InvalidShape;
+        if (a.cos.?.len_bytes < rope_bytes or a.sin.?.len_bytes < rope_bytes) return error.InvalidShape;
+    }
+    if (a.storage == .fp8_kv and a.dim % 128 != 0) return error.InvalidShape;
+
+    // Reject out-of-range or non-causal active selections on host-accessible unified buffers.
+    if (a.indices.mtl_buf.raw != null) {
+        try validateMqaIndicesBytes(a.indices.hostBytes(), a.t, a.top_k);
+    }
+    return has_rope;
+}
+
+const PreparedMqaBufs = struct {
+    q: GpuBuf,
+    k: GpuBuf,
+    v: GpuBuf,
+};
+
+fn prepareMqaGpuInputs(stream: *CmdStream, a: MqaGpu, has_rope: bool) !PreparedMqaBufs {
     const m = a.t * a.h;
-    const has_rope = a.cos != null and a.sin != null and a.rope_dim > 0;
+    const q_elems = m * a.dim;
+    const kv_elems = a.t * a.dim;
     var q_buf = a.q;
     var k_buf = a.k;
     var v_buf = a.v;
     if (has_rope) {
-        q_buf = try stream.allocScratch(f32, m * a.dim);
-        k_buf = try stream.allocScratch(f32, a.t * a.dim);
+        q_buf = try stream.allocScratch(f32, q_elems);
+        k_buf = try stream.allocScratch(f32, kv_elems);
         try encodeM51D(stream, "m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
         try encodeM51D(stream, "m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
     }
-    if (a.storage == .fp8_kv) {
-        if (a.dim % 128 != 0) return error.InvalidShape;
-        const k_fp8 = try stream.allocScratch(f32, a.t * a.dim);
-        const v_fp8 = try stream.allocScratch(f32, a.t * a.dim);
-        try encodeM5SimdRows(stream, "m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ k_buf, k_fp8 });
-        try encodeM5SimdRows(stream, "m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ v_buf, v_fp8 });
-        k_buf = k_fp8;
-        v_buf = v_fp8;
+    // Mirror CPU reference storage rounding:
+    // - Q is rounded to BF16 for both non-FP32 modes (.bf16 and .fp8_kv), post-RoPE if active.
+    // - K and V are rounded to BF16 for .bf16 (post-RoPE for K), or FP8-block quantized for .fp8_kv.
+    switch (a.storage) {
+        .fp32 => {},
+        .bf16 => {
+            if (!has_rope) {
+                const q_bf = try stream.allocScratch(f32, q_elems);
+                try copyGpu(stream, q_buf, q_bf, q_elems);
+                q_buf = q_bf;
+                const k_bf = try stream.allocScratch(f32, kv_elems);
+                try copyGpu(stream, k_buf, k_bf, kv_elems);
+                k_buf = k_bf;
+            }
+            try roundBf16Gpu(stream, q_buf, q_elems);
+            try roundBf16Gpu(stream, k_buf, kv_elems);
+            const v_bf = try stream.allocScratch(f32, kv_elems);
+            try copyGpu(stream, v_buf, v_bf, kv_elems);
+            try roundBf16Gpu(stream, v_bf, kv_elems);
+            v_buf = v_bf;
+        },
+        .fp8_kv => {
+            if (!has_rope) {
+                const q_bf = try stream.allocScratch(f32, q_elems);
+                try copyGpu(stream, q_buf, q_bf, q_elems);
+                q_buf = q_bf;
+            }
+            try roundBf16Gpu(stream, q_buf, q_elems);
+            const k_fp8 = try stream.allocScratch(f32, kv_elems);
+            const v_fp8 = try stream.allocScratch(f32, kv_elems);
+            try encodeM5SimdRows(stream, "m5g_fp8_blocks", kv_elems / 128, .{0}, &.{ k_buf, k_fp8 });
+            try encodeM5SimdRows(stream, "m5g_fp8_blocks", kv_elems / 128, .{0}, &.{ v_buf, v_fp8 });
+            k_buf = k_fp8;
+            v_buf = v_fp8;
+        },
     }
+    return .{ .q = q_buf, .k = k_buf, .v = v_buf };
+}
+
+pub fn dsaSparseMqaFwdGpu(stream: *CmdStream, a: MqaGpu, y: GpuBuf) !void {
+    const has_rope = try validateMqaGpu(a, y, null, null, null, null);
+    const m = a.t * a.h;
+    const prep = try prepareMqaGpuInputs(stream, a, has_rope);
+    const q_buf = prep.q;
+    const k_buf = prep.k;
+    const v_buf = prep.v;
     const scale = 1.0 / @sqrt(fl(a.dim));
     if (!has_rope and a.t <= 4 * a.top_k) {
         const q_chunk = @max(@as(usize, 1), @min(a.t, (32 << 20) / @max(a.h * a.t, 1)));
@@ -2295,33 +2439,18 @@ pub fn dsaSparseMqaFwdGpu(stream: *CmdStream, a: MqaGpu, y: GpuBuf) !void {
         stream,
         "m5g_attend",
         m,
-        .{ a.h, a.dim, a.top_k, bits(scale), 0, @intFromBool(a.storage != .fp32) },
+        .{ a.h, a.dim, a.top_k, bits(scale), 0, @intFromBool(a.storage != .fp32), a.t },
         &.{ q_buf, k_buf, v_buf, a.indices, y, y, y, y, y },
     );
 }
 
 pub fn dsaSparseMqaBwdGpu(stream: *CmdStream, a: MqaGpu, dy: GpuBuf, dq: GpuBuf, dk: GpuBuf, dv: GpuBuf) !void {
-    if (a.t == 0 or a.h == 0 or a.dim == 0 or a.top_k == 0) return error.InvalidShape;
+    const has_rope = try validateMqaGpu(a, null, dy, dq, dk, dv);
     const m = a.t * a.h;
-    const has_rope = a.cos != null and a.sin != null and a.rope_dim > 0;
-    var q_buf = a.q;
-    var k_buf = a.k;
-    var v_buf = a.v;
-    if (has_rope) {
-        q_buf = try stream.allocScratch(f32, m * a.dim);
-        k_buf = try stream.allocScratch(f32, a.t * a.dim);
-        try encodeM51D(stream, "m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
-        try encodeM51D(stream, "m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
-    }
-    if (a.storage == .fp8_kv) {
-        if (a.dim % 128 != 0) return error.InvalidShape;
-        const k_fp8 = try stream.allocScratch(f32, a.t * a.dim);
-        const v_fp8 = try stream.allocScratch(f32, a.t * a.dim);
-        try encodeM5SimdRows(stream, "m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ k_buf, k_fp8 });
-        try encodeM5SimdRows(stream, "m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ v_buf, v_fp8 });
-        k_buf = k_fp8;
-        v_buf = v_fp8;
-    }
+    const prep = try prepareMqaGpuInputs(stream, a, has_rope);
+    const q_buf = prep.q;
+    const k_buf = prep.k;
+    const v_buf = prep.v;
     const scale = 1.0 / @sqrt(fl(a.dim));
     if (!has_rope and a.t <= 4 * a.top_k) {
         const q_chunk = @max(@as(usize, 1), @min(a.t, (32 << 20) / @max(a.h * a.t, 1)));
@@ -2356,7 +2485,7 @@ pub fn dsaSparseMqaBwdGpu(stream: *CmdStream, a: MqaGpu, dy: GpuBuf, dq: GpuBuf,
         stream,
         "m5g_attend",
         m,
-        .{ a.h, a.dim, a.top_k, bits(scale), 1, @intFromBool(a.storage != .fp32) },
+        .{ a.h, a.dim, a.top_k, bits(scale), 1, @intFromBool(a.storage != .fp32), a.t },
         &.{ q_buf, k_buf, v_buf, a.indices, dy, dy, dq, dk, dv },
     );
     if (has_rope) {
@@ -3406,4 +3535,188 @@ test "tune_host: M5 router zero-weight NaN guard and Q-chunked DSA source checks
     try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "simdgroup_barrier(mem_flags::mem_device);") != null);
     try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "w_sum > 0.f && isfinite(w_sum)") != null);
     try std.testing.expect(std.mem.indexOf(u8, batch_source, "min(p[2]+id+1,p[1])") != null);
+    // Bounds guards in sparse/mask/rope MSL kernels and 64-bit tape indexing in GDP SIMD.
+    try std.testing.expect(std.mem.indexOf(u8, batch_source, "if(idx>=T||idx>p[2]+id) continue;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "if (2u * rd > D) return;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "if (idx >= T || idx > t) continue;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "size_t base = o * 32ul + lane;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "const size_t step_stride = size_t(H) * size_t(V) * 32ul;") != null);
+}
+
+test "tune_host: M5 GPU MQA geometry/selection validation and GDP tape capacity validation (CPU-only)" {
+    const fake_mtl: mc.metal.Buffer = .{ .raw = null, .gpu_addr = 0x3000 };
+    var dummy_stream: CmdStream = undefined;
+
+    // 1. MQA GPU geometry validation (fwd + bwd)
+    const t: usize = 4;
+    const h: usize = 2;
+    const dim: usize = 128;
+    const top_k: usize = 2;
+    const q_buf = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, t * h * dim * @sizeOf(f32));
+    const kv_buf = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, t * dim * @sizeOf(f32));
+    const idx_buf = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, t * top_k * @sizeOf(u32));
+    const rope_ok = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, t * 32 * @sizeOf(f32));
+    const rope_short = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, t * 32 * @sizeOf(f32) - 4);
+    const base_mqa = MqaGpu{ .q = q_buf, .k = kv_buf, .v = kv_buf, .indices = idx_buf, .t = t, .h = h, .dim = dim, .top_k = top_k };
+
+    // rope_dim > dim / 2 must error cleanly (never underflow start).
+    var bad_rope_dim = base_mqa;
+    bad_rope_dim.rope_dim = dim / 2 + 1;
+    bad_rope_dim.cos = rope_ok;
+    bad_rope_dim.sin = rope_ok;
+    try expectError(error.InvalidShape, dsaSparseMqaFwdGpu(&dummy_stream, bad_rope_dim, q_buf));
+    try expectError(error.InvalidShape, dsaSparseMqaBwdGpu(&dummy_stream, bad_rope_dim, q_buf, q_buf, kv_buf, kv_buf));
+
+    // Unpaired cos/sin or rope_dim > 0 without tables or undersized tables must error.
+    var unpaired_rope = base_mqa;
+    unpaired_rope.cos = rope_ok;
+    try expectError(error.InvalidShape, dsaSparseMqaFwdGpu(&dummy_stream, unpaired_rope, q_buf));
+    var missing_tables = base_mqa;
+    missing_tables.rope_dim = 32;
+    try expectError(error.InvalidShape, dsaSparseMqaFwdGpu(&dummy_stream, missing_tables, q_buf));
+    var short_tables = base_mqa;
+    short_tables.rope_dim = 32;
+    short_tables.cos = rope_short;
+    short_tables.sin = rope_ok;
+    try expectError(error.InvalidShape, dsaSparseMqaBwdGpu(&dummy_stream, short_tables, q_buf, q_buf, kv_buf, kv_buf));
+
+    // Undersized output / checked-mul overflow must error.
+    const short_q = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, t * h * dim * @sizeOf(f32) - 4);
+    try expectError(error.InvalidShape, dsaSparseMqaFwdGpu(&dummy_stream, base_mqa, short_q));
+    try expectError(error.InvalidShape, dsaSparseMqaBwdGpu(&dummy_stream, base_mqa, q_buf, short_q, kv_buf, kv_buf));
+    var ovf_mqa = base_mqa;
+    ovf_mqa.t = std.math.maxInt(usize);
+    try expectError(error.InvalidShape, dsaSparseMqaFwdGpu(&dummy_stream, ovf_mqa, q_buf));
+
+    // Out-of-range and non-causal active selection indices must be rejected cleanly.
+    const valid_ids = [_]u32{ 0, 99, 0, 1, 0, 2, 1, 3 }; // row 0 only has 1 active slot (idx 99 is inactive)
+    try validateMqaIndicesBytes(std.mem.sliceAsBytes(&valid_ids), t, top_k);
+    const oob_ids = [_]u32{ 0, 0, 0, 4, 0, 1, 0, 1 }; // row 1 active slot has idx=4 >= t
+    try expectError(error.InvalidSelection, validateMqaIndicesBytes(std.mem.sliceAsBytes(&oob_ids), t, top_k));
+    const noncausal_ids = [_]u32{ 1, 0, 0, 1, 0, 1, 0, 1 }; // row 0 active slot has idx=1 > 0
+    try expectError(error.InvalidSelection, validateMqaIndicesBytes(std.mem.sliceAsBytes(&noncausal_ids), t, top_k));
+
+    // 2. GDP GPU tape capacity & alignment validation (fwd + bwd)
+    const gt: usize = 4;
+    const gh: usize = 2;
+    const gdk: usize = 128;
+    const gdv: usize = 4;
+    const gr: usize = 2;
+    const g_q = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gt * gh * gdk * @sizeOf(f32));
+    const g_k = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gt * gh * gr * gdk * @sizeOf(f32));
+    const g_v = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gt * gh * gr * gdv * @sizeOf(f32));
+    const g_b = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gt * gh * gr * @sizeOf(f32));
+    const g_d = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gt * gh * @sizeOf(f32));
+    const g_h = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gh * @sizeOf(f32));
+    const g_y = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gt * gh * gdv * @sizeOf(f32));
+    const tape_ok = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gt * gh * gdv * gdk * @sizeOf(f32));
+    const tape_short = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, gt * gh * gdv * gdk * @sizeOf(f32) - 4);
+    const tape_mis = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 4 }, gt * gh * gdv * gdk * @sizeOf(f32));
+    const gdp = GdpGpu{ .q = g_q, .k = g_k, .v = g_v, .beta = g_b, .decay = g_d, .a_log = g_h, .dt_bias = g_h, .t = gt, .h = gh, .dk = gdk, .dv = gdv, .rank = gr };
+    const gdp_grad = GdpGradGpu{ .q = g_q, .k = g_k, .v = g_v, .beta = g_b, .decay = g_d, .a_log = g_h, .dt_bias = g_h };
+
+    try expectError(error.InvalidShape, gdpRecurrenceFwdGpu(&dummy_stream, gdp, g_y, tape_short));
+    try expectError(error.InvalidShape, gdpRecurrenceBwdGpu(&dummy_stream, gdp, tape_short, g_y, gdp_grad));
+    try expectError(error.MisalignedBuffer, gdpRecurrenceFwdGpu(&dummy_stream, gdp, g_y, tape_mis));
+    try expectError(error.MisalignedBuffer, gdpRecurrenceBwdGpu(&dummy_stream, gdp, tape_mis, g_y, gdp_grad));
+    var gdp_ovf = gdp;
+    gdp_ovf.t = std.math.maxInt(usize);
+    try expectError(error.InvalidShape, gdpRecurrenceFwdGpu(&dummy_stream, gdp_ovf, g_y, tape_ok));
+}
+
+test "tune_gpu: tune_m5_ops DSA MQA storage modes (.fp32, .bf16, .fp8_kv) and RoPE parity" {
+    try mc.requireGpu();
+    var ctx = try mc.Ctx.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = GpuArena.init(&ctx, 8 << 20);
+    defer arena.deinit();
+    var stream = CmdStream.init(&ctx, 8 << 20);
+    defer stream.deinit();
+
+    var rng = std.Random.DefaultPrng.init(2026);
+    const at: usize = 6;
+    const ah: usize = 2;
+    const ad: usize = 128;
+    const atopk: usize = 4;
+    const rope_dim: usize = 32;
+    var aq: [at * ah * ad]f32 = undefined;
+    var ak: [at * ad]f32 = undefined;
+    var av: [at * ad]f32 = undefined;
+    var ady: [at * ah * ad]f32 = undefined;
+    var acos: [at * rope_dim]f32 = undefined;
+    var asin: [at * rope_dim]f32 = undefined;
+    var aids: [at * atopk]u32 = undefined;
+    for (&aq, &ady) |*q, *dy| {
+        q.* = rng.random().float(f32) - 0.5;
+        dy.* = rng.random().float(f32) - 0.5;
+    }
+    for (&ak, &av) |*k, *v| {
+        k.* = rng.random().float(f32) - 0.5;
+        v.* = rng.random().float(f32) - 0.5;
+    }
+    for (0..at) |i| {
+        for (0..rope_dim) |j| {
+            const ang = @as(f32, @floatFromInt(i + 1)) * 0.1 * @as(f32, @floatFromInt(j + 1));
+            acos[i * rope_dim + j] = @cos(ang);
+            asin[i * rope_dim + j] = @sin(ang);
+        }
+        for (0..atopk) |j| aids[i * atopk + j] = @intCast(@min(j, i));
+    }
+
+    const g_q = try arena.upload(&aq);
+    const g_k = try arena.upload(&ak);
+    const g_v = try arena.upload(&av);
+    const g_dy = try arena.upload(&ady);
+    const g_ids = try arena.upload(&aids);
+    const g_cos = try arena.upload(&acos);
+    const g_sin = try arena.upload(&asin);
+    const g_y = try arena.alloc(f32, aq.len);
+    const g_dq = try arena.alloc(f32, aq.len);
+    const g_dk = try arena.alloc(f32, ak.len);
+    const g_dv = try arena.alloc(f32, av.len);
+
+    for ([_]Storage{ .fp32, .bf16, .fp8_kv }) |storage| {
+        for ([_]bool{ false, true }) |use_rope| {
+            var y_ref: [aq.len]f32 = undefined;
+            var dq_ref: [aq.len]f32 = undefined;
+            var dk_ref: [ak.len]f32 = undefined;
+            var dv_ref: [av.len]f32 = undefined;
+            const mqa_cpu = Mqa{
+                .q = &aq,
+                .k = &ak,
+                .v = &av,
+                .dim = ad,
+                .indices = &aids,
+                .top_k = atopk,
+                .cos = if (use_rope) &acos else &.{},
+                .sin = if (use_rope) &asin else &.{},
+                .storage = storage,
+            };
+            try cpu.dsaSparseMqaFwd(mqa_cpu, &y_ref);
+            try cpu.dsaSparseMqaBwd(mqa_cpu, &ady, &dq_ref, &dk_ref, &dv_ref);
+
+            const mqa_gpu = MqaGpu{
+                .q = g_q,
+                .k = g_k,
+                .v = g_v,
+                .indices = g_ids,
+                .cos = if (use_rope) g_cos else null,
+                .sin = if (use_rope) g_sin else null,
+                .t = at,
+                .h = ah,
+                .dim = ad,
+                .top_k = atopk,
+                .rope_dim = if (use_rope) rope_dim else 0,
+                .storage = storage,
+            };
+            try dsaSparseMqaFwdGpu(&stream, mqa_gpu, g_y);
+            try dsaSparseMqaBwdGpu(&stream, mqa_gpu, g_dy, g_dq, g_dk, g_dv);
+            try stream.sync();
+
+            try std.testing.expect(relErr(&y_ref, g_y.hostSlice(f32)) < 1e-4);
+            try std.testing.expect(relErr(&dq_ref, g_dq.hostSlice(f32)) < 1e-4);
+            try std.testing.expect(relErr(&dk_ref, g_dk.hostSlice(f32)) < 1e-4);
+            try std.testing.expect(relErr(&dv_ref, g_dv.hostSlice(f32)) < 1e-4);
+        }
+    }
 }
