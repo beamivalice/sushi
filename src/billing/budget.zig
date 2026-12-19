@@ -725,7 +725,7 @@ fn limitsDefaultForPlan(
         .gb32, .gb36, .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
     };
     const ceiling_cap = limits.ceiling -| limits.margin;
-    const wire_cap = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin else std.math.maxInt(u64);
+    const wire_cap = limits.wireCap();
     const hard_cap = @min(ceiling_cap, wire_cap);
     const bound_name = if (wanted == 0) "" else if (wire_cap < ceiling_cap) limits.user_wire_name else limits.ceiling_name;
 
@@ -820,7 +820,7 @@ fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: bills_m
         .gb32, .gb36, .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
     };
     const by_ceiling = limits.ceiling -| limits.margin -| beside;
-    const by_wire = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin -| beside else std.math.maxInt(u64);
+    const by_wire = limits.wireCap() -| beside;
     const room = @min(by_ceiling, by_wire);
     if (wanted > 0 and wanted <= room)
         return .{

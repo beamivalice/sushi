@@ -436,6 +436,13 @@ pub const BudgetLimits = struct {
     free: ?u64 = null,
     /// What a step-down by `free` is said to fit (`RamDefault.bound_by`).
     free_name: []const u8 = "free RAM",
+
+    /// The user-wire cap a default budget holds, less its margin. A declared GPU limit above the user-wire sysctls
+    /// outranks them: Metal keeps pages past that cap resident, only unwired.
+    pub fn wireCap(self: BudgetLimits) u64 {
+        if (self.user_wire == 0) return std.math.maxInt(u64);
+        return @max(self.user_wire, self.wired_limit) -| self.user_wire_margin;
+    }
 };
 
 /// The limits a default `--ssd-budget-gb` must fit: the residency limit (the declared wired limit, else Metal's working

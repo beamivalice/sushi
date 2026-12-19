@@ -536,14 +536,31 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
     try t.expect(stepped.bytes < 108 * GiB);
     try t.expectEqual(108 * GiB, stepped.wanted_bytes);
     try t.expectEqualStrings("the GPU working set", stepped.bound_by);
-    // The user-wire cap binds when it is the lower one, and holds what stands beside the weights as the ceiling does.
-    const wired = bills_machine.BudgetLimits{ .wired_limit = 125_000 << 20, .ceiling = 125 * GB, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 100 * GB, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
+    // With no GPU limit declared the user-wire cap binds when it is the lower one, and holds what stands beside the weights as the ceiling does.
+    const wired = bills_machine.BudgetLimits{ .ceiling = 125 * GB, .ceiling_name = "the GPU working set", .margin = GiB, .user_wire = 100 * GB, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
     const by_wire = ramDefaultBudget(.gb128, 0, beside, wired, tp0.needPlanner());
     try t.expect(beside > 0);
     try t.expectEqual((100 * GB - GiB - beside) / GiB * GiB, by_wire.bytes);
     try t.expectEqualStrings("vm.global_user_wire_limit", by_wire.bound_by);
     // The step-down never lands on a budget the wired-limit preflight refuses.
     try t.expect(by_wire.bytes + beside + GiB <= 125 * GB);
+}
+
+test "a declared GPU limit above the user-wire sysctls keeps a 36 GB Mac's pack resident" {
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const tp0: TestPreflight = .{};
+    const need: u64 = 27 * GiB;
+    const beside: u64 = 1_400_000_000;
+    const declared = bills_machine.BudgetLimits{ .wired_limit = 34_000 << 20, .ceiling = 33_247 << 20, .ceiling_name = "iogpu.wired_limit_mb", .margin = 0, .user_wire = 30_537_217_474, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
+    const d = ramDefaultBudget(.gb36, need, beside, declared, tp0.needPlanner());
+    try t.expect(d.resident);
+    try t.expectEqual(need, d.bytes);
+    var undeclared = declared;
+    undeclared.wired_limit = 0;
+    const s = ramDefaultBudget(.gb36, need, beside, undeclared, tp0.needPlanner());
+    try t.expect(!s.resident);
+    try t.expectEqualStrings("vm.global_user_wire_limit", s.bound_by);
 }
 
 test "192, 256 and 512 GB Macs load the shipped pack fully resident, a pack too big for the limits streams instead" {
