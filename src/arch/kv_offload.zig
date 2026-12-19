@@ -862,6 +862,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
             rt.q.head = 0;
             rt.q.tail = 0;
             rt.q.len = 0;
+            rt.listener.abort();
             while (rt.q.worker_busy.load(.acquire)) {
                 rt.q.cv.waitTimeout(io_, &rt.q.mu, .{ .duration = .{
                     .raw = .fromNanoseconds(50 * std.time.ns_per_ms),
@@ -937,7 +938,12 @@ pub fn OffloadEngine(comptime Rt: type) type {
             const ls = layerState(rt, req_slot, ord);
             for (ls.tails.frames[0..ls.tails.len]) |f| rt.manager.releaseTail(f.slab);
             ls.tails = .{};
-            if (truncate_mgr) _ = try rt.manager.truncateLayer(req_slot, ord, 0);
+            var trunc_err: ?kv_offload_mod.Error = null;
+            if (truncate_mgr) {
+                _ = rt.manager.truncateLayer(req_slot, ord, 0) catch |e| {
+                    trunc_err = e;
+                };
+            }
             const all_lut: [*]i32 = @ptrCast(@alignCast(rt.slabs.page_lut_ext.ptr));
             @memset(all_lut[lutBase(rt, req_slot, ord)..][0..rt.max_pages], -1);
             ls.used_rows = 0;
@@ -945,6 +951,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
             ls.max_sealed_page = 0;
             ls.active = active_after;
             ls.prev_pages_len = 0;
+            if (trunc_err) |e| return e;
         }
 
         pub fn freeSlot(rt: *Rt, req_slot: u8) void {
@@ -1629,6 +1636,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     rt.manager.sealTail(slab);
                     ls.max_sealed_page = @max(ls.max_sealed_page, page + 1);
                 }
+                ls.used_rows = row0 + rows_here;
             }
             ls.used_rows = n_rows;
             ls.prev_pages_len = 0;
@@ -1657,8 +1665,9 @@ pub fn OffloadEngine(comptime Rt: type) type {
             if (reqs.len == 0) return;
             if (manager.engine.preadBatch(reqs, .p0) != .ok) return error.IoFailed;
             if (manager.st.verify_reads) {
-                for (reqs, req_crcs) |req, want_crc| {
-                    if (kv_offload_mod.store.crc32c(req.dst) != want_crc) return error.BadChecksum;
+                // `preadBatch` sorts `reqs` in place by (fd, offset); `req.tag` preserves the CRC index.
+                for (reqs) |req| {
+                    if (kv_offload_mod.store.crc32c(req.dst) != req_crcs[req.tag]) return error.BadChecksum;
                 }
             }
         }
@@ -1811,7 +1820,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                         if (pg + rt.keep_unsealed_tails >= np) {
                             try ls.tails.append(.{ .page_id = pg, .slab = slab, .mode = .pinned_direct });
                         }
-                        reqs[n_req] = .{ .fd = loc.fd, .offset = loc.offset, .dst = rt.manager.pool.slabBytes(slab) };
+                        reqs[n_req] = .{ .fd = loc.fd, .offset = loc.offset, .dst = rt.manager.pool.slabBytes(slab), .tag = @intCast(n_req) };
                         req_crcs[n_req] = loc.crc;
                         n_req += 1;
                         if (n_req == read_batch_cap) {
@@ -2030,4 +2039,146 @@ test "arch/kv_offload: shared TailTracker, DedupTable, DeferredSealQueue, JobQue
     try testing.expectEqual(@as(u64, 65), tr.seq[1].load(.acquire));
     try testing.expectEqual(@as(u64, 123456), tr.ts[1].load(.monotonic));
     try testing.expectEqual(@as(i32, 3), tr.layer[1].load(.monotonic));
+}
+
+test "arch/kv_offload: flushKvpReadBatch tracks CRC by req.tag across in-place preadBatch sort and clearLayerState wipes LUT on truncateLayer error" {
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const a = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+
+    const page_bytes: u32 = 4096;
+    const geom: types.PageGeometry = .{
+        .page_bytes = page_bytes,
+        .page_tokens = 16,
+        .offloaded_layers = 1,
+        .pinned_tail_slabs_per_layer = 2,
+        .max_unique_pages_per_window = 4,
+        .max_pinned_windows = 1,
+    };
+    const mgr = try kv_offload_mod.Manager.create(a, .{
+        .geometry = geom,
+        .n_slabs = 16,
+        .max_slots = 1,
+        .max_pages = 8,
+        .dir = dir,
+        .lru_headroom_slabs = 2,
+        .verify_reads = true,
+    });
+    defer mgr.destroy();
+
+    const FakeLut = struct { ptr: [*]u8 };
+    const FakeSlabs = struct { page_lut_ext: *FakeLut };
+    const FakeRt = struct {
+        pub const Job = struct { seq: u64 = 0, drain_only: bool = false, is_prefill: bool = false, req_slot: u8 = 0, layer_ord: u8 = 0, page_count: u32 = 0 };
+        pub const engine_cfg: EngineConfig = .{
+            .max_slots_cap = 1,
+            .max_layers_cap = 1,
+            .tail_overflow_err = error.TestTailOverflow,
+            .worker_err = error.TestWorkerError,
+        };
+        manager: *kv_offload_mod.Manager,
+        slabs: FakeSlabs,
+        layers: []LayerState(error.TestTailOverflow),
+        n_layers: u32 = 1,
+        max_pages: u32 = 8,
+        pub fn rowsPerSlab(_: *const @This(), _: u8) usize {
+            return 16;
+        }
+    };
+    const Engine = OffloadEngine(FakeRt);
+
+    // 1. Out-of-order file offsets in a sealed .kvp entry: preadBatch sorts `reqs` in place,
+    //    so CRC verification must index `req_crcs[req.tag]` rather than positional order.
+    {
+        var snap_store = try kv_offload_mod.store.Store.openAtDir(a, dir, .{
+            .page_bytes = page_bytes,
+            .layers = 1,
+            .max_pages = 2,
+            .gov = mgr.gov,
+            .verify_reads = true,
+        });
+        defer snap_store.close();
+        const delta = try snap_store.createDelta(std.math.maxInt(u8), 1, null, 0);
+        var p0: [page_bytes]u8 = @splat(0x11);
+        var p1: [page_bytes]u8 = @splat(0x22);
+        var crcs: [2]u32 = undefined;
+        // Write logical page 1 FIRST (lower file offset), then logical page 0 (higher file offset).
+        const wres = try delta.appendPages(&.{ &p1, &p0 }, &crcs, true);
+        try testing.expectEqual(@as(usize, 2), wres.written);
+        delta.commit(0, 1, wres.first_file_idx, crcs[0]);
+        delta.commit(0, 0, wres.first_file_idx + 1, crcs[1]);
+        _ = try delta.seal(42);
+        delta.destroy();
+
+        const base = try kv_offload_mod.store.Store.openBaseAtDir(a, dir, 42);
+        defer base.close();
+        const loc0 = base.locate(0, 0).?;
+        const loc1 = base.locate(0, 1).?;
+        try testing.expect(loc0.offset > loc1.offset);
+
+        var out0: [page_bytes]u8 = undefined;
+        var out1: [page_bytes]u8 = undefined;
+        var reqs = [_]kv_offload_mod.io_engine.ReadReq{
+            .{ .fd = loc0.fd, .offset = loc0.offset, .dst = &out0, .tag = 0 },
+            .{ .fd = loc1.fd, .offset = loc1.offset, .dst = &out1, .tag = 1 },
+        };
+        const want_crcs = [_]u32{ loc0.crc, loc1.crc };
+        try Engine.flushKvpReadBatch(mgr, &reqs, &want_crcs);
+        try testing.expectEqualSlices(u8, &p0, &out0);
+        try testing.expectEqualSlices(u8, &p1, &out1);
+
+        // Tampered CRC for logical page 0 must still be caught after sort.
+        var bad_crcs = [_]u32{ loc0.crc ^ 1, loc1.crc };
+        var reqs_bad = [_]kv_offload_mod.io_engine.ReadReq{
+            .{ .fd = loc0.fd, .offset = loc0.offset, .dst = &out0, .tag = 0 },
+            .{ .fd = loc1.fd, .offset = loc1.offset, .dst = &out1, .tag = 1 },
+        };
+        try expectError(error.BadChecksum, Engine.flushKvpReadBatch(mgr, &reqs_bad, &bad_crcs));
+    }
+
+    // 2. clearLayerState wipes page_lut and LayerState even if manager.truncateLayer errors.
+    {
+        try mgr.beginRequest(0, 1, null);
+        const s0 = try mgr.allocTail(0, 0, 0);
+        const s1 = try mgr.allocTail(0, 0, 1);
+
+        var lut_backing: [8]i32 = @splat(-1);
+        lut_backing[0] = @intCast(s0);
+        lut_backing[1] = @intCast(s1);
+        lut_backing[5] = 77;
+        var fake_lut: FakeLut = .{ .ptr = @ptrCast(&lut_backing) };
+        const layers = try Engine.initLayers(a, 1, 4);
+        defer Engine.deinitLayers(a, layers);
+        layers[0].used_rows = 24;
+        layers[0].direct_unsealed_hi = 2;
+        layers[0].max_sealed_page = 1;
+        layers[0].active = true;
+        layers[0].prev_pages_len = 2;
+        try layers[0].tails.append(.{ .page_id = 1, .slab = s1, .mode = .pinned_direct });
+
+        // Mark slot closing so manager.truncateLayer returns error.SlotInactive while tail slabs stay valid.
+        const free_before = mgr.stats().free_slabs;
+        mgr.slots[0].closing = true;
+        var rt: FakeRt = .{
+            .manager = mgr,
+            .slabs = .{ .page_lut_ext = &fake_lut },
+            .layers = layers,
+        };
+        try expectError(error.SlotInactive, Engine.clearLayerState(&rt, 0, 0, true, true));
+        mgr.slots[0].closing = false;
+        _ = try mgr.endRequest(0, null);
+        try testing.expectEqual(free_before + 2, mgr.stats().free_slabs);
+        for (lut_backing) |v| try testing.expectEqual(@as(i32, -1), v);
+        try testing.expectEqual(@as(usize, 0), layers[0].used_rows);
+        try testing.expectEqual(@as(u32, 0), layers[0].direct_unsealed_hi);
+        try testing.expectEqual(@as(u32, 0), layers[0].max_sealed_page);
+        try testing.expectEqual(@as(u32, 0), layers[0].prev_pages_len);
+        try testing.expectEqual(@as(u8, 0), layers[0].tails.len);
+        try testing.expect(layers[0].active);
+    }
 }

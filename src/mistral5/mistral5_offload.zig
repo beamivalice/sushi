@@ -558,6 +558,7 @@ pub const Runtime = struct {
             const slab = slab_opt.?;
             const bytes = self.manager.pool.slabBytes(slab);
             if (is_new) {
+                errdefer self.manager.releaseTail(slab);
                 @memset(bytes, 0);
                 if (self.direct_lut_enabled) {
                     if (@as(usize, ls.tails.len) >= max_tail_frames) {
@@ -580,6 +581,7 @@ pub const Runtime = struct {
             } else {
                 @memset(bytes[lo * row_bytes .. hi * row_bytes], 0);
             }
+            ls.used_rows = @max(ls.used_rows, @min(end, row0 + rps));
         }
         ls.used_rows = @max(ls.used_rows, end);
     }
@@ -999,6 +1001,7 @@ pub const Runtime = struct {
             .is_verify = is_verify,
         };
         var out: ResolveOut = .{ .win_idx = win_idx };
+        errdefer api.free(out.phys);
 
         if (kind != .dense_lut) {
             const picks = picks_opt orelse return error.MissingIndices;
@@ -1006,7 +1009,6 @@ pub const Runtime = struct {
             const staged = try self.slabs.stageTopkAndWrapPhys(kind == .prefill_phys, win_idx, &shape, picks);
             job.topk_ptr = staged.topk_ptr;
             out.phys = staged.phys;
-            errdefer api.free(out.phys);
         }
 
         const seq = self.next_seq + 1;
