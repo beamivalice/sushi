@@ -30,6 +30,7 @@ pub const Options = struct {
     metallib: ?[]const u8 = null,
     default_metallib: ?[]const u8 = null,
     self_test: bool = false,
+    no_test_cache: bool = false,
     help: bool = false,
 };
 
@@ -59,6 +60,8 @@ pub fn parseArgs(args: []const []const u8) ParseOutcome {
             opts.list = true;
         } else if (std.mem.eql(u8, arg, "--self-test")) {
             opts.self_test = true;
+        } else if (std.mem.eql(u8, arg, "--no-test-cache")) {
+            opts.no_test_cache = true;
         } else if (std.mem.startsWith(u8, arg, "--arch=")) {
             const val = arg["--arch=".len..];
             opts.arch = ArchFilter.parse(val) orelse return .{ .err = .{ .code = error.InvalidArch, .arg = val } };
@@ -114,11 +117,13 @@ pub fn usageText() []const u8 {
         \\  --metallib=<path>                 Explicit path to sushi.metallib (overrides SUSHI_METALLIB)
         \\  --list                            List all registered suites and tests without touching the GPU
         \\  --self-test                       Verify canary OOB guard catches intentional 1-byte OOB writes
+        \\  --no-test-cache                   Bypass .zig-cache/test-results/ memoization (read and write)
         \\  --help, -h                        Show this help
         \\
         \\Environment:
         \\  SUSHI_METALLIB                    Path to sushi.metallib (overridden by --metallib)
         \\  SUSHI_LITEGPU_LOCK                POSIX flock path (default: /tmp/sushi_litegpu.lock; 'none' disables)
+        \\  SUSHI_TEST_CACHE                  Set to 0 or false to bypass memoization
         \\
     ;
 }
@@ -126,7 +131,7 @@ pub fn usageText() []const u8 {
 test "litegpu CLI parses arch, filter, list, metallib, self-test and rejects invalid args" {
     const t = std.testing;
 
-    const r1 = parseArgs(&.{ "--arch=shared", "--filter=rows_nax", "--metallib=/tmp/x.metallib", "--list", "--self-test" });
+    const r1 = parseArgs(&.{ "--arch=shared", "--filter=rows_nax", "--metallib=/tmp/x.metallib", "--list", "--self-test", "--no-test-cache" });
     switch (r1) {
         .ok => |o| {
             try t.expectEqual(ArchFilter.shared, o.arch);
@@ -134,6 +139,7 @@ test "litegpu CLI parses arch, filter, list, metallib, self-test and rejects inv
             try t.expectEqualStrings("/tmp/x.metallib", o.metallib.?);
             try t.expect(o.list);
             try t.expect(o.self_test);
+            try t.expect(o.no_test_cache);
         },
         .err => return error.TestUnexpectedResult,
     }

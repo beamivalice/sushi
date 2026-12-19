@@ -10,6 +10,7 @@ const metal = @import("../metal.zig");
 const cli = @import("cli.zig");
 const canary = @import("canary.zig");
 const harness = @import("harness.zig");
+const memo = @import("memo.zig");
 const registry = @import("registry.zig");
 
 const SuiteTally = struct {
@@ -58,6 +59,27 @@ pub fn main(init: std.process.Init) !void {
         }
         harness.printStdout("# {d} test(s) selected (arch={s})\n", .{ count, @tagName(opts.arch) });
         return;
+    }
+
+    // Fail-closed local memo check before acquiring the GPU lock or initializing Metal.
+    const memo_state = memo.Memo.init(init.io, init.gpa, init.minimal.environ, .{
+        .arch = @tagName(opts.arch),
+        .filter = opts.filter,
+        .metallib_override = opts.metallib,
+        .default_metallib = opts.default_metallib,
+        .no_test_cache = opts.no_test_cache,
+        .help = opts.help,
+        .list = opts.list,
+        .self_test = opts.self_test,
+    });
+    if (memo_state) |m| {
+        if (m.hit) {
+            harness.printStdout("litegpu-test: [cached] arch={s} filter={s}\n", .{
+                @tagName(opts.arch),
+                opts.filter orelse "*",
+            });
+            return;
+        }
     }
 
     const wall_t0 = harness.nowNs();
@@ -168,5 +190,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (total_fail > 0 or !budget_ok) {
         std.process.exit(1);
+    }
+    if (memo_state) |m| {
+        if (memo.shouldStamp(total_selected, total_fail, budget_ok)) {
+            m.recordPass(init.io);
+        }
     }
 }

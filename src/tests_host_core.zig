@@ -114,4 +114,5 @@ test {
     _ = @import("litegpu/canary.zig");
     _ = @import("litegpu/math.zig");
     _ = @import("litegpu/cli.zig");
+    _ = @import("litegpu/memo.zig");
 }

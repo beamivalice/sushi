@@ -619,7 +619,7 @@ pub fn build(b: *std.Build) void {
     ubench_step.dependOn(&install_ubench_metallib.step);
     ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, &engine_tree, opts_cfg, ubench_tp_shim, target, strip_opt, macos_sdk_frameworks, enable_mlx), .{}).step);
 
-    addLiteGpuTest(b, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe);
+    addLiteGpuTest(b, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe, test_cache);
 
     addArchSlice(b, target, optimize, strip, build_options, ship_engine_digest_mod);
 }
@@ -1038,6 +1038,7 @@ fn addLiteGpuTest(
     macos_sdk_frameworks: ?[]const u8,
     built_archs: []const []const u8,
     gen_exe: *std.Build.Step.Compile,
+    test_cache: bool,
 ) void {
     const lite_arch = b.option(metallib.LiteArch, "lite-arch", "Suite(s) for `zig build test-litegpu`: all|shared|dsv41|qwen4 (default: all)") orelse .all;
     const lite_filter = b.option([]const u8, "lite-filter", "Only run `test-litegpu` cases whose name contains this substring");
@@ -1095,6 +1096,7 @@ fn addLiteGpuTest(
     run_lite.addArg(b.fmt("--arch={s}", .{@tagName(lite_arch)}));
     if (lite_filter) |f| run_lite.addArg(b.fmt("--filter={s}", .{f}));
     run_lite.addFileArg2(lite_metallib, .{ .prefix = "--default-metallib=", .make_absolute = true });
+    if (!test_cache) run_lite.addArg("--no-test-cache");
     run_lite.addPassthruArgs();
 
     const step = b.step("test-litegpu", "Run zero-MLX pure-Metal GPU shader correctness tests (-Dlite-arch=all|shared|dsv41|qwen4, -Dlite-filter=...)");
