@@ -338,11 +338,46 @@ fn precheckNeed(io: std.Io, dest: []const u8, size: u64, files: []const hf_pull.
 fn loadedModelAtLocked(allocator: Allocator, folder: *const FolderId) Allocator.Error!?[]u8 {
     const reg = server_state.global_registry orelse return null;
     const e = reg.peekByPathLocked(folder) orelse return null;
+    if (e.deleting) return try allocator.dupe(u8, e.id);
     switch (e.state) {
         .unloaded, .error_state => return null,
         .loading, .ready, .evicting => {},
     }
     return try allocator.dupe(u8, e.id);
+}
+
+/// True iff an active (queued/listing/checking/downloading/verifying) pack download targets `folder`.
+/// Unlike `loadGate`, this never inspects `pack_state.of` on disk, so trashed/missing/incomplete folders
+/// do not falsely appear as actively downloading.
+pub fn hasActiveJobFor(io: std.Io, folder: *const FolderId) bool {
+    lock();
+    defer unlock();
+    for (jobs.items) |j| {
+        if (!j.phase.active()) continue;
+        const filling = FolderId.of(io, j.dest) catch continue;
+        if (filling.eql(folder)) return true;
+    }
+    return false;
+}
+
+/// Drop any finished/cancelled/failed job record for a deleted folder so the Available tab does not
+/// keep stale "Stopped / Resume" state after the user deletes the pack from disk.
+pub fn forgetFinishedJobFor(io: std.Io, folder: *const FolderId) void {
+    lock();
+    defer unlock();
+    var i: usize = 0;
+    while (i < jobs.items.len) {
+        const j = jobs.items[i];
+        if (!j.phase.active()) {
+            const dest_fid = FolderId.of(io, j.dest) catch null;
+            if (dest_fid != null and dest_fid.?.eql(folder)) {
+                _ = jobs.orderedRemove(i);
+                j.destroy();
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// The registry's load gate on `folder`, the one the entry's path opens now: a pack folder a queued or running download

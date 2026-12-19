@@ -197,6 +197,38 @@ pub fn registryBusy() bool {
     return registry_users > 0;
 }
 
+/// True iff a loop adapter download/update worker is actively running for `folder`.
+pub fn hasActiveJobFor(io: std.Io, folder: *const FolderId) bool {
+    lock();
+    defer unlock();
+    for (jobs.items) |j| {
+        if (!j.isActive() and !j.running) continue;
+        if (j.folder.eql(folder)) return true;
+        const jf = FolderId.of(io, j.model_path) catch continue;
+        if (jf.eql(folder)) return true;
+    }
+    return false;
+}
+
+/// Drop any completed/failed loop download record for a deleted model folder.
+pub fn forgetFinishedJobFor(io: std.Io, folder: *const FolderId) void {
+    lock();
+    defer unlock();
+    var i: usize = 0;
+    while (i < jobs.items.len) {
+        const j = jobs.items[i];
+        if (!j.isActive() and !j.running) {
+            const jf = FolderId.of(io, j.model_path) catch null;
+            if (j.folder.eql(folder) or (jf != null and jf.?.eql(folder))) {
+                _ = jobs.orderedRemove(i);
+                j.destroy();
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Endpoint base URL for loop adapter downloads: `SUSHI_HF_ENDPOINT`, else `HF_ENDPOINT`, else `https://huggingface.co`.
 pub fn endpoint() []const u8 {
     if (std.c.getenv("SUSHI_HF_ENDPOINT")) |e| {
@@ -1112,6 +1144,7 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
+        if (entry.deleting) return error.UnknownModelId;
         model_path = try arena.dupe(u8, entry.path);
         arch_hint = try arena.dupe(u8, entry.archHint());
         from_hf_cache = entry.from_hf_cache;

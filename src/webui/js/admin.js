@@ -525,7 +525,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, mcpWorkspaceText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "", staleExpanded: false, staleLimit: 20,
+    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", deleteConfirm: null, deleting: new Set(), per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, mcpWorkspaceText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "", staleExpanded: false, staleLimit: 20,
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, domainOpen: {}, tuningOpen: {}, domainFilter: "all", saveError: "" }); return A.per.get(id); };
   // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
@@ -752,7 +752,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   };
   function metaOf(m, specs = null, savedN = null) {
     const failed = loadError(m), n = savedN ?? savedCount(m, specs), ready = m.state === "ready" && !!m.bytes_resident, streams = streamsExperts(m);
-    const phrase = modelStore.pending.has(m.id) || m.state === "loading" ? "Loading…" : m.state === "error" || (failed && m.state === "unloaded") ? `Load failed${failed && m.id !== A.sel ? ` · ${failed.split("\n")[0].slice(0, 60)}` : ""}` : !ready && streams ? "runs partly from SSD" : n ? `${n} saved` : "";
+    const phrase = A.deleting.has(m.id) ? "Deleting…" : modelStore.pending.has(m.id) || m.state === "loading" ? "Loading…" : m.state === "error" || (failed && m.state === "unloaded") ? `Load failed${failed && m.id !== A.sel ? ` · ${failed.split("\n")[0].slice(0, 60)}` : ""}` : !ready && streams ? "runs partly from SSD" : n ? `${n} saved` : "";
     return [adminSizeLine(ready ? m.bytes_resident : m.bytes_on_disk, fullSizeOf(m), !ready && streams), phrase].filter(Boolean).join(" · ");
   }
   const modelsListFilterSeg = UI?.SegmentedControl?.create({
@@ -811,14 +811,15 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       const reload = needsReload(m, sp);
       const update = hasUpdate(m);
       const pending = modelStore.pending.has(m.id);
+      const deleting = A.deleting.has(m.id);
       const evict = evictNote(m, readyIds);
-      rowData.set(m, { dot, meta, dirty, reload, update, saved, pending, evict });
-      stateList.push([m.id, dot, meta, m.id === A.sel, reload, update, saved, m.state, pending, evict]);
+      rowData.set(m, { dot, meta, dirty, reload, update, saved, pending, deleting, evict });
+      stateList.push([m.id, dot, meta, m.id === A.sel, reload, update, saved, m.state, pending, deleting, evict]);
     }
     const roots = rootsInUse(A.settings?.server.models_dir ?? { boot_roots: [] }).join(", ") || "the models folder";
     const item = (m) => {
       const d = rowData.get(m);
-      const canLoad = (m.state === "unloaded" || m.state === "error") && !d.pending;
+      const canLoad = (m.state === "unloaded" || m.state === "error") && !d.pending && !d.deleting;
       const open = (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); trySelect(m.id); };
       const pills = [];
       if (d.reload) pills.push(UI.StatusPill.create({ label: "Reload", tone: "warn" }).el);
@@ -910,6 +911,17 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     link.click();
     A.passNav = false;
   }, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || A.view !== "models" || !A.deleteConfirm) return;
+    if (document.querySelector("dialog[open]") || $("tip")?.classList.contains("show")) return;
+    const targetId = A.deleteConfirm;
+    const inDetail = q("modelsDetail")?.contains(document.activeElement);
+    A.deleteConfirm = null;
+    if (A.form?.id === targetId) {
+      patchDetail(info(targetId));
+      if (inDetail) A.form.actions.querySelector('[data-action="delete-model"]')?.focus();
+    }
+  });
   q("modelsFilter").addEventListener("input", () => renderModels());
   async function backToList() {
     if (!(await leaveOk())) return;
@@ -961,7 +973,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
     pruneModelProps(rows);
     syncLoopWatch(rows, settingsSeq);
-    if (sel !== A.sel) { A.sel = sel; destroyForm(A.form); A.form = null; }
+    if (sel !== A.sel) { A.sel = sel; A.deleteConfirm = null; destroyForm(A.form); A.form = null; }
+    if (A.deleteConfirm && !info(A.deleteConfirm)) A.deleteConfirm = null;
     const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
     setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
     q("modelsDir").dataset.tip = !dir ? "" : dir.locked ? "Set by --model-dir at launch. Start sushi without it to change it here." : dir.file ? `Chosen here; the default is ${dir.default}.` : "The default models folder.";
@@ -1646,10 +1659,48 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     fill(F.facts, [dotOf(m), words, ...facts.map(([t]) => t), m.path].join("|"), () => [h("span", {}, h("span", { class: `dot ${dotOf(m)}` }), words), ...facts.map(([t, tip, term]) => h("span", { class: "tip-u", tabindex: "0", "data-tip": tip, "data-term": term, text: t })), ...(m.path ? [h("span", { class: "adv mono", text: m.path })] : [])]);
 
     const stale = needsReload(m);
-    fill(F.actions, `${m.state}|${pend ?? ""}|${stale}|${evictNote(m)}`, () => {
+    const deleting = A.deleting.has(m.id);
+    const confirmingDel = !deleting && !pend && m.state !== "loading" && A.deleteConfirm === m.id;
+    const hfReadOnly = Boolean(m.from_hf_cache);
+    fill(F.actions, `${m.state}|${pend ?? ""}|${stale}|${evictNote(m)}|${deleting}|${confirmingDel}|${hfReadOnly}`, () => {
       const btn = (text, kind, cls = "", busy = false, title = "") => h("button", { class: `btn sm ${cls}`, type: "button", text, title: title || null, disabled: busy, "aria-busy": busy ? "true" : null, onclick: () => actOn(F.id, kind) });
-      return pend ? [btn(pend === "unload" ? "Unloading…" : pend === "reload" ? "Reloading…" : "Loading…", "", "primary", true)]
-        : m.state === "ready" ? [...(stale ? [] : [btn("Reload", "reload")]), btn("Unload", "unload")] : m.state === "loading" ? [btn("Loading…", "", "primary", true)] : [btn("Load", "load", "primary", false, evictNote(m))];
+      if (deleting) return [btn("Deleting…", "", "danger", true)];
+      if (pend) return [btn(pend === "unload" ? "Unloading…" : pend === "reload" ? "Reloading…" : "Loading…", "", "primary", true)];
+      if (m.state === "loading") return [btn("Loading…", "", "primary", true)];
+      const base = m.state === "ready" ? [...(stale ? [] : [btn("Reload", "reload")]), btn("Unload", "unload")] : [btn("Load", "load", "primary", false, evictNote(m))];
+      if (confirmingDel) {
+        const cancelConfirm = () => {
+          A.deleteConfirm = null;
+          patchDetail(info(F.id));
+          F.actions.querySelector('[data-action="delete-model"]')?.focus();
+        };
+        const confirmBox = h("span", {
+          class: "inline-confirm",
+          role: "group",
+          "aria-label": `Confirm deleting ${m.id}`,
+          onkeydown: (e) => { if (e.key === "Escape") { e.stopPropagation(); cancelConfirm(); } },
+        },
+          h("span", { class: "inline-confirm-label", text: m.state === "ready" ? "Unload & delete?" : "Delete?" }),
+          h("button", { class: "btn sm danger-fill", type: "button", "data-action": "delete-yes", text: "Yes", onclick: () => deleteModel(F.id) }),
+          h("button", { class: "btn sm", type: "button", "data-action": "delete-no", text: "No", onclick: cancelConfirm }));
+        return [...base, confirmBox];
+      }
+      const trashTip = hfReadOnly ? "Hugging Face Hub cache models are read-only and cannot be deleted here." : "Delete model from disk";
+      const trashBtn = h("button", {
+        class: "btn sm danger icon-btn",
+        type: "button",
+        "data-action": "delete-model",
+        "aria-label": `Delete ${m.id}`,
+        title: trashTip,
+        disabled: hfReadOnly,
+        onclick: () => {
+          if (hfReadOnly) return;
+          A.deleteConfirm = F.id;
+          patchDetail(info(F.id));
+          F.actions.querySelector('[data-action="delete-no"]')?.focus();
+        },
+      }, icon("trash", 14));
+      return [...base, trashBtn];
     });
 
     const previewRow = A.previews.get(m.id);
@@ -1718,7 +1769,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       }
       const mine = A.busy.has(JSON.stringify(reqModel(m.id)));
       setText(F.cacheBtn, mine ? "Clearing…" : `Clear this model's cache (${adminBytes(ns.bytes)})…`);
-      F.cacheBtn.disabled = A.busy.size > 0;
+      F.cacheBtn.disabled = A.busy.size > 0 || deleting;
       if (mine) F.cacheBtn.setAttribute("aria-busy", "true"); else F.cacheBtn.removeAttribute("aria-busy");
     } else {
       setText(F.cacheEmptyText, m.state === "ready" ? (A.cache ? "Nothing cached yet. Prompts save automatically after the first reply." : "Loading cache status…") : "Load this model to inspect or clear its live SSD prompt cache.");
@@ -1814,7 +1865,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     UI.patchData(F.savebar, "reloadNeeded", String(impact.reloadNeeded));
     setText(F.saveMsg, `${n} change${n === 1 ? "" : "s"}${badList.length ? ` · ${badList.length} invalid` : ""}`);
     F.saveImpact.update({ label: impact.label, tone: impact.tone, hidden: !impact.label });
-    const busySave = Boolean(F.saving) || F.save.getAttribute("aria-busy") === "true" || F.saveReload.getAttribute("aria-busy") === "true";
+    const busySave = deleting || Boolean(F.saving) || F.save.getAttribute("aria-busy") === "true" || F.saveReload.getAttribute("aria-busy") === "true";
     F.save.disabled = badList.length > 0 || busySave;
     F.save.classList.toggle("primary", !impact.canSaveAndReload);
     setHidden(F.saveReload, !impact.canSaveAndReload);
@@ -1824,6 +1875,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     syncRowEditDot(m.id, n > 0);
   }
   async function actOn(id, kind) {
+    if (A.deleteConfirm === id) A.deleteConfirm = null;
     if ((kind === "unload" || kind === "reload") && chatAbort && $("modelSelect").value === id) {
       const verb = kind === "unload" ? "Unload" : "Reload";
       if (!(await confirmAction({ title: `${verb} ${id}?`, body: "The reply being written will stop.", confirm: verb }))) return false;
@@ -1837,6 +1889,35 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     await modelStore.act(id, kind);
     if (info(id)?.state === "ready") refreshModelProps(id);
     return true;
+  }
+  async function deleteModel(id) {
+    if (!id || A.deleting.has(id)) return false;
+    if (chatAbort && $("modelSelect")?.value === id) chatAbort.abort();
+    A.deleteConfirm = null;
+    A.deleting.add(id);
+    renderAll();
+    try {
+      const r = await postJson("/v1/models/delete", { model: id });
+      A.per.delete(id);
+      A.props.delete(id);
+      A.propsSig.delete(id);
+      A.propsSeq.delete(id);
+      A.propsApplied.delete(id);
+      A.previews.delete(id);
+      if (hashId() === id) history.replaceState(null, "", "/models");
+      if (A.auto === id) A.auto = null;
+      const freed = r?.freed_bytes > 0 ? ` (freed ${adminBytes(r.freed_bytes)})` : "";
+      toast(`Deleted ${id}${freed}`, "ok");
+      await invalidate({ models: true, settings: true, failures: true });
+      if (D.store.value) refreshDownloads();
+      return true;
+    } catch (e) {
+      failToast("Delete model", e);
+      return false;
+    } finally {
+      A.deleting.delete(id);
+      renderAll();
+    }
   }
   // The page's copy of the file follows a save at once, so the form is clean before the next poll.
   function noteSaved(F, set) {

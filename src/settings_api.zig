@@ -744,6 +744,7 @@ pub fn render(
                 try jw.fieldStr("id", row.id);
                 try jw.fieldStr("path", row.path);
                 try jw.fieldStr("state", row.state);
+                try jw.fieldBool("from_hf_cache", row.from_hf_cache);
                 try jw.fieldOptInt("bytes_on_disk", row.bytes);
                 try jw.beginArrayField("keys");
                 for (model_settings.model_keys) |k| if (model_settings.applies(k.name, row.fit)) try jw.elemStr(k.name);
@@ -1194,6 +1195,7 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
+    _ = registry.pruneVanishedOnDisk(false);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = model_settings.defaultPath(&path_buf);
     var file = model_settings.load(allocator, stream.io, path);

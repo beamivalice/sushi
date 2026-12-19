@@ -462,6 +462,10 @@ pub const DiscoveredModel = struct {
     streaming_index_complete: bool = false,
     /// True when discovered from the opt-in Hugging Face Hub cache root (not from an explicit `--model-dir` / `models_dir`).
     from_hf_cache: bool = false,
+    /// Disk presence snapshot recorded during discovery outside any registry mutex.
+    has_dir: bool = false,
+    has_config: bool = false,
+    has_safetensors: bool = false,
 };
 
 pub const DiscoveryResult = struct {
@@ -957,6 +961,7 @@ fn appendDiscoveredModel(
     const streaming_index_complete = expert_quant.isExpertStreamingArch(model_type) and
         streamingIndexComplete(io, allocator, path) != null;
     const total = folderBytes(io, sub, 3);
+    const has_st = weights.bytes != null or hasAnySafetensorsFile(io, sub);
     try found.append(allocator, .{
         .id = id,
         .path = path,
@@ -966,7 +971,20 @@ fn appendDiscoveredModel(
         .bytes_total = if (total > 0) total else null,
         .model_type = model_type,
         .streaming_index_complete = streaming_index_complete,
+        .has_dir = true,
+        .has_config = true,
+        .has_safetensors = has_st,
     });
+}
+
+fn hasAnySafetensorsFile(io: std.Io, dir: std.Io.Dir) bool {
+    var it = dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if (!std.mem.endsWith(u8, ent.name, ".safetensors")) continue;
+        const st = dir.statFile(io, ent.name, .{}) catch continue;
+        if (st.kind == .file) return true;
+    }
+    return false;
 }
 
 /// Inspect `parent/<name>` as a model-dir candidate; append to `found` if

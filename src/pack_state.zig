@@ -78,6 +78,15 @@ pub fn of(io: std.Io, dir_path: []const u8) State {
     return ofDir(io, dir, std.fs.path.basename(std.mem.trimEnd(u8, dir_path, "/")));
 }
 
+/// Lightweight check for whether `dir_path` currently exists and carries the pull-incomplete marker.
+pub fn isPulling(io: std.Io, dir_path: []const u8) bool {
+    if (dir_path.len == 0) return false;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return false;
+    defer dir.close(io);
+    _ = dir.statFile(io, pull_marker, .{}) catch return false;
+    return true;
+}
+
 /// The repo a folder says it holds, whatever its state: the marker's text while a pull runs or has stopped (the pull
 /// removes the record before it replaces files), else the record's. Null when the folder names none (a hand copy,
 /// or a marker an older sushi wrote empty).
