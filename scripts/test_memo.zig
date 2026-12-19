@@ -370,13 +370,29 @@ pub const max_models_depth: usize = 8;
 pub fn hashModelsDirState(io: Io, gpa: Allocator, home: ?[]const u8) !?[digest_len]u8 {
     const hdir = home orelse return null;
     if (hdir.len == 0 or !std.fs.path.isAbsolute(hdir)) return null;
-    const models_path = try std.fmt.allocPrint(gpa, "{s}/.sushi/models", .{hdir});
-    defer gpa.free(models_path);
 
-    var dir = Io.Dir.openDirAbsolute(io, models_path, .{ .iterate = true, .follow_symlinks = true }) catch |err| switch (err) {
+    var home_dir = Io.Dir.openDirAbsolute(io, hdir, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
+    defer home_dir.close(io);
+
+    // Check `.sushi` and `.sushi/models` without following symlinks first so a dangling root
+    // symlink propagates an error (fail-closed bypass) instead of looking genuinely absent.
+    for ([_][]const u8{ ".sushi", ".sushi/models" }) |sub_rel| {
+        const lstat = home_dir.statFile(io, sub_rel, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if (lstat.kind == .sym_link) {
+            const target = try home_dir.statFile(io, sub_rel, .{ .follow_symlinks = true });
+            if (target.kind != .directory) return error.NotDir;
+        } else if (lstat.kind != .directory) {
+            return error.NotDir;
+        }
+    }
+
+    var dir = try home_dir.openDir(io, ".sushi/models", .{ .iterate = true, .follow_symlinks = true });
     defer dir.close(io);
     return try hashModelsDir(io, gpa, dir);
 }
@@ -828,6 +844,30 @@ test "hashModelsDir tracks nested packs and symlinks and fails closed on broken 
     // Depth beyond max_models_depth fails closed (also catches symlink cycles).
     try tmp.dir.createDirPath(io, "models/d1/d2/d3/d4/d5/d6/d7/d8/d9");
     try std.testing.expectError(error.ModelsDirTooDeep, hashModelsDir(io, gpa, models_dir));
+}
+
+test "hashModelsDirState returns null when absent and fails closed on dangling root symlinks" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home_path);
+
+    // Genuinely absent `.sushi/models` returns null.
+    try std.testing.expectEqual(@as(?[digest_len]u8, null), try hashModelsDirState(io, gpa, home_path));
+
+    // Dangling `.sushi/models` symlink fails closed instead of returning null.
+    try tmp.dir.createDirPath(io, ".sushi");
+    try tmp.dir.symLink(io, "../does_not_exist", ".sushi/models", .{ .is_directory = true });
+    try std.testing.expectError(error.FileNotFound, hashModelsDirState(io, gpa, home_path));
+
+    // Dangling `.sushi` symlink fails closed too.
+    try tmp.dir.deleteFile(io, ".sushi/models");
+    try tmp.dir.deleteDir(io, ".sushi");
+    try tmp.dir.symLink(io, "does_not_exist", ".sushi", .{ .is_directory = true });
+    try std.testing.expectError(error.FileNotFound, hashModelsDirState(io, gpa, home_path));
 }
 
 test "isRelevantEnvName filters volatile runner controls and keeps test-behavior vars" {
