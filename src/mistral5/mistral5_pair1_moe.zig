@@ -266,16 +266,17 @@ const window_header = codebooks() ++
 fn byRate(comptime call: []const u8) []const u8 {
     @setEvalBranchQuota(10000);
     var body: []const u8 = "switch(2*W) {\n";
-    for ([_]u32{ 24, 28, 30, 32, 34, 36, 38, 40, 44, 48 }) |n| {
+    for ([_]u32{ 24, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 52 }) |n| {
         body = body ++ std.fmt.comptimePrint("case {d}: project<{d}>", .{ n, n }) ++ call ++ "; break;\n";
     }
     return body ++ "default: project<0>" ++ call ++ "; break;\n}\n";
 }
 
-// Four SIMD groups each cover one full 16x16 PAIR1 tile (64 columns per TG).
+// One SIMD group owns a 16-column tile (4x higher w2 occupancy on 80c, 0 TG / 0 barriers).
 const simd_header = window_header ++
-    \\inline void project(const device float* x,const device uint* tiles,const device uint* order,device float* y,
-    \\    uint first,uint stop,uint pitch,uint outPitch,uint K,uint W,uint col,uint lane,bool scatter) {
+    \\template<uint N> inline void project(const device float* x,const device uint* tiles,const device uint* order,device float* y,
+    \\    uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,bool scatter) {
+    \\    uint W=N?N/2:words;
     \\    constant uint* book=m5_books[W-12];
     \\    uint fm=lane/4,fn=2*(lane%4);
     \\    M5Window win0(2*W,4*lane+1,1),win1(2*W,4*lane+3,1);
@@ -334,8 +335,8 @@ const simd_header = window_header ++
 // entry per route, hence at least two entries for a multi-token input.
 const simd =
     \\bool sorted=order_shape[0]>1;
-    \\uint lane=thread_index_in_simdgroup,sg=simdgroup_index_in_threadgroup;
-    \\uint col=threadgroup_position_in_grid.x*64u+sg*16u;
+    \\uint lane=thread_index_in_simdgroup;
+    \\uint col=threadgroup_position_in_grid.x*16u;
     \\uint win=threadgroup_position_in_grid.y,first=win,stop=win+1;
     \\if(sorted) {
     \\    uint count=windows[3*win+2];
@@ -348,9 +349,8 @@ const simd =
     \\if(col>=N) return;
     \\uint packed=desc[4*first+(DOWN?3:2)],W=(packed&31u)+1;
     \\const device uint *tiles=(const device uint*)trellis+(packed&~31u)+(col/32)*(K/16)*2*W+((col/16)%2)*W;
-    \\project(x,tiles,order,y,first,stop,pitch,outPitch,K,W,col,lane,DOWN&&sorted);
     \\
-;
+++ byRate("(x,tiles,order,y,first,stop,pitch,outPitch,K,W,col,lane,DOWN&&sorted)");
 
 // Four SIMD groups each own one 32-col super-tile over a 32-row window (BM=32, BN=128, BK=64).
 // Shared activation buffer is padded to stride 72 halves (4,608 B, 16-byte aligned).
@@ -523,15 +523,22 @@ const nax_header = window_header ++
     \\    thread uint *ap=(thread uint*)&a,*bp=(thread uint*)&b;
     \\    float4 acc[4]={};
     \\    for(uint k=0;k<K;k+=128) {
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        for(uint d=0;d<2;d++) for(uint m=0;m<2;m++) {
-    \\            uint r=min(first+fm+8*m,stop-1);
-    \\            shared[sg*128+(2*d+m)*32+lane]=*(const device uint*)(x+(size_t(r)*pitch+k)*(down?4:1)+32*sg+16*d+fn);
+    \\        if constexpr(!SINGLE_SG) {
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\            for(uint d=0;d<2;d++) for(uint m=0;m<2;m++) {
+    \\                uint r=min(first+fm+8*m,stop-1);
+    \\                shared[sg*128+(2*d+m)*32+lane]=*(const device uint*)(x+(size_t(r)*pitch+k)*(down?4:1)+32*sg+16*d+fn);
+    \\            }
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        }
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        for(uint sub=0;sub<4;sub++) {
     \\            for(uint d=0;d<2;d++) {
-    \\                for(uint m=0;m<2;m++) ap[2*d+m]=shared[sub*128+(2*d+m)*32+lane];
+    \\                for(uint m=0;m<2;m++) {
+    \\                    if constexpr(SINGLE_SG) {
+    \\                        uint r=min(first+fm+8*m,stop-1);
+    \\                        ap[2*d+m]=*(const device uint*)(x+(size_t(r)*pitch+k)*(down?4:1)+32*sub+16*d+fn);
+    \\                    } else ap[2*d+m]=shared[sub*128+(2*d+m)*32+lane];
+    \\                }
     \\                for(uint t=0;t<2;t++) {
     \\                    uint2 frag;
     \\                    for(uint h=0;h<2;h++) {
@@ -567,12 +574,11 @@ const nax_header = window_header ++
 
 // Two pairs at stride two fit a 32-bit window through rate 64. Interleave
 // their packed bytes after quantization to restore the NAX stride of four.
-// Each SIMD group stages one K=32 fragment for all four output tiles.
-// H and both projection widths are multiples of 128, so every exit is uniform.
-const nax = sorted_gemm ++
-    \\threadgroup uint shared[512];
-    \\
-++ byRate("((const device char*)x,xs,tiles,order,y,shared,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
+// Only the four-group variant shares K=32 fragments across output tiles.
+fn nax(comptime single: bool) []const u8 {
+    const staging = if (single) "threadgroup uint* shared=nullptr;\n" else "threadgroup uint shared[512];\n";
+    return sorted_gemm ++ staging ++ byRate("((const device char*)x,xs,tiles,order,y,shared,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
+}
 
 const input = mlp.input;
 const output = mlp.output;
@@ -667,18 +673,33 @@ fn projectSpec(comptime path: Path, comptime down: bool) custom.KernelSpec {
         .header = switch (path) {
             .matrix => matrix_header,
             .decode => simd_header,
-            .int8 => nax_header,
+            .int8 => "constexpr constant bool SINGLE_SG=false;\n" ++ nax_header,
         },
         .source = switch (path) {
             .decode => simd,
             .matrix => smat,
-            .int8 => nax,
+            .int8 => nax(false),
         },
         .nax = path == .int8,
         .inputs = &(ins ++ [_]custom.InputSlot{ input("trellis", .uint16), input("desc", .uint32), input("order", .uint32), input("windows", .uint32) }),
         .outputs = &.{output("y", .float32)},
         .params = &.{flag("DOWN")},
     };
+}
+
+fn singleInt8Spec(comptime down: bool) custom.KernelSpec {
+    var spec = projectSpec(.int8, down);
+    spec.name = spec.name ++ "_single";
+    spec.header = "constexpr constant bool SINGLE_SG=true;\n" ++ nax_header;
+    spec.source = nax(true);
+    return spec;
+}
+
+const single_up = singleInt8Spec(false);
+const single_down = singleInt8Spec(true);
+
+fn projectThreads(path: Path, rows: c_int) c_int {
+    return if (path == .decode or (path == .int8 and rows <= 256)) 32 else 128;
 }
 
 const finish_spec: custom.KernelSpec = .{
@@ -701,7 +722,7 @@ pub const specs: []const custom.KernelSpec = &.{
     stageSpec(false, .matrix),  stageSpec(true, .matrix), projectSpec(.matrix, false),
     projectSpec(.matrix, true), stageSpec(false, .int8),  stageSpec(true, .int8),
     projectSpec(.int8, false),  projectSpec(.int8, true), finish_spec,
-    sort_spec,
+    sort_spec,                  single_up,                single_down,
 };
 
 pub const Matrix = struct { trellis_pm: A, suh: A, svh: A };
@@ -798,14 +819,18 @@ const Run = struct {
         defer if (!second and path == .int8) api.free(tmp[1]);
 
         var cfg: api.KernelConfig = .{
-            .grid = .{ if (path == .decode) @divTrunc(n + 63, 64) * 128 else n, r.capacity, 1 },
-            .group = .{ 128, 1, 1 },
+            .grid = .{ if (path == .decode) @divTrunc(n + 15, 16) * 32 else n, r.capacity, 1 },
+            .group = .{ projectThreads(path, r.rows), 1, 1 },
         };
         try cfg.addTemplate("DOWN", .{ .boolean = second });
         try cfg.addOutput(&.{ r.rows, n }, .float32);
         const tail = [_]A{ w.trellis_pm, r.desc, r.order, r.windows };
         const inputs = if (path == .int8) tmp[0..2].* ++ tail else tmp[0..1].* ++ tail;
-        return api.launch1(try kernel(projectSpec(path, second)), &inputs, &cfg);
+        const op = if (path == .int8 and cfg.group[0] == 32)
+            try kernel(if (second) single_down else single_up)
+        else
+            try kernel(projectSpec(path, second));
+        return api.launch1(op, &inputs, &cfg);
     }
 
     fn apply(r: *Run, latent: A, weights: ?A, comptime path: Path) !A {
@@ -1146,7 +1171,7 @@ pub fn testFlashNonNaxPair1() !void {
         try std.testing.expectEqual(n, ((tag[1] & 31) + 1) * 2);
         try std.testing.expectEqual(@as(u32, 44), ((tag[2] & 31) + 1) * 2);
     }
-    // Non-NAX decode uses dynamic W; matrix uses byRate with project<0> fallback for all other rates.
+    // Decode, matrix, and int8 all dispatch through 12-rate byRate with project<0> fallback.
     try std.testing.expectEqual(Path.decode, selectPath(1, false));
     try std.testing.expectEqual(Path.decode, selectPath(24, false));
     try std.testing.expectEqual(Path.matrix, selectPath(25, false));
@@ -1154,6 +1179,17 @@ pub fn testFlashNonNaxPair1() !void {
 
 test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_books" {
     try testFlashNonNaxPair1();
+}
+
+test "M5 PAIR1 group width uses single-SG for decode and small-batch int8" {
+    try std.testing.expectEqual(@as(c_int, 32), projectThreads(.decode, 1));
+    try std.testing.expectEqual(@as(c_int, 32), projectThreads(.decode, 512));
+    try std.testing.expectEqual(@as(c_int, 32), projectThreads(.int8, 30));
+    try std.testing.expectEqual(@as(c_int, 32), projectThreads(.int8, 256));
+    try std.testing.expectEqual(@as(c_int, 128), projectThreads(.int8, 257));
+    try std.testing.expectEqual(@as(c_int, 128), projectThreads(.matrix, 30));
+    try std.testing.expectEqualStrings("sushi_m5_p1_int8_single", single_up.name);
+    try std.testing.expectEqualStrings("sushi_m5_p1_int8_down_single", single_down.name);
 }
 
 test "M5 PAIR1 matrix stageSpec clamps activations to f16 finite range before half4" {
