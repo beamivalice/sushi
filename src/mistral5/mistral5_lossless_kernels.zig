@@ -57,7 +57,7 @@ const decoder_header =
     \\}
     \\#define M5_SCALE(r,k) m5_decode_ue8m0_scale_hoisted(meta,(r)*blocks+(k),padding,origin,raw,codes,esc_idx,esc_val)
     \\inline float m5_scale(uchar v){
-    \\    return as_type<float>(v?uint(v)<<23:0x00400000u);
+    \\    return (v==255u)?NAN:as_type<float>(v?uint(v)<<23:0x00400000u);
     \\}
 ;
 pub const scale_header = decoder_header ++ "\n" ++ fp4_header;
@@ -1382,4 +1382,8 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
         }
         if (!dev.has(.matrix_g17)) break;
     }
+}
+
+test "mistral5 lossless m5_scale guards E8M0 NaN sentinel 0xFF" {
+    try std.testing.expect(std.mem.indexOf(u8, decoder_header, "(v==255u)?NAN:") != null);
 }
