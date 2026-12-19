@@ -287,11 +287,18 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             // so `admission.residentExtra` prices the exact host RowCache/scale tier runtime allocates.
             var plan_cfg = owned_cfg.*;
             if (settings_choice.mode == .total_memory) plan_cfg.expert_memory_budget_tenths = settings_choice.tenths;
-            const pack = streaming_budget.packFromGeometry(&geom, &plan_cfg, assistant_bytes);
-            const gate_budget: streaming_budget.SsdBudgetChoice = if (settings_choice.mode == .total_memory or settings_budget > 0)
-                settings_choice
+            const gate_ram_def = if (settings_choice.mode == .total_memory or settings_budget > 0)
+                null
             else
-                .{ .bytes = load_streaming.ramDefaultFromGeometry(self.io, &plan_cfg, &geom, streaming_budget.ramDefaultTierFor(&plan_cfg).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
+                load_streaming.ramDefaultFromGeometry(self.io, &plan_cfg, &geom, streaming_budget.ramDefaultTierFor(&plan_cfg).?, load_vision, assistant_bytes, null);
+            if (gate_ram_def) |d| if (d.kv_offload_slab_bytes) |shrunk| if (plan_cfg.kv_offload_active) {
+                plan_cfg.kv_offload_slab_bytes = shrunk;
+            };
+            const pack = streaming_budget.packFromGeometry(&geom, &plan_cfg, assistant_bytes);
+            const gate_budget: streaming_budget.SsdBudgetChoice = if (gate_ram_def) |d|
+                .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false }
+            else
+                settings_choice;
             const gate_solved = streaming_budget.resolveStreamedColdLoadGate(&pack, gate_budget.mode, gate_budget.bytes, load_vision, mtp.on, true) catch |e| {
                 if (e == error.SsdBudgetBelowResident) {
                     var text_buf: [512]u8 = undefined;

@@ -2045,3 +2045,81 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
     try testing.expect(p_beside == .chunk);
     try testing.expect(p_beside.chunk < 8192);
 }
+
+test "resident-expert priority shrinks auto kv_offload_slab_bytes before spilling experts to SSD" {
+    try test_note.needArchs(&.{"qwen4"});
+    const arch_kv_offload = @import("../arch/kv_offload.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    defer bills_server_state.server_config.max_context_size = saved_ctx;
+    bills_server_state.server_config.max_context_size = 0;
+
+    var cfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 40,
+        .full_attention_interval = 4,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hidden_size = 2560,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+        .num_experts = 512,
+        .num_experts_per_tok = 8,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+        .stream_mtp_head = true,
+        .max_concurrent = 1,
+        .cooler = .{ .for_test = true },
+    };
+    const kv_bits: u8 = @intCast(bills_policy.defaultKvBits(&cfg));
+    const floor = arch_kv_offload.minSlabPool(&cfg, kv_bits).?;
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, kv_bits, 28 * GiB / 4, 0);
+    try testing.expect(cfg.kv_offload_active);
+    try testing.expect(!cfg.kv_offload_slab_pinned);
+    const planned_slab = cfg.kv_offload_slab_bytes;
+    try testing.expect(planned_slab > floor.min_bytes + 256 * MiB);
+
+    const per_expert: u64 = 950_000; // ~19.45 GB total across 40 × 512 experts
+    const all_experts: u64 = per_expert * 40 * 512;
+    const geom: StreamingGeometry = .{
+        .layout = .exl3_k4,
+        .raw_split = .{ .trunk = 5 * GiB, .mtp = 1 * GiB, .vision = 0 },
+        .bill = .{ .expert_bytes = per_expert, .shape = .{ .all_bytes = all_experts } },
+    };
+
+    var cfg_min = cfg;
+    cfg_min.kv_offload_slab_bytes = floor.min_bytes;
+    const pack_min = packFromGeometry(&geom, &cfg_min, 0);
+    const pack_full = packFromGeometry(&geom, &cfg, 0);
+    const w_res = pack_full.split.trunk +| pack_full.split.mtp +| all_experts;
+    const ev_min = budget_mod.evaluateWeightsBudget(&pack_min, w_res, false, 0, true).?;
+    const ev_full = budget_mod.evaluateWeightsBudget(&pack_full, w_res, false, 0, true).?;
+    const tight_budget = ev_min.breakdown.total_need_bytes + 500 * MiB;
+    try testing.expect(tight_budget < ev_full.breakdown.total_need_bytes);
+
+    // Pinned override does NOT shrink -> spills experts to SSD streaming.
+    var cfg_pinned = cfg;
+    cfg_pinned.kv_offload_slab_pinned = true;
+    const pack_pinned = packFromGeometry(&geom, &cfg_pinned, 0);
+    const ev_pinned = (try solveMemoryBudgetForPack(&pack_pinned, tight_budget, false, 0, true)).fits;
+    try testing.expect(!ev_pinned.breakdown.resident);
+    try testing.expect(ev_pinned.breakdown.slots_per_layer < 512);
+
+    // Auto shrinks slab pool while keeping all 512/512 experts resident AND reserving >= 384 MiB dynamic headroom.
+    const ev_auto = (try solveMemoryBudgetForPack(&pack_full, tight_budget, false, 0, true)).fits;
+    try testing.expect(ev_auto.breakdown.resident);
+    try testing.expect(ev_auto.config.expert_resident);
+    try testing.expectEqual(@as(u16, 512), ev_auto.breakdown.slots_per_layer);
+    try testing.expect(ev_auto.config.kv_offload_slab_bytes >= floor.min_bytes);
+    try testing.expect(ev_auto.config.kv_offload_slab_bytes < planned_slab);
+    try testing.expectEqual(@as(u64, 0), ev_auto.config.kv_offload_slab_bytes % floor.page_bytes);
+    try testing.expect(ev_auto.breakdown.total_need_bytes + budget_mod.resident_kv_slab_headroom_reserve_bytes <= tight_budget);
+}

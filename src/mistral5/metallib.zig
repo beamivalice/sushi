@@ -57,8 +57,8 @@ pub const head_rows: KernelSpec = .{
     .source = mlp.linear_rows_f32_source,
 };
 
-test "mistral5 metallib catalog resolves all 67 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 67), specs.len);
+test "mistral5 metallib catalog resolves all 71 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 71), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -233,6 +233,30 @@ test "mistral5 metallib catalog resolves all 67 Nano and Flash kernel specs" {
             .ins = &.{ .{ .name = "part_out", .dtype = .float32 }, .{ .name = "part_ml", .dtype = .float32 } },
             .outs = &.{.bfloat16},
             .targs = &.{.{ .name = "N_HEADS", .value = .{ .int = 16 } }},
+        },
+        .{
+            .name = "sushi_m5_kv_write_slab",
+            .ins = &.{ .{ .name = "k", .dtype = .bfloat16 }, .{ .name = "v", .dtype = .bfloat16 }, .{ .name = "phys_pages", .dtype = .int32 }, .{ .name = "meta", .dtype = .int32 } },
+            .outs = &.{.uint8},
+            .targs = &.{.{ .name = "FP8", .value = .{ .boolean = true } }},
+        },
+        .{
+            .name = "sushi_m5_sparse_mqa_slab",
+            .ins = &.{ .{ .name = "q", .dtype = .bfloat16 }, .{ .name = "cache", .dtype = .uint8 }, .{ .name = "page_lut", .dtype = .int32 }, .{ .name = "ids", .dtype = .int32 }, .{ .name = "meta", .dtype = .int32 } },
+            .outs = &.{.bfloat16},
+            .targs = &.{ .{ .name = "N_HEADS", .value = .{ .int = 32 } }, .{ .name = "FP8", .value = .{ .boolean = true } } },
+        },
+        .{
+            .name = "sushi_m5_sparse_mqa_mma_slab",
+            .ins = &.{ .{ .name = "q", .dtype = .bfloat16 }, .{ .name = "cache", .dtype = .uint8 }, .{ .name = "page_lut", .dtype = .int32 }, .{ .name = "ids", .dtype = .int32 }, .{ .name = "meta", .dtype = .int32 } },
+            .outs = &.{.bfloat16},
+            .targs = &.{ .{ .name = "N_HEADS", .value = .{ .int = 32 } }, .{ .name = "FP8", .value = .{ .boolean = true } } },
+        },
+        .{
+            .name = "sushi_m5_sparse_mqa_split_slab",
+            .ins = &.{ .{ .name = "q", .dtype = .bfloat16 }, .{ .name = "cache", .dtype = .uint8 }, .{ .name = "page_lut", .dtype = .int32 }, .{ .name = "ids", .dtype = .int32 }, .{ .name = "meta", .dtype = .int32 } },
+            .outs = &.{ .float32, .float32 },
+            .targs = &.{ .{ .name = "N_HEADS", .value = .{ .int = 32 } }, .{ .name = "FP8", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_m5_layer_norm",

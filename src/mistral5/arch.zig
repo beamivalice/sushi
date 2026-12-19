@@ -21,6 +21,7 @@ pub const spec_rounds = @import("mistral5_drafter.zig");
 pub const sched = @import("mistral5_sched.zig");
 pub const prefix = @import("mistral5_prefix.zig");
 pub const bill = @import("mistral5_bill.zig");
+pub const kv_offload = bill.kv_offload;
 pub const load = @import("mistral5_load.zig");
 pub const kld = @import("mistral5_calib_capture.zig");
 pub const cooler: ac.Cooler = .{ .opt_out = null };
@@ -115,6 +116,11 @@ pub fn drafterOn(config: *const Config) bool {
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
+    if (config.kv_offload_active) {
+        if (!drafterOn(config)) return "mistral5-gdp-dsa-v1-kvoff1";
+        if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1-kvoff1";
+        return "mistral5-gdp-dsa-mtp-v1-kvoff1";
+    }
     if (!drafterOn(config)) return "mistral5-gdp-dsa-v1";
     if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1";
     return "mistral5-gdp-dsa-mtp-v1";
@@ -199,8 +205,16 @@ pub fn deinit(xfm: Model) void {
 }
 
 pub fn resetCache(xfm: Model) !void {
-    (try runtime.of(xfm)).own.reset();
+    const m = try runtime.of(xfm);
+    m.own.reset();
+    m.own.detachOffload();
     try host.resetHost(xfm);
+}
+
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    const m = runtime.of(xfm) catch return false;
+    if (m.kv_offload) |rt| return rt.canAccommodateConcurrency(n);
+    return true;
 }
 
 pub fn warmup(xfm: Model) !void {
@@ -295,6 +309,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
+        .{ "kv offload", @intFromBool(config.kv_offload_active) },
         .{ "start width", config.prefillStartWidth() },
     }) |f| d.addInt(f[0], f[1]);
     for (c.layerSlice()) |l| {
@@ -330,6 +345,7 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .owns_module_decode_state = ownsModuleDecodeState,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,
+    .reconfig_seats = reconfigSeats,
 });
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, void);
 pub const prefix_traits = traits.make(PrefixTypes, .{

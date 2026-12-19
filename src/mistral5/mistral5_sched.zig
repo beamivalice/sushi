@@ -107,6 +107,7 @@ fn primeSpan(m: *model.Model, r: *model.Request, emb: api.Arr, h: api.Arr, start
     const base = r.cache.pos;
     if (end == start + 1 and !(m.plain_keep_hidden and r.plain_keep_hidden)) {
         try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, base);
+        if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, base);
         api.free(r.hidden);
         r.hidden = api.none;
         return;
@@ -115,6 +116,7 @@ fn primeSpan(m: *model.Model, r: *model.Request, emb: api.Arr, h: api.Arr, start
     const first = start + @as(usize, @intFromBool(!from_prev));
     const pos = if (from_prev) base - 1 else base;
     try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
+    if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, pos);
     if (first < end) {
         const e = try model.rows(emb, first, end);
         defer api.free(e);
@@ -187,6 +189,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
     };
     for (groups, ctxs) |g, ctx| {
         if (ctx.cache.step == 0) g.req.reset();
+        try m.ensureOffload(g.req);
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
     }
     const emb = try m.embed(ids[0..total]);
@@ -200,6 +203,9 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         defer api.free(last);
         if (m.mtp_enabled) try primeSpan(m, g.req, emb, h, start, end, last);
         try g.req.cache.advance(g.rows);
+        if (g.rows > 1) {
+            if (g.req.offload_rt) |rt| if (g.req.offload_slot) |slot| rt.warmPrefillTail(slot, g.req.cache.pos, g.req.cache.pos -| 1);
+        }
         ctx.cache.step = g.req.cache.pos;
         const span = &row.spans[row.n_spans];
         span.len = g.rows;
@@ -658,9 +664,19 @@ pub fn facts(_: *const Config) sched.Facts {
     return .{ .bills_checkpoints = true, .caps_ssm_checkpoints = true };
 }
 
+pub fn prepareCommit(slot: *Slot) !void {
+    const h = slot.model.handle orelse return;
+    const m = model.of(@import("../arch/handle.zig").trunk(h)) catch return;
+    const r = if (slot.request) |*req| req.as(.mistral5) orelse &m.own else &m.own;
+    m.last_captured_slot = r.offload_slot;
+    m.last_captured_pos = r.cache.pos;
+}
+
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const m = model.of(xfm) catch return null;
     const r = if (slot.request) |*req| req.as(.mistral5) orelse return null else &m.own;
+    if (m.kv_offload) |rt| r.offload_rt = rt;
+    m.last_restoring_req = r;
     return .{ .rec = @import("../arch/prefix.zig").recurrent("mistral5", r), .log_tag = "[mistral5-prefix]" };
 }
 

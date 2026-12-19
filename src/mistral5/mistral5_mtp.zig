@@ -172,17 +172,20 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
     if (!prime_only) try api.asyncEval(&.{x});
     const attn_in = try o.rms(x, w.attention_norm, eps);
     if (prime_only) {
-        const cache = &reqs[0].cache.dsaSlice()[m.config.num_dsa_blocks];
+        const mtp_slot = m.config.num_dsa_blocks;
+        const cache = &reqs[0].cache.dsaSlice()[mtp_slot];
         const pos: c_int = @intCast(pos_or_step);
         const aw = w.attention;
         try idx_mod.writeIndexKeys(o.s, attn_in, idxWeights(aw), cache.index, pos, head_cfg.dsa.norm_eps);
-        if (aw.qkv_proj != null) {
+        const kv_pair: [2]Arr = if (aw.qkv_proj != null) blk: {
             const qkv = try projectQkv(&o, attn_in, aw);
-            try attn_mod.writeKv(qkv[1], qkv[2], cache.kv, pos);
+            break :blk .{ qkv[1], qkv[2] };
+        } else .{ try fwd.linear(&o, attn_in, aw.wk), try fwd.linear(&o, attn_in, aw.wv) };
+        if (reqs[0].offload_rt) |rt| {
+            const req_slot = reqs[0].offload_slot orelse return error.InvalidSlot;
+            try rt.appendKv(req_slot, @intCast(mtp_slot), kv_pair[0], kv_pair[1], pos_or_step);
         } else {
-            const k = try fwd.linear(&o, attn_in, aw.wk);
-            const v = try fwd.linear(&o, attn_in, aw.wv);
-            try attn_mod.writeKv(k, v, cache.kv, pos);
+            try attn_mod.writeKv(kv_pair[0], kv_pair[1], cache.kv, pos);
         }
         return api.none;
     }
@@ -236,6 +239,49 @@ pub fn needsScores(reqs: []const *Request, step: usize) bool {
 
 fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Arr) !Arr {
     const w = m.weights.mtp.?.attention;
+    const mtp_slot = m.config.num_dsa_blocks;
+    const offload = @import("mistral5_offload.zig");
+    var any_offload = false;
+    for (reqs) |req| {
+        if (req.offload_rt != null) {
+            any_offload = true;
+            break;
+        }
+    }
+    if (any_offload) {
+        var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), m.config.mtp.?.dsa.norm_eps, needsScores(reqs, step));
+        defer proj.deinit();
+        var picks_arr: [max_slots]?Arr = @splat(null);
+        defer for (picks_arr[0..reqs.len]) |p| if (p) |ids| api.free(ids);
+        var preps: [max_slots]offload.PreparedAttn = @splat(.{});
+        defer for (preps[0..reqs.len]) |*pr| pr.deinit();
+        for (reqs, 0..) |req, b| {
+            const cache = &req.cache.dsaSlice()[mtp_slot];
+            const pos_u = req.cache.pos - 1 + step;
+            picks_arr[b] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, @intCast(pos_u));
+            if (req.offload_rt) |rt| {
+                const req_slot = req.offload_slot orelse return error.InvalidSlot;
+                preps[b] = try rt.prepareAttention(req_slot, @intCast(mtp_slot), pos_u, 1, picks_arr[b], false, false);
+            }
+        }
+        const qkv = try projectQkv(o, x, w);
+        const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
+        for (reqs, 0..) |req, b| {
+            var tmp: Ops = .{ .s = o.s };
+            defer tmp.deinit();
+            var a: [3]Arr = undefined;
+            for (qkv, &a) |v, *dst| dst.* = try tmp.own(try model_mod.rows(v, b, b + 1));
+            if (req.offload_rt) |rt| {
+                const dst = try tmp.own(try model_mod.rows(out, b, b + 1));
+                api.free(try rt.finishAttention(&preps[b], a[0], a[1], a[2], picks_arr[b], dst, false, false));
+            } else {
+                const cache = &req.cache.dsaSlice()[mtp_slot];
+                try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, @intCast(req.cache.pos - 1 + step), picks_arr[b], out, @intCast(b));
+            }
+        }
+        return fwd.linear(o, out, w.wo);
+    }
+
     const qkv = try projectQkv(o, x, w);
     var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), m.config.mtp.?.dsa.norm_eps, needsScores(reqs, step));
     defer proj.deinit();
@@ -243,7 +289,7 @@ fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Ar
     for (reqs, 0..) |req, b| {
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
-        const cache = &req.cache.dsaSlice()[m.config.num_dsa_blocks];
+        const cache = &req.cache.dsaSlice()[mtp_slot];
         const pos: c_int = @intCast(req.cache.pos - 1 + step);
         const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, pos);
         defer if (picks) |ids| api.free(ids);

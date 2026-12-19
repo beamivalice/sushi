@@ -160,6 +160,18 @@ pub fn policyOf(config: *const model.ModelConfig) types.Policy {
     };
 }
 
+/// Static admission floor (`PageGeometry.requiredSlabs * page_bytes`) and page alignment for `config`.
+/// Returns `null` when `config` has no offloadable KV geometry.
+pub fn minSlabPool(config: *const model.ModelConfig, kv_bits: u8) ?struct { min_bytes: u64, page_bytes: u64 } {
+    const g = pageGeometry(config, kv_bits);
+    if (g.offloaded_layers == 0 or g.page_bytes == 0) return null;
+    const page: u64 = g.page_bytes;
+    return .{
+        .min_bytes = g.requiredSlabs(@max(config.max_concurrent, 1), types.auto_lru_headroom_slabs) *| page,
+        .page_bytes = page,
+    };
+}
+
 /// D97's pre-load KV-offload plan, stamped onto `config` before any ledger term is priced (live: `applyModelSettings`;
 /// offline: `memory_bill.compute` via `BillEnv`): `--kv-offload on` on an arch with offloadable KV sets
 /// `kv_offload_active` and the deterministic `kv_offload_slab_bytes` (`types.autoSlabPoolBytes` at `max_concurrent`,
@@ -168,12 +180,14 @@ pub fn policyOf(config: *const model.ModelConfig) types.Policy {
 pub fn planOnConfig(config: *model.ModelConfig, cfg: types.Config, kv_bits: u8, avail_room: u64, override_bytes: u64) void {
     config.kv_offload_active = false;
     config.kv_offload_slab_bytes = 0;
+    config.kv_offload_slab_pinned = false;
     if (cfg.mode != .on or !@import("../cooler_side.zig").onEngine(config)) return;
     const g = pageGeometry(config, kv_bits);
     if (g.offloaded_layers == 0) return;
     const bytes = types.autoSlabPoolBytes(g, @max(config.max_concurrent, 1), avail_room, override_bytes);
     if (bytes == 0) return;
     config.kv_offload_slab_bytes = bytes;
+    config.kv_offload_slab_pinned = override_bytes != 0;
     config.kv_offload_active = true;
 }
 
