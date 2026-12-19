@@ -913,15 +913,10 @@ pub const G1_SG8X8_W6A16_SOURCE: [:0]const u8 =
     \\const device ushort* meta = (const device ushort*)(wp + K / 128 * 24);
     \\constexpr int splits = 12;
     \\const uint sub = (sg % 2) * 4 + col / 2;
-    \\threadgroup uint4 tg_book_u4[256];
-    \\const uint tid = sg * 32u + lane;
-    \\auto next = fast6_g1_load16(wp + (sg >> 1u) * 24u, meta[sg >> 1u], sub);
-    \\if (tid < 256u) tg_book_u4[tid] = ((const constant uint4*)FAST6_G1_BOOK_BF16)[tid];
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const threadgroup bfloat* tg_book = (const threadgroup bfloat*)tg_book_u4;
+    \\auto next = fast6_g1_load16(wp + sg / 2 * 24, meta[sg / 2], sub);
     \\simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     \\for (uint k = sg * 64; k < uint(K); k += splits * 64) {
-    \\  const int g = int(k >> 7u);
+    \\  const int g = k / 128;
     \\  const auto cur = next;
     \\  const int ahead = g + splits / 2;
     \\  if (k + splits * 64 < uint(K)) next = fast6_g1_load16(wp + ahead * 24, meta[ahead], sub);
@@ -931,7 +926,7 @@ pub const G1_SG8X8_W6A16_SOURCE: [:0]const u8 =
     \\  const uint4 a = *(const device uint4*)(xp + int64_t(min(int(col), M - 1)) * K);
     \\  const uint4 b = *(const device uint4*)(xp + int64_t(min(int(col + 1), M - 1)) * K);
     \\  bfloat4 q[4];
-    \\  fast6_g1_decode16_tg(cur, tg_book, sub, q[0], q[1], q[2], q[3]);
+    \\  fast6_g1_decode16(cur, FAST6_G1_BOOK_BF16, sub, q[0], q[1], q[2], q[3]);
     \\  #pragma clang loop unroll(full)
     \\  for (short i = 0; i < 8; i++) {
     \\    simdgroup_bfloat8x8 weights, acts;
