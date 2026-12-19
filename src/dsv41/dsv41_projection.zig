@@ -5,7 +5,6 @@ const mlx = @import("../mlx.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const kernels = @import("dsv41_kernels.zig");
 const catalog = @import("../metallib_catalog.zig");
-const plan_api = @import("../tensor/plan/plan_api.zig");
 const Active = @import("../ablation.zig").Active;
 const Scope = sc_mod.Scope;
 const A = sc_mod.A;
@@ -35,53 +34,43 @@ pub fn clearDirCache() void {
     dir_cache_next = 0;
 }
 
-fn catalogDtype(dt: mlx.mlx_dtype) ?catalog.Dtype {
-    return switch (dt) {
-        .bfloat16 => .bfloat16,
-        .float16 => .float16,
-        .float32 => .float32,
-        else => null,
-    };
-}
-
 var abl_proj_ready_cache: [3]std.atomic.Value(u8) = @splat(.init(0));
 
 fn ablProjReady(dt: mlx.mlx_dtype) bool {
-    const idx: usize = switch (dt) {
-        .bfloat16 => 0,
-        .float16 => 1,
-        .float32 => 2,
+    const slot: struct { idx: usize, odt: catalog.Dtype } = switch (dt) {
+        .bfloat16 => .{ .idx = 0, .odt = .bfloat16 },
+        .float16 => .{ .idx = 1, .odt = .float16 },
+        .float32 => .{ .idx = 2, .odt = .float32 },
         else => return false,
     };
-    const cached = abl_proj_ready_cache[idx].load(.acquire);
+    const cached = abl_proj_ready_cache[slot.idx].load(.acquire);
     if (cached != 0) return cached == 2;
-    const odt = catalogDtype(dt) orelse return false;
     var r: catalog.Resolved = undefined;
     const ok = catalog.resolve(
         "dsv41_abl_proj",
         &.{
-            .{ .name = "x", .dtype = odt },
+            .{ .name = "x", .dtype = slot.odt },
             .{ .name = "dir", .dtype = .float32 },
             .{ .name = "cst", .dtype = .float32 },
         },
-        &.{odt},
-        &.{.{ .name = "OT", .value = .{ .dtype = odt } }},
+        &.{slot.odt},
+        &.{.{ .name = "OT", .value = .{ .dtype = slot.odt } }},
         &r,
     );
-    abl_proj_ready_cache[idx].store(if (ok) 2 else 1, .release);
+    abl_proj_ready_cache[slot.idx].store(if (ok) 2 else 1, .release);
     return ok;
 }
 
 /// Returns a scope-owned handle to `active.direction` `[D]` (f32) on GPU, caching immutable
-/// loaded profiles (`hash != 0`) outside dry recording so residual writes avoid re-uploading 20 KB per call.
+/// loaded profiles (`hash != 0`) outside active planning so residual writes avoid re-uploading 20 KB per call.
 pub fn directionArray(sc: *Scope, active: Active) !A {
     const shape = [_]c_int{@intCast(active.direction.len)};
-    if (active.hash == 0 or plan_api.session.mode == .dry) {
+    if (active.hash == 0 or mlx.engine.planActive()) {
         return sc.floats(active.direction, &shape);
     }
     const ptr = @intFromPtr(active.direction.ptr);
     const len = active.direction.len;
-    const on_engine = mlx.engine.isStream(sc.s);
+    const on_engine = mlx.engine.isStream(sc.s) or mlx.engine.active;
     const sctx = sc.s.ctx;
     for (dir_cache) |e| {
         if (e.arr.ctx != null and e.ptr == ptr and e.len == len and e.hash == active.hash and e.stream == sctx and e.on_engine == on_engine) {
@@ -112,13 +101,6 @@ fn sameActive(a: ?Active, b: ?Active) bool {
     return x.hash == y.hash and x.profile_idx == y.profile_idx and x.strength == y.strength and x.direction.ptr == y.direction.ptr and x.direction.len == y.direction.len;
 }
 
-fn projectOps(sc: *Scope, y: A, active: Active, dir: A) !A {
-    const x = try sc.astype(y, .float32);
-    const dot = try sc.matmul(x, try sc.expand(dir, 1));
-    const delta = try sc.mul(try sc.mul(dot, try sc.f(active.strength)), dir);
-    return sc.astype(try sc.sub(x, delta), mlx.mlx_array_dtype(y));
-}
-
 pub fn project(sc: *Scope, y: A, active: Active) !A {
     const sh = mlx.getShape(y);
     if (sh.len == 0 or sh[sh.len - 1] < 0 or @as(usize, @intCast(sh[sh.len - 1])) != active.direction.len)
@@ -131,7 +113,10 @@ pub fn project(sc: *Scope, y: A, active: Active) !A {
     if (kernel_ok) {
         return kernels.ablProject(sc, y, dir, active.strength);
     }
-    return projectOps(sc, y, active, dir);
+    const x = try sc.astype(y, .float32);
+    const dot = try sc.matmul(x, try sc.expand(dir, 1));
+    const delta = try sc.mul(try sc.mul(dot, try sc.f(active.strength)), dir);
+    return sc.astype(try sc.sub(x, delta), dt);
 }
 
 pub fn write(sc: *Scope, y: A, scalar: ?Active) !A {

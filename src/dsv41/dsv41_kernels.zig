@@ -7882,12 +7882,6 @@ pub const ABL_PROJ_SOURCE =
 
 var abl_proj_def = Def{ .name = "dsv41_abl_proj", .ins = &.{ "x", "dir", "cst" }, .outs = &.{"out"}, .source = ABL_PROJ_SOURCE };
 
-pub fn ablProjThreads(d: usize) usize {
-    const tg: usize = if (d <= 64) 32 else if (d <= 512) 64 else if (d <= 2048) 128 else 256;
-    const gen = device.current().generation;
-    return if (gen > 0 and gen <= 14) @min(tg, 256) else tg;
-}
-
 /// Fused directional ablation projection on `x` `[..., D]` with unit `dir` `[D]` (f32) and scalar `strength`.
 pub fn ablProject(sc: *Scope, x: A, dir: A, strength: f32) !A {
     const sh = mlx.getShape(x);
@@ -7900,7 +7894,7 @@ pub fn ablProject(sc: *Scope, x: A, dir: A, strength: f32) !A {
     }
     if (rows == 0) return sc.share(x);
     const dt = mlx.mlx_array_dtype(x);
-    const tg = ablProjThreads(D);
+    const tg: usize = if (D <= 64) 32 else if (D <= 512) 64 else if (D <= 2048) 128 else 256;
     const cst = try f32Const(sc, &.{strength});
     var o: [1]A = undefined;
     try launch(sc, &abl_proj_def, &.{ x, dir, cst }, &.{.{ .shape = sh, .dt = dt }}, .{ tg, rows, 1 }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "OT", .dt = dt }}, &o);
