@@ -262,6 +262,25 @@ fn isMultiWave(config: *const ModelConfig, c: *const Config) bool {
     return !c.hybridProbe() and config.expert_streaming and !config.expert_resident;
 }
 
+fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
+    const rows = chunk *| ranks;
+    const metadata = rows *| (8 * @sizeOf(u32)); // order, window and descriptor
+    const up = 4 * h;
+    const plane = 4 * l;
+    const in_place = rows *| (up + plane);
+    if (!@import("sushi_device").current().has(.matrix_g17)) return metadata +| in_place;
+
+    // Joined requests can reach NAX even when each slot pays for a single token.
+    const mid = h + h / 128 * 4;
+    const stage = rows *| (up + mid);
+    const overlap = @max(mid * ranks, plane); // compact input during W2 or mixed output during finish
+    const down = chunk *| (plane * ranks + overlap);
+    // A short final chunk can need both planes even when the full chunk does not.
+    const split_tokens = if (h >= 256) @min(chunk, @import("mistral5_pair1_moe.zig").single_int8_rows / ranks) else 0;
+    const split = split_tokens *| (2 * plane * ranks + overlap);
+    return metadata +| @max(in_place, stage, down, split);
+}
+
 fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     if (chunk == 0) return 0;
     const streams = chunk *| c.wide_res.num_streams *| c.dim *| @sizeOf(f32);
@@ -275,16 +294,12 @@ fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     const h: u64 = if (isPair1(c)) std.mem.alignForward(u64, c.moe.expert_hidden_dim, 128) else c.moe.expert_hidden_dim;
     const l: u64 = c.moe.latent_dim;
     // Routed MoE peak per (token, rank) pair:
-    // - PAIR1 reuses the FP32 up-projection in place, keeping one FP32 hidden buffer, one FP32 latent buffer,
-    //   and per-route order/windows/desc (<= 8 u32) live simultaneously.
     // - MXFP4 NAX (M5 matrix_g17) quantizes the hidden activation to INT8 + FP32 block-32 scales (h + h/8)
     //   alongside the FP32 output (4*l); multi-wave streaming adds wave_latent (2*l) or 3x FP32 concat/take (12*l).
     // - Non-NAX MXFP4 (dense `mistral5_moe.project` and ragged `mistral5_lossless_kernels`) materializes
     //   the routed hidden activation in FP32 (4*h) alongside the FP32 down-projection output (4*l);
     //   multi-wave streaming (`StreamEngine.runWave`) additionally holds `wave_latent` (2*l, plus `x_f32` 4*l on dense).
-    const routed: u64 = if (isPair1(c))
-        (h +| l) *| @sizeOf(f32) +| @sizeOf(u32) * 8
-    else if (moeUsesNax(c, chunk))
+    const routed: u64 = if (moeUsesNax(c, chunk))
         if (multi_wave) @max(h +| h / 8 +| l *| 6, l *| 12) else h +| h / 8 +| l *| @sizeOf(f32)
     else blk: {
         const base = (h +| l) *| @sizeOf(f32);
@@ -293,7 +308,8 @@ fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     };
     // A previous FP32 sum survives while the next PAIR1 wave runs.
     const accumulator: u64 = if (isPair1(c) and multi_wave) l *| @sizeOf(f32) else 0;
-    const moe_peak = chunk *| (accumulator +| @as(u64, c.moe.top_k) *| routed +|
+    const routes = if (isPair1(c)) pair1Scratch(chunk, c.moe.top_k, h, l) else chunk *| c.moe.top_k *| routed;
+    const moe_peak = routes +| chunk *| (accumulator +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
     const dense_peak = chunk *| c.hidden_dim *| 6 +|
         if (!@import("sushi_device").current().has(.matrix_g17) and chunk >= 512) @as(u64, 192 << 20) else 0;
@@ -539,8 +555,9 @@ test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs
         try t.expectEqual(@as(u64, 2600) * mb, non_nax_raw);
         try t.expectEqual(non_nax_raw, non_nax_lossless);
         try t.expect(non_nax_raw > nax_8192);
-        // PAIR1 stays unchanged across NAX and remains strictly above non-NAX MXFP4.
-        try t.expectEqual(pair1_nax, prefillScratchBytes(&pair1_nano, 8192));
+        // NAX staging overlaps FP32 up with INT8 hidden and one scale per 128 values.
+        const extra = (4096 + 32 * 4 - 768 * 4) * 10 * 8192;
+        try t.expectEqual(prefillScratchBytes(&pair1_nano, 8192) + extra * 5 / 4, pair1_nax);
         try t.expect(prefillScratchBytes(&pair1_nano, 64) > prefillScratchBytes(&raw_nano, 64));
 
         // Issue #1199: 8193-token warm + 96 reply at 8192-row chunks must cover the 2551 MB (--no-mtp raw)
@@ -640,7 +657,8 @@ test "mistral5 Flash non-NAX bills FP32 routed hidden for lossless, PAIR1, and m
         const lossless_8192 = prefillScratchBytes(&lossless_flash, 8192);
         try t.expectEqual(@as(u64, 4670) * mb, raw_8192);
         try t.expectEqual(raw_8192, lossless_8192);
-        try t.expectEqual(pair1_nax_8192, prefillScratchBytes(&pair1_flash, 8192));
+        const extra = (7168 + 56 * 4 - 1536 * 4) * 10 * 8192;
+        try t.expectEqual(prefillScratchBytes(&pair1_flash, 8192) + extra * 5 / 4, pair1_nax_8192);
         try t.expect(prefillScratchBytes(&pair1_flash, 64) > prefillScratchBytes(&raw_flash, 64));
 
         var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .mistral5 = lossless_flash, .expert_streaming = true, .expert_resident = true };
@@ -672,9 +690,12 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
     const no_nax = dev.forceMatrix(false);
     defer no_nax.end();
 
-    // Non-NAX Nano-95B resident scratch scales linearly with MoE peak (dsa_peak is strictly dominated at every rung).
-    try t.expectEqual(@as(u64, 162 * mb + mb / 2), prefillScratchBytes(&raw_nano, 512));
-    try t.expectEqual(@as(u64, 325 * mb), prefillScratchBytes(&raw_nano, 1024));
+    // Dense scratch dominates at the first two rungs, then the routed peak takes over.
+    const dense_per_row = 3072 * (3 * 4 + 6) + 12288 * 6;
+    for ([_]u64{ 512, 1024 }) |rows| {
+        const dense = 192 * mb + rows * dense_per_row;
+        try t.expectEqual(dense + dense / 4, prefillScratchBytes(&raw_nano, rows));
+    }
     try t.expectEqual(@as(u64, 650 * mb), prefillScratchBytes(&raw_nano, 2048));
     try t.expectEqual(@as(u64, 1300 * mb), prefillScratchBytes(&raw_nano, 4096));
 
@@ -726,4 +747,19 @@ test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down 
     // Verify prefillChunkCap leaves >= 512 MiB safety floor after KV + scratch on 32 GB @ 100K.
     const cap_32 = prefillChunkCap(&mc, active + 2160 * mb, active, kv_100k_mtp, 0).?;
     try t.expect(kv_100k_mtp + cap_32 + 512 * mb <= 2160 * mb);
+}
+
+test "mistral5 PAIR1 split finish holds two scattered planes and the mixed output" {
+    const nax = @import("sushi_device").forceMatrix(true);
+    defer nax.end();
+    var c = try Config.parseParamsJson(std.testing.allocator, fixtures.config);
+    defer c.deinit(std.testing.allocator);
+    c.pack = .{ .expert_format = .pair1 };
+    c.moe.expert_hidden_dim = 256;
+    c.moe.latent_dim = 2048;
+    c.moe.top_k = 16;
+    const finish = (2 * 256 + 16) * 2048 * 4;
+    const metadata = 256 * 8 * 4;
+    const other = 16 * (3072 * (3 * 4 + 6) + 256 * 4);
+    try std.testing.expectEqual((finish + metadata + other) * 5 / 4, prefillScratchBytes(&c, 16));
 }
