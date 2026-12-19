@@ -345,12 +345,41 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     return d.hex();
 }
 
+fn sessionBytes(config: *const Config, kv_bits: u64) ?u64 {
+    const c = config.mistral5 orelse return null;
+    const mtp_on = config.stream_mtp_head and c.mtp != null;
+    if (config.kv_offload_active and bill.pageGeometryFor(&c, mtp_on).offloaded_layers > 0) {
+        return bill.indexBytesPerToken(&c, mtp_on) +| bill.pageIndexBytesPerToken(&c, mtp_on);
+    }
+    return bill.stateBytesPerToken(&c, kv_bits) +| if (mtp_on) bill.drafterBytesPerToken(&c) else 0;
+}
+
+fn slotRing(config: *const Config, _: u64) ?u64 {
+    const c = config.mistral5 orelse return null;
+    return bill.gdpStateBytes(&c);
+}
+
+fn transientReserve(config: *const Config, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
+    const c = config.mistral5 orelse return null;
+    const fwd = @min(chunk, @max(seq, 1));
+    const mtp_on = config.stream_mtp_head and c.mtp != null;
+    const base = if (config.kv_offload_active and bill.pageGeometryFor(&c, mtp_on).offloaded_layers > 0)
+        bill.ledgerTermsOffloaded(&c, kv_bits, 1, 0, mtp_on)
+    else
+        bill.ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp_on);
+    const total = bill.ledgerTerms(config, kv_bits, fwd) orelse return null;
+    return total.fixed -| base.fixed;
+}
+
 pub const kernel_traits: traits.KernelTraits = .{};
 pub const billing_traits = traits.make(traits.BillingTraits, .{
     .cooler_pipeline_scope = coolerPipelineScope,
     .load_ships_head = shipsHead,
     .load_warmup = bill.loadWarmup,
     .request_bill = bill.requestBill,
+    .session_bytes = sessionBytes,
+    .slot_ring = slotRing,
+    .transient_reserve = transientReserve,
     .disk_token_bytes = bill.diskTokenBytes,
     .checkpoints_required = prefix.checkpointsRequired,
     .checkpoint_reserve = prefix.checkpointReserve,
@@ -429,6 +458,24 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     config.stream_mtp_head = true;
     try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2", cacheLayoutNamespace(&config).?);
     try std.testing.expect(!std.mem.eql(u8, plain, cacheLayoutNamespace(&config).?));
+
+    // Billing hooks expose un-re-quantized FP8 DSA + MTP rates, offloaded index-only rates, GDP ring, and prefill scratch.
+    const c = config.mistral5.?;
+    const m_plain = blk: {
+        config.stream_mtp_head = false;
+        config.kv_offload_active = false;
+        break :blk billing_traits.session_bytes.?(&config, 4).?;
+    };
+    try std.testing.expectEqual(bill.stateBytesPerToken(&c, 8), m_plain);
+    try std.testing.expectEqual(m_plain, billing_traits.session_bytes.?(&config, 16).?);
+    config.stream_mtp_head = true;
+    try std.testing.expectEqual(bill.stateBytesPerToken(&c, 8) + bill.drafterBytesPerToken(&c), billing_traits.session_bytes.?(&config, 4).?);
+    config.kv_offload_active = true;
+    try std.testing.expectEqual(bill.indexBytesPerToken(&c, true) + bill.pageIndexBytesPerToken(&c, true), billing_traits.session_bytes.?(&config, 4).?);
+    config.stream_mtp_head = false;
+    try std.testing.expectEqual(bill.indexBytesPerToken(&c, false) + bill.pageIndexBytesPerToken(&c, false), billing_traits.session_bytes.?(&config, 8).?);
+    try std.testing.expectEqual(bill.gdpStateBytes(&c), billing_traits.slot_ring.?(&config, 4).?);
+    try std.testing.expectEqual(bill.prefillScratchBytes(&c, 512), billing_traits.transient_reserve.?(&config, 8, 512, 1024).?);
 }
 
 test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {

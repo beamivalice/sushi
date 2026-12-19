@@ -1525,7 +1525,7 @@ pub fn applyStreamingPlan(config: *ModelConfig, plan: StreamingPlan, budget_byte
     arch_config.adoptPlan(config);
     settings_resolve.resolveConcurrency(config);
     config.expert_cache_bytes = plan.cache.cache_bytes;
-    config.expert_ssd_budget_bytes = if (plan.resolved.ledger != null) budget_bytes else 0;
+    config.expert_ssd_budget_bytes = if (plan.resolved.ledger != null and !plan.cache.resident) budget_bytes else 0;
     config.expert_workspace_bytes = plan.cache.workspace_bytes;
     config.expert_bounce_bytes = plan.cache.bounce_bytes;
     config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(config, plan.cache.prefill_peak_bytes);
