@@ -2508,18 +2508,30 @@ fn gemmG1W16Tile(
 /// so large N-tiled prefill projections never trigger a late pipeline compile inside a request.
 pub fn warmNonNaxGemmTile(s: mlx.mlx_stream) !void {
     if (!mlx.engine.isStream(s)) return;
+    const api = @import("tensor/api.zig");
     const wi: WeightInfo = .{ .n = 64, .k = 128, .k_words = 26, .is_g1 = true };
-    const w16 = try mlx.zeros(&[_]c_int{ 64, 128 }, .float16, s);
-    defer _ = mlx.mlx_array_free(w16);
-    const sc = try mlx.zeros(&[_]c_int{64}, .float32, s);
-    defer _ = mlx.mlx_array_free(sc);
+    const w16 = try api.zeros(&.{ 64, 128 }, .float16);
+    defer api.free(w16);
+    const sc = try api.zeros(&.{64}, .float32);
+    defer api.free(sc);
     for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |in_dt| {
-        const x = try mlx.zeros(&[_]c_int{ 1, 128 }, in_dt, s);
-        defer _ = mlx.mlx_array_free(x);
+        const x = try api.zeros(&.{ 1, 128 }, in_dt);
+        defer api.free(x);
         const y = try gemmG1W16Tile(s, x, w16, sc, wi, 1, .bfloat16, 0, 64, .{});
-        defer _ = mlx.mlx_array_free(y);
-        try mlx.check(mlx.mlx_array_eval(y));
+        defer api.free(y);
+        try api.evalAll(&.{y});
     }
+}
+
+fn sliceG1Scales(s: mlx.mlx_stream, sc: mlx.mlx_array, n0: c_int, end: c_int) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    if (mlx.mlx_array_ndim(sc) == 2) {
+        try mlx.check(mlx.mlx_slice(&out, sc, &.{ 0, n0 }, 2, &.{ 1, end }, 2, &.{ 1, 1 }, 2, s));
+    } else {
+        try mlx.check(mlx.mlx_slice(&out, sc, &.{n0}, 1, &.{end}, 1, &.{1}, 1, s));
+    }
+    return out;
 }
 
 fn tiledG1W16(
@@ -2562,9 +2574,8 @@ fn tiledG1W16(
             _ = mlx.mlx_array_free(y);
             y = out;
         } else {
-            var sc_slice = mlx.mlx_array_new();
+            const sc_slice = try sliceG1Scales(s, scc, n0, n0 + tile.n);
             defer _ = mlx.mlx_array_free(sc_slice);
-            try mlx.check(mlx.mlx_slice(&sc_slice, scc, &.{n0}, 1, &.{n0 + tile.n}, 1, &.{1}, 1, s));
             const out = try gemmG1W16(s, act_in, w16, sc_slice, tile, rows, out_dtype);
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
@@ -4525,5 +4536,41 @@ test "fast6_dense: non-NAX sg8x8_f16 matches CPU ref for M=1..8 and tail N" {
             const tol: f32 = if (c.out_dt == .bfloat16) 8.0e-3 else 1.5e-3;
             try testing.expect(cpuRelL2(ref, got) < tol);
         }
+    }
+}
+
+test "fast6_dense: CPU tiled G1 scales select the last axis for both ranks" {
+    if (!mlx.enable_mlx) return error.SkipZigTest;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const data = [_]f32{ 1, 2, 3, 4 };
+    for ([_][]const c_int{ &.{4}, &.{ 1, 4 } }) |shape| {
+        const sc = try mlx.newData(&data, shape, .float32);
+        defer _ = mlx.mlx_array_free(sc);
+        const tail = try sliceG1Scales(s, sc, 2, 4);
+        defer _ = mlx.mlx_array_free(tail);
+        try mlx.check(mlx.mlx_array_eval(tail));
+        try testing.expectEqual(2, mlx.mlx_array_size(tail));
+        try testing.expectEqualSlices(f32, data[2..], mlx.mlx_array_data_float32(tail).?[0..2]);
+    }
+}
+
+test "fast6_dense: CPU tiled G1 Flash widths and warm bindings" {
+    for ([_]c_int{ 5632, 22528 }) |k| {
+        const n: c_int = if (k == 5632) 22528 else 5632;
+        const chunk = nTileChunkForW16(n, k);
+        try testing.expect(chunk > 0 and chunk < n and @mod(chunk, 64) == 0);
+        try testing.expect(chunk * k * 2 <= g1_dequant_max_w16_bytes);
+        try testing.expect((chunk + 64) * k * 2 > g1_dequant_max_w16_bytes);
+    }
+    for ([_]custom.Dtype{ .float16, .bfloat16 }) |dt| {
+        var resolved: custom.Resolved = undefined;
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_gemm_f16_tile", &.{
+            .{ .name = "x", .dtype = dt },
+            .{ .name = "w16", .dtype = .float16 },
+            .{ .name = "sc", .dtype = .float32 },
+            .{ .name = "off", .dtype = .int32 },
+        }, &.{.bfloat16}, &.{.{ .name = "T", .value = .{ .dtype = dt } }}, &resolved));
+        try testing.expectEqual(0, resolved.intSlice().len + resolved.flagSlice().len);
     }
 }

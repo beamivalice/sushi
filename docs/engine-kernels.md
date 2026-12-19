@@ -172,12 +172,19 @@ includes padded block metadata, so use `inDimFor` with the scales to recover the
 width. `fast6_g1_tables.zig` holds the shared decode tables. GEMV uses split K for
 outputs up to 1024 channels. The NAX path uses register tiles through 64 rows and
 threadgroup tiles above that. The GEMV row count and NAX tile size specialize static
-array bounds and thread assignments.
+array bounds and thread assignments. For BF16 inputs at 2–8 rows, NAX uses native
+8×8 SIMD groups when K is at least 768 and N exceeds 1024 and is divisible by eight.
+
+At 512 or more rows on non-NAX devices, the FP16 GEMM path dequantizes up to
+128 MiB of weights at a time. Larger projections split N at 64-channel boundaries.
+Cooler writes each tile directly into the full output and warms both FP16 and BF16
+inputs for BF16 output. Legacy MLX slices the last axis of either scale shape
+(`[N]` or `[1, N]`) and concatenates tile outputs when they fit the 128 MiB limit.
 
 Mistral 5 fuses H128 rotation and INT8 row quantization into the residual read or
 MLP activation only on NAX above eight rows. The activation kernel covers widths
 through 16,896. Flash's 24,576-wide activation uses standalone quantization on
-NAX. Non-NAX devices keep BF16 activations for GEMV at every row count.
+NAX. Non-NAX devices use W6A16 for FAST6-G1 projections.
 
 ## Batched Qwen4 decode overlap
 
