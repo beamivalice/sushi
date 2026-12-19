@@ -85,22 +85,26 @@ pub fn streamedLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
         const layers: u64 = @intCast(config.expertLayerCount());
         if (config.expert_cache_bytes -| per_slot < layers *| config.expert_shape.layer_floor_bytes) return b.min;
     }
+    const can_alias = bills_ledger.canTailAliasNow(config);
     const kv = bills_policy.defaultKvBits(config);
     const ladder_min: u32 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
     const base_chunk: u32 = @min(b.min, ladder_min);
     const base_floor = warmChunkPeakBytes(config, kv, base_chunk);
-    const floor_arena = bills_ledger.tailAliasedArenaBytes(
-        config,
-        if (b.min == base_chunk) base_floor else warmChunkPeakBytes(config, kv, b.min),
-        base_floor,
-        base_floor,
-    );
-    const cap = bills_ledger.streamedPreferredChunkCapFor(config, b);
+    const raw_floor = if (b.min == base_chunk) base_floor else warmChunkPeakBytes(config, kv, b.min);
+    const floor_arena = if (can_alias)
+        bills_ledger.tailAliasedArenaBytes(config, raw_floor, base_floor, base_floor)
+    else
+        raw_floor;
+    const cap = if (can_alias) bills_ledger.streamedPreferredChunkCapFor(config, b) else bills_ledger.streamedPreferredChunkCap(b);
     var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     for (bills_ledger.staticChunkCandidates(b, &cands_buf)) |c| {
         if (c <= b.min) break;
         if (c > cap) continue;
-        const net = bills_ledger.tailAliasedArenaBytes(config, warmChunkPeakBytes(config, kv, c), base_floor, base_floor);
+        const raw_c = warmChunkPeakBytes(config, kv, c);
+        const net = if (can_alias)
+            bills_ledger.tailAliasedArenaBytes(config, raw_c, base_floor, base_floor)
+        else
+            raw_c;
         const delta = net -| floor_arena;
         if (config.expert_cache_bytes >= bills_ledger.streamedArenaCacheRatio(c) *| delta or delta <= per_slot) return c;
     }
@@ -110,16 +114,19 @@ pub fn streamedLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
 /// Arena bytes reserved beside a static-bill ledger load before load-time plan recording:
 /// `warmFloorChunkBytes` (`b.min`) on resident/pinned/floor loads, or `streamedLedgerArenaChunk(config)`
 /// on streamed static-bill loads so marginal expert slots do not displace a wider prefill chunk rung (#1156).
-/// On tail-aliasing streamed Cooler loads (`tailAliasesWideArena`, e.g. DSv4.1 STQ with CED), returns the
+/// On tail-aliasing streamed Cooler loads (`canTailAliasNow`, e.g. sole-owner DSv4.1 STQ with CED), returns the
 /// conservative post-aliasing net arena bytes (`tailAliasedArenaBytes`) matching `ArenaHost.mount(..., .within_wide)`
 /// so `--memory-budget-gb` does not double-bill decoder expert slabs that alias into the wide arena tail (#1207).
 pub fn ledgerArenaFloorBytes(config: *const model_mod.ModelConfig) u64 {
     const kv = bills_policy.defaultKvBits(config);
     const chunk = streamedLedgerArenaChunk(config);
     const unaliased = warmChunkPeakBytes(config, kv, chunk);
-    if (!bills_ledger.tailAliasesWideArena(config)) return unaliased;
-    const ladder_min: u32 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
-    const base_chunk: u32 = @min(chunk, ladder_min);
+    if (!bills_ledger.canTailAliasNow(config)) return unaliased;
+    var bbuf: [256]u8 = undefined;
+    const base_chunk: u32 = switch (bills_ledger.prefillChunkBounds(&bbuf, config)) {
+        .bounds => |b| bills_ledger.tailAliasBaseChunk(b),
+        .refused => @min(chunk, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]),
+    };
     const base_floor = if (chunk == base_chunk) unaliased else warmChunkPeakBytes(config, kv, base_chunk);
     return bills_ledger.tailAliasedArenaBytes(config, unaliased, base_floor, base_floor);
 }

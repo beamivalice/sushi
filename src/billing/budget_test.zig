@@ -2140,3 +2140,116 @@ test "resident-expert priority shrinks auto kv_offload_slab_bytes before spillin
     try testing.expectEqual(@as(u64, 0), ev_auto.config.kv_offload_slab_bytes % floor.page_bytes);
     try testing.expect(ev_auto.breakdown.total_need_bytes + budget_mod.resident_kv_slab_headroom_reserve_bytes <= tight_budget);
 }
+
+test "applyStreamingPlan clears expert_ssd_budget_bytes on resident plans even when gb96/gb128 tier pins 80/108 GiB" {
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const tp0: TestPreflight = .{};
+    const roomy = bills_machine.BudgetLimits{ .wired_limit = 125_000 << 20, .ceiling = 125 * GiB, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
+    const small_need = 40 * GiB;
+    // Intentional tier contract: gb96/gb128 keep 80/108 GiB defaults (`dsv41_bills_test` issue #1156).
+    const d96 = ramDefaultBudget(.gb96, small_need, 4 * GiB, roomy, tp0.needPlanner());
+    try t.expectEqual(80 * GiB, d96.bytes);
+    const d128 = ramDefaultBudget(.gb128, small_need, 4 * GiB, roomy, tp0.needPlanner());
+    try t.expectEqual(108 * GiB, d128.bytes);
+
+    // applyStreamingPlan clears expert_ssd_budget_bytes on resident plans even when ledger is non-null.
+    var cfg: ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48, .num_experts = 512, .num_experts_per_tok = 8 };
+    const res_plan: budget_mod.StreamingPlan = .{
+        .layout = .exl3_k4,
+        .split = .{ .trunk = 4 * GiB, .mtp = 0 },
+        .vision = .{},
+        .resolved = .{
+            .cache_bytes = 20 * GiB,
+            .ledger = .{
+                .budget_bytes = 108 * GiB,
+                .trunk_bytes = 4 * GiB,
+                .mtp_bytes = 0,
+                .vision_bytes = 0,
+                .workspace_bytes = 0,
+                .selected_bytes = 0,
+                .bounce_bytes = 0,
+                .pool_bytes = 0,
+                .kept_bytes = 0,
+                .cache_bytes = 20 * GiB,
+                .slots_per_layer = 512,
+                .resident = true,
+            },
+        },
+        .cache = .{ .resident = true, .slots_per_layer = 512, .expert_bytes = 0, .cache_bytes = 20 * GiB, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0 },
+    };
+    budget_mod.applyStreamingPlan(&cfg, res_plan, 108 * GiB);
+    try t.expectEqual(@as(u64, 0), cfg.expert_ssd_budget_bytes);
+}
+
+test "chunkHoldingContext applies tail-aliasing only when canTailAliasNow holds" {
+    try test_note.needArchs(&.{"qwen4"});
+    const bills = @import("root.zig");
+    const ledger_mod = @import("ledger.zig");
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    defer {
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+        settings_resolve.launch.prefill_chunk_min = saved_min;
+    }
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = 8192;
+
+    var cfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hidden_size = 2560,
+        .num_experts = 512,
+        .num_experts_per_tok = 8,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .expert_streaming = true,
+        .expert_cache_bytes = 24 * GiB,
+        .expert_borrow_bytes = 12 * GiB,
+        .cooler = .{ .for_test = true },
+    };
+    var bbuf: [256]u8 = undefined;
+    const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    const MockArena = struct {
+        fn at(_: *anyopaque, chunk: u32) anyerror!u64 {
+            return switch (chunk) {
+                512 => 1000 * MiB,
+                1024 => 1452 * MiB,
+                2048 => 2109 * MiB,
+                4096 => 3748 * MiB,
+                else => 7200 * MiB,
+            };
+        }
+        var tok: u8 = 0;
+        const iface: bills.ArenaAt = .{ .ctx = &tok, .at = at };
+    };
+    const kv = bills_policy.defaultKvBits(&cfg);
+    const req_4k = bills_ledger.ledgerTermsAt(&cfg, kv, 4096).?.at(65_536);
+    const eff_4k = bills_ledger.tailAliasedMeasuredArenaBytes(&cfg, 3748 * MiB, 1000 * MiB);
+    const held: u64 = 20 * GiB;
+    const budget = held + eff_4k + req_4k + 64 * MiB;
+    try t.expect(budget < held + 3748 * MiB + req_4k);
+
+    var l1: ledger_mod.Ledger = .{};
+    l1.setBudget(budget);
+    l1.open_sole_arena = true;
+    l1.open_mount_room = 10 * GiB;
+    defer l1.letGo();
+    cfg.static_ledger = &l1;
+    defer cfg.static_ledger = null;
+
+    try t.expectEqual(@as(?u32, 4096), try bills_ledger.chunkHoldingContext(&cfg, bounds, 8192, 65_536, held, budget, MockArena.iface));
+    l1.open_sole_arena = false;
+    try t.expect((try bills_ledger.chunkHoldingContext(&cfg, bounds, 8192, 65_536, held, budget, MockArena.iface)) != @as(?u32, 4096));
+}

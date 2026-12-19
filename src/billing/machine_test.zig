@@ -972,3 +972,44 @@ test "promisedActive avoids double-counting physically-allocated static-ledger .
     l_a.letGo();
     try t.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
 }
+
+test "wireCap ignores user_wire_margin when declared wired_limit outranks user_wire" {
+    const t = std.testing;
+    const mib: u64 = 1 << 20;
+    const gib: u64 = 1 << 30;
+    const limits: machine.BudgetLimits = .{
+        .wired_limit = 34_000 * mib,
+        .ceiling = 34_000 * mib,
+        .ceiling_name = "iogpu.wired_limit_mb",
+        .margin = 512 * mib,
+        .user_wire = 30_537_217_474,
+        .user_wire_name = "vm.global_user_wire_limit",
+        .user_wire_margin = gib,
+    };
+    try t.expectEqual(@as(u64, std.math.maxInt(u64)), limits.wireCap());
+    const ceiling_cap = limits.ceiling -| limits.margin;
+    try t.expectEqual(ceiling_cap, @min(ceiling_cap, limits.wireCap()));
+
+    // Undeclared wired_limit still enforces user_wire - user_wire_margin.
+    var undeclared = limits;
+    undeclared.wired_limit = 0;
+    try t.expectEqual(undeclared.user_wire - gib, undeclared.wireCap());
+
+    // Declared wired_limit strictly below user_wire also keeps user_wire - user_wire_margin.
+    var below = limits;
+    below.wired_limit = 20_000 * mib;
+    try t.expectEqual(below.user_wire - gib, below.wireCap());
+}
+
+test "wiredLimitMbThatFits uses 4 GiB floor on <= 36 GiB Macs and 12 GB floor above" {
+    const t = std.testing;
+    const gib: u64 = 1 << 30;
+    // 32 GiB Mac: 26 GiB fits within 32 - 4 = 28 GiB; 30 GiB does not.
+    try t.expect(machine.wiredLimitMbThatFits(26 * gib, 0, 32 * gib) != null);
+    try t.expectEqual(@as(?u64, null), machine.wiredLimitMbThatFits(30 * gib, 0, 32 * gib));
+    // 36 GiB Mac: 30 GiB fits within 36 - 4 = 32 GiB; 34 GiB does not.
+    try t.expect(machine.wiredLimitMbThatFits(30 * gib, 0, 36 * gib) != null);
+    try t.expectEqual(@as(?u64, null), machine.wiredLimitMbThatFits(34 * gib, 0, 36 * gib));
+    // 128 GiB Mac: keeps 12 GB floor (118 GiB rejected).
+    try t.expectEqual(@as(?u64, null), machine.wiredLimitMbThatFits(118 * gib, 0, 128 * gib));
+}

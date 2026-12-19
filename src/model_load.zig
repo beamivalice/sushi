@@ -611,6 +611,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     if (streamed) {
         if (params.config.kv_offload_active) {
+            const prev_stream_mtp = params.config.stream_mtp_head;
+            defer params.config.stream_mtp_head = prev_stream_mtp;
+            const mtp = settings.mtpChoiceFor(params.mtp, params.config);
+            if (!params.config.stream_mtp_head and mtp.on) {
+                const head_supported = if (load_catalog) |c|
+                    streaming.streamedHeadSupportedFromCatalog(sch.io, sch.allocator, c, params.config)
+                else
+                    streaming.streamedHeadSupportedAt(sch.io, sch.allocator, params.config, params.model_dir);
+                if (settings.mtpStreamingVerdict(mtp, head_supported) == .keep)
+                    params.config.stream_mtp_head = true;
+            }
             var pf_reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
             settings.replanKvOffloadForStreamedBudget(params.config, streaming_budget.bytes, pf_reader.read());
         }

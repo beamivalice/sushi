@@ -143,9 +143,13 @@ pub fn replanKvOffloadForHeadroom(config: *ModelConfig, weights_bytes: u64, avai
         server_state.kvOffloadRamOverrideBytes(),
     );
     // When `solveMemoryBudgetForPack` already carved `prev_slab` out of the streamed expert cache,
-    // never grow past what was reserved for `kv_offload_slab_bytes` (only allow shrinking to fit `avail_bytes`).
-    if (config.expert_streaming and prev_slab > 0 and server_state.kvOffloadRamOverrideBytes() == 0 and config.kv_offload_slab_bytes > prev_slab) {
-        config.kv_offload_slab_bytes = prev_slab;
+    // never grow past what was reserved for `kv_offload_slab_bytes` (only allow shrinking to fit `avail_bytes`),
+    // while never clamping below the current geometry's static admission minimum (e.g. after `stream_mtp_head` turns on).
+    const kv_bits: u8 = @intCast(bills_policy.defaultKvBits(config));
+    const min_bytes: u64 = if (arch_kv_offload.minSlabPool(config, kv_bits)) |m| m.min_bytes else 0;
+    const cap_slab = @max(prev_slab, min_bytes);
+    if (config.expert_streaming and prev_slab > 0 and server_state.kvOffloadRamOverrideBytes() == 0 and config.kv_offload_slab_bytes > cap_slab) {
+        config.kv_offload_slab_bytes = cap_slab;
     }
 }
 
@@ -1267,6 +1271,14 @@ test "replanKvOffloadForHeadroom accounts for streamed expert_cache + workspace 
     try testing.expect(cfg.kv_offload_slab_bytes <= pre_solve_slab);
     try testing.expect(cfg.kv_offload_slab_bytes <= 600 * mib);
     try testing.expect(held + cfg.kv_offload_slab_bytes + 1_700 * mib < gpu_limit_32g);
+
+    // If `stream_mtp_head` enables after the pre-solve replan, never clamp below the new geometry's `min_bytes`.
+    var mtp_cfg = cfg;
+    mtp_cfg.stream_mtp_head = true;
+    const min_with_mtp = arch_kv_offload.minSlabPool(&mtp_cfg, @intCast(bills_policy.defaultKvBits(&mtp_cfg))).?.min_bytes;
+    mtp_cfg.kv_offload_slab_bytes = min_with_mtp -| 64 * mib;
+    replanKvOffloadForHeadroom(&mtp_cfg, trunk_mtp, gpu_limit_32g);
+    try testing.expect(mtp_cfg.kv_offload_slab_bytes >= min_with_mtp);
 }
 
 test "tpConfigDigest distinguishes resolved max_concurrent across TP ranks" {

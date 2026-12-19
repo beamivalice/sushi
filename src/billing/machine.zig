@@ -370,8 +370,10 @@ pub fn billMarginBytes() u64 {
 /// ledger term the owned-bytes count lacks.
 pub const USER_WIRE_MARGIN_BYTES: u64 = 1 << 30;
 
-/// RAM a suggested user-wire limit leaves to the rest of the system.
+/// RAM a suggested user-wire limit leaves to the rest of the system on Macs over 36 GiB.
 const USER_WIRE_RAM_FLOOR_BYTES: u64 = 12_000_000_000;
+/// RAM a suggested user-wire limit leaves on <= 36 GiB Macs (matches `standardWiredLimitMb`).
+const USER_WIRE_SMALL_RAM_FLOOR_BYTES: u64 = 4 << 30;
 
 /// PURE: the one-line warning for a load whose wired bytes pass macOS's user-wire cap, else null.
 /// The one way sushi tells a user to raise the GPU limit: the two user-wire limits move with it, or the lower of them
@@ -408,10 +410,11 @@ pub fn wireLimitMbFor(bytes: u64) u64 {
 }
 
 /// The `iogpu.wired_limit_mb` (MB) that holds `needed` beside `beside`, or null past what this Mac may wire (its RAM
-/// less `USER_WIRE_RAM_FLOOR_BYTES`; `total_ram` 0 is unread). Every sysctl a refusal or warning suggests comes from it.
+/// less `USER_WIRE_RAM_FLOOR_BYTES`, or 4 GiB on `<= 36 GiB` Macs; `total_ram` 0 is unread). Every sysctl a refusal or warning suggests comes from it.
 pub fn wiredLimitMbThatFits(needed: u64, beside: u64, total_ram: u64) ?u64 {
     const mb = wireLimitMbFor(needed +| beside);
-    if (total_ram > 0 and mb << 20 > total_ram -| USER_WIRE_RAM_FLOOR_BYTES) return null;
+    const floor: u64 = if (total_ram <= 36 << 30) USER_WIRE_SMALL_RAM_FLOOR_BYTES else USER_WIRE_RAM_FLOOR_BYTES;
+    if (total_ram > 0 and mb << 20 > total_ram -| floor) return null;
     return mb;
 }
 
@@ -437,11 +440,13 @@ pub const BudgetLimits = struct {
     /// What a step-down by `free` is said to fit (`RamDefault.bound_by`).
     free_name: []const u8 = "free RAM",
 
-    /// The user-wire cap a default budget holds, less its margin. A declared GPU limit above the user-wire sysctls
-    /// outranks them: Metal keeps pages past that cap resident, only unwired.
+    /// The user-wire cap a default budget holds, less its margin. A declared GPU limit at or above the user-wire sysctl
+    /// outranks it: Metal keeps pages past that cap resident, only unwired, so `ceiling_cap` governs without subtracting
+    /// `user_wire_margin` or blaming `vm.*_user_wire_limit`.
     pub fn wireCap(self: BudgetLimits) u64 {
         if (self.user_wire == 0) return std.math.maxInt(u64);
-        return @max(self.user_wire, self.wired_limit) -| self.user_wire_margin;
+        if (self.wired_limit > 0 and self.wired_limit >= self.user_wire) return std.math.maxInt(u64);
+        return self.user_wire -| self.user_wire_margin;
     }
 };
 

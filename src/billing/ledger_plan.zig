@@ -365,6 +365,12 @@ fn choiceCanTailAlias(config: *const model_mod.ModelConfig, choice: anytype) boo
     return ledger_mod.unseenBeside(config.static_ledger) == 0;
 }
 
+/// Whether tail-aliasing credit is currently legal for `config`: requires `tailAliasesWideArena(config)`,
+/// sole wide-arena ownership (`open_sole_arena` on an open ledger), and no other active static ledger.
+pub fn canTailAliasNow(config: *const model_mod.ModelConfig) bool {
+    return choiceCanTailAlias(config, .{});
+}
+
 /// Transient GPU room available for `ArenaHost.mount`'s `Core.arenaFor` allocation before `installAliasedLayers`
 /// frees replaced decoder slabs, less `choice.kv_slab`; null when no separate machine mount ceiling is provided.
 fn choiceMountRoom(config: *const model_mod.ModelConfig, choice: anytype) ?u64 {
@@ -380,7 +386,7 @@ fn choiceMountRoom(config: *const model_mod.ModelConfig, choice: anytype) ?u64 {
     return r -| choiceSlab(choice);
 }
 
-fn tailAliasBaseChunk(b: ChunkBounds) u32 {
+pub fn tailAliasBaseChunk(b: ChunkBounds) u32 {
     const ladder_min: u32 = settings_resolve.static_chunk_rungs[settings_resolve.static_chunk_rungs.len - 1];
     return @min(b.min, ladder_min);
 }
@@ -699,11 +705,31 @@ pub fn staticChunkRefusalLine(buf: []u8, min: u32, needed: u64, free: u64, conte
 /// Null when none does.
 pub fn chunkHoldingContext(config: *const model_mod.ModelConfig, b: ChunkBounds, chosen: u32, tokens: u64, held: u64, budget: u64, arena: anytype) anyerror!?u32 {
     const kv = bills_policy.defaultKvBits(config);
+    const can_alias = canTailAliasNow(config);
+    const mount_room: ?u64 = if (config.static_ledger) |l| blk: {
+        const r = l.open_mount_room orelse break :blk null;
+        break :blk r -| config.kv_offload_slab_bytes;
+    } else null;
+    const base_chunk = tailAliasBaseChunk(b);
+    var probed_base: ?u64 = null;
     var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     for (staticChunkCandidates(b, &buf)) |c| {
         if (c >= chosen) continue;
+        const a = if (c == base_chunk and probed_base != null)
+            probed_base.?
+        else
+            try arena.of(c);
+        if (c == base_chunk and probed_base == null) probed_base = a;
+        const eff_a = if (can_alias and (mount_room == null or a <= mount_room.?)) blk: {
+            const base_a = probed_base orelse b2: {
+                const v = try arena.of(base_chunk);
+                probed_base = v;
+                break :b2 v;
+            };
+            break :blk tailAliasedMeasuredArenaBytes(config, a, base_a);
+        } else a;
         const t = ledgerTermsAt(config, kv, c).?;
-        if (held +| (try arena.of(c)) +| t.at(tokens) <= budget) return c;
+        if (held +| eff_a +| t.at(tokens) <= budget) return c;
     }
     return null;
 }

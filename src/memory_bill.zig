@@ -1247,7 +1247,7 @@ fn sizeOffLedgerAdmission(
     report.request_fixed_bytes = fixed_req;
     report.request_points_bytes = 0;
 
-    const base_weights = report.weights_and_slots_total_bytes;
+    const base_weights = report.weights_and_slots_total_bytes +| report.kv_offload_slab_bytes;
     const sizer_chunk: u32 = bills_mlx.billedPrefillChunk(
         config,
         kv_bits,
@@ -1499,17 +1499,22 @@ pub fn compute(
     );
 
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
+    report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
     const reserved_slab = config.kv_offload_slab_bytes;
-    const held = load_settings.streamedHeldBytes(&config, report.weights_resident_total_bytes);
-    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), effective_budget -| held);
+    const held = @max(
+        load_settings.streamedHeldBytes(&config, report.weights_resident_total_bytes),
+        report.weights_and_slots_total_bytes,
+    );
+    const kv_bits_u8: u8 = @intCast(bills_policy.defaultKvBits(&config));
+    bill_env.planKvOffload(&config, kv_bits_u8, effective_budget -| held);
+    const min_slab: u64 = if (arch_kv_offload.minSlabPool(&config, kv_bits_u8)) |m| m.min_bytes else 0;
+    const cap_slab = @max(reserved_slab, min_slab);
     if (config.expert_streaming and reserved_slab > 0 and bill_env.kv_offload_ram_override_bytes == 0)
-        config.kv_offload_slab_bytes = @min(reserved_slab, config.kv_offload_slab_bytes);
+        config.kv_offload_slab_bytes = @min(cap_slab, config.kv_offload_slab_bytes);
     settings_resolve.resolvePrefixCacheWith(&config, resolve_env);
     report.max_concurrent = @max(1, config.max_concurrent);
     report.kv_offload_active = config.kv_offload_active;
     report.kv_offload_slab_bytes = config.kv_offload_slab_bytes;
-
-    report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
     report.host_restore_points_bytes = if (is_ledger) bills_policy.heldPointsBill(&config) else 0;
     report.vision_encode_bytes = if (vision_on) arch_media.largestImageEncodeBytes(&config) else 0;
 
@@ -2110,4 +2115,28 @@ test "memory-bill: off-ledger dense path refuses zero-token fits cleanly and rej
     try testing.expect(!r_over.fits);
     try testing.expect(r_over.refusal_reason != null);
     try testing.expect(std.mem.indexOf(u8, r_over.refusal_reason.?, "--ctx-size ") != null);
+}
+
+test "memory-bill: sizeOffLedgerAdmission includes kv_offload_slab_bytes in model bill and total need" {
+    const a = testing.allocator;
+    var cfg: ModelConfig = .{ .model_type = "dense_test", .max_position_embeddings = 32768 };
+    var report: Report = .{
+        .pack_path = try a.dupe(u8, ""),
+        .model_type = try a.dupe(u8, "dense_test"),
+        .gpu_arch = try a.dupe(u8, "applegpu_g17d"),
+        .budget_source = try a.dupe(u8, "test"),
+        .kv_quant_name = try a.dupe(u8, "fp16"),
+        .engine = .mlx,
+        .kv_bits = 16,
+        .window_tokens = 32768,
+        .weights_and_slots_total_bytes = 8 * GiB,
+        .kv_offload_slab_bytes = 1 * GiB,
+        .max_concurrent = 1,
+    };
+    defer report.deinit(a);
+    var early: ?[]u8 = null;
+    defer if (early) |e| a.free(e);
+    try sizeOffLedgerAdmission(a, &report, &cfg, .{ .ctx_size = 1024 }, 16, 32 * GiB, .{ .min = 512, .max = 512 }, &early);
+    try testing.expectEqual(9 * GiB + report.wide_arena_bytes, report.model_bill_bytes);
+    try testing.expectEqual(report.model_bill_bytes + report.kv_total_bytes, report.total_need_bytes);
 }
