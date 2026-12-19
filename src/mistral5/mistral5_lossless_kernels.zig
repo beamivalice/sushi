@@ -184,6 +184,62 @@ const projection_body =
     \\for(uint s=0;s<width;s++)
     \\    act_off[s]=s<ns?(FUSE_ACT?(slots[s]/uint(TOPK))*K:uint(slots[s])*uint(PITCH)):0u;
     \\const device uint4 *wb=reinterpret_cast<const device uint4*>(w+bank);
+    \\if constexpr (width>1) {
+    \\    if(ns==1){
+    \\        uint act_off0=FUSE_ACT?(slots[0]/uint(TOPK))*K:uint(slots[0])*uint(PITCH);
+    \\        float2 sum0={};
+    \\        #pragma clang loop unroll(disable)
+    \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+    \\            uint4 words[2];
+    \\            float sw[2];
+    \\            #pragma unroll
+    \\            for(uint c=0;c<2;c++){
+    \\                uint row=row_c[c];
+    \\                words[c]=wb[row*blocks+b];
+    \\                sw[c]=m5_load_scale(meta,row*blocks+b,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
+    \\            }
+    \\            #pragma clang loop unroll(disable)
+    \\            for(uint j=0;j<4;j++){
+    \\                float4 a,d;
+    \\                if constexpr (sizeof(x[0])==2) {
+    \\                    if(ACT_ALIGNED16){
+    \\                        uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off0)[4*b+j];
+    \\                        a=float4(as_type<bfloat4>(raw_act.xy));
+    \\                        d=float4(as_type<bfloat4>(raw_act.zw));
+    \\                    } else {
+    \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
+    \\                        a=float4(act[0]); d=float4(act[1]);
+    \\                    }
+    \\                } else {
+    \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
+    \\                    a=float4(act[0]); d=float4(act[1]);
+    \\                }
+    \\                #pragma unroll
+    \\                for(uint c=0;c<2;c++){
+    \\                    uint v=words[c].x;
+    \\                    words[c]=words[c].yzwx;
+    \\                    float4 lo,hi;
+    \\                    #pragma unroll
+    \\                    for(uint i=0;i<4;i++){
+    \\                        lo[i]=m5_fp4[(v>>(4*i))&15];
+    \\                        hi[i]=m5_fp4[(v>>(16+4*i))&15];
+    \\                    }
+    \\                    sum0[c]=fma(dot(lo,a)+dot(hi,d),sw[c],sum0[c]);
+    \\                }
+    \\            }
+    \\        }
+    \\        float2 y=sum0;
+    \\        #pragma unroll
+    \\        for(ushort i=8;i;i>>=1) y+=simd_shuffle_xor(y,i);
+    \\        size_t dst=size_t(slots[0])*(FUSE_ACT?uint(PITCH):N);
+    \\        if(lane%lanes==0){
+    \\            #pragma unroll
+    \\            for(uint c=0;c<2;c++) if(col+c<N)
+    \\                out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
+    \\        }
+    \\        return;
+    \\    }
+    \\}
     \\float2 sum[width]={};
     \\#pragma clang loop unroll(disable)
     \\for(uint b=lane%lanes;b<blocks;b+=lanes){
@@ -210,8 +266,20 @@ const projection_body =
     \\        }
     \\        #pragma unroll
     \\        for(uint s=0;s<width;s++) if(s<ns){
-    \\            const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
-    \\            float4 a=float4(act[0]),d=float4(act[1]);
+    \\            float4 a,d;
+    \\            if constexpr (sizeof(x[0])==2) {
+    \\                if(ACT_ALIGNED16){
+    \\                    uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off[s])[4*b+j];
+    \\                    a=float4(as_type<bfloat4>(raw_act.xy));
+    \\                    d=float4(as_type<bfloat4>(raw_act.zw));
+    \\                } else {
+    \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
+    \\                    a=float4(act[0]); d=float4(act[1]);
+    \\                }
+    \\            } else {
+    \\                const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
+    \\                a=float4(act[0]); d=float4(act[1]);
+    \\            }
     \\            #pragma unroll
     \\            for(uint c=0;c<2;c++)
     \\                sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
@@ -416,7 +484,10 @@ const params: @FieldType(custom.KernelSpec, "params") = &.{
 };
 
 const decode_x: custom.InputSlot = .{ .name = "x", .ty = .{ .param = "X" } };
-const decode_params = params ++ &[_]custom.ParamSpec{.{ .name = "X", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } }};
+const decode_params = params ++ &[_]custom.ParamSpec{
+    .{ .name = "X", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } },
+    .{ .name = "ACT_ALIGNED16", .kind = .fc_bool },
+};
 
 pub const specs: []const custom.KernelSpec = &.{
     .{
@@ -533,6 +604,9 @@ const Plan = struct {
         var cfg = try p.config(up, false);
         const args = p.buffers(up) ++ .{x};
         if (p.routes) |r| return api.launch1(try kernel(specs[2]), &(args ++ r), &cfg);
+        // K and PITCH are multiples of 32 elements (>=64B for BF16), so every row shares element 0's mod-16 alignment.
+        const act_aligned16 = if (api.engine.byteOffset(x)) |off| off % 16 == 0 else false;
+        try cfg.addTemplate("ACT_ALIGNED16", .{ .boolean = act_aligned16 });
         if (p.groups) |g| return api.launch1(try kernel(specs[7]), &(args ++ .{g}), &cfg);
         return api.launch1(try kernel(specs[0]), &(args ++ .{p.ids}), &cfg);
     }
@@ -1180,4 +1254,100 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
 
 test "mistral5 lossless m5_scale guards E8M0 NaN sentinel 0xFF" {
     try std.testing.expect(std.mem.indexOf(u8, decoder_header, "(v==255u)?NAN:") != null);
+}
+
+test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5, 8" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const n = 128;
+    var rng = std.Random.DefaultPrng.init(2026);
+    var values: [8 * n]f32 = undefined;
+    for (&values) |*v| v.* = rng.random().float(f32) * 2 - 1;
+    var bytes: [n * n / 2]u8 = undefined;
+    rng.random().bytes(&bytes);
+    const w = try api.newData(&bytes, &.{bytes.len}, .uint8);
+    defer api.free(w);
+    const widths = try api.newData(&[_]u32{ n, n }, &.{2}, .uint32);
+    defer api.free(widths);
+    const zero = try api.newData(&[_]u32{ 0, 0 }, &.{2}, .uint32);
+    defer api.free(zero);
+    const modes = try api.newData(&[_]u8{ 0, 1 }, &.{2}, .uint8);
+    defer api.free(modes);
+    const raw = try api.newData(&@as([n * 4]u8, @splat(121)), &.{n * 4}, .uint8);
+    defer api.free(raw);
+    var packed_codes: [n]u8 = @splat(0x24);
+    packed_codes[0] = 3;
+    const codes = try api.newData(&packed_codes, &.{n}, .uint8);
+    defer api.free(codes);
+    const offsets = try api.newData(&[_]u32{ 0, 0, 1 }, &.{3}, .uint32);
+    defer api.free(offsets);
+    const table = try api.newData(&[_]u8{ 118, 120, 0, 0, 119, 122, 124, 0 }, &.{8}, .uint8);
+    defer api.free(table);
+    const keys = try api.newData(&@as([4]u32, @splat(0)), &.{4}, .uint32);
+    defer api.free(keys);
+    const scales = Scales{ .raw = raw, .codes = codes, .scale_mode = modes, .lut = table, .row_base = raw, .row_off = zero, .esc_off = offsets, .esc_idx = keys, .esc_val = table };
+    const bank = RaggedBank{ .max_h = n, .expert_h = widths, .w1_data = w, .w2_data = w, .w1_offs16 = zero, .w2_offs16 = zero, .ws1_offs = zero, .ws2_offs = zero, .ws1 = scales, .ws2 = scales };
+
+    for ([_]c_int{ 1, 2, 3, 4, 5, 8 }) |count| {
+        var routes: [8]u32 = @splat(0);
+        // Exercise both ns==1 (expert 1) and multi-row groups (expert 0: 1..4 per group, split at 4).
+        if (count >= 2) routes[0] = 1;
+        const ids = try api.newData(&routes, &.{ count, 1 }, .uint32);
+        defer api.free(ids);
+        const x_f32 = try api.newData(&values, &.{ count, n }, .float32);
+        defer api.free(x_f32);
+        const x_bf16 = try api.astype(x_f32, .bfloat16);
+        defer api.free(x_bf16);
+        // Independent FP32 reference widened from the same BF16 values (bypasses BF16 uint4/bfloat4 load path).
+        const x_ref_f32 = try api.astype(x_bf16, .float32);
+        defer api.free(x_ref_f32);
+        const p = Plan{ .bank = bank, .ids = ids, .l = n, .topk = 1, .rows = count, .limit = 16 };
+        var grouped = p;
+        grouped.groups = try groupSmall(ids, count);
+        defer api.free(grouped.groups.?);
+
+        // W1 (bfloat16 input, FUSE_ACT=1) and W2 (float32 input, FUSE_ACT=0).
+        const h_ind = try p.project(x_ref_f32, true);
+        defer api.free(h_ind);
+        const h_ref = try p.project(x_bf16, true);
+        defer api.free(h_ref);
+        const h_grp = try grouped.project(x_bf16, true);
+        defer api.free(h_grp);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_ref)));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_grp)));
+
+        const y_ref = try p.project(h_ind, false);
+        defer api.free(y_ref);
+        const y_grp = try grouped.project(h_grp, false);
+        defer api.free(y_grp);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, y_ref)), std.mem.sliceAsBytes(try api.data(f32, y_grp)));
+
+        // Unaligned contiguous BF16 offset view (4 elements = 8 bytes into backing buffer) exercises ACT_ALIGNED16=false.
+        if (count == 2 or count == 5) {
+            const total: c_int = count * n;
+            var padded: [8 * n + 4]f32 = @splat(0);
+            @memcpy(padded[4 .. 4 + @as(usize, @intCast(total))], values[0..@intCast(total)]);
+            const pad_f32 = try api.newData(&padded, &.{total + 4}, .float32);
+            defer api.free(pad_f32);
+            const pad_bf16 = try api.astype(pad_f32, .bfloat16);
+            defer api.free(pad_bf16);
+            const flat_unaligned = try api.slice(pad_bf16, &.{4}, &.{total + 4}, &.{1});
+            defer api.free(flat_unaligned);
+            const x_unaligned = try api.reshape(flat_unaligned, &.{ count, n });
+            defer api.free(x_unaligned);
+            try std.testing.expectEqual(@as(usize, 8), api.engine.byteOffset(x_unaligned).? % 16);
+
+            const h_u_ref = try p.project(x_unaligned, true);
+            defer api.free(h_u_ref);
+            const h_u_grp = try grouped.project(x_unaligned, true);
+            defer api.free(h_u_grp);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_u_ref)));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_u_grp)));
+        }
+    }
 }
