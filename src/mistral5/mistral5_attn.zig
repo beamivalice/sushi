@@ -433,46 +433,76 @@ fn attentionSource(comptime slab: bool) []const u8 {
 
 const split_merge_head =
     \\size_t slot=(size_t(t)*N_HEADS+h)*16u+sp;
-    \\if(lane==0) { tmp[0][sg]=m; tmp[0][4+sg]=z; }
+    \\if(lane==0) { tmp_mz[0][sg]=m; tmp_mz[0][4+sg]=z; }
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\float peak=-INFINITY, total=0, w[4];
     \\#pragma clang loop unroll(full)
-    \\for(uint i=0;i<4;i++) peak=max(peak,tmp[0][i]);
+    \\for(uint i=0;i<4;i++) peak=max(peak,tmp_mz[0][i]);
     \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<4;i++) {
-    \\    float mass=tmp[0][4+i];
-    \\    w[i]=mass>0 ? precise::exp(tmp[0][i]-peak) : 0.f;
+    \\    float mass=tmp_mz[0][4+i];
+    \\    w[i]=mass>0 ? precise::exp(tmp_mz[0][i]-peak) : 0.f;
     \\    total+=w[i]*mass;
     \\}
     \\if(tid==0) { part_ml[slot*2]=peak; part_ml[slot*2+1]=total; }
 ;
 
-const split_merge = split_merge_head ++ "\n" ++
+const split_merge =
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<8;i++) {
+    \\    uint c=lane+32u*i;
+    \\    tmp[sg][c+(c>>5u)]=acc[i];
+    \\}
+    \\size_t slot=(size_t(t)*N_HEADS+h)*16u+sp;
+    \\if(lane==0) { tmp_mz[0][sg]=m; tmp_mz[0][4+sg]=z; }
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float peak=-INFINITY, total=0, w[4];
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<4;i++) peak=max(peak,tmp_mz[0][i]);
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<4;i++) {
+    \\    float mass=tmp_mz[0][4+i];
+    \\    w[i]=mass>0 ? precise::exp(tmp_mz[0][i]-peak) : 0.f;
+    \\    total+=w[i]*mass;
+    \\}
+    \\if(tid==0) { part_ml[slot*2]=peak; part_ml[slot*2+1]=total; }
     \\#pragma clang loop unroll(full)
     \\for(uint block=0;block<2;block++) {
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(full)
-    \\    for(uint i=0;i<4;i++) tmp[sg][lane+32*i]=acc[4*block+i];
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    float value=0;
-    \\    #pragma clang loop unroll(full)
-    \\    for(uint i=0;i<4;i++) value+=w[i]*tmp[i][tid];
-    \\    part_out[slot*256u+block*128u+tid]=value;
+    \\    uint c=block*128u+tid;
+    \\    uint cp=c+(c>>5u);
+    \\    float value=w[0]*tmp[0][cp]+w[1]*tmp[1][cp]+w[2]*tmp[2][cp]+w[3]*tmp[3][cp];
+    \\    part_out[slot*256u+c]=value;
     \\}
 ;
 
-const split_merge_c8 = split_merge_head ++ "\n" ++
+const split_merge_c8 =
+    \\if(r) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\{
+    \\    uint base0=qoff+(lane>>2u);
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint j=0;j<4;j++) {
+    \\        tmp[sg][base0+j]=val0[r][j];
+    \\        tmp[sg][base0+4u+j]=val1[r][j];
+    \\    }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float peak=-INFINITY, total=0, w[4];
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<4;i++) peak=max(peak,tmp_mz[r][i]);
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<4;i++) {
+    \\    float mass=tmp_mz[r][4+i];
+    \\    w[i]=mass>0 ? precise::exp(tmp_mz[r][i]-peak) : 0.f;
+    \\    total+=w[i]*mass;
+    \\}
+    \\size_t slot=(size_t(t)*N_HEADS+h)*16u+sp;
+    \\if(tid==0) { part_ml[slot*2]=peak; part_ml[slot*2+1]=total; }
     \\#pragma clang loop unroll(full)
     \\for(uint block=0;block<2;block++) {
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if((lane>>4u)==block) {
-    \\        uint off=(lane&15u)*8u;
-    \\        *reinterpret_cast<threadgroup float4*>(&tmp[sg][off])=acc0;
-    \\        *reinterpret_cast<threadgroup float4*>(&tmp[sg][off+4u])=acc1;
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    float value=w[0]*tmp[0][tid]+w[1]*tmp[1][tid]+w[2]*tmp[2][tid]+w[3]*tmp[3][tid];
-    \\    part_out[slot*256u+block*128u+tid]=value;
+    \\    uint c=block*128u+tid;
+    \\    uint cp=c+(c>>5u);
+    \\    float value=w[0]*tmp[0][cp]+w[1]*tmp[1][cp]+w[2]*tmp[2][cp]+w[3]*tmp[3][cp];
+    \\    part_out[slot*256u+c]=value;
     \\}
 ;
 
@@ -508,40 +538,50 @@ fn splitBody(comptime slab: bool) []const u8 {
         \\}
     ++ "\n" ++ batchedRowLoopHead(slab, "lo", "hi", "4u", "true") ++ "\n" ++
         \\    uint2 k_raw=*reinterpret_cast<const device uint2*>(row_base+qoff);
-        \\    uint2 v_raw=*reinterpret_cast<const device uint2*>(row_base+256u+qoff);
         \\    const device float* scales=reinterpret_cast<const device float*>(row_base+512u);
         \\    float k_sc=scales[half_idx]*16.0f;
-        \\    float v_sc=scales[2u+half_idx]*256.0f;
-        \\    float4 k0=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.x)));
-        \\    float4 k1=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.y)));
+        \\    float dots[heads];
+        \\    {
+        \\        float4 k0=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.x)));
+        \\        #pragma clang loop unroll(full)
+        \\        for(uint r=0;r<heads;r++) dots[r]=dot(as_type<float4>(uint4(q0[r])<<16u),k0);
+        \\    }
+        \\    {
+        \\        float4 k1=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.y)));
+        \\        #pragma clang loop unroll(full)
+        \\        for(uint r=0;r<heads;r++) dots[r]+=dot(as_type<float4>(uint4(q1[r])<<16u),k1);
+        \\    }
         \\    float a_arr[heads], bv_arr[heads];
         \\    #pragma clang loop unroll(full)
         \\    for(uint r=0;r<heads;r++) {
-        \\        float4 qr0=as_type<float4>(uint4(q0[r])<<16u);
-        \\        float4 qr1=as_type<float4>(uint4(q1[r])<<16u);
-        \\        float dotp=(dot(qr0,k0)+dot(qr1,k1))*k_sc;
-        \\        float s=simd_sum(dotp), next=max(s,peaks[r]);
+        \\        float s=simd_sum(dots[r]*k_sc), next=max(s,peaks[r]);
         \\        float a=masses[r]>0.f ? precise::exp(peaks[r]-next) : 0.f;
         \\        float b=precise::exp(s-next);
         \\        a_arr[r]=a;
-        \\        bv_arr[r]=b*v_sc;
+        \\        bv_arr[r]=b;
         \\        masses[r]=masses[r]*a+b;
         \\        peaks[r]=next;
         \\    }
-        \\    float4 v0=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.x)));
-        \\    float4 v1=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.y)));
-        \\    #pragma clang loop unroll(full)
-        \\    for(uint r=0;r<heads;r++) {
-        \\        val0[r]=a_arr[r]*val0[r]+bv_arr[r]*v0;
-        \\        val1[r]=a_arr[r]*val1[r]+bv_arr[r]*v1;
+        \\    uint2 v_raw=*reinterpret_cast<const device uint2*>(row_base+256u+qoff);
+        \\    float v_sc=scales[2u+half_idx];
+        \\    {
+        \\        float4 v0=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.x)))*256.0f;
+        \\        #pragma clang loop unroll(full)
+        \\        for(uint r=0;r<heads;r++) val0[r]=a_arr[r]*val0[r]+(bv_arr[r]*v_sc)*v0;
         \\    }
+        \\    {
+        \\        float4 v1=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.y)))*256.0f;
+        \\        #pragma clang loop unroll(full)
+        \\        for(uint r=0;r<heads;r++) val1[r]=a_arr[r]*val1[r]+(bv_arr[r]*v_sc)*v1;
+        \\    }
+        \\}
+        \\if(lane==0) {
+        \\    #pragma clang loop unroll(full)
+        \\    for(uint r=0;r<heads;r++) { tmp_mz[r][sg]=peaks[r]; tmp_mz[r][4+sg]=masses[r]; }
         \\}
         \\#pragma clang loop unroll(full)
         \\for(uint r=0;r<heads;r++) {
-        \\    if(r) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    uint h=h0+r;
-        \\    float m=peaks[r], z=masses[r];
-        \\    float4 acc0=val0[r], acc1=val1[r];
     ++ "\n" ++ split_merge_c8 ++ "\n" ++
         \\}
     ;
@@ -549,7 +589,8 @@ fn splitBody(comptime slab: bool) []const u8 {
 
 fn splitSource(comptime slab: bool) []const u8 {
     return
-    \\threadgroup float tmp[4][128];
+    \\threadgroup float tmp[4][264];
+    \\threadgroup float tmp_mz[2][8];
     \\if(!FP8) {
     ++ "\n" ++ splitSingle(slab) ++ "\n" ++
         \\} else if(threadgroups_per_grid.x==N_HEADS*16u) {
@@ -580,7 +621,15 @@ const reduce_source =
     \\out[row*256+d]=bfloat16_t(total>0 ? val/total : 0.f);
 ;
 
-const mma_header = idx.fp8_header ++ "\n" ++
+const raw_decode_header =
+    \\inline half4 m5_decode_raw_h4(uchar4 x) {
+    \\    ushort4 m=ushort4(x)&ushort(127);
+    \\    ushort4 bits=(m<<7)|((ushort4(x)&ushort(128))<<8);
+    \\    return select(as_type<half4>(bits),half4(NAN),m==ushort(127));
+    \\}
+;
+
+const mma_header = idx.fp8_header ++ "\n" ++ raw_decode_header ++ "\n" ++
     \\inline float4 m5_kv4(const device uchar* p,uint d,bool fp8) {
     \\    if(fp8) {
     \\        const device float* scales=reinterpret_cast<const device float*>(p+512u);
@@ -598,16 +647,11 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\};
     else
         \\auto row = [&](uint p) -> uint {
-        \\    if(p>=n) return visible;
-        \\    return visible<=2048u ? p : uint(ids[size_t(t)*2048+p]);
+        \\    if(p>=n) return 0xffffffffu;
+        \\    uint j=visible<=2048u ? p : uint(ids[size_t(t)*2048+p]);
+        \\    return j<visible ? j : 0xffffffffu;
         \\};
     ;
-    const pre_block = if (slab) "    uint my_pr=row(b+lane);\n" else "";
-    const k_lookup = if (slab) "simd_shuffle(my_pr,r+8*i)" else "row(b+r+8*i)";
-    const k_valid = if (slab) "k!=0xffffffffu" else "k<visible";
-    const s_valid = if (slab) "simd_shuffle(my_pr,a*16+sub)!=0xffffffffu" else "row(b+a*16+sub)<visible";
-    const v_lookup = if (slab) "simd_shuffle(my_pr,a*16+h)" else "row(b+a*16+h)";
-    const v_valid = if (slab) "v!=0xffffffffu" else "v<visible";
     return
     \\uint h0=threadgroup_position_in_grid.x*16, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, sg=tid/32, lane=tid%32;
@@ -639,16 +683,29 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\for(uint i=0;i<16;i++) acc[i]=0;
         \\float peak=-INFINITY, z=0;
         \\for(uint b=0;b<n;b+=32) {
-    ++ "\n" ++ pre_block ++
+        \\    uint my_pr=row(b+lane);
         \\    auto s=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qa)>,metal::remove_addrspace_t<decltype(kb)>,float>();
         \\    #pragma clang loop unroll(full)
         \\    for(uint i=0;i<16;i++) s[i]=0;
         \\    #pragma clang loop unroll(full)
         \\    for(uint i=0;i<4;i++) {
-    ++ "\n        uint k=" ++ k_lookup ++ ";\n" ++
-        \\        for(uint a=0;a<2;a++) {
-    ++ "\n            bfloat4 x=" ++ k_valid ++ " ? bfloat4(m5_kv4(" ++ rowPtrExpr(slab, "k", "FP8") ++ ",d+c*2+a*4,FP8)) : bfloat4(0);\n" ++
-        \\            for(uint j=0;j<4;j++) kb[a*16+i*4+j]=x[j];
+        \\        uint k=simd_shuffle(my_pr,r+8*i);
+        \\        if(FP8) {
+        \\            bfloat4 x0(0), x1(0);
+        \\            if(k!=0xffffffffu) {
+    ++ "\n                const device uchar* kp=" ++ rowPtrExpr(slab, "k", "true") ++ ";\n" ++
+        \\                float ksc=reinterpret_cast<const device float*>(kp+512u)[sg>>2u];
+        \\                uint2 raw=*reinterpret_cast<const device uint2*>(kp+d+c*2);
+        \\                x0=bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(raw.x)))*256.0f)*ksc);
+        \\                x1=bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(raw.y)))*256.0f)*ksc);
+        \\            }
+        \\            #pragma clang loop unroll(full)
+        \\            for(uint j=0;j<4;j++) { kb[i*4+j]=x0[j]; kb[16+i*4+j]=x1[j]; }
+        \\        } else {
+        \\            for(uint a=0;a<2;a++) {
+    ++ "\n                bfloat4 x=(k!=0xffffffffu) ? bfloat4(m5_kv4(" ++ rowPtrExpr(slab, "k", "false") ++ ",d+c*2+a*4,false)) : bfloat4(0);\n" ++
+        \\                for(uint j=0;j<4;j++) kb[a*16+i*4+j]=x[j];
+        \\            }
         \\        }
         \\    }
         \\    op.run(qa,kb,s);
@@ -664,7 +721,7 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\        float dot=0;
         \\        for(uint i=0;i<8;i++) dot+=scratch[i*256+tid];
-    ++ "\n        score[a]=" ++ s_valid ++ " ? dot*0.0625f : -INFINITY;\n" ++
+        \\        score[a]=(simd_shuffle(my_pr,a*16+sub)!=0xffffffffu) ? dot*0.0625f : -INFINITY;
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    }
         \\    float next=max(peak,max(score[0],score[1]));
@@ -697,10 +754,26 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\    #pragma clang loop unroll(full)
         \\    for(uint a=0;a<2;a++) {
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    ++ "\n        uint v=" ++ v_lookup ++ ";\n" ++
-        \\        for(uint i=0;i<4;i++) {
-        \\            uint col=i*16+sub;
-    ++ "\n            vs[h*64+(col^((h&7)*8))]=" ++ v_valid ++ " ? bfloat4(m5_kv4(" ++ rowPtrExpr(slab, "v", "FP8") ++ ",256+col*4,FP8)) : bfloat4(0);\n" ++
+        \\        uint v=simd_shuffle(my_pr,a*16+h);
+        \\        if(FP8) {
+        \\            uint4 vraw=uint4(0u);
+        \\            float vsc=0.0f;
+        \\            if(v!=0xffffffffu) {
+    ++ "\n                const device uchar* vp=" ++ rowPtrExpr(slab, "v", "true") ++ ";\n" ++
+        \\                vsc=reinterpret_cast<const device float*>(vp+512u)[2u+(sub>>3u)];
+        \\                vraw=*reinterpret_cast<const device uint4*>(vp+256u+sub*16u);
+        \\            }
+        \\            uint col0=sub*4u;
+        \\            uint swz=(h&7u)*8u;
+        \\            vs[h*64u+((col0+0u)^swz)]=(v!=0xffffffffu) ? bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(vraw.x)))*256.0f)*vsc) : bfloat4(0);
+        \\            vs[h*64u+((col0+1u)^swz)]=(v!=0xffffffffu) ? bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(vraw.y)))*256.0f)*vsc) : bfloat4(0);
+        \\            vs[h*64u+((col0+2u)^swz)]=(v!=0xffffffffu) ? bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(vraw.z)))*256.0f)*vsc) : bfloat4(0);
+        \\            vs[h*64u+((col0+3u)^swz)]=(v!=0xffffffffu) ? bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(vraw.w)))*256.0f)*vsc) : bfloat4(0);
+        \\        } else {
+        \\            for(uint i=0;i<4;i++) {
+        \\                uint col=i*16+sub;
+    ++ "\n                vs[h*64+(col^((h&7)*8))]=(v!=0xffffffffu) ? bfloat4(m5_kv4(" ++ rowPtrExpr(slab, "v", "false") ++ ",256+col*4,false)) : bfloat4(0);\n" ++
+        \\            }
         \\        }
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\        #pragma clang loop unroll(full)
@@ -723,14 +796,6 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\}
     ;
 }
-
-const raw_decode_header =
-    \\inline half4 m5_decode_raw_h4(uchar4 x) {
-    \\    ushort4 m=ushort4(x)&ushort(127);
-    \\    ushort4 bits=(m<<7)|((ushort4(x)&ushort(128))<<8);
-    \\    return select(as_type<half4>(bits),half4(NAN),m==ushort(127));
-    \\}
-;
 
 const split_header = idx.fp8_header ++ "\n" ++ raw_decode_header;
 const attn_header = "#include <metal_simdgroup_matrix>\n" ++ split_header;
