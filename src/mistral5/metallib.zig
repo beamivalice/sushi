@@ -58,7 +58,20 @@ pub const head_rows: KernelSpec = .{
 test "mistral5 metallib catalog resolves all 79 Nano and Flash kernel specs" {
     try std.testing.expectEqual(@as(usize, 79), specs.len);
     const Checker = struct {
+        alloc: std.mem.Allocator,
+        seen: *std.StringHashMapUnmanaged(void),
         count: usize = 0,
+
+        fn fcDtypeFor(ks: *const KernelSpec, ty: custom.TypeRef, fallback: custom.Dtype) custom.Dtype {
+            return switch (ty) {
+                .fixed => fallback,
+                .param => |pname| for (ks.params) |p| {
+                    if (std.mem.eql(u8, p.name, pname) and p.kind.isFcDtype()) {
+                        break if (p.dtypes.len > 0) p.dtypes[0] else .bfloat16;
+                    }
+                } else fallback,
+            };
+        }
 
         fn check(
             self: *@This(),
@@ -70,11 +83,17 @@ test "mistral5 metallib catalog resolves all 79 Nano and Flash kernel specs" {
         ) !void {
             var ins: [custom.max_inputs]custom.RuntimeInput = undefined;
             for (ks.inputs, in_dtypes, 0..) |slot, dt, i| {
-                ins[i] = .{ .name = slot.name, .dtype = dt, .scalar = slot.scalar };
+                ins[i] = .{ .name = slot.name, .dtype = fcDtypeFor(ks, slot.ty, dt), .scalar = slot.scalar };
+            }
+            var outs: [custom.max_outputs]custom.Dtype = undefined;
+            for (ks.outputs, out_dtypes, 0..) |slot, dt, i| {
+                outs[i] = fcDtypeFor(ks, slot.ty, dt);
             }
             var targs: [64]custom.RuntimeTarg = undefined;
             var n_targs: usize = 0;
             var vi: usize = 0;
+            var exp_fc_ints: usize = 0;
+            var exp_fc_bools: usize = 0;
             for (ks.params) |p| {
                 switch (p.kind) {
                     .ct_int, .ct_bool, .ct_dtype => {
@@ -84,20 +103,26 @@ test "mistral5 metallib catalog resolves all 79 Nano and Flash kernel specs" {
                     },
                     .io_dtype => vi += 1,
                     .fc_int => {
-                        const v: i32 = if (p.ints.len > 0) p.ints[0] else p.default_int orelse 16;
-                        targs[n_targs] = .{ .name = p.name, .value = .{ .int = v } };
-                        n_targs += 1;
+                        exp_fc_ints += 1;
+                        if (p.default_int == null or ks.fc_filter != null) {
+                            const v: i32 = if (p.ints.len > 0) p.ints[0] else p.default_int orelse 16;
+                            targs[n_targs] = .{ .name = p.name, .value = .{ .int = v } };
+                            n_targs += 1;
+                        }
                     },
                     .fc_bool => {
+                        exp_fc_bools += 1;
                         targs[n_targs] = .{ .name = p.name, .value = .{ .boolean = true } };
                         n_targs += 1;
                     },
                     .fc_dtype => {
+                        exp_fc_ints += 1;
                         const dt: custom.Dtype = if (p.dtypes.len > 0) p.dtypes[0] else .bfloat16;
                         targs[n_targs] = .{ .name = p.name, .value = .{ .dtype = dt } };
                         n_targs += 1;
                     },
-                    .fc_io_dtype, .ignored => {},
+                    .fc_io_dtype => exp_fc_ints += 1,
+                    .ignored => {},
                 }
             }
             var resolved: custom.Resolved = .{};
@@ -105,17 +130,34 @@ test "mistral5 metallib catalog resolves all 79 Nano and Flash kernel specs" {
                 specs,
                 ks.name,
                 ins[0..ks.inputs.len],
-                out_dtypes,
+                outs[0..ks.outputs.len],
                 targs[0..n_targs],
                 &resolved,
             ));
             try std.testing.expectEqualStrings(fname, resolved.fnName());
+            const ints = resolved.intSlice();
+            const flags = resolved.flagSlice();
+            try std.testing.expectEqual(exp_fc_ints, ints.len);
+            try std.testing.expectEqual(exp_fc_bools, flags.len);
+            if (ints.len > 1) for (1..ints.len) |i| try std.testing.expect(ints[i - 1].index < ints[i].index);
+            if (flags.len > 1) for (1..flags.len) |i| try std.testing.expect(flags[i - 1].index < flags[i].index);
+            try std.testing.expect(!self.seen.contains(fname));
+            const key = try self.alloc.dupe(u8, fname);
+            errdefer self.alloc.free(key);
+            try self.seen.putNoClobber(self.alloc, key, {});
             self.count += 1;
         }
     };
+    const alloc = std.testing.allocator;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        seen.deinit(alloc);
+    }
     var total_instantiations: usize = 0;
     for (specs) |*ks| {
-        var checker: Checker = .{};
+        var checker: Checker = .{ .alloc = alloc, .seen = &seen };
         try custom.visitSpec(ks, &checker, Checker.check);
         try std.testing.expect(checker.count > 0);
         total_instantiations += checker.count;
