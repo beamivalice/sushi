@@ -260,15 +260,20 @@ const CkptSlot = struct {
 };
 
 const CkptPool = struct {
+    // Training checkpoint pool (`layers.len + 1` slots + `embeds` + `dy` + optional GPU `routed_sum`).
     slots: []CkptSlot = &.{},
     embeds: []f32 = &.{},
     dy: []f32 = &.{},
-    cap_tokens: usize = 0,
-    cap_slots: usize = 0,
+    train_cap_tokens: usize = 0,
     has_routed: bool = false,
+    // Separate 1-slot eval pool (`eval_stream` + `eval_embeds`) so long eval windows never
+    // carry over into training slots and training slots never expand during eval.
+    eval_stream: []f32 = &.{},
+    eval_embeds: []f32 = &.{},
+    eval_cap_tokens: usize = 0,
     alloc_count: usize = 0,
 
-    fn deinit(self: *CkptPool, a: A) void {
+    fn freeTrain(self: *CkptPool, a: A) void {
         for (self.slots) |slot| {
             if (slot.stream.len > 0) a.free(slot.stream);
             if (slot.routed_sum.len > 0) a.free(slot.routed_sum);
@@ -276,67 +281,186 @@ const CkptPool = struct {
         if (self.slots.len > 0) a.free(self.slots);
         if (self.embeds.len > 0) a.free(self.embeds);
         if (self.dy.len > 0) a.free(self.dy);
+        self.slots = &.{};
+        self.embeds = &.{};
+        self.dy = &.{};
+        self.train_cap_tokens = 0;
+        self.has_routed = false;
+    }
+
+    fn freeEval(self: *CkptPool, a: A) void {
+        if (self.eval_stream.len > 0) a.free(self.eval_stream);
+        if (self.eval_embeds.len > 0) a.free(self.eval_embeds);
+        self.eval_stream = &.{};
+        self.eval_embeds = &.{};
+        self.eval_cap_tokens = 0;
+    }
+
+    fn deinit(self: *CkptPool, a: A) void {
+        self.freeTrain(a);
+        self.freeEval(a);
         self.* = .{};
     }
 
-    fn ensure(self: *CkptPool, a: A, layers: []const Layer, c: Config, need_tokens: usize, training: bool, has_gpu: bool) !void {
-        const need_slots: usize = if (training) layers.len + 1 else 1;
-        const need_routed = training and has_gpu;
-        const need_dy = training;
-        if (need_tokens <= self.cap_tokens and
-            need_slots <= self.cap_slots and
+    fn trainAllocatedBytes(self: CkptPool) usize {
+        var total: usize = 0;
+        for (self.slots) |slot| {
+            total += slot.stream.len * @sizeOf(f32);
+            total += slot.routed_sum.len * @sizeOf(f32);
+        }
+        total += self.embeds.len * @sizeOf(f32);
+        total += self.dy.len * @sizeOf(f32);
+        return total;
+    }
+
+    fn evalAllocatedBytes(self: CkptPool) usize {
+        return (self.eval_stream.len + self.eval_embeds.len) * @sizeOf(f32);
+    }
+
+    fn allocatedBytes(self: CkptPool) usize {
+        return self.trainAllocatedBytes() + self.evalAllocatedBytes();
+    }
+
+    fn evalBytesFor(c: Config, tokens: usize) !usize {
+        const elems = try std.math.mul(usize, tokens, try std.math.mul(usize, 4, c.dim));
+        return std.math.mul(usize, elems, @sizeOf(f32));
+    }
+
+    fn trainBytesFor(layers: []const Layer, c: Config, tokens: usize, need_routed: bool) !usize {
+        var moe_layers: usize = 0;
+        if (need_routed) {
+            for (layers) |l| if (l.ffn != null and l.ffn.?.moe != null) {
+                moe_layers += 1;
+            };
+        }
+        const stream_per_tok = try std.math.mul(usize, layers.len + 1, try std.math.mul(usize, 3, c.dim));
+        const routed_per_tok = try std.math.mul(usize, moe_layers, c.moe.expert_latent_dim);
+        const aux_per_tok = try std.math.mul(usize, 4, c.dim);
+        const elems_per_tok = try std.math.add(usize, try std.math.add(usize, stream_per_tok, routed_per_tok), aux_per_tok);
+        const elems = try std.math.mul(usize, tokens, elems_per_tok);
+        return std.math.mul(usize, elems, @sizeOf(f32));
+    }
+
+    fn ensure(self: *CkptPool, a: A, layers: []const Layer, c: Config, need_tokens: usize, training: bool, has_gpu: bool, budget_bytes: usize) !void {
+        if (!training) {
+            if (need_tokens <= self.eval_cap_tokens and
+                self.eval_stream.len >= need_tokens * 3 * c.dim and
+                self.eval_embeds.len >= need_tokens * c.dim and
+                (budget_bytes == 0 or self.allocatedBytes() <= budget_bytes))
+            {
+                return;
+            }
+            var eval_tokens = if (budget_bytes > 0 and self.evalAllocatedBytes() > budget_bytes)
+                need_tokens
+            else
+                @max(self.eval_cap_tokens, need_tokens);
+            var eval_bytes = evalBytesFor(c, eval_tokens) catch return error.WindowExceedsMemoryBudget;
+            if (budget_bytes > 0) {
+                if (eval_bytes > budget_bytes) {
+                    eval_tokens = need_tokens;
+                    eval_bytes = evalBytesFor(c, eval_tokens) catch return error.WindowExceedsMemoryBudget;
+                    if (eval_bytes > budget_bytes) return error.WindowExceedsMemoryBudget;
+                }
+                if (self.trainAllocatedBytes() +| eval_bytes > budget_bytes) {
+                    self.freeTrain(a);
+                }
+            }
+            const stream_len = eval_tokens * 3 * c.dim;
+            const emb_len = eval_tokens * c.dim;
+            if (self.eval_stream.len != stream_len) {
+                const buf = try a.alloc(f32, stream_len);
+                if (self.eval_stream.len > 0) a.free(self.eval_stream);
+                self.eval_stream = buf;
+                self.alloc_count += 1;
+            }
+            if (self.eval_embeds.len != emb_len) {
+                const buf = try a.alloc(f32, emb_len);
+                if (self.eval_embeds.len > 0) a.free(self.eval_embeds);
+                self.eval_embeds = buf;
+                self.alloc_count += 1;
+            }
+            self.eval_cap_tokens = eval_tokens;
+            return;
+        }
+
+        const need_slots = layers.len + 1;
+        const need_routed = has_gpu;
+        if (need_tokens <= self.train_cap_tokens and
+            self.slots.len >= need_slots and
             (!need_routed or self.has_routed) and
-            (!need_dy or self.dy.len >= need_tokens * 3 * c.dim))
+            self.dy.len >= need_tokens * 3 * c.dim and
+            (budget_bytes == 0 or self.allocatedBytes() <= budget_bytes))
         {
             return;
         }
-        const new_tokens = @max(self.cap_tokens, need_tokens);
-        const new_slots = @max(self.cap_slots, need_slots);
         const new_routed = self.has_routed or need_routed;
-        if (self.slots.len < layers.len + 1) {
-            const slots = try a.alloc(CkptSlot, layers.len + 1);
+        var train_tokens = if (budget_bytes > 0 and self.trainAllocatedBytes() > budget_bytes)
+            need_tokens
+        else
+            @max(self.train_cap_tokens, need_tokens);
+        var effective_routed = new_routed;
+        var train_bytes = trainBytesFor(layers, c, train_tokens, effective_routed) catch return error.WindowExceedsMemoryBudget;
+        if (budget_bytes > 0) {
+            if (train_bytes > budget_bytes) {
+                train_tokens = need_tokens;
+                effective_routed = need_routed;
+                train_bytes = trainBytesFor(layers, c, train_tokens, effective_routed) catch return error.WindowExceedsMemoryBudget;
+                if (train_bytes > budget_bytes) return error.WindowExceedsMemoryBudget;
+            }
+            if (self.evalAllocatedBytes() +| train_bytes > budget_bytes) {
+                self.freeEval(a);
+            }
+        }
+        if (self.slots.len < need_slots) {
+            const slots = try a.alloc(CkptSlot, need_slots);
             @memset(slots, .{});
             @memcpy(slots[0..self.slots.len], self.slots);
             if (self.slots.len > 0) a.free(self.slots);
             self.slots = slots;
             self.alloc_count += 1;
         }
-        const stream_len = new_tokens * 3 * c.dim;
-        for (self.slots[0..new_slots]) |*slot| {
-            if (slot.stream.len < stream_len) {
+        const stream_len = train_tokens * 3 * c.dim;
+        for (self.slots[0..need_slots]) |*slot| {
+            if (slot.stream.len != stream_len) {
                 const buf = try a.alloc(f32, stream_len);
                 if (slot.stream.len > 0) a.free(slot.stream);
                 slot.stream = buf;
                 self.alloc_count += 1;
             }
         }
-        if (new_routed) {
-            const r_len = new_tokens * c.moe.expert_latent_dim;
+        if (effective_routed) {
+            const r_len = train_tokens * c.moe.expert_latent_dim;
             for (layers, 0..) |l, i| {
-                if (l.ffn != null and l.ffn.?.moe != null and self.slots[i].routed_sum.len < r_len) {
+                if (l.ffn != null and l.ffn.?.moe != null and self.slots[i].routed_sum.len != r_len) {
                     const buf = try a.alloc(f32, r_len);
                     if (self.slots[i].routed_sum.len > 0) a.free(self.slots[i].routed_sum);
                     self.slots[i].routed_sum = buf;
                     self.alloc_count += 1;
                 }
             }
+        } else {
+            for (self.slots[0..need_slots]) |*slot| {
+                if (slot.routed_sum.len > 0) {
+                    a.free(slot.routed_sum);
+                    slot.routed_sum = &.{};
+                }
+            }
         }
-        const emb_len = new_tokens * c.dim;
-        if (self.embeds.len < emb_len) {
+        const emb_len = train_tokens * c.dim;
+        if (self.embeds.len != emb_len) {
             const buf = try a.alloc(f32, emb_len);
             if (self.embeds.len > 0) a.free(self.embeds);
             self.embeds = buf;
             self.alloc_count += 1;
         }
-        if (need_dy and self.dy.len < stream_len) {
+        if (self.dy.len != stream_len) {
             const buf = try a.alloc(f32, stream_len);
             if (self.dy.len > 0) a.free(self.dy);
             self.dy = buf;
             self.alloc_count += 1;
         }
-        self.cap_tokens = new_tokens;
-        self.cap_slots = new_slots;
-        self.has_routed = new_routed;
+        self.train_cap_tokens = train_tokens;
+        self.has_routed = effective_routed;
     }
 };
 
@@ -2391,21 +2515,22 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
     m.prof = .{ .enabled = std.c.getenv("SUSHI_TUNE_PROFILE") != null };
     const training = grads != null;
     const has_gpu = m.ctx != null;
+    const step_ckpt_bpt: usize = if (training) m.plan.ckpt_bytes_per_token else 4 * d * @sizeOf(f32);
     var max_chunk_tok: usize = 0;
     var max_super_k: usize = 0;
     {
         var ws: usize = 0;
         while (ws < all_win_lens.len) {
             const first_wl = all_win_lens[ws];
-            if (training and m.plan.ckpt_bytes_per_token > 0) {
-                const single_win_ckpt = std.math.mul(usize, first_wl, m.plan.ckpt_bytes_per_token) catch return error.WindowExceedsMemoryBudget;
+            if (step_ckpt_bpt > 0) {
+                const single_win_ckpt = std.math.mul(usize, first_wl, step_ckpt_bpt) catch return error.WindowExceedsMemoryBudget;
                 if (single_win_ckpt > m.plan.ckpt_budget_bytes) return error.WindowExceedsMemoryBudget;
             }
             var we = ws + 1;
             var chunk_tok: usize = first_wl;
             while (we < all_win_lens.len and chunk_tok +| all_win_lens[we] <= m.plan.max_super_tokens) {
-                if (training and m.plan.ckpt_bytes_per_token > 0) {
-                    const next_ckpt = std.math.mul(usize, chunk_tok + all_win_lens[we], m.plan.ckpt_bytes_per_token) catch break;
+                if (step_ckpt_bpt > 0) {
+                    const next_ckpt = std.math.mul(usize, chunk_tok + all_win_lens[we], step_ckpt_bpt) catch break;
                     if (next_ckpt > m.plan.ckpt_budget_bytes) break;
                 }
                 chunk_tok += all_win_lens[we];
@@ -2418,7 +2543,7 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
     }
     {
         const ts_ckpt = m.prof.start(m.io);
-        try m.ckpt.ensure(m.a, m.layers, m.c, max_chunk_tok, training, has_gpu);
+        try m.ckpt.ensure(m.a, m.layers, m.c, max_chunk_tok, training, has_gpu, m.plan.ckpt_budget_bytes);
         m.prof.stop(m.io, ts_ckpt, &m.prof.ckpt);
     }
     defer {
@@ -2436,8 +2561,8 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
         var b_end = b_start + 1;
         var t_total: usize = all_win_lens[b_start];
         while (b_end < all_win_lens.len and t_total +| all_win_lens[b_end] <= m.plan.max_super_tokens) {
-            if (training and m.plan.ckpt_bytes_per_token > 0) {
-                const next_ckpt = std.math.mul(usize, t_total + all_win_lens[b_end], m.plan.ckpt_bytes_per_token) catch break;
+            if (step_ckpt_bpt > 0) {
+                const next_ckpt = std.math.mul(usize, t_total + all_win_lens[b_end], step_ckpt_bpt) catch break;
                 if (next_ckpt > m.plan.ckpt_budget_bytes) break;
             }
             t_total += all_win_lens[b_end];
@@ -2448,8 +2573,8 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
         var ts = std.Io.Timestamp.now(m.io, .awake);
         const fwd_moe_before = m.prof.fwd_moe;
         const ckpt_before = m.prof.ckpt;
-        var x = m.ckpt.slots[0].stream[0..size];
-        const embeds = m.ckpt.embeds[0 .. t_total * d];
+        var x = if (training) m.ckpt.slots[0].stream[0..size] else m.ckpt.eval_stream[0..size];
+        const embeds = if (training) m.ckpt.embeds[0 .. t_total * d] else m.ckpt.eval_embeds[0 .. t_total * d];
         try gather(m.kernels, fast(m.embed, m.embed_scales), batch.tokens[tok_cursor..][0..t_total], embeds);
         for (0..t_total) |i| {
             const emb = row(embeds, i, d);
@@ -2467,7 +2592,7 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
             const y = try block(&t, l, .{ .x = blk_in }, if (counts) |cnt| cnt[i * e ..][0..e] else null);
             try m.syncGpu();
             const ts_cp = m.prof.start(m.io);
-            x = if (training) m.ckpt.slots[i + 1].stream[0..size] else m.ckpt.slots[0].stream[0..size];
+            x = if (training) m.ckpt.slots[i + 1].stream[0..size] else m.ckpt.eval_stream[0..size];
             @memcpy(x, y.x);
             m.prof.stop(m.io, ts_cp, &m.prof.ckpt);
         }
@@ -3068,6 +3193,105 @@ test "tune_host: M5 super-batch K=4 parity vs K=1 single-window and CkptPool reu
     // Exact boundary must succeed.
     m.plan.ckpt_budget_bytes = win_len * m.plan.ckpt_bytes_per_token;
     _ = try ad.forwardLossAndGrads(p, single_sub, 4, 0, g_tmp);
+}
+
+test "tune_host: M5 CkptPool enforces budget across long eval and short train transitions" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    {
+        var arena = Arena.init(a);
+        defer arena.deinit();
+        var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+        try t.write(td.dir);
+    }
+    var path: [1024]u8 = undefined;
+    const cfg = types.TuneConfig{
+        .pack_dir = path[0..try td.dir.realPath(testing.io, &path)],
+        .force_cpu = true,
+        .groups = try types.GroupMask.parse("ebnhgr"),
+        .head_chunk = 4,
+        .min_expert_tokens = 1,
+        .norm_lr = 0.005,
+        .trunk_lr = 0.001,
+    };
+
+    const long_tok: usize = 9;
+    const short_tok: usize = 3;
+    var long_ids: [long_tok]u32 = undefined;
+    for (&long_ids, 0..) |*id, i| id.* = @intCast((i % 15) + 1);
+    var long_teacher: [long_tok * 128]u16 = undefined;
+    var rng = std.Random.DefaultPrng.init(31415);
+    for (&long_teacher) |*v| v.* = wire.bf((rng.random().float(f32) - 0.5) * 0.5);
+
+    const long_eval_batch = types.BatchView{
+        .batch_size = 1,
+        .seq_len = long_tok,
+        .tokens = &long_ids,
+        .teacher_top_bf16 = &long_teacher,
+        .hidden_dim = 128,
+    };
+    const short_train_batch = types.BatchView{
+        .batch_size = 1,
+        .seq_len = short_tok,
+        .tokens = long_ids[0..short_tok],
+        .teacher_top_bf16 = long_teacher[0 .. short_tok * 128],
+        .hidden_dim = 128,
+    };
+
+    // Case 1: long eval -> short train with tight budget (fits 12-tok eval OR 3-tok train, never 12-tok train).
+    {
+        const ad = try open(a, testing.io, &cfg);
+        defer ad.deinit();
+        const m = model(ad.ptr);
+        const budget = short_tok * m.plan.ckpt_bytes_per_token;
+        // Sanity check: long eval fits in budget, while long train would exceed budget.
+        try testing.expect(try CkptPool.evalBytesFor(m.c, long_tok) <= budget);
+        try testing.expect(long_tok * m.plan.ckpt_bytes_per_token > budget);
+        m.plan.ckpt_budget_bytes = budget;
+
+        const p = try ad.initParams(a);
+        defer types.freeParamBufs(a, p);
+        const g = try ad.initParams(a);
+        defer types.freeParamBufs(a, g);
+
+        _ = try runBatch(m, p, long_eval_batch, 4, 0, null, null);
+        try testing.expect(m.ckpt.allocatedBytes() <= budget);
+        try testing.expectEqual(@as(usize, 0), m.ckpt.trainAllocatedBytes());
+
+        _ = try ad.forwardLossAndGrads(p, short_train_batch, 4, 0, g);
+        try testing.expect(m.ckpt.allocatedBytes() <= budget);
+        try testing.expectEqual(short_tok, m.ckpt.train_cap_tokens);
+
+        // Oversized training window must still be rejected cleanly without growing pool.
+        const before_bytes = m.ckpt.allocatedBytes();
+        try expectError(error.WindowExceedsMemoryBudget, ad.forwardLossAndGrads(p, long_eval_batch, 4, 0, g));
+        try testing.expectEqual(before_bytes, m.ckpt.allocatedBytes());
+    }
+
+    // Case 2: short train -> long eval with the same tight budget.
+    {
+        const ad = try open(a, testing.io, &cfg);
+        defer ad.deinit();
+        const m = model(ad.ptr);
+        const budget = short_tok * m.plan.ckpt_bytes_per_token;
+        m.plan.ckpt_budget_bytes = budget;
+
+        const p = try ad.initParams(a);
+        defer types.freeParamBufs(a, p);
+        const g = try ad.initParams(a);
+        defer types.freeParamBufs(a, g);
+
+        _ = try ad.forwardLossAndGrads(p, short_train_batch, 4, 0, g);
+        try testing.expect(m.ckpt.allocatedBytes() <= budget);
+        try testing.expectEqual(short_tok, m.ckpt.train_cap_tokens);
+
+        _ = try runBatch(m, p, long_eval_batch, 4, 0, null, null);
+        try testing.expect(m.ckpt.allocatedBytes() <= budget);
+        try testing.expectEqual(long_tok, m.ckpt.eval_cap_tokens);
+        // Training slots must never be inflated to long_tok during eval.
+        try testing.expect(m.ckpt.train_cap_tokens <= short_tok);
+    }
 }
 
 test "tune_host: M5 ragged K=3 mixed-length super-batch parity vs 3x K=1" {
