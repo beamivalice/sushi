@@ -920,20 +920,35 @@ pub const G1_SG8X8_W6A16_SOURCE: [:0]const u8 =
     \\  const auto cur = next;
     \\  const int ahead = g + splits / 2;
     \\  if (k + splits * 64 < uint(K)) next = fast6_g1_load16(wp + ahead * 24, meta[ahead], sub);
-    \\  bfloat4 q[4];
-    \\  fast6_g1_decode16(cur, FAST6_G1_BOOK_BF16, sub, q[0], q[1], q[2], q[3]);
-    \\
+    \\  // Issue X loads before LUT gathers so L1/L2 latency overlaps decode.
     \\  // W * X^T: pair q[i] with q[i+8] so each X lane reads eight contiguous values.
     \\  const device bfloat* xp = x + k + row * 8;
     \\  const uint4 a = *(const device uint4*)(xp + int64_t(min(int(col), M - 1)) * K);
     \\  const uint4 b = *(const device uint4*)(xp + int64_t(min(int(col + 1), M - 1)) * K);
-    \\  #pragma clang loop unroll(full)
+    \\  const uint2 h2 = cur.h2;
+    \\  const uint l4 = cur.l4, meta_u16 = cur.meta;
+    \\  const constant bfloat* lut = FAST6_G1_BOOK_BF16 + ((meta_u16 & 15u) << 7u);
+    \\  const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub);
     \\  for (short i = 0; i < 8; i++) {
-    \\    simdgroup_bfloat8x8 weights, acts;
-    \\    weights.thread_elements()[0] = q[i / 4][i % 4];
-    \\    weights.thread_elements()[1] = q[i / 4 + 2][i % 4];
-    \\    acts.thread_elements()[0] = as_type<bfloat2>(a[i / 2])[i % 2];
-    \\    acts.thread_elements()[1] = as_type<bfloat2>(b[i / 2])[i % 2];
+    \\    const uint j = uint(i & 3);
+    \\    const uint h = uint(i >> 2);
+    \\    const uint sh_h = h * 16u;
+    \\    const uint sh_l0 = h * 8u;
+    \\    const uint sh_m0 = h * 4u;
+    \\    const ushort q16_0 = ushort(h2.x >> sh_h);
+    \\    const uchar l8_0 = uchar((l4 >> sh_l0) & 0xFFu);
+    \\    const uint pm4_0 = (mask16 >> sh_m0) & 15u;
+    \\    const uint idx0 = (((pm4_0 >> j) & 1u) << 6u) | (((uint(l8_0) >> (j * 2u)) & 3u) << 4u) | ((q16_0 >> (j * 4u)) & 15u);
+    \\    const ushort q16_1 = ushort(h2.y >> sh_h);
+    \\    const uchar l8_1 = uchar((l4 >> (sh_l0 + 16u)) & 0xFFu);
+    \\    const uint pm4_1 = (mask16 >> (sh_m0 + 8u)) & 15u;
+    \\    const uint idx1 = (((pm4_1 >> j) & 1u) << 6u) | (((uint(l8_1) >> (j * 2u)) & 3u) << 4u) | ((q16_1 >> (j * 4u)) & 15u);
+    \\    simdgroup_bfloat8x8 weights = make_filled_simdgroup_matrix<bfloat, 8, 8>(0.0bf);
+    \\    simdgroup_bfloat8x8 acts = make_filled_simdgroup_matrix<bfloat, 8, 8>(0.0bf);
+    \\    weights.thread_elements()[0] = lut[idx0];
+    \\    weights.thread_elements()[1] = lut[idx1];
+    \\    acts.thread_elements()[0] = as_type<bfloat2>(a[i >> 1])[i & 1];
+    \\    acts.thread_elements()[1] = as_type<bfloat2>(b[i >> 1])[i & 1];
     \\    simdgroup_multiply_accumulate(acc, weights, acts, acc);
     \\  }
     \\}
@@ -941,11 +956,12 @@ pub const G1_SG8X8_W6A16_SOURCE: [:0]const u8 =
     \\partial[sg * 32 + lane] = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\if (sg == 0) {
-    \\  float2 sum = 0;
-    \\  for (short j = 0; j < splits; j++) sum += partial[j * 32 + lane];
-    \\  for (short i = 0; i < 2; i++) {
-    \\    if (col + i < M) y[int64_t(col + i) * N + n] = Y(sum[i] * sc[n]);
-    \\  }
+    \\  float2 sum = partial[lane];
+    \\  #pragma clang loop unroll(full)
+    \\  for (short j = 1; j < splits; j++) sum += partial[j * 32 + lane];
+    \\  const float ws = sc[n];
+    \\  if (int(col) < M) y[int64_t(col) * N + n] = Y(sum.x * ws);
+    \\  if (int(col + 1u) < M) y[int64_t(col + 1u) * N + n] = Y(sum.y * ws);
     \\}
 ;
 
@@ -1879,32 +1895,46 @@ const g1_regnax_body =
     \\
     \\const uint splits = SPLITS;
     \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const device uint* w_row_ptr[4];
+    \\const device ushort* meta_ptr_arr[4];
+    \\uint sub16_off[4];
+    \\uint q_shift[4];
+    \\uint q_in_g_off[4];
+    \\#pragma clang loop unroll(full)
+    \\for (int i = 0; i < 4; ++i) {
+    \\  auto z = b.get_multidimensional_index(short(4 * i));
+    \\  const uint n = min(n0 + uint(k_is_dim0 ? z[1] : z[0]), uint(N - 1));
+    \\  const uint lk = uint(k_is_dim0 ? z[0] : z[1]);
+    \\  w_row_ptr[i] = (const device uint*)(w + int64_t(n) * K_words);
+    \\  meta_ptr_arr[i] = (const device ushort*)(w_row_ptr[i] + int64_t(G) * 24);
+    \\  sub16_off[i] = lk >> 4u;
+    \\  q_shift[i] = ((lk >> 2u) & 3u) * 4u;
+    \\  q_in_g_off[i] = lk >> 2u;
+    \\}
     \\for (uint g = sg; g < G; g += splits) {
-    \\  uint meta_h[4];
+    \\  uint code_hi[4], code_mid[4], code_lo[4];
+    \\  const constant char* row_lut[4];
     \\  #pragma clang loop unroll(full)
     \\  for (int i = 0; i < 4; ++i) {
-    \\    auto z = b.get_multidimensional_index(short(4 * i));
-    \\    const uint n = min(n0 + uint(k_is_dim0 ? z[1] : z[0]), uint(N - 1));
-    \\    const device uint* w_row = (const device uint*)(w + int64_t(n) * K_words);
-    \\    meta_h[i] = uint(((const device ushort*)(w_row + int64_t(G) * 24))[g]);
+    \\    const uint meta = uint(meta_ptr_arr[i][g]);
+    \\    code_hi[i] = (meta >> 12u) * 8u;
+    \\    code_mid[i] = meta >> 8u;
+    \\    code_lo[i] = uint(g1_low[(meta >> 4u) & 15u]);
+    \\    row_lut[i] = FAST6_G1_BOOK_I8 + ((meta & 15u) << 7u);
     \\  }
     \\  #pragma clang loop unroll(disable)
     \\  for (uint t = 0u; t < 4u; ++t) {
     \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 4; ++i) {
-    \\      auto z = b.get_multidimensional_index(short(4 * i));
-    \\      const uint n = min(n0 + uint(k_is_dim0 ? z[1] : z[0]), uint(N - 1));
-    \\      const uint lk = uint(k_is_dim0 ? z[0] : z[1]);
-    \\      const uint sub16 = (t << 1u) + (lk >> 4u);
-    \\      const uint q_in_16 = (lk >> 2u) & 3u;
-    \\      const uint q_in_g = t * 8u + (lk >> 2u);
-    \\      const device uint* blk = (const device uint*)(w + int64_t(n) * K_words) + int64_t(g) * 24;
+    \\      const uint sub16 = (t << 1u) + sub16_off[i];
+    \\      const uint q_in_g = t * 8u + q_in_g_off[i];
+    \\      const device uint* blk = w_row_ptr[i] + int64_t(g) * 24;
     \\      const ushort q16 = ((const device ushort*)blk)[q_in_g];
     \\      const uchar l8 = ((const device uchar*)(blk + 16u))[q_in_g];
-    \\      const uint meta = meta_h[i];
-    \\      const uint mask16 = fast6_g1_ebch12_sub16_mask(meta >> 4u, sub16);
-    \\      const uint pm4 = (mask16 >> (q_in_16 * 4u)) & 15u;
-    \\      const char4 v = fast6_g1_decode4(FAST6_G1_BOOK_I8 + ((meta & 15u) << 7u), q16, l8, pm4);
+    \\      const uint inv = popcount(code_mid[i] & (8u | sub16)) & 1u;
+    \\      const uint mask16 = uint(g1_high[code_hi[i] + sub16]) ^ code_lo[i] ^ (0u - inv);
+    \\      const uint pm4 = (mask16 >> q_shift[i]) & 15u;
+    \\      const char4 v = fast6_g1_decode4(row_lut[i], q16, l8, pm4);
     \\      b[4 * i + 0] = v.x;
     \\      b[4 * i + 1] = v.y;
     \\      b[4 * i + 2] = v.z;
