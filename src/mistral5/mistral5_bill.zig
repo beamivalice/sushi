@@ -295,7 +295,8 @@ fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     const accumulator: u64 = if (isPair1(c) and multi_wave) l *| @sizeOf(f32) else 0;
     const moe_peak = chunk *| (accumulator +| @as(u64, c.moe.top_k) *| routed +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
-    const dense_peak = chunk *| c.hidden_dim *| 6;
+    const dense_peak = chunk *| c.hidden_dim *| 6 +|
+        if (!@import("sushi_device").current().has(.matrix_g17) and chunk >= 512) @as(u64, 192 << 20) else 0;
     const dsa_peak = chunk *| (@as(u64, c.n_heads) *| c.head_dim *| 6 +| (@as(u64, c.dsa.topk) +| chunk) *| 4);
     const block_peak = @max(@max(gdp_peak, moe_peak), @max(dense_peak, dsa_peak));
     const raw = streams +| emb +| block_peak;

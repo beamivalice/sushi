@@ -35,7 +35,7 @@ pub const store_source =
 const online_source =
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
     \\uint visible=uint(start[0])+t+1, n=min(visible,2048u);
-    \\uint chunk=(n+7u)/8u, lo=sp*chunk, hi=stride==8 ? n : min(n,lo+chunk);
+    \\uint chunk=(stride==8u) ? n : (n+15u)/16u, lo=sp*chunk, hi=stride==8 ? n : min(n,lo+chunk);
     \\size_t base=size_t(t)*size_t(N_HEADS)*256u+size_t(h)*256u;
     \\float query[8], acc[8]={};
     \\#pragma clang loop unroll(full)
@@ -373,11 +373,13 @@ pub const attention_source =
 ;
 
 const split_merge =
-    \\size_t slot=(size_t(t)*N_HEADS+h)*8+sp;
+    \\size_t slot=(size_t(t)*N_HEADS+h)*16+sp;
     \\if(lane==0) { tmp[0][sg]=m; tmp[0][4+sg]=z; }
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\float peak=-INFINITY, total=0, w[4];
+    \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<4;i++) peak=max(peak,tmp[0][i]);
+    \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<4;i++) {
     \\    float mass=tmp[0][4+i];
     \\    w[i]=mass>0 ? precise::exp(tmp[0][i]-peak) : 0.f;
@@ -387,54 +389,106 @@ const split_merge =
     \\#pragma clang loop unroll(full)
     \\for(uint block=0;block<2;block++) {
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    #pragma clang loop unroll(full)
     \\    for(uint i=0;i<4;i++) tmp[sg][lane+32*i]=acc[4*block+i];
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    float value=0;
+    \\    #pragma clang loop unroll(full)
     \\    for(uint i=0;i<4;i++) value+=w[i]*tmp[i][tid];
     \\    part_out[slot*256+block*128+tid]=value;
     \\}
 ;
 
+const split_merge_c8 =
+    \\size_t slot=(size_t(t)*N_HEADS+h)*16u+sp;
+    \\if(lane==0) { tmp[0][sg]=m; tmp[0][4+sg]=z; }
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\float peak=-INFINITY, total=0, w[4];
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<4;i++) peak=max(peak,tmp[0][i]);
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<4;i++) {
+    \\    float mass=tmp[0][4+i];
+    \\    w[i]=mass>0 ? precise::exp(tmp[0][i]-peak) : 0.f;
+    \\    total+=w[i]*mass;
+    \\}
+    \\if(tid==0) { part_ml[slot*2]=peak; part_ml[slot*2+1]=total; }
+    \\#pragma clang loop unroll(full)
+    \\for(uint block=0;block<2;block++) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if((lane>>4u)==block) {
+    \\        uint off=(lane&15u)*8u;
+    \\        *reinterpret_cast<threadgroup float4*>(&tmp[sg][off])=acc0;
+    \\        *reinterpret_cast<threadgroup float4*>(&tmp[sg][off+4u])=acc1;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float value=w[0]*tmp[0][tid]+w[1]*tmp[1][tid]+w[2]*tmp[2][tid]+w[3]*tmp[3][tid];
+    \\    part_out[slot*256u+block*128u+tid]=value;
+    \\}
+;
+
 const split_single =
     \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
-    \\uint h=tg/8, sp=tg%8;
+    \\uint h=tg/16, sp=tg%16;
     \\const uint stride=4;
 ++ "\n" ++ online_source ++ "\n" ++ split_merge;
 
 // Four SIMD groups keep the same strided softmax partitions for each head.
+// Each lane owns 8 contiguous channels (lane*8..lane*8+7) for coalesced uint2 KV loads,
+// branchless m5_decode_raw_h4, and hoisted per-half K/V scales.
 const split_body =
     \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
-    \\uint h0=tg/8*heads, sp=tg%8;
-    \\uint visible=uint(start[0])+t+1, n=min(visible,2048u);
-    \\uint chunk=(n+7u)/8u, lo=sp*chunk, hi=min(n,lo+chunk);
-    \\size_t base=(size_t(t)*N_HEADS+h0)*256;
-    \\float query[heads][8], values[heads][8]={}, peaks[heads], masses[heads]={};
+    \\uint h0=(tg/16u)*heads, sp=tg%16u;
+    \\uint visible=uint(start[0])+t+1u, n=min(visible,2048u);
+    \\uint chunk=(n+15u)/16u, lo=sp*chunk, hi=min(n,lo+chunk);
+    \\uint half_idx=lane>>4u, qoff=lane*8u;
+    \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
+    \\ushort4 q0[heads], q1[heads];
+    \\float4 val0[heads], val1[heads];
+    \\float peaks[heads], masses[heads];
+    \\#pragma clang loop unroll(full)
     \\for(uint r=0;r<heads;r++) {
-    \\    for(uint i=0;i<8;i++) query[r][i]=float(q[base+r*256+lane+32*i]);
-    \\    peaks[r]=-INFINITY;
+    \\    const device ushort4* qp=reinterpret_cast<const device ushort4*>(q+base+r*256u+qoff);
+    \\    q0[r]=qp[0]; q1[r]=qp[1];
+    \\    val0[r]=float4(0.f); val1[r]=float4(0.f);
+    \\    peaks[r]=-INFINITY; masses[r]=0.f;
     \\}
     \\// Each lane fetches one sparse ID for the next 32 iterations.
     \\uint pick=0;
-    \\for(uint p=lo+sg;p<hi;p+=4) {
-    \\    uint offset=((p-lo)/4)%32;
-    \\    if(!offset && visible>2048 && p+lane*4<hi) pick=uint(ids[size_t(t)*2048u+p+lane*4]);
-    \\    uint j=visible<=2048 ? p : simd_broadcast(pick,offset);
+    \\for(uint p=lo+sg;p<hi;p+=4u) {
+    \\    uint offset=((p-lo)/4u)%32u;
+    \\    if(!offset && visible>2048u && p+lane*4u<hi) pick=uint(ids[size_t(t)*2048u+p+lane*4u]);
+    \\    uint j=visible<=2048u ? p : simd_broadcast(pick,offset);
     \\    if(j>=visible) continue;
-    \\    float kv[16];
-    \\    const device uchar* row=cache+size_t(j)*528;
-    \\    const device float* scales=reinterpret_cast<const device float*>(row+512);
-    \\    #pragma clang loop unroll(full)
-    \\    for(uint i=0;i<16;i++) kv[i]=m5_decode(row[32*i+lane])*scales[i/4];
+    \\    const device uchar* row=cache+size_t(j)*528u;
+    \\    uint2 k_raw=*reinterpret_cast<const device uint2*>(row+qoff);
+    \\    uint2 v_raw=*reinterpret_cast<const device uint2*>(row+256u+qoff);
+    \\    const device float* scales=reinterpret_cast<const device float*>(row+512u);
+    \\    float k_sc=scales[half_idx]*16.0f;
+    \\    float v_sc=scales[2u+half_idx]*256.0f;
+    \\    float4 k0=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.x)));
+    \\    float4 k1=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.y)));
+    \\    float a_arr[heads], bv_arr[heads];
     \\    #pragma clang loop unroll(full)
     \\    for(uint r=0;r<heads;r++) {
-    \\        float dotp=0;
-    \\        for(uint i=0;i<8;i++) dotp+=query[r][i]*kv[i];
-    \\        float s=simd_sum(dotp)*0.0625f, next=max(s,peaks[r]);
-    \\        float a=masses[r]>0 ? precise::exp(peaks[r]-next) : 0.f, b=precise::exp(s-next);
-    \\        for(uint i=0;i<8;i++) values[r][i]=a*values[r][i]+b*kv[8+i];
+    \\        float4 qr0=as_type<float4>(uint4(q0[r])<<16u);
+    \\        float4 qr1=as_type<float4>(uint4(q1[r])<<16u);
+    \\        float dotp=(dot(qr0,k0)+dot(qr1,k1))*k_sc;
+    \\        float s=simd_sum(dotp), next=max(s,peaks[r]);
+    \\        float a=masses[r]>0.f ? precise::exp(peaks[r]-next) : 0.f;
+    \\        float b=precise::exp(s-next);
+    \\        a_arr[r]=a;
+    \\        bv_arr[r]=b*v_sc;
     \\        masses[r]=masses[r]*a+b;
     \\        peaks[r]=next;
+    \\    }
+    \\    float4 v0=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.x)));
+    \\    float4 v1=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.y)));
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint r=0;r<heads;r++) {
+    \\        val0[r]=a_arr[r]*val0[r]+bv_arr[r]*v0;
+    \\        val1[r]=a_arr[r]*val1[r]+bv_arr[r]*v1;
     \\    }
     \\}
     \\#pragma clang loop unroll(full)
@@ -442,8 +496,8 @@ const split_body =
     \\    if(r) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    uint h=h0+r;
     \\    float m=peaks[r], z=masses[r];
-    \\    const thread float* acc=values[r];
-++ "\n" ++ split_merge ++ "\n" ++
+    \\    float4 acc0=val0[r], acc1=val1[r];
+++ "\n" ++ split_merge_c8 ++ "\n" ++
     \\}
 ;
 
@@ -451,14 +505,11 @@ const split_source =
     \\threadgroup float tmp[4][128];
     \\if(!FP8) {
 ++ "\n" ++ split_single ++ "\n" ++
-    \\} else if(threadgroups_per_grid.x==N_HEADS*8u) {
+    \\} else if(threadgroups_per_grid.x==N_HEADS*16u) {
     \\constexpr uint heads=1;
 ++ "\n" ++ split_body ++ "\n" ++
-    \\} else if(threadgroups_per_grid.x==N_HEADS*4u) {
-    \\constexpr uint heads=2;
-++ "\n" ++ split_body ++ "\n" ++
     \\} else {
-    \\constexpr uint heads=4;
+    \\constexpr uint heads=2;
 ++ "\n" ++ split_body ++ "\n" ++
     \\}
 ;
@@ -468,9 +519,11 @@ const reduce_source =
     \\uint d=thread_position_in_threadgroup.x;
     \\size_t row=size_t(t)*N_HEADS+h;
     \\float peak=-INFINITY, total=0, val=0;
-    \\for(uint i=0;i<8;i++) peak=max(peak,part_ml[row*16+i*2]);
-    \\for(uint i=0;i<8;i++) {
-    \\    size_t slot=row*8+i;
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<16;i++) peak=max(peak,part_ml[row*32+i*2]);
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<16;i++) {
+    \\    size_t slot=row*16+i;
     \\    float z=part_ml[slot*2+1];
     \\    float w=z>0 ? precise::exp(part_ml[slot*2]-peak) : 0.f;
     \\    total+=w*z;
@@ -608,13 +661,16 @@ pub const mma_source =
     \\}
 ;
 
-const attn_header = "#include <metal_simdgroup_matrix>\n" ++ idx.fp8_header ++ "\n" ++
+const raw_decode_header =
     \\inline half4 m5_decode_raw_h4(uchar4 x) {
     \\    ushort4 m=ushort4(x)&ushort(127);
     \\    ushort4 bits=(m<<7)|((ushort4(x)&ushort(128))<<8);
     \\    return select(as_type<half4>(bits),half4(NAN),m==ushort(127));
     \\}
 ;
+
+const split_header = idx.fp8_header ++ "\n" ++ raw_decode_header;
+const attn_header = "#include <metal_simdgroup_matrix>\n" ++ split_header;
 
 const slab_helpers =
     \\inline uint m5_slab_resolve_id(
@@ -670,7 +726,7 @@ const slab_helpers =
 ;
 
 const slab_attn_header = attn_header ++ "\n" ++ slab_helpers;
-const slab_split_header = idx.fp8_header ++ "\n" ++ slab_helpers;
+const slab_split_header = split_header ++ "\n" ++ slab_helpers;
 const slab_mma_header = mma_header ++ "\n" ++ slab_helpers;
 
 pub const store_slab_source =
@@ -705,7 +761,7 @@ const online_slab_source =
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
     \\uint visible=uint(meta[0])+t+1, n=min(visible,2048u);
     \\uint mode=uint(meta[1]), lut_off=uint(meta[2]), max_pages=uint(meta[3]), n_slabs=uint(meta[4]);
-    \\uint chunk=(n+7u)/8u, lo=sp*chunk, hi=stride==8 ? n : min(n,lo+chunk);
+    \\uint chunk=(stride==8u) ? n : (n+15u)/16u, lo=sp*chunk, hi=stride==8 ? n : min(n,lo+chunk);
     \\size_t base=size_t(t)*size_t(N_HEADS)*256u+size_t(h)*256u;
     \\float query[8], acc[8]={};
     \\#pragma clang loop unroll(full)
@@ -1052,7 +1108,7 @@ pub const attention_slab_source =
 ;
 
 const split_merge_slab =
-    \\size_t slot=(size_t(t)*N_HEADS+h)*8+sp;
+    \\size_t slot=(size_t(t)*N_HEADS+h)*16+sp;
     \\if(lane==0) { tmp[0][sg]=m; tmp[0][4+sg]=z; }
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\float peak=-INFINITY, total=0, w[4];
@@ -1080,50 +1136,66 @@ const split_merge_slab =
 
 const split_single_slab =
     \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
-    \\uint h=tg/8, sp=tg%8;
+    \\uint h=tg/16, sp=tg%16;
     \\const uint stride=4;
 ++ "\n" ++ online_slab_source ++ "\n" ++ split_merge_slab;
 
 const split_body_slab =
     \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
-    \\uint h0=tg/8*heads, sp=tg%8;
-    \\uint visible=uint(meta[0])+t+1, n=min(visible,2048u);
+    \\uint h0=(tg/16u)*heads, sp=tg%16u;
+    \\uint visible=uint(meta[0])+t+1u, n=min(visible,2048u);
     \\uint mode=uint(meta[1]), lut_off=uint(meta[2]), max_pages=uint(meta[3]), n_slabs=uint(meta[4]);
-    \\uint chunk=(n+7u)/8u, lo=sp*chunk, hi=min(n,lo+chunk);
-    \\size_t base=(size_t(t)*N_HEADS+h0)*256;
-    \\float query[heads][8], values[heads][8]={}, peaks[heads], masses[heads]={};
+    \\uint chunk=(n+15u)/16u, lo=sp*chunk, hi=min(n,lo+chunk);
+    \\uint half_idx=lane>>4u, qoff=lane*8u;
+    \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
+    \\ushort4 q0[heads], q1[heads];
+    \\float4 val0[heads], val1[heads];
+    \\float peaks[heads], masses[heads];
     \\#pragma clang loop unroll(full)
     \\for(uint r=0;r<heads;r++) {
-    \\    #pragma clang loop unroll(full)
-    \\    for(uint i=0;i<8;i++) query[r][i]=float(q[base+r*256+lane+32*i]);
-    \\    peaks[r]=-INFINITY;
+    \\    const device ushort4* qp=reinterpret_cast<const device ushort4*>(q+base+r*256u+qoff);
+    \\    q0[r]=qp[0]; q1[r]=qp[1];
+    \\    val0[r]=float4(0.f); val1[r]=float4(0.f);
+    \\    peaks[r]=-INFINITY; masses[r]=0.f;
     \\}
     \\uint pick_pr=0xffffffffu;
-    \\for(uint p=lo+sg;p<hi;p+=4) {
-    \\    uint offset=((p-lo)/4)%32;
-    \\    if(!offset && p+lane*4<hi) {
-    \\        int raw_id=(mode==0u && visible<=2048u) ? int(p+lane*4) : ids[size_t(t)*2048u+p+lane*4];
+    \\for(uint p=lo+sg;p<hi;p+=4u) {
+    \\    uint offset=((p-lo)/4u)%32u;
+    \\    if(!offset && p+lane*4u<hi) {
+    \\        int raw_id=(mode==0u && visible<=2048u) ? int(p+lane*4u) : ids[size_t(t)*2048u+p+lane*4u];
     \\        pick_pr=m5_slab_resolve_id(page_lut,raw_id,visible,mode,lut_off,max_pages,n_slabs,true);
     \\    }
     \\    uint pr=simd_broadcast(pick_pr,offset);
     \\    if(pr==0xffffffffu) continue;
-    \\    float kv[16];
     \\    const device uchar* row=m5_slab_ptr(cache,pr,true);
-    \\    const device float* scales=reinterpret_cast<const device float*>(row+512);
-    \\    #pragma clang loop unroll(full)
-    \\    for(uint i=0;i<16;i++) kv[i]=m5_decode(row[32*i+lane])*scales[i/4];
+    \\    uint2 k_raw=*reinterpret_cast<const device uint2*>(row+qoff);
+    \\    uint2 v_raw=*reinterpret_cast<const device uint2*>(row+256u+qoff);
+    \\    const device float* scales=reinterpret_cast<const device float*>(row+512u);
+    \\    float k_sc=scales[half_idx]*16.0f;
+    \\    float v_sc=scales[2u+half_idx]*256.0f;
+    \\    float4 k0=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.x)));
+    \\    float4 k1=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.y)));
+    \\    float a_arr[heads], bv_arr[heads];
     \\    #pragma clang loop unroll(full)
     \\    for(uint r=0;r<heads;r++) {
-    \\        float dotp=0;
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint i=0;i<8;i++) dotp+=query[r][i]*kv[i];
-    \\        float s=simd_sum(dotp)*0.0625f, next=max(s,peaks[r]);
-    \\        float a=masses[r]>0 ? precise::exp(peaks[r]-next) : 0.f, b=precise::exp(s-next);
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint i=0;i<8;i++) values[r][i]=a*values[r][i]+b*kv[8+i];
+    \\        float4 qr0=as_type<float4>(uint4(q0[r])<<16u);
+    \\        float4 qr1=as_type<float4>(uint4(q1[r])<<16u);
+    \\        float dotp=(dot(qr0,k0)+dot(qr1,k1))*k_sc;
+    \\        float s=simd_sum(dotp), next=max(s,peaks[r]);
+    \\        float a=masses[r]>0.f ? precise::exp(peaks[r]-next) : 0.f;
+    \\        float b=precise::exp(s-next);
+    \\        a_arr[r]=a;
+    \\        bv_arr[r]=b*v_sc;
     \\        masses[r]=masses[r]*a+b;
     \\        peaks[r]=next;
+    \\    }
+    \\    float4 v0=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.x)));
+    \\    float4 v1=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.y)));
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint r=0;r<heads;r++) {
+    \\        val0[r]=a_arr[r]*val0[r]+bv_arr[r]*v0;
+    \\        val1[r]=a_arr[r]*val1[r]+bv_arr[r]*v1;
     \\    }
     \\}
     \\#pragma clang loop unroll(full)
@@ -1131,8 +1203,8 @@ const split_body_slab =
     \\    if(r) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    uint h=h0+r;
     \\    float m=peaks[r], z=masses[r];
-    \\    const thread float* acc=values[r];
-++ "\n" ++ split_merge_slab ++ "\n" ++
+    \\    float4 acc0=val0[r], acc1=val1[r];
+++ "\n" ++ split_merge_c8 ++ "\n" ++
     \\}
 ;
 
@@ -1140,14 +1212,11 @@ const split_slab_source =
     \\threadgroup float tmp[4][128];
     \\if(!FP8) {
 ++ "\n" ++ split_single_slab ++ "\n" ++
-    \\} else if(threadgroups_per_grid.x==N_HEADS*8u) {
+    \\} else if(threadgroups_per_grid.x==N_HEADS*16u) {
     \\constexpr uint heads=1;
 ++ "\n" ++ split_body_slab ++ "\n" ++
-    \\} else if(threadgroups_per_grid.x==N_HEADS*4u) {
-    \\constexpr uint heads=2;
-++ "\n" ++ split_body_slab ++ "\n" ++
     \\} else {
-    \\constexpr uint heads=4;
+    \\constexpr uint heads=2;
 ++ "\n" ++ split_body_slab ++ "\n" ++
     \\}
 ;
@@ -1273,7 +1342,7 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_kv_write", .source = store_source, .header = idx.fp8_header, .inputs = &.{ input("k", .bfloat16), input("v", .bfloat16), input("start", .int32) }, .outputs = &.{output("cache", .uint8)}, .params = &.{.{ .name = "FP8", .kind = .fc_bool }} },
     .{ .name = "sushi_m5_sparse_mqa", .source = attention_source, .header = attn_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_mma", .source = mma_source, .nax = true, .header = mma_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
-    .{ .name = "sushi_m5_sparse_mqa_split", .source = split_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{ output("part_out", .float32), output("part_ml", .float32) }, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
+    .{ .name = "sushi_m5_sparse_mqa_split", .source = split_source, .header = split_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{ output("part_out", .float32), output("part_ml", .float32) }, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_reduce", .source = reduce_source, .inputs = &.{ input("part_out", .float32), input("part_ml", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "N_HEADS", .kind = .fc_int }} },
     .{ .name = "sushi_m5_kv_write_slab", .source = store_slab_source, .header = idx.fp8_header, .inputs = &.{ input("k", .bfloat16), input("v", .bfloat16), input("phys_pages", .int32), input("meta", .int32) }, .outputs = &.{output("slab_pool", .uint8)}, .params = &.{.{ .name = "FP8", .kind = .fc_bool }} },
     .{ .name = "sushi_m5_sparse_mqa_slab", .source = attention_slab_source, .header = slab_attn_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("page_lut", .int32), input("ids", .int32), input("meta", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
@@ -1354,9 +1423,9 @@ fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, 
     const mma = nax and @rem(n_heads, 16) == 0 and t >= 16;
     const split = @rem(n_heads, 16) == 0 and t < 16 and p0 + t >= 256;
     if (split) {
-        const splits: c_int = 8;
-        // Keep enough independent groups for narrow decode. Wider batches share each decoded row.
-        const group_heads: c_int = if (!fp8 or t < 3) 1 else if (n_heads * t < 96) 2 else 4;
+        const splits: c_int = 16;
+        // Keep max 2 heads per threadgroup so register pressure stays low for high occupancy.
+        const group_heads: c_int = if (!fp8) 1 else 2;
         cfg.* = .{ .grid = .{ @divExact(n_heads, group_heads) * splits * 128, t, 1 }, .group = .{ 128, 1, 1 } };
         try cfg.addOutput(&.{ t, n_heads, splits, 256 }, .float32);
         try cfg.addOutput(&.{ t, n_heads, splits, 2 }, .float32);
@@ -1626,13 +1695,13 @@ test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
                         continue;
                     }
                     try std.testing.expectEqualStrings("sushi_m5_sparse_mqa_split", selected.name);
-                    const groups = if (!fp8 or t < 3) heads else if (heads == 16 and t < 6) @as(c_int, 8) else @divExact(heads, 4);
-                    try std.testing.expectEqual([3]c_int{ groups * 8 * 128, t, 1 }, long.grid);
+                    const groups = if (!fp8) heads else @divExact(heads, 2);
+                    try std.testing.expectEqual([3]c_int{ groups * 16 * 128, t, 1 }, long.grid);
                     try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, long.group);
                     try std.testing.expectEqual(fp8, long.targs[1].value.boolean);
                     try std.testing.expectEqual(2, long.n_out);
                     for ([_]c_int{ 256, 2 }, 0..) |width, i| {
-                        try std.testing.expectEqualSlices(c_int, &.{ t, heads, 8, width }, long.out_shapes[i][0..long.out_ndims[i]]);
+                        try std.testing.expectEqualSlices(c_int, &.{ t, heads, 16, width }, long.out_shapes[i][0..long.out_ndims[i]]);
                         try std.testing.expectEqual(.float32, long.out_dtypes[i]);
                     }
                     try reduceConfig(&long, t, heads);
@@ -1661,8 +1730,8 @@ test "mistral5 split MQA matches attendRef after BF16 rounding" {
     for (&ids, 0..) |*id, i| id.* = if (i < 33) -1 else @intCast(i / 33 + i % 2);
     for (0..2) |_| {
         const expected = attendRef(&q, &rows, rows.len, &ids);
-        var parts: [8]Partial = undefined;
-        const chunk = (ids.len + 7) / 8;
+        var parts: [16]Partial = undefined;
+        const chunk = (ids.len + 15) / 16;
         for (&parts, 0..) |*part, sp| {
             const range = ids[sp * chunk .. @min(ids.len, (sp + 1) * chunk)];
             var groups: [4]Partial = undefined;
@@ -1811,6 +1880,139 @@ test "mistral5_attn smat16 matches attendRef for 16/32 heads dense and sparse" {
                 }
             }
             try std.testing.expect(max_diff <= 0.025);
+        }
+    }
+}
+
+test "mistral5_attn split and split_slab match attendRef for R=1,2,4,6,8 dense and sparse" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const n_heads: c_int = 16;
+    const alloc = std.testing.allocator;
+    const rps: usize = 31;
+
+    for ([_]struct { visible: usize, sparse: bool }{
+        .{ .visible = 300, .sparse = false },
+        .{ .visible = 2100, .sparse = true },
+    }) |case| {
+        const visible = case.visible;
+        const n_slabs: usize = (visible + rps - 1) / rps;
+        const cache_rows = try alloc.alloc(Row, visible);
+        defer alloc.free(cache_rows);
+        const slab_bytes = try alloc.alloc(u8, n_slabs * 16384);
+        defer alloc.free(slab_bytes);
+        @memset(slab_bytes, 0);
+        const page_lut = try alloc.alloc(i32, n_slabs);
+        defer alloc.free(page_lut);
+
+        var prng = std.Random.DefaultPrng.init(0x59117 ^ visible);
+        const rng = prng.random();
+        for (cache_rows, 0..) |*r, row_i| {
+            var k: [256]f32 = undefined;
+            var v: [256]f32 = undefined;
+            for (&k, &v) |*ke, *ve| {
+                ke.* = (rng.float(f32) - 0.5) * 1.5;
+                ve.* = (rng.float(f32) - 0.5) * 1.5;
+            }
+            r.* = packRef(&k, &v);
+            const pg = row_i / rps;
+            const sub = row_i % rps;
+            const slab_id = n_slabs - 1 - pg; // reverse-order slabs to verify page LUT resolution
+            page_lut[pg] = @intCast(slab_id);
+            const dst_off = slab_id * 16384 + sub * 528;
+            @memcpy(slab_bytes[dst_off .. dst_off + 528], std.mem.asBytes(r));
+        }
+
+        const cache_t = try api.newData(std.mem.sliceAsBytes(cache_rows).ptr, &.{ @intCast(visible), fp8_row_bytes }, .uint8);
+        defer api.free(cache_t);
+        const slab_t = try api.newData(slab_bytes.ptr, &.{ @intCast(n_slabs), 16384 }, .uint8);
+        defer api.free(slab_t);
+        const lut_t = try api.newData(page_lut.ptr, &.{@intCast(n_slabs)}, .int32);
+        defer api.free(lut_t);
+
+        for ([_]usize{ 1, 2, 4, 6, 8 }) |t| {
+            const p0: c_int = @intCast(visible - t);
+            const q_len = t * @as(usize, @intCast(n_heads)) * 256;
+            const q_f32 = try alloc.alloc(f32, q_len);
+            defer alloc.free(q_f32);
+            const q_bf16 = try alloc.alloc(u16, q_len);
+            defer alloc.free(q_bf16);
+            for (q_f32, q_bf16) |*qf, *qb| {
+                qf.* = mlp.bf((rng.float(f32) - 0.5) * 1.5);
+                qb.* = @truncate(@as(u32, @bitCast(qf.*)) >> 16);
+            }
+            const ids_buf = try alloc.alloc(i32, t * idx.topk);
+            defer alloc.free(ids_buf);
+            for (0..t) |ti| {
+                const row_ids = ids_buf[ti * idx.topk ..][0..idx.topk];
+                const vis_ti = visible - (t - 1 - ti);
+                for (row_ids, 0..) |*id, i| {
+                    if (case.sparse) {
+                        if (i >= 128 and i < 192) {
+                            id.* = -1;
+                        } else {
+                            id.* = @intCast(rng.uintLessThan(usize, vis_ti));
+                        }
+                    } else {
+                        id.* = if (i < vis_ti) @intCast(i) else -1;
+                    }
+                }
+            }
+
+            const q_t = try api.newData(q_bf16.ptr, &.{ @intCast(t), n_heads * 256 }, .bfloat16);
+            defer api.free(q_t);
+            const ids_t = try api.newData(ids_buf.ptr, &.{ @intCast(t), idx.topk }, .int32);
+            defer api.free(ids_t);
+            const start_t = try api.newData(&p0, &.{1}, .int32);
+            defer api.free(start_t);
+            const meta_v = [_]i32{ p0, 0, 0, @intCast(n_slabs), @intCast(n_slabs) };
+            const meta_t = try api.newData(&meta_v, &.{meta_v.len}, .int32);
+            defer api.free(meta_t);
+
+            // Regular split + reduce
+            var cfg: api.KernelConfig = .{};
+            const kind = try attentionConfig(&cfg, @intCast(t), n_heads, true, p0, false);
+            try std.testing.expectEqual(@as(usize, 3), kind);
+            const parts = try api.launch2(try mlp.kernel(specs[3]), &.{ q_t, cache_t, ids_t, start_t }, &cfg);
+            defer for (parts) |part| api.free(part);
+            try reduceConfig(&cfg, @intCast(t), n_heads);
+            const out_reg = try api.launchInto(try mlp.kernel(specs[4]), &parts, &cfg, api.none);
+            defer api.free(out_reg);
+
+            // Slab split + reduce
+            const kind_slab = try attentionConfig(&cfg, @intCast(t), n_heads, true, p0, false);
+            try std.testing.expectEqual(@as(usize, 3), kind_slab);
+            const parts_slab = try api.launch2(try mlp.kernel(specs[8]), &.{ q_t, slab_t, lut_t, ids_t, meta_t }, &cfg);
+            defer for (parts_slab) |part| api.free(part);
+            try reduceConfig(&cfg, @intCast(t), n_heads);
+            const out_slab = try api.launchInto(try mlp.kernel(specs[4]), &parts_slab, &cfg, api.none);
+            defer api.free(out_slab);
+
+            const got_reg = try api.data(u16, out_reg);
+            const got_slab = try api.data(u16, out_slab);
+            try std.testing.expectEqualSlices(u16, got_reg, got_slab);
+
+            var max_diff: f32 = 0;
+            for (0..t) |ti| {
+                const vis_ti = @as(usize, @intCast(p0)) + ti + 1;
+                const picks: ?[]const i32 = if (case.sparse) ids_buf[ti * idx.topk ..][0..idx.topk] else null;
+                for (0..@intCast(n_heads)) |hi| {
+                    const q_slice = q_f32[(ti * @as(usize, @intCast(n_heads)) + hi) * 256 ..][0..256];
+                    const exp = attendRef(q_slice, cache_rows, vis_ti, picks);
+                    const got_slice = got_reg[(ti * @as(usize, @intCast(n_heads)) + hi) * 256 ..][0..256];
+                    for (exp, got_slice) |e, gb| {
+                        const g: f32 = @bitCast(@as(u32, gb) << 16);
+                        const d = @abs(e - g);
+                        if (d > max_diff) max_diff = d;
+                    }
+                }
+            }
+            try std.testing.expect(max_diff <= 0.02);
         }
     }
 }

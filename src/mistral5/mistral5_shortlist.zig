@@ -94,34 +94,89 @@ const scalar = [_]mlp.custom.KernelSpec{
         \\// Up to 8192 features fit in two uint4 loads per lane. Keep both planes live across rows.
         \\const uint n=codes_shape[0], k=width/4;
         \\const device uint4* W=(const device uint4*)codes;
-        \\uint4 s0=0,h0=0,s1=0,h1=0;
-        \\if(l<k){s0=signs[l];h0=high[l];}
-        \\if(l+32<k){s1=signs[l+32];h1=high[l+32];}
-        \\for(uint v=b+sg*stride;v<n;v+=8*stride){
-        \\    const uint u=v+4*stride;
-        \\    uint4 a0=0,b0=0;
-        \\    if(l<k) a0=W[v*k+l];
-        \\    if(l+32<k) b0=W[v*k+l+32];
-        \\    uint4 a1=0,b1=0;
-        \\    if(u<n){
-        \\        if(l<k) a1=W[u*k+l];
-        \\        if(l+32<k) b1=W[u*k+l+32];
+        \\const bool active=l<k;
+        \\const uint4 ns0=active?~signs[l]:uint4(0u);
+        \\const uint4 h0=active?high[l]:uint4(0u);
+        \\const uint step=4u*stride;
+        \\const size_t row_step=size_t(step)*k;
+        \\if(k<=32){
+        \\    for(uint v=b+sg*stride;v<n;v+=16u*stride){
+        \\        const uint v1=v+step, v2=v1+step, v3=v2+step;
+        \\        const bool ok1=v1<n, ok2=v2<n, ok3=v3<n;
+        \\        const float s0=float(scales[v]);
+        \\        const float s1=ok1?float(scales[v1]):0.f;
+        \\        const float s2=ok2?float(scales[v2]):0.f;
+        \\        const float s3=ok3?float(scales[v3]):0.f;
+        \\        const device uint4* wptr=W+size_t(v)*k+l;
+        \\        uint4 a0=0,a1=0,a2=0,a3=0;
+        \\        if(active){
+        \\            a0=wptr[0];
+        \\            if(ok1) a1=wptr[row_step];
+        \\            if(ok2) a2=wptr[2*row_step];
+        \\            if(ok3) a3=wptr[3*row_step];
+        \\        }
+        \\        {
+        \\            const uint4 x=active?(a0^ns0):uint4(0u);
+        \\            const uint4 c=popcount(x)+popcount(x&h0);
+        \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*s0;
+        \\            if(score>best){best=score;id=v;}
+        \\        }
+        \\        if(ok1){
+        \\            const uint4 x=active?(a1^ns0):uint4(0u);
+        \\            const uint4 c=popcount(x)+popcount(x&h0);
+        \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*s1;
+        \\            if(score>best){best=score;id=v1;}
+        \\        }
+        \\        if(ok2){
+        \\            const uint4 x=active?(a2^ns0):uint4(0u);
+        \\            const uint4 c=popcount(x)+popcount(x&h0);
+        \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*s2;
+        \\            if(score>best){best=score;id=v2;}
+        \\        }
+        \\        if(ok3){
+        \\            const uint4 x=active?(a3^ns0):uint4(0u);
+        \\            const uint4 c=popcount(x)+popcount(x&h0);
+        \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*s3;
+        \\            if(score>best){best=score;id=v3;}
+        \\        }
         \\    }
-        \\    uint4 x0=~(a0^s0),y0=~(b0^s1);
-        \\    uint4 x1=~(a1^s0),y1=~(b1^s1);
-        \\    {
-        \\        uint4 c=popcount(x0)+popcount(x0&h0);
-        \\        if(l>=k)c=0;
-        \\        if(l+32<k)c+=popcount(y0)+popcount(y0&h1);
-        \\        float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*float(scales[v]);
-        \\        if(score>best){best=score;id=v;}
-        \\    }
-        \\    if(u<n){
-        \\        uint4 c=popcount(x1)+popcount(x1&h0);
-        \\        if(l>=k)c=0;
-        \\        if(l+32<k)c+=popcount(y1)+popcount(y1&h1);
-        \\        float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*float(scales[u]);
-        \\        if(score>best){best=score;id=u;}
+        \\} else {
+        \\    const bool active1=l+32u<k;
+        \\    const uint4 ns1=active1?~signs[l+32u]:uint4(0u);
+        \\    const uint4 h1=active1?high[l+32u]:uint4(0u);
+        \\    for(uint v=b+sg*stride;v<n;v+=8u*stride){
+        \\        const uint u=v+step;
+        \\        const bool oku=u<n;
+        \\        const float sv=float(scales[v]);
+        \\        const float su=oku?float(scales[u]):0.f;
+        \\        const device uint4* wptr=W+size_t(v)*k+l;
+        \\        uint4 a0=0,b0=0,a1=0,b1=0;
+        \\        if(active) a0=wptr[0];
+        \\        if(active1) b0=wptr[32];
+        \\        if(oku){
+        \\            if(active) a1=wptr[row_step];
+        \\            if(active1) b1=wptr[row_step+32];
+        \\        }
+        \\        {
+        \\            const uint4 x0=active?(a0^ns0):uint4(0u);
+        \\            uint4 c=popcount(x0)+popcount(x0&h0);
+        \\            if(active1){
+        \\                const uint4 y0=b0^ns1;
+        \\                c+=popcount(y0)+popcount(y0&h1);
+        \\            }
+        \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*sv;
+        \\            if(score>best){best=score;id=v;}
+        \\        }
+        \\        if(oku){
+        \\            const uint4 x1=active?(a1^ns0):uint4(0u);
+        \\            uint4 c=popcount(x1)+popcount(x1&h0);
+        \\            if(active1){
+        \\                const uint4 y1=b1^ns1;
+        \\                c+=popcount(y1)+popcount(y1&h1);
+        \\            }
+        \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*su;
+        \\            if(score>best){best=score;id=u;}
+        \\        }
         \\    }
         \\}
         \\if(l==0){peaks[sg]=best; winners[sg]=id;}
