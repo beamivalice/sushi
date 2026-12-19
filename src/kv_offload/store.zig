@@ -103,13 +103,17 @@ fn configureFd(fd: c_int) void {
     }
 }
 
+const max_io_chunk: usize = 256 * 1024 * 1024;
+
 /// `pread` exactly `dst.len` bytes at `offset`, retrying `EINTR` and short reads.
+/// Chunks each syscall to 256 MiB to stay safely under macOS `INT_MAX`.
 pub fn preadAll(fd: c_int, dst: []u8, offset: u64) bool {
     if (fd < 0) return false;
     var done: usize = 0;
     while (done < dst.len) {
         const off = io_util.checkedOffT(offset, done) orelse return false;
-        const n = c.pread(fd, dst[done..].ptr, dst.len - done, off);
+        const want = @min(dst.len - done, max_io_chunk);
+        const n = c.pread(fd, dst[done..].ptr, want, off);
         if (n > 0) {
             done += @intCast(n);
             continue;
@@ -125,7 +129,8 @@ fn pwriteAll(fd: c_int, src: []const u8, offset: u64) bool {
     var done: usize = 0;
     while (done < src.len) {
         const off = io_util.checkedOffT(offset, done) orelse return false;
-        const n = c.pwrite(fd, src[done..].ptr, src.len - done, off);
+        const want = @min(src.len - done, max_io_chunk);
+        const n = c.pwrite(fd, src[done..].ptr, want, off);
         if (n > 0) {
             done += @intCast(n);
             continue;
@@ -170,7 +175,7 @@ fn rd64(b: []const u8) u64 {
     return std.mem.readInt(u64, b[0..8], .little);
 }
 
-fn crc32c(bytes: []const u8) u32 {
+pub fn crc32c(bytes: []const u8) u32 {
     return std.hash.crc.@"CRC-32/ISCSI".hash(bytes);
 }
 
@@ -599,6 +604,11 @@ pub const Store = struct {
         const hdr = try KvpHeader.decode(&hdr_buf);
         if (!hdr.sealed) return error.BadMagic;
         if (hdr.page_bytes != self.page_bytes or hdr.layers != self.layers or hdr.max_pages != self.max_pages) return error.BadPageBytes;
+        if (parent_in) |p| {
+            if (hdr.base_entry_id != p.entry_id or hdr.base_pages > hdr.max_pages or hdr.base_pages > p.max_pages) return error.BadChecksum;
+        } else {
+            if (hdr.base_entry_id != 0 or hdr.base_pages != 0) return error.BadChecksum;
+        }
         const total = header_bytes + @as(u64, hdr.file_pages) * self.page_bytes + footer_bytes;
         const len = fileLen(fd) orelse return error.IoFailed;
         if (len != total) return error.Truncated;
@@ -726,6 +736,9 @@ pub const Store = struct {
         const size = try indexSize(hdr.layers, hdr.max_pages, hdr.file_pages);
         if (parent_in) |p| {
             if (p.page_bytes != hdr.page_bytes or p.layers != hdr.layers) return error.BadPageBytes;
+            if (hdr.base_entry_id != p.entry_id or hdr.base_pages > hdr.max_pages or hdr.base_pages > p.max_pages) return error.BadChecksum;
+        } else {
+            if (hdr.base_entry_id != 0 or hdr.base_pages != 0) return error.BadChecksum;
         }
         const total = header_bytes + @as(u64, hdr.file_pages) * hdr.page_bytes + footer_bytes;
         if ((fileLen(fd) orelse return error.IoFailed) != total) return error.Truncated;
@@ -1140,6 +1153,32 @@ pub const Delta = struct {
         return readLoc(self.store, loc, dst);
     }
 
+    /// Materializes inherited base pages `[target + 1, base_limits[layer])` into this delta and
+    /// lowers `base_limits[layer]` to `target` so page `target` can be cleanly rewritten.
+    pub fn lowerBaseLimit(self: *Delta, layer: u32, target: u32) Error!void {
+        const s = self.store;
+        const base = self.base orelse return;
+        if (layer >= self.base_limits.len or target >= self.base_limits[layer]) return;
+        var scratch: ?[]u8 = null;
+        defer if (scratch) |b| s.gpa.free(b);
+        while (self.base_limits[layer] > target + 1) {
+            const page = self.base_limits[layer] - 1;
+            if (self.index[@as(usize, layer) * s.max_pages + page] != 0) {
+                self.base_limits[layer] = page;
+                continue;
+            }
+            const loc = base.locate(layer, page) orelse return error.PageNotOnDisk;
+            if (scratch == null) scratch = try s.gpa.alloc(u8, s.page_bytes);
+            try self.readAt(loc, scratch.?);
+            var crc: [1]u32 = undefined;
+            const w = try self.appendPages(&.{scratch.?}, &crc, true);
+            self.base_limits[layer] = page;
+            self.commit(layer, page, w.first_file_idx, crc[0]);
+        }
+        self.base_limits[layer] = target;
+        if (self.base_limit > target) self.base_limit = target;
+    }
+
     // The sealed format has one boundary. Move each longer prefix backwards one page
     // at a time so a failed read or write leaves all remaining inherited pages accessible.
     fn materializeBaseSuffixes(self: *Delta) Error!void {
@@ -1200,14 +1239,15 @@ pub const Delta = struct {
         const tmp_name = try nameZ(&nb1, "e{d}.kvi.tmp", .{entry_id});
         const kvi_name = try nameZ(&nb2, "e{d}.kvi", .{entry_id});
         const ifd = try s.openNoFollow(tmp_name, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true });
-        errdefer s.unlinkName(tmp_name);
+        var tmp_alive = true;
+        errdefer if (tmp_alive) s.unlinkName(tmp_name);
         {
             defer _ = c.close(ifd);
             if (!pwriteAll(ifd, buf, 0) or !fullFsync(ifd)) return error.IoFailed;
         }
-        try s.renameName(tmp_name, kvi_name);
-        errdefer s.unlinkName(kvi_name);
 
+        // Write, seal, and fsync `.kvp` BEFORE renaming either file; promote `.kvp` first and
+        // rename `.kvi` last as the commit point so an orphan `.kvi` can never appear.
         var foot: [footer_bytes]u8 = undefined;
         @memset(&foot, 0);
         @memcpy(foot[0..8], &foot_magic);
@@ -1224,6 +1264,9 @@ pub const Delta = struct {
         var live_nb: NameBuf = undefined;
         const live_name = try nameZ(&live_nb, "live_r{d}_g{d}.kvp", .{ self.req_slot, self.req_gen });
         try s.renameName(live_name, kvp_name);
+        errdefer s.unlinkName(kvp_name);
+        try s.renameName(tmp_name, kvi_name);
+        tmp_alive = false;
         self.sealed = true;
         return total + ilen;
     }
@@ -1943,4 +1986,78 @@ test "store: openBase and openBaseAtDir release all chain descriptors on close a
     try testing.expectEqual(before, try countOpenFds());
     try expectError(error.NotFound, Store.openBaseAtDir(testing.allocator, dir, 3));
     try testing.expectEqual(before, try countOpenFds());
+}
+
+test "store: openBase rejects mismatched base_pages / root non-zero base fields" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rbuf);
+    var gov: governor_mod.Governor = .{};
+    var st = try testStore(root, &gov);
+    defer st.close();
+
+    var page: [page_bytes]u8 = undefined;
+    fillPage(&page, 0, 0);
+    var crc: [1]u32 = undefined;
+    const d1 = try st.createDelta(0, 1, null, 0);
+    const w1 = try d1.appendPages(&.{&page}, &crc, true);
+    d1.commit(0, 0, w1.first_file_idx, crc[0]);
+    _ = try d1.seal(1);
+    d1.destroy();
+
+    const fd = try st.openNoFollow("e1.kvp", .{ .ACCMODE = .RDWR });
+    defer _ = c.close(fd);
+    var orig: [header_bytes]u8 = undefined;
+    try testing.expect(preadAll(fd, &orig, 0));
+    defer _ = pwriteAll(fd, &orig, 0);
+
+    var bad = try KvpHeader.decode(&orig);
+    bad.base_pages = 1;
+    var bad_buf: [header_bytes]u8 = undefined;
+    bad.encode(&bad_buf);
+    try testing.expect(pwriteAll(fd, &bad_buf, 0));
+    try expectError(error.BadChecksum, st.openBase(1));
+}
+
+test "store: Delta.lowerBaseLimit materializes inherited suffix before lowering boundary" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rbuf);
+    var gov: governor_mod.Governor = .{};
+    var st = try testStore(root, &gov);
+    defer st.close();
+
+    var pages: [4][page_bytes]u8 = undefined;
+    var ptrs: [4][]const u8 = undefined;
+    for (0..4) |i| {
+        fillPage(&pages[i], 0, @intCast(i));
+        ptrs[i] = &pages[i];
+    }
+    var crcs: [4]u32 = undefined;
+    const d1 = try st.createDelta(0, 1, null, 0);
+    const w1 = try d1.appendPages(&ptrs, &crcs, true);
+    for (0..4) |i| d1.commit(0, @intCast(i), w1.first_file_idx + @as(u32, @intCast(i)), crcs[i]);
+    _ = try d1.seal(1);
+    d1.destroy();
+
+    const base = try st.openBase(1);
+    const d2 = try st.createDelta(0, 2, base, 4);
+    defer d2.destroy();
+    try d2.lowerBaseLimit(0, 1);
+    try testing.expectEqual(@as(u32, 1), d2.layerBaseLimit(0));
+    try testing.expectEqual(@as(u32, 1), d2.base_limit);
+
+    // Page 1 can now be rewritten, while pages 2 and 3 remain readable from the delta.
+    var repl: [page_bytes]u8 = undefined;
+    @memset(&repl, 0xAA);
+    var rcrc: [1]u32 = undefined;
+    const wr = try d2.appendPages(&.{&repl}, &rcrc, true);
+    d2.commit(0, 1, wr.first_file_idx, rcrc[0]);
+    var out: [page_bytes]u8 = undefined;
+    try d2.readAt(d2.locate(0, 2).?, &out);
+    try testing.expectEqualSlices(u8, &pages[2], &out);
+    try d2.readAt(d2.locate(0, 3).?, &out);
+    try testing.expectEqualSlices(u8, &pages[3], &out);
 }

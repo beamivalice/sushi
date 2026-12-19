@@ -653,6 +653,11 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, 
         else
             try captureOwnedForDisk(allocator, m, pos);
     }
+    // Under KV-offload, omit offloaded `ls.comp` rows even when `to_ssd == false` (short turns,
+    // thought points, packed rows with tails), while still owning non-offloaded arrays.
+    if (xfm.config.kv_offload_active or m.kv_offload != null) {
+        return try captureOwnedForDisk(allocator, m, pos);
+    }
     return try capture(allocator, m, pos);
 }
 

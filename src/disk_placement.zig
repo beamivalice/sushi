@@ -896,6 +896,14 @@ pub fn modelFingerprintFor(allocator: std.mem.Allocator, io: std.Io, model_dir: 
         const mt: i128 = st.mtime.nanoseconds;
         h.update(std.mem.asBytes(&mt));
     }
+    const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
+    defer allocator.free(params_path);
+    if (std.Io.Dir.cwd().statFile(io, params_path, .{}) catch null) |st| {
+        h.update("params.json");
+        h.update(std.mem.asBytes(&st.size));
+        const mt: i128 = st.mtime.nanoseconds;
+        h.update(std.mem.asBytes(&mt));
+    }
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
     defer dir.close(io);
     var referenced = indexShardSet(io, dir);
@@ -1146,6 +1154,16 @@ test "modelFingerprint: a per-model YaRN factor gets its own namespace, and no f
     try testing.expect(!std.mem.eql(u8, plain, two));
     try testing.expect(!std.mem.eql(u8, two, four));
     try testing.expectEqualStrings(two, two_again);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/params.json", .data = "{\"dim\":128}" });
+    const with_params = try modelFingerprintFor(testing.allocator, io, dir_a, null, null);
+    defer testing.allocator.free(with_params);
+    try testing.expect(!std.mem.eql(u8, plain, with_params));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/params.json", .data = "{\"dim\":2560}" });
+    const with_params2 = try modelFingerprintFor(testing.allocator, io, dir_a, null, null);
+    defer testing.allocator.free(with_params2);
+    try testing.expect(!std.mem.eql(u8, with_params, with_params2));
 }
 
 test "resolveDiskBudget: the formula, the 20 GB cap and free disk - 4 GB bind in turn; no room is null; a flag wins" {

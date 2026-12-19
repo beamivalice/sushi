@@ -405,43 +405,62 @@ fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.Dsa
     if (any_offload) {
         var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
         defer proj.deinit();
-        var picks_arr: [model.max_batch]?Arr = @splat(null);
-        defer for (picks_arr[0..groups.len]) |p| if (p) |ids| api.free(ids);
-        var preps: [model.max_batch]offload.PreparedAttn = @splat(.{});
-        defer for (preps[0..groups.len]) |*pr| pr.deinit();
-        var off: usize = 0;
-        for (groups, 0..) |g, i| {
-            const r = g.req;
-            const cache = &r.cache.dsaSlice()[slot];
-            const p: c_int = @intCast(r.cache.pos);
-            picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
-            if (r.offload_rt) |rt| {
-                const req_slot = r.offload_slot orelse return error.InvalidSlot;
-                const is_verify = r.verify != null;
-                const is_prefill = g.rows > 1 and !is_verify;
-                preps[i] = try rt.prepareAttention(req_slot, @intCast(slot), r.cache.pos, g.rows, picks_arr[i], is_prefill, is_verify);
-            }
-            off += g.rows;
-        }
-        const qkv = try projectQkv(o, x, w);
-        const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
-        off = 0;
-        for (groups, 0..) |g, i| {
-            const r = g.req;
-            const end = off + g.rows;
-            var tmp: Ops = .{ .s = o.s };
-            defer tmp.deinit();
-            const a = try rowViews(&tmp, qkv, off, end);
-            if (r.offload_rt) |rt| {
-                const is_verify = r.verify != null;
-                const is_prefill = g.rows > 1 and !is_verify;
-                const dst = try tmp.own(try model.rows(out, off, end));
-                api.free(try rt.finishAttention(&preps[i], a[0], a[1], a[2], picks_arr[i], dst, is_prefill, is_verify));
-            } else {
+        var qkv_opt: ?[3]Arr = null;
+        var out: Arr = api.none;
+        var base_off: usize = 0;
+        var sub_start: usize = 0;
+        while (sub_start < groups.len) {
+            // Chunk to `W_INFLIGHT` so a batch > 32 groups never exhausts the ring window slots.
+            const sub_end = @min(sub_start + offload.W_INFLIGHT, groups.len);
+            const sub = groups[sub_start..sub_end];
+            const defer_unpin = sub.len > 1;
+            var picks_arr: [offload.W_INFLIGHT]?Arr = @splat(null);
+            defer for (picks_arr[0..sub.len]) |p| if (p) |ids| api.free(ids);
+            var preps: [offload.W_INFLIGHT]offload.PreparedAttn = @splat(.{});
+            defer for (preps[0..sub.len]) |*pr| pr.deinit();
+            var batch_rt: ?*offload.Runtime = null;
+            defer if (batch_rt) |rt| rt.releaseBatchWindows(preps[0..sub.len]);
+
+            var off: usize = base_off;
+            for (sub, 0..) |g, i| {
+                const r = g.req;
                 const cache = &r.cache.dsaSlice()[slot];
-                try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, @intCast(r.cache.pos), picks_arr[i], out, @intCast(off));
+                const p: c_int = @intCast(r.cache.pos);
+                picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
+                if (r.offload_rt) |rt| {
+                    if (batch_rt == null) batch_rt = rt;
+                    const req_slot = r.offload_slot orelse return error.InvalidSlot;
+                    const is_verify = r.verify != null;
+                    const is_prefill = g.rows > 1 and !is_verify;
+                    preps[i] = try rt.prepareAttentionDeferred(req_slot, @intCast(slot), r.cache.pos, g.rows, picks_arr[i], is_prefill, is_verify, defer_unpin);
+                }
+                off += g.rows;
             }
-            off = end;
+            if (qkv_opt == null) {
+                qkv_opt = try projectQkv(o, x, w);
+                out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv_opt.?[0]))));
+            }
+            const qkv = qkv_opt.?;
+            off = base_off;
+            for (sub, 0..) |g, i| {
+                const r = g.req;
+                const end = off + g.rows;
+                var tmp: Ops = .{ .s = o.s };
+                defer tmp.deinit();
+                const a = try rowViews(&tmp, qkv, off, end);
+                if (r.offload_rt) |rt| {
+                    const is_verify = r.verify != null;
+                    const is_prefill = g.rows > 1 and !is_verify;
+                    const dst = try tmp.own(try model.rows(out, off, end));
+                    api.free(try rt.finishAttention(&preps[i], a[0], a[1], a[2], picks_arr[i], dst, is_prefill, is_verify));
+                } else {
+                    const cache = &r.cache.dsaSlice()[slot];
+                    try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, @intCast(r.cache.pos), picks_arr[i], out, @intCast(off));
+                }
+                off = end;
+            }
+            base_off = off;
+            sub_start = sub_end;
         }
         return linear(o, out, w.wo);
     }

@@ -1709,7 +1709,7 @@ pub fn Ops(comptime DiskTier: type) type {
             return null;
         }
 
-        fn kvpIsBase(self: *const DiskTier, id: u64) bool {
+        pub fn kvpIsBase(self: *const DiskTier, id: u64) bool {
             for (self.entries.items) |*o| if (o.kvp_base == id and o.kvp_bytes > 0) return true;
             return false;
         }
@@ -2128,7 +2128,10 @@ pub fn Ops(comptime DiskTier: type) type {
                 return;
             }
             // A required sidecar larger than the cap can never fit. Removal fences any earlier commit writes.
-            if (entryWritesPending(self, e.id) and !(self.kvp_required and e.kvp_bytes > self.max_bytes)) return;
+            if (entryWritesPending(self, e.id) and !(self.kvp_required and e.kvp_bytes > self.max_bytes)) {
+                self.budget_deferred = true;
+                return;
+            }
             // Thin the sole survivor's off-grid points first (including a survivor spared while other entries existed);
             // defer `meta.json` if still over budget so a newly staged `meta.json` never blocks the cut/eviction below.
             thinOffGridPointsMode(self, true);
@@ -3086,4 +3089,92 @@ test "proof(DiskRestoreLedger.bill_factor): factored budget formula matches unfa
             }
         }
     }
+}
+
+test "enforceBudget sets budget_deferred when returning early on pending writes" {
+    const t = std.testing;
+    const util = @import("kv_disk_helpers_test.zig");
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &pbuf), "pending-defer", false, false);
+    defer tier.deinit();
+    try tier.entries.append(t.allocator, .{
+        .id = 7,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 4096,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    });
+    tier.total_bytes = 4096;
+    tier.max_bytes = 1;
+    var writer = @import("kv_disk_writer.zig").Writer.init(t.allocator, t.io);
+    defer writer.deinit();
+    const ep = try EntryPath.init(tier.root, 7);
+    writer.inflight_path = ep.dirSlash();
+    defer writer.inflight_path = null;
+    tier.writer = &writer;
+    defer tier.writer = null;
+    tier.enforceBudget();
+    try t.expect(tier.budget_deferred);
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+}
+
+test "selectStoreTarget skips extend_idx for pinned or base .kvp sidecars" {
+    const t = std.testing;
+    const util = @import("kv_disk_helpers_test.zig");
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &pbuf), "kvp-no-extend", false, false);
+    defer tier.deinit();
+
+    const toks1 = try t.allocator.dupe(u32, &.{ 1, 2, 3, 4 });
+    const toks2 = try t.allocator.dupe(u32, &.{ 1, 2, 3, 4, 5, 6 });
+    defer t.allocator.free(toks2);
+    try tier.entries.append(t.allocator, .{
+        .id = 1,
+        .tokens = toks1,
+        .kv_len = 4,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+        .kvp_bytes = 4096,
+    });
+    // Unpinned non-base entry may be extended.
+    const tgt_open = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    try t.expectEqual(@as(?usize, 0), tgt_open.extend_idx);
+
+    // Pinned entry must NOT be extended in place.
+    try tier.pinKvpEntry(1);
+    const tgt_pinned = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    try t.expectEqual(@as(?usize, null), tgt_pinned.extend_idx);
+    tier.unpinKvpEntry(1);
+
+    // Delta parent base entry must NOT be extended in place.
+    try tier.entries.append(t.allocator, .{
+        .id = 2,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 2,
+        .kvp_bytes = 4096,
+        .kvp_base = 1,
+    });
+    const tgt_base = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    try t.expectEqual(@as(?usize, null), tgt_base.extend_idx);
 }

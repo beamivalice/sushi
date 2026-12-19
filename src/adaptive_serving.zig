@@ -72,9 +72,15 @@ pub const Runtime = struct {
 
     pub fn parkExportsForUnload(self: *Runtime, entry: *Loaded) void {
         if (self.config.transfer_key == null or entry.handle == null or entry.config == null) return;
-        if (!std.mem.eql(u8, entry.id, self.scheduler.registry.default_id)) return;
-        const base_id = entry.config.?.cache_identity orelse return;
         const io = self.scheduler.io;
+        const is_default = blk: {
+            const reg = self.scheduler.registry;
+            reg.mutex.lockUncancelable(io);
+            defer reg.mutex.unlock(io);
+            break :blk std.mem.eql(u8, entry.id, reg.default_id);
+        };
+        if (!is_default) return;
+        const base_id = entry.config.?.cache_identity orelse return;
         const base_dir = if (env("TMPDIR")) |d| (if (std.fs.path.isAbsolute(d)) d else "/tmp") else "/tmp";
         self.parked_exports.beginPark(io, base_dir, entry.id, base_id) catch |err| {
             @import("log.zig").warn("[cache-transfer] parkExportsForUnload setup failed: {s}\n", .{@errorName(err)});

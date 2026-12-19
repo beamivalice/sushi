@@ -257,8 +257,10 @@ fn warmIndexScore(n_heads: u32) !void {
 }
 
 fn fast8HeadWarmWidth(vocab: usize) c_int {
-    // Match gemvW8A16's NR=4 threshold (N % 4 == 0 and N * groups >= 2560) for Flash/Nano heads.
-    return if (vocab >= 2560 and vocab % 4 == 0) 2560 else 1032;
+    // Match gemvW8A16's NR=4 (>=2560, %4==0) and NR=2 (>=1280, %2==0) thresholds for Flash/Nano heads.
+    if (vocab >= 2560 and vocab % 4 == 0) return 2560;
+    if (vocab >= 1280 and vocab % 2 == 0) return 1280;
+    return 1032;
 }
 
 fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool, fast8_head: bool) !void {
@@ -269,7 +271,8 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
         const mlp = @import("mistral5_mlp.zig");
         const fast6 = @import("../fast6_dense.zig");
         // Dummy FAST6-G1 weight with N > 1024 so gemvG1W6A16 takes sushi_fast6_g1_gemv_w6a16
-        // (not the N <= 1024 split-K variant) for every verify/decode row width 1..rows_max.
+        // (not the N <= 1024 split-K variant) for every verify/decode row width 1..rows_max,
+        // plus t=9 to warm the smat Y=f32 PSO.
         const k_words: c_int = 26; // fast6_g1_tables.wordsForK(128)
         const dw = try api.zeros(&.{ 1032, k_words }, .int32);
         defer api.free(dw);
@@ -283,20 +286,25 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
             defer api.free(y);
             try api.evalAll(&.{y});
         }
+        {
+            const x9 = try api.zeros(&.{ 9, 128 }, .bfloat16);
+            defer api.free(x9);
+            const y9 = try fast6.linearF32Out(s, x9, dw, dsc);
+            defer api.free(y9);
+            try api.evalAll(&.{y9});
+        }
     }
 
     if (fast8_head) {
         const fast8 = @import("../fast8_dense.zig");
-        // Dummy FAST8 weight (G=128, N=2560) so gemvW8A16 takes the NR=4 path for t=1 and
-        // NR=1 BM_V=2..4 for t=2..4 (which also covers t=5..8 via grid_y=2), matching Flash's
-        // 262144-vocab FAST8 lossless head on non-NAX GPUs.
+        // Dummy FAST8 weight (G=128) so gemvW8A16 takes NR=4/NR=2 for t=1 and NR=1 BM_V=2..4 for
+        // t=2..4 (covering t=5..8 via grid_y=2), plus t=9 to warm the smat Y=f32 PSO.
         const n = fast8HeadWarmWidth(c.vocab_size);
         const dw = try api.zeros(&.{ n, 128 }, .int8);
         defer api.free(dw);
         const dsc = try api.zeros(&.{ 1, n }, .float16);
         defer api.free(dsc);
-        var t: c_int = 1;
-        while (t <= 4) : (t += 1) {
+        for ([_]c_int{ 1, 2, 3, 4, 9 }) |t| {
             const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
             const y = try fast8.linearF32Out(s, x, dw, dsc);
@@ -1444,6 +1452,8 @@ test "mistral5 greedy head CPU plain batch capacity" {
 
 pub fn testFlashFast8HeadWarmWidth() !void {
     try std.testing.expectEqual(@as(c_int, 2560), fast8HeadWarmWidth(262144));
+    try std.testing.expectEqual(@as(c_int, 1280), fast8HeadWarmWidth(1280));
+    try std.testing.expectEqual(@as(c_int, 1280), fast8HeadWarmWidth(2562));
     try std.testing.expectEqual(@as(c_int, 1032), fast8HeadWarmWidth(1024));
     try std.testing.expectEqual(@as(c_int, 1032), fast8HeadWarmWidth(2561));
 }

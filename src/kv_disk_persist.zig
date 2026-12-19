@@ -2583,6 +2583,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 if (e.poisoned) continue;
                 if (!std.meta.eql(e.quant, config)) continue;
                 const shares = commitShares(e, media);
+                const kvp_immutable = e.kvp_bytes > 0 and (index.isKvpPinned(self, e.id) or index.kvpIsBase(self, e.id));
                 if (e.tokens.len >= tokens.len) {
                     if (std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) {
                         if (e.kv_len >= kv_target) {
@@ -2599,9 +2600,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                             t.ssm_only_idx = i;
                             break;
                         }
-                        if (shares >= e.tokens.len) t.extend_idx = i;
+                        if (shares >= e.tokens.len and !kvp_immutable) t.extend_idx = i;
                     }
-                } else if (kv_target >= e.kv_len and shares >= e.tokens.len and std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
+                } else if (kv_target >= e.kv_len and shares >= e.tokens.len and !kvp_immutable and std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
                     t.extend_idx = i;
                 }
             }

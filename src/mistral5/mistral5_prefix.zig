@@ -158,7 +158,10 @@ pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.Forw
     const r = m.request(ctx);
     m.last_captured_slot = r.offload_slot;
     m.last_captured_pos = pos;
-    return try captureRequestWithKv(a, r, pos, m.s, !(to_ssd and r.offload_rt != null));
+    // Omit offloaded KV whenever write-through or KV-offload SSD persistence (`kvp_required`) is active,
+    // so non-write-through captures (short turns, thought points, `to_ssd == false`) never pull KV back into RAM.
+    const omit_offloaded_kv = r.offload_rt != null and (to_ssd or xfm.config.kv_offload_active);
+    return try captureRequestWithKv(a, r, pos, m.s, !omit_offloaded_kv);
 }
 
 fn check(x: api.Arr, dt: api.Dtype, shape: []const c_int) !void {
@@ -208,6 +211,13 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
     const cps = e.ssm_checkpoints orelse return 0;
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, @min(cap, prompt.len)) orelse return 0;
     if (cp.isReleased()) return 0;
+    if (r.offload_rt != null) {
+        const gdp_n: usize = r.spec.gdp_count;
+        const dsa_n: usize = r.spec.dsa_count;
+        for (cp.layers[gdp_n..], 0..) |l, i| {
+            if (committed(cp.pos, i, dsa_n) > 0 and l.conv_state.ctx == null) return 0;
+        }
+    }
     try install(r, cp);
     return cp.pos;
 }
@@ -369,7 +379,13 @@ pub fn restoreKvOffloadSidecar(
 ) !bool {
     const m = model.of(xfm) catch return false;
     if (m.kv_offload == null) return false;
-    const r = m.last_restoring_req orelse &m.own;
+    const restored_id = m.last_kvp_restored_entry;
+    m.last_kvp_restored_entry = 0;
+    if (entry_id != 0 and restored_id == entry_id) {
+        if (m.last_restoring_req) |r| r.last_kvp_restored_entry = 0;
+        return true;
+    }
+    const r = m.last_restoring_req orelse return false;
     if (r.last_kvp_restored_entry == entry_id and entry_id != 0) {
         r.last_kvp_restored_entry = 0;
         return true;
