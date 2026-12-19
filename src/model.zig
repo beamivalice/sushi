@@ -1168,20 +1168,28 @@ pub const ModelConfig = struct {
         return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
     }
 
-    /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks,
-    /// a sentinel one ulp above the `medium` preset (`0x3F19_999B`) for `auto` on calibrating arches so auto loads
-    /// never share biased prefix entries with scalar `medium`, otherwise the resolved scalar penalty.
+    /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
+    /// or bias is off, `-bias` (strictly negative, sign bit 1) for auto-calibrated presets (`low|medium|high|max`)
+    /// so auto profiles live in a namespace mathematically disjoint from every legal raw float in `[0, 2]`,
+    /// otherwise `+bias` (strictly positive) for explicit raw scalar overrides.
     pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
         const traits = @import("arch/config.zig").expertStream(self);
         if (!traits.cache_bias) return 0;
-        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return @bitCast(@as(u32, 0x3F19_999B));
-        return self.expertCacheBias();
+        const bias = self.expertCacheBias();
+        if (!(bias > 0)) return 0;
+        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return -bias;
+        return bias;
     }
 
-    /// Whether `--expert-cache-bias auto` was asked: per-layer calibration from the router's own score gaps
-    /// (streamed packs whose router reports decode-width scores, currently DeepSeek-V4.1).
+    /// Whether per-layer router-gap auto calibration is active: true on arches with `traits.cache_bias_auto == true`
+    /// for every active named preset (`low|medium|high|max`; legacy `"auto"` aliases to `.medium`), false for `off`
+    /// and explicit raw float overrides (`.raw`).
     pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
-        return self.expertCacheBiasSetting() == .auto;
+        if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
+        return switch (self.expertCacheBiasSetting()) {
+            .preset => |p| p != .off,
+            .raw => false,
+        };
     }
 
     /// The cache-favoring pick's native router penalty (`--expert-cache-bias`): presets resolve per architecture,

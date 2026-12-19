@@ -32,7 +32,7 @@ const KEYS = [
   { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true, reaches_load: false },
   { name: 'top_k', type: 'int', min: 0, max: 1000, reaches_load: false },
   { name: 'yarn_factor', type: 'choice', choices: ['1', '2', '4'] },
-  { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max', 'auto'], min: 0, max: 2 },
+  { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 },
   { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
   { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
   { name: 'max_concurrent', type: 'int', min: 1, max: 32 }, { name: 'max_kv_tokens', type: 'int', min: 0, max: 4294967295 },
@@ -1705,7 +1705,7 @@ async function main() {
       await page.fill('#portNum', '81');
       assert.equal(await page.textContent('.set[data-key="port"] .bad'), '', 'typing clears the refusal');
     });
-    await scenario('Expert cache bias is a segmented Off/Low/Medium/High/Max/Auto control with no checkbox or slider, Off by default', { path: '/models#Deep-C', open: { mode: 'advanced' },
+    await scenario('Expert cache bias is a segmented Off/Low/Medium/High/Max control with no checkbox or slider, Off by default', { path: '/models#Deep-C', open: { mode: 'advanced' },
       setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' }; } }, async ({ page, server }) => {
       const seg = `${row('expert_cache_bias')} .seg`;
       await page.waitForSelector(seg);
@@ -1713,7 +1713,7 @@ async function main() {
       assert.match(await page.textContent(`${row('expert_cache_bias')}`), /Approximate routing for faster SSD streaming/);
       assert.equal(await page.locator(`${row('expert_cache_bias')} input[type="checkbox"]`).count(), 0, 'no checkbox');
       assert.equal(await page.locator(`${row('expert_cache_bias')} input[type="range"]`).count(), 0, 'no slider');
-      assert.deepEqual(await page.locator(`${seg} button`).allTextContents(), ['Off', 'Low', 'Medium', 'High', 'Max', 'Auto']);
+      assert.deepEqual(await page.locator(`${seg} button`).allTextContents(), ['Off', 'Low', 'Medium', 'High', 'Max']);
       assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true', 'Off is pressed by default');
       await page.click(`${seg} button:text-is("Medium")`);
       assert.equal(await page.getAttribute(`${seg} button:text-is("Medium")`, 'aria-pressed'), 'true');
@@ -1731,13 +1731,13 @@ async function main() {
     });
     await scenario('a saved Expert cache bias value the server ignores shows on its row, with Off pressed', { path: '/models#Deep-C', open: { mode: 'advanced' },
       setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' };
-        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'one of off, low, medium, high, max, auto, or a number from 0 to 2' } }) }); } }, async ({ page }) => {
+        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'one of off, low, medium, high, max, or a number from 0 to 2' } }) }); } }, async ({ page }) => {
       const seg = `${row('expert_cache_bias')} .seg`;
       await page.waitForSelector(seg);
       assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true', 'an ignored saved value loads exact, so Off is pressed');
       const bad = await page.textContent(`${row('expert_cache_bias')} .bad`);
       assert.match(bad, /3/);
-      assert.match(bad, /one of off, low, medium, high, max, auto, or a number from 0 to 2/);
+      assert.match(bad, /one of off, low, medium, high, max, or a number from 0 to 2/);
       assert.match(bad, /ignored/);
     });
     await scenario('turning Expert cache bias off from a saved preset or legacy float saves "off"', { path: '/models#Deep-C', open: { mode: 'advanced' },
@@ -1757,7 +1757,7 @@ async function main() {
       setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'expert_cache_bias']; s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ flag: 'medium', source: 'flag', locked: true }) }); } }, async ({ page }) => {
       const seg = `${row('expert_cache_bias')} .seg`;
       await page.waitForSelector(seg);
-      for (const name of ['Off', 'Low', 'Medium', 'High', 'Max', 'Auto']) {
+      for (const name of ['Off', 'Low', 'Medium', 'High', 'Max']) {
         assert.equal(await page.isDisabled(`${seg} button:text-is("${name}")`), true);
       }
       assert.equal(await page.getAttribute(`${seg} button:text-is("Medium")`, 'aria-pressed'), 'true');

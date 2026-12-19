@@ -497,8 +497,8 @@ pub const ownsModuleDecodeState = SampleHost.ownsModuleDecodeState;
 /// Calibrated sqrt-softplus router penalties for `--expert-cache-bias low|medium|high|max`.
 pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
     .low = 0.35,
-    .medium = 0.60,
-    .high = 0.90,
+    .medium = 0.70,
+    .high = 1.10,
     .max = 1.50,
 };
 

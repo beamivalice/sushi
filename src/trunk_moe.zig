@@ -155,12 +155,43 @@ pub fn moeRoutingUncompiled(self: *const Trunk, router_logits: mlx.mlx_array, k:
     return moeRoutingChain(router_logits, k, self.s);
 }
 
+/// Feeds decode-width router logits (the exact space where `cache_bias` is added for Qwen 4) to `bias_auto`
+/// when calibration is active. Returns immediately on a single null check once calibrated or when disabled.
+fn sampleRouterGaps(self: *const Trunk, engine: *expert_stream_mod.Engine, layer: usize, router_logits: mlx.mlx_array) void {
+    if (!engine.biasAutoActive(layer)) return;
+    const shape = mlx.getShape(router_logits);
+    if (shape.len == 0) return;
+    const experts: usize = @intCast(shape[shape.len - 1]);
+    if (experts < 2) return;
+    var f32_arr = mlx.mlx_array_new();
+    defer if (f32_arr.ctx != null) {
+        _ = mlx.mlx_array_free(f32_arr);
+    };
+    const is_f32 = mlx.mlx_array_dtype(router_logits) == .float32;
+    const target = if (is_f32) router_logits else blk: {
+        mlx.check(mlx.mlx_astype(&f32_arr, router_logits, .float32, self.s)) catch return;
+        break :blk f32_arr;
+    };
+    var contig = mlx.mlx_array_new();
+    defer if (contig.ctx != null) {
+        _ = mlx.mlx_array_free(contig);
+    };
+    const has_contig = mlx.mlx_contiguous(&contig, target, false, self.s) == 0;
+    const eval_arr = if (has_contig) contig else target;
+    mlx.check(mlx.mlx_array_eval(eval_arr)) catch return;
+    const ptr = mlx.mlx_array_data_float32(eval_arr) orelse return;
+    const total = mlx.mlx_array_size(eval_arr);
+    if (total == 0 or total % experts != 0) return;
+    engine.biasAutoSample(layer, ptr[0..total], experts);
+}
+
 /// The streamed layer's `--expert-cache-bias` penalty for a decode-width softmax route; null picks exactly.
 fn cachePenaltyOf(self: *const Trunk, stream_ctx: ?MoeStreamCtx, router_logits: mlx.mlx_array) !?mlx.mlx_array {
     const sc = stream_ctx orelse return null;
     const engine = self.expert_stream orelse return null;
     if (self.imatrix != null or router_logits.ctx == null) return null;
     if (streamRows(mlx.getShape(router_logits)) > sushi_exl3.kernels.DECODE_ROWS_MAX) return null;
+    sampleRouterGaps(self, engine, sc.layer, router_logits);
     return engine.cachePenalty(sc.layer);
 }
 

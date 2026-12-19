@@ -36,8 +36,20 @@ pub const wired_margin_gib_max: u32 = 32;
 /// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
 pub const expert_cache_bias_max: f32 = 2;
 
-/// Cross-model `--expert-cache-bias` preset names.
-pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max", "auto" };
+/// Cross-model `--expert-cache-bias` preset names (legacy `"auto"` is accepted and aliased to `"medium"`).
+pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max" };
+
+/// Normalizes string spellings for `expert_cache_bias`, keeping legacy `"auto"` as an alias for `"medium"`.
+pub fn normalizeCacheBiasChoice(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| {
+            if (std.mem.eql(u8, s, "auto")) return "medium";
+            for (cache_bias_choices) |c| if (std.mem.eql(u8, s, c)) return c;
+            return null;
+        },
+        else => null,
+    };
+}
 /// The six prefill chunk widths a model's two bounds take, as the settings page offers them.
 pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192", "16384" };
 /// The LoopCD-Hidden reference pass choices.
@@ -447,7 +459,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "top_p", .kind = .number, .min = 0, .max = 1, .min_exclusive = true, .reaches_load = false, .cli_flag = "--top-p" },
     .{ .name = "top_k", .kind = .int, .min = 0, .max = 1000, .reaches_load = false, .cli_flag = "--top-k" },
     .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "1", "2", "4" }, .normalize = yarnChoice, .reaches_load = true },
-    .{ .name = "expert_cache_bias", .kind = .choice, .choices = &cache_bias_choices, .min = 0, .max = expert_cache_bias_max, .allow_number = true, .reaches_load = true, .cli_flag = "--expert-cache-bias" },
+    .{ .name = "expert_cache_bias", .kind = .choice, .choices = &cache_bias_choices, .min = 0, .max = expert_cache_bias_max, .allow_number = true, .normalize = normalizeCacheBiasChoice, .reaches_load = true, .cli_flag = "--expert-cache-bias" },
     .{ .name = "prefill_chunk_max", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice, .reaches_load = true, .cli_flag = "--prefill-chunk-max" },
     .{ .name = "prefill_chunk_min", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice, .reaches_load = true, .cli_flag = "--prefill-chunk-min" },
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP, .reaches_load = true, .cli_flag = "--max-concurrent" },

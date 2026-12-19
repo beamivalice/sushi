@@ -165,9 +165,15 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
     try testing.expect(spill_256k.active and spill_256k.fits);
     try testing.expect(spill_256k.live_spill_bytes > 1 * GiB and spill_256k.live_spill_bytes < 2 * GiB);
 
-    // 5. Namespace & coolerPipelineScope separate offload on vs off.
-    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v1-kvoff1", m5_arch.cacheLayoutNamespace(&off_cfg).?);
-    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v1", m5_arch.cacheLayoutNamespace(&res_cfg).?);
+    // 5. Namespace & coolerPipelineScope separate offload on vs off (v2 isolates post-bias-upgrade caches).
+    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2-kvoff1", m5_arch.cacheLayoutNamespace(&off_cfg).?);
+    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2", m5_arch.cacheLayoutNamespace(&res_cfg).?);
+    var bias_off = off_cfg;
+    bias_off.overrides.expert_cache_bias = .{ .preset = .medium };
+    try testing.expect((try m5_prefix.diskLayoutKey(testing.allocator, &off_cfg, "", undefined)) == null);
+    const dk_biased = (try m5_prefix.diskLayoutKey(testing.allocator, &bias_off, "", undefined)).?;
+    defer testing.allocator.free(dk_biased);
+    try testing.expect(std.mem.startsWith(u8, dk_biased, "mistral5-gdp-dsa-mtp-fp8-v2-kvoff1-cbias"));
     const scope_on = m5_arch.coolerPipelineScope(&off_cfg);
     const scope_off = m5_arch.coolerPipelineScope(&res_cfg);
     try testing.expect(!std.mem.eql(u8, &scope_on, &scope_off));

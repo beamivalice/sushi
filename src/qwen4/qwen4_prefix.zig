@@ -292,12 +292,12 @@ pub fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: 
 }
 
 pub fn layoutKeyWithOffload(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32, loop_key: ?LoopKey, kv_offload_on: bool) !?[]u8 {
-    if (!(pick_tolerance > 0) and !(cache_bias > 0) and loop_key == null and !kv_offload_on) return null;
+    if (!(pick_tolerance > 0) and cache_bias == 0 and loop_key == null and !kv_offload_on) return null;
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, tag);
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
-    if (cache_bias > 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
+    if (cache_bias != 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
     // v2 isolates segmented extra-pass QSA K/V in `qsa.safetensors` + stripped `s<pos>` points
     // from pre-PR-657 caches whose `qsa.safetensors` lacked `.xk`/`.xv` tensors.
     if (loop_key) |lk| try key.print(allocator, "-loop-v2-t{d}-{x:0>16}", .{ lk.depth, lk.digest });

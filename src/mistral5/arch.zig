@@ -82,7 +82,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 
 pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
     if (config.mistral5) |*c| if (c.hybridProbe()) return .{ .resident_only = true };
-    return .{ .cache_bias = true };
+    return .{ .cache_bias = true, .cache_bias_auto = true };
 }
 
 pub const memory_bill = struct {
@@ -116,14 +116,15 @@ pub fn drafterOn(config: *const Config) bool {
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
+    // v2 isolates post-bias-upgrade caches from legacy v1 entries that mixed exact and biased runs.
     if (config.kv_offload_active) {
-        if (!drafterOn(config)) return "mistral5-gdp-dsa-v1-kvoff1";
-        if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1-kvoff1";
-        return "mistral5-gdp-dsa-mtp-v1-kvoff1";
+        if (!drafterOn(config)) return "mistral5-gdp-dsa-v2-kvoff1";
+        if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2-kvoff1";
+        return "mistral5-gdp-dsa-mtp-v2-kvoff1";
     }
-    if (!drafterOn(config)) return "mistral5-gdp-dsa-v1";
-    if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1";
-    return "mistral5-gdp-dsa-mtp-v1";
+    if (!drafterOn(config)) return "mistral5-gdp-dsa-v2";
+    if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2";
+    return "mistral5-gdp-dsa-mtp-v2";
 }
 
 pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectMap) !void {
@@ -193,10 +194,29 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     var shell = try host.initHost(a, config, s);
     errdefer host.deinitHost(&shell);
     const m = try runtime.Model.init(a, &config, weights, s);
-    if (m.stream) |engine| engine.cache_bias = config.effectiveExpertCacheBias();
+    errdefer m.deinit();
+    if (m.stream) |engine| {
+        const st = expertStream(&config);
+        if (!engine.configureCacheBias(
+            config.effectiveExpertCacheBias(),
+            if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
+            st.cache_bias_auto and config.expertCacheBiasAuto(),
+        )) return error.OutOfMemory;
+    }
     shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
     host.finishCoolerBoot(&config);
     return shell;
+}
+
+pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) bool {
+    const m = runtime.of(xfm) catch return false;
+    const engine = m.stream orelse return true;
+    if (has_disk_prefix) {
+        const old_key = xfm.config.expertCacheBiasLayoutKey();
+        const new_key: f32 = if (!(bias > 0)) 0 else if (auto) -bias else bias;
+        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(new_key))) return false;
+    }
+    return engine.configureCacheBias(bias, label, auto);
 }
 
 pub fn deinit(xfm: Model) void {
@@ -346,6 +366,7 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,
     .reconfig_seats = reconfigSeats,
+    .apply_cache_bias = applyCacheBias,
 });
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, void);
 pub const prefix_traits = traits.make(PrefixTypes, .{
@@ -361,6 +382,7 @@ pub const prefix_traits = traits.make(PrefixTypes, .{
     .restore_disk = prefix.restoreDisk,
     .restore_entry = prefix.restoreEntry,
     .request_capture_backoff = prefix.requestCaptureBackoff,
+    .disk_layout_key = prefix.diskLayoutKey,
 });
 pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
 pub const spec_traits = traits.make(SpecTypes, .{
@@ -405,7 +427,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
     config.stream_mtp_head = true;
-    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v1", cacheLayoutNamespace(&config).?);
+    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2", cacheLayoutNamespace(&config).?);
     try std.testing.expect(!std.mem.eql(u8, plain, cacheLayoutNamespace(&config).?));
 }
 
