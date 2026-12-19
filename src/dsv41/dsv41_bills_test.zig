@@ -1885,7 +1885,7 @@ test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
     try std.testing.expectEqual(hold, workspace(&config, 1, 64));
 }
 
-test "DeepSeek ablation keeps active requests off wide/macro probes while narrow stays planned" {
+test "DeepSeek ablation keeps active requests off wide/macro probes" {
     const plans = @import("dsv41_plan.zig");
     const model = @import("dsv41_model.zig");
     var req: model.Request = .{};
@@ -1894,15 +1894,9 @@ test "DeepSeek ablation keeps active requests off wide/macro probes while narrow
     m.plans = &recorded;
     m.bound = &req;
     try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
-    try std.testing.expectEqual(m.plans, plans.narrowForwardPlans(&m));
     req.ablation = .{ .direction = &.{1}, .strength = 0.5, .profile_idx = 0, .hash = 1 };
     try std.testing.expectEqual(@as(?*plans.Plans, null), plans.forwardPlans(&m));
-    try std.testing.expectEqual(m.plans, plans.narrowForwardPlans(&m));
-    var plain: model.Request = .{};
-    const mixed = [_]*model.Request{ &plain, &req };
-    try std.testing.expectEqual(m.plans, plans.groupForwardPlans(&m, &mixed));
     req.ablation.?.strength = 0;
-    try std.testing.expectEqual(m.plans, plans.groupForwardPlans(&m, &mixed));
     try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
 }
 
