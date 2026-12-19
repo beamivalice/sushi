@@ -68,6 +68,16 @@ fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Ar
     var scales: [n]Arr = undefined;
     var out: [n]Arr = undefined;
     const mode = layers[0].mode;
+    if (n == 6 and mode == .bf16) one: {
+        for (layers, &weights) |w, *dst| {
+            if (w.mode != .bf16 or !mlp.rowsFit(x, w.weight)) break :one;
+            dst.* = w.weight;
+        }
+        if (o.values.len - o.count < n) return error.GraphTooLarge;
+        out = try mlp.linearRows6(x, weights);
+        for (out) |arr| _ = try o.own(arr);
+        return out;
+    }
     for (layers, 0..) |w, i| {
         if (w.mode != mode or (mode != .fast6_g1 and mode != .fast8)) {
             for (layers, 0..) |layer, j| out[j] = try linear(o, x, layer);

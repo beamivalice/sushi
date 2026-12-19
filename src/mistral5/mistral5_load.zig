@@ -845,7 +845,10 @@ test "mistral5 PAIR1 undeclared group fails resident and streamed plans" {
     var cat = try CheckpointCatalog.open(a, testing.io, dir);
     defer cat.deinit();
     try testing.expectError(error.UnknownWeight, @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, .{
-        .layers = 1, .experts = 10, .hidden = 128, .intermediate = 256,
+        .layers = 1,
+        .experts = 10,
+        .hidden = 128,
+        .intermediate = 256,
     }, .pair1_w12));
 }
 
@@ -884,7 +887,10 @@ test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables
         const layout_kind = try es.streamingLayoutOfCatalogRange(&cat, config.model_type, 1, 0, null);
         try testing.expectEqual(es.Layout.pair1_w12, layout_kind);
         const bill = try @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, .{
-            .layers = 1, .experts = 10, .hidden = 128, .intermediate = 256,
+            .layers = 1,
+            .experts = 10,
+            .hidden = 128,
+            .intermediate = 256,
         }, layout_kind);
         try testing.expectEqual(try streaming_plan.residentBytes() + coarse, partial.trunk + partial.mtp);
         const budget = @import("../billing/budget.zig");
@@ -927,7 +933,8 @@ test "mistral5 PAIR1 draft head codec selection" {
     const draft = @import("mistral5_shortlist.zig");
     try testing.expect(draft.supportsCoarse(.fast6_g1, 131072, 5632));
     try testing.expect(draft.supportsCoarse(.fast8, 4096, 128));
-    try testing.expect(!draft.supportsCoarse(.bf16, 4096, 128));
+    try testing.expectEqual(draft.bf16Coarse(), draft.supportsCoarse(.bf16, 4096, 128));
+    try testing.expect(!draft.supportsCoarse(.mxfp8, 4096, 128));
     try testing.expect(!draft.supportsCoarse(.fast6_g1, 512, 128));
     try testing.expect(!draft.supportsCoarse(.fast6_g1, 4096, 129));
 }

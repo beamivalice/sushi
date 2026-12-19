@@ -225,6 +225,13 @@ pub const specs: []const custom.KernelSpec = &.{
         .outputs = &.{output("out", .bfloat16)},
         .params = &.{.{ .name = "ROWS", .kind = .fc_int }},
     },
+    .{
+        .name = "sushi_m5_linear_rows6",
+        .source = linear_rows6_source,
+        .inputs = &.{ input("x", .bfloat16), input("w0", .bfloat16), input("w1", .bfloat16), input("w2", .bfloat16), input("w3", .bfloat16), input("w4", .bfloat16), input("w5", .bfloat16) },
+        .outputs = &.{ output("o0", .bfloat16), output("o1", .bfloat16), output("o2", .bfloat16), output("o3", .bfloat16), output("o4", .bfloat16), output("o5", .bfloat16) },
+        .params = &.{.{ .name = "ROWS", .kind = .fc_int }},
+    },
 };
 
 /// Rows `linearRows` takes in one launch.
@@ -236,13 +243,19 @@ const rows_nsg: c_int = 4;
 /// GPUs without NAX: decode and verify rows (1 to `rows_max`) read a weight once, where the
 /// stock product drops from its one-row GEMV to a tiled GEMM. Each lane sums fixed columns of a
 /// weight row in FP32, so a row's bits do not depend on how many rows share the launch.
-const rows_prologue =
+const rows_constants =
     \\using B4 = metal::vec<bfloat16_t, 4>;
 ++ std.fmt.comptimePrint("constexpr int MAX_ROWS = {d};\nconstexpr int TM = {d};\nconstexpr int NSG = {d};\n", .{ rows_max, rows_tm, rows_nsg }) ++
     \\const int K = x_shape[1];
-    \\const int N = w_shape[0];
     \\const uint lane = thread_index_in_simdgroup;
+    \\
+;
+const rows_prologue = rows_constants ++
+    \\const int N = w_shape[0];
     \\const int n0 = (int(threadgroup_position_in_grid.x) * NSG + int(simdgroup_index_in_threadgroup)) * TM;
+++ "\n" ++ rows_sums;
+
+const rows_sums =
     \\if (n0 >= N) return;
     \\float acc[MAX_ROWS][TM];
     \\#pragma clang loop unroll(full)
@@ -296,6 +309,23 @@ const bf16_rows_body = rows_prologue ++
     \\    const float4 wb = float4(*(const device B4*)(w + row * size_t(K) + c + 4));
 ++ "\n" ++ rows_epilogue;
 pub const linear_rows_source = "using OutT = bfloat16_t;\n" ++ bf16_rows_body;
+
+/// Weights `w0..w5` in one launch: the threadgroups run over their row tiles in turn, each row summed as
+/// `linear_rows_source` sums it, so every output keeps the bits its own launch gives.
+const projections_max = 6;
+pub const linear_rows6_source = blk: {
+    var pick: []const u8 = "int tile = int(threadgroup_position_in_grid.x);\n" ++
+        "const device bfloat16_t* w = w0;\ndevice bfloat16_t* out = o0;\nint N = w0_shape[0];\n";
+    for (1..projections_max) |i| pick = pick ++ std.fmt.comptimePrint(
+        "if (tile >= (N + TM * NSG - 1) / (TM * NSG)) {{ tile -= (N + TM * NSG - 1) / (TM * NSG); w = w{d}; out = o{d}; N = w{d}_shape[0]; }}\n",
+        .{ i, i, i },
+    );
+    break :blk "using OutT = bfloat16_t;\n" ++ rows_constants ++ pick ++
+        "const int n0 = (tile * NSG + int(simdgroup_index_in_threadgroup)) * TM;\n" ++ rows_sums ++
+        \\    const float4 wa = float4(*(const device B4*)(w + row * size_t(K) + c));
+        \\    const float4 wb = float4(*(const device B4*)(w + row * size_t(K) + c + 4));
+    ++ "\n" ++ rows_epilogue;
+};
 /// The same sums kept FP32 (the LM head's logits).
 pub const linear_rows_f32_source = "using OutT = float;\n" ++ bf16_rows_body;
 
@@ -344,6 +374,23 @@ pub fn mxfp8RowsFit(x: A, w: A, scales: A) bool {
         std.mem.eql(c_int, api.getShape(scales), &.{ api.getShape(w)[0], @divExact(k, 32) });
 }
 
+/// `linearRows` of `x` against six weights in one launch, for inputs each `rowsFit`.
+pub fn linearRows6(x: A, ws: [projections_max]A) ![projections_max]A {
+    const t = api.getShape(x)[0];
+    const per_group = rows_tm * rows_nsg;
+    var groups: c_int = 0;
+    for (ws) |w| groups += @divTrunc(api.getShape(w)[0] + per_group - 1, per_group);
+    var cfg: api.KernelConfig = .{ .grid = .{ groups * 32 * rows_nsg, 1, 1 }, .group = .{ 32 * rows_nsg, 1, 1 } };
+    for (ws) |w| try cfg.addOutput(&.{ t, api.getShape(w)[0] }, .bfloat16);
+    try cfg.addTemplate("ROWS", .{ .int = t });
+    var inputs: [projections_max + 1]A = undefined;
+    inputs[0] = x;
+    @memcpy(inputs[1..], &ws);
+    var out: [projections_max]A = undefined;
+    try api.launch(try kernel(specs[4]), &inputs, &cfg, &out);
+    return out;
+}
+
 /// `x [T, K] @ (codes * scale) [N, K]^T` as BF16 for `mxfp8RowsFit` inputs.
 pub fn mxfp8Rows(x: A, w: A, scales: A) !A {
     return rowsLaunch(specs[3], &.{ x, w, scales }, .bfloat16);
@@ -370,7 +417,9 @@ pub fn warmRows(comptime head: custom.KernelSpec) !void {
         defer api.free(b);
         const c = try rowsLaunch(head, &.{ x, w }, .float32);
         defer api.free(c);
-        try api.evalAll(&.{ a, b, c });
+        const six = try linearRows6(x, @splat(w));
+        defer for (six) |o| api.free(o);
+        try api.evalAll(&.{ a, b, c, six[0] });
     }
 }
 
@@ -585,6 +634,21 @@ test "mistral5 rows kernels match the stock products and give a row the same bit
             const one = if (which == 0) try linearRows(xr, w) else try mxfp8Rows(xr, q, s);
             defer api.free(one);
             try std.testing.expectEqualSlices(u16, got[row * n ..][0..n], try api.data(u16, one));
+        }
+    }
+    // Six weights of uneven heights in one launch keep each weight's own bits, at every row count.
+    var ws: [6]A = undefined;
+    for (&ws, [_]c_int{ 37, 1, 16, 5, 33, 24 }) |*dst, rows_n| dst.* = try api.slice(w, &.{ 0, 0 }, &.{ rows_n, k }, &.{ 1, 1 });
+    defer for (ws) |a| api.free(a);
+    for ([_]c_int{ 1, 3, rows_max }) |rows_t| {
+        const xt = try api.slice(x, &.{ 0, 0 }, &.{ rows_t, k }, &.{ 1, 1 });
+        defer api.free(xt);
+        const six = try linearRows6(xt, ws);
+        defer for (six) |a| api.free(a);
+        for (ws, six) |wi, got| {
+            const want = try linearRows(xt, wi);
+            defer api.free(want);
+            try std.testing.expectEqualSlices(u16, try api.data(u16, want), try api.data(u16, got));
         }
     }
 }
