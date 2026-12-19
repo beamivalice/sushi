@@ -361,6 +361,23 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
     }
 }
 
+const RaggedWarmKey = struct {
+    l: c_int,
+    max_h: c_int,
+    topk: c_int,
+    clamp_bits: u32,
+};
+
+fn addUniqueRaggedWarmKey(keys: []RaggedWarmKey, count: *usize, key: RaggedWarmKey) bool {
+    for (keys[0..count.*]) |existing| {
+        if (std.meta.eql(existing, key)) return false;
+    }
+    if (count.* >= keys.len) return false;
+    keys[count.*] = key;
+    count.* += 1;
+    return true;
+}
+
 fn warmMoeAndGdpPipelines(
     s: api.Stream,
     c: *const config.Config,
@@ -371,9 +388,12 @@ fn warmMoeAndGdpPipelines(
     const scope = api.enter(s);
     defer scope.end();
 
-    // Locate first pair1 MoE bank, first ragged MoE bank, and first GDP block from loaded weights.
+    // Locate first pair1 MoE bank, all unique ragged MoE bank shapes, and first GDP block.
+    const ragged_mod = @import("mistral5_lossless_kernels.zig");
     var first_pair1: ?@import("mistral5_pair1_moe.zig").Pair1MoeBank = null;
-    var first_ragged: ?@import("mistral5_lossless_kernels.zig").RaggedBank = null;
+    var ragged_keys: [config.max_blocks + 1]RaggedWarmKey = undefined;
+    var ragged_banks: [config.max_blocks + 1]ragged_mod.RaggedBank = undefined;
+    var ragged_count: usize = 0;
     var first_gdp: ?schema.GdpW = null;
     var has_moe = false;
     for (bound.blocks) |b| {
@@ -384,8 +404,16 @@ fn warmMoeAndGdpPipelines(
                     .pair1 => |bank| if (first_pair1 == null) {
                         first_pair1 = bank;
                     },
-                    .ragged => |bank| if (first_ragged == null) {
-                        first_ragged = bank;
+                    .ragged => |bank| {
+                        const key: RaggedWarmKey = .{
+                            .l = @intCast(c.moe.latent_dim),
+                            .max_h = bank.max_h,
+                            .topk = @intCast(c.moe.top_k),
+                            .clamp_bits = @bitCast(c.clamp_scale),
+                        };
+                        if (addUniqueRaggedWarmKey(&ragged_keys, &ragged_count, key)) {
+                            ragged_banks[ragged_count - 1] = bank;
+                        }
                     },
                     else => {},
                 }
@@ -405,8 +433,16 @@ fn warmMoeAndGdpPipelines(
             .pair1 => |bank| if (first_pair1 == null) {
                 first_pair1 = bank;
             },
-            .ragged => |bank| if (first_ragged == null) {
-                first_ragged = bank;
+            .ragged => |bank| {
+                const key: RaggedWarmKey = .{
+                    .l = @intCast(c.moe.latent_dim),
+                    .max_h = bank.max_h,
+                    .topk = @intCast(c.moe.top_k),
+                    .clamp_bits = @bitCast(c.clamp_scale),
+                };
+                if (addUniqueRaggedWarmKey(&ragged_keys, &ragged_count, key)) {
+                    ragged_banks[ragged_count - 1] = bank;
+                }
             },
             else => {},
         }
@@ -455,29 +491,30 @@ fn warmMoeAndGdpPipelines(
         }
     }
 
-    // 3. MXFP4 ragged MoE: warm decode (m=1) and grouped decode (m=2).
-    if (first_ragged) |bank| {
-        const ragged = @import("mistral5_lossless_kernels.zig");
+    // 3. MXFP4 ragged MoE: warm decode (m=1) and grouped decode (m=2) for every unique bank shape.
+    if (ragged_count > 0) {
         const l: c_int = @intCast(c.moe.latent_dim);
         const topk: c_int = @intCast(c.moe.top_k);
-        const e: usize = api.size(bank.expert_h);
         const ku: usize = @intCast(topk);
         var id_buf = try std.heap.c_allocator.alloc(u32, 2 * ku);
         defer std.heap.c_allocator.free(id_buf);
-        for (0..2) |row| {
-            for (0..ku) |k| id_buf[row * ku + k] = @intCast(k % e);
-        }
-        for ([_]c_int{ 1, 2 }) |t| {
-            const tu: usize = @intCast(t);
-            const latent = try api.zeros(&.{ t, l }, .bfloat16);
-            defer api.free(latent);
-            const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
-            defer api.free(ids);
-            const weights = try api.zeros(&.{ t, topk }, .float32);
-            defer api.free(weights);
-            const out = try ragged.forwardRagged(latent, ids, weights, bank, c.clamp_scale);
-            defer api.free(out);
-            try api.evalAll(&.{out});
+        for (ragged_banks[0..ragged_count]) |bank| {
+            const e: usize = api.size(bank.expert_h);
+            for (0..2) |row| {
+                for (0..ku) |k| id_buf[row * ku + k] = @intCast(k % e);
+            }
+            for ([_]c_int{ 1, 2 }) |t| {
+                const tu: usize = @intCast(t);
+                const latent = try api.zeros(&.{ t, l }, .bfloat16);
+                defer api.free(latent);
+                const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
+                defer api.free(ids);
+                const weights = try api.zeros(&.{ t, topk }, .float32);
+                defer api.free(weights);
+                const out = try ragged_mod.forwardRagged(latent, ids, weights, bank, c.clamp_scale);
+                defer api.free(out);
+                try api.evalAll(&.{out});
+            }
         }
     }
 
@@ -2008,4 +2045,35 @@ test "mistral5 finishRecorded handover initializes GPU stream cleanly" {
     try std.testing.expect(r.verify == null);
     try std.testing.expectEqual(@as(usize, 3), r.position());
     try std.testing.expectEqual(states[2], (try api.data(u8, r.hidden))[0]);
+}
+
+test "mistral5 RaggedWarmKey deduplicates identical FC shapes and respects capacity" {
+    var keys: [2]RaggedWarmKey = undefined;
+    var count: usize = 0;
+    const a: RaggedWarmKey = .{ .l = 1536, .max_h = 4096, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    const b: RaggedWarmKey = .{ .l = 1536, .max_h = 7168, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    const c: RaggedWarmKey = .{ .l = 1536, .max_h = 4000, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    try std.testing.expect(addUniqueRaggedWarmKey(&keys, &count, a));
+    try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, a));
+    try std.testing.expect(addUniqueRaggedWarmKey(&keys, &count, b));
+    try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, b));
+    try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, c));
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqual(@as(c_int, 4096), keys[0].max_h);
+    try std.testing.expectEqual(@as(c_int, 7168), keys[1].max_h);
+
+    var full_keys: [config.max_blocks + 1]RaggedWarmKey = undefined;
+    var full_count: usize = 0;
+    for (0..config.max_blocks + 1) |i| {
+        const k: RaggedWarmKey = .{
+            .l = 1536,
+            .max_h = @intCast(32 * (i + 1)),
+            .topk = 10,
+            .clamp_bits = @bitCast(@as(f32, 16.0)),
+        };
+        try std.testing.expect(addUniqueRaggedWarmKey(&full_keys, &full_count, k));
+        try std.testing.expect(!addUniqueRaggedWarmKey(&full_keys, &full_count, k));
+    }
+    try std.testing.expectEqual(@as(usize, config.max_blocks + 1), full_count);
+    try std.testing.expect(full_count > 64);
 }
