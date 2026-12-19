@@ -1645,7 +1645,10 @@ pub fn Ops(comptime DiskTier: type) type {
         /// TTL cache is stale). A failed probe keeps the operator cap; a volume with nothing left after the reserve
         /// declines new stores without touching what is already persisted.
         pub fn refreshDiskBudget(self: *DiskTier) void {
-            const vs = self.space_probe(self.root) orelse return;
+            const vs = self.space_probe(self.root) orelse {
+                if (self.budget_deferred and self.max_bytes != 0 and budgetBytes(self) > self.max_bytes) enforceBudget(self);
+                return;
+            };
             self.budget_probe_ms = io_util.nowMsMonotonic(self.io);
             self.budget_probe_cap = self.operator_cap;
             self.budget_probe_fn = self.space_probe;
@@ -1674,6 +1677,7 @@ pub fn Ops(comptime DiskTier: type) type {
             if (self.budget_probe_ms) |last_ms| {
                 const now_ms = io_util.nowMsMonotonic(self.io);
                 if (!self.store_declined and
+                    !self.budget_deferred and
                     self.max_bytes != 0 and
                     self.operator_cap == self.budget_probe_cap and
                     self.space_probe == self.budget_probe_fn and
@@ -3177,4 +3181,82 @@ test "selectStoreTarget skips extend_idx for pinned or base .kvp sidecars" {
     });
     const tgt_base = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
     try t.expectEqual(@as(?usize, null), tgt_base.extend_idx);
+}
+
+test "selectStoreTarget does not supersede kvp_required entry missing its .kvp sidecar" {
+    const t = std.testing;
+    const util = @import("kv_disk_helpers_test.zig");
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &pbuf), "kvp-req-retry", false, false);
+    defer tier.deinit();
+    tier.kvp_required = true;
+
+    const toks = try t.allocator.dupe(u32, &.{ 10, 20, 30, 40 });
+    try tier.entries.append(t.allocator, .{
+        .id = 9,
+        .tokens = toks,
+        .kv_len = 4,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+        .kvp_bytes = 0,
+    });
+    const tgt = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    try t.expect(!tgt.superseded);
+    try t.expectEqual(@as(?usize, 0), tgt.ssm_only_idx);
+
+    tier.entries.items[0].kvp_bytes = 4096;
+    const tgt_ok = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    try t.expect(tgt_ok.superseded);
+}
+
+test "refreshDiskBudget enforces deferred sole over-budget entry even when space probe returns null" {
+    const t = std.testing;
+    const util = @import("kv_disk_helpers_test.zig");
+    const NullProbe = struct {
+        fn probe(_: []const u8) ?disk_placement.VolumeSpace {
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &pbuf), "defer-drain", false, false);
+    defer tier.deinit();
+    tier.space_probe = NullProbe.probe;
+    tier.max_bytes = 1;
+    tier.total_bytes = 4096;
+    try tier.entries.append(t.allocator, .{
+        .id = 11,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 4096,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    });
+    var writer = @import("kv_disk_writer.zig").Writer.init(t.allocator, t.io);
+    defer writer.deinit();
+    const ep = try EntryPath.init(tier.root, 11);
+    writer.inflight_path = ep.dirSlash();
+    tier.writer = &writer;
+    defer tier.writer = null;
+    tier.enforceBudget();
+    try t.expect(tier.budget_deferred);
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+
+    // Once the background writer drains, refreshDiskBudgetIfDue must re-run enforcement.
+    writer.inflight_path = null;
+    try t.expect(tier.refreshDiskBudgetIfDue());
+    try t.expect(!tier.budget_deferred);
+    try t.expectEqual(@as(usize, 0), tier.entryCount());
 }

@@ -432,6 +432,8 @@ pub const HotPrefixCache = struct {
         }
         for (self.entries.items) |*e| {
             e.disk_dirty = false;
+            e.disk_restored = null;
+            e.disk_written_id = null;
         }
         return d;
     }
@@ -1023,10 +1025,12 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
     try hc.entries.append(testing.allocator, .{
         .id = 1,
         .tokens = toks,
+        .has_tools = false,
+        .quant_config = .dense,
         .kv_bytes = 512,
         .last_used = 1,
         .disk_dirty = true,
-        .cache = try trunk_mod.KVCache.init(testing.allocator, 0),
+        .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
     });
     hc.current_kv_bytes = 512;
 
@@ -1040,20 +1044,26 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
     try hc.entries.append(testing.allocator, .{
         .id = 2,
         .tokens = toks2,
+        .has_tools = false,
+        .quant_config = .dense,
         .kv_bytes = 256,
         .last_used = 2,
         .disk_dirty = true,
-        .cache = try trunk_mod.KVCache.init(testing.allocator, 0),
+        .disk_restored = .{ .id = 7, .rows = 2 },
+        .disk_written_id = 7,
+        .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
     });
     hc.current_kv_bytes = 256;
     const ev_toks = try testing.allocator.dupe(u32, &.{ 6, 7 });
     try hc.deferred_evicts.pushBack(testing.allocator, .{
         .id = 3,
         .tokens = ev_toks,
+        .has_tools = false,
+        .quant_config = .dense,
         .kv_bytes = 128,
         .last_used = 3,
         .disk_dirty = true,
-        .cache = try trunk_mod.KVCache.init(testing.allocator, 0),
+        .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
     });
     hc.disk_dirty = true;
     hc.disk_only_written_id = 7;
@@ -1073,5 +1083,7 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
     try testing.expect(!hc.last_restored_held);
     try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.len);
     try testing.expect(!hc.entries.items[0].disk_dirty);
+    try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.entries.items[0].disk_restored);
+    try testing.expectEqual(@as(?u64, null), hc.entries.items[0].disk_written_id);
     try testing.expect(!hc.hasDirtyEntries());
 }

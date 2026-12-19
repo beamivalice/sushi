@@ -347,7 +347,10 @@ pub fn commitKvOffloadSidecar(
     const m = model.of(xfm) catch return;
     const rt = m.kv_offload orelse return;
     const slot = m.last_captured_slot orelse m.own.offload_slot orelse return;
-    const pos = if (limit_pos > 0) limit_pos else m.last_captured_pos;
+    const raw_pos = if (limit_pos > 0) limit_pos else m.last_captured_pos;
+    const pos = for (tier.entries.items) |*e| {
+        if (e.id == entry_id) break @min(raw_pos, @as(usize, e.kv_len));
+    } else raw_pos;
     if (pos == 0 or slot >= rt.max_slots or rt.slot_free[slot]) return;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = tier.kvpDirPath(&dir_buf) catch return;

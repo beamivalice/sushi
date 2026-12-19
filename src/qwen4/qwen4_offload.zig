@@ -998,11 +998,13 @@ pub const Runtime = struct {
         _ = self.aborts.fetchAdd(1, .acq_rel);
         self.manager.poison();
         // Shared events cannot rewind. Unblock encoded waits but leave room for a fresh epoch.
-        const watermark = @max(failed_seq, self.next_seq_atomic.load(.acquire), self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue()) + 65536;
-        self.ev_cpu_ready.setSignaledValue(watermark);
-        self.listener.abort();
         const io_ = io();
         self.q_mu.lockUncancelable(io_);
+        const watermark = @max(failed_seq, self.next_seq_atomic.load(.acquire), self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue()) + 65536;
+        if (watermark > self.ev_cpu_ready.signaledValue()) {
+            self.ev_cpu_ready.setSignaledValue(watermark);
+        }
+        self.listener.abort();
         if (!self.worker_busy.load(.acquire) and self.q_len == 0) {
             self.releaseLookaheadPins();
             self.manager.abort();
@@ -2027,6 +2029,7 @@ pub const Runtime = struct {
             if (np > 0) max_page_id = @max(max_page_id, np - 1);
         }
         if (total_pages == 0) return error.PageNotOnDisk;
+        if (max_page_id >= self.manager.st.max_pages) return error.PageOutOfRange;
 
         const req_slot = try self.bindSlotForKey(trunk_cache_key);
         errdefer _ = self.endRequest(req_slot, null) catch {};
@@ -2047,6 +2050,7 @@ pub const Runtime = struct {
             }
             const read_batch_cap: usize = 64;
             var reqs: [read_batch_cap]kv_offload.io_engine.ReadReq = undefined;
+            var req_crcs: [read_batch_cap]u32 = undefined;
             var n_req: usize = 0;
             const keep: u32 = self.keep_unsealed_tails;
             for (0..self.offloaded_layers) |l| {
@@ -2069,10 +2073,16 @@ pub const Runtime = struct {
                         .offset = loc.offset,
                         .dst = self.manager.pool.slabBytes(slab),
                     };
+                    req_crcs[n_req] = loc.crc;
                     n_req += 1;
                     if (n_req == read_batch_cap) {
                         const r = self.manager.engine.preadBatch(reqs[0..n_req], .p0);
                         if (r != .ok) return error.IoFailed;
+                        if (self.manager.st.verify_reads) {
+                            for (reqs[0..n_req], req_crcs[0..n_req]) |req, want_crc| {
+                                if (kv_offload.store.crc32c(req.dst) != want_crc) return error.BadChecksum;
+                            }
+                        }
                         n_req = 0;
                     }
                 }
@@ -2083,6 +2093,11 @@ pub const Runtime = struct {
             if (n_req > 0) {
                 const r = self.manager.engine.preadBatch(reqs[0..n_req], .p0);
                 if (r != .ok) return error.IoFailed;
+                if (self.manager.st.verify_reads) {
+                    for (reqs[0..n_req], req_crcs[0..n_req]) |req, want_crc| {
+                        if (kv_offload.store.crc32c(req.dst) != want_crc) return error.BadChecksum;
+                    }
+                }
             }
             base.close();
             base_owned = false;
@@ -2781,13 +2796,22 @@ pub const Runtime = struct {
         }
     }
 
+    fn signalCpuReadyMonotonic(self: *Runtime, seq: u64) void {
+        const io_ = io();
+        self.q_mu.lockUncancelable(io_);
+        defer self.q_mu.unlock(io_);
+        if (seq > self.ev_cpu_ready.signaledValue()) {
+            self.ev_cpu_ready.setSignaledValue(seq);
+        }
+    }
+
     fn processJob(self: *Runtime, job: ResolveJob) void {
         const outcome = self.listener.waitHybrid(self.ev_gpu_step, job.seq, api.SharedEvent.default_spin_us, 10_000);
         if (outcome != .signaled) {
             if (!self.poisoned.load(.acquire)) {
                 _ = self.worker_errors.fetchAdd(1, .acq_rel);
             }
-            self.ev_cpu_ready.setSignaledValue(job.seq);
+            self.signalCpuReadyMonotonic(job.seq);
             return;
         }
 
@@ -2802,7 +2826,7 @@ pub const Runtime = struct {
         if (job.is_lookahead) {
             self.p0_resolving.store(true, .release);
             self.processLookaheadReq(job.reqs[0], job.seq);
-            self.ev_cpu_ready.setSignaledValue(job.seq);
+            self.signalCpuReadyMonotonic(job.seq);
             self.p0_resolving.store(false, .release);
             return;
         }
@@ -2847,7 +2871,7 @@ pub const Runtime = struct {
         }
 
         // (C) Signal GPU Encoder 2 unconditionally so Metal never hangs on error, then release P1 gate.
-        self.ev_cpu_ready.setSignaledValue(job.seq);
+        self.signalCpuReadyMonotonic(job.seq);
         const tl_sig_ts = if (tl_on) timeline.nowNs() else 0;
         self.p0_resolving.store(false, .release);
         if (tl_on) {

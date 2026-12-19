@@ -365,7 +365,6 @@ pub const Runtime = struct {
         }
     }
 
-
     // ── Lifecycle ────────────────────────────────────────────────────────────────────────────────
 
     pub fn create(gpa: std.mem.Allocator, opts: RuntimeOptions) !*Runtime {
@@ -419,21 +418,21 @@ pub const Runtime = struct {
         const page_lut_ext = try api.allocExternalSlab(lut_bytes);
         errdefer api.freeExternalSlab(page_lut_ext);
         @memset(page_lut_ext.bytes(), 0xFF);
-        const page_lut_arr = try api.wrapExternalSlab(page_lut_ext, 0, &.{ ci(lut_elems) }, .int32);
+        const page_lut_arr = try api.wrapExternalSlab(page_lut_ext, 0, &.{ci(lut_elems)}, .int32);
         errdefer api.free(page_lut_arr);
 
         const phys_bytes: usize = @as(usize, W_INFLIGHT) * @as(usize, phys_per_window) * @sizeOf(i32);
         const phys_ext = try api.allocExternalSlab(@max(phys_bytes, 4096));
         errdefer api.freeExternalSlab(phys_ext);
         @memset(phys_ext.bytes(), 0xFF);
-        const phys_arr_template = try api.wrapExternalSlab(phys_ext, 0, &.{ ci(phys_per_window) }, .int32);
+        const phys_arr_template = try api.wrapExternalSlab(phys_ext, 0, &.{ci(phys_per_window)}, .int32);
         errdefer api.free(phys_arr_template);
 
         const prefill_phys_bytes: usize = @as(usize, prefill_phys_cap) * @sizeOf(i32);
         const prefill_phys_ext = try api.allocExternalSlab(@max(prefill_phys_bytes, 4096));
         errdefer api.freeExternalSlab(prefill_phys_ext);
         @memset(prefill_phys_ext.bytes(), 0xFF);
-        const prefill_phys_arr = try api.wrapExternalSlab(prefill_phys_ext, 0, &.{ ci(prefill_phys_cap) }, .int32);
+        const prefill_phys_arr = try api.wrapExternalSlab(prefill_phys_ext, 0, &.{ci(prefill_phys_cap)}, .int32);
         errdefer api.free(prefill_phys_arr);
 
         const prefill_slab_bytes: usize = @as(usize, prefill_slab_cap) * @as(usize, opts.geometry.page_bytes);
@@ -755,16 +754,19 @@ pub const Runtime = struct {
         self.poisoned.store(true, .release);
         _ = self.aborts.fetchAdd(1, .acq_rel);
         self.manager.poison();
-        const watermark = @max(failed_seq, self.next_seq_atomic.load(.acquire), self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue());
-        self.ev_cpu_ready.setSignaledValue(watermark + 65536);
-        self.listener.abort();
         const io_ = io();
         self.q_mu.lockUncancelable(io_);
-        defer self.q_mu.unlock(io_);
+        const watermark = @max(failed_seq, self.next_seq_atomic.load(.acquire), self.ev_gpu_step.signaledValue(), self.ev_cpu_ready.signaledValue());
+        const target_ready = watermark + 65536;
+        if (target_ready > self.ev_cpu_ready.signaledValue()) {
+            self.ev_cpu_ready.setSignaledValue(target_ready);
+        }
+        self.listener.abort();
         if (!self.worker_busy.load(.acquire) and self.q_len == 0) {
             self.manager.abort();
         }
         self.q_cv.broadcast(io_);
+        self.q_mu.unlock(io_);
     }
 
     fn inflightCallback(raw: *anyopaque) bool {
@@ -965,6 +967,18 @@ pub const Runtime = struct {
     /// Cleanly leaves direct-LUT mode: flushes pending GPU appends, seals every pinned page
     /// beyond the unsealed tail window into the manager, and clears the LUT high-water marks.
     /// After this `canDirectLut` is false and reads use Split-CB SSD resolution.
+    fn sealOldestFullTail(self: *Runtime, ls: *LayerState, full_pages: u32) bool {
+        var i: usize = 0;
+        while (i < ls.tails.len) : (i += 1) {
+            if (ls.tails.frames[i].page_id < full_pages) {
+                const removed = ls.tails.orderedRemove(i);
+                self.manager.sealTail(removed.slab);
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn transitionDirectToSsd(self: *Runtime) void {
         if (!self.direct_lut_enabled) return;
         // Flip-after-sync: keep `direct_lut_enabled` true (and the page LUT intact)
@@ -991,8 +1005,33 @@ pub const Runtime = struct {
                     continue;
                 }
                 const orig_hi = ls.direct_unsealed_hi;
-                self.releaseDirectUnsealedPages(slot_u8, ord, 0, true);
-                const seal_below: u32 = if (orig_hi > keep) orig_hi - keep else 0;
+                const rps: usize = self.layout.rows_per_slab;
+                const full_pages: u32 = @intCast(ls.used_rows / rps);
+                const hi: usize = @min(@as(usize, orig_hi), @as(usize, self.max_pages));
+                var pg: usize = 0;
+                while (pg < hi) : (pg += 1) {
+                    const raw_id = all_lut[lut + pg];
+                    if (raw_id >= 0 and ls.tails.find(@intCast(pg)) == null) {
+                        if (pg < full_pages) {
+                            self.manager.sealTail(@intCast(raw_id));
+                        } else if (ls.used_rows > 0 and pg == (ls.used_rows - 1) / rps) {
+                            if (@as(usize, ls.tails.len) >= max_tail_frames) {
+                                _ = self.sealOldestFullTail(ls, full_pages);
+                            }
+                            // Keep partial boundary page unsealed in `ls.tails` so future appends do not split it.
+                            ls.tails.append(.{ .page_id = @intCast(pg), .slab = @intCast(raw_id), .mode = .sealed_file }) catch {
+                                self.manager.sealTail(@intCast(raw_id));
+                            };
+                        } else if (@as(u64, pg) * rps >= ls.used_rows) {
+                            // Never seal an unwritten slab pre-allocated before `appendComp` ran.
+                            self.manager.releaseTail(@intCast(raw_id));
+                        } else {
+                            self.manager.sealTail(@intCast(raw_id));
+                        }
+                    }
+                    all_lut[lut + pg] = -1;
+                }
+                const seal_below: u32 = @min(if (orig_hi > keep) orig_hi - keep else 0, full_pages);
                 var i: usize = 0;
                 while (i < ls.tails.len) {
                     const f = ls.tails.frames[i];
@@ -1169,7 +1208,7 @@ pub const Runtime = struct {
         const scales_bytes: usize = self.layout.scales_bytes;
         const page_bytes: usize = self.layout.page_bytes;
         const rps: usize = self.layout.rows_per_slab;
-        var phys_arr = try sc.ints(phys_pages, &.{ ci(phys_pages.len) });
+        var phys_arr = try sc.ints(phys_pages, &.{ci(phys_pages.len)});
         _ = &phys_arr;
         const meta_v = [_]i32{
             ci(start_row),
@@ -1237,7 +1276,8 @@ pub const Runtime = struct {
         // Record the split path even on a fresh direct-LUT runtime: it may spill later.
         const exceeds_window = nc > @as(usize, budget) * self.layout.rows_per_slab;
         if (!is_prefill and rows > span and (api.core_mod.dryOn() or
-            (exceeds_window and !self.canDirectLut(req_slot, kv_src_ord, nc)))) {
+            (exceeds_window and !self.canDirectLut(req_slot, kv_src_ord, nc))))
+        {
             const y = try sc.keep(try api.zerosOnGpu(&.{ ci(rows * k), ci(self.layout.head_dim) }, dt));
             const ids = try sc.keep(try api.zerosOnGpu(mlx.getShape(topk_i32), .int32));
             var a: usize = 0;
@@ -1286,7 +1326,7 @@ pub const Runtime = struct {
         }
 
         const direct = self.canDirectLut(req_slot, kv_src_ord, nc);
-        if (!direct and is_prefill) self.drainPrefillWindow();
+        if (!direct and is_prefill) try self.drainPrefillWindow();
         var phys_arr: Arr = self.phys_arr_template;
         var phys_owned: bool = false;
         defer {
@@ -1338,9 +1378,9 @@ pub const Runtime = struct {
         return .{ .rows = y, .ids = ids };
     }
 
-    fn drainPrefillWindow(self: *Runtime) void {
+    fn drainPrefillWindow(self: *Runtime) !void {
         if (self.prefill_retain_seq == 0) return;
-        self.flushEpoch() catch {};
+        try self.flushEpoch();
         self.prefill_retain_seq = 0;
     }
 
@@ -1535,13 +1575,22 @@ pub const Runtime = struct {
         }
     }
 
+    fn signalCpuReadyMonotonic(self: *Runtime, seq: u64) void {
+        const io_ = io();
+        self.q_mu.lockUncancelable(io_);
+        defer self.q_mu.unlock(io_);
+        if (seq > self.ev_cpu_ready.signaledValue()) {
+            self.ev_cpu_ready.setSignaledValue(seq);
+        }
+    }
+
     fn processJob(self: *Runtime, job: QueuedJob) void {
         const outcome = self.listener.waitHybrid(self.ev_gpu_step, job.seq, api.SharedEvent.default_spin_us, 10_000);
         if (outcome != .signaled) {
             if (!self.poisoned.load(.acquire)) {
                 _ = self.worker_errors.fetchAdd(1, .acq_rel);
             }
-            self.ev_cpu_ready.setSignaledValue(job.seq);
+            self.signalCpuReadyMonotonic(job.seq);
             return;
         }
 
@@ -1563,7 +1612,7 @@ pub const Runtime = struct {
             break :blk .{};
         };
 
-        self.ev_cpu_ready.setSignaledValue(job.seq);
+        self.signalCpuReadyMonotonic(job.seq);
         if (tl_on) {
             const tl_sig_ts = timeline.nowNs();
             const layer_id: i32 = @intCast(job.kv_src_ord);
@@ -1958,8 +2007,8 @@ pub const Runtime = struct {
     pub fn warmKernels(self: *Runtime, sc: *sc_mod.Scope, act: mlx.mlx_dtype) !void {
         if (api.core_mod.dryOn()) return;
         {
-            const codes = try sc.zeros(&.{1, ci(self.layout.codes_bytes)}, .uint8);
-            const scales = try sc.zeros(&.{1, ci(self.layout.scales_bytes)}, .uint8);
+            const codes = try sc.zeros(&.{ 1, ci(self.layout.codes_bytes) }, .uint8);
+            const scales = try sc.zeros(&.{ 1, ci(self.layout.scales_bytes) }, .uint8);
             const phys_zero = [_]i32{0};
             const phys_arr = try sc.ints(&phys_zero, &.{1});
             const meta_v = [_]i32{
@@ -1978,7 +2027,7 @@ pub const Runtime = struct {
             _ = ok;
         }
         {
-            const topk = try sc.zeros(&.{1, 1}, .int32);
+            const topk = try sc.zeros(&.{ 1, 1 }, .int32);
             const meta_v = [_]i32{
                 ci(self.n_slabs),
                 ci(self.layout.page_bytes),
@@ -2150,6 +2199,7 @@ pub const Runtime = struct {
             try self.resetSlot(req_slot);
             return;
         }
+        if (max_page_id >= self.max_pages) return error.PageOutOfRange;
 
         try self.resetSlot(req_slot);
 
@@ -2160,6 +2210,7 @@ pub const Runtime = struct {
             errdefer self.resetSlot(req_slot) catch {};
             const read_batch_cap: usize = 64;
             var reqs: [read_batch_cap]kv_offload.io_engine.ReadReq = undefined;
+            var req_crcs: [read_batch_cap]u32 = undefined;
             var n_req: usize = 0;
             for (0..@as(usize, self.n_kv_sources)) |ord| {
                 const ord8: u8 = @intCast(ord);
@@ -2176,10 +2227,16 @@ pub const Runtime = struct {
                         try ls.tails.append(.{ .page_id = pg, .slab = slab, .mode = .pinned_direct });
                     }
                     reqs[n_req] = .{ .fd = loc.fd, .offset = loc.offset, .dst = self.manager.pool.slabBytes(slab) };
+                    req_crcs[n_req] = loc.crc;
                     n_req += 1;
                     if (n_req == read_batch_cap) {
                         const r = self.manager.engine.preadBatch(reqs[0..n_req], .p0);
                         if (r != .ok) return error.IoFailed;
+                        if (self.manager.st.verify_reads) {
+                            for (reqs[0..n_req], req_crcs[0..n_req]) |req, want_crc| {
+                                if (kv_offload.store.crc32c(req.dst) != want_crc) return error.BadChecksum;
+                            }
+                        }
                         n_req = 0;
                     }
                 }
@@ -2190,6 +2247,11 @@ pub const Runtime = struct {
             if (n_req > 0) {
                 const r = self.manager.engine.preadBatch(reqs[0..n_req], .p0);
                 if (r != .ok) return error.IoFailed;
+                if (self.manager.st.verify_reads) {
+                    for (reqs[0..n_req], req_crcs[0..n_req]) |req, want_crc| {
+                        if (kv_offload.store.crc32c(req.dst) != want_crc) return error.BadChecksum;
+                    }
+                }
             }
             base.close();
             base_owned = false;

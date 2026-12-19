@@ -1873,10 +1873,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             // Anything the writer lost since the last commit is attributed before the index is read.
             _ = index.harvestWriteFailures(self);
             index.dropPoisonedEntries(self);
-            // If a worker thread dropped the last pin while enforcement was deferred, retry now on the owner thread
-            // (`DiskRestoreLedger.last_owner_retry`).
-            if (self.budget_deferred and self.kvp_pins.worker_unpinned.swap(false, .acq_rel)) {
-                index.enforceBudget(self);
+            // If a worker thread dropped the last pin or background writes drained while enforcement was deferred,
+            // retry now on the owner thread (`DiskRestoreLedger.last_owner_retry`).
+            if (self.budget_deferred) {
+                const worker_released = self.kvp_pins.worker_unpinned.swap(false, .acq_rel);
+                const writes_drained = self.entries.items.len == 1 and !index.entryWritesPending(self, self.entries.items[0].id);
+                if (worker_released or writes_drained) index.enforceBudget(self);
             }
 
             // An arch whose points hold its whole state persists them over its tokens with no KV rows (`points_hold_state`).
@@ -2221,6 +2223,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed + qsa_unfreed)) - @as(i64, @intCast(unlinked_inherited_freed)));
                 index.freeIndexEntryOwned(self, e);
                 e.* = new_entry;
+                if (old_kvp_bytes > 0 and !keep_kvp) {
+                    // Entry grew past its previous `.kvp` sidecar: unlink the superseded sidecar files
+                    // now that `e.kvp_bytes == 0` is committed so a failed/skipped
+                    // `commit_kv_offload_sidecar` never leaks unbilled orphan files on disk.
+                    index.dropUnadoptedKvp(self, id);
+                }
                 entry_installed = true;
                 held_committed = true;
             } else {
@@ -2588,7 +2596,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                     if (std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) {
                         if (e.kv_len >= kv_target) {
                             if (shares < tokens.len) continue;
-                            if (!ssmWorkPending(self, e, ssm_checkpoints, kv_target) and
+                            if (!(self.kvp_required and e.kvp_bytes == 0) and
+                                !ssmWorkPending(self, e, ssm_checkpoints, kv_target) and
                                 !qsaWorkPending(self, e, qsa_cps) and
                                 !mod.specWorkPending(e, dflash_snap, mtp_snap) and
                                 !ringWorkPending(self, e, ring_srcs))

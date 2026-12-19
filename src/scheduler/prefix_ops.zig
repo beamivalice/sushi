@@ -478,7 +478,10 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
                 const s = arch_handle.stream(h);
                 hc.flushPendingDisk(s);
                 if (hc.disk_only_written_id orelse d.last_store_id) |eid| {
-                    hooks.commit_kv_offload_sidecar(h, slot.cache, null, 0, d, eid, len, s);
+                    const store_len: usize = for (d.entries.items) |*e| {
+                        if (e.id == eid) break @min(len, @as(usize, e.kv_len));
+                    } else len;
+                    hooks.commit_kv_offload_sidecar(h, slot.cache, null, 0, d, eid, store_len, s);
                 }
             };
         },
@@ -595,7 +598,10 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
             if (hc.disk_only_written_id orelse d.last_store_id) |eid| {
                 const mtp_kv: ?*const trunk.KVCache = if (mtp_commit) |mc| mc.cache else null;
                 const mtp_pos: usize = if (mtp_commit) |mc| mc.cache.step else 0;
-                host.hooks.commit_kv_offload_sidecar(h, slot.cache, mtp_kv, mtp_pos, d, eid, total_len, s);
+                const store_len: usize = for (d.entries.items) |*e| {
+                    if (e.id == eid) break @min(total_len, @as(usize, e.kv_len));
+                } else total_len;
+                host.hooks.commit_kv_offload_sidecar(h, slot.cache, mtp_kv, mtp_pos, d, eid, store_len, s);
             }
         };
     }
