@@ -108,12 +108,25 @@ const Rows = struct {
     weights: []align(1) const f32,
     order: []usize,
     starts: []usize,
+    fn readExact(a: Alloc, io: Io, dir: Io.Dir, name: Bytes, expected: usize) ![]u8 {
+        var f = try dir.openFile(io, name, .{});
+        defer f.close(io);
+        if (try f.length(io) != expected) return error.InvalidCapture;
+        const buf = try a.alloc(u8, expected);
+        var off: usize = 0;
+        while (off < expected) {
+            const chunk = @min(expected - off, 256 << 20);
+            if (try f.readPositionalAll(io, buf[off .. off + chunk], off) != chunk) return error.InvalidCapture;
+            off += chunk;
+        }
+        return buf;
+    }
+
     fn load(a: Alloc, io: Io, cap: Io.Dir, layer: Layer, c: Capture) !Rows {
-        const input = try cap.readFileAlloc(io, layer.files[0], a, .limited(c.tokens * c.latent * 2 + 1));
+        const input = try readExact(a, io, cap, layer.files[0], c.tokens * c.latent * 2);
         const bytes = c.tokens * c.top_k * 4;
-        const routes = try cap.readFileAlloc(io, layer.files[1], a, .limited(bytes + 1));
-        const raw_weights = try cap.readFileAlloc(io, layer.files[2], a, .limited(bytes + 1));
-        if (input.len != c.tokens * c.latent * 2 or routes.len != bytes or raw_weights.len != bytes) return error.InvalidCapture;
+        const routes = try readExact(a, io, cap, layer.files[1], bytes);
+        const raw_weights = try readExact(a, io, cap, layer.files[2], bytes);
         const ids = std.mem.bytesAsSlice(u32, routes);
         const weights = std.mem.bytesAsSlice(f32, raw_weights);
         const starts = try a.alloc(usize, c.num_experts + 1);

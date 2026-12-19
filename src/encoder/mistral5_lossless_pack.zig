@@ -741,7 +741,14 @@ pub const Shard = struct {
     }
     pub fn write(sh: *Shard, pos: usize, data: Bytes) !void {
         if (sh.reused) return;
-        if (sh.file) |f| try f.writePositionalAll(sh.owner.io, data, start_data + pos);
+        if (sh.file) |f| {
+            var off: usize = 0;
+            while (off < data.len) {
+                const chunk = @min(data.len - off, 256 << 20);
+                try f.writePositionalAll(sh.owner.io, data[off .. off + chunk], start_data + pos + off);
+                off += chunk;
+            }
+        }
     }
     pub fn put(sh: *Shard, key: Bytes, dtype: Bytes, shape: []const usize, data: Bytes) !void {
         const start = try sh.reserve(key, dtype, shape);
