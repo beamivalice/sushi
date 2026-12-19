@@ -248,6 +248,41 @@ fn draftBudget(rows: usize) usize {
     return @min(rows, 32);
 }
 
+fn sameSuppressMask(a: ?mlx.mlx_array, b: ?mlx.mlx_array) bool {
+    if (a == null and b == null) return true;
+    const x = a orelse return false;
+    const y = b orelse return false;
+    return x.ctx != null and x.ctx == y.ctx;
+}
+
+/// Pure eligibility gate for fused greedy plain decode across `batch`:
+/// requires `1 <= batch.len <= 8`, `.fast6_g1` output mode with `greedyHeadSupported()`
+/// (W6A16 `g1_dot`, verified bit-exact greedy SHA across Flash & Nano STQ `c=1/4/8`),
+/// every slot strictly greedy (`temp < 0.01`, no penalties/grammar/call_force/think_bound/logprobs),
+/// and a single shared `suppress_mask` handle across all slots in `batch`.
+/// MXFP4 (`.fast8`) is intentionally excluded so it stays bit-exact on its W8A8 head.
+pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?struct { suppress: ?mlx.mlx_array } {
+    if (batch.len == 0 or batch.len > 8) return null;
+    if (m.weights.output.mode != .fast6_g1 or !m.greedyHeadSupported()) return null;
+    const sampler_mod = @import("../sampler.zig");
+    var common_suppress: ?mlx.mlx_array = null;
+    for (batch, 0..) |slot, i| {
+        if (slot.top_logprobs != null) return null;
+        const gen = slot.decodeStateConst() orelse return null;
+        if (gen.top_logprobs != null or gen.ctx.want_logprobs) return null;
+        const sp = gen.sampling;
+        if (!sampler_mod.isGreedyTemperature(sp.temperature)) return null;
+        if (sampler_mod.penaltyActive(sp)) return null;
+        if (sp.constraint != null or sp.call_force != null or sp.think_bound != null) return null;
+        if (i == 0) {
+            common_suppress = sp.suppress_mask;
+        } else if (!sameSuppressMask(common_suppress, sp.suppress_mask)) {
+            return null;
+        }
+    }
+    return .{ .suppress = common_suppress };
+}
+
 const GroupTraits = struct {
     pub const Model = *model.Model;
     pub const Request = *model.Request;
@@ -346,6 +381,37 @@ const GroupTraits = struct {
 
     pub fn onPlainForwardEnter(_: *group_policy.GroupSchedState, _: usize) void {
         if (builtin.is_test) state.joined_ticks_for_test += 1;
+    }
+
+    pub fn forwardPlainSlots(
+        allocator: std.mem.Allocator,
+        xfm: *Trunk,
+        m: Model,
+        batch: []const *Slot,
+        ids: []const u32,
+        reqs: []const Request,
+        nax_ok: bool,
+        sw: ?*Stopwatch,
+        forwarded: *bool,
+    ) !group_sched.PlainForwardRaw {
+        if (plainGreedyBatchEligible(m, batch)) |g| {
+            const n = reqs.len;
+            const prev = mlx.engine.setPassPhase(.{ .kind = .decode, .active_slots = @intCast(n), .total_rows = @intCast(n) });
+            defer _ = mlx.engine.setPassPhase(prev);
+            forwarded.* = true;
+            const keep = groupsAllowed(xfm) and groupFitsCap(m, joinedCap(xfm, m), n);
+            const picked = try m.joinPlainGreedy(reqs, ids, keep, g.suppress);
+            defer api.free(picked);
+            const host_ids = try api.hostResult(u32, picked, m.config.vocab_size);
+            if (host_ids.len != n) return error.InvalidMistral5Input;
+            const out = try allocator.alloc(mlx.mlx_array, n);
+            for (batch, host_ids, 0..) |slot, tok, i| {
+                slot.setFusedSample(@intCast(tok));
+                out[i] = mlx.mlx_array_new();
+            }
+            return .{ .out = out };
+        }
+        return forwardPlain(allocator, xfm, m, ids, reqs, nax_ok, sw, forwarded);
     }
 
     pub fn forwardPlain(
@@ -836,4 +902,83 @@ test "mistral5 plain tick rejects duplicate requests at the slot ceiling" {
     reqs[reqs.len - 1] = reqs[0];
     const ids: [reqs.len]u32 = @splat(1);
     try expectError(error.InvalidMistral5Input, m.joinPlain(&reqs, &ids, false));
+}
+
+test "mistral5 plainGreedyBatchEligible gates fast6_g1 only with strict greedy and suppress parity" {
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.config = .{ .model_type = "mistral5" };
+    var loaded: @import("../model_registry.zig").LoadedModel = undefined;
+    loaded.config = &xfm.config;
+    xfm.arch = .mistral5;
+    loaded.handle = @import("../arch/handle.zig").handleOf(&xfm);
+
+    var m: model.Model = undefined;
+    var cfg: @import("mistral5_config.zig").Config = undefined;
+    cfg.vocab_size = 131072;
+    var weights: @import("mistral5_weights.zig").ModelWeights = undefined;
+    weights.output = .{ .weight = api.none, .mode = .fast6_g1 };
+    m.greedy_head = true;
+    m.mtp_enabled = true;
+    m.config = cfg;
+    m.weights = weights;
+
+    var slots: [9]Slot = undefined;
+    var ptrs: [9]*Slot = undefined;
+    for (&slots, 0..) |*s, i| {
+        s.* = Slot.initForTest(std.testing.io, std.testing.allocator, &loaded);
+        s.ctx.cache = &s.cache;
+        s.legacy_gen = Generator.initForTest(&xfm, s.ctx, &.{}, std.testing.io);
+        s.legacy_gen.?.sampling = .{ .temperature = 0.0 };
+        ptrs[i] = s;
+    }
+
+    // Empty and > 8 batches rejected.
+    try std.testing.expect(plainGreedyBatchEligible(&m, &.{}) == null);
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..9]) == null);
+
+    // fast6_g1 eligible for 1..8 slots on both 131072 and 262144 vocabs (even with MTP enabled).
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..1]) != null);
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..8]) != null);
+    m.config.vocab_size = 262144;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..4]) != null);
+
+    // fast8 (MXFP4) excluded for both 131072 and 262144 vocabs.
+    m.weights.output.mode = .fast8;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..4]) == null);
+    m.config.vocab_size = 131072;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..4]) == null);
+
+    // Restore fast6_g1 131072.
+    m.weights.output.mode = .fast6_g1;
+
+    // Non-greedy temperature rejected.
+    slots[1].legacy_gen.?.sampling.temperature = 0.7;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..2]) == null);
+    slots[1].legacy_gen.?.sampling.temperature = 0.0;
+
+    // Active penalty rejected.
+    slots[0].legacy_gen.?.sampling.repeat_penalty = 1.1;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..2]) == null);
+    slots[0].legacy_gen.?.sampling.repeat_penalty = 1.0;
+
+    // top_logprobs / want_logprobs rejected.
+    slots[0].top_logprobs = 5;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..2]) == null);
+    slots[0].top_logprobs = null;
+    slots[1].legacy_gen.?.ctx.want_logprobs = true;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..2]) == null);
+    slots[1].legacy_gen.?.ctx.want_logprobs = false;
+
+    // Conflicting suppress_mask rejected; shared handle allowed.
+    const fake_a: mlx.mlx_array = .{ .ctx = @ptrFromInt(0x1000) };
+    const fake_b: mlx.mlx_array = .{ .ctx = @ptrFromInt(0x2000) };
+    slots[0].legacy_gen.?.sampling.suppress_mask = fake_a;
+    slots[1].legacy_gen.?.sampling.suppress_mask = null;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..2]) == null);
+    slots[1].legacy_gen.?.sampling.suppress_mask = fake_b;
+    try std.testing.expect(plainGreedyBatchEligible(&m, ptrs[0..2]) == null);
+    slots[1].legacy_gen.?.sampling.suppress_mask = fake_a;
+    const ok = plainGreedyBatchEligible(&m, ptrs[0..2]).?;
+    try std.testing.expectEqual(fake_a.ctx, ok.suppress.?.ctx);
 }

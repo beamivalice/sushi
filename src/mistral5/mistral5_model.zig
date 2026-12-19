@@ -564,7 +564,7 @@ pub const Model = struct {
         return self.join(groups, true);
     }
 
-    fn join(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
+    fn joinHidden(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
         if (groups.len == 0 or groups.len > max_batch) return error.InvalidMistral5Input;
         var ids: [max_group_rows]u32 = undefined;
         var batch: [max_batch]fwd.Group = undefined;
@@ -592,7 +592,7 @@ pub const Model = struct {
             if (g.req.verify != null) g.req.abortVerify() else g.req.reset();
         };
         const h = try fwd.forwardGroups(self, batch[0..groups.len], emb);
-        defer api.free(h);
+        errdefer api.free(h);
         var off: usize = 0;
         for (groups) |g| {
             const r = g.req;
@@ -607,7 +607,33 @@ pub const Model = struct {
             try r.cache.advance(g.ids.len);
             off = end;
         }
+        return h;
+    }
+
+    fn join(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
+        const h = try self.joinHidden(groups, keep_plain);
+        defer api.free(h);
         return self.lmHead(h);
+    }
+
+    /// Plain joined decode (1 <= reqs.len <= 8) with fused greedy argmax head (`fast6_dense.greedyArgmax`
+    /// or `fast8_dense.greedyArgmax` per `greedyHeadSupported()`). Runs the exact same hidden/MTP
+    /// handover as `joinPlain`, bypassing the full-vocab `f32` `lmHead` + `argmax_float32` materialization.
+    pub fn joinPlainGreedy(self: *Model, reqs: []const *Request, ids: []const u32, keep: bool, suppress: ?Arr) !Arr {
+        if (reqs.len == 0 or reqs.len > 8 or reqs.len != ids.len) return error.InvalidMistral5Input;
+        if (!self.greedyHeadSupported()) return error.UnsupportedDtype;
+        var groups: [8]GroupSpec = undefined;
+        for (reqs, 0..) |r, i| {
+            if (r.verify != null) return error.Mistral5VerifyOpen;
+            groups[i] = .{ .req = r, .ids = ids[i..][0..1] };
+        }
+        const h = try self.joinHidden(groups[0..reqs.len], keep);
+        defer api.free(h);
+        const o = self.weights.output;
+        return if (o.mode == .fast6_g1)
+            try @import("../fast6_dense.zig").greedyArgmax(self.s, h, o.weight, o.scales, suppress)
+        else
+            try @import("../fast8_dense.zig").greedyArgmax(self.s, h, o.weight, o.scales, suppress);
     }
 
     fn discardHandover(r: *Request) !void {
@@ -670,11 +696,23 @@ pub const Model = struct {
         return self.forwardChunk(r, ids, vision, mode, 0, null);
     }
 
-    fn greedyEnabled(self: *const Model) bool {
+    /// Whether this loaded model supports the fused greedy argmax LM head.
+    /// `fast6_g1` (W6A16 `g1_dot`) matches `fast6_g1_sg8x8_w6a16__f32` for both 131072 and 262144 vocabs
+    /// (verified bit-exact greedy SHA across Flash & Nano STQ `c=1/4/8`);
+    /// `fast8` stays restricted to 262144 so 131072-vocab MXFP4 remains bit-exact on its W8A8 head.
+    pub fn greedyHeadSupported(self: *const Model) bool {
         const mode = self.weights.output.mode;
+        return self.greedy_head and switch (mode) {
+            .fast6_g1 => self.config.vocab_size == 131072 or self.config.vocab_size == 262144,
+            .fast8 => self.config.vocab_size == 262144,
+            else => false,
+        };
+    }
+
+    fn greedyEnabled(self: *const Model) bool {
         // MTP can enter the lazy plain pipeline between verify rounds. Keep
         // its handover on the full-logit path, including the embedding read.
-        return !self.mtp_enabled and self.greedy_head and self.config.vocab_size == 262144 and (mode == .fast6_g1 or mode == .fast8);
+        return !self.mtp_enabled and self.greedyHeadSupported();
     }
 
     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
@@ -1418,8 +1456,34 @@ test "mistral5 greedy head CPU gate" {
         weights.output = .{ .weight = api.none, .mode = mode };
         m.weights = weights;
         m.mtp_enabled = false;
+        try std.testing.expect(m.greedyHeadSupported());
         try std.testing.expect(m.greedyEnabled());
         m.mtp_enabled = true;
+        try std.testing.expect(m.greedyHeadSupported());
+        try std.testing.expect(!m.greedyEnabled());
+    }
+    // 131072-vocab: enabled for fast6_g1 (W6A16 exact match), disabled for fast8 (MXFP4 stays on W8A8).
+    m.config.vocab_size = 131072;
+    {
+        var weights: schema.ModelWeights = undefined;
+        weights.output = .{ .weight = api.none, .mode = .fast6_g1 };
+        m.weights = weights;
+        m.mtp_enabled = false;
+        try std.testing.expect(m.greedyHeadSupported());
+        try std.testing.expect(m.greedyEnabled());
+        m.mtp_enabled = true;
+        try std.testing.expect(m.greedyHeadSupported());
+        try std.testing.expect(!m.greedyEnabled());
+    }
+    {
+        var weights: schema.ModelWeights = undefined;
+        weights.output = .{ .weight = api.none, .mode = .fast8 };
+        m.weights = weights;
+        m.mtp_enabled = false;
+        try std.testing.expect(!m.greedyHeadSupported());
+        try std.testing.expect(!m.greedyEnabled());
+        m.mtp_enabled = true;
+        try std.testing.expect(!m.greedyHeadSupported());
         try std.testing.expect(!m.greedyEnabled());
     }
 
