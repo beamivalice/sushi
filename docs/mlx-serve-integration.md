@@ -1,42 +1,31 @@
 # mlx-serve integration: the engine dylib
 
-mlx-serve runs Sushi one way: it loads `libsushi_engine.dylib` into its own process as an engine. Nothing else couples
-the two repos: mlx-serve vendors no Sushi source, runs no `sushi` child process and pins no Sushi commit; it takes a
-release tarball and checks it against the tarball's `.sha256`.
+mlx-serve consumes Sushi by loading `libsushi_engine.dylib` in-process as an engine. Nothing else couples the two repositories: mlx-serve vendors no Sushi source, spawns no `sushi` subprocess, and pins no Sushi commit; it downloads a release tarball and verifies its `.sha256`.
+
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [mlx-serve-sync](mlx-serve-sync.md), [engine-own-forward](engine-own-forward.md).
 
 ## Build and release
 
-`zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41,hy4flash` builds
-`zig-out/lib/libsushi_engine.dylib` (an MLX build is refused by name). The release ships it in the CLI tarball's `lib/`,
-beside `sushi.metallib`, under the tarball's licenses, signature and notarization
-(`tests/test_release_workflow_gates.sh`). It links no MLX and exports one symbol, `mlx_serve_engine_v1`: mlx-serve's
-engine table, version 1 (its `src/abi/engine.zig`), whose layouts `src/engine_abi.zig` vendors and pins by test. It
-finds `sushi.metallib` beside its own image (`metallib_path.imagePath`), not beside the host's executable.
+- Build: `zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41,hy4flash` produces `zig-out/lib/libsushi_engine.dylib` and `zig-out/lib/sushi.metallib`. Building with MLX enabled is refused at configure time (`build.zig`).
+- Packaging: the CLI release tarball ships `libsushi_engine.dylib` in `lib/` beside `sushi.metallib`, covered by the tarball's licenses, codesign signature, and notarization (`tests/test_release_workflow_gates.sh`).
+- ABI export: `src/engine_dylib.zig` exports one C symbol, `mlx_serve_engine_v1` (`abi.entry_symbol`, version 1), implementing mlx-serve's v1 engine table whose C layouts are vendored and layout-pinned in `src/engine_abi.zig`.
+- Shader discovery: the dylib resolves `sushi.metallib` beside its own loaded image (`metallib_path.imagePath`), not beside the host executable.
 
-## The table
+## Engine table contract (`src/engine_dylib.zig`)
 
-- `probe`: the pack's config parses, its model type is one a host may route (`registry.guest_model_types`: the
-  built archs whose registry line is marked `guest`) and it loads on Sushi Cooler (`cooler_side.sideOf`), as the dylib
-  links no MLX: a GLM pack, or a Qwen pack in a format Cooler does not run, is refused with the reason.
-- `load_bytes` is 0: Sushi bills its own load at `open` (`[preflight]`) and refuses one that does not fit by name, so
-  the host frees no room for it.
-- `open` runs `sushi --serve --model <dir> --no-vision --timeout 0 [--ctx-size <context>] [--max-concurrent <n>]` on its own thread with no
-  listener, its log in `~/.sushi/logs/sushi-engine.log` and the host's SIGINT/SIGTERM left alone
-  (`ServerConfig.hosted`), ignoring `~/.sushi/model-settings.json`, and returns once the model serves: the pinned context,
-  `max_concurrent` and the EOS ids.
-  One model per process; a second `open`, concurrent or not, is `busy`. A refusal on the way (a pack it cannot read,
-  a wired limit the host's own models already fill) returns `error.RefusalLogged` where the CLI exits: `open` fails,
-  naming the log that holds the reason, and the host lives on.
-- `submit` resolves the job a streaming `/v1/completions` of token ids does (`completions.idsJob`) and reads its slot
-  on a thread of its own, so the scheduler, kernels, speculative arms and memory admission are the server's. Events
-  reach the sink from that thread (`own_thread`); `no_drafts` turns the drafter and MTP off. A failure reaches the
-  host under the names it quotes: a prompt past the context is `PromptPastServedContext` with its tokens and the
-  context, a prefill that does not fit `PrefillDoesNotFit` with the bytes needed and available.
-- Caps: penalties, batches, drafts, prefix cache. The host owns the tokenizer and template; a request that needs
-  logprobs, logit bias, grammar, a think budget, a tool gate or an image is refused by name.
-- `cancel` cancels the slot (within 50 ms in a prefill); `close` cancels every request, waits for them, ends the serve.
+| Entry | Behavior |
+|---|---|
+| `probe` | Rejects non-absolute `model_dir` (`ModelDirNotAbsolute`), parses `config.json`, checks `registry.guest_model_types` (`qwen4_exp`, `qwen4_moe`, `deepseek_v41`, `hy_v4_flash` — built archs with `guest = true`), and requires `cooler_side.sideOf(cfg) == .engine`. Non-guest archs (`glm5_next`, `mimo_v2`, `step5_vl`, `mistral5`/`mistral_large5`) and MLX-only packs return `unsupported` with the reason. |
+| `load_bytes` | Returns `0`. Sushi bills its own load during `open` (`[preflight]`) against live available memory and refuses by name if it does not fit, so the host does not preemptively evict for it. |
+| `open` | Validates `abi.Open.size`, absolute `model_dir`, process-wide single-engine claim (second `open` returns `busy`), and guest/Cooler eligibility (even if `probe` was skipped). Spawns a 32 MiB-stack serve thread running `sushi --serve --model <dir> --no-vision --timeout 0 [--ctx-size <context>] [--max-concurrent <n>] [--log-file ~/.sushi/logs/sushi-engine.log]` with `hosted = true` (no HTTP listener, host `SIGINT`/`SIGTERM` untouched, `~/.sushi/model-settings.json` ignored, stderr disabled). Populates `abi.Info` (`name = "sushi"`, `version`, `caps`, `threading = .own_thread`, `context_window`, `max_concurrent`, `embedding_dims = 0`, `eos`, `startup`). Load refusals return `error.RefusalLogged` pointing to `~/.sushi/logs/sushi-engine.log` without exiting the host. |
+| `submit` | Validates `abi.Request.size` and required capabilities against `caps = .{ .penalties = true, .batches = true, .drafts = true, .prefix_cache = true }`; requests needing logprobs, logit bias, grammar, think budget, tool gate, or images are refused by name. Runs a token-id job (`completions.idsJob` + `stream_pump.submitSurfaceSlot`) on a detached thread, emitting `.prefilled`, `.tokens`, and `.finished` (with `abi.Stats` and `finish_details`) via `abi.Sink`. `no_drafts` disables drafter/MTP. Errors map `PromptExceedsContext` → `PromptPastServedContext` (quoting prompt/context counts) and `PrefillDoesNotFit` (quoting needed/available bytes). |
+| `cancel` | Flags the request; the request thread polls every `cancel_poll_ms` (50 ms) during prefill and cancels its scheduler slot. |
+| `close` | Cancels all active requests, waits until every request thread exits, triggers `server.requestShutdown()`, joins the serve thread, resets launch globals, and releases the process claim. |
+| `status` | Reports `{ running, waiting }` from active requests (`running` = requests that have emitted `.prefilled`). |
+| `memory` | Reports `{ active, cache, peak }` from `gpu_mem.{active,cache,peak}Bytes()`. |
 
 ## Open gaps
 
-A host with library validation loads the dylib only under its own signature or with validation off. `open` reports no
-load progress (`Host.progress`), and a request's `cache` hint is not read.
+- A host with macOS library validation enabled can only `dlopen` `libsushi_engine.dylib` under its own team signature or with library validation disabled.
+- `open` does not invoke `Host.progress` during load.
+- Per-request `cache` hints are not read.
