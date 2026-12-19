@@ -2802,6 +2802,77 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     try testing.expectEqual(@as(u64, 0), held);
 }
 
+test "Sushi transfer capture and attach preserve media identity and chain across boxes (DSV41_TINY)" {
+    const transfer = @import("../cache_transfer.zig");
+    const migration = @import("dsv41_transfer.zig");
+    const fixture = try dsv41_model_test.fixtureDir();
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const entered = mlx.engine.enter(s);
+    defer entered.end();
+    const m = try dsv41_model_test.tinyModel(fixture, .{ .on_engine = true, .dspark = false }, s);
+    defer m.deinit();
+    var trunk: trunk_mod.Trunk = undefined;
+    trunk.arch_state = .{};
+    trunk.arch_state.dsv41.model = m;
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    var lm: @import("../model_registry.zig").LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
+    lm.prefix_cache = pc.HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    defer lm.prefix_cache.?.deinit();
+    const ids = [_]u32{ 1, 2, 1, 3 };
+    try dsv41_model.reserveFor(m, ids.len);
+    const logits = try dsv41_model.extend(m, &ids, .last);
+    defer _ = mlx.mlx_array_free(logits);
+    const chain = [_]pc.MediaSpan{
+        .{ .start = 1, .len = 1, .key = 0x1111_2222_3333_4444 },
+        .{ .start = 2, .len = 1, .key = 0xaaaa_bbbb_cccc_dddd },
+    };
+    const live = &dsv41_prefix.records(&lm.prefix_cache.?)[0];
+    try live.keepRestoredFromState(testing.allocator, m, ids.len, null);
+    try live.publishWithChain(testing.allocator, m, &ids, true, chain[1].key, 1, &chain);
+    std.crypto.hash.sha2.Sha256.hash("source-media", &live.session_tag, .{});
+    const Counter = struct {
+        fn acquire(ctx: *anyopaque, n: u64) !void {
+            const held: *u64 = @ptrCast(@alignCast(ctx));
+            held.* += n;
+        }
+        fn release(ctx: *anyopaque, n: u64) void {
+            const held: *u64 = @ptrCast(@alignCast(ctx));
+            held.* -= n;
+        }
+    };
+    var held: u64 = 0;
+    const budget: transfer.Budget = .{ .ctx = &held, .acquire = Counter.acquire, .relinquish = Counter.release };
+    {
+        const snap = try migration.capture(&lm, testing.allocator, "source-media", budget);
+        defer snap.lease.release();
+        defer testing.allocator.free(snap.payload);
+        defer testing.allocator.free(snap.ids);
+        const wire = try transfer.encode(testing.allocator, snap.identity, snap.ids, snap.payload);
+        defer testing.allocator.free(wire);
+        const view = try transfer.decode(wire, cfg.cache_identity.?);
+        live.clear(testing.allocator);
+        dsv41_model.resetState(m);
+        try migration.attach(&lm, "destination-media", view, budget, null);
+        try testing.expectEqual(ids.len, m.dec_state.?.n);
+        try testing.expectEqualSlices(u32, &ids, live.tokens);
+        try testing.expectEqual(chain[1].key, live.vision_key);
+        try testing.expectEqual(@as(?u32, 1), live.media_start);
+        try testing.expectEqualSlices(pc.MediaSpan, &chain, live.media_chain);
+        const again = try migration.capture(&lm, testing.allocator, "destination-media", budget);
+        defer again.lease.release();
+        defer testing.allocator.free(again.payload);
+        defer testing.allocator.free(again.ids);
+        try testing.expectEqualSlices(u8, snap.payload, again.payload);
+    }
+    try testing.expectEqual(@as(u64, 0), held);
+}
+
 test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting model (DSV41_TINY)" {
     const adaptive = @import("../adaptive_serving.zig");
     const scheduler_mod = @import("../scheduler.zig");
