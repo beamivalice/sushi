@@ -194,34 +194,67 @@ pub const score_nax_source = stage_keys ++ "\n" ++
     \\    if(t<rows && x<n) scores[size_t(t)*n+x]=x<=p0+t ? sums[i]*ks_s[rc[0]] : -INFINITY;
     \\}
 ;
-pub const score_mma_source = stage_keys ++ "\n" ++
-    \\uint r0=(sg>>1)*8, c0=(sg&1)*16;
+pub const score_mma_source =
+    \\uint tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint s0=threadgroup_position_in_grid.x*32, t0=threadgroup_position_in_grid.y*64;
+    \\uint heads=uint(N_HEADS), rows=uint(q_shape[0])/heads, p0=uint(start[0]);
+    \\uint end_key=p0+rows, n=max(end_key,2048u);
+    \\uint c=tid%32, j=s0+c;
+    \\if(s0>=p0+min(t0+64u,rows)) {
+    \\    for(uint t=t0+tid/32;t<min(t0+64u,rows);t+=8)
+    \\        if(j<n) scores[size_t(t)*n+j]=-INFINITY;
+    \\    return;
+    \\}
+    \\threadgroup half K_s[32][136], Q_s[64][136];
+    \\threadgroup float ks_s[32], qw_s[64];
+    \\for(uint i=tid/32;i<32;i+=8) {
+    \\    const device uchar* p=keys+size_t(min(s0+i,end_key-1))*132;
+    \\    half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
+    \\    *reinterpret_cast<threadgroup half4*>(&K_s[i][4*c])=v;
+    \\    if(c==0) ks_s[i]=*reinterpret_cast<const device float*>(p+128);
+    \\}
+    \\uint r0=(sg>>1)*16, c0=(sg&1)*16;
     \\// Each SIMD matrix lane owns two neighboring columns in each fragment.
-    \\uint row=r0+((c>>2)&4)+((c>>1)&3), col=c0+((c>>1)&4)+2*(c&1);
-    \\float2 left=0.f, right=0.f;
-++ "\n" ++ stage_query ++ "\n" ++
-    \\    simdgroup_float8x8 a=make_filled_simdgroup_matrix<float,8,8>(0.f), b=a;
-    \\    for(uint k=0;k<128;k+=8) {
-    \\        simdgroup_half8x8 x,y,z;
-    \\        simdgroup_load(x,&Q_s[r0][k],136);
-    \\        simdgroup_load(y,&K_s[c0][k],136,ulong2(0),true);
-    \\        simdgroup_multiply_accumulate(a,x,y,a);
-    \\        simdgroup_load(z,&K_s[c0+8][k],136,ulong2(0),true);
-    \\        simdgroup_multiply_accumulate(b,x,z,b);
-    \\    }
-    \\    float w=qw_s[row];
-    \\    for(uint u=0;u<2;u++) {
-    \\        left[u]+=w*max(a.thread_elements()[u],0.f);
-    \\        right[u]+=w*max(b.thread_elements()[u],0.f);
+    \\uint row0=r0+((c>>2)&4)+((c>>1)&3), row1=row0+8, col=c0+((c>>1)&4)+2*(c&1);
+    \\float2 l0=0.f, r0s=0.f, l1=0.f, r1s=0.f;
+    \\for(uint h=0;h<heads;h++) {
+    \\    for(uint r=tid/32;r<64;r+=8) {
+    \\        size_t id=size_t(min(t0+r,rows-1))*heads+h;
+    \\        const device uchar* p=q+id*132;
+    \\        half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
+    \\        *reinterpret_cast<threadgroup half4*>(&Q_s[r][4*c])=v;
+    \\        if(c==0) qw_s[r]=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    simdgroup_float8x8 a0=make_filled_simdgroup_matrix<float,8,8>(0.f), b0=a0, a1=a0, b1=a0;
+    \\    for(uint k=0;k<128;k+=8) {
+    \\        simdgroup_half8x8 x0,x1,y,z;
+    \\        simdgroup_load(x0,&Q_s[r0][k],136);
+    \\        simdgroup_load(x1,&Q_s[r0+8][k],136);
+    \\        simdgroup_load(y,&K_s[c0][k],136,ulong2(0),true);
+    \\        simdgroup_load(z,&K_s[c0+8][k],136,ulong2(0),true);
+    \\        simdgroup_multiply_accumulate(a0,x0,y,a0);
+    \\        simdgroup_multiply_accumulate(b0,x0,z,b0);
+    \\        simdgroup_multiply_accumulate(a1,x1,y,a1);
+    \\        simdgroup_multiply_accumulate(b1,x1,z,b1);
+    \\    }
+    \\    float w0=qw_s[row0], w1=qw_s[row1];
+    \\    for(uint u=0;u<2;u++) {
+    \\        l0[u]+=w0*max(a0.thread_elements()[u],0.f);
+    \\        r0s[u]+=w0*max(b0.thread_elements()[u],0.f);
+    \\        l1[u]+=w1*max(a1.thread_elements()[u],0.f);
+    \\        r1s[u]+=w1*max(b1.thread_elements()[u],0.f);
+    \\    }
+    \\    if(h+1u<heads) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
-    \\uint t=t0+row;
+    \\uint t_a=t0+row0, t_b=t0+row1;
     \\for(uint u=0;u<2;u++) {
     \\    uint x=col+u;
-    \\    if(t<rows && s0+x<n) scores[size_t(t)*n+s0+x]=s0+x<=p0+t ? left[u]*ks_s[x] : -INFINITY;
+    \\    if(t_a<rows && s0+x<n) scores[size_t(t_a)*n+s0+x]=s0+x<=p0+t_a ? l0[u]*ks_s[x] : -INFINITY;
+    \\    if(t_b<rows && s0+x<n) scores[size_t(t_b)*n+s0+x]=s0+x<=p0+t_b ? l1[u]*ks_s[x] : -INFINITY;
     \\    x+=8;
-    \\    if(t<rows && s0+x<n) scores[size_t(t)*n+s0+x]=s0+x<=p0+t ? right[u]*ks_s[x] : -INFINITY;
+    \\    if(t_a<rows && s0+x<n) scores[size_t(t_a)*n+s0+x]=s0+x<=p0+t_a ? r0s[u]*ks_s[x] : -INFINITY;
+    \\    if(t_b<rows && s0+x<n) scores[size_t(t_b)*n+s0+x]=s0+x<=p0+t_b ? r1s[u]*ks_s[x] : -INFINITY;
     \\}
 ;
 pub const specs: []const mlp.custom.KernelSpec = &.{
@@ -365,16 +398,17 @@ pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, ro
     const weights = try view(scores.weights, @intCast(row_off), @intCast(row_off + t));
     defer api.free(weights);
     if (n > std.math.maxInt(c_int) / 32) return error.TensorShape;
-    if (t <= q_tile) return try selectTile(s, fq, cache, weights, start, p0, t, n_heads);
+    const tile = scoreQTile(n);
+    if (t <= tile) return try selectTile(s, fq, cache, weights, start, p0, t, n_heads);
 
     const allocator = std.heap.c_allocator;
-    const parts = try allocator.alloc(A, @intCast(@divTrunc(t - 1, q_tile) + 1));
+    const parts = try allocator.alloc(A, @intCast(@divTrunc(t - 1, tile) + 1));
     defer allocator.free(parts);
     var count: usize = 0;
     defer for (parts[0..count]) |part| api.free(part);
     var row: c_int = 0;
     while (row < t) {
-        const chunk = @min(q_tile, t - row);
+        const chunk = @min(tile, t - row);
         const pos = p0 + row;
         const offset = try api.newData(&pos, &.{1}, .int32);
         defer api.free(offset);
@@ -390,6 +424,17 @@ pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, ro
 }
 
 const q_tile: c_int = 512;
+const max_score_floats: usize = 8 * 1024 * 1024; // 32 MiB of f32 scores per tile
+
+/// Dynamic Q-row tile keeping transient `[tile, n] f32` scores <= 32 MiB and aligned to the MMA Q-tile.
+pub fn scoreQTile(n: c_int) c_int {
+    const width: usize = @intCast(@max(n, 1));
+    const raw: c_int = @intCast(@min(@as(usize, @intCast(q_tile)), max_score_floats / width));
+    if (raw >= 64) return raw & ~@as(c_int, 63);
+    if (raw >= 32) return 32;
+    if (raw >= 16) return 16;
+    return @max(1, raw);
+}
 
 fn scoreWidth(p0: c_int, t: c_int) c_int {
     // The short-row top-k path only writes n picks. Include masked columns for every -1.
@@ -397,19 +442,26 @@ fn scoreWidth(p0: c_int, t: c_int) c_int {
 }
 
 fn scoreGrid(t: c_int, n: c_int) [3]c_int {
-    return if (t >= 8)
+    return scoreGridFor(t, n, true);
+}
+
+fn scoreGridFor(t: c_int, n: c_int, is_nax: bool) [3]c_int {
+    if (t < 8) return .{ @divTrunc(n + 7, 8) * 32, @divTrunc(t + 3, 4), 1 };
+    return if (is_nax)
         .{ @divTrunc(n + 31, 32) * 128, @divTrunc(t + 15, 16), 1 }
     else
-        .{ @divTrunc(n + 7, 8) * 32, @divTrunc(t + 3, 4), 1 };
+        .{ @divTrunc(n + 31, 32) * 256, @divTrunc(t + 63, 64), 1 };
 }
 
 fn selectTile(s: api.Stream, fq: A, cache: A, weights: A, start: A, p0: c_int, t: c_int, n_heads: c_int) !A {
     const n = scoreWidth(p0, t);
     const mma = t >= 8;
-    var cfg: api.KernelConfig = .{ .grid = scoreGrid(t, n), .group = .{ if (mma) 128 else 32, 1, 1 } };
+    const is_nax = mma and @import("sushi_device").current().has(.matrix_g17);
+    const group_x: c_int = if (!mma) 32 else if (is_nax) 128 else 256;
+    var cfg: api.KernelConfig = .{ .grid = scoreGridFor(t, n, is_nax), .group = .{ group_x, 1, 1 } };
     const kernel = if (!mma)
         try mlp.kernel(specs[2])
-    else if (@import("sushi_device").current().has(.matrix_g17))
+    else if (is_nax)
         try mlp.kernel(specs[4])
     else
         try mlp.kernel(specs[3]);
@@ -544,8 +596,15 @@ test "mistral5 index causal tile widths and partial MMA groups" {
     try std.testing.expectEqual(topk, scoreWidth(0, 512));
     try std.testing.expectEqual(32768, scoreWidth(32256, 512));
     try std.testing.expectEqual(512, q_tile);
+    try std.testing.expectEqual(512, scoreQTile(16384));
+    try std.testing.expectEqual(256, scoreQTile(32768));
+    try std.testing.expectEqual(128, scoreQTile(65536));
+    try std.testing.expectEqual(64, scoreQTile(92000));
+    try std.testing.expectEqual(32, scoreQTile(200000));
     try std.testing.expectEqualDeep([3]c_int{ 65 * 128, 2, 1 }, scoreGrid(17, 2049));
     try std.testing.expectEqualDeep([3]c_int{ 64 * 128, 1, 1 }, scoreGrid(8, 2048));
+    try std.testing.expectEqualDeep([3]c_int{ 65 * 256, 1, 1 }, scoreGridFor(64, 2049, false));
+    try std.testing.expectEqualDeep([3]c_int{ 64 * 256, 2, 1 }, scoreGridFor(65, 2048, false));
     try std.testing.expectEqualDeep([3]c_int{ 256 * 32, 1, 1 }, scoreGrid(4, 2048));
     try std.testing.expectEqualDeep([3]c_int{ 257 * 32, 2, 1 }, scoreGrid(7, 2049));
 }

@@ -638,3 +638,33 @@ test "mistral5 Flash non-NAX bills FP32 routed hidden for lossless, PAIR1, and m
         try t.expect(stream_pair1 > resident_pair1);
     }
 }
+
+test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom through 4096 and fits 1024 under quarter-share cap" {
+    const t = std.testing;
+    const dev = @import("sushi_device");
+    const mb: u64 = 1 << 20;
+    const warm_headroom: u64 = 2229 * mb;
+
+    var raw_nano = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer raw_nano.deinit(t.allocator);
+    var pair1_nano = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer pair1_nano.deinit(t.allocator);
+    pair1_nano.pack = .{ .expert_format = .pair1 };
+
+    const no_nax = dev.forceMatrix(false);
+    defer no_nax.end();
+
+    // Non-NAX Nano-95B resident scratch scales linearly with MoE peak (dsa_peak is strictly dominated at every rung).
+    try t.expectEqual(@as(u64, 162 * mb + mb / 2), prefillScratchBytes(&raw_nano, 512));
+    try t.expectEqual(@as(u64, 325 * mb), prefillScratchBytes(&raw_nano, 1024));
+    try t.expectEqual(@as(u64, 650 * mb), prefillScratchBytes(&raw_nano, 2048));
+    try t.expectEqual(@as(u64, 1300 * mb), prefillScratchBytes(&raw_nano, 4096));
+
+    // Under legacy_mlx.prefillChunkCap (headroom / 4 when hot_cache_ask == 0), 1024 fits for both MXFP4 and PAIR1.
+    const share_cap = warm_headroom / 4;
+    try t.expect(prefillScratchBytes(&raw_nano, 1024) <= share_cap);
+    try t.expect(prefillScratchBytes(&pair1_nano, 1024) <= share_cap);
+    // Warm admission (no /4 share cap) admits up to 4096 rows inside 2229 MiB headroom.
+    try t.expect(prefillScratchBytes(&raw_nano, 4096) <= warm_headroom);
+    try t.expect(prefillScratchBytes(&pair1_nano, 4096) <= warm_headroom);
+}
