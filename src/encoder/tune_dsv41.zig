@@ -11,7 +11,8 @@ const host = @import("mlx_host");
 const Config = host.dsv41_config.Config;
 const eng = host.dsv41_engram;
 const st = @import("safetensors.zig");
-const format = @import("sushi_exl3").format;
+const exl3 = @import("sushi_exl3");
+const format = exl3.format;
 const tune = @import("tune_ops.zig");
 const tune_nax = @import("tune_nax.zig");
 const Ops = tune.Ops;
@@ -55,7 +56,7 @@ fn size(shape: []const usize) !usize {
     }
     return n;
 }
-const Shard = struct { file: std.Io.File, len: usize, tuned: bool = false };
+const Shard = struct { file: std.Io.File, len: usize, tuned: bool = false, tile_order: ?Bytes = null };
 const Tensor = struct {
     name: Bytes,
     dt: Bytes,
@@ -141,6 +142,7 @@ fn indexFiles(m: *Model, dir: std.Io.Dir, teacher: bool) !Index {
         if (std.mem.readInt(u64, view[0..8], .little) > 128 << 20) return error.InvalidIndex;
         var file = try st.parse(m.a, view);
         defer file.deinit(m.a);
+        if (file.metadata.get("tile_order")) |to| shard.tile_order = try a.dupe(u8, to);
         var ti = file.tensors.iterator();
         while (ti.next()) |entry| {
             const k = entry.key_ptr.*;
@@ -188,6 +190,7 @@ const Bank = struct {
     input: usize,
     output: usize,
     groups: usize,
+    order: format.TileOrder = .pack,
     dense: []const f32 = &.{},
     codes: ?*Tensor = null,
     full_precision: bool = false,
@@ -211,7 +214,7 @@ const Bank = struct {
             .it = b.input / 16,
             .ot = b.output / 16,
             .n = n,
-            .order = if (t.shape.len == 5) .pair_major else .pack,
+            .order = if (b.order == .pair_major) .pair_major else .pack,
             .window = b.dec.window,
             .table = b.dec.table,
         };
@@ -232,7 +235,7 @@ const Bank = struct {
             .it = b.input / 16,
             .ot = b.output / 16,
             .n = n,
-            .order = if (t.shape.len == 5) .pair_major else .pack,
+            .order = if (b.order == .pair_major) .pair_major else .pack,
             .window = b.dec.window,
             .table = b.dec.table,
         };
@@ -368,17 +371,29 @@ const Prof = struct {
     }
 };
 const PinnedMetal = struct { buf: metal.metal.Buffer, cap: usize };
+var test_metal_ws_queries: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+
+fn queryGpuWorkingSet(ctx: ?*metal.Ctx) usize {
+    if (ctx == null) return 0;
+    if (@import("builtin").is_test) _ = test_metal_ws_queries.fetchAdd(1, .monotonic);
+    return host.metal.Device.recommendedMaxWorkingSetSize();
+}
+
 const Model = struct {
     a: A,
     io: std.Io,
     arena: Arena,
     c: Config,
+    expert_tile_order: format.TileOrder = .pack,
     // Test the continuous function differentiated by straight-through rounding.
     smooth: bool = false,
     prof: Prof = .{},
     mask: types.GroupMask,
     ops: Ops,
     ctx: ?*metal.Ctx = null,
+    gpu_working_set_bytes: usize = 0,
+    nax_max_rows: usize = 8192,
+    slice_target_rows: usize = 8192,
     layer_arena: ?*metal.UnifiedArena = null,
     batch_arena: ?*metal.UnifiedArena = null,
     scratch_arena: ?*metal.UnifiedArena = null,
@@ -517,12 +532,61 @@ const Model = struct {
         if (b.dec.codebook.pair(rate) == null and b.dec.hashMask(rate) == null) return error.InvalidRate;
         const it = b.input / 16;
         const ot = b.output / 16;
-        if (std.mem.endsWith(u8, t.name, ".trellis_pm")) try t.check("U16", &.{ b.groups, ot / 2, it, 2, n }) else try t.check("U16", if (grouped) &.{ b.groups, it, ot, n } else &.{ it, ot, n });
+        switch (b.order) {
+            .pair_major => {
+                if (!std.mem.endsWith(u8, t.name, ".trellis_pm")) return error.Exl3TileOrderMismatch;
+                try t.check("U16", &.{ b.groups, ot / 2, it, 2, n });
+            },
+            .pack => {
+                if (!std.mem.endsWith(u8, t.name, ".trellis")) return error.Exl3TileOrderMismatch;
+                try t.check("U16", if (grouped) &.{ b.groups, it, ot, n } else &.{ it, ot, n });
+            },
+        }
+    }
+
+    fn validateRoutedTileOrder(m: *const Model) !void {
+        if (m.c.expert_dec == null) return;
+        const order = m.expert_tile_order;
+        const marker = ".mlp.switch_mlp.";
+        var seen_pack = false;
+        var seen_major = false;
+        var shard_holds: std.AutoHashMapUnmanaged(*const Shard, void) = .empty;
+        defer shard_holds.deinit(m.a);
+        var it = m.index.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const at = std.mem.indexOf(u8, key, marker) orelse continue;
+            const parsed = exl3.group_layout.Name.parse(key[at + marker.len ..]) catch continue;
+            if (parsed.part != 0) continue;
+            const t = entry.value_ptr.*;
+            try shard_holds.put(m.a, t.shard, {});
+            if (parsed.pair_major) seen_major = true else seen_pack = true;
+            if (seen_major and seen_pack) return error.Exl3TileOrderMixed;
+            if (parsed.tileOrder() != order) return error.Exl3TileOrderMismatch;
+            if (t.shape.len > 5) return error.Exl3GroupGeometry;
+            var shape64: [5]u64 = undefined;
+            for (t.shape, 0..) |dim, idx| shape64[idx] = dim;
+            _ = try exl3.group_layout.trellisRate(
+                order,
+                shape64[0..t.shape.len],
+                if (parsed.projection == 2) m.c.moe_inter else m.c.dim,
+                if (parsed.projection == 2) m.c.dim else m.c.moe_inter,
+            );
+        }
+        var sit = shard_holds.keyIterator();
+        while (sit.next()) |shard_ptr| {
+            try exl3.shardTileOrderAgrees(order, shard_ptr.*.tile_order);
+        }
     }
 
     fn code(m: *Model, base: Bytes) !?*Tensor {
-        for ([_][]const u8{ ".trellis_pm", ".trellis" }) |s| if (m.index.get(try fmt(m.alloc(), "{s}{s}", .{ base, s }))) |t| return t;
-        return null;
+        const pm = m.index.get(try fmt(m.alloc(), "{s}.trellis_pm", .{base}));
+        const pk = m.index.get(try fmt(m.alloc(), "{s}.trellis", .{base}));
+        if (pm != null and pk != null) return error.Exl3TileOrderMixed;
+        return switch (m.expert_tile_order) {
+            .pair_major => if (pk != null) error.Exl3TileOrderMismatch else pm,
+            .pack => if (pm != null) error.Exl3TileOrderMismatch else pk,
+        };
     }
     fn experts(m: *Model, l: usize, budget: *usize) ![]Group {
         const a = m.alloc();
@@ -543,7 +607,8 @@ const Model = struct {
                 const t = (try m.code(prefix)) orelse return error.MissingCodes;
                 if (t.shape.len < 4 or t.shape[0] == 0 or t.shape[0] > c.experts - total) return error.ShapeMismatch;
                 if (i == 0) group.n = t.shape[0];
-                var b = Bank{ .input = if (i == 2) c.moe_inter else c.dim, .output = if (i == 2) c.dim else c.moe_inter, .groups = group.n, .codes = t, .dec = dec };
+                try exl3.shardTileOrderAgrees(m.expert_tile_order, t.shard.tile_order);
+                var b = Bank{ .input = if (i == 2) c.moe_inter else c.dim, .output = if (i == 2) c.dim else c.moe_inter, .groups = group.n, .order = m.expert_tile_order, .codes = t, .dec = dec };
                 try validateCodes(b, true);
                 bytes = try std.math.add(usize, bytes, t.len);
                 inline for (.{ "suh", "svh" }, 0..) |s, j| {
@@ -738,12 +803,16 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     if (root.get("model_type")) |ty| if (ty != .string or !eq(ty.string, "deepseek_v41")) return error.InvalidConfig;
     // parseText is a fixture helper backed by std.testing.allocator.
     const c = if (@import("builtin").is_test) try host.dsv41_config.parseText(raw) else try host.dsv41_config.parse(text.object, root);
+    const expert_tile_order: format.TileOrder = if (root.contains("expert_quant"))
+        (try exl3.parseExpertQuant(root)).tile_order
+    else
+        .pack;
     for (0..c.layers) |l| {
         if (c.ratios[l] == 0) continue;
         if (c.ratios[l] != c.ratios[c.latest(l, Config.isKvSource)] or c.ratios[l] != c.ratios[c.latest(l, Config.isIndexSource)] or c.ratios[l] != c.ratios[c.latest(l, Config.isOwner)]) return error.IndexShapeMismatch;
     }
     const m = try a.create(Model);
-    m.* = .{ .a = a, .arena = Arena.init(a), .io = io, .c = c, .mode = cfg.mode, .mask = cfg.groups, .ops = undefined };
+    m.* = .{ .a = a, .arena = Arena.init(a), .io = io, .c = c, .expert_tile_order = expert_tile_order, .mode = cfg.mode, .mask = cfg.groups, .ops = undefined };
     const ma = m.alloc();
     {
         errdefer {
@@ -760,7 +829,10 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     }
     errdefer m.destroy();
     if (m.ctx) |ctx| {
-        const ws = host.metal.Device.recommendedMaxWorkingSetSize();
+        const ws = queryGpuWorkingSet(ctx);
+        m.gpu_working_set_bytes = ws;
+        m.nax_max_rows = if (ws >= 48 << 30) 24576 else 8192;
+        m.slice_target_rows = if (ws >= 48 << 30) 14000 else 8192;
         const slab_bytes: usize = if (c.dim <= 512) 4 << 20 else if (ws >= 48 << 30) 256 << 20 else 64 << 20;
         const scratch_slab: usize = if (c.dim <= 512) 4 << 20 else 32 << 20;
         const la = try ma.create(metal.UnifiedArena);
@@ -777,6 +849,7 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
         m.ops.registerArena(sa);
     }
     m.index = try indexFiles(m, dir, false);
+    try m.validateRoutedTileOrder();
     if (cfg.mode != .write) {
         var source = try std.Io.Dir.cwd().openDir(io, cfg.source_dir, .{});
         defer source.close(io);
@@ -838,8 +911,7 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
         m.token_map = try eng.loadTokenMap(ma, cfg.pack_dir, c.vocab, e.compressed_vocab);
         m.hash = try eng.Hash.init(e, m.token_map[e.pad_id]);
         try m.tables.ensureTotalCapacity(ma, e.n);
-        const ws = host.metal.Device.recommendedMaxWorkingSetSize();
-        const use_rc = c.dim > 512 and ws >= 48 << 30;
+        const use_rc = c.dim > 512 and m.gpu_working_set_bytes >= 48 << 30;
         if (use_rc) try m.row_caches.ensureTotalCapacity(ma, e.n);
         for (0..e.n) |i| {
             var tbl = try eng.openTable(a, cfg.pack_dir, e.layers[i], e.rows[i], e.head_dim);
@@ -858,7 +930,7 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     var budget: usize = if (!m.executing()) 0 else if (cfg.resident_codes_gb) |gb| blk: {
         if (!(gb >= 0 and gb < 0x1p34)) return error.InvalidBudget;
         break :blk @intFromFloat(gb * GiB);
-    } else if (m.ctx != null) host.metal.Device.recommendedMaxWorkingSetSize() -| 60 * GiB else 0;
+    } else if (m.ctx != null) m.gpu_working_set_bytes -| 60 * GiB else 0;
     const keep_len = @as(usize, c.layers) * c.experts;
     if (m.ctx != null and m.executing() and keep_len > 0) {
         const k_bytes = keep_len * @sizeOf(f32);
@@ -2056,8 +2128,8 @@ const Routed = struct {
 
         const use_nax = if (t.m.ctx) |ctx| tune_nax.available(ctx) else false;
         const layer_ref = t.m.layers[o.layer];
-        const nax_max_rows: usize = if (metal.metal.Device.recommendedMaxWorkingSetSize() >= 48 << 30) 24576 else 8192;
-        const slice_target_rows: usize = if (metal.metal.Device.recommendedMaxWorkingSetSize() >= 48 << 30) 14000 else 8192;
+        const nax_max_rows = t.m.nax_max_rows;
+        const slice_target_rows = t.m.slice_target_rows;
 
         // Ultra-fast multi-group NAX path: partitions rate groups into <= 14,000-row multi-group slices
         // (2 CBs/layer at 4096 tok, 4 CBs/layer at 8192 tok) so peak GPU scratch stays <= 1.88 GiB
@@ -2805,6 +2877,10 @@ const Tiny = struct {
     sb: pack.ShardBuilder,
     shared: bool = false,
     smaller_second: bool = false,
+    expert_tile_order: ?[]const u8 = "pair_major",
+    shard_tile_order: ?[]const u8 = "pair_major",
+    expert_pack_order: bool = false,
+    mix_expert_order: bool = false,
     entries: std.ArrayList(pack.IndexEntry) = .empty,
     rng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(42),
     fn add(t: *Tiny, name: []const u8, dt: []const u8, shape: []const usize, base: f32, spread: f32) !void {
@@ -2822,15 +2898,26 @@ const Tiny = struct {
     }
     fn bank(t: *Tiny, name: []const u8, expert: bool) !void {
         const words: usize = if (t.smaller_second and std.mem.startsWith(u8, name, "model.layers.1.")) 48 else 64;
-        try t.add(try fmt(t.a, "{s}.{s}", .{ name, if (expert) "trellis_pm" else "trellis" }), "U16", if (expert) &.{ 2, 4, 8, 2, words } else &.{ 8, 8, 64 }, 0, 0);
+        const use_pack_expert = t.expert_pack_order or (t.mix_expert_order and std.mem.eql(u8, name, "model.layers.1.mlp.switch_mlp.down_proj.g1"));
+        if (expert and !use_pack_expert) {
+            try t.add(try fmt(t.a, "{s}.trellis_pm", .{name}), "U16", &.{ 2, 4, 8, 2, words }, 0, 0);
+        } else if (expert) {
+            try t.add(try fmt(t.a, "{s}.trellis", .{name}), "U16", &.{ 2, 8, 8, words }, 0, 0);
+        } else {
+            try t.add(try fmt(t.a, "{s}.trellis", .{name}), "U16", &.{ 8, 8, 64 }, 0, 0);
+        }
         for ([_][]const u8{ "suh", "svh" }) |s| try t.add(try fmt(t.a, "{s}.{s}", .{ name, s }), "F16", if (expert) &.{ 2, 128 } else &.{128}, 0.25, 0.04);
     }
     fn write(t: *Tiny, dir: std.Io.Dir) !void {
         const a = t.a;
         const io = testing.io;
-        const quant =
+        const trunk_quant =
             \\{"format":"stq","k":4,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb"}
         ;
+        const expert_quant = if (t.expert_tile_order) |to|
+            try fmt(a, "{{\"format\":\"stq\",\"k\":4,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"{s}\"}}", .{to})
+        else
+            trunk_quant;
         const json =
             \\{"text_config":{"vocab_size":64,"hidden_size":128,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":32,
             \\"qk_rope_head_dim":16,"q_lora_rank":128,"o_lora_rank":64,"o_groups":2,"sliding_window":2,"rms_norm_eps":0.00001,
@@ -2841,7 +2928,7 @@ const Tiny = struct {
             \\"compress_ratios":[0,2],"kv_source_layer_ids":[1],"index_source_layer_ids":[1],"index_n_heads":2,"index_head_dim":32,
             \\"index_topk":2,"hc_mult":4,"hc_sinkhorn_iters":4,"hc_eps":0.000001},
         ;
-        const config = json ++ "\"expert_quant\":" ++ quant ++ ",\"trunk_quant\":" ++ quant ++ "}";
+        const config = try fmt(a, "{s}\"expert_quant\":{s},\"trunk_quant\":{s}}}", .{ json, expert_quant, trunk_quant });
         const shared_config =
             \\"compress_ratios":[1,1],"kv_source_layer_ids":[0],"index_source_layer_ids":[0,1],"candidate_source_layer_id":0,"candidate_topk_blocks":1,"candidate_block_size":2
         ;
@@ -2889,7 +2976,11 @@ const Tiny = struct {
             for (projections) |k| for (0..2) |i| try t.bank(try fmt(a, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}", .{ l, k, i }), true);
         }
         try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = try pack.buildIndex(a, t.entries.items, t.sb.size()) });
-        try t.sb.flush(io, dir, "tiny.safetensors", &.{});
+        if (t.shard_tile_order) |to| {
+            try t.sb.flush(io, dir, "tiny.safetensors", &.{.{ "tile_order", to }});
+        } else {
+            try t.sb.flush(io, dir, "tiny.safetensors", &.{});
+        }
     }
     fn count(_: *const anyopaque) usize {
         return 2;
@@ -3211,6 +3302,108 @@ test "tune_host: parallel selection across a batch boundary with partial blocks"
     };
     pool.run(2, &job, Selection.run);
     try std.testing.expectEqualSlices(i32, &.{ -1, 9, 14 }, sel[0..3]);
+}
+
+test "tune_host: DSv4.1 routed-code tile_order and shard stamp validation" {
+    const a = testing.allocator;
+
+    // 1. Valid pair_major routed pack with pack-order dense trunk opens cleanly.
+    {
+        var td = testing.tmpDir(.{});
+        defer td.cleanup();
+        {
+            var arena = Arena.init(a);
+            defer arena.deinit();
+            var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+            try t.write(td.dir);
+        }
+        var buf: [1024]u8 = undefined;
+        const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
+        const ad = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .mode = .preflight });
+        defer ad.deinit();
+        const m = model(ad.ptr);
+        try testing.expectEqual(format.TileOrder.pair_major, m.expert_tile_order);
+        try testing.expectEqual(format.TileOrder.pair_major, m.layers[0].groups[0].banks[0].order);
+        try testing.expectEqual(format.TileOrder.pack, m.layers[0].qa.order);
+    }
+
+    // 2. Reject missing/mismatched/mixed layout stamps and tensor suffixes cleanly.
+    const Fault = struct {
+        expert_tile_order: ?[]const u8 = "pair_major",
+        shard_tile_order: ?[]const u8 = "pair_major",
+        expert_pack_order: bool = false,
+        mix_expert_order: bool = false,
+        want: anyerror,
+    };
+    const cases = [_]Fault{
+        .{ .shard_tile_order = null, .want = error.Exl3ShardStampMismatch },
+        .{ .shard_tile_order = "pack", .want = error.Exl3ShardStampMismatch },
+        .{ .mix_expert_order = true, .want = error.Exl3TileOrderMixed },
+        .{ .expert_pack_order = true, .want = error.Exl3TileOrderMismatch },
+        .{ .expert_tile_order = null, .shard_tile_order = null, .want = error.Exl3TileOrderMismatch },
+        .{ .expert_tile_order = "rowmajor", .want = error.Exl3TileOrderUnsupported },
+        .{ .expert_tile_order = null, .expert_pack_order = true, .shard_tile_order = "pair_major", .want = error.Exl3ShardStampMismatch },
+    };
+    for (cases) |tc| {
+        var td = testing.tmpDir(.{});
+        defer td.cleanup();
+        {
+            var arena = Arena.init(a);
+            defer arena.deinit();
+            var t = Tiny{
+                .a = arena.allocator(),
+                .sb = pack.ShardBuilder.init(arena.allocator()),
+                .expert_tile_order = tc.expert_tile_order,
+                .shard_tile_order = tc.shard_tile_order,
+                .expert_pack_order = tc.expert_pack_order,
+                .mix_expert_order = tc.mix_expert_order,
+            };
+            try t.write(td.dir);
+        }
+        var buf: [1024]u8 = undefined;
+        const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
+        try expectError(tc.want, open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .mode = .preflight }));
+    }
+}
+
+test "tune_host: DSv4.1 force_cpu never queries Metal device" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    {
+        var arena = Arena.init(a);
+        defer arena.deinit();
+        var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+        try t.write(td.dir);
+    }
+    var buf: [1024]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
+    const before_queries = test_metal_ws_queries.load(.monotonic);
+    const ad = try open(a, testing.io, &.{
+        .pack_dir = dir,
+        .source_dir = dir,
+        .force_cpu = true,
+        .groups = try types.GroupMask.parse("ebnhgr"),
+    });
+    defer ad.deinit();
+    const m = model(ad.ptr);
+    try testing.expect(m.ctx == null);
+    try testing.expectEqual(@as(usize, 0), m.gpu_working_set_bytes);
+    try testing.expectEqual(@as(usize, 8192), m.nax_max_rows);
+    try testing.expectEqual(@as(usize, 8192), m.slice_target_rows);
+
+    const p = try ad.initParams(a);
+    defer types.freeParamBufs(a, p);
+    const g = try ad.initParams(a);
+    defer types.freeParamBufs(a, g);
+    const plan = types.PlanRef{ .ptr = &td, .loadBatch = Tiny.load, .windowCount = Tiny.count, .windowTokens = Tiny.length };
+    var batch = try Tiny.load(&td, a, &.{0});
+    defer batch.deinit(a);
+
+    _ = try ad.evalLoss(p, plan, &.{&.{0}}, 5);
+    _ = try ad.forwardLossAndGrads(p, batch.view, 3, 64, g);
+    try testing.expectEqual(@as(usize, 0), queryGpuWorkingSet(null));
+    try testing.expectEqual(before_queries, test_metal_ws_queries.load(.monotonic));
 }
 
 test "tune_gpu: DSv4.1 CPU vs GPU forward and backward parity" {
