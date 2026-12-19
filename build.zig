@@ -233,6 +233,7 @@ pub fn build(b: *std.Build) void {
     const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5, mistral5: test-mistral5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
     const qwen_preprocess_fixture = b.option([]const u8, "qwen-preprocess-fixture", "CPU reference fixture for the gated Qwen preprocessing parity test");
     const test_log = b.option([]const u8, "test-log", "Append a line per test (UTC, step, PASS/SKIP/FAIL, ms, name) and each step's DONE totals to this absolute path");
+    const test_cache = b.option(bool, "test-cache", "Reuse local .zig-cache/test-results/ stamps for unchanged unit test runs (default: true; false passes SUSHI_TEST_CACHE=0)") orelse true;
     const fixture_cut = b.option(bool, "fixture-cut", "QWEN4_TEST_MODEL names a Qwen cut or pack: the test steps that load it declare 16 GiB; a test step that sees it without this fails") orelse false;
     const test_profile = b.option(tp.TestProfile, "test-profile", "Resource-lane concurrency profile for `zig build test` (auto: 80g safe multi-agent default or off for single-step/filtered runs; 32g: 4/2; 80g: 12/6; 200g: 20/8; off: uncapped)") orelse .auto;
     const gpu_jobs = b.option(u32, "gpu-jobs", "Override max concurrent GPU/Metal test processes (0 = uncapped)");
@@ -241,10 +242,13 @@ pub fn build(b: *std.Build) void {
     const test_skip = b.option([]const []const u8, "test-skip-step", "Leave out this test run step (repeat for several): tests/gate.sh --continue reuses its tests' results") orelse &.{};
     const slot_caps = tp.resolveSlotCaps(test_profile, gpu_jobs, pso_jobs, test_filter != null or test_only.len == 1);
     const user_filter_env = tp.joinUserFilters(b, test_filter);
+    const test_fixture_digest: ?[]const u8 = if (test_cache and test_log == null) tp.computeFixtureDigest(b) else null;
     var runs: tp.TestRuns = .{
         .b = b,
         .log = test_log,
         .fixture_cut = fixture_cut,
+        .test_cache = test_cache,
+        .fixture_digest = test_fixture_digest,
         .slot_caps = slot_caps,
         .user_filter_env = user_filter_env,
         .skip = test_skip,
@@ -286,6 +290,7 @@ pub fn build(b: *std.Build) void {
         run.addArg("--env=SUSHI_TEST_STEP=" ++ encoder_host_name);
         if (user_filter_env) |uf| run.addArg(b.fmt("--env=SUSHI_TEST_FILTER={s}", .{uf}));
         if (test_log) |path| run.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+        tp.addMemoArgs(b, run, test_cache, test_fixture_digest);
         tp.addLaneArgs(b, run, .cpu, slot_caps);
         run.step.max_rss = tp.host_run_gib * tp.gib;
         test_host_step.dependOn(&run.step);
@@ -373,6 +378,7 @@ pub fn build(b: *std.Build) void {
         run_policy_host.addArg("--env=SUSHI_TEST_STEP=test-exl3-policy-host");
         if (user_filter_env) |uf| run_policy_host.addArg(b.fmt("--env=SUSHI_TEST_FILTER={s}", .{uf}));
         if (test_log) |path| run_policy_host.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+        tp.addMemoArgs(b, run_policy_host, test_cache, test_fixture_digest);
         tp.addLaneArgs(b, run_policy_host, .cpu, slot_caps);
         run_policy_host.step.max_rss = tp.host_run_gib * tp.gib;
         test_host_step.dependOn(&run_policy_host.step);
@@ -563,6 +569,7 @@ pub fn build(b: *std.Build) void {
     run_encoder_nomlx.addFileArg2(sushi_metallibs.with_tests, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
     if (user_filter_env) |uf| run_encoder_nomlx.addArg(b.fmt("--env=SUSHI_TEST_FILTER={s}", .{uf}));
     if (test_log) |path| run_encoder_nomlx.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+    tp.addMemoArgs(b, run_encoder_nomlx, test_cache, test_fixture_digest);
     tp.addLaneArgs(b, run_encoder_nomlx, .gpu, slot_caps);
     run_encoder_nomlx.step.max_rss = 7 * tp.gib;
     const test_encoder_nomlx_step = b.step("test-encoder-nomlx", "Build and run encoder tests with enable_mlx=false and zero libmlxc linkage (supports -Dtest-filter=...)");

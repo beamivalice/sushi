@@ -8,6 +8,7 @@
 const builtin = @import("builtin");
 
 const std = @import("std");
+const test_memo = @import("test_memo.zig");
 const Io = std.Io;
 const fatal = std.process.fatal;
 const testing = std.testing;
@@ -95,6 +96,7 @@ fn writeUtc(w: *std.Io.Writer, t: Io.Timestamp) !void {
 }
 
 var test_log: ?TestLog = null;
+var memo: ?test_memo.Memo = null;
 
 /// `SUSHI_TEST_SELECT`: one test-name prefix a line, `*<substr>` lines matching anywhere, and `!<prefix>` lines
 /// that drop what they match; the process runs only the tests it selects, so several run steps of one binary each
@@ -658,6 +660,9 @@ pub fn main(start: std.process.Init.Minimal) void {
         shard = init.environ.getPosix("SUSHI_TEST_SHARD");
     }
     selectTests(std.heap.page_allocator, init.environ.getPosix("SUSHI_TEST_STEP"));
+    if (!builtin.fuzz and !alone_child) {
+        memo = test_memo.Memo.init(runner_threaded_io, std.heap.page_allocator, runner_environ, alone_child);
+    }
 
     if (builtin.fuzz) {
         const cache_dir = opt_cache_dir orelse @panic("missing --cache-dir=[path] argument");
@@ -683,16 +688,48 @@ fn mainServer(init: std.process.Init.Minimal) !void {
     };
     try server.serveStringMessage(.zig_version, builtin.zig_version_string);
 
+    if (memo) |m| if (m.hit) {
+        if (init.environ.getPosix("SUSHI_TEST_CACHE_VERBOSE")) |v| {
+            if (std.mem.eql(u8, v, "1")) std.debug.print("[cached] {s}\n", .{m.step});
+        }
+        while (true) {
+            const hdr = try server.receiveMessage();
+            switch (hdr.tag) {
+                .query_test_metadata => try server.serveTestMetadata(.{
+                    .names = &.{},
+                    .expected_panic_msgs = &.{},
+                    .string_bytes = &.{0},
+                }),
+                .exit => {
+                    slots.release();
+                    return std.process.exit(0);
+                },
+                else => {
+                    std.debug.print("unsupported message: {x}\n", .{@backingInt(hdr.tag)});
+                    std.process.exit(1);
+                },
+            }
+        }
+    };
+
+    var saw_query_metadata = false;
+    var ran_tests: usize = 0;
+    var any_bad = false;
+
     while (true) {
         const hdr = try server.receiveMessage();
         switch (hdr.tag) {
             .exit => {
                 const ok = afterAll();
                 logDone();
+                if (ok and !any_bad and saw_query_metadata and ran_tests == selected_tests.len) {
+                    if (memo) |*m| m.recordPass(runner_threaded_io);
+                }
                 slots.release();
                 return std.process.exit(if (ok) 0 else 1);
             },
             .query_test_metadata => {
+                saw_query_metadata = true;
                 var sa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
                 defer if (sa.deinit() != 0) @panic("internal test runner memory leak");
                 const gpa = sa.allocator();
@@ -773,6 +810,8 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 }
                 if (!logTest(test_fn.name, TestLog.status(status == .pass, status == .skip, leak_count != 0, log_err_count != 0)))
                     status = .fail;
+                ran_tests += 1;
+                if (status == .fail or leak_count != 0 or log_err_count != 0) any_bad = true;
                 try server.serveTestResults(.{
                     .index = index,
                     .flags = .{
@@ -877,6 +916,10 @@ fn mainServer(init: std.process.Init.Minimal) !void {
 fn mainTerminal(init: std.process.Init.Minimal) void {
     @disableInstrumentation();
     if (builtin.fuzz) @panic("fuzz test requires server");
+    if (memo) |m| if (m.hit) {
+        std.debug.print("[cached] {s}\n", .{m.step});
+        std.process.exit(0);
+    };
 
     var ok_count: usize = 0;
     var skip_count: usize = 0;
@@ -1006,6 +1049,7 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
     if (leaks != 0 or log_err_count != 0 or fail_count != 0) {
         std.process.exit(1);
     }
+    if (memo) |*m| m.recordPass(runner_threaded_io);
 }
 
 pub fn log(
