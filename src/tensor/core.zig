@@ -1698,24 +1698,39 @@ pub fn pass() Error!metal.Pass {
 pub fn bind(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
-    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bind(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+    if (flags.dry_on) return;
+    const tail_range = if (t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bind(p, t, index, false, flags.kernel_prof_on, tail_range);
 }
 
 /// `bind` for bytes the dispatch being encoded writes.
 pub fn bindOut(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
-    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bindOut(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+    if (flags.dry_on) {
+        t.store.wrote_gen = recording.gen;
+        if (t.store.origin != .dry and (s.boxes.counters == null or t.store != s.boxes.counters.?.store)) {
+            t.store.dry_written = true;
+        }
+        return;
+    }
+    const tail_range = if (t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOut(p, t, index, false, flags.kernel_prof_on, tail_range);
 }
 
 /// `bindOut` for a write that misses every element the dispatches before it write to `t`.
 pub fn bindOutDisjoint(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
-    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bindOutDisjoint(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+    if (flags.dry_on) {
+        t.store.wrote_gen = recording.gen;
+        if (t.store.origin != .dry and (s.boxes.counters == null or t.store != s.boxes.counters.?.store)) {
+            t.store.dry_written = true;
+        }
+        return;
+    }
+    const tail_range = if (t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOutDisjoint(p, t, index, false, flags.kernel_prof_on, tail_range);
 }
 
 inline fn beforeDispatch() void {
@@ -1728,8 +1743,11 @@ inline fn beforeDispatch() void {
 pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
+    if (flags.dry_on) {
+        dry_rec.clear();
+        return;
+    }
     beforeDispatch();
-    if (flags.dry_on) return;
     p.dispatch(grid, group);
     if (flags.doubling_on) {
         @branchHint(.unlikely);
@@ -1745,8 +1763,11 @@ pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
 pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
+    if (flags.dry_on) {
+        dry_rec.clear();
+        return;
+    }
     beforeDispatch();
-    if (flags.dry_on) return;
     p.dispatchGroups(grid, group);
     if (flags.doubling_on) {
         @branchHint(.unlikely);

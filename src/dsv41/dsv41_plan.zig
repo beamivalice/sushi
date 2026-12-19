@@ -1453,6 +1453,9 @@ const AffineAsk = struct {
 
 fn recordSweepAt(m: *Model, p: *const Plans, rows: usize, start: usize, ced_skip: bool, stats: *SweepStats) !Passes {
     stats.dry_probes += 1;
+    const prev_skip = dsv41_model.dry_skip_greedy_choose;
+    dsv41_model.dry_skip_greedy_choose = true;
+    defer dsv41_model.dry_skip_greedy_choose = prev_skip;
     return recordPassesCached(m, p.gpa, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .ced_skip = ced_skip, .route_spec = false }, p.reach, .zeros, .zeros, narrow_cache_tls);
 }
 
@@ -1697,6 +1700,12 @@ fn sweepRange(
 
     const lo_tok = lo_k *| rows;
     const hi_tok = hi_k *| rows +| rows;
+    const hoist_nc = dsv41_kernels.hoistFp4MaxNc();
+    if (hoist_nc > 0) {
+        for (specs) |sp| {
+            try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, hoist_nc);
+        }
+    }
     for (specs) |sp| {
         try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, 1);
         if (m.cfg.index_topk > 0) try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, m.cfg.index_topk);
@@ -1852,6 +1861,15 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
     // Steady-state streaming threshold and 2-tile periodic window (`2 * T * all_r_lcm` advances every ratio's full
     // tile count by an even integer while preserving `nb % T` and `p0 % r`).
     var steady_floor: usize = m.cfg.window;
+    const hoist_nc = dsv41_kernels.hoistFp4MaxNc();
+    if (hoist_nc > 0) {
+        for (0..end_layer) |li| {
+            const r: usize = m.cfg.ratios[li];
+            if (r > 0 and m.cfg.isKvSource(li)) {
+                steady_floor = @max(steady_floor, hoist_nc *| r +| rows);
+            }
+        }
+    }
     if (n_specs > 0) {
         steady_floor = @max(steady_floor, @as(usize, m.cfg.index_topk) *| idx_r_max);
         if (r_cs > 0 and bs > 0 and kb > 0) steady_floor = @max(steady_floor, 2 *| kb *| bs *| r_cs);
