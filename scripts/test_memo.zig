@@ -244,7 +244,8 @@ fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
 
 /// Live runtime SHA-256 over `tests/fixtures/**`, `src/encoder/calib/**`, and `src/**/fixtures/**`.
 /// Mirrors `tests/lib/test_keys.py`'s `is_runtime_fixture`. Fails closed (returns `null`) on any
-/// symlink or unexpected entry kind or I/O error inside those trees.
+/// symlink (including root or intermediate parent dirs, valid or dangling), unexpected entry kind,
+/// or I/O error inside those trees.
 pub fn hashFixtures(io: Io, gpa: Allocator, root: Io.Dir) ?[digest_len]u8 {
     var rel_paths: std.ArrayList([]const u8) = .empty;
     defer {
@@ -252,9 +253,15 @@ pub fn hashFixtures(io: Io, gpa: Allocator, root: Io.Dir) ?[digest_len]u8 {
         rel_paths.deinit(gpa);
     }
 
-    collectFixtureFiles(io, gpa, root, "tests/fixtures", &rel_paths) catch return null;
-    collectFixtureFiles(io, gpa, root, "src/encoder/calib", &rel_paths) catch return null;
-    collectSrcFixtureDirs(io, gpa, root, "src", &rel_paths) catch return null;
+    if (ensureDirNotSymlinkOrAbsent(io, root, "tests/fixtures") catch return null) {
+        collectFixtureFiles(io, gpa, root, "tests/fixtures", &rel_paths) catch return null;
+    }
+    if (ensureDirNotSymlinkOrAbsent(io, root, "src/encoder/calib") catch return null) {
+        collectFixtureFiles(io, gpa, root, "src/encoder/calib", &rel_paths) catch return null;
+    }
+    if (ensureDirNotSymlinkOrAbsent(io, root, "src") catch return null) {
+        collectSrcFixtureDirs(io, gpa, root, "src", &rel_paths) catch return null;
+    }
 
     std.mem.sort([]const u8, rel_paths.items, {}, strLessThan);
 
@@ -287,8 +294,26 @@ pub fn hashFixtures(io: Io, gpa: Allocator, root: Io.Dir) ?[digest_len]u8 {
     return out;
 }
 
+/// Checks every path prefix of `rel_dir` without following symlinks.
+/// Returns `false` only when absent (no symlink component), `true` when all components are real
+/// directories, and errors (fail closed) on any symlink (valid or dangling), non-dir, or I/O error.
+fn ensureDirNotSymlinkOrAbsent(io: Io, root: Io.Dir, rel_dir: []const u8) !bool {
+    var start: usize = 0;
+    while (start < rel_dir.len) {
+        const slash = std.mem.indexOfScalarPos(u8, rel_dir, start, '/') orelse rel_dir.len;
+        const prefix = rel_dir[0..slash];
+        const st = root.statFile(io, prefix, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        if (st.kind != .directory) return error.UnsupportedFixtureEntry;
+        start = slash + 1;
+    }
+    return true;
+}
+
 fn collectSrcFixtureDirs(io: Io, gpa: Allocator, root: Io.Dir, rel_dir: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var dir = root.openDir(io, rel_dir, .{ .iterate = true }) catch |err| switch (err) {
+    var dir = root.openDir(io, rel_dir, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -312,7 +337,7 @@ fn collectSrcFixtureDirs(io: Io, gpa: Allocator, root: Io.Dir, rel_dir: []const 
 }
 
 fn collectFixtureFiles(io: Io, gpa: Allocator, root: Io.Dir, rel_dir: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var dir = root.openDir(io, rel_dir, .{ .iterate = true }) catch |err| switch (err) {
+    var dir = root.openDir(io, rel_dir, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -334,21 +359,38 @@ fn collectFixtureFiles(io: Io, gpa: Allocator, root: Io.Dir, rel_dir: []const u8
     }
 }
 
-/// Fast metadata fingerprint of `$HOME/.sushi/models` (pack directory names and direct child
-/// entry names/kinds/sizes/mtimes) so installing or modifying a pack invalidates non-skipped tests.
-/// Returns `null` when absent; returns an error (fail-closed bypass) on unexpected I/O errors.
+/// Depth cap for recursive `$HOME/.sushi/models` metadata hashing (covers nested packs and
+/// `.dl/.cache` subdirs up to depth 7 while still catching symlink cycles fail-closed).
+pub const max_models_depth: usize = 8;
+
+/// Fast recursive metadata fingerprint of `$HOME/.sushi/models` (sorted `rel_path`, entry kind,
+/// effective kind, and file `size`/`mtime`, following symlinks up to `max_models_depth`).
+/// Returns `null` when absent; returns an error (fail-closed bypass) on broken symlinks, cycles,
+/// depth > `max_models_depth`, or unexpected I/O errors.
 pub fn hashModelsDirState(io: Io, gpa: Allocator, home: ?[]const u8) !?[digest_len]u8 {
     const hdir = home orelse return null;
     if (hdir.len == 0 or !std.fs.path.isAbsolute(hdir)) return null;
     const models_path = try std.fmt.allocPrint(gpa, "{s}/.sushi/models", .{hdir});
     defer gpa.free(models_path);
 
-    var dir = Io.Dir.openDirAbsolute(io, models_path, .{ .iterate = true }) catch |err| switch (err) {
+    var dir = Io.Dir.openDirAbsolute(io, models_path, .{ .iterate = true, .follow_symlinks = true }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer dir.close(io);
+    return try hashModelsDir(io, gpa, dir);
+}
 
+pub fn hashModelsDir(io: Io, gpa: Allocator, root: Io.Dir) ![digest_len]u8 {
+    var h = Sha256.init(.{});
+    h.update("sushi-models-dir-v2\n");
+    try hashModelsTree(io, gpa, &h, root, "", 0);
+    var out: [digest_len]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn hashModelsTree(io: Io, gpa: Allocator, h: *Sha256, dir: Io.Dir, rel_prefix: []const u8, depth: usize) !void {
     const DirEntry = struct {
         name: []const u8,
         kind: Io.File.Kind,
@@ -372,43 +414,39 @@ pub fn hashModelsDirState(io: Io, gpa: Allocator, home: ?[]const u8) !?[digest_l
     }
     std.mem.sort(DirEntry, entries.items, {}, DirEntry.lessThan);
 
-    var h = Sha256.init(.{});
-    h.update("sushi-models-dir-v1\n");
     for (entries.items) |entry| {
-        updateLenPrefixed(&h, 'N', entry.name);
-        h.update(&.{@backingInt(entry.kind)});
-        if (entry.kind == .directory) {
-            var sub = try dir.openDir(io, entry.name, .{ .iterate = true });
-            defer sub.close(io);
-            var sub_entries: std.ArrayList(DirEntry) = .empty;
-            defer {
-                for (sub_entries.items) |se| gpa.free(se.name);
-                sub_entries.deinit(gpa);
-            }
-            var sit = sub.iterate();
-            while (try sit.next(io)) |se| {
-                try sub_entries.append(gpa, .{
-                    .name = try gpa.dupe(u8, se.name),
-                    .kind = se.kind,
-                });
-            }
-            std.mem.sort(DirEntry, sub_entries.items, {}, DirEntry.lessThan);
-            for (sub_entries.items) |se| {
-                updateLenPrefixed(&h, 'C', se.name);
-                h.update(&.{@backingInt(se.kind)});
-                if (se.kind == .file) {
-                    const st = try sub.statFile(io, se.name, .{});
-                    var meta_buf: [24]u8 = undefined;
-                    std.mem.writeInt(u64, meta_buf[0..8], st.size, .little);
-                    std.mem.writeInt(i128, meta_buf[8..24], st.mtime.nanoseconds, .little);
-                    h.update(&meta_buf);
-                }
-            }
+        const rel_path = if (rel_prefix.len == 0)
+            try gpa.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(gpa, "{s}/{s}", .{ rel_prefix, entry.name });
+        defer gpa.free(rel_path);
+
+        const st = if (entry.kind == .sym_link or entry.kind == .file)
+            try dir.statFile(io, entry.name, .{ .follow_symlinks = true })
+        else
+            null;
+        const effective_kind = if (st) |s| s.kind else entry.kind;
+
+        updateLenPrefixed(h, 'E', rel_path);
+        h.update(&.{ @backingInt(entry.kind), @backingInt(effective_kind) });
+
+        switch (effective_kind) {
+            .file => {
+                const file_st = st orelse try dir.statFile(io, entry.name, .{ .follow_symlinks = true });
+                var meta_buf: [24]u8 = undefined;
+                std.mem.writeInt(u64, meta_buf[0..8], file_st.size, .little);
+                std.mem.writeInt(i128, meta_buf[8..24], file_st.mtime.nanoseconds, .little);
+                h.update(&meta_buf);
+            },
+            .directory => {
+                if (depth >= max_models_depth) return error.ModelsDirTooDeep;
+                var sub = try dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = true });
+                defer sub.close(io);
+                try hashModelsTree(io, gpa, h, sub, rel_path, depth + 1);
+            },
+            else => {},
         }
     }
-    var out: [digest_len]u8 = undefined;
-    h.final(&out);
-    return out;
 }
 
 fn hashFile(io: Io, path: []const u8) ![digest_len]u8 {
@@ -726,6 +764,70 @@ test "hashFixtures tracks live edits and fails closed on symlinks" {
 
     try tmp.dir.symLink(io, "a.bin", "tests/fixtures/link.bin", .{});
     try std.testing.expectEqual(@as(?[digest_len]u8, null), hashFixtures(io, gpa, tmp.dir));
+}
+
+test "hashFixtures fails closed on symlinked fixture root (valid and dangling)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // Valid symlinked root directory.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "real_fixtures");
+        try tmp.dir.createDirPath(io, "tests");
+        try tmp.dir.writeFile(io, .{ .sub_path = "real_fixtures/a.bin", .data = "v1" });
+        try tmp.dir.symLink(io, "../real_fixtures", "tests/fixtures", .{ .is_directory = true });
+        try std.testing.expectEqual(@as(?[digest_len]u8, null), hashFixtures(io, gpa, tmp.dir));
+    }
+
+    // Dangling symlinked root directory.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "tests");
+        try tmp.dir.symLink(io, "does_not_exist", "tests/fixtures", .{ .is_directory = true });
+        try std.testing.expectEqual(@as(?[digest_len]u8, null), hashFixtures(io, gpa, tmp.dir));
+    }
+}
+
+test "hashModelsDir tracks nested packs and symlinks and fails closed on broken links or depth overflow" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "models/Qwen/Qwen3.8-Flash-Next");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/Qwen/Qwen3.8-Flash-Next/config.json", .data = "{}" });
+
+    var models_dir = try tmp.dir.openDir(io, "models", .{ .iterate = true });
+    defer models_dir.close(io);
+    const d1 = try hashModelsDir(io, gpa, models_dir);
+
+    // Editing a nested depth-3 file invalidates the digest.
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/Qwen/Qwen3.8-Flash-Next/config.json", .data = "{\"a\":1}" });
+    const d2 = try hashModelsDir(io, gpa, models_dir);
+    try std.testing.expect(!std.mem.eql(u8, &d1, &d2));
+
+    // Symlinked pack directory is followed and its target file edit invalidates the digest.
+    try tmp.dir.createDirPath(io, "external_pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "external_pack/config.json", .data = "v1" });
+    try tmp.dir.symLink(io, "../external_pack", "models/LinkedPack", .{ .is_directory = true });
+    const d3 = try hashModelsDir(io, gpa, models_dir);
+    try std.testing.expect(!std.mem.eql(u8, &d2, &d3));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "external_pack/config.json", .data = "v22" });
+    const d4 = try hashModelsDir(io, gpa, models_dir);
+    try std.testing.expect(!std.mem.eql(u8, &d3, &d4));
+
+    // Broken symlink fails closed.
+    try tmp.dir.symLink(io, "../missing_pack", "models/BrokenPack", .{ .is_directory = true });
+    try std.testing.expectError(error.FileNotFound, hashModelsDir(io, gpa, models_dir));
+    try tmp.dir.deleteFile(io, "models/BrokenPack");
+
+    // Depth beyond max_models_depth fails closed (also catches symlink cycles).
+    try tmp.dir.createDirPath(io, "models/d1/d2/d3/d4/d5/d6/d7/d8/d9");
+    try std.testing.expectError(error.ModelsDirTooDeep, hashModelsDir(io, gpa, models_dir));
 }
 
 test "isRelevantEnvName filters volatile runner controls and keeps test-behavior vars" {
