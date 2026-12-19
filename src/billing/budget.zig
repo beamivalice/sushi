@@ -644,6 +644,16 @@ fn ramDefaultResidentFits(
     return true;
 }
 
+/// Dynamic GPU headroom preserved beside a shrunk resident-priority auto KV slab pool
+/// so big-context DSA index keys and `[chunk, visible]` score buffers never crowd the wired ceiling.
+pub const resident_kv_slab_headroom_reserve_bytes: u64 = 384 << 20;
+
+fn cappedResidentKvSlab(fit_slab: u64, min_slab: u64, page_bytes: u64) u64 {
+    const raw = @max(min_slab, @min(fit_slab / 2, fit_slab -| resident_kv_slab_headroom_reserve_bytes));
+    const aligned = raw -| (raw % page_bytes);
+    return @max(min_slab, @min(aligned, fit_slab));
+}
+
 /// Pure RAM-default solver with resident-expert priority over auto KV-offload slab sizing:
 /// evaluates `ramDefaultBudgetForPlan` (or `ramDefaultAtLoadForPlan` when `readings != null`) on
 /// `config`. If `tier.wantsResident()` stepped down from resident experts while
@@ -686,6 +696,16 @@ pub fn resolveRamDefaultWithKvOffload(
             best.kv_offload_slab_bytes = mid * floor.page_bytes;
         } else {
             hi = mid;
+        }
+    }
+    const target_slab = cappedResidentKvSlab(lo * floor.page_bytes, floor.min_bytes, floor.page_bytes);
+    if (target_slab < lo * floor.page_bytes) {
+        probe_cfg.kv_offload_slab_bytes = target_slab;
+        const capped = evalRamDefaultForConfig(&probe_cfg, geom, tier, load_vision, assistant_bytes, limits, readings);
+        if (ramDefaultResidentFits(capped, &probe_cfg, geom, load_vision, assistant_bytes, limits, readings)) {
+            var out = capped;
+            out.kv_offload_slab_bytes = target_slab;
+            return out;
         }
     }
     return best;
@@ -1074,6 +1094,13 @@ fn fitResidentKvSlabForBudget(
             }
         }
         hi = mid;
+    }
+    const target_slab = cappedResidentKvSlab(lo * floor.page_bytes, floor.min_bytes, floor.page_bytes);
+    if (target_slab < lo * floor.page_bytes) {
+        probe.streamed.kv_offload_slab_bytes = target_slab;
+        if (evaluateWeightsBudget(&probe, w_resident, vision, beside_drafter, mtp_on)) |ev| {
+            if (ev.breakdown.total_need_bytes <= total_budget_bytes) return ev;
+        }
     }
     return best;
 }

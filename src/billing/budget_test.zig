@@ -2101,7 +2101,7 @@ test "resident-expert priority shrinks auto kv_offload_slab_bytes before spillin
     const w_res = pack_full.split.trunk +| pack_full.split.mtp +| all_experts;
     const ev_min = budget_mod.evaluateWeightsBudget(&pack_min, w_res, false, 0, true).?;
     const ev_full = budget_mod.evaluateWeightsBudget(&pack_full, w_res, false, 0, true).?;
-    const tight_budget = ev_min.breakdown.total_need_bytes + 128 * MiB;
+    const tight_budget = ev_min.breakdown.total_need_bytes + 500 * MiB;
     try testing.expect(tight_budget < ev_full.breakdown.total_need_bytes);
 
     // Pinned override does NOT shrink -> spills experts to SSD streaming.
@@ -2112,7 +2112,7 @@ test "resident-expert priority shrinks auto kv_offload_slab_bytes before spillin
     try testing.expect(!ev_pinned.breakdown.resident);
     try testing.expect(ev_pinned.breakdown.slots_per_layer < 512);
 
-    // Auto shrinks slab pool to fit inside `tight_budget` while keeping all 512/512 experts resident.
+    // Auto shrinks slab pool while keeping all 512/512 experts resident AND reserving >= 384 MiB dynamic headroom.
     const ev_auto = (try solveMemoryBudgetForPack(&pack_full, tight_budget, false, 0, true)).fits;
     try testing.expect(ev_auto.breakdown.resident);
     try testing.expect(ev_auto.config.expert_resident);
@@ -2120,5 +2120,5 @@ test "resident-expert priority shrinks auto kv_offload_slab_bytes before spillin
     try testing.expect(ev_auto.config.kv_offload_slab_bytes >= floor.min_bytes);
     try testing.expect(ev_auto.config.kv_offload_slab_bytes < planned_slab);
     try testing.expectEqual(@as(u64, 0), ev_auto.config.kv_offload_slab_bytes % floor.page_bytes);
-    try testing.expect(ev_auto.breakdown.total_need_bytes <= tight_budget);
+    try testing.expect(ev_auto.breakdown.total_need_bytes + budget_mod.resident_kv_slab_headroom_reserve_bytes <= tight_budget);
 }

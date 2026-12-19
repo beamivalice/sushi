@@ -1231,8 +1231,9 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
     const ev_at_min = budget_mod.evaluateWeightsBudget(&pack_min, res_w, false, 0, true).?;
     const ev_at_full = budget_mod.evaluateWeightsBudget(&pack_full, res_w, false, 0, true).?;
     try testing.expect(ev_at_full.breakdown.total_need_bytes > ev_at_min.breakdown.total_need_bytes);
-    // Midpoint budget (~200 MiB above min-slab need, ~300+ MiB below full-slab need):
-    const tight_budget = ev_at_min.breakdown.total_need_bytes + 200 * MiB;
+    // Real M1 Max 32 GB cliff: ceiling gives ~500 MiB above `min_slab` (so `fit_slab` ~ 564 MiB < `planned_slab` 1024 MiB).
+    const headroom_above_min: u64 = 500 * MiB;
+    const tight_budget = ev_at_min.breakdown.total_need_bytes + headroom_above_min;
     try testing.expect(tight_budget < ev_at_full.breakdown.total_need_bytes);
 
     // 1. Control (pinned override at `planned_slab`): must NOT shrink, so experts spill to SSD streaming (< 512).
@@ -1243,7 +1244,8 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
     try testing.expect(!solved_pinned.breakdown.resident);
     try testing.expect(solved_pinned.breakdown.slots_per_layer < experts);
 
-    // 2. Auto (`!kv_offload_slab_pinned`): `solveMemoryBudgetForPack` shrinks slab pool cleanly so ALL 512/512 stay resident!
+    // 2. Auto (`!kv_offload_slab_pinned`): `solveMemoryBudgetForPack` shrinks slab pool cleanly so ALL 512/512 stay
+    //    resident AND leaves >= 384 MiB of dynamic GPU headroom for big-context DSA index keys + score buffers!
     const solved_auto = (try budget_mod.solveMemoryBudgetForPack(&pack_full, tight_budget, false, 0, true)).fits;
     try testing.expect(solved_auto.breakdown.resident);
     try testing.expect(solved_auto.config.expert_resident);
@@ -1251,10 +1253,10 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
     try testing.expect(solved_auto.config.kv_offload_slab_bytes >= floor.min_bytes);
     try testing.expect(solved_auto.config.kv_offload_slab_bytes < planned_slab);
     try testing.expectEqual(@as(u64, 0), solved_auto.config.kv_offload_slab_bytes % floor.page_bytes);
-    try testing.expect(solved_auto.breakdown.total_need_bytes <= tight_budget);
+    try testing.expect(solved_auto.breakdown.total_need_bytes + budget_mod.resident_kv_slab_headroom_reserve_bytes <= tight_budget);
 
     // 3. RAM-default path (`resolveRamDefaultWithKvOffload` on `.gb32` with live `FitReadings`):
-    //    compute the exact live resident need at `min_slab` vs `planned_slab` (including `fit_need` & `loadRequirementBytes`).
+    //    reproduce the exact M1 Max 32 GB ~500 MiB-above-min ceiling and verify >= 384 MiB headroom reserve!
     const bills_mlx = @import("../billing/legacy_mlx.zig");
     const unbounded: u64 = 1 << 50;
     const p_full = try budget_mod.planFromGeometry(&geom, &cfg, unbounded, false, 0, false);
@@ -1280,8 +1282,8 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
             bills_mlx.loadRequirementBytes(&probe_full_cfg, res_weights, false, 0),
         ),
     );
-    try testing.expect(full_live_need > min_live_need + 256 * MiB);
-    const hard_cap = min_live_need + 200 * MiB;
+    try testing.expect(full_live_need > min_live_need + headroom_above_min);
+    const hard_cap = min_live_need + headroom_above_min;
     try testing.expect(hard_cap < full_live_need);
     const limits_32g: bills_machine.BudgetLimits = .{
         .wired_limit = 29_000 * MiB,
@@ -1304,7 +1306,8 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
         .free_known = true,
     };
 
-    // Pinned override steps down out of resident mode; auto shrinks slab pool and stays 512/512 resident!
+    // Pinned override steps down out of resident mode; auto shrinks slab pool to ~180 MiB (leaving >= 384 MiB
+    // dynamic headroom!) and stays 512/512 resident!
     const ram_pinned = budget_mod.resolveRamDefaultWithKvOffload(&cfg_pinned, &geom, .gb32, false, 0, limits_32g, readings_32g);
     try testing.expect(!ram_pinned.resident);
     const ram_auto = budget_mod.resolveRamDefaultWithKvOffload(&cfg, &geom, .gb32, false, 0, limits_32g, readings_32g);
@@ -1314,6 +1317,8 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
     try testing.expect(shrunk_ram >= floor.min_bytes);
     try testing.expect(shrunk_ram < planned_slab);
     try testing.expectEqual(@as(u64, 0), shrunk_ram % floor.page_bytes);
+    // Remaining headroom above `min_live_need + (shrunk_ram - floor.min_bytes)` must be >= 384 MiB!
+    try testing.expect(hard_cap -| (min_live_need +| (shrunk_ram -| floor.min_bytes)) >= budget_mod.resident_kv_slab_headroom_reserve_bytes);
 
     // 4. Budget too small even at `min_slab` (22 GiB): falls back cleanly to streamed experts without violating min_slab.
     const tiny_solved = (try budget_mod.solveMemoryBudgetForPack(&pack_full, 22 * GiB, false, 0, true)).fits;
