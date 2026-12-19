@@ -881,117 +881,10 @@ pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8, kn
     return planned.items;
 }
 
-/// Pass local step-memoization flags to a test runner step without touching `test-plan.json`.
-pub fn addMemoArgs(b: *std.Build, run: *std.Build.Step.Run, test_cache: bool, fixture_digest: ?[]const u8) void {
-    if (!test_cache) {
-        run.addArg("--env=SUSHI_TEST_CACHE=0");
-    } else if (fixture_digest) |fd| {
-        run.addArg(b.fmt("--env=SUSHI_TEST_FIXTURE_DIGEST={s}", .{fd}));
-    }
-}
-
-/// SHA-256 over runtime fixture files (`tests/fixtures/**`, `src/**/fixtures/**`, `src/encoder/calib/**`).
-/// Mirrors `tests/lib/test_keys.py`'s `is_runtime_fixture`. Returns `null` on I/O error so caching fails closed.
-pub fn computeFixtureDigest(b: *std.Build) ?[]const u8 {
-    const io = b.graph.io;
-    const root = deps.buildRootHandle(b);
-    var rel_paths: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (rel_paths.items) |p| b.allocator.free(p);
-        rel_paths.deinit(b.allocator);
-    }
-
-    collectFixtureFiles(io, b.allocator, root, "tests/fixtures", &rel_paths) catch return null;
-    collectFixtureFiles(io, b.allocator, root, "src/encoder/calib", &rel_paths) catch return null;
-    collectSrcFixtureDirs(io, b.allocator, root, "src", &rel_paths) catch return null;
-
-    std.mem.sort([]const u8, rel_paths.items, {}, struct {
-        fn lt(_: void, a: []const u8, c: []const u8) bool {
-            return std.mem.order(u8, a, c) == .lt;
-        }
-    }.lt);
-
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("sushi-test-fixtures-v1\n");
-    var buf: [64 * 1024]u8 = undefined;
-    for (rel_paths.items) |rel| {
-        const file = root.openFile(io, rel, .{}) catch return null;
-        defer file.close(io);
-        h.update(rel);
-        h.update(&.{0});
-        var reader = file.reader(io, &buf);
-        var total: u64 = 0;
-        while (true) {
-            reader.interface.fillMore() catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.ReadFailed => return null,
-            };
-            const chunk = reader.interface.buffered();
-            h.update(chunk);
-            total += chunk.len;
-            reader.interface.tossBuffered();
-        }
-        var len_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &len_buf, total, .little);
-        h.update(&len_buf);
-    }
-    var sum: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    h.final(&sum);
-    const hex = std.fmt.bytesToHex(sum, .lower);
-    return b.allocator.dupe(u8, &hex) catch @panic("OOM");
-}
-
-fn collectSrcFixtureDirs(io: std.Io, gpa: std.mem.Allocator, root: std.Io.Dir, rel_dir: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var dir = root.openDir(io, rel_dir, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return,
-        else => return err,
-    };
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .directory and entry.kind != .sym_link) continue;
-        const child_rel = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ rel_dir, entry.name });
-        defer gpa.free(child_rel);
-        if (std.mem.eql(u8, entry.name, "fixtures")) {
-            try collectFixtureFiles(io, gpa, root, child_rel, out);
-        } else if (entry.kind == .directory) {
-            try collectSrcFixtureDirs(io, gpa, root, child_rel, out);
-        }
-    }
-}
-
-fn collectFixtureFiles(io: std.Io, gpa: std.mem.Allocator, root: std.Io.Dir, rel_dir: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var dir = root.openDir(io, rel_dir, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return,
-        else => return err,
-    };
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        const child_rel = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ rel_dir, entry.name });
-        switch (entry.kind) {
-            .directory => {
-                defer gpa.free(child_rel);
-                try collectFixtureFiles(io, gpa, root, child_rel, out);
-            },
-            .file => try out.append(gpa, child_rel),
-            .sym_link => {
-                if (root.statFile(io, child_rel, .{})) |st| {
-                    if (st.kind == .directory) {
-                        defer gpa.free(child_rel);
-                        try collectFixtureFiles(io, gpa, root, child_rel, out);
-                    } else if (st.kind == .file) {
-                        try out.append(gpa, child_rel);
-                    } else {
-                        gpa.free(child_rel);
-                    }
-                } else |_| {
-                    gpa.free(child_rel);
-                }
-            },
-            else => gpa.free(child_rel),
-        }
-    }
+/// Pass local step-memoization opt-out flag directly to `scripts/test_runner.zig` without
+/// touching `test-plan.json` or colliding with an inherited `SUSHI_TEST_CACHE=1`.
+pub fn addMemoArgs(run: *std.Build.Step.Run, test_cache: bool) void {
+    if (!test_cache) run.addArg("--no-test-cache");
 }
 
 /// The test run steps, each a process of one test binary, and their plan (`zig-out/test-plan.json`).
@@ -1000,7 +893,6 @@ pub const TestRuns = struct {
     log: ?[]const u8,
     fixture_cut: bool,
     test_cache: bool = true,
-    fixture_digest: ?[]const u8 = null,
     slot_caps: SlotCaps = .{},
     user_filter_env: ?[]const u8 = null,
     skip: []const []const u8,
@@ -1071,7 +963,7 @@ pub const TestRuns = struct {
         for (all.items) |kv| run.addArg(b.fmt("--env={s}={s}", .{ kv[0], kv[1] }));
         if (self.user_filter_env) |uf| run.addArg(b.fmt("--env=SUSHI_TEST_FILTER={s}", .{uf}));
         if (self.log) |path| run.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
-        addMemoArgs(b, run, self.test_cache, self.fixture_digest);
+        addMemoArgs(run, self.test_cache);
         addLaneArgs(b, run, lane, self.slot_caps);
         run.step.max_rss = (if (self.fixture_cut and holds_cut) cut_run_gib else run_gib) * gib;
         return run;
