@@ -777,7 +777,8 @@ test "mistral5 PAIR1 draft head codec selection" {
     const draft = @import("mistral5_shortlist.zig");
     try testing.expect(draft.supportsCoarse(.fast6_g1, 131072, 5632));
     try testing.expect(draft.supportsCoarse(.fast8, 4096, 128));
-    try testing.expect(!draft.supportsCoarse(.bf16, 4096, 128));
+    try testing.expectEqual(draft.bf16Coarse(), draft.supportsCoarse(.bf16, 4096, 128));
+    try testing.expect(!draft.supportsCoarse(.mxfp8, 4096, 128));
     try testing.expect(!draft.supportsCoarse(.fast6_g1, 512, 128));
     try testing.expect(!draft.supportsCoarse(.fast6_g1, 4096, 129));
 }

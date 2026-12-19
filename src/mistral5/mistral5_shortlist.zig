@@ -201,6 +201,58 @@ const build_g1: mlp.custom.KernelSpec = .{
     ,
 };
 
+/// GPUs without NAX keep a BF16 head: its sign bits come from H128-rotated rows, matching the rotated query.
+const build_bf16: mlp.custom.KernelSpec = .{
+    .name = "sushi_m5_build_coarse2_bf16",
+    .inputs = &.{input("w", .bfloat16)},
+    .outputs = scalar[0].outputs,
+    .params = &.{},
+    .header = mlp.rotation_header,
+    .source =
+    \\const uint v=threadgroup_position_in_grid.x;
+    \\const ushort l=thread_index_in_simdgroup;
+    \\const uint d=w_shape[1];
+    \\const device bfloat16_t* row=w+size_t(v)*d;
+    \\float sum=0.f;
+    \\for(uint j=0;j<d;j+=128){
+    \\    const uint col=j+4*l;
+    \\    float4 z=rotate_f32(*(const device bfloat4*)(row+col),col,l);
+    \\    sum+=dot(abs(z),float4(1.f));
+    \\    uint bits=(uint(z.x>=0.f)|(uint(z.y>=0.f)<<1)|(uint(z.z>=0.f)<<2)|(uint(z.w>=0.f)<<3))<<(4*(l&7));
+    \\    bits|=simd_shuffle_xor(bits,ushort(1));
+    \\    bits|=simd_shuffle_xor(bits,ushort(2));
+    \\    bits|=simd_shuffle_xor(bits,ushort(4));
+    \\    if((l&7)==0) codes[size_t(v)*(d/32)+col/32]=bits;
+    \\}
+    \\float mean=simd_sum(sum)/float(d);
+    \\if(l==0) scales[v]=half(mean);
+    ,
+};
+
+/// Exact BF16 logits of the candidates, summed in the order of the head's rows kernel.
+const bf16_rerank: mlp.custom.KernelSpec = .{
+    .name = "sushi_m5_bf16_rerank",
+    .inputs = &.{ input("x", .bfloat16), input("w", .bfloat16), input("ids", .uint32) },
+    .outputs = &.{output("scores", .float32)},
+    .params = &.{},
+    .source =
+    \\const uint g=threadgroups_per_grid.x*4, row=threadgroup_position_in_grid.y;
+    \\const uint i=row*g+threadgroup_position_in_grid.x*4+simdgroup_index_in_threadgroup;
+    \\const uint l=thread_index_in_simdgroup, d=w_shape[1];
+    \\const device bfloat16_t* xr=x+size_t(row)*d;
+    \\const device bfloat16_t* wr=w+size_t(ids[i])*d;
+    \\float s=0.f;
+    \\for(uint c=l*8;c<d;c+=256){
+    \\    const float4 xa=float4(*(const device bfloat4*)(xr+c)), xb=float4(*(const device bfloat4*)(xr+c+4));
+    \\    const float4 wa=float4(*(const device bfloat4*)(wr+c)), wb=float4(*(const device bfloat4*)(wr+c+4));
+    \\    s=fma(wa.x,xa.x,s); s=fma(wa.y,xa.y,s); s=fma(wa.z,xa.z,s); s=fma(wa.w,xa.w,s);
+    \\    s=fma(wb.x,xb.x,s); s=fma(wb.y,xb.y,s); s=fma(wb.z,xb.z,s); s=fma(wb.w,xb.w,s);
+    \\}
+    \\s=simd_sum(s);
+    \\if(l==0) scores[i]=s;
+    ,
+};
+
 pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
     .{
         .name = "sushi_m5_coarse2_topk_batch",
@@ -306,6 +358,8 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         ++ "\n" ++ pickBody,
     },
     build_g1,
+    build_bf16,
+    bf16_rerank,
 };
 
 pub const max_slots = 8;
@@ -346,11 +400,14 @@ fn coarse(m: *Model, d: c_int, v: c_int) !?[2]A {
     var cfg: api.KernelConfig = .{ .grid = .{ 32 * v, 1, 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ v, @divExact(d, 32) }, .uint32);
     try cfg.addOutput(&.{v}, .float16);
-    const builder = if (o.mode == .fast6_g1) blk: {
-        try cfg.addTemplate("G", .{ .int = @divExact(d, 128) });
-        break :blk try mlp.kernel(build_g1);
-    } else try mlp.kernel(scalar[0]);
-    const pair = try api.launch2(builder, &.{ o.weight, o.scales }, &cfg);
+    const pair = switch (o.mode) {
+        .fast6_g1 => blk: {
+            try cfg.addTemplate("G", .{ .int = @divExact(d, 128) });
+            break :blk try api.launch2(try mlp.kernel(build_g1), &.{ o.weight, o.scales }, &cfg);
+        },
+        .bf16 => try api.launch2(try mlp.kernel(build_bf16), &.{o.weight}, &cfg),
+        else => try api.launch2(try mlp.kernel(scalar[0]), &.{ o.weight, o.scales }, &cfg),
+    };
     store.map.putAssumeCapacityNoClobber(k, pair[0]);
     store.map.putAssumeCapacityNoClobber(sk, pair[1]);
     return pair;
@@ -376,12 +433,27 @@ pub fn coarseGeometry(v: u32, d: u32) bool {
 }
 
 pub fn supportsCoarse(mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"), v: c_int, d: c_int) bool {
-    return (mode == .fast8 or mode == .fast6_g1) and v > 0 and d > 0 and coarseGeometry(@intCast(v), @intCast(d));
+    const codec = switch (mode) {
+        .fast8, .fast6_g1 => true,
+        .bf16 => bf16Coarse(),
+        .mxfp8 => false,
+    };
+    return codec and v > 0 and d > 0 and coarseGeometry(@intCast(v), @intCast(d));
+}
+
+/// A BF16 head drafts through the shortlist only on GPUs without NAX.
+pub fn bf16Coarse() bool {
+    return !@import("sushi_device").current().has(.matrix_g17);
 }
 
 fn rerankDraft(m: *Model, x: A, ids: A, groups: c_int, n: c_int) !A {
     const o = m.weights.output;
     const shape: []const c_int = if (n == 1) &.{groups} else &.{ n, groups };
+    if (o.mode == .bf16) {
+        var cfg: api.KernelConfig = .{ .grid = .{ 32 * groups, n, 1 }, .group = .{ 128, 1, 1 } };
+        try cfg.addOutput(shape, .float32);
+        return api.launch1(try mlp.kernel(bf16_rerank), &.{ x, o.weight, ids }, &cfg);
+    }
     if (o.mode == .fast6_g1) {
         const flat = try api.reshape(ids, &.{n * groups});
         defer api.free(flat);
@@ -437,7 +509,7 @@ pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
     if (n != out.len or n > max_slots) return error.TensorShape;
     if (supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
         if (try coarse(m, d, v)) |pair| {
-            // Share one rotation. FAST6-G1 retains F32 for exact reranking.
+            // Share one rotation. FAST6-G1 retains F32 for exact reranking; BF16 reranks the plain rows.
             const g1 = o.mode == .fast6_g1;
             const promoted = if (g1) try api.astype(h, .float32) else api.none;
             defer api.free(promoted);
@@ -453,7 +525,7 @@ pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
                 break :blk try api.launch1(try mlp.kernel(specs[1]), &.{ query, pair[0], pair[1] }, &cfg);
             } else try coarseBatch(query, pair, groups, n);
             defer api.free(ids);
-            const scores = try rerankDraft(m, x, ids, groups, n);
+            const scores = try rerankDraft(m, if (o.mode == .bf16) h else x, ids, groups, n);
             defer api.free(scores);
             if (n == 1) {
                 out[0] = try pick(scores, ids, m.config.vocab_size);
@@ -561,6 +633,7 @@ pub fn checkRecall() !void {
 
 pub fn checkGpu() !void {
     try checkSpikedRecall();
+    try checkBf16Head();
     try checkBucketTail();
     for ([_]f32{ 0, @log(19.0), 100 }, [_]f32{ 0, 2.944439, 12 }) |gap, expected| {
         const scores = try api.newData(&[2]f32{ gap, 0 }, &.{2}, .float32);
@@ -643,7 +716,9 @@ pub fn checkGpu() !void {
     m.weights.output = .{ .weight = table };
     const tied = try pickDraft(&m, x);
     try std.testing.expectEqual(0, tied.id);
-    try std.testing.expectApproxEqAbs(@as(f32, -@log(2047.0)), tied.conf, 1e-6);
+    // A shortlisted BF16 head normalizes over its candidates, the full head over every row.
+    const rivals: f32 = if (bf16Coarse()) buckets - 1 else 2047;
+    try std.testing.expectApproxEqAbs(-@log(rivals), tied.conf, 1e-6);
 
     // Opposite queries must select different rows from the same bucket.
     const words = comptime @import("../fast6_g1_tables.zig").wordsForK(128);
@@ -672,7 +747,69 @@ pub fn checkGpu() !void {
     const solo = try pickDraft(&m, x);
     try std.testing.expectEqual(picks[0].id, solo.id);
     try std.testing.expectApproxEqAbs(picks[0].conf, solo.conf, 1e-4);
-    try std.testing.expectEqual(4, m.storage.map.count());
+    try std.testing.expectEqual(@as(usize, if (bf16Coarse()) 6 else 4), m.storage.map.count());
+}
+
+/// GPUs without NAX shortlist a BF16 head: each query's planted row must survive the sign
+/// buckets, and a joined batch must pick what each row picks alone.
+fn checkBf16Head() !void {
+    if (!bf16Coarse()) return;
+    const d = 1024;
+    const v = 8192;
+    const trials = 12;
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+    const bf = struct {
+        fn of(x: f32) u16 {
+            return @intCast(@as(u32, @bitCast(mlp.bf(x))) >> 16);
+        }
+    }.of;
+    const h = try alloc.alloc(u16, trials * d);
+    defer alloc.free(h);
+    for (h) |*a| a.* = bf(rng.floatNorm(f32));
+    const w = try alloc.alloc(u16, v * d);
+    defer alloc.free(w);
+    for (w) |*a| a.* = bf(rng.floatNorm(f32) * 0.02);
+    for (0..trials) |i| {
+        const id = (i * 7919 + 1573) % v;
+        for (w[id * d ..][0..d], h[i * d ..][0..d]) |*a, bits| {
+            const z: f32 = @bitCast(@as(u32, bits) << 16);
+            a.* = bf(@as(f32, @bitCast(@as(u32, a.*) << 16)) + 0.05 * z);
+        }
+    }
+    const inputs = try api.newData(h.ptr, &.{ trials, d }, .bfloat16);
+    defer api.free(inputs);
+    var m: Model = undefined;
+    m.s = api.stream();
+    m.storage = @import("../trunk.zig").Weights.init(alloc);
+    defer m.storage.deinit();
+    m.config.dim = d;
+    m.config.vocab_size = v;
+    m.weights.output = .{ .weight = try api.newData(w.ptr, &.{ v, d }, .bfloat16) };
+    defer api.free(m.weights.output.weight);
+    const previous = full;
+    defer full = previous;
+    full = false;
+    var batch: [4]Pick = undefined;
+    const first_four = try @import("mistral5_model.zig").rows(inputs, 0, batch.len);
+    defer api.free(first_four);
+    try pickDraftBatch(&m, first_four, &batch);
+    for (0..trials) |i| {
+        const row = try @import("mistral5_model.zig").rows(inputs, i, i + 1);
+        defer api.free(row);
+        full = true;
+        const exact = try pickDraft(&m, row);
+        try std.testing.expectEqual((i * 7919 + 1573) % v, exact.id);
+        full = false;
+        const solo = try pickDraft(&m, row);
+        try std.testing.expectEqual(exact.id, solo.id);
+        if (i < batch.len) {
+            try std.testing.expectEqual(solo.id, batch[i].id);
+            try std.testing.expect(@abs(solo.conf - batch[i].conf) < 1e-4);
+        }
+    }
+    try std.testing.expectEqual(2, m.storage.map.count());
 }
 
 fn checkSpikedRecall() !void {

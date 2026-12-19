@@ -140,9 +140,11 @@ pub const expert_source =
     \\size_t dst=size_t(slot)*N;
 ++ "\n" ++ lossless.decodeBody("exponent[c]=scales[(base+row)*blocks+b+lane];");
 
-// GPUs without NAX. Two SIMD groups of four rows; each lane reads eight codes of a row per
-// 256-column step and keeps one FP32 sum per pair, so a pair's bits do not depend on the batch.
-// The sorted variant walks each expert window in runs of 8, 4, 2 or 1 pairs over the same rows.
+// GPUs without NAX. Each lane reads eight codes of a row per 256-column step and keeps one FP32
+// sum per pair, so a pair's bits depend on neither the batch nor the rows a SIMD group takes:
+// the short up rows run eight to a group and four groups a threadgroup one pair at a time, the
+// down rows four to a group and two groups a threadgroup, as the sorted variant walks each
+// expert window in runs of 8, 4, 2 or 1 pairs over the same rows.
 const qmv_header = lossless.fp4_header ++ "\n" ++
     \\inline float4 m5q_fp4(uint w){
     \\    ushort4 c=ushort4(w,w>>4,w>>8,w>>12)&ushort4(15);
@@ -154,14 +156,14 @@ const qmv_header = lossless.fp4_header ++ "\n" ++
     \\inline float m5q_scale(uchar e){
     \\    return as_type<float>(e?uint(e)<<23:0x00400000u);
     \\}
-++ std.fmt.comptimePrint("\nconstant constexpr uint M5Q_R={d};\n", .{qmv_rows}) ++
-    \\template<uint SB>
+    \\template<uint SB,uint R>
     \\inline void m5q_rows(const device float* x,const device uchar* w,const device uchar* scales,device float* out,
     \\    thread const uint* slot,size_t e,uint row,uint K,uint N,uint lane,uint topk,bool up,float limit){
+    \\    static_assert(SB*R<=32,"one lane stores each sum");
     \\    uint kb=K/2,kg=K/32;
     \\    const device uint* wr=reinterpret_cast<const device uint*>(w+(e*N+row)*kb)+lane;
     \\    const device uchar* sr=scales+(e*N+row)*kg+lane/4;
-    \\    float acc[SB][M5Q_R]={};
+    \\    float acc[SB][R]={};
     \\    for(uint k=0;k<K;k+=256){
     \\        float4 a[SB],b[SB];
     \\        #pragma unroll
@@ -171,52 +173,126 @@ const qmv_header = lossless.fp4_header ++ "\n" ++
     \\            b[s]=xr[1];
     \\        }
     \\        #pragma unroll
-    \\        for(uint r=0;r<M5Q_R;r++){
+    \\        for(uint r=0;r<R;r++){
     \\            uint wv=wr[r*kb/4+k/8];
     \\            float sc=m5q_scale(sr[r*kg+k/32]);
     \\            #pragma unroll
     \\            for(uint s=0;s<SB;s++) acc[s][r]=fma(m5q_dot(wv,a[s],b[s]),sc,acc[s][r]);
     \\        }
     \\    }
+    \\    // Lane s*R+r stores pair s, row r: the activations run side by side, not in one lane.
+    \\    float mine=0.f;
     \\    #pragma unroll
     \\    for(uint s=0;s<SB;s++)
     \\        #pragma unroll
-    \\        for(uint r=0;r<M5Q_R;r++){
+    \\        for(uint r=0;r<R;r++){
     \\            float y=simd_sum(acc[s][r]);
-    \\            if(lane==0) out[size_t(slot[s])*N+row+r]=up?m5_act(y,limit):y;
+    \\            if(lane==s*R+r) mine=y;
     \\        }
+    \\    if(lane<SB*R) out[size_t(slot[lane/R])*N+row+lane%R]=up?m5_act(mine,limit):mine;
     \\}
 ;
 
-/// Rows each SIMD group sums (`M5Q_R`); a threadgroup holds two SIMD groups.
+/// Rows a SIMD group sums and SIMD groups a threadgroup: up projections one pair at a time, else.
+const up_rows: c_int = 8;
+const up_groups: c_int = 4;
 const qmv_rows: c_int = 4;
+const qmv_groups: c_int = 2;
 
-const qmv_prologue =
+const qmv_prologue = std.fmt.comptimePrint(
     \\uint lane=thread_index_in_simdgroup;
     \\uint K=x_shape[1],N=w_shape[1];
-    \\uint row=(threadgroup_position_in_grid.x*2+simdgroup_index_in_threadgroup)*M5Q_R;
+    \\constexpr uint UP_ROWS={d},UP_GROUPS={d},ROWS={d},GROUPS={d};
     \\float limit=as_type<float>(CLAMP);
-;
+    \\
+, .{ up_rows, up_groups, qmv_rows, qmv_groups });
 
 pub const expert_mv_source = qmv_prologue ++
     \\uint slot[1]={threadgroup_position_in_grid.y};
-    \\m5q_rows<1>(x,w,scales,out,slot,ids[slot[0]],row,K,N,lane,uint(TOPK),UP,limit);
+    \\uint x0=threadgroup_position_in_grid.x,sg=simdgroup_index_in_threadgroup;
+    \\if(UP) m5q_rows<1,UP_ROWS>(x,w,scales,out,slot,ids[slot[0]],(x0*UP_GROUPS+sg)*UP_ROWS,K,N,lane,uint(TOPK),true,limit);
+    \\else m5q_rows<1,ROWS>(x,w,scales,out,slot,ids[slot[0]],(x0*GROUPS+sg)*ROWS,K,N,lane,uint(TOPK),false,limit);
 ;
 
 pub const expert_mm_source = qmv_prologue ++
     \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
     \\const device uint* run=slots+windows[win+1];
     \\size_t e=windows[win];
+    \\uint row=(threadgroup_position_in_grid.x*GROUPS+simdgroup_index_in_threadgroup)*ROWS;
     \\uint slot[8];
     \\for(uint base=0;base<live;){
     \\    uint n=live-base;
     \\    uint sb=n>=8?8:n>=4?4:n>=2?2:1;
     \\    for(uint s=0;s<sb;s++) slot[s]=run[base+s];
-    \\    if(sb==8) m5q_rows<8>(x,w,scales,out,slot,e,row,K,N,lane,uint(TOPK),UP,limit);
-    \\    else if(sb==4) m5q_rows<4>(x,w,scales,out,slot,e,row,K,N,lane,uint(TOPK),UP,limit);
-    \\    else if(sb==2) m5q_rows<2>(x,w,scales,out,slot,e,row,K,N,lane,uint(TOPK),UP,limit);
-    \\    else m5q_rows<1>(x,w,scales,out,slot,e,row,K,N,lane,uint(TOPK),UP,limit);
+    \\    if(sb==8) m5q_rows<8,ROWS>(x,w,scales,out,slot,e,row,K,N,lane,uint(TOPK),UP,limit);
+    \\    else if(sb==4) m5q_rows<4,ROWS>(x,w,scales,out,slot,e,row,K,N,lane,uint(TOPK),UP,limit);
+    \\    else if(sb==2) m5q_rows<2,ROWS>(x,w,scales,out,slot,e,row,K,N,lane,uint(TOPK),UP,limit);
+    \\    else m5q_rows<1,ROWS>(x,w,scales,out,slot,e,row,K,N,lane,uint(TOPK),UP,limit);
     \\    base+=sb;
+    \\}
+;
+
+/// Sorted windows of at least `mma_min_rows` rows: 64 pairs by 64 outputs a threadgroup, FP32 SIMD matrices over the
+/// exactly decoded codes. The sums run in another order than the SIMD kernels, so no verify width reaches it.
+pub const mma_min_rows: c_int = 512;
+pub const expert_mma_source =
+    \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
+    \\if(!live) return;
+    \\const device uint* run=slots+windows[win+1];
+    \\const size_t e=windows[win];
+    \\const uint K=x_shape[1],N=w_shape[1],n0=threadgroup_position_in_grid.x*64;
+    \\const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
+    \\const float limit=as_type<float>(CLAMP);
+    \\threadgroup float As[64*36],Bs[64*36];
+    \\// Thread t stages row t/4 at columns 8*(t%4) of each 32-column step: a pair's activations and a weight row's codes.
+    \\const uint r=tid/4,c=8*(tid%4);
+    \\const bool used=r<live;
+    \\const device float* xr=x+size_t(used?(UP?run[r]/uint(TOPK):run[r]):0)*K+c;
+    \\const device uint* wr=reinterpret_cast<const device uint*>(w+(e*N+n0+r)*(K/2)+c/2);
+    \\const device uchar* sr=scales+(e*N+n0+r)*(K/32);
+    \\const uint sm=(sg/4)*32,sn=(sg%4)*16;
+    \\simdgroup_float8x8 acc[4][2];
+    \\#pragma unroll
+    \\for(uint i=0;i<4;i++)
+    \\    #pragma unroll
+    \\    for(uint j=0;j<2;j++) acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\for(uint k=0;k<K;k+=32){
+    \\    const float4 a0=used?reinterpret_cast<const device float4*>(xr+k)[0]:float4(0);
+    \\    const float4 a1=used?reinterpret_cast<const device float4*>(xr+k)[1]:float4(0);
+    \\    const uint q=wr[k/8];
+    \\    const float sc=m5q_scale(sr[k/32]);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    *reinterpret_cast<threadgroup float4*>(As+r*36+c)=a0;
+    \\    *reinterpret_cast<threadgroup float4*>(As+r*36+c+4)=a1;
+    \\    *reinterpret_cast<threadgroup float4*>(Bs+r*36+c)=m5q_fp4(q)*sc;
+    \\    *reinterpret_cast<threadgroup float4*>(Bs+r*36+c+4)=m5q_fp4(q>>16)*sc;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    #pragma unroll
+    \\    for(uint kk=0;kk<32;kk+=8){
+    \\        simdgroup_float8x8 a[4],b[2];
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++) simdgroup_load(a[i],As+(sm+8*i)*36+kk,36);
+    \\        #pragma unroll
+    \\        for(uint j=0;j<2;j++) simdgroup_load(b[j],Bs+(sn+8*j)*36+kk,36,ulong2(0),true);
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++)
+    \\            #pragma unroll
+    \\            for(uint j=0;j<2;j++) simdgroup_multiply_accumulate(acc[i][j],a[i],b[j],acc[i][j]);
+    \\    }
+    \\}
+    \\// A SIMD matrix lane holds two neighboring columns of one row of each 8x8 fragment.
+    \\const uint fr=((lane>>2)&4)+((lane>>1)&3),fc=((lane>>1)&4)+2*(lane&1);
+    \\#pragma unroll
+    \\for(uint i=0;i<4;i++){
+    \\    const uint row=sm+8*i+fr;
+    \\    if(row>=live) continue;
+    \\    device float* o=out+size_t(run[row])*N+n0+sn+fc;
+    \\    #pragma unroll
+    \\    for(uint j=0;j<2;j++){
+    \\        const float y0=acc[i][j].thread_elements()[0],y1=acc[i][j].thread_elements()[1];
+    \\        o[8*j]=UP?m5_act(y0,limit):y0;
+    \\        o[8*j+1]=UP?m5_act(y1,limit):y1;
+    \\    }
     \\}
 ;
 
@@ -282,6 +358,7 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_gate_logits_mma", .source = gate_mma_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
     .{ .name = "sushi_m5_expert_mv", .source = expert_mv_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
     .{ .name = "sushi_m5_expert_mm", .source = expert_mm_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("slots", .uint32), input("windows", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
+    .{ .name = "sushi_m5_expert_mma", .source = expert_mma_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("slots", .uint32), input("windows", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
 };
 
 const qmv_params = [_]mlp.custom.ParamSpec{
@@ -362,9 +439,9 @@ pub fn expertPairs(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, topk:
     try mlp.check(s2, .uint8, &.{ n_exp, latent_dim, @divExact(hidden_dim, 32) });
     const pairs = t * topk;
     if (t == 1) {
-        const hidden = try qmv(x, w1, s1, &.{ids}, pairs, topk, clamp_scale, true);
+        const hidden = try qmv(.mv, x, w1, s1, &.{ids}, pairs, topk, clamp_scale, true);
         defer api.free(hidden);
-        return qmv(hidden, w2, s2, &.{ids}, pairs, topk, clamp_scale, false);
+        return qmv(.mv, hidden, w2, s2, &.{ids}, pairs, topk, clamp_scale, false);
     }
     // One sort serves both projections; each window holds up to 64 pairs of one expert.
     var sort_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
@@ -373,23 +450,33 @@ pub fn expertPairs(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, topk:
     try sort_cfg.addOutput(&.{ @min(pairs, @divTrunc(pairs + 63, 64) + n_exp - 1), 3 }, .uint32);
     const routes = try api.launch2(try mlp.kernel(mxfp4_nax.specs[1]), &.{ids}, &sort_cfg);
     defer for (routes) |a| api.free(a);
-    const hidden = try qmv(x, w1, s1, &routes, pairs, topk, clamp_scale, true);
+    // Below the tiles the up projection's short rows run fastest one pair a threadgroup, unsorted.
+    const tiled = t >= mma_min_rows and @rem(latent_dim, 64) == 0 and @rem(hidden_dim, 64) == 0;
+    const hidden = if (tiled)
+        try qmv(.mma, x, w1, s1, &routes, pairs, topk, clamp_scale, true)
+    else
+        try qmv(.mv, x, w1, s1, &.{ids}, pairs, topk, clamp_scale, true);
     defer api.free(hidden);
-    return qmv(hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
+    if (tiled) return qmv(.mma, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
+    return qmv(.mm, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
 }
 
-/// `route` is the `[T, top_k]` ids, or the sorted `slots` and `windows`.
-fn qmv(x: A, w: A, scales: A, route: []const A, pairs: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
+/// `route` is the `[T, top_k]` ids for `mv`, else the sorted `slots` and `windows`.
+fn qmv(comptime kind: enum { mv, mm, mma }, x: A, w: A, scales: A, route: []const A, pairs: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const n = api.getShape(w)[1];
-    const sorted = route.len == 2;
-    const tiles = if (sorted) api.getShape(route[1])[0] else pairs;
-    var cfg: api.KernelConfig = .{ .grid = .{ @divExact(n, 2 * qmv_rows) * 64, tiles, 1 }, .group = .{ 64, 1, 1 } };
+    const tiles = if (kind == .mv) pairs else api.getShape(route[1])[0];
+    // A tile's 64 outputs share its eight SIMD groups.
+    const rows: c_int, const groups: c_int = if (kind == .mma) .{ 8, 8 } else if (kind == .mv and up) .{ up_rows, up_groups } else .{ qmv_rows, qmv_groups };
+    var cfg: api.KernelConfig = .{ .grid = .{ @divExact(n, rows * groups) * 32 * groups, tiles, 1 }, .group = .{ 32 * groups, 1, 1 } };
     try cfg.addTemplate("TOPK", .{ .int = topk });
     try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
     try cfg.addTemplate("UP", .{ .boolean = up });
     try cfg.addOutput(&.{ pairs, n }, .float32);
-    if (sorted) return api.launch1(try mlp.kernel(specs[6]), &.{ x, w, scales, route[0], route[1] }, &cfg);
-    return api.launch1(try mlp.kernel(specs[5]), &.{ x, w, scales, route[0] }, &cfg);
+    return switch (kind) {
+        .mv => api.launch1(try mlp.kernel(specs[5]), &.{ x, w, scales, route[0] }, &cfg),
+        .mm => api.launch1(try mlp.kernel(specs[6]), &.{ x, w, scales, route[0], route[1] }, &cfg),
+        .mma => api.launch1(try mlp.kernel(specs[7]), &.{ x, w, scales, route[0], route[1] }, &cfg),
+    };
 }
 
 pub fn mixNorm(values: A, weights: A, norm: A, eps: f32, latent_dim: c_int, topk: c_int) !A {
@@ -773,6 +860,70 @@ test "mistral5 expert pairs give each pair the same bits alone and in a sorted b
         defer api.free(one);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[t * k * l ..][0 .. k * l]), std.mem.sliceAsBytes(try api.data(f32, one)));
     }
+}
+
+test "mistral5 prefill expert tiles match the reference pairs across split windows" {
+    try api.requireGpu();
+    if (!qmvFits(256, 512, 6)) return;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const l = 256;
+    const h = 512;
+    const e_n = 6;
+    const k = 2;
+    const t_n: usize = @intCast(mma_min_rows);
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(17);
+    const r = rng.random();
+    const x = try a.alloc(f32, t_n * l);
+    defer a.free(x);
+    for (x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
+    var w1: [e_n * h * l / 2]u8 = undefined;
+    var w2: [e_n * l * h / 2]u8 = undefined;
+    var s1: [e_n * h * l / 32]u8 = undefined;
+    var s2: [e_n * l * h / 32]u8 = undefined;
+    r.bytes(&w1);
+    r.bytes(&w2);
+    for (&s1) |*v| v.* = 120 + r.uintLessThan(u8, 4);
+    for (&s2) |*v| v.* = 120 + r.uintLessThan(u8, 4);
+    // About 170 pairs an expert: every expert spans several 64-pair windows, the last one partial.
+    const ids = try a.alloc(u32, t_n * k);
+    defer a.free(ids);
+    for (0..t_n) |t| {
+        ids[t * k] = r.uintLessThan(u32, e_n);
+        ids[t * k + 1] = (ids[t * k] + 1 + r.uintLessThan(u32, e_n - 1)) % e_n;
+    }
+    const b1 = try api.newData(&w1, &.{ e_n, h, l / 2 }, .uint8);
+    defer api.free(b1);
+    const c1 = try api.newData(&s1, &.{ e_n, h, l / 32 }, .uint8);
+    defer api.free(c1);
+    const b2 = try api.newData(&w2, &.{ e_n, l, h / 2 }, .uint8);
+    defer api.free(b2);
+    const c2 = try api.newData(&s2, &.{ e_n, l, h / 32 }, .uint8);
+    defer api.free(c2);
+    const xa = try api.newData(x.ptr, &.{ @intCast(t_n), l }, .float32);
+    defer api.free(xa);
+    const route = try api.newData(ids.ptr, &.{ @intCast(t_n), k }, .uint32);
+    defer api.free(route);
+    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, k, 16);
+    defer api.free(all);
+    const got = try api.data(f32, all);
+    const refs = try a.alloc(f32, t_n * k * l);
+    defer a.free(refs);
+    var hidden: [h]f32 = undefined;
+    var peak: f32 = 0;
+    for (0..t_n * k) |p| {
+        const row = x[p / k * l ..][0..l];
+        for (&hidden, 0..) |*v, j| v.* = mlp.activationRef(rowRef(row, &w1, &s1, ids[p] * h + j), true);
+        for (refs[p * l ..][0..l], 0..) |*v, j| {
+            v.* = rowRef(&hidden, &w2, &s2, ids[p] * l + j);
+            peak = @max(peak, @abs(v.*));
+        }
+    }
+    for (refs, got) |want, actual| try std.testing.expect(@abs(want - actual) <= 2e-3 * peak);
 }
 
 test "mistral5 gate tiles cover partial expert and token groups" {

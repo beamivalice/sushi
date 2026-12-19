@@ -11,9 +11,10 @@ pub fn isPair1(c: *const Config) bool {
 
 /// The draft sign bits and row means live in separate pool buffers for the model lifetime.
 pub fn draftTableBytes(c: *const Config) u64 {
-    const pack = c.pack orelse return 0;
-    if (c.mtp == null or pack.output_codec == .bf16) return 0;
+    if (c.mtp == null) return 0;
     const draft = @import("mistral5_shortlist.zig");
+    const bf16_head = if (c.pack) |pack| pack.output_codec == .bf16 else true;
+    if (bf16_head and !draft.bf16Coarse()) return 0;
     if (!draft.coarseGeometry(c.vocab_size, c.dim)) return 0;
     const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
     const rows: u64 = c.vocab_size;
