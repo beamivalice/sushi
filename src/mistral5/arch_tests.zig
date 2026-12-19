@@ -20,6 +20,7 @@ pub const tests = .{
     @import("mistral5_drafter.zig"),
     @import("mistral5_sched.zig"),
     @import("mistral5_prefix.zig"),
+    @import("mistral5_offload_test.zig"),
     @import("mistral5_vision.zig"),
     @import("mistral5_media.zig"),
     @import("metallib.zig"),
@@ -31,5 +32,6 @@ pub const host_tests = .{
     @import("mistral5_config.zig"),
     @import("mistral5_chat.zig"),
     @import("mistral5_flags.zig"),
+    @import("mistral5_slab_layout.zig"),
     @import("mistral5_bill.zig"),
 };

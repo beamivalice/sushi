@@ -9,6 +9,7 @@ const pc = @import("../prefix_cache.zig");
 const disk = @import("../kv_disk_cache.zig");
 const model = @import("mistral5_model.zig");
 const native = @import("mistral5_state.zig");
+const offload = @import("mistral5_offload.zig");
 const Allocator = std.mem.Allocator;
 const Checkpoint = trunk.SSMCheckpoint;
 const Hash = std.crypto.hash.sha2.Sha256;
@@ -47,6 +48,17 @@ pub const disk_checkpoint_cap: u32 = @import("../arch/prefix_controller.zig").de
 pub fn setDiskGrownSpec(allocator: Allocator, config: *const @import("../model.zig").ModelConfig, d: *disk.DiskTier) !void {
     d.points_hold_state = true;
     const c = config.mistral5 orelse return;
+    d.kvp_required = config.kv_offload_active and c.num_dsa_blocks > 0;
+    if (d.kvp_required) {
+        const gdp_n: usize = c.num_gdp_blocks;
+        const dsa_n: usize = c.num_dsa_blocks;
+        const divs = try allocator.alloc(u32, gdp_n + dsa_n);
+        defer allocator.free(divs);
+        @memset(divs[0..gdp_n], 0);
+        @memset(divs[gdp_n..], 1);
+        try d.setGrownSpec(@intCast(checkpoint_stride), divs, @import("mistral5_bill.zig").indexBytesPerToken(&c, false));
+        return;
+    }
     try setRowSpan(allocator, &c, d, @intCast(checkpoint_stride));
 }
 
@@ -65,7 +77,11 @@ pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq
     const c = config.mistral5 orelse return 0;
     const head = config.stream_mtp_head and c.mtp != null;
     const last: u64 = if (head) @as(u64, c.dim) * 2 else 0;
-    return 2 *| (native.bytesForConfig(&c, seq, head) +| last);
+    const per_cp = if (config.kv_offload_active)
+        native.Spec.fromConfig(&c).offloadedBytesFor(seq, head)
+    else
+        native.bytesForConfig(&c, seq, head);
+    return 2 *| (per_cp +| last);
 }
 
 pub fn restorePointModel(_: *trunk.Trunk) bool {
@@ -89,7 +105,17 @@ fn captureRows(a: api.Arr, n: usize) !api.Arr {
     return api.copyOwned(view);
 }
 
-pub fn captureRequest(a: Allocator, r: State, pos: usize, _: api.Stream) !Checkpoint {
+pub fn captureRequest(a: Allocator, r: State, pos: usize, s: api.Stream) !Checkpoint {
+    return captureRequestWithKv(a, r, pos, s, true);
+}
+
+/// Captures a checkpoint for SSD persistence under `--kv-offload on`, omitting offloaded KV
+/// (which rides the `.kvp` sidecar instead of copying full KV back into RAM).
+pub fn captureRequestForDisk(a: Allocator, r: State, pos: usize, s: api.Stream) !Checkpoint {
+    return captureRequestWithKv(a, r, pos, s, r.offload_rt == null);
+}
+
+fn captureRequestWithKv(a: Allocator, r: State, pos: usize, _: api.Stream, include_offloaded_kv: bool) !Checkpoint {
     if (pos == 0 or r.cache.pos != pos or r.verify != null) return error.Mistral5CachePositionMismatch;
     if (r.mtp_enabled and r.hidden.ctx == null) return error.Mistral5CheckpointMismatch;
     const gdp_n: usize = r.spec.gdp_count;
@@ -107,16 +133,32 @@ pub fn captureRequest(a: Allocator, r: State, pos: usize, _: api.Stream) !Checkp
     for (cp.layers[gdp_n..], 0..) |*l, i| {
         const n = committed(pos, i, dsa_n);
         if (n == 0) continue;
-        l.conv_state = try captureRows(r.cache.dsaConst()[i].kv, n);
+        if (r.offload_rt) |rt| {
+            if (include_offloaded_kv) {
+                const slot = r.offload_slot orelse return error.InvalidSlot;
+                const width: usize = @intCast(r.cache.kvWidth(i));
+                const host_buf = try a.alloc(u8, n * width);
+                defer a.free(host_buf);
+                try rt.readRowsHost(slot, @intCast(i), n, host_buf);
+                l.conv_state = try api.newData(host_buf.ptr, &.{ @intCast(n), @intCast(width) }, .uint8);
+            } else {
+                l.conv_state = api.none;
+            }
+        } else {
+            l.conv_state = try captureRows(r.cache.dsaConst()[i].kv, n);
+        }
         l.ssm_state = try captureRows(r.cache.dsaConst()[i].index, n);
         l.initialized = true;
     }
     return cp;
 }
 
-pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, _: bool) !?Checkpoint {
+pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?Checkpoint {
     const m = try model.of(xfm);
-    return try captureRequest(a, m.request(ctx), pos, m.s);
+    const r = m.request(ctx);
+    m.last_captured_slot = r.offload_slot;
+    m.last_captured_pos = pos;
+    return try captureRequestWithKv(a, r, pos, m.s, !(to_ssd and r.offload_rt != null));
 }
 
 fn check(x: api.Arr, dt: api.Dtype, shape: []const c_int) !void {
@@ -141,9 +183,18 @@ fn install(r: State, cp: *const Checkpoint) !void {
         const n = committed(cp.pos, i, dsa_n);
         if (n == 0) continue;
         if (!l.initialized) return error.Mistral5CheckpointMismatch;
-        try check(l.conv_state, .uint8, &.{ @intCast(n), r.cache.kvWidth(i) });
         try check(l.ssm_state, .uint8, &.{ @intCast(n), native.index_width });
-        try model.copyRows(r.cache.dsaSlice()[i].kv, l.conv_state, n);
+        if (r.offload_rt) |rt| {
+            if (l.conv_state.ctx != null) {
+                try check(l.conv_state, .uint8, &.{ @intCast(n), r.cache.kvWidth(i) });
+                const slot = r.offload_slot orelse return error.InvalidSlot;
+                const raw = try api.data(u8, l.conv_state);
+                try rt.writeRowsHost(slot, @intCast(i), n, raw);
+            }
+        } else {
+            try check(l.conv_state, .uint8, &.{ @intCast(n), r.cache.kvWidth(i) });
+            try model.copyRows(r.cache.dsaSlice()[i].kv, l.conv_state, n);
+        }
         try model.copyRows(r.cache.dsaSlice()[i].index, l.ssm_state, n);
     }
     if (r.mtp_enabled) {
@@ -164,6 +215,7 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
 const DiskInto = struct {
     r: State,
     pos: usize,
+    kvp_required: bool = false,
     gdp_hist: [native.max_gdp]bool = @splat(false),
     gdp_state: [native.max_gdp]bool = @splat(false),
     dsa_kv: [native.max_dsa + 1]usize = @splat(0),
@@ -195,6 +247,7 @@ const DiskInto = struct {
         }
         const dsa_i = li - gdp_n;
         if (dsa_i >= r.cache.layerCount()) return self.fail(error.Mistral5CheckpointMismatch);
+        if (field == 0 and self.kvp_required) return self.fail(error.Mistral5CheckpointMismatch);
         if (t.dtype != .uint8 or t.shape.len != 2 or t.shape[0] < 0) return self.fail(error.Mistral5CheckpointMismatch);
         const width: usize = @intCast(if (field == 0) r.cache.kvWidth(dsa_i) else native.index_width);
         if (t.shape[1] != @as(c_int, @intCast(width))) return self.fail(error.Mistral5CheckpointMismatch);
@@ -229,11 +282,104 @@ const DiskInto = struct {
         }
         for (0..r.cache.layerCount()) |i| {
             const expected_n = committed(self.pos, i, dsa_n);
-            if (self.dsa_kv[i] != expected_n or self.dsa_idx[i] != expected_n) return error.Mistral5CheckpointMismatch;
+            if ((!self.kvp_required and self.dsa_kv[i] != expected_n) or self.dsa_idx[i] != expected_n) return error.Mistral5CheckpointMismatch;
         }
         if (r.mtp_enabled and !self.got_hidden) return error.Mistral5CheckpointMismatch;
     }
 };
+
+fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+    const tier: *disk.DiskTier = @ptrCast(@alignCast(ctx.?));
+    tier.unpinKvpEntry(entry_id);
+}
+
+fn fillRowCounts(n_trunk: usize, mtp_on: bool, pos: usize, out: *[offload.max_dsa_layers]usize) []const usize {
+    const total = n_trunk + @as(usize, @intFromBool(mtp_on));
+    for (0..n_trunk) |i| out[i] = pos;
+    if (mtp_on) out[n_trunk] = pos -| 1;
+    return out[0..total];
+}
+
+fn restoreOffloadKvp(r: State, tier: *disk.DiskTier, entry_id: u64, pos: usize) !void {
+    const rt = r.offload_rt orelse return;
+    const slot = try r.attachOffload(rt);
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = try tier.kvpDirPath(&dir_buf);
+    try tier.pinKvpEntry(entry_id);
+    var pin_owned = true;
+    errdefer if (pin_owned) tier.unpinKvpEntry(entry_id);
+    var counts: [offload.max_dsa_layers]usize = @splat(0);
+    const slice = fillRowCounts(rt.n_trunk, rt.mtp_enabled, pos, &counts);
+    const attached_base = try rt.restoreSlotFromKvp(slot, kvp_dir, entry_id, slice);
+    if (attached_base) {
+        rt.setKvpPin(slot, .{ .ctx = tier, .entry_id = entry_id, .unpin_fn = unpinKvp });
+        pin_owned = false;
+        rt.warmPrefillTail(slot, pos, pos -| 1);
+    } else {
+        tier.unpinKvpEntry(entry_id);
+        pin_owned = false;
+    }
+    r.last_kvp_restored_entry = entry_id;
+}
+
+/// Arch prefix-seam hook (`arch/prefix.zig:commitKvOffloadSidecar`): streams the request's offloaded
+/// DSA KV pages into `<tier.root>/kvp/e<entry_id>.kvp` and registers it with `DiskTier`.
+pub fn commitKvOffloadSidecar(
+    xfm: *trunk.Trunk,
+    _: *trunk.KVCache,
+    _: ?*const trunk.KVCache,
+    _: usize,
+    tier: *disk.DiskTier,
+    entry_id: u64,
+    limit_pos: usize,
+    _: api.Stream,
+) void {
+    const m = model.of(xfm) catch return;
+    const rt = m.kv_offload orelse return;
+    const slot = m.last_captured_slot orelse m.own.offload_slot orelse return;
+    const pos = if (limit_pos > 0) limit_pos else m.last_captured_pos;
+    if (pos == 0 or slot >= rt.max_slots or rt.slot_free[slot]) return;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = tier.kvpDirPath(&dir_buf) catch return;
+    var counts: [offload.max_dsa_layers]usize = @splat(0);
+    const slice = fillRowCounts(rt.n_trunk, rt.mtp_enabled, pos, &counts);
+    const wrote = rt.snapshotSlotToKvp(slot, kvp_dir, entry_id, slice) catch |err| {
+        log.warn("[mistral5-prefix] .kvp sidecar e{d} snapshot failed: {s}\n", .{ entry_id, @errorName(err) });
+        return;
+    };
+    if (!wrote) return;
+    tier.adoptSealedKvp(entry_id, null, 0, 0) catch |err| {
+        log.warn("[mistral5-prefix] .kvp sidecar e{d} adopt failed: {s}\n", .{ entry_id, @errorName(err) });
+        tier.dropUnadoptedKvp(entry_id);
+    };
+}
+
+/// Arch prefix-seam hook (`arch/prefix.zig:restoreKvOffloadSidecar`): verifies the inline `.kvp`
+/// restore performed by `planDiskRestore`/`restoreDisk`, or restores directly when invoked standalone.
+pub fn restoreKvOffloadSidecar(
+    xfm: *trunk.Trunk,
+    _: *trunk.KVCache,
+    _: ?[]trunk.SSMCacheEntry,
+    _: ?*trunk.KVCache,
+    tier: *disk.DiskTier,
+    entry_id: u64,
+    restored_tokens: usize,
+    _: usize,
+    _: api.Stream,
+) !bool {
+    const m = model.of(xfm) catch return false;
+    if (m.kv_offload == null) return false;
+    const r = m.last_restoring_req orelse &m.own;
+    if (r.last_kvp_restored_entry == entry_id and entry_id != 0) {
+        r.last_kvp_restored_entry = 0;
+        return true;
+    }
+    if (restored_tokens == 0) return false;
+    r.offload_rt = m.kv_offload;
+    try restoreOffloadKvp(r, tier, entry_id, restored_tokens);
+    r.last_kvp_restored_entry = 0;
+    return true;
+}
 
 fn poisonDiskEntry(d: *disk.DiskTier, entry_id: u64, err: anyerror, refusals: u64) void {
     for (d.entries.items, 0..) |*e, idx| if (e.id == entry_id) {
@@ -281,6 +427,9 @@ const DiskJob = struct {
         const err = failed orelse blk: {
             job.d.endPoint(job.point, job.target, job.s) catch |e| break :blk e;
             job.into.validate() catch |e| break :blk e;
+            if (job.d.kvp_required and job.r.offload_rt != null) {
+                restoreOffloadKvp(job.r, job.d, job.entry_id, job.point.pos) catch |e| break :blk e;
+            }
             for (job.r.cache.gdpSlice()) |*g| g.cold = false;
             job.r.cache.pos = job.point.pos;
             job.target.step = job.point.pos;
@@ -332,7 +481,7 @@ pub fn planDiskRestore(
         .old_step = old_step,
         .entry_id = entry_id,
         .s = s,
-        .into = .{ .r = r, .pos = match.cp },
+        .into = .{ .r = r, .pos = match.cp, .kvp_required = d.kvp_required },
         .point = undefined,
     };
     r.reset();
@@ -373,6 +522,13 @@ pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: 
         return null;
     };
     const id = d.entries.items[match.idx].id;
+    if (d.kvp_required and r.offload_rt != null) {
+        restoreOffloadKvp(r, d, id, cp.pos) catch {
+            r.reset();
+            target.step = old;
+            return null;
+        };
+    }
     target.step = cp.pos;
     hc.last_restored_disk_id = id;
     return .{ .matched = cp.pos, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = id, .rows = @intCast(cp.pos) } };
@@ -390,10 +546,24 @@ pub fn stateDigest(r: State, h: *Hash, s: api.Stream) !void {
     for (r.cache.dsaConst(), 0..) |d, i| {
         const n = committed(r.cache.pos, i, dsa_n);
         if (n == 0) continue;
-        for ([_]api.Arr{ d.kv, d.index }) |a| {
-            const view = try model.rows(a, 0, n);
-            defer api.free(view);
-            try feed(h, view, s);
+        if (r.offload_rt) |rt| {
+            const slot = r.offload_slot orelse return error.InvalidSlot;
+            const width: usize = @intCast(r.cache.kvWidth(i));
+            const buf = try rt.gpa.alloc(u8, n * width);
+            defer rt.gpa.free(buf);
+            try rt.readRowsHost(slot, @intCast(i), n, buf);
+            const kv_arr = try api.newData(buf.ptr, &.{ @intCast(n), @intCast(width) }, .uint8);
+            defer api.free(kv_arr);
+            try feed(h, kv_arr, s);
+            const idx_view = try model.rows(d.index, 0, n);
+            defer api.free(idx_view);
+            try feed(h, idx_view, s);
+        } else {
+            for ([_]api.Arr{ d.kv, d.index }) |a| {
+                const view = try model.rows(a, 0, n);
+                defer api.free(view);
+                try feed(h, view, s);
+            }
         }
     }
     if (r.mtp_enabled) {

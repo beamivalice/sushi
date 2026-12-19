@@ -11,6 +11,7 @@ const media = @import("mistral5_media.zig");
 const vision_mod = @import("mistral5_vision.zig");
 const load_mod = @import("mistral5_load.zig");
 const stream_mod = @import("mistral5_stream.zig");
+const offload = @import("mistral5_offload.zig");
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
 const Mode = enum { last, all, hidden, greedy };
@@ -88,9 +89,31 @@ pub const Request = struct {
     verify: ?Verify = null,
     mtp_enabled: bool = false,
     limit: usize = 0,
+    offload_rt: ?*offload.Runtime = null,
+    offload_slot: ?u8 = null,
+    last_kvp_restored_entry: u64 = 0,
 
     pub fn init(_: Allocator, _: usize) !Request {
         return .{};
+    }
+
+    pub fn isOffloaded(self: *const Request) bool {
+        return self.offload_rt != null;
+    }
+
+    pub fn attachOffload(self: *Request, rt: *offload.Runtime) !u8 {
+        self.offload_rt = rt;
+        if (self.offload_slot) |slot| return slot;
+        const slot = try rt.allocSlot();
+        self.offload_slot = slot;
+        return slot;
+    }
+
+    pub fn detachOffload(self: *Request) void {
+        if (self.offload_slot) |slot| {
+            if (self.offload_rt) |rt| rt.freeSlot(slot);
+            self.offload_slot = null;
+        }
     }
 
     pub fn position(self: *const Request) usize {
@@ -112,19 +135,23 @@ pub const Request = struct {
 
     pub fn reserve(self: *Request, need: usize) !void {
         if (need > self.limit) return error.Mistral5ContextExceeded;
-        if (need <= self.cache.capacity) return;
+        if (self.offload_rt) |rt| {
+            if (self.offload_slot == null) _ = try self.attachOffload(rt);
+        }
+        const want_offload = self.offload_rt != null;
+        if (need <= self.cache.capacity and self.cache.offload_kv == want_offload) return;
         // Only the initial forward may grow an open round, before any trace runs.
         if (self.verify) |*v| {
             if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
         }
-        var next = try state.Cache.init(self.spec, need, self.mtp_enabled);
+        var next = try state.Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
         errdefer next.deinit();
         if (self.cache.pos != 0) {
             for (self.cache.dsaSlice(), next.dsaSlice(), 0..) |src, dst, i| {
-                if (src.kv.ctx == null) continue;
+                if (src.index.ctx == null) continue;
                 const committed = self.cache.pos - @as(usize, @intFromBool(i == self.spec.dsa_count));
                 if (committed == 0) continue;
-                try copyRows(dst.kv, src.kv, committed);
+                if (src.kv.ctx != null and dst.kv.ctx != null) try copyRows(dst.kv, src.kv, committed);
                 try copyRows(dst.index, src.index, committed);
             }
             for (next.gdpSlice(), self.cache.gdpSlice()) |*dst, *src| std.mem.swap(@TypeOf(dst.*), dst, src);
@@ -149,10 +176,15 @@ pub const Request = struct {
         api.free(self.hidden);
         self.hidden = api.none;
         self.cache.reset();
+        self.last_kvp_restored_entry = 0;
+        if (self.offload_rt) |rt| {
+            if (self.offload_slot) |slot| rt.resetSlot(slot) catch {};
+        }
     }
 
     pub fn deinit(self: *Request) void {
         self.reset();
+        self.detachOffload();
         self.cache.deinit();
     }
 
@@ -175,14 +207,18 @@ pub const Request = struct {
 
     pub fn abortVerify(self: *Request) void {
         const v = if (self.verify) |*p| p else return;
+        const mark_pos = v.mark_pos;
         for (self.cache.gdp[0..v.gdp_count], 0..) |*layer, i| {
             layer.cold = v.gdp_cold[i];
         }
-        self.cache.pos = v.mark_pos;
+        self.cache.pos = mark_pos;
         api.free(self.hidden);
         self.hidden = v.hidden;
         v.hidden = api.none;
         self.dropVerify();
+        if (self.offload_rt) |rt| {
+            if (self.offload_slot) |slot| rt.truncateSlot(slot, mark_pos, mark_pos -| 1) catch {};
+        }
     }
 };
 
@@ -284,11 +320,21 @@ pub const Model = struct {
     storage: trunk.Weights,
     weights: schema.ModelWeights,
     stream: ?*stream_mod.StreamEngine = null,
+    kv_offload: ?*offload.Runtime = null,
     s: api.Stream,
     mtp_enabled: bool,
     plain_keep_hidden: bool = true,
     own: Request,
     greedy_head: bool = true,
+    last_captured_slot: ?u8 = null,
+    last_captured_pos: usize = 0,
+    last_restoring_req: ?*Request = null,
+    last_kvp_restored_entry: u64 = 0,
+
+    fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+        var override_buf: [std.fs.max_path_bytes]u8 = undefined;
+        return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+    }
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         var c = cfg.mistral5 orelse return error.Mistral5ConfigMissing;
@@ -316,6 +362,37 @@ pub const Model = struct {
             break :blk try stream_mod.StreamEngine.init(a, std.Io.Threaded.global_single_threaded.io(), dir, &c, slots, cfg.expert_cache_bytes);
         } else null;
         errdefer if (expert_stream) |es| es.deinit();
+        const kv_off: ?*offload.Runtime = if (cfg.kv_offload_active) blk: {
+            const bill = @import("mistral5_bill.zig");
+            const mtp_on = c.mtp != null;
+            const geom = bill.pageGeometryFor(&c, mtp_on);
+            if (geom.offloaded_layers == 0 or geom.page_bytes == 0) break :blk null;
+            const n_slabs_u64 = cfg.kv_offload_slab_bytes / geom.page_bytes;
+            if (n_slabs_u64 == 0 or n_slabs_u64 > std.math.maxInt(u32)) return error.KvOffloadSlabTooSmall;
+            const conc = @max(cfg.max_concurrent, 1);
+            const admitted_c = bill.offloadAdmittedConcurrency(&c, mtp_on, cfg.kv_offload_slab_bytes, conc, 4);
+            if (admitted_c < conc or admitted_c > offload.max_slots_cap) return error.KvOffloadSlabTooSmall;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = resolveOffloadDir(io, &dir_buf);
+            @import("../io_util.zig").makeDirPath(io, dir) catch {};
+            const max_ctx: u64 = @max(cfg.contextCap(), c.max_pos);
+            const min_rps: u64 = @min(
+                offload.SlabLayout.init(c.dsa.fp8_kv_cache).rows_per_slab,
+                if (c.mtp) |h| offload.SlabLayout.init(h.dsa.fp8_kv_cache).rows_per_slab else offload.SlabLayout.fp8_rows_per_slab,
+            );
+            const max_pages: u32 = @intCast((max_ctx + min_rps - 1) / min_rps + 64);
+            break :blk offload.Runtime.create(a, .{
+                .cfg = c,
+                .mtp_enabled = mtp_on,
+                .geometry = geom,
+                .n_slabs = @intCast(n_slabs_u64),
+                .max_slots = @intCast(admitted_c),
+                .max_pages = max_pages,
+                .dir = dir,
+            }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
+        } else null;
+        errdefer if (kv_off) |rt| rt.destroy();
         var storage = w.*;
         for (vision_keys.items) |k| {
             if (storage.map.fetchRemove(k)) |kv| {
@@ -328,6 +405,7 @@ pub const Model = struct {
             if (!@import("sushi_device").current().has(.matrix_g17)) {
                 try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1);
             }
+            if (kv_off) |rt| try rt.warmKernels(s);
         }
         m.* = .{
             .allocator = a,
@@ -335,6 +413,7 @@ pub const Model = struct {
             .storage = storage,
             .weights = bound,
             .stream = expert_stream,
+            .kv_offload = kv_off,
             .s = s,
             .greedy_head = if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| @import("../io_util.zig").diagEnvValueOn(v) else true,
             .mtp_enabled = c.mtp != null,
@@ -343,6 +422,7 @@ pub const Model = struct {
                 .dim = c.dim,
                 .limit = c.max_pos,
                 .mtp_enabled = c.mtp != null,
+                .offload_rt = kv_off,
             },
         };
         w.* = remaining;
@@ -351,10 +431,17 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         self.own.deinit();
+        if (self.kv_offload) |rt| rt.destroy();
         if (self.stream) |st| st.deinit();
         self.weights.deinit(self.allocator);
         self.storage.deinit();
         self.allocator.destroy(self);
+    }
+
+    pub fn ensureOffload(self: *Model, r: *Request) !void {
+        if (self.kv_offload) |rt| {
+            _ = try r.attachOffload(rt);
+        }
     }
 
     pub fn request(self: *Model, ctx: *const trunk.ForwardCtx) *Request {
@@ -458,7 +545,10 @@ pub const Model = struct {
             batch[i] = .{ .req = r, .rows = n };
             total += n;
         }
-        for (groups) |g| try g.req.reserve(g.req.cache.pos + g.ids.len);
+        for (groups) |g| {
+            try self.ensureOffload(g.req);
+            try g.req.reserve(g.req.cache.pos + g.ids.len);
+        }
         const emb = try self.embed(ids[0..total]);
         defer api.free(emb);
         errdefer for (groups) |g| {
@@ -484,7 +574,10 @@ pub const Model = struct {
     }
 
     fn discardHandover(r: *Request) !void {
-        try r.cache.dsa[r.spec.dsa_count].clearRows(r.cache.pos -| 1, r.cache.pos);
+        const lo = r.cache.pos -| 1;
+        const hi = r.cache.pos;
+        try r.cache.dsa[r.spec.dsa_count].clearRows(lo, hi);
+        if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), lo, hi);
         api.free(r.hidden);
         r.hidden = api.none;
     }
@@ -505,6 +598,7 @@ pub const Model = struct {
             const first = @max(skip, @as(usize, @intFromBool(base == 0 or r.hidden.ctx == null)));
             const pos = (base + first) -| 1;
             try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
+            if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, pos);
             if (n > first) {
                 const e = try rows(emb, first, n);
                 defer api.free(e);
@@ -552,6 +646,7 @@ pub const Model = struct {
 
     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
         if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
+        try self.ensureOffload(r);
         try r.reserve(r.cache.pos + n);
     }
 
@@ -573,6 +668,9 @@ pub const Model = struct {
         defer api.free(h);
         try self.updateHistory(r, emb, h, n, rest, mtp.prime);
         try r.cache.advance(n);
+        if (n > 1 and rest == 0 and r.verify == null) {
+            if (r.offload_rt) |rt| if (r.offload_slot) |slot| rt.warmPrefillTail(slot, r.cache.pos, r.cache.pos -| 1);
+        }
         const take = if (mode == .all) n else 1;
         const selected = try rows(h, n - take, n);
         defer api.free(selected);
@@ -614,6 +712,9 @@ pub const Model = struct {
         }
         r.cache.pos = pos;
         r.dropVerify();
+        if (r.offload_rt) |rt| {
+            if (r.offload_slot) |slot| try rt.truncateSlot(slot, pos, pos -| 1);
+        }
     }
 };
 
@@ -631,6 +732,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     defer scope.end();
     if (ctx.cache.step == 0) r.reset();
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
+    try m.ensureOffload(r);
     const flat = try api.astype(ids, .uint32);
     defer api.free(flat);
     const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);

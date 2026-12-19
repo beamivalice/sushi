@@ -1,0 +1,820 @@
+//! Comprehensive unit & GPU tests for Mistral 5 SSD KV offload (`--kv-offload on`):
+//! 1. D97 billing on M1 Max 32 GB (`STQ-2bpw` at 32K / 64K / 128K / 256K), `arch/kv_offload`
+//!    dispatch, `reconfigSeats`, `cacheLayoutNamespace`, `coolerPipelineScope`.
+//! 2. Resident-vs-offload numerical parity across `visible <= 2048`, `visible > 2048` sparse
+//!    top-2048 selection, boundary-crossing chunks (`p0 < 2048 < p0 + T`), FP8 & BF16 layers,
+//!    Direct-LUT AND forced Split-CB SSD (with evictions + `pread` misses), decode (`T=1`),
+//!    MTP verify (`T=6`), and wide prefill (`T=32`).
+//! 3. Unsealed-tail MTP verify rollback (zero SSD writes), sealed boundary rollback (hydration),
+//!    and `clearRows` skipped priming.
+//! 4. Concurrent multi-slot (`c=2`) isolation.
+//! 5. Prefix cache `.kvp` sidecar snapshot + Direct-LUT & Two-FD overflow restore + `stateDigest`
+//!    byte-for-byte parity + `warmPrefillTail`.
+//! 6. `plan.Mode.dry` strict no-op and `ExternalEventAbort` / `resetAfterAbort` recovery.
+const std = @import("std");
+const testing = std.testing;
+const api = @import("../tensor/api.zig");
+const plan = @import("../tensor/plan/plan_api.zig");
+const arch_kv_offload = @import("../arch/kv_offload.zig");
+const model_mod = @import("../model.zig");
+const trunk = @import("../trunk.zig");
+const pc = @import("../prefix_cache.zig");
+const disk = @import("../kv_disk_cache.zig");
+const m5_arch = @import("arch.zig");
+const m5_cfg = @import("mistral5_config.zig");
+const m5_bill = @import("mistral5_bill.zig");
+const m5_state = @import("mistral5_state.zig");
+const m5_attn = @import("mistral5_attn.zig");
+const m5_idx = @import("mistral5_index.zig");
+const m5_model = @import("mistral5_model.zig");
+const m5_prefix = @import("mistral5_prefix.zig");
+const m5_offload = @import("mistral5_offload.zig");
+const fixtures = @import("mistral5_fixtures.zig");
+
+const Arr = api.Arr;
+const Hash = std.crypto.hash.sha2.Sha256;
+
+fn makeTinyConfig(a: std.mem.Allocator, fp8_trunk: bool, fp8_mtp: bool) !m5_cfg.Config {
+    var c = try m5_cfg.Config.parseParamsJson(a, fixtures.config);
+    c.dsa.fp8_kv_cache = fp8_trunk;
+    if (c.mtp) |*h| h.dsa.fp8_kv_cache = fp8_mtp;
+    c.n_heads = 16;
+    c.num_dsa_blocks = 2;
+    c.num_gdp_blocks = 1;
+    c.max_pos = 16384;
+    return c;
+}
+
+fn fillDeterministicBf16(buf: []u16, seed: u64) void {
+    var rng = std.Random.DefaultPrng.init(seed);
+    for (buf) |*v| {
+        const f: f32 = (rng.random().float(f32) - 0.5) * 2.0;
+        v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+    }
+}
+
+fn makeDeterministicPicks(a: std.mem.Allocator, p0: usize, t: usize, seed: u64) ![]i32 {
+    const out = try a.alloc(i32, t * m5_idx.topk);
+    var rng = std.Random.DefaultPrng.init(seed);
+    for (0..t) |r| {
+        const visible = p0 + r + 1;
+        const row = out[r * m5_idx.topk ..][0..m5_idx.topk];
+        if (visible <= m5_idx.topk) {
+            for (0..visible) |j| row[j] = @intCast(j);
+            for (visible..m5_idx.topk) |j| row[j] = -1;
+        } else {
+            // Mix deterministic strided spread (forces many distinct pages!) + current token.
+            const stride = @max(visible / m5_idx.topk, 1);
+            for (0..m5_idx.topk) |j| {
+                const base_idx = (j * stride + rng.random().uintLessThan(usize, stride)) % visible;
+                row[j] = @intCast(base_idx);
+            }
+            row[0] = @intCast(visible - 1);
+        }
+    }
+    return out;
+}
+
+fn expectBf16Close(want: []const u16, got: []const u16, tol: f32) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        const wf: f32 = @bitCast(@as(u32, w) << 16);
+        const gf: f32 = @bitCast(@as(u32, g) << 16);
+        try testing.expectApproxEqAbs(wf, gf, tol);
+    }
+}
+
+// ── Test 1: D97 Billing on M1 Max 32 GB + arch/kv_offload + namespaces + reconfigSeats ──────
+
+test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arch/kv_offload, namespaces, and pipeline scope" {
+    const a = testing.allocator;
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1 << 30;
+
+    var nano = try m5_cfg.Config.parseParamsJson(a, fixtures.config);
+    defer nano.deinit(a);
+    nano.pack = .{ .expert_format = .pair1 };
+    nano.applyRuntimeFlags(true); // MTP FP8 default (matches arch.parseConfig)
+
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "mistral5",
+        .mistral5 = nano,
+        .stream_mtp_head = true,
+        .expert_streaming = true,
+        .expert_resident = true,
+        .max_concurrent = 1,
+        .max_position_embeddings = nano.max_pos,
+    };
+    @import("../cooler_side.zig").forTest(&cfg, true);
+
+    // 1. arch/kv_offload discovery & PageGeometry.
+    try testing.expect(arch_kv_offload.archDeclared("mistral5"));
+    try testing.expect(arch_kv_offload.archDeclared("mistral_large5"));
+    try testing.expect(arch_kv_offload.supported(&cfg));
+    const geom = arch_kv_offload.pageGeometry(&cfg, 8);
+    try testing.expectEqual(@as(u32, 16384), geom.page_bytes);
+    try testing.expectEqual(@as(u16, 31), geom.page_tokens);
+    try testing.expectEqual(@as(u16, 9), geom.offloaded_layers); // 8 trunk + 1 MTP
+    try testing.expectEqual(@as(u32, 2048), geom.max_unique_pages_per_window);
+    try testing.expectEqual(@as(u16, 2), geom.max_pinned_windows);
+    try testing.expectEqual(@as(u32, 9 * 132), geom.summary_bytes_per_token);
+
+    // 2. Plan on M1 Max 32 GB post-weights headroom (~25.5 GiB weights, 29 GiB wired limit -> 3.5 GiB headroom).
+    const weights_bytes: u64 = (25 * GiB) + (512 * MiB);
+    const wired_limit: u64 = 29 * GiB;
+    const headroom: u64 = wired_limit - weights_bytes; // 3.5 GiB
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, headroom, 0);
+    try testing.expect(cfg.kv_offload_active);
+    // cap = headroom / 6 (~597 MiB), min_bytes = (27 + 4096 + 4) * 16 KiB (~64.5 MiB).
+    try testing.expect(cfg.kv_offload_slab_bytes >= 64 * MiB);
+    try testing.expect(cfg.kv_offload_slab_bytes <= 640 * MiB);
+    try testing.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes % 16384);
+    try testing.expect(m5_bill.offloadAdmittedConcurrency(&nano, true, cfg.kv_offload_slab_bytes, 1, 4) == 1);
+
+    // 3. Verify M1 Max 32 GB total memory (weights + slab_pool + requestBill) fits comfortably across 32K..256K!
+    const dev = @import("sushi_device");
+    const no_nax = dev.forceMatrix(false);
+    defer no_nax.end();
+    var off_cfg = cfg;
+    var res_cfg = cfg;
+    res_cfg.kv_offload_active = false;
+    res_cfg.kv_offload_slab_bytes = 0;
+
+    const terms_off = m5_bill.ledgerTerms(&off_cfg, 8, 2048).?;
+    const terms_res = m5_bill.ledgerTerms(&res_cfg, 8, 2048).?;
+    try testing.expectEqual(@as(u64, 9 * 132 + 2), terms_off.per_token); // 1,190 B/tok!
+    try testing.expectEqual(@as(u64, 9 * (528 + 132)), terms_res.per_token); // 5,940 B/tok!
+    try testing.expect(terms_off.per_token * 4 < terms_res.per_token);
+
+    for ([_]u32{ 32768, 65536, 131072, 262144 }) |ctx| {
+        const req_off = m5_bill.requestBill(&off_cfg, ctx, 0, 8, 2048, .{ .mtp_on = true }).?;
+        const total_off = weights_bytes + cfg.kv_offload_slab_bytes + req_off;
+        try testing.expect(total_off < wired_limit);
+        // Checkpoint reserve also drops offloaded KV from RAM.
+        const cp_off = m5_prefix.checkpointReserve(&off_cfg, ctx, 2048);
+        const cp_res = m5_prefix.checkpointReserve(&res_cfg, ctx, 2048);
+        try testing.expect(cp_off < cp_res / 3);
+    }
+
+    // 4. SSD spill bill accurately distinguishes RAM-resident 64K (0 live spill) vs 256K (~1.2 GiB spill).
+    const spill_64k = arch_kv_offload.ssdSpillBill(&off_cfg, 8, 65536, 1, 50 * GiB);
+    try testing.expect(spill_64k.active and spill_64k.fits);
+    try testing.expectEqual(@as(u64, 0), spill_64k.live_spill_bytes);
+    const spill_256k = arch_kv_offload.ssdSpillBill(&off_cfg, 8, 262144, 1, 50 * GiB);
+    try testing.expect(spill_256k.active and spill_256k.fits);
+    try testing.expect(spill_256k.live_spill_bytes > 1 * GiB and spill_256k.live_spill_bytes < 2 * GiB);
+
+    // 5. Namespace & coolerPipelineScope separate offload on vs off.
+    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v1-kvoff1", m5_arch.cacheLayoutNamespace(&off_cfg).?);
+    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v1", m5_arch.cacheLayoutNamespace(&res_cfg).?);
+    const scope_on = m5_arch.coolerPipelineScope(&off_cfg);
+    const scope_off = m5_arch.coolerPipelineScope(&res_cfg);
+    try testing.expect(!std.mem.eql(u8, &scope_on, &scope_off));
+
+    // 6. Heterogeneous FP8 trunk + BF16 MTP spill calculation.
+    var het = off_cfg;
+    het.mistral5.?.mtp.?.dsa.fp8_kv_cache = false;
+    const spill_fp8 = arch_kv_offload.spillBytesPerRequest(&off_cfg, 8, 65536);
+    const spill_het = arch_kv_offload.spillBytesPerRequest(&het, 8, 65536);
+    try testing.expect(spill_het > spill_fp8);
+}
+
+// ── Test 2: Resident-vs-Offload Numerical Parity (FP8 + BF16, Direct-LUT + Split-CB SSD) ─────
+
+fn runAttentionParityCase(allow_direct_lut: bool, fp8_layer0: bool, fp8_layer1: bool) !void {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    var c = try makeTinyConfig(a, fp8_layer0, fp8_layer1);
+    defer c.deinit(a);
+    // Use 2 trunk layers (layer 0 = fp8_layer0) + 1 MTP layer (layer 2 = fp8_layer1).
+    const geom = m5_bill.pageGeometryFor(&c, true);
+    try testing.expectEqual(@as(u16, 3), geom.offloaded_layers);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    // Pool sized right above `requiredSlabs(1, 4)` when testing Split-CB so evictions/SSD preads exercise cleanly!
+    const n_slabs: u32 = if (allow_direct_lut) 4600 else @intCast(geom.requiredSlabs(1, 4) + 64);
+    const rt = try m5_offload.Runtime.create(a, .{
+        .cfg = c,
+        .mtp_enabled = true,
+        .geometry = geom,
+        .n_slabs = n_slabs,
+        .max_slots = 1,
+        .max_pages = 512,
+        .dir = dir,
+        .register_cooler_hooks = false,
+        .allow_direct_lut = allow_direct_lut,
+    });
+    defer rt.destroy();
+    try rt.warmKernels(s);
+
+    const req_slot = try rt.allocSlot();
+    defer rt.freeSlot(req_slot);
+
+    const total_len: usize = 2120; // crosses 2048 threshold!
+    const n_heads: usize = c.n_heads; // 16
+
+    // Allocate resident contiguous KV caches for layer 0 (trunk) and layer 2 (MTP).
+    const res_kv0 = try api.zeros(&.{ @intCast(total_len + 16), if (fp8_layer0) m5_attn.fp8_row_bytes else m5_attn.bf16_row_bytes }, .uint8);
+    defer api.free(res_kv0);
+    const res_kv2 = try api.zeros(&.{ @intCast(total_len + 16), if (fp8_layer1) m5_attn.fp8_row_bytes else m5_attn.bf16_row_bytes }, .uint8);
+    defer api.free(res_kv2);
+
+    // Chunks testing:
+    //  1) prefill `visible <= 2048` (0..1024, 1024..2000) -> dense LUT / Direct-LUT
+    //  2) boundary-crossing prefill `p0 < 2048 < p0 + t` (2000..2096, T=96) -> MMA on NAX / smat16 on non-NAX!
+    //  3) MTP verify `T=6` at `p0=2096` (uses `split_slab` + `fetchSpeculative`!)
+    //  4) decode `T=1` at `p0=2102..2105` (uses `split_slab` + Phase-1 predictive prefetch!)
+    const chunks = [_]struct { p0: usize, t: usize, is_prefill: bool, is_verify: bool }{
+        .{ .p0 = 0, .t = 1024, .is_prefill = true, .is_verify = false },
+        .{ .p0 = 1024, .t = 976, .is_prefill = true, .is_verify = false },
+        .{ .p0 = 2000, .t = 96, .is_prefill = true, .is_verify = false },
+        .{ .p0 = 2096, .t = 6, .is_prefill = false, .is_verify = true },
+        .{ .p0 = 2102, .t = 1, .is_prefill = false, .is_verify = false },
+        .{ .p0 = 2103, .t = 1, .is_prefill = false, .is_verify = false },
+    };
+
+    for (chunks, 0..) |ch, ci| {
+        const q_buf = try a.alloc(u16, ch.t * n_heads * 256);
+        defer a.free(q_buf);
+        const k_buf = try a.alloc(u16, ch.t * 256);
+        defer a.free(k_buf);
+        const v_buf = try a.alloc(u16, ch.t * 256);
+        defer a.free(v_buf);
+        fillDeterministicBf16(q_buf, 100 + ci);
+        fillDeterministicBf16(k_buf, 200 + ci);
+        fillDeterministicBf16(v_buf, 300 + ci);
+
+        const q = try api.newData(q_buf.ptr, &.{ @intCast(ch.t), @intCast(n_heads * 256) }, .bfloat16);
+        defer api.free(q);
+        const k = try api.newData(k_buf.ptr, &.{ @intCast(ch.t), 256 }, .bfloat16);
+        defer api.free(k);
+        const v = try api.newData(v_buf.ptr, &.{ @intCast(ch.t), 256 }, .bfloat16);
+        defer api.free(v);
+
+        const need_picks = ch.p0 + ch.t > m5_idx.topk;
+        var picks_host: ?[]i32 = null;
+        defer if (picks_host) |ph| a.free(ph);
+        var picks_arr: ?Arr = null;
+        defer if (picks_arr) |pa| api.free(pa);
+        if (need_picks) {
+            picks_host = try makeDeterministicPicks(a, ch.p0, ch.t, 400 + ci);
+            picks_arr = try api.newData(picks_host.?.ptr, &.{ @intCast(ch.t), m5_idx.topk }, .int32);
+        }
+
+        // Check BOTH layer 0 (trunk) and layer 2 (MTP, possibly BF16!).
+        for ([_]struct { ord: u8, res_kv: Arr }{ .{ .ord = 0, .res_kv = res_kv0 }, .{ .ord = 2, .res_kv = res_kv2 } }) |layer| {
+            const y_res = try m5_attn.attention(q, k, v, layer.res_kv, @intCast(ch.p0), picks_arr);
+            defer api.free(y_res);
+
+            var prep = try rt.prepareAttention(req_slot, layer.ord, ch.p0, ch.t, picks_arr, ch.is_prefill, ch.is_verify);
+            defer prep.deinit();
+            const y_off = try rt.finishAttention(&prep, q, k, v, picks_arr, api.none, ch.is_prefill, ch.is_verify);
+            defer api.free(y_off);
+
+            const want = try api.data(u16, y_res);
+            const got = try api.data(u16, y_off);
+            // Exact same FP8/BF16 arithmetic & reduction order -> exact BF16 match!
+            try expectBf16Close(want, got, 1e-4);
+        }
+    }
+
+    try rt.flushEpoch();
+    const ctr = rt.counters();
+    if (allow_direct_lut) {
+        try testing.expect(ctr.direct_lut_hits > 0);
+        try testing.expectEqual(@as(u64, 0), ctr.jobs_resolved);
+    } else {
+        try testing.expect(ctr.jobs_resolved > 0);
+        try testing.expectEqual(@as(u64, 0), ctr.worker_errors);
+    }
+}
+
+test "mistral5 offload: resident-vs-offload parity in Direct-LUT mode (FP8 trunk + BF16 MTP)" {
+    try runAttentionParityCase(true, true, false);
+}
+
+test "mistral5 offload: resident-vs-offload parity in Split-CB SSD mode (FP8 trunk + BF16 MTP)" {
+    try runAttentionParityCase(false, true, false);
+}
+
+test "mistral5 offload: resident-vs-offload parity in Split-CB SSD mode (all FP8)" {
+    try runAttentionParityCase(false, true, true);
+}
+
+// ── Test 3: MTP Verify Rollback (Zero-SSD Fast Path + Boundary Hydration) + clearRows ────────
+
+test "mistral5 offload: MTP verify rollback (unsealed tail & sealed boundary) and clearRows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    var c = try makeTinyConfig(a, true, false);
+    defer c.deinit(a);
+    const geom = m5_bill.pageGeometryFor(&c, true);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const rt = try m5_offload.Runtime.create(a, .{
+        .cfg = c,
+        .mtp_enabled = true,
+        .geometry = geom,
+        .n_slabs = @intCast(geom.requiredSlabs(1, 4) + 32),
+        .max_slots = 1,
+        .max_pages = 256,
+        .dir = dir,
+        .register_cooler_hooks = false,
+        .allow_direct_lut = false,
+    });
+    defer rt.destroy();
+
+    const slot = try rt.allocSlot();
+    defer rt.freeSlot(slot);
+
+    // Append 100 rows to layer 0 (FP8: pages 0..3, pages 0..1 sealed, 2..3 unsealed tails).
+    const k100_buf = try a.alloc(u16, 100 * 256);
+    defer a.free(k100_buf);
+    const v100_buf = try a.alloc(u16, 100 * 256);
+    defer a.free(v100_buf);
+    fillDeterministicBf16(k100_buf, 701);
+    fillDeterministicBf16(v100_buf, 702);
+    const k100 = try api.newData(k100_buf.ptr, &.{ 100, 256 }, .bfloat16);
+    defer api.free(k100);
+    const v100 = try api.newData(v100_buf.ptr, &.{ 100, 256 }, .bfloat16);
+    defer api.free(v100);
+
+    try rt.appendKv(slot, 0, k100, v100, 0);
+    try rt.flushEpoch();
+    const before_ref = try a.alloc(u8, 100 * 528);
+    defer a.free(before_ref);
+    try rt.readRowsHost(slot, 0, 100, before_ref);
+
+    // 1. Append 8 speculative verify rows (100..108), then roll back to 102 (unsealed tail fast path!).
+    const k8 = try api.slice(k100, &.{ 0, 0 }, &.{ 8, 256 }, &.{ 1, 1 });
+    defer api.free(k8);
+    const v8 = try api.slice(v100, &.{ 0, 0 }, &.{ 8, 256 }, &.{ 1, 1 });
+    defer api.free(v8);
+    const pwrites_before = rt.stats().pwrites;
+    try rt.appendKv(slot, 0, k8, v8, 100);
+    try rt.truncateLayer(slot, 0, 100);
+    try testing.expectEqual(pwrites_before, rt.stats().pwrites); // zero SSD writes!
+    try testing.expectEqual(@as(usize, 100), rt.layerState(slot, 0).used_rows);
+
+    // Verify rows 0..100 match byte-for-byte after rollback.
+    const after_fast = try a.alloc(u8, 100 * 528);
+    defer a.free(after_fast);
+    try rt.readRowsHost(slot, 0, 100, after_fast);
+    try testing.expectEqualSlices(u8, before_ref, after_fast);
+
+    // 2. Roll back deep into a sealed partial boundary page (row 40 -> page 1, sub_row 9!).
+    try rt.truncateLayer(slot, 0, 40);
+    try testing.expectEqual(@as(usize, 40), rt.layerState(slot, 0).used_rows);
+    const after_deep = try a.alloc(u8, 40 * 528);
+    defer a.free(after_deep);
+    try rt.readRowsHost(slot, 0, 40, after_deep);
+    try testing.expectEqualSlices(u8, before_ref[0 .. 40 * 528], after_deep);
+
+    // Resume appending from row 40 and confirm rows 0..48 are intact.
+    try rt.appendKv(slot, 0, k8, v8, 40);
+    const after_resume = try a.alloc(u8, 48 * 528);
+    defer a.free(after_resume);
+    try rt.readRowsHost(slot, 0, 48, after_resume);
+    try testing.expectEqualSlices(u8, before_ref[0 .. 40 * 528], after_resume[0 .. 40 * 528]);
+    try testing.expectEqualSlices(u8, before_ref[0 .. 8 * 528], after_resume[40 * 528 .. 48 * 528]);
+
+    // 3. `clearRows` zeroes skipped priming rows cleanly on BF16 MTP layer 2 (`rps = 16`).
+    try rt.clearRows(slot, 2, 0, 50);
+    const zeros_mtp = try a.alloc(u8, 50 * 1024);
+    defer a.free(zeros_mtp);
+    try rt.readRowsHost(slot, 2, 50, zeros_mtp);
+    for (zeros_mtp) |b| try testing.expectEqual(@as(u8, 0), b);
+}
+
+// ── Test 4: Concurrent Multi-Slot Isolation (`c = 2`) & `reconfigSeats` ──────────────────────
+
+test "mistral5 offload: concurrent multi-slot (c=2) isolation and reconfigSeats admission cap" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    var c = try makeTinyConfig(a, true, true);
+    defer c.deinit(a);
+    const geom = m5_bill.pageGeometryFor(&c, false); // 2 trunk layers
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const n_slabs: u32 = @intCast(geom.requiredSlabs(2, 4) + 32);
+    const rt = try m5_offload.Runtime.create(a, .{
+        .cfg = c,
+        .mtp_enabled = false,
+        .geometry = geom,
+        .n_slabs = n_slabs,
+        .max_slots = 2,
+        .max_pages = 256,
+        .dir = dir,
+        .register_cooler_hooks = false,
+        .allow_direct_lut = false,
+    });
+    defer rt.destroy();
+
+    try testing.expect(rt.canAccommodateConcurrency(1));
+    try testing.expect(rt.canAccommodateConcurrency(2));
+    try testing.expect(!rt.canAccommodateConcurrency(3));
+    try testing.expect(!rt.canAccommodateConcurrency(0));
+    try testing.expectEqual(@as(u32, 2), rt.maxAdmittedConcurrency());
+
+    const s0 = try rt.allocSlot();
+    defer rt.freeSlot(s0);
+    const s1 = try rt.allocSlot();
+    defer rt.freeSlot(s1);
+    try testing.expect(s0 != s1);
+    try testing.expectError(error.NoSlots, rt.allocSlot());
+
+    // Write distinct data to slot 0 and slot 1, verify zero cross-slot aliasing!
+    const raw0 = try a.alloc(u8, 70 * 528);
+    defer a.free(raw0);
+    const raw1 = try a.alloc(u8, 70 * 528);
+    defer a.free(raw1);
+    for (raw0, 0..) |*b, i| b.* = @truncate((i * 11 + 3) % 251);
+    for (raw1, 0..) |*b, i| b.* = @truncate((i * 17 + 19) % 241);
+    try rt.writeRowsHost(s0, 0, 70, raw0);
+    try rt.writeRowsHost(s1, 0, 70, raw1);
+
+    const got0 = try a.alloc(u8, 70 * 528);
+    defer a.free(got0);
+    const got1 = try a.alloc(u8, 70 * 528);
+    defer a.free(got1);
+    try rt.readRowsHost(s0, 0, 70, got0);
+    try rt.readRowsHost(s1, 0, 70, got1);
+    try testing.expectEqualSlices(u8, raw0, got0);
+    try testing.expectEqualSlices(u8, raw1, got1);
+}
+
+// ── Test 5: Prefix Cache `.kvp` Sidecar Save/Restore (Direct-LUT & Two-FD) + Tail Warm-Up ────
+
+test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two-FD), stateDigest parity, and tail warm-up" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    var c = try makeTinyConfig(a, true, false);
+    defer c.deinit(a);
+    const geom = m5_bill.pageGeometryFor(&c, true); // 2 trunk FP8 + 1 MTP BF16
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const rt = try m5_offload.Runtime.create(a, .{
+        .cfg = c,
+        .mtp_enabled = true,
+        .geometry = geom,
+        .n_slabs = @intCast(geom.requiredSlabs(2, 4) + 256),
+        .max_slots = 2,
+        .max_pages = 256,
+        .dir = base,
+        .register_cooler_hooks = false,
+        .allow_direct_lut = true,
+    });
+    defer rt.destroy();
+
+    const spec: m5_state.Spec = .{
+        .gdp_count = 1,
+        .dsa_count = 2,
+        .gdp_heads = 1,
+        .trunk_fp8_kv = true,
+        .mtp_fp8_kv = false,
+    };
+    const pos: usize = 540; // >= MIN_PERSIST_TOKENS (512), non-aligned for BOTH rps=31 (540 % 31 = 13) and rps=16 (539 % 16 = 11)!
+    var tokens: [pos + 1]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(2000 + i);
+
+    // Populate a resident reference request and an identical offloaded request.
+    var res_req: m5_model.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer res_req.deinit();
+    try res_req.reserve(pos);
+
+    var off_req: m5_model.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024, .offload_rt = rt };
+    defer off_req.deinit();
+    try off_req.reserve(pos);
+    try testing.expect(off_req.cache.dsa[0].kv.ctx == null); // zero contiguous KV allocated!
+    try testing.expect(off_req.residentBytes() < res_req.residentBytes());
+
+    {
+        // Fill identical GDP state + hidden.
+        const g_res = &res_req.cache.gdpSlice()[0];
+        const g_off = &off_req.cache.gdpSlice()[0];
+        const h_shape = api.getShape(g_res.hist);
+        const s_shape = api.getShape(g_res.state);
+        const h_data = try a.alloc(f32, @intCast(h_shape[0] * h_shape[1]));
+        defer a.free(h_data);
+        for (h_data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 19)) * 0.25;
+        const s_data = try a.alloc(f32, @intCast(s_shape[0] * s_shape[1] * s_shape[2]));
+        defer a.free(s_data);
+        for (s_data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 23)) * 0.125 - 1.0;
+        const ha = try api.newData(h_data.ptr, h_shape, .float32);
+        defer api.free(ha);
+        const sa = try api.newData(s_data.ptr, s_shape, .float32);
+        defer api.free(sa);
+        try api.copyInto(g_res.hist, ha);
+        try api.copyInto(g_res.state, sa);
+        try api.copyInto(g_off.hist, ha);
+        try api.copyInto(g_off.state, sa);
+        g_res.cold = false;
+        g_off.cold = false;
+
+        const hid_bf16 = [_]u16{ 0x3F00, 0xBF80, 0x4000, 0xBE80 };
+        res_req.hidden = try api.newData(&hid_bf16, &.{ 1, 4 }, .bfloat16);
+        off_req.hidden = try api.newData(&hid_bf16, &.{ 1, 4 }, .bfloat16);
+
+        // Fill identical DSA index & KV rows across all 3 layers (trunk 0, 1 = pos rows; MTP 2 = pos - 1 rows).
+        for (0..3) |li| {
+            const n = if (li == 2) pos - 1 else pos;
+            const kw: usize = @intCast(res_req.cache.kvWidth(li));
+            const iw: usize = @intCast(m5_state.index_width);
+            const kv_bytes = try a.alloc(u8, n * kw);
+            defer a.free(kv_bytes);
+            const idx_bytes = try a.alloc(u8, n * iw);
+            defer a.free(idx_bytes);
+            for (kv_bytes, 0..) |*b, i| b.* = @truncate((i * (13 + li * 4) + 7) % 251);
+            for (idx_bytes, 0..) |*b, i| b.* = @truncate((i * (17 + li * 4) + 3) % 241);
+
+            const kva = try api.newData(kv_bytes.ptr, &.{ @intCast(n), @intCast(kw) }, .uint8);
+            defer api.free(kva);
+            const idxa = try api.newData(idx_bytes.ptr, &.{ @intCast(n), @intCast(iw) }, .uint8);
+            defer api.free(idxa);
+
+            try m5_model.copyRows(res_req.cache.dsaSlice()[li].kv, kva, n);
+            try m5_model.copyRows(res_req.cache.dsaSlice()[li].index, idxa, n);
+            try rt.writeRowsHost(off_req.offload_slot.?, @intCast(li), n, kv_bytes);
+            try m5_model.copyRows(off_req.cache.dsaSlice()[li].index, idxa, n);
+        }
+        res_req.cache.pos = pos;
+        off_req.cache.pos = pos;
+    }
+
+    // stateDigest must match resident byte-for-byte!
+    var h_res = Hash.init(.{});
+    var h_off = Hash.init(.{});
+    try m5_prefix.stateDigest(&res_req, &h_res, s);
+    try m5_prefix.stateDigest(&off_req, &h_off, s);
+    const want_digest = h_res.finalResult();
+    try testing.expectEqualSlices(u8, &want_digest, &h_off.finalResult());
+
+    // Commit to DiskTier with `kvp_required = true` + `.kvp` sidecar!
+    var hc = pc.HotPrefixCache.initWithMem(a, 0, 0);
+    hc.arrays_on = s;
+    hc.disk = try disk.DiskTier.init(a, testing.io, base, "m5-offload-pc", 64 << 20, 128);
+    defer hc.deinit();
+    hc.disk.?.arrays_on = s;
+    var mc: model_mod.ModelConfig = .{ .model_type = "mistral5", .mistral5 = c, .kv_offload_active = true };
+    try m5_prefix.setDiskGrownSpec(a, &mc, &hc.disk.?);
+    try testing.expect(hc.disk.?.kvp_required);
+
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+    empty_kv.step = pos;
+    const cps = try a.alloc(trunk.SSMCheckpoint, 1);
+    cps[0] = try m5_prefix.captureRequestForDisk(a, &off_req, pos, s);
+    try testing.expect(cps[0].layers[1].conv_state.ctx == null); // KV omitted from checkpoint!
+
+    const st = try hc.commitWithMediaState(&empty_kv, &tokens, false, 0, 0, null, cps, null, null, pos + 1);
+    try testing.expectEqual(pc.CommitStatus{ .disk_only = pos + 1 }, st);
+    hc.flushPendingDisk(s);
+    const eid = hc.disk_only_written_id orelse hc.disk.?.last_store_id orelse return error.TestExpectedEntryId;
+
+    var kvp_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = try hc.disk.?.kvpDirPath(&kvp_dir_buf);
+    try testing.expect(try rt.snapshotSlotToKvp(off_req.offload_slot.?, kvp_dir, eid, &.{ pos, pos, pos - 1 }));
+    try hc.disk.?.adoptSealedKvp(eid, null, 0, 0);
+
+    // 1. Restore via Direct-LUT fast path (`planDiskRestore` stepped) and verify digest parity!
+    {
+        var dst: m5_model.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024, .offload_rt = rt };
+        defer dst.deinit();
+        var dst_kv = try trunk.KVCache.init(a, 0);
+        defer dst_kv.deinit();
+        const planned = m5_prefix.planDiskRestore(&hc, &hc.disk.?, &dst, &dst_kv, 0, &tokens, false, .{}) orelse return error.TestExpectedRestore;
+        try testing.expect(planned.pending);
+        while (try hc.stepRestore(4096)) {}
+        var off_out: usize = 0;
+        const fin = hc.finishRestore(&off_out, null) orelse return error.TestExpectedRestore;
+        try testing.expectEqual(pos, fin.matched);
+        try testing.expectEqual(pos, dst.cache.pos);
+        var got_h = Hash.init(.{});
+        try m5_prefix.stateDigest(&dst, &got_h, s);
+        try testing.expectEqualSlices(u8, &want_digest, &got_h.finalResult());
+    }
+
+    // 2. Force Split-CB (Two-FD overflow path with boundary hydration + tail warm-up!) and verify digest parity!
+    rt.transitionDirectToSsd();
+    try testing.expect(!rt.direct_lut_enabled);
+    {
+        var dst: m5_model.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024, .offload_rt = rt };
+        defer dst.deinit();
+        var dst_kv = try trunk.KVCache.init(a, 0);
+        defer dst_kv.deinit();
+        const res = m5_prefix.restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, &tokens, false, .{}, null, s) orelse return error.TestExpectedRestore;
+        try testing.expectEqual(pos, res.matched);
+        try testing.expectEqual(pos, dst.cache.pos);
+        try testing.expect(rt.kvp_pins[dst.offload_slot.?] != null); // Two-FD base pinned!
+        var got_h = Hash.init(.{});
+        try m5_prefix.stateDigest(&dst, &got_h, s);
+        try testing.expectEqualSlices(u8, &want_digest, &got_h.finalResult());
+    }
+}
+
+// ── Test 6: `plan.Mode.dry` Strict No-Op & Error Abort Recovery ──────────────────────────────
+
+test "mistral5 offload: plan.Mode.dry strict no-op and ExternalEventAbort resetAfterAbort recovery" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    var c = try makeTinyConfig(a, true, true);
+    defer c.deinit(a);
+    const geom = m5_bill.pageGeometryFor(&c, false);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const rt = try m5_offload.Runtime.create(a, .{
+        .cfg = c,
+        .mtp_enabled = false,
+        .geometry = geom,
+        .n_slabs = @intCast(geom.requiredSlabs(1, 4) + 16),
+        .max_slots = 1,
+        .max_pages = 128,
+        .dir = dir,
+        .register_cooler_hooks = false,
+        .allow_direct_lut = false,
+    });
+    defer rt.destroy();
+
+    const slot = try rt.allocSlot();
+    defer rt.freeSlot(slot);
+
+    // 1. `plan.Mode.dry` must emit 0 events, 0 jobs, 0 allocations.
+    const k1 = try api.zeros(&.{ 1, 256 }, .bfloat16);
+    defer api.free(k1);
+    const q1 = try api.zeros(&.{ 1, 16 * 256 }, .bfloat16);
+    defer api.free(q1);
+    {
+        var rec = plan.Recorder.begin(a);
+        defer rec.deinit();
+        var drv: plan.Driver = .{ .gpa = a };
+        defer drv.deinit();
+        try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+        defer api.core_mod.endRecording() catch {};
+        try testing.expect(api.core_mod.dryOn());
+        try rt.appendKv(slot, 0, k1, k1, 0);
+        var prep_dry = try rt.prepareAttention(slot, 0, 0, 1, null, false, false);
+        defer prep_dry.deinit();
+        try testing.expectEqual(@as(u64, 0), prep_dry.seq);
+        try testing.expectEqual(@as(u64, 0), rt.counters().jobs_resolved);
+        try testing.expectEqual(@as(u64, 0), rt.stats().preads);
+        try testing.expectEqual(@as(u64, 0), rt.stats().pwrites);
+    }
+
+    // 2. Abort poisons runtime & advances `ev_cpu_ready`; `resetAfterAbort` re-arms cleanly!
+    rt.poisoned.store(true, .release);
+    rt.manager.poison();
+    try testing.expectError(error.Poisoned, rt.waitReady(1));
+    rt.resetAfterAbort();
+    try testing.expect(!rt.poisoned.load(.acquire));
+
+    // Verify normal Split-CB resolve works after recovery.
+    try rt.appendKv(slot, 0, k1, k1, 0);
+    var prep = try rt.prepareAttention(slot, 0, 0, 1, null, false, false);
+    defer prep.deinit();
+    const y = try rt.finishAttention(&prep, q1, k1, k1, null, api.none, false, false);
+    defer api.free(y);
+    try api.evalAll(&.{y});
+    try rt.flushEpoch();
+    try testing.expect(rt.counters().jobs_resolved >= 1);
+    try testing.expectEqual(@as(u64, 0), rt.counters().worker_errors);
+}
+
+// ── Test 7: Zero Late Pipeline Compiles After `rt.warmKernels` (NAX & Apple7 Fallback) ───────
+
+test "mistral5 offload: warmKernels eliminates late pipeline compiles across decode, verify, and prefill" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    var c = try makeTinyConfig(a, true, false); // trunk FP8 + MTP BF16
+    defer c.deinit(a);
+    const geom = m5_bill.pageGeometryFor(&c, true);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const rt = try m5_offload.Runtime.create(a, .{
+        .cfg = c,
+        .mtp_enabled = true,
+        .geometry = geom,
+        .n_slabs = @intCast(geom.requiredSlabs(1, 4) + 32),
+        .max_slots = 1,
+        .max_pages = 256,
+        .dir = dir,
+        .register_cooler_hooks = false,
+        .allow_direct_lut = true,
+    });
+    defer rt.destroy();
+    try rt.warmKernels(s);
+
+    const late_before = api.engine.latePipelines();
+    const slot = try rt.allocSlot();
+    defer rt.freeSlot(slot);
+
+    // Exercise FP8 (layer 0) and BF16 (layer 2) across wide prefill (T=32, MMA/smat16),
+    // decode (T=1, split at p0>=256), and MTP verify (T=6, split group_heads=4).
+    const q32 = try api.zeros(&.{ 32, 16 * 256 }, .bfloat16);
+    defer api.free(q32);
+    const k32 = try api.zeros(&.{ 32, 256 }, .bfloat16);
+    defer api.free(k32);
+    const q1 = try api.zeros(&.{ 1, 16 * 256 }, .bfloat16);
+    defer api.free(q1);
+    const k1 = try api.zeros(&.{ 1, 256 }, .bfloat16);
+    defer api.free(k1);
+    const q6 = try api.zeros(&.{ 6, 16 * 256 }, .bfloat16);
+    defer api.free(q6);
+    const k6 = try api.zeros(&.{ 6, 256 }, .bfloat16);
+    defer api.free(k6);
+
+    for ([_]u8{ 0, 2 }) |li| {
+        // Prefill 9 chunks of 32 = 288 rows (triggers MMA/smat16 + crosses p0>=256 for split).
+        var p0: usize = 0;
+        while (p0 < 288) : (p0 += 32) {
+            var prep = try rt.prepareAttention(slot, li, p0, 32, null, true, false);
+            defer prep.deinit();
+            const y = try rt.finishAttention(&prep, q32, k32, k32, null, api.none, true, false);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+        // Decode T=1 at p0=288 (hits split_slab group_heads=1).
+        {
+            var prep = try rt.prepareAttention(slot, li, 288, 1, null, false, false);
+            defer prep.deinit();
+            const y = try rt.finishAttention(&prep, q1, k1, k1, null, api.none, false, false);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+        // MTP verify T=6 at p0=289 (hits split_slab group_heads=4 for FP8, single for BF16).
+        {
+            var prep = try rt.prepareAttention(slot, li, 289, 6, null, false, true);
+            defer prep.deinit();
+            const y = try rt.finishAttention(&prep, q6, k6, k6, null, api.none, false, true);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+    }
+    try rt.flushEpoch();
+    try testing.expectEqual(late_before, api.engine.latePipelines());
+}
