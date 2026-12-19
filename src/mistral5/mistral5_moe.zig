@@ -60,38 +60,72 @@ pub const gate_source =
 pub const gate_mma_source =
     \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
     \\uint T=shortcut_shape[0], E=gate_shape[0], K=gate_shape[1];
-    \\uint t=threadgroup_position_in_grid.y*16, e=threadgroup_position_in_grid.x*32;
-    \\uint tid=sg*32+lane, row=tid/8, col=tid%8*4;
-    \\threadgroup half A_s[16][40], B_s[32][40];
-    \\simdgroup_float8x8 acc[2];
-    \\for(uint j=0;j<2;j++)
-    \\    acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    \\uint k=0;
-    \\do {
-    \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=k+col<K ?
-    \\        half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(min(t+row,T-1))*K+k+col)),float4(-65504.0f),float4(65504.0f))):half4(0);
+    \\uint t=threadgroup_position_in_grid.y*64, e=threadgroup_position_in_grid.x*64;
+    \\uint tid=sg*32+lane, row=tid/4, col=(tid%4)*8;
+    \\uint arow=min(t+row,T-1), brow=min(e+row,E-1);
+    \\threadgroup half A_s[64][40], B_s[64][40];
+    \\uint r0=(sg/2)*16, c0=(sg%2)*32;
+    \\simdgroup_float8x8 acc[2][4];
+    \\#pragma unroll
+    \\for(uint i=0;i<2;i++)
     \\    #pragma unroll
-    \\    for(uint h=0;h<32;h+=16)
-    \\        *reinterpret_cast<threadgroup half4*>(&B_s[row+h][col])=k+col<K ?
-    \\            half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(gate+min(e+row+h,E-1)*K+k+col)),float4(-65504.0f),float4(65504.0f))):half4(0);
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(disable)
-    \\    for(uint d=0;d<32;d+=8) {
-    \\        simdgroup_matrix<half,8,8> a,b;
-    \\        simdgroup_load(a,&A_s[sg/2*8][d],40);
+    \\    for(uint j=0;j<4;j++) acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\const bool vec8=!(K&7);
+    \\for(uint k=0;k<K;k+=32) {
+    \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(vec8) {
+    \\        if(k+col<K) {
+    \\            uint4 a=*reinterpret_cast<const device uint4*>(shortcut+size_t(arow)*K+k+col);
+    \\            uint4 b=*reinterpret_cast<const device uint4*>(gate+size_t(brow)*K+k+col);
+    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=half4(clamp(float4(as_type<bfloat4>(a.xy)),float4(-65504.0f),float4(65504.0f)));
+    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+4])=half4(clamp(float4(as_type<bfloat4>(a.zw)),float4(-65504.0f),float4(65504.0f)));
+    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col])=half4(clamp(float4(as_type<bfloat4>(b.xy)),float4(-65504.0f),float4(65504.0f)));
+    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+4])=half4(clamp(float4(as_type<bfloat4>(b.zw)),float4(-65504.0f),float4(65504.0f)));
+    \\        } else {
+    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=half4(0);
+    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+4])=half4(0);
+    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col])=half4(0);
+    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+4])=half4(0);
+    \\        }
+    \\    } else {
     \\        #pragma unroll
-    \\        for(uint j=0;j<2;j++) {
-    \\            simdgroup_load(b,&B_s[sg%2*16+j*8][d],40,ulong2(0),true);
-    \\            simdgroup_multiply_accumulate(acc[j],a,b,acc[j]);
+    \\        for(uint s=0;s<8;s+=4) {
+    \\            uint kc=k+col+s;
+    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+s])=kc<K ?
+    \\                half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(arow)*K+kc)),float4(-65504.0f),float4(65504.0f))):half4(0);
+    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+s])=kc<K ?
+    \\                half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(gate+size_t(brow)*K+kc)),float4(-65504.0f),float4(65504.0f))):half4(0);
     \\        }
     \\    }
-    \\} while((k+=32)<K);
-    \\threadgroup float C_s[16][32];
-    \\for(uint j=0;j<2;j++) simdgroup_store(acc[j],&C_s[sg/2*8][sg%2*16+j*8],32);
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for(uint r=sg;r<16;r+=4) if(t+r<T && e+lane<E)
-    \\    logits[size_t(t+r)*E+e+lane]=C_s[r][lane];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    #pragma unroll
+    \\    for(uint d=0;d<32;d+=8) {
+    \\        simdgroup_matrix<half,8,8> a[2], b[4];
+    \\        #pragma unroll
+    \\        for(uint i=0;i<2;i++) simdgroup_load(a[i],&A_s[r0+i*8][d],40);
+    \\        #pragma unroll
+    \\        for(uint j=0;j<4;j++) simdgroup_load(b[j],&B_s[c0+j*8][d],40,ulong2(0),true);
+    \\        #pragma unroll
+    \\        for(uint i=0;i<2;i++)
+    \\            #pragma unroll
+    \\            for(uint j=0;j<4;j++) simdgroup_multiply_accumulate(acc[i][j],a[i],b[j],acc[i][j]);
+    \\    }
+    \\}
+    \\// Write directly from SIMD matrix lanes (no C_s TG buffer or epilogue barrier).
+    \\uint fr=((lane>>2)&4)+((lane>>1)&3), fc=((lane>>1)&4)+2*(lane&1);
+    \\#pragma unroll
+    \\for(uint i=0;i<2;i++) {
+    \\    uint rr=t+r0+i*8+fr;
+    \\    if(rr>=T) continue;
+    \\    device float* o=logits+size_t(rr)*E;
+    \\    #pragma unroll
+    \\    for(uint j=0;j<4;j++) {
+    \\        uint cc=e+c0+j*8+fc;
+    \\        auto te=acc[i][j].thread_elements();
+    \\        if(cc<E) o[cc]=te[0];
+    \\        if(cc+1u<E) o[cc+1u]=te[1];
+    \\    }
+    \\}
 ;
 
 pub const router_source =
@@ -556,9 +590,10 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
 const gate_mma_min_rows: c_int = 64;
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
-    const cols: c_int = if (t >= gate_mma_min_rows) 32 else 1;
-    const rows: c_int = if (t >= gate_mma_min_rows) 16 else 8;
-    return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * 128, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ 128, 1, 1 } };
+    const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
+    const rows: c_int = if (t >= gate_mma_min_rows) 64 else 8;
+    const group: c_int = if (t >= gate_mma_min_rows) 256 else 128;
+    return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
 }
 
 pub fn gateLogits(shortcut: A, gate: A) !A {
@@ -948,9 +983,9 @@ test "mistral5 gate tiles cover partial expert and token groups" {
     try std.testing.expectEqual(8, decode.grid[1]);
     try std.testing.expectEqual(256, gateConfig(33, 64).grid[0]);
     const prefill = gateConfig(33, 65);
-    try std.testing.expectEqual(128, prefill.group[0]);
+    try std.testing.expectEqual(256, prefill.group[0]);
     try std.testing.expectEqual(256, prefill.grid[0]);
-    try std.testing.expectEqual(5, prefill.grid[1]);
+    try std.testing.expectEqual(2, prefill.grid[1]);
 }
 
 test "mistral5 gate logits match FP32 and ordered Flash top ten" {
@@ -1064,8 +1099,8 @@ pub fn testFlashNonNaxMoeShapes() !void {
     }
     try std.testing.expectEqual(@as(c_int, 512 * 128), gateConfig(512, 1).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
-    try std.testing.expectEqual(@as(c_int, 16 * 128), gateConfig(512, 64).grid[0]);
-    try std.testing.expectEqual(@as(c_int, 4), gateConfig(512, 64).grid[1]);
+    try std.testing.expectEqual(@as(c_int, 8 * 256), gateConfig(512, 64).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 64).grid[1]);
 }
 
 test "mistral5 Flash non-NAX qmvFits and gateConfig accept 5632/1536/7168/512" {

@@ -350,6 +350,23 @@ pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
     return gdpStateBytes(&c) +| prefillScratchBytesFor(&c, 512, isMultiWave(config, &c));
 }
 
+/// Allow up to half of free headroom for one prefill chunk's transient scratch, while always
+/// reserving at least `ctx_kv_bytes + 512 MiB` free for KV growth and runtime safety.
+pub fn prefillChunkCap(
+    config: *const ModelConfig,
+    ceiling: u64,
+    active_mem: u64,
+    ctx_kv_bytes: u64,
+    hot_cache_ask: u64,
+) ?u64 {
+    if (config.mistral5 == null) return null;
+    const free: u64 = ceiling -| (active_mem +| hot_cache_ask);
+    const share_bar: u64 = free / 2;
+    const safety_floor: u64 = 512 << 20;
+    const ctx_bar: u64 = (free -| ctx_kv_bytes) -| safety_floor;
+    return @min(share_bar, ctx_bar);
+}
+
 pub fn diskTokenBytes(config: *const ModelConfig, kv_bits: u64) ?u64 {
     const c = config.mistral5 orelse return null;
     return stateBytesPerToken(&c, kv_bits) +| if (config.stream_mtp_head) drafterBytesPerToken(&c) else 0;
@@ -667,4 +684,45 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
     // Warm admission (no /4 share cap) admits up to 4096 rows inside 2229 MiB headroom.
     try t.expect(prefillScratchBytes(&raw_nano, 4096) <= warm_headroom);
     try t.expect(prefillScratchBytes(&pair1_nano, 4096) <= warm_headroom);
+}
+
+test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down under tight KV or RAM" {
+    const t = std.testing;
+    const dev = @import("sushi_device");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const mb: u64 = 1 << 20;
+
+    var c = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer c.deinit(t.allocator);
+    c.pack = .{ .expert_format = .pair1 };
+    var mc: ModelConfig = .{
+        .model_type = "mistral5",
+        .mistral5 = c,
+        .expert_streaming = true,
+        .expert_resident = false,
+        .stream_mtp_head = true,
+    };
+
+    const no_nax = dev.forceMatrix(false);
+    defer no_nax.end();
+
+    const active: u64 = 26 * 1024 * mb;
+    const kv_100k_mtp: u64 = 100_000 * (kvBytesPerToken(&c) + drafterBytesPerToken(&c));
+    const kv_200k_mtp: u64 = 200_000 * (kvBytesPerToken(&c) + drafterBytesPerToken(&c));
+    const kv_50k_mtp: u64 = 50_000 * (kvBytesPerToken(&c) + drafterBytesPerToken(&c));
+
+    // 32 GB M1 Max (2160 MiB headroom) @ 100K ctx: unlocks 2048, rejects 4096.
+    try t.expectEqual(@as(u32, 2048), bills_mlx.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_100k_mtp, 0));
+    // 32 GB M1 Max (2160 MiB headroom) @ 200K ctx: steps down safely to 1024.
+    try t.expectEqual(@as(u32, 1024), bills_mlx.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_200k_mtp, 0));
+    // 24 GB tight (1024 MiB headroom) @ 50K ctx: steps down safely to 512; @ 0 KV stays at 1024.
+    try t.expectEqual(@as(u32, 512), bills_mlx.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, kv_50k_mtp, 0));
+    try t.expectEqual(@as(u32, 1024), bills_mlx.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, 0, 0));
+    // 36 GB (4096 MiB headroom) @ 100K ctx: admits 4096.
+    try t.expectEqual(@as(u32, 4096), bills_mlx.resolvePrefillChunk(&mc, 8, active + 4096 * mb, active, kv_100k_mtp, 0));
+    // 128 GB roomy (40960 MiB headroom) @ 100K ctx: keeps 8192.
+    try t.expectEqual(@as(u32, 8192), bills_mlx.resolvePrefillChunk(&mc, 8, active + 40960 * mb, active, kv_100k_mtp, 0));
+    // Verify prefillChunkCap leaves >= 512 MiB safety floor after KV + scratch on 32 GB @ 100K.
+    const cap_32 = prefillChunkCap(&mc, active + 2160 * mb, active, kv_100k_mtp, 0).?;
+    try t.expect(kv_100k_mtp + cap_32 + 512 * mb <= 2160 * mb);
 }
