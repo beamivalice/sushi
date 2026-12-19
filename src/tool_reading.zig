@@ -383,8 +383,37 @@ const End = struct { at: usize, lost: bool = false };
 /// is the model's own end of the generation: a wrapper whose function closed is whole then.
 fn callEnd(f: *const Family, text: []const u8, at: usize, model_ended: bool, scan: *Scan) ?End {
     if (f.values == .mistral) {
-        if (tool_syntax.mistralCallEnd(text, at)) |end| return .{ .at = end };
-        var p = at + tool_syntax.MISTRAL_CALL_OPEN.len;
+        const span = tool_syntax.mistralCallSpan(text, at);
+        if (span) |s| if (s.end) |end| return .{ .at = end };
+        const p_start = if (span) |s| s.args_start else at + tool_syntax.MISTRAL_CALL_OPEN.len;
+        if (span != null and p_start < text.len and text[p_start] == '{') {
+            var in_string = false;
+            var escape = false;
+            var i = p_start;
+            while (i < text.len) {
+                if (in_string) {
+                    if (escape) {
+                        escape = false;
+                        i += 1;
+                        continue;
+                    }
+                    const next = std.mem.indexOfAnyPos(u8, text, i, "\"\\") orelse return null;
+                    i = next + 1;
+                    if (text[next] == '\\') escape = true else in_string = false;
+                    continue;
+                }
+                const next = std.mem.indexOfAnyPos(u8, text, i, "\"[") orelse return null;
+                if (text[next] == '"') {
+                    in_string = true;
+                    i = next + 1;
+                    continue;
+                }
+                if (openerAt(text, next, scan)) |o| return .{ .at = o.at - o.lead, .lost = true };
+                i = next + 1;
+            }
+            return null;
+        }
+        var p = p_start;
         while (scan.lbracket.find(text, p)) |cand| : (p = cand + 1) {
             if (openerAt(text, cand, scan)) |o| return .{ .at = o.at - o.lead, .lost = true };
         }
@@ -2097,4 +2126,32 @@ test "unquoted [TOOL_CALLS] prose does not truncate non-.call_token replies and 
     const lead = comptime reply_tags.Reading.call_token.lead();
     try testing.expectEqual(@as(?usize, null), markupStart(.call_token, prose));
     try testing.expectEqual(@as(?usize, 4), markupStart(.call_token, "Use " ++ lead ++ "[TOOL_CALLS]mcp/read[ARGS]{\"p\":1}"));
+}
+
+test "mistral callEnd ignores [TOOL_CALLS] embedded inside truncated JSON strings" {
+    const testing = std.testing;
+    // Complete JSON string containing `[TOOL_CALLS]g[ARGS]{}`, outer object still truncated.
+    const inside_str = "[TOOL_CALLS]f[ARGS]{\"s\":\"[TOOL_CALLS]g[ARGS]{}\",\"x\":";
+    var r1 = Reader.init(.text, inside_str, false);
+    const c1 = r1.next() orelse return error.ExpectedCall;
+    try testing.expectEqual(@as(?usize, null), c1.end);
+    try testing.expect(r1.next() == null);
+
+    // Escaped quote before `[TOOL_CALLS]` still stays inside the string.
+    const escaped = "[TOOL_CALLS]f[ARGS]{\"s\":\"a\\\"[TOOL_CALLS]g[ARGS]{}\",\"x\":";
+    var r2 = Reader.init(.text, escaped, false);
+    const c2 = r2.next() orelse return error.ExpectedCall;
+    try testing.expectEqual(@as(?usize, null), c2.end);
+    try testing.expect(r2.next() == null);
+
+    // Once outside the string, a real subsequent `[TOOL_CALLS]` terminates the truncated outer call.
+    const after_str = "[TOOL_CALLS]f[ARGS]{\"s\":\"[TOOL_CALLS]g[ARGS]{}\" [TOOL_CALLS]h[ARGS]{}";
+    const h_at = std.mem.indexOf(u8, after_str, "[TOOL_CALLS]h").?;
+    var r3 = Reader.init(.text, after_str, false);
+    const c3 = r3.next() orelse return error.ExpectedCall;
+    try testing.expectEqual(@as(?usize, h_at), c3.end);
+    try testing.expect(c3.lost);
+    const c4 = r3.next() orelse return error.ExpectedCall;
+    try testing.expectEqual(h_at, c4.start);
+    try testing.expectEqual(@as(?usize, after_str.len), c4.end);
 }
