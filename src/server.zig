@@ -130,11 +130,16 @@ fn activeDownloadGate(io: std.Io, folder: *const FolderId) bool {
     return downloads.hasActiveJobFor(io, folder) or loop_download.hasActiveJobFor(io, folder);
 }
 
+fn activeDownloadAny() bool {
+    return downloads.hasAnyActiveJob() or loop_download.hasAnyActiveJob();
+}
+
 /// Installs the load and active-download gates and says why the launch folder cannot load, or null: a `--model`
 /// folder the gate refuses ends the boot, as a failed startup load does.
 fn launchRefusal(params: model_load.LoadParams, buf: []u8) ?[]const u8 {
     params.registry.load_gate = downloads.loadGate;
     params.registry.active_download_gate = activeDownloadGate;
+    params.registry.active_download_any = activeDownloadAny;
     if (params.no_initial_load) return null;
     return params.registry.loadBlocked(buf, params.entry);
 }
@@ -1278,6 +1283,10 @@ pub fn handleConnection(
             return;
         },
         .downloads_cancel => {
+            if (@import("download_progress.zig").startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+                try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Stopping a download from another machine needs the server started with --api-key or --admin-key", 403);
+                return;
+            }
             try downloads.handleCancel(allocator, stream, request_body);
             return;
         },

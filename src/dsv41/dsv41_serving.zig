@@ -250,6 +250,10 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
             return error.LoopMissing;
         };
         defer allocator.free(loop_dir);
+        if (dsv41_loop.isIncompatible1017AdapterForModel(allocator, io, model_dir, loop_dir)) {
+            log.err("[dsv41] --loop ({s}): official DeepSeek-V4.1-Flash 1017 loop adapter is incompatible with this checkpoint (layers.0.hc_attn_fn does not match 1017; e.g. 1214)\n", .{loop_dir});
+            return error.LoopCheckpointMismatch;
+        }
         var ex = dsv41_loop.load(allocator, io, loop_dir, dsv41_lora.Geometry.of(&mdl.cfg)) catch |e| {
             log.err("[dsv41] --loop ({s}): {s}\n", .{ loop_dir, dsv41_loop.describe(e) });
             return e;

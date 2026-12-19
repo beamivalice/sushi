@@ -924,6 +924,7 @@ pub const ModelRegistry = struct {
     /// Distinct from `load_gate` (which also rejects vanished/incomplete folders via `pack_state.of`).
     /// May run under `mutex`: it must never take `mutex`.
     active_download_gate: ?*const fn (io: std.Io, folder: *const FolderId) bool = null,
+    active_download_any: ?*const fn () bool = null,
 
     /// Map of id → entry. Keys are borrowed from `LoadedModel.id`; entries
     /// are heap-allocated and owned by the registry. Iteration order isn't
@@ -1344,13 +1345,17 @@ pub const ModelRegistry = struct {
         self.mutex.unlock(self.io);
         defer self.allocator.free(copy);
         const verdict = self.probeVerdict(copy, had_st);
+        const folder = FolderId.of(self.io, copy) catch FolderId.unset;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         switch (verdict) {
             .facts => |probed| self.applyProbedLocked(e, at, read, probed) catch |err|
                 log.warn("[registry] {s}: facts not refreshed: {s}\n", .{ e.id, @errorName(err) }),
-            .not_listable => if (self.mayRetireLocked(e, at, read)) self.retireLocked(e) catch |err|
-                log.warn("[registry] {s}: not dropped from the model list: {s}\n", .{ e.id, @errorName(err) }),
+            .not_listable => {
+                const busy = if (folder.len > 0) self.hasActiveDownloadFolder(&folder) else self.hasAnyActiveDownload();
+                if (!busy and self.mayRetireLocked(e, at, read)) self.retireLocked(e) catch |err|
+                    log.warn("[registry] {s}: not dropped from the model list: {s}\n", .{ e.id, @errorName(err) });
+            },
             .unknown => {},
         }
     }
@@ -1381,6 +1386,7 @@ pub const ModelRegistry = struct {
         from_hf_cache: bool = false,
         had_safetensors: bool = false,
         superseded: bool = false,
+        folder: FolderId = .unset,
         verdict: Verdict = .unknown,
     };
 
@@ -1402,6 +1408,11 @@ pub const ModelRegistry = struct {
         return .{ .facts = .{ .model_type = probe.model_type, .bytes_on_disk = probe.bytes_on_disk, .bytes_linked = probe.bytes_linked, .bytes_total = probe.bytes_total, .streaming_index_complete = streaming } };
     }
 
+    fn hasAnyActiveDownload(self: *const ModelRegistry) bool {
+        if (self.active_download_any) |any| return any();
+        return self.active_download_gate != null;
+    }
+
     fn hasActiveDownloadFolder(self: *const ModelRegistry, folder: *const FolderId) bool {
         const gate = self.active_download_gate orelse return false;
         return gate(self.io, folder);
@@ -1409,7 +1420,7 @@ pub const ModelRegistry = struct {
 
     fn hasActiveDownloadAt(self: *const ModelRegistry, path: []const u8) bool {
         if (self.active_download_gate == null) return false;
-        const folder = FolderId.of(self.io, path) catch return false;
+        const folder = FolderId.of(self.io, path) catch return self.hasAnyActiveDownload();
         return self.hasActiveDownloadFolder(&folder);
     }
 
@@ -1505,6 +1516,9 @@ pub const ModelRegistry = struct {
             // Unheld stubs that came from the opt-in HF cache leave the list when `hf_cache` is turned off or when
             // the walk already found a superseding copy of the same id (a `models_dir` pack or a newer HF snapshot).
             c.verdict = if (c.from_hf_cache and (!hf_on or c.superseded)) .not_listable else self.probeVerdict(c.copy, c.had_safetensors);
+            if (c.verdict == .not_listable) {
+                c.folder = FolderId.of(self.io, c.copy) catch .unset;
+            }
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1596,7 +1610,15 @@ pub const ModelRegistry = struct {
     fn retireVanishedLocked(self: *ModelRegistry, read: u64, candidates: []const Candidate) !u32 {
         var gone: std.ArrayList(*LoadedModel) = .empty;
         defer gone.deinit(self.allocator);
-        for (candidates) |c| if (c.verdict == .not_listable and self.mayRetireLocked(c.entry, c.at, read)) try gone.append(self.allocator, c.entry);
+        for (candidates) |c| {
+            if (c.verdict != .not_listable or !self.mayRetireLocked(c.entry, c.at, read)) continue;
+            const busy = if (c.folder.len > 0) self.hasActiveDownloadFolder(&c.folder) else blk: {
+                const f = FolderId.of(self.io, c.at) catch break :blk self.hasAnyActiveDownload();
+                break :blk self.hasActiveDownloadFolder(&f);
+            };
+            if (busy) continue;
+            try gone.append(self.allocator, c.entry);
+        }
         const dropped = gone.items.len;
         const Seen = struct { e: *LoadedModel, folder: FolderId };
         var seen: std.ArrayList(Seen) = .empty;
@@ -1618,6 +1640,7 @@ pub const ModelRegistry = struct {
         for (seen.items, 0..) |cand, i| {
             if (!unheldLocked(cand.e)) continue;
             for (seen.items[0..i]) |kept| if (kept.folder.eql(&cand.folder)) {
+                if (self.hasActiveDownloadFolder(&cand.folder)) break;
                 try gone.append(self.allocator, cand.e);
                 break;
             };
@@ -1953,7 +1976,7 @@ pub const ModelRegistry = struct {
             }
             if (snap.entry.from_hf_cache) return error.HfCacheReadOnly;
             if (!unheldLocked(snap.entry)) return error.ModelBusy;
-            if (target_folder.len > 0 and self.hasActiveDownloadFolder(&target_folder)) {
+            if (if (target_folder.len > 0) self.hasActiveDownloadFolder(&target_folder) else self.hasAnyActiveDownload()) {
                 return error.DownloadInProgress;
             }
             try self.retired.ensureUnusedCapacity(self.allocator, self.retired_reserved + 1);
@@ -2158,7 +2181,7 @@ pub const ModelRegistry = struct {
             for (cands.items) |c| {
                 if (!c.vanished) continue;
                 if (!self.mayRetireLocked(c.entry, c.at, read)) continue;
-                if (c.folder.len > 0 and self.hasActiveDownloadFolder(&c.folder)) continue;
+                if (if (c.folder.len > 0) self.hasActiveDownloadFolder(&c.folder) else self.hasAnyActiveDownload()) continue;
                 self.retireLocked(c.entry) catch continue;
                 removed += 1;
             }

@@ -138,15 +138,26 @@ const dsv41_loop_files = [_]loop_spec.CatalogFile{
     .{ .remote_path = folded_dspark_filename, .local_path = folded_dspark_filename, .optional = true },
 };
 
+pub const official_1017_repo = "sliderforthewin/Looped-DeepSeek-V4.1-Flash";
+pub const official_1017_entry_sha256 = "43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251";
+pub const dsv41_1214_hc_attn_fn_sha256_hex: [64]u8 = "5204b5e06db2eba8520c56baf83045e5a5e1296fb093f836f875046be5ea95dd".*;
+
+const dsv41_1017_entry_sha256s = [_][64]u8{
+    official_1017_entry_sha256.*,
+};
+const dsv41_incompatible_hc_attn_fn_sha256s = [_][64]u8{
+    dsv41_1214_hc_attn_fn_sha256_hex,
+};
+
 /// Official `sliderforthewin` Hugging Face loop adapter for DeepSeek-V4.1-Flash (`1017` checkpoint).
 /// Gated by the unquantized, untuned `layers.0.hc_attn_fn` head SHA-256 so later checkpoints with
-/// identical `config.json` geometry (e.g. `1214`) are never offered the incompatible `1017` adapter.
+/// identical `config.json` geometry (e.g. `1214`) are never offered or allowed to load the incompatible `1017` adapter.
 pub const catalog_entries = [_]loop_spec.CatalogEntry{
     .{
         .model_types = &.{"deepseek_v41"},
         .num_hidden_layers = 40,
         .hidden_size = 5120,
-        .repo = "sliderforthewin/Looped-DeepSeek-V4.1-Flash",
+        .repo = official_1017_repo,
         .approx_bytes = 125_976_981,
         .format = .split_bundle,
         .manifest_format = format,
@@ -154,11 +165,13 @@ pub const catalog_entries = [_]loop_spec.CatalogEntry{
         .version = "v41-000060",
         .fingerprint = "11c3b8b53a8fe9d2ae7c76bb38d1c21a2b07aa53710dc59c7fee615603646bca".*,
         .files = &dsv41_loop_files,
+        .manifest_entry_sha256s = &dsv41_1017_entry_sha256s,
         .weight_probe = .{
             .tensor_name = "layers.0.hc_attn_fn",
             .fast_shard = "model-trunk-00.safetensors",
             .head_bytes = 4096,
             .sha256 = "7c5f65a3060ab620180b0c68b296deb6073ba6870ac6003c6d2fa540f234e37e".*,
+            .incompatible_sha256s = &dsv41_incompatible_hc_attn_fn_sha256s,
         },
     },
 };
@@ -258,9 +271,25 @@ pub fn prefetchLayer(mt: Meta, layers: usize, depth_t: usize, v: usize, lead: us
     return j;
 }
 
-/// True iff `<model_dir>/loop/loop.json` exists as a non-empty regular file holding a valid JSON object.
+/// Returns `true` iff `loop_dir` holds the official `1017` loop adapter and `model_dir` contains a
+/// `layers.0.hc_attn_fn` tensor that does NOT match `1017` (such as `1214`). Returns `false` when the
+/// tensor is absent (synthetic unit-test fixtures) or matches `1017`.
+pub fn isIncompatible1017AdapterForModel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    loop_dir: []const u8,
+) bool {
+    return loop_spec.isOfficialAdapterIncompatibleWithModel(allocator, io, model_dir, loop_dir, &catalog_entries[0], false);
+}
+
+/// True iff `<model_dir>/loop/loop.json` exists as a non-empty regular file holding a valid JSON object,
+/// and is not the official `1017` adapter placed inside a known-incompatible `1214` checkpoint.
 pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
-    return loop_spec.hasBakedManifest(io, model_dir, "loop.json");
+    if (!loop_spec.hasBakedManifest(io, model_dir, "loop.json")) return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const loop_dir = std.fmt.bufPrint(&buf, "{s}/{s}", .{ std.mem.trimEnd(u8, model_dir, "/"), baked_subdir }) catch return true;
+    return !loop_spec.isOfficialAdapterIncompatibleWithModel(std.heap.page_allocator, io, model_dir, loop_dir, &catalog_entries[0], true);
 }
 
 fn validateDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!void {
@@ -331,6 +360,7 @@ pub const Error = error{
     LoopEntryNonFinite,
     LoopAdapterScale,
     LoopAdapterLayers,
+    LoopCheckpointMismatch,
     OutOfMemory,
 };
 
@@ -350,6 +380,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.LoopEntryNonFinite => "an entry tensor holds a NaN or an infinity",
         error.LoopAdapterScale => "an adapter's alpha / rank is not loop.json lora_scale",
         error.LoopAdapterLayers => "the core adapter names a layer outside the core, or the coda adapter one inside it or before it",
+        error.LoopCheckpointMismatch => "the official 1017 loop adapter is incompatible with this checkpoint (e.g. DeepSeek-V4.1-Flash-1214)",
         error.OutOfMemory => "out of memory reading the loop export",
         else => lora.describe(err),
     };
@@ -2887,4 +2918,117 @@ test "dsv41 loop: verifyFoldedDspark v2 extras and block_size validate shapes, i
         try testing.expect(verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == .mismatch);
         try testing.expect(probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == null);
     }
+}
+
+test "dsv41 loop: 1017 official adapter guard matches 1214 constant, refuses non-1017 checkpoints, and preserves synthetic fixtures" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const cfg = @import("dsv41_config.zig");
+
+    // 1. Keep dsv41_loop's pure-host 1214 hex digest locked to dsv41_config.NonBosMask.
+    const cfg_hex = std.fmt.bytesToHex(cfg.NonBosMask.dsv41_1214_hc_attn_fn_sha256, .lower);
+    try testing.expectEqualStrings(&cfg_hex, &dsv41_1214_hc_attn_fn_sha256_hex);
+
+    const makeShard = struct {
+        fn build(alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
+            var hdr_buf: [128]u8 = undefined;
+            const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.0.hc_attn_fn\":{{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,{d}]}}}}", .{payload.len});
+            const out = try alloc.alloc(u8, 8 + hdr.len + payload.len);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8 .. 8 + hdr.len], hdr);
+            @memcpy(out[8 + hdr.len ..], payload);
+            return out;
+        }
+    }.build;
+
+    const p_good = "checkpoint-1017-bytes";
+    const p_bad = "checkpoint-1214-bytes";
+    var d_good: [32]u8 = undefined;
+    var d_bad: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(p_good, &d_good, .{});
+    std.crypto.hash.sha2.Sha256.hash(p_bad, &d_bad, .{});
+    const hex_good = std.fmt.bytesToHex(d_good, .lower);
+    const hex_bad = std.fmt.bytesToHex(d_bad, .lower);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model/loop");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const model_dir = try std.fmt.allocPrint(a, "{s}/model", .{root});
+    defer a.free(model_dir);
+    const loop_dir = try std.fmt.allocPrint(a, "{s}/model/loop", .{root});
+    defer a.free(loop_dir);
+
+    // 2. Real catalog entry rejects synthetic non-1017 shard at load-guard time when loop dir
+    //    matches by entry_sha256, by .sushi-loop-meta.json repo, or by manifest fingerprint.
+    const bad_shard = try makeShard(a, p_bad);
+    defer a.free(bad_shard);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/model-trunk-00.safetensors", .data = bad_shard });
+
+    // (a) Matched by official 1017 entry_sha256.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model/loop/loop.json",
+        .data = "{\"format\":\"sushi-dsv41-loop-v1\",\"entry_sha256\":\"" ++ official_1017_entry_sha256 ++ "\"}",
+    });
+    try testing.expect(isIncompatible1017AdapterForModel(a, io, model_dir, loop_dir));
+
+    // (b) Matched by .sushi-loop-meta.json repo.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model/loop/loop.json",
+        .data = "{\"format\":\"sushi-dsv41-loop-v1\",\"entry_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model/loop/" ++ loop_spec.meta_filename,
+        .data = "{\"repo\":\"" ++ official_1017_repo ++ "\"}",
+    });
+    try testing.expect(isIncompatible1017AdapterForModel(a, io, model_dir, loop_dir));
+
+    // (c) Custom non-official adapter is NOT rejected.
+    try tmp.dir.deleteFile(io, "model/loop/" ++ loop_spec.meta_filename);
+    try testing.expect(!isIncompatible1017AdapterForModel(a, io, model_dir, loop_dir));
+
+    // (d) Synthetic tiny fixture without model-trunk-00.safetensors is NOT rejected by either guard.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model/loop/loop.json",
+        .data = "{\"format\":\"sushi-dsv41-loop-v1\",\"entry_sha256\":\"" ++ official_1017_entry_sha256 ++ "\"}",
+    });
+    try tmp.dir.deleteFile(io, "model/model-trunk-00.safetensors");
+    try testing.expect(!isIncompatible1017AdapterForModel(a, io, model_dir, loop_dir));
+    try testing.expect(hasBakedAdapter(io, model_dir));
+    try testing.expect(loop_spec.hasBakedAdapter(io, model_dir));
+
+    // 3. Synthetic catalog entry proves both require_known_incompatible=true (hasBakedAdapter)
+    //    and require_known_incompatible=false (load guard) distinguish good (1017) vs bad (1214).
+    const bad_list = [_][64]u8{hex_bad};
+    const synth_entry: loop_spec.CatalogEntry = .{
+        .model_types = &.{"deepseek_v41"},
+        .num_hidden_layers = 40,
+        .hidden_size = 5120,
+        .repo = official_1017_repo,
+        .approx_bytes = 1,
+        .format = .split_bundle,
+        .manifest_format = format,
+        .manifest_remote_path = "loop.json",
+        .version = "test",
+        .fingerprint = catalog_entries[0].fingerprint,
+        .files = &dsv41_loop_files,
+        .manifest_entry_sha256s = &dsv41_1017_entry_sha256s,
+        .weight_probe = .{
+            .tensor_name = "layers.0.hc_attn_fn",
+            .fast_shard = "model-trunk-00.safetensors",
+            .head_bytes = 4096,
+            .sha256 = hex_good,
+            .incompatible_sha256s = &bad_list,
+        },
+    };
+    const good_shard = try makeShard(a, p_good);
+    defer a.free(good_shard);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/model-trunk-00.safetensors", .data = good_shard });
+    try testing.expect(!loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, true));
+    try testing.expect(!loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, false));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/model-trunk-00.safetensors", .data = bad_shard });
+    try testing.expect(loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, true));
+    try testing.expect(loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, false));
 }
