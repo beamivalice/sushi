@@ -12,11 +12,13 @@
 //!    with runtime `hasNax(ctx)` gate.
 const std = @import("std");
 const metal_ctx = @import("metal_ctx.zig");
+const common = @import("tune_metal_common.zig");
 const metal = metal_ctx.metal;
-const fmt = @import("sushi_exl3").format;
 const m5_ops = @import("tune_m5_ops.zig");
 
-pub const Bound = metal.Bound;
+pub const Bound = common.Bound;
+pub const GpuBuf = common.GpuBuf;
+pub const CmdStream = common.CmdStream;
 
 pub const TileMapEntry = extern struct {
     slot: u32,
@@ -35,7 +37,7 @@ pub const Pair1Spec = struct {
 
     pub fn init(k: usize, n: usize, rate: u32) !Pair1Spec {
         if (k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0) return error.InvalidShape;
-        const row = fmt.pair1Pair(.{ .n = rate }) orelse return error.InvalidRate;
+        const row = common.pair1Book(rate) orelse return error.InvalidRate;
         return .{
             .k = @intCast(k),
             .n = @intCast(n),
@@ -692,25 +694,6 @@ pub fn fast6BwdScales(
 
 // ── Comptime FAST6-G1 Table Generation (Exact Match to fast6_g1_tables.zig) ──
 
-const fast6_magnitudes = [_]u8{
-    1,  1,  1,  2,  3,  3,  4,  5,  5,  6,  7,  8,  8,   9,   10,  11,
-    12, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 21, 22,  23,  24,  24,
-    25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,  38,  39,  40,
-    41, 42, 43, 44, 46, 47, 48, 50, 51, 53, 55, 58, 60,  64,  68,  76,
-    1,  1,  2,  2,  3,  4,  5,  5,  6,  7,  8,  9,  10,  11,  12,  13,
-    14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,  27,  28,  29,
-    30, 31, 32, 33, 34, 36, 37, 38, 39, 40, 41, 42, 44,  45,  46,  47,
-    49, 50, 51, 53, 54, 56, 57, 59, 61, 63, 66, 68, 72,  76,  81,  90,
-    1,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12,  13,  14,  15,
-    16, 17, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 31,  32,  33,  35,
-    36, 37, 38, 40, 41, 42, 44, 45, 46, 48, 49, 50, 52,  53,  55,  56,
-    58, 59, 61, 63, 65, 66, 68, 70, 73, 75, 78, 81, 85,  90,  96,  107,
-    1,  1,  2,  3,  4,  5,  7,  8,  9,  10, 11, 13, 14,  15,  17,  18,
-    19, 21, 22, 24, 25, 26, 28, 29, 31, 32, 34, 35, 37,  38,  40,  41,
-    43, 44, 46, 47, 49, 50, 52, 54, 55, 57, 58, 60, 62,  63,  65,  67,
-    69, 71, 73, 75, 77, 79, 81, 84, 87, 90, 93, 97, 101, 107, 115, 127,
-};
-
 fn buildFast6BookMsl() []const u8 {
     @setEvalBranchQuota(500_000);
     var buf: [2048 * 6]u8 = undefined;
@@ -723,7 +706,7 @@ fn buildFast6BookMsl() []const u8 {
             const lo = (entry >> 4) & 3;
             const hi = entry & 15;
             const idx = 64 * tbl + 2 * (hi + 16 * (lo & 1)) + (p ^ (lo >> 1));
-            const mag: i32 = @intCast(fast6_magnitudes[idx] >> shift);
+            const mag: i32 = @intCast(m5_ops.fast6_magnitudes[idx] >> shift);
             const val: i32 = if (lo >= 2) -mag else mag;
             const s = std.fmt.bufPrint(buf[pos..], "{d},", .{val}) catch unreachable;
             pos += s.len;
@@ -736,14 +719,13 @@ fn buildFast6BookMsl() []const u8 {
 const msl_fast6_book_decl: []const u8 =
     "constant bfloat FAST6_G1_BOOK_BF16[2048] = {" ++ buildFast6BookMsl() ++ "};\n";
 
-pub const msl_source: [:0]const u8 =
-    \\#include <metal_stdlib>
+pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\#include <metal_tensor>
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-    \\using namespace metal;
     \\using namespace mpp::tensor_ops;
     \\#define M5_UNROLL _Pragma("clang loop unroll(full)")
     \\
+++ common.pair1_books_msl ++ common.pair1_window_msl ++
     \\struct Pair1Params {
     \\    uint m, k, n, it;
     \\    uint ot, n_hw, mult, rot;
@@ -787,28 +769,6 @@ pub const msl_source: [:0]const u8 =
     \\template<typename D>
     \\__attribute__((always_inline)) static inline void nax_zero(thread D& d) {
     \\    M5_UNROLL for (uint s = 0u; s < 16u; ++s) d[s] = 0.0f;
-    \\}
-    \\
-    \\__attribute__((always_inline)) static inline float sm64_sign_f32(uint k) {
-    \\    ulong z = ulong(k) + 0x9E3779B97F4A7C15ul;
-    \\    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ul;
-    \\    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBul;
-    \\    return ((z ^ (z >> 31u)) & 1ul) ? -1.0f : 1.0f;
-    \\}
-    \\
-    \\__attribute__((always_inline)) static inline float bf_round(float x, uint on) {
-    \\    uint b = as_type<uint>(x);
-    \\    return on && isfinite(x) ? as_type<float>((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u) : x;
-    \\}
-    \\
-    \\__attribute__((always_inline)) static inline float4 fwht128_f32(float4 v, uint lane) {
-    \\    const float a = v.x + v.y, b = v.x - v.y, c = v.z + v.w, d = v.z - v.w;
-    \\    v = float4(a + c, b + d, a - c, b - d);
-    \\    M5_UNROLL for (ushort bit = 1u; bit <= 16u; bit *= 2u) {
-    \\        const float4 p = simd_shuffle_xor(v, bit);
-    \\        v = (lane & bit) ? (p - v) : (v + p);
-    \\    }
-    \\    return v * 0.08838834764831845f;
     \\}
     \\
     \\__attribute__((always_inline)) static inline uint fast6_g1_ebch12_sub16_mask(uint code12, uint sub16) {
@@ -929,7 +889,7 @@ pub const msl_source: [:0]const u8 =
     \\        s = float4(*(const device half4*)(signs + col));
     \\    }
     \\    float4 v = *(const device float4*)(x + idx) * s;
-    \\    v = fwht128_f32(v, lane);
+    \\    v = walsh128_simd(v, lane);
     \\    *(device vec<bfloat, 4>*)(y + idx) = vec<bfloat, 4>(bfloat(v.x), bfloat(v.y), bfloat(v.z), bfloat(v.w));
     \\}
     \\
@@ -949,7 +909,7 @@ pub const msl_source: [:0]const u8 =
     \\    const uint row = blk / blks_per_row;
     \\    const uint col = (blk % blks_per_row) * 128u + lane * 4u;
     \\    const ulong idx = ulong(row) * p.d + col;
-    \\    float4 v = fwht128_f32(*(const device float4*)(x + idx), lane);
+    \\    float4 v = walsh128_simd(*(const device float4*)(x + idx), lane);
     \\    if (p.save_raw != 0u) *(device float4*)(raw_out + idx) = v;
     \\    float4 s;
     \\    if (p.use_sm64 != 0u) {
@@ -959,7 +919,7 @@ pub const msl_source: [:0]const u8 =
     \\    }
     \\    v *= s;
     \\    if (p.round_bf != 0u) {
-    \\        v = float4(bf_round(v.x, 1u), bf_round(v.y, 1u), bf_round(v.z, 1u), bf_round(v.w, 1u));
+    \\        v = float4(bf(v.x, 1u), bf(v.y, 1u), bf(v.z, 1u), bf(v.w, 1u));
     \\    }
     \\    if (p.add != 0u) *(device float4*)(y + idx) += v;
     \\    else *(device float4*)(y + idx) = v;
@@ -1042,14 +1002,9 @@ pub const msl_source: [:0]const u8 =
     \\    M5_UNROLL for (uint g = 0u; g < 8u; ++g) {
     \\        const uint pair = (g << 4u) | sub;
     \\        const uint c = c_hi | g;
-    \\        const uint end = ((pair + 1u) * p.n_hw) >> 3u;
-    \\        const uint last = (end - 1u) >> 5u;
-    \\        const ulong bits = (ulong(tc[last ? last - 1u : words - 1u]) << 32u) | tc[last];
-    \\        const uint hash = uint(ushort(bits >> (32u * (last + 1u) - end))) * p.mult;
-    \\        const half2 h0 = as_type<half2>(hash & p.mask0);
-    \\        const half2 h1 = as_type<half2>(rotate(hash, p.rot) & p.mask1);
-    \\        const bfloat w0 = bfloat(float((h0.x + h0.y) * sc));
-    \\        const bfloat w1 = bfloat(float((h1.x + h1.y) * sc));
+    \\        const half2 dv = M5Window::decode_tile_pair(tc, p.n_hw, pair, p.mult, p.rot, p.mask0, p.mask1, 0xFFFFu, sc);
+    \\        const bfloat w0 = bfloat(float(dv.x));
+    \\        const bfloat w1 = bfloat(float(dv.y));
     \\        if constexpr (!NT) {
     \\            const uint row = n_base + c;
     \\            const uint swz = (row & 7u) << 2u;
