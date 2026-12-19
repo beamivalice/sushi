@@ -42,12 +42,13 @@ const gate_header =
     \\}
 ;
 
-// One expert per TG. Split rows across SIMD groups so each lane keeps its
-// K accumulation order and needs at most two scalar accumulators.
+// One expert and up to four token rows per single-SIMD-group TG. Uses two
+// alternating accumulators for the singleton aligned fast path and four for
+// multi-row or unaligned tiles.
 pub const gate_source =
-    \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint lane=thread_index_in_simdgroup;
     \\uint T=uint(shortcut_shape[0]), E=gate_shape[0], K=gate_shape[1];
-    \\uint e=T==1u?threadgroup_position_in_grid.x:(threadgroup_position_in_grid.x*4u+sg);
+    \\uint e=threadgroup_position_in_grid.x;
     \\uint t=threadgroup_position_in_grid.y*4u;
     \\if(e>=E || t>=T) return;
     \\uint n=min(4u,T-t);
@@ -639,9 +640,9 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
 const gate_mma_min_rows: c_int = 64;
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
-    const cols: c_int = if (t >= gate_mma_min_rows) 64 else if (t == 1) 1 else 4;
+    const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
     const rows: c_int = if (t >= gate_mma_min_rows) 64 else 4;
-    const group: c_int = if (t >= gate_mma_min_rows) 256 else if (t == 1) 32 else 128;
+    const group: c_int = if (t >= gate_mma_min_rows) 256 else 32;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
 }
 
@@ -993,8 +994,8 @@ test "mistral5 prefill expert tiles match the reference pairs across split windo
 test "mistral5 gate tiles cover partial expert and token groups" {
     for (1..5) |t| try std.testing.expectEqual(1, gateConfig(512, @intCast(t)).grid[1]);
     const decode = gateConfig(511, 63);
-    try std.testing.expectEqual(128, decode.group[0]);
-    try std.testing.expectEqual(128 * 128, decode.grid[0]);
+    try std.testing.expectEqual(32, decode.group[0]);
+    try std.testing.expectEqual(511 * 32, decode.grid[0]);
     try std.testing.expectEqual(16, decode.grid[1]);
     try std.testing.expectEqual(256, gateConfig(33, 64).grid[0]);
     const prefill = gateConfig(33, 65);
