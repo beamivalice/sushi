@@ -1,6 +1,5 @@
 const std = @import("std");
 const tune_types = @import("tune_types.zig");
-const tune_trainer = @import("tune_trainer.zig");
 const host = @import("mlx_host");
 const pair_search = @import("pair_search.zig");
 const format = @import("sushi_exl3").format;
@@ -1726,7 +1725,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         return;
     }
     if (opts.subcommand == .tune) {
-        tune_trainer.run(allocator, io, &opts.tune) catch |err| {
+        runTune(allocator, io, &opts.tune) catch |err| {
             if (err == error.TunePaused) {
                 host.log.info("[tune] paused with state saved. Remove PAUSE or free memory and rerun to resume.\n", .{});
                 std.process.exit(75);
@@ -1979,6 +1978,29 @@ fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, mode
         .only_layers = only,
     }, &capture, .{ .write = progress }) catch |err| return fail(err, "qwen4_exp");
     printOut("rounded {d} layers ({d} resumed) and {d} banks into {s}\n", .{ summary.layers_written, summary.layers_resumed, summary.banks, opts.out });
+}
+
+fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.TuneConfig) !void {
+    if (comptime @hasDecl(host, "unit_split") and host.unit_split.call_bento_tune_extern) {
+        const abi = struct {
+            extern fn sushi_bento_tune_run(
+                alloc_ptr: *const anyopaque,
+                io_ptr: *const anyopaque,
+                cfg_ptr: *const anyopaque,
+                err_ptr: *[*]const u8,
+                err_len: *usize,
+            ) callconv(.c) bool;
+        };
+        var err_ptr: [*]const u8 = "";
+        var err_len: usize = 0;
+        if (!abi.sushi_bento_tune_run(&allocator, &io, cfg, &err_ptr, &err_len)) {
+            const name = err_ptr[0..err_len];
+            if (std.mem.eql(u8, name, "TunePaused")) return error.TunePaused;
+            return host.unit_call.err_name.toError(name);
+        }
+        return;
+    }
+    return @import("tune_trainer.zig").run(allocator, io, cfg);
 }
 
 fn convertVisionAffine(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {

@@ -1713,9 +1713,8 @@ pub fn wide(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.Vision
 /// for one `(rows, p0, ced_skip, bos_kind)` execution without mutating live request state, compiling pipelines,
 /// or touching the pool/tail alias.
 fn probeWideNeedAt(m: *Model, p: *const Plans, key: UnaliasedKey, alignment: u64, guard: u64) !plan.region.Need {
-    const saved_dry_makes = core.dry_makes;
-    core.dry_makes = false;
-    defer core.dry_makes = saved_dry_makes;
+    const saved_dry_makes = core.setDryMakes(false);
+    defer _ = core.setDryMakes(saved_dry_makes);
 
     const held_dec = m.dec_state;
     const held_ahead = m.engram_ahead;

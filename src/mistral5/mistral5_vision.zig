@@ -503,7 +503,7 @@ pub const Tower = struct {
     /// ops, and >4096-key looped softmax) before `core.seal()` so the first image request compiles none.
     /// A settled manifest holding this tower's marker skips the warm.
     pub fn warmEngine(self: *const Tower) !void {
-        if (!api.engine.enabled) return;
+        if (!api.engine.isEnabled()) return;
         var key_buf: [64]u8 = undefined;
         const key = try warmMarkerKey(self.v, self.codecTag(), &key_buf);
         if (cooler_pipelines.takeVisionWarmMarker(key)) return;

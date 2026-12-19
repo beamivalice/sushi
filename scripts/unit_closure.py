@@ -213,6 +213,19 @@ def _allow_bento(path):
         return False
     if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
         return False
+    # Trainer implementation lives in `bento_tune.o` (CLI only parses `tune_types` + `tune_dp` flag validation).
+    if path.startswith("src/bento/tune_") and path not in ("src/bento/tune_types.zig", "src/bento/tune_dp.zig"):
+        return False
+    return True
+
+
+def _allow_bento_tune(path):
+    if path == "src/arch/registry.zig":
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
     return True
 
 
@@ -281,7 +294,12 @@ UNITS = {
     "bento": {
         "root": "src/bento/unit.zig",
         "allow": _allow_bento,
-        "target_note": "isolated bento unit (Wave 2C)",
+        "target_note": "isolated bento conversion/pack unit",
+    },
+    "bento_tune": {
+        "root": "src/bento/tune_unit.zig",
+        "allow": _allow_bento_tune,
+        "target_note": "isolated bento tune/trainer unit",
     },
     "engine": {
         "root": "src/engine_unit.zig",
@@ -305,6 +323,7 @@ UNIT_ORDER = (
     "step5",
     "mistral5",
     "bento",
+    "bento_tune",
     "engine",
     "host",
 )

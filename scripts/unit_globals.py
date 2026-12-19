@@ -31,6 +31,7 @@ DEFAULT_OWNERS = (
     "step5",
     "mistral5",
     "bento",
+    "bento_tune",
     "metallib_resolve",
 )
 

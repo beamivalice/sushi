@@ -22,6 +22,7 @@ pub const Unit = enum {
     step5,
     mistral5,
     bento,
+    bento_tune,
     metallib_resolve,
     link,
 };
@@ -35,7 +36,14 @@ else if (@hasDecl(root, "sushi_unit"))
 else
     .host;
 
-pub const is_bento: bool = units_enabled and current == .bento;
+pub const is_bento: bool = units_enabled and (current == .bento or current == .bento_tune);
+
+/// True when `bento.o` calls `bento_tune.o` via C-ABI (`sushi_bento_tune_run`) instead of
+/// compiling the `tune_*` LoRA/QAT/KD trainer subsystem into `bento.o`.
+pub const call_bento_tune_extern: bool = units_enabled and current == .bento;
+
+/// True when this compile unit (`bento_tune.o`) exports `sushi_bento_tune_run`.
+pub const export_bento_tune: bool = units_enabled and current == .bento_tune;
 
 /// True when this compile unit calls Cooler via C-ABI `extern` symbols (`sushi_cooler_*`)
 /// instead of compiling Cooler implementation bodies locally.

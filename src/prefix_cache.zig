@@ -104,7 +104,10 @@ pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_
 pub var disk_write_through_override: ?bool = null;
 
 pub fn diskWriteThroughEnabled() bool {
-    return disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
+    if (@import("builtin").is_test) {
+        return disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
+    }
+    return prefix_policy.diskWriteThroughEnv();
 }
 
 /// True when RAM-backed entries should persist lazily to SSD (on RAM eviction, trim, idle, unload, or shutdown)

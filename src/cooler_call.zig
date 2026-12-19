@@ -211,6 +211,7 @@ pub const fns = struct {
     pub const core_touch = core.touch;
     pub const core_touchSync = core.touchSync;
     pub const core_trim = core.trim;
+    pub const core_trimFreeAbove = core.trimFreeAbove;
     pub const core_uncapped = core.uncapped;
     pub const core_useInputCoherent = core.useInputCoherent;
     pub const core_waitExternalEvent = core.waitExternalEvent;

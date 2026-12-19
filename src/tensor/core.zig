@@ -868,6 +868,7 @@ pub fn trim() void {
 
 /// Non-blocking: evicts already-finished idle pool buffers (largest classes first) until `pool_free <= cap`.
 pub fn trimFreeAbove(cap: u64) void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("core_trimFreeAbove", .{cap});
     const s = &(state orelse return);
     s.pool.trimFreeAbove(cap, &s.sched, rdma_sync, &s.stats, &peaks, takeBack);
 }
