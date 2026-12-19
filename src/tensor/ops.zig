@@ -822,17 +822,31 @@ pub fn settle(t: *Tensor) Error!void {
 /// Writes `src` over the bytes `dst` views; the two have one shape.
 pub fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
     const pipeline = try copyIntoKernel(src.dtype, dst.dtype);
-    const g = Grid.of(dst.dims());
-    if (dst.size() == 0) return;
+    const total = dst.size();
+    if (total == 0) return;
+    const flat_contig = dst.ndim > 1 and dst.ndim == src.ndim and
+        std.mem.eql(c_int, dst.dims(), src.dims()) and
+        dst.rowContiguous() and src.rowContiguous() and
+        total <= std.math.maxInt(c_int);
+    const g = if (flat_contig) Grid.of(&.{@intCast(total)}) else Grid.of(dst.dims());
     const p = try core.pass();
     p.pipeline(pipeline);
     core.bind(p, src, 0);
-    const s_in = g.strides(src);
+    var s_in: [max_dims]i64 = @splat(0);
+    if (flat_contig) {
+        s_in[g.ndim - 1] = 1;
+    } else {
+        s_in = g.strides(src);
+    }
     p.bytes(std.mem.sliceAsBytes(s_in[0..g.ndim]), 1);
     core.bindOut(p, dst, 2);
     var s_out: [max_dims]i64 = @splat(0);
-    const lead = g.ndim - dst.ndim;
-    for (0..dst.ndim) |i| s_out[i + lead] = @intCast(dst.strides[i]);
+    if (flat_contig) {
+        s_out[g.ndim - 1] = 1;
+    } else {
+        const lead = g.ndim - dst.ndim;
+        for (0..dst.ndim) |i| s_out[i + lead] = @intCast(dst.strides[i]);
+    }
     p.bytes(std.mem.sliceAsBytes(s_out[0..g.ndim]), 3);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), 4);
     p.constant(@as(c_int, @intCast(g.ndim)), 5);
