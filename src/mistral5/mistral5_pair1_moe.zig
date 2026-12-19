@@ -822,8 +822,10 @@ fn singleInt8Spec(comptime down: bool) custom.KernelSpec {
 const single_up = singleInt8Spec(false);
 const single_down = singleInt8Spec(true);
 
+pub const single_int8_rows = 256;
+
 fn projectThreads(path: Path, rows: c_int) c_int {
-    return if (path == .decode or (path == .int8 and rows <= 256)) 32 else 128;
+    return if (path == .decode or (path == .int8 and rows <= single_int8_rows)) 32 else 128;
 }
 
 fn splitK(path: Path, rows: c_int, max_h: c_int) bool {

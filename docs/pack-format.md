@@ -627,6 +627,14 @@ layer. Its page-rounded slab also holds a U32 [slots, 3] prefix table and
 a U32 router-to-slot map. Each prefix describes one slot as a group of
 one, so the resident kernels can address the six columns directly.
 
+For multi-token NAX calls, PAIR1 stages one INT8 value per hidden element
+and one FP32 scale per 128 elements while the FP32 up-projection is live.
+With at most 256 routed rows and a bank maximum H of at least 256, W2
+splits each expert after floor(H / 256) blocks of 128. A 128-wide expert
+writes zeros to the first plane. Both planes scatter into route order and
+finish adds them before the Hadamard transform. Scratch admission covers
+the larger of staging, projection and finish, including both FP32 planes.
+
 Embeddings and the output head can use FAST6-G1. Single and batched MTP
 drafts use the same coarse2 bucket search for eligible FAST8 and FAST6-G1
 heads. FAST6-G1 builds the sign table from decoded blocks and rescores
