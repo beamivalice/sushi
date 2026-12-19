@@ -19,6 +19,7 @@ const admission = @import("../arch/config.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_serve = @import("../arch/handle.zig");
 const arch_media = @import("../arch/media.zig");
+const arch_kv_offload = @import("../arch/kv_offload.zig");
 
 pub fn parseSsdBudgetGb(raw: []const u8) error{InvalidSsdBudgetGb}!u64 {
     const gb = @import("../flag_value.zig").parseDigits(u64, raw) orelse return error.InvalidSsdBudgetGb;
@@ -292,6 +293,9 @@ pub const SsdBudgetChoice = struct {
     wired_limit_mb: u64 = 0,
     /// The RAM default holds every routed expert resident (a 48, 64, 192, 256 or 512 GB Mac where it fits).
     resident: bool = false,
+    /// When non-null, `kv_offload_slab_bytes` was shrunk (never below `min_slab`) so resident
+    /// experts stay resident instead of spilling to SSD expert streaming.
+    kv_offload_slab_bytes: ?u64 = null,
 };
 
 /// Resolve the streaming budget with strict precedence:
@@ -453,6 +457,9 @@ pub const RamDefault = struct {
     wanted_bytes: u64,
     /// The limit that stepped the budget down, empty when nothing did.
     bound_by: []const u8,
+    /// When non-null, `kv_offload_slab_bytes` was shrunk (never below `min_slab`) so resident
+    /// experts stay resident instead of spilling to SSD expert streaming.
+    kv_offload_slab_bytes: ?u64 = null,
 };
 
 fn stepDownByFree(d: RamDefault, limits: bills_machine.BudgetLimits, preflight: NeedPlanner) RamDefault {
@@ -568,6 +575,120 @@ pub fn ramDefaultAtLoadForPlan(
     at.free_name = "the memory free at the load";
     const lp = LoadPlannerOf(BudgetPlanSource){ .plan = plan, .readings = readings };
     return ramDefaultBudgetForPlan(tier, resident_need, resident_beside, at, plan, NeedPlanner.from(LoadPlannerOf(BudgetPlanSource), &lp));
+}
+
+fn evalRamDefaultForConfig(
+    cfg: *const ModelConfig,
+    geom: *const StreamingGeometry,
+    tier: RamTier,
+    load_vision: bool,
+    assistant_bytes: u64,
+    limits: bills_machine.BudgetLimits,
+    readings: ?bills_machine.FitReadings,
+) RamDefault {
+    // A streamed plan's requirement does not read `mtp_on`.
+    const plan = PreparedBudgetPlanner{
+        .config = cfg,
+        .geom = geom.*,
+        .vision = load_vision,
+        .assistant = assistant_bytes,
+        .beside = 0,
+        .mtp_on = false,
+    };
+    const plan_src = BudgetPlanSource.from(PreparedBudgetPlanner, &plan);
+    var resident_need: u64 = 0;
+    var resident_beside: u64 = 0;
+    const unbounded: u64 = 1 << 50;
+    if (planFromGeometry(geom, cfg, unbounded, load_vision, assistant_bytes, false) catch null) |p| {
+        var probe_cfg = cfg.*;
+        applyStreamingPlan(&probe_cfg, p, unbounded);
+        resident_beside = plannedRamDefaultBeside(&probe_cfg);
+        if (p.resolved.ledger) |led| if (led.resident) {
+            resident_need = led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.pool_bytes +| led.cache_bytes;
+        };
+    } else {
+        resident_beside = plannedRamDefaultBeside(cfg);
+    }
+    if (readings) |r| {
+        return ramDefaultAtLoadForPlan(tier, resident_need, resident_beside, limits, plan_src, r);
+    }
+    return ramDefaultBudgetForPlan(tier, resident_need, resident_beside, limits, plan_src, NeedPlanner.from(PreparedBudgetPlanner, &plan));
+}
+
+fn ramDefaultResidentFits(
+    d: RamDefault,
+    cfg: *const ModelConfig,
+    geom: *const StreamingGeometry,
+    load_vision: bool,
+    assistant_bytes: u64,
+    limits: bills_machine.BudgetLimits,
+    readings: ?bills_machine.FitReadings,
+) bool {
+    if (!d.resident or d.bytes == 0) return false;
+    const plan = PreparedBudgetPlanner{
+        .config = cfg,
+        .geom = geom.*,
+        .vision = load_vision,
+        .assistant = assistant_bytes,
+        .beside = 0,
+        .mtp_on = false,
+    };
+    if (readings) |r| {
+        const lp = LoadPlannerOf(BudgetPlanSource){ .plan = BudgetPlanSource.from(PreparedBudgetPlanner, &plan), .readings = r };
+        return (lp.needAt(d.bytes) orelse return false) == 0;
+    }
+    if (limits.free) |free| {
+        const need = plan.needAt(d.bytes) orelse return false;
+        return need <= free;
+    }
+    return true;
+}
+
+/// Pure RAM-default solver with resident-expert priority over auto KV-offload slab sizing:
+/// evaluates `ramDefaultBudgetForPlan` (or `ramDefaultAtLoadForPlan` when `readings != null`) on
+/// `config`. If `tier.wantsResident()` stepped down from resident experts while
+/// `config.kv_offload_active and !config.kv_offload_slab_pinned`, shrinks `kv_offload_slab_bytes`
+/// to the largest page-aligned size in `[min_slab, planned_slab]` that keeps all experts resident
+/// under both `limits` (`hard_cap`) and live `readings` (if provided). Leaves `d` unchanged when
+/// resident already fits or cannot fit even at `min_slab`.
+pub fn resolveRamDefaultWithKvOffload(
+    config: *const ModelConfig,
+    geom: *const StreamingGeometry,
+    tier: RamTier,
+    load_vision: bool,
+    assistant_bytes: u64,
+    limits: bills_machine.BudgetLimits,
+    readings: ?bills_machine.FitReadings,
+) RamDefault {
+    const base = evalRamDefaultForConfig(config, geom, tier, load_vision, assistant_bytes, limits, readings);
+    if (ramDefaultResidentFits(base, config, geom, load_vision, assistant_bytes, limits, readings)) return base;
+    if (!tier.wantsResident() or !config.kv_offload_active or config.kv_offload_slab_pinned or config.kv_offload_slab_bytes == 0) return base;
+    const floor = arch_kv_offload.minSlabPool(config, @intCast(bills_policy.defaultKvBits(config))) orelse return base;
+    const planned_slab = config.kv_offload_slab_bytes;
+    if (planned_slab <= floor.min_bytes) return base;
+
+    var probe_cfg = config.*;
+    probe_cfg.kv_offload_slab_bytes = floor.min_bytes;
+    const at_min = evalRamDefaultForConfig(&probe_cfg, geom, tier, load_vision, assistant_bytes, limits, readings);
+    if (!ramDefaultResidentFits(at_min, &probe_cfg, geom, load_vision, assistant_bytes, limits, readings)) return base;
+
+    var lo: u64 = floor.min_bytes / floor.page_bytes;
+    var hi: u64 = planned_slab / floor.page_bytes;
+    var best = at_min;
+    best.kv_offload_slab_bytes = lo * floor.page_bytes;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        probe_cfg.kv_offload_slab_bytes = mid * floor.page_bytes;
+        const cand = evalRamDefaultForConfig(&probe_cfg, geom, tier, load_vision, assistant_bytes, limits, readings);
+        if (ramDefaultResidentFits(cand, &probe_cfg, geom, load_vision, assistant_bytes, limits, readings)) {
+            lo = mid;
+            best = cand;
+            best.kv_offload_slab_bytes = mid * floor.page_bytes;
+        } else {
+            hi = mid;
+        }
+    }
+    return best;
 }
 
 fn limitsDefaultForPlan(
@@ -922,6 +1043,41 @@ pub fn evaluateWeightsBudget(
     };
 }
 
+fn fitResidentKvSlabForBudget(
+    pack: *const StreamingPack,
+    w_resident: u64,
+    total_budget_bytes: u64,
+    vision: bool,
+    beside_drafter: u64,
+    mtp_on: bool,
+) ?TotalMemoryEval {
+    const floor = arch_kv_offload.minSlabPool(&pack.streamed, @intCast(bills_policy.defaultKvBits(&pack.streamed))) orelse return null;
+    const planned_slab = pack.streamed.kv_offload_slab_bytes;
+    if (planned_slab <= floor.min_bytes) return null;
+
+    var probe = pack.*;
+    probe.streamed.kv_offload_slab_bytes = floor.min_bytes;
+    const min_ev = evaluateWeightsBudget(&probe, w_resident, vision, beside_drafter, mtp_on) orelse return null;
+    if (min_ev.breakdown.total_need_bytes > total_budget_bytes) return null;
+
+    var lo: u64 = floor.min_bytes / floor.page_bytes;
+    var hi: u64 = planned_slab / floor.page_bytes;
+    var best = min_ev;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        probe.streamed.kv_offload_slab_bytes = mid * floor.page_bytes;
+        if (evaluateWeightsBudget(&probe, w_resident, vision, beside_drafter, mtp_on)) |ev| {
+            if (ev.breakdown.total_need_bytes <= total_budget_bytes) {
+                lo = mid;
+                best = ev;
+                continue;
+            }
+        }
+        hi = mid;
+    }
+    return best;
+}
+
 /// PURE: given total RAM budget `total_budget_bytes` (`--memory-budget-gb`), find the largest whole-slot weights
 /// budget `W <= total_budget_bytes` whose full load requirement (budget check, fit check without active, AND preflight
 /// check) is `<= total_budget_bytes`. Stops at the exact resident cap when all experts + serving fit.
@@ -957,6 +1113,13 @@ pub fn solveMemoryBudgetForPack(
     if (res_eval) |re| {
         if (re.breakdown.total_need_bytes <= total_budget_bytes) {
             return .{ .fits = re };
+        }
+        // Resident-expert priority over oversized auto KV slab pool: never evict resident MoE experts
+        // to SSD solely to grow `kv_offload_slab_bytes` above its static admission floor (`min_slab`).
+        if (pack.streamed.kv_offload_active and !pack.streamed.kv_offload_slab_pinned and pack.streamed.kv_offload_slab_bytes > 0) {
+            if (fitResidentKvSlabForBudget(pack, w_resident.?, total_budget_bytes, vision, beside_drafter, mtp_on)) |shrunk| {
+                return .{ .fits = shrunk };
+            }
         }
     }
 

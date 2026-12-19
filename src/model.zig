@@ -636,6 +636,9 @@ pub const ModelConfig = struct {
     kv_offload_active: bool = false,
     /// Bytes of the slab pool the load plan reserved for offload (0 when off); the `kv_slab` ledger line commits it.
     kv_offload_slab_bytes: u64 = 0,
+    /// True when `kv_offload_slab_bytes` was pinned by the internal `SUSHI_KV_OFFLOAD_RAM_MB` override
+    /// (must not be auto-shrunk to preserve resident MoE experts).
+    kv_offload_slab_pinned: bool = false,
     /// Auto-context ceiling imposed by available SSD space on `--kv-offload-dir` when `--ctx-size` is auto (`0` = uncapped).
     kv_offload_ssd_ctx_cap: u32 = 0,
 

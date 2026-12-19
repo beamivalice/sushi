@@ -1136,3 +1136,187 @@ test "mistral5 offload: Request.reset releases offload slot before deinit (no No
         try testing.expect(reqs[1].offload_slot != null and reqs[3].offload_slot != null);
     }
 }
+
+// ── Test 10: M1 Max 32 GB Resident-Expert Priority over Oversized KV Slab Pool ───────────────
+
+test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking auto KV slab pool" {
+    const a = testing.allocator;
+    const budget_mod = @import("../billing/budget.zig");
+    const bills_machine = @import("../billing/machine.zig");
+    const model_weights = @import("../model_weights.zig");
+    const server_state = @import("../server_state.zig");
+    const dev = @import("sushi_device");
+
+    const saved_ctx = server_state.server_config.max_context_size;
+    defer server_state.server_config.max_context_size = saved_ctx;
+    server_state.server_config.max_context_size = 0;
+
+    // Force non-NAX Apple7 (M1 Max) bill pricing so numbers match real M1 Max 32 GB.
+    const no_nax = dev.forceMatrix(false);
+    defer no_nax.end();
+
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1 << 30;
+
+    var nano = try m5_cfg.Config.parseParamsJson(a, fixtures.config);
+    defer nano.deinit(a);
+    nano.pack = .{ .expert_format = .pair1 };
+    nano.applyRuntimeFlags(true);
+
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "mistral5",
+        .mistral5 = nano,
+        .vocab_size = nano.vocab_size,
+        .hidden_size = nano.dim,
+        .num_hidden_layers = nano.n_blocks,
+        .num_attention_heads = nano.n_heads,
+        .num_key_value_heads = nano.n_kv_heads,
+        .head_dim = nano.head_dim,
+        .intermediate_size = nano.hidden_dim,
+        .max_position_embeddings = nano.max_pos,
+        .num_experts = nano.moe.num_experts,
+        .num_experts_per_tok = nano.moe.top_k,
+        .moe_intermediate_size = nano.moe.expert_hidden_dim,
+        .expert_hidden = nano.moe.latent_dim,
+        .moe_layer_count = nano.num_moe_blocks,
+        .first_k_dense_replace = 0,
+        .last_moe_layer_excl = @intCast(nano.num_moe_blocks),
+        .expert_layout = .pair1_w12,
+        .expert_tile_order = .pair_major,
+        .stream_mtp_head = true,
+        .max_concurrent = 1,
+    };
+    cfg.serve_defaults = m5_arch.serveDefaults(@TypeOf(cfg.serve_defaults));
+    @import("../cooler_side.zig").forTest(&cfg, true);
+
+    // M1 Max 32 GB (`iogpu.wired_limit_mb=29000` -> 27.5 GiB ceiling) with NemoChonk-Nano-95B STQ-2bpw + MTP
+    // (~25.5 GiB total weights = ~6.5 GiB trunk+MTP + ~19.0 GiB across 32 MoE layers × 512 experts).
+    const ceiling_27_5g: u64 = (27 * GiB) + (512 * MiB);
+    const layers: u64 = nano.num_moe_blocks;
+    const experts: u64 = nano.moe.num_experts;
+    const per_expert: u64 = (19 * GiB) / (layers * experts);
+    const all_experts: u64 = per_expert * layers * experts;
+    const trunk_bytes: u64 = (5 * GiB) + (512 * MiB);
+    const mtp_bytes: u64 = 1 * GiB;
+    const raw_split: model_weights.ResidentSplit = .{
+        .trunk = trunk_bytes,
+        .mtp = mtp_bytes,
+        .vision = 0,
+    };
+    const geom: budget_mod.StreamingGeometry = .{
+        .layout = .pair1_w12,
+        .raw_split = raw_split,
+        .bill = .{
+            .expert_bytes = per_expert,
+            .shape = .{ .all_bytes = all_experts },
+        },
+    };
+
+    // Pre-solve `replanKvOffloadForStreamedBudget` sizes slab pool from `eff / 4 = 6.875 GiB` -> ~597-640 MiB.
+    const floor = arch_kv_offload.minSlabPool(&cfg, 8).?;
+    try testing.expect(floor.min_bytes >= 64 * MiB and floor.min_bytes <= 66 * MiB);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, ceiling_27_5g / 4, 0);
+    try testing.expect(cfg.kv_offload_active);
+    try testing.expect(!cfg.kv_offload_slab_pinned);
+    const planned_slab = cfg.kv_offload_slab_bytes;
+    try testing.expect(planned_slab >= 500 * MiB);
+
+    // Pick a tight 27.5 GiB-class ceiling just below `resident_weights + serving + planned_slab`
+    // and well above `resident_weights + serving + min_slab` (reproducing the exact M1 Max 32 GB cliff).
+    var cfg_min_probe = cfg;
+    cfg_min_probe.kv_offload_slab_bytes = floor.min_bytes;
+    const pack_min = budget_mod.packFromGeometry(&geom, &cfg_min_probe, 0);
+    const pack_full = budget_mod.packFromGeometry(&geom, &cfg, 0);
+    const res_w = pack_full.split.trunk +| pack_full.split.mtp +| all_experts;
+    const ev_at_min = budget_mod.evaluateWeightsBudget(&pack_min, res_w, false, 0, true).?;
+    const ev_at_full = budget_mod.evaluateWeightsBudget(&pack_full, res_w, false, 0, true).?;
+    try testing.expect(ev_at_full.breakdown.total_need_bytes > ev_at_min.breakdown.total_need_bytes);
+    // Midpoint budget (~200 MiB above min-slab need, ~300+ MiB below full-slab need):
+    const tight_budget = ev_at_min.breakdown.total_need_bytes + 200 * MiB;
+    try testing.expect(tight_budget < ev_at_full.breakdown.total_need_bytes);
+
+    // 1. Control (pinned override at `planned_slab`): must NOT shrink, so experts spill to SSD streaming (< 512).
+    var cfg_pinned = cfg;
+    cfg_pinned.kv_offload_slab_pinned = true;
+    const pack_pinned = budget_mod.packFromGeometry(&geom, &cfg_pinned, 0);
+    const solved_pinned = (try budget_mod.solveMemoryBudgetForPack(&pack_pinned, tight_budget, false, 0, true)).fits;
+    try testing.expect(!solved_pinned.breakdown.resident);
+    try testing.expect(solved_pinned.breakdown.slots_per_layer < experts);
+
+    // 2. Auto (`!kv_offload_slab_pinned`): `solveMemoryBudgetForPack` shrinks slab pool cleanly so ALL 512/512 stay resident!
+    const solved_auto = (try budget_mod.solveMemoryBudgetForPack(&pack_full, tight_budget, false, 0, true)).fits;
+    try testing.expect(solved_auto.breakdown.resident);
+    try testing.expect(solved_auto.config.expert_resident);
+    try testing.expectEqual(@as(u16, @intCast(experts)), solved_auto.breakdown.slots_per_layer);
+    try testing.expect(solved_auto.config.kv_offload_slab_bytes >= floor.min_bytes);
+    try testing.expect(solved_auto.config.kv_offload_slab_bytes < planned_slab);
+    try testing.expectEqual(@as(u64, 0), solved_auto.config.kv_offload_slab_bytes % floor.page_bytes);
+    try testing.expect(solved_auto.breakdown.total_need_bytes <= tight_budget);
+
+    // 3. RAM-default path (`resolveRamDefaultWithKvOffload` on `.gb32` with live `FitReadings`):
+    //    compute the exact live resident need at `min_slab` vs `planned_slab` (including `fit_need` & `loadRequirementBytes`).
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const unbounded: u64 = 1 << 50;
+    const p_full = try budget_mod.planFromGeometry(&geom, &cfg, unbounded, false, 0, false);
+    const res_weights = p_full.split.trunk +| p_full.split.mtp;
+    var probe_full_cfg = cfg;
+    budget_mod.applyStreamingPlan(&probe_full_cfg, p_full, unbounded);
+    const beside_full = budget_mod.plannedRamDefaultBeside(&probe_full_cfg);
+    var probe_min_cfg = cfg_min_probe;
+    budget_mod.applyStreamingPlan(&probe_min_cfg, p_full, unbounded);
+    const beside_min = budget_mod.plannedRamDefaultBeside(&probe_min_cfg);
+    const res_need_ram = p_full.resolved.ledger.?.trunk_bytes +| p_full.resolved.ledger.?.mtp_bytes +| p_full.resolved.ledger.?.cache_bytes;
+    const min_live_need = @max(
+        res_need_ram +| beside_min,
+        @max(
+            budget_mod.expertStreamingFitNeed(&probe_min_cfg, 0, res_weights),
+            bills_mlx.loadRequirementBytes(&probe_min_cfg, res_weights, false, 0),
+        ),
+    );
+    const full_live_need = @max(
+        res_need_ram +| beside_full,
+        @max(
+            budget_mod.expertStreamingFitNeed(&probe_full_cfg, 0, res_weights),
+            bills_mlx.loadRequirementBytes(&probe_full_cfg, res_weights, false, 0),
+        ),
+    );
+    try testing.expect(full_live_need > min_live_need + 256 * MiB);
+    const hard_cap = min_live_need + 200 * MiB;
+    try testing.expect(hard_cap < full_live_need);
+    const limits_32g: bills_machine.BudgetLimits = .{
+        .wired_limit = 29_000 * MiB,
+        .ceiling = hard_cap,
+        .ceiling_name = "iogpu.wired_limit_mb",
+        .margin = 0,
+        .user_wire = 0,
+        .user_wire_name = "",
+        .user_wire_margin = 0,
+    };
+    const readings_32g: bills_machine.FitReadings = .{
+        .ceiling = .{
+            .declared = hard_cap,
+            .total_ram = 32 * GiB,
+            .margin = 0,
+            .unplanned = 0,
+            .working_set = hard_cap,
+        },
+        .free = hard_cap,
+        .free_known = true,
+    };
+
+    // Pinned override steps down out of resident mode; auto shrinks slab pool and stays 512/512 resident!
+    const ram_pinned = budget_mod.resolveRamDefaultWithKvOffload(&cfg_pinned, &geom, .gb32, false, 0, limits_32g, readings_32g);
+    try testing.expect(!ram_pinned.resident);
+    const ram_auto = budget_mod.resolveRamDefaultWithKvOffload(&cfg, &geom, .gb32, false, 0, limits_32g, readings_32g);
+    try testing.expect(ram_auto.resident);
+    try testing.expectEqual(res_need_ram, ram_auto.bytes);
+    const shrunk_ram = ram_auto.kv_offload_slab_bytes.?;
+    try testing.expect(shrunk_ram >= floor.min_bytes);
+    try testing.expect(shrunk_ram < planned_slab);
+    try testing.expectEqual(@as(u64, 0), shrunk_ram % floor.page_bytes);
+
+    // 4. Budget too small even at `min_slab` (22 GiB): falls back cleanly to streamed experts without violating min_slab.
+    const tiny_solved = (try budget_mod.solveMemoryBudgetForPack(&pack_full, 22 * GiB, false, 0, true)).fits;
+    try testing.expect(!tiny_solved.breakdown.resident);
+    try testing.expectEqual(planned_slab, tiny_solved.config.kv_offload_slab_bytes);
+}
