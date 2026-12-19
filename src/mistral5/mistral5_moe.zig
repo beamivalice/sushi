@@ -96,7 +96,7 @@ pub const gate_mma_source =
     \\uint t=threadgroup_position_in_grid.y*64, e=threadgroup_position_in_grid.x*64;
     \\uint tid=sg*32+lane, row=tid/4, col=(tid%4)*8;
     \\uint arow=min(t+row,T-1), brow=min(e+row,E-1);
-    \\alignas(16) threadgroup half A_s[64][40], B_s[64][40];
+    \\alignas(16) threadgroup half A_s[64][32], B_s[64][32];
     \\uint r0=(sg/2)*16, c0=(sg%2)*32;
     \\simdgroup_float8x8 acc[2][4];
     \\#pragma unroll
@@ -127,17 +127,17 @@ pub const gate_mma_source =
     \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma unroll
+    \\    #pragma clang loop unroll(disable)
     \\    for(uint d=0;d<32;d+=8) {
-    \\        simdgroup_matrix<half,8,8> a[2], b[4];
+    \\        simdgroup_matrix<half,8,8> a[2], b;
     \\        #pragma unroll
-    \\        for(uint i=0;i<2;i++) simdgroup_load(a[i],&A_s[r0+i*8][d],40);
+    \\        for(uint i=0;i<2;i++) simdgroup_load(a[i],&A_s[r0+i*8][d],32);
     \\        #pragma unroll
-    \\        for(uint j=0;j<4;j++) simdgroup_load(b[j],&B_s[c0+j*8][d],40,ulong2(0),true);
-    \\        #pragma unroll
-    \\        for(uint i=0;i<2;i++)
+    \\        for(uint j=0;j<4;j++) {
+    \\            simdgroup_load(b,&B_s[c0+j*8][d],32,ulong2(0),true);
     \\            #pragma unroll
-    \\            for(uint j=0;j<4;j++) simdgroup_multiply_accumulate(acc[i][j],a[i],b[j],acc[i][j]);
+    \\            for(uint i=0;i<2;i++) simdgroup_multiply_accumulate(acc[i][j],a[i],b,acc[i][j]);
+    \\        }
     \\    }
     \\}
     \\// Write directly from SIMD matrix lanes (no C_s TG buffer or epilogue barrier).
@@ -633,7 +633,7 @@ const gate_mma_min_rows: c_int = 64;
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
     const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
     const rows: c_int = if (t >= gate_mma_min_rows) 64 else 8;
-    const group: c_int = if (t >= gate_mma_min_rows) 256 else 128;
+    const group: c_int = if (t >= gate_mma_min_rows) 256 else @as(c_int, @min(t, 4)) * 32;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
 }
 
@@ -1132,7 +1132,7 @@ pub fn testFlashNonNaxMoeShapes() !void {
         defer nax.end();
         try std.testing.expect(!qmvFits(1536, 7168, 512));
     }
-    try std.testing.expectEqual(@as(c_int, 512 * 128), gateConfig(512, 1).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 512 * 32), gateConfig(512, 1).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
     try std.testing.expectEqual(@as(c_int, 8 * 256), gateConfig(512, 64).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 64).grid[1]);
