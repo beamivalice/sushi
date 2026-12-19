@@ -104,53 +104,77 @@ fn stepTraceSource(comptime batched: bool) []const u8 {
             "const bool replay = T < uint(decay_shape[0]);\n" ++
             "device float4* live = reinterpret_cast<device float4*>(state);\n") ++
         \\const uint i = thread_position_in_grid.x / 32, head = i / 64;
+        \\const uint row = i & 63u;
         \\const uint heads = uint(HEADS);
-        \\const size_t ch = size_t(heads) * 704u, q_dim = size_t(heads) * 128u;
+        \\const size_t h_cnt = size_t(heads);
+        \\const size_t ch = h_cnt * 704u, q_dim = h_cnt * 128u;
+        \\const size_t out_dim = h_cnt * 64u;
+        \\const size_t head_q_off = size_t(head) * 128u;
+        \\const size_t head_k_off = q_dim + size_t(head) * 384u;
+        \\const size_t head_v_off = 4u * q_dim + size_t(head) * 192u + size_t(row);
+        \\const size_t head_b_off = size_t(head) * 3u;
         \\threadgroup float4 tile[4][4][32];
         \\float4 s = COLD ? float4(0.f) : live[i * 32 + lane];
         \\const float rate = -metal::precise::exp(alog[head]);
+        \\const float dt_bias = bias[head];
         \\for (uint t0 = 0; t0 < T; t0 += 4) {
         \\  const uint tb = min(4u, T - t0);
         \\  for (uint slot = tid; slot < tb * 128; slot += 256) {
-        \\    const uint dt = slot / 128, plane = (slot / 32) % 4;
+        \\    const uint dt = slot >> 7u, plane = (slot >> 5u) & 3u;
     ++ (if (batched)
-        "\n    const uint col = plane ? uint(q_dim) + (head * 3 + plane - 1) * 128 : head * 128;\n" ++
-            "    tile[dt][plane][lane] = *reinterpret_cast<const device float4*>(z + (t_wave_base + t_slot_off + t0 + dt) * ch + col + lane * 4);\n"
+        "\n    const size_t col = plane ? head_k_off + size_t(plane - 1u) * 128u : head_q_off;\n" ++
+            "    tile[dt][plane][lane] = *reinterpret_cast<const device float4*>(z + (t_wave_base + t_slot_off + t0 + dt) * ch + col + lane * 4u);\n"
     else
         "\n    if (plane || !replay) {\n" ++
-            "      const uint col = plane ? uint(q_dim) + (head * 3 + plane - 1) * 128 : head * 128;\n" ++
-            "      tile[dt][plane][lane] = *reinterpret_cast<const device float4*>(z + size_t(t0 + dt) * ch + col + lane * 4);\n" ++
+            "      const size_t col = plane ? head_k_off + size_t(plane - 1u) * 128u : head_q_off;\n" ++
+            "      tile[dt][plane][lane] = *reinterpret_cast<const device float4*>(z + size_t(t0 + dt) * ch + col + lane * 4u);\n" ++
             "    }\n") ++
+        \\  }
+        \\  float dec = 0.f;
+        \\  float3 betas = float3(0.f);
+        \\  float3 vs = float3(0.f);
+        \\  if (lane < tb) {
+    ++ (if (batched)
+        "\n    const size_t t_local = t_slot_off + size_t(t0 + lane);\n" ++
+            "    const size_t t_global = t_wave_base + t_local;\n"
+    else
+        "\n    const size_t t_local = size_t(t0 + lane);\n" ++
+            "    const size_t t_global = t_local;\n") ++
+        \\    const size_t d = (PACKED ? t_local * 4u : t_global) * h_cnt + head;
+        \\    const size_t b = (PACKED ? t_local * 4u + 1u : t_global * 3u) * h_cnt + head_b_off;
+        \\    const size_t vb = t_global * ch + head_v_off;
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint h = 0u; h < 3u; ++h) vs[h] = z[vb + size_t(h) * 64u];
+        \\    float x = float(decay[d]) + dt_bias;
+        \\    float g = rate * (x > 20.f ? x : metal::precise::log(1.f + metal::precise::exp(x)));
+        \\    if (BOUNDED) g = max(g, as_type<float>(LOWER));
+        \\    dec = metal::precise::exp(g);
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint h = 0u; h < 3u; ++h)
+        \\      betas[h] = 1.f / (1.f + metal::precise::exp(-float(beta[b + h])));
         \\  }
         \\  threadgroup_barrier(mem_flags::mem_threadgroup);
         \\  for (uint dt = 0; dt < tb; ++dt) {
     ++ (if (batched)
-        "\n    const size_t t_local = t_slot_off + t0 + dt;\n" ++
-            "    const size_t t_global = t_wave_base + t_local;\n"
+        "\n    const size_t t_global = t_wave_base + t_slot_off + size_t(t0 + dt);\n"
     else
-        "\n    const size_t t_local = size_t(t0 + dt);\n" ++
-            "    const size_t t_global = t_local;\n") ++
-        \\    const size_t d = (PACKED ? t_local * 4 : t_global) * size_t(heads) + head;
-        \\    const size_t b = (PACKED ? t_local * 4 + 1 : t_global * 3) * size_t(heads) + head * 3;
-        \\    float x = float(decay[d]) + bias[head];
-        \\    float g = rate * (x > 20.f ? x : metal::precise::log(1.f + metal::precise::exp(x)));
-        \\    if (BOUNDED) g = max(g, as_type<float>(LOWER));
-        \\    s *= metal::precise::exp(g);
+        "\n    const size_t t_global = size_t(t0 + dt);\n") ++
+        \\    s *= simd_broadcast(dec, ushort(dt));
         \\    #pragma clang loop unroll(full)
-        \\    for (uint h = 0; h < 3; ++h) {
-        \\      float4 key = tile[dt][h + 1][lane];
-        \\      float v = z[t_global * ch + 4 * q_dim + (head * 3 + h) * 64 + i % 64];
-        \\      float gain = 1.f / (1.f + metal::precise::exp(-float(beta[b + h])));
-        \\      float delta = (v - simd_sum(dot(s, key))) * gain;
+        \\    for (uint h = 0u; h < 3u; ++h) {
+        \\      const float4 key = tile[dt][h + 1u][lane];
+        \\      const float v = simd_broadcast(vs[h], ushort(dt));
+        \\      const float gain = simd_broadcast(betas[h], ushort(dt));
+        \\      const float delta = (v - simd_sum(dot(s, key))) * gain;
         \\      s = fma(key, float4(delta), s);
         \\    }
     ++ (if (batched)
         "\n    float y = simd_sum(dot(s, tile[dt][0][lane]));\n" ++
-            "    if (!lane) result[t_global * size_t(heads) * 64u + i] = y;\n"
+            "    if (!lane) result[t_global * out_dim + i] = y;\n"
     else
         "\n    if (!replay) {\n" ++
             "      float y = simd_sum(dot(s, tile[dt][0][lane]));\n" ++
-            "      if (!lane) result[t_global * size_t(heads) * 64u + i] = y;\n" ++
+            "      if (!lane) result[t_global * out_dim + i] = y;\n" ++
             "    }\n") ++
         \\  }
         \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
