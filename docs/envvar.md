@@ -33,7 +33,7 @@ Two arms that trade speed, memory or exactness, or a policy a user may want to m
 | `SUSHI_QSA_SCORE_SHEET_MB` | `qwen4_qsa_attn.zig:1242` | QSA block-score sheet budget in MB (default 256); the memory bill reads it too, and a moved value is logged | once | no |
 | `SUSHI_ROUND_COST_PERSIST` | `round_cost.zig:759` | `1` persists the measured MTP round-cost table across boots (default off) | once | yes: engine-mtp, mimo2-perf, qwen4-perf, ... |
 
-## Diagnostics (92)
+## Diagnostics (95)
 
 Log, trace or dump output, off by default, and the knobs a correctness test needs (the test is named in the row).
 
@@ -45,6 +45,9 @@ Log, trace or dump output, off by default, and the knobs a correctness test need
 | `SUSHI_ENCODER_EXACT_FP32_DOWN` | `encoder/hessians.zig` | `1` forces hybrid down products to use FP32 inputs | per source and resume key | yes: encoder |
 | `SUSHI_ENCODER_PAIR1_INDIRECT_FB` | `encoder/metal_search.zig` | default on, `0` forces host submission of all pinned fallback work | per search | yes: engine-exl3-encoder |
 | `SUSHI_ENCODER_PAIR1_LANES` | `encoder/metal_search.zig` | automatic, `1` forces one PAIR1 WAVA lane | per batch | yes: engine-exl3-encoder |
+| `SUSHI_M5_PROFILE` | `encoder/mistral5_stq_pack.zig` | off (default), `1` prints per-layer phase and `metal_search` stage wall-clock breakdowns during `pack-mistral5-stq` | per layer | yes: encoder |
+| `SUSHI_M5_FULL_PIN` | `encoder/mistral5_stq_pack.zig` | off (default uses W=64 FP-WAVA + fast scale), `1` forces exact 2-pass `full_pin_pass` search (changes `v3` resume/provenance key) | per pack | yes: encoder |
+| `SUSHI_M5_F64_FACTOR` | `encoder/mistral5_stq_pack.zig` | off (default uses GPU f32 block-LDL factoring), `1` forces CPU f64 Cholesky factoring (changes `v3` resume/provenance key) | per pack | yes: encoder |
 | `SUSHI_ENCODER_HY4_LAYERS` | `encoder/cli.zig:841` (`convertHy4`) | `<L,L,...>` writes only those layers' expert and trunk shards of a Hy4-Flash convert, each timed (a one-layer encode timing), no config or index | once | yes: encoder |
 | `SUSHI_ENCODER_DSV41_LAYERS` | `encoder/cli.zig:902` (`convertDsv41`) | `<L,L,...>` converts only those DeepSeek-V4.1 backbone layers (comma list), for a timing run | once | yes: encoder |
 | `SUSHI_ENCODER_STQ_LAYERS` | `encoder/cli.zig:791` (`convertQwen4`) | `<N>` rounds only the first N layers of a Qwen4 STQ trunk (timing run; leaves pack without `config.json`) | once | yes: encoder |

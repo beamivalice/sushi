@@ -130,7 +130,7 @@ inline fn fwhtVecF64(v: *[had_vecs64]HadVec64) void {
 
 /// Keep all seven stages on a 128-column panel. Contiguous SIMD butterflies
 /// apply the vertical transform without materializing a transposed matrix.
-fn hadamardRows(comptime T: type, m: []T, rows: usize, cols: usize) void {
+pub fn hadamardRows(comptime T: type, m: []T, rows: usize, cols: usize) void {
     const V = if (T == f64) HadVec64 else HadVec;
     const lanes = @typeInfo(V).vector.len;
     const scale: T = 1.0 / @sqrt(@as(T, had_dim));
@@ -167,7 +167,7 @@ fn hadamardRows(comptime T: type, m: []T, rows: usize, cols: usize) void {
     }
 }
 
-fn hadamardCols(comptime T: type, m: []T, rows: usize, cols: usize) void {
+pub fn hadamardCols(comptime T: type, m: []T, rows: usize, cols: usize) void {
     if (comptime T == f32) return hadamardColsF32(m, rows, cols);
     if (comptime T == f64) return hadamardColsF64(m, rows, cols);
     var v: [had_dim]T = undefined;

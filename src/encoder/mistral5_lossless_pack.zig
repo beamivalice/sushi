@@ -687,21 +687,26 @@ pub const Writer = struct {
     stats: Stats = .{},
     atomic: bool = false,
     resuming: bool = false,
+    meta_only: bool = false,
+    shard_cursor: usize = 0,
+    provenance: ?Bytes = null,
     pub fn start(w: *Writer) !Shard {
+        w.shard_cursor += 1;
+        const name = try fmt(w.a, "consolidated-{d:0>5}.safetensors", .{w.shard_cursor});
+        if (w.meta_only) return .{ .owner = w, .name = name, .file = null, .reused = true, .provenance = w.provenance };
         w.stats.shards += 1;
-        const name = try fmt(w.a, "consolidated-{d:0>5}.safetensors", .{w.stats.shards});
         if (w.atomic) {
             const dir = w.dir.?;
             if (w.resuming) {
                 if (dir.openFile(w.io, name, .{})) |existing| {
-                    return .{ .owner = w, .name = name, .file = existing, .reused = true };
+                    return .{ .owner = w, .name = name, .file = existing, .reused = true, .provenance = w.provenance };
                 } else |err| if (err != error.FileNotFound) return err;
             }
             const tmp = try fmt(w.a, "{s}.partial", .{name});
-            return .{ .owner = w, .name = name, .tmp = tmp, .file = try dir.createFile(w.io, tmp, .{}) };
+            return .{ .owner = w, .name = name, .tmp = tmp, .file = try dir.createFile(w.io, tmp, .{}), .provenance = w.provenance };
         }
         const f = if (w.dir) |dir| try dir.createFile(w.io, name, .{ .exclusive = true }) else null;
-        return .{ .owner = w, .name = name, .file = f };
+        return .{ .owner = w, .name = name, .file = f, .provenance = w.provenance };
     }
     pub fn publish(w: *Writer, name: Bytes, data: Bytes) !void {
         const tmp = try fmt(w.a, "{s}.partial", .{name});
@@ -735,6 +740,7 @@ pub const Shard = struct {
     reused: bool = false,
     pos: usize = 0,
     header: std.json.ArrayHashMap(Desc) = .{},
+    provenance: ?Bytes = null,
     pub fn close(sh: *Shard) void {
         if (sh.file) |f| f.close(sh.owner.io);
     }
@@ -767,7 +773,24 @@ pub const Shard = struct {
     }
     pub fn finish(sh: *Shard) !void {
         const a = std.heap.page_allocator;
-        const raw = try std.json.Stringify.valueAlloc(a, sh.header, .{});
+        const raw = if (sh.provenance) |prov| blk: {
+            var out_buf: Io.Writer.Allocating = .init(a);
+            errdefer out_buf.deinit();
+            var jw: std.json.Stringify = .{ .writer = &out_buf.writer };
+            try jw.beginObject();
+            var it = sh.header.map.iterator();
+            while (it.next()) |kv| {
+                try jw.objectField(kv.key_ptr.*);
+                try jw.write(kv.value_ptr.*);
+            }
+            try jw.objectField("__metadata__");
+            try jw.beginObject();
+            try jw.objectField("sushi_m5_provenance");
+            try jw.write(prov);
+            try jw.endObject();
+            try jw.endObject();
+            break :blk try out_buf.toOwnedSlice();
+        } else try std.json.Stringify.valueAlloc(a, sh.header, .{});
         defer a.free(raw);
         if (raw.len > start_data - 8) return error.HeaderTooLarge;
         sh.owner.stats.output_bytes += sh.pos;
