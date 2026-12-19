@@ -339,7 +339,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\        uint s=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
         \\        uint h=uint(static_cast<simd_vote::vote_t>(simd_ballot(abs(z)>=thr)));
         \\        if(l==0){
-        \\            ((threadgroup uint*)signs[r])[j]=s;
+        \\            ((threadgroup uint*)signs[r])[j]=~s;
         \\            ((threadgroup uint*)high[r])[j]=h;
         \\        }
         \\    }
@@ -356,23 +356,120 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\    best[r]=-INFINITY;
         \\    id[r]=0xffffffffu;
         \\}
+        \\const uint n=uint(codes_shape[0]);
+        \\const uint step=4u*stride;
+        \\const size_t row_step=size_t(step)*k;
+        \\const bool active=l<k;
         \\const device uint4* W=(const device uint4*)codes;
-        \\for(uint v=b+sg*stride;v<uint(codes_shape[0]);v+=4*stride){
-        \\    uint totals[CAP]={};
-        \\    for(uint j=l;j<k;j+=32){
-        \\        uint4 a=W[v*k+j];
+        \\if(k<=32){
+        \\    // Software-pipeline 2 vocab rows per iteration; keep query planes in registers for CAP<=4.
+        \\    if(CAP<=4){
+        \\        uint4 ns0[CAP], h0[CAP];
         \\        #pragma unroll
-        \\        for(uint r=0;r<CAP;r++) if(r<rows){
-        \\            uint4 z=~(a^signs[r][j]);
-        \\            uint4 c=popcount(z)+popcount(z&high[r][j]);
-        \\            totals[r]+=c.x+c.y+c.z+c.w;
+        \\        for(uint r=0;r<CAP;r++){
+        \\            const bool live=(r<rows)&&active;
+        \\            ns0[r]=live?signs[r][l]:uint4(0u);
+        \\            h0[r]=live?high[r][l]:uint4(0u);
+        \\        }
+        \\        for(uint v=b+sg*stride;v<n;v+=2u*step){
+        \\            const uint u=v+step;
+        \\            const bool oku=u<n;
+        \\            const float sv=float(scales[v]);
+        \\            const float su=oku?float(scales[u]):0.f;
+        \\            uint4 a0=0, a1=0;
+        \\            if(active){
+        \\                const device uint4* wptr=W+size_t(v)*k+l;
+        \\                a0=wptr[0];
+        \\                if(oku) a1=wptr[row_step];
+        \\            }
+        \\            #pragma unroll
+        \\            for(uint r=0;r<CAP;r++) if(r<rows){
+        \\                const uint4 x0=active?(a0^ns0[r]):uint4(0u);
+        \\                const uint4 c0=popcount(x0)+popcount(x0&h0[r]);
+        \\                const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
+        \\                if(s0>best[r]){best[r]=s0;id[r]=v;}
+        \\            }
+        \\            if(oku){
+        \\                #pragma unroll
+        \\                for(uint r=0;r<CAP;r++) if(r<rows){
+        \\                    const uint4 x1=active?(a1^ns0[r]):uint4(0u);
+        \\                    const uint4 c1=popcount(x1)+popcount(x1&h0[r]);
+        \\                    const float s1=float(2*int(simd_sum(c1.x+c1.y+c1.z+c1.w))-bias[r])*su;
+        \\                    if(s1>best[r]){best[r]=s1;id[r]=u;}
+        \\                }
+        \\            }
+        \\        }
+        \\    } else {
+        \\        for(uint v=b+sg*stride;v<n;v+=2u*step){
+        \\            const uint u=v+step;
+        \\            const bool oku=u<n;
+        \\            const float sv=float(scales[v]);
+        \\            const float su=oku?float(scales[u]):0.f;
+        \\            uint4 a0=0, a1=0;
+        \\            if(active){
+        \\                const device uint4* wptr=W+size_t(v)*k+l;
+        \\                a0=wptr[0];
+        \\                if(oku) a1=wptr[row_step];
+        \\            }
+        \\            #pragma unroll
+        \\            for(uint r=0;r<CAP;r++) if(r<rows){
+        \\                const uint4 x0=active?(a0^signs[r][l]):uint4(0u);
+        \\                const uint4 h=active?high[r][l]:uint4(0u);
+        \\                const uint4 c0=popcount(x0)+popcount(x0&h);
+        \\                const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
+        \\                if(s0>best[r]){best[r]=s0;id[r]=v;}
+        \\            }
+        \\            if(oku){
+        \\                #pragma unroll
+        \\                for(uint r=0;r<CAP;r++) if(r<rows){
+        \\                    const uint4 x1=active?(a1^signs[r][l]):uint4(0u);
+        \\                    const uint4 h=active?high[r][l]:uint4(0u);
+        \\                    const uint4 c1=popcount(x1)+popcount(x1&h);
+        \\                    const float s1=float(2*int(simd_sum(c1.x+c1.y+c1.z+c1.w))-bias[r])*su;
+        \\                    if(s1>best[r]){best[r]=s1;id[r]=u;}
+        \\                }
+        \\            }
         \\        }
         \\    }
-        \\    float scale=float(scales[v]);
-        \\    #pragma unroll
-        \\    for(uint r=0;r<CAP;r++) if(r<rows){
-        \\        float score=float(2*int(simd_sum(totals[r]))-bias[r])*scale;
-        \\        if(score>best[r]){best[r]=score;id[r]=v;}
+        \\} else {
+        \\    const bool active1=(l+32u)<k;
+        \\    for(uint v=b+sg*stride;v<n;v+=2u*step){
+        \\        const uint u=v+step;
+        \\        const bool oku=u<n;
+        \\        const float sv=float(scales[v]);
+        \\        const float su=oku?float(scales[u]):0.f;
+        \\        const device uint4* wptr=W+size_t(v)*k+l;
+        \\        uint4 a0=0, b0=0, a1=0, b1=0;
+        \\        if(active) a0=wptr[0];
+        \\        if(active1) b0=wptr[32];
+        \\        if(oku){
+        \\            if(active) a1=wptr[row_step];
+        \\            if(active1) b1=wptr[row_step+32];
+        \\        }
+        \\        #pragma unroll
+        \\        for(uint r=0;r<CAP;r++) if(r<rows){
+        \\            const uint4 x0=active?(a0^signs[r][l]):uint4(0u);
+        \\            uint4 c0=popcount(x0)+popcount(x0&high[r][l]);
+        \\            if(active1){
+        \\                const uint4 y0=b0^signs[r][l+32u];
+        \\                c0+=popcount(y0)+popcount(y0&high[r][l+32u]);
+        \\            }
+        \\            const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
+        \\            if(s0>best[r]){best[r]=s0;id[r]=v;}
+        \\        }
+        \\        if(oku){
+        \\            #pragma unroll
+        \\            for(uint r=0;r<CAP;r++) if(r<rows){
+        \\                const uint4 x1=active?(a1^signs[r][l]):uint4(0u);
+        \\                uint4 c1=popcount(x1)+popcount(x1&high[r][l]);
+        \\                if(active1){
+        \\                    const uint4 y1=b1^signs[r][l+32u];
+        \\                    c1+=popcount(y1)+popcount(y1&high[r][l+32u]);
+        \\                }
+        \\                const float s1=float(2*int(simd_sum(c1.x+c1.y+c1.z+c1.w))-bias[r])*su;
+        \\                if(s1>best[r]){best[r]=s1;id[r]=u;}
+        \\            }
+        \\        }
         \\    }
         \\}
         \\#pragma unroll
