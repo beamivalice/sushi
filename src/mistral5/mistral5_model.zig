@@ -314,6 +314,7 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
             try api.evalAll(&.{y9});
         }
     }
+    try @import("../fast6_dense.zig").warmNonNaxGemmTile(s);
 
     var trunk_heads: u32 = 0;
     for (c.layerSlice()) |l| {
