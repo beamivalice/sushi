@@ -819,6 +819,7 @@ const internal_exports = [_][]const u8{
     "groupBudget",
     "allocateDraftWidthsWithFloor",
     "groupCostPolicy",
+    "PackedLayout",
 };
 
 fn isInternalExport(comptime name: []const u8) bool {
