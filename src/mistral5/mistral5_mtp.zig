@@ -348,8 +348,10 @@ pub fn draft(m: *Model, req: *Request, pending: u32, limit: usize) !Draft {
     return run(m, req, pending, limit, null);
 }
 
+/// Off: a draft here keeps no GPU logits, so a sampled draft pays the full head, a host copy and a host verdict
+/// per token. Unseeded sampled requests take the shortlist draft and the position-keyed draw check instead.
 pub fn stochasticDraftEnabled() bool {
-    return true;
+    return false;
 }
 
 pub fn draftSampled(m: *Model, req: *Request, pending: u32, limit: usize, sampling: sampler.SamplingParams, round_root: u64, draw_base: u64) !Draft {
