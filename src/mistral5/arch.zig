@@ -194,6 +194,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     var shell = try host.initHost(a, config, s);
     errdefer host.deinitHost(&shell);
     const m = try runtime.Model.init(a, &config, weights, s);
+    errdefer m.deinit();
     if (m.stream) |engine| {
         const st = expertStream(&config);
         if (!engine.configureCacheBias(
