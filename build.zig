@@ -280,7 +280,7 @@ pub fn build(b: *std.Build) void {
             .root_module = encoder_nomlx_mod,
             .filters = &cpu_filters,
             .test_runner = testRunner(b),
-            .max_rss = 7 * tp.gib,
+            .max_rss = 12 * tp.gib,
         });
         const run = b.addRunArtifact(encoder_host);
         run.has_side_effects = true;
@@ -530,7 +530,7 @@ pub fn build(b: *std.Build) void {
     if (run_encoder) {
         const encoder_tests = b.addTest(.{
             .test_runner = testRunner(b),
-            .max_rss = 7 * tp.gib,
+            .max_rss = 12 * tp.gib,
             .name = "test-encoder",
             .root_module = encoder_mod,
         });
@@ -550,7 +550,7 @@ pub fn build(b: *std.Build) void {
     // Zero-libmlxc encoder test binary (`enable_mlx = false`, no `addMlxLib`, no `libc++`).
     const encoder_nomlx_tests = b.addTest(.{
         .test_runner = testRunner(b),
-        .max_rss = 7 * tp.gib,
+        .max_rss = 12 * tp.gib,
         .name = "test-encoder-nomlx",
         .root_module = encoder_nomlx_mod,
     });

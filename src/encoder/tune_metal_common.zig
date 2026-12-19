@@ -504,8 +504,7 @@ pub const common_msl_prelude: []const u8 =
     \\    return as_type<float>(uint(u) << 16u);
     \\}
     \\inline float bf(float x, uint on) {
-    \\    uint b = as_type<uint>(x);
-    \\    return (on && isfinite(x)) ? as_type<float>((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u) : x;
+    \\    return on ? bf16_to_f32(f32_to_bf16(x)) : x;
     \\}
     \\inline void atomic_add_f32(device float* ptr, float x) {
     \\    atomic_fetch_add_explicit((device atomic_float*)ptr, x, memory_order_relaxed);

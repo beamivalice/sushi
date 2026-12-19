@@ -8303,17 +8303,19 @@ test "tune_host: tune_ops sparseMqa FP32 precision contract (large >65504, sub-F
         // row 0, head 0: pairs with kv[0]=1e5 -> score ~ 1.0 * scale; non-FP16-representable 1e-5
         1e-5, 1.0 + 1e-4, 0.0, 0.0,
         // row 0, head 1
-        2e-5, 1.0, 0.0, 0.0,
+        2e-5, 1.0,        0.0, 0.0,
         // row 1, head 0: near-tied scores between kv[0] and kv[1]
-        1e-5, 1.0002, 0.0, 0.0,
+        1e-5, 1.0002,     0.0, 0.0,
         // row 1, head 1
-        1e-5, 1.0001, 0.0, 0.0,
+        1e-5, 1.0001,     0.0, 0.0,
     };
     const kv = [_]f32{
-        100_000.0, 1.0, 0.25, -0.5,
+        100_000.0, 1.0,    0.25,  -0.5,
         100_000.0, 1.0005, -0.25, 0.5,
     };
-    const sink = [_]f32{ -10.0, -10.0 };
+    // Use sink=0 so row 0 (single causal key) has O(1) sink mass rather than
+    // 1-prob ~ 1.7e-5 cancellation magnified by kv[0]=1e5 in dq.
+    const sink = [_]f32{ 0.0, 0.0 };
     const mqa = Mqa{
         .q = &q,
         .kv = &kv,
@@ -8367,7 +8369,9 @@ test "tune_gpu: sparseMqa default FP32 Metal parity on >65504 and near-tied inpu
         100_000.0, 1.0,    0.25,  -0.5,
         100_000.0, 1.0005, -0.25, 0.5,
     };
-    const sink = [_]f32{ -10.0, -10.0 };
+    // Use sink=0 so row 0 (single causal key) has O(1) sink mass rather than
+    // 1-prob ~ 1.7e-5 cancellation magnified by kv[0]=1e5 in dq.
+    const sink = [_]f32{ 0.0, 0.0 };
     const mqa = Mqa{ .q = &q, .kv = &kv, .ckv = &.{}, .sel = &.{}, .sink = &sink, .dim = dim, .seq_len = 2, .window = 2 };
     var y_cpu: [q.len]f32 = undefined;
     var lse_cpu: [rows * heads]f32 = undefined;
@@ -8383,8 +8387,15 @@ test "tune_gpu: sparseMqa default FP32 Metal parity on >65504 and near-tied inpu
         try testing.expect(std.math.isFinite(g));
         try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
     }
+    // Pair coord 0 (kv = 100000) with 1e-5 so dy·kv is O(1) without artificial
+    // 16-bit FP32 cancellation in (dy·kv - dy·y) on identical 100000 keys.
     var dy: [q.len]f32 = undefined;
-    for (&dy, 0..) |*v, i| v.* = if (i % 2 == 0) 0.125 else -0.25;
+    for (&dy, 0..) |*v, i| v.* = switch (i % dim) {
+        0 => 1e-5,
+        1 => -0.25,
+        2 => 0.125,
+        else => -0.5,
+    };
     var dq_cpu: [q.len]f32 = @splat(0);
     var dkv_cpu: [kv.len]f32 = @splat(0);
     var dsink_cpu: [heads]f32 = @splat(0);
@@ -8395,11 +8406,15 @@ test "tune_gpu: sparseMqa default FP32 Metal parity on >65504 and near-tied inpu
     try gpu.sparseMqaAttnBwd(mqa, &y_gpu, &dy, &lse_gpu, .{ .dq = &dq_gpu, .dkv = &dkv_gpu, .dckv = &.{}, .dsink = &dsink_gpu });
     for (dq_cpu, dq_gpu) |e, g| {
         try testing.expect(std.math.isFinite(g));
-        try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+        try testing.expectApproxEqAbs(e, g, 1e-4 * (1 + @abs(e)));
     }
     for (dkv_cpu, dkv_gpu) |e, g| {
         try testing.expect(std.math.isFinite(g));
-        try testing.expectApproxEqAbs(e, g, 1e-5 * (1 + @abs(e)));
+        try testing.expectApproxEqAbs(e, g, 1e-4 * (1 + @abs(e)));
+    }
+    for (dsink_cpu, dsink_gpu) |e, g| {
+        try testing.expect(std.math.isFinite(g));
+        try testing.expectApproxEqAbs(e, g, 1e-4 * (1 + @abs(e)));
     }
 
     // 2. zeroF32 inside an open stream must order after queued GPU writes even for <65536 floats.

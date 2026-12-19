@@ -3437,9 +3437,10 @@ test "tune_host: M5 ragged K=3 mixed-length super-batch parity vs 3x K=1" {
     const win_lens = [_]usize{ 3, 5, 4 };
     const total_tok: usize = 12;
     const tokens = [_]u32{
-        1, 2, 3,
-        4, 5, 6, 7, 8,
-        9, 10, 11, 12,
+        1,  2,  3,
+        4,  5,  6,
+        7,  8,  9,
+        10, 11, 12,
     };
     var teacher: [total_tok * 128]u16 = undefined;
     var rng = std.Random.DefaultPrng.init(31415);
