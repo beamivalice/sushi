@@ -81,6 +81,7 @@ pub const Options = struct {
     m5: mistral5.Options = .{},
     probe: @import("mistral5_stq_probe.zig").Options = .{},
     m5_rates: @import("mistral5_stq_plan.zig").Options = .{},
+    m5_layer_range: ?@import("mistral5_stq_pack.zig").LayerRange = null,
     model: []const u8 = "",
     out: []const u8 = "",
     experts_n: u32 = 40,
@@ -505,11 +506,15 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         \\  [--workers N] [--resume] [--embed-codec fast6_g1] [--output-codec fast6_g1]
         \\  [--trunk-codec fast6_g1] [--vision-codec fast8]
         \\  [--target-bpw <float>] [--w1-bonus <float>] [--scrub-floor auto|on|off]
+        \\  [--layer-range <start>..<end>]
         \\Target averages W1 and W2 over live weights (2.00–4.00, default 2.00).
         \\W1 bonus requests the gap above W2 (0–2.5 in 0.25 steps, default 0.5).
         \\Rates snap to the PAIR1 grid. Use 0 for symmetric banks.
         \\Scrub floor defaults on for Flash 2.40 only. At >=50% or >=25% dead
         \\channels, require the highest or second-highest layer rate respectively.
+        \\Layer range (1-based inclusive, e.g. 19..37 or 35) packs only those layer
+        \\shards at exact shard indices and exits before writing params/index so
+        \\shards can be merged into a primary run via --resume.
         \\Resume checks source, capture and rates before reusing completed shards.
         \\
         ,
@@ -685,6 +690,18 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
             o.m5_rates.w1_bonus_n = @intFromFloat(bonus * 16);
         } else if (stq and std.mem.eql(u8, flag, "--capture")) {
             o.capture = try nextValue(args, &i, flag, diag);
+        } else if (stq and std.mem.eql(u8, flag, "--layer-range")) {
+            const raw = try nextValue(args, &i, flag, diag);
+            if (std.mem.indexOf(u8, raw, "..")) |dot| {
+                const lo = std.fmt.parseInt(usize, raw[0..dot], 10) catch return error.BadFlagValue;
+                const hi = std.fmt.parseInt(usize, raw[dot + 2 ..], 10) catch return error.BadFlagValue;
+                if (lo == 0 or lo > hi) return error.BadFlagValue;
+                o.m5_layer_range = .{ .start = lo, .end = hi };
+            } else {
+                const one = std.fmt.parseInt(usize, raw, 10) catch return error.BadFlagValue;
+                if (one == 0) return error.BadFlagValue;
+                o.m5_layer_range = .{ .start = one, .end = one };
+            }
         } else if (std.mem.eql(u8, flag, "--embed-codec")) {
             o.m5.embed_codec = std.meta.stringToEnum(mistral5.DenseCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (std.mem.eql(u8, flag, "--out")) {
@@ -1550,7 +1567,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         const s = if (opts.subcommand == .pack_mistral5_stq) blk: {
             const cap = try root.openDir(io, opts.capture, .{});
             defer cap.close(io);
-            break :blk try @import("mistral5_stq_pack.zig").pack(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates);
+            break :blk try @import("mistral5_stq_pack.zig").packRange(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates, opts.m5_layer_range);
         } else try mistral5.convert(allocator, io, model, out, opts.m5);
         printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
         return;
@@ -2976,6 +2993,15 @@ test "convert cli: Mistral 5 codecs and in-place worker bounds" {
 test "M5 PAIR1 CLI locks dense codecs and requires capture" {
     const o = try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--resume", "--embed-codec", "fast6_g1", "--output-codec", "fast6_g1" });
     try std.testing.expect(o.resuming and o.m5.embed_codec == .fast6_g1 and o.m5.output_codec == .fast6_g1);
+    try std.testing.expectEqual(null, o.m5_layer_range);
+    const r = (try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--layer-range", "19..37" })).m5_layer_range.?;
+    try std.testing.expectEqual(@as(usize, 19), r.start);
+    try std.testing.expectEqual(@as(usize, 37), r.end);
+    const single = (try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--layer-range", "35" })).m5_layer_range.?;
+    try std.testing.expectEqual(@as(usize, 35), single.start);
+    try std.testing.expectEqual(@as(usize, 35), single.end);
+    for ([_][]const u8{ "0", "0..5", "10..5", "5..", "..5", "abc" }) |bad|
+        try expectError(error.BadFlagValue, parseArgs(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--layer-range", bad }, null));
     try expectError(error.MissingM5Capture, parseArgs(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o" }, null));
 }
 
