@@ -375,6 +375,15 @@ fn earlyStopEnabled() bool {
     };
 }
 
+fn isContiguousRange(indices: []const usize) bool {
+    if (indices.len <= 1) return true;
+    const base = indices[0];
+    for (indices[1..], 1..) |idx, offset| {
+        if (idx != base + offset) return false;
+    }
+    return true;
+}
+
 /// Each live row advances by one position. Only the uncommitted head cache is written.
 pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limits: []const usize, drafts_out: []Draft) !void {
     if (reqs.len == 0 or reqs.len > max_slots or reqs.len != pendings.len or reqs.len != limits.len or reqs.len != drafts_out.len) return error.InvalidMistral5Input;
@@ -412,13 +421,21 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
         var tmp: Ops = .{ .s = m.s };
         defer tmp.deinit();
         const reuse = step != 0 and api.getShape(hidden)[0] == n;
+        const contiguous = !reuse and step != 0 and isContiguousRange(source[0..n]);
         for (active[0..n], 0..) |i, b| {
             live[b] = reqs[i];
             ids[b] = slots[i].ids[step];
-            if (!reuse) rows[b] = if (step == 0) reqs[i].hidden else try tmp.own(try model_mod.rows(hidden, source[b], source[b] + 1));
+            if (!reuse and !contiguous) rows[b] = if (step == 0) reqs[i].hidden else try tmp.own(try model_mod.rows(hidden, source[b], source[b] + 1));
         }
         const emb = try tmp.own(try m.embed(ids[0..n]));
-        const h = if (reuse) hidden else if (n == 1) rows[0] else try tmp.own(try api.concat(rows[0..n], 0));
+        const h = if (reuse)
+            hidden
+        else if (contiguous)
+            try tmp.own(try model_mod.rows(hidden, source[0], source[0] + n))
+        else if (n == 1)
+            rows[0]
+        else
+            try tmp.own(try api.concat(rows[0..n], 0));
         const next = try predictBatch(m, live[0..n], step, emb, h);
         api.free(hidden);
         hidden = next;
@@ -493,6 +510,16 @@ test "mistral5 draft confidence uses the selected support and lowest token on ti
 
 test "mistral5 draft Gaussian 4096 x 3072 coarse2 bucket recall exceeds 99 percent" {
     try shortlist.checkRecall();
+}
+
+test "mistral5 draft contiguous range check detects edge-compacted batches" {
+    try std.testing.expect(isContiguousRange(&.{}));
+    try std.testing.expect(isContiguousRange(&.{3}));
+    try std.testing.expect(isContiguousRange(&.{ 0, 1, 2, 3 }));
+    try std.testing.expect(isContiguousRange(&.{ 2, 3, 4 }));
+    try std.testing.expect(!isContiguousRange(&.{ 0, 2 }));
+    try std.testing.expect(!isContiguousRange(&.{ 0, 1, 3, 4 }));
+    try std.testing.expect(!isContiguousRange(&.{ 2, 1 }));
 }
 
 test "mistral5 draft chain stops on cumulative confidence and preserves confident depth" {
