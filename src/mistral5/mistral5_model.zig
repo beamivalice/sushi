@@ -263,7 +263,27 @@ fn fast8HeadWarmWidth(vocab: usize) c_int {
     return 1032;
 }
 
-fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool, fast8_head: bool) !void {
+fn warmFast8Head(s: api.Stream, vocab: usize) !void {
+    const scope = api.enter(s);
+    defer scope.end();
+    const fast8 = @import("../fast8_dense.zig");
+    // Dummy FAST8 weight (G=128) so gemvW8A16 takes NR=4/NR=2 for t=1 and NR=1 BM_V=2..4 for
+    // t=2..4 (covering t=5..8 via grid_y=2), plus t=9 to warm the smat Y=f32 PSO.
+    const n = fast8HeadWarmWidth(vocab);
+    const dw = try api.zeros(&.{ n, 128 }, .int8);
+    defer api.free(dw);
+    const dsc = try api.zeros(&.{ 1, n }, .float16);
+    defer api.free(dsc);
+    for ([_]c_int{ 1, 2, 3, 4, 9 }) |t| {
+        const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+        defer api.free(x);
+        const y = try fast8.linearF32Out(s, x, dw, dsc);
+        defer api.free(y);
+        try api.evalAll(&.{y});
+    }
+}
+
+fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool) !void {
     const scope = api.enter(s);
     defer scope.end();
 
@@ -292,24 +312,6 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
             const y9 = try fast6.linearF32Out(s, x9, dw, dsc);
             defer api.free(y9);
             try api.evalAll(&.{y9});
-        }
-    }
-
-    if (fast8_head) {
-        const fast8 = @import("../fast8_dense.zig");
-        // Dummy FAST8 weight (G=128) so gemvW8A16 takes NR=4/NR=2 for t=1 and NR=1 BM_V=2..4 for
-        // t=2..4 (covering t=5..8 via grid_y=2), plus t=9 to warm the smat Y=f32 PSO.
-        const n = fast8HeadWarmWidth(c.vocab_size);
-        const dw = try api.zeros(&.{ n, 128 }, .int8);
-        defer api.free(dw);
-        const dsc = try api.zeros(&.{ 1, n }, .float16);
-        defer api.free(dsc);
-        for ([_]c_int{ 1, 2, 3, 4, 9 }) |t| {
-            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
-            defer api.free(x);
-            const y = try fast8.linearF32Out(s, x, dw, dsc);
-            defer api.free(y);
-            try api.evalAll(&.{y});
         }
     }
 
@@ -441,8 +443,11 @@ pub const Model = struct {
         if (api.streamIsGpu(s)) {
             _ = @import("../tensor/matmul.zig").matrixUnits();
             try @import("../sparse_select.zig").probeTopk(s);
+            if (bound.output.mode == .fast8) {
+                try warmFast8Head(s, c.vocab_size);
+            }
             if (!@import("sushi_device").current().has(.matrix_g17)) {
-                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1, bound.output.mode == .fast8);
+                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1);
             }
             if (kv_off) |rt| try rt.warmKernels(s);
         }

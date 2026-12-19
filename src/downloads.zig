@@ -1053,9 +1053,15 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
     try testing.expect(ds64.streams_experts and ds64.fits.? and ds64.recommended and ds64.tier_gb.? == 64);
     try testing.expectEqualStrings("sushi serve --model '/m/d'", ds64.launch.?);
     if (comptime @hasField(@import("arch/registry.zig").Tag, "mistral5")) {
+        const nano2 = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .size = 1 }, 32);
+        try testing.expect(nano2.streams_experts and nano2.fits.? and nano2.recommended and nano2.tier_gb.? == 32);
+        try testing.expectEqualStrings("nemochonk-nano", nano2.name);
         const nano = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .size = 1 }, 64);
         try testing.expect(nano.streams_experts and nano.fits.? and nano.recommended and nano.tier_gb.? == 64);
         try testing.expectEqualStrings("nemochonk-nano", nano.name);
+        const flash24 = try row(arena, .{ .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", .size = 1 }, 128);
+        try testing.expect(flash24.streams_experts and flash24.fits.? and flash24.recommended and flash24.tier_gb.? == 128);
+        try testing.expectEqualStrings("nemochonk-flash", flash24.name);
         const flash = PackView{ .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .size = 1, .installed = "/m/f" };
         const flash128 = try row(arena, flash, 128);
         try testing.expect(flash128.streams_experts and flash128.fits.? and !flash128.recommended and flash128.tier_gb.? == 128);

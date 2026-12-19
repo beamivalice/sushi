@@ -274,14 +274,24 @@ test "cli: NemoChonk catalog defaults, recommendations and pull tiers" {
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", resolveShortName("nemochonk-nano").?.repo);
     try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", resolveShortName("nemochonk-nano:fast6").?.repo);
-    try testing.expect(recommendedAlias("nemochonk-nano", 63) == null);
+    try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", resolveShortName("nemochonk-nano:2bpw").?.repo);
+    try testing.expect(recommendedAlias("nemochonk-nano", 31) == null);
+    try testing.expectEqualStrings("2bpw", recommendedAlias("nemochonk-nano", 32).?.tag);
+    try testing.expectEqualStrings("2bpw", recommendedAlias("nemochonk-nano", 48).?.tag);
     try testing.expectEqualStrings("fast6", recommendedAlias("nemochonk-nano", 64).?.tag);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", 31) != null);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", 32) == null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", 63) != null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", 64) == null);
     try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", resolveShortName("nemochonk-flash").?.repo);
     try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", resolveShortName("nemochonk-flash:fast6").?.repo);
-    try testing.expect(recommendedAlias("nemochonk-flash", 255) == null);
+    try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", resolveShortName("nemochonk-flash:2.4bpw").?.repo);
+    try testing.expect(recommendedAlias("nemochonk-flash", 127) == null);
+    try testing.expectEqualStrings("2.4bpw", recommendedAlias("nemochonk-flash", 128).?.tag);
+    try testing.expectEqualStrings("2.4bpw", recommendedAlias("nemochonk-flash", 192).?.tag);
     try testing.expectEqualStrings("fast6", recommendedAlias("nemochonk-flash", 256).?.tag);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", 127) != null);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", 128) == null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", 127) != null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", 128) == null);
 }
