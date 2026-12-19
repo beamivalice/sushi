@@ -48,34 +48,52 @@ pub fn readCpu(x: []const f32, logits: [3]f32, weight: []const f32, eps: f32, ou
 }
 
 pub const write_source =
-    \\const size_t i = size_t(thread_position_in_grid.x);
-    \\const size_t d = size_t(D);
+    \\const uint i = thread_position_in_grid.x;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint d = uint(D);
     \\const float mf = as_type<float>(MAX_FORGET);
-    \\float w[3], r[3];
-    \\#pragma clang loop unroll(full)
-    \\for (uint s=0; s<3; ++s) {
-    \\  w[s] = 2.f / (1.f + metal::precise::exp(-wr[s]));
-    \\  r[s] = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[s])), 1.f);
+    \\float w0 = 0.f, w1 = 0.f, w2 = 0.f, r0 = 0.f, r1 = 0.f, r2 = 0.f;
+    \\if (lane == 0u) {
+    \\  w0 = 2.f / (1.f + metal::precise::exp(-wr[0]));
+    \\  w1 = 2.f / (1.f + metal::precise::exp(-wr[1]));
+    \\  w2 = 2.f / (1.f + metal::precise::exp(-wr[2]));
+    \\  r0 = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[0])), 1.f);
+    \\  r1 = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[1])), 1.f);
+    \\  r2 = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[2])), 1.f);
     \\}
+    \\w0 = metal::simd_broadcast(w0, ushort(0));
+    \\w1 = metal::simd_broadcast(w1, ushort(0));
+    \\w2 = metal::simd_broadcast(w2, ushort(0));
+    \\r0 = metal::simd_broadcast(r0, ushort(0));
+    \\r1 = metal::simd_broadcast(r1, ushort(0));
+    \\r2 = metal::simd_broadcast(r2, ushort(0));
     \\if ((D & 3) == 0) {
-    \\  const size_t d4 = d / 4;
-    \\  const size_t base4 = (i / d4) * (3 * d4) + (i % d4);
+    \\  const uint d4 = d >> 2;
+    \\  const uint row = i / d4;
+    \\  const uint col = i - row * d4;
+    \\  const size_t base4 = size_t(row) * (3u * size_t(d4)) + col;
     \\  float4 u = float4(reinterpret_cast<const device bfloat4*>(update)[i]);
     \\  if (EXTRA) u += float4(reinterpret_cast<const device bfloat4*>(extra)[i]);
+    \\  const device float4* s4_in = reinterpret_cast<const device float4*>(streams);
     \\  device float4* s4 = reinterpret_cast<device float4*>(streams);
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint s=0; s<3; ++s) {
-    \\    size_t j = base4 + size_t(s)*d4;
-    \\    s4[j] = fma(u, float4(w[s]), s4[j]*float4(r[s]));
-    \\  }
+    \\  const float4 v0 = s4_in[base4];
+    \\  const float4 v1 = s4_in[base4 + size_t(d4)];
+    \\  const float4 v2 = s4_in[base4 + 2u * size_t(d4)];
+    \\  s4[base4] = fma(u, float4(w0), v0 * float4(r0));
+    \\  s4[base4 + size_t(d4)] = fma(u, float4(w1), v1 * float4(r1));
+    \\  s4[base4 + 2u * size_t(d4)] = fma(u, float4(w2), v2 * float4(r2));
     \\} else {
-    \\  const size_t base = (i / d) * (3 * d) + (i % d);
+    \\  const uint row = i / d;
+    \\  const uint col = i - row * d;
+    \\  const size_t base = size_t(row) * (3u * size_t(d)) + col;
     \\  float u = float(update[i]);
     \\  if (EXTRA) u += float(extra[i]);
-    \\  for (uint s=0; s<3; ++s) {
-    \\    size_t j = base + size_t(s)*d;
-    \\    streams[j] = fma(u,w[s],streams[j]*r[s]);
-    \\  }
+    \\  const float v0 = streams[base];
+    \\  const float v1 = streams[base + size_t(d)];
+    \\  const float v2 = streams[base + 2u * size_t(d)];
+    \\  streams[base] = fma(u, w0, v0 * r0);
+    \\  streams[base + size_t(d)] = fma(u, w1, v1 * r1);
+    \\  streams[base + 2u * size_t(d)] = fma(u, w2, v2 * r2);
     \\}
 ;
 
@@ -89,11 +107,22 @@ pub const read_source =
     \\const size_t row = size_t(threadgroup_position_in_grid.x);
     \\const size_t d = size_t(D);
     \\threadgroup float2 partial[16];
-    \\float2 g[3];
-    \\for (uint s=0; s<3; ++s) {
-    \\  g[s].x = 1.f / (1.f + metal::precise::exp(-logits[s]));
-    \\  g[s].y = DUAL ? (1.f / (1.f + metal::precise::exp(-logits2[s]))) : 0.f;
+    \\float2 g0 = float2(0.f), g1 = float2(0.f), g2 = float2(0.f);
+    \\if (lane == 0u) {
+    \\  g0.x = 1.f / (1.f + metal::precise::exp(-logits[0]));
+    \\  g1.x = 1.f / (1.f + metal::precise::exp(-logits[1]));
+    \\  g2.x = 1.f / (1.f + metal::precise::exp(-logits[2]));
+    \\  if (DUAL) {
+    \\    g0.y = 1.f / (1.f + metal::precise::exp(-logits2[0]));
+    \\    g1.y = 1.f / (1.f + metal::precise::exp(-logits2[1]));
+    \\    g2.y = 1.f / (1.f + metal::precise::exp(-logits2[2]));
+    \\  }
     \\}
+    \\float2 g[3] = {
+    \\  metal::simd_broadcast(g0, ushort(0)),
+    \\  metal::simd_broadcast(g1, ushort(0)),
+    \\  metal::simd_broadcast(g2, ushort(0)),
+    \\};
     \\const uint threads = D>4096 ? 512 : 256;
     \\constexpr bool quant = sizeof(*out) == 1;
     \\float4 rot[4] = {};
@@ -110,26 +139,30 @@ pub const read_source =
     \\float2 ss = float2(0.f);
     \\if ((D & 3) == 0) {
     \\  const device float4* s4 = reinterpret_cast<const device float4*>(streams);
+    \\  const uint d4_u = uint(d4);
+    \\  const uint row_base4 = uint(3 * row) * d4_u;
     \\  #pragma clang loop unroll(full)
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
-    \\    if (i >= d4) continue;
+    \\    if (i >= d4_u) continue;
     \\    if (DUAL || ROTATE0) {
     \\      wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
     \\      if (DUAL) wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
     \\    }
-    \\    float4 mx = 0.f, my = 0.f;
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint s=0; s<3; ++s) {
-    \\      const size_t idx = (3*row+s)*d4+i;
-    \\      float4 v = s4[uint(idx)];
-    \\      mx = fma(float4(g[s].x),v,mx);
-    \\      if (DUAL) my = fma(float4(g[s].y),v,my);
-    \\    }
+    \\    const uint col = row_base4 + i;
+    \\    const float4 v0 = s4[col];
+    \\    const float4 v1 = s4[col + d4_u];
+    \\    const float4 v2 = s4[col + 2u * d4_u];
+    \\    float4 mx = fma(float4(g[0].x), v0, float4(0.f));
+    \\    mx = fma(float4(g[1].x), v1, mx);
+    \\    mx = fma(float4(g[2].x), v2, mx);
     \\    mixed_x[j] = bfloat4(mx);
     \\    float4 fx = float4(mixed_x[j]);
     \\    ss.x += dot(fx,fx);
     \\    if (DUAL) {
+    \\      float4 my = fma(float4(g[0].y), v0, float4(0.f));
+    \\      my = fma(float4(g[1].y), v1, my);
+    \\      my = fma(float4(g[2].y), v2, my);
     \\      mixed_y[j] = bfloat4(my);
     \\      float4 fy = float4(mixed_y[j]);
     \\      ss.y += dot(fy,fy);
@@ -156,19 +189,21 @@ pub const read_source =
     \\float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
     \\if ((D & 3) == 0) {
     \\  device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
+    \\  const uint d4_u = uint(d4);
+    \\  const uint out_row = uint(row) * d4_u;
+    \\  const uint out_row2 = DUAL ? uint(row + size_t(streams_shape[0])) * d4_u : 0u;
     \\  #pragma clang loop unroll(full)
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
-    \\    if (i >= d4) continue;
+    \\    if (i >= d4_u) continue;
     \\    float4 w = float4((DUAL || ROTATE0) ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
-    \\    const size_t dst = row*d4+i;
     \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*w);
     \\    if (quant) rot[j] = rotate_f32(x, i*4, lane);
-    \\    else out4[uint(dst)] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
+    \\    else out4[out_row + i] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
     \\    if (DUAL) {
     \\      float4 w2 = float4(wy[j]);
     \\      bfloat4 y = bfloat4(float4(mixed_y[j])*inv.y*w2);
-    \\      out4[uint((row+size_t(streams_shape[0]))*d4+i)] = ROTATE1 ? rotate_bf16(y, i*4, lane) : y;
+    \\      out4[out_row2 + i] = ROTATE1 ? rotate_bf16(y, i*4, lane) : y;
     \\    }
     \\  }
     \\} else {
