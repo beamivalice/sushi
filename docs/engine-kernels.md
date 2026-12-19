@@ -191,6 +191,14 @@ MLP activation only on NAX above eight rows. The activation kernel covers widths
 through 16,896. Flash's 24,576-wide activation uses standalone quantization on
 NAX. Non-NAX devices use W6A16 for FAST6-G1 projections.
 
+Mistral 5 PAIR1 uses SIMD decode for one token on every device and through 24
+tokens on non-NAX devices. W2 splits into four FP32 planes for bank widths
+of at least 4096 with up to 80 routed rows, otherwise two for widths of at
+least 256 with up to 160 rows. Multi-token NAX uses one SIMD group through
+512 routed rows and two W2 planes there for widths of at least 256. Each
+plane scatters to original route order before finish sums the planes and
+applies H128. Scratch sizing checks short tails at each split boundary.
+
 ## Batched Qwen4 decode overlap
 
 - Qwen4 batched S=1 forwards submit the live residual and pending MLP output every fourth layer. An explicit
