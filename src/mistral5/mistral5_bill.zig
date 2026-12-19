@@ -270,8 +270,8 @@ fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const plane = 4 * l;
     const pair = @import("mistral5_pair1_moe.zig");
     const nax = @import("sushi_device").current().has(.matrix_g17);
-    // Decode runs on every device for one token. Short tails can peak at either split boundary.
-    const decode = @min(chunk, if (nax) @as(u64, 1) else pair.decode_tokens);
+    // Decode runs up to decode_tokens_g17 on NAX and decode_tokens otherwise. Short tails can peak at either split boundary.
+    const decode = @min(chunk, if (nax) @as(u64, pair.decode_tokens_g17) else pair.decode_tokens);
     const live = @max(up * ranks, plane); // staged hidden rows during W2 or mixed output during finish
     var peak = metadata +| chunk *| (live + plane * ranks);
     inline for (pair.decode_splits) |split| {
@@ -787,5 +787,17 @@ test "mistral5 PAIR1 decode scratch covers single-token NAX and short non-NAX ta
         const tokens: u64 = if (has_nax) 1 else 10;
         const peak = tokens * 8 * (32 + 4 * 4096 + 4 * 4 * 2048);
         try std.testing.expectEqual(peak, pair1Scratch(if (has_nax) 1 else 11, 8, 4096, 2048));
+    }
+}
+
+test "mistral5 PAIR1 NAX decode scratch covers Nano and Flash shapes at c=4" {
+    const device = @import("sushi_device").forceMatrix(true);
+    defer device.end();
+    inline for (.{
+        .{ .ranks = 10, .h = 4096, .l = 768 }, // Nano
+        .{ .ranks = 10, .h = 7168, .l = 1536 }, // Flash
+    }) |shape| {
+        const peak: u64 = 4 * shape.ranks * (32 + 4 * shape.h + 4 * 4 * shape.l);
+        try std.testing.expectEqual(peak, pair1Scratch(4, shape.ranks, shape.h, shape.l));
     }
 }

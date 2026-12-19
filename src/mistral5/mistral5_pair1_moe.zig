@@ -170,6 +170,7 @@ const quant =
 
 const finish =
     \\uint lane=thread_index_in_simdgroup,t=threadgroup_position_in_grid.y;
+    \\uint sg=simdgroup_index_in_threadgroup,nsg=simdgroups_per_threadgroup;
     \\uint col=threadgroup_position_in_grid.x*128+4*lane,L=x_shape[1];
     \\uint max_e=uint(svh_shape[0])/L;
     \\uint count=MIX?uint(ids_shape[1]):1u;
@@ -182,31 +183,66 @@ const finish =
     \\    float4 sum=0;
     \\    if(e<max_e) {
     \\        const device float* xp=x+size_t(base_slot)*L+col;
-    \\        float4 v=*(const device float4*)xp;
+    \\        float4 sv=float4(*(const device half4*)(svh+size_t(e)*L+col));
+    \\        float4 v;
     \\        if(SPLIT) {
-    \\            for(uint s=1;s<split_k;s++) { xp+=split_stride; v+=*(const device float4*)xp; }
+    \\            if(split_k==4u) {
+    \\                float4 v0=*(const device float4*)(xp);
+    \\                float4 v1=*(const device float4*)(xp+split_stride);
+    \\                float4 v2=*(const device float4*)(xp+2u*split_stride);
+    \\                float4 v3=*(const device float4*)(xp+3u*split_stride);
+    \\                v=(v0+v1)+(v2+v3);
+    \\            } else if(split_k==2u) {
+    \\                v=*(const device float4*)(xp)+*(const device float4*)(xp+split_stride);
+    \\            } else {
+    \\                v=*(const device float4*)xp;
+    \\                for(uint s=1;s<split_k;s++) { xp+=split_stride; v+=*(const device float4*)xp; }
+    \\            }
+    \\        } else {
+    \\            v=*(const device float4*)xp;
     \\        }
-    \\        v=m5_h128(v,lane);
-    \\        sum=v*float4(*(const device half4*)(svh+size_t(e)*L+col));
+    \\        sum=m5_h128(v,lane)*sv;
     \\    }
     \\    *(device float4*)(y+size_t(t)*L+col)=sum;
     \\    return;
     \\}
+    \\threadgroup float4 partials[8*32];
     \\uint e_lane=lane<count?ids[base_slot+lane]:max_e;
     \\float w_lane=lane<count?weights[base_slot+lane]:0.f;
     \\float4 sum=0;
-    \\for(uint j=0;j<count;j++) {
+    \\for(uint j=sg;j<count;j+=nsg) {
     \\    uint e=simd_shuffle(e_lane,j);
     \\    float w=simd_shuffle(w_lane,j);
-    \\    if(e>=max_e) { sum=fma(float4(0),float4(w),sum); continue; }
+    \\    if(e>=max_e) continue;
     \\    const device float* xp=x+size_t(base_slot+j)*L+col;
-    \\    float4 v=*(const device float4*)xp;
+    \\    float4 sv=float4(*(const device half4*)(svh+size_t(e)*L+col));
+    \\    float4 v;
     \\    if(SPLIT) {
-    \\        for(uint s=1;s<split_k;s++) { xp+=split_stride; v+=*(const device float4*)xp; }
+    \\        if(split_k==4u) {
+    \\            float4 v0=*(const device float4*)(xp);
+    \\            float4 v1=*(const device float4*)(xp+split_stride);
+    \\            float4 v2=*(const device float4*)(xp+2u*split_stride);
+    \\            float4 v3=*(const device float4*)(xp+3u*split_stride);
+    \\            v=(v0+v1)+(v2+v3);
+    \\        } else if(split_k==2u) {
+    \\            v=*(const device float4*)(xp)+*(const device float4*)(xp+split_stride);
+    \\        } else {
+    \\            v=*(const device float4*)xp;
+    \\            for(uint s=1;s<split_k;s++) { xp+=split_stride; v+=*(const device float4*)xp; }
+    \\        }
+    \\    } else {
+    \\        v=*(const device float4*)xp;
     \\    }
-    \\    v=m5_h128(v,lane);
-    \\    v*=float4(*(const device half4*)(svh+size_t(e)*L+col));
-    \\    sum=fma(v,float4(w),sum);
+    \\    sum=fma(m5_h128(v,lane)*sv,float4(w),sum);
+    \\}
+    \\if(nsg>1u) {
+    \\    partials[sg*32u+lane]=sum;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(sg==0u) {
+    \\        for(uint s=1u;s<nsg;s++) sum+=partials[s*32u+lane];
+    \\        *(device float4*)(y+size_t(t)*L+col)=sum;
+    \\    }
+    \\    return;
     \\}
     \\*(device float4*)(y+size_t(t)*L+col)=sum;
 ;
@@ -975,6 +1011,7 @@ fn projectThreads(path: Path, rows: c_int) c_int {
 }
 
 pub const decode_tokens = 24;
+pub const decode_tokens_g17: c_int = 4;
 pub const decode_splits = [_]struct { min_k: comptime_int, max_rows: comptime_int, parts: comptime_int }{
     .{ .min_k = 4096, .max_rows = 80, .parts = 4 },
     .{ .min_k = 256, .max_rows = 160, .parts = 2 },
@@ -1065,7 +1102,7 @@ pub const Layout = struct {
 
 fn selectPath(m: c_int, has_g17: bool) Path {
     if (m == 1) return .decode;
-    if (has_g17) return .int8;
+    if (has_g17) return if (m <= decode_tokens_g17) .decode else .int8;
     return if (m > decode_tokens) .matrix else .decode;
 }
 fn bucketCapacity(rows: c_int, experts: c_int, win: c_int) c_int {
@@ -1144,7 +1181,14 @@ const Run = struct {
         };
         defer api.free(inner);
         const rows = if (weights != null) api.getShape(latent)[0] else r.rows;
-        var cfg: api.KernelConfig = .{ .grid = .{ @divExact(r.bank.width, 4), rows, 1 }, .group = .{ 32, 1, 1 } };
+        const finish_sg: c_int = if (weights != null and rows <= 16) blk: {
+            const top_k = api.getShape(r.ids)[1];
+            break :blk if (top_k >= 8) 8 else if (top_k >= 4) 4 else if (top_k >= 2) 2 else 1;
+        } else 1;
+        var cfg: api.KernelConfig = .{
+            .grid = .{ @divExact(r.bank.width, 4) * finish_sg, rows, 1 },
+            .group = .{ 32 * finish_sg, 1, 1 },
+        };
         try cfg.addTemplate("MIX", .{ .boolean = weights != null });
         try cfg.addTemplate("SPLIT", .{ .boolean = splitK(path, r.rows, r.bank.max_h) or decodeSplitK(path, true, r.bank.max_h, r.rows) > 1 });
         try cfg.addOutput(&.{ rows, r.bank.width }, .float32);
@@ -1400,7 +1444,8 @@ test "M5 PAIR1 ragged offsets span independent rates and maximum bank" {
 
 test "M5 PAIR1 ragged bucket bounds and decode cutover" {
     try std.testing.expectEqual(Path.decode, selectPath(1, true));
-    try std.testing.expectEqual(Path.int8, selectPath(2, true));
+    try std.testing.expectEqual(Path.decode, selectPath(decode_tokens_g17, true));
+    try std.testing.expectEqual(Path.int8, selectPath(decode_tokens_g17 + 1, true));
     try std.testing.expectEqual(Path.int8, selectPath(25, true));
     try std.testing.expectEqual(Path.decode, selectPath(24, false));
     try std.testing.expectEqual(Path.matrix, selectPath(25, false));
