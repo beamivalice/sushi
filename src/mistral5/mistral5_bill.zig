@@ -165,7 +165,7 @@ fn moeUsesNax(c: *const Config, chunk: u64) bool {
 }
 
 fn isMultiWave(config: *const ModelConfig, c: *const Config) bool {
-    return !isPair1(c) and config.expert_streaming and !config.expert_resident;
+    return !c.hybridProbe() and config.expert_streaming and !config.expert_resident;
 }
 
 fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
@@ -197,7 +197,9 @@ fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
         const wave_extra: u64 = if (!multi_wave) 0 else if (c.pack != null) l *| 2 else l *| 6;
         break :blk base +| wave_extra;
     };
-    const moe_peak = chunk *| (@as(u64, c.moe.top_k) *| routed +|
+    // A previous FP32 sum survives while the next PAIR1 wave runs.
+    const accumulator: u64 = if (isPair1(c) and multi_wave) l *| @sizeOf(f32) else 0;
+    const moe_peak = chunk *| (accumulator +| @as(u64, c.moe.top_k) *| routed +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
     const dense_peak = chunk *| c.hidden_dim *| 6;
     const dsa_peak = chunk *| (@as(u64, c.n_heads) *| c.head_dim *| 6 +| (@as(u64, c.dsa.topk) +| chunk) *| 4);
@@ -461,4 +463,15 @@ test "M5 PAIR1 Flash bank prefix and byte counts cover the last expert" {
         try bank.append(1, 128, n, 88 - n);
     }
     for ([_]u32{ 22, 43, 66 }) |n| try t.expectError(error.InvalidWeightShape, bank.append(1, 128, 32, n));
+}
+
+test "mistral5 PAIR1 partial cache holds FP32 wave accumulation" {
+    const t = std.testing;
+    var c = try Config.parseParamsJson(t.allocator, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(t.allocator);
+    c.pack = .{ .expert_format = .pair1 };
+    var mc: ModelConfig = .{ .model_type = "mistral5", .mistral5 = c, .expert_streaming = true, .expert_resident = true };
+    const resident = requestBill(&mc, 8193, 96, 8, 8192, .{}).?;
+    mc.expert_resident = false;
+    try t.expect(requestBill(&mc, 8193, 96, 8, 8192, .{}).? > resident);
 }

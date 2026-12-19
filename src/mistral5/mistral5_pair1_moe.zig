@@ -601,7 +601,7 @@ pub const Layout = struct {
     signs: u32 = 0,
     entries: [512]Entry = undefined,
 
-    const Entry = struct {
+    pub const Entry = struct {
         up: u32,
         down: u32,
         sign: u32,
@@ -696,7 +696,8 @@ const Run = struct {
 };
 
 fn forward(latent: A, ids: A, weights: ?A, bank: Pair1MoeBank, top_k: c_int) !A {
-    if (top_k <= 0 or top_k > 16 or top_k > bank.experts) return error.TensorShape;
+    // A streamed wave can have fewer slots than ranks. Inactive ranks use the finish sentinel.
+    if (top_k <= 0 or top_k > 16 or bank.experts <= 0 or bank.experts > 512) return error.TensorShape;
     const shape = api.getShape(latent);
     if (shape.len != 2 or api.dtype(latent) != .bfloat16 or shape[0] <= 0 or shape[0] > @divTrunc(std.math.maxInt(c_int), 4 * top_k) or shape[1] != bank.width) return error.TensorShape;
     const m = shape[0];

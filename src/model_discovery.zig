@@ -281,7 +281,10 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
     };
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
     defer dir.close(io);
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null;
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => dir.readFileAlloc(io, "consolidated.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null,
+        else => return null,
+    };
     defer allocator.free(raw);
     const ple_shards: u16 = if (meta.has_ple) meta.split_ngram_parts else 0;
     const layout = streamingIndexLayoutRange(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl, ple_shards) orelse return null;
@@ -324,7 +327,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
-        .mxfp4_w12, .mxfp4_w12_ragged => {},
+        .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => {},
         .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();

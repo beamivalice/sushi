@@ -388,6 +388,8 @@ pub fn resolveBudgetChecked(
 
 /// The Macs a load picks its own `--ssd-budget-gb` on, by physical RAM.
 pub const RamTier = enum {
+    gb32,
+    gb36,
     gb48,
     gb64,
     gb96,
@@ -398,6 +400,8 @@ pub const RamTier = enum {
 
     fn gib(self: RamTier) u64 {
         return switch (self) {
+            .gb32 => 32,
+            .gb36 => 36,
             .gb48 => 48,
             .gb64 => 64,
             .gb96 => 96,
@@ -412,7 +416,7 @@ pub const RamTier = enum {
     /// resident, one that cannot streams at the largest budget its limits and preflight admit.
     fn wantsResident(self: RamTier) bool {
         return switch (self) {
-            .gb48, .gb64, .gb192, .gb256, .gb512 => true,
+            .gb32, .gb36, .gb48, .gb64, .gb192, .gb256, .gb512 => true,
             .gb96, .gb128 => false,
         };
     }
@@ -420,7 +424,12 @@ pub const RamTier = enum {
 
 /// The tier `ram_bytes` belongs to, within 3% of its nominal size, or null.
 pub fn ramTier(ram_bytes: u64) ?RamTier {
+    return ramTierForLayout(ram_bytes, false);
+}
+
+fn ramTierForLayout(ram_bytes: u64, pair1_w12: bool) ?RamTier {
     for (std.enums.values(RamTier)) |tier| {
+        if (!pair1_w12 and (tier == .gb32 or tier == .gb36)) continue;
         const nominal = tier.gib() << 30;
         if (ram_bytes *| 100 >= nominal * 97 and ram_bytes <= nominal * 103 / 100) return tier;
     }
@@ -430,7 +439,7 @@ pub fn ramTier(ram_bytes: u64) ?RamTier {
 /// The tier a load with no flag and no setting takes its default budget from: a model that asks for one, on a tiered Mac.
 pub fn ramDefaultTierFor(config: *const ModelConfig) ?RamTier {
     if (!config.serve_defaults.ram_budget) return null;
-    return ramTier(status.getTotalMemBytes());
+    return ramTierForLayout(status.getTotalMemBytes(), config.expert_layout == .pair1_w12);
 }
 
 /// A 128 GB Mac takes the larger default only with the wired limit raised to at least this (`iogpu.wired_limit_mb`).
@@ -572,7 +581,7 @@ fn limitsDefaultForPlan(
     const wanted: u64 = switch (tier) {
         .gb96 => 80 * GiB,
         .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
-        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
+        .gb32, .gb36, .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
     };
     const ceiling_cap = limits.ceiling -| limits.margin;
     const wire_cap = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin else std.math.maxInt(u64);
@@ -667,7 +676,7 @@ fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: bills_m
     const wanted: u64 = switch (tier) {
         .gb96 => 80 * GiB,
         .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
-        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
+        .gb32, .gb36, .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
     };
     const by_ceiling = limits.ceiling -| limits.margin -| beside;
     const by_wire = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin -| beside else std.math.maxInt(u64);
@@ -786,6 +795,7 @@ pub fn packFromGeometry(
         bills_policy.fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
         admission.residentExtra(&streamed);
     streamed.expert_shape = geom.bill.shape;
+    streamed.expert_shape.all_bytes = split.expertCharge(false, geom.bill.shape.all_bytes);
     streamed.expert_shape.pool_bytes = config.expertPoolBytes();
     streamed.expert_shape.kept_bytes = if (config.expertKeepsScales()) geom.bill.shape.scale_bytes else 0;
     return .{ .streamed = streamed, .split = split, .per_expert = geom.bill.expert_bytes };
@@ -798,7 +808,9 @@ pub fn planFromPack(pack: *const StreamingPack, budget_bytes: u64, vision: bool)
     if (!picked.cost.on) split.vision = 0;
     // A budget of 0 (a RAM default the GPU memory limit left no room for) holds no expert cache.
     if (budget_bytes == 0) return error.SsdBudgetBelowResident;
-    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, try pack.streamed.checkedExpertGeometry(), pack.per_expert);
+    var geometry = try pack.streamed.checkedExpertGeometry();
+    geometry.shape.all_bytes = split.expertCharge(vision, geometry.shape.all_bytes);
+    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, geometry, pack.per_expert);
     return .{ .layout = pack.streamed.expert_layout, .split = split, .resolved = picked.resolved, .cache = cache, .vision = picked.cost };
 }
 
@@ -925,7 +937,8 @@ pub fn solveMemoryBudgetForPack(
     const top_k = std.math.cast(u16, pack.streamed.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
     const per_expert: u64 = pack.per_expert;
     if (layers == 0 or experts == 0 or top_k == 0 or per_expert == 0) return error.InvalidExpertGeometry;
-    const shape = expert_plan.servedShape(try pack.streamed.checkedExpertGeometry(), pack.streamed.expert_shape);
+    var shape = expert_plan.servedShape(try pack.streamed.checkedExpertGeometry(), pack.streamed.expert_shape);
+    shape.all_bytes = pack.split.expertCharge(vision, shape.all_bytes);
     const vision_bytes: u64 = if (vision) pack.split.vision else 0;
     const mtp_bytes: u64 = if (pack.streamed.stream_mtp_head) pack.split.mtp else 0;
     const trunk_bytes: u64 = pack.split.trunk;
@@ -947,11 +960,11 @@ pub fn solveMemoryBudgetForPack(
         }
     }
 
-    // 2. Streamed slot ladder: W(s) = fixed + s * per_slot for s in [min_slots .. max_slots].
+    // PAIR1 reads directly into page-rounded per-layer slabs, without staging.
     const workspace_bytes = try expert_plan.workspaceBytes(experts, per_expert, shape);
-    const selected_bytes = @as(u64, @min(top_k, experts)) *| per_expert;
-    const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| selected_bytes +| expert_plan.BOUNCE_BYTES +| shape.pool_bytes +| shape.kept_bytes;
-    const per_slot = @as(u64, layers) *| per_expert;
+    const staging = if (shape.pair1_slabs != null) 0 else @as(u64, @min(top_k, experts)) *| per_expert +| expert_plan.BOUNCE_BYTES;
+    const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| staging +| shape.pool_bytes +| shape.kept_bytes;
+    const ladder = expert_plan.SlotLadder{ .shape = shape, .experts = experts, .per_slot = @as(u64, layers) *| per_expert };
     const min_slots: u64 = @max(@as(u64, 2), std.math.divCeil(u64, shape.layer_floor_bytes, per_expert) catch unreachable);
     var max_slots: u64 = experts;
     var has_streamed_floor = min_slots <= max_slots;
@@ -959,14 +972,14 @@ pub fn solveMemoryBudgetForPack(
         if (fixed >= wr) {
             has_streamed_floor = false;
         } else {
-            const under_res = (wr - 1 - fixed) / per_slot;
+            const under_res = ladder.fit(wr - 1 - fixed);
             max_slots = @min(max_slots, under_res);
             has_streamed_floor = min_slots <= max_slots;
         }
     }
 
     const floor_eval: ?TotalMemoryEval = if (has_streamed_floor)
-        evaluateWeightsBudget(pack, fixed +| min_slots *| per_slot, vision, beside_drafter, mtp_on)
+        evaluateWeightsBudget(pack, fixed +| ladder.bytes(min_slots), vision, beside_drafter, mtp_on)
     else
         null;
 
@@ -976,14 +989,14 @@ pub fn solveMemoryBudgetForPack(
             var hi: u64 = max_slots;
             var best = fe;
             if (hi > lo) {
-                if (evaluateWeightsBudget(pack, fixed +| hi *| per_slot, vision, beside_drafter, mtp_on)) |top_eval| {
+                if (evaluateWeightsBudget(pack, fixed +| ladder.bytes(hi), vision, beside_drafter, mtp_on)) |top_eval| {
                     if (top_eval.breakdown.total_need_bytes <= total_budget_bytes) {
                         return .{ .fits = top_eval };
                     }
                 }
                 while (hi - lo > 1) {
                     const mid = lo + (hi - lo) / 2;
-                    if (evaluateWeightsBudget(pack, fixed +| mid *| per_slot, vision, beside_drafter, mtp_on)) |mid_eval| {
+                    if (evaluateWeightsBudget(pack, fixed +| ladder.bytes(mid), vision, beside_drafter, mtp_on)) |mid_eval| {
                         if (mid_eval.breakdown.total_need_bytes <= total_budget_bytes) {
                             lo = mid;
                             best = mid_eval;
@@ -1001,7 +1014,7 @@ pub fn solveMemoryBudgetForPack(
                 if (best.breakdown.reserved_chunk > floor_min) {
                     var s_floor: u64 = best.breakdown.slots_per_layer;
                     while (s_floor < max_slots) : (s_floor += 1) {
-                        const probe_ev = evaluateWeightsBudget(pack, fixed +| (s_floor + 1) *| per_slot, vision, beside_drafter, mtp_on) orelse break;
+                        const probe_ev = evaluateWeightsBudget(pack, fixed +| ladder.bytes(s_floor + 1), vision, beside_drafter, mtp_on) orelse break;
                         const floor_cooler = bills_ledger.ledgerBesideLoadBytesFor(&probe_ev.config, bills_mlx.warmFloorChunkBytes(&probe_ev.config));
                         const bare_dearest = @max(probe_ev.breakdown.budget_need_bytes, @max(probe_ev.breakdown.fit_need_bytes, probe_ev.breakdown.preflight_need_bytes));
                         if (bare_dearest +| floor_cooler > total_budget_bytes) break;
@@ -1352,6 +1365,8 @@ pub fn resolveExpertCache(
     const experts = std.math.cast(u16, config.keptExperts()) orelse return error.InvalidExpertGeometry;
     const top_k = std.math.cast(u16, config.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
     const geom = try config.checkedExpertGeometry();
+    var shape = expert_plan.servedShape(geom, config.expert_shape);
+    shape.all_bytes = split.expertCharge(split.vision != 0, shape.all_bytes);
     const ledger = try expert_plan.budgetLedger(
         budget_bytes,
         split.trunk,
@@ -1362,7 +1377,7 @@ pub fn resolveExpertCache(
         top_k,
         per_expert,
         expert_plan.BOUNCE_BYTES,
-        expert_plan.servedShape(geom, config.expert_shape),
+        shape,
     );
     return .{ .cache_bytes = ledger.cache_bytes, .ledger = ledger };
 }

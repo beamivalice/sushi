@@ -569,7 +569,7 @@ fn layoutKey(config: *const model_mod.ModelConfig) u3 {
     const pair_major = config.expert_tile_order == .pair_major;
     const bf16 = config.quant_bits == 0 and switch (config.expert_layout) {
         .bf16_fused, .bf16_individual, .bf16_split => true,
-        .quantized_split, .exl3_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged, .fp8_individual => false,
+        .quantized_split, .exl3_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12, .fp8_individual => false,
     };
     return @as(u3, @intFromBool(streamed)) |
         (@as(u3, @intFromBool(pair_major)) << 1) |

@@ -304,7 +304,19 @@ pub fn streamedResidentKey(load: StreamingLoad, buf: []u8, key: []const u8) ?[]c
 
 /// `vision`: the tower's bytes, kept apart from `trunk` where a streamed load decides on it.
 /// `stq_head`: the pack stores the lm_head as a trellis bank, which keeps no coarse rerank copy.
-pub const ResidentSplit = struct { trunk: u64, mtp: u64, vision: u64 = 0, stq_head: bool = false };
+pub const ResidentSplit = struct {
+    trunk: u64,
+    mtp: u64,
+    vision: u64 = 0,
+    stq_head: bool = false,
+    /// Incremental mapped bytes when routed weights share the trunk arena.
+    resident_experts: ?struct { text: u64, vision: u64 } = null,
+
+    pub fn expertCharge(self: ResidentSplit, vision: bool, fallback: u64) u64 {
+        const delta = self.resident_experts orelse return fallback;
+        return if (vision and self.vision != 0) delta.vision else delta.text;
+    }
+};
 
 /// Resident Sushi EXL3 packs have a measured load envelope and exact component bills.
 pub fn usesSushiQuantMemoryBill(config: *const ModelConfig) bool {

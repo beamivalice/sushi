@@ -989,7 +989,7 @@ fn planWeightsAndExperts(
         } else null;
         const pack_res_ptr: ?*const streaming_budget.StreamingPack = if (pack_res != null) &pack_res.? else null;
 
-        report.expert_all_bytes = expert_bill.shape.all_bytes;
+        report.expert_all_bytes = raw_split.expertCharge(vision_on, expert_bill.shape.all_bytes);
         report.expert_total_per_layer = @intCast(config.keptExperts());
         report.weights_trunk_bytes = raw_split.trunk;
         report.weights_extra_bytes = pack.split.trunk -| raw_split.trunk;
@@ -1043,9 +1043,13 @@ fn planWeightsAndExperts(
         if (streaming_layout) |lay| {
             // Separate routed expert banks from trunk so resident MoE output matches the streamed breakdown layout.
             const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, vision_on, mtp_on);
-            const routed_all = split.trunk -| raw_split.trunk;
+            const routed_all = raw_split.expertCharge(vision_on, split.trunk -| raw_split.trunk);
             report.weights_trunk_bytes = if (raw_split.trunk <= split.trunk) raw_split.trunk else split.trunk;
-            report.weights_resident_total_bytes = report.weights_trunk_bytes +| split.mtp +| split.vision +| extra_resident;
+            if (raw_split.resident_experts != null) {
+                report.weights_mtp_bytes = raw_split.mtp;
+                report.weights_vision_bytes = raw_split.vision;
+            }
+            report.weights_resident_total_bytes = report.weights_trunk_bytes +| report.weights_mtp_bytes +| report.weights_vision_bytes +| extra_resident;
             report.expert_all_bytes = routed_all;
             report.expert_cache_bytes = routed_all;
             report.expert_slots_per_layer = @intCast(config.keptExperts());

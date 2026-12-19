@@ -25,7 +25,7 @@ pub const CostLayout = @import("../round_cost.zig").Layout;
 /// first two are banks under the checkpoint's `language_model.model.layers.` and `model.layers.` nesting.
 /// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer.
 /// `split_bf16_banks`: 3 separate 3D BF16 banks `model.layers.L.moe.{gate,up,down}_proj.weight` per routed layer.
-/// `mxfp4_w12`: two-matrix MXFP4 experts (`layers.S.experts.E.w{1,2}.weight` or compacted ragged `layers.S.experts.expert_h`).
+/// `mxfp4_w12`: two-matrix MXFP4 or grouped PAIR1 experts (`layers.S.experts.E.w{1,2}.weight` or compacted ragged `layers.S.experts.expert_h`).
 pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks, mxfp4_w12 };
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
