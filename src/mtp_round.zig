@@ -34,6 +34,7 @@ const Trunk = trunk.Trunk;
 const arch_state = @import("arch/handle.zig");
 const arch_config = @import("arch/config.zig");
 const arch_cooler = @import("arch/handle.zig");
+const expectError = @import("test_expect.zig").expectError;
 const isEosId = spec_types.isEosId;
 const mtpAdaptiveEnabled = spec_types.mtpAdaptiveEnabled;
 const mtpAdaptiveSerialEnabled = mtp_policy.mtpAdaptiveSerialEnabled;
@@ -3729,7 +3730,7 @@ test "recordChainProposal tracks draft_arrs[i] before glue.keep error so deinit 
     var q_arr = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_ones(&q_arr, &[_]c_int{4}, 1, .float32, cpu));
 
-    try testing.expectError(error.OutOfMemory, recordChainProposal(&chain, q_probs, 0, id_arr, q_arr, FailingGlue{}));
+    try expectError(error.OutOfMemory, recordChainProposal(&chain, q_probs, 0, id_arr, q_arr, FailingGlue{}));
     try testing.expectEqual(@as(u32, 1), chain.n_drafted);
     try testing.expectEqual(@as(u32, 1), chain.n_qp);
     try testing.expect(chain.draft_arrs[0].ctx == id_arr.ctx);
@@ -3753,13 +3754,13 @@ test "mtpChainBuildBatched and group batch helpers admit MAX_BATCH_ROWS and reje
 
     var wide_gens: [N + 1]*Generator = @splat(&dummy_gen);
     var wide_chains: [N + 1]MtpPreDraft = undefined;
-    try testing.expectError(error.MtpBatchTooWide, mtpChainBuildBatched(&wide_gens, &wide_chains, 0, 1));
-    try testing.expectError(error.MtpBatchTooWide, mtpGroupSampledDrafts(&wide_gens, &wide_chains, .{ .ctx = null }, 0));
+    try expectError(error.MtpBatchTooWide, mtpChainBuildBatched(&wide_gens, &wide_chains, 0, 1));
+    try expectError(error.MtpBatchTooWide, mtpGroupSampledDrafts(&wide_gens, &wide_chains, .{ .ctx = null }, 0));
 
     var dummy_state: MtpRoundState = undefined;
     var wide_states: [N + 1]*MtpRoundState = @splat(&dummy_state);
-    try testing.expectError(error.MtpBatchTooWide, mtpGroupVerify(&wide_gens, &wide_states));
-    try testing.expectError(error.MtpBatchTooWide, mtpGroupSampledAccept(&wide_gens, &wide_states, .{ .ctx = null }, .{ .ctx = null }));
+    try expectError(error.MtpBatchTooWide, mtpGroupVerify(&wide_gens, &wide_states));
+    try expectError(error.MtpBatchTooWide, mtpGroupSampledAccept(&wide_gens, &wide_states, .{ .ctx = null }, .{ .ctx = null }));
 }
 
 test "MTP proof-anchored: third_pad_bypassed, missing_reset, and safe zero-residual fallback" {

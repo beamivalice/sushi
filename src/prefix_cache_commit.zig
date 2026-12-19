@@ -16,6 +16,7 @@ const prefix_policy = @import("prefix_policy.zig");
 const server_state = @import("server_state.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const KVCache = trunk_mod.KVCache;
 const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
@@ -694,7 +695,7 @@ test "mergeCheckpointListsCapAlloc: frees full backing slices when old and new w
         keepNewestCheckpointsCapAlloc(oom_new.allocator(), &new_list, &new_cap, 1000);
 
         var oom_merge = t.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try t.expectError(
+        try expectError(
             error.OutOfMemory,
             mergeCheckpointListsCapAlloc(oom_merge.allocator(), 8, .oldest, null, false, old_list.?, old_cap, new_list.?, new_cap),
         );

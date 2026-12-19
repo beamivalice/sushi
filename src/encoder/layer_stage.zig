@@ -4,6 +4,7 @@ const format = api.format;
 const pack = @import("pack.zig");
 const shard = @import("shard.zig");
 const source = @import("source.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const trunk_prefix = "language_model.model.layers.";
 
@@ -663,13 +664,13 @@ test "layer_stage: a pack shard whose header is not an object is refused" {
         }
     }.call;
     try write(tmp.dir, io, "[]");
-    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
     try write(tmp.dir, io, "{\"a\":1}");
-    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1]}}");
-    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[8,0]}}");
-    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
 }
 
 test "layer_stage: a pack shard with a negative shape dim or data offset is refused" {
@@ -686,20 +687,20 @@ test "layer_stage: a pack shard with a negative shape dim or data offset is refu
         }
     }.call;
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[-1],\"data_offsets\":[0,2]}}");
-    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[-1,-1]}}");
-    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,-1]}}");
-    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
     // An offset beyond i64 range parses as `.number_string` rather than `.integer` and is refused as a bad header.
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[18446744073709551615,18446744073709551615]}}");
-    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
     // A maximum-i64 offset exceeds file_size and names a truncated shard.
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[9223372036854775807,9223372036854775807]}}");
-    try t.expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
     // Offsets that run past the shard's bytes name a truncated shard.
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}");
-    try t.expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
+    try expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
 }
 
 test "layer_stage: a pack shard whose header length runs past the file is refused without unbounded allocation" {
@@ -713,7 +714,7 @@ test "layer_stage: a pack shard whose header length runs past the file is refuse
         var len_buf: [8]u8 = undefined;
         std.mem.writeInt(u64, &len_buf, huge_len, .little);
         try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &len_buf });
-        try t.expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
+        try expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
     }
 }
 

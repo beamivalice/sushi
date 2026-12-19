@@ -16,6 +16,7 @@ const metrics = @import("metrics.zig");
 const store_mod = @import("store.zig");
 const slabs_mod = @import("slabs.zig");
 const txn_mod = @import("txn.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const GroupResolution = cache_mod.GroupResolution;
 const Clock = metrics.Clock;
@@ -1581,9 +1582,9 @@ test "prefetcher: staging cutoff precedes credit debit and stageSpanChecked guar
 
     // ExpertPlacement.stage_guard_fused: checked page round-up + checked u64 addition against maxInt(u32).
     const max32: usize = std.math.maxInt(u32);
-    try t.expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(max32, 1));
-    try t.expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(0, std.math.maxInt(u64)));
-    try t.expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(std.math.maxInt(usize) - 1, 1));
+    try expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(max32, 1));
+    try expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(0, std.math.maxInt(u64)));
+    try expectError(error.InvalidExpertSlab, Prefetcher.stageSpanChecked(std.math.maxInt(usize) - 1, 1));
     const ok_place = try Prefetcher.stageSpanChecked(1, 128);
     try t.expectEqual(@as(u32, @intCast(io_mod.pageSize())), ok_place.off);
     try t.expectEqual(io_mod.pageSize() + 128, ok_place.end);

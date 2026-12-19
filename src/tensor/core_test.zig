@@ -10,6 +10,7 @@ const pool_class = @import("pool_class.zig");
 const storage = @import("storage.zig");
 const pass_mod = @import("pass.zig");
 const core = @import("core.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const gpa = storage.gpa;
 
@@ -146,13 +147,12 @@ test "a fresh tensor comes from the pool and goes back to it" {
 }
 
 test "a tensor used after its release is refused by name, before its box or store is reused" {
-    const t = std.testing;
     _ = metal.device() catch return error.SkipZigTest;
     const a = try core.fresh(.uint8, &.{100});
     const h = core.handle(a);
     core.release(a);
-    try t.expectError(error.TensorUnsupported, core.take(h));
-    try t.expectError(error.TensorUnsupported, core.ready(h));
+    try expectError(error.TensorUnsupported, core.take(h));
+    try expectError(error.TensorUnsupported, core.ready(h));
     core.refused_why = null;
 }
 
@@ -297,7 +297,7 @@ test "under a budget the pool gives its free buffers up for a new one, and refus
     try t.expect(core.stats().pool_bytes <= in_use + 6 * mb);
     // One past it is refused, and the pool is as it was.
     const before = core.stats().pool_bytes;
-    try t.expectError(error.PoolOverBudget, core.fresh(.uint8, &.{9 * mb}));
+    try expectError(error.PoolOverBudget, core.fresh(.uint8, &.{9 * mb}));
     try t.expectEqual(before, core.stats().pool_bytes);
     core.release(c);
 }
@@ -354,7 +354,7 @@ test "what is built with the cap lifted stays, and the cap comes back raised by 
     const mb = 1 << 20;
     try core.sync();
     try core.budget(0);
-    try t.expectError(error.PoolOverBudget, core.fresh(.uint8, &.{3 * mb}));
+    try expectError(error.PoolOverBudget, core.fresh(.uint8, &.{3 * mb}));
     const lifted = core.uncapped();
     const kept = try core.fresh(.uint8, &.{3 * mb});
     defer core.release(kept);
@@ -365,7 +365,7 @@ test "what is built with the cap lifted stays, and the cap comes back raised by 
     // The cap is the old one and what stayed: the scratch's buffer went, and nothing more fits.
     try t.expectEqual(lifted.limit.? + pool_class.classBytes(pool_class.classOf(3 * mb)), s.pool.pool_limit.?);
     try t.expectEqual(@as(usize, 0), s.pool.free[pool_class.classOf(5 * mb)].items.len);
-    try t.expectError(error.PoolOverBudget, core.fresh(.uint8, &.{3 * mb}));
+    try expectError(error.PoolOverBudget, core.fresh(.uint8, &.{3 * mb}));
 }
 
 test "a tensor handle carries the tag MLX's handles never have" {
@@ -393,7 +393,7 @@ test "host bytes copied in are the tensor's bytes, and a view shares them" {
     defer core.release(v);
     try t.expectEqual(@as(u32, 2), a.store.refs);
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&data), try core.hostBytes(v));
-    try t.expectError(error.TensorShape, core.fromHost(std.mem.sliceAsBytes(&data), .float32, &.{ 2, 2 }));
+    try expectError(error.TensorShape, core.fromHost(std.mem.sliceAsBytes(&data), .float32, &.{ 2, 2 }));
 }
 
 fn mlxFloats(vals: []const f32) mlx.mlx_array {
@@ -464,12 +464,12 @@ test "a dry recording refuses a host read of its own GPU work by name, and answe
         try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&ones), try core.readBytes(a));
         const b = try ops.binary(.add, a, a);
         defer core.release(b);
-        try t.expectError(error.DryReadback, core.readBytes(b));
+        try expectError(error.DryReadback, core.readBytes(b));
         const got = std.mem.bytesAsSlice(u32, try core.hostResult(b, 2));
         try t.expectEqualSlices(u32, if (fill == .zeros) &.{ 0, 0, 0 } else &.{ 1, 0, 1 }, @alignCast(got));
         try t.expectEqual(@as(u32, 2), core.recordingReadbacks().all);
         try t.expectEqual(@as(u32, 1), core.recordingReadbacks().results);
-        try t.expectError(error.DryHostWrite, core.hostBytes(b));
+        try expectError(error.DryHostWrite, core.hostBytes(b));
     }
 }
 
@@ -550,8 +550,8 @@ test "a store a dry recording made, or wrote over, is refused by name where the 
         break :blk try ops.binary(.add, owed, owed);
     };
     defer core.release(made);
-    try t.expectError(error.DryStore, core.hostRead(made));
-    try t.expectError(error.DryStore, core.hostRead(owed));
+    try expectError(error.DryStore, core.hostRead(made));
+    try expectError(error.DryStore, core.hostRead(owed));
     // A store it only read stays the host's to read.
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&nine), try core.hostRead(one));
 }
@@ -722,7 +722,7 @@ test "arena: an ask past the narrow region is refused with WideFull, and nothing
     const before = core.stats();
     try core.beginNarrow();
     const a = try core.fresh(.uint8, &.{6 << 10});
-    try t.expectError(error.WideFull, core.fresh(.uint8, &.{4 << 10}));
+    try expectError(error.WideFull, core.fresh(.uint8, &.{4 << 10}));
     try t.expectEqual(@as(u64, 8 << 10), core.refused_wide.?.room);
     try t.expect(!core.refused_wide.?.host);
     try t.expect(core.refused_wide.?.narrow);
@@ -733,7 +733,6 @@ test "arena: an ask past the narrow region is refused with WideFull, and nothing
 }
 
 test "arena: a store alive when its narrow execution ends escapes, and a read of it after is refused by name" {
-    const t = std.testing;
     try mlx.requireGpu();
     var out: [8]f32 = undefined;
     const need = try planOfTest(SmallForward{ .n = 8, .out = &out });
@@ -742,25 +741,25 @@ test "arena: a store alive when its narrow execution ends escapes, and a read of
     var kept: ?*core.Tensor = null;
     try core.beginNarrow();
     try (SmallForward{ .n = 8, .out = &out, .kept = &kept }).go();
-    try t.expectError(error.PlanEscape, core.endNarrow());
-    try t.expectError(error.PlanEscape, core.hostRead(kept.?));
-    try t.expectError(error.PlanEscape, core.lend(kept.?));
+    try expectError(error.PlanEscape, core.endNarrow());
+    try expectError(error.PlanEscape, core.hostRead(kept.?));
+    try expectError(error.PlanEscape, core.lend(kept.?));
     // A write owed from it to a tensor outside the execution is refused, never bound.
     const ops = @import("ops.zig");
     const zeros: [8]f32 = @splat(0);
     const owner = try core.fromHost(std.mem.sliceAsBytes(&zeros), .float32, &.{8});
     const owed = try ops.sliceUpdate(owner, kept.?, &.{0}, &.{8});
     core.release(owner);
-    try t.expectError(error.PlanEscape, ops.settle(owed));
+    try expectError(error.PlanEscape, ops.settle(owed));
     core.release(owed);
     // A write owed INTO an escaped destination store is likewise refused by settle instead of panicking in bindOut.
     const fresh_src = try core.fromHost(std.mem.sliceAsBytes(&zeros), .float32, &.{8});
     const owed_dst = try ops.sliceUpdate(kept.?, fresh_src, &.{0}, &.{8});
     core.release(fresh_src);
-    try t.expectError(error.PlanEscape, ops.settle(owed_dst));
+    try expectError(error.PlanEscape, ops.settle(owed_dst));
     core.release(owed_dst);
     // The arena does not go while the escaped store is alive.
-    try t.expectError(error.TensorUnsupported, core.arenaRelease());
+    try expectError(error.TensorUnsupported, core.arenaRelease());
     core.release(kept.?);
     var at: usize = 0;
     const host_need = try planOfTest(HostWrite{ .at = &at });
@@ -770,8 +769,8 @@ test "arena: a store alive when its narrow execution ends escapes, and a read of
     const vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const host = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{8});
     core.release(try ops.binary(.add, host, host));
-    try t.expectError(error.PlanEscape, core.endNarrow());
-    try t.expectError(error.PlanEscape, core.hostRead(host));
+    try expectError(error.PlanEscape, core.endNarrow());
+    try expectError(error.PlanEscape, core.hostRead(host));
     core.release(host);
 }
 
@@ -902,7 +901,7 @@ test "arena: its bytes count in the engine's live bytes from its making, as its 
     const peak_before = gpu_mem.peakBytes();
     try arenaOfTest(need);
     defer core.arenaRelease() catch {};
-    try t.expectError(error.TensorUnsupported, core.arenaFor(.{ .g = need.scratch, .h = need.host, .replicas = 3 }));
+    try expectError(error.TensorUnsupported, core.arenaFor(.{ .g = need.scratch, .h = need.host, .replicas = 3 }));
     try t.expect(core.arenaTotal() > 0);
     try t.expectEqual(before + core.arenaTotal(), gpu_mem.activeBytes());
     try t.expect(gpu_mem.peakBytes() >= peak_before + core.arenaTotal());
@@ -914,7 +913,7 @@ test "a closed pool refuses an ask by name and counts it, a census counts and se
     defer core.closePool(.open) catch {};
     const before = core.stats();
     try core.closePool(.refuse);
-    try t.expectError(error.PoolClosed, core.fresh(.uint8, &.{64}));
+    try expectError(error.PoolClosed, core.fresh(.uint8, &.{64}));
     try t.expectEqual(before.closed_asks + 1, core.stats().closed_asks);
     try t.expectEqual(before.asks, core.stats().asks);
     {
@@ -924,7 +923,7 @@ test "a closed pool refuses an ask by name and counts it, a census counts and se
         core.release(a);
     }
     try t.expectEqual(before.closed_asks + 1, core.stats().closed_asks);
-    try t.expectError(error.PoolClosed, core.fresh(.uint8, &.{64}));
+    try expectError(error.PoolClosed, core.fresh(.uint8, &.{64}));
     try core.closePool(.census);
     const b = try core.fresh(.uint8, &.{128});
     core.release(b);
@@ -999,14 +998,14 @@ test "wide: an ask past the region is refused by name and takes nothing; a store
     const before = core.stats();
     try core.beginWide();
     const a = try core.fresh(.uint8, &.{6 << 10});
-    try t.expectError(error.WideFull, core.fresh(.uint8, &.{4 << 10}));
+    try expectError(error.WideFull, core.fresh(.uint8, &.{4 << 10}));
     try t.expectEqual(@as(u64, 8 << 10), core.refused_wide.?.room);
     try t.expect(!core.refused_wide.?.host);
     try t.expect(!core.refused_wide.?.narrow);
-    try t.expectError(error.WideFull, core.freshHost(.uint8, &.{8 << 10}));
+    try expectError(error.WideFull, core.freshHost(.uint8, &.{8 << 10}));
     // The first refusal is the one kept.
     try t.expect(!core.refused_wide.?.host);
-    try t.expectError(error.PlanEscape, core.endWide());
+    try expectError(error.PlanEscape, core.endWide());
     core.release(a);
     try t.expectEqual(before.asks, core.stats().asks);
     try t.expectEqual(before.pool_bytes, core.stats().pool_bytes);
@@ -1119,7 +1118,7 @@ test "arena tail lease: PlanNeedsLease, arenaTakeLease, ReadsFillingSlab, arenaR
     const head = try core.fresh(.uint8, &.{page});
     var head_released = false;
     defer if (!head_released) core.release(head);
-    try t.expectError(error.PlanNeedsLease, core.fresh(.uint8, &.{page}));
+    try expectError(error.PlanNeedsLease, core.fresh(.uint8, &.{page}));
     core.release(head);
     head_released = true;
     try core.endWide();
@@ -1127,7 +1126,7 @@ test "arena tail lease: PlanNeedsLease, arenaTakeLease, ReadsFillingSlab, arenaR
     // Holding the lease allows wide asks into the tail, while still guarding against active fill_marks.
     try core.arenaTakeLease();
     try t.expect(core.arenaLeaseHeld());
-    try t.expectError(error.TensorUnsupported, core.arenaRelease());
+    try expectError(error.TensorUnsupported, core.arenaRelease());
 
     try core.beginWide();
     const first = try core.fresh(.uint8, &.{page});
@@ -1172,13 +1171,13 @@ test "arena tail binding: refuses arenaDrop UAF on resize and refuses double-ali
     try t.expectEqual(page, tail.len);
 
     // A second borrower cannot double-alias the same bound tail.
-    try t.expectError(error.TensorUnsupported, core.arenaBindTail());
+    try expectError(error.TensorUnsupported, core.arenaBindTail());
 
     // A second model asking for a larger mapped arena with the same `keep` must not munmap the bound tail!
-    try t.expectError(error.TensorUnsupported, core.arenaFor(.{ .g = 4 * page, .h = page, .keep = page }));
+    try expectError(error.TensorUnsupported, core.arenaFor(.{ .g = 4 * page, .h = page, .keep = page }));
 
     // Releasing the arena while the tail is still bound must also be refused.
-    try t.expectError(error.TensorUnsupported, core.arenaRelease());
+    try expectError(error.TensorUnsupported, core.arenaRelease());
 
     // The bound tail remains intact and writable.
     tail[0] = 0x5a;
@@ -1190,21 +1189,21 @@ test "core: resolveAxis and resolveInsertAxis reject out-of-range positive and n
     try t.expectEqual(@as(usize, 0), try core.resolveAxis(0, 3));
     try t.expectEqual(@as(usize, 2), try core.resolveAxis(-1, 3));
     try t.expectEqual(@as(usize, 0), try core.resolveAxis(-3, 3));
-    try t.expectError(error.TensorShape, core.resolveAxis(3, 3));
-    try t.expectError(error.TensorShape, core.resolveAxis(-4, 3));
-    try t.expectError(error.TensorShape, core.resolveAxis(std.math.minInt(c_int), 3));
-    try t.expectError(error.TensorShape, core.resolveAxis(0, 0));
-    try t.expectError(error.TensorShape, core.resolveAxis(-1, 0));
+    try expectError(error.TensorShape, core.resolveAxis(3, 3));
+    try expectError(error.TensorShape, core.resolveAxis(-4, 3));
+    try expectError(error.TensorShape, core.resolveAxis(std.math.minInt(c_int), 3));
+    try expectError(error.TensorShape, core.resolveAxis(0, 0));
+    try expectError(error.TensorShape, core.resolveAxis(-1, 0));
 
     try t.expectEqual(@as(usize, 0), try core.resolveInsertAxis(0, 0));
     try t.expectEqual(@as(usize, 0), try core.resolveInsertAxis(-1, 0));
-    try t.expectError(error.TensorShape, core.resolveInsertAxis(1, 0));
-    try t.expectError(error.TensorShape, core.resolveInsertAxis(-2, 0));
+    try expectError(error.TensorShape, core.resolveInsertAxis(1, 0));
+    try expectError(error.TensorShape, core.resolveInsertAxis(-2, 0));
     try t.expectEqual(@as(usize, 3), try core.resolveInsertAxis(3, 3));
     try t.expectEqual(@as(usize, 0), try core.resolveInsertAxis(-4, 3));
-    try t.expectError(error.TensorShape, core.resolveInsertAxis(4, 3));
-    try t.expectError(error.TensorShape, core.resolveInsertAxis(-5, 3));
-    try t.expectError(error.TensorShape, core.resolveInsertAxis(std.math.minInt(c_int), 3));
+    try expectError(error.TensorShape, core.resolveInsertAxis(4, 3));
+    try expectError(error.TensorShape, core.resolveInsertAxis(-5, 3));
+    try expectError(error.TensorShape, core.resolveInsertAxis(std.math.minInt(c_int), 3));
 }
 
 test "core: lendsOnce rejects sliced or strided mapped views and moveToMapped refuses actively lent stores" {
@@ -1242,7 +1241,7 @@ test "core: lendsOnce rejects sliced or strided mapped views and moveToMapped re
     const lent = try core.lend(pooled);
     var holder = mlx.raw.mlx_array_new();
     try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-    try t.expectError(error.TensorUnsupported, core.moveToMapped(pooled, map2.ptr, map2.len, null, noop));
+    try expectError(error.TensorUnsupported, core.moveToMapped(pooled, map2.ptr, map2.len, null, noop));
     _ = mlx.raw.mlx_array_free(holder);
     // Drop the tensor's own cached twin too so the store's lent count reaches zero.
     _ = mlx.raw.mlx_array_free(pooled.twin);
@@ -1295,15 +1294,15 @@ test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappe
         const map = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
         defer std.posix.munmap(map);
         var c: Counter = .{};
-        try t.expectError(error.TensorShape, core.createMappedSlab(map.ptr, 0, &c, Counter.rel));
+        try expectError(error.TensorShape, core.createMappedSlab(map.ptr, 0, &c, Counter.rel));
         try t.expectEqual(@as(usize, 0), c.released);
         const slab = try core.createMappedSlab(map.ptr, map.len, &c, Counter.rel);
         try t.expectEqual(mapped0 + map.len, core.stats().mapped_bytes);
         try t.expectEqual(mapped0 + map.len, core.mappedTotal());
         // Out-of-bounds offset and shape overflow must fail without retaining a ref.
-        try t.expectError(error.TensorShape, core.wrapMappedSlice(slab, map.len, .uint8, &.{1}));
-        try t.expectError(error.TensorShape, core.wrapMappedSlice(slab, std.math.maxInt(usize) - 2, .float32, &.{4}));
-        try t.expectError(error.TensorShape, core.wrapMappedSlice(slab, 0, .float32, &.{ 1 << 30, 1 << 30, 1 << 30 }));
+        try expectError(error.TensorShape, core.wrapMappedSlice(slab, map.len, .uint8, &.{1}));
+        try expectError(error.TensorShape, core.wrapMappedSlice(slab, std.math.maxInt(usize) - 2, .float32, &.{4}));
+        try expectError(error.TensorShape, core.wrapMappedSlice(slab, 0, .float32, &.{ 1 << 30, 1 << 30, 1 << 30 }));
         core.releaseMappedSlab(slab);
         try t.expectEqual(@as(usize, 1), c.released);
         try t.expectEqual(mapped0, core.stats().mapped_bytes);
@@ -1323,7 +1322,7 @@ test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappe
         // Released tensor refused.
         const dead = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2 }), .float32, &.{2});
         core.release(dead);
-        try t.expectError(error.TensorUnsupported, core.moveToMappedSlice(dead, slab, 0, true));
+        try expectError(error.TensorUnsupported, core.moveToMappedSlice(dead, slab, 0, true));
 
         // Lent pool store refused until MLX drops all holds and twin is cleared.
         const vals = [_]f32{ 10, 20, 30, 40 };
@@ -1333,7 +1332,7 @@ test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappe
         const lent = try core.lend(pooled);
         var holder = mlx.raw.mlx_array_new();
         try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-        try t.expectError(error.TensorUnsupported, core.moveToMappedSlice(pooled, slab, 256, true));
+        try expectError(error.TensorUnsupported, core.moveToMappedSlice(pooled, slab, 256, true));
         _ = mlx.raw.mlx_array_free(holder);
         _ = mlx.raw.mlx_array_free(pooled.twin);
         pooled.twin = .{};
@@ -1766,7 +1765,7 @@ test "suspend/resume: contract failures refuse cleanly" {
 
     // 1. Suspend outside an active narrow/wide execution fails.
     try t.expect(!core.canSuspendExecution());
-    try t.expectError(error.TensorUnsupported, core.suspendExecution());
+    try expectError(error.TensorUnsupported, core.suspendExecution());
 
     const dst = try core.fresh(.float32, &.{4});
     defer core.release(dst);
@@ -1784,7 +1783,7 @@ test "suspend/resume: contract failures refuse cleanly" {
         defer core.release(y);
         try t.expect(core.hasOpenPass());
         try t.expect(!core.canSuspendExecution());
-        try t.expectError(error.TensorUnsupported, core.suspendExecution());
+        try expectError(error.TensorUnsupported, core.suspendExecution());
         try core.submit();
         try t.expect(!core.hasOpenPass());
 
@@ -1793,7 +1792,7 @@ test "suspend/resume: contract failures refuse cleanly" {
             const armed = try core.into(dst);
             defer armed.end();
             try t.expect(!core.canSuspendExecution());
-            try t.expectError(error.TensorUnsupported, core.suspendExecution());
+            try expectError(error.TensorUnsupported, core.suspendExecution());
         }
 
         // 4. Valid suspend: verify all forbidden operations while suspended.
@@ -1803,21 +1802,21 @@ test "suspend/resume: contract failures refuse cleanly" {
         try t.expect(core.isSuspended());
 
         // 4a. Nested suspend fails.
-        try t.expectError(error.TensorUnsupported, core.suspendExecution());
+        try expectError(error.TensorUnsupported, core.suspendExecution());
         // 4b. beginWide while suspended fails.
-        try t.expectError(error.TensorUnsupported, core.beginWide());
+        try expectError(error.TensorUnsupported, core.beginWide());
         // 4c. beginNarrow without a dedicated NarrowArena fails while suspended.
-        try t.expectError(error.TensorUnsupported, core.beginNarrow());
+        try expectError(error.TensorUnsupported, core.beginNarrow());
         // 4d. Re-entering the suspended arena (`na_a`) fails.
-        try t.expectError(error.TensorUnsupported, core.beginNarrowOn(na_a));
+        try expectError(error.TensorUnsupported, core.beginNarrowOn(na_a));
         // 4e. Mutating or destroying arenas while suspended fails.
-        try t.expectError(error.TensorUnsupported, core.arenaRelease());
-        try t.expectError(error.TensorUnsupported, core.narrowArenaDestroy(na_a));
-        try t.expectError(error.TensorUnsupported, core.narrowArenaDestroy(na_b));
+        try expectError(error.TensorUnsupported, core.arenaRelease());
+        try expectError(error.TensorUnsupported, core.narrowArenaDestroy(na_a));
+        try expectError(error.TensorUnsupported, core.narrowArenaDestroy(na_b));
 
         // 4f. Nested suspend inside a hosted narrow execution on `na_b` also fails.
         try core.beginNarrowOn(na_b);
-        try t.expectError(error.TensorUnsupported, core.suspendExecution());
+        try expectError(error.TensorUnsupported, core.suspendExecution());
         try core.endNarrow();
     }
     a_open = false;
@@ -2641,7 +2640,7 @@ test "arena host ring: narrow bump cursor avoids waits across consecutive execut
             defer core.release(a);
             const b = try core.fromHost(std.mem.sliceAsBytes(&v), .float32, &.{4});
             defer core.release(b);
-            try t.expectError(error.WideFull, core.fromHost(std.mem.sliceAsBytes(&v), .float32, &.{4}));
+            try expectError(error.WideFull, core.fromHost(std.mem.sliceAsBytes(&v), .float32, &.{4}));
             try t.expect(core.refused_wide != null and core.refused_wide.?.host and core.refused_wide.?.narrow);
             try t.expectEqual(@as(u64, 512), core.refused_wide.?.room);
             const sum = try ops.binary(.add, a, b);
@@ -2741,7 +2740,7 @@ test "discardOpenPass drains retired mapped aliases, clears stale intra-pass lev
     // Trigger `ReadsFillingSlab` via `sync()` (`waitFor`): open pass is discarded and `retired` must drain immediately.
     fill_marks.add(@intFromPtr(mapped.ptr), page);
     defer fill_marks.remove(@intFromPtr(mapped.ptr));
-    try t.expectError(error.ReadsFillingSlab, core.sync());
+    try expectError(error.ReadsFillingSlab, core.sync());
 
     try t.expect(rel.released);
     try t.expectEqual(@as(usize, 0), s.mapped.retired.items.len);
@@ -3044,7 +3043,7 @@ test "pass.zig encodes waitForFence before replay/encodeSignal across normal & R
     defer core.release(p3);
     fill_marks.add(@intFromPtr(mapped.ptr), page);
     defer fill_marks.remove(@intFromPtr(mapped.ptr));
-    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try expectError(error.ReadsFillingSlab, core.submit());
     try t.expect(s.sched.pass == null);
     try t.expect(!s.sched.pass_waited_fences);
     try t.expectEqual(@as(usize, 0), s.sched.pass_waited_n);
@@ -3343,7 +3342,7 @@ test "discardOpenPass advances RDMA fences and restores gpu_waited_rdma after fl
     defer core.release(p2);
     fill_marks.add(@intFromPtr(mapped.ptr), page);
     defer fill_marks.remove(@intFromPtr(mapped.ptr));
-    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try expectError(error.ReadsFillingSlab, core.submit());
 
     // discardOpenPass MUST:
     //  1) wait for flying passes to finish before signaling gpu_done_ptr;
@@ -3854,7 +3853,7 @@ test "core: Store.fillable gates pass_mapped tracking on static weights vs PageS
     try t.expectEqual(@as(usize, 1), s.sched.pass_mapped.items.len);
     fill_marks.add(@intFromPtr(fillable_map.ptr), page);
     defer fill_marks.remove(@intFromPtr(fillable_map.ptr));
-    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try expectError(error.ReadsFillingSlab, core.submit());
     try core.sync();
 
     // 3. Real `expert_io.importSlab` on Cooler sets `Store.fillable = true`.
@@ -3873,7 +3872,7 @@ test "core: Store.fillable gates pass_mapped tracking on static weights vs PageS
     try t.expectEqual(@as(usize, 1), s.sched.pass_mapped.items.len);
     fill_marks.add(@intFromPtr(slab.bytes.ptr), slab.bytes.len);
     defer fill_marks.remove(@intFromPtr(slab.bytes.ptr));
-    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try expectError(error.ReadsFillingSlab, core.submit());
     try core.sync();
 }
 
@@ -3980,7 +3979,7 @@ test "SideCache.put refuses arena-active modes so D97 arena stores never escape 
         plan.session = .{ .mode = m };
         try t.expect(core.planActive());
         try t.expectEqual(m != .dry, core.arenaActive());
-        try t.expectError(error.CacheFillDry, cache.put(0, 7, mlx.mlx_array_new_int(7)));
+        try expectError(error.CacheFillDry, cache.put(0, 7, mlx.mlx_array_new_int(7)));
     }
     plan.session = .{ .mode = .real };
     try t.expect(core.planActive());
@@ -4015,7 +4014,7 @@ test "exl3 linear.gemmInputs refuses arena-active cache miss without GemmScope a
         try core.beginWide();
         errdefer core.abortWide();
         try t.expect(core.arenaActive());
-        try t.expectError(error.CacheFillDry, exl3.linear.gemmInputs(2, 919, 32));
+        try expectError(error.CacheFillDry, exl3.linear.gemmInputs(2, 919, 32));
         // With an open GemmScope, arena-backed inputs are freed on scope.end() before endWide() so zero stores escape.
         {
             const gs = try exl3.linear.GemmScope.begin();
@@ -4121,8 +4120,8 @@ test "core: wrapMappedAliasedFillable borrows bound arena tail MTLBuffer without
     core.arenaUnbindTail();
     tail_bound = false;
     // Arena must refuse drop and re-bind while the retired borrowed store is still pending GPU completion.
-    try t.expectError(error.TensorUnsupported, core.arenaRelease());
-    try t.expectError(error.TensorUnsupported, core.arenaBindTail());
+    try expectError(error.TensorUnsupported, core.arenaRelease());
+    try expectError(error.TensorUnsupported, core.arenaBindTail());
 
     try core.sync();
     try t.expectEqual(@as(u32, 1), rel1.count.load(.acquire));
@@ -4238,7 +4237,7 @@ test "core: tail-borrowed store handles MLX lend drain on idle sync, misaligned 
     fill_marks.add(@intFromPtr(tail.ptr), page);
     const sub_res = core.submit();
     fill_marks.remove(@intFromPtr(tail.ptr));
-    try t.expectError(error.ReadsFillingSlab, sub_res);
+    try expectError(error.ReadsFillingSlab, sub_res);
     try core.sync();
     try t.expectEqual(@as(u32, 1), rel_fill.count.load(.acquire));
     try t.expectEqual(@as(u32, 0), ar.tail_borrows);
@@ -4376,7 +4375,7 @@ test "arena: ops.settle refuses non-sole persistent store during narrow and wide
             const cp = try ops.sliceUpdate(owner, src, &.{0}, &.{4});
             core.release(owner);
             owner = cp;
-            try t.expectError(error.PlanEscape, ops.settle(owner));
+            try expectError(error.PlanEscape, ops.settle(owner));
             _ = core.takeRefusal();
             try t.expect(owner.pending == null);
         }
@@ -4397,7 +4396,7 @@ test "arena: ops.settle refuses non-sole persistent store during narrow and wide
             const cp = try ops.sliceUpdate(owner, src, &.{4}, &.{8});
             core.release(owner);
             owner = cp;
-            try t.expectError(error.PlanEscape, ops.settle(owner));
+            try expectError(error.PlanEscape, ops.settle(owner));
             _ = core.takeRefusal();
             try t.expect(owner.pending == null);
         }

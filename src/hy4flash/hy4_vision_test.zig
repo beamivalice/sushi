@@ -9,6 +9,7 @@ const model_weights = @import("../model_weights.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_vision = @import("hy4_vision.zig");
 const fwd = @import("hy4_forward.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 
 /// The bar the tower's stages are held to in f32, relative to each stage's peak. A tanh GELU read as erf moves the
@@ -537,9 +538,9 @@ test "hy4 vision: a tower matrix in a form the pack does not state is refused by
         u.deinit();
     }
     // Codes the config does not state.
-    try testing.expectError(error.Hy4VisionTensorFormat, hy4_vision.Tower.init(a, plain, &p.weights));
+    try expectError(error.Hy4VisionTensorFormat, hy4_vision.Tower.init(a, plain, &p.weights));
     // A matrix the stamp says is affine, stored BF16 (its grids gone too).
-    try testing.expectError(error.Hy4VisionTensorFormat, hy4_vision.Tower.init(a, affine, &f.pack));
+    try expectError(error.Hy4VisionTensorFormat, hy4_vision.Tower.init(a, affine, &f.pack));
     const Edit = struct { name: []const u8, value: Arr };
     const bf16_q = f.pack.get(q_name).?;
     const f16_q = blk: {

@@ -4,6 +4,7 @@
 const std = @import("std");
 const log = @import("../log.zig");
 const hy4_config = @import("hy4_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const Role = enum {
     embedding,
@@ -325,7 +326,7 @@ test "hy4 census: a name the geometry puts nowhere is refused by name" {
     try testing.expectEqual(Role.ffn_norm, (try roleOf(&c, "model.layers.0.mlp.post_fc2_norm.weight")).role);
     var no_vision = c;
     no_vision.vision = null;
-    try testing.expectError(error.UnknownHy4Tensor, roleOf(&no_vision, "vit.perceive.norm.weight"));
+    try expectError(error.UnknownHy4Tensor, roleOf(&no_vision, "vit.perceive.norm.weight"));
 }
 
 test "hy4 census: an STQ pack's banks take the roles of the release's weights they stand for, and a bank no weight stands behind is refused" {

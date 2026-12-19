@@ -10,6 +10,7 @@ const kv_quant = @import("../kv_quant.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const model = @import("../model.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const KVCache = trunk_mod.KVCache;
 const testing = std.testing;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
@@ -645,7 +646,7 @@ test "DiskTier: hybrid entry round-trips SSM checkpoints (Phase 3)" {
     try testing.expectEqual(@as(f32, 500.0), ssmArrVal(dst2[0].ssm_state, 0, s));
 
     // A position that was never checkpointed is rejected, not silently served.
-    try testing.expectError(error.DiskCacheNoCheckpoint, tier2.restoreIntoHybrid(&cache3, &dst2, 0, 200, s));
+    try expectError(error.DiskCacheNoCheckpoint, tier2.restoreIntoHybrid(&cache3, &dst2, 0, 200, s));
 }
 
 test "DiskTier: QSA history bytes are O(rows), not O(checkpoints x rows)" {
@@ -1037,7 +1038,7 @@ test "DiskTier: a pre-v7 interior restore misses when the latest s* file is gone
         .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
     };
     defer freeHybridEntries(&dst);
-    try testing.expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 128, s));
+    try expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 128, s));
     try testing.expectEqual(@as(usize, 0), cache2.step);
     try testing.expect(dst[2].aux_state.ctx == null);
 }
@@ -1087,7 +1088,7 @@ test "DiskTier: a v7 entry with missing or short qsa.safetensors misses before K
             .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
         };
         defer freeHybridEntries(&dst);
-        try testing.expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 128, s));
+        try expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 128, s));
         try testing.expectEqual(@as(usize, 0), cache2.step);
         try testing.expect(dst[2].aux_state.ctx == null);
     }
@@ -1121,7 +1122,7 @@ test "DiskTier: a v7 entry with missing or short qsa.safetensors misses before K
             .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
         };
         defer freeHybridEntries(&dst);
-        try testing.expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 128, s));
+        try expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 128, s));
         try testing.expectEqual(@as(usize, 0), cache2.step);
         try testing.expect(dst[2].aux_state.ctx == null);
     }
@@ -1145,7 +1146,7 @@ test "DiskTier: a v7 entry with missing or short qsa.safetensors misses before K
             .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
         };
         defer freeHybridEntries(&dst);
-        try testing.expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 128, s));
+        try expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 128, s));
         try testing.expectEqual(@as(usize, 0), cache2.step);
         try testing.expect(dst[2].aux_state.ctx == null);
     }
@@ -1196,7 +1197,7 @@ test "DiskTier: a history tensor shorter than cp_pos is a miss, not a short hit"
         .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
     };
     defer freeHybridEntries(&dst);
-    try testing.expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 16, s));
+    try expectError(error.DiskCacheQsaHistoryGap, tier.restoreIntoHybrid(&cache2, &dst, 0, 16, s));
     try testing.expectEqual(@as(usize, 0), cache2.step);
     try testing.expect(dst[2].aux_state.ctx == null);
 }
@@ -1242,7 +1243,7 @@ test "DiskTier: a QSA overlay error resets the half-built restore" {
     defer freeHybridEntries(&dst);
     disk_placement.test_qsa_overlay_mismatch = true;
     defer disk_placement.test_qsa_overlay_mismatch = false;
-    try testing.expectError(error.SsmCheckpointLayerMismatch, tier.restoreIntoHybrid(&cache2, &dst, 0, 256, s));
+    try expectError(error.SsmCheckpointLayerMismatch, tier.restoreIntoHybrid(&cache2, &dst, 0, 256, s));
     try testing.expectEqual(@as(usize, 0), cache2.step);
 }
 
@@ -1623,7 +1624,7 @@ test "DiskTier: a raise anywhere in appendCommit frees its owned results exactly
             _ = try r;
             break;
         }
-        try testing.expectError(error.MlxError, r);
+        try expectError(error.MlxError, r);
         tier.invalidateAll();
     }
     try testing.expect(k > 1);
@@ -2801,11 +2802,11 @@ test "qsa.safetensors metadata: loadQsaHistoryFile rejects corrupt qsa_ratio and
     try testing.expectEqual(@as(?c_int, 4), try qsaMetaInt("4", 1));
     try testing.expectEqual(@as(?c_int, 0), try qsaMetaInt("0", 0));
     try testing.expectEqual(@as(?c_int, 16), try qsaMetaInt("16", 0));
-    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("0", 1));
-    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("-4", 1));
-    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("2147483648", 1));
-    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("-1", 0));
-    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("x", 0));
+    try expectError(error.DiskCacheCorruptSsm, qsaMetaInt("0", 1));
+    try expectError(error.DiskCacheCorruptSsm, qsaMetaInt("-4", 1));
+    try expectError(error.DiskCacheCorruptSsm, qsaMetaInt("2147483648", 1));
+    try expectError(error.DiskCacheCorruptSsm, qsaMetaInt("-1", 0));
+    try expectError(error.DiskCacheCorruptSsm, qsaMetaInt("x", 0));
 
     // 2. End-to-end `loadQsaHistoryFile` on both segmented and unsegmented entries.
     const io = std.testing.io;
@@ -2859,14 +2860,14 @@ test "qsa.safetensors metadata: loadQsaHistoryFile rejects corrupt qsa_ratio and
     for (seg_corrupt) |meta| {
         const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/qsa.safetensors", .{ tier.root, seg_id });
         _ = try tier.saveSync(qpath, &tensors, &meta, .qsa, s);
-        try testing.expectError(error.DiskCacheCorruptSsm, loadQsaHistoryFile(&tier, seg_id, 3));
+        try expectError(error.DiskCacheCorruptSsm, loadQsaHistoryFile(&tier, seg_id, 3));
     }
     // Control: valid ratio reaches `joinSegments` and fails with `DiskCacheQsaHistoryGap` on the missing segment.
     {
         const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/qsa.safetensors", .{ tier.root, seg_id });
         const valid_meta = [_]MetaPair{ .{ .key = "qsa_ratio", .value = "4" }, .{ .key = "qsa_rows", .value = "560" } };
         _ = try tier.saveSync(qpath, &tensors, &valid_meta, .qsa, s);
-        try testing.expectError(error.DiskCacheQsaHistoryGap, loadQsaHistoryFile(&tier, seg_id, 3));
+        try expectError(error.DiskCacheQsaHistoryGap, loadQsaHistoryFile(&tier, seg_id, 3));
     }
 
     // Unsegmented path (`id = 99`, absent from `tier.entries`): rejects corrupt `qsa_ratio` and `qsa_rows`.
@@ -2883,7 +2884,7 @@ test "qsa.safetensors metadata: loadQsaHistoryFile rejects corrupt qsa_ratio and
     for (unseg_corrupt) |meta| {
         const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e99/qsa.safetensors", .{tier.root});
         _ = try tier.saveSync(qpath, &tensors, &meta, .qsa, s);
-        try testing.expectError(error.DiskCacheCorruptSsm, loadQsaHistoryFile(&tier, 99, 3));
+        try expectError(error.DiskCacheCorruptSsm, loadQsaHistoryFile(&tier, 99, 3));
     }
     // Control: valid metadata loads cleanly.
     {
@@ -3265,7 +3266,7 @@ test "DiskTier: loop extra-pass QSA KV edge cases (E=2 clamped donor, bank-less 
             for ([_][]NamedTensor{ &miss_xv, &only_xks, &u32_no_scales, &partial_sb }) |tensors| {
                 const qpath77 = try std.fmt.allocPrint(testing.allocator, "{s}/qsa.safetensors", .{dir77});
                 _ = try tier.saveSync(qpath77, tensors, &meta77, .qsa, s);
-                try testing.expectError(error.DiskCacheCorruptSsm, loadQsaHistoryFile(&tier, cid, 3));
+                try expectError(error.DiskCacheCorruptSsm, loadQsaHistoryFile(&tier, cid, 3));
             }
         }
     }

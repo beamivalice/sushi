@@ -7,6 +7,7 @@ const worker_log = @import("worker_log.zig");
 const worker_types = @import("worker_types.zig");
 const posix = std.posix;
 const sut = @import("native_worker.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const BASH_HEAD_BYTES = sut.BASH_HEAD_BYTES;
 const BASH_TAIL_BYTES = sut.BASH_TAIL_BYTES;
 const BoardHooks = sut.BoardHooks;
@@ -1094,7 +1095,7 @@ test "mcp_native_worker: finish_reason=length does not execute truncated tool ca
     }
     const sentinel = try std.fs.path.join(a, &.{ root_real, "should_not_exist" });
     defer a.free(sentinel);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, sentinel, .{}));
+    try expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, sentinel, .{}));
 }
 
 test "mcp_native_worker: emits all 6 worker_log categories, thinking_preview, and durable JSONL log_path" {
@@ -2170,7 +2171,7 @@ test "mcp_native_worker: deliverBoardMessageWithSeq frees msg_copy when a queue 
         tel.state = .running;
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
         nw.allocator = failing.allocator();
-        try std.testing.expectError(error.OutOfMemory, nw.deliverBoardMessageWithSeq(0, 0, "hello", mode));
+        try expectError(error.OutOfMemory, nw.deliverBoardMessageWithSeq(0, 0, "hello", mode));
         nw.allocator = a;
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
         try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
@@ -2422,12 +2423,12 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     }
 
     // Invalid bounds & mutually-exclusive validation.
-    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{}));
-    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 10, .max_turns = 50 }));
-    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 0 }));
-    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 513 }));
-    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .max_turns = 0 }));
-    try std.testing.expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .max_turns = 513 }));
+    try expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{}));
+    try expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 10, .max_turns = 50 }));
+    try expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 0 }));
+    try expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .delta = 513 }));
+    try expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .max_turns = 0 }));
+    try expectError(error.InvalidTurnBudget, nw.updateTurnBudget(.{ .max_turns = 513 }));
 
     // Live delta while `.running` (even with `resume_if_idle = true`): ZERO interruption, ZERO prompt injection.
     const r1 = try nw.updateTurnBudget(.{ .delta = 32, .resume_if_idle = true });
@@ -2496,7 +2497,7 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
 
     // Exited worker returns `error.WorkerNotRunning`.
     tel.state = .exited;
-    try std.testing.expectError(error.WorkerNotRunning, nw.updateTurnBudget(.{ .delta = 32 }));
+    try expectError(error.WorkerNotRunning, nw.updateTurnBudget(.{ .delta = 32 }));
 
     // Lifecycle log recorded `max_turns_updated`.
     const log_json = try tel.getLog().?.queryJsonWithLive(a, "w1", "topup", .lifecycle, 0, 50, null);
@@ -2624,7 +2625,7 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
                 nw.steer_queue.deinit(a);
                 nw.follow_up_queue.deinit(a);
             }
-            try std.testing.expectError(error.WorkerNotRunning, if (is_steer) nw.steer("late") else nw.followUp("late"));
+            try expectError(error.WorkerNotRunning, if (is_steer) nw.steer("late") else nw.followUp("late"));
         }
     }
 
@@ -2661,7 +2662,7 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
             while (nw.follow_up_queue.popFront()) |m| fa.allocator().free(m.text);
             nw.follow_up_queue.deinit(fa.allocator());
         }
-        try std.testing.expectError(
+        try expectError(
             error.OutOfMemory,
             nw.deliverBoardMessageWithSeqFiltered(11, 0, "wake-oom", .auto, .only_idle),
         );

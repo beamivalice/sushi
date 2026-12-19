@@ -3,6 +3,7 @@
 const std = @import("std");
 const hf_pull = @import("hf_pull.zig");
 const settings_schema = @import("settings_schema.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const default_connections: u8 = settings_schema.default_download_connections;
 pub const min_connections: u8 = settings_schema.min_download_connections;
@@ -305,7 +306,7 @@ test "catalog org listing: only the org's public non-retired non-fixture Sushi r
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", ids[6]);
     try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", ids[7]);
     try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", ids[8]);
-    try testing.expectError(error.InvalidListing, parseOrgPacks(testing.allocator, "{}", "beamster"));
+    try expectError(error.InvalidListing, parseOrgPacks(testing.allocator, "{}", "beamster"));
 }
 
 test "downloads: test-fixture and tiny repos are excluded from catalog discovery" {

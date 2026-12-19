@@ -18,6 +18,7 @@ const hidden_capture = @import("../hidden_capture.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const trunk_mod = @import("../trunk.zig");
 const glm5_state = @import("glm5_state.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Arr = mlx.mlx_array;
 const testing = std.testing;
@@ -105,7 +106,7 @@ test "GLM native KLD capture takes the lossless teacher before the generic loade
 test "GLM native KLD capture refuses --qwen-gdn 16: its KDA state is f32 already" {
     const cfg = model.ModelConfig{ .model_type = "glm5_next", .expert_layout = .bf16_individual };
     var opts = kld.Options{ .command = .capture, .no_template = true, .tokens = 512, .ssd_budget_bytes = 100 << 30, .qwen_gdn_f32 = false };
-    try std.testing.expectError(error.GlmTeacherHasNoQwenGdnState, accepts(&cfg, opts));
+    try expectError(error.GlmTeacherHasNoQwenGdnState, accepts(&cfg, opts));
     opts.qwen_gdn_f32 = true;
     try std.testing.expect(try accepts(&cfg, opts));
 }
@@ -875,19 +876,19 @@ test "GLM native KLD capture rejects lossy options" {
     const cfg = model.ModelConfig{ .model_type = "glm5_next", .expert_layout = .bf16_individual };
     var opts = kld.Options{ .command = .capture, .no_template = true, .tokens = 512, .ssd_budget_bytes = 100 << 30 };
     opts.mtp = true;
-    try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
+    try expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
     opts.mtp = false;
     opts.pick_tolerance = 0.3;
-    try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
+    try expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
     opts.pick_tolerance = 0;
     // A wired margin is refused where one is given and is not zero; an omitted flag gives none.
     opts.wired_margin_bytes = 0;
     try std.testing.expect(try accepts(&cfg, opts));
     opts.wired_margin_bytes = 1 << 30;
-    try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
+    try expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
     opts.wired_margin_bytes = null;
     opts.kv_quant_config = @import("../trunk.zig").KVQuantConfig.affine(8);
-    try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
+    try expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
     opts.command = .compare;
     try std.testing.expect(!try accepts(&cfg, opts));
 }
@@ -903,11 +904,11 @@ test "GLM native KLD capture CPU header audit refuses nonteacher storage" {
         if (std.mem.eql(u8, dtype, "BF16") or std.mem.eql(u8, dtype, "F32")) {
             try auditTensor(parsed.value, false, 64, 8, &audit);
             try std.testing.expect(audit.trunk_bytes == 4 or audit.trunk_bytes == 8);
-        } else try std.testing.expectError(error.NativeGlmTeacherUnsupportedDtype, auditTensor(parsed.value, false, 64, 8, &audit));
+        } else try expectError(error.NativeGlmTeacherUnsupportedDtype, auditTensor(parsed.value, false, 64, 8, &audit));
         if (std.mem.eql(u8, dtype, "BF16")) {
             try auditTensor(parsed.value, true, 64, 8, &audit);
             try std.testing.expectEqual(@as(usize, 1), audit.expert_bf16);
-        } else try std.testing.expectError(error.NativeGlmTeacherUnsupportedDtype, auditTensor(parsed.value, true, 64, 8, &audit));
+        } else try expectError(error.NativeGlmTeacherUnsupportedDtype, auditTensor(parsed.value, true, 64, 8, &audit));
     }
     try std.testing.expect(!textKey("model.language_model.layers.40.mlp.gate.weight", 40));
     try std.testing.expect(!textKey("model.language_model.mtp.weight", 40));
@@ -927,7 +928,7 @@ test "GLM native KLD capture CPU exact logits export and greedy full vocabulary"
     const half = [_]f16{ 1, 2 };
     const y = mlx.mlx_array_new_data(&half, &.{ 1, 1, 2 }, 3, .float16);
     defer _ = mlx.mlx_array_free(y);
-    try std.testing.expectError(error.NativeGlmTeacherUnsupportedLogits, exportRow(s, y, row[0..2]));
+    try expectError(error.NativeGlmTeacherUnsupportedLogits, exportRow(s, y, row[0..2]));
 }
 
 test "GLM native KLD capture CPU rejects zero norm logits" {
@@ -937,7 +938,7 @@ test "GLM native KLD capture CPU rejects zero norm logits" {
     const x = mlx.mlx_array_new_data(&data, &.{ 1, 1, 2 }, 3, .float32);
     defer _ = mlx.mlx_array_free(x);
     var row: [2]f32 = undefined;
-    try std.testing.expectError(error.NativeGlmTeacherZeroNormLogits, exportRow(s, x, &row));
+    try expectError(error.NativeGlmTeacherZeroNormLogits, exportRow(s, x, &row));
 }
 
 test "GLM teacher capture takes the NAX arms on a NAX GPU and the reference arms without one" {
@@ -973,7 +974,7 @@ test "GLM teacher capture takes the NAX arms on a NAX GPU and the reference arms
         try std.testing.expect(!base.teacher and !base.reference_numerics);
     }
     _ = setenv("MLX_ENABLE_TF32", "1", 1);
-    try std.testing.expectError(error.NativeGlmTeacherRequiresTf32Off, teacherEnvironment());
+    try expectError(error.NativeGlmTeacherRequiresTf32Off, teacherEnvironment());
 }
 
 test "GLM KLD capture sends a pack to the generic student reference, at a BF16 latent only" {
@@ -983,7 +984,7 @@ test "GLM KLD capture sends a pack to the generic student reference, at a BF16 l
     try std.testing.expect(!(try accepts(&cfg, opts)));
     for ([_]kv{ kv.affine(4), kv.affine(6), kv.affine(8) }) |quant| {
         opts.kv_quant_config = quant;
-        try std.testing.expectError(error.GlmStudentReferenceNeedsBf16Latent, accepts(&cfg, opts));
+        try expectError(error.GlmStudentReferenceNeedsBf16Latent, accepts(&cfg, opts));
     }
     opts.command = .compare;
     try std.testing.expect(!(try accepts(&cfg, opts)));
@@ -991,10 +992,10 @@ test "GLM KLD capture sends a pack to the generic student reference, at a BF16 l
     try std.testing.expect(!(try accepts(&cfg, opts)));
     opts.command = .capture;
     opts.kv_quant_config = .dense;
-    try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
+    try expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
     cfg.expert_layout = .bf16_individual;
     opts = .{ .command = .capture, .no_template = true, .tokens = 256 };
-    try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
+    try expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
     opts.ssd_budget_bytes = 100 << 30;
     try std.testing.expect(try accepts(&cfg, opts));
 }
@@ -1002,7 +1003,7 @@ test "GLM KLD capture sends a pack to the generic student reference, at a BF16 l
 test "GLM native KLD capture refuses a kv8 latent cache" {
     const cfg = model.ModelConfig{ .model_type = "glm5_next", .expert_layout = .bf16_individual };
     const opts = kld.Options{ .command = .capture, .no_template = true, .tokens = 512, .ssd_budget_bytes = 100 << 30, .kv_quant_config = @import("../kv_quant.zig").KVQuantConfig.affine(8) };
-    try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
+    try expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
 }
 
 test "GLM layer-major CPU disk bill counts every boundary row, token id and logits row still to write" {
@@ -1017,15 +1018,15 @@ test "GLM layer-major capture CPU flags: one row per window, native teacher only
     try t.expect(opts.layer_major);
     try t.expectEqual(@as(u32, 4), opts.batch_windows);
     try t.expectEqualStrings("/pause", opts.pause_file);
-    try t.expectError(error.LayerMajorFlagWithoutLayerMajor, kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--batch-windows", "4" }));
+    try expectError(error.LayerMajorFlagWithoutLayerMajor, kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--batch-windows", "4" }));
     const cut = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p.jsonl", "--out", "/o", "--tokens", "1", "--no-template", "--layer-major", "--imatrix-windows", "12" });
     try t.expectEqual(@as(u32, 12), cut.imatrix_windows);
-    try t.expectError(error.LayerMajorFlagWithoutLayerMajor, kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--imatrix-windows", "12" }));
+    try expectError(error.LayerMajorFlagWithoutLayerMajor, kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--imatrix-windows", "12" }));
     const cfg = model.ModelConfig{ .model_type = "glm5_next", .expert_layout = .bf16_individual };
     var teacher = kld.Options{ .command = .capture, .no_template = true, .tokens = 1, .ssd_budget_bytes = 100 << 30, .layer_major = true, .hidden_out = "/h" };
     try t.expect(try accepts(&cfg, teacher));
     teacher.tokens = 2;
-    try t.expectError(error.GlmLayerMajorNeedsOneRow, accepts(&cfg, teacher));
+    try expectError(error.GlmLayerMajorNeedsOneRow, accepts(&cfg, teacher));
 }
 
 /// Test-only: the number of boundary appends a layer-major capture makes before it fails as if killed.
@@ -1126,7 +1127,7 @@ test "GLM native teacher refuses a budget above Metal's recommended working set"
     opts.ssd_budget_bytes = @max(@as(u64, 10) << 30, @as(u64, mlx.maxRecommendedWorkingSet()) + 1);
     var out = kld.Out{ .silent = true };
     defer @import("glm5_model.zig").leaveTeacher();
-    try std.testing.expectError(error.InvalidGlmWiredLimit, tryRun(a, std.testing.io, opts, &out));
+    try expectError(error.InvalidGlmWiredLimit, tryRun(a, std.testing.io, opts, &out));
 }
 
 test "GLM layer-major capture writes window-major's fixture and boundaries byte for byte, across batches and a resume" {
@@ -1143,7 +1144,7 @@ test "GLM layer-major capture writes window-major's fixture and boundaries byte 
     // Interrupted in the middle of its second batch (each window appends six boundaries per batch),
     // then resumed with another batch size.
     interrupt_boundaries_for_test = 3 * 6 + 8;
-    try std.testing.expectError(error.TestInterrupted, tiny.capture(a, try tiny.opts("resumed", 3)));
+    try expectError(error.TestInterrupted, tiny.capture(a, try tiny.opts("resumed", 3)));
     interrupt_boundaries_for_test = null;
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, try tiny.read("resumed.partial/windows.jsonl"), "\n"), '\n');
     var committed: usize = 0;
@@ -1221,11 +1222,11 @@ test "GLM layer-major resume carries the imatrix across an interruption and a ne
     var whole = try tiny.opts("whole", 3);
     whole.imatrix_out = try std.fmt.allocPrint(arena, "{s}/whole.imatrix.safetensors", .{tiny.root});
     try tiny.capture(a, whole);
-    try std.testing.expectError(error.FileNotFound, tiny.tmp.dir.access(std.testing.io, "whole/imatrix-7.safetensors", .{}));
+    try expectError(error.FileNotFound, tiny.tmp.dir.access(std.testing.io, "whole/imatrix-7.safetensors", .{}));
     var broken = try tiny.opts("resumed", 3);
     broken.imatrix_out = try std.fmt.allocPrint(arena, "{s}/resumed.imatrix.safetensors", .{tiny.root});
     interrupt_boundaries_for_test = 3 * 6 + 8;
-    try std.testing.expectError(error.TestInterrupted, tiny.capture(a, broken));
+    try expectError(error.TestInterrupted, tiny.capture(a, broken));
     interrupt_boundaries_for_test = null;
     var again = try tiny.opts("resumed", 2);
     again.imatrix_out = broken.imatrix_out;
@@ -1245,7 +1246,7 @@ test "GLM layer-major imatrix covers only the first N windows, across batches an
     var all = try tiny.opts("all-wm", 0);
     all.imatrix_out = try std.fmt.allocPrint(arena, "{s}/all-wm.imatrix.safetensors", .{tiny.root});
     all.imatrix_windows = 4;
-    try std.testing.expectError(error.ImatrixWindowsNeedLayerMajor, tiny.capture(a, all));
+    try expectError(error.ImatrixWindowsNeedLayerMajor, tiny.capture(a, all));
     var cut = try tiny.opts("cut", 3);
     cut.imatrix_out = try std.fmt.allocPrint(arena, "{s}/cut.imatrix.safetensors", .{tiny.root});
     cut.imatrix_windows = 4;
@@ -1258,7 +1259,7 @@ test "GLM layer-major imatrix covers only the first N windows, across batches an
     broken.imatrix_out = try std.fmt.allocPrint(arena, "{s}/resumed.imatrix.safetensors", .{tiny.root});
     broken.imatrix_windows = 4;
     interrupt_boundaries_for_test = 5 * 6 + 8;
-    try std.testing.expectError(error.TestInterrupted, tiny.capture(a, broken));
+    try expectError(error.TestInterrupted, tiny.capture(a, broken));
     interrupt_boundaries_for_test = null;
     broken.batch_windows = 2;
     try tiny.capture(a, broken);
@@ -1273,10 +1274,10 @@ test "GLM layer-major resume refuses an imatrix capture whose committed sums are
     var o = try tiny.opts("run", 3);
     o.imatrix_out = try std.fmt.allocPrint(tiny.arena.allocator(), "{s}/run.imatrix.safetensors", .{tiny.root});
     interrupt_boundaries_for_test = 3 * 6 + 8;
-    try std.testing.expectError(error.TestInterrupted, tiny.capture(a, o));
+    try expectError(error.TestInterrupted, tiny.capture(a, o));
     interrupt_boundaries_for_test = null;
     try tiny.tmp.dir.deleteFile(std.testing.io, "run.partial/imatrix-3.safetensors");
-    try std.testing.expectError(error.GlmLayerMajorImatrixStateMissing, tiny.capture(a, o));
+    try expectError(error.GlmLayerMajorImatrixStateMissing, tiny.capture(a, o));
 }
 
 test "GLM capture identity records whether the NAX arms were on and what each dispatched" {
@@ -1302,17 +1303,17 @@ test "GLM layer-major resume refuses a changed committed window or a different r
     var tiny = try TinyCapture.init(a);
     defer tiny.deinit();
     interrupt_boundaries_for_test = 2 * 6 + 3;
-    try std.testing.expectError(error.TestInterrupted, tiny.capture(a, try tiny.opts("run", 2)));
+    try expectError(error.TestInterrupted, tiny.capture(a, try tiny.opts("run", 2)));
     interrupt_boundaries_for_test = null;
     var other = try tiny.opts("run", 2);
     other.label = "another";
-    try std.testing.expectError(error.GlmLayerMajorResumeMismatch, tiny.capture(a, other));
+    try expectError(error.GlmLayerMajorResumeMismatch, tiny.capture(a, other));
     // Flip one bit in the first window's rows of one boundary.
     const path = try std.fmt.allocPrint(tiny.arena.allocator(), "{s}/run-hidden/boundary-03.bin", .{tiny.root});
     const bytes = try tiny.read("run-hidden/boundary-03.bin");
     bytes[17] ^= 1;
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
-    try std.testing.expectError(error.GlmLayerMajorWindowChanged, tiny.capture(a, try tiny.opts("run", 2)));
+    try expectError(error.GlmLayerMajorWindowChanged, tiny.capture(a, try tiny.opts("run", 2)));
 }
 
 test "GLM layer-major resume refuses a mutated, deleted or truncated committed token file" {
@@ -1321,7 +1322,7 @@ test "GLM layer-major resume refuses a mutated, deleted or truncated committed t
     var tiny = try TinyCapture.init(a);
     defer tiny.deinit();
     interrupt_boundaries_for_test = 2 * 6 + 3;
-    try std.testing.expectError(error.TestInterrupted, tiny.capture(a, try tiny.opts("run", 2)));
+    try expectError(error.TestInterrupted, tiny.capture(a, try tiny.opts("run", 2)));
     interrupt_boundaries_for_test = null;
     const arena = tiny.arena.allocator();
     for ([_][]const u8{ "prompt_tokens.txt", "generated_tokens.txt" }) |leaf| {
@@ -1333,10 +1334,10 @@ test "GLM layer-major resume refuses a mutated, deleted or truncated committed t
         altered[0] = if (altered[0] == '9') '8' else altered[0] + 1;
         for ([_][]const u8{ altered, original[0 .. original.len - 1], "" }) |body| {
             try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = body });
-            try std.testing.expectError(error.GlmLayerMajorWindowChanged, tiny.capture(a, try tiny.opts("run", 2)));
+            try expectError(error.GlmLayerMajorWindowChanged, tiny.capture(a, try tiny.opts("run", 2)));
         }
         try std.Io.Dir.cwd().deleteFile(std.testing.io, path);
-        try std.testing.expectError(error.GlmLayerMajorWindowChanged, tiny.capture(a, try tiny.opts("run", 2)));
+        try expectError(error.GlmLayerMajorWindowChanged, tiny.capture(a, try tiny.opts("run", 2)));
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = original });
     }
     try tiny.capture(a, try tiny.opts("run", 2));
@@ -1351,7 +1352,7 @@ test "GLM layer-major capture interrupted inside its first batch resumes to the 
     defer tiny.deinit();
     try tiny.capture(a, try tiny.opts("window-major", 0));
     interrupt_boundaries_for_test = 3 + 5;
-    try std.testing.expectError(error.TestInterrupted, tiny.capture(a, try tiny.opts("resumed", 3)));
+    try expectError(error.TestInterrupted, tiny.capture(a, try tiny.opts("resumed", 3)));
     interrupt_boundaries_for_test = null;
     try std.testing.expectEqual(@as(usize, 0), (try tiny.read("resumed.partial/windows.jsonl")).len);
     try std.testing.expect((try tiny.read("resumed-hidden/boundary-00.bin")).len > 0);
@@ -1366,7 +1367,7 @@ test "GLM layer-major capture refuses a hidden directory that already holds rows
     defer tiny.deinit();
     try tiny.tmp.dir.createDirPath(std.testing.io, "run-hidden");
     try tiny.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "run-hidden/boundary-02.bin", .data = "stale" });
-    for (0..2) |_| try std.testing.expectError(error.GlmLayerMajorHiddenNotEmpty, tiny.capture(a, try tiny.opts("run", 2)));
+    for (0..2) |_| try expectError(error.GlmLayerMajorHiddenNotEmpty, tiny.capture(a, try tiny.opts("run", 2)));
     try std.testing.expectEqualStrings("stale", try tiny.read("run-hidden/boundary-02.bin"));
 }
 
@@ -1587,23 +1588,23 @@ test "GLM layer-major CPU resume restores exact entropy_mean from entropy_bits a
     const parsed_neg = try std.json.parseFromSlice(WindowRecord, a, json_neg, .{});
     defer parsed_neg.deinit();
     try testing.expectEqual(@as(?u64, @bitCast(@as(f64, -1.0))), parsed_neg.value.entropy_bits);
-    try testing.expectError(error.GlmLayerMajorLogCorrupt, Ledger.restoredEntropy(a, io, root, parsed_neg.value, &scratch));
+    try expectError(error.GlmLayerMajorLogCorrupt, Ledger.restoredEntropy(a, io, root, parsed_neg.value, &scratch));
     bad_bits.entropy_bits = @bitCast(std.math.nan(f64));
-    try testing.expectError(error.GlmLayerMajorLogCorrupt, Ledger.restoredEntropy(a, io, root, bad_bits, &scratch));
+    try expectError(error.GlmLayerMajorLogCorrupt, Ledger.restoredEntropy(a, io, root, bad_bits, &scratch));
 
     // Legacy fallback rejects out-of-range chosen, empty row, truncated/corrupt/missing logits.f32.
     var bad_legacy = parsed_legacy.value;
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, bad_legacy, &.{}));
+    try expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, bad_legacy, &.{}));
     bad_legacy.chosen = logits.len;
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, bad_legacy, &scratch));
+    try expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, bad_legacy, &scratch));
     const logits_path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ root, written.dir });
     defer a.free(logits_path);
     var nan_logits = logits;
     nan_logits[0] = std.math.nan(f32);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(&nan_logits) });
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
+    try expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(logits[0 .. logits.len - 1]) });
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
+    try expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
     try std.Io.Dir.cwd().deleteFile(io, logits_path);
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
+    try expectError(error.GlmLayerMajorWindowChanged, Ledger.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
 }

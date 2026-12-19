@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const metal_def = @import("../metal_def.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 pub const dot_limit: usize = 4 * 1024 * 1024;
@@ -140,7 +141,7 @@ test "GLM IndexPool NAX reserves transient copies per pending layer" {
     try std.testing.expectEqual(2 * selection, transient_bytes);
     try std.testing.expectEqual(transient_bytes * 2, try transientBudget(2048, 2));
     try std.testing.expectEqual(@as(usize, 0), try transientBudget(8, 2));
-    try std.testing.expectError(error.Overflow, transientBudget(2048, std.math.maxInt(usize)));
+    try expectError(error.Overflow, transientBudget(2048, std.math.maxInt(usize)));
     const model = @import("glm5_model.zig");
     model.reference_numerics = true;
     defer model.reference_numerics = false;

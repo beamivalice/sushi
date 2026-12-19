@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const im = @import("internal_mode.zig");
+const expectError = @import("test_expect.zig").expectError;
 const t = std.testing;
 
 const KEY = "internal-key-0123456789";
@@ -1469,7 +1470,7 @@ test "queued formation owns its listener and device strings and charges queue ti
     try std.testing.expectEqualStrings("rdma0", copy.ibv_devices.?);
     try std.testing.expectEqual(Mode.Group.P34, copy.group.?);
     try std.testing.expectEqual(@as(i64, 20), try copy.remainingMs(1030));
-    try std.testing.expectError(error.JacclCoordinatorTimeout, copy.remainingMs(1050));
+    try expectError(error.JacclCoordinatorTimeout, copy.remainingMs(1050));
 }
 
 test "tp1 during active leader inference is refused 409 busy without tearing down the group" {

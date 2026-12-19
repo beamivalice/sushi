@@ -1,5 +1,6 @@
 //! Host-side chunk planning for joined MLA. Each MS4 dispatch binds at most
 //! four caches and writes a disjoint interval of the joined output.
+const expectError = @import("../test_expect.zig").expectError;
 const testing = @import("std").testing;
 pub const TARGET_CONCURRENT_TGS: usize = 64;
 pub const max_batch_rows: usize = 4 * 8;
@@ -89,15 +90,15 @@ test "dsv41_mla_joined: MS4 plans 4x8, 8x8, 16x4, tails and reversed bindings" {
     try mixed.add(2, 32, 8, 40, null);
     try mixed.validate(3, 40);
     try testing.expectEqual(@as(usize, 32), mixed.end(0, 40));
-    try testing.expectError(error.TensorShape, mixed.add(3, 32, 8, 40, null));
-    try testing.expectError(error.TensorShape, mixed.add(3, 39, 2, 40, null));
+    try expectError(error.TensorShape, mixed.add(3, 32, 8, 40, null));
+    try expectError(error.TensorShape, mixed.add(3, 39, 2, 40, null));
     try mixed.add(3, 31, 1, 40, null);
-    try testing.expectError(error.TensorShape, mixed.validate(4, 40));
-    try testing.expectError(error.TensorShape, mixed.validate(3, 41));
+    try expectError(error.TensorShape, mixed.validate(4, 40));
+    try expectError(error.TensorShape, mixed.validate(3, 41));
 }
 
 test "mla plan rejects a short pick list before a later chunk reads it" {
     var plan: BatchPlan = .{};
     for (0..4) |i| try plan.add(i, i * 8, 8, 64, null);
-    try testing.expectError(error.TensorShape, plan.add(4, 32, 8, 64, 7));
+    try expectError(error.TensorShape, plan.add(4, 32, 8, 64, 7));
 }

@@ -9,6 +9,7 @@ const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const log = @import("../log.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
 
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -277,7 +278,7 @@ test "CatalogLoader: buckets trunk, routed_expert, vision, mtp, skip, and pad_pr
     try testing.expect(try Loader.keptWith(&own, true, false, true, "mtp.w"));
     try testing.expect(!(try Loader.keptWith(&own, false, true, true, "skip.w")));
     try testing.expect(!(try Loader.keptWith(&own, false, true, true, pad_prefix ++ "0")));
-    try testing.expectError(error.FakeTensorUnknown, Loader.kept(&own, true, false, "unknown.w"));
+    try expectError(error.FakeTensorUnknown, Loader.kept(&own, true, false, "unknown.w"));
 }
 
 test "CatalogLoader: scanSplit sums buckets for streamed vs resident without double counting" {

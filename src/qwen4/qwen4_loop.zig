@@ -15,6 +15,7 @@
 const std = @import("std");
 const loop_spec = @import("../loop_spec.zig");
 const bundle = @import("../loop_bundle.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const format = "mlx_serve_looped_qwen4_exp_v1";
 pub const manifest_filename = "loop_adapter_mlx.json";
@@ -2208,7 +2209,7 @@ test "qwen4_loop: SHA mismatch, bad format, non-finite weights, wrong tensor_cou
     const bad_st = try testing.allocator.dupe(u8, b.st);
     defer testing.allocator.free(bad_st);
     bad_st[bad_st.len - 1] ^= 0xFF;
-    try testing.expectError(error.LoopChecksum, parseLoaded(testing.allocator, mt, bad_st, g));
+    try expectError(error.LoopChecksum, parseLoaded(testing.allocator, mt, bad_st, g));
 
     // 2. Non-finite BF16 (0x7FC0 NaN) with matching SHA -> LoopNonFinite
     const nan_st = try testing.allocator.dupe(u8, b.st);
@@ -2217,25 +2218,25 @@ test "qwen4_loop: SHA mismatch, bad format, non-finite weights, wrong tensor_cou
     nan_st[nan_st.len - 1] = 0x7F;
     var mt_nan = mt;
     std.crypto.hash.sha2.Sha256.hash(nan_st, &mt_nan.sha256, .{});
-    try testing.expectError(error.LoopNonFinite, parseLoaded(testing.allocator, mt_nan, nan_st, g));
+    try expectError(error.LoopNonFinite, parseLoaded(testing.allocator, mt_nan, nan_st, g));
 
     // 3. Wrong tensor_count -> LoopTensorCount
     var mt_tc = mt;
     mt_tc.tensor_count += 1;
-    try testing.expectError(error.LoopTensorCount, parseLoaded(testing.allocator, mt_tc, b.st, g));
+    try expectError(error.LoopTensorCount, parseLoaded(testing.allocator, mt_tc, b.st, g));
 
     // 4. Core/coda past model layers -> LoopCore
     var g_small = g;
     g_small.layers = 7;
-    try testing.expectError(error.LoopCore, parseLoaded(testing.allocator, mt, b.st, g_small));
+    try expectError(error.LoopCore, parseLoaded(testing.allocator, mt, b.st, g_small));
 
     // 5. Wrong hidden_size -> LoopShape
     var g_dim = g;
     g_dim.hidden_size = 32;
-    try testing.expectError(error.LoopShape, parseLoaded(testing.allocator, mt, b.st, g_dim));
+    try expectError(error.LoopShape, parseLoaded(testing.allocator, mt, b.st, g_dim));
 
     // 6. Wrong format -> LoopFormat
-    try testing.expectError(error.LoopFormat, parseMeta(testing.allocator, "{\"format\":\"other\"}"));
+    try expectError(error.LoopFormat, parseMeta(testing.allocator, "{\"format\":\"other\"}"));
 }
 
 test "qwen4_loop: visit mapping, directory discovery, default-off invariant, and header-only resident estimate" {
@@ -2289,10 +2290,10 @@ test "qwen4_loop: visit mapping, directory discovery, default-off invariant, and
     // while resolveDir propagates LoopMalformed / LoopFormat instead of silently returning null.
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ manifest_filename, .data = "{not json" });
     try testing.expect(!hasBakedAdapter(io, model_dir));
-    try testing.expectError(error.LoopMalformed, resolveDir(testing.allocator, io, model_dir, null));
+    try expectError(error.LoopMalformed, resolveDir(testing.allocator, io, model_dir, null));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ manifest_filename, .data = "{\"format\":\"wrong\"}" });
-    try testing.expectError(error.LoopFormat, resolveDir(testing.allocator, io, model_dir, null));
+    try expectError(error.LoopFormat, resolveDir(testing.allocator, io, model_dir, null));
 }
 
 test "R2L-03: qwen4_loop Loaded.digest distinguishes loop_cd_omega, loop_cd_ref, and loop_cd_rms_mode and canonicalizes -0.0" {
@@ -2603,12 +2604,12 @@ test "qwen4_loop: v4 delta_rms_match manifest, digest separation, *_tanh vs sush
     const b_v3_tanh = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, false, false, true, true, false, null);
     defer testing.allocator.free(b_v3_tanh.json);
     defer testing.allocator.free(b_v3_tanh.st);
-    try testing.expectError(error.LoopKeyUnexpected, parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_v3_tanh.json), b_v3_tanh.st, q4_moe_geom));
+    try expectError(error.LoopKeyUnexpected, parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_v3_tanh.json), b_v3_tanh.st, q4_moe_geom));
 
     const b_unk = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, true, true, false, "pass.1.workspace_entry.bogus_gate");
     defer testing.allocator.free(b_unk.json);
     defer testing.allocator.free(b_unk.st);
-    try testing.expectError(error.LoopKeyUnexpected, parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_unk.json), b_unk.st, q4_moe_geom));
+    try expectError(error.LoopKeyUnexpected, parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_unk.json), b_unk.st, q4_moe_geom));
 
     // Malformed *_tanh: NaN in gm_tanh -> LoopNonFinite, wrong dtype/shape -> LoopShape.
     {
@@ -2660,7 +2661,7 @@ test "qwen4_loop: v4 delta_rms_match manifest, digest separation, *_tanh vs sush
                 .tensor_count = ts.len,
             };
             std.crypto.hash.sha2.Sha256.hash(st, &mt_bad.sha256, .{});
-            try testing.expectError(c.expected, parseLoaded(testing.allocator, mt_bad, st, q4_moe_geom));
+            try expectError(c.expected, parseLoaded(testing.allocator, mt_bad, st, q4_moe_geom));
         }
     }
 }

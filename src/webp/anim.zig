@@ -5,6 +5,7 @@ const limits = @import("limits.zig");
 const riff = @import("riff.zig");
 const vp8l = @import("vp8l.zig");
 const alpha = @import("alpha.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Vp8DecodeFn = *const fn (
     std.mem.Allocator,
@@ -221,7 +222,7 @@ test "decodeFirstFrame clears Frame-0 canvas to transparent black and checks bou
         .anim_bg_bgra = 0,
         .first_anmf = &anmf,
     };
-    try std.testing.expectError(error.CorruptBitstream, decodeFirstFrame(a, oob_container, &out, .rgba, stubVp8Decode));
+    try expectError(error.CorruptBitstream, decodeFirstFrame(a, oob_container, &out, .rgba, stubVp8Decode));
 
     // ANMF with VP8 header dimensions (16x12) mismatching ANMF (2x2) returns CorruptBitstream, not BufferTooSmall.
     var bad_dims = anmf;
@@ -231,7 +232,7 @@ test "decodeFirstFrame clears Frame-0 canvas to transparent black and checks bou
         .info = .{ .width = 4, .height = 4, .has_alpha = true, .is_animated = true, .format = .vp8x },
         .first_anmf = &bad_dims,
     };
-    try std.testing.expectError(error.CorruptBitstream, decodeFirstFrame(a, bad_dims_container, &out, .rgba, stubVp8Decode));
+    try expectError(error.CorruptBitstream, decodeFirstFrame(a, bad_dims_container, &out, .rgba, stubVp8Decode));
 
     // ANMF with ALPH appearing after VP8 must be rejected with InvalidHeader.
     var bad_order: [16 + 8 + 10 + 8 + 6]u8 = @splat(0);
@@ -251,5 +252,5 @@ test "decodeFirstFrame clears Frame-0 canvas to transparent black and checks bou
         .info = .{ .width = 4, .height = 4, .has_alpha = true, .is_animated = true, .format = .vp8x },
         .first_anmf = &bad_order,
     };
-    try std.testing.expectError(error.InvalidHeader, decodeFirstFrame(a, bad_order_container, &out, .rgba, stubVp8Decode));
+    try expectError(error.InvalidHeader, decodeFirstFrame(a, bad_order_container, &out, .rgba, stubVp8Decode));
 }

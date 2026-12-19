@@ -1,6 +1,16 @@
 //! Mistral 5 MXFP8 grid: BF16 weights paired with a block-32 `.qscale_weight` are served as
 //! FP8 E4M3 codes times a UE8M0 scale. The raw-checkpoint loader and the packer share this rounding.
 const std = @import("std");
+fn expectError(expected: anyerror, actual: anytype) !void {
+    if (actual) |_| {
+        const Payload = @typeInfo(@TypeOf(actual)).error_union.payload;
+        std.debug.print("expected error.{s}, found a {s}\n", .{ @errorName(expected), @typeName(Payload) });
+        return error.TestExpectedError;
+    } else |err| if (err != expected) {
+        std.debug.print("expected error.{s}, found error.{s}\n", .{ @errorName(expected), @errorName(err) });
+        return error.TestUnexpectedError;
+    }
+}
 
 /// UE8M0 code of a positive normal power-of-two F32 scale.
 pub fn exponent(value: f32) !u8 {
@@ -63,8 +73,8 @@ pub fn dequantize(codes: []const u8, scales: []const u8, output: []u16) !void {
 const testing = std.testing;
 
 test "mistral5 MXFP8 block-32 scale conversion, rounding, zeros, subnormals, and BF16 dequant" {
-    try testing.expectError(error.InvalidScale, exponent(1.5));
-    try testing.expectError(error.InvalidScale, exponent(0));
+    try expectError(error.InvalidScale, exponent(1.5));
+    try expectError(error.InvalidScale, exponent(0));
     const scales = [_]u8{ try exponent(0.5), try exponent(2) };
     var input: [64]u16 = @splat(0x3f80);
     input[0] = 0xbf88;
@@ -98,6 +108,6 @@ test "mistral5 MXFP8 block-32 scale conversion, rounding, zeros, subnormals, and
     var bad: [32]u16 = @splat(0x3f80);
     for ([_]u16{ 0x7f80, 0xff80, 0x7fc0 }) |non_finite| {
         bad[5] = non_finite;
-        try testing.expectError(error.NonFiniteSourceWeight, quantize(&bad, &.{127}, &tiny_codes));
+        try expectError(error.NonFiniteSourceWeight, quantize(&bad, &.{127}, &tiny_codes));
     }
 }

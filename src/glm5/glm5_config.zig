@@ -355,7 +355,7 @@ test "GLM vision config rejects unsupported tower geometry and accepts a text-on
     var invalid = vision;
     invalid.getPtr("num_heads").?.* = .{ .integer = 15 };
     cfg.glm5_vision = false;
-    try testing.expectError(error.InvalidGlmVisionConfig, parseGlm5VisionFields(&cfg, root));
+    try expectError(error.InvalidGlmVisionConfig, parseGlm5VisionFields(&cfg, root));
     _ = root.swapRemove("vision_config");
     cfg.glm5_vision = false;
     cfg.has_vision = false;

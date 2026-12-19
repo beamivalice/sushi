@@ -14,6 +14,7 @@ const trunk = @import("../trunk.zig");
 const io_util_mod = @import("../io_util.zig");
 const forward_diag = @import("../forward_diag.zig");
 const arch_state_mod = @import("../arch/handle.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testing = std.testing;
 const Trunk = trunk.Trunk;
 const ForwardCtx = trunk.ForwardCtx;
@@ -169,10 +170,10 @@ test "Flash-Next rows default to 2..block and are bounded by the drafter block a
     try testing.expectEqual(RowBounds{ .min = 4, .max = 8 }, try dflashRowBoundsOf(4, null, 8));
     try testing.expectEqual(RowBounds{ .min = 4, .max = 4 }, try dflashRowBoundsOf(4, 4, 8));
     try testing.expectEqual(RowBounds{ .min = 2, .max = 3 }, try dflashRowBoundsOf(null, null, 3));
-    try testing.expectError(error.DrafterDepthUnsupported, dflashRowBoundsOf(null, 10, 16));
-    try testing.expectError(error.DrafterDepthUnsupported, dflashRowBoundsOf(null, 6, 5));
-    try testing.expectError(error.DrafterDepthUnsupported, dflashRowBoundsOf(5, 3, 8));
-    try testing.expectError(error.DrafterDepthUnsupported, dflashRowBoundsOf(9, null, 8));
+    try expectError(error.DrafterDepthUnsupported, dflashRowBoundsOf(null, 10, 16));
+    try expectError(error.DrafterDepthUnsupported, dflashRowBoundsOf(null, 6, 5));
+    try expectError(error.DrafterDepthUnsupported, dflashRowBoundsOf(5, 3, 8));
+    try expectError(error.DrafterDepthUnsupported, dflashRowBoundsOf(9, null, 8));
 }
 
 test "specWarmVerify frees only the rows specWarmIds made before a failure" {
@@ -200,7 +201,7 @@ test "specWarmVerify frees only the rows specWarmIds made before a failure" {
     Fake.freed = @splat(false);
     var rows0: [MAX_BATCH_ROWS]u32 = @splat(0xdead);
     const warm0: Warm = .{ .ids = &ids, .seq = 4, .fail_at = 0 };
-    try testing.expectError(error.HostArrayRefused, fillWarmRows(u32, &rows0, &warm0, Warm.make, Fake.free));
+    try expectError(error.HostArrayRefused, fillWarmRows(u32, &rows0, &warm0, Warm.make, Fake.free));
     for (Fake.freed) |was| try testing.expect(!was);
     for (rows0) |r| try testing.expectEqual(@as(u32, 0xdead), r);
 
@@ -208,7 +209,7 @@ test "specWarmVerify frees only the rows specWarmIds made before a failure" {
     Fake.freed = @splat(false);
     var rows3: [MAX_BATCH_ROWS]u32 = @splat(0xdead);
     const warm3: Warm = .{ .ids = &ids, .seq = 4, .fail_at = 3 };
-    try testing.expectError(error.HostArrayRefused, fillWarmRows(u32, &rows3, &warm3, Warm.make, Fake.free));
+    try expectError(error.HostArrayRefused, fillWarmRows(u32, &rows3, &warm3, Warm.make, Fake.free));
     for (Fake.freed, 0..) |was, i| try testing.expectEqual(i < 3, was);
     for (rows3[3..]) |r| try testing.expectEqual(@as(u32, 0xdead), r);
 
@@ -467,9 +468,9 @@ test "qwen4 load: residentLoadBytes propagates malformed loop adapter errors ins
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = manifest });
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.safetensors", .data = "bad" });
     cfg.loop = .{ .spec = .{ .enabled = true } };
-    try testing.expectError(error.LoopHeaderMalformed, residentLoadBytes(io, a, model_dir, &cfg, false, false));
+    try expectError(error.LoopHeaderMalformed, residentLoadBytes(io, a, model_dir, &cfg, false, false));
 
     // Malformed manifest JSON must propagate error.LoopMalformed.
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{not json" });
-    try testing.expectError(error.LoopMalformed, residentLoadBytes(io, a, model_dir, &cfg, false, false));
+    try expectError(error.LoopMalformed, residentLoadBytes(io, a, model_dir, &cfg, false, false));
 }

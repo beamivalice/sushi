@@ -3,6 +3,7 @@
 const std = @import("std");
 const format = @import("expert_exl3.zig");
 const gl = @import("layout.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Component = enum(u4) {
     gate_w,
@@ -387,10 +388,10 @@ test "a grouped layer is cut into one span per expert and component, groups in o
     try t.expectEqual(@as(u16, 1), dropped.groups.dropped[0]);
     try t.expectEqual(@as(u64, (1 * 32 + 48) * 64 * 2), dropped.weight_total[0]);
     const all_gone: TestDrop = .{ .from = 2, .to = 3 };
-    try t.expectError(error.DropEmptiesRateGroup, groupedLayerSpans(&plan, &pieces, dims, @as(?*const TestDrop, &all_gone), 5, 0, &spans));
+    try expectError(error.DropEmptiesRateGroup, groupedLayerSpans(&plan, &pieces, dims, @as(?*const TestDrop, &all_gone), 5, 0, &spans));
 
     pieces[1][0].experts = 2;
-    try t.expectError(error.Exl3GroupGeometry, groupedLayerSpans(&plan, &pieces, dims, none, 5, 0, &spans));
+    try expectError(error.Exl3GroupGeometry, groupedLayerSpans(&plan, &pieces, dims, none, 5, 0, &spans));
 }
 
 test "sushi coder index recognizes grouped qwen4 and mimo layouts" {
@@ -433,7 +434,6 @@ test "a pack's widest rate-grouped layer is the most groups any one layer spans,
 }
 
 test "exl3 pack: R3W-10 groupedLayerSpans rejects overflowing local*step and undersized spans" {
-    const t = std.testing;
     var plan = gl.Layout.init(128, 128, .{ .n = 64 });
     var pieces: GroupPieces = @splat(@splat(.{}));
     for (0..3) |p| {
@@ -450,8 +450,8 @@ test "exl3 pack: R3W-10 groupedLayerSpans rejects overflowing local*step and und
     var spans: [3 * component_count]SourceSpan = undefined;
     const dims: LayerDims = .{ .experts = 3, .hidden = 128, .intermediate = 128 };
     const none: ?*const TestDrop = null;
-    try t.expectError(error.InvalidExpertTensor, groupedLayerSpans(&plan, &pieces, dims, none, 0, 0, &spans));
+    try expectError(error.InvalidExpertTensor, groupedLayerSpans(&plan, &pieces, dims, none, 0, 0, &spans));
     // Undersized spans buffer is also rejected cleanly.
     pieces[0][0].per_expert_file = 0;
-    try t.expectError(error.Exl3GroupGeometry, groupedLayerSpans(&plan, &pieces, dims, none, 0, 0, spans[0 .. 3 * component_count - 1]));
+    try expectError(error.Exl3GroupGeometry, groupedLayerSpans(&plan, &pieces, dims, none, 0, 0, spans[0 .. 3 * component_count - 1]));
 }

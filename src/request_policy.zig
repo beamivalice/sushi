@@ -22,6 +22,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
 const server_state = @import("server_state.zig");
 const http_conn = @import("http_conn.zig");
+const expectError = @import("test_expect.zig").expectError;
 const Conn = http_conn.Conn;
 
 /// Default entry count of the per-model tokenized-prompt cache.
@@ -999,13 +1000,13 @@ test "reasoningEffortFromWord: Hy4-Flash aliases minimal and on follow their row
     try std.testing.expectEqualStrings("high", on_arm.sends.?);
     try std.testing.expect(on_arm.rerouted_from == null);
     try std.testing.expect(!(try reasoningEffortFromWord("none", true, hy4.slice())).enable);
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, hy4.slice()));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, hy4.slice()));
     var edits: effort_mod.Edits = .{};
     edits.rows[effort_mod.rowIndex(.low).?].offered = false;
     effort_mod.publish(.hy_v4_flash, edits);
     const edited = effort_mod.servedArms("hy_v4_flash").?;
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("low", true, edited.slice()));
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("minimal", true, edited.slice()));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("low", true, edited.slice()));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", true, edited.slice()));
     const still_on = try reasoningEffortFromWord("on", true, edited.slice());
     try std.testing.expectEqualStrings("high", still_on.sends.?);
 }
@@ -1015,8 +1016,8 @@ test "reasoningEffortFromWord: a served arch refuses unknown words, and re-route
     const qwen = effort_mod.effortArms("qwen4_exp").?;
     const mimo = effort_mod.effortArms("mimo_v2").?;
     const glm = effort_mod.effortArms("glm5_next").?;
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("ultra", false, qwen));
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, qwen));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", false, qwen));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, qwen));
     for ([_][]const u8{ "high", "max" }) |w| {
         const got = try reasoningEffortFromWord(w, false, qwen);
         try std.testing.expect(got.enable);
@@ -1035,15 +1036,15 @@ test "reasoningEffortFromWord: a served arch refuses unknown words, and re-route
     try std.testing.expect(glm_xh.enable);
     try std.testing.expectEqualStrings("max", glm_xh.effort.?);
     try std.testing.expectEqualStrings("xhigh", glm_xh.rerouted_from.?);
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("off", false, glm));
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, glm));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("off", false, glm));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, glm));
     const glm_high = try reasoningEffortFromWord("high", false, glm);
     try std.testing.expect(glm_high.rerouted_from == null);
     try std.testing.expectEqualStrings("high", glm_high.effort.?);
     const mimo_high = try reasoningEffortFromWord("high", false, mimo);
     try std.testing.expectEqualStrings("on", mimo_high.effort.?);
     try std.testing.expect(mimo_high.rerouted_from == null);
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("ultra", false, mimo));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", false, mimo));
     for ([_][]const u8{ "off", "none" }) |w| {
         try std.testing.expect(!(try reasoningEffortFromWord(w, false, qwen)).enable);
         try std.testing.expect(!(try reasoningEffortFromWord(w, false, mimo)).enable);
@@ -1056,7 +1057,7 @@ test "reasoningEffortFromWord: a served arch refuses unknown words, and re-route
     try std.testing.expectEqualStrings("xhigh", (try reasoningEffortFromWord("xhigh", false, qwen)).effort.?);
     // An uncapped arm has no cap.
     try std.testing.expectEqual(@as(i32, -1), (try reasoningEffortFromWord("on", false, mimo)).budget);
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, qwen));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, qwen));
     try std.testing.expect((try reasoningEffortFromWord("ultra", false, null)).enable);
 }
 
@@ -1321,9 +1322,9 @@ test "thinking policy HTTP: Qwen and GLM re-route the missing graded words, MiMo
                 try std.testing.expect(got.enable);
                 try std.testing.expectEqualStrings("max", got.effort.?);
                 try std.testing.expectEqualStrings("xhigh", got.rerouted_from.?);
-            } else try std.testing.expectError(error.EffortRefused, result);
+            } else try expectError(error.EffortRefused, result);
         }
-        try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("minimal", true, effort_mod.effortArms(c.arch)));
+        try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", true, effort_mod.effortArms(c.arch)));
     }
     const mimo = effort_mod.effortArms("mimo_v2");
     for ([_][]const u8{ "on", "minimal", "low", "medium", "high", "xhigh", "max" }) |w| {
@@ -1333,7 +1334,7 @@ test "thinking policy HTTP: Qwen and GLM re-route the missing graded words, MiMo
         try std.testing.expect(got.rerouted_from == null);
     }
     for ([_][]const u8{ "off", "none" }) |w| try std.testing.expect(!(try reasoningEffortFromWord(w, true, mimo)).enable);
-    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, mimo));
+    try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, mimo));
 }
 
 test "the sampler values an omitted field gets: launch flag, else the per-model setting, else generation_config, else the fallback" {
@@ -1503,10 +1504,10 @@ test "effort table: a word turned off is refused; a built-in fold still folds, w
     publishRow(.qwen4_exp, .high, .{ .offered = false });
     publishRow(.deepseek_v41, .medium, .{ .offered = false });
     publishRow(.glm5_next, .low, .{ .offered = false });
-    try std.testing.expectError(error.EffortRefused, charResolve("qwen4_exp", "low"));
-    try std.testing.expectError(error.EffortRefused, charResolve("qwen4_exp", "high"));
-    try std.testing.expectError(error.EffortRefused, charResolve("glm5_next", "low"));
-    try std.testing.expectError(error.EffortRefused, charResolve("deepseek_v41", "medium"));
+    try expectError(error.EffortRefused, charResolve("qwen4_exp", "low"));
+    try expectError(error.EffortRefused, charResolve("qwen4_exp", "high"));
+    try expectError(error.EffortRefused, charResolve("glm5_next", "low"));
+    try expectError(error.EffortRefused, charResolve("deepseek_v41", "medium"));
     const folded = try charResolve("qwen4_exp", "max");
     try std.testing.expectEqualStrings("xhigh", folded.effort.?);
     try std.testing.expectEqualStrings("max", folded.from.?);
@@ -1883,7 +1884,7 @@ test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-le
     }
     {
         const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"ultra\"}}", .{});
-        try testing.expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, q4_arms.slice()));
+        try expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, q4_arms.slice()));
     }
     // 2. Top-level reasoning_effort outranks chat_template_kwargs.reasoning_effort; explicit null falls back.
     {
@@ -1930,7 +1931,7 @@ test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-le
     {
         const glm_arms = effort_mod.servedArms("glm5_next").?;
         const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}", .{});
-        try testing.expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, glm_arms.slice()));
+        try expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, glm_arms.slice()));
     }
 }
 

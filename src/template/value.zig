@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const utf8_seq = @import("../text/utf8_seq.zig");
 const ast = @import("ast.zig");
 const pyfloat = @import("tojson.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const Allocator = std.mem.Allocator;
 
@@ -1988,7 +1989,7 @@ test "C6 parity: fromStruct SIMD utf8 and fromStructAssumeUtf8 match reference" 
     for (0..65) |pos| {
         @memset(&bad_buf, 'a');
         bad_buf[pos] = 0xff;
-        try testing.expectError(error.InvalidUtf8, fromStruct(a, @as([]const u8, bad_buf[0 .. pos + 1]), .input));
-        try testing.expectError(error.InvalidUtf8, fromStruct(a, @as([]const u8, &bad_buf), .input));
+        try expectError(error.InvalidUtf8, fromStruct(a, @as([]const u8, bad_buf[0 .. pos + 1]), .input));
+        try expectError(error.InvalidUtf8, fromStruct(a, @as([]const u8, &bad_buf), .input));
     }
 }

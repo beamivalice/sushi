@@ -2,6 +2,7 @@
 //! (safetensors container: either raw BF16 `bits=16` or affine 2/3/4/5/6/8-bit
 //! `weight`/`scales`/`biases`). Links no MLX.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const posix = std.posix;
 
 /// Maximum header length for `ngram_table.bin`: real headers describe only `__metadata__`
@@ -222,7 +223,7 @@ test "ngram header: parse supports all quantized widths, BF16, trailing bytes, a
         try testing.expect(p.has_format_stamp);
         // Trailing padding bytes are accepted; 1-byte truncation is refused.
         _ = try parse(testing.allocator, data_off + h.payload + 64, h.json, data_off);
-        try testing.expectError(error.NgramTableTruncated, parse(testing.allocator, data_off + h.payload - 1, h.json, data_off));
+        try expectError(error.NgramTableTruncated, parse(testing.allocator, data_off + h.payload - 1, h.json, data_off));
     }
 
     // Legacy missing format stamp is accepted with has_format_stamp=false; wrong stamp is refused.
@@ -231,7 +232,7 @@ test "ngram header: parse supports all quantized widths, BF16, trailing bytes, a
     try testing.expect(!p_legacy.has_format_stamp);
 
     const wrong = try quantHeaderJson(&buf, 4, 32, 2, 32, "other-format");
-    try testing.expectError(error.NgramTableHeader, parse(testing.allocator, 8 + wrong.json.len + wrong.payload, wrong.json, 8 + wrong.json.len));
+    try expectError(error.NgramTableHeader, parse(testing.allocator, 8 + wrong.json.len + wrong.payload, wrong.json, 8 + wrong.json.len));
 
     // BF16: non-zero group_size normalizes to 0; missing group_size is refused.
     const bf16_nz = "{\"__metadata__\":{\"format\":\"mlx-serve-ngram\",\"bits\":\"16\",\"group_size\":\"32\"},\"weight\":{\"dtype\":\"BF16\",\"shape\":[2,8],\"data_offsets\":[0,32]}}";
@@ -239,21 +240,21 @@ test "ngram header: parse supports all quantized widths, BF16, trailing bytes, a
     try testing.expectEqual(@as(u32, 16), p_bf16.bits);
     try testing.expectEqual(@as(u32, 0), p_bf16.group_size);
     const bf16_no_gs = "{\"__metadata__\":{\"format\":\"mlx-serve-ngram\",\"bits\":\"16\"},\"weight\":{\"dtype\":\"BF16\",\"shape\":[2,8],\"data_offsets\":[0,32]}}";
-    try testing.expectError(error.NgramTableHeader, parse(testing.allocator, 8 + bf16_no_gs.len + 32, bf16_no_gs, 8 + bf16_no_gs.len));
+    try expectError(error.NgramTableHeader, parse(testing.allocator, 8 + bf16_no_gs.len + 32, bf16_no_gs, 8 + bf16_no_gs.len));
 }
 
 test "ngram header: parse refuses overlapping regions, unsupported bits, and mismatched dim*bits" {
     // Overlapping weight and scales regions.
     const overlap = "{\"__metadata__\":{\"format\":\"mlx-serve-ngram\",\"bits\":\"4\",\"group_size\":\"32\"},\"weight\":{\"dtype\":\"U32\",\"shape\":[2,4],\"data_offsets\":[0,32]},\"scales\":{\"dtype\":\"BF16\",\"shape\":[2,1],\"data_offsets\":[16,20]},\"biases\":{\"dtype\":\"BF16\",\"shape\":[2,1],\"data_offsets\":[32,36]}}";
-    try testing.expectError(error.NgramTableRegion, parse(testing.allocator, 1024, overlap, 8 + overlap.len));
+    try expectError(error.NgramTableRegion, parse(testing.allocator, 1024, overlap, 8 + overlap.len));
 
     // Unsupported bit width (7).
     const bad_bits = "{\"__metadata__\":{\"format\":\"mlx-serve-ngram\",\"bits\":\"7\",\"group_size\":\"32\"},\"weight\":{\"dtype\":\"U32\",\"shape\":[2,7],\"data_offsets\":[0,56]},\"scales\":{\"dtype\":\"BF16\",\"shape\":[2,1],\"data_offsets\":[56,60]},\"biases\":{\"dtype\":\"BF16\",\"shape\":[2,1],\"data_offsets\":[60,64]}}";
-    try testing.expectError(error.NgramTableBits, parse(testing.allocator, 1024, bad_bits, 8 + bad_bits.len));
+    try expectError(error.NgramTableBits, parse(testing.allocator, 1024, bad_bits, 8 + bad_bits.len));
 
     // Mismatched dim * bits != w.cols * 32 (dim=32, bits=4 needs wcols=4, not 8).
     const bad_wcols = "{\"__metadata__\":{\"format\":\"mlx-serve-ngram\",\"bits\":\"4\",\"group_size\":\"32\"},\"weight\":{\"dtype\":\"U32\",\"shape\":[2,8],\"data_offsets\":[0,64]},\"scales\":{\"dtype\":\"BF16\",\"shape\":[2,1],\"data_offsets\":[64,68]},\"biases\":{\"dtype\":\"BF16\",\"shape\":[2,1],\"data_offsets\":[68,72]}}";
-    try testing.expectError(error.NgramTableHeader, parse(testing.allocator, 1024, bad_wcols, 8 + bad_wcols.len));
+    try expectError(error.NgramTableHeader, parse(testing.allocator, 1024, bad_wcols, 8 + bad_wcols.len));
 }
 
 test "ngram header: validateFile rejects FIFO without blocking, directory, short files, zero hlen, and oversized hlen" {
@@ -266,20 +267,20 @@ test "ngram header: validateFile rejects FIFO without blocking, directory, short
     const fifo_z = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/pipe.bin", .{root}, 0);
     defer testing.allocator.free(fifo_z);
     try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z.ptr, 0o600));
-    try testing.expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "pipe.bin"));
+    try expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "pipe.bin"));
 
     // Directory must be rejected.
     try tmp.dir.createDirPath(testing.io, "adir");
-    try testing.expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "adir"));
+    try expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "adir"));
 
     // Size < 8.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "short.bin", .data = "1234" });
-    try testing.expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "short.bin"));
+    try expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "short.bin"));
 
     // hlen == 0.
     var zero_hlen: [16]u8 = @splat(0);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "zero.bin", .data = &zero_hlen });
-    try testing.expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "zero.bin"));
+    try expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "zero.bin"));
 
     // hlen > MAX_HEADER_BYTES even when file is large enough to hold hlen bytes.
     const big = try testing.allocator.alloc(u8, MAX_HEADER_BYTES + 16);
@@ -287,5 +288,5 @@ test "ngram header: validateFile rejects FIFO without blocking, directory, short
     @memset(big, ' ');
     std.mem.writeInt(u64, big[0..8], MAX_HEADER_BYTES + 1, .little);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "oversized.bin", .data = big });
-    try testing.expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "oversized.bin"));
+    try expectError(error.NgramTableTruncated, validateFile(testing.io, testing.allocator, tmp.dir, "oversized.bin"));
 }

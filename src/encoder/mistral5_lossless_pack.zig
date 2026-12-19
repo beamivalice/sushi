@@ -21,6 +21,16 @@ const Bytes = []const u8;
 const fmt = std.fmt.allocPrint;
 const Io = std.Io;
 const mxfp8 = @import("mistral5_mxfp8.zig");
+fn expectError(expected: anyerror, actual: anytype) !void {
+    if (actual) |_| {
+        const Payload = @typeInfo(@TypeOf(actual)).error_union.payload;
+        std.debug.print("expected error.{s}, found a {s}\n", .{ @errorName(expected), @typeName(Payload) });
+        return error.TestExpectedError;
+    } else |err| if (err != expected) {
+        std.debug.print("expected error.{s}, found error.{s}\n", .{ @errorName(expected), @errorName(err) });
+        return error.TestUnexpectedError;
+    }
+}
 fn eq(x: Bytes, y: Bytes) bool {
     return std.mem.eql(u8, x, y);
 }
@@ -1522,7 +1532,7 @@ test "empty expert, neutral full block padding and malformed escape" {
     try t.expectEqualSlices(u8, &(@as([512]u8, @splat(0))), uniform.data.w2);
     const bad = Scales{ .mode = .lut, .base = &.{ 1, 2, 3, 0 }, .codes = &.{0xe4}, .esc_idx = &.{2}, .esc_val = &.{8} };
     var out: [4]u8 = undefined;
-    try t.expectError(error.BadEscape, bad.decode(&out, 1, 4));
+    try expectError(error.BadEscape, bad.decode(&out, 1, 4));
 }
 
 test "scale wire bytes and outlier layers 5 and 26" {
@@ -1661,10 +1671,10 @@ test "dense codecs reject malformed rows and preserve zero blocks" {
     var scales: [1]f16 = undefined;
     var words: [26]u32 = @splat(0xffffffff);
     var scratch: [1]Block = undefined;
-    try t.expectError(error.BadShape, encodeFast8(x[0..64], codes[0..64], &scales, 1));
-    try t.expectError(error.BadShape, encodeFast8(&x, &codes, &scales, 0));
-    try t.expectError(error.BadShape, encodeFast6G1(x[0..64], &words, &scratch));
-    try t.expectError(error.BadShape, encodeFast6G1(&x, words[0..25], &scratch));
+    try expectError(error.BadShape, encodeFast8(x[0..64], codes[0..64], &scales, 1));
+    try expectError(error.BadShape, encodeFast8(&x, &codes, &scales, 0));
+    try expectError(error.BadShape, encodeFast6G1(x[0..64], &words, &scratch));
+    try expectError(error.BadShape, encodeFast6G1(&x, words[0..25], &scratch));
     try encodeFast8(&x, &codes, &scales, 1);
     try t.expectEqual(0, scales[0]);
     try t.expectEqualSlices(i8, &@as([128]i8, @splat(0)), &codes);
@@ -1674,10 +1684,10 @@ test "dense codecs reject malformed rows and preserve zero blocks" {
     try encodeFast8(&x, &codes, &scales, 1);
     try t.expectEqual(@as(f16, 0x1p-14), scales[0]);
     x[0] = 1e9;
-    try t.expectError(error.InvalidRange, encodeFast8(&x, &codes, &scales, 1));
+    try expectError(error.InvalidRange, encodeFast8(&x, &codes, &scales, 1));
     x[0] = std.math.nan(f32);
-    try t.expectError(error.InvalidWeight, encodeFast8(&x, &codes, &scales, 1));
-    try t.expectError(error.InvalidWeight, encodeFast6G1(&x, &words, &scratch));
+    try expectError(error.InvalidWeight, encodeFast8(&x, &codes, &scales, 1));
+    try expectError(error.InvalidWeight, encodeFast6G1(&x, &words, &scratch));
 }
 
 test "dense routing selects vision codec and protects router, indexer, norms, convolutions and head" {
@@ -1694,7 +1704,7 @@ test "dense routing selects vision codec and protects router, indexer, norms, co
     try t.expectEqual(null, try denseCodec("layers.1.w.weight", d, .{}));
     d.shape = &.{ 2, 64 };
     try t.expectEqual(null, try denseCodec("tok_embeddings.weight", d, .{}));
-    try t.expectError(error.BadShape, denseCodec("output.weight", d, .{}));
+    try expectError(error.BadShape, denseCodec("output.weight", d, .{}));
 }
 
 test "M5 FAST6-G1 output and embedding selection" {
@@ -1777,7 +1787,7 @@ test "qscaled BF16 dense weights pack as their raw-loader FP8 grid and non-finit
             defer dir.close(io);
             const opts = Options{ .trunk_codec = codec, .workers = 2 };
             if (eq(case, "nan")) {
-                try t.expectError(error.NonFiniteSourceWeight, convert(t.allocator, io, src, dir, opts));
+                try expectError(error.NonFiniteSourceWeight, convert(t.allocator, io, src, dir, opts));
                 continue;
             }
             const stats = try convert(t.allocator, io, src, dir, opts);

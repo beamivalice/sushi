@@ -18,6 +18,7 @@ const moe_gqmv = @import("moe_gqmv.zig");
 const log = @import("log.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const trunk_stq = @import("trunk_stq.zig");
+const expectError = @import("test_expect.zig").expectError;
 const Linear = @import("linear.zig").Linear;
 const Trunk = transformer_mod.Trunk;
 
@@ -2949,5 +2950,5 @@ test "rerankCoarseRows accepts MAX_BATCH_ROWS input rows" {
     var x_wide = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x_wide);
     try mlx.check(mlx.mlx_zeros(&x_wide, &.{ N + 1, 1, K }, 3, .bfloat16, s));
-    try testing.expectError(error.MtpRerankBatchTooWide, rerankCoarseRows(s, x_wide, &rc));
+    try expectError(error.MtpRerankBatchTooWide, rerankCoarseRows(s, x_wide, &rc));
 }

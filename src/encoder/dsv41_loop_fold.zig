@@ -25,6 +25,7 @@ const pool_mod = @import("pool.zig");
 const source = @import("source.zig");
 const st = @import("safetensors.zig");
 const stages_mod = @import("stages.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const lanes = 8;
 const Lanes = @Vector(lanes, f64);
@@ -959,9 +960,9 @@ test "loop fold: normalizeGramF64ToF32 enforces min_rows, normalizes by rows, an
 
     // Non-finite entry -> FoldGramNonFinite.
     const bad_nan = [_]f64{ 1.0, std.math.nan(f64), 2.0, 3.0 };
-    try testing.expectError(error.FoldGramNonFinite, normalizeGramF64ToF32(a, &bad_nan, 64, 64));
+    try expectError(error.FoldGramNonFinite, normalizeGramF64ToF32(a, &bad_nan, 64, 64));
     const bad_inf = [_]f64{ 1.0, std.math.inf(f64), 2.0, 3.0 };
-    try testing.expectError(error.FoldGramNonFinite, normalizeGramF64ToF32(a, &bad_inf, 64, 64));
+    try expectError(error.FoldGramNonFinite, normalizeGramF64ToF32(a, &bad_inf, 64, 64));
 }
 
 test "loop_fold: the eight-lane LoRA delta equals the per-column loop bit for bit" {

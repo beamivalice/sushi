@@ -19,6 +19,7 @@ const std = @import("std");
 const test_note = @import("../test_note.zig");
 const testing = std.testing;
 const trunk = @import("../trunk.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 test "GLM serving memory bills one latent at the request's KV width and pooled index per token" {
     try test_note.needArchs(&.{"glm5"});
@@ -1428,7 +1429,7 @@ test "static bill: admitProtecting spares live-protected HotPrefixCache entry an
     slot2.full_prompt = &prompt40;
     slot2.max_tokens = 8;
     _ = forward_refusal.take();
-    try testing.expectError(error.PrefillDoesNotFit, static_bill.admitProtecting(&slot2, &.{2}));
+    try expectError(error.PrefillDoesNotFit, static_bill.admitProtecting(&slot2, &.{2}));
     const why = forward_refusal.take() orelse return error.ExpectedRefusalText;
     try testing.expect(std.mem.indexOf(u8, why.text(), "Retry once the running request ends") != null);
     try testing.expectEqual(@as(usize, 1), lm.prefix_cache.?.entries.items.len);
@@ -1550,7 +1551,7 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
         var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
         slot.full_prompt = &prompt64;
         slot.max_tokens = 14_937; // reach = 64 + 14_937 = 15_001 -> 15_001 MiB > 15_000 MiB room
-        try testing.expectError(error.PrefillDoesNotFit, static_bill.admitProtecting(&slot, &.{}));
+        try expectError(error.PrefillDoesNotFit, static_bill.admitProtecting(&slot, &.{}));
         try testing.expect(slot.ledger == null);
         try testing.expectEqual(@as(u64, 0), l.of(.state));
         const why = forward_refusal.take() orelse return error.ExpectedRefusalText;

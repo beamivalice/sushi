@@ -3,6 +3,7 @@
 const std = @import("std");
 const engram = @import("../engram.zig");
 const cfg_mod = @import("dsv41_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const Hash = engram.Hash;
 pub const Table = engram.Table;
@@ -105,7 +106,7 @@ test "dsv41 engram: prime buckets continue across layers and fill the declared t
     try testing.expectEqualSlices(u64, &.{ 0, 16000477, 32000964, 48001463, 64001970 }, h.offsets[1][0..5]);
     var bad = releaseEngram();
     bad.rows[1] += 1;
-    try testing.expectError(error.EngramTableRows, Hash.init(bad, 2));
+    try expectError(error.EngramTableRows, Hash.init(bad, 2));
 }
 
 test "dsv41 engram: row ids match DeepSeek's NgramHashState across prefill and decode" {
@@ -154,8 +155,8 @@ test "dsv41 engram: the embedded V4.1 token map collapses case variants and ends
     try testing.expectEqual(@as(u32, 2), map[2]);
     try testing.expectEqual(@as(u32, 99091), map[129279]);
     // Another tokenizer's sizes: the pack must ship its own map.
-    try testing.expectError(error.EngramTokenMapMissing, loadTokenMap(testing.allocator, dir, 129280, 99000));
-    try testing.expectError(error.EngramTokenMapMissing, loadTokenMap(testing.allocator, dir, 151936, 99092));
+    try expectError(error.EngramTokenMapMissing, loadTokenMap(testing.allocator, dir, 129280, 99000));
+    try expectError(error.EngramTokenMapMissing, loadTokenMap(testing.allocator, dir, 151936, 99092));
 }
 
 test "dsv41 engram: a pack's own token map is read as a list and held to the config's size" {
@@ -168,8 +169,8 @@ test "dsv41 engram: a pack's own token map is read as a list and held to the con
     const map = try loadTokenMap(testing.allocator, dir, 4, 3);
     defer testing.allocator.free(map);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 1, 2 }, map);
-    try testing.expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 4, 4));
-    try testing.expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 5, 3));
+    try expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 4, 4));
+    try expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 5, 3));
 }
 
 test "dsv41 engram: loadTokenMap propagates non-FileNotFound read errors instead of falling back" {
@@ -180,7 +181,7 @@ test "dsv41 engram: loadTokenMap propagates non-FileNotFound read errors instead
     try td.dir.createDir(io, "engram_token_map.json", .default_dir);
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
-    try testing.expectError(error.IsDir, loadTokenMap(testing.allocator, dir, 129280, 99092));
+    try expectError(error.IsDir, loadTokenMap(testing.allocator, dir, 129280, 99092));
 }
 
 test "dsv41 engram: loadTokenMap rejects maxInt(u32) token id without integer overflow" {
@@ -190,8 +191,8 @@ test "dsv41 engram: loadTokenMap rejects maxInt(u32) token id without integer ov
     try td.dir.writeFile(io, .{ .sub_path = "engram_token_map.json", .data = "[0, 4294967295]" });
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
-    try testing.expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 2, 1));
-    try testing.expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 2, 0));
+    try expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 2, 1));
+    try expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 2, 0));
 }
 
 // Row reuse of the release's Engram hash over a token stream: `SUSHI_DSV41_ENGRAM_REUSE=<u32 tokens file>`, read as

@@ -10,6 +10,7 @@ const metal = metal_ctx.metal;
 const quantize = @import("quantize.zig");
 const stages_mod = @import("stages.zig");
 const pool_mod = @import("pool.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Error = metal.Error || error{
     ShapeMismatch,
@@ -864,8 +865,8 @@ test "gpu_factor: a Hessian no bump repairs fails like the float64 path" {
     var bank = try bankWithBadPivot(t.allocator, -1000);
     defer bank.deinit();
     var stats = Stats{};
-    try t.expectError(error.HessianNotPositiveDefinite, factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls));
-    try t.expectError(error.HessianNotPositiveDefinite, quantize.ldlFactor(t.allocator, bank.raw[1], n));
+    try expectError(error.HessianNotPositiveDefinite, factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls));
+    try expectError(error.HessianNotPositiveDefinite, quantize.ldlFactor(t.allocator, bank.raw[1], n));
     for (bank.ls) |l| try t.expectEqual(@as(usize, 0), l.len);
 }
 
@@ -910,9 +911,9 @@ test "gpu_factor: shapes and geometry are refused by name" {
     var one = [_][]f32{&.{}};
     const h: [400]f32 = @splat(0);
     const hs = [_][]const f32{&h};
-    try t.expectError(error.GeometryUnsupported, factorBatch(t.allocator, &hs, &.{1}, 20, .{}, &stats, &one));
-    try t.expectError(error.ShapeMismatch, factorBatch(t.allocator, &hs, &.{ 1, 1 }, 16, .{}, &stats, &one));
-    try t.expectError(error.ShapeMismatch, factorBatch(t.allocator, &hs, &.{1}, 16, .{}, &stats, &one));
+    try expectError(error.GeometryUnsupported, factorBatch(t.allocator, &hs, &.{1}, 20, .{}, &stats, &one));
+    try expectError(error.ShapeMismatch, factorBatch(t.allocator, &hs, &.{ 1, 1 }, 16, .{}, &stats, &one));
+    try expectError(error.ShapeMismatch, factorBatch(t.allocator, &hs, &.{1}, 16, .{}, &stats, &one));
 }
 
 test "gpu_factor: a Flash-Next sized bank stays within the float32 bound of the float64 factor" {

@@ -4,6 +4,7 @@
 //! without modifying `build.zig`.
 const std = @import("std");
 const jaccl = @import("jaccl.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const WidePool = jaccl.WidePool;
 const WidePeer = jaccl.WidePeer;
@@ -1082,8 +1083,8 @@ pub fn runWideTeardownAndSizingInvariants() !void {
             };
             var src: [16]u32 = @splat(1);
             var dst: [16]u32 = @splat(0);
-            try t.expectError(error.JacclWcError, jaccl.wideAllReduceDirectWith(.u32, host, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, src.len, 64, 1, null));
-            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllReduceDirectWith(.u32, host, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, src.len, jaccl.TB5_MAX_POSTED_RECV_BYTES, 1, null));
+            try expectError(error.JacclWcError, jaccl.wideAllReduceDirectWith(.u32, host, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, src.len, 64, 1, null));
+            try expectError(error.JacclRecvTooLarge, jaccl.wideAllReduceDirectWith(.u32, host, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, src.len, jaccl.TB5_MAX_POSTED_RECV_BYTES, 1, null));
         }
     }
 
@@ -1341,13 +1342,13 @@ pub fn runWideAdversarialEdgeCases() !void {
         try t.expect(std.mem.alignForward(usize, unaligned_over, 64) + 2 * READY_BYTES >= jaccl.TB5_MAX_POSTED_RECV_BYTES);
 
         for ([_]usize{ 0, unaligned_over, std.math.maxInt(usize) }) |bad_chunk| {
-            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllReduceDirectWith(.u32, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, src.len, bad_chunk, 1, null));
-            try t.expectError(error.JacclRecvTooLarge, jaccl.wideSumScatterWith(.u32, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 4, 4, bad_chunk, 1, &staging, null));
-            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllSumMeshWith(.u32, h0, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 4, bad_chunk, 1, &staging, null));
-            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherWith(h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 16, 16, bad_chunk, 1, null));
+            try expectError(error.JacclRecvTooLarge, jaccl.wideAllReduceDirectWith(.u32, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, src.len, bad_chunk, 1, null));
+            try expectError(error.JacclRecvTooLarge, jaccl.wideSumScatterWith(.u32, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 4, 4, bad_chunk, 1, &staging, null));
+            try expectError(error.JacclRecvTooLarge, jaccl.wideAllSumMeshWith(.u32, h0, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 4, bad_chunk, 1, &staging, null));
+            try expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherWith(h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 16, 16, bad_chunk, 1, null));
             const offs = [_]usize{ 0, 8 };
             const lens = [_]usize{ 8, 8 };
-            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherVarWith(h0, std.mem.sliceAsBytes(&src)[0..8], std.mem.sliceAsBytes(&dst)[0..16], &offs, &lens, bad_chunk, 1, null));
+            try expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherVarWith(h0, std.mem.sliceAsBytes(&src)[0..8], std.mem.sliceAsBytes(&dst)[0..16], &offs, &lens, bad_chunk, 1, null));
         }
     }
 

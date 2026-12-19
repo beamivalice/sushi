@@ -16,6 +16,7 @@ const wired_pin = @import("wired_pin.zig");
 const fill_marks = @import("fill_marks.zig");
 const test_wait = @import("test_wait.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const page_bytes: usize = 16 * 1024;
 const page_words: usize = page_bytes / @sizeOf(u32);
@@ -103,7 +104,7 @@ test "kv_offload GPU: Device.maxBufferLength, ExternalSlab wired_pin retry, slab
 
     const max_len = try api.maxBufferLength();
     try t.expect(max_len >= 256 * 1024 * 1024);
-    try t.expectError(error.MetalBuffer, api.allocExternalSlab(max_len + 4096));
+    try expectError(error.MetalBuffer, api.allocExternalSlab(max_len + 4096));
     _ = core.takeRefusal();
 
     // Simulate transient EAGAIN on initial pin, then verify retryUnpinnedExternalSlabs succeeds
@@ -571,7 +572,7 @@ test "kv_offload GPU: injected-error discardOpenPass abort/poison unblocks flyin
     defer api.free(z);
 
     const t0_ns = core.nowNs();
-    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try expectError(error.ReadsFillingSlab, core.submit());
     const elapsed_ms = (core.nowNs() - t0_ns) / std.time.ns_per_ms;
 
     // Must recover promptly (far below Metal's 5-10s watchdog!).
@@ -637,7 +638,7 @@ test "kv_offload GPU: canSuspendExecution refuses active offload pins and suspen
 
     // If drain cannot clear active pins, suspendExecution() refuses by name.
     pctx.allow_drain = false;
-    try t.expectError(error.TensorUnsupported, core.suspendExecution());
+    try expectError(error.TensorUnsupported, core.suspendExecution());
     try t.expect(core.takeRefusal() != null);
     try t.expectEqual(@as(u32, 1), pctx.drains);
 

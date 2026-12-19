@@ -1,6 +1,7 @@
 //! Head-batched MLA prefill projections over the stored banks, affine or BF16; no weight or cache precision changes.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 pub const Direction = enum { query, value };
@@ -69,7 +70,7 @@ test "GLM MLA headbatch prefill transient bill" {
     try std.testing.expectEqual(@as(usize, 402653184), try transientBudget(2048, 1));
     try std.testing.expectEqual(@as(usize, 805306368), try transientBudget(2048, 2));
     try std.testing.expectEqual(@as(usize, 0), try transientBudget(32, 2));
-    try std.testing.expectError(error.Overflow, transientBudget(2048, std.math.maxInt(usize)));
+    try expectError(error.Overflow, transientBudget(2048, std.math.maxInt(usize)));
 }
 
 fn bf16Normal(ops: *Ops, shape: []const c_int, seed: u64, deviation: f32) !Arr {

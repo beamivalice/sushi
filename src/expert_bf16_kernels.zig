@@ -1,6 +1,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const DOWN_KERNEL_MIN_ROWS: usize = 1;
 
@@ -2344,12 +2345,12 @@ test "bf16 slab kernels decline outside their contract" {
     defer _ = mlx.mlx_array_free(empty);
     const strides = [_]c_int{ 1, 1, 1 };
     try mlx.check(mlx.mlx_slice(&empty, slab.arr, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 0, 2 * N, K }, 3, &strides, 3, s));
-    try testing.expectError(error.EmptySlab, gateUpSwiglu(s, x.arr, empty, ok_slots));
+    try expectError(error.EmptySlab, gateUpSwiglu(s, x.arr, empty, ok_slots));
 
     var empty_down = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(empty_down);
     try mlx.check(mlx.mlx_slice(&empty_down, down.arr, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 0, N, K }, 3, &strides, 3, s));
-    try testing.expectError(error.EmptySlab, downReduce(s, hh.arr, empty_down, ok_slots, w));
+    try expectError(error.EmptySlab, downReduce(s, hh.arr, empty_down, ok_slots, w));
 
     var wide = try randBf16(alloc, s, rnd, &[_]c_int{ MAX_ROWS + 1, K });
     defer wide.deinit(alloc);
@@ -2358,7 +2359,7 @@ test "bf16 slab kernels decline outside their contract" {
     @memset(wide_host, 0);
     const wide_slots = mlx.mlx_array_new_data(wide_host.ptr, &[_]c_int{ MAX_ROWS + 1, topk }, 2, .int32);
     defer _ = mlx.mlx_array_free(wide_slots);
-    try testing.expectError(error.RowsOutOfRange, gateUpSwiglu(s, wide.arr, slab.arr, wide_slots));
+    try expectError(error.RowsOutOfRange, gateUpSwiglu(s, wide.arr, slab.arr, wide_slots));
     var wide_h = try randBf16(alloc, s, rnd, &[_]c_int{ MAX_ROWS + 1, topk, K });
     defer wide_h.deinit(alloc);
     const wide_w_host = try alloc.alloc(f32, @intCast((MAX_ROWS + 1) * topk));
@@ -2366,7 +2367,7 @@ test "bf16 slab kernels decline outside their contract" {
     @memset(wide_w_host, 0.5);
     const wide_w = mlx.mlx_array_new_data(wide_w_host.ptr, &[_]c_int{ MAX_ROWS + 1, topk }, 2, .float32);
     defer _ = mlx.mlx_array_free(wide_w);
-    try testing.expectError(error.RowsOutOfRange, downReduce(s, wide_h.arr, down.arr, wide_slots, wide_w));
+    try expectError(error.RowsOutOfRange, downReduce(s, wide_h.arr, down.arr, wide_slots, wide_w));
 
     const bad_host = try alloc.alloc(i32, @intCast(topk));
     defer alloc.free(bad_host);
@@ -2374,8 +2375,8 @@ test "bf16 slab kernels decline outside their contract" {
     bad_host[topk - 1] = U;
     const bad_slots = mlx.mlx_array_new_data(bad_host.ptr, &[_]c_int{ 1, topk }, 2, .int32);
     defer _ = mlx.mlx_array_free(bad_slots);
-    try testing.expectError(error.SlotOutOfRange, gateUpSwiglu(s, x.arr, slab.arr, bad_slots));
-    try testing.expectError(error.SlotOutOfRange, downReduce(s, hh.arr, down.arr, bad_slots, w));
+    try expectError(error.SlotOutOfRange, gateUpSwiglu(s, x.arr, slab.arr, bad_slots));
+    try expectError(error.SlotOutOfRange, downReduce(s, hh.arr, down.arr, bad_slots, w));
 
     const neg_host = try alloc.alloc(i32, @intCast(topk));
     defer alloc.free(neg_host);
@@ -2383,7 +2384,7 @@ test "bf16 slab kernels decline outside their contract" {
     neg_host[0] = -1;
     const neg_slots = mlx.mlx_array_new_data(neg_host.ptr, &[_]c_int{ 1, topk }, 2, .int32);
     defer _ = mlx.mlx_array_free(neg_slots);
-    try testing.expectError(error.SlotOutOfRange, gateUpSwiglu(s, x.arr, slab.arr, neg_slots));
+    try expectError(error.SlotOutOfRange, gateUpSwiglu(s, x.arr, slab.arr, neg_slots));
 }
 
 fn residentTruth(
@@ -3304,6 +3305,6 @@ test "bf16 resident and streamed fused MoE hold Cooler metallib parity on 128x12
         const bad_wh = [_]f32{ 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125 };
         const bad_w = try mlx.newData(&bad_wh, &[_]c_int{ 1, K }, .float32);
         defer _ = mlx.mlx_array_free(bad_w);
-        try testing.expectError(error.SlotOutOfRange, downReduceStreamed(s, h_bad, down_u2, bad_slots, bad_w));
+        try expectError(error.SlotOutOfRange, downReduceStreamed(s, h_bad, down_u2, bad_slots, bad_w));
     }
 }

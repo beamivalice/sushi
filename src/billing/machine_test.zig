@@ -7,6 +7,7 @@ const gpu_mem = @import("../gpu_mem.zig");
 const ledger_mod = @import("ledger.zig");
 const launch_state = @import("../server_state.zig");
 const machine = @import("machine.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const gpu_floor_bytes = machine.gpu_floor_bytes;
 const wired_floor_logged = machine.wired_floor_logged;
 const wired_limit_mb_override = machine.wired_limit_mb_override;
@@ -313,9 +314,9 @@ test "parseWiredMarginGib accepts 0..32 and names a bad value" {
     try t.expectEqual(@as(u64, 2) << 30, try parseWiredMarginGib("2"));
     try t.expectEqual(@as(u64, 32) << 30, try parseWiredMarginGib("32"));
     try t.expectEqual(@as(u64, 0), try parseWiredMarginGib("0"));
-    try t.expectError(error.InvalidWiredMargin, parseWiredMarginGib("33"));
-    try t.expectError(error.InvalidWiredMargin, parseWiredMarginGib("nope"));
-    try t.expectError(error.InvalidWiredMargin, parseWiredMarginGib(""));
+    try expectError(error.InvalidWiredMargin, parseWiredMarginGib("33"));
+    try expectError(error.InvalidWiredMargin, parseWiredMarginGib("nope"));
+    try expectError(error.InvalidWiredMargin, parseWiredMarginGib(""));
 }
 
 test "physicalMemoryCeiling caps the static GPU max by real free RAM (#64 docker OOM)" {

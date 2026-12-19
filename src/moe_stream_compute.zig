@@ -21,6 +21,7 @@ const transposeBf16Weight = mlx_util.transposeBf16Weight;
 
 const expert_bf16 = @import("expert_bf16_kernels.zig");
 const affine_int8_nax = @import("affine_int8_nax.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub var expert_swap_logged: bool = false;
 pub var expert_swap_total_swapped: u64 = 0;
@@ -1334,7 +1335,7 @@ test "streamed expert compute refuses a misaligned slab by name" {
     };
     try mlx.check(mlx.mlx_array_eval(gu_bad));
     try std.testing.expect(@intFromPtr(mlx.mlx_array_data_uint8(gu_bad).?) % EXPERT_SLAB_ALIGN_BYTES != 0);
-    try std.testing.expectError(error.ExpertSlabUnaligned, streamedExpertCompute(s, op, rows, true));
+    try expectError(error.ExpertSlabUnaligned, streamedExpertCompute(s, op, rows, true));
 
     op.slab_gate_up = gu_good;
     const ok = try streamedExpertCompute(s, op, rows, true);
@@ -1424,7 +1425,7 @@ test "the GPU expert pick declines a shape its threadgroup cannot hold" {
     defer _ = mlx.mlx_array_free(a_map);
     const a_starved = mlx.mlx_array_new_data(&starved, &[_]c_int{2048}, 1, .uint8);
     defer _ = mlx.mlx_array_free(a_starved);
-    try testing.expectError(error.UnsupportedShape, expertPickGpu(a_ids, a_logits, a_map, a_starved, 0.2, s));
+    try expectError(error.UnsupportedShape, expertPickGpu(a_ids, a_logits, a_map, a_starved, 0.2, s));
 }
 
 test "gatherPairExpertMm reuses INT8 NAX when both projections qualify and falls back cleanly on mixed bits" {

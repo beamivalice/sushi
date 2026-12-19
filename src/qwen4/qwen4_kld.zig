@@ -7,6 +7,7 @@ const model = @import("../model.zig");
 const imatrix = @import("../imatrix.zig");
 const kld = @import("../kld.zig");
 const trunk_mod = @import("../trunk.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const imatrix_naming = imatrix.Naming{ .layer_prefix = "model.language_model.layers." };
 
@@ -100,7 +101,7 @@ test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses alread
 
     var config = model.ModelConfig{ .model_type = "qwen4_exp" };
     _ = setenv("MLX_ENABLE_TF32", "1", 1);
-    try std.testing.expectError(error.Qwen4KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
+    try expectError(error.Qwen4KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
     try offline.beforeLoad(&config, .{ .command = .compare });
 
     _ = unsetenv("MLX_ENABLE_TF32");
@@ -143,6 +144,6 @@ test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses alread
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
         matmul.mlx_tf32_for_test = true;
-        try std.testing.expectError(error.Qwen4KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
+        try expectError(error.Qwen4KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
     }
 }

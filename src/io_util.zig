@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const expectError = @import("test_expect.zig").expectError;
 
 extern "c" fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) c_int;
 const QOS_CLASS_BACKGROUND: u32 = 0x09;
@@ -229,8 +230,8 @@ test "makeDirPath takes a path whose last component links to a directory as made
     try makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/linked/fp/e1", .{root}));
     var made = try tmp.dir.openDir(io, "volume/cache/fp/e1", .{});
     made.close(io);
-    try std.testing.expectError(error.NotDir, makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/dangling", .{root})));
-    try std.testing.expectError(error.NotDir, makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/file", .{root})));
+    try expectError(error.NotDir, makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/dangling", .{root})));
+    try expectError(error.NotDir, makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/file", .{root})));
 }
 
 test "checkedOffT and readExact reject u64 and off_t overflows without panicking" {
@@ -255,11 +256,11 @@ test "checkedOffT and readExact reject u64 and off_t overflows without panicking
 
     var dst: [16]u8 = undefined;
     try readExact(fd, dst[0..0], max_off);
-    try t.expectError(error.FillReadFailed, readExact(fd, dst[0..2], max_off - 1));
-    try t.expectError(error.FillReadFailed, readExact(fd, &dst, std.math.maxInt(u64) - 4));
-    try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off));
-    try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off - 4));
-    try t.expectError(error.FillShortRead, readExact(fd, &dst, 0));
+    try expectError(error.FillReadFailed, readExact(fd, dst[0..2], max_off - 1));
+    try expectError(error.FillReadFailed, readExact(fd, &dst, std.math.maxInt(u64) - 4));
+    try expectError(error.FillReadFailed, readExact(fd, &dst, max_off));
+    try expectError(error.FillReadFailed, readExact(fd, &dst, max_off - 4));
+    try expectError(error.FillShortRead, readExact(fd, &dst, 0));
 }
 
 test "M-09: homeDirFrom returns null on unset or empty HOME instead of /tmp" {

@@ -9,6 +9,7 @@ const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const encode_media = @import("../tensor/plan/encode_media.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
 const d = 2048;
@@ -664,14 +665,14 @@ test "mistral5 Pixtral config and consolidated manifest at both adapter widths" 
         try std.testing.expectEqual(@as(u64, 3339231232) + 2 * (dim - 3072) * (dim + 3072 + 2048), bytes);
         var bad = v;
         bad.vision_encoder.spatial_merge_size = 1;
-        try std.testing.expectError(error.InvalidVisionConfig, bad.validated());
+        try expectError(error.InvalidVisionConfig, bad.validated());
     }
 }
 
 test "mistral5 maximum Pixtral grid has bounded score scratch" {
     const n = 110 * 110;
     try std.testing.expectEqual(3025, try rowsOf(110, 110));
-    try std.testing.expectError(error.InvalidImageGrid, rowsOf(112, 2));
+    try expectError(error.InvalidImageGrid, rowsOf(112, 2));
     const peak = scratchBytes(n, 5632);
     try std.testing.expect(peak >= 3 * heads * stripe * n * 4);
     try std.testing.expect(peak < heads * n * n * 4);

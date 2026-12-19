@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Error = error{MetallibNotFound};
 
@@ -67,7 +68,7 @@ test "metallib path: every shipped layout resolves to sushi.metallib, an overrid
     try tmp.dir.writeFile(io, .{ .sub_path = "a/b/c/only_mlx/lib/mlx.metallib", .data = "mlx" });
     // Deep enough that a test binary's checkout probe (`../../../zig-out`) stays inside the temporary folder.
     const only_mlx = try std.fmt.bufPrint(&exe_buf, "{s}/a/b/c/only_mlx/sushi", .{root});
-    try testing.expectError(error.MetallibNotFound, resolve(&buf, only_mlx, null));
+    try expectError(error.MetallibNotFound, resolve(&buf, only_mlx, null));
     try testing.expectEqualStrings("/custom/sushi.metallib", try resolve(&buf, only_mlx, "/custom/sushi.metallib"));
 
     const Layout = struct { dir: []const u8, file: []const u8, exe: []const u8, ends: []const u8 };

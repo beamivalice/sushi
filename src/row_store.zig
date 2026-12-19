@@ -6,6 +6,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const mlx_pages = @import("mlx_pages.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
@@ -386,7 +387,7 @@ test "row store: a grow that fails at any part's MLX call leaves every part and 
         const fired = mlx.fault.didFire();
         mlx.fault.disarm();
         try std.testing.expect(fired);
-        try std.testing.expectError(error.MlxError, res);
+        try expectError(error.MlxError, res);
 
         try std.testing.expectEqual(@as(usize, 64), st.cap);
         try std.testing.expectEqual(@as(usize, 64), st.used);
@@ -422,7 +423,7 @@ test "row store: a grow that fails at any part's MLX call leaves every part and 
         const fired = mlx.fault.didFire();
         mlx.fault.disarm();
         try std.testing.expect(fired);
-        try std.testing.expectError(error.MlxError, res);
+        try expectError(error.MlxError, res);
 
         try std.testing.expectEqual(@as(usize, 128), st.cap);
         try std.testing.expectEqual(@as(usize, 10), st.used);
@@ -526,7 +527,7 @@ test "row store: an append whose write fails to land leaves the store its buffer
         try mlx.check(mlx.mlx_array_set(&other, st.buf(0)));
         core.fault.arm(1);
         defer core.fault.disarm();
-        try std.testing.expectError(error.PoolOverBudget, st.append(&.{rows}, s));
+        try expectError(error.PoolOverBudget, st.append(&.{rows}, s));
         core.fault.disarm();
         var buf: [256]u8 = undefined;
         _ = mlx.takeError(&buf);
@@ -565,7 +566,7 @@ test "issue #1053: row store refuses growth and non-sole append inside active ar
     {
         try core.beginWide();
         errdefer core.abortWide();
-        try std.testing.expectError(error.FixedBlocksHeld, st.reserveAppend(cap0 + 1, s));
+        try expectError(error.FixedBlocksHeld, st.reserveAppend(cap0 + 1, s));
         _ = core.takeRefusal();
         try core.endWide();
     }
@@ -585,7 +586,7 @@ test "issue #1053: row store refuses growth and non-sole append inside active ar
             const vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
             const rows = try mlx.newData(&vals, &[_]c_int{ 2, 4 }, .float32);
             defer _ = mlx.mlx_array_free(rows);
-            try std.testing.expectError(error.FixedBlocksHeld, st.append(&.{rows}, s));
+            try expectError(error.FixedBlocksHeld, st.append(&.{rows}, s));
             _ = core.takeRefusal();
         }
         try core.endWide();

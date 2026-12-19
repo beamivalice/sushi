@@ -738,7 +738,7 @@ test "acceptance failure restores every unfinished row after verify returns" {
     const result = mtp_round.mtpGroupAccept(&gens, &ptrs);
     mlx.fault.disarm();
     try testing.expect(mlx.fault.didFire());
-    try testing.expectError(error.MlxError, result);
+    try expectError(error.MlxError, result);
     for (&states, 0..) |*state, i| {
         state.*.?.deinit(a);
         state.* = null;
@@ -1438,7 +1438,7 @@ test "PrefillJob.init frees unadopted restored MTP cache on early error or disab
         var active_with: usize = 0;
         _ = mlx.mlx_get_active_memory(&active_with);
         try testing.expect(active_with > base_active);
-        try testing.expectError(error.EmptyPrompt, prefill_job.PrefillJob.init(
+        try expectError(error.EmptyPrompt, prefill_job.PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1458,7 +1458,7 @@ test "PrefillJob.init frees unadopted restored MTP cache on early error or disab
     // (b) PromptTokenOutOfVocab
     {
         const restored = try makeRestored(a, mtp_head, s);
-        try testing.expectError(error.PromptTokenOutOfVocab, prefill_job.PrefillJob.init(
+        try expectError(error.PromptTokenOutOfVocab, prefill_job.PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1500,7 +1500,7 @@ test "PrefillJob.init frees unadopted restored MTP cache on early error or disab
     {
         const restored = try makeRestored(a, mtp_head, s);
         var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try testing.expectError(error.OutOfMemory, prefill_job.PrefillJob.init(
+        try expectError(error.OutOfMemory, prefill_job.PrefillJob.init(
             io,
             failing.allocator(),
             &xfm,
@@ -2142,7 +2142,7 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
                 var latch_buf: [256]u8 = undefined;
                 _ = mlx.takeError(&latch_buf);
                 try testing.expect(fired);
-                try testing.expectError(error.MlxError, step_res);
+                try expectError(error.MlxError, step_res);
                 try testing.expect(job.ctx.capture_layers == null);
                 try testing.expectEqual(.failed, job.phase);
                 job.deinit();

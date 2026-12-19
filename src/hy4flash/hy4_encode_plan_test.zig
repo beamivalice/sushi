@@ -9,6 +9,7 @@ const hy4_contract = @import("hy4_contract.zig");
 const hy4_held = @import("hy4_held.zig");
 const hy4_encode_plan = @import("hy4_encode_plan.zig");
 const hy4_media = @import("hy4_media.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// An image's encode into a media of its own rows, in the load's region when `planned`, else on the pool: its rows'
 /// bytes, the pool's asks and the wide executions it took.
@@ -168,7 +169,7 @@ test "hy4 plan: an encode that asks past the region its load holds is refused by
     var small = held;
     small.g = 64 << 10;
     try core.arenaFor(small);
-    try testing.expectError(error.WideFull, hy4_encode_plan.run(p, t, &media, 0, std.mem.sliceAsBytes(vals), g[0], g[1]));
+    try expectError(error.WideFull, hy4_encode_plan.run(p, t, &media, 0, std.mem.sliceAsBytes(vals), g[0], g[1]));
     var said: [512]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, mlx.takeError(&said) orelse "", "WideFull: a wide execution's scratch reached") != null);
     try testing.expectEqual(@as(u64, 64), core.refused_wide.?.room >> 10);

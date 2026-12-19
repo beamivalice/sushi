@@ -11,6 +11,7 @@ const gpu_factor = @import("gpu_factor.zig");
 const pair_search = @import("pair_search.zig");
 const pair_kernel = @import("pair_kernel.zig");
 const spec1_kernel = @import("spec1_kernel.zig");
+const expectError = @import("test_expect.zig").expectError;
 pub const Pool = @import("pool.zig").Pool;
 
 pub const tile_len = encode.tile_len;
@@ -4718,20 +4719,20 @@ test "metal_search: invalid rate, window or slice length is refused by name" {
     const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 22 }, spec1_w15, &tile, out[0..22], null, encode.full_pin_pass));
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 33 }, spec1_w15, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 130 }, spec1_w15, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.WindowUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = spec1_w15.table }, &tile, &out, null, encode.full_pin_pass));
-    try t.expectError(error.EmptyTensor, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, tile[0..0], out[0..0], null, encode.full_pin_pass));
-    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, tile[0..100], &out, null, encode.full_pin_pass));
-    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, &tile, out[0..16], null, encode.full_pin_pass));
+    try expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 22 }, spec1_w15, &tile, out[0..22], null, encode.full_pin_pass));
+    try expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 33 }, spec1_w15, &tile, &out, null, encode.full_pin_pass));
+    try expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 130 }, spec1_w15, &tile, &out, null, encode.full_pin_pass));
+    try expectError(error.WindowUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = spec1_w15.table }, &tile, &out, null, encode.full_pin_pass));
+    try expectError(error.EmptyTensor, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, tile[0..0], out[0..0], null, encode.full_pin_pass));
+    try expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, tile[0..100], &out, null, encode.full_pin_pass));
+    try expectError(error.ShapeMismatch, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, &tile, out[0..16], null, encode.full_pin_pass));
     for ([_]format.Decode{
         .{ .codebook = .mcg, .window = .w15 },
         .{ .codebook = .mul1, .window = .w15 },
         .{ .codebook = .std1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("std1") },
         .{ .codebook = .alpha, .window = .w15 },
     }) |retired| {
-        try t.expectError(error.CodebookUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, retired, &tile, &out, null, encode.full_pin_pass));
+        try expectError(error.CodebookUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, retired, &tile, &out, null, encode.full_pin_pass));
     }
 }
 
@@ -4855,7 +4856,7 @@ test "metal_search: every admitted rate and window matches the CPU search code f
         const dec = c.dec;
         if (!encode.searchable(dec, rate)) {
             try t.expect(dec.codebook.tabledHashMask() and c.n > 64);
-            try t.expectError(error.CodebookUnsupported, encode.Encoder.init(t.allocator, rate, dec));
+            try expectError(error.CodebookUnsupported, encode.Encoder.init(t.allocator, rate, dec));
             continue;
         }
         const gp = try t.allocator.alloc(u16, n_tiles * c.n);
@@ -5684,7 +5685,7 @@ test "metal_search: a pin pass outside the admitted set is refused by name" {
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
     for ([_]u32{ 0, 8, 24, 144 }) |a| {
-        try t.expectError(error.PinPassUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, &tile, &out, null, a));
+        try expectError(error.PinPassUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, spec1_w15, &tile, &out, null, a));
     }
 }
 
@@ -5860,7 +5861,7 @@ test "metal_search: pair_plan_override keeps PAIR1 codes byte-identical and refu
     var bad_out: [n_tiles * 64]u16 = undefined;
     for (bad_cases) |bc| {
         pair_plan_override = bc.plan;
-        try t.expectError(error.GeometryUnsupported, encodeTiles(t.allocator, .{ .n = bc.n }, pair1, &tiles, bad_out[0 .. n_tiles * bc.n], null, encode.default_pin_pass));
+        try expectError(error.GeometryUnsupported, encodeTiles(t.allocator, .{ .n = bc.n }, pair1, &tiles, bad_out[0 .. n_tiles * bc.n], null, encode.default_pin_pass));
     }
 
     // Valid alternative plans must produce byte-identical packed codes and reconstructions.
@@ -6071,11 +6072,11 @@ test "metal_search: prepareBatch cleans up without double-free on non-SPD Hessia
 
     // 1. Non-SPD failure under testing.allocator for count = 1 and count = 2 (shared h.ptr, with & without suh share).
     const bad_job = TensorJob{ .w = w, .h = h_bad, .sign_in = sign_in, .sign_out = sign_out, .out_scales = null };
-    try t.expectError(error.HessianNotPositiveDefinite, prepareBatch(t.allocator, null, &.{bad_job}, in, out, .never, .f64));
+    try expectError(error.HessianNotPositiveDefinite, prepareBatch(t.allocator, null, &.{bad_job}, in, out, .never, .f64));
     for ([_]bool{ false, true }) |share_suh| {
         share_gate_up_suh_override = share_suh;
         defer share_gate_up_suh_override = null;
-        try t.expectError(error.HessianNotPositiveDefinite, prepareBatch(t.allocator, null, &.{ bad_job, bad_job }, in, out, .never, .f64));
+        try expectError(error.HessianNotPositiveDefinite, prepareBatch(t.allocator, null, &.{ bad_job, bad_job }, in, out, .never, .f64));
     }
 
     // 2. FailingAllocator sweep for count = 1 and count = 2 (shared h.ptr, f32 & f64).
@@ -7431,7 +7432,7 @@ test "convert: Batch.run drains async feedDeferred pool on side error and matche
             }
         };
         var fail_side = FailAfterCommit{};
-        try t.expectError(error.SideJobBoom, batch.run(.{ .ctx = &fail_side, .step = FailAfterCommit.step }, null));
+        try expectError(error.SideJobBoom, batch.run(.{ .ctx = &fail_side, .step = FailAfterCommit.step }, null));
         // Pool must already be idle (no manual `pool.wait()`), safe to dispatch immediately before `states.deinit()`.
         try t.expectEqual(@as(usize, 0), pool.busy);
         var hits: [16]std.atomic.Value(u32) = undefined;
@@ -7863,9 +7864,9 @@ test "metal_search_cpu: failed overflow recovery is terminal across collect retr
         .fb_inline_cap = 1,
     };
     // A suffix with no bound pipeline must fail before touching the queue.
-    try std.testing.expectError(error.MetalCommand, search.waitEval(null, false, false));
+    try expectError(error.MetalCommand, search.waitEval(null, false, false));
     try std.testing.expect(search.fail_meta_ptr == null);
-    try std.testing.expectError(error.MetalCommand, search.collect(null, null, null));
+    try expectError(error.MetalCommand, search.collect(null, null, null));
 }
 
 test "pair_kernel: W16 BP4 and W18 wide WAVA stay active with FP16 requested" {
@@ -7896,8 +7897,8 @@ test "pair_kernel: W16 BP4 and W18 wide WAVA stay active with FP16 requested" {
 test "metal_search_cpu: lane padding cannot wrap the failure counter" {
     const max = std.math.maxInt(u32);
     try std.testing.expectEqual(max, try paddedPairRows(max, 1));
-    try std.testing.expectError(error.GeometryUnsupported, paddedPairRows(max, 4));
-    try std.testing.expectError(error.GeometryUnsupported, paddedPairRows(std.math.maxInt(usize), 1));
+    try expectError(error.GeometryUnsupported, paddedPairRows(max, 4));
+    try expectError(error.GeometryUnsupported, paddedPairRows(std.math.maxInt(usize), 1));
 }
 
 test "metal_search_cpu: nine probes preserve the ten-probe golden midpoint for every branch sequence" {
@@ -8055,7 +8056,7 @@ test "metal_search_cpu: ldlq slab leases are exclusive and reuse larger buffers"
 test "metal_search_cpu: ldlq rejects partial feedback tiles before leasing scratch" {
     const t = std.testing;
     for ([_][2]usize{ .{ 15, 16 }, .{ 16, 17 } }) |shape| {
-        try t.expectError(error.GeometryUnsupported, Ldlq.init(t.allocator, &.{}, &.{}, shape[0], shape[1]));
+        try expectError(error.GeometryUnsupported, Ldlq.init(t.allocator, &.{}, &.{}, shape[0], shape[1]));
     }
 }
 

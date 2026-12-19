@@ -21,6 +21,7 @@ const log = @import("log.zig");
 const http_conn = @import("http_conn.zig");
 const loop_download = @import("loop_download.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 const FolderId = @import("folder_identity.zig").FolderId;
 const ModelRegistry = @import("model_registry.zig").ModelRegistry;
 
@@ -964,7 +965,7 @@ test "downloads: an update is refused for a model in memory, also while it loads
         try testing.expectEqual(in_memory, id != null);
         // A copy of the id that fails is an error, never "no model here": an update must not start over it.
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-        if (in_memory) try testing.expectError(error.OutOfMemory, loadedModelAtLocked(failing.allocator(), &folder));
+        if (in_memory) try expectError(error.OutOfMemory, loadedModelAtLocked(failing.allocator(), &folder));
     }
     e.state = .unloaded;
 }
@@ -1503,7 +1504,7 @@ test "downloads: a catalog refresh that starts after the server stopped reads no
     defer arena_state.deinit();
     stop();
     defer start();
-    try testing.expectError(error.ShuttingDown, catalogRoots(arena_state.allocator(), io));
+    try expectError(error.ShuttingDown, catalogRoots(arena_state.allocator(), io));
     try testing.expect(!registryBusy());
 }
 
@@ -1683,6 +1684,6 @@ test "downloads: the boot's startup load refuses a folder a stopped pull left" {
         return error.RequestGateOpen;
     }
     // The boot's own load (`Scheduler.init` -> `claimStartupLoad`) must not skip the gate that refuses it.
-    try testing.expectError(error.PackDownloading, reg.claimStartupLoad(e, 0));
+    try expectError(error.PackDownloading, reg.claimStartupLoad(e, 0));
     try testing.expect(e.state == .unloaded);
 }

@@ -22,6 +22,7 @@ const Weights = model_weights.Weights;
 const diagEnvOn = io_util_mod.diagEnvOn;
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const attn256RandBf16Scaled = test_support.attn256RandBf16Scaled;
 const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
 const qkvIdentityArray = test_support.qkvIdentityArray;
@@ -3076,7 +3077,7 @@ test "mimoAttnArm: the verify budget follows the FP8 GEMV's direct-row arm" {
     fp8_block.gemv_direct_max_rows = design - 1;
     try testing.expectEqual(MimoAttnArm.verify_rows, try mimoAttnArm(true, true, false, design - 1));
     // A width the trunk would serve by reassociating is refused, not re-armed.
-    try testing.expectError(error.MimoVerifyRowsTooWide, mimoAttnArm(true, true, false, design));
+    try expectError(error.MimoVerifyRowsTooWide, mimoAttnArm(true, true, false, design));
 }
 
 test "mimoAttnArm: a verify wider than the decode row budget is refused, not re-armed" {
@@ -3089,8 +3090,8 @@ test "mimoAttnArm: a verify wider than the decode row budget is refused, not re-
     }
     // ...and past it there is no other correct arm.
     while (rows < 2 * MIMO_VERIFY_ROWS_MAX) : (rows += 1) {
-        try testing.expectError(error.MimoVerifyRowsTooWide, mimoAttnArm(true, true, false, rows));
-        try testing.expectError(error.MimoVerifyRowsTooWide, mimoAttnArm(true, true, true, rows));
+        try expectError(error.MimoVerifyRowsTooWide, mimoAttnArm(true, true, false, rows));
+        try expectError(error.MimoVerifyRowsTooWide, mimoAttnArm(true, true, true, rows));
     }
     // A plain forward keeps the arms it had.
     try testing.expectEqual(MimoAttnArm.decode, try mimoAttnArm(false, false, false, 1));

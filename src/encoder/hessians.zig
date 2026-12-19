@@ -9,6 +9,7 @@ const stages_mod = @import("stages.zig");
 
 const metal = metal_ctx.metal;
 const blas = @import("gptq.zig");
+const expectError = @import("test_expect.zig").expectError;
 const row_major = 101;
 const lower = 122;
 const no_trans = 111;
@@ -1421,14 +1422,14 @@ test "hessians: batchGateUp/batchDown validate bounds, skip alloc on zero-routed
     var ok_out: [2 * H * H]f32 = undefined;
     var rows_out: [2]u64 = undefined;
     var short_rows: [1]u64 = undefined;
-    try t.expectError(error.HessianBadShape, hs.batch_gate_up.?(hs.ctx, &.{0}, &short_out, short_rows[0..1]));
-    try t.expectError(error.HessianBadShape, hs.batch_gate_up.?(hs.ctx, &.{ 0, 1 }, &ok_out, short_rows[0..1]));
-    try t.expectError(error.HessianExpertOutOfRange, hs.batch_gate_up.?(hs.ctx, &.{ 0, E }, &ok_out, &rows_out));
-    try t.expectError(error.HessianBadShape, hs.batch_down.?(hs.ctx, &.{0}, &short_out, short_rows[0..1]));
-    try t.expectError(error.HessianBadShape, hs.batch_down.?(hs.ctx, &.{ 0, 1 }, &ok_out, short_rows[0..1]));
-    try t.expectError(error.HessianExpertOutOfRange, hs.batch_down.?(hs.ctx, &.{ 0, E }, &ok_out, &rows_out));
-    try t.expectError(error.HessianExpertOutOfRange, hs.gate_up(hs.ctx, E, ok_out[0 .. H * H]));
-    try t.expectError(error.HessianExpertOutOfRange, hs.down(hs.ctx, E, ok_out[0 .. I * I]));
+    try expectError(error.HessianBadShape, hs.batch_gate_up.?(hs.ctx, &.{0}, &short_out, short_rows[0..1]));
+    try expectError(error.HessianBadShape, hs.batch_gate_up.?(hs.ctx, &.{ 0, 1 }, &ok_out, short_rows[0..1]));
+    try expectError(error.HessianExpertOutOfRange, hs.batch_gate_up.?(hs.ctx, &.{ 0, E }, &ok_out, &rows_out));
+    try expectError(error.HessianBadShape, hs.batch_down.?(hs.ctx, &.{0}, &short_out, short_rows[0..1]));
+    try expectError(error.HessianBadShape, hs.batch_down.?(hs.ctx, &.{ 0, 1 }, &ok_out, short_rows[0..1]));
+    try expectError(error.HessianExpertOutOfRange, hs.batch_down.?(hs.ctx, &.{ 0, E }, &ok_out, &rows_out));
+    try expectError(error.HessianExpertOutOfRange, hs.gate_up(hs.ctx, E, ok_out[0 .. H * H]));
+    try expectError(error.HessianExpertOutOfRange, hs.down(hs.ctx, E, ok_out[0 .. I * I]));
 
     // 2. All-unrouted batchDown returns early with rows_out == 0.
     try hs.batch_down.?(hs.ctx, &.{1}, ok_out[0 .. I * I], short_rows[0..1]);
@@ -1463,9 +1464,9 @@ test "hessians: batchGateUp/batchDown validate bounds, skip alloc on zero-routed
 
     // 5. Worker error propagation: missing tensor surfaces MissingTensor verbatim, not HessianBadShape.
     rh.layer = 99;
-    try t.expectError(error.MissingTensor, hs.batch_down.?(hs.ctx, &.{ 0, 1 }, &batch_d, &rows_out));
+    try expectError(error.MissingTensor, hs.batch_down.?(hs.ctx, &.{ 0, 1 }, &batch_d, &rows_out));
     rh.allow_bf16_down = false;
-    try t.expectError(error.MissingTensor, hs.batch_down.?(hs.ctx, &.{ 0, 1 }, &batch_d, &rows_out));
+    try expectError(error.MissingTensor, hs.batch_down.?(hs.ctx, &.{ 0, 1 }, &batch_d, &rows_out));
 }
 
 test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp orders" {
@@ -1507,7 +1508,7 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
         var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
         rh.allocator = failing.allocator();
         defer rh.allocator = t.allocator;
-        try t.expectError(error.OutOfMemory, rh.loadWeights(&.{0}, &.{0}, @as([]f32, &loaded), &errors));
+        try expectError(error.OutOfMemory, rh.loadWeights(&.{0}, &.{0}, @as([]f32, &loaded), &errors));
         try t.expect(!rh.reader_slots[0].busy.load(.acquire));
     }
     try rh.loadWeights(&.{0}, &.{0}, @as([]f32, &loaded), &errors);
@@ -1523,7 +1524,7 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
     };
     const original = Blas.BLASGetThreading();
     rh.layer = 1;
-    try t.expectError(error.MissingTensor, rh.gramCpu(0, dn[0 .. I * I], true));
+    try expectError(error.MissingTensor, rh.gramCpu(0, dn[0 .. I * I], true));
     try t.expectEqual(original, Blas.BLASGetThreading());
     rh.layer = 0;
     for ([_]f32{ 0, 0.2, 0.2 }, 0..) |limit, mode| {

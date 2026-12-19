@@ -15,6 +15,7 @@ const pool_mod = @import("pool.zig");
 const gpu_factor = @import("gpu_factor.zig");
 const fisher_mod = @import("fisher.zig");
 const target_mod = @import("target.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Geometry = struct { experts: usize, hidden: usize, inter: usize };
 
@@ -2289,7 +2290,7 @@ test "convert: double_buffer pipelining matches serial across slot reuse, rate c
         var dir_err = t.tmpDir(.{});
         defer dir_err.cleanup();
         var hs_err = PipeHs{ .fail_down_expert = 4 };
-        try t.expectError(error.HessianBoom, convertQwenLayer(t.allocator, io, dir_err.dir, &src, 0, false, geom, .{
+        try expectError(error.HessianBoom, convertQwenLayer(t.allocator, io, dir_err.dir, &src, 0, false, geom, .{
             .rate = .{ .n = 40 },
             .dec = dec,
             .batch = 2,
@@ -2304,7 +2305,7 @@ test "convert: double_buffer pipelining matches serial across slot reuse, rate c
         var dir_err = t.tmpDir(.{});
         defer dir_err.cleanup();
         var hs_err = PipeHs{ .bad_gu_expert = 2 };
-        try t.expectError(error.HessianNotPositiveDefinite, convertQwenLayer(t.allocator, io, dir_err.dir, &src, 0, false, geom, .{
+        try expectError(error.HessianNotPositiveDefinite, convertQwenLayer(t.allocator, io, dir_err.dir, &src, 0, false, geom, .{
             .rate = .{ .n = 40 },
             .dec = dec,
             .batch = 2,

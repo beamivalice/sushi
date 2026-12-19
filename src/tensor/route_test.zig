@@ -13,6 +13,7 @@ const random = @import("random.zig");
 const quantized = @import("quantized.zig");
 const gather_mm = @import("gather_mm.zig");
 const attention = @import("attention.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
@@ -2239,7 +2240,7 @@ test "an array of MLX's that reaches an op of the engine's at rest is refused by
     try std.testing.expect(core.isOurs(ours));
     const calls = route.mlxCalls();
     var sum: A = .{};
-    try std.testing.expectError(error.MlxError, mlx.check(mlx.mlx_add(&sum, ours, theirs, core.stream())));
+    try expectError(error.MlxError, mlx.check(mlx.mlx_add(&sum, ours, theirs, core.stream())));
     try std.testing.expect(std.mem.indexOf(u8, mlx.takeError(&buf).?, "MlxAtRest") != null);
     try std.testing.expectEqual(calls, route.mlxCalls());
 }
@@ -6592,7 +6593,7 @@ test "engine: a Cooler model's turn puts its pool gate in force, a turn of MLX's
         const outer = route.turnToModel(true, &planned);
         defer outer.end();
         try std.testing.expectEqual(core.PoolGate.refuse, core.poolGate());
-        try std.testing.expectError(error.PoolClosed, core.fresh(.uint8, &.{64}));
+        try expectError(error.PoolClosed, core.fresh(.uint8, &.{64}));
         for ([_]struct { own: bool, slot: ?*route.BudgetSlot }{ .{ .own = true, .slot = &other }, .{ .own = false, .slot = &planned }, .{ .own = true, .slot = null } }) |t| {
             const inner = route.turnToModel(t.own, t.slot);
             defer inner.end();
@@ -8075,22 +8076,22 @@ test "matmul: matmulInto validates dst shape and aliasing, and matches matmul's 
         const a = try o.zeros(&.{ 2, 16 }, .float32);
         const b = try o.zeros(&.{ 16, 8 }, .float32);
         const buf = try o.zeros(&.{ 8, 2 }, .float32);
-        try std.testing.expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.transpose(buf, &.{ 1, 0 }))));
+        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.transpose(buf, &.{ 1, 0 }))));
         mlx.checkError() catch {};
-        try std.testing.expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{ 2, 8 }, .bfloat16))));
+        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{ 2, 8 }, .bfloat16))));
         mlx.checkError() catch {};
-        try std.testing.expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{ 8, 2 }, .float32))));
+        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{ 8, 2 }, .float32))));
         mlx.checkError() catch {};
-        try std.testing.expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{16}, .float32))));
+        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{16}, .float32))));
         mlx.checkError() catch {};
     }
 
     {
         const a = try o.zeros(&.{ 16, 16 }, .float32);
         const b = try o.zeros(&.{ 16, 16 }, .float32);
-        try std.testing.expectError(error.MlxError, mlx.check(route.matmulInto(a, b, a)));
+        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, a)));
         mlx.checkError() catch {};
-        try std.testing.expectError(error.MlxError, mlx.check(route.matmulInto(a, b, b)));
+        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, b)));
         mlx.checkError() catch {};
     }
 
@@ -8176,7 +8177,6 @@ test "engine: reduce all and strided survive tight pool budget trim and 8D shape
 
 test "engine: non-causal attention handles q_len greater than k_len and causal rejects it" {
     try mlx.requireGpu();
-    const t = std.testing;
     const vals = ramp(f32, 1 * 4 * 16 * 64, 2, -1);
     const q32 = hostArray(f32, vals[0 .. 4 * 16 * 64], &.{ 1, 4, 16, 64 }, .float32);
     defer _ = mlx.mlx_array_free(q32);
@@ -8213,7 +8213,7 @@ test "engine: non-causal attention handles q_len greater than k_len and causal r
     defer core.release(kt);
     const vt = try core.fromHost(std.mem.sliceAsBytes(vals[29 .. 29 + 4 * 8 * 64]), .float32, &.{ 1, 4, 8, 64 });
     defer core.release(vt);
-    try t.expectError(error.TensorUnsupported, attention.attention(qt, kt, vt, 0.125, true));
+    try expectError(error.TensorUnsupported, attention.attention(qt, kt, vt, 0.125, true));
 }
 
 test "engine: grouped split-k accum produces exact float32 float16 and bfloat16 outputs" {
@@ -8287,29 +8287,29 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
     const upd2 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 9, 9 }), .float32, &.{ 2, 1 });
     defer core.release(upd2);
 
-    try t.expectError(error.TensorShape, ops.take(mat, idx0, -5));
-    try t.expectError(error.TensorShape, ops.takeAlong(mat, idx2, -5));
-    try t.expectError(error.TensorShape, ops.putAlong(mat, idx2, upd2, -5));
-    try t.expectError(error.TensorShape, ops.stack(&.{ mat, mat }, -5));
-    try t.expectError(error.TensorShape, ops.concatenate(&.{ mat, mat }, -5));
-    try t.expectError(error.TensorShape, ops.repeat(mat, 2, -5));
-    try t.expectError(error.TensorShape, ops.expandDims(mat, -5));
-    try t.expectError(error.TensorShape, ops.squeeze(mat, &.{-5}));
-    try t.expectError(error.TensorShape, ops.argmax(mat, -5, false));
-    try t.expectError(error.TensorShape, ops.reduce(.sum, mat, -5, false));
-    try t.expectError(error.TensorShape, scan.cumsum(mat, -5, false, true));
-    try t.expectError(error.TensorShape, sorting.sort(mat, -5, false));
-    try t.expectError(error.TensorShape, sorting.sort(mat, -5, true));
-    try t.expectError(error.TensorShape, ops.transpose(mat, &.{ 0, 0 }));
-    try t.expectError(error.TensorShape, ops.reshape(mat, &.{ -2, 3 }));
-    try t.expectError(error.TensorShape, ops.broadcastTo(mat, &.{ -1, 3 }));
+    try expectError(error.TensorShape, ops.take(mat, idx0, -5));
+    try expectError(error.TensorShape, ops.takeAlong(mat, idx2, -5));
+    try expectError(error.TensorShape, ops.putAlong(mat, idx2, upd2, -5));
+    try expectError(error.TensorShape, ops.stack(&.{ mat, mat }, -5));
+    try expectError(error.TensorShape, ops.concatenate(&.{ mat, mat }, -5));
+    try expectError(error.TensorShape, ops.repeat(mat, 2, -5));
+    try expectError(error.TensorShape, ops.expandDims(mat, -5));
+    try expectError(error.TensorShape, ops.squeeze(mat, &.{-5}));
+    try expectError(error.TensorShape, ops.argmax(mat, -5, false));
+    try expectError(error.TensorShape, ops.reduce(.sum, mat, -5, false));
+    try expectError(error.TensorShape, scan.cumsum(mat, -5, false, true));
+    try expectError(error.TensorShape, sorting.sort(mat, -5, false));
+    try expectError(error.TensorShape, sorting.sort(mat, -5, true));
+    try expectError(error.TensorShape, ops.transpose(mat, &.{ 0, 0 }));
+    try expectError(error.TensorShape, ops.reshape(mat, &.{ -2, 3 }));
+    try expectError(error.TensorShape, ops.broadcastTo(mat, &.{ -1, 3 }));
 
     // 2. Empty axis guards in take/takeAlong/putAlong.
     const empty_ax = try core.fresh(.float32, &.{ 2, 0 });
     defer core.release(empty_ax);
-    try t.expectError(error.TensorShape, ops.take(empty_ax, idx0, 1));
-    try t.expectError(error.TensorShape, ops.takeAlong(empty_ax, idx2, 1));
-    try t.expectError(error.TensorShape, ops.putAlong(empty_ax, idx2, upd2, 1));
+    try expectError(error.TensorShape, ops.take(empty_ax, idx0, 1));
+    try expectError(error.TensorShape, ops.takeAlong(empty_ax, idx2, 1));
+    try expectError(error.TensorShape, ops.putAlong(empty_ax, idx2, upd2, 1));
 
     // 3. ops.slice with step = maxInt(c_int) must not overflow signed arithmetic.
     const sl_big = try ops.slice(mat, &.{ 0, 0 }, &.{ 2, 3 }, &.{ std.math.maxInt(c_int), std.math.maxInt(c_int) });
@@ -8320,7 +8320,7 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
     // 4. ops.reinterpret: rejects 0-D widening and copies unaligned byte offsets cleanly.
     const scalar_u8 = try core.fromHost(&[_]u8{42}, .uint8, &.{});
     defer core.release(scalar_u8);
-    try t.expectError(error.TensorShape, ops.reinterpret(scalar_u8, .float32));
+    try expectError(error.TensorShape, ops.reinterpret(scalar_u8, .float32));
 
     const u16_vals = [_]u16{ 0x1111, 0x2222, 0x3333, 0x4444 };
     const u16_t = try core.fromHost(std.mem.sliceAsBytes(&u16_vals), .uint16, &.{4});
@@ -8336,7 +8336,7 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
     const u8_arr = route.mlx_array_new_data(&[_]u8{7}, &.{}, 0, .uint8);
     defer _ = mlx.mlx_array_free(u8_arr);
     var bad_f32: f32 = 0;
-    try t.expectError(error.MlxError, mlx.check(route.item(f32, &bad_f32, u8_arr)));
+    try expectError(error.MlxError, mlx.check(route.item(f32, &bad_f32, u8_arr)));
     mlx.checkError() catch {};
 
     const empty_null = route.mlx_array_new_data(null, &[_]c_int{ 0, 4 }, 2, .float32);
@@ -8360,7 +8360,7 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
     defer core.release(conv_in);
     const conv_w0 = try core.fresh(.float32, &.{ 4, 0, 1 });
     defer core.release(conv_w0);
-    try t.expectError(error.TensorShape, stock.dilatedDepthwiseConv1d(conv_in, conv_w0, 1));
+    try expectError(error.TensorShape, stock.dilatedDepthwiseConv1d(conv_in, conv_w0, 1));
 
     const q_w = try core.fresh(.uint32, &.{ 4, 8 });
     defer core.release(q_w);
@@ -8368,7 +8368,7 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
     defer core.release(q_sc);
     const q_bi = try core.fresh(.float16, &.{ 4, 1 });
     defer core.release(q_bi);
-    try t.expectError(error.TensorUnsupported, stock.dequantize(q_w, q_sc, q_bi, 64, 7, .affine, null, .float16));
+    try expectError(error.TensorUnsupported, stock.dequantize(q_w, q_sc, q_bi, 64, 7, .affine, null, .float16));
 
     // Quantized matmul: empty batch returns empty output; mismatched scales batch dims rejected.
     const qx_empty = try core.fresh(.float16, &.{ 0, 64 });
@@ -8385,7 +8385,7 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
     defer core.release(qsc_bad);
     const qbi_bad = try core.fresh(.float16, &.{ 2, 4, 1 });
     defer core.release(qbi_bad);
-    try t.expectError(error.TensorShape, quantized.quantizedMatmul(qx_bad, qw_bad, qsc_bad, qbi_bad, .affine, 64, 4));
+    try expectError(error.TensorShape, quantized.quantizedMatmul(qx_bad, qw_bad, qsc_bad, qbi_bad, .affine, 64, 4));
 
     // gatherQmm with 0 experts returns TensorShape instead of dividing by 0.
     const gw0 = try core.fresh(.uint32, &.{ 0, 4, 8 });
@@ -8396,7 +8396,7 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
     defer core.release(gbi0);
     const gx1 = try core.fresh(.float16, &.{ 1, 1, 64 });
     defer core.release(gx1);
-    try t.expectError(error.TensorShape, quantized.gatherQmm(gx1, gw0, gsc0, gbi0, null, idx0, .affine, 64, 4, false));
+    try expectError(error.TensorShape, quantized.gatherQmm(gx1, gw0, gsc0, gbi0, null, idx0, .affine, 64, 4, false));
 
     // gatherMm with non-empty operands and empty index tensor returns empty output cleanly.
     const gma = try core.fresh(.float32, &.{ 1, 1, 4 });
@@ -8423,7 +8423,6 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
 
 test "engine layer_norm and rms_norm allow omitted params and reject explicit rank-0 weight or bias matching MLX" {
     try mlx.requireGpu();
-    const t = std.testing;
 
     const x = hostArray(f32, &.{ 1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -3.0 }, &.{ 2, 4 }, .float32);
     defer _ = mlx.mlx_array_free(x);
@@ -8508,13 +8507,13 @@ test "engine layer_norm and rms_norm allow omitted params and reject explicit ra
     defer core.release(ts0);
     const tw2 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 1, 1, 1 }), .float32, &.{ 1, 4 });
     defer core.release(tw2);
-    try t.expectError(error.TensorShape, route.test_hooks.layerNorm(tx, ts0, tw1, 1e-5));
-    try t.expectError(error.TensorShape, route.test_hooks.layerNorm(tx, tw1, ts0, 1e-5));
-    try t.expectError(error.TensorShape, route.test_hooks.layerNorm(tx, null, ts0, 1e-5));
-    try t.expectError(error.TensorShape, route.test_hooks.layerNorm(tx, tw2, tw1, 1e-5));
-    try t.expectError(error.TensorShape, route.test_hooks.layerNorm(tx, null, tw2, 1e-5));
-    try t.expectError(error.TensorShape, route.test_hooks.rmsNorm(tx, ts0, 1e-5));
-    try t.expectError(error.TensorShape, route.test_hooks.rmsNorm(tx, tw2, 1e-5));
+    try expectError(error.TensorShape, route.test_hooks.layerNorm(tx, ts0, tw1, 1e-5));
+    try expectError(error.TensorShape, route.test_hooks.layerNorm(tx, tw1, ts0, 1e-5));
+    try expectError(error.TensorShape, route.test_hooks.layerNorm(tx, null, ts0, 1e-5));
+    try expectError(error.TensorShape, route.test_hooks.layerNorm(tx, tw2, tw1, 1e-5));
+    try expectError(error.TensorShape, route.test_hooks.layerNorm(tx, null, tw2, 1e-5));
+    try expectError(error.TensorShape, route.test_hooks.rmsNorm(tx, ts0, 1e-5));
+    try expectError(error.TensorShape, route.test_hooks.rmsNorm(tx, tw2, 1e-5));
 }
 
 test "sparse top-k takes the lower index on -0.0/+0.0 and NaN ties" {
@@ -9084,7 +9083,7 @@ test "engine: writeSlice updates engine freshArray in place (slice_update) and r
     try t.expectEqualSlices(f32, &[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }, got);
 
     // Non-engine MLX buffer must be refused by name.
-    try t.expectError(error.TensorUnsupported, route.writeSlice(&foreign, first, &.{ 0, 0 }, &.{ 2, 2 }));
+    try expectError(error.TensorUnsupported, route.writeSlice(&foreign, first, &.{ 0, 0 }, &.{ 2, 2 }));
 }
 
 test "concatenate: adjacent contiguous slices coalesce zero-copy and non-adjacent cases fall back cleanly" {
@@ -9174,7 +9173,7 @@ test "concatenate: adjacent contiguous slices coalesce zero-copy and non-adjacen
     defer core.release(one);
     const big_bc = try ops.broadcastTo(one, &.{ 1 << 22, 1 << 22, 1 << 22, 1 });
     defer core.release(big_bc);
-    try t.expectError(error.TensorShape, ops.concatenate(&.{ big_bc, big_bc }, 3));
+    try expectError(error.TensorShape, ops.concatenate(&.{ big_bc, big_bc }, 3));
 
     // 6. 1-D (axis=0), 4-D (axis=last with unit outer dims), empty part, and mixed dtype promotion.
     const v1d = try core.fromHost(std.mem.sliceAsBytes(host_in[0..8]), .bfloat16, &.{8});

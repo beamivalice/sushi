@@ -15,6 +15,7 @@ const sushi_exl3 = @import("sushi_exl3");
 const cache_mod = @import("cache.zig");
 const metrics = @import("metrics.zig");
 const store_mod = @import("store.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const GroupCache = cache_mod.GroupCache;
 const ExpertStore = store_mod.ExpertStore;
@@ -828,7 +829,7 @@ test "expert stream rate-grouped pools stay within the layer's bill and pin a gr
 
     try layer.sizePools(minimum);
     try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, layer.slots[0..3]);
-    try t.expectError(error.ExpertCacheTooSmall, layer.sizePools(minimum - 1));
+    try expectError(error.ExpertCacheTooSmall, layer.sizePools(minimum - 1));
 }
 
 test "expert stream rate-grouped pools and the union hold the kept experts of each group only" {
@@ -928,7 +929,7 @@ test "a failed spec map refresh leaves no GPU map until a rebuild matches the ca
     defer second.deinit(t.allocator);
     markResolvedReady(&layer.cache, &second);
     spec_alloc_fail_for_test = true;
-    try t.expectError(error.ExpertSpecMapAlloc, layer.refreshSpec(t.allocator, s, 0));
+    try expectError(error.ExpertSpecMapAlloc, layer.refreshSpec(t.allocator, s, 0));
     try t.expect(layer.spec_slots.ctx == null);
     try layer.refreshSpec(t.allocator, s, 0);
     const gpu = mlx.mlx_array_data_int32(layer.spec_slots).?;
@@ -1160,9 +1161,9 @@ test "SlabOperand.createShapedWithSlab handles 2^64 - 4096 witness without inter
     // on 16 KiB pages it returns error.Overflow. Neither panics or wraps.
     const res = SlabOperand.createShapedWithSlab(t.allocator, 30720, &.{ 13421773, 22369621 }, .bfloat16, 2, s, &backing);
     if (io_mod.pageSize() == 4096) {
-        try t.expectError(error.InvalidExpertGeometry, res);
+        try expectError(error.InvalidExpertGeometry, res);
     } else {
-        try t.expectError(error.Overflow, res);
+        try expectError(error.Overflow, res);
     }
 }
 

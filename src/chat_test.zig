@@ -12,6 +12,7 @@ const think_tags = @import("think_tags.zig");
 const arch_fx = @import("arch_fixtures_test.zig");
 const test_json = @import("chat_json_test.zig");
 const chat = @import("chat.zig");
+const expectError = @import("test_expect.zig").expectError;
 const hooks = chat.test_hooks;
 
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -649,7 +650,7 @@ test "callDialect: a config a load compiled answers from the compile, with no re
         defer config.dropCompiled();
         // A config no load compiled renders the probe for each ask.
         try testing.expectEqual(c.dialect, try callDialect(allocator, &config));
-        try testing.expectError(error.OutOfMemory, callDialect(testing.failing_allocator, &config));
+        try expectError(error.OutOfMemory, callDialect(testing.failing_allocator, &config));
         try config.compile();
         try testing.expectEqual(c.dialect, try callDialect(testing.failing_allocator, &config));
     }
@@ -1727,7 +1728,7 @@ test "a template that raises or is missing is refused unless the model ends turn
         for ([_]?[]const u8{ null, "<|endoftext|>", "<｜end▁of▁sentence｜>" }) |eos| {
             var config = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = eos, .add_bos_token = false, .allocator = testing.allocator };
             const before = chat.template_fallbacks.load(.monotonic);
-            try testing.expectError(error.ChatTemplateUnusable, renderChatTemplate(testing.allocator, &user, &config, null, null, true, null, false));
+            try expectError(error.ChatTemplateUnusable, renderChatTemplate(testing.allocator, &user, &config, null, null, true, null, false));
             try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
         }
         var chatml = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = testing.allocator };
@@ -2246,7 +2247,7 @@ test "loadChatConfig: a template that does not compile fails the load" {
     defer testing.allocator.free(root);
     // A ChatML model too: its ChatML fallback covers a template that raises, never one that cannot be read.
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\": \"{% for m in %}\", \"eos_token\": \"<|im_end|>\"}" });
-    try testing.expectError(error.ChatTemplateInvalid, loadChatConfig(io, testing.allocator, root, null));
+    try expectError(error.ChatTemplateInvalid, loadChatConfig(io, testing.allocator, root, null));
 }
 
 test "loadChatConfig: a loaded template is compiled once, and every render of it reads the compiled tree" {
@@ -2286,8 +2287,8 @@ test "loadChatConfig: a tokenizer_config.json of valid JSON but not an object fa
     defer testing.allocator.free(root);
     for ([_][]const u8{ "[]", "7", "\"t\"", "null" }) |body| {
         try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = body });
-        try testing.expectError(error.InvalidTokenizerConfig, loadChatConfig(io, testing.allocator, root, null));
-        try testing.expectError(error.InvalidTokenizerConfig, peekChatConfig(io, testing.allocator, root, null));
+        try expectError(error.InvalidTokenizerConfig, loadChatConfig(io, testing.allocator, root, null));
+        try expectError(error.InvalidTokenizerConfig, peekChatConfig(io, testing.allocator, root, null));
     }
 }
 
@@ -2363,8 +2364,8 @@ test "loadChatConfig: a key of tokenizer_config.json in a shape the load cannot 
         "{\"eos_token\": {\"content\": 5}}", "{\"eos_token\": {\"__type\": \"AddedToken\"}}", "{\"add_bos_token\": \"yes\"}",
     }) |body| {
         try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = body });
-        try testing.expectError(error.InvalidTokenizerConfig, loadChatConfig(io, testing.allocator, root, null));
-        try testing.expectError(error.InvalidTokenizerConfig, peekChatConfig(io, testing.allocator, root, null));
+        try expectError(error.InvalidTokenizerConfig, loadChatConfig(io, testing.allocator, root, null));
+        try expectError(error.InvalidTokenizerConfig, peekChatConfig(io, testing.allocator, root, null));
     }
 }
 
@@ -2657,14 +2658,14 @@ test "settings: reading a stub's chat template logs nothing" {
 test "chat: a template built by hand and never compiled has no facts to give, rather than empty ones" {
     const a = testing.allocator;
     var cc = ChatConfig{ .chat_template = "{% if enable_thinking %}<think>{% endif %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
-    try testing.expectError(error.TemplateNotCompiled, cc.compiledFacts());
+    try expectError(error.TemplateNotCompiled, cc.compiledFacts());
     try cc.compile();
     defer cc.dropCompiled();
     try testing.expect(asks.enableThinking(try cc.compiledFacts()));
     // A template swapped in after the compile: the tree is another text's, so it answers nothing and renders nothing.
     const swapped_from = cc.chat_template;
     cc.chat_template = "[{{ messages[0].content }}]";
-    try testing.expectError(error.TemplateNotCompiled, cc.compiledFacts());
+    try expectError(error.TemplateNotCompiled, cc.compiledFacts());
     const msgs = [_]Message{.{ .role = "user", .content = "q" }};
     const out = try renderChatTemplate(a, &msgs, &cc, null, null, true, null, false);
     defer a.free(out);
@@ -3438,7 +3439,7 @@ test "a message role outside system, user, assistant and tool is refused by name
             const msgs = [_]Message{ .{ .role = "user", .content = "hi" }, .{ .role = role, .content = "x" }, .{ .role = "user", .content = "go" } };
             const got = renderChatTemplate(testing.allocator, &msgs, &config, null, null, true, null, false);
             if (got) |r| testing.allocator.free(r) else |_| {}
-            try testing.expectError(error.ChatRoleUnknown, got);
+            try expectError(error.ChatRoleUnknown, got);
             try testing.expect(std.mem.startsWith(u8, roleRefusal(), role[0..@min(role.len, 32)]));
             try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
         }
@@ -3472,7 +3473,7 @@ test "the reminder turn renders on the arch that declares it and no other" {
     };
     try qwen.compile();
     defer qwen.dropCompiled();
-    try testing.expectError(error.ChatRoleUnknown, renderChatTemplate(testing.allocator, &msgs, &qwen, null, null, false, null, false));
+    try expectError(error.ChatRoleUnknown, renderChatTemplate(testing.allocator, &msgs, &qwen, null, null, false, null, false));
     try testing.expectEqualStrings("latest_reminder", roleRefusal());
 }
 
@@ -3504,7 +3505,7 @@ test "a quick instruction renders on the arch that declares it and is refused by
     try qwen.compile();
     defer qwen.dropCompiled();
     // A field the client asked for and no template renders is a 400 naming it, never a reply that quietly ignored it.
-    try testing.expectError(error.ChatTaskUnsupported, renderChatTemplate(testing.allocator, &msgs, &qwen, null, null, false, null, false));
+    try expectError(error.ChatTaskUnsupported, renderChatTemplate(testing.allocator, &msgs, &qwen, null, null, false, null, false));
     try testing.expect(std.mem.indexOf(u8, taskRefusal(), "query") != null);
 }
 
@@ -3523,7 +3524,7 @@ test "a task on a tool result is refused, not dropped: the encoder reads no task
         .{ .role = "user", .content = "hi" },
         .{ .role = "tool", .content = "r", .tool_call_id = "c1", .task = "query" },
     };
-    try testing.expectError(error.ChatTaskUnsupported, renderChatTemplate(testing.allocator, &msgs, &dsv, null, null, false, "low", false));
+    try expectError(error.ChatTaskUnsupported, renderChatTemplate(testing.allocator, &msgs, &dsv, null, null, false, "low", false));
     try testing.expect(std.mem.indexOf(u8, taskRefusal(), "tool") != null);
 }
 

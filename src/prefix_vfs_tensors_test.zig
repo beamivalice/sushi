@@ -9,6 +9,7 @@ const kv_disk_cache = @import("kv_disk_cache.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const testing = std.testing;
 const ta = testing.allocator;
@@ -578,16 +579,16 @@ test "tensor files on the vfs: a refused input stages nothing" {
     const wide = [_]vt.Tensor{.{ .key = "a", .arr = f64_arr }};
 
     const phys = vfs.physicalBytes();
-    try testing.expectError(error.DiskCacheBadDtype, vt.saveTensors(vfs, "w", &wide, &.{}, &.{}, .kv, s));
-    try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "x", &good, &.{}, &.{.{ .axis = 2 }}, .kv, s));
-    try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "y", &good, &.{}, &.{.{ .axis = 0, .per_row = 0 }}, .kv, s));
-    try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "z", &good, &.{}, &.{ null, null }, .kv, s));
-    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "m", &good, &.{.{ .key = "k", .value = "a\"b" }}, &.{}, .kv, s));
-    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dm", &good, &.{ .{ .key = "k", .value = "1" }, .{ .key = "k", .value = "2" } }, &.{}, .kv, s));
-    try testing.expectError(error.DiskCacheBadTensorName, vt.saveTensors(vfs, "bk", &.{.{ .key = "w\xff", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
-    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "rk", &.{.{ .key = "__metadata__", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
-    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dk", &.{ .{ .key = "k", .arr = good[0].arr }, .{ .key = "k", .arr = good[0].arr } }, &.{}, &.{}, .kv, s));
-    try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "ov", &good, &.{}, &.{.{ .axis = 0, .pos0 = std.math.maxInt(u64) }}, .kv, s));
+    try expectError(error.DiskCacheBadDtype, vt.saveTensors(vfs, "w", &wide, &.{}, &.{}, .kv, s));
+    try expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "x", &good, &.{}, &.{.{ .axis = 2 }}, .kv, s));
+    try expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "y", &good, &.{}, &.{.{ .axis = 0, .per_row = 0 }}, .kv, s));
+    try expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "z", &good, &.{}, &.{ null, null }, .kv, s));
+    try expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "m", &good, &.{.{ .key = "k", .value = "a\"b" }}, &.{}, .kv, s));
+    try expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dm", &good, &.{ .{ .key = "k", .value = "1" }, .{ .key = "k", .value = "2" } }, &.{}, .kv, s));
+    try expectError(error.DiskCacheBadTensorName, vt.saveTensors(vfs, "bk", &.{.{ .key = "w\xff", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
+    try expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "rk", &.{.{ .key = "__metadata__", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
+    try expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dk", &.{ .{ .key = "k", .arr = good[0].arr }, .{ .key = "k", .arr = good[0].arr } }, &.{}, &.{}, .kv, s));
+    try expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "ov", &good, &.{}, &.{.{ .axis = 0, .pos0 = std.math.maxInt(u64) }}, .kv, s));
     for ([_][]const u8{ "w", "x", "y", "z", "m", "dm", "bk", "rk", "dk", "ov" }) |p| try testing.expect(vfs.stat(p) == null);
     try testing.expectEqual(phys, vfs.physicalBytes());
 }
@@ -612,8 +613,8 @@ test "tensor files on the vfs: a row-tagged block on a zero-trailing-dim tensor 
     const t = try vfs.hold("bad_row", .replace, .{ .kind = .kv, .segments = segs });
     _ = try vfs.publish(t);
 
-    try testing.expectError(error.MlxError, loadMlx(vfs, "bad_row"));
-    try testing.expectError(error.VfsCorrupt, vt.regenerate(vfs, ta, "bad_row"));
+    try expectError(error.MlxError, loadMlx(vfs, "bad_row"));
+    try expectError(error.VfsCorrupt, vt.regenerate(vfs, ta, "bad_row"));
     var arena = std.heap.ArenaAllocator.init(ta);
     defer arena.deinit();
     const EmptySink = struct {
@@ -622,7 +623,7 @@ test "tensor files on the vfs: a row-tagged block on a zero-trailing-dim tensor 
         }
     };
     var dummy: u8 = 0;
-    try testing.expectError(error.MlxError, vt.readInto(vfs, "bad_row", arena.allocator(), .{ .ctx = &dummy, .dest = EmptySink.dest }));
+    try expectError(error.MlxError, vt.readInto(vfs, "bad_row", arena.allocator(), .{ .ctx = &dummy, .dest = EmptySink.dest }));
 }
 
 test "tensor files on the vfs: a flipped pack byte refuses that file with the tier's MLX error and no other" {
@@ -656,11 +657,11 @@ test "tensor files on the vfs: a flipped pack byte refuses that file with the ti
     }
     var vfs = try Vfs.open(ta, tio, vroot, .{});
     defer vfs.close();
-    try testing.expectError(error.MlxError, loadMlx(vfs, "a"));
-    try testing.expectError(error.MlxError, loadMlx(vfs, "a"));
+    try expectError(error.MlxError, loadMlx(vfs, "a"));
+    try expectError(error.MlxError, loadMlx(vfs, "a"));
     var ok = try loadMlx(vfs, "b");
     defer ok.deinit();
-    try testing.expectError(error.FileNotFound, loadMlx(vfs, "missing"));
+    try expectError(error.FileNotFound, loadMlx(vfs, "missing"));
 }
 
 test "tensor files on the vfs: a staged file lands from another thread after its arrays are gone" {
@@ -906,7 +907,7 @@ test "tensor files on the vfs: a flipped byte in any block of a file, header, fi
         const pl = pf.placed[i];
         vfs.unpinFile(ta, pf, &.{});
         try vfs.testFlipPlacedByte(pl);
-        try testing.expectError(error.MlxError, loadMlx(vfs, "a"));
+        try expectError(error.MlxError, loadMlx(vfs, "a"));
         try vfs.testFlipPlacedByte(pl);
     }
 
@@ -1099,7 +1100,7 @@ test "tensor files on the vfs: a planned read of two files takes its blocks a bo
     _ = try r.add("rows", arena.allocator(), got.sink());
     try testing.expect(try r.step(group_bytes));
     try testing.expect(try r.step(group_bytes));
-    try testing.expectError(error.MlxError, r.step(group_bytes));
+    try expectError(error.MlxError, r.step(group_bytes));
 }
 
 test "prefix_vfs_tensors: Parts.initFromBytes round-trips valid safetensors and rejects malformed headers/offsets" {
@@ -1142,14 +1143,14 @@ test "prefix_vfs_tensors: Parts.initFromBytes round-trips valid safetensors and 
     try testing.expectEqualSlices(u8, image, regen);
 
     // Malformed images must return SafetensorsCorrupt without panicking.
-    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, "short"));
+    try expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, "short"));
     var huge_hdr: [16]u8 = @splat(0);
     std.mem.writeInt(u64, huge_hdr[0..8], st.MAX_HEADER_BYTES + 1, .little);
-    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &huge_hdr));
-    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, image[0 .. image.len - 4]));
+    try expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &huge_hdr));
+    try expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, image[0 .. image.len - 4]));
     var past_end: [16]u8 = @splat(0);
     std.mem.writeInt(u64, past_end[0..8], 100, .little);
-    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &past_end));
+    try expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &past_end));
 }
 
 test "Vfs.readRun: splits >1024 iovecs, skips middle zero-length slices, rejects off_t overflow and truncated-pack EOF" {
@@ -1196,7 +1197,7 @@ test "Vfs.readRun: splits >1024 iovecs, skips middle zero-length slices, rejects
         var ov_buf: [8]u8 = undefined;
         const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
         const reads_ov = vfs.pinned_reads.load(.monotonic);
-        try testing.expectError(error.VfsCorrupt, vfs.readRun(pl.pack, max_off - 4, &.{ov_buf[0..8]}));
+        try expectError(error.VfsCorrupt, vfs.readRun(pl.pack, max_off - 4, &.{ov_buf[0..8]}));
         try testing.expectEqual(reads_ov, vfs.pinned_reads.load(.monotonic));
     }
 
@@ -1212,7 +1213,7 @@ test "Vfs.readRun: splits >1024 iovecs, skips middle zero-length slices, rejects
     defer vfs.close();
     const trunc_out = try ta.alloc(u8, payload_len);
     defer ta.free(trunc_out);
-    try testing.expectError(error.VfsCorrupt, vfs.readRun(pl.pack, pl.off, &.{trunc_out}));
+    try expectError(error.VfsCorrupt, vfs.readRun(pl.pack, pl.off, &.{trunc_out}));
 }
 
 test "tensor files on the vfs: Reader handles deduped shared extents into two distinct destinations and cleans up atomically on add failure" {
@@ -1273,7 +1274,7 @@ test "tensor files on the vfs: Reader handles deduped shared extents into two di
         }
     };
     var failing: FailOnSecond = .{};
-    try testing.expectError(error.InjectedSinkFailure, r.add("two", arena.allocator(), .{ .ctx = &failing, .dest = FailOnSecond.dest }));
+    try expectError(error.InjectedSinkFailure, r.add("two", arena.allocator(), .{ .ctx = &failing, .dest = FailOnSecond.dest }));
     try testing.expectEqual(@as(usize, 2), r.sources.items.len);
     try testing.expectEqual(items_before_fail, r.items.items.len);
     try testing.expectEqual(left_before_fail, r.left);

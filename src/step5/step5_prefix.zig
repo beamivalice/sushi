@@ -21,6 +21,7 @@ const live_points = @import("../live_points.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
 const kv_quant = @import("../kv_quant.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// A point rides `per_layer = 5` snapshot entries per layer, each up to two arrays from `step5_model.point_fields`:
 ///   0: (k, v)               — grows at 1 row/tok on full/DSA layers; fixed ring on sliding layers
@@ -515,6 +516,6 @@ test "R3S-09: step5_prefix.pack frees layers and point arrays when m.placeholder
     var z = [_]u8{42};
     points[0][0] = try api.newData(&z, &.{1}, .uint8);
 
-    try std.testing.expectError(error.Step5CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
+    try expectError(error.Step5CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
     try std.testing.expect(points[0][0] == null);
 }

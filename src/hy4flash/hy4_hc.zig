@@ -12,6 +12,7 @@ const hck = @import("../hc_kernels.zig");
 const kcfg = @import("hy4_kcfg.zig");
 const exl3 = @import("sushi_exl3");
 const log = @import("../log.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 // The row, its thread and the threadgroup arrays, declared at the body's scope for every form.
@@ -1616,7 +1617,7 @@ test "hy4 hc: a GPU that refuses one form's wide pipeline: a dry recording with 
             defer x.deinit();
             var od: Ops = .{ .s = es };
             defer od.deinit();
-            try testing.expectError(error.Hy4HcWideUnprobed, x.run(c, &od, form, true));
+            try expectError(error.Hy4HcWideUnprobed, x.run(c, &od, form, true));
         }
         // The census notes each form's pipeline once; the probe latches each grant, the capped form's off.
         var cs: Census = .{};
@@ -1670,8 +1671,8 @@ test "hy4 hc: a census refuses by name an input it cannot note (more inputs than
     defer cs.deinit();
     const pipe: Pipe = .{ .form = .plain, .wide = true, .hc = 4, .d = 1, .tg = 1, .eps = 0, .osplit = 0, .dts = @splat(0xff) };
     var many: [max_ins + 1]Arr = @splat(flat);
-    try testing.expectError(error.Hy4HcCensusInputs, cs.note(pipe, &many));
-    try testing.expectError(error.Hy4HcCensusInputs, cs.note(pipe, &.{ flat, deep }));
+    try expectError(error.Hy4HcCensusInputs, cs.note(pipe, &many));
+    try expectError(error.Hy4HcCensusInputs, cs.note(pipe, &.{ flat, deep }));
     try testing.expectEqual(@as(usize, 0), cs.noted.items.len);
 }
 

@@ -2,6 +2,7 @@
 const std = @import("std");
 const mcp_http = @import("http_client.zig");
 const sut = @import("board.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Board = sut.Board;
 const MAX_AGENT_NAME_BYTES = sut.MAX_AGENT_NAME_BYTES;
 const MAX_MESSAGES = sut.MAX_MESSAGES;
@@ -261,18 +262,18 @@ test "mcp_board: post rejects invalid senders, empty text, and oversized text" {
     var board = Board.init(a, testing.io);
     defer board.deinit();
 
-    try testing.expectError(error.InvalidAgentName, board.post("all", "hi"));
-    try testing.expectError(error.InvalidAgentName, board.post("only-actives", "hi"));
-    try testing.expectError(error.InvalidAgentName, board.post("only-idlers", "hi"));
-    try testing.expectError(error.InvalidAgentName, board.post("Alice", "hi"));
-    try testing.expectError(error.EmptyMessage, board.post("alice", ""));
+    try expectError(error.InvalidAgentName, board.post("all", "hi"));
+    try expectError(error.InvalidAgentName, board.post("only-actives", "hi"));
+    try expectError(error.InvalidAgentName, board.post("only-idlers", "hi"));
+    try expectError(error.InvalidAgentName, board.post("Alice", "hi"));
+    try expectError(error.EmptyMessage, board.post("alice", ""));
 
     const big = try a.alloc(u8, MAX_TEXT_BYTES + 1);
     defer a.free(big);
     @memset(big, 'x');
-    try testing.expectError(error.MessageTooLarge, board.post("alice", big));
+    try expectError(error.MessageTooLarge, board.post("alice", big));
 
-    try testing.expectError(error.InvalidAgentName, board.waitJson(a, 0, "ALL", 10, 0, null));
+    try expectError(error.InvalidAgentName, board.waitJson(a, 0, "ALL", 10, 0, null));
 }
 
 test "mcp_board: waitJson wakes on a matching mention and returns both messages after since" {
@@ -473,7 +474,7 @@ test "mcp_board: CancelSlot.cancel and shutdown wake a blocked waitJson promptly
     }
 
     // Post after shutdown returns `error.ShuttingDown`.
-    try testing.expectError(error.ShuttingDown, board.post("alice", "after shutdown"));
+    try expectError(error.ShuttingDown, board.post("alice", "after shutdown"));
 }
 
 test "mcp_board: clear resets head to 0, wakes blocked waitJson immediately, and unreadInfo excludes self" {

@@ -28,6 +28,7 @@ const model_registry_mod = @import("model_registry.zig");
 const chat_mod = @import("chat.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Unified per-request job descriptor shared across all 5 HTTP generative surfaces
 /// (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1beta/models`, `/v1/completions`),
@@ -1368,7 +1369,7 @@ test "H1-01: mid-stream and tail emitEvents write failures classify as client_di
         var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = FailingSink{ .fail_on_call = 1, .fail_err = error.OutOfMemory };
-        try testing.expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 103, .tok = &tok, .sch = &sch }, &sink));
+        try expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 103, .tok = &tok, .sch = &sch }, &sink));
         try testing.expect(!sub.slot.cancelled.load(.acquire));
     }
 }
@@ -1543,7 +1544,7 @@ test "StreamPump.run propagates OutOfMemory from onTokenProgress while classifyi
         var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = ProgressFailSink{ .fail_err = error.OutOfMemory };
-        try testing.expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 301, .tok = &tok, .sch = &sch }, &sink));
+        try expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 301, .tok = &tok, .sch = &sch }, &sink));
         try testing.expect(!sub.slot.cancelled.load(.acquire));
     }
 

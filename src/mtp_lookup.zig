@@ -4,6 +4,7 @@
 //! that beats the MTP chain. Only committed tokens are indexed.
 
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const NGRAM: usize = 4;
 /// Shorter context matches land too few drafts to pay for their verify.
@@ -1073,8 +1074,8 @@ test "table: home buckets cover both even and odd slots" {
 test "table: capacity requests that overflow usize report OutOfMemory" {
     var t: Table = .{};
     defer t.deinit(testing.allocator);
-    try testing.expectError(error.OutOfMemory, t.ensureTotalCapacity(testing.allocator, std.math.maxInt(usize)));
-    try testing.expectError(error.OutOfMemory, t.ensureUnusedCapacity(testing.allocator, std.math.maxInt(usize)));
+    try expectError(error.OutOfMemory, t.ensureTotalCapacity(testing.allocator, std.math.maxInt(usize)));
+    try expectError(error.OutOfMemory, t.ensureUnusedCapacity(testing.allocator, std.math.maxInt(usize)));
 }
 
 /// One token per byte: shadow views read as the text they render.

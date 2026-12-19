@@ -1,5 +1,6 @@
 //! Resident calibration. Binary streams share the token offset committed in calib_meta.json.
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -497,14 +498,14 @@ pub fn testCaptureLayout() !void {
     try std.testing.expectEqual(2, result.value.tokens);
     try std.testing.expectEqualSlices(f64, &.{ 0.5, 0, 12.5 }, &result.value.layers.@"0");
     try std.testing.expectEqual(result.value.layers.@"0", result.value.mtp_0);
-    try std.testing.expectError(error.CaptureMismatch, Capture.open(a, io, tmp.dir, shape, "model", "other"));
+    try expectError(error.CaptureMismatch, Capture.open(a, io, tmp.dir, shape, "model", "other"));
 }
 
 pub fn testCaptureOptions() !void {
     const opts = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--layer-major", "--tokens", "2", "--max-windows", "3", "--no-template" });
     try std.testing.expectEqual(3, opts.limit);
     var out: kld.Out = .{ .silent = true };
-    try std.testing.expectError(error.InvalidCalibrationOptions, run(std.testing.allocator, std.testing.io, opts, &out));
+    try expectError(error.InvalidCalibrationOptions, run(std.testing.allocator, std.testing.io, opts, &out));
 }
 
 pub fn testDisabledRows() !void {
@@ -520,8 +521,8 @@ pub fn testDisabledRows() !void {
         try s.commit(1, 1);
         try s.finish();
     }
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "head-in.bf16", .{}));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "mtp-in-00.bf16", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "head-in.bf16", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "mtp-in-00.bf16", .{}));
     const json = try tmp.dir.readFileAlloc(io, "fisher-experts.json", a, .limited(1024));
     defer a.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
@@ -529,7 +530,7 @@ pub fn testDisabledRows() !void {
     if (parsed.value != .object) return error.InvalidFisherJson;
     try std.testing.expect(parsed.value.object.get("mtp_0") == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "weights-00.f32", .data = "" });
-    try std.testing.expectError(error.ShortCapture, Capture.open(a, io, tmp.dir, shape, "m", "key"));
+    try expectError(error.ShortCapture, Capture.open(a, io, tmp.dir, shape, "m", "key"));
 }
 
 pub fn testPromptWindows() !void {

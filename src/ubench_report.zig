@@ -4,6 +4,7 @@
 //! never carries a `test` block ([process-ubench](../docs/process-ubench.md)).
 const std = @import("std");
 const fx = @import("ubench_report_fixtures_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Scope = enum { qwen4, mimo2, glm5, dsv41, hy4, step5, enc, shared };
 pub const Kind = enum { kernel, pack };
@@ -718,7 +719,7 @@ test "ubench cli: every flag parses, and a bad one is refused with its reason" {
         &.{ "compare", "a.json" },
         &.{ "list", "a", "b" },
     };
-    for (refused) |argv| try testing.expectError(error.BadArgs, parseOne(a, argv));
+    for (refused) |argv| try expectError(error.BadArgs, parseOne(a, argv));
 }
 
 test "ubench select: names, scopes, axes, arms and opts are checked before anything runs" {
@@ -752,7 +753,7 @@ test "ubench select: names, scopes, axes, arms and opts are checked before anyth
         .{ .target = "dsv41.experts", .rungs = &.{.{ .name = "mode", .values = &.{"sideways"} }} },
         .{ .target = "dsv41.experts", .opts = &.{.{ .key = "graph", .value = "p" }} },
     };
-    for (refused) |ra| try testing.expectError(error.BadArgs, select(a, &fake_registry, ra, &msg));
+    for (refused) |ra| try expectError(error.BadArgs, select(a, &fake_registry, ra, &msg));
 }
 
 test "ubench stats: median, min and max, and the arm order of each round" {
@@ -799,8 +800,8 @@ test "ubench json: a cell with no values or more than max_rounds is refused" {
     const empty_ns = try boundsJson(a, 1, "");
     const too_many_rounds = try boundsJson(a, max_rounds + 1, "1");
     // Exercise error paths directly with `testing.allocator` so any parsed-JSON leak fails the test.
-    try testing.expectError(error.InvalidResult, fromJson(testing.allocator, empty_ns));
-    try testing.expectError(error.InvalidResult, fromJson(testing.allocator, too_many_rounds));
+    try expectError(error.InvalidResult, fromJson(testing.allocator, empty_ns));
+    try expectError(error.InvalidResult, fromJson(testing.allocator, too_many_rounds));
 
     var ns: std.ArrayList(u8) = .empty;
     for (0..max_rounds) |i| {
@@ -811,7 +812,7 @@ test "ubench json: a cell with no values or more than max_rounds is refused" {
     try testing.expectEqual(@as(usize, max_rounds), ok.rows[0].cells[0].ns.len);
     try testing.expectEqual(@as(f64, 1), stats(ok.rows[0].cells[0].ns).median);
     try ns.appendSlice(a, ",1");
-    try testing.expectError(error.InvalidResult, fromJson(testing.allocator, try boundsJson(a, 1, ns.items)));
+    try expectError(error.InvalidResult, fromJson(testing.allocator, try boundsJson(a, 1, ns.items)));
 }
 
 test "ubench armOrder: 2-arm microbenches alternate across rounds" {
@@ -862,7 +863,7 @@ test "ubench run: every arm is warmed once, then sampled in the rotated order ea
     try testing.expectEqualSlices(usize, &.{ 0, 1, 0, 1, 1, 0, 0, 1 }, seen.items);
     try testing.expectEqual(@as(f64, 2000), run.lastMedianNs("b"));
     cancel.store(true, .release);
-    try testing.expectError(error.Interrupted, run.interleave("rows 4", SampleCtx{ .seen = &seen, .a = a }, sampleArm));
+    try expectError(error.Interrupted, run.interleave("rows 4", SampleCtx{ .seen = &seen, .a = a }, sampleArm));
     try testing.expectEqual(@as(usize, 1), run.rows.items.len);
 }
 
@@ -937,10 +938,10 @@ test "ubench compare: the intersection, the overlap mark, and a refusal for anot
 
     var other = x;
     other.bench = "shared.other";
-    try testing.expectError(error.DifferentBench, compare(&aw.writer, a, x, other));
+    try expectError(error.DifferentBench, compare(&aw.writer, a, x, other));
     var quiet = x;
     quiet.stamps.contended = false;
-    try testing.expectError(error.ContendedMix, compare(&aw.writer, a, x, quiet));
+    try expectError(error.ContendedMix, compare(&aw.writer, a, x, quiet));
 }
 
 test "ubench time: the file stamp and the header stamp" {

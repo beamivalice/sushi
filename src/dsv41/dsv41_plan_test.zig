@@ -14,6 +14,7 @@ const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_macro = @import("dsv41_macro.zig");
 const exl3 = @import("sushi_exl3");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Packed = struct {
     loaded: contract.Load,
@@ -1448,7 +1449,7 @@ test "R5A-02a dsv41 plan: runJoined refuses or handles unprobed p.joined==0 clea
         _ = mlx.mlx_array_free(v);
     };
     // Expected: clean Dsv41RowsWidth guard (matching hy4_plan/step5_plan.beginJoined), NOT narrow WideFull.
-    try testing.expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, &segs, false, &out_views));
+    try expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, &segs, false, &out_views));
 }
 
 test "dsv41 plan: verifyMax covers solo copy-round verify widths inside the narrow arena without entering wide (DSV41_STQ_TINY)" {
@@ -1761,7 +1762,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     for (wref_next, wmac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
 
     // 5. Reject rem <= DECODE_ROWS_MAX directly in run() as well as staticEligible guards.
-    try testing.expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, warm_ids[0 .. 2 * sub_rows + 4], null, .last, engine));
+    try expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, warm_ids[0 .. 2 * sub_rows + 4], null, .last, engine));
     if (dsv41_macro.staticEligible(m, engine)) {
         {
             const saved_kv = m.kv_offload;

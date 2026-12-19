@@ -21,6 +21,7 @@ const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
 const nax_gate = @import("../nax_gate.zig");
 const metal_def = @import("../metal_def.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -2729,7 +2730,7 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
             .out_dt = .bfloat16,
             .nax = true,
         };
-        try testing.expectError(error.TensorShape, decodeBatch(&sc, q1, &.{.{ .args = a1, .first = 0 }}));
+        try expectError(error.TensorShape, decodeBatch(&sc, q1, &.{.{ .args = a1, .first = 0 }}));
     }
 
     // 2. n_slots = 2, 3, 4 on D=512 H=64 with mixed windows, ratios, caps, K=0 vs K>0, unpacked + deduped FP4 picks,
@@ -3042,13 +3043,13 @@ test "dsv41_mla_joined: MS4 4x8 and 8x8 QAT FP8 match two-split spans byte-for-b
     }
     var invalid = slots;
     invalid[0].args.topk = try sc.slice(slots[0].args.topk, 0, 0, 7);
-    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    try expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
     invalid[0] = slots[0];
     invalid[0].args.out_dt = .float32;
-    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    try expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
     invalid[0] = slots[0];
     invalid[0].args.groups = 0;
-    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    try expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
     for ([_]usize{ 4, 5, 8 }) |count| {
         const rows = count * 8;
         const batch = slots[8 - count ..];

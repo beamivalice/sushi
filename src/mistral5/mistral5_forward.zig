@@ -9,6 +9,7 @@ const wide = @import("mistral5_wide_res.zig");
 const mlp = @import("mistral5_mlp.zig");
 const model = @import("mistral5_model.zig");
 const stream_mod = @import("mistral5_stream.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const core = api.core_mod;
 
 fn packedWords(w: Arr) !Arr {
@@ -491,7 +492,7 @@ test "mistral5 shortcut precedes mixer write and shared expert sees updated stre
 test "mistral5 single-row requests must cover the joined attention output" {
     var buf: [model.max_batch]Group = undefined;
     var req: model.Request = undefined;
-    try std.testing.expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
+    try expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
     try std.testing.expectEqual(1, (try singleRows(&.{&req}, &buf, &.{ 1, 128 })).len);
 }
 

@@ -5,6 +5,7 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
+const expectError = @import("test_expect.zig").expectError;
 pub const device = @import("sushi_device");
 pub const policy = @import("policy.zig");
 pub const format = @import("expert_exl3.zig");
@@ -392,9 +393,9 @@ test "an EXL3 pack's codeword window is 16 unless its config names one this buil
     try t.expectEqual(format.Window.w8, (try specFromConfigJson(t.allocator, base ++ ",\"window\":8}}")).window);
     // The same bitstream decodes to different weights at each width, so an
     // unreadable one is a refusal, never a fallback to 16.
-    try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, base ++ ",\"window\":17}}"));
-    try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, base ++ ",\"window\":7}}"));
-    try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, base ++ ",\"window\":\"12\"}}"));
+    try expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, base ++ ",\"window\":17}}"));
+    try expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, base ++ ",\"window\":7}}"));
+    try expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, base ++ ",\"window\":\"12\"}}"));
 }
 
 test "an expert_quant tile_order names pair_major, absence is the pack order, any other value is refused by name" {
@@ -405,13 +406,13 @@ test "an expert_quant tile_order names pair_major, absence is the pack order, an
     for ([_][]const u8{ "\"pack\"", "\"Pair_Major\"", "\"\"", "1", "null", "true" }) |bad| {
         var buf: [160]u8 = undefined;
         const raw = try std.fmt.bufPrint(&buf, "{s},\"tile_order\":{s}}}}}", .{ base, bad });
-        try t.expectError(error.Exl3TileOrderUnsupported, specFromConfigJson(t.allocator, raw));
+        try expectError(error.Exl3TileOrderUnsupported, specFromConfigJson(t.allocator, raw));
     }
 }
 
 test "an EXL3 pack naming a codebook this build does not decode is refused" {
     const t = std.testing;
-    try t.expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator,
+    try expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator,
         \\{"expert_quant":{"format":"exl3","k":2.5,"codebook":"mul2","window":12}}
     ));
 }
@@ -450,7 +451,7 @@ test "an STQ spec1 pack decodes its table at every window the engine admits for 
         var buf: [256]u8 = undefined;
         const raw = try std.fmt.bufPrint(&buf, "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"spec1\",\"window\":{f}{s}}}}}", .{ std.json.fmt(w.jsonValue(), .{}), SPEC1_TABLE });
         if (w == .w18 or w == .w16_18) {
-            try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, raw));
+            try expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, raw));
             continue;
         }
         const spec = try specFromConfigJson(t.allocator, raw);
@@ -462,9 +463,9 @@ test "an STQ spec1 pack decodes its table at every window the engine admits for 
     const w16_table = ",\"codebook_table\":\"spec1-w16\",\"codebook_digest\":\"a8acacfc\"";
     const named = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":3,\"codebook\":\"spec1\",\"window\":8" ++ w16_table ++ "}}");
     try t.expectEqual(@as(?u8, codebook_tables.indexOf("spec1-w16")), named.table);
-    try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":7" ++ SPEC1_TABLE ++ "}}"));
-    try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":17" ++ SPEC1_TABLE ++ "}}"));
-    try t.expectError(error.Exl3CodebookTableWindowMismatch, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":15" ++ PAIR1_TABLE ++ "}}"));
+    try expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":7" ++ SPEC1_TABLE ++ "}}"));
+    try expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":17" ++ SPEC1_TABLE ++ "}}"));
+    try expectError(error.Exl3CodebookTableWindowMismatch, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":15" ++ PAIR1_TABLE ++ "}}"));
     try t.expectEqual(@as(?u8, null), (try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"exl3\",\"k\":3,\"codebook\":\"mcg\"}}")).table);
 }
 
@@ -474,7 +475,7 @@ test "an STQ std1 pack names the std1 table and decodes it at every window" {
         var buf: [256]u8 = undefined;
         const raw = try std.fmt.bufPrint(&buf, "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"std1\",\"window\":{f}{s}}}}}", .{ std.json.fmt(w.jsonValue(), .{}), STD1_TABLE });
         if (w == .w18 or w == .w16_18) {
-            try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, raw));
+            try expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, raw));
             continue;
         }
         const spec = try specFromConfigJson(t.allocator, raw);
@@ -504,7 +505,7 @@ test "an STQ pack with a missing, foreign or legacy table is refused by name" {
         .{ .raw = "{\"expert_quant\":{\"format\":\"stq\",\"k\":1,\"codebook\":\"pair1\"" ++ PAIR1_TABLE ++ "}}", .want = error.Exl3CodebookTableRateMissing },
         .{ .raw = "{\"expert_quant\":{\"format\":\"stq\",\"k\":4.5,\"codebook\":\"std1\",\"window\":15" ++ STD1_TABLE ++ "}}", .want = error.Exl3CodebookTableRateMissing },
         .{ .raw = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\"" ++ SPEC1_TABLE ++ "}}", .want = error.Exl3CodebookTableCodebookMismatch },
-    }) |c| try t.expectError(c.want, specFromConfigJson(t.allocator, c.raw));
+    }) |c| try expectError(c.want, specFromConfigJson(t.allocator, c.raw));
 }
 
 // A pack still naming a pre-rename codec or table is rewritten by sashimi's migrate tool, never read.
@@ -533,34 +534,33 @@ test "a config naming a codec or table by a name from before STD1, SPEC1 and PAI
     for (cases) |c| {
         const raw = try std.fmt.allocPrint(t.allocator, "{{\"expert_quant\":{{\"format\":\"{s}\",\"k\":2.5,\"codebook\":\"{s}\",\"window\":{s}{s}}}}}", .{ c.fmt, c.codebook, c.window, tables[c.table] });
         defer t.allocator.free(raw);
-        try t.expectError(error.Exl3CodebookTableLegacyConfig, specFromConfigJson(t.allocator, raw));
+        try expectError(error.Exl3CodebookTableLegacyConfig, specFromConfigJson(t.allocator, raw));
     }
     // A current codebook over a table that went by an old name.
     for ([_][]const u8{ "s1-w15", "s1-w16", "s1-global", "sushi1-global", "beta-global-v1", "beta-w15-v1", "dd1-w16-v1", "cantona-w16-v1" }) |old| {
         for ([_][]const u8{ "spec1", "std1", "pair1" }) |cb| {
             const raw = try std.fmt.allocPrint(t.allocator, "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"{s}\",\"window\":15,\"codebook_table\":\"{s}\",\"codebook_digest\":\"c5dba171\"}}}}", .{ cb, old });
             defer t.allocator.free(raw);
-            try t.expectError(error.Exl3CodebookTableLegacyConfig, specFromConfigJson(t.allocator, raw));
+            try expectError(error.Exl3CodebookTableLegacyConfig, specFromConfigJson(t.allocator, raw));
         }
     }
     // STQ is for the codebooks that name a table; MCG, MUL1 and ALPHA stay EXL3.
-    try t.expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"mcg\"}}"));
-    try t.expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"exq\",\"k\":2.5,\"codebook\":\"mcg\"}}"));
+    try expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"mcg\"}}"));
+    try expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"exq\",\"k\":2.5,\"codebook\":\"mcg\"}}"));
 }
 
 test "a table layer whose bank rate the table has no row for is refused at load" {
-    const t = std.testing;
     var plan = GroupLayout.init(128, 128, .{ .n = 48 });
     plan.rates = codebook_tables.lookup("std1").?.rates();
     _ = try plan.add("gate_proj.trellis", &.{ 1, 8, 8, 32 }, .u16);
     _ = try plan.add("up_proj.trellis", &.{ 1, 8, 8, 48 }, .u16);
-    try t.expectError(error.Exl3CodebookTableRateMissing, plan.add("down_proj.trellis", &.{ 1, 8, 8, 16 }, .u16));
+    try expectError(error.Exl3CodebookTableRateMissing, plan.add("down_proj.trellis", &.{ 1, 8, 8, 16 }, .u16));
     // Each rate group's banks are checked against the table on their own.
     var grouped = GroupLayout.init(128, 128, .{ .n = 48 });
     grouped.rates = codebook_tables.lookup("std1").?.rates();
     _ = try grouped.add("gate_proj.g0.trellis", &.{ 1, 8, 8, 32 }, .u16);
     _ = try grouped.add("gate_proj.g1.trellis", &.{ 2, 8, 8, 48 }, .u16);
-    try t.expectError(error.Exl3CodebookTableRateMissing, grouped.add("up_proj.g1.trellis", &.{ 2, 8, 8, 16 }, .u16));
+    try expectError(error.Exl3CodebookTableRateMissing, grouped.add("up_proj.g1.trellis", &.{ 2, 8, 8, 16 }, .u16));
 }
 
 pub fn admitTopK(topk: u32) !void {
@@ -578,11 +578,10 @@ pub fn trellisAdmitted(shape: []const c_int, experts: u32, in_dim: u32, out_dim:
 }
 
 test "exl3 top-k above reduce-bank is a named refusal" {
-    const t = std.testing;
     try admitTopK(10);
     try admitTopK(16);
     try admitTopK(32);
-    try t.expectError(error.Exl3TopKExceedsReduceBank, admitTopK(33));
+    try expectError(error.Exl3TopKExceedsReduceBank, admitTopK(33));
 }
 
 test "exl3 expert_quant admits integer and fractional K under every served codebook and refuses the rest" {
@@ -619,16 +618,16 @@ test "exl3 expert_quant admits integer and fractional K under every served codeb
         const raw = try std.fmt.bufPrint(&buf, "{{\"expert_quant\":{{\"format\":\"exl3\",\"k\":{s},\"codebook\":\"mul1\"}}}}", .{bad});
         const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, raw, .{});
         defer parsed.deinit();
-        try t.expectError(error.ExpertLayoutUnsupported, parseExpertQuant(parsed.value.object));
+        try expectError(error.ExpertLayoutUnsupported, parseExpertQuant(parsed.value.object));
     }
     const bad_cb = try std.json.parseFromSlice(std.json.Value, t.allocator,
         \\{"expert_quant":{"format":"exl3","k":4,"codebook":"mul2"}}
     , .{});
     defer bad_cb.deinit();
-    try t.expectError(error.ExpertLayoutUnsupported, parseExpertQuant(bad_cb.value.object));
+    try expectError(error.ExpertLayoutUnsupported, parseExpertQuant(bad_cb.value.object));
     const missing = try std.json.parseFromSlice(std.json.Value, t.allocator, "{}", .{});
     defer missing.deinit();
-    try t.expectError(error.ExpertLayoutUnsupported, parseExpertQuant(missing.value.object));
+    try expectError(error.ExpertLayoutUnsupported, parseExpertQuant(missing.value.object));
 }
 
 test "exl3 a layer may pack below the rate the config bills, never above it" {
@@ -702,25 +701,24 @@ test "sushi coder layouts validate groups route slots and bill stored bytes" {
     try t.expectEqual(@as(u32, 1), (try plan.locate(2)).group);
     try t.expectEqual(@as(u32, 0), (try plan.locate(2)).local);
     try t.expectEqual(@as(u32, 1), (try plan.locate(1)).local);
-    try t.expectError(error.ExpertOutOfRange, plan.locate(3));
-    try t.expectError(error.Exl3RouterWidthMismatch, plan.finish(4, 2, false, 512));
-    try t.expectError(error.Exl3TopKExceedsExperts, plan.finish(3, 4, false, 512));
-    try t.expectError(error.Exl3RaggedStreamingUnsupported, plan.finish(3, 2, true, 512));
+    try expectError(error.ExpertOutOfRange, plan.locate(3));
+    try expectError(error.Exl3RouterWidthMismatch, plan.finish(4, 2, false, 512));
+    try expectError(error.Exl3TopKExceedsExperts, plan.finish(3, 4, false, 512));
+    try expectError(error.Exl3RaggedStreamingUnsupported, plan.finish(3, 2, true, 512));
 }
 
 test "sushi coder layouts refuse malformed missing mixed and unsupported groups" {
-    const t = std.testing;
     var plan = GroupLayout.init(128, 128, .{ .n = 64 });
-    try t.expectError(error.Exl3GroupNameInvalid, plan.add("gate_proj.g01.trellis", &.{ 1, 8, 8, 32 }, .u16));
-    try t.expectError(error.Exl3TrellisGeometry, plan.add("gate_proj.g0.trellis", &.{ 1, 8, 8, 33 }, .u16));
-    try t.expectError(error.Exl3GroupGeometry, plan.add("gate_proj.g0.trellis", &.{ 0, 8, 8, 32 }, .u16));
-    try t.expectError(error.Exl3GroupGeometry, plan.add("gate_proj.g0.suh", &.{ 1, 64 }, .f16));
+    try expectError(error.Exl3GroupNameInvalid, plan.add("gate_proj.g01.trellis", &.{ 1, 8, 8, 32 }, .u16));
+    try expectError(error.Exl3TrellisGeometry, plan.add("gate_proj.g0.trellis", &.{ 1, 8, 8, 33 }, .u16));
+    try expectError(error.Exl3GroupGeometry, plan.add("gate_proj.g0.trellis", &.{ 0, 8, 8, 32 }, .u16));
+    try expectError(error.Exl3GroupGeometry, plan.add("gate_proj.g0.suh", &.{ 1, 64 }, .f16));
     _ = try plan.add("gate_proj.g1.trellis", &.{ 1, 8, 8, 32 }, .u16);
-    try t.expectError(error.Exl3GroupMissing, plan.finish(1, 1, false, 512));
-    try t.expectError(error.Exl3GroupGeometry, plan.add("up_proj.g1.trellis", &.{ 2, 8, 8, 32 }, .u16));
-    try t.expectError(error.Exl3MixedGroupLayout, plan.add("gate_proj.trellis", &.{ 1, 8, 8, 32 }, .u16));
-    try t.expectError(error.Exl3GroupDtype, plan.add("up_proj.g1.suh", &.{ 1, 128 }, .u16));
-    try t.expectError(error.Exl3GroupNameInvalid, plan.add("gate_proj.g32.trellis", &.{ 1, 8, 8, 32 }, .u16));
+    try expectError(error.Exl3GroupMissing, plan.finish(1, 1, false, 512));
+    try expectError(error.Exl3GroupGeometry, plan.add("up_proj.g1.trellis", &.{ 2, 8, 8, 32 }, .u16));
+    try expectError(error.Exl3MixedGroupLayout, plan.add("gate_proj.trellis", &.{ 1, 8, 8, 32 }, .u16));
+    try expectError(error.Exl3GroupDtype, plan.add("up_proj.g1.suh", &.{ 1, 128 }, .u16));
+    try expectError(error.Exl3GroupNameInvalid, plan.add("gate_proj.g32.trellis", &.{ 1, 8, 8, 32 }, .u16));
 }
 
 /// Routed SwiGLU of a rate-grouped layer, in `moe`'s shapes and dtype. Decode and verify rows fold
@@ -924,7 +922,7 @@ test "GLM clamped EXL3 rejects malformed banks before kernel dispatch" {
             .suh => bank.gate.suh = bad,
             .svh => bank.gate.svh = bad,
         }
-        try std.testing.expectError(if (c.dtype_error) error.BadExl3Dtype else error.BadExl3Shape, moeClamped(s, xv, bank, iv, sv, .{ .codebook = .mcg, .window = .w12 }, 10));
+        try expectError(if (c.dtype_error) error.BadExl3Dtype else error.BadExl3Shape, moeClamped(s, xv, bank, iv, sv, .{ .codebook = .mcg, .window = .w12 }, 10));
     }
 }
 
@@ -971,8 +969,8 @@ test "a host Decode that names std1 without its table is refused by name" {
     // mlx-serve builds Decode{ .codebook, .window } from the Spec, without the table.
     for ([_]format.Codebook{ .std1, .spec1 }) |cb| {
         const host: format.Decode = .{ .codebook = cb, .window = .w15 };
-        try std.testing.expectError(error.Exl3CodebookTableUnknown, moe(s, x, bank, ids, sc, host, false));
-        try std.testing.expectError(error.Exl3CodebookTableUnknown, moeClamped(s, x, bank, ids, sc, host, 10));
+        try expectError(error.Exl3CodebookTableUnknown, moe(s, x, bank, ids, sc, host, false));
+        try expectError(error.Exl3CodebookTableUnknown, moeClamped(s, x, bank, ids, sc, host, 10));
     }
 }
 
@@ -999,7 +997,7 @@ test "adaptive resident source requires each address component for its layout" {
         const src = try rate_groups_kernels.residentBody(std.testing.allocator, case[1], case[0]);
         defer std.testing.allocator.free(src);
         try std.testing.expectEqualStrings(case[2], src);
-        try std.testing.expectError(error.RateGroupSourceAnchor, rate_groups_kernels.residentBody(std.testing.allocator, case[1][1..], case[0]));
+        try expectError(error.RateGroupSourceAnchor, rate_groups_kernels.residentBody(std.testing.allocator, case[1][1..], case[0]));
     }
 }
 
@@ -1026,10 +1024,10 @@ test "pair1 window 18 keeps the compiled rows and restricts every bank" {
     try t.expectEqual(format.Window.w18, spec.window);
     try t.expect(!(format.Rate{ .n = 42 }).in(spec.rates));
     try t.expect((format.Rate{ .n = 64 }).in(spec.rates));
-    try t.expectError(error.Exl3CodebookTableRateMissing, specFromConfigJson(t.allocator, head ++ "2.625" ++ PAIR1_TABLE ++ "}}"));
+    try expectError(error.Exl3CodebookTableRateMissing, specFromConfigJson(t.allocator, head ++ "2.625" ++ PAIR1_TABLE ++ "}}"));
     try shardStampAgrees(spec, "2.75", "pair1", "18");
-    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.625", "pair1", "18"));
-    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.75", "pair1", "16"));
+    try expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.625", "pair1", "18"));
+    try expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.75", "pair1", "16"));
 }
 
 test "pair1 window 16+18 resolves every admitted rate and validates layer stamps" {
@@ -1045,10 +1043,10 @@ test "pair1 window 16+18 resolves every admitted rate and validates layer stamps
         var buf: [16]u8 = undefined;
         const k = rate.kText(&buf);
         try shardStampAgrees(spec, k, "pair1", expected.text());
-        try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, k, "pair1", if (i <= 23) "18" else "16"));
+        try expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, k, "pair1", if (i <= 23) "18" else "16"));
     }
     try shardStampAgrees(spec, "3", "pair1", "16+18");
     try shardStampAgrees(spec, null, "pair1", "16+18");
-    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.75", "pair1", "16+18"));
-    try t.expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "1", "pair1", "16"));
+    try expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "2.75", "pair1", "16+18"));
+    try expectError(error.Exl3ShardStampMismatch, shardStampAgrees(spec, "1", "pair1", "16"));
 }

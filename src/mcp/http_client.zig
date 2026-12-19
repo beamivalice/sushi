@@ -6,6 +6,7 @@
 //! AND wake any condvar-blocked tool (e.g. `agent_status(wait_ms=...)`) with 0% idle polling CPU
 //! and zero FD-reuse or lost-cancellation TOCTOU races.
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 const posix = std.posix;
 
 pub const CancelSlot = struct {
@@ -792,8 +793,8 @@ test "mcp_http: parseHttpUrl, percent-encode, chunked header parsing, and header
     try std.testing.expectEqual(@as(u16, 8080), u.port);
     try std.testing.expectEqualStrings("/api", u.base_path);
 
-    try std.testing.expectError(error.UnsupportedUrlScheme, parseHttpUrl("https://127.0.0.1:8080"));
-    try std.testing.expectError(error.InvalidUrl, parseHttpUrl("http://:8080"));
+    try expectError(error.UnsupportedUrlScheme, parseHttpUrl("https://127.0.0.1:8080"));
+    try expectError(error.InvalidUrl, parseHttpUrl("http://:8080"));
 
     try std.testing.expect(hasChunkedTransferEncoding("HTTP/1.1 200 OK\r\nTransfer-Encoding:  gzip, CHUNKED\r\nContent-Type: text/plain"));
     try std.testing.expect(!hasChunkedTransferEncoding("HTTP/1.1 200 OK\r\nX-Note: transfer-encoding: chunked"));
@@ -807,14 +808,14 @@ test "mcp_http: parseHttpUrl, percent-encode, chunked header parsing, and header
     defer a.free(ok_body);
     try std.testing.expectEqualStrings("hello world", ok_body);
 
-    try std.testing.expectError(error.BadHttpResponse, decodeChunked(a, "ffffffffffffffff\r\nabc\r\n0\r\n\r\n"));
-    try std.testing.expectError(error.BadHttpResponse, decodeChunked(a, "5\r\nhello\r\n"));
+    try expectError(error.BadHttpResponse, decodeChunked(a, "ffffffffffffffff\r\nabc\r\n0\r\n\r\n"));
+    try expectError(error.BadHttpResponse, decodeChunked(a, "5\r\nhello\r\n"));
 
-    try std.testing.expectError(
+    try expectError(
         error.InvalidRequestHeader,
         request(a, std.testing.io, "http://127.0.0.1:12345", "GET", "/v1/models?a=1\r\nX-Evil: 1", null, "application/json", null, &.{}, null),
     );
-    try std.testing.expectError(
+    try expectError(
         error.InvalidRequestHeader,
         request(a, std.testing.io, "http://127.0.0.1:12345", "GET", "/v1/models", null, "application/json", "tok\r\nX-Evil: 1", &.{}, null),
     );
@@ -919,7 +920,7 @@ test "mcp_http: CancelSlot aborts an in-flight blocked loopback HTTP request and
     const err_res = requestWithOptions(a, io, url, "GET", "/slow", null, "application/json", null, &.{}, &cancel_slot, .{
         .recv_timeout_sec = 10,
     });
-    try std.testing.expectError(error.Cancelled, err_res);
+    try expectError(error.Cancelled, err_res);
 }
 
 test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error bodies, and <500ms CancelSlot cancel" {
@@ -1139,7 +1140,7 @@ test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error b
         });
         const elapsed_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0_ms;
         srv.release_stall.store(true, .release);
-        try std.testing.expectError(error.Cancelled, err_res);
+        try expectError(error.Cancelled, err_res);
         try std.testing.expect(cctx.seen_first.load(.acquire));
         try std.testing.expect(elapsed_ms < 500);
     }
@@ -1153,7 +1154,7 @@ test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error b
         };
         var dummy: u8 = 0;
         const trunc_res = postSseStream(a, io, url, "/sse-trunc", null, "{}", null, &dummy, Dummy.onLine, .{});
-        try std.testing.expectError(error.BadHttpResponse, trunc_res);
+        try expectError(error.BadHttpResponse, trunc_res);
     }
 
     // (e) Cancellation triggered inside flushTrailing() (final line without '\n') returns error.Cancelled.
@@ -1170,6 +1171,6 @@ test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error b
         };
         var tctx: TrailingCancel = .{ .slot = &cancel_slot, .io = io };
         const res = postSseStream(a, io, url, "/sse-trailing-cancel", null, "{}", &cancel_slot, &tctx, TrailingCancel.onLine, .{});
-        try std.testing.expectError(error.Cancelled, res);
+        try expectError(error.Cancelled, res);
     }
 }

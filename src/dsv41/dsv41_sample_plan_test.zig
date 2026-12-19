@@ -20,6 +20,7 @@ const dsv41_dspark = @import("dsv41_dspark.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const sample_plan = @import("dsv41_sample_plan.zig");
 const exl3 = @import("sushi_exl3");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Packed = struct {
     loaded: contract.Load,
@@ -393,7 +394,7 @@ test "dsv41 sample plan: batched verdict error before run.end cleans LazyVerdict
 
     var verdicts: [3]dsv41_dspark.Verdict = undefined;
     var accepteds: [3]usize = undefined;
-    try testing.expectError(
+    try expectError(
         error.MtpVerifyBlockShape,
         dsv41_sched.evalGroupVerdicts(pack.loaded.xfm, &batch, &views, &segs, &verify_idx, true, &verdicts, &accepteds),
     );

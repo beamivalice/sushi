@@ -24,6 +24,7 @@ const sched = @import("arch/sched.zig");
 const scheduler = @import("scheduler.zig");
 const static_bill = @import("billing/static_bill.zig");
 const trunk_mod = @import("trunk.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Slot = scheduler.Slot;
 const Scheduler = scheduler.Scheduler;
@@ -2641,9 +2642,9 @@ test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greed
     try testing.expectEqualSlices(i32, &want_plain, &plain_only);
 
     // Bounds & missing-generator error paths reject cleanly.
-    try testing.expectError(error.TestRowsWidth, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &.{}));
+    try expectError(error.TestRowsWidth, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &.{}));
     slots[2].clearDecodeState();
-    try testing.expectError(error.TestNoGen, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &got_plain));
+    try expectError(error.TestNoGen, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &got_plain));
 }
 
 test "group_sched: streamed pre-draft gated slots classify as .gain (not .ineligible) in slot and post-draft census" {

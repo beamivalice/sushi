@@ -9,6 +9,7 @@ const ModelConfig = model_mod.ModelConfig;
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
 const test_support = @import("../test_support.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testTrunk = test_support.testTrunk;
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -1369,7 +1370,7 @@ test "persistent group: drop failure exports survivor rows" {
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
     const drop_alloc = xfm.arch_state.qwen4.ssm_group.allocator;
     xfm.arch_state.qwen4.ssm_group.allocator = failing.allocator();
-    try std.testing.expectError(error.OutOfMemory, ssmGroupDrop(&xfm, slots[0].entries));
+    try expectError(error.OutOfMemory, ssmGroupDrop(&xfm, slots[0].entries));
     xfm.arch_state.qwen4.ssm_group.allocator = drop_alloc;
     try std.testing.expect(!xfm.arch_state.qwen4.ssm_group.live);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(slots[1].entries[0].conv_state, want, s));
@@ -1441,7 +1442,7 @@ test "persistent group: a qwen4 forwardWith releases a bound member between batc
     var tok_id: i32 = 1;
     const tok = mlx.mlx_array_new_data(&tok_id, &tok_shape, 2, .int32);
     defer _ = mlx.mlx_array_free(tok);
-    try std.testing.expectError(error.MissingWeight, p_xfm.forwardWith(&p_slots[0].ctx, tok));
+    try expectError(error.MissingWeight, p_xfm.forwardWith(&p_slots[0].ctx, tok));
     try std.testing.expect(p_slots[0].entries[0].group == null);
     try ssmTickBumpSlots(s, p_ctxs[0..1], kinds);
     try ssmTickBumpSlots(s, o_ctxs[0..1], kinds);

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const kv_quant = @import("kv_quant_config.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// One persisted ring restore point: the ringed layers' rows `[pos - rows, pos)`.
 pub const RingFile = struct { pos: u32, rows: u32, bytes: u64 };
@@ -1839,26 +1840,26 @@ test "safetensors header: the length prefix, the metadata and the offsets are pi
 
 test "safetensors header: a metadata value that needs JSON escaping is refused" {
     const bad = [_]MetaPair{.{ .key = "init", .value = "0\",\"x" }};
-    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &bad));
+    try expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &bad));
     const ctl = [_]MetaPair{.{ .key = "k", .value = "a\nb" }};
-    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &ctl));
+    try expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &ctl));
     const dup_meta = [_]MetaPair{ .{ .key = "k", .value = "1" }, .{ .key = "k", .value = "2" } };
-    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &dup_meta));
+    try expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &dup_meta));
 }
 
 test "safetensors header: reserved, duplicate, or overflowing tensor entries are refused" {
     const reserved = [_]TensorDesc{.{ .key = "__metadata__", .dtype = "F32", .shape = &.{1}, .nbytes = 4 }};
-    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &reserved }, &.{}));
+    try expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &reserved }, &.{}));
     const dup = [_]TensorDesc{
         .{ .key = "w", .dtype = "F32", .shape = &.{1}, .nbytes = 4 },
         .{ .key = "w", .dtype = "F32", .shape = &.{1}, .nbytes = 4 },
     };
-    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &dup }, &.{}));
+    try expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &dup }, &.{}));
     const overflow = [_]TensorDesc{
         .{ .key = "a", .dtype = "U8", .shape = &.{1}, .nbytes = std.math.maxInt(u64) },
         .{ .key = "b", .dtype = "U8", .shape = &.{1}, .nbytes = 1 },
     };
-    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &overflow }, &.{}));
+    try expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &overflow }, &.{}));
 }
 
 test "safetensors header: a tensor name that needs JSON escaping is written escaped and reads back as itself" {
@@ -1874,7 +1875,7 @@ test "safetensors header: a tensor name that needs JSON escaping is written esca
     for (names, parsed.value.object.keys()[1..]) |want, got| try testing.expectEqualStrings(want, got);
     // A name that is not UTF-8 is no JSON string.
     const not_utf8 = [_]TensorDesc{.{ .key = "w\xff", .dtype = "U8", .shape = &.{1}, .nbytes = 1 }};
-    try testing.expectError(error.DiskCacheBadTensorName, encodeHeader(testing.allocator, TestTensors{ .list = &not_utf8 }, &.{}));
+    try expectError(error.DiskCacheBadTensorName, encodeHeader(testing.allocator, TestTensors{ .list = &not_utf8 }, &.{}));
 }
 
 test "metaVersionFor: MTP head marks require v8 even when inherited_chunks > 0" {

@@ -5,6 +5,16 @@ const mlx_util = @import("mlx_util.zig");
 pub const materializedOwnedCopy = mlx_util.materializedOwnedCopy;
 const fixed_ring = @import("tensor/plan/fixed_ring.zig");
 const prefix_policy = @import("prefix_policy.zig");
+fn expectError(expected: anyerror, actual: anytype) !void {
+    if (actual) |_| {
+        const Payload = @typeInfo(@TypeOf(actual)).error_union.payload;
+        std.debug.print("expected error.{s}, found a {s}\n", .{ @errorName(expected), @typeName(Payload) });
+        return error.TestExpectedError;
+    } else |err| if (err != expected) {
+        std.debug.print("expected error.{s}, found error.{s}\n", .{ @errorName(expected), @errorName(err) });
+        return error.TestUnexpectedError;
+    }
+}
 
 /// Inline type-erased storage carried on `SSMCacheEntry` so architecture-owned
 /// state (GDN replay records, QSA history accelerators) lives without heap
@@ -1981,7 +1991,7 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
         mlx.fault.arm(1);
         defer mlx.fault.disarm();
         defer mlx.dropLatchedErrorUnless(false);
-        try testing.expectError(error.MlxError, ssmEvalHandles(&.{a}));
+        try expectError(error.MlxError, ssmEvalHandles(&.{a}));
         try testing.expect(mlx.fault.didFire());
     }
 
@@ -2064,7 +2074,7 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
         _ = mlx.mlx_array_free(restore_dst.conv_state);
         _ = mlx.mlx_array_free(restore_dst.ssm_state);
     }
-    try testing.expectError(error.SsmSnapshotStaleFallback, ssmRestore(&restore_dst, &fallback_snap, cpu));
+    try expectError(error.SsmSnapshotStaleFallback, ssmRestore(&restore_dst, &fallback_snap, cpu));
     try testing.expect(!restore_dst.initialized);
 
     // `ssmSnapshotExact` propagates the fault instead of silently returning stale private handles (42, 7).
@@ -2072,7 +2082,7 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
         mlx.fault.arm(eval_call);
         defer mlx.fault.disarm();
         defer mlx.dropLatchedErrorUnless(false);
-        try testing.expectError(error.MlxError, ssmSnapshotExact(&src, cpu));
+        try expectError(error.MlxError, ssmSnapshotExact(&src, cpu));
         try testing.expect(mlx.fault.didFire());
     }
 
@@ -2127,14 +2137,14 @@ test "SSMCheckpoint.release invalidates layer count and restoreSsmCheckpoint rej
         _ = mlx.mlx_array_free(dst[0].conv_state);
         _ = mlx.mlx_array_free(dst[0].ssm_state);
     }
-    try testing.expectError(error.SsmCheckpointReleased, restoreSsmCheckpoint(&dst, &cp, cpu));
+    try expectError(error.SsmCheckpointReleased, restoreSsmCheckpoint(&dst, &cp, cpu));
     try testing.expect(!dst[0].initialized);
     try testing.expect(dst[0].conv_state.ctx == null);
     try testing.expect(dst[0].ssm_state.ctx == null);
 
     // Even a zero-layer target cannot install a released checkpoint.
     var empty_dst: [0]SSMCacheEntry = .{};
-    try testing.expectError(error.SsmCheckpointReleased, restoreSsmCheckpoint(&empty_dst, &cp, cpu));
+    try expectError(error.SsmCheckpointReleased, restoreSsmCheckpoint(&empty_dst, &cp, cpu));
 
     var shared = try shareSsmCheckpoint(testing.allocator, &cp);
     defer shared.deinit(testing.allocator);
@@ -2179,7 +2189,7 @@ test "restoreSsmCheckpoint rolls back layers 0..k-1 on mid-layer failure (proof/
         mlx.armLatchingFaultForTest(fail_at);
         defer mlx.armLatchingFaultForTest(0);
         defer mlx.dropLatchedErrorUnless(false);
-        try testing.expectError(error.MlxError, restoreSsmCheckpoint(&dst, &cp, cpu));
+        try expectError(error.MlxError, restoreSsmCheckpoint(&dst, &cp, cpu));
         try testing.expect(mlx.latchingFaultFiredForTest());
         for (&dst) |*e| {
             try testing.expect(!e.initialized);
@@ -2214,11 +2224,11 @@ test "ssmRollbackFromCapture enforces capture bounds and verify_len consistency 
 
     // Full acceptance (accepted=3 for T=4) must keep the live state, never read row 3 of a 3-row capture.
     try testing.expect(!ssmCanRollbackCapture(&entry, 3, 4));
-    try testing.expectError(error.SsmRollbackOutOfBounds, ssmRollbackFromCapture(&entry, 3, 4, cpu));
+    try expectError(error.SsmRollbackOutOfBounds, ssmRollbackFromCapture(&entry, 3, 4, cpu));
 
     // `wrong_length_witness`: passing T=3 for actual T=4 and history 3 must fail instead of returning [11,12,13,14].
     try testing.expect(!ssmCanRollbackCapture(&entry, 0, 3));
-    try testing.expectError(error.SsmRollbackShapeMismatch, ssmRollbackFromCapture(&entry, 0, 3, cpu));
+    try expectError(error.SsmRollbackShapeMismatch, ssmRollbackFromCapture(&entry, 0, 3, cpu));
 
     // Valid partial accept (accepted=0, T=4) returns conv_state=[11,12,13] and ssm_state=101.
     try testing.expect(ssmCanRollbackCapture(&entry, 0, 4));
@@ -2292,7 +2302,7 @@ test "splithunt #1108: restoreSsmCheckpoint detaches live group when layer 0 fai
     defer mlx.armLatchingFaultForTest(0);
     defer mlx.dropLatchedErrorUnless(false);
 
-    try testing.expectError(error.MlxError, restoreSsmCheckpoint(&dst, &cp, cpu));
+    try expectError(error.MlxError, restoreSsmCheckpoint(&dst, &cp, cpu));
     try testing.expect(mlx.latchingFaultFiredForTest());
     // Must detach from the live group so the half-patched row (new conv + stale ssm) cannot remain bound!
     try testing.expect(dst[0].group == null);
@@ -2384,7 +2394,7 @@ test "splithunt2: #1118 ssmRollbackFromCapture on layer > 0 must detach whole Pe
     defer mlx.armLatchingFaultForTest(0);
     defer mlx.dropLatchedErrorUnless(false);
 
-    try testing.expectError(error.MlxError, ssmRollbackFromCapture(&entries[1], 0, 2, cpu));
+    try expectError(error.MlxError, ssmRollbackFromCapture(&entries[1], 0, 2, cpu));
     try testing.expect(mlx.latchingFaultFiredForTest());
     // Layer 1 detached itself, but `group.matches(&ctxs)` and `entries[0].group` MUST NOT stay valid/attached!
     try testing.expect(entries[1].group == null);

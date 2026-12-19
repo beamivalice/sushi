@@ -27,6 +27,7 @@ const webui = @import("webui.zig");
 const request_model = @import("request_model.zig");
 const anthropic_mod = @import("anthropic.zig");
 const chat_completions = @import("chat_completions.zig");
+const expectError = @import("test_expect.zig").expectError;
 const ModelRegistry = @import("model_registry.zig").ModelRegistry;
 const LoadedModel = @import("model_registry.zig").LoadedModel;
 const nowMsMonotonic = @import("io_util.zig").nowMsMonotonic;
@@ -1722,7 +1723,7 @@ test "server test client: a read past its limit fails naming the request, the by
     var sink: [512]u8 = undefined;
     try testing.expect(std.c.read(sv[0], &sink, sink.len) > 0);
     try sendAll(sv[0], "HTTP/1.1 200 OK\r\n");
-    try testing.expectError(error.ReadTimedOut, readUntil(sv[1], "\r\n\r\n"));
+    try expectError(error.ReadTimedOut, readUntil(sv[1], "\r\n\r\n"));
     const note = waitedOn();
     for ([_][]const u8{ "some-arch", "POST /v1/chat/completions {\"model\":\"tiny\"}", "17 bytes received so far", "HTTP/1.1 200 OK" }) |part| {
         if (std.mem.indexOf(u8, note, part) == null) {
@@ -1739,8 +1740,8 @@ test "server test client: a read past its limit fails naming the request, the by
 }
 
 test "server test client: a descriptor past the table of connections it tracks is refused by name, never indexed" {
-    try testing.expectError(error.FdPastWireTable, readLimit(wires.len, 1));
-    try testing.expectError(error.FdPastWireTable, track(-1, 1));
+    try expectError(error.FdPastWireTable, readLimit(wires.len, 1));
+    try expectError(error.FdPastWireTable, track(-1, 1));
     try testing.expect(std.mem.indexOf(u8, waitedOn(), "fd -1") != null);
 }
 

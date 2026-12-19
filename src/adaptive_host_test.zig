@@ -1,4 +1,5 @@
 //! Host-only adaptive serving contracts.
+const expectError = @import("test_expect.zig").expectError;
 test {
     _ = @import("dsv41/dsv41_transfer_meta.zig");
     _ = @import("dsv41/dsv41_ablation_test.zig");
@@ -41,5 +42,5 @@ test "Sushi peer snapshot round trip preserves model, tokens and KV rows and rej
     try t.expectEqualSlices(u8, &kv, decoded.rows);
     try t.expect(decoded.has_tools);
     wire[wire.len - 33] ^= 1;
-    try t.expectError(error.BadChecksum, transfer.decode(wire, id));
+    try expectError(error.BadChecksum, transfer.decode(wire, id));
 }

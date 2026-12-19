@@ -35,6 +35,7 @@ const seen_penalty = @import("../seen_penalty.zig");
 const spec_types = @import("../spec_types.zig");
 const io_util_mod = @import("../io_util.zig");
 const tp = @import("../tp.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
 const diagEnvValueOn = io_util_mod.diagEnvValueOn;
@@ -2397,7 +2398,7 @@ test "dsv41BeginGroupVerify: validates and opens local verify before broadcastin
 
     // 1. beginVerifyReq fails (too wide) BEFORE leadBeginGroup: must return Dsv41VerifyTooWide
     //    and must not mark req.tp_led or open a verify snapshot.
-    try t.expectError(error.Dsv41VerifyTooWide, dsv41BeginGroupVerify(&xfm, &ctx, dsv41_config.ring_slack + 1));
+    try expectError(error.Dsv41VerifyTooWide, dsv41BeginGroupVerify(&xfm, &ctx, dsv41_config.ring_slack + 1));
     try t.expect(!req.tp_led);
     try t.expect(req.state.?.verify == null);
 
@@ -2406,7 +2407,7 @@ test "dsv41BeginGroupVerify: validates and opens local verify before broadcastin
     //    by src/tp/rpc.zig's Wire test without relying on global tp dry-plan state).
     req.tp_led = false;
     try dsv41_forward.beginVerifyReq(&model, &req, 2);
-    try t.expectError(error.Dsv41VerifyOpen, dsv41BeginGroupVerify(&xfm, &ctx, 2));
+    try expectError(error.Dsv41VerifyOpen, dsv41BeginGroupVerify(&xfm, &ctx, 2));
     try t.expect(!req.tp_led);
     try t.expect(req.state.?.verify != null);
 }
@@ -2415,7 +2416,7 @@ test "dsv41 follow wire decode: M-30 rejects corrupt op and media_dtype without 
     const t = std.testing;
     // Unknown or out-of-range media_dtype values fail with structured Dsv41InvalidTpPayload.
     for ([_]u32{ 0, 1, 7, 99, 0x8000_0000, std.math.maxInt(u32) }) |bad| {
-        try t.expectError(error.Dsv41InvalidTpPayload, decodeMediaDtype(bad));
+        try expectError(error.Dsv41InvalidTpPayload, decodeMediaDtype(bad));
     }
     const bf = try decodeMediaDtype(@intCast(@backingInt(mlx.mlx_dtype.bfloat16)));
     try t.expectEqual(mlx.mlx_dtype.bfloat16, bf.dt);
@@ -2426,11 +2427,10 @@ test "dsv41 follow wire decode: M-30 rejects corrupt op and media_dtype without 
 
     // Unknown op tags fail with SushiTpInvalidOp.
     const bad_hdr: tp.Header = .{ .op = 0xDEAD_BEEF };
-    try t.expectError(error.SushiTpInvalidOp, bad_hdr.decodeOp());
+    try expectError(error.SushiTpInvalidOp, bad_hdr.decodeOp());
 }
 
 test "dsv41 loop mode refuses directional ablation while allowing plain requests" {
-    const t = std.testing;
     var lp: dsv41_model.Loop = undefined;
     var m: dsv41_model.Model = undefined;
     m.on_engine = false;
@@ -2457,9 +2457,9 @@ test "dsv41 loop mode refuses directional ablation while allowing plain requests
     }
 
     // Ablated requests are refused at enterForward and ProjectionBudget.one / group.
-    try t.expectError(error.Dsv41AblationUnsupportedLoop, dsv41_model.enterForward(&m, &ablated));
-    try t.expectError(error.Dsv41AblationUnsupportedLoop, ProjectionBudget.one(&m, &ablated, 1));
-    try t.expectError(error.Dsv41AblationUnsupportedLoop, ProjectionBudget.group(&m, &.{ &plain, &ablated }, &.{ 1, 1 }));
+    try expectError(error.Dsv41AblationUnsupportedLoop, dsv41_model.enterForward(&m, &ablated));
+    try expectError(error.Dsv41AblationUnsupportedLoop, ProjectionBudget.one(&m, &ablated, 1));
+    try expectError(error.Dsv41AblationUnsupportedLoop, ProjectionBudget.group(&m, &.{ &plain, &ablated }, &.{ 1, 1 }));
 }
 
 test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while keeping cache_bias enabled" {
@@ -3422,9 +3422,9 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
         tp.rank = 1;
         defer tp.rank = 0;
         xfm.suppress_mask = null;
-        try t.expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
+        try expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
         xfm.suppress_mask = tiny_mask;
-        try t.expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
+        try expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
     }
 }
 
@@ -3617,7 +3617,7 @@ test "dsv41 model: warmDraftEngram uses draft_engram_warm, enforces guards, skip
     {
         const scope = try dsv41_model.enterForward(&m, &req0);
         defer scope.endForward();
-        try t.expectError(error.Dsv41ProjectionShape, dsv41_forward.draftMeasured(&m, 9, .none, 1, null));
+        try expectError(error.Dsv41ProjectionShape, dsv41_forward.draftMeasured(&m, 9, .none, 1, null));
     }
     try t.expect(m.draft_engram_warm == null);
     try t.expect(m.engram_ahead == null);
@@ -3629,7 +3629,7 @@ test "dsv41 model: warmDraftEngram uses draft_engram_warm, enforces guards, skip
     dsv41_model.warmDraftEngram(&m, &req0.state.?, 5);
     try t.expect(m.draft_engram_warm != null);
     var drafts: [1]dsv41_forward.Draft = undefined;
-    try t.expectError(error.Dsv41ProjectionShape, dsv41_forward.draftBatch(&m, &.{&req0}, &.{11}, &.{1}, .none, &drafts));
+    try expectError(error.Dsv41ProjectionShape, dsv41_forward.draftBatch(&m, &.{&req0}, &.{11}, &.{1}, .none, &drafts));
     try t.expect(m.draft_engram_warm == null);
     try t.expect(m.engram_ahead == null);
     var tok11_row: [1]u32 = undefined;
@@ -3735,11 +3735,11 @@ test "dsv41 serving: syncReqStateIfNeeded handles unbound dec_state and draft/dr
     try t.expectEqual(@as(u32, 0), d_abl_lim.active.?.profile_idx);
 
     // Truncated ablated `.draft` and unbound ablated `.draft` are rejected.
-    try t.expectError(error.Dsv41InvalidTpPayload, decodeDraftWire(&m, w_abl_nolim.hdr, w_abl_nolim.body[0..1]));
+    try expectError(error.Dsv41InvalidTpPayload, decodeDraftWire(&m, w_abl_nolim.hdr, w_abl_nolim.body[0..1]));
     var unbound_abl_hdr = w_abl_nolim.hdr;
     unbound_abl_hdr.pos = 0;
     unbound_abl_hdr.arg = 0;
-    try t.expectError(error.Dsv41InvalidTpPayload, decodeDraftWire(&m, unbound_abl_hdr, w_abl_nolim.body[0..2]));
+    try expectError(error.Dsv41InvalidTpPayload, decodeDraftWire(&m, unbound_abl_hdr, w_abl_nolim.body[0..2]));
 
     // 3. `.draft_batch` entries preserve mixed plain/ablated requests and reject unknown profile indices.
     var batch_buf: [draft_batch_entry_words * 2]u32 = undefined;
@@ -3755,7 +3755,7 @@ test "dsv41 serving: syncReqStateIfNeeded handles unbound dec_state and draft/dr
     try t.expectApproxEqAbs(@as(f32, 0.75), e1.active.?.strength, 1e-6);
     var bad_entry = batch_buf[draft_batch_entry_words..].*;
     bad_entry[6] = 9;
-    try t.expectError(error.AblationProfileUnknown, decodeDraftBatchEntry(&m, &bad_entry));
+    try expectError(error.AblationProfileUnknown, decodeDraftBatchEntry(&m, &bad_entry));
 
     // 4. `.restore_state` wire decode handles both plain (`meta=4`) and ablated (`meta=5`) payloads.
     const step = ablation.tpStepPayload(active);
@@ -3777,7 +3777,7 @@ test "dsv41 boot refuses more seats than the offload slab pool admits" {
     cfg.head_dim = 512;
     const bytes = dsv41_bill.offloadRequiredPoolBytes(&cfg, 1, 4);
     try std.testing.expectEqual(@as(u8, 1), try offloadSlots(&cfg, bytes, 1));
-    try std.testing.expectError(error.KvOffloadSlabTooSmall, offloadSlots(&cfg, bytes, 2));
+    try expectError(error.KvOffloadSlabTooSmall, offloadSlots(&cfg, bytes, 2));
 }
 
 // Regression witness for `CollectiveSymmetry.lean`: `ce_resolveGreedyHead_follower_silent_fallthrough`.
@@ -3832,18 +3832,18 @@ test "dsv41 resolveGreedyHead: TP follower rejects argmax_only whenever !greedy_
 
     // Follower with skip_head=true must fail loudly instead of falling through to allGatherVocab.
     m.skip_head = true;
-    try t.expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
+    try expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
     m.skip_head = false;
 
     // Follower with trace!=null or want_logprobs=true must also fail loudly when argmax_only=true.
     var trace: dsv41_weights.Trace = .{ .gpa = t.allocator };
     defer trace.deinit();
     m.trace = &trace;
-    try t.expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
+    try expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
     m.trace = null;
 
     ctx.want_logprobs = true;
-    try t.expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
+    try expectError(error.Dsv41InvalidTpPayload, resolveGreedyHead(&xfm, &m, &ctx));
 }
 
 // Witness for `CollectiveSymmetry.lean`: `opt_cache_full_markov_head_preserves_symmetry_and_saves_collective`.

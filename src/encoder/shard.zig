@@ -4,6 +4,7 @@ const format = api.format;
 const st = @import("safetensors.zig");
 const metal_ctx = @import("metal_ctx.zig");
 const metal_search = @import("metal_search.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const trunk_prefix = "language_model.model";
 pub const mtp_prefix = "language_model.mtp";
@@ -378,7 +379,7 @@ test "shard: serialization and offsets round-trip through the loader and the eng
     try t.expectEqual(rate.n, spec.rate.n);
     try t.expectEqual(dec.codebook, spec.codebook);
     try t.expectEqual(dec.window, spec.window);
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, "config.json", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "config.json", .{}));
 
     const raw = try tmp.dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(1 << 22));
     defer t.allocator.free(raw);
@@ -445,21 +446,21 @@ test "shard: the writer refuses a bad rate, a window outside 12..16, and a bank 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var quant: [160]u8 = undefined;
-    try t.expectError(error.BankShape, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, .{
+    try expectError(error.BankShape, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, .{
         .gate = gate,
         .up = gate,
         .down = gate,
         .rate = .{ .n = 32 },
         .dec = .{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") },
     }, &quant));
-    try t.expectError(error.RateUnsupported, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, .{
+    try expectError(error.RateUnsupported, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, .{
         .gate = gate,
         .up = gate,
         .down = gate,
         .rate = .{ .n = 15 },
         .dec = .{ .codebook = .spec1, .window = .w12, .table = api.codebook_tables.indexOf("spec1-w15") },
     }, &quant));
-    try t.expectError(error.WindowUnsupported, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, .{
+    try expectError(error.WindowUnsupported, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, .{
         .gate = gate,
         .up = gate,
         .down = gate,
@@ -479,9 +480,9 @@ test "shard: a mismatched bank, a foreign prefix, or an existing shard is refuse
     defer tmp.cleanup();
     var quant: [160]u8 = undefined;
     const layer = Layer{ .gate = gate, .up = gate, .down = gate, .rate = rate, .dec = dec };
-    try t.expectError(error.BankShape, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, layer, &quant));
-    try t.expectError(error.PrefixMismatch, writeLayer(t.allocator, io, tmp.dir, "model.layers", 0, layer, &quant));
-    try t.expectError(error.PrefixMismatch, writeLayer(t.allocator, io, tmp.dir, "language_model.model\"", 0, layer, &quant));
+    try expectError(error.BankShape, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, layer, &quant));
+    try expectError(error.PrefixMismatch, writeLayer(t.allocator, io, tmp.dir, "model.layers", 0, layer, &quant));
+    try expectError(error.PrefixMismatch, writeLayer(t.allocator, io, tmp.dir, "language_model.model\"", 0, layer, &quant));
 }
 
 test "shard: quantizeNamed written and loaded matches its reconstruction and stays near the weight" {
@@ -557,14 +558,14 @@ test "shard: writing a layer twice refuses instead of clobbering the shard" {
     defer tmp.cleanup();
     var quant: [160]u8 = undefined;
     _ = try writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, layer, &quant);
-    try t.expectError(error.ShardExists, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, layer, &quant));
+    try expectError(error.ShardExists, writeLayer(t.allocator, io, tmp.dir, "language_model.model", 0, layer, &quant));
 }
 
 test "shard: only an existing destination is ShardExists; any other link failure keeps the temp" {
     const t = std.testing;
-    try t.expectError(error.ShardExists, linkFailure(@backingInt(std.c.E.EXIST)));
-    try t.expectError(error.PublishFailed, linkFailure(@backingInt(std.c.E.NOSPC)));
-    try t.expectError(error.PublishFailed, linkFailure(@backingInt(std.c.E.ACCES)));
+    try expectError(error.ShardExists, linkFailure(@backingInt(std.c.E.EXIST)));
+    try expectError(error.PublishFailed, linkFailure(@backingInt(std.c.E.NOSPC)));
+    try expectError(error.PublishFailed, linkFailure(@backingInt(std.c.E.ACCES)));
     try t.expect(keepTemp(error.PublishFailed));
     try t.expect(!keepTemp(error.ShardExists));
 }
@@ -618,7 +619,7 @@ test "shard: the MTP head's bank takes its own prefix and file name" {
     var file = try st.parse(t.allocator, aligned);
     defer file.deinit(t.allocator);
     try t.expect(file.tensors.get("language_model.mtp.layers.0.mlp.switch_mlp.down_proj.suh") != null);
-    try t.expectError(error.PrefixMismatch, writeLayer(t.allocator, io, tmp.dir, "language_model.other", 0, .{ .gate = bank, .up = bank, .down = bank, .rate = rate, .dec = dec }, &quant_buf));
+    try expectError(error.PrefixMismatch, writeLayer(t.allocator, io, tmp.dir, "language_model.other", 0, .{ .gate = bank, .up = bank, .down = bank, .rate = rate, .dec = dec }, &quant_buf));
 }
 
 test "shard: rate groups write .gN banks, each at its own rate, that the engine's group layout accepts and decodes" {
@@ -718,45 +719,45 @@ test "shard: writeLayer fails cleanly on undersized quant_buf, retired codebooks
     defer tmp.cleanup();
     // 1. Undersized quant_buf must fail before publishing layer-0.safetensors.
     var small_buf: [96]u8 = undefined;
-    try t.expectError(error.NoSpaceLeft, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
+    try expectError(error.NoSpaceLeft, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
         .gate = bank,
         .up = bank,
         .down = bank,
         .rate = rate,
         .dec = dec,
     }, &small_buf));
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
 
     // 2. Retired codebooks must be refused with CodebookUnsupported without publishing.
     var quant_buf: [160]u8 = undefined;
     for ([_]format.Codebook{ .mcg, .mul1, .std1, .alpha }) |retired| {
-        try t.expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
+        try expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
             .gate = bank,
             .up = bank,
             .down = bank,
             .rate = rate,
             .dec = .{ .codebook = retired, .window = .w15 },
         }, &quant_buf));
-        try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
+        try expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
     }
 
     // 3. Out-of-bounds or mismatched table index must be refused without panicking or publishing.
-    try t.expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
+    try expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
         .gate = bank,
         .up = bank,
         .down = bank,
         .rate = rate,
         .dec = .{ .codebook = .spec1, .window = .w15, .table = 255 },
     }, &quant_buf));
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
-    try t.expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
+    try expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
+    try expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
         .gate = bank,
         .up = bank,
         .down = bank,
         .rate = rate,
         .dec = .{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("pair1-w16-v1") },
     }, &quant_buf));
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
 }
 
 test "pair1 window stamps describe the actual banks in each shard" {

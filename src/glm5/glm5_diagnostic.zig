@@ -7,6 +7,7 @@ const expert_io = @import("../expert_io.zig");
 const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 /// Single declarative role classifier for GLM checkpoint tensor keys,
@@ -494,7 +495,7 @@ test "GLM diagnostic loader refuses a missing indexed text tensor" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"text_config\":{\"num_hidden_layers\":1}}" });
     const path = try tmpPath(tmp);
     defer a.free(path);
-    try std.testing.expectError(error.MissingIndexedGlmWeight, loadWeights(std.testing.io, a, path, mlx.gpuStream()));
+    try expectError(error.MissingIndexedGlmWeight, loadWeights(std.testing.io, a, path, mlx.gpuStream()));
 }
 
 test "GLM stream CPU trunk loader never opens expert shards and refuses a resident overbudget" {
@@ -508,7 +509,7 @@ test "GLM stream CPU trunk loader never opens expert shards and refuses a reside
     defer a.free(path);
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
-    try std.testing.expectError(error.GlmResidentBudgetExceeded, loadWeightsBounded(std.testing.io, a, path, cpu, true, 1));
+    try expectError(error.GlmResidentBudgetExceeded, loadWeightsBounded(std.testing.io, a, path, cpu, true, 1));
     var weights = try loadWeightsBounded(std.testing.io, a, path, cpu, true, 2);
     defer weights.deinit();
     try std.testing.expectEqual(@as(u32, 1), weights.count());
@@ -591,15 +592,15 @@ test "GLM raw FP8 CPU loader preserves codes scales owners and exact resident bi
     try std.testing.expectEqual(mlx.mlx_dtype.uint8, mlx.mlx_array_dtype(linear.w));
     try std.testing.expectEqualSlices(u8, raw[0..16512], mlx.mlx_array_data_uint8(linear.w).?[0..16512]);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, mlx.mlx_array_data_float32(linear.scales).?[0..2]);
-    try std.testing.expectError(error.GlmResidentBudgetExceeded, loadWeightsBounded(std.testing.io, a, path, cpu, false, 16521));
-    try std.testing.expectError(error.InvalidGlmLinear, @import("glm5_model.zig").Linear.load(&weights, base, 256));
+    try expectError(error.GlmResidentBudgetExceeded, loadWeightsBounded(std.testing.io, a, path, cpu, false, 16521));
+    try expectError(error.InvalidGlmLinear, @import("glm5_model.zig").Linear.load(&weights, base, 256));
     raw[0] = 0x7f;
     try fixture(tmp.dir, "raw.safetensors", header, raw);
-    try std.testing.expectError(error.InvalidFp8Value, loadWeights(std.testing.io, a, path, cpu));
+    try expectError(error.InvalidFp8Value, loadWeights(std.testing.io, a, path, cpu));
     raw[0] = 0x38;
     @memcpy(raw[16512..16516], &[_]u8{ 0, 0, 128, 127 });
     try fixture(tmp.dir, "raw.safetensors", header, raw);
-    try std.testing.expectError(error.InvalidFp8Scale, loadWeights(std.testing.io, a, path, cpu));
+    try expectError(error.InvalidFp8Scale, loadWeights(std.testing.io, a, path, cpu));
 }
 
 test "GLM sharded loader succeeds with more shards than its descriptor limit" {
@@ -655,8 +656,8 @@ test "GLM loader rejects path-traversal shard names with InvalidGlmShardName bef
     defer a.free(path);
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
-    try std.testing.expectError(error.InvalidGlmShardName, loadWeights(std.testing.io, a, path, cpu));
-    try std.testing.expectError(error.InvalidGlmShardName, residentBytes(std.testing.io, a, path, 1));
+    try expectError(error.InvalidGlmShardName, loadWeights(std.testing.io, a, path, cpu));
+    try expectError(error.InvalidGlmShardName, residentBytes(std.testing.io, a, path, 1));
 }
 
 test "L2 differential parity: cross-shard loadWeightsForLayers skips config.json, charges load_clock.readDone, and rejects FP8 NaN/scale errors" {
@@ -696,6 +697,6 @@ test "L2 differential parity: cross-shard loadWeightsForLayers skips config.json
     // Placing 0xff at the last byte of a multi-vector FP8 tensor must fail with InvalidFp8Value.
     raw_w[raw_w.len - 1] = 0xff;
     try fixture(tmp.dir, "s0.safetensors", "{\"model.language_model.layers.0.p.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[128,128],\"data_offsets\":[0,16384]}}", raw_w);
-    try std.testing.expectError(error.InvalidFp8Value, loadWeightsForLayers(std.testing.io, a, path, 1, false, std.math.maxInt(u64), false));
+    try expectError(error.InvalidFp8Value, loadWeightsForLayers(std.testing.io, a, path, 1, false, std.math.maxInt(u64), false));
     model_weights.joinAndPinPending();
 }

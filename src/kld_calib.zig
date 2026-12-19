@@ -8,6 +8,7 @@ const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
 const fixture = @import("kld_fixture.zig");
 const util = @import("kld_capture_util.zig");
+const expectError = @import("test_expect.zig").expectError;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 // ── row files ────────────────────────────────────────────────────────────────────────────────────
@@ -585,7 +586,7 @@ test "Folder: preserves strict FIFO order across dependent same-layer jobs and r
             .data = &d,
             .rows = 1,
         }};
-        try t.expectError(error.CalibSumsCorrupt, foldJob(a, dir, .{
+        try expectError(error.CalibSumsCorrupt, foldJob(a, dir, .{
             .layer = 0,
             .from = 1,
             .to = 2,
@@ -679,21 +680,21 @@ test "kld_layer_major: restoredEntropy preserves exact entropy_mean, propagates 
     try t.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(ent_legacy)));
     for ([_]usize{ 0, 1 }) |fail_idx| {
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
-        try t.expectError(error.OutOfMemory, lm.restoredEntropy(failing.allocator(), io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+        try expectError(error.OutOfMemory, lm.restoredEntropy(failing.allocator(), io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
     }
 
     // Rejects negative/non-finite entropy_bits.
-    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(@as(f64, -0.5)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
-    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.nan(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
-    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.inf(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    try expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(@as(f64, -0.5)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    try expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.nan(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    try expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.inf(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
 
     // fullSync, fullSyncPath, and syncWindowFixtureFiles succeed on valid files and reject invalid fds/paths.
     try lm.syncWindowFixtureFiles(a, root, written.dir);
     const missing_path = try std.fmt.allocPrint(a, "{s}/does-not-exist", .{root});
     defer a.free(missing_path);
-    try t.expectError(error.LayerMajorSyncFailed, fullSyncPath(missing_path));
-    try t.expectError(error.CalibCaptureWriteFailed, fullSync(-1));
-    try t.expectError(error.LayerMajorSyncFailed, fullSyncLog(-1));
+    try expectError(error.LayerMajorSyncFailed, fullSyncPath(missing_path));
+    try expectError(error.CalibCaptureWriteFailed, fullSync(-1));
+    try expectError(error.LayerMajorSyncFailed, fullSyncLog(-1));
     try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.OPNOTSUPP)));
     try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.INVAL)));
     try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.NOTTY)));

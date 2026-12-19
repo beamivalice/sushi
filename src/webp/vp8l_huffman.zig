@@ -2,6 +2,7 @@
 //! Zero mutable globals; all tables are `const` or allocator-owned per decode.
 const std = @import("std");
 const limits = @import("limits.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const max_code_length: u8 = 15;
 pub const max_code_length_code_bits: u8 = 7;
@@ -365,7 +366,7 @@ test "BitReader LSB ordering and strict EOF detection" {
     try std.testing.expectEqual(@as(u32, 0b100), try br.readBits(3));
     try std.testing.expectEqual(@as(u32, 0b10110), try br.readBits(5));
     try std.testing.expectEqual(@as(u32, 0b01011001), try br.readBits(8));
-    try std.testing.expectError(error.Truncated, br.readBits(1));
+    try expectError(error.Truncated, br.readBits(1));
 }
 
 test "HuffmanTree canonical 2-level decode and Kraft validation" {
@@ -388,10 +389,10 @@ test "HuffmanTree canonical 2-level decode and Kraft validation" {
     try std.testing.expectEqual(@as(u16, 10), try tree.readSymbol(&br));
 
     // Reject empty, incomplete, over-subscribed, and >max_bits trees.
-    try std.testing.expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 0, 0, 0 }, 15));
-    try std.testing.expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 2, 2, 0 }, 15));
-    try std.testing.expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 1, 1, 1 }, 15));
-    try std.testing.expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 16, 1 }, 15));
+    try expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 0, 0, 0 }, 15));
+    try expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 2, 2, 0 }, 15));
+    try expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 1, 1, 1 }, 15));
+    try expectError(error.CorruptBitstream, buildTree(a, &[_]u8{ 16, 1 }, 15));
 }
 
 test "readTree simple 2-symbol canonical sorting (sym0 > sym1) and duplicate collapse (sym0 == sym1)" {

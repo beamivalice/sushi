@@ -18,6 +18,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Scheme = kv_quant_config.Scheme;
 pub const KVQuantConfig = kv_quant_config.KVQuantConfig;
@@ -819,10 +820,10 @@ test "appendAffineInPlace: bit-exact parity with quantizeAffine + slice_update a
 
         // Validation guards: OOB offset and mismatched destination dtype must fail safely.
         if (B == 1 and c.bits == 8 and c.gs == 64 and c.seq == 4) {
-            try testing.expectError(error.TensorShape, appendAffineInPlace(s, new_k, new_v, &dsts, @intCast(cap - 1), @intCast(cap), c.gs, c.bits));
+            try expectError(error.TensorShape, appendAffineInPlace(s, new_k, new_v, &dsts, @intCast(cap - 1), @intCast(cap), c.gs, c.bits));
             var bad_dsts = dsts;
             bad_dsts[1] = dsts[0]; // uint32 in bfloat16 scale slot
-            try testing.expectError(error.TensorDtype, appendAffineInPlace(s, new_k, new_v, &bad_dsts, @intCast(off), @intCast(cap), c.gs, c.bits));
+            try expectError(error.TensorDtype, appendAffineInPlace(s, new_k, new_v, &bad_dsts, @intCast(off), @intCast(cap), c.gs, c.bits));
         }
     }
 }
@@ -845,8 +846,8 @@ test "kv_quant: packedWords/unpackedDim and KVCache.rowBytes avoid c_int overflo
     defer cache.deinit();
     cache.bound(16);
     const dummy_stream: mlx.mlx_stream = .{ .ctx = null };
-    try testing.expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 65, 64, .bfloat16, dummy_stream));
-    try testing.expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 64, 96, .bfloat16, dummy_stream));
+    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 65, 64, .bfloat16, dummy_stream));
+    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 64, 96, .bfloat16, dummy_stream));
 }
 
 test "appendAffineInPlace: constant 2^110, opposite +-2^127, and NaN groups stay finite (proof/sdpa-kvq/KvAffine.lean: scale_nonzero, code_range)" {
@@ -925,7 +926,7 @@ test "splithunt: KVCache.preallocateGlobalLayer rejects unsupported group_size t
     });
     defer cache.deinit();
     cache.bound(16);
-    try testing.expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 4, 4, .bfloat16, mlx.gpuStream()));
+    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 4, 4, .bfloat16, mlx.gpuStream()));
 }
 
 test "splithunt2: quantizeAffine on engine stream (affine_fc.h) keeps constant 2^110 and +-2^127 groups finite (parity with appendAffineInPlace / KvAffine.lean)" {
