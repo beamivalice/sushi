@@ -184,23 +184,26 @@ const attention_group2 =
     \\}
 ;
 
-// 16-head FP8 MQA via simdgroup_half8x8 -> float (2 H x 4 D SGs, 7,104 B TG).
+// 16-head FP8 MQA via simdgroup_half8x8 -> float (BK=16, 2 H x 4 D SGs, 13,504 B TG).
+// Raw E4M3->half4 decode for K (scale folded in FP32 after QK), 2-row MLP prefetch,
+// full 256-thread parallel softmax (1 thread per (head, key)), double-buffered idx_tg.
 const attention_smat16 =
     \\uint h0=threadgroup_position_in_grid.x*16u, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, lane=tid&31u, sg=tid>>5u;
     \\uint sg_h=sg&1u, sg_d=sg>>1u;
     \\uint visible=uint(start[0])+t+1u, n=min(visible,2048u);
     \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
-    \\constexpr uint KV_STRIDE=264u, S_STRIDE=9u, S_D=8u*S_STRIDE, S_H=4u*S_D+2u;
-    \\constexpr uint P_STRIDE=10u, P_H=8u*P_STRIDE+2u;
+    \\constexpr uint KV_STRIDE=264u, S_STRIDE=16u, S_D=8u*S_STRIDE, S_H=4u*S_D;
+    \\constexpr uint P_STRIDE=16u, P_H=8u*P_STRIDE;
     \\threadgroup uchar* tg_raw=reinterpret_cast<threadgroup uchar*>(tg_mem);
     \\threadgroup half (*kv_tg)[KV_STRIDE]=reinterpret_cast<threadgroup half (*)[KV_STRIDE]>(tg_raw);
-    \\threadgroup float* s_tg=reinterpret_cast<threadgroup float*>(tg_raw+4224u);
-    \\threadgroup half* p_tg=reinterpret_cast<threadgroup half*>(tg_raw+6544u);
-    \\threadgroup float (*alpha_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6880u);
-    \\threadgroup float (*m_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6944u);
-    \\threadgroup float (*z_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+7008u);
-    \\threadgroup uint* idx_tg=reinterpret_cast<threadgroup uint*>(tg_raw+7072u);
+    \\threadgroup float* s_tg=reinterpret_cast<threadgroup float*>(tg_raw+8448u);
+    \\threadgroup half* p_tg=reinterpret_cast<threadgroup half*>(tg_raw+12544u);
+    \\threadgroup float (*kscale_tg)[16]=reinterpret_cast<threadgroup float (*)[16]>(tg_raw+13056u);
+    \\threadgroup float* alpha_tg=reinterpret_cast<threadgroup float*>(tg_raw+13184u);
+    \\threadgroup float* m_tg=reinterpret_cast<threadgroup float*>(tg_raw+13248u);
+    \\threadgroup float* z_tg=reinterpret_cast<threadgroup float*>(tg_raw+13312u);
+    \\threadgroup uint (*idx_tg)[16]=reinterpret_cast<threadgroup uint (*)[16]>(tg_raw+13376u);
     \\uint ki=tid>>5u, kl=tid&31u;
     \\simdgroup_matrix<half,8,8> q_mat[8];
     \\#pragma clang loop unroll(full)
@@ -221,100 +224,131 @@ const attention_smat16 =
     \\#pragma clang loop unroll(full)
     \\for(uint k=0;k<8u;k++) o_mat[k]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     \\if(tid<16u) {
-    \\    m_tg[tid>>3u][tid&7u]=-INFINITY;
-    \\    z_tg[tid>>3u][tid&7u]=0.0f;
+    \\    m_tg[tid]=-INFINITY;
+    \\    z_tg[tid]=0.0f;
+    \\    uint j=(tid<n) ? (visible<=2048u ? tid : uint(ids[size_t(t)*2048u+tid])) : 0xffffffffu;
+    \\    idx_tg[0][tid]=(j<visible) ? j : 0xffffffffu;
     \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\uint row_i=((lane>>2u)&4u)|((lane>>1u)&3u);
     \\uint col_j=((lane>>1u)&4u)|((lane&1u)<<1u);
-    \\for(uint p0=0;p0<n;p0+=8u) {
-    \\    if(tid<8u) {
-    \\        uint p=p0+tid;
-    \\        uint j=(p<n) ? (visible<=2048u ? p : uint(ids[size_t(t)*2048u+p])) : 0xffffffffu;
-    \\        idx_tg[tid]=(j<visible) ? j : 0xffffffffu;
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\uint sm_h=tid>>4u, sm_hh=sm_h>>3u, sm_hr=sm_h&7u, sm_c=tid&15u;
+    \\uint cur=0u;
+    \\for(uint p0=0;p0<n;p0+=16u) {
+    \\    uint pr0=idx_tg[cur][ki], pr1=idx_tg[cur][ki+8u];
     \\    {
-    \\        uint j=idx_tg[ki];
-    \\        half4 h0=half4(0.0h), h1=half4(0.0h);
-    \\        if(j!=0xffffffffu) {
-    \\            const device uchar* row=cache+size_t(j)*528u;
-    \\            float sc=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
-    \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+kl*8u);
-    \\            h0=half4(clamp(m5_decode(as_type<uchar4>(raw.x))*sc,float4(-65504.0f),float4(65504.0f)));
-    \\            h1=half4(clamp(m5_decode(as_type<uchar4>(raw.y))*sc,float4(-65504.0f),float4(65504.0f)));
+    \\        uint2 raw0=uint2(0u), raw1=uint2(0u);
+    \\        float sc0=0.0f, sc1=0.0f;
+    \\        if(pr0!=0xffffffffu) {
+    \\            const device uchar* row=cache+size_t(pr0)*528u;
+    \\            sc0=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
+    \\            raw0=*reinterpret_cast<const device uint2*>(row+kl*8u);
     \\        }
-    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
-    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
+    \\        if(pr1!=0xffffffffu) {
+    \\            const device uchar* row=cache+size_t(pr1)*528u;
+    \\            sc1=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
+    \\            raw1=*reinterpret_cast<const device uint2*>(row+kl*8u);
+    \\        }
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=m5_decode_raw_h4(as_type<uchar4>(raw0.x));
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=m5_decode_raw_h4(as_type<uchar4>(raw0.y));
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u])=m5_decode_raw_h4(as_type<uchar4>(raw1.x));
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u+4u])=m5_decode_raw_h4(as_type<uchar4>(raw1.y));
+    \\        if((kl&15u)==0u) {
+    \\            kscale_tg[kl>>4u][ki]=sc0*16.0f;
+    \\            kscale_tg[kl>>4u][ki+8u]=sc1*16.0f;
+    \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    simdgroup_float8x8 s_acc=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\    simdgroup_float8x8 s_acc0=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\    simdgroup_float8x8 s_acc1=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     \\    #pragma clang loop unroll(full)
     \\    for(uint k=0;k<8u;k++) {
-    \\        simdgroup_matrix<half,8,8> k_mat;
-    \\        simdgroup_load(k_mat,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
-    \\        simdgroup_multiply_accumulate(s_acc,q_mat[k],k_mat,s_acc);
+    \\        simdgroup_matrix<half,8,8> k0, k1;
+    \\        simdgroup_load(k0,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
+    \\        simdgroup_load(k1,&kv_tg[8][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
+    \\        simdgroup_multiply_accumulate(s_acc0,q_mat[k],k0,s_acc0);
+    \\        simdgroup_multiply_accumulate(s_acc1,q_mat[k],k1,s_acc1);
     \\    }
-    \\    simdgroup_store(s_acc,&s_tg[sg_h*S_H+sg_d*S_D],S_STRIDE);
+    \\    simdgroup_store(s_acc0,&s_tg[sg_h*S_H+sg_d*S_D],S_STRIDE);
+    \\    simdgroup_store(s_acc1,&s_tg[sg_h*S_H+sg_d*S_D+8u],S_STRIDE);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(tid<16u) {
-    \\        uint hh=tid>>3u, hr=tid&7u;
-    \\        float sc[8];
-    \\        float block_max=-INFINITY;
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint c=0;c<8u;c++) {
-    \\            uint off=hh*S_H+hr*S_STRIDE+c;
-    \\            float sum=s_tg[off]+s_tg[off+S_D]+s_tg[off+2u*S_D]+s_tg[off+3u*S_D];
-    \\            sc[c]=(idx_tg[c]!=0xffffffffu) ? sum*0.0625f : -INFINITY;
-    \\            block_max=max(block_max,sc[c]);
-    \\        }
-    \\        float prev_m=m_tg[hh][hr], prev_z=z_tg[hh][hr];
+    \\    {
+    \\        uint off=sm_hh*S_H+sm_hr*S_STRIDE+sm_c;
+    \\        float s01=s_tg[off]+s_tg[off+S_D];
+    \\        float s23=s_tg[off+2u*S_D]+s_tg[off+3u*S_D];
+    \\        bool valid=(idx_tg[cur][sm_c]!=0xffffffffu);
+    \\        float sc=valid ? (s01*kscale_tg[0][sm_c]+s23*kscale_tg[1][sm_c]) : -INFINITY;
+    \\        float block_max=sc;
+    \\        block_max=max(block_max,simd_shuffle_xor(block_max,8));
+    \\        block_max=max(block_max,simd_shuffle_xor(block_max,4));
+    \\        block_max=max(block_max,simd_shuffle_xor(block_max,2));
+    \\        block_max=max(block_max,simd_shuffle_xor(block_max,1));
+    \\        float prev_m=m_tg[sm_h], prev_z=z_tg[sm_h];
     \\        float next_m=max(prev_m,block_max);
-    \\        float alpha=1.0f;
-    \\        if(block_max>-INFINITY) {
-    \\            alpha=(prev_z>0.0f) ? precise::exp(prev_m-next_m) : 0.0f;
-    \\            float block_z=0.0f;
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint c=0;c<8u;c++) {
-    \\                float w=(idx_tg[c]!=0xffffffffu) ? precise::exp(sc[c]-next_m) : 0.0f;
-    \\                p_tg[hh*P_H+hr*P_STRIDE+c]=half(w);
-    \\                block_z+=w;
+    \\        float w=(block_max>-INFINITY && valid) ? precise::exp(sc-next_m) : 0.0f;
+    \\        p_tg[sm_h*P_STRIDE+sm_c]=half(w);
+    \\        float block_z=w;
+    \\        block_z+=simd_shuffle_xor(block_z,8);
+    \\        block_z+=simd_shuffle_xor(block_z,4);
+    \\        block_z+=simd_shuffle_xor(block_z,2);
+    \\        block_z+=simd_shuffle_xor(block_z,1);
+    \\        if(sm_c==0u) {
+    \\            float alpha=1.0f;
+    \\            if(block_max>-INFINITY) {
+    \\                alpha=(prev_z>0.0f) ? precise::exp(prev_m-next_m) : 0.0f;
+    \\                m_tg[sm_h]=next_m;
+    \\                z_tg[sm_h]=prev_z*alpha+block_z;
     \\            }
-    \\            m_tg[hh][hr]=next_m;
-    \\            z_tg[hh][hr]=prev_z*alpha+block_z;
-    \\        } else {
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint c=0;c<8u;c++) p_tg[hh*P_H+hr*P_STRIDE+c]=half(0.0f);
+    \\            alpha_tg[sm_h]=alpha;
     \\        }
-    \\        alpha_tg[hh][hr]=alpha;
+    \\    }
+    \\    uint nxt=cur^1u;
+    \\    if(tid<16u) {
+    \\        uint p=p0+16u+tid;
+    \\        uint j=(p<n) ? (visible<=2048u ? p : uint(ids[size_t(t)*2048u+p])) : 0xffffffffu;
+    \\        idx_tg[nxt][tid]=(j<visible) ? j : 0xffffffffu;
     \\    }
     \\    {
-    \\        uint j=idx_tg[ki];
-    \\        half4 h0=half4(0.0h), h1=half4(0.0h);
-    \\        if(j!=0xffffffffu) {
-    \\            const device uchar* row=cache+size_t(j)*528u;
-    \\            float sc=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)];
-    \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
-    \\            h0=half4(clamp(m5_decode(as_type<uchar4>(raw.x))*sc,float4(-65504.0f),float4(65504.0f)));
-    \\            h1=half4(clamp(m5_decode(as_type<uchar4>(raw.y))*sc,float4(-65504.0f),float4(65504.0f)));
+    \\        uint2 vraw0=uint2(0u), vraw1=uint2(0u);
+    \\        float vsc0=0.0f, vsc1=0.0f;
+    \\        if(pr0!=0xffffffffu) {
+    \\            const device uchar* row=cache+size_t(pr0)*528u;
+    \\            vsc0=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)]*256.0f;
+    \\            vraw0=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
     \\        }
-    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
-    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
+    \\        if(pr1!=0xffffffffu) {
+    \\            const device uchar* row=cache+size_t(pr1)*528u;
+    \\            vsc1=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)]*256.0f;
+    \\            vraw1=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
+    \\        }
+    \\        half4 vh00=(pr0!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw0.x)))*vsc0,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
+    \\        half4 vh01=(pr0!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw0.y)))*vsc0,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
+    \\        half4 vh10=(pr1!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw1.x)))*vsc1,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
+    \\        half4 vh11=(pr1!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw1.y)))*vsc1,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=vh00;
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=vh01;
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u])=vh10;
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u+4u])=vh11;
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    float a=alpha_tg[sg_h][row_i];
-    \\    simdgroup_matrix<half,8,8> p_mat;
-    \\    simdgroup_load(p_mat,&p_tg[sg_h*P_H],P_STRIDE);
+    \\    float a=alpha_tg[sg_h*8u+row_i];
+    \\    simdgroup_matrix<half,8,8> p_mat0, p_mat1;
+    \\    simdgroup_load(p_mat0,&p_tg[sg_h*P_H],P_STRIDE);
+    \\    simdgroup_load(p_mat1,&p_tg[sg_h*P_H+8u],P_STRIDE);
     \\    #pragma clang loop unroll(full)
     \\    for(uint k=0;k<8u;k++) {
     \\        o_mat[k].thread_elements()[0]*=a;
     \\        o_mat[k].thread_elements()[1]*=a;
-    \\        simdgroup_matrix<half,8,8> v_mat;
-    \\        simdgroup_load(v_mat,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE);
-    \\        simdgroup_multiply_accumulate(o_mat[k],p_mat,v_mat,o_mat[k]);
+    \\        simdgroup_matrix<half,8,8> v0, v1;
+    \\        simdgroup_load(v0,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE);
+    \\        simdgroup_load(v1,&kv_tg[8][sg_d*64u+k*8u],KV_STRIDE);
+    \\        simdgroup_multiply_accumulate(o_mat[k],p_mat0,v0,o_mat[k]);
+    \\        simdgroup_multiply_accumulate(o_mat[k],p_mat1,v1,o_mat[k]);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    cur=nxt;
     \\}
-    \\float denom=z_tg[sg_h][row_i];
+    \\float denom=z_tg[sg_h*8u+row_i];
     \\float inv_z=denom>0.0f ? (1.0f/denom) : 0.0f;
     \\size_t out_row=base+(sg_h*8u+row_i)*256u+sg_d*64u+col_j;
     \\#pragma clang loop unroll(full)
@@ -326,7 +360,7 @@ const attention_smat16 =
 ;
 
 pub const attention_source =
-    \\alignas(16) threadgroup uint4 tg_mem[444];
+    \\alignas(16) threadgroup uint4 tg_mem[844];
     \\if(FP8 && threadgroups_per_grid.x*16u==uint(N_HEADS)) {
 ++ "\n" ++ attention_smat16 ++ "\n" ++
     \\} else if(FP8 && threadgroups_per_grid.x*2u==uint(N_HEADS)) {
@@ -574,7 +608,13 @@ pub const mma_source =
     \\}
 ;
 
-const attn_header = "#include <metal_simdgroup_matrix>\n" ++ idx.fp8_header;
+const attn_header = "#include <metal_simdgroup_matrix>\n" ++ idx.fp8_header ++ "\n" ++
+    \\inline half4 m5_decode_raw_h4(uchar4 x) {
+    \\    ushort4 m=ushort4(x)&ushort(127);
+    \\    ushort4 bits=(m<<7)|((ushort4(x)&ushort(128))<<8);
+    \\    return select(as_type<half4>(bits),half4(NAN),m==ushort(127));
+    \\}
+;
 
 const slab_helpers =
     \\inline uint m5_slab_resolve_id(
@@ -824,7 +864,9 @@ const attention_group2_slab =
     \\}
 ;
 
-// 16-head FP8 paged MQA via simdgroup_half8x8 -> float (Apple7-safe, 256 thr, 7,104 B TG).
+// 16-head FP8 paged MQA via simdgroup_half8x8 -> float (BK=16, 256 thr, 13,504 B TG).
+// Raw E4M3->half4 decode for K (scale folded in FP32 after QK), 2-row MLP prefetch,
+// full 256-thread parallel softmax (1 thread per (head, key)), double-buffered idx_tg.
 const attention_smat16_slab =
     \\uint h0=threadgroup_position_in_grid.x*16u, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, lane=tid&31u, sg=tid>>5u;
@@ -832,16 +874,17 @@ const attention_smat16_slab =
     \\uint visible=uint(meta[0])+t+1u, n=min(visible,2048u);
     \\uint mode=uint(meta[1]), lut_off=uint(meta[2]), max_pages=uint(meta[3]), n_slabs=uint(meta[4]);
     \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
-    \\constexpr uint KV_STRIDE=264u, S_STRIDE=9u, S_D=8u*S_STRIDE, S_H=4u*S_D+2u;
-    \\constexpr uint P_STRIDE=10u, P_H=8u*P_STRIDE+2u;
+    \\constexpr uint KV_STRIDE=264u, S_STRIDE=16u, S_D=8u*S_STRIDE, S_H=4u*S_D;
+    \\constexpr uint P_STRIDE=16u, P_H=8u*P_STRIDE;
     \\threadgroup uchar* tg_raw=reinterpret_cast<threadgroup uchar*>(tg_mem);
     \\threadgroup half (*kv_tg)[KV_STRIDE]=reinterpret_cast<threadgroup half (*)[KV_STRIDE]>(tg_raw);
-    \\threadgroup float* s_tg=reinterpret_cast<threadgroup float*>(tg_raw+4224u);
-    \\threadgroup half* p_tg=reinterpret_cast<threadgroup half*>(tg_raw+6544u);
-    \\threadgroup float (*alpha_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6880u);
-    \\threadgroup float (*m_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6944u);
-    \\threadgroup float (*z_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+7008u);
-    \\threadgroup uint* idx_tg=reinterpret_cast<threadgroup uint*>(tg_raw+7072u);
+    \\threadgroup float* s_tg=reinterpret_cast<threadgroup float*>(tg_raw+8448u);
+    \\threadgroup half* p_tg=reinterpret_cast<threadgroup half*>(tg_raw+12544u);
+    \\threadgroup float (*kscale_tg)[16]=reinterpret_cast<threadgroup float (*)[16]>(tg_raw+13056u);
+    \\threadgroup float* alpha_tg=reinterpret_cast<threadgroup float*>(tg_raw+13184u);
+    \\threadgroup float* m_tg=reinterpret_cast<threadgroup float*>(tg_raw+13248u);
+    \\threadgroup float* z_tg=reinterpret_cast<threadgroup float*>(tg_raw+13312u);
+    \\threadgroup uint (*idx_tg)[16]=reinterpret_cast<threadgroup uint (*)[16]>(tg_raw+13376u);
     \\uint ki=tid>>5u, kl=tid&31u;
     \\simdgroup_matrix<half,8,8> q_mat[8];
     \\#pragma clang loop unroll(full)
@@ -862,99 +905,129 @@ const attention_smat16_slab =
     \\#pragma clang loop unroll(full)
     \\for(uint k=0;k<8u;k++) o_mat[k]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     \\if(tid<16u) {
-    \\    m_tg[tid>>3u][tid&7u]=-INFINITY;
-    \\    z_tg[tid>>3u][tid&7u]=0.0f;
+    \\    m_tg[tid]=-INFINITY;
+    \\    z_tg[tid]=0.0f;
+    \\    idx_tg[0][tid]=(tid<n) ? m5_slab_resolve(page_lut,ids,t,tid,visible,mode,lut_off,max_pages,n_slabs,true) : 0xffffffffu;
     \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\uint row_i=((lane>>2u)&4u)|((lane>>1u)&3u);
     \\uint col_j=((lane>>1u)&4u)|((lane&1u)<<1u);
-    \\for(uint p0=0;p0<n;p0+=8u) {
-    \\    if(tid<8u) {
-    \\        uint p=p0+tid;
-    \\        idx_tg[tid]=(p<n) ? m5_slab_resolve(page_lut,ids,t,p,visible,mode,lut_off,max_pages,n_slabs,true) : 0xffffffffu;
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\uint sm_h=tid>>4u, sm_hh=sm_h>>3u, sm_hr=sm_h&7u, sm_c=tid&15u;
+    \\uint cur=0u;
+    \\for(uint p0=0;p0<n;p0+=16u) {
+    \\    uint pr0=idx_tg[cur][ki], pr1=idx_tg[cur][ki+8u];
     \\    {
-    \\        uint pr=idx_tg[ki];
-    \\        half4 h0=half4(0.0h), h1=half4(0.0h);
-    \\        if(pr!=0xffffffffu) {
-    \\            const device uchar* row=m5_slab_ptr(cache,pr,true);
-    \\            float sc=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
-    \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+kl*8u);
-    \\            h0=half4(clamp(m5_decode(as_type<uchar4>(raw.x))*sc,float4(-65504.0f),float4(65504.0f)));
-    \\            h1=half4(clamp(m5_decode(as_type<uchar4>(raw.y))*sc,float4(-65504.0f),float4(65504.0f)));
+    \\        uint2 raw0=uint2(0u), raw1=uint2(0u);
+    \\        float sc0=0.0f, sc1=0.0f;
+    \\        if(pr0!=0xffffffffu) {
+    \\            const device uchar* row=m5_slab_ptr(cache,pr0,true);
+    \\            sc0=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
+    \\            raw0=*reinterpret_cast<const device uint2*>(row+kl*8u);
     \\        }
-    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
-    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
+    \\        if(pr1!=0xffffffffu) {
+    \\            const device uchar* row=m5_slab_ptr(cache,pr1,true);
+    \\            sc1=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
+    \\            raw1=*reinterpret_cast<const device uint2*>(row+kl*8u);
+    \\        }
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=m5_decode_raw_h4(as_type<uchar4>(raw0.x));
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=m5_decode_raw_h4(as_type<uchar4>(raw0.y));
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u])=m5_decode_raw_h4(as_type<uchar4>(raw1.x));
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u+4u])=m5_decode_raw_h4(as_type<uchar4>(raw1.y));
+    \\        if((kl&15u)==0u) {
+    \\            kscale_tg[kl>>4u][ki]=sc0*16.0f;
+    \\            kscale_tg[kl>>4u][ki+8u]=sc1*16.0f;
+    \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    simdgroup_float8x8 s_acc=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\    simdgroup_float8x8 s_acc0=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    \\    simdgroup_float8x8 s_acc1=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     \\    #pragma clang loop unroll(full)
     \\    for(uint k=0;k<8u;k++) {
-    \\        simdgroup_matrix<half,8,8> k_mat;
-    \\        simdgroup_load(k_mat,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
-    \\        simdgroup_multiply_accumulate(s_acc,q_mat[k],k_mat,s_acc);
+    \\        simdgroup_matrix<half,8,8> k0, k1;
+    \\        simdgroup_load(k0,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
+    \\        simdgroup_load(k1,&kv_tg[8][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
+    \\        simdgroup_multiply_accumulate(s_acc0,q_mat[k],k0,s_acc0);
+    \\        simdgroup_multiply_accumulate(s_acc1,q_mat[k],k1,s_acc1);
     \\    }
-    \\    simdgroup_store(s_acc,&s_tg[sg_h*S_H+sg_d*S_D],S_STRIDE);
+    \\    simdgroup_store(s_acc0,&s_tg[sg_h*S_H+sg_d*S_D],S_STRIDE);
+    \\    simdgroup_store(s_acc1,&s_tg[sg_h*S_H+sg_d*S_D+8u],S_STRIDE);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(tid<16u) {
-    \\        uint hh=tid>>3u, hr=tid&7u;
-    \\        float sc[8];
-    \\        float block_max=-INFINITY;
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint c=0;c<8u;c++) {
-    \\            uint off=hh*S_H+hr*S_STRIDE+c;
-    \\            float sum=s_tg[off]+s_tg[off+S_D]+s_tg[off+2u*S_D]+s_tg[off+3u*S_D];
-    \\            sc[c]=(idx_tg[c]!=0xffffffffu) ? sum*0.0625f : -INFINITY;
-    \\            block_max=max(block_max,sc[c]);
-    \\        }
-    \\        float prev_m=m_tg[hh][hr], prev_z=z_tg[hh][hr];
+    \\    {
+    \\        uint off=sm_hh*S_H+sm_hr*S_STRIDE+sm_c;
+    \\        float s01=s_tg[off]+s_tg[off+S_D];
+    \\        float s23=s_tg[off+2u*S_D]+s_tg[off+3u*S_D];
+    \\        bool valid=(idx_tg[cur][sm_c]!=0xffffffffu);
+    \\        float sc=valid ? (s01*kscale_tg[0][sm_c]+s23*kscale_tg[1][sm_c]) : -INFINITY;
+    \\        float block_max=sc;
+    \\        block_max=max(block_max,simd_shuffle_xor(block_max,8));
+    \\        block_max=max(block_max,simd_shuffle_xor(block_max,4));
+    \\        block_max=max(block_max,simd_shuffle_xor(block_max,2));
+    \\        block_max=max(block_max,simd_shuffle_xor(block_max,1));
+    \\        float prev_m=m_tg[sm_h], prev_z=z_tg[sm_h];
     \\        float next_m=max(prev_m,block_max);
-    \\        float alpha=1.0f;
-    \\        if(block_max>-INFINITY) {
-    \\            alpha=(prev_z>0.0f) ? precise::exp(prev_m-next_m) : 0.0f;
-    \\            float block_z=0.0f;
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint c=0;c<8u;c++) {
-    \\                float w=(idx_tg[c]!=0xffffffffu) ? precise::exp(sc[c]-next_m) : 0.0f;
-    \\                p_tg[hh*P_H+hr*P_STRIDE+c]=half(w);
-    \\                block_z+=w;
+    \\        float w=(block_max>-INFINITY && valid) ? precise::exp(sc-next_m) : 0.0f;
+    \\        p_tg[sm_h*P_STRIDE+sm_c]=half(w);
+    \\        float block_z=w;
+    \\        block_z+=simd_shuffle_xor(block_z,8);
+    \\        block_z+=simd_shuffle_xor(block_z,4);
+    \\        block_z+=simd_shuffle_xor(block_z,2);
+    \\        block_z+=simd_shuffle_xor(block_z,1);
+    \\        if(sm_c==0u) {
+    \\            float alpha=1.0f;
+    \\            if(block_max>-INFINITY) {
+    \\                alpha=(prev_z>0.0f) ? precise::exp(prev_m-next_m) : 0.0f;
+    \\                m_tg[sm_h]=next_m;
+    \\                z_tg[sm_h]=prev_z*alpha+block_z;
     \\            }
-    \\            m_tg[hh][hr]=next_m;
-    \\            z_tg[hh][hr]=prev_z*alpha+block_z;
-    \\        } else {
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint c=0;c<8u;c++) p_tg[hh*P_H+hr*P_STRIDE+c]=half(0.0f);
+    \\            alpha_tg[sm_h]=alpha;
     \\        }
-    \\        alpha_tg[hh][hr]=alpha;
+    \\    }
+    \\    uint nxt=cur^1u;
+    \\    if(tid<16u) {
+    \\        uint p=p0+16u+tid;
+    \\        idx_tg[nxt][tid]=(p<n) ? m5_slab_resolve(page_lut,ids,t,p,visible,mode,lut_off,max_pages,n_slabs,true) : 0xffffffffu;
     \\    }
     \\    {
-    \\        uint pr=idx_tg[ki];
-    \\        half4 h0=half4(0.0h), h1=half4(0.0h);
-    \\        if(pr!=0xffffffffu) {
-    \\            const device uchar* row=m5_slab_ptr(cache,pr,true);
-    \\            float sc=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)];
-    \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
-    \\            h0=half4(clamp(m5_decode(as_type<uchar4>(raw.x))*sc,float4(-65504.0f),float4(65504.0f)));
-    \\            h1=half4(clamp(m5_decode(as_type<uchar4>(raw.y))*sc,float4(-65504.0f),float4(65504.0f)));
+    \\        uint2 vraw0=uint2(0u), vraw1=uint2(0u);
+    \\        float vsc0=0.0f, vsc1=0.0f;
+    \\        if(pr0!=0xffffffffu) {
+    \\            const device uchar* row=m5_slab_ptr(cache,pr0,true);
+    \\            vsc0=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)]*256.0f;
+    \\            vraw0=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
     \\        }
-    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
-    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
+    \\        if(pr1!=0xffffffffu) {
+    \\            const device uchar* row=m5_slab_ptr(cache,pr1,true);
+    \\            vsc1=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)]*256.0f;
+    \\            vraw1=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
+    \\        }
+    \\        half4 vh00=(pr0!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw0.x)))*vsc0,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
+    \\        half4 vh01=(pr0!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw0.y)))*vsc0,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
+    \\        half4 vh10=(pr1!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw1.x)))*vsc1,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
+    \\        half4 vh11=(pr1!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw1.y)))*vsc1,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=vh00;
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=vh01;
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u])=vh10;
+    \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u+4u])=vh11;
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    float a=alpha_tg[sg_h][row_i];
-    \\    simdgroup_matrix<half,8,8> p_mat;
-    \\    simdgroup_load(p_mat,&p_tg[sg_h*P_H],P_STRIDE);
+    \\    float a=alpha_tg[sg_h*8u+row_i];
+    \\    simdgroup_matrix<half,8,8> p_mat0, p_mat1;
+    \\    simdgroup_load(p_mat0,&p_tg[sg_h*P_H],P_STRIDE);
+    \\    simdgroup_load(p_mat1,&p_tg[sg_h*P_H+8u],P_STRIDE);
     \\    #pragma clang loop unroll(full)
     \\    for(uint k=0;k<8u;k++) {
     \\        o_mat[k].thread_elements()[0]*=a;
     \\        o_mat[k].thread_elements()[1]*=a;
-    \\        simdgroup_matrix<half,8,8> v_mat;
-    \\        simdgroup_load(v_mat,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE);
-    \\        simdgroup_multiply_accumulate(o_mat[k],p_mat,v_mat,o_mat[k]);
+    \\        simdgroup_matrix<half,8,8> v0, v1;
+    \\        simdgroup_load(v0,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE);
+    \\        simdgroup_load(v1,&kv_tg[8][sg_d*64u+k*8u],KV_STRIDE);
+    \\        simdgroup_multiply_accumulate(o_mat[k],p_mat0,v0,o_mat[k]);
+    \\        simdgroup_multiply_accumulate(o_mat[k],p_mat1,v1,o_mat[k]);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    cur=nxt;
     \\}
-    \\float denom=z_tg[sg_h][row_i];
+    \\float denom=z_tg[sg_h*8u+row_i];
     \\float inv_z=denom>0.0f ? (1.0f/denom) : 0.0f;
     \\size_t out_row=base+(sg_h*8u+row_i)*256u+sg_d*64u+col_j;
     \\#pragma clang loop unroll(full)
@@ -966,7 +1039,7 @@ const attention_smat16_slab =
 ;
 
 pub const attention_slab_source =
-    \\alignas(16) threadgroup uint4 tg_mem[444];
+    \\alignas(16) threadgroup uint4 tg_mem[844];
     \\if(FP8 && threadgroups_per_grid.x*16u==uint(N_HEADS)) {
 ++ "\n" ++ attention_smat16_slab ++ "\n" ++
     \\} else if(FP8 && threadgroups_per_grid.x*2u==uint(N_HEADS)) {

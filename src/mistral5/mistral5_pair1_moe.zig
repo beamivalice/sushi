@@ -321,53 +321,95 @@ const simd =
     \\
 ;
 
-// Four SIMD groups share one 16x16 PAIR1 activation tile in TG memory (512 B).
+// Four SIMD groups each own one 32-col super-tile (128 cols per TG, BK=64).
+// Shared activation buffer is padded to stride 72 halves (2,304 B, 16-byte aligned).
 const matrix_header = window_header ++
-    \\inline void project(const device half* x,const device uint* tiles,const device uint* order,device float* y,
-    \\    threadgroup half* x_tg,uint first,uint stop,uint pitch,uint outPitch,uint K,uint W,uint col,uint lane,uint sg,bool down) {
+    \\template<uint N> inline void project(const device half* x,const device uint* tiles,const device uint* order,device float* y,
+    \\    threadgroup uint4* x_tg4,uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,uint sg,bool down) {
+    \\    uint W=N?N/2:words;
     \\    constant uint* book=m5_books[W-12];
+    \\    threadgroup half* x_tg=(threadgroup half*)x_tg4;
     \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=((lane>>2)&2)*2+(lane&1)*2;
-    \\    M5Window win(2*W,4*(fm*4+fn/2)+2*(sg&1)+1,1);
-    \\    uint tid=sg*32+lane,sr=tid>>3,sc=(tid&7u)<<1;
+    \\    M5Window win0(2*W,4*(fm*4+fn/2)+1,1);
+    \\    M5Window win1(2*W,4*(fm*4+fn/2)+3,1);
+    \\    uint tid=sg*32+lane,sr=tid>>3,sc=(tid&7u)<<3;
     \\    bool has_m1=first+8<stop;
     \\    const device half* x_row=x+size_t(min(first+sr,stop-1))*pitch*(down?2:1)+sc;
-    \\    tiles+=(sg>>1)*W;
-    \\    simdgroup_matrix<float,8,8> acc0=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    \\    simdgroup_matrix<float,8,8> acc1=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    \\    for(uint k=0;k<K;k+=16) {
+    \\    simdgroup_matrix<float,8,8> acc0[4];
+    \\    simdgroup_matrix<float,8,8> acc1[4];
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint t=0;t<4;t++) {
+    \\        acc0[t]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\        acc1[t]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\    }
+    \\    for(uint k=0;k<K;k+=64) {
     \\        if(k>0) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        if(sr<8 || has_m1) {
-    \\            *(threadgroup half2*)(x_tg+sr*16+sc)=*(const device half2*)(x_row+(down?(k+(k&~127u)):k));
+    \\            x_tg4[sr*9+(tid&7u)]=*(const device uint4*)(x_row+(down?(k+(k&~127u)):k));
     \\        }
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        half4 weights=win.read(tiles,book);
-    \\        tiles+=2*W;
     \\        #pragma clang loop unroll(full)
-    \\        for(uint d=0;d<2;d++) {
-    \\            simdgroup_matrix<half,8,8> a,v0;
-    \\            half2 p=d?weights.zw:weights.xy;
-    \\            a.thread_elements()[0]=p.x;
-    \\            a.thread_elements()[1]=p.y;
-    \\            uint kc=8*d+fm;
-    \\            v0.thread_elements()[0]=x_tg[fn*16+kc];
-    \\            v0.thread_elements()[1]=x_tg[(fn+1)*16+kc];
-    \\            simdgroup_multiply_accumulate(acc0,a,v0,acc0);
-    \\            if(has_m1) {
-    \\                simdgroup_matrix<half,8,8> v1;
-    \\                v1.thread_elements()[0]=x_tg[(8+fn)*16+kc];
-    \\                v1.thread_elements()[1]=x_tg[(9+fn)*16+kc];
-    \\                simdgroup_multiply_accumulate(acc1,a,v1,acc1);
+    \\        for(uint sub=0;sub<4;sub++) {
+    \\            half4 w0=win0.read(tiles,book);
+    \\            half4 w1=win1.read(tiles,book);
+    \\            half4 w2=win0.read(tiles+W,book);
+    \\            half4 w3=win1.read(tiles+W,book);
+    \\            tiles+=2*W;
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint d=0;d<2;d++) {
+    \\                uint kc=sub*16+8*d+fm;
+    \\                simdgroup_matrix<half,8,8> v0,v1,a;
+    \\                v0.thread_elements()[0]=x_tg[fn*72+kc];
+    \\                v0.thread_elements()[1]=x_tg[(fn+1)*72+kc];
+    \\                if(has_m1) {
+    \\                    v1.thread_elements()[0]=x_tg[(8+fn)*72+kc];
+    \\                    v1.thread_elements()[1]=x_tg[(9+fn)*72+kc];
+    \\                }
+    \\                half2 p0=d?w0.zw:w0.xy;
+    \\                a.thread_elements()[0]=p0.x;
+    \\                a.thread_elements()[1]=p0.y;
+    \\                simdgroup_multiply_accumulate(acc0[0],a,v0,acc0[0]);
+    \\                if(has_m1) simdgroup_multiply_accumulate(acc1[0],a,v1,acc1[0]);
+    \\                half2 p1=d?w1.zw:w1.xy;
+    \\                a.thread_elements()[0]=p1.x;
+    \\                a.thread_elements()[1]=p1.y;
+    \\                simdgroup_multiply_accumulate(acc0[1],a,v0,acc0[1]);
+    \\                if(has_m1) simdgroup_multiply_accumulate(acc1[1],a,v1,acc1[1]);
+    \\                half2 p2=d?w2.zw:w2.xy;
+    \\                a.thread_elements()[0]=p2.x;
+    \\                a.thread_elements()[1]=p2.y;
+    \\                simdgroup_multiply_accumulate(acc0[2],a,v0,acc0[2]);
+    \\                if(has_m1) simdgroup_multiply_accumulate(acc1[2],a,v1,acc1[2]);
+    \\                half2 p3=d?w3.zw:w3.xy;
+    \\                a.thread_elements()[0]=p3.x;
+    \\                a.thread_elements()[1]=p3.y;
+    \\                simdgroup_multiply_accumulate(acc0[3],a,v0,acc0[3]);
+    \\                if(has_m1) simdgroup_multiply_accumulate(acc1[3],a,v1,acc1[3]);
     \\            }
     \\        }
     \\    }
+    \\    #pragma clang loop unroll(full)
     \\    for(uint i=0;i<2;i++) {
     \\        uint r=first+fn+i;
-    \\        if(r<stop) y[size_t(down?order[r]:r)*outPitch+col+fm]=acc0.thread_elements()[i];
+    \\        if(r<stop) {
+    \\            device float* dst=y+size_t(down?order[r]:r)*outPitch+col+fm;
+    \\            dst[0]=acc0[0].thread_elements()[i];
+    \\            dst[8]=acc0[1].thread_elements()[i];
+    \\            dst[16]=acc0[2].thread_elements()[i];
+    \\            dst[24]=acc0[3].thread_elements()[i];
+    \\        }
     \\    }
     \\    if(has_m1) {
+    \\        #pragma clang loop unroll(full)
     \\        for(uint i=0;i<2;i++) {
     \\            uint r=first+8+fn+i;
-    \\            if(r<stop) y[size_t(down?order[r]:r)*outPitch+col+fm]=acc1.thread_elements()[i];
+    \\            if(r<stop) {
+    \\                device float* dst=y+size_t(down?order[r]:r)*outPitch+col+fm;
+    \\                dst[0]=acc1[0].thread_elements()[i];
+    \\                dst[8]=acc1[1].thread_elements()[i];
+    \\                dst[16]=acc1[2].thread_elements()[i];
+    \\                dst[24]=acc1[3].thread_elements()[i];
+    \\            }
     \\        }
     \\    }
     \\}
@@ -375,11 +417,10 @@ const matrix_header = window_header ++
 ;
 
 const sorted_gemm = "constexpr uint DIV=1; constexpr bool sorted=true;\n" ++ gemm;
-const smat = "constexpr uint DIV=4; constexpr bool sorted=true;\n" ++ gemm ++
-    \\threadgroup half2 x_tg2[128];
-    \\project((const device half*)x,tiles,order,y,(threadgroup half*)x_tg2,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN);
+const smat = sorted_gemm ++
+    \\threadgroup uint4 x_tg4[16*9];
     \\
-;
+++ byRate("((const device half*)x,tiles,order,y,x_tg4,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
 
 const nax_header = window_header ++
     \\template<uint N> inline void project(const device char* x,const device float* xs,const device uint* tiles,const device uint* order,
@@ -670,7 +711,7 @@ const Run = struct {
         defer if (!second and path == .int8) api.free(tmp[1]);
 
         var cfg: api.KernelConfig = .{
-            .grid = .{ if (path == .int8) n else if (path == .matrix) n * 4 else @divTrunc(n + 63, 64) * 128, r.capacity, 1 },
+            .grid = .{ if (path == .decode) @divTrunc(n + 63, 64) * 128 else n, r.capacity, 1 },
             .group = .{ 128, 1, 1 },
         };
         try cfg.addTemplate("DOWN", .{ .boolean = second });
@@ -1005,7 +1046,7 @@ pub fn testFlashNonNaxPair1() !void {
         try std.testing.expectEqual(n, ((tag[1] & 31) + 1) * 2);
         try std.testing.expectEqual(@as(u32, 44), ((tag[2] & 31) + 1) * 2);
     }
-    // Non-NAX dispatch uses dynamic W (no byRate fallback) for both 16-col decode and matrix paths.
+    // Non-NAX decode uses dynamic W; matrix uses byRate with project<0> fallback for all other rates.
     try std.testing.expectEqual(Path.decode, selectPath(1, false));
     try std.testing.expectEqual(Path.decode, selectPath(24, false));
     try std.testing.expectEqual(Path.matrix, selectPath(25, false));

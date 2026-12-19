@@ -1030,7 +1030,7 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\const int N = w_shape[0];
     \\const int K_words = w_shape[1];
     \\const int G = K >> 7;
-    \\constexpr int BM = 64;
+    \\constexpr int BM = 128;
     \\constexpr int BN = 64;
     \\constexpr int BK = 32;
     \\constexpr int X_STRIDE = BK + 8;
@@ -1053,91 +1053,113 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\  float out[8][8][OUT_STRIDE];
     \\} tg __attribute__((aligned(16)));
     \\
-    \\simdgroup_float8x8 acc[2][4];
+    \\simdgroup_float8x8 acc[4][4];
     \\#pragma clang loop unroll(full)
-    \\for (short im = 0; im < 2; im++) {
+    \\for (short im = 0; im < 4; im++) {
     \\  #pragma clang loop unroll(full)
     \\  for (short in = 0; in < 4; in++) {
     \\    acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     \\  }
     \\}
     \\
-    \\const bool w_active = tid < 128u;
-    \\const uint xtid = w_active ? 0u : (tid - 128u);
-    \\const uint x_r = xtid >> 1u;
-    \\const uint x_sub = xtid & 1u;
+    \\// Symmetric cooperative load across all 256 threads (zero idle SGs):
+    \\// - Each thread loads 16 activations into X_tg[128][32].
+    \\// - Each thread decodes 8 weights into W_tg[64][32] (half the W-decode work
+    \\//   per thread and 2x higher FLOPs/dequant from BM=128 reuse).
+    \\const uint x_r = tid >> 1u;
+    \\const uint x_sub = tid & 1u;
     \\const int gm = tg_m + int(x_r);
-    \\const bool valid_m = !w_active && (gm < M);
+    \\const bool valid_m = (gm < M);
+    \\const device T* x_row = valid_m ? (x + int64_t(gm) * K + int(x_sub * 16u)) : x;
     \\
-    \\const uint w_r = tid >> 1u;
-    \\const uint w_sub = tid & 1u;
+    \\const uint w_r = tid >> 2u;
+    \\const uint w_q = tid & 3u;
+    \\const uint w_hi = w_q & 1u;
+    \\const uint w_sub16_off = w_q >> 1u;
+    \\const uint w_pm_shift = w_hi * 8u;
     \\const int wn = tg_n + int(w_r);
-    \\const bool valid_n = w_active && (wn < N);
+    \\const bool valid_n = (wn < N);
     \\const int safe_n = valid_n ? wn : (N - 1);
     \\const device uint* w_row = (const device uint*)(w + int64_t(safe_n) * K_words);
     \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
+    \\threadgroup half4* w_dst = (threadgroup half4*)(&tg.s.W[w_r][w_q * 8u]);
+    \\threadgroup half4* x_dst = (threadgroup half4*)(&tg.s.X[x_r][x_sub * 16u]);
     \\
     \\for (int g = 0; g < G; g++) {
     \\  const uint meta_u16 = valid_n ? uint(meta_ptr[g]) : 0u;
+    \\  const uint code_hi = (meta_u16 >> 12u) * 8u;
+    \\  const uint code_mid = meta_u16 >> 8u;
+    \\  const uint code_lo = uint(g1_low[(meta_u16 >> 4u) & 15u]);
+    \\  const constant half* w_book = FAST6_G1_BOOK_F16 + ((meta_u16 & 15u) << 7u);
     \\  const device uint* blk_ptr = w_row + int64_t(g) * 24;
+    \\  const device ushort* l_ptr = (const device ushort*)(blk_ptr + 16);
     \\  #pragma clang loop unroll(disable)
     \\  for (int sub = 0; sub < 4; sub++) {
     \\    const int k_base = g * 128 + sub * BK;
-    \\    // Split cooperative loads cleanly across both 128-thread halves (uniform per SG):
-    \\    // sg 0..3 decode W_tg[64][32] while sg 4..7 load X_tg[64][32] in parallel.
-    \\    if (w_active) {
-    \\      half4 q0 = half4(0.0h), q1 = half4(0.0h), q2 = half4(0.0h), q3 = half4(0.0h);
-    \\      if (valid_n) {
-    \\        const uint lk = uint(sub * 2) + w_sub;
-    \\        fast6_g1_decode16(fast6_g1_load16(blk_ptr, meta_u16, lk), FAST6_G1_BOOK_F16, lk, q0, q1, q2, q3);
-    \\      }
-    \\      threadgroup half4* w_dst = (threadgroup half4*)(&tg.s.W[w_r][w_sub * 16u]);
-    \\      w_dst[0] = q0;
-    \\      w_dst[1] = q1;
-    \\      w_dst[2] = q2;
-    \\      w_dst[3] = q3;
-    \\    } else {
-    \\      half4 x0 = half4(0.0h), x1 = half4(0.0h), x2 = half4(0.0h), x3 = half4(0.0h);
-    \\      if (valid_m) {
-    \\        const device T* xp = x + int64_t(gm) * K + k_base + int(x_sub * 16u);
-    \\        if constexpr (sizeof(T) == 2) {
-    \\          const uint4 p0 = ((const device uint4*)xp)[0];
-    \\          const uint4 p1 = ((const device uint4*)xp)[1];
-    \\          x0 = half4(clamp(float4(as_type<vec<T, 4>>(p0.xy)), float4(-65504.0f), float4(65504.0f)));
-    \\          x1 = half4(clamp(float4(as_type<vec<T, 4>>(p0.zw)), float4(-65504.0f), float4(65504.0f)));
-    \\          x2 = half4(clamp(float4(as_type<vec<T, 4>>(p1.xy)), float4(-65504.0f), float4(65504.0f)));
-    \\          x3 = half4(clamp(float4(as_type<vec<T, 4>>(p1.zw)), float4(-65504.0f), float4(65504.0f)));
-    \\        } else {
-    \\          const float4 v0 = ((const device float4*)xp)[0];
-    \\          const float4 v1 = ((const device float4*)xp)[1];
-    \\          const float4 v2 = ((const device float4*)xp)[2];
-    \\          const float4 v3 = ((const device float4*)xp)[3];
-    \\          x0 = half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
-    \\          x1 = half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
-    \\          x2 = half4(clamp(v2, float4(-65504.0f), float4(65504.0f)));
-    \\          x3 = half4(clamp(v3, float4(-65504.0f), float4(65504.0f)));
-    \\        }
-    \\      }
-    \\      threadgroup half4* x_dst = (threadgroup half4*)(&tg.s.X[x_r][x_sub * 16u]);
-    \\      x_dst[0] = x0;
-    \\      x_dst[1] = x1;
-    \\      x_dst[2] = x2;
-    \\      x_dst[3] = x3;
+    \\    // Issue X global loads and W packed loads together before LUT gathers.
+    \\    half4 q0 = half4(0.0h), q1 = half4(0.0h);
+    \\    uint w_h = 0u, w_l = 0u;
+    \\    if (valid_n) {
+    \\      const uint q_idx = uint(sub * 4) + w_q;
+    \\      w_h = blk_ptr[q_idx];
+    \\      w_l = uint(l_ptr[q_idx]);
     \\    }
+    \\    half4 x0 = half4(0.0h), x1 = half4(0.0h), x2 = half4(0.0h), x3 = half4(0.0h);
+    \\    if (valid_m) {
+    \\      const device T* xp = x_row + k_base;
+    \\      if constexpr (sizeof(T) == 2) {
+    \\        const uint4 p0 = ((const device uint4*)xp)[0];
+    \\        const uint4 p1 = ((const device uint4*)xp)[1];
+    \\        x0 = half4(clamp(float4(as_type<vec<T, 4>>(p0.xy)), float4(-65504.0f), float4(65504.0f)));
+    \\        x1 = half4(clamp(float4(as_type<vec<T, 4>>(p0.zw)), float4(-65504.0f), float4(65504.0f)));
+    \\        x2 = half4(clamp(float4(as_type<vec<T, 4>>(p1.xy)), float4(-65504.0f), float4(65504.0f)));
+    \\        x3 = half4(clamp(float4(as_type<vec<T, 4>>(p1.zw)), float4(-65504.0f), float4(65504.0f)));
+    \\      } else {
+    \\        const float4 v0 = ((const device float4*)xp)[0];
+    \\        const float4 v1 = ((const device float4*)xp)[1];
+    \\        const float4 v2 = ((const device float4*)xp)[2];
+    \\        const float4 v3 = ((const device float4*)xp)[3];
+    \\        x0 = half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
+    \\        x1 = half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
+    \\        x2 = half4(clamp(v2, float4(-65504.0f), float4(65504.0f)));
+    \\        x3 = half4(clamp(v3, float4(-65504.0f), float4(65504.0f)));
+    \\      }
+    \\    }
+    \\    x_dst[0] = x0;
+    \\    x_dst[1] = x1;
+    \\    x_dst[2] = x2;
+    \\    x_dst[3] = x3;
+    \\    if (valid_n) {
+    \\      const uint sub16 = uint(sub * 2) + w_sub16_off;
+    \\      const uint inv = popcount(code_mid & (8u | sub16)) & 1u;
+    \\      const uint mask16 = uint(g1_high[code_hi + sub16]) ^ code_lo ^ (0u - inv);
+    \\      const uint pm8 = (mask16 >> w_pm_shift) & 0xFFu;
+    \\      q0 = fast6_g1_decode4(w_book, ushort(w_h & 0xFFFFu), uchar(w_l & 0xFFu), pm8 & 15u);
+    \\      q1 = fast6_g1_decode4(w_book, ushort(w_h >> 16u), uchar(w_l >> 8u), pm8 >> 4u);
+    \\    }
+    \\    w_dst[0] = q0;
+    \\    w_dst[1] = q1;
     \\
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
     \\    #pragma clang loop unroll(full)
     \\    for (int kk = 0; kk < BK; kk += 8) {
-    \\      simdgroup_half8x8 a0, a1;
-    \\      simdgroup_load(a0, &tg.s.X[sg_m * 16u][kk], X_STRIDE);
-    \\      simdgroup_load(a1, &tg.s.X[sg_m * 16u + 8u][kk], X_STRIDE);
+    \\      simdgroup_half8x8 a[4];
+    \\      #pragma clang loop unroll(full)
+    \\      for (short im = 0; im < 4; im++) {
+    \\        simdgroup_load(a[im], &tg.s.X[sg_m * 32u + uint(im) * 8u][kk], X_STRIDE);
+    \\      }
+    \\      simdgroup_half8x8 b[4];
     \\      #pragma clang loop unroll(full)
     \\      for (short in = 0; in < 4; in++) {
-    \\        simdgroup_half8x8 b;
-    \\        simdgroup_load(b, &tg.s.W[sg_n * 32u + uint(in) * 8u][kk], W_STRIDE, ulong2(0, 0), true);
-    \\        simdgroup_multiply_accumulate(acc[0][in], a0, b, acc[0][in]);
-    \\        simdgroup_multiply_accumulate(acc[1][in], a1, b, acc[1][in]);
+    \\        simdgroup_load(b[in], &tg.s.W[sg_n * 32u + uint(in) * 8u][kk], W_STRIDE, ulong2(0, 0), true);
+    \\      }
+    \\      #pragma clang loop unroll(full)
+    \\      for (short im = 0; im < 4; im++) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (short in = 0; in < 4; in++) {
+    \\          simdgroup_multiply_accumulate(acc[im][in], a[im], b[in], acc[im][in]);
+    \\        }
     \\      }
     \\    }
     \\
@@ -1147,17 +1169,18 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\
     \\// Epilogue: reuse TG union for disjoint per-SG float staging and coalesced stores.
     \\threadgroup float* sg_buf = &tg.out[sg][0][0];
+    \\const int col = tg_n + int(sg_n) * 32 + int(lane);
+    \\const bool valid_col = (col < N);
+    \\const float ws = valid_col ? sc[col] : 0.0f;
     \\#pragma clang loop unroll(full)
-    \\for (short im = 0; im < 2; im++) {
+    \\for (short im = 0; im < 4; im++) {
     \\  #pragma clang loop unroll(full)
     \\  for (short in = 0; in < 4; in++) {
     \\    simdgroup_store(acc[im][in], sg_buf + in * 8, OUT_STRIDE);
     \\  }
     \\  simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\  const int col = tg_n + int(sg_n) * 32 + int(lane);
-    \\  if (col < N) {
-    \\    const float ws = sc[col];
-    \\    const int row0 = tg_m + int(sg_m) * 16 + im * 8;
+    \\  if (valid_col) {
+    \\    const int row0 = tg_m + int(sg_m) * 32 + im * 8;
     \\    #pragma clang loop unroll(full)
     \\    for (int r = 0; r < 8; r++) {
     \\      const int row = row0 + r;
@@ -1166,7 +1189,7 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\      }
     \\    }
     \\  }
-    \\  if (im == 0) simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (im < 3) simdgroup_barrier(mem_flags::mem_threadgroup);
     \\}
 ;
 
@@ -1953,7 +1976,7 @@ fn smatG1W6A16(
 
     const threads: c_int = 256;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
-    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 63, 64)) orelse return error.ShapeOverflow;
+    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 127, 128)) orelse return error.ShapeOverflow;
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
