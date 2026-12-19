@@ -251,10 +251,17 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         owned_cfg.expertStreamingRequired(),
         settings_budget,
     );
+    // Preserve pre-gate KV-offload plan so transient pre-eviction RAM pressure during the gate estimate
+    // never permanently collapses `owned_cfg.kv_offload_slab_bytes` passed to the inference thread after Stage-1 eviction.
+    const pre_gate_kv_active = owned_cfg.kv_offload_active;
+    const pre_gate_kv_slab = owned_cfg.kv_offload_slab_bytes;
+    const pre_gate_kv_pinned = owned_cfg.kv_offload_slab_pinned;
     if (owned_cfg.kv_offload_active and !is_streamed_gate) {
-        var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg };
+        var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+        _ = pf_reader.read();
+        const gate_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
         const w_est = if (gate_catalog) |*c| load_settings.modelDiskBytesFromCatalog(c) else load_streaming.modelDiskBytes(self.io, entry.path);
-        load_settings.replanKvOffloadForHeadroom(owned_cfg, w_est, pf_reader.read());
+        load_settings.replanKvOffloadForHeadroom(owned_cfg, w_est, gate_ceiling);
     }
     const streaming_gate_bytes: ?u64 = blk_gate: {
         const gate_scope = if (gate_catalog) |*c| c.enter() else null;
@@ -274,8 +281,10 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
                 .drop_default, .off => {},
             }
             if (owned_cfg.kv_offload_active) {
-                var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg };
-                load_settings.replanKvOffloadForStreamedBudget(owned_cfg, settings_budget, pf_reader.read());
+                var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+                _ = pf_reader.read();
+                const gate_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
+                load_settings.replanKvOffloadForStreamedBudget(owned_cfg, settings_budget, gate_ceiling);
             }
             const assistant_bytes = try load_streaming.streamedAssistantBytes(self.io, self.allocator, owned_cfg, self.no_drafter, load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
             const geom = if (gate_catalog) |*c|
@@ -358,6 +367,9 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         else
             null;
     };
+    owned_cfg.kv_offload_active = pre_gate_kv_active;
+    owned_cfg.kv_offload_slab_bytes = pre_gate_kv_slab;
+    owned_cfg.kv_offload_slab_pinned = pre_gate_kv_pinned;
 
     // Fail fast before claiming `.loading` or evicting victims if the background tokenizer load already failed.
     if (cpu_preload.pollEarlyError()) |err| {
