@@ -817,7 +817,7 @@ test "qwen4 offload: billing, arch/kv_offload dispatch, pipeline scope, envelope
         .reach = 4096,
         .joined = 1,
         .kv = .dense,
-        .kv_offload = cooler_pipelines.EnvelopeKvOffload.on(16384, @intFromEnum(@import("../kv_offload/types.zig").Policy.host_predictive_exact), 2048),
+        .kv_offload = cooler_pipelines.EnvelopeKvOffload.on(16384, @backingInt(@import("../kv_offload/types.zig").Policy.host_predictive_exact), 2048),
     });
     try testing.expect(!std.mem.eql(u8, &ek_ram, &ek_off));
 
@@ -1868,7 +1868,7 @@ test "qwen4 offload: Early-Residual Lookahead populates slab_pool ahead of Exact
     rt.resetAfterAbort();
     try testing.expectEqual(rt.next_seq, rt.ev_cpu_ready.signaledValue());
     try testing.expectEqual(rt.next_seq, rt.ev_gpu_step.signaledValue());
-    try testing.expectEqual(@as(usize, 0), rt.deferred_seals_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), rt.seals.count.load(.acquire));
     try testing.expectEqual(@as(u32, 0), rt.la_win_pins_active.load(.acquire));
     _ = try rt.endRequest(0, null);
 

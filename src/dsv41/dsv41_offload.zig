@@ -633,16 +633,10 @@ pub const Runtime = struct {
         var out: ResolveOut = .{ .phys = staged.phys };
         errdefer _ = mlx.mlx_array_free(out.phys);
 
-        const seq = self.next_seq + 1;
-        if (win_slot) |ws| {
-            try self.manager.ring.commit(ws, seq, seq + 1);
-        }
         need_abort = true;
-        self.next_seq = seq;
-        self.next_seq_atomic.store(seq, .release);
-        job.seq = seq;
         job.win_idx = win_idx;
         job.win_slot = win_slot;
+        const seq = try Engine.commitAndSignal(self, win_slot, null, job);
         out.seq = seq;
         out.win_idx = win_idx;
 
@@ -650,9 +644,6 @@ pub const Runtime = struct {
             self.prefill_retain_seq = seq;
             self.last_prefill_seq = seq;
         }
-
-        try self.q.enqueue(&self.poisoned, job);
-        try api.encodeExternalSignal(self.ev_gpu_step, seq);
         return out;
     }
 
@@ -707,14 +698,7 @@ pub const Runtime = struct {
         }
 
         // 4. Remap rows -> packed phys rows (or -1) via unique-row -> compact-page index.
-        const phys_dst: [*]i32 = blk: {
-            if (job.use_prefill_slab) {
-                break :blk @as([*]i32, @ptrCast(@alignCast(self.slabs.prefill_phys_ext.ptr)));
-            }
-            const base: usize = @as(usize, job.win_idx) * @as(usize, self.slabs.phys_per_window);
-            const all: [*]i32 = @ptrCast(@alignCast(self.slabs.phys_ext.ptr));
-            break :blk all + base;
-        };
+        const phys_dst = self.slabs.physBasePtr(job.use_prefill_slab, job.win_idx);
         for (0..n_elems) |i| {
             const u = self.dedup_remap[i];
             if (u < 0) {
@@ -731,10 +715,7 @@ pub const Runtime = struct {
         }
 
         // 5. Record compact unique pages as this layer's prev-step history for Phase-1 prefetch.
-        const ls = self.layerState(job.req_slot, job.layer_ord);
-        const save_n: u32 = @min(n_pages_u32, self.prev_cap);
-        if (save_n > 0) @memcpy(ls.prev_pages[0..save_n], self.upage_list[0..save_n]);
-        ls.prev_pages_len = save_n;
+        Engine.recordPrevPages(self, job.req_slot, job.layer_ord, self.upage_list[0..n_pages]);
         return fres;
     }
 
