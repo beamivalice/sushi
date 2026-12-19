@@ -50,7 +50,7 @@ pub fn load(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *co
 
 /// True when this load streams trunk routed experts from SSD rather than keeping all 512 resident.
 pub fn isStreamingActive(config: *const ModelConfig) bool {
-    if (config.mistral5) |c| if (weight_bill.isPair1(&c)) return false;
+    if (config.mistral5) |c| if (c.hybridProbe()) return false;
     return config.expert_streaming and !config.expert_resident;
 }
 
@@ -103,7 +103,7 @@ pub fn catalogResidentSplit(
             if (mtp_on) mtp +|= weight_bill.heldTensorBytes(catalog, entry, &c);
             continue;
         }
-        if (streamed and !weight_bill.isPair1(&c) and store.isTrunkExpertKey(k)) continue;
+        if (streamed and !c.hybridProbe() and store.isTrunkExpertKey(k)) continue;
         trunk +|= weight_bill.heldTensorBytes(catalog, entry, &c);
     }
     return .{
@@ -561,6 +561,9 @@ const TestWriter = struct {
         @memcpy(shard[8..][0..w.hdr.items.len], w.hdr.items);
         const payload = shard[8 + w.hdr.items.len ..];
         @memset(payload, 0);
+        if (w.pair1_meta.len != 0) {
+            for (payload, 8 + w.hdr.items.len..) |*byte, offset| byte.* = @truncate(offset / 256);
+        }
         const meta_bytes = std.mem.sliceAsBytes(w.pair1_meta);
         for (w.meta_offsets.items) |offset| @memcpy(payload[offset..][0..meta_bytes.len], meta_bytes);
         // Unit block scales: a zero scale is refused wherever it is applied.
@@ -755,7 +758,19 @@ test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables
         try testing.expectEqual(mtp + coarse, split.mtp);
         const dir = path[0..try tmp.dir.realPath(testing.io, &path)];
         try testing.expectEqual(try plan.residentBytes() + coarse, (try residentLoadBytes(testing.io, a, dir, &config, false, true)).?);
-        try testing.expectEqualDeep(split, (try catalogResidentSplit(a, &cat, &config, true, false, true, false)).?);
+        const partial = (try catalogResidentSplit(a, &cat, &config, true, false, true, false)).?;
+        try testing.expect(partial.trunk < split.trunk);
+        try testing.expectEqual(split.mtp, partial.mtp);
+        const streaming_plan = try store.Plan.initWithOptions(&src, &c, false, true);
+        for (streaming_plan.outputs.items) |out| try testing.expect(!store.isTrunkExpertKey(out.name));
+        const es = @import("../expert_store.zig");
+        const layout_kind = try es.streamingLayoutOfCatalogRange(&cat, config.model_type, 1, 0, null);
+        try testing.expectEqual(es.Layout.pair1_w12, layout_kind);
+        const bill = try @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, .{
+            .layers = 1, .experts = 10, .hidden = 128, .intermediate = 256,
+        }, layout_kind);
+        try testing.expectEqual(split.trunk - partial.trunk, bill.shape.all_bytes);
+        try @import("mistral5_stream.zig").testPair1Slots(&src, dir, c.moe, bill.shape.pair1_slabs.?.bytesFor(2, 10));
         try testing.expectEqual(0, (try catalogResidentSplit(a, &cat, &config, false, false, false, false)).?.mtp);
         try testing.expectEqualSlices(c_int, &.{ 6, 8, 8, 2, if (legacy) 44 else 36 }, src.entries.get("layers.0.experts.g1.w1.trellis_pm").?.entry.shape);
         try testing.expectEqualSlices(c_int, &.{ 6, 4, 16, 2, if (legacy) 44 else 28 }, src.entries.get("mtp_layers.0.experts.g1.w2.trellis_pm").?.entry.shape);
@@ -789,7 +804,7 @@ test "mistral5 calibration resumes binary rows and preserves prompt windows" {
     try capture.testPromptWindows();
 }
 
-test "mistral5 PAIR1 bypasses MXFP4 streaming discovery with and without a budget" {
+test "mistral5 PAIR1 streams trunk and keeps hybrid probes resident" {
     const a = testing.allocator;
     const meta =
         \\{"sushi_mistral5_pack":{"format":"mistral5_stq_v1","pack_version":1,"expert_format":"pair1"},
@@ -800,13 +815,16 @@ test "mistral5 PAIR1 bypasses MXFP4 streaming discovery with and without a budge
     defer a.free(bf16);
     var from_bf16 = try @import("../model_parse.zig").parseConfigFromJson(a, bf16);
     defer from_bf16.deinit(a);
-    try testing.expect(!from_bf16.supportsExpertStreaming());
+    try testing.expect(from_bf16.supportsExpertStreaming());
+    try testing.expect(config.supportsExpertStreaming() and config.expertStreamingRequired());
+    config.mistral5.?.pack.?.hybrid_probe = true;
     const budget = @import("../billing/budget.zig");
     for ([_]u32{ 0, 640 }) |limit| {
         const checked = try budget.resolveBudgetChecked(&config, limit, 0, null, null);
         try testing.expect(!checked.streamed);
     }
     try testing.expect(!config.expertStreamingRequired());
+    config.mistral5.?.pack.?.hybrid_probe = false;
     config.mistral5.?.pack.?.expert_format = .mxfp4;
     try testing.expect(config.supportsExpertStreaming() and config.expertStreamingRequired());
 }
@@ -825,4 +843,81 @@ test "M5 PAIR1 lane funnels match the canonical tile across all supported rates"
 
 test "mistral5 calibration separates Flash trunk and MTP Fisher rows" {
     try @import("mistral5_calib_capture.zig").testFlashCapture();
+}
+
+test "mistral5 PAIR1 multi-wave sentinels and mixed catalog refusal" {
+    try @import("../expert_store.zig").testPair1Markers();
+    try @import("mistral5_stream.zig").testPair1Waves();
+}
+
+test "mistral5 PAIR1 Nano and Flash stock RAM tiers choose partial or resident experts" {
+    const budget = @import("../billing/budget.zig");
+    const es = @import("../expert_store.zig");
+    const status = @import("../status.zig");
+    const old = status.total_mem_override;
+    defer status.total_mem_override = old;
+    const gib: u64 = 1 << 30;
+    const meta =
+        \\{"sushi_mistral5_pack":{"format":"mistral5_stq_v1","pack_version":1,"expert_format":"pair1"},
+    ;
+    inline for (.{ fixtures.config, fixtures.flash_config }, 0..) |json, model_idx| {
+        const flash = model_idx == 1;
+        var mc = try @import("../model_parse.zig").parseConfigFromJson(testing.allocator, meta ++ json[1..]);
+        defer mc.deinit(testing.allocator);
+        try testing.expect(@import("../arch/config.zig").streamedMtpHead(&mc, .pair1_w12));
+        mc.stream_mtp_head = true;
+        var cat = CheckpointCatalog{ .arena = .init(testing.allocator), .dir_path = "", .has_index = true };
+        defer cat.deinit();
+        const a = cat.arena.allocator();
+        const geom = mc.expertGeometry();
+        const layers = es.moeLayerCount(geom);
+        try testing.expectEqual(if (flash) 36 else 28, layers);
+        const entries = try a.alloc(@import("../checkpoint_catalog.zig").TensorEntry, layers * 7);
+        cat.tensors = entries;
+        var pos: usize = 0;
+        for (mc.mistral5.?.layerSlice()) |spec| {
+            if (spec.ffn != .moe) continue;
+            const l: u64 = geom.hidden;
+            const h: u64 = geom.intermediate;
+            const trellis = l * h * (if (flash) @as(u64, 38) else 32) / 128;
+            for ([_][]const u8{ "pair1_meta", "g0.w1.trellis_pm", "g0.w1.suh", "g0.w1.svh", "g0.w2.trellis_pm", "g0.w2.suh", "g0.w2.svh" }, [_]u64{ 0, trellis, l * 2, h * 2, trellis, h * 2, l * 2 }) |field, bytes| {
+                const name = try std.fmt.allocPrint(a, "layers.{d}.experts.{s}", .{ spec.mixer_sublayer, field });
+                try cat.weight_map.put(a, name, "s");
+                try cat.by_name.put(a, name, @intCast(pos));
+                entries[pos] = .{ .name = name, .shard_idx = 0, .wire_dtype = .u32, .dtype = undefined, .rel_offset = 0, .file_offset = 0, .nbytes = if (bytes == 0) 16 else bytes * 512, .ndim = 2 };
+                entries[pos].shape[0] = if (bytes == 0) 1 else 512;
+                entries[pos].shape[1] = if (bytes == 0) 4 else bytes / 4;
+                pos += 1;
+            }
+        }
+        const layout = try es.streamingLayoutOfCatalogRange(&cat, mc.model_type, geom.layers, geom.first_moe_layer, geom.last_moe_layer_excl);
+        try testing.expectEqual(es.Layout.pair1_w12, layout);
+        const bill = try @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, geom, layout);
+        const g = budget.StreamingGeometry{
+            .layout = layout,
+            .raw_split = .{ .trunk = if (flash) 11 * gib else 4 * gib, .mtp = if (flash) 6 * gib else 2 * gib, .vision = 0 },
+            .bill = bill,
+        };
+        for (if (flash) [_]u64{ 96, 128, 256 } else [_]u64{ 32, 36, 48 }, 0..) |ram, i| {
+            status.total_mem_override = ram * gib;
+            const tier = budget.ramDefaultTierFor(&mc) orelse return error.MissingRamTier;
+            const choice = budget.ramDefaultBudget(tier, g.raw_split.trunk + g.raw_split.mtp + bill.shape.all_bytes, 2 * gib, .{
+                .ceiling = ram * gib * 3 / 4,
+                .ceiling_name = "working set",
+                .margin = gib,
+                .user_wire = 0,
+                .user_wire_name = "",
+                .user_wire_margin = 0,
+            }, .{ .need_at = undefined });
+            const plan = try budget.planFromGeometry(&g, &mc, choice.bytes, false, 0, false);
+            try testing.expectEqual(i == 2, plan.cache.resident);
+            try testing.expectEqual(plan.cache.slots_per_layer, plan.resolved.ledger.?.slots_per_layer);
+            if (i == 2) {
+                try testing.expectEqual(512, plan.cache.slots_per_layer);
+            } else {
+                try testing.expect(plan.cache.slots_per_layer >= 2 and plan.cache.slots_per_layer < 512);
+                try testing.expectEqual(bill.shape.pair1_slabs.?.bytesFor(plan.cache.slots_per_layer, 512), plan.cache.cache_bytes);
+            }
+        }
+    }
 }

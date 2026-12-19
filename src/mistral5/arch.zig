@@ -60,11 +60,11 @@ pub fn serveDefaults(comptime D: type) D {
     return .{ .ram_budget = true };
 }
 
-/// Mistral 5 MTP head (with its own 1 MoE layer) stays resident beside streamed trunk experts on both dense and ragged packs.
+/// Mistral 5 MTP head (with its own 1 MoE layer) stays resident beside streamed trunk experts on MXFP4 and PAIR1 packs.
 pub const streamed_mtp_head = struct {
     pub const phrase = "a Mistral 5 pack that ships MTP";
     pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
-        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged;
+        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged or layout == .pair1_w12;
     }
 };
 
@@ -80,7 +80,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 };
 
 pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
-    if (config.mistral5) |*c| if (bill.isPair1(c)) return .{ .resident_only = true };
+    if (config.mistral5) |*c| if (c.hybridProbe()) return .{ .resident_only = true };
     return .{ .cache_bias = true };
 }
 
@@ -143,6 +143,10 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
             return error.Mistral5UnsupportedMtp;
     }
     config.mistral5 = c;
+    if (bill.isPair1(&c) and !c.hybridProbe()) {
+        config.expert_layout = .pair1_w12;
+        config.expert_tile_order = .pair_major;
+    }
     config.mistral5.?.applyRuntimeFlags(true);
     config.model_type = model_types[0];
     config.serve_defaults = serveDefaults(@TypeOf(config.serve_defaults));

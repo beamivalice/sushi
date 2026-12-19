@@ -99,7 +99,7 @@ pub const ExpertBill = struct { expert_bytes: u64, shape: quant.StoreShape = .{}
 pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
-        .mxfp4_w12, .mxfp4_w12_ragged => {
+        .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => {
             const b = try quant.mxfp4W12BillFromCatalog(catalog, geometry, layout);
             return .{ .expert_bytes = b.expert_bytes, .shape = b.shape };
         },
@@ -115,7 +115,7 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
 pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
-        .mxfp4_w12, .mxfp4_w12_ragged => {
+        .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => {
             if (CheckpointCatalog.currentFor(model_dir)) |cat| {
                 return expertBillFromCatalog(allocator, cat, geometry, layout);
             }
@@ -147,6 +147,28 @@ pub fn exl3ExpertBytes(geometry: Geometry) !u64 {
     return std.math.add(u64, both, down) catch return error.InvalidExpertGeometry;
 }
 
+pub const SlotLadder = struct {
+    shape: quant.StoreShape,
+    experts: u16,
+    per_slot: u64,
+
+    pub fn bytes(self: SlotLadder, slots: u64) u64 {
+        if (self.shape.pair1_slabs) |slabs| return slabs.bytesFor(slots, self.experts);
+        return self.per_slot *| slots;
+    }
+
+    pub fn fit(self: SlotLadder, budget: u64) u64 {
+        if (self.shape.pair1_slabs == null) return @min(budget / self.per_slot, self.experts);
+        var lo: u64 = 0;
+        var hi: u64 = self.experts;
+        while (lo < hi) {
+            const mid = (lo + hi + 1) / 2;
+            if (self.bytes(mid) <= budget) lo = mid else hi = mid - 1;
+        }
+        return lo;
+    }
+};
+
 pub fn cachePlanBytes(requested_bytes: u64, layers: u16, experts: u16, expert_bytes: u64, shape: quant.StoreShape) !CachePlan {
     if (layers == 0 or experts == 0 or expert_bytes == 0) return error.InvalidExpertGeometry;
     if (shape.all_bytes > 0 and requested_bytes >= shape.all_bytes) return .{
@@ -160,21 +182,22 @@ pub fn cachePlanBytes(requested_bytes: u64, layers: u16, experts: u16, expert_by
         .resident = true,
     };
     const per_slot_all_layers = std.math.mul(u64, layers, expert_bytes) catch return error.InvalidExpertGeometry;
-    const slots_u64 = @min(requested_bytes / per_slot_all_layers, experts);
+    const ladder = SlotLadder{ .shape = shape, .experts = experts, .per_slot = per_slot_all_layers };
+    const slots_u64 = ladder.fit(requested_bytes);
     if (slots_u64 == 0) return error.ExpertCacheTooSmall;
     const slots: u16 = @intCast(slots_u64);
     const workspace_bytes = workspaceBytes(experts, expert_bytes, shape) catch return error.InvalidExpertGeometry;
-    const bounce_bytes: u64 = BOUNCE_BYTES;
+    const bounce_bytes: u64 = if (shape.pair1_slabs != null) 0 else BOUNCE_BYTES;
     const layer_bytes = std.math.mul(u64, slots, expert_bytes) catch return error.InvalidExpertGeometry;
     return .{
         .slots_per_layer = slots,
         .expert_bytes = expert_bytes,
-        .cache_bytes = std.math.mul(u64, std.math.mul(u64, layers, slots) catch return error.InvalidExpertGeometry, expert_bytes) catch return error.InvalidExpertGeometry,
+        .cache_bytes = ladder.bytes(slots),
         .workspace_bytes = workspace_bytes,
         .bounce_bytes = bounce_bytes,
-        .layer_bytes = layer_bytes,
+        .layer_bytes = if (shape.pair1_slabs != null) @import("pair1_slots.zig").allocation(layer_bytes, slots, experts) else layer_bytes,
         // A store with no union workspace fills at most the cache's slots a route.
-        .prefill_peak_bytes = fillPeakBytes(expert_bytes, if (shape.union_sets == 0) slots else experts, slots, bounce_bytes),
+        .prefill_peak_bytes = if (shape.pair1_slabs != null) 0 else fillPeakBytes(expert_bytes, if (shape.union_sets == 0) slots else experts, slots, bounce_bytes),
     };
 }
 
@@ -263,9 +286,10 @@ pub fn budgetLedger(
     experts: u16,
     top_k: u16,
     expert_bytes: u64,
-    bounce_bytes: u64,
+    requested_bounce: u64,
     shape: quant.StoreShape,
 ) !BudgetLedger {
+    const bounce_bytes = if (shape.pair1_slabs != null) 0 else requested_bounce;
     if (layers == 0 or experts == 0 or top_k == 0 or expert_bytes == 0) return error.InvalidExpertGeometry;
     const beside = trunk_bytes +| mtp_bytes +| vision_bytes +| shape.pool_bytes;
     if (shape.all_bytes > 0 and budget_bytes -| beside >= shape.all_bytes) return .{
@@ -282,11 +306,11 @@ pub fn budgetLedger(
         .resident = true,
     };
     const workspace_bytes = workspaceBytes(experts, expert_bytes, shape) catch return error.InvalidExpertGeometry;
-    const selected_bytes = @as(u64, @min(top_k, experts)) *| expert_bytes;
+    const selected_bytes = if (shape.pair1_slabs != null) 0 else @as(u64, @min(top_k, experts)) *| expert_bytes;
     const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| selected_bytes +| bounce_bytes +| shape.pool_bytes +| shape.kept_bytes;
     if (fixed >= budget_bytes) return error.SsdBudgetBelowResident;
-    const per_slot = @as(u64, layers) *| expert_bytes;
-    const slots_u64 = @min((budget_bytes - fixed) / per_slot, experts);
+    const ladder = SlotLadder{ .shape = shape, .experts = experts, .per_slot = @as(u64, layers) *| expert_bytes };
+    const slots_u64 = ladder.fit(budget_bytes - fixed);
     // A layer's cache needs two slots, and a grouped layer one expert of every rate group.
     if (slots_u64 < @max(2, std.math.divCeil(u64, shape.layer_floor_bytes, expert_bytes) catch unreachable)) return error.SsdBudgetBelowResident;
     const slots: u16 = @intCast(slots_u64);
@@ -300,7 +324,7 @@ pub fn budgetLedger(
         .bounce_bytes = bounce_bytes,
         .pool_bytes = shape.pool_bytes,
         .kept_bytes = shape.kept_bytes,
-        .cache_bytes = @as(u64, slots) *| per_slot,
+        .cache_bytes = ladder.bytes(slots),
         .slots_per_layer = slots,
     };
 }

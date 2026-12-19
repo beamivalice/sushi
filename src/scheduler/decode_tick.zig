@@ -128,7 +128,7 @@ fn modelBwSpec(lm: anytype) metrics_mod.ModelBwSpec {
         .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged => 4 * 16 + 4,
         .fp8_individual => 8 * 16 + 4,
         .bf16_individual, .bf16_fused, .bf16_split => if (c.quant_bits == 0) 16 * 16 else 0,
-        .quantized_split => 0,
+        .quantized_split, .pair1_w12 => 0,
     };
     const trunk_bits_x16: u32 = if (c.trunk_quant_rate) |r|
         r.n

@@ -290,6 +290,10 @@ pub const Config = struct {
         if (self.mtp) |*head| head.dsa.fp8_kv_cache = true;
     }
 
+    pub fn hybridProbe(self: *const Config) bool {
+        return self.pack != null and self.pack.?.hybrid_probe;
+    }
+
     pub fn layerSlice(self: *const Config) []const LayerSpec {
         return self.layers_buf[0..self.n_blocks];
     }

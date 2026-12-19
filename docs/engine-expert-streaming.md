@@ -45,7 +45,11 @@ Each forward runs its own resident expert kernels on slab-local ids, so a stream
 resident one; the ledger bills from the stored headers, a slot sized to the widest layer rate. The trunk (and MiMo's
 coarse lm_head) stays resident; with no budget a pack loads resident.
 
-Mistral 5 uses its own Cooler `StreamEngine` for dense and ragged MXFP4 trunk experts. The MTP head stays resident when enabled. On G17, ragged batches use INT8 NAX at 25 rows or more, or whenever the batch exceeds 512 routed pairs. The development override `SUSHI_M5_NAX_MIN_ROWS` sets the row threshold once per process (clamped to 8–64). Short NAX waves group pairs on the host. FP32 waves split below the threshold so cache hits and misses preserve resident arithmetic.
+Mistral 5 uses its own Cooler `StreamEngine` for dense and ragged MXFP4 and grouped W16 PAIR1 trunk experts. The MTP head stays resident when enabled.
+
+For PAIR1, the RAM default also covers 32 and 36 GB Macs. The planner compares the resident payload with the available budget and sizes partial caches from each layer’s [six column strides](pack-format.md#mistral-5-stq). Misses read directly into shared storage. When a batch exceeds the cache, each wave keeps the original token and rank dimensions and marks inactive ranks with the slot count. The finish kernel skips those ranks. Cooler sums the weighted wave outputs in FP32 and normalizes once. The order of FP32 additions can differ from resident execution.
+
+On G17, ragged batches use INT8 NAX at 25 rows or more, or whenever the batch exceeds 512 routed pairs. The development override `SUSHI_M5_NAX_MIN_ROWS` sets the row threshold once per process (clamped to 8–64). Short NAX waves group pairs on the host. FP32 waves split below the threshold so cache hits and misses preserve resident arithmetic.
 
 | Model | Checkpoint | Layout | `serve`, `run`, `kld compare` | `kld capture` |
 |---|---|---|---|---|

@@ -45,6 +45,7 @@ pub const Source = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
     files: std.ArrayList(std.Io.File) = .empty,
+    shard_names: std.AutoHashMapUnmanaged(std.c.fd_t, []const u8) = .empty,
     entries: std.StringHashMapUnmanaged(Piece) = .empty,
     has_vision: bool = false,
 
@@ -69,6 +70,7 @@ pub const Source = struct {
         while (it.next()) |path| {
             const file = try dir.openFile(io, path.*, .{});
             self.files.appendAssumeCapacity(file);
+            try self.shard_names.put(a, file.handle, path.*);
             const header = try st.readHeaderFile(io, a, file);
             for (header.entries) |entry| {
                 const assigned = map.object.get(entry.key) orelse return error.UnindexedWeight;

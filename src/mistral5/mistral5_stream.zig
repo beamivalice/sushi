@@ -1,9 +1,8 @@
-//! Cooler-native SSD expert streaming for Mistral 5 (uncut dense MXFP4 and compacted ragged MXFP4).
+//! Cooler-native SSD expert streaming for Mistral 5 (dense or ragged MXFP4 and grouped PAIR1).
 //! Strictly MLX-free (`cooler-no-mlx-import` compliant): allocates one contiguous `api.ExternalSlab`
 //! (`MTLStorageModeShared`, wired-pinned) per MoE layer, uses `expert_stream/cache.zig`'s pure LRU
 //! `GroupCache`, reads misses in parallel with `F_NOCACHE` via `expert_io.IoPool`, and dispatches
-//! straight into the existing `mistral5_moe`, `mistral5_mxfp4_nax`, and `mistral5_lossless_kernels`
-//! banks so Wave-4 kernel optimizations apply without duplicating kernel bodies.
+//! into the same projection kernels as the resident banks.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const cache_mod = @import("../expert_stream/cache.zig");
@@ -19,13 +18,15 @@ const lossless = @import("mistral5_lossless_kernels.zig");
 const moe_mod = @import("mistral5_moe.zig");
 const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
 const store = @import("mistral5_store.zig");
+const pair1_moe = @import("mistral5_pair1_moe.zig");
+const SlotLayout = @import("../pair1_slots.zig").Layer;
 
 const Allocator = std.mem.Allocator;
 const Arr = api.Arr;
 const GroupCache = cache_mod.GroupCache;
 const RouteScratch = cache_mod.RouteScratch;
 
-pub const LayoutKind = enum { dense, ragged };
+pub const LayoutKind = enum { dense, ragged, pair1 };
 
 const slab_align: usize = 256;
 const page_align: usize = 4096;
@@ -138,9 +139,138 @@ const RaggedSlotBank = struct {
     }
 };
 
+const ShardLookup = struct {
+    allocator: Allocator,
+    dir: []const u8,
+    src: *const store.Source,
+    indices: std.AutoHashMapUnmanaged(std.c.fd_t, u16) = .empty,
+    files: std.ArrayList(std.c.fd_t) = .empty,
+
+    fn deinit(self: *ShardLookup) void {
+        for (self.files.items) |fd| _ = std.c.close(fd);
+        self.files.deinit(self.allocator);
+        self.indices.deinit(self.allocator);
+    }
+
+    fn openHintedIdx(self: *ShardLookup, src_fd: std.c.fd_t) !u16 {
+        if (self.indices.get(src_fd)) |idx| return idx;
+        const name = self.src.shard_names.get(src_fd) orelse return error.MissingWeight;
+        const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ self.dir, name }, 0);
+        defer self.allocator.free(path);
+        const idx = std.math.cast(u16, self.files.items.len) orelse return error.Overflow;
+        try self.files.ensureUnusedCapacity(self.allocator, 1);
+        try self.indices.ensureUnusedCapacity(self.allocator, 1);
+        const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = true });
+        self.files.appendAssumeCapacity(fd);
+        self.indices.putAssumeCapacity(src_fd, idx);
+        return idx;
+    }
+};
+
+pub const Pair1ExpertSpan = struct {
+    parts: [6]FileSpan,
+    h: u32,
+    n1: u32,
+    n2: u32,
+};
+
+// The resident planner validates both metadata strides and all group shapes.
+// Its coalesced columns retain one source piece per group, without loading weights.
+fn pair1Spans(src: *store.Source, prefix: []const u8, m: cfg.MoeConfig, out: []Pair1ExpertSpan, lookup: *ShardLookup) !SlotLayout {
+    const schema = @import("mistral5_weights.zig");
+    var plan = store.Plan{ .src = src };
+    const meta = try plan.pair1Meta(prefix);
+    _ = try schema.pair1Bank(src.arena.allocator(), &plan, prefix, m, meta);
+    var layout: SlotLayout = .{};
+    var base: usize = 0;
+    for (0..meta.words.len / meta.stride) |g| {
+        const row = meta.words[g * meta.stride ..][0..meta.stride];
+        const group = out[base..][0..row[0]];
+        for (group) |*e| e.* = .{ .h = row[1], .n1 = row[2], .n2 = row[row.len - 1], .parts = undefined };
+        for (plan.outputs.items[1..], 0..) |column, col| {
+            const part = column.parts[g];
+            const idx = try lookup.openHintedIdx(part.fd);
+            const size = @divExact(part.entry.nbytes, group.len);
+            layout.include(col, size);
+            for (group, 0..) |*e, i| e.parts[col] = .{ .file_idx = idx, .offset = part.offset + i * size, .len = size };
+        }
+        base += group.len;
+    }
+    return layout;
+}
+
+pub const Pair1SlotBank = struct {
+    layout: SlotLayout,
+    slots: u16,
+    fields: [6]Arr = @splat(api.none),
+    meta: Arr = api.none,
+
+    fn deinit(self: *Pair1SlotBank) void {
+        api.free(self.meta);
+        for (self.fields) |field| api.free(field);
+    }
+
+    pub fn asBank(self: Pair1SlotBank) pair1_moe.Pair1MoeBank {
+        const f = self.fields;
+        return .{
+            .experts = self.slots,
+            .width = @intCast(self.layout.strides[1] / 2),
+            .max_h = @intCast(self.layout.strides[2] / 2),
+            .meta = self.meta,
+            .w1 = .{ .trellis_pm = f[0], .suh = f[1], .svh = f[2] },
+            .w2 = .{ .trellis_pm = f[3], .suh = f[4], .svh = f[5] },
+        };
+    }
+
+    fn setMeta(self: Pair1SlotBank, bytes: []u8, s: usize, h: u32, n1: u32, n2: u32) void {
+        const strides = self.layout.strides;
+        const entry = pair1_moe.Layout.Entry{
+            .up = @intCast(s * strides[0] / 4),
+            .down = @intCast(s * strides[3] / 4),
+            .sign = @intCast(s * strides[2] / 2),
+            .h = h,
+            .n1 = n1,
+            .n2 = n2,
+        };
+        const offset = self.layout.offset(self.slots, 6) + s * 12;
+        std.mem.bytesAsSlice(u32, bytes[offset..][0..12])[0..3].* = entry.prefix(@intCast(s));
+    }
+
+    fn reset(self: Pair1SlotBank, bytes: []u8) void {
+        @memset(bytes, 0);
+        // Prepare clamps inactive IDs to the last slot even before its first fill.
+        for (0..self.slots) |s| self.setMeta(bytes, s, 128, 24, 24);
+    }
+
+    fn fill(self: Pair1SlotBank, bytes: []u8, spans: []const Pair1ExpertSpan, misses: []const MissEntry, fds: []const std.c.fd_t, pool: *expert_io.IoPool, ops: []expert_io.ReadOp) !u64 {
+        var total: u64 = 0;
+        for (misses, 0..) |miss, i| {
+            const expert = &spans[miss.expert];
+            for (expert.parts, 0..) |part, col| {
+                const off = self.layout.offset(self.slots, col) + miss.slot * self.layout.strides[col];
+                ops[i * 6 + col] = .{ .fd = fds[part.file_idx], .offset = part.offset, .dst = bytes[off..][0..part.len] };
+                total += part.len;
+            }
+        }
+        try pool.readBatch(ops);
+        for (misses) |miss| {
+            const e = &spans[miss.expert];
+            self.setMeta(bytes, miss.slot, e.h, e.n1, e.n2);
+        }
+        return total;
+    }
+};
+
+fn remapPair1Wave(ids: []const u32, experts: []const u16, mapping: []const i32, slots: u16, out: []u32) void {
+    var local: [512]u32 = @splat(slots);
+    for (experts) |e| local[e] = @intCast(mapping[e]);
+    for (ids, out) |e, *dst| dst.* = local[e];
+}
+
 const SlotBank = union(LayoutKind) {
     dense: DenseSlotBank,
     ragged: RaggedSlotBank,
+    pair1: Pair1SlotBank,
 };
 
 const LayerCache = struct {
@@ -172,6 +302,7 @@ const LayerCache = struct {
     fn deinitViews(self: *LayerCache) void {
         api.free(self.spec_map);
         switch (self.bank) {
+            .pair1 => |*b| b.deinit(),
             .dense => |*b| b.deinit(),
             .ragged => |*b| b.deinit(),
         }
@@ -318,6 +449,7 @@ pub const StreamEngine = struct {
     fds: []std.c.fd_t,
     io_pool: expert_io.IoPool,
     layers: []LayerCache,
+    pair1_spans: []Pair1ExpertSpan = &.{},
     dense_spans: []DenseExpertSpan = &.{},
     ragged_spans: []RaggedExpertSpan = &.{},
     ragged_bounce: []u8 = &.{},
@@ -343,99 +475,45 @@ pub const StreamEngine = struct {
         model_dir: []const u8,
         c: *const cfg.Config,
         requested_slots: u16,
+        cache_budget: u64,
     ) !*StreamEngine {
         var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
         defer dir.close(io);
         var src = try store.Source.open(io, allocator, dir);
         defer src.deinit();
-        return initFromSource(allocator, model_dir, &src, c, requested_slots);
+        return initFromSource(allocator, model_dir, &src, c, requested_slots, cache_budget);
     }
 
     pub fn initFromSource(
         allocator: Allocator,
         model_dir: []const u8,
-        src: *const store.Source,
+        src: *store.Source,
         c: *const cfg.Config,
         requested_slots: u16,
+        cache_budget: u64,
     ) !*StreamEngine {
         const m = c.moe;
         const num_experts: u16 = std.math.cast(u16, m.num_experts) orelse return error.InvalidGeometry;
         const num_moe: usize = c.num_moe_blocks;
         if (num_moe == 0 or num_experts == 0 or num_experts > 512) return error.InvalidGeometry;
         const slots: u16 = @min(@max(@as(u16, 1), requested_slots), num_experts);
-        const layout: LayoutKind = if (c.pack != null) .ragged else .dense;
+        if (c.hybridProbe()) return error.ExpertStreamingUnsupportedLayout;
+        const layout: LayoutKind = if (c.pack) |pack| switch (pack.expert_format) {
+            .mxfp4 => .ragged,
+            .pair1 => .pair1,
+        } else .dense;
 
         const self = try allocator.create(StreamEngine);
         errdefer allocator.destroy(self);
 
-        // Collect all unique shard filenames referenced by trunk routed experts and open them with F_NOCACHE.
-        var shard_map: std.AutoHashMapUnmanaged(std.c.fd_t, u16) = .empty;
-        defer shard_map.deinit(allocator);
-        var fd_list: std.ArrayList(std.c.fd_t) = .empty;
-        errdefer {
-            for (fd_list.items) |fd| _ = std.c.close(fd);
-            fd_list.deinit(allocator);
-        }
-
-        // Map Source's open fds back to shard filenames by matching against index.json.
-        const ShardLookup = struct {
-            io_dir_path: []const u8,
-            allocator: Allocator,
-            src: *const store.Source,
-            fd_to_name: std.AutoHashMapUnmanaged(std.c.fd_t, []const u8) = .empty,
-            arena: std.heap.ArenaAllocator,
-
-            fn build(a: Allocator, dir_path: []const u8, s: *const store.Source) !@This() {
-                var out = @This(){
-                    .io_dir_path = dir_path,
-                    .allocator = a,
-                    .src = s,
-                    .arena = .init(a),
-                };
-                errdefer out.deinit();
-                const aa = out.arena.allocator();
-                const io = std.Io.Threaded.global_single_threaded.io();
-                var d = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-                defer d.close(io);
-                const raw = try d.readFileAlloc(io, store.index_name, aa, .limited(64 << 20));
-                const root = try std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{});
-                if (root != .object) return error.InvalidSafetensorsIndex;
-                const wm_val = root.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
-                if (wm_val != .object) return error.InvalidSafetensorsIndex;
-                const wm = wm_val.object;
-                var it = s.entries.iterator();
-                while (it.next()) |e| {
-                    if (out.fd_to_name.contains(e.value_ptr.fd)) continue;
-                    if (wm.get(e.key_ptr.*)) |val| {
-                        if (val == .string) {
-                            try out.fd_to_name.put(aa, e.value_ptr.fd, val.string);
-                        }
-                    }
-                }
-                return out;
-            }
-
-            fn openHintedIdx(this: *@This(), src_fd: std.c.fd_t, map: *std.AutoHashMapUnmanaged(std.c.fd_t, u16), fds: *std.ArrayList(std.c.fd_t)) !u16 {
-                if (map.get(src_fd)) |idx| return idx;
-                const rel = this.fd_to_name.get(src_fd) orelse return error.MissingWeight;
-                const full_path = try std.fmt.allocPrintSentinel(this.allocator, "{s}/{s}", .{ this.io_dir_path, rel }, 0);
-                defer this.allocator.free(full_path);
-                const fd = try expert_io.openHinted(full_path, .{ .nocache = true, .readahead_off = true });
-                errdefer _ = std.c.close(fd);
-                const idx: u16 = std.math.cast(u16, fds.items.len) orelse return error.Overflow;
-                try fds.append(this.allocator, fd);
-                try map.put(this.allocator, src_fd, idx);
-                return idx;
-            }
-
-            fn deinit(this: *@This()) void {
-                this.arena.deinit();
-            }
-        };
-
-        var lookup = try ShardLookup.build(allocator, model_dir, src);
+        var lookup = ShardLookup{ .allocator = allocator, .dir = model_dir, .src = src };
         defer lookup.deinit();
 
+        var pair1_spans: []Pair1ExpertSpan = &.{};
+        errdefer if (pair1_spans.len != 0) allocator.free(pair1_spans);
+        const layouts = try allocator.alloc(SlotLayout, num_moe);
+        defer allocator.free(layouts);
+        @memset(layouts, .{});
         var dense_spans: []DenseExpertSpan = &.{};
         var ragged_spans: []RaggedExpertSpan = &.{};
         errdefer if (dense_spans.len != 0) allocator.free(dense_spans);
@@ -447,7 +525,23 @@ pub const StreamEngine = struct {
 
         var max_ragged_expert_bytes: usize = 0;
 
-        if (layout == .dense) {
+        if (layout == .pair1) {
+            pair1_spans = try allocator.alloc(Pair1ExpertSpan, num_moe * num_experts);
+            var li: usize = 0;
+            for (c.layerSlice()) |spec| {
+                if (spec.ffn != .moe) continue;
+                if (li >= num_moe) return error.InvalidGeometry;
+                var buf: [64]u8 = undefined;
+                const prefix = try std.fmt.bufPrint(&buf, "layers.{d}.", .{spec.mixer_sublayer});
+                layouts[li] = try pair1Spans(src, prefix, m, pair1_spans[li * num_experts ..][0..num_experts], &lookup);
+                layer_max_hs[li] = @intCast(layouts[li].strides[2] / 2);
+                li += 1;
+            }
+            if (li != num_moe) return error.InvalidGeometry;
+            var required: u64 = 0;
+            for (layouts) |layer| required += layer.slabBytes(slots, num_experts);
+            if (cache_budget != 0 and required > cache_budget) return error.ExpertCacheTooSmall;
+        } else if (layout == .dense) {
             dense_spans = try allocator.alloc(DenseExpertSpan, num_moe * num_experts);
             @memset(dense_spans, .{});
             const l_dim: c_int = @intCast(m.latent_dim);
@@ -475,7 +569,7 @@ pub const StreamEngine = struct {
                         if (!std.mem.eql(c_int, part.entry.shape, &item[1])) return error.InvalidWeightShape;
                         const expect_bytes: usize = @intCast(@as(u64, @intCast(item[1][0])) * @as(u64, @intCast(item[1][1])));
                         if (part.entry.nbytes != expect_bytes) return error.InvalidWeightShape;
-                        const file_idx = try lookup.openHintedIdx(part.fd, &shard_map, &fd_list);
+                        const file_idx = try lookup.openHintedIdx(part.fd);
                         item[2].* = .{
                             .file_idx = file_idx,
                             .offset = part.offset,
@@ -510,7 +604,7 @@ pub const StreamEngine = struct {
                 if (off_part.fd != h_part.fd) return error.InvalidExpertOffset;
                 try io_util.readExact(off_part.fd, std.mem.sliceAsBytes(offsets_buf), off_part.offset);
 
-                const file_idx = try lookup.openHintedIdx(h_part.fd, &shard_map, &fd_list);
+                const file_idx = try lookup.openHintedIdx(h_part.fd);
                 // `h_part.offset - h_part.entry.offset` is this shard's `data_start`.
                 const shard_data_start = h_part.offset - h_part.entry.offset;
                 if (offsets_buf[0] != 0 or offsets_buf[num_experts] != h_part.entry.offset) return error.InvalidExpertOffset;
@@ -555,7 +649,7 @@ pub const StreamEngine = struct {
             }
         }
 
-        const fds = try fd_list.toOwnedSlice(allocator);
+        const fds = try lookup.files.toOwnedSlice(allocator);
         errdefer {
             for (fds) |fd| _ = std.c.close(fd);
             allocator.free(fds);
@@ -575,7 +669,7 @@ pub const StreamEngine = struct {
 
         var total_cache_bytes: u64 = 0;
         for (layers, 0..) |*lc, li| {
-            lc.* = try initLayerCache(allocator, layout, slots, num_experts, m.latent_dim, layer_max_hs[li]);
+            lc.* = try initLayerCache(allocator, layout, slots, num_experts, m.latent_dim, layer_max_hs[li], layouts[li]);
             total_cache_bytes += lc.slab.allocated_bytes;
             built_layers += 1;
         }
@@ -597,6 +691,7 @@ pub const StreamEngine = struct {
             .fds = fds,
             .io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
             .layers = layers,
+            .pair1_spans = pair1_spans,
             .dense_spans = dense_spans,
             .ragged_spans = ragged_spans,
             .ragged_bounce = ragged_bounce,
@@ -663,6 +758,7 @@ pub const StreamEngine = struct {
         self.io_pool.deinit();
         for (self.fds) |fd| _ = std.c.close(fd);
         self.allocator.free(self.fds);
+        if (self.pair1_spans.len != 0) self.allocator.free(self.pair1_spans);
         if (self.dense_spans.len != 0) self.allocator.free(self.dense_spans);
         if (self.ragged_spans.len != 0) self.allocator.free(self.ragged_spans);
         if (self.ragged_bounce.len != 0) self.allocator.free(self.ragged_bounce);
@@ -844,7 +940,7 @@ pub const StreamEngine = struct {
         while (hits < unique_count and cached_mask[unique[hits]]) hits += 1;
         if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
         // A full hit slab leaves no safe destination until its readers retire.
-        const split = hits > 0 and hits < @min(unique_count, lc.slots);
+        const split = self.layout != .pair1 and hits > 0 and hits < @min(unique_count, lc.slots);
         if (!split and unique_count <= lc.slots and lc.slots >= topk) {
             _ = try self.resolveAndFillWave(moe_idx, unique, false);
             self.total_waves += 1;
@@ -860,6 +956,31 @@ pub const StreamEngine = struct {
             defer api.free(remapped);
 
             return self.singleWave(lc, latent, remapped, routes[1], norm, eps, opts.clamp_scale, dense_use_nax);
+        }
+
+        if (lc.bank == .pair1) {
+            // Preserve token count and rank positions so every wave selects the resident kernel path.
+            const ids = try self.allocator.alloc(u32, total_pairs);
+            defer self.allocator.free(ids);
+            var sum = api.none;
+            defer api.free(sum);
+            var start: usize = 0;
+            while (start < unique.len) : (start += lc.slots) {
+                const wave = unique[start..@min(start + lc.slots, unique.len)];
+                _ = try self.resolveAndFillWave(moe_idx, wave, false);
+                self.total_waves += 1;
+                remapPair1Wave(host_ids, wave, lc.cache.expert_to_slot, lc.slots, ids);
+                const local = try api.newData(ids.ptr, &.{ @intCast(t), topk_i }, .uint32);
+                defer api.free(local);
+                const values = try pair1_moe.forwardPair1Moe(latent, local, routes[1], lc.bank.pair1.asBank(), topk_i);
+                defer api.free(values);
+                const next = if (start == 0) try api.retain(values) else try api.binary(.add, sum, values);
+                api.free(sum);
+                sum = next;
+                // Retire all slab readers before the next wave replaces slots and their prefixes.
+                if (start + lc.slots < unique.len) try api.eval(sum);
+            }
+            return moe_mod.mixNorm(sum, routes[1], norm, eps, latent_dim, 0);
         }
 
         // Multi-wave path: partition unique experts into waves of <= lc.slots (hits first in wave 0).
@@ -954,6 +1075,7 @@ pub const StreamEngine = struct {
         const topk_i = api.getShape(remapped)[1];
         const latent_dim: c_int = @intCast(self.latent_dim);
         const values = switch (lc.bank) {
+            .pair1 => |b| try pair1_moe.forwardPair1Moe(latent, remapped, weights, b.asBank(), topk_i),
             .ragged => |b| try lossless.forwardRagged(latent, remapped, weights, b.bank, clamp_scale),
             .dense => |b| if (dense_use_nax)
                 try mxfp4_nax.forwardRoutedNax(latent, remapped, weights, b.w1, b.w1_scale, b.w2, b.w2_scale, clamp_scale)
@@ -964,7 +1086,7 @@ pub const StreamEngine = struct {
             },
         };
         defer api.free(values);
-        return moe_mod.mixNorm(values, weights, norm, eps, latent_dim, if (self.layout == .ragged or dense_use_nax) 0 else topk_i);
+        return moe_mod.mixNorm(values, weights, norm, eps, latent_dim, if (self.layout != .dense or dense_use_nax) 0 else topk_i);
     }
 
     fn runWave(
@@ -985,6 +1107,7 @@ pub const StreamEngine = struct {
         defer api.free(wave_latent);
 
         switch (lc.bank) {
+            .pair1 => unreachable,
             .dense => |b| {
                 const wave_ids = try api.newData(slots.ptr, &.{ @intCast(p), 1 }, .uint32);
                 defer api.free(wave_ids);
@@ -1081,6 +1204,11 @@ pub const StreamEngine = struct {
         const lc = &self.layers[moe_idx];
         const slab_bytes = lc.slab.bytes();
         switch (lc.bank) {
+            .pair1 => |b| {
+                const ops = try self.allocator.alloc(expert_io.ReadOp, misses.len * 6);
+                defer self.allocator.free(ops);
+                return b.fill(slab_bytes, self.pair1_spans[moe_idx * self.num_experts ..][0..self.num_experts], misses, self.fds, &self.io_pool, ops);
+            },
             .dense => |b| {
                 const ops = try self.allocator.alloc(expert_io.ReadOp, misses.len * 4);
                 defer self.allocator.free(ops);
@@ -1361,9 +1489,35 @@ fn initLayerCache(
     num_experts: u16,
     latent_dim: u32,
     max_h: u32,
+    strides: SlotLayout,
 ) !LayerCache {
     var cache = try GroupCache.init(allocator, slots, num_experts);
     errdefer cache.deinit();
+
+    if (layout == .pair1) {
+        const total = strides.slabBytes(slots, num_experts);
+        const slab = try api.allocExternalSlab(total);
+        errdefer api.freeExternalSlab(slab);
+        if (slab.allocated_bytes > total) return error.ExpertCacheTooSmall;
+        var b = Pair1SlotBank{ .layout = strides, .slots = slots };
+        errdefer b.deinit();
+        b.reset(slab.bytes());
+        for (&b.fields, 0..) |*field, col| {
+            const len: c_int = @intCast(slots * strides.strides[col] / 2);
+            field.* = try api.wrapExternalSlab(slab, strides.offset(slots, col), &.{len}, if (col % 3 == 0) .uint16 else .float16);
+        }
+        b.meta = try api.wrapExternalSlab(slab, strides.offset(slots, 6), &.{ slots, 3 }, .uint32);
+        const spec_offset = strides.specOffset(slots);
+        return .{
+            .cache = cache,
+            .slots = slots,
+            .spec_offset = spec_offset,
+            .spec_map = try api.wrapExternalSlab(slab, spec_offset, &.{num_experts}, .uint32),
+            .slab = slab,
+            .bank = .{ .pair1 = b },
+            .max_h = max_h,
+        };
+    }
 
     const s_u: usize = slots;
     const l_u: usize = latent_dim;
@@ -1867,7 +2021,7 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
 
     const c = synthConfig(E, top_k, L, H, false);
     for ([_]u16{ 4, 2, E }) |cache_slots| {
-        const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots);
+        const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
         defer engine.deinit();
 
         for (0..cache_slots) |e| try std.testing.expect(engine.layers[0].cache.expert_to_slot[e] >= 0);
@@ -2100,7 +2254,7 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
     const res_bank = moe_mod.Bank{ .ragged = res_bank_val };
 
     for ([_]u16{ 4, 2 }) |cache_slots| {
-        const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots);
+        const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
         defer engine.deinit();
 
         try std.testing.expectEqual(@as(i32, -1), engine.layers[0].cache.expert_to_slot[0]);
@@ -2185,4 +2339,82 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
         try std.testing.expect(st.hits > 0);
         try std.testing.expect(st.misses > 0);
     }
+}
+
+pub fn testPair1Slots(src: *store.Source, dir: []const u8, m: cfg.MoeConfig, expected: u64) !void {
+    const t = std.testing;
+    var lookup = ShardLookup{ .allocator = t.allocator, .dir = dir, .src = src };
+    defer lookup.deinit();
+    var spans: [10]Pair1ExpertSpan = undefined;
+    const layout = try pair1Spans(src, "layers.0.", m, &spans, &lookup);
+    const b = Pair1SlotBank{ .layout = layout, .slots = 2 };
+    try t.expectEqual(expected, layout.slabBytes(2, 10));
+    const bank = b.asBank();
+    try t.expectEqual(2, bank.experts);
+    try t.expectEqual(256, bank.max_h);
+    try t.expectEqual(128, bank.width);
+    const bytes = try t.allocator.alloc(u8, expected);
+    defer t.allocator.free(bytes);
+    b.reset(bytes);
+    const meta = std.mem.bytesAsSlice(u32, bytes[layout.offset(2, 6)..][0..24]);
+    try t.expectEqualSlices(u32, &.{ 512, 11, 11 }, @alignCast(meta[0..3]));
+    try t.expectEqual(1 | 512 | (2 << 15), meta[3]);
+    try t.expect(std.mem.allEqual(u8, bytes[0..layout.offset(2, 6)], 0));
+    for (@import("../pair1_slots.zig").columns, 0..) |suffix, col| {
+        try t.expectEqual(0, layout.strides[col] % 256);
+        var buf: [96]u8 = undefined;
+        for ([_]usize{ 3, 9 }, 0..) |e, g| {
+            const key = try std.fmt.bufPrint(&buf, "layers.0.experts.g{d}.{s}", .{ g, suffix });
+            const part = src.entries.get(key).?;
+            const span = spans[e].parts[col];
+            try t.expectEqual(part.offset + part.entry.nbytes, span.offset + span.len);
+            try t.expectEqual(part.entry.nbytes / (if (g == 0) @as(usize, 4) else 6), span.len);
+        }
+    }
+    var pool = expert_io.IoPool.init(t.allocator, 2);
+    defer pool.deinit();
+    var ops: [12]expert_io.ReadOp = undefined;
+    _ = try b.fill(bytes, &spans, &.{ .{ .expert = 3, .slot = 0 }, .{ .expert = 9, .slot = 1 } }, lookup.files.items, &pool, &ops);
+    for ([_]usize{ 3, 9 }, 0..) |e, slot| {
+        for (spans[e].parts, 0..) |part, col| {
+            const off = layout.offset(2, col) + slot * layout.strides[col];
+            try t.expectEqual(@as(u8, @truncate(part.offset / 256)), bytes[off]);
+            try t.expectEqual(@as(u8, @truncate((part.offset + part.len - 1) / 256)), bytes[off + part.len - 1]);
+        }
+    }
+    try t.expectEqual(1 | (2 << 9) | (2 << 15), meta[3]);
+    try t.expectEqual(layout.strides[0] / 4, meta[4] & ~@as(u32, 31));
+    try t.expectEqual(layout.strides[3] / 4, meta[5] & ~@as(u32, 31));
+    try t.expectEqual(spans[9].n1, ((meta[4] & 31) + 1) * 2);
+    try t.expectEqual(spans[9].n2, ((meta[5] & 31) + 1) * 2);
+    _ = try b.fill(bytes, &spans, &.{.{ .expert = 3, .slot = 1 }}, lookup.files.items, &pool, ops[0..6]);
+    try t.expectEqual(1 | 512 | (2 << 15), meta[3]);
+    try t.expectEqual(spans[3].n2, ((meta[5] & 31) + 1) * 2);
+}
+
+pub fn testPair1Waves() !void {
+    const t = std.testing;
+    const ids = [_]u32{ 2, 0, 1, 1, 2, 0 };
+    var seen: [3]bool = undefined;
+    var unique: [3]u16 = undefined;
+    try t.expectEqual(3, try collectHitsFirst(&ids, 3, &.{ false, true, false }, &seen, &unique));
+    var out: [6]u32 = undefined;
+    remapPair1Wave(&ids, unique[0..2], &.{ -1, 1, 0 }, 2, &out);
+    try t.expectEqualSlices(u32, &.{ 0, 2, 1, 1, 0, 2 }, &out);
+    remapPair1Wave(&ids, unique[2..], &.{ 1, -1, 0 }, 2, &out);
+    try t.expectEqualSlices(u32, &.{ 2, 1, 2, 2, 2, 1 }, &out);
+    try t.expectError(error.ExpertOutOfRange, collectHitsFirst(&.{3}, 3, &.{ false, false, false }, &seen, &unique));
+    const slots = @import("../pair1_slots.zig");
+    const a = SlotLayout{ .strides = .{ 3072, 256, 256, 3072, 256, 256 } };
+    const b = SlotLayout{ .strides = .{ 22528, 256, 512, 14336, 512, 256 } };
+    var slabs: slots.Slabs = .{};
+    try slabs.add(a);
+    try slabs.add(b);
+    for ([_]usize{ 2, 23, 511 }) |n|
+        try t.expectEqual(a.slabBytes(n, 512) + b.slabBytes(n, 512), slabs.bytesFor(n, 512));
+    var flash = pair1_moe.Layout{ .width = 1536 };
+    try flash.append(512, 7168, 64, 64);
+    try t.expectEqual(704643072, flash.up_words);
+    try t.expectEqual(flash.up_words, flash.down_words);
+    try t.expectEqual(28672, flash.signs / 128);
 }

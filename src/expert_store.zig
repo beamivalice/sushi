@@ -20,6 +20,7 @@ pub fn rateGroupMetaBytes(key: []const u8, experts: u64) u64 {
 
 /// What a streamed store bills beyond its mean expert.
 pub const StoreShape = struct {
+    pair1_slabs: ?@import("pair1_slots.zig").Slabs = null,
     /// The least a layer's cache can hold: one expert of every rate group, in the widest grouped layer.
     layer_floor_bytes: u64 = 0,
     /// The engine keeps one union workspace for the grouped layers and one for the uniform ones.
@@ -129,7 +130,7 @@ pub fn isExpertStreamingArch(model_type: []const u8) bool {
 /// with routed experts in every layer.
 /// `mxfp4_w12` and `mxfp4_w12_ragged` are two-matrix MXFP4 routed experts (`layers.S.experts.E.w{1,2}.weight`
 /// or compacted ragged `layers.S.experts.expert_h` + `.offsets`).
-pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual };
+pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual, pair1_w12 };
 
 pub const Component = pack.Component;
 pub const component_count = pack.component_count;
@@ -568,7 +569,7 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
             std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
         .mxfp4_individual => parseMxfp4IndividualKey(key) == .valid,
         .mxfp4_w123 => parseW123Key(key) == .valid,
-        .mxfp4_w12, .mxfp4_w12_ragged => std.mem.startsWith(u8, key, "layers.") and std.mem.indexOf(u8, key, ".experts.") != null,
+        .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => std.mem.startsWith(u8, key, "layers.") and std.mem.indexOf(u8, key, ".experts.") != null,
     };
 }
 
@@ -977,7 +978,7 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightM
         return .bf16_split;
     }
     if (source == .mxfp4_w12) {
-        return detectMxfp4W12Layout(map);
+        return detectW12Layout(map);
     }
     const mimo = source == .flat_banks;
     const layout = layoutFromWeightMapWithFirstMoe(map, moe_end, first_moe_layer, mimo) orelse return null;
@@ -1110,7 +1111,8 @@ pub fn moeLayerCount(geometry: Geometry) u16 {
     return end - geometry.first_moe_layer;
 }
 
-fn detectMxfp4W12Layout(map: WeightMap) ?Layout {
+fn detectW12Layout(map: WeightMap) ?Layout {
+    var pair1 = false;
     var has_ragged_h = false;
     var has_ragged_off = false;
     var has_dense_w1 = false;
@@ -1119,9 +1121,17 @@ fn detectMxfp4W12Layout(map: WeightMap) ?Layout {
     while (it.next()) |entry| {
         const key = entry.key;
         if (!std.mem.startsWith(u8, key, "layers.")) continue;
-        if (std.mem.indexOf(u8, key, ".experts.") == null) continue;
+        const at = std.mem.indexOf(u8, key, ".experts.") orelse continue;
         if (entry.value == null) return null;
-        if (std.mem.endsWith(u8, key, ".experts.expert_h")) {
+        const prefix = key[0 .. at + ".experts.".len];
+        const field = key[prefix.len..];
+        if (std.mem.eql(u8, field, "pair1_meta") or std.mem.startsWith(u8, field, "g")) {
+            var buf: [192]u8 = undefined;
+            for ([_][]const u8{ "pair1_meta", "g0.w1.trellis_pm" }) |marker| {
+                if (!map.contains(std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, marker }) catch return null)) return null;
+            }
+            pair1 = true;
+        } else if (std.mem.endsWith(u8, key, ".experts.expert_h")) {
             has_ragged_h = true;
         } else if (std.mem.endsWith(u8, key, ".experts.offsets")) {
             has_ragged_off = true;
@@ -1130,6 +1140,19 @@ fn detectMxfp4W12Layout(map: WeightMap) ?Layout {
         } else if (std.mem.endsWith(u8, key, ".w2.weight")) {
             has_dense_w2 = true;
         }
+    }
+    if (pair1) {
+        if (has_ragged_h or has_ragged_off or has_dense_w1 or has_dense_w2) return null;
+        // Mixer sublayer IDs are sparse. A router with no bank is still a missing MoE layer.
+        it = map.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key;
+            if (!std.mem.startsWith(u8, key, "layers.") or !std.mem.endsWith(u8, key, ".router_biases")) continue;
+            var buf: [192]u8 = undefined;
+            const prefix = key[0 .. key.len - "router_biases".len];
+            if (!map.contains(std.fmt.bufPrint(&buf, "{s}experts.pair1_meta", .{prefix}) catch return null)) return null;
+        }
+        return .pair1_w12;
     }
     if (has_ragged_h and has_ragged_off) return .mxfp4_w12_ragged;
     if (has_ragged_h or has_ragged_off) return null;
@@ -1202,12 +1225,52 @@ pub fn mxfp4RaggedResidentBytes(catalog: *const CheckpointCatalog, entry: *const
     return bytes;
 }
 
-/// Pure O(N_tensors) catalog billing for two-matrix MXFP4 routed experts (dense or compacted ragged).
+fn pair1Bill(catalog: *const CheckpointCatalog, geometry: Geometry) !Mxfp4W12Bill {
+    const slots = @import("pair1_slots.zig");
+    var slabs: slots.Slabs = .{};
+    var resident: u64 = 0;
+    var widest: u64 = 0;
+    var layers: usize = 0;
+    for (catalog.tensors) |*meta| {
+        if (!isRoutedExpertKey(.pair1_w12, meta.name) or catalog.get(meta.name) != meta) continue;
+        resident = try std.math.add(u64, resident, meta.nbytes);
+        if (!std.mem.endsWith(u8, meta.name, ".experts.pair1_meta")) continue;
+        if (meta.ndim != 2 or meta.wire_dtype != .u32 or meta.shape[0] == 0 or meta.shape[0] > geometry.experts or
+            (meta.shape[1] != 3 and meta.shape[1] != 4)) return error.InvalidExpertGeometry;
+        const prefix = meta.name[0 .. meta.name.len - "pair1_meta".len];
+        var layer: slots.Layer = .{};
+        var count: u64 = 0;
+        for (0..meta.shape[0]) |g| {
+            var group: u64 = 0;
+            for (slots.columns, 0..) |suffix, col| {
+                var buf: [192]u8 = undefined;
+                const key = try std.fmt.bufPrint(&buf, "{s}g{d}.{s}", .{ prefix, g, suffix });
+                const part = catalog.get(key) orelse return error.MissingWeight;
+                if (col == 0) group = part.shape[0];
+                if (group == 0 or group > geometry.experts or part.shape[0] != group or part.nbytes % group != 0)
+                    return error.InvalidExpertGeometry;
+                const bytes = part.nbytes / group;
+                if (bytes == 0 or bytes % 256 != 0 or bytes > 2048 * 7168 / 2) return error.InvalidExpertGeometry;
+                layer.include(col, bytes);
+            }
+            count += group;
+        }
+        if (count != geometry.experts) return error.InvalidExpertGeometry;
+        try slabs.add(layer);
+        widest = @max(widest, layer.offset(1, 6));
+        layers += 1;
+    }
+    if (layers != moeLayerCount(geometry)) return error.InvalidExpertGeometry;
+    return .{ .expert_bytes = widest, .shape = .{ .union_sets = 0, .all_bytes = resident, .pair1_slabs = slabs } };
+}
+
+/// Header-only billing for two-matrix routed experts.
 /// Uses `union_sets = 0` because multi-wave execution streams directly through the per-layer cache slab.
 pub fn mxfp4W12BillFromCatalog(catalog: *const CheckpointCatalog, geometry: Geometry, layout: Layout) !Mxfp4W12Bill {
     const layers: u64 = moeLayerCount(geometry);
     const experts: u64 = geometry.kept();
     if (layers == 0 or experts == 0) return error.InvalidExpertGeometry;
+    if (layout == .pair1_w12) return pair1Bill(catalog, geometry);
     const dense_per = try mxfp4W12ExpertBytes(geometry.hidden, geometry.intermediate);
     const dense_all = try std.math.mul(u64, try std.math.mul(u64, layers, experts), dense_per);
     if (layout == .mxfp4_w12) {
@@ -2681,4 +2744,22 @@ test "bf16_split detection, trailing dense layer skipping, exact billing, and sp
             try t.expectEqual(buf.len, at);
         }
     }
+}
+
+pub fn testPair1Markers() !void {
+    const t = std.testing;
+    var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer map.deinit(t.allocator);
+    const wm = WeightMap.fromCatalog(&map);
+    try map.put(t.allocator, "layers.6.experts.pair1_meta", "s");
+    try t.expectEqual(null, detectW12Layout(wm));
+    try map.put(t.allocator, "layers.6.experts.g0.w1.trellis_pm", "s");
+    try t.expectEqual(Layout.pair1_w12, detectW12Layout(wm));
+    try map.put(t.allocator, "layers.13.experts.expert_h", "s");
+    try map.put(t.allocator, "layers.13.experts.offsets", "s");
+    try t.expectEqual(null, detectW12Layout(wm));
+    _ = map.remove("layers.13.experts.expert_h");
+    _ = map.remove("layers.13.experts.offsets");
+    try map.put(t.allocator, "layers.13.router_biases", "s");
+    try t.expectEqual(null, detectW12Layout(wm));
 }
