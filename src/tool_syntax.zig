@@ -37,10 +37,11 @@ pub const MistralCallSpan = struct {
     end: ?usize,
 };
 
-/// Parse one `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` call at `at`.
+/// Parse one `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]+{...}` call at `at`.
 /// Returns null if `text[at..]` does not open with `[TOOL_CALLS]`, lacks `[ARGS]`, has an empty name,
-/// or crosses another `[TOOL_CALLS]` before `[ARGS]`. `end` is the byte offset just past the balanced `}`,
-/// or null if the JSON object is missing or incomplete.
+/// or crosses another `[TOOL_CALLS]` before `[ARGS]`. Tolerates repeated consecutive `[ARGS]` markers
+/// (e.g. quantized control-token stutter `[ARGS][ARGS]{...}`). `end` is the byte offset just past the
+/// balanced `}`, or null if the JSON object is missing or incomplete.
 pub fn mistralCallSpan(text: []const u8, at: usize) ?MistralCallSpan {
     if (!std.mem.startsWith(u8, text[at..], MISTRAL_CALL_OPEN)) return null;
     const name_start = skipSpace(text, at + MISTRAL_CALL_OPEN.len);
@@ -50,7 +51,10 @@ pub fn mistralCallSpan(text: []const u8, at: usize) ?MistralCallSpan {
     const name_raw = if (std.mem.indexOf(u8, header, MISTRAL_CALL_ID)) |cid| header[0..cid] else header;
     const name = std.mem.trim(u8, name_raw, " \t\r\n");
     if (name.len == 0) return null;
-    const json_start = skipSpace(text, args_pos + MISTRAL_ARGS_OPEN.len);
+    var json_start = skipSpace(text, args_pos + MISTRAL_ARGS_OPEN.len);
+    while (std.mem.startsWith(u8, text[json_start..], MISTRAL_ARGS_OPEN)) {
+        json_start = skipSpace(text, json_start + MISTRAL_ARGS_OPEN.len);
+    }
     if (json_start >= text.len or text[json_start] != '{') {
         return .{ .name = name, .args_start = json_start, .end = null };
     }
@@ -1424,5 +1428,31 @@ test "tool_syntax.skipSpace: 16-lane SIMD matches std.ascii.isWhitespace across 
     for (&buf, 0..) |*c, idx| c.* = ws[idx % ws.len];
     for ([_]usize{ 0, 1, 2, 3, 16, 17, 18, 34, 96 }) |n| {
         try testing.expectEqual(n, skipSpace(buf[0..n], 0));
+    }
+}
+
+test "tool_syntax.mistralCallSpan: tolerates repeated [ARGS] delimiters before JSON object" {
+    const cases = [_]struct {
+        input: []const u8,
+        name: []const u8,
+        args: []const u8,
+    }{
+        .{ .input = "[TOOL_CALLS]todo_write[ARGS][ARGS]{\"todos\":[{\"id\":\"1\"}]}", .name = "todo_write", .args = "{\"todos\":[{\"id\":\"1\"}]}" },
+        .{ .input = "[TOOL_CALLS]find[CALL_ID]c1[ARGS] [ARGS] {\"q\":\"x\"}", .name = "find", .args = "{\"q\":\"x\"}" },
+        .{ .input = "[TOOL_CALLS]run[ARGS][ARGS][ARGS]{}", .name = "run", .args = "{}" },
+    };
+    for (cases) |c| {
+        const span = mistralCallSpan(c.input, 0).?;
+        try testing.expectEqualStrings(c.name, span.name);
+        try testing.expectEqualStrings(c.args, c.input[span.args_start..span.end.?]);
+    }
+    // Non-JSON or unclosed JSON after repeated [ARGS] still yields end == null.
+    for ([_][]const u8{
+        "[TOOL_CALLS]f[ARGS][ARGS]not_json",
+        "[TOOL_CALLS]f[ARGS][ARGS]{",
+        "[TOOL_CALLS]f[ARGS][ARGS]",
+    }) |bad| {
+        const span = mistralCallSpan(bad, 0).?;
+        try testing.expect(span.end == null);
     }
 }

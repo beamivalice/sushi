@@ -236,6 +236,9 @@ pub fn parseToolCalls(a: std.mem.Allocator, text: []const u8) !?[]chat.ToolCall 
         const id = if (split) |i| header[i + call_id.len ..] else "";
         if (!validAtom(name) or (split != null and !validAtom(id))) return null;
         tail = std.mem.trimStart(u8, tail[args + args_opener.len ..], " \t\r\n");
+        while (std.mem.startsWith(u8, tail, args_opener)) {
+            tail = std.mem.trimStart(u8, tail[args_opener.len..], " \t\r\n");
+        }
         if (tail.len == 0 or tail[0] != '{') return null;
         var scanner = std.json.Scanner.initCompleteInput(a, tail);
         defer scanner.deinit();
@@ -303,6 +306,15 @@ test "Mistral v15 settings only on first user, tool history and native ID-less c
     defer testing.allocator.free(calls);
     try testing.expectEqualStrings("", calls[0].id);
     try testing.expectEqualStrings("{}", calls[0].arguments);
+
+    const dup_calls = (try parseToolCalls(testing.allocator, "[TOOL_CALLS]todo_write[ARGS][ARGS]{\"todos\":[]}[TOOL_CALLS]next[CALL_ID]c2[ARGS] [ARGS]{\"n\":2}")).?;
+    defer testing.allocator.free(dup_calls);
+    try testing.expectEqual(@as(usize, 2), dup_calls.len);
+    try testing.expectEqualStrings("todo_write", dup_calls[0].name);
+    try testing.expectEqualStrings("{\"todos\":[]}", dup_calls[0].arguments);
+    try testing.expectEqualStrings("next", dup_calls[1].name);
+    try testing.expectEqualStrings("c2", dup_calls[1].id);
+    try testing.expectEqualStrings("{\"n\":2}", dup_calls[1].arguments);
 }
 
 test "Mistral v15 sampling defaults preserve explicit settings" {
@@ -486,6 +498,63 @@ test "Mistral v15 serving reply.settle and ReplyStream parse Tekken [THINK] and 
     // 3. Leaked [TOOL_CALLS] cut when no tools are declared (and plain BPE prose is NOT cut).
     const no_tools_split = think_tags.splitThinkBlock(reading, decoded, true, false);
     try testing.expectEqualStrings("Sure, checking.", no_tools_split.content);
+
+    // 4. Repeated consecutive [ARGS] control token (e.g. [TOOL_CALLS]find[ARGS][ARGS]{...}) settles and streams cleanly.
+    var dup_ids: std.ArrayList(u32) = .empty;
+    defer dup_ids.deinit(a);
+    for ("Building now.") |ch| try dup_ids.append(a, ch);
+    try dup_ids.append(a, call_open_id);
+    for ("find") |ch| try dup_ids.append(a, ch);
+    try dup_ids.append(a, args_tok);
+    try dup_ids.append(a, args_tok);
+    for ("{\"s\":\"ok\"}") |ch| try dup_ids.append(a, ch);
+
+    const dup_decoded = try reply_tags.decodeReply(a, &tok, reading, dup_ids.items);
+    defer a.free(dup_decoded);
+    const dup_settled = try reply.settle(a, .{
+        .text = dup_decoded,
+        .source = .whole,
+        .finish_reason = "stop",
+        .finish_details = null,
+    }, .{
+        .reading = reading,
+        .stops = &.{},
+        .normalize = true,
+        .has_tools = true,
+        .tools_json = tools_json,
+        .allow_parallel = true,
+        .dialect = .mistral,
+        .opens_think = false,
+    });
+    defer dup_settled.deinit(a);
+    try testing.expect(dup_settled.reply != null);
+    try testing.expectEqualStrings("Building now.", dup_settled.reply.?.preamble);
+    try testing.expectEqual(@as(usize, 1), dup_settled.reply.?.calls.len);
+    try testing.expectEqualStrings("find", dup_settled.reply.?.calls[0].name);
+    try testing.expectEqualStrings("{\"s\":\"ok\"}", dup_settled.reply.?.calls[0].arguments);
+
+    var dup_rs = reply_stream.ReplyStream.init(.{
+        .reading = reading,
+        .prompt_opened_think = false,
+        .enable_thinking = true,
+        .has_tools = true,
+        .live_tool_gate = true,
+        .tools_json = tools_json,
+        .allow_parallel_tools = true,
+        .dialect = .mistral,
+    });
+    defer dup_rs.deinit(a);
+    var dup_dec: reply_tags.ReplyDecoder = .{ .reading = reading };
+    for (dup_ids.items) |id| {
+        const piece = try dup_dec.decodeInto(a, &tok, id, &tok_buf);
+        _ = try dup_rs.pushChunk(a, &tok, piece, false);
+    }
+    var dup_g = try dup_rs.settleGated(a, &tok, null, "stop", null);
+    defer dup_g.deinit(a);
+    try testing.expect(dup_g.settled != null);
+    try testing.expectEqual(@as(usize, 1), dup_g.settled.?.reply.?.calls.len);
+    try testing.expectEqualStrings("find", dup_g.settled.?.reply.?.calls[0].name);
+    try testing.expectEqualStrings("{\"s\":\"ok\"}", dup_g.settled.?.reply.?.calls[0].arguments);
 }
 
 fn testChatConfig() !chat.ChatConfig {
