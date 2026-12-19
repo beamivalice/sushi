@@ -3,7 +3,27 @@
 //! use straight-through gradients at casts. No model or pipeline is opened on CPU.
 const std = @import("std");
 const mc = @import("metal_ctx.zig");
+const common = @import("tune_metal_common.zig");
 const fmt = @import("sushi_exl3").format;
+
+pub const GpuBuf = common.GpuBuf;
+pub const GpuArena = common.GpuArena;
+pub const CmdStream = common.CmdStream;
+pub const UnscaleDecomp = common.UnscaleDecomp;
+pub const decomposeUnscaleDivisor = common.decomposeUnscaleDivisor;
+pub const unscaleElemF32Decomp = common.unscaleElemF32Decomp;
+pub const unscaleElemF32 = common.unscaleElemF32;
+
+pub const zeroGpu = common.zeroGpu;
+pub const copyGpu = common.copyGpu;
+pub const axpyGpu = common.axpyGpu;
+pub const scaleAddGpu = common.scaleAddGpu;
+pub const roundBf16Gpu = common.roundBf16Gpu;
+pub const unscaleF32Gpu = common.unscaleF32Gpu;
+pub const reduceColGpu = common.reduceColGpu;
+pub const hadamard128MulFwdGpu = common.hadamard128MulFwdGpu;
+pub const hadamard128MulBwdGpu = common.hadamard128MulBwdGpu;
+pub const hadamard128MulBwdWithRawGpu = common.hadamard128MulBwdWithRawGpu;
 
 const F = []const f32;
 const D = []f32;
@@ -168,51 +188,7 @@ fn rows(len: usize, d: usize) !usize {
     return len / d;
 }
 
-const prelude =
-    \\#include <metal_stdlib>
-    \\using namespace metal;
-    \\inline float sig(float x){return 1.f/(1.f+precise::exp(-x));}
-    \\inline float silu(float x){return x*sig(x);}
-    \\inline float dsilu(float x){float s=sig(x);return s*(1.f+x*(1.f-s));}
-    \\inline float bf(float x,uint on){
-    \\    uint b=as_type<uint>(x);
-    \\    return on&&isfinite(x)?as_type<float>((b+0x7fffu+((b>>16)&1u))&0xffff0000u):x;
-    \\}
-    \\inline void add(device float* ptr,float x){
-    \\    atomic_fetch_add_explicit((device atomic_float*)ptr,x,memory_order_relaxed);
-    \\}
-;
-
-const Arg = struct {
-    src: ?[]const u8 = null,
-    dst: ?[]u8 = null,
-    scratch: usize = 0,
-    clear: bool = true,
-};
-fn input(x: anytype) Arg {
-    return .{ .src = std.mem.sliceAsBytes(x) };
-}
-
-fn overwrite(x: anytype) Arg {
-    return .{ .dst = std.mem.sliceAsBytes(x), .clear = false };
-}
-
-fn output(x: anytype) Arg {
-    return .{ .dst = std.mem.sliceAsBytes(x) };
-}
-
-/// The argument struct fixes binding order and buffer names. Leading u_, h_, b_
-/// denote uint, half and uchar buffers. Other tensors accumulate in float.
-fn shader(comptime name: []const u8, comptime A: type, comptime body: []const u8) [:0]const u8 {
-    comptime var src: []const u8 = prelude ++ "\nkernel void " ++ name ++ "(constant uint* p [[buffer(0)]],\n";
-    inline for (@typeInfo(A).@"struct".field_names, 1..) |f, i| {
-        const ty = if (std.mem.startsWith(u8, f, "u_")) "uint" else if (std.mem.startsWith(u8, f, "h_")) "half" else if (std.mem.startsWith(u8, f, "b_")) "uchar" else "float";
-        src = src ++ std.fmt.comptimePrint("device {s}* {s} [[buffer({d})]],\n", .{ ty, f, i });
-    }
-    return src ++ "uint id [[thread_position_in_grid]]){\n" ++ body ++ "\n}\n";
-}
-
-const batch_source = prelude ++ "\n" ++
+const batch_source = common.common_msl_prelude ++ "\n" ++
     \\#include <metal_simdgroup_matrix>
     \\#define P constant uint* p [[buffer(0)]]
     \\#define IN(i,x) device const float* x [[buffer(i)]]
@@ -331,22 +307,11 @@ const batch_source = prelude ++ "\n" ++
     \\    float4 s;
     \\    for(uint i=0;i<4;i++){
     \\        uint k=(base+i)%p[0];
-    \\        if(p[2]){
-    \\            ulong z=ulong(k)+0x9E3779B97F4A7C15ul;
-    \\            z=(z^(z>>30))*0xBF58476D1CE4E5B9ul;
-    \\            z=(z^(z>>27))*0x94D049BB133111EBul;
-    \\            s[i]=((z^(z>>31))&1ul)?-1.f:1.f;
-    \\        }else s[i]=float(signs[k]);
+    \\        s[i]=p[2]?sm64_sign_f32(k):float(signs[k]);
     \\    }
     \\    float4 a=((device const float4*)x)[id];
     \\    if(p[1]) a*=s;
-    \\    a=float4(a.x+a.y,a.x-a.y,a.z+a.w,a.z-a.w);
-    \\    a=float4(a.xy+a.zw,a.xy-a.zw);
-    \\    for(uint i=1;i<32;i*=2){
-    \\        float4 b=simd_shuffle_xor(a,ushort(i));
-    \\        a=(id&i)?b-a:a+b;
-    \\    }
-    \\    a*=0.08838834764831845f;
+    \\    a=walsh128_simd(a, id & 31u);
     \\    if(p[4]) ((device float4*)unscaled)[id]=a;
     \\    if(!p[1]) a*=s;
     \\    for(uint i=0;i<4;i++) y[base+i]=bf(a[i],p[3]);
@@ -416,12 +381,11 @@ const batch_source = prelude ++ "\n" ++
     \\    }
     \\}
     \\kernel void m5_transpose(P,IN(1,x),OUT(2,y),ID){ y[id%p[0]*p[1]+id/p[0]]=x[id]; }
-    \\kernel void m5_round(P,OUT(1,x),ID){ x[id]=bf(x[id],1); }
 ;
 
 const B = mc.metal.Bound;
 const Pass = mc.metal.Pass;
-const entries = [_][:0]const u8{ "m5_unpack", "m5_pair_unpack", "m5_fma", "m5_mm", "m5_rotate_block", "m5_mul", "m5_reduce", "m5_routed", "m5_partition", "m5_mask", "m5_probs", "m5_transpose", "m5_round" };
+const entries = [_][:0]const u8{ "m5_unpack", "m5_pair_unpack", "m5_fma", "m5_mm", "m5_rotate_block", "m5_mul", "m5_reduce", "m5_routed", "m5_partition", "m5_mask", "m5_probs", "m5_transpose" };
 
 fn offset(b: B, bytes: usize) B {
     return .{ .buffer = b.buffer, .offset = b.offset + bytes };
@@ -446,17 +410,7 @@ fn launch(c: *mc.Ctx, pass: Pass, comptime name: [:0]const u8, size: usize, para
     } else pass.dispatch(.{ .x = size, .y = groups }, .{ .x = 128 });
 }
 
-fn mm(c: *mc.Ctx, pass: Pass, x: B, w: B, y: B, m: usize, n: usize, k: usize, trans: bool, add: bool) void {
-    const params = .{ m, n, k, @intFromBool(trans), @intFromBool(add) };
-    if (n % 4 == 0) launch(c, pass, "m5_fma", 0, params, &.{ x, w, y }, &.{ 0, @intCast(m) }) else dispatch(c, pass, "m5_mm", 0, params, &.{ x, w, y });
-}
-
-fn rotateBlock(c: *mc.Ctx, pass: Pass, x: B, y: B, len: usize, d: usize, signs: ?B, before: bool, round: bool, raw: ?B) void {
-    launch(c, pass, "m5_rotate_block", len / 4, .{ d, @intFromBool(before), @intFromBool(signs == null), @intFromBool(round), @intFromBool(raw != null) }, &.{ x, y, signs orelse x, raw orelse y }, &.{ 0, @intCast(len / d) });
-}
-
-// One serial pass owns its scratch until completion. The adapter rewinds these
-// slabs between calls. Standalone primitives can use a temporary arena.
+// One serial pass owns its scratch until completion (used by non-NAX `routedGpu` fallback).
 const Work = struct {
     c: *mc.Ctx,
     layer: ?*mc.UnifiedArena,
@@ -495,141 +449,6 @@ const Work = struct {
         if (src.ptr != dst.ptr) @memcpy(dst, src);
     }
 };
-
-const Book = struct {
-    codes: B,
-    scales: B,
-    table: B,
-    masks: B,
-    d: usize,
-    stride: usize,
-    fn init(work: *Work, w: Fast6) !Book {
-        return .{ .codes = try work.bind(w.words, true), .scales = try work.bind(w.scales, true), .table = try work.bind(&magnitudes, true), .masks = try work.bind(&basis, true), .d = w.dim, .stride = w.stride() };
-    }
-    fn unpack(b: Book, c: *mc.Ctx, pass: Pass, weights: B, start: usize, n: usize, ids: ?B, count: usize) void {
-        dispatch(c, pass, "m5_unpack", count * b.d, .{ b.d, b.stride, n, @intFromBool(ids != null) }, &.{ offset(b.codes, start * b.stride * 4), weights, b.table, b.masks, ids orelse b.codes, b.scales });
-    }
-};
-
-fn linearGpu(op: Ops, w: Fast6, x: F, y: D, dy: ?F, ds: ?D, ids: ?[]const u32, round: bool) !void {
-    var work = try Work.init(op);
-    defer work.local.deinit();
-    const c = work.c;
-    const d = w.dim;
-    const n = w.scales.len;
-    const m = if (ids) |i| i.len else x.len / d;
-    const book = try Book.init(&work, w);
-    const weights = try work.floats(if (ids != null) y.len else n * d);
-    const dst = try work.bind(y, false);
-    const src = if (ids) |i| try work.bind(i, true) else if (dy != null and ds == null) dst else try work.bind(x, true);
-    const rot = if (ids == null) try work.floats(x.len) else dst;
-    const grad = if (dy) |g| try work.bind(g, true) else dst;
-    const tmp = if (dy != null) try work.floats(m * n) else dst;
-    const sc = if (ds) |s| try work.bind(s, false) else dst;
-    const pass = c.begin();
-    book.unpack(c, pass, weights, 0, n, if (ids != null) src else null, if (ids != null) m else n);
-    if (ids != null) {
-        rotateBlock(c, pass, weights, dst, y.len, d, null, false, round, null);
-    } else {
-        if (dy == null or ds != null) {
-            rotateBlock(c, pass, src, rot, x.len, d, null, true, false, null);
-            mm(c, pass, rot, weights, tmp, m, n, d, false, false);
-            if (ds != null) launch(c, pass, "m5_reduce", n, .{n}, &.{ tmp, grad, sc }, &.{ 0, @intCast(m) }) else dispatch(c, pass, "m5_mul", m * n, .{n}, &.{ tmp, book.scales, dst });
-        }
-        if (dy != null) {
-            dispatch(c, pass, "m5_mul", m * n, .{n}, &.{ grad, book.scales, tmp });
-            mm(c, pass, tmp, weights, rot, m, d, n, true, false);
-            rotateBlock(c, pass, rot, dst, x.len, d, null, false, false, null);
-        }
-    }
-    try pass.commit().wait();
-    Work.read(dst, y);
-    if (ds) |s| Work.read(sc, s);
-}
-
-fn headGpu(op: Ops, w: Fast6, student: F, teacher: F, cap: usize, dx: D) !Kl {
-    var work = try Work.init(op);
-    defer work.local.deinit();
-    const c = work.c;
-    const d = w.dim;
-    const m = student.len / d;
-    const book = try Book.init(&work, w);
-    const weights = try work.floats(cap * d);
-    const s = try work.bind(student, true);
-    const t = try work.bind(teacher, true);
-    const xs = try work.floats(student.len);
-    const xt = try work.floats(teacher.len);
-    const logits = try work.floats(m * cap);
-    const ref = try work.floats(m * cap);
-    const stats = try work.floats(m * 4);
-    const losses = try work.arena().alloc(f32, m);
-    const loss = try work.bind(losses, false);
-    const dst = try work.bind(dx, false);
-    const pass = c.begin();
-    rotateBlock(c, pass, s, xs, student.len, d, null, true, false, null);
-    rotateBlock(c, pass, t, xt, teacher.len, d, null, true, false, null);
-    for (0..2) |phase| {
-        var start: usize = 0;
-        while (start < w.scales.len) : (start += cap) {
-            const n = @min(cap, w.scales.len - start);
-            book.unpack(c, pass, weights, start, n, null, n);
-            mm(c, pass, xs, weights, logits, m, n, d, false, false);
-            mm(c, pass, xt, weights, ref, m, n, d, false, false);
-            dispatch(c, pass, "m5_partition", m * 32, .{ n, phase, start }, &.{ logits, ref, offset(book.scales, start * 4), stats, loss });
-            if (phase == 1 and dx.len != 0) mm(c, pass, logits, weights, dst, m, d, n, true, start != 0);
-        }
-    }
-    if (dx.len != 0) rotateBlock(c, pass, dst, dst, dx.len, d, null, false, false, null);
-    try pass.commit().wait();
-    Work.read(dst, dx);
-    var sum: f64 = 0;
-    for (losses) |v| sum += v;
-    return .{ .kl_sum = sum, .tokens = m, .d_h_final = dx };
-}
-
-// For short windows a dense score tile with a causal shortlist mask avoids
-// contended atomics for shared K/V. Keep the sparse path for longer windows.
-fn attentionGpu(op: Ops, a: Mqa, q: F, k: F, v: F, y: D, dy: ?F, dq: D, dk: D, dv: D) !void {
-    var work = try Work.init(op);
-    defer work.local.deinit();
-    const c = work.c;
-    const d = a.dim;
-    const m = q.len / d;
-    const t = k.len / d;
-    const qb = try work.bind(q, true);
-    const kb = try work.bind(k, true);
-    const vb = try work.bind(v, true);
-    const ids = try work.bind(a.indices, true);
-    const mask = try work.floats(t * t);
-    const scores = try work.floats(m * t);
-    const dp = if (dy != null) try work.floats(m * t) else scores;
-    const trans = if (dy != null) try work.floats(m * t) else scores;
-    const out = try work.bind(if (dy != null) dq else y, false);
-    const grad = try work.bind(dy orelse &.{}, true);
-    const kg = try work.bind(dk, false);
-    const vg = try work.bind(dv, false);
-    const pass = c.begin();
-    dispatch(c, pass, "m5_mask", t, .{ t, a.top_k, 0 }, &.{ ids, mask });
-    mm(c, pass, qb, kb, scores, m, t, d, false, false);
-    if (dy != null) mm(c, pass, grad, vb, dp, m, t, d, false, false);
-    dispatch(c, pass, "m5_probs", m * 32, .{ t, m / t, bits(1 / @sqrt(fl(d))), @intFromBool(dy != null) }, &.{ scores, dp, mask });
-    if (dy != null) {
-        mm(c, pass, dp, kb, out, m, d, t, true, false);
-        dispatch(c, pass, "m5_transpose", m * t, .{ t, m }, &.{ dp, trans });
-        mm(c, pass, trans, qb, kg, t, d, m, true, false);
-        dispatch(c, pass, "m5_transpose", m * t, .{ t, m }, &.{ scores, trans });
-        mm(c, pass, trans, grad, vg, t, d, m, true, false);
-    } else {
-        mm(c, pass, scores, vb, out, m, d, t, true, false);
-        if (a.storage != .fp32) dispatch(c, pass, "m5_round", y.len, .{0}, &.{out});
-    }
-    try pass.commit().wait();
-    Work.read(out, if (dy != null) dq else y);
-    if (dy != null) {
-        Work.read(kg, dk);
-        Work.read(vg, dv);
-    }
-}
 
 pub const Projection = struct {
     w: Pair1,
@@ -726,29 +545,6 @@ const PairScratch = struct {
     }
 };
 
-fn pairGpu(op: Ops, p: Projection, x: F, y: D, dy: ?F, dx: D) !void {
-    var work = try Work.init(op);
-    defer work.local.deinit();
-    const m = x.len / p.w.suh.len;
-    var g = Strip{};
-    try g.add(m);
-    const w = try Packed.init(&work, &.{.{ .up = p, .down = p, .count = m }}, "up", dy != null);
-    const s = try PairScratch.init(&work, w.n * w.k, m * @max(w.n, w.k));
-    const src = try work.bind(x, true);
-    const out = if (dy != null) try work.floats(m * w.n) else try work.bind(y, false);
-    const grad = try work.bind(dy orelse &.{}, true);
-    const dst = try work.bind(dx, false);
-    const raw = if (dy != null) try work.floats(m * w.n) else null;
-    const pass = work.c.begin();
-    s.forward(pass, w, &g, src, out, false, raw);
-    if (dy != null) s.backward(pass, w, &g, src, grad, dst, raw.?);
-    try pass.commit().wait();
-    if (dy != null) {
-        w.finish(0, p);
-        Work.read(dst, dx);
-    } else Work.read(out, y);
-}
-
 pub fn routedGpu(op: Ops, jobs: []const Routed, x: F, y: D, dy: F, dx: D) !void {
     if (jobs.len == 0) return;
     const back = dy.len != 0;
@@ -819,6 +615,8 @@ pub fn routedGpu(op: Ops, jobs: []const Routed, x: F, y: D, dy: F, dx: D) !void 
 
 /// Dense row-major tensors, disjoint outputs. All backward calls overwrite gradients.
 /// BF16 storage boundaries use straight-through derivatives.
+/// Production GPU paths use the CB-coalesced `*Gpu` launchers on `CmdStream`; `Ops`
+/// provides the pure host reference (plus `dsaIndexerTopKFwd` GPU score dispatch).
 pub const Ops = struct {
     allocator: std.mem.Allocator,
     force_cpu: bool = false,
@@ -826,53 +624,6 @@ pub const Ops = struct {
     metal4: bool = false,
     layer: ?*mc.UnifiedArena = null,
     scratch: ?*mc.UnifiedArena = null,
-
-    fn run(self: Ops, comptime name: [:0]const u8, n: usize, params: anytype, args: anytype, comptime body: []const u8) !void {
-        const c = self.ctx orelse try mc.default();
-        const source = comptime blk: {
-            @setEvalBranchQuota(100000);
-            break :blk shader(name, @TypeOf(args), body);
-        };
-        const prefix = if (self.metal4) "tune_m5_4" else "tune_m5_32";
-        try c.compileEntriesVersion(prefix, source, &.{name}, true, self.metal4);
-        const pipe = c.getCached(if (self.metal4) "tune_m5_4:" ++ name else "tune_m5_32:" ++ name).?;
-        var values: [params.len]u32 = undefined;
-        inline for (params, 0..) |v, i| values[i] = std.math.cast(u32, v) orelse return error.InvalidShape;
-        const fields = @typeInfo(@TypeOf(args)).@"struct".field_names;
-        if (n > std.math.maxInt(u32)) return error.InvalidShape;
-        var pool: [fields.len]mc.PoolEntry = undefined;
-        var bound: [fields.len]B = undefined;
-        var count: usize = 0;
-        defer for (pool[0..count]) |item| c.releasePooled(item);
-        inline for (fields, 0..) |f, i| {
-            const arg = @field(args, f);
-            const raw: []const u8 = arg.src orelse arg.dst orelse &.{};
-            const len = @max(raw.len, arg.scratch);
-            if (if (self.layer) |a| a.lookupBound(raw.ptr, raw.len) else null) |binding| {
-                bound[i] = binding;
-                if (arg.dst) |dst| if (arg.clear) {
-                    @memset(dst, 0);
-                };
-            } else {
-                const item = try c.acquirePooled(@max(16, len));
-                pool[count] = item;
-                count += 1;
-                bound[i] = .{ .buffer = item.buf, .offset = 0 };
-                const buf = item.buf.bytes()[0..len];
-                if (arg.src) |src| @memcpy(buf, src) else if (arg.clear) @memset(buf, 0);
-            }
-        }
-        const pass = c.begin();
-        pass.pipeline(pipe);
-        pass.bytes(std.mem.asBytes(&values), 0);
-        for (bound, 1..) |item, i| pass.buffer(item.buffer, item.offset, i);
-        pass.dispatch(.{ .x = n }, .{ .x = @min(n, 64, pipe.max_threads) });
-        try pass.commit().wait();
-        inline for (fields, 0..) |f, i| if (@field(args, f).dst) |dst| {
-            const src = bound[i].buffer.bytes()[bound[i].offset..][0..dst.len];
-            if (src.ptr != dst.ptr) @memcpy(dst, src);
-        };
-    }
 
     pub fn wideReadFwd(self: Ops, a: Read, y: D) !void {
         try self.readMix(a, y, null, &.{}, &.{}, &.{});
@@ -888,43 +639,8 @@ pub const Ops = struct {
         const t = try rows(a.x.len, d * s);
         if ((dy orelse y).len != t * d or !(a.eps > 0)) return error.InvalidShape;
         if (dy != null and (dx.len != a.x.len or dl.len != s or dw.len != d)) return error.InvalidShape;
-        const m = try self.allocator.alloc(f32, if (self.force_cpu) d else 0);
+        const m = try self.allocator.alloc(f32, d);
         defer self.allocator.free(m);
-        if (!self.force_cpu) return self.run("wide_read", t, .{ d, s, bits(a.eps), @intFromBool(a.bf16), @intFromBool(dy != null) }, .{
-            .x = input(a.x),
-            .l = input(a.logits),
-            .w = input(a.weight),
-            .mix = Arg{ .scratch = t * d * @sizeOf(f32), .clear = false },
-            .y = overwrite(y),
-            .dy = input(dy orelse &.{}),
-            .dx = overwrite(dx),
-            .dl = output(dl),
-            .dw = output(dw),
-        },
-            \\uint D=p[0],S=p[1],B=p[3],o=id*D;
-            \\float ss=0,dp=0;
-            \\float3 sums=0;
-            \\for(uint i=0;i<D;i++){
-            \\    float v=0;
-            \\    for(uint j=0;j<S;j++) v=fma(sig(l[j]),x[(id*S+j)*D+i],v);
-            \\    v=bf(v,B); mix[o+i]=v; ss+=v*v;
-            \\    if(p[4]) dp+=v*dy[o+i]*bf(w[i],B);
-            \\}
-            \\float r=1.f/precise::sqrt(ss/D+as_type<float>(p[2]));
-            \\for(uint i=0;i<D;i++){
-            \\    float v=mix[o+i];
-            \\    if(!p[4]) {y[o+i]=bf(v*r*bf(w[i],B),B);continue;}
-            \\    add(dw+i,dy[o+i]*v*r);
-            \\    float g=r*(dy[o+i]*bf(w[i],B)-v*r*r*dp/D);
-            \\    for(uint j=0;j<S;j++){
-            \\        uint k=(id*S+j)*D+i;float a=sig(l[j]);
-            \\        dx[k]=a*g;
-            \\        float z=g*x[k]*a*(1.f-a);
-            \\        if(S==3) sums[j]+=z; else add(dl+j,z);
-            \\    }
-            \\}
-            \\if(p[4] && S==3) for(uint j=0;j<3;j++) add(dl+j,sums[j]);
-        );
         zero(.{ dl, dw });
         for (0..t) |row| {
             @memset(m, 0);
@@ -962,37 +678,12 @@ pub const Ops = struct {
     }
 
     fn writeMix(self: Ops, a: Write, z: D, dz: ?F, dx: D, dy: D, dw: D, dr: D) !void {
+        _ = self;
         const s = a.write.len;
         if (s == 0 or a.retention.len != s or a.x.len != a.y.len * s or (dz orelse z).len != a.x.len) return error.InvalidShape;
         if (dz != null and (dx.len != a.x.len or dy.len != a.y.len or dw.len != s or dr.len != s)) return error.InvalidShape;
         const d = a.dim;
         _ = try rows(a.y.len, d);
-        if (!self.force_cpu) return self.run("wide_write", a.y.len, .{ d, s, bits(a.max_forget), @intFromBool(dz != null) }, .{
-            .x = input(a.x),
-            .y = input(a.y),
-            .w = input(a.write),
-            .r = input(a.retention),
-            .z = overwrite(z),
-            .dz = input(dz orelse &.{}),
-            .dx = overwrite(dx),
-            .dy = overwrite(dy),
-            .dw = output(dw),
-            .dr = output(dr),
-        },
-            \\float mf=as_type<float>(p[2]),sum=0;
-            \\for(uint j=0;j<p[1];j++){
-            \\    uint k=(id/p[0]*p[1]+j)*p[0]+id%p[0];
-            \\    float a=sig(w[j]),b=sig(-r[j]),keep=fma(-mf,b,1.f);
-            \\    if(!p[3]) z[k]=fma(y[id],2.f*a,x[k]*keep);
-            \\    else {
-            \\        dx[k]=dz[k]*keep;sum+=dz[k]*2.f*a;
-            \\        float gw=simd_sum(dz[k]*y[id]*2.f*a*(1.f-a));
-            \\        float gr=simd_sum(dz[k]*x[k]*mf*b*(1.f-b));
-            \\        if(id%32==0){add(dw+j,gw);add(dr+j,gr);}
-            \\    }
-            \\}
-            \\if(p[3]) dy[id]=sum;
-        );
         zero(.{ dy, dw, dr });
         for (a.y, 0..) |u, i| for (a.write, a.retention, 0..) |l, r, j| {
             const k = (i / d * s + j) * d + i % d;
@@ -1018,32 +709,10 @@ pub const Ops = struct {
     }
 
     fn conv(self: Ops, x: F, w: F, y: D, dy: ?F, dx: D, dw: D) !void {
+        _ = self;
         const c = try rows(w.len, 4);
         const t = try rows(x.len, c);
         if ((dy orelse y).len != x.len or (dy != null and (dx.len != x.len or dw.len != w.len))) return error.InvalidShape;
-        if (!self.force_cpu) return self.run("gdp_conv", c, .{ c, t, @intFromBool(dy != null) }, .{
-            .x = input(x),
-            .w = input(w),
-            .y = overwrite(y),
-            .dy = input(dy orelse &.{}),
-            .dx = output(dx),
-            .dw = output(dw),
-        },
-            \\for(uint t=0;t<p[1];t++){
-            \\    uint i=t*p[0]+id;
-            \\    float v=0;
-            \\    for(uint j=min(t,3u);;j--){
-            \\        v=fma(x[i-j*p[0]],w[4*id+3-j],v);
-            \\        if(!j) break;
-            \\    }
-            \\    if(!p[2]) y[i]=silu(v);
-            \\    else for(uint j=0;j<=min(t,3u);j++){
-            \\        float g=dy[i]*dsilu(v);
-            \\        dx[i-j*p[0]]+=g*w[4*id+3-j];
-            \\        dw[4*id+3-j]+=g*x[i-j*p[0]];
-            \\    }
-            \\}
-        );
         zero(.{ dx, dw });
         for (0..t) |r| for (0..c) |ch| {
             const i = r * c + ch;
@@ -1068,43 +737,13 @@ pub const Ops = struct {
     }
 
     fn normGate(self: Ops, a: NormGate, y: D, dy: ?F, dx: D, dg: D, dw: D) !void {
+        _ = self;
         const d = a.dim;
         const n = try rows(a.x.len, d);
         const h = try rows(a.weight.len, d);
         if (n % h != 0 or a.gate.len != a.x.len or (dy orelse y).len != a.x.len or !(a.eps > 0)) return error.InvalidShape;
         if (dy != null and (dx.len != a.x.len or dg.len != a.x.len or dw.len != a.weight.len)) return error.InvalidShape;
         const before = a.norm_before_gate;
-        if (!self.force_cpu) return self.run("gdp_gate", n, .{ d, h, bits(a.eps), @intFromBool(before), @intFromBool(dy != null) }, .{
-            .x = input(a.x),
-            .g = input(a.gate),
-            .w = input(a.weight),
-            .y = output(y),
-            .dy = input(dy orelse &.{}),
-            .dx = output(dx),
-            .dg = output(dg),
-            .dw = output(dw),
-        },
-            \\uint D=p[0];bool pre=p[3];
-            \\float ss=0,dp=0;
-            \\for(uint j=0;j<D;j++){
-            \\    uint i=id*D+j,k=id%p[1]*D+j;
-            \\    float a=silu(g[i]),v=pre?x[i]:x[i]*a;
-            \\    ss+=v*v;
-            \\    if(p[4]) dp+=v*dy[i]*w[k]*(pre?a:1.f);
-            \\}
-            \\float r=1.f/precise::sqrt(ss/D+as_type<float>(p[2]));
-            \\for(uint j=0;j<D;j++){
-            \\    uint i=id*D+j,k=id%p[1]*D+j;
-            \\    float a=silu(g[i]),v=pre?x[i]:x[i]*a;
-            \\    if(!p[4]) y[i]=v*r*w[k]*(pre?a:1.f);
-            \\    else {
-            \\        float b=dy[i]*w[k],z=r*(b*(pre?a:1.f)-v*r*r*dp/D);
-            \\        dx[i]=pre?z:z*a;
-            \\        dg[i]=(pre?b*r:z)*x[i]*dsilu(g[i]);
-            \\        add(dw+k,dy[i]*v*r*(pre?a:1.f));
-            \\    }
-            \\}
-        );
         @memset(dw, 0);
         for (0..n) |row| {
             var ss: f32 = 0;
@@ -1143,17 +782,8 @@ pub const Ops = struct {
     pub const Cap = enum(u32) { hard, dense, routed };
     /// Dense and routed use the checkpoint tanh cap. A cotangent selects backward.
     pub fn activation(self: Ops, x: F, y: D, dy: ?F, mode: Cap) !void {
+        _ = self;
         if (x.len == 0 or x.len != y.len or (dy orelse x).len != x.len) return error.InvalidShape;
-        if (!self.force_cpu) return self.run("m5_activation", x.len, .{ @backingInt(mode), @intFromBool(dy != null) }, .{
-            .x = input(x),
-            .y = overwrite(y),
-            .dy = input(dy orelse &.{}),
-        },
-            \\float v=x[id],t=precise::tanh(bf(v,1)/16.f);
-            \\float a=p[0]?max(0.f,bf(16.f*t,p[0]==2)):clamp(v,0.f,16.f);
-            \\float slope=p[0]?1.f-t*t:float(v>0 && v<16);
-            \\y[id]=p[1]?dy[id]*2.f*a*slope:bf(a*a,p[0]);
-        );
         for (x, y, 0..) |v, *o, i| {
             const t = if (mode == .hard) 0 else std.math.tanh(bf(v, true) / 16);
             const a = if (mode == .hard) std.math.clamp(v, 0, 16) else @max(0, bf(16 * t, mode == .routed));
@@ -1174,6 +804,7 @@ pub const Ops = struct {
     // One independent state row per (head, value channel). Replay the short rank
     // sequence from the previous checkpoint instead of inverting a delta update.
     fn recurrence(self: Ops, g: Gdp, y: D, tape: D, dy: ?F, saved: F, grad: ?GdpGrad) !void {
+        _ = self;
         const h = g.a_log.len;
         const t = try rows(g.decay.len, h);
         const d = g.dk;
@@ -1185,124 +816,6 @@ pub const Ops = struct {
         if (grad != null) inline for (@typeInfo(GdpGrad).@"struct".field_names) |field| {
             if (@field(b, field).len != @field(g, field).len) return error.InvalidShape;
         };
-        const params = .{ t, h, d, v, r, bits(g.lower_bound), @intFromBool(grad != null) };
-        const args = .{ .q = input(g.q), .k = input(g.k), .v = input(g.v), .beta = input(g.beta), .decay = input(g.decay), .a = input(g.a_log), .bias = input(g.dt_bias), .state = if (grad == null) overwrite(tape) else input(saved), .y = output(y), .dy = input(dy orelse &.{}), .dq = output(b.q), .dk = output(b.k), .dv = output(b.v), .db = output(b.beta), .dd = output(b.decay), .da = output(b.a_log), .di = output(b.dt_bias) };
-        if (!self.force_cpu and d == 128) return self.run("gdp_simd", h * v * 32, params, args,
-            \\if(p[2]==128){
-            \\    uint T=p[0],H=p[1],V=p[3],R=p[4],h=id/32/V,l=id/32%V,lane=id%32;
-            \\    float limit=as_type<float>(p[5]);
-            \\    float4 ds=0,prev=0;
-            \\    for(uint step=0;step<T;step++){
-            \\        uint t=p[6]?T-1-step:step,j=t*H+h,o=j*V+l;
-            \\        uint base=o*32+lane;
-            \\        float u=decay[j]+bias[h],aexp=precise::exp(a[h]);
-            \\        float logd=-aexp*(u>20.f?u:precise::log(1.f+precise::exp(u)));
-            \\        float f=precise::exp(max(limit,logd));
-            \\        float4 s[4],key[3];
-            \\        float delta[3],res[3],kn[3];
-            \\        if(p[6]) prev=t?((device float4*)state)[base-H*V*32]:float4(0);
-            \\        s[0]=prev*f;
-            \\        float4 qr=((device float4*)q)[j*32+lane];
-            \\        float qn=0.08838834764831845f/precise::sqrt(simd_sum(dot(qr,qr))+1e-6f);
-            \\        for(uint m=0;m<R;m++){
-            \\            uint z=j*R+m;
-            \\            float4 raw=((device float4*)k)[z*32+lane];
-            \\            kn[m]=1.f/precise::sqrt(simd_sum(dot(raw,raw))+1e-6f);
-            \\            key[m]=raw*kn[m];
-            \\            res[m]=v[z*V+l]-simd_sum(dot(key[m],s[m]));
-            \\            delta[m]=sig(beta[z])*res[m];
-            \\            s[m+1]=s[m]+delta[m]*key[m];
-            \\        }
-            \\        prev=s[R];
-            \\        float outv=simd_sum(dot(prev,qr*qn));
-            \\        if(!p[6]){
-            \\            ((device float4*)state)[base]=prev;
-            \\            if(!lane) y[o]=outv;
-            \\            continue;
-            \\        }
-            \\        ds+=dy[o]*(qr*qn);
-            \\        float4 grad=dy[o]*qn*(prev-qr*qn*128.f*outv);
-            \\        for(uint i=0;i<4;i++) add(dq+j*128+lane*4+i,grad[i]);
-            \\        for(uint m=R;m-->0;){
-            \\            uint z=j*R+m;
-            \\            float b=sig(beta[z]),dv0=b*simd_sum(dot(ds,key[m]));
-            \\            if(!lane){
-            \\                dv[z*V+l]=dv0;
-            \\                add(db+z,dv0*(1.f-b)*res[m]);
-            \\            }
-            \\            float4 g=delta[m]*ds-dv0*s[m];
-            \\            g=kn[m]*(g-key[m]*simd_sum(dot(key[m],g)));
-            \\            for(uint i=0;i<4;i++) add(dk+z*128+lane*4+i,g[i]);
-            \\            ds-=dv0*key[m];
-            \\        }
-            \\        float df=simd_sum(dot(ds,s[0]));
-            \\        ds*=f;
-            \\        if(!lane && logd>limit){
-            \\            float du=-df*aexp*(u>20.f?1.f:sig(u));
-            \\            add(da+h,df*logd);add(dd+j,du);add(di+h,du);
-            \\        }
-            \\    }
-            \\    return;
-            \\}
-        );
-        if (!self.force_cpu) return self.run("gdp_step", h * v, params, args,
-            \\uint T=p[0],H=p[1],D=p[2],V=p[3],R=p[4],h=id/V,l=id%V;
-            \\float limit=as_type<float>(p[5]),ds[128]={},s[4][128],key[128],delta[3],res[3],kn[3];
-            \\for(uint step=0;step<T;step++){
-            \\    uint t=p[6]?T-1-step:step,j=t*H+h,o=j*V+l;
-            \\    size_t base=size_t(o)*D;
-            \\    float u=decay[j]+bias[h],aexp=precise::exp(a[h]);
-            \\    float logd=-aexp*(u>20.f?u:precise::log(1.f+precise::exp(u)));
-            \\    float f=precise::exp(max(limit,logd)),ss=0;
-            \\    for(uint i=0;i<D;i++){
-            \\        s[0][i]=t?state[base-H*V*D+i]*f:0.f;
-            \\        ss+=q[j*D+i]*q[j*D+i];
-            \\    }
-            \\    float qn=(1.f/precise::sqrt(float(D)))/precise::sqrt(ss+1e-6f);
-            \\    for(uint m=0;m<R;m++){
-            \\        uint z=j*R+m;float kk=0,dp=0;
-            \\        for(uint i=0;i<D;i++) kk+=k[z*D+i]*k[z*D+i];
-            \\        kn[m]=1.f/precise::sqrt(kk+1e-6f);
-            \\        for(uint i=0;i<D;i++){
-            \\            key[i]=k[z*D+i]*kn[m];
-            \\            dp+=key[i]*s[m][i];
-            \\        }
-            \\        res[m]=v[z*V+l]-dp;
-            \\        delta[m]=sig(beta[z])*res[m];
-            \\        for(uint i=0;i<D;i++) s[m+1][i]=s[m][i]+delta[m]*key[i];
-            \\    }
-            \\    float outv=0;
-            \\    for(uint i=0;i<D;i++){
-            \\        float qi=q[j*D+i]*qn;
-            \\        outv+=s[R][i]*qi;
-            \\        if(!p[6]) state[base+i]=s[R][i];
-            \\        else ds[i]+=dy[o]*qi;
-            \\    }
-            \\    if(!p[6]){y[o]=outv;continue;}
-            \\    for(uint i=0;i<D;i++) add(dq+j*D+i,dy[o]*qn*(s[R][i]-q[j*D+i]*qn*D*outv));
-            \\    for(uint m=R;m-->0;){
-            \\        uint z=j*R+m;float ddlt=0,proj=0;
-            \\        for(uint i=0;i<D;i++){
-            \\            key[i]=k[z*D+i]*kn[m];
-            \\            ddlt+=ds[i]*key[i];
-            \\        }
-            \\        float b=sig(beta[z]),dv0=b*ddlt;
-            \\        dv[z*V+l]=dv0;
-            \\        add(db+z,dv0*(1.f-b)*res[m]);
-            \\        for(uint i=0;i<D;i++) proj+=key[i]*(delta[m]*ds[i]-dv0*s[m][i]);
-            \\        for(uint i=0;i<D;i++){
-            \\            add(dk+z*D+i,kn[m]*(delta[m]*ds[i]-dv0*s[m][i]-key[i]*proj));
-            \\            ds[i]-=dv0*key[i];
-            \\        }
-            \\    }
-            \\    float df=0;
-            \\    for(uint i=0;i<D;i++){df+=ds[i]*s[0][i];ds[i]*=f;}
-            \\    if(logd>limit){
-            \\        float du=-df*aexp*(u>20.f?1.f:sig(u));
-            \\        add(da+h,df*logd);add(dd+j,du);add(di+h,du);
-            \\    }
-            \\}
-        );
         zero(.{ b.q, b.k, b.v, b.beta, b.decay, b.a_log, b.dt_bias });
         const states: F = if (grad == null) tape else saved;
         for (0..h) |head| for (0..v) |lane| {
@@ -1374,7 +887,7 @@ pub const Ops = struct {
     }
 
     /// Detached selection. Keys are returned in causal order, with UINT_MAX padding.
-    /// Metal scores bounded tiles. Host heap selection prefers lower key ids on ties.
+    /// Metal scores bounded tiles via `dsaIndexerScoresGpu`. Host heap selection prefers lower key ids on ties.
     pub fn dsaIndexerTopKFwd(self: Ops, a: Index, ids: []u32) !void {
         const d = a.dim;
         const t = try rows(a.k.len, d);
@@ -1394,27 +907,21 @@ pub const Ops = struct {
         const scale: f32 = if (a.fp8) 1 / @sqrt(fl(h * d)) else 1;
         const batch = @min(t - n, @max(1, (32 * 1024 * 1024) / t));
         const scores = try alloc.alloc(f32, batch * t);
+        var stream: ?CmdStream = if (!self.force_cpu) CmdStream.init(self.ctx orelse try mc.default(), 4 << 20) else null;
+        defer if (stream) |*st| st.deinit();
         var start = n;
         while (start < t) : (start += batch) {
             const count = @min(batch, t - start);
             const s = scores[0 .. count * t];
-            if (!self.force_cpu) {
-                try self.run("m5_index", s.len, .{ t, h, d, start, bits(scale), @intFromBool(a.fp8) }, .{
-                    .q = input(q[start * h * d ..][0 .. count * h * d]),
-                    .k = input(k),
-                    .w = input(a.weights[start * h ..][0 .. count * h]),
-                    .scores = output(s),
-                },
-                    \\uint j=id%p[0],r=id/p[0],D=p[2];
-                    \\if(j>p[3]+r) return;
-                    \\float sum=0;
-                    \\for(uint i=r*p[1];i<(r+1)*p[1];i++){
-                    \\    float dp=0;
-                    \\    for(uint l=0;l<D;l++) dp+=q[i*D+l]*k[j*D+l];
-                    \\    sum+=bf(w[i],p[5])*as_type<float>(p[4])*max(0.f,dp);
-                    \\}
-                    \\scores[id]=sum;
-                );
+            if (stream) |*st| {
+                const q_b = try st.scratch.upload(q[start * h * d ..][0 .. count * h * d]);
+                const k_b = try st.scratch.upload(k);
+                const w_b = try st.scratch.upload(a.weights[start * h ..][0 .. count * h]);
+                const s_b = try st.scratch.alloc(f32, s.len);
+                try dsaIndexerScoresGpu(st, q_b, k_b, w_b, s_b, t, h, d, start, count, scale, a.fp8);
+                try st.waitInflight();
+                s_b.download(s);
+                st.resetScratch();
             }
             for (start..start + count, 0..) |i, r| {
                 const line = s[r * t ..][0 .. i + 1];
@@ -1486,23 +993,8 @@ pub const Ops = struct {
         }
     }
 
-    fn rotate(self: Ops, x: F, y: D, h: usize, d: usize, c: F, s: F, inverse: bool) !void {
+    fn rotate(x: F, y: D, h: usize, d: usize, c: F, s: F, inverse: bool) void {
         const rd = c.len / (x.len / d / h);
-        if (!self.force_cpu) return self.run("m5_rope", x.len / d, .{ d, h, rd, @intFromBool(inverse) }, .{
-            .x = input(x),
-            .y = output(y),
-            .c = input(c),
-            .s = input(s),
-        },
-            \\uint i=id*p[0],start=i+p[0]-2*p[2];
-            \\for(;i<start;i++) y[i]=x[i];
-            \\for(uint j=0;j<p[2];j++,i+=2){
-            \\    uint k=id/p[1]*p[2]+j;
-            \\    float sn=p[3]?-s[k]:s[k];
-            \\    y[i]=x[i]*c[k]-x[i+1]*sn;
-            \\    y[i+1]=x[i]*sn+x[i+1]*c[k];
-            \\}
-        );
         for (0..x.len / d) |row| {
             const off = row * d + d - 2 * rd;
             if (x.ptr != y.ptr) @memcpy(y[row * d .. off], x[row * d .. off]);
@@ -1542,8 +1034,8 @@ pub const Ops = struct {
         const kr = try self.allocator.alloc(f32, if (rope) a.k.len else 0);
         defer self.allocator.free(kr);
         if (rope) {
-            try self.rotate(a.q, qr, h, d, a.cos, a.sin, false);
-            try self.rotate(a.k, kr, 1, d, a.cos, a.sin, false);
+            rotate(a.q, qr, h, d, a.cos, a.sin, false);
+            rotate(a.k, kr, 1, d, a.cos, a.sin, false);
         }
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -1554,96 +1046,48 @@ pub const Ops = struct {
         const k = try stored(alloc, if (rope) kr else a.k, storage);
         const v = try stored(alloc, a.v, storage);
         const scale = 1 / @sqrt(fl(d));
-        if (!self.force_cpu and !rope and t * h <= (128 << 20) / t and t <= 4 * n) {
-            return attentionGpu(self, a, q, k, v, y, dy, dq, dk, dv);
-        }
-        if (!self.force_cpu) {
-            try self.run("m5_attend", t * h, .{ h, d, n, bits(scale), @intFromBool(dy != null), @intFromBool(storage != .fp32) }, .{
-                .q = input(q),
-                .k = input(k),
-                .v = input(v),
-                .u_idx = input(a.indices),
-                .y = output(y),
-                .dy = input(dy orelse &.{}),
-                .dq = output(dq),
-                .dk = output(dk),
-                .dv = output(dv),
-            },
-                \\uint t=id/p[0],D=p[1],n=p[2],o=id*D;
-                \\float scale=as_type<float>(p[3]),peak=-INFINITY,sum=0,mean=0;
-                \\for(uint j=0;j<min(n,t+1);j++){
-                \\    uint b=u_idx[t*n+j]*D;
-                \\    float z=0,dp=0;
-                \\    for(uint l=0;l<D;l++){
-                \\        z+=q[o+l]*k[b+l];
-                \\        if(p[4]) dp+=dy[o+l]*v[b+l];
-                \\    }
-                \\    z*=scale;
-                \\    float m=max(peak,z),old=precise::exp(peak-m),w=precise::exp(z-m);
-                \\    sum=sum*old+w;
-                \\    if(p[4]) mean=mean*old+w*dp;
-                \\    else for(uint l=0;l<D;l++) y[o+l]=y[o+l]*old+w*v[b+l];
-                \\    peak=m;
-                \\}
-                \\if(!p[4]){
-                \\    for(uint l=0;l<D;l++) y[o+l]=bf(y[o+l]/sum,p[5]);
-                \\    return;
-                \\}
-                \\for(uint j=0;j<min(n,t+1);j++){
-                \\    uint b=u_idx[t*n+j]*D;
-                \\    float z=0,dp=0;
-                \\    for(uint l=0;l<D;l++){z+=q[o+l]*k[b+l];dp+=dy[o+l]*v[b+l];}
-                \\    float w=precise::exp(z*scale-peak)/sum,g=w*(dp-mean/sum)*scale;
-                \\    for(uint l=0;l<D;l++){
-                \\        dq[o+l]+=g*k[b+l];
-                \\        add(dk+b+l,g*q[o+l]);add(dv+b+l,w*dy[o+l]);
-                \\    }
-                \\}
-            );
-        } else {
-            zero(.{ y, dq, dk, dv });
-            const scores = try self.allocator.alloc(f32, @min(n, t));
-            defer self.allocator.free(scores);
-            for (0..t * h) |row| {
-                const i = row / h;
-                const o = row * d;
-                const picks = a.indices[i * n ..][0..@min(n, i + 1)];
-                const weights = scores[0..picks.len];
-                var peak: f32 = -inf;
-                var sum: f32 = 0;
-                var mean: f32 = 0;
-                for (picks, weights) |j, *w| {
-                    w.* = dot(q[o..][0..d], k[j * d ..][0..d]) * scale;
-                    const next = @max(peak, w.*);
-                    const old = if (sum > 0) @exp(peak - next) else 0;
-                    const prob = @exp(w.* - next);
-                    sum = sum * old + prob;
-                    peak = next;
-                    if (dy) |g| {
-                        mean = mean * old + prob * dot(g[o..][0..d], v[j * d ..][0..d]);
-                    } else {
-                        for (0..d) |l| y[o + l] = y[o + l] * old + prob * v[j * d + l];
-                    }
-                }
+        zero(.{ y, dq, dk, dv });
+        const scores = try self.allocator.alloc(f32, @min(n, t));
+        defer self.allocator.free(scores);
+        for (0..t * h) |row| {
+            const i = row / h;
+            const o = row * d;
+            const picks = a.indices[i * n ..][0..@min(n, i + 1)];
+            const weights = scores[0..picks.len];
+            var peak: f32 = -inf;
+            var sum: f32 = 0;
+            var mean: f32 = 0;
+            for (picks, weights) |j, *w| {
+                w.* = dot(q[o..][0..d], k[j * d ..][0..d]) * scale;
+                const next = @max(peak, w.*);
+                const old = if (sum > 0) @exp(peak - next) else 0;
+                const prob = @exp(w.* - next);
+                sum = sum * old + prob;
+                peak = next;
                 if (dy) |g| {
-                    for (picks, weights) |j, w| {
-                        const b = j * d;
-                        const prob = @exp(w - peak) / sum;
-                        const grad = prob * (dot(g[o..][0..d], v[b..][0..d]) - mean / sum) * scale;
-                        for (0..d) |l| {
-                            dq[o + l] += grad * k[b + l];
-                            dk[b + l] += grad * q[o + l];
-                            dv[b + l] += prob * g[o + l];
-                        }
-                    }
+                    mean = mean * old + prob * dot(g[o..][0..d], v[j * d ..][0..d]);
                 } else {
-                    for (y[o..][0..d]) |*out| out.* = bf(out.* / sum, storage != .fp32);
+                    for (0..d) |l| y[o + l] = y[o + l] * old + prob * v[j * d + l];
                 }
+            }
+            if (dy) |g| {
+                for (picks, weights) |j, w| {
+                    const b = j * d;
+                    const prob = @exp(w - peak) / sum;
+                    const grad = prob * (dot(g[o..][0..d], v[b..][0..d]) - mean / sum) * scale;
+                    for (0..d) |l| {
+                        dq[o + l] += grad * k[b + l];
+                        dk[b + l] += grad * q[o + l];
+                        dv[b + l] += prob * g[o + l];
+                    }
+                }
+            } else {
+                for (y[o..][0..d]) |*out| out.* = bf(out.* / sum, storage != .fp32);
             }
         }
         if (rope and dy != null) {
-            try self.rotate(dq, dq, h, d, a.cos, a.sin, true);
-            try self.rotate(dk, dk, 1, d, a.cos, a.sin, true);
+            rotate(dq, dq, h, d, a.cos, a.sin, true);
+            rotate(dk, dk, 1, d, a.cos, a.sin, true);
         }
     }
 
@@ -1699,7 +1143,6 @@ pub const Ops = struct {
         if (k % 128 != 0 or n == 0 or n % 128 != 0 or (dy orelse y).len != t * n or w.trellis_pm.len != (k / 16) * (n / 16) * w.n) return error.InvalidShape;
         if (dy != null and (dx.len != x.len or dsu.len != k or dsv.len != n)) return error.InvalidShape;
         if (fmt.pair1Pair(.{ .n = w.n }) == null) return error.InvalidRate;
-        if (!self.force_cpu) return pairGpu(self, .{ .w = w, .du = dsu, .dv = dsv }, x, y, dy, dx);
         const a = try self.allocator.alloc(f32, x.len);
         defer self.allocator.free(a);
         const b = try self.allocator.alloc(f32, t * n);
@@ -1740,7 +1183,6 @@ pub const Ops = struct {
         try w.validate();
         const t = try rows(x.len, w.dim);
         if (y.len != t * w.scales.len) return error.InvalidShape;
-        if (!self.force_cpu) return linearGpu(self, w, x, y, null, null, null, false);
         const rot = try self.allocator.alloc(f32, x.len);
         defer self.allocator.free(rot);
         try self.transform(x, rot, w.dim, null, true, &.{}, &.{}, false);
@@ -1752,7 +1194,6 @@ pub const Ops = struct {
         const t = try rows(x.len, w.dim);
         if (dy.len != t * w.scales.len or dx.len != x.len) return error.InvalidShape;
         if (d_scales) |ds| if (ds.len != w.scales.len) return error.InvalidShape;
-        if (!self.force_cpu) return linearGpu(self, w, x, dx, dy, d_scales, null, false);
         if (d_scales) |ds| {
             try self.transform(x, dx, w.dim, null, true, &.{}, &.{}, false);
             try self.fastDot(w, dx, ds, .scales, &.{}, dy);
@@ -1765,7 +1206,6 @@ pub const Ops = struct {
     pub fn fast6G1EmbedFwd(self: Ops, w: Fast6, ids: []const u32, y: D, bf16: bool) !void {
         try w.validate();
         if (ids.len == 0 or y.len != ids.len * w.dim) return error.InvalidShape;
-        if (!self.force_cpu) return linearGpu(self, w, &.{}, y, null, null, ids, bf16);
         try self.fastDot(w, &.{}, y, .embed, ids, &.{});
         try self.transform(y, y, w.dim, null, false, &.{}, &.{}, bf16);
     }
@@ -1823,7 +1263,7 @@ pub const Ops = struct {
                 const lo = (block[16 + sub] >> @intCast(2 * i)) & 3;
                 const parity = (mask >> @intCast(i)) & 1;
                 const idx = 64 * (m & 3) + 2 * (hi + 16 * (lo & 1)) + (parity ^ (lo >> 1));
-                const v = fl(magnitudes[idx] >> @intCast((m >> 2) & 3));
+                const v = fl(fast6_magnitudes[idx] >> @intCast((m >> 2) & 3));
                 result[l] = if (lo >= 2) -v else v;
             }
         }
@@ -1843,8 +1283,7 @@ pub const Ops = struct {
     };
 
     /// KL(teacher || student), summed over tokens. Two vocabulary passes keep only
-    /// two [T,chunk] logits buffers. Metal keeps both partitions on device.
-    /// An empty dx skips the transpose and gradient accumulation during evaluation.
+    /// two [T,chunk] logits buffers. An empty dx skips gradient accumulation.
     pub fn fast6G1ChunkedKlFwdBwd(self: Ops, w: Fast6, student: F, teacher: F, head_chunk: usize, dx: D) !Kl {
         try w.validate();
         const t = try rows(student.len, w.dim);
@@ -1853,7 +1292,6 @@ pub const Ops = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const cap = @min(w.scales.len, head_chunk);
-        if (!self.force_cpu) return headGpu(self, w, student, teacher, cap, dx);
         const xs = try a.alloc(f32, student.len);
         const xt = try a.alloc(f32, student.len);
         const tmp = try a.alloc(f32, dx.len);
@@ -1909,7 +1347,7 @@ pub const Ops = struct {
 
 // Compact form of fast6_g1_tables.BOOK_G1C_SIGNED_I8. The encoder module
 // cannot import files above its own root. Four magnitude tables share E2 shifts.
-const magnitudes = [_]u8{
+pub const fast6_magnitudes = [_]u8{
     1,  1,  1,  2,  3,  3,  4,  5,  5,  6,  7,  8,  8,   9,   10,  11,
     12, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 21, 22,  23,  24,  24,
     25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,  38,  39,  40,
@@ -1935,327 +1373,55 @@ const basis = [_]u16{
 };
 
 // ============================================================================
-// GPU-Resident, Command-Buffer-Coalesced Op Layer
+// GPU-Resident, Command-Buffer-Coalesced Op Layer (Shared CmdStream + M5 Ops)
 // ============================================================================
 
-/// GPU-resident buffer slice backed by a Metal buffer. Exposed publicly so
-/// external kernel modules (e.g. `tune_m5_nax.zig`) can bind the exact same
-/// buffers into the open `CmdStream` with zero glue.
-pub const GpuBuf = struct {
-    mtl_buf: mc.metal.Buffer,
-    offset: usize = 0,
-    len_bytes: usize,
-
-    pub fn bound(self: GpuBuf) mc.metal.Bound {
-        return .{ .buffer = self.mtl_buf, .offset = self.offset };
+/// Ensures common generic pipelines (`tune_common`), `m5_gpu`, and `m5_batch`
+/// Metal libraries are compiled and cached on `stream.ctx` (idempotent).
+pub fn ensurePipelines(stream: *CmdStream) !void {
+    try stream.ensureCommonPipelines();
+    if (stream.ctx.getCached("m5_gpu:m5g_wide_read_fwd") == null) {
+        try stream.ctx.compileEntriesVersion("m5_gpu", m5_gpu_source, &m5_gpu_entries, true, false);
     }
-
-    pub fn fromBound(b: mc.metal.Bound, len_bytes: usize) GpuBuf {
-        return .{ .mtl_buf = b.buffer, .offset = b.offset, .len_bytes = len_bytes };
+    if (stream.ctx.getCached("m5_batch:m5_fma") == null) {
+        try stream.ctx.compileEntriesVersion("m5_batch", batch_source, &entries, true, false);
     }
+}
 
-    pub fn sliceBytes(self: GpuBuf, byte_offset: usize, byte_len: usize) GpuBuf {
-        std.debug.assert(byte_offset <= self.len_bytes and byte_len <= self.len_bytes - byte_offset);
-        return .{ .mtl_buf = self.mtl_buf, .offset = self.offset + byte_offset, .len_bytes = byte_len };
-    }
+fn uploadFast6Tables(stream: *CmdStream) !struct { table: GpuBuf, masks: GpuBuf } {
+    return .{
+        .table = try stream.scratch.upload(&fast6_magnitudes),
+        .masks = try stream.scratch.upload(&basis),
+    };
+}
 
-    pub fn slice(self: GpuBuf, comptime T: type, start_elem: usize, count: usize) GpuBuf {
-        return self.sliceBytes(start_elem * @sizeOf(T), count * @sizeOf(T));
-    }
+fn encodeM51D(stream: *CmdStream, comptime name: [:0]const u8, threads: usize, params: anytype, bufs: []const GpuBuf) !void {
+    if (threads == 0) return;
+    try ensurePipelines(stream);
+    try stream.encodeKey1D("m5_gpu:" ++ name, threads, params, bufs);
+}
 
-    pub fn hostBytes(self: GpuBuf) []u8 {
-        return self.mtl_buf.bytes()[self.offset..][0..self.len_bytes];
-    }
+fn encodeM5SimdRows(stream: *CmdStream, comptime name: [:0]const u8, num_rows: usize, params: anytype, bufs: []const GpuBuf) !void {
+    if (num_rows == 0) return;
+    try ensurePipelines(stream);
+    try stream.encodeKeySimdRows("m5_gpu:" ++ name, num_rows, params, bufs);
+}
 
-    pub fn hostSlice(self: GpuBuf, comptime T: type) []T {
-        const raw = self.hostBytes();
-        const aligned: []align(@alignOf(T)) u8 = @alignCast(raw);
-        return std.mem.bytesAsSlice(T, aligned);
-    }
-
-    pub fn upload(self: GpuBuf, src: anytype) void {
-        const raw = std.mem.sliceAsBytes(src);
-        std.debug.assert(raw.len <= self.len_bytes);
-        const dst = self.mtl_buf.bytes()[self.offset..][0..raw.len];
-        if (dst.ptr != raw.ptr) @memcpy(dst, raw);
-    }
-
-    pub fn download(self: GpuBuf, dst: anytype) void {
-        const raw = std.mem.sliceAsBytes(dst);
-        std.debug.assert(raw.len <= self.len_bytes);
-        const src = self.mtl_buf.bytes()[self.offset..][0..raw.len];
-        if (src.ptr != raw.ptr) @memcpy(raw, src);
-    }
-};
-
-/// Persistent pooled unified-memory slab allocator handing out 256-byte-aligned
-/// `GpuBuf` slices resident in Metal's `.arena` residency set.
-pub const GpuArena = struct {
-    inner: mc.UnifiedArena,
-
-    pub fn init(ctx: *mc.Ctx, default_slab_bytes: usize) GpuArena {
-        return .{ .inner = mc.UnifiedArena.init(ctx, default_slab_bytes) };
-    }
-
-    pub fn deinit(self: *GpuArena) void {
-        self.inner.deinit();
-    }
-
-    pub fn reset(self: *GpuArena) void {
-        self.inner.reset();
-    }
-
-    pub fn trimTo(self: *GpuArena, max_keep_bytes: usize) void {
-        self.inner.trimTo(max_keep_bytes);
-    }
-
-    pub fn allocBytes(self: *GpuArena, byte_len: usize) !GpuBuf {
-        const need = @max(byte_len, 16);
-        const raw = try self.inner.allocBytes(need);
-        const b = self.inner.lookupBound(raw.ptr, raw.len).?;
-        return .{ .mtl_buf = b.buffer, .offset = b.offset, .len_bytes = byte_len };
-    }
-
-    pub fn alloc(self: *GpuArena, comptime T: type, count: usize) !GpuBuf {
-        const byte_len = std.math.mul(usize, count, @sizeOf(T)) catch return error.OutOfMemory;
-        return self.allocBytes(byte_len);
-    }
-
-    pub fn allocZeroed(self: *GpuArena, comptime T: type, count: usize) !GpuBuf {
-        const buf = try self.alloc(T, count);
-        if (buf.len_bytes > 0) @memset(buf.hostBytes(), 0);
-        return buf;
-    }
-
-    pub fn upload(self: *GpuArena, src: anytype) !GpuBuf {
-        const raw = std.mem.sliceAsBytes(src);
-        const buf = try self.allocBytes(raw.len);
-        if (raw.len > 0) @memcpy(buf.hostBytes(), raw);
-        return buf;
-    }
-
-    /// Resolves `src` zero-copy if it already lives inside this arena (or an
-    /// optional external `UnifiedArena`), otherwise allocates and optionally copies.
-    pub fn bindSlice(self: *GpuArena, external: ?*const mc.UnifiedArena, src: anytype, copy: bool) !GpuBuf {
-        const raw = std.mem.sliceAsBytes(src);
-        if (raw.len > 0) {
-            if (external) |ext| if (ext.lookupBound(raw.ptr, raw.len)) |b| {
-                return .{ .mtl_buf = b.buffer, .offset = b.offset, .len_bytes = raw.len };
-            };
-            if (self.inner.lookupBound(raw.ptr, raw.len)) |b| {
-                return .{ .mtl_buf = b.buffer, .offset = b.offset, .len_bytes = raw.len };
-            }
-        }
-        const buf = try self.allocBytes(raw.len);
-        if (copy and raw.len > 0) @memcpy(buf.hostBytes(), raw);
-        return buf;
-    }
-};
-
-/// Open-command-buffer batching stream for GPU-resident ops.
-/// Multiple ops append dispatches to the same `mc.metal.Pass` (`cb`/`encoder`)
-/// with zero CPU copies and zero per-op synchronization until `flush()`/`sync()`.
-pub const CmdStream = struct {
-    const max_inflight = 4;
-
-    ctx: *mc.Ctx,
-    pass: ?mc.metal.Pass = null,
-    inflight: [max_inflight]?mc.metal.Committed = @splat(null),
-    inflight_count: usize = 0,
-    scratch: GpuArena,
-    table_buf: ?GpuBuf = null,
-    masks_buf: ?GpuBuf = null,
-    pipelines_ready: bool = false,
-    dispatches: u64 = 0,
-    submissions: u64 = 0,
-
-    pub fn init(ctx: *mc.Ctx, scratch_slab_bytes: usize) CmdStream {
-        return .{
-            .ctx = ctx,
-            .scratch = GpuArena.init(ctx, @max(scratch_slab_bytes, 4 << 20)),
-        };
-    }
-
-    pub fn deinit(self: *CmdStream) void {
-        if (self.pass) |p| {
-            p.discard();
-            self.pass = null;
-        }
-        for (&self.inflight) |*slot| {
-            if (slot.*) |c| {
-                c.wait() catch {};
-                slot.* = null;
-            }
-        }
-        self.inflight_count = 0;
-        self.scratch.deinit();
-    }
-
-    /// Ensures both `m5_gpu` and `m5_batch` Metal libraries are compiled and cached.
-    pub fn ensurePipelines(self: *CmdStream) !void {
-        if (self.pipelines_ready) return;
-        try self.ctx.compileEntriesVersion("m5_batch", batch_source, &entries, true, false);
-        try self.ctx.compileEntriesVersion("m5_gpu", m5_gpu_source, &m5_gpu_entries, true, false);
-        self.pipelines_ready = true;
-    }
-
-    /// Opens a command buffer + compute encoder if none is open, and returns it.
-    /// External modules (`tune_m5_nax.zig`) can encode directly into this `Pass`.
-    pub fn beginCmd(self: *CmdStream) *mc.metal.Pass {
-        if (self.pass == null) {
-            self.pass = self.ctx.begin();
-        }
-        return &self.pass.?;
-    }
-
-    /// Returns the currently open `Pass`, or null if no CB is open.
-    pub fn currentPass(self: *CmdStream) ?*mc.metal.Pass {
-        return if (self.pass != null) &self.pass.? else null;
-    }
-
-    /// Raw Metal command buffer handle for the open CB (opens one if needed).
-    pub fn cb(self: *CmdStream) mc.metal.id {
-        return self.beginCmd().cmd;
-    }
-
-    /// Raw Metal compute command encoder handle for the open CB (opens one if needed).
-    pub fn encoder(self: *CmdStream) mc.metal.id {
-        return self.beginCmd().encoder;
-    }
-
-    /// Explicit device-buffer memory barrier inside the open encoder.
-    pub fn barrier(self: *CmdStream) void {
-        if (self.pass) |p| p.memoryBarrier();
-    }
-
-    /// Records a dispatch encoded by an external module (e.g. `tune_m5_nax.zig`).
-    pub fn recordDispatch(self: *CmdStream) void {
-        self.dispatches += 1;
-    }
-
-    /// Commits the open command buffer asynchronously without waiting for GPU completion.
-    pub fn flush(self: *CmdStream) !void {
-        if (self.pass == null) return;
-        if (self.inflight_count >= max_inflight) {
-            const oldest = self.inflight[0];
-            for (0..max_inflight - 1) |i| self.inflight[i] = self.inflight[i + 1];
-            self.inflight[max_inflight - 1] = null;
-            self.inflight_count -= 1;
-            if (oldest) |c| try c.wait();
-        }
-        const p = self.pass.?;
-        self.pass = null;
-        self.inflight[self.inflight_count] = p.commit();
-        self.inflight_count += 1;
-        self.submissions += 1;
-    }
-
-    /// Commits any open command buffer and waits for all in-flight work to complete
-    /// without rewinding `scratch` (caller reads scratch outputs, then calls `resetScratch()`).
-    pub fn waitInflight(self: *CmdStream) !void {
-        var first_err: ?anyerror = null;
-        self.flush() catch |err| {
-            first_err = err;
-            if (self.pass) |p| {
-                p.discard();
-                self.pass = null;
-            }
-        };
-        for (self.inflight[0..self.inflight_count]) |*slot| {
-            if (slot.*) |c| {
-                slot.* = null;
-                c.wait() catch |err| {
-                    if (first_err == null) first_err = err;
-                };
-            }
-        }
-        self.inflight_count = 0;
-        if (first_err) |err| return err;
-    }
-
-    pub fn resetScratch(self: *CmdStream) void {
-        self.scratch.reset();
-        self.table_buf = null;
-        self.masks_buf = null;
-    }
-
-    /// Commits any open command buffer, waits for all in-flight work to complete,
-    /// and rewinds the internal scratch arena.
-    pub fn sync(self: *CmdStream) !void {
-        defer self.resetScratch();
-        try self.waitInflight();
-    }
-
-    fn allocScratch(self: *CmdStream, comptime T: type, count: usize) !GpuBuf {
-        return self.scratch.alloc(T, count);
-    }
-
-    fn ensureFast6Tables(self: *CmdStream) !struct { table: GpuBuf, masks: GpuBuf } {
-        if (self.table_buf == null) self.table_buf = try self.scratch.upload(&magnitudes);
-        if (self.masks_buf == null) self.masks_buf = try self.scratch.upload(&basis);
-        return .{ .table = self.table_buf.?, .masks = self.masks_buf.? };
-    }
-
-    fn encode1D(self: *CmdStream, comptime name: [:0]const u8, threads: usize, params: anytype, bufs: []const GpuBuf) !void {
-        if (threads == 0) return;
-        if (threads > std.math.maxInt(u32)) return error.InvalidShape;
-        try self.ensurePipelines();
-        const pass = self.beginCmd();
-        const pipe = self.ctx.getCached("m5_gpu:" ++ name).?;
-        var values: [params.len]u32 = undefined;
-        inline for (params, 0..) |v, i| values[i] = @intCast(v);
-        pass.pipeline(pipe);
-        pass.bytes(std.mem.asBytes(&values), 0);
-        for (bufs, 1..) |b, i| pass.buffer(b.mtl_buf, b.offset, i);
-        const tg = @min(threads, @min(@as(usize, 256), pipe.max_threads));
-        pass.dispatch(.{ .x = threads }, .{ .x = tg });
-        self.dispatches += 1;
-    }
-
-    fn encodeSimdRows(self: *CmdStream, comptime name: [:0]const u8, num_rows: usize, params: anytype, bufs: []const GpuBuf) !void {
-        if (num_rows == 0) return;
-        const threads = std.math.mul(usize, num_rows, 32) catch return error.InvalidShape;
-        if (threads > std.math.maxInt(u32)) return error.InvalidShape;
-        try self.ensurePipelines();
-        const pass = self.beginCmd();
-        const pipe = self.ctx.getCached("m5_gpu:" ++ name).?;
-        var values: [params.len]u32 = undefined;
-        inline for (params, 0..) |v, i| values[i] = @intCast(v);
-        pass.pipeline(pipe);
-        pass.bytes(std.mem.asBytes(&values), 0);
-        for (bufs, 1..) |b, i| pass.buffer(b.mtl_buf, b.offset, i);
-        const tg = @min(threads, @min(@as(usize, 256), pipe.max_threads - (pipe.max_threads % 32)));
-        pass.dispatch(.{ .x = threads }, .{ .x = tg });
-        self.dispatches += 1;
-    }
-
-    fn encodeBatch(self: *CmdStream, comptime name: [:0]const u8, size: usize, params: anytype, bufs: []const GpuBuf, starts: []const u32) !void {
-        try self.ensurePipelines();
-        const pass = self.beginCmd();
-        var bound_bufs: [8]B = undefined;
-        for (bufs, 0..) |b, i| bound_bufs[i] = b.bound();
-        launch(self.ctx, pass.*, name, size, params, bound_bufs[0..bufs.len], starts);
-        self.dispatches += 1;
-    }
-};
+fn encodeBatch(stream: *CmdStream, comptime name: [:0]const u8, size: usize, params: anytype, bufs: []const GpuBuf, starts: []const u32) !void {
+    try ensurePipelines(stream);
+    const pass = stream.beginCmd();
+    var bound_bufs: [8]B = undefined;
+    for (bufs, 0..) |b, i| bound_bufs[i] = b.bound();
+    launch(stream.ctx, pass.*, name, size, params, bound_bufs[0..bufs.len], starts);
+    stream.recordDispatch();
+}
 
 const m5_gpu_entries = [_][:0]const u8{
-    "m5g_zero",
-    "m5g_copy",
-    "m5g_axpy",
-    "m5g_scale_add",
-    "m5g_round_bf16",
-    "m5g_unscale_f32",
-    "m5g_rms_fwd",
-    "m5g_rms_dx",
-    "m5g_rms_dw",
     "m5g_wide_read_fwd",
     "m5g_wide_read_bwd",
     "m5g_wide_write_fwd",
     "m5g_wide_write_bwd",
     "m5g_activation",
-    "m5g_hadamard128",
-    "m5g_reduce_col",
     "m5g_router_topk",
     "m5g_router_mix_fwd",
     "m5g_router_mix_bwd_exp",
@@ -2270,162 +1436,11 @@ const m5_gpu_entries = [_][:0]const u8{
     "m5g_fp8_blocks",
 };
 
-const m5_gpu_source = prelude ++ "\n" ++
+const m5_gpu_source = common.common_msl_prelude ++ "\n" ++
     \\#define P constant uint* p [[buffer(0)]]
     \\#define IN(i,x) device const float* x [[buffer(i)]]
     \\#define OUT(i,x) device float* x [[buffer(i)]]
     \\#define ID uint id [[thread_position_in_grid]]
-    \\
-    \\// Exact 53-bit IEEE-754 RNE f32(f64(x) / f64(d_bits)).
-    \\inline float unscale_f64_rne(float x, uint d_lo, uint d_hi) {
-    \\    ulong d_bits = (ulong(d_hi) << 32) | ulong(d_lo);
-    \\    uint xb = as_type<uint>(x);
-    \\    uint x_sign = xb >> 31;
-    \\    uint x_exp = (xb >> 23) & 0xffu;
-    \\    uint x_frac = xb & 0x7fffffu;
-    \\    uint d_sign = uint(d_bits >> 63);
-    \\    uint d_exp = uint((d_bits >> 52) & 0x7ffu);
-    \\    ulong d_frac = d_bits & 0xffffffffffffful;
-    \\    uint out_sign = (x_sign ^ d_sign) << 31;
-    \\    if (x_exp == 0xffu || d_exp == 0x7ffu) {
-    \\        if ((x_exp == 0xffu && x_frac != 0u) || (d_exp == 0x7ffu && d_frac != 0ul)) return NAN;
-    \\        if (x_exp == 0xffu && d_exp == 0x7ffu) return NAN;
-    \\        if (x_exp == 0xffu) return as_type<float>(out_sign | 0x7f800000u);
-    \\        return as_type<float>(out_sign);
-    \\    }
-    \\    if (d_exp == 0u && d_frac == 0ul) {
-    \\        if (x_exp == 0u && x_frac == 0u) return NAN;
-    \\        return as_type<float>(out_sign | 0x7f800000u);
-    \\    }
-    \\    if (x_exp == 0u && x_frac == 0u) return as_type<float>(out_sign);
-    \\    int xe;
-    \\    ulong xm;
-    \\    if (x_exp == 0u) {
-    \\        uint lz = clz(x_frac);
-    \\        uint sh = lz - 8u;
-    \\        xe = 1 - 127 - int(sh);
-    \\        xm = ulong(x_frac << sh) << 29;
-    \\    } else {
-    \\        xe = int(x_exp) - 127;
-    \\        xm = ulong(0x800000u | x_frac) << 29;
-    \\    }
-    \\    int de;
-    \\    ulong dm;
-    \\    if (d_exp == 0u) {
-    \\        uint lz = uint(clz(d_frac));
-    \\        uint sh = lz - 11u;
-    \\        de = 1 - 1023 - int(sh);
-    \\        dm = d_frac << sh;
-    \\    } else {
-    \\        de = int(d_exp) - 1023;
-    \\        dm = (1ul << 52) | d_frac;
-    \\    }
-    \\    int qe = xe - de;
-    \\    if (xm < dm) { xm <<= 1; qe -= 1; }
-    \\    if (qe > 127) return as_type<float>(out_sign | 0x7f800000u);
-    \\    uint s = 23u;
-    \\    if (qe < -126) {
-    \\        int sub_shift = -126 - qe;
-    \\        if (sub_shift > 24) return as_type<float>(out_sign);
-    \\        if (sub_shift == 24) return as_type<float>(out_sign | (xm > dm ? 1u : 0u));
-    \\        s = uint(23 - sub_shift);
-    \\    }
-    \\    ulong num_lo = xm << s;
-    \\    ulong num_hi = (s == 0u) ? 0ul : (xm >> (64u - s));
-    \\    float ratio = float(xm >> 29) / float(dm >> 29);
-    \\    ulong q = ulong(max(0.f, ratio * float(1u << s)));
-    \\    ulong p_lo = q * dm;
-    \\    ulong p_hi = mulhi(q, dm);
-    \\    while (p_hi > num_hi || (p_hi == num_hi && p_lo > num_lo)) {
-    \\        q -= 1ul;
-    \\        p_lo = q * dm;
-    \\        p_hi = mulhi(q, dm);
-    \\    }
-    \\    ulong borrow = (num_lo < p_lo) ? 1ul : 0ul;
-    \\    ulong rem_lo = num_lo - p_lo;
-    \\    ulong rem_hi = num_hi - p_hi - borrow;
-    \\    while (rem_hi > 0ul || rem_lo >= dm) {
-    \\        q += 1ul;
-    \\        borrow = (rem_lo < dm) ? 1ul : 0ul;
-    \\        rem_lo -= dm;
-    \\        rem_hi -= borrow;
-    \\    }
-    \\    ulong twice_rem = rem_lo << 1;
-    \\    if (twice_rem > dm || (twice_rem == dm && (q & 1ul) != 0ul)) q += 1ul;
-    \\    if (qe >= -126) {
-    \\        if (q == (1ul << 24)) { q >>= 1; qe += 1; }
-    \\        if (qe > 127) return as_type<float>(out_sign | 0x7f800000u);
-    \\        return as_type<float>(out_sign | (uint(qe + 127) << 23) | (uint(q) & 0x7fffffu));
-    \\    }
-    \\    return as_type<float>(out_sign | uint(q));
-    \\}
-    \\
-    \\kernel void m5g_zero(P, OUT(1,dst), ID) {
-    \\    if (id < p[0]) dst[id] = 0.f;
-    \\}
-    \\kernel void m5g_copy(P, IN(1,src), OUT(2,dst), ID) {
-    \\    if (id < p[0]) dst[id] = src[id];
-    \\}
-    \\kernel void m5g_axpy(P, OUT(1,y), IN(2,x), ID) {
-    \\    if (id < p[0]) y[id] = fma(as_type<float>(p[1]), x[id], y[id]);
-    \\}
-    \\kernel void m5g_scale_add(P, OUT(1,dst), IN(2,a), IN(3,b), ID) {
-    \\    if (id < p[0]) dst[id] = fma(as_type<float>(p[1]), a[id], as_type<float>(p[2]) * b[id]);
-    \\}
-    \\kernel void m5g_round_bf16(P, OUT(1,x), ID) {
-    \\    if (id < p[0]) x[id] = bf(x[id], 1u);
-    \\}
-    \\kernel void m5g_unscale_f32(P, OUT(1,dst), IN(2,src), ID) {
-    \\    if (id < p[0]) {
-    \\        float v = unscale_f64_rne(src[id], p[1], p[2]);
-    \\        dst[id] = p[3] ? (dst[id] + v) : v;
-    \\    }
-    \\}
-    \\
-    \\// RMSNorm forward: 1 SIMD group (32 lanes) per row.
-    \\kernel void m5g_rms_fwd(P, IN(1,x), IN(2,w), OUT(3,y), OUT(4,inv_rms), ID) {
-    \\    uint row = id / 32u, lane = id % 32u, D = p[0];
-    \\    float eps = as_type<float>(p[1]);
-    \\    uint round_bf = p[2];
-    \\    uint base = row * D;
-    \\    float ss = 0.f;
-    \\    for (uint j = lane; j < D; j += 32u) {
-    \\        float v = x[base + j];
-    \\        ss += v * v;
-    \\    }
-    \\    ss = simd_sum(ss);
-    \\    float inv = 1.f / precise::sqrt(ss / float(D) + eps);
-    \\    if (lane == 0u) inv_rms[row] = inv;
-    \\    for (uint j = lane; j < D; j += 32u) {
-    \\        y[base + j] = bf(x[base + j] * inv * w[j], round_bf);
-    \\    }
-    \\}
-    \\// RMSNorm backward dx: 1 SIMD group per row.
-    \\kernel void m5g_rms_dx(P, IN(1,x), IN(2,w), IN(3,inv_rms), IN(4,dy), OUT(5,dx), ID) {
-    \\    uint row = id / 32u, lane = id % 32u, D = p[0], add_dx = p[1];
-    \\    uint base = row * D;
-    \\    float inv = inv_rms[row];
-    \\    float proj = 0.f;
-    \\    for (uint j = lane; j < D; j += 32u) {
-    \\        proj += dy[base + j] * w[j] * x[base + j];
-    \\    }
-    \\    proj = simd_sum(proj);
-    \\    float coeff = inv * inv * inv * proj / float(D);
-    \\    for (uint j = lane; j < D; j += 32u) {
-    \\        float g = dy[base + j] * w[j] * inv - x[base + j] * coeff;
-    \\        dx[base + j] = add_dx ? (dx[base + j] + g) : g;
-    \\    }
-    \\}
-    \\// RMSNorm backward dw: 1 thread per column, zero atomics.
-    \\kernel void m5g_rms_dw(P, IN(1,x), IN(2,inv_rms), IN(3,dy), OUT(4,dw), ID) {
-    \\    uint D = p[0], R = p[1], add_dw = p[2];
-    \\    if (id >= D) return;
-    \\    float acc = 0.f;
-    \\    for (uint r = 0u; r < R; r++) {
-    \\        acc += dy[r * D + id] * x[r * D + id] * inv_rms[r];
-    \\    }
-    \\    dw[id] = add_dw ? (dw[id] + acc) : acc;
-    \\}
     \\
     \\// Wide residual read forward: 1 SIMD group per token row.
     \\kernel void m5g_wide_read_fwd(P, IN(1,x), IN(2,l), IN(3,w), OUT(4,mix), OUT(5,y), ID) {
@@ -2466,20 +1481,20 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\    float3 sums = 0.f;
     \\    for (uint i = lane; i < D; i += 32u) {
     \\        float v = mix[o + i];
-    \\        add(dw + i, dy[o + i] * v * r);
+    \\        atomic_add_f32(dw + i, dy[o + i] * v * r);
     \\        float g = r * (dy[o + i] * bf(w[i], B) - v * r * r * dp / float(D));
     \\        for (uint j = 0u; j < S; j++) {
     \\            uint k = (row * S + j) * D + i;
     \\            float a = sig(l[j]);
     \\            dx[k] = add_dx ? (dx[k] + a * g) : (a * g);
     \\            float z = g * x[k] * a * (1.f - a);
-    \\            if (S == 3u) sums[j] += z; else add(dl + j, z);
+    \\            if (S == 3u) sums[j] += z; else atomic_add_f32(dl + j, z);
     \\        }
     \\    }
     \\    if (S == 3u) {
     \\        for (uint j = 0u; j < 3u; j++) {
     \\            float ssum = simd_sum(sums[j]);
-    \\            if (lane == 0u) add(dl + j, ssum);
+    \\            if (lane == 0u) atomic_add_f32(dl + j, ssum);
     \\        }
     \\    }
     \\}
@@ -2519,7 +1534,7 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\        }
     \\        float gw = simd_sum(gw_local);
     \\        float gr = simd_sum(gr_local);
-    \\        if (lane == 0u) { add(dw + j, gw); add(dr + j, gr); }
+    \\        if (lane == 0u) { atomic_add_f32(dw + j, gw); atomic_add_f32(dr + j, gr); }
     \\    }
     \\    if (active) dy[id] = add_dy ? (dy[id] + sum) : sum;
     \\}
@@ -2533,51 +1548,6 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\    float slope = mode ? (1.f - t * t) : float(v > 0.f && v < 16.f);
     \\    float res = is_bwd ? (dy[id] * 2.f * a * slope) : bf(a * a, mode != 0u);
     \\    y[id] = (is_bwd && add_out) ? (y[id] + res) : res;
-    \\}
-    \\
-    \\// In-register SIMD WHT-128 + scale multiply (supports f16/f32 scales or SplitMix64 signs).
-    \\kernel void m5g_hadamard128(P, IN(1,x), OUT(2,y), device const uchar* sc_raw [[buffer(3)]], OUT(4,raw_out), ID) {
-    \\    uint D = p[0], scale_before = p[1], mode = p[2], round_bf = p[3], write_raw = p[4], add_y = p[5];
-    \\    uint base = id * 4u;
-    \\    float4 s;
-    \\    for (uint i = 0u; i < 4u; i++) {
-    \\        uint k = (base + i) % D;
-    \\        if (mode == 0u) {
-    \\            ulong z = ulong(k) + 0x9E3779B97F4A7C15ul;
-    \\            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
-    \\            z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
-    \\            s[i] = ((z ^ (z >> 31)) & 1ul) ? -1.f : 1.f;
-    \\        } else if (mode == 1u) {
-    \\            s[i] = float(((device const half*)sc_raw)[k]);
-    \\        } else if (mode == 2u) {
-    \\            s[i] = ((device const float*)sc_raw)[k];
-    \\        } else {
-    \\            s[i] = 1.f;
-    \\        }
-    \\    }
-    \\    float4 a = ((device const float4*)x)[id];
-    \\    if (scale_before) a *= s;
-    \\    a = float4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w);
-    \\    a = float4(a.xy + a.zw, a.xy - a.zw);
-    \\    for (uint step = 1u; step < 32u; step *= 2u) {
-    \\        float4 b = simd_shuffle_xor(a, ushort(step));
-    \\        a = (id & step) ? (b - a) : (a + b);
-    \\    }
-    \\    a *= 0.08838834764831845f;
-    \\    if (write_raw) ((device float4*)raw_out)[id] = a;
-    \\    if (!scale_before) a *= s;
-    \\    for (uint i = 0u; i < 4u; i++) {
-    \\        float val = bf(a[i], round_bf);
-    \\        y[base + i] = add_y ? (y[base + i] + val) : val;
-    \\    }
-    \\}
-    \\// Column reduction: dst[k] (+)= sum_{r=0..R-1} a[r*D+k] * b[r*D+k].
-    \\kernel void m5g_reduce_col(P, IN(1,a), IN(2,b), OUT(3,dst), ID) {
-    \\    uint D = p[0], R = p[1], add_dst = p[2];
-    \\    if (id >= D) return;
-    \\    float acc = 0.f;
-    \\    for (uint r = 0u; r < R; r++) acc += a[r * D + id] * b[r * D + id];
-    \\    dst[id] = add_dst ? (dst[id] + acc) : acc;
     \\}
     \\
     \\// Router top-K forward: 1 thread per token, exact tie-breaking (lower expert id wins).
@@ -2705,7 +1675,7 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\            float b = dy[i] * w[k], z = r * (b * (pre ? a : 1.f) - v * r * r * dp / float(D));
     \\            dx[i] = pre ? z : (z * a);
     \\            dg[i] = (pre ? (b * r) : z) * x[i] * dsilu(g[i]);
-    \\            add(dw + k, dy[i] * v * r * (pre ? a : 1.f));
+    \\            atomic_add_f32(dw + k, dy[i] * v * r * (pre ? a : 1.f));
     \\        }
     \\    }
     \\}
@@ -2746,24 +1716,24 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\        }
     \\        ds += dy[o] * (qr * qn);
     \\        float4 grad = dy[o] * qn * (prev - qr * qn * 128.f * outv);
-    \\        for (uint i = 0u; i < 4u; i++) add(dq + j * 128u + lane * 4u + i, grad[i]);
+    \\        for (uint i = 0u; i < 4u; i++) atomic_add_f32(dq + j * 128u + lane * 4u + i, grad[i]);
     \\        for (uint m = R; m-- > 0u;) {
     \\            uint z = j * R + m;
     \\            float b = sig(beta[z]), dv0 = b * simd_sum(dot(ds, key[m]));
     \\            if (!lane) {
     \\                dv[z * V + l] = dv0;
-    \\                add(db + z, dv0 * (1.f - b) * res[m]);
+    \\                atomic_add_f32(db + z, dv0 * (1.f - b) * res[m]);
     \\            }
     \\            float4 g = delta[m] * ds - dv0 * s[m];
     \\            g = kn[m] * (g - key[m] * simd_sum(dot(key[m], g)));
-    \\            for (uint i = 0u; i < 4u; i++) add(dk + z * 128u + lane * 4u + i, g[i]);
+    \\            for (uint i = 0u; i < 4u; i++) atomic_add_f32(dk + z * 128u + lane * 4u + i, g[i]);
     \\            ds -= dv0 * key[m];
     \\        }
     \\        float df = simd_sum(dot(ds, s[0]));
     \\        ds *= f;
     \\        if (!lane && logd > limit) {
     \\            float du = -df * aexp * (u > 20.f ? 1.f : sig(u));
-    \\            add(da + h, df * logd); add(dd + j, du); add(di + h, du);
+    \\            atomic_add_f32(da + h, df * logd); atomic_add_f32(dd + j, du); atomic_add_f32(di + h, du);
     \\        }
     \\    }
     \\}
@@ -2801,16 +1771,16 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\            else ds[i] += dy[o] * qi;
     \\        }
     \\        if (!p[6]) { y[o] = outv; continue; }
-    \\        for (uint i = 0u; i < D; i++) add(dq + j * D + i, dy[o] * qn * (s[R][i] - q[j * D + i] * qn * float(D) * outv));
+    \\        for (uint i = 0u; i < D; i++) atomic_add_f32(dq + j * D + i, dy[o] * qn * (s[R][i] - q[j * D + i] * qn * float(D) * outv));
     \\        for (uint m = R; m-- > 0u;) {
     \\            uint z = j * R + m; float ddlt = 0.f, proj = 0.f;
     \\            for (uint i = 0u; i < D; i++) { key[i] = k[z * D + i] * kn[m]; ddlt += ds[i] * key[i]; }
     \\            float b = sig(beta[z]), dv0 = b * ddlt;
     \\            dv[z * V + l] = dv0;
-    \\            add(db + z, dv0 * (1.f - b) * res[m]);
+    \\            atomic_add_f32(db + z, dv0 * (1.f - b) * res[m]);
     \\            for (uint i = 0u; i < D; i++) proj += key[i] * (delta[m] * ds[i] - dv0 * s[m][i]);
     \\            for (uint i = 0u; i < D; i++) {
-    \\                add(dk + z * D + i, kn[m] * (delta[m] * ds[i] - dv0 * s[m][i] - key[i] * proj));
+    \\                atomic_add_f32(dk + z * D + i, kn[m] * (delta[m] * ds[i] - dv0 * s[m][i] - key[i] * proj));
     \\                ds[i] -= dv0 * key[i];
     \\            }
     \\        }
@@ -2818,7 +1788,7 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\        for (uint i = 0u; i < D; i++) { df += ds[i] * s[0][i]; ds[i] *= f; }
     \\        if (logd > limit) {
     \\            float du = -df * aexp * (u > 20.f ? 1.f : sig(u));
-    \\            add(da + h, df * logd); add(dd + j, du); add(di + h, du);
+    \\            atomic_add_f32(da + h, df * logd); atomic_add_f32(dd + j, du); atomic_add_f32(di + h, du);
     \\        }
     \\    }
     \\}
@@ -2899,56 +1869,14 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\        float w = precise::exp(z * scale - peak) / sum, g = w * (dp - mean / sum) * scale;
     \\        for (uint l = 0u; l < D; l++) {
     \\            dq[o + l] += g * k[b + l];
-    \\            add(dk + b + l, g * q[o + l]);
-    \\            add(dv + b + l, w * dy[o + l]);
+    \\            atomic_add_f32(dk + b + l, g * q[o + l]);
+    \\            atomic_add_f32(dv + b + l, w * dy[o + l]);
     \\        }
     \\    }
     \\}
 ;
 
-// --- Elementwise, Utility & Exact Unscale Ops (CB-coalesced) ---
-
-pub fn zeroGpu(stream: *CmdStream, dst: GpuBuf, count: usize) !void {
-    if (count == 0) return;
-    if (dst.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
-    try stream.encode1D("m5g_zero", count, .{count}, &.{dst});
-}
-
-pub fn copyGpu(stream: *CmdStream, src: GpuBuf, dst: GpuBuf, count: usize) !void {
-    if (count == 0) return;
-    if (src.len_bytes < count * @sizeOf(f32) or dst.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
-    try stream.encode1D("m5g_copy", count, .{count}, &.{ src, dst });
-}
-
-pub fn axpyGpu(stream: *CmdStream, y: GpuBuf, x: GpuBuf, alpha: f32, count: usize) !void {
-    if (count == 0) return;
-    if (y.len_bytes < count * @sizeOf(f32) or x.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
-    try stream.encode1D("m5g_axpy", count, .{ count, bits(alpha) }, &.{ y, x });
-}
-
-pub fn scaleAddGpu(stream: *CmdStream, dst: GpuBuf, a: GpuBuf, alpha: f32, b: GpuBuf, beta: f32, count: usize) !void {
-    if (count == 0) return;
-    if (dst.len_bytes < count * @sizeOf(f32) or a.len_bytes < count * @sizeOf(f32) or b.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
-    try stream.encode1D("m5g_scale_add", count, .{ count, bits(alpha), bits(beta) }, &.{ dst, a, b });
-}
-
-pub fn roundBf16Gpu(stream: *CmdStream, x: GpuBuf, count: usize) !void {
-    if (count == 0) return;
-    if (x.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
-    try stream.encode1D("m5g_round_bf16", count, .{count}, &.{x});
-}
-
-/// Exact 53-bit IEEE-754 RNE `f32(@as(f64, src[i]) / divisor)` on GPU.
-pub fn unscaleF32Gpu(stream: *CmdStream, dst: GpuBuf, src: GpuBuf, divisor: f64, count: usize, add_dst: bool) !void {
-    if (count == 0) return;
-    if (dst.len_bytes < count * @sizeOf(f32) or src.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
-    const d_bits: u64 = @bitCast(divisor);
-    const d_lo: u32 = @truncate(d_bits);
-    const d_hi: u32 = @truncate(d_bits >> 32);
-    try stream.encode1D("m5g_unscale_f32", count, .{ count, d_lo, d_hi, @intFromBool(add_dst) }, &.{ dst, src });
-}
-
-// --- RMSNorm Ops (CB-coalesced) ---
+// --- RMSNorm Ops (delegating to tune_metal_common with F32 weights) ---
 
 pub fn rmsnormFwdGpu(
     stream: *CmdStream,
@@ -2961,9 +1889,7 @@ pub fn rmsnormFwdGpu(
     eps: f32,
     round_bf16: bool,
 ) !void {
-    if (num_rows == 0 or dim == 0 or !(eps > 0)) return error.InvalidShape;
-    if (x.len_bytes < num_rows * dim * 4 or weight.len_bytes < dim * 4 or y.len_bytes < num_rows * dim * 4 or inv_rms.len_bytes < num_rows * 4) return error.InvalidShape;
-    try stream.encodeSimdRows("m5g_rms_fwd", num_rows, .{ dim, bits(eps), @intFromBool(round_bf16) }, &.{ x, weight, y, inv_rms });
+    try common.rmsnormFwdGpu(stream, x, weight, y, inv_rms, num_rows, dim, eps, round_bf16, false);
 }
 
 pub fn rmsnormBwdGpu(
@@ -2979,11 +1905,7 @@ pub fn rmsnormBwdGpu(
     add_dx: bool,
     add_dw: bool,
 ) !void {
-    if (num_rows == 0 or dim == 0) return error.InvalidShape;
-    if (x.len_bytes < num_rows * dim * 4 or weight.len_bytes < dim * 4 or inv_rms.len_bytes < num_rows * 4 or
-        dy.len_bytes < num_rows * dim * 4 or dx.len_bytes < num_rows * dim * 4 or d_weight.len_bytes < dim * 4) return error.InvalidShape;
-    try stream.encodeSimdRows("m5g_rms_dx", num_rows, .{ dim, @intFromBool(add_dx) }, &.{ x, weight, inv_rms, dy, dx });
-    try stream.encode1D("m5g_rms_dw", dim, .{ dim, num_rows, @intFromBool(add_dw) }, &.{ x, inv_rms, dy, d_weight });
+    try common.rmsnormBwdGpu(stream, x, weight, inv_rms, dy, dx, d_weight, num_rows, dim, add_dx, add_dw, false);
 }
 
 // --- Wide Residual Read/Write Ops (CB-coalesced) ---
@@ -3003,7 +1925,7 @@ pub fn wideResReadGpu(
     if (t == 0 or s == 0 or dim == 0 or !(eps > 0)) return error.InvalidShape;
     if (x.len_bytes < t * s * dim * 4 or logits.len_bytes < s * 4 or weight.len_bytes < dim * 4 or y.len_bytes < t * dim * 4) return error.InvalidShape;
     const mix = try stream.allocScratch(f32, t * dim);
-    try stream.encodeSimdRows("m5g_wide_read_fwd", t, .{ dim, s, bits(eps), @intFromBool(round_bf16) }, &.{ x, logits, weight, mix, y });
+    try encodeM5SimdRows(stream, "m5g_wide_read_fwd", t, .{ dim, s, bits(eps), @intFromBool(round_bf16) }, &.{ x, logits, weight, mix, y });
 }
 
 pub fn wideResReadBwdGpu(
@@ -3031,7 +1953,7 @@ pub fn wideResReadBwdGpu(
         try zeroGpu(stream, d_weight, dim);
     }
     const mix = try stream.allocScratch(f32, t * dim);
-    try stream.encodeSimdRows("m5g_wide_read_bwd", t, .{ dim, s, bits(eps), @intFromBool(round_bf16), @intFromBool(add_dx) }, &.{ x, logits, weight, mix, dy, dx, d_logits, d_weight });
+    try encodeM5SimdRows(stream, "m5g_wide_read_bwd", t, .{ dim, s, bits(eps), @intFromBool(round_bf16), @intFromBool(add_dx) }, &.{ x, logits, weight, mix, dy, dx, d_logits, d_weight });
 }
 
 pub fn wideResWriteGpu(
@@ -3050,7 +1972,7 @@ pub fn wideResWriteGpu(
     if (x.len_bytes < t * s * dim * 4 or y.len_bytes < t * dim * 4 or write_logits.len_bytes < s * 4 or
         retention.len_bytes < s * 4 or z.len_bytes < t * s * dim * 4) return error.InvalidShape;
     const total = t * dim;
-    try stream.encode1D("m5g_wide_write_fwd", total, .{ dim, s, bits(max_forget), total }, &.{ x, y, write_logits, retention, z });
+    try encodeM51D(stream, "m5g_wide_write_fwd", total, .{ dim, s, bits(max_forget), total }, &.{ x, y, write_logits, retention, z });
 }
 
 pub fn wideResWriteBwdGpu(
@@ -3082,7 +2004,7 @@ pub fn wideResWriteBwdGpu(
     }
     const total = t * dim;
     const padded = std.mem.alignForward(usize, total, 32);
-    try stream.encode1D("m5g_wide_write_bwd", padded, .{ dim, s, bits(max_forget), total, @intFromBool(add_dx), @intFromBool(add_dy) }, &.{ x, y, write_logits, retention, dz, dx, dy, d_write, d_retention });
+    try encodeM51D(stream, "m5g_wide_write_bwd", padded, .{ dim, s, bits(max_forget), total, @intFromBool(add_dx), @intFromBool(add_dy) }, &.{ x, y, write_logits, retention, dz, dx, dy, d_write, d_retention });
 }
 
 // --- Activation Ops (CB-coalesced) ---
@@ -3090,122 +2012,13 @@ pub fn wideResWriteBwdGpu(
 pub fn cappedSqReluFwdGpu(stream: *CmdStream, x: GpuBuf, y: GpuBuf, count: usize, mode: Ops.Cap) !void {
     if (count == 0) return;
     if (x.len_bytes < count * 4 or y.len_bytes < count * 4) return error.InvalidShape;
-    try stream.encode1D("m5g_activation", count, .{ count, @intFromEnum(mode), 0, 0 }, &.{ x, y, x });
+    try encodeM51D(stream, "m5g_activation", count, .{ count, @intFromEnum(mode), 0, 0 }, &.{ x, y, x });
 }
 
 pub fn cappedSqReluBwdGpu(stream: *CmdStream, x: GpuBuf, dy: GpuBuf, dx: GpuBuf, count: usize, mode: Ops.Cap, add_dx: bool) !void {
     if (count == 0) return;
     if (x.len_bytes < count * 4 or dy.len_bytes < count * 4 or dx.len_bytes < count * 4) return error.InvalidShape;
-    try stream.encode1D("m5g_activation", count, .{ count, @intFromEnum(mode), 1, @intFromBool(add_dx) }, &.{ x, dx, dy });
-}
-
-// --- In-Register SIMD WHT-128 + Scale Ops (CB-coalesced) ---
-
-pub fn hadamard128MulFwdGpu(
-    stream: *CmdStream,
-    x: GpuBuf,
-    scale: ?GpuBuf,
-    y: GpuBuf,
-    raw_out: ?GpuBuf,
-    num_rows: usize,
-    dim: usize,
-    scale_is_f16: bool,
-    scale_before: bool,
-    round_bf16: bool,
-) !void {
-    if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
-    if (x.len_bytes < num_rows * dim * 4 or y.len_bytes < num_rows * dim * 4) return error.InvalidShape;
-    const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
-    const threads = num_rows * (dim / 4);
-    try stream.encode1D(
-        "m5g_hadamard128",
-        threads,
-        .{ dim, @intFromBool(scale_before), mode, @intFromBool(round_bf16), @intFromBool(raw_out != null), 0 },
-        &.{ x, y, scale orelse x, raw_out orelse y },
-    );
-}
-
-pub fn hadamard128MulBwdGpu(
-    stream: *CmdStream,
-    x: GpuBuf,
-    scale: ?GpuBuf,
-    dy: GpuBuf,
-    dx: GpuBuf,
-    d_scale: ?GpuBuf,
-    num_rows: usize,
-    dim: usize,
-    scale_is_f16: bool,
-    scale_before: bool,
-    add_dx: bool,
-    add_dscale: bool,
-) !void {
-    if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
-    if (x.len_bytes < num_rows * dim * 4 or dy.len_bytes < num_rows * dim * 4 or dx.len_bytes < num_rows * dim * 4) return error.InvalidShape;
-    const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
-    const threads = num_rows * (dim / 4);
-    if (scale_before) {
-        // Forward: y = H(x * s). Backward: raw = H(dy), dx (+)= raw * s, ds (+)= sum_r x * raw.
-        const raw = if (d_scale != null) try stream.allocScratch(f32, num_rows * dim) else dx;
-        try stream.encode1D(
-            "m5g_hadamard128",
-            threads,
-            .{ dim, 0, mode, 0, @intFromBool(d_scale != null), @intFromBool(add_dx) },
-            &.{ dy, dx, scale orelse dy, raw },
-        );
-        if (d_scale) |ds| {
-            if (ds.len_bytes < dim * 4) return error.InvalidShape;
-            try stream.encode1D("m5g_reduce_col", dim, .{ dim, num_rows, @intFromBool(add_dscale) }, &.{ x, raw, ds });
-        }
-    } else {
-        // Forward: y = H(x) * s. Backward: dx (+)= H(dy * s), ds (+)= sum_r dy * H(x).
-        try stream.encode1D(
-            "m5g_hadamard128",
-            threads,
-            .{ dim, 1, mode, 0, 0, @intFromBool(add_dx) },
-            &.{ dy, dx, scale orelse dy, dx },
-        );
-        if (d_scale) |ds| {
-            if (ds.len_bytes < dim * 4) return error.InvalidShape;
-            const raw = try stream.allocScratch(f32, num_rows * dim);
-            // Compute raw = H(x) using identity signs (mode=3).
-            try stream.encode1D(
-                "m5g_hadamard128",
-                threads,
-                .{ dim, 0, 3, 0, 0, 0 },
-                &.{ x, raw, x, raw },
-            );
-            try stream.encode1D("m5g_reduce_col", dim, .{ dim, num_rows, @intFromBool(add_dscale) }, &.{ dy, raw, ds });
-        }
-    }
-}
-
-/// Variant of `hadamard128MulBwdGpu` for `scale_before == false` when caller already saved `raw = H(x)`.
-pub fn hadamard128MulBwdWithRawGpu(
-    stream: *CmdStream,
-    raw_hx: GpuBuf,
-    scale: ?GpuBuf,
-    dy: GpuBuf,
-    dx: GpuBuf,
-    d_scale: ?GpuBuf,
-    num_rows: usize,
-    dim: usize,
-    scale_is_f16: bool,
-    add_dx: bool,
-    add_dscale: bool,
-) !void {
-    if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
-    const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
-    const threads = num_rows * (dim / 4);
-    try stream.encode1D(
-        "m5g_hadamard128",
-        threads,
-        .{ dim, 1, mode, 0, 0, @intFromBool(add_dx) },
-        &.{ dy, dx, scale orelse dy, dx },
-    );
-    if (d_scale) |ds| {
-        if (ds.len_bytes < dim * 4) return error.InvalidShape;
-        try stream.encode1D("m5g_reduce_col", dim, .{ dim, num_rows, @intFromBool(add_dscale) }, &.{ dy, raw_hx, ds });
-    }
+    try encodeM51D(stream, "m5g_activation", count, .{ count, @intFromEnum(mode), 1, @intFromBool(add_dx) }, &.{ x, dx, dy });
 }
 
 // --- Router Top-K & Weighted Mix Ops (CB-coalesced) ---
@@ -3225,7 +2038,8 @@ pub fn routerTopkFwdGpu(
     if (t == 0 or num_experts == 0 or k == 0 or k > 16 or k > num_experts) return error.InvalidShape;
     if (logits.len_bytes < t * num_experts * 4 or bias.len_bytes < num_experts * 4 or
         topk_ids.len_bytes < t * k * 4 or topk_weights.len_bytes < t * k * 4) return error.InvalidShape;
-    try stream.encode1D(
+    try encodeM51D(
+        stream,
         "m5g_router_topk",
         t,
         .{ t, num_experts, k, bits(routed_scale), @intFromBool(bias_in_score_space) },
@@ -3246,7 +2060,7 @@ pub fn routerMixFwdGpu(
     if (t == 0 or k == 0 or dim == 0) return error.InvalidShape;
     if (expert_out.len_bytes < t * k * dim * 4 or topk_weights.len_bytes < t * k * 4 or y.len_bytes < t * dim * 4) return error.InvalidShape;
     const total = t * dim;
-    try stream.encode1D("m5g_router_mix_fwd", total, .{ dim, k, total, @intFromBool(round_bf16) }, &.{ expert_out, topk_weights, y });
+    try encodeM51D(stream, "m5g_router_mix_fwd", total, .{ dim, k, total, @intFromBool(round_bf16) }, &.{ expert_out, topk_weights, y });
 }
 
 pub fn routerMixBwdGpu(
@@ -3270,8 +2084,9 @@ pub fn routerMixBwdGpu(
         topk_ids.len_bytes < t * k * 4 or topk_weights.len_bytes < t * k * 4 or
         d_expert_out.len_bytes < t * k * dim * 4 or d_logits.len_bytes < t * num_experts * 4) return error.InvalidShape;
     const exp_total = t * k * dim;
-    try stream.encode1D("m5g_router_mix_bwd_exp", exp_total, .{ dim, k, exp_total }, &.{ dy, topk_weights, d_expert_out });
-    try stream.encodeSimdRows(
+    try encodeM51D(stream, "m5g_router_mix_bwd_exp", exp_total, .{ dim, k, exp_total }, &.{ dy, topk_weights, d_expert_out });
+    try encodeM5SimdRows(
+        stream,
         "m5g_router_mix_bwd_logits",
         t,
         .{ dim, k, num_experts, bits(routed_scale), @intFromBool(add_dlogits) },
@@ -3284,7 +2099,7 @@ pub fn routerMixBwdGpu(
 pub fn gdpConvFwdGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, y: GpuBuf, t: usize, c: usize) !void {
     if (t == 0 or c == 0) return error.InvalidShape;
     if (x.len_bytes < t * c * 4 or w.len_bytes < c * 4 * 4 or y.len_bytes < t * c * 4) return error.InvalidShape;
-    try stream.encode1D("m5g_gdp_conv", c, .{ c, t, 0 }, &.{ x, w, y, x, y, w });
+    try encodeM51D(stream, "m5g_gdp_conv", c, .{ c, t, 0 }, &.{ x, w, y, x, y, w });
 }
 
 pub fn gdpConvBwdGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, dy: GpuBuf, dx: GpuBuf, dw: GpuBuf, t: usize, c: usize) !void {
@@ -3293,7 +2108,7 @@ pub fn gdpConvBwdGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, dy: GpuBuf, dx: G
         dx.len_bytes < t * c * 4 or dw.len_bytes < c * 4 * 4) return error.InvalidShape;
     try zeroGpu(stream, dx, t * c);
     try zeroGpu(stream, dw, c * 4);
-    try stream.encode1D("m5g_gdp_conv", c, .{ c, t, 1 }, &.{ x, w, dx, dy, dx, dw });
+    try encodeM51D(stream, "m5g_gdp_conv", c, .{ c, t, 1 }, &.{ x, w, dx, dy, dx, dw });
 }
 
 pub fn gdpNormGateFwdGpu(
@@ -3310,7 +2125,8 @@ pub fn gdpNormGateFwdGpu(
     round_bf16: bool,
 ) !void {
     if (num_rows == 0 or heads == 0 or dim == 0 or num_rows % heads != 0 or !(eps > 0)) return error.InvalidShape;
-    try stream.encode1D(
+    try encodeM51D(
+        stream,
         "m5g_gdp_gate",
         num_rows,
         .{ dim, heads, bits(eps), @intFromBool(norm_before_gate), 0, @intFromBool(round_bf16) },
@@ -3336,7 +2152,8 @@ pub fn gdpNormGateBwdGpu(
 ) !void {
     if (num_rows == 0 or heads == 0 or dim == 0 or num_rows % heads != 0 or !(eps > 0)) return error.InvalidShape;
     if (!add_dw) try zeroGpu(stream, d_weight, heads * dim);
-    try stream.encode1D(
+    try encodeM51D(
+        stream,
         "m5g_gdp_gate",
         num_rows,
         .{ dim, heads, bits(eps), @intFromBool(norm_before_gate), 1, 0 },
@@ -3375,9 +2192,9 @@ pub fn gdpRecurrenceFwdGpu(stream: *CmdStream, g: GdpGpu, y: GpuBuf, tape: GpuBu
     const params = .{ g.t, g.h, g.dk, g.dv, g.rank, bits(g.lower_bound), 0 };
     const bufs = [_]GpuBuf{ g.q, g.k, g.v, g.beta, g.decay, g.a_log, g.dt_bias, tape, y, y, y, y, y, y, y, y, y };
     if (g.dk == 128) {
-        try stream.encodeSimdRows("m5g_gdp_simd", g.h * g.dv, params, &bufs);
+        try encodeM5SimdRows(stream, "m5g_gdp_simd", g.h * g.dv, params, &bufs);
     } else {
-        try stream.encode1D("m5g_gdp_step", g.h * g.dv, params, &bufs);
+        try encodeM51D(stream, "m5g_gdp_step", g.h * g.dv, params, &bufs);
     }
 }
 
@@ -3393,9 +2210,9 @@ pub fn gdpRecurrenceBwdGpu(stream: *CmdStream, g: GdpGpu, tape: GpuBuf, dy: GpuB
     const params = .{ g.t, g.h, g.dk, g.dv, g.rank, bits(g.lower_bound), 1 };
     const bufs = [_]GpuBuf{ g.q, g.k, g.v, g.beta, g.decay, g.a_log, g.dt_bias, tape, dy, dy, grad.q, grad.k, grad.v, grad.beta, grad.decay, grad.a_log, grad.dt_bias };
     if (g.dk == 128) {
-        try stream.encodeSimdRows("m5g_gdp_simd", g.h * g.dv, params, &bufs);
+        try encodeM5SimdRows(stream, "m5g_gdp_simd", g.h * g.dv, params, &bufs);
     } else {
-        try stream.encode1D("m5g_gdp_step", g.h * g.dv, params, &bufs);
+        try encodeM51D(stream, "m5g_gdp_step", g.h * g.dv, params, &bufs);
     }
 }
 
@@ -3414,7 +2231,7 @@ pub fn dsaIndexerScoresGpu(
     fp8: bool,
 ) !void {
     if (t == 0 or h == 0 or dim == 0 or count == 0) return error.InvalidShape;
-    try stream.encode1D("m5g_index", count * t, .{ t, h, dim, start, bits(scale), @intFromBool(fp8) }, &.{ q, k, weights, scores_out });
+    try encodeM51D(stream, "m5g_index", count * t, .{ t, h, dim, start, bits(scale), @intFromBool(fp8) }, &.{ q, k, weights, scores_out });
 }
 
 pub const MqaGpu = struct {
@@ -3442,15 +2259,15 @@ pub fn dsaSparseMqaFwdGpu(stream: *CmdStream, a: MqaGpu, y: GpuBuf) !void {
     if (has_rope) {
         q_buf = try stream.allocScratch(f32, m * a.dim);
         k_buf = try stream.allocScratch(f32, a.t * a.dim);
-        try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
-        try stream.encode1D("m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
+        try encodeM51D(stream, "m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
+        try encodeM51D(stream, "m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
     }
     if (a.storage == .fp8_kv) {
         if (a.dim % 128 != 0) return error.InvalidShape;
         const k_fp8 = try stream.allocScratch(f32, a.t * a.dim);
         const v_fp8 = try stream.allocScratch(f32, a.t * a.dim);
-        try stream.encodeSimdRows("m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ k_buf, k_fp8 });
-        try stream.encodeSimdRows("m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ v_buf, v_fp8 });
+        try encodeM5SimdRows(stream, "m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ k_buf, k_fp8 });
+        try encodeM5SimdRows(stream, "m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ v_buf, v_fp8 });
         k_buf = k_fp8;
         v_buf = v_fp8;
     }
@@ -3466,15 +2283,16 @@ pub fn dsaSparseMqaFwdGpu(stream: *CmdStream, a: MqaGpu, y: GpuBuf) !void {
             const q_sub = q_buf.slice(f32, q_start * a.h * a.dim, mc_rows * a.dim);
             const y_sub = y.slice(f32, q_start * a.h * a.dim, mc_rows * a.dim);
             const idx_sub = a.indices.slice(u32, q_start * a.top_k, qt * a.top_k);
-            try stream.encodeBatch("m5_mask", qt, .{ a.t, a.top_k, q_start }, &.{ idx_sub, mask }, &.{});
+            try encodeBatch(stream, "m5_mask", qt, .{ a.t, a.top_k, q_start }, &.{ idx_sub, mask }, &.{});
             try encodeMmGpu(stream, q_sub, k_buf, scores, mc_rows, a.t, a.dim, false, false);
-            try stream.encodeBatch("m5_probs", mc_rows * 32, .{ a.t, a.h, bits(scale), 0 }, &.{ scores, scores, mask }, &.{});
+            try encodeBatch(stream, "m5_probs", mc_rows * 32, .{ a.t, a.h, bits(scale), 0 }, &.{ scores, scores, mask }, &.{});
             try encodeMmGpu(stream, scores, v_buf, y_sub, mc_rows, a.dim, a.t, true, false);
             if (a.storage != .fp32) try roundBf16Gpu(stream, y_sub, mc_rows * a.dim);
         }
         return;
     }
-    try stream.encode1D(
+    try encodeM51D(
+        stream,
         "m5g_attend",
         m,
         .{ a.h, a.dim, a.top_k, bits(scale), 0, @intFromBool(a.storage != .fp32) },
@@ -3492,15 +2310,15 @@ pub fn dsaSparseMqaBwdGpu(stream: *CmdStream, a: MqaGpu, dy: GpuBuf, dq: GpuBuf,
     if (has_rope) {
         q_buf = try stream.allocScratch(f32, m * a.dim);
         k_buf = try stream.allocScratch(f32, a.t * a.dim);
-        try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
-        try stream.encode1D("m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
+        try encodeM51D(stream, "m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
+        try encodeM51D(stream, "m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
     }
     if (a.storage == .fp8_kv) {
         if (a.dim % 128 != 0) return error.InvalidShape;
         const k_fp8 = try stream.allocScratch(f32, a.t * a.dim);
         const v_fp8 = try stream.allocScratch(f32, a.t * a.dim);
-        try stream.encodeSimdRows("m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ k_buf, k_fp8 });
-        try stream.encodeSimdRows("m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ v_buf, v_fp8 });
+        try encodeM5SimdRows(stream, "m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ k_buf, k_fp8 });
+        try encodeM5SimdRows(stream, "m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ v_buf, v_fp8 });
         k_buf = k_fp8;
         v_buf = v_fp8;
     }
@@ -3520,38 +2338,39 @@ pub fn dsaSparseMqaBwdGpu(stream: *CmdStream, a: MqaGpu, dy: GpuBuf, dq: GpuBuf,
             const dq_sub = dq.slice(f32, q_start * a.h * a.dim, mc_rows * a.dim);
             const idx_sub = a.indices.slice(u32, q_start * a.top_k, qt * a.top_k);
             const add_kv = q_start != 0;
-            try stream.encodeBatch("m5_mask", qt, .{ a.t, a.top_k, q_start }, &.{ idx_sub, mask }, &.{});
+            try encodeBatch(stream, "m5_mask", qt, .{ a.t, a.top_k, q_start }, &.{ idx_sub, mask }, &.{});
             try encodeMmGpu(stream, q_sub, k_buf, scores, mc_rows, a.t, a.dim, false, false);
             try encodeMmGpu(stream, dy_sub, v_buf, dp, mc_rows, a.t, a.dim, false, false);
-            try stream.encodeBatch("m5_probs", mc_rows * 32, .{ a.t, a.h, bits(scale), 1 }, &.{ scores, dp, mask }, &.{});
+            try encodeBatch(stream, "m5_probs", mc_rows * 32, .{ a.t, a.h, bits(scale), 1 }, &.{ scores, dp, mask }, &.{});
             try encodeMmGpu(stream, dp, k_buf, dq_sub, mc_rows, a.dim, a.t, true, false);
-            try stream.encodeBatch("m5_transpose", mc_rows * a.t, .{ a.t, mc_rows }, &.{ dp, trans }, &.{});
+            try encodeBatch(stream, "m5_transpose", mc_rows * a.t, .{ a.t, mc_rows }, &.{ dp, trans }, &.{});
             try encodeMmGpu(stream, trans, q_sub, dk, a.t, a.dim, mc_rows, true, add_kv);
-            try stream.encodeBatch("m5_transpose", mc_rows * a.t, .{ a.t, mc_rows }, &.{ scores, trans }, &.{});
+            try encodeBatch(stream, "m5_transpose", mc_rows * a.t, .{ a.t, mc_rows }, &.{ scores, trans }, &.{});
             try encodeMmGpu(stream, trans, dy_sub, dv, a.t, a.dim, mc_rows, true, add_kv);
         }
         return;
     }
     try zeroGpu(stream, dk, a.t * a.dim);
     try zeroGpu(stream, dv, a.t * a.dim);
-    try stream.encode1D(
+    try encodeM51D(
+        stream,
         "m5g_attend",
         m,
         .{ a.h, a.dim, a.top_k, bits(scale), 1, @intFromBool(a.storage != .fp32) },
         &.{ q_buf, k_buf, v_buf, a.indices, dy, dy, dq, dk, dv },
     );
     if (has_rope) {
-        try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 1 }, &.{ dq, dq, a.cos.?, a.sin.? });
-        try stream.encode1D("m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 1 }, &.{ dk, dk, a.cos.?, a.sin.? });
+        try encodeM51D(stream, "m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 1 }, &.{ dq, dq, a.cos.?, a.sin.? });
+        try encodeM51D(stream, "m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 1 }, &.{ dk, dk, a.cos.?, a.sin.? });
     }
 }
 
 fn encodeMmGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, y: GpuBuf, m: usize, n: usize, k: usize, trans: bool, add_y: bool) !void {
     const params = .{ m, n, k, @intFromBool(trans), @intFromBool(add_y) };
     if (n % 4 == 0) {
-        try stream.encodeBatch("m5_fma", 0, params, &.{ x, w, y }, &.{ 0, @intCast(m) });
+        try encodeBatch(stream, "m5_fma", 0, params, &.{ x, w, y }, &.{ 0, @intCast(m) });
     } else {
-        try stream.encodeBatch("m5_mm", 0, params, &.{ x, w, y }, &.{});
+        try encodeBatch(stream, "m5_mm", 0, params, &.{ x, w, y }, &.{});
     }
 }
 
@@ -3577,7 +2396,7 @@ pub fn gemmF32Gpu(
     }
     // Transpose a from [k, m] -> a_t [m, k] into stream scratch.
     const a_t = try stream.allocScratch(f32, m * k);
-    try stream.encodeBatch("m5_transpose", k * m, .{ m, k }, &.{ a, a_t }, &.{});
+    try encodeBatch(stream, "m5_transpose", k * m, .{ m, k }, &.{ a, a_t }, &.{});
     try encodeMmGpu(stream, a_t, b, c, m, n, k, !trans_b, add_c);
 }
 
@@ -3595,7 +2414,7 @@ pub fn chunkedKlPartitionGpu(
     start: usize,
 ) !void {
     if (m == 0 or n == 0) return;
-    try stream.encodeBatch("m5_partition", m * 32, .{ n, phase, start }, &.{ logits, ref, scales, stats, losses_out }, &.{});
+    try encodeBatch(stream, "m5_partition", m * 32, .{ n, phase, start }, &.{ logits, ref, scales, stats, losses_out }, &.{});
 }
 
 pub const Fast6Gpu = struct {
@@ -3610,32 +2429,32 @@ pub const Fast6Gpu = struct {
 
 pub fn fast6G1LinearFwdGpu(stream: *CmdStream, w: Fast6Gpu, x: GpuBuf, y: GpuBuf, m: usize, round_bf16: bool) !void {
     if (m == 0 or w.dim == 0 or w.dim % 128 != 0 or w.out_dim == 0) return error.InvalidShape;
-    const tables = try stream.ensureFast6Tables();
+    const tables = try uploadFast6Tables(stream);
     const weights = try stream.allocScratch(f32, w.out_dim * w.dim);
     const rot = try stream.allocScratch(f32, m * w.dim);
     const tmp = try stream.allocScratch(f32, m * w.out_dim);
-    try stream.encodeBatch("m5_unpack", w.out_dim * w.dim, .{ w.dim, w.stride(), w.out_dim, 0 }, &.{ w.words, weights, tables.table, tables.masks, w.words, w.scales }, &.{});
+    try encodeBatch(stream, "m5_unpack", w.out_dim * w.dim, .{ w.dim, w.stride(), w.out_dim, 0 }, &.{ w.words, weights, tables.table, tables.masks, w.words, w.scales }, &.{});
     try hadamard128MulFwdGpu(stream, x, null, rot, null, m, w.dim, false, true, false);
     try encodeMmGpu(stream, rot, weights, tmp, m, w.out_dim, w.dim, false, false);
-    try stream.encodeBatch("m5_mul", m * w.out_dim, .{w.out_dim}, &.{ tmp, w.scales, y }, &.{});
+    try encodeBatch(stream, "m5_mul", m * w.out_dim, .{w.out_dim}, &.{ tmp, w.scales, y }, &.{});
     if (round_bf16) try roundBf16Gpu(stream, y, m * w.out_dim);
 }
 
 pub fn fast6G1LinearBwdGpu(stream: *CmdStream, w: Fast6Gpu, x: GpuBuf, dy: GpuBuf, dx: GpuBuf, d_scales: ?GpuBuf, m: usize, add_dx: bool) !void {
     if (m == 0 or w.dim == 0 or w.dim % 128 != 0 or w.out_dim == 0) return error.InvalidShape;
-    const tables = try stream.ensureFast6Tables();
+    const tables = try uploadFast6Tables(stream);
     const weights = try stream.allocScratch(f32, w.out_dim * w.dim);
     const rot = try stream.allocScratch(f32, m * w.dim);
     const tmp = try stream.allocScratch(f32, m * w.out_dim);
-    try stream.encodeBatch("m5_unpack", w.out_dim * w.dim, .{ w.dim, w.stride(), w.out_dim, 0 }, &.{ w.words, weights, tables.table, tables.masks, w.words, w.scales }, &.{});
+    try encodeBatch(stream, "m5_unpack", w.out_dim * w.dim, .{ w.dim, w.stride(), w.out_dim, 0 }, &.{ w.words, weights, tables.table, tables.masks, w.words, w.scales }, &.{});
     if (d_scales) |ds| {
         try hadamard128MulFwdGpu(stream, x, null, rot, null, m, w.dim, false, true, false);
         try encodeMmGpu(stream, rot, weights, tmp, m, w.out_dim, w.dim, false, false);
-        try stream.encodeBatch("m5_reduce", w.out_dim, .{w.out_dim}, &.{ tmp, dy, ds }, &.{ 0, @intCast(m) });
+        try reduceColGpu(stream, tmp, dy, ds, m, w.out_dim, false);
     }
-    try stream.encodeBatch("m5_mul", m * w.out_dim, .{w.out_dim}, &.{ dy, w.scales, tmp }, &.{});
+    try encodeBatch(stream, "m5_mul", m * w.out_dim, .{w.out_dim}, &.{ dy, w.scales, tmp }, &.{});
     try encodeMmGpu(stream, tmp, weights, rot, m, w.dim, w.out_dim, true, false);
-    try stream.encode1D("m5g_hadamard128", m * (w.dim / 4), .{ w.dim, 0, 0, 0, 0, @intFromBool(add_dx) }, &.{ rot, dx, rot, dx });
+    try stream.encodeCommon1D("hadamard128", m * (w.dim / 4), .{ w.dim, 0, 0, 0, 0, @intFromBool(add_dx) }, &.{ rot, dx, rot, dx });
 }
 
 /// Coalesced two-pass chunked KL head loss (`vocab=131072` Nano & `vocab=262144` Flash)
@@ -3655,7 +2474,7 @@ pub fn fast6G1ChunkedKlGpu(
     if (student.len_bytes < m * w.dim * 4 or teacher.len_bytes < m * w.dim * 4 or losses_out.len_bytes < m * 4) return error.InvalidShape;
     if (dx) |g| if (g.len_bytes < m * w.dim * 4) return error.InvalidShape;
     const cap = @min(w.out_dim, head_chunk);
-    const tables = try stream.ensureFast6Tables();
+    const tables = try uploadFast6Tables(stream);
     const weights = try stream.allocScratch(f32, cap * w.dim);
     const xs = try stream.allocScratch(f32, m * w.dim);
     const xt = try stream.allocScratch(f32, m * w.dim);
@@ -3671,10 +2490,10 @@ pub fn fast6G1ChunkedKlGpu(
             const n = @min(cap, w.out_dim - start);
             const w_slice = w.words.sliceBytes(start * word_stride * 4, n * word_stride * 4);
             const sc_slice = w.scales.slice(f32, start, n);
-            try stream.encodeBatch("m5_unpack", n * w.dim, .{ w.dim, word_stride, n, 0 }, &.{ w_slice, weights, tables.table, tables.masks, w_slice, w.scales }, &.{});
+            try encodeBatch(stream, "m5_unpack", n * w.dim, .{ w.dim, word_stride, n, 0 }, &.{ w_slice, weights, tables.table, tables.masks, w_slice, w.scales }, &.{});
             try encodeMmGpu(stream, xs, weights, logits, m, n, w.dim, false, false);
             try encodeMmGpu(stream, xt, weights, ref, m, n, w.dim, false, false);
-            try stream.encodeBatch("m5_partition", m * 32, .{ n, phase, start }, &.{ logits, ref, sc_slice, stats, losses_out }, &.{});
+            try encodeBatch(stream, "m5_partition", m * 32, .{ n, phase, start }, &.{ logits, ref, sc_slice, stats, losses_out }, &.{});
             if (phase == 1) if (dx) |g| {
                 try encodeMmGpu(stream, logits, weights, g, m, w.dim, n, true, start != 0);
             };
@@ -3938,23 +2757,33 @@ test "tune_gpu: M5 partial head tiles use one submission" {
     try mc.requireGpu();
     var ctx = try mc.Ctx.init(std.testing.allocator);
     defer ctx.deinit();
-    const gpu = Ops{ .allocator = std.testing.allocator, .ctx = &ctx };
+    var arena = GpuArena.init(&ctx, 4 << 20);
+    defer arena.deinit();
+    var stream = CmdStream.init(&ctx, 4 << 20);
+    defer stream.deinit();
     var rng = std.Random.DefaultPrng.init(96);
     var words: [37 * 26]i32 = undefined;
     rng.random().bytes(std.mem.asBytes(&words));
-    const w = Fast6{ .words = &words, .dim = 128, .scales = &@as([37]f32, @splat(0.003)) };
+    const scales: [37]f32 = @splat(0.003);
+    const w = Fast6{ .words = &words, .dim = 128, .scales = &scales };
     var x: [33 * 128]f32 = undefined;
     var y: [33 * 128]f32 = undefined;
     for (&x, &y) |*u, *v| {
         u.* = rng.random().float(f32) - 0.5;
         v.* = rng.random().float(f32) - 0.5;
     }
-    var dx: [x.len]f32 = undefined;
     var ref: [x.len]f32 = undefined;
     const expected = try cpu.fast6G1ChunkedKlFwdBwd(w, &x, &y, 17, &ref);
-    const actual = try gpu.fast6G1ChunkedKlFwdBwd(w, &x, &y, 17, &dx);
-    try std.testing.expectApproxEqRel(expected.kl_sum, actual.kl_sum, 1e-4);
-    for (ref, dx) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+    const g_w = Fast6Gpu{ .words = try arena.upload(&words), .scales = try arena.upload(&scales), .dim = 128, .out_dim = 37 };
+    const g_x = try arena.upload(&x);
+    const g_y = try arena.upload(&y);
+    const g_dx = try arena.alloc(f32, x.len);
+    const g_losses = try arena.alloc(f32, 33);
+    try fast6G1ChunkedKlGpu(&stream, g_w, g_x, g_y, 33, 17, g_dx, g_losses);
+    try stream.sync();
+    try std.testing.expectEqual(@as(u64, 1), stream.submissions);
+    try std.testing.expectApproxEqRel(expected.kl_sum, sumLossesF64(g_losses, 33), 1e-4);
+    for (ref, g_dx.hostSlice(f32)) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
     if (ctx.queue.m4) |q| try std.testing.expectEqual(1, q.ev_val);
 }
 
@@ -4513,7 +3342,7 @@ test "tune_gpu: tune_m5_ops coalesced GDP, DSA MQA, Fast6 chunked KL in 1 CB" {
     try std.testing.expect(relErr(&kl_dx_ref, g_kl_dx.hostSlice(f32)) < 1e-5);
 }
 
-test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB + timing vs per-op sync" {
+test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB" {
     try mc.requireGpu();
     var ctx = try mc.Ctx.init(std.testing.allocator);
     defer ctx.deinit();
@@ -4534,14 +3363,13 @@ test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB + timing vs 
     for (&x_stream) |*v| v.* = rng.random().float(f32) - 0.5;
     for (&w_norm) |*v| v.* = 0.8 + 0.4 * rng.random().float(f32);
 
-    // Reference: chained wideRead -> cappedSqRelu(.dense) -> wideWrite (via legacy sync Ops)
-    const legacy_gpu = Ops{ .allocator = std.testing.allocator, .ctx = &ctx };
+    // Reference: chained wideRead -> cappedSqRelu(.dense) -> wideWrite (CPU reference)
     var ref_h: [t * d]f32 = undefined;
     var ref_act: [t * d]f32 = undefined;
     var ref_z: [t * s * d]f32 = undefined;
-    try legacy_gpu.wideReadFwd(.{ .x = &x_stream, .logits = &logits, .weight = &w_norm, .eps = 1e-5, .bf16 = true }, &ref_h);
-    try legacy_gpu.activation(&ref_h, &ref_act, null, .dense);
-    try legacy_gpu.wideWriteFwd(.{ .x = &x_stream, .y = &ref_act, .dim = d, .write = &logits, .retention = &ret, .max_forget = 0.1 }, &ref_z);
+    try cpu.wideReadFwd(.{ .x = &x_stream, .logits = &logits, .weight = &w_norm, .eps = 1e-5, .bf16 = true }, &ref_h);
+    try cpu.activation(&ref_h, &ref_act, null, .dense);
+    try cpu.wideWriteFwd(.{ .x = &x_stream, .y = &ref_act, .dim = d, .write = &logits, .retention = &ret, .max_forget = 0.1 }, &ref_z);
 
     // Coalesced GPU-resident chain in 1 CB
     const g_x = try arena.upload(&x_stream);
@@ -4552,23 +3380,7 @@ test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB + timing vs 
     const g_act = try arena.alloc(f32, t * d);
     const g_z = try arena.alloc(f32, t * s * d);
 
-    // Warmup pipelines
-    try wideResReadGpu(&stream, g_x, g_l, g_w, g_h, t, s, d, 1e-5, true);
-    try cappedSqReluFwdGpu(&stream, g_h, g_act, t * d, .dense);
-    try wideResWriteGpu(&stream, g_x, g_act, g_l, g_r, g_z, t, s, d, 0.1);
-    try stream.sync();
-    try std.testing.expect(relErr(&ref_z, g_z.hostSlice(f32)) < 1e-5);
-
-    // Benchmark: 20 chained blocks (60 ops) in 1 CB vs 60 synchronous legacy ops!
     const iters: usize = 20;
-    const t0_sync = monoNs();
-    for (0..iters) |_| {
-        try legacy_gpu.wideReadFwd(.{ .x = &x_stream, .logits = &logits, .weight = &w_norm, .eps = 1e-5, .bf16 = true }, &ref_h);
-        try legacy_gpu.activation(&ref_h, &ref_act, null, .dense);
-        try legacy_gpu.wideWriteFwd(.{ .x = &x_stream, .y = &ref_act, .dim = d, .write = &logits, .retention = &ret, .max_forget = 0.1 }, &ref_z);
-    }
-    const sync_ns = monoNs() - t0_sync;
-
     stream.submissions = 0;
     stream.dispatches = 0;
     const t0_coal = monoNs();
@@ -4580,14 +3392,13 @@ test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB + timing vs 
     try stream.sync();
     const coal_ns = monoNs() - t0_coal;
 
+    try std.testing.expect(relErr(&ref_z, g_z.hostSlice(f32)) < 1e-5);
     try std.testing.expectEqual(@as(u64, 1), stream.submissions);
     try std.testing.expectEqual(@as(u64, iters * 3), stream.dispatches);
-    const speedup = @as(f64, @floatFromInt(sync_ns)) / @as(f64, @floatFromInt(@max(coal_ns, 1)));
     std.debug.print(
-        "[tune_m5_ops] 60-op chain (20x wideRead+act+wideWrite): sync={d:.2}ms vs coalesced(1 CB)={d:.2}ms ({d:.1}x speedup)\n",
-        .{ @as(f64, @floatFromInt(sync_ns)) / 1e6, @as(f64, @floatFromInt(coal_ns)) / 1e6, speedup },
+        "[tune_m5_ops] 60-op chain (20x wideRead+act+wideWrite): coalesced(1 CB)={d:.2}ms\n",
+        .{@as(f64, @floatFromInt(coal_ns)) / 1e6},
     );
-    try std.testing.expect(coal_ns < sync_ns);
 }
 
 test "tune_host: M5 router zero-weight NaN guard and Q-chunked DSA source checks" {

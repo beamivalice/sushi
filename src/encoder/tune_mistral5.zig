@@ -697,7 +697,7 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
         m.scratch = metal.UnifiedArena.init(&m.ctx.?, slab);
         m.stream = m5.CmdStream.init(&m.ctx.?, slab);
         m.has_stream = true;
-        try m.stream.ensurePipelines();
+        try m5.ensurePipelines(&m.stream);
         if (nax.available(&m.ctx.?)) {
             if (nax.ensureCompiled(&m.ctx.?)) {
                 m.use_nax = true;
