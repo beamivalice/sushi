@@ -1467,3 +1467,83 @@ pub fn testFlashFast8HeadWarmWidth() !void {
 test "mistral5 non-NAX FAST8 head warm width matches NR=4 threshold for Flash and Nano" {
     try testFlashFast8HeadWarmWidth();
 }
+
+test "mistral5 GDP verify waves share one replay store and match serial prefixes" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const trace = @import("mistral5_gdp_trace.zig");
+    const gdp = @import("mistral5_gdp.zig");
+    const g = comptime gdp.Geometry.init(2);
+    const width = g.projected + g.gate_dim;
+    const n = 9;
+    const t = 5;
+    var data: [n * t * width]u16 = undefined;
+    for (&data, 0..) |*v, j| v.* = @intCast(0x3d00 + j * 37 % 480 + (j % 7 % 2) * 32768);
+    const x = try api.newData(&data, &.{ n * t, width }, .bfloat16);
+    defer api.free(x);
+    const conv = try api.newData(&data, &.{ g.channels, 4 }, .bfloat16);
+    defer api.free(conv);
+    const norm = try api.newData(&data, &.{g.output_dim}, .bfloat16);
+    defer api.free(norm);
+    const zero = try api.zeros(&.{g.heads}, .float32);
+    defer api.free(zero);
+    const p = gdp.Params{ .conv = conv, .a_log = zero, .dt_bias = zero, .o_norm = norm };
+    const opts = gdp.Options{ .lower_bound = -0.5 };
+    var batch: [n]gdp.Cache = @splat(.{});
+    defer for (&batch) |*slot| slot.deinit();
+    const ones: [g.heads * gdp.dv * gdp.dk]f32 = @splat(1);
+    var caches: [n]*gdp.Cache = undefined;
+    for (&batch, &caches, 0..) |*slot, *ptr, i| {
+        ptr.* = slot;
+        slot.state = try api.newData(&ones, &.{ g.heads, gdp.dv, gdp.dk }, .float32);
+        slot.hist = try api.newData(&ones, &.{ 3, g.channels }, .float32);
+        slot.cold = i == 0;
+    }
+    for ([_]bool{ true, false }) |is_packed| {
+        if (!is_packed) batch[8].cold = true;
+        var holds: [n]trace.Replay = @splat(.{});
+        defer for (&holds) |*h| h.deinit();
+        var histories: [n]Arr = @splat(api.none);
+        defer for (histories) |h| api.free(h);
+        const out = if (is_packed) try trace.applyPackedTraceBatch(&caches, x, t, p, opts, &holds, &histories) else blk: {
+            var parts: [6]Arr = @splat(api.none);
+            defer for (parts) |a| api.free(a);
+            var col: c_int = 0;
+            for (&parts, [_]c_int{ g.q_dim, g.k_dim, 3 * g.output_dim, g.output_dim, g.heads, 3 * g.heads }) |*a, w| {
+                const view = try api.slice(x, &.{ 0, col }, &.{ n * t, col + w }, &.{ 1, 1 });
+                defer api.free(view);
+                a.* = try api.contiguous(view);
+                col += w;
+            }
+            break :blk try trace.applySeparateTraceBatch(&caches, t, parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], p, opts, &holds, &histories);
+        };
+        defer api.free(out);
+        const store = (try api.core_mod.ready(holds[0].z)).store;
+        for (holds) |h| try std.testing.expect((try api.core_mod.ready(h.z)).store == store);
+        for ([_]usize{ 0, 7, 8 }) |i| {
+            var ref = gdp.Cache{ .cold = batch[i].cold };
+            defer ref.deinit();
+            ref.state = try api.copyOwned(batch[i].state);
+            ref.hist = try api.copyOwned(batch[i].hist);
+            const input = try rows(x, i * t, (i + 1) * t);
+            defer api.free(input);
+            var saved: trace.Replay = .{};
+            defer saved.deinit();
+            var hist = api.none;
+            defer api.free(hist);
+            const expected = try trace.applyPackedTrace(&ref, input, p, opts, &saved, &hist);
+            defer api.free(expected);
+            const kept: usize = if (i == 7) t else t - 1;
+            try saved.commit(&ref, kept, t);
+            try holds[i].commit(&batch[i], kept, t);
+            try std.testing.expectEqualSlices(u16, try api.data(u16, expected), (try api.data(u16, out))[i * t * g.output_dim ..][0 .. t * g.output_dim]);
+            try std.testing.expectEqualSlices(f32, try api.data(f32, hist), try api.data(f32, histories[i]));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, ref.state), try api.data(f32, batch[i].state));
+        }
+    }
+}

@@ -57,8 +57,8 @@ pub const head_rows: KernelSpec = .{
     .source = mlp.linear_rows_f32_source,
 };
 
-test "mistral5 metallib catalog resolves all 75 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 75), specs.len);
+test "mistral5 metallib catalog resolves all 79 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 79), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,
@@ -205,6 +205,18 @@ test "mistral5 metallib catalog resolves all 75 Nano and Flash kernel specs" {
             .ins = &.{ .{ .name = "z", .dtype = .float32 }, .{ .name = "decay", .dtype = .bfloat16 }, .{ .name = "beta", .dtype = .bfloat16 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 } },
             .outs = &.{ .float32, .float32, .float32 },
             .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "COLD", .value = .{ .boolean = false } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
+        },
+        .{
+            .name = "sushi_mistral5_gdp_conv_trace_batch",
+            .ins = &.{ .{ .name = "q", .dtype = .bfloat16 }, .{ .name = "k", .dtype = .bfloat16 }, .{ .name = "v", .dtype = .bfloat16 }, .{ .name = "filter", .dtype = .bfloat16 }, .{ .name = "meta", .dtype = .uint32 }, .{ .name = "hist0", .dtype = .float32 }, .{ .name = "hist1", .dtype = .float32 }, .{ .name = "hist2", .dtype = .float32 }, .{ .name = "hist3", .dtype = .float32 }, .{ .name = "hist4", .dtype = .float32 }, .{ .name = "hist5", .dtype = .float32 }, .{ .name = "hist6", .dtype = .float32 }, .{ .name = "hist7", .dtype = .float32 } },
+            .outs = &.{ .float32, .float32, .bfloat16 },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
+        },
+        .{
+            .name = "sushi_mistral5_gdp_step_trace_batch",
+            .ins = &.{ .{ .name = "z", .dtype = .float32 }, .{ .name = "decay", .dtype = .bfloat16 }, .{ .name = "beta", .dtype = .bfloat16 }, .{ .name = "alog", .dtype = .float32 }, .{ .name = "bias", .dtype = .float32 }, .{ .name = "meta", .dtype = .uint32 }, .{ .name = "state0", .dtype = .float32 }, .{ .name = "state1", .dtype = .float32 }, .{ .name = "state2", .dtype = .float32 }, .{ .name = "state3", .dtype = .float32 }, .{ .name = "state4", .dtype = .float32 }, .{ .name = "state5", .dtype = .float32 }, .{ .name = "state6", .dtype = .float32 }, .{ .name = "state7", .dtype = .float32 } },
+            .outs = &.{ .float32, .float32, .float32, .float32, .float32, .float32, .float32, .float32, .float32 },
+            .targs = &.{ .{ .name = "HEADS", .value = .{ .int = 40 } }, .{ .name = "BOUNDED", .value = .{ .boolean = true } }, .{ .name = "LOWER", .value = .{ .int = @bitCast(@as(f32, -20.0)) } }, .{ .name = "PACKED", .value = .{ .boolean = true } } },
         },
         .{
             .name = "sushi_m5_kv_write",

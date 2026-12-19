@@ -317,6 +317,49 @@ fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Ar
                 continue;
             }
         }
+        if (groups[i].req.verify != null) {
+            const slot_rows = groups[i].rows;
+            var j = i + 1;
+            while (j < groups.len and groups[j].req.verify != null and groups[j].rows == slot_rows) : (j += 1) {}
+            const run_len = j - i;
+            if (run_len >= 2) {
+                const trace = @import("mistral5_gdp_trace.zig");
+                var tmp: Ops = .{ .s = o.s };
+                defer tmp.deinit();
+                var caches: [model.max_batch]*gdp.Cache = undefined;
+                var holds: [model.max_batch]trace.Replay = @splat(.{});
+                var hist_seqs: [model.max_batch]Arr = @splat(api.none);
+                var transferred = false;
+                defer if (!transferred) {
+                    for (holds[0..run_len]) |*h| h.deinit();
+                    for (hist_seqs[0..run_len]) |hs| api.free(hs);
+                };
+                for (groups[i..j], 0..) |g, k| {
+                    const v = &g.req.verify.?;
+                    v.clearSlot(slot);
+                    v.gdp_count = @max(v.gdp_count, @as(u16, @intCast(slot + 1)));
+                    caches[k] = &g.req.cache.gdpSlice()[slot];
+                }
+                const end = off + run_len * slot_rows;
+                const rows_c: c_int = @intCast(slot_rows);
+                ys[n_ys] = if (packed_in) |p|
+                    try o.own(try trace.applyPackedTraceBatch(caches[0..run_len], try tmp.own(try model.rows(p, off, end)), rows_c, params, opts, holds[0..run_len], hist_seqs[0..run_len]))
+                else blk: {
+                    const views = try rowViews(&tmp, parts, off, end);
+                    break :blk try o.own(try trace.applySeparateTraceBatch(caches[0..run_len], rows_c, views[0], views[1], views[2], views[3], views[4], views[5], params, opts, holds[0..run_len], hist_seqs[0..run_len]));
+                };
+                for (groups[i..j], 0..) |g, k| {
+                    const v = &g.req.verify.?;
+                    v.gdp_state_seq[slot] = holds[k];
+                    v.gdp_hist_seq[slot] = hist_seqs[k];
+                }
+                transferred = true;
+                n_ys += 1;
+                off = end;
+                i = j;
+                continue;
+            }
+        }
         const g = groups[i];
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
