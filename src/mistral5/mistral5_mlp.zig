@@ -183,6 +183,24 @@ pub const activation_source =
     \\  float4 c = sc * precise::tanh(v / sc);
     \\  bfloat4 raw = bfloat4(select(c*c, float4(0.f), c < 0.f));
     \\  reinterpret_cast<device bfloat4*>(out)[off] = rotate_bf16(raw, i*4, thread_index_in_simdgroup);
+    \\} else if (D == 8) {
+    \\  if ((((reinterpret_cast<size_t>(x) | reinterpret_cast<size_t>(out)) & 15u) == 0u)) {
+    \\    const uint4 raw = reinterpret_cast<const device uint4*>(x)[i];
+    \\    const bfloat4 v0 = as_type<bfloat4>(raw.xy);
+    \\    const bfloat4 v1 = as_type<bfloat4>(raw.zw);
+    \\    const float4 c0 = sc * precise::tanh(float4(v0) / sc);
+    \\    const float4 c1 = sc * precise::tanh(float4(v1) / sc);
+    \\    const bfloat4 o0 = bfloat4(select(c0 * c0, float4(0.f), c0 < 0.0f));
+    \\    const bfloat4 o1 = bfloat4(select(c1 * c1, float4(0.f), c1 < 0.0f));
+    \\    reinterpret_cast<device uint4*>(out)[i] = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    \\  } else {
+    \\    const size_t base = size_t(i) * 8u;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint j = 0; j < 8u; ++j) {
+    \\      const float c = sc * precise::tanh(float(x[base + j]) / sc);
+    \\      out[base + j] = bfloat16_t(c < 0.0f ? 0.0f : c * c);
+    \\    }
+    \\  }
     \\} else {
     \\  const float c = sc * precise::tanh(float(x[i]) / sc);
     \\  out[i] = bfloat16_t(c < 0.0f ? 0.0f : c*c);
@@ -205,10 +223,26 @@ pub const specs: []const custom.KernelSpec = &.{
         .source =
         \\const uint c = thread_position_in_grid.x;
         \\const size_t t = thread_position_in_grid.y;
-        \\const ushort4 value = reinterpret_cast<const device ushort4*>(x)[t*(Q4+128)+c];
-        \\if (c < uint(Q4)) reinterpret_cast<device ushort4*>(q)[t*Q4+c] = value;
-        \\else if (c < uint(Q4)+64) reinterpret_cast<device ushort4*>(k)[t*64+c-Q4] = value;
-        \\else reinterpret_cast<device ushort4*>(v)[t*64+c-Q4-64] = value;
+        \\const size_t q8 = size_t(uint(Q4) >> 1);
+        \\const size_t stride8 = q8 + 64u;
+        \\if ((((reinterpret_cast<size_t>(x) | reinterpret_cast<size_t>(q) | reinterpret_cast<size_t>(k) | reinterpret_cast<size_t>(v)) & 15u) == 0u)) {
+        \\  const uint4 value = reinterpret_cast<const device uint4*>(x)[t * stride8 + c];
+        \\  if (c < q8) reinterpret_cast<device uint4*>(q)[t * q8 + c] = value;
+        \\  else if (c < q8 + 32u) reinterpret_cast<device uint4*>(k)[t * 32u + c - q8] = value;
+        \\  else reinterpret_cast<device uint4*>(v)[t * 32u + c - q8 - 32u] = value;
+        \\} else {
+        \\  const size_t q1 = size_t(uint(Q4)) * 4u;
+        \\  const size_t stride1 = q1 + 512u;
+        \\  const size_t c1 = size_t(c) * 8u;
+        \\  const device ushort* xs = reinterpret_cast<const device ushort*>(x) + t * stride1 + c1;
+        \\  device ushort* dst = c1 < q1
+        \\      ? reinterpret_cast<device ushort*>(q) + t * q1 + c1
+        \\      : (c1 < q1 + 256u
+        \\          ? reinterpret_cast<device ushort*>(k) + t * 256u + (c1 - q1)
+        \\          : reinterpret_cast<device ushort*>(v) + t * 256u + (c1 - q1 - 256u));
+        \\  #pragma clang loop unroll(full)
+        \\  for (uint j = 0; j < 8u; ++j) dst[j] = xs[j];
+        \\}
         ,
     },
     .{
@@ -443,8 +477,8 @@ pub fn splitQkv(x: A) ![3]A {
     if (shape.len != 2 or shape[1] <= 512 or @rem(shape[1], 256) != 0) return error.TensorShape;
     const t = try rows(x, shape[1]);
     const q = shape[1] - 512;
-    const width = @divExact(shape[1], 4);
-    var cfg: api.KernelConfig = .{ .grid = .{ width, t, 1 }, .group = .{ 64, 1, 1 } };
+    const width = @divExact(shape[1], 8);
+    var cfg: api.KernelConfig = .{ .grid = .{ width, t, 1 }, .group = .{ @min(width, 64), 1, 1 } };
     try cfg.addTemplate("Q4", .{ .int = @divExact(q, 4) });
     try cfg.addOutput(&.{ t, q }, .bfloat16);
     try cfg.addOutput(&.{ t, 256 }, .bfloat16);
@@ -472,6 +506,11 @@ pub fn activateScaledRotated(x: A, clamp_scale: f32, rotate: bool) !A {
         const groups = @divExact(d, 4);
         cfg.grid = .{ groups, @divExact(n, d), 1 };
         cfg.group = .{ @min(groups, 256), 1, 1 };
+    } else if (@rem(n, 8) == 0) {
+        const groups = @divExact(n, 8);
+        cfg.grid = .{ groups, 1, 1 };
+        cfg.group = .{ @min(groups, 256), 1, 1 };
+        try cfg.addTemplate("D", .{ .int = 8 });
     }
     try cfg.addOutput(api.getShape(x), .bfloat16);
     try cfg.addTemplate("ROTATE", .{ .boolean = rotate });
@@ -547,6 +586,68 @@ test "mistral5 FAST6 projection splits DSA rows bit exactly" {
     for (out, [_]usize{ 0, 512, 768 }, [_]usize{ 512, 256, 256 }) |a, start, width| {
         const values = try api.data(u16, a);
         for (&data, 0..) |*row, t| try std.testing.expectEqualSlices(u16, row[start..][0..width], values[t * width ..][0..width]);
+    }
+}
+
+test "mistral5 splitQkv handles aligned and unaligned contiguous offsets" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const total = 2 * 1024;
+    var backing: [total + 4]u16 = undefined;
+    for (&backing, 0..) |*v, i| v.* = @intCast((i * 13 + 7) & 0x7fff);
+    const flat = try api.newData(&backing, &.{backing.len}, .bfloat16);
+    defer api.free(flat);
+    for ([_]c_int{ 0, 1, 2, 4 }) |off| {
+        const view = try api.slice(flat, &.{off}, &.{off + total}, &.{1});
+        defer api.free(view);
+        const x = try api.reshape(view, &.{ 2, 1024 });
+        defer api.free(x);
+        const out = try splitQkv(x);
+        defer for (out) |a| api.free(a);
+        const off_u: usize = @intCast(off);
+        for (out, [_]usize{ 0, 512, 768 }, [_]usize{ 512, 256, 256 }) |a, start, width| {
+            const values = try api.data(u16, a);
+            for (0..2) |t| {
+                const row_start = off_u + t * 1024 + start;
+                try std.testing.expectEqualSlices(u16, backing[row_start..][0..width], values[t * width ..][0..width]);
+            }
+        }
+    }
+}
+
+test "mistral5 activateScaled D=8 matches scalar kernel on aligned and offset views" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const clamp_scale: f32 = 7.5;
+    inline for (.{ 64, 67 }) |n| {
+        var backing: [n + 4]f32 = undefined;
+        for (&backing, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 37) % 521)) - 260) / 31;
+        const f = try api.newData(&backing, &.{backing.len}, .float32);
+        defer api.free(f);
+        const flat = try api.astype(f, .bfloat16);
+        defer api.free(flat);
+        for ([_]c_int{ 0, 1, 2, 4 }) |off| {
+            const x = try api.slice(flat, &.{off}, &.{off + n}, &.{1});
+            defer api.free(x);
+            const got = try activateScaled(x, clamp_scale);
+            defer api.free(got);
+            var cfg: api.KernelConfig = .{ .grid = .{ n, 1, 1 }, .group = .{ @min(n, 256), 1, 1 } };
+            try cfg.addOutput(&.{n}, .bfloat16);
+            try cfg.addTemplate("ROTATE", .{ .boolean = false });
+            try cfg.addTemplate("D", .{ .int = 0 });
+            try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
+            const want = try api.launch1(try kernel(specs[0]), &.{x}, &cfg);
+            defer api.free(want);
+            try std.testing.expectEqualSlices(u16, try api.data(u16, want), try api.data(u16, got));
+        }
     }
 }
 
