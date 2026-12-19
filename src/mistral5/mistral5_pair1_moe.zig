@@ -272,23 +272,38 @@ fn byRate(comptime call: []const u8) []const u8 {
     return body ++ "default: project<0>" ++ call ++ "; break;\n}\n";
 }
 
-// One SIMD group owns a 16-column tile (4x higher w2 occupancy on 80c, 0 TG / 0 barriers).
+// One SIMD group owns a 16-column tile (higher w2 occupancy, 0 TG / 0 barriers).
+// Rates N<=42 decode both 8-col halves from one 32-bit funnel-shifted window.
+// Counts 1..8 finish in a single weight pass.
 const simd_header = window_header ++
     \\template<uint N> inline void project(const device float* x,const device uint* tiles,const device uint* order,device float* y,
     \\    uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,bool scatter) {
     \\    uint W=N?N/2:words;
     \\    constant uint* book=m5_books[W-12];
     \\    uint fm=lane/4,fn=2*(lane%4);
-    \\    M5Window win0(2*W,4*lane+1,1),win1(2*W,4*lane+3,1);
-    \\    if(stop==first+1) {
+    \\    uint j1=4*lane+3;
+    \\    M5PairWindow pwin(N?N:(2*W),j1);
+    \\    M5Window win0(N?N:(2*W),j1-2,1);
+    \\    M5Window win1(N?N:(2*W),j1,1);
+    \\    uint rem=stop-first;
+    \\    if(rem==1) {
     \\        const device float2* a=(const device float2*)(x+size_t(first)*pitch+fn);
-    \\        float sum0=0,sum1=0;
+    \\        const device uint* tile=tiles;
+    \\        float sum0=0.f,sum1=0.f;
     \\        #pragma clang loop unroll_count(4)
     \\        for(uint k=0;k<K;k+=16) {
-    \\            const device uint* tile=tiles+(k/8)*W;
-    \\            float4 xv=float4(a[k/2],a[k/2+4]);
-    \\            sum0+=dot(xv,float4(win0.read(tile,book)));
-    \\            sum1+=dot(xv,float4(win1.read(tile,book)));
+    \\            half4 h0,h1;
+    \\            if(N!=0 && N<=42) {
+    \\                pwin.read2(tile,book,h0,h1);
+    \\            } else {
+    \\                h0=win0.read(tile,book);
+    \\                h1=win1.read(tile,book);
+    \\            }
+    \\            float4 xv=float4(a[0],a[4]);
+    \\            sum0+=dot(xv,float4(h0));
+    \\            sum1+=dot(xv,float4(h1));
+    \\            tile+=2*W;
+    \\            a+=8;
     \\        }
     \\        sum0+=simd_shuffle_xor(sum0,1);
     \\        sum0+=simd_shuffle_xor(sum0,2);
@@ -301,30 +316,131 @@ const simd_header = window_header ++
     \\        }
     \\        return;
     \\    }
-    \\    for(uint row=first;row<stop;row+=4) {
-    \\        uint count=min(4u,stop-row);
-    \\        float4 acc0=0,acc1=0;
-    \\        const device float2* a=(const device float2*)(x+size_t(row)*pitch+fn);
+    \\    size_t pf2=size_t(pitch)>>1;
+    \\    if(rem==2) {
+    \\        const device float2* a0=(const device float2*)(x+size_t(first)*pitch+fn);
+    \\        const device float2* a1=a0+pf2;
+    \\        const device uint* tile=tiles;
+    \\        float2 acc0=0.f,acc1=0.f;
+    \\        #pragma clang loop unroll_count(4)
     \\        for(uint k=0;k<K;k+=16) {
-    \\            const device uint* tile=tiles+(k/8)*W;
-    \\            float4 w0=float4(win0.read(tile,book));
-    \\            float4 w1=float4(win1.read(tile,book));
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint i=0;i<4;i++) if(i<count) {
-    \\                const device float2* v=a+(size_t(i)*pitch+k)/2;
-    \\                float4 xv=float4(v[0],v[4]);
-    \\                acc0[i]+=dot(xv,w0);
-    \\                acc1[i]+=dot(xv,w1);
+    \\            half4 h0,h1;
+    \\            if(N!=0 && N<=42) {
+    \\                pwin.read2(tile,book,h0,h1);
+    \\            } else {
+    \\                h0=win0.read(tile,book);
+    \\                h1=win1.read(tile,book);
     \\            }
+    \\            float4 w0=float4(h0),w1=float4(h1);
+    \\            float4 x0=float4(a0[0],a0[4]);
+    \\            float4 x1=float4(a1[0],a1[4]);
+    \\            acc0.x+=dot(x0,w0); acc1.x+=dot(x0,w1);
+    \\            acc0.y+=dot(x1,w0); acc1.y+=dot(x1,w1);
+    \\            tile+=2*W;
+    \\            a0+=8; a1+=8;
     \\        }
     \\        acc0+=simd_shuffle_xor(acc0,1);
     \\        acc0+=simd_shuffle_xor(acc0,2);
     \\        acc1+=simd_shuffle_xor(acc1,1);
     \\        acc1+=simd_shuffle_xor(acc1,2);
-    \\        if(fn==0) for(uint i=0;i<count;i++) {
-    \\            device float* dst=y+size_t(scatter?order[row+i]:row+i)*outPitch+col+fm;
-    \\            dst[0]=acc0[i];
-    \\            dst[8]=acc1[i];
+    \\        if(fn==0) {
+    \\            device float* d0=y+size_t(scatter?order[first]:first)*outPitch+col+fm;
+    \\            device float* d1=y+size_t(scatter?order[first+1]:first+1)*outPitch+col+fm;
+    \\            d0[0]=acc0.x; d0[8]=acc1.x;
+    \\            d1[0]=acc0.y; d1[8]=acc1.y;
+    \\        }
+    \\        return;
+    \\    }
+    \\    if(rem<=4) {
+    \\        const device float2* a0=(const device float2*)(x+size_t(first)*pitch+fn);
+    \\        const device float2* a1=a0+pf2;
+    \\        const device float2* a2=a0+2*pf2;
+    \\        const device float2* a3=a0+(rem==4?3:2)*pf2;
+    \\        const device uint* tile=tiles;
+    \\        float4 acc0=0.f,acc1=0.f;
+    \\        #pragma clang loop unroll_count(2)
+    \\        for(uint k=0;k<K;k+=16) {
+    \\            half4 h0,h1;
+    \\            if(N!=0 && N<=42) {
+    \\                pwin.read2(tile,book,h0,h1);
+    \\            } else {
+    \\                h0=win0.read(tile,book);
+    \\                h1=win1.read(tile,book);
+    \\            }
+    \\            float4 w0=float4(h0),w1=float4(h1);
+    \\            float4 x0=float4(a0[0],a0[4]);
+    \\            float4 x1=float4(a1[0],a1[4]);
+    \\            float4 x2=float4(a2[0],a2[4]);
+    \\            float4 x3=float4(a3[0],a3[4]);
+    \\            acc0.x+=dot(x0,w0); acc1.x+=dot(x0,w1);
+    \\            acc0.y+=dot(x1,w0); acc1.y+=dot(x1,w1);
+    \\            acc0.z+=dot(x2,w0); acc1.z+=dot(x2,w1);
+    \\            acc0.w+=dot(x3,w0); acc1.w+=dot(x3,w1);
+    \\            tile+=2*W;
+    \\            a0+=8; a1+=8; a2+=8; a3+=8;
+    \\        }
+    \\        acc0+=simd_shuffle_xor(acc0,1);
+    \\        acc0+=simd_shuffle_xor(acc0,2);
+    \\        acc1+=simd_shuffle_xor(acc1,1);
+    \\        acc1+=simd_shuffle_xor(acc1,2);
+    \\        if(fn==0) {
+    \\            for(uint i=0;i<rem;i++) {
+    \\                device float* dst=y+size_t(scatter?order[first+i]:first+i)*outPitch+col+fm;
+    \\                dst[0]=acc0[i];
+    \\                dst[8]=acc1[i];
+    \\            }
+    \\        }
+    \\        return;
+    \\    }
+    \\    for(uint row=first;row<stop;row+=8) {
+    \\        uint count=min(8u,stop-row);
+    \\        const device float2* base=(const device float2*)(x+size_t(row)*pitch+fn);
+    \\        const device float2* p0=base;
+    \\        const device float2* p1=base+min(1u,count-1)*pf2;
+    \\        const device float2* p2=base+min(2u,count-1)*pf2;
+    \\        const device float2* p3=base+min(3u,count-1)*pf2;
+    \\        const device float2* p4=base+min(4u,count-1)*pf2;
+    \\        const device float2* p5=base+min(5u,count-1)*pf2;
+    \\        const device float2* p6=base+min(6u,count-1)*pf2;
+    \\        const device float2* p7=base+min(7u,count-1)*pf2;
+    \\        const device uint* tile=tiles;
+    \\        float4 acc0a=0.f,acc0b=0.f,acc1a=0.f,acc1b=0.f;
+    \\        #pragma clang loop unroll_count(2)
+    \\        for(uint k=0;k<K;k+=16) {
+    \\            half4 h0,h1;
+    \\            if(N!=0 && N<=42) {
+    \\                pwin.read2(tile,book,h0,h1);
+    \\            } else {
+    \\                h0=win0.read(tile,book);
+    \\                h1=win1.read(tile,book);
+    \\            }
+    \\            float4 w0=float4(h0),w1=float4(h1);
+    \\            float4 x0=float4(p0[0],p0[4]); acc0a.x+=dot(x0,w0); acc1a.x+=dot(x0,w1);
+    \\            float4 x1=float4(p1[0],p1[4]); acc0a.y+=dot(x1,w0); acc1a.y+=dot(x1,w1);
+    \\            float4 x2=float4(p2[0],p2[4]); acc0a.z+=dot(x2,w0); acc1a.z+=dot(x2,w1);
+    \\            float4 x3=float4(p3[0],p3[4]); acc0a.w+=dot(x3,w0); acc1a.w+=dot(x3,w1);
+    \\            float4 x4=float4(p4[0],p4[4]); acc0b.x+=dot(x4,w0); acc1b.x+=dot(x4,w1);
+    \\            float4 x5=float4(p5[0],p5[4]); acc0b.y+=dot(x5,w0); acc1b.y+=dot(x5,w1);
+    \\            float4 x6=float4(p6[0],p6[4]); acc0b.z+=dot(x6,w0); acc1b.z+=dot(x6,w1);
+    \\            float4 x7=float4(p7[0],p7[4]); acc0b.w+=dot(x7,w0); acc1b.w+=dot(x7,w1);
+    \\            tile+=2*W;
+    \\            p0+=8; p1+=8; p2+=8; p3+=8; p4+=8; p5+=8; p6+=8; p7+=8;
+    \\        }
+    \\        acc0a+=simd_shuffle_xor(acc0a,1); acc0a+=simd_shuffle_xor(acc0a,2);
+    \\        acc1a+=simd_shuffle_xor(acc1a,1); acc1a+=simd_shuffle_xor(acc1a,2);
+    \\        acc0b+=simd_shuffle_xor(acc0b,1); acc0b+=simd_shuffle_xor(acc0b,2);
+    \\        acc1b+=simd_shuffle_xor(acc1b,1); acc1b+=simd_shuffle_xor(acc1b,2);
+    \\        if(fn==0) {
+    \\            for(uint i=0;i<min(4u,count);i++) {
+    \\                device float* dst=y+size_t(scatter?order[row+i]:row+i)*outPitch+col+fm;
+    \\                dst[0]=acc0a[i];
+    \\                dst[8]=acc1a[i];
+    \\            }
+    \\            for(uint i=4;i<count;i++) {
+    \\                device float* dst=y+size_t(scatter?order[row+i]:row+i)*outPitch+col+fm;
+    \\                dst[0]=acc0b[i-4];
+    \\                dst[8]=acc1b[i-4];
+    \\            }
     \\        }
     \\    }
     \\}
@@ -796,7 +912,7 @@ const Run = struct {
         const k = if (second) r.bank.max_h else r.bank.width;
         const n = if (second) r.bank.width else r.bank.max_h;
         const gx: c_int = @divExact(k, 4);
-        const prep_group: c_int = if (second and path == .matrix)
+        const prep_group: c_int = if (second and path != .int8)
             (if (@rem(gx, 256) == 0) 256 else if (@rem(gx, 128) == 0) 128 else if (@rem(gx, 64) == 0) 64 else 32)
         else
             32;
@@ -1212,7 +1328,7 @@ test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and
     const n_dim: usize = 128;
     const max_rows: usize = 40;
     const counts = [_]usize{ 1, 8, 9, 16, 17, 24, 25, 32, 33, 40 };
-    const test_rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48 };
+    const test_rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 52 };
 
     // Build deterministic FP16 activations for both DOWN=false (pitch=128) and DOWN=true (stride 256 halves per 128-half block).
     const x_up_h = try alloc.alloc(f16, max_rows * k_dim);
@@ -1319,6 +1435,112 @@ test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and
                         const actual = got[out_r * n_dim + c];
                         try std.testing.expect(std.math.isFinite(actual));
                         try std.testing.expectApproxEqAbs(want, actual, 1e-2 * @max(@as(f32, 1.0), @abs(want)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..52" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const alloc = std.testing.allocator;
+    const k_dim: usize = 128;
+    const n_dim: usize = 128;
+    const max_rows: usize = 12;
+    const counts = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 12 };
+    const test_rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 52 };
+
+    const x_f = try alloc.alloc(f32, max_rows * k_dim);
+    defer alloc.free(x_f);
+    for (0..max_rows) |r| {
+        for (0..k_dim) |c| {
+            const val_i: i32 = @as(i32, @intCast((r * 37 + c * 13) % 19)) - 9;
+            x_f[r * k_dim + c] = @as(f32, @floatFromInt(val_i)) * 0.125;
+        }
+    }
+    const x_arr = try api.newData(x_f.ptr, &.{ max_rows, k_dim }, .float32);
+    defer api.free(x_arr);
+
+    var order_data: [max_rows]u32 = undefined;
+    for (0..max_rows) |r| order_data[r] = @intCast(max_rows - 1 - r);
+    const order_arr = try api.newData(&order_data, &.{max_rows}, .uint32);
+    defer api.free(order_arr);
+
+    var perm: [256]usize = undefined;
+    format.tensorCorePerm(&perm);
+
+    const k_dec = try kernel(projectSpec(.decode, false));
+    const dense = try alloc.alloc(f32, k_dim * n_dim);
+    defer alloc.free(dense);
+    const desc_data = try alloc.alloc(u32, max_rows * 4);
+    defer alloc.free(desc_data);
+
+    for (test_rates) |rate| {
+        const w_words = rate / 2;
+        const tiles_total = (n_dim / 16) * (k_dim / 16);
+        const trellis_data = try alloc.alloc(u16, tiles_total * rate);
+        defer alloc.free(trellis_data);
+        for (trellis_data, 0..) |*v, i| v.* = @truncate((i + rate * 7) * 0x17bd + 0x55aa);
+        const trellis_arr = try api.newData(trellis_data.ptr, &.{@intCast(trellis_data.len)}, .uint16);
+        defer api.free(trellis_arr);
+
+        for (0..n_dim / 16) |o| {
+            for (0..k_dim / 16) |ki| {
+                const start = ((o / 2 * (k_dim / 16) + ki) * 2 + o % 2) * rate;
+                var tile: [256]u16 = undefined;
+                for (0..128) |j| {
+                    const pair = decodePair(trellis_data[start..][0..rate], j);
+                    for (pair, 0..) |w, i| tile[perm[2 * j + i]] = w;
+                }
+                for (tile, 0..) |w, p| {
+                    dense[(ki * 16 + p / 16) * n_dim + (o * 16 + p % 16)] = format.f16BitsToF32(w);
+                }
+            }
+        }
+
+        const packed_desc: u32 = w_words - 1;
+        for (0..max_rows) |r| {
+            desc_data[r * 4 + 0] = @intCast(n_dim);
+            desc_data[r * 4 + 1] = 0;
+            desc_data[r * 4 + 2] = packed_desc;
+            desc_data[r * 4 + 3] = packed_desc;
+        }
+        const desc_arr = try api.newData(desc_data.ptr, &.{ max_rows, 4 }, .uint32);
+        defer api.free(desc_arr);
+
+        for (counts) |cnt| {
+            const win_data = [_]u32{ 0, 0, @intCast(cnt) };
+            const win_arr = try api.newData(&win_data, &.{ 1, 3 }, .uint32);
+            defer api.free(win_arr);
+
+            inline for (.{ false, true }) |down| {
+                var cfg: api.KernelConfig = .{
+                    .grid = .{ @divTrunc(n_dim + 15, 16) * 32, 1, 1 },
+                    .group = .{ projectThreads(.decode, max_rows), 1, 1 },
+                };
+                try cfg.addTemplate("DOWN", .{ .boolean = down });
+                try cfg.addOutput(&.{ max_rows, n_dim }, .float32);
+                const out = try api.launch1(k_dec, &.{ x_arr, trellis_arr, desc_arr, order_arr, win_arr }, &cfg);
+                defer api.free(out);
+                const got = try api.data(f32, out);
+
+                for (0..cnt) |r| {
+                    const out_r = if (down) order_data[r] else r;
+                    for (0..n_dim) |c| {
+                        var want: f32 = 0;
+                        for (0..k_dim) |ki| {
+                            want += x_f[r * k_dim + ki] * dense[ki * n_dim + c];
+                        }
+                        const actual = got[out_r * n_dim + c];
+                        try std.testing.expect(std.math.isFinite(actual));
+                        try std.testing.expectApproxEqAbs(want, actual, 1e-4 * @max(@as(f32, 1.0), @abs(want)));
                     }
                 }
             }

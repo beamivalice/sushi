@@ -324,6 +324,13 @@ const serial_specs = [_]custom.KernelSpec{
         \\threadgroup float2 values[32];
         \\const uint H = uint(HEADS), stride = H*176;
         \\threadgroup float4 vec[176];
+        \\device float4* state4 = reinterpret_cast<device float4*>(state);
+        \\float4 s0_pre = float4(0.f), s1_pre = float4(0.f);
+        \\if (!COLD) {
+        \\  const uint i0 = head*64 + 2*sg;
+        \\  s0_pre = state4[i0*32+lane];
+        \\  s1_pre = state4[(i0+1)*32+lane];
+        \\}
         \\if (tid < 176) {
         \\  uint c = tid<32 ? head*32+tid : tid<128 ? H*32+head*96+tid-32 : H*128+head*48+tid-128;
         \\  device float4* window = reinterpret_cast<device float4*>(next_hist);
@@ -332,12 +339,18 @@ const serial_specs = [_]custom.KernelSpec{
         \\  float4 d = COLD ? float4(0) : window[c+2*stride];
         \\  float4 x = float4(reinterpret_cast<const device bfloat4*>(packed_in)[c]);
         \\  window[c]=b; window[c+stride]=d; window[c+2*stride]=x;
-        \\  float4 w[4];
-        \\  for (uint j=0;j<4;++j) {
-        \\    float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[4*c+j]);
-        \\    for (uint r=0;r<4;++r) w[r][j]=taps[r];
-        \\  }
-        \\  float4 y = fma(x,w[3],fma(d,w[2],fma(b,w[1],a*w[0])));
+        \\  const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + 2*c;
+        \\  const uint4 f0 = fptr[0];
+        \\  const uint4 f1 = fptr[1];
+        \\  const float4 t0 = float4(as_type<bfloat4>(f0.xy));
+        \\  const float4 t1 = float4(as_type<bfloat4>(f0.zw));
+        \\  const float4 t2 = float4(as_type<bfloat4>(f1.xy));
+        \\  const float4 t3 = float4(as_type<bfloat4>(f1.zw));
+        \\  const float4 w0 = float4(t0.x, t1.x, t2.x, t3.x);
+        \\  const float4 w1 = float4(t0.y, t1.y, t2.y, t3.y);
+        \\  const float4 w2 = float4(t0.z, t1.z, t2.z, t3.z);
+        \\  const float4 w3 = float4(t0.w, t1.w, t2.w, t3.w);
+        \\  float4 y = fma(x,w3,fma(d,w2,fma(b,w1,a*w0)));
         \\  y *= 1.f/(1.f+metal::precise::exp(-y));
         \\  if (tid<128) y *= (tid<32 ? 0.08838834764831845f : 1.f)*metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
         \\  vec[tid]=y;
@@ -346,26 +359,46 @@ const serial_specs = [_]custom.KernelSpec{
         \\float g = -metal::precise::exp(alog[head])*(x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
         \\if (BOUNDED) g = max(g,as_type<float>(LOWER));
         \\const float dec = metal::precise::exp(g);
-        \\device float4* state4 = reinterpret_cast<device float4*>(state);
+        \\float beta0 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+0])));
+        \\float beta1 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+1])));
+        \\float beta2 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+2])));
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\for (uint idx=sg; idx<32; idx+=threads_per_threadgroup.x/32) {
-        \\  float2 pair;
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint j=0; j<2; ++j) {
-        \\    const uint row = 2*idx+j, i = head*64+row;
-        \\    float4 s = COLD ? float4(0.f) : state4[i*32+lane];
-        \\    s *= dec;
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint h=0;h<3;++h) {
-        \\      float4 key = vec[32*(h+1)+lane];
-        \\      float v = vec[128+16*h+row/4][row%4];
-        \\      float b = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+h])));
-        \\      float delta = (v-simd_sum(dot(s,key)))*b;
-        \\      s = fma(key,float4(delta),s);
-        \\    }
-        \\    state4[i*32+lane]=s;
-        \\    pair[j] = simd_sum(dot(s,vec[lane]));
+        \\const float4 qv = vec[lane];
+        \\const float4 k0 = vec[32+lane];
+        \\const float4 k1 = vec[64+lane];
+        \\const float4 k2 = vec[96+lane];
+        \\const uint sg_stride = threads_per_threadgroup.x/32;
+        \\for (uint idx=sg; idx<32; idx+=sg_stride) {
+        \\  const uint row0 = 2*idx, i0 = head*64+row0, i1 = i0+1;
+        \\  float4 s0 = (idx == sg) ? s0_pre : (COLD ? float4(0.f) : state4[i0*32+lane]);
+        \\  float4 s1 = (idx == sg) ? s1_pre : (COLD ? float4(0.f) : state4[i1*32+lane]);
+        \\  s0 *= dec;
+        \\  s1 *= dec;
+        \\  const float4 v0 = vec[128+row0/4];
+        \\  const float4 v1 = vec[144+row0/4];
+        \\  const float4 v2 = vec[160+row0/4];
+        \\  const uint c0 = row0%4, c1 = c0+1;
+        \\  {
+        \\    const float d0 = (v0[c0]-simd_sum(dot(s0,k0)))*beta0;
+        \\    const float d1 = (v0[c1]-simd_sum(dot(s1,k0)))*beta0;
+        \\    s0 = fma(k0,float4(d0),s0);
+        \\    s1 = fma(k0,float4(d1),s1);
         \\  }
+        \\  {
+        \\    const float d0 = (v1[c0]-simd_sum(dot(s0,k1)))*beta1;
+        \\    const float d1 = (v1[c1]-simd_sum(dot(s1,k1)))*beta1;
+        \\    s0 = fma(k1,float4(d0),s0);
+        \\    s1 = fma(k1,float4(d1),s1);
+        \\  }
+        \\  {
+        \\    const float d0 = (v2[c0]-simd_sum(dot(s0,k2)))*beta2;
+        \\    const float d1 = (v2[c1]-simd_sum(dot(s1,k2)))*beta2;
+        \\    s0 = fma(k2,float4(d0),s0);
+        \\    s1 = fma(k2,float4(d1),s1);
+        \\  }
+        \\  state4[i0*32+lane] = s0;
+        \\  state4[i1*32+lane] = s1;
+        \\  const float2 pair = float2(simd_sum(dot(s0,qv)), simd_sum(dot(s1,qv)));
         \\  if (!lane) values[idx] = pair;
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);

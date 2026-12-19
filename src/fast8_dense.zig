@@ -98,11 +98,13 @@ pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\const ushort l = ushort(thread_index_in_simdgroup);
     \\const int64_t off = int64_t(row) * K + col;
     \\const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
-    \\float4 v = float4(
-    \\    float(raw[0]) * sm64_sign_f32(uint(col + 0)),
-    \\    float(raw[1]) * sm64_sign_f32(uint(col + 1)),
-    \\    float(raw[2]) * sm64_sign_f32(uint(col + 2)),
-    \\    float(raw[3]) * sm64_sign_f32(uint(col + 3)));
+    \\float4 v = float4(raw);
+    \\if (col < 8192) {
+    \\  const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\  v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\} else {
+    \\  for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
+    \\}
     \\v = fwht128_f32(v, l);
     \\*(device vec<T, 4>*)(y + off) = vec<T, 4>(
     \\    static_cast<T>(v.x),
@@ -1962,7 +1964,7 @@ pub fn rotateA16Rows(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
     try mlx.check(mlx.mlx_reshape(&x2, xc, &[_]c_int{ rows, k }, 2, s));
 
     const gx: c_int = @divExact(k, 4);
-    const tg_x: c_int = @min(gx, 256);
+    const tg_x: c_int = @min(gx, if (rows <= 8) @as(c_int, 128) else 256);
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
