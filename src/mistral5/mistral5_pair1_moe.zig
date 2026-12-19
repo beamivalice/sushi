@@ -138,7 +138,7 @@ const mid =
     \\uint col=thread_position_in_grid.x*4;
     \\if(col>=desc[4*row]) return;
     \\size_t i=size_t(row)*threads_per_grid.x*4+col,s=desc[4*row+1]+col;
-    \\float4 v=m5_h128(*(const device float4*)(y+i),lane)*float4(*(const device half4*)(svh+s));
+    \\float4 v=m5_h128(*(const device float4*)(up+i),lane)*float4(*(const device half4*)(svh+s));
     \\float4 vb=float4(bfloat4(v));
     \\float4 c=0.f;
     \\if(vb.x>0.f) c.x=float(bfloat(16.f*precise::tanh(vb.x*0.0625f)));
@@ -175,7 +175,10 @@ const finish =
     \\for(uint j=0;j<count;j++) {
     \\    uint slot=t*count+j;
     \\    if(ids[slot]>=uint(svh_shape[0])/L) { if(MIX) sum=fma(float4(0),float4(weights[slot]),sum); continue; }
-    \\    float4 v=m5_h128(*(const device float4*)(x+size_t(slot)*L+col),lane);
+    \\    size_t off=size_t(slot)*L+col;
+    \\    float4 v=*(const device float4*)(x+off);
+    \\    if(SPLIT) v+=*(const device float4*)(x+size_t(x_shape[0]/2)*L+off);
+    \\    v=m5_h128(v,lane);
     \\    v*=float4(*(const device half4*)(svh+size_t(ids[slot])*L+col));
     \\    sum=MIX?fma(v,float4(weights[slot]),sum):v;
     \\}
@@ -620,8 +623,8 @@ const smat = sorted_gemm ++
 ++ byRate("((const device half*)x,tiles,order,y,x_tg4,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
 
 const nax_header = window_header ++
-    \\template<uint N> inline void project(const device char* x,const device float* xs,const device uint* tiles,const device uint* order,
-    \\    device float* y,threadgroup uint* shared,uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,uint sg,bool down) {
+    \\template<uint N> inline void project(const device int8_t* x,const device float* xs,const device uint* tiles,const device uint* order,
+    \\    device float* y,threadgroup uint* shared,uint first,uint stop,uint pitch,uint outPitch,uint k0,uint K,uint words,uint col,uint lane,uint sg,bool down) {
     \\    using namespace mpp::tensor_ops;
     \\    uint W=N?N/2:words;
     \\    constant uint* book=m5_books[W-12];
@@ -638,12 +641,12 @@ const nax_header = window_header ++
     \\    auto c=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,int32_t>();
     \\    thread uint *ap=(thread uint*)&a,*bp=(thread uint*)&b;
     \\    float4 acc[4]={};
-    \\    for(uint k=0;k<K;k+=128) {
+    \\    for(uint k=k0;k<K;k+=128) {
     \\        if constexpr(!SINGLE_SG) {
     \\            threadgroup_barrier(mem_flags::mem_threadgroup);
     \\            for(uint d=0;d<2;d++) for(uint m=0;m<2;m++) {
     \\                uint r=min(first+fm+8*m,stop-1);
-    \\                shared[sg*128+(2*d+m)*32+lane]=*(const device uint*)(x+(size_t(r)*pitch+k)*(down?4:1)+32*sg+16*d+fn);
+    \\                shared[sg*128+(2*d+m)*32+lane]=*(const device uint*)(x+size_t(r)*pitch+k+32*sg+16*d+fn);
     \\            }
     \\            threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        }
@@ -652,7 +655,7 @@ const nax_header = window_header ++
     \\                for(uint m=0;m<2;m++) {
     \\                    if constexpr(SINGLE_SG) {
     \\                        uint r=min(first+fm+8*m,stop-1);
-    \\                        ap[2*d+m]=*(const device uint*)(x+(size_t(r)*pitch+k)*(down?4:1)+32*sub+16*d+fn);
+    \\                        ap[2*d+m]=*(const device uint*)(x+size_t(r)*pitch+k+32*sub+16*d+fn);
     \\                    } else ap[2*d+m]=shared[sub*128+(2*d+m)*32+lane];
     \\                }
     \\                for(uint t=0;t<2;t++) {
@@ -672,7 +675,7 @@ const nax_header = window_header ++
     \\        #pragma clang loop unroll(full)
     \\        for(uint h=0;h<4;h++) {
     \\            uint r=min(first+fm+8*(h%2),stop-1);
-    \\            float scale=down?((const device float*)x)[size_t(r)*pitch+k+32]:xs[size_t(r)*(pitch/128)+k/128];
+    \\            float scale=xs[size_t(r)*(pitch/128)+k/128];
     \\            for(uint i=0;i<4;i++) {
     \\                float v=float(c[4*h+i]);
     \\                acc[h][i]=scale<0.f?acc[h][i]+ldexp(v*(-scale),-64):fma(v,scale,acc[h][i]);
@@ -691,9 +694,19 @@ const nax_header = window_header ++
 // Two pairs at stride two fit a 32-bit window through rate 64. Interleave
 // their packed bytes after quantization to restore the NAX stride of four.
 // Only the four-group variant shares K=32 fragments across output tiles.
-fn nax(comptime single: bool) []const u8 {
+fn nax(comptime single: bool, comptime down: bool) []const u8 {
     const staging = if (single) "threadgroup uint* shared=nullptr;\n" else "threadgroup uint shared[512];\n";
-    return sorted_gemm ++ staging ++ byRate("((const device char*)x,xs,tiles,order,y,shared,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
+    const slices = if (single and down)
+        \\uint ks=threadgroup_position_in_grid.z;
+        \\uint cut=(K/256u)*128u;
+        \\uint k0=ks?cut:0u;
+        \\if(threads_per_grid.z==2 && !ks) K=cut;
+        \\tiles+=(k0/16u)*2u*W;
+        \\y+=size_t(ks)*x_shape[0]*outPitch;
+        \\
+    else
+        "uint k0=0;\n";
+    return sorted_gemm ++ staging ++ slices ++ byRate("(x,xs,tiles,order,y,shared,first,stop,pitch,outPitch,k0,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
 }
 
 const input = mlp.input;
@@ -752,8 +765,7 @@ fn dtype(comptime path: Path) @TypeOf(.float32) {
     };
 }
 
-// Each SIMD group owns a whole 128-float block. After WHT it can reuse
-// the first 256 bytes for half, or 128 bytes plus one scale for int8.
+// Compact int8 blocks need separate storage so stores cannot race another group reading up.
 fn stageSpec(comptime hidden: bool, comptime path: Path) custom.KernelSpec {
     const store = switch (path) {
         .decode => "*(device float4*)(y+i)=v;",
@@ -761,29 +773,25 @@ fn stageSpec(comptime hidden: bool, comptime path: Path) custom.KernelSpec {
             "simdgroup_barrier(mem_flags::mem_device); *(device half4*)((device half*)(y+i/128*128)+4*lane)=half4(clamp(v,float4(-65504.0f),float4(65504.0f)));"
         else
             "*(device half4*)(y+i)=half4(clamp(v,float4(-65504.0f),float4(65504.0f)));",
-        .int8 => quant ++ (if (hidden)
-            \\simdgroup_barrier(mem_flags::mem_device);
-            \\device float *block=y+i/128*128;
-            \\block[lane]=as_type<float>(q);
-            \\if(lane==0) block[32]=scale;
-        else
+        .int8 => quant ++
             \\if(lane==0) xs[i/128]=scale;
             \\*(device char4*)(y+i)=q;
-        ),
+        ,
     };
+    const mid_inputs = [_]custom.InputSlot{ input("svh", .float16), input("suh", .float16), input("desc", .uint32) };
     const outs = [_]custom.OutputSlot{output("y", dtype(path))} ++ (if (path == .int8) [_]custom.OutputSlot{output("xs", .float32)} else .{});
     return .{
         .name = "sushi_m5_p1_" ++ (if (hidden) "mid_" else "prep_") ++ @tagName(path),
         .header = wht,
-        .source = (if (hidden) mid else prepare) ++ pre ++ store,
-        .inputs = if (hidden) &.{ input("svh", .float16), input("suh", .float16), input("desc", .uint32) } else &.{ input("x", .bfloat16), input("suh", .float16), input("ids", .uint32), input("order", .uint32), input("meta", .uint32) },
-        .outputs = if (hidden) &.{output("y", .float32)} else &(outs ++ [_]custom.OutputSlot{output("desc", .uint32)}),
+        .source = (if (!hidden) prepare else if (path == .int8) mid else "const device float* up=y;\n" ++ mid) ++ pre ++ store,
+        .inputs = if (hidden) (if (path == .int8) &([_]custom.InputSlot{input("up", .float32)} ++ mid_inputs) else &mid_inputs) else &.{ input("x", .bfloat16), input("suh", .float16), input("ids", .uint32), input("order", .uint32), input("meta", .uint32) },
+        .outputs = if (hidden) (if (path == .int8) &outs else &.{output("y", .float32)}) else &(outs ++ [_]custom.OutputSlot{output("desc", .uint32)}),
         .params = &.{},
     };
 }
 
 fn projectSpec(comptime path: Path, comptime down: bool) custom.KernelSpec {
-    const ins = [_]custom.InputSlot{input("x", if (down) .float32 else dtype(path))} ++ (if (path == .int8) [_]custom.InputSlot{input("xs", .float32)} else .{});
+    const ins = [_]custom.InputSlot{input("x", if (down and path == .matrix) .float32 else dtype(path))} ++ (if (path == .int8) [_]custom.InputSlot{input("xs", .float32)} else .{});
     return .{
         .name = "sushi_m5_p1_" ++ @tagName(path) ++ (if (down and path != .decode) "_down" else ""),
         .header = switch (path) {
@@ -794,7 +802,7 @@ fn projectSpec(comptime path: Path, comptime down: bool) custom.KernelSpec {
         .source = switch (path) {
             .decode => simd,
             .matrix => smat,
-            .int8 => nax(false),
+            .int8 => nax(false, down),
         },
         .nax = path == .int8,
         .inputs = &(ins ++ [_]custom.InputSlot{ input("trellis", .uint16), input("desc", .uint32), input("order", .uint32), input("windows", .uint32) }),
@@ -807,7 +815,7 @@ fn singleInt8Spec(comptime down: bool) custom.KernelSpec {
     var spec = projectSpec(.int8, down);
     spec.name = spec.name ++ "_single";
     spec.header = "constexpr constant bool SINGLE_SG=true;\n" ++ nax_header;
-    spec.source = nax(true);
+    spec.source = nax(true, down);
     return spec;
 }
 
@@ -818,13 +826,17 @@ fn projectThreads(path: Path, rows: c_int) c_int {
     return if (path == .decode or (path == .int8 and rows <= 256)) 32 else 128;
 }
 
+fn splitK(path: Path, rows: c_int, max_h: c_int) bool {
+    return path == .int8 and projectThreads(path, rows) == 32 and max_h >= 256;
+}
+
 const finish_spec: custom.KernelSpec = .{
     .name = "sushi_m5_p1_finish",
     .header = wht,
     .source = finish,
     .inputs = &.{ input("x", .float32), input("svh", .float16), input("ids", .uint32), input("weights", .float32) },
     .outputs = &.{output("y", .float32)},
-    .params = &.{flag("MIX")},
+    .params = &.{ flag("MIX"), flag("SPLIT") },
 };
 const sort_spec: custom.KernelSpec = .{
     .name = "sushi_m5_p1_buckets",
@@ -917,29 +929,38 @@ const Run = struct {
         else
             32;
         var prep: api.KernelConfig = .{ .grid = .{ gx, r.rows, 1 }, .group = .{ prep_group, 1, 1 } };
-        const stage = try kernel(stageSpec(second, path));
+        const in_place = second and path != .int8;
+        defer if (in_place) api.free(x);
         var tmp: [3]A = undefined;
-        if (second) {
+        if (in_place) {
+            const stage = try kernel(stageSpec(second, path));
             try prep.addOutput(&.{ r.rows, k }, .float32);
             try api.launchInPlace(stage, &.{ r.bank.w1.svh, w.suh, r.desc }, &prep, &.{x});
             tmp[0] = x;
-            tmp[1] = x;
         } else {
+            defer if (second) api.free(x);
+            const stage = try kernel(stageSpec(second, path));
             try prep.addOutput(&.{ r.rows, k }, dtype(path));
             if (path == .int8) try prep.addOutput(&.{ r.rows, @divExact(k, 128) }, .float32);
-            try prep.addOutput(&.{ r.rows, 4 }, .uint32);
-            try api.launch(stage, &.{ x, w.suh, r.ids, r.order, r.bank.meta }, &prep, tmp[0..prep.n_out]);
-            r.desc = tmp[prep.n_out - 1];
+            if (second) {
+                try api.launch(stage, &.{ x, r.bank.w1.svh, w.suh, r.desc }, &prep, tmp[0..2]);
+            } else {
+                try prep.addOutput(&.{ r.rows, 4 }, .uint32);
+                try api.launch(stage, &.{ x, w.suh, r.ids, r.order, r.bank.meta }, &prep, tmp[0..prep.n_out]);
+                r.desc = tmp[prep.n_out - 1];
+            }
         }
-        defer if (!second) api.free(tmp[0]);
-        defer if (!second and path == .int8) api.free(tmp[1]);
+        defer if (!in_place) api.free(tmp[0]);
+        defer if (path == .int8) api.free(tmp[1]);
+
+        const parts: c_int = if (second and splitK(path, r.rows, k)) 2 else 1;
 
         var cfg: api.KernelConfig = .{
-            .grid = .{ if (path == .decode) @divTrunc(n + 15, 16) * 32 else n, r.capacity, 1 },
+            .grid = .{ if (path == .decode) @divTrunc(n + 15, 16) * 32 else n, r.capacity, parts },
             .group = .{ projectThreads(path, r.rows), 1, 1 },
         };
         try cfg.addTemplate("DOWN", .{ .boolean = second });
-        try cfg.addOutput(&.{ r.rows, n }, .float32);
+        try cfg.addOutput(&.{ parts * r.rows, n }, .float32);
         const tail = [_]A{ w.trellis_pm, r.desc, r.order, r.windows };
         const inputs = if (path == .int8) tmp[0..2].* ++ tail else tmp[0..1].* ++ tail;
         const op = if (path == .int8 and cfg.group[0] == 32)
@@ -953,13 +974,14 @@ const Run = struct {
         defer if (r.desc.ctx != null) api.free(r.desc);
         const inner = blk: {
             const up = try r.project(latent, false, path);
-            defer api.free(up);
+            // The down projection consumes up and releases it as soon as staging permits.
             break :blk try r.project(up, true, path);
         };
         defer api.free(inner);
         const rows = if (weights != null) api.getShape(latent)[0] else r.rows;
         var cfg: api.KernelConfig = .{ .grid = .{ @divExact(r.bank.width, 4), rows, 1 }, .group = .{ 32, 1, 1 } };
         try cfg.addTemplate("MIX", .{ .boolean = weights != null });
+        try cfg.addTemplate("SPLIT", .{ .boolean = splitK(path, r.rows, r.bank.max_h) });
         try cfg.addOutput(&.{ rows, r.bank.width }, .float32);
         return api.launch1(try kernel(finish_spec), &.{ inner, r.bank.w2.svh, r.ids, weights orelse inner }, &cfg);
     }
@@ -1544,6 +1566,54 @@ test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..52"
                     }
                 }
             }
+        }
+    }
+}
+
+test "M5 PAIR1 compact staging and split finish registration" {
+    for (comptime [_]custom.KernelSpec{ single_up, single_down, projectSpec(.int8, true), stageSpec(true, .int8), finish_spec }) |wanted| {
+        var count: usize = 0;
+        for (specs) |spec| {
+            if (!std.mem.eql(u8, spec.name, wanted.name)) continue;
+            count += 1;
+            if (std.mem.eql(u8, spec.name, finish_spec.name)) {
+                try std.testing.expectEqual(2, spec.params.len);
+                try std.testing.expectEqualStrings("SPLIT", spec.params[1].name);
+                try std.testing.expectEqual(.fc_bool, spec.params[1].kind);
+            } else if (std.mem.eql(u8, spec.name, "sushi_m5_p1_mid_int8")) {
+                try std.testing.expectEqual(.float32, spec.inputs[0].ty.fixed);
+                try std.testing.expectEqual(2, spec.outputs.len);
+                try std.testing.expectEqual(.int8, spec.outputs[0].ty.fixed);
+                try std.testing.expectEqual(.float32, spec.outputs[1].ty.fixed);
+            } else {
+                try std.testing.expectEqual(.int8, spec.inputs[0].ty.fixed);
+                try std.testing.expectEqual(.float32, spec.inputs[1].ty.fixed);
+            }
+        }
+        try std.testing.expectEqual(1, count);
+    }
+}
+
+test "M5 PAIR1 split K covers ragged blocks and advances pair-major words" {
+    try std.testing.expect(splitK(.int8, 256, 256));
+    try std.testing.expect(!splitK(.int8, 257, 7168));
+    try std.testing.expect(!splitK(.int8, 30, 128));
+    try std.testing.expect(!splitK(.matrix, 30, 7168));
+    try std.testing.expect(!splitK(.decode, 1, 7168));
+    for ([_]usize{ 128, 256, 384, 7168 }, [_]usize{ 0, 128, 128, 3584 }) |h, cut| {
+        for (rates) |rate| {
+            const words = rate / 2;
+            var cursor: usize = 0;
+            for (0..2) |ks| {
+                const boundary = h / 256 * 128;
+                const k0 = if (ks == 0) 0 else boundary;
+                const k1 = if (ks == 0) boundary else h;
+                try std.testing.expectEqual(if (ks == 0) 0 else cut, k0);
+                try std.testing.expectEqual(if (ks == 0) cut else h, k1);
+                try std.testing.expectEqual(cursor, k0 / 16 * 2 * words);
+                cursor += (k1 - k0) / 128 * 16 * words;
+            }
+            try std.testing.expectEqual(h / 16 * 2 * words, cursor);
         }
     }
 }
