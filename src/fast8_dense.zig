@@ -98,9 +98,15 @@ pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\  const int col = int(thread_position_in_grid.x) * 8;
     \\  if (col >= K) return;
     \\  const int64_t off = int64_t(row) * K + col;
-    \\  const uint4 raw = *(const device uint4*)(x + off);
-    \\  const vec<T, 4> r0 = as_type<vec<T, 4>>(raw.xy);
-    \\  const vec<T, 4> r1 = as_type<vec<T, 4>>(raw.zw);
+    \\  vec<T, 4> r0, r1;
+    \\  if ((reinterpret_cast<size_t>(x) & 15u) == 0u) {
+    \\    const uint4 raw = *(const device uint4*)(x + off);
+    \\    r0 = as_type<vec<T, 4>>(raw.xy);
+    \\    r1 = as_type<vec<T, 4>>(raw.zw);
+    \\  } else {
+    \\    r0 = *(const device vec<T, 4>*)(x + off);
+    \\    r1 = *(const device vec<T, 4>*)(x + off + 4);
+    \\  }
     \\  float4 v0 = float4(r0);
     \\  float4 v1 = float4(r1);
     \\  if (col < 8192) {
@@ -136,7 +142,12 @@ pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\  s1 *= 0.08838834764831845f;
     \\  const vec<T, 4> o0 = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
     \\  const vec<T, 4> o1 = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
-    \\  *(device uint4*)(y + off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    \\  if ((reinterpret_cast<size_t>(y) & 15u) == 0u) {
+    \\    *(device uint4*)(y + off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    \\  } else {
+    \\    *(device vec<T, 4>*)(y + off) = o0;
+    \\    *(device vec<T, 4>*)(y + off + 4) = o1;
+    \\  }
     \\} else {
     \\  const int col = int(thread_position_in_grid.x) * 4;
     \\  if (col >= K) return;
