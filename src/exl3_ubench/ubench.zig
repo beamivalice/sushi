@@ -2034,6 +2034,13 @@ fn sampleWoPair(smp: WoPairSample, arm: usize) anyerror!f64 {
     return (@as(f64, @floatFromInt(ns)) - @as(f64, @floatFromInt(floor))) / @as(f64, @floatFromInt(smp.steps));
 }
 
+fn trunkShape(comptime name: []const u8) TrunkShape {
+    inline for (TRUNK_SHAPES) |s| {
+        if (std.mem.eql(u8, s.name, name)) return s;
+    }
+    @compileError("missing TRUNK_SHAPES entry: " ++ name);
+}
+
 fn runWoPair(run: *report.Run) anyerror!void {
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
@@ -2048,8 +2055,8 @@ fn runWoPair(run: *report.Run) anyerror!void {
         _ = mlx.mlx_array_free(x);
     };
     const copies = 24;
-    const wa = try stqBanks(a, s, rnd, TRUNK_SHAPES[3], copies, &owned);
-    const wb = try stqBanks(a, s, rnd, TRUNK_SHAPES[4], copies, &owned);
+    const wa = try stqBanks(a, s, rnd, trunkShape("wo_a"), copies, &owned);
+    const wb = try stqBanks(a, s, rnd, trunkShape("wo_b"), copies, &owned);
     for (run.axis("rows")) |rows_text| {
         const rows = try std.fmt.parseInt(usize, rows_text, 10);
         const xs = try a.alloc(u16, 8 * rows * 4096);
