@@ -17,8 +17,6 @@ const metal = metal_ctx.metal;
 const m5_ops = @import("tune_m5_ops.zig");
 
 pub const Bound = common.Bound;
-pub const GpuBuf = common.GpuBuf;
-pub const CmdStream = common.CmdStream;
 
 pub const TileMapEntry = extern struct {
     slot: u32,
@@ -50,8 +48,26 @@ pub const Pair1Spec = struct {
         };
     }
 
-    pub fn wordsPerExpert(self: Pair1Spec) usize {
+    fn wordsPerExpert(self: Pair1Spec) usize {
         return (@as(usize, self.k) / 16) * (@as(usize, self.n) / 16) * self.rate;
+    }
+
+    fn params(self: Pair1Spec, m: usize, num_tiles: usize, nt: bool, add: bool) Pair1Params {
+        return .{
+            .m = @intCast(m),
+            .k = if (nt) self.n else self.k,
+            .n = if (nt) self.k else self.n,
+            .it = self.k / 16,
+            .ot = self.n / 16,
+            .n_hw = self.rate,
+            .mult = self.mult,
+            .rot = self.rot,
+            .mask0 = self.mask0,
+            .mask1 = self.mask1,
+            .scale = self.scale,
+            .num_tiles = @intCast(num_tiles),
+            .add = @intFromBool(add),
+        };
     }
 };
 
@@ -135,7 +151,7 @@ fn divCeil(a: usize, b: usize) usize {
 }
 
 /// Returns true when the Metal device supports Apple10 NAX + Metal 4.
-pub fn hasNax(ctx: *metal_ctx.Ctx) bool {
+fn hasNax(ctx: *metal_ctx.Ctx) bool {
     return ctx.dev.supportsNax();
 }
 
@@ -147,12 +163,23 @@ pub fn ensureCompiled(ctx: *metal_ctx.Ctx) (metal.Error || error{OutOfMemory})!v
     try ctx.compileEntriesVersion(prefix, msl_source, &entries, false, true);
 }
 
-fn getPipe(ctx: *metal_ctx.Ctx, comptime name: [:0]const u8) !metal.Pipeline {
+fn dispatch128(
+    ctx: *metal_ctx.Ctx,
+    pass: metal.Pass,
+    comptime name: [:0]const u8,
+    bufs: []const Bound,
+    params: anytype,
+    grid: metal.Size,
+) !void {
     const key = prefix ++ ":" ++ name;
-    return ctx.getCached(key) orelse blk: {
+    const pipe = ctx.getCached(key) orelse blk: {
         try ensureCompiled(ctx);
         break :blk ctx.getCached(key) orelse return error.MetalCompile;
     };
+    pass.pipeline(pipe);
+    for (bufs, 0..) |b, i| pass.buffer(b.buffer, b.offset, i);
+    pass.constant(params, bufs.len);
+    pass.dispatchGroups(grid, .{ .x = 128 });
 }
 
 /// Chooses the ragged M-tile height (`32` or `64`) given the maximum rows per expert.
@@ -160,20 +187,15 @@ pub fn chooseRaggedBm(max_rows: usize) u32 {
     return if (max_rows <= 32) 32 else 64;
 }
 
-/// Computes the exact number of compact `TileMapEntry` items for `seg_starts` at tile height `bm`.
-pub fn raggedTileMapLen(seg_starts: []const u32, bm: u32) usize {
-    if (seg_starts.len < 2) return 0;
+/// Allocates and builds the compact ragged tile map for `seg_starts` at tile height `bm`.
+pub fn buildRaggedTileMap(allocator: std.mem.Allocator, seg_starts: []const u32, bm: u32) ![]TileMapEntry {
+    if (seg_starts.len < 2) return allocator.alloc(TileMapEntry, 0);
     var total: usize = 0;
     for (0..seg_starts.len - 1) |slot| {
         const cnt = seg_starts[slot + 1] - seg_starts[slot];
         if (cnt > 0) total += (cnt + bm - 1) / bm;
     }
-    return total;
-}
-
-/// Fills `out` with compact `{ slot, row_off }` entries covering only non-empty experts and rows.
-pub fn fillRaggedTileMap(seg_starts: []const u32, bm: u32, out: []TileMapEntry) usize {
-    if (seg_starts.len < 2) return 0;
+    const out = try allocator.alloc(TileMapEntry, total);
     var idx: usize = 0;
     for (0..seg_starts.len - 1) |slot| {
         const cnt = seg_starts[slot + 1] - seg_starts[slot];
@@ -183,39 +205,17 @@ pub fn fillRaggedTileMap(seg_starts: []const u32, bm: u32, out: []TileMapEntry) 
             idx += 1;
         }
     }
-    return idx;
-}
-
-/// Allocates and builds the compact ragged tile map for `seg_starts` at tile height `bm`.
-pub fn buildRaggedTileMap(allocator: std.mem.Allocator, seg_starts: []const u32, bm: u32) ![]TileMapEntry {
-    const n = raggedTileMapLen(seg_starts, bm);
-    const out = try allocator.alloc(TileMapEntry, n);
-    _ = fillRaggedTileMap(seg_starts, bm, out);
     return out;
 }
 
-pub const Pair1FwdScratch = struct {
-    a_bf16_bytes: usize,
-    b_f32_bytes: usize,
-};
-
-pub fn pair1FwdScratchBytes(m: usize, k: usize, n: usize) Pair1FwdScratch {
-    return .{
-        .a_bf16_bytes = @max(m * k * 2, 16),
-        .b_f32_bytes = @max(m * n * 4, 16),
-    };
+const Pair1FwdScratch = struct { a_bf16_bytes: usize, b_f32_bytes: usize };
+fn pair1FwdScratchBytes(m: usize, k: usize, n: usize) Pair1FwdScratch {
+    return .{ .a_bf16_bytes = @max(m * k * 2, 16), .b_f32_bytes = @max(m * n * 4, 16) };
 }
 
-pub const Pair1BwdScratch = struct {
-    db_bf16_bytes: usize,
-    da_f32_bytes: usize,
-};
-
-pub fn pair1BwdScratchBytes(m: usize, k: usize, n: usize) Pair1BwdScratch {
-    return .{
-        .db_bf16_bytes = @max(m * n * 2, 16),
-        .da_f32_bytes = @max(m * k * 4, 16),
-    };
+const Pair1BwdScratch = struct { db_bf16_bytes: usize, da_f32_bytes: usize };
+fn pair1BwdScratchBytes(m: usize, k: usize, n: usize) Pair1BwdScratch {
+    return .{ .db_bf16_bytes = @max(m * n * 2, 16), .da_f32_bytes = @max(m * k * 4, 16) };
 }
 
 pub fn fast6FwdScratchBytes(m: usize, k: usize) usize {
@@ -237,31 +237,17 @@ pub fn fast6BwdXScratchBytes(m: usize, k: usize, n: usize) Fast6BwdXScratch {
 // ── Auxiliary H128 / Scale / Reduce Encoders (Command-Buffer-Appending) ──
 
 /// Encodes `y_bf16 = bfloat(H128(x_f32 * signs))` (`signs == null` uses FAST6 SplitMix64 signs).
-pub fn encodeH128PreBf16(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    x_f32: Bound,
-    signs_f16: ?Bound,
-    y_bf16: Bound,
-    m: usize,
-    d: usize,
-) !void {
+pub fn encodeH128PreBf16(ctx: *metal_ctx.Ctx, pass: metal.Pass, x_f32: Bound, signs_f16: ?Bound, y_bf16: Bound, m: usize, d: usize) !void {
     if (m == 0 or d == 0) return;
     if (d % 128 != 0) return error.InvalidShape;
-    const pipe = try getPipe(ctx, "m5_nax_h128_pre_bf16");
-    const p = AuxParams{
-        .m = @intCast(m),
-        .d = @intCast(d),
-        .use_sm64 = @intFromBool(signs_f16 == null),
-    };
-    const s = signs_f16 orelse x_f32;
-    const total_blks = m * (d / 128);
-    pass.pipeline(pipe);
-    pass.buffer(x_f32.buffer, x_f32.offset, 0);
-    pass.buffer(s.buffer, s.offset, 1);
-    pass.buffer(y_bf16.buffer, y_bf16.offset, 2);
-    pass.constant(p, 3);
-    pass.dispatchGroups(.{ .x = divCeil(total_blks, 4) }, .{ .x = 128 });
+    try dispatch128(
+        ctx,
+        pass,
+        "m5_nax_h128_pre_bf16",
+        &.{ x_f32, signs_f16 orelse x_f32, y_bf16 },
+        AuxParams{ .m = @intCast(m), .d = @intCast(d), .use_sm64 = @intFromBool(signs_f16 == null) },
+        .{ .x = divCeil(m * (d / 128), 4) },
+    );
 }
 
 /// Encodes `raw = H128(x_f32); y (+)= bf(raw * signs, round_bf)` (`signs == null` uses SplitMix64).
@@ -279,87 +265,52 @@ pub fn encodeH128PostF32(
 ) !void {
     if (m == 0 or d == 0) return;
     if (d % 128 != 0) return error.InvalidShape;
-    const pipe = try getPipe(ctx, "m5_nax_h128_post_f32");
-    const p = AuxParams{
-        .m = @intCast(m),
-        .d = @intCast(d),
-        .use_sm64 = @intFromBool(signs_f16 == null),
-        .round_bf = @intFromBool(round_bf),
-        .save_raw = @intFromBool(raw_out != null),
-        .add = @intFromBool(add),
-    };
-    const s = signs_f16 orelse x_f32;
-    const r = raw_out orelse y_f32;
-    const total_blks = m * (d / 128);
-    pass.pipeline(pipe);
-    pass.buffer(x_f32.buffer, x_f32.offset, 0);
-    pass.buffer(s.buffer, s.offset, 1);
-    pass.buffer(y_f32.buffer, y_f32.offset, 2);
-    pass.buffer(r.buffer, r.offset, 3);
-    pass.constant(p, 4);
-    pass.dispatchGroups(.{ .x = divCeil(total_blks, 4) }, .{ .x = 128 });
+    try dispatch128(
+        ctx,
+        pass,
+        "m5_nax_h128_post_f32",
+        &.{ x_f32, signs_f16 orelse x_f32, y_f32, raw_out orelse y_f32 },
+        AuxParams{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .use_sm64 = @intFromBool(signs_f16 == null),
+            .round_bf = @intFromBool(round_bf),
+            .save_raw = @intFromBool(raw_out != null),
+            .add = @intFromBool(add),
+        },
+        .{ .x = divCeil(m * (d / 128), 4) },
+    );
 }
 
 /// Encodes `y_bf16[r, c] = bfloat(x_f32[r, c] * scales[c])` (`scales == null` casts directly).
-pub fn encodeScaleBf16(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    x_f32: Bound,
-    scales_f32: ?Bound,
-    y_bf16: Bound,
-    m: usize,
-    n: usize,
-) !void {
+fn encodeScaleBf16(ctx: *metal_ctx.Ctx, pass: metal.Pass, x_f32: Bound, scales_f32: ?Bound, y_bf16: Bound, m: usize, n: usize) !void {
     if (m == 0 or n == 0) return;
-    const pipe = try getPipe(ctx, "m5_nax_scale_bf16");
-    const p = AuxParams{
-        .m = @intCast(m),
-        .d = @intCast(n),
-        .use_scales = @intFromBool(scales_f32 != null),
-    };
-    const s = scales_f32 orelse x_f32;
-    pass.pipeline(pipe);
-    pass.buffer(x_f32.buffer, x_f32.offset, 0);
-    pass.buffer(s.buffer, s.offset, 1);
-    pass.buffer(y_bf16.buffer, y_bf16.offset, 2);
-    pass.constant(p, 3);
-    pass.dispatchGroups(.{ .x = divCeil(m * n, 128) }, .{ .x = 128 });
+    try dispatch128(
+        ctx,
+        pass,
+        "m5_nax_scale_bf16",
+        &.{ x_f32, scales_f32 orelse x_f32, y_bf16 },
+        AuxParams{ .m = @intCast(m), .d = @intCast(n), .use_scales = @intFromBool(scales_f32 != null) },
+        .{ .x = divCeil(m * n, 128) },
+    );
 }
 
 /// Encodes GPU-reduced dot product along M: `out[c] (+)= sum_{r=0..m-1} a[r, c] * b[r, c]`.
-pub fn encodeReduceScales(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    a_f32: Bound,
-    b_f32: Bound,
-    out_f32: Bound,
-    m: usize,
-    d: usize,
-    add: bool,
-) !void {
+fn encodeReduceScales(ctx: *metal_ctx.Ctx, pass: metal.Pass, a_f32: Bound, b_f32: Bound, out_f32: Bound, m: usize, d: usize, add: bool) !void {
     if (m == 0 or d == 0) return;
-    const pipe = try getPipe(ctx, "m5_nax_reduce_scales");
-    const p = AuxParams{
-        .m = @intCast(m),
-        .d = @intCast(d),
-        .add = @intFromBool(add),
-    };
-    pass.pipeline(pipe);
-    pass.buffer(a_f32.buffer, a_f32.offset, 0);
-    pass.buffer(b_f32.buffer, b_f32.offset, 1);
-    pass.buffer(out_f32.buffer, out_f32.offset, 2);
-    pass.constant(p, 3);
-    pass.dispatchGroups(.{ .x = divCeil(d, 32) }, .{ .x = 128 });
+    try dispatch128(
+        ctx,
+        pass,
+        "m5_nax_reduce_scales",
+        &.{ a_f32, b_f32, out_f32 },
+        AuxParams{ .m = @intCast(m), .d = @intCast(d), .add = @intFromBool(add) },
+        .{ .x = divCeil(d, 32) },
+    );
 }
 
 fn encodeZeroF32(ctx: *metal_ctx.Ctx, pass: metal.Pass, buf: Bound, len: usize) !void {
     if (len == 0) return;
-    const pipe = try getPipe(ctx, "m5_nax_zero_f32");
-    const n: u32 = @intCast(len);
-    pass.pipeline(pipe);
-    pass.buffer(buf.buffer, buf.offset, 0);
-    pass.constant(n, 1);
-    pass.dispatchGroups(.{ .x = divCeil(len, 128) }, .{ .x = 128 });
+    try dispatch128(ctx, pass, "m5_nax_zero_f32", &.{buf}, @as(u32, @intCast(len)), .{ .x = divCeil(len, 128) });
 }
 
 // ── PAIR1 Fused On-The-Fly NAX API ──
@@ -367,45 +318,13 @@ fn encodeZeroF32(ctx: *metal_ctx.Ctx, pass: metal.Pass, buf: Bound, len: usize) 
 /// Inner PAIR1 NAX GEMM (zero DRAM weight unpack):
 /// - `nt == false`: `y[m, n] (+)= a_bf16[m, k] @ W_inner[k, n]`
 /// - `nt == true`:  `y[m, k] (+)= a_bf16[m, n] @ W_inner[k, n]^T`
-pub fn pair1Gemm(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    spec: Pair1Spec,
-    m: usize,
-    a_bf16: Bound,
-    trellis_pm: Bound,
-    y_f32: Bound,
-    nt: bool,
-    add: bool,
-) !void {
+fn pair1Gemm(ctx: *metal_ctx.Ctx, pass: metal.Pass, spec: Pair1Spec, m: usize, a_bf16: Bound, trellis_pm: Bound, y_f32: Bound, nt: bool, add: bool) !void {
     if (m == 0) return;
-    const k_red: usize = if (nt) spec.n else spec.k;
     const n_out: usize = if (nt) spec.k else spec.n;
-    const pipe = if (nt) try getPipe(ctx, "m5_nax_pair1_gemm_bwd") else try getPipe(ctx, "m5_nax_pair1_gemm_fwd");
-    const p = Pair1Params{
-        .m = @intCast(m),
-        .k = @intCast(k_red),
-        .n = @intCast(n_out),
-        .it = spec.k / 16,
-        .ot = spec.n / 16,
-        .n_hw = spec.rate,
-        .mult = spec.mult,
-        .rot = spec.rot,
-        .mask0 = spec.mask0,
-        .mask1 = spec.mask1,
-        .scale = spec.scale,
-        .add = @intFromBool(add),
-    };
-    pass.pipeline(pipe);
-    pass.buffer(a_bf16.buffer, a_bf16.offset, 0);
-    pass.buffer(trellis_pm.buffer, trellis_pm.offset, 1);
-    pass.buffer(y_f32.buffer, y_f32.offset, 2);
-    pass.constant(p, 3);
-    pass.dispatchGroups(.{
-        .x = divCeil(n_out, 64),
-        .y = divCeil(m, 64),
-        .z = 1,
-    }, .{ .x = 128 });
+    const p = spec.params(m, 0, nt, add);
+    const bufs = [_]Bound{ a_bf16, trellis_pm, y_f32 };
+    const grid = metal.Size{ .x = divCeil(n_out, 64), .y = divCeil(m, 64), .z = 1 };
+    if (nt) try dispatch128(ctx, pass, "m5_nax_pair1_gemm_bwd", &bufs, p, grid) else try dispatch128(ctx, pass, "m5_nax_pair1_gemm_fwd", &bufs, p, grid);
 }
 
 /// Ragged multi-expert PAIR1 NAX GEMM over ALL active experts in one launch (zero DRAM weight unpack).
@@ -426,44 +345,20 @@ pub fn pair1RaggedGemm(
 ) !void {
     if (num_m_tiles == 0) return;
     if (bm != 32 and bm != 64) return error.InvalidShape;
-    const k_red: usize = if (nt) spec.n else spec.k;
     const n_out: usize = if (nt) spec.k else spec.n;
-    const pipe = if (bm == 32)
-        (if (nt) try getPipe(ctx, "m5_nax_pair1_ragged_32_bwd") else try getPipe(ctx, "m5_nax_pair1_ragged_32_fwd"))
-    else
-        (if (nt) try getPipe(ctx, "m5_nax_pair1_ragged_64_bwd") else try getPipe(ctx, "m5_nax_pair1_ragged_64_fwd"));
-    const p = Pair1Params{
-        .k = @intCast(k_red),
-        .n = @intCast(n_out),
-        .it = spec.k / 16,
-        .ot = spec.n / 16,
-        .n_hw = spec.rate,
-        .mult = spec.mult,
-        .rot = spec.rot,
-        .mask0 = spec.mask0,
-        .mask1 = spec.mask1,
-        .scale = spec.scale,
-        .num_tiles = @intCast(num_m_tiles),
-        .add = @intFromBool(add),
-    };
-    pass.pipeline(pipe);
-    pass.buffer(a_bf16.buffer, a_bf16.offset, 0);
-    pass.buffer(trellis_pm.buffer, trellis_pm.offset, 1);
-    pass.buffer(expert_ids.buffer, expert_ids.offset, 2);
-    pass.buffer(seg_starts.buffer, seg_starts.offset, 3);
-    pass.buffer(tile_map.buffer, tile_map.offset, 4);
-    pass.buffer(y_f32.buffer, y_f32.offset, 5);
-    pass.constant(p, 6);
-    pass.dispatchGroups(.{
-        .x = divCeil(n_out, 64),
-        .y = num_m_tiles,
-        .z = 1,
-    }, .{ .x = 128 });
+    const p = spec.params(0, num_m_tiles, nt, add);
+    const bufs = [_]Bound{ a_bf16, trellis_pm, expert_ids, seg_starts, tile_map, y_f32 };
+    const grid = metal.Size{ .x = divCeil(n_out, 64), .y = num_m_tiles, .z = 1 };
+    if (bm == 32) {
+        if (nt) try dispatch128(ctx, pass, "m5_nax_pair1_ragged_32_bwd", &bufs, p, grid) else try dispatch128(ctx, pass, "m5_nax_pair1_ragged_32_fwd", &bufs, p, grid);
+    } else {
+        if (nt) try dispatch128(ctx, pass, "m5_nax_pair1_ragged_64_bwd", &bufs, p, grid) else try dispatch128(ctx, pass, "m5_nax_pair1_ragged_64_fwd", &bufs, p, grid);
+    }
 }
 
 /// Full PAIR1 forward: `Y = bf?(H128(H128(X * suh) @ W_inner) * svh)`.
 /// Optionally writes `raw_out = H128(H128(X * suh) @ W_inner)` for `pair1BwdScales`.
-pub fn pair1Fwd(
+fn pair1Fwd(
     ctx: *metal_ctx.Ctx,
     pass: metal.Pass,
     spec: Pair1Spec,
@@ -488,7 +383,7 @@ pub fn pair1Fwd(
 
 /// Full PAIR1 backward `dX`: `dX (+)= H128(H128(dY * svh) @ W_inner^T) * suh`.
 /// Optionally writes `raw_in = H128(H128(dY * svh) @ W_inner^T)` for `pair1BwdScales`.
-pub fn pair1BwdX(
+fn pair1BwdX(
     ctx: *metal_ctx.Ctx,
     pass: metal.Pass,
     spec: Pair1Spec,
@@ -528,70 +423,28 @@ pub fn pair1BwdScales(
     add: bool,
 ) !void {
     if (m == 0) return;
-    if (d_suh) |du| {
-        const xb = x orelse return error.InvalidShape;
-        const ri = raw_in orelse return error.InvalidShape;
-        try encodeReduceScales(ctx, pass, xb, ri, du, m, spec.k, add);
-    }
-    if (d_svh) |dv| {
-        const dyb = dy orelse return error.InvalidShape;
-        const ro = raw_out orelse return error.InvalidShape;
-        try encodeReduceScales(ctx, pass, dyb, ro, dv, m, spec.n, add);
-    }
+    if (d_suh) |du| try encodeReduceScales(ctx, pass, x orelse return error.InvalidShape, raw_in orelse return error.InvalidShape, du, m, spec.k, add);
+    if (d_svh) |dv| try encodeReduceScales(ctx, pass, dy orelse return error.InvalidShape, raw_out orelse return error.InvalidShape, dv, m, spec.n, add);
 }
 
 // ── FAST6-G1 Fused On-The-Fly NAX API ──
 
 /// Inner FAST6-G1 NAX forward GEMM (zero DRAM weight unpack):
 /// `y[m, n] (+)= (x_rot_bf16[m, k] @ Q[n, k]^T) * (scales[n] or 1)`.
-pub fn fast6GemmFwd(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    spec: Fast6Spec,
-    m: usize,
-    x_rot_bf16: Bound,
-    words: Bound,
-    scales: ?Bound,
-    y: Bound,
-    add: bool,
-) !void {
+fn fast6GemmFwd(ctx: *metal_ctx.Ctx, pass: metal.Pass, spec: Fast6Spec, m: usize, x_rot_bf16: Bound, words: Bound, scales: ?Bound, y: Bound, add: bool) !void {
     if (m == 0) return;
-    const pipe = try getPipe(ctx, "m5_nax_fast6_fwd");
-    const p = Fast6Params{
-        .m = @intCast(m),
-        .k = spec.k,
-        .n = spec.n,
-        .k_words = spec.k_words,
-        .use_scales = @intFromBool(scales != null),
-        .add = @intFromBool(add),
-    };
-    const sc = scales orelse y;
-    pass.pipeline(pipe);
-    pass.buffer(x_rot_bf16.buffer, x_rot_bf16.offset, 0);
-    pass.buffer(words.buffer, words.offset, 1);
-    pass.buffer(sc.buffer, sc.offset, 2);
-    pass.buffer(y.buffer, y.offset, 3);
-    pass.constant(p, 4);
-    pass.dispatchGroups(.{
-        .x = divCeil(spec.n, 64),
-        .y = divCeil(m, 64),
-        .z = 1,
-    }, .{ .x = 128 });
+    try dispatch128(
+        ctx,
+        pass,
+        "m5_nax_fast6_fwd",
+        &.{ x_rot_bf16, words, scales orelse y, y },
+        Fast6Params{ .m = @intCast(m), .k = spec.k, .n = spec.n, .k_words = spec.k_words, .use_scales = @intFromBool(scales != null), .add = @intFromBool(add) },
+        .{ .x = divCeil(spec.n, 64), .y = divCeil(m, 64), .z = 1 },
+    );
 }
 
 /// Full FAST6-G1 forward: `Y (+)= (H128(X * sm64) @ Q^T) * (scales or 1)`.
-pub fn fast6Fwd(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    spec: Fast6Spec,
-    m: usize,
-    x: Bound,
-    words: Bound,
-    scales: ?Bound,
-    y: Bound,
-    scratch_x: Bound,
-    add: bool,
-) !void {
+pub fn fast6Fwd(ctx: *metal_ctx.Ctx, pass: metal.Pass, spec: Fast6Spec, m: usize, x: Bound, words: Bound, scales: ?Bound, y: Bound, scratch_x: Bound, add: bool) !void {
     if (m == 0) return;
     try encodeH128PreBf16(ctx, pass, x, null, scratch_x, m, spec.k);
     pass.memoryBarrier();
@@ -600,51 +453,20 @@ pub fn fast6Fwd(
 
 /// Inner FAST6-G1 NAX backward `dX_rot` GEMM (zero DRAM weight unpack):
 /// `dx_rot[m, k] (+)= dy_scaled_bf16[m, n] @ Q[n, k]`.
-pub fn fast6GemmBwdX(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    spec: Fast6Spec,
-    m: usize,
-    dy_scaled_bf16: Bound,
-    words: Bound,
-    dx_rot: Bound,
-    add: bool,
-) !void {
+fn fast6GemmBwdX(ctx: *metal_ctx.Ctx, pass: metal.Pass, spec: Fast6Spec, m: usize, dy_scaled_bf16: Bound, words: Bound, dx_rot: Bound, add: bool) !void {
     if (m == 0) return;
-    const pipe = try getPipe(ctx, "m5_nax_fast6_bwd_dx");
-    const p = Fast6Params{
-        .m = @intCast(m),
-        .k = spec.k,
-        .n = spec.n,
-        .k_words = spec.k_words,
-        .add = @intFromBool(add),
-    };
-    pass.pipeline(pipe);
-    pass.buffer(dy_scaled_bf16.buffer, dy_scaled_bf16.offset, 0);
-    pass.buffer(words.buffer, words.offset, 1);
-    pass.buffer(dx_rot.buffer, dx_rot.offset, 2);
-    pass.constant(p, 3);
-    pass.dispatchGroups(.{
-        .x = divCeil(spec.k, 64),
-        .y = divCeil(m, 64),
-        .z = 1,
-    }, .{ .x = 128 });
+    try dispatch128(
+        ctx,
+        pass,
+        "m5_nax_fast6_bwd_dx",
+        &.{ dy_scaled_bf16, words, dx_rot },
+        Fast6Params{ .m = @intCast(m), .k = spec.k, .n = spec.n, .k_words = spec.k_words, .add = @intFromBool(add) },
+        .{ .x = divCeil(spec.k, 64), .y = divCeil(m, 64), .z = 1 },
+    );
 }
 
 /// Full FAST6-G1 backward `dX`: `dX (+)= H128((dY * scales) @ Q) * sm64`.
-pub fn fast6BwdX(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    spec: Fast6Spec,
-    m: usize,
-    dy: Bound,
-    words: Bound,
-    scales: ?Bound,
-    dx: Bound,
-    scratch_dy: Bound,
-    scratch_dx: Bound,
-    add: bool,
-) !void {
+pub fn fast6BwdX(ctx: *metal_ctx.Ctx, pass: metal.Pass, spec: Fast6Spec, m: usize, dy: Bound, words: Bound, scales: ?Bound, dx: Bound, scratch_dy: Bound, scratch_dx: Bound, add: bool) !void {
     if (m == 0) return;
     try encodeScaleBf16(ctx, pass, dy, scales, scratch_dy, m, spec.n);
     pass.memoryBarrier();
@@ -655,41 +477,19 @@ pub fn fast6BwdX(
 
 /// Fused FAST6-G1 backward `dScales` (zero `[M, N]` intermediate DRAM buffer, GPU-reduced):
 /// `d_scales[n] (+)= sum_m dY[m, n] * (H128(X * sm64) @ Q^T)[m, n]`.
-pub fn fast6BwdScales(
-    ctx: *metal_ctx.Ctx,
-    pass: metal.Pass,
-    spec: Fast6Spec,
-    m: usize,
-    x: Bound,
-    dy: Bound,
-    words: Bound,
-    d_scales: Bound,
-    scratch_x: Bound,
-    add: bool,
-) !void {
+pub fn fast6BwdScales(ctx: *metal_ctx.Ctx, pass: metal.Pass, spec: Fast6Spec, m: usize, x: Bound, dy: Bound, words: Bound, d_scales: Bound, scratch_x: Bound, add: bool) !void {
     if (m == 0) return;
     if (!add) try encodeZeroF32(ctx, pass, d_scales, spec.n);
     try encodeH128PreBf16(ctx, pass, x, null, scratch_x, m, spec.k);
     pass.memoryBarrier();
-    const pipe = try getPipe(ctx, "m5_nax_fast6_bwd_scales");
-    const p = Fast6Params{
-        .m = @intCast(m),
-        .k = spec.k,
-        .n = spec.n,
-        .k_words = spec.k_words,
-        .add = @intFromBool(add),
-    };
-    pass.pipeline(pipe);
-    pass.buffer(scratch_x.buffer, scratch_x.offset, 0);
-    pass.buffer(words.buffer, words.offset, 1);
-    pass.buffer(dy.buffer, dy.offset, 2);
-    pass.buffer(d_scales.buffer, d_scales.offset, 3);
-    pass.constant(p, 4);
-    pass.dispatchGroups(.{
-        .x = divCeil(spec.n, 64),
-        .y = divCeil(m, 64),
-        .z = 1,
-    }, .{ .x = 128 });
+    try dispatch128(
+        ctx,
+        pass,
+        "m5_nax_fast6_bwd_scales",
+        &.{ scratch_x, words, dy, d_scales },
+        Fast6Params{ .m = @intCast(m), .k = spec.k, .n = spec.n, .k_words = spec.k_words, .add = @intFromBool(add) },
+        .{ .x = divCeil(spec.n, 64), .y = divCeil(m, 64), .z = 1 },
+    );
 }
 
 // ── Comptime FAST6-G1 Table Generation (Exact Match to fast6_g1_tables.zig) ──
@@ -719,7 +519,7 @@ fn buildFast6BookMsl() []const u8 {
 const msl_fast6_book_decl: []const u8 =
     "constant bfloat FAST6_G1_BOOK_BF16[2048] = {" ++ buildFast6BookMsl() ++ "};\n";
 
-pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
+const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\#include <metal_tensor>
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
     \\using namespace mpp::tensor_ops;
@@ -801,61 +601,31 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\
     \\template<typename D>
     \\__attribute__((always_inline)) static inline void nax_store_16x32(
-    \\    const thread D& acc,
-    \\    device float* y,
-    \\    ulong y_stride,
-    \\    uint r0,
-    \\    uint c0,
-    \\    uint m_lim,
-    \\    uint n_lim,
-    \\    uint2 org,
-    \\    bool add,
-    \\    device const float* scales,
-    \\    bool use_scales)
+    \\    const thread D& acc, device float* y, ulong y_stride, uint r0, uint c0,
+    \\    uint m_lim, uint n_lim, uint2 org, bool add, device const float* scales, bool use_scales)
     \\{
-    \\    const uint ry0 = r0 + org.y;
-    \\    const uint ry1 = ry0 + 8u;
-    \\    const bool v0 = ry0 < m_lim;
-    \\    const bool v1 = ry1 < m_lim;
     \\    M5_UNROLL for (uint ct = 0u; ct < 2u; ++ct) {
     \\        const uint col = c0 + ct * 16u + org.x;
-    \\        if (col + 4u <= n_lim) {
-    \\            const float4 sc = use_scales ? *(const device float4*)(scales + col) : float4(1.0f);
-    \\            if (v0) {
-    \\                device float* dst = y + ulong(ry0) * y_stride + col;
-    \\                float4 fv = float4(acc[ct * 8u], acc[ct * 8u + 1u], acc[ct * 8u + 2u], acc[ct * 8u + 3u]) * sc;
+    \\        if (col >= n_lim) continue;
+    \\        const bool full4 = (col + 4u <= n_lim);
+    \\        const float4 sc = (full4 && use_scales) ? *(const device float4*)(scales + col) : float4(1.0f);
+    \\        const uint tail = full4 ? 4u : (n_lim - col);
+    \\        M5_UNROLL for (uint rs = 0u; rs < 2u; ++rs) {
+    \\            const uint ry = r0 + org.y + rs * 8u;
+    \\            if (ry >= m_lim) continue;
+    \\            device float* dst = y + ulong(ry) * y_stride + col;
+    \\            const uint ao = ct * 8u + rs * 4u;
+    \\            if (full4) {
+    \\                float4 fv = float4(acc[ao], acc[ao + 1u], acc[ao + 2u], acc[ao + 3u]) * sc;
     \\                if ((y_stride & 3ul) == 0ul && ((reinterpret_cast<ulong>(dst) & 15ul) == 0ul)) {
     \\                    if (add) *(device float4*)dst += fv; else *(device float4*)dst = fv;
     \\                } else {
     \\                    if (add) { dst[0] += fv.x; dst[1] += fv.y; dst[2] += fv.z; dst[3] += fv.w; }
     \\                    else     { dst[0]  = fv.x; dst[1]  = fv.y; dst[2]  = fv.z; dst[3]  = fv.w; }
     \\                }
-    \\            }
-    \\            if (v1) {
-    \\                device float* dst = y + ulong(ry1) * y_stride + col;
-    \\                float4 fv = float4(acc[ct * 8u + 4u], acc[ct * 8u + 5u], acc[ct * 8u + 6u], acc[ct * 8u + 7u]) * sc;
-    \\                if ((y_stride & 3ul) == 0ul && ((reinterpret_cast<ulong>(dst) & 15ul) == 0ul)) {
-    \\                    if (add) *(device float4*)dst += fv; else *(device float4*)dst = fv;
-    \\                } else {
-    \\                    if (add) { dst[0] += fv.x; dst[1] += fv.y; dst[2] += fv.z; dst[3] += fv.w; }
-    \\                    else     { dst[0]  = fv.x; dst[1]  = fv.y; dst[2]  = fv.z; dst[3]  = fv.w; }
-    \\                }
-    \\            }
-    \\        } else if (col < n_lim) {
-    \\            const uint tail = n_lim - col;
-    \\            if (v0) {
-    \\                device float* dst = y + ulong(ry0) * y_stride + col;
+    \\            } else {
     \\                for (uint j = 0u; j < tail; ++j) {
-    \\                    const float sc = use_scales ? scales[col + j] : 1.0f;
-    \\                    const float v = acc[ct * 8u + j] * sc;
-    \\                    dst[j] = add ? (dst[j] + v) : v;
-    \\                }
-    \\            }
-    \\            if (v1) {
-    \\                device float* dst = y + ulong(ry1) * y_stride + col;
-    \\                for (uint j = 0u; j < tail; ++j) {
-    \\                    const float sc = use_scales ? scales[col + j] : 1.0f;
-    \\                    const float v = acc[ct * 8u + 4u + j] * sc;
+    \\                    const float v = acc[ao + j] * (use_scales ? scales[col + j] : 1.0f);
     \\                    dst[j] = add ? (dst[j] + v) : v;
     \\                }
     \\            }
@@ -863,66 +633,69 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\    }
     \\}
     \\
+    \\template<uint BM, typename Op, typename L, typename R, typename Acc>
+    \\__attribute__((always_inline)) static inline void nax_mma_k16(
+    \\    thread Op& op, thread L& left, thread R& right, thread Acc& acc0, thread Acc& acc1,
+    \\    const threadgroup bfloat* bcur, uint b_r0, uint col_s,
+    \\    const device bfloat* xp0, const device bfloat* xp1,
+    \\    const device bfloat* xp2, const device bfloat* xp3, uint k_off)
+    \\{
+    \\    const vec<bfloat, 4> r0 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r0 * 32u + col_s);
+    \\    const vec<bfloat, 4> r1 = *(const threadgroup vec<bfloat, 4>*)(bcur + (b_r0 + 8u) * 32u + col_s);
+    \\    const vec<bfloat, 4> r2 = *(const threadgroup vec<bfloat, 4>*)(bcur + (b_r0 + 16u) * 32u + col_s);
+    \\    const vec<bfloat, 4> r3 = *(const threadgroup vec<bfloat, 4>*)(bcur + (b_r0 + 24u) * 32u + col_s);
+    \\    M5_UNROLL for (uint c = 0u; c < 4u; ++c) {
+    \\        right[c] = r0[c]; right[4u + c] = r1[c];
+    \\        right[8u + c] = r2[c]; right[12u + c] = r3[c];
+    \\    }
+    \\    const vec<bfloat, 4> a0 = *(const device vec<bfloat, 4>*)(xp0 + k_off);
+    \\    const vec<bfloat, 4> a1 = *(const device vec<bfloat, 4>*)(xp1 + k_off);
+    \\    M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a0[c]; left[4u + c] = a1[c]; }
+    \\    op.run(left, right, acc0);
+    \\    if constexpr (BM == 64u) {
+    \\        const vec<bfloat, 4> a2 = *(const device vec<bfloat, 4>*)(xp2 + k_off);
+    \\        const vec<bfloat, 4> a3 = *(const device vec<bfloat, 4>*)(xp3 + k_off);
+    \\        M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a2[c]; left[4u + c] = a3[c]; }
+    \\        op.run(left, right, acc1);
+    \\    }
+    \\}
+    \\
+    \\__attribute__((always_inline)) static inline float4 m5_load_signs4(device const half* signs, uint col, uint use_sm64) {
+    \\    if (use_sm64 != 0u) return float4(sm64_sign_f32(col), sm64_sign_f32(col + 1u), sm64_sign_f32(col + 2u), sm64_sign_f32(col + 3u));
+    \\    return float4(*(const device half4*)(signs + col));
+    \\}
+    \\
     \\// ─────────────────────────────────────────────────────────────────────────────
     \\// 1. Auxiliary H128 Rotate, Scale-Cast, Reduce, Zero Kernels
     \\// ─────────────────────────────────────────────────────────────────────────────
     \\
     \\kernel void m5_nax_h128_pre_bf16(
-    \\    device const float* x [[buffer(0)]],
-    \\    device const half* signs [[buffer(1)]],
-    \\    device bfloat* y [[buffer(2)]],
-    \\    constant AuxParams& p [[buffer(3)]],
-    \\    uint tg_x [[threadgroup_position_in_grid]],
-    \\    uint sg [[simdgroup_index_in_threadgroup]],
-    \\    uint lane [[thread_index_in_simdgroup]])
+    \\    device const float* x [[buffer(0)]], device const half* signs [[buffer(1)]],
+    \\    device bfloat* y [[buffer(2)]], constant AuxParams& p [[buffer(3)]],
+    \\    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
     \\{
-    \\    const uint blks_per_row = p.d >> 7u;
-    \\    const uint blk = tg_x * 4u + sg;
+    \\    const uint blks_per_row = p.d >> 7u, blk = tg_x * 4u + sg;
     \\    if (blk >= p.m * blks_per_row) return;
-    \\    const uint row = blk / blks_per_row;
-    \\    const uint col = (blk % blks_per_row) * 128u + lane * 4u;
+    \\    const uint row = blk / blks_per_row, col = (blk % blks_per_row) * 128u + lane * 4u;
     \\    const ulong idx = ulong(row) * p.d + col;
-    \\    float4 s;
-    \\    if (p.use_sm64 != 0u) {
-    \\        s = float4(sm64_sign_f32(col), sm64_sign_f32(col + 1u), sm64_sign_f32(col + 2u), sm64_sign_f32(col + 3u));
-    \\    } else {
-    \\        s = float4(*(const device half4*)(signs + col));
-    \\    }
-    \\    float4 v = *(const device float4*)(x + idx) * s;
-    \\    v = walsh128_simd(v, lane);
+    \\    float4 v = walsh128_simd(*(const device float4*)(x + idx) * m5_load_signs4(signs, col, p.use_sm64), lane);
     \\    *(device vec<bfloat, 4>*)(y + idx) = vec<bfloat, 4>(bfloat(v.x), bfloat(v.y), bfloat(v.z), bfloat(v.w));
     \\}
     \\
     \\kernel void m5_nax_h128_post_f32(
-    \\    device const float* x [[buffer(0)]],
-    \\    device const half* signs [[buffer(1)]],
-    \\    device float* y [[buffer(2)]],
-    \\    device float* raw_out [[buffer(3)]],
-    \\    constant AuxParams& p [[buffer(4)]],
-    \\    uint tg_x [[threadgroup_position_in_grid]],
-    \\    uint sg [[simdgroup_index_in_threadgroup]],
-    \\    uint lane [[thread_index_in_simdgroup]])
+    \\    device const float* x [[buffer(0)]], device const half* signs [[buffer(1)]],
+    \\    device float* y [[buffer(2)]], device float* raw_out [[buffer(3)]], constant AuxParams& p [[buffer(4)]],
+    \\    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
     \\{
-    \\    const uint blks_per_row = p.d >> 7u;
-    \\    const uint blk = tg_x * 4u + sg;
+    \\    const uint blks_per_row = p.d >> 7u, blk = tg_x * 4u + sg;
     \\    if (blk >= p.m * blks_per_row) return;
-    \\    const uint row = blk / blks_per_row;
-    \\    const uint col = (blk % blks_per_row) * 128u + lane * 4u;
+    \\    const uint row = blk / blks_per_row, col = (blk % blks_per_row) * 128u + lane * 4u;
     \\    const ulong idx = ulong(row) * p.d + col;
     \\    float4 v = walsh128_simd(*(const device float4*)(x + idx), lane);
     \\    if (p.save_raw != 0u) *(device float4*)(raw_out + idx) = v;
-    \\    float4 s;
-    \\    if (p.use_sm64 != 0u) {
-    \\        s = float4(sm64_sign_f32(col), sm64_sign_f32(col + 1u), sm64_sign_f32(col + 2u), sm64_sign_f32(col + 3u));
-    \\    } else {
-    \\        s = float4(*(const device half4*)(signs + col));
-    \\    }
-    \\    v *= s;
-    \\    if (p.round_bf != 0u) {
-    \\        v = float4(bf(v.x, 1u), bf(v.y, 1u), bf(v.z, 1u), bf(v.w, 1u));
-    \\    }
-    \\    if (p.add != 0u) *(device float4*)(y + idx) += v;
-    \\    else *(device float4*)(y + idx) = v;
+    \\    v *= m5_load_signs4(signs, col, p.use_sm64);
+    \\    if (p.round_bf != 0u) v = float4(bf(v.x, 1u), bf(v.y, 1u), bf(v.z, 1u), bf(v.w, 1u));
+    \\    if (p.add != 0u) *(device float4*)(y + idx) += v; else *(device float4*)(y + idx) = v;
     \\}
     \\
     \\kernel void m5_nax_scale_bf16(
@@ -1074,9 +847,6 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\    const device bfloat* xp3 = (BM == 64u) ? (x_base + ulong(min(my_r0 + 16u + org.y + 8u, last_m)) * x_stride + org.x) : xp1;
     \\
     \\    const uint b_r0 = sg_n * 32u + org.y;
-    \\    const uint b_r1 = b_r0 + 8u;
-    \\    const uint b_r2 = b_r0 + 16u;
-    \\    const uint b_r3 = b_r0 + 24u;
     \\    const uint swz = (org.y & 7u) << 2u;
     \\
     \\    uint buf = 0u;
@@ -1093,52 +863,9 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\            }
     \\        }
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\
-    \\        // Step 0: tk0
-    \\        {
-    \\            const uint col_s = org.x ^ swz;
-    \\            const vec<bfloat, 4> r0 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r0 * 32u + col_s);
-    \\            const vec<bfloat, 4> r1 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r1 * 32u + col_s);
-    \\            const vec<bfloat, 4> r2 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r2 * 32u + col_s);
-    \\            const vec<bfloat, 4> r3 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r3 * 32u + col_s);
-    \\            M5_UNROLL for (uint c = 0u; c < 4u; ++c) {
-    \\                right[c] = r0[c]; right[4u + c] = r1[c];
-    \\                right[8u + c] = r2[c]; right[12u + c] = r3[c];
-    \\            }
-    \\            const uint k0 = tk0 << 4u;
-    \\            const vec<bfloat, 4> a0 = *(const device vec<bfloat, 4>*)(xp0 + k0);
-    \\            const vec<bfloat, 4> a1 = *(const device vec<bfloat, 4>*)(xp1 + k0);
-    \\            M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a0[c]; left[4u + c] = a1[c]; }
-    \\            op.run(left, right, acc0);
-    \\            if constexpr (BM == 64u) {
-    \\                const vec<bfloat, 4> a2 = *(const device vec<bfloat, 4>*)(xp2 + k0);
-    \\                const vec<bfloat, 4> a3 = *(const device vec<bfloat, 4>*)(xp3 + k0);
-    \\                M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a2[c]; left[4u + c] = a3[c]; }
-    \\                op.run(left, right, acc1);
-    \\            }
-    \\        }
-    \\        // Step 1: tk0 + 1
-    \\        if (tk0 + 1u < k_tiles) {
-    \\            const uint col_s = (16u + org.x) ^ swz;
-    \\            const vec<bfloat, 4> r0 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r0 * 32u + col_s);
-    \\            const vec<bfloat, 4> r1 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r1 * 32u + col_s);
-    \\            const vec<bfloat, 4> r2 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r2 * 32u + col_s);
-    \\            const vec<bfloat, 4> r3 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r3 * 32u + col_s);
-    \\            M5_UNROLL for (uint c = 0u; c < 4u; ++c) {
-    \\                right[c] = r0[c]; right[4u + c] = r1[c];
-    \\                right[8u + c] = r2[c]; right[12u + c] = r3[c];
-    \\            }
-    \\            const uint k1 = (tk0 + 1u) << 4u;
-    \\            const vec<bfloat, 4> a0 = *(const device vec<bfloat, 4>*)(xp0 + k1);
-    \\            const vec<bfloat, 4> a1 = *(const device vec<bfloat, 4>*)(xp1 + k1);
-    \\            M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a0[c]; left[4u + c] = a1[c]; }
-    \\            op.run(left, right, acc0);
-    \\            if constexpr (BM == 64u) {
-    \\                const vec<bfloat, 4> a2 = *(const device vec<bfloat, 4>*)(xp2 + k1);
-    \\                const vec<bfloat, 4> a3 = *(const device vec<bfloat, 4>*)(xp3 + k1);
-    \\                M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a2[c]; left[4u + c] = a3[c]; }
-    \\                op.run(left, right, acc1);
-    \\            }
+    \\        M5_UNROLL for (uint ks = 0u; ks < 2u; ++ks) {
+    \\            if (ks == 1u && tk0 + 1u >= k_tiles) break;
+    \\            nax_mma_k16<BM>(op, left, right, acc0, acc1, bcur, b_r0, (ks * 16u + org.x) ^ swz, xp0, xp1, xp2, xp3, (tk0 + ks) << 4u);
     \\        }
     \\        buf ^= 1u;
     \\    }
@@ -1206,6 +933,40 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\// 3. Fused On-The-Fly FAST6-G1 Decode + Metal 4 NAX BF16->FP32 Forward & BwdScales
     \\// ─────────────────────────────────────────────────────────────────────────────
     \\
+    \\template<uint TG_STRIDE>
+    \\__attribute__((always_inline)) static inline void fast6_decode_sub16_swz(
+    \\    threadgroup bfloat* bcur, uint w_row, uint k_base, uint w_swz,
+    \\    bool valid, const device uint* blk, uint meta_u16, uint sub16)
+    \\{
+    \\    threadgroup bfloat* row_dst = bcur + w_row * TG_STRIDE;
+    \\    if (valid) {
+    \\        const constant bfloat* row_lut = FAST6_G1_BOOK_BF16 + ((meta_u16 & 15u) << 7u);
+    \\        const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
+    \\        const uint2 h2 = ((const device uint2*)blk)[sub16];
+    \\        const uint l4 = blk[16u + sub16];
+    \\        *(threadgroup vec<bfloat, 4>*)(row_dst + ((k_base +  0u) ^ w_swz)) = fast6_g1_decode4_bf16(row_lut, ushort(h2.x & 0xFFFFu), uchar( l4         & 0xFFu),  mask16         & 15u);
+    \\        *(threadgroup vec<bfloat, 4>*)(row_dst + ((k_base +  4u) ^ w_swz)) = fast6_g1_decode4_bf16(row_lut, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
+    \\        *(threadgroup vec<bfloat, 4>*)(row_dst + ((k_base +  8u) ^ w_swz)) = fast6_g1_decode4_bf16(row_lut, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
+    \\        *(threadgroup vec<bfloat, 4>*)(row_dst + ((k_base + 12u) ^ w_swz)) = fast6_g1_decode4_bf16(row_lut, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
+    \\    } else {
+    \\        const vec<bfloat, 4> z = vec<bfloat, 4>(bfloat(0.0f));
+    \\        *(threadgroup vec<bfloat, 4>*)(row_dst + ((k_base +  0u) ^ w_swz)) = z;
+    \\        *(threadgroup vec<bfloat, 4>*)(row_dst + ((k_base +  4u) ^ w_swz)) = z;
+    \\        *(threadgroup vec<bfloat, 4>*)(row_dst + ((k_base +  8u) ^ w_swz)) = z;
+    \\        *(threadgroup vec<bfloat, 4>*)(row_dst + ((k_base + 12u) ^ w_swz)) = z;
+    \\    }
+    \\}
+    \\
+    \\template<typename D>
+    \\__attribute__((always_inline)) static inline void acc_row_fma(
+    \\    const thread D& acc, uint base_off, uint ry, uint col, uint m, uint n, uint tail,
+    \\    device const float* aux, thread float4& sum)
+    \\{
+    \\    if (ry >= m) return;
+    \\    const device float* dy = aux + ulong(ry) * n + col;
+    \\    for (uint j = 0u; j < tail; ++j) sum[j] = fma(acc[base_off + j], dy[j], sum[j]);
+    \\}
+    \\
     \\template<bool BWD_SCALES>
     \\inline void fast6_fwd_core(
     \\    device const bfloat* x,
@@ -1213,41 +974,26 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\    device const float* aux, // scales (fwd) or dy (bwd_scales)
     \\    device float* out,       // y (fwd) or d_scales (bwd_scales)
     \\    constant Fast6Params& p,
-    \\    uint3 tg_pos,
-    \\    uint tid,
-    \\    uint sg,
-    \\    uint lane,
+    \\    uint3 tg_pos, uint tid, uint sg, uint lane,
     \\    threadgroup bfloat B_tg[2][64 * 32])
     \\{
-    \\    const uint row0 = tg_pos.y * 64u;
-    \\    const uint col0 = tg_pos.x * 64u;
+    \\    const uint row0 = tg_pos.y * 64u, col0 = tg_pos.x * 64u;
     \\    if (row0 >= p.m || col0 >= p.n) return;
-    \\
     \\    const uint G = p.k >> 7u;
     \\    const uint2 org = nax_origin(lane);
-    \\    const uint sg_m = sg >> 1u;
-    \\    const uint sg_n = sg & 1u;
-    \\    const uint my_c0 = col0 + sg_n * 32u;
-    \\    const uint my_r0 = row0 + sg_m * 32u;
+    \\    const uint sg_m = sg >> 1u, sg_n = sg & 1u;
+    \\    const uint my_c0 = col0 + sg_n * 32u, my_r0 = row0 + sg_m * 32u;
     \\
-    \\    constexpr auto desc = matmul2d_descriptor(
-    \\        16, 32, 16, false, true, true,
-    \\        matmul2d_descriptor::mode::multiply_accumulate);
+    \\    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\    matmul2d<desc, execution_simdgroup> op;
     \\    auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     \\    auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-    \\    auto acc0 = op.template get_destination_cooperative_tensor<
-    \\        metal::remove_addrspace_t<decltype(left)>,
-    \\        metal::remove_addrspace_t<decltype(right)>, float>();
-    \\    auto acc1 = op.template get_destination_cooperative_tensor<
-    \\        metal::remove_addrspace_t<decltype(left)>,
-    \\        metal::remove_addrspace_t<decltype(right)>, float>();
+    \\    auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    \\    auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\    nax_zero(acc0);
     \\    nax_zero(acc1);
     \\
-    \\    const uint w_row = tid >> 1u;     // 0..63
-    \\    const uint k_half = tid & 1u;     // 0..1 (16 weights each -> 32 K-cols)
-    \\    const uint n_idx = col0 + w_row;
+    \\    const uint w_row = tid >> 1u, k_half = tid & 1u, n_idx = col0 + w_row;
     \\    const bool n_ok = n_idx < p.n;
     \\    const device uint* w_row_ptr = words + ulong(n_ok ? n_idx : 0u) * p.k_words;
     \\    const device ushort* meta_ptr = (const device ushort*)(w_row_ptr + ulong(G) * 24ul);
@@ -1258,121 +1004,37 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\    const device bfloat* xp1 = x + ulong(min(my_r0 + org.y + 8u, last_m)) * p.k + org.x;
     \\    const device bfloat* xp2 = x + ulong(min(my_r0 + 16u + org.y, last_m)) * p.k + org.x;
     \\    const device bfloat* xp3 = x + ulong(min(my_r0 + 16u + org.y + 8u, last_m)) * p.k + org.x;
-    \\
-    \\    const uint b_r0 = sg_n * 32u + org.y;
-    \\    const uint b_r1 = b_r0 + 8u;
-    \\    const uint b_r2 = b_r0 + 16u;
-    \\    const uint b_r3 = b_r0 + 24u;
-    \\    const uint swz = (org.y & 7u) << 2u;
+    \\    const uint b_r0 = sg_n * 32u + org.y, swz = (org.y & 7u) << 2u;
     \\
     \\    for (uint g = 0u; g < G; ++g) {
     \\        const uint meta_u16 = n_ok ? uint(meta_ptr[g]) : 0u;
-    \\        const constant bfloat* row_lut = FAST6_G1_BOOK_BF16 + ((meta_u16 & 15u) << 7u);
     \\        const device uint* blk = w_row_ptr + ulong(g) * 24ul;
     \\        for (uint t = 0u; t < 4u; ++t) {
     \\            threadgroup bfloat* bcur = B_tg[t & 1u];
-    \\            const uint sub16 = (t << 1u) | k_half;
-    \\            const uint k_base = k_half * 16u;
-    \\            if (n_ok) {
-    \\                const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
-    \\                const uint2 h2 = ((const device uint2*)blk)[sub16];
-    \\                const uint l4 = blk[16u + sub16];
-    \\                const vec<bfloat, 4> q0 = fast6_g1_decode4_bf16(row_lut, ushort(h2.x & 0xFFFFu), uchar( l4         & 0xFFu),  mask16         & 15u);
-    \\                const vec<bfloat, 4> q1 = fast6_g1_decode4_bf16(row_lut, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
-    \\                const vec<bfloat, 4> q2 = fast6_g1_decode4_bf16(row_lut, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
-    \\                const vec<bfloat, 4> q3 = fast6_g1_decode4_bf16(row_lut, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
-    \\                *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 32u + ((k_base +  0u) ^ w_swz)) = q0;
-    \\                *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 32u + ((k_base +  4u) ^ w_swz)) = q1;
-    \\                *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 32u + ((k_base +  8u) ^ w_swz)) = q2;
-    \\                *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 32u + ((k_base + 12u) ^ w_swz)) = q3;
-    \\            } else {
-    \\                const vec<bfloat, 4> z = vec<bfloat, 4>(bfloat(0.0f));
-    \\                *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 32u + ((k_base +  0u) ^ w_swz)) = z;
-    \\                *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 32u + ((k_base +  4u) ^ w_swz)) = z;
-    \\                *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 32u + ((k_base +  8u) ^ w_swz)) = z;
-    \\                *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 32u + ((k_base + 12u) ^ w_swz)) = z;
-    \\            }
+    \\            fast6_decode_sub16_swz<32u>(bcur, w_row, k_half * 16u, w_swz, n_ok, blk, meta_u16, (t << 1u) | k_half);
     \\            threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\
     \\            const uint k_off0 = g * 128u + t * 32u;
-    \\            // Step 0: k_sub = 0
-    \\            {
-    \\                const uint col_s = org.x ^ swz;
-    \\                const vec<bfloat, 4> r0 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r0 * 32u + col_s);
-    \\                const vec<bfloat, 4> r1 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r1 * 32u + col_s);
-    \\                const vec<bfloat, 4> r2 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r2 * 32u + col_s);
-    \\                const vec<bfloat, 4> r3 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r3 * 32u + col_s);
-    \\                M5_UNROLL for (uint c = 0u; c < 4u; ++c) {
-    \\                    right[c] = r0[c]; right[4u + c] = r1[c];
-    \\                    right[8u + c] = r2[c]; right[12u + c] = r3[c];
-    \\                }
-    \\                const vec<bfloat, 4> a0 = *(const device vec<bfloat, 4>*)(xp0 + k_off0);
-    \\                const vec<bfloat, 4> a1 = *(const device vec<bfloat, 4>*)(xp1 + k_off0);
-    \\                M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a0[c]; left[4u + c] = a1[c]; }
-    \\                op.run(left, right, acc0);
-    \\                const vec<bfloat, 4> a2 = *(const device vec<bfloat, 4>*)(xp2 + k_off0);
-    \\                const vec<bfloat, 4> a3 = *(const device vec<bfloat, 4>*)(xp3 + k_off0);
-    \\                M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a2[c]; left[4u + c] = a3[c]; }
-    \\                op.run(left, right, acc1);
-    \\            }
-    \\            // Step 1: k_sub = 1
-    \\            {
-    \\                const uint col_s = (16u + org.x) ^ swz;
-    \\                const vec<bfloat, 4> r0 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r0 * 32u + col_s);
-    \\                const vec<bfloat, 4> r1 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r1 * 32u + col_s);
-    \\                const vec<bfloat, 4> r2 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r2 * 32u + col_s);
-    \\                const vec<bfloat, 4> r3 = *(const threadgroup vec<bfloat, 4>*)(bcur + b_r3 * 32u + col_s);
-    \\                M5_UNROLL for (uint c = 0u; c < 4u; ++c) {
-    \\                    right[c] = r0[c]; right[4u + c] = r1[c];
-    \\                    right[8u + c] = r2[c]; right[12u + c] = r3[c];
-    \\                }
-    \\                const uint k_off1 = k_off0 + 16u;
-    \\                const vec<bfloat, 4> a0 = *(const device vec<bfloat, 4>*)(xp0 + k_off1);
-    \\                const vec<bfloat, 4> a1 = *(const device vec<bfloat, 4>*)(xp1 + k_off1);
-    \\                M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a0[c]; left[4u + c] = a1[c]; }
-    \\                op.run(left, right, acc0);
-    \\                const vec<bfloat, 4> a2 = *(const device vec<bfloat, 4>*)(xp2 + k_off1);
-    \\                const vec<bfloat, 4> a3 = *(const device vec<bfloat, 4>*)(xp3 + k_off1);
-    \\                M5_UNROLL for (uint c = 0u; c < 4u; ++c) { left[c] = a2[c]; left[4u + c] = a3[c]; }
-    \\                op.run(left, right, acc1);
+    \\            M5_UNROLL for (uint ks = 0u; ks < 2u; ++ks) {
+    \\                nax_mma_k16<64u>(op, left, right, acc0, acc1, bcur, b_r0, (ks * 16u + org.x) ^ swz, xp0, xp1, xp2, xp3, k_off0 + ks * 16u);
     \\            }
     \\        }
     \\    }
     \\
     \\    if constexpr (!BWD_SCALES) {
-    \\        const bool add = p.add != 0u;
-    \\        const bool use_sc = p.use_scales != 0u;
-    \\        nax_store_16x32(acc0, out, ulong(p.n), my_r0, my_c0, p.m, p.n, org, add, aux, use_sc);
-    \\        nax_store_16x32(acc1, out, ulong(p.n), my_r0 + 16u, my_c0, p.m, p.n, org, add, aux, use_sc);
+    \\        nax_store_16x32(acc0, out, ulong(p.n), my_r0, my_c0, p.m, p.n, org, p.add != 0u, aux, p.use_scales != 0u);
+    \\        nax_store_16x32(acc1, out, ulong(p.n), my_r0 + 16u, my_c0, p.m, p.n, org, p.add != 0u, aux, p.use_scales != 0u);
     \\    } else {
-    \\        // Register-only reduction across 32 rows per SG -> atomic add to d_scales[col].
     \\        const uint ry0 = my_r0 + org.y;
-    \\        const uint ry1 = ry0 + 8u;
-    \\        const uint ry2 = my_r0 + 16u + org.y;
-    \\        const uint ry3 = ry2 + 8u;
     \\        M5_UNROLL for (uint ct = 0u; ct < 2u; ++ct) {
     \\            const uint col = my_c0 + ct * 16u + org.x;
     \\            float4 sum = float4(0.0f);
     \\            if (col < p.n) {
     \\                const uint tail = min(4u, p.n - col);
-    \\                if (ry0 < p.m) {
-    \\                    const device float* dy = aux + ulong(ry0) * p.n + col;
-    \\                    for (uint j = 0u; j < tail; ++j) sum[j] = fma(acc0[ct * 8u + j], dy[j], sum[j]);
-    \\                }
-    \\                if (ry1 < p.m) {
-    \\                    const device float* dy = aux + ulong(ry1) * p.n + col;
-    \\                    for (uint j = 0u; j < tail; ++j) sum[j] = fma(acc0[ct * 8u + 4u + j], dy[j], sum[j]);
-    \\                }
-    \\                if (ry2 < p.m) {
-    \\                    const device float* dy = aux + ulong(ry2) * p.n + col;
-    \\                    for (uint j = 0u; j < tail; ++j) sum[j] = fma(acc1[ct * 8u + j], dy[j], sum[j]);
-    \\                }
-    \\                if (ry3 < p.m) {
-    \\                    const device float* dy = aux + ulong(ry3) * p.n + col;
-    \\                    for (uint j = 0u; j < tail; ++j) sum[j] = fma(acc1[ct * 8u + 4u + j], dy[j], sum[j]);
-    \\                }
+    \\                acc_row_fma(acc0, ct * 8u,      ry0,       col, p.m, p.n, tail, aux, sum);
+    \\                acc_row_fma(acc0, ct * 8u + 4u, ry0 + 8u,  col, p.m, p.n, tail, aux, sum);
+    \\                acc_row_fma(acc1, ct * 8u,      ry0 + 16u, col, p.m, p.n, tail, aux, sum);
+    \\                acc_row_fma(acc1, ct * 8u + 4u, ry0 + 24u, col, p.m, p.n, tail, aux, sum);
     \\            }
-    \\            // Lanes sharing the same org.x span org.y in 0..7 via xor {2, 4, 16}.
     \\            sum += simd_shuffle_xor(sum, 2);
     \\            sum += simd_shuffle_xor(sum, 4);
     \\            sum += simd_shuffle_xor(sum, 16);
@@ -1386,35 +1048,14 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\    }
     \\}
     \\
-    \\kernel void m5_nax_fast6_fwd(
-    \\    device const bfloat* x [[buffer(0)]],
-    \\    device const uint* words [[buffer(1)]],
-    \\    device const float* scales [[buffer(2)]],
-    \\    device float* y [[buffer(3)]],
-    \\    constant Fast6Params& p [[buffer(4)]],
-    \\    uint3 tg_pos [[threadgroup_position_in_grid]],
-    \\    uint tid [[thread_index_in_threadgroup]],
-    \\    uint sg [[simdgroup_index_in_threadgroup]],
-    \\    uint lane [[thread_index_in_simdgroup]])
-    \\{
-    \\    threadgroup bfloat B_tg[2][64 * 32];
-    \\    fast6_fwd_core<false>(x, words, scales, y, p, tg_pos, tid, sg, lane, B_tg);
-    \\}
+    \\#define F6_FWD_ARGS \
+    \\    device const bfloat* x [[buffer(0)]], device const uint* words [[buffer(1)]], \
+    \\    device const float* aux [[buffer(2)]], device float* out [[buffer(3)]], \
+    \\    constant Fast6Params& p [[buffer(4)]], uint3 tg_pos [[threadgroup_position_in_grid]], \
+    \\    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
     \\
-    \\kernel void m5_nax_fast6_bwd_scales(
-    \\    device const bfloat* x [[buffer(0)]],
-    \\    device const uint* words [[buffer(1)]],
-    \\    device const float* dy [[buffer(2)]],
-    \\    device float* d_scales [[buffer(3)]],
-    \\    constant Fast6Params& p [[buffer(4)]],
-    \\    uint3 tg_pos [[threadgroup_position_in_grid]],
-    \\    uint tid [[thread_index_in_threadgroup]],
-    \\    uint sg [[simdgroup_index_in_threadgroup]],
-    \\    uint lane [[thread_index_in_simdgroup]])
-    \\{
-    \\    threadgroup bfloat B_tg[2][64 * 32];
-    \\    fast6_fwd_core<true>(x, words, dy, d_scales, p, tg_pos, tid, sg, lane, B_tg);
-    \\}
+    \\kernel void m5_nax_fast6_fwd(F6_FWD_ARGS)        { threadgroup bfloat B_tg[2][64 * 32]; fast6_fwd_core<false>(x, words, aux, out, p, tg_pos, tid, sg, lane, B_tg); }
+    \\kernel void m5_nax_fast6_bwd_scales(F6_FWD_ARGS) { threadgroup bfloat B_tg[2][64 * 32]; fast6_fwd_core<true>(x, words, aux, out, p, tg_pos, tid, sg, lane, B_tg); }
     \\
     \\// ─────────────────────────────────────────────────────────────────────────────
     \\// 4. Fused On-The-Fly FAST6-G1 Decode + Metal 4 NAX BF16->FP32 Backward dX
@@ -1486,29 +1127,10 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\    for (uint n0 = 0u; n0 < p.n; n0 += 32u) {
     \\        threadgroup bfloat* bcur = B_tg[buf];
     \\        const uint n_idx = n0 + w_row;
-    \\        if (n_idx < p.n) {
-    \\            const device uint* w_row_ptr = words + ulong(n_idx) * p.k_words;
-    \\            const uint meta_u16 = uint(((const device ushort*)(w_row_ptr + ulong(G) * 24ul))[g]);
-    \\            const constant bfloat* row_lut = FAST6_G1_BOOK_BF16 + ((meta_u16 & 15u) << 7u);
-    \\            const device uint* blk = w_row_ptr + ulong(g) * 24ul;
-    \\            const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
-    \\            const uint2 h2 = ((const device uint2*)blk)[sub16];
-    \\            const uint l4 = blk[16u + sub16];
-    \\            const vec<bfloat, 4> q0 = fast6_g1_decode4_bf16(row_lut, ushort(h2.x & 0xFFFFu), uchar( l4         & 0xFFu),  mask16         & 15u);
-    \\            const vec<bfloat, 4> q1 = fast6_g1_decode4_bf16(row_lut, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
-    \\            const vec<bfloat, 4> q2 = fast6_g1_decode4_bf16(row_lut, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
-    \\            const vec<bfloat, 4> q3 = fast6_g1_decode4_bf16(row_lut, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
-    \\            *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 64u + ((k_base +  0u) ^ w_swz)) = q0;
-    \\            *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 64u + ((k_base +  4u) ^ w_swz)) = q1;
-    \\            *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 64u + ((k_base +  8u) ^ w_swz)) = q2;
-    \\            *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 64u + ((k_base + 12u) ^ w_swz)) = q3;
-    \\        } else {
-    \\            const vec<bfloat, 4> z = vec<bfloat, 4>(bfloat(0.0f));
-    \\            *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 64u + ((k_base +  0u) ^ w_swz)) = z;
-    \\            *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 64u + ((k_base +  4u) ^ w_swz)) = z;
-    \\            *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 64u + ((k_base +  8u) ^ w_swz)) = z;
-    \\            *(threadgroup vec<bfloat, 4>*)(bcur + w_row * 64u + ((k_base + 12u) ^ w_swz)) = z;
-    \\        }
+    \\        const bool n_ok = n_idx < p.n;
+    \\        const device uint* w_row_ptr = words + ulong(n_ok ? n_idx : 0u) * p.k_words;
+    \\        const uint meta_u16 = n_ok ? uint(((const device ushort*)(w_row_ptr + ulong(G) * 24ul))[g]) : 0u;
+    \\        fast6_decode_sub16_swz<64u>(bcur, w_row, k_base, w_swz, n_ok, w_row_ptr + ulong(g) * 24ul, meta_u16, sub16);
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
     \\        const bool full_n = aligned_n && (n0 + 32u <= p.n);
@@ -1573,20 +1195,6 @@ fn relL2(ref: []const f32, got: []const f32) f64 {
     return @sqrt(err_sq / ref_sq);
 }
 
-fn boundOf(e: metal_ctx.PoolEntry) Bound {
-    return .{ .buffer = e.buf, .offset = 0 };
-}
-
-fn uploadSlice(e: metal_ctx.PoolEntry, data: anytype) void {
-    const raw = std.mem.sliceAsBytes(data);
-    @memcpy(e.buf.bytes()[0..raw.len], raw);
-}
-
-fn downloadSlice(e: metal_ctx.PoolEntry, dst: anytype) void {
-    const raw = std.mem.sliceAsBytes(dst);
-    @memcpy(raw, e.buf.bytes()[0..raw.len]);
-}
-
 test "tune_m5_nax: PAIR1 fwd/bwdX/bwdScales parity across Nano/Flash shapes & Flash rates" {
     try metal_ctx.requireGpu();
     var ctx = try metal_ctx.Ctx.init(std.testing.allocator);
@@ -1595,6 +1203,8 @@ test "tune_m5_nax: PAIR1 fwd/bwdX/bwdScales parity across Nano/Flash shapes & Fl
 
     const alloc = std.testing.allocator;
     const ref_ops = m5_ops.Ops{ .allocator = alloc, .ctx = &ctx };
+    var arena = common.GpuArena.init(&ctx, 16 << 20);
+    defer arena.deinit();
     var rng = std.Random.DefaultPrng.init(0x5A17_0001);
     const rand = rng.random();
 
@@ -1611,101 +1221,59 @@ test "tune_m5_nax: PAIR1 fwd/bwdX/bwdScales parity across Nano/Flash shapes & Fl
     };
 
     for (cases) |tc| {
-        const spec = try Pair1Spec.init(tc.k, tc.n, tc.rate);
-        const trellis = try alloc.alloc(u16, spec.wordsPerExpert());
-        defer alloc.free(trellis);
-        rand.bytes(std.mem.sliceAsBytes(trellis));
+        defer arena.reset();
+        var host_arena = std.heap.ArenaAllocator.init(alloc);
+        defer host_arena.deinit();
+        const ha = host_arena.allocator();
 
-        const suh = try alloc.alloc(f16, tc.k);
-        defer alloc.free(suh);
-        const svh = try alloc.alloc(f16, tc.n);
-        defer alloc.free(svh);
+        const spec = try Pair1Spec.init(tc.k, tc.n, tc.rate);
+        const trellis = try ha.alloc(u16, spec.wordsPerExpert());
+        rand.bytes(std.mem.sliceAsBytes(trellis));
+        const suh = try ha.alloc(f16, tc.k);
+        const svh = try ha.alloc(f16, tc.n);
         for (suh) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 2.0);
         for (svh) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 2.0);
-
-        const x = try alloc.alloc(f32, tc.m * tc.k);
-        defer alloc.free(x);
-        const dy = try alloc.alloc(f32, tc.m * tc.n);
-        defer alloc.free(dy);
+        const x = try ha.alloc(f32, tc.m * tc.k);
+        const dy = try ha.alloc(f32, tc.m * tc.n);
         for (x) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
         for (dy) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
 
-        const y_ref = try alloc.alloc(f32, tc.m * tc.n);
-        defer alloc.free(y_ref);
-        const dx_ref = try alloc.alloc(f32, tc.m * tc.k);
-        defer alloc.free(dx_ref);
-        const dsu_ref = try alloc.alloc(f32, tc.k);
-        defer alloc.free(dsu_ref);
-        const dsv_ref = try alloc.alloc(f32, tc.n);
-        defer alloc.free(dsv_ref);
-
+        const y_ref = try ha.alloc(f32, tc.m * tc.n);
+        const dx_ref = try ha.alloc(f32, tc.m * tc.k);
+        const dsu_ref = try ha.alloc(f32, tc.k);
+        const dsv_ref = try ha.alloc(f32, tc.n);
         const w = m5_ops.Pair1{ .trellis_pm = trellis, .suh = suh, .svh = svh, .n = tc.rate };
         try ref_ops.pair1LinearFwd(w, x, y_ref);
         try ref_ops.pair1LinearBwd(w, x, dy, dx_ref, dsv_ref, dsu_ref);
 
-        // Run fused NAX forward + backward in ONE command buffer!
-        const e_x = try ctx.acquirePooled(x.len * 4);
-        defer ctx.releasePooled(e_x);
-        const e_dy = try ctx.acquirePooled(dy.len * 4);
-        defer ctx.releasePooled(e_dy);
-        const e_tr = try ctx.acquirePooled(trellis.len * 2);
-        defer ctx.releasePooled(e_tr);
-        const e_suh = try ctx.acquirePooled(suh.len * 2);
-        defer ctx.releasePooled(e_suh);
-        const e_svh = try ctx.acquirePooled(svh.len * 2);
-        defer ctx.releasePooled(e_svh);
-        const e_y = try ctx.acquirePooled(y_ref.len * 4);
-        defer ctx.releasePooled(e_y);
-        const e_raw_out = try ctx.acquirePooled(y_ref.len * 4);
-        defer ctx.releasePooled(e_raw_out);
-        const e_dx = try ctx.acquirePooled(dx_ref.len * 4);
-        defer ctx.releasePooled(e_dx);
-        const e_raw_in = try ctx.acquirePooled(dx_ref.len * 4);
-        defer ctx.releasePooled(e_raw_in);
-        const e_dsu = try ctx.acquirePooled(dsu_ref.len * 4);
-        defer ctx.releasePooled(e_dsu);
-        const e_dsv = try ctx.acquirePooled(dsv_ref.len * 4);
-        defer ctx.releasePooled(e_dsv);
-
+        const e_x = try arena.upload(x);
+        const e_dy = try arena.upload(dy);
+        const e_tr = try arena.upload(trellis);
+        const e_suh = try arena.upload(suh);
+        const e_svh = try arena.upload(svh);
+        const e_y = try arena.alloc(f32, y_ref.len);
+        const e_raw_out = try arena.alloc(f32, y_ref.len);
+        const e_dx = try arena.alloc(f32, dx_ref.len);
+        const e_raw_in = try arena.alloc(f32, dx_ref.len);
+        const e_dsu = try arena.alloc(f32, dsu_ref.len);
+        const e_dsv = try arena.alloc(f32, dsv_ref.len);
         const fsz = pair1FwdScratchBytes(tc.m, tc.k, tc.n);
         const bsz = pair1BwdScratchBytes(tc.m, tc.k, tc.n);
-        const e_sa = try ctx.acquirePooled(@max(fsz.a_bf16_bytes, bsz.db_bf16_bytes));
-        defer ctx.releasePooled(e_sa);
-        const e_sb = try ctx.acquirePooled(@max(fsz.b_f32_bytes, bsz.da_f32_bytes));
-        defer ctx.releasePooled(e_sb);
-
-        uploadSlice(e_x, x);
-        uploadSlice(e_dy, dy);
-        uploadSlice(e_tr, trellis);
-        uploadSlice(e_suh, suh);
-        uploadSlice(e_svh, svh);
+        const e_sa = try arena.allocBytes(@max(fsz.a_bf16_bytes, bsz.db_bf16_bytes));
+        const e_sb = try arena.allocBytes(@max(fsz.b_f32_bytes, bsz.da_f32_bytes));
 
         const pass = ctx.begin();
-        try pair1Fwd(&ctx, pass, spec, tc.m, boundOf(e_x), boundOf(e_tr), boundOf(e_suh), boundOf(e_svh), boundOf(e_y), boundOf(e_raw_out), boundOf(e_sa), boundOf(e_sb), false);
+        try pair1Fwd(&ctx, pass, spec, tc.m, e_x.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_y.bound(), e_raw_out.bound(), e_sa.bound(), e_sb.bound(), false);
         pass.memoryBarrier();
-        try pair1BwdX(&ctx, pass, spec, tc.m, boundOf(e_dy), boundOf(e_tr), boundOf(e_suh), boundOf(e_svh), boundOf(e_dx), boundOf(e_raw_in), boundOf(e_sa), boundOf(e_sb), false);
+        try pair1BwdX(&ctx, pass, spec, tc.m, e_dy.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_dx.bound(), e_raw_in.bound(), e_sa.bound(), e_sb.bound(), false);
         pass.memoryBarrier();
-        try pair1BwdScales(&ctx, pass, spec, tc.m, boundOf(e_x), boundOf(e_raw_in), boundOf(e_dsu), boundOf(e_dy), boundOf(e_raw_out), boundOf(e_dsv), false);
+        try pair1BwdScales(&ctx, pass, spec, tc.m, e_x.bound(), e_raw_in.bound(), e_dsu.bound(), e_dy.bound(), e_raw_out.bound(), e_dsv.bound(), false);
         try pass.commit().wait();
 
-        const y_got = try alloc.alloc(f32, y_ref.len);
-        defer alloc.free(y_got);
-        const dx_got = try alloc.alloc(f32, dx_ref.len);
-        defer alloc.free(dx_got);
-        const dsu_got = try alloc.alloc(f32, dsu_ref.len);
-        defer alloc.free(dsu_got);
-        const dsv_got = try alloc.alloc(f32, dsv_ref.len);
-        defer alloc.free(dsv_got);
-
-        downloadSlice(e_y, y_got);
-        downloadSlice(e_dx, dx_got);
-        downloadSlice(e_dsu, dsu_got);
-        downloadSlice(e_dsv, dsv_got);
-
-        try std.testing.expect(relL2(y_ref, y_got) < 5e-3);
-        try std.testing.expect(relL2(dx_ref, dx_got) < 5e-3);
-        try std.testing.expect(relL2(dsu_ref, dsu_got) < 5e-3);
-        try std.testing.expect(relL2(dsv_ref, dsv_got) < 5e-3);
+        try std.testing.expect(relL2(y_ref, e_y.hostSlice(f32)) < 5e-3);
+        try std.testing.expect(relL2(dx_ref, e_dx.hostSlice(f32)) < 5e-3);
+        try std.testing.expect(relL2(dsu_ref, e_dsu.hostSlice(f32)) < 5e-3);
+        try std.testing.expect(relL2(dsv_ref, e_dsv.hostSlice(f32)) < 5e-3);
     }
 }
 
@@ -1715,138 +1283,69 @@ test "tune_m5_nax: PAIR1 ragged multi-expert NAX GEMM fwd & bwd parity" {
     defer ctx.deinit();
     if (!hasNax(&ctx)) return error.SkipZigTest;
 
-    const alloc = std.testing.allocator;
+    var host_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer host_arena.deinit();
+    const ha = host_arena.allocator();
+    var arena = common.GpuArena.init(&ctx, 16 << 20);
+    defer arena.deinit();
     var rng = std.Random.DefaultPrng.init(0x5A17_0002);
     const rand = rng.random();
 
     const num_experts: usize = 4;
     const k: usize = 256;
     const n: usize = 384;
-    const rate: u32 = 42;
-    const spec = try Pair1Spec.init(k, n, rate);
+    const spec = try Pair1Spec.init(k, n, 42);
     const seg_starts = [_]u32{ 0, 11, 11, 49, 120 }; // includes empty expert + >64 rows expert
     const expert_ids = [_]u32{ 2, 0, 3, 1 };
     const total_m: usize = seg_starts[num_experts];
 
-    const trellis = try alloc.alloc(u16, num_experts * spec.wordsPerExpert());
-    defer alloc.free(trellis);
+    const trellis = try ha.alloc(u16, num_experts * spec.wordsPerExpert());
     rand.bytes(std.mem.sliceAsBytes(trellis));
-
-    const x = try alloc.alloc(f32, total_m * k);
-    defer alloc.free(x);
+    const x = try ha.alloc(f32, total_m * k);
     for (x) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
 
-    const suh = try alloc.alloc(f16, k);
-    defer alloc.free(suh);
-    const svh = try alloc.alloc(f16, n);
-    defer alloc.free(svh);
-    @memset(suh, @as(f16, 1.0));
-    @memset(svh, @as(f16, 1.0));
-
-    // Upload buffers
-    const e_x = try ctx.acquirePooled(x.len * 4);
-    defer ctx.releasePooled(e_x);
-    const e_a = try ctx.acquirePooled(total_m * k * 2);
-    defer ctx.releasePooled(e_a);
-    const e_tr = try ctx.acquirePooled(trellis.len * 2);
-    defer ctx.releasePooled(e_tr);
-    const e_eids = try ctx.acquirePooled(expert_ids.len * 4);
-    defer ctx.releasePooled(e_eids);
-    const e_starts = try ctx.acquirePooled(seg_starts.len * 4);
-    defer ctx.releasePooled(e_starts);
-    const e_y_rag = try ctx.acquirePooled(total_m * n * 4);
-    defer ctx.releasePooled(e_y_rag);
-    const e_y_ref = try ctx.acquirePooled(total_m * n * 4);
-    defer ctx.releasePooled(e_y_ref);
-
-    uploadSlice(e_x, x);
-    uploadSlice(e_tr, trellis);
-    uploadSlice(e_eids, &expert_ids);
-    uploadSlice(e_starts, &seg_starts);
-
-    const tile_map = try buildRaggedTileMap(alloc, &seg_starts, 32);
-    defer alloc.free(tile_map);
-    const e_tm = try ctx.acquirePooled(tile_map.len * @sizeOf(TileMapEntry));
-    defer ctx.releasePooled(e_tm);
-    uploadSlice(e_tm, tile_map);
+    const e_x = try arena.upload(x);
+    const e_a = try arena.allocBytes(total_m * k * 2);
+    const e_tr = try arena.upload(trellis);
+    const e_eids = try arena.upload(&expert_ids);
+    const e_starts = try arena.upload(&seg_starts);
+    const e_y_rag = try arena.alloc(f32, total_m * n);
+    const e_y_ref = try arena.alloc(f32, total_m * n);
+    const tile_map = try buildRaggedTileMap(ha, &seg_starts, 32);
+    const e_tm = try arena.upload(tile_map);
 
     const pass = ctx.begin();
-    try encodeScaleBf16(&ctx, pass, boundOf(e_x), null, boundOf(e_a), total_m, k);
+    try encodeScaleBf16(&ctx, pass, e_x.bound(), null, e_a.bound(), total_m, k);
     pass.memoryBarrier();
-    try pair1RaggedGemm(&ctx, pass, spec, boundOf(e_a), boundOf(e_tr), boundOf(e_eids), boundOf(e_starts), boundOf(e_tm), boundOf(e_y_rag), tile_map.len, 32, false, false);
-
-    // Compare against per-expert single pair1Gemm
+    try pair1RaggedGemm(&ctx, pass, spec, e_a.bound(), e_tr.bound(), e_eids.bound(), e_starts.bound(), e_tm.bound(), e_y_rag.bound(), tile_map.len, 32, false, false);
     for (0..num_experts) |slot| {
         const s = seg_starts[slot];
         const cnt = seg_starts[slot + 1] - s;
         if (cnt == 0) continue;
-        const eid = expert_ids[slot];
-        try pair1Gemm(
-            &ctx,
-            pass,
-            spec,
-            cnt,
-            .{ .buffer = e_a.buf, .offset = @as(usize, s) * k * 2 },
-            .{ .buffer = e_tr.buf, .offset = @as(usize, eid) * spec.wordsPerExpert() * 2 },
-            .{ .buffer = e_y_ref.buf, .offset = @as(usize, s) * n * 4 },
-            false,
-            false,
-        );
+        try pair1Gemm(&ctx, pass, spec, cnt, e_a.sliceBytes(@as(usize, s) * k * 2, cnt * k * 2).bound(), e_tr.slice(u16, @as(usize, expert_ids[slot]) * spec.wordsPerExpert(), spec.wordsPerExpert()).bound(), e_y_ref.slice(f32, @as(usize, s) * n, cnt * n).bound(), false, false);
     }
     try pass.commit().wait();
-
-    const y_rag = try alloc.alloc(f32, total_m * n);
-    defer alloc.free(y_rag);
-    const y_ref = try alloc.alloc(f32, total_m * n);
-    defer alloc.free(y_ref);
-    downloadSlice(e_y_rag, y_rag);
-    downloadSlice(e_y_ref, y_ref);
-    try std.testing.expect(relL2(y_ref, y_rag) < 1e-6);
+    try std.testing.expect(relL2(e_y_ref.hostSlice(f32), e_y_rag.hostSlice(f32)) < 1e-6);
 
     // Also verify ragged backward (nt=true, bm=64) against per-expert pair1Gemm(nt=true)
-    const tile_map64 = try buildRaggedTileMap(alloc, &seg_starts, 64);
-    defer alloc.free(tile_map64);
-    const e_tm64 = try ctx.acquirePooled(tile_map64.len * @sizeOf(TileMapEntry));
-    defer ctx.releasePooled(e_tm64);
-    uploadSlice(e_tm64, tile_map64);
-
-    const e_dy_bf = try ctx.acquirePooled(total_m * n * 2);
-    defer ctx.releasePooled(e_dy_bf);
-    const e_dx_rag = try ctx.acquirePooled(total_m * k * 4);
-    defer ctx.releasePooled(e_dx_rag);
-    const e_dx_ref = try ctx.acquirePooled(total_m * k * 4);
-    defer ctx.releasePooled(e_dx_ref);
+    const tile_map64 = try buildRaggedTileMap(ha, &seg_starts, 64);
+    const e_tm64 = try arena.upload(tile_map64);
+    const e_dy_bf = try arena.allocBytes(total_m * n * 2);
+    const e_dx_rag = try arena.alloc(f32, total_m * k);
+    const e_dx_ref = try arena.alloc(f32, total_m * k);
 
     const pass2 = ctx.begin();
-    try encodeScaleBf16(&ctx, pass2, boundOf(e_y_rag), null, boundOf(e_dy_bf), total_m, n);
+    try encodeScaleBf16(&ctx, pass2, e_y_rag.bound(), null, e_dy_bf.bound(), total_m, n);
     pass2.memoryBarrier();
-    try pair1RaggedGemm(&ctx, pass2, spec, boundOf(e_dy_bf), boundOf(e_tr), boundOf(e_eids), boundOf(e_starts), boundOf(e_tm64), boundOf(e_dx_rag), tile_map64.len, 64, true, false);
+    try pair1RaggedGemm(&ctx, pass2, spec, e_dy_bf.bound(), e_tr.bound(), e_eids.bound(), e_starts.bound(), e_tm64.bound(), e_dx_rag.bound(), tile_map64.len, 64, true, false);
     for (0..num_experts) |slot| {
         const s = seg_starts[slot];
         const cnt = seg_starts[slot + 1] - s;
         if (cnt == 0) continue;
-        const eid = expert_ids[slot];
-        try pair1Gemm(
-            &ctx,
-            pass2,
-            spec,
-            cnt,
-            .{ .buffer = e_dy_bf.buf, .offset = @as(usize, s) * n * 2 },
-            .{ .buffer = e_tr.buf, .offset = @as(usize, eid) * spec.wordsPerExpert() * 2 },
-            .{ .buffer = e_dx_ref.buf, .offset = @as(usize, s) * k * 4 },
-            true,
-            false,
-        );
+        try pair1Gemm(&ctx, pass2, spec, cnt, e_dy_bf.sliceBytes(@as(usize, s) * n * 2, cnt * n * 2).bound(), e_tr.slice(u16, @as(usize, expert_ids[slot]) * spec.wordsPerExpert(), spec.wordsPerExpert()).bound(), e_dx_ref.slice(f32, @as(usize, s) * k, cnt * k).bound(), true, false);
     }
     try pass2.commit().wait();
-
-    const dx_rag = try alloc.alloc(f32, total_m * k);
-    defer alloc.free(dx_rag);
-    const dx_ref = try alloc.alloc(f32, total_m * k);
-    defer alloc.free(dx_ref);
-    downloadSlice(e_dx_rag, dx_rag);
-    downloadSlice(e_dx_ref, dx_ref);
-    try std.testing.expect(relL2(dx_ref, dx_rag) < 1e-6);
+    try std.testing.expect(relL2(e_dx_ref.hostSlice(f32), e_dx_rag.hostSlice(f32)) < 1e-6);
 }
 
 test "tune_m5_nax: FAST6-G1 fwd/bwdX/bwdScales parity across aligned & unaligned shapes" {
@@ -1857,6 +1356,8 @@ test "tune_m5_nax: FAST6-G1 fwd/bwdX/bwdScales parity across aligned & unaligned
 
     const alloc = std.testing.allocator;
     const ref_ops = m5_ops.Ops{ .allocator = alloc, .ctx = &ctx };
+    var arena = common.GpuArena.init(&ctx, 16 << 20);
+    defer arena.deinit();
     var rng = std.Random.DefaultPrng.init(0x5A17_0003);
     const rand = rng.random();
 
@@ -1869,100 +1370,64 @@ test "tune_m5_nax: FAST6-G1 fwd/bwdX/bwdScales parity across aligned & unaligned
     };
 
     for (cases) |tc| {
+        defer arena.reset();
+        var host_arena = std.heap.ArenaAllocator.init(alloc);
+        defer host_arena.deinit();
+        const ha = host_arena.allocator();
+
         const spec = try Fast6Spec.init(tc.k, tc.n);
-        const words = try alloc.alloc(i32, tc.n * spec.k_words);
-        defer alloc.free(words);
+        const words = try ha.alloc(i32, tc.n * spec.k_words);
         rand.bytes(std.mem.sliceAsBytes(words));
-
-        const scales = try alloc.alloc(f32, tc.n);
-        defer alloc.free(scales);
+        const scales = try ha.alloc(f32, tc.n);
         for (scales) |*v| v.* = (rand.float(f32) - 0.5) * 0.02;
-
-        const x = try alloc.alloc(f32, tc.m * tc.k);
-        defer alloc.free(x);
-        const dy = try alloc.alloc(f32, tc.m * tc.n);
-        defer alloc.free(dy);
+        const x = try ha.alloc(f32, tc.m * tc.k);
+        const dy = try ha.alloc(f32, tc.m * tc.n);
         for (x) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
         for (dy) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
 
-        const y_ref = try alloc.alloc(f32, tc.m * tc.n);
-        defer alloc.free(y_ref);
-        const dx_ref = try alloc.alloc(f32, tc.m * tc.k);
-        defer alloc.free(dx_ref);
-        const ds_ref = try alloc.alloc(f32, tc.n);
-        defer alloc.free(ds_ref);
-
+        const y_ref = try ha.alloc(f32, tc.m * tc.n);
+        const dx_ref = try ha.alloc(f32, tc.m * tc.k);
+        const ds_ref = try ha.alloc(f32, tc.n);
         const w = m5_ops.Fast6{ .words = words, .scales = scales, .dim = tc.k };
         try ref_ops.fast6G1LinearFwd(w, x, y_ref);
         try ref_ops.fast6G1LinearBwd(w, x, dy, dx_ref, ds_ref);
 
-        const e_x = try ctx.acquirePooled(x.len * 4);
-        defer ctx.releasePooled(e_x);
-        const e_dy = try ctx.acquirePooled(dy.len * 4);
-        defer ctx.releasePooled(e_dy);
-        const e_w = try ctx.acquirePooled(words.len * 4);
-        defer ctx.releasePooled(e_w);
-        const e_sc = try ctx.acquirePooled(scales.len * 4);
-        defer ctx.releasePooled(e_sc);
-        const e_y = try ctx.acquirePooled(y_ref.len * 4);
-        defer ctx.releasePooled(e_y);
-        const e_dx = try ctx.acquirePooled(dx_ref.len * 4);
-        defer ctx.releasePooled(e_dx);
-        const e_ds = try ctx.acquirePooled(ds_ref.len * 4);
-        defer ctx.releasePooled(e_ds);
-
-        const e_sx = try ctx.acquirePooled(fast6FwdScratchBytes(tc.m, tc.k));
-        defer ctx.releasePooled(e_sx);
+        const e_x = try arena.upload(x);
+        const e_dy = try arena.upload(dy);
+        const e_w = try arena.upload(words);
+        const e_sc = try arena.upload(scales);
+        const e_y = try arena.alloc(f32, y_ref.len);
+        const e_dx = try arena.alloc(f32, dx_ref.len);
+        const e_ds = try arena.alloc(f32, ds_ref.len);
+        const e_sx = try arena.allocBytes(fast6FwdScratchBytes(tc.m, tc.k));
         const bsz = fast6BwdXScratchBytes(tc.m, tc.k, tc.n);
-        const e_sdy = try ctx.acquirePooled(bsz.dy_bf16_bytes);
-        defer ctx.releasePooled(e_sdy);
-        const e_sdx = try ctx.acquirePooled(bsz.dx_rot_f32_bytes);
-        defer ctx.releasePooled(e_sdx);
-
-        uploadSlice(e_x, x);
-        uploadSlice(e_dy, dy);
-        uploadSlice(e_w, words);
-        uploadSlice(e_sc, scales);
+        const e_sdy = try arena.allocBytes(bsz.dy_bf16_bytes);
+        const e_sdx = try arena.allocBytes(bsz.dx_rot_f32_bytes);
 
         const pass = ctx.begin();
-        try fast6Fwd(&ctx, pass, spec, tc.m, boundOf(e_x), boundOf(e_w), boundOf(e_sc), boundOf(e_y), boundOf(e_sx), false);
+        try fast6Fwd(&ctx, pass, spec, tc.m, e_x.bound(), e_w.bound(), e_sc.bound(), e_y.bound(), e_sx.bound(), false);
         pass.memoryBarrier();
-        try fast6BwdX(&ctx, pass, spec, tc.m, boundOf(e_dy), boundOf(e_w), boundOf(e_sc), boundOf(e_dx), boundOf(e_sdy), boundOf(e_sdx), false);
+        try fast6BwdX(&ctx, pass, spec, tc.m, e_dy.bound(), e_w.bound(), e_sc.bound(), e_dx.bound(), e_sdy.bound(), e_sdx.bound(), false);
         pass.memoryBarrier();
-        try fast6BwdScales(&ctx, pass, spec, tc.m, boundOf(e_x), boundOf(e_dy), boundOf(e_w), boundOf(e_ds), boundOf(e_sx), false);
+        try fast6BwdScales(&ctx, pass, spec, tc.m, e_x.bound(), e_dy.bound(), e_w.bound(), e_ds.bound(), e_sx.bound(), false);
         try pass.commit().wait();
 
-        const y_got = try alloc.alloc(f32, y_ref.len);
-        defer alloc.free(y_got);
-        const dx_got = try alloc.alloc(f32, dx_ref.len);
-        defer alloc.free(dx_got);
-        const ds_got = try alloc.alloc(f32, ds_ref.len);
-        defer alloc.free(ds_got);
-
-        downloadSlice(e_y, y_got);
-        downloadSlice(e_dx, dx_got);
-        downloadSlice(e_ds, ds_got);
-
-        try std.testing.expect(relL2(y_ref, y_got) < 5e-3);
-        try std.testing.expect(relL2(dx_ref, dx_got) < 5e-3);
-        try std.testing.expect(relL2(ds_ref, ds_got) < 5e-3);
+        try std.testing.expect(relL2(y_ref, e_y.hostSlice(f32)) < 5e-3);
+        try std.testing.expect(relL2(dx_ref, e_dx.hostSlice(f32)) < 5e-3);
+        try std.testing.expect(relL2(ds_ref, e_ds.hostSlice(f32)) < 5e-3);
 
         // Verify add=true accumulation doubles dx and d_scales cleanly
+        const dx_doubled = try ha.dupe(f32, e_dx.hostSlice(f32));
+        const ds_doubled = try ha.dupe(f32, e_ds.hostSlice(f32));
+        for (dx_doubled) |*v| v.* *= 2.0;
+        for (ds_doubled) |*v| v.* *= 2.0;
         const pass_add = ctx.begin();
-        try fast6BwdX(&ctx, pass_add, spec, tc.m, boundOf(e_dy), boundOf(e_w), boundOf(e_sc), boundOf(e_dx), boundOf(e_sdy), boundOf(e_sdx), true);
+        try fast6BwdX(&ctx, pass_add, spec, tc.m, e_dy.bound(), e_w.bound(), e_sc.bound(), e_dx.bound(), e_sdy.bound(), e_sdx.bound(), true);
         pass_add.memoryBarrier();
-        try fast6BwdScales(&ctx, pass_add, spec, tc.m, boundOf(e_x), boundOf(e_dy), boundOf(e_w), boundOf(e_ds), boundOf(e_sx), true);
+        try fast6BwdScales(&ctx, pass_add, spec, tc.m, e_x.bound(), e_dy.bound(), e_w.bound(), e_ds.bound(), e_sx.bound(), true);
         try pass_add.commit().wait();
-        const dx_got2 = try alloc.alloc(f32, dx_ref.len);
-        defer alloc.free(dx_got2);
-        const ds_got2 = try alloc.alloc(f32, ds_ref.len);
-        defer alloc.free(ds_got2);
-        downloadSlice(e_dx, dx_got2);
-        downloadSlice(e_ds, ds_got2);
-        for (dx_got) |*v| v.* *= 2.0;
-        for (ds_got) |*v| v.* *= 2.0;
-        try std.testing.expect(relL2(dx_got, dx_got2) < 1e-5);
-        try std.testing.expect(relL2(ds_got, ds_got2) < 1e-5);
+        try std.testing.expect(relL2(dx_doubled, e_dx.hostSlice(f32)) < 1e-5);
+        try std.testing.expect(relL2(ds_doubled, e_ds.hostSlice(f32)) < 1e-5);
     }
 }
 
@@ -1975,226 +1440,158 @@ test "tune_m5_nax: microbenchmark vs m5_pair_unpack + m5_fma and FAST6-G1" {
 
     const alloc = std.testing.allocator;
     const ref_ops = m5_ops.Ops{ .allocator = alloc, .ctx = &ctx };
+    var arena = common.GpuArena.init(&ctx, 64 << 20);
+    defer arena.deinit();
+    var host_arena = std.heap.ArenaAllocator.init(alloc);
+    defer host_arena.deinit();
+    const ha = host_arena.allocator();
     var rng = std.Random.DefaultPrng.init(0xBEEF_0005);
     const rand = rng.random();
+    const iters: usize = 5;
+    const nax_iters: usize = 20;
 
     // 1. PAIR1 Flash expert shape: M=256, K=1536, N=7168, rate=42
     {
+        defer arena.reset();
         const m: usize = 256;
         const k: usize = 1536;
         const n: usize = 7168;
         const rate: u32 = 42;
         const spec = try Pair1Spec.init(k, n, rate);
-        const trellis = try alloc.alloc(u16, spec.wordsPerExpert());
-        defer alloc.free(trellis);
+        const trellis = try ha.alloc(u16, spec.wordsPerExpert());
         rand.bytes(std.mem.sliceAsBytes(trellis));
-        const suh = try alloc.alloc(f16, k);
-        defer alloc.free(suh);
-        const svh = try alloc.alloc(f16, n);
-        defer alloc.free(svh);
+        const suh = try ha.alloc(f16, k);
+        const svh = try ha.alloc(f16, n);
         @memset(suh, @as(f16, 1.0));
         @memset(svh, @as(f16, 1.0));
-        const x = try alloc.alloc(f32, m * k);
-        defer alloc.free(x);
-        const y = try alloc.alloc(f32, m * n);
-        defer alloc.free(y);
+        const x = try ha.alloc(f32, m * k);
+        const y = try ha.alloc(f32, m * n);
         for (x) |*v| v.* = (rand.float(f32) - 0.5);
 
         const w = m5_ops.Pair1{ .trellis_pm = trellis, .suh = suh, .svh = svh, .n = rate };
-        // Warmup baseline
         try ref_ops.pair1LinearFwd(w, x, y);
-        const iters: usize = 5;
         const t0 = std.Io.Clock.awake.now(std.testing.io);
         for (0..iters) |_| try ref_ops.pair1LinearFwd(w, x, y);
-        const t1 = std.Io.Clock.awake.now(std.testing.io);
-        const base_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / (@as(f64, iters) * 1e6);
+        const base_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds)) / (@as(f64, iters) * 1e6);
 
-        // Warmup + time fused NAX
-        const e_x = try ctx.acquirePooled(x.len * 4);
-        defer ctx.releasePooled(e_x);
-        const e_tr = try ctx.acquirePooled(trellis.len * 2);
-        defer ctx.releasePooled(e_tr);
-        const e_suh = try ctx.acquirePooled(suh.len * 2);
-        defer ctx.releasePooled(e_suh);
-        const e_svh = try ctx.acquirePooled(svh.len * 2);
-        defer ctx.releasePooled(e_svh);
-        const e_y = try ctx.acquirePooled(y.len * 4);
-        defer ctx.releasePooled(e_y);
+        const e_x = try arena.upload(x);
+        const e_tr = try arena.upload(trellis);
+        const e_suh = try arena.upload(suh);
+        const e_svh = try arena.upload(svh);
+        const e_y = try arena.alloc(f32, y.len);
         const fsz = pair1FwdScratchBytes(m, k, n);
-        const e_sa = try ctx.acquirePooled(fsz.a_bf16_bytes);
-        defer ctx.releasePooled(e_sa);
-        const e_sb = try ctx.acquirePooled(fsz.b_f32_bytes);
-        defer ctx.releasePooled(e_sb);
-        uploadSlice(e_x, x);
-        uploadSlice(e_tr, trellis);
-        uploadSlice(e_suh, suh);
-        uploadSlice(e_svh, svh);
-
+        const e_sa = try arena.allocBytes(fsz.a_bf16_bytes);
+        const e_sb = try arena.allocBytes(fsz.b_f32_bytes);
         {
             const pass = ctx.begin();
-            try pair1Fwd(&ctx, pass, spec, m, boundOf(e_x), boundOf(e_tr), boundOf(e_suh), boundOf(e_svh), boundOf(e_y), null, boundOf(e_sa), boundOf(e_sb), false);
+            try pair1Fwd(&ctx, pass, spec, m, e_x.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_y.bound(), null, e_sa.bound(), e_sb.bound(), false);
             try pass.commit().wait();
         }
-        const nax_iters: usize = 20;
         const t2 = std.Io.Clock.awake.now(std.testing.io);
         {
             const pass = ctx.begin();
-            for (0..nax_iters) |_| {
-                try pair1Fwd(&ctx, pass, spec, m, boundOf(e_x), boundOf(e_tr), boundOf(e_suh), boundOf(e_svh), boundOf(e_y), null, boundOf(e_sa), boundOf(e_sb), false);
-            }
+            for (0..nax_iters) |_| try pair1Fwd(&ctx, pass, spec, m, e_x.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_y.bound(), null, e_sa.bound(), e_sb.bound(), false);
             try pass.commit().wait();
         }
-        const t3 = std.Io.Clock.awake.now(std.testing.io);
-        const nax_ms = @as(f64, @floatFromInt(t2.durationTo(t3).nanoseconds)) / (@as(f64, nax_iters) * 1e6);
+        const nax_ms = @as(f64, @floatFromInt(t2.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds)) / (@as(f64, nax_iters) * 1e6);
         const flops = 2.0 * @as(f64, m) * @as(f64, k) * @as(f64, n);
         const bytes = @as(f64, @floatFromInt(trellis.len * 2 + x.len * 4 + y.len * 4));
-        std.debug.print(
-            "\n[tune_m5_nax] PAIR1 Flash Fwd ({d}x{d}x{d}, r={d}): base={d:.2}ms  nax={d:.3}ms  speedup={d:.1}x  ({d:.1} TFLOP/s, {d:.0} GB/s)\n",
-            .{ m, k, n, rate, base_ms, nax_ms, base_ms / nax_ms, flops / (nax_ms * 1e9), bytes / (nax_ms * 1e6) },
-        );
+        std.debug.print("\n[tune_m5_nax] PAIR1 Flash Fwd ({d}x{d}x{d}, r={d}): base={d:.2}ms  nax={d:.3}ms  speedup={d:.1}x  ({d:.1} TFLOP/s, {d:.0} GB/s)\n", .{ m, k, n, rate, base_ms, nax_ms, base_ms / nax_ms, flops / (nax_ms * 1e9), bytes / (nax_ms * 1e6) });
 
-        // PAIR1 Flash Backward (dX + d_suh + d_svh)
-        const dx = try alloc.alloc(f32, m * k);
-        defer alloc.free(dx);
-        const dsu = try alloc.alloc(f32, k);
-        defer alloc.free(dsu);
-        const dsv = try alloc.alloc(f32, n);
-        defer alloc.free(dsv);
+        const dx = try ha.alloc(f32, m * k);
+        const dsu = try ha.alloc(f32, k);
+        const dsv = try ha.alloc(f32, n);
         try ref_ops.pair1LinearBwd(w, x, y, dx, dsv, dsu);
         const tb0 = std.Io.Clock.awake.now(std.testing.io);
         for (0..iters) |_| try ref_ops.pair1LinearBwd(w, x, y, dx, dsv, dsu);
-        const tb1 = std.Io.Clock.awake.now(std.testing.io);
-        const base_bwd_ms = @as(f64, @floatFromInt(tb0.durationTo(tb1).nanoseconds)) / (@as(f64, iters) * 1e6);
+        const base_bwd_ms = @as(f64, @floatFromInt(tb0.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds)) / (@as(f64, iters) * 1e6);
 
         const bsz = pair1BwdScratchBytes(m, k, n);
-        const e_db = try ctx.acquirePooled(bsz.db_bf16_bytes);
-        defer ctx.releasePooled(e_db);
-        const e_da = try ctx.acquirePooled(bsz.da_f32_bytes);
-        defer ctx.releasePooled(e_da);
-        const e_dx = try ctx.acquirePooled(dx.len * 4);
-        defer ctx.releasePooled(e_dx);
-        const e_ri = try ctx.acquirePooled(dx.len * 4);
-        defer ctx.releasePooled(e_ri);
-        const e_dsu = try ctx.acquirePooled(dsu.len * 4);
-        defer ctx.releasePooled(e_dsu);
-        const e_dsv = try ctx.acquirePooled(dsv.len * 4);
-        defer ctx.releasePooled(e_dsv);
+        const e_db = try arena.allocBytes(bsz.db_bf16_bytes);
+        const e_da = try arena.allocBytes(bsz.da_f32_bytes);
+        const e_dx = try arena.alloc(f32, dx.len);
+        const e_ri = try arena.alloc(f32, dx.len);
+        const e_dsu = try arena.alloc(f32, dsu.len);
+        const e_dsv = try arena.alloc(f32, dsv.len);
         const tb2 = std.Io.Clock.awake.now(std.testing.io);
         {
             const pass = ctx.begin();
             for (0..nax_iters) |_| {
-                try pair1BwdX(&ctx, pass, spec, m, boundOf(e_y), boundOf(e_tr), boundOf(e_suh), boundOf(e_svh), boundOf(e_dx), boundOf(e_ri), boundOf(e_db), boundOf(e_da), false);
+                try pair1BwdX(&ctx, pass, spec, m, e_y.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_dx.bound(), e_ri.bound(), e_db.bound(), e_da.bound(), false);
                 pass.memoryBarrier();
-                try pair1BwdScales(&ctx, pass, spec, m, boundOf(e_x), boundOf(e_ri), boundOf(e_dsu), boundOf(e_y), boundOf(e_y), boundOf(e_dsv), false);
+                try pair1BwdScales(&ctx, pass, spec, m, e_x.bound(), e_ri.bound(), e_dsu.bound(), e_y.bound(), e_y.bound(), e_dsv.bound(), false);
             }
             try pass.commit().wait();
         }
-        const tb3 = std.Io.Clock.awake.now(std.testing.io);
-        const nax_bwd_ms = @as(f64, @floatFromInt(tb2.durationTo(tb3).nanoseconds)) / (@as(f64, nax_iters) * 1e6);
-        std.debug.print(
-            "[tune_m5_nax] PAIR1 Flash Bwd ({d}x{d}x{d}, r={d}): base={d:.2}ms  nax={d:.3}ms  speedup={d:.1}x\n",
-            .{ m, k, n, rate, base_bwd_ms, nax_bwd_ms, base_bwd_ms / nax_bwd_ms },
-        );
+        const nax_bwd_ms = @as(f64, @floatFromInt(tb2.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds)) / (@as(f64, nax_iters) * 1e6);
+        std.debug.print("[tune_m5_nax] PAIR1 Flash Bwd ({d}x{d}x{d}, r={d}): base={d:.2}ms  nax={d:.3}ms  speedup={d:.1}x\n", .{ m, k, n, rate, base_bwd_ms, nax_bwd_ms, base_bwd_ms / nax_bwd_ms });
     }
 
     // 2. FAST6-G1 Flash trunk/head chunk shape: M=256, K=5632, N=4096
     {
+        defer arena.reset();
         const m: usize = 256;
         const k: usize = 5632;
         const n: usize = 4096;
         const spec = try Fast6Spec.init(k, n);
-        const words = try alloc.alloc(i32, n * spec.k_words);
-        defer alloc.free(words);
+        const words = try ha.alloc(i32, n * spec.k_words);
         rand.bytes(std.mem.sliceAsBytes(words));
-        const scales = try alloc.alloc(f32, n);
-        defer alloc.free(scales);
+        const scales = try ha.alloc(f32, n);
         @memset(scales, 0.005);
-        const x = try alloc.alloc(f32, m * k);
-        defer alloc.free(x);
-        const y = try alloc.alloc(f32, m * n);
-        defer alloc.free(y);
+        const x = try ha.alloc(f32, m * k);
+        const y = try ha.alloc(f32, m * n);
         for (x) |*v| v.* = (rand.float(f32) - 0.5);
 
         const w = m5_ops.Fast6{ .words = words, .scales = scales, .dim = k };
         try ref_ops.fast6G1LinearFwd(w, x, y);
-        const iters: usize = 5;
         const t0 = std.Io.Clock.awake.now(std.testing.io);
         for (0..iters) |_| try ref_ops.fast6G1LinearFwd(w, x, y);
-        const t1 = std.Io.Clock.awake.now(std.testing.io);
-        const base_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / (@as(f64, iters) * 1e6);
+        const base_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds)) / (@as(f64, iters) * 1e6);
 
-        const e_x = try ctx.acquirePooled(x.len * 4);
-        defer ctx.releasePooled(e_x);
-        const e_w = try ctx.acquirePooled(words.len * 4);
-        defer ctx.releasePooled(e_w);
-        const e_sc = try ctx.acquirePooled(scales.len * 4);
-        defer ctx.releasePooled(e_sc);
-        const e_y = try ctx.acquirePooled(y.len * 4);
-        defer ctx.releasePooled(e_y);
-        const e_sx = try ctx.acquirePooled(fast6FwdScratchBytes(m, k));
-        defer ctx.releasePooled(e_sx);
-        uploadSlice(e_x, x);
-        uploadSlice(e_w, words);
-        uploadSlice(e_sc, scales);
-
+        const e_x = try arena.upload(x);
+        const e_w = try arena.upload(words);
+        const e_sc = try arena.upload(scales);
+        const e_y = try arena.alloc(f32, y.len);
+        const e_sx = try arena.allocBytes(fast6FwdScratchBytes(m, k));
         {
             const pass = ctx.begin();
-            try fast6Fwd(&ctx, pass, spec, m, boundOf(e_x), boundOf(e_w), boundOf(e_sc), boundOf(e_y), boundOf(e_sx), false);
+            try fast6Fwd(&ctx, pass, spec, m, e_x.bound(), e_w.bound(), e_sc.bound(), e_y.bound(), e_sx.bound(), false);
             try pass.commit().wait();
         }
-        const nax_iters: usize = 20;
         const t2 = std.Io.Clock.awake.now(std.testing.io);
         {
             const pass = ctx.begin();
-            for (0..nax_iters) |_| {
-                try fast6Fwd(&ctx, pass, spec, m, boundOf(e_x), boundOf(e_w), boundOf(e_sc), boundOf(e_y), boundOf(e_sx), false);
-            }
+            for (0..nax_iters) |_| try fast6Fwd(&ctx, pass, spec, m, e_x.bound(), e_w.bound(), e_sc.bound(), e_y.bound(), e_sx.bound(), false);
             try pass.commit().wait();
         }
-        const t3 = std.Io.Clock.awake.now(std.testing.io);
-        const nax_ms = @as(f64, @floatFromInt(t2.durationTo(t3).nanoseconds)) / (@as(f64, nax_iters) * 1e6);
+        const nax_ms = @as(f64, @floatFromInt(t2.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds)) / (@as(f64, nax_iters) * 1e6);
         const flops = 2.0 * @as(f64, m) * @as(f64, k) * @as(f64, n);
         const bytes = @as(f64, @floatFromInt(words.len * 4 + x.len * 4 + y.len * 4));
-        std.debug.print(
-            "[tune_m5_nax] FAST6-G1 Flash Fwd ({d}x{d}x{d}): base={d:.2}ms  nax={d:.3}ms  speedup={d:.1}x  ({d:.1} TFLOP/s, {d:.0} GB/s)\n",
-            .{ m, k, n, base_ms, nax_ms, base_ms / nax_ms, flops / (nax_ms * 1e9), bytes / (nax_ms * 1e6) },
-        );
+        std.debug.print("[tune_m5_nax] FAST6-G1 Flash Fwd ({d}x{d}x{d}): base={d:.2}ms  nax={d:.3}ms  speedup={d:.1}x  ({d:.1} TFLOP/s, {d:.0} GB/s)\n", .{ m, k, n, base_ms, nax_ms, base_ms / nax_ms, flops / (nax_ms * 1e9), bytes / (nax_ms * 1e6) });
 
-        // FAST6-G1 Flash Backward (dX + dScales)
-        const dx = try alloc.alloc(f32, m * k);
-        defer alloc.free(dx);
-        const ds = try alloc.alloc(f32, n);
-        defer alloc.free(ds);
+        const dx = try ha.alloc(f32, m * k);
+        const ds = try ha.alloc(f32, n);
         try ref_ops.fast6G1LinearBwd(w, x, y, dx, ds);
         const tb0 = std.Io.Clock.awake.now(std.testing.io);
         for (0..iters) |_| try ref_ops.fast6G1LinearBwd(w, x, y, dx, ds);
-        const tb1 = std.Io.Clock.awake.now(std.testing.io);
-        const base_bwd_ms = @as(f64, @floatFromInt(tb0.durationTo(tb1).nanoseconds)) / (@as(f64, iters) * 1e6);
+        const base_bwd_ms = @as(f64, @floatFromInt(tb0.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds)) / (@as(f64, iters) * 1e6);
 
         const bsz = fast6BwdXScratchBytes(m, k, n);
-        const e_sdy = try ctx.acquirePooled(bsz.dy_bf16_bytes);
-        defer ctx.releasePooled(e_sdy);
-        const e_sdx = try ctx.acquirePooled(bsz.dx_rot_f32_bytes);
-        defer ctx.releasePooled(e_sdx);
-        const e_dx = try ctx.acquirePooled(dx.len * 4);
-        defer ctx.releasePooled(e_dx);
-        const e_ds = try ctx.acquirePooled(ds.len * 4);
-        defer ctx.releasePooled(e_ds);
+        const e_sdy = try arena.allocBytes(bsz.dy_bf16_bytes);
+        const e_sdx = try arena.allocBytes(bsz.dx_rot_f32_bytes);
+        const e_dx = try arena.alloc(f32, dx.len);
+        const e_ds = try arena.alloc(f32, ds.len);
         const tb2 = std.Io.Clock.awake.now(std.testing.io);
         {
             const pass = ctx.begin();
             for (0..nax_iters) |_| {
-                try fast6BwdX(&ctx, pass, spec, m, boundOf(e_y), boundOf(e_w), boundOf(e_sc), boundOf(e_dx), boundOf(e_sdy), boundOf(e_sdx), false);
+                try fast6BwdX(&ctx, pass, spec, m, e_y.bound(), e_w.bound(), e_sc.bound(), e_dx.bound(), e_sdy.bound(), e_sdx.bound(), false);
                 pass.memoryBarrier();
-                try fast6BwdScales(&ctx, pass, spec, m, boundOf(e_x), boundOf(e_y), boundOf(e_w), boundOf(e_ds), boundOf(e_sx), false);
+                try fast6BwdScales(&ctx, pass, spec, m, e_x.bound(), e_y.bound(), e_w.bound(), e_ds.bound(), e_sx.bound(), false);
             }
             try pass.commit().wait();
         }
-        const tb3 = std.Io.Clock.awake.now(std.testing.io);
-        const nax_bwd_ms = @as(f64, @floatFromInt(tb2.durationTo(tb3).nanoseconds)) / (@as(f64, nax_iters) * 1e6);
-        std.debug.print(
-            "[tune_m5_nax] FAST6-G1 Flash Bwd ({d}x{d}x{d}): base={d:.2}ms  nax={d:.3}ms  speedup={d:.1}x\n",
-            .{ m, k, n, base_bwd_ms, nax_bwd_ms, base_bwd_ms / nax_bwd_ms },
-        );
+        const nax_bwd_ms = @as(f64, @floatFromInt(tb2.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds)) / (@as(f64, nax_iters) * 1e6);
+        std.debug.print("[tune_m5_nax] FAST6-G1 Flash Bwd ({d}x{d}x{d}): base={d:.2}ms  nax={d:.3}ms  speedup={d:.1}x\n", .{ m, k, n, base_bwd_ms, nax_bwd_ms, base_bwd_ms / nax_bwd_ms });
     }
 }
