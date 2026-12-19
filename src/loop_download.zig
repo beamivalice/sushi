@@ -1123,7 +1123,26 @@ fn parseCheckModelId(arena: Allocator, body: []const u8) error{InvalidRequest}!?
     return mv.string;
 }
 
+/// Starts a loop adapter download only if `entry` is still listed in `registry` and not mid-delete.
+/// Holds `registry.mutex` across the check and `startDownload` (lock order: `registry.mutex -> loop_download.mu`)
+/// so a concurrent `deleteModelWithSettings` cannot race with spawning a download worker.
+fn startDownloadIfListed(
+    io: std.Io,
+    registry: *ModelRegistry,
+    entry: *model_registry_mod.LoadedModel,
+    model_id: []const u8,
+    model_path: []const u8,
+    cat_entry: *const loop_spec.CatalogEntry,
+    is_update: bool,
+) !StartOutcome {
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    if (!registry.listsLocked(entry) or entry.deleting) return error.UnknownModelId;
+    return startDownload(io, model_id, model_path, cat_entry, is_update);
+}
+
 const ResolvedModel = struct {
+    entry: *model_registry_mod.LoadedModel,
     path: []const u8,
     arch: []const u8,
     from_hf_cache: bool,
@@ -1144,7 +1163,7 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
-        if (entry.deleting) return error.UnknownModelId;
+        if (!registry.listsLocked(entry) or entry.deleting) return error.UnknownModelId;
         model_path = try arena.dupe(u8, entry.path);
         arch_hint = try arena.dupe(u8, entry.archHint());
         from_hf_cache = entry.from_hf_cache;
@@ -1183,6 +1202,7 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
         hidden_size = sm.hidden_size;
     }
     return .{
+        .entry = entry,
         .path = model_path,
         .arch = effective_arch,
         .from_hf_cache = from_hf_cache,
@@ -1248,7 +1268,8 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
         }
     }
 
-    const outcome = startDownload(stream.io, req.model, rm.path, cat_entry, is_update) catch |err| switch (err) {
+    const outcome = startDownloadIfListed(stream.io, registry, rm.entry, req.model, rm.path, cat_entry, is_update) catch |err| switch (err) {
+        error.UnknownModelId => return http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404),
         error.ShuttingDown => return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
         else => return http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Could not start loop adapter download", 500),
     };
@@ -1804,4 +1825,36 @@ test "loop_download: failed upstream checks retry after 5 min while successful c
     try testing.expect(!upstreamStale(&c, t0 + upstream_fail_ttl_ms));
     try testing.expect(!upstreamStale(&c, t0 + upstream_ttl_ms - 1));
     try testing.expect(upstreamStale(&c, t0 + upstream_ttl_ms));
+}
+
+test "loop_download: startDownloadIfListed refuses deleting or retired entries under registry.mutex" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const model_dir = try std.fmt.allocPrint(testing.allocator, "{s}/model", .{root});
+    defer testing.allocator.free(model_dir);
+
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", model_dir, 100);
+    const cat_entry = &loop_spec.official_catalog[0];
+
+    entry.deleting = true;
+    try expectError(error.UnknownModelId, startDownloadIfListed(io, reg, entry, "m", model_dir, cat_entry, false));
+    entry.deleting = false;
+
+    // Simulate a retired entry (removed from `entries`, pointer kept alive in `retired`).
+    reg.mutex.lockUncancelable(io);
+    _ = reg.entries.remove("m");
+    try reg.retired.append(reg.allocator, entry);
+    reg.mutex.unlock(io);
+    try expectError(error.UnknownModelId, startDownloadIfListed(io, reg, entry, "m", model_dir, cat_entry, false));
+
+    lock();
+    const count = jobs.items.len;
+    unlock();
+    try testing.expectEqual(@as(usize, 0), count);
 }

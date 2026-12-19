@@ -410,6 +410,7 @@ pub fn parseModelAlias(text: []const u8) AliasError![]const u8 {
         "sushi",
         "load-preview",
         "rescan",
+        "delete",
         "loop/download",
         "loop/check",
     };
@@ -596,6 +597,7 @@ test "flag value: parseModelAlias accepts harness model IDs and rejects invalid/
         "sushi",
         "load-preview",
         "rescan",
+        "delete",
         "loop/download",
         "loop/check",
     }) |res| {
