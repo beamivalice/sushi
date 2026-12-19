@@ -52,6 +52,7 @@ pub const specs = [_]custom.KernelSpec{.{
     \\float4 s0 = COLD ? float4(0.f) : state4[size_t(i0) * 32u + lane];
     \\float4 s1 = COLD ? float4(0.f) : state4[size_t(i0 + 1u) * 32u + lane];
     \\const float rate = -metal::precise::exp(alog[head]);
+    \\const float dt_bias = bias[head];
     \\for (uint t0 = 0u; t0 < T; t0 += 4u) {
     \\  const uint tb = min(4u, T - t0);
     \\  // Each SIMD group copies one contiguous Q or K vector per pass (2 full passes for tb==4).
@@ -77,7 +78,7 @@ pub const specs = [_]custom.KernelSpec{.{
     \\      v0[h] = vp.x;
     \\      v1[h] = vp.y;
     \\    }
-    \\    float x = float(decay[(PACKED ? row_t * 772u + 768u : row_t) * h_cnt + head]) + bias[head];
+    \\    float x = float(decay[(PACKED ? row_t * 772u + 768u : row_t) * h_cnt + head]) + dt_bias;
     \\    float g = rate * (x > 20.f ? x : metal::precise::log(1.f + metal::precise::exp(x)));
     \\    if (BOUNDED) g = max(g, as_type<float>(LOWER));
     \\    dec = metal::precise::exp(g);
@@ -96,7 +97,7 @@ pub const specs = [_]custom.KernelSpec{.{
     ++ "\n" ++ dt_body ++ "\n" ++
         \\    }
         \\  }
-        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\}
         \\state4[size_t(i0) * 32u + lane] = s0;
         \\state4[size_t(i0 + 1u) * 32u + lane] = s1;

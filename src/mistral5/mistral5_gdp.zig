@@ -171,9 +171,23 @@ pub const conv_setup =
     \\const size_t src_col = PACKED || c < q_dim ? c : (c < qk_dim ? c - q_dim : c - qk_dim);
 ;
 pub const conv_filter =
-    \\for (uint j=0; j<4; ++j) {
-    \\  float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[c+j]);
-    \\  for (uint r=0; r<4; ++r) w[r][j] = taps[r];
+    \\if ((reinterpret_cast<size_t>(filter) & 15u) == 0u) {
+    \\  const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + (c >> 1);
+    \\  const uint4 f0 = fptr[0];
+    \\  const uint4 f1 = fptr[1];
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint r=0; r<4; ++r) {
+    \\    w[r] = float4(
+    \\      float(as_type<bfloat4>(f0.xy)[r]),
+    \\      float(as_type<bfloat4>(f0.zw)[r]),
+    \\      float(as_type<bfloat4>(f1.xy)[r]),
+    \\      float(as_type<bfloat4>(f1.zw)[r]));
+    \\  }
+    \\} else {
+    \\  for (uint j=0; j<4; ++j) {
+    \\    float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[c+j]);
+    \\    for (uint r=0; r<4; ++r) w[r][j] = taps[r];
+    \\  }
     \\}
 ;
 const conv_init = conv_setup ++ "\n" ++
@@ -218,23 +232,28 @@ const step_init =
     \\const device float4* z4 = reinterpret_cast<const device float4*>(z);
     \\float4 s = COLD ? float4(0.f) : state4[i*32+lane];
     \\const float rate = -metal::precise::exp(alog[head]);
+    \\const float dt_bias = bias[head];
+    \\const size_t q_base = size_t(head * 32u) + lane;
+    \\const size_t k_base = q_dim / 4 + size_t(head * 96u) + lane;
+    \\const size_t v_base = qk_dim + size_t(head * 192u) + (i & 63u);
+    \\const uint head_b = head * 3u;
 ;
 const step_row =
     \\  const size_t base = size_t(t)*ch;
-    \\  float x = float(decay[(PACKED ? size_t(t)*772u+768u : size_t(t))*h_cnt+head]) + bias[head];
+    \\  float x = float(decay[(PACKED ? size_t(t)*772u+768u : size_t(t))*h_cnt+head]) + dt_bias;
     \\  float g = rate * (x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
     \\  if (BOUNDED) g = max(g,as_type<float>(LOWER));
     \\  s *= metal::precise::exp(g);
+    \\  const size_t b_base = (PACKED ? size_t(t)*772u+769u : size_t(t)*3u)*h_cnt+head_b;
     \\  #pragma clang loop unroll(full)
     \\  for (uint h=0; h<3; ++h) {
-    \\    uint u = head*3+h;
-    \\    float4 key = z4[(base+q_dim)/4+32u*u+lane];
-    \\    float v = z[base+qk_dim+size_t(64u*u)+(i%64)];
-    \\    float b = 1.f/(1.f+metal::precise::exp(-float(beta[(PACKED ? size_t(t)*772u+769u : size_t(t)*3u)*h_cnt+u])));
+    \\    float4 key = z4[base/4+k_base+32u*h];
+    \\    float v = z[base+v_base+size_t(64u*h)];
+    \\    float b = 1.f/(1.f+metal::precise::exp(-float(beta[b_base+h])));
     \\    float delta = (v-simd_sum(dot(s,key)))*b;
     \\    s = fma(key,float4(delta),s);
     \\  }
-    \\  float4 q = z4[base/4+32u*head+lane];
+    \\  float4 q = z4[base/4+q_base];
     \\  float y = simd_sum(dot(s,q));
     \\  if (!lane) result[size_t(t)*out_dim+i]=y;
     \\}
