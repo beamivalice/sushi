@@ -123,6 +123,7 @@ pub const CfgCache = struct {
     used: [CFG_CACHE_CAP]u64 = @splat(0),
     slots: [CFG_CACHE_CAP]Slot = undefined,
     len: u8 = 0,
+    last: u8 = 0,
     tick: u64 = 0,
     builds: usize = 0,
     evictions: usize = 0,
@@ -194,9 +195,15 @@ pub const CfgCache = struct {
             return .{ .cfg = try buildConfig(outs, grid_i, tg_i, ints, dts), .cached = false };
         }
         const eng = mlx.engine.enabled;
+        if (self.len > 0 and self.slots[self.last].matches(eng, outs, grid_i, tg_i, ints, dts)) {
+            self.tick +%= 1;
+            self.used[self.last] = self.tick;
+            return .{ .cfg = self.slots[self.last].cfg, .cached = true };
+        }
         const h = hashKey(eng, outs, grid_i, tg_i, ints, dts);
         for (self.hashes[0..self.len], 0..) |sh, i| {
             if (sh == h and self.slots[i].matches(eng, outs, grid_i, tg_i, ints, dts)) {
+                self.last = @intCast(i);
                 self.tick +%= 1;
                 self.used[i] = self.tick;
                 return .{ .cfg = self.slots[i].cfg, .cached = true };
@@ -218,6 +225,7 @@ pub const CfgCache = struct {
         };
         self.slots[idx].fill(cfg, eng, outs, grid_i, tg_i, ints, dts);
         self.hashes[idx] = h;
+        self.last = @intCast(idx);
         self.tick +%= 1;
         self.used[idx] = self.tick;
         self.builds += 1;

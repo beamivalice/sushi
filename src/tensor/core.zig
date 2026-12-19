@@ -812,10 +812,7 @@ fn dropStore(store: *Store) void {
     const s = &state.?;
     if (recordingOn()) noteDeath(store);
     switch (store.origin) {
-        .dry => |scratch| {
-            if (scratch) |b| storage.freeDryScratch(b);
-            gpa.destroy(store);
-        },
+        .dry => storage.recycleDryStore(store),
         .pool => |class| s.pool.dropPoolStore(store, class, &s.sched, execEnv(s), &peaks, peak_trace_hook, free_cap),
         .held => {},
         .arena => |a| arena_mgr.dropArenaStore(store, a.owner, a.at, a.len, a.host, &s.sched, execEnv(s), &arena_check.inner),

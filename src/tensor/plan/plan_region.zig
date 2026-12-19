@@ -548,25 +548,29 @@ pub fn needSplit(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, guard:
 }
 
 const HostEntry = struct { end: u64, death: u32 };
+const Place = struct { lo: u64 = 0, hi: u64 = 0 };
 
 const Walk = struct {
     gpa: std.mem.Allocator,
     t: *const Trace,
     alignment: u64,
     guard: u64,
-    places: std.AutoHashMapUnmanaged(trace_mod.Ref, [2]u64) = .empty,
+    places: []Place = &.{},
     split: Split,
     host_live: std.AutoHashMapUnmanaged(trace_mod.Ref, HostEntry) = .empty,
     host_top: u64 = 0,
     host_high: u64 = 0,
 
     fn deinit(w: *Walk) void {
-        w.places.deinit(w.gpa);
+        if (w.places.len > 0) w.gpa.free(w.places);
         w.split.deinit(w.gpa);
         w.host_live.deinit(w.gpa);
     }
 
     fn run(w: *Walk) Error!void {
+        if (w.t.asks.len > 0) {
+            w.places = try w.gpa.alloc(Place, w.t.asks.len);
+        }
         for (w.t.events) |ev| switch (ev) {
             .ask => |ref| try w.ask(ref),
             .free => |ref| try w.free(ref),
@@ -596,13 +600,18 @@ const Walk = struct {
         }
         const len = aligned + w.guard;
         const got = w.split.take(len);
-        try w.places.put(w.gpa, ref, .{ got.at, got.at + len });
+        w.places[ref] = .{ .lo = got.at, .hi = got.at + len };
     }
 
     fn free(w: *Walk, ref: trace_mod.Ref) Error!void {
-        if (w.host_live.remove(ref)) return;
-        const p = w.places.fetchRemove(ref) orelse return;
-        try w.split.give(w.gpa, p.value[0], p.value[1], 0);
+        const a = w.t.asks[ref];
+        if (a.external) return;
+        if (a.host) {
+            _ = w.host_live.remove(ref);
+            return;
+        }
+        const p = w.places[ref];
+        try w.split.give(w.gpa, p.lo, p.hi, 0);
     }
 };
 

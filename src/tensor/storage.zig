@@ -442,6 +442,19 @@ pub const test_host_alloc = struct {
 /// The address of a dry ask with no bytes, which nothing may read.
 pub const dry_ptr: [*]u8 = @ptrFromInt(page_bytes);
 
+var dry_store_pool: std.ArrayList(*Store) = .empty;
+
+pub fn deinitDryStorePool() void {
+    for (dry_store_pool.items) |s| gpa.destroy(s);
+    dry_store_pool.deinit(gpa);
+    dry_store_pool = .empty;
+}
+
+pub fn recycleDryStore(store: *Store) void {
+    if (store.origin.dry) |b| freeDryScratch(b);
+    dry_store_pool.append(gpa, store) catch gpa.destroy(store);
+}
+
 /// A dry host ask this large takes whole pages, which the system hands out zeroed and backs only as they are touched:
 /// a state reserved for a long context is written by no host in a dry recording, and zeroing it each probe was most of
 /// a plan build's time.
@@ -467,8 +480,8 @@ pub fn freeDryScratch(b: []u8) void {
 }
 
 pub fn dryStore(len: usize, for_host: bool) Error!*Store {
-    const store = gpa.create(Store) catch return error.OutOfMemory;
-    errdefer gpa.destroy(store);
+    const store = dry_store_pool.pop() orelse (gpa.create(Store) catch return error.OutOfMemory);
+    errdefer dry_store_pool.append(gpa, store) catch gpa.destroy(store);
     // Zeros until its filler writes it, so a read before the fill gives the same bytes every run.
     const scratch: ?[]u8 = if (for_host) try dryScratch(len) else null;
     store.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = if (scratch) |b| b.ptr else dry_ptr, .len = len, .origin = .{ .dry = scratch } };
