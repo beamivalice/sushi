@@ -489,6 +489,7 @@ test "adaptive embedding writes match the projection oracle before hc broadcast"
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
+    defer @import("dsv41_projection.zig").clearDirCache();
     const host = mlx.engine.enter(mlx.engine.stream());
     defer host.end();
     var sc = @import("dsv41_scope.zig").Scope.plain(std.testing.allocator, mlx.engine.stream());
@@ -610,9 +611,9 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
         core.resetKernelProfile();
         defer core.resetKernelProfile();
         proj.spans = &.{ .{ .active = act5120, .rows = 2 }, .{ .active = act5120, .rows = 2 } };
-        const out = try proj.write(&sc, x_dt, null);
+        const abl_out = try proj.write(&sc, x_dt, null);
         proj.spans = saved;
-        const got = try scopes.hostF32(try sc.astype(out, .float32));
+        const got = try scopes.hostF32(try sc.astype(abl_out, .float32));
         try core.sync();
         var dispatches: u64 = 0;
         for (core.kernelProfile()) |k| {
@@ -622,6 +623,60 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
         const tol: f32 = if (dt == .float32) 1e-4 else 5e-2;
         for (want, got) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, tol);
     }
+
+    // Two non-null spans differing in strength or direction must project each span independently (no uniform shortcut).
+    const dir_b = try std.testing.allocator.alloc(f32, D);
+    defer std.testing.allocator.free(dir_b);
+    @memset(dir_b, 0);
+    dir_b[0] = -0.5;
+    dir_b[1700] = 0.5;
+    dir_b[3400] = -0.5;
+    dir_b[5119] = 0.5;
+    const act_strong: abl.Active = .{ .direction = dir_buf, .strength = 1.0, .hash = 0x12345678, .profile_idx = 0 };
+    const act_b: abl.Active = .{ .direction = dir_b, .strength = 0.75, .hash = 0x87654321, .profile_idx = 1 };
+    const x_f32_5120 = try sc.floats(x_buf, &.{ @intCast(n_rows), @intCast(D) });
+    for ([_]struct { a: abl.Active, b: abl.Active }{
+        .{ .a = act5120, .b = act_strong },
+        .{ .a = act5120, .b = act_b },
+    }) |pair| {
+        const want_pair = try std.testing.allocator.dupe(f32, x_buf);
+        defer std.testing.allocator.free(want_pair);
+        abl.projectRows(want_pair[0 .. 2 * D], D, pair.a.direction, pair.a.strength);
+        abl.projectRows(want_pair[2 * D ..], D, pair.b.direction, pair.b.strength);
+        proj.spans = &.{ .{ .active = pair.a, .rows = 2 }, .{ .active = pair.b, .rows = 2 } };
+        const got_pair = try scopes.hostF32(try proj.write(&sc, x_f32_5120, null));
+        proj.spans = saved;
+        for (want_pair, got_pair) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
+    }
+
+    // Same-length directions keyed by hash/ptr + ring eviction across 5 distinct entries (4-slot cache).
+    var extra_dirs: [5][]f32 = undefined;
+    var extra_acts: [5]abl.Active = undefined;
+    for (&extra_dirs, &extra_acts, 0..) |*dslot, *aslot, idx| {
+        dslot.* = try std.testing.allocator.alloc(f32, D);
+        @memset(dslot.*, 0);
+        dslot.*[idx * 17] = 1.0;
+        aslot.* = .{ .direction = dslot.*, .strength = 1.0, .hash = 0x2000 + idx, .profile_idx = @intCast(idx) };
+    }
+    defer for (extra_dirs) |d| std.testing.allocator.free(d);
+    const x_evict = try std.testing.allocator.alloc(f32, D);
+    defer std.testing.allocator.free(x_evict);
+    @memset(x_evict, 0);
+    for (0..5) |idx| x_evict[idx * 17] = @floatFromInt(idx + 2);
+    const x_evict_arr = try sc.floats(x_evict, &.{ 1, @intCast(D) });
+    for (extra_acts) |a_ev| {
+        const want_ev = try std.testing.allocator.dupe(f32, x_evict);
+        defer std.testing.allocator.free(want_ev);
+        abl.projectRows(want_ev, D, a_ev.direction, a_ev.strength);
+        const got_ev = try scopes.hostF32(try proj.project(&sc, x_evict_arr, a_ev));
+        for (want_ev, got_ev) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
+    }
+    // Re-query entry 0 after eviction by entry 4 to prove both lookup key and evicted-slot replacement.
+    const want_e0 = try std.testing.allocator.dupe(f32, x_evict);
+    defer std.testing.allocator.free(want_e0);
+    abl.projectRows(want_e0, D, extra_acts[0].direction, extra_acts[0].strength);
+    const got_e0 = try scopes.hostF32(try proj.project(&sc, x_evict_arr, extra_acts[0]));
+    for (want_e0, got_e0) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
 }
 
 test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching full-width bit-for-bit" {

@@ -2281,6 +2281,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "dsv41_abl_proj",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) k.ABL_PROJ_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("OT") },

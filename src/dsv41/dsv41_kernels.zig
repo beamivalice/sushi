@@ -7839,8 +7839,8 @@ pub const ABL_PROJ_SOURCE =
     \\    const int c0 = b * TG * 4 + int(t) * 4;
     \\    const bool ok = b < blocks || (int(t) * 4 < extra);
     \\    if (ok) {
-    \\      const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + base + c0);
-    \\      const float4 dv = *(const device float4*)(dir + c0);
+    \\      const metal::vec<OT, 4> xv = dsv41_ld4(x + base + c0);
+    \\      const float4 dv = dsv41_ld4(dir + c0);
     \\      #pragma clang loop unroll(full)
     \\      for (int i = 0; i < 4; ++i) {
     \\        x_buf[b][i] = float(xv[i]);
@@ -7880,7 +7880,7 @@ pub const ABL_PROJ_SOURCE =
     \\}
 ;
 
-var abl_proj_def = Def{ .name = "dsv41_abl_proj", .ins = &.{ "x", "dir", "cst" }, .outs = &.{"out"}, .source = ABL_PROJ_SOURCE };
+var abl_proj_def = Def{ .name = "dsv41_abl_proj", .ins = &.{ "x", "dir", "cst" }, .outs = &.{"out"}, .source = ABL_PROJ_SOURCE, .header = VEC_LOAD_HEADER };
 
 /// Fused directional ablation projection on `x` `[..., D]` with unit `dir` `[D]` (f32) and scalar `strength`.
 pub fn ablProject(sc: *Scope, x: A, dir: A, strength: f32) !A {
