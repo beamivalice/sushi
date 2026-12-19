@@ -676,8 +676,25 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const m = model.of(xfm) catch return null;
     const r = if (slot.request) |*req| req.as(.mistral5) orelse return null else &m.own;
     if (m.kv_offload) |rt| r.offload_rt = rt;
+    r.last_kvp_restored_entry = 0;
+    m.last_kvp_restored_entry = 0;
     m.last_restoring_req = r;
     return .{ .rec = @import("../arch/prefix.zig").recurrent("mistral5", r), .log_tag = "[mistral5-prefix]" };
+}
+
+pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
+    const m = model.of(xfm) catch return;
+    const r = if (slot.request) |*req| req.as(.mistral5) orelse return else &m.own;
+    if (m.kv_offload) |rt| r.offload_rt = rt;
+    m.last_restoring_req = r;
+}
+
+pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
+    const m = model.of(xfm) catch return;
+    const r = if (slot.request) |*req| req.as(.mistral5) orelse &m.own else &m.own;
+    m.last_kvp_restored_entry = r.last_kvp_restored_entry;
+    r.last_kvp_restored_entry = 0;
+    if (m.last_restoring_req == r) m.last_restoring_req = null;
 }
 
 test "mistral5 joined decode resident and streamed row limits" {
