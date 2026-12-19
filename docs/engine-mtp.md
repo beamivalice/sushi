@@ -85,6 +85,11 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
 
 ## Spec verify invariant
 
+Mistral 5 batches adjacent equal-width GDP verify slots in waves of up to eight.
+All waves finish writing the shared convolution output before replay takes row views,
+so later waves avoid copying the entire buffer. Each slot restores history at the kept
+prefix and either swaps in its own final state or replays the prefix from its live state.
+
 - `cache.step = prompt_len + emitted`, t1 NOT in cache on entry, verify input `[t1, draft…]`, partial-accept
   correction from ORIGINAL `verify_logits[accepted]`.
 - A block decoder checks its ENTRY token before drafting (`generate.tokenStops`); the token budget is a PRE-COMMIT

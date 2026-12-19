@@ -57,8 +57,8 @@ pub const head_rows: KernelSpec = .{
     .source = mlp.linear_rows_f32_source,
 };
 
-test "mistral5 metallib catalog resolves all 77 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 77), specs.len);
+test "mistral5 metallib catalog resolves all 79 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 79), specs.len);
     const Case = struct {
         name: []const u8,
         ins: []const custom.RuntimeInput,

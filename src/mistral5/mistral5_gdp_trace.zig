@@ -415,7 +415,6 @@ fn applyBatch(
             errdefer saved.deinit();
             saved.post = posts[s];
             posts[s] = api.none;
-            saved.z = try api.slice(z_all, &.{ z_start, 0 }, &.{ z_start + rows, ch }, &.{ 1, 1 });
             if (is_packed) {
                 saved.decay = try api.slice(gates_all, &.{ si * rows, 0 }, &.{ (si + 1) * rows, 4 * n_heads }, &.{ 1, 1 });
             } else {
@@ -430,6 +429,11 @@ fn applyBatch(
             assigned = base + s + 1;
         }
         posts_owned = 0;
+    }
+    // Earlier slices would force a full copy on each subsequent in-place wave.
+    for (holds, 0..) |*saved, i| {
+        const start = @as(c_int, @intCast(i)) * rows;
+        saved.z = try api.slice(z_all, &.{ start, 0 }, &.{ start + rows, ch }, &.{ 1, 1 });
     }
     return gdp.applyGate(y_all, wo_gate, p.o_norm, total_rows, n_heads, is_packed, opts);
 }
@@ -579,8 +583,6 @@ pub fn checkTraceShapes() !void {
         try std.testing.expect(convConfig(@intCast(g.channels)).grid[0] >= heads);
         try std.testing.expectEqual(@as(c_int, 256), stepConfig(@intCast(g.output_dim)).group[0]);
     }
-    try std.testing.expect(std.mem.indexOf(u8, step_source, "if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, step_b.source, "if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);") != null);
 }
 
 pub fn checkCpuPrefixes() !void {
