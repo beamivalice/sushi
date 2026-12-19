@@ -65,11 +65,13 @@ const decoder_header =
     \\}
     \\#define M5_HOIST_META(ptr) \
     \\    M5Meta meta=M5_META; \
+    \\    meta.mode=simd_broadcast_first(meta.mode); \
     \\    const device uchar *ptr=(meta.mode?codes:raw)+simd_broadcast_first(meta.base); \
     \\    meta.base=0; \
     \\    meta.roff=simd_broadcast_first(meta.roff); \
     \\    meta.lo=simd_broadcast_first(meta.lo); \
-    \\    meta.hi=simd_broadcast_first(meta.hi)
+    \\    meta.hi=simd_broadcast_first(meta.hi); \
+    \\    meta.table=as_type<uchar4>(simd_broadcast_first(as_type<uint>(meta.table)))
 ;
 pub const scale_header = decoder_header ++ "\n" ++ fp4_header;
 pub const fp4_header =
@@ -150,37 +152,37 @@ const group_source =
 
 pub const decode_source =
     \\uint slot=threadgroup_position_in_grid.y;
-    \\uint e=ids[slot],ns=1;
+    \\uint e=simd_broadcast_first(ids[slot]),ns=1;
     \\uint4 slots=uint4(slot);
     \\constexpr uint width=1;
 ++ "\n" ++ projection_body;
 
 const grouped_source =
-    \\uint g=6*threadgroup_position_in_grid.y,ns=groups[g+1];
+    \\uint g=6*threadgroup_position_in_grid.y,ns=simd_broadcast_first(groups[g+1]);
     \\if(!ns) return;
-    \\uint e=groups[g];
+    \\uint e=simd_broadcast_first(groups[g]);
     \\// groupSmall compacts at most 512 routes.
-    \\ushort4 slots=ushort4(uint4(groups[g+2],groups[g+3],groups[g+4],groups[g+5]));
+    \\ushort4 slots=ushort4(uint4(simd_broadcast_first(groups[g+2]),simd_broadcast_first(groups[g+3]),simd_broadcast_first(groups[g+4]),simd_broadcast_first(groups[g+5])));
     \\constexpr uint width=4;
 ++ "\n" ++ projection_body;
 
 const projection_body =
     \\uint lane=thread_index_in_simdgroup,tile=8*threadgroup_position_in_grid.x;
-    \\uint N=FUSE_ACT?expert_h[e]:uint(L),K=FUSE_ACT?uint(L):expert_h[e],blocks=K/32;
+    \\uint N=FUSE_ACT?simd_broadcast_first(expert_h[e]):uint(L),K=FUSE_ACT?uint(L):simd_broadcast_first(expert_h[e]),blocks=K/32;
     \\if(tile>=N) return;
     \\// Both projections share each activation load across two rows per half SIMD.
     \\uint lanes=16;
     \\uint col=tile+2*((32/lanes)*simdgroup_index_in_threadgroup+lane/lanes);
     \\using X4 = metal::vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>,4>;
-    \\size_t bank=size_t(offs16[e])*16;
+    \\size_t bank=size_t(simd_broadcast_first(offs16[e]))*16;
     \\M5_HOIST_META(scale_ptr);
     \\uint row_c[2]={min(col,N-1),min(col+1,N-1)};
     \\uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
     \\uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
-    \\size_t act_off[width];
+    \\uint act_off[width];
     \\#pragma unroll
     \\for(uint s=0;s<width;s++)
-    \\    act_off[s]=s<ns?(FUSE_ACT?size_t(slots[s]/uint(TOPK))*K:size_t(slots[s])*uint(PITCH)):0;
+    \\    act_off[s]=s<ns?(FUSE_ACT?(slots[s]/uint(TOPK))*K:uint(slots[s])*uint(PITCH)):0u;
     \\const device uint4 *wb=reinterpret_cast<const device uint4*>(w+bank);
     \\float2 sum[width]={};
     \\#pragma clang loop unroll(disable)
