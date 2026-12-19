@@ -906,10 +906,17 @@ fn projectThreads(path: Path, rows: c_int) c_int {
     return if (path == .decode or (path == .int8 and rows <= single_int8_rows)) 32 else 128;
 }
 
+pub const decode_tokens = 24;
+pub const decode_splits = [_]struct { min_k: comptime_int, max_rows: comptime_int, parts: comptime_int }{
+    .{ .min_k = 4096, .max_rows = 80, .parts = 4 },
+    .{ .min_k = 256, .max_rows = 160, .parts = 2 },
+};
+
 fn decodeSplitK(path: Path, second: bool, k: c_int, rows: c_int) c_int {
-    if (path != .decode or !second or rows > 160) return 1;
-    if (k >= 4096 and rows <= 80 and @rem(k, 128) == 0) return 4;
-    if (k >= 256 and @rem(k, 128) == 0) return 2;
+    if (path != .decode or !second or @rem(k, 128) != 0) return 1;
+    inline for (decode_splits) |split| {
+        if (k >= split.min_k and rows <= split.max_rows) return split.parts;
+    }
     return 1;
 }
 
@@ -991,7 +998,7 @@ pub const Layout = struct {
 fn selectPath(m: c_int, has_g17: bool) Path {
     if (m == 1) return .decode;
     if (has_g17) return .int8;
-    return if (m >= 25) .matrix else .decode;
+    return if (m > decode_tokens) .matrix else .decode;
 }
 fn bucketCapacity(rows: c_int, experts: c_int, win: c_int) c_int {
     return @min(rows, @divTrunc(rows + win - 1, win) + experts - 1);

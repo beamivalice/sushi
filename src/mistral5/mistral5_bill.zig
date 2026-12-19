@@ -264,21 +264,23 @@ fn isMultiWave(config: *const ModelConfig, c: *const Config) bool {
 
 fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const rows = chunk *| ranks;
-    const metadata = rows *| (8 * @sizeOf(u32)); // order, window and descriptor
+    const per_route = 8 * @sizeOf(u32); // order, window and descriptor
+    const metadata = rows *| per_route;
     const up = 4 * h;
     const plane = 4 * l;
-    const in_place = rows *| (up + plane);
-    if (!@import("sushi_device").current().has(.matrix_g17)) {
-        // Non-NAX decode split-K allocates 4 planes for rows <= 80 (K >= 4096) or 2 planes for rows <= 160 (K >= 256).
-        // `in_place` up (4 * h) stays live alongside the split output planes during W2.
-        const split_parts: u64 = if (h >= 4096 and h % 128 == 0 and rows <= 80)
-            4
-        else if (h >= 256 and h % 128 == 0 and rows <= 160)
-            2
-        else
-            1;
-        return metadata +| rows *| (up + split_parts * plane);
+    const pair = @import("mistral5_pair1_moe.zig");
+    const nax = @import("sushi_device").current().has(.matrix_g17);
+    // Decode runs on every device for one token. Short tails can peak at either split boundary.
+    const decode = @min(chunk, if (nax) @as(u64, 1) else pair.decode_tokens);
+    const live = @max(up * ranks, plane); // staged hidden rows during W2 or mixed output during finish
+    var peak = metadata +| chunk *| (live + plane * ranks);
+    inline for (pair.decode_splits) |split| {
+        if (h >= split.min_k) {
+            const tokens = @min(decode, split.max_rows / ranks);
+            peak = @max(peak, tokens *| (live + ranks * (per_route + split.parts * plane)));
+        }
     }
+    if (!nax) return peak;
 
     // Joined requests can reach NAX even when each slot pays for a single token.
     const mid = h + h / 128 * 4;
@@ -286,9 +288,9 @@ fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const overlap = @max(mid * ranks, plane); // compact input during W2 or mixed output during finish
     const down = chunk *| (plane * ranks + overlap);
     // A short final chunk can need both planes even when the full chunk does not.
-    const split_tokens = if (h >= 256) @min(chunk, @import("mistral5_pair1_moe.zig").single_int8_rows / ranks) else 0;
+    const split_tokens = if (h >= 256) @min(chunk, pair.single_int8_rows / ranks) else 0;
     const split = split_tokens *| (2 * plane * ranks + overlap);
-    return metadata +| @max(in_place, stage, down, split);
+    return @max(peak, metadata +| @max(stage, down, split));
 }
 
 fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
@@ -772,4 +774,14 @@ test "mistral5 PAIR1 split finish holds two scattered planes and the mixed outpu
     const metadata = 256 * 8 * 4;
     const other = 16 * (3072 * (3 * 4 + 6) + 256 * 4);
     try std.testing.expectEqual((finish + metadata + other) * 5 / 4, prefillScratchBytes(&c, 16));
+}
+
+test "mistral5 PAIR1 decode scratch covers single-token NAX and short non-NAX tails" {
+    for ([_]bool{ true, false }) |has_nax| {
+        const device = @import("sushi_device").forceMatrix(has_nax);
+        defer device.end();
+        const tokens: u64 = if (has_nax) 1 else 10;
+        const peak = tokens * 8 * (32 + 4 * 4096 + 4 * 4 * 2048);
+        try std.testing.expectEqual(peak, pair1Scratch(if (has_nax) 1 else 11, 8, 4096, 2048));
+    }
 }
