@@ -745,8 +745,7 @@ pub const Runtime = struct {
             }
             self.manager.ring.cv.broadcast(io_);
         }
-        self.next_seq = unpin_seq;
-        self.next_seq_atomic.store(unpin_seq, .release);
+        Engine.advanceSeq(self, unpin_seq);
         self.q.enqueue(&self.poisoned, .{ .seq = unpin_seq, .drain_only = true }) catch {
             Engine.abortCallback(self, unpin_seq);
             return;
@@ -1011,20 +1010,13 @@ pub const Runtime = struct {
             out.phys = staged.phys;
         }
 
-        const seq = self.next_seq + 1;
-        const unpin_seq: u64 = if (defer_unpin) std.math.maxInt(u64) else seq + 1;
-        try self.manager.ring.commit(win_slot, seq, unpin_seq);
-        self.next_seq = seq;
-        self.next_seq_atomic.store(seq, .release);
-        job.seq = seq;
+        const unpin_seq: u64 = if (defer_unpin) std.math.maxInt(u64) else self.next_seq + 2;
         job.win_idx = win_idx;
         job.win_slot = win_slot;
+        const seq = try Engine.commitAndSignal(self, win_slot, unpin_seq, job);
         out.seq = seq;
         if (defer_unpin) out.win_slot = win_slot;
         if (kind == .prefill_phys) self.last_prefill_seq = seq;
-
-        try self.q.enqueue(&self.poisoned, job);
-        try api.encodeExternalSignal(self.ev_gpu_step, seq);
         need_abort = false;
         return out;
     }
@@ -1091,13 +1083,7 @@ pub const Runtime = struct {
             }
         }
 
-        const phys_dst: [*]i32 = blk: {
-            if (job.kind == .prefill_phys) {
-                break :blk @as([*]i32, @ptrCast(@alignCast(self.slabs.prefill_phys_ext.ptr)));
-            }
-            const all: [*]i32 = @ptrCast(@alignCast(self.slabs.phys_ext.ptr));
-            break :blk all + @as(usize, job.win_idx) * @as(usize, self.slabs.phys_per_window);
-        };
+        const phys_dst = self.slabs.physBasePtr(job.kind == .prefill_phys, job.win_idx);
         for (0..n_rows) |r| {
             const row_visible: u32 = job.p0 + @as(u32, @intCast(r)) + 1;
             const row_off = r * topk;
@@ -1117,10 +1103,7 @@ pub const Runtime = struct {
         }
 
         if (!job.is_prefill) {
-            const ls = self.layerState(job.req_slot, job.layer_ord);
-            const save_n: u32 = @min(n_pages, self.prev_cap);
-            if (save_n > 0) @memcpy(ls.prev_pages[0..save_n], self.upage_list[0..save_n]);
-            ls.prev_pages_len = save_n;
+            Engine.recordPrevPages(self, job.req_slot, job.layer_ord, self.upage_list[0..n_pages]);
         }
         return fres;
     }
