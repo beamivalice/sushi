@@ -733,7 +733,7 @@ pub fn route(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32) !
 /// A simdgroup hands its `k` best to the pick, so `k` is at most its lanes.
 pub const ROUTE_MAX_K: usize = 32;
 
-pub const RouteSplit = struct { routes: Routes, split: HcSplit };
+pub const RouteSplit = struct { routes: Routes, split: HcSplit, scores: A = .{ .ctx = null } };
 
 /// `route` and `hcSplitZ(z)` in one launch.
 pub fn routeSplit(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32, z: A, hc: usize, iters: usize, eps: A) !RouteSplit {
@@ -6413,7 +6413,7 @@ pub fn segFfnIn(
         else
             try hcStageFast(sc, x, sa.pre, norm_w, hw, eps);
         const rs = try segGateRouteSplit(sc, st.h, gate_w, bias, top_k, norm, route_scale, st.z, HC, iters, eps, map);
-        return .{ .x1 = st.x1, .h2 = st.h, .split = rs.split, .routes = rs.routes };
+        return .{ .x1 = st.x1, .h2 = st.h, .split = rs.split, .routes = rs.routes, .scores = rs.scores };
     }
     const P = D / 128;
     const G = (E + 3) / 4;
@@ -6717,6 +6717,7 @@ pub fn segGateRouteSplit(
     return .{
         .split = .{ .pre = o[0], .post = o[1], .comb = o[2] },
         .routes = .{ .idx = o[3], .wts = o[4], .local = if (has_map) o[5] else .{ .ctx = null } },
+        .scores = o[6],
     };
 }
 

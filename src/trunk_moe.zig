@@ -158,11 +158,48 @@ pub fn moeRoutingUncompiled(self: *const Trunk, router_logits: mlx.mlx_array, k:
 /// Feeds decode-width router logits (the exact space where `cache_bias` is added for Qwen 4) to `bias_auto`
 /// when calibration is active. Returns immediately on a single null check once calibrated or when disabled.
 fn sampleRouterGaps(self: *const Trunk, engine: *expert_stream_mod.Engine, layer: usize, router_logits: mlx.mlx_array) void {
+    if (mlx.engine.dryOn()) return;
     if (!engine.biasAutoActive(layer)) return;
+    const had = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had);
     const shape = mlx.getShape(router_logits);
     if (shape.len == 0) return;
     const experts: usize = @intCast(shape[shape.len - 1]);
     if (experts < 2) return;
+    if (mlx.engine.isOurs(router_logits)) {
+        const dt = mlx.mlx_array_dtype(router_logits);
+        if (dt != .float32 and dt != .bfloat16 and dt != .float16) return;
+        mlx.engine.waitWritten(router_logits) catch return;
+        const total = mlx.mlx_array_size(router_logits);
+        if (total == 0 or total % experts != 0) return;
+        switch (dt) {
+            .float32 => {
+                const vals = mlx.engine.hostResult(f32, router_logits, null) catch return;
+                if (vals.len < total) return;
+                engine.biasAutoSample(layer, vals[0..total], experts);
+            },
+            .bfloat16 => {
+                const vals = mlx.engine.hostResult(u16, router_logits, null) catch return;
+                if (vals.len < total) return;
+                var stack_buf: [1024]f32 = undefined;
+                const buf = if (total <= stack_buf.len) stack_buf[0..total] else self.allocator.alloc(f32, total) catch return;
+                defer if (total > stack_buf.len) self.allocator.free(buf);
+                for (vals[0..total], buf) |b, *dst| dst.* = @bitCast(@as(u32, b) << 16);
+                engine.biasAutoSample(layer, buf, experts);
+            },
+            .float16 => {
+                const vals = mlx.engine.hostResult(f16, router_logits, null) catch return;
+                if (vals.len < total) return;
+                var stack_buf: [1024]f32 = undefined;
+                const buf = if (total <= stack_buf.len) stack_buf[0..total] else self.allocator.alloc(f32, total) catch return;
+                defer if (total > stack_buf.len) self.allocator.free(buf);
+                for (vals[0..total], buf) |h, *dst| dst.* = @floatCast(h);
+                engine.biasAutoSample(layer, buf, experts);
+            },
+            else => unreachable,
+        }
+        return;
+    }
     var f32_arr = mlx.mlx_array_new();
     defer if (f32_arr.ctx != null) {
         _ = mlx.mlx_array_free(f32_arr);

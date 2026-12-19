@@ -65,8 +65,11 @@ pub fn dequantize(codes: []const u8, scales: []const u8, output: []u16) !void {
         if (mag == 127) return error.NonFiniteSourceWeight;
         const value: f32 = if (mag < 8) @as(f32, @floatFromInt(mag)) / 512 else @bitCast((@as(u32, mag) + 960) << 20);
         const scale: f32 = @bitCast(@as(u32, s) << 23);
-        const bits: u32 = @bitCast(value * scale);
-        out.* = (@as(u16, code & 128) << 8) | @as(u16, @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16));
+        const max_bf16: f32 = @bitCast(@as(u32, 0x7f7f_0000));
+        const prod = @min(value * scale, max_bf16);
+        const bits: u32 = @bitCast(prod);
+        const rounded = @min(@as(u16, @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16)), 0x7f7f);
+        out.* = (@as(u16, code & 128) << 8) | rounded;
     }
 }
 
@@ -109,5 +112,17 @@ test "mistral5 MXFP8 block-32 scale conversion, rounding, zeros, subnormals, and
     for ([_]u16{ 0x7f80, 0xff80, 0x7fc0 }) |non_finite| {
         bad[5] = non_finite;
         try expectError(error.NonFiniteSourceWeight, quantize(&bad, &.{127}, &tiny_codes));
+    }
+
+    // High UE8M0 scales (s >= 247) clamp E4M3 max values to max finite BF16 instead of ±Inf.
+    var hi_codes: [32]u8 = @splat(0x00);
+    hi_codes[0] = 0x7e;
+    hi_codes[1] = 0xfe;
+    var hi_out: [32]u16 = undefined;
+    for ([_]u8{ 247, 254 }) |s_hi| {
+        try dequantize(&hi_codes, &.{s_hi}, &hi_out);
+        try testing.expectEqual(@as(u16, 0x7f7f), hi_out[0]);
+        try testing.expectEqual(@as(u16, 0xff7f), hi_out[1]);
+        try testing.expectEqual(@as(u16, 0x0000), hi_out[2]);
     }
 }

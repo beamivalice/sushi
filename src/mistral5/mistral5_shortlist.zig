@@ -261,22 +261,23 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         .params = &.{
             .{ .name = "CAP", .kind = .ct_int, .ints = &.{ 4, 8 } },
             .{ .name = "WIDTH", .kind = .ct_int, .ints = &.{ 44, 64 } },
-            .{ .name = "ROWS", .kind = .fc_int },
+            .{ .name = "ROWS", .kind = .ignored },
         },
         .source =
         \\const uint b=threadgroup_position_in_grid.x, l=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
         \\const uint width=codes_shape[1], stride=threadgroups_per_grid.x, k=width/4;
+        \\const uint rows=uint(x_shape[0]);
         \\threadgroup uint4 signs[CAP][WIDTH], high[CAP][WIDTH];
         \\threadgroup float peaks[CAP][4];
         \\threadgroup uint winners[CAP][4];
-        \\for (uint r=0;r<ROWS;r++){
+        \\for (uint r=0;r<rows;r++){
         \\    float sum=0.f;
         \\    for(uint j=sg;j<width;j+=4) sum+=abs(float(x[(r*width+j)*32+l]));
         \\    sum=simd_sum(sum);
         \\    if(l==0) peaks[r][sg]=sum;
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\for(uint r=0;r<ROWS;r++){
+        \\for(uint r=0;r<rows;r++){
         \\    float thr=(peaks[r][0]+peaks[r][1]+peaks[r][2]+peaks[r][3])*(0.7979f/float(32*width));
         \\    for(uint j=sg;j<width;j+=4){
         \\        float z=float(x[(r*width+j)*32+l]);
@@ -293,7 +294,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\float best[CAP];
         \\uint id[CAP];
         \\#pragma unroll
-        \\for(uint r=0;r<CAP;r++) if(r<ROWS){
+        \\for(uint r=0;r<CAP;r++) if(r<rows){
         \\    uint extra=0;
         \\    for(uint j=l;j<width;j+=32) extra+=popcount(((threadgroup uint*)high[r])[j]);
         \\    bias[r]=int(32*width+simd_sum(extra));
@@ -306,7 +307,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\    for(uint j=l;j<k;j+=32){
         \\        uint4 a=W[v*k+j];
         \\        #pragma unroll
-        \\        for(uint r=0;r<CAP;r++) if(r<ROWS){
+        \\        for(uint r=0;r<CAP;r++) if(r<rows){
         \\            uint4 z=~(a^signs[r][j]);
         \\            uint4 c=popcount(z)+popcount(z&high[r][j]);
         \\            totals[r]+=c.x+c.y+c.z+c.w;
@@ -314,15 +315,15 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\    }
         \\    float scale=float(scales[v]);
         \\    #pragma unroll
-        \\    for(uint r=0;r<CAP;r++) if(r<ROWS){
+        \\    for(uint r=0;r<CAP;r++) if(r<rows){
         \\        float score=float(2*int(simd_sum(totals[r]))-bias[r])*scale;
         \\        if(score>best[r]){best[r]=score;id[r]=v;}
         \\    }
         \\}
         \\#pragma unroll
-        \\for(uint r=0;r<CAP;r++) if(r<ROWS && l==0){peaks[r][sg]=best[r]; winners[r][sg]=id[r];}
+        \\for(uint r=0;r<CAP;r++) if(r<rows && l==0){peaks[r][sg]=best[r]; winners[r][sg]=id[r];}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if(sg==0) for(uint r=0;r<ROWS;r++){
+        \\if(sg==0) for(uint r=0;r<rows;r++){
         \\    float val=peaks[r][l&3];
         \\    float peak=simd_max(val);
         \\    uint win=simd_min(val==peak?winners[r][l&3]:0xffffffffu);
@@ -480,7 +481,6 @@ fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
     try cfg.addOutput(&.{ n, groups }, .uint32);
     try cfg.addTemplate("CAP", .{ .int = if (n <= 4) 4 else 8 });
     try cfg.addTemplate("WIDTH", .{ .int = if (api.getShape(x)[1] <= 5632) 44 else 64 });
-    try cfg.addTemplate("ROWS", .{ .int = n });
     return api.launch1(try mlp.kernel(specs[4]), &.{ x, pair[0], pair[1] }, &cfg);
 }
 

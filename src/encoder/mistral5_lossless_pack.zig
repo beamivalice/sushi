@@ -593,7 +593,13 @@ const Desc = struct {
 };
 const Entry = struct { desc: Desc, file: Io.File, pos: usize };
 fn readAt(f: Io.File, io: Io, pos: usize, dst: []u8) !void {
-    if (try f.readPositionalAll(io, dst, pos) != dst.len) return error.TruncatedTensor;
+    const chunk_max: usize = 256 << 20;
+    var done: usize = 0;
+    while (done < dst.len) {
+        const take = @min(dst.len - done, chunk_max);
+        if (try f.readPositionalAll(io, dst[done .. done + take], pos + done) != take) return error.TruncatedTensor;
+        done += take;
+    }
 }
 pub fn jsonFile(comptime T: type, a: Alloc, io: Io, dir: Io.Dir, name: Bytes) !T {
     const bytes = try dir.readFileAlloc(io, name, a, .limited(128 << 20));
@@ -972,8 +978,9 @@ const Matrix = struct {
                     try mxfp8.quantize(@alignCast(std.mem.bytesAsSlice(u16, input[i * 64 ..][0..64])), &.{code}, &snapped);
                     break :c &snapped;
                 } else input[i * 32 ..][0..32];
+                const max_bf16: f32 = @bitCast(@as(u32, 0x7f7f_0000));
                 for (codes, x[i * 32 ..][0..32]) |v, *dst|
-                    dst.* = try decodeFp8E4m3Byte(v) * scale;
+                    dst.* = std.math.clamp(try decodeFp8E4m3Byte(v) * scale, -max_bf16, max_bf16);
             }
         } else if (bf16) for (std.mem.bytesAsSlice(u16, input), x) |v, *dst| {
             dst.* = fromBf(v);
@@ -1240,13 +1247,30 @@ pub fn repackVisionFast8(gpa: Alloc, io: Io, pack_dir: Io.Dir, workers: usize) !
     if (index != .object) return error.InvalidIndex;
     const map = index.object.getPtr("weight_map") orelse return error.InvalidIndex;
     if (map.* != .object) return error.InvalidIndex;
-    var shards: std.array_hash_map.String(Index) = .empty;
-    for (map.object.keys(), map.object.values()) |key, value| {
-        if (value != .string) return error.InvalidIndex;
-        if (isVisionKey(key)) try shards.put(a, value.string, .{});
-    }
-    for (map.object.keys(), map.object.values()) |key, value| {
-        if (shards.getPtr(value.string)) |subset| try subset.weight_map.map.put(a, key, value.string);
+    var src = try Source.open(a, io, pack_dir);
+    defer src.close();
+    var drop_keys: std.array_hash_map.String(void) = .empty;
+    var add_scales: std.array_hash_map.String(Bytes) = .empty;
+    var rewrite_shards: std.array_hash_map.String(void) = .empty;
+    for (src.entries.keys(), src.entries.values()) |key, entry| {
+        if (!try repackable(key, entry.desc)) continue;
+        const owner_val = map.object.get(key) orelse return error.InvalidIndex;
+        if (owner_val != .string) return error.InvalidIndex;
+        try rewrite_shards.put(a, owner_val.string, {});
+        const stem = key[0 .. key.len - ".weight".len];
+        const scale = try fmt(a, "{s}.scales", .{stem});
+        try add_scales.put(a, scale, owner_val.string);
+        try drop_keys.put(a, scale, {});
+        if (map.object.get(scale)) |sv| {
+            if (sv != .string) return error.InvalidIndex;
+            try rewrite_shards.put(a, sv.string, {});
+        }
+        const qscale = try fmt(a, "{s}.qscale_weight", .{stem});
+        if (map.object.get(qscale)) |qv| {
+            if (qv != .string) return error.InvalidIndex;
+            try drop_keys.put(a, qscale, {});
+            try rewrite_shards.put(a, qv.string, {});
+        }
     }
     var pending: std.ArrayList(Pending) = .empty;
     errdefer for (pending.items) |p| pack_dir.deleteFile(io, p.tmp) catch {};
@@ -1255,29 +1279,23 @@ pub fn repackVisionFast8(gpa: Alloc, io: Io, pack_dir: Io.Dir, workers: usize) !
     defer for (jobs) |*j| j.arena.deinit();
     var stats = RepackVisionStats{};
     var w = Writer{ .io = io, .dir = pack_dir, .a = a };
-    for (shards.keys(), shards.values()) |name, subset| {
-        var src = try Source.openIndex(a, io, pack_dir, subset);
-        defer src.close();
-        var replace: std.array_hash_map.String(void) = .empty;
-        for (src.entries.keys(), src.entries.values()) |key, entry| {
-            if (!try repackable(key, entry.desc)) continue;
-            const scale = try fmt(a, "{s}.scales", .{key[0 .. key.len - ".weight".len]});
-            try replace.put(a, scale, {});
-        }
-        if (replace.count() == 0) continue;
+    for (rewrite_shards.keys()) |name| {
         var sh = Shard{ .owner = &w, .name = name, .file = try stage(a, io, pack_dir, &pending, name) };
         defer sh.close();
         for (src.entries.keys(), src.entries.values()) |key, entry| {
+            const owner_val = map.object.get(key) orelse continue;
+            if (owner_val != .string or !eq(owner_val.string, name)) continue;
             stats.bytes_before += try entry.desc.size();
-            if (replace.contains(key)) continue;
+            if (drop_keys.contains(key)) continue;
             if (try repackable(key, entry.desc)) {
                 try dense(&sh, &src, key, entry, .{}, jobs);
             } else try copyTensor(&sh, &src, key, entry, false, jobs);
         }
         try sh.finish();
-        for (replace.keys()) |scale| try map.object.put(a, scale, .{ .string = name });
         stats.shards_rewritten += 1;
     }
+    for (drop_keys.keys()) |key| _ = map.object.orderedRemove(key);
+    for (add_scales.keys(), add_scales.values()) |scale, owner| try map.object.put(a, scale, .{ .string = owner });
     stats.vision_matrices_quantized = w.stats.fast8_matrices;
     stats.bytes_after = w.stats.output_bytes;
     if (index.object.getPtr("metadata")) |metadata| {
@@ -1286,10 +1304,24 @@ pub fn repackVisionFast8(gpa: Alloc, io: Io, pack_dir: Io.Dir, workers: usize) !
             size.integer = size.integer - @as(i64, @intCast(stats.bytes_before)) + @as(i64, @intCast(stats.bytes_after));
         };
     }
-    for ([_]Bytes{ index_name, "params.json" }, [_]std.json.Value{ index, params }) |name, value| {
+    const encoded_index = try std.json.Stringify.valueAlloc(a, index, .{ .whitespace = .indent_2 });
+    const encoded_params = try std.json.Stringify.valueAlloc(a, params, .{ .whitespace = .indent_2 });
+    for ([_]Bytes{ index_name, "params.json" }, [_]Bytes{ encoded_index, encoded_params }) |name, data| {
         const file = try stage(a, io, pack_dir, &pending, name);
         defer file.close(io);
-        try file.writePositionalAll(io, try std.json.Stringify.valueAlloc(a, value, .{ .whitespace = .indent_2 }), 0);
+        try file.writePositionalAll(io, data, 0);
+    }
+    const has_config = blk: {
+        pack_dir.access(io, "config.json", .{}) catch |err| switch (err) {
+            error.FileNotFound => break :blk false,
+            else => return err,
+        };
+        break :blk true;
+    };
+    if (has_config) {
+        const file = try stage(a, io, pack_dir, &pending, "config.json");
+        defer file.close(io);
+        try file.writePositionalAll(io, encoded_params, 0);
     }
     for (pending.items) |p| try pack_dir.rename(p.tmp, pack_dir, p.name, io);
     return stats;
@@ -1825,4 +1857,67 @@ test "qscaled BF16 dense weights pack as their raw-loader FP8 grid and non-finit
             try t.expect(!std.mem.eql(u8, try result.read(a, "layers.0.feed_forward.w2.weight"), try result.read(a, "layers.0.feed_forward.w4.weight")));
         }
     }
+}
+
+test "repackVisionFast8 drops cross-shard qscale_weight, snaps BF16 vision weight, and updates config.json" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    const dir = tmp.dir;
+
+    var vals: [2 * 128]u16 = undefined;
+    var codes: [2 * 128]u8 = undefined;
+    const exps = [_]u8{ 125, 127, 129, 126, 128, 124, 127, 130 };
+    for (&vals, 0..) |*v, i| v.* = @bitCast(f16_bits: {
+        const s: f32 = if (i % 3 == 0) -1.25 else 0.75 + @as(f32, @floatFromInt(i % 7)) * 0.125;
+        break :f16_bits @as(u16, @intCast(@as(u32, @bitCast(s)) >> 16));
+    });
+    try mxfp8.quantize(&vals, &exps, &codes);
+    var snapped_bf16: [2 * 128]u16 = undefined;
+    try mxfp8.dequantize(&codes, &exps, &snapped_bf16);
+    var snapped_f32: [2 * 128]f32 = undefined;
+    for (snapped_bf16, &snapped_f32) |b, *d| d.* = fromBf(b);
+    var snapped_i8: [2 * 128]i8 = undefined;
+    var snapped_sc: [2]f16 = undefined;
+    for (0..2) |r| try encodeFast8(snapped_f32[r * 128 ..][0..128], snapped_i8[r * 128 ..][0..128], snapped_sc[r..], 2);
+
+    var w = Writer{ .io = io, .dir = dir, .a = a };
+    {
+        var sh1 = try w.start();
+        defer sh1.close();
+        try sh1.put("vision_encoder.proj.weight", "BF16", &.{ 2, 128 }, std.mem.asBytes(&vals));
+        try sh1.finish();
+    }
+    {
+        var sh2 = try w.start();
+        defer sh2.close();
+        try sh2.put("vision_encoder.proj.qscale_weight", "U8", &.{ 2, 4 }, &exps);
+        try sh2.put("layers.0.norm.weight", "BF16", &.{4}, std.mem.asBytes(&@as([4]u16, @splat(0x3f80))));
+        try sh2.finish();
+    }
+    try w.finish();
+    const params_json =
+        \\{"sushi_mistral5_pack":{"format":"mistral5_lossless_v1","pack_version":1,"vision_codec":"bf16"}}
+    ;
+    try dir.writeFile(io, .{ .sub_path = "params.json", .data = params_json });
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = params_json });
+
+    const repacked = try repackVisionFast8(t.allocator, io, dir, 2);
+    try t.expectEqual(@as(usize, 2), repacked.shards_rewritten);
+    try t.expectEqual(@as(usize, 1), repacked.vision_matrices_quantized);
+
+    var result = try Source.open(a, io, dir);
+    defer result.close();
+    try t.expect(!result.entries.contains("vision_encoder.proj.qscale_weight"));
+    try t.expect(result.entries.contains("vision_encoder.proj.scales"));
+    try t.expect(result.entries.contains("layers.0.norm.weight"));
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&snapped_i8), try result.read(a, "vision_encoder.proj.weight"));
+    const cfg = try jsonFile(std.json.Value, a, io, dir, "config.json");
+    try t.expectEqualStrings("fast8", cfg.object.get("sushi_mistral5_pack").?.object.get("vision_codec").?.string);
+    const idx = try jsonFile(std.json.Value, a, io, dir, index_name);
+    try t.expect(idx.object.get("weight_map").?.object.get("vision_encoder.proj.qscale_weight") == null);
+    try t.expect(idx.object.get("weight_map").?.object.get("vision_encoder.proj.scales") != null);
 }

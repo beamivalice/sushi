@@ -1892,10 +1892,12 @@ pub const IoPool = struct {
     fn appendContiguousChunks(self: *IoPool, fd: std.c.fd_t, offset: u64, dst: []u8, validate: ReadValidate) !void {
         if (dst.len == 0) return;
         _ = io_util.checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
+        const max_chunk_u64 = ssd_io_governor.global().effectiveExpertCoalesceMax(self.chunk_bytes);
+        const max_chunk: usize = @max(@as(usize, 1), @as(usize, @intCast(@min(max_chunk_u64, @as(u64, std.math.maxInt(usize))))));
         const step: usize = if (validate == .fp8_scales)
-            (if (self.chunk_bytes >= 4) self.chunk_bytes & ~@as(usize, 3) else 4)
+            (if (max_chunk >= 4) max_chunk & ~@as(usize, 3) else 4)
         else
-            self.chunk_bytes;
+            max_chunk;
         var pos: usize = 0;
         while (pos < dst.len) {
             const take = @min(dst.len - pos, step);
@@ -3113,6 +3115,26 @@ test "expert io FillPool priority: serving marks P0 and prefetch aborts cleanly 
     defer pool.job_hook = null;
     try expectError(error.FillCancelled, pool.run(&fds, &plan));
     try t.expectEqual(@as(u8, 0), dst[0]);
+}
+
+test "expert io IoPool.appendContiguousChunks clamps chunk step while kv_offload is active" {
+    const t = std.testing;
+    const gov = ssd_io_governor.global();
+    var pool = IoPool.initWithChunk(t.allocator, 1, 2 << 20);
+    defer pool.deinit();
+    var buf: [2 << 20]u8 = undefined;
+    try pool.appendContiguousChunks(-1, 0, &buf, .none);
+    try t.expectEqual(@as(usize, 1), pool.chunks.items.len);
+
+    pool.chunks.clearRetainingCapacity();
+    gov.acquireKvOffload();
+    defer gov.releaseKvOffload();
+    try pool.appendContiguousChunks(-1, 0, &buf, .none);
+    const expect_chunks = (buf.len + ssd_io_governor.kv_expert_coalesce_cap - 1) / ssd_io_governor.kv_expert_coalesce_cap;
+    try t.expectEqual(expect_chunks, pool.chunks.items.len);
+    for (pool.chunks.items) |ch| {
+        try t.expect(ch.dst.len <= ssd_io_governor.kv_expert_coalesce_cap);
+    }
 }
 
 test "expert io FillPool CancelWatch: pre-submit generation bump cancels without lost-cancel window" {

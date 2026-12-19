@@ -150,6 +150,9 @@ pub fn checkedOffT(base: u64, delta: u64) ?std.c.off_t {
     return std.math.cast(std.c.off_t, sum);
 }
 
+/// macOS rejects single `pread` counts > `INT_MAX`; chunk at 256 MiB.
+pub const max_pread_bytes: usize = 256 << 20;
+
 /// Reads exactly `dst.len` bytes at `offset`, retrying an interrupted read.
 pub fn readExact(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     if (dst.len == 0) return;
@@ -157,7 +160,8 @@ pub fn readExact(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < dst.len) {
         const off = checkedOffT(offset, done) orelse return error.FillReadFailed;
-        const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
+        const take = @min(dst.len - done, max_pread_bytes);
+        const got = std.c.pread(fd, dst[done..].ptr, take, off);
         if (got < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.FillReadFailed;

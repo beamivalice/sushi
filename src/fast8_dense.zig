@@ -1356,13 +1356,13 @@ pub const SMAT_W8A16_SOURCE: [:0]const u8 =
     \\        const uint4 pair = *(const device uint4*)xp;
     \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(pair.xy);
     \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(pair.zw);
-    \\        x_dst[0] = half4(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])));
-    \\        x_dst[1] = half4(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])));
+    \\        x_dst[0] = half4(clamp(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), float4(-65504.0f), float4(65504.0f)));
+    \\        x_dst[1] = half4(clamp(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), float4(-65504.0f), float4(65504.0f)));
     \\      } else {
     \\        const float4 a0 = ((const device float4*)xp)[0];
     \\        const float4 a1 = ((const device float4*)xp)[1];
-    \\        x_dst[0] = half4(a0);
-    \\        x_dst[1] = half4(a1);
+    \\        x_dst[0] = half4(clamp(a0, float4(-65504.0f), float4(65504.0f)));
+    \\        x_dst[1] = half4(clamp(a1, float4(-65504.0f), float4(65504.0f)));
     \\      }
     \\    } else {
     \\      x_dst[0] = half4(0.0h);

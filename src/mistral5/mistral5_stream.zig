@@ -13,6 +13,7 @@ const expert_io = @import("../expert_io.zig");
 const expert_stats = @import("../expert_stats.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
+const ssd_io_governor = @import("../ssd_io_governor.zig");
 const timeline = @import("../timeline_trace.zig");
 const cfg = @import("mistral5_config.zig");
 const lossless = @import("mistral5_lossless_kernels.zig");
@@ -719,7 +720,7 @@ pub const StreamEngine = struct {
             .max_hidden_dim = m.expert_hidden_dim,
             .slots_per_layer = slots,
             .cache_bytes = total_cache_bytes,
-            .bias_auto_key = bias_auto_mod.key(model_dir, @intCast(num_moe), num_experts, per_expert_bytes),
+            .bias_auto_key = biasAutoKey(model_dir, @intCast(num_moe), num_experts, per_expert_bytes),
             .fds = fds,
             .io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
             .layers = layers,
@@ -868,9 +869,22 @@ pub const StreamEngine = struct {
         return true;
     }
 
+    fn biasAutoKey(model_dir: []const u8, layers: u16, experts: u16, per_expert_bytes: u64) u64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.cwd().realPathFile(io, model_dir, &path)) |n| {
+            return bias_auto_mod.key(path[0..n], layers, experts, per_expert_bytes);
+        } else |_| {
+            var trimmed = model_dir;
+            while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') trimmed = trimmed[0 .. trimmed.len - 1];
+            return bias_auto_mod.key(trimmed, layers, experts, per_expert_bytes);
+        }
+    }
+
     fn biasAutoActive(self: *StreamEngine, moe_idx: usize) bool {
         const cal = self.bias_auto orelse return false;
         if (self.cache_bias_per_layer != null or cal.complete()) return false;
+        if (moe_idx >= cal.layers or cal.counts[moe_idx] >= bias_auto_mod.samples_per_layer) return false;
         self.bias_auto_tick +%= 1;
         if (self.bias_auto_tick > bias_auto_mod.stallLimit(cal.layers)) {
             log.warn("[mistral5-stream] cache bias auto: router gaps never completed, keeping the scalar penalty\n", .{});
@@ -914,12 +928,15 @@ pub const StreamEngine = struct {
     /// Samples decode-width router gaps in the exact key space of `sushi_m5_router`
     /// (`(opts.bias_on_score ? sigmoid(v) : v) + bias[e]`).
     fn sampleRouterGaps(self: *StreamEngine, moe_idx: usize, logits: Arr, bias: Arr, opts: moe_mod.RouteOpts) void {
+        if (api.core_mod.dryOn()) return;
         if (!self.biasAutoActive(moe_idx)) return;
+        const had = api.engine.errorPending();
+        defer api.engine.dropLatchedErrorUnless(had);
         if (api.dtype(logits) != .float32 or api.dtype(bias) != .float32) return;
         const n: usize = self.num_experts;
         if (n < 2 or n > 512) return;
-        api.eval(logits) catch return;
-        api.eval(bias) catch return;
+        api.engine.waitWritten(logits) catch return;
+        api.engine.waitWritten(bias) catch return;
         const lvals = api.data(f32, logits) catch return;
         const bvals = api.data(f32, bias) catch return;
         if (bvals.len != n or lvals.len == 0 or lvals.len % n != 0) return;
@@ -1214,7 +1231,9 @@ pub const StreamEngine = struct {
         defer api.free(pair_weights);
 
         const nax_rows: usize = @intCast(lossless.naxMinRows());
-        const ragged_want_nax = self.layout == .ragged and lossless.needsSort(t, total_pairs, nax_rows) and @import("sushi_device").current().has(.matrix_g17);
+        const has_nax = @import("sushi_device").current().has(.matrix_g17);
+        const ragged_want_sorted = self.layout == .ragged and lossless.needsSort(t, total_pairs, nax_rows);
+        const dense_allow_mma = t >= @as(usize, @intCast(moe_mod.mma_min_rows));
         var in_wave: [512]bool = @splat(false);
         var out_cursor: u32 = 0;
 
@@ -1254,7 +1273,9 @@ pub const StreamEngine = struct {
                 pair_weights,
                 opts.clamp_scale,
                 dense_use_nax,
-                ragged_want_nax,
+                dense_allow_mma,
+                ragged_want_sorted,
+                has_nax,
             );
             if (hit_wave) {
                 try api.asyncEval(&.{wave_outs[w]});
@@ -1305,7 +1326,9 @@ pub const StreamEngine = struct {
         pair_weights: Arr,
         clamp_scale: f32,
         dense_use_nax: bool,
-        ragged_want_nax: bool,
+        dense_allow_mma: bool,
+        ragged_want_sorted: bool,
+        has_nax: bool,
     ) !Arr {
         const p = tokens.len;
         const tok_idx = try api.newData(tokens.ptr, &.{@intCast(p)}, .uint32);
@@ -1325,13 +1348,13 @@ pub const StreamEngine = struct {
                 }
                 const x_f32 = try api.astype(wave_latent, .float32);
                 defer api.free(x_f32);
-                return moe_mod.expertPairs(x_f32, b.w1, b.w1_scale, b.w2, b.w2_scale, wave_ids, @intCast(lc.slots), 1, clamp_scale);
+                return moe_mod.expertPairsEx(x_f32, b.w1, b.w1_scale, b.w2, b.w2_scale, wave_ids, @intCast(lc.slots), 1, clamp_scale, dense_allow_mma);
             },
             .ragged => |b| {
-                // Wave pair counts can cross the original token batch’s NAX threshold in either direction.
+                // Wave pair counts can cross the original token batch’s sort threshold in either direction.
                 const nax_rows: usize = @intCast(lossless.naxMinRows());
-                if (ragged_want_nax and p < nax_rows) return shortNaxPairs(wave_latent, slots, b.bank, clamp_scale);
-                if (!ragged_want_nax and p >= nax_rows) {
+                if (ragged_want_sorted and has_nax and p < nax_rows) return shortNaxPairs(wave_latent, slots, b.bank, clamp_scale);
+                if (!ragged_want_sorted and p >= nax_rows) {
                     const max_chunk: usize = @min(@as(usize, 8), @max(@as(usize, 1), nax_rows - 1));
                     const n_chunks = (p + max_chunk - 1) / max_chunk;
                     const parts = try self.allocator.alloc(Arr, n_chunks);
@@ -1394,7 +1417,7 @@ pub const StreamEngine = struct {
         defer lc.refreshSpec();
         errdefer lc.cache.invalidateUnready();
         const t0 = timeline.nowNs();
-        const bytes = try self.fillMisses(moe_idx, miss_buf[0..n_miss]);
+        const bytes = try self.fillMisses(moe_idx, miss_buf[0..n_miss], warming);
         const dur_ns = timeline.nowNs() -| t0;
         for (miss_buf[0..n_miss]) |m_entry| lc.cache.markReady(m_entry.slot);
         if (warming) return bytes;
@@ -1407,7 +1430,16 @@ pub const StreamEngine = struct {
         return bytes;
     }
 
-    fn fillMisses(self: *StreamEngine, moe_idx: usize, misses: []const MissEntry) !u64 {
+    fn fillMisses(self: *StreamEngine, moe_idx: usize, misses: []const MissEntry, comptime warming: bool) !u64 {
+        const gov = ssd_io_governor.global();
+        if (!warming) {
+            gov.enterP0();
+            gov.enterExpertRead();
+        }
+        defer if (!warming) {
+            gov.exitExpertRead();
+            gov.exitP0();
+        };
         const lc = &self.layers[moe_idx];
         const slab_bytes = lc.slab.bytes();
         switch (lc.bank) {
@@ -2712,4 +2744,51 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
         try t.expectApproxEqAbs(@as(f32, 0.30), eng.cache_bias, 1e-6);
         try t.expect(eng.cache_bias_label == null);
     }
+}
+
+test "Slabs bins layers by 256 bytes and matches Layer.slabBytes" {
+    const slots = @import("../pair1_slots.zig");
+    var layer = slots.Layer{};
+    layer.include(0, 16384 + 256);
+    var slabs = slots.Slabs{};
+    try slabs.add(layer);
+    try std.testing.expectEqual(@as(u64, layer.slabBytes(3, 64)), slabs.bytesFor(3, 64));
+    try std.testing.expectEqual(@as(u8, 1), slabs.counts[1]);
+    var bad = slots.Layer{};
+    bad.include(0, 128);
+    try expectError(error.InvalidExpertGeometry, slabs.add(bad));
+}
+
+test "StreamEngine biasAutoActive skips full layers and biasAutoKey strips trailing slash" {
+    const t = std.testing;
+    const cal = try bias_auto_mod.Calibrator.init(t.allocator, 2, 4);
+    defer cal.deinit();
+    cal.counts[0] = bias_auto_mod.samples_per_layer;
+    var eng = StreamEngine{
+        .allocator = t.allocator,
+        .layout = .dense,
+        .num_experts = 4,
+        .latent_dim = 8,
+        .max_hidden_dim = 8,
+        .slots_per_layer = 2,
+        .cache_bytes = 0,
+        .bias_auto_key = 0,
+        .fds = &.{},
+        .io_pool = expert_io.IoPool.init(t.allocator, 1),
+        .layers = &.{},
+        .pair1_spans = &.{},
+        .dense_spans = &.{},
+        .ragged_spans = &.{},
+        .ragged_bounce = &.{},
+        .bias_auto = cal,
+    };
+    defer eng.io_pool.deinit();
+    const limit = bias_auto_mod.stallLimit(2);
+    for (0..limit + 10) |_| try t.expect(!eng.biasAutoActive(0));
+    try t.expectEqual(@as(u64, 0), eng.bias_auto_tick);
+    try t.expect(eng.bias_auto != null);
+    try t.expectEqual(
+        StreamEngine.biasAutoKey("/nonexistent/sushi-model", 2, 4, 128),
+        StreamEngine.biasAutoKey("/nonexistent/sushi-model///", 2, 4, 128),
+    );
 }

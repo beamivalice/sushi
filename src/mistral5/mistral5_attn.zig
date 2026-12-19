@@ -208,8 +208,8 @@ const attention_smat16 =
     \\    const device bfloat16_t* qp=q+base+(hh*8u+ki)*256u+kl*8u;
     \\    bfloat4 q0=*reinterpret_cast<const device bfloat4*>(qp);
     \\    bfloat4 q1=*reinterpret_cast<const device bfloat4*>(qp+4u);
-    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=half4(float4(q0));
-    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=half4(float4(q1));
+    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=half4(clamp(float4(q0),float4(-65504.0f),float4(65504.0f)));
+    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=half4(clamp(float4(q1),float4(-65504.0f),float4(65504.0f)));
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(sg_h==hh) {
     \\        #pragma clang loop unroll(full)
@@ -240,8 +240,8 @@ const attention_smat16 =
     \\            const device uchar* row=cache+size_t(j)*528u;
     \\            float sc=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
     \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+kl*8u);
-    \\            h0=half4(m5_decode(as_type<uchar4>(raw.x))*sc);
-    \\            h1=half4(m5_decode(as_type<uchar4>(raw.y))*sc);
+    \\            h0=half4(clamp(m5_decode(as_type<uchar4>(raw.x))*sc,float4(-65504.0f),float4(65504.0f)));
+    \\            h1=half4(clamp(m5_decode(as_type<uchar4>(raw.y))*sc,float4(-65504.0f),float4(65504.0f)));
     \\        }
     \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
     \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
@@ -294,8 +294,8 @@ const attention_smat16 =
     \\            const device uchar* row=cache+size_t(j)*528u;
     \\            float sc=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)];
     \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
-    \\            h0=half4(m5_decode(as_type<uchar4>(raw.x))*sc);
-    \\            h1=half4(m5_decode(as_type<uchar4>(raw.y))*sc);
+    \\            h0=half4(clamp(m5_decode(as_type<uchar4>(raw.x))*sc,float4(-65504.0f),float4(65504.0f)));
+    \\            h1=half4(clamp(m5_decode(as_type<uchar4>(raw.y))*sc,float4(-65504.0f),float4(65504.0f)));
     \\        }
     \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
     \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
@@ -849,8 +849,8 @@ const attention_smat16_slab =
     \\    const device bfloat16_t* qp=q+base+(hh*8u+ki)*256u+kl*8u;
     \\    bfloat4 q0=*reinterpret_cast<const device bfloat4*>(qp);
     \\    bfloat4 q1=*reinterpret_cast<const device bfloat4*>(qp+4u);
-    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=half4(float4(q0));
-    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=half4(float4(q1));
+    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=half4(clamp(float4(q0),float4(-65504.0f),float4(65504.0f)));
+    \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=half4(clamp(float4(q1),float4(-65504.0f),float4(65504.0f)));
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(sg_h==hh) {
     \\        #pragma clang loop unroll(full)
@@ -880,8 +880,8 @@ const attention_smat16_slab =
     \\            const device uchar* row=m5_slab_ptr(cache,pr,true);
     \\            float sc=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
     \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+kl*8u);
-    \\            h0=half4(m5_decode(as_type<uchar4>(raw.x))*sc);
-    \\            h1=half4(m5_decode(as_type<uchar4>(raw.y))*sc);
+    \\            h0=half4(clamp(m5_decode(as_type<uchar4>(raw.x))*sc,float4(-65504.0f),float4(65504.0f)));
+    \\            h1=half4(clamp(m5_decode(as_type<uchar4>(raw.y))*sc,float4(-65504.0f),float4(65504.0f)));
     \\        }
     \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
     \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
@@ -934,8 +934,8 @@ const attention_smat16_slab =
     \\            const device uchar* row=m5_slab_ptr(cache,pr,true);
     \\            float sc=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)];
     \\            uint2 raw=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
-    \\            h0=half4(m5_decode(as_type<uchar4>(raw.x))*sc);
-    \\            h1=half4(m5_decode(as_type<uchar4>(raw.y))*sc);
+    \\            h0=half4(clamp(m5_decode(as_type<uchar4>(raw.x))*sc,float4(-65504.0f),float4(65504.0f)));
+    \\            h1=half4(clamp(m5_decode(as_type<uchar4>(raw.y))*sc,float4(-65504.0f),float4(65504.0f)));
     \\        }
     \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=h0;
     \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=h1;
@@ -1354,7 +1354,6 @@ pub fn warmSlabPipelines(s: api.Stream, n_heads: u32, has_fp8: bool, has_bf16: b
     if (n_heads == 0 or n_heads > 128) return;
     const scope = api.enter(s);
     defer scope.end();
-    const nax = @import("sushi_device").current().has(.matrix_g17);
     const h: c_int = @intCast(n_heads);
     const slab_pool = try api.zeros(&.{ 1, 16384 }, .uint8);
     defer api.free(slab_pool);
@@ -1379,13 +1378,11 @@ pub fn warmSlabPipelines(s: api.Stream, n_heads: u32, has_fp8: bool, has_bf16: b
             const y_split = try attentionSlab(q1, slab_pool, page_lut, null, 256, 0, 0, 1, 1, fp8, api.none);
             defer api.free(y_split);
             try api.evalAll(&.{y_split});
-            if (nax) {
-                const q16 = try api.zeros(&.{ 16, h * 256 }, .bfloat16);
-                defer api.free(q16);
-                const y_mma = try attentionSlab(q16, slab_pool, page_lut, null, 0, 0, 0, 1, 1, fp8, api.none);
-                defer api.free(y_mma);
-                try api.evalAll(&.{y_mma});
-            }
+            const q16 = try api.zeros(&.{ 16, h * 256 }, .bfloat16);
+            defer api.free(q16);
+            const y_mma = try attentionSlab(q16, slab_pool, page_lut, null, 0, 0, 0, 1, 1, fp8, api.none);
+            defer api.free(y_mma);
+            try api.evalAll(&.{y_mma});
         }
     }
 }

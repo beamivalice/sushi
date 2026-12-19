@@ -422,7 +422,7 @@ pub const Engine = struct {
         };
         engine.cache_bias_per_layer = biasProfileFromEnv(allocator);
         errdefer if (engine.cache_bias_per_layer) |bl| allocator.free(bl);
-        engine.bias_auto_key = bias_auto_mod.key(model_dir, geometry.layers, geometry.experts, engine.store.perExpertBytes());
+        engine.bias_auto_key = biasAutoKey(model_dir, geometry.layers, geometry.experts, engine.store.perExpertBytes());
         if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.pick_tolerance == 0) {
             if (bias_auto_mod.loadProfile(allocator, engine.bias_auto_key, geometry.layers, geometry.experts)) |ratios| {
                 engine.bias_auto_ratios = ratios;
@@ -632,9 +632,22 @@ pub const Engine = struct {
     /// to one forward in `sample_stride` (staggered by layer index so every layer completes evenly regardless of
     /// layer count), skipped once `layer` is full, and gives up after `stallLimit` queries so a layer whose gaps
     /// never complete cannot stall decode forever.
+    fn biasAutoKey(model_dir: []const u8, layers: u16, experts: u16, per_expert_bytes: u64) u64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.cwd().realPathFile(io, model_dir, &path)) |n| {
+            return bias_auto_mod.key(path[0..n], layers, experts, per_expert_bytes);
+        } else |_| {
+            var trimmed = model_dir;
+            while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') trimmed = trimmed[0 .. trimmed.len - 1];
+            return bias_auto_mod.key(trimmed, layers, experts, per_expert_bytes);
+        }
+    }
+
     pub fn biasAutoActive(self: *Engine, layer: usize) bool {
         const cal = self.bias_auto orelse return false;
         if (self.cache_bias_per_layer != null or cal.complete()) return false;
+        if (layer >= cal.layers or cal.counts[layer] >= bias_auto_mod.samples_per_layer) return false;
         self.bias_auto_tick +%= 1;
         if (self.bias_auto_tick > bias_auto_mod.stallLimit(cal.layers)) {
             log.warn("expert-stream: --expert-cache-bias auto: router gaps never completed, keeping the scalar penalty\n", .{});
