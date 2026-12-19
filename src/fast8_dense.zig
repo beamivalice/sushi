@@ -91,26 +91,71 @@ pub const HAD128_HEADER: [:0]const u8 = "constant uint fast8_signs[] = {" ++ sig
 
 pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\const int K = x_shape[1];
-    \\const int col4 = int(thread_position_in_grid.x);
     \\const int row = int(thread_position_in_grid.y);
-    \\const int col = col4 * 4;
-    \\if (col >= K || row >= x_shape[0]) return;
+    \\if (row >= x_shape[0]) return;
     \\const ushort l = ushort(thread_index_in_simdgroup);
-    \\const int64_t off = int64_t(row) * K + col;
-    \\const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
-    \\float4 v = float4(raw);
-    \\if (col < 8192) {
-    \\  const uint bits = fast8_signs[col >> 5] >> (col & 31);
-    \\  v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\if constexpr (sizeof(T) == 2) {
+    \\  const int col = int(thread_position_in_grid.x) * 8;
+    \\  if (col >= K) return;
+    \\  const int64_t off = int64_t(row) * K + col;
+    \\  const uint4 raw = *(const device uint4*)(x + off);
+    \\  const vec<T, 4> r0 = as_type<vec<T, 4>>(raw.xy);
+    \\  const vec<T, 4> r1 = as_type<vec<T, 4>>(raw.zw);
+    \\  float4 v0 = float4(r0);
+    \\  float4 v1 = float4(r1);
+    \\  if (col < 8192) {
+    \\    const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\    v0 = as_type<float4>(as_type<uint4>(v0) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\    v1 = as_type<float4>(as_type<uint4>(v1) ^ ((uint4(bits) << uint4(27, 26, 25, 24)) & 0x80000000u));
+    \\  } else {
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      v0[i] *= sm64_sign_f32(uint(col + i));
+    \\      v1[i] *= sm64_sign_f32(uint(col + 4 + i));
+    \\    }
+    \\  }
+    \\  // 16 lanes per 128-element FWHT block (8 elements/lane), matching fwht128_f32 butterfly order bit-for-bit.
+    \\  const float a0 = v0.x + v0.y, b0 = v0.x - v0.y, c0 = v0.z + v0.w, d0 = v0.z - v0.w;
+    \\  const float a1 = v1.x + v1.y, b1 = v1.x - v1.y, c1 = v1.z + v1.w, d1 = v1.z - v1.w;
+    \\  const float4 h0 = float4(a0 + c0, b0 + d0, a0 - c0, b0 - d0);
+    \\  const float4 h1 = float4(a1 + c1, b1 + d1, a1 - c1, b1 - d1);
+    \\  float4 s0 = h0 + h1;
+    \\  float4 s1 = h0 - h1;
+    \\  #pragma clang loop unroll(full)
+    \\  for (ushort stride = 1u; stride <= 8u; stride *= 2u) {
+    \\    const float4 p0 = simd_shuffle_xor(s0, stride);
+    \\    const float4 p1 = simd_shuffle_xor(s1, stride);
+    \\    if (l & stride) {
+    \\      s0 = p0 - s0;
+    \\      s1 = p1 - s1;
+    \\    } else {
+    \\      s0 = s0 + p0;
+    \\      s1 = s1 + p1;
+    \\    }
+    \\  }
+    \\  s0 *= 0.08838834764831845f;
+    \\  s1 *= 0.08838834764831845f;
+    \\  const vec<T, 4> o0 = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+    \\  const vec<T, 4> o1 = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+    \\  *(device uint4*)(y + off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
     \\} else {
-    \\  for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
+    \\  const int col = int(thread_position_in_grid.x) * 4;
+    \\  if (col >= K) return;
+    \\  const int64_t off = int64_t(row) * K + col;
+    \\  const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
+    \\  float4 v = float4(raw);
+    \\  if (col < 8192) {
+    \\    const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\    v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\  } else {
+    \\    for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
+    \\  }
+    \\  v = fwht128_f32(v, l);
+    \\  *(device vec<T, 4>*)(y + off) = vec<T, 4>(
+    \\      static_cast<T>(v.x),
+    \\      static_cast<T>(v.y),
+    \\      static_cast<T>(v.z),
+    \\      static_cast<T>(v.w));
     \\}
-    \\v = fwht128_f32(v, l);
-    \\*(device vec<T, 4>*)(y + off) = vec<T, 4>(
-    \\    static_cast<T>(v.x),
-    \\    static_cast<T>(v.y),
-    \\    static_cast<T>(v.z),
-    \\    static_cast<T>(v.w));
 ;
 
 pub const QUANT_A8_SOURCE: [:0]const u8 =
@@ -1963,8 +2008,9 @@ pub fn rotateA16Rows(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
     defer _ = mlx.mlx_array_free(x2);
     try mlx.check(mlx.mlx_reshape(&x2, xc, &[_]c_int{ rows, k }, 2, s));
 
-    const gx: c_int = @divExact(k, 4);
-    const tg_x: c_int = @min(gx, if (rows <= 8) @as(c_int, 128) else 256);
+    const elems_per_thread: c_int = if (dt == .float32) 4 else 8;
+    const gx: c_int = @divExact(k, elems_per_thread);
+    const tg_x: c_int = @min(gx, if (rows <= 8) (if (elems_per_thread == 8) @as(c_int, 64) else 128) else 256);
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
