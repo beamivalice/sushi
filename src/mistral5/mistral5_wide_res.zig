@@ -98,15 +98,16 @@ pub const write_source =
 ;
 
 // Both readers share the same FP32 stream loads and round each mixed activation to BF16 before RMSNorm.
-// Dual reads overlap both norm loads with the mix. The shape check bounds all
-// element offsets to 32 bits, keeping the extra live weights below the next register tier.
+// Norm weights are reloaded after the reduction barrier instead of held live across it, cutting live
+// registers to <64 LOW. The shape check bounds all element offsets to 32 bits.
 pub const read_source =
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint tid = thread_position_in_threadgroup.x;
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const size_t row = size_t(threadgroup_position_in_grid.x);
     \\const size_t d = size_t(D);
-    \\threadgroup float2 partial[32];
+    \\threadgroup float partial_x[24];
+    \\threadgroup float partial_y[24];
     \\float2 g0 = float2(0.f), g1 = float2(0.f), g2 = float2(0.f);
     \\if (lane == 0u) {
     \\  g0.x = 1.f / (1.f + metal::precise::exp(-logits[0]));
@@ -125,7 +126,7 @@ pub const read_source =
     \\};
     \\const uint threads = ((D & 3) == 0) ? (D <= 1024 ? 256u : (D <= 2048 ? 512u : 768u)) : (D > 4096 ? 512u : 256u);
     \\constexpr bool quant = sizeof(*out) == 1;
-    \\float4 rot[4] = {};
+    \\float4 rot[3] = {};
     \\threadgroup float maxima[32];
     \\if (quant && row >= uint(streams_shape[0])) {
     \\  device char* bytes = (device char*)out;
@@ -134,7 +135,7 @@ pub const read_source =
     \\  return;
     \\}
     \\const size_t d4 = d / 4;
-    \\bfloat4 mixed_x[4], mixed_y[4], wx[4], wy[4];
+    \\bfloat4 mixed_x[3], mixed_y[3];
     \\bfloat2 mixed[16];
     \\float2 ss = float2(0.f);
     \\if ((D & 3) == 0) {
@@ -142,10 +143,8 @@ pub const read_source =
     \\  const uint d4_u = uint(d4);
     \\  const uint row_base4 = uint(3 * row) * d4_u;
     \\  if (d4_u <= threads) {
-    \\    bfloat4 mx0 = bfloat4(bfloat16_t(0.f)), my0 = bfloat4(bfloat16_t(0.f)), w0 = bfloat4(bfloat16_t(0.f)), w1 = bfloat4(bfloat16_t(0.f));
+    \\    bfloat4 mx0 = bfloat4(bfloat16_t(0.f)), my0 = bfloat4(bfloat16_t(0.f));
     \\    if (tid < d4_u) {
-    \\      w0 = reinterpret_cast<const device bfloat4*>(weight)[tid];
-    \\      if (DUAL) w1 = reinterpret_cast<const device bfloat4*>(weight2)[tid];
     \\      const uint col = row_base4 + tid;
     \\      const float4 v0 = s4[col];
     \\      const float4 v1 = s4[col + d4_u];
@@ -165,20 +164,27 @@ pub const read_source =
     \\        ss.y = dot(fy, fy);
     \\      }
     \\    }
-    \\    ss = simd_sum(ss);
-    \\    if (!lane) partial[sg] = ss;
+    \\    ss.x = simd_sum(ss.x);
+    \\    if (DUAL) ss.y = simd_sum(ss.y);
+    \\    if (!lane) {
+    \\      partial_x[sg] = ss.x;
+    \\      if (DUAL) partial_y[sg] = ss.y;
+    \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    ss = simd_sum(lane < threads/32 ? partial[lane] : float2(0.f));
+    \\    ss.x = simd_sum(lane < threads/32 ? partial_x[lane] : 0.f);
+    \\    if (DUAL) ss.y = simd_sum(lane < threads/32 ? partial_y[lane] : 0.f);
     \\    float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
     \\    if (tid < d4_u) {
     \\      device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
     \\      const uint out_row = uint(row) * d4_u;
-    \\      bfloat4 x = bfloat4(float4(mx0)*inv.x*float4(w0));
+    \\      float4 w0 = float4(reinterpret_cast<const device bfloat4*>(weight)[tid]);
+    \\      bfloat4 x = bfloat4(float4(mx0)*inv.x*w0);
     \\      if (quant) rot[0] = rotate_f32(x, tid*4, lane);
     \\      else out4[out_row + tid] = ROTATE0 ? rotate_bf16(x, tid*4, lane) : x;
     \\      if (DUAL) {
     \\        const uint out_row2 = uint(row + size_t(streams_shape[0])) * d4_u;
-    \\        bfloat4 y = bfloat4(float4(my0)*inv.y*float4(w1));
+    \\        float4 w1 = float4(reinterpret_cast<const device bfloat4*>(weight2)[tid]);
+    \\        bfloat4 y = bfloat4(float4(my0)*inv.y*w1);
     \\        out4[out_row2 + tid] = ROTATE1 ? rotate_bf16(y, tid*4, lane) : y;
     \\      }
     \\    }
@@ -186,11 +192,9 @@ pub const read_source =
     \\    return;
     \\  }
     \\  #pragma clang loop unroll(full)
-    \\  for (uint j=0; j<4; ++j) {
+    \\  for (uint j=0; j<3; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4_u) continue;
-    \\    wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
-    \\    if (DUAL) wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
     \\    const uint col = row_base4 + i;
     \\    const float4 v0 = s4[col];
     \\    const float4 v1 = s4[col + d4_u];
@@ -224,10 +228,15 @@ pub const read_source =
     \\    ss = fma(mf,mf,ss);
     \\  }
     \\}
-    \\ss = simd_sum(ss);
-    \\if (!lane) partial[sg] = ss;
+    \\ss.x = simd_sum(ss.x);
+    \\if (DUAL) ss.y = simd_sum(ss.y);
+    \\if (!lane) {
+    \\  partial_x[sg] = ss.x;
+    \\  if (DUAL) partial_y[sg] = ss.y;
+    \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\ss = simd_sum(lane < threads/32 ? partial[lane] : float2(0.f));
+    \\ss.x = simd_sum(lane < threads/32 ? partial_x[lane] : 0.f);
+    \\if (DUAL) ss.y = simd_sum(lane < threads/32 ? partial_y[lane] : 0.f);
     \\float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
     \\if ((D & 3) == 0) {
     \\  device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
@@ -235,15 +244,15 @@ pub const read_source =
     \\  const uint out_row = uint(row) * d4_u;
     \\  const uint out_row2 = DUAL ? uint(row + size_t(streams_shape[0])) * d4_u : 0u;
     \\  #pragma clang loop unroll(full)
-    \\  for (uint j=0; j<4; ++j) {
+    \\  for (uint j=0; j<3; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4_u) continue;
-    \\    float4 w = float4(wx[j]);
+    \\    float4 w = float4(reinterpret_cast<const device bfloat4*>(weight)[i]);
     \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*w);
     \\    if (quant) rot[j] = rotate_f32(x, i*4, lane);
     \\    else out4[out_row + i] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
     \\    if (DUAL) {
-    \\      float4 w2 = float4(wy[j]);
+    \\      float4 w2 = float4(reinterpret_cast<const device bfloat4*>(weight2)[i]);
     \\      bfloat4 y = bfloat4(float4(mixed_y[j])*inv.y*w2);
     \\      out4[out_row2 + i] = ROTATE1 ? rotate_bf16(y, i*4, lane) : y;
     \\    }
@@ -525,6 +534,47 @@ test "mistral5 Fast6 producers match H128 A8 including padding and zero rows" {
     const act = try mlp.activateScaled(up, 7.5);
     defer api.free(act);
     try expectQuantized(act, try mlp.activateScaledQuantized(up, 7.5));
+}
+
+test "mistral5 wide read D=8192 covers 3rd vector iteration dual and quantized" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const n = 9;
+    const d = 8192;
+    var x: [n][3 * d]f32 = @splat(@splat(0));
+    for (&x, 0..) |*row, r| @memset(row[0..d], if (r % 2 == 0) 2 else -2);
+    const streams = try api.newData(&x, &.{ n, 3 * d }, .float32);
+    defer api.free(streams);
+    const logits = try api.zeros(&.{3}, .float32);
+    defer api.free(logits);
+    var weights: [2]Arr = @splat(api.none);
+    defer for (weights) |weight| api.free(weight);
+    var w: [d]f32 = undefined;
+    inline for (0..2) |s| {
+        for (&w, 0..) |*v, i| v.* = @floatFromInt(1 + 16 * s + i % 13);
+        const f = try api.newData(&w, &.{d}, .float32);
+        defer api.free(f);
+        weights[s] = try api.astype(f, .bfloat16);
+    }
+    const first: Read = .{ .logits = logits, .weight = weights[0], .eps = 1e-5 };
+    const second: Read = .{ .logits = logits, .weight = weights[1], .eps = 1e-5 };
+    const y = try read(streams, first, second);
+    defer api.free(y);
+    const yf = try api.astype(y, .float32);
+    defer api.free(yf);
+    try api.synchronize(api.stream());
+    for (try api.data(f32, yf), 0..) |v, i| {
+        const weight: f32 = @floatFromInt(1 + 16 * (i / (n * d)) + i % d % 13);
+        try std.testing.expectEqual(if (i / d % n % 2 == 0) weight else -weight, v);
+    }
+    const plain = try read(streams, first, null);
+    defer api.free(plain);
+    try expectQuantized(plain, try readQuantized(streams, first));
 }
 
 fn expectQuantized(plain: Arr, actual: mlp.fast6.QuantizedActivation) !void {
