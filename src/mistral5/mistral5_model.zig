@@ -124,7 +124,7 @@ pub const Request = struct {
             if (v.hidden.ctx != null and (self.hidden.ctx == null or api.core_mod.storeKey(v.hidden) != api.core_mod.storeKey(self.hidden))) total += bytes(v.hidden);
             for (0..v.gdp_count) |i| {
                 const saved = &v.gdp_state_seq[i];
-                total += bytes(saved.post) + bytes(saved.z) + bytes(saved.decay) + bytes(saved.beta) + bytes(v.gdp_hist_seq[i]);
+                total += bytes(saved.post) + bytes(saved.post_hist) + bytes(saved.z) + bytes(saved.decay) + bytes(saved.beta) + bytes(v.gdp_hist_seq[i]);
             }
         }
         return total;
@@ -778,8 +778,11 @@ pub const Model = struct {
         // Once a prefix has been replayed in place, abort cannot undo it.
         errdefer r.reset();
         for (r.cache.gdpSlice(), 0..) |*layer, slot| {
-            try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
-            try v.gdp_state_seq[slot].commit(layer, accepted + 1, v.n);
+            const replay = &v.gdp_state_seq[slot];
+            if (accepted + 1 != v.n or replay.post_hist.ctx == null) {
+                try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
+            }
+            try replay.commit(layer, accepted + 1, v.n);
         }
         r.cache.pos = pos;
         r.dropVerify();
@@ -1591,11 +1594,76 @@ test "mistral5 GDP verify waves share one replay store and match serial prefixes
             const expected = try trace.applyPackedTrace(&ref, input, p, opts, &saved, &hist);
             defer api.free(expected);
             const kept: usize = if (i == 7) t else t - 1;
+            var oracle_hist = api.none;
+            defer api.free(oracle_hist);
+            if (kept == t) {
+                var oracle = gdp.Cache{ .cold = batch[i].cold };
+                defer oracle.deinit();
+                oracle.state = try api.copyOwned(batch[i].state);
+                oracle.hist = try api.copyOwned(batch[i].hist);
+                const oracle_out = try gdp.applyPacked(&oracle, input, p, opts);
+                defer api.free(oracle_out);
+                oracle_hist = try api.copyOwned(oracle.hist);
+            }
+            const pre_hist_key = api.core_mod.storeKey(batch[i].hist);
+            const post_hist_key = api.core_mod.storeKey(holds[i].post_hist);
             try saved.commit(&ref, kept, t);
             try holds[i].commit(&batch[i], kept, t);
+            try std.testing.expectEqualSlices(c_int, &.{ t, 3, g.channels }, api.getShape(histories[i]));
             try std.testing.expectEqualSlices(u16, try api.data(u16, expected), (try api.data(u16, out))[i * t * g.output_dim ..][0 .. t * g.output_dim]);
             try std.testing.expectEqualSlices(f32, try api.data(f32, hist), try api.data(f32, histories[i]));
             try std.testing.expectEqualSlices(f32, try api.data(f32, ref.state), try api.data(f32, batch[i].state));
+            if (kept == t) {
+                try std.testing.expectEqual(post_hist_key, api.core_mod.storeKey(batch[i].hist));
+                try std.testing.expectEqualSlices(f32, try api.data(f32, oracle_hist), try api.data(f32, ref.hist));
+                try std.testing.expectEqualSlices(f32, try api.data(f32, oracle_hist), try api.data(f32, batch[i].hist));
+            } else {
+                try std.testing.expectEqual(pre_hist_key, api.core_mod.storeKey(batch[i].hist));
+                try std.testing.expectEqual(post_hist_key, api.core_mod.storeKey(holds[i].post_hist));
+            }
         }
     }
+}
+
+test "mistral5 GDP replay commit swaps standalone post_hist only on full accept" {
+    try api.requireGpu();
+    const trace = @import("mistral5_gdp_trace.zig");
+    const gdp = @import("mistral5_gdp.zig");
+    const core = api.core_mod;
+    const pre_s = [_]f32{ 1, 2 };
+    const post_s = [_]f32{ 10, 20 };
+    const pre_h = [_]f32{ 3, 4, 5, 6 };
+    const post_h = [_]f32{ 30, 40, 50, 60 };
+    const z_dummy = [_]f32{ 0, 0, 0 };
+
+    var cache: gdp.Cache = .{};
+    defer cache.deinit();
+    cache.state = try api.newData(&pre_s, &.{2}, .float32);
+    cache.hist = try api.newData(&pre_h, &.{ 2, 2 }, .float32);
+
+    var replay: trace.Replay = .{};
+    defer replay.deinit();
+    replay.post = try api.newData(&post_s, &.{2}, .float32);
+    replay.post_hist = try api.newData(&post_h, &.{ 2, 2 }, .float32);
+    replay.z = try api.newData(&z_dummy, &.{3}, .float32);
+
+    const post_s_key = core.storeKey(replay.post);
+    const post_h_key = core.storeKey(replay.post_hist);
+    const pre_s_key = core.storeKey(cache.state);
+    const pre_h_key = core.storeKey(cache.hist);
+
+    // Partial accept must leave standalone post_hist unswapped.
+    try @import("../test_expect.zig").expectError(error.TensorShape, replay.commit(&cache, 0, 3));
+    try std.testing.expectEqual(pre_h_key, core.storeKey(cache.hist));
+    try std.testing.expectEqual(post_h_key, core.storeKey(replay.post_hist));
+
+    // Full accept swaps both state and post_hist by handle without copying.
+    try replay.commit(&cache, 3, 3);
+    try std.testing.expectEqual(post_s_key, core.storeKey(cache.state));
+    try std.testing.expectEqual(post_h_key, core.storeKey(cache.hist));
+    try std.testing.expectEqual(pre_s_key, core.storeKey(replay.post));
+    try std.testing.expectEqual(pre_h_key, core.storeKey(replay.post_hist));
+    replay.deinit();
+    try std.testing.expectEqualSlices(f32, &post_s, try api.data(f32, cache.state));
+    try std.testing.expectEqualSlices(f32, &post_h, try api.data(f32, cache.hist));
 }
