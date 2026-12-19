@@ -76,19 +76,23 @@ fn storeSource(comptime slab: bool) []const u8 {
     \\uint lane=thread_position_in_threadgroup.x;
     ++ "\n" ++ row_setup ++ "\n" ++
         \\const device bfloat16_t* src=(g<2?k:v)+size_t(t)*256u+(g%2)*128u;
+        \\bfloat4 qv=((reinterpret_cast<size_t>(src)&7u)==0u)
+        \\    ? *reinterpret_cast<const device bfloat4*>(src+lane*4u)
+        \\    : bfloat4(src[lane*4u],src[lane*4u+1u],src[lane*4u+2u],src[lane*4u+3u]);
         \\if (FP8) {
-        \\    float4 a=float4(float(src[lane]),float(src[lane+32u]),float(src[lane+64u]),float(src[lane+96u]));
+        \\    float4 a=float4(qv);
         \\    float peak=max(max(abs(a.x),abs(a.y)),max(abs(a.z),abs(a.w)));
         \\    float scale=m5_scale(simd_max(peak));
         \\    if(lane==0) reinterpret_cast<device float*>(row_base+512u)[g]=scale;
-        \\    row_base[g*128u+lane+0u]=scale==0 ? 0 : m5_encode(a.x/scale);
-        \\    row_base[g*128u+lane+32u]=scale==0 ? 0 : m5_encode(a.y/scale);
-        \\    row_base[g*128u+lane+64u]=scale==0 ? 0 : m5_encode(a.z/scale);
-        \\    row_base[g*128u+lane+96u]=scale==0 ? 0 : m5_encode(a.w/scale);
+        \\    uchar4 out_b=scale==0 ? uchar4(0) : uchar4(m5_encode(a.x/scale),m5_encode(a.y/scale),m5_encode(a.z/scale),m5_encode(a.w/scale));
+        \\    *reinterpret_cast<device uchar4*>(row_base+g*128u+lane*4u)=out_b;
         \\} else {
-        \\    device bfloat16_t* row=reinterpret_cast<device bfloat16_t*>(row_base);
-        \\    #pragma clang loop unroll(full)
-        \\    for(uint i=0;i<4;i++) row[g*128u+lane+32u*i]=src[lane+32u*i];
+        \\    device bfloat16_t* dst=reinterpret_cast<device bfloat16_t*>(row_base+g*256u+lane*8u);
+        \\    if ((reinterpret_cast<size_t>(dst)&7u)==0u) {
+        \\        *reinterpret_cast<device bfloat4*>(dst)=qv;
+        \\    } else {
+        \\        dst[0]=qv.x; dst[1]=qv.y; dst[2]=qv.z; dst[3]=qv.w;
+        \\    }
         \\}
     ;
 }
@@ -542,14 +546,26 @@ fn splitBody(comptime slab: bool) []const u8 {
         \\    float k_sc=scales[half_idx]*16.0f;
         \\    float dots[heads];
         \\    {
-        \\        float4 k0=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.x)));
+        \\        half4 hk0=m5_decode_raw_h4(as_type<uchar4>(k_raw.x));
         \\        #pragma clang loop unroll(full)
-        \\        for(uint r=0;r<heads;r++) dots[r]=dot(as_type<float4>(uint4(q0[r])<<16u),k0);
+        \\        for(uint r=0;r<heads;r++) {
+        \\            ushort4 qv=q0[r];
+        \\            dots[r]=as_type<float>(uint(qv.x)<<16u)*float(hk0.x)
+        \\                   +as_type<float>(uint(qv.y)<<16u)*float(hk0.y)
+        \\                   +as_type<float>(uint(qv.z)<<16u)*float(hk0.z)
+        \\                   +as_type<float>(uint(qv.w)<<16u)*float(hk0.w);
+        \\        }
         \\    }
         \\    {
-        \\        float4 k1=float4(m5_decode_raw_h4(as_type<uchar4>(k_raw.y)));
+        \\        half4 hk1=m5_decode_raw_h4(as_type<uchar4>(k_raw.y));
         \\        #pragma clang loop unroll(full)
-        \\        for(uint r=0;r<heads;r++) dots[r]+=dot(as_type<float4>(uint4(q1[r])<<16u),k1);
+        \\        for(uint r=0;r<heads;r++) {
+        \\            ushort4 qv=q1[r];
+        \\            dots[r]+=as_type<float>(uint(qv.x)<<16u)*float(hk1.x)
+        \\                    +as_type<float>(uint(qv.y)<<16u)*float(hk1.y)
+        \\                    +as_type<float>(uint(qv.z)<<16u)*float(hk1.z)
+        \\                    +as_type<float>(uint(qv.w)<<16u)*float(hk1.w);
+        \\        }
         \\    }
         \\    float a_arr[heads], bv_arr[heads];
         \\    #pragma clang loop unroll(full)
@@ -565,14 +581,26 @@ fn splitBody(comptime slab: bool) []const u8 {
         \\    uint2 v_raw=*reinterpret_cast<const device uint2*>(row_base+256u+qoff);
         \\    float v_sc=scales[2u+half_idx];
         \\    {
-        \\        float4 v0=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.x)))*256.0f;
+        \\        half4 hv0=m5_decode_raw_h4(as_type<uchar4>(v_raw.x));
         \\        #pragma clang loop unroll(full)
-        \\        for(uint r=0;r<heads;r++) val0[r]=a_arr[r]*val0[r]+(bv_arr[r]*v_sc)*v0;
+        \\        for(uint r=0;r<heads;r++) {
+        \\            float a=a_arr[r], bs=bv_arr[r]*v_sc;
+        \\            val0[r].x=a*val0[r].x+bs*(float(hv0.x)*256.0f);
+        \\            val0[r].y=a*val0[r].y+bs*(float(hv0.y)*256.0f);
+        \\            val0[r].z=a*val0[r].z+bs*(float(hv0.z)*256.0f);
+        \\            val0[r].w=a*val0[r].w+bs*(float(hv0.w)*256.0f);
+        \\        }
         \\    }
         \\    {
-        \\        float4 v1=float4(m5_decode_raw_h4(as_type<uchar4>(v_raw.y)))*256.0f;
+        \\        half4 hv1=m5_decode_raw_h4(as_type<uchar4>(v_raw.y));
         \\        #pragma clang loop unroll(full)
-        \\        for(uint r=0;r<heads;r++) val1[r]=a_arr[r]*val1[r]+(bv_arr[r]*v_sc)*v1;
+        \\        for(uint r=0;r<heads;r++) {
+        \\            float a=a_arr[r], bs=bv_arr[r]*v_sc;
+        \\            val1[r].x=a*val1[r].x+bs*(float(hv1.x)*256.0f);
+        \\            val1[r].y=a*val1[r].y+bs*(float(hv1.y)*256.0f);
+        \\            val1[r].z=a*val1[r].z+bs*(float(hv1.z)*256.0f);
+        \\            val1[r].w=a*val1[r].w+bs*(float(hv1.w)*256.0f);
+        \\        }
         \\    }
         \\}
         \\if(lane==0) {
@@ -606,19 +634,19 @@ fn splitSource(comptime slab: bool) []const u8 {
 const reduce_source =
     \\uint h=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
     \\uint d=thread_position_in_threadgroup.x;
+    \\uint lane=d&31u;
     \\size_t row=size_t(t)*N_HEADS+h;
-    \\float peak=-INFINITY, total=0, val=0;
-    \\#pragma clang loop unroll(full)
-    \\for(uint i=0;i<16;i++) peak=max(peak,part_ml[row*32+i*2]);
+    \\float2 ml=(lane<16u) ? reinterpret_cast<const device float2*>(part_ml)[row*16u+lane] : float2(-INFINITY,0.f);
+    \\float peak=simd_max(ml.x);
+    \\float w=(lane<16u && ml.y>0.f) ? precise::exp(ml.x-peak) : 0.f;
+    \\float total=simd_sum(w*ml.y);
+    \\float val=0.f;
+    \\const device float* po=part_out+(row*16u)*256u+d;
     \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<16;i++) {
-    \\    size_t slot=row*16+i;
-    \\    float z=part_ml[slot*2+1];
-    \\    float w=z>0 ? precise::exp(part_ml[slot*2]-peak) : 0.f;
-    \\    total+=w*z;
-    \\    val+=w*part_out[slot*256+d];
+    \\    val+=simd_broadcast(w,i)*po[i*256u];
     \\}
-    \\out[row*256+d]=bfloat16_t(total>0 ? val/total : 0.f);
+    \\out[row*256u+d]=bfloat16_t(total>0.f ? val/total : 0.f);
 ;
 
 const raw_decode_header =
@@ -722,7 +750,7 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\        float dot=0;
         \\        for(uint i=0;i<8;i++) dot+=scratch[i*256+tid];
         \\        score[a]=(simd_shuffle(my_pr,a*16+sub)!=0xffffffffu) ? dot*0.0625f : -INFINITY;
-        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        if(a==0) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    }
         \\    float next=max(peak,max(score[0],score[1]));
         \\    for(ushort step=8;step;step>>=1) next=max(next,simd_shuffle_xor(next,step));
@@ -736,10 +764,13 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\    for(ushort step=8;step;step>>=1) sum+=simd_shuffle_xor(sum,step);
         \\    z=z*alpha+sum;
         \\    peak=next;
-        \\    if(sub==0) scratch[512+h]=alpha;
+        \\    // sub==h means tid==h*17: mod-256 equals tid (zero cross-thread WAR) and gcd(17,32)==1 (1w bank-free).
+        \\    if(sub==h) scratch[512+tid]=alpha;
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    float a0=scratch[512+r*17u];
+        \\    float a1=scratch[512+(r+8u)*17u];
         \\    #pragma clang loop unroll(full)
-        \\    for(uint i=0;i<16;i++) acc[i]*=scratch[512+r+8*((i/4)&1)];
+        \\    for(uint i=0;i<16;i++) acc[i]*=((i/4)&1) ? a1 : a0;
         \\    #pragma clang loop unroll(full)
         \\    for(uint i=0;i<4;i++) {
         \\        float4 p=*reinterpret_cast<threadgroup float4*>(scratch+(i/2)*256+(r+8*(i&1))*16+c);
