@@ -46,6 +46,19 @@ pub const release_template =
     \\{%- for m in messages -%}
     \\  {%- if loop.first or loop.previtem.role != m.role -%}{%- set ns.start = loop.index0 -%}{%- endif -%}
     \\  {%- set closes = loop.last or loop.nextitem.role != m.role -%}
+    \\  {%- if m.role != 'system' and ns.first -%}
+    \\    {%- if tools is defined and tools -%}
+    \\      [AVAILABLE_TOOLS][
+    \\      {%- for t in tools -%}
+    \\        {%- set f = t.function -%}
+    \\        {{- ', ' if not loop.first -}}
+    \\        {"type": "function", "function": {"name": {{ f.name | tojson(ensure_ascii=false) }}, "description": {{ (f.description or '') | tojson(ensure_ascii=false) }}, "parameters": {{ f.parameters | tojson(ensure_ascii=false) }}}}
+    \\      {%- endfor -%}
+    \\      ][/AVAILABLE_TOOLS]
+    \\    {%- endif -%}
+    \\    [MODEL_SETTINGS]{"reasoning_effort": "{{ level }}"}[/MODEL_SETTINGS]
+    \\    {%- set ns.first = false -%}
+    \\  {%- endif -%}
     \\  {%- if m.role == 'system' -%}
     \\    [SYSTEM_PROMPT]
     \\    {%- for p in ([m.content] if m.content is string else (m.content or [])) -%}
@@ -60,19 +73,6 @@ pub const release_template =
     \\    [/TOOL_RESULTS]
     \\  {%- elif m.role == 'user' -%}
     \\    {%- if closes -%}
-    \\      {%- if ns.first -%}
-    \\        {%- if tools is defined and tools -%}
-    \\          [AVAILABLE_TOOLS][
-    \\          {%- for t in tools -%}
-    \\            {%- set f = t.function -%}
-    \\            {{- ', ' if not loop.first -}}
-    \\            {"type": "function", "function": {"name": {{ f.name | tojson(ensure_ascii=false) }}, "description": {{ (f.description or '') | tojson(ensure_ascii=false) }}, "parameters": {{ f.parameters | tojson(ensure_ascii=false) }}}}
-    \\          {%- endfor -%}
-    \\          ][/AVAILABLE_TOOLS]
-    \\        {%- endif -%}
-    \\        [MODEL_SETTINGS]{"reasoning_effort": "{{ level }}"}[/MODEL_SETTINGS]
-    \\        {%- set ns.first = false -%}
-    \\      {%- endif -%}
     \\      {%- set ns.images = 0 -%}{%- set ns.before = false -%}{%- set ns.after = false -%}
     \\      {%- for g in messages[ns.start:loop.index0 + 1] -%}
     \\        {%- for p in ([g.content] if g.content is string else (g.content or [])) -%}
@@ -128,7 +128,7 @@ pub const release_template =
     \\        {%- for c in g.tool_calls or [] -%}
     \\          [TOOL_CALLS]{{ c.function.name }}
     \\          {%- set args = c.function.arguments -%}
-    \\          [ARGS]{{ (args | fromjson if args is string else args) | tojson(ensure_ascii=false) }}
+    \\          [ARGS]{%- if args is string -%}{{- (args | fromjson if (args | trim) else {}) | tojson(ensure_ascii=false) -}}{%- else -%}{{- (args if args is not none else {}) | tojson(ensure_ascii=false) -}}{%- endif -%}
     \\        {%- endfor -%}
     \\      {%- endfor -%}
     \\      </s>
@@ -136,6 +136,18 @@ pub const release_template =
     \\  {%- else -%}{{ raise_exception('Unsupported Mistral role') }}
     \\  {%- endif -%}
     \\{%- endfor -%}
+    \\{%- if ns.first -%}
+    \\  {%- if tools is defined and tools -%}
+    \\    [AVAILABLE_TOOLS][
+    \\    {%- for t in tools -%}
+    \\      {%- set f = t.function -%}
+    \\      {{- ', ' if not loop.first -}}
+    \\      {"type": "function", "function": {"name": {{ f.name | tojson(ensure_ascii=false) }}, "description": {{ (f.description or '') | tojson(ensure_ascii=false) }}, "parameters": {{ f.parameters | tojson(ensure_ascii=false) }}}}
+    \\    {%- endfor -%}
+    \\    ][/AVAILABLE_TOOLS]
+    \\  {%- endif -%}
+    \\  [MODEL_SETTINGS]{"reasoning_effort": "{{ level }}"}[/MODEL_SETTINGS]
+    \\{%- endif -%}
 ;
 
 /// Render OpenAI JSON in the caller's request arena. Serving uses the same
@@ -699,6 +711,30 @@ test "mistral5 prompt-opened reasoning uses the bracket closer" {
     try testing.expectEqualStrings("[/THINK]", provider.seen_text orelse "(none)");
     try testing.expect(ok);
     try testing.expectEqualStrings("[/THINK]", proto.closerText());
+}
+
+test "mistral5 template emits tools and settings without a user turn and accepts empty string arguments" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+    // System-only prompt (no user turn).
+    const sys_only = try renderPrompt(ar, "[{\"role\":\"system\",\"content\":\"Be brief.\"}]", tools, .low);
+    try testing.expect(std.mem.indexOf(u8, sys_only, "[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][") != null);
+    try testing.expect(std.mem.indexOf(u8, sys_only, "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]") != null);
+    // System + assistant with empty string tool-call arguments (no user turn).
+    const no_user = try renderPrompt(ar,
+        \\[{"role":"system","content":"S"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"ping","arguments":""}}]}]
+    , tools, .high);
+    try testing.expect(std.mem.indexOf(u8, no_user, "[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS][") != null);
+    try testing.expect(std.mem.indexOf(u8, no_user, "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]") != null);
+    try testing.expect(std.mem.indexOf(u8, no_user, "[TOOL_CALLS]ping[ARGS]{}</s>") != null);
+    // Whitespace-only arguments also render as {}.
+    const ws_args = try renderPrompt(ar,
+        \\[{"role":"user","content":"Go"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"ping","arguments":"   "}}]}]
+    , tools, .high);
+    try testing.expect(std.mem.indexOf(u8, ws_args, "[TOOL_CALLS]ping[ARGS]{}</s>") != null);
 }
 
 test "mistral5 renders every mistral_common case byte-exact, and id-exact through the release tekken.json" {

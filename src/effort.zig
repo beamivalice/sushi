@@ -330,16 +330,28 @@ pub fn checkCap(word: Effort, cap: ?i32) ?[]const u8 {
 /// Why a merged table cannot be served, or null.
 pub fn checkTable(t: Table) ?Problem {
     if (!t.row(t.default).offered) return .{ .key = "default", .why = "the default word must be offered" };
+    for (t.rows, table_words) |r, w| {
+        if (r.offered and w != .off and r.sends == .none and r.fold_to == null) {
+            return .{ .key = @tagName(w), .field = "sends", .why = "an offered level must send an effort value" };
+        }
+    }
     return null;
 }
 
-/// `edits` with whatever leaves the default word unoffered dropped: the file's default first, then its `offered: false`.
+/// `edits` with whatever leaves the default word unoffered or an offered non-`off` row sending nothing dropped:
+/// offending rows first, then the file's default, then its `offered: false` on the builtin default.
 pub fn servable(f: Family, edits: Edits) Edits {
     var out = edits;
+    const b = builtin(f);
+    for (&out.rows, b.rows, table_words) |*e, r, w| {
+        if ((e.offered orelse r.offered) and w != .off and (e.sends orelse r.sends) == .none and r.fold_to == null) {
+            e.offered = null;
+        }
+    }
     if (checkTable(merge(f, out)) == null) return out;
     out.default = null;
     if (checkTable(merge(f, out)) == null) return out;
-    out.rows[rowIndex(builtin(f).default).?].offered = null;
+    out.rows[rowIndex(b.default).?].offered = null;
     return out;
 }
 
@@ -767,6 +779,19 @@ test "effort table: the default word must be offered; a load that breaks it drop
     // GLM offers no off, so off can never be its default.
     try testing.expect(checkTable(merge(.glm5_next, .{ .default = .off })) != null);
     try testing.expect(checkTable(merge(.deepseek_v41, .{ .default = .off })) == null);
+    // An unoffered non-off row with `sends == .none` (e.g. Mistral 5 medium/xhigh) must not be offered without a value.
+    if (Family.mistral5.built()) {
+        for ([_]Effort{ .medium, .xhigh }) |w| {
+            var bad: Edits = .{};
+            bad.rows[rowIndex(w).?].offered = true;
+            const prob = checkTable(merge(.mistral5, bad)) orelse return error.ExpectedProblem;
+            try testing.expectEqualStrings(@tagName(w), prob.key);
+            try testing.expectEqualStrings("sends", prob.field);
+            const cleaned = servable(.mistral5, bad);
+            try testing.expect(!merge(.mistral5, cleaned).row(w).offered);
+            try testing.expect(checkTable(merge(.mistral5, cleaned)) == null);
+        }
+    }
 }
 
 test "effort table: the file keeps only the fields that differ from the built-in table" {

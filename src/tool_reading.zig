@@ -65,10 +65,14 @@ pub const families = [_]Family{
     // decodes no plain one. Hermes' `<tool_call` opener gives these up (`not_openers`).
     .{ .openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .closers = &.{ "</tool_call:opensource>", "</tool_call>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .token_opener = true },
     // Mistral 5 / Tekken v15: `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` (no closing tag; ends at the balanced JSON object).
-    .{ .openers = &.{tool_syntax.MISTRAL_CALL_OPEN}, .closers = &.{}, .body_reads = mistralReadsAsCall, .values = .mistral, .token_opener = true },
+    .{ .openers = &.{tool_syntax.MISTRAL_CALL_OPEN}, .closers = &.{}, .body_reads = mistralReadsAsCall, .cut_reads = mistralCutReads, .values = .mistral, .token_opener = true },
 };
 
 const mistral_family: *const Family = &families[families.len - 1];
+
+fn mistralCutReads(text: []const u8, at: usize, scan: *Scan) bool {
+    return scan.reading == .call_token or mistralReadsAsCall(text, at, scan);
+}
 
 /// `[TOOL_CALLS]` opens a call when followed by a tool name and `[CALL_ID]` or `[ARGS]` (or an unfinished tail
 /// that could still grow into one while streaming / at reply end). Prose like `The token is [TOOL_CALLS] in Mistral.`
@@ -79,7 +83,7 @@ fn mistralReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
     const body = std.mem.trimStart(u8, tail[tool_syntax.MISTRAL_CALL_OPEN.len..], " \t\r\n");
     if (body.len == 0) return true;
     var name: usize = 0;
-    while (name < body.len and (std.ascii.isAlphanumeric(body[name]) or body[name] == '_' or body[name] == '-' or body[name] == '.' or body[name] == ':')) name += 1;
+    while (name < body.len and tool_syntax.isMistralNameByte(body[name])) name += 1;
     if (name == 0) return false;
     const after = std.mem.trimStart(u8, body[name..], " \t\r\n");
     if (after.len == 0) return true;
@@ -2078,4 +2082,19 @@ test "TC7 parity: Reader persisted Scan/ThoughtOpenCursor and O(1) immediateOwnC
         try unclosed.appendSlice(a, lead ++ "<tool_calls:opensource> \n" ++ lead ++ "<tool_call>{\"name\":\"x\"}</tool_call>");
         try testing.expectEqual(@as(?usize, complete_at), closedThoughtMarkupStart(.call_token, unclosed.items));
     }
+}
+
+test "unquoted [TOOL_CALLS] prose does not truncate non-.call_token replies and `/` tool names match" {
+    const testing = std.testing;
+    const prose = "The token is [TOOL_CALLS] in Mistral.";
+    for ([_]reply_tags.Reading{ .text, .token, .dsml }) |rd| {
+        try testing.expectEqual(@as(?usize, null), markupStart(rd, prose));
+        try testing.expectEqual(@as(?usize, 4), markupStart(rd, "Use [TOOL_CALLS]mcp/read[ARGS]{\"p\":1}"));
+        var r = Reader.init(rd, "[TOOL_CALLS]mcp/read[ARGS]{\"p\":1}", true);
+        const call = r.next() orelse return error.ExpectedCall;
+        try testing.expect(isMistralCall("[TOOL_CALLS]mcp/read[ARGS]{\"p\":1}", call));
+    }
+    const lead = comptime reply_tags.Reading.call_token.lead();
+    try testing.expectEqual(@as(?usize, null), markupStart(.call_token, prose));
+    try testing.expectEqual(@as(?usize, 4), markupStart(.call_token, "Use " ++ lead ++ "[TOOL_CALLS]mcp/read[ARGS]{\"p\":1}"));
 }

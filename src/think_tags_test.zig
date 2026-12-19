@@ -2264,11 +2264,22 @@ test "C7 parity: endsWithPartialThinkOpen, toolOrInvokeTailHolds/invokeTailHolds
             const tail_prefixes = [_][]const u8{
                 "<",       "<t",       "<to",        "<too",  "<tool",
                 "<f",      "<fu",      "<fun",       "<func", "<funct",
-                "<functi", "<functio", "<function",
-                "<\xef",   "<\xef\xbd",
-                "<｜",     "<｜D",     "<｜DS",      "<｜DSM", "<｜DSML", "<｜DSML\xef", "<｜DSML\xef\xbd",
+                "<functi", "<functio", "<function",  "<\xef", "<\xef\xbd",
+                "<｜",
+                "<｜D",
+                "<｜DS",
+                "<｜DSM",
+                "<｜DSML",
+                "<｜DSML\xef",
+                "<｜DSML\xef\xbd",
                 "</",      "</\xef",   "</\xef\xbd",
-                "</｜",    "</｜D",    "</｜DS",     "</｜DSM", "</｜DSML", "</｜DSML\xef", "</｜DSML\xef\xbd",
+                "</｜",
+                "</｜D",
+                "</｜DS",
+                "</｜DSM",
+                "</｜DSML",
+                "</｜DSML\xef",
+                "</｜DSML\xef\xbd",
             };
             for (tail_prefixes) |p| if (std.mem.endsWith(u8, buf, p)) return true;
             return false;
@@ -2432,7 +2443,7 @@ test "C4 parity: MarkupCut incremental sendable, thoughtSendable, and thoughtClo
             for (1..full.len + 1) |n| {
                 const prefix = full[0..n];
                 // Feed slightly shorter slice to thoughtSendable (simulating openThoughtFlush holding partial closer)
-                const send_slice = prefix[0 .. n -| 2];
+                const send_slice = prefix[0..n -| 2];
                 for ([_]think_tags.ThoughtStyle{ .any, .think, .channel }) |style| {
                     var fresh_close: think_tags.MarkupCut = .{ .on = true };
                     const want_close = fresh_close.thoughtClose(reading, prefix, false, style);
@@ -2525,4 +2536,38 @@ test "C4 parity: MarkupCut incremental sendable, thoughtSendable, and thoughtClo
             try testing.expectEqual(fresh2_t.thoughtSendable(.text, buf.items), inc_t.thoughtSendable(.text, buf.items));
         }
     }
+}
+
+test "reasoningWithinBudget strips trailing synthetic U+FFFD from Tekken mid-codepoint cut and keeps real U+FFFD" {
+    const a = testing.allocator;
+    const tekken_mod = @import("text/tokenizer_tekken.zig");
+    const json = try std.fmt.allocPrint(
+        a,
+        "{{\"config\":{{\"version\":\"v15\",\"default_vocab_size\":8,\"default_num_special_tokens\":1,\"pattern\":{f}}},\"special_tokens\":[{{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true}}],\"vocab\":[{{\"rank\":0,\"token_bytes\":\"aA==\"}},{{\"rank\":1,\"token_bytes\":\"ww==\"}},{{\"rank\":2,\"token_bytes\":\"qQ==\"}},{{\"rank\":3,\"token_bytes\":\"7w==\"}},{{\"rank\":4,\"token_bytes\":\"vw==\"}},{{\"rank\":5,\"token_bytes\":\"vQ==\"}},{{\"rank\":6,\"token_bytes\":\"77+9\"}}]}}",
+        .{std.json.fmt(tekken_mod.pattern, .{})},
+    );
+    defer a.free(json);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena.allocator(), &.{});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    tok.tekken = try tekken_mod.parse(a, json);
+    defer if (tok.tekken) |*tk| {
+        tk.deinit();
+        tok.tekken = null;
+    };
+
+    // "hé" = [0x68, 0xC3, 0xA9] -> 3 tokens; cutting at 2 tokens leaves dangling 0xC3 which Tekken decodes as U+FFFD.
+    const synth = try think_tags.reasoningWithinBudget(a, &tok, "h\xc3\xa9", 2);
+    defer if (synth.owned) a.free(synth.text);
+    try testing.expect(synth.truncated);
+    try testing.expectEqualStrings("h", synth.text);
+
+    // Real U+FFFD in the input followed by another token must be preserved when cut right after U+FFFD.
+    // Note: without the 2-byte merge 0xEF+0xBF in this minimal vocab, U+FFFD encodes as 3 byte tokens [0xEF, 0xBF, 0xBD].
+    // Test with budget 4 so we cut cleanly after the real U+FFFD token sequence before trailing "h".
+    const real = try think_tags.reasoningWithinBudget(a, &tok, "h\u{fffd}h", 4);
+    defer if (real.owned) a.free(real.text);
+    try testing.expect(real.truncated);
+    try testing.expectEqualStrings("h\u{fffd}", real.text);
 }

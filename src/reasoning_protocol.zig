@@ -8,6 +8,7 @@
 const std = @import("std");
 const json_grammar = @import("text/json_grammar.zig");
 const token_mask = @import("text/token_mask.zig");
+const reply_tags = @import("reply_tags.zig");
 
 /// Bound for a delimiter or a complete assistant header.
 pub const MAX_MARKER_BYTES = 128;
@@ -709,6 +710,8 @@ pub const Delivery = struct {
     opened: bool,
     pending: [MAX_MARKER_BYTES]u8 = undefined,
     pending_len: usize = 0,
+    lead_pending: [reply_tags.Reading.token.lead().len]u8 = undefined,
+    lead_len: u8 = 0,
     reasoning_started: bool = false,
     content_started: bool = false,
     held_ws: std.ArrayList(u8) = .empty,
@@ -754,13 +757,51 @@ pub const Delivery = struct {
         self.pending_len = 0;
     }
 
+    fn flushLeadPending(self: *Delivery, allocator: std.mem.Allocator) !void {
+        const n = self.lead_len;
+        self.lead_len = 0;
+        for (self.lead_pending[0..n]) |lb| try self.feedNonContentByte(allocator, lb);
+    }
+
+    fn feedNonContentByte(self: *Delivery, allocator: std.mem.Allocator, b: u8) !void {
+        if (self.proto.header_len > 0 and self.header_state.phase == .header) {
+            _ = observeHeader(self.proto, &self.header_state, &.{b});
+            if (self.header_state.invalid) return error.InvalidProtocolTransition;
+            return;
+        }
+        if (!self.opened) {
+            const opener = self.proto.openerText().?;
+            if (self.opener_cursor == 0 and (b == ' ' or b == '\n' or b == '\r' or b == '\t')) return;
+            // A direct answer's whitespace and a truncated header never
+            // become reasoning. The generator admits only exact openers.
+            if (b != opener[self.opener_cursor]) return;
+            self.opener_cursor += 1;
+            self.opened = self.opener_cursor == opener.len;
+            return;
+        }
+        if (self.pending_len == self.pending.len) try self.flushPending(allocator);
+        self.pending[self.pending_len] = b;
+        self.pending_len += 1;
+        while (self.pending_len > 0 and !std.mem.startsWith(u8, self.proto.closerText(), self.pending[0..self.pending_len])) {
+            try self.emitReasoning(allocator, self.pending[0]);
+            std.mem.copyForwards(u8, self.pending[0 .. self.pending_len - 1], self.pending[1..self.pending_len]);
+            self.pending_len -= 1;
+        }
+        if (self.proto.header_len > 0 and std.mem.eql(u8, self.pending[0..self.pending_len], self.proto.closerText())) {
+            self.pending_len = 0;
+            _ = afterClose(self.proto, &self.header_state, "");
+        }
+    }
+
     pub fn feed(self: *Delivery, allocator: std.mem.Allocator, bytes: []const u8) !void {
         self.reasoning.clearRetainingCapacity();
         self.content.clearRetainingCapacity();
+        const lead = comptime reply_tags.Reading.token.lead();
         for (bytes) |b| {
             const is_content = if (self.payload_byte) |pb| self.consumed_bytes >= pb else false;
             self.consumed_bytes += 1;
             if (is_content) {
+                try self.flushLeadPending(allocator);
                 try self.flushPending(allocator);
                 self.held_ws.clearRetainingCapacity();
                 if (!self.content_started and (b == ' ' or b == '\n')) continue;
@@ -768,33 +809,27 @@ pub const Delivery = struct {
                 try self.content.append(allocator, b);
                 continue;
             }
-            if (self.proto.header_len > 0 and self.header_state.phase == .header) {
-                _ = observeHeader(self.proto, &self.header_state, &.{b});
-                if (self.header_state.invalid) return error.InvalidProtocolTransition;
+            if (self.lead_len > 0 or b == lead[0]) {
+                self.lead_pending[self.lead_len] = b;
+                self.lead_len += 1;
+                if (self.lead_len == lead.len and std.mem.eql(u8, self.lead_pending[0..self.lead_len], lead)) {
+                    self.lead_len = 0;
+                    continue;
+                }
+                if (std.mem.startsWith(u8, lead, self.lead_pending[0..self.lead_len])) continue;
+                const held = self.lead_pending;
+                const n = self.lead_len;
+                self.lead_len = 0;
+                for (held[0 .. n - 1]) |lb| try self.feedNonContentByte(allocator, lb);
+                if (b == lead[0]) {
+                    self.lead_pending[0] = b;
+                    self.lead_len = 1;
+                    continue;
+                }
+                try self.feedNonContentByte(allocator, b);
                 continue;
             }
-            if (!self.opened) {
-                const opener = self.proto.openerText().?;
-                if (self.opener_cursor == 0 and (b == ' ' or b == '\n' or b == '\r' or b == '\t')) continue;
-                // A direct answer's whitespace and a truncated header never
-                // become reasoning. The generator admits only exact openers.
-                if (b != opener[self.opener_cursor]) continue;
-                self.opener_cursor += 1;
-                self.opened = self.opener_cursor == opener.len;
-                continue;
-            }
-            if (self.pending_len == self.pending.len) try self.flushPending(allocator);
-            self.pending[self.pending_len] = b;
-            self.pending_len += 1;
-            while (self.pending_len > 0 and !std.mem.startsWith(u8, self.proto.closerText(), self.pending[0..self.pending_len])) {
-                try self.emitReasoning(allocator, self.pending[0]);
-                std.mem.copyForwards(u8, self.pending[0 .. self.pending_len - 1], self.pending[1..self.pending_len]);
-                self.pending_len -= 1;
-            }
-            if (self.proto.header_len > 0 and std.mem.eql(u8, self.pending[0..self.pending_len], self.proto.closerText())) {
-                self.pending_len = 0;
-                _ = afterClose(self.proto, &self.header_state, "");
-            }
+            try self.feedNonContentByte(allocator, b);
         }
     }
 
@@ -804,6 +839,7 @@ pub const Delivery = struct {
     }
 
     pub fn finish(self: *Delivery, allocator: std.mem.Allocator) !void {
+        try self.flushLeadPending(allocator);
         try self.flushPending(allocator);
         self.held_ws.clearRetainingCapacity();
     }
@@ -1578,5 +1614,37 @@ test "Rule 2 (M-53): Delivery holds trailing spaces/newlines across token splits
             try got_r.appendSlice(a, d.reasoning.items);
             try testing.expectEqualStrings("step 1 \n</th", got_r.items);
         }
+    }
+}
+
+test "delivery skips tag lead before Mistral [THINK] and [/THINK] while keeping payload_byte exact and preserving 0xEF bytes" {
+    const a = testing.allocator;
+    const lead = comptime reply_tags.Reading.token.lead();
+    var p = Protocol{};
+    try testing.expect(p.setOpener("[THINK]"));
+    try testing.expect(p.setCloser("[/THINK]"));
+    const text = lead ++ "[THINK]plan \u{fffd} 中文" ++ lead ++ "[/THINK]{\"ok\":true}";
+    const payload_byte = std.mem.indexOf(u8, text, "{\"ok\":true}").?;
+    for ([_]usize{ 1, 2, 3, text.len }) |step| {
+        var d = Delivery.init(&p);
+        defer d.deinit(a);
+        d.payload_byte = payload_byte;
+        var got_r: std.ArrayList(u8) = .empty;
+        defer got_r.deinit(a);
+        var got_c: std.ArrayList(u8) = .empty;
+        defer got_c.deinit(a);
+        var off: usize = 0;
+        while (off < text.len) {
+            const end = @min(off + step, text.len);
+            try d.feed(a, text[off..end]);
+            try got_r.appendSlice(a, d.reasoning.items);
+            try got_c.appendSlice(a, d.content.items);
+            off = end;
+        }
+        d.clearOutput();
+        try d.finish(a);
+        try got_r.appendSlice(a, d.reasoning.items);
+        try testing.expectEqualStrings("plan \u{fffd} 中文", got_r.items);
+        try testing.expectEqualStrings("{\"ok\":true}", got_c.items);
     }
 }

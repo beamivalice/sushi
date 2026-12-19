@@ -37,20 +37,35 @@ pub const MistralCallSpan = struct {
     end: ?usize,
 };
 
+pub fn isMistralNameByte(b: u8) bool {
+    return std.ascii.isAlphanumeric(b) or b == '_' or b == '-' or b == '.' or b == ':' or b == '/';
+}
+
+fn isMistralAtom(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |b| if (!isMistralNameByte(b)) return false;
+    return true;
+}
+
 /// Parse one `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]+{...}` call at `at`.
-/// Returns null if `text[at..]` does not open with `[TOOL_CALLS]`, lacks `[ARGS]`, has an empty name,
-/// or crosses another `[TOOL_CALLS]` before `[ARGS]`. Tolerates repeated consecutive `[ARGS]` markers
-/// (e.g. quantized control-token stutter `[ARGS][ARGS]{...}`). `end` is the byte offset just past the
-/// balanced `}`, or null if the JSON object is missing or incomplete.
+/// Returns null if `text[at..]` does not open with `[TOOL_CALLS]`, lacks `[ARGS]`, has an invalid/empty name or
+/// call id, has extra header text or repeated `[CALL_ID]`, or crosses another `[TOOL_CALLS]` before `[ARGS]`.
+/// Tolerates repeated consecutive `[ARGS]` markers (e.g. quantized control-token stutter `[ARGS][ARGS]{...}`).
+/// `end` is the byte offset just past the balanced `}`, or null if the JSON object is missing or incomplete.
 pub fn mistralCallSpan(text: []const u8, at: usize) ?MistralCallSpan {
     if (!std.mem.startsWith(u8, text[at..], MISTRAL_CALL_OPEN)) return null;
     const name_start = skipSpace(text, at + MISTRAL_CALL_OPEN.len);
     const args_pos = std.mem.indexOfPos(u8, text, name_start, MISTRAL_ARGS_OPEN) orelse return null;
     if (std.mem.indexOfPos(u8, text[0..args_pos], name_start, MISTRAL_CALL_OPEN) != null) return null;
     const header = text[name_start..args_pos];
-    const name_raw = if (std.mem.indexOf(u8, header, MISTRAL_CALL_ID)) |cid| header[0..cid] else header;
-    const name = std.mem.trim(u8, name_raw, " \t\r\n");
-    if (name.len == 0) return null;
+    const name = if (std.mem.indexOf(u8, header, MISTRAL_CALL_ID)) |cid| blk: {
+        const name_part = std.mem.trim(u8, header[0..cid], " \t\r\n");
+        const id_part = std.mem.trim(u8, header[cid + MISTRAL_CALL_ID.len ..], " \t\r\n");
+        if (std.mem.indexOf(u8, id_part, MISTRAL_CALL_ID) != null) return null;
+        if (!isMistralAtom(id_part)) return null;
+        break :blk name_part;
+    } else std.mem.trim(u8, header, " \t\r\n");
+    if (!isMistralAtom(name)) return null;
     var json_start = skipSpace(text, args_pos + MISTRAL_ARGS_OPEN.len);
     while (std.mem.startsWith(u8, text[json_start..], MISTRAL_ARGS_OPEN)) {
         json_start = skipSpace(text, json_start + MISTRAL_ARGS_OPEN.len);
@@ -758,7 +773,7 @@ pub const CloserCursor = struct {
                 if (mistralCallSpan(text, from)) |span| {
                     const jc = JsonCloserCursor.initAt(text, span.args_start);
                     if (jc.is_json) {
-                        cur.gt = span.args_start -| 1;
+                        cur.gt = span.args_start;
                         cur.mode = .json;
                         cur.json = jc;
                     }
@@ -1455,4 +1470,25 @@ test "tool_syntax.mistralCallSpan: tolerates repeated [ARGS] delimiters before J
         const span = mistralCallSpan(bad, 0).?;
         try testing.expect(span.end == null);
     }
+    // `/` tool names are valid atoms.
+    const slash = mistralCallSpan("[TOOL_CALLS]mcp/read[CALL_ID]id-1:a/b[ARGS]{\"p\":1}", 0).?;
+    try testing.expectEqualStrings("mcp/read", slash.name);
+    // Invalid header atoms, empty/duplicate [CALL_ID], and prose before [ARGS] are rejected.
+    for ([_][]const u8{
+        "[TOOL_CALLS]foo bar[ARGS]{}",
+        "[TOOL_CALLS]f[CALL_ID][ARGS]{}",
+        "[TOOL_CALLS]f[CALL_ID]id extra[ARGS]{}",
+        "[TOOL_CALLS]f[CALL_ID]a[CALL_ID]b[ARGS]{}",
+        "[TOOL_CALLS]bad!name[ARGS]{}",
+    }) |bad| {
+        try testing.expect(mistralCallSpan(bad, 0) == null);
+    }
+    // CloserCursor.init(.mistral) keeps `gt` at `args_start` (`{`) so querying `{` returns null instead of argValueEndAt.
+    const call = "[TOOL_CALLS]f[ARGS]{\"k\":\"</think>\"}";
+    const span = mistralCallSpan(call, 0).?;
+    var cur = CloserCursor.init(.token, .mistral, call, 0);
+    try testing.expectEqual(@as(?usize, span.args_start), cur.gt);
+    try testing.expectEqual(@as(?usize, null), cur.valueEndAt(call, span.args_start));
+    const close_at = std.mem.indexOf(u8, call, "</think>").?;
+    try testing.expect(cur.valueEndAt(call, close_at) != null);
 }

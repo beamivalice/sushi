@@ -279,6 +279,8 @@ pub const ContentStream = struct {
     fn nextEmbeddedMarker(reading: Reading, s: []const u8, at_lead: bool) ?struct { start: usize, len: usize, is_channel_open: bool } {
         const open = reading.open();
         const close = reading.close();
+        const b_open = comptime Reading.token.lead() ++ reply_tags.bracket_open;
+        const b_close = comptime Reading.token.lead() ++ reply_tags.bracket_close;
         const reads_ch = reading.readsChannel();
         const anchor = open[0];
         if (!reads_ch or anchor == '<') {
@@ -291,6 +293,14 @@ pub const ContentStream = struct {
                 }
                 if (std.mem.startsWith(u8, tail, close)) {
                     return .{ .start = p, .len = close.len, .is_channel_open = false };
+                }
+                if (reading != .text) {
+                    if (std.mem.startsWith(u8, tail, b_open)) {
+                        return .{ .start = p, .len = b_open.len, .is_channel_open = false };
+                    }
+                    if (std.mem.startsWith(u8, tail, b_close)) {
+                        return .{ .start = p, .len = b_close.len, .is_channel_open = false };
+                    }
                 }
                 if (reads_ch) {
                     if (std.mem.startsWith(u8, tail, "<|channel>")) {
@@ -454,7 +464,7 @@ pub const ContentStream = struct {
             try self.queuePieceLiteral(allocator, input, true);
             return;
         }
-        if (std.mem.eql(u8, std.mem.trimEnd(u8, input, "\n"), self.reading.open())) {
+        if (isThinkOpenExact(self.reading, std.mem.trimEnd(u8, input, "\n"))) {
             try self.queuePiece(allocator, input);
             return;
         }
@@ -604,7 +614,7 @@ pub const ContentStream = struct {
     /// `tt` is a token the reply spells (`quoted`: a think tag among them is text; `literal`: a flushed mid-prose
     /// trailing `<|channel>` that never opened a thought and must stay visible text).
     fn deliverAs(self: *ContentStream, allocator: std.mem.Allocator, tt: []const u8, quoted: bool, literal: bool) !ContentStep {
-        const think_tag = std.mem.eql(u8, tt, self.reading.open()) or std.mem.eql(u8, tt, self.reading.close());
+        const think_tag = isThinkTagExact(self.reading, tt);
         if (!literal and isChannelMarkerToken(self.reading, tt) and !(think_tag and quoted)) return .marker;
         self.span.feed(tt);
         if (std.mem.trimStart(u8, tt, "\n ").len == 0) {
@@ -729,7 +739,12 @@ pub fn partialThinkCloseSuffixLen(reading: Reading, buf: []const u8) usize {
 
 /// Tag length (its lead included) when `text` ENDS with a complete think-close tag.
 fn endsWithThinkCloseTag(reading: Reading, text: []const u8) ?usize {
-    if (text.len == 0 or text[text.len - 1] != '>') return null;
+    if (text.len == 0) return null;
+    if (reading != .text and text[text.len - 1] == ']') {
+        const b_close = comptime Reading.token.lead() ++ reply_tags.bracket_close;
+        return if (std.mem.endsWith(u8, text, b_close)) b_close.len else null;
+    }
+    if (text[text.len - 1] != '>') return null;
     const lt = std.mem.lastIndexOfScalar(u8, text, '<') orelse return null;
     const l = thinkCloseTagLenAt(text[lt..]) orelse return null;
     if (lt + l != text.len) return null;
@@ -1057,11 +1072,12 @@ pub const MarkupCut = struct {
         const win = buf[from..];
         const new_bytes = buf[new_from..];
         const has_lt_in_win = std.mem.indexOfScalar(u8, win, '<') != null;
-        if (!self.close_scan.saw_close_candidate and has_lt_in_win) {
-            if (style != .channel and std.mem.indexOf(u8, win, "</think") != null) {
+        const has_lead_in_win = reading != .text and std.mem.indexOfScalar(u8, win, Reading.token.lead()[0]) != null;
+        if (!self.close_scan.saw_close_candidate and (has_lt_in_win or has_lead_in_win)) {
+            if (style != .channel and ((has_lt_in_win and std.mem.indexOf(u8, win, "</think") != null) or (has_lead_in_win and std.mem.indexOf(u8, win, comptime Reading.token.lead() ++ reply_tags.bracket_close) != null))) {
                 self.close_scan.saw_close_candidate = true;
                 self.close_scan.last_null_checked = false;
-            } else if (style != .think and reading.readsChannel() and std.mem.indexOf(u8, win, "<channel|>") != null) {
+            } else if (style != .think and reading.readsChannel() and has_lt_in_win and std.mem.indexOf(u8, win, "<channel|>") != null) {
                 self.close_scan.saw_close_candidate = true;
                 self.close_scan.last_null_checked = false;
             }
@@ -1070,7 +1086,7 @@ pub const MarkupCut = struct {
         self.close_scan.prev_ended_backtick = buf.len > 0 and buf[buf.len - 1] == '`';
         self.close_scan.snap.record(buf);
         if (!self.close_scan.saw_close_candidate) return null;
-        if (!over and self.close_scan.last_null_checked and !prev_bt and !has_lt_in_win and std.mem.indexOfAny(u8, new_bytes, "`\n") == null) {
+        if (!over and self.close_scan.last_null_checked and !prev_bt and !has_lt_in_win and !has_lead_in_win and std.mem.indexOfAny(u8, new_bytes, "`\n") == null) {
             return null;
         }
         const res = thoughtCloseStyled(reading, buf, over, style);
@@ -1176,8 +1192,20 @@ pub const ThinkSplit = struct {
 /// Gemma 4's TWO tokens, the `<|channel>` marker (dropped from visible deltas) then the
 /// word `thought`. `channel_armed` = the previous delta was that marker and nothing visible
 /// has been emitted. Returns the opener to seed `think_buf` with.
+fn isThinkOpenExact(reading: Reading, tt: []const u8) bool {
+    if (std.mem.eql(u8, tt, reading.open())) return true;
+    return reading != .text and std.mem.eql(u8, tt, comptime Reading.token.lead() ++ reply_tags.bracket_open);
+}
+
+fn isThinkTagExact(reading: Reading, tt: []const u8) bool {
+    if (isThinkOpenExact(reading, tt) or std.mem.eql(u8, tt, reading.close())) return true;
+    return reading != .text and std.mem.eql(u8, tt, comptime Reading.token.lead() ++ reply_tags.bracket_close);
+}
+
 pub fn modelThinkOpener(reading: Reading, channel_armed: bool, token_text: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, std.mem.trimEnd(u8, token_text, "\n"), reading.open())) return reading.open();
+    const trimmed = std.mem.trimEnd(u8, token_text, "\n");
+    if (std.mem.eql(u8, trimmed, reading.open())) return reading.open();
+    if (reading != .text and std.mem.eql(u8, trimmed, comptime Reading.token.lead() ++ reply_tags.bracket_open)) return comptime Reading.token.lead() ++ reply_tags.bracket_open;
     if (channel_armed and reading.readsChannel() and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
     return null;
 }
@@ -1188,7 +1216,7 @@ pub fn modelThinkOpener(reading: Reading, channel_armed: bool, token_text: []con
 /// split across deltas. Shared by every streaming surface's flush path.
 pub fn isChannelMarkerToken(reading: Reading, tt: []const u8) bool {
     if (reading.readsChannel() and (std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>"))) return true;
-    return std.mem.eql(u8, tt, reading.open()) or std.mem.eql(u8, tt, reading.close());
+    return isThinkTagExact(reading, tt);
 }
 
 pub const BARE_THINK_OPENER = "<think>";
@@ -1289,10 +1317,7 @@ pub fn splitThinkBlock(reading: Reading, text: []const u8, thinking: bool, opene
 /// Every arm below returns raw slices; the cut is applied ONCE in the wrapper
 /// above so a new arm cannot forget it.
 fn thinkCloseLenAt(reading: Reading, text: []const u8) ?usize {
-    const lead = reading.lead();
-    if (!std.mem.startsWith(u8, text, lead)) return null;
-    const l = thinkCloseTagLenAt(text[lead.len..]) orelse return null;
-    return lead.len + l;
+    return reply_tags.thinkCloseLenAt(reading, text);
 }
 
 fn trimLeadingOrphanCloserTags(reading: Reading, text: []const u8) []const u8 {
@@ -2020,15 +2045,23 @@ pub fn normalizeEmbeddedThinkBlocks(reading: Reading, allocator: std.mem.Allocat
     }
     const need_escape_closer = (style_think and has_think_closer) or (!style_think and has_chan_closer);
 
+    const use_bracket_wrap = style_think and reading != .text and
+        (std.mem.indexOf(u8, text, comptime Reading.token.lead() ++ reply_tags.bracket_open) != null or
+            std.mem.indexOf(u8, text, comptime Reading.token.lead() ++ reply_tags.bracket_close) != null) and
+        std.mem.indexOf(u8, text, reading.open()) == null and
+        std.mem.indexOf(u8, text, reading.close()) == null;
+    const wrap_open = if (style_think) (if (use_bracket_wrap) comptime Reading.token.lead() ++ reply_tags.bracket_open else reading.open()) else "<|channel>thought";
+    const wrap_close = if (style_think) (if (use_bracket_wrap) comptime Reading.token.lead() ++ reply_tags.bracket_close else reading.close()) else "<channel|>";
+
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, if (style_think) reading.open() else "<|channel>thought");
+    try out.appendSlice(allocator, wrap_open);
     if (cross_boundary) try out.appendSlice(allocator, Reading.token.lead());
     try out.append(allocator, '\n');
     if (need_escape_closer) {
         // Both closer families appear unescaped in `joined`: break inner matches of the chosen closer with
         // `tag_lead` (which `withoutLead` strips at every output surface) so `splitThinkBlock` reads past them.
-        const needle = if (style_think) reading.close() else "<channel|>";
+        const needle = wrap_close;
         const split_at: usize = if (style_think) reading.lead().len + 2 else 1;
         var from: usize = 0;
         while (std.mem.indexOfPos(u8, joined.items, from, needle)) |at| {
@@ -2041,7 +2074,7 @@ pub fn normalizeEmbeddedThinkBlocks(reading: Reading, allocator: std.mem.Allocat
     } else {
         try out.appendSlice(allocator, joined.items);
     }
-    try out.appendSlice(allocator, if (style_think) reading.close() else "<channel|>");
+    try out.appendSlice(allocator, wrap_close);
     try out.append(allocator, '\n');
     var first = true;
     var part_from: usize = 0;
@@ -2193,6 +2226,13 @@ pub const ToolHoldScan = struct {
         const close = reading.close();
         if (std.mem.indexOfPos(u8, buf, from, close)) |p| {
             best = p + close.len;
+        }
+        if (reading != .text) {
+            const b_close = comptime Reading.token.lead() ++ reply_tags.bracket_close;
+            if (std.mem.indexOfPos(u8, buf, from, b_close)) |p| {
+                const end = p + b_close.len;
+                if (best == null or end < best.?) best = end;
+            }
         }
         if (reading.readsChannel()) {
             if (std.mem.indexOfPos(u8, buf, from, "<channel|>")) |p| {
@@ -2885,9 +2925,17 @@ pub fn reasoningWithinBudget(allocator: std.mem.Allocator, tok: *const Tokenizer
         else
             .{ .text = reasoning, .owned = false, .truncated = false, .total_tokens = ids.len };
     }
+    const cut = tok.decode(allocator, ids[0..n]) catch |err| {
+        if (bare) |b| allocator.free(b);
+        return err;
+    };
+    var whole = wholeCharsLen(cut);
+    // Tekken's streaming UTF-8 decoder replaces a cut mid-codepoint with valid U+FFFD bytes,
+    // which `wholeCharsLen` keeps; strip any trailing synthetic U+FFFD not present in `clean`.
+    while (std.mem.endsWith(u8, cut[0..whole], "\u{fffd}") and !std.mem.startsWith(u8, clean, cut[0..whole])) {
+        whole -= "\u{fffd}".len;
+    }
     if (bare) |b| allocator.free(b);
-    const cut = try tok.decode(allocator, ids[0..n]);
-    const whole = wholeCharsLen(cut);
     if (whole == cut.len) return .{ .text = cut, .owned = true, .truncated = true, .total_tokens = ids.len };
     defer allocator.free(cut);
     return .{ .text = try allocator.dupe(u8, cut[0..whole]), .owned = true, .truncated = true, .total_tokens = ids.len };
