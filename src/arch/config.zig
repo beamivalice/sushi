@@ -734,8 +734,9 @@ pub fn smallerPack(dir: []const u8) ?bool {
     return false;
 }
 
-/// The bits per weight a pack's tag names ("2.7bpw"): its size, which its RAM tier is not once its experts stream.
+/// The bits per weight a pack's tag names ("2.7bpw", or "fast6" for lossless MXFP4+FAST6): its size, which its RAM tier is not once its experts stream.
 fn bitsPerWeight(a: Alias) f64 {
+    if (std.mem.eql(u8, a.tag, "fast6")) return 4.5;
     return std.fmt.parseFloat(f64, a.tag[0 .. std.mem.indexOf(u8, a.tag, "bpw") orelse a.tag.len]) catch std.math.inf(f64);
 }
 
@@ -814,7 +815,9 @@ test "catalog: the alias table lists every arch's packs, in the arch gate's orde
         .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 256, .streams = true, .flags = "" },
         .{ .name = "hy4-flash", .tag = "4bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
         .{ .name = "hy4-flash", .tag = "2.25bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-2.25bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 48, .streams = false, .flags = "" },
+        .{ .name = "nemochonk-nano", .tag = "2bpw", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .is_default = false, .tier_gb = 32, .recommend_gb = 32, .streams = true, .flags = "" },
         .{ .name = "nemochonk-nano", .tag = "fast6", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = true, .flags = "" },
+        .{ .name = "nemochonk-flash", .tag = "2.4bpw", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", .is_default = false, .tier_gb = 128, .recommend_gb = 128, .streams = true, .flags = "" },
         .{ .name = "nemochonk-flash", .tag = "fast6", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams = true, .flags = "" },
     };
     try std.testing.expectEqual(rows.len, aliases.len);
@@ -860,8 +863,10 @@ test "smallerPack: a published pack knows whether a smaller pack of its model ex
         try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Hy4-Flash-Sushi-STQ-4bpw"));
     }
     if (comptime @hasField(registry.Tag, "mistral5")) {
-        try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi"));
-        try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi"));
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
     }
     try std.testing.expectEqual(@as(?bool, null), smallerPack("/models/My-Own-Quant"));
 }

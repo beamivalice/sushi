@@ -538,6 +538,7 @@ fn indentLines(comptime paragraph: []const u8) []const u8 {
 
 fn wrapParagraph(comptime paragraph: []const u8, comptime indent: []const u8, comptime max_width: usize) []const u8 {
     comptime {
+        @setEvalBranchQuota(10_000);
         var out: []const u8 = "";
         var line_len: usize = 0;
         var it = std.mem.tokenizeScalar(u8, paragraph, ' ');
