@@ -225,6 +225,9 @@ pub const Runtime = struct {
     /// Compact Split-CB dense LUT (`W_INFLIGHT * 128` ints = 16 KiB) for `visible <= 2048`.
     win_lut_ext: *api.ExternalSlab,
     win_lut_arr: Arr,
+    /// Persistent zeroed `[16, 256]` bf16 slab for zero-sync GPU `clearRows` on small ranges (`discardHandover`).
+    zero_kv_ext: *api.ExternalSlab,
+    zero_kv_arr: Arr,
     /// Per-window remapped `phys_row[w]` indirection (`W_INFLIGHT * max_window_rows * 2048` ints).
     phys_ext: *api.ExternalSlab,
     phys_per_window: u32,
@@ -391,6 +394,12 @@ pub const Runtime = struct {
         const win_lut_arr = try api.wrapExternalSlab(win_lut_ext, 0, &.{@intCast(win_lut_elems)}, .int32);
         errdefer api.free(win_lut_arr);
 
+        const zero_kv_ext = try api.allocExternalSlab(16 * 256 * @sizeOf(u16));
+        errdefer api.freeExternalSlab(zero_kv_ext);
+        @memset(zero_kv_ext.bytes(), 0);
+        const zero_kv_arr = try api.wrapExternalSlab(zero_kv_ext, 0, &.{ 16, 256 }, .bfloat16);
+        errdefer api.free(zero_kv_arr);
+
         const phys_bytes: usize = @max(@as(usize, W_INFLIGHT) * @as(usize, phys_per_window) * @sizeOf(i32), 4096);
         const phys_ext = try api.allocExternalSlab(phys_bytes);
         errdefer api.freeExternalSlab(phys_ext);
@@ -486,6 +495,8 @@ pub const Runtime = struct {
             .page_lut_arr = page_lut_arr,
             .win_lut_ext = win_lut_ext,
             .win_lut_arr = win_lut_arr,
+            .zero_kv_ext = zero_kv_ext,
+            .zero_kv_arr = zero_kv_arr,
             .phys_ext = phys_ext,
             .phys_per_window = phys_per_window,
             .topk_stage_ext = topk_stage_ext,
@@ -545,6 +556,8 @@ pub const Runtime = struct {
         api.free(self.slab_pool_arr);
         api.free(self.page_lut_arr);
         api.free(self.win_lut_arr);
+        api.free(self.zero_kv_arr);
+        api.freeExternalSlabNoSync(self.zero_kv_ext);
         api.freeExternalSlabNoSync(self.prefill_topk_stage_ext);
         api.freeExternalSlabNoSync(self.prefill_phys_ext);
         api.freeExternalSlabNoSync(self.topk_stage_ext);
@@ -1034,7 +1047,7 @@ pub const Runtime = struct {
                 };
                 errdefer self.manager.releaseTail(slab);
                 if (self.direct_lut_enabled and @as(usize, ls.tails.len) >= max_tail_frames) {
-                    ageDirectTails(ls, start_page, @min(@as(usize, self.keep_unsealed_tails), max_tail_frames - 1));
+                    ageDirectTails(ls, p, @min(@as(usize, self.keep_unsealed_tails), max_tail_frames - 1));
                 }
                 try ls.tails.append(.{
                     .page_id = p,
@@ -1132,9 +1145,24 @@ pub const Runtime = struct {
         if (end_page >= self.max_pages) return error.PageOutOfRange;
 
         const ls = self.layerState(req_slot, layer_ord);
-        // If any existing slab is being partially overwritten, sync GPU first so host memset never races GPU writes.
+        const n_rows = end - start;
+        // Fast async GPU zeroing for small in-place clears (`discardHandover` / recovery `primeAt` 1-row clear):
+        // avoids stalling GPU + waking the Split-CB worker thread on every `plain` round!
+        if (n_rows <= 16 and start_page >= ls.max_sealed_page and (start < ls.used_rows or ls.tails.find(start_page) != null)) {
+            const z = if (n_rows == 16)
+                try api.retain(self.zero_kv_arr)
+            else
+                try api.slice(self.zero_kv_arr, &.{ 0, 0 }, &.{ @intCast(n_rows), 256 }, &.{ 1, 1 });
+            defer api.free(z);
+            return self.appendKv(req_slot, layer_ord, z, z, start);
+        }
+        // If any existing slab is being partially overwritten on host, sync GPU first so host memset never races GPU writes.
         if (start < ls.used_rows or ls.tails.find(start_page) != null) {
-            try self.flushEpoch();
+            if (!self.direct_lut_enabled or self.next_seq > self.ev_gpu_step.signaledValue()) {
+                try self.flushEpoch();
+            } else {
+                try api.synchronize(api.stream());
+            }
         }
 
         var pg: u32 = start_page;
@@ -1904,8 +1932,19 @@ pub const Runtime = struct {
                     break;
                 }
             }
+            if (self.direct_lut_enabled and ls.direct_unsealed_hi <= last_page + 1 + self.keep_unsealed_tails) {
+                // Direct-LUT small rollback (MTP verify/draft crossing 1..keep_unsealed_tails pages):
+                // keep those unsealed tail slabs mapped without GPU sync or CPU-GPU page_lut mutation!
+                // `attentionSlab` masks `raw_id < visible` and the next decode step overwrites them in place.
+                ls.used_rows = new_rows;
+                return;
+            }
             if (any_released or (self.direct_lut_enabled and ls.direct_unsealed_hi > last_page + 1)) {
-                if (self.next_seq > self.ev_gpu_step.signaledValue()) try self.flushEpoch();
+                if (!self.direct_lut_enabled or self.next_seq > self.ev_gpu_step.signaledValue()) {
+                    try self.flushEpoch();
+                } else {
+                    try api.synchronize(api.stream());
+                }
                 var i: usize = 0;
                 while (i < ls.tails.len) {
                     const f = ls.tails.frames[i];

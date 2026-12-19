@@ -591,9 +591,8 @@ const slab_helpers =
     \\    uint u = uint(raw_id);
     \\    if (mode == 0u) {
     \\        if (u >= visible) return 0xffffffffu;
-    \\        uint rps = fp8 ? 31u : 16u;
-    \\        uint pg = u / rps;
-    \\        uint sub = u - pg * rps;
+    \\        uint pg = fp8 ? (mulhi(u, 0x84210843u) >> 4u) : (u >> 4u);
+    \\        uint sub = fp8 ? (u - pg * 31u) : (u & 15u);
     \\        if (pg >= max_pages) return 0xffffffffu;
     \\        int s = page_lut[size_t(lut_off) + pg];
     \\        if (s < 0 || uint(s) >= n_slabs) return 0xffffffffu;
@@ -637,11 +636,11 @@ const slab_mma_header = mma_header ++ "\n" ++ slab_helpers;
 pub const store_slab_source =
     \\uint g=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
     \\uint lane=thread_position_in_threadgroup.x;
-    \\uint start_row=uint(meta[0]), rps=uint(meta[1]), n_slabs=uint(meta[2]);
+    \\uint start_row=uint(meta[0]), n_slabs=uint(meta[2]);
     \\uint abs_row=start_row+t;
-    \\uint start_page=start_row/rps;
-    \\uint page_id=abs_row/rps;
-    \\uint sub_row=abs_row-page_id*rps;
+    \\uint start_page=FP8 ? (mulhi(start_row,0x84210843u)>>4u) : (start_row>>4u);
+    \\uint page_id=FP8 ? (mulhi(abs_row,0x84210843u)>>4u) : (abs_row>>4u);
+    \\uint sub_row=FP8 ? (abs_row-page_id*31u) : (abs_row&15u);
     \\int slab_i=phys_pages[page_id-start_page];
     \\if (slab_i<0 || uint(slab_i)>=n_slabs) return;
     \\const device bfloat16_t* src=(g<2?k:v)+size_t(t)*256u+(g%2)*128u;
@@ -672,8 +671,14 @@ const online_slab_source =
     \\#pragma clang loop unroll(full)
     \\for(uint i=0;i<8;i++) query[i]=float(q[base+lane+32*i]);
     \\float m=-INFINITY,z=0;
+    \\uint pick_pr=0xffffffffu;
     \\for(uint p=lo+sg;p<hi;p+=stride) {
-    \\    uint pr=m5_slab_resolve(page_lut,ids,t,p,visible,mode,lut_off,max_pages,n_slabs,FP8);
+    \\    uint offset=((p-lo)/stride)%32u;
+    \\    if(!offset && p+lane*stride<hi) {
+    \\        int raw_id=(mode==0u && visible<=2048u) ? int(p+lane*stride) : ids[size_t(t)*2048u+p+lane*stride];
+    \\        pick_pr=m5_slab_resolve_id(page_lut,raw_id,visible,mode,lut_off,max_pages,n_slabs,FP8);
+    \\    }
+    \\    uint pr=simd_broadcast(pick_pr,offset);
     \\    if(pr==0xffffffffu) continue;
     \\    float dotp=0;
     \\    if (FP8) {
@@ -749,12 +754,14 @@ const attention_group2_slab =
     \\    for(uint i=0;i<8;i++) query[r][i]=q[base+r*256u+lane+32*i];
     \\    peaks[r]=-INFINITY;
     \\}
-    \\int pick=-1;
+    \\uint pick_pr=0xffffffffu;
     \\for(uint p=sg;p<n;p+=8) {
     \\    uint offset=(p/8)%32;
-    \\    if(!offset && (mode!=0u || visible>2048u) && p+lane*8<n) pick=ids[size_t(t)*2048u+p+lane*8];
-    \\    int raw_id=(mode==0u && visible<=2048u) ? int(p) : simd_broadcast(pick,offset);
-    \\    uint pr=m5_slab_resolve_id(page_lut,raw_id,visible,mode,lut_off,max_pages,n_slabs,true);
+    \\    if(!offset && p+lane*8<n) {
+    \\        int raw_id=(mode==0u && visible<=2048u) ? int(p+lane*8) : ids[size_t(t)*2048u+p+lane*8];
+    \\        pick_pr=m5_slab_resolve_id(page_lut,raw_id,visible,mode,lut_off,max_pages,n_slabs,true);
+    \\    }
+    \\    uint pr=simd_broadcast(pick_pr,offset);
     \\    if(pr==0xffffffffu) continue;
     \\    const device uchar* row_base=m5_slab_ptr(cache,pr,true);
     \\    const device uchar* row=row_base+lane;
@@ -1019,12 +1026,14 @@ const split_body_slab =
     \\    for(uint i=0;i<8;i++) query[r][i]=float(q[base+r*256+lane+32*i]);
     \\    peaks[r]=-INFINITY;
     \\}
-    \\int pick=-1;
+    \\uint pick_pr=0xffffffffu;
     \\for(uint p=lo+sg;p<hi;p+=4) {
     \\    uint offset=((p-lo)/4)%32;
-    \\    if(!offset && (mode!=0u || visible>2048u) && p+lane*4<hi) pick=ids[size_t(t)*2048u+p+lane*4];
-    \\    int raw_id=(mode==0u && visible<=2048u) ? int(p) : simd_broadcast(pick,offset);
-    \\    uint pr=m5_slab_resolve_id(page_lut,raw_id,visible,mode,lut_off,max_pages,n_slabs,true);
+    \\    if(!offset && p+lane*4<hi) {
+    \\        int raw_id=(mode==0u && visible<=2048u) ? int(p+lane*4) : ids[size_t(t)*2048u+p+lane*4];
+    \\        pick_pr=m5_slab_resolve_id(page_lut,raw_id,visible,mode,lut_off,max_pages,n_slabs,true);
+    \\    }
+    \\    uint pr=simd_broadcast(pick_pr,offset);
     \\    if(pr==0xffffffffu) continue;
     \\    float kv[16];
     \\    const device uchar* row=m5_slab_ptr(cache,pr,true);
@@ -1105,12 +1114,13 @@ pub const mma_slab_source =
     \\for(uint i=0;i<16;i++) acc[i]=0;
     \\float peak=-INFINITY, z=0;
     \\for(uint b=0;b<n;b+=32) {
+    \\    uint my_pr=row(b+lane);
     \\    auto s=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qa)>,metal::remove_addrspace_t<decltype(kb)>,float>();
     \\    #pragma clang loop unroll(full)
     \\    for(uint i=0;i<16;i++) s[i]=0;
     \\    #pragma clang loop unroll(full)
     \\    for(uint i=0;i<4;i++) {
-    \\        uint k=row(b+r+8*i);
+    \\        uint k=simd_shuffle(my_pr,r+8*i);
     \\        for(uint a=0;a<2;a++) {
     \\            bfloat4 x=k!=0xffffffffu ? bfloat4(m5_slab_kv4(cache,k,d+c*2+a*4,FP8)) : bfloat4(0);
     \\            for(uint j=0;j<4;j++) kb[a*16+i*4+j]=x[j];
@@ -1128,7 +1138,7 @@ pub const mma_slab_source =
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        float dot=0;
     \\        for(uint i=0;i<8;i++) dot+=scratch[i*256+tid];
-    \\        score[a]=row(b+a*16+sub)!=0xffffffffu ? dot*0.0625f : -INFINITY;
+    \\        score[a]=simd_shuffle(my_pr,a*16+sub)!=0xffffffffu ? dot*0.0625f : -INFINITY;
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\    float next=max(peak,max(score[0],score[1]));
@@ -1160,7 +1170,7 @@ pub const mma_slab_source =
     \\    #pragma clang loop unroll(full)
     \\    for(uint a=0;a<2;a++) {
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        uint v=row(b+a*16+h);
+    \\        uint v=simd_shuffle(my_pr,a*16+h);
     \\        for(uint i=0;i<4;i++) {
     \\            uint col=i*16+sub;
     \\            vs[h*64+(col^((h&7)*8))]=v!=0xffffffffu ? bfloat4(m5_slab_kv4(cache,v,256+col*4,FP8)) : bfloat4(0);

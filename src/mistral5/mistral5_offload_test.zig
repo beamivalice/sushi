@@ -818,3 +818,321 @@ test "mistral5 offload: warmKernels eliminates late pipeline compiles across dec
     try rt.flushEpoch();
     try testing.expectEqual(late_before, api.engine.latePipelines());
 }
+
+// ── Test 8: End-to-End MTP Drafter Parity (Resident vs Offload, FP8 & BF16, <=2048 & >2048, Rollbacks) ──
+
+test "mistral5 offload: MTP drafter logits, draft IDs, and confidence match resident across <=2048, >2048, and rollbacks" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    const schema = @import("mistral5_weights.zig");
+    const mtp_mod = @import("mistral5_mtp.zig");
+    const Ops = @import("../mlx_ops.zig").Ops;
+
+    const Reader = struct {
+        o: Ops,
+        rng: std.Random.DefaultPrng = .init(0x5157_BEEF),
+
+        pub fn conv(self: *@This(), p: []const u8, dims: [3]c_int, k: c_int) !Arr {
+            return self.get(p, "conv", &.{ try schema.convRows(dims), k }, .bf16);
+        }
+
+        pub fn get(self: *@This(), _: []const u8, name: []const u8, shape: []const c_int, weight_kind: schema.Kind) !Arr {
+            const core = api.core_mod;
+            const t = try core.freshHost(weight_kind.dtype(), shape);
+            const result = try self.o.own(core.handle(t));
+            const buf = try core.hostBytes(t);
+            switch (weight_kind) {
+                .bf16 => {
+                    for (std.mem.bytesAsSlice(u16, buf)) |*v| {
+                        const f: f32 = if (std.mem.eql(u8, name, "mtp_norm.weight")) 128 else if (shape.len == 1) 1 else (self.rng.random().float(f32) - 0.5) / 8;
+                        v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+                    }
+                },
+                .experts => if (std.mem.endsWith(u8, name, "_scale")) @memset(buf, 120) else self.rng.random().bytes(buf),
+                .i32 => self.rng.random().bytes(buf),
+                .widen, .f32 => @memset(std.mem.bytesAsSlice(f32, buf), if (std.mem.eql(u8, name, "scales")) 0.002 else 0),
+                else => unreachable,
+            }
+            return result;
+        }
+    };
+
+    for ([_]bool{ true, false }) |mtp_fp8| {
+        for ([_]bool{ true, false }) |allow_direct| {
+            var c = try m5_cfg.Config.parseParamsJson(a, fixtures.config);
+            defer c.deinit(a);
+            // 1 GDP + 1 trunk DSA + 1 MTP DSA, full 16 attention heads (hits split_slab & mma_slab!).
+            c.n_blocks = 2;
+            c.n_sublayers = 4;
+            c.num_gdp_blocks = 1;
+            c.num_dsa_blocks = 1;
+            c.num_moe_blocks = 0;
+            c.num_dense_blocks = 2;
+            c.layers_buf[0] = .{ .block_idx = 0, .mixer = .gdp, .ffn = .dense, .mixer_sublayer = 0, .ffn_sublayer = 1 };
+            c.layers_buf[1] = .{ .block_idx = 1, .mixer = .full_attention, .ffn = .dense, .use_sparse = true, .has_indexer = true, .mixer_sublayer = 2, .ffn_sublayer = 3 };
+            c.n_heads = 16;
+            c.dim = 128;
+            c.hidden_dim = 256;
+            c.vocab_size = 64;
+            c.gdp.n_qk_heads = 1;
+            c.gdp.n_v_heads = 1;
+            c.moe.num_experts = 4;
+            c.moe.top_k = 2;
+            c.moe.latent_dim = 128;
+            c.moe.expert_hidden_dim = 128;
+            c.fp8_trunk = false;
+            c.dsa.fp8_kv_cache = true;
+            c.mtp.?.dsa.fp8_kv_cache = mtp_fp8;
+
+            var reader: Reader = .{ .o = .{ .s = s } };
+            defer reader.o.deinit();
+            const spec = m5_state.Spec.fromConfig(&c);
+            const empty: m5_model.Request = .{ .spec = spec, .dim = c.dim, .limit = 4096, .mtp_enabled = true };
+            var m: m5_model.Model = .{
+                .allocator = a,
+                .config = c,
+                .storage = trunk.Weights.init(a),
+                .weights = try schema.describe(a, &c, &reader, false),
+                .s = s,
+                .mtp_enabled = true,
+                .own = empty,
+            };
+            defer m.storage.deinit();
+            defer m.weights.deinit(a);
+
+            const geom = m5_bill.pageGeometryFor(&c, true);
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            var path_buf: [512]u8 = undefined;
+            const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+            const rt = try m5_offload.Runtime.create(a, .{
+                .cfg = c,
+                .mtp_enabled = true,
+                .geometry = geom,
+                .n_slabs = @intCast(geom.requiredSlabs(2, 4) + 128),
+                .max_slots = 2,
+                .max_pages = 512,
+                .dir = dir,
+                .register_cooler_hooks = false,
+                .allow_direct_lut = allow_direct,
+            });
+            defer rt.destroy();
+
+            // Test BOTH <= 2048 (625 tok -> triggers primeAt clearRows(0, 112) + prime(512))
+            // and > 2048 (2120 tok -> triggers sparse top-2048 + clearRows(0, 1607) + prime(512)).
+            for ([_]usize{ 625, 2120 }) |prompt_len| {
+                var r_res = empty;
+                defer r_res.deinit();
+                var r_off = empty;
+                r_off.offload_rt = rt;
+                defer r_off.deinit();
+
+                const prompt = try a.alloc(u32, prompt_len);
+                defer a.free(prompt);
+                for (prompt, 0..) |*tok, i| tok.* = @intCast((i * 7 + 3) % 63 + 1);
+
+                // Prefill in 1 chunk for 625 (triggers primeAt skip=113 -> clearRows(0, 112) + prime(512))
+                // and 2 chunks (1400 + 720) for 2120 (triggers clearRows + sparse top-2048!).
+                const chunk_sz: usize = if (prompt_len <= 1024) prompt_len else 1400;
+                var off: usize = 0;
+                while (off < prompt_len) {
+                    const take = @min(chunk_sz, prompt_len - off);
+                    const ids = prompt[off .. off + take];
+                    const l_res = try m.forward(&r_res, ids, null, .last);
+                    defer api.free(l_res);
+                    m.kv_offload = rt;
+                    const l_off = try m.forward(&r_off, ids, null, .last);
+                    defer api.free(l_off);
+                    m.kv_offload = null;
+                    off += take;
+                }
+
+                // Run 12 draft + verify + rollback rounds (crossing multiple 16-row and 31-row page boundaries!).
+                var pending: u32 = 17;
+                const accept_pattern = [_]usize{ 0, 1, 2, 0, 3, 1, 0, 2, 1, 0, 2, 3 };
+                for (accept_pattern, 0..) |want_acc, round_i| {
+                    var d_res = try mtp_mod.draft(&m, &r_res, pending, 3);
+                    defer d_res.deinit();
+                    var d_off = try mtp_mod.draft(&m, &r_off, pending, 3);
+                    defer d_off.deinit();
+
+                    try testing.expectEqualSlices(u32, d_res.ids, d_off.ids);
+                    try testing.expectEqual(d_res.conf.len, d_off.conf.len);
+                    for (d_res.conf, d_off.conf) |w, g| {
+                        try testing.expectApproxEqAbs(w, g, 1e-3);
+                    }
+
+                    // Verify and accept `acc` tokens (testing rollback!).
+                    const n_ver = d_res.ids.len;
+                    const acc = @min(want_acc, n_ver - 1);
+                    try r_res.beginVerify(d_res.ids);
+                    const v_res = try m.forward(&r_res, d_res.ids, null, .all);
+                    defer api.free(v_res);
+                    try r_off.beginVerify(d_off.ids);
+                    m.kv_offload = rt;
+                    const v_off = try m.forward(&r_off, d_off.ids, null, .all);
+                    defer api.free(v_off);
+                    m.kv_offload = null;
+
+                    const vr_data = try api.data(f32, v_res);
+                    const vo_data = try api.data(f32, v_off);
+                    try testing.expectEqual(vr_data.len, vo_data.len);
+                    for (vr_data, vo_data) |w, g| {
+                        try testing.expectApproxEqAbs(w, g, 5e-3);
+                    }
+
+                    try m.finishVerify(&r_res, acc);
+                    m.kv_offload = rt;
+                    try m.finishVerify(&r_off, acc);
+                    m.kv_offload = null;
+
+                    // Periodically exercise `verifyPlain` + `discardHandover` (`clearRows`) + handover recovery!
+                    if (round_i == 4 or round_i == 9) {
+                        const ptok: u32 = @intCast((round_i * 13 + 7) % 63 + 1);
+                        const pl_res = try m.verifyPlain(&r_res, ptok);
+                        defer api.free(pl_res);
+                        try m.finishVerify(&r_res, 0);
+                        m.kv_offload = rt;
+                        const pl_off = try m.verifyPlain(&r_off, ptok);
+                        defer api.free(pl_off);
+                        try m.finishVerify(&r_off, 0);
+                        m.kv_offload = null;
+                        // Handover recovery plain step (`plain_keep_hidden = true`).
+                        const rtok: u32 = @intCast((round_i * 17 + 3) % 63 + 1);
+                        const rl_res = try m.forwardPlain(&r_res, rtok);
+                        defer api.free(rl_res);
+                        m.kv_offload = rt;
+                        const rl_off = try m.forwardPlain(&r_off, rtok);
+                        defer api.free(rl_off);
+                        m.kv_offload = null;
+                        const pr_d = try api.data(f32, rl_res);
+                        const po_d = try api.data(f32, rl_off);
+                        for (pr_d, po_d) |w, g| try testing.expectApproxEqAbs(w, g, 5e-3);
+                    }
+
+                    pending = @intCast((round_i * 11 + 5) % 63 + 1);
+                }
+                if (allow_direct) {
+                    // Direct-LUT mode must stay 100% zero-event / zero-worker across prefill, drafts, rollbacks, and plain steps!
+                    try testing.expectEqual(@as(u64, 0), rt.counters().jobs_resolved);
+                    try testing.expectEqual(@as(u64, 0), rt.stats().preads);
+                    try testing.expectEqual(@as(u64, 0), rt.stats().pwrites);
+                }
+            }
+        }
+    }
+}
+
+// ── Test 9: P0-1 Regression — Immediate Slot Release on `Request.reset()` & `c=4` Concurrent + `reconfigSeats` ──
+
+test "mistral5 offload: Request.reset releases offload slot before deinit (no NoSlots) and admits c=4 concurrent" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    var c = try makeTinyConfig(a, true, true);
+    defer c.deinit(a);
+    const geom = m5_bill.pageGeometryFor(&c, true);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    // 1. Sequential reuse with `max_slots = 1`: `req_a.reset()` (matching `slot_exit -> releaseState`)
+    //    MUST immediately release slot 0 even while `req_a` has not yet called `deinit()` (HTTP still draining).
+    {
+        const rt1 = try m5_offload.Runtime.create(a, .{
+            .cfg = c,
+            .mtp_enabled = true,
+            .geometry = geom,
+            .n_slabs = @intCast(geom.requiredSlabs(1, 4) + 32),
+            .max_slots = 1,
+            .max_pages = 128,
+            .dir = dir,
+            .register_cooler_hooks = false,
+            .allow_direct_lut = true,
+        });
+        defer rt1.destroy();
+
+        const spec = m5_state.Spec.fromConfig(&c);
+        var req_a: m5_model.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 128, .offload_rt = rt1 };
+        defer req_a.deinit();
+        var req_b: m5_model.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 128, .offload_rt = rt1 };
+        defer req_b.deinit();
+
+        for (0..6) |_| {
+            try req_a.reserve(32);
+            try testing.expect(req_a.offload_slot != null);
+            // While req_a is live, req_b cannot acquire (only 1 slot).
+            try testing.expectError(error.NoSlots, req_b.attachOffload(rt1));
+            // Inference thread finishes req_a -> calls `reset()` (NOT `deinit()`, HTTP response still open!).
+            req_a.reset();
+            try testing.expect(req_a.offload_slot == null);
+            // Queued req_b immediately acquires slot 0 without `NoSlots`!
+            try req_b.reserve(32);
+            try testing.expect(req_b.offload_slot != null);
+            req_b.reset();
+            try testing.expect(req_b.offload_slot == null);
+        }
+    }
+
+    // 2. Concurrent `c = 4` active slots + `reconfigSeats(1 -> 4)` capacity on 1 GiB pool.
+    {
+        const pool_bytes: u64 = 1 << 30;
+        const pool_max_c = m5_bill.offloadAdmittedConcurrency(&c, true, pool_bytes, m5_offload.max_slots_cap, 4);
+        try testing.expect(pool_max_c >= 8);
+
+        const rt4 = try m5_offload.Runtime.create(a, .{
+            .cfg = c,
+            .mtp_enabled = true,
+            .geometry = geom,
+            .n_slabs = @intCast(geom.requiredSlabs(4, 4) + 64),
+            .max_slots = 4,
+            .max_pages = 128,
+            .dir = dir,
+            .register_cooler_hooks = false,
+            .allow_direct_lut = true,
+        });
+        defer rt4.destroy();
+        try testing.expect(rt4.canAccommodateConcurrency(4));
+        try testing.expect(!rt4.canAccommodateConcurrency(5));
+
+        const spec = m5_state.Spec.fromConfig(&c);
+        var reqs: [4]m5_model.Request = @splat(.{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 128, .offload_rt = rt4 });
+        defer for (&reqs) |*r| r.deinit();
+
+        const k4 = try api.zeros(&.{ 4, 256 }, .bfloat16);
+        defer api.free(k4);
+        const q4 = try api.zeros(&.{ 4, 16 * 256 }, .bfloat16);
+        defer api.free(q4);
+
+        for (&reqs, 0..) |*r, idx| {
+            try r.reserve(32);
+            try testing.expectEqual(@as(u8, @intCast(idx)), r.offload_slot.?);
+            var prep = try rt4.prepareAttention(r.offload_slot.?, 0, 0, 4, null, true, false);
+            defer prep.deinit();
+            const y = try rt4.finishAttention(&prep, q4, k4, k4, null, api.none, true, false);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+        // Release slots 1 and 3 out of order and immediately re-acquire for new requests.
+        reqs[1].reset();
+        reqs[3].reset();
+        try reqs[1].reserve(32);
+        try reqs[3].reserve(32);
+        try testing.expect(reqs[1].offload_slot != null and reqs[3].offload_slot != null);
+    }
+}

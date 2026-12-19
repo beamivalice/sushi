@@ -177,9 +177,9 @@ pub const Request = struct {
         self.hidden = api.none;
         self.cache.reset();
         self.last_kvp_restored_entry = 0;
-        if (self.offload_rt) |rt| {
-            if (self.offload_slot) |slot| rt.resetSlot(slot) catch {};
-        }
+        // Release the offload slot immediately on `releaseState -> request.reset()` so the next
+        // queued request can acquire it before HTTP response teardown calls `Slot.deinit()`.
+        self.detachOffload();
     }
 
     pub fn deinit(self: *Request) void {
@@ -370,13 +370,18 @@ pub const Model = struct {
             const n_slabs_u64 = cfg.kv_offload_slab_bytes / geom.page_bytes;
             if (n_slabs_u64 == 0 or n_slabs_u64 > std.math.maxInt(u32)) return error.KvOffloadSlabTooSmall;
             const conc = @max(cfg.max_concurrent, 1);
-            const admitted_c = bill.offloadAdmittedConcurrency(&c, mtp_on, cfg.kv_offload_slab_bytes, conc, 4);
-            if (admitted_c < conc or admitted_c > offload.max_slots_cap) return error.KvOffloadSlabTooSmall;
+            const pool_max_c = bill.offloadAdmittedConcurrency(&c, mtp_on, cfg.kv_offload_slab_bytes, offload.max_slots_cap, 4);
+            if (pool_max_c < conc) return error.KvOffloadSlabTooSmall;
+            // Allow hot `reconfigSeats` up to at least 8 seats when the slab pool supports it (or 4 on
+            // tight <1 GiB pools) without forcing a reload when booted at default `max_concurrent = 1`.
+            const reconfig_floor: u32 = if (cfg.kv_offload_slab_bytes >= (1 << 30)) 8 else 4;
+            const max_slots: u8 = @intCast(@min(pool_max_c, @max(conc, reconfig_floor)));
             const io = std.Io.Threaded.global_single_threaded.io();
             var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
             const dir = resolveOffloadDir(io, &dir_buf);
             @import("../io_util.zig").makeDirPath(io, dir) catch {};
-            const max_ctx: u64 = @max(cfg.contextCap(), c.max_pos);
+            const cap_ctx = cfg.contextCap();
+            const max_ctx: u64 = if (cap_ctx > 0) cap_ctx else c.max_pos;
             const min_rps: u64 = @min(
                 offload.SlabLayout.init(c.dsa.fp8_kv_cache).rows_per_slab,
                 if (c.mtp) |h| offload.SlabLayout.init(h.dsa.fp8_kv_cache).rows_per_slab else offload.SlabLayout.fp8_rows_per_slab,
@@ -387,7 +392,7 @@ pub const Model = struct {
                 .mtp_enabled = mtp_on,
                 .geometry = geom,
                 .n_slabs = @intCast(n_slabs_u64),
-                .max_slots = @intCast(admitted_c),
+                .max_slots = max_slots,
                 .max_pages = max_pages,
                 .dir = dir,
             }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
