@@ -1,6 +1,7 @@
 //! A6 prefill expansion plus dense BF16 GEMM; no persistent weight copy.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 
@@ -112,7 +113,7 @@ test "GLM A6 dense once transient bill covers pending four projection layers" {
         if (i >= 2) mla_layer += bytes;
     }
     try std.testing.expect(mla_layer + expanded_weight_bytes <= expanded_weight_bytes * banks_per_layer);
-    try std.testing.expectError(error.Overflow, bill(std.math.maxInt(usize)));
+    try expectError(error.Overflow, bill(std.math.maxInt(usize)));
     try std.testing.expectEqual(@as(usize, 0), try transientBudget(512, 2));
 }
 

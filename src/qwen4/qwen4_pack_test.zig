@@ -2,6 +2,7 @@
 const std = @import("std");
 const model = @import("../model.zig");
 const pack_index = @import("../pack_index.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Allocator = std.mem.Allocator;
 const TestTensor = pack_index.TestTensor;
 const TestIndexEntry = pack_index.TestIndexEntry;
@@ -55,10 +56,10 @@ test "sushi coder qwen trunk and MTP preflight use each router width" {
     var cfg = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .num_hidden_layers = 2, .num_experts = 512, .num_experts_per_tok = 2, .hidden_size = 128, .moe_intermediate_size = 128 };
     try validateExl3Pack(t.io, alloc, buf[0..len], &cfg);
     cfg.num_experts_per_tok = 3;
-    try t.expectError(error.Exl3TopKExceedsExperts, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    try expectError(error.Exl3TopKExceedsExperts, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
     cfg.num_experts_per_tok = 2;
     cfg.expert_streaming = true;
-    try t.expectError(error.Exl3RaggedStreamingUnsupported, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    try expectError(error.Exl3RaggedStreamingUnsupported, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
 }
 
 test "sushi coder a rate-grouped Flash-Next pack passes the streaming preflight, a pruned one does not" {
@@ -74,7 +75,7 @@ test "sushi coder a rate-grouped Flash-Next pack passes the streaming preflight,
     var cfg = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .num_hidden_layers = 2, .num_experts = 3, .num_experts_per_tok = 2, .hidden_size = 128, .moe_intermediate_size = 128, .expert_streaming = true };
     try validateExl3Pack(t.io, alloc, buf[0..len], &cfg);
     cfg.num_experts = 512;
-    try t.expectError(error.Exl3RaggedStreamingUnsupported, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    try expectError(error.Exl3RaggedStreamingUnsupported, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
 }
 
 test "sushi coder qwen mtp_expert_quant validates an MTP head wider than trunk expert_quant" {
@@ -127,7 +128,7 @@ test "sushi coder qwen mtp_expert_quant validates an MTP head wider than trunk e
         .hidden_size = 128,
         .moe_intermediate_size = 128,
     };
-    try t.expectError(error.Exl3TrellisGeometry, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    try expectError(error.Exl3TrellisGeometry, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
     cfg.mtp_expert_quant = .{
         .rate = .{ .n = 64 },
         .codebook = .spec1,

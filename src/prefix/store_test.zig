@@ -3,6 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const sut = @import("store.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Store = sut.Store;
 const Segment = sut.Segment;
@@ -63,15 +64,15 @@ test "prefix/store: flat namespace CRUD, path validation, and payload tag round-
     defer s.close();
 
     // Path validation: dot components, NUL, and depth > 2 are rejected.
-    try testing.expectError(error.InvalidPath, s.mkdirp(".."));
-    try testing.expectError(error.InvalidPath, s.mkdirp("."));
-    try testing.expectError(error.InvalidPath, s.mkdirp("e1/sub"));
-    try testing.expectError(error.InvalidPath, s.writeBytes("e1/sub/deep", .meta, "x"));
-    try testing.expectError(error.InvalidPath, s.writeBytes("e1/bad\x00name", .meta, "x"));
+    try expectError(error.InvalidPath, s.mkdirp(".."));
+    try expectError(error.InvalidPath, s.mkdirp("."));
+    try expectError(error.InvalidPath, s.mkdirp("e1/sub"));
+    try expectError(error.InvalidPath, s.writeBytes("e1/sub/deep", .meta, "x"));
+    try expectError(error.InvalidPath, s.writeBytes("e1/bad\x00name", .meta, "x"));
 
     // Namespace creation & exclusivity.
     try s.mkdirExclusive("e1");
-    try testing.expectError(error.PathAlreadyExists, s.mkdirExclusive("e1"));
+    try expectError(error.PathAlreadyExists, s.mkdirExclusive("e1"));
     try s.mkdirp("e1"); // idempotent
     try testing.expect(s.stat("e1").?.is_dir);
 
@@ -83,7 +84,7 @@ test "prefix/store: flat namespace CRUD, path validation, and payload tag round-
     };
     const sz = try s.create("e1/chunk.safetensors", .{ .kind = .kv, .segments = &segs });
     try testing.expectEqual(@as(u64, 5 + 8 + 3), sz);
-    try testing.expectError(error.PathAlreadyExists, s.create("e1/chunk.safetensors", .{ .kind = .kv, .segments = &segs }));
+    try expectError(error.PathAlreadyExists, s.create("e1/chunk.safetensors", .{ .kind = .kv, .segments = &segs }));
 
     const raw = try s.readBytes(ta, "e1/chunk.safetensors");
     defer ta.free(raw);
@@ -579,7 +580,7 @@ test "prefix/store: crash recovery handles torn journal, flipped journal byte, s
         defer s.unpinFile(ta, pf, &.{});
         try s.testFlipPlacedByte(pf.placed[0]);
         s.testClearVerified();
-        try testing.expectError(error.VfsCorrupt, s.readBytes(ta, "e1/b"));
+        try expectError(error.VfsCorrupt, s.readBytes(ta, "e1/b"));
         const ga3 = try s.readBytes(ta, "e1/a");
         defer ta.free(ga3);
         try testing.expectEqualSlices(u8, &d1, ga3);
@@ -614,7 +615,7 @@ test "prefix/store: failed apply rolls back journal, failed rollback marks store
     // Transient apply failure rolls back journal cleanly; store remains healthy.
     const jlen_before = s.journal_len;
     s.fail_apply_once = true;
-    try testing.expectError(error.OutOfMemory, s.delete("e1/a"));
+    try expectError(error.OutOfMemory, s.delete("e1/a"));
     try testing.expectEqual(jlen_before, s.journal_len);
     try testing.expect(!s.isBroken());
     try testing.expect(s.stat("e1/a") != null);
@@ -622,13 +623,13 @@ test "prefix/store: failed apply rolls back journal, failed rollback marks store
     // Failed apply + failed rollback marks store broken and rejects subsequent mutations.
     s.fail_apply_once = true;
     s.fail_rollback_set_length = true;
-    try testing.expectError(error.OutOfMemory, s.delete("e1/a"));
+    try expectError(error.OutOfMemory, s.delete("e1/a"));
     try testing.expect(s.isBroken());
-    try testing.expectError(error.VfsBroken, s.writeBytes("e1/b", .meta, "x"));
-    try testing.expectError(error.VfsBroken, s.delete("e1/a"));
-    try testing.expectError(error.VfsBroken, s.mkdirp("e2"));
-    try testing.expectError(error.VfsBroken, s.share("e1/a", "e1/c"));
-    try testing.expectError(error.VfsBroken, s.compact());
+    try expectError(error.VfsBroken, s.writeBytes("e1/b", .meta, "x"));
+    try expectError(error.VfsBroken, s.delete("e1/a"));
+    try expectError(error.VfsBroken, s.mkdirp("e2"));
+    try expectError(error.VfsBroken, s.share("e1/a", "e1/c"));
+    try expectError(error.VfsBroken, s.compact());
 }
 
 test "prefix/store: pack rotation keeps open pack descriptors bounded at max_open_packs" {
@@ -676,9 +677,9 @@ test "prefix/store: pack rotation keeps open pack descriptors bounded at max_ope
         const got = try ro.readBytes(ta, "e1/k0");
         defer ta.free(got);
         try testing.expectEqualSlices(u8, &block, got);
-        try testing.expectError(error.AccessDenied, ro.writeBytes("e1/k0", .kv, &block));
-        try testing.expectError(error.AccessDenied, ro.delete("e1/k0"));
-        try testing.expectError(error.AccessDenied, ro.mkdirp("e2"));
+        try expectError(error.AccessDenied, ro.writeBytes("e1/k0", .kv, &block));
+        try expectError(error.AccessDenied, ro.delete("e1/k0"));
+        try expectError(error.AccessDenied, ro.mkdirp("e2"));
     }
 }
 
@@ -872,7 +873,7 @@ test "prefix/store: legacy reset refuses symlinked v and v/packs without touchin
         try testing.expect(err == error.NotDir or err == error.SymLinkLoop);
     }
     // outside/packs must NOT have been created and outside/keep.pack must remain intact.
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(tio, "outside/packs", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(tio, "outside/packs", .{}));
     const keep2 = try tmp.dir.readFileAlloc(tio, "outside/keep.pack", ta, .limited(64));
     defer ta.free(keep2);
     try testing.expectEqualStrings("do-not-delete", keep2);
@@ -1078,7 +1079,7 @@ test "prefix/store: concurrent readRun survives pack FD LRU churn and dropPack o
     // Unpinning e1/k0 now drops pack 0 and unlinks it cleanly.
     s.unpinFile(ta, pf, &.{true});
     try testing.expect(!s.testPackOpen(0));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(tio, "v/packs/0.pack", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(tio, "v/packs/0.pack", .{}));
 }
 
 test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snapshot.tmp without touching external targets" {
@@ -1097,7 +1098,7 @@ test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snap
         defer ta.free(sub);
         try tmp.dir.createDirPath(tio, "c1/v");
         try tmp.dir.symLink(tio, victim_abs, "c1/v/format.tmp", .{});
-        try testing.expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
+        try expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
         const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
         defer ta.free(after);
         try testing.expectEqualStrings("UNTOUCHED", after);
@@ -1113,7 +1114,7 @@ test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snap
         }
         try tmp.dir.deleteFile(tio, "c2/v/journal");
         try tmp.dir.symLink(tio, victim_abs, "c2/v/journal", .{});
-        try testing.expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
+        try expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
         const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
         defer ta.free(after);
         try testing.expectEqualStrings("UNTOUCHED", after);
@@ -1130,8 +1131,8 @@ test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snap
             s.close();
         }
         try tmp.dir.symLink(tio, victim_abs, "c3/v/snapshot", .{});
-        try testing.expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{ .read_only = true }));
-        try testing.expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
+        try expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{ .read_only = true }));
+        try expectError(error.SymLinkLoop, Store.open(ta, tio, sub, .{}));
         const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
         defer ta.free(after);
         try testing.expectEqualStrings("UNTOUCHED", after);
@@ -1146,7 +1147,7 @@ test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snap
         try s.mkdirp("e1");
         try s.writeBytes("e1/a", .meta, "hello");
         try tmp.dir.symLink(tio, victim_abs, "c4/v/snapshot.tmp", .{});
-        try testing.expectError(error.SymLinkLoop, s.compact());
+        try expectError(error.SymLinkLoop, s.compact());
         const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
         defer ta.free(after);
         try testing.expectEqualStrings("UNTOUCHED", after);
@@ -1160,7 +1161,7 @@ test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snap
         defer s.close();
         try s.mkdirp("e1");
         try tmp.dir.symLink(tio, victim_abs, "c5/v/packs/0.pack", .{});
-        try testing.expectError(error.SymLinkLoop, s.writeBytes("e1/a", .meta, "overwrite"));
+        try expectError(error.SymLinkLoop, s.writeBytes("e1/a", .meta, "overwrite"));
         const after = try tmp.dir.readFileAlloc(tio, "victim.txt", ta, .limited(64));
         defer ta.free(after);
         try testing.expectEqualStrings("UNTOUCHED", after);
@@ -1203,7 +1204,7 @@ test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snap
         } else |err| {
             try testing.expect(err == error.NotDir or err == error.SymLinkLoop);
         }
-        try testing.expectError(error.FileNotFound, tmp.dir.statFile(tio, "outside_packs/0.pack", .{}));
+        try expectError(error.FileNotFound, tmp.dir.statFile(tio, "outside_packs/0.pack", .{}));
 
         const sub_ro = try std.fmt.allocPrint(ta, "{s}/c7_ro", .{base});
         defer ta.free(sub_ro);

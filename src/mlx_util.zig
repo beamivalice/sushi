@@ -2,6 +2,7 @@
 //! function takes the stream it runs on.
 const std = @import("std");
 const mlx = @import("mlx.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Last-axis size of an array, as the input-dimension hint for
 /// `quantParamsHinted`. Null for null-ctx handles or degenerate shapes.
@@ -189,10 +190,10 @@ test "a scalar the engine's pool refuses is an error, never a handle kept with t
     defer mlx.engine.fault.disarm();
     var said: [256]u8 = undefined;
     mlx.engine.fault.arm(1);
-    try std.testing.expectError(error.HostArrayRefused, bf16Scalar(0.5, es));
+    try expectError(error.HostArrayRefused, bf16Scalar(0.5, es));
     _ = mlx.takeError(&said);
     mlx.engine.fault.arm(1);
-    try std.testing.expectError(error.HostArrayRefused, f32Scalar(1e-6));
+    try expectError(error.HostArrayRefused, f32Scalar(1e-6));
     _ = mlx.takeError(&said);
     mlx.engine.fault.disarm();
     const ok = try f32Scalar(1e-6);
@@ -201,12 +202,12 @@ test "a scalar the engine's pool refuses is an error, never a handle kept with t
 }
 
 test "shapeOf refuses an empty handle and another rank, where getShape would hand back a slice too short to index" {
-    try std.testing.expectError(error.EmptyArray, mlx.shapeOf(.{}, 2));
+    try expectError(error.EmptyArray, mlx.shapeOf(.{}, 2));
     const ids = [_]i32{ 1, 2, 3 };
     const a = mlx.mlx_array_new_data(&ids, &[_]c_int{ 1, 3 }, 2, .int32);
     defer _ = mlx.mlx_array_free(a);
     try std.testing.expectEqual([2]c_int{ 1, 3 }, try mlx.shapeOf(a, 2));
-    try std.testing.expectError(error.ShapeRank, mlx.shapeOf(a, 3));
+    try expectError(error.ShapeRank, mlx.shapeOf(a, 3));
 }
 
 test "on the engine a materialized copy is one dispatch into a buffer of its own, with the source's bytes, a view's too" {

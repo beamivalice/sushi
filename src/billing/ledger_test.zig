@@ -1,6 +1,7 @@
 // Unit tests for src/billing/ledger.zig.
 const std = @import("std");
 const ledger_mod = @import("ledger.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ledger = ledger_mod.Ledger;
 const Line = ledger_mod.Line;
 const ModelBill = ledger_mod.ModelBill;
@@ -26,7 +27,7 @@ test "the bill is the sum of its lines, and a reserve past the budget is refused
     try t.expectEqual(@as(u64, 950), l.committed());
     try t.expectEqual(@as(u64, 50), l.room());
     var why: Refusal = undefined;
-    try t.expectError(error.OverBudget, l.reserve(.state, 51, &why));
+    try expectError(error.OverBudget, l.reserve(.state, 51, &why));
     try t.expectEqual(Refusal{ .line = .state, .asked = 51, .committed = 950, .budget = 1000 }, why);
     try t.expectEqual(@as(u64, 950), l.committed());
     try t.expectEqual(@as(u64, 200), l.of(.state));
@@ -79,7 +80,7 @@ test "the ledger keeps the most it ever committed: a release lowers the sum, nev
     try t.expectEqual(@as(u64, 1000), l.committed());
     try t.expectEqual(@as(u64, 1000), l.peak());
     // A refused reserve commits nothing.
-    try t.expectError(error.OverBudget, l.reserve(.state, 1, null));
+    try expectError(error.OverBudget, l.reserve(.state, 1, null));
     try t.expectEqual(@as(u64, 1000), l.peak());
 }
 
@@ -136,7 +137,7 @@ test "the model bill is the sum of its lines, committed whole or not at all" {
     var l: Ledger = .{};
     l.setBudget(779);
     var why: Refusal = undefined;
-    try t.expectError(error.OverBudget, bill.reserveOn(&l, &why));
+    try expectError(error.OverBudget, bill.reserveOn(&l, &why));
     try t.expectEqual(@as(u64, 0), l.committed());
     for (std.enums.values(Line)) |line| try t.expectEqual(@as(u64, 0), l.of(line));
     l.setBudget(1000);
@@ -154,7 +155,7 @@ test "the model bill carries the KV-offload slab on its own kv_slab line, symmet
     try t.expectEqual(@as(u64, 980), bill.sum());
     var l: Ledger = .{};
     l.setBudget(979);
-    try t.expectError(error.OverBudget, bill.reserveOn(&l, null));
+    try expectError(error.OverBudget, bill.reserveOn(&l, null));
     try t.expectEqual(@as(u64, 0), l.of(.kv_slab));
     l.setBudget(1000);
     try bill.reserveOn(&l, null);
@@ -268,7 +269,7 @@ test "a request's end puts what its state holds under another line in one step, 
     // Held past the budget: the line says so, and the next reserve is refused.
     l.replace(&.{.{ .parked, 180 }}, .parked, 450);
     try t.expectEqual(@as(u64, 1050), l.committed());
-    try t.expectError(error.OverBudget, l.reserve(.state, 1, null));
+    try expectError(error.OverBudget, l.reserve(.state, 1, null));
 }
 
 test "the ledger's JSON lists every line, the budget and what is committed" {
@@ -787,5 +788,5 @@ test "splithunt2: #1094 Ledger.reserveMany must refuse 0-byte reserve when alrea
     // `setLine` can leave `committed > budget` (as explicitly documented on `replace`/`setLine`).
     _ = l.setLine(.weights, 600);
     try t.expectEqual(Verdict.refuse, decide(l.snapshot(), 0));
-    try t.expectError(error.OverBudget, l.reserve(.state, 0, null));
+    try expectError(error.OverBudget, l.reserve(.state, 0, null));
 }

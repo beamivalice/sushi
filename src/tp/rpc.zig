@@ -1,5 +1,6 @@
 //! TP leader->follower 64-byte Header RPC + inline bookkeeping queue.
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const Op = enum(u32) {
     prefill = 1,
@@ -434,7 +435,7 @@ test "rpc: packed bcast sends Header+body in 1 round-trip up to inline_words and
     st.seq = 0;
     try st.leadWith(.{ .op = @backingInt(Op.end) }, &.{}, Wire.send);
     st.seq = 9;
-    try t.expectError(error.SushiTpSequence, st.followWith(Wire.recv));
+    try expectError(error.SushiTpSequence, st.followWith(Wire.recv));
 }
 
 test "rpc: beginGroupVerify suppresses follower broadcast on local error and rolls back on lead error" {
@@ -496,7 +497,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
 
     // 1. Local beginVerifyReq fails (too wide): zero packets sent, follower stays clean.
     Wire.reset();
-    try t.expectError(error.Dsv41VerifyTooWide, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 9));
+    try expectError(error.Dsv41VerifyTooWide, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 9));
     try t.expectEqual(@as(usize, 0), Wire.send_n);
     try t.expectEqual(@as(?usize, null), h.leader_verify);
     try t.expectEqual(@as(?usize, null), follower_verify);
@@ -506,7 +507,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
     //    and followers receive no .begin_group packet.
     Wire.reset();
     Wire.fail_send = true;
-    try t.expectError(error.TpLost, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 4));
+    try expectError(error.TpLost, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 4));
     try t.expectEqual(@as(usize, 0), Wire.send_n);
     try t.expectEqual(@as(?usize, null), h.leader_verify);
     try t.expectEqual(@as(?usize, null), follower_verify);
@@ -529,7 +530,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
     // 4. Local beginVerifyReq fails with Dsv41VerifyOpen: zero packets sent, and the already-open
     //    leader and follower snapshots remain intact (errdefer must not drop an existing snapshot).
     Wire.reset();
-    try t.expectError(error.Dsv41VerifyOpen, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 2));
+    try expectError(error.Dsv41VerifyOpen, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 2));
     try t.expectEqual(@as(usize, 0), Wire.send_n);
     try t.expectEqual(@as(?usize, 4), h.leader_verify);
     try t.expectEqual(@as(?usize, 4), follower_verify);
@@ -549,9 +550,9 @@ test "rpc: followWith rejects invalid op, invalid book tags, misaligned book_wor
     // Invalid op tags (0, 999, max u32) must fail with structured protocol error, never @enumFromInt.
     for ([_]u32{ 0, 999, std.math.maxInt(u32) }) |bad_op| {
         st.seq = 0;
-        try t.expectError(error.SushiTpInvalidOp, decodeOp(bad_op));
+        try expectError(error.SushiTpInvalidOp, decodeOp(bad_op));
         packPacket(.{ .seq = 1, .op = bad_op }, &.{}, &.{}, &BadWire.pkt, null);
-        try t.expectError(error.SushiTpInvalidOp, st.followWith(BadWire.recv));
+        try expectError(error.SushiTpInvalidOp, st.followWith(BadWire.recv));
     }
 
     // Valid ops decode cleanly.
@@ -563,22 +564,21 @@ test "rpc: followWith rejects invalid op, invalid book tags, misaligned book_wor
     // Misaligned book_words (not multiple of record_words=5) must fail cleanly.
     st.seq = 0;
     packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = 3 }, &.{}, &.{}, &BadWire.pkt, null);
-    try t.expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
+    try expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
 
     // Unknown Book tag inside inline bookkeeping record must fail cleanly without leaking body.
     st.seq = 0;
     const bad_book = [_]u32{ 99, 1, 2, 3, 4 };
     packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = record_words }, &bad_book, &.{}, &BadWire.pkt, null);
-    try t.expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
+    try expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
 
     // Oversized body claim must fail before allocating multi-GiB buffers.
     st.seq = 0;
     packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .payload_words = @intCast(max_body_words + 1) }, &.{}, &.{}, &BadWire.pkt, null);
-    try t.expectError(error.SushiTpPayloadTooLarge, st.followWith(BadWire.recv));
+    try expectError(error.SushiTpPayloadTooLarge, st.followWith(BadWire.recv));
 }
 
 test "rpc: startup Handshake rejects mismatched version, wire ABI, config digest, rank, or magic" {
-    const t = std.testing;
     const cfg_a: [16]u8 = @splat(0x41);
     const cfg_b: [16]u8 = @splat(0x42);
 
@@ -599,36 +599,36 @@ test "rpc: startup Handshake rejects mismatched version, wire ABI, config digest
     var h1_ver = h1_ok;
     h1_ver.protocol_version += 1;
     var ch_ver = MockChannel{ .peer_bytes = h1_ver.encode() };
-    try t.expectError(error.SushiTpVersionMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_ver), h0));
+    try expectError(error.SushiTpVersionMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_ver), h0));
 
     // Mismatched wire ABI / build digest.
     var h1_abi = h1_ok;
     h1_abi.build_digest[0] ^= 0xff;
     var ch_abi = MockChannel{ .peer_bytes = h1_abi.encode() };
-    try t.expectError(error.SushiTpBuildMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_abi), h0));
+    try expectError(error.SushiTpBuildMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_abi), h0));
 
     // Mismatched model/config digest.
     const h1_cfg = Handshake.init(1, 2, cfg_b);
     var ch_cfg = MockChannel{ .peer_bytes = h1_cfg.encode() };
-    try t.expectError(error.SushiTpConfigMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_cfg), h0));
+    try expectError(error.SushiTpConfigMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_cfg), h0));
 
     // Mismatched world_size.
     var h1_ws = h1_ok;
     h1_ws.world_size = 4;
     var ch_ws = MockChannel{ .peer_bytes = h1_ws.encode() };
-    try t.expectError(error.SushiTpWorldSizeMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_ws), h0));
+    try expectError(error.SushiTpWorldSizeMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_ws), h0));
 
     // Mismatched rank slot.
     var h1_rk = h1_ok;
     h1_rk.rank = 0;
     var ch_rk = MockChannel{ .peer_bytes = h1_rk.encode() };
-    try t.expectError(error.SushiTpRankMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_rk), h0));
+    try expectError(error.SushiTpRankMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_rk), h0));
 
     // Corrupt magic bytes.
     var bad_magic = h1_ok.encode();
     bad_magic[0] = 'X';
     var ch_magic = MockChannel{ .peer_bytes = bad_magic };
-    try t.expectError(error.SushiTpHandshakeBadMagic, exchangeHandshake(Channel.from(MockChannel, &ch_magic), h0));
+    try expectError(error.SushiTpHandshakeBadMagic, exchangeHandshake(Channel.from(MockChannel, &ch_magic), h0));
 }
 
 test "rpc: R3W-14 StreamState.leadWith keeps self.seq intact when send_fn fails and rejects oversized body" {
@@ -651,7 +651,7 @@ test "rpc: R3W-14 StreamState.leadWith keeps self.seq intact when send_fn fails 
         follower.book.deinit(std.heap.c_allocator);
     }
     Wire.fail = true;
-    try t.expectError(error.TpLost, leader.leadWith(.{ .op = @backingInt(Op.end) }, &.{}, Wire.send));
+    try expectError(error.TpLost, leader.leadWith(.{ .op = @backingInt(Op.end) }, &.{}, Wire.send));
     try t.expectEqual(@as(u32, 0), leader.seq);
 
     Wire.fail = false;
@@ -663,7 +663,7 @@ test "rpc: R3W-14 StreamState.leadWith keeps self.seq intact when send_fn fails 
 
     // Oversized payload is rejected before mutating seq or sending.
     const huge_slice: []const u32 = @as([*]const u32, @ptrFromInt(4))[0 .. max_body_words + 1];
-    try t.expectError(error.SushiTpPayloadTooLarge, leader.leadWith(.{ .op = @backingInt(Op.end) }, huge_slice, Wire.send));
+    try expectError(error.SushiTpPayloadTooLarge, leader.leadWith(.{ .op = @backingInt(Op.end) }, huge_slice, Wire.send));
     try t.expectEqual(@as(u32, 1), leader.seq);
 }
 
@@ -698,7 +698,7 @@ test "rpc: StreamState.queue reserves its whole record so a failed append leaves
     const before = st.book.items.len;
     FailNext.fail = true;
     defer FailNext.fail = false;
-    try t.expectError(error.OutOfMemory, st.appendRecord(.{ .ptr = undefined, .vtable = &FailNext.vt }, .arm, .{ 1, 2, 3, 4 }));
+    try expectError(error.OutOfMemory, st.appendRecord(.{ .ptr = undefined, .vtable = &FailNext.vt }, .arm, .{ 1, 2, 3, 4 }));
     try t.expectEqual(before, st.book.items.len);
 }
 

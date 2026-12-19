@@ -34,6 +34,7 @@ const services_mod = @import("services.zig");
 const slot_mod = @import("slot.zig");
 const token_sink = @import("token_sink.zig");
 const trunk = @import("../trunk.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Trunk = trunk.Trunk;
 const KVCache = trunk.KVCache;
@@ -1799,13 +1800,13 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
     AdmitState.ledger_fail = true;
     AdmitState.bind_oom = false;
     AdmitState.bind_calls = 0;
-    try testing.expectError(error.PrefillDoesNotFit, sp2.admit(&admit_host, &sv2));
+    try expectError(error.PrefillDoesNotFit, sp2.admit(&admit_host, &sv2));
     try testing.expectEqual(@as(usize, 0), AdmitState.bind_calls);
     try testing.expect(sv2.mrope.pos == null);
 
     AdmitState.ledger_fail = false;
     AdmitState.bind_oom = true;
-    try testing.expectError(error.OutOfMemory, sp2.admit(&admit_host, &sv2));
+    try expectError(error.OutOfMemory, sp2.admit(&admit_host, &sv2));
     try testing.expectEqual(@as(usize, 1), AdmitState.bind_calls);
 
     AdmitState.bind_oom = false;

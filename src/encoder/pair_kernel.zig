@@ -6,6 +6,7 @@
 const std = @import("std");
 const format = @import("sushi_exl3").format;
 const pair_search = @import("pair_search.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Plan = struct {
     fn effectiveForN(self: Plan, n: u32) Plan {
@@ -3241,7 +3242,7 @@ test "pair1 i8 hash and hybrid plan paths score via pair_score across all kernel
     for ([_]pair_search.Pair1I8Aware{ .off, .blend, .pure }) |mode| {
         pair_search.i8_aware = mode;
         for ([_]u32{ 0, 22, 25, 66 }) |bad_n| {
-            try t.expectError(error.RateUnsupported, header(t.allocator, bad_n));
+            try expectError(error.RateUnsupported, header(t.allocator, bad_n));
         }
         // Check table_rows == 0 (planFor(24), planFor(48)) and partial hybrid table_rows == 2 (0 < table_rows < nb).
         const cases = [_]struct { n: u32, plan: Plan, expect_dq: bool }{
@@ -3309,11 +3310,11 @@ test "pair1 window 18 exact plan sizes and int8 scoring" {
         }
     }
     const w18_plan: Plan = .{ .window = .w18, .threads = 512, .tiles = 1, .table_rows = 0 };
-    try t.expectError(error.RateUnsupported, sourceEx(t.allocator, 42, w18_plan, 32, false));
-    try t.expectError(error.RateUnsupported, sourceEx(t.allocator, 48, w18_plan, 32, true));
-    try t.expectError(error.RateUnsupported, fpWavaSource(t.allocator, 42, w18_plan, 16));
-    try t.expectError(error.RateUnsupported, fallbackPinnedSource(t.allocator, 42, w18_plan));
-    try t.expectError(error.RateUnsupported, scaleScoreSource(t.allocator, 48, w18_plan, 128));
+    try expectError(error.RateUnsupported, sourceEx(t.allocator, 42, w18_plan, 32, false));
+    try expectError(error.RateUnsupported, sourceEx(t.allocator, 48, w18_plan, 32, true));
+    try expectError(error.RateUnsupported, fpWavaSource(t.allocator, 42, w18_plan, 16));
+    try expectError(error.RateUnsupported, fallbackPinnedSource(t.allocator, 42, w18_plan));
+    try expectError(error.RateUnsupported, scaleScoreSource(t.allocator, 48, w18_plan, 128));
     // W18 FP-WAVA and fallback pinned kernels emit full 18-bit s_bits and uint codeword scratch.
     for ([_]u32{ 44, 48, 56, 64 }) |n| {
         const wava = try fpWavaSource(t.allocator, n, w18_plan, if (n <= 46) 16 else 12);

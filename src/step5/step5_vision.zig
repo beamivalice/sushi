@@ -17,6 +17,7 @@ const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
 const step5_config = @import("step5_config.zig");
 const step5_census = @import("step5_census.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Kcfg = @import("step5_norm.zig").Kcfg;
 const Arr = api.Arr;
 
@@ -1166,7 +1167,7 @@ test "step5 vision: Tower.init refuses missing affine scales/biases and required
         var w = try buildDummyVisionWeights(a, base_v, true, false);
         defer w.deinit();
         w.drop(drop_key);
-        try testing.expectError(error.MissingWeight, Tower.init(a, base_v, &w));
+        try expectError(error.MissingWeight, Tower.init(a, base_v, &w));
     }
     {
         var no_ls = base_v;
@@ -1205,7 +1206,7 @@ test "step5 vision: Tower.init refuses missing affine scales/biases and required
         var w = try buildDummyVisionWeights(a, qv, true, true);
         defer w.deinit();
         w.drop(drop_key);
-        try testing.expectError(error.MissingWeight, Tower.init(a, qv, &w));
+        try expectError(error.MissingWeight, Tower.init(a, qv, &w));
     }
 
     // 4. A kept-BF16 matrix (input dim not divisible by visionGroup) stays dense under vision_quant.

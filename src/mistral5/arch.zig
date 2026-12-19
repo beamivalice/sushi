@@ -21,6 +21,7 @@ pub const spec_rounds = @import("mistral5_drafter.zig");
 pub const sched = @import("mistral5_sched.zig");
 pub const prefix = @import("mistral5_prefix.zig");
 pub const bill = @import("mistral5_bill.zig");
+pub const kv_offload = bill.kv_offload;
 pub const load = @import("mistral5_load.zig");
 pub const kld = @import("mistral5_calib_capture.zig");
 pub const cooler: ac.Cooler = .{ .opt_out = null };
@@ -60,11 +61,11 @@ pub fn serveDefaults(comptime D: type) D {
     return .{ .ram_budget = true };
 }
 
-/// Mistral 5 MTP head (with its own 1 MoE layer) stays resident beside streamed trunk experts on both dense and ragged packs.
+/// Mistral 5 MTP head (with its own 1 MoE layer) stays resident beside streamed trunk experts on MXFP4 and PAIR1 packs.
 pub const streamed_mtp_head = struct {
     pub const phrase = "a Mistral 5 pack that ships MTP";
     pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
-        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged;
+        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged or layout == .pair1_w12;
     }
 };
 
@@ -80,7 +81,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 };
 
 pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
-    if (config.mistral5) |*c| if (bill.isPair1(c)) return .{ .resident_only = true };
+    if (config.mistral5) |*c| if (c.hybridProbe()) return .{ .resident_only = true };
     return .{ .cache_bias = true };
 }
 
@@ -115,6 +116,11 @@ pub fn drafterOn(config: *const Config) bool {
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
+    if (config.kv_offload_active) {
+        if (!drafterOn(config)) return "mistral5-gdp-dsa-v1-kvoff1";
+        if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1-kvoff1";
+        return "mistral5-gdp-dsa-mtp-v1-kvoff1";
+    }
     if (!drafterOn(config)) return "mistral5-gdp-dsa-v1";
     if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1";
     return "mistral5-gdp-dsa-mtp-v1";
@@ -143,6 +149,10 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
             return error.Mistral5UnsupportedMtp;
     }
     config.mistral5 = c;
+    if (bill.isPair1(&c) and !c.hybridProbe()) {
+        config.expert_layout = .pair1_w12;
+        config.expert_tile_order = .pair_major;
+    }
     config.mistral5.?.applyRuntimeFlags(true);
     config.model_type = model_types[0];
     config.serve_defaults = serveDefaults(@TypeOf(config.serve_defaults));
@@ -195,8 +205,16 @@ pub fn deinit(xfm: Model) void {
 }
 
 pub fn resetCache(xfm: Model) !void {
-    (try runtime.of(xfm)).own.reset();
+    const m = try runtime.of(xfm);
+    m.own.reset();
+    m.own.detachOffload();
     try host.resetHost(xfm);
+}
+
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    const m = runtime.of(xfm) catch return false;
+    if (m.kv_offload) |rt| return rt.canAccommodateConcurrency(n);
+    return true;
 }
 
 pub fn warmup(xfm: Model) !void {
@@ -291,6 +309,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
+        .{ "kv offload", @intFromBool(config.kv_offload_active) },
         .{ "start width", config.prefillStartWidth() },
     }) |f| d.addInt(f[0], f[1]);
     for (c.layerSlice()) |l| {
@@ -326,6 +345,7 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .owns_module_decode_state = ownsModuleDecodeState,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,
+    .reconfig_seats = reconfigSeats,
 });
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, void);
 pub const prefix_traits = traits.make(PrefixTypes, .{

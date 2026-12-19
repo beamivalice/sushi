@@ -603,10 +603,12 @@ omits the `.qscale_weight`. Dry-run payload totals exclude headers and JSON.
 
 ### Mistral 5 STQ
 
-With `format = "mistral5_stq_v1"` and `expert_format = "pair1"`, trunk and
-MTP experts are resident W16 PAIR1 groups in router order. They bypass
-MXFP4 streaming discovery even when a streaming budget is set. The
-squared-ReLU tanh clamp is 16 and the router selects at most 16 experts.
+With `format = "mistral5_stq_v1"` and `expert_format = "pair1"`, Nano-95B
+and Flash-422B store W16 PAIR1 groups in router order. Cooler can stream
+trunk experts from SSD or keep all 512 per layer resident when they fit.
+The MTP head stays resident when enabled. Hybrid probes are resident-only.
+The squared-ReLU tanh clamp is 16 and the router selects at most 16 experts.
+Resident and streamed loaders require exactly one metadata tensor and six tensors per declared group, numbered 0 through G−1.
 Each row of `experts.pair1_meta` (U32, G × 4) gives the expert count, padded hidden
 width, W1 rate and W2 rate. A legacy G × 3 row uses its last value for
 both projections. Each rate is an even integer from 24 through 64 in
@@ -620,6 +622,10 @@ For a group of C experts, hidden width H and latent width L,
 `experts.g{i}.w1.trellis_pm` is U16 [C,H/32,L/16,2,rate_n1] and
 `w2.trellis_pm` is U16 [C,L/32,H/16,2,rate_n2]. Billing sums the actual
 bytes of both trellises, their F16 signs and scales, and the metadata.
+A partial cache reserves each column’s largest per-expert slice in that
+layer. Its page-rounded slab also holds a U32 [slots, 3] prefix table and
+a U32 router-to-slot map. Each prefix describes one slot as a group of
+one, so the resident kernels can address the six columns directly.
 
 Embeddings and the output head can use FAST6-G1. Single and batched MTP
 drafts use the same coarse2 bucket search for eligible FAST8 and FAST6-G1

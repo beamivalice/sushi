@@ -2,6 +2,7 @@
 const std = @import("std");
 const drop_set = @import("expert_drop.zig");
 const flag_value = @import("flag_value.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const file_name = "expert_usage.json";
 
@@ -197,9 +198,9 @@ test "expert usage: a pack's router must keep more than top_k experts a layer an
     try checkRange(8, 384, 6);
     try checkRange(16, 384, 6);
     try checkRange(376, 384, 6);
-    try testing.expectError(error.DropExpertTooMany, checkRange(378, 384, 6));
-    try testing.expectError(error.DropExpertTooMany, checkRange(384, 384, 6));
-    try testing.expectError(error.DropRouterTooWide, checkRange(8, 1024, 6));
+    try expectError(error.DropExpertTooMany, checkRange(378, 384, 6));
+    try expectError(error.DropExpertTooMany, checkRange(384, 384, 6));
+    try expectError(error.DropRouterTooWide, checkRange(8, 1024, 6));
     try checkRange(0, 1024, 6);
 }
 
@@ -229,11 +230,11 @@ test "expert usage: the file parses to one count row per routed layer and refuse
     defer u.deinit();
     try testing.expectEqualStrings("tune coverage", u.source);
     try testing.expectEqualSlices(u64, &.{ 0, 7, 7, 0 }, u.counts[1]);
-    try testing.expectError(error.ExpertUsageShape, parse(testing.allocator, sample, 3, 4));
-    try testing.expectError(error.ExpertUsageShape, parse(testing.allocator, sample, 2, 5));
-    try testing.expectError(error.ExpertUsageVersion, parse(testing.allocator, "{\"version\":2,\"layers\":[]}", 0, 4));
-    try testing.expectError(error.ExpertUsageMalformed, parse(testing.allocator, "{\"version\":1,\"layers\":[[1,-2,3,4]]}", 1, 4));
-    try testing.expectError(error.ExpertUsageMalformed, parse(testing.allocator, "not json", 1, 4));
+    try expectError(error.ExpertUsageShape, parse(testing.allocator, sample, 3, 4));
+    try expectError(error.ExpertUsageShape, parse(testing.allocator, sample, 2, 5));
+    try expectError(error.ExpertUsageVersion, parse(testing.allocator, "{\"version\":2,\"layers\":[]}", 0, 4));
+    try expectError(error.ExpertUsageMalformed, parse(testing.allocator, "{\"version\":1,\"layers\":[[1,-2,3,4]]}", 1, 4));
+    try expectError(error.ExpertUsageMalformed, parse(testing.allocator, "not json", 1, 4));
 }
 
 test "expert usage: the drop is the n least-used experts of each layer, offset by the first routed layer" {
@@ -262,7 +263,7 @@ test "expert usage: a drop over rate groups keeps each group's most-used expert,
     for ([_]bool{ false, true, false, true }, 0..) |want, e| try testing.expectEqual(want, d.isDropped(4, e));
     try testing.expectApproxEqAbs(@as(f64, 20.0 / 29.0), d.kept_share, 1e-12);
     const singles = [_][]const u16{ &.{ 1, 1, 1, 1 }, &.{ 1, 1, 1, 1 } };
-    try testing.expectError(error.DropEmptiesRateGroup, buildDrop(testing.allocator, &u, 2, 3, &singles));
+    try expectError(error.DropEmptiesRateGroup, buildDrop(testing.allocator, &u, 2, 3, &singles));
 }
 
 test "expert usage: the rate groups move a drop only where the plain ranking would empty a group" {
@@ -323,7 +324,7 @@ test "expert usage: load reads the pack's file, and every refusal is an error be
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
     const req: Request = .{ .n = 8, .layers = 2, .first_layer = 1, .experts = 16, .top_k = 2 };
-    try testing.expectError(error.ExpertUsageMissing, load(testing.allocator, root, req));
+    try expectError(error.ExpertUsageMissing, load(testing.allocator, root, req));
     // Layer row 0 counts expert e as e, row 1 as 15 - e: the eight least used are ids 0..7 and 8..15.
     const file = "{\"version\":1,\"source\":\"unit\",\"layers\":[[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],[15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0]]}";
     try tmp.dir.writeFile(io, .{ .sub_path = file_name, .data = file });
@@ -336,11 +337,11 @@ test "expert usage: load reads the pack's file, and every refusal is an error be
     try testing.expectEqualStrings("unit", d.source);
     var bad = req;
     bad.n = 14;
-    try testing.expectError(error.DropExpertTooMany, load(testing.allocator, root, bad));
+    try expectError(error.DropExpertTooMany, load(testing.allocator, root, bad));
     bad = req;
     bad.layers = 3;
-    try testing.expectError(error.ExpertUsageShape, load(testing.allocator, root, bad));
+    try expectError(error.ExpertUsageShape, load(testing.allocator, root, bad));
     bad = req;
     bad.top_k = 8;
-    try testing.expectError(error.DropExpertTooMany, load(testing.allocator, root, bad));
+    try expectError(error.DropExpertTooMany, load(testing.allocator, root, bad));
 }

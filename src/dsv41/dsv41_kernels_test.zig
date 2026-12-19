@@ -13,6 +13,7 @@ const mla_mod = @import("dsv41_mla.zig");
 const moe_mod = @import("dsv41_moe.zig");
 const Config = @import("dsv41_config.zig").Config;
 const kernels = @import("dsv41_kernels.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const hooks = kernels.test_hooks;
 
 const A = sc_mod.A;
@@ -3351,7 +3352,7 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
             }
             const x_bad = try trialValues(&sc, &.{ 1, 10 }, .bfloat16, 219, 1.0);
             const w_bad = try trialValues(&sc, &.{ 4, 10 }, .bfloat16, 220, 1.0);
-            try testing.expectError(error.TensorShape, denseF32x(&sc, x_bad, w_bad));
+            try expectError(error.TensorShape, denseF32x(&sc, x_bad, w_bad));
         }
     }
 
@@ -3546,8 +3547,8 @@ test "dsv41 kernels: guardrails reject unsupported dtypes, zero dims, invalid ro
 
     const g_in = try sc.zeros(&.{ 1, 8 }, .float32);
     const b_in = try sc.zeros(&.{8}, .float32);
-    try testing.expectError(error.RouteTooWide, route(&sc, g_in, b_in, 0, true, 1.0));
-    try testing.expectError(error.RouteTooWide, route(&sc, g_in, b_in, 9, true, 1.0));
+    try expectError(error.RouteTooWide, route(&sc, g_in, b_in, 0, true, 1.0));
+    try expectError(error.RouteTooWide, route(&sc, g_in, b_in, 9, true, 1.0));
 
     const ring0 = try sc.zeros(&.{ 0, 64 }, .bfloat16);
     const q1 = try sc.zeros(&.{ 1, 2, 64 }, .bfloat16);
@@ -3555,7 +3556,7 @@ test "dsv41 kernels: guardrails reject unsupported dtypes, zero dims, invalid ro
     const nw1 = try sc.zeros(&.{64}, .bfloat16);
     const fr = try sc.zeros(&.{ 1, 16 }, .float32);
     const pos1 = try sc.ints(&.{0}, &.{1});
-    try testing.expectError(error.TensorShape, ropeKvRing(&sc, q1, kv1, nw1, fr, pos1, 32, 1e-6, false, ring0, 0, 64));
+    try expectError(error.TensorShape, ropeKvRing(&sc, q1, kv1, nw1, fr, pos1, 32, 1e-6, false, ring0, 0, 64));
 
     // Markov step with all-NaN logits and non-256-aligned vocab must still produce a valid in-range pick (< V).
     const V: usize = 300;
@@ -3665,7 +3666,7 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
                 const got_1d = try segFfnIn(&sc, x, null, sa, hw, norm_w, gate_w, bias_1d, TOPK, true, route_scale, ITERS, eps, map);
                 try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(got.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(got_1d.routes.idx, .float32))));
                 const bad_bias = try trialValues(&sc, &.{ 1, ci(E - 1) }, .float32, 0x7b0 + R, 0.05);
-                try testing.expectError(error.TensorShape, segFfnIn(&sc, x, null, sa, hw, norm_w, gate_w, bad_bias, TOPK, true, route_scale, ITERS, eps, map));
+                try expectError(error.TensorShape, segFfnIn(&sc, x, null, sa, hw, norm_w, gate_w, bad_bias, TOPK, true, route_scale, ITERS, eps, map));
             }
         }
     }
@@ -3985,15 +3986,15 @@ test "dsv41 globalPickU32Rows: multi-row sharded argmax matches full-vocab argma
     }
 
     // Shape & divisibility validation in globalPickU32Rows.
-    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, gathered, 0));
+    try expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, gathered, 0));
     const flat1d = try sc.zeros(&.{64}, .uint32);
-    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, flat1d, 1));
+    try expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, flat1d, 1));
     const bad_cols = try sc.zeros(&.{ 64, 3 }, .uint32);
-    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_cols, 1));
+    try expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_cols, 1));
     const empty_2d = try sc.zeros(&.{ 0, 2 }, .uint32);
-    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, empty_2d, 2));
+    try expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, empty_2d, 2));
     const bad_div = try sc.zeros(&.{ 3 * 32 + 1, 2 }, .uint32);
-    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_div, 3));
+    try expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_div, 3));
 }
 
 test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and MLX across aligned/odd R, write_row, ties, and bounds" {
@@ -4097,11 +4098,11 @@ test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and ML
         try testing.expectEqualSlices(i32, &.{ 300, 512, 0, 799 }, try sc_mod.hostI32(tie_step.pick));
 
         // Host bounds checks: m < 2, m > 8, R > 256, and OOB row_idxs return TensorShape.
-        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{0}, &.{1}), hout, cw, &.{0}, false));
-        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, &.{9}), hout, cw, &.{ 0, 1, 2, 3, 0, 1, 2, 3, 0 }, false));
-        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.ints(&.{ 0, 1 }, &.{2}), hout, try sc.zeros(&.{ 1, 265 }, .float32), &.{ 0, 1 }, false));
-        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ 0, 4 }, false));
-        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ -1, 0 }, false));
+        try expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{0}, &.{1}), hout, cw, &.{0}, false));
+        try expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, &.{9}), hout, cw, &.{ 0, 1, 2, 3, 0, 1, 2, 3, 0 }, false));
+        try expectError(error.TensorShape, markovStepBatch(&sc, lg, try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.ints(&.{ 0, 1 }, &.{2}), hout, try sc.zeros(&.{ 1, 265 }, .float32), &.{ 0, 1 }, false));
+        try expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ 0, 4 }, false));
+        try expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ -1, 0 }, false));
     }
 
     // 2. Legacy MLX stream: aligned and odd R, write_row true and false.
@@ -5836,9 +5837,9 @@ test "dsv41 attnFusedPacked: fusedHeads slices packed store to live comp_n < cap
     const got_unalloc = try sc_mod.hostF32(try mla_mod.fusedHeads(&sc, sink, q, keys, wp, window, .{ .topk = topk, .store = &empty_store }, scale, .float32, null, false));
     try testing.expectEqualSlices(f32, want_win, got_unalloc);
 
-    try testing.expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, used_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+    try expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, used_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
     const narrow_scales = try sc.slice(live_scales, 1, 0, dim(live_scales, 1) - 1);
-    try testing.expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, narrow_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+    try expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, narrow_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
 }
 
 test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==hoisted FP4, edge cases, and JIT" {

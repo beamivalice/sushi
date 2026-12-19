@@ -11,6 +11,7 @@ const mlx = @import("mlx.zig");
 const safetensors = @import("safetensors.zig");
 const io_util = @import("io_util.zig");
 const load_clock = @import("load_clock.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
 
@@ -732,7 +733,7 @@ test "checkpoint catalog: rejects hi - lo != nbytes, truncated shards, oversized
         try writeRawShard(tmp.dir, "bad.safetensors", "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}", &@as([16]u8, @splat(0)));
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
-        try testing.expectError(error.SafetensorsPayloadMismatch, CheckpointCatalog.open(a, io, root));
+        try expectError(error.SafetensorsPayloadMismatch, CheckpointCatalog.open(a, io, root));
     }
 
     // 2. data_start + hi > file_size (SafetensorsTensorOutOfBounds)
@@ -742,7 +743,7 @@ test "checkpoint catalog: rejects hi - lo != nbytes, truncated shards, oversized
         try writeRawShard(tmp.dir, "trunc.safetensors", "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}", &@as([8]u8, @splat(0)));
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
-        try testing.expectError(error.SafetensorsTensorOutOfBounds, CheckpointCatalog.open(a, io, root));
+        try expectError(error.SafetensorsTensorOutOfBounds, CheckpointCatalog.open(a, io, root));
     }
 
     // 3. Header length > MAX_HEADER_BYTES (SafetensorsHeaderTooLarge)
@@ -754,7 +755,7 @@ test "checkpoint catalog: rejects hi - lo != nbytes, truncated shards, oversized
         try tmp.dir.writeFile(io, .{ .sub_path = "huge.safetensors", .data = &bad });
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
-        try testing.expectError(error.SafetensorsHeaderTooLarge, CheckpointCatalog.open(a, io, root));
+        try expectError(error.SafetensorsHeaderTooLarge, CheckpointCatalog.open(a, io, root));
     }
 
     // 4. data_offsets overflow past off_t (InvalidSafetensorsHeader, zero panic)
@@ -765,7 +766,7 @@ test "checkpoint catalog: rejects hi - lo != nbytes, truncated shards, oversized
         try writeRawShard(tmp.dir, "ovf.safetensors", hdr, &.{});
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
-        try testing.expectError(error.InvalidSafetensorsHeader, CheckpointCatalog.open(a, io, root));
+        try expectError(error.InvalidSafetensorsHeader, CheckpointCatalog.open(a, io, root));
     }
 }
 
@@ -840,7 +841,7 @@ test "checkpoint catalog: scan_subdirs keeps subdir_shards separate from main te
     const rev_ok = pack_stamp.Revision{ .id = @constCast("2.0"), .unstamped = &.{} };
     try pack_stamp.verifyCatalog(&cat, rev_ok);
     const rev_bad = pack_stamp.Revision{ .id = @constCast("3.0"), .unstamped = &.{} };
-    try testing.expectError(error.PackRevisionMixed, pack_stamp.verifyCatalog(&cat, rev_bad));
+    try expectError(error.PackRevisionMixed, pack_stamp.verifyCatalog(&cat, rev_bad));
     try testing.expectEqual(opens_before, open_count.load(.monotonic));
     try testing.expectEqual(parses_before, shard_parse_count.load(.monotonic));
 }
@@ -942,7 +943,7 @@ test "checkpoint catalog: FailingAllocator OOM unwind and parallel shard parse e
         }
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
-        try testing.expectError(error.SafetensorsTensorOutOfBounds, CheckpointCatalog.open(a, io, root));
+        try expectError(error.SafetensorsTensorOutOfBounds, CheckpointCatalog.open(a, io, root));
     }
 }
 
@@ -986,7 +987,7 @@ test "checkpoint catalog: safetensors parser boundary matrix, 0D/0-len tensors, 
         try tmp.dir.writeFile(io, .{ .sub_path = "bad.safetensors", .data = c.data });
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
-        try testing.expectError(c.err, CheckpointCatalog.open(a, io, root));
+        try expectError(c.err, CheckpointCatalog.open(a, io, root));
     }
     const bad_hdr_cases = [_][]const u8{
         "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,4]}}",
@@ -1000,7 +1001,7 @@ test "checkpoint catalog: safetensors parser boundary matrix, 0D/0-len tensors, 
         try writeRawShard(tmp.dir, "bad.safetensors", hdr, &@as([8]u8, @splat(0)));
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = try tmpDirPath(&tmp, &pbuf);
-        try testing.expectError(error.InvalidSafetensorsHeader, CheckpointCatalog.open(a, io, root));
+        try expectError(error.InvalidSafetensorsHeader, CheckpointCatalog.open(a, io, root));
     }
 
     // 3. Unindexed directory: `a_fixture.safetensors` must not strip `model.safetensors` from shardTensors.
@@ -1037,7 +1038,7 @@ test "checkpoint catalog: safetensors parser boundary matrix, 0D/0-len tensors, 
                 return std.mem.eql(u8, k, "keep");
             }
         }.f;
-        try testing.expectError(error.InvalidShardName, CheckpointCatalog.openSelectedWithOptions(
+        try expectError(error.InvalidShardName, CheckpointCatalog.openSelectedWithOptions(
             a,
             io,
             root,
@@ -1127,8 +1128,8 @@ test "R4M-03: CheckpointCatalog.open rejects traversal, absolute, backslash, and
         "{\"weight_map\":{\"secret\":\"mtp//weights.safetensors\"}}",
     }) |bad_index| {
         try tmp.dir.writeFile(io, .{ .sub_path = "model_sub/model.safetensors.index.json", .data = bad_index });
-        try testing.expectError(error.InvalidShardName, CheckpointCatalog.open(a, io, model_dir));
-        try testing.expectError(error.InvalidShardName, CheckpointCatalog.openWithOptions(a, io, model_dir, .{ .tolerate_bad_index = true }));
+        try expectError(error.InvalidShardName, CheckpointCatalog.open(a, io, model_dir));
+        try expectError(error.InvalidShardName, CheckpointCatalog.openWithOptions(a, io, model_dir, .{ .tolerate_bad_index = true }));
     }
 
     // Clean relative subdir paths remain allowed when !opts.flat_shard_names.

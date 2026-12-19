@@ -10,6 +10,7 @@ const trunk = @import("trunk.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const test_support = @import("test_support.zig");
 const sut = @import("kv_cache.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 const ForwardCtx = model_handle.ForwardCtx;
 const KVCache = sut.KVCache;
@@ -305,7 +306,7 @@ fn ringCheckpointRestore(kv_cfg: KVQuantConfig) !void {
     restored.bound(test_request_end);
     restored.setSwaRing(window);
     try restored.restore(&end);
-    try std.testing.expectError(error.SlidingRingRewindPastWindow, restored.truncate(prompt - 1, s));
+    try expectError(error.SlidingRingRewindPastWindow, restored.truncate(prompt - 1, s));
     // The checkpoint's rows take the ringed layers; the global layer clamps as always.
     try restored.restoreRing(&cp);
     try restored.truncate(prompt - 1, s);
@@ -687,7 +688,7 @@ test "a REFUSED KVCache re-init leaves the live cache intact, not freed" {
     }
     try testing.expectEqual(@as(usize, 3), cache.entries[0].offset);
 
-    try testing.expectError(error.OutOfMemory, cache.reinit(2, kv_quant.KVQuantConfig.affine(4)));
+    try expectError(error.OutOfMemory, cache.reinit(2, kv_quant.KVQuantConfig.affine(4)));
     failing.fail_index = std.math.maxInt(usize);
 
     // Untouched: same scheme, same contents, same entry count...
@@ -1448,7 +1449,7 @@ test "a ring rewinds inside its retained window and declines below it" {
     try c.truncate(abs - 1, s);
     try std.testing.expectEqual(abs - 1, c.absSeqLen(0));
     // A rewind past the retained window has no rows to serve it and says so.
-    try std.testing.expectError(error.SlidingRingRewindPastWindow, c.truncate(window, s));
+    try expectError(error.SlidingRingRewindPastWindow, c.truncate(window, s));
     // A byte-budget trim asks the same question of a snapshot and declines the
     // same way, so an oversized candidate retries shorter instead of restoring
     // a window it cannot reproduce.
@@ -1456,7 +1457,7 @@ test "a ring rewinds inside its retained window and declines below it" {
     defer snap.deinit();
     var kept = try snap.trimmedCopy(c.absSeqLen(0), null, s);
     kept.deinit();
-    try std.testing.expectError(error.SlidingRingRewindPastWindow, snap.trimmedCopy(window, null, s));
+    try expectError(error.SlidingRingRewindPastWindow, snap.trimmedCopy(window, null, s));
     // Zero is a reset, not a rewind.
     try c.truncate(0, s);
     try std.testing.expectEqual(@as(usize, 0), c.absSeqLen(0));
@@ -1523,9 +1524,9 @@ test "a trim below the ring takes the ringed rows from a checkpoint at the trim 
     var end = try live.snapshotRetained(s);
     defer end.deinit();
 
-    try std.testing.expectError(error.SlidingRingRewindPastWindow, end.trimmedCopy(prompt, null, s));
+    try expectError(error.SlidingRingRewindPastWindow, end.trimmedCopy(prompt, null, s));
     // A checkpoint short of the trim point has no rows for it either.
-    try std.testing.expectError(error.SlidingRingRewindPastWindow, end.trimmedCopy(prompt + 1, &cp, s));
+    try expectError(error.SlidingRingRewindPastWindow, end.trimmedCopy(prompt + 1, &cp, s));
     var kept = try end.trimmedCopy(prompt, &cp, s);
     defer kept.deinit();
     try std.testing.expectEqual(prompt, kept.step);
@@ -1593,7 +1594,7 @@ test "a ring restored from a checkpoint below its position still checkpoints a s
     short.setSwaRing(window);
     try short.restore(&entry);
     try short.restoreRing(&cp);
-    try std.testing.expectError(error.SlidingRingRewindPastWindow, short.ringCheckpoint(low + window - 1, s));
+    try expectError(error.SlidingRingRewindPastWindow, short.ringCheckpoint(low + window - 1, s));
 }
 
 test "a ring mark holds the checkpoint at its position, taken as the writes pass it, and changes no view" {
@@ -1779,7 +1780,7 @@ test "KVCache dense update: a faulted op leaves no freed view handle in the entr
             const r = cache.update(0, kv, kv, s, 0);
             const did = mlx.fault.didFire();
             mlx.fault.disarm();
-            try testing.expectError(error.MlxError, r);
+            try expectError(error.MlxError, r);
             try testing.expect(did);
             // The views are built last, K then V: a fault before a view's own build leaves it empty.
             if (k + 1 < n_ops.*) try testing.expect(cache.entries[0].key_view.ctx == null);
@@ -2244,7 +2245,7 @@ test "a KV cache no request has bound cannot grow" {
         defer _ = mlx.mlx_array_free(rows);
         try mlx.check(mlx.mlx_ones(&rows, &[_]c_int{ 1, 2, 8, 256 }, 4, .bfloat16, s));
         try testing.expect(cache.hold() == null);
-        try testing.expectError(error.KvCacheUnbound, cache.update(0, rows, rows, s, 0));
+        try expectError(error.KvCacheUnbound, cache.update(0, rows, rows, s, 0));
         cache.bound(8);
         var v = try cache.update(0, rows, rows, s, 0);
         v.deinit();
@@ -2262,7 +2263,7 @@ test "an append writes in place only into a buffer on MLX's page grid, whichever
     try mlx.check(mlx.mlx_zeros(&made, &[_]c_int{ 1, 1, 1000, 512 }, 4, .bfloat16, s));
     var off = mlx_pages.InPlace.adopt(made, .paged);
     defer off.deinit();
-    try testing.expectError(error.InPlaceBufferOffPageGrid, KVCache.writeAtOffset(s, &off, 0, row));
+    try expectError(error.InPlaceBufferOffPageGrid, KVCache.writeAtOffset(s, &off, 0, row));
     // 1,008 rows are 63 pages.
     var on = try mlx_pages.inPlaceBuffer(&.{ 1, 1, 1008, 512 }, .bfloat16, s);
     defer on.deinit();
@@ -2727,7 +2728,7 @@ test "KVCache: growToReservation and preallocateGlobalLayer recover cleanly afte
     }
     const err_res = cache.growToReservation(s);
     try testing.expect(!mlx.engine.fault.armed());
-    try testing.expectError(error.MlxError, err_res);
+    try expectError(error.MlxError, err_res);
     mlx.dropLatchedErrorUnless(false);
 
     // `keys` grew to 512 while `values` stayed at 256; `inPlaceCapacity` must report the minimum (256), never 512.
@@ -2748,7 +2749,7 @@ test "KVCache: growToReservation and preallocateGlobalLayer recover cleanly afte
     mlx.engine.fault.arm(2);
     const err_pre = cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
     try testing.expect(!mlx.engine.fault.armed());
-    try testing.expectError(error.MlxError, err_pre);
+    try expectError(error.MlxError, err_pre);
     mlx.dropLatchedErrorUnless(false);
 
     try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.keys.array));
@@ -2825,7 +2826,7 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
     mlx.engine.fault.arm(2);
     const err_pre = cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
     try testing.expect(!mlx.engine.fault.armed());
-    try testing.expectError(error.MlxError, err_pre);
+    try expectError(error.MlxError, err_pre);
     mlx.dropLatchedErrorUnless(false);
 
     try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.keys.array));
@@ -2858,7 +2859,7 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
     mlx.engine.fault.arm(2);
     const err_ga = cache.growAhead(1024, s);
     try testing.expect(!mlx.engine.fault.armed());
-    try testing.expectError(error.MlxError, err_ga);
+    try expectError(error.MlxError, err_ga);
     mlx.dropLatchedErrorUnless(false);
     const grown_k = KVCache.bufferCapacity(e.keys.array);
     try testing.expect(grown_k > 1024);
@@ -2876,7 +2877,7 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
     mlx.engine.fault.arm(2);
     const err_sh = cache.shrinkToRows(s);
     try testing.expect(!mlx.engine.fault.armed());
-    try testing.expectError(error.MlxError, err_sh);
+    try expectError(error.MlxError, err_sh);
     mlx.dropLatchedErrorUnless(false);
     try testing.expectEqual(@as(usize, 257), KVCache.bufferCapacity(e.keys.array));
     try testing.expectEqual(grown_k, KVCache.bufferCapacity(e.values.array));
@@ -2911,8 +2912,8 @@ test "KVCache: restore and restoreRing refuse mismatched quantization configs" {
 
     var dense = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
     defer dense.deinit();
-    try testing.expectError(error.KvCacheConfigMismatch, dense.restore(&snap));
-    try testing.expectError(error.KvCacheConfigMismatch, dense.restoreRing(&snap));
+    try expectError(error.KvCacheConfigMismatch, dense.restore(&snap));
+    try expectError(error.KvCacheConfigMismatch, dense.restoreRing(&snap));
     try testing.expect(!dense.entries[0].initialized);
     try testing.expectEqual(@as(usize, 0), dense.step);
 }
@@ -3115,7 +3116,7 @@ test "issue #1053: KVCache.snapshot non-sole buffers refuse arena update and det
             defer _ = mlx.mlx_array_free(v1);
             try mlx.check(mlx.mlx_ones(&k1, &[_]c_int{ 1, 2, 1, 16 }, 4, .bfloat16, s));
             try mlx.check(mlx.mlx_ones(&v1, &[_]c_int{ 1, 2, 1, 16 }, 4, .bfloat16, s));
-            try testing.expectError(error.FixedBlocksHeld, cache.update(0, k1, v1, s, 0));
+            try expectError(error.FixedBlocksHeld, cache.update(0, k1, v1, s, 0));
             _ = core.takeRefusal();
         }
         try core.endWide();

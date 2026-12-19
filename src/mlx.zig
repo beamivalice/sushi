@@ -10,6 +10,7 @@ const metal = @import("metal.zig");
 const wired_pin = @import("wired_pin.zig");
 const io_util = @import("io_util.zig");
 const metal_minify = @import("metal_minify.zig");
+const expectError = @import("test_expect.zig").expectError;
 pub const kernel_keys = @import("mlx_kernel_keys.zig");
 
 /// True when `libmlxc` is linked and MLX C FFI calls are active; false when compiled with
@@ -2670,12 +2671,12 @@ test "the latch turns an mlx-c error into a Zig error instead of exiting, once" 
     latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory. at transforms.cpp:15");
     try t.expect(errorPending());
     latchErrorForTest("[slice_update] Invalid slice sizes.");
-    try t.expectError(error.OutOfMemory, checkError());
+    try expectError(error.OutOfMemory, checkError());
     try t.expect(!errorPending());
     try checkError();
 
     latchErrorForTest("[matmul] Last dimension of first input must match.");
-    try t.expectError(error.MlxFailure, checkError());
+    try expectError(error.MlxFailure, checkError());
     try t.expect(!errorPending());
 }
 
@@ -2688,7 +2689,7 @@ test "the injected MLX error costs ONE checkError and the engine keeps working a
     try checkError();
 
     latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory. at transforms.cpp:15");
-    try t.expectError(error.OutOfMemory, checkError());
+    try expectError(error.OutOfMemory, checkError());
 
     try t.expect(!errorPending());
     try checkError();
@@ -2718,12 +2719,12 @@ test "peekErrorName names the class WITHOUT consuming the latch" {
     try t.expectEqualStrings("OutOfMemory", peekErrorName().?);
     try t.expectEqualStrings("OutOfMemory", peekErrorName().?);
     try t.expect(errorPending());
-    try t.expectError(error.OutOfMemory, checkErrorDecode());
+    try expectError(error.OutOfMemory, checkErrorDecode());
     try t.expect(peekErrorName() == null);
 
     latchErrorForTest("[matmul] Last dimension of first input must match.");
     try t.expectEqualStrings("MlxFailure", peekErrorName().?);
-    try t.expectError(error.MlxFailure, checkErrorDecode());
+    try expectError(error.MlxFailure, checkErrorDecode());
     try t.expect(peekErrorName() == null);
 }
 
@@ -2735,7 +2736,7 @@ test "a DECODE-time MLX failure is attributed to the decoding request, not the n
     try checkError();
     try checkErrorDecode();
     latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory. at transforms.cpp:15");
-    try t.expectError(error.OutOfMemory, checkErrorDecode());
+    try expectError(error.OutOfMemory, checkErrorDecode());
     try t.expect(!errorPending());
     try checkError();
 
@@ -2761,7 +2762,7 @@ test "a failure caught as MlxError settles the latch, so the next request's firs
     const bad = [_]c_int{ 3, 3 };
     var out = mlx_array_new();
     defer _ = mlx_array_free(out);
-    try t.expectError(error.MlxError, check(mlx_reshape(&out, a, &bad, 2, s)));
+    try expectError(error.MlxError, check(mlx_reshape(&out, a, &bad, 2, s)));
     try t.expect(errorPending());
 
     try t.expectEqualStrings("MlxError", settledErrorName(error.MlxError));
@@ -2849,12 +2850,12 @@ test "a transient-cap refusal is its own failure, at every checkpoint, and is co
 
     latchErrorForTest(refusal);
     try t.expectEqualStrings("TransientCapExceeded", peekErrorName().?);
-    try t.expectError(error.TransientCapExceeded, checkError());
+    try expectError(error.TransientCapExceeded, checkError());
     try t.expect(!errorPending());
     try checkError();
 
     latchErrorForTest(refusal);
-    try t.expectError(error.TransientCapExceeded, checkErrorDecode());
+    try expectError(error.TransientCapExceeded, checkErrorDecode());
     try t.expect(!errorPending());
 
     latchErrorForTest(refusal);
@@ -2979,7 +2980,7 @@ test "the transient cap trims the pool first, then refuses with the tagged error
     _ = mlx_clear_cache();
     const over = try capTestOnes(2, s);
     _ = setTransientLimit(capTestTransient() + cap_test_mib);
-    try t.expectError(error.MlxError, check(mlx_array_eval(over)));
+    try expectError(error.MlxError, check(mlx_array_eval(over)));
     try t.expect(errorPending());
     try t.expectEqualStrings("TransientCapExceeded", settledErrorName(error.MlxError));
     try t.expect(!errorPending());
@@ -3028,7 +3029,7 @@ test "an op after a refused allocation is correct once the stream is drained and
     defer _ = mlx_array_free(big);
     _ = mlx_clear_cache();
     _ = setTransientLimit(capTestTransient() + cap_test_mib);
-    try t.expectError(error.MlxError, check(mlx_array_eval(big)));
+    try expectError(error.MlxError, check(mlx_array_eval(big)));
     _ = mlx_synchronize(s);
     try t.expectEqualStrings("TransientCapExceeded", settledErrorName(error.MlxError));
     _ = setTransientLimit(0);
@@ -3055,7 +3056,7 @@ test "requireGpu skips a test when MLX has no GPU backend" {
     const saved = no_gpu_backend_cache;
     defer no_gpu_backend_cache = saved;
     no_gpu_backend_cache = true;
-    try std.testing.expectError(error.SkipZigTest, requireGpu());
+    try expectError(error.SkipZigTest, requireGpu());
     no_gpu_backend_cache = false;
     try requireGpu();
 }

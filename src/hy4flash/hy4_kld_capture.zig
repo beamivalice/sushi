@@ -12,6 +12,7 @@ const model_load_streaming = @import("../model_load/streaming.zig");
 const model_settings = @import("../model_settings.zig");
 const streaming_budget = @import("../billing/budget.zig");
 const bills_machine = @import("../billing/machine.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// The launch options Hy4 cannot honor, refused by name before the load: a flag that would silently do nothing, or
 /// a latent width the model does not serve.
@@ -144,16 +145,16 @@ test "kld: hy_v4_flash takes its two latent widths and refuses by name what it c
     const config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     try refuse(&config, .{});
     try refuse(&config, .{ .kv_quant_config = kv_quant.KVQuantConfig.affine(8) });
-    for ([_]u8{ 4, 6 }) |bits| try testing.expectError(error.Hy4KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = kv_quant.KVQuantConfig.affine(bits) }));
+    for ([_]u8{ 4, 6 }) |bits| try expectError(error.Hy4KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = kv_quant.KVQuantConfig.affine(bits) }));
     var wide = kv_quant.KVQuantConfig.affine(8);
     wide.group_size = 128;
-    try testing.expectError(error.Hy4KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = wide }));
-    try testing.expectError(error.Hy4HasNoQwenGdnState, refuse(&config, .{ .qwen_gdn_f32 = false }));
-    try testing.expectError(error.Hy4HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
-    try testing.expectError(error.Hy4ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
-    try testing.expectError(error.Hy4ExpertPickToleranceUnsupported, refuse(&config, .{ .command = .compare, .pick_tolerance = 0.2 }));
+    try expectError(error.Hy4KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = wide }));
+    try expectError(error.Hy4HasNoQwenGdnState, refuse(&config, .{ .qwen_gdn_f32 = false }));
+    try expectError(error.Hy4HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
+    try expectError(error.Hy4ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
+    try expectError(error.Hy4ExpertPickToleranceUnsupported, refuse(&config, .{ .command = .compare, .pick_tolerance = 0.2 }));
     try refuse(&config, .{ .command = .compare, .cache_bias = .{ .raw = 0.5 } });
-    try testing.expectError(error.Hy4DropExpertUnsupported, refuse(&config, .{ .command = .compare, .drop_expert = 8 }));
+    try expectError(error.Hy4DropExpertUnsupported, refuse(&config, .{ .command = .compare, .drop_expert = 8 }));
 }
 
 test "kld: a hy_v4_flash run refuses TF32 products by name" {
@@ -170,7 +171,7 @@ test "kld: a hy_v4_flash run refuses TF32 products by name" {
     };
     _ = setenv("MLX_ENABLE_TF32", "1", 1);
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
-    try testing.expectError(error.Hy4KldNeedsTf32Off, beforeLoad(&config, .{}));
+    try expectError(error.Hy4KldNeedsTf32Off, beforeLoad(&config, .{}));
 }
 
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -198,7 +199,7 @@ test "kld: a hy_v4_flash run turns TF32 off after an early read, unless MLX has 
         matmul.cacheTf32ForTest(true);
         matmul.mlx_tf32_for_test = mlx_read_on;
         if (mlx_read_on) {
-            try testing.expectError(error.Hy4KldTf32AlreadyRead, beforeLoad(&config, .{}));
+            try expectError(error.Hy4KldTf32AlreadyRead, beforeLoad(&config, .{}));
         } else {
             try beforeLoad(&config, .{});
             try testing.expect(!(try matmul.gpu()).tf32);
@@ -218,28 +219,28 @@ test "kld: a hy_v4_flash layer-major capture takes one row a window of lossless 
     try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "deepseek_v41" }, ok));
     var bad = ok;
     bad.tokens = 4;
-    try testing.expectError(error.Hy4LayerMajorNeedsOneRow, accepts(&cfg, bad));
+    try expectError(error.Hy4LayerMajorNeedsOneRow, accepts(&cfg, bad));
     bad = ok;
     bad.kv_quant_config = kv_quant.KVQuantConfig.affine(8);
-    try testing.expectError(error.Hy4LayerMajorNeedsBf16Latent, accepts(&cfg, bad));
+    try expectError(error.Hy4LayerMajorNeedsBf16Latent, accepts(&cfg, bad));
     bad = ok;
     bad.no_template = false;
-    try testing.expectError(error.Hy4CaptureNeedsLosslessStreaming, accepts(&cfg, bad));
+    try expectError(error.Hy4CaptureNeedsLosslessStreaming, accepts(&cfg, bad));
     // A wired margin is refused where one is given and is not zero; an omitted flag gives none.
     var margin = ok;
     margin.wired_margin_bytes = 0;
     try testing.expect(try accepts(&cfg, margin));
     margin.wired_margin_bytes = 1 << 30;
-    try testing.expectError(error.Hy4CaptureNeedsLosslessStreaming, accepts(&cfg, margin));
+    try expectError(error.Hy4CaptureNeedsLosslessStreaming, accepts(&cfg, margin));
     bad = ok;
     bad.imatrix_windows = 8;
-    try testing.expectError(error.Hy4ImatrixWindowsUnsupported, accepts(&cfg, bad));
+    try expectError(error.Hy4ImatrixWindowsUnsupported, accepts(&cfg, bad));
     bad = ok;
     bad.hidden_out = "/x";
-    try testing.expectError(error.Hy4HiddenCaptureUnsupported, accepts(&cfg, bad));
+    try expectError(error.Hy4HiddenCaptureUnsupported, accepts(&cfg, bad));
     bad = ok;
     bad.imatrix_out = "/x.safetensors";
-    try testing.expectError(error.Hy4ImatrixCaptureUnsupported, accepts(&cfg, bad));
+    try expectError(error.Hy4ImatrixCaptureUnsupported, accepts(&cfg, bad));
 }
 
 test "kld: the hy_v4_flash capture floor is the least budget the streamed load's plan accepts, a whole layer's union beside two slots a layer (HY4_BF16_TINY)" {
@@ -253,7 +254,7 @@ test "kld: the hy_v4_flash capture floor is the least budget the streamed load's
     const plan = try model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor, false);
     try testing.expectEqual(@as(u64, cfg.num_experts) * plan.resolved.ledger.?.cache_bytes / (2 * cfg.expertLayerCount()), plan.resolved.ledger.?.workspace_bytes);
     try testing.expectEqual(@as(u16, 2), plan.cache.slots_per_layer);
-    try testing.expectError(error.SsdBudgetBelowResident, model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
+    try expectError(error.SsdBudgetBelowResident, model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
 }
 
 /// The tiny's oracle, read directly from `oracle.safetensors` on the host: its 48 ids and every position's logits [48, vocab].

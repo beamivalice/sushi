@@ -1,6 +1,7 @@
 //! Row payloads shared by the DeepSeek TP forward and forward_rows messages.
 const std = @import("std");
 const abl = @import("../ablation.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const header_words = 6;
 
@@ -35,7 +36,7 @@ test "forward_rows adapter preserves adjacent plain and ablated segment boundari
     const next = try decode(buf[header_words + row.ids.len ..]);
     try t.expectEqual(abl.TpStep{}, next.step);
     try t.expectEqualSlices(u32, &.{42}, next.ids);
-    try t.expectError(error.Dsv41InvalidTpPayload, decode(buf[0 .. a - 1]));
+    try expectError(error.Dsv41InvalidTpPayload, decode(buf[0 .. a - 1]));
 }
 
 /// Each follower needs only the image rows this chunk splices. An exhausted one-row view keeps
@@ -62,7 +63,7 @@ test "TP media slices the current soft-token rows and preserves exhausted chunks
         try t.expectEqual(done.rows, done.offset);
         try t.expectEqualSlices(u8, "AAAA", done.bytes);
     }
-    try t.expectError(error.Dsv41InvalidTpPayload, mediaSpan(wire[0..11], 6, 2, 2, 0, 1));
-    try t.expectError(error.Dsv41InvalidTpPayload, mediaSpan(wire, 5, 2, 2, 0, 1));
-    try t.expectError(error.Dsv41VisionRowsShort, mediaSpan(wire, 6, 2, 2, 2, 2));
+    try expectError(error.Dsv41InvalidTpPayload, mediaSpan(wire[0..11], 6, 2, 2, 0, 1));
+    try expectError(error.Dsv41InvalidTpPayload, mediaSpan(wire, 5, 2, 2, 0, 1));
+    try expectError(error.Dsv41VisionRowsShort, mediaSpan(wire, 6, 2, 2, 2, 2));
 }

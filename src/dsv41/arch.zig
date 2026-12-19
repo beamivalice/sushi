@@ -16,6 +16,7 @@ const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
 const traits = @import("../arch/traits.zig");
 const tp = @import("../tp.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -503,7 +504,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const stq = config.expert_layout == .exl3_k4;
-    return .{ .drop_expert = true, .prefetch = true, .cache_bias = stq, .tile_major = stq, .stq_experts = if (config.dsv41) |c| c.expert_dec != null else false };
+    return .{ .drop_expert = true, .prefetch = true, .cache_bias = stq, .cache_bias_auto = stq, .tile_major = stq, .stq_experts = if (config.dsv41) |c| c.expert_dec != null else false };
 }
 
 pub const memory_bill = struct {
@@ -878,6 +879,6 @@ test "dsv41 arch: reconfigSeats enforces joined plan and PassFixed slot_cap boun
     // makePassFixed OOM leaves m.pass_fixed == null (no dangling pointer / UAF).
     m.gpa = t.failing_allocator;
     defer m.gpa = t.allocator;
-    try t.expectError(error.OutOfMemory, m.makePassFixed(64));
+    try expectError(error.OutOfMemory, m.makePassFixed(64));
     try t.expect(m.pass_fixed == null);
 }

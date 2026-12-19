@@ -26,6 +26,7 @@ const dsv41_offload = @import("dsv41_offload.zig");
 const store = @import("dsv41_store.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const live_points = @import("../live_points.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Bridge = prefix_controller.EngineBridge(.{
     .pc = pc,
@@ -779,7 +780,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.effectiveExpertCacheBias(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -2015,7 +2016,7 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
     defer cp_loop.deinit(testing.allocator);
     try testing.expectEqual(2 * store.slotCountWithExtra(&c, false, 2), cp_loop.layers.len);
     // Non-loop checkpoint must not restore into a looped state.
-    try testing.expectError(error.Dsv41CheckpointMismatch, restore(&mdl, &cp0, &ids));
+    try expectError(error.Dsv41CheckpointMismatch, restore(&mdl, &cp0, &ids));
 
     // Overwrite all rings and reset position, then restore from cp_loop.
     try writeF32(&mdl.dec_state.?.layers[0].win, 0.0, s);
@@ -2066,7 +2067,7 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
     defer testing.allocator.free(bad_layers);
     bad_layers[2 * (2 * c.layers)].conv_state = bad_ring;
     const bad_cp: transformer.SSMCheckpoint = .{ .pos = 1, .layers = bad_layers };
-    try testing.expectError(error.Dsv41CheckpointMismatch, restore(&mdl2, &bad_cp, &ids));
+    try expectError(error.Dsv41CheckpointMismatch, restore(&mdl2, &bad_cp, &ids));
     try testing.expectEqual(@as(usize, 3), mdl2.dec_state.?.n);
     try testing.expectEqual(@as(f32, 110.0), (try readF32(&mdl2.dec_state.?.extra_rings[0].win, s))[0]);
 
@@ -2077,7 +2078,7 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
     const short_slots = try testing.allocator.alloc(store.Slot, 2 * c.layers);
     @memset(short_slots, store.nil_slot);
     try live.points.append(testing.allocator, .{ .pos = 1, .slots = short_slots });
-    try testing.expectError(error.Dsv41CheckpointMismatch, live.rollback(testing.allocator, &mdl2, 0, &ids));
+    try expectError(error.Dsv41CheckpointMismatch, live.rollback(testing.allocator, &mdl2, 0, &ids));
     try testing.expectEqual(@as(usize, 3), mdl2.dec_state.?.n);
 }
 

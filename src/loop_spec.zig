@@ -2,6 +2,7 @@
 //! and LoopCD-Hidden reference helpers. Pure MLX-free leaf module with zero global mutable state.
 const std = @import("std");
 const flag_value = @import("flag_value.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Maximum recurrent pass count supported by any looped-decoder export.
 pub const max_depth: u32 = 8;
@@ -1696,7 +1697,7 @@ test "loop spec: hasBakedAdapter and resolveDir detect both loop.json and loop_a
     // Empty model dir: no baked adapter.
     try testing.expect(!hasBakedAdapter(io, root));
     try testing.expect((try resolveDir(a, io, root, null)) == null);
-    try testing.expectError(error.LoopManifestMissing, resolveDir(a, io, root, root));
+    try expectError(error.LoopManifestMissing, resolveDir(a, io, root, root));
 
     // Baked `<model-dir>/loop/loop.json` is detected.
     try tmp.dir.createDirPath(io, "loop");
@@ -1873,22 +1874,22 @@ test "loop spec: verifyStagedDir validates qwen4 SHA-256 and geometry, rejects c
     defer a.free(corrupt);
     corrupt[corrupt.len - 1] ^= 0xFF;
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = corrupt });
-    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
+    try expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
 
     // Truncated safetensors fails InvalidSafetensors.
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = "tiny" });
-    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, entry));
+    try expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, entry));
 
     // Geometry mismatch (wrong hidden_size) fails GeometryMismatch.
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = st_bytes });
     const bad_geom = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2560}}", .{&sha});
     defer a.free(bad_geom);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = bad_geom });
-    try testing.expectError(error.GeometryMismatch, verifyStagedDir(a, io, staged, entry));
+    try expectError(error.GeometryMismatch, verifyStagedDir(a, io, staged, entry));
 
     // Cleanup removes staged dir without touching loop/.
     removeStagedDir(io, root);
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
     try testing.expect(!hasBakedAdapter(io, root));
 
     // Re-stage valid bundle and atomically swap into place: hasBakedAdapter flips false -> true!
@@ -1898,7 +1899,7 @@ test "loop spec: verifyStagedDir validates qwen4 SHA-256 and geometry, rejects c
     try verifyStagedDir(a, io, staged, entry);
     try installStagedDir(io, root, false);
     try testing.expect(hasBakedAdapter(io, root));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
 }
 
 test "loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/coda adapter_sha256" {
@@ -1946,26 +1947,26 @@ test "loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/co
     const skew_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
     defer a.free(skew_json);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = skew_json });
-    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
+    try expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
 
     // Malformed adapter_sha256 in loop.json fails InvalidManifest.
     const bad_hex_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"not-hex\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
     defer a.free(bad_hex_json);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = bad_hex_json });
-    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+    try expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
 
     // Empty `"adapters": {}` must NOT silently skip downloaded core/coda LoRA files.
     const empty_adapters_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{}}}}", .{&entry_sha});
     defer a.free(empty_adapters_json);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = empty_adapters_json });
-    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+    try expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
 
     // Oversized loop.json (> max_verify_json_bytes) maps StreamTooLong -> InvalidManifest (not MissingFile).
     const huge = try a.alloc(u8, max_verify_json_bytes + 16);
     defer a.free(huge);
     @memset(huge, ' ');
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = huge });
-    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+    try expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
 
     // Restore valid loop.json; corrupting coda/adapter.safetensors must fail ChecksumMismatch!
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = loop_json });
@@ -1973,7 +1974,7 @@ test "loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/co
     defer a.free(bad_coda);
     bad_coda[bad_coda.len - 1] ^= 0x55;
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = bad_coda });
-    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
+    try expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
 
     // Restoring coda and installing makes hasBakedAdapter flip to true.
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = coda_st });
@@ -2058,7 +2059,7 @@ test "loop spec: fingerprint and version extraction detect older manual /loop in
     defer a.free(new_m);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = new_m });
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = old_st }); // wrong bytes!
-    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged_dir, qwen_entry));
+    try expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged_dir, qwen_entry));
     removeStagedDir(io, root);
     // Old /loop is still intact with old_sha and v0.9-beta!
     const still_old = readInstalledInfo(a, io, root, qwen_entry).?;
@@ -2073,8 +2074,8 @@ test "loop spec: fingerprint and version extraction detect older manual /loop in
     try writeLoopMeta(a, io, staged_dir, qwen_entry.repo, "cafebabe9999", &new_sha, "v2.0-t3", 1_700_000_500);
     try installStagedDir(io, root, true);
     try testing.expect(hasBakedAdapter(io, root));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, prev_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, prev_subdir, .{}));
     const after_swap = readInstalledInfo(a, io, root, qwen_entry).?;
     try testing.expectEqualSlices(u8, &new_sha, &after_swap.fingerprint);
     try testing.expectEqualStrings("v2.0-t3", after_swap.version());
@@ -2115,22 +2116,22 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/notes.txt", .data = "mine" });
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
-    try testing.expectError(error.DirNotEmpty, installStagedDir(io, root, false));
+    try expectError(error.DirNotEmpty, installStagedDir(io, root, false));
     _ = try tmp.dir.statFile(io, baked_subdir ++ "/notes.txt", .{});
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
     try tmp.dir.deleteFile(io, baked_subdir ++ "/notes.txt");
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
     try installStagedDir(io, root, false);
     try testing.expect(hasBakedAdapter(io, root));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, baked_subdir ++ "/.DS_Store", .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, prev_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, baked_subdir ++ "/.DS_Store", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, prev_subdir, .{}));
     // A fresh install over an installed adapter keeps it and drops the staged copy.
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" ++ "\"}" });
     try installStagedDir(io, root, false);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
 
     // (c) A stray `loop.json` beside the single-bundle manifest does not shadow it for a single-bundle catalog entry.
     try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = "{}" });
@@ -2261,7 +2262,7 @@ test "loop spec: optional CatalogFile is skipped when absent, validated when pre
 
     // Body-truncated optional safetensors (valid header length, tensor data_offsets[1] past EOF) is refused.
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = ten_ok[0 .. 8 + ten_hdr.len + 2] });
-    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+    try expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
 
     // Corrupt JSON header (valid 8-byte header length framing) is refused.
     const bad_json = "{not-json";
@@ -2269,7 +2270,7 @@ test "loop spec: optional CatalogFile is skipped when absent, validated when pre
     std.mem.writeInt(u64, bad_json_buf[0..8], bad_json.len, .little);
     @memcpy(bad_json_buf[8..], bad_json);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &bad_json_buf });
-    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+    try expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
 
     // Inverted data_offsets is refused.
     const inv_hdr = "{\"w\":{\"dtype\":\"U16\",\"shape\":[2],\"data_offsets\":[4,2]}}";
@@ -2277,11 +2278,11 @@ test "loop spec: optional CatalogFile is skipped when absent, validated when pre
     std.mem.writeInt(u64, inv_buf[0..8], inv_hdr.len, .little);
     @memcpy(inv_buf[8 .. 8 + inv_hdr.len], inv_hdr);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &inv_buf });
-    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+    try expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
 
     // Truncated header-length optional safetensors file is refused before atomic install.
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = "tiny" });
-    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+    try expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
 }
 
 test "loop_spec: parseSweepArm and loadSweepSpecs parse valid arms and refuse invalid or duplicate specs" {
@@ -2348,12 +2349,12 @@ test "loop_spec: parseSweepArm and loadSweepSpecs parse valid arms and refuse in
     }
 
     // Refusals: empty, duplicate label, d=1 with omega>0, d=2 with exit<1, traversal label, missing file.
-    try testing.expectError(error.EmptySweep, loadSweepSpecs(a, io, &.{"# only comment"}));
-    try testing.expectError(error.DuplicateSweepLabel, loadSweepSpecs(a, io, &.{"stock,stock"}));
-    try testing.expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"bad:d=1:w=0.1"}));
-    try testing.expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"bad:d=2:exit=0.98"}));
-    try testing.expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"../evil:d=2"}));
-    try testing.expectError(error.SweepFileUnreadable, loadSweepSpecs(a, io, &.{"@/nonexistent/sweep.txt"}));
+    try expectError(error.EmptySweep, loadSweepSpecs(a, io, &.{"# only comment"}));
+    try expectError(error.DuplicateSweepLabel, loadSweepSpecs(a, io, &.{"stock,stock"}));
+    try expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"bad:d=1:w=0.1"}));
+    try expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"bad:d=2:exit=0.98"}));
+    try expectError(error.BadSweepArm, loadSweepSpecs(a, io, &.{"../evil:d=2"}));
+    try expectError(error.SweepFileUnreadable, loadSweepSpecs(a, io, &.{"@/nonexistent/sweep.txt"}));
 }
 
 test "loop_spec: an explicit ref gets its own auto-label instead of colliding with the default" {

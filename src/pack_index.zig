@@ -6,6 +6,7 @@ const model = @import("model.zig");
 const arch_config = @import("arch/config.zig");
 const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
+const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 const Allocator = std.mem.Allocator;
@@ -405,7 +406,7 @@ test "EXL3 shard stamp rejects invalid and nonfinite rates" {
     config.expert_quant_rates = null;
     for ([_][]const u8{ "0", "0.5", "2.0625", "4.5", "nan", "inf", "-inf" }) |k| {
         try source.stamps.put("expert.safetensors", .{ .k = k });
-        try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+        try expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
     }
     for ([_][]const u8{ "1", "1.5", "2", "2.125", "2.5", "3", "4" }) |k| {
         try source.stamps.put("expert.safetensors", .{ .k = k });
@@ -430,7 +431,7 @@ test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
     try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "18" });
     try validateShardStamps(&source, &config);
     try source.stamps.put("expert.safetensors", .{ .k = "2.625", .codebook = "pair1", .window = "18" });
-    try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+    try expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
 
     config.expert_quant_window = .w16_18;
     config.expert_quant_rates = pair_rates;
@@ -441,9 +442,9 @@ test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
     try source.stamps.put("expert.safetensors", .{ .k = "4", .codebook = "pair1", .window = "16+18" });
     try validateShardStamps(&source, &config);
     try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "16+18" });
-    try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+    try expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
     try source.stamps.put("expert.safetensors", .{ .k = "1.25", .codebook = "pair1", .window = "16" });
-    try std.testing.expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+    try expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
 }
 
 test "pack_index preadExact rejects off_t overflows and maps short reads" {
@@ -465,10 +466,10 @@ test "pack_index preadExact rejects off_t overflows and maps short reads" {
 
     var dst: [16]u8 = undefined;
     const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
-    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, std.math.maxInt(u64) - 4));
-    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, max_off));
-    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, max_off - 4));
-    try t.expectError(error.SafetensorsUnexpectedEof, preadExact(fd, &dst, 0));
+    try expectError(error.PackSourceRead, preadExact(fd, &dst, std.math.maxInt(u64) - 4));
+    try expectError(error.PackSourceRead, preadExact(fd, &dst, max_off));
+    try expectError(error.PackSourceRead, preadExact(fd, &dst, max_off - 4));
+    try expectError(error.SafetensorsUnexpectedEof, preadExact(fd, &dst, 0));
 }
 
 /// Refuses a pack whose routed trellis tensors disagree with the config's tile order: mixed orders, a grid off its

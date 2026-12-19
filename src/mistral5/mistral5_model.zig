@@ -11,6 +11,8 @@ const media = @import("mistral5_media.zig");
 const vision_mod = @import("mistral5_vision.zig");
 const load_mod = @import("mistral5_load.zig");
 const stream_mod = @import("mistral5_stream.zig");
+const offload = @import("mistral5_offload.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
 const Mode = enum { last, all, hidden, greedy };
@@ -88,9 +90,31 @@ pub const Request = struct {
     verify: ?Verify = null,
     mtp_enabled: bool = false,
     limit: usize = 0,
+    offload_rt: ?*offload.Runtime = null,
+    offload_slot: ?u8 = null,
+    last_kvp_restored_entry: u64 = 0,
 
     pub fn init(_: Allocator, _: usize) !Request {
         return .{};
+    }
+
+    pub fn isOffloaded(self: *const Request) bool {
+        return self.offload_rt != null;
+    }
+
+    pub fn attachOffload(self: *Request, rt: *offload.Runtime) !u8 {
+        self.offload_rt = rt;
+        if (self.offload_slot) |slot| return slot;
+        const slot = try rt.allocSlot();
+        self.offload_slot = slot;
+        return slot;
+    }
+
+    pub fn detachOffload(self: *Request) void {
+        if (self.offload_slot) |slot| {
+            if (self.offload_rt) |rt| rt.freeSlot(slot);
+            self.offload_slot = null;
+        }
     }
 
     pub fn position(self: *const Request) usize {
@@ -112,19 +136,23 @@ pub const Request = struct {
 
     pub fn reserve(self: *Request, need: usize) !void {
         if (need > self.limit) return error.Mistral5ContextExceeded;
-        if (need <= self.cache.capacity) return;
+        if (self.offload_rt) |rt| {
+            if (self.offload_slot == null) _ = try self.attachOffload(rt);
+        }
+        const want_offload = self.offload_rt != null;
+        if (need <= self.cache.capacity and self.cache.offload_kv == want_offload) return;
         // Only the initial forward may grow an open round, before any trace runs.
         if (self.verify) |*v| {
             if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
         }
-        var next = try state.Cache.init(self.spec, need, self.mtp_enabled);
+        var next = try state.Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
         errdefer next.deinit();
         if (self.cache.pos != 0) {
             for (self.cache.dsaSlice(), next.dsaSlice(), 0..) |src, dst, i| {
-                if (src.kv.ctx == null) continue;
+                if (src.index.ctx == null) continue;
                 const committed = self.cache.pos - @as(usize, @intFromBool(i == self.spec.dsa_count));
                 if (committed == 0) continue;
-                try copyRows(dst.kv, src.kv, committed);
+                if (src.kv.ctx != null and dst.kv.ctx != null) try copyRows(dst.kv, src.kv, committed);
                 try copyRows(dst.index, src.index, committed);
             }
             for (next.gdpSlice(), self.cache.gdpSlice()) |*dst, *src| std.mem.swap(@TypeOf(dst.*), dst, src);
@@ -149,10 +177,15 @@ pub const Request = struct {
         api.free(self.hidden);
         self.hidden = api.none;
         self.cache.reset();
+        self.last_kvp_restored_entry = 0;
+        // Release the offload slot immediately on `releaseState -> request.reset()` so the next
+        // queued request can acquire it before HTTP response teardown calls `Slot.deinit()`.
+        self.detachOffload();
     }
 
     pub fn deinit(self: *Request) void {
         self.reset();
+        self.detachOffload();
         self.cache.deinit();
     }
 
@@ -175,16 +208,115 @@ pub const Request = struct {
 
     pub fn abortVerify(self: *Request) void {
         const v = if (self.verify) |*p| p else return;
+        const mark_pos = v.mark_pos;
         for (self.cache.gdp[0..v.gdp_count], 0..) |*layer, i| {
             layer.cold = v.gdp_cold[i];
         }
-        self.cache.pos = v.mark_pos;
+        self.cache.pos = mark_pos;
         api.free(self.hidden);
         self.hidden = v.hidden;
         v.hidden = api.none;
         self.dropVerify();
+        if (self.offload_rt) |rt| {
+            if (self.offload_slot) |slot| rt.truncateSlot(slot, mark_pos, mark_pos -| 1) catch {};
+        }
     }
 };
+
+fn warmIndexScore(n_heads: u32) !void {
+    if (n_heads == 0 or n_heads > 64) return;
+    const mlp = @import("mistral5_mlp.zig");
+    const idx = @import("mistral5_index.zig");
+    const h: c_int = @intCast(n_heads);
+    const start = try api.zeros(&.{1}, .int32);
+    defer api.free(start);
+    const keys = try api.zeros(&.{ 8, 132 }, .uint8);
+    defer api.free(keys);
+    const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n_heads * 128)));
+    const wbits: c_int = @bitCast(wscale);
+    inline for (.{ .{ 1, idx.specs[2], 32, 8 }, .{ 8, idx.specs[3], 128, 32 } }) |row| {
+        const t: c_int = row[0];
+        const spec = row[1];
+        const group: c_int = row[2];
+        const ktile: c_int = row[3];
+        const fq = try api.zeros(&.{ t * h, 132 }, .uint8);
+        defer api.free(fq);
+        const weights = try api.zeros(&.{ t, h }, .bfloat16);
+        defer api.free(weights);
+        var cfg: api.KernelConfig = .{
+            .grid = .{ @divTrunc(idx.topk + ktile - 1, ktile) * group, 1, 1 },
+            .group = .{ group, 1, 1 },
+        };
+        try cfg.addOutput(&.{ t, idx.topk }, .float32);
+        try cfg.addTemplate("N_HEADS", .{ .int = h });
+        try cfg.addTemplate("WSCALE", .{ .int = wbits });
+        const scores = try api.launch1(try mlp.kernel(spec), &.{ fq, keys, weights, start }, &cfg);
+        defer api.free(scores);
+        try api.evalAll(&.{scores});
+    }
+}
+
+fn fast8HeadWarmWidth(vocab: usize) c_int {
+    // Match gemvW8A16's NR=4 threshold (N % 4 == 0 and N * groups >= 2560) for Flash/Nano heads.
+    return if (vocab >= 2560 and vocab % 4 == 0) 2560 else 1032;
+}
+
+fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool, fast8_head: bool) !void {
+    const scope = api.enter(s);
+    defer scope.end();
+
+    if (fast6_head) {
+        const mlp = @import("mistral5_mlp.zig");
+        const fast6 = @import("../fast6_dense.zig");
+        // Dummy FAST6-G1 weight with N > 1024 so gemvG1W6A16 takes sushi_fast6_g1_gemv_w6a16
+        // (not the N <= 1024 split-K variant) for every verify/decode row width 1..rows_max.
+        const k_words: c_int = 26; // fast6_g1_tables.wordsForK(128)
+        const dw = try api.zeros(&.{ 1032, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
+        defer api.free(dsc);
+        var t: c_int = 1;
+        while (t <= mlp.rows_max) : (t += 1) {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+            defer api.free(x);
+            const y = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+    }
+
+    if (fast8_head) {
+        const fast8 = @import("../fast8_dense.zig");
+        // Dummy FAST8 weight (G=128, N=2560) so gemvW8A16 takes the NR=4 path for t=1 and
+        // NR=1 BM_V=2..4 for t=2..4 (which also covers t=5..8 via grid_y=2), matching Flash's
+        // 262144-vocab FAST8 lossless head on non-NAX GPUs.
+        const n = fast8HeadWarmWidth(c.vocab_size);
+        const dw = try api.zeros(&.{ n, 128 }, .int8);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, n }, .float16);
+        defer api.free(dsc);
+        var t: c_int = 1;
+        while (t <= 4) : (t += 1) {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+            defer api.free(x);
+            const y = try fast8.linearF32Out(s, x, dw, dsc);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+    }
+
+    var trunk_heads: u32 = 0;
+    for (c.layerSlice()) |l| {
+        if (l.has_indexer) {
+            trunk_heads = c.dsa.n_heads;
+            break;
+        }
+    }
+    if (trunk_heads != 0) try warmIndexScore(trunk_heads);
+    if (c.mtp) |m| {
+        if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_heads) try warmIndexScore(m.dsa.n_heads);
+    }
+}
 
 pub fn rows(x: Arr, start: usize, end: usize) !Arr {
     if (start == 0 and end == api.getShape(x)[0]) return api.retain(x);
@@ -214,11 +346,21 @@ pub const Model = struct {
     storage: trunk.Weights,
     weights: schema.ModelWeights,
     stream: ?*stream_mod.StreamEngine = null,
+    kv_offload: ?*offload.Runtime = null,
     s: api.Stream,
     mtp_enabled: bool,
     plain_keep_hidden: bool = true,
     own: Request,
     greedy_head: bool = true,
+    last_captured_slot: ?u8 = null,
+    last_captured_pos: usize = 0,
+    last_restoring_req: ?*Request = null,
+    last_kvp_restored_entry: u64 = 0,
+
+    fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+        var override_buf: [std.fs.max_path_bytes]u8 = undefined;
+        return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+    }
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         var c = cfg.mistral5 orelse return error.Mistral5ConfigMissing;
@@ -243,9 +385,45 @@ pub const Model = struct {
         const expert_stream: ?*stream_mod.StreamEngine = if (streaming) blk: {
             const dir = cfg.expert_source_dir orelse return error.MissingExpertSourceDir;
             const slots = if (cfg.expert_cache_slots > 0) cfg.expert_cache_slots else 2;
-            break :blk try stream_mod.StreamEngine.init(a, std.Io.Threaded.global_single_threaded.io(), dir, &c, slots);
+            break :blk try stream_mod.StreamEngine.init(a, std.Io.Threaded.global_single_threaded.io(), dir, &c, slots, cfg.expert_cache_bytes);
         } else null;
         errdefer if (expert_stream) |es| es.deinit();
+        const kv_off: ?*offload.Runtime = if (cfg.kv_offload_active) blk: {
+            const bill = @import("mistral5_bill.zig");
+            const mtp_on = c.mtp != null;
+            const geom = bill.pageGeometryFor(&c, mtp_on);
+            if (geom.offloaded_layers == 0 or geom.page_bytes == 0) break :blk null;
+            const n_slabs_u64 = cfg.kv_offload_slab_bytes / geom.page_bytes;
+            if (n_slabs_u64 == 0 or n_slabs_u64 > std.math.maxInt(u32)) return error.KvOffloadSlabTooSmall;
+            const conc = @max(cfg.max_concurrent, 1);
+            const pool_max_c = bill.offloadAdmittedConcurrency(&c, mtp_on, cfg.kv_offload_slab_bytes, offload.max_slots_cap, 4);
+            if (pool_max_c < conc) return error.KvOffloadSlabTooSmall;
+            // Allow hot `reconfigSeats` up to at least 8 seats when the slab pool supports it (or 4 on
+            // tight <1 GiB pools) without forcing a reload when booted at default `max_concurrent = 1`.
+            const reconfig_floor: u32 = if (cfg.kv_offload_slab_bytes >= (1 << 30)) 8 else 4;
+            const max_slots: u8 = @intCast(@min(pool_max_c, @max(conc, reconfig_floor)));
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = resolveOffloadDir(io, &dir_buf);
+            @import("../io_util.zig").makeDirPath(io, dir) catch {};
+            const cap_ctx = cfg.contextCap();
+            const max_ctx: u64 = if (cap_ctx > 0) cap_ctx else c.max_pos;
+            const min_rps: u64 = @min(
+                offload.SlabLayout.init(c.dsa.fp8_kv_cache).rows_per_slab,
+                if (c.mtp) |h| offload.SlabLayout.init(h.dsa.fp8_kv_cache).rows_per_slab else offload.SlabLayout.fp8_rows_per_slab,
+            );
+            const max_pages: u32 = @intCast((max_ctx + min_rps - 1) / min_rps + 64);
+            break :blk offload.Runtime.create(a, .{
+                .cfg = c,
+                .mtp_enabled = mtp_on,
+                .geometry = geom,
+                .n_slabs = @intCast(n_slabs_u64),
+                .max_slots = max_slots,
+                .max_pages = max_pages,
+                .dir = dir,
+            }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
+        } else null;
+        errdefer if (kv_off) |rt| rt.destroy();
         var storage = w.*;
         for (vision_keys.items) |k| {
             if (storage.map.fetchRemove(k)) |kv| {
@@ -255,6 +433,10 @@ pub const Model = struct {
         if (api.streamIsGpu(s)) {
             _ = @import("../tensor/matmul.zig").matrixUnits();
             try @import("../sparse_select.zig").probeTopk(s);
+            if (!@import("sushi_device").current().has(.matrix_g17)) {
+                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1, bound.output.mode == .fast8);
+            }
+            if (kv_off) |rt| try rt.warmKernels(s);
         }
         m.* = .{
             .allocator = a,
@@ -262,6 +444,7 @@ pub const Model = struct {
             .storage = storage,
             .weights = bound,
             .stream = expert_stream,
+            .kv_offload = kv_off,
             .s = s,
             .greedy_head = if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| @import("../io_util.zig").diagEnvValueOn(v) else true,
             .mtp_enabled = c.mtp != null,
@@ -270,6 +453,7 @@ pub const Model = struct {
                 .dim = c.dim,
                 .limit = c.max_pos,
                 .mtp_enabled = c.mtp != null,
+                .offload_rt = kv_off,
             },
         };
         w.* = remaining;
@@ -278,10 +462,17 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         self.own.deinit();
+        if (self.kv_offload) |rt| rt.destroy();
         if (self.stream) |st| st.deinit();
         self.weights.deinit(self.allocator);
         self.storage.deinit();
         self.allocator.destroy(self);
+    }
+
+    pub fn ensureOffload(self: *Model, r: *Request) !void {
+        if (self.kv_offload) |rt| {
+            _ = try r.attachOffload(rt);
+        }
     }
 
     pub fn request(self: *Model, ctx: *const trunk.ForwardCtx) *Request {
@@ -385,7 +576,10 @@ pub const Model = struct {
             batch[i] = .{ .req = r, .rows = n };
             total += n;
         }
-        for (groups) |g| try g.req.reserve(g.req.cache.pos + g.ids.len);
+        for (groups) |g| {
+            try self.ensureOffload(g.req);
+            try g.req.reserve(g.req.cache.pos + g.ids.len);
+        }
         const emb = try self.embed(ids[0..total]);
         defer api.free(emb);
         errdefer for (groups) |g| {
@@ -411,7 +605,10 @@ pub const Model = struct {
     }
 
     fn discardHandover(r: *Request) !void {
-        try r.cache.dsa[r.spec.dsa_count].clearRows(r.cache.pos -| 1, r.cache.pos);
+        const lo = r.cache.pos -| 1;
+        const hi = r.cache.pos;
+        try r.cache.dsa[r.spec.dsa_count].clearRows(lo, hi);
+        if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), lo, hi);
         api.free(r.hidden);
         r.hidden = api.none;
     }
@@ -432,6 +629,7 @@ pub const Model = struct {
             const first = @max(skip, @as(usize, @intFromBool(base == 0 or r.hidden.ctx == null)));
             const pos = (base + first) -| 1;
             try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
+            if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, pos);
             if (n > first) {
                 const e = try rows(emb, first, n);
                 defer api.free(e);
@@ -479,6 +677,7 @@ pub const Model = struct {
 
     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
         if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
+        try self.ensureOffload(r);
         try r.reserve(r.cache.pos + n);
     }
 
@@ -500,6 +699,9 @@ pub const Model = struct {
         defer api.free(h);
         try self.updateHistory(r, emb, h, n, rest, mtp.prime);
         try r.cache.advance(n);
+        if (n > 1 and rest == 0 and r.verify == null) {
+            if (r.offload_rt) |rt| if (r.offload_slot) |slot| rt.warmPrefillTail(slot, r.cache.pos, r.cache.pos -| 1);
+        }
         const take = if (mode == .all) n else 1;
         const selected = try rows(h, n - take, n);
         defer api.free(selected);
@@ -541,6 +743,9 @@ pub const Model = struct {
         }
         r.cache.pos = pos;
         r.dropVerify();
+        if (r.offload_rt) |rt| {
+            if (r.offload_slot) |slot| try rt.truncateSlot(slot, pos, pos -| 1);
+        }
     }
 };
 
@@ -558,6 +763,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     defer scope.end();
     if (ctx.cache.step == 0) r.reset();
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
+    try m.ensureOffload(r);
     const flat = try api.astype(ids, .uint32);
     defer api.free(flat);
     const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);
@@ -633,19 +839,19 @@ test "mistral5 multi-row head logits equal each row's own launch and the FP32 su
 test "mistral5 refuses invalid verify widths and context overflow before allocation" {
     var r: Request = .{ .limit = 4, .mtp_enabled = true };
     defer r.deinit();
-    try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{}));
-    try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&@as([verify_max + 1]u32, @splat(0))));
-    try std.testing.expectError(error.Mistral5ContextExceeded, r.reserve(5));
+    try expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{}));
+    try expectError(error.SpecDecodeUnsupported, r.beginVerify(&@as([verify_max + 1]u32, @splat(0))));
+    try expectError(error.Mistral5ContextExceeded, r.reserve(5));
     r.limit = 1;
-    try std.testing.expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
+    try expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
     try std.testing.expectEqual(0, r.residentBytes());
 }
 
 test "mistral5 verify keeps the seed and exactly the accepted drafts" {
     for (1..verify_max + 1) |n| {
         var v: Verify = .{ .mark_pos = 17, .hidden = api.none, .n = n };
-        try std.testing.expectError(error.SpecDecodeUnsupported, v.commitPos(n));
-        try std.testing.expectError(error.SpecDecodeUnsupported, v.commitPos(std.math.maxInt(usize)));
+        try expectError(error.SpecDecodeUnsupported, v.commitPos(n));
+        try expectError(error.SpecDecodeUnsupported, v.commitPos(std.math.maxInt(usize)));
         for (0..n) |accepted| {
             try std.testing.expectEqual(18 + accepted, try v.commitPos(accepted));
         }
@@ -1234,4 +1440,14 @@ test "mistral5 greedy head CPU gate" {
 test "mistral5 greedy head CPU plain batch capacity" {
     try std.testing.expectEqual(64, max_batch);
     try std.testing.expect(max_group_rows >= max_batch);
+}
+
+pub fn testFlashFast8HeadWarmWidth() !void {
+    try std.testing.expectEqual(@as(c_int, 2560), fast8HeadWarmWidth(262144));
+    try std.testing.expectEqual(@as(c_int, 1032), fast8HeadWarmWidth(1024));
+    try std.testing.expectEqual(@as(c_int, 1032), fast8HeadWarmWidth(2561));
+}
+
+test "mistral5 non-NAX FAST8 head warm width matches NR=4 threshold for Flash and Nano" {
+    try testFlashFast8HeadWarmWidth();
 }

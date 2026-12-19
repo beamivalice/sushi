@@ -7,6 +7,7 @@ const testReadF32 = test_support.testReadF32;
 const log = @import("log.zig");
 const testing = std.testing;
 const verify_moe = @import("verify_moe.zig");
+const expectError = @import("test_expect.zig").expectError;
 const qmatmulBits = verify_moe.qmatmulBits;
 const Trunk = trunk.Trunk;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
@@ -1274,7 +1275,7 @@ test "a route scale the engine's pool refuses is an error and is not kept: the n
     var said: [256]u8 = undefined;
     route_scales.drop(1);
     mlx.engine.fault.arm(1);
-    try std.testing.expectError(error.HostArrayRefused, routeScale(es, 2.5));
+    try expectError(error.HostArrayRefused, routeScale(es, 2.5));
     _ = mlx.takeError(&said);
     mlx.engine.fault.disarm();
     const a = try routeScale(es, 2.5);

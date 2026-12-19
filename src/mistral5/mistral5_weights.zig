@@ -3,6 +3,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 const cfg = @import("mistral5_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Config = cfg.Config;
 const DsaConfig = cfg.DsaConfig;
 const Weights = @import("../model_weights.zig").Weights;
@@ -473,7 +474,7 @@ fn mlp(r: anytype, p: []const u8, comptime name: []const u8, dim: c_int, n: c_in
         .w2 = try linear(r, p, name ++ ".w2", dim, n, scaled, pack),
     };
 }
-const columns = [_][]const u8{ "w1.trellis_pm", "w1.suh", "w1.svh", "w2.trellis_pm", "w2.suh", "w2.svh" };
+const columns = @import("../pair1_slots.zig").columns;
 
 // Plan.get validates each on-disk shape. Fold its pieces before reservation so
 // reads land directly in the six final arena slots, without a second weight copy.
@@ -497,7 +498,7 @@ fn coalesce(plan: *@import("mistral5_store.zig").Plan, p: []const u8, groups: us
     plan.outputs.shrinkRetainingCapacity(start + columns.len);
 }
 
-fn pair1Bank(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.MoeConfig, meta: Pair1Meta) !pair1_moe.Pair1MoeBank {
+pub fn pair1Bank(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.MoeConfig, meta: Pair1Meta) !pair1_moe.Pair1MoeBank {
     if ((meta.stride != 3 and meta.stride != 4) or meta.words.len == 0 or meta.words.len % meta.stride != 0 or
         meta.words.len / meta.stride > m.num_experts or m.num_experts > 512) return error.InvalidWeightShape;
     const binding = @TypeOf(r.*) == Reader;
@@ -583,10 +584,13 @@ fn moe(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Config, i
         .routed_expert_norm = try r.get(p, "routed_expert_norm.weight", &.{latent}, .bf16),
         .routed_expert_up_proj = try linear(r, p, "routed_expert_up_proj", dim, latent, false, config.pack),
         .shared_experts = try mlp(r, p, "shared_experts", dim, shared_hidden, config.fp8_trunk, config.pack),
-        .bank = if (try usesPair1(r, p, config.pack))
-            .{ .pair1 = if (!skip_bank and @hasDecl(@TypeOf(r.*), "pair1Meta")) try pair1Bank(a, r, p, m, try r.pair1Meta(p)) else return error.InvalidMistral5Pack }
-        else if (skip_bank)
+        .bank = if (skip_bank)
             .{ .streamed = moe_idx }
+        else if (@hasDecl(@TypeOf(r.*), "pair1Sizes")) blk: {
+            try r.pair1Sizes(p, m.num_experts);
+            break :blk .{ .streamed = moe_idx };
+        } else if (try usesPair1(r, p, config.pack))
+            .{ .pair1 = if (@hasDecl(@TypeOf(r.*), "pair1Meta")) try pair1Bank(a, r, p, m, try r.pair1Meta(p)) else return error.InvalidMistral5Pack }
         else if (config.pack != null)
             .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack }
         else
@@ -733,7 +737,7 @@ pub fn testPair1GroupPlan() !void {
     for ([_]u32{ 42, 38, 46, 52 }) |n|
         _ = try pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &.{ 16, 128, n }, .stride = 3 });
     for ([_][3]u32{ .{ 16, 128, 22 }, .{ 16, 128, 66 }, .{ 16, 128, 43 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
-        try std.testing.expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
+        try expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
 }
 
 test "M5 hybrid probe selects PAIR1 per bank in plan and reader" {
@@ -745,7 +749,7 @@ test "M5 hybrid probe selects PAIR1 per bank in plan and reader" {
     const full = cfg.PackConfig{ .expert_format = .pair1 };
     const hybrid = cfg.PackConfig{ .expert_format = .pair1, .hybrid_probe = true };
     try std.testing.expect(try usesPair1(&r, "layers.2.", hybrid));
-    try std.testing.expectError(error.MissingWeight, r.field("layers.3.", "expert_h"));
+    try expectError(error.MissingWeight, r.field("layers.3.", "expert_h"));
     const store = @import("mistral5_store.zig");
     var src = store.Source{ .io = std.testing.io, .arena = .init(std.testing.allocator) };
     defer src.deinit();
@@ -756,7 +760,7 @@ test "M5 hybrid probe selects PAIR1 per bank in plan and reader" {
     try src.entries.put(src.arena.allocator(), "layers.3.experts.expert_h", undefined);
     inline for (.{ &plan, &r }) |reader| {
         try std.testing.expect(!try usesPair1(reader, "layers.3.", hybrid));
-        try std.testing.expectError(error.MissingWeight, usesPair1(reader, "layers.3.", full));
-        try std.testing.expectError(error.MissingWeight, usesPair1(reader, "layers.4.", hybrid));
+        try expectError(error.MissingWeight, usesPair1(reader, "layers.3.", full));
+        try expectError(error.MissingWeight, usesPair1(reader, "layers.4.", hybrid));
     }
 }

@@ -5,6 +5,7 @@
 //! trial on MLX's side decides nothing for a later Cooler load.
 const std = @import("std");
 const mlx = @import("mlx.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// `trial(args)` on stream `s` by the rule above: whether the arm is kept.
 pub fn run(s: mlx.mlx_stream, comptime trial: anytype, args: anytype) !bool {
@@ -81,7 +82,7 @@ test "a trial on MLX's stream that cannot run declines the arm and drops what it
     const es = mlx.engine.stream();
     try testing.expect(try run(es, Fake.passes, .{}));
     try testing.expect(!try run(es, Fake.differs, .{}));
-    try testing.expectError(error.MlxError, run(es, Fake.cannotRun, .{}));
+    try expectError(error.MlxError, run(es, Fake.cannotRun, .{}));
     var said: [128]u8 = undefined;
     try testing.expect(mlx.takeError(&said) != null);
 }

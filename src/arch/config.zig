@@ -25,7 +25,7 @@ pub const CostLayout = @import("../round_cost.zig").Layout;
 /// first two are banks under the checkpoint's `language_model.model.layers.` and `model.layers.` nesting.
 /// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer.
 /// `split_bf16_banks`: 3 separate 3D BF16 banks `model.layers.L.moe.{gate,up,down}_proj.weight` per routed layer.
-/// `mxfp4_w12`: two-matrix MXFP4 experts (`layers.S.experts.E.w{1,2}.weight` or compacted ragged `layers.S.experts.expert_h`).
+/// `mxfp4_w12`: two-matrix MXFP4 or grouped PAIR1 experts (`layers.S.experts.E.w{1,2}.weight` or compacted ragged `layers.S.experts.expert_h`).
 pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks, mxfp4_w12 };
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
@@ -883,6 +883,8 @@ pub const ExpertStreamTraits = struct {
     stq_experts: bool = false,
     /// The router takes `--expert-cache-bias` on the experts it streams.
     cache_bias: bool = false,
+    /// The router samples decode-width score gaps for `--expert-cache-bias auto` calibration.
+    cache_bias_auto: bool = false,
 };
 
 /// Bytes a load keeps resident beside the trunk that only the arch knows of, streamed or resident; 0 where it has none.
@@ -963,7 +965,7 @@ test "a streamed MTP head is an arch's own declaration, and the refusal names th
 test "expert-stream traits per model type and layout" {
     const T = ExpertStreamTraits;
     const rows = [_]struct { model_type: []const u8, layout: @TypeOf(@as(model.ModelConfig, .{}).expert_layout), want: T }{
-        .{ .model_type = "deepseek_v41", .layout = .exl3_k4, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = true, .cache_bias = true } },
+        .{ .model_type = "deepseek_v41", .layout = .exl3_k4, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = true, .cache_bias = true, .cache_bias_auto = true } },
         .{ .model_type = "deepseek_v41", .layout = .mxfp4_w123, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = false, .cache_bias = false } },
         .{ .model_type = "hy_v4_flash", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
         .{ .model_type = "hy_v4_flash", .layout = .bf16_fused, .want = .{ .prefetch = true, .cache_bias = false } },

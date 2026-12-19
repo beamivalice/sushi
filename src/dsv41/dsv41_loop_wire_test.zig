@@ -41,6 +41,7 @@ const dsv41_state = @import("dsv41_state.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_warm = @import("dsv41_warm.zig");
 const dsv41_weights = @import("dsv41_weights.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const A = mlx.mlx_array;
 
@@ -887,7 +888,7 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     defer gpa.free(exp_dir);
 
     // 1. Refusal: --loop on MLX engine opt-out is refused cleanly.
-    try testing.expectError(error.LoopRequiresCooler, TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, false, false));
+    try expectError(error.LoopRequiresCooler, TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, false, false));
 
     // 2. Prefix namespace isolation: stock vs T=2 vs T=2+cd_omega produce distinct diskLayoutKey strings.
     var srv_stock = try TinyServed.open(gpa, .{}, false, true);
@@ -3575,7 +3576,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
             // Capture W=4 checkpoint, then verify incompatible W=0 checkpoint is refused atomically without corrupting state!
             var cp4 = try dsv41_prefix.capture(gpa, m, prompt20.len);
             defer cp4.deinit(gpa);
-            try testing.expectError(error.Dsv41CheckpointMismatch, dsv41_prefix.restore(m, &base_cp, &prompt20));
+            try expectError(error.Dsv41CheckpointMismatch, dsv41_prefix.restore(m, &base_cp, &prompt20));
             try testing.expectEqual(prompt20.len, st.n);
 
             {

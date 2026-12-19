@@ -4,6 +4,7 @@ const std = @import("std");
 const limits = @import("limits.zig");
 const huff = @import("vp8l_huffman.zig");
 const xform = @import("vp8l_transforms.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const kColorCacheHashMul: u32 = 0x1e35a7bd;
 const kNumLiteralCodes: usize = 256;
@@ -489,9 +490,9 @@ test "parseHeader parses valid VP8L and rejects bad signature or version" {
     try std.testing.expectEqual(@as(u32, 16384), max_hdr.height);
     try std.testing.expect(!max_hdr.has_alpha);
 
-    try std.testing.expectError(error.Truncated, parseHeader(&[_]u8{ 0x2f, 0, 0, 0 }));
-    try std.testing.expectError(error.InvalidHeader, parseHeader(&[_]u8{ 0x2e, 0, 0, 0, 0 }));
-    try std.testing.expectError(error.UnsupportedFormat, parseHeader(&[_]u8{ 0x2f, 0, 0, 0, 0x20 }));
+    try expectError(error.Truncated, parseHeader(&[_]u8{ 0x2f, 0, 0, 0 }));
+    try expectError(error.InvalidHeader, parseHeader(&[_]u8{ 0x2e, 0, 0, 0, 0 }));
+    try expectError(error.UnsupportedFormat, parseHeader(&[_]u8{ 0x2f, 0, 0, 0, 0x20 }));
 }
 
 test "decode rejects corrupt cache_bits, duplicate transforms, and bad LZ77 refs" {
@@ -500,15 +501,15 @@ test "decode rejects corrupt cache_bits, duplicate transforms, and bad LZ77 refs
 
     // 1x1 VP8L with color_cache_bits = 0 (invalid: must be 1..11):
     // bits: no_transform(0), has_cache(1), cache_bits=0 (0000) -> 0b000010 = 0x02
-    try std.testing.expectError(error.CorruptBitstream, decode(a, &[_]u8{ 0x2f, 0, 0, 0, 0, 0x02, 0x00 }, &out, .rgba));
+    try expectError(error.CorruptBitstream, decode(a, &[_]u8{ 0x2f, 0, 0, 0, 0, 0x02, 0x00 }, &out, .rgba));
 
     // 1x1 VP8L with color_cache_bits = 12 (invalid):
     // bits: no_transform(0), has_cache(1), cache_bits=12 (1100) -> 0b110010 = 0x32
-    try std.testing.expectError(error.CorruptBitstream, decode(a, &[_]u8{ 0x2f, 0, 0, 0, 0, 0x32, 0x00 }, &out, .rgba));
+    try expectError(error.CorruptBitstream, decode(a, &[_]u8{ 0x2f, 0, 0, 0, 0, 0x32, 0x00 }, &out, .rgba));
 
     // Duplicate Subtract-Green transform (type 2 twice):
     // has_xform(1), type=2(10), has_xform(1), type=2(10) -> bits: 1, 0, 1, 1, 0, 1 = 0b101101 = 0x2d
-    try std.testing.expectError(error.CorruptBitstream, decode(a, &[_]u8{ 0x2f, 0, 0, 0, 0, 0x2d, 0x00 }, &out, .rgba));
+    try expectError(error.CorruptBitstream, decode(a, &[_]u8{ 0x2f, 0, 0, 0, 0, 0x2d, 0x00 }, &out, .rgba));
 }
 
 test "decode compacts Meta-Huffman groups and bounds peak heap on 1x1 8192-group stream" {

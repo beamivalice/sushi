@@ -4,6 +4,7 @@
 const std = @import("std");
 const limits = @import("limits.zig");
 const vp8l = @import("vp8l.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Decodes an `ALPH` chunk payload into a newly allocated `width * height` alpha plane.
 /// Caller owns the returned slice and frees it with `allocator.free`.
@@ -136,7 +137,7 @@ test "ALPH raw decode with none, horizontal, vertical, and gradient filters" {
     try std.testing.expectEqualSlices(u8, &expected, d3);
 
     // Reject invalid compression, reserved bits, and truncated payload.
-    try std.testing.expectError(error.UnsupportedFormat, decode(a, &[_]u8{ 0x02, 0, 0, 0, 0 }, 2, 2));
-    try std.testing.expectError(error.InvalidHeader, decode(a, &[_]u8{ 0x40, 0, 0, 0, 0 }, 2, 2));
-    try std.testing.expectError(error.Truncated, decode(a, &[_]u8{ 0x00, 1, 2 }, 2, 2));
+    try expectError(error.UnsupportedFormat, decode(a, &[_]u8{ 0x02, 0, 0, 0, 0 }, 2, 2));
+    try expectError(error.InvalidHeader, decode(a, &[_]u8{ 0x40, 0, 0, 0, 0 }, 2, 2));
+    try expectError(error.Truncated, decode(a, &[_]u8{ 0x00, 1, 2 }, 2, 2));
 }

@@ -20,6 +20,7 @@ const std = @import("std");
 const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const ENV_VAR = "SUSHI_HIDDEN_OUT";
 const SPOOL_BYTES_VAR = "SUSHI_HIDDEN_SPOOL_BYTES";
@@ -414,10 +415,10 @@ test "hidden capture refuses a row it cannot store exactly, before writing anyth
     const wide = mlx.mlx_array_new_data(&v, &[_]c_int{ 1, 2 }, 2, .float32);
     defer _ = mlx.mlx_array_free(wide);
     const unset = mlx.mlx_array_new();
-    try testing.expectError(error.HiddenCaptureNotBf16, w.append(s, &.{1}, &.{ good, wide }));
-    try testing.expectError(error.HiddenCaptureMissingBoundary, w.append(s, &.{1}, &.{ good, unset }));
-    try testing.expectError(error.HiddenCaptureBadShape, w.append(s, &.{ 1, 2 }, &.{ good, good }));
-    try testing.expectError(error.HiddenCaptureBoundaryCount, w.append(s, &.{1}, &.{good}));
+    try expectError(error.HiddenCaptureNotBf16, w.append(s, &.{1}, &.{ good, wide }));
+    try expectError(error.HiddenCaptureMissingBoundary, w.append(s, &.{1}, &.{ good, unset }));
+    try expectError(error.HiddenCaptureBadShape, w.append(s, &.{ 1, 2 }, &.{ good, good }));
+    try expectError(error.HiddenCaptureBoundaryCount, w.append(s, &.{1}, &.{good}));
 
     for ([_][]const u8{ "boundary-00.bin", "boundary-01.bin", "tokens.bin" }) |name| {
         const st = try tmp.dir.statFile(io, name, .{});
@@ -446,7 +447,7 @@ test "hidden capture never writes through a link: a hard-linked or symlinked out
         } else {
             try testing.expectEqual(@as(c_int, 0), std.c.symlink(target, link));
         }
-        try testing.expectError(error.HiddenCaptureNotPrivateFile, Writer.open(testing.allocator, io, dir, 1, 2));
+        try expectError(error.HiddenCaptureNotPrivateFile, Writer.open(testing.allocator, io, dir, 1, 2));
         const kept = try readAll(io, tmp.dir, "precious.bin");
         defer testing.allocator.free(kept);
         try testing.expectEqualStrings("checkpoint bytes", kept);
@@ -527,9 +528,9 @@ test "hidden spool refuses a window that already exists" {
 
     const w = try Writer.openWith(testing.allocator, io, root, 1, 2, .{ .budget = 1 << 30, .first = 2 });
     defer w.close();
-    try testing.expectError(error.HiddenCaptureWindowExists, appendOne(w, s, 1, &.{1}));
+    try expectError(error.HiddenCaptureWindowExists, appendOne(w, s, 1, &.{1}));
     w.spool.?.next = 3;
-    try testing.expectError(error.HiddenCaptureWindowExists, appendOne(w, s, 1, &.{1}));
+    try expectError(error.HiddenCaptureWindowExists, appendOne(w, s, 1, &.{1}));
 }
 
 const PollDeleter = struct {
@@ -561,7 +562,7 @@ test "hidden spool waits while complete windows fill the budget and proceeds onc
     try appendOne(w, s, 2, &.{2});
     try testing.expectEqual(@as(usize, 1), del.polls);
     try tmp.dir.access(io, "spool/w-00000001", .{});
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "spool/w-00000000", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "spool/w-00000000", .{}));
 }
 
 test "hidden spool refuses the chunked path" {
@@ -575,7 +576,7 @@ test "hidden spool refuses the chunked path" {
     defer w.close();
     const rows = try bf16Rows(&.{ 1, 2 }, &.{ 1, 2 }, s);
     defer _ = mlx.mlx_array_free(rows);
-    try testing.expectError(error.HiddenCaptureSpoolUnsupported, w.appendRows(s, 0, rows, null));
-    try testing.expectError(error.HiddenCaptureSpoolUnsupported, w.appendTokens(&.{1}));
-    try testing.expectError(error.HiddenCaptureSpoolUnsupported, w.truncateTo(0));
+    try expectError(error.HiddenCaptureSpoolUnsupported, w.appendRows(s, 0, rows, null));
+    try expectError(error.HiddenCaptureSpoolUnsupported, w.appendTokens(&.{1}));
+    try expectError(error.HiddenCaptureSpoolUnsupported, w.truncateTo(0));
 }

@@ -5,6 +5,7 @@ const mlx = @import("../mlx.zig");
 const metal_def = @import("../metal_def.zig");
 const side_cache = @import("sushi_exl3").side_cache;
 const primitive = @import("glm5_next.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 const SOURCE =
@@ -233,5 +234,5 @@ test "GLM KDA value-row admission rejects unchecked spans and decode" {
     defer ops.deinit();
     const in = try fixture(&ops, 1, 1, 1, .bfloat16, .bfloat16, false);
     try std.testing.expect((try run(in, 2, s)) == null);
-    try std.testing.expectError(error.InvalidKdaValueRows, run(in, 3, s));
+    try expectError(error.InvalidKdaValueRows, run(in, 3, s));
 }

@@ -4,6 +4,7 @@
 const std = @import("std");
 const arch_fx = @import("arch_fixtures_test.zig");
 const io_util = @import("io_util.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
 pub const SCHEMA = "mlx-serve-kld-baseline-v1";
@@ -1353,10 +1354,10 @@ test "kld fixture: scoreRow rejects nonfinite and zero-norm cosine rows" {
     const nan_row = [_]f32{ std.math.nan(f32), 2.0 };
     const inf_row = [_]f32{ 1.0, std.math.inf(f32) };
 
-    try testing.expectError(error.NonFinite, scoreRow(&nan_row, &valid, 0));
-    try testing.expectError(error.NonFinite, scoreRow(&valid, &inf_row, 0));
-    try testing.expectError(error.ZeroNorm, scoreRow(&zero, &valid, 0));
-    try testing.expectError(error.ZeroNorm, scoreRow(&valid, &zero, 0));
+    try expectError(error.NonFinite, scoreRow(&nan_row, &valid, 0));
+    try expectError(error.NonFinite, scoreRow(&valid, &inf_row, 0));
+    try expectError(error.ZeroNorm, scoreRow(&zero, &valid, 0));
+    try expectError(error.ZeroNorm, scoreRow(&valid, &zero, 0));
 
     // Also catch non-finite values inside full 8-lane vector blocks and in the scalar tail.
     var t_long: [19]f32 = @splat(1.0);
@@ -1364,10 +1365,10 @@ test "kld fixture: scoreRow rejects nonfinite and zero-norm cosine rows" {
     for ([_]usize{ 0, 4, 7, 8, 15, 16, 18 }) |pos| {
         for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
             t_long[pos] = bad;
-            try testing.expectError(error.NonFinite, scoreRow(&t_long, &m_long, 0));
+            try expectError(error.NonFinite, scoreRow(&t_long, &m_long, 0));
             t_long[pos] = 1.0;
             m_long[pos] = bad;
-            try testing.expectError(error.NonFinite, scoreRow(&t_long, &m_long, 0));
+            try expectError(error.NonFinite, scoreRow(&t_long, &m_long, 0));
             m_long[pos] = 2.0;
         }
     }
@@ -1958,7 +1959,7 @@ test "kld fixture: a jsonl line may force its continuation, and only after promp
     try testing.expectEqualSlices(u32, &.{ 4, 5 }, list.items[0].force.?);
     const bad_path = try std.fmt.allocPrint(a, "{s}/bad.jsonl", .{root});
     defer a.free(bad_path);
-    try testing.expectError(error.BadPromptJsonl, loadPrompts(a, io, bad_path, 0));
+    try expectError(error.BadPromptJsonl, loadPrompts(a, io, bad_path, 0));
 }
 
 test "kld fixture: pickToken scores the forced token and falls back to the argmax" {
@@ -1988,8 +1989,8 @@ test "kld fixture: scoreRow on known rows is the hand-computed divergence, NLL a
     const miss = try scoreRow(&teacher, &model, 1);
     try testing.expectApproxEqAbs(@log(4.0), miss.nll, 1e-6);
     try testing.expect(!miss.top1);
-    try testing.expectError(error.KldShapeMismatch, scoreRow(&teacher, model[0..1], 0));
-    try testing.expectError(error.KldShapeMismatch, scoreRow(&teacher, &model, 2));
+    try expectError(error.KldShapeMismatch, scoreRow(&teacher, model[0..1], 0));
+    try expectError(error.KldShapeMismatch, scoreRow(&teacher, &model, 2));
 }
 
 test "kld fixture: the first EOS cuts the scored span after the EOS token itself" {
@@ -2048,8 +2049,8 @@ test "kld fixture: a tiny fixture reads back through the sources, the token list
         const self_score = try scoreRow(&row, &row, generated[position]);
         try testing.expectEqual(argmaxOf(&row) == generated[position], self_score.top1);
     }
-    try testing.expectError(error.TeacherLogitsSizeMismatch, TeacherLogits.open(allocator, root, base.prompts[0].dir, 5));
-    try testing.expectError(error.TeacherLogitsMissing, TeacherLogits.open(allocator, root, "prompts/99_none", 3));
+    try expectError(error.TeacherLogitsSizeMismatch, TeacherLogits.open(allocator, root, base.prompts[0].dir, 5));
+    try expectError(error.TeacherLogitsMissing, TeacherLogits.open(allocator, root, "prompts/99_none", 3));
 }
 
 test "kld fixture: the RoPE a teacher ran under is stamped in baseline.json and read back; an older fixture reads as unstamped" {
@@ -2137,7 +2138,7 @@ test "kld fixture: loadPrompts preserves non-empty prompt_ids from an ids-based 
     const rb = try wb.finish("", "", &.{}, &.{1});
     defer rb.deinit(allocator);
     try writeBaseline(allocator, io, bad_root, meta, &.{rb});
-    try testing.expectError(error.EmptyFixturePrompt, loadPrompts(allocator, io, bad_root, 0));
+    try expectError(error.EmptyFixturePrompt, loadPrompts(allocator, io, bad_root, 0));
 }
 
 test "kld_fixture: rowNllAndEntropy matches exact Shannon entropy and beginWithLogits(false) omits logits.f32" {
@@ -2172,7 +2173,7 @@ test "kld_fixture: rowNllAndEntropy matches exact Shannon entropy and beginWithL
     try testing.expectApproxEqAbs(expected_h, rec.entropy_mean, 1e-12);
     const logits_path = try std.fmt.allocPrint(a, "{s}/logits.f32", .{rec.dir});
     defer a.free(logits_path);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, logits_path, .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, logits_path, .{}));
 }
 
 fn scoreRowScalarRef(teacher: []const f32, model: []const f32, token: u32) !RowScore {
@@ -2323,7 +2324,7 @@ test "kld_fixture: expNegF64x4, scoreRow, and rowNllAndEntropy match scalar acro
                 try t.expectApproxEqAbs(want_score.cosine_loss, got_score.cosine_loss, 1e-12);
                 try t.expectApproxEqAbs(want_score.teacher_top_mass, got_score.teacher_top_mass, 1e-12);
             } else {
-                try t.expectError(error.ZeroNorm, scoreRow(teacher, model, tok));
+                try expectError(error.ZeroNorm, scoreRow(teacher, model, tok));
             }
         }
     }
@@ -2341,7 +2342,7 @@ test "kld_fixture: expNegF64x4, scoreRow, and rowNllAndEntropy match scalar acro
     try t.expectApproxEqAbs(ninf_want.nll, ninf_got.nll, 1e-12);
     try t.expect(std.math.isNan(ninf_want.entropy) and std.math.isNan(ninf_got.entropy));
     // scoreRow still rejects non-finite in any lane.
-    try t.expectError(error.NonFinite, scoreRow(&nan_row, &nan_row, 0));
-    try t.expectError(error.NonFinite, scoreRow(&inf_row, &inf_row, 0));
-    try t.expectError(error.NonFinite, scoreRow(&ninf_row, &ninf_row, 0));
+    try expectError(error.NonFinite, scoreRow(&nan_row, &nan_row, 0));
+    try expectError(error.NonFinite, scoreRow(&inf_row, &inf_row, 0));
+    try expectError(error.NonFinite, scoreRow(&ninf_row, &ninf_row, 0));
 }

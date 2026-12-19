@@ -24,6 +24,7 @@ const gpu_mem = @import("gpu_mem.zig");
 const bills_mlx = @import("billing/legacy_mlx.zig");
 const sampler = @import("sampler.zig");
 const version_mod = @import("version.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 // The dylib's root is `src/exl3`'s host root, as `main.zig` is the binary's.
 pub const mlx = @import("mlx.zig");
@@ -523,7 +524,7 @@ test "engine dylib: the serve's command line names the host's pack, context, and
     try testing.expectEqualStrings("4", args[10]);
     for ([_][]const u8{ "", "packs/q", "--port" }) |dir| {
         o.model_dir = .of(dir);
-        try testing.expectError(error.ModelDirNotAbsolute, serveArgs(arena.allocator(), &o));
+        try expectError(error.ModelDirNotAbsolute, serveArgs(arena.allocator(), &o));
     }
 }
 

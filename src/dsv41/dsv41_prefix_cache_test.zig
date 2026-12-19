@@ -19,6 +19,7 @@ const std = @import("std");
 const prefix_arch = @import("../arch/prefix.zig");
 const testing = std.testing;
 const pc = @import("../prefix_cache.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Dsv41Net = struct {
     m: *dsv41_model.Model,
@@ -1892,7 +1893,7 @@ test "DeepSeek joined rows: a lookup with no state lent refuses before it touche
         var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer target.deinit();
         var off: usize = 0;
-        try testing.expectError(error.Dsv41StateNotLent, dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, mlx.gpuStream(), turn[0..30], false, 0, null, &.{}, null, skip));
+        try expectError(error.Dsv41StateNotLent, dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, mlx.gpuStream(), turn[0..30], false, 0, null, &.{}, null, skip));
         try testing.expectEqual(@as(usize, 0), target.step);
     }
     net.m.serves_rows = false;
@@ -2508,7 +2509,7 @@ test "DeepSeek write-through and decode point: one that stops before writing lea
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
     // The model stands at no position, so the point cannot be captured.
     hc.commit_media_chain = &chain;
-    try testing.expectError(error.Dsv41CachePositionMismatch, dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, net.ids[0..16], false, .{}));
+    try expectError(error.Dsv41CachePositionMismatch, dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, net.ids[0..16], false, .{}));
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
 }
 

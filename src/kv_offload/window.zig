@@ -19,6 +19,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const pool_mod = @import("pool.zig");
 const io_util = @import("../io_util.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const SlabId = types.SlabId;
 pub const W_INFLIGHT: usize = 32;
@@ -291,7 +292,7 @@ test "window ring: 32 windows fit, the 33rd blocks until ev_gpu_step passes the 
     try encodeWindows(&r, &p, 0, W_INFLIGHT, 4);
     try testing.expectEqual(@as(u32, W_INFLIGHT), r.heldPins());
     // Slot 0 (window 0) unpins at seq 5: <= last committed 32, so waiting is legal; nothing has run yet.
-    try testing.expectError(error.Timeout, r.acquire(5 * std.time.ns_per_ms));
+    try expectError(error.Timeout, r.acquire(5 * std.time.ns_per_ms));
     const Obs = struct {
         fn run(ring: *Ring) void {
             // The GPU gets as far as seq 4 first (not enough), then 5.
@@ -361,8 +362,8 @@ test "window ring: commit sequence must strictly increase; a slot whose unpin wa
     const s0 = try r.acquire(null);
     try r.commit(s0, 5, 6);
     const s1 = try r.acquire(null);
-    try testing.expectError(error.CommitSeqNotMonotonic, r.commit(s1, 5, 9));
-    try testing.expectError(error.CommitSeqNotMonotonic, r.commit(s1, 3, 9));
+    try expectError(error.CommitSeqNotMonotonic, r.commit(s1, 5, 9));
+    try expectError(error.CommitSeqNotMonotonic, r.commit(s1, 3, 9));
     try r.commit(s1, 6, 100); // unpin_seq 100 is in the future of any committed signal
     // Fill the rest of the ring, then wrap onto slot 0 (unpin 6 <= last_commit 31?).
     for (2..W_INFLIGHT) |i| {
@@ -370,7 +371,7 @@ test "window ring: commit sequence must strictly increase; a slot whose unpin wa
         try r.commit(s, 6 + i, 6 + i);
     }
     // Slot 0 unpin_seq 6 <= last committed: legal wait (gpu_step 0 -> times out), then retire by observing.
-    try testing.expectError(error.Timeout, r.acquire(2 * std.time.ns_per_ms));
+    try expectError(error.Timeout, r.acquire(2 * std.time.ns_per_ms));
     r.observeGpuStep(6);
     const again = try r.acquire(null);
     try testing.expectEqual(@as(u32, 0), again.index);
@@ -379,7 +380,7 @@ test "window ring: commit sequence must strictly increase; a slot whose unpin wa
     const s1b = r.slots[1].unpin_seq;
     try testing.expect(s1b <= 100);
     r.slots[1].unpin_seq = 500; // beyond anything committed: a deadlock if waited on
-    try testing.expectError(error.UnpinNotCommitted, r.acquire(null));
+    try expectError(error.UnpinNotCommitted, r.acquire(null));
 }
 
 test "window ring: a window opened and never committed blocks reuse loudly, not silently" {
@@ -388,7 +389,7 @@ test "window ring: a window opened and never committed blocks reuse loudly, not 
     var r = try Ring.init(testing.allocator, &p, .{ .pins_per_window = 1, .phys_per_window = 1 });
     defer r.deinit();
     for (0..W_INFLIGHT) |_| _ = try r.acquire(null); // all encoding, none committed
-    try testing.expectError(error.WindowStillEncoding, r.acquire(null));
+    try expectError(error.WindowStillEncoding, r.acquire(null));
     r.abort();
 }
 
@@ -415,7 +416,7 @@ test "window ring: poison wakes a blocked acquirer, keeps pins until abort, rese
     try testing.expectEqual(error.Poisoned, w.result.?);
     try testing.expectEqual(Health.poisoned, r.healthNow());
     try testing.expectEqual(@as(u32, W_INFLIGHT), r.heldPins()); // poison alone releases nothing
-    try testing.expectError(error.Poisoned, r.acquire(null));
+    try expectError(error.Poisoned, r.acquire(null));
     r.abort();
     r.abort(); // idempotent
     try testing.expectEqual(@as(u32, 0), r.heldPins());
@@ -437,11 +438,11 @@ test "window ring: external phys backing and per-window capacity limits" {
     try testing.expectEqual(@as(u32, 0), try r.addPhys(s, 7));
     _ = try r.addPhys(s, 8);
     _ = try r.addPhys(s, 9);
-    try testing.expectError(error.TooManyPhys, r.addPhys(s, 10));
+    try expectError(error.TooManyPhys, r.addPhys(s, 10));
     try testing.expectEqual(@as(u32, 8), backing[1]);
     try r.addPin(s, try pinPage(&p, 0, 0));
-    try testing.expectError(error.TooManyPins, r.addPin(s, 0));
+    try expectError(error.TooManyPins, r.addPin(s, 0));
     try r.commit(s, 1, 1);
     r.observeGpuStep(1);
-    try testing.expectError(error.TooManyPhys, Ring.init(testing.allocator, &p, .{ .pins_per_window = 1, .phys_per_window = 4, .phys_backing = backing[0..10] }));
+    try expectError(error.TooManyPhys, Ring.init(testing.allocator, &p, .{ .pins_per_window = 1, .phys_per_window = 4, .phys_backing = backing[0..10] }));
 }

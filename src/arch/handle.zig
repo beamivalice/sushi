@@ -30,6 +30,7 @@ const trunk_mod = @import("../trunk.zig");
 const arch_config = @import("config.zig");
 const registry = @import("registry.zig");
 const traits = @import("traits.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -1597,7 +1598,7 @@ test "a served type the build left out is refused, a built one is routed to its 
         if (registry.ofModelType(t)) |tag| {
             try std.testing.expectEqual(tag, try route(t));
         } else {
-            try std.testing.expectError(error.ArchitectureUnsupported, route(t));
+            try expectError(error.ArchitectureUnsupported, route(t));
         }
     }
 }

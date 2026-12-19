@@ -8,6 +8,7 @@ const mlx = @import("../../mlx.zig");
 const core = @import("../core.zig");
 const mlx_pages = @import("../../mlx_pages.zig");
 const plan = @import("plan_api.zig");
+const expectError = @import("../../test_expect.zig").expectError;
 
 const Arr = mlx.mlx_array;
 
@@ -356,7 +357,7 @@ test "fixed_ring: pickSoleSlice and keepSlice rotate sole slots and refuse null 
 
     var empty: [0]?Arr = .{};
     var empty_turn: usize = 0;
-    try t.expectError(error.FixedBlocksHeld, pickSoleSlice(&empty, &empty_turn, s));
+    try expectError(error.FixedBlocksHeld, pickSoleSlice(&empty, &empty_turn, s));
 
     var bank: [3]?Arr = @splat(null);
     defer freeSlice(&bank);
@@ -392,9 +393,9 @@ test "fixed_ring: pickSoleSlice and keepSlice rotate sole slots and refuse null 
     var extra = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_array_set(&extra, src0));
     defer _ = mlx.mlx_array_free(extra);
-    try t.expectError(error.FixedBlocksHeld, keepSlice(&bank, &turn, &extra, 1, s));
+    try expectError(error.FixedBlocksHeld, keepSlice(&bank, &turn, &extra, 1, s));
     try t.expect(bank[2] == null);
-    try t.expectError(error.FixedBlocksHeld, pickSoleSlice(&bank, &turn, s));
+    try expectError(error.FixedBlocksHeld, pickSoleSlice(&bank, &turn, s));
 
     // Releasing kept0 makes slot 0 sole again and reusable without touching the closed pool.
     _ = mlx.mlx_array_free(kept0);
@@ -419,21 +420,21 @@ test "fixed_ring: writeFixed, storeFixed, keepPair, keepOne validate shapes, pre
     var buf: ?Arr = null;
     defer freeOne(&buf);
 
-    try t.expectError(error.TensorShape, writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, s));
-    try t.expectError(error.TensorShape, storeFixed(&buf, .{ .ctx = null }, 8, s));
+    try expectError(error.TensorShape, writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, s));
+    try expectError(error.TensorShape, storeFixed(&buf, .{ .ctx = null }, 8, s));
 
     const v5_data = [_]f32{1.0};
     const v5 = try mlx.newData(&v5_data, &[_]c_int{ 1, 1, 1, 1, 1 }, .float32);
     defer _ = mlx.mlx_array_free(v5);
-    try t.expectError(error.TensorShape, writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, s));
+    try expectError(error.TensorShape, writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, s));
 
     const v2_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
     const v2 = try mlx.newData(&v2_data, &[_]c_int{ 3, 2 }, .float32);
     defer _ = mlx.mlx_array_free(v2);
-    try t.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 3, 2, 1 }, s));
-    try t.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 2, 2 }, s));
-    try t.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ -1, 2 }, s));
-    try t.expectError(error.TensorShape, storeFixed(&buf, v2, -1, s));
+    try expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 3, 2, 1 }, s));
+    try expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 2, 2 }, s));
+    try expectError(error.TensorShape, writeFixed(&buf, v2, &.{ -1, 2 }, s));
+    try expectError(error.TensorShape, storeFixed(&buf, v2, -1, s));
 
     {
         const w = core.widePhase();
@@ -487,7 +488,7 @@ test "fixed_ring: writeFixed, storeFixed, keepPair, keepOne validate shapes, pre
         var a2 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&a2, v2));
         defer _ = mlx.mlx_array_free(a2);
-        try t.expectError(error.FixedBlocksHeld, keepPair(&pair, &pturn, &a2, 6, s));
+        try expectError(error.FixedBlocksHeld, keepPair(&pair, &pturn, &a2, 6, s));
 
         var single: ?Arr = null;
         defer freeOne(&single);
@@ -556,29 +557,29 @@ test "fixed_ring: writeFixed, storeFixed, keepOne, ensureCap, ensureShape refuse
             var src = try mlx.newData(&vals, &[_]c_int{ 2, 2 }, .float32);
             defer _ = mlx.mlx_array_free(src);
 
-            try t.expectError(error.FixedBlocksHeld, keepOne(&single, &src, 4, s));
-            try t.expectError(error.FixedBlocksHeld, storeFixed(&single, src, 4, s));
-            try t.expectError(error.FixedBlocksHeld, writeFixed(&shape_slot, src, &.{ 2, 2 }, s));
+            try expectError(error.FixedBlocksHeld, keepOne(&single, &src, 4, s));
+            try expectError(error.FixedBlocksHeld, storeFixed(&single, src, 4, s));
+            try expectError(error.FixedBlocksHeld, writeFixed(&shape_slot, src, &.{ 2, 2 }, s));
 
             // Null, undersized, and dtype-mismatched slots must refuse without clobbering existing owners.
             var empty_slot: ?Arr = null;
             defer freeOne(&empty_slot);
-            try t.expectError(error.FixedBlocksHeld, ensureCap(&empty_slot, 8, .float32, s));
+            try expectError(error.FixedBlocksHeld, ensureCap(&empty_slot, 8, .float32, s));
             try t.expect(empty_slot == null);
-            try t.expectError(error.FixedBlocksHeld, ensureShape(&empty_slot, &.{ 2, 2 }, .float32, s));
+            try expectError(error.FixedBlocksHeld, ensureShape(&empty_slot, &.{ 2, 2 }, .float32, s));
             try t.expect(empty_slot == null);
-            try t.expectError(error.FixedBlocksHeld, ensureCap(&single, 16, .float32, s));
-            try t.expectError(error.FixedBlocksHeld, ensureCap(&single, 4, .bfloat16, s));
-            try t.expectError(error.FixedBlocksHeld, ensureShape(&shape_slot, &.{ 4, 2 }, .float32, s));
-            try t.expectError(error.FixedBlocksHeld, storeFixed(&empty_slot, src, 4, s));
+            try expectError(error.FixedBlocksHeld, ensureCap(&single, 16, .float32, s));
+            try expectError(error.FixedBlocksHeld, ensureCap(&single, 4, .bfloat16, s));
+            try expectError(error.FixedBlocksHeld, ensureShape(&shape_slot, &.{ 4, 2 }, .float32, s));
+            try expectError(error.FixedBlocksHeld, storeFixed(&empty_slot, src, 4, s));
             try t.expect(empty_slot == null);
-            try t.expectError(error.FixedBlocksHeld, storeFixed(&single, src, 16, s));
+            try expectError(error.FixedBlocksHeld, storeFixed(&single, src, 16, s));
 
             // Even with an open pool gate, pickSoleSlice / pickSolePair must never select null slots inside an arena.
             var bank_turn: usize = 0;
             var pair_turn: u1 = 0;
-            try t.expectError(error.FixedBlocksHeld, pickSoleSlice(&partial_bank, &bank_turn, s));
-            try t.expectError(error.FixedBlocksHeld, pickSolePair(&partial_bank, &pair_turn, s, false));
+            try expectError(error.FixedBlocksHeld, pickSoleSlice(&partial_bank, &bank_turn, s));
+            try expectError(error.FixedBlocksHeld, pickSolePair(&partial_bank, &pair_turn, s, false));
             try t.expect(partial_bank[1] == null);
 
             // Backing owners are completely intact (never replaced by transient arena stores).
@@ -596,7 +597,7 @@ test "fixed_ring: writeFixed, storeFixed, keepOne, ensureCap, ensureShape refuse
             defer _ = mlx.mlx_array_free(mlx_view);
             try mlx.check(mlx.mlx_array_set(&mlx_view, mlx_slot.?));
             try t.expect(!mlx.engine.isOurs(mlx_slot.?));
-            try t.expectError(error.FixedBlocksHeld, writeFixed(&mlx_slot, src, &.{ 2, 2 }, s));
+            try expectError(error.FixedBlocksHeld, writeFixed(&mlx_slot, src, &.{ 2, 2 }, s));
             try t.expect(!mlx.engine.isOurs(mlx_slot.?));
             _ = core.takeRefusal();
         }
@@ -681,7 +682,7 @@ test "fixed_ring.writeFixed and encode_media.writeRows drop unsettled pending re
         errdefer core.abortWide();
         {
             // 1. writeFixed passes sole() check, then next.landed(s) fails on escaped_src: pending must be dropped.
-            try t.expectError(error.PlanEscape, writeFixed(&slot, escaped_src, &.{ 2, 2 }, s));
+            try expectError(error.PlanEscape, writeFixed(&slot, escaped_src, &.{ 2, 2 }, s));
             _ = core.takeRefusal();
             try t.expect(slot != null);
             try t.expectEqual(slot_ptr0, mlx.engine.storePointer(slot.?));
@@ -690,7 +691,7 @@ test "fixed_ring.writeFixed and encode_media.writeRows drop unsettled pending re
             const rvals = [_]f32{ 9, 8, 7, 6 };
             const rows = try mlx.newData(&rvals, &[_]c_int{ 1, 2, 2 }, .float32);
             defer _ = mlx.mlx_array_free(rows);
-            try t.expectError(error.PlanEscape, encode_media.writeRows(&media, 0, rows, 2, s));
+            try expectError(error.PlanEscape, encode_media.writeRows(&media, 0, rows, 2, s));
             _ = core.takeRefusal();
             try t.expectEqual(media_ptr0, mlx.engine.storePointer(media));
         }

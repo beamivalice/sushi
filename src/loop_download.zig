@@ -24,6 +24,7 @@ const model_settings = @import("model_settings.zig");
 const models_api = @import("models_api.zig");
 const pack_update = @import("pack_update.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -1632,7 +1633,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-qwen", model_dir, entry, false));
     waitJobDone();
     try testing.expect(!loop_spec.hasBakedAdapter(io, model_dir));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
     {
         var st = statusFor(a, io, model_dir, false, false);
         defer st.deinit(a);
@@ -1645,7 +1646,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-qwen", model_dir, entry, false));
     waitJobDone();
     try testing.expect(loop_spec.hasBakedAdapter(io, model_dir));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
     _ = try tmp.dir.statFile(io, "loop/" ++ loop_spec.meta_filename, .{});
     const inst_v1 = loop_spec.readInstalledInfo(a, io, model_dir, entry).?;
     try testing.expectEqualSlices(u8, &sha_v1, &inst_v1.fingerprint);
@@ -1662,7 +1663,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-qwen", model_dir, entry, true));
     waitJobDone();
     try testing.expect(loop_spec.hasBakedAdapter(io, model_dir));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
     const still_v1 = loop_spec.readInstalledInfo(a, io, model_dir, entry).?;
     try testing.expectEqualSlices(u8, &sha_v1, &still_v1.fingerprint);
     try testing.expectEqualStrings("v1-test", still_v1.version());
@@ -1672,7 +1673,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-qwen", model_dir, entry, true));
     waitJobDone();
     try testing.expect(loop_spec.hasBakedAdapter(io, model_dir));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.prev_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.prev_subdir, .{}));
     const inst_v2 = loop_spec.readInstalledInfo(a, io, model_dir, entry).?;
     try testing.expectEqualSlices(u8, &sha_v2, &inst_v2.fingerprint);
     try testing.expectEqualStrings("v2-test", inst_v2.version());
@@ -1688,7 +1689,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     _ = setenv("SUSHI_HF_ENDPOINT", "http://127.0.0.1:1", 1);
     try testing.expect(!(try checkOneUpstreamSync(io, idx)));
     stop();
-    try testing.expectError(error.ShuttingDown, checkOneUpstreamSync(io, idx));
+    try expectError(error.ShuttingDown, checkOneUpstreamSync(io, idx));
     start();
 }
 

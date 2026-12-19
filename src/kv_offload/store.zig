@@ -25,6 +25,7 @@ const builtin = @import("builtin");
 const io_util = @import("../io_util.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const timeline = @import("../timeline_trace.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const c = std.c;
 
@@ -1325,7 +1326,7 @@ test "store: write, coalesce under the flush cap, read back with CRC verificatio
     var junk = [_]u8{0xFF};
     try testing.expect(pwriteAll(loc.fd, &junk, loc.offset + 10));
     var got: [page_bytes]u8 = undefined;
-    try testing.expectError(error.BadChecksum, d.readAt(loc, &got));
+    try expectError(error.BadChecksum, d.readAt(loc, &got));
 }
 
 test "store: file offsets are u64 and stay exact past 4 GiB (sparse delta file)" {
@@ -1499,16 +1500,16 @@ test "store: seal promotes by rename, reopens and verifies; tampering is refused
     const len = fileLen(fd).?;
     var junk2 = [_]u8{0xAA};
     try testing.expect(pwriteAll(fd, &junk2, len - 5));
-    try testing.expectError(error.BadChecksum, st.openBase(41));
+    try expectError(error.BadChecksum, st.openBase(41));
     // Truncated file.
     try testing.expectEqual(@as(c_int, 0), c.ftruncate(fd, @intCast(len - 100)));
-    try testing.expectError(error.Truncated, st.openBase(41));
+    try expectError(error.Truncated, st.openBase(41));
     _ = c.close(fd);
-    try testing.expectError(error.NotFound, st.openBase(77));
+    try expectError(error.NotFound, st.openBase(77));
     // A reopened store with different geometry refuses the files.
     var st2 = try Store.open(testing.allocator, root, .{ .page_bytes = 8192, .layers = 3, .max_pages = 64, .gov = &gov });
     defer st2.close();
-    try testing.expectError(error.BadPageBytes, st2.openBase(41));
+    try expectError(error.BadPageBytes, st2.openBase(41));
 }
 
 test "store: base plus delta read, boundary hydration, rewind below the base, chained seal" {
@@ -1587,14 +1588,14 @@ test "store: symlinked kvp directory and symlinked page files are refused, never
     var link_b: [std.fs.max_path_bytes:0]u8 = undefined;
     const link = try std.fmt.bufPrintSentinel(&link_b, "{s}/kvp", .{root}, 0);
     try testing.expectEqual(@as(c_int, 0), c.symlink(decoy.ptr, link.ptr));
-    try testing.expectError(error.SymlinkRejected, testStore(root, &gov));
+    try expectError(error.SymlinkRejected, testStore(root, &gov));
     try testing.expectEqual(@as(c_int, 0), c.unlink(link.ptr));
 
     // 2. A plain file squatting on `kvp`.
     const fd = c.open(link.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c.mode_t, 0o600));
     try testing.expect(fd >= 0);
     _ = c.close(fd);
-    try testing.expectError(error.DirInvalid, testStore(root, &gov));
+    try expectError(error.DirInvalid, testStore(root, &gov));
     try testing.expectEqual(@as(c_int, 0), c.unlink(link.ptr));
 
     // 3. Inside a good `kvp/`: a symlink where the live file would be created, and where an entry is read.
@@ -1613,7 +1614,7 @@ test "store: symlinked kvp directory and symlinked page files are refused, never
     var l3_b: [std.fs.max_path_bytes:0]u8 = undefined;
     const l3 = try std.fmt.bufPrintSentinel(&l3_b, "{s}/kvp/e9.kvp", .{root}, 0);
     try testing.expectEqual(@as(c_int, 0), c.symlink(victim.ptr, l3.ptr));
-    try testing.expectError(error.SymlinkRejected, st.openBase(9));
+    try expectError(error.SymlinkRejected, st.openBase(9));
     // The victim was never touched.
     const vr = c.open(victim.ptr, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
     defer _ = c.close(vr);
@@ -1657,7 +1658,7 @@ test "store: orphan GC removes dead live files, temp files and half-promoted ent
     try testing.expectEqual(@as(u32, 1), stats2.removed_orphan_entries);
     try testing.expect(!pathExists(root, "e5.kvp") and !pathExists(root, "e5.kvi"));
     const b = st.openBase(5);
-    try testing.expectError(error.NotFound, b);
+    try expectError(error.NotFound, b);
 }
 
 test "store: abandon removes the live file; deleteEntry removes both halves" {
@@ -1710,7 +1711,7 @@ test "store: statSealed reads a sealed pair's sizes and chain without a page rea
     const info_b = try statSealed(st.dir_fd, 12);
     try testing.expectEqual(@as(u64, 11), info_b.base_entry_id);
     try testing.expectEqual(@as(u32, 6), info_b.base_pages);
-    try testing.expectError(error.NotFound, statSealed(st.dir_fd, 13));
+    try expectError(error.NotFound, statSealed(st.dir_fd, 13));
     // The dir-level helpers agree with the Store's.
     const fds = try openEntryRO(st.dir_fd, 11);
     _ = c.close(fds.kvp_fd);
@@ -1728,7 +1729,7 @@ test "store: statSealed reads a sealed pair's sizes and chain without a page rea
     _ = try statSealed(st.dir_fd, 20);
     restoreLive(st.dir_fd, "live_r3_g77.kvp", 20);
     try testing.expect(pathExists(root, "live_r3_g77.kvp") and !pathExists(root, "e20.kvp"));
-    try testing.expectError(error.InvalidArgument, adoptLive(st.dir_fd, "../x.kvp", 20));
+    try expectError(error.InvalidArgument, adoptLive(st.dir_fd, "../x.kvp", 20));
     unlinkEntry(st.dir_fd, 11);
     try testing.expect(!pathExists(root, "e11.kvp") and !pathExists(root, "e11.kvi"));
 }
@@ -1812,16 +1813,16 @@ test "kv_offload: sealed index overflow and incompatible parent geometry are rej
         if (i == 0) h.page_bytes *= 2 else h.layers += 1;
         h.encode(&hb);
         try testing.expect(pwriteAll(fd, &hb, 0));
-        try testing.expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd, 2, 0));
+        try expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd, 2, 0));
     }
     var h = original;
     h.layers = std.math.maxInt(u32);
     h.max_pages = std.math.maxInt(u32);
     h.encode(&hb);
     try testing.expect(pwriteAll(fd, &hb, 0));
-    try testing.expectError(error.BadPageBytes, statSealed(st.dir_fd, 2));
-    try testing.expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd, 2, 0));
-    try testing.expectError(error.InvalidArgument, Store.open(testing.allocator, root, .{ .layers = h.layers, .max_pages = h.max_pages }));
+    try expectError(error.BadPageBytes, statSealed(st.dir_fd, 2));
+    try expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd, 2, 0));
+    try expectError(error.InvalidArgument, Store.open(testing.allocator, root, .{ .layers = h.layers, .max_pages = h.max_pages }));
 }
 
 fn countOpenFds() !usize {
@@ -1904,9 +1905,9 @@ test "store: openBase and openBaseAtDir release all chain descriptors on close a
         var bad_hb: [header_bytes]u8 = undefined;
         bad.encode(&bad_hb);
         try testing.expect(pwriteAll(kvp_fd, &bad_hb, 0));
-        try testing.expectError(error.BadPageBytes, st.openBase(3));
+        try expectError(error.BadPageBytes, st.openBase(3));
         try testing.expectEqual(before + 1, try countOpenFds());
-        try testing.expectError(error.BadPageBytes, Store.openBaseAtDir(testing.allocator, dir, 3));
+        try expectError(error.BadPageBytes, Store.openBaseAtDir(testing.allocator, dir, 3));
         try testing.expectEqual(before + 1, try countOpenFds());
 
         // Self-cycle in chain walk must also release all descriptors.
@@ -1914,9 +1915,9 @@ test "store: openBase and openBaseAtDir release all chain descriptors on close a
         cyc.base_entry_id = 3;
         cyc.encode(&bad_hb);
         try testing.expect(pwriteAll(kvp_fd, &bad_hb, 0));
-        try testing.expectError(error.ChainTooDeep, st.openBase(3));
+        try expectError(error.ChainTooDeep, st.openBase(3));
         try testing.expectEqual(before + 1, try countOpenFds());
-        try testing.expectError(error.ChainTooDeep, Store.openBaseAtDir(testing.allocator, dir, 3));
+        try expectError(error.ChainTooDeep, Store.openBaseAtDir(testing.allocator, dir, 3));
         try testing.expectEqual(before + 1, try countOpenFds());
     }
     try testing.expectEqual(before, try countOpenFds());
@@ -1924,22 +1925,22 @@ test "store: openBase and openBaseAtDir release all chain descriptors on close a
     // Keep all headers readable so both parents open before the leaf index fails.
     const fd3 = try st.openNoFollow("e3.kvi", .{ .ACCMODE = .WRONLY, .TRUNC = true });
     _ = c.close(fd3);
-    try testing.expectError(error.Truncated, st.openBase(3));
+    try expectError(error.Truncated, st.openBase(3));
     try testing.expectEqual(before, try countOpenFds());
-    try testing.expectError(error.Truncated, Store.openBaseAtDir(testing.allocator, dir, 3));
+    try expectError(error.Truncated, Store.openBaseAtDir(testing.allocator, dir, 3));
     try testing.expectEqual(before, try countOpenFds());
 
     // Mid-chain index failure: root opens, entry 2 fails before leaf is opened.
     const fd2 = try st.openNoFollow("e2.kvi", .{ .ACCMODE = .WRONLY, .TRUNC = true });
     _ = c.close(fd2);
-    try testing.expectError(error.Truncated, st.openBase(3));
+    try expectError(error.Truncated, st.openBase(3));
     try testing.expectEqual(before, try countOpenFds());
-    try testing.expectError(error.Truncated, Store.openBaseAtDir(testing.allocator, dir, 3));
+    try expectError(error.Truncated, Store.openBaseAtDir(testing.allocator, dir, 3));
     try testing.expectEqual(before, try countOpenFds());
 
     st.deleteEntry(1);
-    try testing.expectError(error.NotFound, st.openBase(3));
+    try expectError(error.NotFound, st.openBase(3));
     try testing.expectEqual(before, try countOpenFds());
-    try testing.expectError(error.NotFound, Store.openBaseAtDir(testing.allocator, dir, 3));
+    try expectError(error.NotFound, Store.openBaseAtDir(testing.allocator, dir, 3));
     try testing.expectEqual(before, try countOpenFds());
 }

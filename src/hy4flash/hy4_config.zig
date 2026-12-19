@@ -5,6 +5,7 @@ const std = @import("std");
 const census = @import("hy4_census.zig");
 const engram_store = @import("../engram_store.zig");
 const log = @import("../log.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const max_layers = 64;
 pub const max_engram = 4;
@@ -694,12 +695,12 @@ test "hy4 config: a form the release does not take is refused by name" {
         .{ "\"engram_n_head_per_ngram\": 8", "\"engram_n_head_per_ngram\": 2147483649" },
         .{ "\"num_hidden_layers\": 27", "\"num_hidden_layers\": 0" },
     };
-    for (edits) |e| try testing.expectError(error.UnsupportedHy4Config, parseEdited(e[0], e[1]));
+    for (edits) |e| try expectError(error.UnsupportedHy4Config, parseEdited(e[0], e[1]));
 }
 
 test "hy4 config: a swiglu_limit the STQ clamp cannot narrow to c_int is refused" {
     // `hy4_stq.routed` does `@intFromFloat(limit)` into a `c_int`: 1e30 trapped there.
-    try testing.expectError(error.UnsupportedHy4Config, parseEdited("\"swiglu_limit\": 10.0", "\"swiglu_limit\": 1e30"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"swiglu_limit\": 10.0", "\"swiglu_limit\": 1e30"));
     // The largest whole f32 below maxInt(c_int) still narrows cleanly.
     const c = try parseEdited("\"swiglu_limit\": 10.0", "\"swiglu_limit\": 2147483520.0");
     try testing.expectEqual(@as(f32, 2147483520.0), c.swiglu_limit);
@@ -744,21 +745,21 @@ test "hy4 config: a pack's vision_quant reads as affine 8 at the tower's group, 
     }) |bad| {
         const q = try stamp.of(bad[0], bad[1]);
         defer a.free(q);
-        try testing.expectError(error.UnsupportedHy4Config, stamp.parse(q));
+        try expectError(error.UnsupportedHy4Config, stamp.parse(q));
     }
     for ([_][]const u8{
         "{\"format\": \"affine\", \"bits\": 4, \"group_size\": 128, \"bf16_kept\": []}",
         "{\"format\": \"stq\", \"bits\": 8, \"group_size\": 128, \"bf16_kept\": []}",
         "{\"format\": \"affine\", \"bits\": 8, \"group_size\": 128}",
         "\"affine8\"",
-    }) |bad| try testing.expectError(error.UnsupportedHy4Config, stamp.parse(bad));
+    }) |bad| try expectError(error.UnsupportedHy4Config, stamp.parse(bad));
     const no_tower = try std.mem.concat(a, u8, &.{ release_config[0..std.mem.indexOf(u8, release_config, " \"vision_config\"").?], release_config[std.mem.indexOf(u8, release_config, " \"text_config\"").?..] });
     defer a.free(no_tower);
     try testing.expectEqual(@as(?Vision, null), (try parseText(no_tower)).vision);
     const at_no = std.mem.indexOf(u8, no_tower, at).? + at.len;
     const quant_no_tower = try std.mem.concat(a, u8, &.{ no_tower[0..at_no], " \"vision_quant\": {\"format\": \"affine\", \"bits\": 8, \"group_size\": 128, \"bf16_kept\": []},", no_tower[at_no..] });
     defer a.free(quant_no_tower);
-    try testing.expectError(error.UnsupportedHy4Config, parseText(quant_no_tower));
+    try expectError(error.UnsupportedHy4Config, parseText(quant_no_tower));
     // The release's 1152 takes 128; the tiny's 32 takes 32.
     for ([_][2]u32{ .{ 1152, 128 }, .{ 32, 32 }, .{ 64, 64 }, .{ 96, 32 } }) |w| try testing.expectEqual(@as(?u32, w[1]), visionGroup(w[0]));
     try testing.expectEqual(@as(?u32, null), visionGroup(100));

@@ -9,6 +9,7 @@ const Arr = mlx.mlx_array;
 const fp8_block = @import("../fp8_block.zig");
 const fp8_int8_nax = @import("../fp8_int8_nax.zig");
 const affine_int8_nax = @import("../affine_int8_nax.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// Every GLM fast kernel defers to its reference arm.
 pub var reference_numerics = false;
@@ -848,7 +849,7 @@ test "GLM KDA loader refuses broadcast norms and malformed preserved tensors" {
         const cfg = model.ModelConfig{ .hidden_size = 128, .linear_key_head_dim = 128, .linear_num_value_heads = 1, .linear_conv_kernel_dim = 4 };
         if (bad == 4) {
             _ = try KdaLayer.load(&weights, "a", &cfg);
-        } else try std.testing.expectError(error.InvalidGlmKdaWeight, KdaLayer.load(&weights, "a", &cfg));
+        } else try expectError(error.InvalidGlmKdaWeight, KdaLayer.load(&weights, "a", &cfg));
     }
 }
 
@@ -860,7 +861,7 @@ test "GLM HC loader preserves BF16 matrix and requires FP32 coefficients" {
         try putValidationWeight(&weights, "a.hc_attn_scale", &.{3}, if (rounded) .bfloat16 else .float32);
         try putValidationWeight(&weights, "a.hc_attn_base", &.{24}, .float32);
         if (rounded) {
-            try std.testing.expectError(error.InvalidGlmHc, Hc.load(&weights, "a", "hc_attn", 128));
+            try expectError(error.InvalidGlmHc, Hc.load(&weights, "a", "hc_attn", 128));
         } else {
             const hc = try Hc.load(&weights, "a", "hc_attn", 128);
             try std.testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(hc.w));
@@ -1266,10 +1267,10 @@ test "GLM model A6 stored projection transpose and embedding rows preserve geome
     try mlx.check(mlx.mlx_array_eval(selected));
     try mlx.check(mlx.mlx_array_eval(expected));
     try std.testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(expected).?[0..256], mlx.mlx_array_data_bfloat16(selected).?[0..256]);
-    try std.testing.expectError(error.InvalidGlmLinear, Linear.load(&weights, "p", 256));
-    try std.testing.expectError(error.InvalidAffine, storedAffineBits(try ops.zeros(&.{ 4, 25 }, .uint32), linear.scales, linear.biases));
-    try std.testing.expectError(error.InvalidAffine, storedAffineBits(try ops.zeros(&.{ 4, 16 }, .uint32), linear.scales, linear.biases));
-    try std.testing.expectError(error.InvalidAffine, storedAffineBits(linear.w, linear.scales, try ops.zeros(&.{ 4, 2 }, .bfloat16)));
+    try expectError(error.InvalidGlmLinear, Linear.load(&weights, "p", 256));
+    try expectError(error.InvalidAffine, storedAffineBits(try ops.zeros(&.{ 4, 25 }, .uint32), linear.scales, linear.biases));
+    try expectError(error.InvalidAffine, storedAffineBits(try ops.zeros(&.{ 4, 16 }, .uint32), linear.scales, linear.biases));
+    try expectError(error.InvalidAffine, storedAffineBits(linear.w, linear.scales, try ops.zeros(&.{ 4, 2 }, .bfloat16)));
 }
 
 test "GLM model A5 stored projection dequantizes to its codes and applies through the generic quantized matmul" {
@@ -1305,7 +1306,7 @@ test "GLM model A5 stored projection dequantizes to its codes and applies throug
         for (values[row * 128 ..][0..128]) |v| want += v;
         try std.testing.expectApproxEqAbs(want, mlx.mlx_array_data_float32(y).?[row], 0.5);
     }
-    try std.testing.expectError(error.InvalidAffine, storedAffineBits(try ops.zeros(&.{ 4, 28 }, .uint32), linear.scales, linear.biases));
+    try expectError(error.InvalidAffine, storedAffineBits(try ops.zeros(&.{ 4, 28 }, .uint32), linear.scales, linear.biases));
 }
 
 test "GLM FP8 projection follows MiMo source arithmetic at decode and prefill widths" {

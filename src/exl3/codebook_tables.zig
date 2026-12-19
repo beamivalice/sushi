@@ -16,6 +16,7 @@
 //! kernel changes.
 const std = @import("std");
 const format = @import("expert_exl3.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// The range of the tables from before K8 (n = 24..64), which PAIR1's compiled rows still cover.
 const k4_lo: u32 = 24;
@@ -437,24 +438,23 @@ test "a config names its table and every refusal is named" {
         // spec1-w15 and spec1-w16 before they grew to n = 16..128: re-stamped by tool.
         .{ .raw = "{\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"2ac2594d\"}", .cb = .spec1, .w = .w15, .want = error.Exl3CodebookTableLegacyConfig },
         .{ .raw = "{\"codebook_table\":\"spec1-w16\",\"codebook_digest\":\"753ffa03\"}", .cb = .spec1, .w = .w16, .want = error.Exl3CodebookTableLegacyConfig },
-    }) |c| try t.expectError(c.want, resolveText(c.raw, c.cb, c.w));
+    }) |c| try expectError(c.want, resolveText(c.raw, c.cb, c.w));
 }
 
 test "every name a table went by before STD1, SPEC1 and PAIR1 is refused as a legacy config, whatever its digest" {
-    const t = std.testing;
     for (legacy_table_names) |old| {
         var buf: [128]u8 = undefined;
         const raw = try std.fmt.bufPrint(&buf, "{{\"codebook_table\":\"{s}\",\"codebook_digest\":\"c5dba171\"}}", .{old});
-        for ([_]format.Codebook{ .std1, .spec1, .pair1 }) |cb| try t.expectError(error.Exl3CodebookTableLegacyConfig, resolveText(raw, cb, .w15));
+        for ([_]format.Codebook{ .std1, .spec1, .pair1 }) |cb| try expectError(error.Exl3CodebookTableLegacyConfig, resolveText(raw, cb, .w15));
     }
-    try t.expectError(error.Exl3CodebookTableLegacyConfig, resolveText("{\"codebook_table\":\"s1-w15-v2\"}", .spec1, .w15));
+    try expectError(error.Exl3CodebookTableLegacyConfig, resolveText("{\"codebook_table\":\"s1-w15-v2\"}", .spec1, .w15));
     // The window-15 partial table was removed, so its old names are no table at all: nothing may alias it to spec1-w15.
     for ([_][]const u8{ "s1-w15-partial", "sushi1-w15-partial", "beta-w15-partial", "spec1-w15-partial" }) |gone| {
         var buf: [128]u8 = undefined;
         const raw = try std.fmt.bufPrint(&buf, "{{\"codebook_table\":\"{s}\",\"codebook_digest\":\"c1a1db2c\"}}", .{gone});
-        try t.expectError(error.Exl3CodebookTableUnknown, resolveText(raw, .spec1, .w15));
+        try expectError(error.Exl3CodebookTableUnknown, resolveText(raw, .spec1, .w15));
     }
-    try t.expectError(error.Exl3CodebookTableUnknown, resolveText("{\"codebook_table\":\"spec1-w15-v2\"}", .spec1, .w15));
+    try expectError(error.Exl3CodebookTableUnknown, resolveText("{\"codebook_table\":\"spec1-w15-v2\"}", .spec1, .w15));
 }
 
 test "std1 is the one pair at every rate and decodes at every window" {

@@ -3,6 +3,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const metal_def = @import("../metal_def.zig");
 const primitive = @import("glm5_next.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 
@@ -465,7 +466,7 @@ test "GLM DFlash KDA layer tree and replay equal serial ancestor forwards" {
             try equalArray(one_state.conv_state, states[0].conv_state, s);
             try equalArray(one_state.ssm_state, states[0].ssm_state, s);
         }
-        try std.testing.expectError(error.InvalidGlmDraftTree, all.tape.replay(&.{ 0, 1, 4 }, s));
+        try expectError(error.InvalidGlmDraftTree, all.tape.replay(&.{ 0, 1, 4 }, s));
         const replay = try all.tape.replay(&.{ 0, 2, 4 }, s);
         defer _ = mlx.mlx_array_free(replay.conv_state);
         defer _ = mlx.mlx_array_free(replay.ssm_state);

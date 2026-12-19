@@ -1,4 +1,14 @@
 const std = @import("std");
+fn expectError(expected: anyerror, actual: anytype) !void {
+    if (actual) |_| {
+        const Payload = @typeInfo(@TypeOf(actual)).error_union.payload;
+        std.debug.print("expected error.{s}, found a {s}\n", .{ @errorName(expected), @typeName(Payload) });
+        return error.TestExpectedError;
+    } else |err| if (err != expected) {
+        std.debug.print("expected error.{s}, found error.{s}\n", .{ @errorName(expected), @errorName(err) });
+        return error.TestUnexpectedError;
+    }
+}
 
 pub fn startDecode(
     decoding: *std.ArrayList(std.Thread),
@@ -21,7 +31,7 @@ test "convert: tracking OOM prevents decode spawn" {
     };
     var decoding: std.ArrayList(std.Thread) = .empty;
     defer decoding.deinit(std.testing.failing_allocator);
-    try std.testing.expectError(error.OutOfMemory, startDecode(&decoding, std.testing.failing_allocator, Probe.spawn, {}, .{}));
+    try expectError(error.OutOfMemory, startDecode(&decoding, std.testing.failing_allocator, Probe.spawn, {}, .{}));
     try std.testing.expectEqual(0, decoding.items.len);
 }
 
@@ -48,7 +58,7 @@ test "convert: spawn failure after capacity reservation leaves decoding empty" {
     };
     var decoding: std.ArrayList(std.Thread) = .empty;
     defer decoding.deinit(std.testing.allocator);
-    try std.testing.expectError(
+    try expectError(
         error.SystemResources,
         startDecode(&decoding, std.testing.allocator, FailSpawn.spawn, {}, .{}),
     );

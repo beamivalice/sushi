@@ -21,6 +21,7 @@ const trunk = @import("trunk.zig");
 const trunk_stq = @import("trunk_stq.zig");
 const stq_tensor = @import("stq_tensor.zig");
 const vision_affine = @import("vision_affine.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const version = "sushi-encoder-1";
 const capture_budget_bytes: u64 = 8 << 30;
@@ -2113,7 +2114,7 @@ test "convert cli: defaults and every flag parse" {
     try t.expectEqual(driver.TrunkMode.gptq, o.trunk);
     try t.expectEqual(driver.TrunkMode.stored, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "stored" })).trunk);
     try t.expectEqual(driver.TrunkMode.rtn, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "rtn" })).trunk);
-    try t.expectError(error.BadFlagValue, expectParse(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "served" }));
+    try expectError(error.BadFlagValue, expectParse(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "served" }));
     try t.expectEqual(@as(u32, 16), o.batch);
     try t.expectEqual(gpu_factor.Precision.f64, o.factor_precision);
     try t.expectEqual(@as(u32, 64), o.pin_pass);
@@ -2169,23 +2170,23 @@ test "convert cli: a bad value, an unknown flag or a missing piece is refused be
     for (bad_values) |pair| {
         var diag = Diag{};
         const args = base ++ [_][]const u8{ pair[0], pair[1] };
-        try t.expectError(error.BadFlagValue, parseArgs(&args, &diag));
+        try expectError(error.BadFlagValue, parseArgs(&args, &diag));
         try t.expectEqualStrings(pair[0], diag.flag);
         try t.expectEqual(Subcommand.pack, diag.subcommand);
     }
     var diag = Diag{};
-    try t.expectError(error.UnknownFlag, parseArgs(&(base ++ [_][]const u8{"--attn-k"}), &diag));
+    try expectError(error.UnknownFlag, parseArgs(&(base ++ [_][]const u8{"--attn-k"}), &diag));
     try t.expectEqualStrings("--attn-k", diag.flag);
-    try t.expectError(error.MissingFlagValue, parseArgs(&(base ++ [_][]const u8{"--window"}), null));
-    try t.expectError(error.MissingModel, parseArgs(&.{ "pack", "--out", "o" }, null));
-    try t.expectError(error.MissingOut, parseArgs(&.{ "pack", "--model", "m" }, null));
-    try t.expectError(error.CodebookTableMismatch, parseArgs(&(base ++ [_][]const u8{ "--expert-codebook-table", "spec1-w15" }), null));
-    try t.expectError(error.CalibWindowsMissing, parseArgs(&(base ++ [_][]const u8{ "--calib-ids", "t.u32" }), null));
-    try t.expectError(error.CalibSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--calib-ids", "t.u32", "--calib-windows", "w.json", "--calib", "c.txt" }), null));
+    try expectError(error.MissingFlagValue, parseArgs(&(base ++ [_][]const u8{"--window"}), null));
+    try expectError(error.MissingModel, parseArgs(&.{ "pack", "--out", "o" }, null));
+    try expectError(error.MissingOut, parseArgs(&.{ "pack", "--model", "m" }, null));
+    try expectError(error.CodebookTableMismatch, parseArgs(&(base ++ [_][]const u8{ "--expert-codebook-table", "spec1-w15" }), null));
+    try expectError(error.CalibWindowsMissing, parseArgs(&(base ++ [_][]const u8{ "--calib-ids", "t.u32" }), null));
+    try expectError(error.CalibSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--calib-ids", "t.u32", "--calib-windows", "w.json", "--calib", "c.txt" }), null));
     for ([_][]const u8{ "gguf", "exl3", "stq", "vision-affine8", "convert" }) |bad_cmd| {
-        try t.expectError(error.UnknownSubcommand, parseArgs(&.{bad_cmd}, null));
+        try expectError(error.UnknownSubcommand, parseArgs(&.{bad_cmd}, null));
     }
-    try t.expectError(error.MissingSubcommand, parseArgs(&.{}, null));
+    try expectError(error.MissingSubcommand, parseArgs(&.{}, null));
 }
 
 test "convert cli: pair1 runs at window 16 under pair1-w16-v1, and refuses another window or rate by name" {
@@ -2197,11 +2198,11 @@ test "convert cli: pair1 runs at window 16 under pair1-w16-v1, and refuses anoth
     try t.expectEqualStrings("pair1-w16-v1", o.expert_codebook_table.?.name);
     try t.expectEqual(@as(u32, 28), o.experts_n);
     _ = try expectParse(&(base ++ [_][]const u8{ "--window", "16", "--expert-codebook-table", "pair1-w16-v1", "--experts-k", "4" }));
-    try t.expectError(error.Pair1WindowNot16, parseArgs(&(base ++ [_][]const u8{ "--window", "15" }), null));
-    try t.expectError(error.Pair1RateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--experts-k", "4.5" }), null));
-    try t.expectError(error.Pair1RateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--experts-k", "8" }), null));
-    try t.expectError(error.CodebookTableMismatch, parseArgs(&(base ++ [_][]const u8{ "--expert-codebook-table", "spec1-w16" }), null));
-    try t.expectError(error.CodebookTableMismatch, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "spec1", "--expert-codebook-table", "pair1-w16-v1" }, null));
+    try expectError(error.Pair1WindowNot16, parseArgs(&(base ++ [_][]const u8{ "--window", "15" }), null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--experts-k", "4.5" }), null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--experts-k", "8" }), null));
+    try expectError(error.CodebookTableMismatch, parseArgs(&(base ++ [_][]const u8{ "--expert-codebook-table", "spec1-w16" }), null));
+    try expectError(error.CodebookTableMismatch, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "spec1", "--expert-codebook-table", "pair1-w16-v1" }, null));
 }
 
 test "convert cli: accepts bare and stq-prefixed pair1/spec1 and refuses retired codebooks" {
@@ -2222,14 +2223,14 @@ test "convert cli: accepts bare and stq-prefixed pair1/spec1 and refuses retired
 
     for ([_][]const u8{ "mcg", "mul1", "std1", "alpha", "exl3-mcg", "exl3-mul1", "stq-std1", "stq-mcg", "stq-mul1", "exl3-std1", "exl3-spec1", "exl3-pair1", "exl3-alpha", "stq-alpha", "exl3-", "stq-" }) |bad| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--expert-codebook", bad }), &diag));
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--expert-codebook", bad }), &diag));
         try t.expectEqualStrings("--expert-codebook", diag.flag);
-        try t.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--trunk", "stq", "--trunk-codebook", bad }), null));
-        try t.expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", bad }, null));
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--trunk", "stq", "--trunk-codebook", bad }), null));
+        try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", bad }, null));
     }
     for ([_][]const u8{ "--codebook", "--codebook-table" }) |old| {
         var diag = Diag{};
-        try t.expectError(error.UnknownFlag, parseArgs(&(base ++ [_][]const u8{ old, "spec1" }), &diag));
+        try expectError(error.UnknownFlag, parseArgs(&(base ++ [_][]const u8{ old, "spec1" }), &diag));
         try t.expectEqualStrings(old, diag.flag);
     }
 }
@@ -2246,15 +2247,15 @@ test "convert cli: the trunk codec defaults to spec1 spec1-w15, needs --trunk st
     try t.expectEqual(format.Codebook.pair1, given.expert_codebook);
     try t.expectEqual(format.Window.w15, given.trunk_decode.window);
 
-    try t.expectError(error.TrunkCodebookNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk-codebook", "spec1" }), null));
-    try t.expectError(error.TrunkCodebookNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk-codebook-table", "spec1-w15" }), null));
-    try t.expectError(error.TrunkCodebookNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk", "gptq", "--trunk-codebook", "spec1" }), null));
-    try t.expectError(error.TrunkCodebookUnsupported, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook", "pair1" }), null));
-    try t.expectError(error.TrunkCodebookUnsupported, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook", "stq-pair1" }), null));
-    try t.expectError(error.CodebookTableMismatch, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook-table", "pair1-w16-v1" }), null));
-    try t.expectError(error.TrunkCodebookTableUnsupported, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook-table", "spec1-w16" }), null));
-    try t.expectError(error.BadFlagValue, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook-table", "std1" }), null));
-    try t.expectError(error.BadFlagValue, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook-table", "spec1-nope" }), null));
+    try expectError(error.TrunkCodebookNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk-codebook", "spec1" }), null));
+    try expectError(error.TrunkCodebookNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk-codebook-table", "spec1-w15" }), null));
+    try expectError(error.TrunkCodebookNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk", "gptq", "--trunk-codebook", "spec1" }), null));
+    try expectError(error.TrunkCodebookUnsupported, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook", "pair1" }), null));
+    try expectError(error.TrunkCodebookUnsupported, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook", "stq-pair1" }), null));
+    try expectError(error.CodebookTableMismatch, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook-table", "pair1-w16-v1" }), null));
+    try expectError(error.TrunkCodebookTableUnsupported, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook-table", "spec1-w16" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook-table", "std1" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(stq ++ [_][]const u8{ "--trunk-codebook-table", "spec1-nope" }), null));
 }
 
 test "convert cli: --trunk-k picks the STQ trunk's rate, 4 by default, and needs --trunk stq" {
@@ -2267,11 +2268,11 @@ test "convert cli: --trunk-k picks the STQ trunk's rate, 4 by default, and needs
     try t.expectEqual(@as(u32, 96), (try expectParse(&(stq ++ [_][]const u8{ "--trunk-k", "6" }))).trunk_rate.n);
     for ([_][]const u8{ "3", "7", "8", "6.0", "x" }) |bad| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&(stq ++ [_][]const u8{ "--trunk-k", bad }), &diag));
+        try expectError(error.BadFlagValue, parseArgs(&(stq ++ [_][]const u8{ "--trunk-k", bad }), &diag));
         try t.expectEqualStrings("--trunk-k", diag.flag);
     }
-    try t.expectError(error.TrunkKNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk-k", "6" }), null));
-    try t.expectError(error.TrunkKNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk", "gptq", "--trunk-k", "4" }), null));
+    try expectError(error.TrunkKNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk-k", "6" }), null));
+    try expectError(error.TrunkKNeedsStq, parseArgs(&(base ++ [_][]const u8{ "--trunk", "gptq", "--trunk-k", "4" }), null));
 }
 
 test "convert cli: --drafter-k picks the drafter's bank rate, 4, 5 or 6, unset by default" {
@@ -2283,7 +2284,7 @@ test "convert cli: --drafter-k picks the drafter's bank rate, 4, 5 or 6, unset b
     try t.expectEqual(@as(u32, 96), (try expectParse(&(base ++ [_][]const u8{ "--drafter-k", "6" }))).drafter_rate.?.n);
     for ([_][]const u8{ "3", "7", "x" }) |bad| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--drafter-k", bad }), &diag));
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--drafter-k", bad }), &diag));
         try t.expectEqualStrings("--drafter-k", diag.flag);
     }
 }
@@ -2296,10 +2297,10 @@ test "convert cli: --drafter-experts-k picks the drafter's routed-expert rate on
     try t.expectEqual(@as(u32, 32), (try expectParse(&(base ++ [_][]const u8{ "--drafter-experts-k", "2" }))).drafter_experts_n.?);
     for ([_][]const u8{ "1.25", "2.51", "x" }) |bad| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--drafter-experts-k", bad }), &diag));
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--drafter-experts-k", bad }), &diag));
         try t.expectEqualStrings("--drafter-experts-k", diag.flag);
     }
-    try t.expectError(error.Pair1DrafterRateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--drafter-experts-k", "4.5" }), null));
+    try expectError(error.Pair1DrafterRateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--drafter-experts-k", "4.5" }), null));
 }
 
 test "convert cli: the rate flags become the recipe's rates, and the recipe's own where unset" {
@@ -2361,7 +2362,7 @@ test "convert cli: --layer-cooldown and --cpu-threads default to off and parse w
     };
     for (bad_values) |pair| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ pair[0], pair[1] }), &diag));
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ pair[0], pair[1] }), &diag));
         try t.expectEqualStrings(pair[0], diag.flag);
     }
 }
@@ -2369,8 +2370,8 @@ test "convert cli: --layer-cooldown and --cpu-threads default to off and parse w
 test "convert cli: stored boundaries beside an explicit --target none are refused, beside no --target or compensated they are not" {
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o", "--target-boundaries", "tb" };
-    try t.expectError(error.TargetNoneWithBoundaries, parseArgs(&(base ++ [_][]const u8{ "--target", "none" }), null));
-    try t.expectError(error.TargetNoneWithBoundaries, parseArgs(&.{ "pack", "--target", "none", "--model", "m", "--out", "o", "--target-boundaries", "tb" }, null));
+    try expectError(error.TargetNoneWithBoundaries, parseArgs(&(base ++ [_][]const u8{ "--target", "none" }), null));
+    try expectError(error.TargetNoneWithBoundaries, parseArgs(&.{ "pack", "--target", "none", "--model", "m", "--out", "o", "--target-boundaries", "tb" }, null));
     try t.expect((try expectParse(&base)).target == null);
     try t.expectEqual(Target.compensated, (try expectParse(&(base ++ [_][]const u8{ "--target", "compensated" }))).target.?);
     try t.expectEqual(Target.none, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--target", "none" })).target.?);
@@ -2413,12 +2414,12 @@ test "convert cli: vision takes --pack (or --model alias) and --out, and no flag
     try t.expectEqual(Subcommand.pack, (try expectParse(&.{ "pack", "--model", "m", "--out", "o" })).subcommand);
     try t.expect((try expectParse(&.{ "vision", "--help" })).help);
     var diag = Diag{};
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "vision", "--pack", "m", "--out", "o", "--experts-k", "4" }, &diag));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "vision", "--pack", "m", "--out", "o", "--experts-k", "4" }, &diag));
     try t.expectEqualStrings("--experts-k", diag.flag);
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "vision", "--pack", "m", "--out", "o", "--resume" }, null));
-    try t.expectError(error.MissingOut, parseArgs(&.{ "vision", "--pack", "m" }, null));
-    try t.expectError(error.MissingModel, parseArgs(&.{ "vision", "--out", "o" }, null));
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "vision", "--pack" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "vision", "--pack", "m", "--out", "o", "--resume" }, null));
+    try expectError(error.MissingOut, parseArgs(&.{ "vision", "--pack", "m" }, null));
+    try expectError(error.MissingModel, parseArgs(&.{ "vision", "--out", "o" }, null));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "vision", "--pack" }, null));
 }
 
 test "convert cli: quant, dequant, and verify parse their clean verbs and defaults" {
@@ -2468,25 +2469,25 @@ test "convert cli: quant, dequant, and verify parse their clean verbs and defaul
     try t.expectEqual(Subcommand.verify, ver.subcommand);
     try t.expectEqual(stq_tensor.Mode.verify, ver.stq.mode);
 
-    try t.expectError(error.MissingIn, parseArgs(&.{ "quant", "--out", "b" }, null));
-    try t.expectError(error.MissingOut, parseArgs(&.{ "quant", "--in", "a" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--dequantize", "--in", "a", "--out", "b" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--verify", "--in", "a", "--stq", "b" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--dequantize" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--verify" }, null));
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out" }, null));
-    try t.expectError(error.MissingIn, parseArgs(&.{ "dequant", "--out", "b" }, null));
-    try t.expectError(error.MissingOut, parseArgs(&.{ "dequant", "--in", "a" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "dequant", "--in", "a", "--out", "b", "--k", "4" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "dequant", "--in", "a", "--out", "b", "--bogus" }, null));
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "dequant", "--in", "a", "--dtype" }, null));
-    try t.expectError(error.MissingIn, parseArgs(&.{ "verify", "--stq", "b" }, null));
-    try t.expectError(error.MissingStq, parseArgs(&.{ "verify", "--in", "a" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "verify", "--in", "a", "--stq", "b", "--out", "c" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "verify", "--in", "a", "--stq", "b", "--bogus" }, null));
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "verify", "--in", "a", "--stq" }, null));
-    try t.expectError(error.Pair1WindowNot16, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--window", "15" }, null));
-    try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, null));
+    try expectError(error.MissingIn, parseArgs(&.{ "quant", "--out", "b" }, null));
+    try expectError(error.MissingOut, parseArgs(&.{ "quant", "--in", "a" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--dequantize", "--in", "a", "--out", "b" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--verify", "--in", "a", "--stq", "b" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--dequantize" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--verify" }, null));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out" }, null));
+    try expectError(error.MissingIn, parseArgs(&.{ "dequant", "--out", "b" }, null));
+    try expectError(error.MissingOut, parseArgs(&.{ "dequant", "--in", "a" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "dequant", "--in", "a", "--out", "b", "--k", "4" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "dequant", "--in", "a", "--out", "b", "--bogus" }, null));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "dequant", "--in", "a", "--dtype" }, null));
+    try expectError(error.MissingIn, parseArgs(&.{ "verify", "--stq", "b" }, null));
+    try expectError(error.MissingStq, parseArgs(&.{ "verify", "--in", "a" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "verify", "--in", "a", "--stq", "b", "--out", "c" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "verify", "--in", "a", "--stq", "b", "--bogus" }, null));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "verify", "--in", "a", "--stq" }, null));
+    try expectError(error.Pair1WindowNot16, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--window", "15" }, null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, null));
 
     // Mixed-precision --k-rule and --recipe flags.
     const mix = try expectParse(&.{
@@ -2499,13 +2500,12 @@ test "convert cli: quant, dequant, and verify parse their clean verbs and defaul
     try t.expectEqual(format.Codebook.spec1, mix.stq_rules_buf[0].codebook.?);
     try t.expect(mix.stq_rules_buf[2].skip);
 
-    try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "3", "--k-rule", "*lm_head*=6" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--k-rule", "badspec" }, null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "3", "--k-rule", "*lm_head*=6" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--k-rule", "badspec" }, null));
 }
 
 test "convert cli: --drafter-experts-k outside PAIR1's grid is refused even when --expert-codebook is omitted" {
-    const t = std.testing;
-    try t.expectError(error.Pair1DrafterRateUnsupported, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--drafter-experts-k", "4.5" }, null));
+    try expectError(error.Pair1DrafterRateUnsupported, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--drafter-experts-k", "4.5" }, null));
 }
 
 test "convert cli: a flag the source's arch does not honor, --trunk-from among them, is refused by name before anything runs" {
@@ -2646,16 +2646,16 @@ test "convert cli: fold loop parses pack, loop, base-model, calib, out, rate, an
     const pos = try parseArgs(&.{ "fold", "loop", "/tmp/pack" }, null);
     try t.expectEqualStrings("/tmp/pack", pos.fold_loop.pack_dir);
 
-    try t.expectError(error.MissingSubcommand, parseArgs(&.{"fold"}, null));
-    try t.expectError(error.UnknownSubcommand, parseArgs(&.{ "fold", "nope" }, null));
-    try t.expectError(error.MissingModel, parseArgs(&.{ "fold", "loop" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate", "13" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate", "16" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--max-tokens", "0" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--bogus", "1" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--bogus" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "extra" }, null));
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate" }, null));
+    try expectError(error.MissingSubcommand, parseArgs(&.{"fold"}, null));
+    try expectError(error.UnknownSubcommand, parseArgs(&.{ "fold", "nope" }, null));
+    try expectError(error.MissingModel, parseArgs(&.{ "fold", "loop" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate", "13" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate", "16" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--max-tokens", "0" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--bogus", "1" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--bogus" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "extra" }, null));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate" }, null));
     // Qwen4 arm mirrors the same pack/loop/out/rate args for auto-dispatch.
     try t.expectEqualStrings("/tmp/pack", o.qwen4_fold_loop.pack_dir);
     try t.expectEqualStrings("/tmp/loop", o.qwen4_fold_loop.loop_dir.?);
@@ -2701,17 +2701,17 @@ test "convert cli: fold dspark parses pack, adapter, loop, base-model, grams, ou
     try t.expectEqual(@as(u32, 12), b12.fold_dspark.block_size);
 
     // Refusals: missing pack, missing adapter, bad rate, bad block-size, unknown flag.
-    try t.expectError(error.MissingModel, parseArgs(&.{ "fold", "dspark" }, null));
-    try t.expectError(error.MissingAdapter, parseArgs(&.{ "fold", "dspark", "/tmp/pack" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--rate", "13" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--rate", "16" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "16" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "17" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "abc" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--bogus", "1" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--bogus" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "extra", "--adapter", "/tmp/ad" }, null));
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter" }, null));
+    try expectError(error.MissingModel, parseArgs(&.{ "fold", "dspark" }, null));
+    try expectError(error.MissingAdapter, parseArgs(&.{ "fold", "dspark", "/tmp/pack" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--rate", "13" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--rate", "16" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "16" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "17" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "abc" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--bogus", "1" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--bogus" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "extra", "--adapter", "/tmp/ad" }, null));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter" }, null));
 }
 
 test "convert cli: empty string flag values are refused across all verbs" {
@@ -2720,34 +2720,34 @@ test "convert cli: empty string flag values are refused across all verbs" {
     const pack_base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
     for ([_][]const u8{ "--calib", "--rate-plan", "--trunk-from", "--capture", "--fisher-dir", "--target-boundaries" }) |flag| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ flag, "" }), &diag));
+        try expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ flag, "" }), &diag));
         try t.expectEqualStrings(flag, diag.flag);
     }
-    try t.expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ "--calib-ids", "", "--calib-windows", "" }), null));
-    try t.expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ "--target", "none", "--target-boundaries", "" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ "--calib-ids", "", "--calib-windows", "" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(pack_base ++ [_][]const u8{ "--target", "none", "--target-boundaries", "" }), null));
 
     // Quant optional path/glob flags: empty string must be refused.
     const quant_base = [_][]const u8{ "quant", "--in", "a", "--out", "b" };
     for ([_][]const u8{ "--hessians", "--recipe", "--include", "--exclude" }) |flag| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&(quant_base ++ [_][]const u8{ flag, "" }), &diag));
+        try expectError(error.BadFlagValue, parseArgs(&(quant_base ++ [_][]const u8{ flag, "" }), &diag));
         try t.expectEqualStrings(flag, diag.flag);
     }
 
     // Dequant / verify / vision empty values must be refused as BadFlagValue.
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "dequant", "--in", "", "--out", "b" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "verify", "--in", "a", "--stq", "" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "vision", "--pack", "", "--out", "o" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "dequant", "--in", "", "--out", "b" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "verify", "--in", "a", "--stq", "" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "vision", "--pack", "", "--out", "o" }, null));
 
     // Fold loop / fold dspark optional path flags: empty string must be refused at parse time.
     for ([_][]const u8{ "--loop", "--base-model", "--calib", "--out" }) |flag| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/p", flag, "" }, &diag));
+        try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/p", flag, "" }, &diag));
         try t.expectEqualStrings(flag, diag.flag);
     }
     for ([_][]const u8{ "--loop", "--base-model", "--grams", "--out" }) |flag| {
         var diag = Diag{};
-        try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/p", "--adapter", "/tmp/a", flag, "" }, &diag));
+        try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/p", "--adapter", "/tmp/a", flag, "" }, &diag));
         try t.expectEqualStrings(flag, diag.flag);
     }
 }
@@ -2755,36 +2755,36 @@ test "convert cli: empty string flag values are refused across all verbs" {
 test "convert cli: missing flag value followed by another flag returns MissingFlagValue across all verbs" {
     const t = std.testing;
     var diag = Diag{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "--resume" }, &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "--resume" }, &diag));
     try t.expectEqualStrings("--out", diag.flag);
 
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "pack", "--out", "o", "--model", "--help" }, &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "pack", "--out", "o", "--model", "--help" }, &diag));
     try t.expectEqualStrings("--model", diag.flag);
     try t.expect(skipsMetalBoot(&.{ "pack", "--out", "o", "--model", "--help" }));
 
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "quant", "--in", "a.st", "--out", "--no-transpose" }, &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "quant", "--in", "a.st", "--out", "--no-transpose" }, &diag));
     try t.expectEqualStrings("--out", diag.flag);
 
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "dequant", "--in", "--out", "b.st" }, &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "dequant", "--in", "--out", "b.st" }, &diag));
     try t.expectEqualStrings("--in", diag.flag);
 
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "verify", "--in", "--stq", "b.st" }, &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "verify", "--in", "--stq", "b.st" }, &diag));
     try t.expectEqualStrings("--in", diag.flag);
 
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "vision", "--pack", "--out", "o" }, &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "vision", "--pack", "--out", "o" }, &diag));
     try t.expectEqualStrings("--pack", diag.flag);
 
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/p", "--out", "--rate", "80" }, &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/p", "--out", "--rate", "80" }, &diag));
     try t.expectEqualStrings("--out", diag.flag);
 
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/p", "--adapter", "--out", "/tmp/fd.st" }, &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/p", "--adapter", "--out", "/tmp/fd.st" }, &diag));
     try t.expectEqualStrings("--adapter", diag.flag);
 }
 
@@ -2826,25 +2826,24 @@ test "convert cli: unhonoredFlag refuses calib-ids/windows on own-writer archs, 
 }
 
 test "convert cli: fold loop and fold dspark refuse empty positionals and conflicting positional plus --pack" {
-    const t = std.testing;
     // Empty positional args must not be silently swallowed before a real path.
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "", "/tmp/pack" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "", "/tmp/pack" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "", "/tmp/pack", "--adapter", "/tmp/ad" }, null));
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "", "/tmp/pack", "--adapter", "/tmp/ad" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "", "/tmp/pack" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "", "/tmp/pack" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "", "/tmp/pack", "--adapter", "/tmp/ad" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "fold", "dspark", "--pack", "", "/tmp/pack", "--adapter", "/tmp/ad" }, null));
 
     // Passing both a positional pack and --pack/--model must be refused symmetrically (in either order).
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/a", "--pack", "/tmp/b" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/b", "/tmp/a" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/a", "--pack", "/tmp/b", "--adapter", "/tmp/ad" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/b", "/tmp/a", "--adapter", "/tmp/ad" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/a", "--pack", "/tmp/b" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/b", "/tmp/a" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "/tmp/a", "--pack", "/tmp/b", "--adapter", "/tmp/ad" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "dspark", "--pack", "/tmp/b", "/tmp/a", "--adapter", "/tmp/ad" }, null));
 }
 
 test "convert cli: bento quant Pair1RateUnsupported error names --k rather than pack-only --experts-k" {
     const t = std.testing;
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--experts-k", "2" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--experts-k", "2" }, null));
     var diag = Diag{};
-    try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, &diag));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, &diag));
     try t.expect(std.mem.indexOf(u8, argMessage(error.Pair1RateUnsupported), "--experts-k") == null);
     try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .quant), "--k") != null);
     try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .quant), "--experts-k") == null);
@@ -2864,16 +2863,16 @@ test "bento pair1 i8 awareness for quant and pack" {
         try t.expectEqual(mode, (try parseArgs(&(base_p ++ .{"--pair1-i8-aware=" ++ @tagName(mode)}), null)).pair1_i8_aware);
     }
     var diag = Diag{};
-    try t.expectError(error.BadFlagValue, parseArgs(&(base_q ++ .{"--pair1-i8-aware=no"}), &diag));
+    try expectError(error.BadFlagValue, parseArgs(&(base_q ++ .{"--pair1-i8-aware=no"}), &diag));
     try t.expectEqualStrings("--pair1-i8-aware", diag.flag);
     diag = .{};
-    try t.expectError(error.BadFlagValue, parseArgs(&(base_p ++ .{"--pair1-i8-aware="}), &diag));
+    try expectError(error.BadFlagValue, parseArgs(&(base_p ++ .{"--pair1-i8-aware="}), &diag));
     try t.expectEqualStrings("--pair1-i8-aware", diag.flag);
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&(base_p ++ .{"--pair1-i8-aware"}), &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&(base_p ++ .{"--pair1-i8-aware"}), &diag));
     try t.expectEqualStrings("--pair1-i8-aware", diag.flag);
     diag = .{};
-    try t.expectError(error.MissingFlagValue, parseArgs(&(base_q ++ .{"--pair1-i8-aware"}), &diag));
+    try expectError(error.MissingFlagValue, parseArgs(&(base_q ++ .{"--pair1-i8-aware"}), &diag));
     try t.expectEqualStrings("--pair1-i8-aware", diag.flag);
 }
 
@@ -2885,11 +2884,11 @@ test "pair1 window 18 CLI rate and codec limits" {
     const pure = try expectParse(&(args ++ [_][]const u8{ "--codebook", "pair1", "--k", "2.75", "--pair1-i8-aware=pure" }));
     try std.testing.expectEqual(.pure, pure.pair1_i8_aware);
     try std.testing.expectEqual(format.Window.w18, pure.stq.dec.window);
-    try std.testing.expectError(error.Pair1RateUnsupported, parseArgs(&(args ++ [_][]const u8{ "--codebook", "pair1", "--k", "2.625" }), null));
-    try std.testing.expectError(error.BadFlagValue, parseArgs(&args, null));
-    try std.testing.expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2.75", "--window", "18" }, null));
-    try std.testing.expectError(error.BadFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--experts-k", "2.75", "--window", "18" }, null));
-    try std.testing.expectError(error.Pair1DrafterRateUnsupported, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", "18", "--experts-k", "2.75", "--drafter-experts-k", "2.5" }, null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(args ++ [_][]const u8{ "--codebook", "pair1", "--k", "2.625" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&args, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2.75", "--window", "18" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--experts-k", "2.75", "--window", "18" }, null));
+    try expectError(error.Pair1DrafterRateUnsupported, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", "18", "--experts-k", "2.75", "--drafter-experts-k", "2.5" }, null));
     _ = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", "16+18", "--experts-k", "2.75", "--drafter-experts-k", "2.5" });
 }
 
@@ -2902,8 +2901,8 @@ test "pair1 window auto and 16+18 on either side of K3" {
             const p = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", value, "--experts-k", k });
             try t.expectEqual(format.Window.w16_18, p.window);
         }
-        try t.expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "spec1", "--pair1-window", value }, null));
-        try t.expectError(error.BadFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "spec1", "--pair1-window", value }, null));
+        try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "spec1", "--pair1-window", value }, null));
+        try expectError(error.BadFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "spec1", "--pair1-window", value }, null));
     }
 }
 
@@ -2922,9 +2921,9 @@ test "cli dsv41 fisher sources cannot overlap and local SwiGLU is DeepSeek only"
     for ([_]source.Arch{ .qwen4_exp, .hy_v4_flash, .step5_vl, .glm5_next, .mimo_v2 }) |arch| {
         try std.testing.expect(std.mem.startsWith(u8, archRefusal(local, arch) orelse return error.TestUnexpectedResult, "FisherSwigluDsv41Only"));
     }
-    try std.testing.expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish" }), null));
-    try std.testing.expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-dir", "fish", "--fisher-swiglu" }), null));
-    try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-dir", "" }), null));
+    try expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish" }), null));
+    try expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-dir", "fish", "--fisher-swiglu" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-dir", "" }), null));
 }
 
 test "cli dsv41 fisher scale options validate sources and numeric boundaries" {
@@ -2936,11 +2935,11 @@ test "cli dsv41 fisher scale options validate sources and numeric boundaries" {
     const local = try expectParse(&(base ++ [_][]const u8{ "--fisher-max-ratio", "1", "--fisher-swiglu" }));
     try std.testing.expectEqual(@as(f64, 1), local.fisher_config.max_ratio);
     for ([_][]const u8{ "0", "-1", "0.501", "nan", "inf" }) |bad|
-        try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-power", bad }), null));
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-power", bad }), null));
     for ([_][]const u8{ "0", "0.99", "nan", "inf" }) |bad|
-        try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-max-ratio", bad }), null));
-    try std.testing.expectError(error.FisherSourceRequired, parseArgs(&(base ++ [_][]const u8{ "--fisher-power", "0.25" }), null));
-    try std.testing.expectError(error.FisherDirectoryRequired, parseArgs(&(base ++ [_][]const u8{ "--fisher-down-only", "--fisher-swiglu" }), null));
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-max-ratio", bad }), null));
+    try expectError(error.FisherSourceRequired, parseArgs(&(base ++ [_][]const u8{ "--fisher-power", "0.25" }), null));
+    try expectError(error.FisherDirectoryRequired, parseArgs(&(base ++ [_][]const u8{ "--fisher-down-only", "--fisher-swiglu" }), null));
 }
 
 test "cli dsv41 fisher combo accepts disjoint sources" {
@@ -2961,7 +2960,7 @@ test "cli dsv41 embed-bits accepts only 4 or 8 on DeepSeek" {
         try std.testing.expect(archRefusal(opts, .qwen4_exp) != null);
     }
     for ([_][]const u8{ "0", "6", "16", "x" }) |v|
-        try std.testing.expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{v}), null));
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{v}), null));
 }
 
 test "convert cli: Mistral 5 codecs and in-place worker bounds" {
@@ -2969,15 +2968,15 @@ test "convert cli: Mistral 5 codecs and in-place worker bounds" {
     const o = try expectParse(&.{ "pack-mistral5", "--model", "m", "--out", "o", "--vision-codec", "bf16", "--trunk-codec", "fast8", "--output-codec", "bf16" });
     try t.expect(o.m5.vision_codec == .bf16 and o.m5.trunk_codec == .fast8 and o.m5.output_codec == .bf16);
     try t.expectEqual(2, (try expectParse(&.{ "vision-mistral5", "--model", "m", "--workers", "2" })).m5.workers);
-    try t.expectError(error.BadFlagValue, parseArgs(&.{ "vision-mistral5", "--model", "m", "--workers", "0" }, null));
-    try t.expectError(error.UnknownFlag, parseArgs(&.{ "vision-mistral5", "--model", "m", "--out", "o" }, null));
-    try t.expectError(error.MissingOut, parseArgs(&.{ "pack-mistral5", "--model", "m" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "vision-mistral5", "--model", "m", "--workers", "0" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "vision-mistral5", "--model", "m", "--out", "o" }, null));
+    try expectError(error.MissingOut, parseArgs(&.{ "pack-mistral5", "--model", "m" }, null));
 }
 
 test "M5 PAIR1 CLI locks dense codecs and requires capture" {
     const o = try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--resume", "--embed-codec", "fast6_g1", "--output-codec", "fast6_g1" });
     try std.testing.expect(o.resuming and o.m5.embed_codec == .fast6_g1 and o.m5.output_codec == .fast6_g1);
-    try std.testing.expectError(error.MissingM5Capture, parseArgs(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o" }, null));
+    try expectError(error.MissingM5Capture, parseArgs(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o" }, null));
 }
 
 test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
@@ -2988,13 +2987,13 @@ test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
     const flash = args ++ [_][]const u8{ "--target-bpw", "2.4", "--scrub-floor" };
     try std.testing.expect(!(try expectParse(&(flash ++ [_][]const u8{"off"}))).m5_rates.config(true).scrub_floor);
     try std.testing.expect((try expectParse(&(flash ++ [_][]const u8{"on"}))).m5_rates.config(true).scrub_floor);
-    try std.testing.expectError(error.BadFlagValue, parseArgs(&(flash ++ [_][]const u8{"yes"}), null));
+    try expectError(error.BadFlagValue, parseArgs(&(flash ++ [_][]const u8{"yes"}), null));
     const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.25", "--w1-bonus", "0.25" }))).m5_rates;
     try std.testing.expectEqual(22.5, set.target_tenths);
     try std.testing.expectEqual(4, set.w1_bonus_n);
     for ([_][]const u8{ "nan", "inf", "1.5", "4.1" }) |bad|
-        try std.testing.expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", bad }), null));
-    try std.testing.expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--w1-bonus", "-0.5" }), null));
+        try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", bad }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--w1-bonus", "-0.5" }), null));
 }
 
 test "M5 hybrid probe CLI skips Metal and validates inputs" {
@@ -3002,6 +3001,6 @@ test "M5 hybrid probe CLI skips Metal and validates inputs" {
     const o = try expectParse(&args);
     try std.testing.expect(skipsMetalBoot(&args) and o.probe.keep);
     try std.testing.expectEqual(2048, o.probe.ctx);
-    try std.testing.expectError(error.MissingProbeInputs, parseArgs(args[0..5], null));
-    try std.testing.expectError(error.BadFlagValue, parseArgs(&.{ "probe-mistral5-stq", "--baseline-kld", "nan" }, null));
+    try expectError(error.MissingProbeInputs, parseArgs(args[0..5], null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "probe-mistral5-stq", "--baseline-kld", "nan" }, null));
 }

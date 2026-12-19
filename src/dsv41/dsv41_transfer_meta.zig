@@ -1,6 +1,7 @@
 //! Shape is implicit in the same-build model, its KV settings and token count.
 const std = @import("std");
 const ablation = @import("../ablation.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const magic = "DS41KV01";
 pub const size = magic.len + 1 + 8 + 4 + 8;
 
@@ -51,10 +52,10 @@ test "DeepSeek snapshot round trip rejects corrupt lengths, flags and strengths"
     try t.expectEqual(null, try view.active(null, 1, @splat(0)));
     for ([_]usize{ 0, 8, 9, 20, 21 }) |offset| {
         raw[offset] ^= 0xff;
-        try t.expectError(error.InvalidEnvelope, decode(raw));
+        try expectError(error.InvalidEnvelope, decode(raw));
         raw[offset] ^= 0xff;
     }
-    try t.expectError(error.InvalidEnvelope, decode(raw[0 .. raw.len - 1]));
+    try expectError(error.InvalidEnvelope, decode(raw[0 .. raw.len - 1]));
 }
 
 test "import binds the snapshot direction to a usable profile on this pack" {
@@ -66,9 +67,9 @@ test "import binds the snapshot direction to a usable profile on this pack" {
     const a = (try d.active(&reg, 2, @splat(0))).?;
     try t.expectEqual(d.hash, a.hash);
     try t.expectEqual(d.strength, a.strength);
-    try t.expectError(error.IdentityMismatch, d.active(null, 2, @splat(0)));
-    try t.expectError(error.IdentityMismatch, d.active(&reg, 3, @splat(0)));
-    try t.expectError(error.IdentityMismatch, d.active(&reg, 2, @splat(1)));
+    try expectError(error.IdentityMismatch, d.active(null, 2, @splat(0)));
+    try expectError(error.IdentityMismatch, d.active(&reg, 3, @splat(0)));
+    try expectError(error.IdentityMismatch, d.active(&reg, 2, @splat(1)));
     profiles[0].refused = "bad profile";
-    try t.expectError(error.IdentityMismatch, d.active(&reg, 2, @splat(0)));
+    try expectError(error.IdentityMismatch, d.active(&reg, 2, @splat(0)));
 }

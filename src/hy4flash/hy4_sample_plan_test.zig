@@ -16,6 +16,7 @@ const hy4_drafter = @import("hy4_drafter.zig");
 const hy4_sched = @import("hy4_sched.zig");
 const sample_plan = @import("hy4_sample_plan.zig");
 const fwd = @import("hy4_forward.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// A served load of `dir` whose draws read a reserved-token mask, made as a load with a tokenizer makes it
 /// (`sampler.installSuppressMask`), before its warm plans.
@@ -667,7 +668,7 @@ test "hy4 sample plan: batched verdict error before run.end cleans LazyVerdict a
     }
 
     var verdicts: [3]hy4_drafter.rounds.Verdict = undefined;
-    try testing.expectError(
+    try expectError(
         error.MtpVerifyBlockShape,
         hy4_sched.evalGroupVerdicts(ld.xfm, &batch, &verify_idx, &views, &ids_slices, true, &verdicts),
     );

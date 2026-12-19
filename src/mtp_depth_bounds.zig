@@ -2,6 +2,7 @@
 //! Re-exports canonical types and pure helpers from `src/spec/types.zig` alongside the process-wide `active` bounds.
 const std = @import("std");
 const spec_types = @import("spec/types.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const default_max_depth = spec_types.default_max_depth;
 pub const Bounds = spec_types.Bounds;
@@ -20,19 +21,19 @@ pub const lookupCap = spec_types.lookupCap;
 test "mtp depth bounds: parseDepth takes 1..max_depth and nothing else" {
     try std.testing.expectEqual(@as(u32, 1), try parseDepth("1", 8));
     try std.testing.expectEqual(@as(u32, 8), try parseDepth("8", 8));
-    try std.testing.expectError(error.NotADepth, parseDepth("0", 8));
-    try std.testing.expectError(error.NotADepth, parseDepth("9", 8));
-    try std.testing.expectError(error.NotADepth, parseDepth("-1", 8));
-    try std.testing.expectError(error.NotADepth, parseDepth("+2", 8));
-    try std.testing.expectError(error.NotADepth, parseDepth("0_2", 8));
-    try std.testing.expectError(error.NotADepth, parseDepth("three", 8));
+    try expectError(error.NotADepth, parseDepth("0", 8));
+    try expectError(error.NotADepth, parseDepth("9", 8));
+    try expectError(error.NotADepth, parseDepth("-1", 8));
+    try expectError(error.NotADepth, parseDepth("+2", 8));
+    try expectError(error.NotADepth, parseDepth("0_2", 8));
+    try expectError(error.NotADepth, parseDepth("three", 8));
 }
 
 test "mtp depth bounds: min above an explicit max is refused, min alone is not" {
     try validate(.{ .min = 2, .max = 7 });
     try validate(.{ .min = 4, .max = 4 });
     try validate(.{ .min = 7, .max = 0 });
-    try std.testing.expectError(error.MinAboveMax, validate(.{ .min = 5, .max = 4 }));
+    try expectError(error.MinAboveMax, validate(.{ .min = 5, .max = 4 }));
 }
 
 test "mtp depth bounds: only equal explicit flags pin a depth" {

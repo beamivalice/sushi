@@ -6,6 +6,7 @@
 const std = @import("std");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
@@ -1163,7 +1164,7 @@ test "update: the release pick takes the highest SemVer carrying both assets" {
     try testing.expectEqualStrings("1.2.0-pre-release.1", (try pickRelease(arena, newest_pre, true)).?.version);
 
     try testing.expect(try pickRelease(arena, "[]", false) == null);
-    try testing.expectError(error.UnexpectedToken, pickRelease(arena, "{\"message\":\"rate limited\"", false));
+    try expectError(error.UnexpectedToken, pickRelease(arena, "{\"message\":\"rate limited\"", false));
 }
 
 test "update: the .sha256 asset's digest, and a file's" {
@@ -1299,7 +1300,7 @@ test "update: the swap installs the new build, keeps one .previous, rolls back, 
     try expectMarker(tmp.dir, "inst/sushi", "new");
     try keepPrevious(io, inst, new);
     try expectMarker(tmp.dir, "inst.previous/sushi", "old");
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "w/new", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "w/new", .{}));
 
     try swapPaths(io, inst, prev);
     try expectMarker(tmp.dir, "inst/sushi", "old");
@@ -1307,10 +1308,10 @@ test "update: the swap installs the new build, keeps one .previous, rolls back, 
 
     const missing = try std.fmt.allocPrint(testing.allocator, "{s}/w/gone", .{std.fs.path.dirname(inst).?});
     defer testing.allocator.free(missing);
-    try testing.expectError(error.FileNotFound, swapPaths(io, inst, missing));
-    try testing.expectError(error.FileNotFound, swapByRenames(io, inst, missing));
+    try expectError(error.FileNotFound, swapPaths(io, inst, missing));
+    try expectError(error.FileNotFound, swapByRenames(io, inst, missing));
     try expectMarker(tmp.dir, "inst/sushi", "old");
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "inst.swap", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "inst.swap", .{}));
 
     try swapByRenames(io, inst, prev);
     try expectMarker(tmp.dir, "inst/sushi", "new");
@@ -1516,7 +1517,7 @@ test "update: tools run through posix_spawn with their output captured" {
     try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/sh", "-c", "echo out; echo err >&2" }, .{ .path = out }));
     try expectMarker(tmp.dir, "out.txt", "out\n");
     try testing.expectEqual(@as(u8, 3), try runTool(arena, &.{ "/bin/sh", "-c", "exit 3" }, .{ .path = out }));
-    try testing.expectError(error.SpawnFailed, runTool(arena, &.{"/nonexistent/tool"}, .{ .path = out }));
+    try expectError(error.SpawnFailed, runTool(arena, &.{"/nonexistent/tool"}, .{ .path = out }));
 
     // An ignored SIGHUP (`nohup sushi serve`) stays ignored across the spawn, as across the updater's exec.
     const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
@@ -1608,7 +1609,7 @@ test "update: keepPrevious propagates deleteTree errors instead of swallowing th
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(sub.ptr, 0o555));
     defer _ = std.c.chmod(sub.ptr, 0o755);
 
-    try testing.expectError(error.AccessDenied, keepPrevious(io, inst, incoming));
+    try expectError(error.AccessDenied, keepPrevious(io, inst, incoming));
     // `incoming` must remain intact when `keepPrevious` fails.
     try expectMarker(tmp.dir, "incoming/sushi", "prev");
 }
@@ -1628,13 +1629,13 @@ test "update: removeFileIfExists ignores FileNotFound but propagates real deleti
     const file = try tmpPath(&tmp, "stale.sha256");
     defer testing.allocator.free(file);
     try removeFileIfExists(io, file);
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "stale.sha256", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "stale.sha256", .{}));
 
     // A directory at the target path is a real failure, not FileNotFound.
     try tmp.dir.createDirPath(io, "dir-blocker");
     const blocker = try tmpPath(&tmp, "dir-blocker");
     defer testing.allocator.free(blocker);
-    try testing.expectError(error.IsDir, removeFileIfExists(io, blocker));
+    try expectError(error.IsDir, removeFileIfExists(io, blocker));
 }
 
 test "update: runsAs and rollbackInstall map spawn failure so swapPaths restores prior install" {
@@ -1673,7 +1674,7 @@ test "update: runsAs and rollbackInstall map spawn failure so swapPaths restores
     defer testing.allocator.free(prev_bin);
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(prev_bin.ptr, 0o755));
 
-    try testing.expectError(error.UpdateFailed, rollbackInstall(arena, io, inst));
+    try expectError(error.UpdateFailed, rollbackInstall(arena, io, inst));
     try expectMarker(tmp.dir, "inst/sushi", "current-good-marker");
     try expectMarker(tmp.dir, "inst.previous/sushi", "corrupt-previous-binary");
 }

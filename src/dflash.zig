@@ -35,6 +35,7 @@ const log = @import("log.zig");
 const model_weights = @import("model_weights.zig");
 const trunk = @import("trunk.zig");
 const arch_drafter = @import("arch/drafter.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Weights = model_weights.Weights;
 const Trunk = trunk.Trunk;
@@ -2203,7 +2204,7 @@ test "dflash: a config declaring is_causal true is refused by name" {
         \\ "intermediate_size":128,"rms_norm_eps":1e-5,
         \\ "layer_types":["full_attention"]}
     ;
-    try testing.expectError(error.DflashCausalBlockUnsupported, parseConfigFromJson(allocator, causal_json));
+    try expectError(error.DflashCausalBlockUnsupported, parseConfigFromJson(allocator, causal_json));
 }
 
 test "dflash: a cross-attention drafter config is NOT detected as DFlash" {
@@ -2213,7 +2214,7 @@ test "dflash: a cross-attention drafter config is NOT detected as DFlash" {
     defer parsed.deinit();
     try testing.expect(!isDflashConfigJson(parsed.value.object));
     // …and the parser rejects it by name.
-    try testing.expectError(error.NotDflashConfig, parseConfigFromJson(allocator, CROSS_ATTENTION_DRAFTER_CONFIG_JSON));
+    try expectError(error.NotDflashConfig, parseConfigFromJson(allocator, CROSS_ATTENTION_DRAFTER_CONFIG_JSON));
 }
 
 test "dflash: an assistant config IS detected" {
@@ -2226,8 +2227,8 @@ test "dflash: an assistant config IS detected" {
 test "dflash: out-of-range target_layer_ids rejected by name" {
     // A 52-layer trunk: id 49 is fine, id 52 is not.
     try validateTargetLayers(&[_]u32{ 1, 13, 25, 37, 49 }, 52);
-    try testing.expectError(error.DflashTargetLayerOutOfRange, validateTargetLayers(&[_]u32{ 1, 52 }, 52));
-    try testing.expectError(error.DflashTargetLayerOutOfRange, validateTargetLayers(&[_]u32{60}, 52));
+    try expectError(error.DflashTargetLayerOutOfRange, validateTargetLayers(&[_]u32{ 1, 52 }, 52));
+    try expectError(error.DflashTargetLayerOutOfRange, validateTargetLayers(&[_]u32{60}, 52));
 }
 
 test "dflash: block size resolves from config" {
@@ -3236,7 +3237,7 @@ test "a sliding DFlash context holds no more rows than the load bills it, and an
         var ctx = try DflashCtx.init(a, &model, 0);
         defer ctx.deinit();
         if (!sliding) {
-            try std.testing.expectError(error.KvCacheUnbound, ctx.cache.update(0, try rows(&ops, 8), try rows(&ops, 8), s, 0));
+            try expectError(error.KvCacheUnbound, ctx.cache.update(0, try rows(&ops, 8), try rows(&ops, 8), s, 0));
             continue;
         }
         // A prompt past the window, trimmed to it; then rounds: a committed row in, a block passing through.
@@ -3326,8 +3327,8 @@ test "dflash2: prefix outputs preserve full block attention and causal convoluti
             try testing.expectEqualSlices(f32, expected[0 .. rows * TinyFix.HIDDEN], actual);
             try testing.expectEqual(@as(usize, 10), ctx.cache.step);
         }
-        try testing.expectError(error.InvalidDflashPrefix, forwardBlockPrefix(&m, &ctx, noise, 10, 0));
-        try testing.expectError(error.InvalidDflashPrefix, forwardBlockPrefix(&m, &ctx, noise, 10, TinyFix.BLOCK + 1));
+        try expectError(error.InvalidDflashPrefix, forwardBlockPrefix(&m, &ctx, noise, 10, 0));
+        try expectError(error.InvalidDflashPrefix, forwardBlockPrefix(&m, &ctx, noise, 10, TinyFix.BLOCK + 1));
     }
 }
 
@@ -3376,7 +3377,7 @@ test "assistantLoadBytes: a linear whose shape is no size fails by name" {
         try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = body });
         var path_buf: [512]u8 = undefined;
         const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-        try testing.expectError(error.InvalidSafetensorsHeader, assistantLoadBytes(io, testing.allocator, dir_path, 8));
+        try expectError(error.InvalidSafetensorsHeader, assistantLoadBytes(io, testing.allocator, dir_path, 8));
     }
 }
 

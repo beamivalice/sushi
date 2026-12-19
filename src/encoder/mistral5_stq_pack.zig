@@ -18,6 +18,7 @@ const pair = @import("pair_search.zig");
 const hess = @import("hessians.zig");
 const ctx = @import("metal_ctx.zig");
 const ops = @import("metal_ops.zig");
+const expectError = @import("test_expect.zig").expectError;
 const decoder = format.Decode{ .codebook = .pair1, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
 const Config = struct { num_experts: usize, num_experts_per_tok: usize, expert_latent_dim: usize, expert_hidden_dim: usize };
 const Capture = struct {
@@ -108,12 +109,25 @@ const Rows = struct {
     weights: []align(1) const f32,
     order: []usize,
     starts: []usize,
+    fn readExact(a: Alloc, io: Io, dir: Io.Dir, name: Bytes, expected: usize) ![]u8 {
+        var f = try dir.openFile(io, name, .{});
+        defer f.close(io);
+        if (try f.length(io) != expected) return error.InvalidCapture;
+        const buf = try a.alloc(u8, expected);
+        var off: usize = 0;
+        while (off < expected) {
+            const chunk = @min(expected - off, 256 << 20);
+            if (try f.readPositionalAll(io, buf[off .. off + chunk], off) != chunk) return error.InvalidCapture;
+            off += chunk;
+        }
+        return buf;
+    }
+
     fn load(a: Alloc, io: Io, cap: Io.Dir, layer: Layer, c: Capture) !Rows {
-        const input = try cap.readFileAlloc(io, layer.files[0], a, .limited(c.tokens * c.latent * 2 + 1));
+        const input = try readExact(a, io, cap, layer.files[0], c.tokens * c.latent * 2);
         const bytes = c.tokens * c.top_k * 4;
-        const routes = try cap.readFileAlloc(io, layer.files[1], a, .limited(bytes + 1));
-        const raw_weights = try cap.readFileAlloc(io, layer.files[2], a, .limited(bytes + 1));
-        if (input.len != c.tokens * c.latent * 2 or routes.len != bytes or raw_weights.len != bytes) return error.InvalidCapture;
+        const routes = try readExact(a, io, cap, layer.files[1], bytes);
+        const raw_weights = try readExact(a, io, cap, layer.files[2], bytes);
         const ids = std.mem.bytesAsSlice(u32, routes);
         const weights = std.mem.bytesAsSlice(f32, raw_weights);
         const starts = try a.alloc(usize, c.num_experts + 1);
@@ -965,7 +979,7 @@ test "M5 PAIR1 tiny layer round trip, router order, FAST6 heads and resume" {
     try t.expectEqual(before.inode, after.inode);
     try t.expectEqual(before.mtime, after.mtime);
     try out.writeFile(io, .{ .sub_path = "consolidated-00002.safetensors", .data = "truncated" });
-    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
 }
 
 test "M5 PAIR1 Fisher normalization excludes dead padding" {
@@ -1012,9 +1026,9 @@ test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" 
     try t.expectEqualSlices(u32, &.{ 2, 128, 36, 28 }, try readTyped(u32, &src, a, "mtp_layers.0.experts.pair1_meta"));
     try t.expectEqualSlices(usize, &.{ 2, 4, 8, 2, 40 }, src.entries.get("layers.2.experts.g0.w1.trellis_pm").?.desc.shape);
     try t.expectEqualSlices(usize, &.{ 2, 4, 8, 2, 24 }, src.entries.get("layers.2.experts.g0.w2.trellis_pm").?.desc.shape);
-    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .scrub_floor = .on, .w1_bonus_n = 16 }));
-    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .target_tenths = 24, .w1_bonus_n = 16 }));
-    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .scrub_floor = .on, .w1_bonus_n = 16 }));
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .target_tenths = 24, .w1_bonus_n = 16 }));
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
 }
 
 test "M5 PAIR1 CPU batch limits account for routed rows and partial banks" {

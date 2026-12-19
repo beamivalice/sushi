@@ -11,6 +11,7 @@ const device = @import("sushi_device");
 const load_clock = @import("../load_clock.zig");
 const kv_quant = @import("../kv_quant.zig");
 const manifest = @import("../pipeline_manifest.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const ModelConfig = @import("../model.zig").ModelConfig;
 
 const cache = mlx.engine.pipeline_cache;
@@ -1317,7 +1318,7 @@ test "pipelines: a load that leaves its manifest as it found it still removes th
     p.settled_gen = registry.generation;
     p.store();
     var buf: [manifest.Key.dir_len]u8 = undefined;
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, older.dirName(&buf), .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, older.dirName(&buf), .{}));
     for ([_]manifest.Key{ old, mine }) |k| try tmp.dir.access(io, k.dirName(&buf), .{});
 }
 
@@ -1695,7 +1696,7 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
     {
         var root_dir = try std.Io.Dir.cwd().openDir(t.io, manifest.configuredRoot().?, .{});
         defer root_dir.close(t.io);
-        try t.expectError(error.EnvelopeMissing, manifest.readPlanEnvelope(t.allocator, t.io, root_dir, key, "test_arch", env2.key));
+        try expectError(error.EnvelopeMissing, manifest.readPlanEnvelope(t.allocator, t.io, root_dir, key, "test_arch", env2.key));
     }
 }
 

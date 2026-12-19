@@ -2066,7 +2066,7 @@ test "ngram oversized bf16: each unique row is read once and duplicates keep the
     const fd = f.table.fd;
     f.table.fd = -1;
     defer f.table.fd = fd;
-    try testing.expectError(error.NgramReadFailed, f.table.gatherChecked(&ids, out));
+    try expectError(error.NgramReadFailed, f.table.gatherChecked(&ids, out));
 }
 
 test "ngram raw bf16 gather needs only row references as workspace" {
@@ -2505,8 +2505,8 @@ test "qwen4 bf16 ngram table opens checkpoint shards" {
     table.pool = null;
     _ = std.c.close(table.bf16.?.files[0].fd);
     table.bf16.?.files[0].fd = -1;
-    try t.expectError(error.NgramReadFailed, table.gatherChecked(&.{0}, out[0..2]));
-    try t.expectError(error.NgramReadFailed, table.gatherBf16Checked(t.allocator, &.{0}, out_bf16[0..2]));
+    try expectError(error.NgramReadFailed, table.gatherChecked(&.{0}, out[0..2]));
+    try expectError(error.NgramReadFailed, table.gatherBf16Checked(t.allocator, &.{0}, out_bf16[0..2]));
 }
 
 test "ngram narrow decode/verify gather: pooled preads and RowCache match serial bit-for-bit" {
@@ -2716,17 +2716,17 @@ test "ngram table header: every region is bounded, sized by its own shape and di
 }
 
 test "NgramHash.init refuses a config past its fixed arrays instead of asserting" {
-    try testing.expectError(error.InvalidQwen4NgramSize, NgramHash.init(248320, 9, 8, 20_000_000, 128, 1234, 0, 248044));
-    try testing.expectError(error.InvalidQwen4NgramSize, NgramHash.init(248320, 1, 8, 20_000_000, 128, 1234, 0, 248044));
-    try testing.expectError(error.InvalidQwen4NgramHeads, NgramHash.init(248320, 5, 16, 20_000_000, 128, 1234, 0, 248044));
-    try testing.expectError(error.InvalidQwen4NgramHeads, NgramHash.init(248320, 3, 0, 20_000_000, 128, 1234, 0, 248044));
-    try testing.expectError(error.InvalidQwen4NgramVocab, NgramHash.init(248320, 3, 8, 20_000_000, 0, 1234, 0, 248044));
+    try expectError(error.InvalidQwen4NgramSize, NgramHash.init(248320, 9, 8, 20_000_000, 128, 1234, 0, 248044));
+    try expectError(error.InvalidQwen4NgramSize, NgramHash.init(248320, 1, 8, 20_000_000, 128, 1234, 0, 248044));
+    try expectError(error.InvalidQwen4NgramHeads, NgramHash.init(248320, 5, 16, 20_000_000, 128, 1234, 0, 248044));
+    try expectError(error.InvalidQwen4NgramHeads, NgramHash.init(248320, 3, 0, 20_000_000, 128, 1234, 0, 248044));
+    try expectError(error.InvalidQwen4NgramVocab, NgramHash.init(248320, 3, 8, 20_000_000, 0, 1234, 0, 248044));
     const wide = try NgramHash.init(248320, 5, 8, 20_000_000, 128, 1234, 0, 248044);
     try testing.expectEqual(@as(u32, 32), wide.n_heads);
 }
 
 test "n-gram head count overflow is refused by the hash" {
-    try testing.expectError(error.InvalidQwen4NgramHeads, NgramHash.init(248320, 3, 2147483656, 20_000_000, 128, 1234, 0, 248044));
+    try expectError(error.InvalidQwen4NgramHeads, NgramHash.init(248320, 3, 2147483656, 20_000_000, 128, 1234, 0, 248044));
 }
 
 test "ngram gatherChecked handles bf16 safetensors shard with dim > 256 without ROW_BUF overflow" {
@@ -3116,11 +3116,11 @@ test "qwen4 ngram checked gathers propagate pooled pread failures and reject out
         const ids = [_]i64{ 0, 1, 2, 3 };
         const out_bf16 = try testing.allocator.alloc(u16, ids.len * t.dim);
         defer testing.allocator.free(out_bf16);
-        try testing.expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&ids, out_bf16));
+        try expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&ids, out_bf16));
 
         const out_f32 = try testing.allocator.alloc(f32, ids.len * t.dim);
         defer testing.allocator.free(out_f32);
-        try testing.expectError(error.NgramReadFailed, t.gatherChecked(&ids, out_f32));
+        try expectError(error.NgramReadFailed, t.gatherChecked(&ids, out_f32));
     }
 
     // 2. Merged BF16 `ngram_table.bin` (`bf16 == null, bits == 16`): both wide and narrow
@@ -3157,10 +3157,10 @@ test "qwen4 ngram checked gathers propagate pooled pread failures and reject out
         const out_wu16 = try testing.allocator.alloc(u16, rows * dim);
         defer testing.allocator.free(out_wu16);
 
-        try testing.expectError(error.NgramReadFailed, t.gatherChecked(&wide_ids, out_wf32));
-        try testing.expectError(error.NgramReadFailed, t.gatherChecked(wide_ids[0..4], out_wf32[0 .. 4 * dim]));
-        try testing.expectError(error.NgramReadFailed, t.gatherBf16Checked(testing.allocator, &wide_ids, out_wu16));
-        try testing.expectError(error.NgramReadFailed, t.gatherBf16Checked(testing.allocator, wide_ids[0..4], out_wu16[0 .. 4 * dim]));
+        try expectError(error.NgramReadFailed, t.gatherChecked(&wide_ids, out_wf32));
+        try expectError(error.NgramReadFailed, t.gatherChecked(wide_ids[0..4], out_wf32[0 .. 4 * dim]));
+        try expectError(error.NgramReadFailed, t.gatherBf16Checked(testing.allocator, &wide_ids, out_wu16));
+        try expectError(error.NgramReadFailed, t.gatherBf16Checked(testing.allocator, wide_ids[0..4], out_wu16[0 .. 4 * dim]));
     }
 
     // 3. Serial paths reject negative / >= self.rows IDs cleanly.
@@ -3180,10 +3180,10 @@ test "qwen4 ngram checked gathers propagate pooled pread failures and reject out
         defer testing.allocator.free(out_f32);
         const neg = [_]i64{ 0, -1 };
         const oob = [_]i64{ 0, @intCast(t.rows) };
-        try testing.expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&neg, out_bf16));
-        try testing.expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&oob, out_bf16));
-        try testing.expectError(error.NgramReadFailed, t.gatherChecked(&neg, out_f32));
-        try testing.expectError(error.NgramReadFailed, t.gatherChecked(&oob, out_f32));
+        try expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&neg, out_bf16));
+        try expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&oob, out_bf16));
+        try expectError(error.NgramReadFailed, t.gatherChecked(&neg, out_f32));
+        try expectError(error.NgramReadFailed, t.gatherChecked(&oob, out_f32));
     }
     {
         var bfull: [std.fs.max_path_bytes]u8 = undefined;
@@ -3197,10 +3197,10 @@ test "qwen4 ngram checked gathers propagate pooled pread failures and reject out
         defer testing.allocator.free(out_f32);
         const neg = [_]i64{ 0, -1 };
         const oob = [_]i64{ 0, @intCast(t.rows) };
-        try testing.expectError(error.NgramReadFailed, t.gatherBf16Checked(testing.allocator, &neg, out_u16));
-        try testing.expectError(error.NgramReadFailed, t.gatherBf16Checked(testing.allocator, &oob, out_u16));
-        try testing.expectError(error.NgramReadFailed, t.gatherChecked(&neg, out_f32));
-        try testing.expectError(error.NgramReadFailed, t.gatherChecked(&oob, out_f32));
+        try expectError(error.NgramReadFailed, t.gatherBf16Checked(testing.allocator, &neg, out_u16));
+        try expectError(error.NgramReadFailed, t.gatherBf16Checked(testing.allocator, &oob, out_u16));
+        try expectError(error.NgramReadFailed, t.gatherChecked(&neg, out_f32));
+        try expectError(error.NgramReadFailed, t.gatherChecked(&oob, out_f32));
     }
 }
 
@@ -3585,7 +3585,7 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
         bad_ids[35] = -1;
         const bad_out = try a.alloc(u16, bad_ids.len * dim);
         defer a.free(bad_out);
-        try testing.expectError(error.NgramReadFailed, tbl.gatherBf16Checked(a, &bad_ids, bad_out));
+        try expectError(error.NgramReadFailed, tbl.gatherBf16Checked(a, &bad_ids, bad_out));
 
         // Zero-cap cache override disables row_cache identically in bill & runtime.
         engram_store.cache_rows_override = 0;
@@ -4051,8 +4051,8 @@ test "ngram mmap arm: quantized single-file gathers are bit-identical to pread w
     try testing.expectEqualSlices(u16, ref_bf16, got_bf16);
 
     // Bad ids fail cleanly (never a fault on the mapping).
-    try testing.expectError(error.NgramReadFailed, t.gatherChecked(&.{-1}, got_f32[0..t.dim]));
-    try testing.expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&.{@intCast(t.rows)}, got_bf16[0..t.dim]));
+    try expectError(error.NgramReadFailed, t.gatherChecked(&.{-1}, got_f32[0..t.dim]));
+    try expectError(error.NgramReadFailed, t.gatherQuantToBf16Checked(&.{@intCast(t.rows)}, got_bf16[0..t.dim]));
 
     // disablePageCache unmaps + restores F_NOCACHE; the pool path is bit-identical.
     t.disablePageCache();
@@ -4137,7 +4137,7 @@ test "ngram mmap arm: sharded bf16 gathers are bit-identical to pread with zero 
     }
     try testing.expectEqualSlices(f32, ref_f32, got_f32);
     try testing.expectEqualSlices(u16, ref_w, got_w);
-    try testing.expectError(error.NgramReadFailed, tbl.gatherChecked(&.{-1}, got_f32[0..dim]));
+    try expectError(error.NgramReadFailed, tbl.gatherChecked(&.{-1}, got_f32[0..dim]));
 
     // disablePageCache unmaps every shard mapping and restores the pread path.
     tbl.disablePageCache();

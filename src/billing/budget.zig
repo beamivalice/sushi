@@ -19,6 +19,7 @@ const admission = @import("../arch/config.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_serve = @import("../arch/handle.zig");
 const arch_media = @import("../arch/media.zig");
+const arch_kv_offload = @import("../arch/kv_offload.zig");
 
 pub fn parseSsdBudgetGb(raw: []const u8) error{InvalidSsdBudgetGb}!u64 {
     const gb = @import("../flag_value.zig").parseDigits(u64, raw) orelse return error.InvalidSsdBudgetGb;
@@ -292,6 +293,9 @@ pub const SsdBudgetChoice = struct {
     wired_limit_mb: u64 = 0,
     /// The RAM default holds every routed expert resident (a 48, 64, 192, 256 or 512 GB Mac where it fits).
     resident: bool = false,
+    /// When non-null, `kv_offload_slab_bytes` was shrunk (never below `min_slab`) so resident
+    /// experts stay resident instead of spilling to SSD expert streaming.
+    kv_offload_slab_bytes: ?u64 = null,
 };
 
 /// Resolve the streaming budget with strict precedence:
@@ -388,6 +392,8 @@ pub fn resolveBudgetChecked(
 
 /// The Macs a load picks its own `--ssd-budget-gb` on, by physical RAM.
 pub const RamTier = enum {
+    gb32,
+    gb36,
     gb48,
     gb64,
     gb96,
@@ -398,6 +404,8 @@ pub const RamTier = enum {
 
     fn gib(self: RamTier) u64 {
         return switch (self) {
+            .gb32 => 32,
+            .gb36 => 36,
             .gb48 => 48,
             .gb64 => 64,
             .gb96 => 96,
@@ -412,7 +420,7 @@ pub const RamTier = enum {
     /// resident, one that cannot streams at the largest budget its limits and preflight admit.
     fn wantsResident(self: RamTier) bool {
         return switch (self) {
-            .gb48, .gb64, .gb192, .gb256, .gb512 => true,
+            .gb32, .gb36, .gb48, .gb64, .gb192, .gb256, .gb512 => true,
             .gb96, .gb128 => false,
         };
     }
@@ -420,7 +428,12 @@ pub const RamTier = enum {
 
 /// The tier `ram_bytes` belongs to, within 3% of its nominal size, or null.
 pub fn ramTier(ram_bytes: u64) ?RamTier {
+    return ramTierForLayout(ram_bytes, false);
+}
+
+fn ramTierForLayout(ram_bytes: u64, pair1_w12: bool) ?RamTier {
     for (std.enums.values(RamTier)) |tier| {
+        if (!pair1_w12 and (tier == .gb32 or tier == .gb36)) continue;
         const nominal = tier.gib() << 30;
         if (ram_bytes *| 100 >= nominal * 97 and ram_bytes <= nominal * 103 / 100) return tier;
     }
@@ -430,7 +443,7 @@ pub fn ramTier(ram_bytes: u64) ?RamTier {
 /// The tier a load with no flag and no setting takes its default budget from: a model that asks for one, on a tiered Mac.
 pub fn ramDefaultTierFor(config: *const ModelConfig) ?RamTier {
     if (!config.serve_defaults.ram_budget) return null;
-    return ramTier(status.getTotalMemBytes());
+    return ramTierForLayout(status.getTotalMemBytes(), config.expert_layout == .pair1_w12);
 }
 
 /// A 128 GB Mac takes the larger default only with the wired limit raised to at least this (`iogpu.wired_limit_mb`).
@@ -444,6 +457,9 @@ pub const RamDefault = struct {
     wanted_bytes: u64,
     /// The limit that stepped the budget down, empty when nothing did.
     bound_by: []const u8,
+    /// When non-null, `kv_offload_slab_bytes` was shrunk (never below `min_slab`) so resident
+    /// experts stay resident instead of spilling to SSD expert streaming.
+    kv_offload_slab_bytes: ?u64 = null,
 };
 
 fn stepDownByFree(d: RamDefault, limits: bills_machine.BudgetLimits, preflight: NeedPlanner) RamDefault {
@@ -561,6 +577,140 @@ pub fn ramDefaultAtLoadForPlan(
     return ramDefaultBudgetForPlan(tier, resident_need, resident_beside, at, plan, NeedPlanner.from(LoadPlannerOf(BudgetPlanSource), &lp));
 }
 
+fn evalRamDefaultForConfig(
+    cfg: *const ModelConfig,
+    geom: *const StreamingGeometry,
+    tier: RamTier,
+    load_vision: bool,
+    assistant_bytes: u64,
+    limits: bills_machine.BudgetLimits,
+    readings: ?bills_machine.FitReadings,
+) RamDefault {
+    // A streamed plan's requirement does not read `mtp_on`.
+    const plan = PreparedBudgetPlanner{
+        .config = cfg,
+        .geom = geom.*,
+        .vision = load_vision,
+        .assistant = assistant_bytes,
+        .beside = 0,
+        .mtp_on = false,
+    };
+    const plan_src = BudgetPlanSource.from(PreparedBudgetPlanner, &plan);
+    var resident_need: u64 = 0;
+    var resident_beside: u64 = 0;
+    const unbounded: u64 = 1 << 50;
+    if (planFromGeometry(geom, cfg, unbounded, load_vision, assistant_bytes, false) catch null) |p| {
+        var probe_cfg = cfg.*;
+        applyStreamingPlan(&probe_cfg, p, unbounded);
+        resident_beside = plannedRamDefaultBeside(&probe_cfg);
+        if (p.resolved.ledger) |led| if (led.resident) {
+            resident_need = led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.pool_bytes +| led.cache_bytes;
+        };
+    } else {
+        resident_beside = plannedRamDefaultBeside(cfg);
+    }
+    if (readings) |r| {
+        return ramDefaultAtLoadForPlan(tier, resident_need, resident_beside, limits, plan_src, r);
+    }
+    return ramDefaultBudgetForPlan(tier, resident_need, resident_beside, limits, plan_src, NeedPlanner.from(PreparedBudgetPlanner, &plan));
+}
+
+fn ramDefaultResidentFits(
+    d: RamDefault,
+    cfg: *const ModelConfig,
+    geom: *const StreamingGeometry,
+    load_vision: bool,
+    assistant_bytes: u64,
+    limits: bills_machine.BudgetLimits,
+    readings: ?bills_machine.FitReadings,
+) bool {
+    if (!d.resident or d.bytes == 0) return false;
+    const plan = PreparedBudgetPlanner{
+        .config = cfg,
+        .geom = geom.*,
+        .vision = load_vision,
+        .assistant = assistant_bytes,
+        .beside = 0,
+        .mtp_on = false,
+    };
+    if (readings) |r| {
+        const lp = LoadPlannerOf(BudgetPlanSource){ .plan = BudgetPlanSource.from(PreparedBudgetPlanner, &plan), .readings = r };
+        return (lp.needAt(d.bytes) orelse return false) == 0;
+    }
+    if (limits.free) |free| {
+        const need = plan.needAt(d.bytes) orelse return false;
+        return need <= free;
+    }
+    return true;
+}
+
+/// Dynamic GPU headroom preserved beside a shrunk resident-priority auto KV slab pool
+/// so big-context DSA index keys and `[chunk, visible]` score buffers never crowd the wired ceiling.
+pub const resident_kv_slab_headroom_reserve_bytes: u64 = 384 << 20;
+
+fn cappedResidentKvSlab(fit_slab: u64, min_slab: u64, page_bytes: u64) u64 {
+    const raw = @max(min_slab, @min(fit_slab / 2, fit_slab -| resident_kv_slab_headroom_reserve_bytes));
+    const aligned = raw -| (raw % page_bytes);
+    return @max(min_slab, @min(aligned, fit_slab));
+}
+
+/// Pure RAM-default solver with resident-expert priority over auto KV-offload slab sizing:
+/// evaluates `ramDefaultBudgetForPlan` (or `ramDefaultAtLoadForPlan` when `readings != null`) on
+/// `config`. If `tier.wantsResident()` stepped down from resident experts while
+/// `config.kv_offload_active and !config.kv_offload_slab_pinned`, shrinks `kv_offload_slab_bytes`
+/// to the largest page-aligned size in `[min_slab, planned_slab]` that keeps all experts resident
+/// under both `limits` (`hard_cap`) and live `readings` (if provided). Leaves `d` unchanged when
+/// resident already fits or cannot fit even at `min_slab`.
+pub fn resolveRamDefaultWithKvOffload(
+    config: *const ModelConfig,
+    geom: *const StreamingGeometry,
+    tier: RamTier,
+    load_vision: bool,
+    assistant_bytes: u64,
+    limits: bills_machine.BudgetLimits,
+    readings: ?bills_machine.FitReadings,
+) RamDefault {
+    const base = evalRamDefaultForConfig(config, geom, tier, load_vision, assistant_bytes, limits, readings);
+    if (ramDefaultResidentFits(base, config, geom, load_vision, assistant_bytes, limits, readings)) return base;
+    if (!tier.wantsResident() or !config.kv_offload_active or config.kv_offload_slab_pinned or config.kv_offload_slab_bytes == 0) return base;
+    const floor = arch_kv_offload.minSlabPool(config, @intCast(bills_policy.defaultKvBits(config))) orelse return base;
+    const planned_slab = config.kv_offload_slab_bytes;
+    if (planned_slab <= floor.min_bytes) return base;
+
+    var probe_cfg = config.*;
+    probe_cfg.kv_offload_slab_bytes = floor.min_bytes;
+    const at_min = evalRamDefaultForConfig(&probe_cfg, geom, tier, load_vision, assistant_bytes, limits, readings);
+    if (!ramDefaultResidentFits(at_min, &probe_cfg, geom, load_vision, assistant_bytes, limits, readings)) return base;
+
+    var lo: u64 = floor.min_bytes / floor.page_bytes;
+    var hi: u64 = planned_slab / floor.page_bytes;
+    var best = at_min;
+    best.kv_offload_slab_bytes = lo * floor.page_bytes;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        probe_cfg.kv_offload_slab_bytes = mid * floor.page_bytes;
+        const cand = evalRamDefaultForConfig(&probe_cfg, geom, tier, load_vision, assistant_bytes, limits, readings);
+        if (ramDefaultResidentFits(cand, &probe_cfg, geom, load_vision, assistant_bytes, limits, readings)) {
+            lo = mid;
+            best = cand;
+            best.kv_offload_slab_bytes = mid * floor.page_bytes;
+        } else {
+            hi = mid;
+        }
+    }
+    const target_slab = cappedResidentKvSlab(lo * floor.page_bytes, floor.min_bytes, floor.page_bytes);
+    if (target_slab < lo * floor.page_bytes) {
+        probe_cfg.kv_offload_slab_bytes = target_slab;
+        const capped = evalRamDefaultForConfig(&probe_cfg, geom, tier, load_vision, assistant_bytes, limits, readings);
+        if (ramDefaultResidentFits(capped, &probe_cfg, geom, load_vision, assistant_bytes, limits, readings)) {
+            var out = capped;
+            out.kv_offload_slab_bytes = target_slab;
+            return out;
+        }
+    }
+    return best;
+}
+
 fn limitsDefaultForPlan(
     tier: RamTier,
     resident_need: u64,
@@ -572,7 +722,7 @@ fn limitsDefaultForPlan(
     const wanted: u64 = switch (tier) {
         .gb96 => 80 * GiB,
         .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
-        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
+        .gb32, .gb36, .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
     };
     const ceiling_cap = limits.ceiling -| limits.margin;
     const wire_cap = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin else std.math.maxInt(u64);
@@ -667,7 +817,7 @@ fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: bills_m
     const wanted: u64 = switch (tier) {
         .gb96 => 80 * GiB,
         .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
-        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
+        .gb32, .gb36, .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
     };
     const by_ceiling = limits.ceiling -| limits.margin -| beside;
     const by_wire = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin -| beside else std.math.maxInt(u64);
@@ -786,6 +936,7 @@ pub fn packFromGeometry(
         bills_policy.fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
         admission.residentExtra(&streamed);
     streamed.expert_shape = geom.bill.shape;
+    streamed.expert_shape.all_bytes = split.expertCharge(false, geom.bill.shape.all_bytes);
     streamed.expert_shape.pool_bytes = config.expertPoolBytes();
     streamed.expert_shape.kept_bytes = if (config.expertKeepsScales()) geom.bill.shape.scale_bytes else 0;
     return .{ .streamed = streamed, .split = split, .per_expert = geom.bill.expert_bytes };
@@ -798,7 +949,9 @@ pub fn planFromPack(pack: *const StreamingPack, budget_bytes: u64, vision: bool)
     if (!picked.cost.on) split.vision = 0;
     // A budget of 0 (a RAM default the GPU memory limit left no room for) holds no expert cache.
     if (budget_bytes == 0) return error.SsdBudgetBelowResident;
-    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, try pack.streamed.checkedExpertGeometry(), pack.per_expert);
+    var geometry = try pack.streamed.checkedExpertGeometry();
+    geometry.shape.all_bytes = split.expertCharge(vision, geometry.shape.all_bytes);
+    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, geometry, pack.per_expert);
     return .{ .layout = pack.streamed.expert_layout, .split = split, .resolved = picked.resolved, .cache = cache, .vision = picked.cost };
 }
 
@@ -910,6 +1063,48 @@ pub fn evaluateWeightsBudget(
     };
 }
 
+fn fitResidentKvSlabForBudget(
+    pack: *const StreamingPack,
+    w_resident: u64,
+    total_budget_bytes: u64,
+    vision: bool,
+    beside_drafter: u64,
+    mtp_on: bool,
+) ?TotalMemoryEval {
+    const floor = arch_kv_offload.minSlabPool(&pack.streamed, @intCast(bills_policy.defaultKvBits(&pack.streamed))) orelse return null;
+    const planned_slab = pack.streamed.kv_offload_slab_bytes;
+    if (planned_slab <= floor.min_bytes) return null;
+
+    var probe = pack.*;
+    probe.streamed.kv_offload_slab_bytes = floor.min_bytes;
+    const min_ev = evaluateWeightsBudget(&probe, w_resident, vision, beside_drafter, mtp_on) orelse return null;
+    if (min_ev.breakdown.total_need_bytes > total_budget_bytes) return null;
+
+    var lo: u64 = floor.min_bytes / floor.page_bytes;
+    var hi: u64 = planned_slab / floor.page_bytes;
+    var best = min_ev;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        probe.streamed.kv_offload_slab_bytes = mid * floor.page_bytes;
+        if (evaluateWeightsBudget(&probe, w_resident, vision, beside_drafter, mtp_on)) |ev| {
+            if (ev.breakdown.total_need_bytes <= total_budget_bytes) {
+                lo = mid;
+                best = ev;
+                continue;
+            }
+        }
+        hi = mid;
+    }
+    const target_slab = cappedResidentKvSlab(lo * floor.page_bytes, floor.min_bytes, floor.page_bytes);
+    if (target_slab < lo * floor.page_bytes) {
+        probe.streamed.kv_offload_slab_bytes = target_slab;
+        if (evaluateWeightsBudget(&probe, w_resident, vision, beside_drafter, mtp_on)) |ev| {
+            if (ev.breakdown.total_need_bytes <= total_budget_bytes) return ev;
+        }
+    }
+    return best;
+}
+
 /// PURE: given total RAM budget `total_budget_bytes` (`--memory-budget-gb`), find the largest whole-slot weights
 /// budget `W <= total_budget_bytes` whose full load requirement (budget check, fit check without active, AND preflight
 /// check) is `<= total_budget_bytes`. Stops at the exact resident cap when all experts + serving fit.
@@ -925,7 +1120,8 @@ pub fn solveMemoryBudgetForPack(
     const top_k = std.math.cast(u16, pack.streamed.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
     const per_expert: u64 = pack.per_expert;
     if (layers == 0 or experts == 0 or top_k == 0 or per_expert == 0) return error.InvalidExpertGeometry;
-    const shape = expert_plan.servedShape(try pack.streamed.checkedExpertGeometry(), pack.streamed.expert_shape);
+    var shape = expert_plan.servedShape(try pack.streamed.checkedExpertGeometry(), pack.streamed.expert_shape);
+    shape.all_bytes = pack.split.expertCharge(vision, shape.all_bytes);
     const vision_bytes: u64 = if (vision) pack.split.vision else 0;
     const mtp_bytes: u64 = if (pack.streamed.stream_mtp_head) pack.split.mtp else 0;
     const trunk_bytes: u64 = pack.split.trunk;
@@ -945,13 +1141,20 @@ pub fn solveMemoryBudgetForPack(
         if (re.breakdown.total_need_bytes <= total_budget_bytes) {
             return .{ .fits = re };
         }
+        // Resident-expert priority over oversized auto KV slab pool: never evict resident MoE experts
+        // to SSD solely to grow `kv_offload_slab_bytes` above its static admission floor (`min_slab`).
+        if (pack.streamed.kv_offload_active and !pack.streamed.kv_offload_slab_pinned and pack.streamed.kv_offload_slab_bytes > 0) {
+            if (fitResidentKvSlabForBudget(pack, w_resident.?, total_budget_bytes, vision, beside_drafter, mtp_on)) |shrunk| {
+                return .{ .fits = shrunk };
+            }
+        }
     }
 
-    // 2. Streamed slot ladder: W(s) = fixed + s * per_slot for s in [min_slots .. max_slots].
+    // PAIR1 reads directly into page-rounded per-layer slabs, without staging.
     const workspace_bytes = try expert_plan.workspaceBytes(experts, per_expert, shape);
-    const selected_bytes = @as(u64, @min(top_k, experts)) *| per_expert;
-    const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| selected_bytes +| expert_plan.BOUNCE_BYTES +| shape.pool_bytes +| shape.kept_bytes;
-    const per_slot = @as(u64, layers) *| per_expert;
+    const staging = if (shape.pair1_slabs != null) 0 else @as(u64, @min(top_k, experts)) *| per_expert +| expert_plan.BOUNCE_BYTES;
+    const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| staging +| shape.pool_bytes +| shape.kept_bytes;
+    const ladder = expert_plan.SlotLadder{ .shape = shape, .experts = experts, .per_slot = @as(u64, layers) *| per_expert };
     const min_slots: u64 = @max(@as(u64, 2), std.math.divCeil(u64, shape.layer_floor_bytes, per_expert) catch unreachable);
     var max_slots: u64 = experts;
     var has_streamed_floor = min_slots <= max_slots;
@@ -959,14 +1162,14 @@ pub fn solveMemoryBudgetForPack(
         if (fixed >= wr) {
             has_streamed_floor = false;
         } else {
-            const under_res = (wr - 1 - fixed) / per_slot;
+            const under_res = ladder.fit(wr - 1 - fixed);
             max_slots = @min(max_slots, under_res);
             has_streamed_floor = min_slots <= max_slots;
         }
     }
 
     const floor_eval: ?TotalMemoryEval = if (has_streamed_floor)
-        evaluateWeightsBudget(pack, fixed +| min_slots *| per_slot, vision, beside_drafter, mtp_on)
+        evaluateWeightsBudget(pack, fixed +| ladder.bytes(min_slots), vision, beside_drafter, mtp_on)
     else
         null;
 
@@ -976,14 +1179,14 @@ pub fn solveMemoryBudgetForPack(
             var hi: u64 = max_slots;
             var best = fe;
             if (hi > lo) {
-                if (evaluateWeightsBudget(pack, fixed +| hi *| per_slot, vision, beside_drafter, mtp_on)) |top_eval| {
+                if (evaluateWeightsBudget(pack, fixed +| ladder.bytes(hi), vision, beside_drafter, mtp_on)) |top_eval| {
                     if (top_eval.breakdown.total_need_bytes <= total_budget_bytes) {
                         return .{ .fits = top_eval };
                     }
                 }
                 while (hi - lo > 1) {
                     const mid = lo + (hi - lo) / 2;
-                    if (evaluateWeightsBudget(pack, fixed +| mid *| per_slot, vision, beside_drafter, mtp_on)) |mid_eval| {
+                    if (evaluateWeightsBudget(pack, fixed +| ladder.bytes(mid), vision, beside_drafter, mtp_on)) |mid_eval| {
                         if (mid_eval.breakdown.total_need_bytes <= total_budget_bytes) {
                             lo = mid;
                             best = mid_eval;
@@ -1001,7 +1204,7 @@ pub fn solveMemoryBudgetForPack(
                 if (best.breakdown.reserved_chunk > floor_min) {
                     var s_floor: u64 = best.breakdown.slots_per_layer;
                     while (s_floor < max_slots) : (s_floor += 1) {
-                        const probe_ev = evaluateWeightsBudget(pack, fixed +| (s_floor + 1) *| per_slot, vision, beside_drafter, mtp_on) orelse break;
+                        const probe_ev = evaluateWeightsBudget(pack, fixed +| ladder.bytes(s_floor + 1), vision, beside_drafter, mtp_on) orelse break;
                         const floor_cooler = bills_ledger.ledgerBesideLoadBytesFor(&probe_ev.config, bills_mlx.warmFloorChunkBytes(&probe_ev.config));
                         const bare_dearest = @max(probe_ev.breakdown.budget_need_bytes, @max(probe_ev.breakdown.fit_need_bytes, probe_ev.breakdown.preflight_need_bytes));
                         if (bare_dearest +| floor_cooler > total_budget_bytes) break;
@@ -1352,6 +1555,8 @@ pub fn resolveExpertCache(
     const experts = std.math.cast(u16, config.keptExperts()) orelse return error.InvalidExpertGeometry;
     const top_k = std.math.cast(u16, config.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
     const geom = try config.checkedExpertGeometry();
+    var shape = expert_plan.servedShape(geom, config.expert_shape);
+    shape.all_bytes = split.expertCharge(split.vision != 0, shape.all_bytes);
     const ledger = try expert_plan.budgetLedger(
         budget_bytes,
         split.trunk,
@@ -1362,7 +1567,7 @@ pub fn resolveExpertCache(
         top_k,
         per_expert,
         expert_plan.BOUNCE_BYTES,
-        expert_plan.servedShape(geom, config.expert_shape),
+        shape,
     );
     return .{ .cache_bytes = ledger.cache_bytes, .ledger = ledger };
 }

@@ -9,6 +9,7 @@ const expert_plan = @import("expert_plan.zig");
 const model = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const model_discovery = @import("model_discovery.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const TensorSpec = struct {
     key: []const u8,
@@ -511,7 +512,7 @@ test "EXL3 streaming CPU admits a table bank only at a rate its codebook table h
     const path = try createFixture(io, a, &tmp);
     defer a.free(path);
     const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16, .exl3_rates = @as(u128, 1) << 16 };
-    try std.testing.expectError(error.Exl3CodebookTableRateMissing, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try expectError(error.Exl3CodebookTableRateMissing, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
     var named = geometry;
     named.exl3_rates.? |= @as(u128, 1) << 32;
     var store = try expert_stream_store.ExpertStore.openLayout(a, path, named, .exl3_k4);
@@ -550,12 +551,12 @@ test "EXL3 streaming CPU refuses invalid trellis geometry, and grouped banks out
     const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16, .exl3_n = 32 };
     const grouped = "language_model.model.layers.0.mlp.switch_mlp.gate_proj.g0.trellis";
     try writeIndex(std.testing.io, a, tmp.dir, &.{.{ .key = grouped, .file = "experts.safetensors" }});
-    try std.testing.expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "mimo_v2", path, 1, 0));
+    try expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "mimo_v2", path, 1, 0));
     var entries: [9]IndexSpec = undefined;
     for (EXL3_SPECS, 0..) |spec, ci| entries[ci] = .{ .key = spec.key, .file = "experts.safetensors" };
     try writeIndex(std.testing.io, a, tmp.dir, &entries);
     try writeSafetensors(std.testing.io, a, tmp.dir, "experts.safetensors", &EXL3_SPECS);
-    try std.testing.expectError(error.Exl3TrellisGeometry, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try expectError(error.Exl3TrellisGeometry, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
 }
 
 const GroupSpec = struct { experts: u32, n: [3]u32 };
@@ -640,7 +641,7 @@ test "EXL3 streaming CPU reads a rate-grouped layer as per-expert spans and bill
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
     try std.testing.expectEqual(expert_quant.Layout.exl3_k4, try expert_quant.streamingLayoutOfDir(a, std.testing.io, "qwen4_exp", path, 1, 0));
-    try std.testing.expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "glm5_next", path, 1, 0));
+    try expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "glm5_next", path, 1, 0));
     const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 6, .hidden = hidden, .intermediate = inter, .exl3_n = 64 };
     var store = try expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4);
     defer store.deinit();
@@ -1007,23 +1008,23 @@ test "EXL3 streaming CPU rejects malformed banks and per-layer gate up rate mism
     try writeIndex(io, a, tmp.dir, entries[0..9]);
     specs[1].dtype = "BF16";
     try writeSafetensors(io, a, tmp.dir, "experts.safetensors", specs[0..9]);
-    try std.testing.expectError(error.Exl3TrellisGeometry, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try expectError(error.Exl3TrellisGeometry, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
     specs[1] = EXL3_SPECS[1];
     const narrow = [_]u64{ 2, 1, 1, 32 };
     specs[3].shape = &narrow;
     specs[3].bytes = 128;
     try writeSafetensors(io, a, tmp.dir, "experts.safetensors", specs[0..9]);
-    try std.testing.expectError(error.Exl3GateUpRateMismatch, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try expectError(error.Exl3GateUpRateMismatch, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
     specs[3] = EXL3_SPECS[3];
     try writeSafetensors(io, a, tmp.dir, "experts.safetensors", specs[0..8]);
-    try std.testing.expectError(error.MissingExpertTensor, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try expectError(error.MissingExpertTensor, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
     try writeIndex(io, a, tmp.dir, &entries);
     var two = geometry;
     two.layers = 2;
     specs[9].shape = &narrow;
     specs[9].bytes = 128;
     try writeSafetensors(io, a, tmp.dir, "experts.safetensors", &specs);
-    try std.testing.expectError(error.Exl3GateUpRateMismatch, expert_stream_store.ExpertStore.openLayout(a, path, two, .exl3_k4));
+    try expectError(error.Exl3GateUpRateMismatch, expert_stream_store.ExpertStore.openLayout(a, path, two, .exl3_k4));
 }
 
 test "EXL3 streaming GPU mixed grouped and uniform layers stay within the workspaces the ledger bills" {

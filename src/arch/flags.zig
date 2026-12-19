@@ -23,6 +23,7 @@ const settings_resolve = @import("../settings_resolve.zig");
 const arch_sched = @import("sched.zig");
 const sched_policy = @import("../sched_policy.zig");
 const loop_spec = @import("../loop_spec.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// The launch flags a load can be refused for, as the process was started.
 pub const LaunchFlagUse = struct {
@@ -982,8 +983,8 @@ test "arch flags: digit-only integer helpers reject +N and N_N" {
     try testing.expectEqual(@as(?u32, 4096), chunkRows("4096"));
     try testing.expectEqual(@as(?u32, null), chunkRows("+4096"));
     try testing.expectEqual(@as(?u32, null), chunkRows("4_096"));
-    try testing.expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("+2"));
-    try testing.expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("0_2"));
+    try expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("+2"));
+    try expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("0_2"));
 }
 
 test "model_settings cli engram zero aliases survive parsing, mask environment and leave scales independent" {

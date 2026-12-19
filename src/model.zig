@@ -636,6 +636,9 @@ pub const ModelConfig = struct {
     kv_offload_active: bool = false,
     /// Bytes of the slab pool the load plan reserved for offload (0 when off); the `kv_slab` ledger line commits it.
     kv_offload_slab_bytes: u64 = 0,
+    /// True when `kv_offload_slab_bytes` was pinned by the internal `SUSHI_KV_OFFLOAD_RAM_MB` override
+    /// (must not be auto-shrunk to preserve resident MoE experts).
+    kv_offload_slab_pinned: bool = false,
     /// Auto-context ceiling imposed by available SSD space on `--kv-offload-dir` when `--ctx-size` is auto (`0` = uncapped).
     kv_offload_ssd_ctx_cap: u32 = 0,
 
@@ -1163,6 +1166,22 @@ pub const ModelConfig = struct {
     /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.
     pub fn expertCacheBiasSetting(self: *const ModelConfig) model_settings_mod.ExpertCacheBias {
         return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
+    }
+
+    /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks,
+    /// a sentinel one ulp above the `medium` preset (`0x3F19_999B`) for `auto` on calibrating arches so auto loads
+    /// never share biased prefix entries with scalar `medium`, otherwise the resolved scalar penalty.
+    pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
+        const traits = @import("arch/config.zig").expertStream(self);
+        if (!traits.cache_bias) return 0;
+        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return @bitCast(@as(u32, 0x3F19_999B));
+        return self.expertCacheBias();
+    }
+
+    /// Whether `--expert-cache-bias auto` was asked: per-layer calibration from the router's own score gaps
+    /// (streamed packs whose router reports decode-width scores, currently DeepSeek-V4.1).
+    pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
+        return self.expertCacheBiasSetting() == .auto;
     }
 
     /// The cache-favoring pick's native router penalty (`--expert-cache-bias`): presets resolve per architecture,

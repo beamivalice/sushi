@@ -16,6 +16,7 @@ const ModelConfig = model_mod.ModelConfig;
 const trunk = @import("trunk.zig");
 const trunk_ops = @import("trunk_ops.zig");
 const trunk_kernels = @import("trunk_kernels.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -1210,7 +1211,7 @@ test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid
         .has_final_norm = true,
         .norm_has_offset = true,
     };
-    try t.expectError(error.MissingWeight, trunk.Trunk.initTrunk(t.io, alloc, cfg, &weights, s));
+    try expectError(error.MissingWeight, trunk.Trunk.initTrunk(t.io, alloc, cfg, &weights, s));
     try t.expect(weights.get("model.norm.weight") == null);
     try t.expect(weights.get("model.embed_tokens.weight") != null);
     try t.expect(weights.get("model.lm_head.weight") != null);

@@ -21,6 +21,7 @@ const step5_prefix = @import("step5_prefix.zig");
 const step5_bill = @import("step5_bill.zig");
 const step5_sched = @import("step5_sched.zig");
 const step5_held = @import("step5_held.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 
 const Tiny = struct {
@@ -548,7 +549,7 @@ test "step5 prefix: restorePoint rejects corrupted summary and pending arrays wi
         const saved = pts[sparse_l][6];
         pts[sparse_l][6] = null;
         defer pts[sparse_l][6] = saved;
-        try testing.expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
+        try expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
     }
     // 2. Wrong summary row count (2 rows instead of 1) -> Step5PointMismatch.
     {
@@ -556,20 +557,20 @@ test "step5 prefix: restorePoint rejects corrupted summary and pending arrays wi
         const saved = pts[sparse_l][6];
         pts[sparse_l][6] = bad_sum;
         defer pts[sparse_l][6] = saved;
-        try testing.expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
+        try expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
     }
     // 3. Missing pending_k or pending_z when pos % region_block_size != 0 -> Step5PointMismatch.
     {
         const saved = pts[sparse_l][7];
         pts[sparse_l][7] = null;
         defer pts[sparse_l][7] = saved;
-        try testing.expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
+        try expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
     }
     {
         const saved = pts[sparse_l][8];
         pts[sparse_l][8] = null;
         defer pts[sparse_l][8] = saved;
-        try testing.expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
+        try expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
     }
     // 4. Wrong pending row length (2 rows instead of 3) -> Step5PointMismatch.
     {
@@ -577,7 +578,7 @@ test "step5 prefix: restorePoint rejects corrupted summary and pending arrays wi
         const saved = pts[sparse_l][7];
         pts[sparse_l][7] = bad_pend;
         defer pts[sparse_l][7] = saved;
-        try testing.expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
+        try expectError(error.Step5PointMismatch, m.restorePoint(pts, 11, &ids));
     }
     // 5. Valid unmodified point restores cleanly.
     try m.restorePoint(pts, 11, &ids);
@@ -600,7 +601,7 @@ test "step5 prefix: restorePoint rejects corrupted summary and pending arrays wi
             pts8[sparse_l][7] = null;
             pts8[sparse_l][8] = null;
         }
-        try testing.expectError(error.Step5PointMismatch, m.restorePoint(pts8, 8, &ids));
+        try expectError(error.Step5PointMismatch, m.restorePoint(pts8, 8, &ids));
     }
     // 7. Unexpected summary at pos = 5 (< region_block_size -> want_reg = 0) -> Step5PointMismatch.
     m.reset();
@@ -615,7 +616,7 @@ test "step5 prefix: restorePoint rejects corrupted summary and pending arrays wi
         const extra_sum = try o.zeros(&.{ 1, @intCast(m.config.sparse_config.proxy_dim) }, .uint8);
         pts5[sparse_l][6] = extra_sum;
         defer pts5[sparse_l][6] = null;
-        try testing.expectError(error.Step5PointMismatch, m.restorePoint(pts5, 5, &ids));
+        try expectError(error.Step5PointMismatch, m.restorePoint(pts5, 5, &ids));
     }
 }
 
@@ -646,7 +647,7 @@ test "step5 prefix: Request.truncate is atomic on sliding layers and mid-region 
 
     // Tiny has sliding layers (0..2, 4..6) and DSA sparse layers (3, 7).
     // Even if a DSA layer were ordered before a sliding layer, truncate must not mutate ANY layer on failure.
-    try testing.expectError(error.Step5CannotTruncateSlidingRing, m.own.truncate(16));
+    try expectError(error.Step5CannotTruncateSlidingRing, m.own.truncate(16));
     try testing.expectEqual(@as(usize, 19), m.own.pos);
     for (0..m.config.num_hidden_layers) |l| switch (m.own.state[l]) {
         .sliding => |sl| try testing.expectEqual(@as(usize, 19), sl.pos),
@@ -672,7 +673,7 @@ test "step5 prefix: Request.truncate is atomic on sliding layers and mid-region 
         req.state[l].dsa.pending_len = 3;
     }
     req.pos = 19;
-    try testing.expectError(error.Step5TruncateMidRegion, req.truncate(11));
+    try expectError(error.Step5TruncateMidRegion, req.truncate(11));
     try testing.expectEqual(@as(usize, 19), req.pos);
     for (0..2) |l| {
         try testing.expectEqual(@as(usize, 19), req.state[l].dsa.pos);
@@ -729,7 +730,7 @@ test "step5 prefix: pointsHeldBytes matches step5_bill.pointsBytes across kv16/k
     try m.reserveFor(32);
     var taken: [step5_model.point_slots]step5_model.Model.Point = undefined;
     for (&taken) |*slot| slot.* = try m.point();
-    try testing.expectError(error.Step5PointsFull, m.point());
+    try expectError(error.Step5PointsFull, m.point());
     for (&taken) |*slot| m.releasePoint(slot);
     const after = try m.point();
     m.releasePoint(&after);

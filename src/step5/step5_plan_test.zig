@@ -20,6 +20,7 @@ const step5_plan = @import("step5_plan.zig");
 const step5_stq = @import("step5_stq.zig");
 const step5_held = @import("step5_held.zig");
 const fwd = @import("step5_forward.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Tiny = struct {
     pack: model_weights.Weights,
@@ -368,7 +369,7 @@ test "step5 plan: image splice runs on wide arena, rejects OOB offset+count, and
         var o: Ops = .{ .s = es };
         defer o.deinit();
         const short_rows = try o.zeros(&.{ 1, 2, @intCast(h) }, .bfloat16);
-        try testing.expectError(
+        try expectError(
             error.Step5ImageSpliceMismatch,
             m.embedRowsWith(&.{ 0, img_id, img_id }, .{ .rows = short_rows, .offset = 1 }),
         );
@@ -594,7 +595,7 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
     const emb = try m.embedRows(&.{ 0, 5, 127 });
     defer api.free(emb);
     try testing.expectEqualSlices(c_int, &.{ 3, 128 }, api.getShape(emb));
-    try testing.expectError(error.TokenOutOfRange, m.embedRows(&.{ 0, 128 }));
+    try expectError(error.TokenOutOfRange, m.embedRows(&.{ 0, 128 }));
 }
 
 test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.joinedRows across resident and streamed configs" {
@@ -1172,22 +1173,22 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
     try testing.expectEqual(@as(usize, 0), api.size(api.none));
     try testing.expect(!api.isAvailable(api.none));
     try testing.expect(!api.isAvailable(mlx_raw));
-    try testing.expectError(error.TensorNull, api.eval(api.none));
-    try testing.expectError(error.TensorNull, api.data(f32, api.none));
-    try testing.expectError(error.TensorUnsupported, api.eval(mlx_raw));
-    try testing.expectError(error.TensorUnsupported, api.evalAll(&.{ api.none, mlx_raw }));
-    try testing.expectError(error.TensorUnsupported, api.asyncEval(&.{ api.none, mlx_raw }));
-    try testing.expectError(error.TensorUnsupported, api.data(u8, mlx_raw));
+    try expectError(error.TensorNull, api.eval(api.none));
+    try expectError(error.TensorNull, api.data(f32, api.none));
+    try expectError(error.TensorUnsupported, api.eval(mlx_raw));
+    try expectError(error.TensorUnsupported, api.evalAll(&.{ api.none, mlx_raw }));
+    try expectError(error.TensorUnsupported, api.asyncEval(&.{ api.none, mlx_raw }));
+    try expectError(error.TensorUnsupported, api.data(u8, mlx_raw));
     try api.evalAll(&.{api.none});
     try api.asyncEval(&.{api.none});
 
     // 2. data(T, a) divisibility and alignment guards.
     const u8_arr = try api.newData(&[_]u8{ 1, 2, 3, 4, 5 }, &.{5}, .uint8);
     defer api.free(u8_arr);
-    try testing.expectError(error.TensorDtype, api.data(u32, u8_arr));
+    try expectError(error.TensorDtype, api.data(u32, u8_arr));
     const odd_slice = try api.slice(u8_arr, &.{1}, &.{5}, &.{1});
     defer api.free(odd_slice);
-    try testing.expectError(error.TensorDtype, api.data(u32, odd_slice));
+    try expectError(error.TensorDtype, api.data(u32, odd_slice));
 
     // 3. unary float promotion on int32 inputs and bool refusal on .negative.
     const i_in = try api.newData(&[_]i32{ 0, 1, 4 }, &.{3}, .int32);
@@ -1207,7 +1208,7 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
 
     const b_arr = try api.newData(&[_]bool{ true, false }, &.{2}, .bool_);
     defer api.free(b_arr);
-    try testing.expectError(error.TensorDtype, api.unary(.negative, b_arr));
+    try expectError(error.TensorDtype, api.unary(.negative, b_arr));
 
     // 4. binary promotion + floor_divide signed/unsigned/float/bool edge cases.
     const si_a = try api.newData(&[_]i32{ -7, 7, -6, -7 }, &.{4}, .int32);
@@ -1243,7 +1244,7 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
     const td = try api.binary(.divide, si_a, si_b);
     defer api.free(td);
     try testing.expectEqual(api.Dtype.float32, api.dtype(td));
-    try testing.expectError(error.TensorDtype, api.binary(.floor_divide, b_arr, b_arr));
+    try expectError(error.TensorDtype, api.binary(.floor_divide, b_arr, b_arr));
 
     // 5. sumAxis dtype promotion (bool/u8 -> i32/u32), negative axis, keepdims.
     const u8_mat = try api.newData(&[_]u8{ 200, 100, 50, 250 }, &.{ 2, 2 }, .uint8);
@@ -1261,9 +1262,9 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
     try testing.expectEqualSlices(i32, &.{1}, try api.data(i32, sum_drop));
 
     // 6. fastRope validation and set self-assignment / copy / partial config refusal.
-    try testing.expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, null, 1.0, 0, api.none));
-    try testing.expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, 10000.0, 1.0, 0, f_b));
-    try testing.expectError(error.TensorShape, api.fastRope(f_a, 0, false, 10000.0, 1.0, 0, api.none));
+    try expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, null, 1.0, 0, api.none));
+    try expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, 10000.0, 1.0, 0, f_b));
+    try expectError(error.TensorShape, api.fastRope(f_a, 0, false, 10000.0, 1.0, 0, api.none));
 
     var self_arr = try api.copy(f_a);
     defer api.free(self_arr);
@@ -1272,10 +1273,10 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
 
     var partial_cfg: api.KernelConfig = .{ .partial = true };
     var dummy_out: [1]api.Arr = .{api.none};
-    try testing.expectError(error.TensorUnsupported, api.launch(undefined, &.{}, &partial_cfg, &dummy_out));
-    try testing.expectError(error.TensorUnsupported, api.launchInto(undefined, &.{}, &partial_cfg, api.none));
-    try testing.expectError(error.TensorUnsupported, api.launchInPlace(undefined, &.{}, &partial_cfg, &.{}));
-    try testing.expectError(error.TensorUnsupported, api.launchCounted(undefined, &.{}, &partial_cfg, &dummy_out));
+    try expectError(error.TensorUnsupported, api.launch(undefined, &.{}, &partial_cfg, &dummy_out));
+    try expectError(error.TensorUnsupported, api.launchInto(undefined, &.{}, &partial_cfg, api.none));
+    try expectError(error.TensorUnsupported, api.launchInPlace(undefined, &.{}, &partial_cfg, &.{}));
+    try expectError(error.TensorUnsupported, api.launchCounted(undefined, &.{}, &partial_cfg, &dummy_out));
 
     // 7. prefix_compat error-latch clearing/preservation and boundary array metadata (null + foreign MLX).
     try testing.expectEqual(@as(usize, 0), api.getShape(api.none).len);

@@ -14,6 +14,7 @@ const loop_spec = @import("loop_spec.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
 const script_ban = @import("text/script_ban.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
@@ -1087,8 +1088,8 @@ test "mcp workspace root: resolution priority, ~/.sushi/workspace auto-create, f
     }
 
     // 5. Explicit CLI --mcp-root that is empty, missing, or a regular file errors instead of silently falling back.
-    try t.expectError(error.Empty, model_settings.resolveMcpWorkspaceRoot(a, io, "", saved_dir, home));
-    try t.expectError(error.NotDir, model_settings.resolveMcpWorkspaceRoot(a, io, regular_file, null, home));
+    try expectError(error.Empty, model_settings.resolveMcpWorkspaceRoot(a, io, "", saved_dir, home));
+    try expectError(error.NotDir, model_settings.resolveMcpWorkspaceRoot(a, io, regular_file, null, home));
 
     // 6. Security invariant: unset HOME never exposes `/` or `$HOME`, and symlinked workspace -> `.`, `..`, or `../..`
     //    is refused (blocks `~/.sushi`, `$HOME`, and ancestors), while an external symlink target is allowed.
@@ -1133,25 +1134,25 @@ test "mcp workspace root: resolution priority, ~/.sushi/workspace auto-create, f
     try t.expectEqualStrings("/Users/u/proj", try settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj/", "/Users/u"));
     try t.expectEqualStrings("/Users/u", try settings_schema.expandWorkspaceRoot(&exp_buf, "~", "/Users/u/"));
     try t.expectEqualStrings("/var/work/a..b", try settings_schema.expandWorkspaceRoot(&exp_buf, "/var/work/a..b/", "/Users/u"));
-    try t.expectError(error.Empty, settings_schema.expandWorkspaceRoot(&exp_buf, "", "/Users/u"));
-    try t.expectError(error.NotAbsolute, settings_schema.expandWorkspaceRoot(&exp_buf, "relative/dir", "/Users/u"));
-    try t.expectError(error.NotAbsolute, settings_schema.expandWorkspaceRoot(&exp_buf, "~other/dir", "/Users/u"));
-    try t.expectError(error.PathTraversal, settings_schema.expandWorkspaceRoot(&exp_buf, "/Users/u/../etc", "/Users/u"));
-    try t.expectError(error.PathTraversal, settings_schema.expandWorkspaceRoot(&exp_buf, "~/../etc", "/Users/u"));
-    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\x00dir", "/Users/u"));
-    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\ndir", "/Users/u"));
-    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\xffdir", "/Users/u"));
-    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/\xc0\xaf", "/Users/u"));
-    try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", "/Users/\xff"));
+    try expectError(error.Empty, settings_schema.expandWorkspaceRoot(&exp_buf, "", "/Users/u"));
+    try expectError(error.NotAbsolute, settings_schema.expandWorkspaceRoot(&exp_buf, "relative/dir", "/Users/u"));
+    try expectError(error.NotAbsolute, settings_schema.expandWorkspaceRoot(&exp_buf, "~other/dir", "/Users/u"));
+    try expectError(error.PathTraversal, settings_schema.expandWorkspaceRoot(&exp_buf, "/Users/u/../etc", "/Users/u"));
+    try expectError(error.PathTraversal, settings_schema.expandWorkspaceRoot(&exp_buf, "~/../etc", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\x00dir", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\ndir", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\xffdir", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/\xc0\xaf", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", "/Users/\xff"));
     try t.expectEqualStrings("", settings_schema.defaultWorkspaceRootForHome(&exp_buf, "/Users/\xff"));
-    try t.expectError(error.HomeNotSet, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", null));
+    try expectError(error.HomeNotSet, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", null));
 }
 
 test "board settings: validate and apply the live thinking watchdog" {
     const t = std.testing;
     const watchdog = model_settings.findKey(&model_settings.board_keys, "thinking_watchdog_chars") orelse return error.MissingWatchdog;
     for ([_]i64{ 0, 64_000, 131072, 524288 }) |v| try model_settings.validate(watchdog, .{ .integer = v });
-    for ([_]i64{ -1, 524289 }) |v| try t.expectError(error.InvalidSetting, model_settings.validate(watchdog, .{ .integer = v }));
+    for ([_]i64{ -1, 524289 }) |v| try expectError(error.InvalidSetting, model_settings.validate(watchdog, .{ .integer = v }));
 
     defer applyBoardSettings(t.io, .{});
     var settings = try model_settings.parse(t.allocator,

@@ -23,6 +23,7 @@ const arch_registry = @import("registry.zig");
 const arch_state_mod = @import("handle.zig");
 const arch_admission = @import("config.zig");
 const exl3 = @import("sushi_exl3");
+const expectError = @import("../test_expect.zig").expectError;
 
 const KVCache = kv_cache.KVCache;
 const ModelConfig = model_mod.ModelConfig;
@@ -243,6 +244,7 @@ pub fn newExpertEngineWithOptions(
         .tile_major = stream_traits.tile_major,
         .cache_bias = config.effectiveExpertCacheBias(),
         .cache_bias_label = if (stream_traits.cache_bias) config.expertCacheBiasSetting().presetName() else null,
+        .cache_bias_auto = if (stream_traits.cache_bias_auto) config.expertCacheBiasAuto() else false,
         .defer_resident_load = engine_opts.defer_resident_load,
         .catalog = cat,
     });
@@ -361,7 +363,7 @@ test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and rese
 test "ModelHost: rejects unsupported model_type cleanly and deinit frees standalone host" {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    try std.testing.expectError(error.ArchitectureUnsupported, ModelHost.init(std.testing.allocator, .{ .model_type = "nonexistent_arch_xyz" }, s));
+    try expectError(error.ArchitectureUnsupported, ModelHost.init(std.testing.allocator, .{ .model_type = "nonexistent_arch_xyz" }, s));
 
     const first_tag: arch_registry.Tag = @fromBackingInt(@intCast(0));
     const model_type: []const u8 = switch (first_tag) {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const cfg = @import("mistral5_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Config = cfg.Config;
 const DsaConfig = cfg.DsaConfig;
 
@@ -55,6 +56,98 @@ pub fn heldTensorBytes(catalog: *const CheckpointCatalog, entry: *const @import(
 const ModelConfig = @import("../model.zig").ModelConfig;
 pub const Terms = @import("../billing/ledger.zig").RequestTerms;
 pub const max_verify_rows: u64 = @import("mistral5_drafter.zig").Hooks.max_verify_rows;
+const kv_offload_types = @import("../kv_offload/types.zig");
+const slab_layout = @import("mistral5_slab_layout.zig");
+
+/// Pinned tail slabs kept in-pool per offloaded `(req_slot, dsa_layer)`.
+pub const offload_pinned_tail_slabs: u8 = 3;
+/// Resolution windows pinned per offloaded layer (`PageGeometry.max_pinned_windows`).
+pub const offload_max_pinned_windows: u16 = 2;
+
+/// RAM-resident DSA index-key bytes per token (always stays in RAM under `--kv-offload on`
+/// so full-context sparse top-2048 selection runs at full GPU speed with zero SSD stalls).
+pub fn indexBytesPerToken(c: *const Config, mtp_on: bool) u64 {
+    const trunk = @as(u64, c.num_dsa_blocks) *| indexEntryBytes(c.dsa);
+    const head: u64 = if (mtp_on) (if (c.mtp) |h| indexEntryBytes(h.dsa) *| h.n_layers else 0) else 0;
+    return trunk +| head;
+}
+
+/// Number of DSA layers offloaded to the 16 KiB slab pool (trunk DSA + optional MTP DSA).
+pub fn offloadedLayerCount(c: *const Config, mtp_on: bool) u16 {
+    const mtp_l: u32 = if (mtp_on) (if (c.mtp) |h| h.n_layers else 0) else 0;
+    return @intCast(c.num_dsa_blocks + mtp_l);
+}
+
+/// RAM-resident page-index bytes per token (`u32` SSD offset per slab per offloaded layer).
+pub fn pageIndexBytesPerToken(c: *const Config, mtp_on: bool) u64 {
+    const off_l: u64 = offloadedLayerCount(c, mtp_on);
+    if (off_l == 0) return 0;
+    const rps: u64 = slab_layout.SlabLayout.init(c.dsa.fp8_kv_cache).rows_per_slab;
+    return std.math.divCeil(u64, off_l *| @sizeOf(u32), rps) catch unreachable;
+}
+
+/// Strictly MLX-free host-tier `PageGeometry` for Mistral 5 (16 KiB slabs holding 31 FP8 rows
+/// or 16 BF16 rows, `max_unique_pages_per_window = dsa.topk` = 2048).
+pub fn pageGeometryFor(c: *const Config, mtp_on: bool) kv_offload_types.PageGeometry {
+    const off_l = offloadedLayerCount(c, mtp_on);
+    if (off_l == 0 or c.dsa.topk == 0) return .{};
+    const layout = slab_layout.SlabLayout.init(c.dsa.fp8_kv_cache);
+    return .{
+        .page_bytes = layout.page_bytes,
+        .page_tokens = @intCast(layout.rows_per_slab),
+        .offloaded_layers = off_l,
+        .pinned_tail_slabs_per_layer = offload_pinned_tail_slabs,
+        .max_unique_pages_per_window = c.dsa.topk,
+        .max_pinned_windows = offload_max_pinned_windows,
+        .page_index_bytes_per_token = @intCast(@min(pageIndexBytesPerToken(c, mtp_on), std.math.maxInt(u32))),
+        .summary_bytes_per_token = @intCast(@min(indexBytesPerToken(c, mtp_on), std.math.maxInt(u32))),
+    };
+}
+
+/// Minimum `slab_pool` bytes required to statically admit `conc` concurrent requests without evictor deadlock.
+pub fn offloadRequiredPoolBytes(c: *const Config, mtp_on: bool, conc: u32, lru_headroom_slabs: u32) u64 {
+    const g = pageGeometryFor(c, mtp_on);
+    if (g.offloaded_layers == 0) return 0;
+    return g.requiredSlabs(@max(conc, 1), lru_headroom_slabs) *| g.page_bytes;
+}
+
+/// Largest concurrency statically admitted by `pool_bytes` of slab pool (enforced by `reconfigSeats`).
+pub fn offloadAdmittedConcurrency(c: *const Config, mtp_on: bool, pool_bytes: u64, max_conc: u32, lru_headroom_slabs: u32) u32 {
+    const g = pageGeometryFor(c, mtp_on);
+    if (g.offloaded_layers == 0) return 0;
+    return kv_offload_types.HostPlan.compute(g, pool_bytes, max_conc, lru_headroom_slabs).admitted_c;
+}
+
+/// Exact worst-case `.kvp` spill bytes for one Mistral 5 slot at `ctx_tokens` (handles heterogeneous
+/// FP8 trunk + BF16 MTP packing densities accurately).
+pub fn spillBytesPerRequestFor(c: *const Config, mtp_on: bool, ctx_tokens: u64) u64 {
+    if (ctx_tokens == 0 or c.num_dsa_blocks == 0) return 0;
+    const trunk_layout = slab_layout.SlabLayout.init(c.dsa.fp8_kv_cache);
+    var total_pages: u64 = @as(u64, c.num_dsa_blocks) *| trunk_layout.pagesForRows(ctx_tokens);
+    if (mtp_on) {
+        if (c.mtp) |h| {
+            const mtp_layout = slab_layout.SlabLayout.init(h.dsa.fp8_kv_cache);
+            total_pages +|= @as(u64, h.n_layers) *| mtp_layout.pagesForRows(ctx_tokens);
+        }
+    }
+    if (total_pages == 0) return 0;
+    return kv_offload_types.kvp_header_bytes +| (total_pages *| @as(u64, slab_layout.SlabLayout.default_page_bytes));
+}
+
+/// Host-tier MLX-free KV-offload hook re-exported by `src/mistral5/arch.zig` for `src/arch/kv_offload.zig`.
+pub const kv_offload = struct {
+    pub const policy: kv_offload_types.Policy = .host_predictive_exact;
+
+    pub fn pageGeometry(config: *const ModelConfig, _: u8) kv_offload_types.PageGeometry {
+        const c = config.mistral5 orelse return .{};
+        return pageGeometryFor(&c, config.stream_mtp_head and c.mtp != null);
+    }
+
+    pub fn spillBytesPerRequest(config: *const ModelConfig, _: u8, ctx_tokens: u64) u64 {
+        const c = config.mistral5 orelse return 0;
+        return spillBytesPerRequestFor(&c, config.stream_mtp_head and c.mtp != null, ctx_tokens);
+    }
+};
 
 /// FP8 rows carry one f32 scale per 128 elements, independently for K, V and the index key.
 fn rowBytes(width: u64) u64 {
@@ -166,7 +259,7 @@ fn moeUsesNax(c: *const Config, chunk: u64) bool {
 }
 
 fn isMultiWave(config: *const ModelConfig, c: *const Config) bool {
-    return !isPair1(c) and config.expert_streaming and !config.expert_resident;
+    return !c.hybridProbe() and config.expert_streaming and !config.expert_resident;
 }
 
 fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
@@ -198,7 +291,9 @@ fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
         const wave_extra: u64 = if (!multi_wave) 0 else if (c.pack != null) l *| 2 else l *| 6;
         break :blk base +| wave_extra;
     };
-    const moe_peak = chunk *| (@as(u64, c.moe.top_k) *| routed +|
+    // A previous FP32 sum survives while the next PAIR1 wave runs.
+    const accumulator: u64 = if (isPair1(c) and multi_wave) l *| @sizeOf(f32) else 0;
+    const moe_peak = chunk *| (accumulator +| @as(u64, c.moe.top_k) *| routed +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
     const dense_peak = chunk *| c.hidden_dim *| 6;
     const dsa_peak = chunk *| (@as(u64, c.n_heads) *| c.head_dim *| 6 +| (@as(u64, c.dsa.topk) +| chunk) *| 4);
@@ -212,9 +307,28 @@ fn scratchRows(c: *const Config, prefill: u64, mtp: bool) u64 {
     return @max(prefill, if (mtp and c.mtp != null) max_verify_rows else 1);
 }
 
+/// Closed-form static-ledger request terms with SSD KV-offload active: DSA KV lives in the upfront
+/// `kv_slab` pool, so per-token RAM bills ONLY the resident FP8 DSA index keys (`132 B/tok` per layer)
+/// plus the tiny page-index entry. Fixed GDP state, logits, rollback, and prefill scratch remain unchanged.
+pub fn ledgerTermsOffloaded(c: *const Config, kv_bits: u64, _: u64, copy_cap: u64, mtp_on: bool) Terms {
+    const active = mtp_on and c.mtp != null;
+    const rows: u64 = if (active) max_verify_rows else 1;
+    const rate = indexBytesPerToken(c, active) +| pageIndexBytesPerToken(c, active);
+    const hidden = @as(u64, c.dim) *| @sizeOf(f32);
+    const rollback = if (active) gdpVerifyBytes(c, rows) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
+    return .{
+        .per_token = rate,
+        .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback,
+        .copy_cap = copy_cap,
+    };
+}
+
 pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = config.mistral5 orelse return null;
-    var t = ledgerTermsForWithMtp(&c, kv_bits, 1, 0, config.stream_mtp_head);
+    var t = if (config.kv_offload_active and pageGeometryFor(&c, config.stream_mtp_head).offloaded_layers > 0)
+        ledgerTermsOffloaded(&c, kv_bits, 1, 0, config.stream_mtp_head)
+    else
+        ledgerTermsForWithMtp(&c, kv_bits, 1, 0, config.stream_mtp_head);
     t.fixed +|= prefillScratchBytesFor(&c, scratchRows(&c, chunk, config.stream_mtp_head), isMultiWave(config, &c));
     return t;
 }
@@ -222,7 +336,10 @@ pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms 
 pub fn requestBill(config: *const ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: @import("../billing/policy.zig").WarmPrefix) ?u64 {
     const c = config.mistral5 orelse return null;
     const mtp = config.stream_mtp_head or warm.mtp_on;
-    const t = ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp);
+    const t = if (config.kv_offload_active and pageGeometryFor(&c, mtp).offloaded_layers > 0)
+        ledgerTermsOffloaded(&c, kv_bits, 1, 0, mtp)
+    else
+        ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp);
     const total = seq +| max_tokens;
     const fwd = @min(chunk, total -| warm.matched_tokens);
     return t.at(total) +| prefillScratchBytesFor(&c, scratchRows(&c, fwd, mtp), isMultiWave(config, &c));
@@ -461,5 +578,63 @@ test "M5 PAIR1 Flash bank prefix and byte counts cover the last expert" {
         const n: u32 = @intCast(24 + i * 2);
         try bank.append(1, 128, n, 88 - n);
     }
-    for ([_]u32{ 22, 43, 66 }) |n| try t.expectError(error.InvalidWeightShape, bank.append(1, 128, 32, n));
+    for ([_]u32{ 22, 43, 66 }) |n| try expectError(error.InvalidWeightShape, bank.append(1, 128, 32, n));
+}
+
+test "mistral5 PAIR1 partial cache holds FP32 wave accumulation" {
+    const t = std.testing;
+    var c = try Config.parseParamsJson(t.allocator, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(t.allocator);
+    c.pack = .{ .expert_format = .pair1 };
+    var mc: ModelConfig = .{ .model_type = "mistral5", .mistral5 = c, .expert_streaming = true, .expert_resident = true };
+    const resident = requestBill(&mc, 8193, 96, 8, 8192, .{}).?;
+    mc.expert_resident = false;
+    try t.expect(requestBill(&mc, 8193, 96, 8, 8192, .{}).? > resident);
+}
+
+test "mistral5 Flash non-NAX bills FP32 routed hidden for lossless, PAIR1, and multi-wave streaming" {
+    const t = std.testing;
+    const dev = @import("sushi_device");
+    const mb: u64 = 1 << 20;
+
+    var raw_flash = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer raw_flash.deinit(t.allocator);
+    var lossless_flash = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer lossless_flash.deinit(t.allocator);
+    lossless_flash.pack = .{ .expert_format = .mxfp4 };
+    var pair1_flash = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer pair1_flash.deinit(t.allocator);
+    pair1_flash.pack = .{ .expert_format = .pair1 };
+
+    var pair1_nax_8192: u64 = 0;
+    {
+        const nax = dev.forceMatrix(true);
+        defer nax.end();
+        pair1_nax_8192 = prefillScratchBytes(&pair1_flash, 8192);
+        try t.expect(moeUsesNax(&raw_flash, 16));
+        try t.expect(moeUsesNax(&lossless_flash, 64));
+        try t.expect(!moeUsesNax(&pair1_flash, 8192));
+    }
+    {
+        const no_nax = dev.forceMatrix(false);
+        defer no_nax.end();
+        const raw_8192 = prefillScratchBytes(&raw_flash, 8192);
+        const lossless_8192 = prefillScratchBytes(&lossless_flash, 8192);
+        try t.expectEqual(@as(u64, 4670) * mb, raw_8192);
+        try t.expectEqual(raw_8192, lossless_8192);
+        try t.expectEqual(pair1_nax_8192, prefillScratchBytes(&pair1_flash, 8192));
+        try t.expect(prefillScratchBytes(&pair1_flash, 64) > prefillScratchBytes(&raw_flash, 64));
+
+        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .mistral5 = lossless_flash, .expert_streaming = true, .expert_resident = true };
+        const resident_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{}).?;
+        mc_lossless.expert_resident = false;
+        const stream_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{}).?;
+        try t.expect(stream_lossless > resident_lossless);
+
+        var mc_pair1: ModelConfig = .{ .model_type = "mistral5", .mistral5 = pair1_flash, .expert_streaming = true, .expert_resident = true };
+        const resident_pair1 = requestBill(&mc_pair1, 8193, 96, 8, 8192, .{}).?;
+        mc_pair1.expert_resident = false;
+        const stream_pair1 = requestBill(&mc_pair1, 8193, 96, 8, 8192, .{}).?;
+        try t.expect(stream_pair1 > resident_pair1);
+    }
 }

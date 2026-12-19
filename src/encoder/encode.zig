@@ -3,6 +3,7 @@ const format = @import("sushi_exl3").format;
 const codebook_tables = @import("sushi_exl3").codebook_tables;
 const st = @import("safetensors.zig");
 const pair_search = @import("pair_search.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const tile_len = format.TILE_VALUES;
 
@@ -927,7 +928,7 @@ test "encode: a pin pass that is not a multiple of 16 in 16..128 is refused by n
     const t = std.testing;
     const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
     for ([_]u32{ 0, 8, 24, 129, 144, 256 }) |a| {
-        try t.expectError(error.PinPassUnsupported, Encoder.initPinned(t.allocator, .{ .n = 32 }, spec1_w15, a));
+        try expectError(error.PinPassUnsupported, Encoder.initPinned(t.allocator, .{ .n = 32 }, spec1_w15, a));
     }
     for ([_]u32{ 16, 32, 64, 112, 128 }) |a| {
         var enc = try Encoder.initPinned(t.allocator, .{ .n = 32 }, spec1_w15, a);
@@ -938,9 +939,9 @@ test "encode: a pin pass that is not a multiple of 16 in 16..128 is refused by n
 test "encode: a rate, window, or retired codebook the encoder does not support is refused" {
     const t = std.testing;
     const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
-    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 41 }, spec1_w15));
-    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 8 }, spec1_w15));
-    try t.expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 128 }, .{ .codebook = .spec1, .window = .w8, .table = codebook_tables.indexOf("spec1-w15") }));
+    try expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 41 }, spec1_w15));
+    try expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 8 }, spec1_w15));
+    try expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 128 }, .{ .codebook = .spec1, .window = .w8, .table = codebook_tables.indexOf("spec1-w15") }));
     // Retired EXL3/STD1 codebooks are refused by the encoder (serving decoders in src/exl3 stay intact).
     for ([_]format.Decode{
         .{ .codebook = .mcg, .window = .w15 },
@@ -949,21 +950,21 @@ test "encode: a rate, window, or retired codebook the encoder does not support i
         .{ .codebook = .alpha, .window = .w15 },
     }) |retired| {
         try t.expect(!searchable(retired, .{ .n = 32 }));
-        try t.expectError(error.CodebookUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, retired));
+        try expectError(error.CodebookUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, retired));
     }
 }
 
 test "encode: a short packed slice or a window outside 12..16 is refused" {
     const t = std.testing;
     const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
-    try t.expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = codebook_tables.indexOf("spec1-w15") }));
-    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 15 }, spec1_w15));
+    try expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = codebook_tables.indexOf("spec1-w15") }));
+    try expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 15 }, spec1_w15));
     var enc = try Encoder.init(t.allocator, .{ .n = 24 }, spec1_w15);
     defer enc.deinit();
     var tile: [tile_len]f32 = undefined;
     @memset(&tile, 0);
     var codes: [16]u16 = undefined;
-    try t.expectError(error.ShapeMismatch, enc.encodeTile(&tile, &codes, null));
+    try expectError(error.ShapeMismatch, enc.encodeTile(&tile, &codes, null));
 }
 
 test "encode: PAIR1 is searchable at window 16 and every even rate from K1.5 to K4, and its encoder refuses the rest" {
@@ -972,9 +973,9 @@ test "encode: PAIR1 is searchable at window 16 and every even rate from K1.5 to 
     var n: u32 = format.Rate.min_n;
     while (n <= format.Rate.max_n) : (n += 1) try t.expectEqual(n % 2 == 0 and n >= 24 and n <= 64, searchable(pair1, .{ .n = n }));
     try t.expect(!searchable(.{ .codebook = .pair1, .window = .w15 }, .{ .n = 32 }));
-    try t.expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, .{ .codebook = .pair1, .window = .w15 }));
-    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 66 }, pair1));
-    try t.expectError(error.PinPassUnsupported, Encoder.initPinned(t.allocator, .{ .n = 32 }, pair1, 8));
+    try expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, .{ .codebook = .pair1, .window = .w15 }));
+    try expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 66 }, pair1));
+    try expectError(error.PinPassUnsupported, Encoder.initPinned(t.allocator, .{ .n = 32 }, pair1, 8));
 }
 
 test "encode: the PAIR1 encoder writes the host pair search's codewords, which decode to the values it returns" {
@@ -1152,13 +1153,13 @@ test "encode: Code.of and pairSearchable reject mismatched table codebooks and o
     const spec1_with_std1: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = std1_tid };
     try t.expect(Code.of(spec1_with_std1, rate) == null);
     try t.expect(!searchable(spec1_with_std1, rate));
-    try t.expectError(error.CodebookUnsupported, Encoder.init(t.allocator, rate, spec1_with_std1));
+    try expectError(error.CodebookUnsupported, Encoder.init(t.allocator, rate, spec1_with_std1));
 
     // 2. A spec1 Decode carrying pair1-w16-v1 must be refused (never reinterpret pair1.rot as hashMask.mask!).
     const spec1_with_pair1: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = pair1_tid };
     try t.expect(Code.of(spec1_with_pair1, rate) == null);
     try t.expect(!searchable(spec1_with_pair1, rate));
-    try t.expectError(error.CodebookUnsupported, Encoder.init(t.allocator, rate, spec1_with_pair1));
+    try expectError(error.CodebookUnsupported, Encoder.init(t.allocator, rate, spec1_with_pair1));
 
     // 3. An out-of-bounds table index must return null / CodebookUnsupported, never panic.
     const spec1_oob: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = 255 };

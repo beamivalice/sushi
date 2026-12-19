@@ -8,6 +8,7 @@ const request_parse = @import("request_parse.zig");
 const stop_sequences = @import("stop_sequences.zig");
 const trunk = @import("trunk.zig");
 const chat_mod = @import("chat.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const wholeNumber = request_parse.wholeNumber;
 const fieldFault = request_parse.fieldFault;
@@ -1228,8 +1229,8 @@ test "contentOf reads text, parts or nothing, and refuses any other type" {
     try testing.expectEqual(@as(usize, 1), (try contentOf(items[1])).parts.len);
     try testing.expect(try contentOf(items[2]) == .none);
     try testing.expect(try contentOf(null) == .none);
-    try testing.expectError(error.ContentWrongType, contentOf(items[3]));
-    try testing.expectError(error.ContentWrongType, contentOf(items[4]));
+    try expectError(error.ContentWrongType, contentOf(items[3]));
+    try expectError(error.ContentWrongType, contentOf(items[4]));
 }
 
 test "Messages refuses a tool_choice type it does not serve, and a tool_result flag or content that is no bool or text, by name" {

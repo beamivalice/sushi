@@ -9,6 +9,7 @@ const kv_disk_cache = @import("kv_disk_cache.zig");
 const cache_stats = @import("cache_stats.zig");
 const pc = @import("prefix_cache.zig");
 const util = @import("prefix_cache_helpers_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const KVCache = trunk_mod.KVCache;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
@@ -543,7 +544,7 @@ test "HotPrefixCache: a failed commit still frees the checkpoints it was handed 
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = .{ .pos = 4, .layers = try testing.allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
     var toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    try testing.expectError(error.OutOfMemory, hc.commitWithMediaState(&src, &toks, false, 0, 0, null, cps, null, null, toks.len));
+    try expectError(error.OutOfMemory, hc.commitWithMediaState(&src, &toks, false, 0, 0, null, cps, null, null, toks.len));
     // No frees here: the cache owns the checkpoints on every outcome.
 }
 
@@ -2263,7 +2264,7 @@ test "HotPrefixCache: checkpoint clone allocation failure releases owned layers"
     }};
     const checkpoints = [_]SSMCheckpoint{.{ .pos = 512, .layers = &layers }};
 
-    try testing.expectError(error.OutOfMemory, HotPrefixCache.cloneCheckpointsUpTo(accounting.allocator(), &checkpoints, 512, null));
+    try expectError(error.OutOfMemory, HotPrefixCache.cloneCheckpointsUpTo(accounting.allocator(), &checkpoints, 512, null));
     try testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
 }
 

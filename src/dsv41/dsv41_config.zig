@@ -6,6 +6,7 @@ const sushi_exl3 = @import("sushi_exl3");
 const pool_class = @import("../tensor/pool_class.zig");
 const engram = @import("../engram.zig");
 const bills_policy = @import("../billing/policy.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const max_layers = 64;
 pub const max_non_bos_per_layer = 16;
@@ -1324,7 +1325,7 @@ test "dsv41 config: a tower needs its image token, and a geometry the rotary can
     try testing.expect((try parseText(no_token)).vision == null);
     const odd = try std.mem.replaceOwned(u8, testing.allocator, release_config, "\"num_attention_heads\": 16", "\"num_attention_heads\": 24");
     defer testing.allocator.free(odd);
-    try testing.expectError(error.UnsupportedDsv41Config, parseText(odd));
+    try expectError(error.UnsupportedDsv41Config, parseText(odd));
 }
 
 test "dsv41 config: the CED decoder starts at the last KV source when every layer after it reads its ratio-1 rows" {
@@ -1364,10 +1365,10 @@ test "dsv41 config: an STQ pack names its expert and trunk codebooks, and a frac
     try testing.expect((try parseText(release_config)).trunk_dec == null);
     const frac = try std.mem.replaceOwned(u8, testing.allocator, json, "\"swiglu_limit\": 10.0", "\"swiglu_limit\": 7.5");
     defer testing.allocator.free(frac);
-    try testing.expectError(error.UnsupportedDsv41Config, parseText(frac));
+    try expectError(error.UnsupportedDsv41Config, parseText(frac));
     const mcg = try std.mem.replaceOwned(u8, testing.allocator, json, "\"codebook\": \"spec1\", \"window\": 15, \"codebook_table\": \"spec1-w15\", \"codebook_digest\": \"37f72431\"", "\"codebook\": \"mcg\"");
     defer testing.allocator.free(mcg);
-    try testing.expectError(error.ExpertLayoutUnsupported, parseText(mcg));
+    try expectError(error.ExpertLayoutUnsupported, parseText(mcg));
 }
 
 test "dsv41 config: shapes the forward does not implement are refused by name" {
@@ -1388,7 +1389,7 @@ test "dsv41 config: shapes the forward does not implement are refused by name" {
         const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);
         defer testing.allocator.free(json);
         try testing.expect(!std.mem.eql(u8, json, release_config));
-        try testing.expectError(error.UnsupportedDsv41Config, parseText(json));
+        try expectError(error.UnsupportedDsv41Config, parseText(json));
     }
 }
 
@@ -1404,7 +1405,7 @@ test "dsv41 config: DSpark geometry the forward cannot run is refused by name" {
         const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);
         defer testing.allocator.free(json);
         try testing.expect(!std.mem.eql(u8, json, release_config));
-        try testing.expectError(error.UnsupportedDsv41Config, parseText(json));
+        try expectError(error.UnsupportedDsv41Config, parseText(json));
     }
 }
 
@@ -1433,7 +1434,7 @@ test "dsv41 config: rejects zero/overflow/non-finite dimensions, excessive n_mtp
         const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);
         defer testing.allocator.free(json);
         try testing.expect(!std.mem.eql(u8, json, release_config));
-        try testing.expectError(error.UnsupportedDsv41Config, parseText(json));
+        try expectError(error.UnsupportedDsv41Config, parseText(json));
     }
     // Ratio-1-only owner must also reject non-32-aligned index_head_dim.
     const r1_owner = try std.mem.replaceOwned(
@@ -1447,7 +1448,7 @@ test "dsv41 config: rejects zero/overflow/non-finite dimensions, excessive n_mtp
     try testing.expect(!std.mem.eql(u8, r1_owner, release_config));
     const bad_r1 = try std.mem.replaceOwned(u8, testing.allocator, r1_owner, "\"index_head_dim\": 128", "\"index_head_dim\": 48");
     defer testing.allocator.free(bad_r1);
-    try testing.expectError(error.UnsupportedDsv41Config, parseText(bad_r1));
+    try expectError(error.UnsupportedDsv41Config, parseText(bad_r1));
 }
 
 test "dsv41 config: samplingDefaults fills null gen_top_p to 0.95 and preserves explicit values" {

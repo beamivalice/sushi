@@ -12,6 +12,7 @@ const hy4_config = @import("hy4_config.zig");
 const hy4_stq = @import("hy4_stq.zig");
 const hy4_held = @import("hy4_held.zig");
 const fwd = @import("hy4_forward.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 
 /// A measurement line, printed only under `HY4_STQ_DIAG` (a passing test prints nothing).
@@ -1577,8 +1578,8 @@ test "hy4 verify: markSpan across ring wrap-around matches full mark on keepRows
     defer m.dropMark(&mk_small);
     _ = mlx.mlx_array_free(try m.forwardReadout(ids[6..11], .all));
     try testing.expect(!m.keepRowsApplies(&mk_small, 2));
-    try testing.expectError(error.Hy4PointMismatch, m.keepRows(&mk_small, 2));
-    try testing.expectError(error.Hy4PointMismatch, m.rollbackTo(&mk_small, ids[6..8]));
+    try expectError(error.Hy4PointMismatch, m.keepRows(&mk_small, 2));
+    try expectError(error.Hy4PointMismatch, m.rollbackTo(&mk_small, ids[6..8]));
 
     // `reserveFor(0)` on a fresh store must still initialize the initial row slab (never leaving `cap == 0` / null bufs).
     m.reset();
@@ -2863,7 +2864,7 @@ test "hy4 rows: a row's front split from the joined layer frees the handles it m
         var o: Ops = .{ .s = es };
         defer o.deinit();
         while (o.count < o.values.len - 1) _ = try o.slot();
-        try testing.expectError(error.GraphTooLarge, hy4_model.Model.rowFront(&o, m, m, m, 0));
+        try expectError(error.GraphTooLarge, hy4_model.Model.rowFront(&o, m, m, m, 0));
     }
     _ = mlx.mlx_array_free(m);
     try testing.expect(released);
@@ -4160,7 +4161,7 @@ test "hy4 stq: EmbedGather validates malformed shapes, accounts for Blocks in ca
     var short_svh = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(short_svh);
     try mlx.check(mlx.mlx_zeros(&short_svh, &[_]c_int{ 1, 64 }, 2, .float16, s));
-    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
         .w = bad_vocab_w,
         .suh = ok_suh,
         .svh = short_svh,
@@ -4176,7 +4177,7 @@ test "hy4 stq: EmbedGather validates malformed shapes, accounts for Blocks in ca
     var ok_svh = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ok_svh);
     try mlx.check(mlx.mlx_zeros(&ok_svh, &[_]c_int{ 1, 128 }, 2, .float16, s));
-    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
         .w = bad_dim_w,
         .suh = short_suh,
         .svh = ok_svh,
@@ -4186,7 +4187,7 @@ test "hy4 stq: EmbedGather validates malformed shapes, accounts for Blocks in ca
     var bad_n_w = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(bad_n_w);
     try mlx.check(mlx.mlx_zeros(&bad_n_w, &[_]c_int{ 1, 8, 8, 7 }, 4, .uint16, s));
-    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
         .w = bad_n_w,
         .suh = ok_suh,
         .svh = ok_svh,
@@ -4196,7 +4197,7 @@ test "hy4 stq: EmbedGather validates malformed shapes, accounts for Blocks in ca
     var ok_w = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ok_w);
     try mlx.check(mlx.mlx_zeros(&ok_w, &[_]c_int{ 1, 8, 8, 64 }, 4, .uint16, s));
-    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
         .w = ok_w,
         .suh = short_suh,
         .svh = ok_svh,
@@ -4211,7 +4212,7 @@ test "hy4 stq: EmbedGather validates malformed shapes, accounts for Blocks in ca
     }, 0);
     defer plain.deinit(testing.allocator);
     var out: [2 * 128]f32 = @splat(0);
-    try testing.expectError(error.TokenOutOfRange, plain.rows(testing.allocator, &.{ 0, 128 }, &out));
+    try expectError(error.TokenOutOfRange, plain.rows(testing.allocator, &.{ 0, 128 }, &out));
 
     // Cache bytes include `@sizeOf(Blocks)` and match `bytes()` delta.
     const block_bytes: u64 = 128 * 128 * @sizeOf(f32);

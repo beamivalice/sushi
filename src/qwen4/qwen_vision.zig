@@ -19,6 +19,7 @@ const log = @import("../log.zig");
 const common = @import("../vision_common.zig");
 const dflash = @import("../dflash.zig");
 const io_util = @import("../io_util.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 // ─────────────────────────────────────────────────────────────────────────────
 /// Transient GPU bytes one image's encode needs on top of the resident tower, at
@@ -2122,7 +2123,7 @@ test "qwen vision: a tower load on the engine refused at a checked call or a poo
         var w = try tinyTowerOnEngine();
         defer w.deinit();
         _ = mlx.mlx_array_free(w.take("vision_tower.patch_embed.proj.bias").?);
-        try std.testing.expectError(error.MissingVisionWeights, QwenVision.initWith(a, cfg, &w, true));
+        try expectError(error.MissingVisionWeights, QwenVision.initWith(a, cfg, &w, true));
     }
     try std.testing.expectEqual(base, inUse());
 }
@@ -2581,13 +2582,13 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     // Mid-encode failure (`abortWide`) MUST release the wide-arena tail lease automatically.
     try plans.releaseAliasLease();
     try std.testing.expect(!core.arenaLeaseHeld());
-    try std.testing.expectError(error.InvalidPatchGrid, encode_plan.run(&plans, &tower, &media, 0, &.{}, gh, gw));
+    try expectError(error.InvalidPatchGrid, encode_plan.run(&plans, &tower, &media, 0, &.{}, gh, gw));
     try std.testing.expect(!core.arenaLeaseHeld());
 
     // If `core.beginWide()` fails (nested execution), `run` must unwind the lease it took.
     try core.beginNarrow();
     defer core.abortNarrow();
-    try std.testing.expectError(error.TensorUnsupported, encode_plan.run(&plans, &tower, &media, 0, std.mem.sliceAsBytes(px), gh, gw));
+    try expectError(error.TensorUnsupported, encode_plan.run(&plans, &tower, &media, 0, std.mem.sliceAsBytes(px), gh, gw));
     try std.testing.expect(!core.arenaLeaseHeld());
 }
 

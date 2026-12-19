@@ -15,6 +15,7 @@ const dsv41_model = @import("dsv41_model.zig");
 const dsv41_dspark = @import("dsv41_dspark.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Spec = struct {
     pub const Model = dsv41_model.Model;
@@ -179,5 +180,5 @@ test "dsv41 sample plan: State.deinit clears planned flag and sampledDraws rejec
     var st: State = .{ .planned = true };
     st.deinit();
     try std.testing.expect(!st.planned);
-    try std.testing.expectError(error.SpecDecodeUnsupported, dsv41_serving.sampledDraws(.{}, mlx.mlx_array_new(), 0, mlx.engine.stream()));
+    try expectError(error.SpecDecodeUnsupported, dsv41_serving.sampledDraws(.{}, mlx.mlx_array_new(), 0, mlx.engine.stream()));
 }

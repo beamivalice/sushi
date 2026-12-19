@@ -29,6 +29,7 @@ const hy4_config = @import("hy4_config.zig");
 const hy4_model = @import("hy4_model.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_ledger = @import("hy4_ledger.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 /// Windows a batch holds at most.
@@ -671,12 +672,12 @@ test "hy4 layer-major bill: a window carries its four f32 streams and its Engram
     const floor = try floorBudget(&c, 14 << 30, per_expert);
     const window: u64 = 3 << 30;
     try testing.expectEqual(batch_cap, try batchWindows(&c, 200 << 30, floor, 2048, window));
-    try testing.expectError(error.Hy4CaptureBudgetTooSmall, batchWindows(&c, floor, floor, 2048, window));
+    try expectError(error.Hy4CaptureBudgetTooSmall, batchWindows(&c, floor, floor, 2048, window));
     const half = floor + reserveBytes(&c, 2048, window) + carriedPerWindow(&c, 2048) * (batch_cap / 2);
     try testing.expectEqual(batch_cap / 2, try batchWindows(&c, half, floor, 2048, window));
     try testing.expectEqual(batch_cap / 2 - 1, try batchWindows(&c, half - 1, floor, 2048, window));
     try checkBatch(&c, half, floor, 2048, window, batch_cap / 2);
-    try testing.expectError(error.Hy4CaptureBudgetExceeded, checkBatch(&c, half, floor, 2048, window, batch_cap / 2 + 1));
+    try expectError(error.Hy4CaptureBudgetExceeded, checkBatch(&c, half, floor, 2048, window, batch_cap / 2 + 1));
     // The head's input rows are one f32 row of 3072 a token.
     try testing.expectEqual(@as(u64, 1000 * 3072 * 4), diskBytes(&c, 1000, 3, 4, 3072 * 4, false) - diskBytes(&c, 1000, 3, 4, 0, false));
     // A lean run writes the token ids, the head rows and the logits, no rows, routes or sums.
@@ -825,14 +826,14 @@ fn writerCase() !void {
         var off: [12]f32 = @splat(1.0 + 1.0 / 1024.0);
         const bad = try arr(&off, &.{ 1, 12 }, .float32);
         defer api.free(bad);
-        try testing.expectError(error.Hy4CaptureLatentNotBf16, cap.input(1, .expert_in, bad));
+        try expectError(error.Hy4CaptureLatentNotBf16, cap.input(1, .expert_in, bad));
         // A head row that is not f32 is refused, not widened or rounded into the file.
         cap.begin(c.layers);
         const wide = try arr(head[0], &.{ 5, @intCast(c.dim) }, .float32);
         defer api.free(wide);
         const narrow = try api.astype(wide, .bfloat16);
         defer api.free(narrow);
-        try testing.expectError(error.Hy4CaptureHeadRowsDtype, cap.input(c.layers, .head_in, narrow));
+        try expectError(error.Hy4CaptureHeadRowsDtype, cap.input(c.layers, .head_in, narrow));
     }
 
     {
@@ -1044,7 +1045,7 @@ fn tinyLayerMajor() !void {
     var first_pieces: usize = 0;
     for (tiny_lengths[0..3]) |n| first_pieces += (n + 3) / 4;
     interrupt_layers_for_test = first_pieces * cfg.hy4flash.?.layers + 10;
-    try testing.expectError(error.TestInterrupted, runLoaded(a, io, loaded, run, 3, 4, &quiet, .{}));
+    try expectError(error.TestInterrupted, runLoaded(a, io, loaded, run, 3, 4, &quiet, .{}));
     interrupt_layers_for_test = null;
     try runLoaded(a, io, loaded, run, 2, 4, &quiet, .{});
     for (0..windows.len) |i| {
@@ -1180,7 +1181,7 @@ fn batchedParity() !void {
     for (tiny_lengths[0..3]) |n| first_pieces += (n + 3) / 4;
     per_piece_for_test = true;
     interrupt_layers_for_test = first_pieces * cfg.layers + 10;
-    try testing.expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{}));
+    try expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{}));
     interrupt_layers_for_test = null;
     per_piece_for_test = false;
     try runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{});
@@ -1267,7 +1268,7 @@ fn headRowsCell() !void {
         const got = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ rows_dir, head_rows_file }), arena, .limited(1 << 26));
         try testing.expectEqualSlices(u8, sink.bytes.items, got);
         // An opt-out run writes no head rows, and the tap changes no other byte: sums, rows, routes, logits.
-        try testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ plain_dir, head_rows_file }), .{}));
+        try expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ plain_dir, head_rows_file }), .{}));
         const Held = struct { head_rows: ?[]const u8 = null };
         const rows_layout = (try std.json.parseFromSlice(Held, arena, try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/layout.json", .{rows_dir}), arena, .limited(1 << 20)), .{ .ignore_unknown_fields = true })).value;
         const plain_layout = (try std.json.parseFromSlice(Held, arena, try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/layout.json", .{plain_dir}), arena, .limited(1 << 20)), .{ .ignore_unknown_fields = true })).value;
@@ -1286,8 +1287,8 @@ fn headRowsCell() !void {
     for (tiny_lengths[0..3]) |n| first_pieces += (n + 3) / 4;
     interrupt_layers_for_test = first_pieces * cfg.layers + 10;
     defer interrupt_layers_for_test = null;
-    try testing.expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{}));
-    try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false }));
+    try expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{}));
+    try expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false }));
     interrupt_layers_for_test = null;
     try runLoaded(a, io, tiny.loaded, run, 2, 4, &quiet, .{});
     const whole = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/rows-4-3/calib/{s}", .{ tiny.root, head_rows_file }), arena, .limited(1 << 26));
@@ -1317,7 +1318,7 @@ fn expectNames(arena: std.mem.Allocator, io: std.Io, path: []const u8, want: []c
 }
 
 test "hy4 layer-major lean: head_rows is on by default, lean without head rows is refused, and each mode has its manifest tag and layout" {
-    try testing.expectError(error.Hy4CaptureLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
+    try expectError(error.Hy4CaptureLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
     try testing.expectEqual(Mode{ .head_rows = true, .lean = true }, try (Mode{ .lean = true }).check());
     try testing.expectEqualStrings("head-rows-lean", (Mode{ .lean = true }).tag().?);
     try testing.expectEqualStrings("head-rows", (Mode{}).tag().?);
@@ -1492,9 +1493,9 @@ fn leanResumeCell() !void {
     const resumed = try std.fmt.allocPrint(arena, "{s}/lean-resumed", .{tiny.root});
     run.out_dir = resumed;
     interrupt_layers_for_test = first_pieces * cfg.layers + 10;
-    try testing.expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, lean_mode));
-    try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, rows_mode));
-    try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false }));
+    try expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, lean_mode));
+    try expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, rows_mode));
+    try expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false }));
     interrupt_layers_for_test = null;
     try runLoaded(a, io, tiny.loaded, run, 2, 4, &quiet, lean_mode);
     for ([_][]const u8{ "calib/head-in.f32", "calib/tokens.bin", "windows.jsonl" }) |leaf| {
@@ -1522,16 +1523,16 @@ fn leanResumeCell() !void {
     const other = try std.fmt.allocPrint(arena, "{s}/rows-resumed", .{tiny.root});
     run.out_dir = other;
     interrupt_layers_for_test = first_pieces * cfg.layers + 10;
-    try testing.expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, rows_mode));
-    try testing.expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, lean_mode));
+    try expectError(error.TestInterrupted, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, rows_mode));
+    try expectError(error.CalibResumeMismatch, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, lean_mode));
     interrupt_layers_for_test = null;
 
     // Lean without head rows is refused before the run creates anything.
     const refused = try std.fmt.allocPrint(arena, "{s}/refused", .{tiny.root});
     run.out_dir = refused;
-    try testing.expectError(error.Hy4CaptureLeanNeedsHeadRows, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false, .lean = true }));
-    try testing.expectError(error.FileNotFound, cwd.access(io, refused, .{}));
-    try testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}.partial", .{refused}), .{}));
+    try expectError(error.Hy4CaptureLeanNeedsHeadRows, runLoaded(a, io, tiny.loaded, run, 3, 4, &quiet, .{ .head_rows = false, .lean = true }));
+    try expectError(error.FileNotFound, cwd.access(io, refused, .{}));
+    try expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}.partial", .{refused}), .{}));
 }
 
 test "hy4 layer-major window: a window past the widest chunk, which the capture runs in pieces of its prompt chunk, is measured and not refused (HY4_BF16_TINY)" {
@@ -1649,7 +1650,7 @@ test "hy4 layer-major: packExactBf16FromF32Le SIMD matches scalar across lengths
             defer raw[bad_i * 4 ..][0..4].* = saved;
             const bad_bits = std.mem.readInt(u32, &saved, .little) | (@as(u32, 1) << @intCast(bad_i & 15));
             std.mem.writeInt(u32, raw[bad_i * 4 ..][0..4], bad_bits, .little);
-            try testing.expectError(error.Hy4CaptureLatentNotBf16, Capture.packExactBf16FromF32Le(raw, got));
+            try expectError(error.Hy4CaptureLatentNotBf16, Capture.packExactBf16FromF32Le(raw, got));
         }
     }
 }
@@ -1704,18 +1705,18 @@ test "hy4 layer-major: restoredPromptRecord recovers exact entropy_mean from com
         .ids_sha256 = "",
         .logits_sha256 = "",
     };
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &.{}));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &.{}));
     rec.chosen = logits.len;
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
     rec.chosen = chosen;
     const logits_path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ root, written.dir });
     defer a.free(logits_path);
     var nan_logits = logits;
     nan_logits[0] = std.math.nan(f32);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(&nan_logits) });
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(logits[0 .. logits.len - 1]) });
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
     try std.Io.Dir.cwd().deleteFile(io, logits_path);
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
 }

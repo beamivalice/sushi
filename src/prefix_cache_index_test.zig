@@ -15,6 +15,7 @@ const pc = @import("prefix_cache.zig");
 const pci = @import("prefix_cache_index.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
 const util = @import("prefix_cache_helpers_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const KVCache = trunk_mod.KVCache;
 const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
@@ -2354,7 +2355,7 @@ test "prefix_cache_index: QsaHistoryGap records last_restored_entry_id so dropQs
     defer util.pcFreeHybrid(&dst_ssm);
     var moe_off: usize = 0;
 
-    try testing.expectError(error.QsaHistoryGap, hc.lookupAndRestore(&dst_kv, &moe_off, &dst_ssm, s, &prompt, false, 0, null, null));
+    try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&dst_kv, &moe_off, &dst_ssm, s, &prompt, false, 0, null, null));
     try testing.expect(hc.last_restored_entry_id != 0);
     // Calling dropQsaGapEntry must now actually evict the poisoned entry instead of returning false.
     try testing.expect(HotPrefixCache.dropQsaGapEntry(&hc));
@@ -2569,7 +2570,7 @@ test "HotPrefixCache: lookupImpl returns error.RestoreBusy while pending_restore
     var kv = try KVCache.init(a, 0);
     defer kv.deinit();
     var moe_off: usize = 0;
-    try testing.expectError(
+    try expectError(
         error.RestoreBusy,
         cache.lookupImpl(&kv, &moe_off, .none, .{ .ctx = null }, &.{ 1, 2, 3 }, false, 0, null, &.{}, null, null, null, false, &.{}, .stepped),
     );

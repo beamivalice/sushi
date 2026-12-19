@@ -62,25 +62,27 @@ pub const gate_mma_source =
     \\uint T=shortcut_shape[0], E=gate_shape[0], K=gate_shape[1];
     \\uint t=threadgroup_position_in_grid.y*16, e=threadgroup_position_in_grid.x*32;
     \\uint tid=sg*32+lane, row=tid/8, col=tid%8*4;
-    \\threadgroup float A_s[16][32], B_s[32][32];
+    \\threadgroup half A_s[16][40], B_s[32][40];
     \\simdgroup_float8x8 acc[2];
     \\for(uint j=0;j<2;j++)
     \\    acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
     \\uint k=0;
     \\do {
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    *reinterpret_cast<threadgroup float4*>(&A_s[row][col])=k+col<K ?
-    \\        float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(min(t+row,T-1))*K+k+col)):float4(0);
+    \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=k+col<K ?
+    \\        half4(float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(min(t+row,T-1))*K+k+col))):half4(0);
+    \\    #pragma unroll
     \\    for(uint h=0;h<32;h+=16)
-    \\        *reinterpret_cast<threadgroup float4*>(&B_s[row+h][col])=k+col<K ?
-    \\            float4(*reinterpret_cast<const device bfloat4*>(gate+min(e+row+h,E-1)*K+k+col)):float4(0);
+    \\        *reinterpret_cast<threadgroup half4*>(&B_s[row+h][col])=k+col<K ?
+    \\            half4(float4(*reinterpret_cast<const device bfloat4*>(gate+min(e+row+h,E-1)*K+k+col))):half4(0);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    #pragma clang loop unroll(disable)
     \\    for(uint d=0;d<32;d+=8) {
-    \\        simdgroup_float8x8 a,b;
-    \\        simdgroup_load(a,&A_s[sg/2*8][d],32);
+    \\        simdgroup_matrix<half,8,8> a,b;
+    \\        simdgroup_load(a,&A_s[sg/2*8][d],40);
+    \\        #pragma unroll
     \\        for(uint j=0;j<2;j++) {
-    \\            simdgroup_load(b,&B_s[sg%2*16+j*8][d],32,ulong2(0),true);
+    \\            simdgroup_load(b,&B_s[sg%2*16+j*8][d],40,ulong2(0),true);
     \\            simdgroup_multiply_accumulate(acc[j],a,b,acc[j]);
     \\        }
     \\    }
@@ -1032,4 +1034,28 @@ test "mistral5 mix H128 matches standalone Fast8 on Nano and Flash" {
             }
         }
     }
+}
+
+pub fn testFlashNonNaxMoeShapes() !void {
+    const dev = @import("sushi_device");
+    {
+        const no_nax = dev.forceMatrix(false);
+        defer no_nax.end();
+        try std.testing.expect(qmvFits(1536, 7168, 512));
+        try std.testing.expect(qmvFits(768, 4096, 512));
+        try std.testing.expect(!qmvFits(1536, 7168, 513));
+    }
+    {
+        const nax = dev.forceMatrix(true);
+        defer nax.end();
+        try std.testing.expect(!qmvFits(1536, 7168, 512));
+    }
+    try std.testing.expectEqual(@as(c_int, 512 * 128), gateConfig(512, 1).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
+    try std.testing.expectEqual(@as(c_int, 16 * 128), gateConfig(512, 64).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 4), gateConfig(512, 64).grid[1]);
+}
+
+test "mistral5 Flash non-NAX qmvFits and gateConfig accept 5632/1536/7168/512" {
+    try testFlashNonNaxMoeShapes();
 }

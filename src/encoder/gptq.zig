@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const quantize = @import("quantize.zig");
 const pool_mod = @import("pool.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const damp: f32 = 0.01;
 const block = 128;
@@ -1077,7 +1078,7 @@ test "gptq: Factor.init rejects non-PD matrices and matches choleskyLower refere
         1.0, 2.0,
         2.0, 1.0,
     };
-    try t.expectError(error.GptqNotPositiveDefinite, Factor.init(t.allocator, null, &bad_h, 2));
+    try expectError(error.GptqNotPositiveDefinite, Factor.init(t.allocator, null, &bad_h, 2));
 
     // 2. Verify U^T U = H_damped^{-1} on a 64x64 random Gram with a dead column.
     var prng = std.Random.DefaultPrng.init(0xFAC7_0064);

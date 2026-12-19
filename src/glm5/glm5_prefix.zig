@@ -22,6 +22,7 @@ const pc = @import("../prefix_cache.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const flags = @import("glm5_flags.zig");
 const rounds = @import("glm5_generate.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// The live request a lookup restores into.
 pub const State = *forward.Request;
@@ -898,8 +899,8 @@ test "GLM prefix rows bill exactly their rows and trim to a pool boundary" {
         var req = try servedRequest(bits);
         defer req.deinit();
         _ = mlx.mlx_array_free(try prefill(&net, &req, &tokens, &.{ 16, 3 }));
-        try testing.expectError(error.GlmCheckpointOffPool, captureKda(testing.allocator, &req, mlx.gpuStream()));
-        try testing.expectError(error.GlmCheckpointOffPool, MlaRows.capture(testing.allocator, &req, 18, mlx.gpuStream()));
+        try expectError(error.GlmCheckpointOffPool, captureKda(testing.allocator, &req, mlx.gpuStream()));
+        try expectError(error.GlmCheckpointOffPool, MlaRows.capture(testing.allocator, &req, 18, mlx.gpuStream()));
         var rows = try MlaRows.capture(testing.allocator, &req, 16, mlx.gpuStream());
         defer rows.deinit();
         const latent = @import("glm5_latent.zig").rowBytes(cfg.mla_kv_lora_rank, bits);
@@ -910,7 +911,7 @@ test "GLM prefix rows bill exactly their rows and trim to a pool boundary" {
         var short = try rows.trimmedCopy(8, mlx.gpuStream());
         defer short.deinit();
         try testing.expectEqual(8 * rows.rowBytes(), short.bytes());
-        try testing.expectError(error.GlmCheckpointOffPool, rows.trimmedCopy(6, mlx.gpuStream()));
+        try expectError(error.GlmCheckpointOffPool, rows.trimmedCopy(6, mlx.gpuStream()));
         var twin = try rows.share();
         defer twin.deinit();
         twin.releaseHandles();
@@ -920,8 +921,8 @@ test "GLM prefix rows bill exactly their rows and trim to a pool boundary" {
         defer kda.deinit(testing.allocator);
         var target = try servedRequest(bits);
         defer target.deinit();
-        try testing.expectError(error.GlmCheckpointOffPool, rows.restore(&target, 18));
-        try testing.expectError(error.GlmCheckpointOffPool, restore(&target, &short, &kda, mlx.gpuStream()));
+        try expectError(error.GlmCheckpointOffPool, rows.restore(&target, 18));
+        try expectError(error.GlmCheckpointOffPool, restore(&target, &short, &kda, mlx.gpuStream()));
         try restore(&target, &rows, &kda, mlx.gpuStream());
         try testing.expectEqual(@as(usize, 12), target.offset);
     }
@@ -940,7 +941,7 @@ test "GLM live rows for the SSD flush share the request's buffers and outlive it
         var req = try servedRequest(bits);
         defer req.deinit();
         _ = mlx.mlx_array_free(try prefill(&net, &req, &tokens, &.{ 16, 3 }));
-        try testing.expectError(error.GlmCheckpointOffPool, MlaRows.shareLive(testing.allocator, &req, 18, s));
+        try expectError(error.GlmCheckpointOffPool, MlaRows.shareLive(testing.allocator, &req, 18, s));
         var want = try MlaRows.capture(testing.allocator, &req, 16, s);
         defer want.deinit();
         try mlx.check(mlx.mlx_synchronize(s));

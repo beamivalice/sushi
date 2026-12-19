@@ -15,6 +15,7 @@ const riders = @import("riders_gated.zig");
 const shared_trellis = @import("shared_trellis.zig");
 const project_rows = @import("project_rows.zig");
 const policy = @import("policy.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Spec = struct {
     hidden: usize = 256,
@@ -880,9 +881,9 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
                 try mlx.check(mlx.mlx_reshape(&sc3, f.scores, &[_]c_int{ 1, @intCast(rows), 2 }, 3, s));
 
                 if (rows == 1) {
-                    try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 0));
-                    try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, -7));
-                    try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 129));
+                    try expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 0));
+                    try expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, -7));
+                    try expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 129));
                 }
                 const want = try hostTruthClamped(alloc, &f, dec, -7.0);
                 const y = try root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 7);
@@ -2455,7 +2456,7 @@ test "exl3 rate groups: sortAndWindows matches groupWindows across expert counts
         const one_slot = [_]u32{0};
         const sa = try host_side.made(mlx.mlx_array_new_data(&one_slot, &.{1}, 1, .uint32));
         defer _ = mlx.mlx_array_free(sa);
-        try t.expectError(error.Exl3RaggedPrefillExperts, rg.sortAndWindows(ms, &rb513, sa, 1, 32));
+        try expectError(error.Exl3RaggedPrefillExperts, rg.sortAndWindows(ms, &rb513, sa, 1, 32));
     }
     {
         var meta16: [16 * rg.META_WORDS]u32 = @splat(0);
@@ -2622,7 +2623,7 @@ test "exl3 rate groups: reduceFused separates bf16 and f32 outputs, rejects zero
         };
 
         // topk < 1 must be refused cleanly.
-        try t.expectError(error.BadExl3Shape, rg.reduceFused(s, ifin, &rb, slots, sc, sdown, se, rows, 0, .bfloat16, null, null, 1));
+        try expectError(error.BadExl3Shape, rg.reduceFused(s, ifin, &rb, slots, sc, sdown, se, rows, 0, .bfloat16, null, null, 1));
 
         // Same (hidden, rows, topk) requested first as bf16 then as f32 must return distinct dtypes (no ReduceKey collision).
         const y_bf = try rg.reduceFused(s, ifin, &rb, slots, sc, sdown, se, rows, topk, .bfloat16, null, null, 1);
@@ -2654,7 +2655,7 @@ test "exl3 rate groups: initPoolsAligned rejects odd alignment and tileMajorCopy
         .{ .slots = 2, .rates = .{ 64, 64, 64 } },
     };
     const dummy = [_]mlx.mlx_array{ .{}, .{}, .{} };
-    try t.expectError(error.Exl3GroupMissing, rg.Ragged.initPoolsAligned(s, 256, 128, &pools, 3, dummy, dummy, dummy));
+    try expectError(error.Exl3GroupMissing, rg.Ragged.initPoolsAligned(s, 256, 128, &pools, 3, dummy, dummy, dummy));
 
     // Build a 2-group aligned Ragged (align_words=256) and verify tileMajorCopy aligns every group offset and matches decode.
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -4050,7 +4051,7 @@ test "exl3 rate groups: moeDecodeClampedWith shared expand is 0-ULP bit-exact an
             const ca = try host_side.made(mlx.mlx_array_new_data(z_c.ptr, &[_]c_int{ 1, 4, 4 }, 3, .float32));
             defer _ = mlx.mlx_array_free(ca);
             kernels.setDecodeParams(dec);
-            try t.expectError(error.BadExl3Shape, rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, null, null, limit, .{ .expand = .{ .x = xa, .post = pa, .comb = ca } }));
+            try expectError(error.BadExl3Shape, rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, null, null, limit, .{ .expand = .{ .x = xa, .post = pa, .comb = ca } }));
         }
 
         var lends_warmed: u64 = 0;

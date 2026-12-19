@@ -22,6 +22,7 @@ const bindLinears = @import("../layer_weights.zig").bindLinears;
 const sushi_exl3 = @import("sushi_exl3");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
 const attn256RandBf16Scaled = test_support.attn256RandBf16Scaled;
@@ -6760,7 +6761,7 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
             try testing.expect(mlx.engine.isOurs(sc.arr));
 
             // Uncached prepareSharedConstants refuses under planActive; getGdnEps / getGdnOnesW return owned scratch.
-            try testing.expectError(error.CacheFillDry, prepareSharedConstants(&xfm));
+            try expectError(error.CacheFillDry, prepareSharedConstants(&xfm));
             const eps = try getGdnEps(&xfm);
             defer if (eps.owned) {
                 _ = mlx.mlx_array_free(eps.arr);
@@ -7025,7 +7026,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
             const ssm_turn_before = ssm_dir.ssm_turn;
             const conv_turn_before = ssm_dir.conv_turn;
 
-            try testing.expectError(error.FixedBlocksHeld, ssm_cache.ssmRollbackFromCapture(&ssm_dir, 1, @intCast(seq_v), s));
+            try expectError(error.FixedBlocksHeld, ssm_cache.ssmRollbackFromCapture(&ssm_dir, 1, @intCast(seq_v), s));
             try testing.expect(ssm_dir.ssm_state.ctx != null);
             try testing.expect(ssm_dir.conv_state.ctx != null);
             try testing.expectEqual(ssm_turn_before, ssm_dir.ssm_turn);
@@ -7376,7 +7377,7 @@ test "issue #1053: gatedDeltaNetProjected dtype cast inside active arena lands i
             const b_in = try attn256RandBf16(rnd, &.{ 1, seq_v, hv }, s);
             xfm.spec_capture_ssm = true;
             const proj = GdnVerifyInputs{ .qkv = qkv, .z = z, .a = a_in, .b = b_in };
-            try testing.expectError(
+            try expectError(
                 error.FixedBlocksHeld,
                 gatedDeltaNetProjected(&xfm, dummy_x, &la, &ssm_no_fixed, 0, 1, seq_v, false, proj, true),
             );
@@ -7483,7 +7484,7 @@ test "stock capture trims to T-1 rows and conv1dWithCache overwrites tail direct
     const seq_sh = mlx.getShape(ssm.spec_state_seq);
     try testing.expectEqual(@as(usize, 5), seq_sh.len);
     try testing.expectEqual(T - 1, seq_sh[0]);
-    try testing.expectError(error.SsmRollbackOutOfBounds, ssm_cache.ssmRollbackFromCapture(&ssm, 3, @intCast(T), s));
+    try expectError(error.SsmRollbackOutOfBounds, ssm_cache.ssmRollbackFromCapture(&ssm, 3, @intCast(T), s));
 
     // 3. `Conv1dWindow.overwrite`: at L >= h (L=3, 5; kernel=4 -> h=3), `conv1dWithCache`
     //    produces the exact last 3 rows of `x`, independent of prior history `s`.

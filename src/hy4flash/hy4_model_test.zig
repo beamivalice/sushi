@@ -13,6 +13,7 @@ const fwd = @import("hy4_forward.zig");
 const hy4_kv = @import("hy4_kv.zig");
 const hy4_moe = @import("hy4_moe.zig");
 const hy4_model = @import("hy4_model.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Arr = mlx.mlx_array;
 const Model = hy4_model.Model;
@@ -394,21 +395,21 @@ test "hy4 writeFixed and openFrom reject null, rank-mismatched, rank>4, and out-
     };
 
     // Null array must be refused before any MLX dtype/shape access.
-    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, cpu));
+    try expectError(error.TensorShape, fixed_ring.writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, cpu));
 
     // Rank > 4 must be refused rather than slicing past `start: [4]c_int`.
     const v5_data = [_]f32{1.0};
     const v5 = mlx.mlx_array_new_data(&v5_data, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, .float32);
     defer _ = mlx.mlx_array_free(v5);
-    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, cpu));
+    try expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, cpu));
 
     // Rank mismatch (`sh.len != full.len`) and extent overflow (`d > f`) must be refused.
     const v2_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
     const v2 = mlx.mlx_array_new_data(&v2_data, &[_]c_int{ 3, 2 }, 2, .float32);
     defer _ = mlx.mlx_array_free(v2);
-    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ 3, 2, 1 }, cpu));
-    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ 2, 2 }, cpu));
-    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ -1, 2 }, cpu));
+    try expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ 3, 2, 1 }, cpu));
+    try expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ 2, 2 }, cpu));
+    try expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ -1, 2 }, cpu));
 
     // Zero-size tensor allocates/matches the fixed buffer cleanly without issuing a zero-extent write.
     var z = mlx.mlx_array_new();
@@ -431,13 +432,13 @@ test "hy4 writeFixed and openFrom reject null, rank-mismatched, rank>4, and out-
     const v_over = mlx.mlx_array_new_data(&[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }, &[_]c_int{ 4, 2 }, 2, .float32);
     defer _ = mlx.mlx_array_free(v_over);
 
-    try std.testing.expectError(error.Hy4PointMismatch, hy4_kv.openFrom(cfg, cpu, &st, .{ .ctx = null }));
-    try std.testing.expectError(error.Hy4PointMismatch, hy4_kv.openFrom(cfg, cpu, &st, v1));
-    try std.testing.expectError(error.Hy4PointMismatch, hy4_kv.openFrom(cfg, cpu, &st, v3));
-    try std.testing.expectError(error.Hy4PointMismatch, hy4_kv.openFrom(cfg, cpu, &st, v_over));
-    try std.testing.expectError(error.Hy4PointMismatch, hy4_kv.openBlockFrom(cpu, &st, .{ .ctx = null }, 1));
-    try std.testing.expectError(error.Hy4PointMismatch, hy4_kv.openBlockFrom(cpu, &st, v1, 1));
-    try std.testing.expectError(error.Hy4PointMismatch, hy4_kv.openBlockFrom(cpu, &st, v2, 4));
+    try expectError(error.Hy4PointMismatch, hy4_kv.openFrom(cfg, cpu, &st, .{ .ctx = null }));
+    try expectError(error.Hy4PointMismatch, hy4_kv.openFrom(cfg, cpu, &st, v1));
+    try expectError(error.Hy4PointMismatch, hy4_kv.openFrom(cfg, cpu, &st, v3));
+    try expectError(error.Hy4PointMismatch, hy4_kv.openFrom(cfg, cpu, &st, v_over));
+    try expectError(error.Hy4PointMismatch, hy4_kv.openBlockFrom(cpu, &st, .{ .ctx = null }, 1));
+    try expectError(error.Hy4PointMismatch, hy4_kv.openBlockFrom(cpu, &st, v1, 1));
+    try expectError(error.Hy4PointMismatch, hy4_kv.openBlockFrom(cpu, &st, v2, 4));
 
     // Zero-row open group allocates/matches `st.open_buf` and leaves `st.open == null`.
     try hy4_kv.openFrom(cfg, cpu, &st, v2);

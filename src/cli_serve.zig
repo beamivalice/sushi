@@ -38,6 +38,7 @@ const metrics_mod = @import("metrics.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
 const update_mod = @import("update.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const isGgufPath = model_discovery.isGgufModelPath;
 
@@ -1079,7 +1080,7 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         defer env_fail.deinit(a);
         var launch_fail: cli_flags.LaunchArgs = .{};
         launch_fail.mcp_root = saved_ws;
-        try std.testing.expectError(error.AddressInUse, startMcpHttpListener(a, io, &env_fail, &launch_fail, env.mcp_server.?.port()));
+        try expectError(error.AddressInUse, startMcpHttpListener(a, io, &env_fail, &launch_fail, env.mcp_server.?.port()));
         try std.testing.expect(env_fail.mcp_root_storage == null);
         try std.testing.expect(env_fail.mcp_server == null);
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);

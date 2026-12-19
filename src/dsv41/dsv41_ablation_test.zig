@@ -2,6 +2,7 @@
 const std = @import("std");
 const abl = @import("../ablation.zig");
 const rpc = @import("../tp/rpc.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const testing = std.testing;
 
@@ -110,11 +111,11 @@ test "key file: mode, owner, length, symlink and trim rules" {
     defer a.free(path);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "key", .data = key ++ "\n" });
     _ = std.c.chmod(path, 0o644);
-    try testing.expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
+    try expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
     _ = std.c.chmod(path, 0o640);
-    try testing.expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
+    try expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
     _ = std.c.chmod(path, 0o700);
-    try testing.expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
+    try expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
     _ = std.c.chmod(path, 0o600);
     var want: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(key, &want, .{});
@@ -122,21 +123,21 @@ test "key file: mode, owner, length, symlink and trim rules" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "key", .data = "  " ++ key ++ " \r\n" });
     try testing.expectEqualSlices(u8, &want, &(try abl.loadKeyFile(path)));
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "key", .data = "short\n" });
-    try testing.expectError(error.TooShort, abl.loadKeyFile(path));
+    try expectError(error.TooShort, abl.loadKeyFile(path));
     const big = try a.alloc(u8, 4096);
     defer a.free(big);
     @memset(big, 'k');
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "key", .data = big });
-    try testing.expectError(error.TooLong, abl.loadKeyFile(path));
+    try expectError(error.TooLong, abl.loadKeyFile(path));
     const root_z = try a.dupeSentinel(u8, root, 0);
     defer a.free(root_z);
-    try testing.expectError(error.NotRegular, abl.loadKeyFile(root_z));
+    try expectError(error.NotRegular, abl.loadKeyFile(root_z));
     const link = try zpath(a, root, "link");
     defer a.free(link);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "key", .data = key });
     try testing.expect(std.c.symlink(path, link) == 0);
-    try testing.expectError(error.NotRegular, abl.loadKeyFile(link));
-    try testing.expectError(error.Unreadable, abl.loadKeyFile("/nonexistent/key"));
+    try expectError(error.NotRegular, abl.loadKeyFile(link));
+    try expectError(error.Unreadable, abl.loadKeyFile("/nonexistent/key"));
     try testing.expectEqualStrings("mode must be 0600 (no group or other access)", abl.keyErrorReason(error.GroupOrOtherAccess));
 }
 
@@ -184,7 +185,7 @@ test "registry: profiles load from a directory in name order, a bad one kept ref
     try testing.expectEqualStrings("zeta", reg.profiles[1].name);
     try testing.expect(reg.profiles[1].refused == null);
     try testing.expectEqual(@as(?u32, 1), reg.indexOf("zeta"));
-    try testing.expectError(error.ProfilesUnreadable, abl.Registry.load(testing.allocator, testing.io, "/nonexistent/profiles", digestOf(key)));
+    try expectError(error.ProfilesUnreadable, abl.Registry.load(testing.allocator, testing.io, "/nonexistent/profiles", digestOf(key)));
 }
 
 test "registry: the fingerprint moves with a profile's bytes and name, not with the key" {
@@ -317,11 +318,11 @@ test "tp step: flag and strength ride the header, the profile index one body wor
     try testing.expectEqual(@as(f32, 0.75), rebuilt.strength);
     try testing.expectEqualSlices(u8, &abl.ablationCacheKey(sel.active()), &abl.ablationCacheKey(rebuilt));
     try testing.expect((try abl.tpStepActive(&reg, 0, 0, 0)) == null);
-    try testing.expectError(error.AblationProfileUnknown, abl.tpStepActive(&reg, step.flags, step.strength_bits, 9));
-    try testing.expectError(error.AblationProfileUnknown, abl.tpStepActive(&reg, step.flags, step.strength_bits, 1));
-    try testing.expectError(error.AblationStrength, abl.tpStepActive(&reg, step.flags, @bitCast(@as(f32, 0)), 0));
-    try testing.expectError(error.AblationStrength, abl.tpStepActive(&reg, step.flags, @bitCast(@as(f32, 1.5)), 0));
-    try testing.expectError(error.AblationStrength, abl.tpStepActive(&reg, step.flags, @bitCast(std.math.nan(f32)), 0));
+    try expectError(error.AblationProfileUnknown, abl.tpStepActive(&reg, step.flags, step.strength_bits, 9));
+    try expectError(error.AblationProfileUnknown, abl.tpStepActive(&reg, step.flags, step.strength_bits, 1));
+    try expectError(error.AblationStrength, abl.tpStepActive(&reg, step.flags, @bitCast(@as(f32, 0)), 0));
+    try expectError(error.AblationStrength, abl.tpStepActive(&reg, step.flags, @bitCast(@as(f32, 1.5)), 0));
+    try expectError(error.AblationStrength, abl.tpStepActive(&reg, step.flags, @bitCast(std.math.nan(f32)), 0));
 }
 
 fn dot64(y: []const f32, r: []const f32) f64 {
@@ -478,7 +479,7 @@ test "profile: an allocation failure fails the parse with OutOfMemory, never a r
     const t = try tensorF32(a, .{ 1, 2, 3, 4 });
     var small: [8]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&small);
-    try testing.expectError(error.OutOfMemory, abl.parseProfile(fba.allocator(), a, "p", manifest(""), t));
+    try expectError(error.OutOfMemory, abl.parseProfile(fba.allocator(), a, "p", manifest(""), t));
     var failed_once = false;
     for (0..64) |fail_at| {
         var backing = std.heap.ArenaAllocator.init(testing.allocator);

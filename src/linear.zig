@@ -12,6 +12,7 @@ const model_mod = @import("model.zig");
 const verify_moe = @import("verify_moe.zig");
 const affine_int8_nax = @import("affine_int8_nax.zig");
 const nax_gate = @import("nax_gate.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const exl3_trunk = sushi_exl3.trunk;
 const ModelConfig = model_mod.ModelConfig;
@@ -812,7 +813,7 @@ fn trellisCase(n: u32) !void {
     try testing.expect(lin == .trellis);
     try expectSameBytes(s, &config, &lin, rnd, t.w, t.s, t.b, 256);
     config.trunk_quant = null;
-    try testing.expectError(error.TrunkQuantMissing, Linear.bind(&config, t.w, t.s, t.b));
+    try expectError(error.TrunkQuantMissing, Linear.bind(&config, t.w, t.s, t.b));
 }
 
 test "linear: a bound trellis K4 weight gives the bytes of the triple path" {
@@ -834,7 +835,7 @@ test "linear: an absent weight binds to nothing and refuses a projection" {
     defer _ = mlx.mlx_array_free(none);
     const lin = try Linear.bind(&config, none, none, none);
     try testing.expect(lin == .absent);
-    try testing.expectError(error.LinearUnbound, lin.apply(.{ .s = mlx.gpuStream(), .config = &config }, none));
+    try expectError(error.LinearUnbound, lin.apply(.{ .s = mlx.gpuStream(), .config = &config }, none));
 }
 
 /// The shape, size and dtype queries `lin.apply` makes on `x`, run once to warm what a first call builds and once to count.

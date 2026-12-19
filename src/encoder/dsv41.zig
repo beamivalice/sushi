@@ -30,6 +30,7 @@ const gpu_factor = @import("gpu_factor.zig");
 const pool_mod = @import("pool.zig");
 const drv = @import("stq_driver.zig");
 const pair_search = @import("pair_search.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const dsv = host.dsv41_model;
 const dsv_cfg = host.dsv41_config;
@@ -2246,7 +2247,7 @@ fn convertTiny(recipe: TinyRecipe) !void {
     {
         var finished_dir = try std.Io.Dir.cwd().openDir(io, out_dir, .{});
         defer finished_dir.close(io);
-        try testing.expectError(error.FileNotFound, finished_dir.access(io, ".dspark", .{}));
+        try expectError(error.FileNotFound, finished_dir.access(io, ".dspark", .{}));
     }
     if (recipe.resumed) {
         const out2 = try std.fmt.allocPrint(a, "{s}/pack-resumed", .{root});
@@ -2266,7 +2267,7 @@ fn convertTiny(recipe: TinyRecipe) !void {
     try testing.expectEqual(@as(usize, 0), summary.trunk_identity);
 
     // A rerun into the finished pack is refused and leaves it as it is.
-    try testing.expectError(error.ResumePackComplete, run(a, io, .{ .model_dir = src_root, .out_dir = out_dir, .capture_dir = calib, .rate = .{ .n = 32 }, .plan = &plan, .min_rows = 1, .version = "test", .resuming = true, .anchor_stride = 3, .anchor_batch = 8, .trunk_rate = recipe.trunk, .drafter_rate = recipe.drafter, .drafter_experts_rate = recipe.drafter_experts }, null));
+    try expectError(error.ResumePackComplete, run(a, io, .{ .model_dir = src_root, .out_dir = out_dir, .capture_dir = calib, .rate = .{ .n = 32 }, .plan = &plan, .min_rows = 1, .version = "test", .resuming = true, .anchor_stride = 3, .anchor_batch = 8, .trunk_rate = recipe.trunk, .drafter_rate = recipe.drafter, .drafter_experts_rate = recipe.drafter_experts }, null));
 
     const ids = [_]u32{ 3, 17, 42, 9, 100, 5, 77, 31, 64, 12, 8, 150 };
     const want = blk: {
@@ -2472,16 +2473,16 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     const missing = try std.fmt.allocPrint(a, "{s}/missing", .{root});
     defer a.free(missing);
     const base_opts: Options = .{ .model_dir = model_dir, .out_dir = missing, .capture_dir = calib_dir, .rate = .{ .n = 32 }, .version = "test", .resuming = true };
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, base_opts, null));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
+    try expectError(error.ResumeNothingToResume, run(a, io, base_opts, null));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
 
     try tmp.dir.createDirPath(io, "empty");
     const empty_out = try std.fmt.allocPrint(a, "{s}/empty", .{root});
     defer a.free(empty_out);
     var empty_opts = base_opts;
     empty_opts.out_dir = empty_out;
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, empty_opts, null));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "empty/" ++ progress_name, .{}));
+    try expectError(error.ResumeNothingToResume, run(a, io, empty_opts, null));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "empty/" ++ progress_name, .{}));
 
     try tmp.dir.createDirPath(io, "stray");
     try tmp.dir.writeFile(io, .{ .sub_path = "stray/notes.txt", .data = "x" });
@@ -2489,8 +2490,8 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     defer a.free(stray_out);
     var stray_opts = base_opts;
     stray_opts.out_dir = stray_out;
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, stray_opts, null));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "stray/" ++ progress_name, .{}));
+    try expectError(error.ResumeNothingToResume, run(a, io, stray_opts, null));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "stray/" ++ progress_name, .{}));
 
     try tmp.dir.createDirPath(io, "done");
     try tmp.dir.writeFile(io, .{ .sub_path = "done/config.json", .data = "{}" });
@@ -2498,8 +2499,8 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     defer a.free(done_out);
     var done_opts = base_opts;
     done_opts.out_dir = done_out;
-    try testing.expectError(error.ResumePackComplete, run(a, io, done_opts, null));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "done/" ++ progress_name, .{}));
+    try expectError(error.ResumePackComplete, run(a, io, done_opts, null));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "done/" ++ progress_name, .{}));
 
     // Regression: --resume refuses a truncated shard whose on-disk payload is shorter than data_offsets.
     try tmp.dir.createDirPath(io, "trunc");
@@ -2523,7 +2524,7 @@ test "encoder v41: --resume into a missing, empty, or stateless --out refuses wi
     const full = try trunc_dir.readFileAlloc(io, "model-trunk-00.safetensors", a, .limited(1 << 20));
     defer a.free(full);
     try trunc_dir.writeFile(io, .{ .sub_path = "model-trunk-00.safetensors", .data = full[0 .. full.len - 1] });
-    try testing.expectError(error.TruncatedSafetensors, run(a, io, trunc_opts, null));
+    try expectError(error.TruncatedSafetensors, run(a, io, trunc_opts, null));
 }
 
 test "encoder v41: post-config.json finalization removes .dspark and progress file and preserves them on write failure" {
@@ -2541,7 +2542,7 @@ test "encoder v41: post-config.json finalization removes .dspark and progress fi
     try tmp.dir.writeFile(io, .{ .sub_path = "fail/.dspark/sums.safetensors", .data = "data" });
     var fail_dir = try tmp.dir.openDir(io, "fail", .{ .iterate = true });
     defer fail_dir.close(io);
-    try testing.expectError(error.IsDir, finalizePackConfig(io, fail_dir, "{\"ok\":true}"));
+    try expectError(error.IsDir, finalizePackConfig(io, fail_dir, "{\"ok\":true}"));
     try testing.expect(exists(io, fail_dir, progress_name));
     try testing.expect(exists(io, fail_dir, ".dspark/done"));
     try testing.expect(!exists(io, fail_dir, "config.json"));
@@ -2558,9 +2559,9 @@ test "encoder v41: post-config.json finalization removes .dspark and progress fi
     defer a.free(written);
     try testing.expectEqualStrings("{\"model_type\":\"deepseek_v41\"}", written);
     try testing.expect(!exists(io, ok_dir, progress_name));
-    try testing.expectError(error.FileNotFound, ok_dir.access(io, ".dspark", .{}));
+    try expectError(error.FileNotFound, ok_dir.access(io, ".dspark", .{}));
     // config.json is published atomically: its staging temp never survives.
-    try testing.expectError(error.FileNotFound, ok_dir.access(io, ".config.json.tmp", .{}));
+    try expectError(error.FileNotFound, ok_dir.access(io, ".config.json.tmp", .{}));
 
     // Clean finalization when .dspark was never created (e.g. n_mtp == 0) also succeeds.
     try tmp.dir.createDirPath(io, "no-dspark");
@@ -2625,8 +2626,8 @@ test "encoder v41: writeIndex includes cloned Engram table bytes in metadata.tot
     const wm = parsed.value.object.get("weight_map").?.object;
     try testing.expectEqualStrings("engram-model.safetensors", wm.get("layers.0.engram.embed.weight").?.string);
     // Both the index and the Engram clone are published atomically: no staging temp survives.
-    try testing.expectError(error.FileNotFound, out_dir.access(io, ".model.safetensors.index.json.tmp", .{}));
-    try testing.expectError(error.FileNotFound, out_dir.access(io, ".engram-model.safetensors.tmp", .{}));
+    try expectError(error.FileNotFound, out_dir.access(io, ".model.safetensors.index.json.tmp", .{}));
+    try expectError(error.FileNotFound, out_dir.access(io, ".engram-model.safetensors.tmp", .{}));
 }
 
 test "encoder v41: cloneEngram publishes engram shards through a synced temp file and leaves no .tmp behind" {
@@ -2680,7 +2681,7 @@ test "encoder v41: cloneEngram publishes engram shards through a synced temp fil
     const original = try src_dir.readFileAlloc(io, "model.safetensors", a, .limited(1 << 20));
     defer a.free(original);
     try testing.expectEqualSlices(u8, original, published);
-    try testing.expectError(error.FileNotFound, out_dir.access(io, ".engram-model.safetensors.tmp", .{}));
+    try expectError(error.FileNotFound, out_dir.access(io, ".engram-model.safetensors.tmp", .{}));
 
     // A resumed run reuses the published shard instead of cloning over it.
     try out_dir.writeFile(io, .{ .sub_path = "engram-model.safetensors", .data = "KEPT" });
@@ -2783,12 +2784,12 @@ test "encoder v41: Sums.get rejects mismatched Gram dtype, length, rows dtype/le
     try testing.expectEqualSlices(f32, &ok_gram, g.gram);
     try testing.expectEqual(@as(?@TypeOf(g), null), try sums.get("absent", 4));
 
-    try testing.expectError(error.CaptureSumShape, sums.get("good", 9));
-    try testing.expectError(error.CaptureSumShape, sums.get("bad_dtype", 4));
-    try testing.expectError(error.CaptureSumShape, sums.get("short_gram", 4));
-    try testing.expectError(error.CaptureSumShape, sums.get("bad_rows_dtype", 4));
-    try testing.expectError(error.CaptureSumShape, sums.get("neg_rows", 4));
-    try testing.expectError(error.CaptureSumShape, sums.get("missing_rows", 4));
+    try expectError(error.CaptureSumShape, sums.get("good", 9));
+    try expectError(error.CaptureSumShape, sums.get("bad_dtype", 4));
+    try expectError(error.CaptureSumShape, sums.get("short_gram", 4));
+    try expectError(error.CaptureSumShape, sums.get("bad_rows_dtype", 4));
+    try expectError(error.CaptureSumShape, sums.get("neg_rows", 4));
+    try expectError(error.CaptureSumShape, sums.get("missing_rows", 4));
 }
 
 test "encoder v41: convertExperts rejects route count not divisible by top_k" {
@@ -2821,7 +2822,7 @@ test "encoder v41: convertExperts rejects route count not divisible by top_k" {
         .nest = "layers.0",
         .file = "unused.safetensors",
     };
-    try testing.expectError(error.CaptureRowsMismatch, convertExperts(a, io, tmp.dir, undefined, &cfg, &opts, unit, null, null));
+    try expectError(error.CaptureRowsMismatch, convertExperts(a, io, tmp.dir, undefined, &cfg, &opts, unit, null, null));
 }
 
 test "encoder v41: decodeTokensBin handles unaligned little-endian bytes and rejects non-u32-multiple lengths" {
@@ -2831,7 +2832,7 @@ test "encoder v41: decodeTokensBin handles unaligned little-endian bytes and rej
     const decoded = try decodeTokensBin(a, raw[1..]);
     defer a.free(decoded);
     try testing.expectEqualSlices(u32, &.{ 0x04030201, 0x12345678 }, decoded);
-    try testing.expectError(error.CaptureRowsMismatch, decodeTokensBin(a, raw[1..7]));
+    try expectError(error.CaptureRowsMismatch, decodeTokensBin(a, raw[1..7]));
 }
 
 test "encoder v41: double-buffer PreparedTrunk CPU prep matches single-buffer bit-for-bit and preserves policyKey" {
@@ -3069,7 +3070,7 @@ test "encoder v41: NextLayerPrewarm isolates prefetch errors and cleans up acros
         while (!pw.prefetch_done.load(.acquire)) std.atomic.spinLoopHint();
         try testing.expect(!try sd.step(sd.ctx));
         try testing.expectEqual(NextLayerPrewarm.State.failed, pw.state);
-        try testing.expectError(error.CaptureFileMissing, pw.finish(null));
+        try expectError(error.CaptureFileMissing, pw.finish(null));
     }
 
     {
@@ -3174,22 +3175,22 @@ test "dsv41 fisher prewarm loads routes by source id, handles missing weights an
     try tmp.dir.writeFile(io, .{ .sub_path = "route-w-03.f32", .data = "x" });
     const bad = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
     defer bad.deinit();
-    try testing.expectError(error.CaptureRowsMismatch, bad.finish(null));
+    try expectError(error.CaptureRowsMismatch, bad.finish(null));
     try tmp.dir.writeFile(io, .{ .sub_path = "route-w-03.f32", .data = std.mem.asBytes(&std.math.nan(f32)) });
     const nan_w = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
     defer nan_w.deinit();
-    try testing.expectError(error.NonFiniteRouteWeight, nan_w.finish(null));
+    try expectError(error.NonFiniteRouteWeight, nan_w.finish(null));
     opts.fisher_swiglu = false;
     opts.fisher_dir = dir;
     const missing = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
     defer missing.deinit();
-    try testing.expectError(error.FisherFileMissing, missing.finish(null));
+    try expectError(error.FisherFileMissing, missing.finish(null));
     // Re-calling finish on a failed prewarm surfaces the same error without double-freeing.
-    try testing.expectError(error.FisherFileMissing, missing.finish(null));
+    try expectError(error.FisherFileMissing, missing.finish(null));
     try tmp.dir.writeFile(io, .{ .sub_path = "fisher-03.npz", .data = "not a zip" });
     const corrupt = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
     defer corrupt.deinit();
-    try testing.expectError(error.FisherFileInvalid, corrupt.finish(null));
+    try expectError(error.FisherFileInvalid, corrupt.finish(null));
 }
 
 test "dsv41 fisher combo preserves directory down and replaces gate and up by source id" {
@@ -3241,7 +3242,7 @@ test "dsv41 fisher combo preserves directory down and replaces gate and up by so
     const original = Blas.BLASGetThreading();
     const failed = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
     defer failed.deinit();
-    try testing.expectError(error.NonFiniteRouteWeight, failed.prefetchBody());
+    try expectError(error.NonFiniteRouteWeight, failed.prefetchBody());
     try testing.expectEqual(original, Blas.BLASGetThreading());
     const cancelled = try NextLayerPrewarm.init(a, io, tmp.dir, &src, &cfg, &opts, null, 3);
     defer cancelled.deinit();
@@ -3326,7 +3327,7 @@ test "dsv41 fisher combo: streamed projections match untiled weighted SGEMMs acr
 
 test "dsv41 fisher combo rejects overflowing worker slab before allocation" {
     const max = std.math.maxInt(c_int);
-    try testing.expectError(error.GeometryUnsupported, LocalFisher.scratchSize(max, max, LocalFisher.tile_rows));
-    try testing.expectError(error.GeometryUnsupported, LocalFisher.scratchSize(max + 1, 32, 1));
+    try expectError(error.GeometryUnsupported, LocalFisher.scratchSize(max, max, LocalFisher.tile_rows));
+    try expectError(error.GeometryUnsupported, LocalFisher.scratchSize(max + 1, 32, 1));
     try testing.expectEqual(272, (try LocalFisher.scratchSize(64, 32, 1)).rows);
 }

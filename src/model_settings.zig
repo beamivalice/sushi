@@ -15,6 +15,7 @@ const sched_policy = @import("sched_policy.zig");
 const loop_spec = @import("loop_spec.zig");
 const script_ban = @import("text/script_ban.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Source = setting_source.Source;
 
@@ -92,6 +93,7 @@ pub const CacheBiasScale = struct {
 pub const ExpertCacheBias = union(enum) {
     preset: CacheBiasPreset,
     raw: f64,
+    auto,
 
     pub const off: ExpertCacheBias = .{ .preset = .off };
 
@@ -99,6 +101,7 @@ pub const ExpertCacheBias = union(enum) {
         return switch (self) {
             .preset => |p| p != .off,
             .raw => |r| r > 0,
+            .auto => true,
         };
     }
 
@@ -106,10 +109,14 @@ pub const ExpertCacheBias = union(enum) {
         return switch (self) {
             .preset => |p| if (p == .off) 0 else if (scale) |s| s.resolve(p) else 0,
             .raw => |r| if (r > 0) @floatCast(r) else 0,
+            // Until the per-layer profile is applied (and for layers it does not cover), `auto` routes
+            // like the `medium` preset; the calibrated values are what the profile was validated at.
+            .auto => if (scale) |s| s.resolve(.medium) else 0,
         };
     }
 
     pub fn parse(raw_str: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
+        if (std.mem.eql(u8, raw_str, "auto")) return .auto;
         if (CacheBiasPreset.parse(raw_str)) |p| return .{ .preset = p };
         const value = std.fmt.parseFloat(f64, raw_str) catch return error.InvalidCacheBias;
         if (!std.math.isFinite(value) or value < 0 or value > expert_cache_bias_max) return error.InvalidCacheBias;
@@ -119,7 +126,7 @@ pub const ExpertCacheBias = union(enum) {
 
     pub fn fromJsonValue(v: std.json.Value) ?ExpertCacheBias {
         return switch (v) {
-            .string => |s| if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
+            .string => |s| if (std.mem.eql(u8, s, "auto")) .auto else if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
             .integer => |i| blk: {
                 const f: f64 = @floatFromInt(i);
                 if (f < 0 or f > expert_cache_bias_max) break :blk null;
@@ -136,6 +143,7 @@ pub const ExpertCacheBias = union(enum) {
     pub fn toJsonValue(self: ExpertCacheBias) std.json.Value {
         return switch (self) {
             .preset => |p| .{ .string = p.wireName() },
+            .auto => .{ .string = "auto" },
             .raw => |r| if (r <= 0)
                 .{ .string = "off" }
             else if (@floor(r) == r and r <= expert_cache_bias_max)
@@ -149,6 +157,7 @@ pub const ExpertCacheBias = union(enum) {
         return switch (self) {
             .preset => |p| p.wireName(),
             .raw => |r| std.fmt.bufPrint(buf, "{d}", .{r}) catch "0",
+            .auto => "auto",
         };
     }
 
@@ -156,6 +165,7 @@ pub const ExpertCacheBias = union(enum) {
         return switch (self) {
             .preset => |p| p.wireName(),
             .raw => null,
+            .auto => "auto",
         };
     }
 };
@@ -1709,7 +1719,7 @@ test "model_settings: bad values ignored, bad JSON = empty" {
     );
     defer s.deinit();
     try std.testing.expect(s.lookup("/m/a").isEmpty());
-    try std.testing.expectError(error.SyntaxError, parse(std.testing.allocator, "{nope"));
+    try expectError(error.SyntaxError, parse(std.testing.allocator, "{nope"));
     var empty = load(std.testing.allocator, std.testing.io, "/nonexistent/model-settings.json");
     defer empty.deinit();
     try std.testing.expect(empty.lookup("/m/a").isEmpty());
@@ -1787,7 +1797,7 @@ test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) 
     // A value saved under the old 0 to 8 range is named when the model loads, and its row stays exact.
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, or a number from 0 to 2",
+        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, auto, or a number from 0 to 2",
         rejectionLine(&buf, "/m/g", findKey(&model_keys, "expert_cache_bias").?, .{ .integer = 8 }).?,
     );
     // Numeric 0 canonicalizes to "off", positive floats stay numeric.
@@ -1847,7 +1857,7 @@ test "a --x / --no-x pair together is refused; either alone is the flag" {
     try t.expectEqual(@as(?bool, null), try onOffFlagFrom(false, false));
     try t.expectEqual(@as(?bool, true), try onOffFlagFrom(true, false));
     try t.expectEqual(@as(?bool, false), try onOffFlagFrom(false, true));
-    try t.expectError(error.FlagConflict, onOffFlagFrom(true, true));
+    try expectError(error.FlagConflict, onOffFlagFrom(true, true));
 }
 
 test "model_settings: vision is a bool, anything else is unset" {
@@ -1890,11 +1900,11 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "expert_cache_bias", .v = .{ .integer = 8 } },
         .{ .k = "vision", .v = .{ .integer = 1 } },
     };
-    for (bad) |c| try t.expectError(error.InvalidSetting, validate(findKey(&model_keys, c.k).?, c.v));
+    for (bad) |c| try expectError(error.InvalidSetting, validate(findKey(&model_keys, c.k).?, c.v));
     try t.expect(findKey(&model_keys, "logit_bias_file") == null);
     try validate(findKey(&server_keys, "models_dir").?, .{ .string = "/Users/x/models" });
-    try t.expectError(error.InvalidSetting, validate(findKey(&server_keys, "models_dir").?, .{ .string = "models" }));
-    try t.expectError(error.InvalidSetting, validate(findKey(&server_keys, "prefix_cache_disk_gb").?, .{ .integer = -1 }));
+    try expectError(error.InvalidSetting, validate(findKey(&server_keys, "models_dir").?, .{ .string = "models" }));
+    try expectError(error.InvalidSetting, validate(findKey(&server_keys, "prefix_cache_disk_gb").?, .{ .integer = -1 }));
 }
 
 test "model_settings: the update-check keys are booleans, read from the file, and a launch flag outranks the file" {
@@ -1902,8 +1912,8 @@ test "model_settings: the update-check keys are booleans, read from the file, an
     for ([_][]const u8{ "update_check", "pack_update_check" }) |name| {
         const spec = findKey(&server_keys, name).?;
         try validate(spec, .{ .bool = false });
-        try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "off" }));
-        try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 0 }));
+        try expectError(error.InvalidSetting, validate(spec, .{ .string = "off" }));
+        try expectError(error.InvalidSetting, validate(spec, .{ .integer = 0 }));
     }
     var s = try parse(t.allocator, "{\"server\":{\"update_check\":false,\"pack_update_check\":\"no\"}}");
     defer s.deinit();
@@ -1989,7 +1999,7 @@ test "model_settings: server.skip_mem_preflight is a boolean read from the file,
     const t = std.testing;
     const spec = findKey(&server_keys, "skip_mem_preflight").?;
     try validate(spec, .{ .bool = true });
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "on" }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .string = "on" }));
     var on = try parse(t.allocator, "{\"server\":{\"skip_mem_preflight\":true}}");
     defer on.deinit();
     try t.expectEqual(@as(?bool, true), server(&on).skip_mem_preflight);
@@ -2051,7 +2061,7 @@ test "model_settings: writeEdits keeps what it does not touch, round-trips throu
     try t.expectEqual(@as(?u32, 40), server(&s).prefix_cache_disk_gb);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "sub/model-settings.json", .data = "[1,2" });
-    try t.expectError(error.MalformedSettingsFile, writeEdits(t.allocator, io, path, "/m/a", &.{.{ .key = "mtp", .value = .{ .bool = true } }}));
+    try expectError(error.MalformedSettingsFile, writeEdits(t.allocator, io, path, "/m/a", &.{.{ .key = "mtp", .value = .{ .bool = true } }}));
 }
 
 test "model_settings: limits: each arch and pack variant is offered only what the loader honours" {
@@ -2154,14 +2164,14 @@ test "model_settings: temperature, top_p and top_k bounds, parsing, and applies 
     const top_k_k = findKey(&model_keys, "top_k").?;
     try validate(temp_k, .{ .integer = 0 });
     try validate(temp_k, .{ .float = 2 });
-    try t.expectError(error.InvalidSetting, validate(temp_k, .{ .float = 2.01 }));
+    try expectError(error.InvalidSetting, validate(temp_k, .{ .float = 2.01 }));
     try validate(top_p_k, .{ .float = 1 });
-    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .integer = 0 }));
-    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .float = 0 }));
-    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .number_string = "0" }));
+    try expectError(error.InvalidSetting, validate(top_p_k, .{ .integer = 0 }));
+    try expectError(error.InvalidSetting, validate(top_p_k, .{ .float = 0 }));
+    try expectError(error.InvalidSetting, validate(top_p_k, .{ .number_string = "0" }));
     try validate(top_p_k, .{ .number_string = "0.95" });
     try validate(top_k_k, .{ .integer = 0 });
-    try t.expectError(error.InvalidSetting, validate(top_k_k, .{ .integer = 1001 }));
+    try expectError(error.InvalidSetting, validate(top_k_k, .{ .integer = 1001 }));
     var ebuf: [160]u8 = undefined;
     try t.expectEqualStrings("a number above 0 and at most 1", expectedText(&ebuf, top_p_k));
     // Like max_tokens and preserve_thinking, all three apply on every architecture.
@@ -2213,12 +2223,12 @@ test "model_settings: yarn_factor is 1 (or off/native), 2, or 4 in either spelli
     try t.expectEqualStrings("1", canonicalValue(spec, .{ .string = "native" }).string);
     try t.expectEqualStrings("2", canonicalValue(spec, .{ .integer = 2 }).string);
     try t.expectEqualStrings("4", canonicalValue(spec, .{ .integer = 4 }).string);
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 0 }));
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = -1 }));
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 3 }));
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 8 }));
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "0" }));
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "auto" }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .integer = 0 }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .integer = -1 }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .integer = 3 }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .integer = 8 }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .string = "0" }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .string = "auto" }));
 
     const qwen: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true };
     const other: Fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false, .reads_yarn = false };
@@ -2538,8 +2548,8 @@ test "model_settings: ban_script defaults off, honors file setting, validates ch
     const spec = findKey(&server_keys, "ban_script").?;
     try validate(spec, .{ .string = "off" });
     try validate(spec, .{ .string = "cjk" });
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "latin" }));
-    try t.expectError(error.InvalidSetting, validate(spec, .{ .bool = true }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .string = "latin" }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .bool = true }));
 }
 
 test "model_settings: kv_offload keys default to off/unset, honor the file, validate, and flags outrank the file" {
@@ -2571,12 +2581,12 @@ test "model_settings: kv_offload keys default to off/unset, honor the file, vali
 
     const mode_spec = findKey(&server_keys, "kv_offload").?;
     for ([_][]const u8{ "off", "on" }) |w| try validate(mode_spec, .{ .string = w });
-    try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .string = "auto" }));
-    try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .string = "maybe" }));
-    try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .bool = true }));
+    try expectError(error.InvalidSetting, validate(mode_spec, .{ .string = "auto" }));
+    try expectError(error.InvalidSetting, validate(mode_spec, .{ .string = "maybe" }));
+    try expectError(error.InvalidSetting, validate(mode_spec, .{ .bool = true }));
     const dir_spec = findKey(&server_keys, "kv_offload_dir").?;
     try validate(dir_spec, .{ .string = "/var/kv" });
-    try t.expectError(error.InvalidSetting, validate(dir_spec, .{ .string = "relative/kv" }));
+    try expectError(error.InvalidSetting, validate(dir_spec, .{ .string = "relative/kv" }));
 }
 
 test "model_settings: memory_budget_gb accepts 1-decimal-digit GiB and is mutually exclusive with ssd_budget_gb" {
@@ -2672,14 +2682,14 @@ test "model_settings: prefix_cache_disk_gb (int) and prefix_cache_mem_gb (tenths
     try validate(mem_model, .{ .float = 2.5 });
     try validate(mem_srv, .{ .integer = 0 });
     try validate(mem_srv, .{ .float = 512.0 });
-    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = -0.1 }));
-    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = 1.25 }));
-    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = 512.1 }));
-    try t.expectError(error.InvalidSetting, validate(mb_spec, .{ .integer = 0 }));
+    try expectError(error.InvalidSetting, validate(mem_model, .{ .float = -0.1 }));
+    try expectError(error.InvalidSetting, validate(mem_model, .{ .float = 1.25 }));
+    try expectError(error.InvalidSetting, validate(mem_model, .{ .float = 512.1 }));
+    try expectError(error.InvalidSetting, validate(mb_spec, .{ .integer = 0 }));
     try validate(disk_model, .{ .integer = 0 });
     try validate(disk_model, .{ .integer = 100 });
-    try t.expectError(error.InvalidSetting, validate(disk_model, .{ .string = "auto" }));
-    try t.expectError(error.InvalidSetting, validate(disk_model, .{ .integer = -1 }));
+    try expectError(error.InvalidSetting, validate(disk_model, .{ .string = "auto" }));
+    try expectError(error.InvalidSetting, validate(disk_model, .{ .integer = -1 }));
 }
 
 test "model_settings: loop keys round-trip, validate bounds, reject invalid values, and clear cleanly" {
@@ -2731,27 +2741,27 @@ test "model_settings: loop keys round-trip, validate bounds, reject invalid valu
 
     try validate(loop_k, .{ .bool = true });
     try validate(loop_k, .{ .bool = false });
-    try t.expectError(error.InvalidSetting, validate(loop_k, .{ .string = "true" }));
+    try expectError(error.InvalidSetting, validate(loop_k, .{ .string = "true" }));
 
     try validate(depth_k, .{ .integer = 1 });
     try validate(depth_k, .{ .integer = 8 });
-    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .integer = 0 }));
-    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .integer = 9 }));
-    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .float = 2.5 }));
+    try expectError(error.InvalidSetting, validate(depth_k, .{ .integer = 0 }));
+    try expectError(error.InvalidSetting, validate(depth_k, .{ .integer = 9 }));
+    try expectError(error.InvalidSetting, validate(depth_k, .{ .float = 2.5 }));
 
     try validate(omega_k, .{ .integer = 0 });
     try validate(omega_k, .{ .float = 0.0 });
     try validate(omega_k, .{ .float = 4.0 });
-    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = -0.1 }));
-    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = 4.1 }));
-    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = std.math.nan(f64) }));
-    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = std.math.inf(f64) }));
-    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .string = "NaN" }));
+    try expectError(error.InvalidSetting, validate(omega_k, .{ .float = -0.1 }));
+    try expectError(error.InvalidSetting, validate(omega_k, .{ .float = 4.1 }));
+    try expectError(error.InvalidSetting, validate(omega_k, .{ .float = std.math.nan(f64) }));
+    try expectError(error.InvalidSetting, validate(omega_k, .{ .float = std.math.inf(f64) }));
+    try expectError(error.InvalidSetting, validate(omega_k, .{ .string = "NaN" }));
 
     try validate(ref_k, .{ .string = "prev" });
     try validate(ref_k, .{ .string = "first" });
-    try t.expectError(error.InvalidSetting, validate(ref_k, .{ .string = "last" }));
-    try t.expectError(error.InvalidSetting, validate(ref_k, .{ .integer = 0 }));
+    try expectError(error.InvalidSetting, validate(ref_k, .{ .string = "last" }));
+    try expectError(error.InvalidSetting, validate(ref_k, .{ .integer = 0 }));
 
     // Invalid hand-edited values are ignored on parse without breaking other keys.
     var bad = try parse(t.allocator,
@@ -2809,12 +2819,12 @@ test "M-09: model_settings load and writeSectionsLocked handle empty or relative
 
     const edits = [_]Edit{.{ .key = "max_concurrent", .value = .{ .integer = 2 } }};
     const sections = [_]SectionEdits{.{ .section = "server", .edits = &edits }};
-    try t.expectError(error.HomeNotSet, writeSectionsLocked(t.allocator, t.io, "", &sections));
-    try t.expectError(error.InvalidSettingsPath, writeSectionsLocked(t.allocator, t.io, "relative-settings.json", &sections));
+    try expectError(error.HomeNotSet, writeSectionsLocked(t.allocator, t.io, "", &sections));
+    try expectError(error.InvalidSettingsPath, writeSectionsLocked(t.allocator, t.io, "relative-settings.json", &sections));
 
     var tmp_name_buf: [64]u8 = undefined;
     const cwd_tmp = try std.fmt.bufPrint(&tmp_name_buf, ".tmp{d}", .{std.c.getpid()});
-    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(t.io, cwd_tmp, .{}));
+    try expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(t.io, cwd_tmp, .{}));
 }
 
 test "model_settings: Cooler and loop edits are judged on the merged post-edit state, symmetrically" {
@@ -2906,9 +2916,9 @@ test "model_settings: loop_exit_cos accepts number_string and rejects extreme or
     try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .float = 0.999999999 }));
     try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .number_string = "0.9995" }));
     try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .number_string = "0.94" }));
-    try t.expectError(error.InvalidSetting, validate(k, .{ .float = 1e308 }));
-    try t.expectError(error.InvalidSetting, validate(k, .{ .float = 0.999999999 }));
-    try t.expectError(error.InvalidSetting, validate(k, .{ .number_string = "0.9995" }));
+    try expectError(error.InvalidSetting, validate(k, .{ .float = 1e308 }));
+    try expectError(error.InvalidSetting, validate(k, .{ .float = 0.999999999 }));
+    try expectError(error.InvalidSetting, validate(k, .{ .number_string = "0.9995" }));
 
     // fromValue parses number_string without panicking and ignores invalid floats cleanly.
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
@@ -2949,36 +2959,36 @@ test "model_settings: server.board parses, validates boundaries, and merges subs
     // Validate compact_pct boundary: 0 and 50..98 valid; 1..49, -1, 99 rejected.
     const compact_spec = findKey(&board_keys, "default_compact_pct").?;
     for ([_]i64{ 0, 50, 90, 98 }) |ok_v| try validate(compact_spec, .{ .integer = ok_v });
-    for ([_]i64{ -1, 1, 49, 99, 100 }) |bad_v| try t.expectError(error.InvalidSetting, validate(compact_spec, .{ .integer = bad_v }));
-    try t.expectError(error.InvalidSetting, validate(compact_spec, .{ .string = "90" }));
+    for ([_]i64{ -1, 1, 49, 99, 100 }) |bad_v| try expectError(error.InvalidSetting, validate(compact_spec, .{ .integer = bad_v }));
+    try expectError(error.InvalidSetting, validate(compact_spec, .{ .string = "90" }));
 
     // Validate max_turns boundary: 1..256 valid; 0, 257 rejected.
     const turns_spec = findKey(&board_keys, "default_max_turns").?;
     for ([_]i64{ 1, 96, 256 }) |ok_v| try validate(turns_spec, .{ .integer = ok_v });
-    for ([_]i64{ -1, 0, 257 }) |bad_v| try t.expectError(error.InvalidSetting, validate(turns_spec, .{ .integer = bad_v }));
+    for ([_]i64{ -1, 0, 257 }) |bad_v| try expectError(error.InvalidSetting, validate(turns_spec, .{ .integer = bad_v }));
 
     // Validate default_access & fast_model & enabled.
     const access_spec = findKey(&board_keys, "default_access").?;
     try validate(access_spec, .{ .string = "read_only" });
     try validate(access_spec, .{ .string = "full_access" });
-    try t.expectError(error.InvalidSetting, validate(access_spec, .{ .string = "rw" }));
+    try expectError(error.InvalidSetting, validate(access_spec, .{ .string = "rw" }));
 
     const fast_spec = findKey(&board_keys, "fast_model").?;
     try validate(fast_spec, .{ .string = "org/small-model" });
-    try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "" }));
-    try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "   " }));
-    try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .integer = 7 }));
+    try expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "" }));
+    try expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "   " }));
+    try expectError(error.InvalidSetting, validate(fast_spec, .{ .integer = 7 }));
 
     const ws_spec = findKey(&board_keys, "workspace_root").?;
     try validate(ws_spec, .{ .string = "/Users/x/work" });
     try validate(ws_spec, .{ .string = "~/work" });
-    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "" }));
-    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "relative/dir" }));
-    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/Users/x/../etc" }));
-    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "~/../etc" }));
-    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/tmp/bad\x00dir" }));
-    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/tmp/bad\ndir" }));
-    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .integer = 42 }));
+    try expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "" }));
+    try expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "relative/dir" }));
+    try expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/Users/x/../etc" }));
+    try expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "~/../etc" }));
+    try expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/tmp/bad\x00dir" }));
+    try expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/tmp/bad\ndir" }));
+    try expectError(error.InvalidSetting, validate(ws_spec, .{ .integer = 42 }));
 
     var ws_rej_buf: [256]u8 = undefined;
     const ws_rej = rejectionLine(&ws_rej_buf, "server.board", ws_spec, .{ .string = "relative" }).?;

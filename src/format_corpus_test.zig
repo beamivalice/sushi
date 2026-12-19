@@ -53,6 +53,7 @@ const tool_reading = @import("tool_reading.zig");
 const request_fields = @import("request_fields.zig");
 const responses_mod = @import("responses.zig");
 const json_text = @import("text/json_text.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 test "format corpus: concurrent completion IDs stay distinct within one millisecond" {
     const Worker = struct {
@@ -3287,7 +3288,7 @@ test "format corpus: a continued turn holding only its thought ends where the fa
             errdefer std.debug.print("\n[{s}] thinking={}\n", .{ c.name, thinking });
             const only = [_]chat.Message{ user, .{ .role = "assistant", .content = " \n", .reasoning_content = thought } };
             if (!thinking and c.thinking_off_drops) {
-                try testing.expectError(error.ContinuationDropsThought, chat.renderChatTemplate(allocator, &only, &config, null, null, thinking, null, true));
+                try expectError(error.ContinuationDropsThought, chat.renderChatTemplate(allocator, &only, &config, null, null, thinking, null, true));
                 continue;
             }
             const full = [_]chat.Message{ user, .{ .role = "assistant", .content = text, .reasoning_content = thought } };
@@ -3306,7 +3307,7 @@ test "format corpus: a continued turn holding only its thought ends where the fa
         // The thought rides reasoning_content: a close tag in the continued content is refused, never doubled.
         for ([_][]const u8{ thought ++ "</think>", "<think>\n" ++ thought ++ "\n</think>\n\n" }) |content| {
             const in_content = [_]chat.Message{ user, .{ .role = "assistant", .content = content } };
-            try testing.expectError(error.ContinuationThoughtInContent, chat.renderChatTemplate(allocator, &in_content, &config, null, null, true, null, true));
+            try expectError(error.ContinuationThoughtInContent, chat.renderChatTemplate(allocator, &in_content, &config, null, null, true, null, true));
         }
         // A close tag quoted in prose is text: that continuation is served.
         const quoted = [_]chat.Message{ user, .{ .role = "assistant", .content = "The tag is `</think>`, and" } };
@@ -4029,7 +4030,7 @@ test "format corpus: a conversation with no user turn is refused by name when th
     const system_only = [_]chat.Message{.{ .role = "system", .content = "You are terse." }};
     const assistant_only = [_]chat.Message{.{ .role = "assistant", .content = "hi" }};
     for ([_][]const chat.Message{ &system_only, &assistant_only }) |messages| {
-        try testing.expectError(error.ChatNeedsUserTurn, chat.renderChatTemplate(testing.allocator, messages, &config, null, null, true, null, false));
+        try expectError(error.ChatNeedsUserTurn, chat.renderChatTemplate(testing.allocator, messages, &config, null, null, true, null, false));
     }
     try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
     const with_user = [_]chat.Message{ .{ .role = "system", .content = "You are terse." }, .{ .role = "user", .content = "hi" } };

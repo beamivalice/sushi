@@ -25,6 +25,7 @@ const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const PrefetchCredit = @import("../prefetch_plan.zig").PrefetchCredit;
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub fn geometry(cfg: *const Config) expert_plan.Geometry {
     return .{
@@ -536,12 +537,22 @@ pub const StqStream = struct {
         }
     }
 
+    fn gapSampleOpaque(ctx: *anyopaque, layer: usize, values: []const f32, experts: usize) void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        self.engine.biasAutoSample(layer, values, experts);
+    }
+
+    fn gapSampleActiveOpaque(ctx: *anyopaque, layer: usize) bool {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        return self.engine.biasAutoActive(layer);
+    }
+
     pub fn hook(self: *StqStream) w_mod.Experts.Hook {
         return .{ .ctx = self, .resident_views = .{ .full_bank = fullBank, .bind = bindBanks, .warm = warmBanks, .pin = pinBanks }, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
-        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident };
+        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident, .gap_sample = gapSampleOpaque, .gap_sample_active = gapSampleActiveOpaque };
     }
 
     fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
@@ -2141,7 +2152,7 @@ test "dsv41 stq: a route whose experts all hit copies no pool, and a route that 
     defer freePoolState(before_hit);
     e.drainPendingReaders();
     _ = try slab.tryBeginFill();
-    try testing.expectError(error.SlabFilling, e.prepareHost(layer, &routed));
+    try expectError(error.SlabFilling, e.prepareHost(layer, &routed));
     try testing.expectEqual(copies, e.cache_snapshots);
     try expectPoolsAre(before_hit, state);
     _ = try slab.publish();
@@ -2154,7 +2165,7 @@ test "dsv41 stq: a route whose experts all hit copies no pool, and a route that 
     const before_miss = try poolState(state);
     defer freePoolState(before_miss);
     _ = try slab.tryBeginFill();
-    try testing.expectError(error.SlabFilling, e.prepareHost(layer, &routed));
+    try expectError(error.SlabFilling, e.prepareHost(layer, &routed));
     try testing.expect(e.cache_snapshots > copies);
     try expectPoolsAre(before_miss, state);
     _ = try slab.publish();
@@ -2537,8 +2548,8 @@ test "dsv41 drop: the STQ pack with experts dropped gives the logits of the full
             };
         }
         const gone: u16 = model_test.testDropIds(0)[0];
-        try testing.expectError(error.ExpertDropped, cut.engine.prepareHost(0, &.{gone}));
-        try testing.expectError(error.ExpertDropped, cut.engine.prepareHostWide(0, &.{ 1, gone }));
+        try expectError(error.ExpertDropped, cut.engine.prepareHost(0, &.{gone}));
+        try expectError(error.ExpertDropped, cut.engine.prepareHostWide(0, &.{ 1, gone }));
     }
 }
 
@@ -2599,7 +2610,7 @@ test "dsv41 drop: the transformer loads the pack's usage list, bills the smaller
     try testing.expect(cut_plan.cache.cache_bytes < full_plan.cache.cache_bytes);
     try testing.expect(cut_plan.resolved.ledger.?.cache_bytes < full_plan.resolved.ledger.?.cache_bytes);
     // A pack without the list refuses before any weight loads.
-    try testing.expectError(error.ExpertDropRefused, model_load_streaming.planExpertStreamingWith(io, testing.allocator, &config, dir, 2 << 30, false, 0));
+    try expectError(error.ExpertDropRefused, model_load_streaming.planExpertStreamingWith(io, testing.allocator, &config, dir, 2 << 30, false, 0));
 
     config.expert_streaming = true;
     config.expert_cache_bytes = 64 << 20;
@@ -2893,7 +2904,7 @@ fn borrowCase(dir: []const u8, ids: []const u32, sc: *Scope, steps: []const usiz
     try xfm.resetCache();
     BorrowProbe.base = 0;
     const chunk = try sc.ints(@as([]const i32, @ptrCast(ids[0..first])), &.{ 1, @intCast(first) });
-    try testing.expectError(error.PrefillChunkDoesNotFit, xfm.forward(chunk));
+    try expectError(error.PrefillChunkDoesNotFit, xfm.forward(chunk));
     const refusal = @import("../forward_refusal.zig").take().?;
     try testing.expect(std.mem.startsWith(u8, refusal.text(), "This prompt ran out of GPU memory at the first chunk of its prefill.\n"));
     for (engine.borrow_from..engine.layers.len) |li| try testing.expect(!engine.isBorrowed(@intCast(li)));
@@ -3156,7 +3167,7 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
         try xfm.resetCache();
         var none = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
         engine.allocator = none.allocator();
-        try testing.expectError(error.ReleasedLayerHasNoUnion, xfm.forward(chunk));
+        try expectError(error.ReleasedLayerHasNoUnion, xfm.forward(chunk));
         engine.allocator = gpa;
         try testing.expect(engine.isBorrowed(last));
         try testing.expectEqual(@as(usize, 0), engine.grouped_union.len);
@@ -3757,7 +3768,7 @@ test "dsv41 stq: StqStream caller scratch ensure and fill makes 0 steady-state a
     try testing.expectEqualSlices(i32, &.{ 7, 1, 3, 7, 6, 0 }, slots2);
     try testing.expectEqual(@as(usize, 0), alloc_delta);
     try testing.expectEqual(@as(usize, 0), resize_delta);
-    try testing.expectError(error.ExpertOutOfRange, st.fillPicks(failing.allocator(), &.{ 1, 16 }));
+    try expectError(error.ExpertOutOfRange, st.fillPicks(failing.allocator(), &.{ 1, 16 }));
 }
 
 test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch allocations and 5 engine allocations (5 CacheSnapshot + 0 inline Prepared.remapped) (DSV41_STQ_TINY)" {
@@ -4027,7 +4038,7 @@ test "dsv41 pair-major: a pack-order pool cannot take pair-major tiles, and a un
     var config = try @import("../model_parse.zig").parseConfig(io, testing.allocator, pm.path);
     defer config.deinit(testing.allocator);
     try testing.expectEqual(exl3.format.TileOrder.pair_major, config.expert_tile_order);
-    try testing.expectError(error.Exl3TileOrderNeedsTileMajor, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .exl3_k4, .tile_major = false }));
+    try expectError(error.Exl3TileOrderNeedsTileMajor, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .exl3_k4, .tile_major = false }));
 }
 
 test "dsv41 pair-major: a pack whose order the config, the index, the shapes or the shard stamps disagree on is refused by name before a weight loads (DSV41_STQ_TINY)" {
@@ -4054,13 +4065,13 @@ test "dsv41 pair-major: a pack whose order the config, the index, the shapes or 
         var pm = try PmDir.make(dir, c.fault);
         defer pm.deinit();
         if (c.config) |want| {
-            try testing.expectError(want, model_parse.parseConfig(io, testing.allocator, pm.path));
+            try expectError(want, model_parse.parseConfig(io, testing.allocator, pm.path));
             continue;
         }
         var config = try model_parse.parseConfig(io, testing.allocator, pm.path);
         defer config.deinit(testing.allocator);
         const got = source.validateTileOrder(io, testing.allocator, pm.path, config.expert_tile_order, config.hidden_size, config.moe_intermediate_size);
-        if (c.validate) |want| try testing.expectError(want, got) else try got;
+        if (c.validate) |want| try expectError(want, got) else try got;
     }
 }
 
@@ -4077,7 +4088,7 @@ test "dsv41 pair-major: the expert store refuses a swapped grid and an unstamped
         defer pm.deinit();
         var config = try @import("../model_parse.zig").parseConfig(io, testing.allocator, pm.path);
         defer config.deinit(testing.allocator);
-        try testing.expectError(c.want, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .exl3_k4, .tile_major = true }));
+        try expectError(c.want, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .exl3_k4, .tile_major = true }));
     }
 }
 
@@ -4322,7 +4333,7 @@ test "S9/S9b StqStream.fillPicks and fillSlots: SIMD @Vector(8) matches scalar r
             for (0..bad_ids.len) |pos| {
                 @memset(&bad_ids, 0);
                 bad_ids[pos] = bv;
-                try testing.expectError(error.ExpertOutOfRange, stq.fillPicks(a, &bad_ids));
+                try expectError(error.ExpertOutOfRange, stq.fillPicks(a, &bad_ids));
             }
         }
     }

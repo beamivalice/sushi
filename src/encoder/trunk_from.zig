@@ -4,6 +4,7 @@
 const std = @import("std");
 const pack = @import("pack.zig");
 const layer_stage = @import("layer_stage.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Error = error{ TrunkConfigInvalid, TrunkShardMixed, TrunkRouterInvalid, TrunkFromRateGrouped } || std.mem.Allocator.Error;
 
@@ -329,8 +330,8 @@ test "trunk from: the served settings parse, and a quantization block that is no
     try t.expectEqualStrings("language_model.model.layers.0.linear_attn.in_proj_a", s.overrides[0].base);
     try t.expectEqual(@as(u32, 128), s.overrides[0].group);
     try t.expectEqual(@as(u32, 4), s.ngram.?.bits);
-    try t.expectError(error.TrunkConfigInvalid, parse(t.allocator, "{\"quantization\":{\"bits\":8,\"group_size\":64,\"x\":{\"bits\":4,\"group_size\":32,\"mode\":\"mxfp4\"}}}"));
-    try t.expectError(error.TrunkConfigInvalid, parse(t.allocator, "{}"));
+    try expectError(error.TrunkConfigInvalid, parse(t.allocator, "{\"quantization\":{\"bits\":8,\"group_size\":64,\"x\":{\"bits\":4,\"group_size\":32,\"mode\":\"mxfp4\"}}}"));
+    try expectError(error.TrunkConfigInvalid, parse(t.allocator, "{}"));
 }
 
 test "trunk from: a pack that serves its n-gram table unquantized (BF16, group 0) parses; group 0 at fewer bits is refused" {
@@ -340,7 +341,7 @@ test "trunk from: a pack that serves its n-gram table unquantized (BF16, group 0
     defer s.deinit();
     try t.expectEqual(pack.NgramSpec{ .bits = 16, .group = 0 }, s.ngram.?);
     inline for (.{ "{\"bits\":4,\"group_size\":0}}", "{\"bits\":16,\"group_size\":32}}", "{\"bits\":16}}", "{\"bits\":0,\"group_size\":0}}" }) |bad| {
-        try t.expectError(error.TrunkConfigInvalid, parse(t.allocator, q ++ bad));
+        try expectError(error.TrunkConfigInvalid, parse(t.allocator, q ++ bad));
     }
 }
 
@@ -375,7 +376,7 @@ test "trunk from: expert shards stay behind, other shards copy byte for byte, an
     const perm = [_]u32{ 2, 0, 3, 1 };
     const perms = [_]?[]const u32{ &perm, null };
     try t.expectEqual(@as(usize, 1), try copy(t.allocator, io, from.dir, out.dir, &perms, true, false));
-    try t.expectError(error.FileNotFound, out.dir.access(io, "model-exl3-L00.safetensors", .{}));
+    try expectError(error.FileNotFound, out.dir.access(io, "model-exl3-L00.safetensors", .{}));
     const want = try from.dir.readFileAlloc(io, "model-trunk.safetensors", t.allocator, .limited(1 << 20));
     defer t.allocator.free(want);
     const got = try out.dir.readFileAlloc(io, "model-trunk.safetensors", t.allocator, .limited(1 << 20));
@@ -394,7 +395,7 @@ test "trunk from: expert shards stay behind, other shards copy byte for byte, an
         .{ .name = "language_model.model.layers.0.mlp.switch_mlp.up_proj.svh", .dtype = "F16", .shape = &.{2}, .bytes = std.mem.sliceAsBytes(&mixed) },
         .{ .name = "language_model.model.layers.0.input_layernorm.weight", .dtype = "BF16", .shape = &.{2}, .bytes = std.mem.sliceAsBytes(&mixed) },
     });
-    try t.expectError(error.TrunkShardMixed, copy(t.allocator, io, from.dir, out.dir, &perms, false, false));
+    try expectError(error.TrunkShardMixed, copy(t.allocator, io, from.dir, out.dir, &perms, false, false));
 }
 
 test "trunk from: a pack written with a rate plan, by its config or by its group banks, is refused as a trunk source" {
@@ -408,14 +409,14 @@ test "trunk from: a pack written with a rate plan, by its config or by its group
         .{ .name = "language_model.model.layers.0.mlp.switch_mlp.up_proj.trellis", .dtype = "U16", .shape = &.{2}, .bytes = std.mem.sliceAsBytes(&w) },
     });
     try refuseRateGrouped(t.allocator, io, clean.dir, plain);
-    try t.expectError(error.TrunkFromRateGrouped, refuseRateGrouped(t.allocator, io, clean.dir, "{\"expert_quant\":{\"rate_plan_sha256\":\"ab\"}}"));
+    try expectError(error.TrunkFromRateGrouped, refuseRateGrouped(t.allocator, io, clean.dir, "{\"expert_quant\":{\"rate_plan_sha256\":\"ab\"}}"));
 
     var grouped = t.tmpDir(.{ .iterate = true });
     defer grouped.cleanup();
     try writeTensors(io, grouped.dir, "layer-0.safetensors", &.{
         .{ .name = "language_model.model.layers.0.mlp.switch_mlp.up_proj.g1.suh", .dtype = "U16", .shape = &.{2}, .bytes = std.mem.sliceAsBytes(&w) },
     });
-    try t.expectError(error.TrunkFromRateGrouped, refuseRateGrouped(t.allocator, io, grouped.dir, plain));
+    try expectError(error.TrunkFromRateGrouped, refuseRateGrouped(t.allocator, io, grouped.dir, plain));
     try t.expect(!isGroupBank("language_model.model.layers.0.mlp.switch_mlp.up_proj.trellis"));
     try t.expect(!isGroupBank("language_model.model.layers.0.self_attn.g1.weight"));
     try t.expect(isGroupBank("language_model.mtp.layers.0.mlp.switch_mlp.down_proj.g12.trellis"));
@@ -434,7 +435,7 @@ test "trunk from: a run that rounds the trunk itself leaves the pack's re-rounde
     }
     try t.expectEqual(@as(usize, 1), try copy(t.allocator, io, from.dir, out.dir, &.{}, false, true));
     try out.dir.access(io, "model-trunk.safetensors", .{});
-    try t.expectError(error.FileNotFound, out.dir.access(io, "trunk-head.safetensors", .{}));
+    try expectError(error.FileNotFound, out.dir.access(io, "trunk-head.safetensors", .{}));
     try t.expectEqual(@as(usize, 3), try copy(t.allocator, io, from.dir, out.dir, &.{}, false, false));
     try out.dir.access(io, "trunk-head.safetensors", .{});
 }
@@ -473,7 +474,7 @@ test "trunk from: permuteRouter rejects undersized data_offsets span or truncate
     defer h1.parsed.deinit();
     const e1 = h1.root.get("language_model.model.layers.0.mlp.gate.weight").?.object;
     const perm = [_]u32{ 1, 0 };
-    try t.expectError(error.TrunkRouterInvalid, permuteRouter(t.allocator, io, tmp.dir, "bad_span.safetensors", h1.len, e1, &perm));
+    try expectError(error.TrunkRouterInvalid, permuteRouter(t.allocator, io, tmp.dir, "bad_span.safetensors", h1.len, e1, &perm));
     const after1 = try tmp.dir.readFileAlloc(io, "bad_span.safetensors", t.allocator, .limited(4096));
     defer t.allocator.free(after1);
     try t.expectEqualSlices(u8, raw1.items, after1);
@@ -491,7 +492,7 @@ test "trunk from: permuteRouter rejects undersized data_offsets span or truncate
     var h2 = try readHeader(t.allocator, io, tmp.dir, "trunc.safetensors");
     defer h2.parsed.deinit();
     const e2 = h2.root.get("language_model.model.layers.0.mlp.gate.weight").?.object;
-    try t.expectError(error.TruncatedSafetensors, permuteRouter(t.allocator, io, tmp.dir, "trunc.safetensors", h2.len, e2, &perm));
+    try expectError(error.TruncatedSafetensors, permuteRouter(t.allocator, io, tmp.dir, "trunc.safetensors", h2.len, e2, &perm));
     const after2 = try tmp.dir.readFileAlloc(io, "trunc.safetensors", t.allocator, .limited(4096));
     defer t.allocator.free(after2);
     try t.expectEqualSlices(u8, raw2.items, after2);

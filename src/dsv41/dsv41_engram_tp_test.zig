@@ -1,5 +1,6 @@
 const std = @import("std");
 const engram = @import("../engram.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const t = std.testing;
 const a = t.allocator;
 const Table = engram.Table;
@@ -93,7 +94,7 @@ const Rank = struct {
                 if (self.mode == .failed_deferred) table.rows = 0;
             }
             if (self.mode == .failed_deferred) {
-                try t.expectError(error.EngramRead, pf.exchangeChunk(0));
+                try expectError(error.EngramRead, pf.exchangeChunk(0));
                 return;
             }
             try pf.exchangeChunk(0);
@@ -127,13 +128,13 @@ const Rank = struct {
             try t.expect(pf.matches(100, &ids));
             try t.expect(!pf.matches(100, ids[0..1]));
             if (self.mode == .failed_read) {
-                try t.expectError(error.EngramRead, pf.exchangeSharded(100, 0, 0));
+                try expectError(error.EngramRead, pf.exchangeSharded(100, 0, 0));
                 return;
             }
             const first = try pf.exchangeSharded(100, 0, 0);
             defer first.deinit(a);
             try self.expectRows(first);
-            try t.expectError(error.EngramShard, pf.take(100 + ids.len, 0, 0));
+            try expectError(error.EngramShard, pf.take(100 + ids.len, 0, 0));
             try pf.exchangeChunk(100 + ids.len);
             const second = try pf.take(100 + ids.len, 0, 0);
             defer second.deinit(a);

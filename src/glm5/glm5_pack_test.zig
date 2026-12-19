@@ -2,6 +2,7 @@
 const std = @import("std");
 const model = @import("../model.zig");
 const pack_index = @import("../pack_index.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const SourceIndex = pack_index.SourceIndex;
 const TensorMeta = pack_index.TensorMeta;
 const ShardStamp = pack_index.ShardStamp;
@@ -44,5 +45,5 @@ test "GLM EXL3 preflight refuses a rate-grouped layer by name" {
         };
     }
     try source.tensors.put("model.language_model.layers.1.mlp.gate.weight", .{ .dtype = .bf16, .shape = &.{ 2, 128 }, .data_start = 0, .data_end = 512, .data_base = 0, .file = "test.safetensors" });
-    try t.expectError(error.Exl3RateGroupsUnsupported, validateExl3Source(&source, a, &cfg));
+    try expectError(error.Exl3RateGroupsUnsupported, validateExl3Source(&source, a, &cfg));
 }

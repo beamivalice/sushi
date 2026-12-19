@@ -30,6 +30,7 @@ const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 
 const static_bill = @import("billing/static_bill.zig");
+const expectError = @import("test_expect.zig").expectError;
 const io = std.Io.Threaded.global_single_threaded.io();
 
 /// One test load of a fixture, on the side the test names. Its load and its unload run in the job turn a served load
@@ -569,7 +570,7 @@ fn layoutKey(config: *const model_mod.ModelConfig) u3 {
     const pair_major = config.expert_tile_order == .pair_major;
     const bf16 = config.quant_bits == 0 and switch (config.expert_layout) {
         .bf16_fused, .bf16_individual, .bf16_split => true,
-        .quantized_split, .exl3_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged, .fp8_individual => false,
+        .quantized_split, .exl3_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12, .fp8_individual => false,
     };
     return @as(u3, @intFromBool(streamed)) |
         (@as(u3, @intFromBool(pair_major)) << 1) |
@@ -633,13 +634,13 @@ test "cooler contract runner: a fixture whose body skips does not stop the next;
     var all_skip: Tally = .{};
     try all_skip.took(error.SkipZigTest);
     try all_skip.took(error.SkipZigTest);
-    try testing.expectError(error.SkipZigTest, all_skip.verdict());
+    try expectError(error.SkipZigTest, all_skip.verdict());
     var one_missing: Tally = .{};
     try one_missing.took({});
     one_missing.absent();
-    try testing.expectError(error.SkipZigTest, one_missing.verdict());
+    try expectError(error.SkipZigTest, one_missing.verdict());
     var fails: Tally = .{};
-    try testing.expectError(error.TestUnexpectedResult, fails.took(error.TestUnexpectedResult));
+    try expectError(error.TestUnexpectedResult, fails.took(error.TestUnexpectedResult));
 }
 
 test "cooler contract runner: a late cell's tinies half takes every fixture but the cut, and its cut half the cut alone" {
@@ -666,7 +667,7 @@ test "cooler contract runner: SUSHI_CONTRACT_FIXTURE names the fixtures a run ta
     // A named fixture left unset is still missing: the run says skipped, never passed.
     var named_unset: Tally = .{};
     named_unset.absent();
-    try testing.expectError(error.SkipZigTest, named_unset.verdict());
+    try expectError(error.SkipZigTest, named_unset.verdict());
 }
 
 test "cooler contract runner: a pair runs when the selection names either arch's fixture, and only where both fixtures are set" {

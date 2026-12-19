@@ -13,6 +13,7 @@
 //! never the requested payload (`error.FillShortRead`).
 const std = @import("std");
 const io_util = @import("io_util.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const scratch_bytes: usize = 2 << 20;
 /// Cap single `pread(2)` calls well below macOS `INT_MAX` (2 GiB - 1), where `pread` returns `EINVAL`.
@@ -155,8 +156,8 @@ test "uncached reads align every syscall and preserve unaligned payloads and EOF
     try std.testing.expectEqual(@as(usize, 0), empty.calls);
     // A non-empty read with unusable scratch fails cleanly (never a raw pread,
     // never a panic from slicing past the window).
-    try std.testing.expectError(error.FillReadFailed, readWith(&empty, backing[0..8], 0, &.{}));
-    try std.testing.expectError(error.FillReadFailed, readWith(&empty, backing[0..8], 0, backing[1..][0..page]));
+    try expectError(error.FillReadFailed, readWith(&empty, backing[0..8], 0, &.{}));
+    try expectError(error.FillReadFailed, readWith(&empty, backing[0..8], 0, backing[1..][0..page]));
 
     var aligned = CheckedReader{ .bytes = source, .destination = @intFromPtr(backing.ptr) };
     try readWith(&aligned, backing[0 .. page * 2], 0, scratch);
@@ -184,12 +185,12 @@ test "uncached reads align every syscall and preserve unaligned payloads and EOF
 
     // Partial read before EOF reports exact payload bytes delivered in out_done.
     var partial_done: usize = 0;
-    try std.testing.expectError(error.FillShortRead, readWithPartial(&short, backing[3..][0..64], source.len - 25, scratch, &partial_done));
+    try expectError(error.FillShortRead, readWithPartial(&short, backing[3..][0..64], source.len - 25, scratch, &partial_done));
     try std.testing.expectEqual(@as(usize, 25), partial_done);
     try std.testing.expectEqualSlices(u8, source[source.len - 25 ..], backing[3..][0..25]);
 
-    try std.testing.expectError(error.FillShortRead, readWith(&short, backing[0..32], source.len - 31, scratch));
-    try std.testing.expectError(error.FillReadFailed, readWith(&short, backing[0..32], std.math.maxInt(u64) - 4, scratch));
+    try expectError(error.FillShortRead, readWith(&short, backing[0..32], source.len - 31, scratch));
+    try expectError(error.FillReadFailed, readWith(&short, backing[0..32], std.math.maxInt(u64) - 4, scratch));
 }
 
 test "uncached file reads preserve offsets across scratch windows and a partial EOF page" {
@@ -227,7 +228,7 @@ test "uncached file reads preserve offsets across scratch windows and a partial 
     try read(fd, backing[0..page], page, scratch);
     try t.expectEqualSlices(u8, source[page..][0..page], backing[0..page]);
     var partial: usize = 0;
-    try t.expectError(error.FillShortRead, readPartial(fd, backing[0..38], source.len - 37, scratch, &partial));
+    try expectError(error.FillShortRead, readPartial(fd, backing[0..38], source.len - 37, scratch, &partial));
     try t.expectEqual(@as(usize, 37), partial);
-    try t.expectError(error.FillReadFailed, read(-1, backing[0..page], 0, scratch));
+    try expectError(error.FillReadFailed, read(-1, backing[0..page], 0, scratch));
 }

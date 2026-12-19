@@ -6,6 +6,7 @@
 //! 1-byte write before offset 0 or past `payload_bytes` trips verification.
 const std = @import("std");
 const metal = @import("../metal.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// 64 bytes keeps the payload offset 64-byte aligned for all Metal vectorized
 /// loads/stores (`float4`/`uint4`/`half4`) on both Metal 3 and Metal 4.
@@ -246,7 +247,7 @@ test "litegpu buffer budget tracker enforces hard 32 MiB cap and reclaims on rel
     try tracker.reserve(600);
     try t.expectEqual(@as(usize, 600), tracker.live_bytes);
     try t.expectEqual(@as(usize, 600), tracker.peak_bytes);
-    try t.expectError(error.GpuBufferBudgetExceeded, tracker.reserve(500));
+    try expectError(error.GpuBufferBudgetExceeded, tracker.reserve(500));
     try t.expectEqual(@as(usize, 600), tracker.live_bytes);
     tracker.release(200);
     try tracker.reserve(500);

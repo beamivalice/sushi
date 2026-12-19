@@ -881,11 +881,18 @@ pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8, kn
     return planned.items;
 }
 
+/// Pass local step-memoization opt-out flag directly to `scripts/test_runner.zig` without
+/// touching `test-plan.json` or colliding with an inherited `SUSHI_TEST_CACHE=1`.
+pub fn addMemoArgs(run: *std.Build.Step.Run, test_cache: bool) void {
+    if (!test_cache) run.addArg("--no-test-cache");
+}
+
 /// The test run steps, each a process of one test binary, and their plan (`zig-out/test-plan.json`).
 pub const TestRuns = struct {
     b: *std.Build,
     log: ?[]const u8,
     fixture_cut: bool,
+    test_cache: bool = true,
     slot_caps: SlotCaps = .{},
     user_filter_env: ?[]const u8 = null,
     skip: []const []const u8,
@@ -956,6 +963,7 @@ pub const TestRuns = struct {
         for (all.items) |kv| run.addArg(b.fmt("--env={s}={s}", .{ kv[0], kv[1] }));
         if (self.user_filter_env) |uf| run.addArg(b.fmt("--env=SUSHI_TEST_FILTER={s}", .{uf}));
         if (self.log) |path| run.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+        addMemoArgs(run, self.test_cache);
         addLaneArgs(b, run, lane, self.slot_caps);
         run.step.max_rss = (if (self.fixture_cut and holds_cut) cut_run_gib else run_gib) * gib;
         return run;

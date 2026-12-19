@@ -4,6 +4,7 @@ const api = @import("../tensor/api.zig");
 const custom = @import("../tensor/metallib_custom.zig");
 const mlp = @import("mistral5_mlp.zig");
 const gdp = @import("mistral5_gdp.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 // Keep the convolution's rolling registers, omitting its final live-history store.
@@ -241,8 +242,8 @@ pub fn checkTraceShapes() !void {
             try std.testing.expectEqualSlices(c_int, &.{ t + 1, 3, heads * 704 }, &shape.hist);
         }
     }
-    try std.testing.expectError(error.TensorShape, traceShape(max_rows + 1, 24));
-    try std.testing.expectError(error.TensorShape, traceShape(0, 40));
+    try expectError(error.TensorShape, traceShape(max_rows + 1, 24));
+    try expectError(error.TensorShape, traceShape(0, 40));
 }
 
 pub fn checkCpuPrefixes() !void {

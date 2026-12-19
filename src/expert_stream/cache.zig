@@ -4,6 +4,17 @@
 //! Kept strictly acyclic under `src/expert_stream/`: imports only `std`.
 const std = @import("std");
 
+fn expectError(expected: anyerror, actual: anytype) !void {
+    if (actual) |_| {
+        const Payload = @typeInfo(@TypeOf(actual)).error_union.payload;
+        std.debug.print("expected error.{s}, found a {s}\n", .{ @errorName(expected), @typeName(Payload) });
+        return error.TestExpectedError;
+    } else |err| if (err != expected) {
+        std.debug.print("expected error.{s}, found error.{s}\n", .{ @errorName(expected), @errorName(err) });
+        return error.TestUnexpectedError;
+    }
+}
+
 pub const Binding = struct {
     expert: u16,
     slot: ?u16,
@@ -1090,7 +1101,7 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
 
     var before_err = try CacheSnapshot.take(t.allocator, &cache);
     defer before_err.deinit(t.allocator);
-    try t.expectError(error.ExpertOutOfRange, cache.resolve(t.allocator, &.{ 0, 5 }));
+    try expectError(error.ExpertOutOfRange, cache.resolve(t.allocator, &.{ 0, 5 }));
     try expectCacheIs(&before_err, &cache);
 }
 
@@ -1135,7 +1146,7 @@ test "expert cache: resolveInto skips union_slots and remapped when !workspace o
 
         var snap = try CacheSnapshot.take(t.allocator, &cache);
         defer snap.deinit(t.allocator);
-        try t.expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 1, 5 }, true));
+        try expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 1, 5 }, true));
         try expectCacheIs(&snap, &cache);
     }
 }
@@ -1150,7 +1161,7 @@ test "expert cache: clampCacheToReady preserves hits, spreads misses determinist
     // Empty cache passes picks through unchanged and still rejects out-of-range expert ids.
     try clampCacheToReady(t.allocator, &cache, &src, &dst);
     try t.expectEqualSlices(u16, &src, &dst);
-    try t.expectError(error.ExpertOutOfRange, clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
+    try expectError(error.ExpertOutOfRange, clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
 
     // Populate slots with experts 1 and 4 and mark them ready.
     var r = try cache.resolve(t.allocator, &.{ 1, 4 });
@@ -1162,13 +1173,13 @@ test "expert cache: clampCacheToReady preserves hits, spreads misses determinist
     try t.expectEqual(@as(u16, 4), dst[4]);
     for (dst) |e| try t.expect(e == 1 or e == 4);
     try t.expect(dst[0] != dst[3]);
-    try t.expectError(error.ExpertOutOfRange, clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
+    try expectError(error.ExpertOutOfRange, clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
 }
 
 test "expert cache: invalidateUnready, reset, and tick wraparound preserve LRU invariants" {
     const t = std.testing;
-    try t.expectError(error.InvalidCacheCapacity, GroupCache.init(t.allocator, 0, 4));
-    try t.expectError(error.InvalidCacheCapacity, GroupCache.init(t.allocator, 5, 4));
+    try expectError(error.InvalidCacheCapacity, GroupCache.init(t.allocator, 0, 4));
+    try expectError(error.InvalidCacheCapacity, GroupCache.init(t.allocator, 5, 4));
 
     var cache = try GroupCache.init(t.allocator, 2, 4);
     defer cache.deinit();
@@ -2145,7 +2156,7 @@ test "GroupCache.resolveInto sparse-clear: scratch.last and scratch.counts stay 
 
     // Trigger an out-of-range error mid-slice and verify all prior touched entries are cleaned.
     try scratch.begin(t.allocator, 8, E);
-    try t.expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 3, 17, 3, E, 5 }, false));
+    try expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 3, 17, 3, E, 5 }, false));
     for (scratch.last[0..E]) |v| try t.expectEqual(std.math.maxInt(usize), v);
     for (scratch.counts[0..E]) |c| try t.expectEqual(@as(u32, 0), c);
     scratch.end();
@@ -2196,7 +2207,7 @@ test "GroupCache.resolveInto sparse-clear stress across random expert sets, spil
                 cache.resolveInto(&scratch, occ_buf[0..len], true)
             else
                 cache.resolveInto(&scratch, occ_buf[0..len], false);
-            try t.expectError(error.ExpertOutOfRange, res_err);
+            try expectError(error.ExpertOutOfRange, res_err);
         } else {
             const res = if ((round & 1) == 0)
                 try cache.resolveInto(&scratch, occ_buf[0..len], true)

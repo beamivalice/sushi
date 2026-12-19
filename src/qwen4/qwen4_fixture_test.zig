@@ -31,6 +31,7 @@ const qwen4BatchedPleForward = qwen4_test_support.qwen4BatchedPleForward;
 const qwen4ExpectMoeBitsEqual = qwen4_test_support.qwen4ExpectMoeBitsEqual;
 const rollbackRowToAccepted = qwen4_test_support.rollbackRowToAccepted;
 const test_support = @import("../test_support.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const attn256RandBf16 = test_support.attn256RandBf16;
 const mlxSettledActiveBytes = test_support.mlxSettledActiveBytes;
 const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
@@ -3015,7 +3016,7 @@ test "deferred PLE at N rows: a failed row abandons every row's claim and leaves
     mlx.fault.disarm();
     qwen4_common.verify_fault_after_ple_row = null;
     try testing.expect(mlx.fault.didFire());
-    try testing.expectError(error.MlxError, r);
+    try expectError(error.MlxError, r);
 
     for (ctxs, 0..) |c, row| {
         errdefer std.debug.print("[mtp failure state] row={d} before={d} after={d}\n", .{ row, offsets_before[row], c.moe_seq_offset.* });
@@ -3040,7 +3041,7 @@ test "deferred PLE at N rows: a failed row abandons every row's claim and leaves
     kv_cache.verify_fail_after_flush = 1;
     const flushed_failure = xfm.forwardRowAxisVerify(&rows, &ctxs, &logits, &last, &all, null, null);
     kv_cache.verify_fail_after_flush = null;
-    try testing.expectError(error.InjectedGroupFlushFailure, flushed_failure);
+    try expectError(error.InjectedGroupFlushFailure, flushed_failure);
     try testing.expectEqual(@as(u64, 1), kv_cache.deferred_ple_group_syncs - sync_before);
     for (ctxs, 0..) |ctx, row| {
         try testing.expectEqual(offsets_before[row], ctx.moe_seq_offset.*);
@@ -3444,7 +3445,7 @@ test "qwen4 plan: abortExec on wide Exec and qwen4_sample_plan.begin both releas
     var escaped = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(escaped);
     try mlx.check(mlx.engine.freshArray(&escaped, &[_]c_int{4}, .float32));
-    try testing.expectError(error.PlanEscape, qwen4_arch.glueEnd(&xfm));
+    try expectError(error.PlanEscape, qwen4_arch.glueEnd(&xfm));
     try testing.expect(!plans.glue_guard.active);
     qwen4_arch.glueAbort(&xfm); // idempotent no-op after glueEnd failure
 }

@@ -10,6 +10,7 @@ const value = @import("value.zig");
 const tojson = @import("tojson.zig");
 const render = @import("render.zig");
 const ast = @import("ast.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Value = value.Value;
 const Str = value.Str;
@@ -2369,7 +2370,7 @@ test "fromjson: refuses invalid JSON, non-string inputs, undefined, extra argume
     };
     for (bad) |c| {
         var diag = template.Diagnostic{};
-        try testing.expectError(error.TemplateRuntime, renderForTest(a, c.src, "[]", null, c.extra, false, &diag));
+        try expectError(error.TemplateRuntime, renderForTest(a, c.src, "[]", null, c.extra, false, &diag));
         try testing.expect(std.mem.indexOf(u8, diag.message(), c.contains) != null);
     }
 
@@ -2380,7 +2381,7 @@ test "fromjson: refuses invalid JSON, non-string inputs, undefined, extra argume
     @memset(nested[depth..], ']');
     const extra = try std.fmt.allocPrint(a, "{{\"raw\":\"{s}\"}}", .{nested});
     var diag = template.Diagnostic{};
-    try testing.expectError(error.TemplateRuntime, renderForTest(a, "{{ raw | fromjson }}", "[]", null, extra, false, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(a, "{{ raw | fromjson }}", "[]", null, extra, false, &diag));
     try testing.expect(std.mem.indexOf(u8, diag.message(), "fromjson: JSON nests deeper than") != null);
 }
 
@@ -2452,7 +2453,7 @@ fn renderWithLimits(gpa: std.mem.Allocator, src: []const u8, limits: template.Li
 test "map(attribute=...) meters dotted path traversal against Limits.max_steps" {
     const src = "{% set p = 'a.' * 50000 %}{{ ([{}] * 200) | map(attribute=p, default={}) | list | length }}";
     var usage: template.Usage = .{};
-    try testing.expectError(error.TemplateRuntime, renderWithLimits(testing.allocator, src, .{ .max_steps = 50_000 }, &usage));
+    try expectError(error.TemplateRuntime, renderWithLimits(testing.allocator, src, .{ .max_steps = 50_000 }, &usage));
 }
 
 test "int/float equality, ordering, and dict key lookup agree near maxInt(i64)" {
@@ -2522,7 +2523,7 @@ test "dict(), *args, **kwargs, is le, dictsort, and pinned UTC strftime_now" {
             &diag,
         ),
     );
-    try testing.expectError(
+    try expectError(
         error.TemplateRuntime,
         renderForTest(a, "{{ dict(a=1, **{'a': 2}) }}", "[]", null, "{}", false, &diag),
     );
@@ -2547,7 +2548,7 @@ test "strftime_now: accepts valid 0-byte locale output below 256*fmt.len and rej
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const jc: template.JsonContext = .{ .messages = "[]", .extra = "{}" };
-        try testing.expectError(error.TemplateRuntime, tpl.render(arena.allocator(), .{
+        try expectError(error.TemplateRuntime, tpl.render(arena.allocator(), .{
             .context = jc.context(),
             .add_generation_prompt = false,
             .limits = .{ .max_string = 5 },
