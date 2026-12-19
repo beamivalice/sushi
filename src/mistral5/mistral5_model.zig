@@ -220,7 +220,12 @@ fn warmIndexScore(n_heads: u32) !void {
     }
 }
 
-fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool) !void {
+fn fast8HeadWarmWidth(vocab: usize) c_int {
+    // Match gemvW8A16's NR=4 threshold (N % 4 == 0 and N * groups >= 2560) for Flash/Nano heads.
+    return if (vocab >= 2560 and vocab % 4 == 0) 2560 else 1032;
+}
+
+fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool, fast8_head: bool) !void {
     const scope = api.enter(s);
     defer scope.end();
 
@@ -239,6 +244,26 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
             const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
             const y = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+    }
+
+    if (fast8_head) {
+        const fast8 = @import("../fast8_dense.zig");
+        // Dummy FAST8 weight (G=128, N=2560) so gemvW8A16 takes the NR=4 path for t=1 and
+        // NR=1 BM_V=2..4 for t=2..4 (which also covers t=5..8 via grid_y=2), matching Flash's
+        // 262144-vocab FAST8 lossless head on non-NAX GPUs.
+        const n = fast8HeadWarmWidth(c.vocab_size);
+        const dw = try api.zeros(&.{ n, 128 }, .int8);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, n }, .float16);
+        defer api.free(dsc);
+        var t: c_int = 1;
+        while (t <= 4) : (t += 1) {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+            defer api.free(x);
+            const y = try fast8.linearF32Out(s, x, dw, dsc);
             defer api.free(y);
             try api.evalAll(&.{y});
         }
@@ -327,7 +352,7 @@ pub const Model = struct {
             _ = @import("../tensor/matmul.zig").matrixUnits();
             try @import("../sparse_select.zig").probeTopk(s);
             if (!@import("sushi_device").current().has(.matrix_g17)) {
-                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1);
+                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1, bound.output.mode == .fast8);
             }
         }
         m.* = .{
@@ -1308,4 +1333,10 @@ test "mistral5 greedy head CPU gate" {
 test "mistral5 greedy head CPU plain batch capacity" {
     try std.testing.expectEqual(64, max_batch);
     try std.testing.expect(max_group_rows >= max_batch);
+}
+
+test "mistral5 non-NAX FAST8 head warm width matches NR=4 threshold for Flash and Nano" {
+    try std.testing.expectEqual(@as(c_int, 2560), fast8HeadWarmWidth(262144));
+    try std.testing.expectEqual(@as(c_int, 1032), fast8HeadWarmWidth(1024));
+    try std.testing.expectEqual(@as(c_int, 1032), fast8HeadWarmWidth(2561));
 }

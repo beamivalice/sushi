@@ -1067,6 +1067,24 @@ test "mistral5 ragged decode tiles eight rows for both projections" {
     }
 }
 
+test "mistral5 Flash ragged decode and non-NAX smat tile exact widths" {
+    var p = Plan{ .bank = undefined, .ids = undefined, .l = 1536, .topk = 10, .rows = 10, .limit = 16 };
+    p.bank.max_h = 7168;
+    for ([_]bool{ true, false }) |up| {
+        const cfg = try p.config(up, false);
+        try std.testing.expectEqual([3]c_int{ 64, 1, 1 }, cfg.group);
+        try std.testing.expectEqual([3]c_int{ if (up) 896 * 64 else 192 * 64, 10, 1 }, cfg.grid);
+    }
+    // Sorted non-NAX smat tiles 64 cols x 256 threads: 7168/64 = 112 up, 1536/64 = 24 down.
+    // Check TG-safe tile math without launching GPU kernels.
+    const up_tiles: c_int = @divTrunc(p.bank.max_h + 63, 64);
+    const dn_tiles: c_int = @divTrunc(p.l + 63, 64);
+    try std.testing.expectEqual(@as(c_int, 112), up_tiles);
+    try std.testing.expectEqual(@as(c_int, 24), dn_tiles);
+    try std.testing.expect(p.l <= 2048 and @rem(p.l, 32) == 0);
+    try std.testing.expect(p.bank.max_h <= 7168 and @rem(p.bank.max_h, 32) == 0);
+}
+
 test "mistral5 ragged decode maps two rows and one uint4 per lane through K and row tails" {
     const n = 19;
     const max_k = 7168;

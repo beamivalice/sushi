@@ -476,3 +476,50 @@ test "mistral5 PAIR1 partial cache holds FP32 wave accumulation" {
     mc.expert_resident = false;
     try t.expect(requestBill(&mc, 8193, 96, 8, 8192, .{}).? > resident);
 }
+
+test "mistral5 Flash non-NAX bills FP32 routed hidden for lossless, PAIR1, and multi-wave streaming" {
+    const t = std.testing;
+    const dev = @import("sushi_device");
+    const mb: u64 = 1 << 20;
+
+    var raw_flash = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer raw_flash.deinit(t.allocator);
+    var lossless_flash = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer lossless_flash.deinit(t.allocator);
+    lossless_flash.pack = .{ .expert_format = .mxfp4 };
+    var pair1_flash = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer pair1_flash.deinit(t.allocator);
+    pair1_flash.pack = .{ .expert_format = .pair1 };
+
+    var pair1_nax_8192: u64 = 0;
+    {
+        const nax = dev.forceMatrix(true);
+        defer nax.end();
+        pair1_nax_8192 = prefillScratchBytes(&pair1_flash, 8192);
+        try t.expect(moeUsesNax(&raw_flash, 16));
+        try t.expect(moeUsesNax(&lossless_flash, 64));
+        try t.expect(!moeUsesNax(&pair1_flash, 8192));
+    }
+    {
+        const no_nax = dev.forceMatrix(false);
+        defer no_nax.end();
+        const raw_8192 = prefillScratchBytes(&raw_flash, 8192);
+        const lossless_8192 = prefillScratchBytes(&lossless_flash, 8192);
+        try t.expectEqual(@as(u64, 4670) * mb, raw_8192);
+        try t.expectEqual(raw_8192, lossless_8192);
+        try t.expectEqual(pair1_nax_8192, prefillScratchBytes(&pair1_flash, 8192));
+        try t.expect(prefillScratchBytes(&pair1_flash, 64) > prefillScratchBytes(&raw_flash, 64));
+
+        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .mistral5 = lossless_flash, .expert_streaming = true, .expert_resident = true };
+        const resident_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{}).?;
+        mc_lossless.expert_resident = false;
+        const stream_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{}).?;
+        try t.expect(stream_lossless > resident_lossless);
+
+        var mc_pair1: ModelConfig = .{ .model_type = "mistral5", .mistral5 = pair1_flash, .expert_streaming = true, .expert_resident = true };
+        const resident_pair1 = requestBill(&mc_pair1, 8193, 96, 8, 8192, .{}).?;
+        mc_pair1.expert_resident = false;
+        const stream_pair1 = requestBill(&mc_pair1, 8193, 96, 8, 8192, .{}).?;
+        try t.expect(stream_pair1 > resident_pair1);
+    }
+}
