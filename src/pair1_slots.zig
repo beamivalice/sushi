@@ -34,16 +34,16 @@ fn metaBytes(slots: usize) usize {
     return std.mem.alignForward(usize, slots * 3 * 4, 256);
 }
 
-// Trellises and paired sign vectors sum to multiples of 512 bytes. Only the
+// Trellises and paired sign vectors sum to multiples of 256 bytes. Only the
 // residue of each stride affects page padding, even for mixed-rate layers.
 pub const Slabs = struct {
     pages: u32 = 0,
-    counts: [page / 512]u8 = @splat(0),
+    counts: [page / 256]u8 = @splat(0),
 
     pub fn add(self: *Slabs, layer: Layer) !void {
         const bytes = layer.offset(1, 6);
-        if (bytes % 512 != 0) return error.InvalidExpertGeometry;
-        const bin = bytes % page / 512;
+        if (bytes % 256 != 0) return error.InvalidExpertGeometry;
+        const bin = bytes % page / 256;
         self.counts[bin] = try std.math.add(u8, self.counts[bin], 1);
         self.pages += @intCast(bytes / page);
     }
@@ -51,7 +51,7 @@ pub const Slabs = struct {
     pub fn bytesFor(self: Slabs, slots: u64, experts: u16) u64 {
         var total = self.pages * slots * page;
         for (self.counts, 0..) |n, i| {
-            total += n * allocation(i * 512 * slots, slots, experts);
+            total += n * allocation(i * 256 * slots, slots, experts);
         }
         return total;
     }

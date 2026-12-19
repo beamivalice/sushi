@@ -1063,7 +1063,7 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\}
     \\
     \\const bool w_active = tid < 128u;
-    \\const uint xtid = tid - 128u;
+    \\const uint xtid = w_active ? 0u : (tid - 128u);
     \\const uint x_r = xtid >> 1u;
     \\const uint x_sub = xtid & 1u;
     \\const int gm = tg_m + int(x_r);
@@ -1103,10 +1103,10 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\        if constexpr (sizeof(T) == 2) {
     \\          const uint4 p0 = ((const device uint4*)xp)[0];
     \\          const uint4 p1 = ((const device uint4*)xp)[1];
-    \\          x0 = half4(as_type<vec<T, 4>>(p0.xy));
-    \\          x1 = half4(as_type<vec<T, 4>>(p0.zw));
-    \\          x2 = half4(as_type<vec<T, 4>>(p1.xy));
-    \\          x3 = half4(as_type<vec<T, 4>>(p1.zw));
+    \\          x0 = half4(clamp(float4(as_type<vec<T, 4>>(p0.xy)), float4(-65504.0f), float4(65504.0f)));
+    \\          x1 = half4(clamp(float4(as_type<vec<T, 4>>(p0.zw)), float4(-65504.0f), float4(65504.0f)));
+    \\          x2 = half4(clamp(float4(as_type<vec<T, 4>>(p1.xy)), float4(-65504.0f), float4(65504.0f)));
+    \\          x3 = half4(clamp(float4(as_type<vec<T, 4>>(p1.zw)), float4(-65504.0f), float4(65504.0f)));
     \\        } else {
     \\          const float4 v0 = ((const device float4*)xp)[0];
     \\          const float4 v1 = ((const device float4*)xp)[1];

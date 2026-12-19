@@ -70,11 +70,11 @@ pub const gate_mma_source =
     \\do {
     \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=k+col<K ?
-    \\        half4(float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(min(t+row,T-1))*K+k+col))):half4(0);
+    \\        half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(min(t+row,T-1))*K+k+col)),float4(-65504.0f),float4(65504.0f))):half4(0);
     \\    #pragma unroll
     \\    for(uint h=0;h<32;h+=16)
     \\        *reinterpret_cast<threadgroup half4*>(&B_s[row+h][col])=k+col<K ?
-    \\            half4(float4(*reinterpret_cast<const device bfloat4*>(gate+min(e+row+h,E-1)*K+k+col))):half4(0);
+    \\            half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(gate+min(e+row+h,E-1)*K+k+col)),float4(-65504.0f),float4(65504.0f))):half4(0);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    #pragma clang loop unroll(disable)
     \\    for(uint d=0;d<32;d+=8) {
@@ -234,7 +234,7 @@ pub const expert_mm_source = qmv_prologue ++
     \\}
 ;
 
-/// Sorted windows of at least `mma_min_rows` rows: 64 pairs by 64 outputs a threadgroup, FP32 SIMD matrices over the
+/// Sorted windows of at least `mma_min_rows` tokens (or `mma_min_rows * 10` pairs when `topk == 1`): 64 pairs by 64 outputs a threadgroup, FP32 SIMD matrices over the
 /// exactly decoded codes. The sums run in another order than the SIMD kernels, so no verify width reaches it.
 pub const mma_min_rows: c_int = 512;
 pub const expert_mma_source =
@@ -427,6 +427,14 @@ pub fn qmvFits(latent_dim: c_int, hidden_dim: c_int, n_exp: c_int) bool {
 /// `w2(act(w1 x))` per routed pair, FP32 `[T*top_k, latent]` in route order, as two `project` calls give it.
 /// `ids` is `[T, top_k]` into the bank's `n_exp` experts; `x` is `[T, latent]` FP32.
 pub fn expertPairs(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32) !A {
+    const t = api.getShape(ids)[0];
+    const allow_mma = if (topk == 1) t >= mma_min_rows * 10 else t >= mma_min_rows;
+    return expertPairsEx(x, w1, s1, w2, s2, ids, n_exp, topk, clamp_scale, allow_mma);
+}
+
+/// Like `expertPairs`, with explicit `allow_mma` so streamed single-pair waves (`topk == 1`) gate `expert_mma`
+/// on the caller's token count rather than wave pair count.
+pub fn expertPairsEx(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32, allow_mma: bool) !A {
     const latent_dim = api.getShape(x)[1];
     const hidden_dim = api.getShape(w1)[1];
     if (!qmvFits(latent_dim, hidden_dim, n_exp)) {
@@ -453,7 +461,7 @@ pub fn expertPairs(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, topk:
     const routes = try api.launch2(try mlp.kernel(mxfp4_nax.specs[1]), &.{ids}, &sort_cfg);
     defer for (routes) |a| api.free(a);
     // Below the tiles the up projection's short rows run fastest one pair a threadgroup, unsorted.
-    const tiled = t >= mma_min_rows and @rem(latent_dim, 64) == 0 and @rem(hidden_dim, 64) == 0;
+    const tiled = allow_mma and t >= mma_min_rows and @rem(latent_dim, 64) == 0 and @rem(hidden_dim, 64) == 0;
     const hidden = if (tiled)
         try qmv(.mma, x, w1, s1, &routes, pairs, topk, clamp_scale, true)
     else

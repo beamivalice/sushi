@@ -111,7 +111,7 @@ pub fn decodeBody(comptime scale_load: []const u8) []const u8 {
 const group_source =
     \\threadgroup uint keys[512],prefix[16];
     \\uint t=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup;
-    \\uint count=uint(COUNT),e=t<count?ids[t]:0;
+    \\uint count=ids_ndim==1?uint(ids_shape[0]):uint(ids_shape[0])*uint(ids_shape[1]),e=t<count?ids[t]:0;
     \\keys[t]=e;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\// Every fourth occurrence leads a group. Compact leaders in slot order.
@@ -461,12 +461,12 @@ pub const smat_source =
     \\        }
     \\        #pragma clang loop unroll(disable)
     \\        for(uint u=0;u<4;u++){
-    \\            float2 xv0=*reinterpret_cast<const device float2*>(x+a0+k*32+8*u+j);
+    \\            float2 xv0=clamp(*reinterpret_cast<const device float2*>(x+a0+k*32+8*u+j),float2(-65504.0f),float2(65504.0f));
     \\            simdgroup_matrix<half,8,8> left0,left1;
     \\            left0.thread_elements()[0]=half(xv0.x);
     \\            left0.thread_elements()[1]=half(xv0.y);
     \\            if(has_m1){
-    \\                float2 xv1=*reinterpret_cast<const device float2*>(x+a1+k*32+8*u+j);
+    \\                float2 xv1=clamp(*reinterpret_cast<const device float2*>(x+a1+k*32+8*u+j),float2(-65504.0f),float2(65504.0f));
     \\                left1.thread_elements()[0]=half(xv1.x);
     \\                left1.thread_elements()[1]=half(xv1.y);
     \\            }
@@ -590,7 +590,7 @@ pub const specs: []const custom.KernelSpec = &.{
         .source = group_source,
         .inputs = &.{input("ids", .uint32)},
         .outputs = &.{output("groups", .uint32)},
-        .params = &.{.{ .name = "COUNT", .kind = .fc_int }},
+        .params = &.{.{ .name = "COUNT", .kind = .ignored }},
     },
     .{
         .name = "m5_mxfp4_ragged_decode_grouped",
@@ -606,7 +606,6 @@ fn groupSmall(ids: Arr, count: c_int) !Arr {
     std.debug.assert(count > 0 and count <= 512);
     const threads = @divTrunc(count + 31, 32) * 32;
     var cfg: api.KernelConfig = .{ .grid = .{ threads, 1, 1 }, .group = .{ threads, 1, 1 } };
-    try cfg.addTemplate("COUNT", .{ .int = count });
     try cfg.addOutput(&.{ count, 6 }, .uint32);
     return api.launch1(try kernel(specs[6]), &.{ids}, &cfg);
 }

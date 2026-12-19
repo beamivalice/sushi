@@ -334,11 +334,16 @@ pub const linear_rows_f32_source = "using OutT = float;\n" ++ bf16_rows_body;
 pub const mxfp8_rows_source = "using OutT = bfloat16_t;\n" ++ rows_prologue ++
     \\    const uint2 q = *(const device uint2*)(w + row * size_t(K) + c);
     \\    const uchar e = scales[row * size_t(K / 32) + size_t(c / 32)];
-    \\    const float sc = as_type<float>(e ? uint(e) << 23 : 0x00400000u) * 256.0f;
+    \\    const float sc = (e == 255u) ? NAN : as_type<float>(e ? uint(e) << 23 : 0x00400000u);
     \\    const ushort4 lo = ushort4(q.x, q.x >> 8, q.x >> 16, q.x >> 24) & ushort4(0xff);
     \\    const ushort4 hi = ushort4(q.y, q.y >> 8, q.y >> 16, q.y >> 24) & ushort4(0xff);
-    \\    const float4 wa = float4(as_type<half4>(((lo & ushort4(0x7f)) << 7) | ((lo & ushort4(0x80)) << 8))) * sc;
-    \\    const float4 wb = float4(as_type<half4>(((hi & ushort4(0x7f)) << 7) | ((hi & ushort4(0x80)) << 8))) * sc;
+    \\    const float max_bf16 = as_type<float>(0x7f7f0000u);
+    \\    const float4 ua = select(float4(as_type<half4>(((lo & ushort4(0x7f)) << 7) | ((lo & ushort4(0x80)) << 8))) * 256.0f, float4(NAN), (lo & ushort4(0x7f)) == ushort4(0x7f));
+    \\    const float4 ub = select(float4(as_type<half4>(((hi & ushort4(0x7f)) << 7) | ((hi & ushort4(0x80)) << 8))) * 256.0f, float4(NAN), (hi & ushort4(0x7f)) == ushort4(0x7f));
+    \\    const float4 pa = ua * sc;
+    \\    const float4 pb = ub * sc;
+    \\    const float4 wa = select(clamp(pa, float4(-max_bf16), float4(max_bf16)), pa, isnan(pa));
+    \\    const float4 wb = select(clamp(pb, float4(-max_bf16), float4(max_bf16)), pb, isnan(pb));
 ++ "\n" ++ rows_epilogue;
 
 fn rowsKernelFits(x: A, w: A, w_dtype: api.Dtype) bool {
