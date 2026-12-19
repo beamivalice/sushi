@@ -111,10 +111,16 @@ pub const PackMap = struct {
         return out;
     }
 
+    const read_chunk_bytes: usize = 256 << 20;
+
     fn read(self: *const PackMap, io: std.Io, t: PackTensor, dst: []u8) !void {
+        return readChunked(self, io, t, dst, read_chunk_bytes);
+    }
+
+    fn readChunked(self: *const PackMap, io: std.Io, t: PackTensor, dst: []u8, chunk: usize) !void {
         var f = try self.dir.openFile(io, self.files[t.file], .{});
         defer f.close(io);
-        if (try f.readPositionalAll(io, dst, t.at) != dst.len) return error.TruncatedSafetensors;
+        pack.readAllChunked(f, io, dst, t.at, chunk) catch |err| return if (err == error.FileTooShort) error.TruncatedSafetensors else err;
     }
 
     fn sortedNames(self: *const PackMap, allocator: std.mem.Allocator) ![][]const u8 {
@@ -849,4 +855,26 @@ test "layer_stage: the BF16 stage's routed experts are the source's, in the pack
         try src.readRange(dn, from * half, want);
         try t.expectEqualSlices(u8, want, got.bytes[x * half ..][0..half]);
     }
+}
+
+test "layer_stage: PackMap.readChunked stitches multi-chunk reads and rejects truncation" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var payload: [37]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i * 13 + 7);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.safetensors", .data = &payload });
+    var files = [_][]u8{@constCast("a.safetensors")};
+    const pm: PackMap = .{
+        .allocator = t.allocator,
+        .dir = tmp.dir,
+        .files = &files,
+        .map = std.StringHashMap(PackTensor).init(t.allocator),
+    };
+    var got: [25]u8 = undefined;
+    try pm.readChunked(io, .{ .file = 0, .at = 5, .len = got.len, .dtype = &.{}, .shape = &.{} }, &got, 7);
+    try t.expectEqualSlices(u8, payload[5..30], &got);
+    var too_long: [40]u8 = undefined;
+    try expectError(error.TruncatedSafetensors, pm.readChunked(io, .{ .file = 0, .at = 5, .len = too_long.len, .dtype = &.{}, .shape = &.{} }, &too_long, 7));
 }

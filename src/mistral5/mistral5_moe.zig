@@ -156,7 +156,7 @@ const qmv_header = lossless.fp4_header ++ "\n" ++
     \\    return dot(m5q_fp4(w),a)+dot(m5q_fp4(w>>16),b);
     \\}
     \\inline float m5q_scale(uchar e){
-    \\    return as_type<float>(e?uint(e)<<23:0x00400000u);
+    \\    return (e==255u)?NAN:as_type<float>(e?uint(e)<<23:0x00400000u);
     \\}
     \\template<uint SB,uint R>
     \\inline void m5q_rows(const device float* x,const device uchar* w,const device uchar* scales,device float* out,
@@ -432,6 +432,10 @@ pub fn expertPairs(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, topk:
     return expertPairsEx(x, w1, s1, w2, s2, ids, n_exp, topk, clamp_scale, allow_mma);
 }
 
+pub fn usesMma(allow_mma: bool, t: c_int, latent_dim: c_int, hidden_dim: c_int) bool {
+    return allow_mma and t > 0 and @rem(latent_dim, 64) == 0 and @rem(hidden_dim, 64) == 0;
+}
+
 /// Like `expertPairs`, with explicit `allow_mma` so streamed single-pair waves (`topk == 1`) gate `expert_mma`
 /// on the caller's token count rather than wave pair count.
 pub fn expertPairsEx(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32, allow_mma: bool) !A {
@@ -461,7 +465,7 @@ pub fn expertPairsEx(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, top
     const routes = try api.launch2(try mlp.kernel(mxfp4_nax.specs[1]), &.{ids}, &sort_cfg);
     defer for (routes) |a| api.free(a);
     // Below the tiles the up projection's short rows run fastest one pair a threadgroup, unsorted.
-    const tiled = allow_mma and t >= mma_min_rows and @rem(latent_dim, 64) == 0 and @rem(hidden_dim, 64) == 0;
+    const tiled = usesMma(allow_mma, t, latent_dim, hidden_dim);
     const hidden = if (tiled)
         try qmv(.mma, x, w1, s1, &routes, pairs, topk, clamp_scale, true)
     else
@@ -1066,4 +1070,14 @@ pub fn testFlashNonNaxMoeShapes() !void {
 
 test "mistral5 Flash non-NAX qmvFits and gateConfig accept 5632/1536/7168/512" {
     try testFlashNonNaxMoeShapes();
+}
+
+test "mistral5 MoE usesMma honors allow_mma for small streamed waves and m5q_scale guards E8M0 NaN" {
+    try std.testing.expect(usesMma(true, 2, 1536, 7168));
+    try std.testing.expect(usesMma(true, mma_min_rows, 768, 4096));
+    try std.testing.expect(!usesMma(false, 2, 1536, 7168));
+    try std.testing.expect(!usesMma(true, 0, 1536, 7168));
+    try std.testing.expect(!usesMma(true, 2, 1500, 7168));
+    try std.testing.expect(!usesMma(true, 2, 1536, 7100));
+    try std.testing.expect(std.mem.indexOf(u8, qmv_header, "(e==255u)?NAN:") != null);
 }

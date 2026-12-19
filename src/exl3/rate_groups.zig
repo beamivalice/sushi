@@ -2763,7 +2763,16 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
             }
         }
         if (rb.inter_lo != null) return switch (x) {
-            .f16 => |a| kernels.residentGemmSorted(s, a, null, trellis, w.local, win, tab, order, tiles, into),
+            .f16 => |a| if (kernels.gemmNaxOn())
+                kernels.residentGemmSorted(s, a, null, trellis, w.local, win, tab, order, tiles, into)
+            else blk: {
+                const sub = try linear.sliceTrellisView(s, trellis, tiles, order);
+                defer _ = mlx.mlx_array_free(sub);
+                break :blk if (into) |t|
+                    kernels.innerGemmSortedTableOrderedInto(s, a, sub, w.local, win, true, tab, order, t)
+                else
+                    kernels.innerGemmSortedTableOrdered(s, a, sub, w.local, win, true, tab, order);
+            },
             .i8 => |p| kernels.residentGemmSorted(s, p.q, p.scales, trellis, w.local, win, tab, order, tiles, into),
         };
     }
@@ -3192,8 +3201,13 @@ fn sharedGemm(s: mlx.mlx_stream, prepared: PrepAct, p: root.Proj, dec: exl3.Deco
             .i8 => unreachable,
             .f16 => |a| if (linear.force_arm == null and trunk_gemm.decodedServes(true, rows, tiles.it * 16, tiles.ot * 16))
                 trunk_gemm.innerDenseColumns(s, a, p.trellis, tiles.ot_lo, tiles.ot)
-            else
-                kernels.residentGemmSorted(s, a, null, p.trellis, zeros, win, tab, .pack, tiles, null),
+            else if (kernels.gemmNaxOn())
+                kernels.residentGemmSorted(s, a, null, p.trellis, zeros, win, tab, .pack, tiles, null)
+            else blk: {
+                const sub = try linear.sliceTrellisView(s, p.trellis, tiles, .pack);
+                defer _ = mlx.mlx_array_free(sub);
+                break :blk kernels.innerGemmSortedTable(s, a, sub, zeros, win, true, tab);
+            },
         };
     }
     return switch (prepared) {
@@ -3393,6 +3407,7 @@ pub fn prefillReduce(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inve
 pub fn prefillReduceTo(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inverse: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, sdown: mlx.mlx_array, se: SharedExpert, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype) !mlx.mlx_array {
     const dt: mlx.mlx_dtype = if (out_dtype == .bfloat16) .bfloat16 else .float32;
     const fast = kernels.prefillFastOn() and rows >= 32;
+    if (!fast and (topk < 1 or topk > kernels.REDUCE_MAX_TOPK - 1)) return error.BadExl3Shape;
     const eff_hidden: c_int = if (fast) rb.hidden + 65536 else rb.hidden;
     const key: ReduceKey = .{ .hidden = eff_hidden, .rows = rows, .topk = topk, .out_dtype = dt };
     const cfg = prefill_reduce_cfgs.get(key) orelse blk: {
@@ -3554,4 +3569,20 @@ pub fn cast(s: mlx.mlx_stream, a: mlx.mlx_array, dtype: mlx.mlx_dtype) !mlx.mlx_
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, a, dtype, s));
     return out;
+}
+
+test "exl3 rate groups: prefillReduceTo rejects out-of-range topk on non-fast path" {
+    const expectError = @import("test_expect.zig").expectError;
+    const rb: Ragged = .{ .hidden = 128 };
+    const nil: mlx.mlx_array = .{ .ctx = null };
+    const downs: [DIRECT_PLANES]mlx.mlx_array = @splat(nil);
+    const se: SharedExpert = .{ .bank = .{
+        .gate = .{ .trellis = nil, .suh = nil, .svh = nil },
+        .up = .{ .trellis = nil, .suh = nil, .svh = nil },
+        .down = .{ .trellis = nil, .suh = nil, .svh = nil },
+    }, .dec = .mul1 };
+    const s = mlx.mlx_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try expectError(error.BadExl3Shape, prefillReduceTo(s, downs, nil, &rb, nil, nil, nil, se, 1, 0, .float32));
+    try expectError(error.BadExl3Shape, prefillReduceTo(s, downs, nil, &rb, nil, nil, nil, se, 1, kernels.REDUCE_MAX_TOPK, .float32));
 }

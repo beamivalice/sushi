@@ -616,6 +616,56 @@ fn splitShared(s: mlx.mlx_stream, flat: mlx.mlx_array, rows: c_int, sh: Shared, 
 
 pub var force_arm: ?Arm = null;
 
+pub const TrellisSliceBounds = struct {
+    reshape_in: ?[4]c_int = null,
+    start: [4]c_int,
+    stop: [4]c_int,
+    out_shape: [4]c_int,
+};
+
+pub fn trellisSliceBounds(ts: []const c_int, tiles: kernels.TileView, order: kernels.TileOrder) !TrellisSliceBounds {
+    if (ts.len != 4 or !tiles.fits(ts[1], ts[2])) return error.BadExl3Shape;
+    if (order == .tile_major) {
+        if (@rem(ts[2], 2) != 0 or @rem(tiles.ot_lo, 2) != 0 or @rem(tiles.ot, 2) != 0) return error.BadExl3Shape;
+        return .{
+            .reshape_in = .{ ts[0], @divExact(ts[2], 2), ts[1], ts[3] * 2 },
+            .start = .{ 0, @divExact(tiles.ot_lo, 2), tiles.it_lo, 0 },
+            .stop = .{ ts[0], @divExact(tiles.ot_lo + tiles.ot, 2), tiles.it_lo + tiles.it, ts[3] * 2 },
+            .out_shape = .{ ts[0], tiles.it, tiles.ot, ts[3] },
+        };
+    }
+    return .{
+        .start = .{ 0, tiles.it_lo, tiles.ot_lo, 0 },
+        .stop = .{ ts[0], tiles.it_lo + tiles.it, tiles.ot_lo + tiles.ot, ts[3] },
+        .out_shape = .{ ts[0], tiles.it, tiles.ot, ts[3] },
+    };
+}
+
+/// Materializes a contiguous `[E, tiles.it, tiles.ot, packed]` view of `tiles` for non-NAX GEMMs.
+pub fn sliceTrellisView(s: mlx.mlx_stream, trellis: mlx.mlx_array, tiles: kernels.TileView, order: kernels.TileOrder) !mlx.mlx_array {
+    const b = try trellisSliceBounds(mlx.getShape(trellis), tiles, order);
+    var view = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(view);
+    if (b.reshape_in) |tm_shape| {
+        var tm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tm);
+        try mlx.check(mlx.mlx_reshape(&tm, trellis, &tm_shape, 4, s));
+        try mlx.check(mlx.mlx_slice(&view, tm, &b.start, 4, &b.stop, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var contig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(contig);
+        try mlx.check(mlx.mlx_contiguous(&contig, view, false, s));
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, contig, &b.out_shape, 4, s));
+        return out;
+    }
+    try mlx.check(mlx.mlx_slice(&view, trellis, &b.start, 4, &b.stop, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_contiguous(&out, view, false, s));
+    return out;
+}
+
 /// `x` [groups * rows, in], bank g's rows contiguous.
 fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, groups: usize, rows: usize, opts: Opts) !mlx.mlx_array {
     const scope = host_side.enter(s);
@@ -672,7 +722,11 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
         if (p.columns) |tiles| {
             if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights))
                 break :blk try trunk_gemm.innerDenseColumns(s, prepared, p.trellis, tiles.ot_lo, tiles.ot);
-            break :blk try kernels.residentGemmSorted(s, prepared, null, p.trellis, slots, kernels.gemmWindowRows(), inputs.tab, .pack, tiles, null);
+            if (kernels.gemmNaxOn())
+                break :blk try kernels.residentGemmSorted(s, prepared, null, p.trellis, slots, kernels.gemmWindowRows(), inputs.tab, .pack, tiles, null);
+            const sub = try sliceTrellisView(s, p.trellis, tiles, .pack);
+            defer _ = mlx.mlx_array_free(sub);
+            break :blk try kernels.innerGemmSortedTable(s, prepared, sub, slots, kernels.gemmWindowRows(), true, inputs.tab);
         }
         if ((force_arm orelse .gemm) == .gemm) {
             if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights)) {
@@ -3185,4 +3239,39 @@ test "exl3 linearGeo: pinned counted path hits for decode rows 1..3 and matches 
             }
         }
     }
+}
+
+test "exl3 linear: trellisSliceBounds covers pack and tile_major views" {
+    const t = std.testing;
+    // Column slice in pack order (gate/up): [E=2, IT=32, OT_stride=24, packed=8], view ot_lo=8, ot=16.
+    const p_col = try trellisSliceBounds(&.{ 2, 32, 24, 8 }, .{ .ot_lo = 8, .it = 32, .ot = 16 }, .pack);
+    try t.expectEqual(@as(?[4]c_int, null), p_col.reshape_in);
+    try t.expectEqualSlices(c_int, &.{ 0, 0, 8, 0 }, &p_col.start);
+    try t.expectEqualSlices(c_int, &.{ 2, 32, 24, 8 }, &p_col.stop);
+    try t.expectEqualSlices(c_int, &.{ 2, 32, 16, 8 }, &p_col.out_shape);
+
+    // Input slice in pack order (down): [E=2, IT_stride=24, OT=32, packed=8], view it_lo=8, it=16.
+    const p_in = try trellisSliceBounds(&.{ 2, 24, 32, 8 }, .{ .it_lo = 8, .it = 16, .ot = 32 }, .pack);
+    try t.expectEqualSlices(c_int, &.{ 0, 8, 0, 0 }, &p_in.start);
+    try t.expectEqualSlices(c_int, &.{ 2, 24, 32, 8 }, &p_in.stop);
+    try t.expectEqualSlices(c_int, &.{ 2, 16, 32, 8 }, &p_in.out_shape);
+
+    // Column slice in tile_major order: [E=2, OT_stride/2=12, IT=32, 2*packed=16].
+    const tm_col = try trellisSliceBounds(&.{ 2, 32, 24, 8 }, .{ .ot_lo = 8, .it = 32, .ot = 16 }, .tile_major);
+    try t.expectEqualSlices(c_int, &.{ 2, 12, 32, 16 }, &tm_col.reshape_in.?);
+    try t.expectEqualSlices(c_int, &.{ 0, 4, 0, 0 }, &tm_col.start);
+    try t.expectEqualSlices(c_int, &.{ 2, 12, 32, 16 }, &tm_col.stop);
+    try t.expectEqualSlices(c_int, &.{ 2, 32, 16, 8 }, &tm_col.out_shape);
+
+    // Input slice in tile_major order: [E=2, OT/2=16, IT_stride=24, 2*packed=16].
+    const tm_in = try trellisSliceBounds(&.{ 2, 24, 32, 8 }, .{ .it_lo = 8, .it = 16, .ot = 32 }, .tile_major);
+    try t.expectEqualSlices(c_int, &.{ 2, 16, 24, 16 }, &tm_in.reshape_in.?);
+    try t.expectEqualSlices(c_int, &.{ 0, 0, 8, 0 }, &tm_in.start);
+    try t.expectEqualSlices(c_int, &.{ 2, 16, 24, 16 }, &tm_in.stop);
+    try t.expectEqualSlices(c_int, &.{ 2, 16, 32, 8 }, &tm_in.out_shape);
+
+    // Out-of-bounds view rejected.
+    try expectError(error.BadExl3Shape, trellisSliceBounds(&.{ 2, 32, 24, 8 }, .{ .ot_lo = 16, .it = 32, .ot = 16 }, .pack));
+    // Odd outer tile count rejected in tile_major.
+    try expectError(error.BadExl3Shape, trellisSliceBounds(&.{ 2, 32, 25, 8 }, .{ .ot_lo = 0, .it = 32, .ot = 16 }, .tile_major));
 }

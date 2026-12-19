@@ -513,9 +513,9 @@ fn stageSpec(comptime hidden: bool, comptime path: Path) custom.KernelSpec {
     const store = switch (path) {
         .decode => "*(device float4*)(y+i)=v;",
         .matrix => if (hidden)
-            "simdgroup_barrier(mem_flags::mem_device); *(device half4*)((device half*)(y+i/128*128)+4*lane)=half4(v);"
+            "simdgroup_barrier(mem_flags::mem_device); *(device half4*)((device half*)(y+i/128*128)+4*lane)=half4(clamp(v,float4(-65504.0f),float4(65504.0f)));"
         else
-            "*(device half4*)(y+i)=half4(v);",
+            "*(device half4*)(y+i)=half4(clamp(v,float4(-65504.0f),float4(65504.0f)));",
         .int8 => quant ++ (if (hidden)
             \\simdgroup_barrier(mem_flags::mem_device);
             \\device float *block=y+i/128*128;
@@ -1013,4 +1013,11 @@ pub fn testFlashNonNaxPair1() !void {
 
 test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_books" {
     try testFlashNonNaxPair1();
+}
+
+test "M5 PAIR1 matrix stageSpec clamps activations to f16 finite range before half4" {
+    inline for (.{ false, true }) |hidden| {
+        const spec = stageSpec(hidden, .matrix);
+        try std.testing.expect(std.mem.indexOf(u8, spec.source, "half4(clamp(v,float4(-65504.0f),float4(65504.0f)))") != null);
+    }
 }
