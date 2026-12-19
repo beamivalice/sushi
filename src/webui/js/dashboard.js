@@ -2250,7 +2250,10 @@ function syncModels() {
   propsAt = lastServerAt = 0;
   prevBw = null;
   prevExperts = null;
-  if (lastData?.bw) lastData = { ...lastData, bw: { ...lastData.bw, lastEffGbps: null, effGbps: null, live: false, source: 'none', pctPeak: null } };
+  if (lastData?.bw) {
+   lastData = { ...lastData, bw: { ...lastData.bw, lastEffGbps: null, effGbps: null, live: false, source: 'none', pctPeak: null, ssdGbps: null, ssdStreaming: false } };
+   if (dashActive) render(lastData);
+  }
   const readySet = new Set(readyIds);
   for (const id of modelProps.keys()) if (!readySet.has(id)) modelProps.delete(id);
  }

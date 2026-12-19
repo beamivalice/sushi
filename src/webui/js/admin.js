@@ -1958,18 +1958,25 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     let removed = false;
     const targetBtn = btnOverride || F.sets.get(key)?.remove;
     if (!targetBtn) return;
-    await withBusy(targetBtn, "Removing…", async () => {
-      try {
-        await postJson("/v1/settings", { model: F.id, set: { [key]: null } });
-        removed = true;
-        noteSaved(F, { [key]: null });
-        delete per(F.id).errors[key];
-        delete per(F.id).badInput[key];
-        delete per(F.id).refused[key];
-        F.sets.get(key)?.control?.node?.removeAttribute?.("aria-invalid");
-        toast(`Removed the saved ${KEY[key][0].toLowerCase()}.`);
-      } catch (e) { failToast("Remove", e); }
-    });
+    F.saving = true;
+    try {
+      await withBusy(targetBtn, "Removing…", async () => {
+        if (info(F.id) && A.form === F) patchDetail(info(F.id));
+        try {
+          await postJson("/v1/settings", { model: F.id, set: { [key]: null } });
+          removed = true;
+          noteSaved(F, { [key]: null });
+          delete per(F.id).errors[key];
+          delete per(F.id).badInput[key];
+          delete per(F.id).refused[key];
+          F.sets.get(key)?.control?.node?.removeAttribute?.("aria-invalid");
+          toast(`Removed the saved ${KEY[key][0].toLowerCase()}.`);
+        } catch (e) { failToast("Remove", e); }
+      });
+    } finally {
+      F.saving = false;
+      if (info(F.id) && A.form === F) patchDetail(info(F.id));
+    }
     await invalidate({ models: true, settings: true, failures: removed && F.id });
   }
   async function saveModel(F, { reloadAfter = false } = {}) {
@@ -2533,7 +2540,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const rowByWord = new Map();
     for (const r of fam.rows) rowByWord.set(r.word, r);
     const serrHead = E.serr ? E.serr.split(":")[0] : "";
-    let invalid = false;
+    let invalid = false, serrMatchedRow = false;
     for (const tr of q("effortRows").children) {
       const word = tr.dataset.word;
       const row = rowByWord.get(word);
@@ -2541,7 +2548,9 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       if (!row || !draft) continue;
       const refs = tr._refs;
       const prob = effortRowProblem(fam, word, draft, def, row);
-      const msg = prob || (serrHead && new RegExp(`\\b${word}\\b`).test(serrHead) ? E.serr : "");
+      const matched = !!serrHead && new RegExp(`\\b${word}\\b`).test(serrHead);
+      const msg = prob || (matched ? E.serr : "");
+      if (matched && !prob) serrMatchedRow = true;
       if (prob) invalid = true;
       setText(refs ? refs.bad : tr.querySelector("[data-bad]"), msg);
       const inputs = refs ? refs.inputs : tr.querySelectorAll("input[type=text], select");
@@ -2574,7 +2583,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     setHidden(q("effortReset"), !hasFile);
     q("effortReset").disabled = busy;
     if (q("effortReset").getAttribute("aria-busy") !== "true") setText(q("effortReset"), `Reset ${EFFORT_FAMILY_LABEL[fam.family]} to defaults`);
-    setText(q("effortErr"), E.serr && !/^(off|low|medium|high|xhigh|max|default)\b/.test(E.serr) ? E.serr : "");
+    setText(q("effortErr"), E.serr && !serrMatchedRow ? E.serr : "");
     setHidden(q("effortErr"), !q("effortErr").textContent);
     badges(q("effortBadges"), { locked: false, file: hasFile ? true : null }, ef.applies);
   }
