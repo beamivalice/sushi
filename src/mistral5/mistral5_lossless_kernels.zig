@@ -649,11 +649,10 @@ const Plan = struct {
         return .{ b.expert_h, if (up) b.w1_data else b.w2_data, if (up) b.w1_offs16 else b.w2_offs16, if (up) b.ws1_offs else b.ws2_offs, s.raw, s.codes, s.scale_mode, s.lut, s.row_base, s.row_off, s.esc_off, s.esc_idx, s.esc_val };
     }
 
-    fn config(p: Plan, up: bool, nax: bool) !api.KernelConfig {
+    fn gridConfig(p: Plan, up: bool, nax: bool, y: c_int) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
         const threads: c_int = if (p.routes != null) 256 else 64;
         const tile: c_int = if (p.routes != null) 64 else 8;
-        const y = if (p.routes) |r| api.getShape(r[1])[0] else p.rows;
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
         try cfg.addTemplate("FUSE_ACT", .{ .boolean = up });
@@ -666,6 +665,11 @@ const Plan = struct {
             try cfg.addOutput(if (up) &.{1} else &.{ p.rows, n }, .float32);
         } else try cfg.addOutput(&.{ p.rows, n }, .float32);
         return cfg;
+    }
+
+    fn config(p: Plan, up: bool, nax: bool) !api.KernelConfig {
+        const y = if (p.routes) |r| api.getShape(r[1])[0] else p.rows;
+        return p.gridConfig(up, nax, y);
     }
 
     fn project(p: Plan, x: Arr, up: bool) !Arr {
@@ -1065,6 +1069,31 @@ test "mistral5 ragged decode tiles eight rows for both projections" {
         try std.testing.expectEqual([3]c_int{ 64, 1, 1 }, cfg.group);
         try std.testing.expectEqual([3]c_int{ if (up) 512 * 64 else 96 * 64, 10, 1 }, cfg.grid);
     }
+}
+
+pub fn testFlashNonNaxRaggedTiles() !void {
+    var p = Plan{ .bank = undefined, .ids = undefined, .l = 1536, .topk = 10, .rows = 10, .limit = 16 };
+    p.bank.max_h = 7168;
+    for ([_]bool{ true, false }) |up| {
+        const cfg = try p.config(up, false);
+        try std.testing.expectEqual([3]c_int{ 64, 1, 1 }, cfg.group);
+        try std.testing.expectEqual([3]c_int{ if (up) 896 * 64 else 192 * 64, 10, 1 }, cfg.grid);
+    }
+    // Exercise production sorted gridConfig() for both up and down projections (64 cols x 256 threads).
+    var sorted = p;
+    sorted.routes = .{ undefined, undefined };
+    const windows_y: c_int = 7;
+    for ([_]bool{ true, false }) |up| {
+        const cfg = try sorted.gridConfig(up, false, windows_y);
+        try std.testing.expectEqual([3]c_int{ 256, 1, 1 }, cfg.group);
+        try std.testing.expectEqual([3]c_int{ if (up) 112 * 256 else 24 * 256, windows_y, 1 }, cfg.grid);
+    }
+    try std.testing.expect(p.l <= 2048 and @rem(p.l, 32) == 0);
+    try std.testing.expect(p.bank.max_h <= 7168 and @rem(p.bank.max_h, 32) == 0);
+}
+
+test "mistral5 Flash ragged decode and non-NAX smat tile exact widths" {
+    try testFlashNonNaxRaggedTiles();
 }
 
 test "mistral5 ragged decode maps two rows and one uint4 per lane through K and row tails" {

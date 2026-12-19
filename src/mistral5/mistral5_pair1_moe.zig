@@ -987,3 +987,30 @@ test "M5 PAIR1 ragged group prefix selects the same expert as separate matrices"
     try std.testing.expect(std.mem.max(f32, &expected) > 0);
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.asBytes(&expected)), std.mem.bytesAsSlice(u32, std.mem.asBytes(&got)));
 }
+
+pub fn testFlashNonNaxPair1() !void {
+    try testPairWindows();
+    try testPairDecode();
+    const flash_rates = [_]u32{ 34, 38, 42, 46, 52 };
+    for (flash_rates) |n| {
+        try std.testing.expect(isSupportedRate(n));
+        const w = n / 2;
+        try std.testing.expect(w >= 12 and w - 12 < rates.len);
+        try std.testing.expectEqual(n, rates[w - 12]);
+        var layout = Layout{ .width = 1536 };
+        try layout.append(512, 7168, n, 44);
+        const tag = layout.entries[511].prefix(511);
+        try std.testing.expectEqual(511, tag[0] & 511);
+        try std.testing.expectEqual(7168, ((tag[0] >> 9) & 63) * 128);
+        try std.testing.expectEqual(n, ((tag[1] & 31) + 1) * 2);
+        try std.testing.expectEqual(@as(u32, 44), ((tag[2] & 31) + 1) * 2);
+    }
+    // Non-NAX dispatch uses dynamic W (no byRate fallback) for both 16-col decode and matrix paths.
+    try std.testing.expectEqual(Path.decode, selectPath(1, false));
+    try std.testing.expectEqual(Path.decode, selectPath(24, false));
+    try std.testing.expectEqual(Path.matrix, selectPath(25, false));
+}
+
+test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_books" {
+    try testFlashNonNaxPair1();
+}

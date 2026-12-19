@@ -976,6 +976,13 @@ test "M5 PAIR1 lane funnels match the canonical tile across all supported rates"
     try @import("mistral5_pair1_moe.zig").testPairDecode();
 }
 
+test "mistral5 Flash non-NAX parity checks execute under test-host" {
+    try @import("mistral5_pair1_moe.zig").testFlashNonNaxPair1();
+    try @import("mistral5_lossless_kernels.zig").testFlashNonNaxRaggedTiles();
+    try @import("mistral5_moe.zig").testFlashNonNaxMoeShapes();
+    try @import("mistral5_model.zig").testFlashFast8HeadWarmWidth();
+}
+
 test "mistral5 calibration separates Flash trunk and MTP Fisher rows" {
     try @import("mistral5_calib_capture.zig").testFlashCapture();
 }
