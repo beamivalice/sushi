@@ -1010,6 +1010,14 @@ async function expertCard(browser) {
     await context.close();
   }
   {
+    // Stale cumulative routes after unloading a streaming model must NOT keep streaming active or display stuck SSD streaming.
+    const stale = { engines: 0, cache_bytes: 0, forwards: 9, forward_ns: 4e9, routes: 1000, hits: 800, fill_bytes: GiB, fill_ns: 1e9, ssd_read_bytes: 4 * GiB };
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { expert_stream: stale } });
+    await page.waitForFunction(() => /Resident \(100% RAM\)/.test(document.getElementById('dashExperts').textContent));
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced' });
     await page.waitForFunction(() => /Not reported/.test(document.getElementById('dashExperts').textContent));
     assert.deepEqual(errors, []);

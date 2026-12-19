@@ -38,11 +38,16 @@ function effortRowValue(row, d) {
 }
 // What is wrong with a row's draft, or null. `fam` is the family's GET entry.
 function effortRowProblem(fam, word, d, defaultWord, rowObj = null) {
+  const row = rowObj || fam.rows.find((r) => r.word === word);
   if (word !== "off" && d.sends !== "") {
     if (fam.sends.kind === "scale") {
       const n = Number(d.sends);
       if (!/^\d+$/.test(d.sends.trim()) || n < fam.sends.min || n > fam.sends.max) return `Sends: enter a whole number from ${fam.sends.min} to ${fam.sends.max}.`;
     } else if (!fam.sends.choices.includes(d.sends)) return `Sends: ${EFFORT_FAMILY_LABEL[fam.family]} takes ${fam.sends.choices.join(", ")}.`;
+  } else if (word !== "off" && d.offered && row && row.builtin.sends == null && !row.builtin.fold_to) {
+    return fam.sends.kind === "scale"
+      ? `Sends: enter a whole number from ${fam.sends.min} to ${fam.sends.max}.`
+      : `Sends: choose a value (${fam.sends.choices.join(", ")}).`;
   }
   if (word !== "off" && d.cap !== "" && d.cap !== "none") {
     const t = d.cap.trim(), n = Number(t);
@@ -50,7 +55,7 @@ function effortRowProblem(fam, word, d, defaultWord, rowObj = null) {
   }
   if (word === "off" && d.offered && !fam.off_offerable) return "Offered: this template has no thinking-off switch.";
   // Under --think the word it serves must stay offered too, or the flag would stop binding.
-  if ((word === defaultWord || (fam.default.locked && word === fam.default.value)) && (!d.offered || effortIsFold(rowObj || fam.rows.find((r) => r.word === word), d))) return "The default word must be offered as itself.";
+  if ((word === defaultWord || (fam.default.locked && word === fam.default.value)) && (!d.offered || effortIsFold(row, d))) return "The default word must be offered as itself.";
   return null;
 }
 // The preview of one row: what a request naming `word` gets. `drafts` maps every word to its draft.
@@ -66,6 +71,7 @@ function effortPreview(fam, word, drafts) {
   }
   if (served === "off") return { head: "off: thinking is off; the template closes the thought before the reply.", text: "" };
   const v = effortRowValue(rows[served], drafts[served]);
+  if (v.sends == null) return { head: `${lead}${served} needs a Sends value before it can be offered.`, text: "" };
   const capText = v.cap != null ? `cap ${v.cap}, then the thought is closed` : "no cap";
   return { head: `${lead}${served} sends ${fam.sends.kind === "scale" ? v.sends : `"${v.sends}"`}; ${capText}.`, text: effortTemplateText(fam.family, v.sends) };
 }
@@ -1011,7 +1017,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     if (!m) {
       destroyForm(A.form);
       A.form = null;
-      const gone = A.leaving || rows.some((x) => x.id === hashId()) ? "" : hashId();
+      const curHash = hashId();
+      const gone = A.leaving || A.deleting.has(curHash) || rows.some((x) => x.id === curHash) ? "" : curHash;
       fill(q("modelsDetail"), `gone:${gone}`, () => gone ? [h("div", { class: "empty" }, h("span", { text: `Model ${gone} was not found.` }), " ", h("button", { class: "btn sm", type: "button", text: "Back to Models", onclick: backToList }))] : []);
       return;
     }
@@ -1181,6 +1188,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file, key); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
     setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
     setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
+    S.remove.disabled = A.deleting.has(m.id) || Boolean(F.saving) || S.remove.getAttribute("aria-busy") === "true";
     const text = S.control.get(), saved = adminFileText(s.file, key), parsed = adminControlValue(S.spec, text, P.badInput[key]);
     const changed = !locked && !why && !fixed && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
     const hasErr = !!((P.errors[key] || P.refused[key]) && !why);
@@ -1278,9 +1286,10 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
 
     F.preview = h("div", { class: "ui-banner", "data-ui": "banner", "data-banner": "load-preview", "data-tone": "info", "data-visible": "false", role: "status", hidden: true }, F.previewText = h("span"));
     F.alert = h("div", { class: "alert err ui-banner", "data-ui": "banner", "data-tone": "err", "data-visible": "false", role: "alert", hidden: true });
+    F.calloutReloadBtn = h("button", { class: "btn sm primary", type: "button", text: "Reload now", onclick: () => actOn(F.id, "reload") });
     F.callout = h("div", { class: "callout ui-banner", "data-ui": "banner", "data-banner": "reload", "data-tone": "warn", "data-visible": "false", role: "status", hidden: true },
       h("span", { text: "Your saved settings are not in use yet. Reload the model to apply them." }),
-      h("button", { class: "btn sm primary", type: "button", text: "Reload now", onclick: () => actOn(F.id, "reload") }));
+      F.calloutReloadBtn);
     F.update = h("div", { class: "callout ui-banner", "data-ui": "banner", "data-banner": "update", "data-tone": "accent", "data-visible": "false", role: "status", hidden: true },
       F.updateText = h("span"),
       h("button", { class: "btn sm primary", type: "button", text: "View update", onclick: () => { D.pick = F.pick; D.filter = "all"; dlFilterSeg?.setValue("all", { silent: true }); q("modelsTabAvailable").click(); } }));
@@ -1510,13 +1519,14 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   function patchLoopPanel(F, m) {
     if (!F.loopStatus || !loopVisible(m)) return;
     const l = loopMeta(m);
+    const deleting = A.deleting.has(m.id);
     const activeDl = loopDlActive(l), failedDl = l.download_state === "failed";
     const blocked = !!l.download_blocked_reason, blockedText = blocked ? loopBlockedHint(l.download_blocked_reason) : "";
     const sizeText = l.download_bytes > 0 ? adminBytes(l.download_bytes) : "";
     const mode = !l.baked_available && !l.active ? "missing" : l.baked_available && l.update_available ? "update" : l.baked_available ? "installed" : "explicit";
     const cls = `loop-dl${mode === "update" ? " loop-dl-update" : mode === "installed" || mode === "explicit" ? " loop-dl-ok" : ""}`;
     if (F.loopStatus.className !== cls) F.loopStatus.className = cls;
-    const sig = JSON.stringify([mode, l.download_repo ?? null, l.download_bytes ?? 0, l.download_blocked_reason ?? null, l.download_state ?? "idle", l.download_error ?? null, l.installed_version ?? null, l.latest_version ?? null, m.state === "ready" && !!l.active]);
+    const sig = JSON.stringify([mode, l.download_repo ?? null, l.download_bytes ?? 0, l.download_blocked_reason ?? null, l.download_state ?? "idle", l.download_error ?? null, l.installed_version ?? null, l.latest_version ?? null, m.state === "ready" && !!l.active, deleting]);
     fill(F.loopStatus, sig, () => {
       const prog = activeDl ? h("div", { class: "loop-dl-prog" },
         h("div", { class: "meter", role: "progressbar", "aria-label": `${m.id} loop adapter download`, "aria-valuemin": "0", "aria-valuemax": "100" }, h("span")),
@@ -1529,8 +1539,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
         }
         const meta = [l.download_repo, sizeText, l.latest_version].filter(Boolean).join(" · ");
         const btnText = l.download_state === "verifying" ? "Verifying…" : l.download_state === "downloading" ? "Downloading…" : failedDl ? "Retry download" : sizeText ? `Download loop adapter (${sizeText})` : "Download loop adapter";
-        const btn = h("button", { class: "btn sm primary", type: "button", text: btnText, disabled: activeDl || blocked, title: blocked ? blockedText : null });
-        btn.addEventListener("click", () => startLoopDownload(m.id, false, btn));
+        const btn = h("button", { class: "btn sm primary", type: "button", text: btnText, disabled: activeDl || blocked || deleting, title: blocked ? blockedText : null });
+        btn.addEventListener("click", () => { if (!A.deleting.has(m.id)) startLoopDownload(m.id, false, btn); });
         return [
           h("div", { class: "loop-dl-row" },
             h("div", { class: "loop-dl-body" },
@@ -1545,8 +1555,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
         const verSpan = l.installed_version && l.latest_version ? `${l.installed_version} → ${l.latest_version}` : l.latest_version || "";
         const reloadHint = m.state === "ready" && l.active ? " Reload the model after updating to use the new adapter." : "";
         const btnText = l.download_state === "verifying" ? "Verifying…" : l.download_state === "downloading" ? "Updating…" : failedDl ? "Retry update" : "Update loop adapter";
-        const btn = h("button", { class: "btn sm primary", type: "button", text: btnText, disabled: activeDl || blocked, title: blocked ? blockedText : null });
-        btn.addEventListener("click", () => startLoopDownload(m.id, true, btn));
+        const btn = h("button", { class: "btn sm primary", type: "button", text: btnText, disabled: activeDl || blocked || deleting, title: blocked ? blockedText : null });
+        btn.addEventListener("click", () => { if (!A.deleting.has(m.id)) startLoopDownload(m.id, true, btn); });
         return [
           h("div", { class: "loop-dl-row" },
             h("div", { class: "loop-dl-body" },
@@ -1560,8 +1570,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       if (mode === "installed") {
         const status = `Adapter installed in /loop${l.installed_version ? ` · ${l.installed_version}` : ""}`;
         const checkBtn = l.download_repo && !activeDl ? (() => {
-          const b = h("button", { class: "btn sm ghost", type: "button", text: "Check for update" });
-          b.addEventListener("click", () => checkLoopUpdate(m.id, b));
+          const b = h("button", { class: "btn sm ghost", type: "button", text: "Check for update", disabled: deleting });
+          b.addEventListener("click", () => { if (!A.deleting.has(m.id)) checkLoopUpdate(m.id, b); });
           return b;
         })() : null;
         return [
@@ -1660,9 +1670,11 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
 
     const stale = needsReload(m);
     const deleting = A.deleting.has(m.id);
-    const confirmingDel = !deleting && !pend && m.state !== "loading" && A.deleteConfirm === m.id;
+    const savingForm = Boolean(F.saving);
+    const confirmingDel = !deleting && !savingForm && !pend && m.state !== "loading" && A.deleteConfirm === m.id;
     const hfReadOnly = Boolean(m.from_hf_cache);
-    fill(F.actions, `${m.state}|${pend ?? ""}|${stale}|${evictNote(m)}|${deleting}|${confirmingDel}|${hfReadOnly}`, () => {
+    const actionsNote = confirmingDel ? "" : evictNote(m);
+    fill(F.actions, `${m.state}|${pend ?? ""}|${stale}|${actionsNote}|${deleting}|${savingForm}|${confirmingDel}|${hfReadOnly}`, () => {
       const btn = (text, kind, cls = "", busy = false, title = "") => h("button", { class: `btn sm ${cls}`, type: "button", text, title: title || null, disabled: busy, "aria-busy": busy ? "true" : null, onclick: () => actOn(F.id, kind) });
       if (deleting) return [btn("Deleting…", "", "danger", true)];
       if (pend) return [btn(pend === "unload" ? "Unloading…" : pend === "reload" ? "Reloading…" : "Loading…", "", "primary", true)];
@@ -1681,7 +1693,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
           onkeydown: (e) => { if (e.key === "Escape") { e.stopPropagation(); cancelConfirm(); } },
         },
           h("span", { class: "inline-confirm-label", text: m.state === "ready" ? "Unload & delete?" : "Delete?" }),
-          h("button", { class: "btn sm danger-fill", type: "button", "data-action": "delete-yes", text: "Yes", onclick: () => deleteModel(F.id) }),
+          h("button", { class: "btn sm danger-fill", type: "button", "data-action": "delete-yes", text: "Yes", disabled: savingForm, onclick: () => { if (!F.saving) deleteModel(F.id); } }),
           h("button", { class: "btn sm", type: "button", "data-action": "delete-no", text: "No", onclick: cancelConfirm }));
         return [...base, confirmBox];
       }
@@ -1692,9 +1704,9 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
         "data-action": "delete-model",
         "aria-label": `Delete ${m.id}`,
         title: trashTip,
-        disabled: hfReadOnly,
+        disabled: hfReadOnly || savingForm,
         onclick: () => {
-          if (hfReadOnly) return;
+          if (hfReadOnly || F.saving) return;
           A.deleteConfirm = F.id;
           patchDetail(info(F.id));
           F.actions.querySelector('[data-action="delete-no"]')?.focus();
@@ -1720,6 +1732,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     alertIn(F.saveErr, saveErrMsg);
     setHidden(F.callout, !stale);
     UI.patchData(F.callout, "visible", String(stale));
+    if (F.calloutReloadBtn) F.calloutReloadBtn.disabled = deleting || savingForm || Boolean(pend) || m.state === "loading";
     const up = m.meta?.pack_update;
     F.pick = up?.repo;
     setHidden(F.update, !up);
@@ -1744,6 +1757,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const ssdLocked = Boolean(m.settings.ssd_budget_gb?.locked);
     setHidden(F.deprecatedSsdNote, !hasSsdBudget);
     setHidden(F.deprecatedSsdBtn, ssdLocked || m.settings.ssd_budget_gb?.file == null);
+    F.deprecatedSsdBtn.disabled = deleting || savingForm || F.deprecatedSsdBtn.getAttribute("aria-busy") === "true";
 
     // Unified Prompt Cache live SSD meter & Clear cache button inside Domain 4
     const ns = m.state === "ready" ? (A.cache?.namespaces ?? []).find((x) => x.model === m.id) ?? null : null;
@@ -1875,6 +1889,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     syncRowEditDot(m.id, n > 0);
   }
   async function actOn(id, kind) {
+    if (A.deleting.has(id)) return false;
     if (A.deleteConfirm === id) A.deleteConfirm = null;
     if ((kind === "unload" || kind === "reload") && chatAbort && $("modelSelect").value === id) {
       const verb = kind === "unload" ? "Unload" : "Reload";
@@ -1891,8 +1906,14 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     return true;
   }
   async function deleteModel(id) {
-    if (!id || A.deleting.has(id)) return false;
-    if (chatAbort && $("modelSelect")?.value === id) chatAbort.abort();
+    if (!id || A.deleting.has(id) || (A.form?.id === id && A.form.saving)) return false;
+    if (chatAbort && $("modelSelect")?.value === id) {
+      if (!(await confirmAction({ title: `Delete ${id}?`, body: "The reply being written will stop.", confirm: "Delete" }))) return false;
+      if (A.deleting.has(id) || (A.form?.id === id && A.form.saving)) return false;
+      chatAbort?.abort();
+      for (let i = 0; i < 10 && chatAbort; i += 1) await new Promise((r) => setTimeout(r, 20));
+      if (A.deleting.has(id) || (A.form?.id === id && A.form.saving)) return false;
+    }
     A.deleteConfirm = null;
     A.deleting.add(id);
     renderAll();
@@ -1933,6 +1954,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     A.rowsRev += 1;
   }
   async function removeSaved(F, key, btnOverride = null) {
+    if (A.deleting.has(F.id) || F.saving) return;
     let removed = false;
     const targetBtn = btnOverride || F.sets.get(key)?.remove;
     if (!targetBtn) return;
@@ -1951,8 +1973,10 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     await invalidate({ models: true, settings: true, failures: removed && F.id });
   }
   async function saveModel(F, { reloadAfter = false } = {}) {
-    if (F.saving) return;
-    const m = info(F.id), P = per(F.id), { set } = adminChanges(F.specs, m.settings, sendable(m), P.badInput);
+    if (F.saving || A.deleting.has(F.id)) return;
+    const m = info(F.id);
+    if (!m) return;
+    const P = per(F.id), { set } = adminChanges(F.specs, m.settings, sendable(m), P.badInput);
     if (!Object.keys(set).length) return;
     const lowered = adminContextWithinBudget(set, m.settings);
     let shown = null;
@@ -1967,17 +1991,30 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     }
     const triggerBtn = reloadAfter ? F.saveReload : F.save;
     const siblingSave = reloadAfter ? F.save : F.saveReload;
+    if (triggerBtn.disabled) return;
     let savedOk = false, doneMsg = "";
     F.saving = true;
+    if (A.deleteConfirm === F.id) A.deleteConfirm = null;
     siblingSave.disabled = true;
     F.discard.disabled = true;
     try {
       await withBusy(triggerBtn, "Saving…", async () => {
+        if (info(F.id) && A.form === F) patchDetail(info(F.id));
         try {
+          if (A.deleting.has(F.id) || !info(F.id)) return;
           const r = await postJson("/v1/settings", { model: F.id, set });
           savedOk = true;
           noteSaved(F, set);
-          doneMsg = r.applied?.model === "applied to the running tier" ? "Saved. Applied to the running tier." : r.model_loaded ? `Saved. Reload ${F.id} to use them.` : `Saved. Applies the next time ${F.id} loads.`;
+          const modelMsg = typeof r.applied?.model === "string" ? r.applied.model : "";
+          doneMsg = modelMsg === "applied to the running tier"
+            ? "Saved. Applied to the running tier."
+            : modelMsg === "applied to the running model"
+              ? "Saved. Applied to the running model."
+              : modelMsg.startsWith("saved; ") && /now/.test(modelMsg)
+                ? `Saved. ${sentence(modelMsg.slice(7))}`
+                : r.model_loaded
+                  ? `Saved. Reload ${F.id} to use them.`
+                  : `Saved. Applies the next time ${F.id} loads.`;
           if (!reloadAfter) toast(lowered ? `${doneMsg} ${lowered}` : doneMsg);
         } catch (e) {
           // A refusal that names a setting belongs on that setting's row; either way it is shown there, not as a toast.
@@ -1990,8 +2027,10 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     } finally {
       F.saving = false;
       F.discard.disabled = false;
+      if (info(F.id) && A.form === F) patchDetail(info(F.id));
     }
     await invalidate({ models: true, settings: true, cache: !shown && "prefix_cache_disk_gb" in set, failures: !shown && F.id });
+    if (A.deleting.has(F.id) || !info(F.id)) return;
     if (savedOk && reloadAfter) {
       const reloaded = await actOn(F.id, "reload");
       if (!reloaded) toast(lowered ? `${doneMsg} ${lowered}` : doneMsg);
@@ -2467,7 +2506,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       sendsCell = h("select", { id: `${id}-sends`, "aria-label": `${word} sends`, class: d.sends === "" ? "builtin" : "",
         "data-tip": fold ? `${effortUses(fam.family, word, fold)}. Pick a value to give ${word} its own.` : null,
         onchange: (e) => effortEdit(word, { sends: e.currentTarget.value, offered: e.currentTarget.value !== "" || d.offered }) },
-        h("option", { value: "", text: foldNow ? `same as ${fold}` : String(row.builtin.sends) }), ...fam.sends.choices.map((c) => h("option", { value: c, text: c })));
+        h("option", { value: "", text: foldNow ? `same as ${fold}` : row.builtin.sends == null ? "Choose…" : String(row.builtin.sends) }), ...fam.sends.choices.map((c) => h("option", { value: c, text: c })));
       sendsCell.value = d.sends;
       sendsBox = sendsCell;
     }
@@ -2512,7 +2551,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       const fold = row.builtin.fold_to;
       if (box && box.tagName === "SELECT") {
         box.classList.toggle("builtin", box.value === "");
-        setText(box.options[0], fold && (effortIsFold(row, draft) || !draft.offered) ? `same as ${fold}` : String(row.builtin.sends));
+        setText(box.options[0], fold && (effortIsFold(row, draft) || !draft.offered) ? `same as ${fold}` : row.builtin.sends == null ? "Choose…" : String(row.builtin.sends));
       }
       const capBox = refs ? refs.capBox : tr.querySelector(`#eff-${word}-cap`);
       const capHint = effortIsFold(row, draft) ? `same as ${fold}` : row.builtin.cap != null ? String(row.builtin.cap) : "none";

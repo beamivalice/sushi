@@ -244,17 +244,19 @@ function prefixWrites(w, prev, now, onDisk) {
     if (!e) return null;
     const dt = prev ? (now - prev.t) / 1000 : 0, same = prev && dt > 0 && e.routes >= prev.routes && e.ssd_read_bytes >= prev.ssd;
     return { t: now, routes: e.routes, hits: e.hits, misses: Math.max(0, e.routes - e.hits), ssd: e.ssd_read_bytes, cacheBytes: e.cache_bytes,
-      streaming: e.engines > 0 || e.routes > 0, hitRate: e.routes ? e.hits / e.routes : null,
+      streaming: e.engines > 0, hitRate: e.routes ? e.hits / e.routes : null,
       recent: same && e.routes > prev.routes ? (e.hits - prev.hits) / (e.routes - prev.routes) : null,
       readRate: same ? (e.ssd_read_bytes - prev.ssd) / dt : null, waitShare: e.forward_ns ? e.fill_ns / e.forward_ns : null };
   }
-function computeBandwidth(d, experts, prev, now) {
+function computeBandwidth(d, experts, prev, now, modelKey = '') {
  const c = d?.counters || {}, g = d?.gauges || {}, ex = d?.expert_stream || null;
  const stepBytes = c.decode_step_bytes_total || 0, stepNs = c.decode_step_ns_total || 0, steps = c.decode_steps_total || 0;
  const socPeakGbps = g.soc_peak_mem_bw_gbps > 0 ? g.soc_peak_mem_bw_gbps : 0;
  const gaugeEffGbps = g.decode_eff_bw_mbps > 0 ? g.decode_eff_bw_mbps / 1000 : 0;
  const gaugeSsdGbps = g.ssd_read_mbps > 0 ? g.ssd_read_mbps / 1000 : 0;
- const reset = Boolean(prev && (stepBytes < prev.stepBytes || stepNs < prev.stepNs));
+ const activeKey = modelKey || d?.model || '';
+ const modelChanged = Boolean(prev && activeKey !== (prev.modelKey || ''));
+ const reset = Boolean(prev && (modelChanged || stepBytes < prev.stepBytes || stepNs < prev.stepNs));
  const dBytes = !reset && prev ? stepBytes - prev.stepBytes : 0;
  const dNs = !reset && prev ? stepNs - prev.stepNs : 0;
  let effGbps = null, live = false, source = 'none';
@@ -268,9 +270,9 @@ function computeBandwidth(d, experts, prev, now) {
  const engines = ex?.engines || 0, forwards = ex?.forwards || 0;
  const sameEngine = Boolean(prev && engines > 0 && prev.engines === engines && forwards >= prev.forwards);
  const activeRead = sameEngine && (forwards > prev.forwards || (g.requests_running || 0) > 0);
- const ssdStreaming = Boolean(experts?.streaming || gaugeSsdGbps > 0);
+ const ssdStreaming = Boolean(engines > 0 || gaugeSsdGbps > 0);
  const ssdGbps = activeRead && experts?.readRate != null ? experts.readRate / 1e9 : gaugeSsdGbps > 0 ? gaugeSsdGbps : ssdStreaming ? 0 : null;
- return { t: now, stepBytes, stepNs, steps, effGbps, lastEffGbps, live, source, socPeakGbps, pctPeak, ssdGbps, ssdStreaming, engines, forwards };
+ return { t: now, stepBytes, stepNs, steps, effGbps, lastEffGbps, live, source, socPeakGbps, pctPeak, ssdGbps, ssdStreaming, engines, forwards, modelKey: activeKey };
 }
 function push(k, v) { series[k].push(v); }
 function ingestHistory(samples, fields) {
@@ -383,7 +385,7 @@ function update(d, full) {
  prevWrites = writes || prevWrites;
  const experts = expertStream(d.expert_stream, prevExperts, now);
  prevExperts = experts || prevExperts;
- const bw = computeBandwidth(d, experts, prevBw, now);
+ const bw = computeBandwidth(d, experts, prevBw, now, readySig);
  prevBw = bw;
  lastData = { d, now, gen, pre, writes, experts, bw };
  if (dashActive) render(lastData);
@@ -2246,6 +2248,9 @@ function syncModels() {
   readySig = sig;
   propsGen += 1;
   propsAt = lastServerAt = 0;
+  prevBw = null;
+  prevExperts = null;
+  if (lastData?.bw) lastData = { ...lastData, bw: { ...lastData.bw, lastEffGbps: null, effGbps: null, live: false, source: 'none', pctPeak: null } };
   const readySet = new Set(readyIds);
   for (const id of modelProps.keys()) if (!readySet.has(id)) modelProps.delete(id);
  }

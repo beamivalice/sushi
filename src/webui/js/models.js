@@ -210,7 +210,12 @@
       const loadedActive = loaded != null && loaded !== "off" && Number(loaded) !== 0;
       const t = String(effectiveText ?? "").trim();
       const nextActive = t !== "" && t !== "off" && Number(t) !== 0;
-      if (loadedActive && nextActive) return "now";
+      const loadedDisk = m.loaded_with?.prefix_cache_disk_gb;
+      const loadedMem = m.loaded_with?.prefix_cache_mem_gb;
+      const noPrefixCache = loadedDisk === 0 && loadedMem === 0;
+      const normBias = (v) => (v == null || v === "" ? "" : String(v).trim() === "auto" ? "medium" : String(v).trim());
+      const sameValue = normBias(loaded) === normBias(t);
+      if (loadedActive && nextActive && (noPrefixCache || sameValue)) return "now";
     }
     if (key === "ssd_prefetch") {
       const t = String(effectiveText ?? "").trim();

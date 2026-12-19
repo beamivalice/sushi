@@ -63,6 +63,7 @@ const relevant_env_prefixes = [_][]const u8{
 };
 
 pub fn isBypassEnv(name: []const u8, value: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "DYLD_")) return true;
     if (std.mem.eql(u8, name, "SUSHI_TEST_CACHE")) {
         return std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "false");
     }
@@ -489,6 +490,8 @@ test "litegpu memo fails closed on bypass flags, env overrides, and failed/empty
     try t.expect(shouldBypass(base_opts, &.{.{ .name = "SUSHI_TEST_CACHE", .value = "0" }}));
     try t.expect(shouldBypass(base_opts, &.{.{ .name = "SUSHI_TEST_CACHE", .value = "false" }}));
     try t.expect(shouldBypass(base_opts, &.{.{ .name = "SUSHI_METALLIB", .value = "/tmp/override.metallib" }}));
+    try t.expect(shouldBypass(base_opts, &.{.{ .name = "DYLD_INSERT_LIBRARIES", .value = "/tmp/hook.dylib" }}));
+    try t.expect(shouldBypass(base_opts, &.{.{ .name = "DYLD_LIBRARY_PATH", .value = "/tmp/lib" }}));
 
     try t.expect(shouldStamp(1, 0, true));
     try t.expect(shouldStamp(42, 0, true));
