@@ -1193,6 +1193,247 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\}
 ;
 
+pub const G1_DEQUANT_F16_SOURCE: [:0]const u8 =
+    \\const int N = w_shape[0];
+    \\const int K_words = w_shape[1];
+    \\const int d = K_words - 26;
+    \\const int q = d / 98;
+    \\const int rem = d - q * 98;
+    \\const int G = (q << 2) + (rem / 24) + 1;
+    \\const int K = G << 7;
+    \\const int col8 = int(thread_position_in_grid.x);
+    \\const int row = int(thread_position_in_grid.y);
+    \\if (row >= N || col8 >= (G << 4)) return;
+    \\
+    \\const int g = col8 >> 4;
+    \\const uint q_idx = uint(col8 & 15);
+    \\const uint sub16 = q_idx >> 1u;
+    \\const uint pm_shift = (q_idx & 1u) * 8u;
+    \\
+    \\const device uint* w_row = (const device uint*)(w + int64_t(row) * K_words);
+    \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
+    \\const uint meta_u16 = uint(meta_ptr[g]);
+    \\const uint code_hi = (meta_u16 >> 12u) * 8u;
+    \\const uint code_mid = meta_u16 >> 8u;
+    \\const uint code_lo = uint(g1_low[(meta_u16 >> 4u) & 15u]);
+    \\const constant half* w_book = FAST6_G1_BOOK_F16 + ((meta_u16 & 15u) << 7u);
+    \\
+    \\const device uint* blk_ptr = w_row + int64_t(g) * 24;
+    \\const device ushort* l_ptr = (const device ushort*)(blk_ptr + 16);
+    \\const uint w_h = blk_ptr[q_idx];
+    \\const uint w_l = uint(l_ptr[q_idx]);
+    \\
+    \\const uint inv = popcount(code_mid & (8u | sub16)) & 1u;
+    \\const uint mask16 = uint(g1_high[code_hi + sub16]) ^ code_lo ^ (0u - inv);
+    \\const uint pm8 = (mask16 >> pm_shift) & 0xFFu;
+    \\const half4 q0 = fast6_g1_decode4(w_book, ushort(w_h & 0xFFFFu), uchar(w_l & 0xFFu), pm8 & 15u);
+    \\const half4 q1 = fast6_g1_decode4(w_book, ushort(w_h >> 16u), uchar(w_l >> 8u), pm8 >> 4u);
+    \\*(device uint4*)(w16 + int64_t(row) * K + (col8 << 3)) =
+    \\    uint4(as_type<uint2>(q0), as_type<uint2>(q1));
+;
+
+pub const G1_CAST_X_F16_SOURCE: [:0]const u8 =
+    \\const int M = x_shape[0];
+    \\const int K = x_shape[1];
+    \\const int col8 = int(thread_position_in_grid.x);
+    \\const int row = int(thread_position_in_grid.y);
+    \\if (row >= M || (col8 << 3) >= K) return;
+    \\const device T* xp = x + int64_t(row) * K + (col8 << 3);
+    \\half4 h0, h1;
+    \\if constexpr (sizeof(T) == 2) {
+    \\  const uint4 p = *(const device uint4*)xp;
+    \\  h0 = half4(clamp(float4(as_type<vec<T, 4>>(p.xy)), float4(-65504.0f), float4(65504.0f)));
+    \\  h1 = half4(clamp(float4(as_type<vec<T, 4>>(p.zw)), float4(-65504.0f), float4(65504.0f)));
+    \\} else {
+    \\  const float4 v0 = *(const device float4*)xp;
+    \\  const float4 v1 = *(const device float4*)(xp + 4);
+    \\  h0 = half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
+    \\  h1 = half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
+    \\}
+    \\*(device uint4*)(x16 + int64_t(row) * K + (col8 << 3)) =
+    \\    uint4(as_type<uint2>(h0), as_type<uint2>(h1));
+;
+
+pub const G1_GEMM_F16_SOURCE: [:0]const u8 =
+    \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
+    \\const int M = x_shape[0];
+    \\const int K = x_shape[1];
+    \\const int N = w16_shape[0];
+    \\constexpr int BM = 128;
+    \\constexpr int BN = 64;
+    \\constexpr int BK = 32;
+    \\constexpr int X_STRIDE = BK + 8;
+    \\constexpr int W_STRIDE = BK + 8;
+    \\constexpr int OUT_STRIDE = 36;
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg_m = sg >> 1u;
+    \\const uint sg_n = sg & 1u;
+    \\const int tg_m = int(threadgroup_position_in_grid.y) * BM;
+    \\const int tg_n = int(threadgroup_position_in_grid.x) * BN;
+    \\if (tg_m >= M || tg_n >= N) return;
+    \\
+    \\threadgroup union {
+    \\  struct {
+    \\    half X[BM][X_STRIDE];
+    \\    half W[BN][W_STRIDE];
+    \\  } s;
+    \\  float out[8][8][OUT_STRIDE];
+    \\} tg __attribute__((aligned(16)));
+    \\
+    \\simdgroup_float8x8 acc[4][4];
+    \\#pragma clang loop unroll(full)
+    \\for (short im = 0; im < 4; im++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\  }
+    \\}
+    \\
+    \\const uint x_r = tid >> 1u;
+    \\const uint x_sub = tid & 1u;
+    \\const int gm = tg_m + int(x_r);
+    \\const bool valid_m = (gm < M);
+    \\const device T* x_row = valid_m ? (x + int64_t(gm) * K + int(x_sub * 16u)) : x;
+    \\
+    \\const uint w_r = tid >> 2u;
+    \\const uint w_q = tid & 3u;
+    \\const int wn = tg_n + int(w_r);
+    \\const bool valid_n = (wn < N);
+    \\const int safe_n = valid_n ? wn : (N - 1);
+    \\const device half* w_row = w16 + int64_t(safe_n) * K + int(w_q * 8u);
+    \\
+    \\threadgroup uint4* x_dst = (threadgroup uint4*)(&tg.s.X[x_r][x_sub * 16u]);
+    \\threadgroup uint4* w_dst = (threadgroup uint4*)(&tg.s.W[w_r][w_q * 8u]);
+    \\
+    \\uint4 next_x0 = uint4(0u), next_x1 = uint4(0u), next_w0 = uint4(0u);
+    \\if (valid_m) {
+    \\  if constexpr (metal::is_same_v<T, half>) {
+    \\    next_x0 = ((const device uint4*)x_row)[0];
+    \\    next_x1 = ((const device uint4*)x_row)[1];
+    \\  } else if constexpr (sizeof(T) == 2) {
+    \\    const uint4 p0 = ((const device uint4*)x_row)[0];
+    \\    const uint4 p1 = ((const device uint4*)x_row)[1];
+    \\    next_x0 = uint4(
+    \\        as_type<uint2>(half4(clamp(float4(as_type<vec<T, 4>>(p0.xy)), float4(-65504.0f), float4(65504.0f)))),
+    \\        as_type<uint2>(half4(clamp(float4(as_type<vec<T, 4>>(p0.zw)), float4(-65504.0f), float4(65504.0f)))));
+    \\    next_x1 = uint4(
+    \\        as_type<uint2>(half4(clamp(float4(as_type<vec<T, 4>>(p1.xy)), float4(-65504.0f), float4(65504.0f)))),
+    \\        as_type<uint2>(half4(clamp(float4(as_type<vec<T, 4>>(p1.zw)), float4(-65504.0f), float4(65504.0f)))));
+    \\  } else {
+    \\    const float4 v0 = ((const device float4*)x_row)[0];
+    \\    const float4 v1 = ((const device float4*)x_row)[1];
+    \\    const float4 v2 = ((const device float4*)x_row)[2];
+    \\    const float4 v3 = ((const device float4*)x_row)[3];
+    \\    next_x0 = uint4(
+    \\        as_type<uint2>(half4(clamp(v0, float4(-65504.0f), float4(65504.0f)))),
+    \\        as_type<uint2>(half4(clamp(v1, float4(-65504.0f), float4(65504.0f)))));
+    \\    next_x1 = uint4(
+    \\        as_type<uint2>(half4(clamp(v2, float4(-65504.0f), float4(65504.0f)))),
+    \\        as_type<uint2>(half4(clamp(v3, float4(-65504.0f), float4(65504.0f)))));
+    \\  }
+    \\}
+    \\if (valid_n) {
+    \\  next_w0 = *(const device uint4*)w_row;
+    \\}
+    \\x_dst[0] = next_x0;
+    \\x_dst[1] = next_x1;
+    \\w_dst[0] = next_w0;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\#pragma clang loop unroll(disable)
+    \\for (int k = 0; k < K; k += BK) {
+    \\  const bool has_next = (k + BK) < K;
+    \\  if (has_next) {
+    \\    const int nk = k + BK;
+    \\    if (valid_m) {
+    \\      const device T* xp = x_row + nk;
+    \\      if constexpr (metal::is_same_v<T, half>) {
+    \\        next_x0 = ((const device uint4*)xp)[0];
+    \\        next_x1 = ((const device uint4*)xp)[1];
+    \\      } else if constexpr (sizeof(T) == 2) {
+    \\        const uint4 p0 = ((const device uint4*)xp)[0];
+    \\        const uint4 p1 = ((const device uint4*)xp)[1];
+    \\        next_x0 = uint4(
+    \\            as_type<uint2>(half4(clamp(float4(as_type<vec<T, 4>>(p0.xy)), float4(-65504.0f), float4(65504.0f)))),
+    \\            as_type<uint2>(half4(clamp(float4(as_type<vec<T, 4>>(p0.zw)), float4(-65504.0f), float4(65504.0f)))));
+    \\        next_x1 = uint4(
+    \\            as_type<uint2>(half4(clamp(float4(as_type<vec<T, 4>>(p1.xy)), float4(-65504.0f), float4(65504.0f)))),
+    \\            as_type<uint2>(half4(clamp(float4(as_type<vec<T, 4>>(p1.zw)), float4(-65504.0f), float4(65504.0f)))));
+    \\      } else {
+    \\        const float4 v0 = ((const device float4*)xp)[0];
+    \\        const float4 v1 = ((const device float4*)xp)[1];
+    \\        const float4 v2 = ((const device float4*)xp)[2];
+    \\        const float4 v3 = ((const device float4*)xp)[3];
+    \\        next_x0 = uint4(
+    \\            as_type<uint2>(half4(clamp(v0, float4(-65504.0f), float4(65504.0f)))),
+    \\            as_type<uint2>(half4(clamp(v1, float4(-65504.0f), float4(65504.0f)))));
+    \\        next_x1 = uint4(
+    \\            as_type<uint2>(half4(clamp(v2, float4(-65504.0f), float4(65504.0f)))),
+    \\            as_type<uint2>(half4(clamp(v3, float4(-65504.0f), float4(65504.0f)))));
+    \\      }
+    \\    }
+    \\    if (valid_n) {
+    \\      next_w0 = *(const device uint4*)(w_row + nk);
+    \\    }
+    \\  }
+    \\
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kk = 0; kk < BK; kk += 8) {
+    \\    simdgroup_half8x8 a[4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (short im = 0; im < 4; im++) {
+    \\      simdgroup_load(a[im], &tg.s.X[sg_m * 32u + uint(im) * 8u][kk], X_STRIDE);
+    \\    }
+    \\    simdgroup_half8x8 b[4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (short in = 0; in < 4; in++) {
+    \\      simdgroup_load(b[in], &tg.s.W[sg_n * 32u + uint(in) * 8u][kk], W_STRIDE, ulong2(0, 0), true);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (short im = 0; im < 4; im++) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (short in = 0; in < 4; in++) {
+    \\        simdgroup_multiply_accumulate(acc[im][in], a[im], b[in], acc[im][in]);
+    \\      }
+    \\    }
+    \\  }
+    \\
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (has_next) {
+    \\    x_dst[0] = next_x0;
+    \\    x_dst[1] = next_x1;
+    \\    w_dst[0] = next_w0;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\
+    \\threadgroup float* sg_buf = &tg.out[sg][0][0];
+    \\const int col = tg_n + int(sg_n) * 32 + int(lane);
+    \\const bool valid_col = (col < N);
+    \\const float ws = valid_col ? sc[col] : 0.0f;
+    \\#pragma clang loop unroll(full)
+    \\for (short im = 0; im < 4; im++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    simdgroup_store(acc[im][in], sg_buf + in * 8, OUT_STRIDE);
+    \\  }
+    \\  simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (valid_col) {
+    \\    const int row0 = tg_m + int(sg_m) * 32 + im * 8;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < 8; r++) {
+    \\      const int row = row0 + r;
+    \\      if (row < M) {
+    \\        y[int64_t(row) * N + col] = Y(sg_buf[r * OUT_STRIDE + int(lane)] * ws);
+    \\      }
+    \\    }
+    \\  }
+    \\  if (im < 3) simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+;
+
 pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
 ++ "\n" ++ g1_dot ++ "\n" ++
@@ -1594,6 +1835,9 @@ const gemv_y = [_]custom.OutputSlot{.{ .name = "y", .ty = .{ .param = "Y" } }};
 fn gemvTypes(v: []const custom.CtVal) bool {
     return v[0].dtype == v[1].dtype or (v[0].dtype == .bfloat16 and v[1].dtype == .float32);
 }
+fn gemmF16Types(v: []const custom.CtVal) bool {
+    return v[0].dtype == .float16 or gemvTypes(v);
+}
 const g1_gemv_params = [_]custom.ParamSpec{
     act,
     .{ .name = "Y", .kind = .io_dtype, .dtypes = &floats },
@@ -1653,6 +1897,34 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .outputs = &gemv_y,
         .params = &.{ act, .{ .name = "Y", .kind = .io_dtype, .dtypes = &floats } },
         .filter = gemvTypes,
+    },
+    .{
+        .name = "sushi_fast6_g1_dequant_f16",
+        .header = if (custom.is_codegen) fast6_g1_tables.MSL_GEMV_HEADER else "",
+        .source = if (custom.is_codegen) G1_DEQUANT_F16_SOURCE else "",
+        .inputs = &.{weight},
+        .outputs = &.{.{ .name = "w16", .ty = .{ .fixed = .float16 } }},
+    },
+    .{
+        .name = "sushi_fast6_g1_cast_x_f16",
+        .header = "",
+        .source = if (custom.is_codegen) G1_CAST_X_F16_SOURCE else "",
+        .inputs = &.{activation},
+        .outputs = &.{.{ .name = "x16", .ty = .{ .fixed = .float16 } }},
+        .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &.{ .bfloat16, .float32 } }},
+    },
+    .{
+        .name = "sushi_fast6_g1_gemm_f16",
+        .header = "",
+        .source = if (custom.is_codegen) G1_GEMM_F16_SOURCE else "",
+        .inputs = &.{
+            activation,
+            .{ .name = "w16", .ty = .{ .fixed = .float16 } },
+            row_scale,
+        },
+        .outputs = &gemv_y,
+        .params = &.{ act, .{ .name = "Y", .kind = .io_dtype, .dtypes = &floats } },
+        .filter = gemmF16Types,
     },
     .{
         .name = "sushi_fast6_g1_gemv_w6a16_splitk",
@@ -1786,6 +2058,9 @@ var score_shortlist_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_quant_a8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_sg8x8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_smat_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g1_dequant_f16_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g1_cast_x_f16_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g1_gemm_f16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_w6a8_fallback_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1960,6 +2235,72 @@ pub fn greedyArgmax(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
     return fast8_dense.greedyRows(s, mk, x, w, sc, suppress, @divExact(wi.n, 8));
 }
 
+const g1_dequant_min_m: c_int = 512;
+const g1_dequant_max_w16_bytes: u64 = 128 * 1024 * 1024;
+const g1_cast_max_x16_bytes: u64 = 64 * 1024 * 1024;
+
+fn dequantG1W16(
+    s: mlx.mlx_stream,
+    wc: mlx.mlx_array,
+    wi: WeightInfo,
+) !mlx.mlx_array {
+    const groups: i64 = @divExact(@as(i64, wi.k), 128);
+    const grid_x: c_int = std.math.cast(c_int, groups * 16) orelse return error.ShapeOverflow;
+    const grid_y: c_int = wi.n;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ wi.n, wi.k }, 2, .float16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    const mk = try makeKernel(&g1_dequant_f16_kernel, "sushi_fast6_g1_dequant_f16", &.{"w"}, &.{"w16"}, G1_DEQUANT_F16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER);
+    var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(mk, cfg, &.{wc}, &outs, s);
+    return outs[0];
+}
+
+fn castXF16(
+    s: mlx.mlx_stream,
+    x_2d: mlx.mlx_array,
+    rows: c_int,
+    k: c_int,
+) !mlx.mlx_array {
+    const grid_x: c_int = std.math.cast(c_int, @divExact(@as(i64, k), 8)) orelse return error.ShapeOverflow;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, k }, 2, .float16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(x_2d)));
+    const mk = try makeKernel(&g1_cast_x_f16_kernel, "sushi_fast6_g1_cast_x_f16", &.{"x"}, &.{"x16"}, G1_CAST_X_F16_SOURCE, "");
+    var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(mk, cfg, &.{x_2d}, &outs, s);
+    return outs[0];
+}
+
+fn gemmG1W16(
+    s: mlx.mlx_stream,
+    x_2d: mlx.mlx_array,
+    w16: mlx.mlx_array,
+    scc: mlx.mlx_array,
+    wi: WeightInfo,
+    rows: c_int,
+    out_dtype: mlx.mlx_dtype,
+) !mlx.mlx_array {
+    const threads: c_int = 256;
+    const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
+    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + 127, 128)) orelse return error.ShapeOverflow;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, wi.n }, 2, out_dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(x_2d)));
+    const mk = try makeKernel(&g1_gemm_f16_kernel, "sushi_fast6_g1_gemm_f16", &.{ "x", "w16", "sc" }, &.{"y"}, G1_GEMM_F16_SOURCE, "");
+    var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(mk, cfg, &.{ x_2d, w16, scc }, &outs, s);
+    return outs[0];
+}
+
 fn smatG1W6A16(
     s: mlx.mlx_stream,
     x_2d: mlx.mlx_array,
@@ -1973,6 +2314,20 @@ fn smatG1W6A16(
     defer _ = mlx.mlx_array_free(wc);
     const scc = try ensureContiguous(s, sc);
     defer _ = mlx.mlx_array_free(scc);
+
+    const w16_bytes: u64 = @as(u64, @intCast(wi.n)) * @as(u64, @intCast(wi.k)) * 2;
+    if (!nax_gate.verifyQmmNaxAvailable() and rows >= g1_dequant_min_m and w16_bytes <= g1_dequant_max_w16_bytes) {
+        const w16 = try dequantG1W16(s, wc, wi);
+        defer _ = mlx.mlx_array_free(w16);
+        const in_dtype = mlx.mlx_array_dtype(x_2d);
+        const x16_bytes: u64 = @as(u64, @intCast(rows)) * @as(u64, @intCast(wi.k)) * 2;
+        if (in_dtype != .float16 and x16_bytes <= g1_cast_max_x16_bytes) {
+            const x16 = try castXF16(s, x_2d, rows, wi.k);
+            defer _ = mlx.mlx_array_free(x16);
+            return gemmG1W16(s, x16, w16, scc, wi, rows, out_dtype);
+        }
+        return gemmG1W16(s, x_2d, w16, scc, wi, rows, out_dtype);
+    }
 
     const threads: c_int = 256;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
@@ -3722,4 +4077,93 @@ test "fast6_dense greedy head CPU bindings" {
         .{ .name = "sc", .dtype = .float32 },
         .{ .name = "suppress", .dtype = .bool_ },
     }, &.{.uint32}, &.{}, &out));
+}
+
+test "fast6_dense: pre-dequant W16 GEMM matches fused smatG1W6A16 on non-NAX" {
+    try @import("tensor/api.zig").requireGpu();
+    const device = @import("sushi_device");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const dev_scope = device.withProfile(.from("applegpu_g13s", device.Os.parse("26.4"), false));
+    defer dev_scope.end();
+    try testing.expect(!nax_gate.verifyQmmNaxAvailable());
+
+    // Spec resolution checks for the three new pre-dequant kernels.
+    var resolved: custom.Resolved = undefined;
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_dequant_f16", &.{
+        .{ .name = "w", .dtype = .int32 },
+    }, &.{.float16}, &.{}, &resolved));
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_cast_x_f16", &.{
+        .{ .name = "x", .dtype = .bfloat16 },
+    }, &.{.float16}, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }}, &resolved));
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_gemm_f16", &.{
+        .{ .name = "x", .dtype = .float16 },
+        .{ .name = "w16", .dtype = .float16 },
+        .{ .name = "sc", .dtype = .float32 },
+    }, &.{.bfloat16}, &.{.{ .name = "T", .value = .{ .dtype = .float16 } }}, &resolved));
+    try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_gemm_f16", &.{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "w16", .dtype = .float16 },
+        .{ .name = "sc", .dtype = .float32 },
+    }, &.{.bfloat16}, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }}, &resolved));
+
+    const al = testing.allocator;
+    const cases = [_]struct { m: c_int, n: usize, k: usize, dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, seed: u64 }{
+        .{ .m = 512, .n = 193, .k = 256, .dt = .bfloat16, .out_dt = .bfloat16, .seed = 0x7101 },
+        .{ .m = 547, .n = 129, .k = 512, .dt = .float16, .out_dt = .float16, .seed = 0x7102 },
+        .{ .m = 600, .n = 67, .k = 3072, .dt = .bfloat16, .out_dt = .float32, .seed = 0x7103 },
+    };
+
+    for (cases) |c| {
+        const wt = try makeSyntheticFast6G1Weight(al, c.n, c.k, c.seed);
+        defer wt.deinit(al);
+        const inp = try makeSyntheticInput(al, s, &.{ c.m, @intCast(c.k) }, c.dt, c.seed + 10);
+        defer {
+            _ = mlx.mlx_array_free(inp.arr);
+            al.free(inp.f32_host);
+        }
+        const wi = try validateWeight(wt.w_arr, wt.sc_arr, @intCast(c.k));
+
+        // Reference: fused smatG1W6A16 directly.
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const threads: c_int = 256;
+        const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + 63, 64) * threads) orelse return error.ShapeOverflow;
+        const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, c.m) + 127, 128)) orelse return error.ShapeOverflow;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ c.m, wi.n }, 2, c.out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c.dt));
+        const mk_ref = try makeKernel(&g1_smat_w6a16_kernel, "sushi_fast6_g1_smat_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SMAT_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER);
+        var ref_outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+        try applyKernel(mk_ref, cfg, &.{ inp.arr, wt.w_arr, wt.sc_arr }, &ref_outs, s);
+        defer _ = mlx.mlx_array_free(ref_outs[0]);
+
+        // Candidate: smatG1W6A16 dispatches pre-dequant path (non-NAX, M >= 512, W16 <= 128 MiB).
+        const got_arr = try smatG1W6A16(s, inp.arr, wt.w_arr, wt.sc_arr, wi, c.m, c.out_dt);
+        defer _ = mlx.mlx_array_free(got_arr);
+
+        const count = @as(usize, @intCast(c.m)) * c.n;
+        const ref = try test_support.evalToF32(al, ref_outs[0], count, s);
+        defer al.free(ref);
+        const got = try test_support.evalToF32(al, got_arr, count, s);
+        defer al.free(got);
+        try testing.expect(cpuRelL2(ref, got) < 1e-5);
+
+        // Also verify direct non-pre-cast path when x is bfloat16.
+        if (c.dt == .bfloat16) {
+            const w16 = try dequantG1W16(s, wt.w_arr, wi);
+            defer _ = mlx.mlx_array_free(w16);
+            const got_direct_arr = try gemmG1W16(s, inp.arr, w16, wt.sc_arr, wi, c.m, c.out_dt);
+            defer _ = mlx.mlx_array_free(got_direct_arr);
+            const got_direct = try test_support.evalToF32(al, got_direct_arr, count, s);
+            defer al.free(got_direct);
+            try testing.expect(cpuRelL2(ref, got_direct) < 1e-5);
+        }
+    }
 }

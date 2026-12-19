@@ -135,12 +135,16 @@ const prepare =
 
 const mid =
     \\uint lane=thread_index_in_simdgroup,row=threadgroup_position_in_grid.y;
-    \\uint col=threadgroup_position_in_grid.x*128+4*lane;
+    \\uint col=thread_position_in_grid.x*4;
     \\if(col>=desc[4*row]) return;
     \\size_t i=size_t(row)*threads_per_grid.x*4+col,s=desc[4*row+1]+col;
     \\float4 v=m5_h128(*(const device float4*)(y+i),lane)*float4(*(const device half4*)(svh+s));
-    \\float4 c=float4(bfloat4(16.f*precise::tanh(float4(bfloat4(v))/16.f)));
-    \\c=max(c,0.f);
+    \\float4 vb=float4(bfloat4(v));
+    \\float4 c=0.f;
+    \\if(vb.x>0.f) c.x=float(bfloat(16.f*precise::tanh(vb.x*0.0625f)));
+    \\if(vb.y>0.f) c.y=float(bfloat(16.f*precise::tanh(vb.y*0.0625f)));
+    \\if(vb.z>0.f) c.z=float(bfloat(16.f*precise::tanh(vb.z*0.0625f)));
+    \\if(vb.w>0.f) c.w=float(bfloat(16.f*precise::tanh(vb.w*0.0625f)));
     \\v=float4(bfloat4(c*c));
     \\
 ;
@@ -229,13 +233,40 @@ const window_header = codebooks() ++
     \\    }
     \\};
     \\
+    \\struct M5PairWindow {
+    \\    uint last,prev,shift,g0,g1,g2;
+    \\    M5PairWindow(uint n,uint j1) thread {
+    \\        uint e3=((j1+1)*n)>>3;
+    \\        uint e2=(j1*n)>>3;
+    \\        uint e1=((j1-1)*n)>>3;
+    \\        uint e0=((j1-2)*n)>>3;
+    \\        last=(e3-1)>>5;
+    \\        prev=last?last-1:n/2-1;
+    \\        shift=(-e3)&31u;
+    \\        g2=e3-e2;
+    \\        g1=e3-e1;
+    \\        g0=e3-e0;
+    \\    }
+    \\    void read2(const device uint* tile,constant uint* book,thread half4& w0,thread half4& w1) const thread {
+    \\        uint bits=(tile[last]>>shift)|((tile[prev]<<(31-shift))<<1);
+    \\        uint2 p0=(uint2(bits>>g0,bits>>g1)&65535u)*book[0];
+    \\        uint2 p1=(uint2(bits>>g2,bits)&65535u)*book[0];
+    \\        half4 a0=as_type<half4>(p0&book[2]);
+    \\        half4 b0=as_type<half4>(rotate(p0,uint2(book[1]))&book[3]);
+    \\        half4 a1=as_type<half4>(p1&book[2]);
+    \\        half4 b1=as_type<half4>(rotate(p1,uint2(book[1]))&book[3]);
+    \\        w0=half4(a0.x+a0.y,b0.x+b0.y,a0.z+a0.w,b0.z+b0.w)*4096.h;
+    \\        w1=half4(a1.x+a1.y,b1.x+b1.y,a1.z+a1.w,b1.z+b1.w)*4096.h;
+    \\    }
+    \\};
+    \\
 ;
 
 // Dispatch once per expert window. N=0 covers every other supported rate.
 fn byRate(comptime call: []const u8) []const u8 {
     @setEvalBranchQuota(10000);
     var body: []const u8 = "switch(2*W) {\n";
-    for ([_]u32{ 24, 28, 32, 36, 40, 44, 48 }) |n| {
+    for ([_]u32{ 24, 28, 30, 32, 34, 36, 38, 40, 44, 48 }) |n| {
         body = body ++ std.fmt.comptimePrint("case {d}: project<{d}>", .{ n, n }) ++ call ++ "; break;\n";
     }
     return body ++ "default: project<0>" ++ call ++ "; break;\n}\n";
@@ -321,8 +352,9 @@ const simd =
     \\
 ;
 
-// Four SIMD groups each own one 32-col super-tile (128 cols per TG, BK=64).
-// Shared activation buffer is padded to stride 72 halves (2,304 B, 16-byte aligned).
+// Four SIMD groups each own one 32-col super-tile over a 32-row window (BM=32, BN=128, BK=64).
+// Shared activation buffer is padded to stride 72 halves (4,608 B, 16-byte aligned).
+// Rates N<=42 decode both 8-col halves from one 32-bit funnel-shifted window.
 const matrix_header = window_header ++
     \\template<uint N> inline void project(const device half* x,const device uint* tiles,const device uint* order,device float* y,
     \\    threadgroup uint4* x_tg4,uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,uint sg,bool down) {
@@ -330,61 +362,84 @@ const matrix_header = window_header ++
     \\    constant uint* book=m5_books[W-12];
     \\    threadgroup half* x_tg=(threadgroup half*)x_tg4;
     \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=((lane>>2)&2)*2+(lane&1)*2;
-    \\    M5Window win0(2*W,4*(fm*4+fn/2)+1,1);
-    \\    M5Window win1(2*W,4*(fm*4+fn/2)+3,1);
+    \\    uint j1=4*(fm*4+fn/2)+3;
+    \\    M5PairWindow pwin(N?N:(2*W),j1);
+    \\    M5Window win0(N?N:(2*W),j1-2,1);
+    \\    M5Window win1(N?N:(2*W),j1,1);
     \\    uint tid=sg*32+lane,sr=tid>>3,sc=(tid&7u)<<3;
     \\    bool has_m1=first+8<stop;
-    \\    const device half* x_row=x+size_t(min(first+sr,stop-1))*pitch*(down?2:1)+sc;
-    \\    simdgroup_matrix<float,8,8> acc0[4];
-    \\    simdgroup_matrix<float,8,8> acc1[4];
+    \\    bool has_m2=first+16<stop;
+    \\    bool has_m3=first+24<stop;
+    \\    bool load_lo=sr<8 || has_m1;
+    \\    bool load_hi=(sr<8 && has_m2) || (sr>=8 && has_m3);
+    \\    size_t row_stride=size_t(pitch)*(down?2:1);
+    \\    const device half* x_row_lo=x+size_t(min(first+sr,stop-1))*row_stride+sc;
+    \\    const device half* x_row_hi=x+size_t(min(first+sr+16,stop-1))*row_stride+sc;
+    \\    simdgroup_matrix<float,8,8> acc[4][4];
     \\    #pragma clang loop unroll(full)
-    \\    for(uint t=0;t<4;t++) {
-    \\        acc0[t]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    \\        acc1[t]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\    for(uint m=0;m<4;m++) {
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint n=0;n<4;n++) {
+    \\            acc[m][n]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\        }
     \\    }
     \\    for(uint k=0;k<K;k+=64) {
     \\        if(k>0) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        if(sr<8 || has_m1) {
-    \\            x_tg4[sr*9+(tid&7u)]=*(const device uint4*)(x_row+(down?(k+(k&~127u)):k));
+    \\        uint k_off=down?(k+(k&~127u)):k;
+    \\        if(load_lo) {
+    \\            x_tg4[sr*9+(tid&7u)]=*(const device uint4*)(x_row_lo+k_off);
+    \\        }
+    \\        if(load_hi) {
+    \\            x_tg4[(sr+16)*9+(tid&7u)]=*(const device uint4*)(x_row_hi+k_off);
     \\        }
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        #pragma clang loop unroll(full)
     \\        for(uint sub=0;sub<4;sub++) {
-    \\            half4 w0=win0.read(tiles,book);
-    \\            half4 w1=win1.read(tiles,book);
-    \\            half4 w2=win0.read(tiles+W,book);
-    \\            half4 w3=win1.read(tiles+W,book);
+    \\            half4 w0,w1,w2,w3;
+    \\            if(N!=0 && N<=42) {
+    \\                pwin.read2(tiles,book,w0,w1);
+    \\                pwin.read2(tiles+W,book,w2,w3);
+    \\            } else {
+    \\                w0=win0.read(tiles,book);
+    \\                w1=win1.read(tiles,book);
+    \\                w2=win0.read(tiles+W,book);
+    \\                w3=win1.read(tiles+W,book);
+    \\            }
     \\            tiles+=2*W;
     \\            #pragma clang loop unroll(full)
     \\            for(uint d=0;d<2;d++) {
-    \\                uint kc=sub*16+8*d+fm;
-    \\                simdgroup_matrix<half,8,8> v0,v1,a;
-    \\                v0.thread_elements()[0]=x_tg[fn*72+kc];
-    \\                v0.thread_elements()[1]=x_tg[(fn+1)*72+kc];
+    \\                simdgroup_matrix<half,8,8> a0,a1,a2,a3,v;
+    \\                half2 p0=d?w0.zw:w0.xy; a0.thread_elements()[0]=p0.x; a0.thread_elements()[1]=p0.y;
+    \\                half2 p1=d?w1.zw:w1.xy; a1.thread_elements()[0]=p1.x; a1.thread_elements()[1]=p1.y;
+    \\                half2 p2=d?w2.zw:w2.xy; a2.thread_elements()[0]=p2.x; a2.thread_elements()[1]=p2.y;
+    \\                half2 p3=d?w3.zw:w3.xy; a3.thread_elements()[0]=p3.x; a3.thread_elements()[1]=p3.y;
+    \\                threadgroup half* x_sub=x_tg+sub*16+8*d;
+    \\                simdgroup_load(v,x_sub,72,ulong2(0),true);
+    \\                simdgroup_multiply_accumulate(acc[0][0],a0,v,acc[0][0]);
+    \\                simdgroup_multiply_accumulate(acc[0][1],a1,v,acc[0][1]);
+    \\                simdgroup_multiply_accumulate(acc[0][2],a2,v,acc[0][2]);
+    \\                simdgroup_multiply_accumulate(acc[0][3],a3,v,acc[0][3]);
     \\                if(has_m1) {
-    \\                    v1.thread_elements()[0]=x_tg[(8+fn)*72+kc];
-    \\                    v1.thread_elements()[1]=x_tg[(9+fn)*72+kc];
+    \\                    simdgroup_load(v,x_sub+8*72,72,ulong2(0),true);
+    \\                    simdgroup_multiply_accumulate(acc[1][0],a0,v,acc[1][0]);
+    \\                    simdgroup_multiply_accumulate(acc[1][1],a1,v,acc[1][1]);
+    \\                    simdgroup_multiply_accumulate(acc[1][2],a2,v,acc[1][2]);
+    \\                    simdgroup_multiply_accumulate(acc[1][3],a3,v,acc[1][3]);
     \\                }
-    \\                half2 p0=d?w0.zw:w0.xy;
-    \\                a.thread_elements()[0]=p0.x;
-    \\                a.thread_elements()[1]=p0.y;
-    \\                simdgroup_multiply_accumulate(acc0[0],a,v0,acc0[0]);
-    \\                if(has_m1) simdgroup_multiply_accumulate(acc1[0],a,v1,acc1[0]);
-    \\                half2 p1=d?w1.zw:w1.xy;
-    \\                a.thread_elements()[0]=p1.x;
-    \\                a.thread_elements()[1]=p1.y;
-    \\                simdgroup_multiply_accumulate(acc0[1],a,v0,acc0[1]);
-    \\                if(has_m1) simdgroup_multiply_accumulate(acc1[1],a,v1,acc1[1]);
-    \\                half2 p2=d?w2.zw:w2.xy;
-    \\                a.thread_elements()[0]=p2.x;
-    \\                a.thread_elements()[1]=p2.y;
-    \\                simdgroup_multiply_accumulate(acc0[2],a,v0,acc0[2]);
-    \\                if(has_m1) simdgroup_multiply_accumulate(acc1[2],a,v1,acc1[2]);
-    \\                half2 p3=d?w3.zw:w3.xy;
-    \\                a.thread_elements()[0]=p3.x;
-    \\                a.thread_elements()[1]=p3.y;
-    \\                simdgroup_multiply_accumulate(acc0[3],a,v0,acc0[3]);
-    \\                if(has_m1) simdgroup_multiply_accumulate(acc1[3],a,v1,acc1[3]);
+    \\                if(has_m2) {
+    \\                    simdgroup_load(v,x_sub+16*72,72,ulong2(0),true);
+    \\                    simdgroup_multiply_accumulate(acc[2][0],a0,v,acc[2][0]);
+    \\                    simdgroup_multiply_accumulate(acc[2][1],a1,v,acc[2][1]);
+    \\                    simdgroup_multiply_accumulate(acc[2][2],a2,v,acc[2][2]);
+    \\                    simdgroup_multiply_accumulate(acc[2][3],a3,v,acc[2][3]);
+    \\                }
+    \\                if(has_m3) {
+    \\                    simdgroup_load(v,x_sub+24*72,72,ulong2(0),true);
+    \\                    simdgroup_multiply_accumulate(acc[3][0],a0,v,acc[3][0]);
+    \\                    simdgroup_multiply_accumulate(acc[3][1],a1,v,acc[3][1]);
+    \\                    simdgroup_multiply_accumulate(acc[3][2],a2,v,acc[3][2]);
+    \\                    simdgroup_multiply_accumulate(acc[3][3],a3,v,acc[3][3]);
+    \\                }
     \\            }
     \\        }
     \\    }
@@ -393,10 +448,10 @@ const matrix_header = window_header ++
     \\        uint r=first+fn+i;
     \\        if(r<stop) {
     \\            device float* dst=y+size_t(down?order[r]:r)*outPitch+col+fm;
-    \\            dst[0]=acc0[0].thread_elements()[i];
-    \\            dst[8]=acc0[1].thread_elements()[i];
-    \\            dst[16]=acc0[2].thread_elements()[i];
-    \\            dst[24]=acc0[3].thread_elements()[i];
+    \\            dst[0]=acc[0][0].thread_elements()[i];
+    \\            dst[8]=acc[0][1].thread_elements()[i];
+    \\            dst[16]=acc[0][2].thread_elements()[i];
+    \\            dst[24]=acc[0][3].thread_elements()[i];
     \\        }
     \\    }
     \\    if(has_m1) {
@@ -405,10 +460,36 @@ const matrix_header = window_header ++
     \\            uint r=first+8+fn+i;
     \\            if(r<stop) {
     \\                device float* dst=y+size_t(down?order[r]:r)*outPitch+col+fm;
-    \\                dst[0]=acc1[0].thread_elements()[i];
-    \\                dst[8]=acc1[1].thread_elements()[i];
-    \\                dst[16]=acc1[2].thread_elements()[i];
-    \\                dst[24]=acc1[3].thread_elements()[i];
+    \\                dst[0]=acc[1][0].thread_elements()[i];
+    \\                dst[8]=acc[1][1].thread_elements()[i];
+    \\                dst[16]=acc[1][2].thread_elements()[i];
+    \\                dst[24]=acc[1][3].thread_elements()[i];
+    \\            }
+    \\        }
+    \\    }
+    \\    if(has_m2) {
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint i=0;i<2;i++) {
+    \\            uint r=first+16+fn+i;
+    \\            if(r<stop) {
+    \\                device float* dst=y+size_t(down?order[r]:r)*outPitch+col+fm;
+    \\                dst[0]=acc[2][0].thread_elements()[i];
+    \\                dst[8]=acc[2][1].thread_elements()[i];
+    \\                dst[16]=acc[2][2].thread_elements()[i];
+    \\                dst[24]=acc[2][3].thread_elements()[i];
+    \\            }
+    \\        }
+    \\    }
+    \\    if(has_m3) {
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint i=0;i<2;i++) {
+    \\            uint r=first+24+fn+i;
+    \\            if(r<stop) {
+    \\                device float* dst=y+size_t(down?order[r]:r)*outPitch+col+fm;
+    \\                dst[0]=acc[3][0].thread_elements()[i];
+    \\                dst[8]=acc[3][1].thread_elements()[i];
+    \\                dst[16]=acc[3][2].thread_elements()[i];
+    \\                dst[24]=acc[3][3].thread_elements()[i];
     \\            }
     \\        }
     \\    }
@@ -418,7 +499,7 @@ const matrix_header = window_header ++
 
 const sorted_gemm = "constexpr uint DIV=1; constexpr bool sorted=true;\n" ++ gemm;
 const smat = sorted_gemm ++
-    \\threadgroup uint4 x_tg4[16*9];
+    \\threadgroup uint4 x_tg4[32*9];
     \\
 ++ byRate("((const device half*)x,tiles,order,y,x_tg4,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
 
@@ -504,14 +585,15 @@ const buckets =
     \\threadgroup uint2 totals[17];
     \\uint e=thread_index_in_threadgroup, lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
     \\uint count=uint(ids_shape[0])*uint(ids_shape[1]);
-    \\uint capacity=min(count,(count+15)/16+uint(EXPERTS)-1);
+    \\uint win_sz=uint(WIN);
+    \\uint capacity=min(count,(count+win_sz-1)/win_sz+uint(EXPERTS)-1);
     \\atomic_store_explicit(cursor+e,0u,memory_order_relaxed);
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\for(uint i=e;i<count;i+=512)
     \\    atomic_fetch_add_explicit(cursor+min(ids[i],uint(EXPERTS)-1),1u,memory_order_relaxed);
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\uint n=atomic_load_explicit(cursor+e,memory_order_relaxed);
-    \\uint2 size=uint2(n,(n+15)/16);
+    \\uint2 size=uint2(n,(n+win_sz-1)/win_sz);
     \\uint2 base=simd_prefix_exclusive_sum(size);
     \\if(lane==31) totals[sg]=base+size;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -520,8 +602,8 @@ const buckets =
     \\for(uint j=0;j<size.y;j++){
     \\    uint i=3*(base.y+j);
     \\    windows[i]=e;
-    \\    windows[i+1]=base.x+16*j;
-    \\    windows[i+2]=min(16u,n-16*j);
+    \\    windows[i+1]=base.x+win_sz*j;
+    \\    windows[i+2]=min(win_sz,n-win_sz*j);
     \\}
     \\if(e==511) totals[16]=base+size;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -612,7 +694,7 @@ const sort_spec: custom.KernelSpec = .{
     .source = buckets,
     .inputs = &.{input("ids", .uint32)},
     .outputs = &.{ output("slots", .uint32), output("windows", .uint32) },
-    .params = &.{fc("EXPERTS")},
+    .params = &.{ fc("EXPERTS"), fc("WIN") },
 };
 pub const specs: []const custom.KernelSpec = &.{
     stageSpec(false, .decode),  stageSpec(true, .decode), projectSpec(.decode, false),
@@ -675,8 +757,8 @@ fn selectPath(m: c_int, has_g17: bool) Path {
     if (has_g17) return .int8;
     return if (m >= 25) .matrix else .decode;
 }
-fn bucketCapacity(rows: c_int, experts: c_int) c_int {
-    return @min(rows, @divTrunc(rows + 15, 16) + experts - 1);
+fn bucketCapacity(rows: c_int, experts: c_int, win: c_int) c_int {
+    return @min(rows, @divTrunc(rows + win - 1, win) + experts - 1);
 }
 
 const Run = struct {
@@ -692,7 +774,12 @@ const Run = struct {
         const w = if (second) r.bank.w2 else r.bank.w1;
         const k = if (second) r.bank.max_h else r.bank.width;
         const n = if (second) r.bank.width else r.bank.max_h;
-        var prep: api.KernelConfig = .{ .grid = .{ @divExact(k, 4), r.rows, 1 }, .group = .{ 32, 1, 1 } };
+        const gx: c_int = @divExact(k, 4);
+        const prep_group: c_int = if (second and path == .matrix)
+            (if (@rem(gx, 256) == 0) 256 else if (@rem(gx, 128) == 0) 128 else if (@rem(gx, 64) == 0) 64 else 32)
+        else
+            32;
+        var prep: api.KernelConfig = .{ .grid = .{ gx, r.rows, 1 }, .group = .{ prep_group, 1, 1 } };
         const stage = try kernel(stageSpec(second, path));
         var tmp: [3]A = undefined;
         if (second) {
@@ -748,16 +835,19 @@ fn forward(latent: A, ids: A, weights: ?A, bank: Pair1MoeBank, top_k: c_int) !A 
     const rows = m * top_k;
     var r = Run{ .bank = bank, .ids = ids, .order = ids, .windows = ids, .rows = rows, .capacity = rows };
     if (m == 1) return r.apply(latent, weights, .decode);
-    r.capacity = bucketCapacity(rows, bank.experts);
+    const path = selectPath(m, @import("sushi_device").current().has(.matrix_g17));
+    const win: c_int = if (path == .matrix) 32 else 16;
+    r.capacity = bucketCapacity(rows, bank.experts, win);
     var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
     try cfg.addTemplate("EXPERTS", .{ .int = bank.experts });
+    try cfg.addTemplate("WIN", .{ .int = win });
     try cfg.addOutput(&.{rows}, .uint32);
     try cfg.addOutput(&.{ r.capacity, 3 }, .uint32);
     const sorted = try api.launch2(try kernel(sort_spec), &.{ids}, &cfg);
     defer for (sorted) |v| api.free(v);
     r.order = sorted[0];
     r.windows = sorted[1];
-    return switch (selectPath(m, @import("sushi_device").current().has(.matrix_g17))) {
+    return switch (path) {
         .decode => r.apply(latent, weights, .decode),
         .int8 => r.apply(latent, weights, .int8),
         .matrix => r.apply(latent, weights, .matrix),
@@ -993,7 +1083,17 @@ test "M5 PAIR1 ragged bucket bounds and decode cutover" {
             rows += n;
             tiles += @divTrunc(n + 15, 16);
         }
-        const cap = bucketCapacity(rows, counts.len);
+        const cap = bucketCapacity(rows, counts.len, 16);
+        try std.testing.expect(cap >= tiles and cap - tiles < counts.len);
+    }
+    for ([_][4]c_int{ .{ 0, 1, 31, 33 }, .{ 32, 64, 0, 0 }, .{ 1, 1, 1, 40 } }) |counts| {
+        var rows: c_int = 0;
+        var tiles: c_int = 0;
+        for (counts) |n| {
+            rows += n;
+            tiles += @divTrunc(n + 31, 32);
+        }
+        const cap = bucketCapacity(rows, counts.len, 32);
         try std.testing.expect(cap >= tiles and cap - tiles < counts.len);
     }
 }
@@ -1060,5 +1160,132 @@ test "M5 PAIR1 matrix stageSpec clamps activations to f16 finite range before ha
     inline for (.{ false, true }) |hidden| {
         const spec = stageSpec(hidden, .matrix);
         try std.testing.expect(std.mem.indexOf(u8, spec.source, "half4(clamp(v,float4(-65504.0f),float4(65504.0f)))") != null);
+    }
+}
+
+test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and rates 24..48" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const alloc = std.testing.allocator;
+    const k_dim: usize = 128;
+    const n_dim: usize = 128;
+    const max_rows: usize = 40;
+    const counts = [_]usize{ 1, 8, 9, 16, 17, 24, 25, 32, 33, 40 };
+    const test_rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48 };
+
+    // Build deterministic FP16 activations for both DOWN=false (pitch=128) and DOWN=true (stride 256 halves per 128-half block).
+    const x_up_h = try alloc.alloc(f16, max_rows * k_dim);
+    defer alloc.free(x_up_h);
+    const x_down_f = try alloc.alloc(f32, max_rows * k_dim);
+    defer alloc.free(x_down_f);
+    for (0..max_rows) |r| {
+        for (0..k_dim) |c| {
+            const val_i: i32 = @as(i32, @intCast((r * 37 + c * 13) % 19)) - 9;
+            const h: f16 = @as(f16, @floatFromInt(val_i)) * @as(f16, 0.125);
+            x_up_h[r * k_dim + c] = h;
+            const dst = @as([*]f16, @ptrCast(@alignCast(x_down_f.ptr)));
+            dst[r * k_dim * 2 + c] = h;
+        }
+    }
+    const x_up_arr = try api.newData(x_up_h.ptr, &.{ max_rows, k_dim }, .float16);
+    defer api.free(x_up_arr);
+    const x_down_arr = try api.newData(x_down_f.ptr, &.{ max_rows, k_dim }, .float32);
+    defer api.free(x_down_arr);
+
+    // Build identity-reversed order for DOWN=true scatter check.
+    var order_data: [max_rows]u32 = undefined;
+    for (0..max_rows) |r| order_data[r] = @intCast(max_rows - 1 - r);
+    const order_arr = try api.newData(&order_data, &.{max_rows}, .uint32);
+    defer api.free(order_arr);
+
+    var perm: [256]usize = undefined;
+    format.tensorCorePerm(&perm);
+
+    const k_up = try kernel(projectSpec(.matrix, false));
+    const k_down = try kernel(projectSpec(.matrix, true));
+
+    const dense = try alloc.alloc(f32, k_dim * n_dim);
+    defer alloc.free(dense);
+    const desc_data = try alloc.alloc(u32, max_rows * 4);
+    defer alloc.free(desc_data);
+
+    for (test_rates) |rate| {
+        const w_words = rate / 2;
+        const tiles_total = (n_dim / 16) * (k_dim / 16);
+        const trellis_data = try alloc.alloc(u16, tiles_total * rate);
+        defer alloc.free(trellis_data);
+        for (trellis_data, 0..) |*v, i| v.* = @truncate((i + rate * 7) * 0x17bd + 0x55aa);
+        const trellis_arr = try api.newData(trellis_data.ptr, &.{@intCast(trellis_data.len)}, .uint16);
+        defer api.free(trellis_arr);
+
+        // Decode reference weights W[k, n].
+        for (0..n_dim / 16) |o| {
+            for (0..k_dim / 16) |ki| {
+                const start = ((o / 2 * (k_dim / 16) + ki) * 2 + o % 2) * rate;
+                var tile: [256]u16 = undefined;
+                for (0..128) |j| {
+                    const pair = decodePair(trellis_data[start..][0..rate], j);
+                    for (pair, 0..) |w, i| tile[perm[2 * j + i]] = w;
+                }
+                for (tile, 0..) |w, p| {
+                    dense[(ki * 16 + p / 16) * n_dim + (o * 16 + p % 16)] = format.f16BitsToF32(w);
+                }
+            }
+        }
+
+        const packed_desc: u32 = w_words - 1;
+        for (0..max_rows) |r| {
+            desc_data[r * 4 + 0] = @intCast(n_dim);
+            desc_data[r * 4 + 1] = 0;
+            desc_data[r * 4 + 2] = packed_desc;
+            desc_data[r * 4 + 3] = packed_desc;
+        }
+        const desc_arr = try api.newData(desc_data.ptr, &.{ max_rows, 4 }, .uint32);
+        defer api.free(desc_arr);
+
+        for (counts) |cnt| {
+            // Split cnt into WIN=32 windows matching buckets kernel (max 2 windows for cnt<=40).
+            const nwin: usize = (cnt + 31) / 32;
+            var win_data: [6]u32 = @splat(0);
+            for (0..nwin) |wi| {
+                win_data[wi * 3 + 0] = 0;
+                win_data[wi * 3 + 1] = @intCast(wi * 32);
+                win_data[wi * 3 + 2] = @intCast(@min(@as(usize, 32), cnt - wi * 32));
+            }
+            const win_arr = try api.newData(&win_data, &.{ @intCast(nwin), 3 }, .uint32);
+            defer api.free(win_arr);
+
+            inline for (.{ false, true }) |down| {
+                var cfg: api.KernelConfig = .{
+                    .grid = .{ @intCast(n_dim), @intCast(nwin), 1 },
+                    .group = .{ 128, 1, 1 },
+                };
+                try cfg.addTemplate("DOWN", .{ .boolean = down });
+                try cfg.addOutput(&.{ max_rows, n_dim }, .float32);
+                const x_arr = if (down) x_down_arr else x_up_arr;
+                const k_fn = if (down) k_down else k_up;
+                const out = try api.launch1(k_fn, &.{ x_arr, trellis_arr, desc_arr, order_arr, win_arr }, &cfg);
+                defer api.free(out);
+                const got = try api.data(f32, out);
+
+                for (0..cnt) |r| {
+                    const out_r = if (down) order_data[r] else r;
+                    for (0..n_dim) |c| {
+                        var want: f32 = 0;
+                        for (0..k_dim) |ki| {
+                            want += @as(f32, @floatCast(x_up_h[r * k_dim + ki])) * dense[ki * n_dim + c];
+                        }
+                        const actual = got[out_r * n_dim + c];
+                        try std.testing.expect(std.math.isFinite(actual));
+                        try std.testing.expectApproxEqAbs(want, actual, 1e-2 * @max(@as(f32, 1.0), @abs(want)));
+                    }
+                }
+            }
+        }
     }
 }
