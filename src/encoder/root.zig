@@ -48,6 +48,7 @@ pub const tune_plan = @import("tune_plan.zig");
 pub const tune_dp = @import("tune_dp.zig");
 pub const tune_optim = @import("tune_optim.zig");
 pub const tune_export = @import("tune_export.zig");
+pub const tune_metal_common = @import("tune_metal_common.zig");
 pub const tune_ops = @import("tune_ops.zig");
 pub const tune_nax = @import("tune_nax.zig");
 pub const tune_m5_nax = @import("tune_m5_nax.zig");
@@ -106,6 +107,7 @@ test {
     _ = tune_dp;
     _ = tune_optim;
     _ = tune_export;
+    _ = tune_metal_common;
     _ = tune_ops;
     _ = tune_nax;
     _ = tune_m5_nax;
