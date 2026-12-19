@@ -22,17 +22,17 @@ pub const RouteOpts = struct {
 
 const lossless = @import("mistral5_lossless_kernels.zig");
 
-// One SIMD group per expert (4 experts/TG, zero TG SRAM, zero barriers).
-// Share each gate row across up to 8 verify tokens; specialize n==1 for single-token decode.
+// One expert per TG. Split rows across SIMD groups so each lane keeps its
+// K accumulation order and needs at most two scalar accumulators.
 pub const gate_source =
     \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
-    \\uint E=gate_shape[0], K=gate_shape[1];
-    \\uint e=threadgroup_position_in_grid.x*4u+sg;
-    \\if(e>=E) return;
-    \\uint t=threadgroup_position_in_grid.y*8u;
-    \\uint n=min(8u,uint(shortcut_shape[0])-t);
+    \\uint e=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y*8u;
+    \\uint n=min(8u,uint(shortcut_shape[0])-t), E=gate_shape[0], K=gate_shape[1];
+    \\if(sg>=n) return;
     \\const device bfloat16_t* g_row=gate+size_t(e)*K;
-    \\const device bfloat16_t* x_base=shortcut+size_t(t)*K;
+    \\const device bfloat16_t* x_base=shortcut+size_t(t+sg)*K;
+    \\float a0=0.f, a1=0.f;
+    \\bool second=sg+4u<n;
     \\if(!(K&7u)) {
     \\    if(n==1u) {
     \\        float acc0=0.f, acc1=0.f;
@@ -57,30 +57,28 @@ pub const gate_source =
     \\        if(!lane) logits[size_t(t)*E+e]=y;
     \\        return;
     \\    }
-    \\    float a[8]={};
     \\    for(uint k=lane*8u;k<K;k+=256u) {
     \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
     \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        for(uint r=0;r<n;r++) {
-    \\            uint4 x=*reinterpret_cast<const device uint4*>(x_base+size_t(r)*K+k);
-    \\            a[r]+=dot(float4(as_type<bfloat4>(x.xy)),lo)+dot(float4(as_type<bfloat4>(x.zw)),hi);
+    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
+    \\        if(second) {
+    \\            uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k);
+    \\            a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
     \\        }
     \\    }
-    \\    for(uint r=0;r<n;r++) {
-    \\        float y=simd_sum(a[r]);
-    \\        if(!lane) logits[size_t(t+r)*E+e]=y;
-    \\    }
     \\} else {
-    \\    float a[8]={};
     \\    for(uint k=lane*4u;k<K;k+=128u) {
     \\        float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+k));
-    \\        for(uint r=0;r<n;r++)
-    \\            a[r]+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(r)*K+k)),w);
+    \\        a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+k)),w);
+    \\        if(second) a1+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(4u)*K+k)),w);
     \\    }
-    \\    for(uint r=0;r<n;r++) {
-    \\        float y=simd_sum(a[r]);
-    \\        if(!lane) logits[size_t(t+r)*E+e]=y;
-    \\    }
+    \\}
+    \\float y=simd_sum(a0);
+    \\if(!lane) logits[size_t(t+sg)*E+e]=y;
+    \\if(second) {
+    \\    y=simd_sum(a1);
+    \\    if(!lane) logits[size_t(t+sg+4u)*E+e]=y;
     \\}
 ;
 
@@ -635,7 +633,7 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
 const gate_mma_min_rows: c_int = 64;
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
-    const cols: c_int = if (t >= gate_mma_min_rows) 64 else 4;
+    const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
     const rows: c_int = if (t >= gate_mma_min_rows) 64 else 8;
     const group: c_int = if (t >= gate_mma_min_rows) 256 else 128;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
@@ -1024,13 +1022,41 @@ test "mistral5 gate tiles cover partial expert and token groups" {
     for (1..9) |t| try std.testing.expectEqual(1, gateConfig(512, @intCast(t)).grid[1]);
     const decode = gateConfig(511, 63);
     try std.testing.expectEqual(128, decode.group[0]);
-    try std.testing.expectEqual(128 * 128, decode.grid[0]);
+    try std.testing.expectEqual(511 * 128, decode.grid[0]);
     try std.testing.expectEqual(8, decode.grid[1]);
     try std.testing.expectEqual(256, gateConfig(33, 64).grid[0]);
     const prefill = gateConfig(33, 65);
     try std.testing.expectEqual(256, prefill.group[0]);
     try std.testing.expectEqual(256, prefill.grid[0]);
     try std.testing.expectEqual(2, prefill.grid[1]);
+}
+
+test "mistral5 gate logits preserve lane accumulation across full and singleton tiles" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    // Lane zero sees 2^26, 1, -2^26, 1. Sequential accumulation gives 1,
+    // alternating accumulators give 2, and four pairwise-reduced groups give 0.
+    for ([_]usize{ 256, 128 }) |stride| {
+        const k = 3 * stride + stride / 32;
+        var weights: [776]u16 = @splat(0);
+        for ([_]u16{ 0x4c80, 0x3f80, 0xcc80, 0x3f80 }, 0..) |v, i|
+            weights[i * stride] = v;
+        const rows: [9 * 776]u16 = @splat(0x3f80);
+        const w = try api.newData(&weights, &.{ 1, @intCast(k) }, .bfloat16);
+        defer api.free(w);
+        const x = try api.newData(&rows, &.{ 9, @intCast(k) }, .bfloat16);
+        defer api.free(x);
+        const y = try gateLogits(x, w);
+        defer api.free(y);
+        var want: [9]f32 = @splat(1);
+        if (stride == 256) want[8] = 2;
+        try std.testing.expectEqualSlices(f32, &want, (try api.data(f32, y))[0..9]);
+    }
 }
 
 test "mistral5 gate logits match FP32 and ordered Flash top ten" {
@@ -1142,7 +1168,7 @@ pub fn testFlashNonNaxMoeShapes() !void {
         defer nax.end();
         try std.testing.expect(!qmvFits(1536, 7168, 512));
     }
-    try std.testing.expectEqual(@as(c_int, 128 * 128), gateConfig(512, 1).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 512 * 128), gateConfig(512, 1).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
     try std.testing.expectEqual(@as(c_int, 8 * 256), gateConfig(512, 64).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 64).grid[1]);

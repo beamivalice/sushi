@@ -14,6 +14,11 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
 
 ## Decode kernels
 
+- **Keep the router reduction order when splitting work.** Mistral 5 gate logits assign one expert per
+  threadgroup and rows `sg` and `sg + 4` to each SIMD group. Splitting K across groups changes FP32
+  rounding and can reorder close experts. A singleton tile with K divisible by eight keeps two alternating
+  accumulators per lane.
+
 - **Fold a small step into a small kernel, never into a heavy kernel's input staging.** A dependent dispatch costs 3.4
   to 4.4 us, but work folded into the staging of a kernel with many threadgroups runs again in each of them and sits
   on its critical path: about 1.1 us a staging iteration on DeepSeek's `wo_b`, +2.2 us at one row and +12.3 us at
