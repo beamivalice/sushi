@@ -112,6 +112,7 @@ pub fn build(b: *std.Build) void {
     const native_shims = addNativeShims(b, target, optimize, strip, macos_sdk, macos_sdk_frameworks);
     const device_mod = addDeviceModule(b, target, optimize, strip);
     const exl3_spec_mod = addExl3SpecModule(b, target, optimize, strip);
+    const mxfp8_mod = addMxfp8Module(b, target, optimize, strip);
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
     const tp_shim_mod = createTpShimModule(b, target, optimize, strip);
     const metallib_exl3_mod = addMetallibExl3Module(b, device_mod, exl3_spec_mod, target, optimize, strip);
@@ -130,6 +131,7 @@ pub fn build(b: *std.Build) void {
             .webp_mod = webp_abi_mod,
             .device_mod = device_mod,
             .exl3_spec_mod = exl3_spec_mod,
+            .mxfp8_mod = mxfp8_mod,
             .tp_shim_mod = tp_shim_mod,
             .macos_sdk = macos_sdk,
         })
@@ -145,6 +147,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "webp", .module = webp_abi_mod },
         .{ .name = "sushi_device", .module = device_mod },
         .{ .name = "sushi_exl3_spec", .module = exl3_spec_mod },
+        .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
     };
 
     const metallib_resolve_obj: ?*std.Build.Step.Compile = if (units) blk: {
@@ -322,6 +325,7 @@ pub fn build(b: *std.Build) void {
             version_options_mod,
             device_mod,
             exl3_spec_mod,
+            mxfp8_mod,
             metallib_exl3_mod,
             tp_shim_mod,
             shared_units,
@@ -367,6 +371,7 @@ pub fn build(b: *std.Build) void {
         .native_shims = native_shims,
         .device_mod = device_mod,
         .exl3_spec_mod = exl3_spec_mod,
+        .mxfp8_mod = mxfp8_mod,
     };
     const exl3_test_mod = makeTestModule(test_env, "src/tests_exl3_host.zig", false, false, false, null).exl3;
     const bento_ok = bento_has_folders and bento_archs_ok;
@@ -417,7 +422,7 @@ pub fn build(b: *std.Build) void {
         const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
             b,
             "src/bento",
-            &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel", "mistral5_stq_pack", "mistral5_stq_probe", "tune_types", "tune_plan", "tune_dp", "tune_optim", "tune_export", "tune_metal_common", "tune_ops", "tune_nax", "tune_dsv41", "tune_m5_ops", "tune_mistral5", "source", "tune_trainer" },
+            &.{ "root", "cli", "core/fisher", "core/source", "codecs/affine", "codecs/metal_ops", "codecs/metal_search", "codecs/pair_kernel", "pipeline/convert", "pipeline/hessians", "arch/dsv41", "arch/mistral5_stq_pack", "arch/mistral5_stq_probe", "arch/qwen4", "tune/tune_dp", "tune/tune_dsv41", "tune/tune_export", "tune/tune_m5_ops", "tune/tune_metal_common", "tune/tune_mistral5", "tune/tune_nax", "tune/tune_ops", "tune/tune_optim", "tune/tune_plan", "tune/tune_trainer", "tune/tune_types" },
             b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
             u,
         ) else true;
@@ -468,6 +473,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "engine_digest", .module = host_engine_digest_mod },
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_exl3_spec", .module = exl3_spec_mod },
+                .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
             },
         });
         host_mod.addImport("module_root", host_mod);
@@ -610,6 +616,36 @@ pub fn build(b: *std.Build) void {
                 const webp_count = countGuard(b, count_guard, webp_tests);
                 test_host_step.dependOn(webp_count);
                 count_guards.append(b.allocator, webp_count) catch @panic("OOM");
+            }
+        }
+    }
+
+    // Leaf `src/bento/codecs/mxfp8.zig` (`sushi_mxfp8` module) unit tests: MLX-free, run in both `test-host` and `test`.
+    runs.registerKnown("test-host-mxfp8", .{ "test-host", null, null });
+    const run_mxfp8 = if (test_filter) |u| tp.fileHasMatchingTest(b, "src/bento/codecs/mxfp8.zig", "mxfp8.", "", u) else true;
+    if (run_mxfp8) {
+        const mxfp8_test_mod = addMxfp8Module(b, target, optimize, strip);
+        const mxfp8_tests = b.addTest(.{
+            .name = "test-host-mxfp8",
+            .root_module = mxfp8_test_mod,
+            .filters = &.{"mxfp8.test."},
+            .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
+        });
+        check_step.dependOn(&b.addTest(.{
+            .name = "test-host-mxfp8",
+            .root_module = mxfp8_test_mod,
+            .filters = &.{"mxfp8.test."},
+            .test_runner = testRunner(b),
+        }).step);
+        test_build.dependOn(&b.addInstallArtifact(mxfp8_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        if (runs.add(mxfp8_tests, mxfp8_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null })) |run_mxfp8_tests| {
+            test_host_step.dependOn(&run_mxfp8_tests.step);
+            scheduled_runs.append(b.allocator, .{ .run = run_mxfp8_tests, .weight = 1 }) catch @panic("OOM");
+            if (test_filter == null) {
+                const mxfp8_count = countGuard(b, count_guard, mxfp8_tests);
+                test_host_step.dependOn(mxfp8_count);
+                count_guards.append(b.allocator, mxfp8_count) catch @panic("OOM");
             }
         }
     }
@@ -843,6 +879,7 @@ const SharedUnitsCfg = struct {
     webp_mod: *std.Build.Module,
     device_mod: *std.Build.Module,
     exl3_spec_mod: *std.Build.Module,
+    mxfp8_mod: *std.Build.Module,
     tp_shim_mod: *std.Build.Module,
     macos_sdk: ?[]const u8,
 };
@@ -877,6 +914,7 @@ fn addArchUnit(
             .{ .name = "build_options", .module = unit_opts_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
+            .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
             .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
         },
     });
@@ -1013,6 +1051,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
                 .{ .name = "build_options", .module = unit_opts_mod },
                 .{ .name = "sushi_device", .module = cfg.device_mod },
                 .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
+                .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
                 .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
             },
         });
@@ -1025,6 +1064,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "sushi_exl3", .module = bento_exl3_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
+            .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
             .{ .name = "build_options", .module = unit_opts_mod },
         };
         const bento_unit_mod = b.createModule(.{
@@ -1163,6 +1203,7 @@ fn addBento(
     version_options_mod: *std.Build.Module,
     device_mod: *std.Build.Module,
     exl3_spec_mod: *std.Build.Module,
+    mxfp8_mod: *std.Build.Module,
     metallib_exl3_mod: *std.Build.Module,
     tp_shim_mod: *std.Build.Module,
     shared_units: ?SharedUnits,
@@ -1244,6 +1285,7 @@ fn addBento(
             .{ .name = "build_options", .module = bento_opts_mod },
             .{ .name = "sushi_device", .module = device_mod },
             .{ .name = "sushi_exl3_spec", .module = exl3_spec_mod },
+            .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
         },
     });
     host_mod.addImport("module_root", host_mod);
@@ -1253,7 +1295,7 @@ fn addBento(
     addTpShimWithMod(b, host_mod, tp_shim_mod, macos_sdk);
 
     const exl3_mod = addExl3Module(b, host_mod, device_mod, exl3_spec_mod, target, optimize, strip);
-    const bento_core_mod = addBentoModule(b, host_mod, exl3_mod, device_mod, target, optimize, strip);
+    const bento_core_mod = addBentoModule(b, host_mod, exl3_mod, device_mod, mxfp8_mod, target, optimize, strip);
 
     const bento_mod = b.createModule(.{
         .root_source_file = b.path("src/bento_main.zig"),
@@ -1321,6 +1363,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
         const dbg_webp = addWebpAbiModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_device = addDeviceModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_exl3_spec = addExl3SpecModule(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_mxfp8 = addMxfp8Module(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_webui = webui_gen.addWebuiModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_tp = createTpShimModule(b, cfg.target, dbg_opt, dbg_strip);
 
@@ -1336,6 +1379,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             .webp_mod = dbg_webp,
             .device_mod = dbg_device,
             .exl3_spec_mod = dbg_exl3_spec,
+            .mxfp8_mod = dbg_mxfp8,
             .tp_shim_mod = dbg_tp,
             .macos_sdk = cfg.macos_sdk,
         });
@@ -1412,6 +1456,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
     }, ubench_strip);
     const ubench_device = addDeviceModule(b, target, .ReleaseFast, ubench_strip);
     const ubench_exl3_spec = addExl3SpecModule(b, target, .ReleaseFast, ubench_strip);
+    const ubench_mxfp8 = addMxfp8Module(b, target, .ReleaseFast, ubench_strip);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/ubench_main.zig"),
         .target = target,
@@ -1424,11 +1469,12 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
             .{ .name = "ubench_stamp", .module = stamp },
             .{ .name = "sushi_device", .module = ubench_device },
             .{ .name = "sushi_exl3_spec", .module = ubench_exl3_spec },
+            .{ .name = "sushi_mxfp8", .module = ubench_mxfp8 },
         },
     });
     mod.addImport("module_root", mod);
     const exl3 = addExl3Module(b, mod, ubench_device, ubench_exl3_spec, target, .ReleaseFast, ubench_strip);
-    mod.addImport("sushi_bento", addBentoModule(b, mod, exl3, ubench_device, target, .ReleaseFast, ubench_strip));
+    mod.addImport("sushi_bento", addBentoModule(b, mod, exl3, ubench_device, ubench_mxfp8, target, .ReleaseFast, ubench_strip));
     mod.addImport("sushi_exl3_ubench", b.createModule(.{
         .root_source_file = b.path("src/exl3_ubench/root.zig"),
         .target = target,
@@ -1531,6 +1577,7 @@ const TestEnv = struct {
     native_shims: NativeShims,
     device_mod: *std.Build.Module,
     exl3_spec_mod: *std.Build.Module,
+    mxfp8_mod: *std.Build.Module,
 };
 
 const TestBundle = struct {
@@ -1567,6 +1614,7 @@ fn makeTestModule(
             .{ .name = "webp", .module = env.webp_mod },
             .{ .name = "sushi_device", .module = env.device_mod },
             .{ .name = "sushi_exl3_spec", .module = env.exl3_spec_mod },
+            .{ .name = "sushi_mxfp8", .module = env.mxfp8_mod },
         },
     });
     m.addImport("module_root", m);
@@ -1575,7 +1623,7 @@ fn makeTestModule(
     attachEngineDeps(b, m, env.webp_obj, env.native_shims, env.target, env.macos_sdk_frameworks);
     const exl3 = addExl3Module(b, m, env.device_mod, env.exl3_spec_mod, env.target, env.optimize, env.strip);
     const bento: ?*std.Build.Module = if (needs_bento) blk: {
-        const bm = addBentoModule(b, m, exl3, env.device_mod, env.target, env.optimize, env.strip);
+        const bm = addBentoModule(b, m, exl3, env.device_mod, env.mxfp8_mod, env.target, env.optimize, env.strip);
         m.addImport("sushi_bento", bm);
         break :blk bm;
     } else null;
@@ -1648,6 +1696,15 @@ fn addDeviceModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
 fn addExl3SpecModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("src/exl3_spec.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+}
+
+fn addMxfp8Module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/bento/codecs/mxfp8.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -1796,6 +1853,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     opts_mod.strip = strip;
     const slice_device = addDeviceModule(b, target, optimize, strip);
     const slice_exl3_spec = addExl3SpecModule(b, target, optimize, strip);
+    const slice_mxfp8 = addMxfp8Module(b, target, optimize, strip);
     const host = b.createModule(.{
         .root_source_file = b.path("src/arch_host_stub.zig"),
         .target = target,
@@ -1805,6 +1863,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .{ .name = "build_options", .module = opts_mod },
             .{ .name = "sushi_device", .module = slice_device },
             .{ .name = "sushi_exl3_spec", .module = slice_exl3_spec },
+            .{ .name = "sushi_mxfp8", .module = slice_mxfp8 },
         },
     });
     const exl3 = addExl3Module(b, host, slice_device, slice_exl3_spec, target, optimize, strip);
@@ -1819,6 +1878,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .{ .name = "sushi_exl3", .module = exl3 },
             .{ .name = "sushi_device", .module = slice_device },
             .{ .name = "sushi_exl3_spec", .module = slice_exl3_spec },
+            .{ .name = "sushi_mxfp8", .module = slice_mxfp8 },
         },
     });
     const check = b.createModule(.{
@@ -1831,7 +1891,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     step.dependOn(&b.addTest(.{ .name = b.fmt("arch-slice-{s}", .{arch}), .root_module = check, .emit_object = true }).step);
 }
 
-fn addBentoModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, device: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+fn addBentoModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, device: *std.Build.Module, mxfp8: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     const mod = b.createModule(.{
         .root_source_file = b.path("src/bento/root.zig"),
         .target = target,
@@ -1842,6 +1902,7 @@ fn addBentoModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Modul
             .{ .name = "mlx_host", .module = host },
             .{ .name = "sushi_exl3", .module = exl3 },
             .{ .name = "sushi_device", .module = device },
+            .{ .name = "sushi_mxfp8", .module = mxfp8 },
         },
     });
     if (target.result.os.tag == .macos) mod.linkFramework("Accelerate", .{});

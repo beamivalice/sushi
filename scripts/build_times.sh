@@ -37,7 +37,7 @@ Options:
                         src/scheduler.zig (engine.o)
                         src/qwen4/qwen4_forward.zig (qwen4.o)
                         src/tensor/matmul.zig (cooler.o)
-                        src/bento/driver.zig (bento.o)
+                        src/bento/arch/qwen4.zig (bento.o)
   --incr <file>       Measure 1-line incremental rebuild after touching <file>
                       (repeatable; default when not --check-only: src/http_routes.zig)
   --no-incr           Skip incremental rebuild timing
@@ -75,7 +75,7 @@ while [ $# -gt 0 ]; do
         "src/scheduler.zig"
         "src/qwen4/qwen4_forward.zig"
         "src/tensor/matmul.zig"
-        "src/bento/driver.zig"
+        "src/bento/arch/qwen4.zig"
       )
       shift ;;
     --no-incr) NO_INCR=1; shift ;;

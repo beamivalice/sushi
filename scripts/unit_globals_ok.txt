@@ -46,9 +46,9 @@ dsv41.dsv41_qat.hc_split_eps
 
 # Monotonic PID-scoped temp-filename counters (unique per PID + atomic sequence; never compared across units)
 expert_stream.bias_auto.tmp_seq
-shard.atomic_tmp_seq
+core.shard.atomic_tmp_seq
 
 # Bento lazy Metal context singleton (bento CLI executes either `bento.o` OR `bento_tune.o`, never both in one process)
-metal_ctx.default_ctx
-metal_ctx.default_mu
-metal_ctx.default_ready
+core.metal_ctx.default_ctx
+core.metal_ctx.default_mu
+core.metal_ctx.default_ready

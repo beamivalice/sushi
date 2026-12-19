@@ -30,6 +30,7 @@ NAMED_MODULES = {
     "sushi_exl3": "src/exl3/root.zig",
     "sushi_exl3_spec": "src/exl3_spec.zig",
     "sushi_device": "src/device.zig",
+    "sushi_mxfp8": "src/bento/codecs/mxfp8.zig",
     "sushi_bento": "src/bento/root.zig",
     "bento_host": "src/bento_host.zig",
 }
@@ -214,7 +215,10 @@ def _allow_bento(path):
     if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
         return False
     # Trainer implementation lives in `bento_tune.o` (CLI only parses `tune_types` + `tune_dp` flag validation).
-    if path.startswith("src/bento/tune_") and path not in ("src/bento/tune_types.zig", "src/bento/tune_dp.zig"):
+    if path.startswith("src/bento/tune/") and path not in (
+        "src/bento/tune/tune_types.zig",
+        "src/bento/tune/tune_dp.zig",
+    ):
         return False
     return True
 
@@ -225,6 +229,9 @@ def _allow_bento_tune(path):
     if _matches_any(path, HOST_ONLY_PREFIXES):
         return False
     if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    # `bento_tune.o` may only depend on `src/bento/core/` + `src/bento/tune/` inside `src/bento/`.
+    if path.startswith(("src/bento/codecs/", "src/bento/pipeline/", "src/bento/arch/")):
         return False
     return True
 
@@ -503,12 +510,58 @@ def analyze_unit(name):
     }
 
 
+def _bento_layer(path):
+    """Classify a `src/bento/**/*.zig` file into (layer, arch_family_or_none)."""
+    rel = path[len("src/bento/"):]
+    if "/" not in rel:
+        return ("top", None)
+    sub, base = rel.split("/", 1)
+    if sub == "arch":
+        for fam in ("qwen4", "dsv41", "step5", "mistral5"):
+            if base == f"{fam}.zig" or base.startswith(f"{fam}_"):
+                return ("arch", fam)
+        return ("arch", base)
+    return (sub, None)
+
+
+def check_bento_dag():
+    """Verify `src/bento/**/*.zig` forms an acyclic layered DAG with zero upward or cross-arch edges."""
+    bento_files = [p for p in all_src_zig_files() if p.startswith("src/bento/")]
+    bento_set = set(bento_files)
+    adj = {}
+    violations = []
+    allowed_targets = {
+        "core": {"core"},
+        "codecs": {"core", "codecs"},
+        "pipeline": {"core", "codecs", "pipeline"},
+        "arch": {"core", "codecs", "pipeline", "arch"},
+        "tune": {"core", "tune"},
+        "top": {"top", "core", "codecs", "pipeline", "arch", "tune"},
+    }
+    for p in bento_files:
+        src_layer, src_fam = _bento_layer(p)
+        targets = []
+        for t, line in file_imports(p):
+            if t not in bento_set:
+                continue
+            targets.append(t)
+            dst_layer, dst_fam = _bento_layer(t)
+            if dst_layer not in allowed_targets.get(src_layer, set()):
+                violations.append(f"{p}:{line}: upward/forbidden edge ({src_layer} -> {dst_layer}) -> {t}")
+            elif src_layer == "arch" and dst_layer == "arch" and src_fam != dst_fam:
+                violations.append(f"{p}:{line}: cross-arch edge ({src_fam} -> {dst_fam}) -> {t}")
+        adj[p] = targets
+    sccs = [sorted(c) for c in tarjan_sccs(bento_files, adj) if len(c) > 1]
+    return bento_files, sccs, violations
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--report", action="store_true", help="Print full closure, SCC, and cross-unit leak report (always exits 0)")
     mode.add_argument("--strict", action="store_true", help="Fail (exit 1) if any selected unit has forbidden cross-unit edges")
     mode.add_argument("--summary", action="store_true", help="Print one summary line per unit (exits 0)")
+    mode.add_argument("--bento-dag", action="store_true", help="Fail (exit 1) if src/bento/**/*.zig has any cycle, upward layer edge, or cross-arch import")
     parser.add_argument("--except", dest="except_units", default="", help="Comma-separated unit names to skip")
     parser.add_argument("--enforce", dest="enforce_units", default="", help="Comma-separated unit names strictly enforced even in --report/--summary mode (0 leaks, max_files, max_scc)")
     parser.add_argument("--max-leaks", type=int, default=8, help="Max sample leak edges printed per unit in --report (default: 8)")
@@ -532,6 +585,15 @@ def main(argv):
     else:
         selected = [u for u in UNIT_ORDER if u not in skipped]
 
+    if args.bento_dag:
+        bento_files, sccs, violations = check_bento_dag()
+        print(f"bento DAG: {len(bento_files)} files, {len(sccs)} SCCs > 1, {len(violations)} layer/cross-arch violations")
+        for s in sccs:
+            print(f"  SCC ({len(s)}): {s}")
+        for v in violations:
+            print(f"  {v}")
+        return 1 if (sccs or violations) else 0
+
     # Default mode if none specified: --report.
     is_strict = args.strict
     is_summary = args.summary
@@ -552,6 +614,9 @@ def main(argv):
             sample = ", ".join(sorted(comp)[:4])
             more = f", ... (+{len(comp) - 4})" if len(comp) > 4 else ""
             print(f"  SCC #{i}: {len(comp):4d} files  [{sample}{more}]")
+        print()
+        bento_files, bento_sccs, bento_viols = check_bento_dag()
+        print(f"bento DAG check    : {len(bento_files)} files, {len(bento_sccs)} SCCs > 1, {len(bento_viols)} layer violations")
         print()
         print(f"{'Unit':<14} {'Root':<28} {'Reach':>6} {'MaxSCC':>6} {'Leaks':>6}  Target")
         print("-" * 92)

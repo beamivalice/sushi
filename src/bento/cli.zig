@@ -1,27 +1,27 @@
 const std = @import("std");
-const tune_types = @import("tune_types.zig");
+const tune_types = @import("tune/tune_types.zig");
 const host = @import("mlx_host");
-const pair_search = @import("pair_search.zig");
+const pair_search = @import("codecs/pair_search.zig");
 const format = @import("sushi_exl3").format;
-const calib = @import("calib.zig");
-const capture_mod = @import("capture.zig");
-const driver = @import("driver.zig");
-const pool = @import("pool.zig");
-const encode = @import("encode.zig");
+const calib = @import("core/calib.zig");
+const capture_mod = @import("arch/qwen4_capture.zig");
+const driver = @import("arch/qwen4.zig");
+const pool = @import("core/pool.zig");
+const encode = @import("codecs/encode.zig");
 const codebook_tables = @import("sushi_exl3").codebook_tables;
-const rate_plan = @import("rate_plan.zig");
-const gpu_factor = @import("gpu_factor.zig");
-const source = @import("source.zig");
-const dsv41 = @import("dsv41.zig");
-const dsv41_dspark_fold = @import("dsv41_dspark_fold.zig");
-const dsv41_loop_fold = @import("dsv41_loop_fold.zig");
-const qwen4_loop_fold = @import("qwen4_loop_fold.zig");
-const step5 = @import("step5.zig");
-const trunk = @import("trunk.zig");
-const trunk_stq = @import("trunk_stq.zig");
-const stq_tensor = @import("stq_tensor.zig");
-const vision_affine = @import("vision_affine.zig");
-const expectError = @import("test_expect.zig").expectError;
+const rate_plan = @import("pipeline/rate_plan.zig");
+const gpu_factor = @import("codecs/gpu_factor.zig");
+const source = @import("core/source.zig");
+const dsv41 = @import("arch/dsv41.zig");
+const dsv41_dspark_fold = @import("arch/dsv41_dspark_fold.zig");
+const dsv41_loop_fold = @import("arch/dsv41_loop_fold.zig");
+const qwen4_loop_fold = @import("arch/qwen4_loop_fold.zig");
+const step5 = @import("arch/step5.zig");
+const trunk = @import("arch/qwen4_trunk.zig");
+const trunk_stq = @import("arch/qwen4_trunk_stq.zig");
+const stq_tensor = @import("codecs/stq_tensor.zig");
+const vision_affine = @import("codecs/vision_affine.zig");
+const expectError = @import("core/test_expect.zig").expectError;
 
 pub const version = "sushi-encoder-1";
 const capture_budget_bytes: u64 = 8 << 30;
@@ -61,7 +61,7 @@ pub const ArgError = error{
     MissingProbeInputs,
 };
 
-const mistral5 = host.mistral5_pack;
+const mistral5 = @import("arch/mistral5_lossless_pack.zig");
 
 pub const Subcommand = enum {
     top,
@@ -86,9 +86,9 @@ pub const Options = struct {
     help: bool = false,
     subcommand: Subcommand = .pack,
     m5: mistral5.Options = .{},
-    probe: @import("mistral5_stq_probe.zig").Options = .{},
-    m5_rates: @import("mistral5_stq_plan.zig").Options = .{},
-    m5_layer_range: ?@import("mistral5_stq_pack.zig").LayerRange = null,
+    probe: @import("arch/mistral5_stq_probe.zig").Options = .{},
+    m5_rates: @import("arch/mistral5_stq_plan.zig").Options = .{},
+    m5_layer_range: ?@import("arch/mistral5_stq_pack.zig").LayerRange = null,
     model: []const u8 = "",
     out: []const u8 = "",
     experts_n: u32 = 40,
@@ -121,7 +121,7 @@ pub const Options = struct {
     trunk_given: bool = false,
     fisher_dir: []const u8 = "",
     fisher_swiglu: bool = false,
-    fisher_config: @import("fisher.zig").ScaleConfig = .{},
+    fisher_config: @import("core/fisher.zig").ScaleConfig = .{},
     target_boundaries: []const u8 = "",
     /// null when the command line does not say: `--target-boundaries` then implies the compensated target.
     target: ?Target = null,
@@ -726,7 +726,7 @@ fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 const dst = &@field(cfg, spec[1]);
                 dst.* = try tuneValue(@TypeOf(dst.*), try nextValue(args, &i, flag, diag));
                 if (spec[2] and dst.* == 0) return error.BadFlagValue;
-                if (comptime std.mem.eql(u8, spec[1], "dp_master")) _ = @import("tune_dp.zig").masterSeparator(cfg.dp_master) catch return error.BadFlagValue;
+                if (comptime std.mem.eql(u8, spec[1], "dp_master")) _ = @import("tune/tune_dp.zig").masterSeparator(cfg.dp_master) catch return error.BadFlagValue;
                 if (cfg.dp_timeout_s > 9e12 or (cfg.resident_codes_gb orelse 0) >= 0x1p34) return error.BadFlagValue;
                 continue :flags;
             }
@@ -819,7 +819,7 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
             if (!(target >= 2 and target <= 4) or @round(target * 100) / 100 != target) return error.BadFlagValue;
             o.m5_rates.target_tenths = @round(target * 100) / 10;
         } else if (stq and std.mem.eql(u8, flag, "--scrub-floor")) {
-            o.m5_rates.scrub_floor = std.meta.stringToEnum(@import("mistral5_stq_plan.zig").ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
+            o.m5_rates.scrub_floor = std.meta.stringToEnum(@import("arch/mistral5_stq_plan.zig").ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (stq and std.mem.eql(u8, flag, "--w1-bonus")) {
             const bonus = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!(bonus >= 0 and bonus <= 2.5) or @round(bonus * 4) != bonus * 4) return error.BadFlagValue;
@@ -1701,7 +1701,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         defer dir.close(io);
         return host.mistral5_calib_capture.backfillTokens(allocator, io, opts.model, opts.prompts, dir);
     }
-    if (opts.subcommand == .probe_mistral5_stq) return @import("mistral5_stq_probe.zig").run(allocator, io, opts.probe);
+    if (opts.subcommand == .probe_mistral5_stq) return @import("arch/mistral5_stq_probe.zig").run(allocator, io, opts.probe);
     if (opts.subcommand == .pack_mistral5 or opts.subcommand == .pack_mistral5_stq or opts.subcommand == .vision_mistral5) {
         const root = std.Io.Dir.cwd();
         const model = try root.openDir(io, opts.model, .{});
@@ -1719,7 +1719,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         const s = if (opts.subcommand == .pack_mistral5_stq) blk: {
             const cap = try root.openDir(io, opts.capture, .{});
             defer cap.close(io);
-            break :blk try @import("mistral5_stq_pack.zig").packRange(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates, opts.m5_layer_range);
+            break :blk try @import("arch/mistral5_stq_pack.zig").packRange(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates, opts.m5_layer_range);
         } else try mistral5.convert(allocator, io, model, out, opts.m5);
         printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
         return;
@@ -2000,7 +2000,7 @@ fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.Tune
         }
         return;
     }
-    return @import("tune_trainer.zig").run(allocator, io, cfg);
+    return @import("tune/tune_trainer.zig").run(allocator, io, cfg);
 }
 
 fn convertVisionAffine(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {

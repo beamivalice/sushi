@@ -5,12 +5,12 @@ const std = @import("std");
 const report = @import("mlx_host").report;
 const format = @import("sushi_exl3").format;
 const codebook_tables = @import("sushi_exl3").codebook_tables;
-const encode = @import("encode.zig");
-const gpu_factor = @import("gpu_factor.zig");
-const metal_search = @import("metal_search.zig");
-const pair_kernel = @import("pair_kernel.zig");
-const quantize = @import("quantize.zig");
-const stages = @import("stages.zig");
+const encode = @import("codecs/encode.zig");
+const gpu_factor = @import("codecs/gpu_factor.zig");
+const metal_search = @import("codecs/metal_search.zig");
+const pair_kernel = @import("codecs/pair_kernel.zig");
+const quantize = @import("codecs/quantize.zig");
+const stages = @import("core/stages.zig");
 
 const Shape = struct { key: []const u8, n: usize, batch: usize };
 
@@ -106,7 +106,7 @@ fn searchSample(c: SearchRung, _: usize) anyerror!f64 {
     const rate: format.Rate = .{ .n = 40 };
     const dec: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
     const t0 = stages.nowNs();
-    for (0..c.steps) |_| try metal_search.encodeTiles(std.heap.page_allocator, rate, dec, c.tiles, c.packed_out, c.recon, @import("encode.zig").full_pin_pass);
+    for (0..c.steps) |_| try metal_search.encodeTiles(std.heap.page_allocator, rate, dec, c.tiles, c.packed_out, c.recon, @import("codecs/encode.zig").full_pin_pass);
     const dt = stages.nowNs() - t0;
     return @as(f64, @floatFromInt(dt)) / @as(f64, @floatFromInt(c.steps * SEARCH_TILES));
 }

@@ -37,7 +37,6 @@ pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
-pub const mistral5_pack = @import("bento/mistral5_lossless_pack.zig");
 pub const mistral5_fixtures = @import("mistral5/mistral5_fixtures.zig");
 pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
 

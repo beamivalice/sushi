@@ -45,7 +45,6 @@ pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
-pub const mistral5_pack = @import("bento/mistral5_lossless_pack.zig");
 
 // Entrypoint helpers consumed by `src/bento_main.zig` (kept in `bento_host` so `src/` files
 // belong to a single Zig module).

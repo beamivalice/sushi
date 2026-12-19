@@ -7,8 +7,8 @@ pub const sushi_unit = .bento_tune;
 
 const std = @import("std");
 const host = @import("mlx_host");
-const types = @import("tune_types.zig");
-const trainer = @import("tune_trainer.zig");
+const types = @import("tune/tune_types.zig");
+const trainer = @import("tune/tune_trainer.zig");
 
 fn bentoTuneRun(
     alloc_ptr: *const anyopaque,

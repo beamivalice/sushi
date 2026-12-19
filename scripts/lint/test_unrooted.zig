@@ -31,6 +31,7 @@ const roots = [_][]const u8{
     "test_rest.zig",
     "exl3/root.zig",
     "bento/root.zig",
+    "bento/codecs/mxfp8.zig",
     "sushibar_main.zig",
     "device.zig",
     "webp/root.zig",
