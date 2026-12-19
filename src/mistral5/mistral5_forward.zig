@@ -560,9 +560,29 @@ pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *
     return expertsImpl(null, o, w, shared, null, shortcut, c, stream, shared_rotated);
 }
 
+/// Trunk `Block.moe` passes distinct `shared` and `shortcut` tensors across `mix()`
+/// (and Nano normalizes its shortcut separately), so it must not share inputs.
+/// Flash MTP passes `routed == shared`, letting `projections` deduplicate
+/// `rotateA16Rows`/`quantizeRowsG1` across `routed_expert_down_proj` and
+/// `shared_experts.w1` when both use unrotated `.fast6_g1` or `.fast8`.
+fn canShareExpertInput(
+    shared: Arr,
+    has_shared_qa: bool,
+    shared_rotated: bool,
+    shortcut: Arr,
+    down: W.DenseLin,
+    up: W.DenseLin,
+) bool {
+    if (has_shared_qa or shared_rotated) return false;
+    if (shared.ctx == null or shared.ctx != shortcut.ctx) return false;
+    return down.mode == up.mode and (down.mode == .fast6_g1 or down.mode == .fast8);
+}
+
 fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
     const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
-    const latent = try linear(o, shortcut, w.routed_expert_down_proj);
+    const share_input = canShareExpertInput(shared, shared_qa != null, shared_rotated, shortcut, w.routed_expert_down_proj, w.shared_experts.w1);
+    const shared_proj = if (share_input) try projections(o, shortcut, 2, .{ w.routed_expert_down_proj, w.shared_experts.w1 }) else undefined;
+    const latent = if (share_input) shared_proj[0] else try linear(o, shortcut, w.routed_expert_down_proj);
     const route_opts: moe_mod.RouteOpts = .{
         .bias_on_score = c.moe.bias_on_score,
         .routed_scale = c.moe.routed_scale,
@@ -576,7 +596,9 @@ fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: 
         .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
         .dense, .ragged, .pair1 => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
     });
-    const up = if (shared_qa) |qa|
+    const up = if (share_input)
+        shared_proj[1]
+    else if (shared_qa) |qa|
         try linearPreQuant(o, qa, w.shared_experts.w1)
     else
         try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
@@ -629,6 +651,121 @@ test "mistral5 single-row requests must cover the joined attention output" {
     var req: model.Request = undefined;
     try expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
     try std.testing.expectEqual(1, (try singleRows(&.{&req}, &buf, &.{ 1, 128 })).len);
+}
+
+test "mistral5 canShareExpertInput requires identical unrotated quantized-mode input" {
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 0;
+    const a: Arr = .{ .ctx = &dummy_a };
+    const b: Arr = .{ .ctx = &dummy_b };
+    const f6: W.DenseLin = .{ .weight = api.none, .mode = .fast6_g1 };
+    const f8: W.DenseLin = .{ .weight = api.none, .mode = .fast8 };
+    const bf: W.DenseLin = .{ .weight = api.none, .mode = .bf16 };
+    const mx: W.DenseLin = .{ .weight = api.none, .mode = .mxfp8 };
+    try std.testing.expect(canShareExpertInput(a, false, false, a, f6, f6));
+    try std.testing.expect(canShareExpertInput(a, false, false, a, f8, f8));
+    try std.testing.expect(!canShareExpertInput(a, false, false, b, f6, f6));
+    try std.testing.expect(!canShareExpertInput(api.none, false, false, api.none, f6, f6));
+    try std.testing.expect(!canShareExpertInput(a, true, false, a, f6, f6));
+    try std.testing.expect(!canShareExpertInput(a, false, true, a, f6, f6));
+    try std.testing.expect(!canShareExpertInput(a, false, false, a, f6, f8));
+    try std.testing.expect(!canShareExpertInput(a, false, false, a, bf, bf));
+    try std.testing.expect(!canShareExpertInput(a, false, false, a, mx, mx));
+}
+
+test "mistral5 shared expert projections match separate FAST6-G1 and FAST8 linears bit-exactly" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const k: usize = 512;
+    const n0: usize = 128;
+    const n1: usize = 256;
+    const g_cnt = k / 128;
+    const k_words = @import("../fast6_g1_tables.zig").wordsForK(k);
+    const al = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5157);
+    const r = prng.random();
+
+    const makeF6 = struct {
+        fn build(alloc: std.mem.Allocator, rng: std.Random, n: usize, words: usize) !W.DenseLin {
+            const w_host = try alloc.alloc(i32, n * words);
+            defer alloc.free(w_host);
+            for (w_host) |*v| v.* = @bitCast(rng.int(u32));
+            const s_host = try alloc.alloc(f32, n);
+            defer alloc.free(s_host);
+            for (s_host) |*v| v.* = 0.002 + 0.01 * rng.float(f32);
+            const w_arr = try api.newData(w_host.ptr, &.{ @intCast(n), @intCast(words) }, .int32);
+            errdefer api.free(w_arr);
+            const s_arr = try api.newData(s_host.ptr, &.{ 1, @intCast(n) }, .float32);
+            return .{ .weight = w_arr, .scales = s_arr, .mode = .fast6_g1 };
+        }
+    }.build;
+
+    const makeF8 = struct {
+        fn build(alloc: std.mem.Allocator, rng: std.Random, n: usize, groups: usize, dim: usize) !W.DenseLin {
+            const w_host = try alloc.alloc(i8, n * dim);
+            defer alloc.free(w_host);
+            for (w_host) |*v| v.* = @intCast(@as(i32, @intCast(rng.uintLessThan(u32, 255))) - 127);
+            const s_host = try alloc.alloc(f16, groups * n);
+            defer alloc.free(s_host);
+            for (s_host) |*v| v.* = @floatCast(0.002 + 0.02 * rng.float(f32));
+            const w_arr = try api.newData(w_host.ptr, &.{ @intCast(n), @intCast(dim) }, .int8);
+            errdefer api.free(w_arr);
+            const s_arr = try api.newData(s_host.ptr, &.{ @intCast(groups), @intCast(n) }, .float16);
+            return .{ .weight = w_arr, .scales = s_arr, .mode = .fast8 };
+        }
+    }.build;
+
+    const f6_0 = try makeF6(al, r, n0, k_words);
+    defer {
+        api.free(f6_0.weight);
+        api.free(f6_0.scales);
+    }
+    const f6_1 = try makeF6(al, r, n1, k_words);
+    defer {
+        api.free(f6_1.weight);
+        api.free(f6_1.scales);
+    }
+    const f6_pair = [2]W.DenseLin{ f6_0, f6_1 };
+
+    const f8_0 = try makeF8(al, r, n0, g_cnt, k);
+    defer {
+        api.free(f8_0.weight);
+        api.free(f8_0.scales);
+    }
+    const f8_1 = try makeF8(al, r, n1, g_cnt, k);
+    defer {
+        api.free(f8_1.weight);
+        api.free(f8_1.scales);
+    }
+    const f8_pair = [2]W.DenseLin{ f8_0, f8_1 };
+
+    for ([_]usize{ 1, 4, 8 }) |rows| {
+        const x_f32 = try al.alloc(f32, rows * k);
+        defer al.free(x_f32);
+        for (x_f32) |*v| v.* = (r.float(f32) - 0.5) * 2.0;
+        const x_arr_f32 = try api.newData(x_f32.ptr, &.{ @intCast(rows), @intCast(k) }, .float32);
+        defer api.free(x_arr_f32);
+        const x = try api.astype(x_arr_f32, .bfloat16);
+        defer api.free(x);
+
+        inline for (.{ f6_pair, f8_pair }) |pair| {
+            try std.testing.expect(canShareExpertInput(x, false, false, x, pair[0], pair[1]));
+            var o_shared: Ops = .{ .s = api.stream() };
+            defer o_shared.deinit();
+            var o_sep: Ops = .{ .s = api.stream() };
+            defer o_sep.deinit();
+            const got = try projections(&o_shared, x, 2, pair);
+            const ref0 = try linear(&o_sep, x, pair[0]);
+            const ref1 = try linearMaybeRotated(&o_sep, x, pair[1], false);
+            try std.testing.expectEqualSlices(u16, try api.data(u16, ref0), try api.data(u16, got[0]));
+            try std.testing.expectEqualSlices(u16, try api.data(u16, ref1), try api.data(u16, got[1]));
+        }
+    }
 }
 
 test "mistral5 A8 fusion preserves the non-NAX dense path and Flash width fallback" {
